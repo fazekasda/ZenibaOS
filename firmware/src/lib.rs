@@ -2,16 +2,20 @@
 // Host unit tests link against std. Firmware builds stay `no_std`.
 #![cfg_attr(not(test), no_std)]
 
+pub mod runtime;
 pub mod supervisor;
 
-#[cfg(not(test))]
+// The LED bring-up image. The threaded MicroPython experiment builds with the
+// `vm` feature instead: MicroPython owns `main` and calls the supervisor
+// through the `zeniba_sv_*` functions in `runtime`.
+#[cfg(not(any(test, feature = "vm")))]
 unsafe extern "C" {
     fn zeniba_set_led(enabled: bool);
     fn zeniba_wait_ms(duration: u32);
 }
 
 /// Entry point called by the Pico SDK after the board initializes the rear LED.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "vm")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn zeniba_main() -> ! {
     loop {

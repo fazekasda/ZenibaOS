@@ -24,7 +24,13 @@
           };
           rust = pkgs.rust-bin.stable."1.94.0".minimal.override {
             extensions = [ "rustfmt" ];
-            targets = [ "thumbv8m.main-none-eabihf" ];
+            targets = [
+              # LED bring-up image, hard-float ABI.
+              "thumbv8m.main-none-eabihf"
+              # Threaded MicroPython experiment, soft-float ABI like the vendor
+              # build. See docs/threaded-vm.md.
+              "thumbv8m.main-none-eabi"
+            ];
           };
           tools = with pkgs; [
             rust
@@ -57,6 +63,7 @@
             '';
           };
           reference = import ./reference/tufty2350 { inherit pkgs; };
+          experiment = import ./experiment/tufty2350 { inherit pkgs rust reference; };
         in
         {
           inherit
@@ -64,6 +71,7 @@
             rust
             firmware
             reference
+            experiment
             ;
           shell = pkgs.mkShellNoCC {
             packages = tools;
@@ -77,6 +85,7 @@
         default = project.${system}.firmware;
         tufty2350 = project.${system}.firmware;
         tufty2350-reference = project.${system}.reference;
+        tufty2350-p04-experiment = project.${system}.experiment;
       });
       devShells = perSystem (system: {
         default = project.${system}.shell;
@@ -90,6 +99,7 @@
             rust
             firmware
             reference
+            experiment
             ;
         in
         {
@@ -116,6 +126,42 @@
               cp test-log "$out/"
             '';
           };
+          # The C header and the host build of the Rust supervisor, driven
+          # from C the way the runtime adapter drives it.
+          runtime-host-abi = pkgs.stdenv.mkDerivation {
+            name = "check-runtime-host-abi";
+            src = ./firmware;
+            nativeBuildInputs = [ rust ];
+            dontConfigure = true;
+            buildPhase = ''
+              runHook preBuild
+              export CARGO_HOME="$TMPDIR/cargo-home"
+              cargo build --offline --locked --release --features vm --target-dir "$TMPDIR/target"
+              $CC -std=c11 -Wall -Wextra -Werror -Iruntime runtime/tests/host_supervisor.c \
+                "$TMPDIR/target/release/libzenibaos.a" -Wl,--gc-sections -o host_supervisor
+              ./host_supervisor | tee test-log
+              runHook postBuild
+            '';
+            installPhase = ''
+              mkdir "$out"
+              cp test-log "$out/"
+            '';
+          };
+          tufty2350-p04-experiment =
+            pkgs.runCommand "check-tufty2350-p04-experiment"
+              {
+                nativeBuildInputs = [
+                  pkgs.picotool
+                  pkgs.gcc-arm-embedded
+                  pkgs.python3
+                ];
+              }
+              ''
+                python3 -I ${./experiment/tufty2350/audit.py} \
+                  --experiment ${experiment} \
+                  --reference ${reference} \
+                  --out "$out"
+              '';
           tufty2350 = pkgs.runCommand "check-tufty2350" { nativeBuildInputs = [ pkgs.picotool ]; } ''
             picotool info -a ${firmware}/zenibaos.elf > elf-info
             picotool info -a ${firmware}/zenibaos.uf2 > uf2-info

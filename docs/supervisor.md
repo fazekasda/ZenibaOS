@@ -2,7 +2,7 @@
 
 The Rust supervisor in [`firmware/src/supervisor`](../firmware/src/supervisor) decides process lifetimes for the foreground and worker slots. It holds no hardware, never allocates and never calls guest code. This page documents its rules and the messages it exchanges with the C runtime adapter. The [architecture](architecture.md#dispatch-and-teardown) gives the surrounding design.
 
-The current firmware image still only blinks the rear LED. Task P04 connects the supervisor to the threaded MicroPython dispatch loops.
+The default firmware image still only blinks the rear LED. The P04 experiment image runs the supervisor under threaded MicroPython through the C adapter in [`firmware/runtime`](../firmware/runtime). [Threaded VM and protected dispatch](threaded-vm.md) describes the dispatch loops and the C entry points (`zeniba_sv_*`) that carry these messages.
 
 ## Slots, instances and generations
 

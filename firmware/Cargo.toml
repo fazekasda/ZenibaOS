@@ -8,5 +8,10 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
+[features]
+# Export the supervisor's C entry points for the threaded MicroPython runtime
+# instead of the LED bring-up loop.
+vm = []
+
 [profile.release]
 panic = "abort"

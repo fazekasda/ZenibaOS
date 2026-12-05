@@ -17,12 +17,15 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 
 `nix build .#tufty2350-reference` rebuilds the stock Pimoroni 3.1.1 firmware from pinned sources for comparison. See [the reference build](docs/reference-build.md).
 
+`nix build .#tufty2350-p04-experiment` builds that firmware with threaded MicroPython, the Rust supervisor and a two-core dispatch experiment. See [threaded VM and protected dispatch](docs/threaded-vm.md).
+
 ## Documentation
 
 - [Contribution and development guide](CONTRIBUTING.md)
 - [Project brief and decisions](docs/project-brief.md)
 - [V1 architecture](docs/architecture.md)
 - [Supervisor and adapter contract](docs/supervisor.md)
+- [Threaded VM and protected dispatch](docs/threaded-vm.md)
 - [V1 implementation tasks and acceptance gates](docs/v1-implementation-plan.md)
 - [Architecture research](docs/architecture-research.md)
 - [First Tufty prototype plan](docs/prototype-plan.md)

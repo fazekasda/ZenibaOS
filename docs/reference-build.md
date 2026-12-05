@@ -127,7 +127,7 @@ The full define list from the vendor header is in `pins.txt`. The [hardware refe
 | CPU attributes | v8-M.mainline, FPv5/FP-D16, small enums, 4-byte `wchar_t` | same |
 | Float calling convention | soft-float ABI (`softfp`), ELF flags `0x5000200` | hard-float ABI, ELF flags `0x5000400`, `Tag_ABI_VFP_args: VFP registers` |
 
-The calling conventions differ. The stock image passes floating-point arguments in core registers. The LED build sets `PICO_HARD_FLOAT_ABI` to match Rust's `thumbv8m.main-none-eabihf` target, which passes them in VFP registers. The linker refuses to mix the two. P04 has to choose before linking Rust into MicroPython: either build the whole MicroPython image with the hard-float ABI and retest PicoVector and ulab, or build the Rust library for a soft-float ABI target with the FPU enabled. The LED build also lacks the crt0 patch. The [hardware reference](hardware.md#clocks-and-voltage) links it to an early boot hang on some boards.
+The calling conventions differ. The stock image passes floating-point arguments in core registers. The LED build sets `PICO_HARD_FLOAT_ABI` to match Rust's `thumbv8m.main-none-eabihf` target, which passes them in VFP registers. The linker refuses to mix the two. P04 builds the Rust library for the soft-float `thumbv8m.main-none-eabi` target and keeps the vendor ABI for MicroPython. See [threaded VM](threaded-vm.md#float-abi). The LED build also lacks the crt0 patch. The [hardware reference](hardware.md#clocks-and-voltage) links it to an early boot hang on some boards.
 
 ### Memory
 
