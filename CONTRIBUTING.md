@@ -44,6 +44,8 @@ nix build .#checks.x86_64-linux.runtime-host-abi
 
 The [threaded VM notes](docs/threaded-vm.md) describe the checks and the bench procedure.
 
+Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](docs/paced-transfer-fixture.md) serves the controlled download for the lifecycle experiment. `nix flake check` runs its tests.
+
 ## Sending a change
 
 1. Create a topic branch from the current `main`. Describe the problem in an issue or pull request. For hardware-specific behavior, include the board model and the firmware revision.
