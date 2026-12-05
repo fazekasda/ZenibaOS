@@ -85,6 +85,11 @@ let
           -o host_tests
         echo "== $opt" >> test-log
         ./host_tests >> test-log
+        # The GPIO adapter src/input.c against mocked SDK registers.
+        cc -std=c11 -Wall -Wextra -Werror $opt -fsanitize=address,undefined \
+          -fno-sanitize-recover=all -Iinclude -Itest/mock src/buttons.c test/input_tests.c \
+          -o input_tests
+        ./input_tests >> test-log
       done
       runHook postBuild
     '';

@@ -3,8 +3,12 @@
 // Tufty 2350 button service: HOME, A, B, C, UP and DOWN. The interrupt handler
 // passes both edge latches of every button to zb_buttons.h, which judges each
 // level by its duration, so a debounced press and release between two polls is
-// not lost while the caller is busy, and a glitch under 2 ms is never reported.
-// Coalesced latches resynchronize instead of being timed (see zb_buttons.h).
+// not lost while the caller is busy, and a glitch under 2 ms between the
+// observations of its edges is never reported. Observations are timestamped
+// when the handler or the poll runs, so the threshold on the pin itself is
+// 2 ms give or take the interrupt latency. Coalesced latches, and latches set
+// while a poll samples the pins, resynchronize instead of being timed (see
+// zb_buttons.h).
 //
 // Threading: call zb_input_init and zb_input_poll from one core. The edge
 // interrupt runs on that core through a raw IO_IRQ_BANK0 handler that only

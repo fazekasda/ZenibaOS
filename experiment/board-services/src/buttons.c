@@ -97,12 +97,15 @@ zb_latch_result_t zb_debounce_latched(zb_debounce_t *d, unsigned index, uint32_t
     return ZB_LATCH_EDGE;
 }
 
-zb_buttons_t zb_debounce_poll(zb_debounce_t *d, uint8_t raw, uint32_t now_us) {
+zb_buttons_t zb_debounce_poll(zb_debounce_t *d, uint8_t raw, uint8_t unsure, uint32_t now_us) {
     zb_buttons_t out = {0};
     raw &= ZB_BUTTON_ALL;
     for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
         uint8_t bit = zb_button_bit(i);
-        if ((raw ^ d->level) & bit) {
+        if (unsure & bit) {
+            // A latch was set while the pins were sampled, so the level read
+            // proves nothing. The caller passes that latch after this call.
+        } else if ((raw ^ d->level) & bit) {
             // A transition no latch has reported yet. Its time is unknown.
             resync(d, i, (raw & bit) != 0, now_us);
         } else {

@@ -23,6 +23,7 @@ P02 owns the drivers and their C interfaces. P04 owns MicroPython startup, the t
 | `board_services.cmake` | `zeniba_board_services` Pico SDK INTERFACE library |
 | `boardtest/` | Bench image: clock, buttons and diagnostics over USB serial |
 | `test/host_tests.c` | Host tests of the device-independent files |
+| `test/input_tests.c`, `test/mock/` | Host tests of `src/input.c` against mocked GPIO latch and pin registers |
 | `check.py` | Artifact audit of the bench image |
 
 ## Commands
@@ -42,6 +43,9 @@ gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude \
   src/frame.c src/buttons.c src/time.c src/rtc_io.c src/stack.c src/clockface.c \
   test/host_tests.c -o /tmp/zb-host-tests
 /tmp/zb-host-tests
+gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude -Itest/mock \
+  src/buttons.c test/input_tests.c -o /tmp/zb-input-tests
+/tmp/zb-input-tests
 ```
 
 ## Build configuration
@@ -91,20 +95,22 @@ zb_input_event_t zb_input_poll(void);    /* held, pressed, released, first edge 
 uint8_t zb_input_raw(void);
 ```
 
-Buttons use the vendor bit layout: HOME `0x20`, A `0x10`, B `0x08`, C `0x04`, UP `0x02`, DOWN `0x01`. Every button is active low with the internal pull-up, as in the vendor header. The interrupt handler takes both the falling and the rising edge of every button. For each pin with a latch set it acknowledges the latches, reads the level, then reads the timer, and passes all three to `zb_debounce_latched`. `zb_input_poll` services pending latches the same way before it reads the pins and the time. The debouncer judges each level by how long it lasted: a down level of at least 2 ms is a press, an up level of at least 2 ms is a release. It judges a level only across an interval in which the observations rule out any other transition:
+Buttons use the vendor bit layout: HOME `0x20`, A `0x10`, B `0x08`, C `0x04`, UP `0x02`, DOWN `0x01`. Every button is active low with the internal pull-up, as in the vendor header. The interrupt handler takes both the falling and the rising edge of every button. For each pin with a latch set it acknowledges the latches, reads the level, then reads the timer, and passes all three to `zb_debounce_latched`. `zb_input_poll` runs with interrupts masked. It services pending latches the same way, reads the pins, reads the time, then reads every latch again. A latch found by that last check was set at an unknown point while the poll sampled, so the poll ignores that button's level (it neither judges nor resynchronizes it) and hands the latch to `zb_debounce_latched` right after, with a later time. Each step reads each pin once. An edge after the last step leaves its latch for the interrupt, so the poll never retries. The debouncer judges each level by how long it lasted between two observations: a down level of at least 2 ms is a press, an up level of at least 2 ms is a release. It judges a level only across an interval in which the observations rule out any other transition:
 
 - One latch set, leading away from the recorded level, with the level read after it agreeing: exactly one transition, timed at the interrupt. The level it ended lasted from its own observation to this one. Both ends are interrupt times, so the duration is off by the difference of two interrupt latencies, never by an unseen transition.
-- A poll that finds the recorded level still in place: no transition since the last observation, because the poll serviced every pending latch first.
+- A poll that finds the recorded level still in place: no transition since the last observation. The poll serviced every pending latch before reading the pins and found none set again after reading the time, so no edge happened between that observation and the time the poll uses.
 - Anything else is a resynchronization: both latches set in one interrupt, a latch that disagrees with the level read after it, or a poll level that differs from the recorded one. Transitions happened at unknown times, so the old level is not judged. The level read becomes the recorded level and counts from this observation, and the debounced level stays as it was. `[input] coalesced=` counts interrupts with both latches set and `resyncs=` counts all resynchronizations.
 
 So:
 
 - a press and release that both happen between two polls with one interrupt per edge, HOME included, are reported by the next poll, as pressed and released together if the release has settled, or the press now and the release later;
-- a glitch shorter than 2 ms is never reported, whether or not a poll lands inside it, and contact bounce on either edge gives one press and one release. Coalesced latches cannot turn a short pulse into a press. Down at 1000 µs, up at 2999, down at 3001 with those two edges coalesced into one interrupt at 3002, and up at 3100 reports nothing;
+- a glitch shorter than 2 ms, measured between the observations of its edges, is never reported, whether or not a poll lands inside it, and contact bounce on either edge gives one press and one release. Coalesced latches cannot turn a short pulse into a press. Down at 1000 µs, up at 2999, down at 3001 with those two edges coalesced into one interrupt at 3002, and up at 3100 reports nothing. So does the same pulse when the up and down edges fall inside a poll, after it took the latches and before it read the pins at 3002;
 - a press that a poll saw settle is kept even if its release bounce is coalesced. The release then counts from the coalesced interrupt. A tap that starts and ends between two polls with its release coalesced is not reported, because no observation shows how long it was down;
 - accepted transitions wait in a queue of 8 per button, each with its own start time. A poll hands out the oldest event of each button, together with the next one if it is the opposite (a tap, or a release and a new press). `held` is the level after the events handed out so far, and `queued` marks buttons with more to come. When a queue is full the oldest complete tap is dropped whole, `lost` marks the button on the next poll and `[input] lost_taps=` counts it. No reported event ever carries another event's time.
 
 The event carries the start time of each reported press and release, which gives the press-to-handling latency.
+
+The 2 ms threshold applies to observation times, not to the pin. An interrupt observation is timestamped when the handler runs, which is later than the edge by the interrupt latency: the time interrupts stay masked (a `zb_input_poll` or `zb_display_sample` call, other masked sections), plus higher or equal priority handlers such as the display DMA refill, plus entry time. A level timed between two interrupts is off by the difference of the two latencies, in either direction. So a down level up to the worst latency shorter than 2 ms can be reported as a press, and one that much longer than 2 ms can be measured as shorter and not reported. A latch the poll services had its interrupt held off by a masked section, and the poll's time is later than the edge by up to that section's length. The bench image does not measure interrupt latency. The press latency in `[input] latency_us_*` is from the observation, not from the edge.
 
 ### RTC
 
@@ -167,7 +173,7 @@ These are calculations from the code, not measurements.
 | Column conversion in the interrupt | 120 pixels, a few microseconds, 158 times per frame | `display irq_refill_us_*` |
 | Panel refresh with `FRCTRL2 0x0F` | about 60 Hz per the vendor table | `display te_wait_us_max` |
 | RTC read | 9 bytes at 400 kHz, about 0.25 ms | `rtc read_us_*` |
-| Button settle | 2 ms after the edge that starts the down level | `input latency_us_*` |
+| Button settle | 2 ms after the observation of the edge that starts the down level, plus the interrupt latency before it | `input latency_us_*` |
 
 ## Integration interface for P04
 
@@ -238,7 +244,7 @@ These stay pending until an authorized run on a retail Tufty records them.
 2. Board-services image shows a correct picture: byte order, color inversion, orientation, 2 × 2 doubling.
 3. TE polarity and whether edge-triggered VSYNC avoids tearing.
 4. Frame time, interrupt conversion cost and TE wait at 250 MHz.
-5. A button press handled while a frame transfer is active (`context=streaming` with DMA busy or chunks completing), with its latency, and short taps on every button including HOME.
+5. A button press handled while a frame transfer is active (`context=streaming` with DMA busy or chunks completing), with its latency, and short taps on every button including HOME. The image times edges when the interrupt or poll observes them and does not measure interrupt latency, so a tap close to 2 ms can land either way and the recorded latency starts at the observation, not at the pin.
 6. RTC read and verified set, and the oscillator-stop flag after battery removal.
 7. PSRAM size, pattern test errors and uncached throughput.
 8. The run-time PIO state machine, DMA channel and interrupt core.

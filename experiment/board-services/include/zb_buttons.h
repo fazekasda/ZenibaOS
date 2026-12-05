@@ -19,9 +19,15 @@
 //   level read after it agreeing: one transition, timed at the interrupt. The
 //   level it ended lasted from its own observation to this one. Both times
 //   are interrupt times, so the measured duration differs from the real one
-//   by the difference of the two interrupt latencies.
+//   by the difference of the two interrupt latencies. settle_us is therefore
+//   a threshold on observation times, not on the pin: a level up to the
+//   worst interrupt latency shorter than settle_us can be accepted, and one
+//   that much longer can be resynchronized away.
 // - A poll that finds the recorded level still in place: no transition since
-//   the last observation, as long as the caller serviced every latch first.
+//   the last observation, as long as the caller serviced every latch before
+//   reading the pins and found none set again after reading the time. A
+//   button with a latch set in between is not judged by that poll (the unsure
+//   mask of zb_debounce_poll).
 // - Anything else (both latches set, or a latch and level that disagree, or a
 //   poll level that differs from the recorded one) means one or more
 //   transitions at unknown times. The debouncer resynchronizes: the old level
@@ -120,13 +126,17 @@ zb_latch_result_t zb_debounce_latched(zb_debounce_t *d, unsigned index, uint32_t
                                       bool pin_high, uint32_t now_us);
 
 // raw: current pressed mask (1 = pressed), read after every pending latch was
-// passed to zb_debounce_latched. now_us: read after raw. Judges each level
-// still in place, resynchronizes any button whose raw level differs from the
-// recorded one, then hands out the oldest queued event of each button. If
-// that event is followed by the opposite one, both are handed out: pressed
-// and released together with held clear is a tap, with held set a release
-// and a new press.
-zb_buttons_t zb_debounce_poll(zb_debounce_t *d, uint8_t raw, uint32_t now_us);
+// passed to zb_debounce_latched. now_us: read after raw. unsure: buttons with
+// a latch set when the latches were checked again after now_us was read. A
+// transition happened somewhere in the sampling window, so their raw bits are
+// ignored: no judgment, no resynchronization. The caller passes those latches
+// to zb_debounce_latched after this call, timestamped later than now_us.
+// For every other button, judges the level still in place or resynchronizes
+// if the raw level differs from the recorded one. Then hands out the oldest
+// queued event of each button. If that event is followed by the opposite one,
+// both are handed out: pressed and released together with held clear is a
+// tap, with held set a release and a new press.
+zb_buttons_t zb_debounce_poll(zb_debounce_t *d, uint8_t raw, uint8_t unsure, uint32_t now_us);
 
 #ifdef __cplusplus
 }

@@ -107,17 +107,30 @@ void zb_input_init(void) {
 zb_input_event_t zb_input_poll(void) {
     zb_input_event_t ev = {0};
     uint32_t save = save_and_disable_interrupts();
-    // Take pending latches first, so a level the poll finds in place had no
-    // transition since its last observation. Then read the pins, then the
-    // time, so the time is never earlier than what the poll saw. A pair of
-    // transitions in the few hundred nanoseconds between the two leaves both
-    // latches set, and the next interrupt resynchronizes.
+    // A level the poll finds in place proves that nothing happened since its
+    // last observation only if no latch was set from that observation until
+    // the time the poll uses. So: take pending latches, read the pins, read
+    // the time, then check the latches again. A latch found by the check was
+    // set at an unknown point of that window, by an edge during the first
+    // pass, the pin read or the time read. The poll ignores that button's
+    // level and the second pass hands the latch to the debouncer with a time
+    // read after now_us. Each pass reads every pin once, and an edge after a
+    // pass leaves its latch for the interrupt, so nothing here retries.
     for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
         service_pin(i);
     }
     uint8_t raw = zb_input_raw();
     ev.now_us = time_us_32();
-    ev.buttons = zb_debounce_poll(&debounce, raw, ev.now_us);
+    uint8_t unsure = 0;
+    for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
+        if (gpio_get_irq_event_mask(button_pins[i]) & BUTTON_EDGES) {
+            unsure |= zb_button_bit(i);
+        }
+    }
+    ev.buttons = zb_debounce_poll(&debounce, raw, unsure, ev.now_us);
+    for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
+        service_pin(i);
+    }
     stats.resyncs = debounce.resyncs;
     stats.lost_taps = debounce.lost_taps;
 

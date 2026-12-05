@@ -136,7 +136,7 @@ static zb_latch_result_t coalesced(zb_debounce_t *d, unsigned i, bool down, uint
 }
 
 static zb_buttons_t poll_at(zb_debounce_t *d, uint8_t raw, uint32_t t) {
-    return zb_debounce_poll(d, raw, t);
+    return zb_debounce_poll(d, raw, 0, t);
 }
 
 static void test_debounce_basic(void) {
@@ -189,6 +189,30 @@ static void test_debounce_basic(void) {
     CHECK(edge(&d, IDX_B, true, 7500) == ZB_LATCH_SEEN);
     r = poll_at(&d, ZB_BUTTON_B, 20000);
     CHECK(r.pressed == 0 && r.released == 0 && r.held == ZB_BUTTON_B);
+
+    // An unsure button (latch set during the poll's sampling window) is
+    // neither judged nor resynchronized from the raw level, but its queued
+    // events are still handed out. The review case: down at 1000, a poll at
+    // 3002 whose pins read down but whose latch check found both latches.
+    zb_debounce_init(&d, 0, 0, settle);
+    edge(&d, IDX_HOME, true, 1000);
+    r = zb_debounce_poll(&d, ZB_BUTTON_HOME, ZB_BUTTON_HOME, 3002);
+    CHECK(r.pressed == 0 && r.held == 0 && d.resyncs == 0 && d.since[IDX_HOME] == 1000);
+    CHECK(coalesced(&d, IDX_HOME, true, 3003) == ZB_LATCH_RESYNC);
+    r = poll_at(&d, ZB_BUTTON_HOME, 3003 + settle - 1);
+    CHECK(r.pressed == 0);
+    // A differing raw level of an unsure button does not resynchronize.
+    r = zb_debounce_poll(&d, 0, ZB_BUTTON_HOME, 4000);
+    CHECK(d.resyncs == 1 && (d.level & ZB_BUTTON_HOME));
+    // Queued events go out whatever the mask says.
+    zb_debounce_init(&d, 0, 0, settle);
+    edge(&d, IDX_C, true, 1000);
+    edge(&d, IDX_C, false, 4000);
+    r = zb_debounce_poll(&d, 0, ZB_BUTTON_C, 7000);
+    CHECK(r.pressed == ZB_BUTTON_C && r.press_edge_us[IDX_C] == 1000 && r.released == 0);
+    CHECK(r.queued == 0 && r.held == ZB_BUTTON_C);
+    r = poll_at(&d, 0, 7000);
+    CHECK(r.released == ZB_BUTTON_C && r.release_edge_us[IDX_C] == 4000);
 
     // The microsecond timer wraps after about 71 minutes.
     zb_debounce_init(&d, 0, 0xffffff00u, settle);
