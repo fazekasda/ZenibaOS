@@ -1,1 +1,27 @@
 # ZenibaOS
+
+ZenibaOS is an experimental Rust firmware project for the Pimoroni Tufty 2350. Its goal is to run a Python foreground app and an independent wireless worker, with apps and assets installed over USB mass storage. Badger 2350 and Blinky 2350 are later targets.
+
+The current build is a bring-up image. The Pico SDK initializes a rear LED and calls a Rust entry point that blinks it once per second. The Python runtime, launcher, networking and app storage are planned features.
+
+## Build for Tufty
+
+On Linux with Nix flakes enabled:
+
+```sh
+nix build
+nix flake check
+```
+
+The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pinned development environment with `nix develop`. Building and inspecting the image requires no connected badge.
+
+## Documentation
+
+- [Contribution and development guide](CONTRIBUTING.md)
+- [Project brief and decisions](docs/project-brief.md)
+- [First Tufty prototype plan](docs/prototype-plan.md)
+- [Hardware reference](docs/hardware.md)
+- [Rust and Zig research](docs/language.md)
+- [User runtimes, IPC and USB storage](docs/runtime-storage.md)
+
+Original ZenibaOS code and documentation are licensed under the [Apache License 2.0](LICENSE).
