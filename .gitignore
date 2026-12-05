@@ -5,3 +5,4 @@
 /.direnv/
 # Local agent working notes, transcripts and plans. AGENTS.md is shared policy.
 /.agent-local/
+__pycache__/

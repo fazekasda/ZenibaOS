@@ -438,6 +438,16 @@ class InterruptedPublishTest(StateDirTest):
         info = self.generate(force=True)
         self.assertComplete(info)
 
+    def test_reader_pinned_to_replaced_generation_stays_coherent(self):
+        self.generate()
+        pinned = fixture.resolve_generation(self.state)
+        before = snapshot(pinned)
+        self.generate(force=True)
+        self.assertNotEqual(fixture.resolve_generation(self.state), pinned)
+        self.assertEqual(snapshot(pinned), before)
+        self.assertCoherent(pinned)
+        self.assertFalse(openssl_verify(self.state / "ca.crt", pinned / "good.crt"), "the new CA replaced the old")
+
 
 class PruneTest(StateDirTest):
     """Pruning deletes only what this tool wrote and leaves everything else alone."""
@@ -641,16 +651,6 @@ class SyncFailureTest(StateDirTest):
                 self.assertRaisesRegex(SystemExit, r"could not stage.*`current` was not changed"):  # fmt: skip
             self.run_certs("--force")
         self.assertEqual(snapshot(self.state), old, "the staged generation is removed again")
-
-    def test_reader_pinned_to_replaced_generation_stays_coherent(self):
-        self.generate()
-        pinned = fixture.resolve_generation(self.state)
-        before = snapshot(pinned)
-        self.generate(force=True)
-        self.assertNotEqual(fixture.resolve_generation(self.state), pinned)
-        self.assertEqual(snapshot(pinned), before)
-        self.assertCoherent(pinned)
-        self.assertFalse(openssl_verify(self.state / "ca.crt", pinned / "good.crt"), "the new CA replaced the old")
 
 
 class CompetingWritersTest(StateDirTest):
