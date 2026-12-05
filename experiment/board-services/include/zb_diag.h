@@ -10,6 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "zb_stack.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -27,7 +29,11 @@ typedef struct {
     uint32_t heap_used;         // malloc arena, from mallinfo
     uintptr_t stack_bottom;     // core 0 stack, from the linker script
     uintptr_t stack_top;
-    uint32_t stack_peak;        // bytes, 0 if zb_diag_paint_stack was not called
+    // Deepest core 0 stack use since zb_diag_paint_stack. Trust stack_peak
+    // only when stack_status is ZB_STACK_OK: UNPAINTED means no measurement,
+    // EXHAUSTED means the guard words at the bottom were overwritten.
+    zb_stack_status_t stack_status;
+    uint32_t stack_peak;        // bytes
     // PSRAM
     bool psram_available;
     uint32_t psram_size;

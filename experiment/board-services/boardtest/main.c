@@ -3,8 +3,8 @@
 // Board-services bench image for Tufty 2350. Brings up the RTC, display,
 // buttons and PSRAM with the board-services drivers, draws the RTC time at
 // 160 x 120 with pixel doubling, presents frames back to back so button
-// presses land while a transfer is active, and prints diagnostics on the USB
-// serial port. Core 1 stays idle. docs/board-services.md has the bench steps.
+// presses land while a transfer is active, records what the display was doing
+// while each press was handled, and prints diagnostics on the USB serial port. Core 1 stays idle. docs/board-services.md has the bench steps.
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -56,8 +56,15 @@ static void report(void) {
     zb_diag_snapshot_t snap;
     zb_diag_collect(&snap);
     zb_diag_print(&snap);
-    printf("[app] presses=%lu presses_during_transfer=%lu rtc=%s\n", (unsigned long)face.presses,
-           (unsigned long)face.presses_busy, zb_rtc_status_name(face.rtc));
+    printf("[app] presses=%lu presses_streaming=%lu presses_wait_te=%lu presses_idle=%lu "
+           "presses_mixed=%lu presses_display_off=%lu rtc=%s\n",
+           (unsigned long)face.presses,
+           (unsigned long)face.presses_by_context[ZB_PRESS_STREAMING],
+           (unsigned long)face.presses_by_context[ZB_PRESS_WAIT_TE],
+           (unsigned long)face.presses_by_context[ZB_PRESS_IDLE],
+           (unsigned long)face.presses_by_context[ZB_PRESS_MIXED],
+           (unsigned long)face.presses_by_context[ZB_PRESS_DISPLAY_OFF],
+           zb_rtc_status_name(face.rtc));
 }
 
 static void psram_test(uint32_t seed) {
@@ -134,20 +141,29 @@ int main(void) {
 
     for (;;) {
         uint32_t now = time_us_32();
+        // Sample the display state around the poll and the handling. A press
+        // counts as handled during a transfer only if both samples are
+        // STREAMING in the same frame. zb_display_ready() answers a different
+        // question, whether the framebuffer may be drawn, and is false while
+        // waiting for TE and when the display failed to start.
+        uint32_t seq_before, seq_after;
+        zb_display_state_t before = zb_display_state(&seq_before);
         zb_input_event_t ev = zb_input_poll();
         if (ev.buttons.pressed) {
-            bool busy = !zb_display_ready();
-            unsigned n = (unsigned)__builtin_popcount(ev.buttons.pressed);
-            face.presses += n;
-            if (busy) {
-                face.presses_busy += n;
-            }
             face.last_pressed = lowest_bit(ev.buttons.pressed);
-            printf("[event] t_us=%lu pressed=0x%02x released=0x%02x held=0x%02x "
-                   "during_transfer=%d latency_us=%lu\n",
+        }
+        zb_display_state_t after = zb_display_state(&seq_after);
+        zb_press_context_t context = zb_press_context(before, seq_before, after, seq_after);
+        zb_clockface_count_presses(&face, ev.buttons.pressed, context);
+        if (ev.buttons.pressed || ev.buttons.released) {
+            printf("[event] t_us=%lu pressed=0x%02x released=0x%02x held=0x%02x context=%s "
+                   "display_before=%s display_after=%s frame_seq=%lu during_transfer=%d "
+                   "latency_us=%lu\n",
                    (unsigned long)ev.now_us, ev.buttons.pressed, ev.buttons.released,
-                   ev.buttons.held, busy,
-                   (unsigned long)(ev.first_edge_us ? ev.now_us - ev.first_edge_us : 0u));
+                   ev.buttons.held, zb_press_context_name(context), zb_display_state_name(before),
+                   zb_display_state_name(after), (unsigned long)seq_after,
+                   context == ZB_PRESS_STREAMING,
+                   (unsigned long)(ev.buttons.pressed ? ev.now_us - ev.first_edge_us : 0u));
         }
         face.buttons_held = ev.buttons.held;
 

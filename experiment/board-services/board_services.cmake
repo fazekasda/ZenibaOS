@@ -37,6 +37,8 @@ target_sources(zeniba_board_services INTERFACE
     ${_zb_dir}/src/frame.c
     ${_zb_dir}/src/input.c
     ${_zb_dir}/src/rtc.cpp
+    ${_zb_dir}/src/rtc_io.c
+    ${_zb_dir}/src/stack.c
     ${_zb_dir}/src/time.c
 )
 target_include_directories(zeniba_board_services INTERFACE

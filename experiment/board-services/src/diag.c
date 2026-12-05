@@ -17,33 +17,23 @@
 #include "zb_display.h"
 #include "zb_input.h"
 #include "zb_rtc.h"
+#include "zb_stack.h"
 
 // Linker script symbols. Arrays of unknown size, so the compiler does not
 // assume a one-byte object when the code walks the stack range.
 extern uint32_t __data_start__[], __bss_end__[], __HeapLimit[], __StackBottom[], __StackTop[];
 
-#define STACK_PATTERN 0x5a7ac0deu
 #define PSRAM_UNCACHED_BASE 0x15000000u
+
+static bool stack_painted;
 
 void zb_diag_paint_stack(void) {
     uint32_t marker;
     uintptr_t limit = ((uintptr_t)&marker - 256u) & ~(uintptr_t)3u;
     for (uintptr_t p = (uintptr_t)__StackBottom; p < limit; p += 4) {
-        *(volatile uint32_t *)p = STACK_PATTERN;
+        *(volatile uint32_t *)p = ZB_STACK_PATTERN;
     }
-}
-
-static uint32_t stack_peak(void) {
-    uintptr_t bottom = (uintptr_t)__StackBottom;
-    uintptr_t top = (uintptr_t)__StackTop;
-    if (*(volatile uint32_t *)bottom != STACK_PATTERN) {
-        return 0;  // not painted, or overflowed
-    }
-    uintptr_t p = bottom;
-    while (p < top && *(volatile uint32_t *)p == STACK_PATTERN) {
-        p += 4;
-    }
-    return (uint32_t)(top - p);
+    stack_painted = true;
 }
 
 static uint32_t vreg_millivolts(enum vreg_voltage v) {
@@ -67,7 +57,10 @@ void zb_diag_collect(zb_diag_snapshot_t *s) {
     s->heap_used = (uint32_t)mi.uordblks;
     s->stack_bottom = (uintptr_t)__StackBottom;
     s->stack_top = (uintptr_t)__StackTop;
-    s->stack_peak = stack_peak();
+    zb_stack_watermark_t w = zb_stack_scan((const volatile uint32_t *)__StackBottom,
+                                           (const volatile uint32_t *)__StackTop, stack_painted);
+    s->stack_status = w.status;
+    s->stack_peak = w.peak;
 
     s->psram_available = psram_is_available();
     s->psram_size = s->psram_available ? (uint32_t)psram_get_size() : 0u;
@@ -143,11 +136,12 @@ void zb_diag_print(const zb_diag_snapshot_t *s) {
            (unsigned long)s->sys_clk_hz, (unsigned long)s->peri_clk_hz, (unsigned long)s->vreg_mv,
            (unsigned long)s->chip_revision, s->core, (unsigned long long)time_us_64());
     printf("[sram] data_start=0x%08lx bss_end=0x%08lx static_bytes=%lu heap_limit=0x%08lx "
-           "heap_used=%lu stack=0x%08lx-0x%08lx stack_peak=%lu\n",
+           "heap_used=%lu stack=0x%08lx-0x%08lx stack_status=%s stack_peak=%lu\n",
            (unsigned long)s->data_start, (unsigned long)s->bss_end,
            (unsigned long)(s->bss_end - SRAM_BASE), (unsigned long)s->heap_limit,
            (unsigned long)s->heap_used, (unsigned long)s->stack_bottom,
-           (unsigned long)s->stack_top, (unsigned long)s->stack_peak);
+           (unsigned long)s->stack_top, zb_stack_status_name(s->stack_status),
+           (unsigned long)s->stack_peak);
     printf("[psram] available=%d size=%lu qmi_m0_timing=0x%08lx qmi_m1_timing=0x%08lx\n",
            s->psram_available, (unsigned long)s->psram_size, (unsigned long)s->qmi_m0_timing,
            (unsigned long)s->qmi_m1_timing);
@@ -178,16 +172,18 @@ void zb_diag_print(const zb_diag_snapshot_t *s) {
 
     zb_input_stats_t in;
     zb_input_get_stats(&in);
-    printf("[input] gpio_mask=0x%08lx irq=IO_IRQ_BANK0 presses=%lu edges=%lu latency_us_last=%lu "
-           "latency_us_max=%lu polls=%lu poll_gap_us_max=%lu raw=0x%02x\n",
+    printf("[input] gpio_mask=0x%08lx irq=IO_IRQ_BANK0 presses=%lu edges=%lu coalesced=%lu "
+           "latency_us_last=%lu latency_us_max=%lu polls=%lu poll_gap_us_max=%lu raw=0x%02x\n",
            (unsigned long)in.gpio_mask, (unsigned long)in.presses, (unsigned long)in.edges,
+           (unsigned long)in.coalesced,
            (unsigned long)in.last_latency_us, (unsigned long)in.max_latency_us,
            (unsigned long)in.polls, (unsigned long)in.max_poll_gap_us, zb_input_raw());
 
     zb_rtc_stats_t rt;
     zb_rtc_get_stats(&rt);
     printf("[rtc] bus=i2c0 sda=4 scl=5 addr=0x51 baud_hz=%lu reads=%lu errors=%lu read_us_last=%lu "
-           "read_us_max=%lu\n",
+           "read_us_max=%lu sets=%lu set_errors=%lu\n",
            (unsigned long)rt.i2c_baud_hz, (unsigned long)rt.reads, (unsigned long)rt.errors,
-           (unsigned long)rt.last_read_us, (unsigned long)rt.max_read_us);
+           (unsigned long)rt.last_read_us, (unsigned long)rt.max_read_us, (unsigned long)rt.sets,
+           (unsigned long)rt.set_errors);
 }

@@ -64,7 +64,15 @@ typedef struct {
 } zb_display_stats_t;
 
 zb_display_status_t zb_display_init(void);
+// Framebuffer readiness: true when nothing is pending or on the wire, so the
+// caller may draw and present. False while waiting for TE, while streaming,
+// and before a successful init. Use zb_display_state to tell those apart.
 bool zb_display_ready(void);
+
+// Current state, and in *frame_seq (if not NULL) the number of frames started
+// so far. Two samples with the same frame_seq and both STREAMING lie within
+// one transfer.
+zb_display_state_t zb_display_state(uint32_t *frame_seq);
 
 // The framebuffer the clock and applications draw into. Do not write it while
 // zb_display_ready() is false: the DMA interrupt is still reading it.

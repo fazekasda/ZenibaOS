@@ -10,6 +10,8 @@
 #include "zb_buttons.h"
 #include "zb_clockface.h"
 #include "zb_frame.h"
+#include "zb_rtc_io.h"
+#include "zb_stack.h"
 #include "zb_time.h"
 
 static int failures;
@@ -115,77 +117,231 @@ static void test_stream_frame(void) {
     CHECK(mismatches == 0);
 }
 
-static void test_debounce(void) {
+// Indices into the ZB_BUTTON_* layout.
+enum { IDX_DOWN = 0, IDX_UP = 1, IDX_C = 2, IDX_B = 3, IDX_A = 4, IDX_HOME = 5 };
+
+static zb_buttons_t poll_at(zb_debounce_t *d, uint8_t raw, uint32_t t) {
+    return zb_debounce_poll(d, raw, t);
+}
+
+static void test_debounce_basic(void) {
     const uint32_t settle = ZB_BUTTON_SETTLE_US;
     zb_debounce_t d;
     zb_buttons_t r;
 
-    // A clean press is accepted after the settle time, then held, then released.
-    zb_debounce_init(&d, 0, 1000);
-    r = zb_debounce_step(&d, ZB_BUTTON_A, ZB_BUTTON_A, 1100, settle);
+    // A clean press held across polls is accepted exactly settle_us after its
+    // edge, then held, then released settle_us after the release edge.
+    zb_debounce_init(&d, 0, 0, settle);
+    zb_debounce_edge(&d, IDX_A, true, 1000);
+    r = poll_at(&d, ZB_BUTTON_A, 1500);
     CHECK(r.pressed == 0 && r.held == 0);
-    r = zb_debounce_step(&d, ZB_BUTTON_A, 0, 1100 + settle, settle);
+    r = poll_at(&d, ZB_BUTTON_A, 1000 + settle - 1);
+    CHECK(r.pressed == 0 && r.held == 0);
+    r = poll_at(&d, ZB_BUTTON_A, 1000 + settle);
     CHECK(r.pressed == ZB_BUTTON_A && r.held == ZB_BUTTON_A && r.released == 0);
-    r = zb_debounce_step(&d, ZB_BUTTON_A, 0, 1100 + 5 * settle, settle);
+    CHECK(r.press_edge_us[IDX_A] == 1000);
+    r = poll_at(&d, ZB_BUTTON_A, 10000);
     CHECK(r.pressed == 0 && r.held == ZB_BUTTON_A);
-    r = zb_debounce_step(&d, 0, 0, 20000, settle);
+    zb_debounce_edge(&d, IDX_A, false, 20000);
+    r = poll_at(&d, 0, 20000 + settle - 1);
     CHECK(r.released == 0 && r.held == ZB_BUTTON_A);
-    r = zb_debounce_step(&d, 0, 0, 20000 + settle, settle);
+    r = poll_at(&d, 0, 20000 + settle);
     CHECK(r.released == ZB_BUTTON_A && r.held == 0 && r.pressed == 0);
 
-    // Contact bounce on press produces one press, not several.
-    zb_debounce_init(&d, 0, 0);
-    unsigned presses = 0;
-    uint32_t t = 100;
-    for (int i = 0; i < 6; i++) {
-        r = zb_debounce_step(&d, (i & 1) ? 0 : ZB_BUTTON_B, ZB_BUTTON_B, t, settle);
-        presses += __builtin_popcount(r.pressed);
-        t += 300;
-    }
-    for (int i = 0; i < 10; i++) {
-        r = zb_debounce_step(&d, ZB_BUTTON_B, 0, t, settle);
-        presses += __builtin_popcount(r.pressed);
-        t += 500;
-    }
-    CHECK(presses == 1);
-    CHECK(d.stable == ZB_BUTTON_B && d.pending == 0);
-
-    // A tap shorter than one poll interval is caught by the interrupt latch:
-    // the poll never saw the button down.
-    zb_debounce_init(&d, 0, 0);
-    r = zb_debounce_step(&d, 0, ZB_BUTTON_HOME, 50000, settle);
-    CHECK(r.pressed == ZB_BUTTON_HOME && r.released == ZB_BUTTON_HOME && r.held == 0);
-    r = zb_debounce_step(&d, 0, 0, 60000, settle);
-    CHECK(r.pressed == 0 && r.released == 0);
-
-    // A tap whose release has not settled yet is reported once it has.
-    zb_debounce_init(&d, 0, 0);
-    r = zb_debounce_step(&d, ZB_BUTTON_C, ZB_BUTTON_C, 10000, settle);
-    CHECK(r.pressed == 0);
-    r = zb_debounce_step(&d, 0, 0, 10500, settle);
-    CHECK(r.pressed == 0);
-    r = zb_debounce_step(&d, 0, 0, 10500 + settle, settle);
-    CHECK(r.pressed == ZB_BUTTON_C && r.released == ZB_BUTTON_C);
-
     // Buttons held at start are held without a press event.
-    zb_debounce_init(&d, ZB_BUTTON_UP | 0xc0, 0);
-    r = zb_debounce_step(&d, ZB_BUTTON_UP, 0, 10 * settle, settle);
+    zb_debounce_init(&d, ZB_BUTTON_UP | 0xc0, 0, settle);
+    r = poll_at(&d, ZB_BUTTON_UP, 10 * settle);
     CHECK(r.held == ZB_BUTTON_UP && r.pressed == 0);
 
     // Two buttons change independently.
-    zb_debounce_init(&d, 0, 0);
-    zb_debounce_step(&d, ZB_BUTTON_A, 0, 1000, settle);
-    zb_debounce_step(&d, ZB_BUTTON_A | ZB_BUTTON_DOWN, 0, 1000 + settle / 2, settle);
-    r = zb_debounce_step(&d, ZB_BUTTON_A | ZB_BUTTON_DOWN, 0, 1000 + settle, settle);
+    zb_debounce_init(&d, 0, 0, settle);
+    zb_debounce_edge(&d, IDX_A, true, 1000);
+    zb_debounce_edge(&d, IDX_DOWN, true, 1000 + settle / 2);
+    r = poll_at(&d, ZB_BUTTON_A | ZB_BUTTON_DOWN, 1000 + settle);
     CHECK(r.pressed == ZB_BUTTON_A && r.held == ZB_BUTTON_A);
-    r = zb_debounce_step(&d, ZB_BUTTON_A | ZB_BUTTON_DOWN, 0, 1000 + settle / 2 + settle, settle);
+    r = poll_at(&d, ZB_BUTTON_A | ZB_BUTTON_DOWN, 1000 + settle / 2 + settle);
     CHECK(r.pressed == ZB_BUTTON_DOWN && r.held == (ZB_BUTTON_A | ZB_BUTTON_DOWN));
 
+    // An edge the interrupt never reported is taken from the raw level at the
+    // poll, timed from that poll.
+    zb_debounce_init(&d, 0, 0, settle);
+    r = poll_at(&d, ZB_BUTTON_B, 5000);
+    CHECK(r.pressed == 0);
+    r = poll_at(&d, ZB_BUTTON_B, 5000 + settle);
+    CHECK(r.pressed == ZB_BUTTON_B && r.press_edge_us[IDX_B] == 5000);
+
     // The microsecond timer wraps after about 71 minutes.
-    zb_debounce_init(&d, 0, 0xffffff00u);
-    zb_debounce_step(&d, ZB_BUTTON_A, 0, 0xffffff00u, settle);
-    r = zb_debounce_step(&d, ZB_BUTTON_A, 0, 0xffffff00u + settle, settle);
-    CHECK(r.pressed == ZB_BUTTON_A);
+    zb_debounce_init(&d, 0, 0xffffff00u, settle);
+    zb_debounce_edge(&d, IDX_A, true, 0xffffff80u);
+    r = poll_at(&d, ZB_BUTTON_A, 0xffffff80u + settle);
+    CHECK(r.pressed == ZB_BUTTON_A && r.press_edge_us[IDX_A] == 0xffffff80u);
+
+    // Out-of-range indices are ignored.
+    zb_debounce_edge(&d, ZB_BUTTON_COUNT, true, 0);
+    CHECK(d.level == ZB_BUTTON_A);
+}
+
+static void test_debounce_bounce(void) {
+    const uint32_t settle = ZB_BUTTON_SETTLE_US;
+    zb_debounce_t d;
+    zb_buttons_t r;
+
+    // Contact bounce on press, with polls landing inside it, gives one press
+    // timed from the last edge.
+    zb_debounce_init(&d, 0, 0, settle);
+    unsigned presses = 0, releases = 0;
+    uint32_t t = 100;
+    for (int i = 0; i < 5; i++) {
+        bool down = (i & 1) == 0;
+        zb_debounce_edge(&d, IDX_B, down, t);
+        r = poll_at(&d, down ? ZB_BUTTON_B : 0, t + 50);
+        presses += (unsigned)__builtin_popcount(r.pressed);
+        releases += (unsigned)__builtin_popcount(r.released);
+        t += 300;
+    }
+    // The last edge, down at 1300, stays.
+    for (uint32_t now = 1400; now < 20000; now += 500) {
+        r = poll_at(&d, ZB_BUTTON_B, now);
+        presses += (unsigned)__builtin_popcount(r.pressed);
+        releases += (unsigned)__builtin_popcount(r.released);
+        if (r.pressed) {
+            CHECK(r.press_edge_us[IDX_B] == 1300);
+            CHECK(now >= 1300 + settle);
+        }
+    }
+    CHECK(presses == 1 && releases == 0);
+    CHECK(d.stable == ZB_BUTTON_B);
+
+    // Release bounce: a short up level while held is not a release.
+    zb_debounce_edge(&d, IDX_B, false, 50000);
+    zb_debounce_edge(&d, IDX_B, true, 50500);
+    r = poll_at(&d, ZB_BUTTON_B, 60000);
+    CHECK(r.released == 0 && r.pressed == 0 && r.held == ZB_BUTTON_B);
+    // Then a bouncy real release: one release once up has lasted settle_us.
+    zb_debounce_edge(&d, IDX_B, false, 70000);
+    zb_debounce_edge(&d, IDX_B, true, 70200);
+    zb_debounce_edge(&d, IDX_B, false, 70400);
+    r = poll_at(&d, 0, 70400 + settle - 1);
+    CHECK(r.released == 0 && r.held == ZB_BUTTON_B);
+    r = poll_at(&d, 0, 70400 + settle);
+    CHECK(r.released == ZB_BUTTON_B && r.pressed == 0 && r.held == 0);
+    r = poll_at(&d, 0, 90000);
+    CHECK(r.released == 0 && r.pressed == 0);
+}
+
+static void test_debounce_glitch(void) {
+    const uint32_t settle = ZB_BUTTON_SETTLE_US;
+    zb_debounce_t d;
+    zb_buttons_t r;
+
+    for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
+        uint8_t bit = zb_button_bit(i);
+        // A down glitch of settle_us - 1 entirely between two polls is not a
+        // press. This is the case an edge latch without timing accepted.
+        zb_debounce_init(&d, 0, 0, settle);
+        zb_debounce_edge(&d, i, true, 10000);
+        zb_debounce_edge(&d, i, false, 10000 + settle - 1);
+        r = poll_at(&d, 0, 50000);
+        CHECK(r.pressed == 0 && r.released == 0 && r.held == 0);
+
+        // The same glitch with a poll inside it.
+        zb_debounce_edge(&d, i, true, 60000);
+        r = poll_at(&d, bit, 61000);
+        CHECK(r.pressed == 0 && r.held == 0);
+        zb_debounce_edge(&d, i, false, 61500);
+        r = poll_at(&d, 0, 70000);
+        CHECK(r.pressed == 0 && r.released == 0 && r.held == 0);
+
+        // A train of short pulses that adds up to more than settle_us is
+        // still no press: no single down level lasted settle_us.
+        uint32_t t = 80000;
+        for (int k = 0; k < 10; k++) {
+            zb_debounce_edge(&d, i, true, t);
+            zb_debounce_edge(&d, i, false, t + 1500);
+            t += 1600;
+        }
+        r = poll_at(&d, 0, t + 10000);
+        CHECK(r.pressed == 0 && r.released == 0 && r.held == 0);
+
+        // Both latches set in one interrupt with the level back up: a pulse
+        // no longer than the interrupt delay, rejected.
+        zb_debounce_edge(&d, i, false, 200000);
+        r = poll_at(&d, 0, 210000);
+        CHECK(r.pressed == 0 && r.released == 0 && r.held == 0);
+    }
+
+    // Both latches set while held, level still down: a release glitch, the
+    // button stays held with no events.
+    zb_debounce_init(&d, ZB_BUTTON_HOME, 0, settle);
+    zb_debounce_edge(&d, IDX_HOME, true, 5000);
+    r = poll_at(&d, ZB_BUTTON_HOME, 9000);
+    CHECK(r.pressed == 0 && r.released == 0 && r.held == ZB_BUTTON_HOME);
+}
+
+static void test_debounce_between_polls(void) {
+    const uint32_t settle = ZB_BUTTON_SETTLE_US;
+    zb_debounce_t d;
+    zb_buttons_t r;
+
+    for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
+        uint8_t bit = zb_button_bit(i);
+        // A press of exactly settle_us and its settled release, both between
+        // two polls, are reported together by the next poll.
+        zb_debounce_init(&d, 0, 0, settle);
+        zb_debounce_edge(&d, i, true, 10000);
+        zb_debounce_edge(&d, i, false, 10000 + settle);
+        r = poll_at(&d, 0, 10000 + 2 * settle);
+        CHECK(r.pressed == bit && r.released == bit && r.held == 0);
+        CHECK(r.press_edge_us[i] == 10000);
+        r = poll_at(&d, 0, 40000);
+        CHECK(r.pressed == 0 && r.released == 0);
+
+        // The same with bounce on both edges and a long poll gap.
+        zb_debounce_edge(&d, i, true, 100000);
+        zb_debounce_edge(&d, i, false, 100200);
+        zb_debounce_edge(&d, i, true, 100400);
+        zb_debounce_edge(&d, i, false, 140000);
+        zb_debounce_edge(&d, i, true, 140150);
+        zb_debounce_edge(&d, i, false, 140300);
+        r = poll_at(&d, 0, 300000);
+        CHECK(r.pressed == bit && r.released == bit && r.held == 0);
+        CHECK(r.press_edge_us[i] == 100400);
+        r = poll_at(&d, 0, 300001);
+        CHECK(r.pressed == 0 && r.released == 0);
+
+        // The release has not settled at the poll: the press is reported now,
+        // the release on a later poll.
+        zb_debounce_edge(&d, i, true, 400000);
+        zb_debounce_edge(&d, i, false, 403000);
+        r = poll_at(&d, 0, 404000);
+        CHECK(r.pressed == bit && r.released == 0 && r.held == bit);
+        r = poll_at(&d, 0, 403000 + settle);
+        CHECK(r.pressed == 0 && r.released == bit && r.held == 0);
+    }
+
+    // Two full HOME presses between polls are both reported, one per poll.
+    zb_debounce_init(&d, 0, 0, settle);
+    zb_debounce_edge(&d, IDX_HOME, true, 1000);
+    zb_debounce_edge(&d, IDX_HOME, false, 4000);
+    zb_debounce_edge(&d, IDX_HOME, true, 7000);
+    zb_debounce_edge(&d, IDX_HOME, false, 10000);
+    r = poll_at(&d, 0, 20000);
+    CHECK(r.pressed == ZB_BUTTON_HOME && r.released == ZB_BUTTON_HOME && r.held == 0);
+    CHECK(r.press_edge_us[IDX_HOME] == 1000);
+    r = poll_at(&d, 0, 20001);
+    CHECK(r.pressed == ZB_BUTTON_HOME && r.released == ZB_BUTTON_HOME && r.held == 0);
+    CHECK(r.press_edge_us[IDX_HOME] == 7000);
+    r = poll_at(&d, 0, 20002);
+    CHECK(r.pressed == 0 && r.released == 0);
+
+    // Released and pressed again between polls while held: both events, and
+    // the button is still held.
+    zb_debounce_init(&d, ZB_BUTTON_A, 0, settle);
+    zb_debounce_edge(&d, IDX_A, false, 100000);
+    zb_debounce_edge(&d, IDX_A, true, 103000);
+    r = poll_at(&d, ZB_BUTTON_A, 106000);
+    CHECK(r.pressed == ZB_BUTTON_A && r.released == ZB_BUTTON_A && r.held == ZB_BUTTON_A);
+    CHECK(r.press_edge_us[IDX_A] == 103000);
 }
 
 static void test_time(void) {
@@ -275,7 +431,7 @@ static void test_clockface(void) {
     s.rtc = ZB_RTC_OK;
     CHECK(zb_time_parse("2026-12-05 13:45:09", &s.time));
     s.presses = 4294967295u;
-    s.presses_busy = 4294967295u;
+    s.presses_by_context[ZB_PRESS_STREAMING] = 4294967295u;
     s.frames = 4294967295u;
     zb_clockface_render(fb, &s);
 
@@ -321,11 +477,275 @@ static void test_clockface(void) {
     }
 }
 
+// zb_convert_column needs only uint16_t alignment. With the 32-bit stores it
+// used to have, UBSan's alignment check fails on this call.
+static void test_convert_column_alignment(void) {
+    static uint16_t fb[ZB_LORES_PIXELS];
+    static uint32_t storage[ZB_CHUNK_PIXELS / 2u + 2u];
+    uint16_t *base = (uint16_t *)storage;
+    uint16_t *out = base + 1;  // 2-byte aligned, never 4-byte aligned
+    CHECK(((uintptr_t)out & 3u) == 2u);
+    for (unsigned i = 0; i < ZB_LORES_PIXELS; i++) {
+        fb[i] = (uint16_t)next_rand();
+    }
+    base[0] = 0x5a5a;
+    base[ZB_CHUNK_PIXELS + 1u] = 0x5a5a;
+    zb_convert_column(fb, 159, out);
+    for (unsigned y = 0; y < ZB_LORES_HEIGHT; y++) {
+        uint16_t want = fb[y * ZB_LORES_WIDTH + 159];
+        CHECK(be_to_native(out[2 * y]) == want);
+        CHECK(be_to_native(out[2 * y + 1]) == want);
+        CHECK(be_to_native(out[ZB_PANEL_HEIGHT + 2 * y]) == want);
+        CHECK(be_to_native(out[ZB_PANEL_HEIGHT + 2 * y + 1]) == want);
+    }
+    CHECK(base[0] == 0x5a5a);
+    CHECK(base[ZB_CHUNK_PIXELS + 1u] == 0x5a5a);
+}
+
+static void test_stack_watermark(void) {
+    enum { WORDS = 64 };
+    static uint32_t stack[WORDS];
+    zb_stack_watermark_t w;
+    for (unsigned i = 0; i < WORDS; i++) {
+        stack[i] = ZB_STACK_PATTERN;
+    }
+
+    // Painted and untouched: a valid zero, told apart from "unpainted".
+    w = zb_stack_scan(stack, stack + WORDS, true);
+    CHECK(w.status == ZB_STACK_OK && w.peak == 0 && w.size == WORDS * 4);
+    w = zb_stack_scan(stack, stack + WORDS, false);
+    CHECK(w.status == ZB_STACK_UNPAINTED && w.peak == 0);
+
+    // Low use: the top 24 words were written.
+    for (unsigned i = 40; i < WORDS; i++) {
+        stack[i] = i;
+    }
+    w = zb_stack_scan(stack, stack + WORDS, true);
+    CHECK(w.status == ZB_STACK_OK && w.peak == 24 * 4);
+
+    // Deepest use just above the guard words is still a valid measurement.
+    stack[ZB_STACK_GUARD_WORDS] = 0;
+    w = zb_stack_scan(stack, stack + WORDS, true);
+    CHECK(w.status == ZB_STACK_OK && w.peak == (WORDS - ZB_STACK_GUARD_WORDS) * 4);
+
+    // Any guard word overwritten: exhausted, never reported as low use. The
+    // old scanner returned 0 here, the same value as an idle stack.
+    for (unsigned g = 0; g < ZB_STACK_GUARD_WORDS; g++) {
+        for (unsigned i = 0; i < WORDS; i++) {
+            stack[i] = ZB_STACK_PATTERN;
+        }
+        stack[g] = 0;
+        w = zb_stack_scan(stack, stack + WORDS, true);
+        CHECK(w.status == ZB_STACK_EXHAUSTED && w.peak == WORDS * 4);
+    }
+
+    // A range too small for the guard, or empty, gives no measurement.
+    w = zb_stack_scan(stack, stack + ZB_STACK_GUARD_WORDS - 1, true);
+    CHECK(w.status == ZB_STACK_UNPAINTED);
+    w = zb_stack_scan(stack, stack, true);
+    CHECK(w.status == ZB_STACK_UNPAINTED && w.size == 0);
+
+    CHECK(strcmp(zb_stack_status_name(ZB_STACK_OK), "ok") == 0);
+    CHECK(strcmp(zb_stack_status_name(ZB_STACK_EXHAUSTED), "exhausted") == 0);
+    CHECK(strcmp(zb_stack_status_name(ZB_STACK_UNPAINTED), "unpainted") == 0);
+}
+
+// A PCF85063A on a fake bus. Each transfer can be made to fail or come up
+// short, and the device can be made to ignore writes.
+typedef struct {
+    uint8_t regs[ZB_RTC_TIME_REGS];
+    uint8_t pointer;
+    bool ignore_writes;      // acknowledges, stores nothing
+    int time_write_rc;       // 0: normal, otherwise returned for the 8-byte write
+    int pointer_write_rc;    // 0: normal, otherwise returned for the 1-byte write
+    int read_rc;             // 0: normal, otherwise returned for the read
+    int advance_s;           // seconds the clock moves between the write and the read
+    unsigned writes, reads;
+    size_t last_write_len;
+} fake_rtc_t;
+
+static int fake_write(void *ctx, const uint8_t *src, size_t len, bool nostop) {
+    fake_rtc_t *f = ctx;
+    f->writes++;
+    f->last_write_len = len;
+    if (len == 1) {
+        CHECK(nostop);
+        if (f->pointer_write_rc) {
+            return f->pointer_write_rc;
+        }
+        f->pointer = src[0];
+        return 1;
+    }
+    CHECK(!nostop);
+    if (f->time_write_rc) {
+        return f->time_write_rc;
+    }
+    CHECK(len == 1 + ZB_RTC_TIME_REGS && src[0] == ZB_RTC_REG_SECONDS);
+    if (!f->ignore_writes) {
+        memcpy(f->regs, src + 1, ZB_RTC_TIME_REGS);
+    }
+    return (int)len;
+}
+
+static int fake_read(void *ctx, uint8_t *dst, size_t len) {
+    fake_rtc_t *f = ctx;
+    f->reads++;
+    if (f->read_rc) {
+        return f->read_rc;
+    }
+    CHECK(f->pointer == ZB_RTC_REG_SECONDS && len == ZB_RTC_TIME_REGS);
+    uint8_t regs[ZB_RTC_TIME_REGS];
+    memcpy(regs, f->regs, sizeof regs);
+    if (f->advance_s) {
+        zb_time_t t;
+        if (zb_rtc_decode(regs, &t) == ZB_RTC_OK && t.second + f->advance_s >= 0 &&
+            t.second + f->advance_s <= 59) {
+            uint8_t os = regs[0] & 0x80u;
+            t.second = (uint8_t)(t.second + f->advance_s);
+            zb_rtc_encode(&t, regs);
+            regs[0] |= os;
+        }
+    }
+    memcpy(dst, regs, len);
+    return (int)len;
+}
+
+static void test_rtc_bus(void) {
+    // The device holds a valid, running, but wrong time.
+    const uint8_t stale[7] = {0x00, 0x00, 0x09, 0x01, 0x04, 0x01, 0x26};  // 2026-01-01 09:00:00
+    zb_time_t want, got;
+    CHECK(zb_time_parse("2026-12-05 13:45:09", &want));
+    fake_rtc_t f;
+    zb_rtc_bus_t bus = {&f, fake_write, fake_read};
+#define FAKE_RESET()                              \
+    do {                                          \
+        memset(&f, 0, sizeof f);                  \
+        memcpy(f.regs, stale, sizeof stale);      \
+    } while (0)
+
+    // A good set writes all 8 bytes in one transfer and verifies them.
+    FAKE_RESET();
+    CHECK(zb_rtc_bus_set(&bus, &want) == ZB_RTC_OK);
+    uint8_t enc[7];
+    zb_rtc_encode(&want, enc);
+    CHECK(memcmp(f.regs, enc, sizeof enc) == 0);
+    CHECK(f.reads == 1);
+    CHECK(zb_rtc_bus_read(&bus, &got) == ZB_RTC_OK);
+    CHECK(memcmp(&got, &want, sizeof got) == 0);
+
+    // A failed or short write returns IO_ERROR and is not followed by a read,
+    // so the stale but valid time cannot turn it into OK.
+    const int bad_rcs[] = {-1, -2, 0x7fffffff, 1, 3, 7};
+    for (unsigned k = 0; k < sizeof bad_rcs / sizeof bad_rcs[0]; k++) {
+        FAKE_RESET();
+        f.time_write_rc = bad_rcs[k];
+        CHECK(zb_rtc_bus_set(&bus, &want) == ZB_RTC_IO_ERROR);
+        CHECK(f.reads == 0 && f.writes == 1 && f.last_write_len == 8);
+        CHECK(zb_rtc_bus_read(&bus, &got) == ZB_RTC_OK);  // the stale time is still readable
+    }
+
+    // A device that acknowledges but keeps the old time fails verification.
+    FAKE_RESET();
+    f.ignore_writes = true;
+    CHECK(zb_rtc_bus_set(&bus, &want) == ZB_RTC_IO_ERROR);
+    CHECK(f.reads == 1);
+
+    // Read-back within the slack passes. Outside it, or earlier, fails.
+    FAKE_RESET();
+    f.advance_s = (int)ZB_RTC_VERIFY_SLACK_S;
+    CHECK(zb_rtc_bus_set(&bus, &want) == ZB_RTC_OK);
+    FAKE_RESET();
+    f.advance_s = (int)ZB_RTC_VERIFY_SLACK_S + 1;
+    CHECK(zb_rtc_bus_set(&bus, &want) == ZB_RTC_IO_ERROR);
+    FAKE_RESET();
+    f.advance_s = -1;
+    CHECK(zb_rtc_bus_set(&bus, &want) == ZB_RTC_IO_ERROR);
+
+    // The write went through but the read-back fails or comes up short.
+    FAKE_RESET();
+    f.read_rc = -2;
+    CHECK(zb_rtc_bus_set(&bus, &want) == ZB_RTC_IO_ERROR);
+    FAKE_RESET();
+    f.read_rc = 6;
+    CHECK(zb_rtc_bus_set(&bus, &want) == ZB_RTC_IO_ERROR);
+    FAKE_RESET();
+    f.pointer_write_rc = -1;
+    CHECK(zb_rtc_bus_set(&bus, &want) == ZB_RTC_IO_ERROR);
+    CHECK(zb_rtc_bus_read(&bus, &got) == ZB_RTC_IO_ERROR);
+    f.pointer_write_rc = 0;
+    f.read_rc = 6;
+    CHECK(zb_rtc_bus_read(&bus, &got) == ZB_RTC_IO_ERROR);
+
+    // The oscillator-stop flag still set after the write: UNSET, not OK.
+    FAKE_RESET();
+    f.ignore_writes = true;
+    zb_rtc_encode(&want, f.regs);
+    f.regs[0] |= 0x80u;
+    CHECK(zb_rtc_bus_set(&bus, &want) == ZB_RTC_UNSET);
+
+    // Invalid times are rejected before any transfer.
+    FAKE_RESET();
+    zb_time_t bad = want;
+    bad.day = 31;
+    bad.month = 11;
+    CHECK(zb_rtc_bus_set(&bus, &bad) == ZB_RTC_INVALID);
+    CHECK(f.writes == 0 && f.reads == 0);
+#undef FAKE_RESET
+
+    // Seconds since 2000 for the verification.
+    zb_time_t t;
+    CHECK(zb_time_parse("2000-01-01 00:00:00", &t) && zb_time_to_seconds(&t) == 0);
+    CHECK(zb_time_parse("2000-03-01 00:00:01", &t) && zb_time_to_seconds(&t) == 60u * 86400u + 1u);
+    CHECK(zb_time_parse("2099-12-31 23:59:59", &t) && zb_time_to_seconds(&t) == 36525u * 86400u - 1u);
+}
+
+static void test_press_context(void) {
+    const zb_display_state_t S = ZB_DISPLAY_STATE_STREAMING;
+    CHECK(zb_press_context(S, 7, S, 7) == ZB_PRESS_STREAMING);
+    // Two different transfers, or a transfer that started or ended during the
+    // handling, are not "during one transfer".
+    CHECK(zb_press_context(S, 7, S, 8) == ZB_PRESS_MIXED);
+    CHECK(zb_press_context(ZB_DISPLAY_STATE_WAIT_TE, 7, S, 8) == ZB_PRESS_MIXED);
+    CHECK(zb_press_context(S, 7, ZB_DISPLAY_STATE_IDLE, 7) == ZB_PRESS_MIXED);
+    // Not streaming: waiting for TE, idle and a display that never started
+    // are each their own context. zb_display_ready() is false for the first
+    // and the last, which used to count them as transfers.
+    CHECK(zb_press_context(ZB_DISPLAY_STATE_WAIT_TE, 7, ZB_DISPLAY_STATE_WAIT_TE, 7) ==
+          ZB_PRESS_WAIT_TE);
+    CHECK(zb_press_context(ZB_DISPLAY_STATE_IDLE, 7, ZB_DISPLAY_STATE_IDLE, 7) == ZB_PRESS_IDLE);
+    CHECK(zb_press_context(ZB_DISPLAY_STATE_OFF, 0, ZB_DISPLAY_STATE_OFF, 0) ==
+          ZB_PRESS_DISPLAY_OFF);
+
+    zb_clockface_t s = {0};
+    zb_clockface_count_presses(&s, ZB_BUTTON_A | ZB_BUTTON_HOME, ZB_PRESS_STREAMING);
+    zb_clockface_count_presses(&s, ZB_BUTTON_B, ZB_PRESS_WAIT_TE);
+    zb_clockface_count_presses(&s, ZB_BUTTON_C, ZB_PRESS_DISPLAY_OFF);
+    zb_clockface_count_presses(&s, 0, ZB_PRESS_IDLE);
+    zb_clockface_count_presses(&s, ZB_BUTTON_UP, ZB_PRESS_CONTEXTS);
+    CHECK(s.presses == 4);
+    CHECK(s.presses_by_context[ZB_PRESS_STREAMING] == 2);
+    CHECK(s.presses_by_context[ZB_PRESS_WAIT_TE] == 1);
+    CHECK(s.presses_by_context[ZB_PRESS_DISPLAY_OFF] == 1);
+    CHECK(s.presses_by_context[ZB_PRESS_IDLE] == 0);
+
+    CHECK(strcmp(zb_press_context_name(ZB_PRESS_STREAMING), "streaming") == 0);
+    CHECK(strcmp(zb_press_context_name(ZB_PRESS_WAIT_TE), "wait-te") == 0);
+    CHECK(strcmp(zb_display_state_name(ZB_DISPLAY_STATE_OFF), "off") == 0);
+    CHECK(strcmp(zb_display_state_name(S), "streaming") == 0);
+}
+
 int main(void) {
     test_convert_column();
+    test_convert_column_alignment();
     test_stream_frame();
-    test_debounce();
+    test_debounce_basic();
+    test_debounce_bounce();
+    test_debounce_glitch();
+    test_debounce_between_polls();
     test_time();
+    test_rtc_bus();
+    test_stack_watermark();
+    test_press_context();
     test_clockface();
     printf("board-services host tests: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

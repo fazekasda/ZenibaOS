@@ -8,17 +8,19 @@ static inline uint16_t swap16(uint16_t v) {
 }
 
 void zb_convert_column(const uint16_t *fb, unsigned x, uint16_t *out) {
-    // Same packing as the vendor LORES path: one 32-bit store writes a
-    // vertically doubled pixel, and the second half of the chunk repeats the
-    // column for horizontal doubling.
-    uint32_t *first = (uint32_t *)out;
-    uint32_t *second = first + ZB_LORES_HEIGHT;
+    // Same bytes as the vendor LORES path, which writes each vertically
+    // doubled pixel with one 32-bit store. Here every store is a uint16_t, so
+    // out needs only 2-byte alignment and is never written through an
+    // incompatible type. The second half of the chunk repeats the column for
+    // horizontal doubling.
+    uint16_t *second = out + ZB_PANEL_HEIGHT;
     const uint16_t *src = fb + x;
     for (unsigned y = 0; y < ZB_LORES_HEIGHT; y++) {
-        uint32_t p = swap16(src[y * ZB_LORES_WIDTH]);
-        uint32_t doubled = p | (p << 16);
-        first[y] = doubled;
-        second[y] = doubled;
+        uint16_t p = swap16(src[y * ZB_LORES_WIDTH]);
+        out[2u * y] = p;
+        out[2u * y + 1u] = p;
+        second[2u * y] = p;
+        second[2u * y + 1u] = p;
     }
 }
 
@@ -60,4 +62,18 @@ void zb_stream_refill(zb_stream_t *s) {
 
 bool zb_stream_done(const zb_stream_t *s) {
     return s->sent >= ZB_CHUNKS_PER_FRAME && s->in_flight < 0;
+}
+
+const char *zb_display_state_name(zb_display_state_t state) {
+    switch (state) {
+    case ZB_DISPLAY_STATE_OFF:
+        return "off";
+    case ZB_DISPLAY_STATE_IDLE:
+        return "idle";
+    case ZB_DISPLAY_STATE_WAIT_TE:
+        return "wait-te";
+    case ZB_DISPLAY_STATE_STREAMING:
+        return "streaming";
+    }
+    return "?";
 }

@@ -30,13 +30,25 @@ extern "C" {
 #define ZB_CHUNK_BYTES (ZB_CHUNK_PIXELS * 2u)
 #define ZB_CHUNKS_PER_FRAME ZB_LORES_WIDTH
 
+// What the display service is doing. Device independent so host tests can
+// classify bench events.
+typedef enum {
+    ZB_DISPLAY_STATE_OFF = 0,        // not initialized, or init failed
+    ZB_DISPLAY_STATE_IDLE = 1,       // nothing pending, framebuffer free
+    ZB_DISPLAY_STATE_WAIT_TE = 2,    // present accepted, waiting for TE; nothing on the wire
+    ZB_DISPLAY_STATE_STREAMING = 3,  // RAMWR sent, DMA streaming the frame until its last byte
+} zb_display_state_t;
+
+const char *zb_display_state_name(zb_display_state_t state);
+
 static inline uint16_t zb_rgb565(uint8_t r, uint8_t g, uint8_t b) {
     return (uint16_t)(((r & 0xf8u) << 8) | ((g & 0xfcu) << 3) | (b >> 3));
 }
 
 // Writes source column x of fb into out (ZB_CHUNK_PIXELS entries) as
 // big-endian RGB565 with every pixel doubled vertically, followed by the
-// same 240 pixels again for the horizontally doubled neighbour column.
+// same 240 pixels again for the horizontally doubled neighbour column. out
+// needs only the 2-byte alignment of uint16_t.
 void zb_convert_column(const uint16_t *fb, unsigned x, uint16_t *out);
 
 // Double-buffered conversion of one frame. The DMA engine streams one buffer

@@ -22,6 +22,8 @@ let
     "src/frame.c"
     "src/buttons.c"
     "src/time.c"
+    "src/rtc_io.c"
+    "src/stack.c"
     "src/clockface.c"
     "test/host_tests.c"
   ];

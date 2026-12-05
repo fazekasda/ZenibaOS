@@ -28,17 +28,21 @@ STATIC_SRAM_LIMIT = 64 * 1024
 REQUIRED_SYMBOLS = [
     # board services
     "zb_display_init", "zb_display_present", "display_dma_irq", "display_te_irq",
-    "zb_input_init", "zb_input_poll", "input_gpio_irq",
-    "zb_rtc_init", "zb_rtc_read", "zb_rtc_set",
+    "zb_display_state", "zb_input_init", "zb_input_poll", "input_gpio_irq", "zb_debounce_edge",
+    "zb_rtc_init", "zb_rtc_read", "zb_rtc_set", "zb_rtc_bus_set", "zb_stack_scan",
     "zb_diag_collect", "zb_diag_psram_test", "zb_clockface_render",
     # pinned vendor drivers
     "_ZN8pimoroni3I2C4initEv",
-    "_ZN8pimoroni9PCF85063A12set_datetimeEP10datetime_t",
+    "_ZN8pimoroni9PCF85063A4initEv",
     # SDK pieces the services depend on
     "runtime_init_setup_psram", "irq_add_shared_handler", "gpio_add_raw_irq_handler_masked",
 ]
-# The vendor MicroPython display class must not be linked next to ours.
-FORBIDDEN_SYMBOL_PATTERNS = [r"_ZN8pimoroni6ST7789", r"mp_event_handle_nowait"]
+# The vendor MicroPython display class must not be linked next to ours. The
+# vendor RTC time calls use unbounded blocking I2C and drop errors.
+FORBIDDEN_SYMBOL_PATTERNS = [
+    r"_ZN8pimoroni6ST7789", r"mp_event_handle_nowait",
+    r"_ZN8pimoroni9PCF85063A12set_datetime", r"_ZN8pimoroni9PCF85063A12get_datetime",
+]
 
 
 class AuditError(Exception):
@@ -124,7 +128,7 @@ def linked(syms, out):
         hits = [s for s in syms if re.search(pat, s)]
         expect(not hits, f"forbidden symbols linked: {hits}")
     (out / "symbols.txt").write_text("\n".join(sorted(REQUIRED_SYMBOLS)) + "\n")
-    return [f"{len(REQUIRED_SYMBOLS)} required symbols linked, vendor ST7789 class absent"]
+    return [f"{len(REQUIRED_SYMBOLS)} required symbols linked, vendor ST7789 class and RTC time calls absent"]
 
 
 def memory(syms, out):

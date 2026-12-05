@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Tufty 2350 button service: HOME, A, B, C, UP and DOWN, debounced, with an
-// edge latch so a press is not lost while the caller is busy.
+// Tufty 2350 button service: HOME, A, B, C, UP and DOWN. The interrupt handler
+// timestamps both edges of every button, and zb_buttons.h judges each level by
+// its duration, so a debounced press and release between two polls is not
+// lost while the caller is busy, and a glitch under 2 ms is never reported.
 //
 // Threading: call zb_input_init and zb_input_poll from one core. The edge
 // interrupt runs on that core through a raw IO_IRQ_BANK0 handler that only
@@ -19,7 +21,7 @@ extern "C" {
 
 typedef struct {
     zb_buttons_t buttons;
-    // Interrupt time of the earliest press edge reported in this poll, or 0.
+    // Edge time of the earliest press reported in this poll, or 0.
     // now - first_edge_us is the press-to-handling latency.
     uint32_t first_edge_us;
     uint32_t now_us;
@@ -27,7 +29,8 @@ typedef struct {
 
 typedef struct {
     uint32_t presses;
-    uint32_t edges;              // falling edges seen by the interrupt, bounces included
+    uint32_t edges;              // button interrupts handled, both directions, bounces included
+    uint32_t coalesced;          // interrupts that found both edge latches set
     uint32_t last_latency_us;
     uint32_t max_latency_us;
     uint32_t polls;

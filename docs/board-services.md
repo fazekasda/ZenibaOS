@@ -11,11 +11,13 @@ P02 owns the drivers and their C interfaces. P04 owns MicroPython startup, the t
 | Path | Contents |
 | --- | --- |
 | `include/zb_display.h`, `src/display.c` | ST7789 display with present-ready signalling |
-| `include/zb_input.h`, `src/input.c` | Six buttons with an edge latch |
-| `include/zb_rtc.h`, `src/rtc.cpp` | PCF85063A RTC through the vendor driver |
+| `include/zb_input.h`, `src/input.c` | Six buttons, both edges timestamped in the interrupt |
+| `include/zb_rtc.h`, `src/rtc.cpp` | PCF85063A RTC on the vendor bus object |
+| `include/zb_rtc_io.h`, `src/rtc_io.c` | Bounded RTC register transfers over an abstract bus, device independent |
 | `include/zb_diag.h`, `src/diag.c` | Clock, SRAM, PSRAM, claim and interrupt report, PSRAM pattern test |
 | `include/zb_frame.h`, `src/frame.c` | Pixel doubling and column streaming, device independent |
-| `include/zb_buttons.h`, `src/buttons.c` | Debouncing, device independent |
+| `include/zb_buttons.h`, `src/buttons.c` | Debouncing from edge timestamps, device independent |
+| `include/zb_stack.h`, `src/stack.c` | Stack watermark scan with guard words, device independent |
 | `include/zb_time.h`, `src/time.c` | RTC register decoding and time text, device independent |
 | `include/zb_clockface.h`, `src/clockface.c` | 5 × 7 font and clock screen, device independent |
 | `board_services.cmake` | `zeniba_board_services` Pico SDK INTERFACE library |
@@ -37,7 +39,8 @@ To run the host tests outside Nix:
 ```sh
 cd experiment/board-services
 gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude \
-  src/frame.c src/buttons.c src/time.c src/clockface.c test/host_tests.c -o /tmp/zb-host-tests
+  src/frame.c src/buttons.c src/time.c src/rtc_io.c src/stack.c src/clockface.c \
+  test/host_tests.c -o /tmp/zb-host-tests
 /tmp/zb-host-tests
 ```
 
@@ -59,7 +62,8 @@ All interfaces are C and need no heap. Each service is used from one core, the o
 ```c
 zb_display_status_t zb_display_init(void);
 uint16_t *zb_display_framebuffer(void);                 /* 160 x 120 RGB565, row major */
-bool zb_display_ready(void);                             /* present-ready */
+bool zb_display_ready(void);                             /* present-ready: framebuffer free */
+zb_display_state_t zb_display_state(uint32_t *frame_seq); /* OFF, IDLE, WAIT_TE, STREAMING */
 zb_display_status_t zb_display_present(zb_present_mode_t mode);  /* NOW or VSYNC */
 void zb_display_poll(void);                              /* TE timeout fallback */
 void zb_display_wait(void);
@@ -67,6 +71,10 @@ void zb_display_set_backlight(uint8_t brightness);
 ```
 
 The application draws into a 160 × 120 native-endian RGB565 framebuffer of 38,400 bytes. `zb_display_present` returns at once. The DMA completion interrupt converts the frame one source column at a time into two 960-byte line buffers: it byte-swaps each pixel, doubles it vertically and sends the column twice for horizontal doubling. This produces the 320 × 240 column-major stream that the vendor driver sends in LORES mode. `zb_display_ready()` turns true again when the last byte has left the DMA engine. Until then the interrupt still reads the framebuffer and the caller must not draw. A second `present` call during a transfer returns `ZB_DISPLAY_BUSY` and is counted.
+
+`zb_display_ready()` only says whether the framebuffer may be drawn. It is also false while a VSYNC present waits for TE, when nothing is on the wire yet, and when `zb_display_init` failed. `zb_display_state()` tells these apart: `OFF` (not initialized or init failed), `IDLE`, `WAIT_TE` and `STREAMING`, which runs from the RAMWR command to the DMA completion of the last chunk. It also returns the number of frames started, so two samples with the same number that both read `STREAMING` lie inside one transfer.
+
+The column conversion stores 16-bit values only, so a line buffer needs just the 2-byte alignment of `uint16_t`. A host test converts into a buffer at an odd 16-bit offset under UBSan. In the bench image GCC still merges each pixel pair into one 32-bit `str`, which the Cortex-M33 permits at any alignment in SRAM, so the loop does as many stores as before.
 
 `ZB_PRESENT_VSYNC` waits for a rising edge on the tearing-effect pin before starting. The polarity of TE on this panel is not known yet. If no edge arrives within 50 ms the frame starts anyway and `te_timeouts` counts it, so a wrong guess costs time rather than a hang.
 
@@ -80,7 +88,14 @@ zb_input_event_t zb_input_poll(void);    /* held, pressed, released, first edge 
 uint8_t zb_input_raw(void);
 ```
 
-Buttons use the vendor bit layout: HOME `0x20`, A `0x10`, B `0x08`, C `0x04`, UP `0x02`, DOWN `0x01`. Every button is active low with the internal pull-up, as in the vendor header. A falling edge sets a latch in the interrupt handler. `zb_input_poll` debounces with a 2 ms settle time per button. A latched press whose button is already up again is reported as pressed and released in the same poll, so a short press during a long transfer or callback is not lost. The event carries the interrupt time of the press edge, which gives the press-to-handling latency.
+Buttons use the vendor bit layout: HOME `0x20`, A `0x10`, B `0x08`, C `0x04`, UP `0x02`, DOWN `0x01`. Every button is active low with the internal pull-up, as in the vendor header. The interrupt handler takes both the falling and the rising edge of every button. For each one it reads the level and passes it with a timestamp to the debouncer. The debouncer judges each level by how long it lasted: a down level of at least 2 ms is a press, an up level of at least 2 ms is a release. A level is judged when the next edge ends it or when `zb_input_poll` finds it still in place. So:
+
+- a press and release that both happen between two polls, HOME included, are reported by the next poll, as pressed and released together if the release has settled, or the press now and the release later;
+- a glitch shorter than 2 ms is never reported, whether or not a poll lands inside it, and contact bounce on either edge gives one press and one release;
+- if one interrupt finds both edge latches set, the pulse between them lasted no longer than the interrupt waited and counts as a glitch. `[input] coalesced=` counts these. The rule holds while interrupts on the input core are never masked for 2 ms or more;
+- a poll reports at most one press and one release per button. Further complete presses stay queued for the following polls.
+
+The event carries the time of the edge that started each accepted press, which gives the press-to-handling latency.
 
 ### RTC
 
@@ -90,11 +105,13 @@ zb_rtc_status_t zb_rtc_read(zb_time_t *out);
 zb_rtc_status_t zb_rtc_set(const zb_time_t *t);
 ```
 
-Statuses are `OK`, `UNSET` (oscillator-stop flag set: the time is decoded but must not be trusted, for example by TLS), `INVALID` (non-BCD or impossible date), `IO_ERROR` and `NOT_INITIALIZED`. The service builds on `pimoroni::I2C` and `pimoroni::PCF85063A` from the pinned pimoroni-pico. Reads use the SDK's timeout variants on the vendor bus object, because the vendor `get_datetime` ignores I2C errors and masks the oscillator-stop flag. Writes use the vendor `set_datetime`, which clears the flag, followed by a read-back.
+Statuses are `OK`, `UNSET` (oscillator-stop flag set: the time is decoded but must not be trusted, for example by TLS), `INVALID` (non-BCD or impossible date), `IO_ERROR` and `NOT_INITIALIZED`. The service builds on `pimoroni::I2C` and `pimoroni::PCF85063A` from the pinned pimoroni-pico. Both directions use the SDK's timeout variants on the vendor bus object, at most 5 ms per transfer, through `zb_rtc_io`. The vendor `get_datetime` and `set_datetime` are not linked, and the audit fails if they are: both use the blocking calls, which wait forever if SCL is held low, and drop the I2C result, and `get_datetime` also masks the oscillator-stop flag.
+
+`zb_rtc_set` writes the register address and all seven time registers in one 8-byte transaction with the flag clear. A negative result or fewer than 8 bytes returns `IO_ERROR` at once, with no read-back, because the old time may still read as valid. After a complete write it reads the time back. It returns that read's status (`UNSET` if the flag did not clear), and `IO_ERROR` if a valid read-back is earlier than the written time or more than 2 s later. `[rtc] sets= set_errors=` count the results. Host tests run this against a fake bus that fails, shortens or ignores each transfer.
 
 ### Diagnostics
 
-`zb_diag_collect` and `zb_diag_print` report one `[topic] key=value` line per topic: `clock`, `sram`, `psram`, `claims`, `display-hw`, `display`, `input` and `rtc`. `zb_diag_psram_test` writes and verifies a PSRAM range through the uncached alias at `0x15000000` and reports throughput. It destroys the range, so an integrated image may only run it on PSRAM nothing else uses. `zb_diag_paint_stack` fills the unused core 0 stack so `stack_peak` reports the deepest use.
+`zb_diag_collect` and `zb_diag_print` report one `[topic] key=value` line per topic: `clock`, `sram`, `psram`, `claims`, `display-hw`, `display`, `input` and `rtc`. `zb_diag_psram_test` writes and verifies a PSRAM range through the uncached alias at `0x15000000` and reports throughput. It destroys the range, so an integrated image may only run it on PSRAM nothing else uses. `zb_diag_paint_stack` fills the unused core 0 stack so `stack_peak` reports the deepest use. `[sram] stack_status=` says whether that number is a measurement: `ok`, `unpainted` (painting never ran, no measurement) or `exhausted` (one of the 8 guard words at the bottom of the stack was overwritten, so the stack reached its limit and may have overflowed). Only `ok` is a valid peak.
 
 ## Hardware ownership
 
@@ -107,7 +124,7 @@ The display and input services take only what the vendor display and input code 
 | One DMA channel | Display | `dma_claim_unused_channel`, reported as `display-hw dma=` |
 | `DMA_IRQ_1` | Display | `irq_add_shared_handler`. The handler acknowledges only its own channel. |
 | `IO_IRQ_BANK0`, GPIO21 rising edge | Display (TE) | `gpio_add_raw_irq_handler_masked`. The edge is enabled only while a VSYNC present waits. |
-| `IO_IRQ_BANK0`, GPIO6, 7, 9, 10, 11, 22 falling edge | Input | `gpio_add_raw_irq_handler_masked` |
+| `IO_IRQ_BANK0`, GPIO6, 7, 9, 10, 11, 22 falling and rising edges | Input | `gpio_add_raw_irq_handler_masked` |
 | PWM slice 5 channel A (GPIO26) | Display backlight | |
 | GPIO27, 28, 30, 31, 32 to 39 | Display | CS, DC, WR, RD, D0 to D7 |
 | I2C0 on GPIO4/5 at 400 kHz, GPIO41 | RTC | GPIO41 also powers the panel |
@@ -125,10 +142,10 @@ From the audit of the bench image (`result/memory.txt`):
 | --- | --- | --- |
 | Framebuffer | 38,400 bytes, 160 × 120 RGB565 | 307,200 bytes, 320 × 240 RGBA8888 |
 | Line buffers | 1,920 bytes | 1,920 bytes |
-| Static SRAM, data and bss | 48,060 bytes, including USB stdio and the test app | 486,720 bytes |
+| Static SRAM, data and bss | 48,068 bytes, including USB stdio and the test app | 486,720 bytes |
 | Core 0 stack | 2 KiB reserved by the SDK default | 12 KiB |
 
-The audit fails if the framebuffer or line buffers change size or static SRAM exceeds 64 KiB. Stack and heap peaks need hardware. The `[sram]` line reports them.
+The audit fails if the framebuffer or line buffers change size or static SRAM exceeds 64 KiB. Stack and heap peaks need hardware. The `[sram]` line reports them, with `stack_status` saying whether the stack peak is valid.
 
 ## Timing expected at 250 MHz
 
@@ -141,7 +158,7 @@ These are calculations from the code, not measurements.
 | Column conversion in the interrupt | 120 pixels, a few microseconds, 158 times per frame | `display irq_refill_us_*` |
 | Panel refresh with `FRCTRL2 0x0F` | about 60 Hz per the vendor table | `display te_wait_us_max` |
 | RTC read | 9 bytes at 400 kHz, about 0.25 ms | `rtc read_us_*` |
-| Button settle | 2 ms after the edge | `input latency_us_*` |
+| Button settle | 2 ms after the edge that starts the down level | `input latency_us_*` |
 
 ## Integration interface for P04
 
@@ -180,25 +197,26 @@ Build `nix build .#tufty2350-reference` and flash `result/tufty2350-reference.uf
 ### 3. Run the board-services image
 
 1. `nix build .#tufty2350-boardtest` and record `sha256sum result/zenibaos-boardtest.uf2`.
-2. Hold HOME/BOOT, tap RESET and copy `zenibaos-boardtest.uf2` to `RP2350`. The image covers `0x10000000` to `0x1000bdc8` plus the RP2350-E10 block at `0x10ffff00` that the stock image also carries. The ROMFS and FAT regions are not written.
+2. Hold HOME/BOOT, tap RESET and copy `zenibaos-boardtest.uf2` to `RP2350`. The image covers `0x10000000` to `0x1000c280` plus the RP2350-E10 block at `0x10ffff00` that the stock image also carries. The ROMFS and FAT regions are not written.
 3. Open the serial port within 1.5 s to catch the boot report: `picocom -b 115200 /dev/ttyACM0`, or reconnect and type `diag`.
-4. Set the clock: `time 2026-12-05 13:45:00` (any current UTC time). Expect `[console] rtc set status=ok`.
+4. Set the clock: `time 2026-12-05 13:45:00` (any current UTC time). Expect `[console] rtc set status=ok`. Any other status means the time was not written and verified.
 5. Run through the checks below. Leave it running for at least 60 s so the 10 s reports accumulate.
 6. To return to stock firmware, flash `tufty2350-reference.uf2` or the published `tufty-v3.1.1-micropython.uf2` the same way, then restore the backups if anything is missing.
 
 | Check | What to do | Pass | Log lines |
 | --- | --- | --- | --- |
 | Image and doubling | Look at the screen | "ZENIBA BOARD TEST", date, large time, six button boxes, counters. Square 2 × 2 pixels, no tearing diagonal, white text on black | photo |
-| RTC drawn | Watch for 10 s | Time advances once per second. After `time ...` it is white with `RTC OK` | `[rtc]` |
+| RTC drawn | Watch for 10 s | Time advances once per second. After `time ...` it is white with `RTC OK`, and `set_errors=0` | `[rtc]` |
 | RTC unset | Before step 4 on a fresh or battery-removed badge | Amber time and `RTC UNSET - SET OVER USB` | `[boot] ... rtc=unset` |
-| Button during transfer | Press each button a few times, short and long | A box turns green while held. `[event] ... during_transfer=1` appears for most presses | `[event]`, `[input]`, `[app] presses_during_transfer` |
+| Button during transfer | Press each button a few times, short and long, HOME included | A box turns green while held. Some `[event]` lines show `context=streaming during_transfer=1`, and `[app] presses_streaming` is above 0. Lines with `context=wait-te`, `idle`, `mixed` or `display-off` do not count as handled during a transfer | `[event]`, `[input]`, `[app]` |
+| Short taps | Tap each button as briefly as possible | One press and one release per tap. No press without a matching release. Record `coalesced` | `[event]`, `[input]` |
 | Latency | Same | `latency_us` about 2,000 to 3,000 predicted. Record the value | `[input] latency_us_max` |
 | Frame timing | Read a 10 s report | `frame_us_min` at least 7,400. `te_timeouts=0` | `[display]` |
 | TE | Same | `te_waits` grows with `frames`, `te_wait_us_max` below about 17,000 | `[display]` |
 | PSRAM | Boot report, and `psram` | `[psram] available=1 size=8388608`, `[psram-test] ... errors=0` | `[psram]`, `[psram-test]` |
 | Clock | Boot report | `[clock] sys_hz=250000000 vreg_mv=1200` | `[clock]` |
 | Claims | Boot report | `pio1_sm` has one bit, `pio_gpio_base=0,16,0`, one DMA bit, `irq_dma1=1 irq_bank0=1` | `[claims]`, `[display-hw]` |
-| Memory | After 60 s | `stack_peak` below 2,048, `heap_used` small | `[sram]` |
+| Memory | After 60 s | `stack_status=ok`, `stack_peak` recorded, `heap_used` small. `exhausted` or `unpainted` fails the check | `[sram]` |
 
 If `te_timeouts` grows with every frame, the TE edge never arrives. Record that, since it settles the polarity question, and note that the frames still present.
 
@@ -210,9 +228,9 @@ These stay pending until an authorized run on a retail Tufty records them.
 2. Board-services image shows a correct picture: byte order, color inversion, orientation, 2 × 2 doubling.
 3. TE polarity and whether edge-triggered VSYNC avoids tearing.
 4. Frame time, interrupt conversion cost and TE wait at 250 MHz.
-5. A button press handled while a frame transfer is active, with its latency.
-6. RTC read and set, and the oscillator-stop flag after battery removal.
+5. A button press handled while a frame transfer is active (`context=streaming`), with its latency, and short taps on every button including HOME.
+6. RTC read and verified set, and the oscillator-stop flag after battery removal.
 7. PSRAM size, pattern test errors and uncached throughput.
 8. The run-time PIO state machine, DMA channel and interrupt core.
-9. Core 0 stack and heap peaks.
+9. Core 0 stack peak with `stack_status=ok`, and heap peak.
 10. Display and radio together. This image does not start CYW43, so P04 or P07 records coexistence once both run in one image.

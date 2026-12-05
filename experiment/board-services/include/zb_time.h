@@ -43,6 +43,8 @@ zb_rtc_status_t zb_rtc_decode(const uint8_t regs[ZB_RTC_TIME_REGS], zb_time_t *o
 void zb_rtc_encode(const zb_time_t *t, uint8_t regs[ZB_RTC_TIME_REGS]);
 
 bool zb_time_valid(const zb_time_t *t);
+// Seconds since 2000-01-01 00:00:00. t must be valid.
+uint32_t zb_time_to_seconds(const zb_time_t *t);
 uint8_t zb_weekday(uint16_t year, uint8_t month, uint8_t day);
 
 // "YYYY-MM-DD HH:MM:SS". Fills the weekday. Returns false on any error.

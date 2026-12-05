@@ -18,37 +18,38 @@
 #define PIN_UP 11u
 #define PIN_HOME 22u
 
-static const struct {
-    uint8_t pin;
-    uint8_t bit;
-} buttons[ZB_BUTTON_COUNT] = {
-    {PIN_DOWN, ZB_BUTTON_DOWN}, {PIN_UP, ZB_BUTTON_UP}, {PIN_C, ZB_BUTTON_C},
-    {PIN_B, ZB_BUTTON_B},       {PIN_A, ZB_BUTTON_A},   {PIN_HOME, ZB_BUTTON_HOME},
+// Indexed by ZB_BUTTON_* bit number.
+static const uint8_t button_pins[ZB_BUTTON_COUNT] = {
+    PIN_DOWN, PIN_UP, PIN_C, PIN_B, PIN_A, PIN_HOME,
 };
 
 #define BUTTON_GPIO_MASK                                                                     \
     ((1u << PIN_DOWN) | (1u << PIN_A) | (1u << PIN_B) | (1u << PIN_C) | (1u << PIN_UP) | \
      (1u << PIN_HOME))
+#define BUTTON_EDGES (GPIO_IRQ_EDGE_FALL | GPIO_IRQ_EDGE_RISE)
 
+// Shared with the interrupt handler. zb_input_poll touches it only with
+// interrupts disabled on this core.
 static zb_debounce_t debounce;
-static volatile uint8_t latched_edges;
-static volatile uint32_t edge_us[ZB_BUTTON_COUNT];  // first edge per button since the last poll
-static uint8_t tracked;                              // buttons with a press edge not yet reported
-static uint32_t tracked_us[ZB_BUTTON_COUNT];
 static zb_input_stats_t stats;
 static uint32_t last_poll_us;
 static bool initialized;
 
 static void __isr input_gpio_irq(void) {
     for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
-        uint pin = buttons[i].pin;
-        if (gpio_get_irq_event_mask(pin) & GPIO_IRQ_EDGE_FALL) {
-            gpio_acknowledge_irq(pin, GPIO_IRQ_EDGE_FALL);
-            if (!(latched_edges & buttons[i].bit)) {
-                edge_us[i] = time_us_32();
-            }
-            latched_edges |= buttons[i].bit;
-            stats.edges++;
+        uint pin = button_pins[i];
+        uint32_t events = gpio_get_irq_event_mask(pin) & BUTTON_EDGES;
+        if (!events) {
+            continue;
+        }
+        gpio_acknowledge_irq(pin, events);
+        // Read the level after acknowledging, so an edge in between raises the
+        // interrupt again instead of being lost.
+        bool down = !gpio_get(pin);
+        zb_debounce_edge(&debounce, i, down, time_us_32());
+        stats.edges++;
+        if (events == BUTTON_EDGES) {
+            stats.coalesced++;
         }
     }
 }
@@ -57,8 +58,8 @@ uint8_t zb_input_raw(void) {
     uint32_t levels = (uint32_t)gpio_get_all();
     uint8_t pressed = 0;
     for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
-        if (!(levels & (1u << buttons[i].pin))) {
-            pressed |= buttons[i].bit;
+        if (!(levels & (1u << button_pins[i]))) {
+            pressed |= zb_button_bit(i);
         }
     }
     return pressed;
@@ -69,7 +70,7 @@ void zb_input_init(void) {
         return;
     }
     for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
-        uint pin = buttons[i].pin;
+        uint pin = button_pins[i];
         gpio_init(pin);
         gpio_set_dir(pin, GPIO_IN);
         gpio_pull_up(pin);
@@ -77,32 +78,24 @@ void zb_input_init(void) {
     // Let the pull-ups settle before the first read.
     busy_wait_us_32(50);
     uint32_t now = time_us_32();
-    zb_debounce_init(&debounce, zb_input_raw(), now);
+    zb_debounce_init(&debounce, zb_input_raw(), now, ZB_BUTTON_SETTLE_US);
     last_poll_us = now;
     stats.gpio_mask = BUTTON_GPIO_MASK;
 
     gpio_add_raw_irq_handler_masked(BUTTON_GPIO_MASK, input_gpio_irq);
     for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
-        gpio_acknowledge_irq(buttons[i].pin, GPIO_IRQ_EDGE_FALL);
-        gpio_set_irq_enabled(buttons[i].pin, GPIO_IRQ_EDGE_FALL, true);
+        gpio_acknowledge_irq(button_pins[i], BUTTON_EDGES);
+        gpio_set_irq_enabled(button_pins[i], BUTTON_EDGES, true);
     }
     irq_set_enabled(IO_IRQ_BANK0, true);
     initialized = true;
 }
 
 zb_input_event_t zb_input_poll(void) {
-    uint32_t edge_copy[ZB_BUTTON_COUNT];
+    zb_input_event_t ev = {0};
     uint32_t save = save_and_disable_interrupts();
-    uint8_t edges = latched_edges;
-    for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
-        edge_copy[i] = edge_us[i];
-    }
-    latched_edges = 0;
-    restore_interrupts(save);
-
-    zb_input_event_t ev = {.now_us = time_us_32()};
-    uint8_t was_stable = debounce.stable;
-    ev.buttons = zb_debounce_step(&debounce, zb_input_raw(), edges, ev.now_us, ZB_BUTTON_SETTLE_US);
+    ev.now_us = time_us_32();
+    ev.buttons = zb_debounce_poll(&debounce, zb_input_raw(), ev.now_us);
 
     uint32_t gap = ev.now_us - last_poll_us;
     if (gap > stats.max_poll_gap_us) {
@@ -113,32 +106,22 @@ zb_input_event_t zb_input_poll(void) {
 
     bool have_first = false;
     for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
-        uint8_t bit = buttons[i].bit;
-        // Only an edge on a released button starts a press. Edges on a held
-        // button are release bounce.
-        if ((edges & bit) && !(was_stable & bit) && !(tracked & bit)) {
-            tracked |= bit;
-            tracked_us[i] = edge_copy[i];
+        if (!(ev.buttons.pressed & zb_button_bit(i))) {
+            continue;
         }
-        if (ev.buttons.pressed & bit) {
-            stats.presses++;
-            if (tracked & bit) {
-                uint32_t latency = ev.now_us - tracked_us[i];
-                stats.last_latency_us = latency;
-                if (latency > stats.max_latency_us) {
-                    stats.max_latency_us = latency;
-                }
-                if (!have_first || (int32_t)(tracked_us[i] - ev.first_edge_us) < 0) {
-                    ev.first_edge_us = tracked_us[i];
-                    have_first = true;
-                }
-            }
-            tracked &= (uint8_t)~bit;
-        } else if ((tracked & bit) && !(debounce.pending & bit) && !(debounce.raw & bit)) {
-            // The edge was noise that never became a press.
-            tracked &= (uint8_t)~bit;
+        uint32_t edge = ev.buttons.press_edge_us[i];
+        uint32_t latency = ev.now_us - edge;
+        stats.presses++;
+        stats.last_latency_us = latency;
+        if (latency > stats.max_latency_us) {
+            stats.max_latency_us = latency;
+        }
+        if (!have_first || (int32_t)(edge - ev.first_edge_us) < 0) {
+            ev.first_edge_us = edge;
+            have_first = true;
         }
     }
+    restore_interrupts(save);
     return ev;
 }
 

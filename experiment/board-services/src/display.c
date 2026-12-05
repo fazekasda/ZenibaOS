@@ -96,6 +96,7 @@ static zb_display_resources_t resources;
 static zb_display_stats_t stats;
 static uint32_t frame_start_us;
 static uint32_t te_armed_us;
+static volatile uint32_t frames_started;
 
 static inline void wait_pio_stalled(void) {
     uint32_t mask = 1u << (sm + PIO_FDEBUG_TXSTALL_LSB);
@@ -151,6 +152,7 @@ static void begin_frame(void) {
     gpio_put(PIN_DC, 1);
 
     frame_start_us = time_us_32();
+    frames_started++;
     zb_stream_begin(&stream, framebuffer, linebuf[0], linebuf[1]);
     state = STATE_STREAMING;
     start_chunk(zb_stream_next(&stream));
@@ -352,6 +354,27 @@ zb_display_status_t zb_display_init(void) {
 
 bool zb_display_ready(void) {
     return state == STATE_IDLE;
+}
+
+zb_display_state_t zb_display_state(uint32_t *frame_seq) {
+    uint32_t save = save_and_disable_interrupts();
+    state_t s = state;
+    uint32_t seq = frames_started;
+    restore_interrupts(save);
+    if (frame_seq) {
+        *frame_seq = seq;
+    }
+    switch (s) {
+    case STATE_IDLE:
+        return ZB_DISPLAY_STATE_IDLE;
+    case STATE_WAIT_TE:
+        return ZB_DISPLAY_STATE_WAIT_TE;
+    case STATE_STREAMING:
+        return ZB_DISPLAY_STATE_STREAMING;
+    case STATE_UNINIT:
+        break;
+    }
+    return ZB_DISPLAY_STATE_OFF;
 }
 
 uint16_t *zb_display_framebuffer(void) {

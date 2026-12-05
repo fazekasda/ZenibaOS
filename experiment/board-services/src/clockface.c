@@ -200,8 +200,8 @@ void zb_clockface_render(uint16_t *fb, const zb_clockface_t *s) {
 
     p = put_str(line, "IN ");
     p = put_u32(p, s->presses);
-    p = put_str(p, " BUSY ");
-    p = put_u32(p, s->presses_busy);
+    p = put_str(p, " DMA ");
+    p = put_u32(p, s->presses_by_context[ZB_PRESS_STREAMING]);
     *p = '\0';
     centered(fb, 94, line, 1, grey);
 
@@ -209,4 +209,52 @@ void zb_clockface_render(uint16_t *fb, const zb_clockface_t *s) {
     p = put_u32(p, s->frames);
     *p = '\0';
     centered(fb, 106, line, 1, grey);
+}
+
+zb_press_context_t zb_press_context(zb_display_state_t before, uint32_t seq_before,
+                                    zb_display_state_t after, uint32_t seq_after) {
+    if (before != after || seq_before != seq_after) {
+        return ZB_PRESS_MIXED;
+    }
+    switch (before) {
+    case ZB_DISPLAY_STATE_OFF:
+        return ZB_PRESS_DISPLAY_OFF;
+    case ZB_DISPLAY_STATE_IDLE:
+        return ZB_PRESS_IDLE;
+    case ZB_DISPLAY_STATE_WAIT_TE:
+        return ZB_PRESS_WAIT_TE;
+    case ZB_DISPLAY_STATE_STREAMING:
+        return ZB_PRESS_STREAMING;
+    }
+    return ZB_PRESS_MIXED;
+}
+
+const char *zb_press_context_name(zb_press_context_t context) {
+    switch (context) {
+    case ZB_PRESS_DISPLAY_OFF:
+        return "display-off";
+    case ZB_PRESS_IDLE:
+        return "idle";
+    case ZB_PRESS_WAIT_TE:
+        return "wait-te";
+    case ZB_PRESS_STREAMING:
+        return "streaming";
+    case ZB_PRESS_MIXED:
+        return "mixed";
+    case ZB_PRESS_CONTEXTS:
+        break;
+    }
+    return "?";
+}
+
+void zb_clockface_count_presses(zb_clockface_t *s, uint8_t pressed, zb_press_context_t context) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
+        n += (pressed >> i) & 1u;
+    }
+    if (n == 0 || (unsigned)context >= ZB_PRESS_CONTEXTS) {
+        return;
+    }
+    s->presses += n;
+    s->presses_by_context[context] += n;
 }

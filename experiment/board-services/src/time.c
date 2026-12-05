@@ -79,6 +79,18 @@ void zb_rtc_encode(const zb_time_t *t, uint8_t regs[ZB_RTC_TIME_REGS]) {
     regs[6] = bcd_encode((unsigned)(t->year - 2000u));
 }
 
+uint32_t zb_time_to_seconds(const zb_time_t *t) {
+    uint32_t days = 0;
+    for (uint16_t y = 2000; y < t->year; y++) {
+        days += leap(y) ? 366u : 365u;
+    }
+    for (uint8_t m = 1; m < t->month; m++) {
+        days += days_in_month(t->year, m);
+    }
+    days += (uint32_t)t->day - 1u;
+    return ((days * 24u + t->hour) * 60u + t->minute) * 60u + t->second;
+}
+
 static bool digits(const char *s, unsigned n, unsigned *out) {
     unsigned v = 0;
     for (unsigned i = 0; i < n; i++) {
