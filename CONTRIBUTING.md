@@ -36,6 +36,8 @@ nix develop -c cargo test --manifest-path firmware/Cargo.toml
 
 The board services for the lifecycle experiment have their own bench image and host tests. `nix build .#tufty2350-boardtest` builds the image, and `nix flake check` runs the `board-services-tests` and `tufty2350-boardtest` checks. The [board services notes](docs/board-services.md) list the interfaces, the hardware they claim and the bench steps.
 
+Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](docs/paced-transfer-fixture.md) serves the controlled download for the lifecycle experiment. `nix flake check` runs its tests.
+
 ## Sending a change
 
 1. Create a topic branch from the current `main`. Describe the problem in an issue or pull request. For hardware-specific behavior, include the board model and the firmware revision.
