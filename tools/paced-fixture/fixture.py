@@ -12,12 +12,14 @@ Subcommands:
   serve     run the paced HTTPS server
   fetch     download from the server with certificate verification
   manifest  print the expected size and digest for a body
-  rtc       print a MicroPython snippet that sets the Tufty RTC
+  rtc       print MicroPython that sets and verifies both Tufty clocks
+  rtc-state compare the badge's reported clocks with the host's UTC clock
 """
 
 from __future__ import annotations
 
 import argparse
+import calendar
 import hashlib
 import http.client
 import json
@@ -637,14 +639,44 @@ class Fetcher:
 
 
 # ---------------------------------------------------------------------------
-# Tufty RTC (PCF85063A) time registers
+# Tufty clocks: RP2350 AON timer (machine.RTC) and PCF85063A
+#
+# Stock Tufty 3.1.1 (pimoroni/micropython bw-1.29.0-gc, 41d1e00) has two
+# clocks. mbedTLS reads the RP2350 AON timer through machine.RTC, so that one
+# decides certificate validity. main.c restarts it at 2021-01-01 on every hard
+# reset or wake from off. The PCF85063A keeps time across resets. At boot the
+# stock badgeware/rtc.py copies the AON time into the PCF85063A when the AON
+# year is 2025 or later, otherwise copies the PCF85063A into the AON timer
+# when its year is 2025 or later. Setting only the PCF85063A therefore leaves
+# TLS on the wrong time until a hard reset, and a soft reset can copy the stale
+# AON time back over it. The snippets below set and check both.
+#
+# Tuple and weekday conventions in those sources:
+#   machine.RTC().datetime(): (year, month, day, weekday, hour, minute, second, subsecond),
+#       weekday Monday = 0 on read and ignored on write.
+#   PCF85063A register 0x08: weekday 0-6, Sunday = 0 in Pimoroni's driver,
+#       which converts with (dotw + 6) % 7 on read and (weekday + 1) % 7 on write.
+#   pcf85063a.PCF85063A.datetime(): (year, month, day, hour, minute, second, weekday),
+#       weekday Monday = 0.
 
 RTC_I2C_ADDRESS = 0x51
+RTC_CONTROL_1_REGISTER = 0x00
 RTC_SECONDS_REGISTER = 0x04
+RTC_CONTROL_1_STOP = 0x20
+RTC_CONTROL_1_12_HOUR = 0x02
+RTC_OS_FLAG = 0x80
+# A pasted snippet reads the clocks back a few milliseconds after setting
+# them. Allow for slow I2C and a second boundary between the two reads.
+RTC_SET_TOLERANCE_S = 2
 
 
 def _bcd(value: int) -> int:
     return ((value // 10) << 4) | (value % 10)
+
+
+def _check_rtc_year(when: time.struct_time) -> None:
+    if not 2000 <= when.tm_year <= 2099:
+        raise ValueError("PCF85063A stores years 2000-2099")
 
 
 def rtc_registers(when: time.struct_time) -> bytes:
@@ -654,8 +686,7 @@ def rtc_registers(when: time.struct_time) -> bytes:
     days, weekdays (0 = Sunday), months, years since 2000. All BCD except
     the weekday.
     """
-    if not 2000 <= when.tm_year <= 2099:
-        raise ValueError("PCF85063A stores years 2000-2099")
+    _check_rtc_year(when)
     weekday = (when.tm_wday + 1) % 7  # struct_time: Monday = 0
     return bytes([
         _bcd(when.tm_sec % 60), _bcd(when.tm_min), _bcd(when.tm_hour), _bcd(when.tm_mday),
@@ -663,17 +694,123 @@ def rtc_registers(when: time.struct_time) -> bytes:
     ])  # fmt: skip
 
 
+def machine_rtc_tuple(when: time.struct_time) -> tuple[int, ...]:
+    """machine.RTC().datetime() argument for a UTC time (weekday Monday = 0)."""
+    _check_rtc_year(when)
+    return (when.tm_year, when.tm_mon, when.tm_mday, when.tm_wday, when.tm_hour, when.tm_min, when.tm_sec % 60, 0)
+
+
+# Shared by both snippets. Plain MicroPython: no f-strings with format specs,
+# no datetime module, no time.mktime (its argument differs from CPython).
+_RTC_PRELUDE = """\
+import time
+from machine import I2C, Pin, RTC
+Pin(41, Pin.OUT, value=1)  # POWER_EN feeds the I2C devices
+time.sleep_ms(10)
+i2c = I2C(0, sda=Pin(4), scl=Pin(5), freq=400_000)
+def _days(y, m, d):
+    if m < 3:
+        y -= 1
+        m += 12
+    return 365 * y + y // 4 - y // 100 + y // 400 + (153 * (m - 3) + 2) // 5 + d
+def _secs(t):
+    return ((_days(t[0], t[1], t[2]) * 24 + t[3]) * 60 + t[4]) * 60 + t[5]
+def _wday(t):  # Monday = 0
+    return (_days(t[0], t[1], t[2]) + 1) % 7
+def _iso(t):
+    return "%04d-%02d-%02dT%02d:%02d:%02dZ" % t
+def _dec(b):
+    return (b >> 4) * 10 + (b & 0x0F)
+def _clocks():
+    ctrl = i2c.readfrom_mem(0x51, 0x00, 1)[0]
+    r = i2c.readfrom_mem(0x51, 0x04, 7)
+    d = RTC().datetime()
+    ext = (2000 + _dec(r[6]), _dec(r[5] & 0x1F), _dec(r[3] & 0x3F), _dec(r[2] & 0x3F), _dec(r[1] & 0x7F), _dec(r[0] & 0x7F))
+    aon = (d[0], d[1], d[2], d[4], d[5], d[6])
+    return ctrl, r, ext, aon, d[3]
+"""
+
+
 def rtc_snippet(when: time.struct_time) -> str:
+    """MicroPython that sets both Tufty clocks to `when` (UTC) and verifies them.
+
+    It prints `RTC_OK ...` on success and raises RuntimeError with
+    `RTC_FAIL ...` otherwise.
+    """
     regs = "bytes([" + ", ".join(f"0x{b:02x}" for b in rtc_registers(when)) + "])"
+    target = (when.tm_year, when.tm_mon, when.tm_mday, when.tm_hour, when.tm_min, when.tm_sec % 60)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", when)
     return (
-        f"# Sets the Tufty PCF85063A to {stamp} (UTC).\n"
-        "from machine import I2C, Pin\n"
-        "Pin(41, Pin.OUT, value=1)  # POWER_EN feeds the I2C devices\n"
-        "i2c = I2C(0, sda=Pin(4), scl=Pin(5), freq=400_000)\n"
+        f"# Sets both Tufty clocks to {stamp} (UTC) and checks them.\n"
+        "# machine.RTC is the RP2350 AON timer that TLS reads. The PCF85063A keeps time across resets.\n"
+        + _RTC_PRELUDE
+        + f"TARGET = {target!r}\n"
+        "ctrl = i2c.readfrom_mem(0x51, 0x00, 1)[0]\n"
+        "if ctrl & 0x22:\n"
+        "    raise RuntimeError('RTC_FAIL PCF85063A control_1=0x%02x: STOP or 12-hour mode set' % ctrl)\n"
+        f"RTC().datetime({machine_rtc_tuple(when)!r})\n"
         f"i2c.writeto_mem(0x{RTC_I2C_ADDRESS:02x}, 0x{RTC_SECONDS_REGISTER:02x}, {regs})\n"
-        f"print(i2c.readfrom_mem(0x{RTC_I2C_ADDRESS:02x}, 0x{RTC_SECONDS_REGISTER:02x}, 7))\n"
+        "ctrl, r, ext, aon, aon_wday = _clocks()\n"
+        "errors = []\n"
+        "if r[0] & 0x80:\n"
+        "    errors.append('PCF85063A oscillator-stop flag still set')\n"
+        "if r[4] != (_wday(ext) + 1) % 7:\n"
+        "    errors.append('PCF85063A weekday %d, expected %d (Sunday = 0)' % (r[4], (_wday(ext) + 1) % 7))\n"
+        "if aon_wday != _wday(aon):\n"
+        "    errors.append('machine.RTC weekday %d, expected %d (Monday = 0)' % (aon_wday, _wday(aon)))\n"
+        "for name, t in (('machine.RTC', aon), ('PCF85063A', ext)):\n"
+        "    lag = _secs(t) - _secs(TARGET)\n"
+        f"    if not 0 <= lag <= {RTC_SET_TOLERANCE_S}:\n"
+        "        errors.append('%s reads %s, %d s from target' % (name, _iso(t), lag))\n"
+        f"if abs(_secs(aon) - _secs(ext)) > {RTC_SET_TOLERANCE_S}:\n"
+        "    errors.append('clocks disagree by %d s' % (_secs(aon) - _secs(ext)))\n"
+        "if errors:\n"
+        "    raise RuntimeError('RTC_FAIL ' + '; '.join(errors))\n"
+        "print('RTC_OK machine.RTC=%s PCF85063A=%s' % (_iso(aon), _iso(ext)))\n"
     )
+
+
+def rtc_check_snippet() -> str:
+    """Read-only MicroPython that reports both Tufty clocks.
+
+    Prints one `RTC_STATE {...}` line. The badge has no reference clock, so
+    the host compares the times with its own UTC clock.
+    """
+    return (
+        "# Reads both Tufty clocks without changing them.\n"
+        + _RTC_PRELUDE
+        + "ctrl, r, ext, aon, aon_wday = _clocks()\n"
+        "print('RTC_STATE {\"machine_rtc\": \"%s\", \"pcf85063a\": \"%s\", \"skew_s\": %d, "
+        "\"os_flag\": %d, \"control_1\": %d}' % (_iso(aon), _iso(ext), _secs(aon) - _secs(ext), "
+        "(r[0] >> 7) & 1, ctrl))\n"
+    )
+
+
+def parse_rtc_state(line: str, host_time: float | None = None) -> dict:
+    """Decode an `RTC_STATE` line and compare it with the host's UTC clock.
+
+    Positive offsets mean the badge clock is ahead of the host. `trusted`
+    is true only when both clocks agree with the host within the backdate
+    window and the oscillator ran continuously.
+    """
+    prefix = "RTC_STATE "
+    start = line.find(prefix)
+    if start < 0:
+        raise ValueError("no RTC_STATE line")
+    state = json.loads(line[start + len(prefix):].strip())
+    host = time.time() if host_time is None else host_time
+    for key in ("machine_rtc", "pcf85063a"):
+        seconds = calendar.timegm(time.strptime(state[key], "%Y-%m-%dT%H:%M:%SZ"))
+        state[f"{key}_offset_s"] = round(seconds - host, 1)
+    state["stopped"] = bool(state["control_1"] & RTC_CONTROL_1_STOP)
+    state["trusted"] = (
+        not state["os_flag"]
+        and not state["stopped"]
+        and not state["control_1"] & RTC_CONTROL_1_12_HOUR
+        and all(abs(state[f"{k}_offset_s"]) < BACKDATE_SECONDS for k in ("machine_rtc", "pcf85063a"))
+    )
+    return state
+
 
 
 # ---------------------------------------------------------------------------
@@ -742,9 +879,19 @@ def cmd_fetch(args) -> int:
 
 
 def cmd_rtc(args) -> int:
+    if args.check:
+        print(rtc_check_snippet(), end="")
+        return 0
     when = time.gmtime(time.time() + args.lead) if args.at is None else time.strptime(args.at, "%Y-%m-%dT%H:%M:%SZ")
     print(rtc_snippet(when), end="")
     return 0
+
+
+def cmd_rtc_state(args) -> int:
+    line = args.line if args.line is not None else sys.stdin.read()
+    state = parse_rtc_state(line)
+    print(json.dumps(state, indent=2))
+    return 0 if state["trusted"] else 1
 
 
 def cmd_manifest(args) -> int:
@@ -785,10 +932,15 @@ def main(argv=None) -> int:
     p.add_argument("--interval-ms", type=int, default=DEFAULT_INTERVAL_MS)
     p.set_defaults(func=cmd_fetch)
 
-    p = sub.add_parser("rtc", help="print a MicroPython snippet that sets the Tufty RTC to UTC")
+    p = sub.add_parser("rtc", help="print MicroPython that sets and verifies both Tufty clocks in UTC")
     p.add_argument("--lead", type=float, default=0, help="seconds to add to the current time")
     p.add_argument("--at", help="explicit UTC time, YYYY-MM-DDTHH:MM:SSZ")
+    p.add_argument("--check", action="store_true", help="print a read-only snippet that reports both clocks")
     p.set_defaults(func=cmd_rtc)
+
+    p = sub.add_parser("rtc-state", help="compare an RTC_STATE line from the badge with the host clock")
+    p.add_argument("line", nargs="?", help="the RTC_STATE line (default: read stdin)")
+    p.set_defaults(func=cmd_rtc_state)
 
     p = sub.add_parser("manifest", help="print expected size and digest")
     _add_body_args(p)

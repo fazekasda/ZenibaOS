@@ -14,9 +14,11 @@ python3 tools/paced-fixture/fixture.py serve --log fixture-events.jsonl
 python3 tools/paced-fixture/fixture.py fetch --hostname zeniba-fixture.test --connect 127.0.0.1 --id run-001
 python3 tools/paced-fixture/fixture.py manifest --size 65536
 python3 tools/paced-fixture/fixture.py rtc --lead 2
+python3 tools/paced-fixture/fixture.py rtc --check
+python3 tools/paced-fixture/fixture.py rtc-state 'RTC_STATE {...}'
 ```
 
-`certs` writes test keys and certificates to the state directory. `serve` listens on port 8443 on all interfaces and prints one JSON event per line. `fetch` downloads with certificate verification, hashes the body as it arrives and compares it with the manifest. `rtc` prints a MicroPython snippet that sets the badge clock (see [Setting the Tufty RTC](#setting-the-tufty-rtc)).
+`certs` writes test keys and certificates to the state directory. `serve` listens on port 8443 on all interfaces and prints one JSON event per line. `fetch` downloads with certificate verification, hashes the body as it arrives and compares it with the manifest. `rtc` prints MicroPython that sets both badge clocks and checks them. `rtc --check` prints a read-only snippet that reports them, and `rtc-state` compares that report with the host clock (see [Setting the Tufty clocks](#setting-the-tufty-clocks)).
 
 `tools/paced-fixture/demo.sh` runs the whole sequence on loopback with throwaway certificates, then repeats a request and checks that the server counted it twice. The unit tests run under `nix flake check` as `checks.<system>.paced-fixture`, or directly:
 
@@ -110,32 +112,86 @@ An `--ip` entry adds an IP address SAN, which works for host-side testing. Wheth
 
 The host firewall must allow inbound TCP on the chosen port (8443 by default).
 
-## Setting the Tufty RTC
+## Setting the Tufty clocks
 
-Certificate checks compare the certificate's validity window against the badge's clock. Tufty keeps time in a PCF85063A at I2C address 0x51 on I2C0 (GPIO4 SDA, GPIO5 SCL). GPIO41 `POWER_EN` must be high before the RTC answers ([hardware study](hardware.md#power-and-sleep)). Set the clock to UTC, because certificate times are UTC.
+Certificate checks compare the certificate's validity window against the badge's clock. Tufty has two clocks, and the TLS stack reads only one of them. Set both to UTC, because certificate times are UTC.
 
-`certs` backdates `notBefore` by one hour, so a clock up to an hour slow still validates a fresh certificate. An unset clock fails validation, which is the case P07 tests.
+| Clock | Read by | Survives a reset | Time source |
+| --- | --- | --- | --- |
+| RP2350 always-on timer (`machine.RTC`) | mbedTLS, `time.time()`, `time.localtime()` | No. `main.c` restarts it at 2021-01-01 on every hard reset and wake from off. | 1 kHz tick derived from the RP2350 crystal oscillator (`aon_timer_start` selects XOSC) |
+| PCF85063A at I2C 0x51 on I2C0 (GPIO4 SDA, GPIO5 SCL) | stock `badgeware.rtc`, alarms and wake | Yes, while the battery holds | its own 32.768 kHz crystal |
 
-Until ZenibaOS provides an RTC interface (P02) and a settings screen (U03), set the clock from a MicroPython REPL on a firmware that exposes `machine.I2C`, such as the stock Tufty 3.1.1 image or the P01 reference build:
+GPIO41 `POWER_EN` must be high before the PCF85063A answers ([hardware study](hardware.md#power-and-sleep)).
+
+### What the stock 3.1.1 image does
+
+These findings come from the sources at the commits Tufty 3.1.1 builds from: [pimoroni/tufty2350 v3.1.1](https://github.com/pimoroni/tufty2350/tree/v3.1.1) (`ee84772`), [pimoroni/micropython `bw-1.29.0-gc`](https://github.com/pimoroni/micropython/tree/41d1e00) (`41d1e00`), [pimoroni-pico `f5ad524`](https://github.com/pimoroni/pimoroni-pico/tree/f5ad5244cff915d69cacd006fd3ccd71935b591e) for the PCF85063A driver, and the pico-sdk submodule `98a542c`.
+
+- **mbedTLS reads the always-on timer.** `ports/rp2/mbedtls/mbedtls_config_port.h` sets `MBEDTLS_PLATFORM_TIME_MACRO` to `rp2_rtctime_seconds`, which returns `aon_timer_get_time()`. A PCF85063A that holds the right time does not help TLS until something copies it across.
+- **Boot copies one clock into the other.** `boot.py` imports `badgeware`, which runs `modules/common/badgeware/rtc.py`. If the always-on year is 2025 or later, it writes that time into the PCF85063A. Otherwise, if the PCF85063A year is 2025 or later, it copies the PCF85063A into the always-on timer. After a hard reset the always-on timer reads 2021, so the PCF85063A wins. After a soft reset (Ctrl-D) the always-on timer keeps running and overwrites the PCF85063A. Setting only one clock is therefore undone or ignored, depending on the reset.
+- **Tuple order and weekday differ between interfaces.**
+  - `machine.RTC().datetime()` uses `(year, month, day, weekday, hour, minute, second, subsecond)`. It returns weekday Monday = 0 and ignores the weekday on write, computing it from the date.
+  - `pcf85063a.PCF85063A.datetime()` uses `(year, month, day, hour, minute, second, weekday)` with Monday = 0. The driver stores the weekday register as Sunday = 0. It converts with `(weekday + 1) % 7` on write and `(register + 6) % 7` on read.
+  - The chip itself does not check the weekday. It only increments it at midnight.
+- **The stock Clock app writes local time.** Its NTP sync (button B, or automatically when the year reads 2021 or earlier) passes the result through its daylight-saving table and writes local time into both clocks. TLS then runs off by the configured UTC offset. After using the Clock app, run the snippet below again. `badgeware.rtc.time_from_ntp()`, used by the ISS tracker, stays in UTC.
+- **Neither clock's drift has been measured.** The always-on timer runs at the RP2350 crystal's accuracy, but every hard reset and wake from off discards its time. The PCF85063A's accuracy depends on its crystal and the offset register, which stock code never sets. A crystal that is off by 20 ppm drifts 1.7 s a day.
+
+### Setting both clocks
+
+Until ZenibaOS provides an RTC interface (P02) and a settings screen (U03), set the clocks from a MicroPython REPL on a firmware that exposes `machine.I2C` and `machine.RTC`, such as the stock Tufty 3.1.1 image or the P01 reference build:
 
 ```sh
 python3 tools/paced-fixture/fixture.py rtc --lead 5
 ```
 
-This prints a snippet with the current UTC time plus five seconds of lead, so there is time to paste it:
+This prints a snippet for the current UTC time plus five seconds of lead, giving you time to paste it. The snippet defines functions, so enter it in paste mode: press Ctrl-E, paste, then press Ctrl-D. `--at 2026-12-05T13:07:09Z` sets a fixed time instead. The snippet:
 
-```python
-# Sets the Tufty PCF85063A to 2026-12-05T13:07:09Z (UTC).
-from machine import I2C, Pin
-Pin(41, Pin.OUT, value=1)  # POWER_EN feeds the I2C devices
-i2c = I2C(0, sda=Pin(4), scl=Pin(5), freq=400_000)
-i2c.writeto_mem(0x51, 0x04, bytes([0x09, 0x07, 0x13, 0x05, 0x06, 0x12, 0x26]))
-print(i2c.readfrom_mem(0x51, 0x04, 7))
+1. Raises GPIO41 and opens I2C0 at 400 kHz.
+2. Reads PCF85063A control register 0x00 and stops without writing if the STOP bit (0x20) or 12-hour mode (0x02) is set.
+3. Sets `machine.RTC` with weekday Monday = 0, for example `RTC().datetime((2026, 12, 5, 5, 13, 7, 9, 0))`.
+4. Writes PCF85063A registers 0x04 to 0x0A, for example `bytes([0x09, 0x07, 0x13, 0x05, 0x06, 0x12, 0x26])`. The bytes hold seconds, minutes, hours, day, weekday (0 is Sunday), month and year since 2000. All except the weekday are BCD. Writing the seconds register clears bit 7, the oscillator-stop flag.
+5. Reads both clocks back. Each must be 0 to 2 s past the target, the two must agree within 2 s, the oscillator-stop flag must be clear, and both weekdays must match the date. It prints `RTC_OK machine.RTC=... PCF85063A=...` or raises `RuntimeError('RTC_FAIL ...')` naming each mismatch.
+
+The readback cannot tell whether the target itself was right, for example if you pasted the snippet long after printing it. Check that separately against the host.
+
+### Checking the clocks against the host
+
+```sh
+python3 tools/paced-fixture/fixture.py rtc --check
 ```
 
-The seven bytes fill registers 0x04 to 0x0A: seconds, minutes, hours, day, weekday (0 is Sunday), month and year since 2000. All except the weekday are BCD. Writing the seconds register clears bit 7, the oscillator-stop flag. If that bit reads back as 1 later, the clock lost power and its time is not trustworthy; treat it as unset. `--at 2026-12-05T13:07:09Z` sets a fixed time instead.
+This prints a read-only snippet. Paste it the same way. It prints one line:
 
-This snippet has not been run on a retail badge. The register layout comes from the PCF85063A datasheet and the pins from the [hardware study](hardware.md). Record the first on-device run as P02 hardware evidence. Whether the stock image's own RTC code later overwrites the chip is also unchecked.
+```
+RTC_STATE {"machine_rtc": "2026-12-05T13:07:09Z", "pcf85063a": "2026-12-05T13:07:09Z", "skew_s": 0, "os_flag": 0, "control_1": 0}
+```
+
+Copy the line to the host straight away and compare it with the host clock:
+
+```sh
+python3 tools/paced-fixture/fixture.py rtc-state 'RTC_STATE {...}'
+```
+
+The output adds each clock's offset from the host in seconds (positive means the badge is ahead) and `trusted`. `trusted` is true when both clocks are within the one-hour `notBefore` backdate of the host, the oscillator-stop flag is clear, and the chip is running in 24-hour mode. The command exits 1 when `trusted` is false. Copying the line by hand adds a second or two of delay, which is fine for certificate checks but too coarse for a precise drift figure. To estimate drift, run the check twice, a day or more apart, and compare the offsets.
+
+### Host verification and pending device evidence
+
+`tools/paced-fixture/test_rtc.py` runs both snippets under CPython against a simulated badge built from the pinned sources: `machine.RTC` ignores the weekday on write and returns Monday = 0, the PCF85063A is a register file, and the I2C bus answers only when GPIO41 is high. The tests cover:
+
+- a set from the 2021 reset state;
+- a rollover across a year boundary between write and readback;
+- a lost PCF85063A write, an ignored `machine.RTC` write and a wrong weekday convention, each of which must fail;
+- refusal to write a stopped or 12-hour chip;
+- the `RTC_STATE` report and its comparison with the host clock;
+- the snippet's calendar arithmetic against Python's for 2000 to 2099.
+
+These tests do not replace a badge run. Still pending as P02 hardware evidence on a retail Tufty with stock 3.1.1:
+
+- `RTC_OK` from the set snippet, then `trusted` from `rtc-state`.
+- The same after a soft reset (Ctrl-D) and after a hard reset (RESET button), confirming the boot-time copy in both directions.
+- An HTTPS fetch against the `good` certificate after a hard reset without re-running the snippet. This shows TLS uses the restored time.
+- Offsets measured at least 24 hours apart, with and without USB power, for both clocks.
+- Whether the PCF85063A keeps time with the battery disconnected, and whether the oscillator-stop flag reports the loss.
 
 ## Keeping secrets out of the repository
 

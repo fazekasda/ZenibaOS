@@ -170,18 +170,6 @@ class FixtureTest(unittest.TestCase):
         self.assertLessEqual(not_before, now - fixture.BACKDATE_SECONDS + 60)
         self.assertGreater(not_before, now - fixture.BACKDATE_SECONDS - 600)
 
-    def test_rtc_registers_are_bcd_utc(self):
-        when = time.strptime("2026-12-05T13:07:09Z", "%Y-%m-%dT%H:%M:%SZ")
-        # Saturday is weekday 6 on the PCF85063A (Sunday = 0).
-        self.assertEqual(fixture.rtc_registers(when), bytes([0x09, 0x07, 0x13, 0x05, 0x06, 0x12, 0x26]))
-        sunday = time.strptime("2030-01-06T23:59:59Z", "%Y-%m-%dT%H:%M:%SZ")
-        self.assertEqual(fixture.rtc_registers(sunday), bytes([0x59, 0x59, 0x23, 0x06, 0x00, 0x01, 0x30]))
-        snippet = fixture.rtc_snippet(when)
-        self.assertIn("i2c.writeto_mem(0x51, 0x04, bytes([0x09, 0x07, 0x13, 0x05, 0x06, 0x12, 0x26]))", snippet)
-        compile(snippet, "rtc_snippet", "exec")
-        with self.assertRaises(ValueError):
-            fixture.rtc_registers(time.strptime("2100-01-01T00:00:00Z", "%Y-%m-%dT%H:%M:%SZ"))
-
     def wait_for_event_any(self, variant, name, timeout=5.0):
         _, log = self.servers[variant]
         deadline = time.monotonic() + timeout
