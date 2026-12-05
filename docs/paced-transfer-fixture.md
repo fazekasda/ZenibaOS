@@ -57,7 +57,7 @@ Each line on stdout, and in the `--log` file if given, is a JSON object with `t_
 
 | Event | Fields | Meaning |
 | --- | --- | --- |
-| `listening` | `bind`, `port`, `variant` | Server ready. |
+| `listening` | `bind`, `port`, `variant`, `state_dir`, `generation` | Server ready. `generation` is null for a state directory written by an older version. |
 | `request` | `request_id`, `count`, `repeat`, `peer`, parameters | A `/paced` request arrived. `count` includes this one. |
 | `repeat_detected` | `request_id`, `count`, `peer` | The ID had been seen before. |
 | `first_chunk` | `request_id`, `bytes` | First chunk written. |
@@ -83,17 +83,31 @@ The log records the peer IP address and nothing else about the client. It contai
 
 Choose the variant with `serve --variant`. P07 uses `wrong-host` and `untrusted` for its bad-certificate cases. The server allows TLS 1.2 and 1.3.
 
-The default state directory is `$XDG_STATE_HOME/zenibaos/paced-fixture`, or `~/.local/state/zenibaos/paced-fixture`. `certs` refuses any directory inside a Git checkout, creates it with mode 0700 and writes keys with mode 0600. The second CA's private key is deleted after signing. `certs.json` in the state directory records the names, validity and the CA's SHA-256 fingerprint.
+The default state directory is `$XDG_STATE_HOME/zenibaos/paced-fixture`, or `~/.local/state/zenibaos/paced-fixture`. `certs` refuses any directory inside a Git checkout, creates it with mode 0700 and writes keys with mode 0600. The second CA's private key is deleted after signing. `certs.json` records the names, validity, the generation ID and the CA's SHA-256 fingerprint.
 
-`certs` writes exactly these entries: `ca.key`, `ca.crt`, `ca.der`, `rogue-ca.crt`, `good.key`, `good.crt`, `wrong-host.key`, `wrong-host.crt`, `untrusted.key`, `untrusted.crt` and `certs.json`. Before it changes anything, it checks each name without following symlinks:
+Each run writes one complete set into its own generation directory and switches to it with a single rename:
+
+```
+state/
+  .lock                          held by a running `certs`
+  current -> generations/<id>
+  generations/<id>/              ca.key ca.crt ca.der rogue-ca.crt good.* wrong-host.* untrusted.* certs.json
+  ca.crt -> current/ca.crt       one link for each file in the set
+```
+
+The published names are `ca.key`, `ca.crt`, `ca.der`, `rogue-ca.crt`, `good.key`, `good.crt`, `wrong-host.key`, `wrong-host.crt`, `untrusted.key`, `untrusted.crt`, `certs.json` and `current`. Before it changes anything, `certs` checks each name without following symlinks:
 
 - Without `--force`, any existing entry stops the run, including a dangling symlink, and the message lists what it found.
-- With `--force`, a regular file or a symlink (dangling or not) is replaced. A symlink's target is never opened or written.
-- A directory, FIFO, socket or device at one of the names stops the run even with `--force`. Remove it by hand.
+- With `--force`, a regular file or a symlink (dangling or not) is replaced by renaming a new symlink over it. An old symlink's target is never opened or written. Plain files left by an earlier version of this tool are replaced the same way.
+- A directory, FIFO, socket or device at one of the names stops the run even with `--force`, and so does a `generations` entry that is not a directory. Remove it by hand.
 
-The tool creates the whole set, `certs.json` included, in a private staging directory inside the state directory, then repeats the check. With `--force` it renames each file over its name. Without it, each file is hard-linked into place, which fails if anything took the name in the meantime; the entries already linked are then removed again. An `openssl` failure leaves the previous set untouched. `certs.json` is published last, so its presence means the other files are in place. A failure during a `--force` publish can still leave old and new files mixed; run `certs --force` again.
+A run takes an exclusive lock on `.lock`, so two `certs` runs on one directory go one after the other. A second `certs --force` publishes its own set after the first. A second run without `--force` finds the first run's set and stops.
 
-To give the badge the trust anchor, copy `ca.der` (DER) or `ca.crt` (PEM) from the state directory. Only these public files leave the host. P07 decides where the device reads its trust roots from and in which format. Check the copy against `ca_sha256` in `certs.json`:
+The run builds the set in a staging directory under `generations/`, checks the names again and renames the directory to its generation ID. It then points each top-level name at `current/<name>` and replaces `current` last. The links resolve through `current`, which still names the old set until that last rename. A stopped or failed run therefore leaves every file a reader can open in the old set. When it stops while replacing plain files from an earlier version of this tool, some names are missing instead. Run `certs --force` again to finish; that run also deletes staging directories left by a killed run. Without `--force`, each link is created exclusively, which fails if anything took the name in the meantime; the links already created are then removed again. An `openssl` failure leaves the previous set untouched.
+
+`certs` keeps the current generation and the one before it, and deletes older ones. `serve` resolves `current` once and loads the key and certificate from that generation, so a concurrent `certs --force` cannot pair a key with another set's certificate. Its `listening` event names the generation it serves. A running server keeps the set it started with; restart it after `certs --force`. To copy several files by hand, take them all from one `generations/<id>/` directory rather than through the top-level links.
+
+To give the badge the trust anchor, copy `ca.der` (DER) or `ca.crt` (PEM) from the state directory. Only these public files leave the host. P07 decides where the device reads its trust roots from and in which format. Check the copy against `ca_sha256` in `certs.json` from the same generation:
 
 ```sh
 openssl x509 -in ca.der -inform DER -outform DER | sha256sum

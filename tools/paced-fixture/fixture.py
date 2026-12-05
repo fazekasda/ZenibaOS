@@ -20,11 +20,14 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import contextlib
+import fcntl
 import hashlib
 import http.client
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -194,15 +197,29 @@ def _new_leaf(name: str, ca: str, hostnames: list[str], ips: list[str], days: in
     (cwd / f"{name}.csr").unlink()
 
 
-# Every entry `certs` writes into the state directory. Preflight checks all of
-# them, and publishing touches nothing else. certs.json goes last so its
-# presence means the rest of the set is in place.
+# State directory layout. Each `certs` run builds one complete, immutable set
+# in generations/<id>/ and publishes it by atomically replacing the `current`
+# symlink. Every name in CERT_OUTPUTS at the top of the state directory is a
+# fixed symlink to current/<name>, so all of them switch to the new set in one
+# rename. A writer holds an exclusive lock on .lock for the whole run.
+#
+#   state/
+#     .lock
+#     current -> generations/20261205T101500Z-1a2b3c4d
+#     generations/20261205T101500Z-1a2b3c4d/{ca.key, ca.crt, ..., certs.json}
+#     ca.crt -> current/ca.crt    (one link per CERT_OUTPUTS name)
 CERT_OUTPUTS = (
     "ca.key", "ca.crt", "ca.der", "rogue-ca.crt",
     "good.key", "good.crt", "wrong-host.key", "wrong-host.crt", "untrusted.key", "untrusted.crt",
     "certs.json",
 )  # fmt: skip
 CERT_KEYS = tuple(name for name in CERT_OUTPUTS if name.endswith(".key"))
+CURRENT = "current"
+GENERATIONS = "generations"
+LOCK = ".lock"
+GENERATION_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")
+STAGING_PREFIX = ".staging-"
+TMP_LINK_RE = re.compile(r"^\.(.+)\.[0-9a-f]{8}\.tmp$")
 
 
 def _entry_kind(st: os.stat_result) -> str:
@@ -216,9 +233,9 @@ def _entry_kind(st: os.stat_result) -> str:
 
 
 def _existing_outputs(state_dir: Path) -> dict[str, str]:
-    """Map each output name already present to its kind, without following symlinks."""
+    """Map each published name already present to its kind, without following symlinks."""
     found = {}
-    for name in CERT_OUTPUTS:
+    for name in (*CERT_OUTPUTS, CURRENT):
         try:
             st = os.lstat(state_dir / name)
         except FileNotFoundError:
@@ -231,16 +248,23 @@ def _existing_outputs(state_dir: Path) -> dict[str, str]:
 
 
 def preflight_cert_outputs(state_dir: Path, force: bool) -> dict[str, str]:
-    """Refuse before any change if an output entry is in the way.
+    """Refuse before any change if a published name is in the way.
 
     Without `force`, any existing entry refuses, including a dangling symlink.
     With `force`, regular files and symlinks (dangling or not) are replaced by
-    renaming over the name, so a symlink's target is never written. A
-    directory or special file refuses even with `force`.
+    renaming a new symlink over the name, so an old symlink's target is never
+    written. A directory or special file refuses even with `force`, and so
+    does a `generations` entry that is not a plain directory.
     """
     if os.path.lexists(state_dir) and not state_dir.is_dir():
         raise SystemExit(f"refusing state directory {state_dir}: it exists and is not a directory")
-    existing = _existing_outputs(state_dir) if state_dir.is_dir() else {}
+    if not state_dir.is_dir():
+        return {}
+    generations = state_dir / GENERATIONS
+    if os.path.lexists(generations) and not stat.S_ISDIR(os.lstat(generations).st_mode):
+        kind = _entry_kind(os.lstat(generations))
+        raise SystemExit(f"refusing to use {generations} ({kind}); remove it by hand")
+    existing = _existing_outputs(state_dir)
     blocking = {n: k for n, k in existing.items() if k in ("directory", "special file")}
     if blocking:
         listed = ", ".join(f"{n} ({k})" for n, k in blocking.items())
@@ -251,8 +275,62 @@ def preflight_cert_outputs(state_dir: Path, force: bool) -> dict[str, str]:
     return existing
 
 
-def _stage_certs(work: Path, state_dir: Path, hostnames: list[str], ips: list[str], days: int) -> dict:
-    """Create every output in `work`. certs.json records the final paths."""
+@contextlib.contextmanager
+def _writer_lock(state_dir: Path):
+    """Serialize `certs` runs on one state directory."""
+    path = state_dir / LOCK
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        raise SystemExit(f"cannot open lock file {path}: {exc}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SystemExit(f"lock file {path} is not a regular file; remove it by hand")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _current_generation(state_dir: Path) -> str | None:
+    """The generation ID `current` names, or None if it is missing or not ours."""
+    try:
+        target = os.readlink(state_dir / CURRENT)
+    except OSError:
+        return None
+    parent, _, gen_id = target.partition("/")
+    if parent != GENERATIONS or not GENERATION_RE.match(gen_id):
+        return None
+    return gen_id
+
+
+def resolve_generation(state_dir: Path) -> Path:
+    """Directory holding one complete certificate set.
+
+    Readers that need more than one file (a key and its certificate, or a CA
+    and certs.json) load all of them from this directory. A concurrent
+    `certs --force` then cannot hand them files from two different sets. A
+    state directory written by an older version of this tool has no `current`
+    and its files are read in place.
+    """
+    if not os.path.lexists(state_dir / CURRENT):
+        return state_dir
+    gen_id = _current_generation(state_dir)
+    if gen_id is None:
+        raise SystemExit(f"{state_dir / CURRENT} does not point into {GENERATIONS}/; run `certs --force`")
+    return state_dir / GENERATIONS / gen_id
+
+
+def _stage_certs(work: Path, state_dir: Path, gen_id: str, hostnames: list[str], ips: list[str], days: int) -> dict:
+    """Create every output in `work`. certs.json records the published paths."""
     _new_ca("ca", "/CN=ZenibaOS paced fixture test CA", days, work)
     _new_ca("rogue-ca", "/CN=ZenibaOS paced fixture untrusted CA", days, work)
     _new_leaf("good", "ca", hostnames, ips, days, work)
@@ -265,6 +343,8 @@ def _stage_certs(work: Path, state_dir: Path, hostnames: list[str], ips: list[st
     (work / "rogue-ca.key").unlink()
     info = {
         "state_dir": str(state_dir),
+        "generation": gen_id,
+        "generation_dir": str(state_dir / GENERATIONS / gen_id),
         "hostnames": hostnames,
         "ips": ips,
         "days": days,
@@ -282,35 +362,92 @@ def _stage_certs(work: Path, state_dir: Path, hostnames: list[str], ips: list[st
         raise SystemExit(f"internal error: staged {staged}, expected {sorted(CERT_OUTPUTS)}")
     for name in CERT_KEYS:
         os.chmod(work / name, 0o600)
+    for name in CERT_OUTPUTS:
+        fd = os.open(work / name, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     return info
 
 
-def _publish_certs(work: Path, state_dir: Path, force: bool) -> None:
-    """Move staged outputs into the state directory by renaming over each name.
+def _replace_symlink(target: str, path: Path) -> None:
+    """Point `path` at `target` with one rename, never following an old symlink."""
+    tmp = path.parent / f".{path.name}.{secrets.token_hex(4)}.tmp"
+    os.symlink(target, tmp)
+    try:
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
-    With `force`, os.replace swaps the directory entry, so an old symlink is
-    replaced and its target left alone. Without `force`, each output is
-    hard-linked to its final name, which fails if anything appeared there
-    since preflight. A failure removes the entries this call already created.
+
+def _publish_certs(state_dir: Path, gen_id: str, force: bool) -> None:
+    """Make generations/<gen_id> the published set.
+
+    First every top-level name becomes a symlink to current/<name>. Those
+    links only resolve through `current`, which still names the previous set
+    (or nothing, for a fresh or flat-layout directory), so a reader sees the
+    old set or a missing file, never a mix. Replacing `current` is the one
+    step that switches readers to the new set.
+
+    With `force`, each name is replaced by renaming a new symlink over it.
+    Without `force`, each symlink is created exclusively, which fails if
+    anything took the name since preflight; the links this call created are
+    then removed again.
     """
-    created: list[Path] = []
+    created: list[tuple[Path, str]] = []
+
+    def put(path: Path, target: str) -> None:
+        if os.path.islink(path) and os.readlink(path) == target:
+            return
+        if force:
+            _replace_symlink(target, path)
+        else:
+            os.symlink(target, path)
+            created.append((path, target))
+
     try:
         for name in CERT_OUTPUTS:
-            src, dst = work / name, state_dir / name
-            if force:
-                os.replace(src, dst)
-            else:
-                os.link(src, dst, follow_symlinks=False)
-                created.append(dst)
+            put(state_dir / name, f"{CURRENT}/{name}")
+        put(state_dir / CURRENT, f"{GENERATIONS}/{gen_id}")
+        _fsync_dir(state_dir)
     except OSError as exc:
-        for dst in created:
-            src = work / dst.name
-            try:
-                if os.path.samestat(os.lstat(dst), os.lstat(src)):
-                    dst.unlink()
-            except OSError:
-                pass
+        for path, target in reversed(created):
+            with contextlib.suppress(OSError):
+                if os.readlink(path) == target:
+                    path.unlink()
         raise SystemExit(f"could not publish certificates into {state_dir}: {exc}") from exc
+
+
+def _prune(state_dir: Path, keep: set[str]) -> None:
+    """Remove older generations and leftovers of interrupted runs.
+
+    The set just replaced stays, so a reader that resolved `current` a moment
+    before the switch can still open its files.
+    """
+    generations = state_dir / GENERATIONS
+    doomed = [
+        entry
+        for entry in generations.iterdir()
+        if entry.name not in keep
+        and (GENERATION_RE.match(entry.name) or entry.name.startswith(STAGING_PREFIX))
+        and stat.S_ISDIR(os.lstat(entry).st_mode)
+    ]
+    for entry in doomed:
+        try:
+            shutil.rmtree(entry)
+        except OSError as exc:
+            print(f"warning: could not remove {entry}: {exc}", file=sys.stderr)
+    for entry in state_dir.iterdir():
+        if TMP_LINK_RE.match(entry.name) and entry.is_symlink():
+            with contextlib.suppress(OSError):
+                entry.unlink()
+
+
+def _new_generation_id() -> str:
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(4)
 
 
 def generate_certs(state_dir: Path, hostnames: list[str], ips: list[str], days: int, force: bool) -> dict:
@@ -318,12 +455,31 @@ def generate_certs(state_dir: Path, hostnames: list[str], ips: list[str], days: 
     preflight_cert_outputs(state_dir, force)
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(state_dir, 0o700)
-    with tempfile.TemporaryDirectory(dir=state_dir, prefix=".certs-") as tmp:
-        work = Path(tmp)
-        info = _stage_certs(work, state_dir, hostnames, ips, days)
-        # Check again in case something appeared while openssl ran.
+    with _writer_lock(state_dir):
+        # Check again under the lock: a competing run may have published.
         preflight_cert_outputs(state_dir, force)
-        _publish_certs(work, state_dir, force)
+        generations = state_dir / GENERATIONS
+        generations.mkdir(mode=0o700, exist_ok=True)
+        previous = _current_generation(state_dir)
+        gen_id = _new_generation_id()
+        work = Path(tempfile.mkdtemp(dir=generations, prefix=STAGING_PREFIX))
+        try:
+            info = _stage_certs(work, state_dir, gen_id, hostnames, ips, days)
+            # Check again in case something appeared while openssl ran.
+            preflight_cert_outputs(state_dir, force)
+            _fsync_dir(work)
+            os.rename(work, generations / gen_id)
+            _fsync_dir(generations)
+        except BaseException:
+            shutil.rmtree(work, ignore_errors=True)
+            raise
+        try:
+            _publish_certs(state_dir, gen_id, force)
+        except BaseException:
+            if _current_generation(state_dir) != gen_id:
+                shutil.rmtree(generations / gen_id, ignore_errors=True)
+            raise
+        _prune(state_dir, {gen_id, *([previous] if previous else [])})
     return info
 
 
@@ -339,12 +495,17 @@ def cert_fingerprint(path: Path) -> str:
 
 
 def server_context(state_dir: Path, variant: str) -> ssl.SSLContext:
+    return _context_from(resolve_generation(state_dir), variant)
+
+
+def _context_from(source: Path, variant: str) -> ssl.SSLContext:
+    """Load the key and certificate from one directory so they always match."""
     if variant not in VARIANTS:
         raise SystemExit(f"unknown certificate variant {variant!r}; choose from {', '.join(VARIANTS)}")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    cert = state_dir / f"{variant}.crt"
-    key = state_dir / f"{variant}.key"
+    cert = source / f"{variant}.crt"
+    key = source / f"{variant}.key"
     if not cert.exists():
         raise SystemExit(f"{cert} missing; run `fixture.py certs` first")
     ctx.load_cert_chain(cert, key)
@@ -561,8 +722,11 @@ class FixtureServer(ThreadingHTTPServer):
 
 
 def make_server(state_dir: Path, variant: str, bind: str, port: int, event_log: EventLog) -> FixtureServer:
-    context = server_context(state_dir, variant)
-    return FixtureServer((bind, port), context, event_log)
+    source = resolve_generation(state_dir)
+    context = _context_from(source, variant)
+    server = FixtureServer((bind, port), context, event_log)
+    server.generation = source.name if source != state_dir else None
+    return server
 
 
 # ---------------------------------------------------------------------------
@@ -847,7 +1011,10 @@ def cmd_serve(args) -> int:
     # shell ignores SIGINT.
     signal.signal(signal.SIGTERM, _raise_interrupt)
     host, port = server.server_address[:2]
-    event_log.emit("listening", bind=host, port=port, variant=args.variant, state_dir=str(state_dir))
+    event_log.emit(
+        "listening",
+        bind=host, port=port, variant=args.variant, state_dir=str(state_dir), generation=server.generation,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
