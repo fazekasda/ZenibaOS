@@ -22,6 +22,10 @@ impl<T: Copy, const N: usize> Ring<T, N> {
         self.len
     }
 
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// Appends `item`, or returns it when the queue is full.
     pub fn push(&mut self, item: T) -> Result<(), T> {
         if self.len == N {

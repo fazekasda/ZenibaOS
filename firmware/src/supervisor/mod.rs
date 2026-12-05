@@ -81,15 +81,28 @@ pub enum Requester {
 }
 
 /// Work for a slot's dispatcher. A slot has at most one command outstanding.
+///
+/// `seq` identifies this one command. The slot issues a new nonzero value for
+/// every command and the dispatcher repeats it in the acknowledgement, so a
+/// delayed or replayed reply to an earlier command of the same instance cannot
+/// complete a later one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     /// Create the instance's execution context and run its `start` callback.
-    Launch { instance: InstanceId, app: AppRef },
+    Launch {
+        instance: InstanceId,
+        seq: u32,
+        app: AppRef,
+    },
     /// Run the instance's `on_event` callback.
-    Event { instance: InstanceId, event: Event },
+    Event {
+        instance: InstanceId,
+        seq: u32,
+        event: Event,
+    },
     /// Cancel the instance's timers and transfers, release its roots and
     /// registrations, and detach late native completions.
-    Stop { instance: InstanceId },
+    Stop { instance: InstanceId, seq: u32 },
 }
 
 impl Command {
@@ -97,7 +110,15 @@ impl Command {
         match self {
             Command::Launch { instance, .. }
             | Command::Event { instance, .. }
-            | Command::Stop { instance } => instance,
+            | Command::Stop { instance, .. } => instance,
+        }
+    }
+
+    pub const fn seq(self) -> u32 {
+        match self {
+            Command::Launch { seq, .. }
+            | Command::Event { seq, .. }
+            | Command::Stop { seq, .. } => seq,
         }
     }
 }
@@ -114,19 +135,23 @@ pub enum Outcome {
     Raised(u32),
 }
 
-/// A dispatcher's reply to the command it was given.
+/// A dispatcher's reply to the command it was given. `instance` and `seq`
+/// repeat the command's values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ack {
     Launched {
         instance: InstanceId,
+        seq: u32,
         outcome: Outcome,
     },
     Handled {
         instance: InstanceId,
+        seq: u32,
         outcome: Outcome,
     },
     Stopped {
         instance: InstanceId,
+        seq: u32,
     },
 }
 
@@ -135,7 +160,13 @@ impl Ack {
         match self {
             Ack::Launched { instance, .. }
             | Ack::Handled { instance, .. }
-            | Ack::Stopped { instance } => instance,
+            | Ack::Stopped { instance, .. } => instance,
+        }
+    }
+
+    pub const fn seq(self) -> u32 {
+        match self {
+            Ack::Launched { seq, .. } | Ack::Handled { seq, .. } | Ack::Stopped { seq, .. } => seq,
         }
     }
 
@@ -191,8 +222,8 @@ pub struct HomeRequest {
 pub enum ForegroundLaunch {
     /// The slot was free and is now reserved for this instance.
     Started(InstanceId),
-    /// The current foreground is stopping. The app launches after its
-    /// dispatcher acknowledges the stop.
+    /// The previous foreground or the worker it owned is still tearing down.
+    /// The app is reserved and launched once both stops are acknowledged.
     Queued,
 }
 
@@ -229,7 +260,8 @@ pub enum PostError {
 pub enum AckError {
     /// The acknowledged instance does not occupy its slot.
     Stale,
-    /// The acknowledgement does not answer the slot's outstanding command.
+    /// The acknowledgement does not answer the slot's outstanding command:
+    /// none is outstanding, or its kind or `seq` differs.
     Unexpected,
     /// A raw acknowledgement from C failed validation.
     Malformed(abi::AbiError),
@@ -274,7 +306,8 @@ struct Instance {
     launched: bool,
     /// The `start` callback returned normally.
     started: bool,
-    in_flight: Option<CommandKind>,
+    /// Kind and sequence number of the command the dispatcher is running.
+    in_flight: Option<(CommandKind, u32)>,
     stopping: Option<StopReason>,
     held: bool,
     events: Ring<Event, EVENT_QUEUE_DEPTH>,
@@ -290,18 +323,26 @@ impl Instance {
 struct SlotState {
     /// Last generation issued for this slot.
     generation: u32,
+    /// Last command sequence number issued for this slot.
+    seq: u32,
     occupant: Option<Instance>,
-    /// Foreground app to launch once the current occupant has stopped.
-    queued: Option<AppRef>,
 }
 
 impl SlotState {
     const fn new() -> Self {
         Self {
             generation: 0,
+            seq: 0,
             occupant: None,
-            queued: None,
         }
+    }
+}
+
+/// Returns the successor of `n`, skipping 0 on wraparound.
+const fn next_nonzero(n: u32) -> u32 {
+    match n.wrapping_add(1) {
+        0 => 1,
+        next => next,
     }
 }
 
@@ -312,6 +353,9 @@ impl SlotState {
 #[derive(Clone, Debug)]
 pub struct Supervisor {
     slots: [SlotState; 2],
+    /// Foreground app to reserve once the slot is free and no worker owned
+    /// by an earlier foreground instance remains.
+    queued_foreground: Option<AppRef>,
     home_latched: bool,
     home_ready: Option<HomeRequest>,
     notices: Ring<Notice, NOTICE_QUEUE_DEPTH>,
@@ -328,6 +372,7 @@ impl Supervisor {
     pub const fn new() -> Self {
         Self {
             slots: [SlotState::new(), SlotState::new()],
+            queued_foreground: None,
             home_latched: false,
             home_ready: None,
             notices: Ring::new(),
@@ -337,17 +382,22 @@ impl Supervisor {
 
     /// Launches a foreground app. Only the system may do this. If a
     /// foreground instance exists it is stopped with [`StopReason::Replaced`]
-    /// and the new app waits for that stop to complete. A later request
-    /// replaces a queued one.
+    /// and the new app waits for that stop to complete. It also waits while a
+    /// worker owned by an earlier foreground instance is stopping, whichever
+    /// stop is acknowledged first. An independent worker never delays it. A
+    /// later request replaces a queued one.
     pub fn launch_foreground(&mut self, app: AppRef) -> ForegroundLaunch {
-        let Some(current) = self.occupant(Slot::Foreground).map(|i| i.id) else {
-            return ForegroundLaunch::Started(self.reserve(Slot::Foreground, app, None));
-        };
-        self.slots[Slot::Foreground.index()].queued = Some(app);
-        self.request_stop(current, StopReason::Replaced);
+        let previous = self.occupant(Slot::Foreground).map(|i| i.id);
+        self.queued_foreground = Some(app);
+        if let Some(current) = previous {
+            self.request_stop(current, StopReason::Replaced);
+        }
+        self.admit_foreground();
         self.settle();
         match self.occupant(Slot::Foreground) {
-            Some(next) if next.id != current => ForegroundLaunch::Started(next.id),
+            Some(next) if self.queued_foreground.is_none() && Some(next.id) != previous => {
+                ForegroundLaunch::Started(next.id)
+            }
             _ => ForegroundLaunch::Queued,
         }
     }
@@ -448,37 +498,51 @@ impl Supervisor {
             return None;
         }
         let id = instance.id;
-        let (kind, command) = if instance.stopping.is_some() {
-            (CommandKind::Stop, Command::Stop { instance: id })
+        let kind = if instance.stopping.is_some() {
+            CommandKind::Stop
         } else if !instance.launched {
-            instance.launched = true;
-            let app = instance.app;
-            (CommandKind::Launch, Command::Launch { instance: id, app })
+            CommandKind::Launch
         } else if instance.held || (slot == Slot::Foreground && home_latched) {
             return None;
+        } else if instance.events.is_empty() {
+            return None;
         } else {
-            let event = instance.events.pop()?;
-            (
-                CommandKind::Event,
-                Command::Event {
-                    instance: id,
-                    event,
-                },
-            )
+            CommandKind::Event
         };
-        instance.in_flight = Some(kind);
+        let state = &mut self.slots[slot.index()];
+        state.seq = next_nonzero(state.seq);
+        let seq = state.seq;
+        let instance = state.occupant.as_mut()?;
+        let command = match kind {
+            CommandKind::Stop => Command::Stop { instance: id, seq },
+            CommandKind::Launch => {
+                instance.launched = true;
+                Command::Launch {
+                    instance: id,
+                    seq,
+                    app: instance.app,
+                }
+            }
+            CommandKind::Event => Command::Event {
+                instance: id,
+                seq,
+                event: instance.events.pop()?,
+            },
+        };
+        instance.in_flight = Some((kind, seq));
         Some(command)
     }
 
     /// Applies a dispatcher's reply. The reply must name the slot's current
-    /// instance and answer its outstanding command.
+    /// instance and answer its outstanding command by kind and `seq`. A
+    /// rejected reply changes no state.
     pub fn acknowledge(&mut self, ack: Ack) -> Result<(), AckError> {
         let id = ack.instance();
         let occupant = self.occupant_mut(id.slot).filter(|i| i.id == id);
         let Some(instance) = occupant else {
             return Err(AckError::Stale);
         };
-        if instance.in_flight != Some(ack.kind()) {
+        if instance.in_flight != Some((ack.kind(), ack.seq())) {
             return Err(AckError::Unexpected);
         }
         instance.in_flight = None;
@@ -554,10 +618,7 @@ impl Supervisor {
     fn reserve(&mut self, slot: Slot, app: AppRef, owner: Option<InstanceId>) -> InstanceId {
         let state = &mut self.slots[slot.index()];
         debug_assert!(state.occupant.is_none());
-        state.generation = match state.generation.wrapping_add(1) {
-            0 => 1,
-            next => next,
-        };
+        state.generation = next_nonzero(state.generation);
         let id = InstanceId {
             slot,
             generation: state.generation,
@@ -604,19 +665,37 @@ impl Supervisor {
         }
     }
 
-    /// Frees `slot` and launches a queued foreground replacement.
+    /// Frees `slot` and admits a queued foreground app if it may now start.
     fn release(&mut self, slot: Slot) {
-        let state = &mut self.slots[slot.index()];
-        let Some(instance) = state.occupant.take() else {
+        let Some(instance) = self.slots[slot.index()].occupant.take() else {
             return;
         };
-        let queued = state.queued.take();
         self.notify(Notice::Stopped {
             instance: instance.id,
             reason: instance.stopping.unwrap_or(StopReason::Requested),
         });
-        if let Some(app) = queued {
-            self.reserve(slot, app, None);
+        self.admit_foreground();
+    }
+
+    /// Reserves the queued foreground app once the foreground slot is free
+    /// and the worker slot holds no worker owned by an earlier foreground
+    /// instance. Such a worker is always stopping, because a foreground
+    /// instance stops its owned worker before it can leave the slot, so its
+    /// stop acknowledgement admits the app. Every path to a foreground
+    /// reservation after the first goes through here, so the replacement's
+    /// `Launch` follows both stop acknowledgements in either order.
+    fn admit_foreground(&mut self) {
+        if self.queued_foreground.is_none() || self.occupant(Slot::Foreground).is_some() {
+            return;
+        }
+        if self
+            .occupant(Slot::Worker)
+            .is_some_and(|w| w.owner.is_some())
+        {
+            return;
+        }
+        if let Some(app) = self.queued_foreground.take() {
+            self.reserve(Slot::Foreground, app, None);
         }
     }
 

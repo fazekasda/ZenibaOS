@@ -30,6 +30,8 @@ The supervisor state machine is device-independent and has host unit tests. Run 
 nix develop -c cargo test --manifest-path firmware/Cargo.toml
 ```
 
+`nix flake check` also runs them as the `supervisor-tests` check.
+
 ## Sending a change
 
 1. Create a topic branch from the current `main`. Describe the problem in an issue or pull request. For hardware-specific behavior, include the board model and the firmware revision.

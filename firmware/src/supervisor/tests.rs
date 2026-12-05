@@ -33,6 +33,8 @@ struct FakeDispatcher {
     /// Outcomes by app for `start`, and by event kind for `on_event`.
     start_outcome: HashMap<AppRef, Outcome>,
     event_outcome: HashMap<u16, Outcome>,
+    /// Every acknowledgement the supervisor accepted, for replay tests.
+    acks: Vec<RawAck>,
 }
 
 impl FakeDispatcher {
@@ -49,6 +51,15 @@ impl FakeDispatcher {
                     self.live[slot as usize], None,
                     "two live instances in {slot:?}"
                 );
+                if slot == Slot::Foreground {
+                    // The adapter tears down an owned worker before its
+                    // owner's replacement gets a context.
+                    let worker_owner = sup.instance(Slot::Worker).and_then(|w| w.owner);
+                    assert!(
+                        worker_owner.is_none() || worker_owner == Some(id),
+                        "foreground {id:?} launched while a worker owned by {worker_owner:?} remains"
+                    );
+                }
                 self.live[slot as usize] = Some(id);
                 self.launches.push(id);
             }
@@ -78,30 +89,37 @@ impl FakeDispatcher {
             .take()
             .expect("nothing executing");
         let ack = match command {
-            Command::Launch { instance, app } => Ack::Launched {
+            Command::Launch { instance, seq, app } => Ack::Launched {
                 instance,
+                seq,
                 outcome: self
                     .start_outcome
                     .get(&app)
                     .copied()
                     .unwrap_or(Outcome::Continue),
             },
-            Command::Event { instance, event } => Ack::Handled {
+            Command::Event {
                 instance,
+                seq,
+                event,
+            } => Ack::Handled {
+                instance,
+                seq,
                 outcome: self
                     .event_outcome
                     .get(&event.kind)
                     .copied()
                     .unwrap_or(Outcome::Continue),
             },
-            Command::Stop { instance } => {
+            Command::Stop { instance, seq } => {
                 self.live[slot as usize] = None;
                 self.stops.push(instance);
-                Ack::Stopped { instance }
+                Ack::Stopped { instance, seq }
             }
         };
         sup.acknowledge_raw(RawAck::from(ack))
             .expect("supervisor rejected a valid acknowledgement");
+        self.acks.push(RawAck::from(ack));
     }
 
     /// Runs one command to completion on `slot`.
@@ -502,11 +520,25 @@ fn old_completion_is_not_delivered_after_slot_reuse() {
     for ack in [
         Ack::Handled {
             instance: first,
+            seq: 1,
             outcome: Outcome::Exit,
         },
-        Ack::Stopped { instance: first },
+        Ack::Stopped {
+            instance: first,
+            seq: 1,
+        },
     ] {
         assert_eq!(sup.acknowledge(ack), Err(AckError::Stale));
+    }
+    let replayed: Vec<RawAck> = fake
+        .acks
+        .iter()
+        .copied()
+        .filter(|raw| raw.slot == Slot::Worker as u8 && raw.generation == first.generation)
+        .collect();
+    assert_eq!(replayed.len(), 2, "first worker's launch and stop");
+    for raw in replayed {
+        assert_eq!(sup.acknowledge_raw(raw), Err(AckError::Stale));
     }
     fake.run(&mut sup);
 
@@ -612,24 +644,34 @@ fn acknowledgements_must_answer_the_outstanding_command() {
     assert_eq!(
         sup.acknowledge(Ack::Launched {
             instance: clock,
+            seq: 1,
             outcome: Outcome::Continue
         }),
         Err(AckError::Unexpected),
         "ack before the command was issued"
     );
-    assert!(matches!(
-        sup.next_command(Slot::Foreground),
-        Some(Command::Launch { .. })
-    ));
+    let launch = sup.next_command(Slot::Foreground).unwrap();
+    assert!(matches!(launch, Command::Launch { .. }));
+    let seq = launch.seq();
+    assert_ne!(seq, 0);
     // One command per slot at a time.
     sup.post_event(clock, tick(1)).unwrap();
     assert_eq!(sup.next_command(Slot::Foreground), None);
     for wrong in [
         Ack::Handled {
             instance: clock,
+            seq,
             outcome: Outcome::Continue,
         },
-        Ack::Stopped { instance: clock },
+        Ack::Stopped {
+            instance: clock,
+            seq,
+        },
+        Ack::Launched {
+            instance: clock,
+            seq: seq + 1,
+            outcome: Outcome::Continue,
+        },
     ] {
         assert_eq!(sup.acknowledge(wrong), Err(AckError::Unexpected));
     }
@@ -640,12 +682,14 @@ fn acknowledgements_must_answer_the_outstanding_command() {
     assert_eq!(
         sup.acknowledge(Ack::Launched {
             instance: other_generation,
+            seq,
             outcome: Outcome::Continue
         }),
         Err(AckError::Stale)
     );
     let launched = Ack::Launched {
         instance: clock,
+        seq,
         outcome: Outcome::Continue,
     };
     assert_eq!(sup.acknowledge(launched), Ok(()));
@@ -655,41 +699,91 @@ fn acknowledgements_must_answer_the_outstanding_command() {
         "duplicate"
     );
 
-    assert!(matches!(
-        sup.next_command(Slot::Foreground),
-        Some(Command::Event { .. })
-    ));
+    let event = sup.next_command(Slot::Foreground).unwrap();
+    assert!(matches!(event, Command::Event { .. }));
+    assert_ne!(event.seq(), seq);
     // A stop requested mid-callback waits for the callback to return.
     sup.stop(Requester::System, clock).unwrap();
     assert_eq!(sup.next_command(Slot::Foreground), None);
     assert_eq!(
-        sup.acknowledge(Ack::Stopped { instance: clock }),
+        sup.acknowledge(Ack::Stopped {
+            instance: clock,
+            seq: event.seq()
+        }),
         Err(AckError::Unexpected)
     );
     sup.acknowledge(Ack::Handled {
         instance: clock,
+        seq: event.seq(),
         outcome: Outcome::Continue,
     })
     .unwrap();
-    assert_eq!(
-        sup.next_command(Slot::Foreground),
-        Some(Command::Stop { instance: clock })
-    );
-    sup.acknowledge(Ack::Stopped { instance: clock }).unwrap();
+    let stop = sup.next_command(Slot::Foreground).unwrap();
+    assert!(matches!(stop, Command::Stop { instance, .. } if instance == clock));
+    let stopped = Ack::Stopped {
+        instance: clock,
+        seq: stop.seq(),
+    };
+    sup.acknowledge(stopped).unwrap();
     assert_eq!(sup.instance(Slot::Foreground), None);
+    assert_eq!(sup.acknowledge(stopped), Err(AckError::Stale));
+}
+
+/// Review finding: after event A is acknowledged and event B is dispatched to
+/// the same instance, a replay of A's acknowledgement must not complete B.
+#[test]
+fn replayed_ack_does_not_complete_a_later_command() {
+    let (mut sup, mut fake, clock) = running_clock();
+    let launch_ack = *fake.acks.last().unwrap();
+    sup.post_event(clock, tick(1)).unwrap();
+    sup.post_event(clock, tick(2)).unwrap();
+    fake.step(&mut sup, Slot::Foreground);
+    let ack_a = *fake.acks.last().unwrap();
+    let b = fake.begin(&mut sup, Slot::Foreground).unwrap();
+    assert!(matches!(b, Command::Event { event, .. } if event == tick(2)));
+    assert_ne!(b.seq(), ack_a.seq);
+
+    sup.press_home();
+    // A's ack names the same instance and command kind as B but not B's seq.
+    assert_eq!(sup.acknowledge_raw(ack_a), Err(AckError::Unexpected));
+    assert_eq!(sup.acknowledge_raw(launch_ack), Err(AckError::Unexpected));
     assert_eq!(
-        sup.acknowledge(Ack::Stopped { instance: clock }),
-        Err(AckError::Stale)
+        sup.acknowledge_raw(RawAck {
+            status: abi::STATUS_EXIT,
+            ..ack_a
+        }),
+        Err(AckError::Unexpected)
     );
+
+    // B stays outstanding and Home stays latched behind it.
+    assert_eq!(sup.take_home(), None);
+    assert_eq!(sup.next_command(Slot::Foreground), None);
+    assert!(sup.is_live(clock));
+    assert_eq!(
+        sup.instance(Slot::Foreground).unwrap().phase,
+        Phase::Running
+    );
+
+    fake.finish(&mut sup, Slot::Foreground);
+    assert_eq!(
+        sup.take_home(),
+        Some(HomeRequest {
+            foreground: Some(clock)
+        })
+    );
+    assert_eq!(fake.events_for(clock), [tick(1), tick(2)]);
+    // Neither replay is accepted afterwards either.
+    assert_eq!(sup.acknowledge_raw(ack_a), Err(AckError::Unexpected));
 }
 
 #[test]
 fn malformed_raw_acknowledgements_are_rejected() {
     let mut sup = Supervisor::new();
     let clock = started(sup.launch_foreground(CLOCK));
-    sup.next_command(Slot::Foreground).unwrap();
+    let seq = sup.next_command(Slot::Foreground).unwrap().seq();
     let good = RawAck::from(Ack::Launched {
         instance: clock,
+        seq,
         outcome: Outcome::Continue,
     });
     let cases = [
@@ -703,6 +797,7 @@ fn malformed_raw_acknowledgements_are_rejected() {
             },
             AbiError::Generation,
         ),
+        (RawAck { seq: 0, ..good }, AbiError::Seq),
         (
             RawAck {
                 reserved: 1,
@@ -723,6 +818,13 @@ fn malformed_raw_acknowledgements_are_rejected() {
     for (raw, error) in cases {
         assert_eq!(sup.acknowledge_raw(raw), Err(AckError::Malformed(error)));
     }
+    assert_eq!(
+        sup.acknowledge_raw(RawAck {
+            seq: seq + 1,
+            ..good
+        }),
+        Err(AckError::Unexpected)
+    );
     assert_eq!(sup.acknowledge_raw(good), Ok(()));
 }
 
@@ -735,16 +837,21 @@ fn command_layout_round_trips() {
     let commands = [
         Command::Launch {
             instance,
+            seq: 1,
             app: WEATHER,
         },
         Command::Event {
             instance,
+            seq: 0x0bad_cafe,
             event: Event {
                 kind: 0xabcd,
                 arg: 0x1234_5678,
             },
         },
-        Command::Stop { instance },
+        Command::Stop {
+            instance,
+            seq: u32::MAX,
+        },
     ];
     for command in commands {
         assert_eq!(RawCommand::from(command).decode(), Ok(command));
@@ -756,13 +863,263 @@ fn command_layout_round_trips() {
             slot: 1,
             event_kind: 0xabcd,
             generation: 0xdead_beef,
+            seq: 0x0bad_cafe,
             arg: 0x1234_5678
         }
     );
+    assert_eq!(
+        RawCommand {
+            seq: 0,
+            ..RawCommand::from(commands[1])
+        }
+        .decode(),
+        Err(AbiError::Seq)
+    );
     for outcome in [Outcome::Continue, Outcome::Exit, Outcome::Raised(77)] {
-        let ack = Ack::Handled { instance, outcome };
+        let ack = Ack::Handled {
+            instance,
+            seq: 0x0bad_cafe,
+            outcome,
+        };
         assert_eq!(RawAck::from(ack).decode(), Ok(ack));
     }
+    assert_eq!(
+        RawAck::from(Ack::Stopped { instance, seq: 7 }),
+        RawAck {
+            kind: abi::COMMAND_STOP,
+            slot: 1,
+            status: abi::STATUS_CONTINUE,
+            reserved: 0,
+            generation: 0xdead_beef,
+            seq: 7,
+            detail: 0
+        }
+    );
+}
+
+#[test]
+fn command_seq_is_unique_per_slot_and_skips_zero() {
+    let (mut sup, mut fake, clock) = running_clock();
+    for arg in 0..3 {
+        sup.post_event(clock, tick(arg)).unwrap();
+    }
+    fake.run(&mut sup);
+    let seqs: Vec<u32> = fake.acks.iter().map(|raw| raw.seq).collect();
+    assert_eq!(seqs, [1, 2, 3, 4]);
+
+    sup.slots[Slot::Foreground as usize].seq = u32::MAX;
+    sup.post_event(clock, tick(9)).unwrap();
+    assert_eq!(fake.begin(&mut sup, Slot::Foreground).unwrap().seq(), 1);
+    fake.finish(&mut sup, Slot::Foreground);
+}
+
+/// Review finding: when a foreground instance with an owned worker is
+/// replaced, its replacement must not launch until both the owner and the
+/// worker have acknowledged their stops, whichever acknowledgement comes first.
+#[test]
+fn replacement_waits_for_owned_worker_stop_in_either_order() {
+    for worker_first in [false, true] {
+        let (mut sup, mut fake, clock) = running_clock();
+        let owned = sup
+            .spawn_worker(Requester::Instance(clock), WEATHER)
+            .unwrap();
+        fake.run(&mut sup);
+        notices(&mut sup);
+
+        assert_eq!(sup.launch_foreground(DASHBOARD), ForegroundLaunch::Queued);
+        let (first, second) = if worker_first {
+            (Slot::Worker, Slot::Foreground)
+        } else {
+            (Slot::Foreground, Slot::Worker)
+        };
+        assert!(matches!(
+            fake.step(&mut sup, first),
+            Some(Command::Stop { .. })
+        ));
+        if worker_first {
+            let info = sup.instance(Slot::Foreground).unwrap();
+            assert_eq!((info.id, info.phase), (clock, Phase::Stopping));
+        } else {
+            // The next foreground poll must not launch the replacement.
+            assert_eq!(sup.instance(Slot::Foreground), None);
+            assert_eq!(fake.begin(&mut sup, Slot::Foreground), None);
+            assert_eq!(sup.instance(Slot::Worker).unwrap().phase, Phase::Stopping);
+        }
+        assert_eq!(fake.launches.len(), 2, "worker_first={worker_first}");
+
+        assert!(matches!(
+            fake.step(&mut sup, second),
+            Some(Command::Stop { .. })
+        ));
+        let next = sup.instance(Slot::Foreground).unwrap();
+        assert_eq!((next.app, next.phase), (DASHBOARD, Phase::Starting));
+        assert!(matches!(
+            fake.step(&mut sup, Slot::Foreground),
+            Some(Command::Launch { instance, .. }) if instance == next.id
+        ));
+        assert_eq!(fake.launches, [clock, owned, next.id]);
+        let mut stops = fake.stops.clone();
+        stops.sort_by_key(|id| id.slot as u8);
+        assert_eq!(stops, [clock, owned]);
+        let seen = notices(&mut sup);
+        assert!(seen.contains(&Notice::Stopped {
+            instance: owned,
+            reason: StopReason::OwnerStopped
+        }));
+        assert!(seen.contains(&Notice::Stopped {
+            instance: clock,
+            reason: StopReason::Replaced
+        }));
+        assert_eq!(seen.last(), Some(&Notice::Started(next.id)));
+    }
+}
+
+/// Every way an owner can leave the foreground slot before its worker's stop
+/// is acknowledged: the next foreground launch is queued until the worker's
+/// stop acknowledgement.
+#[test]
+fn foreground_launch_waits_for_stopping_owned_worker_on_every_path() {
+    #[derive(Clone, Copy, Debug)]
+    enum Exit {
+        SystemStop,
+        SelfStop,
+        EventExit,
+        EventRaise,
+        StartRaise,
+    }
+    for path in [
+        Exit::SystemStop,
+        Exit::SelfStop,
+        Exit::EventExit,
+        Exit::EventRaise,
+        Exit::StartRaise,
+    ] {
+        let mut sup = Supervisor::new();
+        let mut fake = FakeDispatcher::default();
+        fake.event_outcome.insert(TICK, Outcome::Exit);
+        fake.event_outcome.insert(COMPLETION, Outcome::Raised(4));
+        fake.start_outcome.insert(CLOCK, Outcome::Raised(6));
+        let owner = started(sup.launch_foreground(CLOCK));
+        let owned;
+        if let Exit::StartRaise = path {
+            // The worker is spawned from inside `start`, which then raises.
+            fake.begin(&mut sup, Slot::Foreground);
+            owned = sup
+                .spawn_worker(Requester::Instance(owner), WEATHER)
+                .unwrap();
+            fake.step(&mut sup, Slot::Worker);
+            fake.finish(&mut sup, Slot::Foreground);
+        } else {
+            fake.start_outcome.clear();
+            fake.step(&mut sup, Slot::Foreground);
+            owned = sup
+                .spawn_worker(Requester::Instance(owner), WEATHER)
+                .unwrap();
+            fake.step(&mut sup, Slot::Worker);
+            match path {
+                Exit::SystemStop => sup.stop(Requester::System, owner).unwrap(),
+                Exit::SelfStop => sup.stop(Requester::Instance(owner), owner).unwrap(),
+                Exit::EventExit => sup.post_event(owner, tick(0)).unwrap(),
+                Exit::EventRaise => sup
+                    .post_event(
+                        owner,
+                        Event {
+                            kind: COMPLETION,
+                            arg: 0,
+                        },
+                    )
+                    .unwrap(),
+                Exit::StartRaise => unreachable!(),
+            }
+            if matches!(path, Exit::EventExit | Exit::EventRaise) {
+                assert!(matches!(
+                    fake.step(&mut sup, Slot::Foreground),
+                    Some(Command::Event { .. })
+                ));
+            }
+        }
+        // The owner's stop is acknowledged first; the worker's is pending.
+        assert!(matches!(
+            fake.step(&mut sup, Slot::Foreground),
+            Some(Command::Stop { .. })
+        ));
+        assert_eq!(sup.instance(Slot::Foreground), None, "{path:?}");
+        assert_eq!(sup.instance(Slot::Worker).unwrap().phase, Phase::Stopping);
+
+        assert_eq!(
+            sup.launch_foreground(DASHBOARD),
+            ForegroundLaunch::Queued,
+            "{path:?}"
+        );
+        assert_eq!(sup.instance(Slot::Foreground), None);
+        assert_eq!(fake.begin(&mut sup, Slot::Foreground), None);
+        // A later request replaces the queued one.
+        assert_eq!(sup.launch_foreground(LAUNCHER), ForegroundLaunch::Queued);
+        // Home taken meanwhile reports no foreground and holds nothing.
+        sup.press_home();
+        assert_eq!(sup.take_home(), Some(HomeRequest { foreground: None }));
+
+        assert!(matches!(
+            fake.step(&mut sup, Slot::Worker),
+            Some(Command::Stop { instance, .. }) if instance == owned
+        ));
+        let next = sup.instance(Slot::Foreground).unwrap();
+        assert_eq!(next.app, LAUNCHER, "{path:?}");
+        fake.run(&mut sup);
+        assert_eq!(fake.launches, [owner, owned, next.id], "{path:?}");
+        assert!(sup.is_live(next.id));
+    }
+}
+
+/// An independent worker, running or stopping, never delays a foreground
+/// launch.
+#[test]
+fn independent_worker_never_delays_foreground_launch() {
+    let (mut sup, mut fake, clock) = running_clock();
+    let worker = sup.spawn_worker(Requester::System, WEATHER).unwrap();
+    fake.run(&mut sup);
+
+    // Owner stop acknowledged while the independent worker runs a callback.
+    sup.post_event(
+        worker,
+        Event {
+            kind: COMPLETION,
+            arg: 1,
+        },
+    )
+    .unwrap();
+    fake.begin(&mut sup, Slot::Worker);
+    assert_eq!(sup.launch_foreground(DASHBOARD), ForegroundLaunch::Queued);
+    fake.step(&mut sup, Slot::Foreground);
+    let dashboard = sup.instance(Slot::Foreground).unwrap().id;
+    assert!(matches!(
+        fake.step(&mut sup, Slot::Foreground),
+        Some(Command::Launch { .. })
+    ));
+
+    // The independent worker is stopping and the foreground is replaced.
+    fake.finish(&mut sup, Slot::Worker);
+    sup.stop(Requester::System, worker).unwrap();
+    assert_eq!(sup.launch_foreground(LAUNCHER), ForegroundLaunch::Queued);
+    fake.step(&mut sup, Slot::Foreground);
+    let launcher = sup.instance(Slot::Foreground).unwrap().id;
+    assert!(matches!(
+        fake.step(&mut sup, Slot::Foreground),
+        Some(Command::Launch { .. })
+    ));
+    assert_eq!(sup.instance(Slot::Worker).unwrap().phase, Phase::Stopping);
+
+    // With the foreground slot empty, a launch starts at once.
+    sup.stop(Requester::System, launcher).unwrap();
+    fake.step(&mut sup, Slot::Foreground);
+    let next = started(sup.launch_foreground(CLOCK));
+    fake.run(&mut sup);
+    assert_eq!(
+        fake.launches,
+        [clock, worker, dashboard, launcher, next],
+        "independent worker stopped last"
+    );
+    assert_eq!(fake.stops.last(), Some(&worker));
 }
 
 #[test]
@@ -867,7 +1224,7 @@ fn random_interleavings_keep_invariants() {
 
         for _ in 0..5_000 {
             let slot = Slot::ALL[rng.below(2) as usize];
-            match rng.below(12) {
+            match rng.below(13) {
                 0 => {
                     if let ForegroundLaunch::Started(id) =
                         sup.launch_foreground(AppRef(rng.below(10) as u32))
@@ -909,6 +1266,14 @@ fn random_interleavings_keep_invariants() {
                         sup.resume_foreground();
                     }
                 }
+                12 if !fake.acks.is_empty() => {
+                    // A replayed acknowledgement never applies twice.
+                    let old = fake.acks[rng.below(fake.acks.len() as u64) as usize];
+                    assert!(
+                        sup.acknowledge_raw(old).is_err(),
+                        "seed {seed}: replay accepted"
+                    );
+                }
                 8 | 9 => {
                     if fake.executing[slot as usize].is_none() {
                         fake.begin(&mut sup, slot);
@@ -918,6 +1283,12 @@ fn random_interleavings_keep_invariants() {
                     if fake.executing[slot as usize].is_some() {
                         fake.finish(&mut sup, slot);
                     }
+                }
+            }
+            // Queued foreground launches are reserved later; track them too.
+            if let Some(fg) = sup.instance(Slot::Foreground) {
+                if !known.contains(&fg.id) {
+                    known.push(fg.id);
                 }
             }
             check_invariants(&sup, &fake);

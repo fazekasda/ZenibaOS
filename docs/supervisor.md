@@ -12,7 +12,7 @@ A slot holds at most one instance from reservation until its dispatcher acknowle
 
 | Request | Allowed requester | Result |
 | --- | --- | --- |
-| `launch_foreground(app)` | System | Reserves the slot. If occupied, stops the occupant with reason `Replaced` and launches `app` after the stop completes. A later request replaces a queued one. |
+| `launch_foreground(app)` | System | Reserves the slot and returns `Started`. If occupied, stops the occupant with reason `Replaced` and returns `Queued`. A queued app is reserved after the old foreground and any worker it owned have both acknowledged their stops. A later request replaces a queued one. |
 | `spawn_worker(System, app)` | System | Starts an independent worker. `Busy` while the slot is reserved or stopping. |
 | `spawn_worker(Instance(fg), app)` | The live foreground instance | Starts a worker owned by `fg`. Worker instances get `Denied` and stopping or replaced instances get `Stale`. |
 | `stop(System, id)` | System | Stops any instance. |
@@ -20,9 +20,11 @@ A slot holds at most one instance from reservation until its dispatcher acknowle
 
 Ownership belongs to the instance that spawned the worker, not to its package. When a foreground instance stops for any reason, the supervisor also stops the worker it owns with reason `OwnerStopped`. An independent worker survives foreground exits, exceptions and replacements.
 
+The two stop acknowledgements can arrive in either order. The next foreground app gets no reservation, and so no `Launch`, while the worker slot still holds a worker owned by an earlier foreground instance. This holds for replacement and for a `launch_foreground` issued after the owner has already left the slot through a stop, exit or exception. In that case the call returns `Queued` and the app is reserved by the worker's stop acknowledgement. A running or stopping independent worker never delays a foreground launch.
+
 ## Messages
 
-The supervisor sends a slot's dispatcher one command at a time and waits for exactly one acknowledgement before sending the next. Board code polls `next_command(slot)`, hands the result to that slot's dispatcher and passes the reply to `acknowledge` or `acknowledge_raw`. Every launched instance sees this sequence:
+The supervisor sends a slot's dispatcher one command at a time and waits for exactly one acknowledgement before sending the next. Each command carries a 32-bit `seq` that the slot issues fresh for every command, skipping 0. The acknowledgement repeats it. Board code polls `next_command(slot)`, hands the result to that slot's dispatcher and passes the reply to `acknowledge` or `acknowledge_raw`. Every launched instance sees this sequence:
 
 ```text
 Launch -> ack -> (Event -> ack)* -> Stop -> ack
@@ -30,11 +32,11 @@ Launch -> ack -> (Event -> ack)* -> Stop -> ack
 
 `Stop` follows the `Launch` acknowledgement even if `start` raised, so the adapter can release a partially initialized context. An instance stopped before its `Launch` was polled is released without any command, because the adapter holds nothing for it. A stop requested during a callback waits until the callback is acknowledged. Stopping discards the instance's queued events and rejects new ones with `Stopping`.
 
-The adapter reports how each callback returned. `Continue` keeps the instance running. `Exit` stops it with reason `Exited`. `Raised(code)` stops it with `StartFailed(code)` from `start` or `Raised(code)` from an event. The supervisor rejects an acknowledgement whose instance no longer occupies the slot (`Stale`) or that does not answer the outstanding command (`Unexpected`).
+The adapter reports how each callback returned. `Continue` keeps the instance running. `Exit` stops it with reason `Exited`. `Raised(code)` stops it with `StartFailed(code)` from `start` or `Raised(code)` from an event. The supervisor rejects an acknowledgement whose instance no longer occupies the slot (`Stale`) or that does not answer the outstanding command by kind and `seq` (`Unexpected`). A rejected acknowledgement changes no state. Because `seq` differs between commands, a delayed or replayed acknowledgement of an earlier callback cannot complete the instance's current one, release a latched Home or unblock the next command. A `seq` repeats only after 2^32 commands on one slot.
 
 ### C layout
 
-[`abi.rs`](../firmware/src/supervisor/abi.rs) defines both structs. Each is 12 bytes with 4-byte alignment and contains only integers. Rust validates every field of an acknowledgement before acting on it.
+[`abi.rs`](../firmware/src/supervisor/abi.rs) defines both structs. Each is 16 bytes with 4-byte alignment and contains only integers. Rust validates every field of an acknowledgement before acting on it.
 
 ```c
 struct zeniba_command {      /* Rust to C */
@@ -42,6 +44,7 @@ struct zeniba_command {      /* Rust to C */
     uint8_t  slot;           /* 0 foreground, 1 worker */
     uint16_t event_kind;     /* event only, otherwise 0 */
     uint32_t generation;     /* never 0 */
+    uint32_t seq;            /* identifies this command, never 0 */
     uint32_t arg;            /* launch: app reference, event: event argument, stop: 0 */
 };
 
@@ -51,6 +54,7 @@ struct zeniba_ack {          /* C to Rust */
     uint8_t  status;         /* 0 continue, 1 exit, 2 raised; stop requires 0 */
     uint8_t  reserved;       /* 0 */
     uint32_t generation;
+    uint32_t seq;            /* seq of the command being answered */
     uint32_t detail;         /* error code when raised, otherwise 0 */
 };
 ```
@@ -69,15 +73,18 @@ The adapter must catch Python exceptions before returning to Rust. It must finis
 nix develop -c cargo test --manifest-path firmware/Cargo.toml
 ```
 
-The tests drive the supervisor through a fake dispatcher that sees only the raw C structs. The fake fails the test if a slot ever holds two live contexts or receives an event or stop for an instance it does not hold. The tests cover these cases.
+`nix flake check` runs the same suite in the `supervisor-tests` check, a native build separate from the firmware package. CI runs `nix flake check`.
+
+The tests drive the supervisor through a fake dispatcher that sees only the raw C structs. The fake fails the test if a slot ever holds two live contexts, receives an event or stop for an instance it does not hold, or launches a foreground instance while a worker owned by another foreground instance remains. The tests cover these cases.
 
 - Two spawn attempts, both during a pending launch and from two threads behind a barrier for 200 rounds. Exactly one reserves the worker.
 - Stop rights for the wearer, the owner, a nonowner, a worker and a former owner after the slot is reused.
 - Owner exit, exception and replacement stopping the owned worker, and an independent worker surviving all three.
 - A completion and late acknowledgements for an old generation after slot reuse. The replacement receives nothing.
 - Home pressed during a callback and during `start`, with a saturated queue, followed by pause and stop on Home.
-- Acknowledgement ordering, duplicates and malformed raw acknowledgements.
+- Acknowledgement ordering, duplicates and malformed raw acknowledgements, including `seq` 0.
+- A replay of event A's acknowledgement while event B of the same instance runs with Home latched. It is rejected, B stays outstanding and Home waits for B.
+- Foreground replacement with an owned worker, with the owner's and the worker's stop acknowledged in both orders. The replacement launches after both.
+- A foreground launch after the owner left through a system stop, self stop, exit, event exception or `start` exception, while its worker is still stopping. An independent worker, running or stopping, delays none of them.
 - A failed worker start releasing its slot, and generation wraparound.
-- 100,000 seeded random steps of requests, events, Home presses and slow dispatchers. Every delivered event carries its target generation, and no owned worker outlives its owner.
-
-`nix flake check` does not run these tests yet. Wiring them into the flake belongs with the build integration in task P01.
+- 100,000 seeded random steps of requests, events, Home presses, slow dispatchers and replayed acknowledgements. Every delivered event carries its target generation, no owned worker outlives its owner and no replayed acknowledgement is accepted.
