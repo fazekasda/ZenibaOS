@@ -6,9 +6,10 @@
 // not lost while the caller is busy, and a glitch under 2 ms between the
 // observations of its edges is never reported. Observations are timestamped
 // when the handler or the poll runs, so the threshold on the pin itself is
-// 2 ms give or take the interrupt latency. Coalesced latches, and latches set
-// while a poll samples the pins, resynchronize instead of being timed (see
-// zb_buttons.h).
+// 2 ms give or take the interrupt latency. Coalesced latches, a latch set
+// again while its own service reads the level and the time, and latches set
+// while a poll samples the pins resynchronize instead of being timed (see
+// zb_buttons.h and service_pin in src/input.c).
 //
 // Threading: call zb_input_init and zb_input_poll from one core. The edge
 // interrupt runs on that core through a raw IO_IRQ_BANK0 handler that only
@@ -35,7 +36,9 @@ typedef struct {
 typedef struct {
     uint32_t presses;
     uint32_t edges;              // latch sets serviced, by the interrupt or a poll
-    uint32_t coalesced;          // interrupts that found both edge latches set
+    uint32_t coalesced;          // services that found both edge latches set
+    uint32_t late;               // services that found one latch, then a latch
+                                 // set again by the time they read the time
     uint32_t resyncs;            // observations with transitions at unknown times
     uint32_t lost_taps;          // taps dropped because a button's queue was full
     uint32_t last_latency_us;

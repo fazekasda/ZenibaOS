@@ -172,10 +172,12 @@ void zb_diag_print(const zb_diag_snapshot_t *s) {
 
     zb_input_stats_t in;
     zb_input_get_stats(&in);
-    printf("[input] gpio_mask=0x%08lx irq=IO_IRQ_BANK0 presses=%lu edges=%lu coalesced=%lu resyncs=%lu "
-           "lost_taps=%lu latency_us_last=%lu latency_us_max=%lu polls=%lu poll_gap_us_max=%lu raw=0x%02x\n",
+    printf("[input] gpio_mask=0x%08lx irq=IO_IRQ_BANK0 presses=%lu edges=%lu coalesced=%lu late=%lu "
+           "resyncs=%lu lost_taps=%lu latency_us_last=%lu latency_us_max=%lu polls=%lu "
+           "poll_gap_us_max=%lu raw=0x%02x\n",
            (unsigned long)in.gpio_mask, (unsigned long)in.presses, (unsigned long)in.edges,
-           (unsigned long)in.coalesced, (unsigned long)in.resyncs, (unsigned long)in.lost_taps,
+           (unsigned long)in.coalesced, (unsigned long)in.late, (unsigned long)in.resyncs,
+           (unsigned long)in.lost_taps,
            (unsigned long)in.last_latency_us, (unsigned long)in.max_latency_us,
            (unsigned long)in.polls, (unsigned long)in.max_poll_gap_us, zb_input_raw());
 

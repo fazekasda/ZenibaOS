@@ -16,7 +16,10 @@
 // any transition:
 //
 // - Exactly one latch set, pointing away from the recorded level, with the
-//   level read after it agreeing: one transition, timed at the interrupt. The
+//   level read after it agreeing, and no latch set again by the time the
+//   caller read the time: one transition, timed at the interrupt. The caller
+//   checks the last part by reading the latches once more after the time and
+//   passes both latch bits if it finds one (zb_debounce_latched). The
 //   level it ended lasted from its own observation to this one. Both times
 //   are interrupt times, so the measured duration differs from the real one
 //   by the difference of the two interrupt latencies. settle_us is therefore
@@ -28,8 +31,9 @@
 //   reading the pins and found none set again after reading the time. A
 //   button with a latch set in between is not judged by that poll (the unsure
 //   mask of zb_debounce_poll).
-// - Anything else (both latches set, or a latch and level that disagree, or a
-//   poll level that differs from the recorded one) means one or more
+// - Anything else (both latches set, a latch set again after the time read, a
+//   latch and level that disagree, or a poll level that differs from the
+//   recorded one) means one or more
 //   transitions at unknown times. The debouncer resynchronizes: the old level
 //   is not judged, the level read becomes the recorded level, and its
 //   duration counts from this observation. The debounced level is unchanged,
@@ -120,7 +124,9 @@ static inline uint8_t zb_button_bit(unsigned index) {
 void zb_debounce_init(zb_debounce_t *d, uint8_t raw, uint32_t now_us, uint32_t settle_us);
 
 // One interrupt on button index (0..5). latches: the ZB_GPIO_EDGE_* bits the
-// handler acknowledged. pin_high: the pin read after acknowledging. now_us:
+// handler acknowledged, or both bits if it found a latch set again after
+// reading now_us, which means further transitions at unknown times that a
+// single bit would hide. pin_high: the pin read after acknowledging. now_us:
 // read after the pin.
 zb_latch_result_t zb_debounce_latched(zb_debounce_t *d, unsigned index, uint32_t latches,
                                       bool pin_high, uint32_t now_us);

@@ -40,11 +40,31 @@ static bool initialized;
 static_assert(ZB_GPIO_EDGE_FALL == GPIO_IRQ_EDGE_FALL, "debouncer latch bits");
 static_assert(ZB_GPIO_EDGE_RISE == GPIO_IRQ_EDGE_RISE, "debouncer latch bits");
 
-// Acknowledges the edge latches of button i and passes them to the debouncer
-// with the level read after the acknowledge, timestamped after that read. An
-// edge after the acknowledge sets its latch again instead of being lost. The
-// interrupt and the poll both come through here, so the debouncer sees every
-// acknowledged latch.
+// Services the edge latches of button i: read them, acknowledge the bits
+// read, read the level, read the time, read the latches again, then pass the
+// result to the debouncer. The interrupt and both poll passes come through
+// here. Five register accesses at most, no retry.
+//
+// The acknowledge is write-1-to-clear on the bits read, so a latch of the
+// same polarity set again between the read and the acknowledge is cleared
+// with it. A single latch is still trustworthy for this reason:
+//
+// - Only one latch read, X, means exactly one transition since the previous
+//   acknowledge, because transitions alternate. The pin was on the X side at
+//   the read.
+// - Any transition after the read sets a latch that survives until the second
+//   read. Between the read and the acknowledge the first such transition is
+//   the opposite of X, whose latch the acknowledge leaves alone. After the
+//   acknowledge nothing clears a latch.
+//
+// So a second read that finds nothing proves the one transition was the only
+// one from the previous acknowledge until after the time read, and the level
+// and time describe it. A second read that finds a latch proves at least one
+// more transition somewhere in that window, possibly invisible in the level
+// read (down, then up again before the pin read). The debouncer then gets
+// both latch bits and resynchronizes to the level read instead of timing a
+// single transition. The latch found stays set, and the interrupt or the
+// poll's second pass takes it next, with a later time.
 static void service_pin(unsigned i) {
     uint pin = button_pins[i];
     uint32_t events = gpio_get_irq_event_mask(pin) & BUTTON_EDGES;
@@ -54,10 +74,13 @@ static void service_pin(unsigned i) {
     gpio_acknowledge_irq(pin, events);
     bool high = gpio_get(pin);
     uint32_t now = time_us_32();
-    zb_debounce_latched(&debounce, i, events, high, now);
+    uint32_t again = gpio_get_irq_event_mask(pin) & BUTTON_EDGES;
+    zb_debounce_latched(&debounce, i, again ? BUTTON_EDGES : events, high, now);
     stats.edges++;
     if (events == BUTTON_EDGES) {
         stats.coalesced++;
+    } else if (again) {
+        stats.late++;
     }
 }
 
@@ -114,8 +137,10 @@ zb_input_event_t zb_input_poll(void) {
     // set at an unknown point of that window, by an edge during the first
     // pass, the pin read or the time read. The poll ignores that button's
     // level and the second pass hands the latch to the debouncer with a time
-    // read after now_us. Each pass reads every pin once, and an edge after a
-    // pass leaves its latch for the interrupt, so nothing here retries.
+    // read after now_us. A latch that service_pin finds set again after its
+    // own time read stays set, so this check sees it too. Each pass services
+    // every pin once, and an edge after a pass leaves its latch for the
+    // interrupt, so nothing here retries.
     for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
         service_pin(i);
     }

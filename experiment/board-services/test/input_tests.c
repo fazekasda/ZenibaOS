@@ -241,6 +241,31 @@ static zb_input_event_t poll_at(log_t *log, uint32_t t, unsigned step, const pin
     return ev;
 }
 
+// Runs the interrupt handler at time t, as the bank interrupt would for a
+// pending latch, with edges injected before mock access number step of the
+// handler (or right after it if step is past its end). Any latch the handler
+// leaves set raises the interrupt again.
+static void irq_at(uint32_t t, unsigned step, const pin_edge_t *edges, unsigned count,
+                   uint32_t after) {
+    CHECK(!hw.masked && latch_pending());
+    hw.now = t;
+    hw.steps = 0;
+    hw.inject_step = step;
+    hw.inject = edges;
+    hw.inject_count = count;
+    hw.inject_after = after;
+    hw.inject_pin = PIN_HOME;
+    hw.injected = false;
+    hw.masked = true;
+    hw.handler();
+    hw.masked = false;
+    if (edges && !hw.injected) {
+        apply_injection();
+    }
+    hw.inject = NULL;
+    run_pending_irq();
+}
+
 static zb_input_event_t poll_plain(log_t *log, uint32_t t) {
     return poll_at(log, t, 0, NULL, 0, t);
 }
@@ -372,6 +397,142 @@ static void test_single_edge_every_step(void) {
     }
 }
 
+// Edges between a latch read and its acknowledge. HOME down at 1000 with its
+// interrupt, up at 2998 with its RISE latch pending. The service reads RISE,
+// then HOME goes down at 2999 and up at 3000 before the acknowledge. The
+// acknowledge clears the RISE set again at 3000 together with the one it read
+// and leaves FALL. The pin reads high at 3002, which agrees with RISE, but the
+// down level ended at 2998 after 1998 us and must not become a press. The
+// latch read after the time shows the extra transitions.
+enum { PATH_POLL, PATH_IRQ };
+
+static void home_down_then_rise_pending(void) {
+    edge_irq(PIN_HOME, false, 1000);
+    hw.masked = true;
+    hw.now = 2998;
+    set_pin(PIN_HOME, true);
+    hw.masked = false;
+}
+
+static void service_at(log_t *log, int path, uint32_t t, unsigned step, const pin_edge_t *edges,
+                       unsigned count, uint32_t after) {
+    if (path == PATH_POLL) {
+        poll_at(log, t, step, edges, count, after);
+    } else {
+        irq_at(t, step, edges, count, after);
+    }
+}
+
+static void test_ack_race(void) {
+    // Steps of the HOME service in either path: five empty latch reads for
+    // the other pins, then the HOME latch read, and the acknowledge.
+    const unsigned ack_step = ZB_BUTTON_COUNT + 1;
+    static const pin_edge_t pair[] = {{2999, false}, {3000, true}};
+    for (int path = PATH_POLL; path <= PATH_IRQ; path++) {
+        reset();
+        log_t log = {0};
+        home_down_then_rise_pending();
+        service_at(&log, path, 2998, ack_step, pair, 2, 3002);
+        CHECKF(!latch_pending(), "path=%d", path);
+        CHECKF(stats.late == 1, "path=%d late=%u", path, stats.late);
+        CHECKF(stats.coalesced == 0, "path=%d", path);
+        // The late resync, then the left FALL disagreeing with the high pin.
+        CHECKF(debounce.resyncs == 2, "path=%d resyncs=%u", path, debounce.resyncs);
+        for (uint32_t t = 3200; t < 12000; t += 700) {
+            poll_plain(&log, t);
+        }
+        CHECKF(log.presses == 0 && log.releases == 0, "path=%d presses=%u", path, log.presses);
+        CHECK(!log.held);
+        CHECK(stats.presses == 0);
+    }
+}
+
+// The same setup with edge bursts landing before every mock access of the
+// service and once after it, through the poll and through the interrupt.
+// Bursts that end high leave the 1998 us down level as the only down level:
+// never a press. A burst that ends low starts a real press, held until 20000:
+// exactly one press, timed no earlier than its fall and no later than the
+// observation after it, and one release at 20000.
+static void test_ack_race_every_step(void) {
+    static const pin_edge_t pair[] = {{2999, false}, {3000, true}};
+    // Same polarity latched twice before the acknowledge.
+    static const pin_edge_t twice[] = {{2999, false}, {3000, true}, {3001, false}, {3002, true}};
+    static const pin_edge_t fall[] = {{2999, false}};
+    static const struct {
+        const pin_edge_t *edges;
+        unsigned count;
+        bool ends_down;
+    } bursts[] = {{pair, 2, false}, {twice, 4, false}, {fall, 1, true}};
+    const uint32_t after = 3004;
+    for (int path = PATH_POLL; path <= PATH_IRQ; path++) {
+        for (unsigned b = 0; b < sizeof bursts / sizeof bursts[0]; b++) {
+            for (unsigned step = 1; step <= 24; step++) {
+                reset();
+                log_t log = {0};
+                home_down_then_rise_pending();
+                service_at(&log, path, 2998, step, bursts[b].edges, bursts[b].count, after);
+                CHECK(!latch_pending());
+                for (uint32_t t = 3200; t < 20000; t += 700) {
+                    poll_plain(&log, t);
+                }
+                if (bursts[b].ends_down) {
+                    edge_irq(PIN_HOME, true, 20000);
+                }
+                for (uint32_t t = 20100; t < 30000; t += 700) {
+                    poll_plain(&log, t);
+                }
+                CHECK(!log.held);
+                if (!bursts[b].ends_down) {
+                    CHECKF(log.presses == 0 && log.releases == 0,
+                           "path=%d burst=%u step=%u presses=%u", path, b, step, log.presses);
+                    continue;
+                }
+                CHECKF(log.presses == 1 && log.releases == 1,
+                       "path=%d burst=%u step=%u presses=%u releases=%u", path, b, step,
+                       log.presses, log.releases);
+                CHECKF((int32_t)(log.press_edge[0] - 2999) >= 0 &&
+                           (int32_t)(after - log.press_edge[0]) >= 0,
+                       "path=%d step=%u press edge %u", path, step, log.press_edge[0]);
+                CHECK(log.release_edge[0] == 20000);
+            }
+        }
+    }
+}
+
+// A genuine press a poll saw settle, whose release bounces while the
+// interrupt or a poll services the release latch: one press at 1000, one
+// release timed from the release edge or from an observation after the
+// bounce, never lost.
+static void test_release_bounce_every_step(void) {
+    static const pin_edge_t bounce[] = {{20001, false}, {20002, true}};
+    const uint32_t after = 20004;
+    for (int path = PATH_POLL; path <= PATH_IRQ; path++) {
+        for (unsigned step = 1; step <= 24; step++) {
+            reset();
+            log_t log = {0};
+            edge_irq(PIN_HOME, false, 1000);
+            poll_plain(&log, 3500);
+            CHECK(log.presses == 1 && log.held);
+            hw.masked = true;
+            hw.now = 20000;
+            set_pin(PIN_HOME, true);
+            hw.masked = false;
+            service_at(&log, path, 20000, step, bounce, 2, after);
+            CHECK(!latch_pending());
+            for (uint32_t t = 20500; t < 30000; t += 700) {
+                poll_plain(&log, t);
+            }
+            CHECKF(log.presses == 1 && log.releases == 1, "path=%d step=%u releases=%u", path,
+                   step, log.releases);
+            CHECK(log.press_edge[0] == 1000);
+            CHECKF((int32_t)(log.release_edge[0] - 20000) >= 0 &&
+                       (int32_t)(after - log.release_edge[0]) >= 0,
+                   "path=%d step=%u release edge %u", path, step, log.release_edge[0]);
+            CHECK(!log.held);
+        }
+    }
+}
+
 // Stable HOME press and release with one interrupt per edge and quiet polls:
 // the times are the interrupt times and the poll reports the latency.
 static void test_stable_home(void) {
@@ -443,6 +604,9 @@ int main(void) {
     test_glitch_every_step();
     test_bounce_every_step();
     test_single_edge_every_step();
+    test_ack_race();
+    test_ack_race_every_step();
+    test_release_bounce_every_step();
     printf("board-services input adapter tests: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
