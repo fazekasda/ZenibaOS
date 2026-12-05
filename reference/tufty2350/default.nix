@@ -7,6 +7,8 @@
 #   * picotool 2.3.0 is built here from pinned source instead of by CMake's
 #     FetchContent at configure time,
 #   * ccache is not used,
+#   * MicroPython's manifest tool walks frozen-module directories in sorted
+#     order, so the firmware does not depend on the build filesystem,
 #   * the version string and build date are fixed to the values in the
 #     published v3.1.1 image instead of coming from the CI job environment.
 { pkgs }:
@@ -83,6 +85,9 @@ let
     place ${sources.btstack} $out/micropython/lib/btstack
     patch -d $out/micropython/lib/pico-sdk -p1 < $out/tufty2350/ci/pico-sdk-crt0-startup-rosc.patch
     patch -d $out/micropython/lib/cyw43-driver -p1 < $out/tufty2350/ci/cyw43-driver-bounded-auth-retry.patch
+    # Not a vendor patch: make the frozen-module order independent of the
+    # build filesystem. See docs/reference-build.md.
+    patch -d $out/micropython -p1 < ${./micropython-manifest-sorted-walk.patch}
 
     place ${sources.pimoroni-pico} $out/pimoroni-pico
     pp=$out/pimoroni-pico

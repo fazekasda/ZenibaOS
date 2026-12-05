@@ -1,0 +1,30 @@
+Walk frozen-module directories in sorted order.
+
+os.walk returns entries in readdir order, which depends on the host filesystem
+(ext4 hashes names with a per-filesystem seed; tmpfs uses another order). The
+frozen module tables, qstr pools and binary info list follow that order, so
+without this patch the same sources give different firmware bytes when
+the build tree sits on a different filesystem. ZenibaOS applies this to the reference build only.
+
+--- a/tools/manifestfile.py
++++ b/tools/manifestfile.py
+@@ -314,8 +314,9 @@
+                 os.chdir(self._resolve_path(base_path))
+
+             # Find all candidate files.
+-            for dirpath, _, filenames in os.walk(package_path or ".", followlinks=True):
+-                for file in filenames:
++            for dirpath, dirnames, filenames in os.walk(package_path or ".", followlinks=True):
++                dirnames.sort()
++                for file in sorted(filenames):
+                     file = os.path.relpath(os.path.join(dirpath, file), ".")
+                     _, ext = os.path.splitext(file)
+                     if ext.lower() in exts:
+@@ -413,6 +414,7 @@
+
+     def _require_from_path(self, library_path, name, version, extra_kwargs):
+         for root, dirnames, filenames in os.walk(library_path):
++            dirnames.sort()
+             if os.path.basename(root) == name and "manifest.py" in filenames:
+                 self.include(root, is_require=True, **extra_kwargs)
+                 return True
