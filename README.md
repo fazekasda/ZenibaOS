@@ -17,6 +17,8 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 
 `nix build .#tufty2350-reference` rebuilds the stock Pimoroni 3.1.1 firmware from pinned sources for comparison. See [the reference build](docs/reference-build.md).
 
+`nix build .#tufty2350-boardtest` builds a bench image for the display, button, RTC and PSRAM drivers. See [board services](docs/board-services.md).
+
 ## Documentation
 
 - [Contribution and development guide](CONTRIBUTING.md)
@@ -28,6 +30,7 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 - [First Tufty prototype plan](docs/prototype-plan.md)
 - [Hardware reference](docs/hardware.md)
 - [Tufty 3.1.1 reference build](docs/reference-build.md)
+- [Board services for the Tufty experiment](docs/board-services.md)
 - [Rust and Zig research](docs/language.md)
 - [User runtimes, IPC and USB storage](docs/runtime-storage.md)
 

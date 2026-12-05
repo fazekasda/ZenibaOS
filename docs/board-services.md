@@ -1,0 +1,218 @@
+# Board services for the Tufty experiment
+
+Task P02 of the [V1 plan](v1-implementation-plan.md). This page covers the display, input, RTC and diagnostics drivers that the lifecycle experiment uses on Tufty 2350, the bench image that exercises them, and the hardware tests that are still open. The code lives in [`experiment/board-services`](../experiment/board-services). The LED bring-up image is still the default package, and the reference build from P01 is unchanged.
+
+No badge has run this code yet. Everything below about behavior on hardware is a prediction until the bench steps at the end produce evidence.
+
+## Scope and boundary with P04
+
+P02 owns the drivers and their C interfaces. P04 owns MicroPython startup, the threaded VM, core 1 dispatch and the experiment image's build and Nix integration. The board services therefore build as a separate bench image, `zenibaos-boardtest`, with its own CMake project. They do not touch `firmware/`, the MicroPython build or core 1.
+
+| Path | Contents |
+| --- | --- |
+| `include/zb_display.h`, `src/display.c` | ST7789 display with present-ready signalling |
+| `include/zb_input.h`, `src/input.c` | Six buttons with an edge latch |
+| `include/zb_rtc.h`, `src/rtc.cpp` | PCF85063A RTC through the vendor driver |
+| `include/zb_diag.h`, `src/diag.c` | Clock, SRAM, PSRAM, claim and interrupt report, PSRAM pattern test |
+| `include/zb_frame.h`, `src/frame.c` | Pixel doubling and column streaming, device independent |
+| `include/zb_buttons.h`, `src/buttons.c` | Debouncing, device independent |
+| `include/zb_time.h`, `src/time.c` | RTC register decoding and time text, device independent |
+| `include/zb_clockface.h`, `src/clockface.c` | 5 × 7 font and clock screen, device independent |
+| `board_services.cmake` | `zeniba_board_services` Pico SDK INTERFACE library |
+| `boardtest/` | Bench image: clock, buttons and diagnostics over USB serial |
+| `test/host_tests.c` | Host tests of the device-independent files |
+| `check.py` | Artifact audit of the bench image |
+
+## Commands
+
+```sh
+nix build .#tufty2350-boardtest                          # bench image: .uf2, .elf, .elf.map, .dis
+nix build .#checks.x86_64-linux.board-services-tests     # host tests, -O0 and -O2, ASan and UBSan
+nix build .#checks.x86_64-linux.tufty2350-boardtest      # artifact audit, reports in result/
+nix flake check
+```
+
+To run the host tests outside Nix:
+
+```sh
+cd experiment/board-services
+gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude \
+  src/frame.c src/buttons.c src/time.c src/clockface.c test/host_tests.c -o /tmp/zb-host-tests
+/tmp/zb-host-tests
+```
+
+## Build configuration
+
+The bench image uses the same build inputs as the reference image from P01, taken from `reference.buildRoot`. That means Pico SDK 2.3.0 with Pimoroni's crt0 patch, the vendor board header `pimoroni_tufty2350.h`, MicroPython's TinyUSB, the pimoroni-pico drivers and Arm GCC 13.3.rel1. The drivers are therefore compiled the way they will be when P04 links them into MicroPython.
+
+- System clock: 250 MHz at 1.20 V, from the vendor board header. `boardtest/main.c` fails to compile if the header selects another clock, because the timing results only compare with the stock image at its clock.
+- Calling convention: soft-float ABI, ELF flags `0x5000200`, the same as the reference image. The LED build and its Rust library use the hard-float ABI. [Reference build notes](reference-build.md#compiler-and-abi) describe that open choice for P04.
+- PSRAM: brought up by the SDK's `runtime_init_setup_psram` after the clocks, using the board header's chip select (GPIO8) and 8 MiB size.
+- The vendor header names `mp_pico_panic` as the panic function. The bench image defines it to print the message and flash the rear LED.
+
+## Interfaces
+
+All interfaces are C and need no heap. Each service is used from one core, the one that called its `init`. That core also takes the service's interrupts.
+
+### Display and present-ready
+
+```c
+zb_display_status_t zb_display_init(void);
+uint16_t *zb_display_framebuffer(void);                 /* 160 x 120 RGB565, row major */
+bool zb_display_ready(void);                             /* present-ready */
+zb_display_status_t zb_display_present(zb_present_mode_t mode);  /* NOW or VSYNC */
+void zb_display_poll(void);                              /* TE timeout fallback */
+void zb_display_wait(void);
+void zb_display_set_backlight(uint8_t brightness);
+```
+
+The application draws into a 160 × 120 native-endian RGB565 framebuffer of 38,400 bytes. `zb_display_present` returns at once. The DMA completion interrupt converts the frame one source column at a time into two 960-byte line buffers: it byte-swaps each pixel, doubles it vertically and sends the column twice for horizontal doubling. This produces the 320 × 240 column-major stream that the vendor driver sends in LORES mode. `zb_display_ready()` turns true again when the last byte has left the DMA engine. Until then the interrupt still reads the framebuffer and the caller must not draw. A second `present` call during a transfer returns `ZB_DISPLAY_BUSY` and is counted.
+
+`ZB_PRESENT_VSYNC` waits for a rising edge on the tearing-effect pin before starting. The polarity of TE on this panel is not known yet. If no edge arrives within 50 ms the frame starts anyway and `te_timeouts` counts it, so a wrong guess costs time rather than a hang.
+
+Reused from the vendor driver, `tufty2350` v3.1.1 `modules/c/st7789`: the PIO program (assembled from the pinned `.pio` file, not copied), pins, PIO block and GPIO base, the 44 MHz PIO clock cap with half-integer dividers, the DMA and PIO stall handshake, the full init sequence, GRAM orientation, the LORES pixel packing and the backlight curve with its 8192 minimum. Changed: RGB565 source instead of RGBA8888, conversion in the DMA interrupt instead of a blocking loop, and no MicroPython event pump.
+
+### Input
+
+```c
+void zb_input_init(void);
+zb_input_event_t zb_input_poll(void);    /* held, pressed, released, first edge time */
+uint8_t zb_input_raw(void);
+```
+
+Buttons use the vendor bit layout: HOME `0x20`, A `0x10`, B `0x08`, C `0x04`, UP `0x02`, DOWN `0x01`. Every button is active low with the internal pull-up, as in the vendor header. A falling edge sets a latch in the interrupt handler. `zb_input_poll` debounces with a 2 ms settle time per button. A latched press whose button is already up again is reported as pressed and released in the same poll, so a short press during a long transfer or callback is not lost. The event carries the interrupt time of the press edge, which gives the press-to-handling latency.
+
+### RTC
+
+```c
+zb_rtc_status_t zb_rtc_init(void);       /* POWER_EN high, 10 ms, I2C0 at 400 kHz, probe */
+zb_rtc_status_t zb_rtc_read(zb_time_t *out);
+zb_rtc_status_t zb_rtc_set(const zb_time_t *t);
+```
+
+Statuses are `OK`, `UNSET` (oscillator-stop flag set: the time is decoded but must not be trusted, for example by TLS), `INVALID` (non-BCD or impossible date), `IO_ERROR` and `NOT_INITIALIZED`. The service builds on `pimoroni::I2C` and `pimoroni::PCF85063A` from the pinned pimoroni-pico. Reads use the SDK's timeout variants on the vendor bus object, because the vendor `get_datetime` ignores I2C errors and masks the oscillator-stop flag. Writes use the vendor `set_datetime`, which clears the flag, followed by a read-back.
+
+### Diagnostics
+
+`zb_diag_collect` and `zb_diag_print` report one `[topic] key=value` line per topic: `clock`, `sram`, `psram`, `claims`, `display-hw`, `display`, `input` and `rtc`. `zb_diag_psram_test` writes and verifies a PSRAM range through the uncached alias at `0x15000000` and reports throughput. It destroys the range, so an integrated image may only run it on PSRAM nothing else uses. `zb_diag_paint_stack` fills the unused core 0 stack so `stack_peak` reports the deepest use.
+
+## Hardware ownership
+
+The display and input services take only what the vendor display and input code take, plus button edge interrupts. They share interrupt lines through the SDK's shared and raw handler APIs, the way CYW43 shares `IO_IRQ_BANK0` for GPIO24.
+
+| Resource | Owner | How claimed |
+| --- | --- | --- |
+| PIO1, GPIO base 16 | Display | `pio_set_gpio_base(pio1, 16)`. Fails if another owner already set PIO1 to base 0. |
+| One PIO1 state machine, 2 instructions | Display | `pio_claim_unused_sm`, `pio_add_program`. The number is chosen at run time and reported as `display-hw sm=`. |
+| One DMA channel | Display | `dma_claim_unused_channel`, reported as `display-hw dma=` |
+| `DMA_IRQ_1` | Display | `irq_add_shared_handler`. The handler acknowledges only its own channel. |
+| `IO_IRQ_BANK0`, GPIO21 rising edge | Display (TE) | `gpio_add_raw_irq_handler_masked`. The edge is enabled only while a VSYNC present waits. |
+| `IO_IRQ_BANK0`, GPIO6, 7, 9, 10, 11, 22 falling edge | Input | `gpio_add_raw_irq_handler_masked` |
+| PWM slice 5 channel A (GPIO26) | Display backlight | |
+| GPIO27, 28, 30, 31, 32 to 39 | Display | CS, DC, WR, RD, D0 to D7 |
+| I2C0 on GPIO4/5 at 400 kHz, GPIO41 | RTC | GPIO41 also powers the panel |
+| Core 1 | Not used | P04 |
+| GPIO24 (CYW43 data and host wake) | Not touched | P07 |
+| GPIO0 | Bench image only | Heartbeat on rear LED CL0 |
+
+CYW43 takes the first PIO block whose window covers GPIO23 to 29 and has a free state machine and program space ([peripheral table](reference-build.md#peripheral-allocation)). Initialize the display before the radio so PIO1 gets base 16 before anything else loads a program there.
+
+## Memory
+
+From the audit of the bench image (`result/memory.txt`):
+
+| Item | Bench image | Reference image |
+| --- | --- | --- |
+| Framebuffer | 38,400 bytes, 160 × 120 RGB565 | 307,200 bytes, 320 × 240 RGBA8888 |
+| Line buffers | 1,920 bytes | 1,920 bytes |
+| Static SRAM, data and bss | 48,060 bytes, including USB stdio and the test app | 486,720 bytes |
+| Core 0 stack | 2 KiB reserved by the SDK default | 12 KiB |
+
+The audit fails if the framebuffer or line buffers change size or static SRAM exceeds 64 KiB. Stack and heap peaks need hardware. The `[sram]` line reports them.
+
+## Timing expected at 250 MHz
+
+These are calculations from the code, not measurements.
+
+| Quantity | Expected | Reported as |
+| --- | --- | --- |
+| PIO clock | 250 MHz / 6 = 41.7 MHz, 2 cycles per byte, 20.8 MB/s | `display-hw clkdiv_x256=1536` |
+| Frame on the wire | 153,600 bytes, at least 7.4 ms | `display frame_us_*` |
+| Column conversion in the interrupt | 120 pixels, a few microseconds, 158 times per frame | `display irq_refill_us_*` |
+| Panel refresh with `FRCTRL2 0x0F` | about 60 Hz per the vendor table | `display te_wait_us_max` |
+| RTC read | 9 bytes at 400 kHz, about 0.25 ms | `rtc read_us_*` |
+| Button settle | 2 ms after the edge | `input latency_us_*` |
+
+## Integration interface for P04
+
+P04 decides how the experiment image is built. To link the board services into it:
+
+1. Pass the pinned trees that the reference build already places in its build root: `-DZENIBA_TUFTY2350_DIR=<root>/tufty2350` and `-DPIMORONI_PICO_PATH=<root>/pimoroni-pico`. Then `include(experiment/board-services/board_services.cmake)` and link `zeniba_board_services`. The file reuses the `pimoroni_i2c` and `pcf85063a` targets if the MicroPython user modules already define them.
+2. Remove `include(modules/c/st7789/micropython)` from the board's user modules. The vendor module claims the same PIO1 state machine slot, DMA channel and pins, reserves the 300 KiB RGBA framebuffer and blocks in `update()`.
+3. Call `zb_rtc_init` (it raises POWER_EN), then `zb_display_init`, then `zb_input_init` on core 0 before the radio starts. Keep calling `zb_input_poll` and `zb_display_poll` from core 0's dispatch loop between callbacks.
+4. Choose the ABI. The board services build either way. Only the Rust library constrains it.
+5. Do not call `zb_diag_psram_test` on PSRAM that holds the MicroPython heap.
+
+The vendor stock apps expect the `_input` module and the `st7789` bindings. A MicroPython binding for these interfaces is P04's or P05's call and is not part of this change.
+
+## Bench procedure
+
+Flashing a badge needs a separate, explicit request. These steps are for that run. Record for each: board (revision if visible), firmware commit and image SHA-256, clock, what was expected and what was observed, and the serial log with any credentials removed.
+
+### 1. Back up the badge
+
+1. On the stock firmware, double-press RESET to enter disk mode. Copy the whole `TUFTY` drive to the host and eject.
+2. Back up the LittleFS root, which disk mode does not export: `mpremote connect /dev/ttyACM0 cp -r :/ ./tufty-littlefs-backup/`.
+3. Record the stock version shown by `mpremote connect /dev/ttyACM0 exec "import os; print(os.uname())"`.
+
+### 2. Verify the reference image
+
+Build `nix build .#tufty2350-reference` and flash `result/tufty2350-reference.uf2` (firmware and ROMFS only, the FAT and LittleFS regions stay): hold HOME/BOOT, tap RESET, copy the file to the `RP2350` drive. Then check:
+
+| Function | Step | Pass |
+| --- | --- | --- |
+| Display | Stock launcher appears | Readable image, correct colors and orientation |
+| Buttons | `mpremote exec "from machine import Pin; print([Pin.board.BUTTON_A.value(), Pin.board.BUTTON_HOME.value()])"` while holding A | `[0, 1]` |
+| RTC | `mpremote exec "from machine import I2C; from pcf85063a import PCF85063A; print(PCF85063A(I2C()).datetime())"` twice, 5 s apart | Seconds advance |
+| PSRAM | `mpremote exec "import gc; print(gc.mem_free())"` | Several MB free, since the GC heap is in PSRAM |
+| Wi-Fi | `mpremote exec "import network; w=network.WLAN(network.STA_IF); w.active(True); print(w.scan())"`, then connect to the test network | Networks listed, `w.isconnected()` true |
+
+### 3. Run the board-services image
+
+1. `nix build .#tufty2350-boardtest` and record `sha256sum result/zenibaos-boardtest.uf2`.
+2. Hold HOME/BOOT, tap RESET and copy `zenibaos-boardtest.uf2` to `RP2350`. The image covers `0x10000000` to `0x1000bdc8` plus the RP2350-E10 block at `0x10ffff00` that the stock image also carries. The ROMFS and FAT regions are not written.
+3. Open the serial port within 1.5 s to catch the boot report: `picocom -b 115200 /dev/ttyACM0`, or reconnect and type `diag`.
+4. Set the clock: `time 2026-12-05 13:45:00` (any current UTC time). Expect `[console] rtc set status=ok`.
+5. Run through the checks below. Leave it running for at least 60 s so the 10 s reports accumulate.
+6. To return to stock firmware, flash `tufty2350-reference.uf2` or the published `tufty-v3.1.1-micropython.uf2` the same way, then restore the backups if anything is missing.
+
+| Check | What to do | Pass | Log lines |
+| --- | --- | --- | --- |
+| Image and doubling | Look at the screen | "ZENIBA BOARD TEST", date, large time, six button boxes, counters. Square 2 × 2 pixels, no tearing diagonal, white text on black | photo |
+| RTC drawn | Watch for 10 s | Time advances once per second. After `time ...` it is white with `RTC OK` | `[rtc]` |
+| RTC unset | Before step 4 on a fresh or battery-removed badge | Amber time and `RTC UNSET - SET OVER USB` | `[boot] ... rtc=unset` |
+| Button during transfer | Press each button a few times, short and long | A box turns green while held. `[event] ... during_transfer=1` appears for most presses | `[event]`, `[input]`, `[app] presses_during_transfer` |
+| Latency | Same | `latency_us` about 2,000 to 3,000 predicted. Record the value | `[input] latency_us_max` |
+| Frame timing | Read a 10 s report | `frame_us_min` at least 7,400. `te_timeouts=0` | `[display]` |
+| TE | Same | `te_waits` grows with `frames`, `te_wait_us_max` below about 17,000 | `[display]` |
+| PSRAM | Boot report, and `psram` | `[psram] available=1 size=8388608`, `[psram-test] ... errors=0` | `[psram]`, `[psram-test]` |
+| Clock | Boot report | `[clock] sys_hz=250000000 vreg_mv=1200` | `[clock]` |
+| Claims | Boot report | `pio1_sm` has one bit, `pio_gpio_base=0,16,0`, one DMA bit, `irq_dma1=1 irq_bank0=1` | `[claims]`, `[display-hw]` |
+| Memory | After 60 s | `stack_peak` below 2,048, `heap_used` small | `[sram]` |
+
+If `te_timeouts` grows with every frame, the TE edge never arrives. Record that, since it settles the polarity question, and note that the frames still present.
+
+## Open hardware gates
+
+These stay pending until an authorized run on a retail Tufty records them.
+
+1. Reference image on a backed-up badge: display, buttons, RTC, PSRAM and Wi-Fi association.
+2. Board-services image shows a correct picture: byte order, color inversion, orientation, 2 × 2 doubling.
+3. TE polarity and whether edge-triggered VSYNC avoids tearing.
+4. Frame time, interrupt conversion cost and TE wait at 250 MHz.
+5. A button press handled while a frame transfer is active, with its latency.
+6. RTC read and set, and the oscillator-stop flag after battery removal.
+7. PSRAM size, pattern test errors and uncached throughput.
+8. The run-time PIO state machine, DMA channel and interrupt core.
+9. Core 0 stack and heap peaks.
+10. Display and radio together. This image does not start CYW43, so P04 or P07 records coexistence once both run in one image.
