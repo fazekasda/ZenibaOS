@@ -21,6 +21,8 @@ from __future__ import annotations
 import argparse
 import calendar
 import contextlib
+import ctypes
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -220,11 +222,8 @@ GENERATIONS = "generations"
 LOCK = ".lock"
 GENERATION_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")
 STAGING_PREFIX = ".staging-"
-# tempfile.mkdtemp() appends 8 characters from this alphabet.
-STAGING_RE = re.compile(r"^\.staging-[a-z0-9_]{8}$")
-TMP_LINK_RE = re.compile(r"^\.(.+)\.[0-9a-f]{8}\.tmp$")
 # Every name openssl and _stage_certs create in a staging directory, including
-# intermediates deleted before the rename.
+# intermediates deleted before the rename. A failed run unlinks only these.
 STAGING_NAMES = frozenset(
     {*CERT_OUTPUTS, "rogue-ca.key", "ca.cnf", "rogue-ca.cnf", "ca.srl", "rogue-ca.srl"}
     | {f"{leaf}.{ext}" for leaf in VARIANTS for ext in ("ext", "csr")}
@@ -452,74 +451,69 @@ def _publish_certs(state_dir: Path, gen_id: str, force: bool) -> None:
     _fsync_dir(state_dir)
 
 
-def _owned_files(directory: Path, allowed: frozenset[str]) -> list[Path] | None:
-    """The files in `directory` if it holds only regular files this tool writes, else None."""
-    try:
-        if not stat.S_ISDIR(os.lstat(directory).st_mode):
-            return None
-        entries = list(directory.iterdir())
-        for entry in entries:
-            if entry.name not in allowed or not stat.S_ISREG(os.lstat(entry).st_mode):
-                return None
-    except OSError:
-        return None
-    return entries
+def _discard_own(directory: Path, names: frozenset[str]) -> None:
+    """Remove a directory this invocation created, without recursing.
 
-
-def _remove_owned(directory: Path, allowed: frozenset[str]) -> None:
-    """Delete `directory` only if it holds nothing but files this tool writes.
-
-    A subdirectory, a symlink or an unknown name leaves the whole directory
-    in place. Deletion unlinks each file and then calls rmdir. It never
-    recurses, so a file added in the meantime also stops it.
+    Only `names` (files this run may have written there) are unlinked, then
+    the directory is removed with rmdir. Anything else that appeared in it
+    makes rmdir fail, and the directory stays with a warning.
     """
-    files = _owned_files(directory, allowed)
-    if files is None:
-        print(f"warning: leaving {directory} in place; it is not a directory holding only files this tool writes", file=sys.stderr)
-        return
+    for name in names:
+        with contextlib.suppress(OSError):
+            os.unlink(directory / name)
     try:
-        for entry in files:
-            entry.unlink()
         directory.rmdir()
+    except FileNotFoundError:
+        pass
     except OSError as exc:
-        print(f"warning: could not remove {directory}: {exc}", file=sys.stderr)
+        print(f"warning: leaving {directory} in place: {exc}", file=sys.stderr)
 
 
-def _prune(state_dir: Path, keep: set[str]) -> None:
-    """Remove older generations and leftovers of interrupted runs.
+_RENAME_NOREPLACE = 1
+_AT_FDCWD = -100
 
-    The set just replaced stays, so a reader that resolved `current` a moment
-    before the switch can still open its files. Only entries whose name and
-    contents match what this tool writes are removed; anything else in
-    `generations/` or the state directory stays.
+
+def _rename_noreplace(src: Path, dst: Path) -> None:
+    """Rename `src` to `dst`, failing with FileExistsError if `dst` exists.
+
+    A plain rename would silently replace an empty directory at `dst`.
+    renameat2(RENAME_NOREPLACE) checks and renames in one step. On a kernel
+    or filesystem without it, `dst` is checked first; the exclusive lock
+    keeps other `certs` runs out of that window.
     """
-    generations = state_dir / GENERATIONS
-    for entry in sorted(generations.iterdir()):
-        if entry.name in keep:
-            continue
-        if GENERATION_RE.match(entry.name):
-            _remove_owned(entry, frozenset(CERT_OUTPUTS))
-        elif STAGING_RE.match(entry.name):
-            _remove_owned(entry, STAGING_NAMES)
-    for entry in state_dir.iterdir():
-        match = TMP_LINK_RE.match(entry.name)
-        if not match or not entry.is_symlink():
-            continue
-        name, target = match.group(1), os.readlink(entry)
-        if name == CURRENT:
-            ours = target.startswith(f"{GENERATIONS}/") and bool(GENERATION_RE.match(target.partition("/")[2]))
-        else:
-            ours = name in CERT_OUTPUTS and target == f"{CURRENT}/{name}"
-        if ours:
-            with contextlib.suppress(OSError):
-                entry.unlink()
+    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if renameat2 is not None:
+        if renameat2(_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE) == 0:
+            return
+        err = ctypes.get_errno()
+        if err not in (errno.EINVAL, errno.ENOSYS):
+            raise OSError(err, os.strerror(err), str(src), None, str(dst))
+    if os.path.lexists(dst):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst))
+    os.rename(src, dst)
 
 
 def _new_generation_id() -> str:
     return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(4)
 
 
+def _unused_generation_id(generations: Path) -> str:
+    """A generation ID with nothing at generations/<id> yet."""
+    for _ in range(8):
+        gen_id = _new_generation_id()
+        if not os.path.lexists(generations / gen_id):
+            return gen_id
+    raise SystemExit(f"could not find an unused generation ID in {generations}")
+
+
 def generate_certs(state_dir: Path, hostnames: list[str], ips: list[str], days: int, force: bool) -> dict:
+    """Build a new generation and publish it.
+
+    Earlier generations stay under generations/; see the retention notes in
+    docs/paced-transfer-fixture.md. The run removes only the staging or
+    generation directory it created itself, and only while the new set is
+    not active.
+    """
     state_dir = check_state_dir(state_dir)
     preflight_cert_outputs(state_dir, force)
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -529,25 +523,26 @@ def generate_certs(state_dir: Path, hostnames: list[str], ips: list[str], days: 
         preflight_cert_outputs(state_dir, force)
         generations = state_dir / GENERATIONS
         generations.mkdir(mode=0o700, exist_ok=True)
-        previous = _current_generation(state_dir)
-        gen_id = _new_generation_id()
+        gen_id = _unused_generation_id(generations)
         work = Path(tempfile.mkdtemp(dir=generations, prefix=STAGING_PREFIX))
+        own = work  # the directory this run created, under its current name
         try:
             info = _stage_certs(work, state_dir, gen_id, hostnames, ips, days)
             # Check again in case something appeared while openssl ran.
             preflight_cert_outputs(state_dir, force)
             _fsync_dir(work)
-            os.rename(work, generations / gen_id)
+            # Never replaces anything already at generations/<gen_id>.
+            _rename_noreplace(work, generations / gen_id)
+            own = generations / gen_id
             _fsync_dir(generations)
         except OSError as exc:
-            shutil.rmtree(work, ignore_errors=True)
-            shutil.rmtree(generations / gen_id, ignore_errors=True)
+            _discard_own(own, STAGING_NAMES)
             raise SystemExit(
                 f"could not stage certificates in {generations}: {exc}. "
                 "`current` was not changed, so the new set is not active"
             ) from exc
         except BaseException:
-            shutil.rmtree(work, ignore_errors=True)
+            _discard_own(own, STAGING_NAMES)
             raise
         try:
             _publish_certs(state_dir, gen_id, force)
@@ -557,9 +552,10 @@ def generate_certs(state_dir: Path, hostnames: list[str], ips: list[str], days: 
             raise PublishedNotDurable(info, exc) from exc
         except BaseException:
             if _current_generation(state_dir) != gen_id:
-                shutil.rmtree(generations / gen_id, ignore_errors=True)
+                _discard_own(own, STAGING_NAMES)
             raise
-        _prune(state_dir, {gen_id, *([previous] if previous else [])})
+        # The new set is active and durable. Nothing past this point can fail
+        # the run, so no cleanup happens here.
     return info
 
 
@@ -577,9 +573,9 @@ def cert_fingerprint(path: Path) -> str:
 def load_server_context(state_dir: Path, variant: str) -> tuple[Path, ssl.SSLContext]:
     """Resolve `current` and load the key pair under a shared lock on `.lock`.
 
-    While the lock is held a `certs` run cannot switch `current`, prune the
-    resolved generation or replace the plain files of an older layout, so
-    the key and certificate always come from one set. The caller releases it
+    While the lock is held a `certs` run cannot switch `current` or replace
+    the plain files of an older layout, so the key and certificate always
+    come from one set. The caller releases it
     before accepting connections, so a running server never blocks `certs`.
     """
     if not state_dir.is_dir():

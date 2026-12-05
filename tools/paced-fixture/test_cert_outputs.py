@@ -5,8 +5,9 @@ Each run builds a complete generation under generations/<id>/ and switches
 the `current` symlink to it in one rename. The top-level names are fixed
 symlinks through `current`. These tests check that refusals change nothing,
 that an interrupted or failed run never leaves a mix of two sets, that
-competing writers end with one coherent set, and that the published set
-serves TLS.
+competing writers end with one coherent set, that the published set
+serves TLS, and that `certs` never deletes or replaces anything it did not
+create in the same run.
 """
 
 from __future__ import annotations
@@ -110,6 +111,14 @@ def flat_legacy_set(root: Path) -> Path:
         shutil.copy2(scratch / name, legacy / name)
     shutil.rmtree(scratch)
     return legacy
+
+
+def run_certs_cli(state: Path, *extra) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    args = ["certs", "--state-dir", str(state), "--ip", "127.0.0.1", "--days", "1", *extra]
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = fixture.main(args)
+    return code, out.getvalue(), err.getvalue()
 
 
 class StateDirTest(unittest.TestCase):
@@ -245,12 +254,14 @@ class CertOutputTest(StateDirTest):
         self.assertEqual((self.outside / "good.key.hardlink").read_bytes(), old_key)
         self.assertNotEqual((self.state / "good.key").read_bytes(), old_key)
 
-    def test_force_keeps_only_current_and_previous_generation(self):
+    def test_force_keeps_every_earlier_generation(self):
         ids = [self.generate()["generation"]]
         for _ in range(3):
             ids.append(self.generate(force=True)["generation"])
         kept = sorted(p.name for p in (self.state / fixture.GENERATIONS).iterdir())
-        self.assertEqual(kept, sorted(ids[-2:]))
+        self.assertEqual(kept, sorted(ids))
+        for gen_id in ids:
+            self.assertCoherent(self.state / fixture.GENERATIONS / gen_id)
 
     def test_flat_legacy_set_refused_without_force_and_migrated_with_it(self):
         legacy = flat_legacy_set(self.root)
@@ -370,8 +381,10 @@ class InterruptedPublishTest(StateDirTest):
                 self.outside.mkdir()
                 prepare()
                 old = readable_set(self.state)
+                gens = self.state / fixture.GENERATIONS
+                old_generations = {p.name for p in gens.iterdir()} if gens.is_dir() else set()
                 calls = 0
-                real_replace, real_rename = os.replace, os.rename
+                real_replace, real_rename = os.replace, fixture._rename_noreplace
 
                 def stop_at_step(real):
                     def wrapped(src, dst, *args, **kwargs):
@@ -384,7 +397,7 @@ class InterruptedPublishTest(StateDirTest):
                     return wrapped
 
                 with mock.patch.object(fixture.os, "replace", stop_at_step(real_replace)), \
-                        mock.patch.object(fixture.os, "rename", stop_at_step(real_rename)):  # fmt: skip
+                        mock.patch.object(fixture, "_rename_noreplace", stop_at_step(real_rename)):  # fmt: skip
                     try:
                         info = self.generate(force=True)
                     except (exc_type, SystemExit):
@@ -394,7 +407,13 @@ class InterruptedPublishTest(StateDirTest):
                 if info is None:
                     # Every file a reader can open still comes from the old set.
                     self.assertEqual({n: old[n] for n in seen}, seen)
-                    # The next run repairs the directory and clears leftovers.
+                    # A failed run removes its own staging or generation directory.
+                    self.assertEqual(
+                        [p.name for p in (self.state / fixture.GENERATIONS).iterdir()
+                         if p.name not in old_generations],
+                        [], "the failed run left its own directory behind",
+                    )  # fmt: skip
+                    # The next run repairs the directory.
                     info = self.generate(force=True)
                 self.assertComplete(info)
                 if calls < step:
@@ -426,18 +445,6 @@ class InterruptedPublishTest(StateDirTest):
 
         self.interrupt_each_step(legacy, OSError)
 
-    def test_leftovers_from_a_killed_run_are_removed(self):
-        self.generate()
-        gens = self.state / fixture.GENERATIONS
-        # mkdtemp's name shape, holding what openssl had written so far.
-        (gens / ".staging-k1ll_3d0").mkdir()
-        (gens / ".staging-k1ll_3d0" / "ca.key").write_text("partial\n")
-        (gens / ".staging-k1ll_3d0" / "good.csr").write_text("partial\n")
-        (self.state / ".good.crt.0123abcd.tmp").symlink_to("current/good.crt")
-        (self.state / ".current.0123abcd.tmp").symlink_to("generations/20260101T000000Z-0123abcd")
-        info = self.generate(force=True)
-        self.assertComplete(info)
-
     def test_reader_pinned_to_replaced_generation_stays_coherent(self):
         self.generate()
         pinned = fixture.resolve_generation(self.state)
@@ -449,53 +456,161 @@ class InterruptedPublishTest(StateDirTest):
         self.assertFalse(openssl_verify(self.state / "ca.crt", pinned / "good.crt"), "the new CA replaced the old")
 
 
-class PruneTest(StateDirTest):
-    """Pruning deletes only what this tool wrote and leaves everything else alone."""
+class RetentionTest(StateDirTest):
+    """`certs` deletes nothing it did not create in the same run.
 
-    def test_unrelated_entries_survive_pruning(self):
-        self.generate()
+    Earlier generations, staging directories of killed runs, temporary links
+    and anything a person put under the state directory all stay as they are.
+    """
+
+    def plant(self, entries: dict[str, dict[str, bytes]]) -> None:
         gens = self.state / fixture.GENERATIONS
-        user = {
-            # The reviewer's reproduction: a name that merely starts with the staging prefix.
-            ".staging-not-a-fixture": {"user-data": b"precious\n"},
-            # mkdtemp-shaped staging name with a file openssl never writes.
-            ".staging-abcd1234": {"ca.key": b"x", "notes.txt": b"mine\n"},
-            # Generation-shaped names holding something extra.
-            "20200101T000000Z-00000000": {"ca.crt": b"x", "notes.txt": b"mine\n"},
-            "20200101T000000Z-11111111": {"sub/deep.txt": b"mine\n"},
-            "my-backups": {"ca.key": b"old key\n"},
-        }
-        for name, files in user.items():
+        for name, files in entries.items():
+            (gens / name).mkdir(parents=True, exist_ok=True)
             for rel, data in files.items():
                 (gens / name / rel).parent.mkdir(parents=True, exist_ok=True)
                 (gens / name / rel).write_bytes(data)
+
+    def test_unrelated_and_leftover_entries_survive(self):
+        self.generate()
+        gens = self.state / fixture.GENERATIONS
+        self.plant({
+            # Generation-shaped, holding only a name this tool also writes.
+            "20200101T000000Z-0000ca00": {"ca.crt": b"someone else's CA\n"},
+            "20200101T000000Z-00000000": {"ca.crt": b"x", "notes.txt": b"mine\n"},
+            "20200101T000000Z-11111111": {"sub/deep.txt": b"mine\n"},
+            ".staging-not-a-fixture": {"user-data": b"precious\n"},
+            # A staging directory of a killed run, with what openssl had written so far.
+            ".staging-k1ll_3d0": {"ca.key": b"partial\n", "good.csr": b"partial\n"},
+            "my-backups": {"ca.key": b"old key\n"},
+        })  # fmt: skip
         linked = gens / "20200101T000000Z-22222222"
         linked.mkdir()
         (linked / "ca.key").symlink_to(self.outside / "victim")
         (self.outside / "victim").write_text("keep\n")
         (gens / "20200101T000000Z-33333333").write_text("a file, not a directory\n")
-        foreign_tmp = self.state / ".notes.0123abcd.tmp"
-        foreign_tmp.symlink_to(self.outside / "victim")
-        odd_tmp = self.state / ".good.crt.0123abcd.tmp"
-        odd_tmp.symlink_to(self.outside / "victim")
-        before = {name: snapshot(gens / name) for name in user} | {
-            "linked": snapshot(linked), "outside": snapshot(self.outside),
-        }
-        for _ in range(3):
-            info = self.generate(force=True)
-        after = {name: snapshot(gens / name) for name in user} | {
-            "linked": snapshot(linked), "outside": snapshot(self.outside),
-        }
-        self.assertEqual(after, before, "pruning must not touch files it did not write")
-        self.assertEqual((gens / "20200101T000000Z-33333333").read_text(), "a file, not a directory\n")
-        self.assertEqual(os.readlink(foreign_tmp), str(self.outside / "victim"))
-        self.assertEqual(os.readlink(odd_tmp), str(self.outside / "victim"))
-        # Fixture generations are still pruned down to current and previous.
-        ours = [p.name for p in gens.iterdir() if fixture.GENERATION_RE.match(p.name) and p.name[:4] != "2020"]
-        self.assertEqual(len(ours), 2)
-        self.assertIn(info["generation"], ours)
+        for name, target in ((".good.crt.0123abcd.tmp", "current/good.crt"),
+                             (".current.0123abcd.tmp", "generations/20260101T000000Z-0123abcd"),
+                             (".notes.0123abcd.tmp", str(self.outside / "victim"))):  # fmt: skip
+            (self.state / name).symlink_to(target)
+        before = snapshot(self.state), snapshot(self.outside)
+        ids = [self.generate(force=True)["generation"] for _ in range(3)]
+        after = snapshot(self.state), snapshot(self.outside)
+        new = {name for name in after[0]["generations"][2] if name in ids}
+        self.assertEqual(new, set(ids))
+        for name in ids:
+            del after[0]["generations"][2][name]
+        # Only `current` and the published links changed at the top level.
+        for state in (before[0], after[0]):
+            state.pop(fixture.CURRENT, None)
+            state.pop(fixture.LOCK, None)
+        self.assertEqual(after, before, "certs must not touch entries it did not create in this run")
         self.assertCoherent()
         self.assertServesTls()
+
+    def test_unreadable_remnants_do_not_change_the_outcome(self):
+        code = run_certs_cli(self.state)[0]
+        self.assertEqual(code, 0)
+        gens = self.state / fixture.GENERATIONS
+        self.plant({"20200101T000000Z-0bad0bad": {"ca.crt": b"x"}, "private": {"diary.txt": b"mine\n"}})
+        locked = [gens / "20200101T000000Z-0bad0bad", gens / "private"]
+        (gens / "private" / "diary.txt").chmod(0)
+        (self.state / ".good.crt.0bad0bad.tmp").symlink_to(gens / "private" / "diary.txt")
+        for directory in locked:
+            directory.chmod(0)
+        try:
+            if os.access(locked[0], os.R_OK):
+                self.skipTest("running with privileges that ignore file modes")
+            code, out, err = run_certs_cli(self.state, "--force")
+        finally:
+            for directory in locked:
+                directory.chmod(0o700)
+        self.assertEqual(code, 0, err)
+        printed = json.loads(out)
+        self.assertEqual(printed["status"], "active")
+        self.assertEqual(err, "")
+        self.assertEqual(os.readlink(self.state / ".good.crt.0bad0bad.tmp"), str(gens / "private" / "diary.txt"))
+        self.assertEqual((gens / "20200101T000000Z-0bad0bad" / "ca.crt").read_bytes(), b"x")
+        self.assertEqual((gens / "private" / "diary.txt").stat().st_mode & 0o777, 0)
+        self.assertEqual(fixture.resolve_generation(self.state).name, printed["generation"])
+        self.assertCoherent()
+
+
+class GenerationCollisionTest(StateDirTest):
+    """A generation ID that is already taken never costs the existing entry anything."""
+
+    TAKEN = "20261205T000000Z-fa411e00"
+
+    def family_photo(self, empty=False) -> Path:
+        taken = self.state / fixture.GENERATIONS / self.TAKEN
+        taken.mkdir(parents=True)
+        if not empty:
+            (taken / "family-photo.jpg").write_bytes(b"\xff\xd8 not a certificate\n")
+        return taken
+
+    def test_taken_id_is_skipped(self):
+        for empty in (False, True):
+            with self.subTest(empty=empty):
+                self._tmp.cleanup()
+                self.outside.mkdir(parents=True)
+                taken = self.family_photo(empty)
+                before = snapshot(taken)
+                real = fixture._new_generation_id
+                ids = iter([self.TAKEN])
+                with mock.patch.object(fixture, "_new_generation_id", lambda: next(ids, None) or real()):
+                    info = self.generate()
+                self.assertNotEqual(info["generation"], self.TAKEN)
+                self.assertEqual(snapshot(taken), before)
+                self.assertCoherent()
+
+    def test_every_id_taken_refuses(self):
+        taken = self.family_photo()
+        before = snapshot(self.state)
+        with mock.patch.object(fixture, "_new_generation_id", lambda: self.TAKEN), \
+                self.assertRaisesRegex(SystemExit, "unused generation ID"):  # fmt: skip
+            self.generate()
+        self.assertEqual(snapshot(taken), before["generations"][2][self.TAKEN][2])
+
+    def collide_during_staging(self, empty: bool, no_renameat2: bool) -> None:
+        self.generate()
+        old = fixture.resolve_generation(self.state).name
+        real_stage = fixture._stage_certs
+
+        def stage_then_collide(work, state_dir, gen_id, *args):
+            info = real_stage(work, state_dir, gen_id, *args)
+            taken = state_dir / fixture.GENERATIONS / gen_id
+            taken.mkdir()
+            if not empty:
+                (taken / "family-photo.jpg").write_bytes(b"\xff\xd8 not a certificate\n")
+            return info
+
+        patches = [mock.patch.object(fixture, "_stage_certs", stage_then_collide)]
+        if no_renameat2:
+            patches.append(mock.patch.object(fixture.ctypes, "CDLL", lambda *a, **k: object()))
+        before = snapshot(self.state)
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with self.assertRaisesRegex(SystemExit, r"could not stage.*File exists.*`current` was not changed"):
+                self.generate(force=True)
+        after = snapshot(self.state)
+        gens_after = after["generations"][2]
+        (collided,) = set(gens_after) - set(before["generations"][2])
+        self.assertEqual(gens_after.pop(collided)[2],
+                         {} if empty else {"family-photo.jpg": mock.ANY})  # fmt: skip
+        if not empty:
+            self.assertEqual((self.state / fixture.GENERATIONS / collided / "family-photo.jpg").read_bytes(),
+                             b"\xff\xd8 not a certificate\n")  # fmt: skip
+        self.assertEqual(after, before, "the staging directory is gone and nothing else changed")
+        self.assertEqual(fixture.resolve_generation(self.state).name, old)
+
+    def test_collision_during_staging_keeps_the_destination(self):
+        for empty in (False, True):
+            for no_renameat2 in (False, True):
+                with self.subTest(empty=empty, no_renameat2=no_renameat2):
+                    self._tmp.cleanup()
+                    self.outside.mkdir(parents=True)
+                    self.collide_during_staging(empty, no_renameat2)
 
 
 class ReaderLockTest(StateDirTest):
@@ -555,8 +670,9 @@ class ReaderLockTest(StateDirTest):
         self.assertFalse(seen["writer_finished_first"], "certs must wait for the reader's shared lock")
         self.assertEqual(seen["loaded"], seen["pinned"])
         self.assertEqual(servers[0].generation, first["generation"])
-        # Both rotations ran afterwards; the server's generation was then pruned.
+        # Both rotations ran afterwards. The server's generation stays on disk.
         self.assertNotEqual(fixture.resolve_generation(self.state).name, first["generation"])
+        self.assertCoherent(self.state / fixture.GENERATIONS / first["generation"])
         self.assertCoherent()
 
     def test_legacy_migration_waits_for_a_loading_reader(self):
@@ -585,11 +701,7 @@ class SyncFailureTest(StateDirTest):
     """A failure before `current` changes is an ordinary error; after it, the new set is active."""
 
     def run_certs(self, *extra):
-        out, err = io.StringIO(), io.StringIO()
-        args = ["certs", "--state-dir", str(self.state), "--ip", "127.0.0.1", "--days", "1", *extra]
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = fixture.main(args)
-        return code, out.getvalue(), err.getvalue()
+        return run_certs_cli(self.state, *extra)
 
     def test_sync_failure_after_switch_reports_active_rotation(self):
         code, out, _ = self.run_certs()
