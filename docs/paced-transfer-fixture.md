@@ -89,7 +89,7 @@ Each run writes one complete set into its own generation directory and switches 
 
 ```
 state/
-  .lock                          held by a running `certs`
+  .lock                          exclusive for a running `certs`, shared while `serve` loads its key pair
   current -> generations/<id>
   generations/<id>/              ca.key ca.crt ca.der rogue-ca.crt good.* wrong-host.* untrusted.* certs.json
   ca.crt -> current/ca.crt       one link for each file in the set
@@ -101,11 +101,19 @@ The published names are `ca.key`, `ca.crt`, `ca.der`, `rogue-ca.crt`, `good.key`
 - With `--force`, a regular file or a symlink (dangling or not) is replaced by renaming a new symlink over it. An old symlink's target is never opened or written. Plain files left by an earlier version of this tool are replaced the same way.
 - A directory, FIFO, socket or device at one of the names stops the run even with `--force`, and so does a `generations` entry that is not a directory. Remove it by hand.
 
-A run takes an exclusive lock on `.lock`, so two `certs` runs on one directory go one after the other. A second `certs --force` publishes its own set after the first. A second run without `--force` finds the first run's set and stops.
+A run takes an exclusive lock on `.lock`, so two `certs` runs on one directory go one after the other. A second `certs --force` publishes its own set after the first. A second run without `--force` finds the first run's set and stops. `serve` takes a shared lock on `.lock` from resolving `current` until it has loaded the key and certificate, including from a flat directory left by an older version. A `certs` run started in that window waits for it, so it cannot switch, prune or migrate the files the server is reading. `serve` releases the lock before it accepts connections, so a running server never blocks `certs`.
 
 The run builds the set in a staging directory under `generations/`, checks the names again and renames the directory to its generation ID. It then points each top-level name at `current/<name>` and replaces `current` last. The links resolve through `current`, which still names the old set until that last rename. A stopped or failed run therefore leaves every file a reader can open in the old set. When it stops while replacing plain files from an earlier version of this tool, some names are missing instead. Run `certs --force` again to finish; that run also deletes staging directories left by a killed run. Without `--force`, each link is created exclusively, which fails if anything took the name in the meantime; the links already created are then removed again. An `openssl` failure leaves the previous set untouched.
 
-`certs` keeps the current generation and the one before it, and deletes older ones. `serve` resolves `current` once and loads the key and certificate from that generation, so a concurrent `certs --force` cannot pair a key with another set's certificate. Its `listening` event names the generation it serves. A running server keeps the set it started with; restart it after `certs --force`. To copy several files by hand, take them all from one `generations/<id>/` directory rather than through the top-level links.
+`certs` reports the outcome in its exit status and in the `status` field of the JSON it prints:
+
+| Exit | `status` | Meaning |
+| --- | --- | --- |
+| 0 | `active` | The new set is active and the state directory was synced. |
+| 1 | none, message only | The run stopped before replacing `current`: a refusal, an `openssl` failure, or a staging or publish error, which says "`current` was not changed". Readers still get the previous set, or missing names after an interrupted migration from plain files. |
+| 3 | `active-not-durable` | `current` already names the new generation and readers get the new CA, but syncing the state directory failed. After a crash the directory may show the old set, or old and new links side by side. The warning on stderr names the generation. Run `certs --force` again once the disk is healthy. Copy `ca.der` to the badge only after a run that exits 0. |
+
+`certs` keeps the current generation and the one before it. It deletes older generations and staging directories left by killed runs, but only when the name has the shape this tool uses and the directory holds nothing but regular files this tool writes. It unlinks those files one by one and removes the empty directory; it never deletes recursively. Any other entry under `generations/`, such as a subdirectory, a symlink, a file with an unknown name or a directory with another name, stays in place, and `certs` prints a warning for generation-shaped and staging-shaped names it leaves. `serve` resolves `current` once and loads the key and certificate from that generation, so a concurrent `certs --force` cannot pair a key with another set's certificate. Its `listening` event names the generation it serves. A running server keeps the set it started with; restart it after `certs --force`. To copy several files by hand, take them all from one `generations/<id>/` directory rather than through the top-level links.
 
 To give the badge the trust anchor, copy `ca.der` (DER) or `ca.crt` (PEM) from the state directory. Only these public files leave the host. P07 decides where the device reads its trust roots from and in which format. Check the copy against `ca_sha256` in `certs.json` from the same generation:
 

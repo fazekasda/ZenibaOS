@@ -429,11 +429,218 @@ class InterruptedPublishTest(StateDirTest):
     def test_leftovers_from_a_killed_run_are_removed(self):
         self.generate()
         gens = self.state / fixture.GENERATIONS
-        (gens / ".staging-killed").mkdir()
-        (gens / ".staging-killed" / "ca.key").write_text("partial\n")
+        # mkdtemp's name shape, holding what openssl had written so far.
+        (gens / ".staging-k1ll_3d0").mkdir()
+        (gens / ".staging-k1ll_3d0" / "ca.key").write_text("partial\n")
+        (gens / ".staging-k1ll_3d0" / "good.csr").write_text("partial\n")
         (self.state / ".good.crt.0123abcd.tmp").symlink_to("current/good.crt")
+        (self.state / ".current.0123abcd.tmp").symlink_to("generations/20260101T000000Z-0123abcd")
         info = self.generate(force=True)
         self.assertComplete(info)
+
+
+class PruneTest(StateDirTest):
+    """Pruning deletes only what this tool wrote and leaves everything else alone."""
+
+    def test_unrelated_entries_survive_pruning(self):
+        self.generate()
+        gens = self.state / fixture.GENERATIONS
+        user = {
+            # The reviewer's reproduction: a name that merely starts with the staging prefix.
+            ".staging-not-a-fixture": {"user-data": b"precious\n"},
+            # mkdtemp-shaped staging name with a file openssl never writes.
+            ".staging-abcd1234": {"ca.key": b"x", "notes.txt": b"mine\n"},
+            # Generation-shaped names holding something extra.
+            "20200101T000000Z-00000000": {"ca.crt": b"x", "notes.txt": b"mine\n"},
+            "20200101T000000Z-11111111": {"sub/deep.txt": b"mine\n"},
+            "my-backups": {"ca.key": b"old key\n"},
+        }
+        for name, files in user.items():
+            for rel, data in files.items():
+                (gens / name / rel).parent.mkdir(parents=True, exist_ok=True)
+                (gens / name / rel).write_bytes(data)
+        linked = gens / "20200101T000000Z-22222222"
+        linked.mkdir()
+        (linked / "ca.key").symlink_to(self.outside / "victim")
+        (self.outside / "victim").write_text("keep\n")
+        (gens / "20200101T000000Z-33333333").write_text("a file, not a directory\n")
+        foreign_tmp = self.state / ".notes.0123abcd.tmp"
+        foreign_tmp.symlink_to(self.outside / "victim")
+        odd_tmp = self.state / ".good.crt.0123abcd.tmp"
+        odd_tmp.symlink_to(self.outside / "victim")
+        before = {name: snapshot(gens / name) for name in user} | {
+            "linked": snapshot(linked), "outside": snapshot(self.outside),
+        }
+        for _ in range(3):
+            info = self.generate(force=True)
+        after = {name: snapshot(gens / name) for name in user} | {
+            "linked": snapshot(linked), "outside": snapshot(self.outside),
+        }
+        self.assertEqual(after, before, "pruning must not touch files it did not write")
+        self.assertEqual((gens / "20200101T000000Z-33333333").read_text(), "a file, not a directory\n")
+        self.assertEqual(os.readlink(foreign_tmp), str(self.outside / "victim"))
+        self.assertEqual(os.readlink(odd_tmp), str(self.outside / "victim"))
+        # Fixture generations are still pruned down to current and previous.
+        ours = [p.name for p in gens.iterdir() if fixture.GENERATION_RE.match(p.name) and p.name[:4] != "2020"]
+        self.assertEqual(len(ours), 2)
+        self.assertIn(info["generation"], ours)
+        self.assertCoherent()
+        self.assertServesTls()
+
+
+class ReaderLockTest(StateDirTest):
+    """`serve` holds a shared lock from resolving `current` until both files are loaded."""
+
+    def pause_reader_and_rotate(self, rotations: int):
+        """Stop make_server between resolving and loading, try `rotations` runs of certs --force.
+
+        Returns what the reader loaded, the files it pinned at resolution time,
+        and whether the writer finished before the reader let go.
+        """
+        real_context_from = fixture._context_from
+        resolved, release = threading.Event(), threading.Event()
+        seen: dict = {}
+
+        def paused_context_from(source, variant):
+            seen["pinned"] = {n: (source / n).read_bytes() for n in ("good.crt", "good.key")}
+            resolved.set()
+            release.wait(60)
+            seen["loaded"] = {n: (source / n).read_bytes() for n in ("good.crt", "good.key")}
+            return real_context_from(source, variant)
+
+        servers = []
+
+        def reader():
+            try:
+                servers.append(fixture.make_server(self.state, "good", "127.0.0.1", 0,
+                                                   fixture.EventLog(stream=io.StringIO())))  # fmt: skip
+            except BaseException as exc:  # noqa: BLE001 - reported to the test thread
+                seen["error"] = exc
+
+        def writer():
+            for _ in range(rotations):
+                self.generate(force=True)
+
+        with mock.patch.object(fixture, "_context_from", paused_context_from):
+            reader_thread = threading.Thread(target=reader)
+            reader_thread.start()
+            self.assertTrue(resolved.wait(30))
+            writer_thread = threading.Thread(target=writer)
+            writer_thread.start()
+            # Without the lock the writer finishes in well under this time.
+            writer_thread.join(10)
+            seen["writer_finished_first"] = not writer_thread.is_alive()
+            release.set()
+            reader_thread.join(30)
+        writer_thread.join(120)
+        self.assertFalse(writer_thread.is_alive())
+        for server in servers:
+            server.server_close()
+        return seen, servers
+
+    def test_rotations_wait_for_a_loading_reader(self):
+        first = self.generate()
+        seen, servers = self.pause_reader_and_rotate(rotations=2)
+        self.assertNotIn("error", seen)
+        self.assertFalse(seen["writer_finished_first"], "certs must wait for the reader's shared lock")
+        self.assertEqual(seen["loaded"], seen["pinned"])
+        self.assertEqual(servers[0].generation, first["generation"])
+        # Both rotations ran afterwards; the server's generation was then pruned.
+        self.assertNotEqual(fixture.resolve_generation(self.state).name, first["generation"])
+        self.assertCoherent()
+
+    def test_legacy_migration_waits_for_a_loading_reader(self):
+        self.state = flat_legacy_set(self.root)
+        seen, servers = self.pause_reader_and_rotate(rotations=1)
+        self.assertNotIn("error", seen)
+        self.assertFalse(seen["writer_finished_first"], "migration must wait for the reader's shared lock")
+        self.assertEqual(seen["loaded"], seen["pinned"])
+        self.assertIsNone(servers[0].generation)
+        self.assertCoherent()
+
+    def test_running_server_does_not_block_certs(self):
+        self.generate()
+        server = fixture.make_server(self.state, "good", "127.0.0.1", 0, fixture.EventLog(stream=io.StringIO()))
+        try:
+            done = threading.Event()
+            thread = threading.Thread(target=lambda: (self.generate(force=True), done.set()))
+            thread.start()
+            self.assertTrue(done.wait(60), "a listening server must not hold the lock")
+            thread.join()
+        finally:
+            server.server_close()
+
+
+class SyncFailureTest(StateDirTest):
+    """A failure before `current` changes is an ordinary error; after it, the new set is active."""
+
+    def run_certs(self, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        args = ["certs", "--state-dir", str(self.state), "--ip", "127.0.0.1", "--days", "1", *extra]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = fixture.main(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_sync_failure_after_switch_reports_active_rotation(self):
+        code, out, _ = self.run_certs()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["status"], "active")
+        old = json.loads((self.state / "certs.json").read_text())
+        real_fsync_dir = fixture._fsync_dir
+
+        def failing_fsync_dir(path):
+            if Path(path) == self.state:
+                raise OSError(5, "simulated EIO")
+            return real_fsync_dir(path)
+
+        with mock.patch.object(fixture, "_fsync_dir", failing_fsync_dir):
+            code, out, err = self.run_certs("--force")
+        self.assertEqual(code, fixture.EXIT_ACTIVE_NOT_DURABLE)
+        printed = json.loads(out)
+        self.assertEqual(printed["status"], "active-not-durable")
+        self.assertIn(f"generation {printed['generation']} is ACTIVE", err)
+        self.assertIn("simulated EIO", err)
+        # The new CA really is what readers get now.
+        self.assertNotEqual(printed["generation"], old["generation"])
+        self.assertEqual(fixture.resolve_generation(self.state).name, printed["generation"])
+        self.assertEqual(fixture.cert_fingerprint(self.state / "ca.crt"), printed["ca_sha256"])
+        self.assertCoherent()
+        self.assertEqual(self.assertServesTls(), printed["generation"])
+        # The next healthy run completes normally.
+        code, out, _ = self.run_certs("--force")
+        self.assertEqual(code, 0)
+        self.assertComplete({k: v for k, v in json.loads(out).items() if k != "status"})
+
+    def test_failure_before_switch_is_an_ordinary_error(self):
+        self.run_certs()
+        old = json.loads((self.state / "certs.json").read_text())
+        real_replace = os.replace
+
+        def failing_replace(src, dst, *args, **kwargs):
+            if Path(dst).name == fixture.CURRENT:
+                raise OSError(5, "simulated EIO")
+            return real_replace(src, dst, *args, **kwargs)
+
+        with mock.patch.object(fixture.os, "replace", failing_replace), \
+                self.assertRaisesRegex(SystemExit, r"simulated EIO.*`current` was not changed.*not active"):  # fmt: skip
+            self.run_certs("--force")
+        self.assertEqual(fixture.resolve_generation(self.state).name, old["generation"])
+        self.assertEqual(json.loads((self.state / "certs.json").read_text()), old)
+
+    def test_staging_sync_failure_is_an_ordinary_error(self):
+        self.run_certs()
+        old = snapshot(self.state)
+        real_fsync_dir = fixture._fsync_dir
+
+        def failing_fsync_dir(path):
+            if Path(path) == self.state / fixture.GENERATIONS:
+                raise OSError(5, "simulated EIO")
+            return real_fsync_dir(path)
+
+        with mock.patch.object(fixture, "_fsync_dir", failing_fsync_dir), \
+                self.assertRaisesRegex(SystemExit, r"could not stage.*`current` was not changed"):  # fmt: skip
+            self.run_certs("--force")
+        self.assertEqual(snapshot(self.state), old, "the staged generation is removed again")
 
     def test_reader_pinned_to_replaced_generation_stays_coherent(self):
         self.generate()

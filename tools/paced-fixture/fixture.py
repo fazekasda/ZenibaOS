@@ -201,7 +201,8 @@ def _new_leaf(name: str, ca: str, hostnames: list[str], ips: list[str], days: in
 # in generations/<id>/ and publishes it by atomically replacing the `current`
 # symlink. Every name in CERT_OUTPUTS at the top of the state directory is a
 # fixed symlink to current/<name>, so all of them switch to the new set in one
-# rename. A writer holds an exclusive lock on .lock for the whole run.
+# rename. A writer holds an exclusive lock on .lock for the whole run; `serve`
+# holds a shared lock while it resolves `current` and loads its key pair.
 #
 #   state/
 #     .lock
@@ -219,7 +220,15 @@ GENERATIONS = "generations"
 LOCK = ".lock"
 GENERATION_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")
 STAGING_PREFIX = ".staging-"
+# tempfile.mkdtemp() appends 8 characters from this alphabet.
+STAGING_RE = re.compile(r"^\.staging-[a-z0-9_]{8}$")
 TMP_LINK_RE = re.compile(r"^\.(.+)\.[0-9a-f]{8}\.tmp$")
+# Every name openssl and _stage_certs create in a staging directory, including
+# intermediates deleted before the rename.
+STAGING_NAMES = frozenset(
+    {*CERT_OUTPUTS, "rogue-ca.key", "ca.cnf", "rogue-ca.cnf", "ca.srl", "rogue-ca.srl"}
+    | {f"{leaf}.{ext}" for leaf in VARIANTS for ext in ("ext", "csr")}
+)
 
 
 def _entry_kind(st: os.stat_result) -> str:
@@ -275,9 +284,25 @@ def preflight_cert_outputs(state_dir: Path, force: bool) -> dict[str, str]:
     return existing
 
 
+class PublishedNotDurable(Exception):
+    """`current` already names the new generation, but syncing the state directory failed.
+
+    The new set is what readers see now. After a crash the directory may show
+    the previous set again, or old and new top-level links side by side.
+    """
+
+    def __init__(self, info: dict, error: OSError):
+        super().__init__(str(error))
+        self.info = info
+        self.error = error
+
+
 @contextlib.contextmanager
-def _writer_lock(state_dir: Path):
-    """Serialize `certs` runs on one state directory."""
+def _state_lock(state_dir: Path, operation: int):
+    """Hold `.lock` in `state_dir`: LOCK_EX for a `certs` run, LOCK_SH for a reader.
+
+    Writers exclude each other and every reader. Readers only exclude writers.
+    """
     path = state_dir / LOCK
     try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
@@ -286,7 +311,7 @@ def _writer_lock(state_dir: Path):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise SystemExit(f"lock file {path} is not a regular file; remove it by hand")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, operation)
         yield
     finally:
         os.close(fd)
@@ -412,36 +437,80 @@ def _publish_certs(state_dir: Path, gen_id: str, force: bool) -> None:
         for name in CERT_OUTPUTS:
             put(state_dir / name, f"{CURRENT}/{name}")
         put(state_dir / CURRENT, f"{GENERATIONS}/{gen_id}")
-        _fsync_dir(state_dir)
     except OSError as exc:
         for path, target in reversed(created):
             with contextlib.suppress(OSError):
                 if os.readlink(path) == target:
                     path.unlink()
-        raise SystemExit(f"could not publish certificates into {state_dir}: {exc}") from exc
+        raise SystemExit(
+            f"could not publish certificates into {state_dir}: {exc}. "
+            "`current` was not changed, so the new set is not active"
+        ) from exc
+    # The new set is active from here on. An OSError past this point means
+    # the switch happened but may not survive a crash; the caller reports it
+    # as such rather than as an ordinary failure.
+    _fsync_dir(state_dir)
+
+
+def _owned_files(directory: Path, allowed: frozenset[str]) -> list[Path] | None:
+    """The files in `directory` if it holds only regular files this tool writes, else None."""
+    try:
+        if not stat.S_ISDIR(os.lstat(directory).st_mode):
+            return None
+        entries = list(directory.iterdir())
+        for entry in entries:
+            if entry.name not in allowed or not stat.S_ISREG(os.lstat(entry).st_mode):
+                return None
+    except OSError:
+        return None
+    return entries
+
+
+def _remove_owned(directory: Path, allowed: frozenset[str]) -> None:
+    """Delete `directory` only if it holds nothing but files this tool writes.
+
+    A subdirectory, a symlink or an unknown name leaves the whole directory
+    in place. Deletion unlinks each file and then calls rmdir. It never
+    recurses, so a file added in the meantime also stops it.
+    """
+    files = _owned_files(directory, allowed)
+    if files is None:
+        print(f"warning: leaving {directory} in place; it is not a directory holding only files this tool writes", file=sys.stderr)
+        return
+    try:
+        for entry in files:
+            entry.unlink()
+        directory.rmdir()
+    except OSError as exc:
+        print(f"warning: could not remove {directory}: {exc}", file=sys.stderr)
 
 
 def _prune(state_dir: Path, keep: set[str]) -> None:
     """Remove older generations and leftovers of interrupted runs.
 
     The set just replaced stays, so a reader that resolved `current` a moment
-    before the switch can still open its files.
+    before the switch can still open its files. Only entries whose name and
+    contents match what this tool writes are removed; anything else in
+    `generations/` or the state directory stays.
     """
     generations = state_dir / GENERATIONS
-    doomed = [
-        entry
-        for entry in generations.iterdir()
-        if entry.name not in keep
-        and (GENERATION_RE.match(entry.name) or entry.name.startswith(STAGING_PREFIX))
-        and stat.S_ISDIR(os.lstat(entry).st_mode)
-    ]
-    for entry in doomed:
-        try:
-            shutil.rmtree(entry)
-        except OSError as exc:
-            print(f"warning: could not remove {entry}: {exc}", file=sys.stderr)
+    for entry in sorted(generations.iterdir()):
+        if entry.name in keep:
+            continue
+        if GENERATION_RE.match(entry.name):
+            _remove_owned(entry, frozenset(CERT_OUTPUTS))
+        elif STAGING_RE.match(entry.name):
+            _remove_owned(entry, STAGING_NAMES)
     for entry in state_dir.iterdir():
-        if TMP_LINK_RE.match(entry.name) and entry.is_symlink():
+        match = TMP_LINK_RE.match(entry.name)
+        if not match or not entry.is_symlink():
+            continue
+        name, target = match.group(1), os.readlink(entry)
+        if name == CURRENT:
+            ours = target.startswith(f"{GENERATIONS}/") and bool(GENERATION_RE.match(target.partition("/")[2]))
+        else:
+            ours = name in CERT_OUTPUTS and target == f"{CURRENT}/{name}"
+        if ours:
             with contextlib.suppress(OSError):
                 entry.unlink()
 
@@ -455,7 +524,7 @@ def generate_certs(state_dir: Path, hostnames: list[str], ips: list[str], days: 
     preflight_cert_outputs(state_dir, force)
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(state_dir, 0o700)
-    with _writer_lock(state_dir):
+    with _state_lock(state_dir, fcntl.LOCK_EX):
         # Check again under the lock: a competing run may have published.
         preflight_cert_outputs(state_dir, force)
         generations = state_dir / GENERATIONS
@@ -470,11 +539,22 @@ def generate_certs(state_dir: Path, hostnames: list[str], ips: list[str], days: 
             _fsync_dir(work)
             os.rename(work, generations / gen_id)
             _fsync_dir(generations)
+        except OSError as exc:
+            shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(generations / gen_id, ignore_errors=True)
+            raise SystemExit(
+                f"could not stage certificates in {generations}: {exc}. "
+                "`current` was not changed, so the new set is not active"
+            ) from exc
         except BaseException:
             shutil.rmtree(work, ignore_errors=True)
             raise
         try:
             _publish_certs(state_dir, gen_id, force)
+        except OSError as exc:
+            # _publish_certs turns failures before the switch into SystemExit,
+            # so this is the directory sync after `current` changed.
+            raise PublishedNotDurable(info, exc) from exc
         except BaseException:
             if _current_generation(state_dir) != gen_id:
                 shutil.rmtree(generations / gen_id, ignore_errors=True)
@@ -494,8 +574,23 @@ def cert_fingerprint(path: Path) -> str:
     return hashlib.sha256(der).hexdigest()
 
 
+def load_server_context(state_dir: Path, variant: str) -> tuple[Path, ssl.SSLContext]:
+    """Resolve `current` and load the key pair under a shared lock on `.lock`.
+
+    While the lock is held a `certs` run cannot switch `current`, prune the
+    resolved generation or replace the plain files of an older layout, so
+    the key and certificate always come from one set. The caller releases it
+    before accepting connections, so a running server never blocks `certs`.
+    """
+    if not state_dir.is_dir():
+        raise SystemExit(f"{state_dir} missing; run `fixture.py certs` first")
+    with _state_lock(state_dir, fcntl.LOCK_SH):
+        source = resolve_generation(state_dir)
+        return source, _context_from(source, variant)
+
+
 def server_context(state_dir: Path, variant: str) -> ssl.SSLContext:
-    return _context_from(resolve_generation(state_dir), variant)
+    return load_server_context(state_dir, variant)[1]
 
 
 def _context_from(source: Path, variant: str) -> ssl.SSLContext:
@@ -722,8 +817,7 @@ class FixtureServer(ThreadingHTTPServer):
 
 
 def make_server(state_dir: Path, variant: str, bind: str, port: int, event_log: EventLog) -> FixtureServer:
-    source = resolve_generation(state_dir)
-    context = _context_from(source, variant)
+    source, context = load_server_context(state_dir, variant)
     server = FixtureServer((bind, port), context, event_log)
     server.generation = source.name if source != state_dir else None
     return server
@@ -993,9 +1087,26 @@ def _add_body_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--seed", default=DEFAULT_SEED, help="body seed; changes the content and digest")
 
 
+# `certs` exit status when the new set is active but the directory sync failed.
+# Any other failure exits 1 and leaves `current` unchanged.
+EXIT_ACTIVE_NOT_DURABLE = 3
+
+
 def cmd_certs(args) -> int:
-    info = generate_certs(Path(args.state_dir), args.hostname, args.ip, args.days, args.force)
-    print(json.dumps(info, indent=2))
+    try:
+        info = generate_certs(Path(args.state_dir), args.hostname, args.ip, args.days, args.force)
+    except PublishedNotDurable as exc:
+        print(json.dumps({**exc.info, "status": "active-not-durable"}, indent=2))
+        print(
+            f"warning: generation {exc.info['generation']} is ACTIVE. `current` already points at it and "
+            f"readers get the new CA, but syncing {exc.info['state_dir']} failed ({exc.error}). "
+            "After a crash the directory may show the old set, or old and new links mixed. "
+            "Run `certs --force` again once the disk is healthy, and copy ca.der to the badge "
+            "only after a run that exits 0.",
+            file=sys.stderr,
+        )
+        return EXIT_ACTIVE_NOT_DURABLE
+    print(json.dumps({**info, "status": "active"}, indent=2))
     return 0
 
 
