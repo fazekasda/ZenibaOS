@@ -15,6 +15,8 @@ nix flake check
 
 The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pinned development environment with `nix develop`. Building and inspecting the image requires no connected badge.
 
+`nix build .#tufty2350-reference` rebuilds the stock Pimoroni 3.1.1 firmware from pinned sources for comparison. See [the reference build](docs/reference-build.md).
+
 ## Documentation
 
 - [Contribution and development guide](CONTRIBUTING.md)
@@ -24,6 +26,7 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 - [Architecture research](docs/architecture-research.md)
 - [First Tufty prototype plan](docs/prototype-plan.md)
 - [Hardware reference](docs/hardware.md)
+- [Tufty 3.1.1 reference build](docs/reference-build.md)
 - [Rust and Zig research](docs/language.md)
 - [User runtimes, IPC and USB storage](docs/runtime-storage.md)
 

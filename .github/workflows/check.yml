@@ -11,3 +11,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
       - run: nix flake check --print-build-logs
+      - name: Summarize the Tufty 3.1.1 reference audit
+        run: |
+          nix build .#checks.x86_64-linux.tufty2350-reference
+          {
+            echo '## Tufty 3.1.1 reference audit'
+            echo '```'
+            cat result/release-compare.txt
+            grep -E '^\[|^flash image|^static SRAM' result/memory.txt
+            grep -E '^\[|^Flags' result/abi.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
