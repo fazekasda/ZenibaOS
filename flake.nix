@@ -59,7 +59,12 @@
           reference = import ./reference/tufty2350 { inherit pkgs; };
         in
         {
-          inherit pkgs firmware reference;
+          inherit
+            pkgs
+            rust
+            firmware
+            reference
+            ;
           shell = pkgs.mkShellNoCC {
             packages = tools;
             PICO_SDK_PATH = sdkPath;
@@ -80,9 +85,37 @@
       checks = perSystem (
         system:
         let
-          inherit (project.${system}) pkgs firmware reference;
+          inherit (project.${system})
+            pkgs
+            rust
+            firmware
+            reference
+            ;
         in
         {
+          # Host unit tests for the device-independent supervisor. A separate
+          # native build, so the firmware package and its inputs are unchanged.
+          supervisor-tests = pkgs.stdenv.mkDerivation {
+            name = "check-supervisor-tests";
+            src = ./firmware;
+            nativeBuildInputs = [ rust ];
+            dontConfigure = true;
+            buildPhase = ''
+              runHook preBuild
+              export CARGO_HOME="$TMPDIR/cargo-home"
+              if ! cargo test --offline --locked --target-dir "$TMPDIR/target" > test-log 2>&1; then
+                cat test-log
+                exit 1
+              fi
+              cat test-log
+              grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' test-log
+              runHook postBuild
+            '';
+            installPhase = ''
+              mkdir "$out"
+              cp test-log "$out/"
+            '';
+          };
           tufty2350 = pkgs.runCommand "check-tufty2350" { nativeBuildInputs = [ pkgs.picotool ]; } ''
             picotool info -a ${firmware}/zenibaos.elf > elf-info
             picotool info -a ${firmware}/zenibaos.uf2 > uf2-info

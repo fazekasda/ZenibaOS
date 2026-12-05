@@ -26,6 +26,14 @@ cmake --build build/tufty
 
 CMake builds the Rust static library through Cargo, links it with the board adapter and emits ELF and UF2 files in the build directory. The ELF retains symbols for debugging. Use `nix fmt -- flake.nix` for Nix code and `cargo fmt --manifest-path firmware/Cargo.toml` inside the shell for Rust.
 
+The supervisor state machine is device-independent and has host unit tests. Run them without a badge:
+
+```sh
+nix develop -c cargo test --manifest-path firmware/Cargo.toml
+```
+
+`nix flake check` also runs them as the `supervisor-tests` check.
+
 ## Sending a change
 
 1. Create a topic branch from the current `main`. Describe the problem in an issue or pull request. For hardware-specific behavior, include the board model and the firmware revision.

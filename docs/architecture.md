@@ -11,7 +11,7 @@ Start with the Tufty 3.1.1 board integration, threaded RP2 MicroPython, and a Ru
 | Component | Owns | Interface |
 | --- | --- | --- |
 | Rust supervisor | Slot reservations, instance IDs, parent relationships, pending Home, service registry and request deadlines | Serializes lifecycle commands on core 0. Sends work to each dispatcher and consumes acknowledgements. |
-| C runtime adapter | Protected Python calls, thread-local active instance, per-instance import dictionaries and GC roots | Accepts a launch, event or stop. Returns an ordinary status and bounded error details to Rust. Python exceptions must land in C before control returns to Rust. |
+| C runtime adapter | Protected Python calls, thread-local active instance, per-instance import dictionaries and GC roots | Accepts a launch, event or stop. Returns an ordinary status and bounded error details to Rust. Python exceptions must land in C before control returns to Rust. [Message contract](supervisor.md) |
 | Native services | Display, buttons, RTC, timers, storage, wireless association, TLS transfers | Each service owns its hardware and issues generation-checked handles. IRQs record work. Guest code runs only in its dispatcher. |
 | Board adapter | Tufty pin map, clocks, PSRAM setup, PIO/DMA and IRQ allocation, sleep and reset gestures | Exposes display capabilities, input events and power transitions. Later board ports implement the same service interfaces. |
 | Firmware shell | Launcher, process manager, settings, file browser and recovery screen | Uses supervisor commands for launch, stop, deletion and settings changes. Shell and recovery assets ship in firmware. |
