@@ -14,6 +14,8 @@ nix develop -c picotool info -a result/zenibaos.uf2
 nix flake check
 ```
 
+The flake also packages the stock Tufty 3.1.1 firmware as `tufty2350-reference`. `nix flake check` builds it and audits it against the published release and the ZenibaOS image. The [reference build notes](docs/reference-build.md) describe its inputs, outputs and update procedure. Do not publish reference images.
+
 For incremental work, enter the shell and build into a local directory:
 
 ```sh
