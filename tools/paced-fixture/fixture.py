@@ -538,6 +538,13 @@ class FixtureServer(ThreadingHTTPServer):
         # client cannot stall the accept loop, and log handshake failures:
         # a device rejecting the certificate shows up here.
         request.settimeout(self.handshake_timeout)
+        # Send each chunk as soon as it is written. With Nagle's algorithm the
+        # first chunk waits behind the headers for the peer's delayed ACK
+        # (about 40 ms on Linux), which shifts the pause seen by the client.
+        try:
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         try:
             tls = self.ssl_context.wrap_socket(request, server_side=True)
         except (ssl.SSLError, OSError) as err:
