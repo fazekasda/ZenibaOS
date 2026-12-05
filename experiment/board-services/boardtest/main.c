@@ -158,12 +158,12 @@ int main(void) {
         zb_display_sample(&after);
         zb_press_context_t context = zb_press_context(&before, &after);
         zb_clockface_count_presses(&face, ev.buttons.pressed, context);
-        if (ev.buttons.pressed || ev.buttons.released) {
-            printf("[event] t_us=%lu pressed=0x%02x released=0x%02x held=0x%02x context=%s "
+        if (ev.buttons.pressed || ev.buttons.released || ev.buttons.lost) {
+            printf("[event] t_us=%lu pressed=0x%02x released=0x%02x held=0x%02x queued=0x%02x lost=0x%02x context=%s "
                    "display_before=%s display_after=%s frame_seq=%lu dma_busy_before=%d "
                    "dma_busy_after=%d dma_chunks=%lu during_transfer=%d latency_us=%lu\n",
                    (unsigned long)ev.now_us, ev.buttons.pressed, ev.buttons.released,
-                   ev.buttons.held, zb_press_context_name(context),
+                   ev.buttons.held, ev.buttons.queued, ev.buttons.lost, zb_press_context_name(context),
                    zb_display_state_name(before.state), zb_display_state_name(after.state),
                    (unsigned long)after.frame_seq, before.dma_busy, after.dma_busy,
                    (unsigned long)(after.chunks_done - before.chunks_done),

@@ -91,14 +91,20 @@ zb_input_event_t zb_input_poll(void);    /* held, pressed, released, first edge 
 uint8_t zb_input_raw(void);
 ```
 
-Buttons use the vendor bit layout: HOME `0x20`, A `0x10`, B `0x08`, C `0x04`, UP `0x02`, DOWN `0x01`. Every button is active low with the internal pull-up, as in the vendor header. The interrupt handler takes both the falling and the rising edge of every button. For each one it reads the level and passes it with a timestamp to the debouncer. The debouncer judges each level by how long it lasted: a down level of at least 2 ms is a press, an up level of at least 2 ms is a release. A level is judged when the next edge ends it or when `zb_input_poll` finds it still in place. So:
+Buttons use the vendor bit layout: HOME `0x20`, A `0x10`, B `0x08`, C `0x04`, UP `0x02`, DOWN `0x01`. Every button is active low with the internal pull-up, as in the vendor header. The interrupt handler takes both the falling and the rising edge of every button. For each pin with a latch set it acknowledges the latches, reads the level, then reads the timer, and passes all three to `zb_debounce_latched`. `zb_input_poll` services pending latches the same way before it reads the pins and the time. The debouncer judges each level by how long it lasted: a down level of at least 2 ms is a press, an up level of at least 2 ms is a release. It judges a level only across an interval in which the observations rule out any other transition:
 
-- a press and release that both happen between two polls, HOME included, are reported by the next poll, as pressed and released together if the release has settled, or the press now and the release later;
-- a glitch shorter than 2 ms is never reported, whether or not a poll lands inside it, and contact bounce on either edge gives one press and one release;
-- if one interrupt finds both edge latches set, the pulse between them lasted no longer than the interrupt waited and counts as a glitch. `[input] coalesced=` counts these. The rule holds while interrupts on the input core are never masked for 2 ms or more;
-- a poll reports at most one press and one release per button. Further complete presses stay queued for the following polls.
+- One latch set, leading away from the recorded level, with the level read after it agreeing: exactly one transition, timed at the interrupt. The level it ended lasted from its own observation to this one. Both ends are interrupt times, so the duration is off by the difference of two interrupt latencies, never by an unseen transition.
+- A poll that finds the recorded level still in place: no transition since the last observation, because the poll serviced every pending latch first.
+- Anything else is a resynchronization: both latches set in one interrupt, a latch that disagrees with the level read after it, or a poll level that differs from the recorded one. Transitions happened at unknown times, so the old level is not judged. The level read becomes the recorded level and counts from this observation, and the debounced level stays as it was. `[input] coalesced=` counts interrupts with both latches set and `resyncs=` counts all resynchronizations.
 
-The event carries the time of the edge that started each accepted press, which gives the press-to-handling latency.
+So:
+
+- a press and release that both happen between two polls with one interrupt per edge, HOME included, are reported by the next poll, as pressed and released together if the release has settled, or the press now and the release later;
+- a glitch shorter than 2 ms is never reported, whether or not a poll lands inside it, and contact bounce on either edge gives one press and one release. Coalesced latches cannot turn a short pulse into a press. Down at 1000 µs, up at 2999, down at 3001 with those two edges coalesced into one interrupt at 3002, and up at 3100 reports nothing;
+- a press that a poll saw settle is kept even if its release bounce is coalesced. The release then counts from the coalesced interrupt. A tap that starts and ends between two polls with its release coalesced is not reported, because no observation shows how long it was down;
+- accepted transitions wait in a queue of 8 per button, each with its own start time. A poll hands out the oldest event of each button, together with the next one if it is the opposite (a tap, or a release and a new press). `held` is the level after the events handed out so far, and `queued` marks buttons with more to come. When a queue is full the oldest complete tap is dropped whole, `lost` marks the button on the next poll and `[input] lost_taps=` counts it. No reported event ever carries another event's time.
+
+The event carries the start time of each reported press and release, which gives the press-to-handling latency.
 
 ### RTC
 
@@ -145,7 +151,7 @@ From the audit of the bench image (`result/memory.txt`):
 | --- | --- | --- |
 | Framebuffer | 38,400 bytes, 160 × 120 RGB565 | 307,200 bytes, 320 × 240 RGBA8888 |
 | Line buffers | 1,920 bytes | 1,920 bytes |
-| Static SRAM, data and bss | 48,076 bytes, including USB stdio and the test app | 486,720 bytes |
+| Static SRAM, data and bss | 48,680 bytes, including USB stdio and the test app | 486,720 bytes |
 | Core 0 stack | 2 KiB reserved by the SDK default | 12 KiB |
 
 The audit fails if the framebuffer or line buffers change size or static SRAM exceeds 64 KiB. Stack and heap peaks need hardware. The `[sram]` line reports them, with `stack_status` saying whether the stack peak is valid.
@@ -200,19 +206,20 @@ Build `nix build .#tufty2350-reference` and flash `result/tufty2350-reference.uf
 ### 3. Run the board-services image
 
 1. `nix build .#tufty2350-boardtest` and record `sha256sum result/zenibaos-boardtest.uf2`.
-2. Hold HOME/BOOT, tap RESET and copy `zenibaos-boardtest.uf2` to `RP2350`. The image covers `0x10000000` to `0x1000c280` plus the RP2350-E10 block at `0x10ffff00` that the stock image also carries. The ROMFS and FAT regions are not written.
-3. Open the serial port within 1.5 s to catch the boot report: `picocom -b 115200 /dev/ttyACM0`, or reconnect and type `diag`.
-4. Set the clock: `time 2026-12-05 13:45:00` (any current UTC time). Expect `[console] rtc set status=ok`. Any other status means the time was not written and verified.
-5. Run through the checks below. Leave it running for at least 60 s so the 10 s reports accumulate.
-6. To return to stock firmware, flash `tufty2350-reference.uf2` or the published `tufty-v3.1.1-micropython.uf2` the same way, then restore the backups if anything is missing.
+2. Check what the file writes before copying it. `nix build .#checks.x86_64-linux.tufty2350-boardtest` writes `result/uf2-layout.txt`, one line per contiguous flash range in the UF2, read from the block headers. The audit fails unless the file holds exactly one RP2350 ARM Secure range starting at `0x10000000` and ending at or below the ROMFS partition at `0x10200000`, plus the 256-byte RP2350-E10 block at `0x10ffff00` that the stock image also carries. So ROMFS and the FAT volume are not written. `picotool info -a result/zenibaos-boardtest.uf2` reports the code end as `binary end`. The UF2 range ends at that address rounded up to a 256-byte block. Record the range with the image hash.
+3. Hold HOME/BOOT, tap RESET and copy `zenibaos-boardtest.uf2` to `RP2350`.
+4. Open the serial port within 1.5 s to catch the boot report: `picocom -b 115200 /dev/ttyACM0`, or reconnect and type `diag`.
+5. Set the clock: `time 2026-12-05 13:45:00` (any current UTC time). Expect `[console] rtc set status=ok`. Any other status means the time was not written and verified.
+6. Run through the checks below. Leave it running for at least 60 s so the 10 s reports accumulate.
+7. To return to stock firmware, flash `tufty2350-reference.uf2` or the published `tufty-v3.1.1-micropython.uf2` the same way, then restore the backups if anything is missing.
 
 | Check | What to do | Pass | Log lines |
 | --- | --- | --- | --- |
 | Image and doubling | Look at the screen | "ZENIBA BOARD TEST", date, large time, six button boxes, counters. Square 2 × 2 pixels, no tearing diagonal, white text on black | photo |
 | RTC drawn | Watch for 10 s | Time advances once per second. After `time ...` it is white with `RTC OK`, and `set_errors=0` | `[rtc]` |
-| RTC unset | Before step 4 on a fresh or battery-removed badge | Amber time and `RTC UNSET - SET OVER USB` | `[boot] ... rtc=unset` |
+| RTC unset | Before step 5 on a fresh or battery-removed badge | Amber time and `RTC UNSET - SET OVER USB` | `[boot] ... rtc=unset` |
 | Button during transfer | Press each button a few times, short and long, HOME included | A box turns green while held. Some `[event]` lines show `context=streaming during_transfer=1` together with `dma_busy_before=1 dma_busy_after=1` or `dma_chunks` above 0, and `[app] presses_streaming` is above 0. Lines with `context=wait-te`, `idle`, `mixed`, `unconfirmed` or `display-off` do not count as handled during a transfer. Record `presses_unconfirmed` | `[event]`, `[input]`, `[app]` |
-| Short taps | Tap each button as briefly as possible | One press and one release per tap. No press without a matching release. Record `coalesced` | `[event]`, `[input]` |
+| Short taps | Tap each button as briefly as possible | One press and one release per tap. No press without a matching release. Record `coalesced`, `resyncs` and `lost_taps` | `[event]`, `[input]` |
 | Latency | Same | `latency_us` about 2,000 to 3,000 predicted. Record the value | `[input] latency_us_max` |
 | Frame timing | Read a 10 s report | `frame_us_min` at least 7,400. `te_timeouts=0` | `[display]` |
 | TE | Same | `te_waits` grows with `frames`, `te_wait_us_max` below about 17,000 | `[display]` |

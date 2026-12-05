@@ -11,6 +11,8 @@
 #include "hardware/timer.h"
 #include "pico/platform.h"
 
+#include <assert.h>
+
 #define PIN_DOWN 6u
 #define PIN_A 7u
 #define PIN_B 9u
@@ -35,22 +37,33 @@ static zb_input_stats_t stats;
 static uint32_t last_poll_us;
 static bool initialized;
 
+static_assert(ZB_GPIO_EDGE_FALL == GPIO_IRQ_EDGE_FALL, "debouncer latch bits");
+static_assert(ZB_GPIO_EDGE_RISE == GPIO_IRQ_EDGE_RISE, "debouncer latch bits");
+
+// Acknowledges the edge latches of button i and passes them to the debouncer
+// with the level read after the acknowledge, timestamped after that read. An
+// edge after the acknowledge sets its latch again instead of being lost. The
+// interrupt and the poll both come through here, so the debouncer sees every
+// acknowledged latch.
+static void service_pin(unsigned i) {
+    uint pin = button_pins[i];
+    uint32_t events = gpio_get_irq_event_mask(pin) & BUTTON_EDGES;
+    if (!events) {
+        return;
+    }
+    gpio_acknowledge_irq(pin, events);
+    bool high = gpio_get(pin);
+    uint32_t now = time_us_32();
+    zb_debounce_latched(&debounce, i, events, high, now);
+    stats.edges++;
+    if (events == BUTTON_EDGES) {
+        stats.coalesced++;
+    }
+}
+
 static void __isr input_gpio_irq(void) {
     for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
-        uint pin = button_pins[i];
-        uint32_t events = gpio_get_irq_event_mask(pin) & BUTTON_EDGES;
-        if (!events) {
-            continue;
-        }
-        gpio_acknowledge_irq(pin, events);
-        // Read the level after acknowledging, so an edge in between raises the
-        // interrupt again instead of being lost.
-        bool down = !gpio_get(pin);
-        zb_debounce_edge(&debounce, i, down, time_us_32());
-        stats.edges++;
-        if (events == BUTTON_EDGES) {
-            stats.coalesced++;
-        }
+        service_pin(i);
     }
 }
 
@@ -94,8 +107,19 @@ void zb_input_init(void) {
 zb_input_event_t zb_input_poll(void) {
     zb_input_event_t ev = {0};
     uint32_t save = save_and_disable_interrupts();
+    // Take pending latches first, so a level the poll finds in place had no
+    // transition since its last observation. Then read the pins, then the
+    // time, so the time is never earlier than what the poll saw. A pair of
+    // transitions in the few hundred nanoseconds between the two leaves both
+    // latches set, and the next interrupt resynchronizes.
+    for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
+        service_pin(i);
+    }
+    uint8_t raw = zb_input_raw();
     ev.now_us = time_us_32();
-    ev.buttons = zb_debounce_poll(&debounce, zb_input_raw(), ev.now_us);
+    ev.buttons = zb_debounce_poll(&debounce, raw, ev.now_us);
+    stats.resyncs = debounce.resyncs;
+    stats.lost_taps = debounce.lost_taps;
 
     uint32_t gap = ev.now_us - last_poll_us;
     if (gap > stats.max_poll_gap_us) {

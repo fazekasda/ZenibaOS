@@ -28,7 +28,7 @@ STATIC_SRAM_LIMIT = 64 * 1024
 REQUIRED_SYMBOLS = [
     # board services
     "zb_display_init", "zb_display_present", "display_dma_irq", "display_te_irq",
-    "zb_display_sample", "zb_input_init", "zb_input_poll", "input_gpio_irq", "zb_debounce_edge",
+    "zb_display_sample", "zb_input_init", "zb_input_poll", "input_gpio_irq", "zb_debounce_latched",
     "zb_rtc_init", "zb_rtc_read", "zb_rtc_set", "zb_rtc_bus_set", "zb_stack_scan",
     "zb_diag_collect", "zb_diag_psram_test", "zb_clockface_render",
     # pinned vendor drivers
@@ -155,6 +155,48 @@ def memory(syms, out):
     return lines[:3]
 
 
+UF2_MAGIC = (0x0A324655, 0x9E5D5157, 0x0AB16F30)
+UF2_FLAG_FAMILY = 0x2000
+FLASH_BASE = 0x10000000
+# Stock partitions from the reference build notes: ROMFS from 0x10200000,
+# then the MicroPython block device with the FAT volume up to 0x11000000.
+ROMFS_BASE = 0x10200000
+# RP2350-E10 workaround block, also present in the stock image.
+E10_ADDR = 0x10FFFF00
+E10_FAMILY = 0xE48BFF57
+RP2350_ARM_S_FAMILY = 0xE48BFF59
+
+
+def uf2_layout(fw, out):
+    """Lists the flash ranges the UF2 writes and checks they stay clear of
+    ROMFS and the filesystem."""
+    data = (fw / "zenibaos-boardtest.uf2").read_bytes()
+    expect(len(data) % 512 == 0 and data, f"UF2 is {len(data)} bytes, not whole blocks")
+    ranges = []  # [family, start, end]
+    for off in range(0, len(data), 512):
+        m0, m1, flags, addr, size, _blockno, _nblocks, family = \
+            [int.from_bytes(data[off + 4 * k:off + 4 * k + 4], "little") for k in range(8)]
+        mend = int.from_bytes(data[off + 508:off + 512], "little")
+        expect((m0, m1, mend) == UF2_MAGIC, f"UF2 block {off // 512}: bad magic")
+        expect(flags & UF2_FLAG_FAMILY, f"UF2 block {off // 512}: no family ID")
+        if ranges and ranges[-1][0] == family and ranges[-1][2] == addr:
+            ranges[-1][2] = addr + size
+        else:
+            ranges.append([family, addr, addr + size])
+    lines = [f"family {fam:#010x}: {start:#010x}-{end:#010x} ({end - start} bytes)"
+             for fam, start, end in ranges]
+    (out / "uf2-layout.txt").write_text("\n".join(lines) + "\n")
+    e10 = [r for r in ranges if r[0] == E10_FAMILY]
+    code = [r for r in ranges if r[0] != E10_FAMILY]
+    expect(e10 == [[E10_FAMILY, E10_ADDR, E10_ADDR + 256]],
+           f"expected only the E10 block at {E10_ADDR:#x} in family {E10_FAMILY:#x}, got {e10}")
+    expect(len(code) == 1 and code[0][0] == RP2350_ARM_S_FAMILY and code[0][1] == FLASH_BASE,
+           f"expected one RP2350 ARM Secure range from {FLASH_BASE:#x}, got {code}")
+    expect(code[0][2] <= ROMFS_BASE, f"image ends at {code[0][2]:#x}, inside ROMFS")
+    return [f"UF2 writes {code[0][1]:#010x}-{code[0][2]:#010x} and the E10 block at "
+            f"{E10_ADDR:#010x}; ROMFS from {ROMFS_BASE:#010x} and the filesystem untouched"]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--firmware", type=Path, required=True)
@@ -166,6 +208,7 @@ def main():
     summary = []
     try:
         summary += identity(args.firmware, args.out)
+        summary += uf2_layout(args.firmware, args.out)
         summary += abi(elf, args.out)
         summary += pio_program(elf, syms)
         summary += linked(syms, args.out)

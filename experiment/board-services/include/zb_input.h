@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Tufty 2350 button service: HOME, A, B, C, UP and DOWN. The interrupt handler
-// timestamps both edges of every button, and zb_buttons.h judges each level by
-// its duration, so a debounced press and release between two polls is not
-// lost while the caller is busy, and a glitch under 2 ms is never reported.
+// passes both edge latches of every button to zb_buttons.h, which judges each
+// level by its duration, so a debounced press and release between two polls is
+// not lost while the caller is busy, and a glitch under 2 ms is never reported.
+// Coalesced latches resynchronize instead of being timed (see zb_buttons.h).
 //
 // Threading: call zb_input_init and zb_input_poll from one core. The edge
 // interrupt runs on that core through a raw IO_IRQ_BANK0 handler that only
@@ -29,8 +30,10 @@ typedef struct {
 
 typedef struct {
     uint32_t presses;
-    uint32_t edges;              // button interrupts handled, both directions, bounces included
+    uint32_t edges;              // latch sets serviced, by the interrupt or a poll
     uint32_t coalesced;          // interrupts that found both edge latches set
+    uint32_t resyncs;            // observations with transitions at unknown times
+    uint32_t lost_taps;          // taps dropped because a button's queue was full
     uint32_t last_latency_us;
     uint32_t max_latency_us;
     uint32_t polls;
