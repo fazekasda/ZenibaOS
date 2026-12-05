@@ -477,20 +477,27 @@ def _rename_noreplace(src: Path, dst: Path) -> None:
     """Rename `src` to `dst`, failing with FileExistsError if `dst` exists.
 
     A plain rename would silently replace an empty directory at `dst`.
-    renameat2(RENAME_NOREPLACE) checks and renames in one step. On a kernel
-    or filesystem without it, `dst` is checked first; the exclusive lock
-    keeps other `certs` runs out of that window.
+    renameat2(RENAME_NOREPLACE) checks and renames in one step. Without it
+    there is no safe way to publish: checking `dst` first and then renaming
+    leaves a window where another process can create an empty directory
+    that the rename replaces. So when the C library lacks renameat2, or the
+    kernel or filesystem rejects RENAME_NOREPLACE, this raises instead and
+    never falls back to a replacing rename.
     """
     renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
-    if renameat2 is not None:
-        if renameat2(_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE) == 0:
-            return
-        err = ctypes.get_errno()
-        if err not in (errno.EINVAL, errno.ENOSYS):
-            raise OSError(err, os.strerror(err), str(src), None, str(dst))
-    if os.path.lexists(dst):
-        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dst))
-    os.rename(src, dst)
+    if renameat2 is None:
+        raise OSError(errno.ENOSYS, "the C library has no renameat2(); " + _NOREPLACE_HINT, str(src), None, str(dst))
+    if renameat2(_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE) == 0:
+        return
+    err = ctypes.get_errno()
+    if err in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+        raise OSError(err, f"renameat2(RENAME_NOREPLACE) is not supported here ({os.strerror(err)}); "
+                      + _NOREPLACE_HINT, str(src), None, str(dst))  # fmt: skip
+    raise OSError(err, os.strerror(err), str(src), None, str(dst))
+
+
+_NOREPLACE_HINT = ("certs needs an atomic no-replace rename on Linux; "
+                   "put --state-dir on a local filesystem such as ext4, xfs, btrfs or tmpfs")  # fmt: skip
 
 
 def _new_generation_id() -> str:

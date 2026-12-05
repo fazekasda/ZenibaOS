@@ -13,6 +13,8 @@ create in the same run.
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import errno
 import io
 import json
 import os
@@ -24,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -571,7 +574,7 @@ class GenerationCollisionTest(StateDirTest):
             self.generate()
         self.assertEqual(snapshot(taken), before["generations"][2][self.TAKEN][2])
 
-    def collide_during_staging(self, empty: bool, no_renameat2: bool) -> None:
+    def collide_during_staging(self, empty: bool) -> None:
         self.generate()
         old = fixture.resolve_generation(self.state).name
         real_stage = fixture._stage_certs
@@ -584,15 +587,10 @@ class GenerationCollisionTest(StateDirTest):
                 (taken / "family-photo.jpg").write_bytes(b"\xff\xd8 not a certificate\n")
             return info
 
-        patches = [mock.patch.object(fixture, "_stage_certs", stage_then_collide)]
-        if no_renameat2:
-            patches.append(mock.patch.object(fixture.ctypes, "CDLL", lambda *a, **k: object()))
         before = snapshot(self.state)
-        with contextlib.ExitStack() as stack:
-            for patch in patches:
-                stack.enter_context(patch)
-            with self.assertRaisesRegex(SystemExit, r"could not stage.*File exists.*`current` was not changed"):
-                self.generate(force=True)
+        with mock.patch.object(fixture, "_stage_certs", stage_then_collide), \
+                self.assertRaisesRegex(SystemExit, r"could not stage.*File exists.*`current` was not changed"):  # fmt: skip
+            self.generate(force=True)
         after = snapshot(self.state)
         gens_after = after["generations"][2]
         (collided,) = set(gens_after) - set(before["generations"][2])
@@ -606,11 +604,105 @@ class GenerationCollisionTest(StateDirTest):
 
     def test_collision_during_staging_keeps_the_destination(self):
         for empty in (False, True):
-            for no_renameat2 in (False, True):
-                with self.subTest(empty=empty, no_renameat2=no_renameat2):
+            with self.subTest(empty=empty):
+                self._tmp.cleanup()
+                self.outside.mkdir(parents=True)
+                self.collide_during_staging(empty)
+
+
+class _NoRenameat2Libc:
+    """A C library without renameat2. Looking it up calls `on_lookup` first."""
+
+    def __init__(self, on_lookup):
+        self.on_lookup = on_lookup
+
+    def __getattr__(self, name):
+        if name == "renameat2":
+            self.on_lookup()
+        raise AttributeError(name)
+
+
+class UnsupportedAtomicRenameTest(StateDirTest):
+    """Without renameat2(RENAME_NOREPLACE), `certs` stops before publishing.
+
+    An earlier version checked the destination and then called os.rename,
+    which replaces an empty directory created in between. Another process
+    claims generations/<id> with an empty directory either when the atomic
+    rename turns out to be unavailable, or in that check/use window: right
+    before any rename or replace of the staging directory. Such a rename
+    fails the test.
+    """
+
+    def run_unsupported(self, make_libc, claim_when_unsupported: bool):
+        self.generate()
+        old = fixture.resolve_generation(self.state).name
+        generations = self.state / fixture.GENERATIONS
+        real_new_id = fixture._new_generation_id
+        ids: list[str] = []
+        claimed: list[Path] = []
+        moved: list = []
+
+        def new_id():
+            ids.append(real_new_id())
+            return ids[-1]
+
+        def claim():
+            if not claimed:
+                dst = generations / ids[-1]
+                dst.mkdir()
+                claimed.append(dst)
+
+        def guarded(real):
+            def call(src, dst, *args, **kwargs):
+                src = Path(os.fsdecode(src))
+                if src.parent == generations and src.name.startswith(fixture.STAGING_PREFIX):
+                    claim()  # lands after any check, just before the rename
+                    moved.append((real.__name__, src, Path(os.fsdecode(dst))))
+                    raise AssertionError(f"{real.__name__} of the staging directory without RENAME_NOREPLACE")
+                return real(src, dst, *args, **kwargs)
+            return call
+
+        on_unsupported = claim if claim_when_unsupported else (lambda: None)
+        before = snapshot(self.state)
+        with mock.patch.object(fixture, "_new_generation_id", new_id), \
+                mock.patch.object(fixture.ctypes, "CDLL", lambda *a, **k: make_libc(on_unsupported)), \
+                mock.patch.object(fixture.os, "rename", guarded(os.rename)), \
+                mock.patch.object(fixture.os, "replace", guarded(os.replace)), \
+                self.assertRaisesRegex(SystemExit, r"could not stage.*atomic no-replace rename.*--state-dir.*"
+                                       r"`current` was not changed"):  # fmt: skip
+            self.generate(force=True)
+        self.assertEqual(moved, [])
+        after = snapshot(self.state)
+        self.assertEqual([p.name for p in generations.iterdir() if p.name.startswith(fixture.STAGING_PREFIX)], [],
+                         "the run removed its own staging directory")  # fmt: skip
+        if claimed:
+            (dst,) = claimed
+            self.assertEqual(after["generations"][2].pop(dst.name)[::2], ("dir", {}),
+                             "the claimed destination is still an empty directory")  # fmt: skip
+        self.assertEqual(after, before, "nothing else changed")
+        self.assertEqual(fixture.resolve_generation(self.state).name, old)
+
+    def cases(self):
+        def rejecting(err):
+            def make_libc(on_unsupported):
+                def renameat2(*args):
+                    on_unsupported()
+                    ctypes.set_errno(err)
+                    return -1
+                return types.SimpleNamespace(renameat2=renameat2)
+            return make_libc
+
+        yield "no renameat2", _NoRenameat2Libc
+        for err in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+            yield errno.errorcode[err], rejecting(err)
+
+    def test_unsupported_atomic_rename_fails_closed(self):
+        for name, make_libc in self.cases():
+            for claim_when_unsupported in (True, False):
+                with self.subTest(name, claim_when_unsupported=claim_when_unsupported):
                     self._tmp.cleanup()
                     self.outside.mkdir(parents=True)
-                    self.collide_during_staging(empty, no_renameat2)
+                    self.run_unsupported(make_libc, claim_when_unsupported)
 
 
 class ReaderLockTest(StateDirTest):
