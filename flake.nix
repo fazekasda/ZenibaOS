@@ -34,6 +34,9 @@
             picotool
             python3
           ];
+          # Host-side test tools. Kept out of the firmware derivation so they
+          # do not change its inputs.
+          hostTools = with pkgs; [ openssl ];
           sdk = pkgs.pico-sdk.override { withSubmodules = true; };
           sdkPath = "${sdk}/lib/pico-sdk";
           firmware = pkgs.stdenvNoCC.mkDerivation {
@@ -66,7 +69,7 @@
             reference
             ;
           shell = pkgs.mkShellNoCC {
-            packages = tools;
+            packages = tools ++ hostTools;
             PICO_SDK_PATH = sdkPath;
           };
         }
@@ -127,6 +130,25 @@
             mkdir "$out"
             cp *-info "$out/"
           '';
+          # Host verification for the P06 paced HTTPS fixture. Runs on loopback
+          # with throwaway certificates generated inside the build sandbox.
+          paced-fixture =
+            pkgs.runCommand "check-paced-fixture"
+              {
+                nativeBuildInputs = with pkgs; [
+                  python3
+                  openssl
+                ];
+                PYTHONDONTWRITEBYTECODE = 1;
+              }
+              ''
+                status=0
+                python3 -m unittest discover -s ${./tools/paced-fixture} -v > test-log 2>&1 || status=$?
+                cat test-log
+                [ "$status" -eq 0 ]
+                mkdir "$out"
+                cp test-log "$out/"
+              '';
           tufty2350-reference =
             pkgs.runCommand "check-tufty2350-reference"
               {
