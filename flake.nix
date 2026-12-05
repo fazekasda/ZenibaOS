@@ -56,9 +56,15 @@
               runHook postConfigure
             '';
           };
+          reference = import ./reference/tufty2350 { inherit pkgs; };
         in
         {
-          inherit pkgs rust firmware;
+          inherit
+            pkgs
+            rust
+            firmware
+            reference
+            ;
           shell = pkgs.mkShellNoCC {
             packages = tools;
             PICO_SDK_PATH = sdkPath;
@@ -70,6 +76,7 @@
       packages = perSystem (system: {
         default = project.${system}.firmware;
         tufty2350 = project.${system}.firmware;
+        tufty2350-reference = project.${system}.reference;
       });
       devShells = perSystem (system: {
         default = project.${system}.shell;
@@ -78,7 +85,12 @@
       checks = perSystem (
         system:
         let
-          inherit (project.${system}) pkgs rust firmware;
+          inherit (project.${system})
+            pkgs
+            rust
+            firmware
+            reference
+            ;
         in
         {
           # Host unit tests for the device-independent supervisor. A separate
@@ -115,6 +127,25 @@
             mkdir "$out"
             cp *-info "$out/"
           '';
+          tufty2350-reference =
+            pkgs.runCommand "check-tufty2350-reference"
+              {
+                nativeBuildInputs = [
+                  pkgs.picotool
+                  pkgs.gcc-arm-embedded
+                  pkgs.python3
+                ];
+              }
+              ''
+                python3 -I ${./reference/tufty2350/audit.py} \
+                  --reference ${reference} \
+                  --release ${reference.sources.release-uf2} \
+                  --led ${firmware} \
+                  --vendor-header ${reference.buildRoot}/tufty2350/board/pimoroni_tufty2350.h \
+                  --vendor-cmake ${reference.buildRoot}/tufty2350/board/mpconfigboard.cmake \
+                  --led-header ${./firmware/boards/zeniba_tufty2350.h} \
+                  --out "$out"
+              '';
         }
       );
     };
