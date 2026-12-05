@@ -211,12 +211,12 @@ void zb_clockface_render(uint16_t *fb, const zb_clockface_t *s) {
     centered(fb, 106, line, 1, grey);
 }
 
-zb_press_context_t zb_press_context(zb_display_state_t before, uint32_t seq_before,
-                                    zb_display_state_t after, uint32_t seq_after) {
-    if (before != after || seq_before != seq_after) {
+zb_press_context_t zb_press_context(const zb_display_sample_t *before,
+                                    const zb_display_sample_t *after) {
+    if (before->state != after->state || before->frame_seq != after->frame_seq) {
         return ZB_PRESS_MIXED;
     }
-    switch (before) {
+    switch (before->state) {
     case ZB_DISPLAY_STATE_OFF:
         return ZB_PRESS_DISPLAY_OFF;
     case ZB_DISPLAY_STATE_IDLE:
@@ -224,7 +224,10 @@ zb_press_context_t zb_press_context(zb_display_state_t before, uint32_t seq_befo
     case ZB_DISPLAY_STATE_WAIT_TE:
         return ZB_PRESS_WAIT_TE;
     case ZB_DISPLAY_STATE_STREAMING:
-        return ZB_PRESS_STREAMING;
+        if ((before->dma_busy && after->dma_busy) || after->chunks_done != before->chunks_done) {
+            return ZB_PRESS_STREAMING;
+        }
+        return ZB_PRESS_UNCONFIRMED;
     }
     return ZB_PRESS_MIXED;
 }
@@ -241,6 +244,8 @@ const char *zb_press_context_name(zb_press_context_t context) {
         return "streaming";
     case ZB_PRESS_MIXED:
         return "mixed";
+    case ZB_PRESS_UNCONFIRMED:
+        return "unconfirmed";
     case ZB_PRESS_CONTEXTS:
         break;
     }

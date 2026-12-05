@@ -64,6 +64,7 @@ zb_display_status_t zb_display_init(void);
 uint16_t *zb_display_framebuffer(void);                 /* 160 x 120 RGB565, row major */
 bool zb_display_ready(void);                             /* present-ready: framebuffer free */
 zb_display_state_t zb_display_state(uint32_t *frame_seq); /* OFF, IDLE, WAIT_TE, STREAMING */
+void zb_display_sample(zb_display_sample_t *out);        /* state, frame, DMA chunks, DMA busy */
 zb_display_status_t zb_display_present(zb_present_mode_t mode);  /* NOW or VSYNC */
 void zb_display_poll(void);                              /* TE timeout fallback */
 void zb_display_wait(void);
@@ -73,6 +74,8 @@ void zb_display_set_backlight(uint8_t brightness);
 The application draws into a 160 × 120 native-endian RGB565 framebuffer of 38,400 bytes. `zb_display_present` returns at once. The DMA completion interrupt converts the frame one source column at a time into two 960-byte line buffers: it byte-swaps each pixel, doubles it vertically and sends the column twice for horizontal doubling. This produces the 320 × 240 column-major stream that the vendor driver sends in LORES mode. `zb_display_ready()` turns true again when the last byte has left the DMA engine. Until then the interrupt still reads the framebuffer and the caller must not draw. A second `present` call during a transfer returns `ZB_DISPLAY_BUSY` and is counted.
 
 `zb_display_ready()` only says whether the framebuffer may be drawn. It is also false while a VSYNC present waits for TE, when nothing is on the wire yet, and when `zb_display_init` failed. `zb_display_state()` tells these apart: `OFF` (not initialized or init failed), `IDLE`, `WAIT_TE` and `STREAMING`, which runs from the RAMWR command to the DMA completion of the last chunk. It also returns the number of frames started, so two samples with the same number that both read `STREAMING` lie inside one transfer.
+
+`STREAMING` is still a software flag. `zb_display_sample()` adds what the DMA engine reports, read in the same interrupt-masked section: the number of chunk completions so far (the completion interrupt counts them) and whether the display channel is busy. The bench image samples before the input poll and after the press is counted. `zb_press_context()` returns `streaming` only when both samples are `STREAMING` in the same frame and the DMA confirms it: the channel was busy at both samples, or at least one chunk completed in between. A same-frame `STREAMING` pair without that evidence is `unconfirmed`. That covers the short gap before the completion interrupt restarts the channel, and a transfer that stalled. It does not count as a press during a transfer.
 
 The column conversion stores 16-bit values only, so a line buffer needs just the 2-byte alignment of `uint16_t`. A host test converts into a buffer at an odd 16-bit offset under UBSan. In the bench image GCC still merges each pixel pair into one 32-bit `str`, which the Cortex-M33 permits at any alignment in SRAM, so the loop does as many stores as before.
 
@@ -142,7 +145,7 @@ From the audit of the bench image (`result/memory.txt`):
 | --- | --- | --- |
 | Framebuffer | 38,400 bytes, 160 × 120 RGB565 | 307,200 bytes, 320 × 240 RGBA8888 |
 | Line buffers | 1,920 bytes | 1,920 bytes |
-| Static SRAM, data and bss | 48,068 bytes, including USB stdio and the test app | 486,720 bytes |
+| Static SRAM, data and bss | 48,076 bytes, including USB stdio and the test app | 486,720 bytes |
 | Core 0 stack | 2 KiB reserved by the SDK default | 12 KiB |
 
 The audit fails if the framebuffer or line buffers change size or static SRAM exceeds 64 KiB. Stack and heap peaks need hardware. The `[sram]` line reports them, with `stack_status` saying whether the stack peak is valid.
@@ -208,7 +211,7 @@ Build `nix build .#tufty2350-reference` and flash `result/tufty2350-reference.uf
 | Image and doubling | Look at the screen | "ZENIBA BOARD TEST", date, large time, six button boxes, counters. Square 2 × 2 pixels, no tearing diagonal, white text on black | photo |
 | RTC drawn | Watch for 10 s | Time advances once per second. After `time ...` it is white with `RTC OK`, and `set_errors=0` | `[rtc]` |
 | RTC unset | Before step 4 on a fresh or battery-removed badge | Amber time and `RTC UNSET - SET OVER USB` | `[boot] ... rtc=unset` |
-| Button during transfer | Press each button a few times, short and long, HOME included | A box turns green while held. Some `[event]` lines show `context=streaming during_transfer=1`, and `[app] presses_streaming` is above 0. Lines with `context=wait-te`, `idle`, `mixed` or `display-off` do not count as handled during a transfer | `[event]`, `[input]`, `[app]` |
+| Button during transfer | Press each button a few times, short and long, HOME included | A box turns green while held. Some `[event]` lines show `context=streaming during_transfer=1` together with `dma_busy_before=1 dma_busy_after=1` or `dma_chunks` above 0, and `[app] presses_streaming` is above 0. Lines with `context=wait-te`, `idle`, `mixed`, `unconfirmed` or `display-off` do not count as handled during a transfer. Record `presses_unconfirmed` | `[event]`, `[input]`, `[app]` |
 | Short taps | Tap each button as briefly as possible | One press and one release per tap. No press without a matching release. Record `coalesced` | `[event]`, `[input]` |
 | Latency | Same | `latency_us` about 2,000 to 3,000 predicted. Record the value | `[input] latency_us_max` |
 | Frame timing | Read a 10 s report | `frame_us_min` at least 7,400. `te_timeouts=0` | `[display]` |
@@ -228,7 +231,7 @@ These stay pending until an authorized run on a retail Tufty records them.
 2. Board-services image shows a correct picture: byte order, color inversion, orientation, 2 × 2 doubling.
 3. TE polarity and whether edge-triggered VSYNC avoids tearing.
 4. Frame time, interrupt conversion cost and TE wait at 250 MHz.
-5. A button press handled while a frame transfer is active (`context=streaming`), with its latency, and short taps on every button including HOME.
+5. A button press handled while a frame transfer is active (`context=streaming` with DMA busy or chunks completing), with its latency, and short taps on every button including HOME.
 6. RTC read and verified set, and the oscillator-stop flag after battery removal.
 7. PSRAM size, pattern test errors and uncached throughput.
 8. The run-time PIO state machine, DMA channel and interrupt core.

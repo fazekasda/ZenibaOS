@@ -57,12 +57,13 @@ static void report(void) {
     zb_diag_collect(&snap);
     zb_diag_print(&snap);
     printf("[app] presses=%lu presses_streaming=%lu presses_wait_te=%lu presses_idle=%lu "
-           "presses_mixed=%lu presses_display_off=%lu rtc=%s\n",
+           "presses_mixed=%lu presses_unconfirmed=%lu presses_display_off=%lu rtc=%s\n",
            (unsigned long)face.presses,
            (unsigned long)face.presses_by_context[ZB_PRESS_STREAMING],
            (unsigned long)face.presses_by_context[ZB_PRESS_WAIT_TE],
            (unsigned long)face.presses_by_context[ZB_PRESS_IDLE],
            (unsigned long)face.presses_by_context[ZB_PRESS_MIXED],
+           (unsigned long)face.presses_by_context[ZB_PRESS_UNCONFIRMED],
            (unsigned long)face.presses_by_context[ZB_PRESS_DISPLAY_OFF],
            zb_rtc_status_name(face.rtc));
 }
@@ -141,27 +142,31 @@ int main(void) {
 
     for (;;) {
         uint32_t now = time_us_32();
-        // Sample the display state around the poll and the handling. A press
-        // counts as handled during a transfer only if both samples are
-        // STREAMING in the same frame. zb_display_ready() answers a different
-        // question, whether the framebuffer may be drawn, and is false while
-        // waiting for TE and when the display failed to start.
-        uint32_t seq_before, seq_after;
-        zb_display_state_t before = zb_display_state(&seq_before);
+        // Sample the display around the poll and the handling. A press counts
+        // as handled during a transfer only if both samples are STREAMING in
+        // the same frame and the DMA engine confirms it: the channel was busy
+        // at both samples or chunks completed in between. zb_display_ready()
+        // answers a different question, whether the framebuffer may be drawn,
+        // and is false while waiting for TE and when the display failed to
+        // start.
+        zb_display_sample_t before, after;
+        zb_display_sample(&before);
         zb_input_event_t ev = zb_input_poll();
         if (ev.buttons.pressed) {
             face.last_pressed = lowest_bit(ev.buttons.pressed);
         }
-        zb_display_state_t after = zb_display_state(&seq_after);
-        zb_press_context_t context = zb_press_context(before, seq_before, after, seq_after);
+        zb_display_sample(&after);
+        zb_press_context_t context = zb_press_context(&before, &after);
         zb_clockface_count_presses(&face, ev.buttons.pressed, context);
         if (ev.buttons.pressed || ev.buttons.released) {
             printf("[event] t_us=%lu pressed=0x%02x released=0x%02x held=0x%02x context=%s "
-                   "display_before=%s display_after=%s frame_seq=%lu during_transfer=%d "
-                   "latency_us=%lu\n",
+                   "display_before=%s display_after=%s frame_seq=%lu dma_busy_before=%d "
+                   "dma_busy_after=%d dma_chunks=%lu during_transfer=%d latency_us=%lu\n",
                    (unsigned long)ev.now_us, ev.buttons.pressed, ev.buttons.released,
-                   ev.buttons.held, zb_press_context_name(context), zb_display_state_name(before),
-                   zb_display_state_name(after), (unsigned long)seq_after,
+                   ev.buttons.held, zb_press_context_name(context),
+                   zb_display_state_name(before.state), zb_display_state_name(after.state),
+                   (unsigned long)after.frame_seq, before.dma_busy, after.dma_busy,
+                   (unsigned long)(after.chunks_done - before.chunks_done),
                    context == ZB_PRESS_STREAMING,
                    (unsigned long)(ev.buttons.pressed ? ev.now_us - ev.first_edge_us : 0u));
         }

@@ -481,9 +481,11 @@ static void test_clockface(void) {
 // used to have, UBSan's alignment check fails on this call.
 static void test_convert_column_alignment(void) {
     static uint16_t fb[ZB_LORES_PIXELS];
-    static uint32_t storage[ZB_CHUNK_PIXELS / 2u + 2u];
-    uint16_t *base = (uint16_t *)storage;
-    uint16_t *out = base + 1;  // 2-byte aligned, never 4-byte aligned
+    // A uint16_t array, so every access below uses the object's own type.
+    // One element past a 4-byte aligned start is 2-byte aligned and never
+    // 4-byte aligned.
+    static uint16_t base[ZB_CHUNK_PIXELS + 2u] __attribute__((aligned(4)));
+    uint16_t *out = base + 1;
     CHECK(((uintptr_t)out & 3u) == 2u);
     for (unsigned i = 0; i < ZB_LORES_PIXELS; i++) {
         fb[i] = (uint16_t)next_rand();
@@ -701,20 +703,35 @@ static void test_rtc_bus(void) {
 
 static void test_press_context(void) {
     const zb_display_state_t S = ZB_DISPLAY_STATE_STREAMING;
-    CHECK(zb_press_context(S, 7, S, 7) == ZB_PRESS_STREAMING);
+#define CTX(s0, q0, c0, b0, s1, q1, c1, b1)                          \
+    zb_press_context(&(zb_display_sample_t){(s0), (q0), (c0), (b0)}, \
+                     &(zb_display_sample_t){(s1), (q1), (c1), (b1)})
+    // One transfer with DMA evidence: busy at both samples, or chunks
+    // completed in between.
+    CHECK(CTX(S, 7, 40, true, S, 7, 40, true) == ZB_PRESS_STREAMING);
+    CHECK(CTX(S, 7, 40, false, S, 7, 41, false) == ZB_PRESS_STREAMING);
+    CHECK(CTX(S, 7, 40, true, S, 7, 42, false) == ZB_PRESS_STREAMING);
+    // Streaming by state, but the DMA engine was idle at a sample and no
+    // chunk completed: not counted as a transfer.
+    CHECK(CTX(S, 7, 40, false, S, 7, 40, false) == ZB_PRESS_UNCONFIRMED);
+    CHECK(CTX(S, 7, 40, true, S, 7, 40, false) == ZB_PRESS_UNCONFIRMED);
+    CHECK(CTX(S, 7, 40, false, S, 7, 40, true) == ZB_PRESS_UNCONFIRMED);
     // Two different transfers, or a transfer that started or ended during the
-    // handling, are not "during one transfer".
-    CHECK(zb_press_context(S, 7, S, 8) == ZB_PRESS_MIXED);
-    CHECK(zb_press_context(ZB_DISPLAY_STATE_WAIT_TE, 7, S, 8) == ZB_PRESS_MIXED);
-    CHECK(zb_press_context(S, 7, ZB_DISPLAY_STATE_IDLE, 7) == ZB_PRESS_MIXED);
+    // handling, are not "during one transfer", whatever the DMA did.
+    CHECK(CTX(S, 7, 40, true, S, 8, 45, true) == ZB_PRESS_MIXED);
+    CHECK(CTX(ZB_DISPLAY_STATE_WAIT_TE, 7, 40, false, S, 8, 40, true) == ZB_PRESS_MIXED);
+    CHECK(CTX(S, 7, 40, true, ZB_DISPLAY_STATE_IDLE, 7, 41, false) == ZB_PRESS_MIXED);
     // Not streaming: waiting for TE, idle and a display that never started
     // are each their own context. zb_display_ready() is false for the first
-    // and the last, which used to count them as transfers.
-    CHECK(zb_press_context(ZB_DISPLAY_STATE_WAIT_TE, 7, ZB_DISPLAY_STATE_WAIT_TE, 7) ==
+    // and the last, which used to count them as transfers. A busy DMA flag
+    // does not turn them into transfers.
+    CHECK(CTX(ZB_DISPLAY_STATE_WAIT_TE, 7, 40, true, ZB_DISPLAY_STATE_WAIT_TE, 7, 40, true) ==
           ZB_PRESS_WAIT_TE);
-    CHECK(zb_press_context(ZB_DISPLAY_STATE_IDLE, 7, ZB_DISPLAY_STATE_IDLE, 7) == ZB_PRESS_IDLE);
-    CHECK(zb_press_context(ZB_DISPLAY_STATE_OFF, 0, ZB_DISPLAY_STATE_OFF, 0) ==
+    CHECK(CTX(ZB_DISPLAY_STATE_IDLE, 7, 40, false, ZB_DISPLAY_STATE_IDLE, 7, 40, false) ==
+          ZB_PRESS_IDLE);
+    CHECK(CTX(ZB_DISPLAY_STATE_OFF, 0, 0, false, ZB_DISPLAY_STATE_OFF, 0, 0, false) ==
           ZB_PRESS_DISPLAY_OFF);
+#undef CTX
 
     zb_clockface_t s = {0};
     zb_clockface_count_presses(&s, ZB_BUTTON_A | ZB_BUTTON_HOME, ZB_PRESS_STREAMING);
@@ -730,6 +747,7 @@ static void test_press_context(void) {
 
     CHECK(strcmp(zb_press_context_name(ZB_PRESS_STREAMING), "streaming") == 0);
     CHECK(strcmp(zb_press_context_name(ZB_PRESS_WAIT_TE), "wait-te") == 0);
+    CHECK(strcmp(zb_press_context_name(ZB_PRESS_UNCONFIRMED), "unconfirmed") == 0);
     CHECK(strcmp(zb_display_state_name(ZB_DISPLAY_STATE_OFF), "off") == 0);
     CHECK(strcmp(zb_display_state_name(S), "streaming") == 0);
 }

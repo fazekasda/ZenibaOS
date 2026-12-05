@@ -97,6 +97,7 @@ static zb_display_stats_t stats;
 static uint32_t frame_start_us;
 static uint32_t te_armed_us;
 static volatile uint32_t frames_started;
+static volatile uint32_t chunks_done;
 
 static inline void wait_pio_stalled(void) {
     uint32_t mask = 1u << (sm + PIO_FDEBUG_TXSTALL_LSB);
@@ -166,6 +167,7 @@ static void __isr display_dma_irq(void) {
     if (state != STATE_STREAMING) {
         return;
     }
+    chunks_done++;
     const uint16_t *next = zb_stream_next(&stream);
     if (next) {
         start_chunk(next);
@@ -375,6 +377,14 @@ zb_display_state_t zb_display_state(uint32_t *frame_seq) {
         break;
     }
     return ZB_DISPLAY_STATE_OFF;
+}
+
+void zb_display_sample(zb_display_sample_t *out) {
+    uint32_t save = save_and_disable_interrupts();
+    out->state = zb_display_state(&out->frame_seq);
+    out->chunks_done = chunks_done;
+    out->dma_busy = dma_channel >= 0 && dma_channel_is_busy((uint)dma_channel);
+    restore_interrupts(save);
 }
 
 uint16_t *zb_display_framebuffer(void) {

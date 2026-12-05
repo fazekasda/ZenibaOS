@@ -74,6 +74,10 @@ bool zb_display_ready(void);
 // one transfer.
 zb_display_state_t zb_display_state(uint32_t *frame_seq);
 
+// The state above plus DMA evidence: the chunk completion count and whether
+// the display DMA channel is busy, all read in one interrupt-masked section.
+void zb_display_sample(zb_display_sample_t *out);
+
 // The framebuffer the clock and applications draw into. Do not write it while
 // zb_display_ready() is false: the DMA interrupt is still reading it.
 uint16_t *zb_display_framebuffer(void);

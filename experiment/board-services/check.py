@@ -28,7 +28,7 @@ STATIC_SRAM_LIMIT = 64 * 1024
 REQUIRED_SYMBOLS = [
     # board services
     "zb_display_init", "zb_display_present", "display_dma_irq", "display_te_irq",
-    "zb_display_state", "zb_input_init", "zb_input_poll", "input_gpio_irq", "zb_debounce_edge",
+    "zb_display_sample", "zb_input_init", "zb_input_poll", "input_gpio_irq", "zb_debounce_edge",
     "zb_rtc_init", "zb_rtc_read", "zb_rtc_set", "zb_rtc_bus_set", "zb_stack_scan",
     "zb_diag_collect", "zb_diag_psram_test", "zb_clockface_render",
     # pinned vendor drivers

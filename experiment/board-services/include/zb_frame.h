@@ -41,6 +41,16 @@ typedef enum {
 
 const char *zb_display_state_name(zb_display_state_t state);
 
+// One sample of the display path, taken with interrupts masked. state and
+// frame_seq come from the service; chunks_done and dma_busy come from the DMA
+// engine, so they show bytes actually moving rather than a state flag.
+typedef struct {
+    zb_display_state_t state;
+    uint32_t frame_seq;    // frames started so far
+    uint32_t chunks_done;  // DMA chunk completions so far, across all frames
+    bool dma_busy;         // the display DMA channel had a transfer in progress
+} zb_display_sample_t;
+
 static inline uint16_t zb_rgb565(uint8_t r, uint8_t g, uint8_t b) {
     return (uint16_t)(((r & 0xf8u) << 8) | ((g & 0xfcu) << 3) | (b >> 3));
 }
