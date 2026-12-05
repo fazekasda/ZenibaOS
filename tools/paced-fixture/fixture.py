@@ -27,6 +27,7 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -191,26 +192,75 @@ def _new_leaf(name: str, ca: str, hostnames: list[str], ips: list[str], days: in
     (cwd / f"{name}.csr").unlink()
 
 
-def generate_certs(state_dir: Path, hostnames: list[str], ips: list[str], days: int, force: bool) -> dict:
-    state_dir = check_state_dir(state_dir)
-    if (state_dir / "ca.crt").exists() and not force:
-        raise SystemExit(f"{state_dir} already holds certificates; pass --force to replace them")
-    state_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(state_dir, 0o700)
-    with tempfile.TemporaryDirectory(dir=state_dir) as tmp:
-        work = Path(tmp)
-        _new_ca("ca", "/CN=ZenibaOS paced fixture test CA", days, work)
-        _new_ca("rogue-ca", "/CN=ZenibaOS paced fixture untrusted CA", days, work)
-        _new_leaf("good", "ca", hostnames, ips, days, work)
-        _new_leaf("wrong-host", "ca", ["wrong-host.invalid"], [], days, work)
-        _new_leaf("untrusted", "rogue-ca", hostnames, ips, days, work)
-        _openssl("x509", "-in", "ca.crt", "-outform", "DER", "-out", "ca.der", cwd=work)
-        for leftover in work.glob("*.srl"):
-            leftover.unlink()
-        # The rogue CA key is not needed after signing.
-        (work / "rogue-ca.key").unlink()
-        for item in work.iterdir():
-            os.replace(item, state_dir / item.name)
+# Every entry `certs` writes into the state directory. Preflight checks all of
+# them, and publishing touches nothing else. certs.json goes last so its
+# presence means the rest of the set is in place.
+CERT_OUTPUTS = (
+    "ca.key", "ca.crt", "ca.der", "rogue-ca.crt",
+    "good.key", "good.crt", "wrong-host.key", "wrong-host.crt", "untrusted.key", "untrusted.crt",
+    "certs.json",
+)  # fmt: skip
+CERT_KEYS = tuple(name for name in CERT_OUTPUTS if name.endswith(".key"))
+
+
+def _entry_kind(st: os.stat_result) -> str:
+    if stat.S_ISREG(st.st_mode):
+        return "file"
+    if stat.S_ISLNK(st.st_mode):
+        return "symlink"
+    if stat.S_ISDIR(st.st_mode):
+        return "directory"
+    return "special file"
+
+
+def _existing_outputs(state_dir: Path) -> dict[str, str]:
+    """Map each output name already present to its kind, without following symlinks."""
+    found = {}
+    for name in CERT_OUTPUTS:
+        try:
+            st = os.lstat(state_dir / name)
+        except FileNotFoundError:
+            continue
+        kind = _entry_kind(st)
+        if kind == "symlink" and not (state_dir / name).exists():
+            kind = "dangling symlink"
+        found[name] = kind
+    return found
+
+
+def preflight_cert_outputs(state_dir: Path, force: bool) -> dict[str, str]:
+    """Refuse before any change if an output entry is in the way.
+
+    Without `force`, any existing entry refuses, including a dangling symlink.
+    With `force`, regular files and symlinks (dangling or not) are replaced by
+    renaming over the name, so a symlink's target is never written. A
+    directory or special file refuses even with `force`.
+    """
+    if os.path.lexists(state_dir) and not state_dir.is_dir():
+        raise SystemExit(f"refusing state directory {state_dir}: it exists and is not a directory")
+    existing = _existing_outputs(state_dir) if state_dir.is_dir() else {}
+    blocking = {n: k for n, k in existing.items() if k in ("directory", "special file")}
+    if blocking:
+        listed = ", ".join(f"{n} ({k})" for n, k in blocking.items())
+        raise SystemExit(f"refusing to replace {listed} in {state_dir}; remove them by hand")
+    if existing and not force:
+        listed = ", ".join(f"{n} ({k})" for n, k in existing.items())
+        raise SystemExit(f"{state_dir} already holds certificate outputs: {listed}. Pass --force to replace them")
+    return existing
+
+
+def _stage_certs(work: Path, state_dir: Path, hostnames: list[str], ips: list[str], days: int) -> dict:
+    """Create every output in `work`. certs.json records the final paths."""
+    _new_ca("ca", "/CN=ZenibaOS paced fixture test CA", days, work)
+    _new_ca("rogue-ca", "/CN=ZenibaOS paced fixture untrusted CA", days, work)
+    _new_leaf("good", "ca", hostnames, ips, days, work)
+    _new_leaf("wrong-host", "ca", ["wrong-host.invalid"], [], days, work)
+    _new_leaf("untrusted", "rogue-ca", hostnames, ips, days, work)
+    _openssl("x509", "-in", "ca.crt", "-outform", "DER", "-out", "ca.der", cwd=work)
+    for leftover in work.glob("*.srl"):
+        leftover.unlink()
+    # The rogue CA key is not needed after signing.
+    (work / "rogue-ca.key").unlink()
     info = {
         "state_dir": str(state_dir),
         "hostnames": hostnames,
@@ -218,11 +268,60 @@ def generate_certs(state_dir: Path, hostnames: list[str], ips: list[str], days: 
         "days": days,
         "trust_anchor_pem": str(state_dir / "ca.crt"),
         "trust_anchor_der": str(state_dir / "ca.der"),
-        "ca_sha256": cert_fingerprint(state_dir / "ca.crt"),
-        "not_before": cert_field(state_dir / "good.crt", "-startdate"),
-        "not_after": cert_field(state_dir / "good.crt", "-enddate"),
+        "ca_sha256": cert_fingerprint(work / "ca.crt"),
+        "not_before": cert_field(work / "good.crt", "-startdate"),
+        "not_after": cert_field(work / "good.crt", "-enddate"),
     }
-    (state_dir / "certs.json").write_text(json.dumps(info, indent=2) + "\n")
+    fd = os.open(work / "certs.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(info, indent=2) + "\n")
+    staged = sorted(p.name for p in work.iterdir())
+    if staged != sorted(CERT_OUTPUTS):
+        raise SystemExit(f"internal error: staged {staged}, expected {sorted(CERT_OUTPUTS)}")
+    for name in CERT_KEYS:
+        os.chmod(work / name, 0o600)
+    return info
+
+
+def _publish_certs(work: Path, state_dir: Path, force: bool) -> None:
+    """Move staged outputs into the state directory by renaming over each name.
+
+    With `force`, os.replace swaps the directory entry, so an old symlink is
+    replaced and its target left alone. Without `force`, each output is
+    hard-linked to its final name, which fails if anything appeared there
+    since preflight. A failure removes the entries this call already created.
+    """
+    created: list[Path] = []
+    try:
+        for name in CERT_OUTPUTS:
+            src, dst = work / name, state_dir / name
+            if force:
+                os.replace(src, dst)
+            else:
+                os.link(src, dst, follow_symlinks=False)
+                created.append(dst)
+    except OSError as exc:
+        for dst in created:
+            src = work / dst.name
+            try:
+                if os.path.samestat(os.lstat(dst), os.lstat(src)):
+                    dst.unlink()
+            except OSError:
+                pass
+        raise SystemExit(f"could not publish certificates into {state_dir}: {exc}") from exc
+
+
+def generate_certs(state_dir: Path, hostnames: list[str], ips: list[str], days: int, force: bool) -> dict:
+    state_dir = check_state_dir(state_dir)
+    preflight_cert_outputs(state_dir, force)
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    with tempfile.TemporaryDirectory(dir=state_dir, prefix=".certs-") as tmp:
+        work = Path(tmp)
+        info = _stage_certs(work, state_dir, hostnames, ips, days)
+        # Check again in case something appeared while openssl ran.
+        preflight_cert_outputs(state_dir, force)
+        _publish_certs(work, state_dir, force)
     return info
 
 

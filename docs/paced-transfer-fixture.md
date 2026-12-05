@@ -83,6 +83,14 @@ Choose the variant with `serve --variant`. P07 uses `wrong-host` and `untrusted`
 
 The default state directory is `$XDG_STATE_HOME/zenibaos/paced-fixture`, or `~/.local/state/zenibaos/paced-fixture`. `certs` refuses any directory inside a Git checkout, creates it with mode 0700 and writes keys with mode 0600. The second CA's private key is deleted after signing. `certs.json` in the state directory records the names, validity and the CA's SHA-256 fingerprint.
 
+`certs` writes exactly these entries: `ca.key`, `ca.crt`, `ca.der`, `rogue-ca.crt`, `good.key`, `good.crt`, `wrong-host.key`, `wrong-host.crt`, `untrusted.key`, `untrusted.crt` and `certs.json`. Before it changes anything, it checks each name without following symlinks:
+
+- Without `--force`, any existing entry stops the run, including a dangling symlink, and the message lists what it found.
+- With `--force`, a regular file or a symlink (dangling or not) is replaced. A symlink's target is never opened or written.
+- A directory, FIFO, socket or device at one of the names stops the run even with `--force`. Remove it by hand.
+
+The tool creates the whole set, `certs.json` included, in a private staging directory inside the state directory, then repeats the check. With `--force` it renames each file over its name. Without it, each file is hard-linked into place, which fails if anything took the name in the meantime; the entries already linked are then removed again. An `openssl` failure leaves the previous set untouched. `certs.json` is published last, so its presence means the other files are in place. A failure during a `--force` publish can still leave old and new files mixed; run `certs --force` again.
+
 To give the badge the trust anchor, copy `ca.der` (DER) or `ca.crt` (PEM) from the state directory. Only these public files leave the host. P07 decides where the device reads its trust roots from and in which format. Check the copy against `ca_sha256` in `certs.json`:
 
 ```sh
