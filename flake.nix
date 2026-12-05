@@ -137,7 +137,9 @@
             '';
           };
           # The C header and the host build of the Rust supervisor, driven
-          # from C the way the runtime adapter drives it.
+          # from C the way the runtime adapter drives it, plus the adapter's
+          # MicroPython-independent parts: the core 0 relay with a simulated
+          # worker and clock, and the collector's safepoint decisions.
           runtime-host-abi = pkgs.stdenv.mkDerivation {
             name = "check-runtime-host-abi";
             src = ./firmware;
@@ -147,9 +149,15 @@
               runHook preBuild
               export CARGO_HOME="$TMPDIR/cargo-home"
               cargo build --offline --locked --release --features vm --target-dir "$TMPDIR/target"
-              $CC -std=c11 -Wall -Wextra -Werror -Iruntime runtime/tests/host_supervisor.c \
-                "$TMPDIR/target/release/libzenibaos.a" -Wl,--gc-sections -o host_supervisor
-              ./host_supervisor | tee test-log
+              lib="$TMPDIR/target/release/libzenibaos.a"
+              cflags="-std=c11 -Wall -Wextra -Werror -Iruntime"
+              $CC $cflags runtime/tests/host_supervisor.c "$lib" -Wl,--gc-sections -o host_supervisor
+              $CC $cflags runtime/tests/host_relay.c runtime/zeniba_relay.c "$lib" -Wl,--gc-sections -o host_relay
+              $CC $cflags runtime/tests/host_safepoint.c -o host_safepoint
+              for t in host_supervisor host_relay host_safepoint; do
+                ./$t | tee -a test-log
+              done
+              test "$(grep -c ': ok$' test-log)" -eq 3
               runHook postBuild
             '';
             installPhase = ''

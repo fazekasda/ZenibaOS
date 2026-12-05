@@ -18,6 +18,17 @@ Start with the Tufty 3.1.1 board integration, threaded RP2 MicroPython, and a Ru
 
 The runtime must never invoke guest code while holding a supervisor or service lock. Native completions include the destination slot, generation and operation ID. A late interrupt or socket callback from a stopped instance can then release native resources without delivering data to the replacement.
 
+### Decision: stop-the-world collection with deferred finalisers (P04)
+
+Upstream RP2 MicroPython collects while the other core keeps running and scans that core's stack but not its registers. With Python on both cores that can free a live object. P04 changes the collector at link time, without patching MicroPython source. [Threaded VM notes](threaded-vm.md#garbage-collection) has the protocol and its evidence.
+
+- **The world stops for the mark and the sweep.** The collector holds the GC mutex, parks the other core in a lowest-priority doorbell interrupt, and both cores mask interrupts until the sweep ends. No handler of any priority runs on either core in that window, so no Python hard IRQ or C handler can move a heap pointer under the mark. The cost is interrupt latency equal to the collection's stopped time, which the bench measures as `gc_stopped_max_us`.
+- **No finaliser runs inside a collection.** The collector queues unreachable objects that have a finaliser and keeps them alive. Core 0 runs their `__del__` later from system context, with no lock held and both cores running. A socket finaliser that needs the PendSV/lwIP mutex then waits for the other core like any other caller, and never for a parked core. Finalisers run later than upstream and may allocate. Inside a foreground callback they wait until it returns.
+- **Every core 1 thread is parkable from its first instruction.** The launch path enables the park interrupt before any `_thread` entry function runs, and core 1 leaves that state only after its thread has returned, under the GC mutex. If core 1 runs a thread that cannot be parked, the collector refuses to collect and never relies on a stack scan of a running core.
+- **A soft reset stops core 1 only at a safepoint.** Core 1's thread receives `SystemExit` and must return within 2 s. Then nothing on core 1 holds a mutex or is midway through a shared structure. A thread that does not return in time triggers a watchdog reboot rather than a reset of core 1 at an unknown point.
+
+These rules cost a second walk of the finaliser table per collection, about 1.5 KiB of SRAM and the interrupt latency above. They remove every lock that the collector and a parked core could both need, so guest code needs no locking discipline for collection to be safe. If bench measurements show the stopped time breaking a service deadline, revisit the decision before shell or storage integration starts. The fallback is to mask interrupts only during the mark. A pointer moved after the mark cannot reach anything the sweep frees, so the root graph stays stable where it matters.
+
 ## Loading a Python process
 
 The user volume holds folders under `apps/`. A lone `main.py` is a foreground package. Use an optional declarative `app.json` for foreground and worker entry paths, a worker service name, and required display capabilities. A worker-only package specifies just the worker entry. Read metadata without executing Python. Reject invalid paths, oversized metadata and unsupported requirements per package so other apps remain launchable.

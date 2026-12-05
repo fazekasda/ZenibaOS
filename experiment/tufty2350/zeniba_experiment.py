@@ -4,13 +4,15 @@
 #
 # Runs on core 0 as system code standing in for the shell. It starts the
 # persistent worker dispatcher on core 1, then drives the Rust supervisor
-# through `_zeniba` in six phases and prints one "P04 ..." line per event and
+# through `_zeniba` in ten phases and prints one "P04 ..." line per event and
 # check. docs/threaded-vm.md explains each check and the bench procedure.
 
 import gc
+import socket
 import time
 
 import _thread
+import machine
 import _zeniba as z
 
 FG = 0
@@ -24,6 +26,9 @@ RAISE_EVENT = 2
 RAISE_START = 3
 OWNER = 4
 INTERRUPTER = 5
+SOCKETS = 6
+SLEEPER = 7
+LONG_OWNER = 8
 
 # Error classes from firmware/runtime/zeniba_supervisor.h.
 EXC_KEYBOARD_INTERRUPT = 3
@@ -32,6 +37,7 @@ STARTED = 1
 STOPPED = 2
 REQUESTED = 1
 OWNER_STOPPED = 3
+EXITED = 5
 START_FAILED = 6
 RAISED = 7
 REASONS = {
@@ -44,17 +50,22 @@ REASONS = {
     7: "raised",
 }
 PHASE_FREE = 0
+PHASE_STOPPING = 4
+CORE1_OFF = 0
+CORE1_RUNNING = 2
 
 WORKER_STACK = 16 * 1024
 TICK_MS = 10
 # Raiser raises ValueError on this event, owners raise on event OWNER_FAILS.
 RAISE_AT = 20
 OWNER_FAILS = 10
+# A Sleeper's first event outlasts the 2 s Stop drain bound by 1 s.
+LONG_CALLBACK_MS = 3000
 
 # Per-slot counters written by the app running in that slot and read by the
 # system code. Each slot writes only its own list, by index, so the two cores
 # never resize a shared object.
-STATS = [[0] * 11, [0] * 11]
+STATS = [[0] * 12, [0] * 12]
 (
     EVENTS,
     IDENTITY,
@@ -67,9 +78,13 @@ STATS = [[0] * 11, [0] * 11]
     # Generation of the slot's latest callback and its events so far.
     GEN,
     GEN_EVENTS,
-    # Forced collections started while the other core was inside a callback.
-    GC_WITH_PEER_BUSY,
-) = range(11)
+    # Sockets created and dropped, and creations refused for lack of a PCB.
+    SOCKETS_MADE,
+    SOCKETS_REFUSED,
+) = range(12)
+# Hard timer interrupts, and those that ran while a collector had the world
+# stopped. Written only by the timer handler on core 0.
+IRQ = [0, 0]
 # 1 while a callback of that slot runs.
 BUSY = [0, 0]
 
@@ -155,8 +170,6 @@ class Allocator:
             ):
                 s[INTEGRITY] += 1
         if n % 8 == 7:
-            if BUSY[1 - slot]:
-                s[GC_WITH_PEER_BUSY] += 1
             began = time.ticks_us()
             gc.collect()
             took = time.ticks_diff(time.ticks_us(), began)
@@ -210,6 +223,91 @@ class Interrupter(Owner):
 
     spawned = 0
     fail = KeyboardInterrupt
+
+
+class SocketChurn(Allocator):
+    """Allocates like Allocator and creates and drops an lwIP socket every
+    other event, then collects. A socket's finaliser closes it under the
+    PendSV/lwIP mutex, which the other core takes for its own sockets."""
+
+    def on_event(self, ctx, kind, arg):
+        Allocator.on_event(self, ctx, kind, arg)
+        if self.n % 2 == 0:
+            s = STATS[ctx[0]]
+            try:
+                sock = socket.socket()
+            except OSError:
+                # Every PCB is in use; earlier sockets wait for their
+                # finaliser. Counted, not fatal.
+                s[SOCKETS_REFUSED] += 1
+                return
+            sock = None
+            s[SOCKETS_MADE] += 1
+            gc.collect()
+
+
+class Sleeper:
+    """A worker whose first event runs for LONG_CALLBACK_MS."""
+
+    def start(self, ctx):
+        identity(ctx)
+        self.n = 0
+
+    def on_event(self, ctx, kind, arg):
+        identity(ctx)
+        self.n += 1
+        count_event(ctx)
+        if self.n == 1:
+            time.sleep_ms(LONG_CALLBACK_MS)
+
+
+class LongOwner(Owner):
+    """Spawns a Sleeper, then raises KeyboardInterrupt while it sleeps."""
+
+    spawned = 0
+    fail = KeyboardInterrupt
+
+    def start(self, ctx):
+        Allocator.start(self, ctx)
+        type(self).spawned = z.spawn_worker(SLEEPER)
+
+
+def hard_tick(timer):
+    # Runs in an interrupt handler: no allocation.
+    IRQ[0] += 1
+    if z.world_stopped():
+        IRQ[1] += 1
+
+
+# Written by the thread started in phase 0.
+ALT = [0, 0, 0]
+(ALT_ROUNDS, ALT_FAILURES, ALT_DONE) = range(3)
+
+
+def alternative_thread(ms):
+    """A core 1 thread that is not the worker loop. Allocates, checks and
+    collects for `ms`, then returns."""
+    keep = []
+    end = time.ticks_add(time.ticks_ms(), ms)
+    n = 0
+    while time.ticks_diff(end, time.ticks_ms()) > 0:
+        keep.append([n] * 16)
+        if len(keep) > 32:
+            keep.pop(0)
+        for item in keep:
+            if len(item) != 16 or item[0] != item[15]:
+                ALT[ALT_FAILURES] += 1
+        if n % 16 == 15:
+            gc.collect()
+        n += 1
+    ALT[ALT_ROUNDS] = n
+    ALT[ALT_DONE] = 1
+
+
+def napping_thread():
+    """A core 1 thread that only sleeps, until a retirement ends it."""
+    while True:
+        time.sleep_ms(5)
 
 
 def reserve(name, slot, generation, starts=True):
@@ -316,12 +414,62 @@ def gc_counters():
     return {key: st[key] for key in st if key.startswith("gc_")}
 
 
+def phase_alternative_thread():
+    log("PHASE 0 a core 1 thread other than the worker loop starts, collects and returns")
+    before = gc_counters()
+    off_before = z.core1_state()
+    _thread.start_new_thread(alternative_thread, (1500,))
+    # The launch returns only once core 1 can be parked.
+    started = z.core1_state()
+    keep = []
+    forced = 0
+    end = time.ticks_add(time.ticks_ms(), 4000)
+    while not ALT[ALT_DONE] and time.ticks_diff(end, time.ticks_ms()) > 0:
+        keep.append(bytearray(64))
+        if len(keep) > 16:
+            keep.pop(0)
+        gc.collect()
+        forced += 1
+        time.sleep_ms(5)
+    end = time.ticks_add(time.ticks_ms(), 1000)
+    while z.core1_state() != CORE1_OFF and time.ticks_diff(end, time.ticks_ms()) > 0:
+        time.sleep_ms(1)
+    after = gc_counters()
+    delta = {key: [after[key][i] - before[key][i] for i in (0, 1)] for key in after if isinstance(after[key], tuple)}
+    check(
+        "alternative-thread-parkable-from-start",
+        off_before == CORE1_OFF and started == CORE1_RUNNING and z.core1_state() == CORE1_OFF,
+        "states %d -> %d -> %d" % (off_before, started, z.core1_state()),
+    )
+    check(
+        "alternative-thread-runs-and-returns",
+        ALT[ALT_DONE] == 1 and ALT[ALT_ROUNDS] > 100 and ALT[ALT_FAILURES] == 0,
+        "rounds=%d failures=%d" % (ALT[ALT_ROUNDS], ALT[ALT_FAILURES]),
+    )
+    # Every collection either parked the other core or ran with core 1 off.
+    # None fell back to scanning a running core's stack.
+    check(
+        "alternative-thread-collections-park",
+        delta["gc_parked"][0] + delta["gc_alone"][0] >= forced
+        and delta["gc_parked"][0] >= forced - 1
+        and delta["gc_parked"][1] > 0
+        and delta["gc_refused"] == [0, 0]
+        and delta["gc_timed_out"] == [0, 0],
+        "forced=%d parked=%r alone=%r refused=%r timed_out=%r"
+        % (forced, delta["gc_parked"], delta["gc_alone"], delta["gc_refused"], delta["gc_timed_out"]),
+    )
+
+
 def phase_alloc():
     log("PHASE 1 allocating callbacks on both cores with forced collections")
     before = gc_counters()
     w = reserve("phase1-worker", WORKER, z.spawn_worker(ALLOC))
     f = reserve("phase1-foreground", FG, z.launch_foreground(ALLOC))
+    # A hard interrupt every millisecond on core 0 checks that none runs
+    # while a collector has the world stopped.
+    timer = machine.Timer(mode=machine.Timer.PERIODIC, period=1, callback=hard_tick, hard=True)
     pump(8000)
+    timer.deinit()
     after = gc_counters()
     for slot in (FG, WORKER):
         s = STATS[slot]
@@ -349,21 +497,30 @@ def phase_alloc():
         # other core, which was running its dispatcher throughout.
         parked = after["gc_parked"][slot] - before["gc_parked"][slot]
         alone = after["gc_alone"][slot] - before["gc_alone"][slot]
+        refused = after["gc_refused"][slot] - before["gc_refused"][slot]
         check(
             "%s-collections-park-peer" % name,
-            parked >= s[COLLECTIONS] and alone == 0,
-            "parked=%d alone=%d forced=%d park_max_us=%d"
-            % (parked, alone, s[COLLECTIONS], after["gc_park_max_us"][slot]),
+            parked >= s[COLLECTIONS] and alone == 0 and refused == 0,
+            "parked=%d alone=%d refused=%d forced=%d park_max_us=%d stopped_max_us=%d"
+            % (parked, alone, refused, s[COLLECTIONS], after["gc_park_max_us"][slot], after["gc_stopped_max_us"][slot]),
         )
     check(
         "parallel-callbacks",
         STATS[FG][OVERLAPS] + STATS[WORKER][OVERLAPS] > 0,
         "overlaps fg=%d worker=%d" % (STATS[FG][OVERLAPS], STATS[WORKER][OVERLAPS]),
     )
+    # Counted by the parked core when it acknowledged the park: it was inside
+    # a callback at that moment.
+    busy = [after["gc_parked_busy"][i] - before["gc_parked_busy"][i] for i in (FG, WORKER)]
     check(
-        "collections-during-peer-callbacks",
-        STATS[FG][GC_WITH_PEER_BUSY] + STATS[WORKER][GC_WITH_PEER_BUSY] > 0,
-        "fg=%d worker=%d" % (STATS[FG][GC_WITH_PEER_BUSY], STATS[WORKER][GC_WITH_PEER_BUSY]),
+        "collections-park-peer-inside-callbacks",
+        busy[FG] > 0 and busy[WORKER] > 0,
+        "by core 0=%d by core 1=%d" % (busy[FG], busy[WORKER]),
+    )
+    check(
+        "hard-irqs-never-run-in-stopped-world",
+        IRQ[0] > 4000 and IRQ[1] == 0,
+        "irqs=%d during_stop=%d" % (IRQ[0], IRQ[1]),
     )
     check("system-has-no-instance", z.current() is None)
 
@@ -487,6 +644,154 @@ def phase_interrupt():
     stop(FG)
 
 
+def phase_finalisers():
+    log("PHASE 7 socket finalisers run outside collections while both cores use lwIP")
+    stop(WORKER)
+    stop(FG)
+    before = z.stats()
+    made = [STATS[i][SOCKETS_MADE] for i in (FG, WORKER)]
+    w = reserve("phase7-worker", WORKER, z.spawn_worker(SOCKETS))
+    f = reserve("phase7-foreground", FG, z.launch_foreground(SOCKETS))
+    pump(4000)
+    check(
+        "socket-churn-keeps-both-slots",
+        z.occupant(FG) == f and z.occupant(WORKER) == w,
+        "fg=%d worker=%d" % (z.occupant(FG), z.occupant(WORKER)),
+    )
+    stop(WORKER)
+    stop(FG)
+    # Collect the last sockets and let run() drain their finalisers.
+    for _ in range(3):
+        gc.collect()
+        pump(50)
+    after = z.stats()
+    made = [STATS[i][SOCKETS_MADE] - made[i] for i in (FG, WORKER)]
+    fin_before, fin = before["finalisers"], after["finalisers"]
+    ran = fin[1] - fin_before[1]
+    check(
+        "sockets-made-on-both-cores",
+        made[FG] >= 20 and made[WORKER] >= 20,
+        "made=%r refused=%r" % (made, [STATS[i][SOCKETS_REFUSED] for i in (FG, WORKER)]),
+    )
+    check(
+        "socket-finalisers-ran-outside-collections",
+        ran >= made[FG] + made[WORKER] and fin[2] == 0 and fin[5] == fin_before[5],
+        "made=%d ran=%d finalisers=%r" % (made[FG] + made[WORKER], ran, fin),
+    )
+    socks = []
+    try:
+        for _ in range(4):
+            socks.append(socket.socket())
+        released = True
+    except OSError:
+        released = False
+    for sock in socks:
+        sock.close()
+    check("socket-pcbs-released", released, "opened=%d" % len(socks))
+    check(
+        "no-collection-timed-out-under-lwip",
+        after["gc_timed_out"] == before["gc_timed_out"],
+        "%r" % (after["gc_timed_out"],),
+    )
+
+
+def interrupt_run(ms):
+    """Ticks and runs until run() raises KeyboardInterrupt or `ms` passes."""
+    end = time.ticks_add(time.ticks_ms(), ms)
+    n = 0
+    while time.ticks_diff(end, time.ticks_ms()) > 0:
+        n += 1
+        tick(n)
+        try:
+            z.run(TICK_MS)
+        except KeyboardInterrupt:
+            return True
+    return False
+
+
+def phase_long_return():
+    log("PHASE 8 a worker callback outlasts the Stop drain; its Stop completes without run()")
+    stop(WORKER)
+    stop(FG)
+    before = z.stats()["drains"]
+    f, child = owned_pair("phase8", LONG_OWNER, LongOwner)
+    interrupted = interrupt_run(5000)
+    raised_at = time.ticks_ms()
+    drains = z.stats()["drains"]
+    phases = (z.phase(FG), z.phase(WORKER))
+    check(
+        "long-worker-drain-is-bounded",
+        interrupted and drains[1] - before[1] == 1 and phases == (PHASE_FREE, PHASE_STOPPING),
+        "interrupted=%s drains=%r phases=%r" % (interrupted, drains, phases),
+    )
+    # From here on nothing calls run(). The core 0 scheduler finishes the
+    # handshake while this code sleeps.
+    end = time.ticks_add(raised_at, LONG_CALLBACK_MS + 1000)
+    while z.phase(WORKER) != PHASE_FREE and time.ticks_diff(end, time.ticks_ms()) > 0:
+        time.sleep_ms(10)
+    took = time.ticks_diff(time.ticks_ms(), raised_at)
+    drains = z.stats()["drains"]
+    roots = z.roots()
+    collect_notices()
+    owner = find_stop(FG, f)
+    worker = find_stop(WORKER, child)
+    expected_stopped.append((FG, f, RAISED))
+    expected_stopped.append((WORKER, child, OWNER_STOPPED))
+    check(
+        "long-worker-stop-completes-without-run",
+        z.phase(WORKER) == PHASE_FREE
+        and z.occupant(WORKER) == 0
+        and roots == (False, False)
+        and drains[2] - before[2] == 1
+        and owner is not None
+        and owner[3] == RAISED
+        and owner[4] >> 24 == EXC_KEYBOARD_INTERRUPT
+        and worker is not None
+        and worker[3] == OWNER_STOPPED,
+        "took=%d ms drains=%r roots=%r owner=%r worker=%r" % (took, drains, roots, owner, worker),
+    )
+
+
+def start_worker_loop():
+    _thread.start_new_thread(z.worker_loop, ())
+    end = time.ticks_add(time.ticks_ms(), 1000)
+    while not z.worker_ready() and time.ticks_diff(end, time.ticks_ms()) > 0:
+        time.sleep_ms(1)
+    return z.worker_ready()
+
+
+def phase_retire():
+    log("PHASE 9 a soft reset's retirement of core 1, from a callback and from another thread")
+    stop(WORKER)
+    stop(FG)
+    w = reserve("phase9-sleeper", WORKER, z.spawn_worker(SLEEPER))
+    pump(100)
+    # The Sleeper is inside its long first event now.
+    ms = z.retire_core1()
+    check(
+        "retire-ends-worker-callback",
+        0 <= ms < 500 and z.core1_state() == CORE1_OFF and not z.worker_ready(),
+        "ms=%d state=%d" % (ms, z.core1_state()),
+    )
+    _thread.start_new_thread(napping_thread, ())
+    time.sleep_ms(20)
+    napping = z.core1_state()
+    ms = z.retire_core1()
+    check(
+        "retire-ends-other-thread",
+        napping == CORE1_RUNNING and 0 <= ms < 500 and z.core1_state() == CORE1_OFF,
+        "ms=%d states %d -> %d" % (ms, napping, z.core1_state()),
+    )
+    # A new worker loop picks up where the retired one left off: the
+    # Sleeper's callback ended in SystemExit, so it exits and is stopped.
+    check("worker-loop-restarts", start_worker_loop())
+    n = wait_stopped(WORKER, w)
+    expected_stopped.append((WORKER, w, EXITED))
+    check("retired-callback-exits", n is not None and n[3] == EXITED, "notice=%r" % (n,))
+    st = z.stats()
+    check("core1-relaunched", st["core1"][0] >= 4 and st["core1"][1] >= 2, "core1=%r" % (st["core1"],))
+
+
 def notices_match():
     started = sorted((n[1], n[2]) for n in notices if n[0] == STARTED)
     stopped = sorted((n[1], n[2], n[3]) for n in notices if n[0] == STOPPED)
@@ -516,10 +821,19 @@ def report():
     check("no-dropped-notices", st["notices_dropped"] == (0, 0))
     check(
         "every-collection-safe",
-        st["gc_unparked"] == (0, 0) and st["gc_timed_out"] == (0, 0) and st["gc_nested"] == (0, 0),
-        "unparked=%r timed_out=%r nested=%r" % (st["gc_unparked"], st["gc_timed_out"], st["gc_nested"]),
+        st["gc_refused"] == (0, 0)
+        and st["gc_timed_out"] == (0, 0)
+        and st["gc_nested"] == (0, 0)
+        and st["gc_irq_refused"] == (0, 0),
+        "refused=%r timed_out=%r nested=%r irq_refused=%r"
+        % (st["gc_refused"], st["gc_timed_out"], st["gc_nested"], st["gc_irq_refused"]),
     )
-    check("stop-drains-completed", st["drains"][1] == 0, "%r" % (st["drains"],))
+    check("late-drains-all-completed", st["drains"][1] == 1 and st["drains"][2] == 1, "%r" % (st["drains"],))
+    check(
+        "finalisers-settled",
+        st["finalisers"][2] == 0 and st["finalisers"][5] == 0,
+        "finalisers=%r" % (st["finalisers"],),
+    )
     stack_ok = all(0 < st["stack_peak"][i] < st["stack_size"][i] for i in (FG, WORKER))
     check("stack-headroom", stack_ok, "peak=%r size=%r" % (st["stack_peak"], st["stack_size"]))
     check(
@@ -541,23 +855,29 @@ def main():
 
     log("ZenibaOS P04 threaded VM experiment, %s" % sys.implementation._machine)
     z.init()
+    # Since boot: a soft reset retires core 1, so after Ctrl-D the retired
+    # count has grown.
+    log("BOOT core1 launches=%d retired=%d start_timeouts=%d" % z.stats()["core1"])
     z.register(ALLOC, Allocator)
     z.register(RAISE_EVENT, lambda: Raiser(RAISE_AT))
     z.register(RAISE_START, lambda: Raiser(0))
     z.register(OWNER, Owner)
     z.register(INTERRUPTER, Interrupter)
+    z.register(SOCKETS, SocketChurn)
+    z.register(SLEEPER, Sleeper)
+    z.register(LONG_OWNER, LongOwner)
     _thread.stack_size(WORKER_STACK)
-    _thread.start_new_thread(z.worker_loop, ())
-    end = time.ticks_add(time.ticks_ms(), 1000)
-    while not z.worker_ready() and time.ticks_diff(end, time.ticks_ms()) > 0:
-        time.sleep_ms(1)
-    check("worker-loop-started", z.worker_ready())
+    phase_alternative_thread()
+    check("worker-loop-started", start_worker_loop())
     phase_alloc()
     phase_foreground_raises()
     phase_worker_raises()
     phase_worker_start_fails()
     phase_owner()
     phase_interrupt()
+    phase_finalisers()
+    phase_long_return()
+    phase_retire()
     collect_notices()
     notices_match()
     report()

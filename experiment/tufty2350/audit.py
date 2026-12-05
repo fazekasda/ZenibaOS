@@ -203,44 +203,90 @@ def main():
         "memcpy comes from the C library (%s)" % os.path.basename(provider),
     )
 
-    # Stop-the-world collection. Every object that calls gc_collect() must
-    # reach the adapter's __wrap_gc_collect, and only the adapter may call the
-    # port's collector (as __real_gc_collect). The link map's cross-reference
-    # table lists the defining object first, then each referencing object.
+    # Stop-the-world collection and the core 1 life cycle. The link map's
+    # cross-reference table lists the defining object first, then each
+    # referencing object. Every caller of a wrapped function must reach the
+    # adapter's __wrap_ version, and only the adapter may call the original.
     def xref(name):
         m = re.search(r"^%s\s+(\S+)\n((?:\s{20,}\S+\n)*)" % re.escape(name), linkmap, re.M)
         if not m:
             return None, []
-        return m.group(1), [os.path.basename(line.strip()) for line in m.group(2).splitlines()]
+        return os.path.basename(m.group(1)), [os.path.basename(line.strip()) for line in m.group(2).splitlines()]
 
-    real_def, real_refs = xref("gc_collect")
-    wrap_def, wrap_refs = xref("__wrap_gc_collect")
-    sym.append("gc_collect defined in %s, referenced by %s" % (real_def, real_refs))
-    sym.append("__wrap_gc_collect defined in %s, referenced by %s" % (wrap_def, wrap_refs))
-    expect(
-        real_def is not None and real_def.endswith("main.c.o") and real_refs == ["zeniba_runtime.c.o"],
-        "only the adapter calls the port's gc_collect (%s)" % real_refs,
+    wraps = (
+        # name, object defining the original, objects that must reach the wrapper
+        ("gc_collect", "main.c.o", {"gc.c.o", "modgc.c.o"}),
+        ("gc_free", "gc.c.o", {"malloc.c.o"}),
+        ("gc_realloc", "gc.c.o", {"malloc.c.o"}),
+        ("multicore_launch_core1_with_stack", "multicore.c.o", {"mpthreadport.c.o"}),
+        ("mp_thread_deinit", "mpthreadport.c.o", {"main.c.o"}),
     )
-    expect(
-        wrap_def is not None
-        and wrap_def.endswith("zeniba_runtime.c.o")
-        and {"gc.c.o", "modgc.c.o"} <= set(wrap_refs),
-        "gc_alloc and gc.collect() reach __wrap_gc_collect (%s)" % wrap_refs,
-    )
+    for name, home, callers in wraps:
+        real_def, real_refs = xref(name)
+        wrap_def, wrap_refs = xref("__wrap_" + name)
+        sym.append("%s defined in %s, referenced by %s" % (name, real_def, real_refs))
+        sym.append("__wrap_%s defined in %s, referenced by %s" % (name, wrap_def, wrap_refs))
+        # The adapter reimplements the port's gc_collect, so nothing calls it.
+        allowed = [] if name == "gc_collect" else ["zeniba_runtime.c.o"]
+        expect(
+            real_def == home and real_refs == allowed,
+            "only the adapter calls the original %s (%s)" % (name, real_refs),
+        )
+        expect(
+            wrap_def == "zeniba_runtime.c.o" and callers <= set(wrap_refs),
+            "%s reach __wrap_%s (%s)" % (" and ".join(sorted(callers)), name, wrap_refs),
+        )
+    # No other code starts core 1, so every core 1 thread begins parkable.
+    for name in ("multicore_launch_core1", "multicore_launch_core1_raw"):
+        d, refs = xref(name)
+        sym.append("%s defined in %s, referenced by %s" % (name, d, refs))
+        expect(refs == [], "nothing calls %s (%s)" % (name, refs))
+    d, refs = xref("multicore_doorbell_claim_unused")
+    expect(refs == ["zeniba_runtime.c.o"], "only the adapter claims an SIO doorbell (%s)" % refs)
+    d, refs = xref("zeniba_soft_reset_begin")
+    expect(refs == ["main.c.o"], "the soft reset calls zeniba_soft_reset_begin (%s)" % refs)
+
     with open(os.path.join(a.experiment, "zenibaos-p04-experiment.dis")) as f:
         dis = f.read()
-    callers = []
+    bodies = {}
     function = None
+    branches = []
     for line in dis.splitlines():
         head = re.match(r"^[0-9a-f]+ <([^>]+)>:$", line)
         if head:
             function = head.group(1)
-        elif re.search(r"\s(bl|blx|b\.w|b)\s+[0-9a-f]+ <gc_collect>$", line):
-            callers.append(function)
-    sym.append("direct branches to gc_collect from %s" % callers)
-    expect(callers == ["__wrap_gc_collect"], "the disassembly branches to gc_collect only from __wrap_gc_collect")
-    for name in ("park_isr", "park_here", "multicore_doorbell_claim_unused", "gc_helper_get_regs_and_sp"):
+            bodies.setdefault(function, [])
+            continue
+        if function is not None:
+            bodies[function].append(line)
+        b = re.search(r"\s(bl|blx|b\.w|b)\s+[0-9a-f]+ <([^>]+)>$", line)
+        if b:
+            branches.append((function, b.group(2)))
+
+    def callers_of(target):
+        return sorted({f for f, t in branches if t == target or t == "__%s_veneer" % target})
+
+    for name, expected in (
+        ("gc_collect", []),
+        ("gc_free", ["__wrap_gc_free", "gc_realloc"]),
+        ("gc_realloc", ["__wrap_gc_realloc"]),
+        ("mp_thread_deinit", ["__wrap_mp_thread_deinit"]),
+        ("multicore_launch_core1_with_stack", ["__wrap_multicore_launch_core1_with_stack"]),
+    ):
+        found = callers_of(name)
+        sym.append("direct branches to %s from %s" % (name, found))
+        expect(found == expected, "the disassembly branches to %s only from %s (%s)" % (name, expected, found))
+    for name in ("park_isr", "zeniba_park_isr_c", "zeniba_core1_entry", "gc_helper_get_regs_and_sp"):
         expect(name in exp, "%s is linked" % name)
+    # The park handler masks interrupts before it acknowledges, and the
+    # collector masks its own around the mark and sweep.
+    isr = "\n".join(bodies.get("zeniba_park_isr_c", []))
+    expect(
+        "cpsid\ti" in isr and isr.index("cpsid\ti") < isr.index("sev"),
+        "the park handler masks interrupts before it acknowledges",
+    )
+    wrap = "\n".join(bodies.get("__wrap_gc_collect", []))
+    expect("cpsid\ti" in wrap, "the collector masks its own interrupts")
     report["symbols.txt"] = "\n".join(sym)
 
     # SRAM layout compared with the reference.
@@ -270,33 +316,22 @@ def main():
     )
     mem.append("experiment SRAM objects of 4 KiB or more:")
     mem.extend("  %7d %s" % item for item in big)
-    ours = sorted(
-        (addr, size, name)
-        for name, (addr, size, kind) in exp.items()
-        if SRAM_START <= addr < SRAM_END
-        # The partially linked Rust object marks its SRAM static "t".
-        and kind in "bBdDt"
-        and (
-            name
-            in (
-                "slots",
-                "cores",
-                "worker_box",
-                "notices",
-                "box_lock",
-                "gc_stats",
-                "park_request",
-                "park_ack",
-                "park_capable",
-                "park_bell",
-                "park_epoch",
-                "collector",
-            )
-            or "SUPERVISOR" in name
-            or "zenibaos" in name
-        )
-    )
-    mem.append("adapter and supervisor statics:")
+    # The adapter's SRAM, from the link map's input sections: statics of the
+    # two adapter objects and the Rust object, and adapter code placed in
+    # SRAM (the park handler). Root pointers live in mp_state_ctx.
+    ours = []
+    for m in re.finditer(
+        r"^ (\.(?:bss|data|time_critical)\.?\S*)\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+) (\S+)",
+        linkmap.replace("\n                ", " "),
+        re.M,
+    ):
+        section, addr, size, obj = m.group(1), int(m.group(2), 16), int(m.group(3), 16), m.group(4)
+        base = os.path.basename(obj)
+        mine = base in ("zeniba_runtime.c.o", "zeniba_relay.c.o") or "libzenibaos" in obj
+        if mine and size and SRAM_START <= addr < SRAM_END:
+            ours.append((addr, size, section))
+    ours.sort()
+    mem.append("adapter and supervisor SRAM (statics and SRAM code):")
     mem.extend("  0x%08x %5d %s" % item for item in ours)
     mem.append("  total %d bytes" % sum(size for _, size, _ in ours))
     report["memory.txt"] = "\n".join(mem)

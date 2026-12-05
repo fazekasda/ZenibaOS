@@ -69,7 +69,10 @@ let
     root = ../../firmware/runtime;
     fileset = fs.unions [
       ../../firmware/runtime/micropython.cmake
+      ../../firmware/runtime/zeniba_relay.c
+      ../../firmware/runtime/zeniba_relay.h
       ../../firmware/runtime/zeniba_runtime.c
+      ../../firmware/runtime/zeniba_safepoint.h
       ../../firmware/runtime/zeniba_supervisor.h
     ];
   };
@@ -99,6 +102,50 @@ reference.overrideAttrs (old: {
       $h
     ! grep -q '^#define MICROPY_PY_THREAD\b' $h
     grep -q 'ZenibaOS P04 experiment' $h
+    # Retire core 1 at a safepoint before main.c tears down the services it
+    # may be using. zeniba_runtime.c defines the hook.
+    cat >> $h <<'EOF'
+
+    // ZenibaOS P04: stop the core 1 thread at a safepoint before a soft reset.
+    extern void zeniba_soft_reset_begin(void);
+    #define MICROPY_BOARD_START_SOFT_RESET() zeniba_soft_reset_begin()
+    EOF
+
+    # The collector in zeniba_runtime.c replaces the port's gc_collect()
+    # body and reads the allocation and finaliser tables directly
+    # (zeniba_safepoint.h). Fail the build if the pinned sources it relies on
+    # change. Each line must appear exactly as written.
+    need() {
+      grep -qxF -- "$2" "$1" || { echo "pinned source changed: $1 lacks: $2" >&2; exit 1; }
+    }
+    mp=micropython
+    need $mp/ports/rp2/main.c 'void gc_collect(void) {'
+    need $mp/ports/rp2/main.c '    gc_collect_start();'
+    need $mp/ports/rp2/main.c '    gc_helper_collect_regs_and_stack();'
+    need $mp/ports/rp2/main.c '    mp_thread_gc_others();'
+    need $mp/ports/rp2/main.c '    gc_collect_end();'
+    test "$(sed -n '/^void gc_collect(void) {$/,/^}$/p' $mp/ports/rp2/main.c | wc -l)" -eq 8
+    need $mp/ports/rp2/main.c '        MICROPY_BOARD_START_SOFT_RESET();'
+    need $mp/ports/rp2/main.c '        mp_thread_deinit();'
+    need $mp/py/gc.c '#define AT_HEAD (1)'
+    need $mp/py/gc.c '#define BLOCKS_PER_ATB (4)'
+    need $mp/py/gc.c '#define BLOCK_SHIFT(block) (2 * ((block) & (BLOCKS_PER_ATB - 1)))'
+    need $mp/py/gc.c '#define ATB_GET_KIND(area, block) (((area)->gc_alloc_table_start[(block) / BLOCKS_PER_ATB] >> BLOCK_SHIFT(block)) & 3)'
+    need $mp/py/gc.c '#define PTR_FROM_BLOCK(area, block) (((block) * BYTES_PER_BLOCK + (uintptr_t)area->gc_pool_start))'
+    need $mp/py/gc.c '#define BLOCKS_PER_FTB (8)'
+    need $mp/py/gc.c '#define FTB_GET(area, block) ((area->gc_finaliser_table_start[(block) / BLOCKS_PER_FTB] >> ((block) & 7)) & 1)'
+    need $mp/py/gc.c '#define FTB_CLEAR(area, block) do { area->gc_finaliser_table_start[(block) / BLOCKS_PER_FTB] &= (~(1 << ((block) & 7))); } while (0)'
+    # The finaliser pass runs __del__ only for unmarked heads, before the
+    # sweep frees them. gc_realloc() is the only caller of gc_free() inside
+    # gc.c, so wrapping both from outside covers every explicit free.
+    need $mp/py/gc.c '    gc_sweep_run_finalisers();'
+    need $mp/py/gc.c '                    if (ATB_GET_KIND(area, block) == AT_HEAD) {'
+    test "$(grep -cE '^ +gc_free\(' $mp/py/gc.c)" -eq 2
+    test "$(grep -cE '^ +gc_free\(ptr_in\);$' $mp/py/gc.c)" -eq 2
+    # The thread state of a core 1 thread lives in modthread's thread_entry
+    # frame, which retire_inject_here() relies on.
+    need $mp/py/modthread.c '    mp_state_thread_t ts;'
+    need $mp/py/modthread.c '    mp_thread_init_state(&ts, args->stack_size, args->dict_locals, args->dict_globals);'
 
     # Core 1 belongs to the worker dispatcher, so PicoVector renders on core 0.
     substituteInPlace $board/usermodules.cmake \
