@@ -17,3 +17,8 @@ target_sources(usermod_zeniba INTERFACE ${CMAKE_CURRENT_LIST_DIR}/zeniba_runtime
 target_include_directories(usermod_zeniba INTERFACE ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(usermod_zeniba INTERFACE "${ZENIBA_RUST_LIB}")
 target_link_libraries(usermod INTERFACE usermod_zeniba)
+
+# Stop-the-world collection: every call to the port's gc_collect() from another
+# object file goes to __wrap_gc_collect in zeniba_runtime.c, which parks the
+# other core and then calls the port's collector as __real_gc_collect.
+target_link_options(usermod_zeniba INTERFACE "LINKER:--wrap=gc_collect")

@@ -82,10 +82,16 @@ int main(void) {
     CHECK(ZENIBA_ERROR_LINE(ZENIBA_ERROR(1, 0x7fffffff)) == 0xffffff);
     CHECK(ack(&fe, ZENIBA_STATUS_RAISED, detail) == ZENIBA_OK);
     CHECK(ack(&we, ZENIBA_STATUS_CONTINUE, 0) == ZENIBA_OK);
+    // The raise leaves the foreground stopping until its Stop is answered.
+    CHECK(zeniba_sv_phase(ZENIBA_SLOT_FOREGROUND) == ZENIBA_PHASE_STOPPING);
+    CHECK(zeniba_sv_phase(ZENIBA_SLOT_WORKER) == ZENIBA_PHASE_RUNNING);
     zeniba_command_t fs = next(ZENIBA_SLOT_FOREGROUND);
     CHECK(fs.kind == ZENIBA_COMMAND_STOP && fs.generation == fg && fs.arg == 0);
+    CHECK(zeniba_sv_phase(ZENIBA_SLOT_FOREGROUND) == ZENIBA_PHASE_STOPPING);
     CHECK(ack(&fs, ZENIBA_STATUS_CONTINUE, 0) == ZENIBA_OK);
     CHECK(zeniba_sv_occupant(ZENIBA_SLOT_FOREGROUND) == 0);
+    CHECK(zeniba_sv_phase(ZENIBA_SLOT_FOREGROUND) == ZENIBA_PHASE_FREE);
+    CHECK(zeniba_sv_phase(7) == ZENIBA_ERR_ARGUMENT);
     CHECK(zeniba_sv_occupant(ZENIBA_SLOT_WORKER) == worker);
 
     zeniba_notice_t n;

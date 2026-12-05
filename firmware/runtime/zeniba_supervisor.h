@@ -45,6 +45,12 @@
 #define ZENIBA_REASON_START_FAILED 6
 #define ZENIBA_REASON_RAISED 7
 
+#define ZENIBA_PHASE_FREE 0
+#define ZENIBA_PHASE_STARTING 1
+#define ZENIBA_PHASE_RUNNING 2
+#define ZENIBA_PHASE_HELD 3
+#define ZENIBA_PHASE_STOPPING 4
+
 // Rust to C. `seq` identifies the command and the acknowledgement repeats it.
 typedef struct zeniba_command {
     uint8_t kind;
@@ -128,3 +134,5 @@ int32_t zeniba_sv_take_notice(zeniba_notice_t *notice);
 uint32_t zeniba_sv_notices_dropped(void);
 // Generation of the slot's occupant, or 0 when free.
 uint32_t zeniba_sv_occupant(uint8_t slot);
+// ZENIBA_PHASE_* of the slot's occupant, or ZENIBA_ERR_ARGUMENT.
+int32_t zeniba_sv_phase(uint8_t slot);

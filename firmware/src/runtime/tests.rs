@@ -267,3 +267,71 @@ fn full_queue_and_stopping_target_are_reported() {
     assert_eq!(ops::post_event(&mut sup, FG, fg, TICK, 99), ERR_STOPPING);
     assert_eq!(ops::launch_foreground(&mut sup, 1), (QUEUED, 0));
 }
+
+/// The adapter drains Stop handshakes before a KeyboardInterrupt leaves
+/// `run()`. It finds them through `phase`: an interrupted owner and the
+/// worker it owns both report `PHASE_STOPPING` until their dispatchers
+/// answer the Stop, including while the worker's callback is still running.
+#[test]
+fn phase_tracks_stop_handshakes_of_an_owner_and_its_worker() {
+    let mut sup = Supervisor::new();
+    assert_eq!(ops::phase(&sup, FG), PHASE_FREE);
+    assert_eq!(ops::phase(&sup, 2), ERR_ARGUMENT);
+    ops::launch_foreground(&mut sup, 1);
+    assert_eq!(ops::phase(&sup, FG), PHASE_STARTING);
+    let fg = start(&mut sup, FG);
+    assert_eq!(ops::phase(&sup, FG), PHASE_RUNNING);
+    let (code, worker) = ops::spawn_worker(&mut sup, FG, fg, 2);
+    assert_eq!(code, OK);
+    assert_eq!(start(&mut sup, WORKER), worker);
+
+    ops::post_event(&mut sup, FG, fg, TICK, 1);
+    ops::post_event(&mut sup, WORKER, worker, TICK, 1);
+    let fg_event = next(&mut sup, FG);
+    let worker_event = next(&mut sup, WORKER);
+    // Ctrl-C lands in the foreground callback while the worker is busy.
+    let interrupted = (3 << 24) | 40;
+    assert_eq!(
+        ops::acknowledge(&mut sup, echo(fg_event, STATUS_RAISED, interrupted)),
+        OK
+    );
+    assert_eq!(ops::phase(&sup, FG), PHASE_STOPPING);
+    assert_eq!(ops::phase(&sup, WORKER), PHASE_STOPPING);
+    // The worker's Stop waits for its running callback.
+    assert_eq!(ops::next_command(&mut sup, WORKER), Ok(None));
+    let fg_stop = next(&mut sup, FG);
+    assert_eq!(fg_stop.kind, COMMAND_STOP);
+    assert_eq!(
+        ops::acknowledge(&mut sup, echo(fg_stop, STATUS_CONTINUE, 0)),
+        OK
+    );
+    assert_eq!(ops::phase(&sup, FG), PHASE_FREE);
+    assert_eq!(ops::phase(&sup, WORKER), PHASE_STOPPING);
+    assert_eq!(
+        ops::acknowledge(&mut sup, echo(worker_event, STATUS_CONTINUE, 0)),
+        OK
+    );
+    let worker_stop = next(&mut sup, WORKER);
+    assert_eq!(
+        (worker_stop.kind, worker_stop.generation),
+        (COMMAND_STOP, worker)
+    );
+    assert_eq!(ops::phase(&sup, WORKER), PHASE_STOPPING);
+    assert_eq!(
+        ops::acknowledge(&mut sup, echo(worker_stop, STATUS_CONTINUE, 0)),
+        OK
+    );
+    assert_eq!(ops::phase(&sup, WORKER), PHASE_FREE);
+    let stopped: Vec<_> = notices(&mut sup)
+        .into_iter()
+        .filter(|n| n.kind == NOTICE_STOPPED)
+        .map(|n| (n.slot, n.generation, n.reason, n.detail))
+        .collect();
+    assert_eq!(
+        stopped,
+        [
+            (FG, fg, REASON_RAISED, interrupted),
+            (WORKER, worker, REASON_OWNER_STOPPED, 0)
+        ]
+    );
+}

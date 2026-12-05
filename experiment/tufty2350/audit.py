@@ -202,6 +202,45 @@ def main():
         m is not None and "libzenibaos" not in provider,
         "memcpy comes from the C library (%s)" % os.path.basename(provider),
     )
+
+    # Stop-the-world collection. Every object that calls gc_collect() must
+    # reach the adapter's __wrap_gc_collect, and only the adapter may call the
+    # port's collector (as __real_gc_collect). The link map's cross-reference
+    # table lists the defining object first, then each referencing object.
+    def xref(name):
+        m = re.search(r"^%s\s+(\S+)\n((?:\s{20,}\S+\n)*)" % re.escape(name), linkmap, re.M)
+        if not m:
+            return None, []
+        return m.group(1), [os.path.basename(line.strip()) for line in m.group(2).splitlines()]
+
+    real_def, real_refs = xref("gc_collect")
+    wrap_def, wrap_refs = xref("__wrap_gc_collect")
+    sym.append("gc_collect defined in %s, referenced by %s" % (real_def, real_refs))
+    sym.append("__wrap_gc_collect defined in %s, referenced by %s" % (wrap_def, wrap_refs))
+    expect(
+        real_def is not None and real_def.endswith("main.c.o") and real_refs == ["zeniba_runtime.c.o"],
+        "only the adapter calls the port's gc_collect (%s)" % real_refs,
+    )
+    expect(
+        wrap_def is not None
+        and wrap_def.endswith("zeniba_runtime.c.o")
+        and {"gc.c.o", "modgc.c.o"} <= set(wrap_refs),
+        "gc_alloc and gc.collect() reach __wrap_gc_collect (%s)" % wrap_refs,
+    )
+    with open(os.path.join(a.experiment, "zenibaos-p04-experiment.dis")) as f:
+        dis = f.read()
+    callers = []
+    function = None
+    for line in dis.splitlines():
+        head = re.match(r"^[0-9a-f]+ <([^>]+)>:$", line)
+        if head:
+            function = head.group(1)
+        elif re.search(r"\s(bl|blx|b\.w|b)\s+[0-9a-f]+ <gc_collect>$", line):
+            callers.append(function)
+    sym.append("direct branches to gc_collect from %s" % callers)
+    expect(callers == ["__wrap_gc_collect"], "the disassembly branches to gc_collect only from __wrap_gc_collect")
+    for name in ("park_isr", "park_here", "multicore_doorbell_claim_unused", "gc_helper_get_regs_and_sp"):
+        expect(name in exp, "%s is linked" % name)
     report["symbols.txt"] = "\n".join(sym)
 
     # SRAM layout compared with the reference.
@@ -238,7 +277,21 @@ def main():
         # The partially linked Rust object marks its SRAM static "t".
         and kind in "bBdDt"
         and (
-            name in ("slots", "cores", "worker_box", "notices", "box_lock")
+            name
+            in (
+                "slots",
+                "cores",
+                "worker_box",
+                "notices",
+                "box_lock",
+                "gc_stats",
+                "park_request",
+                "park_ack",
+                "park_capable",
+                "park_bell",
+                "park_epoch",
+                "collector",
+            )
             or "SUPERVISOR" in name
             or "zenibaos" in name
         )

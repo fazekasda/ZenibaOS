@@ -17,8 +17,8 @@
 
 use crate::supervisor::abi::{RawAck, RawCommand};
 use crate::supervisor::{
-    AckError, AppRef, Event, ForegroundLaunch, InstanceId, Notice, PostError, Requester, Slot,
-    SpawnError, StopError, StopReason, Supervisor,
+    AckError, AppRef, Event, ForegroundLaunch, InstanceId, Notice, Phase, PostError, Requester,
+    Slot, SpawnError, StopError, StopReason, Supervisor,
 };
 
 /// Requester slot value meaning "the system", not a guest instance.
@@ -49,6 +49,14 @@ pub const REASON_REPLACED: u8 = 4;
 pub const REASON_EXITED: u8 = 5;
 pub const REASON_START_FAILED: u8 = 6;
 pub const REASON_RAISED: u8 = 7;
+
+/// Slot phases reported by [`ops::phase`].
+pub const PHASE_FREE: i32 = 0;
+pub const PHASE_STARTING: i32 = 1;
+pub const PHASE_RUNNING: i32 = 2;
+pub const PHASE_HELD: i32 = 3;
+/// Stop requested. The slot frees when its dispatcher acknowledges the stop.
+pub const PHASE_STOPPING: i32 = 4;
 
 /// A lifecycle notice for C. 16 bytes, 4-byte aligned, integers only.
 ///
@@ -202,6 +210,20 @@ pub mod ops {
             .and_then(|slot| sup.instance(slot))
             .map_or(0, |info| info.id.generation)
     }
+
+    /// The slot's `PHASE_*` value, or `ERR_ARGUMENT`.
+    pub fn phase(sup: &Supervisor, slot: u8) -> i32 {
+        let Some(slot) = Slot::from_raw(slot) else {
+            return ERR_ARGUMENT;
+        };
+        match sup.instance(slot).map(|info| info.phase) {
+            None => PHASE_FREE,
+            Some(Phase::Starting) => PHASE_STARTING,
+            Some(Phase::Running) => PHASE_RUNNING,
+            Some(Phase::Held) => PHASE_HELD,
+            Some(Phase::Stopping) => PHASE_STOPPING,
+        }
+    }
 }
 
 /// The firmware's supervisor and its exported C functions.
@@ -333,6 +355,11 @@ mod exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn zeniba_sv_occupant(slot: u8) -> u32 {
         ops::occupant(supervisor(), slot)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zeniba_sv_phase(slot: u8) -> i32 {
+        ops::phase(supervisor(), slot)
     }
 }
 
