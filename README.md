@@ -19,6 +19,8 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 
 - [Contribution and development guide](CONTRIBUTING.md)
 - [Project brief and decisions](docs/project-brief.md)
+- [V1 architecture](docs/architecture.md)
+- [Architecture research](docs/architecture-research.md)
 - [First Tufty prototype plan](docs/prototype-plan.md)
 - [Hardware reference](docs/hardware.md)
 - [Rust and Zig research](docs/language.md)
