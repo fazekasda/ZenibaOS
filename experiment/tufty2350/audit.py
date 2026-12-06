@@ -384,41 +384,214 @@ def main():
         "after masking, core 1 calls only recursive_mutex_nowait_exit, in SRAM (%r, 0x%08x)" % (late_calls, unlock_addr),
     )
 
-    # The collector disables its own SIO FIFO interrupt, which serves the
-    # SDK's flash lockout, right before it rings the peer, and re-enables it
-    # only after the release.
-    insns, _ = instructions("__wrap_gc_collect")
-    calls = [(i, call_target(arg)) for i, (_, op, arg) in enumerate(insns) if op == "bl"]
-    park = [i for i, t in calls if t == "park_peer"]
-    fifo_off = False
-    if len(park) == 1:
-        window = insns[max(0, park[0] - 6) : park[0]]
-        fifo_off = any(op == "bl" and call_target(arg) == "irq_set_enabled" for _, op, arg in window) and any(
-            op == "movs" and arg == "r1, #0" for _, op, arg in window
-        )
-    expect(fifo_off, "the collector disables its FIFO interrupt just before park_peer")
-    # Follow straight-line code and unconditional branches from the release
-    # to the next call: it must be the re-enable.
-    release = [i for i, t in calls if t == "release_peer"]
-    reenable = None
-    if len(release) == 1:
+    # Control flow of a function: successors of each instruction index, with
+    # None for leaving the function. Conditional instructions inside an IT
+    # block may also fall through.
+    cond = r"(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)"
+
+    def cfg(insns):
         index = {addr: i for i, (addr, _, _) in enumerate(insns)}
-        i, steps = release[0] + 1, 0
-        while i < len(insns) and steps < 64:
-            addr, op, arg = insns[i]
-            if op == "bl":
-                reenable = call_target(arg)
-                break
-            jump = re.match(r"^([0-9a-f]+) <", arg)
-            if op in ("b.n", "b.w", "b") and jump:
-                i = index.get(int(jump.group(1), 16), len(insns))
+        succ, unknown, in_it = [], [], 0
+        for i, (addr, op, args) in enumerate(insns):
+            conditional = in_it > 0
+            in_it = max(0, in_it - 1)
+            nxt = [i + 1] if i + 1 < len(insns) else [None]
+            jump = re.search(r"(?:^|, )([0-9a-f]+) <[^>]+>$", args)
+            target = index.get(int(jump.group(1), 16)) if jump else None
+            base = re.sub(r"\.[nw]$", "", op)
+            if op in (".word", ".short", ".byte", "udf", "bkpt"):
+                out = []
+            elif re.match(r"^it[te]{0,3}$", op):
+                in_it = len(op) - 1
+                out = nxt
+            elif base == "b":
+                out = [target]  # None: a tail call leaves the function
+            elif re.match(r"^b%s$" % cond, base) or base in ("cbz", "cbnz"):
+                out = [target] + nxt
+            elif base in ("tbb", "tbh", "mov") and args.startswith("pc") or base in ("tbb", "tbh"):
+                # Computed jumps.
+                unknown.append((addr, op, args))
+                out = [None]
+            elif base.startswith("bx") and args != "lr":
+                unknown.append((addr, op, args))
+                out = [None]
+            elif base.startswith("bx"):
+                out = [None]
+            elif (base.startswith("pop") or base.startswith("ldm")) and re.search(r"\bpc\b", args):
+                out = [None]
+            elif base.startswith("ldr") and args.startswith("pc"):
+                out = [None]
             else:
-                i += 1
-            steps += 1
-    expect(reenable == "irq_set_enabled", "after release_peer the collector's next call re-enables the FIFO interrupt (%s)" % reenable)
-    for name in ("park_peer", "release_peer"):
-        inner = [call_target(arg) for _, op, arg in instructions(name)[0] if op == "bl"]
-        expect("irq_set_enabled" not in inner, "%s leaves interrupt enables alone (%s)" % (name, inner))
+                out = nxt
+            if conditional and out != nxt:
+                out = out + [o for o in nxt if o not in out]
+            succ.append(out)
+        return succ, unknown
+
+    def flow(insns, transfer, start, must):
+        """Forward dataflow over a function's instructions. Returns the state
+        entering each instruction (None if unreachable), the states leaving
+        the function and any jump the audit cannot follow. `must` joins with
+        all(), otherwise any()."""
+        succ, unknown = cfg(insns)
+        state_in = [None] * len(insns)
+        exits = []
+        work = [0] if insns else []
+        state_in[0:1] = [start] if insns else []
+        while work:
+            i = work.pop()
+            out = transfer(insns[i], state_in[i])
+            for j in succ[i]:
+                if j is None:
+                    exits.append(out)
+                    continue
+                old = state_in[j]
+                new = out if old is None else tuple((a and b) if must else (a or b) for a, b in zip(old, out))
+                if new != old:
+                    state_in[j] = new
+                    work.append(j)
+        return state_in, exits, unknown
+
+    def is_call(insn, target=None):
+        _, op, args = insn
+        return op in ("bl", "blx") and (target is None or call_target(args) == target)
+
+    def primask_write(insn):
+        _, op, args = insn
+        return op == "msr" and args.startswith("PRIMASK") or op == "cpsie"
+
+    def mask_transfer(insn, state):
+        if insn[1] == "cpsid":
+            return (True,)
+        if primask_write(insn):
+            return (False,)
+        return state
+
+    # The collector keeps its interrupts masked for the whole park
+    # transaction: from before park_peer() rings the peer, through a timeout
+    # or the collection, until after release_peer(). A handler on the
+    # collecting core could otherwise start a flash lockout against a parked
+    # core. park_and_collect() is the only place that parks or releases.
+    for name, expected in (
+        ("park_peer", ["park_and_collect"]),
+        ("release_peer", ["park_and_collect"]),
+        ("park_and_collect", ["__wrap_gc_collect"]),
+        ("collect_masked", ["__wrap_gc_collect", "park_and_collect"]),
+    ):
+        found = callers_of(name)
+        sym.append("direct branches to %s from %s" % (name, found))
+        expect(found == expected, "only %s call %s (%s)" % (expected, name, found))
+    for name in ("park_peer", "release_peer", "collect_masked"):
+        writes = [insn for insn in instructions(name)[0] if primask_write(insn) or insn[1] == "cpsid"]
+        expect(name in bodies and not writes, "%s leaves PRIMASK alone (%r)" % (name, writes))
+    # Must-analysis: masked on every path into each call.
+    for name, targets in (
+        ("park_and_collect", ("park_peer", "collect_masked", "release_peer")),
+        ("__wrap_gc_collect", ("collect_masked",)),
+    ):
+        insns = instructions(name)[0]
+        state_in, exits, unknown = flow(insns, mask_transfer, (False,), True)
+        expect(not unknown, "%s has only branches the audit can follow (%r)" % (name, unknown))
+        for target in targets:
+            sites = [state_in[i] for i, insn in enumerate(insns) if is_call(insn, target)]
+            expect(
+                sites and all(s == (True,) for s in sites),
+                "%s has its interrupts masked on every path into %s (%r)" % (name, target, sites),
+            )
+    # May-analysis: no path leaves park_and_collect masked, and none restores
+    # PRIMASK or returns between the collection and the release.
+    def collect_transfer(insn, state):
+        masked, collected = state
+        if insn[1] == "cpsid":
+            masked = True
+        elif primask_write(insn):
+            masked = False
+        if is_call(insn, "collect_masked"):
+            collected = True
+        elif is_call(insn, "release_peer"):
+            collected = False
+        return (masked, collected)
+
+    def unmasks_after_release(insns):
+        state_in, exits, unknown = flow(insns, collect_transfer, (False, False), False)
+        early = [insn for i, insn in enumerate(insns) if primask_write(insn) and state_in[i] is not None and state_in[i][1]]
+        return bool(exits) and not unknown and not any(m or c for m, c in exits) and not early, (sorted(set(exits)), early)
+
+    def swapped(insns, a, b):
+        """A copy with the instructions at indices a and b exchanged in
+        place, branch targets unchanged."""
+        out = list(insns)
+        out[a], out[b] = (insns[a][0],) + insns[b][1:], (insns[b][0],) + insns[a][1:]
+        return out
+
+    insns = instructions("park_and_collect")[0]
+    ok, detail = unmasks_after_release(insns)
+    expect(ok, "park_and_collect unmasks only after release_peer and never returns masked %r" % (detail,))
+    # The same check rejects the previous order, which restored PRIMASK
+    # before the release.
+    restore = [i for i, insn in enumerate(insns) if primask_write(insn)]
+    release = [i for i, insn in enumerate(insns) if is_call(insn, "release_peer")]
+    mutated = len(restore) == 1 and len(release) == 1 and not unmasks_after_release(swapped(insns, restore[0], release[0]))[0]
+    expect(mutated, "the check fails for park_and_collect with the unmask before release_peer")
+
+    # The soft reset retires core 1 before main() prints its banner, the
+    # first guest-reachable output on that path (dupterm), with no call in
+    # between and on every path into the banner.
+    sections = []
+    for line in run("arm-none-eabi-readelf", "-S", "-W", elf).splitlines():
+        m = re.match(r"^\s*\[\s*\d+\]\s+(\S+)\s+PROGBITS\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)", line)
+        if m:
+            sections.append((int(m.group(2), 16), int(m.group(3), 16), int(m.group(4), 16)))
+    with open(elf, "rb") as f:
+        image = f.read()
+
+    def cstring(addr):
+        for start, off, size in sections:
+            if start <= addr < start + size:
+                at = off + addr - start
+                return image[at : image.index(b"\0", at)]
+        return None
+
+    banner = b"MPY: soft reboot\n"
+
+    def banner_calls(insns, words):
+        loads, found = {}, []
+        for i, (addr, op, args) in enumerate(insns):
+            lit = re.match(r"(r\d+), \[pc, #\d+\]\s+@ \(([0-9a-f]+)", args)
+            if op.startswith("ldr") and lit:
+                loads[lit.group(1)] = words.get(int(lit.group(2), 16))
+            elif op in ("bl", "blx"):
+                if call_target(args) == "mp_printf" and loads.get("r1") is not None and cstring(loads["r1"]) == banner:
+                    found.append(i)
+                loads = {}
+        return found
+
+    def retire_transfer(insn, state):
+        if is_call(insn, "zeniba_soft_reset_begin"):
+            return (True,)
+        if is_call(insn):
+            return (False,)
+        return state
+
+    def retired_before_banner(insns, words):
+        state_in, _, unknown = flow(insns, retire_transfer, (False,), True)
+        retires = [i for i, insn in enumerate(insns) if is_call(insn, "zeniba_soft_reset_begin")]
+        banners = banner_calls(insns, words)
+        ok = not unknown and len(retires) == 1 and len(banners) == 1 and state_in[banners[0]] == (True,)
+        return ok, retires, banners, unknown
+
+    insns, words = instructions("main")
+    ok, retires, banners, unknown = retired_before_banner(insns, words)
+    sym.append("main: zeniba_soft_reset_begin at %r, banner at %r" % (
+        [hex(insns[i][0]) for i in retires], [hex(insns[i][0]) for i in banners]))
+    expect(not unknown, "main has only branches the audit can follow (%r)" % (unknown,))
+    expect(ok, "main() calls zeniba_soft_reset_begin right before the soft reboot banner on every path")
+    # The pinned order, with the retirement after the banner, fails.
+    mutated = False
+    if len(retires) == 1 and len(banners) == 1:
+        after = banners[0] + 1
+        mutated = is_call(insns[after]) and not retired_before_banner(swapped(insns, retires[0], after), words)[0]
+    expect(mutated, "the check fails for main() with the retirement moved after the banner")
 
     # A retirement timeout masks this core's interrupts, arms the watchdog,
     # resets core 1, arms the watchdog again, and only then writes its

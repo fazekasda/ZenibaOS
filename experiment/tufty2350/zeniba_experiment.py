@@ -446,13 +446,13 @@ def phase_alternative_thread():
         forced += 1
         time.sleep_ms(5)
     end = time.ticks_add(time.ticks_ms(), 1000)
-    while z.core1_state() != CORE1_OFF and time.ticks_diff(end, time.ticks_ms()) > 0:
+    while not z.core1_reusable() and time.ticks_diff(end, time.ticks_ms()) > 0:
         time.sleep_ms(1)
     after = gc_counters()
     delta = {key: [after[key][i] - before[key][i] for i in (0, 1)] for key in after if isinstance(after[key], tuple)}
     check(
         "alternative-thread-parkable-from-start",
-        off_before == CORE1_OFF and started == CORE1_RUNNING and z.core1_state() == CORE1_OFF,
+        off_before == CORE1_OFF and started == CORE1_RUNNING and z.core1_state() == CORE1_OFF and z.core1_reusable(),
         "states %d -> %d -> %d" % (off_before, started, z.core1_state()),
     )
     check(
@@ -480,26 +480,34 @@ def phase_immediate_restart():
     launches = z.stats()["core1"][0]
     errors = 0
     late = 0
+    # Rounds whose launch found core 1 off but its departure not finished.
+    leaving = 0
     for i in range(rounds):
         try:
             _thread.start_new_thread(quick_thread, (i,))
         except OSError:
             errors += 1
             continue
-        # Busy-wait without sleeping: the next start follows the thread's
-        # return by microseconds, while core 1 still holds or has just
-        # released the GC mutex.
+        # Busy-wait without sleeping until core 1 itself has published OFF,
+        # the first departure step after its thread returned and took the GC
+        # mutex. QUICK_DONE is written before the thread returns, so a launch
+        # timed from it could find the thread still running. The next start
+        # follows OFF by microseconds, while core 1 may still hold the GC
+        # mutex and core1_entry is still set, so the launch has to wait for
+        # the departure to finish.
         end = time.ticks_add(time.ticks_ms(), 500)
-        while QUICK[QUICK_DONE] != i + 1:
+        while QUICK[QUICK_DONE] != i + 1 or z.core1_state() != CORE1_OFF:
             if time.ticks_diff(end, time.ticks_ms()) <= 0:
                 late += 1
                 break
+        if not z.core1_reusable():
+            leaving += 1
         if i % 4 == 3:
             # The next launch's stack allocation then has to collect while
             # core 1's previous stack is still in use.
             gc.collect()
     end = time.ticks_add(time.ticks_ms(), 1000)
-    while z.core1_state() != CORE1_OFF and time.ticks_diff(end, time.ticks_ms()) > 0:
+    while not z.core1_reusable() and time.ticks_diff(end, time.ticks_ms()) > 0:
         time.sleep_ms(1)
     started = z.stats()["core1"][0] - launches
     check(
@@ -509,9 +517,10 @@ def phase_immediate_restart():
         and started == rounds
         and QUICK[QUICK_DONE] == rounds
         and QUICK[QUICK_FAILURES] == 0
-        and z.core1_state() == CORE1_OFF,
-        "errors=%d late=%d started=%d done=%d failures=%d state=%d"
-        % (errors, late, started, QUICK[QUICK_DONE], QUICK[QUICK_FAILURES], z.core1_state()),
+        and z.core1_state() == CORE1_OFF
+        and z.core1_reusable(),
+        "errors=%d late=%d started=%d done=%d failures=%d state=%d leaving=%d"
+        % (errors, late, started, QUICK[QUICK_DONE], QUICK[QUICK_FAILURES], z.core1_state(), leaving),
     )
 
 
@@ -891,6 +900,16 @@ def report():
     )
     stack_ok = all(0 < st["stack_peak"][i] < st["stack_size"][i] for i in (FG, WORKER))
     check("stack-headroom", stack_ok, "peak=%r size=%r" % (st["stack_peak"], st["stack_size"]))
+    # The worker paints exactly its stack limit: the allocation less the
+    # 512 bytes mp_thread_create() keeps back, which it publishes before core
+    # 1 starts, less the rp2 port's MICROPY_STACK_CHECK_MARGIN of 256. A
+    # thread that read the size before the 512 came off would get a larger
+    # limit, and the adapter would clamp the paint to the allocation instead.
+    check(
+        "worker-stack-limit",
+        st["stack_size"][WORKER] == WORKER_STACK - 512 - 256,
+        "size=%d allocated=%d" % (st["stack_size"][WORKER], WORKER_STACK),
+    )
     check(
         "heap-bounded",
         0 < st["heap_peak_used"] < st["heap_total"],

@@ -15,9 +15,9 @@
 // micropython.cmake):
 //
 //   gc_collect           stop-the-world collection: park the other core with
-//                        its interrupts masked, mark and sweep with the
-//                        collector's interrupts masked, and run no finaliser
-//                        inside the collection.
+//                        its interrupts masked, keep the collector's own
+//                        interrupts masked from the doorbell to the release,
+//                        and run no finaliser inside the collection.
 //   gc_free, gc_realloc  keep the queue of pending finalisers exact.
 //   mp_thread_create     the adapter owns core 1's life cycle: every thread
 //                        starts parkable, its stack stays a GC root until
@@ -226,6 +226,10 @@ static void *(*core1_thread_fn)(void *);
 static void *core1_thread_arg;
 // Set by a soft reset: the worker loop returns at its next idle point.
 static volatile bool core1_retire;
+// Set from the start of a soft reset until mp_thread_deinit() has reset
+// core 1: no new core 1 thread may start, for example from a dupterm
+// stream's write() while main.c prints its banner.
+static bool core1_closed;
 // Counters since boot. A soft reset keeps them.
 static uint32_t core1_launches, core1_retires, core1_start_timeouts;
 
@@ -301,7 +305,8 @@ static inline __attribute__((always_inline)) void gc_unlock_mutex(void) {
 //
 //   1. The collector holds the GC mutex, so the other core cannot allocate,
 //      free or start its own collection.
-//   2. It writes a fresh epoch to park_request[peer] and rings the doorbell.
+//   2. It masks its own interrupts, writes a fresh epoch to
+//      park_request[peer] and rings the doorbell.
 //      The doorbell has the lowest priority, so it enters only from thread
 //      mode, after every other handler has returned, and never inside code
 //      that runs with interrupts masked, such as a spin lock section.
@@ -309,10 +314,10 @@ static inline __attribute__((always_inline)) void gc_unlock_mutex(void) {
 //      and pc onto the interrupted stack, and park_here() stores r4-r11 in a
 //      local array on the same stack. It records whether the core was inside
 //      a callback and publishes the epoch in park_ack[peer].
-//   4. The collector masks its own interrupts and collects. Nothing else runs
-//      on either core until it is done.
-//   5. It unmasks, clears park_request[peer] and signals the event. The peer
-//      unmasks and returns from the interrupt.
+//   4. The collector, whose interrupts have been masked since before step 2,
+//      collects. Nothing else runs on either core until it is done.
+//   5. It clears park_request[peer] and signals the event, and only then
+//      unmasks. The peer unmasks and returns from the interrupt.
 
 static void __not_in_flash_func(park_here)(uint32_t me, uint32_t epoch) {
     gc_helper_regs_t regs;
@@ -399,11 +404,9 @@ static void park_setup(void) {
 }
 
 // Rings the peer and waits for it to park. Returns the epoch, or 0 if it did
-// not park within PARK_TIMEOUT_US. The caller has disabled this core's SIO
-// FIFO interrupt, which serves the SDK's flash lockout, so this core cannot
-// become the lockout victim of a peer that then parks. A peer that starts a
-// lockout meanwhile waits for the acknowledgement with interrupts enabled,
-// parks there, and gets its acknowledgement after the collection.
+// not park within PARK_TIMEOUT_US, in which case the request is withdrawn
+// before it returns. The caller has masked its own interrupts (see
+// park_and_collect()) and keeps them masked until after release_peer().
 static uint32_t __noinline park_peer(uint32_t peer, uint32_t began) {
     park_epoch = park_epoch + 1 == 0 ? 1 : park_epoch + 1;
     uint32_t epoch = park_epoch;
@@ -610,6 +613,57 @@ static void collect_stopped(gc_stats_t *g) {
     gc_collect_end();
 }
 
+// The mark, harvest and sweep. The caller has masked this core's interrupts.
+static void __noinline collect_masked(gc_stats_t *g) {
+    world_stopped = true;
+    uint32_t stopped = time_us_32();
+    collect_stopped(g);
+    stopped = time_us_32() - stopped;
+    world_stopped = false;
+    if (stopped > g->stopped_max_us) {
+        g->stopped_max_us = stopped;
+    }
+}
+
+// The whole park transaction runs with this core's interrupts masked: the
+// request and the wait, a timeout and its withdrawal, the collection and the
+// release. A handler on this core, a Python hard IRQ for example, could
+// otherwise start a flash write while the peer is parked. The SDK's lockout
+// pushes its request into the parked core's FIFO and waits for an echo that
+// core sends only after its release, which never comes, because the
+// collector is the one waiting. The mask also covers this core's SIO FIFO
+// interrupt, so this core cannot become the lockout victim of a peer that
+// then parks.
+//
+// Progress while masked: the peer parks from thread mode whenever its
+// interrupts are enabled, including while it waits for the GC mutex or for
+// the acknowledgement of a lockout it started itself, which this core
+// answers after the unmask. A peer that cannot park, because its interrupts
+// are masked or it is inside a handler (for example a hard IRQ waiting for
+// this core's lockout echo), needs nothing from this core to keep running,
+// and park_peer() withdraws after PARK_TIMEOUT_US. time_us_32() reads the
+// timer directly, so the timeout runs with interrupts masked.
+//
+// Returns false if the peer did not park.
+static bool __noinline park_and_collect(gc_stats_t *g, uint32_t peer, uint32_t began) {
+    uint32_t irq = save_and_disable_interrupts();
+    uint32_t epoch = park_peer(peer, began);
+    if (epoch != 0) {
+        uint32_t latency = time_us_32() - began;
+        if (latency > g->park_max_us) {
+            g->park_max_us = latency;
+        }
+        g->parked++;
+        if (park_busy[peer]) {
+            g->parked_busy++;
+        }
+        collect_masked(g);
+        release_peer(peer);
+    }
+    restore_interrupts(irq);
+    return epoch != 0;
+}
+
 // Every caller of gc_collect() outside the port's main.c reaches this instead:
 // gc_alloc() when the heap is full or past its threshold, gc.collect(),
 // pyexec and the TLS module. The audit checks the call sites.
@@ -630,63 +684,35 @@ void __wrap_gc_collect(void) {
     }
     collector = me + 1;
     uint32_t began = time_us_32();
-    uint32_t epoch = 0;
-    // This core's SIO FIFO interrupt runs the SDK's flash lockout handler.
-    // It stays off from before the doorbell rings until the peer is
-    // released (see park_peer).
-    uint fifo_irq = SIO_FIFO_IRQ_NUM(me);
-    bool fifo_was_enabled = false;
+    bool collected = false;
     switch (zs_collect_plan(me, core1_state)) {
-        case ZS_COLLECT_ALONE:
+        case ZS_COLLECT_ALONE: {
             g->alone++;
+            uint32_t irq = save_and_disable_interrupts();
+            collect_masked(g);
+            restore_interrupts(irq);
+            collected = true;
             break;
+        }
         case ZS_COLLECT_PARK:
-            fifo_was_enabled = irq_is_enabled(fifo_irq);
-            irq_set_enabled(fifo_irq, false);
-            epoch = park_peer(peer, began);
-            if (epoch == 0) {
+            collected = park_and_collect(g, peer, began);
+            if (!collected) {
                 // The peer has interrupts masked for too long, for example
                 // allocating inside machine.disable_irq(). Collecting now
                 // would be unsafe, so collect nothing. gc_alloc() then
                 // reports MemoryError instead of freeing live objects.
                 g->timed_out++;
-                goto done;
-            }
-            g->parked++;
-            if (park_busy[peer]) {
-                g->parked_busy++;
-            }
-            uint32_t latency = time_us_32() - began;
-            if (latency > g->park_max_us) {
-                g->park_max_us = latency;
             }
             break;
         default:
             g->refused++;
-            goto done;
+            break;
     }
-    {
-        uint32_t irq = save_and_disable_interrupts();
-        world_stopped = true;
-        uint32_t stopped = time_us_32();
-        collect_stopped(g);
-        stopped = time_us_32() - stopped;
-        world_stopped = false;
-        restore_interrupts(irq);
-        if (stopped > g->stopped_max_us) {
-            g->stopped_max_us = stopped;
+    if (collected) {
+        uint32_t took = time_us_32() - began;
+        if (took > g->max_us) {
+            g->max_us = took;
         }
-    }
-    if (epoch != 0) {
-        release_peer(peer);
-    }
-    uint32_t took = time_us_32() - began;
-    if (took > g->max_us) {
-        g->max_us = took;
-    }
-done:
-    if (fifo_was_enabled) {
-        irq_set_enabled(fifo_irq, true);
     }
     collector = 0;
     bool pending = fin_count != 0;
@@ -782,7 +808,7 @@ static bool core1_wait_reusable(uint32_t timeout_us) {
 // modthread.c's _thread.start_new_thread() calls this on core 0 or on a
 // core 1 thread. Same contract as the port's version.
 mp_uint_t __wrap_mp_thread_create(void *(*entry)(void *), void *arg, size_t *stack_size) {
-    if (core() != 0 || !core1_wait_reusable(START_TIMEOUT_US)) {
+    if (core() != 0 || core1_closed || !core1_wait_reusable(START_TIMEOUT_US)) {
         mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("core1 in use"));
     }
     if (*stack_size == 0) {
@@ -791,7 +817,7 @@ mp_uint_t __wrap_mp_thread_create(void *(*entry)(void *), void *arg, size_t *sta
         *stack_size = 2048;
     }
     size_t words = *stack_size / sizeof(uint32_t);
-    *stack_size = words * sizeof(uint32_t);
+    size_t bytes = words * sizeof(uint32_t);
     // May collect. Core 1 is OFF, so the collection runs alone, and the
     // previous thread's stack is still a root.
     uint32_t *stack = m_new(uint32_t, words);
@@ -819,12 +845,18 @@ mp_uint_t __wrap_mp_thread_create(void *(*entry)(void *), void *arg, size_t *sta
     retire_inject = false;
     core1_launches++;
     __dmb();
+    // The usable size the thread sees, as the port: 512 bytes of room to
+    // recover from hitting the limit. modthread's thread_entry reads it on
+    // core 1 for mp_stack_set_limit(), so it is published before the launch.
+    // The SDK gets the whole allocation, and the root above keeps all of it
+    // alive and scanned.
+    *stack_size = bytes - 512;
     // Set before core 1 runs, as the port did, so flash writes lock it out
     // and atomic sections take the cross-core mutex.
     *(volatile core_entry_func_t *)&core1_entry = entry;
     core1_state = ZS_CORE1_STARTING;
     __dmb();
-    multicore_launch_core1_with_stack(zeniba_core1_entry, stack, *stack_size);
+    multicore_launch_core1_with_stack(zeniba_core1_entry, stack, bytes);
     uint32_t began = time_us_32();
     while (core1_state != ZS_CORE1_RUNNING) {
         if (time_us_32() - began >= START_TIMEOUT_US) {
@@ -834,8 +866,6 @@ mp_uint_t __wrap_mp_thread_create(void *(*entry)(void *), void *arg, size_t *sta
         }
         tight_loop_contents();
     }
-    // As the port: room to recover from hitting the limit.
-    *stack_size -= 512;
     return 2;
 }
 
@@ -904,13 +934,18 @@ static void core1_retire_or_reboot(void) {
     }
 }
 
+// The derivation calls this from main.c at soft_reset_exit, before the
+// "MPY: soft reboot" banner, whose output reaches guest dupterm streams.
+// From here until mp_thread_deinit() has reset core 1, no thread may start.
 void zeniba_soft_reset_begin(void) {
+    core1_closed = true;
     core1_retire_or_reboot();
 }
 
 // main.c calls mp_thread_deinit() during a soft reset, after
 // MICROPY_BOARD_START_SOFT_RESET and before gc_sweep_all().
 void __wrap_mp_thread_deinit(void) {
+    core1_closed = true;
     core1_retire_or_reboot();
     // Core 1 is reusable, so the port's reset under the GC mutex is safe.
     __real_mp_thread_deinit();
@@ -924,6 +959,7 @@ void __wrap_mp_thread_deinit(void) {
     core1_state = ZS_CORE1_OFF;
     core1_retire = false;
     retire_inject = false;
+    core1_closed = false;
     initialized = false;
     MP_STATE_VM(zeniba_retire_exc) = MP_OBJ_NULL;
     MP_STATE_VM(zeniba_core1_stack) = NULL;
@@ -1313,7 +1349,13 @@ static mp_obj_t zeniba_worker_loop(void) {
     // modthread placed the thread state near the top of this stack and set
     // stack_limit to the usable size below it.
     char *top = MP_STATE_THREAD(stack_top);
-    paint_stack((uint32_t *)(top - MP_STATE_THREAD(stack_limit)), (uint32_t *)top);
+    char *lo = top - MP_STATE_THREAD(stack_limit);
+    // Never below the allocation, whatever limit the thread was given.
+    char *base = MP_STATE_VM(zeniba_core1_stack);
+    if (lo < base) {
+        lo = base;
+    }
+    paint_stack((uint32_t *)(((uintptr_t)lo + 3u) & ~(uintptr_t)3u), (uint32_t *)top);
     publish_worker_telemetry(true);
     zr_set_worker_ready(true);
     for (uint32_t dispatched = 0; !core1_retire;) {
@@ -1502,6 +1544,13 @@ static mp_obj_t zeniba_core1_state(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_core1_state_obj, zeniba_core1_state);
 
+// Whether core 1 has finished its departure (zs_core1_reusable()): off, and
+// core1_entry clear. Allocates nothing.
+static mp_obj_t zeniba_core1_reusable(void) {
+    return mp_obj_new_bool(core1_reusable());
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_core1_reusable_obj, zeniba_core1_reusable);
+
 // Runs the soft reset's retirement of core 1 without the reset. Returns the
 // milliseconds it took, or -1 if core 1 did not return in time.
 static mp_obj_t zeniba_retire_core1(void) {
@@ -1621,6 +1670,7 @@ static const mp_rom_map_elem_t zeniba_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_core), MP_ROM_PTR(&zeniba_core_obj) },
     { MP_ROM_QSTR(MP_QSTR_world_stopped), MP_ROM_PTR(&zeniba_world_stopped_obj) },
     { MP_ROM_QSTR(MP_QSTR_core1_state), MP_ROM_PTR(&zeniba_core1_state_obj) },
+    { MP_ROM_QSTR(MP_QSTR_core1_reusable), MP_ROM_PTR(&zeniba_core1_reusable_obj) },
     { MP_ROM_QSTR(MP_QSTR_retire_core1), MP_ROM_PTR(&zeniba_retire_core1_obj) },
     { MP_ROM_QSTR(MP_QSTR_stats), MP_ROM_PTR(&zeniba_stats_obj) },
     { MP_ROM_QSTR(MP_QSTR_EXIT), MP_ROM_PTR(&exit_obj) },

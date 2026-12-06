@@ -102,13 +102,12 @@ reference.overrideAttrs (old: {
       $h
     ! grep -q '^#define MICROPY_PY_THREAD\b' $h
     grep -q 'ZenibaOS P04 experiment' $h
-    # Retire core 1 at a safepoint before main.c tears down the services it
-    # may be using. zeniba_runtime.c defines the hook.
+    # zeniba_runtime.c defines the soft reset's retirement of core 1. main.c
+    # calls it first thing at soft_reset_exit (below).
     cat >> $h <<'EOF'
 
     // ZenibaOS P04: stop the core 1 thread at a safepoint before a soft reset.
     extern void zeniba_soft_reset_begin(void);
-    #define MICROPY_BOARD_START_SOFT_RESET() zeniba_soft_reset_begin()
     EOF
 
     # The collector in zeniba_runtime.c replaces the port's gc_collect()
@@ -125,8 +124,18 @@ reference.overrideAttrs (old: {
     need $mp/ports/rp2/main.c '    mp_thread_gc_others();'
     need $mp/ports/rp2/main.c '    gc_collect_end();'
     test "$(sed -n '/^void gc_collect(void) {$/,/^}$/p' $mp/ports/rp2/main.c | wc -l)" -eq 8
-    need $mp/ports/rp2/main.c '        MICROPY_BOARD_START_SOFT_RESET();'
     need $mp/ports/rp2/main.c '        mp_thread_deinit();'
+    # Every soft reset path joins at soft_reset_exit, and the first thing
+    # there prints a banner through mp_hal_stdout_tx_strn(), which reaches
+    # guest dupterm streams. MICROPY_BOARD_START_SOFT_RESET() runs only after
+    # it, so core 1 is retired before the banner instead. The audit checks
+    # the linked order in main().
+    need $mp/ports/rp2/main.c '    soft_reset_exit:'
+    need $mp/ports/rp2/main.c '        mp_printf(MP_PYTHON_PRINTER, "MPY: soft reboot\n");'
+    test "$(grep -c '^    soft_reset_exit:$' $mp/ports/rp2/main.c)" -eq 1
+    test "$(sed -n '/^    soft_reset_exit:$/{n;p;}' $mp/ports/rp2/main.c)" = '        mp_printf(MP_PYTHON_PRINTER, "MPY: soft reboot\n");'
+    sed -i 's|^    soft_reset_exit:$|    soft_reset_exit:\n        zeniba_soft_reset_begin(); // ZenibaOS P04|' $mp/ports/rp2/main.c
+    test "$(sed -n '/^    soft_reset_exit:$/{n;p;}' $mp/ports/rp2/main.c)" = '        zeniba_soft_reset_begin(); // ZenibaOS P04'
     need $mp/py/gc.c '#define AT_HEAD (1)'
     need $mp/py/gc.c '#define BLOCKS_PER_ATB (4)'
     need $mp/py/gc.c '#define BLOCK_SHIFT(block) (2 * ((block) & (BLOCKS_PER_ATB - 1)))'

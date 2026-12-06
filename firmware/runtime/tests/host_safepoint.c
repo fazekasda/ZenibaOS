@@ -4,7 +4,7 @@
 // collections may run given core 1's state, which unreachable objects with a
 // finaliser the stopped collector queues, keeps or leaves, how it finishes
 // an overflowed mark first, core 1's departure order, and the park
-// handshake against the SDK's flash lockout.
+// handshake against the SDK's flash lockout, from threads and hard IRQs.
 
 #include <stdio.h>
 #include <string.h>
@@ -568,35 +568,44 @@ static void test_departure(void) {
 
 // ---- park and flash lockout ----
 //
-// Both cores run the same code, so the model is symmetric: each core
-// collects once and then writes flash once, in any interleaving with the
-// other core doing the same. That covers a core 0 collector against a core 1
-// flash write and the reverse, and both at once.
+// Both cores run the same code, so the model is symmetric: each core's
+// thread collects once and then writes flash once, and each core may also
+// take one hard IRQ that writes flash, in any interleaving with the other
+// core doing the same. That covers a core 0 collector against a core 1
+// flash write and the reverse, both at once, and a flash write from a
+// handler on either side of a collection.
 //
-// Collection (__wrap_gc_collect): take the GC mutex, disable this core's SIO
-// FIFO interrupt, ring the peer, wait for its park or time out, collect with
-// interrupts masked, release the peer, re-enable the FIFO interrupt, drop the
-// mutex.
+// Collection (__wrap_gc_collect, park_and_collect): take the GC mutex, mask
+// interrupts, ring the peer, wait for its park or time out and withdraw,
+// collect, release the peer, unmask, drop the mutex. The previous image
+// also disabled its SIO FIFO interrupt around the park but masked only the
+// collection, so handlers ran during the wait and before the release.
 //
 // Flash write (rp2_flash.c with the SDK's multicore_lockout_*): take the
 // lockout mutex, push the request into the peer's FIFO with this core's own
 // FIFO interrupt off, wait for the acknowledgement, write with interrupts
-// masked, end the lockout, drop the mutex.
+// masked, end the lockout, drop the mutex. A hard IRQ does the same from
+// handler mode, where neither the park doorbell (lowest priority) nor the
+// FIFO handler (same priority) can preempt it. A handler whose write finds
+// the lockout mutex held by the other core's thread deadlocks in the vendor
+// code whatever the collector does: that thread waits for this core's FIFO
+// handler, which cannot run. The model therefore fires the IRQ only while
+// the lockout mutex is free.
 //
 // Handlers: the park doorbell parks a core that has interrupts enabled until
 // the request is withdrawn. The FIFO handler acknowledges a lockout request
-// and spins with interrupts masked until the lockout ends. Neither handler
-// is taken inside the other, inside a masked section, or while the FIFO
-// interrupt is off.
+// and spins with interrupts masked until the lockout ends. No handler is
+// taken inside another, inside a masked section, or, for the FIFO handler,
+// while the FIFO interrupt is off.
 
 enum {
     LP_GC_LOCK,      // waits for the GC mutex, interrupts on
-    LP_GC_FIFO_OFF,  // disables its own FIFO interrupt
+    LP_GC_FIFO_OFF,  // previous image: disables its own FIFO interrupt
     LP_GC_RING,      // writes park_request[peer] and rings
-    LP_GC_WAIT,      // waits for the park, interrupts on; may time out
-    LP_GC_COLLECT,   // interrupts masked
+    LP_GC_WAIT,      // waits for the park; may time out and withdraw
+    LP_GC_COLLECT,
     LP_GC_RELEASE,   // clears park_request[peer]
-    LP_GC_FIFO_ON,   // re-enables its FIFO interrupt
+    LP_GC_FIFO_ON,   // previous image: re-enables its FIFO interrupt
     LP_GC_UNLOCK,
     LP_FL_LOCK,      // waits for the lockout mutex, interrupts on
     LP_FL_PUSH,      // pushes the request, own FIFO interrupt off
@@ -607,15 +616,28 @@ enum {
     LP_DONE,
 };
 
+// The hard IRQ's flash write.
+enum {
+    LP_IRQ_IDLE,     // not taken yet
+    LP_IRQ_WAIT,     // holds the lockout mutex, request pushed, waits
+    LP_IRQ_WRITE,    // interrupts masked; then ends the lockout and returns
+    LP_IRQ_DONE,
+};
+
 typedef struct {
-    // Collector variants: disable the FIFO interrupt around the park, and
-    // re-enable it before the release instead of after.
+    // The collector masks its interrupts from mask_from to mask_to
+    // inclusive. fifo_off disables the FIFO interrupt around the park, and
+    // fifo_on_early re-enables it before the release instead of after.
+    uint8_t mask_from, mask_to;
     bool fifo_off;
     bool fifo_on_early;
+    // Hard IRQs may write flash.
+    bool irq_flash;
 } lp_rules_t;
 
 typedef struct {
     uint8_t pc[2];
+    uint8_t irq[2];
     bool parked[2];   // in the park handler
     bool victim[2];   // in the lockout handler
     bool request[2];  // park_request[core]
@@ -626,13 +648,14 @@ typedef struct {
     uint8_t lockout;  // lockout mutex owner + 1, or 0
 } lp_t;
 
-// lp_key() uses 24 bits.
-#define LP_STATES (1u << 24)
+// lp_key() uses 28 bits.
+#define LP_STATES (1u << 28)
 
 static uint32_t lp_key(const lp_t *s) {
     uint32_t k = 0;
     for (int c = 0; c < 2; ++c) {
         k = k << 4 | s->pc[c];
+        k = k << 2 | s->irq[c];
         k = k << 6 | (uint32_t)s->parked[c] << 5 | (uint32_t)s->victim[c] << 4 | (uint32_t)s->request[c] << 3
             | (uint32_t)s->pending[c] << 2 | (uint32_t)s->fifo_on[c] << 1 | (uint32_t)s->acked[c];
     }
@@ -641,8 +664,13 @@ static uint32_t lp_key(const lp_t *s) {
     return k;
 }
 
-static bool lp_masked_step(uint8_t pc) {
-    return pc == LP_GC_COLLECT || pc == LP_FL_WRITE;
+static bool lp_masked(const lp_t *s, const lp_rules_t *r, int c) {
+    uint8_t pc = s->pc[c];
+    return pc == LP_FL_WRITE || s->irq[c] == LP_IRQ_WRITE || (pc >= r->mask_from && pc <= r->mask_to);
+}
+
+static bool lp_in_handler(const lp_t *s, int c) {
+    return s->parked[c] || s->victim[c] || s->irq[c] == LP_IRQ_WAIT || s->irq[c] == LP_IRQ_WRITE;
 }
 
 // The FIFO interrupt line is on: the collector has not turned it off, and
@@ -655,16 +683,30 @@ static size_t lp_next(const lp_t *s, const lp_rules_t *r, lp_t *out) {
     size_t n = 0;
     for (int c = 0; c < 2; ++c) {
         int p = 1 - c;
-        bool in_handler = s->parked[c] || s->victim[c];
+        bool in_handler = lp_in_handler(s, c);
         lp_t t;
-        // Leaving the handlers.
+        // Leaving the park handler.
         if (s->parked[c] && !s->request[c]) {
             t = *s;
             t.parked[c] = false;
             out[n++] = t;
         }
-        // Entering them.
-        if (!in_handler && !lp_masked_step(s->pc[c])) {
+        // The hard IRQ's flash write.
+        if (s->irq[c] == LP_IRQ_WAIT && s->acked[c]) {
+            t = *s;
+            t.acked[c] = false;
+            t.irq[c] = LP_IRQ_WRITE;
+            out[n++] = t;
+        }
+        if (s->irq[c] == LP_IRQ_WRITE) {
+            t = *s;
+            t.victim[p] = false;
+            t.lockout = 0;
+            t.irq[c] = LP_IRQ_DONE;
+            out[n++] = t;
+        }
+        // Entering the handlers.
+        if (!in_handler && !lp_masked(s, r, c)) {
             if (s->request[c]) {
                 t = *s;
                 t.parked[c] = true;
@@ -675,6 +717,13 @@ static size_t lp_next(const lp_t *s, const lp_rules_t *r, lp_t *out) {
                 t.pending[c] = false;
                 t.acked[p] = true;
                 t.victim[c] = true;
+                out[n++] = t;
+            }
+            if (r->irq_flash && s->irq[c] == LP_IRQ_IDLE && s->lockout == 0) {
+                t = *s;
+                t.lockout = (uint8_t)(c + 1);
+                t.pending[p] = true;
+                t.irq[c] = LP_IRQ_WAIT;
                 out[n++] = t;
             }
         }
@@ -704,7 +753,7 @@ static size_t lp_next(const lp_t *s, const lp_rules_t *r, lp_t *out) {
                     t.pc[c] = LP_GC_COLLECT;
                     out[n++] = t;
                 }
-                // park_peer() gives up after PARK_TIMEOUT_US.
+                // park_peer() gives up after PARK_TIMEOUT_US and withdraws.
                 t = *s;
                 t.request[p] = false;
                 t.pc[c] = r->fifo_on_early ? LP_GC_FIFO_ON : LP_GC_RELEASE;
@@ -714,7 +763,7 @@ static size_t lp_next(const lp_t *s, const lp_rules_t *r, lp_t *out) {
                 break;
             case LP_GC_RELEASE:
                 t.request[p] = false;
-                t.pc[c] = r->fifo_on_early ? LP_GC_UNLOCK : LP_GC_FIFO_ON;
+                t.pc[c] = r->fifo_on_early || !r->fifo_off ? LP_GC_UNLOCK : LP_GC_FIFO_ON;
                 break;
             case LP_GC_FIFO_ON:
                 t.fifo_on[c] = true;
@@ -761,17 +810,28 @@ static size_t lp_next(const lp_t *s, const lp_rules_t *r, lp_t *out) {
     return n;
 }
 
+typedef struct {
+    // States in which core c collects while the other core, parked, waits
+    // for the acknowledgement of its own flash lockout.
+    uint32_t overlap[2];
+    // States in which core c waits for a park while the other core's hard
+    // IRQ waits for core c's lockout acknowledgement.
+    uint32_t irq_vs_wait[2];
+    // States in which core c is between ringing and releasing, with its
+    // own hard IRQ not taken yet and the lockout mutex free: the IRQ is
+    // pending behind the mask.
+    uint32_t irq_held[2];
+} lp_cover_t;
+
 // Explores every interleaving. Returns the number of reachable states in
-// which neither core can move. overlap[c] counts the states in which core c
-// collects while the other core, parked, waits for the acknowledgement of
-// its own flash lockout.
-static int lockout_deadlocks(const lp_rules_t *r, uint32_t overlap[2]) {
+// which neither core can move before both have finished.
+static int lockout_deadlocks(const lp_rules_t *r, lp_cover_t *cover) {
     static uint8_t seen[LP_STATES / 8];
-    static lp_t stack[1u << 16];
+    static lp_t stack[1u << 20];
     memset(seen, 0, sizeof(seen));
+    memset(cover, 0, sizeof(*cover));
     size_t sp = 0;
     int deadlocks = 0;
-    overlap[0] = overlap[1] = 0;
     lp_t start;
     memset(&start, 0, sizeof(start));
     start.fifo_on[0] = start.fifo_on[1] = true;
@@ -781,15 +841,24 @@ static int lockout_deadlocks(const lp_rules_t *r, uint32_t overlap[2]) {
     while (sp > 0) {
         lp_t s = stack[--sp];
         for (int c = 0; c < 2; ++c) {
-            if (s.pc[c] == LP_GC_COLLECT && s.pc[1 - c] == LP_FL_WAIT && s.parked[1 - c]) {
-                overlap[c]++;
+            int p = 1 - c;
+            if (s.pc[c] == LP_GC_COLLECT && s.pc[p] == LP_FL_WAIT && s.parked[p]) {
+                cover->overlap[c]++;
+            }
+            if (s.pc[c] == LP_GC_WAIT && s.irq[p] == LP_IRQ_WAIT) {
+                cover->irq_vs_wait[c]++;
+            }
+            if (s.pc[c] >= LP_GC_WAIT && s.pc[c] <= LP_GC_RELEASE && s.request[p] && s.irq[c] == LP_IRQ_IDLE && s.lockout == 0) {
+                cover->irq_held[c]++;
             }
         }
         lp_t next[16];
         size_t n = lp_next(&s, r, next);
         // A finished core still takes interrupts. A state is stuck when
-        // nothing can move before both cores are done.
-        if (n == 0 && !(s.pc[0] == LP_DONE && s.pc[1] == LP_DONE)) {
+        // nothing can move before both threads are done and no handler is
+        // left halfway.
+        bool finished = s.pc[0] == LP_DONE && s.pc[1] == LP_DONE && !lp_in_handler(&s, 0) && !lp_in_handler(&s, 1);
+        if (n == 0 && !finished) {
             deadlocks++;
         }
         for (size_t i = 0; i < n; ++i) {
@@ -809,21 +878,42 @@ static int lockout_deadlocks(const lp_rules_t *r, uint32_t overlap[2]) {
 }
 
 static void test_park_lockout(void) {
-    uint32_t overlap[2];
-    lp_rules_t adapter = {true, false};
-    CHECK(lockout_deadlocks(&adapter, overlap) == 0);
+    lp_cover_t cover;
+    // The adapter: interrupts masked from the doorbell to the release.
+    lp_rules_t adapter = {LP_GC_RING, LP_GC_RELEASE, false, false, true};
+    CHECK(lockout_deadlocks(&adapter, &cover) == 0);
     // Both directions are reached: each core collects while the other
-    // waits, parked, for the acknowledgement of its flash lockout.
-    CHECK(overlap[0] > 0 && overlap[1] > 0);
-    // Without the FIFO mask the collector can become the lockout victim of
-    // a core that then parks: each waits for the other, and the collector
-    // never reaches its park timeout.
-    lp_rules_t unmasked = {false, false};
-    CHECK(lockout_deadlocks(&unmasked, overlap) > 0);
+    // waits, parked, for the acknowledgement of its flash lockout; each
+    // core waits for a park the other cannot give because its hard IRQ
+    // waits for the collector, and then times out; and each collector holds
+    // off its own hard IRQ while the other core may be parked.
+    CHECK(cover.overlap[0] > 0 && cover.overlap[1] > 0);
+    CHECK(cover.irq_vs_wait[0] > 0 && cover.irq_vs_wait[1] > 0);
+    CHECK(cover.irq_held[0] > 0 && cover.irq_held[1] > 0);
+    lp_rules_t thread_only = adapter;
+    thread_only.irq_flash = false;
+    CHECK(lockout_deadlocks(&thread_only, &cover) == 0);
+    // The previous image: FIFO interrupt off around the park, interrupts
+    // masked only for the collection. Thread flash writes alone pass, but a
+    // hard IRQ that writes flash during the wait or before the release
+    // pushes its request to a parked core and never gets the answer.
+    lp_rules_t previous = {LP_GC_COLLECT, LP_GC_COLLECT, true, false, false};
+    CHECK(lockout_deadlocks(&previous, &cover) == 0);
+    previous.irq_flash = true;
+    CHECK(lockout_deadlocks(&previous, &cover) > 0);
+    // Masking the wait but unmasking before the release is not enough.
+    lp_rules_t early_unmask = adapter;
+    early_unmask.mask_to = LP_GC_COLLECT;
+    CHECK(lockout_deadlocks(&early_unmask, &cover) > 0);
+    // Without any mask during the wait, even thread flash writes deadlock:
+    // the collector can become the lockout victim of a core that then
+    // parks, and it never reaches its park timeout.
+    lp_rules_t unmasked = {LP_GC_COLLECT, LP_GC_COLLECT, false, false, false};
+    CHECK(lockout_deadlocks(&unmasked, &cover) > 0);
     // Re-enabling the FIFO interrupt before the release has the same
-    // effect: the collector takes the parked core's request and spins.
-    lp_rules_t early = {true, true};
-    CHECK(lockout_deadlocks(&early, overlap) > 0);
+    // effect.
+    lp_rules_t early_fifo = {LP_GC_COLLECT, LP_GC_COLLECT, true, true, false};
+    CHECK(lockout_deadlocks(&early_fifo, &cover) > 0);
 }
 
 int main(void) {
