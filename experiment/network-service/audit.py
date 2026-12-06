@@ -131,6 +131,11 @@ def functions(dis_path, wanted):
             insn = insn.split("@")[0].strip()  # literal pool comments carry addresses
             insn = re.sub(r"<([^>+]+)(\+0x[0-9a-f]+)?>", r"<\1>", insn)
             insn = re.sub(r"\b[0-9a-f]{8}\b", "ADDR", insn)
+            # A 32-bit immediate move of a qstr number is movw or, when the
+            # value fits a modified immediate, mov.w. Which one depends on the
+            # number, so both count as one form.
+            if insn.startswith("mov.w ") and "#" in insn:
+                insn = "movw " + insn[len("mov.w "):]
             # Literal loads, address arithmetic and movw/movt carry addresses
             # and qstr numbers, which shift when P07 adds code and qstrs.
             if insn.startswith((".word", "ldr", "adr", "add", "movw", "movt")):
