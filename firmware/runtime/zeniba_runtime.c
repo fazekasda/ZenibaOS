@@ -1719,6 +1719,39 @@ static mp_obj_t zeniba_phase(mp_obj_t slot_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zeniba_phase_obj, zeniba_phase);
 
+// Home belongs to system code, which reads the buttons. A guest callback
+// on core 0 cannot press or take it.
+static void require_system(void) {
+    require_ready();
+    if (cores[0].generation != 0) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("system code only"));
+    }
+}
+
+// press_home(). Latches a Home press in the supervisor (P08). It takes
+// effect once the foreground has no callback outstanding; a full event
+// queue cannot discard it, and repeated presses before then make one request.
+static mp_obj_t zeniba_press_home(void) {
+    require_system();
+    zeniba_sv_press_home();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_press_home_obj, zeniba_press_home);
+
+// take_home() -> int or None. Once a Home press has taken effect, the
+// generation of the foreground it holds (0 if none was live), reported once.
+// The held foreground receives no events until system code replaces or
+// stops it.
+static mp_obj_t zeniba_take_home(void) {
+    require_system();
+    uint32_t generation = 0;
+    if (zeniba_sv_take_home(&generation) != 1) {
+        return mp_const_none;
+    }
+    return mp_obj_new_int_from_uint(generation);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_take_home_obj, zeniba_take_home);
+
 // Returns and clears queued notices as (kind, slot, generation, reason, detail).
 static mp_obj_t zeniba_notices(void) {
     require_ready();
@@ -2074,6 +2107,8 @@ static const mp_rom_map_elem_t zeniba_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_post), MP_ROM_PTR(&zeniba_post_obj) },
     { MP_ROM_QSTR(MP_QSTR_occupant), MP_ROM_PTR(&zeniba_occupant_obj) },
     { MP_ROM_QSTR(MP_QSTR_phase), MP_ROM_PTR(&zeniba_phase_obj) },
+    { MP_ROM_QSTR(MP_QSTR_press_home), MP_ROM_PTR(&zeniba_press_home_obj) },
+    { MP_ROM_QSTR(MP_QSTR_take_home), MP_ROM_PTR(&zeniba_take_home_obj) },
     { MP_ROM_QSTR(MP_QSTR_notices), MP_ROM_PTR(&zeniba_notices_obj) },
     { MP_ROM_QSTR(MP_QSTR_roots), MP_ROM_PTR(&zeniba_roots_obj) },
     { MP_ROM_QSTR(MP_QSTR_current), MP_ROM_PTR(&zeniba_current_obj) },

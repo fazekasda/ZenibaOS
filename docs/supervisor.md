@@ -65,6 +65,8 @@ The adapter must catch Python exceptions before returning to Rust. It must finis
 
 `press_home` sets a latch kept outside the event queues, so a full queue cannot discard it. The latch takes effect once the foreground has no command outstanding, which includes its `start` callback. `take_home` then returns the foreground instance, and that instance stops receiving events. Queued events stay in its queue. The shell either calls `resume_foreground` to deliver them in order (pause on Home) or replaces the app with `launch_foreground` (stop on Home). Repeated presses before the callback returns produce one request.
 
+The C adapter reaches the latch through `zeniba_sv_press_home()` and `zeniba_sv_take_home()`, which writes the held foreground's generation (0 if none was live) and returns 1 once the request has taken effect. System code calls them as `_zeniba.press_home()` and `_zeniba.take_home()` ([lifecycle gate](lifecycle-gate.md#home)).
+
 `take_notice` reports `Started` when `start` returns normally and `Stopped` with the first recorded reason when a slot becomes free. The notice queue holds eight entries. Further notices are dropped and counted by `notices_dropped`. Each instance queues at most eight events. `post_event` returns `Full` beyond that.
 
 ## Host tests

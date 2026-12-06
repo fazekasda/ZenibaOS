@@ -185,7 +185,7 @@ P04 decides how the experiment image is built. To link the board services into i
 4. Choose the ABI. The board services build either way. Only the Rust library constrains it.
 5. Do not call `zb_diag_psram_test` on PSRAM that holds the MicroPython heap.
 
-The vendor stock apps expect the `_input` module and the `st7789` bindings. A MicroPython binding for these interfaces is P04's or P05's call and is not part of this change.
+The vendor stock apps expect the `_input` module and the `st7789` bindings. The P08 lifecycle image follows these steps and binds the services as `_zeniba_board` ([lifecycle gate](lifecycle-gate.md#_zeniba_board)).
 
 ## Bench procedure
 

@@ -335,3 +335,57 @@ fn phase_tracks_stop_handshakes_of_an_owner_and_its_worker() {
         ]
     );
 }
+
+/// P08: Home pressed during a long foreground callback with a full event
+/// queue takes effect only when the callback is acknowledged, holds the
+/// foreground and is reported once. An independent worker keeps running.
+#[test]
+fn home_latched_during_a_long_callback_is_reported_once() {
+    let mut sup = Supervisor::new();
+    assert_eq!(ops::take_home(&mut sup), None);
+    ops::launch_foreground(&mut sup, 1);
+    let fg = start(&mut sup, FG);
+    let (code, worker) = ops::spawn_worker(&mut sup, REQUESTER_SYSTEM, 0, 2);
+    assert_eq!(code, OK);
+    assert_eq!(start(&mut sup, WORKER), worker);
+    for arg in 0..crate::supervisor::EVENT_QUEUE_DEPTH as u32 {
+        assert_eq!(ops::post_event(&mut sup, FG, fg, TICK, arg), OK);
+    }
+    let long = next(&mut sup, FG);
+    assert_eq!(long.kind, COMMAND_EVENT);
+    ops::press_home(&mut sup);
+    ops::press_home(&mut sup);
+    // Not before the callback returns, and the queue stays full.
+    assert_eq!(ops::take_home(&mut sup), None);
+    assert_eq!(ops::post_event(&mut sup, FG, fg, TICK, 99), OK);
+    assert_eq!(ops::post_event(&mut sup, FG, fg, TICK, 99), ERR_FULL);
+    assert_eq!(
+        ops::acknowledge(&mut sup, echo(long, STATUS_CONTINUE, 0)),
+        OK
+    );
+    assert_eq!(ops::next_command(&mut sup, FG), Ok(None));
+    assert_eq!(ops::take_home(&mut sup), Some(fg));
+    assert_eq!(ops::take_home(&mut sup), None);
+    assert_eq!(ops::phase(&sup, FG), PHASE_HELD);
+    assert_eq!(ops::phase(&sup, WORKER), PHASE_RUNNING);
+    // Stop on Home: the replacement waits only for the held foreground.
+    assert_eq!(ops::launch_foreground(&mut sup, 3), (QUEUED, 0));
+    let stop = next(&mut sup, FG);
+    assert_eq!((stop.kind, stop.generation), (COMMAND_STOP, fg));
+    assert_eq!(
+        ops::acknowledge(&mut sup, echo(stop, STATUS_CONTINUE, 0)),
+        OK
+    );
+    let replacement = start(&mut sup, FG);
+    assert_ne!(replacement, fg);
+    assert_eq!(ops::occupant(&sup, WORKER), worker);
+    // Home with no foreground reports generation 0.
+    assert_eq!(
+        ops::stop(&mut sup, REQUESTER_SYSTEM, 0, FG, replacement),
+        OK
+    );
+    let stop = next(&mut sup, FG);
+    ops::acknowledge(&mut sup, echo(stop, STATUS_CONTINUE, 0));
+    ops::press_home(&mut sup);
+    assert_eq!(ops::take_home(&mut sup), Some(0));
+}

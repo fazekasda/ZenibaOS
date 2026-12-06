@@ -184,9 +184,16 @@ class FakeSupervisor:
     generation-checked posts (STALE for a stopped instance), current() bound
     only inside a callback, and stopped notices. Callbacks run synchronously
     in run(); `threaded=True` runs the worker's callbacks on a second thread
-    instead, like core 1."""
+    instead, like core 1.
+
+    It also has the P05 operation table calls the service uses for callback
+    delivery: listen() for the bound instance, signal() from system code,
+    cancel() by the owner, completions that merge until delivered, and
+    handles that go stale when their instance stops."""
 
     DEPTH = 8
+    OPS_PER_SLOT = 8
+    EVENT_OPERATION = 0x8001
 
     def __init__(self, threaded=False):
         self.apps = {}
@@ -203,6 +210,10 @@ class FakeSupervisor:
         self.full = 0
         self.stale = 0
         self.delivered_to = []  # (slot, generation, kind, arg)
+        self.ops = {}  # handle -> [slot, generation, callback, pending]
+        self.next_op = 1
+        self.signals_stale = 0
+        self.ops_delivered = 0
 
     def register(self, ref, factory):
         self.apps[ref] = factory
@@ -225,6 +236,45 @@ class FakeSupervisor:
             self.posted += 1
             self.cond.notify_all()
             return zn.SV_OK
+
+    def listen(self, callback):
+        ctx = self.current()
+        if ctx is None:
+            raise RuntimeError("not inside an instance")
+        with self.cond:
+            if sum(1 for o in self.ops.values() if o[0] == ctx[0]) >= self.OPS_PER_SLOT:
+                raise RuntimeError("too many operations")
+            handle = self.next_op
+            self.next_op += 1
+            self.ops[handle] = [ctx[0], ctx[1], callback, False]
+            return handle
+
+    def cancel(self, handle):
+        ctx = self.current()
+        with self.cond:
+            o = self.ops.get(handle)
+            if o is None or ctx != (o[0], o[1]):
+                return False
+            del self.ops[handle]
+            return True
+
+    def signal(self, handle):
+        with self.cond:
+            o = self.ops.get(handle)
+            if o is None:
+                self.signals_stale += 1
+                return False
+            if not o[3]:
+                # The runtime keeps a ready operation until its post fits the
+                # instance's queue, so a completion is never dropped as full.
+                o[3] = True
+                self.queues[o[0]].append((o[1], self.EVENT_OPERATION, handle))
+                self.cond.notify_all()
+            return True
+
+    def operations(self, slot):
+        with self.cond:
+            return sum(1 for o in self.ops.values() if o[0] == slot)
 
     def spawn_worker(self, ref):
         return self._launch(1, ref)
@@ -253,6 +303,8 @@ class FakeSupervisor:
             self.generation[slot] = 0
             self.instances[slot] = None
             self.queues[slot] = []
+            # Stop cancels every operation of the instance: its handles go stale.
+            self.ops = {h: o for h, o in self.ops.items() if o[0] != slot}
         self.notes.append((2, slot, generation, 1, 0))
         return zn.SV_OK
 
@@ -275,6 +327,17 @@ class FakeSupervisor:
             app = self.instances[slot]
             if g != self.generation[slot] or app is None:
                 return True
+            if kind == self.EVENT_OPERATION:
+                o = self.ops.get(arg)
+                if o is None or (o[0], o[1]) != (slot, g):
+                    return True  # stale: never reaches guest code
+                o[3] = False
+                callback = o[2]
+                self.ops_delivered += 1
+        if kind == self.EVENT_OPERATION:
+            self.delivered_to.append((slot, g, kind, arg))
+            self._call(slot, g, callback, (slot, g), arg)
+            return True
         self.delivered_to.append((slot, g, kind, arg))
         self._call(slot, g, app.on_event, (slot, g), kind, arg)
         return True

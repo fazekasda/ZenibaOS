@@ -322,12 +322,12 @@ class Fixture:
         self.dirs = [root]
 
     @classmethod
-    def reserve(cls, parent="", rand=random32):
+    def reserve(cls, parent="", rand=random32, prefix=FIXTURE_PREFIX):
         """Creates a fresh fixture directory under `parent`. Raises OSError,
         having created nothing, if every candidate name exists or the
-        filesystem refuses."""
+        filesystem refuses. P08 passes its own `prefix`."""
         for _ in range(FIXTURE_ATTEMPTS):
-            root = "%s%s%08x" % (parent, FIXTURE_PREFIX, rand())
+            root = "%s%s%08x" % (parent, prefix, rand())
             try:
                 os.mkdir(root)
             except OSError as e:
@@ -389,14 +389,15 @@ class Fixture:
         return left
 
 
-def earlier_fixtures(parent=""):
+def earlier_fixtures(parent="", prefix=FIXTURE_PREFIX):
     """Fixture directories of earlier runs. This run leaves them alone."""
     try:
         names = os.listdir(parent or "/")
     except OSError:
         return []
-    prefix = FIXTURE_PREFIX[1:]
-    return sorted(n for n in names if n == "p05" or n.startswith(prefix))
+    old = prefix[1:-1]
+    prefix = prefix[1:]
+    return sorted(n for n in names if n == old or n.startswith(prefix))
 
 
 # ---- system helpers ----

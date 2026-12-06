@@ -211,6 +211,20 @@ pub mod ops {
             .map_or(0, |info| info.id.generation)
     }
 
+    /// Latches a Home press. It takes effect once the foreground has no
+    /// callback outstanding, and a full event queue cannot discard it.
+    pub fn press_home(sup: &mut Supervisor) {
+        sup.press_home();
+    }
+
+    /// The Home request once it has taken effect: `Some` with the held
+    /// foreground's generation, or `Some(0)` if no foreground was live.
+    /// `None` while no request is ready. Each request is reported once.
+    pub fn take_home(sup: &mut Supervisor) -> Option<u32> {
+        sup.take_home()
+            .map(|home| home.foreground.map_or(0, |id| id.generation))
+    }
+
     /// The slot's `PHASE_*` value, or `ERR_ARGUMENT`.
     pub fn phase(sup: &Supervisor, slot: u8) -> i32 {
         let Some(slot) = Slot::from_raw(slot) else {
@@ -360,6 +374,28 @@ mod exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn zeniba_sv_phase(slot: u8) -> i32 {
         ops::phase(supervisor(), slot)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zeniba_sv_press_home() {
+        ops::press_home(supervisor());
+    }
+
+    /// Writes the held foreground's generation (0 if none was live) and
+    /// returns 1 once a Home press has taken effect, or returns 0.
+    ///
+    /// # Safety
+    /// `generation` must be valid for a `u32` write.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn zeniba_sv_take_home(generation: *mut u32) -> i32 {
+        match ops::take_home(supervisor()) {
+            Some(id) => {
+                // SAFETY: guaranteed by the caller.
+                unsafe { generation.write(id) };
+                1
+            }
+            None => 0,
+        }
     }
 }
 
