@@ -21,14 +21,35 @@
 #error "the ZenibaOS loader needs the compiler and the VFS"
 #endif
 
-// The package root of each slot's instance (a str) and its module cache (a
-// dict from full module name to module). Both are MP_OBJ_NULL while the slot
-// has no context. Only the slot's own dispatcher writes them.
+// The package root of each slot's instance (a str), its module cache (a
+// dict from full module name to module) and its owner token. All three are
+// MP_OBJ_NULL while the slot has no context. Only the slot's own dispatcher
+// writes them.
 MP_REGISTER_ROOT_POINTER(mp_obj_t zeniba_pkg_root[2]);
 MP_REGISTER_ROOT_POINTER(mp_obj_t zeniba_pkg_modules[2]);
+MP_REGISTER_ROOT_POINTER(mp_obj_t zeniba_pkg_owner[2]);
 
 #define ROOT(slot) (MP_STATE_VM(zeniba_pkg_root)[slot])
 #define CACHE(slot) (MP_STATE_VM(zeniba_pkg_modules)[slot])
+#define OWNER(slot) (MP_STATE_VM(zeniba_pkg_owner)[slot])
+
+// Every context gets a new owner token, an object of this type with no
+// contents. Each module the context creates stores it in its globals under
+// __zeniba_owner__ before any of its code runs. The token is compared by
+// identity, so a context that reuses a slot, another instance of the same
+// package and an instance whose root shares a prefix all have different
+// tokens. A token stays alive as long as a module that carries it, so its
+// address is never reused while one of those modules can still run.
+static MP_DEFINE_CONST_OBJ_TYPE(zl_owner_type, MP_QSTR___zeniba_owner__, MP_TYPE_FLAG_NONE);
+
+// Modules of each slot whose load() is running, innermost first. The nodes
+// live on load()'s stack. Only the slot's own dispatcher imports for the slot.
+typedef struct zl_loading {
+    mp_obj_t module;
+    struct zl_loading *next;
+} zl_loading_t;
+
+static zl_loading_t *loading[ZL_SLOTS];
 
 #define READ_CHUNK 512
 
@@ -158,13 +179,39 @@ static void locked_read(uint8_t slot, const char *path, size_t path_len, vstr_t 
 
 // ---- loading ----
 
-static mp_obj_t new_module(qstr name) {
+static mp_obj_t new_module(uint8_t slot, qstr name) {
     mp_module_context_t *o = m_new_obj(mp_module_context_t);
     memset(o, 0, sizeof(*o));
     o->module.base.type = &mp_type_module;
     o->module.globals = MP_OBJ_TO_PTR(mp_obj_new_dict(MICROPY_MODULE_DICT_SIZE));
-    mp_obj_dict_store(MP_OBJ_FROM_PTR(o->module.globals), MP_OBJ_NEW_QSTR(MP_QSTR___name__), MP_OBJ_NEW_QSTR(name));
+    mp_obj_t g = MP_OBJ_FROM_PTR(o->module.globals);
+    mp_obj_dict_store(g, MP_OBJ_NEW_QSTR(MP_QSTR___name__), MP_OBJ_NEW_QSTR(name));
+    mp_obj_dict_store(g, MP_OBJ_NEW_QSTR(MP_QSTR___zeniba_owner__), OWNER(slot));
     return MP_OBJ_FROM_PTR(o);
+}
+
+static bool is_loading(uint8_t slot, mp_obj_t module) {
+    for (const zl_loading_t *l = loading[slot]; l != NULL; l = l->next) {
+        if (l->module == module) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Removes the parent's binding `level` if it is `module`.
+static void detach(mp_obj_t outer, qstr level, mp_obj_t module) {
+    if (outer == MP_OBJ_NULL || !mp_obj_is_type(outer, &mp_type_module)) {
+        return;
+    }
+    mp_map_t *g = &mp_obj_module_get_globals(outer)->map;
+    if (g->is_fixed) {
+        return;
+    }
+    mp_map_elem_t *e = mp_map_lookup(g, MP_OBJ_NEW_QSTR(level), MP_MAP_LOOKUP);
+    if (e != NULL && e->value == module) {
+        mp_map_lookup(g, MP_OBJ_NEW_QSTR(level), MP_MAP_LOOKUP_REMOVE_IF_FOUND);
+    }
 }
 
 #if MICROPY_PERSISTENT_CODE_LOAD
@@ -235,12 +282,16 @@ static bool find_source(vstr_t *path) {
 // Creates module `full`, enters it in the cache before running any of its
 // code, so a circular import finds the partly initialised module, and runs
 // it. A package directory gets __path__ and runs its __init__ if present.
-// If loading raises, the module leaves the cache again and the exception
-// propagates; modules it imported successfully stay.
-static mp_obj_t load(uint8_t slot, qstr full, vstr_t *path, bool is_dir) {
+// While it runs the module is listed in loading[slot], and attach() never
+// binds it to a parent. If loading raises, the module leaves the cache, and
+// the parent `outer` if it is bound there as `level`, and the exception
+// propagates. Modules it imported successfully stay.
+static mp_obj_t load(uint8_t slot, qstr full, vstr_t *path, bool is_dir, mp_obj_t outer, qstr level) {
     mp_obj_t cache = CACHE(slot);
-    mp_obj_t module = new_module(full);
+    mp_obj_t module = new_module(slot, full);
     mp_obj_dict_store(cache, MP_OBJ_NEW_QSTR(full), module);
+    zl_loading_t self = {module, loading[slot]};
+    loading[slot] = &self;
     nlr_buf_t nlr;
     if (nlr_push(&nlr) == 0) {
         if (is_dir) {
@@ -254,13 +305,20 @@ static mp_obj_t load(uint8_t slot, qstr full, vstr_t *path, bool is_dir) {
         }
         nlr_pop();
     } else {
+        if (loading[slot] == &self) {
+            loading[slot] = self.next;
+        }
         mp_map_t *map = mp_obj_dict_get_map(cache);
         mp_map_elem_t *e = mp_map_lookup(map, MP_OBJ_NEW_QSTR(full), MP_MAP_LOOKUP);
         if (e != NULL && e->value == module) {
             mp_map_lookup(map, MP_OBJ_NEW_QSTR(full), MP_MAP_LOOKUP_REMOVE_IF_FOUND);
         }
+        detach(outer, level, module);
         stats[slot].rollbacks++;
         nlr_jump(nlr.ret_val);
+    }
+    if (loading[slot] == &self) {
+        loading[slot] = self.next;
     }
     stats[slot].loaded++;
     return module;
@@ -273,9 +331,11 @@ static mp_obj_t load(uint8_t slot, qstr full, vstr_t *path, bool is_dir) {
 // would leave the new parent without the attribute. The submodule keeps its
 // identity. A name the package bound itself, in its __init__ or later, is
 // never overwritten, and a parent that is not a package of this instance (no
-// __path__ in its own globals) is left alone.
-static void attach(mp_obj_t outer, qstr level, mp_obj_t module) {
-    if (!mp_obj_is_type(outer, &mp_type_module)) {
+// __path__ in its own globals) is left alone. A submodule that is still
+// loading, reached through a circular import, is returned but not bound: as
+// in CPython, the parent gets it only once it has loaded.
+static void attach(uint8_t slot, mp_obj_t outer, qstr level, mp_obj_t module) {
+    if (!mp_obj_is_type(outer, &mp_type_module) || is_loading(slot, module)) {
         return;
     }
     mp_map_t *g = &mp_obj_module_get_globals(outer)->map;
@@ -300,7 +360,7 @@ static mp_obj_t import_level(uint8_t slot, qstr full, qstr level, mp_obj_t outer
     if (e != NULL) {
         stats[slot].cache_hits++;
         if (outer != MP_OBJ_NULL) {
-            attach(outer, level, e->value);
+            attach(slot, outer, level, e->value);
         }
         return e->value;
     }
@@ -344,36 +404,21 @@ static mp_obj_t import_level(uint8_t slot, qstr full, qstr level, mp_obj_t outer
         #endif
         not_found(slot, full);
     }
-    mp_obj_t module = load(slot, full, &path, is_dir);
+    mp_obj_t module = load(slot, full, &path, is_dir, outer, level);
     if (outer != MP_OBJ_NULL) {
         mp_store_attr(outer, level, module);
     }
     return module;
 }
 
-// Whether `globals`, named `name`, are those of a module of this instance:
-// the cached module of that name, or a module that a failed import removed
-// from the cache. Code of such a detached module stays reachable through
-// modules that imported it during a circular import, and its __file__ lies
-// inside the package root.
-static bool owns_globals(uint8_t slot, mp_map_t *g, mp_obj_t globals, mp_obj_t name) {
-    mp_map_elem_t *own = mp_map_lookup(mp_obj_dict_get_map(CACHE(slot)), name, MP_MAP_LOOKUP);
-    if (own != NULL && mp_obj_is_type(own->value, &mp_type_module)
-        && MP_OBJ_FROM_PTR(mp_obj_module_get_globals(own->value)) == globals) {
-        return true;
-    }
-    #if MICROPY_MODULE___FILE__
-    mp_map_elem_t *f = mp_map_lookup(g, MP_OBJ_NEW_QSTR(MP_QSTR___file__), MP_MAP_LOOKUP);
-    if (f != NULL && mp_obj_is_str(f->value)) {
-        size_t root_len, file_len;
-        const char *root = root_str(slot, &root_len);
-        const char *file = mp_obj_str_get_data(f->value, &file_len);
-        return file_len > root_len + 1 && memcmp(file, root, root_len) == 0 && file[root_len] == '/';
-    }
-    #else
-    (void)g;
-    #endif
-    return false;
+// Whether globals `g` are those of a module this instance's context
+// created: a cached module, or one that a failed import removed from the
+// cache. Code of such a detached module stays reachable through modules that
+// imported it during a circular import. Modules of an earlier instance in
+// the same slot and of another instance carry another owner token.
+static bool owns_globals(uint8_t slot, mp_map_t *g) {
+    mp_map_elem_t *e = mp_map_lookup(g, MP_OBJ_NEW_QSTR(MP_QSTR___zeniba_owner__), MP_MAP_LOOKUP);
+    return e != NULL && OWNER(slot) != MP_OBJ_NULL && e->value == OWNER(slot);
 }
 
 // Turns a relative import into an absolute one, as builtinimport.c's
@@ -385,7 +430,7 @@ static qstr resolve_relative(uint8_t slot, mp_int_t level, const char *name, siz
     }
     mp_map_t *g = mp_obj_dict_get_map(globals);
     mp_map_elem_t *e = mp_map_lookup(g, MP_OBJ_NEW_QSTR(MP_QSTR___name__), MP_MAP_LOOKUP);
-    if (e == NULL || !mp_obj_is_str(e->value) || !owns_globals(slot, g, globals, e->value)) {
+    if (e == NULL || !mp_obj_is_str(e->value) || !owns_globals(slot, g)) {
         mp_raise_msg(&mp_type_ImportError, MP_ERROR_TEXT("can't perform relative import"));
     }
     size_t cur_len;
@@ -466,6 +511,8 @@ void zl_reset(void) {
     for (size_t i = 0; i < ZL_SLOTS; ++i) {
         ROOT(i) = MP_OBJ_NULL;
         CACHE(i) = MP_OBJ_NULL;
+        OWNER(i) = MP_OBJ_NULL;
+        loading[i] = NULL;
     }
     memset(stats, 0, sizeof(stats));
 }
@@ -480,8 +527,11 @@ void zl_context_new(uint8_t slot, mp_obj_t root) {
         mp_raise_ValueError(MP_ERROR_TEXT("invalid package root"));
     }
     mp_obj_t cache = mp_obj_new_dict(0);
+    mp_obj_base_t *owner = mp_obj_malloc(mp_obj_base_t, &zl_owner_type);
     ROOT(slot) = mp_obj_new_str(s, len);
     CACHE(slot) = cache;
+    OWNER(slot) = MP_OBJ_FROM_PTR(owner);
+    loading[slot] = NULL;
     stats[slot].contexts++;
 }
 
@@ -516,7 +566,7 @@ mp_obj_t zl_load_entry(uint8_t slot, mp_obj_t entry) {
     if (locked_stat(vstr_null_terminated_str(&path)) != MP_IMPORT_STAT_FILE) {
         not_found(slot, name);
     }
-    return load(slot, name, &path, false);
+    return load(slot, name, &path, false, MP_OBJ_NULL, MP_QSTRnull);
 }
 
 void zl_teardown(uint8_t slot) {
@@ -528,6 +578,8 @@ void zl_teardown(uint8_t slot) {
     }
     CACHE(slot) = MP_OBJ_NULL;
     ROOT(slot) = MP_OBJ_NULL;
+    OWNER(slot) = MP_OBJ_NULL;
+    loading[slot] = NULL;
 }
 
 mp_obj_t zl_resolve(uint8_t slot, mp_obj_t name) {

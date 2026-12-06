@@ -200,6 +200,29 @@ if not flag.FAILED.get("sp"):
 write("tree/sp/m.py", "from . import k\n")
 write("tree/sp/k.py", "import sp\nPKG = sp\ndef late():\n    from . import n\n    return n\n")
 write("tree/sp/n.py", "N = 6\n")
+# A submodule that imports itself through its parent with `from` and then
+# raises. The circular import returns the partly initialised module, which
+# is never bound to the parent. `pc.child` always raises, `pd.child` once.
+write("tree/pc/__init__.py", "")
+write("tree/pc/child.py", """
+from pc import child
+import counter
+counter.TOUCHED.append(child)
+raise OSError("pc.child")
+""")
+write("tree/pd/__init__.py", "")
+write("tree/pd/child.py", """
+from pd import child as ME
+import flag
+if not flag.FAILED.get("pd"):
+    flag.FAILED["pd"] = True
+    raise OSError("pd.child first attempt")
+""")
+# Fails on every import and holds 8 KiB, and a circular pair whose failing
+# half holds 8 KiB and stays reachable from the cached half.
+write("tree/gbig.py", "BIG = bytearray(8192)\nraise OSError('gbig')\n")
+write("tree/gca.py", "import gcb\nBIG = bytearray(8192)\nraise OSError('gca')\n")
+write("tree/gcb.py", "import gca\nPEER = gca\ndef late():\n    from . import gbig\n")
 write("tree/json.py", "SHADOW = True\n")
 write("tree/gc.py", "SHADOW = True\n")
 write("tree/entry_fails.py", "import counter\nraise KeyError('entry')\n")
@@ -363,6 +386,41 @@ def test_imports():
         sp = __import__("sp")
         check("sp retried", sp is mods["sp"] and sp is not sk.PKG and sp.m is mods["sp.m"] and sp.m.k is sk)
         check("submodule relative import after retry", sk.late().N == 6 and sk.late() is mods["sp.n"])
+        # `from pc import child` inside pc.child gets the partly initialised
+        # module but does not bind it to `pc`, and the failure leaves `pc`
+        # without it, so the next import runs pc.child again.
+        pc = __import__("pc")
+        check("pc.child raises", raises(OSError, __import__, "pc.child"))
+        check("pc.child rolled back", "pc.child" not in mods and mods["pc"] is pc)
+        seen = mods["counter"].TOUCHED[-1]
+        check("pc.child saw itself during the cycle", type(seen).__name__ == "module"
+              and seen.__name__ == "pc.child")
+        check("failed pc.child not bound to pc", not hasattr(pc, "child"))
+        runs = len(mods["counter"].TOUCHED)
+
+        def from_pc():
+            from pc import child  # noqa: F401
+
+        check("from pc import child reruns", raises(OSError, from_pc))
+        check("pc.child ran again", len(mods["counter"].TOUCHED) == runs + 1
+              and mods["counter"].TOUCHED[-1] is not seen)
+        check("pc still without child", not hasattr(pc, "child") and "pc.child" not in mods)
+        # pd.child succeeds on the retry, which binds the new module.
+        pd = __import__("pd")
+        check("pd.child raises", raises(OSError, __import__, "pd.child"))
+        check("failed pd.child not bound to pd", not hasattr(pd, "child") and "pd.child" not in mods)
+        from pd import child as pdc
+        check("pd.child retried", pdc is mods.get("pd.child") and pd.child is pdc and pdc.ME is pdc)
+        # Repeated failed imports leave nothing behind.
+        gc.collect()
+        free_before = gc.mem_free()
+        failed = 0
+        for _ in range(40):
+            failed += raises(OSError, __import__, "gbig")
+        gc.collect()
+        grown = free_before - gc.mem_free()
+        check("repeated failures raise", failed == 40 and "gbig" not in mods)
+        check("repeated failures collected", grown < 16 * 1024, "heap grew by %d" % grown)
         # Built-ins: non-extensible first, then the package, then extensible.
         import gc as g  # noqa: F811
         check("non-extensible built-in wins", not hasattr(g, "SHADOW"))
@@ -399,23 +457,85 @@ def test_imports():
     check("bad root dots", raises(ValueError, zl.new, WORKER, BASE + "/../x"))
     check("bad root slash", raises(ValueError, zl.new, WORKER, BASE + "/tree/"))
     check("no context", raises(RuntimeError, zl.entry, WORKER, "main.py"))
-    # Code of another instance's package never imports relative to it, also
-    # when that instance's root is a string prefix of the package's.
+    # Code of another instance never imports relative to its own package in
+    # the calling instance: not for another package, an instance whose root
+    # is a string prefix of the package's, or another instance of the same
+    # package. Both cached and detached package code are refused.
     late = zl.modules(FG)["rp"].late
-    for root in (BASE + "/pkgb", BASE + "/tre"):
+    detached_late = zl.modules(FG)["rp.m"].PKG.late
+    for root in (BASE + "/pkgb", BASE + "/tre", BASE + "/tree"):
         zl.new(WORKER, root)
         zl.bind(WORKER)
         try:
-            check("foreign relative import refused " + root[len(BASE):], raises(ImportError, late))
+            name = root[len(BASE):]
+            check("foreign relative import refused " + name, raises(ImportError, late))
+            check("foreign detached relative import refused " + name, raises(ImportError, detached_late))
         finally:
             zl.bind(None)
-        check("foreign relative import loaded nothing", len(zl.modules(WORKER)) == 0)
+        check("foreign relative import loaded nothing " + name, len(zl.modules(WORKER)) == 0,
+              list(zl.modules(WORKER).keys()))
         zl.teardown(WORKER)
+
+
+def test_owner():
+    # A context created later in the same slot, with the same root, is a new
+    # instance: relative imports of the old one's code are refused and load
+    # nothing into the new cache, also after collections.
+    zl.reset()
+    zl.new(FG, BASE + "/tree")
+    zl.bind(FG)
+    try:
+        check("rp raises once", raises(OSError, __import__, "rp"))
+        old = zl.modules(FG)
+        late = old["rp.m"].LATE  # detached package code
+        cached_late = __import__("rp").late
+        check("own detached relative import", late() is old["rp.n"])
+    finally:
+        zl.bind(None)
+    zl.teardown(FG)
+    old = None
+    gc.collect()
+    zl.new(FG, BASE + "/tree")
+    gc.collect()
+    zl.bind(FG)
+    try:
+        check("reused slot refuses detached code", raises(ImportError, late))
+        check("reused slot refuses cached code", raises(ImportError, cached_late))
+        check("reused slot loaded nothing", len(zl.modules(FG)) == 0, list(zl.modules(FG).keys()))
+        # The new instance has its own `flag`, so its `rp` fails once too.
+        check("reused slot runs its own rp", raises(OSError, __import__, "rp"))
+        own = __import__("rp.n")
+        check("reused slot imports its own", own is zl.modules(FG)["rp"] and own.n.N == 5)
+    finally:
+        zl.bind(None)
+    zl.teardown(FG)
+    # Contexts that each leave a detached module reachable from a cached one
+    # are collected with their owner tokens once they are torn down.
+    late = cached_late = own = None
+    gc.collect()
+    free_before = gc.mem_free()
+    refused = 0
+    for _ in range(30):
+        zl.new(FG, BASE + "/tree")
+        zl.bind(FG)
+        try:
+            raises(OSError, __import__, "gca")
+            gcb = zl.modules(FG)["gcb"]
+            refused += "gca" not in zl.modules(FG) and len(gcb.PEER.BIG) == 8192
+        finally:
+            zl.bind(None)
+        zl.teardown(FG)
+        gcb = None
+        gc.collect()
+    grown = free_before - gc.mem_free()
+    check("detached modules of torn down contexts", refused == 30)
+    check("torn down contexts collected", grown < 24 * 1024, "heap grew by %d" % grown)
 
 
 test_same_package_pair()
 test_identical_names()
 test_imports()
+test_owner()
 zl.reset()
 if failures:
     print("host_loader: %d failures" % len(failures))
