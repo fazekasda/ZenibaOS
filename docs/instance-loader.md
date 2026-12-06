@@ -42,6 +42,8 @@ Anything else raises `ImportError`. An instance never sees `sys.modules`, `sys.p
 
 A directory is a package: it gets `__path__` and runs its `__init__` if present. Relative imports work inside a package and fail beyond the top level. A module enters the cache before any of its code runs, so a circular import finds the partly initialised module, as in CPython. If loading raises, that module leaves the cache again and the exception propagates. Modules it imported successfully stay, and the next import runs it again. A failed submodule is not attached to its parent package.
 
+A package whose `__init__` raises after importing a submodule leaves the cache, but the submodule stays. The next import creates a new package module, and its submodule imports are answered from the cache. Whenever the cache answers a submodule import, the loader binds the cached module to the parent package if the parent has no attribute of that name yet. So after a retry `p.child` is the same `child` module object the first attempt loaded, at every level of a nested package and through circular imports. A name the package binds itself is never overwritten.
+
 Module names must be identifiers. Each loaded module records `__file__`. Sources and `.mpy` files are read whole into the heap, at most 64 KiB each.
 
 ## Package files
@@ -80,16 +82,25 @@ A Stop is answered between callbacks. The supervisor sends it after the instance
 
 The slot is reused only after the Stop is acknowledged. A Launch that still finds operations or a context in its slot releases them first and counts the operations in `ops_cancelled`. `_zeniba.roots()` reports a slot as holding roots while any of the four remain.
 
+A soft reset ends every instance without a Stop. The operation table closes with the VM, not at the next `_zeniba.init()`. `zeniba_soft_reset_begin()` calls `zo_shutdown()` right after core 1 has stopped, and `mp_thread_deinit()` and `zeniba_vm_ready()` call it again, each before they clear the operation callbacks and the other roots. Under the table lock, `zo_shutdown()` makes every live handle of both slots stale and closes the table. With the lock released it then passes each of those handles to the native cancel hook. As a result:
+
+- a native completion that races the reset, or arrives at any time before the next `init()`, finds a stale handle. `zo_signal()` returns `ZO_STALE` and counts it.
+- an event already queued for an old handle is dropped at delivery.
+- old-VM Python that still runs, such as a callback that `mp_usbd_deinit()` dispatches, and the hook itself cannot open an operation. `zo_open()` returns `ZO_CLOSED`, and `after()` and `listen()` raise `RuntimeError`.
+- the hook hears about each handle once. The later calls find nothing live.
+
+`init()` calls `zo_reset()`, which passes anything still live to the hook, clears the counters and opens the table. The table starts closed at power-on.
+
 ## Shared contract for native services
 
 P07's network service and later native services complete operations through this table instead of posting events themselves:
 
 - Open the transfer's entry with `zo_open(slot, generation, ZO_KIND_NATIVE, &handle)` for the instance bound to the calling thread, and root its Python callback in the slot's callback array, as `open_operation()` in `zeniba_runtime.c` does for `listen()`. Expose that through the runtime rather than a second table.
 - Report a completion with `zo_signal(handle)`. `ZO_STALE` means the instance cancelled or stopped. The service then releases its own resources and reports nothing.
-- Register one cancel hook at boot with `zo_set_cancel_hook(fn, ctx)`. `zo_reset()` keeps it. A Stop calls it for each live handle of the stopping slot, on that slot's dispatcher thread, which may be either core, with the table lock released and no guest code running. The hook must not allocate on the MicroPython heap or block. It marks the native work aborted and lets the service release it from its own context.
+- Register one cancel hook at boot with `zo_set_cancel_hook(fn, ctx)`. `zo_reset()` keeps it. It runs with the table lock released and no guest code running, once for each live handle that ends without the instance closing it. A Stop calls it for the stopping slot's handles on that slot's dispatcher thread, which may be either core. A soft reset calls it for both slots' handles on core 0 after core 1 has stopped and before the old heap is swept. `init()` calls it for anything still live. The hook must not allocate on the MicroPython heap or block. It marks the native work aborted and lets the service release it from its own context. A completion it reports later gets `ZO_STALE`.
 - Keep transfer data out of the event. The event carries the handle only, and the callback reads results through the service.
 
-The table holds no heap pointers and its lock is the mailbox spin lock, so `zo_signal()` is safe from core 0 system code and service callbacks outside interrupt context.
+The table holds no heap pointers and its lock is the mailbox spin lock, so `zo_signal()` is safe from core 0 system code and service callbacks outside interrupt context. Before the first `init()` claims that spin lock, core 1 has never run, and the lock masks core 0's interrupts instead.
 
 ## Instrumentation
 
@@ -106,13 +117,16 @@ The table holds no heap pointers and its lock is the mailbox spin lock, so `zo_s
 
 ## Host tests
 
-`runtime-host-abi` now runs a fourth program, `host_ops`. It plays core 0's posting loop and both dispatchers against the host build of the supervisor. It covers handle staleness and reuse, one-shot and periodic timers with coalescing, a full event queue that leaves operations ready for the next pass, and a foreground replaced while two completions are queued. The cancel hook sees both handles, the replacement's entry reuses the index with a new handle, a late native signal is detached, posts with the old generation or a forged handle never reach guest code, and the worker's operations keep completing.
+`runtime-host-abi` now runs a fourth program, `host_ops`. It plays core 0's posting loop and both dispatchers against the host build of the supervisor. It covers handle staleness and reuse, one-shot and periodic timers with coalescing, a full event queue that leaves operations ready for the next pass, and a foreground replaced while two completions are queued. The cancel hook sees both handles, the replacement's entry reuses the index with a new handle, a late native signal is detached, posts with the old generation or a forged handle never reach guest code, and the worker's operations keep completing. A soft reset with three completions queued passes each of the four live handles to the hook once, with the lock released, while the hook itself tries to open an operation and to complete its handle. Both are refused. Late signals, opens, arms and closes all fail, the queued completions reach no guest code, and repeated shutdowns cancel nothing twice. After the next `init()` the old handles stay stale against the new instance in the same table entry, and an `init()` without a soft reset passes the new live handle to the hook once. The table refuses opens before the first `init()`.
 
 `runtime-host-loader` builds the unix port from the pinned MicroPython source with a variant that routes every import through `zeniba_import`, as the badge does, and runs [`test_loader.py`](../firmware/runtime/tests/unix/test_loader.py):
 
 - **Same-package pair.** Two slots load one package, and its helper module keeps a list. Each slot gets its own helper object and list. The foreground is then replaced 60 times with collections in between. Every new instance starts with an empty helper, the worker's list keeps all 62 values and its module object is unchanged, and the heap does not grow by the 16 KiB each old instance held.
 - **Identical names.** Two packages each have `helper.py`, `asset.txt` and `assets/icon.bin`. Each instance imports and reads its own. Nine escaping or malformed names are refused and counted, and reads outside a callback raise.
 - **Imports.** Circular imports with a partly initialised module, nested packages, `from` imports of submodules and relative siblings, `__path__` and `__file__`. A module that raises, a syntax error, a failure caught by its importer, a failing circular pair and a relative import beyond the top are all rolled back and rerun on the next import. Non-extensible built-ins win over a package file, a package file shadows an extensible one, and `sys.path` is invisible. Unbound code uses the default importer and `sys.modules`, which hold no instance module. Precompiled `.mpy`, the 64 KiB read limit, entry and root validation. The files lock is never held while module code runs.
+- **Failed package retry.** `pfail/__init__.py` imports `.child` and raises on the first attempt only. The package leaves the cache and `pfail.child` stays. Importing `pfail.child` again reruns the package, and `pfail.child` is the module object from the first attempt. A nested and circular variant, where `qfail.sub.leaf` imports its partly initialised ancestor and `qfail/__init__.py` rebinds one of its own submodule names, reattaches `qfail.sub` and keeps the package's own binding.
+
+The same check then runs [`test_p05_fixture.py`](../firmware/runtime/tests/unix/test_p05_fixture.py) against the experiment's package fixture in a scratch directory that already holds an old `p05` with user files and a `p05-deadbeef` whose name the first random draw collides with. The fixture skips the collision, writes every package file into a fresh directory and removes exactly what it wrote. A file someone else put inside its directory survives cleanup together with the directories leading to it. A run that fails part way removes its partial files, and the retry gets its own directory. A run that finds every candidate name taken, or a missing parent, refuses with `OSError` before creating anything, and an existing directory or file at a fixture path is never overwritten. After every case the foreign entries and their contents are unchanged.
 
 ## Static evidence
 
@@ -120,17 +134,20 @@ Observed on 6 December 2026 with Nix on x86_64-linux, sandbox enabled, at the he
 
 | Artifact | SHA-256 |
 | --- | --- |
-| `zenibaos-p05-experiment.uf2` | `a799e8170e2d6c33b960d38489e60badabc26704e1672a1f527195b0db0ef313` |
-| `zenibaos-p05-experiment.elf` | `0fb80d3d97b8378ad33f0b8e210b1efec96bb0cb52ea853c5a64b7aaace7b851` |
+| `zenibaos-p05-experiment.uf2` | `8d1c5f332e6f1969c9e2f8e75ab771ee7288877c34bc781e4e0caf2a17a3d8eb` |
+| `zenibaos-p05-experiment.elf` | `a1f2403493f5f621840fab110aaf6cb5f6076c26d32003fc7ac15df08abad780` |
+| `zenibaos-p04-experiment.uf2` | `a7b4a7e573100c8606f59e6f5cfdffa5f07d9243143dc325377cb60823b142be` |
+| `zenibaos-p04-experiment.elf` | `025b4a5a52ac18bb0183517a0bb7a494f20d7464631c1d578931d0bfbde330a4` |
 
-The LED image `zenibaos.uf2` is unchanged at `3d38ae8137a87ec97cf88bcf1f13fb9aefa43e175a03720762ab8be3933f7c56`. The P04 image now links the loader too, so its digest changed (see [threaded VM](threaded-vm.md#static-evidence)).
+The LED image `zenibaos.uf2` is unchanged at `3d38ae8137a87ec97cf88bcf1f13fb9aefa43e175a03720762ab8be3933f7c56`. The P04 image links the loader too, so it no longer matches the digests recorded at the P04 merge in [threaded VM](threaded-vm.md#static-evidence). Its P04 audit still passes. The binary ends come from each audit's `picotool.txt` and the SRAM figures from its `memory.txt`.
 
-| Fact | P04 experiment at P04 | P05 experiment |
-| --- | --- | --- |
-| Binary end | `0x101575dc` | `0x10158580`, below ROMFS at `0x10200000` |
-| Static SRAM | 485,216 bytes, ends `0x20076760` | 485,768 bytes, ends `0x20076988` |
+| Fact | P04 experiment at the P04 merge | P04 experiment now | P05 experiment |
+| --- | --- | --- | --- |
+| Binary end | `0x101575dc` | `0x10158dc0` | `0x10158c78`, below ROMFS at `0x10200000` |
+| Static SRAM | 485,216 bytes, ends `0x20076760` | 485,768 bytes, ends `0x20076988` | 485,768 bytes, ends `0x20076988` |
+| Adapter and supervisor SRAM | 1,627 bytes | 1,660 bytes | 1,660 bytes |
 
-The 552 added bytes are the operation table, the loader counters and the files mutex. Package roots, module caches and operation callbacks live in `mp_state_ctx` as root pointers.
+Both images now carry the same runtime, so their SRAM is identical. The 552 bytes added since the P04 merge are the operation table, the loader counters and the files mutex. Package roots, module caches and operation callbacks live in `mp_state_ctx` as root pointers.
 
 The `tufty2350-p05-experiment` audit runs every P04 artifact check on the P05 image and adds import routing. `zeniba_import` is defined in the loader and referenced by `runtime.c` and `builtinimport.c`. In the disassembly `mp_import_name` branches to it, and only `zeniba_import` reaches `mp_builtin___import___default`. The frozen module is `zeniba_p05`, and the board name says P05.
 
@@ -143,14 +160,14 @@ The procedure needs a retail Tufty 2350 running the stock 3.1.1 firmware, a USB 
    nix build .#tufty2350-p05-experiment
    sha256sum result/zenibaos-p05-experiment.uf2
    ```
-2. Back up the badge's files as for P04: the `TUFTY` drive in disk mode and the LittleFS root with `mpremote connect /dev/ttyACM0 cp -r :/ ./tufty-littlefs-backup/`. The experiment writes its test packages under `/p05` on the LittleFS root and removes the directory at the end. It writes nothing else.
+2. Back up the badge's files as for P04: the `TUFTY` drive in disk mode and the LittleFS root with `mpremote connect /dev/ttyACM0 cp -r :/ ./tufty-littlefs-backup/`. The experiment creates a fresh directory `/p05-<8 hex digits>` on the LittleFS root, writes its test packages there and at the end removes only the files and directories it created. It never deletes or overwrites an existing entry: it picks another name if one is taken, and refuses before writing anything if it cannot create a fresh directory. It writes nothing else.
 3. Hold HOME (BOOT) and press RESET. Copy `result/zenibaos-p05-experiment.uf2` to the `RP2350` drive. The badge reboots into the experiment and shows nothing on the display.
 4. Open the console and capture the log:
    ```sh
    nix shell nixpkgs#mpremote -c mpremote connect /dev/ttyACM0 repl --capture p05-run1.log
    ```
    Press Ctrl-D for a soft reset. The experiment prints one `P05 <ms> ms ...` line per notice, check and statistic, and ends with `P05 ... RESULT PASS n/n checks passed` or lists the failed checks.
-5. Repeat Ctrl-D twice more (`p05-run2.log`, `p05-run3.log`), then capture one run after a cold boot. Check that `/p05` is gone afterwards: `mpremote connect /dev/ttyACM0 ls :/`.
+5. Repeat Ctrl-D twice more (`p05-run2.log`, `p05-run3.log`), then capture one run after a cold boot. After each run the log ends with `CLEANUP removed the fixture under /p05-...` and the `fixture-removed` check. Check that no new `/p05-...` directory is left: `mpremote connect /dev/ttyACM0 ls :/`. A directory that a run left behind after a crash stays until you remove it. Later runs list it in a `SETUP leaving earlier fixture directories alone` line and do not touch it, nor an old `/p05`.
 6. Restore the stock firmware with the published `tufty-v3.1.1-micropython.uf2` and check that the launcher starts and your files are present.
 
 The experiment registers eight packages and runs six phases. Ticks go to both slots every 10 ms unless a phase says otherwise.
@@ -158,7 +175,7 @@ The experiment registers eight packages and runs six phases. Ticks go to both sl
 | Phase | Setup | Checks |
 | --- | --- | --- |
 | 1 | `pkga` as foreground on core 0, `pkgb` as worker on core 1. Both have `helper.py`, `asset.txt` and `assets/icon.bin` with different contents. Each reads its assets on every event for 600 ms. | Each instance got its own helper, asset and path. Five escaping names refused per instance. Distinct module objects. Both cores kept reading their own files concurrently. Both slots release every root after Stop. |
-| 2 | The `tree` package as foreground and worker at the same time, each importing the same tree | Every import case of the host test passes on both cores, including rollback and rerun, frozen `zeniba_p05` and `badgeware` invisible, and `sys.modules` untouched. Failed modules are absent from both caches. Each instance has private modules and private mutable state. The loader counters show the rollbacks and refused imports. |
+| 2 | The `tree` package launched twice in sequence on separate cores: first as foreground on core 0, which imports the whole tree in its `start`, then, once that has run, as worker on core 1, which imports it again from the same files. Both instances stay running for the checks. | Every import case of the host test passes on both cores, including rollback and rerun, frozen `zeniba_p05` and `badgeware` invisible, and `sys.modules` untouched. Failed modules are absent from both caches. Each instance has private modules and private mutable state. The loader counters show the rollbacks and refused imports. |
 | 3 | The `pair` package: a worker ticking itself every 10 ms through `after()`, appending to its helper's list and collecting every eighth tick, and a foreground of the same package that allocates and collects. The foreground is replaced 20 times. | Every replacement starts with a fresh helper holding only its own start value. The worker keeps its generation, its list keeps growing, and the old foregrounds' 8 KiB helpers are collected. Twenty replaced notices. |
 | 4 | The `ops` package: two zero-delay timers where the first cancels the second, a one-shot, a periodic timer cancelled by an event, a listener signalled twice by system code, and a long timer | A forged cancel and invalid arguments refused. The one-shot ran once, the periodic ticked and stopped, the cancelled timer never ran, and its queued completion counted as stale. Replacing the instance cancels the two live operations, a later signal of the old listener is detached, and an adapter event kind cannot be posted. The replacement sees none of the old completions. |
 | 5 | A package whose entry module raises at import | Stop notice with reason start-failed and class 6. The slot is free and holds no roots or context. |
@@ -176,4 +193,4 @@ Record for each run: board revision if visible, firmware commit and UF2 digest, 
 - The whole module source is read into the heap before compiling, so a 64 KiB source needs 64 KiB plus the parse tree. Precompile large modules to `.mpy`.
 - The files mutex serializes both cores' file access. A long read on one core delays the other core's imports and reads. The bench run shows whether that matters for a worker's transfer.
 - Operations are posted only while `run()` services the dispatchers, so timer resolution is the system loop's step. Eight operations per slot.
-- A Stop runs the native cancel hook on the stopping slot's core. P07 must keep that hook short and non-allocating.
+- A Stop runs the native cancel hook on the stopping slot's core, and a soft reset runs it on core 0 during teardown. P07 must keep that hook short and non-allocating. Registering P07's hook is P07's integration work.

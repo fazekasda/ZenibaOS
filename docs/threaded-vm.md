@@ -170,16 +170,16 @@ Until step 4 `core1_entry` is set, so flash writes lock core 1 out while it can 
 
 ## Static evidence
 
-Observed on 6 December 2026 with Nix 2.34.9 on x86_64-linux, sandbox enabled, at the head named in the PR. No badge was flashed.
+Observed on 6 December 2026 with Nix 2.34.9 on x86_64-linux, sandbox enabled, at the P04 merge (`45613e7`). No badge was flashed. These are historical P04 figures. Later tasks change the shared runtime, and with it the P04 image.
 
-| Artifact | SHA-256 |
+| Artifact | SHA-256 at the P04 merge |
 | --- | --- |
 | `zenibaos-p04-experiment.uf2` | `4c671b48c5423d2a08bfdeb1d5477474e413bdb83a9c8b8a3f19279420532586` |
 | `zenibaos-p04-experiment.elf` | `284ead28147def6495715612a3ff77dcdcf3b4143df40c42aaecb952a585d369` |
 
-The ELF digest includes the Nix store paths of the runtime sources, so a change to any adapter or supervisor source changes it. P05 added the loader to the shared runtime. At the P05 head the P04 image is `8d5a6751b8a18c7c2d8df0e1b595405f77122a02e2acfc4b4b5443d20e73d1ea` and ends at `0x10158c48`. Its P04 checks still pass. The LED image `zenibaos.uf2` is unchanged at `3d38ae8137a87ec97cf88bcf1f13fb9aefa43e175a03720762ab8be3933f7c56`. The binary end comes from the audit's `picotool.txt`, the SRAM figures from its `memory.txt`, so `nix build .#checks.x86_64-linux.tufty2350-p04-experiment` reproduces every row below.
+The ELF digest includes the Nix store paths of the runtime sources, so a change to any adapter or supervisor source changes it. The LED image `zenibaos.uf2` is unchanged at `3d38ae8137a87ec97cf88bcf1f13fb9aefa43e175a03720762ab8be3933f7c56`. The binary end comes from the audit's `picotool.txt`, the SRAM figures from its `memory.txt`, so `nix build .#checks.x86_64-linux.tufty2350-p04-experiment` at `45613e7` reproduces every row below.
 
-| Fact | Reference 3.1.1 | P04 experiment |
+| Fact | Reference 3.1.1 | P04 experiment at the P04 merge |
 | --- | --- | --- |
 | Binary end | `0x1014e040` | `0x101575dc`, below ROMFS at `0x10200000` |
 | Static SRAM | 486,720 bytes, ends `0x20076d40` | 485,216 bytes, ends `0x20076760` |
@@ -189,7 +189,9 @@ The ELF digest includes the Nix store paths of the runtime sources, so a change 
 
 Removing PicoVector's core 1 stack saves more SRAM than the adapter adds. The 300 KiB framebuffer is still the largest object. Shrinking it is P02's work.
 
-The `runtime-host-abi` check runs three host programs:
+P05 added the per-instance loader and the operation table to the shared runtime, so the P04 image changed with it. Its P04 audit still passes. The current figures are in [per-instance loader and teardown](instance-loader.md#static-evidence).
+
+At the P04 merge the `runtime-host-abi` check ran three host programs. P05 added a fourth, `host_ops`, described in [per-instance loader and teardown](instance-loader.md#host-tests). The three P04 programs are:
 
 - `host_supervisor` builds the supervisor for the host with the `vm` feature and drives it from C through `zeniba_supervisor.h` exactly as the adapter does, including `zeniba_sv_phase` through a foreground stop.
 - `host_relay` runs [`zeniba_relay.c`](../firmware/runtime/zeniba_relay.c) against that supervisor with a hand-driven worker and a simulated clock. An owner raises `KeyboardInterrupt` while its worker sits in a 3 s callback. The drain gives up at 2 s. With no further `run()`, the worker's return kicks the background, which sends the Stop, frees the slot, clears the worker's roots and issues the owner-stopped notice. Two more cases cover a worker that returns during the drain but answers its Stop late, and one that answers within the bound. Removing the kick or the background service makes the test fail.
