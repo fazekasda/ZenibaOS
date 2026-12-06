@@ -146,6 +146,43 @@ reference.overrideAttrs (old: {
     # frame, which retire_inject_here() relies on.
     need $mp/py/modthread.c '    mp_state_thread_t ts;'
     need $mp/py/modthread.c '    mp_thread_init_state(&ts, args->stack_size, args->dict_locals, args->dict_globals);'
+    # __wrap_mp_thread_create() replaces the port's mp_thread_create() and
+    # core1_entry_wrapper(). It keeps their contract (stack sizes, return
+    # value, core1_entry set while core 1 may run Python) and the wrapper's
+    # per-core setup. The port's mp_thread_gc_others() roots its own
+    # core1_stack and core1_arg, which stay NULL; the adapter roots core 1's
+    # stack and argument itself.
+    t=$mp/ports/rp2/mpthreadport.c
+    need $t 'core_entry_func_t core1_entry = NULL;'
+    need $t '        *stack_size = 4096; // default stack size'
+    need $t '        *stack_size = 2048; // minimum stack size'
+    need $t '    *stack_size -= 512;'
+    need $t '    return 2; // mp_thread_get_id() result for core 1'
+    need $t '    multicore_lockout_victim_init();'
+    need $t '    pendsv_init();'
+    need $t '        core1_entry(core1_arg);'
+    need $t '        gc_collect_root((void **)&core1_stack, 1);'
+    need $t '        gc_collect_root((void **)&core1_arg, 1);'
+    need $t '    mp_thread_recursive_mutex_lock(&MP_STATE_MEM(gc_mutex), 1);'
+    need $t '    multicore_reset_core1();'
+    need $mp/py/modthread.c '    return mp_obj_new_int_from_uint(mp_thread_create(thread_entry, th_args, &th_args->stack_size));'
+    # Flash writes lock core 1 out only while core1_entry is set. The SDK's
+    # lockout handshake happens only at the start, and the victim answers by
+    # echoing the request word, which core 1's idle loop after its
+    # departure also does. Ending a lockout needs no answer.
+    need $mp/ports/rp2/rp2_flash.c '           && core1_entry != NULL'
+    mc=$mp/lib/pico-sdk/src/rp2_common/pico_multicore/multicore.c
+    need $mc '            multicore_fifo_push_blocking_inline(request_id);'
+    need $mc 'static bool multicore_lockout_end_block_until(absolute_time_t until) {'
+    test "$(sed -n '/^static bool multicore_lockout_end_block_until/,/^}$/p' $mc | grep -c 'handshake\|fifo')" -eq 0
+    # zs_finish_mark() repeats gc_deal_with_stack_overflow() before the
+    # harvest: rescan every marked head that is not no-scan through
+    # gc_collect_root(). gc_collect_end() still starts with the same loop.
+    need $mp/py/gc.c 'void gc_collect_root(void **ptrs, size_t len) {'
+    need $mp/py/gc.c '        if (!NTB_GET(area, block))'
+    need $mp/py/gc.c '#define BLOCKS_PER_NTB (8)'
+    need $mp/py/gc.c '#define NTB_GET(area, block) ((area->gc_no_scan_table_start[(block) / BLOCKS_PER_NTB] >> ((block) & 7)) & 1)'
+    test "$(sed -n '/^void gc_collect_end(void) {$/{n;p;}' $mp/py/gc.c)" = '    gc_deal_with_stack_overflow();'
 
     # Core 1 belongs to the worker dispatcher, so PicoVector renders on core 0.
     substituteInPlace $board/usermodules.cmake \

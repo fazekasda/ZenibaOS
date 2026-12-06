@@ -218,7 +218,7 @@ def main():
         ("gc_collect", "main.c.o", {"gc.c.o", "modgc.c.o"}),
         ("gc_free", "gc.c.o", {"malloc.c.o"}),
         ("gc_realloc", "gc.c.o", {"malloc.c.o"}),
-        ("multicore_launch_core1_with_stack", "multicore.c.o", {"mpthreadport.c.o"}),
+        ("mp_thread_create", "mpthreadport.c.o", {"modthread.c.o"}),
         ("mp_thread_deinit", "mpthreadport.c.o", {"main.c.o"}),
     )
     for name, home, callers in wraps:
@@ -226,8 +226,9 @@ def main():
         wrap_def, wrap_refs = xref("__wrap_" + name)
         sym.append("%s defined in %s, referenced by %s" % (name, real_def, real_refs))
         sym.append("__wrap_%s defined in %s, referenced by %s" % (name, wrap_def, wrap_refs))
-        # The adapter reimplements the port's gc_collect, so nothing calls it.
-        allowed = [] if name == "gc_collect" else ["zeniba_runtime.c.o"]
+        # The adapter reimplements the port's gc_collect and mp_thread_create,
+        # so nothing calls them.
+        allowed = [] if name in ("gc_collect", "mp_thread_create") else ["zeniba_runtime.c.o"]
         expect(
             real_def == home and real_refs == allowed,
             "only the adapter calls the original %s (%s)" % (name, real_refs),
@@ -271,13 +272,19 @@ def main():
         ("gc_free", ["__wrap_gc_free", "gc_realloc"]),
         ("gc_realloc", ["__wrap_gc_realloc"]),
         ("mp_thread_deinit", ["__wrap_mp_thread_deinit"]),
-        ("multicore_launch_core1_with_stack", ["__wrap_multicore_launch_core1_with_stack"]),
+        ("mp_thread_create", []),
+        # Only the adapter's create starts core 1. Core 1 is reset there, by
+        # the port's deinit after the retirement, and on a retirement timeout
+        # after the watchdog is armed.
+        ("multicore_launch_core1_with_stack", ["__wrap_mp_thread_create"]),
+        ("multicore_reset_core1", ["__wrap_mp_thread_create", "core1_reboot", "mp_thread_deinit"]),
     ):
         found = callers_of(name)
         sym.append("direct branches to %s from %s" % (name, found))
         expect(found == expected, "the disassembly branches to %s only from %s (%s)" % (name, expected, found))
     for name in ("park_isr", "zeniba_park_isr_c", "zeniba_core1_entry", "gc_helper_get_regs_and_sp"):
         expect(name in exp, "%s is linked" % name)
+    expect("mp_thread_create" not in bodies, "the port's mp_thread_create is not linked")
     # The park handler masks interrupts before it acknowledges, and the
     # collector masks its own around the mark and sweep.
     isr = "\n".join(bodies.get("zeniba_park_isr_c", []))
@@ -287,6 +294,164 @@ def main():
     )
     wrap = "\n".join(bodies.get("__wrap_gc_collect", []))
     expect("cpsid\ti" in wrap, "the collector masks its own interrupts")
+
+    # Instructions of a function as (address, mnemonic, operands), and the
+    # literal pool words it loads.
+    addr_to_sym = {}
+    for name, (addr, size, kind) in exp.items():
+        if kind in "bBdD":
+            addr_to_sym.setdefault(addr, name)
+
+    def instructions(name):
+        out, words = [], {}
+        for line in bodies.get(name, []):
+            m = re.match(r"^\s*([0-9a-f]+):\s+(?:[0-9a-f]{4}\s?){1,2}\s+(\S+)\s*(.*)$", line)
+            if not m:
+                continue
+            addr, op, args = int(m.group(1), 16), m.group(2), m.group(3)
+            if op == ".word":
+                words[addr] = int(args.split()[0], 16)
+            out.append((addr, op, args))
+        return out, words
+
+    def call_target(args):
+        m = re.search(r"<(?:__)?([^>+]+?)(?:_veneer)?>$", args)
+        return m.group(1) if m else None
+
+    def shared_stores(name):
+        """Events in address order: ("call", target), ("store", symbol),
+        ("cpsid",), ("sev",). A store's symbol comes from the literal its
+        base register was loaded from."""
+        insns, words = instructions(name)
+        regs, events = {}, []
+        for addr, op, args in insns:
+            if op in ("bl", "blx"):
+                events.append(("call", call_target(args)))
+                for r in ("r0", "r1", "r2", "r3", "r12", "ip", "lr"):
+                    regs.pop(r, None)
+                continue
+            if op == "cpsid":
+                events.append(("cpsid",))
+                continue
+            if op == "sev":
+                events.append(("sev",))
+                continue
+            lit = re.match(r"(r\d+), \[pc, #\d+\]\s+@ \(([0-9a-f]+)", args)
+            if op.startswith("ldr") and lit:
+                value = words.get(int(lit.group(2), 16))
+                regs[lit.group(1)] = addr_to_sym.get(value)
+                continue
+            st = re.match(r"(r\d+), \[(r\d+)(?:, #(\d+))?\]", args)
+            if op.startswith("str") and st and st.group(2) in regs:
+                events.append(("store", regs[st.group(2)], int(st.group(3) or 0)))
+                continue
+            dest = re.match(r"(r\d+)", args)
+            if dest:
+                regs.pop(dest.group(1), None)
+        return events
+
+    def first(events, event, after=0):
+        for i in range(after, len(events)):
+            if events[i][: len(event)] == event:
+                return i
+        return None
+
+    # Core 1's departure (ZS_DEPART_* in zeniba_safepoint.h): take the GC
+    # mutex, publish OFF, mask interrupts, release the mutex, and only then
+    # clear core1_entry, the store that lets core 0 reset or reuse core 1.
+    # Nothing after the masking runs from flash.
+    entry = exp.get("zeniba_core1_entry", (0, 0, ""))[0]
+    expect(SRAM_START <= entry < SRAM_END, "core 1's entry and departure run from SRAM (0x%08x)" % entry)
+    ev = shared_stores("zeniba_core1_entry")
+    sym.append("zeniba_core1_entry events: %r" % (ev,))
+    running = first(ev, ("store", "core1_state"))
+    thread = first(ev, ("call",), (running or 0) + 1)
+    lock = first(ev, ("call", "recursive_mutex_nowait_enter_blocking"))
+    off = first(ev, ("store", "core1_state"), (lock or 0) + 1)
+    masked = first(ev, ("cpsid",), (off or 0) + 1)
+    unlock = first(ev, ("call", "recursive_mutex_nowait_exit"), (masked or 0) + 1)
+    cleared = first(ev, ("store", "core1_entry"), (unlock or 0) + 1)
+    order = [running, thread, lock, off, masked, unlock, cleared]
+    sym.append("departure order indices %r" % (order,))
+    expect(
+        None not in order and order == sorted(order) and first(ev, ("store", "core1_entry")) == cleared,
+        "core 1 publishes RUNNING, runs the thread, locks, publishes OFF, masks, unlocks, then clears core1_entry",
+    )
+    late_calls = [e for e in ev[(masked or 0):] if e[0] == "call" and e[1] != "recursive_mutex_nowait_exit"]
+    unlock_addr = exp.get("recursive_mutex_nowait_exit", (0, 0, ""))[0]
+    expect(
+        masked is not None and not late_calls and SRAM_START <= unlock_addr < SRAM_END,
+        "after masking, core 1 calls only recursive_mutex_nowait_exit, in SRAM (%r, 0x%08x)" % (late_calls, unlock_addr),
+    )
+
+    # The collector disables its own SIO FIFO interrupt, which serves the
+    # SDK's flash lockout, right before it rings the peer, and re-enables it
+    # only after the release.
+    insns, _ = instructions("__wrap_gc_collect")
+    calls = [(i, call_target(arg)) for i, (_, op, arg) in enumerate(insns) if op == "bl"]
+    park = [i for i, t in calls if t == "park_peer"]
+    fifo_off = False
+    if len(park) == 1:
+        window = insns[max(0, park[0] - 6) : park[0]]
+        fifo_off = any(op == "bl" and call_target(arg) == "irq_set_enabled" for _, op, arg in window) and any(
+            op == "movs" and arg == "r1, #0" for _, op, arg in window
+        )
+    expect(fifo_off, "the collector disables its FIFO interrupt just before park_peer")
+    # Follow straight-line code and unconditional branches from the release
+    # to the next call: it must be the re-enable.
+    release = [i for i, t in calls if t == "release_peer"]
+    reenable = None
+    if len(release) == 1:
+        index = {addr: i for i, (addr, _, _) in enumerate(insns)}
+        i, steps = release[0] + 1, 0
+        while i < len(insns) and steps < 64:
+            addr, op, arg = insns[i]
+            if op == "bl":
+                reenable = call_target(arg)
+                break
+            jump = re.match(r"^([0-9a-f]+) <", arg)
+            if op in ("b.n", "b.w", "b") and jump:
+                i = index.get(int(jump.group(1), 16), len(insns))
+            else:
+                i += 1
+            steps += 1
+    expect(reenable == "irq_set_enabled", "after release_peer the collector's next call re-enables the FIFO interrupt (%s)" % reenable)
+    for name in ("park_peer", "release_peer"):
+        inner = [call_target(arg) for _, op, arg in instructions(name)[0] if op == "bl"]
+        expect("irq_set_enabled" not in inner, "%s leaves interrupt enables alone (%s)" % (name, inner))
+
+    # A retirement timeout masks this core's interrupts, arms the watchdog,
+    # resets core 1, arms the watchdog again, and only then writes its
+    # message to the USB CDC FIFO. It never enters MicroPython's console,
+    # dupterm or scheduler.
+    # The compiler may inline core1_retire_or_reboot() into the soft reset
+    # hooks, so check every function that reaches core1_reboot().
+    reboot_callers = callers_of("core1_reboot")
+    sym.append("core1_reboot called from %r" % (reboot_callers,))
+    hooks = {"core1_retire_or_reboot", "zeniba_soft_reset_begin", "__wrap_mp_thread_deinit"}
+    expect(
+        reboot_callers and set(reboot_callers) <= hooks,
+        "only the soft reset's retirement reaches core1_reboot (%r)" % (reboot_callers,),
+    )
+    for name in reboot_callers:
+        targets = [call_target(arg) for _, op, arg in instructions(name)[0] if op in ("bl", "blx", "b.w", "b") and call_target(arg)]
+        upto = targets[: targets.index("core1_reboot")] if "core1_reboot" in targets else targets
+        console = [t for t in upto if re.match(r"mp_|tud_|watchdog_", t)]
+        expect(not console, "%s calls no console or watchdog code before core1_reboot (%r)" % (name, upto))
+    ev = shared_stores("core1_reboot")
+    calls = [e[1] for e in ev if e[0] == "call"]
+    sym.append("core1_reboot events: %r" % (ev,))
+    masked = first(ev, ("cpsid",))
+    armed = first(ev, ("call", "watchdog_reboot"))
+    cdc = {"tud_inited", "tud_cdc_n_connected", "tud_cdc_n_write", "tud_cdc_n_write_flush"}
+    expect(
+        masked is not None
+        and armed is not None
+        and masked < armed
+        and calls[:3] == ["watchdog_reboot", "multicore_reset_core1", "watchdog_reboot"]
+        and set(calls[3:]) <= cdc,
+        "a retirement timeout masks, arms the watchdog, resets core 1 and rearms before any output (%r)" % (calls,),
+    )
     report["symbols.txt"] = "\n".join(sym)
 
     # SRAM layout compared with the reference.

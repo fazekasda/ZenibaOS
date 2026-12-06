@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Host test of the collector decisions in zeniba_safepoint.h: which
-// collections may run given core 1's state, and which unreachable objects
-// with a finaliser the stopped collector queues, keeps or leaves.
+// collections may run given core 1's state, which unreachable objects with a
+// finaliser the stopped collector queues, keeps or leaves, how it finishes
+// an overflowed mark first, core 1's departure order, and the park
+// handshake against the SDK's flash lockout.
 
 #include <stdio.h>
 #include <string.h>
@@ -101,7 +103,7 @@ static void test_plan(void) {
 static void test_harvest(void) {
     heap_t h;
     build(&h, 2);
-    zs_heap_t view = {h.atb, h.ftb, 30};
+    zs_heap_t view = {h.atb, h.ftb, NULL, 30};
     zs_harvest_t r = zs_harvest(&view, false, offer, mark, &h);
     // 0 and 8 are queued, 4 stays alive through 0, 9 and 30 wait for room.
     CHECK(r.queued == 2 && r.retained == 2);
@@ -113,7 +115,7 @@ static void test_harvest(void) {
     CHECK(no_finaliser_left(&h));
 
     build(&h, 8);
-    view = (zs_heap_t){h.atb, h.ftb, 30};
+    view = (zs_heap_t){h.atb, h.ftb, NULL, 30};
     r = zs_harvest(&view, false, offer, mark, &h);
     CHECK(r.queued == 4 && r.retained == 0);
     CHECK(h.queue[0] == 0 && h.queue[1] == 8 && h.queue[2] == 9 && h.queue[3] == 30);
@@ -121,14 +123,14 @@ static void test_harvest(void) {
 
     // An overflowed mark stack means unmarked is not yet garbage: keep all.
     build(&h, 8);
-    view = (zs_heap_t){h.atb, h.ftb, 30};
+    view = (zs_heap_t){h.atb, h.ftb, NULL, 30};
     r = zs_harvest(&view, true, offer, mark, &h);
     CHECK(r.queued == 0 && r.retained == 4 && h.queued == 0);
     CHECK(no_finaliser_left(&h));
 
     // Only blocks up to the last used one are examined.
     build(&h, 8);
-    view = (zs_heap_t){h.atb, h.ftb, 7};
+    view = (zs_heap_t){h.atb, h.ftb, NULL, 7};
     r = zs_harvest(&view, false, offer, mark, &h);
     CHECK(r.queued == 1 && h.queue[0] == 0);
     CHECK(zs_atb_kind(h.atb, 8) == ZS_AT_HEAD);
@@ -140,9 +142,696 @@ static void test_harvest(void) {
     CHECK(ftb[0] == 0x01 && ftb[1] == 0x02);
 }
 
+// ---- mark-stack overflow ----
+//
+// A heap whose marker behaves like py/gc.c's gc_collect_root() and
+// gc_mark_subtree() with a mark stack of one entry, so almost every fan-out
+// overflows. Children are listed per head. A no-scan head's children are
+// never traced.
+
+#define SIM_BLOCKS 64
+#define SIM_STACK 1
+
+typedef struct {
+    uint8_t atb[SIM_BLOCKS / 4];
+    uint8_t ftb[SIM_BLOCKS / 8];
+    uint8_t ntb[SIM_BLOCKS / 8];
+    int children[SIM_BLOCKS][3];
+    size_t n_children[SIM_BLOCKS];
+    volatile int overflow;
+    size_t queue[16];
+    size_t queued;
+    size_t rescans_with_tail;
+} sim_t;
+
+static void sim_set_kind(sim_t *s, size_t block, unsigned kind) {
+    unsigned shift = 2 * (block & 3);
+    s->atb[block / 4] = (uint8_t)((s->atb[block / 4] & ~(3u << shift)) | (kind << shift));
+}
+
+static void sim_bit(uint8_t *table, size_t block) {
+    table[block / 8] |= (uint8_t)(1u << (block & 7));
+}
+
+static void sim_alloc(sim_t *s, size_t block, size_t tails, bool finaliser) {
+    sim_set_kind(s, block, ZS_AT_HEAD);
+    for (size_t t = 1; t <= tails; ++t) {
+        sim_set_kind(s, block + t, ZS_AT_TAIL);
+    }
+    if (finaliser) {
+        sim_bit(s->ftb, block);
+    }
+}
+
+static void sim_link(sim_t *s, size_t from, size_t to) {
+    s->children[from][s->n_children[from]++] = (int)to;
+}
+
+static void sim_subtree(sim_t *s, size_t block) {
+    size_t stack[SIM_STACK];
+    size_t sp = 0;
+    for (;;) {
+        if (!zs_ftb_get(s->ntb, block)) {
+            for (size_t i = 0; i < s->n_children[block]; ++i) {
+                size_t c = (size_t)s->children[block][i];
+                if (zs_atb_kind(s->atb, c) != ZS_AT_HEAD) {
+                    continue;
+                }
+                sim_set_kind(s, c, ZS_AT_MARK);
+                if (sp < SIM_STACK) {
+                    stack[sp++] = c;
+                } else {
+                    s->overflow = 1;
+                }
+            }
+        }
+        if (sp == 0) {
+            break;
+        }
+        block = stack[--sp];
+    }
+}
+
+// gc_collect_root() on one pointer to `block`.
+static void sim_root(sim_t *s, size_t block) {
+    if (zs_atb_kind(s->atb, block) == ZS_AT_HEAD) {
+        sim_set_kind(s, block, ZS_AT_MARK);
+        sim_subtree(s, block);
+    }
+}
+
+// gc_collect_root() over the contents of a marked head.
+static void sim_rescan(void *ctx, size_t block, size_t n_blocks) {
+    sim_t *s = ctx;
+    if (n_blocks > 1) {
+        s->rescans_with_tail++;
+    }
+    for (size_t i = 0; i < s->n_children[block]; ++i) {
+        sim_root(s, (size_t)s->children[block][i]);
+    }
+}
+
+static bool sim_offer(void *ctx, size_t block) {
+    sim_t *s = ctx;
+    if (s->queued == 16) {
+        return false;
+    }
+    s->queue[s->queued++] = block;
+    return true;
+}
+
+static void sim_mark(void *ctx, size_t block) {
+    sim_root(ctx, block);
+}
+
+// Everything reachable from `from` with unlimited stack, ignoring no-scan
+// heads' contents.
+static void sim_reach(const sim_t *s, size_t from, bool *seen) {
+    if (seen[from]) {
+        return;
+    }
+    seen[from] = true;
+    if (zs_ftb_get(s->ntb, from)) {
+        return;
+    }
+    for (size_t i = 0; i < s->n_children[from]; ++i) {
+        sim_reach(s, (size_t)s->children[from][i], seen);
+    }
+}
+
+// The sweep: unmarked heads and their tails are freed, marked heads go back
+// to unmarked. Returns false if it would have to run a finaliser.
+static bool sim_sweep(sim_t *s) {
+    bool clean = true;
+    for (size_t b = 0; b < SIM_BLOCKS; ++b) {
+        unsigned kind = zs_atb_kind(s->atb, b);
+        if (kind == ZS_AT_HEAD) {
+            if (zs_ftb_get(s->ftb, b)) {
+                clean = false;
+            }
+            sim_set_kind(s, b, ZS_AT_FREE);
+            for (size_t t = b + 1; t < SIM_BLOCKS && zs_atb_kind(s->atb, t) == ZS_AT_TAIL; ++t) {
+                sim_set_kind(s, t, ZS_AT_FREE);
+            }
+            s->n_children[b] = 0;
+        } else if (kind == ZS_AT_MARK) {
+            sim_set_kind(s, b, ZS_AT_HEAD);
+        }
+    }
+    return clean;
+}
+
+// One collection as collect_stopped() and gc_collect_end() run it: mark the
+// root and the queue, finish the mark, harvest, finish the mark again, sweep.
+static void sim_collect(sim_t *s, size_t root, zs_harvest_t *h, uint32_t *rounds) {
+    zs_heap_t view = {s->atb, s->ftb, s->ntb, SIM_BLOCKS - 1};
+    s->overflow = 0;
+    sim_root(s, root);
+    for (size_t i = 0; i < s->queued; ++i) {
+        sim_root(s, s->queue[i]);
+    }
+    *rounds = zs_finish_mark(&view, &s->overflow, sim_rescan, s);
+    CHECK(s->overflow == 0);
+    // Every block reachable from a root is marked before the harvest.
+    bool seen[SIM_BLOCKS] = {false};
+    sim_reach(s, root, seen);
+    for (size_t i = 0; i < s->queued; ++i) {
+        sim_reach(s, s->queue[i], seen);
+    }
+    for (size_t b = 0; b < SIM_BLOCKS; ++b) {
+        if (seen[b]) {
+            CHECK(zs_atb_kind(s->atb, b) == ZS_AT_MARK);
+        }
+    }
+    *h = zs_harvest(&view, s->overflow != 0, sim_offer, sim_mark, s);
+    // gc_collect_end() finishes any overflow the harvest's marking caused.
+    zs_finish_mark(&view, &s->overflow, sim_rescan, s);
+    // Everything a queued object references survives the sweep.
+    memset(seen, 0, sizeof(seen));
+    for (size_t i = 0; i < s->queued; ++i) {
+        sim_reach(s, s->queue[i], seen);
+    }
+    for (size_t b = 0; b < SIM_BLOCKS; ++b) {
+        if (seen[b]) {
+            CHECK(zs_atb_kind(s->atb, b) == ZS_AT_MARK);
+        }
+    }
+    CHECK(sim_sweep(s));
+}
+
+static bool sim_queued(const sim_t *s, size_t block) {
+    for (size_t i = 0; i < s->queued; ++i) {
+        if (s->queue[i] == block) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_mark_overflow(void) {
+    static sim_t s;
+    memset(&s, 0, sizeof(s));
+    // Root 0 -> 1 -> {2, 10}; 2 -> 3 -> 4; 10 -> 12. With a one-entry stack
+    // the fan-out at 1 overflows, so 12 stays unmarked after the root mark
+    // although it is reachable. 4 -> 11. 5 is a no-scan head reachable from
+    // 0 whose bytes look like a pointer to 41.
+    sim_alloc(&s, 0, 0, false);
+    sim_alloc(&s, 1, 0, false);
+    sim_alloc(&s, 2, 0, false);
+    sim_alloc(&s, 3, 0, false);
+    sim_alloc(&s, 4, 0, false);
+    sim_alloc(&s, 5, 0, false);
+    sim_bit(s.ntb, 5);
+    sim_alloc(&s, 10, 0, true);
+    sim_alloc(&s, 11, 0, true);
+    sim_alloc(&s, 12, 0, true);
+    sim_link(&s, 0, 1);
+    sim_link(&s, 0, 5);
+    sim_link(&s, 1, 2);
+    sim_link(&s, 1, 10);
+    sim_link(&s, 2, 3);
+    sim_link(&s, 3, 4);
+    sim_link(&s, 4, 11);
+    sim_link(&s, 10, 12);
+    sim_link(&s, 5, 41);
+    // Garbage. 20 has a finaliser and references 21 (two blocks) and 24,
+    // which has a finaliser and references 25; marking 20 overflows again.
+    // 30 and 41 are lone garbage with finalisers.
+    sim_alloc(&s, 20, 0, true);
+    sim_alloc(&s, 21, 1, false);
+    sim_alloc(&s, 24, 0, true);
+    sim_alloc(&s, 25, 0, false);
+    sim_alloc(&s, 30, 0, true);
+    sim_alloc(&s, 41, 0, true);
+    sim_link(&s, 20, 21);
+    sim_link(&s, 20, 24);
+    sim_link(&s, 21, 25);
+    sim_link(&s, 24, 25);
+
+    // The old harvest treated an overflowed mark as unknown and queued
+    // nothing. With a mark stack that overflows on every collection, no
+    // finaliser would ever run.
+    {
+        static sim_t old;
+        old = s;
+        old.overflow = 0;
+        sim_root(&old, 0);
+        CHECK(old.overflow == 1);
+        zs_heap_t view = {old.atb, old.ftb, old.ntb, SIM_BLOCKS - 1};
+        zs_harvest_t h = zs_harvest(&view, old.overflow != 0, sim_offer, sim_mark, &old);
+        CHECK(h.queued == 0 && h.retained == 4);
+    }
+
+    zs_harvest_t h;
+    uint32_t rounds;
+    sim_collect(&s, 0, &h, &rounds);
+    CHECK(rounds >= 1);
+    CHECK(s.rescans_with_tail >= 1);
+    // Reachable objects are not queued, 12 included.
+    CHECK(!sim_queued(&s, 10) && !sim_queued(&s, 11) && !sim_queued(&s, 12));
+    // Unreachable ones are, on the first collection.
+    CHECK(sim_queued(&s, 20) && sim_queued(&s, 30) && sim_queued(&s, 41));
+    CHECK(s.queued == 3 && h.queued == 3);
+    // 24 is garbage only reachable through 20; it was marked while 20 was
+    // harvested, so it waits for the next collection.
+    CHECK(h.retained == 0 && zs_atb_kind(s.atb, 24) == ZS_AT_HEAD && zs_atb_kind(s.atb, 25) == ZS_AT_HEAD);
+    CHECK(zs_atb_kind(s.atb, 21) == ZS_AT_HEAD && zs_atb_kind(s.atb, 22) == ZS_AT_TAIL);
+
+    // The finalisers run: bits cleared, queue emptied. The next collection,
+    // which overflows again, queues 24 and frees 20, 21, 30 and 41.
+    for (size_t i = 0; i < s.queued; ++i) {
+        s.ftb[s.queue[i] / 8] &= (uint8_t)~(1u << (s.queue[i] & 7));
+    }
+    s.queued = 0;
+    sim_collect(&s, 0, &h, &rounds);
+    CHECK(rounds >= 1);
+    CHECK(s.queued == 1 && s.queue[0] == 24);
+    CHECK(zs_atb_kind(s.atb, 20) == ZS_AT_FREE && zs_atb_kind(s.atb, 21) == ZS_AT_FREE);
+    CHECK(zs_atb_kind(s.atb, 22) == ZS_AT_FREE && zs_atb_kind(s.atb, 30) == ZS_AT_FREE);
+    CHECK(zs_atb_kind(s.atb, 41) == ZS_AT_FREE);
+    // 25, referenced by queued 24, survives this sweep.
+    CHECK(zs_atb_kind(s.atb, 25) == ZS_AT_HEAD);
+
+    s.ftb[24 / 8] &= (uint8_t)~(1u << (24 & 7));
+    s.queued = 0;
+    sim_collect(&s, 0, &h, &rounds);
+    CHECK(s.queued == 0);
+    CHECK(zs_atb_kind(s.atb, 24) == ZS_AT_FREE && zs_atb_kind(s.atb, 25) == ZS_AT_FREE);
+    // The reachable graph is intact after three collections.
+    CHECK(zs_atb_kind(s.atb, 12) == ZS_AT_HEAD && zs_atb_kind(s.atb, 11) == ZS_AT_HEAD);
+    CHECK(zs_ftb_get(s.ftb, 12) && zs_ftb_get(s.ftb, 11) && zs_ftb_get(s.ftb, 10));
+}
+
+// ---- core 1 departure ----
+//
+// What core 1 does at each departure step, and what core 0 may do meanwhile:
+// collect (holding the GC mutex), reset core 1 to start a new thread, or
+// write flash with the SDK lockout, which rp2_flash.c requests only while
+// core1_entry is set.
+
+typedef struct {
+    const char *name;
+    bool holds_gc;         // core 1 holds the GC mutex
+    bool parkable;         // the park doorbell would be taken now
+    bool answers_lockout;  // SDK lockout handler enabled, or the echo loop
+    bool waits;            // may wait for something core 0 does
+    bool flash;            // may execute from flash
+    bool thread;           // thread code that can move heap pointers
+    bool stack_rooted;     // core 1's stack block is a GC root
+    uint32_t state;        // core1_state
+    bool entry_set;        // core1_entry != NULL
+} depart_t;
+
+// zeniba_core1_entry(), one row per ZS_DEPART_* step.
+static const depart_t depart_new[ZS_DEPART_STEPS] = {
+    [ZS_DEPART_RUNNING] = {"running", false, true, true, true, true, true, true, ZS_CORE1_RUNNING, true},
+    [ZS_DEPART_RETURNED] = {"returned", false, true, true, true, true, false, true, ZS_CORE1_RUNNING, true},
+    [ZS_DEPART_GC_LOCKED] = {"gc locked", true, true, true, false, true, false, true, ZS_CORE1_RUNNING, true},
+    [ZS_DEPART_UNPARKABLE] = {"unparkable", true, false, true, false, true, false, true, ZS_CORE1_RUNNING, true},
+    [ZS_DEPART_OFF] = {"off", true, false, true, false, true, false, true, ZS_CORE1_OFF, true},
+    [ZS_DEPART_MASKED] = {"masked", true, false, false, false, false, false, true, ZS_CORE1_OFF, true},
+    [ZS_DEPART_GC_RELEASED] = {"gc released", false, false, false, false, false, false, true, ZS_CORE1_OFF, true},
+    [ZS_DEPART_ENTRY_CLEAR] = {"entry clear", false, false, false, false, false, false, true, ZS_CORE1_OFF, false},
+    [ZS_DEPART_IDLE] = {"idle", false, false, true, false, false, false, true, ZS_CORE1_OFF, false},
+};
+
+// The previous design: mpthreadport's core1_entry_wrapper cleared
+// core1_entry as soon as the thread function returned, and the port's
+// mp_thread_gc_others() roots core 1's stack only while it is set. Core 1
+// then took the GC mutex in the adapter and returned to the boot ROM.
+static const depart_t depart_old[] = {
+    {"running", false, true, true, true, true, true, true, ZS_CORE1_RUNNING, true},
+    {"wrapper cleared entry", false, true, true, true, true, false, false, ZS_CORE1_RUNNING, false},
+    {"gc locked", true, true, true, false, true, false, false, ZS_CORE1_RUNNING, false},
+    {"unparkable", true, false, true, false, true, false, false, ZS_CORE1_RUNNING, false},
+    {"off", true, false, true, false, true, false, false, ZS_CORE1_OFF, false},
+    {"gc released", false, false, true, false, true, false, false, ZS_CORE1_OFF, false},
+    {"boot rom", false, false, true, false, false, false, false, ZS_CORE1_OFF, false},
+};
+
+static bool reuse_new(bool entry_set, uint32_t state) {
+    return zs_core1_reusable(entry_set, state);
+}
+
+// The port's mp_thread_create() checks only core1_entry.
+static bool reuse_old(bool entry_set, uint32_t state) {
+    (void)state;
+    return !entry_set;
+}
+
+static int departure_violations(const depart_t *steps, size_t n, bool (*reusable)(bool, uint32_t), bool verbose) {
+    int bad = 0;
+#define VIOLATION(what) do { \
+            bad++; \
+            if (verbose) { \
+                fprintf(stderr, "  departure step '%s': %s\n", d->name, what); \
+            } \
+} while (0)
+    for (size_t i = 0; i < n; ++i) {
+        const depart_t *d = &steps[i];
+        if (!d->holds_gc) {
+            // Core 0 may take the GC mutex and collect here, for example in
+            // the m_new() of an immediate restart.
+            switch (zs_collect_plan(0, d->state)) {
+                case ZS_COLLECT_PARK:
+                    if (!d->parkable) {
+                        VIOLATION("a collector would wait for a park that cannot come");
+                    }
+                    break;
+                case ZS_COLLECT_ALONE:
+                    if (d->thread) {
+                        VIOLATION("a collection runs alone beside thread code");
+                    }
+                    break;
+                default:
+                    break;
+            }
+            if (!d->stack_rooted) {
+                VIOLATION("a collection frees the stack core 1 runs on");
+            }
+        }
+        if (reusable(d->entry_set, d->state)) {
+            if (d->holds_gc) {
+                VIOLATION("a new thread resets core 1 while it holds the GC mutex");
+            }
+            if (d->flash || d->waits) {
+                VIOLATION("a new thread resets core 1 before it is idle");
+            }
+        }
+        if (d->entry_set) {
+            // A flash write locks core 1 out and waits for its answer.
+            size_t j = i;
+            while (j < n && !steps[j].answers_lockout) {
+                if (steps[j].waits) {
+                    VIOLATION("a flash lockout waits for a core that waits for core 0");
+                    break;
+                }
+                ++j;
+            }
+            if (j == n) {
+                VIOLATION("a flash lockout is never answered");
+            }
+        } else if (d->flash) {
+            VIOLATION("core 1 executes flash while flash writes skip the lockout");
+        }
+    }
+    if (!reusable(steps[n - 1].entry_set, steps[n - 1].state)) {
+        bad++;
+        if (verbose) {
+            fprintf(stderr, "  departure: core 1 never becomes reusable\n");
+        }
+    }
+#undef VIOLATION
+    return bad;
+}
+
+static void test_departure(void) {
+    CHECK(zs_core1_reusable(false, ZS_CORE1_OFF));
+    CHECK(!zs_core1_reusable(true, ZS_CORE1_OFF));
+    CHECK(!zs_core1_reusable(false, ZS_CORE1_RUNNING));
+    CHECK(!zs_core1_reusable(false, ZS_CORE1_STARTING));
+    CHECK(departure_violations(depart_new, ZS_DEPART_STEPS, reuse_new, true) == 0);
+    // The rows follow the enum, and the departure ends reusable and idle.
+    CHECK(depart_new[ZS_DEPART_OFF].state == ZS_CORE1_OFF && depart_new[ZS_DEPART_UNPARKABLE].state == ZS_CORE1_RUNNING);
+    CHECK(!depart_new[ZS_DEPART_ENTRY_CLEAR].entry_set && depart_new[ZS_DEPART_GC_RELEASED].entry_set);
+    // The previous order fails the same checks: a reset while core 1 holds
+    // the GC mutex, a skipped stack, and flash code without a lockout.
+    CHECK(departure_violations(depart_old, sizeof(depart_old) / sizeof(depart_old[0]), reuse_old, false) >= 3);
+    // Swapping the last two stores of the new order lets a reset hit core 1
+    // while it still holds the mutex.
+    depart_t swapped[ZS_DEPART_STEPS];
+    memcpy(swapped, depart_new, sizeof(swapped));
+    swapped[ZS_DEPART_MASKED].entry_set = false;
+    swapped[ZS_DEPART_GC_RELEASED].entry_set = false;
+    CHECK(departure_violations(swapped, ZS_DEPART_STEPS, reuse_new, false) > 0);
+}
+
+// ---- park and flash lockout ----
+//
+// Both cores run the same code, so the model is symmetric: each core
+// collects once and then writes flash once, in any interleaving with the
+// other core doing the same. That covers a core 0 collector against a core 1
+// flash write and the reverse, and both at once.
+//
+// Collection (__wrap_gc_collect): take the GC mutex, disable this core's SIO
+// FIFO interrupt, ring the peer, wait for its park or time out, collect with
+// interrupts masked, release the peer, re-enable the FIFO interrupt, drop the
+// mutex.
+//
+// Flash write (rp2_flash.c with the SDK's multicore_lockout_*): take the
+// lockout mutex, push the request into the peer's FIFO with this core's own
+// FIFO interrupt off, wait for the acknowledgement, write with interrupts
+// masked, end the lockout, drop the mutex.
+//
+// Handlers: the park doorbell parks a core that has interrupts enabled until
+// the request is withdrawn. The FIFO handler acknowledges a lockout request
+// and spins with interrupts masked until the lockout ends. Neither handler
+// is taken inside the other, inside a masked section, or while the FIFO
+// interrupt is off.
+
+enum {
+    LP_GC_LOCK,      // waits for the GC mutex, interrupts on
+    LP_GC_FIFO_OFF,  // disables its own FIFO interrupt
+    LP_GC_RING,      // writes park_request[peer] and rings
+    LP_GC_WAIT,      // waits for the park, interrupts on; may time out
+    LP_GC_COLLECT,   // interrupts masked
+    LP_GC_RELEASE,   // clears park_request[peer]
+    LP_GC_FIFO_ON,   // re-enables its FIFO interrupt
+    LP_GC_UNLOCK,
+    LP_FL_LOCK,      // waits for the lockout mutex, interrupts on
+    LP_FL_PUSH,      // pushes the request, own FIFO interrupt off
+    LP_FL_WAIT,      // waits for the acknowledgement, interrupts on
+    LP_FL_WRITE,     // interrupts masked
+    LP_FL_END,       // ends the lockout
+    LP_FL_UNLOCK,
+    LP_DONE,
+};
+
+typedef struct {
+    // Collector variants: disable the FIFO interrupt around the park, and
+    // re-enable it before the release instead of after.
+    bool fifo_off;
+    bool fifo_on_early;
+} lp_rules_t;
+
+typedef struct {
+    uint8_t pc[2];
+    bool parked[2];   // in the park handler
+    bool victim[2];   // in the lockout handler
+    bool request[2];  // park_request[core]
+    bool pending[2];  // a lockout request waits in this core's FIFO
+    bool fifo_on[2];  // the collector's own enable of this core's FIFO interrupt
+    bool acked[2];    // this core's lockout request was acknowledged
+    uint8_t gc;       // GC mutex owner + 1, or 0
+    uint8_t lockout;  // lockout mutex owner + 1, or 0
+} lp_t;
+
+// lp_key() uses 24 bits.
+#define LP_STATES (1u << 24)
+
+static uint32_t lp_key(const lp_t *s) {
+    uint32_t k = 0;
+    for (int c = 0; c < 2; ++c) {
+        k = k << 4 | s->pc[c];
+        k = k << 6 | (uint32_t)s->parked[c] << 5 | (uint32_t)s->victim[c] << 4 | (uint32_t)s->request[c] << 3
+            | (uint32_t)s->pending[c] << 2 | (uint32_t)s->fifo_on[c] << 1 | (uint32_t)s->acked[c];
+    }
+    k = k << 2 | s->gc;
+    k = k << 2 | s->lockout;
+    return k;
+}
+
+static bool lp_masked_step(uint8_t pc) {
+    return pc == LP_GC_COLLECT || pc == LP_FL_WRITE;
+}
+
+// The FIFO interrupt line is on: the collector has not turned it off, and
+// the SDK's handshake has not either.
+static bool lp_fifo_enabled(const lp_t *s, int c) {
+    return s->fifo_on[c] && s->pc[c] != LP_FL_PUSH && s->pc[c] != LP_FL_WAIT;
+}
+
+static size_t lp_next(const lp_t *s, const lp_rules_t *r, lp_t *out) {
+    size_t n = 0;
+    for (int c = 0; c < 2; ++c) {
+        int p = 1 - c;
+        bool in_handler = s->parked[c] || s->victim[c];
+        lp_t t;
+        // Leaving the handlers.
+        if (s->parked[c] && !s->request[c]) {
+            t = *s;
+            t.parked[c] = false;
+            out[n++] = t;
+        }
+        // Entering them.
+        if (!in_handler && !lp_masked_step(s->pc[c])) {
+            if (s->request[c]) {
+                t = *s;
+                t.parked[c] = true;
+                out[n++] = t;
+            }
+            if (s->pending[c] && lp_fifo_enabled(s, c)) {
+                t = *s;
+                t.pending[c] = false;
+                t.acked[p] = true;
+                t.victim[c] = true;
+                out[n++] = t;
+            }
+        }
+        if (in_handler) {
+            continue;
+        }
+        // The thread.
+        t = *s;
+        switch (s->pc[c]) {
+            case LP_GC_LOCK:
+                if (s->gc != 0) {
+                    continue;
+                }
+                t.gc = (uint8_t)(c + 1);
+                t.pc[c] = r->fifo_off ? LP_GC_FIFO_OFF : LP_GC_RING;
+                break;
+            case LP_GC_FIFO_OFF:
+                t.fifo_on[c] = false;
+                t.pc[c] = LP_GC_RING;
+                break;
+            case LP_GC_RING:
+                t.request[p] = true;
+                t.pc[c] = LP_GC_WAIT;
+                break;
+            case LP_GC_WAIT:
+                if (s->parked[p]) {
+                    t.pc[c] = LP_GC_COLLECT;
+                    out[n++] = t;
+                }
+                // park_peer() gives up after PARK_TIMEOUT_US.
+                t = *s;
+                t.request[p] = false;
+                t.pc[c] = r->fifo_on_early ? LP_GC_FIFO_ON : LP_GC_RELEASE;
+                break;
+            case LP_GC_COLLECT:
+                t.pc[c] = r->fifo_on_early ? LP_GC_FIFO_ON : LP_GC_RELEASE;
+                break;
+            case LP_GC_RELEASE:
+                t.request[p] = false;
+                t.pc[c] = r->fifo_on_early ? LP_GC_UNLOCK : LP_GC_FIFO_ON;
+                break;
+            case LP_GC_FIFO_ON:
+                t.fifo_on[c] = true;
+                t.pc[c] = r->fifo_on_early ? LP_GC_RELEASE : LP_GC_UNLOCK;
+                break;
+            case LP_GC_UNLOCK:
+                t.gc = 0;
+                t.pc[c] = LP_FL_LOCK;
+                break;
+            case LP_FL_LOCK:
+                if (s->lockout != 0) {
+                    continue;
+                }
+                t.lockout = (uint8_t)(c + 1);
+                t.pc[c] = LP_FL_PUSH;
+                break;
+            case LP_FL_PUSH:
+                t.pending[p] = true;
+                t.pc[c] = LP_FL_WAIT;
+                break;
+            case LP_FL_WAIT:
+                if (!s->acked[c]) {
+                    continue;
+                }
+                t.acked[c] = false;
+                t.pc[c] = LP_FL_WRITE;
+                break;
+            case LP_FL_WRITE:
+                t.pc[c] = LP_FL_END;
+                break;
+            case LP_FL_END:
+                t.victim[p] = false;
+                t.pc[c] = LP_FL_UNLOCK;
+                break;
+            case LP_FL_UNLOCK:
+                t.lockout = 0;
+                t.pc[c] = LP_DONE;
+                break;
+            default:
+                continue;
+        }
+        out[n++] = t;
+    }
+    return n;
+}
+
+// Explores every interleaving. Returns the number of reachable states in
+// which neither core can move. overlap[c] counts the states in which core c
+// collects while the other core, parked, waits for the acknowledgement of
+// its own flash lockout.
+static int lockout_deadlocks(const lp_rules_t *r, uint32_t overlap[2]) {
+    static uint8_t seen[LP_STATES / 8];
+    static lp_t stack[1u << 16];
+    memset(seen, 0, sizeof(seen));
+    size_t sp = 0;
+    int deadlocks = 0;
+    overlap[0] = overlap[1] = 0;
+    lp_t start;
+    memset(&start, 0, sizeof(start));
+    start.fifo_on[0] = start.fifo_on[1] = true;
+    stack[sp++] = start;
+    uint32_t k0 = lp_key(&start);
+    seen[k0 / 8] |= (uint8_t)(1u << (k0 & 7));
+    while (sp > 0) {
+        lp_t s = stack[--sp];
+        for (int c = 0; c < 2; ++c) {
+            if (s.pc[c] == LP_GC_COLLECT && s.pc[1 - c] == LP_FL_WAIT && s.parked[1 - c]) {
+                overlap[c]++;
+            }
+        }
+        lp_t next[16];
+        size_t n = lp_next(&s, r, next);
+        // A finished core still takes interrupts. A state is stuck when
+        // nothing can move before both cores are done.
+        if (n == 0 && !(s.pc[0] == LP_DONE && s.pc[1] == LP_DONE)) {
+            deadlocks++;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t k = lp_key(&next[i]);
+            if (seen[k / 8] & (1u << (k & 7))) {
+                continue;
+            }
+            seen[k / 8] |= (uint8_t)(1u << (k & 7));
+            if (sp == sizeof(stack) / sizeof(stack[0])) {
+                fprintf(stderr, "lockout model: stack full\n");
+                return -1;
+            }
+            stack[sp++] = next[i];
+        }
+    }
+    return deadlocks;
+}
+
+static void test_park_lockout(void) {
+    uint32_t overlap[2];
+    lp_rules_t adapter = {true, false};
+    CHECK(lockout_deadlocks(&adapter, overlap) == 0);
+    // Both directions are reached: each core collects while the other
+    // waits, parked, for the acknowledgement of its flash lockout.
+    CHECK(overlap[0] > 0 && overlap[1] > 0);
+    // Without the FIFO mask the collector can become the lockout victim of
+    // a core that then parks: each waits for the other, and the collector
+    // never reaches its park timeout.
+    lp_rules_t unmasked = {false, false};
+    CHECK(lockout_deadlocks(&unmasked, overlap) > 0);
+    // Re-enabling the FIFO interrupt before the release has the same
+    // effect: the collector takes the parked core's request and spins.
+    lp_rules_t early = {true, true};
+    CHECK(lockout_deadlocks(&early, overlap) > 0);
+}
+
 int main(void) {
     test_plan();
     test_harvest();
+    test_mark_overflow();
+    test_departure();
+    test_park_lockout();
     if (failures) {
         fprintf(stderr, "host_safepoint: %d failures\n", failures);
         return 1;

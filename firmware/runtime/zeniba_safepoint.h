@@ -17,9 +17,38 @@
 // is enabled and back to OFF only while it holds the GC mutex, after its
 // thread has returned. A collector, which holds the GC mutex for the whole
 // collection, therefore never sees core 1 leave RUNNING.
+//
+// OFF alone does not make core 1 reusable: core 1 releases the GC mutex after
+// it publishes OFF. Its last shared store clears the port's core1_entry.
+// From then on it runs only a RAM loop with interrupts masked that holds no
+// lock and touches nothing but the SIO FIFO. Core 0 resets core 1 or starts a
+// new thread there only when zs_core1_reusable() holds.
 #define ZS_CORE1_OFF 0u
 #define ZS_CORE1_STARTING 1u
 #define ZS_CORE1_RUNNING 2u
+
+// Whether core 0 may reset core 1 and launch a new thread on it. `entry_set`
+// is the port's `core1_entry != NULL`.
+static inline bool zs_core1_reusable(bool entry_set, uint32_t core1_state) {
+    return !entry_set && core1_state == ZS_CORE1_OFF;
+}
+
+// Core 1's departure after its thread function returns, in the order
+// zeniba_core1_entry() performs it. tests/host_safepoint.c checks each step
+// against core 0's collections, resets and flash lockouts, and the experiment
+// audit checks the order of the stores in the linked code.
+enum {
+    ZS_DEPART_RUNNING,      // the thread function runs
+    ZS_DEPART_RETURNED,     // it has returned; flash code, interrupts on
+    ZS_DEPART_GC_LOCKED,    // holds the GC mutex, parking while it waits
+    ZS_DEPART_UNPARKABLE,   // park interrupt off, thread state cleared
+    ZS_DEPART_OFF,          // core1_state = OFF
+    ZS_DEPART_MASKED,       // interrupts masked; RAM code only from here
+    ZS_DEPART_GC_RELEASED,  // GC mutex released
+    ZS_DEPART_ENTRY_CLEAR,  // core1_entry = NULL, the last shared store
+    ZS_DEPART_IDLE,         // RAM loop echoing FIFO lockout requests
+    ZS_DEPART_STEPS
+};
 
 // What a collection does about the other core.
 #define ZS_COLLECT_ALONE 0u   // the other core runs no thread
@@ -68,9 +97,42 @@ static inline void zs_ftb_clear(volatile uint8_t *ftb, size_t block) {
 typedef struct {
     const volatile uint8_t *atb;
     const volatile uint8_t *ftb;
+    // The no-scan table, laid out like the finaliser table, or NULL.
+    const volatile uint8_t *ntb;
     // Highest block ever allocated, inclusive, as in mp_state_mem_area_t.
+    // Every head and tail lies at or below it.
     size_t last_used_block;
 } zs_heap_t;
+
+// Finishes a mark whose stack overflowed, as py/gc.c's static
+// gc_deal_with_stack_overflow() does at the start of gc_collect_end(). While
+// `*overflow` is set, it clears the flag and rescans the children of every
+// marked head that is not no-scan. `rescan` passes the head and its length
+// in blocks to gc_collect_root(), which may overflow again and set the flag.
+// Each round that overflows marks at least one more block, so the loop ends.
+// Returns the number of rounds.
+static inline uint32_t zs_finish_mark(const zs_heap_t *heap, volatile int *overflow,
+    void (*rescan)(void *ctx, size_t block, size_t n_blocks), void *ctx) {
+    uint32_t rounds = 0;
+    while (*overflow) {
+        *overflow = 0;
+        rounds++;
+        for (size_t block = 0; block <= heap->last_used_block; ++block) {
+            if (zs_atb_kind(heap->atb, block) != ZS_AT_MARK) {
+                continue;
+            }
+            if (heap->ntb != NULL && zs_ftb_get(heap->ntb, block)) {
+                continue;
+            }
+            size_t n = 1;
+            while (block + n <= heap->last_used_block && zs_atb_kind(heap->atb, block + n) == ZS_AT_TAIL) {
+                ++n;
+            }
+            rescan(ctx, block, n);
+        }
+    }
+    return rounds;
+}
 
 typedef struct {
     // Unreachable objects with a finaliser, queued to run it after the
@@ -89,10 +151,12 @@ typedef struct {
 // sweep runs no finaliser and frees nothing a queued object needs. The
 // objects stay alive until their finaliser has run outside the collection.
 //
-// If the mark stack overflowed, MicroPython has not yet marked everything
-// reachable, so an unmarked block is not known to be garbage. Then every
-// candidate is only marked, and a later collection queues the ones that are
-// still unreachable.
+// The root mark must be complete, so call zs_finish_mark() first and pass
+// its flag as `overflowed`. If the flag were still set, an unmarked block
+// would not be known to be garbage, and every candidate would only be
+// marked. Marking the candidates may overflow the stack again.
+// gc_collect_end() finishes that mark before the sweep, so everything a
+// queued object references survives.
 static inline zs_harvest_t zs_harvest(const zs_heap_t *heap, bool overflowed,
     bool (*offer)(void *ctx, size_t block), void (*mark)(void *ctx, size_t block), void *ctx) {
     zs_harvest_t r = {0, 0};

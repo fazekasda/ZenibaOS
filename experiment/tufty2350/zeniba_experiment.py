@@ -304,6 +304,20 @@ def alternative_thread(ms):
     ALT[ALT_DONE] = 1
 
 
+# Written by the threads started in phase 0b: the last round that finished,
+# and whether every round found its own list intact.
+QUICK = [0, 0]
+(QUICK_DONE, QUICK_FAILURES) = range(2)
+
+
+def quick_thread(i):
+    """A core 1 thread that allocates and returns at once."""
+    items = [i] * 8
+    if len(items) != 8 or items[7] != i:
+        QUICK[QUICK_FAILURES] += 1
+    QUICK[QUICK_DONE] = i + 1
+
+
 def napping_thread():
     """A core 1 thread that only sleeps, until a retirement ends it."""
     while True:
@@ -457,6 +471,47 @@ def phase_alternative_thread():
         and delta["gc_timed_out"] == [0, 0],
         "forced=%d parked=%r alone=%r refused=%r timed_out=%r"
         % (forced, delta["gc_parked"], delta["gc_alone"], delta["gc_refused"], delta["gc_timed_out"]),
+    )
+
+
+def phase_immediate_restart():
+    log("PHASE 0b a new core 1 thread starts while the last one is still leaving")
+    rounds = 40
+    launches = z.stats()["core1"][0]
+    errors = 0
+    late = 0
+    for i in range(rounds):
+        try:
+            _thread.start_new_thread(quick_thread, (i,))
+        except OSError:
+            errors += 1
+            continue
+        # Busy-wait without sleeping: the next start follows the thread's
+        # return by microseconds, while core 1 still holds or has just
+        # released the GC mutex.
+        end = time.ticks_add(time.ticks_ms(), 500)
+        while QUICK[QUICK_DONE] != i + 1:
+            if time.ticks_diff(end, time.ticks_ms()) <= 0:
+                late += 1
+                break
+        if i % 4 == 3:
+            # The next launch's stack allocation then has to collect while
+            # core 1's previous stack is still in use.
+            gc.collect()
+    end = time.ticks_add(time.ticks_ms(), 1000)
+    while z.core1_state() != CORE1_OFF and time.ticks_diff(end, time.ticks_ms()) > 0:
+        time.sleep_ms(1)
+    started = z.stats()["core1"][0] - launches
+    check(
+        "immediate-restart",
+        errors == 0
+        and late == 0
+        and started == rounds
+        and QUICK[QUICK_DONE] == rounds
+        and QUICK[QUICK_FAILURES] == 0
+        and z.core1_state() == CORE1_OFF,
+        "errors=%d late=%d started=%d done=%d failures=%d state=%d"
+        % (errors, late, started, QUICK[QUICK_DONE], QUICK[QUICK_FAILURES], z.core1_state()),
     )
 
 
@@ -868,6 +923,7 @@ def main():
     z.register(LONG_OWNER, LongOwner)
     _thread.stack_size(WORKER_STACK)
     phase_alternative_thread()
+    phase_immediate_restart()
     check("worker-loop-started", start_worker_loop())
     phase_alloc()
     phase_foreground_raises()
