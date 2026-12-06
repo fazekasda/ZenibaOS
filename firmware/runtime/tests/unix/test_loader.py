@@ -1,0 +1,299 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Host test of firmware/runtime/zeniba_loader.c on the unix port built from
+# the pinned MicroPython source (see flake.nix, check runtime-host-loader).
+#
+#   micropython test_loader.py <empty scratch directory> [<mpy file>]
+#
+# _zltest.bind(slot) stands in for "a callback of this instance is running
+# on this thread". Prints "host_loader: ok" when every check passes.
+
+import gc
+import os
+import sys
+
+import _zltest as zl
+
+FG = 0
+WORKER = 1
+failures = []
+
+
+def check(name, ok, detail=""):
+    if not ok:
+        failures.append(name)
+        print("FAIL", name, detail)
+
+
+def raises(exc, fn, *args):
+    try:
+        fn(*args)
+    except exc:
+        return True
+    except Exception as e:  # noqa: BLE001
+        print("unexpected", type(e).__name__, e)
+        return False
+    return False
+
+
+BASE = sys.argv[1]
+MPY = sys.argv[2] if len(sys.argv) > 2 else None
+
+
+def mkdirs(path):
+    part = ""
+    for c in path.split("/")[1:]:
+        part += "/" + c
+        try:
+            os.mkdir(part)
+        except OSError:
+            pass
+
+
+def write(rel, text, mode="w"):
+    path = BASE + "/" + rel
+    mkdirs(path.rsplit("/", 1)[0])
+    with open(path, mode) as f:
+        f.write(text)
+
+
+# ---- fixtures ----
+
+# One package, used by both slots: a helper with mutable state.
+write("pair/helper.py", """
+import _zltest
+LOCKED_AT_IMPORT = _zltest.files_locked()
+VALUES = []
+BIG = bytearray(16 * 1024)
+def add(v):
+    VALUES.append(v)
+""")
+write("pair/main.py", """
+import helper
+def start(tag):
+    helper.add(tag)
+""")
+write("pair/worker.py", """
+import helper
+def start(tag):
+    helper.add(tag)
+""")
+
+# Two packages with identically named helpers and assets.
+for name, value in (("pkga", "A"), ("pkgb", "B")):
+    write(name + "/helper.py", "NAME = %r\n" % value)
+    write(name + "/main.py", "import helper\n")
+    write(name + "/asset.txt", "asset of " + value)
+    write(name + "/assets/icon.bin", value * 3)
+
+# Circular, nested and relative imports, failures and rollback.
+write("tree/main.py", """
+import a
+import lib.util
+from lib import util as util2
+from lib.sub import deep
+""")
+write("tree/a.py", """
+import b
+X = 1
+def f():
+    return b.Y
+""")
+write("tree/b.py", """
+import a
+SEEN_X_DURING_IMPORT = hasattr(a, "X")
+Y = 2
+def g():
+    return a.X
+""")
+write("tree/lib/__init__.py", """
+from . import util
+""")
+write("tree/lib/util.py", """
+from .sub import deep
+from . import sib
+VALUE = deep.D + 1
+""")
+write("tree/lib/sib.py", "S = 's'\n")
+write("tree/lib/sub/__init__.py", "")
+write("tree/lib/sub/deep.py", "D = 41\n")
+write("tree/counter.py", "TOUCHED = [0]\n")
+write("tree/broken.py", """
+import counter
+counter.TOUCHED[0] += 1
+raise ValueError("broken at import")
+""")
+write("tree/syntax.py", "def (:\n")
+write("tree/outer.py", """
+try:
+    import inner_broken
+    INNER = True
+except ImportError:
+    INNER = False
+OK = 1
+""")
+write("tree/inner_broken.py", "import does_not_exist\n")
+write("tree/c1.py", "import c2\n")
+write("tree/c2.py", "import c1\nraise RuntimeError('c2 fails')\n")
+write("tree/toprel.py", "from . import a\n")
+write("tree/json.py", "SHADOW = True\n")
+write("tree/gc.py", "SHADOW = True\n")
+write("tree/entry_fails.py", "import counter\nraise KeyError('entry')\n")
+write("tree/big.txt", "x" * (64 * 1024 + 1))
+write("tree/exact.txt", "y" * (64 * 1024))
+if MPY:
+    with open(MPY, "rb") as src:
+        write("tree/compiled.mpy", src.read(), "wb")
+
+# A module that only the default importer can see, through sys.path.
+write("syspath/outside.py", "WHERE = 'sys.path'\n")
+sys.path.append(BASE + "/syspath")
+
+# ---- tests ----
+
+
+def test_same_package_pair():
+    zl.reset()
+    zl.new(FG, BASE + "/pair")
+    zl.new(WORKER, BASE + "/pair")
+    fg = zl.entry(FG, "main.py")
+    wk = zl.entry(WORKER, "worker.py")
+    check("pair distinct helpers", fg.helper is not wk.helper)
+    fg.start("fg-1")
+    wk.start("wk-1")
+    wk.start("wk-2")
+    check("pair fg values", fg.helper.VALUES == ["fg-1"], fg.helper.VALUES)
+    check("pair worker values", wk.helper.VALUES == ["wk-1", "wk-2"], wk.helper.VALUES)
+    check("files lock released during module code", fg.helper.LOCKED_AT_IMPORT is False)
+    check("no sys.modules entry", "helper" not in sys.modules and "main" not in sys.modules)
+    check("cache contents", sorted(zl.modules(FG).keys()) == ["helper", "main"])
+    worker_helper = wk.helper
+    # Replace the foreground 60 times with collections in between. Every new
+    # instance starts with an empty helper; the worker keeps its list; the
+    # old instances' modules (16 KiB each) are collected.
+    gc.collect()
+    free_before = gc.mem_free()
+    fresh = True
+    for i in range(60):
+        zl.teardown(FG)
+        zl.new(FG, BASE + "/pair")
+        m = zl.entry(FG, "main.py")
+        fresh = fresh and m.helper.VALUES == [] and m.helper is not worker_helper
+        m.start("fg-%d" % i)
+        wk.start("w%d" % i)
+        if i % 4 == 0:
+            gc.collect()
+    m = None
+    gc.collect()
+    check("replacement starts fresh", fresh)
+    check("worker retains state", len(worker_helper.VALUES) == 62 and worker_helper.VALUES[:2] == ["wk-1", "wk-2"])
+    check("worker module unchanged", zl.modules(WORKER)["helper"] is worker_helper)
+    grown = free_before - gc.mem_free()
+    check("old instances collected", grown < 40 * 1024, "heap grew by %d" % grown)
+    s = zl.stats(FG)
+    check("contexts counted", s["contexts"] == 61 and s["teardowns"] == 60, s)
+    zl.teardown(FG)
+    zl.teardown(WORKER)
+    check("teardown clears", zl.modules(FG) is None and zl.root(WORKER) is None)
+
+
+def test_identical_names():
+    zl.reset()
+    zl.new(FG, BASE + "/pkga")
+    zl.new(WORKER, BASE + "/pkgb")
+    a = zl.entry(FG, "main.py")
+    b = zl.entry(WORKER, "main.py")
+    check("helper A", a.helper.NAME == "A")
+    check("helper B", b.helper.NAME == "B")
+    zl.bind(FG)
+    check("asset A", zl.read("asset.txt") == b"asset of A")
+    check("nested asset A", zl.read("assets/icon.bin") == b"AAA")
+    check("path A", zl.path("assets/icon.bin") == BASE + "/pkga/assets/icon.bin")
+    zl.bind(WORKER)
+    check("asset B", zl.read("asset.txt") == b"asset of B")
+    # Escapes and malformed names are refused before touching the disk.
+    bad = ("../pkga/asset.txt", "/etc/passwd", "assets/../asset.txt", "./asset.txt",
+           "assets//icon.bin", "", "assets/", "a\\b", "x" * 97)
+    refused = all(raises(ValueError, zl.read, n) for n in bad)
+    check("escapes refused", refused)
+    check("escapes counted", zl.stats(WORKER)["paths_rejected"] == len(bad), zl.stats(WORKER))
+    check("missing asset", raises(OSError, zl.read, "nope.txt"))
+    zl.bind(None)
+    check("unbound read refused", raises(RuntimeError, zl.read, "asset.txt"))
+
+
+def test_imports():
+    zl.reset()
+    zl.new(FG, BASE + "/tree")
+    m = zl.entry(FG, "main.py")
+    mods = zl.modules(FG)
+    check("circular a->b", m.a.f() == 2)
+    check("circular b->a", mods["b"].g() == 1)
+    check("partial module seen during cycle", mods["b"].SEEN_X_DURING_IMPORT is False)
+    check("nested package", m.lib.util.VALUE == 42)
+    check("from-import submodule", m.util2 is m.lib.util and m.deep is mods["lib.sub.deep"])
+    check("relative sibling", mods["lib.sib"].S == "s")
+    check("package __path__", mods["lib"].__path__ == BASE + "/tree/lib")
+    check("module __file__", mods["a"].__file__ == BASE + "/tree/a.py")
+    zl.bind(FG)
+    try:
+        # Rollback: a module that raises during import leaves no cache entry
+        # and runs again on the next attempt.
+        check("broken raises", raises(ValueError, __import__, "broken"))
+        check("broken rolled back", "broken" not in mods)
+        check("broken retried", raises(ValueError, __import__, "broken"))
+        check("broken ran twice", mods["counter"].TOUCHED[0] == 2)
+        check("syntax error rolled back", raises(SyntaxError, __import__, "syntax") and "syntax" not in mods)
+        outer = __import__("outer")
+        check("caught nested failure", outer.OK == 1 and outer.INNER is False)
+        check("inner rolled back", "inner_broken" not in mods and "outer" in mods)
+        check("circular failure", raises(RuntimeError, __import__, "c1"))
+        check("circular failure rolled back", "c1" not in mods and "c2" not in mods)
+        check("relative beyond top", raises(ImportError, __import__, "toprel"))
+        check("toprel rolled back", "toprel" not in mods)
+        # Built-ins: non-extensible first, then the package, then extensible.
+        import gc as g  # noqa: F811
+        check("non-extensible built-in wins", not hasattr(g, "SHADOW"))
+        import json as j
+        check("package shadows extensible built-in", getattr(j, "SHADOW", False) is True)
+        import _zltest as t
+        check("firmware module", t is zl)
+        # Only the package and firmware are visible to an instance.
+        check("sys.path refused", raises(ImportError, __import__, "outside"))
+        check("missing module", raises(ImportError, __import__, "nowhere"))
+        check("bad name", raises(ImportError, __import__, "a-b"))
+        check("lock never left held", zl.lock_errors() == 0 and not zl.files_locked())
+        if MPY:
+            c = __import__("compiled")
+            check("mpy module", c.VALUE == 1234 and c.f(2) == 4)
+        check("read limit", raises(ValueError, zl.read, "big.txt"))
+        check("read at limit", len(zl.read("exact.txt")) == 64 * 1024)
+    finally:
+        zl.bind(None)
+    s = zl.stats(FG)
+    check("rollbacks counted", s["rollbacks"] >= 7, s)
+    # Unbound code uses the default importer and sys.modules.
+    import outside
+    check("default importer when unbound", outside.WHERE == "sys.path" and "outside" in sys.modules)
+    check("instance modules stay private", "a" not in sys.modules and "lib" not in sys.modules)
+    # Entry points.
+    check("entry escape", raises(ValueError, zl.entry, FG, "../pair/main.py"))
+    check("entry not .py", raises(ValueError, zl.entry, FG, "asset.txt"))
+    check("entry missing", raises(ImportError, zl.entry, FG, "nope.py"))
+    check("entry fails", raises(KeyError, zl.entry, FG, "entry_fails.py"))
+    check("entry rolled back", "entry_fails" not in zl.modules(FG))
+    check("entry cached", zl.entry(FG, "main.py") is m)
+    check("bad root", raises(ValueError, zl.new, WORKER, "relative/root"))
+    check("bad root dots", raises(ValueError, zl.new, WORKER, BASE + "/../x"))
+    check("bad root slash", raises(ValueError, zl.new, WORKER, BASE + "/tree/"))
+    check("no context", raises(RuntimeError, zl.entry, WORKER, "main.py"))
+
+
+test_same_package_pair()
+test_identical_names()
+test_imports()
+zl.reset()
+if failures:
+    print("host_loader: %d failures" % len(failures))
+    sys.exit(1)
+print("host_loader: ok")

@@ -65,7 +65,7 @@ A Rust staticlib bundles `compiler_builtins`, which defines weak `memcpy`, `mems
 
 **Callbacks outside native locks.** The only native lock is the hardware spin lock around the mailbox copy. Taking it increments a per-core counter. `dispatch()` refuses to call Python when that counter is nonzero, reports `ZENIBA_EXC_LOCK_HELD` and counts a violation. The supervisor is never locked because it is confined to core 0. Python never runs inside a Rust call.
 
-**GC roots.** Three MicroPython root-pointer arrays hold the app factories, each slot's app object and each slot's ctx tuple. A slot's dispatcher sets them at launch and clears them at stop, so a stopped instance's objects become garbage. Stop currently has nothing else to release. Timers, transfers and registrations join the stop path with P05 and P07.
+**GC roots.** Three MicroPython root-pointer arrays hold the app factories, each slot's app object and each slot's ctx tuple. A slot's dispatcher sets them at launch and clears them at stop, so a stopped instance's objects become garbage. Stop also releases the instance's operations, operation callbacks and package context, as described in [per-instance loader and teardown](instance-loader.md#teardown). Transfers join the stop path with P07.
 
 **Registration closes at the first `run()`.** `register()` raises `RuntimeError` once `run()` has started, until the next `init()`. Core 1 reads the registry only for a Launch that `run()` hands it through the mailbox. The mailbox spin lock has full barriers, so every registry write happens before that read, and nothing writes the registry afterwards. Register every app before the first `run()`.
 
@@ -177,7 +177,7 @@ Observed on 6 December 2026 with Nix 2.34.9 on x86_64-linux, sandbox enabled, at
 | `zenibaos-p04-experiment.uf2` | `4c671b48c5423d2a08bfdeb1d5477474e413bdb83a9c8b8a3f19279420532586` |
 | `zenibaos-p04-experiment.elf` | `284ead28147def6495715612a3ff77dcdcf3b4143df40c42aaecb952a585d369` |
 
-The ELF digest includes the Nix store paths of the runtime sources, so a change to any adapter or supervisor source changes it. The LED image `zenibaos.uf2` is unchanged at `3d38ae8137a87ec97cf88bcf1f13fb9aefa43e175a03720762ab8be3933f7c56`. The binary end comes from the audit's `picotool.txt`, the SRAM figures from its `memory.txt`, so `nix build .#checks.x86_64-linux.tufty2350-p04-experiment` reproduces every row below.
+The ELF digest includes the Nix store paths of the runtime sources, so a change to any adapter or supervisor source changes it. P05 added the loader to the shared runtime. At the P05 head the P04 image is `8d5a6751b8a18c7c2d8df0e1b595405f77122a02e2acfc4b4b5443d20e73d1ea` and ends at `0x10158c48`. Its P04 checks still pass. The LED image `zenibaos.uf2` is unchanged at `3d38ae8137a87ec97cf88bcf1f13fb9aefa43e175a03720762ab8be3933f7c56`. The binary end comes from the audit's `picotool.txt`, the SRAM figures from its `memory.txt`, so `nix build .#checks.x86_64-linux.tufty2350-p04-experiment` reproduces every row below.
 
 | Fact | Reference 3.1.1 | P04 experiment |
 | --- | --- | --- |

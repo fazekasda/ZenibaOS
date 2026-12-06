@@ -44,6 +44,16 @@ nix build .#checks.x86_64-linux.runtime-host-abi
 
 The [threaded VM notes](docs/threaded-vm.md) describe the checks and the bench procedure.
 
+The per-instance loader runs in the same runtime. Its experiment image and host tests build with:
+
+```sh
+nix build .#tufty2350-p05-experiment
+nix build .#checks.x86_64-linux.tufty2350-p05-experiment
+nix build .#checks.x86_64-linux.runtime-host-loader
+```
+
+`runtime-host-loader` builds the MicroPython unix port from the pinned source with every import routed through the loader. The [loader notes](docs/instance-loader.md) describe the interfaces and the bench procedure.
+
 The board services for the lifecycle experiment have their own bench image and host tests. `nix build .#tufty2350-boardtest` builds the image, and `nix flake check` runs the `board-services-tests` and `tufty2350-boardtest` checks. The [board services notes](docs/board-services.md) list the interfaces, the hardware they claim and the bench steps.
 
 Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](docs/paced-transfer-fixture.md) serves the controlled download for the lifecycle experiment. `nix flake check` runs its tests.

@@ -67,6 +67,11 @@
           };
           reference = import ./reference/tufty2350 { inherit pkgs; };
           experiment = import ./experiment/tufty2350 { inherit pkgs rust reference; };
+          # Task P05. The same runtime with the per-instance loader experiment frozen.
+          experimentP05 = import ./experiment/tufty2350 {
+            inherit pkgs rust reference;
+            variant = "p05";
+          };
           # Task P02. A separate bench image. The default package stays the LED build.
           boardServices = import ./experiment/board-services { inherit pkgs reference; };
         in
@@ -77,6 +82,7 @@
             firmware
             reference
             experiment
+            experimentP05
             boardServices
             ;
           shell = pkgs.mkShellNoCC {
@@ -92,6 +98,7 @@
         tufty2350 = project.${system}.firmware;
         tufty2350-reference = project.${system}.reference;
         tufty2350-p04-experiment = project.${system}.experiment;
+        tufty2350-p05-experiment = project.${system}.experimentP05;
         tufty2350-boardtest = project.${system}.boardServices.firmware;
       });
       devShells = perSystem (system: {
@@ -107,6 +114,7 @@
             firmware
             reference
             experiment
+            experimentP05
             boardServices
             ;
         in
@@ -154,10 +162,11 @@
               $CC $cflags runtime/tests/host_supervisor.c "$lib" -Wl,--gc-sections -o host_supervisor
               $CC $cflags runtime/tests/host_relay.c runtime/zeniba_relay.c "$lib" -Wl,--gc-sections -o host_relay
               $CC $cflags runtime/tests/host_safepoint.c -o host_safepoint
-              for t in host_supervisor host_relay host_safepoint; do
+              $CC $cflags runtime/tests/host_ops.c runtime/zeniba_ops.c "$lib" -Wl,--gc-sections -o host_ops
+              for t in host_supervisor host_relay host_safepoint host_ops; do
                 ./$t | tee -a test-log
               done
-              test "$(grep -c ': ok$' test-log)" -eq 3
+              test "$(grep -c ': ok$' test-log)" -eq 4
               runHook postBuild
             '';
             installPhase = ''
@@ -165,6 +174,53 @@
               cp test-log "$out/"
             '';
           };
+          # Task P05. The per-instance loader in the unix port built from the
+          # pinned MicroPython source, with every import routed through it
+          # as on the badge. tests/unix/test_loader.py drives it.
+          runtime-host-loader = pkgs.stdenv.mkDerivation {
+            name = "check-runtime-host-loader";
+            src = ./firmware/runtime;
+            nativeBuildInputs = [ pkgs.python3 ];
+            dontConfigure = true;
+            buildPhase = ''
+              runHook preBuild
+              cp -R --no-preserve=mode ${reference.sources.micropython} mp
+              cp -R tests/unix/variant mp/ports/unix/variants/zeniba
+              make -C mp/mpy-cross -j"$NIX_BUILD_CORES" > build-log 2>&1 || { cat build-log; exit 1; }
+              make -C mp/ports/unix -j"$NIX_BUILD_CORES" VARIANT=zeniba \
+                USER_C_MODULES="$PWD/tests/unix" >> build-log 2>&1 || { cat build-log; exit 1; }
+              printf 'VALUE = 1234\ndef f(x):\n    return x * 2\n' > compiled.py
+              mp/mpy-cross/build/mpy-cross compiled.py -o compiled.mpy
+              # Package roots are limited to 64 bytes.
+              scratch=$(mktemp -d "$TMPDIR/zl.XXXXXX")
+              status=0
+              mp/ports/unix/build-zeniba/micropython tests/unix/test_loader.py "$scratch" compiled.mpy > test-log 2>&1 || status=$?
+              cat test-log
+              [ "$status" -eq 0 ]
+              grep -qx 'host_loader: ok' test-log
+              runHook postBuild
+            '';
+            installPhase = ''
+              mkdir "$out"
+              cp test-log "$out/"
+            '';
+          };
+          tufty2350-p05-experiment =
+            pkgs.runCommand "check-tufty2350-p05-experiment"
+              {
+                nativeBuildInputs = [
+                  pkgs.picotool
+                  pkgs.gcc-arm-embedded
+                  pkgs.python3
+                ];
+              }
+              ''
+                python3 -I ${./experiment/tufty2350/audit.py} \
+                  --variant p05 \
+                  --experiment ${experimentP05} \
+                  --reference ${reference} \
+                  --out "$out"
+              '';
           tufty2350-p04-experiment =
             pkgs.runCommand "check-tufty2350-p04-experiment"
               {
