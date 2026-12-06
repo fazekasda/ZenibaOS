@@ -558,25 +558,33 @@ class Service:
             return True
 
     def _parse_head(self, t, head):
-        try:
-            text = head.decode()
-        except UnicodeError:
-            return ERR_PROTOCOL, 2
-        lines = text.split("\r\n")
-        status = lines[0].split(" ")
-        if len(status) < 2 or not status[0].startswith("HTTP/1."):
+        """`head` is every byte before the first CRLF CRLF. The whole head is
+        checked as octets before any field is interpreted or stored. Lines
+        end only at CRLF. A lone CR or LF, another control byte or a
+        non-ASCII byte anywhere in the head ends the transfer with protocol,
+        because a parser that splits lines on a bare LF would see a header
+        boundary, and maybe a Content-Length or Transfer-Encoding, that this
+        one does not."""
+        lines = head.split(b"\r\n")
+        for line in lines:
+            if not _is_text(line):
+                return ERR_PROTOCOL, 2
+        status = lines[0]
+        # Only "HTTP/1.0" or "HTTP/1.1", one space, three digits, then the
+        # end of the line or one space and a reason phrase.
+        if status[:9] not in (b"HTTP/1.0 ", b"HTTP/1.1 "):
             return ERR_PROTOCOL, 3
-        try:
-            t.status = int(status[1])
-        except ValueError:
+        if len(status) < 12 or not _is_digits(status[9:12]) or (len(status) > 12 and status[12] != 0x20):
             return ERR_PROTOCOL, 4
+        t.status = int(status[9:12])
         if t.status != 200:
             return ERR_HTTP, t.status
         # Framing comes from every header line, before the capped copy below
         # drops or shortens anything.
         fields = []
         length = -1
-        for line in lines[1:]:
+        for raw in lines[1:]:
+            line = raw.decode()  # ASCII, checked above
             i = line.find(":")
             # No folded lines, and no space between the name and the colon.
             if i <= 0 or not _is_token(line[:i]):
@@ -751,6 +759,22 @@ def _is_token(name):
         return False
     for c in name:
         if not (("a" <= c <= "z") or ("A" <= c <= "Z") or ("0" <= c <= "9") or c in _TCHAR):
+            return False
+    return True
+
+
+def _is_text(line):
+    """True when every byte is visible ASCII, a space or a tab. CR, LF, NUL,
+    the other controls, DEL and bytes above 0x7E are not allowed."""
+    for b in line:
+        if b != 0x09 and not 0x20 <= b <= 0x7E:
+            return False
+    return True
+
+
+def _is_digits(b):
+    for c in b:
+        if not 0x30 <= c <= 0x39:
             return False
     return True
 

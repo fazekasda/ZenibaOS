@@ -794,6 +794,155 @@ class ServiceTests(unittest.TestCase):
         t = self.framing(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc")
         self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 3))
 
+    # -- head octets and status line -------------------------------------------
+
+    def protocol_failure(self, head, detail, split=None):
+        """Runs `head` plus a three-byte body through open()/poll() and the
+        owner's reads. Exactly one protocol END, no bytes for the owner, no
+        READABLE, nothing stored, everything released. `split` feeds the
+        response in pieces of that size with would-block gaps."""
+        data = head + b"abc"
+        if split:
+            script = []
+            for i in range(0, len(data), split):
+                script += [data[i : i + split], None]
+        else:
+            script = [data]
+        port, sv, svc = make(script + [b""])
+        t = self.open(sv, svc, buffer=256)
+        events = []
+        for _ in range(4 * len(script) + 20):
+            svc.poll()
+            port.now += 10
+            events += sv.take()
+            self.assertEqual(self.read_all(sv, t), b"")
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, detail))
+        self.assertEqual(ends(events), [(t.id, zn.ERR_PROTOCOL)])
+        self.assertEqual([k for k, _ in events if k == zn.EV_READABLE], [])
+        self.assertEqual((t.delivered, t.received, t.length, t.headers), (0, 0, -1, {}))
+        self.assertEqual(len(t._ring), 0)
+        self.assertTrue(port.conns[0].closed)
+        self.assertTrue(all(n <= zn.MAX_HEAD + 1 for n in port.conns[0].reads))
+        self.assertEqual(svc.stats["sockets_open"], 0)
+        self.assertEqual(svc.stats["ended"][zn.OK], 0)
+        self.assertEqual(svc.stats["ended"][zn.ERR_PROTOCOL], 1)
+        sv.as_worker(t.close)
+        svc.poll()
+        self.assertEqual(svc.active(), 0)
+        self.assertEqual(svc.stats["double_end"], 0)
+        return t
+
+    def test_bare_cr_or_lf_cannot_hide_framing(self):
+        # Each head ends OK after three bytes for a parser that splits only
+        # on CRLF, while a parser that also splits on a bare CR or LF sees a
+        # second Content-Length or a Transfer-Encoding.
+        ok = b"HTTP/1.1 200 OK\r\n"
+        cases = [
+            ok + b"Content-Length: 3\r\nX-A: a\nContent-Length: 9\r\n\r\n",
+            ok + b"Content-Length: 3\r\nX-A: a\rContent-Length: 9\r\n\r\n",
+            ok + b"Content-Length: 3\r\nX-A: a\nTransfer-Encoding: chunked\r\n\r\n",
+            ok + b"Content-Length: 3\r\nX-A: a\rTransfer-Encoding: chunked\r\n\r\n",
+            ok + b"X-A: a\nContent-Length: 9\r\nContent-Length: 3\r\n\r\n",
+            ok + b"Content-Length: 3\nTransfer-Encoding: chunked\r\n\r\n",
+            ok + b"Content-Length: 3\r\nX-A: a\n\r\n\r\n",  # LF before the final CRLF CRLF
+            b"HTTP/1.1 200 OK\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n",
+            b"HTTP/1.1 200 OK\rContent-Length: 9\r\nContent-Length: 3\r\n\r\n",
+            b"HTTP/1.1 200 \nContent-Length: 3\r\n\r\n",
+            # Other controls and non-ASCII are rejected the same way.
+            ok + b"Content-Length: 3\r\nX-A: a\x00b\r\n\r\n",
+            ok + b"Content-Length: 3\r\nX-A: a\x7fb\r\n\r\n",
+            ok + b"Content-Length: 3\r\nX-A: caf\xc3\xa9\r\n\r\n",
+            ok + b"Content-Length: 3\r\nX-A: \xff\r\n\r\n",
+            b"HTTP/1.1 200 \xc3\x96K\r\nContent-Length: 3\r\n\r\n",
+        ]
+        for head in cases:
+            for split in (None, 1, 7):
+                with self.subTest(head=head, split=split):
+                    self.protocol_failure(head, 2, split)
+
+    def test_status_line_is_strict(self):
+        tail = b"\r\nContent-Length: 3\r\n\r\n"
+        cases = [
+            (b"HTTP/1.abc +200 OK", 3),
+            (b"HTTP/1.2 200 OK", 3),
+            (b"HTTP/2 200 OK", 3),
+            (b"http/1.1 200 OK", 3),
+            (b" HTTP/1.1 200 OK", 3),
+            (b"HTTP/1.1  200 OK", 4),
+            (b"HTTP/1.1 +200 OK", 4),
+            (b"HTTP/1.1 -200 OK", 4),
+            (b"HTTP/1.1 2000 OK", 4),
+            (b"HTTP/1.1 20 OK", 4),
+            (b"HTTP/1.1 200OK", 4),
+            (b"HTTP/1.1 200\tOK", 4),
+            (b"HTTP/1.1 0x2 OK", 4),
+            (b"HTTP/1.1", 3),
+        ]
+        for line, detail in cases:
+            for split in (None, 3):
+                with self.subTest(line=line, split=split):
+                    t = self.protocol_failure(line + tail, detail, split)
+                    self.assertEqual(t.status, 0)
+
+    def test_supported_heads_accepted(self):
+        # Valid heads, fed one byte at a time with would-block gaps, then a
+        # body larger than the ring so reading stops on backpressure.
+        data = body(1000)
+        heads = [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nX-A: a\tb \r\n\r\n",
+            b"HTTP/1.0 200 OK\r\nContent-Length: 1000\r\n\r\n",
+            b"HTTP/1.1 200\r\nContent-Length:1000\r\n\r\n",
+            b"HTTP/1.1 200 \r\nContent-Length: 1000\r\n\r\n",
+            b"HTTP/1.1 200 All\tgood ~!\r\ncontent-length: \t1000\t\r\nContent-Encoding: identity\r\n\r\n",
+        ]
+        for head in heads:
+            with self.subTest(head=head):
+                script = []
+                for i in range(len(head)):
+                    script += [head[i : i + 1], None]
+                script += [data[:300], None, data[300:], b""]
+                port, sv, svc = make(script)
+                t = self.open(sv, svc, buffer=256)
+                for _ in range(2 * len(head) + 5):
+                    svc.poll()
+                    port.now += 10
+                self.assertEqual(t.phase, zn.BODY)
+                self.assertEqual(t._fill, 256)  # ring full, reading stopped
+                taken = t.received
+                run(port, svc, 5)
+                self.assertEqual(t.received, taken)
+                got = bytearray()
+                events = []
+                for _ in range(100):
+                    svc.poll()
+                    port.now += 10
+                    events += sv.take()
+                    got += self.read_all(sv, t, 61)
+                self.assertEqual(bytes(got), data)
+                self.assertEqual(t.result(), (zn.OK, 1000))
+                self.assertEqual(ends(events), [(t.id, zn.OK)])
+                self.assertEqual(t.status, 200)
+                self.assertEqual(t.header("content-length"), "1000")
+                self.assertLessEqual(svc.stats["buffer_peak"], 256)
+                self.assertEqual(svc.stats["sockets_open"], 0)
+                self.assertEqual(svc.stats["double_end"], 0)
+        port, sv, svc = make([b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nX-A: a\tb \r\n\r\nabc", b""])
+        t = self.open(sv, svc)
+        run(port, svc, 5)
+        self.assertEqual(self.read_all(sv, t), b"abc")
+        run(port, svc, 5)
+        self.assertEqual(t.result(), (zn.OK, 3))
+        self.assertEqual(t.header("X-A"), "a\tb")
+
+    def test_http_status_after_octet_check(self):
+        # A 404 is reported as http only when its head is clean.
+        t = self.protocol_failure(b"HTTP/1.1 404 Not Found\r\nX: a\nB: c\r\n\r\n", 2)
+        self.assertEqual(t.status, 0)
+        port, sv, svc = make([b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"])
+        t = self.open(sv, svc)
+        run(port, svc, 5)
+        self.assertEqual(t.result(), (zn.ERR_HTTP, 404))
+
     # -- close: idempotent and bounded ----------------------------------------
 
     def test_repeated_close_is_bounded(self):

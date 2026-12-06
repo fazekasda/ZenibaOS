@@ -22,6 +22,16 @@ MICROPYTHON = shutil.which("micropython")
 
 @unittest.skipIf(MICROPYTHON is None, "no micropython binary on PATH")
 class MicroPythonPort(unittest.TestCase):
+    def test_head_parser(self):
+        out = subprocess.run(
+            [MICROPYTHON, str(HERE / "mpy_head.py"), str(HERE.parent)],
+            capture_output=True, text=True, timeout=60,
+        )
+        log = out.stdout + out.stderr
+        print(log)
+        self.assertEqual(out.returncode, 0, log)
+        self.assertIn("HEAD RESULT PASS 14/14", log)
+
     def test_cases_with_device_port(self):
         fixture = Fixture().start()
         self.addCleanup(fixture.stop)
