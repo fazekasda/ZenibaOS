@@ -29,7 +29,7 @@ ERR_CERT_NAME = 6  # certificate does not name the requested host
 ERR_CERT_TIME = 7  # certificate not valid at the badge's clock
 ERR_TLS = 8  # other handshake or record failure
 ERR_TIMEOUT = 9  # overall deadline or idle deadline passed
-ERR_PROTOCOL = 10  # malformed or unsupported HTTP response
+ERR_PROTOCOL = 10  # malformed, ambiguous or unsupported HTTP response
 ERR_HTTP = 11  # status other than 200, detail is the status
 ERR_TRUNCATED = 12  # connection ended before Content-Length bytes
 ERR_IO = 13  # socket error after the handshake
@@ -213,12 +213,17 @@ class Transfer:
     def close(self):
         """Ends the transfer if it is still running (code ERR_CANCELLED, no
         event) and forgets the handle. The service releases the socket at its
-        next poll. Idempotent."""
+        next poll. Idempotent: only the first call on a handle the service
+        still holds queues it, so the close queue never holds more entries
+        than there are live transfers."""
         svc = self._svc
         svc._check_owner(self)
         with svc.lock:
+            if self.closed:
+                return
             self.closed = True
-            svc._closing.append(self)
+            if self in svc._transfers:
+                svc._closing.append(self)
 
     def result(self):
         """(code, detail) once ended, else None."""
@@ -264,6 +269,7 @@ class Service:
             "joins": 0,
             "poll_max_us": 0,
             "refused": 0,  # open() calls refused synchronously
+            "close_errors": 0,  # port.close() raised; the socket is released anyway
         }
 
     # -- association ---------------------------------------------------------
@@ -428,9 +434,13 @@ class Service:
         return self.sv.occupant(slot) == generation
 
     def _forget(self, t):
+        # Keeps _closing a subset of _transfers, so it holds at most
+        # MAX_TRANSFERS entries whatever order close() and core 0 run in.
         with self.lock:
             if t in self._transfers:
                 self._transfers.remove(t)
+            if t in self._closing:
+                self._closing.remove(t)
 
     def _timed_out(self, t, now):
         port = self.port
@@ -562,27 +572,37 @@ class Service:
             return ERR_PROTOCOL, 4
         if t.status != 200:
             return ERR_HTTP, t.status
+        # Framing comes from every header line, before the capped copy below
+        # drops or shortens anything.
+        fields = []
+        length = -1
         for line in lines[1:]:
             i = line.find(":")
-            if i <= 0:
+            # No folded lines, and no space between the name and the colon.
+            if i <= 0 or not _is_token(line[:i]):
                 return ERR_PROTOCOL, 5
-            name = line[:i].strip().lower()
-            value = line[i + 1 :].strip()
-            if name == "transfer-encoding" and value.lower() != "identity":
+            name = line[:i].lower()
+            value = line[i + 1 :].strip(" \t")
+            if name == "transfer-encoding":
+                # Content-Length is the only framing the service accepts.
                 return ERR_PROTOCOL, 6
             if name == "content-encoding" and value.lower() != "identity":
                 return ERR_PROTOCOL, 7
-            if len(t.headers) < MAX_HEADERS:
-                t.headers[name] = value[:MAX_HEADER_VALUE]
-        length = t.headers.get("content-length")
-        if length is None:
+            if name == "content-length":
+                n = _parse_length(value)
+                if n < 0:
+                    return ERR_PROTOCOL, 9
+                if length >= 0 and n != length:
+                    return ERR_PROTOCOL, 10
+                length = n
+            fields.append((name, value))
+        if length < 0:
             return ERR_PROTOCOL, 8
-        try:
-            t.length = int(length)
-        except ValueError:
-            return ERR_PROTOCOL, 9
-        if t.length < 0:
-            return ERR_PROTOCOL, 9
+        t.length = length
+        # Diagnostic copy for header(). It never decides framing.
+        for name, value in fields:
+            if name in t.headers or len(t.headers) < MAX_HEADERS:
+                t.headers[name] = value[:MAX_HEADER_VALUE]
         return OK, 0
 
     def _read_body(self, t, now):
@@ -675,17 +695,27 @@ class Service:
         self.stats["dns_open"] += d
 
     def _close_socket(self, t):
+        """Closes the TLS object, then the raw socket under it. Closing TLS
+        normally closes the socket it wraps, but after a failed asynchronous
+        handshake the pinned modtls has already dropped its reference to the
+        socket, and its close() no longer reaches it. The service holds its
+        own reference from connect() and closes it here in every case. Both
+        closes are idempotent in the ports; the count drops once per socket.
+        A failing close is counted and never stops the release."""
         port = self.port
-        if t._tls is not None:
-            port.close(t._tls)
-            t._tls = None
-            if t._sock is not None:
-                # Closing the TLS object closes the socket it wraps.
-                t._sock = None
-                self._count_socket(-1)
-        if t._sock is not None:
-            port.close(t._sock)
-            t._sock = None
+        tls, sock = t._tls, t._sock
+        t._tls = None
+        t._sock = None
+        if tls is not None:
+            try:
+                port.close(tls)
+            except Exception:  # noqa: BLE001 - release the socket regardless
+                self.stats["close_errors"] += 1
+        if sock is not None:
+            try:
+                port.close(sock)
+            except Exception:  # noqa: BLE001
+                self.stats["close_errors"] += 1
             self._count_socket(-1)
 
     def _finish(self, t, code, detail):
@@ -699,11 +729,7 @@ class Service:
             self.port.dns_cancel(t._dns)
             t._dns = None
             self._count_dns(-1)
-        try:
-            self._close_socket(t)
-        except Exception:  # noqa: BLE001 - a failing close must not skip the end
-            t._tls = None
-            t._sock = None
+        self._close_socket(t)
         with self.lock:
             t.phase = END
             t.code = code
@@ -713,6 +739,31 @@ class Service:
             t._ring = bytearray(0)
             t._end_pending = code not in SILENT and not t.closed
         self.stats["ended"][code] += 1
+
+
+_TCHAR = "!#$%&'*+-.^_`|~"
+MAX_LENGTH_DIGITS = 10
+
+
+def _is_token(name):
+    """RFC 9110 token: a header name with no spaces or controls."""
+    if not name:
+        return False
+    for c in name:
+        if not (("a" <= c <= "z") or ("A" <= c <= "Z") or ("0" <= c <= "9") or c in _TCHAR):
+            return False
+    return True
+
+
+def _parse_length(value):
+    """Content-Length value -> int, or -1 unless it is 1 to 10 ASCII digits.
+    Lists, signs, spaces and longer values are ambiguous and rejected."""
+    if not 0 < len(value) <= MAX_LENGTH_DIGITS:
+        return -1
+    for c in value:
+        if not "0" <= c <= "9":
+            return -1
+    return int(value)
 
 
 def parse_url(url):

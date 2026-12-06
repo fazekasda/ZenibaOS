@@ -63,6 +63,12 @@ class Port(dev.Port):
         self.year = None
         self.dns = {}
         self.next_dns = 1
+        self.raw = []  # every TCP socket connect() created
+
+    def connect(self, addr, port):
+        s = super().connect(addr, port)
+        self.raw.append(s)
+        return s
 
     def utc_year(self):
         return self.year if self.year is not None else time.gmtime()[0]
@@ -174,6 +180,11 @@ class Rig:
         self.ticks_ms = time.ticks_ms
         self.ticks_add = time.ticks_add
         self.ticks_diff = time.ticks_diff
+
+    def raw_sockets_open(self):
+        """TCP sockets the service opened that are still open at the OS
+        level. Catches a TLS close that never reached the socket."""
+        return len([s for s in self.port.raw if s.fileno() >= 0])
 
     def log(self, text):
         print("P07 " + text)

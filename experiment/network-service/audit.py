@@ -202,6 +202,45 @@ def main():
     differ = [n for n in theirs if n in mine and mine[n] != theirs[n]]
     expect(not differ, "adapter functions and main() have identical normalized instructions (differ: %s)" % differ)
 
+    # lwip_tcp_send() is the patched one. In the vendor code the ERR_MEM
+    # retry goes straight from a successful tcp_output() to the 50 ms wait.
+    # The patch tests the socket timeout in between and leaves a
+    # non-blocking socket through the EAGAIN exit. Blocking sockets keep the
+    # same tcp_write, tcp_output and mp_hal_delay_ms calls as P04.
+    send_re = re.compile(r"^lwip_tcp_send$")
+    mine_send = functions(base + ".dis", send_re).get("lwip_tcp_send")
+    theirs_send = functions(p04 + ".dis", send_re).get("lwip_tcp_send")
+    expect(mine_send is not None and theirs_send is not None, "lwip_tcp_send is linked in both images")
+    if mine_send is not None and theirs_send is not None:
+        def calls(body, fn):
+            return sum(1 for i in body if i.startswith("bl ") and i.endswith("<%s>" % fn))
+
+        def retry_gap(body):
+            """Instructions between the first tcp_output() call and the wait."""
+            i = next((k for k, x in enumerate(body) if x.startswith("bl ") and x.endswith("<tcp_output>")), None)
+            if i is None:
+                return None
+            j = next((k for k in range(i + 1, len(body))
+                      if body[k].startswith("bl ") and body[k].endswith("<mp_hal_delay_ms>")), None)
+            return None if j is None else body[i + 1 : j]
+
+        expect(mine_send != theirs_send, "lwip_tcp_send differs from P04 (patched)")
+        for fn in ("tcp_write", "tcp_output", "mp_hal_delay_ms"):
+            expect(calls(mine_send, fn) == calls(theirs_send, fn) >= 1,
+                   "lwip_tcp_send calls %s as in P04 (%d)" % (fn, calls(mine_send, fn)))
+        gm, gt = retry_gap(mine_send), retry_gap(theirs_send)
+        expect(gm is not None and gt is not None, "found the ERR_MEM retry in both images")
+        if gm is not None and gt is not None:
+            def zero_tests(gap):
+                return sum(1 for x in gap if x.startswith("cmp") and x.endswith("#0"))
+
+            def exits(gap):
+                return sum(1 for x in gap if x.startswith(("beq", "cbz")))
+
+            expect(zero_tests(gm) == zero_tests(gt) + 1 and exits(gm) == exits(gt) + 1,
+                   "ERR_MEM retry tests the timeout and branches out before the wait "
+                   "(P04: %s | P07: %s)" % ("; ".join(gt), "; ".join(gm)))
+
     # Memory: what P07 adds to SRAM and flash.
     mine_s, theirs_s = section_sizes(elf), section_sizes(p04 + ".elf")
     lines = []

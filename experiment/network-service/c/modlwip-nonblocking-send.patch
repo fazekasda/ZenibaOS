@@ -1,0 +1,23 @@
+--- a/extmod/modlwip.c
++++ b/extmod/modlwip.c
+@@ -795,7 +795,7 @@
+     // If tcp_write returns ERR_MEM then there's currently not enough memory to
+     // queue the write, so wait and keep trying until it succeeds (with 10s limit).
+-    // Note: if the socket is non-blocking then this code will actually block until
+-    // there's enough memory to do the write, but by this stage we have already
+-    // committed to being able to write the data.
++    // ZenibaOS P07: a non-blocking socket does not wait. It flushes what is
++    // queued and reports EAGAIN, as when the send buffer is full, so the
++    // caller (mbedTLS through modtls) retries the same bytes later.
+     err_t err;
+     for (int i = 0; i < 200; ++i) {
+@@ -808,4 +808,9 @@
+             break;
+         }
++        if (socket->timeout == 0) {
++            MICROPY_PY_LWIP_EXIT
++            *_errno = MP_EAGAIN;
++            return MP_STREAM_ERROR;
++        }
+         MICROPY_PY_LWIP_EXIT
+         mp_hal_delay_ms(50);

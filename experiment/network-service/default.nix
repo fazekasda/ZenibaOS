@@ -1,12 +1,15 @@
 # ZenibaOS P07 network service (task P07).
 #
-# image:     the P04 experiment image plus the `_zeniba_net` user C module and
-#            the frozen network service, with main.py running the P07
-#            experiment. Everything P04 builds or patches is reused unchanged.
-# hostTests: the non-blocking DNS table against a scripted lwIP, the service
-#            unit tests, and the P07 cases against the P06 fixture on loopback,
-#            once under CPython and once under the MicroPython unix port with
-#            the badge's device port and mbedTLS.
+# image:     the P04 experiment image plus the `_zeniba_net` user C module,
+#            the frozen network service and one patch to the pinned
+#            extmod/modlwip.c (non-blocking TCP send never waits for lwIP
+#            queue space), with main.py running the P07 experiment. Everything
+#            P04 builds or patches is reused unchanged.
+# hostTests: the non-blocking DNS table and the patched lwip_tcp_send()
+#            against a scripted lwIP, the service unit tests, and the P07
+#            cases against the P06 fixture on loopback, once under CPython and
+#            once under the MicroPython unix port with the badge's device port
+#            and mbedTLS.
 # check:     artifact audit of the image, including a comparison with P04.
 #
 # docs/network-service.md describes the service, the tests and the bench
@@ -29,6 +32,20 @@ let
       ./c/zeniba_dns_lwip.h
     ];
   };
+
+  # Applied with `patch -p1` inside the pinned micropython tree, by the image
+  # build and by the host test that runs the patched function.
+  lwipPatch = ./c/modlwip-nonblocking-send.patch;
+
+  # The patched lwip_tcp_send() and the two error-check macros it uses, cut
+  # out of the patched modlwip.c. Fails if the vendor file changes shape.
+  extractLwipSend = ''
+    awk '/^#define STREAM_ERROR_CHECK\(socket\)/{f=1} f{print} f&&/^static mp_uint_t lwip_tcp_send\(/{g=1} g&&/^}$/{exit}' \
+      "$1" > "$2"
+    grep -q '^static mp_uint_t lwip_tcp_send(' "$2"
+    grep -q 'ZenibaOS P07: a non-blocking socket does not wait' "$2"
+    test "$(grep -c '^}$' "$2")" -eq 1
+  '';
 
   modules = [
     ./zeniba_net.py
@@ -59,6 +76,18 @@ let
       # ZenibaOS P07 network service: non-blocking lwIP DNS.
       include(${netSrc}/c/micropython.cmake)
       EOF
+
+      # A non-blocking TCP send under lwIP queue pressure (tcp_write ERR_MEM)
+      # returns EAGAIN instead of retrying 200 x 50 ms on core 0. Blocking
+      # and timed sockets keep the vendor loop. test/host_lwip_send.c runs
+      # this exact function; the audit checks the linked code.
+      need $mp/extmod/modlwip.c '    // committed to being able to write the data.'
+      patch -d $mp -p1 --forward --no-backup-if-mismatch < ${lwipPatch}
+      need $mp/extmod/modlwip.c '    // ZenibaOS P07: a non-blocking socket does not wait. It flushes what is'
+      if grep -q 'committed to being able to write the data' $mp/extmod/modlwip.c; then
+        echo "modlwip.c patch did not apply" >&2
+        exit 1
+      fi
 
       # The service drives the vendor's network (CYW43), socket (lwIP) and
       # tls (mbedTLS) modules. Fail the build if the pinned image stops
@@ -119,15 +148,16 @@ let
         ../../tools/paced-fixture/fixture.py
       ];
     };
-    nativeBuildInputs = [
-      pkgs.python3
-      pkgs.openssl
-      micropython
-    ];
     PYTHONDONTWRITEBYTECODE = 1;
     dontConfigure = true;
     # -O0 is one of the tested levels, and fortify warns without optimization.
     hardeningDisable = [ "fortify" ];
+    nativeBuildInputs = [
+      pkgs.python3
+      pkgs.openssl
+      pkgs.patch
+      micropython
+    ];
     buildPhase = ''
       runHook preBuild
       cd experiment/network-service
@@ -136,6 +166,20 @@ let
           -Itest/dns_stub -Ic c/zeniba_dns.c test/host_dns.c -o host_dns
         echo "== host_dns $opt" >> test-log
         ./host_dns >> test-log
+      done
+      # lwip_tcp_send() from the image's own source: the pinned modlwip.c
+      # with the P07 patch applied the same way the image build applies it.
+      mkdir -p lwip/extmod
+      install -m644 ${experiment.src}/micropython/extmod/modlwip.c lwip/extmod/modlwip.c
+      patch -d lwip -p1 --forward --no-backup-if-mismatch < ${lwipPatch}
+      set -- lwip/extmod/modlwip.c lwip/lwip_tcp_send.inc
+      ${extractLwipSend}
+      for opt in -O0 -O2; do
+        # The vendor function compares a signed constant with mp_uint_t.
+        $CC -std=c11 -Wall -Wextra -Werror -Wno-sign-compare $opt -fsanitize=address,undefined \
+          -fno-sanitize-recover=all -Ilwip test/host_lwip_send.c -o host_lwip_send
+        echo "== host_lwip_send $opt" >> test-log
+        ./host_lwip_send >> test-log
       done
       status=0
       python3 -m unittest discover -s test -v >> test-log 2>&1 || status=$?

@@ -2,16 +2,17 @@
 
 Task P07 in the [V1 plan](v1-implementation-plan.md#1-reference-build-and-lifecycle-experiment) puts the vendor CYW43, lwIP and mbedTLS stack behind one service. The badge owns the station association. Each guest instance owns its HTTPS transfers and hears about them through supervisor events tagged with its generation. The service validates the certificate chain and host name against the badge clock, enforces deadlines, streams through a bounded buffer and never retries on its own.
 
-The code lives in [`experiment/network-service/`](../experiment/network-service). It extends the [P04 threaded VM image](threaded-vm.md) and changes nothing P04 builds. The [P06 fixture](paced-transfer-fixture.md) is the server for every test.
+The code lives in [`experiment/network-service/`](../experiment/network-service). It extends the [P04 threaded VM image](threaded-vm.md) and changes nothing P04 builds. The P07 image adds one patch to the pinned vendor tree, described under [Non-blocking send](#non-blocking-send). The [P06 fixture](paced-transfer-fixture.md) is the server for every test.
 
 | File | Role |
 | --- | --- |
 | `zeniba_net.py` | The service: association state, transfer table, ring buffers, event delivery. Runs unchanged under MicroPython and CPython. |
 | `zeniba_net_device.py` | The badge port: `network.WLAN`, non-blocking `socket`, `tls`, `time.gmtime()`. |
 | `c/zeniba_dns.c`, `c/modzeniba_net.c` | `_zeniba_net`, a non-blocking wrapper of lwIP `dns_gethostbyname()`. |
+| `c/modlwip-nonblocking-send.patch` | Makes a non-blocking lwIP TCP send return `EAGAIN` under queue pressure instead of waiting. |
 | `zeniba_net_cases.py` | The acceptance cases. The same code runs on the badge and on the host. |
 | `zeniba_net_experiment.py`, `main.py` | The badge experiment, run at boot. |
-| `test/` | Host tests: DNS table, service unit tests, fixture cases under CPython and under the MicroPython unix port. |
+| `test/` | Host tests: DNS table, patched `lwip_tcp_send()`, service unit tests, fixture cases under CPython and under the MicroPython unix port. |
 | `audit.py` | Artifact checks of the built image against the P04 image. |
 
 ## Commands
@@ -39,6 +40,12 @@ python3 -m unittest discover -s test -v
 The service is system code on core 0. Only `Service.poll()`, `join()`, `leave()` and `shutdown()` touch the radio, sockets or TLS objects, and system code calls them between the adapter's `run()` calls. Guests normally run on core 1. Their calls (`open()`, `Transfer.readinto()`, `Transfer.close()`) take the service lock, change Python state and return. They never block on the network and never touch a socket.
 
 `poll()` makes one non-blocking step for the link and for every transfer. The badge experiment calls it every 10 ms between dispatcher runs. The longest step is reported as `poll_max_us`.
+
+### Non-blocking send
+
+The pinned `extmod/modlwip.c` has one path where a non-blocking socket blocks. When `tcp_write()` returns `ERR_MEM` while the send buffer still has room (the segment queue or pbuf pool is exhausted), `lwip_tcp_send()` retries up to 200 times with a 50 ms sleep, whatever the socket's timeout. On core 0 that is up to 10 s inside one `poll()`, during the TLS handshake or the request write, and every other transfer and deadline waits with it.
+
+`c/modlwip-nonblocking-send.patch` changes only that loop. After the failed `tcp_write()` and a successful `tcp_output()`, a socket with timeout 0 leaves with `EAGAIN`, the same result as a full send buffer. modtls turns it into `WANT_WRITE`, the TLS `write()` returns `None`, and the service tries the same bytes at its next `poll()`. Blocking and timed sockets keep the vendor loop unchanged. The image build applies the patch and fails if it does not apply. `host_lwip_send` runs the patched function cut from the same patched file, and the audit checks the linked instructions.
 
 DNS needed its own module because the pinned `socket.getaddrinfo()` spins in `poll_sockets()` until lwIP answers, which can last the whole lwIP retry schedule. `_zeniba_net` starts `dns_gethostbyname()` and lets the service poll a four-entry table instead. A token carries the table index and a 16-bit sequence number. A late lwIP callback for a cancelled or reused entry changes nothing and counts as `late`. `_zeniba_net.init()` forgets the requests of an earlier VM. Every table access holds the lwIP lock. The connect step passes the resolved numeric address to `getaddrinfo()`, which lwIP parses without a query.
 
@@ -68,7 +75,7 @@ Each transfer then moves through `new`, `wait-link`, `resolving`, `connecting`, 
 | Transfers, all instances | 2, each with one TLS session |
 | Transfers per owner | 2 |
 | Buffer per transfer | 256 to 8192 bytes, default 2048 |
-| Response head | 2048 bytes, 16 headers kept, values cut to 128 bytes |
+| Response head | 2048 bytes. `header()` keeps 16 headers with values cut to 128 bytes; framing is decided before that cut |
 | Overall deadline | up to 600 s, default 60 s |
 | Idle deadline | up to the overall deadline, default 15 s |
 | TLS read per poll step | 512 bytes |
@@ -77,7 +84,20 @@ Each transfer then moves through `new`, `wait-link`, `resolving`, `connecting`, 
 
 Body bytes go into a ring buffer of the requested size. `poll()` reads from TLS only as much as the ring has room for. When it is full, the service stops reading, and the bytes wait in mbedTLS and lwIP until TCP flow control slows the server. The owner gets one `READABLE` event when bytes arrive, and another only after it has called `readinto()`. The service therefore never queues more than one `READABLE` per transfer.
 
-The idle deadline counts only time the service spends waiting on the network. A full ring or the `drain` phase waits on the owner, which only the overall deadline bounds. The response must carry `Content-Length`. Chunked or compressed bodies end with `protocol`. When all bytes are in the ring, the service closes the socket and the transfer stays in `drain` until the owner has read them, then ends with `ok`.
+The idle deadline counts only time the service spends waiting on the network. A full ring or the `drain` phase waits on the owner, which only the overall deadline bounds. The response must carry `Content-Length`. The service reads framing from every header line before it stores the capped copy that `header()` returns, so a header past the 16th or a value past 128 bytes still counts. The response ends with `protocol` when:
+
+| Detail | Reason |
+| --- | --- |
+| 1 | The head is longer than 2048 bytes |
+| 2, 3, 4 | The head is not UTF-8, or the status line is malformed |
+| 5 | A header line has no name, a space before the colon or a folded continuation |
+| 6 | Any `Transfer-Encoding` header, including `identity` |
+| 7 | A `Content-Encoding` other than `identity` |
+| 8 | No `Content-Length` |
+| 9 | A `Content-Length` value that is not 1 to 10 ASCII digits, such as `3, 3`, `+3` or `-1` |
+| 10 | Two `Content-Length` values that differ, for example `9` and `3` |
+
+Repeated identical `Content-Length` lines are accepted. A body shorter than `Content-Length` ends with `truncated`, never `ok`. When all bytes are in the ring, the service closes the socket and the transfer stays in `drain` until the owner has read them, then ends with `ok`.
 
 ### Certificates and the clock
 
@@ -88,6 +108,10 @@ The TLS context uses `CERT_REQUIRED` with the provisioned DER anchor as the only
 ### Terminal codes and events
 
 Every transfer ends exactly once, through one function that releases the DNS entry, the socket, the TLS object and the ring, and records the code. `stats["double_end"]` counts any second attempt and must stay 0.
+
+The service closes the TLS object and then the TCP socket it saved at connect. Closing TLS normally closes the socket too, but when an asynchronous handshake fails (for example a certificate rejected inside `write()`), the pinned modtls clears its socket reference before it raises, and its `close()` no longer reaches the socket. The second close releases it. Both closes are idempotent in lwIP and in the unix port. `sockets_open` drops once per socket, and a `close()` that raises is counted in `close_errors` without stopping the release.
+
+`Transfer.close()` is idempotent. Only the first call on a handle the service still holds puts it on the close queue, and core 0 removes a handle from that queue whenever it removes it from the table. The queue therefore never holds more than two entries, however often or in whatever order the worker and core 0 run.
 
 | Code | Name | Meaning | Detail |
 | --- | --- | --- | --- |
@@ -127,9 +151,10 @@ The service sends each request at most once. It never reconnects, resends, follo
 `network-service-tests` runs three groups.
 
 - `host_dns` builds `zeniba_dns.c` against a scripted lwIP stub at `-O0` and `-O2` with AddressSanitizer and UBSan. It covers cached answers, pending lookups, failures, table exhaustion, cancel followed by a late callback, reuse of an entry while lwIP still holds the old request, stale tokens and malformed names.
-- `test_service.py` drives the service with a scripted port and supervisor: drain before `ok`, `END` surviving a full queue, backpressure, ring wraparound, truncation, I/O errors, HTTP errors, an empty body, an unset clock, DNS and connect failures, both deadlines, a full buffer that is not idle, link loss while waiting and while running, join timeout, stopped owners in every phase, stale posts, cancel, limits, owner checks, ID reuse, system-owned transfers and shutdown.
+- `host_lwip_send` builds `lwip_tcp_send()` cut from the pinned `modlwip.c` with the P07 patch applied, against a scripted lwIP, at `-O0` and `-O2` with the same sanitizers. Under `ERR_MEM` a non-blocking socket returns `EAGAIN` after one `tcp_write()` and no sleep, then sends the same bytes once the pressure is gone. A full send buffer, an output error and a socket error are reported as before. Blocking and timed sockets still wait in 50 ms steps, up to 200. The unpatched function fails the first case.
+- `test_service.py` drives the service with a scripted port and supervisor: drain before `ok`, `END` surviving a full queue, backpressure, ring wraparound, truncation, I/O errors, HTTP errors, an empty body, an unset clock, DNS and connect failures, both deadlines, a full buffer that is not idle, link loss while waiting and while running, join timeout, stopped owners in every phase, stale posts, cancel, limits, owner checks, ID reuse, system-owned transfers and shutdown. Regressions for the review fixes: a transfer under send pressure gets one send attempt per poll and ends at its idle or overall deadline while a second transfer completes; a failed asynchronous handshake still closes the TCP socket; conflicting, malformed and capped framing headers, including `9` then `3` with a three-byte body; repeated close, close after removal, removal after close and a worker thread closing while core 0 polls, with the close queue never above two.
 - `test_fixture_cases.py` starts three P06 servers on loopback, one per certificate variant, and runs `zeniba_net_cases.py` with CPython's `ssl` module. It runs once with callbacks on the polling thread and once on a second thread, as on core 1. Extra cases kill the server mid-body (`truncated`), connect to a closed port (`connect`), resolve an unknown name (`dns`), request a missing path (`http` 404) and fail the join (`link`). The fixture logs confirm one request per case that reached HTTP, none for the clock and certificate cases, and a `tls_error` on both bad-certificate servers.
-- `test_micropython_port.py` runs the same cases under the MicroPython 1.29 unix port with `zeniba_net_device.Port` unchanged. Its socket, `select` and `tls` calls are real, so the certificate failures come from mbedTLS's verify path as on the badge. Only `network` and `_zeniba_net` are stand-ins. The unix port's mbedTLS reads the host clock, so this run cannot check `clock-unset-tls`.
+- `test_micropython_port.py` runs the same cases under the MicroPython 1.29 unix port with `zeniba_net_device.Port` unchanged. Its socket, `select` and `tls` calls are real, so the certificate failures come from mbedTLS's verify path as on the badge. Only `network` and `_zeniba_net` are stand-ins. The unix port's mbedTLS reads the host clock, so this run cannot check `clock-unset-tls`. This run adds `cert-wrong-host-tcp-closed`, `cert-untrusted-tcp-closed` and `all-tcp-closed`: every TCP socket the port created reports `fileno() == -1`, so the close reached the operating system.
 
 ### Acceptance cases
 
@@ -158,9 +183,10 @@ On the badge the experiment adds `dns-released` (no `_zeniba_net` entry in use) 
 - The `_zeniba_net` symbols, the P04 wrapper symbols and all five frozen modules are linked. The board name is the P07 one.
 - In the link map, `zeniba_dns.c` reaches lwIP only through `dns_gethostbyname`, the lwIP lock and `ipaddr_ntoa_r`, and only `modzeniba_net.c` calls the table. `gc.c` and `modgc.c` still reach P04's `__wrap_gc_collect`, and nothing references the port's `gc_collect`.
 - All 106 P04 adapter functions and `main()` have the same normalized instructions as in the P04 image.
-- P07 adds at most 512 bytes of static SRAM. The build on this branch adds 288 (`.data` +152, `.bss` +136), 944 bytes of `.text` and 21,888 bytes of `.rodata`, mostly frozen bytecode.
+- `lwip_tcp_send()` differs from P04 only where the patch says. It calls `tcp_write`, `tcp_output` and `mp_hal_delay_ms` as often as in P04, and between the first `tcp_output()` call and the 50 ms wait it tests the socket timeout and branches out.
+- P07 adds at most 512 bytes of static SRAM. The build on this branch adds 288 (`.data` +152, `.bss` +136), 952 bytes of `.text` and 22,480 bytes of `.rodata`, mostly frozen bytecode.
 
-The build also fails if the pinned vendor tree stops providing the calls the device port relies on: mbedTLS hostname and `VERIFY_REQUIRED` setup in `modtls_mbedtls.c`, the RTC time source in the rp2 mbedTLS configuration, non-blocking lwIP sockets, the lwIP lock with PendSV suspension, `dns_gethostbyname()` and CYW43 networking.
+The build also fails if the patch to `modlwip.c` does not apply, or if the pinned vendor tree stops providing the calls the device port relies on: mbedTLS hostname and `VERIFY_REQUIRED` setup in `modtls_mbedtls.c`, the RTC time source in the rp2 mbedTLS configuration, non-blocking lwIP sockets, the lwIP lock with PendSV suspension, `dns_gethostbyname()` and CYW43 networking.
 
 ## Test provisioning
 

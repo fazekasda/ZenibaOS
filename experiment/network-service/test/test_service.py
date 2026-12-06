@@ -27,7 +27,25 @@ class Conn:
         self.script = list(script)
         self.sent = b""
         self.closed = False
+        self.close_calls = 0
         self.reads = []
+        self.pressure = False  # every send would block, as under lwIP queue pressure
+        self.sends = 0
+
+
+class Tls:
+    """A TLS wrapper that behaves like the pinned modtls: close() closes the
+    wrapped socket, unless a failed asynchronous handshake already dropped
+    the reference (sock = None) before raising."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.sock = conn
+        self.closed = False
+
+    def fail_handshake(self, exc):
+        self.sock = None
+        raise exc
 
 
 class ScriptPort:
@@ -45,6 +63,9 @@ class ScriptPort:
         self.dns_cancelled = 0
         self.connect_ok = True
         self.send_block = 0
+        self.pressure = []  # per new connection: True puts it under send pressure
+        self.wrap = False  # wrap_tls returns a Tls object instead of the Conn
+        self.handshake_error = None  # with wrap: the first send fails like modtls
 
     def ticks_ms(self):
         return self.now
@@ -94,6 +115,8 @@ class ScriptPort:
 
     def connect(self, addr, port):
         c = Conn(self.script)
+        if self.pressure:
+            c.pressure = self.pressure.pop(0)
         self.conns.append(c)
         return c
 
@@ -104,9 +127,16 @@ class ScriptPort:
 
     def wrap_tls(self, c, host, ca):
         c.host = host
-        return c
+        return Tls(c) if self.wrap else c
 
     def send(self, c, data):
+        if isinstance(c, Tls):
+            if self.handshake_error is not None:
+                c.fail_handshake(self.handshake_error)
+            c = c.conn
+        c.sends += 1
+        if c.pressure:
+            return None
         if self.send_block:
             self.send_block -= 1
             return None
@@ -114,6 +144,8 @@ class ScriptPort:
         return len(data)
 
     def recv(self, c, n):
+        if isinstance(c, Tls):
+            c = c.conn
         if not c.script:
             return None
         item = c.script[0]
@@ -132,7 +164,14 @@ class ScriptPort:
         return out
 
     def close(self, c):
+        if isinstance(c, Tls):
+            c.closed = True
+            if c.sock is not None:
+                c.sock = None
+                self.close(c.conn)
+            return
         c.closed = True
+        c.close_calls += 1
 
     def classify(self, e, phase):
         if phase == zn.CONNECTING:
@@ -303,6 +342,7 @@ class ServiceTests(unittest.TestCase):
         cases = [
             (b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", zn.ERR_HTTP, 404),
             (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", zn.ERR_PROTOCOL, 6),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: identity\r\n\r\n", zn.ERR_PROTOCOL, 6),
             (b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\n\r\n", zn.ERR_PROTOCOL, 7),
             (b"HTTP/1.1 200 OK\r\nX: y\r\n\r\n", zn.ERR_PROTOCOL, 8),
             (b"HTTP/1.1 200 OK\r\nContent-Length: ten\r\n\r\n", zn.ERR_PROTOCOL, 9),
@@ -579,6 +619,284 @@ class ServiceTests(unittest.TestCase):
         run(port, svc, 5)
         self.assertEqual(t.result(), (zn.ERR_IO, 0))  # ScriptPort maps HEAD errors to IO
         self.assertEqual(svc.stats["sockets_open"], 0)
+
+    # -- send pressure (lwIP ERR_MEM on a non-blocking socket) ---------------
+
+    def test_send_pressure_keeps_deadlines_and_peer(self):
+        # The first connection's request write would block on every poll, as
+        # the patched lwip_tcp_send reports EAGAIN under queue pressure. Each
+        # poll tries it once and moves on: the peer transfer completes, and
+        # the pressured one ends at its idle deadline with its socket closed.
+        data = body(3000)
+        port, sv, svc = make([HEAD_OK % 3000 + data, b""])
+        port.pressure = [True, False]
+        a = self.open(sv, svc, idle_ms=400, deadline_ms=5000)
+        b = self.open(sv, svc)
+        got = bytearray()
+        events = []
+        for step in range(100):
+            svc.poll()
+            events += sv.take()
+            got += self.read_all(sv, b)
+            if step < 30:
+                # One send attempt per poll, never a retry loop inside it.
+                self.assertLessEqual(port.conns[0].sends, step + 1)
+            port.now += 10
+        self.assertEqual(bytes(got), data)
+        self.assertEqual(b.result(), (zn.OK, 3000))
+        self.assertEqual(a.result(), (zn.ERR_TIMEOUT, zn.HANDSHAKE))
+        self.assertEqual(sorted(ends(events)), sorted([(a.id, zn.ERR_TIMEOUT), (b.id, zn.OK)]))
+        self.assertEqual(port.conns[0].sent, b"")
+        self.assertTrue(port.conns[0].closed)
+        # The pressured transfer started at 1000 ms with idle 400 ms.
+        self.assertLessEqual(port.conns[0].sends, 42)
+        self.assertEqual(svc.stats["sockets_open"], 0)
+        self.assertEqual(svc.stats["double_end"], 0)
+
+    def test_send_pressure_overall_deadline(self):
+        # Pressure that lifts now and then keeps the idle deadline fed; the
+        # overall deadline still ends the transfer.
+        port, sv, svc = make([None] * 1000)
+        port.pressure = [True]
+        t = self.open(sv, svc, idle_ms=300, deadline_ms=1000)
+        run(port, svc, 200)
+        self.assertEqual(t.result(), (zn.ERR_TIMEOUT, zn.HANDSHAKE))
+        self.assertTrue(port.conns[0].closed)
+        self.assertEqual(svc.stats["sockets_open"], 0)
+
+    # -- socket ownership after a failed asynchronous handshake ---------------
+
+    def test_async_handshake_failure_closes_raw_socket(self):
+        # modtls drops its socket reference before raising the verify error,
+        # so closing the TLS object alone would leave the TCP socket open.
+        port, sv, svc = make([None] * 10)
+        port.wrap = True
+        port.handshake_error = ValueError("The certificate Common Name (CN) does not match")
+        t = self.open(sv, svc)
+        run(port, svc, 5)
+        self.assertEqual(t.result(), (zn.ERR_TLS, 0))  # ScriptPort maps HANDSHAKE errors to TLS
+        c = port.conns[0]
+        self.assertTrue(c.closed)
+        self.assertEqual(c.close_calls, 1)
+        self.assertEqual(svc.stats["sockets_open"], 0)
+        self.assertEqual(svc.stats["close_errors"], 0)
+        self.assertIsNone(t._sock)
+        self.assertIsNone(t._tls)
+
+    def test_normal_close_releases_socket_once(self):
+        # TLS close already closed the socket; the second close is a no-op in
+        # the ports and the count drops once.
+        port, sv, svc = make([HEAD_OK % 5 + b"hello", b""])
+        port.wrap = True
+        t = self.open(sv, svc)
+        run(port, svc, 5)
+        self.read_all(sv, t)
+        run(port, svc, 5)
+        self.assertEqual(t.result(), (zn.OK, 5))
+        self.assertTrue(port.conns[0].closed)
+        self.assertEqual(svc.stats["sockets_open"], 0)
+        self.assertEqual(svc.stats["sockets_peak"], 1)
+
+    def test_failing_close_still_releases(self):
+        port, sv, svc = make([None] * 10)
+
+        def bad_close(c):
+            c.closed = True
+            raise OSError(9, "EBADF")
+
+        port.close = bad_close
+        t = self.open(sv, svc)
+        run(port, svc, 3)
+        svc.instance_stopped(1, 1)
+        self.assertEqual(t.result(), (zn.ERR_STOPPED, 0))
+        self.assertEqual(svc.stats["sockets_open"], 0)
+        self.assertEqual(svc.stats["close_errors"], 2)  # the TLS object and the raw socket
+        self.assertEqual(svc.active(), 0)
+
+    # -- HTTP framing ----------------------------------------------------------
+
+    def framing(self, head, chunks=(), steps=30):
+        port, sv, svc = make([head] + list(chunks) + [b""])
+        t = self.open(sv, svc, buffer=8192)
+        events = []
+        for _ in range(steps):
+            svc.poll()
+            port.now += 10
+            events += sv.take()
+            self.read_all(sv, t)
+        self.assertEqual(svc.stats["sockets_open"], 0)
+        self.assertEqual(len(ends(events)), 1)
+        return t
+
+    def test_conflicting_content_length_rejected(self):
+        # The reviewed case: a 9 and a 3, then three body bytes. Either order
+        # must fail instead of ending OK after three bytes.
+        for first, second in ((9, 3), (3, 9)):
+            with self.subTest(first=first, second=second):
+                head = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nContent-Length: %d\r\n\r\nabc" % (first, second)
+                t = self.framing(head)
+                self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 10))
+                self.assertEqual(t.delivered, 0)
+
+    def test_repeated_equal_content_length_accepted(self):
+        t = self.framing(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\ncontent-length:3\r\n\r\nabc")
+        self.assertEqual(t.result(), (zn.OK, 3))
+
+    def test_framing_beyond_header_storage_limit(self):
+        filler = b"".join(b"X-F%d: v\r\n" % i for i in range(zn.MAX_HEADERS))
+        # The 17th line carries the only Content-Length. It still frames the
+        # body although header() does not keep it.
+        t = self.framing(b"HTTP/1.1 200 OK\r\n" + filler + b"Content-Length: 9\r\n\r\nabc")
+        self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 3))
+        self.assertIsNone(t.header("content-length"))
+        self.assertEqual(len(t.headers), zn.MAX_HEADERS)
+        # A 3 stored as the 16th header and a conflicting 9 past the limit.
+        filler15 = b"".join(b"X-F%d: v\r\n" % i for i in range(zn.MAX_HEADERS - 1))
+        t = self.framing(b"HTTP/1.1 200 OK\r\n" + filler15 + b"Content-Length: 3\r\nContent-Length: 9\r\n\r\nabc")
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 10))
+        # Exactly at the limit, a valid single length frames the body.
+        t = self.framing(b"HTTP/1.1 200 OK\r\n" + filler15 + b"Content-Length: 3\r\n\r\nabc")
+        self.assertEqual(t.result(), (zn.OK, 3))
+        self.assertEqual(t.header("Content-Length"), "3")
+
+    def test_framing_beyond_value_storage_limit(self):
+        # Values longer than the stored prefix are judged in full: a 9 hidden
+        # after 128 zeros is not read as 0.
+        long_zeros = b"0" * zn.MAX_HEADER_VALUE + b"9"
+        t = self.framing(b"HTTP/1.1 200 OK\r\nContent-Length: " + long_zeros + b"\r\n\r\nabc")
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 9))
+        # Ten digits is the longest accepted value.
+        t = self.framing(b"HTTP/1.1 200 OK\r\nContent-Length: 0000000003\r\n\r\nabc")
+        self.assertEqual(t.result(), (zn.OK, 3))
+        t = self.framing(b"HTTP/1.1 200 OK\r\nContent-Length: 00000000003\r\n\r\nabc")
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 9))
+
+    def test_malformed_framing_rejected(self):
+        cases = [
+            (b"Content-Length: 3, 3", 9),
+            (b"Content-Length: +3", 9),
+            (b"Content-Length: -1", 9),
+            (b"Content-Length: 3 3", 9),
+            (b"Content-Length: ", 9),
+            (b"Content-Length: 0x3", 9),
+            (b"Content-Length : 3", 5),
+            (b"Content-Length: 3\r\n  9", 5),  # folded continuation line
+            (b"Content-Length: 3\r\n\tX: y", 5),
+            (b"Content-Length: 3\r\nTransfer-Encoding: chunked", 6),
+        ]
+        for line, detail in cases:
+            with self.subTest(line=line):
+                t = self.framing(b"HTTP/1.1 200 OK\r\n" + line + b"\r\n\r\nabc")
+                self.assertEqual(t.result(), (zn.ERR_PROTOCOL, detail))
+                self.assertEqual(t.delivered, 0)
+
+    def test_short_body_never_ok(self):
+        t = self.framing(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc")
+        self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 3))
+
+    # -- close: idempotent and bounded ----------------------------------------
+
+    def test_repeated_close_is_bounded(self):
+        port, sv, svc = make([None] * 100)
+        a = self.open(sv, svc)
+        b = self.open(sv, svc)
+        run(port, svc, 3)
+        for _ in range(1000):
+            sv.as_worker(a.close)
+            sv.as_worker(b.close)
+        self.assertEqual(len(svc._closing), 2)
+        run(port, svc, 1)
+        self.assertEqual(svc._closing, [])
+        self.assertEqual(svc.active(), 0)
+        self.assertEqual(svc.stats["ended"][zn.ERR_CANCELLED], 2)
+        for _ in range(100):
+            sv.as_worker(a.close)
+        self.assertEqual(svc._closing, [])
+        # Capacity is back: two new handles open.
+        self.open(sv, svc)
+        self.open(sv, svc)
+        self.assertEqual(svc.active(), 2)
+
+    def test_close_after_removal_queues_nothing(self):
+        port, sv, svc = make([None] * 100)
+        t = self.open(sv, svc)
+        run(port, svc, 3)
+        svc.instance_stopped(1, 1)  # removed by core 0 first
+        sv.as_worker(t.close)
+        sv.as_worker(t.close)
+        self.assertEqual(svc._closing, [])
+        self.assertEqual(svc.stats["ended"][zn.ERR_CANCELLED], 0)
+
+    def test_removal_after_close_unqueues(self):
+        # Worker closes, then core 0 removes the handle before its next poll.
+        # The stale queue entry goes with it, so new handles cannot push the
+        # queue past the transfer limit.
+        port, sv, svc = make([None] * 100)
+        sv.generation[1] = 1
+        a = self.open(sv, svc)
+        self.open(sv, svc)
+        sv.as_worker(a.close)
+        svc.instance_stopped(1, 1)
+        self.assertEqual(svc._closing, [])
+        c = self.open(sv, svc)
+        d = self.open(sv, svc)
+        sv.as_worker(c.close)
+        sv.as_worker(d.close)
+        self.assertLessEqual(len(svc._closing), zn.MAX_TRANSFERS)
+        run(port, svc, 1)
+        self.assertEqual(svc.active(), 0)
+        self.assertEqual(svc.stats["double_end"], 0)
+
+    def test_concurrent_close_and_poll(self):
+        # A worker thread opens, reads and closes (repeatedly) while core 0
+        # polls, stops and restarts. The queue stays within the transfer
+        # limit and every socket is released.
+        port, sv, svc = make([HEAD_OK % 2000 + body(2000), b""])
+        stop = threading.Event()
+        errors = []
+        peak = [0]
+
+        def worker():
+            sv.local.ctx = WORKER
+            buf = bytearray(64)
+            try:
+                while not stop.is_set():
+                    try:
+                        t = svc.open("https://h.test/x", buffer=256)
+                    except zn.NetError:
+                        continue
+                    for _ in range(3):
+                        try:
+                            t.readinto(buf)
+                        except zn.NetError:
+                            break
+                    for _ in range(5):
+                        t.close()
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+
+        th = threading.Thread(target=worker)
+        th.start()
+        try:
+            for i in range(3000):
+                svc.poll()
+                with svc.lock:
+                    peak[0] = max(peak[0], len(svc._closing))
+                    assert set(svc._closing) <= set(svc._transfers)
+                if i % 500 == 250:
+                    svc.instance_stopped(1, 1)
+                port.now += 1
+        finally:
+            stop.set()
+            th.join(5)
+        self.assertFalse(errors)
+        self.assertLessEqual(peak[0], zn.MAX_TRANSFERS)
+        for _ in range(3):
+            svc.poll()
+        self.assertEqual(svc.active(), 0)
+        self.assertEqual(svc.stats["sockets_open"], 0)
+        self.assertTrue(all(c.closed for c in port.conns))
+        self.assertEqual(svc.stats["double_end"], 0)
 
 
 if __name__ == "__main__":

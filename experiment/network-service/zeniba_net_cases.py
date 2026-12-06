@@ -300,6 +300,12 @@ class Cases:
         self.stop_worker()
         self.svc.poll()
         rig.check(name + "-released", self.released(), _res(self))
+        raw_open = getattr(rig, "raw_sockets_open", None)
+        if raw_open is not None:
+            # mbedTLS dropped its socket reference when the handshake failed;
+            # the TCP socket itself must still be closed.
+            n = raw_open()
+            rig.check(name + "-tcp-closed", n == 0, "raw_open=%d" % n)
         # The handshake failed before any HTTP request reached the server.
         self.count_check(name + "-no-request", name, 0)
 
@@ -372,6 +378,10 @@ class Cases:
         s = self.svc.stats
         self.rig.check("no-double-end", s["double_end"] == 0, "double_end=%d" % s["double_end"])
         self.rig.check("all-released", self.released(), _res(self))
+        raw_open = getattr(self.rig, "raw_sockets_open", None)
+        if raw_open is not None:
+            n = raw_open()
+            self.rig.check("all-tcp-closed", n == 0, "raw_open=%d" % n)
 
     def run(self, join=True):
         if join and not self.case_join():
