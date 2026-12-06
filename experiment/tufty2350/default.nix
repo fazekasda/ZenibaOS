@@ -94,6 +94,7 @@ let
       ../../firmware/runtime/zeniba_loader.h
       ../../firmware/runtime/zeniba_ops.c
       ../../firmware/runtime/zeniba_ops.h
+      ../../firmware/runtime/zeniba_op_open.h
       ../../firmware/runtime/zeniba_relay.c
       ../../firmware/runtime/zeniba_relay.h
       ../../firmware/runtime/zeniba_runtime.c

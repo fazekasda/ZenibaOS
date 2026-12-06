@@ -9,6 +9,7 @@ import contextlib
 import copy
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -49,10 +50,10 @@ def good_trace():
         (1_200_000, tr.FG_STARTED, {"gen": 2, "app": "buttons"}),
         (4_000_000, tr.PRESS, {"seq": 1, "mask": 16, "synthetic": 0}),
         (4_004_000, tr.INPUT_HANDLED, {"gen": 2, "seq": 1}),
-        (21_270_000, tr.FINAL_BYTES, dict(W1, bytes=65536, code=0)),
-        (21_271_000, tr.DIGEST, dict(W1, sha=DIGEST, ok=1, header_ok=1)),
-        (21_500_000, tr.SERVER_COUNT, {"request": REQUEST, "count": 1}),
-        (21_600_000, tr.LINK_CHECK, {"joins": 1, "link_lost": 0, "state": "up", "samples": 4000, "down": 0,
+        (22_430_000, tr.FINAL_BYTES, dict(W1, bytes=65536, code=0)),
+        (22_431_000, tr.DIGEST, dict(W1, sha=DIGEST, ok=1, header_ok=1)),
+        (22_700_000, tr.SERVER_COUNT, {"request": REQUEST, "count": 1}),
+        (22_800_000, tr.LINK_CHECK, {"joins": 1, "link_lost": 0, "state": "up", "samples": 4000, "down": 0,
                                      "gap_us": 9000}),
     ]
 
@@ -64,10 +65,10 @@ def raise_trace():
         (25_011_000, tr.OPEN, dict(W2, request=RAISE_REQUEST, op=2)),
         (25_120_000, tr.FIRST_BYTES, dict(W2, bytes=512)),
         (25_300_000, tr.NOTICE, {"kind": "stopped", "slot": 0, "gen": 3, "reason": "raised", "cls": 6, "line": 9}),
-        (29_160_000, tr.FINAL_BYTES, dict(W2, bytes=65536, code=0)),
-        (29_161_000, tr.DIGEST, dict(W2, sha=DIGEST, ok=1, header_ok=1)),
-        (29_400_000, tr.SERVER_COUNT, {"request": RAISE_REQUEST, "count": 1}),
-        (29_500_000, tr.FG_STARTED, {"gen": 4, "app": "clock"}),
+        (30_410_000, tr.FINAL_BYTES, dict(W2, bytes=65536, code=0)),
+        (30_411_000, tr.DIGEST, dict(W2, sha=DIGEST, ok=1, header_ok=1)),
+        (30_600_000, tr.SERVER_COUNT, {"request": RAISE_REQUEST, "count": 1}),
+        (30_700_000, tr.FG_STARTED, {"gen": 4, "app": "clock"}),
     ]
 
 
@@ -121,15 +122,18 @@ def badge_log(run=RUN, scenarios=correlate.SCENARIOS, traces=None, version=VERSI
            log(1, "ZenibaOS P08 lifecycle gate, Pimoroni Tufty 2350 (ZenibaOS P08 lifecycle) with RP2350"),
            log(1, "IMAGE release=1.29.0 version=%s" % version),
            log(2, "BOARD init rtc=0 display=0 rtc_now=2026-12-01T10:00:00 status=0 utc_year=2026"),
+           log(2, "CLOCK always-on timer kept utc_year=2026"),
            log(3, "RUN id=%s fixture=zeniba-fixture.test port=8443 size=65536 pause_ms=20000 control_pause_ms=4000 "
                   "owned_pause_ms=120000 interval_ms=20 owned_interval_ms=100 synthetic=%d" % (run, synthetic))]
     checks = list(correlate.RUN_CHECKS)
+    out.append(log(4, "SETUP wrote 16 package files under /p08-0badc0de"))
     out.append(log(900, "MANIFEST size=65536 sha256=%s" % DIGEST))
     for s in scenarios:
         out.append(log(950, "SCENARIO %s" % s))
         out += [tr.fmt(*e) for e in (traces.get(s) or TRACES[s])()]
         checks += correlate.SCENARIO_CHECKS[s]
     out += [log(60000, "CLEANUP removed the fixture under /p08-0badc0de"),
+            log(60000, "BOARD frames=420"),
             log(60001, "RADIO service polls=12000 gap_us_max=1600000 gap_active_us_max=40000 gaps_over_20ms=30 "
                        "gaps_over_50ms=12 gaps_over_100ms=9 poll_us_max=8000 join_ms=2100"),
             log(60001, "RADIO dispatch callback0_us_max=1500300 callback1_us_max=9000 gc_stopped0_us_max=12000 "
@@ -172,11 +176,14 @@ def server_log(run=RUN, session=SESSION, offset_us=OFFSET_US, listening=True):
     if listening:
         recs.append({"t_ms": 0.0, "event": "listening", "bind": "0.0.0.0", "port": 8443, "variant": "good",
                      "state_dir": "/state", "generation": "g1"})
-    recs += transfer(run + "-main", 1_150_000, 1_160_000, 20000, "complete", 21_260_000,
-                     {"bytes": 65536, "sha256": DIGEST, "duration_ms": 20110.0})
-    recs += transfer(run + "-raise", 25_100_000, 25_110_000, 4000, "complete", 29_150_000,
-                     {"bytes": 65536, "sha256": DIGEST, "duration_ms": 4050.0})
-    recs += transfer(run + "-owned", 40_200_000, 40_210_000, 120000, "aborted", 160_212_100,
+    # Each terminal comes no sooner than the fixture can send: its pause,
+    # then 62 more chunk intervals for a complete body of 64 chunks, or one
+    # interval before the failed third write of the owned body.
+    recs += transfer(run + "-main", 1_150_000, 1_160_000, 20000, "complete", 22_420_000,
+                     {"bytes": 65536, "sha256": DIGEST, "duration_ms": 21265.0})
+    recs += transfer(run + "-raise", 25_100_000, 25_110_000, 4000, "complete", 30_400_000,
+                     {"bytes": 65536, "sha256": DIGEST, "duration_ms": 5295.0})
+    recs += transfer(run + "-owned", 40_200_000, 40_210_000, 120000, "aborted", 160_400_000,
                      {"bytes": 2048, "error": "BrokenPipeError"}, interval_ms=100)
     recs.sort(key=lambda r: r["t_ms"])
     for r in recs:
@@ -258,7 +265,7 @@ class Replacement(unittest.TestCase):
                       failed(retime(good_trace(), tr.REPLACE, 1_100_000)))
 
     def test_input_after_final_bytes_fails(self):
-        ev = retime(retime(good_trace(), tr.INPUT_HANDLED, 21_270_500), tr.PRESS, 21_270_400)
+        ev = retime(retime(good_trace(), tr.INPUT_HANDLED, 22_430_500), tr.PRESS, 22_430_400)
         self.assertIn("replace-input-before-final-bytes", failed(ev))
 
     def test_input_to_the_old_foreground_does_not_count(self):
@@ -330,11 +337,15 @@ class Correlate(unittest.TestCase):
                      "fixture-common-offset", "owned-server-terminal", "replace-server-paused-across-input",
                      "raise-identity", "owned-identity", "badboot-identity", "home-identity"):
             self.assertIn(name, names)
-        # The merged timeline puts the fixture's first chunk before the
-        # handled press, and its complete before the worker's final bytes.
+        # The merged timeline puts each fixture record at the latest badge
+        # time the bounds allow: the first chunk before the handled press,
+        # and the complete no later than the worker's final bytes plus the
+        # stamping and rounding allowance.
         at = dict(((w[2], w[3], w[4]), float(w[0])) for w in (line.split() for line in merged[1:]))
         self.assertLess(at[("server", "main", "first_chunk")], at[("badge", "replace", "input_handled")])
-        self.assertLessEqual(at[("server", "main", "complete")], at[("badge", "replace", "final_bytes")])
+        self.assertLessEqual(at[("server", "main", "complete")],
+                             at[("badge", "replace", "final_bytes")]
+                             + (correlate.TOLERANCE_US + 2 * correlate.ROUND_US) / 1000.0 + 1.0)
 
     def test_command_line(self):
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()), \
@@ -429,9 +440,11 @@ class Correlate(unittest.TestCase):
             self.assertEqual(failures(checks), ["badge-result"], verdict)
 
     def test_metrics_and_limits_required(self):
-        for prefix in ("RADIO service", "MEM sram", "MEM psram", "LIMIT radio-gap", "CLEANUP"):
+        for prefix in ("RADIO service", "MEM sram", "MEM psram", "LIMIT radio-gap"):
             badge = [line for line in badge_log() if (" ms %s" % prefix) not in line]
             self.assertEqual(failures(analyse(badge)[0]), ["run-metrics"], prefix)
+        badge = [line for line in badge_log() if " ms CLEANUP" not in line]
+        self.assertEqual(failures(analyse(badge)[0]), ["cleanup-record", "run-metrics"])
         badge = [line.replace("samples=590", "samples=0") for line in badge_log()]
         self.assertEqual(failures(analyse(badge)[0]), ["run-metrics"])
         badge = [line.replace("malloc_live_max=52000", "malloc_live_max=None") for line in badge_log()]
@@ -465,7 +478,7 @@ class Correlate(unittest.TestCase):
         checks, _ = analyse(badge_log(traces={"owned": lambda: extra}))
         self.assertFails(checks, "owned-identity", "owned-server-terminal")
         # The raise notice must land between the worker's first and final bytes.
-        late = [(29_170_000, n, f) if n == tr.NOTICE else (t, n, f) for t, n, f in raise_trace()]
+        late = [(30_420_000, n, f) if n == tr.NOTICE else (t, n, f) for t, n, f in raise_trace()]
         checks, _ = analyse(badge_log(traces={"raise": lambda: late}))
         self.assertIn("raise-identity", failures(checks))
 
@@ -505,9 +518,17 @@ class Correlate(unittest.TestCase):
     def test_owned_transfer_must_be_aborted(self):
         recs = server_edit(server_log(), OWNED_REQUEST, "aborted", event="complete", bytes=65536, sha256=DIGEST)
         checks, _ = analyse(server=recs)
-        self.assertEqual(failures(checks), ["owned-server-terminal"])
-        recs = server_edit(server_log(), OWNED_REQUEST, "aborted", bytes=65536)
+        # Sending the rest of the owned body would also take 62 intervals of
+        # 100 ms after the pause, longer than the record allows.
+        self.assertEqual(failures(checks), ["owned-server-order", "owned-server-terminal"])
+        recs = server_edit(recs, OWNED_REQUEST, "complete", t_ms=round((126_400_000 + 40_210_000 - OFFSET_US) / 1000.0, 1),
+                           duration_ms=126_300.0)
+        recs.sort(key=lambda r: r["t_ms"])
         self.assertEqual(failures(analyse(server=recs)[0]), ["owned-server-terminal"])
+        # An abort after the whole body is no abort, and 64 chunks could not
+        # have gone out by then either.
+        recs = server_edit(server_log(), OWNED_REQUEST, "aborted", bytes=65536)
+        self.assertEqual(failures(analyse(server=recs)[0]), ["owned-server-order", "owned-server-terminal"])
 
     def test_shifted_owned_timestamps_fail(self):
         """Each transfer alone stays causally consistent when its records
@@ -559,6 +580,237 @@ class Correlate(unittest.TestCase):
         rep.append({"t_ms": 999_999.0, "session": SESSION, "event": "repeat_detected", "request_id": REQUEST,
                     "count": 2})
         self.assertFails(analyse(server=rep)[0], "run-requests", "replace-server-request")
+
+
+def shifted(recs, request, ms):
+    out = copy.deepcopy(recs)
+    for r in out:
+        if r.get("request_id") == request:
+            r["t_ms"] = round(r["t_ms"] + ms, 1)
+    out.sort(key=lambda r: r["t_ms"])
+    return out
+
+
+def detail(checks, name):
+    return next(d for n, _ok, d in checks if n == name)
+
+
+def replace_badge(trace):
+    return badge_log(traces={"replace": lambda: trace})
+
+
+class BadgeRecords(unittest.TestCase):
+    """Each of these passed the e04909b correlator: it read only the badge's
+    CHECK summaries for them, or did not look at all."""
+
+    def only(self, badge, *names):
+        self.assertEqual(failures(analyse(badge)[0]), sorted(names))
+
+    def test_board_init_must_succeed(self):
+        for old, new in (("BOARD init rtc=0", "BOARD init rtc=3"),
+                         ("display=0 rtc_now", "display=1 rtc_now"),
+                         ("status=0 utc_year=2026", "status=1 utc_year=2026"),
+                         ("rtc_now=2026-12-01T10:00:00", "rtc_now=2021-01-01T00:00:00"),
+                         ("CLOCK always-on timer kept utc_year=2026", "CLOCK always-on timer unset utc_year=2021"),
+                         ("CLOCK always-on timer kept utc_year=2026", "CLOCK always-on timer kept utc_year=2021"),
+                         ("BOARD frames=420", "BOARD frames=0")):
+            self.only([line.replace(old, new) for line in badge_log()], "board-record")
+        for gone in ("BOARD init", "CLOCK always-on", "BOARD frames="):
+            self.only([line for line in badge_log() if (" ms %s" % gone) not in line], "board-record")
+
+    def test_cleanup_must_remove_the_run_fixture(self):
+        for old, new in (("/p08-0badc0de\n", "/p08-0badc0de; left /p08-0badc0de/main.py\n"),
+                         ("under /p08-0badc0de\n", "under /p08-0badc0df\n")):
+            badge = [(line + "\n").replace(old, new).rstrip("\n") if " ms CLEANUP" in line else line
+                     for line in badge_log()]
+            self.only(badge, "cleanup-record")
+        self.only([line for line in badge_log() if " ms SETUP" not in line], "cleanup-record")
+        badge = [line.replace("SETUP wrote 16 package files under /p08-0badc0de", "SETUP wrote 16 package files under /")
+                 for line in badge_log()]
+        self.only([line.replace("fixture under /p08-0badc0de", "fixture under /") for line in badge], "cleanup-record")
+
+    def test_home_stops_the_held_foreground_and_starts_a_clock(self):
+        cases = (
+            [e for e in home_trace() if e[1] != tr.NOTICE],
+            edit(home_trace(), tr.NOTICE, reason="raised"),
+            [e for e in home_trace() if not (e[1] == tr.FG_STARTED and e[2]["app"] == "clock")],
+            # The clock started before Home took the long foreground.
+            [(51_500_000, n, f) if n == tr.FG_STARTED and f["app"] == "clock" else (t, n, f)
+             for t, n, f in home_trace()],
+            # The notice came before Home took the foreground.
+            [(52_000_000, n, f) if n == tr.NOTICE else (t, n, f) for t, n, f in home_trace()],
+        )
+        for trace in cases:
+            checks, _ = analyse(badge_log(traces={"home": lambda trace=trace: sorted(trace, key=lambda e: e[0])}))
+            self.assertIn("home-identity", failures(checks), trace)
+
+    def test_owned_child_stops_during_its_download(self):
+        def moved(t_new):
+            return sorted([(t_new, n, f) if n == tr.NOTICE and f["slot"] == 1 else (t, n, f)
+                           for t, n, f in owned_trace()], key=lambda e: e[0])
+
+        # Stopped before its first bytes, or before its owner was replaced.
+        for t_new in (40_200_000, 40_900_000):
+            checks, _ = analyse(badge_log(traces={"owned": lambda t_new=t_new: moved(t_new)}))
+            self.assertEqual(failures(checks), ["owned-identity"], t_new)
+        # The owner's own stop is missing, or has another reason.
+        for trace in ([e for e in owned_trace() if not (e[1] == tr.NOTICE and e[2]["slot"] == 0)],
+                      [(t, n, dict(f, reason="raised") if n == tr.NOTICE and f["slot"] == 0 else f)
+                       for t, n, f in owned_trace()]):
+            checks, _ = analyse(badge_log(traces={"owned": lambda trace=trace: trace}))
+            self.assertEqual(failures(checks), ["owned-identity"])
+
+    def test_scenarios_follow_one_another(self):
+        # badboot recorded before owned's last event.
+        early = [(t - 4_000_000, n, f) for t, n, f in badboot_trace()]
+        self.only(badge_log(traces={"badboot": lambda: early}), "scenario-boundaries")
+        # badboot's failed worker reuses an older generation.
+        old_gen = [(t, n, dict(f, gen=4) if n == tr.NOTICE else f) for t, n, f in badboot_trace()]
+        self.only(badge_log(traces={"badboot": lambda: old_gen}), "scenario-boundaries")
+        # home starts a foreground generation that raise already used.
+        home = [(t, n, dict(f, gen=3) if n == tr.FG_STARTED and f["app"] == "long" else f) for t, n, f in home_trace()]
+        home = [(t, n, dict(f, gen=3) if n in (tr.HOME_TAKEN, tr.NOTICE) else f) for t, n, f in home]
+        self.only(badge_log(traces={"home": lambda: home}), "scenario-boundaries")
+        # An empty badboot scenario.
+        checks, _ = analyse(badge_log(traces={"badboot": lambda: []}))
+        self.assertEqual(sorted(set(failures(checks)) & {"scenario-boundaries", "badboot-identity"}),
+                         ["badboot-identity", "scenario-boundaries"])
+
+    def test_badboot_leaves_the_foreground_alone(self):
+        trace = badboot_trace() + [(46_000_000, tr.NOTICE, {"kind": "stopped", "slot": 0, "gen": 6,
+                                                            "reason": "raised", "cls": 6, "line": 1})]
+        checks, _ = analyse(badge_log(traces={"badboot": lambda: sorted(trace, key=lambda e: e[0])}))
+        self.assertEqual(failures(checks), ["badboot-identity"])
+
+
+class FixturePhysics(unittest.TestCase):
+    """Byte counts and durations the fixture's write loop can produce."""
+
+    def test_minimum_sleep(self):
+        p = {"first_pause_ms": 20000, "interval_ms": 20}
+        self.assertEqual(correlate.chunks_in(65536, 1024), 64)
+        self.assertEqual(correlate.chunks_in(65537, 1024), 65)
+        self.assertEqual(correlate.chunks_in(1, 1024), 1)
+        self.assertEqual(correlate.min_sleep_ms(p, 0), 0)
+        self.assertEqual(correlate.min_sleep_ms(p, 1), 20000)
+        self.assertEqual(correlate.min_sleep_ms(p, 2), 20020)
+        self.assertEqual(correlate.min_sleep_ms(p, 63), 20000 + 62 * 20)
+        self.assertEqual(correlate.min_sleep_ms(p, 65535), 20000 + 65534 * 20)
+
+    def test_one_byte_chunks_cannot_finish_in_time(self):
+        """A one-byte chunk size makes 65,536 writes with 65,534 intervals of
+        20 ms after the pause: 1,330,680 ms. A complete 21 s later is not
+        what the fixture's loop produces."""
+        recs = server_edit(server_log(), REQUEST, "request", chunk=1)
+        recs = server_edit(recs, REQUEST, "first_chunk", bytes=1)
+        trace = edit(good_trace(), tr.FIRST_BYTES, bytes=1)
+        checks, _ = analyse(replace_badge(trace), recs)
+        self.assertEqual(failures(checks), ["replace-server-order"])
+        self.assertIn("min_ms=1330680", detail(checks, "replace-server-order"))
+
+    def test_complete_at_the_physical_limit(self):
+        recs = server_log()
+        pause = next(r for r in recs if r.get("request_id") == REQUEST and r["event"] == "pause")
+        need = 20000 + 62 * 20
+
+        def at(delta_ms, duration_ms=None):
+            out = server_edit(recs, REQUEST, "complete", t_ms=round(pause["t_ms"] + delta_ms, 1),
+                              duration_ms=duration_ms if duration_ms is not None else need + 5.0)
+            return failures(analyse(server=out)[0])
+
+        self.assertEqual(at(need - correlate.ROUND_PAIR_MS), [])
+        self.assertEqual(at(need - 0.2), ["replace-server-order"])
+        self.assertEqual(at(need - 500.0), ["replace-server-order"])
+        # duration_ms must cover the sleeps and fit between request and complete.
+        self.assertEqual(at(need + 5.0, duration_ms=need - 1.0), ["replace-server-order"])
+        self.assertEqual(at(need + 5.0, duration_ms=need + 100.0), ["replace-server-order"])
+
+    def test_owned_abort_bytes(self):
+        for sent in (512, 1500, 0):
+            recs = server_edit(server_log(), OWNED_REQUEST, "aborted", bytes=sent)
+            self.assertIn("owned-server-terminal", failures(analyse(server=recs)[0]), sent)
+        # Four chunks out means three sleeps after the first: the pause and
+        # two intervals, then the failed fifth write after a third.
+        recs = server_edit(server_log(), OWNED_REQUEST, "aborted", bytes=4096)
+        self.assertEqual(failures(analyse(server=recs)[0]), ["owned-server-order"])
+        recs = server_edit(server_log(), OWNED_REQUEST, "aborted", bytes=1024)
+        self.assertEqual(failures(analyse(server=recs)[0]), [])
+
+    def test_unusable_chunk_parameter(self):
+        for chunk in (0, None, "1024", True):
+            recs = server_edit(server_log(), RAISE_REQUEST, "request", chunk=chunk)
+            self.assertIn("raise-server-request", failures(analyse(server=recs)[0]), chunk)
+
+
+class ClockBounds(unittest.TestCase):
+    """The common offset and the pause proof under the stated tolerance,
+    rounding and drift, never from an empty interval."""
+
+    def test_owned_shift_of_minus_111_ms_is_feasible(self):
+        recs = shifted(server_log(), OWNED_REQUEST, -111)
+        checks, _ = analyse(server=recs)
+        self.assertEqual(failures(checks), [])
+        d = detail(checks, "replace-server-paused-across-input")
+        lo, hi = [int(x) for x in re.search(r"at handled \[(-?\d+), (-?\d+)\]", d).groups()]
+        self.assertLessEqual(lo, hi)
+
+    def test_owned_shift_feasibility_boundary(self):
+        # The owned request's lower bound meets the raise transfer's upper
+        # bounds plus 5 ms stamping, 2 x 50 us rounding and 100 ppm of the
+        # 15.2 s between them: feasible up to -115.6 ms.
+        self.assertEqual(failures(analyse(server=shifted(server_log(), OWNED_REQUEST, -115.6))[0]), [])
+        bad = failures(analyse(server=shifted(server_log(), OWNED_REQUEST, -115.7))[0])
+        self.assertEqual(bad, ["fixture-common-offset", "replace-server-paused-across-input"])
+
+    def test_reversed_interval_never_proves_the_pause(self):
+        """With owned shifted by -111 ms the e04909b correlator took
+        lo > hi as a valid interval and used its upper end for the start
+        of the pause and its lower end for the end. A handled press just
+        after the pause's provable end then passed."""
+        recs = shifted(server_log(), OWNED_REQUEST, -111)
+
+        def handled_at(t):
+            trace = retime(retime(good_trace(), tr.INPUT_HANDLED, t), tr.PRESS, 4_000_000)
+            return analyse(replace_badge(trace), recs)[0]
+
+        def provable_end(checks):
+            d = detail(checks, "replace-server-paused-across-input")
+            return int(re.search(r"held_us=\[-?\d+, (-?\d+)\]", d).group(1))
+
+        # The end moves with the drift allowance at the handled time, by
+        # 1e-4 us per us: settle it at the time it is checked.
+        stop = provable_end(handled_at(4_004_000))
+        for _ in range(3):
+            stop = provable_end(handled_at(stop))
+        self.assertEqual(failures(handled_at(stop - 1)), [])
+        self.assertEqual(failures(handled_at(stop + 2)), ["replace-server-paused-across-input"])
+        # e04909b accepted a press handled up to 21,177,100 us here.
+        self.assertLess(stop, 21_171_000)
+        self.assertEqual(failures(handled_at(21_177_000)), ["replace-server-paused-across-input"])
+
+    def test_conflicting_bounds_stop_the_pause_check(self):
+        b = correlate.Bounds()
+        b.low(1000, 0, 0, "a")
+        b.high(0, 0, 0, "b")
+        self.assertTrue(b.conflicts())
+        lo, hi = b.at(0)
+        self.assertGreater(lo, hi)
+        checks, _ = analyse(server=shifted(server_log(), OWNED_REQUEST, -2000))
+        self.assertIn("offset=False", detail(checks, "replace-server-paused-across-input"))
+
+    def test_drift_allowance_grows_with_time(self):
+        b = correlate.Bounds()
+        b.low(0, 0, 0, "a")
+        b.high(0, 0, 0, "b")
+        lo, hi = b.at(10_000_000)
+        self.assertAlmostEqual(lo, -1000)
+        self.assertAlmostEqual(hi, 1000)
+        b.low(1500, 10_000_000, 10_000_000, "c")
+        self.assertTrue(b.conflicts())
+        b = correlate.Bounds()
+        b.high(0, 0, 0, "b")
+        b.low(999, 10_000_000, 10_000_000, "c")
+        self.assertFalse(b.conflicts())
 
 
 if __name__ == "__main__":

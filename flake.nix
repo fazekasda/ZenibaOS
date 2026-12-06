@@ -213,6 +213,13 @@
               cat test-log
               [ "$status" -eq 0 ]
               grep -qx 'host_loader: ok' test-log
+              # after() and listen() roll an operation back when converting
+              # its handle raises, with small and badge-sized large handles.
+              mp/ports/unix/build-zeniba/micropython tests/unix/test_op_open.py > op-log 2>&1 || status=$?
+              cat op-log
+              cat op-log >> test-log
+              [ "$status" -eq 0 ]
+              grep -qx 'host_op_open: ok' op-log
               # The P05 experiment's package fixture never touches what it
               # did not create. P08 reuses it with its own prefix and packages.
               mkdir experiment

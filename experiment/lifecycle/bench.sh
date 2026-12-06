@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# The badge-side file steps of the P08 bench procedure
+# (docs/lifecycle-gate.md#bench-procedure). Run each on stock firmware
+# except `install`, which also runs on stock firmware before the P08 image
+# is flashed.
+#
+#   bench.sh record              list the LittleFS root, back up every entry,
+#                                copy off any provisioning already there and
+#                                read each copy back byte for byte
+#   bench.sh install             install $BENCH/zeniba-net.json and
+#                                $BENCH/zeniba-ca.der and read them back
+#   bench.sh restore CAPTURE...  put the originals back and read them back,
+#                                delete only what the bench installed and the
+#                                /p08-* directories the captures name, list
+#                                the root again and compare
+#   bench.sh finish              delete $BENCH after a verified restore
+#
+# BENCH names the private directory (mode 700) and DEV the badge's serial
+# port. MPREMOTE overrides the mpremote command. Every step stops at the
+# first failure and keeps $BENCH. Nothing here prints the contents of a
+# file: copies are compared with cmp -s, and only names are listed.
+
+set -euo pipefail
+
+: "${BENCH:?set BENCH to the private bench directory}"
+: "${DEV:?set DEV to the badge serial port}"
+read -r -a MP <<< "${MPREMOTE:-mpremote}"
+PROVISIONING=(zeniba-net.json zeniba-ca.der)
+RUN_DIR='^/p08-[0-9a-f]{8}$'
+
+die() {
+    echo "bench: STOP: $*" >&2
+    echo "bench: $BENCH and everything in it are kept" >&2
+    exit 1
+}
+
+mp() {
+    "${MP[@]}" connect "$DEV" "$@"
+}
+
+# The LittleFS root, one name per line, sorted.
+root_names() {
+    local raw
+    raw=$(mp exec "import os; print(repr(sorted(os.listdir('/'))))") || return 1
+    python3 -I -c '
+import ast, sys
+lines = [l for l in sys.stdin.read().splitlines() if l.startswith("[")]
+if len(lines) != 1:
+    sys.exit("bench: no single listing in the mpremote output")
+for name in ast.literal_eval(lines[0]):
+    print(name)
+' <<< "$raw"
+}
+
+# Copies :/name to a fresh local file and compares it with `want`.
+same_on_badge() {
+    local name=$1 want=$2 got="$BENCH/readback.tmp"
+    rm -f "$got"
+    mp cp ":/$name" "$got" > /dev/null || { rm -f "$got"; return 1; }
+    if cmp -s "$want" "$got"; then
+        rm -f "$got"
+        return 0
+    fi
+    rm -f "$got"
+    return 1
+}
+
+listed() {
+    grep -qxF -- "$1" "$2"
+}
+
+check_bench() {
+    [ -d "$BENCH" ] || die "$BENCH is not a directory"
+    [ "$(stat -c %a "$BENCH")" = 700 ] || die "$BENCH must be mode 700"
+}
+
+record() {
+    check_bench
+    [ ! -e "$BENCH/root-before.txt" ] || die "root-before.txt exists: this bench was already recorded"
+    root_names > "$BENCH/root-before.tmp" || die "could not list the badge root"
+    mv "$BENCH/root-before.tmp" "$BENCH/root-before.txt"
+    mkdir "$BENCH/littlefs"
+    while IFS= read -r name; do
+        mp cp -r ":/$name" "$BENCH/littlefs/" > /dev/null || die "backup of /$name failed"
+        [ -e "$BENCH/littlefs/$name" ] || die "backup of /$name is missing"
+    done < "$BENCH/root-before.txt"
+    for f in "${PROVISIONING[@]}"; do
+        if listed "$f" "$BENCH/root-before.txt"; then
+            mp cp ":/$f" "$BENCH/original-$f" > /dev/null || die "copy of /$f failed"
+            same_on_badge "$f" "$BENCH/original-$f" || die "/$f did not read back the same"
+            echo "bench: kept the badge's own /$f"
+        fi
+    done
+    echo "bench: recorded $(wc -l < "$BENCH/root-before.txt") root entries; nothing on the badge changed"
+}
+
+install() {
+    check_bench
+    [ -f "$BENCH/root-before.txt" ] || die "run record first"
+    for f in "${PROVISIONING[@]}"; do
+        [ -f "$BENCH/$f" ] || die "$BENCH/$f is missing"
+        if listed "$f" "$BENCH/root-before.txt"; then
+            [ -f "$BENCH/original-$f" ] || die "the badge had /$f but no original copy exists"
+        fi
+    done
+    # From here on the badge may differ from the record: restore is due.
+    touch "$BENCH/installed"
+    rm -f "$BENCH/restored"
+    for f in "${PROVISIONING[@]}"; do
+        mp cp "$BENCH/$f" ":/$f" > /dev/null || die "install of /$f failed; run restore"
+        same_on_badge "$f" "$BENCH/$f" || die "/$f did not read back the same; run restore"
+    done
+    echo "bench: installed ${PROVISIONING[*]}"
+}
+
+restore() {
+    check_bench
+    [ -f "$BENCH/root-before.txt" ] || die "run record first"
+    [ "$#" -ge 1 ] || die "name the capture files of this session"
+    for capture in "$@"; do
+        [ -f "$capture" ] || die "capture $capture not found"
+    done
+    root_names > "$BENCH/root-now.txt" || die "could not list the badge root"
+    for f in "${PROVISIONING[@]}"; do
+        if [ -f "$BENCH/original-$f" ]; then
+            mp cp "$BENCH/original-$f" ":/$f" > /dev/null || die "putting back /$f failed"
+            same_on_badge "$f" "$BENCH/original-$f" || die "/$f is not the original byte for byte"
+            echo "bench: /$f restored and verified"
+        elif listed "$f" "$BENCH/root-before.txt"; then
+            die "the badge had /$f but there is no original copy"
+        elif listed "$f" "$BENCH/root-now.txt"; then
+            # Delete only the file the bench installed.
+            if ! { [ -f "$BENCH/$f" ] && same_on_badge "$f" "$BENCH/$f"; }; then
+                die "/$f is not the file the bench installed; left alone"
+            fi
+            mp rm ":/$f" > /dev/null || die "deleting /$f failed"
+            echo "bench: /$f deleted"
+        fi
+    done
+    # Run directories: new since the record and named by a SETUP line of
+    # one of this session's captures.
+    grep -hoE 'SETUP wrote [0-9]+ package files under /p08-[0-9a-f]{8}$' "$@" \
+        | sed 's/.* under //' | sort -u > "$BENCH/run-dirs.txt" || true
+    root_names > "$BENCH/root-now.txt" || die "could not list the badge root"
+    while IFS= read -r name; do
+        listed "$name" "$BENCH/root-before.txt" && continue
+        if [[ "/$name" =~ $RUN_DIR ]] && listed "/$name" "$BENCH/run-dirs.txt"; then
+            mp rm -r ":/$name" > /dev/null || die "deleting /$name failed"
+            echo "bench: /$name deleted (left by a run of this session)"
+        else
+            echo "bench: /$name is new but no capture names it; left alone"
+        fi
+    done < "$BENCH/root-now.txt"
+    root_names > "$BENCH/root-after.txt" || die "could not list the badge root"
+    if ! diff -u "$BENCH/root-before.txt" "$BENCH/root-after.txt"; then
+        die "the root differs from the record (above); compare with $BENCH/littlefs"
+    fi
+    touch "$BENCH/restored"
+    echo "bench: restore verified: provisioning matches the record byte for byte and the root listing is unchanged"
+}
+
+finish() {
+    check_bench
+    [ -f "$BENCH/restored" ] || die "no verified restore"
+    if [ -f "$BENCH/installed" ] && [ "$BENCH/installed" -nt "$BENCH/restored" ]; then
+        die "installed again after the last restore"
+    fi
+    rm -rf -- "$BENCH"
+    echo "bench: deleted the bench directory"
+}
+
+case "${1:-}" in
+    record) record ;;
+    install) install ;;
+    restore) shift; restore "$@" ;;
+    finish) finish ;;
+    *) echo "usage: bench.sh record|install|restore CAPTURE...|finish" >&2; exit 2 ;;
+esac

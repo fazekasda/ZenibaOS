@@ -55,16 +55,29 @@ TRANSFERS = {
     "raise": ("raise", "complete", "control_pause_ms", "interval_ms"),
     "owned": ("owned", "aborted", "owned_pause_ms", "owned_interval_ms"),
 }
-# Tolerance of every clock comparison: the fixture stamps an event just
-# after the write it reports, and lwIP and the worker take a moment to pass
-# bytes on.
+# Clock assumptions (docs/lifecycle-gate.md#one-clock-offset). The offset
+# that maps fixture time onto badge time is bounded by causality. Every
+# bound below is widened by exactly what these three constants allow and
+# by nothing else:
+# - The fixture stamps `first_chunk` and `complete` up to TOLERANCE_US after
+#   the write they report, so a badge read may precede the stamp by that
+#   much. Only upper bounds of the offset come from such stamps.
+# - The fixture rounds t_ms to 0.1 ms: each stamp is within ROUND_US of the
+#   true time.
+# - The two crystals drift apart by at most DRIFT_PPM, so the offset changes
+#   by at most DRIFT_PPM * 1e-6 us per us of badge time between two events.
 TOLERANCE_US = 5000
-# The badge's and the host's crystals drift apart by up to this much. The
-# common offset of transfers minutes apart allows for it.
+ROUND_US = 50
 DRIFT_PPM = 100
+# A fixture difference of two rounded t_ms stamps is within this of the
+# true one.
+ROUND_PAIR_MS = 0.1
+# The PCF85063A and the always-on timer must hold a time TLS accepts.
+MIN_UTC_YEAR = 2025
+FIXTURE_ROOT = re.compile(r"/p08-[0-9a-f]{8}$")
 
 # Badge checks a passing run reports, per scenario, and for the whole run.
-RUN_CHECKS = ("worker-loop-started", "join", "manifest", "fixture-removed", "adapter-clean", "collections-clean",
+RUN_CHECKS = ("board-init", "worker-loop-started", "join", "manifest", "fixture-removed", "adapter-clean", "collections-clean",
               "ops-table-never-full", "net-clean", "display-ok")
 SCENARIO_CHECKS = {
     "replace": tuple("replace-" + n for n in tr.REPLACE_CHECKS)
@@ -248,7 +261,47 @@ def badge_structure(c, run, records, scenarios, version):
     if len(logs(records, "CLEANUP")) != 1:
         problems.append("CLEANUP")
     c.add("run-metrics", not problems, " ".join(problems[:8]))
+    board_records(c, records)
+    cleanup_records(c, records)
     return cfg, man, per
+
+
+def board_records(c, records):
+    """The board came up: both init statuses 0, the PCF85063A readable and
+    set, the always-on timer holding a time TLS accepts, and frames
+    presented. Read from the BOARD and CLOCK lines themselves, not from the
+    badge's board-init and display-ok summaries."""
+    inits = logs(records, "BOARD init")
+    clocks = logs(records, "CLOCK always-on timer")
+    frames = [_fields(t) for t in logs(records, "BOARD") if t.startswith("BOARD frames=")]
+    b = _fields(inits[0]) if len(inits) == 1 else {}
+    k = clocks[0].split() if len(clocks) == 1 else []
+    kf = _fields(clocks[0]) if len(clocks) == 1 else {}
+    ok = (len(inits) == 1 and b.get("rtc") == 0 and b.get("display") == 0 and b.get("status") == 0
+          and re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$", str(b.get("rtc_now", ""))) is not None
+          and int(str(b.get("rtc_now", "0"))[:4] or 0) >= MIN_UTC_YEAR
+          and len(clocks) == 1 and len(k) >= 4 and k[3] in ("kept", "copied-from-pcf85063a")
+          and _num(kf.get("utc_year")) and kf["utc_year"] >= MIN_UTC_YEAR
+          and len(frames) == 1 and _num(frames[0].get("frames")) and frames[0]["frames"] > 0)
+    c.add("board-record", ok, "init_lines=%d rtc=%s display=%s status=%s rtc_now=%s clock=%s utc_year=%s frames=%s"
+          % (len(inits), b.get("rtc"), b.get("display"), b.get("status"), b.get("rtc_now"),
+             k[3] if len(k) >= 4 else None, kf.get("utc_year"), frames[0].get("frames") if len(frames) == 1 else None))
+
+
+def cleanup_records(c, records):
+    """The run wrote its packages under one fresh /p08-<8 hex> directory and
+    removed it: one SETUP line naming the root, one CLEANUP line naming the
+    same root with nothing left."""
+    setups = [t for t in logs(records, "SETUP") if t.startswith("SETUP wrote ")]
+    refused = [t for t in logs(records, "SETUP") if t.startswith("SETUP refused")]
+    cleanups = logs(records, "CLEANUP")
+    m = re.match(r"SETUP wrote [1-9]\d* package files under (\S+)$", setups[0]) if len(setups) == 1 else None
+    root = m.group(1) if m else None
+    want = "CLEANUP removed the fixture under %s" % root
+    ok = (root is not None and FIXTURE_ROOT.match(root) is not None and not refused and len(cleanups) == 1
+          and cleanups[0] == want)
+    c.add("cleanup-record", ok, "setup_lines=%d refused=%d root=%s cleanup=%s" % (
+        len(setups), len(refused), root, cleanups[0] if len(cleanups) == 1 else "%d lines" % len(cleanups)))
 
 
 def _one(evs, name, **match):
@@ -297,10 +350,17 @@ def scenario_identity(c, name, evs, request, size, digest):
         else:
             rep = _one(evs, tr.REPLACE)
             stop = _one(evs, tr.NOTICE, kind="stopped", slot=1, gen=ws[2]["gen"])
+            owner_stop = _one(evs, tr.NOTICE, kind="stopped", slot=0, gen=fg[2]["gen"])
             new = _one(evs, tr.WORKER_RECLAIMED)
             need(rep is not None and rep[2]["from_gen"] == fg[2]["gen"] and rep[2]["app"] == "clock"
                  and t(fb) < t(rep) <= t(nxt), "replace")
-            need(fg[2]["gen"] != 0 and stop is not None and stop[2]["reason"] == "owner-stopped", "owner-stopped")
+            need(owner_stop is not None and owner_stop[2]["reason"] == "replaced" and rep is not None
+                 and t(rep) <= t(owner_stop), "owner-replaced")
+            need(stop is not None and stop[2]["reason"] == "owner-stopped", "owner-stopped")
+            # The child stopped while its download was running: after its
+            # first bytes and the replacement of its owner, and before
+            # anything reused its slot.
+            need(stop is not None and rep is not None and t(fb) < t(rep) <= t(stop), "stopped-mid-transfer")
             need(not tr.select(evs, tr.FINAL_BYTES) and not tr.select(evs, tr.DIGEST), "no-final-bytes")
             need(new is not None and stop is not None and new[2]["gen"] > ws[2]["gen"] and t(new) > t(stop),
                  "slot-reclaimed")
@@ -309,14 +369,69 @@ def scenario_identity(c, name, evs, request, size, digest):
         new = _one(evs, tr.WORKER_RECLAIMED)
         need(len(stop) == 1 and new is not None and new[2]["gen"] > stop[0][2]["gen"] and t(new) > t(stop[0]),
              "start-failed-then-reclaimed")
+        # The foreground kept running: nothing in this scenario stopped,
+        # replaced or started one.
+        need(not tr.select(evs, tr.NOTICE, slot=0) and not tr.select(evs, tr.FG_STARTED)
+             and not tr.select(evs, tr.REPLACE), "foreground-untouched")
     elif name == "home":
         long_fg = _one(evs, tr.FG_STARTED, app="long")
         taken = tr.select(evs, tr.HOME_TAKEN)
         presses = tr.select(evs, tr.HOME_PRESS)
-        need(long_fg is not None and len(taken) == 1 and taken[0][2]["gen"] == long_fg[2]["gen"], "taken-gen")
-        need(presses and all(p[2]["synthetic"] == 0 for p in presses) and taken and t(presses[0]) <= t(taken[0]),
-             "physical-home")
+        need(long_fg is not None and len(taken) == 1 and taken[0][2]["gen"] == long_fg[2]["gen"]
+             and t(long_fg) <= t(taken[0]), "taken-gen")
+        need(presses and all(p[2]["synthetic"] == 0 for p in presses) and taken and long_fg is not None
+             and t(long_fg) <= t(presses[0]) <= t(taken[0]), "physical-home")
+        # Stop on Home: the held foreground is stopped as replaced after Home
+        # took it, and a newer clock starts after that.
+        if long_fg is not None and len(taken) == 1:
+            stop = _one(evs, tr.NOTICE, kind="stopped", slot=0, gen=long_fg[2]["gen"])
+            nxt = [e for e in tr.select(evs, tr.FG_STARTED, app="clock") if e[2]["gen"] > long_fg[2]["gen"]]
+            need(stop is not None and stop[2]["reason"] == "replaced" and t(taken[0]) <= t(stop), "held-stopped")
+            need(len(nxt) == 1 and stop is not None and t(stop) <= t(nxt[0]), "replacement-started")
     return c.add("%s-identity" % name, not problems, " ".join(problems) or "ok")
+
+
+# Events that bring a new instance generation into a slot.
+def _introduced(ev):
+    name, f = ev[1], ev[2]
+    if name == tr.FG_STARTED:
+        return 0, f["gen"]
+    if name in (tr.WORKER_STARTED, tr.WORKER_RECLAIMED):
+        return 1, f["gen"]
+    if name == tr.NOTICE and f.get("reason") == "start-failed":
+        return f["slot"], f["gen"]
+    return None
+
+
+def scenario_boundaries(c, scenarios, per):
+    """The scenarios ran one after another on one clock: each has events,
+    none starts before the previous one's last event, and every generation a
+    scenario brings into a slot is newer than any that slot had before."""
+    problems = []
+    last_t = None
+    newest = {}
+    for s in scenarios:
+        evs = per.get(s, [])
+        if not evs:
+            problems.append("%s:empty" % s)
+            continue
+        times = [e[0] for e in evs if isinstance(e[0], int)]
+        if last_t is not None and times and min(times) < last_t:
+            problems.append("%s:starts=%d<previous_end=%d" % (s, min(times), last_t))
+        if times:
+            last_t = max(times) if last_t is None else max(last_t, max(times))
+        for ev in sorted(evs, key=lambda e: e[0]):
+            try:
+                got = _introduced(ev)
+            except (KeyError, TypeError):
+                got = None
+            if got is None or not isinstance(got[1], int):
+                continue
+            slot, gen = got
+            if gen <= newest.get(slot, 0):
+                problems.append("%s:slot%d_gen=%d<=%d" % (s, slot, gen, newest.get(slot, 0)))
+            newest[slot] = max(newest.get(slot, 0), gen)
+    return c.add("scenario-boundaries", not problems, " ".join(problems[:6]) or "ok")
 
 
 # ---- the fixture side ----
@@ -346,9 +461,80 @@ def pick_session(c, server, prefix):
     return recs if len(sessions) == 1 else None
 
 
+def min_sleep_ms(params, written):
+    """The least time the fixture can take from its `pause` record to the
+    attempt to write chunk index `written` (0-based), which is the next
+    write after `written` chunks went out. The fixture
+    (tools/paced-fixture/fixture.py, _paced) logs `pause` and sleeps
+    first_pause_ms before chunk 1 and sleeps interval_ms before every later
+    chunk. time.sleep() never returns early."""
+    if written < 1:
+        return 0
+    return params["first_pause_ms"] + max(written - 1, 0) * params["interval_ms"]
+
+
+def chunks_in(size, chunk):
+    return -(-size // chunk)
+
+
+class Bounds:
+    """Bounds on the offset that maps fixture time onto badge time.
+
+    Each bound holds at one instant whose badge time is known only to lie in
+    [a, b]. Between two instants the offset changes by at most DRIFT_PPM of
+    the badge time between them. So a bound (value, a, b) limits the offset
+    at badge time t to within value -/+ R * max(|t - a|, |t - b|), and two
+    bounds are compatible only when the lower one does not exceed the upper
+    one by more than R times the longest distance between their intervals.
+    Rounding and stamping allowances are folded into the values by the
+    caller; nothing else widens them."""
+
+    R = DRIFT_PPM / 1e6
+
+    def __init__(self):
+        self.lows = []
+        self.highs = []
+
+    def low(self, value, a, b, what):
+        self.lows.append((value, min(a, b), max(a, b), what))
+
+    def high(self, value, a, b, what):
+        self.highs.append((value, min(a, b), max(a, b), what))
+
+    def extend(self, other):
+        self.lows += other.lows
+        self.highs += other.highs
+
+    @classmethod
+    def _far(cls, t, a, b):
+        return cls.R * max(abs(t - a), abs(t - b))
+
+    def at(self, t):
+        """(lowest, highest) offset at badge time t, or None without both
+        kinds of bound."""
+        if not self.lows or not self.highs:
+            return None
+        return (max(v - self._far(t, a, b) for v, a, b, _ in self.lows),
+                min(v + self._far(t, a, b) for v, a, b, _ in self.highs))
+
+    def conflicts(self):
+        """Pairs of a lower and an upper bound that no drifting offset can
+        satisfy together."""
+        out = []
+        for lv, la, lb, lw in self.lows:
+            for hv, ha, hb, hw in self.highs:
+                if lv > hv + self.R * max(abs(hb - la), abs(lb - ha)):
+                    out.append("%s>%s by %dus" % (lw, hw, lv - hv - self.R * max(abs(hb - la), abs(lb - ha))))
+        return out
+
+    def describe(self):
+        return " ".join(["lo:%s=%d" % (w, v) for v, _a, _b, w in self.lows]
+                        + ["hi:%s=%d" % (w, v) for v, _a, _b, w in self.highs])
+
+
 def transfer_checks(c, scenario, evs, recs, request, expect):
     """Fixture records of one request against the badge's trace of it.
-    Returns the causal offset interval (lo, hi) in us, or None."""
+    Returns its offset Bounds, or None."""
     name = lambda n: "%s-%s" % (scenario, n)  # noqa: E731
     mine = [r for r in recs if r.get("request_id") == request]
     by = {}
@@ -357,20 +543,22 @@ def transfer_checks(c, scenario, evs, recs, request, expect):
     size, pause, interval = expect["size"], expect["pause_ms"], expect["interval_ms"]
     req = by.get("request", [])
     r0 = req[0] if len(req) == 1 else {}
+    chunk = r0.get("chunk")
+    chunk_ok = isinstance(chunk, int) and not isinstance(chunk, bool) and chunk >= 1
     c.add(name("server-request"), len(req) == 1 and r0.get("count") == 1 and r0.get("repeat") is False
           and not by.get("repeat_detected") and r0.get("size") == size and r0.get("seed") == SEED
-          and r0.get("first_pause_ms") == pause and r0.get("interval_ms") == interval,
-          "requests=%d count=%s repeat=%s repeats=%d size=%s seed=%s first_pause_ms=%s interval_ms=%s want=%d/%d/%d"
-          % (len(req), r0.get("count"), r0.get("repeat"), len(by.get("repeat_detected", [])), r0.get("size"),
-             r0.get("seed"), r0.get("first_pause_ms"), r0.get("interval_ms"), size, pause, interval))
+          and r0.get("first_pause_ms") == pause and r0.get("interval_ms") == interval and chunk_ok,
+          "requests=%d count=%s repeat=%s repeats=%d size=%s seed=%s chunk=%s first_pause_ms=%s interval_ms=%s "
+          "want=%d/%d/%d" % (len(req), r0.get("count"), r0.get("repeat"), len(by.get("repeat_detected", [])),
+                             r0.get("size"), r0.get("seed"), chunk, r0.get("first_pause_ms"), r0.get("interval_ms"),
+                             size, pause, interval))
     chunks = by.get("first_chunk", [])
     ch = chunks[0] if len(chunks) == 1 else {}
-    chunk_param = r0.get("chunk") if isinstance(r0.get("chunk"), int) else 0
     fb = _one(evs, tr.FIRST_BYTES)
-    c.add(name("server-first-chunk"), len(chunks) == 1 and isinstance(ch.get("bytes"), int)
-          and 0 < ch["bytes"] == min(chunk_param, size) and fb is not None and fb[2]["bytes"] <= ch["bytes"],
-          "chunks=%d bytes=%s chunk=%s badge_first=%s" % (len(chunks), ch.get("bytes"), chunk_param,
-                                                          fb and fb[2]["bytes"]))
+    first = ch.get("bytes")
+    c.add(name("server-first-chunk"), len(chunks) == 1 and chunk_ok and isinstance(first, int)
+          and 0 < first == min(chunk, size) and fb is not None and fb[2]["bytes"] <= first,
+          "chunks=%d bytes=%s chunk=%s badge_first=%s" % (len(chunks), first, chunk, fb and fb[2]["bytes"]))
     pauses = by.get("pause", [])
     pz = pauses[0] if len(pauses) == 1 else {}
     c.add(name("server-pause"), len(pauses) == 1 and pz.get("ms") == pause,
@@ -379,44 +567,69 @@ def transfer_checks(c, scenario, evs, recs, request, expect):
     end = ends[0] if len(ends) == 1 else {}
     fin = _one(evs, tr.FINAL_BYTES)
     dig = _one(evs, tr.DIGEST)
+    sent = end.get("bytes")
     if expect["terminal"] == "complete":
-        ok = (end.get("event") == "complete" and end.get("bytes") == size and end.get("count") == 1
+        ok = (end.get("event") == "complete" and sent == size and end.get("count") == 1
               and end.get("sha256") == expect["digest"] and dig is not None and dig[2]["sha"] == end.get("sha256")
-              and fin is not None and fin[2]["bytes"] == size)
+              and fin is not None and fin[2]["bytes"] == size and _num(end.get("duration_ms")))
     else:
         # Positive evidence of the cancellation: the fixture's next write
-        # after the pause failed, short of the body, and the badge never saw
-        # the last byte.
-        ok = (end.get("event") == "aborted" and end.get("count") == 1 and isinstance(end.get("bytes"), int)
-              and 0 < end["bytes"] < size and fin is None and dig is None)
-    c.add(name("server-terminal"), ok, "terminals=%d event=%s bytes=%s sha256=%s want=%s" % (
-        len(ends), end.get("event"), end.get("bytes"), end.get("sha256"), expect["terminal"]))
+        # after the pause failed. It had sent whole chunks, at least the
+        # first, and not the body. The badge never saw the last byte.
+        ok = (end.get("event") == "aborted" and end.get("count") == 1 and isinstance(sent, int)
+              and not isinstance(sent, bool) and chunk_ok and isinstance(first, int) and first <= sent < size
+              and sent % chunk == 0 and fin is None and dig is None)
+    c.add(name("server-terminal"), ok, "terminals=%d event=%s bytes=%s first=%s chunk=%s sha256=%s want=%s" % (
+        len(ends), end.get("event"), sent, first, chunk, end.get("sha256"), expect["terminal"]))
     have = len(req) == len(chunks) == len(pauses) == len(ends) == 1
-    if have and all(_num(x.get("t_ms")) for x in (r0, ch, pz, end)):
-        ordered = (r0["t_ms"] <= ch["t_ms"] <= pz["t_ms"] <= end["t_ms"]
-                   and end["t_ms"] - pz["t_ms"] >= pause - TOLERANCE_US / 1000.0)
-        c.add(name("server-order"), ordered, "request=%s first_chunk=%s pause=%s end=%s pause_ms=%d" % (
-            r0["t_ms"], ch["t_ms"], pz["t_ms"], end["t_ms"], pause))
-    else:
+    if not (have and chunk_ok and isinstance(sent, int) and all(_num(x.get("t_ms")) for x in (r0, ch, pz, end))):
         c.add(name("server-order"), False, "incomplete records")
         return None
+    # Order, and no faster than the fixture can send: from its pause record
+    # to the terminal it slept before every chunk after the first. A
+    # complete record wrote all of them; an aborted one failed on the write
+    # after `sent` bytes.
+    params = {"first_pause_ms": pause, "interval_ms": interval}
+    if end.get("event") == "complete":
+        need = min_sleep_ms(params, chunks_in(size, chunk) - 1)
+    else:
+        need = min_sleep_ms(params, sent // chunk)
+    took = end["t_ms"] - pz["t_ms"]
+    ordered = r0["t_ms"] <= ch["t_ms"] <= pz["t_ms"] <= end["t_ms"] and took >= need - ROUND_PAIR_MS
+    detail = "request=%s first_chunk=%s pause=%s end=%s pause_to_end_ms=%.1f min_ms=%d" % (
+        r0["t_ms"], ch["t_ms"], pz["t_ms"], end["t_ms"], took, need)
+    if end.get("event") == "complete" and _num(end.get("duration_ms")):
+        # duration_ms runs from just after the request record to the
+        # complete record, so it fits between them and covers every sleep.
+        dur = end["duration_ms"]
+        ordered = (ordered and dur >= need - ROUND_PAIR_MS
+                   and dur <= end["t_ms"] - r0["t_ms"] + ROUND_PAIR_MS)
+        detail += " duration_ms=%s" % dur
+    c.add(name("server-order"), ordered, detail)
     opened = _one(evs, tr.OPEN, request=request)
     if opened is None or fb is None:
         c.add(name("causal-order"), False, "open=%s first_bytes=%s" % (opened is not None, fb is not None))
         return None
-    # Causality bounds the offset that maps fixture time onto badge time:
-    # the fixture logs the request after the worker called open(), and wrote
-    # each byte before the worker read it.
-    lo = opened[0] - _us(r0)
-    hi = fb[0] - _us(ch)
+    # Causality bounds the offset that maps fixture time onto badge time.
+    # The fixture received the request after the worker called open() and
+    # before the first bytes reached it; it wrote each byte before the
+    # worker read it, and stamped the write up to TOLERANCE_US later.
+    b = Bounds()
+    slack = ROUND_US + TOLERANCE_US
+    b.low(opened[0] - _us(r0) - ROUND_US, opened[0], fb[0], "request")
+    b.high(fb[0] - _us(ch) + slack, opened[0], fb[0], "first_chunk")
     if end.get("event") == "complete" and fin is not None:
-        hi = min(hi, fin[0] - _us(end))
+        b.high(fin[0] - _us(end) + slack, fb[0], fin[0], "complete")
     if end.get("event") == "aborted" and expect.get("stop_after") is not None:
         # The badge closed the socket after it started the replacement, and
-        # the fixture noticed after that.
-        lo = max(lo, expect["stop_after"] - _us(end))
-    c.add(name("causal-order"), lo <= hi + TOLERANCE_US, "offset_us in [%d, %d]" % (lo, hi))
-    return lo, hi, opened[0]
+        # the fixture noticed after that. The latest badge time of that
+        # notice follows from the first-chunk bound and the drift.
+        stop = expect["stop_after"]
+        latest = (_us(end) + fb[0] - _us(ch) + slack - Bounds.R * opened[0]) / (1 - Bounds.R)
+        b.low(stop - _us(end) - ROUND_US, stop, max(stop, latest), "aborted")
+    conflicts = b.conflicts()
+    c.add(name("causal-order"), not conflicts, " ".join(conflicts[:4]) or b.describe())
+    return b
 
 
 def analyse(badge_lines, server_events, scenarios=SCENARIOS, version=EXPECTED_VERSION):
@@ -445,6 +658,7 @@ def analyse(badge_lines, server_events, scenarios=SCENARIOS, version=EXPECTED_VE
                 c.add(n, ok, d)
         else:
             scenario_identity(c, s, evs, requests.get(s), size, digest)
+    scenario_boundaries(c, scenarios, per)
 
     recs = pick_session(c, server_events, run + "-") if requests else None
     if requests:
@@ -471,44 +685,51 @@ def analyse(badge_lines, server_events, scenarios=SCENARIOS, version=EXPECTED_VE
     common = None
     if requests:
         if len(bounds) == len(requests):
-            lo = max(b[0] for b in bounds.values())
-            hi = min(b[1] for b in bounds.values())
-            stamps = [b[2] for b in bounds.values()]
-            slack = TOLERANCE_US + DRIFT_PPM * (max(stamps) - min(stamps)) // 1000000
-            c.add("fixture-common-offset", lo <= hi + slack, "offset_us in [%d, %d] slack=%d %s" % (
-                lo, hi, slack, " ".join("%s=[%d,%d]" % (s, b[0], b[1]) for s, b in sorted(bounds.items()))))
-            if lo <= hi + slack:
-                common = (lo, hi)
+            common = Bounds()
+            for b in bounds.values():
+                common.extend(b)
+            conflicts = common.conflicts()
+            c.add("fixture-common-offset", not conflicts, " ".join(conflicts[:4]) or common.describe())
+            if conflicts:
+                common = None
         else:
             c.add("fixture-common-offset", False, "bounds for %s of %s" % (sorted(bounds), sorted(requests)))
     if "replace" in requests:
         evs = per.get("replace", [])
         rep, _fgs, handled, _press = tr.replacement_events(evs)
         pauses = [r for r in (recs or []) if r.get("request_id") == requests["replace"] and r.get("event") == "pause"]
-        if common is None or rep is None or handled is None or len(pauses) != 1:
+        if common is None or rep is None or handled is None or len(pauses) != 1 or not _num(pauses[0].get("ms")):
             c.add("replace-server-paused-across-input", False, "offset=%s replace=%s handled=%s pauses=%d" % (
-                common, rep is not None, handled is not None, len(pauses)))
+                common is not None, rep is not None, handled is not None, len(pauses)))
         else:
-            # For every offset both clocks allow, the fixture held the body
-            # from before the replacement until after the new foreground
-            # handled the press.
-            lo, hi = common
+            # The fixture held the body from its first-chunk write to its
+            # next write, which came no sooner than the pause after the
+            # pause record. The worker read the first chunk after it was
+            # written, so the hold began before the badge's first_bytes; the
+            # replacement must follow those. For every offset the bounds
+            # allow at the handled time, never from an empty interval, the
+            # next write must come after the new foreground handled the
+            # press.
+            fb = _one(evs, tr.FIRST_BYTES)
+            at = common.at(handled[0])
             p0 = _us(pauses[0])
-            p1 = p0 + pauses[0]["ms"] * 1000
-            c.add("replace-server-paused-across-input",
-                  p0 + hi <= rep[0] + TOLERANCE_US and handled[0] <= p1 + lo + TOLERANCE_US,
-                  "pause_us=[%d, %d] replace=%d handled=%d on the badge clock, worst case"
-                  % (p0 + hi, p1 + lo, rep[0], handled[0]))
+            stop = p0 - ROUND_US + pauses[0]["ms"] * 1000 + at[0]
+            ok = fb is not None and fb[0] <= rep[0] and at[0] <= at[1] and handled[0] <= stop
+            c.add("replace-server-paused-across-input", ok,
+                  "held_us=[%s, %d] replace=%d handled=%d on the badge clock, worst case; offset_us at handled "
+                  "[%d, %d]" % (fb and fb[0], stop, rep[0], handled[0], at[0], at[1]))
     if common is not None and recs is not None:
         rows = []
         for s in scenarios:
             for t, n, f in per.get(s, []):
                 rows.append((t, "badge  %-8s %-16s %s" % (s, n, " ".join("%s=%s" % kv for kv in sorted(f.items())))))
         wanted = set(requests.values())
+        top = min(v for v, _a, _b, _w in common.highs)
         for r in recs:
             if r.get("request_id") in wanted:
                 extra = " ".join("%s=%s" % (k, r[k]) for k in ("count", "bytes", "ms", "sha256") if k in r)
-                rows.append((_us(r) + common[1], "server %-8s %-16s %s" % (
+                # The latest badge time the bounds allow for the record.
+                rows.append((round(_us(r) + common.at(_us(r) + top)[1]), "server %-8s %-16s %s" % (
                     r["request_id"].rsplit("-", 1)[1], r["event"], extra)))
         rows.sort(key=lambda row: row[0])
         merged += ["%12.3f ms  %s" % (t / 1000.0, text) for t, text in rows]

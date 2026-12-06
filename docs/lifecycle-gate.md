@@ -16,7 +16,7 @@ No badge has run this image. This change prepares the hardware run. The gate sta
 | P08 experiment as `main.py` | `zeniba_p08.py`, `zeniba_p08_apps.py`, `zeniba_p08_trace.py` and P05's `zeniba_p05.py` frozen | Runs the gate at boot and drops to the REPL |
 | Identity | Board name `Pimoroni Tufty 2350 (ZenibaOS P08 lifecycle)`, version `bw-1.29.0-gc-zenibaos-p08` | The banner, `os.uname()` and `picotool info` name the image |
 
-The candidate prepared for the first bench run is `zenibaos-p08-lifecycle.uf2` with SHA-256 `5a02c67046b95100344a2af9c230327eeaa1c9f0fec0600f7f1ffcd3606fa4e0` (1,488,384 bytes of firmware at `0x10000000`, plus the 256-byte RP2350-E10 block). The image does not depend on `docs/`, so this page can name its own candidate. Rebuild and compare before flashing. Any change under `experiment/` or `firmware/` produces a new digest, which the evidence PR must record.
+The candidate prepared for the first bench run is `zenibaos-p08-lifecycle.uf2` with SHA-256 `ba271b52968be97a3773e86d20b78625371169a19388d6196b49ac2e0a940312` (1,489,152 bytes of firmware at `0x10000000`, plus the 256-byte RP2350-E10 block). The image does not depend on `docs/`, so this page can name its own candidate. Rebuild and compare before flashing. Any change under `experiment/` or `firmware/` produces a new digest, which the evidence PR must record.
 
 Like the earlier experiment images, the UF2 writes only the firmware range below `0x10200000` plus the RP2350-E10 block at `0x10ffff00`. ROMFS, the FAT volume and LittleFS stay as they are.
 
@@ -103,8 +103,9 @@ Each event name has a fixed set of typed fields (`SCHEMA` in the trace module). 
 
 | Line | Contents |
 | --- | --- |
-| `BEGIN`, `END` | First and last line of a run, with the same run ID. `BEGIN` also has `power_on_run` (1 after a cold boot, one more per soft reset) and `os.uname()`. `END` prints even when the run raises. |
-| `IMAGE`, `CLOCK`, `BOARD init` | `os.uname()` release and version, system clock, init statuses, PCF85063A time, what happened to the always-on timer |
+| `BEGIN`, `END` | First and last line of a run, with the same run ID. `BEGIN` also has `power_on_run` (1 after a cold boot, one more per soft reset) and `os.uname()`. `END` prints even when the run raises. The first run after power-on prints `BEGIN` only after A is pressed on its `COLD BOOT` screen, so a capture started after power-on still holds the whole run. |
+| `IMAGE`, `CLOCK`, `BOARD init` | `os.uname()` release and version, system clock, init statuses, PCF85063A time, what happened to the always-on timer. The `board-init` check needs both statuses 0, the PCF85063A readable with a 2025 or later time, and the always-on timer at 2025 or later. |
+| `SETUP`, `CLEANUP` | The run's fixture directory: the files written under it, and that it was removed with nothing left |
 | `RUN` | Run ID, fixture host and port, body size, the three pauses and two chunk intervals the run asks the fixture for, synthetic mode. Nothing from the Wi-Fi settings. |
 | `P08 TL ...` | The timeline |
 | `CHECK PASS`, `CHECK FAIL`, `CHECK SKIP` | One line per check. `SKIP` appears only in synthetic runs. |
@@ -171,16 +172,16 @@ The run writes nothing to the badge except its own fixture directory, which it r
 
 Flashing a badge needs the maintainer's explicit approval for that badge. The steps below are for that run. Use a retail Tufty 2350 on stock 3.1.1, a USB data cable, a Linux host with this repository and a 2.4 GHz test network shared by both.
 
-The badge may already hold a `/zeniba-net.json` or `/zeniba-ca.der` from earlier work. The procedure records what was there, puts it back afterwards and deletes only files the bench created, on the normal path and after a failure alike. Everything that holds a secret lives in one private directory outside the checkout:
+The badge may already hold a `/zeniba-net.json` or `/zeniba-ca.der` from earlier work. [`bench.sh`](../experiment/lifecycle/bench.sh) does every step that touches the badge's files. Each of its commands stops at the first failure, prints `bench: STOP:` and the reason, and leaves the private directory alone. It never prints a file's contents: it compares copies with `cmp -s` and lists names only. Everything that holds a secret lives in that one private directory outside the checkout:
 
 ```sh
 umask 077
 export BENCH=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/zeniba-p08.XXXXXX")
 export DEV=/dev/ttyACM0
-mp() { nix shell nixpkgs#mpremote -c mpremote connect "$DEV" "$@"; }
+bench() { nix shell nixpkgs#mpremote nixpkgs#python3 -c experiment/lifecycle/bench.sh "$@"; }
 ```
 
-`$BENCH` is mode 700. Never put the provisioning file, the LittleFS backup or the Wi-Fi key under the repository, and never attach them to an issue or PR. The badge's log and the fixture's log hold no credentials: the badge prints only the fixture host and port, and the fixture records the peer's LAN address.
+`$BENCH` is mode 700, and `bench.sh` refuses any other mode. Never put the provisioning file, the LittleFS backup or the Wi-Fi key under the repository, and never attach them to an issue or PR. The badge's log and the fixture's log hold no credentials: the badge prints only the fixture host and port, and the fixture records the peer's LAN address.
 
 1. Build the image and the audit, and record the digests:
    ```sh
@@ -196,56 +197,53 @@ mp() { nix shell nixpkgs#mpremote -c mpremote connect "$DEV" "$@"; }
    python3 tools/paced-fixture/fixture.py manifest --size 65536
    ```
    The manifest digest for the default body is `ac209b592a5202a8b8c5127367ac3d97113ffea1ec9b60202f27d51e5038862f`.
-3. Back up the badge on stock firmware as in the [board services procedure](board-services.md#1-back-up-the-badge): copy the whole `TUFTY` drive in disk mode to `$BENCH/tufty-drive/`, then LittleFS with `mp cp -r :/ "$BENCH/tufty-littlefs-backup/"`. The backup can contain the owner's own provisioning, so it stays in `$BENCH`.
-4. Still on stock firmware, record the root listing and keep any provisioning file that is already there:
+3. Back up the badge on stock firmware. Copy the whole `TUFTY` drive in disk mode to `$BENCH/tufty-drive/` as in the [board services procedure](board-services.md#1-back-up-the-badge). Then record the LittleFS root:
    ```sh
-   mp exec "import os; print(sorted(os.listdir('/')))" > "$BENCH/root-before.txt"
-   for f in zeniba-net.json zeniba-ca.der; do
-     if grep -q "'$f'" "$BENCH/root-before.txt"; then mp cp ":/$f" "$BENCH/original-$f"; fi
-   done
-   ls -l "$BENCH"
+   bench record
    ```
-   Check that every name `root-before.txt` lists for those two files now has an `original-` copy. If a copy failed, stop here: nothing has been changed yet.
-5. Write the provisioning file as `$BENCH/zeniba-net.json` (mode 600 through the `umask`), copy the fixture's `ca.der` to `$BENCH/zeniba-ca.der` and check it against `ca_sha256` in `certs.json`. Install both:
+   It writes the sorted root listing to `$BENCH/root-before.txt`, copies every root entry into `$BENCH/littlefs/` and checks each arrived. It copies any `/zeniba-net.json` and `/zeniba-ca.der` to `$BENCH/original-<name>` and reads each one off the badge a second time to compare byte for byte. A failure stops it before anything on the badge has changed. Fix the cause and start again with a fresh `$BENCH`.
+4. Write the provisioning file as `$BENCH/zeniba-net.json` (mode 600 through the `umask`), copy the fixture's `ca.der` to `$BENCH/zeniba-ca.der` and check it against `ca_sha256` in `certs.json`. Install both, still on stock firmware:
    ```sh
-   mp cp "$BENCH/zeniba-net.json" :/zeniba-net.json + cp "$BENCH/zeniba-ca.der" :/zeniba-ca.der
+   bench install
    ```
-   From here on, finish with step 11 whatever happens.
-6. Set both clocks with `fixture.py rtc` ([Setting the Tufty clocks](paced-transfer-fixture.md#setting-the-tufty-clocks)) and confirm with `fixture.py rtc --check`.
-7. Hold HOME (BOOT), press RESET and copy `result/zenibaos-p08-lifecycle.uf2` to the `RP2350` drive.
-8. Capture one run per file:
+   It refuses without a record, copies both files to the badge and reads each back byte for byte. From here on, finish with step 11 whatever happens, even if `install` stopped.
+5. Set both clocks with `fixture.py rtc` ([Setting the Tufty clocks](paced-transfer-fixture.md#setting-the-tufty-clocks)) and confirm with `fixture.py rtc --check`.
+6. Hold HOME (BOOT), press RESET and copy `result/zenibaos-p08-lifecycle.uf2` to the `RP2350` drive. The badge reboots into the image, which waits on a `COLD BOOT` screen before its first run.
+7. Capture one soft run per file:
    ```sh
    nix shell nixpkgs#mpremote -c mpremote connect "$DEV" repl --capture p08-run1.log
    ```
-   Press Ctrl-D for a soft reset. When the log says `ACTION press A` and the screen shows `PRESS A`, press A once. When it says `ACTION press HOME`, press HOME once while the badge is busy. The run ends with `RESULT` and `END`. Leave the REPL with Ctrl-X so the next run goes to a new file.
-9. Repeat step 8 twice with Ctrl-D (`p08-run2.log`, `p08-run3.log`), then once after a cold boot (unplug, replug, `p08-run4.log`). A capture that holds two runs, or part of one, fails `run-bounded`.
-10. Correlate each run once the fixture has logged the end of its `owned` transfer. That record, `aborted`, arrives about 120 s after the `owned` scenario's first chunk, which is after the badge prints `END`. Wait for it, then correlate:
+   The first time, press Ctrl-C to leave the waiting cold boot for the REPL. Press Ctrl-D for a soft reset. When the log says `ACTION press A` and the screen shows `PRESS A`, press A once. When it says `ACTION press HOME`, press HOME once while the badge is busy. The run ends with `RESULT` and `END`. Leave the REPL with Ctrl-X so the next run goes to a new file. Repeat twice (`p08-run2.log`, `p08-run3.log`).
+8. Capture the cold run. A cold boot starts the run before the host can open the USB console, and output written before then is lost. So the first run after power-on waits on a `COLD BOOT` screen for A before it prints `BEGIN`. It is still the cold run: nothing resets, and `BEGIN` reports `power_on_run=1`. Start a capture that keeps retrying until the port appears, then unplug and replug the badge:
+   ```sh
+   nix shell nixpkgs#mpremote -c sh -c \
+     'until mpremote connect "$DEV" repl --capture p08-run4.log; do sleep 0.5; done'
+   ```
+   Once the capture shows `Connected` and the screen says `COLD BOOT`, press A. Press A and HOME when the log asks, as in step 7, and leave with Ctrl-X after `END`. Do not press Ctrl-D in this capture: a soft reset would make it a soft run. A capture that holds two runs, or part of one, fails `run-bounded`, and one whose `BEGIN` does not say `power_on_run=1` is not the cold run.
+9. Correlate each run once the fixture has logged the end of its `owned` transfer. That record, `aborted`, arrives about 120 s after the `owned` scenario's first chunk, which is after the badge prints `END`. Wait for it, then correlate:
+   ```sh
+   RUN=$(sed -n 's/.* BEGIN run=\(p8[0-9a-f]*\) .*/\1/p' p08-run1.log)
+   grep "\"$RUN-owned\"" p08-good.jsonl | grep -q '"aborted"' && \
+     python3 experiment/lifecycle/correlate.py --badge p08-run1.log --fixture p08-good.jsonl --out p08-run1-merged.txt
+   ```
+   Stop the fixture only after the last run's `aborted` record is in the log.
+10. Hold HOME and press RESET to get the `RP2350` drive, and flash the stock firmware: `tufty2350-reference.uf2` or the published `tufty-v3.1.1-micropython.uf2`.
+11. Restore the badge. This step also ends a failed or abandoned session, from any point after step 4. Pass every capture of the session, including partial ones:
     ```sh
-    RUN=$(sed -n 's/.* BEGIN run=\(p8[0-9a-f]*\) .*/\1/p' p08-run1.log)
-    grep "\"$RUN-owned\"" p08-good.jsonl | grep -q '"aborted"' && \
-      python3 experiment/lifecycle/correlate.py --badge p08-run1.log --fixture p08-good.jsonl --out p08-run1-merged.txt
+    bench restore p08-run*.log
     ```
-    Stop the fixture only after the last run's `aborted` record is in the log.
-11. Restore the badge. This step also ends a failed or abandoned session, from any point after step 5. If the P08 image does not reach its REPL, hold HOME and press RESET to get the `RP2350` drive.
-    1. Flash the stock firmware: `tufty2350-reference.uf2` or the published `tufty-v3.1.1-micropython.uf2`.
-    2. Put back what was there and delete only what the bench added:
-       ```sh
-       for f in zeniba-net.json zeniba-ca.der; do
-         if [ -f "$BENCH/original-$f" ]; then mp cp -f "$BENCH/original-$f" ":/$f"
-         elif grep -q "'$f'" "$BENCH/root-before.txt"; then echo "KEEP $f: no copy was made, left as it is"
-         else mp rm ":/$f"; fi
-       done
-       mp exec "import os; print(sorted(os.listdir('/')))" > "$BENCH/root-after.txt"
-       diff "$BENCH/root-before.txt" "$BENCH/root-after.txt"
-       ```
-    3. A run that was cut off can leave its `/p08-<8 hex digits>` directory behind. Remove only such names that the diff shows as new, one at a time with `mp rm -r :/p08-xxxxxxxx`. Leave every other difference alone and compare it with the backup from step 3. Restore from the backup if anything the owner had is missing.
-    4. Check that `root-after.txt` matches `root-before.txt`, then delete `$BENCH`, which holds the Wi-Fi key: `rm -rf "$BENCH"`.
+    It puts each original provisioning file back and reads it off the badge to compare byte for byte. A provisioning file the badge did not have before is deleted only if it still matches what `install` put there. Then it lists the root again. An entry that was not in `root-before.txt` is deleted only if it has the form `/p08-<8 hex digits>` and a `SETUP wrote ... under` line of one of the captures names it, which makes it the directory of a run that was cut off. It reports every other new entry and leaves it alone. Finally it lists the root once more and compares the listing with `root-before.txt`. Any failure or difference stops it with `$BENCH` kept: compare with `$BENCH/littlefs/`, put back what the owner had, and run `bench restore` again.
+12. Only after `bench restore` ends with `restore verified`, delete the private directory, which holds the owner's provisioning, the backup and the Wi-Fi key:
+    ```sh
+    bench finish
+    ```
+    It refuses unless the last `restore` succeeded and no `install` came after it.
 
 ## Expected observations
 
 | Step | Expected | Where |
 | --- | --- | --- |
-| Boot | `BEGIN run=p8... power_on_run=1 ... version=bw-1.29.0-gc-zenibaos-p08 ...` on the cold run and 2 or more on soft runs, `BOARD init rtc=0 display=0`, `CLOCK always-on timer kept` or `copied-from-pcf85063a`, utc year 2025 or later | log |
+| Boot | The cold run waits on `COLD BOOT` until A is pressed. `BEGIN run=p8... power_on_run=1 ... version=bw-1.29.0-gc-zenibaos-p08 ...` on the cold run and 2 or more on soft runs, `BOARD init rtc=0 display=0 ... status=0`, `CLOCK always-on timer kept` or `copied-from-pcf85063a`, utc year 2025 or later, `CHECK PASS board-init` | log, screen |
 | Screen | `CLOCK <gen>` with the time advancing each second, white text on black, 2 × 2 pixels | photo |
 | Join | `CHECK PASS join`, `MANIFEST` with the digest above | log |
 | `replace` | Clock, then `PRESS A` while the download pauses. After the press `GOT 10` and `input 1 handled`. The `replace-*` checks pass, the timeline reads `first_bytes`, `replace`, `fg_started`, `input_handled`, `final_bytes`, `digest` in that order, with `press` after `replace` and before `input_handled`. | log, screen |
@@ -265,22 +263,32 @@ Record for each run: board revision if visible, firmware commit, UF2 SHA-256, so
 
 **Every scenario and control.** `badge-scenarios`: `replace`, `raise`, `owned`, `badboot`, `home`, each once and in that order, with no timeline event outside them. `badge-checks`: every check a passing run reports, each exactly once and `PASS`, and no other check name, so a `FAIL`, a `SKIP`, a duplicate or a check from another build fails. `badge-result`: one `RESULT PASS n/n`, where n is the number of `CHECK` lines. `run-metrics`: one each of the four `RADIO` and `MEM` lines with every field a non-negative integer, polls and samples above zero, `power_on_run` equal to `BEGIN`'s, both `LIMIT` lines and the `CLEANUP` line.
 
-**Identities.** `timeline-typed`: every event matches the schema. `input-physical-all`: there was at least one press, and every A press and HOME press is physical. The `replace-*` checks recompute the badge's own, including `replace-original-foreground` (the replaced generation started as the clock, before the worker), `replace-replacement-foreground` (the buttons app, with a newer generation) and `replace-events-unique` (one each of the worker's events, the replacement, the server count and both link events, two foreground starts). `raise-identity` and `owned-identity` check that the worker's generation and token stay the same across `open`, `first_bytes` and, for `raise`, `final_bytes` and `digest`; that `open` carries the run's request ID and an operation handle; the stopped notice of the raiser (`raised`, between first and final bytes) or of the owned child (`owner-stopped`, after the replacement of its owner); that the owned child never reaches its final bytes; that a newer worker reclaims the slot; and the badge's server count of 1. `badboot-identity` checks the `start-failed` notice and the newer worker. `home-identity` checks that Home took the `long` foreground's generation after a physical press.
+**The records behind the badge's summaries.** A `CHECK PASS` line is the badge's own verdict. Where the log holds the underlying record, the correlator reads that too. `board-record`: one `BOARD init` line with `rtc=0`, `display=0`, `status=0` and a PCF85063A time in 2025 or later, one `CLOCK always-on timer` line saying `kept` or `copied-from-pcf85063a` with a UTC year of 2025 or later, and one `BOARD frames=` counter above zero. `cleanup-record`: one `SETUP wrote ... under /p08-<8 hex digits>` line, no `SETUP refused`, and one `CLEANUP` line naming the same directory with nothing left. `scenario-boundaries`: every scenario has timeline events, none of a scenario's events comes before the last event of the one before it, and every generation a scenario brings into a slot (a foreground or worker start, a reclaimed worker, a worker that failed at boot) is newer than any generation that slot had earlier in the run.
+
+**Identities.** `timeline-typed`: every event matches the schema. `input-physical-all`: there was at least one press, and every A press and HOME press is physical. The `replace-*` checks recompute the badge's own, including `replace-original-foreground` (the replaced generation started as the clock, before the worker), `replace-replacement-foreground` (the buttons app, with a newer generation) and `replace-events-unique` (one each of the worker's events, the replacement, the server count and both link events, two foreground starts). `raise-identity` and `owned-identity` check that the worker's generation and token stay the same across `open`, `first_bytes` and, for `raise`, `final_bytes` and `digest`; that `open` carries the run's request ID and an operation handle; the stopped notice of the raiser (`raised`, between first and final bytes) or of the owned child (`owner-stopped`, after its first bytes and after the replacement of its owner, whose own notice says `replaced`); that the owned child never reaches its final bytes; that a newer worker reclaims the slot after the child stopped; and the badge's server count of 1. `badboot-identity` checks the `start-failed` notice, the newer worker after it, and that the scenario stopped, replaced or started no foreground. `home-identity` checks that Home took the `long` foreground's generation after a physical press during it, that the held foreground then stopped as `replaced`, and that one newer clock started after that.
 
 **One fixture session.** `fixture-session`: every record has a `session`, the run's records all come from one session, and that session starts with one `listening` record for the `good` variant. `fixture-monotonic`: the session's times never go backwards in file order. `run-requests`: the run's ID prefix appears on exactly the three expected request IDs, once each, in all the logs given.
 
-**Each transfer** (`replace`, `raise`, `owned`): `server-request`, one `request` with count 1, `repeat` false, no `repeat_detected`, and the size, seed, pause and interval the `RUN` line asked for. `server-first-chunk`, one first chunk of exactly one chunk, no smaller than the badge's first read. `server-pause`, one pause of the requested length. `server-terminal`, exactly one terminal record: `complete` with count 1, the full size and the manifest's digest, equal to the worker's, and final bytes of the full size on the badge; for `owned`, `aborted` with count 1 and fewer bytes than the body, and no final bytes or digest on the badge. `server-order`, request, first chunk, pause and terminal in that order, the terminal at least the pause length after the pause.
+**Each transfer** (`replace`, `raise`, `owned`): `server-request`, one `request` with count 1, `repeat` false, no `repeat_detected`, and the size, seed, pause and interval the `RUN` line asked for. The request also names its `chunk` size, a positive integer. `server-first-chunk`, one first chunk of exactly one chunk, no smaller than the badge's first read. `server-pause`, one pause of the requested length. `server-terminal`, exactly one terminal record: `complete` with count 1, the full size, a `duration_ms` and the manifest's digest, equal to the worker's, and final bytes of the full size on the badge; for `owned`, `aborted` with count 1 after whole chunks, at least the first chunk and fewer bytes than the body, and no final bytes or digest on the badge. `server-order`, request, first chunk, pause and terminal in that order, and no sooner than the fixture's write loop allows. That loop logs `pause`, sleeps the pause before chunk 1 and the interval before every later chunk, and `time.sleep()` never returns early. A body of n chunks therefore completes at least the pause plus (n − 2) intervals after the `pause` record, and an abort after k chunks comes at least the pause plus (k − 1) intervals after it, both less 0.1 ms for rounding. `duration_ms` must cover the same sleeps and fit between the request and the complete. With the default 1,024-byte chunks the 65,536-byte main body needs 21.24 s after its pause; with 1-byte chunks it would need 1,330.68 s.
 
-**One clock offset.** The badge and the fixture keep independent clocks, and the correlator never assumes a fixed latency between them. Causality bounds the offset that maps fixture time onto badge time for each transfer:
+**One clock offset.** The badge and the fixture keep independent clocks, and the correlator never assumes a fixed latency between them. Causality bounds the offset that maps fixture time onto badge time. Each bound holds at one instant whose badge time is known to lie in an interval:
 
-- the fixture logs `request` after the worker called `open()`, so offset ≥ `open` − `request`,
-- the worker reads the first chunk after the fixture wrote it, so offset ≤ `first_bytes` − `first_chunk`,
-- the worker reads the last byte after the fixture wrote it, so offset ≤ `final_bytes` − `complete`,
-- for `owned`, the fixture noticed the abort after the badge replaced the owner, so offset ≥ `replace` − `aborted`.
+- the fixture received the request after the worker called `open()` and before the first bytes reached it, so offset ≥ `open` − `request`, at a time between `open` and `first_bytes`,
+- the worker read the first chunk after the fixture wrote it, so offset ≤ `first_bytes` − `first_chunk`, at a time between `open` and `first_bytes`,
+- the worker read the last byte after the fixture wrote it, so offset ≤ `final_bytes` − `complete`, at a time between `first_bytes` and `final_bytes`,
+- for `owned`, the fixture noticed the abort after the badge replaced the owner, so offset ≥ `replace` − `aborted`, at a time from `replace` to the latest badge time of the `aborted` record that the first-chunk bound and the drift allow.
 
-`<scenario>-causal-order` fails when one transfer's interval is empty, allowing 5 ms for the fixture stamping just after each write. `fixture-common-offset` intersects the three intervals: one offset must satisfy all of them, allowing 5 ms plus 100 ppm of the time between the transfers for crystal drift. Records shifted or taken from another clock fail here even when each transfer looks consistent alone. `replace-server-paused-across-input` must then hold at both ends of the common interval: the fixture's pause started before `replace`, and the pause ended after `input_handled`. The lower bound trails the true offset by the DNS lookup, TCP connect and TLS handshake, so press A within the first 15 s of the 20 s pause. A later press can fail this check on a good run.
+Three stated assumptions widen these bounds, and nothing else does:
 
-The merged timeline places fixture events at the upper bound of the common offset.
+- The fixture stamps `first_chunk` and `complete` just after the write they report, so a badge read may precede the stamp. Each upper bound gets 5 ms (`TOLERANCE_US`). Lower bounds come from records stamped after the event they report, so they get none.
+- The fixture rounds `t_ms` to 0.1 ms, so every bound is widened by 50 µs (`ROUND_US`).
+- The crystals drift apart by at most 100 ppm (`DRIFT_PPM`), so the offset changes by at most 100 µs per second of badge time. A bound taken at one instant limits the offset at another by its value ± 100 ppm of the longest distance between them.
+
+`<scenario>-causal-order` fails when a lower and an upper bound of one transfer cannot both hold under those allowances. `fixture-common-offset` applies the same test to the bounds of all three transfers together: one drifting offset must satisfy every one of them. Records shifted or taken from another clock fail here even when each transfer looks consistent alone. With the `owned` records 111 ms earlier the bounds still fit. From 115.7 ms they do not, because the owned request's lower bound then exceeds the `raise` upper bounds by more than 5 ms, 2 × 50 µs and 100 ppm of the 15.2 s between them.
+
+`replace-server-paused-across-input` uses only bounds that passed that test, and takes the offset at the badge time it compares, so it never works from an empty interval. The fixture held the body from its first-chunk write, which came before the worker's `first_bytes` and so before `replace`, until its next write. That write came no sooner than the pause after the `pause` record. The check passes when, for the lowest offset the bounds allow at `input_handled`, that write still lands after `input_handled`. The lower bound trails the true offset by the DNS lookup, TCP connect and TLS handshake, so press A within the first 15 s of the 20 s pause. A later press can fail this check on a good run.
+
+The merged timeline places each fixture record at the latest badge time the bounds allow for it.
 
 ## Host evidence
 
@@ -289,11 +297,12 @@ The merged timeline places fixture events at the upper bound of the common offse
 | Check | What it covers |
 | --- | --- |
 | `tufty2350-p08-lifecycle` | Audit of the image against P07: UF2 layout and digest, soft-float flags, the board services and Home entry points linked, no vendor `ST7789` symbols, only the binding calls the drivers, only the adapter calls the Home functions, the framebuffer in `.bss`, frozen modules, and every runtime, loader and network function identical to P07 after normalization. Two qstr loads whose encoding depends on the qstr number (`__path__` in `zeniba_import`, `__del__` in `finalise_pending`) are compared by name. |
-| `lifecycle-tests` | The schema, the replace checks and the correlator against one complete passing run and its fixture log, and a mutation of it for each way the gate fails: a replace-only capture with `RESULT PASS`, two runs in one capture, scenarios spliced in from another run, fixture records from two sessions or without one, output outside the run, the wrong image, a failed, skipped, missing or extra check, a verdict that does not count the checks, missing metrics or limits, synthetic presses, broken generations and tokens, a request with count 2, a `complete` of 1 byte, reversed timestamps, a missing `complete` or `aborted`, an owned transfer that completed or was unpaced, owned records shifted by 2 s, a request timed against causality, a pause that ended before the press, and wrong request parameters. The `replace` scenario with the real worker, clock and button package sources under CPython, the network service on its callback path and CPython TLS against the P06 fixture on loopback. The correlator refuses that host run, for exactly the host's reasons (host image, synthetic press, no badge checks, verdict or metrics), and passes everything it checks against the real fixture's log. A worker stopped mid-transfer releases its transfer and handle, and a late completion reaches nobody. |
+| `lifecycle-tests` | The schema, the replace checks and the correlator against one complete passing run and its fixture log, and a mutation of it for each way the gate fails: a replace-only capture with `RESULT PASS`, two runs in one capture, scenarios spliced in from another run, fixture records from two sessions or without one, output outside the run, the wrong image, a failed, skipped, missing or extra check, a verdict that does not count the checks, missing metrics or limits, synthetic presses, broken generations and tokens, a request with count 2, a `complete` of 1 byte, reversed timestamps, a missing `complete` or `aborted`, an owned transfer that completed or was unpaced, owned records shifted by 2 s, a request timed against causality, a pause that ended before the press, and wrong request parameters. Each of the following passed the previous correlator and fails now: a failed board init, an unset clock, no frames, a fixture directory left behind or never named, Home without the held foreground's stop or the clock after it, an owned child stopped before its first bytes or before its owner's replacement, a badboot scenario timed before the previous one ended or reusing a generation, a body of 1-byte chunks completed in 21 s, an owned abort short of the first chunk, between chunks, or after more chunks than its time allows, and a press handled up to 7 ms after the pause's provable end with the owned records 111 ms early, where the previous correlator worked from an empty offset interval. The common offset's feasibility edge is tested at 115.6 ms and 115.7 ms. The `replace` scenario with the real worker, clock and button package sources under CPython, the network service on its callback path and CPython TLS against the P06 fixture on loopback. The correlator refuses that host run, for exactly the host's reasons (host image, synthetic press, no badge checks, verdict or metrics), and passes everything it checks against the real fixture's log. A worker stopped mid-transfer releases its transfer and handle, and a late completion reaches nobody. |
 | `network-service-tests` | The P07 suite plus the callback path: completions replace events and merge, close cancels the handle and drops a queued completion, a stale handle ends the transfer silently, refusals and injected faults (`MemoryError` in the ring, the ID allocator and the list, other exceptions) leave no handle, root or transfer |
 | `paced-fixture` | The P06 suite, plus every record carrying its log's `session` with times in file order |
 | `runtime-host-abi`, `supervisor-tests` | Home through the C ABI and through the Rust operations, with a long callback and a full queue |
-| `runtime-host-loader` | P05's fixture code with P08's prefix and packages, leaving earlier `/p05-*` and `/p08-*` directories alone |
+| `runtime-host-loader` | P05's fixture code with P08's prefix and packages, leaving earlier `/p05-*` and `/p08-*` directories alone. `test_op_open.py`: `after()` and `listen()` with `MemoryError` raised while converting the handle, by injection and from a full heap, with small handles and with handles above `0x3fffffff`; no entry, root or timer is left and the entry is reused ([instance loader](instance-loader.md#operations-and-late-completions)) |
+| `lifecycle-tests` (bench) | `bench.sh` against a stand-in for `mpremote` over a local directory: the owner's provisioning back byte for byte, only bench files and directories named by a capture deleted, an unnamed new directory left and the restore stopped, a failed or corrupted backup, install or restore stopping with the private directory kept, `finish` refused until a verified restore, and no secret in any output |
 
 ## Open hardware gates
 

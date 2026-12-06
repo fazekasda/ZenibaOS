@@ -112,6 +112,7 @@ let
       root = ../..;
       fileset = fs.unions [
         ./audit.py
+        ./bench.sh
         ./correlate.py
         ./test
         ./zeniba_p08_apps.py

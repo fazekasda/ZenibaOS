@@ -46,6 +46,7 @@
 
 #include "zeniba_loader.h"
 #include "zeniba_ops.h"
+#include "zeniba_op_open.h"
 #include "zeniba_relay.h"
 #include "zeniba_safepoint.h"
 #include "zeniba_supervisor.h"
@@ -1814,28 +1815,13 @@ static uint32_t delay_arg(mp_obj_t ms_in, bool allow_zero) {
     return (uint32_t)ms * 1000u;
 }
 
+// zeniba_op_open.h has the sequence and why its order matters.
 static mp_obj_t open_operation(uint8_t kind, mp_obj_t callback, uint32_t delay_us, uint32_t period_us) {
     uint8_t slot;
-    uint32_t generation, handle = 0;
+    uint32_t generation;
     bound_instance(&slot, &generation);
-    if (!mp_obj_is_callable(callback)) {
-        mp_raise_TypeError(MP_ERROR_TEXT("callback must be callable"));
-    }
-    int rc = zo_open(slot, generation, kind, &handle);
-    if (rc == ZO_CLOSED) {
-        // The VM is ending: nothing may outlive it.
-        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("operations closed"));
-    }
-    if (rc != ZO_OK) {
-        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("too many operations"));
-    }
-    // The callback is rooted before the operation can complete. Its event
-    // reaches this slot's dispatcher only after this callback returns.
-    *op_callback(slot, handle) = callback;
-    if (kind == ZO_KIND_TIMER) {
-        zo_arm(handle, generation, time_us_32(), delay_us, period_us);
-    }
-    return mp_obj_new_int_from_uint(handle);
+    return zr_open_operation(slot, generation, kind, callback,
+        &MP_STATE_VM(zeniba_op_callbacks)[slot * ZO_PER_SLOT], zr_port_now_us, delay_us, period_us);
 }
 
 // after(ms, callback[, period_ms]) -> handle. Calls callback(ctx, handle)

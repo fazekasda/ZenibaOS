@@ -412,13 +412,16 @@ class HostScenario(unittest.TestCase):
         failed = {name: detail for name, ok, detail in checks if not ok}
         # The correlator refuses the host run as gate evidence, and says
         # why: a host image, a synthetic press, no badge check lines or
-        # verdict, no badge metrics. Every replace check except the physical
-        # press passes, and so does everything it can check against the real
-        # fixture's log: one session, the request, first chunk, pause and
-        # complete, the clock bounds and the pause spanning the press.
+        # verdict, no badge metrics, no board and no fixture directory.
+        # Every replace check except the physical press passes, and so does
+        # everything it can check against the real fixture's log: one
+        # session, the request, first chunk, pause and complete no sooner
+        # than the fixture can send them, the clock bounds and the pause
+        # spanning the press.
         self.assertEqual(sorted(failed), [
-            "badge-checks", "badge-result", "image-identity", "input-physical-all", "replace-input-physical",
-            "run-config", "run-metrics"], "\n".join("%s %s" % kv for kv in sorted(failed.items())))
+            "badge-checks", "badge-result", "board-record", "cleanup-record", "image-identity",
+            "input-physical-all", "replace-input-physical", "run-config", "run-metrics"],
+            "\n".join("%s %s" % kv for kv in sorted(failed.items())))
         names = [name for name, _ok, _d in checks]
         for name in ("fixture-session", "fixture-monotonic", "run-requests", "replace-server-request",
                      "replace-server-first-chunk", "replace-server-pause", "replace-server-terminal",

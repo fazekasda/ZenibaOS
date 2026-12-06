@@ -784,8 +784,35 @@ def sync_clock(st, t):
     return "copied-from-pcf85063a"
 
 
+def wait_for_capture():
+    """The first run after power-on starts before the host can open the USB
+    console, and output written before then is lost. So that run waits for
+    a press of A before its BEGIN line. It is still the cold run:
+    power_on_run stays 1 and nothing resets. Soft runs (Ctrl-D) start with
+    the capture already attached and do not wait."""
+    if board.stats()["inits"] != 1:
+        return
+    try:
+        white = board.rgb(255, 255, 255)
+        board.fill(0, 0, board.WIDTH, board.HEIGHT, 0)
+        board.text(4, 30, "COLD BOOT", 2, white)
+        board.text(4, 60, "START THE CAPTURE,", 1, white)
+        board.text(4, 76, "THEN PRESS A", 1, white)
+        board.present()
+    except OSError:
+        pass
+    # Not a P08 line: the capture may or may not hold it.
+    print("zeniba-p08: cold boot, press A on the badge to begin")
+    while True:
+        ev = board.poll()
+        if ev is not None and ev[0] & board.A:
+            return
+        time.sleep_ms(10)
+
+
 def main():
     st_rtc, st_display = board.init()
+    wait_for_capture()
     run_id = "p8" + binascii.hexlify(os.urandom(4)).decode()
     u = os.uname()
     # BEGIN is the run's first line and END its last, so a capture that
@@ -808,6 +835,9 @@ def run(run_id, st_rtc, st_display):
     log("CLOCK always-on timer %s utc_year=%d" % (sync_clock(st, t), time.gmtime()[0]))
     config, ca = load_config()
     x = Experiment(config, ca, run_id)
+    x.check("board-init", st_rtc == 0 and st_display == 0 and st == 0 and t[0] >= zn.MIN_UTC_YEAR
+            and time.gmtime()[0] >= zn.MIN_UTC_YEAR,
+            "rtc=%d display=%d status=%d rtc_year=%d utc_year=%d" % (st_rtc, st_display, st, t[0], time.gmtime()[0]))
     _zeniba_net.init()
     z.init()
     earlier = p05.earlier_fixtures(prefix=FIXTURE_PREFIX)
