@@ -168,6 +168,31 @@ os.rmdir(fx.root + "/pkga")
 os.rmdir(fx.root)
 untouched("final")
 
+# 7. P08 reuses the fixture with its own prefix and its own packages
+# (experiment/lifecycle/zeniba_p08_apps.py, in the same directory when the
+# check provides it). Earlier P05 and P08 directories stay as they were.
+os.mkdir(BASE + "/p08-deadbeef")
+write(BASE + "/p08-deadbeef/keep.txt", "earlier P08 run\n")
+before = listing(BASE)
+try:
+    import zeniba_p08_apps as apps
+except ImportError:
+    apps = None
+packages = apps.PACKAGES if apps is not None else p.PACKAGES
+check("p08 earlier listed", p.earlier_fixtures(BASE, prefix="/p08-") == ["p08-deadbeef"],
+      repr(p.earlier_fixtures(BASE, prefix="/p08-")))
+fx = p.Fixture.reserve(BASE, names(0xDEADBEEF, 0x00000007), prefix="/p08-")
+check("p08 fresh root", fx.root == BASE + "/p08-00000007", fx.root)
+n = fx.write(packages)
+check("p08 files written", n == sum(len(c) for c in packages.values()), "%d" % n)
+if apps is not None:
+    for ref, pkg in apps.REGISTRY:
+        check("p08 entry %d" % ref, exists("%s/%s/main.py" % (fx.root, pkg)))
+left = fx.remove()
+check("p08 removed", left == [] and not exists(fx.root), repr(left))
+check("p08 foreign entries untouched", listing(BASE) == before and read(BASE + "/p08-deadbeef/keep.txt") == "earlier P08 run\n")
+print("host_p05_fixture: p08 packages %s" % ("checked" if apps is not None else "not provided"))
+
 if failures:
     print("host_p05_fixture: %d failures" % len(failures))
     sys.exit(1)

@@ -58,6 +58,8 @@ The board services for the lifecycle experiment have their own bench image and h
 
 The network service (task P07) extends the P04 image with HTTPS transfers for workers. `nix build .#tufty2350-p07-experiment` builds it, and `nix flake check` runs the `network-service-tests` and `tufty2350-p07-experiment` checks. Wi-Fi credentials and trust anchors for the bench stay on the badge and out of the repository. The [network service notes](docs/network-service.md) describe the contract, the provisioning file and the bench steps.
 
+The lifecycle gate (task P08) integrates the P02 board services into the P07 image as one candidate. `nix build .#tufty2350-p08-lifecycle` builds it, and `nix flake check` runs the `lifecycle-tests` and `tufty2350-p08-lifecycle` checks. The [lifecycle gate notes](docs/lifecycle-gate.md) describe the scenarios, the provisioning, the bench procedure and how to correlate the badge's trace with the fixture's log.
+
 Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](docs/paced-transfer-fixture.md) serves the controlled download for the lifecycle experiment. `nix flake check` runs its tests.
 
 ## Sending a change

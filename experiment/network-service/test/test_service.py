@@ -1048,5 +1048,218 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(svc.stats["double_end"], 0)
 
 
+class OperationDeliveryTests(unittest.TestCase):
+    """P08: transfers opened with a callback complete a P05 operation handle
+    of the owner instead of posting READABLE and END events."""
+
+    def setUp(self):
+        self.calls = []
+
+    def callback(self, ctx, handle):
+        self.calls.append((ctx, handle))
+
+    def open(self, sv, svc, url="https://h.test:8443/paced/x", **kw):
+        return sv.as_worker(svc.open, url, callback=self.callback, **kw)
+
+    def pump(self, port, sv, svc, t, steps=400):
+        """Polls and delivers completions the way the runtime does. The
+        callback reads what is waiting; returns the bytes."""
+        got = bytearray()
+        buf = bytearray(97)
+        for _ in range(steps):
+            svc.poll()
+            port.now += 10
+            before = len(self.calls)
+            while sv._dispatch_one(1):
+                pass
+            for _ctx, _h in self.calls[before:]:
+                while True:
+                    n = sv.as_worker(t.readinto, buf)
+                    if not n:
+                        break
+                    got += buf[:n]
+            if t.ended and not sv.queues[1]:
+                break
+        return bytes(got)
+
+    def test_completions_replace_events_and_merge(self):
+        data = body(3000)
+        port, sv, svc = make([HEAD_OK % 3000 + data[:100], None, data[100:], b""])
+        t = self.open(sv, svc, buffer=512)
+        self.assertIsNotNone(t.op)
+        self.assertEqual(sv.operations(1), 1)
+        got = self.pump(port, sv, svc, t)
+        self.assertEqual(got, data)
+        self.assertEqual(t.result(), (zn.OK, 3000))
+        # Every delivery was an operation completion with the transfer's handle.
+        self.assertTrue(self.calls)
+        self.assertTrue(all(c == (WORKER, t.op) for c in self.calls))
+        kinds = {k for _s, _g, k, _a in sv.delivered_to}
+        self.assertEqual(kinds, {sv.EVENT_OPERATION})
+        self.assertEqual(svc.stats["signals"], svc.stats["events_posted"])
+        self.assertEqual(svc.stats["signals_stale"], 0)
+        # READABLE is signalled again only after the owner has read.
+        self.assertLessEqual(svc.stats["readable_posts"], len(self.calls) + 1)
+        self.assertEqual(svc.stats["end_posts"], 1)
+        sv.as_worker(t.close)
+        self.assertEqual(sv.operations(1), 0)
+        svc.poll()
+        self.assertEqual(svc.active(), 0)
+        self.assertEqual(svc.stats["double_end"], 0)
+
+    def test_close_cancels_the_handle_and_drops_a_queued_completion(self):
+        data = body(2000)
+        port, sv, svc = make([HEAD_OK % 2000 + data[:500], None, None, None])
+        t = self.open(sv, svc, buffer=1024)
+        for _ in range(10):
+            svc.poll()
+            port.now += 10
+        self.assertEqual(svc.stats["signals"], 1)
+        self.assertEqual(len(sv.queues[1]), 1)  # queued, not yet delivered
+        sv.as_worker(t.close)
+        self.assertEqual(sv.operations(1), 0)
+        while sv._dispatch_one(1):
+            pass
+        self.assertEqual(self.calls, [])  # the stale completion reached no guest code
+        svc.poll()
+        self.assertEqual(svc.stats["ended"][zn.ERR_CANCELLED], 1)
+        self.assertTrue(port.conns[0].closed)
+        self.assertEqual(svc.active(), 0)
+
+    def test_stale_handle_ends_the_transfer_silently(self):
+        """A handle that went stale while its instance still occupies the
+        slot (the runtime cancelled it, or the stop is still in flight) ends
+        the transfer with stopped at the next completion, releasing its
+        socket. Nothing reaches guest code."""
+        data = body(2000)
+        port, sv, svc = make([HEAD_OK % 2000 + data[:500], None, None])
+        t = self.open(sv, svc, buffer=1024)
+        del sv.ops[t.op]
+        for _ in range(10):
+            svc.poll()
+            port.now += 10
+        self.assertEqual(svc.stats["signals_stale"], 1)
+        self.assertEqual(svc.stats["ended"][zn.ERR_STOPPED], 1)
+        self.assertEqual(t.result(), (zn.ERR_STOPPED, 0))
+        self.assertTrue(port.conns[0].closed)
+        self.assertEqual(svc.active(), 0)
+        self.assertEqual(self.calls, [])
+
+    def test_owner_stop_releases_handle_and_socket(self):
+        data = body(4000)
+        port, sv, svc = make([HEAD_OK % 4000 + data[:500], None, None, None])
+        t = self.open(sv, svc, buffer=1024)
+        for _ in range(5):
+            svc.poll()
+            port.now += 10
+        sv.stop(1, 1)
+        self.assertEqual(sv.operations(1), 0)
+        svc.poll()
+        self.assertEqual(t.result(), (zn.ERR_STOPPED, 0))
+        self.assertTrue(port.conns[0].closed)
+        self.assertEqual(svc.active(), 0)
+        self.assertEqual(svc.stats["sockets_open"], 0)
+
+    def test_refusals_leave_no_handle_behind(self):
+        port, sv, svc = make()
+        with self.assertRaises(ValueError):
+            svc.open("https://h.test/x", owner=WORKER, callback=self.callback)
+        first = [self.open(sv, svc) for _ in range(zn.MAX_PER_OWNER)]
+        self.assertEqual(sv.operations(1), zn.MAX_PER_OWNER)
+        with self.assertRaises(zn.NetError):
+            self.open(sv, svc)
+        self.assertEqual(sv.operations(1), zn.MAX_PER_OWNER)
+        for t in first:
+            sv.as_worker(t.close)
+        svc.poll()
+        # A full operation table refuses before any transfer exists.
+        sv.OPS_PER_SLOT = 0
+        refused = svc.stats["refused"]
+        with self.assertRaises(zn.NetError):
+            self.open(sv, svc)
+        self.assertEqual(svc.stats["refused"], refused + 1)
+        self.assertEqual(svc.active(), 0)
+        self.assertEqual(sv.operations(1), 0)
+
+    def test_failed_open_unwinds_before_publication(self):
+        """Every exception between listen() and publishing the transfer,
+        including MemoryError, gives back the handle and its callback and
+        leaves no transfer or ID behind. The faults repeat more often than
+        an owner has handles, so a leak would show as a refusal, and a
+        transfer opened afterwards runs to the end."""
+
+        class FlakyList(list):
+            def __init__(self, fail):
+                super().__init__()
+                self.fail = fail
+
+            def append(self, item):
+                if self.fail:
+                    self.fail -= 1
+                    raise MemoryError("list growth")
+                super().append(item)
+
+        real_transfer = zn.Transfer
+        real_allocate = zn.Service._allocate_id
+
+        def boom(exc):
+            def raiser(*_a, **_k):
+                raise exc
+
+            return raiser
+
+        faults = [
+            ("transfer", MemoryError("ring")),
+            ("transfer", KeyError("odd")),
+            ("allocate", MemoryError("id")),
+            ("append", None),
+        ]
+        data = body(700)
+        port, sv, svc = make([HEAD_OK % 700 + data, b""])
+        for _round in range(zn.MAX_PER_OWNER + 1):
+            for where, exc in faults:
+                try:
+                    if where == "transfer":
+                        zn.Transfer = boom(exc)
+                    elif where == "allocate":
+                        svc._allocate_id = boom(exc)
+                    else:
+                        svc._transfers = FlakyList(1)
+                    with self.assertRaises((MemoryError, KeyError)):
+                        self.open(sv, svc)
+                finally:
+                    zn.Transfer = real_transfer
+                    svc.__dict__.pop("_allocate_id", None)
+                    svc._transfers = list(svc._transfers)
+                self.assertEqual(sv.operations(1), 0, where)
+                self.assertEqual(sv.ops, {}, where)
+                self.assertEqual(svc._transfers, [], where)
+                self.assertEqual(svc.active(), 0, where)
+        self.assertIs(zn.Service._allocate_id, real_allocate)
+        self.assertEqual(svc.stats["opened"], 0)
+        self.assertEqual(svc.stats["sockets_open"], 0)
+        t = self.open(sv, svc, buffer=1024)
+        self.assertEqual(self.pump(port, sv, svc, t), data)
+        self.assertEqual(t.result(), (zn.OK, 700))
+        sv.as_worker(t.close)
+        svc.poll()
+        self.assertEqual(sv.operations(1), 0)
+        self.assertEqual(svc.active(), 0)
+        self.assertEqual(svc.stats["double_end"], 0)
+
+    def test_event_and_callback_transfers_coexist(self):
+        data = body(600)
+        port, sv, svc = make([HEAD_OK % 600 + data, b""])
+        legacy = sv.as_worker(svc.open, "https://h.test/a", buffer=1024)
+        t = self.open(sv, svc, url="https://h.test/b", buffer=1024)
+        for _ in range(20):
+            svc.poll()
+            port.now += 10
+        kinds = sorted({k for _g, k, _a in sv.queues[1]})
+        self.assertEqual(kinds, [zn.EV_READABLE, sv.EVENT_OPERATION])
+        self.assertIsNone(legacy.op)
+        self.assertIsNotNone(t.op)
+
+
 if __name__ == "__main__":
     unittest.main()

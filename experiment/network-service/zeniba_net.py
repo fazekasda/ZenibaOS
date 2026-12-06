@@ -14,6 +14,16 @@
 # longer exists (stopped). The service never reconnects, resends or retries a
 # request. docs/network-service.md describes the contract.
 #
+# Two delivery paths. Without a callback, the owner hears READABLE and END
+# as supervisor events through post() (P07). With open(..., callback=cb) the
+# transfer completes a P05 operation handle instead: open() takes a
+# listen() handle for the calling instance, poll() completes it with
+# signal(), and the runtime calls cb(ctx, handle) on the owner's dispatcher.
+# The owner then reads Transfer.ended / result() and readinto(). A stale
+# handle (the owner stopped or cancelled) ends the transfer silently, like a
+# stale post. Completions merge, so one signal may stand for READABLE and
+# END together.
+#
 # The module runs unchanged under MicroPython on the badge and under CPython
 # in the host tests. Everything platform specific is behind `port`:
 # zeniba_net_device.Port on the badge, test/host_port.py on the host.
@@ -141,10 +151,12 @@ class Transfer:
     Guest-side methods: readinto(), close(), and the read-only properties.
     Everything else belongs to the service on core 0."""
 
-    def __init__(self, svc, tid, owner, host, port, path, buffer, deadline_ms, idle_ms, check_clock):
+    def __init__(self, svc, tid, owner, host, port, path, buffer, deadline_ms, idle_ms, check_clock, op=None):
         self._svc = svc
         self.id = tid
         self.owner = owner
+        # The owner's operation handle (listen()), or None for event delivery.
+        self.op = op
         self.host = host
         self.port = port
         self.path = path
@@ -224,6 +236,11 @@ class Transfer:
             self.closed = True
             if self in svc._transfers:
                 svc._closing.append(self)
+        # The owner also gives back its operation handle, which drops a
+        # completion already queued for it. Only the owner can cancel it;
+        # after a close from system code it ends with the instance.
+        if self.op is not None and svc.sv.current() is not None:
+            svc.sv.cancel(self.op)
 
     def result(self):
         """(code, detail) once ended, else None."""
@@ -270,6 +287,8 @@ class Service:
             "poll_max_us": 0,
             "refused": 0,  # open() calls refused synchronously
             "close_errors": 0,  # port.close() raised; the socket is released anyway
+            "signals": 0,  # operation handles completed (callback delivery)
+            "signals_stale": 0,  # handle already stale: the transfer ended silently
         }
 
     # -- association ---------------------------------------------------------
@@ -321,16 +340,23 @@ class Service:
             raise NetError("not the owner")
 
     def open(self, url, buffer=DEFAULT_BUFFER, deadline_ms=DEFAULT_DEADLINE_MS, idle_ms=DEFAULT_IDLE_MS,
-             owner=None, check_clock=True):
+             owner=None, check_clock=True, callback=None):
         """Queues an HTTPS GET and returns its Transfer. The owner is the
         calling instance. System code may name an owner explicitly. Raises
         ValueError for a bad argument and NetError when no handle is free;
         neither creates a transfer. Everything after this returns through
-        exactly one END event, or no event for close() and stop."""
+        exactly one END event, or no event for close() and stop.
+
+        With `callback`, the transfer reports through an operation handle
+        instead of events: Transfer.op is a listen() handle of the calling
+        instance, and the runtime calls callback(ctx, handle) after each
+        completion. Only an instance can pass a callback."""
         cur = self.sv.current()
         if cur is None:
             if owner is None:
                 raise ValueError("system code must name an owner")
+            if callback is not None:
+                raise ValueError("only an instance can listen")
             cur = owner
         elif owner is not None and owner != cur:
             raise ValueError("an instance cannot open for another")
@@ -339,16 +365,35 @@ class Service:
             raise ValueError("buffer")
         if not 0 < deadline_ms <= MAX_DEADLINE_MS or not 0 < idle_ms <= deadline_ms:
             raise ValueError("deadline")
-        with self.lock:
-            live = [t for t in self._transfers if not t.closed]
-            mine = [t for t in live if t.owner == cur]
-            if len(self._transfers) >= MAX_TRANSFERS or len(mine) >= MAX_PER_OWNER:
+        op = None
+        if callback is not None:
+            # Taken first, so poll() never sees this transfer without its
+            # handle. RuntimeError when the instance's table is full.
+            try:
+                op = self.sv.listen(callback)
+            except RuntimeError as e:
                 self.stats["refused"] += 1
-                raise NetError("no free transfer handle")
-            tid = self._allocate_id()
-            t = Transfer(self, tid, cur, host, port, path, buffer, deadline_ms, idle_ms, check_clock)
-            self._transfers.append(t)
-            self.stats["opened"] += 1
+                raise NetError("no free operation handle: %s" % e)
+        # Appending to _transfers publishes the transfer to poll(). Until
+        # then nothing else refers to it, so any exception before that point,
+        # NetError, MemoryError from the ring or the list, or anything else,
+        # gives back the handle and its callback root and leaves no transfer.
+        published = False
+        try:
+            with self.lock:
+                live = [t for t in self._transfers if not t.closed]
+                mine = [t for t in live if t.owner == cur]
+                if len(self._transfers) >= MAX_TRANSFERS or len(mine) >= MAX_PER_OWNER:
+                    self.stats["refused"] += 1
+                    raise NetError("no free transfer handle")
+                tid = self._allocate_id()
+                t = Transfer(self, tid, cur, host, port, path, buffer, deadline_ms, idle_ms, check_clock, op)
+                self._transfers.append(t)
+                published = True
+                self.stats["opened"] += 1
+        finally:
+            if not published and op is not None:
+                self.sv.cancel(op)
         return t
 
     def transfer(self, tid):
@@ -660,12 +705,11 @@ class Service:
         if t.owner == SYSTEM:
             t._end_pending = False
             return
-        slot, generation = t.owner
         if t.phase != END:
             with self.lock:
                 want = t._fill > 0 and not t._readable_posted
             if want:
-                rc = self._post(slot, generation, EV_READABLE, t.id)
+                rc = self._notify(t, EV_READABLE, t.id)
                 if rc == SV_OK:
                     with self.lock:
                         t._readable_posted = True
@@ -675,13 +719,29 @@ class Service:
                     self._forget(t)
             return
         if t._end_pending:
-            rc = self._post(slot, generation, EV_END, _end_arg(t.id, t.code))
+            rc = self._notify(t, EV_END, _end_arg(t.id, t.code))
             if rc == SV_OK:
                 t._end_pending = False
                 self.stats["end_posts"] += 1
             elif rc in (SV_ERR_STALE, SV_ERR_STOPPING):
                 t._end_pending = False
                 self._forget(t)
+
+    def _notify(self, t, kind, arg):
+        """Tells the owner: an event, or a completion of its operation handle.
+        A completion never reports FULL: the runtime merges completions and
+        retries its own post when the instance's queue is full."""
+        if t.op is None:
+            slot, generation = t.owner
+            return self._post(slot, generation, kind, arg)
+        if self.sv.signal(t.op):
+            self.stats["events_posted"] += 1
+            self.stats["signals"] += 1
+            return SV_OK
+        # The handle went stale: the owner cancelled it or stopped.
+        self.stats["events_stale"] += 1
+        self.stats["signals_stale"] += 1
+        return SV_ERR_STALE
 
     def _post(self, slot, generation, kind, arg):
         rc = self.sv.post(slot, generation, kind, arg)

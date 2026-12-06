@@ -615,19 +615,28 @@ def _context_from(source: Path, variant: str) -> ssl.SSLContext:
 
 
 class EventLog:
-    """Thread-safe JSON-lines event log with a monotonic timeline."""
+    """Thread-safe JSON-lines event log with a monotonic timeline.
+
+    Every record carries `session`, a random ID chosen when the log is
+    created. `t_ms` counts from that moment, so times from two sessions
+    appended to one file are not comparable. A reader keeps them apart by
+    `session`."""
 
     def __init__(self, stream=None, path: Path | None = None):
         self._lock = threading.Lock()
         self._t0 = time.monotonic()
+        self.session = secrets.token_hex(8)
         self._stream = stream
         self._file = open(path, "a", buffering=1) if path else None
         self.events: list[dict] = []
 
     def emit(self, event: str, **fields) -> dict:
-        record = {"t_ms": round((time.monotonic() - self._t0) * 1000, 1), "event": event, **fields}
-        line = json.dumps(record, sort_keys=False)
         with self._lock:
+            # Stamped under the lock, so the order of the lines is the order
+            # of their times.
+            record = {"t_ms": round((time.monotonic() - self._t0) * 1000, 1), "session": self.session,
+                      "event": event, **fields}
+            line = json.dumps(record, sort_keys=False)
             self.events.append(record)
             for out in (self._stream, self._file):
                 if out is not None:

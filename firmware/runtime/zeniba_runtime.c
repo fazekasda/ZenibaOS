@@ -46,6 +46,7 @@
 
 #include "zeniba_loader.h"
 #include "zeniba_ops.h"
+#include "zeniba_op_open.h"
 #include "zeniba_relay.h"
 #include "zeniba_safepoint.h"
 #include "zeniba_supervisor.h"
@@ -1719,6 +1720,39 @@ static mp_obj_t zeniba_phase(mp_obj_t slot_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zeniba_phase_obj, zeniba_phase);
 
+// Home belongs to system code, which reads the buttons. A guest callback
+// on core 0 cannot press or take it.
+static void require_system(void) {
+    require_ready();
+    if (cores[0].generation != 0) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("system code only"));
+    }
+}
+
+// press_home(). Latches a Home press in the supervisor (P08). It takes
+// effect once the foreground has no callback outstanding; a full event
+// queue cannot discard it, and repeated presses before then make one request.
+static mp_obj_t zeniba_press_home(void) {
+    require_system();
+    zeniba_sv_press_home();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_press_home_obj, zeniba_press_home);
+
+// take_home() -> int or None. Once a Home press has taken effect, the
+// generation of the foreground it holds (0 if none was live), reported once.
+// The held foreground receives no events until system code replaces or
+// stops it.
+static mp_obj_t zeniba_take_home(void) {
+    require_system();
+    uint32_t generation = 0;
+    if (zeniba_sv_take_home(&generation) != 1) {
+        return mp_const_none;
+    }
+    return mp_obj_new_int_from_uint(generation);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_take_home_obj, zeniba_take_home);
+
 // Returns and clears queued notices as (kind, slot, generation, reason, detail).
 static mp_obj_t zeniba_notices(void) {
     require_ready();
@@ -1781,28 +1815,13 @@ static uint32_t delay_arg(mp_obj_t ms_in, bool allow_zero) {
     return (uint32_t)ms * 1000u;
 }
 
+// zeniba_op_open.h has the sequence and why its order matters.
 static mp_obj_t open_operation(uint8_t kind, mp_obj_t callback, uint32_t delay_us, uint32_t period_us) {
     uint8_t slot;
-    uint32_t generation, handle = 0;
+    uint32_t generation;
     bound_instance(&slot, &generation);
-    if (!mp_obj_is_callable(callback)) {
-        mp_raise_TypeError(MP_ERROR_TEXT("callback must be callable"));
-    }
-    int rc = zo_open(slot, generation, kind, &handle);
-    if (rc == ZO_CLOSED) {
-        // The VM is ending: nothing may outlive it.
-        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("operations closed"));
-    }
-    if (rc != ZO_OK) {
-        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("too many operations"));
-    }
-    // The callback is rooted before the operation can complete. Its event
-    // reaches this slot's dispatcher only after this callback returns.
-    *op_callback(slot, handle) = callback;
-    if (kind == ZO_KIND_TIMER) {
-        zo_arm(handle, generation, time_us_32(), delay_us, period_us);
-    }
-    return mp_obj_new_int_from_uint(handle);
+    return zr_open_operation(slot, generation, kind, callback,
+        &MP_STATE_VM(zeniba_op_callbacks)[slot * ZO_PER_SLOT], zr_port_now_us, delay_us, period_us);
 }
 
 // after(ms, callback[, period_ms]) -> handle. Calls callback(ctx, handle)
@@ -2074,6 +2093,8 @@ static const mp_rom_map_elem_t zeniba_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_post), MP_ROM_PTR(&zeniba_post_obj) },
     { MP_ROM_QSTR(MP_QSTR_occupant), MP_ROM_PTR(&zeniba_occupant_obj) },
     { MP_ROM_QSTR(MP_QSTR_phase), MP_ROM_PTR(&zeniba_phase_obj) },
+    { MP_ROM_QSTR(MP_QSTR_press_home), MP_ROM_PTR(&zeniba_press_home_obj) },
+    { MP_ROM_QSTR(MP_QSTR_take_home), MP_ROM_PTR(&zeniba_take_home_obj) },
     { MP_ROM_QSTR(MP_QSTR_notices), MP_ROM_PTR(&zeniba_notices_obj) },
     { MP_ROM_QSTR(MP_QSTR_roots), MP_ROM_PTR(&zeniba_roots_obj) },
     { MP_ROM_QSTR(MP_QSTR_current), MP_ROM_PTR(&zeniba_current_obj) },

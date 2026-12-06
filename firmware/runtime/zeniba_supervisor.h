@@ -142,3 +142,9 @@ uint32_t zeniba_sv_notices_dropped(void);
 uint32_t zeniba_sv_occupant(uint8_t slot);
 // ZENIBA_PHASE_* of the slot's occupant, or ZENIBA_ERR_ARGUMENT.
 int32_t zeniba_sv_phase(uint8_t slot);
+// Latches a Home press (P08). It takes effect once the foreground has no
+// callback outstanding. A full event queue cannot discard it.
+void zeniba_sv_press_home(void);
+// 1 and *generation written once a Home press has taken effect: the held
+// foreground's generation, or 0 if none was live. 0 while nothing is ready.
+int32_t zeniba_sv_take_home(uint32_t *generation);

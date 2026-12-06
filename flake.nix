@@ -76,6 +76,9 @@
           boardServices = import ./experiment/board-services { inherit pkgs reference; };
           # Task P07. The P04 image plus the network service.
           networkService = import ./experiment/network-service { inherit pkgs experiment; };
+          # Task P08. The P07 image plus the P02 board services: the integrated
+          # lifecycle candidate.
+          lifecycle = import ./experiment/lifecycle { inherit pkgs networkService; };
         in
         {
           inherit
@@ -87,6 +90,7 @@
             experimentP05
             boardServices
             networkService
+            lifecycle
             ;
           shell = pkgs.mkShellNoCC {
             packages = tools ++ hostTools;
@@ -104,6 +108,7 @@
         tufty2350-p05-experiment = project.${system}.experimentP05;
         tufty2350-boardtest = project.${system}.boardServices.firmware;
         tufty2350-p07-experiment = project.${system}.networkService.image;
+        tufty2350-p08-lifecycle = project.${system}.lifecycle.image;
       });
       devShells = perSystem (system: {
         default = project.${system}.shell;
@@ -121,12 +126,15 @@
             experimentP05
             boardServices
             networkService
+            lifecycle
             ;
         in
         {
           board-services-tests = boardServices.hostTests;
           network-service-tests = networkService.hostTests;
           tufty2350-p07-experiment = networkService.check;
+          lifecycle-tests = lifecycle.hostTests;
+          tufty2350-p08-lifecycle = lifecycle.check;
           tufty2350-boardtest = boardServices.check;
           # Host unit tests for the device-independent supervisor. A separate
           # native build, so the firmware package and its inputs are unchanged.
@@ -205,16 +213,25 @@
               cat test-log
               [ "$status" -eq 0 ]
               grep -qx 'host_loader: ok' test-log
+              # after() and listen() roll an operation back when converting
+              # its handle raises, with small and badge-sized large handles.
+              mp/ports/unix/build-zeniba/micropython tests/unix/test_op_open.py > op-log 2>&1 || status=$?
+              cat op-log
+              cat op-log >> test-log
+              [ "$status" -eq 0 ]
+              grep -qx 'host_op_open: ok' op-log
               # The P05 experiment's package fixture never touches what it
-              # did not create.
+              # did not create. P08 reuses it with its own prefix and packages.
               mkdir experiment
               cp ${./experiment/tufty2350/zeniba_p05.py} experiment/zeniba_p05.py
+              cp ${./experiment/lifecycle/zeniba_p08_apps.py} experiment/zeniba_p08_apps.py
               fixture=$(mktemp -d "$TMPDIR/fx.XXXXXX")
               mp/ports/unix/build-zeniba/micropython tests/unix/test_p05_fixture.py "$fixture" "$PWD/experiment" > fixture-log 2>&1 || status=$?
               cat fixture-log
               cat fixture-log >> test-log
               [ "$status" -eq 0 ]
               grep -qx 'host_p05_fixture: ok' fixture-log
+              grep -qx 'host_p05_fixture: p08 packages checked' fixture-log
               runHook postBuild
             '';
             installPhase = ''

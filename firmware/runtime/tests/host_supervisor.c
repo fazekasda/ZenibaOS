@@ -122,6 +122,20 @@ int main(void) {
     CHECK(zeniba_sv_next_command(7, &none) == ZENIBA_ERR_ARGUMENT);
     CHECK(zeniba_sv_stop(ZENIBA_REQUESTER_SYSTEM, 0, ZENIBA_SLOT_FOREGROUND, 0) == ZENIBA_ERR_ARGUMENT);
 
+    // P08: Home pressed during a foreground callback is reported once, after
+    // the callback's acknowledgement, with the held foreground's generation.
+    zeniba_command_t fl2 = next(ZENIBA_SLOT_FOREGROUND);
+    CHECK(fl2.kind == ZENIBA_COMMAND_LAUNCH && fl2.generation == fg);
+    uint32_t held = 77;
+    CHECK(zeniba_sv_take_home(&held) == 0 && held == 77);
+    zeniba_sv_press_home();
+    CHECK(zeniba_sv_take_home(&held) == 0 && held == 77);
+    CHECK(ack(&fl2, ZENIBA_STATUS_CONTINUE, 0) == ZENIBA_OK);
+    CHECK(zeniba_sv_next_command(ZENIBA_SLOT_FOREGROUND, &none) == 0);
+    CHECK(zeniba_sv_take_home(&held) == 1 && held == fg);
+    CHECK(zeniba_sv_take_home(&held) == 0);
+    CHECK(zeniba_sv_phase(ZENIBA_SLOT_FOREGROUND) == ZENIBA_PHASE_HELD);
+
     // Reset discards everything, as at a VM soft reset.
     zeniba_sv_reset();
     CHECK(zeniba_sv_occupant(ZENIBA_SLOT_FOREGROUND) == 0);
