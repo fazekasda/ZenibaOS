@@ -351,6 +351,31 @@ static mp_obj_t import_level(uint8_t slot, qstr full, qstr level, mp_obj_t outer
     return module;
 }
 
+// Whether `globals`, named `name`, are those of a module of this instance:
+// the cached module of that name, or a module that a failed import removed
+// from the cache. Code of such a detached module stays reachable through
+// modules that imported it during a circular import, and its __file__ lies
+// inside the package root.
+static bool owns_globals(uint8_t slot, mp_map_t *g, mp_obj_t globals, mp_obj_t name) {
+    mp_map_elem_t *own = mp_map_lookup(mp_obj_dict_get_map(CACHE(slot)), name, MP_MAP_LOOKUP);
+    if (own != NULL && mp_obj_is_type(own->value, &mp_type_module)
+        && MP_OBJ_FROM_PTR(mp_obj_module_get_globals(own->value)) == globals) {
+        return true;
+    }
+    #if MICROPY_MODULE___FILE__
+    mp_map_elem_t *f = mp_map_lookup(g, MP_OBJ_NEW_QSTR(MP_QSTR___file__), MP_MAP_LOOKUP);
+    if (f != NULL && mp_obj_is_str(f->value)) {
+        size_t root_len, file_len;
+        const char *root = root_str(slot, &root_len);
+        const char *file = mp_obj_str_get_data(f->value, &file_len);
+        return file_len > root_len + 1 && memcmp(file, root, root_len) == 0 && file[root_len] == '/';
+    }
+    #else
+    (void)g;
+    #endif
+    return false;
+}
+
 // Turns a relative import into an absolute one, as builtinimport.c's
 // evaluate_relative_import(). The importing module must belong to this
 // instance.
@@ -360,10 +385,7 @@ static qstr resolve_relative(uint8_t slot, mp_int_t level, const char *name, siz
     }
     mp_map_t *g = mp_obj_dict_get_map(globals);
     mp_map_elem_t *e = mp_map_lookup(g, MP_OBJ_NEW_QSTR(MP_QSTR___name__), MP_MAP_LOOKUP);
-    mp_map_elem_t *own = e == NULL ? NULL
-        : mp_map_lookup(mp_obj_dict_get_map(CACHE(slot)), e->value, MP_MAP_LOOKUP);
-    if (own == NULL || !mp_obj_is_type(own->value, &mp_type_module)
-        || MP_OBJ_FROM_PTR(mp_obj_module_get_globals(own->value)) != globals) {
+    if (e == NULL || !mp_obj_is_str(e->value) || !owns_globals(slot, g, globals, e->value)) {
         mp_raise_msg(&mp_type_ImportError, MP_ERROR_TEXT("can't perform relative import"));
     }
     size_t cur_len;

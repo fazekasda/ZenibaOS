@@ -161,6 +161,45 @@ if not flag.FAILED.get("qfail"):
 write("tree/qfail/own.py", "O = 1\n")
 write("tree/qfail/sub/__init__.py", "from . import leaf\n")
 write("tree/qfail/sub/leaf.py", "import qfail\nPARENTS = [qfail]\n")
+# Failed circular imports and retry. In each, a module that a failing
+# module imported during the cycle stays cached and keeps its binding to the
+# detached first attempt, as in CPython and MicroPython's own importer.
+# `ca` raises once after `cb` bound it.
+write("tree/ca.py", """
+import cb
+X = 1
+import flag
+if not flag.FAILED.get("ca"):
+    flag.FAILED["ca"] = True
+    raise OSError("ca first attempt")
+""")
+write("tree/cb.py", "import ca\ndef peer():\n    return ca\n")
+# `rp` raises once after `rp.m` bound it and its function `late`, which
+# imports relative to the package only when called.
+write("tree/rp/__init__.py", """
+def late():
+    from . import n
+    return n
+from . import m
+import flag
+if not flag.FAILED.get("rp"):
+    flag.FAILED["rp"] = True
+    raise OSError("rp first attempt")
+""")
+write("tree/rp/m.py", "import rp\nPKG = rp\nLATE = rp.late\n")
+write("tree/rp/n.py", "N = 5\n")
+# `sp` raises once. `sp.k` holds the detached package and imports relative to
+# itself only when called.
+write("tree/sp/__init__.py", """
+from . import m
+import flag
+if not flag.FAILED.get("sp"):
+    flag.FAILED["sp"] = True
+    raise OSError("sp first attempt")
+""")
+write("tree/sp/m.py", "from . import k\n")
+write("tree/sp/k.py", "import sp\nPKG = sp\ndef late():\n    from . import n\n    return n\n")
+write("tree/sp/n.py", "N = 6\n")
 write("tree/json.py", "SHADOW = True\n")
 write("tree/gc.py", "SHADOW = True\n")
 write("tree/entry_fails.py", "import counter\nraise KeyError('entry')\n")
@@ -297,6 +336,33 @@ def test_imports():
         check("qfail sub reattached", getattr(q, "sub", None) is sub and q.sub.leaf is leaf)
         check("qfail own name kept", q.own == "bound by __init__")
         check("qfail leaf identity", q.leaf is leaf)
+        # Failed circular imports and retry. `cb` keeps the detached `ca`.
+        check("ca raises", raises(OSError, __import__, "ca"))
+        check("ca rolled back", "ca" not in mods and "cb" in mods)
+        cb = mods["cb"]
+        old_ca = cb.peer()
+        ca = __import__("ca")
+        check("ca retried", ca is mods["ca"] and ca is not old_ca and ca.cb is cb)
+        check("cb keeps detached ca", cb.peer() is old_ca and old_ca.X == 1)
+        # Code of the detached package still imports relative to it. Before
+        # the retry that reruns the package, as an absolute import would.
+        check("rp raises", raises(OSError, __import__, "rp"))
+        check("rp rolled back", "rp" not in mods and "rp.m" in mods)
+        rm = mods["rp.m"]
+        old_rp = rm.PKG
+        rn = rm.LATE()
+        check("detached package relative import", rn.N == 5 and rn is mods["rp.n"])
+        check("detached package import reran package", "rp" in mods and mods["rp"] is not old_rp)
+        check("rp retried", __import__("rp") is mods["rp"] and mods["rp"].m is rm)
+        check("detached package import after retry", rm.LATE() is rn)
+        # A cached submodule of the detached package imports relative to
+        # itself after the retry.
+        check("sp raises", raises(OSError, __import__, "sp"))
+        check("sp rolled back", "sp" not in mods and "sp.m" in mods and "sp.k" in mods)
+        sk = mods["sp.k"]
+        sp = __import__("sp")
+        check("sp retried", sp is mods["sp"] and sp is not sk.PKG and sp.m is mods["sp.m"] and sp.m.k is sk)
+        check("submodule relative import after retry", sk.late().N == 6 and sk.late() is mods["sp.n"])
         # Built-ins: non-extensible first, then the package, then extensible.
         import gc as g  # noqa: F811
         check("non-extensible built-in wins", not hasattr(g, "SHADOW"))
@@ -333,6 +399,18 @@ def test_imports():
     check("bad root dots", raises(ValueError, zl.new, WORKER, BASE + "/../x"))
     check("bad root slash", raises(ValueError, zl.new, WORKER, BASE + "/tree/"))
     check("no context", raises(RuntimeError, zl.entry, WORKER, "main.py"))
+    # Code of another instance's package never imports relative to it, also
+    # when that instance's root is a string prefix of the package's.
+    late = zl.modules(FG)["rp"].late
+    for root in (BASE + "/pkgb", BASE + "/tre"):
+        zl.new(WORKER, root)
+        zl.bind(WORKER)
+        try:
+            check("foreign relative import refused " + root[len(BASE):], raises(ImportError, late))
+        finally:
+            zl.bind(None)
+        check("foreign relative import loaded nothing", len(zl.modules(WORKER)) == 0)
+        zl.teardown(WORKER)
 
 
 test_same_package_pair()

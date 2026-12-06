@@ -44,6 +44,8 @@ A directory is a package: it gets `__path__` and runs its `__init__` if present.
 
 A package whose `__init__` raises after importing a submodule leaves the cache, but the submodule stays. The next import creates a new package module, and its submodule imports are answered from the cache. Whenever the cache answers a submodule import, the loader binds the cached module to the parent package if the parent has no attribute of that name yet. So after a retry `p.child` is the same `child` module object the first attempt loaded, at every level of a nested package and through circular imports. A name the package binds itself is never overwritten.
 
+A module that bound a failing module during a circular import keeps that binding. After `a` imports `b`, `b` binds the partly initialised `a`, and `a` raises, `b` stays cached and still refers to the detached first `a` after a retry creates a new one. CPython and MicroPython's default importer behave the same way. The detached module's code still runs and may import. A relative import from it resolves against the instance: the loader accepts a relative import from globals that are either the cached module of their `__name__` or a module whose `__file__` lies under the package root. Before a retry, such an import reruns the failed package, as an absolute import would. Globals of another package or another instance's root are refused with `ImportError`.
+
 Module names must be identifiers. Each loaded module records `__file__`. Sources and `.mpy` files are read whole into the heap, at most 64 KiB each.
 
 ## Package files
@@ -125,6 +127,7 @@ The table holds no heap pointers and its lock is the mailbox spin lock, so `zo_s
 - **Identical names.** Two packages each have `helper.py`, `asset.txt` and `assets/icon.bin`. Each instance imports and reads its own. Nine escaping or malformed names are refused and counted, and reads outside a callback raise.
 - **Imports.** Circular imports with a partly initialised module, nested packages, `from` imports of submodules and relative siblings, `__path__` and `__file__`. A module that raises, a syntax error, a failure caught by its importer, a failing circular pair and a relative import beyond the top are all rolled back and rerun on the next import. Non-extensible built-ins win over a package file, a package file shadows an extensible one, and `sys.path` is invisible. Unbound code uses the default importer and `sys.modules`, which hold no instance module. Precompiled `.mpy`, the 64 KiB read limit, entry and root validation. The files lock is never held while module code runs.
 - **Failed package retry.** `pfail/__init__.py` imports `.child` and raises on the first attempt only. The package leaves the cache and `pfail.child` stays. Importing `pfail.child` again reruns the package, and `pfail.child` is the module object from the first attempt. A nested and circular variant, where `qfail.sub.leaf` imports its partly initialised ancestor and `qfail/__init__.py` rebinds one of its own submodule names, reattaches `qfail.sub` and keeps the package's own binding.
+- **Failed circular retry.** `ca` raises once after `cb` has bound it. After the retry `cb` still holds the detached first `ca` and the new `ca.cb` is the cached `cb`, as in CPython. `rp/__init__.py` defines `late()`, which runs `from . import n` when called, and raises once after `rp.m` has bound the package and `late`. Calling the detached `late()` before the retry reruns the package and returns `rp.n`, and after the retry returns the same module. `sp.k` holds the detached `sp` and imports relative to itself after the retry. Called while bound to another instance whose root is `pkgb` or the string prefix `tre` of `tree`, `late()` is refused and loads nothing.
 
 The same check then runs [`test_p05_fixture.py`](../firmware/runtime/tests/unix/test_p05_fixture.py) against the experiment's package fixture in a scratch directory that already holds an old `p05` with user files and a `p05-deadbeef` whose name the first random draw collides with. The fixture skips the collision, writes every package file into a fresh directory and removes exactly what it wrote. A file someone else put inside its directory survives cleanup together with the directories leading to it. A run that fails part way removes its partial files, and the retry gets its own directory. A run that finds every candidate name taken, or a missing parent, refuses with `OSError` before creating anything, and an existing directory or file at a fixture path is never overwritten. After every case the foreign entries and their contents are unchanged.
 
@@ -134,16 +137,18 @@ Observed on 6 December 2026 with Nix on x86_64-linux, sandbox enabled, at the he
 
 | Artifact | SHA-256 |
 | --- | --- |
-| `zenibaos-p05-experiment.uf2` | `8d1c5f332e6f1969c9e2f8e75ab771ee7288877c34bc781e4e0caf2a17a3d8eb` |
-| `zenibaos-p05-experiment.elf` | `a1f2403493f5f621840fab110aaf6cb5f6076c26d32003fc7ac15df08abad780` |
-| `zenibaos-p04-experiment.uf2` | `a7b4a7e573100c8606f59e6f5cfdffa5f07d9243143dc325377cb60823b142be` |
-| `zenibaos-p04-experiment.elf` | `025b4a5a52ac18bb0183517a0bb7a494f20d7464631c1d578931d0bfbde330a4` |
+| `zenibaos-p05-experiment.uf2` | `89c168e2ece9e247f13e5b7faab6d4f0bf88c4d282b28c3fd27012e6103f616a` |
+| `zenibaos-p05-experiment.elf` | `c33543a42e279dfff70647bda018fce126a0bee7d6a4b01850e6c1af83a7184c` |
+| `zenibaos-p04-experiment.uf2` | `30be50b86d129ac233a5d023b729e1c341eee067e7b3af3158d9df6dd2837836` |
+| `zenibaos-p04-experiment.elf` | `64afeb9e16fff604d9f4385d951bfaaced6a90e95cfbf32c15a8d3ec77577bf2` |
+| `zenibaos-p07-experiment.uf2` | `ced4433966078c05521a30f22891c2ae311145a0b7ce858973b0234b06576f5f` |
+| `zenibaos-p07-experiment.elf` | `176642ba597e62d90b7ed7d7f2354d2b3a5efc3b7e1b628704be959e2e090883` |
 
-The LED image `zenibaos.uf2` is unchanged at `3d38ae8137a87ec97cf88bcf1f13fb9aefa43e175a03720762ab8be3933f7c56`. The P04 image links the loader too, so it no longer matches the digests recorded at the P04 merge in [threaded VM](threaded-vm.md#static-evidence). Its P04 audit still passes. The binary ends come from each audit's `picotool.txt` and the SRAM figures from its `memory.txt`.
+The LED image `zenibaos.uf2` is unchanged at `3d38ae8137a87ec97cf88bcf1f13fb9aefa43e175a03720762ab8be3933f7c56`. The P04 image links the loader too, so it no longer matches the digests recorded at the P04 merge in [threaded VM](threaded-vm.md#static-evidence). Its P04 audit still passes. The P07 network service image extends the P04 image, so it links the loader as well. Its audit compares it with the P04 image above and passes. [Network service](network-service.md#static-evidence) lists those checks. The binary ends come from each audit's `picotool.txt` and the SRAM figures from its `memory.txt`.
 
 | Fact | P04 experiment at the P04 merge | P04 experiment now | P05 experiment |
 | --- | --- | --- | --- |
-| Binary end | `0x101575dc` | `0x10158dc0` | `0x10158c78`, below ROMFS at `0x10200000` |
+| Binary end | `0x101575dc` | `0x10158e28` | `0x10158ce0`, below ROMFS at `0x10200000` |
 | Static SRAM | 485,216 bytes, ends `0x20076760` | 485,768 bytes, ends `0x20076988` | 485,768 bytes, ends `0x20076988` |
 | Adapter and supervisor SRAM | 1,627 bytes | 1,660 bytes | 1,660 bytes |
 
