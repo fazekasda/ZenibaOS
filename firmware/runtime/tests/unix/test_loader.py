@@ -136,6 +136,31 @@ write("tree/inner_broken.py", "import does_not_exist\n")
 write("tree/c1.py", "import c2\n")
 write("tree/c2.py", "import c1\nraise RuntimeError('c2 fails')\n")
 write("tree/toprel.py", "from . import a\n")
+# Packages whose __init__ imports submodules and then raises on the first
+# attempt only. `flag` records the attempts.
+write("tree/flag.py", "FAILED = {}\n")
+write("tree/pfail/__init__.py", """
+from .child import VALUE
+import flag
+if not flag.FAILED.get("pfail"):
+    flag.FAILED["pfail"] = True
+    raise OSError("pfail first attempt")
+""")
+write("tree/pfail/child.py", "VALUE = 7\n")
+# Nested and circular: qfail.sub.leaf imports its partly initialised
+# ancestor, and qfail binds `own` itself, which must survive the retry.
+write("tree/qfail/__init__.py", """
+from .sub import leaf
+from . import own
+own = "bound by __init__"
+import flag
+if not flag.FAILED.get("qfail"):
+    flag.FAILED["qfail"] = True
+    raise OSError("qfail first attempt")
+""")
+write("tree/qfail/own.py", "O = 1\n")
+write("tree/qfail/sub/__init__.py", "from . import leaf\n")
+write("tree/qfail/sub/leaf.py", "import qfail\nPARENTS = [qfail]\n")
 write("tree/json.py", "SHADOW = True\n")
 write("tree/gc.py", "SHADOW = True\n")
 write("tree/entry_fails.py", "import counter\nraise KeyError('entry')\n")
@@ -251,6 +276,27 @@ def test_imports():
         check("circular failure rolled back", "c1" not in mods and "c2" not in mods)
         check("relative beyond top", raises(ImportError, __import__, "toprel"))
         check("toprel rolled back", "toprel" not in mods)
+        # A package that fails after importing a submodule: the parent is
+        # rolled back, the submodule stays, and the retried parent gets the
+        # same submodule object bound to it.
+        check("pfail raises", raises(OSError, __import__, "pfail"))
+        check("pfail rolled back", "pfail" not in mods and "pfail.child" in mods)
+        child = mods["pfail.child"]
+        p = __import__("pfail.child")
+        check("pfail retried", p is mods["pfail"] and p.VALUE == 7)
+        check("pfail child reattached", getattr(p, "child", None) is child, repr(getattr(p, "child", None)))
+        from pfail import child as child2
+        check("pfail from-import", child2 is child)
+        # Nested and circular, with a name the package binds itself.
+        check("qfail raises", raises(OSError, __import__, "qfail"))
+        check("qfail rolled back", "qfail" not in mods and "qfail.sub.leaf" in mods and "qfail.own" in mods)
+        sub, leaf = mods["qfail.sub"], mods["qfail.sub.leaf"]
+        old_q = leaf.PARENTS[0]
+        q = __import__("qfail.sub.leaf")
+        check("qfail retried", q is mods["qfail"] and q is not old_q)
+        check("qfail sub reattached", getattr(q, "sub", None) is sub and q.sub.leaf is leaf)
+        check("qfail own name kept", q.own == "bound by __init__")
+        check("qfail leaf identity", q.leaf is leaf)
         # Built-ins: non-extensible first, then the package, then extensible.
         import gc as g  # noqa: F811
         check("non-extensible built-in wins", not hasattr(g, "SHADOW"))

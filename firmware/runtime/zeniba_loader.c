@@ -266,6 +266,27 @@ static mp_obj_t load(uint8_t slot, qstr full, vstr_t *path, bool is_dir) {
     return module;
 }
 
+// Binds a cached submodule to its parent package if the parent lacks the
+// name. A package whose __init__ raised after importing a submodule leaves
+// the cache while the submodule stays. The next import creates a new parent
+// module, and its submodule imports are then answered from the cache, which
+// would leave the new parent without the attribute. The submodule keeps its
+// identity. A name the package bound itself, in its __init__ or later, is
+// never overwritten, and a parent that is not a package of this instance (no
+// __path__ in its own globals) is left alone.
+static void attach(mp_obj_t outer, qstr level, mp_obj_t module) {
+    if (!mp_obj_is_type(outer, &mp_type_module)) {
+        return;
+    }
+    mp_map_t *g = &mp_obj_module_get_globals(outer)->map;
+    if (g->is_fixed || mp_map_lookup(g, MP_OBJ_NEW_QSTR(MP_QSTR___path__), MP_MAP_LOOKUP) == NULL) {
+        return;
+    }
+    if (mp_map_lookup(g, MP_OBJ_NEW_QSTR(level), MP_MAP_LOOKUP) == NULL) {
+        mp_obj_dict_store(MP_OBJ_FROM_PTR(mp_obj_module_get_globals(outer)), MP_OBJ_NEW_QSTR(level), module);
+    }
+}
+
 MP_NORETURN static void not_found(uint8_t slot, qstr name) {
     stats[slot].not_found++;
     mp_raise_msg_varg(&mp_type_ImportError, MP_ERROR_TEXT("no module named '%q'"), name);
@@ -278,6 +299,9 @@ static mp_obj_t import_level(uint8_t slot, qstr full, qstr level, mp_obj_t outer
     mp_map_elem_t *e = mp_map_lookup(mp_obj_dict_get_map(CACHE(slot)), MP_OBJ_NEW_QSTR(full), MP_MAP_LOOKUP);
     if (e != NULL) {
         stats[slot].cache_hits++;
+        if (outer != MP_OBJ_NULL) {
+            attach(outer, level, e->value);
+        }
         return e->value;
     }
     size_t level_len;
