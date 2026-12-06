@@ -31,14 +31,13 @@
 #   installed        install began: the badge may differ from the record
 #   restored         the last install or restore attempt was a restore and
 #                    ended verified. install and restore delete it first,
-#                    before any check that can stop them, so an attempt
+#                    before any check that can stop them (DEV included), so an attempt
 #                    that fails, even on a bad argument, never leaves an
 #                    earlier success behind. finish needs it
 
 set -euo pipefail
 
 : "${BENCH:?set BENCH to the private bench directory}"
-: "${DEV:?set DEV to the badge serial port}"
 read -r -a MP <<< "${MPREMOTE:-mpremote}"
 PROVISIONING=(zeniba-net.json zeniba-ca.der)
 RUN_DIR='^/p08-[0-9a-f]{8}$'
@@ -47,6 +46,12 @@ die() {
     echo "bench: STOP: $*" >&2
     echo "bench: $BENCH and everything in it are kept" >&2
     exit 1
+}
+
+# DEV is checked inside each step, after install and restore have voided
+# any earlier restore, so a missing DEV cannot leave that success standing.
+need_dev() {
+    [ -n "${DEV:-}" ] || die "set DEV to the badge serial port"
 }
 
 mp() {
@@ -99,6 +104,7 @@ check_bench() {
 }
 
 record() {
+    need_dev
     check_bench
     [ ! -e "$BENCH/record-complete" ] || die "this bench was already recorded"
     [ ! -e "$BENCH/installed" ] || die "install ran without a complete record; restore by hand from $BENCH"
@@ -141,6 +147,7 @@ install() {
     # The badge may differ from the record after this: restore is due, and
     # no earlier restore counts, even if a check below stops the install.
     invalidate_restored
+    need_dev
     check_bench
     need_record
     for f in "${PROVISIONING[@]}"; do
@@ -161,6 +168,7 @@ restore() {
     # This attempt may change the badge: an earlier success no longer
     # counts, even if a check below stops this attempt.
     invalidate_restored
+    need_dev
     check_bench
     need_record
     for capture in "$@"; do
@@ -210,6 +218,7 @@ restore() {
 }
 
 finish() {
+    need_dev
     check_bench
     [ -f "$BENCH/restored" ] || die "no verified restore since the last install or restore attempt"
     rm -rf -- "$BENCH"

@@ -56,9 +56,11 @@ class Bench(unittest.TestCase):
         path.write_text("\n".join(lines) + "\n")
         return str(path)
 
-    def bench_sh(self, *args, fault=""):
-        env = dict(os.environ, BENCH=str(self.bench), DEV="/dev/fake", FAKE_BADGE=str(self.badge),
+    def bench_sh(self, *args, fault="", dev="/dev/fake"):
+        env = dict(os.environ, BENCH=str(self.bench), DEV=dev, FAKE_BADGE=str(self.badge),
                    FAKE_FAULT=fault, FAKE_STATE=str(self.state), MPREMOTE="%s %s" % (sys.executable, FAKE))
+        if dev is None:
+            del env["DEV"]
         p = subprocess.run(["bash", str(BENCH_SH)] + list(args), env=env, capture_output=True, text=True)
         self.output.append(p.stdout + p.stderr)
         for secret in SECRETS:
@@ -70,8 +72,8 @@ class Bench(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         return p.stdout
 
-    def stops(self, *args, fault=""):
-        p = self.bench_sh(*args, fault=fault)
+    def stops(self, *args, fault="", dev="/dev/fake"):
+        p = self.bench_sh(*args, fault=fault, dev=dev)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("bench: STOP:", p.stderr)
         self.assertTrue(self.bench.is_dir())
@@ -330,6 +332,31 @@ class Bench(unittest.TestCase):
                 self.assertIn("no verified restore", self.stops("finish"))
                 self.ok("restore", run)
                 self.assertEqual(self.snapshot(), before)
+        self.ok("finish")
+        self.assertFalse(self.bench.exists())
+
+    def test_install_or_restore_without_dev_voids_the_last_success(self):
+        """After a verified restore, install or restore with DEV unset or
+        empty stops before it reaches the badge, and finish must refuse.
+        6412b67 checked DEV before voiding the marker, so finish deleted
+        the backups."""
+        self.owner_provisioning()
+        before = self.snapshot()
+        self.ok("record")
+        self.ok("install")
+        run = self.capture("r.log", "x")
+        self.ok("restore", run)
+        for args in (("install",), ("restore", run)):
+            for dev in (None, ""):
+                with self.subTest(args=args, dev=dev):
+                    self.assertIn("set DEV", self.stops(*args, dev=dev))
+                    self.assertFalse((self.bench / "restored").exists())
+                    self.assertIn("no verified restore", self.stops("finish"))
+                    self.assertEqual((self.bench / "original-zeniba-net.json").read_bytes(), OWNER_KEY)
+                    self.assertEqual((self.bench / "original-zeniba-ca.der").read_bytes(), OWNER_CA)
+                    self.assertTrue((self.bench / "littlefs" / "main.py").is_file())
+                    self.assertEqual(self.snapshot(), before)
+                    self.ok("restore", run)
         self.ok("finish")
         self.assertFalse(self.bench.exists())
 
