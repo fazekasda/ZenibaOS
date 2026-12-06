@@ -4,7 +4,7 @@ ZenibaOS targets the Pimoroni Tufty 2350 first. The [project brief](docs/project
 
 ## Development environment
 
-Use Nix with `nix-command` and `flakes` enabled. The flake exposes a Linux development shell, a Tufty firmware package and artifact checks. Both the shell and the package use the locked Pico SDK, Arm compiler and Rust toolchain. Cargo targets the Cortex-M33 hard-float ABI used by the SDK.
+Use Nix with `nix-command` and `flakes` enabled. The flake exposes a Linux development shell, a Tufty firmware package and artifact checks. Both the shell and the package use the locked Pico SDK, Arm compiler and Rust toolchain. Cargo targets the Cortex-M33 hard-float ABI for the LED image and the soft-float ABI for the MicroPython experiment.
 
 From the repository root, build and inspect the default package:
 
@@ -33,6 +33,16 @@ nix develop -c cargo test --manifest-path firmware/Cargo.toml
 ```
 
 `nix flake check` also runs them as the `supervisor-tests` check.
+
+The threaded MicroPython experiment links the supervisor into the reference build through the C adapter in `firmware/runtime`. Its Rust library uses the soft-float `thumbv8m.main-none-eabi` target, and `cargo build --release --features vm --target thumbv8m.main-none-eabi` builds it inside the shell. The Nix package is the supported way to build the whole image:
+
+```sh
+nix build .#tufty2350-p04-experiment
+nix build .#checks.x86_64-linux.tufty2350-p04-experiment
+nix build .#checks.x86_64-linux.runtime-host-abi
+```
+
+The [threaded VM notes](docs/threaded-vm.md) describe the checks and the bench procedure.
 
 The board services for the lifecycle experiment have their own bench image and host tests. `nix build .#tufty2350-boardtest` builds the image, and `nix flake check` runs the `board-services-tests` and `tufty2350-boardtest` checks. The [board services notes](docs/board-services.md) list the interfaces, the hardware they claim and the bench steps.
 

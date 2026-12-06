@@ -24,7 +24,13 @@
           };
           rust = pkgs.rust-bin.stable."1.94.0".minimal.override {
             extensions = [ "rustfmt" ];
-            targets = [ "thumbv8m.main-none-eabihf" ];
+            targets = [
+              # LED bring-up image, hard-float ABI.
+              "thumbv8m.main-none-eabihf"
+              # Threaded MicroPython experiment, soft-float ABI like the vendor
+              # build. See docs/threaded-vm.md.
+              "thumbv8m.main-none-eabi"
+            ];
           };
           tools = with pkgs; [
             rust
@@ -60,6 +66,7 @@
             '';
           };
           reference = import ./reference/tufty2350 { inherit pkgs; };
+          experiment = import ./experiment/tufty2350 { inherit pkgs rust reference; };
           # Task P02. A separate bench image. The default package stays the LED build.
           boardServices = import ./experiment/board-services { inherit pkgs reference; };
         in
@@ -69,6 +76,7 @@
             rust
             firmware
             reference
+            experiment
             boardServices
             ;
           shell = pkgs.mkShellNoCC {
@@ -83,6 +91,7 @@
         default = project.${system}.firmware;
         tufty2350 = project.${system}.firmware;
         tufty2350-reference = project.${system}.reference;
+        tufty2350-p04-experiment = project.${system}.experiment;
         tufty2350-boardtest = project.${system}.boardServices.firmware;
       });
       devShells = perSystem (system: {
@@ -97,6 +106,7 @@
             rust
             firmware
             reference
+            experiment
             boardServices
             ;
         in
@@ -126,6 +136,50 @@
               cp test-log "$out/"
             '';
           };
+          # The C header and the host build of the Rust supervisor, driven
+          # from C the way the runtime adapter drives it, plus the adapter's
+          # MicroPython-independent parts: the core 0 relay with a simulated
+          # worker and clock, and the collector's safepoint decisions.
+          runtime-host-abi = pkgs.stdenv.mkDerivation {
+            name = "check-runtime-host-abi";
+            src = ./firmware;
+            nativeBuildInputs = [ rust ];
+            dontConfigure = true;
+            buildPhase = ''
+              runHook preBuild
+              export CARGO_HOME="$TMPDIR/cargo-home"
+              cargo build --offline --locked --release --features vm --target-dir "$TMPDIR/target"
+              lib="$TMPDIR/target/release/libzenibaos.a"
+              cflags="-std=c11 -Wall -Wextra -Werror -Iruntime"
+              $CC $cflags runtime/tests/host_supervisor.c "$lib" -Wl,--gc-sections -o host_supervisor
+              $CC $cflags runtime/tests/host_relay.c runtime/zeniba_relay.c "$lib" -Wl,--gc-sections -o host_relay
+              $CC $cflags runtime/tests/host_safepoint.c -o host_safepoint
+              for t in host_supervisor host_relay host_safepoint; do
+                ./$t | tee -a test-log
+              done
+              test "$(grep -c ': ok$' test-log)" -eq 3
+              runHook postBuild
+            '';
+            installPhase = ''
+              mkdir "$out"
+              cp test-log "$out/"
+            '';
+          };
+          tufty2350-p04-experiment =
+            pkgs.runCommand "check-tufty2350-p04-experiment"
+              {
+                nativeBuildInputs = [
+                  pkgs.picotool
+                  pkgs.gcc-arm-embedded
+                  pkgs.python3
+                ];
+              }
+              ''
+                python3 -I ${./experiment/tufty2350/audit.py} \
+                  --experiment ${experiment} \
+                  --reference ${reference} \
+                  --out "$out"
+              '';
           tufty2350 = pkgs.runCommand "check-tufty2350" { nativeBuildInputs = [ pkgs.picotool ]; } ''
             picotool info -a ${firmware}/zenibaos.elf > elf-info
             picotool info -a ${firmware}/zenibaos.uf2 > uf2-info
