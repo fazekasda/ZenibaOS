@@ -142,8 +142,13 @@ reference.overrideAttrs (old: {
     # Old-VM Python keeps running after mp_thread_deinit(): mp_usbd_deinit()
     # waits 50 ms in mp_hal_delay_ms(), which runs scheduled callbacks, and
     # gc_sweep_all() runs finalisers. Launches therefore stay closed until
-    # the next mp_init() has emptied the scheduler queue on a swept heap.
-    # The audit checks the linked order in main().
+    # the next mp_init() has emptied the scheduler's Python callback queue on
+    # a swept heap. mp_init() keeps static C nodes queued across the reset
+    # and marks them pending, so zeniba_vm_ready() also forgets finaliser
+    # queue entries of the old heap. The audit checks the linked order in
+    # main() and the clear in zeniba_vm_ready().
+    need $mp/py/runtime.c '        // pending callbacks are on the list, eg from before a soft reset'
+    need $mp/py/runtime.c '        MP_STATE_VM(sched_state) = MP_SCHED_PENDING;'
     test "$(grep -c '^        mp_init();$' $mp/ports/rp2/main.c)" -eq 1
     test "$(grep -n -e '^        mp_thread_deinit();$' -e '^        soft_timer_deinit();$' \
       -e '^        mp_usbd_deinit();$' -e '^        gc_sweep_all();$' -e '^        mp_deinit();$' \

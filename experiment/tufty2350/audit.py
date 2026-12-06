@@ -669,6 +669,25 @@ def main():
         len(writers.get("zeniba_vm_ready", [])) == 1 and reusable and store_at and reusable[-1] < store_at[-1],
         "zeniba_vm_ready opens once, after it checks that core 1 is reusable",
     )
+    # mp_init() keeps static scheduler nodes queued across a soft reset, so
+    # the finaliser node may fire at the new VM's first pending check. Any
+    # queue entry left from the old heap would name a freed address that the
+    # new VM reuses. zeniba_vm_ready() empties the queue under the GC mutex
+    # before it opens the gate, and main() calls it right after mp_init().
+    def queue_cleared(ev):
+        entered = first(ev, ("call", "recursive_mutex_nowait_enter_blocking"))
+        cleared = first(ev, ("store", "fin_count", 0))
+        left = first(ev, ("call", "recursive_mutex_nowait_exit"), cleared or 0)
+        opened = first(ev, ("store", "vm_phase", 0))
+        return None not in (entered, cleared, left, opened) and entered < cleared < left < opened
+
+    ev = shared_stores("zeniba_vm_ready")
+    sym.append("zeniba_vm_ready events: %r" % (ev,))
+    expect(queue_cleared(ev), "zeniba_vm_ready empties the finaliser queue under the GC mutex before it opens the gate")
+    expect(
+        not queue_cleared([e for e in ev if e[:2] != ("store", "fin_count")]),
+        "the check fails for zeniba_vm_ready without the fin_count store",
+    )
     d, refs = xref("zeniba_vm_ready")
     expect(refs == ["main.c.o"] and callers_of("zeniba_vm_ready") == ["main"],
         "only main() calls zeniba_vm_ready (%s, %r)" % (refs, callers_of("zeniba_vm_ready")))

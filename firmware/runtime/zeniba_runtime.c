@@ -457,12 +457,7 @@ static void *block_ptr(size_t block) {
 
 static bool fin_offer(void *ctx, size_t block) {
     (void)ctx;
-    if (fin_count >= FINALISE_QUEUE) {
-        return false;
-    }
-    MP_STATE_VM(zeniba_finalise_queue)[fin_count] = block_ptr(block);
-    fin_count = fin_count + 1;
-    return true;
+    return zs_finq_push(MP_STATE_VM(zeniba_finalise_queue), &fin_count, FINALISE_QUEUE, block_ptr(block));
 }
 
 static void fin_mark(void *ctx, size_t block) {
@@ -474,16 +469,18 @@ static void fin_mark(void *ctx, size_t block) {
 // With the GC mutex held. Removes `ptr` from the queue, because it is being
 // freed or moved explicitly.
 static void fin_forget(void *ptr) {
-    void **q = MP_STATE_VM(zeniba_finalise_queue);
-    for (uint32_t i = 0; i < fin_count; ++i) {
-        if (q[i] == ptr) {
-            memmove(&q[i], &q[i + 1], (fin_count - i - 1) * sizeof(void *));
-            fin_count = fin_count - 1;
-            q[fin_count] = NULL;
-            fin_stats.forgotten++;
-            return;
-        }
+    if (zs_finq_forget(MP_STATE_VM(zeniba_finalise_queue), &fin_count, ptr)) {
+        fin_stats.forgotten++;
     }
+}
+
+// Empties the queue of one heap's lifetime. Callers run on core 0 with
+// core 1 off and reset.
+static inline __attribute__((always_inline)) void fin_queue_clear(void) {
+    gc_lock_mutex();
+    zs_finq_clear(MP_STATE_VM(zeniba_finalise_queue), &fin_count, FINALISE_QUEUE);
+    MP_STATE_VM(zeniba_finalising) = NULL;
+    gc_unlock_mutex();
 }
 
 // Every gc_free() outside py/gc.c reaches this. A finaliser may free an
@@ -543,22 +540,25 @@ static void finalise_pending(void) {
     }
     finalise_running = true;
     const mp_state_mem_area_t *area = &MP_STATE_MEM(area);
+    const zs_heap_t heap = {
+        .atb = area->gc_alloc_table_start,
+        .ftb = area->gc_finaliser_table_start,
+    };
     for (;;) {
         gc_lock_mutex();
-        if (fin_count == 0) {
+        void *ptr = zs_finq_take(MP_STATE_VM(zeniba_finalise_queue), &fin_count);
+        if (ptr == NULL) {
             gc_unlock_mutex();
             break;
         }
-        void **q = MP_STATE_VM(zeniba_finalise_queue);
-        void *ptr = q[0];
-        memmove(&q[0], &q[1], (fin_count - 1) * sizeof(void *));
-        fin_count = fin_count - 1;
-        q[fin_count] = NULL;
-        // The block must still be the unreachable object the collector queued.
-        bool ok = (byte *)ptr >= area->gc_pool_start && (byte *)ptr < area->gc_pool_end;
-        size_t block = ok ? ((byte *)ptr - area->gc_pool_start) / MICROPY_BYTES_PER_GC_BLOCK : 0;
-        ok = ok && zs_atb_kind(area->gc_alloc_table_start, block) == ZS_AT_HEAD
-            && zs_ftb_get(area->gc_finaliser_table_start, block);
+        // The block must still be the unreachable object the collector
+        // queued. The check cannot tell it from a later object at the same
+        // address, so the queue never holds a freed address: fin_forget()
+        // drops explicit frees, the sweep frees no queued object, and
+        // zeniba_vm_ready() clears the queue when the heap is swept for a
+        // new VM.
+        size_t block = 0;
+        bool ok = zs_fin_runnable(&heap, area->gc_pool_start, area->gc_pool_end, MICROPY_BYTES_PER_GC_BLOCK, ptr, &block);
         if (ok) {
             zs_ftb_clear(area->gc_finaliser_table_start, block);
             MP_STATE_VM(zeniba_finalising) = ptr;
@@ -975,12 +975,10 @@ void __wrap_mp_thread_deinit(void) {
     // Core 1 is reusable, so the port's reset under the GC mutex is safe.
     __real_mp_thread_deinit();
     // Core 1 is off and reset. gc_sweep_all() follows and runs every
-    // finaliser still pending, so the queue only has to forget them.
-    gc_lock_mutex();
-    memset(MP_STATE_VM(zeniba_finalise_queue), 0, sizeof(MP_STATE_VM(zeniba_finalise_queue)));
-    fin_count = 0;
-    MP_STATE_VM(zeniba_finalising) = NULL;
-    gc_unlock_mutex();
+    // finaliser still pending, so the queue only has to forget them. Old-VM
+    // Python that still runs, such as a callback mp_usbd_deinit() dispatches,
+    // may collect and queue again. zeniba_vm_ready() forgets those entries.
+    fin_queue_clear();
     core1_state = ZS_CORE1_OFF;
     core1_retire = false;
     retire_inject = false;
@@ -989,14 +987,26 @@ void __wrap_mp_thread_deinit(void) {
 
 // The derivation calls this from main.c right after mp_init(), on cold boot
 // and after every soft reset, before any Python of the new VM runs. The old
-// heap is swept, mp_init() has emptied the scheduler's callback queue, and
-// core 1 was reset by mp_thread_deinit() or has never run, so a launch from
-// here on starts a thread of this VM only. Launches stay closed if core 1
-// is not reusable.
+// heap is swept, mp_init() has emptied the scheduler's Python callback
+// queue, and core 1 was reset by mp_thread_deinit() or has never run, so a
+// launch from here on starts a thread of this VM only. Launches stay closed
+// if core 1 is not reusable.
+//
+// mp_init() keeps static C nodes on the scheduler list and marks them
+// pending, so finalise_node and relay_node can fire at the new VM's first
+// pending check. A collection in the old VM's last scheduler pass, during
+// mp_usbd_deinit()'s wait, leaves finalise_node queued and queue entries
+// that gc_sweep_all() has since finalised and freed, at addresses the new
+// VM reuses. Clearing the queue here, before any new-VM code checks for
+// pending work, leaves that node only entries of the new heap. relay_node
+// does nothing until the new VM's init(), because vm_roots_clear() clears
+// `initialized` and init() resets the relay.
 void zeniba_vm_ready(void) {
     if (core() != 0) {
         return;
     }
+    fin_queue_clear();
+    finalise_running = false;
     vm_roots_clear();
     __dmb();
     vm_phase = zs_vm_event(vm_phase, ZS_VM_READY, core1_reusable());

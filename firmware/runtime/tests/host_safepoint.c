@@ -5,7 +5,8 @@
 // finaliser the stopped collector queues, keeps or leaves, how it finishes
 // an overflowed mark first, core 1's departure order, and the park
 // handshake against the SDK's flash lockout, from threads and hard IRQs,
-// and the core 1 launch gate across cold boot and soft resets.
+// the core 1 launch gate across cold boot and soft resets, and the
+// finaliser queue across a soft reset.
 
 #include <stdio.h>
 #include <string.h>
@@ -1072,6 +1073,208 @@ static void test_launch_gate(void) {
     CHECK(old.live_refused == 4);
 }
 
+// ---- finaliser queue across a soft reset ----
+//
+// The pinned soft reset, as the finaliser queue sees it. mp_thread_deinit()
+// clears the queue. mp_usbd_deinit() then waits 50 ms and dispatches
+// scheduled callbacks; one of them collects in the last pass, which queues
+// unreachable objects and schedules the static finaliser node, and nothing
+// drains it before the wait ends. gc_sweep_all() finalises and frees every
+// object. mp_init() keeps static nodes on the scheduler list and marks them
+// pending, and the new VM reuses the freed addresses before its first
+// pending check runs the node.
+
+#define RF_BLOCKS 32
+#define RF_QUEUE 4
+#define RF_BYTES_PER_BLOCK 16
+#define RF_OBJECTS 16
+
+typedef struct {
+    uint8_t atb[RF_BLOCKS / 4];
+    uint8_t ftb[RF_BLOCKS / 8];
+    uint8_t pool[RF_BLOCKS * RF_BYTES_PER_BLOCK];
+    // Object identity at each head block (0: none) and whether a root
+    // reaches it.
+    uint32_t object[RF_BLOCKS];
+    bool reachable[RF_BLOCKS];
+    uint32_t objects;
+    void *queue[RF_QUEUE];
+    volatile uint32_t count;
+    // finalise_node is on the scheduler list.
+    bool node_pending;
+    uint32_t finalised[RF_OBJECTS];
+    uint32_t live_finalised; // __del__ ran on an object a root still reaches
+    uint32_t skipped;
+} rf_t;
+
+static void rf_kind(rf_t *s, size_t block, unsigned kind) {
+    unsigned shift = 2 * (block & 3);
+    s->atb[block / 4] = (uint8_t)((s->atb[block / 4] & ~(3u << shift)) | (kind << shift));
+}
+
+static uint32_t rf_alloc(rf_t *s, size_t block, bool finaliser, bool reachable) {
+    rf_kind(s, block, ZS_AT_HEAD);
+    s->ftb[block / 8] = (uint8_t)((s->ftb[block / 8] & ~(1u << (block & 7))) | ((unsigned)finaliser << (block & 7)));
+    s->object[block] = ++s->objects;
+    s->reachable[block] = reachable;
+    return s->objects;
+}
+
+static zs_heap_t rf_heap(const rf_t *s) {
+    zs_heap_t h = {s->atb, s->ftb, NULL, RF_BLOCKS - 1};
+    return h;
+}
+
+static bool rf_offer(void *ctx, size_t block) {
+    rf_t *s = ctx;
+    return zs_finq_push(s->queue, &s->count, RF_QUEUE, &s->pool[block * RF_BYTES_PER_BLOCK]);
+}
+
+static void rf_mark(void *ctx, size_t block) {
+    rf_kind(ctx, block, ZS_AT_MARK);
+}
+
+// __wrap_gc_collect: mark, harvest, sweep, then schedule the node.
+static void rf_collect(rf_t *s) {
+    for (size_t b = 0; b < RF_BLOCKS; ++b) {
+        if (zs_atb_kind(s->atb, b) == ZS_AT_HEAD && s->reachable[b]) {
+            rf_kind(s, b, ZS_AT_MARK);
+        }
+    }
+    zs_heap_t h = rf_heap(s);
+    zs_harvest(&h, false, rf_offer, rf_mark, s);
+    for (size_t b = 0; b < RF_BLOCKS; ++b) {
+        unsigned kind = zs_atb_kind(s->atb, b);
+        if (kind == ZS_AT_MARK) {
+            rf_kind(s, b, ZS_AT_HEAD);
+        } else if (kind == ZS_AT_HEAD) {
+            rf_kind(s, b, ZS_AT_FREE);
+            s->object[b] = 0;
+        }
+    }
+    if (s->count != 0) {
+        s->node_pending = true;
+    }
+}
+
+static void rf_del(rf_t *s, size_t block) {
+    s->finalised[s->object[block]]++;
+    s->live_finalised += s->reachable[block];
+}
+
+// finalise_pending(): take each entry, check it, run it.
+static void rf_drain(rf_t *s) {
+    zs_heap_t h = rf_heap(s);
+    void *ptr;
+    while ((ptr = zs_finq_take(s->queue, &s->count)) != NULL) {
+        size_t block;
+        if (zs_fin_runnable(&h, s->pool, s->pool + sizeof(s->pool), RF_BYTES_PER_BLOCK, ptr, &block)) {
+            zs_ftb_clear(s->ftb, block);
+            rf_del(s, block);
+        } else {
+            s->skipped++;
+        }
+    }
+}
+
+// One mp_handle_pending() pass on core 0.
+static void rf_pending(rf_t *s) {
+    if (s->node_pending) {
+        s->node_pending = false;
+        rf_drain(s);
+    }
+}
+
+// gc_sweep_all(): every head with a finaliser bit runs it, then all is freed.
+// The VM is ending, so reachable objects are finalised too.
+static void rf_sweep_all(rf_t *s) {
+    for (size_t b = 0; b < RF_BLOCKS; ++b) {
+        if (zs_atb_kind(s->atb, b) == ZS_AT_HEAD && zs_ftb_get(s->ftb, b)) {
+            s->finalised[s->object[b]]++;
+            zs_ftb_clear(s->ftb, b);
+        }
+    }
+    memset(s->atb, 0, sizeof(s->atb));
+    memset(s->object, 0, sizeof(s->object));
+    memset(s->reachable, 0, sizeof(s->reachable));
+}
+
+typedef struct {
+    uint32_t old_a, old_b, old_live, reused, plain, fresh;
+} rf_ids_t;
+
+// `clear_at_ready`: zeniba_vm_ready() clears the queue. `collect_first`: the
+// new VM collects before its first pending check, so the stale node finds a
+// fresh entry.
+static rf_t rf_run(bool clear_at_ready, bool collect_first, rf_ids_t *id) {
+    rf_t s;
+    memset(&s, 0, sizeof(s));
+    // Old VM: two garbage objects with finalisers and one live one.
+    id->old_a = rf_alloc(&s, 2, true, false);
+    id->old_b = rf_alloc(&s, 5, true, false);
+    id->old_live = rf_alloc(&s, 9, true, true);
+    // mp_thread_deinit()
+    zs_finq_clear(s.queue, &s.count, RF_QUEUE);
+    // mp_usbd_deinit(): two passes with nothing pending, then a USB
+    // disconnect callback collects in the last pass.
+    rf_pending(&s);
+    rf_pending(&s);
+    rf_collect(&s);
+    CHECK(s.count == 2 && s.node_pending);
+    // gc_sweep_all(), mp_deinit(), mp_init(): the node stays pending.
+    rf_sweep_all(&s);
+    CHECK(s.node_pending);
+    // zeniba_vm_ready()
+    if (clear_at_ready) {
+        zs_finq_clear(s.queue, &s.count, RF_QUEUE);
+    }
+    // New VM: a live object with a finaliser at the first stale address,
+    // one without at the second, and fresh garbage with a finaliser.
+    id->reused = rf_alloc(&s, 2, true, true);
+    id->plain = rf_alloc(&s, 5, false, true);
+    id->fresh = rf_alloc(&s, 12, true, false);
+    if (collect_first) {
+        rf_collect(&s);
+    }
+    rf_pending(&s);
+    rf_collect(&s);
+    rf_pending(&s);
+    return s;
+}
+
+static void test_reset_finalisers(void) {
+    // The queue helpers.
+    void *q[3] = {NULL, NULL, NULL};
+    volatile uint32_t n = 0;
+    int a, b, c, d;
+    CHECK(zs_finq_push(q, &n, 3, &a) && zs_finq_push(q, &n, 3, &b) && zs_finq_push(q, &n, 3, &c));
+    CHECK(!zs_finq_push(q, &n, 3, &d) && n == 3);
+    CHECK(zs_finq_forget(q, &n, &b) && !zs_finq_forget(q, &n, &d) && n == 2 && q[2] == NULL);
+    CHECK(zs_finq_take(q, &n) == &a && zs_finq_take(q, &n) == &c && zs_finq_take(q, &n) == NULL);
+    CHECK(zs_finq_push(q, &n, 3, &a));
+    zs_finq_clear(q, &n, 3);
+    CHECK(n == 0 && q[0] == NULL);
+
+    for (int first = 0; first < 2; ++first) {
+        rf_ids_t id;
+        rf_t s = rf_run(true, first, &id);
+        // The sweep finalised the old objects once each, and nothing ran
+        // the live object at a reused address.
+        CHECK(s.finalised[id.old_a] == 1 && s.finalised[id.old_b] == 1 && s.finalised[id.old_live] == 1);
+        CHECK(s.finalised[id.reused] == 0 && s.finalised[id.plain] == 0);
+        CHECK(s.live_finalised == 0 && s.skipped == 0);
+        // The stale node fired, and fresh garbage was finalised once.
+        CHECK(s.finalised[id.fresh] == 1);
+        CHECK(s.count == 0 && !s.node_pending);
+    }
+    // Without the clear at zeniba_vm_ready(), the stale node runs __del__ of
+    // the live object that took the first address and skips the second.
+    rf_ids_t id;
+    rf_t old = rf_run(false, false, &id);
+    CHECK(old.finalised[id.reused] == 1 && old.live_finalised == 1);
+    CHECK(old.skipped == 1);
+}
+
 int main(void) {
     test_plan();
     test_harvest();
@@ -1079,6 +1282,7 @@ int main(void) {
     test_departure();
     test_park_lockout();
     test_launch_gate();
+    test_reset_finalisers();
     if (failures) {
         fprintf(stderr, "host_safepoint: %d failures\n", failures);
         return 1;

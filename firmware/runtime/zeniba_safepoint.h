@@ -222,4 +222,79 @@ static inline zs_harvest_t zs_harvest(const zs_heap_t *heap, bool overflowed,
     return r;
 }
 
+// The queue of objects whose finaliser waits to run, oldest first. The
+// collector appends, core 0 takes from the front, and an explicit free or
+// resize removes an entry. The caller holds the GC mutex for each call.
+//
+// An entry is an address in one heap's lifetime. A soft reset's
+// gc_sweep_all() finalises and frees every queued object, and the next VM
+// reuses the same addresses. The queue's static scheduler node may still be
+// on the scheduler list at that point: mp_init() keeps static nodes queued
+// across a soft reset and marks them pending. So the queue is cleared after
+// the sweep and before the next VM can run its scheduler (zeniba_vm_ready()),
+// and a node that fires then finds only entries of the new heap.
+static inline bool zs_finq_push(void **q, volatile uint32_t *count, uint32_t capacity, void *ptr) {
+    if (*count >= capacity) {
+        return false;
+    }
+    q[*count] = ptr;
+    *count = *count + 1;
+    return true;
+}
+
+// Removes `ptr`. Returns whether it was queued.
+static inline bool zs_finq_forget(void **q, volatile uint32_t *count, const void *ptr) {
+    uint32_t n = *count;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (q[i] == ptr) {
+            for (uint32_t j = i; j + 1 < n; ++j) {
+                q[j] = q[j + 1];
+            }
+            q[n - 1] = NULL;
+            *count = n - 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Takes the oldest entry, or NULL.
+static inline void *zs_finq_take(void **q, volatile uint32_t *count) {
+    uint32_t n = *count;
+    if (n == 0) {
+        return NULL;
+    }
+    void *ptr = q[0];
+    for (uint32_t j = 0; j + 1 < n; ++j) {
+        q[j] = q[j + 1];
+    }
+    q[n - 1] = NULL;
+    *count = n - 1;
+    return ptr;
+}
+
+static inline void zs_finq_clear(void **q, volatile uint32_t *count, uint32_t capacity) {
+    for (uint32_t i = 0; i < capacity; ++i) {
+        q[i] = NULL;
+    }
+    *count = 0;
+}
+
+// Whether a taken entry is still an allocated head with its finaliser bit.
+// It is not when the object was freed, or freed and reallocated without a
+// finaliser, after the collector queued it. Sets `*block` when it is.
+static inline bool zs_fin_runnable(const zs_heap_t *heap, const uint8_t *pool_start, const uint8_t *pool_end,
+    size_t bytes_per_block, const void *ptr, size_t *block) {
+    const uint8_t *p = (const uint8_t *)ptr;
+    if (p < pool_start || p >= pool_end) {
+        return false;
+    }
+    size_t b = (size_t)(p - pool_start) / bytes_per_block;
+    if (zs_atb_kind(heap->atb, b) != ZS_AT_HEAD || !zs_ftb_get(heap->ftb, b)) {
+        return false;
+    }
+    *block = b;
+    return true;
+}
+
 #endif // ZENIBA_SAFEPOINT_H
