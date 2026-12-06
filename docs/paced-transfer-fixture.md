@@ -2,7 +2,7 @@
 
 The [prototype plan](prototype-plan.md#plan) needs a download that is still in flight while the foreground app changes. This fixture (task P06 in the [V1 plan](v1-implementation-plan.md#1-reference-build-and-lifecycle-experiment)) is a small HTTPS server for that test. It sends a body of known size and SHA-256 digest, stops after the first chunk for a configurable pause, and counts requests per request ID. A worker that retries its download shows up as a second request with the same ID.
 
-The code lives in [`tools/paced-fixture/`](../tools/paced-fixture). It uses the Python standard library and the `openssl` command, both in the development shell. It runs on the host. Nothing here runs on the badge yet; P07 adds the device client.
+The code lives in [`tools/paced-fixture/`](../tools/paced-fixture). It uses the Python standard library and the `openssl` command, both in the development shell. It runs on the host. The badge client is the [network service](network-service.md) from P07.
 
 ## Commands
 
