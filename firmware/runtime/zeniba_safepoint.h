@@ -33,6 +33,48 @@ static inline bool zs_core1_reusable(bool entry_set, uint32_t core1_state) {
     return !entry_set && core1_state == ZS_CORE1_OFF;
 }
 
+// Whether a new core 1 thread may start, by the life cycle of the VM on core
+// 0. Zero-initialised storage reads BOOT, so launches stay closed from reset
+// until the first VM is initialised.
+//
+//   BOOT      cold boot, before the first mp_init() returns
+//   LIVE      a VM runs; the only phase that accepts a launch
+//   TEARDOWN  from the first statement of a soft reset until the next VM's
+//             mp_init() returns. Old-VM Python still runs in this phase:
+//             dupterm writes during the banner, callbacks that
+//             mp_usbd_deinit() dispatches while it waits, and finalisers
+//             in gc_sweep_all().
+//
+// Only zs_vm_event(ZS_VM_READY) opens, and only with core 1 reusable.
+#define ZS_VM_BOOT 0u
+#define ZS_VM_LIVE 1u
+#define ZS_VM_TEARDOWN 2u
+
+// Events, in the order the pinned ports/rp2/main.c raises them.
+#define ZS_VM_RESET_BEGIN 0u  // zeniba_soft_reset_begin(), before the banner
+#define ZS_VM_THREAD_DEINIT 1u // mp_thread_deinit() has reset core 1
+#define ZS_VM_READY 2u        // zeniba_vm_ready(), right after mp_init()
+
+static inline uint32_t zs_vm_event(uint32_t phase, uint32_t event, bool core1_reusable) {
+    switch (event) {
+        case ZS_VM_RESET_BEGIN:
+        case ZS_VM_THREAD_DEINIT:
+            return ZS_VM_TEARDOWN;
+        case ZS_VM_READY:
+            // A core 1 that is not reusable here would mean a thread started
+            // during the teardown. Stay closed rather than reuse it.
+            return core1_reusable ? ZS_VM_LIVE : phase;
+        default:
+            return phase;
+    }
+}
+
+// Whether `caller` (0 or 1) may start a core 1 thread now. Core 1 threads
+// never may: core 1 is the core being replaced.
+static inline bool zs_launch_allowed(uint32_t phase, unsigned caller) {
+    return phase == ZS_VM_LIVE && caller == 0;
+}
+
 // Core 1's departure after its thread function returns, in the order
 // zeniba_core1_entry() performs it. tests/host_safepoint.c checks each step
 // against core 0's collections, resets and flash lockouts, and the experiment

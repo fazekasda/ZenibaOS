@@ -102,12 +102,15 @@ reference.overrideAttrs (old: {
       $h
     ! grep -q '^#define MICROPY_PY_THREAD\b' $h
     grep -q 'ZenibaOS P04 experiment' $h
-    # zeniba_runtime.c defines the soft reset's retirement of core 1. main.c
-    # calls it first thing at soft_reset_exit (below).
+    # zeniba_runtime.c defines the soft reset's retirement of core 1 and the
+    # point where launches reopen. main.c calls the first at soft_reset_exit
+    # and the second right after mp_init() (below).
     cat >> $h <<'EOF'
 
-    // ZenibaOS P04: stop the core 1 thread at a safepoint before a soft reset.
+    // ZenibaOS P04: stop the core 1 thread at a safepoint before a soft reset,
+    // and accept core 1 launches again only once the next VM is initialised.
     extern void zeniba_soft_reset_begin(void);
+    extern void zeniba_vm_ready(void);
     EOF
 
     # The collector in zeniba_runtime.c replaces the port's gc_collect()
@@ -136,6 +139,19 @@ reference.overrideAttrs (old: {
     test "$(sed -n '/^    soft_reset_exit:$/{n;p;}' $mp/ports/rp2/main.c)" = '        mp_printf(MP_PYTHON_PRINTER, "MPY: soft reboot\n");'
     sed -i 's|^    soft_reset_exit:$|    soft_reset_exit:\n        zeniba_soft_reset_begin(); // ZenibaOS P04|' $mp/ports/rp2/main.c
     test "$(sed -n '/^    soft_reset_exit:$/{n;p;}' $mp/ports/rp2/main.c)" = '        zeniba_soft_reset_begin(); // ZenibaOS P04'
+    # Old-VM Python keeps running after mp_thread_deinit(): mp_usbd_deinit()
+    # waits 50 ms in mp_hal_delay_ms(), which runs scheduled callbacks, and
+    # gc_sweep_all() runs finalisers. Launches therefore stay closed until
+    # the next mp_init() has emptied the scheduler queue on a swept heap.
+    # The audit checks the linked order in main().
+    test "$(grep -c '^        mp_init();$' $mp/ports/rp2/main.c)" -eq 1
+    test "$(grep -n -e '^        mp_thread_deinit();$' -e '^        soft_timer_deinit();$' \
+      -e '^        mp_usbd_deinit();$' -e '^        gc_sweep_all();$' -e '^        mp_deinit();$' \
+      $mp/ports/rp2/main.c | cut -d: -f2 | tr -d ' ' | tr '\n' ' ')" \
+      = 'mp_thread_deinit(); soft_timer_deinit(); mp_usbd_deinit(); gc_sweep_all(); mp_deinit(); '
+    need $mp/shared/tinyusb/mp_usbd_runtime.c '        mp_hal_delay_ms(50);'
+    sed -i 's|^        mp_init();$|        mp_init();\n        zeniba_vm_ready(); // ZenibaOS P04|' $mp/ports/rp2/main.c
+    test "$(sed -n '/^        mp_init();$/{n;p;}' $mp/ports/rp2/main.c)" = '        zeniba_vm_ready(); // ZenibaOS P04'
     need $mp/py/gc.c '#define AT_HEAD (1)'
     need $mp/py/gc.c '#define BLOCKS_PER_ATB (4)'
     need $mp/py/gc.c '#define BLOCK_SHIFT(block) (2 * ((block) & (BLOCKS_PER_ATB - 1)))'

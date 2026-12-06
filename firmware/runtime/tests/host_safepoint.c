@@ -4,7 +4,8 @@
 // collections may run given core 1's state, which unreachable objects with a
 // finaliser the stopped collector queues, keeps or leaves, how it finishes
 // an overflowed mark first, core 1's departure order, and the park
-// handshake against the SDK's flash lockout, from threads and hard IRQs.
+// handshake against the SDK's flash lockout, from threads and hard IRQs,
+// and the core 1 launch gate across cold boot and soft resets.
 
 #include <stdio.h>
 #include <string.h>
@@ -916,12 +917,168 @@ static void test_park_lockout(void) {
     CHECK(lockout_deadlocks(&early_fifo, &cover) > 0);
 }
 
+// ---- launch gate across VM life cycles ----
+//
+// The pinned ports/rp2/main.c from power-on through soft resets, as the steps
+// the gate sees. Python steps are points where guest code runs and may call
+// _thread.start_new_thread() from core 0 or from a core 1 thread. The old VM
+// still runs Python during the teardown: a dupterm write() during the
+// banner, a scheduled callback that mp_usbd_deinit() dispatches from its
+// mp_hal_delay_ms(50), and finalisers in gc_sweep_all().
+
+enum {
+    LG_INIT,          // mp_init() then zeniba_vm_ready()
+    LG_LIVE,          // the VM's own Python (boot.py, main.py, REPL)
+    LG_RESET_BEGIN,   // zeniba_soft_reset_begin(): retire core 1
+    LG_BANNER,        // dupterm write() during "MPY: soft reboot"
+    LG_THREAD_DEINIT, // mp_thread_deinit(): retire and reset core 1
+    LG_USBD_DEINIT,   // scheduled callback dispatched by mp_usbd_deinit()
+    LG_SWEEP,         // finaliser in gc_sweep_all()
+    LG_DEINIT,        // mp_deinit()
+};
+
+static const uint8_t lg_boot[] = {LG_INIT, LG_LIVE};
+static const uint8_t lg_soft_reset[] = {
+    LG_RESET_BEGIN, LG_BANNER, LG_THREAD_DEINIT, LG_USBD_DEINIT, LG_SWEEP, LG_DEINIT, LG_INIT, LG_LIVE,
+};
+
+typedef struct {
+    uint32_t phase;    // new gate
+    bool closed;       // previous gate (16b19ba), false at cold boot
+    bool core1_thread; // a core 1 thread runs (not yet retired or reset)
+    uint32_t vm;       // VM generation, 1 for the first
+    uint32_t core1_vm; // VM whose Python started the core 1 thread
+} lg_t;
+
+typedef struct {
+    uint32_t teardown_accepted; // launches by old-VM Python after reset began
+    uint32_t live_refused;      // launches by a live VM from core 0 refused
+    uint32_t core1_accepted;    // launches from a core 1 thread accepted
+    uint32_t stale_at_ready;    // VM opened with an old VM's thread on core 1
+} lg_result_t;
+
+static bool lg_allowed(const lg_t *s, bool previous, unsigned caller) {
+    if (previous) {
+        return caller == 0 && !s->closed;
+    }
+    return zs_launch_allowed(s->phase, caller);
+}
+
+// One launch attempt from `caller`. A launch also needs core 1 reusable
+// (__wrap_mp_thread_create's core1_wait_reusable()).
+static void lg_launch(lg_t *s, bool previous, unsigned caller, bool teardown, lg_result_t *r) {
+    bool ok = lg_allowed(s, previous, caller) && !s->core1_thread;
+    if (ok) {
+        s->core1_thread = true;
+        s->core1_vm = s->vm;
+        r->teardown_accepted += teardown;
+        r->core1_accepted += caller == 1;
+    } else if (!teardown && caller == 0) {
+        r->live_refused++;
+    }
+}
+
+static void lg_step(lg_t *s, bool previous, uint8_t step, lg_result_t *r) {
+    switch (step) {
+        case LG_INIT:
+            s->vm++;
+            if (s->core1_thread && s->core1_vm != s->vm) {
+                r->stale_at_ready++;
+            }
+            s->phase = zs_vm_event(s->phase, ZS_VM_READY, !s->core1_thread);
+            break;
+        case LG_LIVE:
+            // A core 1 thread of this VM tries first (refused), then core 0
+            // starts one, which must succeed on a fresh VM.
+            if (s->core1_thread) {
+                lg_launch(s, previous, 1, false, r);
+            }
+            lg_launch(s, previous, 0, false, r);
+            lg_launch(s, previous, 1, false, r);
+            break;
+        case LG_RESET_BEGIN:
+            s->phase = zs_vm_event(s->phase, ZS_VM_RESET_BEGIN, false);
+            s->closed = true;
+            s->core1_thread = false; // retired at a safepoint
+            break;
+        case LG_THREAD_DEINIT:
+            s->phase = zs_vm_event(s->phase, ZS_VM_THREAD_DEINIT, false);
+            s->closed = true;
+            s->core1_thread = false; // retired, then reset
+            s->closed = false;       // the previous gate reopened here
+            break;
+        case LG_BANNER:
+        case LG_USBD_DEINIT:
+        case LG_SWEEP:
+            lg_launch(s, previous, 0, true, r);
+            lg_launch(s, previous, 1, true, r);
+            break;
+        default:
+            break;
+    }
+}
+
+static lg_result_t lg_run(bool previous, unsigned resets, unsigned *launched_fresh) {
+    lg_t s = {ZS_VM_BOOT, false, false, 0, 0};
+    lg_result_t r = {0, 0, 0, 0};
+    *launched_fresh = 0;
+    for (size_t i = 0; i < sizeof(lg_boot); ++i) {
+        lg_step(&s, previous, lg_boot[i], &r);
+    }
+    *launched_fresh += s.core1_thread && s.core1_vm == s.vm;
+    for (unsigned n = 0; n < resets; ++n) {
+        for (size_t i = 0; i < sizeof(lg_soft_reset); ++i) {
+            lg_step(&s, previous, lg_soft_reset[i], &r);
+        }
+        *launched_fresh += s.core1_thread && s.core1_vm == s.vm;
+    }
+    return r;
+}
+
+static void test_launch_gate(void) {
+    // Zeroed storage is BOOT: closed from reset, also after a watchdog
+    // reboot on a retirement timeout.
+    CHECK(ZS_VM_BOOT == 0u);
+    CHECK(!zs_launch_allowed(ZS_VM_BOOT, 0));
+    CHECK(!zs_launch_allowed(ZS_VM_TEARDOWN, 0));
+    CHECK(zs_launch_allowed(ZS_VM_LIVE, 0));
+    CHECK(!zs_launch_allowed(ZS_VM_LIVE, 1));
+    // Every phase closes on a reset event, and only READY opens.
+    const uint32_t phases[] = {ZS_VM_BOOT, ZS_VM_LIVE, ZS_VM_TEARDOWN};
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(zs_vm_event(phases[i], ZS_VM_RESET_BEGIN, true) == ZS_VM_TEARDOWN);
+        CHECK(zs_vm_event(phases[i], ZS_VM_THREAD_DEINIT, true) == ZS_VM_TEARDOWN);
+        CHECK(zs_vm_event(phases[i], ZS_VM_READY, true) == ZS_VM_LIVE);
+        // A core 1 that is not reusable at READY keeps the gate as it was.
+        CHECK(zs_vm_event(phases[i], ZS_VM_READY, false) == phases[i]);
+    }
+    // Repeated soft resets: no old-VM Python starts a thread anywhere in
+    // the teardown, a core 1 thread never starts one, and each fresh VM
+    // launches.
+    unsigned fresh = 0;
+    lg_result_t r = lg_run(false, 4, &fresh);
+    CHECK(r.teardown_accepted == 0);
+    CHECK(r.core1_accepted == 0);
+    CHECK(r.stale_at_ready == 0);
+    CHECK(r.live_refused == 0);
+    CHECK(fresh == 5);
+    // The previous gate reopened at the end of mp_thread_deinit(): a
+    // callback dispatched by mp_usbd_deinit() or a finaliser in
+    // gc_sweep_all() started a thread that the next VM then inherited, and
+    // the next VM's own launch failed.
+    lg_result_t old = lg_run(true, 4, &fresh);
+    CHECK(old.teardown_accepted == 4);
+    CHECK(old.stale_at_ready == 4);
+    CHECK(old.live_refused == 4);
+}
+
 int main(void) {
     test_plan();
     test_harvest();
     test_mark_overflow();
     test_departure();
     test_park_lockout();
+    test_launch_gate();
     if (failures) {
         fprintf(stderr, "host_safepoint: %d failures\n", failures);
         return 1;

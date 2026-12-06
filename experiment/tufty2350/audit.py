@@ -593,6 +593,145 @@ def main():
         mutated = is_call(insns[after]) and not retired_before_banner(swapped(insns, retires[0], after), words)[0]
     expect(mutated, "the check fails for main() with the retirement moved after the banner")
 
+    # Launches stay closed from the first statement of a soft reset until
+    # the next VM's mp_init() has returned (ZS_VM_* in zeniba_safepoint.h).
+    # Old-VM Python runs during that whole interval: the banner's dupterm
+    # write, callbacks dispatched by mp_usbd_deinit()'s 50 ms wait, and
+    # finalisers in gc_sweep_all(). The gate is the adapter's vm_phase.
+    # Only the two soft reset hooks close it, each with a constant
+    # ZS_VM_TEARDOWN, and only zeniba_vm_ready() writes anything else.
+    gate = exp.get("vm_phase", (None, 0, ""))[0]
+    expect(gate is not None and SRAM_START <= gate < SRAM_END, "the launch gate vm_phase is a static in SRAM")
+    ZS_VM_LIVE, ZS_VM_TEARDOWN = 1, 2
+
+    def gate_access(name):
+        """Loads of the gate's address, and the immediate of each store to
+        it (None when the stored register does not hold a constant)."""
+        insns, words = instructions(name)
+        regs, consts, loads, stores = {}, {}, 0, []
+        for addr, op, args in insns:
+            if op in ("bl", "blx"):
+                for r in ("r0", "r1", "r2", "r3", "r12", "ip", "lr"):
+                    regs.pop(r, None)
+                    consts.pop(r, None)
+                continue
+            lit = re.match(r"(r\d+), \[pc, #\d+\]\s+@ \(([0-9a-f]+)", args)
+            if op.startswith("ldr") and lit:
+                if words.get(int(lit.group(2), 16)) == gate:
+                    regs[lit.group(1)] = True
+                    loads += 1
+                else:
+                    regs.pop(lit.group(1), None)
+                consts.pop(lit.group(1), None)
+                continue
+            st = re.match(r"(r\d+), \[(r\d+)(?:, #(\d+))?\]", args)
+            if op.startswith("str") and st and regs.get(st.group(2)) and int(st.group(3) or 0) == 0:
+                stores.append(consts.get(st.group(1)))
+                continue
+            mv = re.match(r"(r\d+), #(\d+)$", args)
+            if re.match(r"^movs?(?:eq|ne)?(?:\.[nw])?$", op) and mv:
+                if op.startswith("mov") and re.search(r"(eq|ne)", op[3:]):
+                    consts.pop(mv.group(1), None)  # conditional: unknown
+                else:
+                    consts[mv.group(1)] = int(mv.group(2))
+                regs.pop(mv.group(1), None)
+                continue
+            dest = re.match(r"(r\d+)", args)
+            if dest:
+                regs.pop(dest.group(1), None)
+                consts.pop(dest.group(1), None)
+        return loads, stores
+
+    users, writers = {}, {}
+    for name in bodies:
+        if not bodies[name]:
+            continue
+        loads, stores = gate_access(name)
+        if loads:
+            users[name] = loads
+        if stores:
+            writers[name] = stores
+    sym.append("vm_phase loaded by %r, stored by %r" % (sorted(users), writers))
+    expect(
+        set(users) == {"zeniba_soft_reset_begin", "__wrap_mp_thread_deinit", "zeniba_vm_ready", "__wrap_mp_thread_create"},
+        "only the soft reset hooks, zeniba_vm_ready and the launch use the gate (%r)" % (sorted(users),),
+    )
+    expect(
+        writers.get("zeniba_soft_reset_begin") == [ZS_VM_TEARDOWN]
+        and writers.get("__wrap_mp_thread_deinit") == [ZS_VM_TEARDOWN]
+        and set(writers) == {"zeniba_soft_reset_begin", "__wrap_mp_thread_deinit", "zeniba_vm_ready"},
+        "the soft reset hooks store only ZS_VM_TEARDOWN and only zeniba_vm_ready opens (%r)" % (writers,),
+    )
+    ready = instructions("zeniba_vm_ready")[0]
+    reusable = [i for i, insn in enumerate(ready) if is_call(insn, "core1_reusable")]
+    store_at = [i for i, (_, op, args) in enumerate(ready) if op.startswith("str") and re.match(r"r\d+, \[r4", args)]
+    expect(
+        len(writers.get("zeniba_vm_ready", [])) == 1 and reusable and store_at and reusable[-1] < store_at[-1],
+        "zeniba_vm_ready opens once, after it checks that core 1 is reusable",
+    )
+    d, refs = xref("zeniba_vm_ready")
+    expect(refs == ["main.c.o"] and callers_of("zeniba_vm_ready") == ["main"],
+        "only main() calls zeniba_vm_ready (%s, %r)" % (refs, callers_of("zeniba_vm_ready")))
+
+    # Every path through the linked main(), from cold boot round any number
+    # of soft resets. State: (closed on every path, core 1 reset by
+    # mp_thread_deinit since the reset began on every path, open on every
+    # path). At cold boot vm_phase in BSS reads ZS_VM_BOOT (closed) and core
+    # 1 has never run.
+    teardown = ("wrap_mp_thread_deinit", "soft_timer_deinit", "mp_usbd_deinit", "gc_sweep_all", "mp_deinit", "mp_init")
+    after_reset = ("mp_usbd_deinit", "gc_sweep_all", "mp_deinit", "mp_init")
+    guest = ("pyexec_frozen_module", "pyexec_file_if_exists", "pyexec_raw_repl", "pyexec_friendly_repl", "mp_usbd_init")
+
+    def gate_transfer(insn, state):
+        closed, reset, opened = state
+        if is_call(insn, "zeniba_soft_reset_begin"):
+            return (True, False, False)
+        if is_call(insn, "wrap_mp_thread_deinit"):
+            return (closed, True, opened)
+        if is_call(insn, "zeniba_vm_ready"):
+            return (False, False, True)
+        return state
+
+    def gate_holds(insns, words):
+        state_in, _, unknown = flow(insns, gate_transfer, (True, True, False), True)
+        sites = lambda target: [state_in[i] for i, insn in enumerate(insns) if is_call(insn, target)]
+        calls = [i for i, insn in enumerate(insns) if is_call(insn)]
+        inits = [i for i in calls if is_call(insns[i], "mp_init")]
+        readies = [i for i in calls if is_call(insns[i], "zeniba_vm_ready")]
+        problems = []
+        for target in teardown:
+            s = sites(target)
+            if not s or not all(x is not None and x[0] for x in s):
+                problems.append(("open at", target, s))
+        for target in after_reset:
+            if not all(x is not None and x[1] for x in sites(target)):
+                problems.append(("before mp_thread_deinit", target))
+        for i in banner_calls(insns, words):
+            if not state_in[i] or not state_in[i][0]:
+                problems.append(("open at banner",))
+        for target in guest:
+            s = sites(target)
+            if not s or not all(x is not None and x[2] for x in s):
+                problems.append(("closed at", target, s))
+        if len(inits) != 1 or len(readies) != 1 or calls[calls.index(inits[0]) + 1] != readies[0]:
+            problems.append(("zeniba_vm_ready is not the call right after mp_init", inits, readies))
+        return not unknown and not problems, problems, readies
+
+    ok, problems, readies = gate_holds(insns, words)
+    sym.append("main: launch gate problems %r" % (problems,))
+    expect(
+        ok,
+        "main() keeps launches closed from the soft reset through mp_thread_deinit, mp_usbd_deinit, "
+        "gc_sweep_all, mp_deinit and mp_init, and opens them right after mp_init for the new VM's Python %r" % (problems,),
+    )
+    # The same check fails with the reopen moved into the teardown, either
+    # to where the previous image reopened (the end of mp_thread_deinit) or
+    # to mp_usbd_deinit's place.
+    for moved in ("soft_timer_deinit", "mp_usbd_deinit"):
+        site = [i for i, insn in enumerate(insns) if is_call(insn, moved)]
+        mutated = len(site) == 1 and len(readies) == 1 and not gate_holds(swapped(insns, readies[0], site[0]), words)[0]
+        expect(mutated, "the check fails for main() with zeniba_vm_ready swapped with %s" % moved)
+
     # A retirement timeout masks this core's interrupts, arms the watchdog,
     # resets core 1, arms the watchdog again, and only then writes its
     # message to the USB CDC FIFO. It never enters MicroPython's console,

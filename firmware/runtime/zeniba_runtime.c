@@ -114,9 +114,10 @@ bool tud_cdc_n_connected(uint8_t itf);
 uint32_t tud_cdc_n_write(uint8_t itf, void const *buffer, uint32_t bufsize);
 uint32_t tud_cdc_n_write_flush(uint8_t itf);
 #endif
-// Called by MICROPY_BOARD_START_SOFT_RESET, which the experiment build adds
-// to the board header.
+// The experiment build calls these from ports/rp2/main.c: the first at
+// soft_reset_exit, the second right after mp_init().
 void zeniba_soft_reset_begin(void);
+void zeniba_vm_ready(void);
 
 typedef struct {
     // Instance whose execution context exists, from Launch to Stop. 0 if none.
@@ -226,10 +227,13 @@ static void *(*core1_thread_fn)(void *);
 static void *core1_thread_arg;
 // Set by a soft reset: the worker loop returns at its next idle point.
 static volatile bool core1_retire;
-// Set from the start of a soft reset until mp_thread_deinit() has reset
-// core 1: no new core 1 thread may start, for example from a dupterm
-// stream's write() while main.c prints its banner.
-static bool core1_closed;
+// ZS_VM_* in zeniba_safepoint.h. Launches are open only in ZS_VM_LIVE: not
+// before the first mp_init() returns, and not from the start of a soft reset
+// until the next VM's mp_init() has returned. Old-VM Python runs during the
+// whole teardown (dupterm writes during the banner, callbacks dispatched
+// while mp_usbd_deinit() waits, finalisers in gc_sweep_all()), and none of
+// it may start a thread. Written and read on core 0 only.
+static volatile uint32_t vm_phase;
 // Counters since boot. A soft reset keeps them.
 static uint32_t core1_launches, core1_retires, core1_start_timeouts;
 
@@ -808,7 +812,7 @@ static bool core1_wait_reusable(uint32_t timeout_us) {
 // modthread.c's _thread.start_new_thread() calls this on core 0 or on a
 // core 1 thread. Same contract as the port's version.
 mp_uint_t __wrap_mp_thread_create(void *(*entry)(void *), void *arg, size_t *stack_size) {
-    if (core() != 0 || core1_closed || !core1_wait_reusable(START_TIMEOUT_US)) {
+    if (!zs_launch_allowed(vm_phase, core()) || !core1_wait_reusable(START_TIMEOUT_US)) {
         mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("core1 in use"));
     }
     if (*stack_size == 0) {
@@ -936,30 +940,17 @@ static void core1_retire_or_reboot(void) {
 
 // The derivation calls this from main.c at soft_reset_exit, before the
 // "MPY: soft reboot" banner, whose output reaches guest dupterm streams.
-// From here until mp_thread_deinit() has reset core 1, no thread may start.
+// From here until zeniba_vm_ready() after the next mp_init(), no thread may
+// start.
 void zeniba_soft_reset_begin(void) {
-    core1_closed = true;
+    vm_phase = zs_vm_event(vm_phase, ZS_VM_RESET_BEGIN, false);
     core1_retire_or_reboot();
 }
 
-// main.c calls mp_thread_deinit() during a soft reset, after
-// MICROPY_BOARD_START_SOFT_RESET and before gc_sweep_all().
-void __wrap_mp_thread_deinit(void) {
-    core1_closed = true;
-    core1_retire_or_reboot();
-    // Core 1 is reusable, so the port's reset under the GC mutex is safe.
-    __real_mp_thread_deinit();
-    // Core 1 is off and reset. gc_sweep_all() follows and runs every
-    // finaliser still pending, so the queue only has to forget them.
-    gc_lock_mutex();
-    memset(MP_STATE_VM(zeniba_finalise_queue), 0, sizeof(MP_STATE_VM(zeniba_finalise_queue)));
-    fin_count = 0;
-    MP_STATE_VM(zeniba_finalising) = NULL;
-    gc_unlock_mutex();
-    core1_state = ZS_CORE1_OFF;
-    core1_retire = false;
-    retire_inject = false;
-    core1_closed = false;
+// Roots and core 1 bookkeeping of a VM, cleared when it ends and again before
+// the next one starts. Old-VM Python that runs after mp_thread_deinit() may
+// still set them; gc_sweep_all() then frees what they point to.
+static void vm_roots_clear(void) {
     initialized = false;
     MP_STATE_VM(zeniba_retire_exc) = MP_OBJ_NULL;
     MP_STATE_VM(zeniba_core1_stack) = NULL;
@@ -973,6 +964,42 @@ void __wrap_mp_thread_deinit(void) {
         MP_STATE_VM(zeniba_instances)[i] = MP_OBJ_NULL;
         MP_STATE_VM(zeniba_contexts)[i] = MP_OBJ_NULL;
     }
+}
+
+// main.c calls mp_thread_deinit() during a soft reset, after
+// zeniba_soft_reset_begin() and before mp_usbd_deinit() and gc_sweep_all().
+// Launches stay closed after it returns.
+void __wrap_mp_thread_deinit(void) {
+    vm_phase = zs_vm_event(vm_phase, ZS_VM_THREAD_DEINIT, false);
+    core1_retire_or_reboot();
+    // Core 1 is reusable, so the port's reset under the GC mutex is safe.
+    __real_mp_thread_deinit();
+    // Core 1 is off and reset. gc_sweep_all() follows and runs every
+    // finaliser still pending, so the queue only has to forget them.
+    gc_lock_mutex();
+    memset(MP_STATE_VM(zeniba_finalise_queue), 0, sizeof(MP_STATE_VM(zeniba_finalise_queue)));
+    fin_count = 0;
+    MP_STATE_VM(zeniba_finalising) = NULL;
+    gc_unlock_mutex();
+    core1_state = ZS_CORE1_OFF;
+    core1_retire = false;
+    retire_inject = false;
+    vm_roots_clear();
+}
+
+// The derivation calls this from main.c right after mp_init(), on cold boot
+// and after every soft reset, before any Python of the new VM runs. The old
+// heap is swept, mp_init() has emptied the scheduler's callback queue, and
+// core 1 was reset by mp_thread_deinit() or has never run, so a launch from
+// here on starts a thread of this VM only. Launches stay closed if core 1
+// is not reusable.
+void zeniba_vm_ready(void) {
+    if (core() != 0) {
+        return;
+    }
+    vm_roots_clear();
+    __dmb();
+    vm_phase = zs_vm_event(vm_phase, ZS_VM_READY, core1_reusable());
 }
 
 // ---- stack instrumentation ----
