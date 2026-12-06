@@ -23,6 +23,9 @@ static zo_stats_t stats;
 // The native service cancel hook. zo_reset() keeps it.
 static zo_cancel_fn cancel_hook;
 static void *cancel_ctx;
+// Whether zo_open() accepts operations. Closed from power-on until the first
+// zo_reset(), and from zo_shutdown() until the next.
+static bool accepting;
 
 static uint32_t make_handle(uint8_t slot, uint32_t index, uint32_t seq) {
     return (seq << 8) | ((uint32_t)slot << 4) | index;
@@ -57,17 +60,57 @@ static void release(op_t *op) {
     op->seq = seq;
 }
 
-void zo_reset(void) {
+// Releases every live entry of both slots, sets whether the table accepts
+// new operations, and only then, with the lock released, tells the hook
+// about each released handle. With `reset` the counters start over.
+static uint32_t cancel_all(bool accept, bool reset) {
+    uint32_t handles[ZO_SLOTS * ZO_PER_SLOT];
+    uint8_t kinds[ZO_SLOTS * ZO_PER_SLOT];
+    uint32_t n = 0;
     uint32_t s = zo_port_lock();
+    zo_cancel_fn fn = cancel_hook;
+    void *ctx = cancel_ctx;
     for (uint32_t slot = 0; slot < ZO_SLOTS; ++slot) {
         for (uint32_t i = 0; i < ZO_PER_SLOT; ++i) {
-            // Keep the sequence moving, so handles of a previous run stay
+            op_t *op = &ops[slot][i];
+            if (op->generation != 0) {
+                handles[n] = make_handle((uint8_t)slot, i, op->seq);
+                kinds[n] = op->kind;
+                n++;
+            }
+            // Free entries move on too, so handles of a previous run stay
             // stale.
-            release(&ops[slot][i]);
+            release(op);
         }
     }
-    memset(&stats, 0, sizeof(stats));
+    if (reset) {
+        memset(&stats, 0, sizeof(stats));
+    } else {
+        stats.cancelled += n;
+    }
+    accepting = accept;
     zo_port_unlock(s);
+    if (fn != NULL) {
+        for (uint32_t i = 0; i < n; ++i) {
+            fn(handles[i], kinds[i], ctx);
+        }
+    }
+    return n;
+}
+
+void zo_reset(void) {
+    cancel_all(true, true);
+}
+
+uint32_t zo_shutdown(void) {
+    return cancel_all(false, false);
+}
+
+bool zo_accepting(void) {
+    uint32_t s = zo_port_lock();
+    bool open = accepting;
+    zo_port_unlock(s);
+    return open;
 }
 
 int zo_open(uint8_t slot, uint32_t generation, uint8_t kind, uint32_t *handle) {
@@ -75,6 +118,10 @@ int zo_open(uint8_t slot, uint32_t generation, uint8_t kind, uint32_t *handle) {
         return ZO_ARGUMENT;
     }
     uint32_t s = zo_port_lock();
+    if (!accepting) {
+        zo_port_unlock(s);
+        return ZO_CLOSED;
+    }
     for (uint32_t i = 0; i < ZO_PER_SLOT; ++i) {
         op_t *op = &ops[slot][i];
         if (op->generation == 0) {

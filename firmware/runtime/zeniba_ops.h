@@ -32,6 +32,8 @@
 #define ZO_FULL (-1)
 #define ZO_STALE (-2)
 #define ZO_ARGUMENT (-3)
+// The table is closed: the VM is tearing down or not yet initialised.
+#define ZO_CLOSED (-4)
 
 // Handle layout: bits 31-8 sequence (never 0), bits 7-4 slot, bits 3-0 index.
 #define ZO_HANDLE_SLOT(h) (((uint32_t)(h) >> 4) & 0xfu)
@@ -58,8 +60,23 @@ typedef void (*zo_cancel_fn)(uint32_t handle, uint8_t kind, void *ctx);
 uint32_t zo_port_lock(void);
 void zo_port_unlock(uint32_t state);
 
+// The table starts closed: zo_open() refuses with ZO_CLOSED until zo_reset().
+//
+// Cancels every live operation of both slots through the registered hook,
+// clears the counters and opens the table. The runtime's init() calls it.
 void zo_reset(void);
-// Opens an operation for the instance. Writes its handle.
+// Cancels every live operation of both slots through the registered hook and
+// closes the table until the next zo_reset(). Every handle goes stale before
+// the lock is released, so a zo_signal() racing it, or arriving any time
+// before the next zo_reset(), is dropped and counted, and a hook or late
+// caller cannot open a new operation. Each live handle reaches the hook
+// exactly once: a second call finds nothing live. The runtime calls it when
+// the VM ends, before it clears the operation callbacks.
+uint32_t zo_shutdown(void);
+// Whether zo_open() currently accepts operations.
+bool zo_accepting(void);
+// Opens an operation for the instance. Writes its handle. ZO_CLOSED while
+// the table is closed.
 int zo_open(uint8_t slot, uint32_t generation, uint8_t kind, uint32_t *handle);
 // Arms a timer `delay_us` from `now_us`, repeating every `period_us` if it is
 // nonzero. Rearming replaces the previous schedule.
@@ -69,11 +86,18 @@ int zo_close(uint32_t handle, uint8_t slot, uint32_t generation);
 // Cancels every operation of the slot. Returns how many were live.
 uint32_t zo_cancel_slot(uint8_t slot, zo_cancel_fn fn, void *ctx);
 // The native service hook (P07 and later). Register it once at boot, before
-// any instance runs; zo_reset() keeps it. A Stop calls it through
-// zo_stop_slot() on the stopping slot's dispatcher thread, which may be
-// either core, with no table lock held and no guest code running. The hook
-// must not allocate on the MicroPython heap or block. It marks the native
-// work aborted and lets the service release it from its own context.
+// any instance runs; zo_reset() keeps it. It runs with no table lock held and
+// no guest code running, once for each live handle that ends without the
+// instance closing it:
+//  - a Stop, through zo_stop_slot(), on the stopping slot's dispatcher
+//    thread, which may be either core;
+//  - the end of the VM (soft reset), through zo_shutdown(), on core 0 after
+//    core 1 has stopped and before the old heap is swept;
+//  - init(), through zo_reset(), for anything still live.
+// The hook must not allocate on the MicroPython heap or block. It marks the
+// native work aborted and lets the service release it from its own context.
+// The handle is already stale; zo_open() from the hook gets ZO_CLOSED during
+// zo_shutdown().
 void zo_set_cancel_hook(zo_cancel_fn fn, void *ctx);
 // zo_cancel_slot() with the registered hook. The runtime's Stop uses it.
 uint32_t zo_stop_slot(uint8_t slot);

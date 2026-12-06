@@ -307,12 +307,21 @@ _Static_assert(ZO_SLOTS * ZO_PER_SLOT == 16, "zeniba_op_callbacks size");
 // The operation table (zeniba_ops.c) is shared by both cores: a guest arms
 // and cancels its own operations on its own core, and core 0 posts their
 // completions. The mailbox spin lock guards it; no table call allocates or
-// runs Python.
+// runs Python. Before the first init() claims that lock, core 1 has never
+// run and the table is closed, so masking core 0's interrupts is enough; the
+// cold boot zeniba_vm_ready() reaches the table that way.
 uint32_t zo_port_lock(void) {
+    if (box_lock == NULL) {
+        return save_and_disable_interrupts();
+    }
     return lock_box();
 }
 
 void zo_port_unlock(uint32_t state) {
+    if (box_lock == NULL) {
+        restore_interrupts(state);
+        return;
+    }
     unlock_box(state);
 }
 
@@ -1000,6 +1009,9 @@ static void core1_retire_or_reboot(void) {
 void zeniba_soft_reset_begin(void) {
     vm_phase = zs_vm_event(vm_phase, ZS_VM_RESET_BEGIN, false);
     core1_retire_or_reboot();
+    // Core 1 has stopped. Operations end here, before the banner reaches any
+    // guest stream; vm_roots_clear() repeats this without effect.
+    zo_shutdown();
 }
 
 // Roots and core 1 bookkeeping of a VM, cleared when it ends and again before
@@ -1007,6 +1019,14 @@ void zeniba_soft_reset_begin(void) {
 // still set them; gc_sweep_all() then frees what they point to.
 static void vm_roots_clear(void) {
     initialized = false;
+    // Outstanding operations end with the VM. zo_shutdown() makes every
+    // handle stale and closes the table before its lock is released, then
+    // tells the native cancel hook about each live one, while their
+    // callbacks are still rooted below. A completion signalled from here
+    // until the next init() is dropped, and old-VM Python that still runs
+    // cannot open a new operation. The second call, from zeniba_vm_ready(),
+    // finds nothing live, so no handle is cancelled twice.
+    zo_shutdown();
     MP_STATE_VM(zeniba_retire_exc) = MP_OBJ_NULL;
     MP_STATE_VM(zeniba_core1_stack) = NULL;
     MP_STATE_VM(zeniba_core1_arg) = NULL;
@@ -1022,8 +1042,7 @@ static void vm_roots_clear(void) {
     for (size_t i = 0; i < ZO_SLOTS * ZO_PER_SLOT; ++i) {
         MP_STATE_VM(zeniba_op_callbacks)[i] = MP_OBJ_NULL;
     }
-    // Package roots and module caches. The operation table holds no heap
-    // pointers; init() resets it.
+    // Package roots and module caches.
     zl_reset();
 }
 
@@ -1456,6 +1475,10 @@ static mp_obj_t zeniba_init(void) {
         MP_STATE_VM(zeniba_instances)[i] = MP_OBJ_NULL;
         MP_STATE_VM(zeniba_contexts)[i] = MP_OBJ_NULL;
     }
+    // Anything still live, from an init() without a soft reset in between,
+    // reaches the cancel hook before its callback is unrooted. Then the
+    // table opens.
+    zo_reset();
     for (size_t i = 0; i < ZO_SLOTS * ZO_PER_SLOT; ++i) {
         MP_STATE_VM(zeniba_op_callbacks)[i] = MP_OBJ_NULL;
     }
@@ -1463,7 +1486,6 @@ static mp_obj_t zeniba_init(void) {
         mp_thread_mutex_init(&files_mutex);
         files_mutex_ready = true;
     }
-    zo_reset();
     zl_reset();
     memset(cores, 0, sizeof(cores));
     cores[0].thread = mp_thread_get_state();
@@ -1766,7 +1788,12 @@ static mp_obj_t open_operation(uint8_t kind, mp_obj_t callback, uint32_t delay_u
     if (!mp_obj_is_callable(callback)) {
         mp_raise_TypeError(MP_ERROR_TEXT("callback must be callable"));
     }
-    if (zo_open(slot, generation, kind, &handle) != ZO_OK) {
+    int rc = zo_open(slot, generation, kind, &handle);
+    if (rc == ZO_CLOSED) {
+        // The VM is ending: nothing may outlive it.
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("operations closed"));
+    }
+    if (rc != ZO_OK) {
         mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("too many operations"));
     }
     // The callback is rooted before the operation can complete. Its event

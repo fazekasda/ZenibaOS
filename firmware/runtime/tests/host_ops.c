@@ -6,6 +6,7 @@
 // or cancelled operation reaches guest code, in particular not the instance
 // that reuses the slot.
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -36,14 +37,38 @@ void zo_port_unlock(uint32_t state) {
 }
 
 // Native cancellations seen by the hook, which runs without the lock.
-static uint32_t cancelled[ZO_PER_SLOT];
+#define MAX_CANCELLED 64
+static uint32_t cancelled[MAX_CANCELLED];
 static uint32_t n_cancelled;
+// When set, the hook also tries what a native service might do from it:
+// open a new operation and complete the handle it is told about.
+static bool hook_probe;
+static int probe_open_rc, probe_signal_rc;
+static uint32_t probes;
 
 static void on_cancel(uint32_t handle, uint8_t kind, void *ctx) {
     CHECK(locked == 0);
     CHECK(ctx == &n_cancelled);
     CHECK(kind == ZO_KIND_TIMER || kind == ZO_KIND_NATIVE);
-    cancelled[n_cancelled++] = handle;
+    CHECK(n_cancelled < MAX_CANCELLED);
+    if (n_cancelled < MAX_CANCELLED) {
+        cancelled[n_cancelled++] = handle;
+    }
+    if (hook_probe) {
+        uint32_t h = 0;
+        probe_open_rc = zo_open(ZO_HANDLE_SLOT(handle), 99, ZO_KIND_NATIVE, &h);
+        probe_signal_rc = zo_signal(handle);
+        probes++;
+    }
+}
+
+// How often the hook was told about `handle` since n_cancelled was zeroed.
+static uint32_t times_cancelled(uint32_t handle) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < n_cancelled; ++i) {
+        n += cancelled[i] == handle;
+    }
+    return n;
 }
 
 // Guest callbacks run per slot, as the dispatcher would run them.
@@ -150,8 +175,11 @@ static void test_handles(void) {
     CHECK(!zo_live(0, 0, 1) && !zo_live(0xffffffffu, 0, 1));
     CHECK(zo_signal(0) == ZO_STALE);
     // A reset makes every handle stale.
+    // and reaches the hook for each live one.
+    n_cancelled = 0;
     zo_reset();
     CHECK(!zo_live(c, 0, 1) && zo_count(0) == 0);
+    CHECK(n_cancelled == ZO_PER_SLOT + 1 && times_cancelled(c) == 1 && zo_stats().cancelled == 0);
     CHECK(locked == 0);
 }
 
@@ -304,7 +332,102 @@ static void test_stop_and_reuse(void) {
     CHECK(locked == 0);
 }
 
+// The end of a VM (soft reset) and the next init(). zo_shutdown() runs where
+// zeniba_soft_reset_begin() and mp_thread_deinit() call it: every live
+// operation reaches the hook once, with the lock released, the table closes,
+// and nothing of the old VM can complete, deliver or reopen until init()'s
+// zo_reset(). Then the new VM's handles never match the old ones.
+static void test_vm_teardown(void) {
+    zo_reset();
+    zeniba_sv_reset();
+    memset(guest_calls, 0, sizeof(guest_calls));
+    n_cancelled = 0;
+    now_us = 0;
+    uint32_t fg = 0, worker = 0;
+    launch(ZENIBA_SLOT_FOREGROUND, &fg);
+    launch(ZENIBA_SLOT_WORKER, &worker);
+    uint32_t fg_timer = 0, fg_native = 0, w_timer = 0, w_native = 0;
+    CHECK(zo_open(0, fg, ZO_KIND_TIMER, &fg_timer) == ZO_OK);
+    CHECK(zo_open(0, fg, ZO_KIND_NATIVE, &fg_native) == ZO_OK);
+    CHECK(zo_open(1, worker, ZO_KIND_TIMER, &w_timer) == ZO_OK);
+    CHECK(zo_open(1, worker, ZO_KIND_NATIVE, &w_native) == ZO_OK);
+    CHECK(zo_arm(fg_timer, fg, now_us, 10, 10) == ZO_OK);
+    CHECK(zo_arm(w_timer, worker, now_us, 10, 0) == ZO_OK);
+    now_us = 10;
+    CHECK(zo_signal(fg_native) == ZO_OK);
+    // Three completions are queued when the VM ends.
+    CHECK(post_ready() == 3);
+    uint32_t cancelled_before = zo_stats().cancelled;
+    // zeniba_soft_reset_begin(): the hook hears about each live handle once
+    // and may call back into the table without deadlock. It can neither
+    // open a new operation nor complete the cancelled one.
+    hook_probe = true;
+    probes = 0;
+    CHECK(zo_shutdown() == 4);
+    hook_probe = false;
+    CHECK(n_cancelled == 4 && probes == 4);
+    CHECK(times_cancelled(fg_timer) == 1 && times_cancelled(fg_native) == 1);
+    CHECK(times_cancelled(w_timer) == 1 && times_cancelled(w_native) == 1);
+    CHECK(probe_open_rc == ZO_CLOSED && probe_signal_rc == ZO_STALE);
+    CHECK(zo_stats().cancelled == cancelled_before + 4);
+    CHECK(!zo_accepting() && zo_count(0) == 0 && zo_count(1) == 0);
+    // A native completion racing the reset, and late Python of the old VM
+    // (a callback run by mp_usbd_deinit()) trying to open an operation.
+    uint32_t stale_before = zo_stats().signals_stale;
+    CHECK(zo_signal(w_native) == ZO_STALE && zo_signal(fg_native) == ZO_STALE);
+    CHECK(zo_stats().signals_stale == stale_before + 2);
+    uint32_t h = 0;
+    CHECK(zo_open(0, fg, ZO_KIND_TIMER, &h) == ZO_CLOSED);
+    CHECK(zo_open(1, worker, ZO_KIND_NATIVE, &h) == ZO_CLOSED);
+    CHECK(zo_arm(fg_timer, fg, now_us, 0, 0) == ZO_STALE);
+    CHECK(zo_close(w_native, 1, worker) == ZO_STALE);
+    // Nothing is ready any more, and what was already queued is dropped.
+    now_us = 1000;
+    CHECK(post_ready() == 0);
+    dispatch_one(0);
+    dispatch_one(0);
+    dispatch_one(1);
+    CHECK(guest_calls[0] == 0 && guest_calls[1] == 0);
+    // mp_thread_deinit() and zeniba_vm_ready() call it again: nothing is
+    // cancelled twice and the table stays closed.
+    CHECK(zo_shutdown() == 0 && zo_shutdown() == 0);
+    CHECK(n_cancelled == 4 && !zo_accepting());
+    // The next VM's init(): nothing live, so the hook stays quiet, and the
+    // table opens with every old handle stale.
+    zo_reset();
+    zeniba_sv_reset();
+    CHECK(n_cancelled == 4 && zo_accepting());
+    uint32_t fg2 = 0;
+    launch(ZENIBA_SLOT_FOREGROUND, &fg2);
+    uint32_t fg2_native = 0;
+    CHECK(zo_open(0, fg2, ZO_KIND_NATIVE, &fg2_native) == ZO_OK);
+    CHECK(ZO_HANDLE_INDEX(fg2_native) == ZO_HANDLE_INDEX(fg_timer) && fg2_native != fg_timer);
+    CHECK(!zo_live(fg_timer, 0, fg2) && !zo_live(fg_native, 0, fg2));
+    // An old native service completing late, and an old handle forged with
+    // the new generation, reach nothing.
+    CHECK(zo_signal(fg_native) == ZO_STALE && zo_signal(fg_timer) == ZO_STALE);
+    CHECK(zeniba_sv_post_event(0, fg2, ZENIBA_EVENT_OPERATION, fg_native) == ZENIBA_OK);
+    dispatch_one(0);
+    CHECK(guest_calls[0] == 0);
+    // The new operation still works.
+    CHECK(zo_signal(fg2_native) == ZO_OK);
+    CHECK(post_ready() == 1);
+    dispatch_one(0);
+    CHECK(guest_calls[0] == 1 && guest_last[0] == fg2_native);
+    // init() again without a soft reset: the live operation reaches the
+    // hook once, then the table is open and empty.
+    zo_reset();
+    CHECK(n_cancelled == 5 && times_cancelled(fg2_native) == 1);
+    CHECK(zo_accepting() && zo_count(0) == 0);
+    CHECK(locked == 0);
+}
+
 int main(void) {
+    // The table is closed until the first init().
+    uint32_t h = 0;
+    CHECK(!zo_accepting());
+    CHECK(zo_open(0, 1, ZO_KIND_TIMER, &h) == ZO_CLOSED);
+    CHECK(zo_shutdown() == 0);
     // Registered once, as a native service would at boot. zo_reset() in
     // each test keeps it.
     zo_set_cancel_hook(on_cancel, &n_cancelled);
@@ -312,6 +435,7 @@ int main(void) {
     test_timers();
     test_full_queue();
     test_stop_and_reuse();
+    test_vm_teardown();
     if (failures) {
         fprintf(stderr, "host_ops: %d failures\n", failures);
         return 1;
