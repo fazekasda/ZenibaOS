@@ -53,7 +53,7 @@ The body is a concatenation of 32-byte blocks, where block *i* is `SHA-256("zeni
 
 ## Event log
 
-Each line on stdout, and in the `--log` file if given, is a JSON object with `t_ms` (milliseconds on the server's monotonic clock since start) and `event`:
+Each line on stdout, and in the `--log` file if given, is a JSON object with `t_ms` (milliseconds on the server's monotonic clock since start), `session` and `event`. `session` is 16 hex digits chosen when `serve` starts. `--log` appends, so one file can hold several server runs, and `t_ms` restarts at 0 in each. Compare times only within one session. Lines of one session are written in time order.
 
 | Event | Fields | Meaning |
 | --- | --- | --- |
@@ -67,7 +67,7 @@ Each line on stdout, and in the `--log` file if given, is a JSON object with `t_
 | `tls_error` | `peer`, `error` | Handshake failed, for example because the client rejected the certificate. |
 | `stopped` | `counts` | Server shut down on SIGINT or SIGTERM. |
 
-For the P08 lifecycle gate, the passing server log for one run has exactly one `request` for the run's ID, no `repeat_detected`, and a `complete` whose `sha256` matches the worker's digest. `fetch` exits with status 3 when the server reports a repeat and 1 on a digest or size mismatch.
+For the P08 lifecycle gate, the passing server log for one run comes from one session and has, for each of the run's IDs, exactly one `request` with `count` 1, one `first_chunk`, one `pause` and one terminal record, with no `repeat_detected`. Completed transfers end in a `complete` whose `bytes` and `sha256` match the manifest and the worker's digest. The transfer the badge cancels ends in `aborted`. [The lifecycle gate](lifecycle-gate.md#correlating-the-traces) lists every check. `fetch` exits with status 3 when the server reports a repeat and 1 on a digest or size mismatch.
 
 The log records the peer IP address and nothing else about the client. It contains no keys or Wi-Fi details.
 

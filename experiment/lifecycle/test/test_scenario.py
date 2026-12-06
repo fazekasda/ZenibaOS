@@ -218,6 +218,8 @@ class Run:
         self.fg_gen = 0
         self.seq = 0
         self.digest = None
+        self.link_samples = 0
+        self.link_down = 0
 
     def close(self):
         self.sv.close()
@@ -230,14 +232,17 @@ class Run:
 
     def tl(self, name, t_us=None, **fields):
         t = self.clock.now() if t_us is None else t_us
-        self.events.append((t, name, fields))
-        line = tr.fmt(t, name, fields)
+        ev, line = tr.record(t, name, fields)
+        self.events.append(ev)
         self.lines.append(line)
         if VERBOSE:
             print(line)
 
     def step(self):
         self.svc.poll()
+        self.link_samples += 1
+        if self.svc.link != zn.LINK_UP:
+            self.link_down += 1
         self.sv.run(5)
         for kind, slot, generation, reason, detail in self.sv.notices():
             if kind == 2:
@@ -258,7 +263,8 @@ class Run:
             ident = {"gen": o[apps.W_GEN], "token": o[apps.W_TOKEN]}
             if "open" not in self.wseen and o[apps.W_OPEN_US] is not None:
                 self.wseen["open"] = True
-                self.tl(tr.OPEN, self.clock.at(o[apps.W_OPEN_US]), request=o[apps.W_REQUEST], **ident)
+                self.tl(tr.OPEN, self.clock.at(o[apps.W_OPEN_US]), request=o[apps.W_REQUEST], op=o[apps.W_OP],
+                        **ident)
             if "first" not in self.wseen and o[apps.W_FIRST_US] is not None:
                 self.wseen["first"] = True
                 self.tl(tr.FIRST_BYTES, self.clock.at(o[apps.W_FIRST_US]), bytes=o[apps.W_FIRST_BYTES], **ident)
@@ -295,7 +301,13 @@ class Run:
 
     def link(self, name):
         s = self.svc.stats
-        self.tl(name, joins=s["joins"], link_lost=s["link_lost"], state=zn.LINK_NAMES[self.svc.link])
+        fields = {"joins": s["joins"], "link_lost": s["link_lost"], "state": zn.LINK_NAMES[self.svc.link]}
+        if name == tr.LINK_UP:
+            self.link_samples = self.link_down = 0
+        else:
+            # The host does not time its samples; the badge does.
+            fields.update(samples=self.link_samples, down=self.link_down, gap_us=0)
+        self.tl(name, **fields)
 
     def launch_fg(self, ref, kind):
         old = self.sv.occupant(0)
@@ -334,9 +346,15 @@ class HostScenario(unittest.TestCase):
     def tearDownClass(cls):
         cls.fixture.stop()
 
-    def run_rig(self):
+    def run_rig(self, pause_ms=1500):
         r = Run(self.fixture)
         self.addCleanup(r.close)
+        r.log("BEGIN run=%s power_on_run=1 release=host version=host-cpython" % r.run_id)
+        r.log("IMAGE release=host version=host-cpython")
+        # The host worker uses the fixture's default interval of 20 ms.
+        r.log("RUN id=%s fixture=zeniba-fixture.test port=%d size=%d pause_ms=%d control_pause_ms=4000 "
+              "owned_pause_ms=120000 interval_ms=20 owned_interval_ms=100 synthetic=1"
+              % (r.run_id, r.https_port, self.SIZE, pause_ms))
         r.svc.join()
         self.assertTrue(r.pump(5000, lambda: r.svc.link == zn.LINK_UP))
         doc = r.get_json("/manifest?size=%d&seed=zenibaos" % self.SIZE)
@@ -388,16 +406,25 @@ class HostScenario(unittest.TestCase):
         self.assertEqual(r.port.open_sockets, set())
 
         # The correlator agrees with the server's log.
+        r.log("END run=%s" % r.run_id)
         server = self.fixture.events("good")
-        checks, merged = correlate.analyse(r.lines, server)
+        checks, merged = correlate.analyse(r.lines, server, scenarios=("replace",))
         failed = {name: detail for name, ok, detail in checks if not ok}
-        # The host press is synthetic, so the badge-side verdict cannot be
-        # PASS and the physical-press check fails. Everything else passes,
-        # including the clock bounds and the server's pause spanning the press.
-        self.assertEqual(sorted(failed), ["badge-result", "replace-input-physical"], failed)
+        # The correlator refuses the host run as gate evidence, and says
+        # why: a host image, a synthetic press, no badge check lines or
+        # verdict, no badge metrics. Every replace check except the physical
+        # press passes, and so does everything it can check against the real
+        # fixture's log: one session, the request, first chunk, pause and
+        # complete, the clock bounds and the pause spanning the press.
+        self.assertEqual(sorted(failed), [
+            "badge-checks", "badge-result", "image-identity", "input-physical-all", "replace-input-physical",
+            "run-config", "run-metrics"], "\n".join("%s %s" % kv for kv in sorted(failed.items())))
         names = [name for name, _ok, _d in checks]
-        self.assertIn("replace-causal-order", names)
-        self.assertIn("replace-server-paused-across-input", names)
+        for name in ("fixture-session", "fixture-monotonic", "run-requests", "replace-server-request",
+                     "replace-server-first-chunk", "replace-server-pause", "replace-server-terminal",
+                     "replace-server-order", "replace-causal-order", "fixture-common-offset",
+                     "replace-server-paused-across-input", "replace-link-counters-unchanged"):
+            self.assertIn(name, names)
         EVIDENCE.mkdir(exist_ok=True)
         (EVIDENCE / "host-replace.log").write_text("\n".join(r.lines) + "\n")
         (EVIDENCE / "host-replace-fixture.jsonl").write_text(

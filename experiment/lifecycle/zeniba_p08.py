@@ -70,6 +70,22 @@ PHASE_RUNNING = 2
 PHASE_HELD = 3
 EVENT_QUEUE = 8
 SEED = "zenibaos"
+# The owned scenario holds its transfer this long after the first chunk, so the
+# stop lands mid-transfer. The fixture logs the abort only when it writes the
+# next chunk, after this pause.
+OWNED_PAUSE_MS = 120000
+# After that pause the fixture writes the owned body one chunk every
+# OWNED_INTERVAL_MS. Unpaced, it could hand the whole rest of the body to its
+# kernel before the badge's reset arrives and log `complete`. Paced, the write
+# after the reset fails and the fixture logs `aborted`.
+OWNED_INTERVAL_MS = 100
+# Chunk interval of the other downloads: the fixture's default, sent
+# explicitly so the correlator can check it.
+INTERVAL_MS = 20
+# Memory samples from the system loop.
+MEM_SAMPLE_US = 100000
+# Service poll gaps counted above these limits, in microseconds.
+GAP_LIMITS_US = (20000, 50000, 100000)
 
 T0 = time.ticks_ms()
 
@@ -102,7 +118,7 @@ class Clock:
 
 
 class Experiment:
-    def __init__(self, config, ca):
+    def __init__(self, config, ca, run_id):
         self.clock = Clock()
         self.results = []
         self.notices = []
@@ -115,7 +131,7 @@ class Experiment:
         self.control_pause_ms = p.get("control_pause_ms", 4000)
         self.long_ms = p.get("long_callback_ms", 1500)
         self.synthetic = bool(p.get("synthetic_input", False))
-        self.run_id = "p8" + binascii.hexlify(os.urandom(4)).decode()
+        self.run_id = run_id
         self.svc = None
         if config is not None:
             self.port = Port()
@@ -128,10 +144,28 @@ class Experiment:
         self.home_enabled = False
         self.home_presses = []
         self.home_taken = []
+        # Per-run samples. Everything below starts at zero with this
+        # Experiment, so a soft reset starts them again. report() says which
+        # other numbers carry over from earlier runs since power-on.
         self.poll_last = None
+        self.polls = 0
         self.poll_gap_max = 0
         self.poll_gap_active_max = 0
-        self.gc_alloc_peak = 0
+        self.poll_gaps_over = [0] * len(GAP_LIMITS_US)
+        # The service's view of the link at each poll, from link_up to
+        # link_check of the replace scenario.
+        self.link_samples = 0
+        self.link_down = 0
+        self.link_gap_max = 0
+        self.link_last = None
+        # SRAM: malloc's live bytes and arena every MEM_SAMPLE_US.
+        # PSRAM: the GC heap's used bytes at every loop step.
+        self.mem_due = 0
+        self.sram_samples = 0
+        self.sram_live = None  # [first, max, last]
+        self.sram_arena = None  # [first, last]
+        self.gc_samples = 0
+        self.gc_used = None  # [first, max, last]
         self.wout = None
         self.wseen = {}
         self.fg_out = None
@@ -148,8 +182,9 @@ class Experiment:
 
     def tl(self, name, t_us=None, **fields):
         t = self.clock.now() if t_us is None else t_us
-        self.events.append((t, name, fields))
-        print(tr.fmt(t, name, fields))
+        ev, line = tr.record(t, name, fields)
+        self.events.append(ev)
+        print(line)
 
     def check(self, name, ok, detail=""):
         self.results.append((name, bool(ok)))
@@ -174,16 +209,47 @@ class Experiment:
                     self.poll_gap_max = gap
                 if self.svc.active() and gap > self.poll_gap_active_max:
                     self.poll_gap_active_max = gap
+                for i, limit in enumerate(GAP_LIMITS_US):
+                    if gap > limit:
+                        self.poll_gaps_over[i] += 1
             self.svc.poll()
             self.poll_last = self.clock.now()
+            self.polls += 1
+            self.sample_link(self.poll_last)
         self.input()
         self.pressure(now)
         z.run(TICK_MS)
         self.collect_notices()
         self.watch()
+        self.sample_memory(now)
+
+    def sample_link(self, t):
+        if self.link_last is not None and t - self.link_last > self.link_gap_max:
+            self.link_gap_max = t - self.link_last
+        self.link_last = t
+        self.link_samples += 1
+        if self.svc.link != zn.LINK_UP:
+            self.link_down += 1
+
+    def sample_memory(self, now):
         used = gc.mem_alloc()
-        if used > self.gc_alloc_peak:
-            self.gc_alloc_peak = used
+        self.gc_samples += 1
+        if self.gc_used is None:
+            self.gc_used = [used, used, used]
+        elif used > self.gc_used[1]:
+            self.gc_used[1] = used
+        self.gc_used[2] = used
+        if now >= self.mem_due:
+            self.mem_due = now + MEM_SAMPLE_US
+            live, arena = board.mem()
+            self.sram_samples += 1
+            if self.sram_live is None:
+                self.sram_live = [live, live, live]
+                self.sram_arena = [arena, arena]
+            elif live > self.sram_live[1]:
+                self.sram_live[1] = live
+            self.sram_live[2] = live
+            self.sram_arena[1] = arena
 
     def pump(self, ms, until=None):
         end = self.clock.now() + ms * 1000
@@ -255,7 +321,8 @@ class Experiment:
             ident = {"gen": o[apps.W_GEN], "token": o[apps.W_TOKEN]}
             if "open" not in seen and o[apps.W_OPEN_US] is not None:
                 seen["open"] = True
-                self.tl(tr.OPEN, self.clock.at(o[apps.W_OPEN_US]), request=o[apps.W_REQUEST], **ident)
+                self.tl(tr.OPEN, self.clock.at(o[apps.W_OPEN_US]), request=o[apps.W_REQUEST], op=o[apps.W_OP],
+                        **ident)
             if "first" not in seen and o[apps.W_FIRST_US] is not None:
                 seen["first"] = True
                 self.tl(tr.FIRST_BYTES, self.clock.at(o[apps.W_FIRST_US]), bytes=o[apps.W_FIRST_BYTES], **ident)
@@ -321,12 +388,12 @@ class Experiment:
             self.wout = None
         return generation
 
-    def adopt_worker(self, generation, name, pause_ms):
+    def adopt_worker(self, generation, name, pause_ms, interval_ms=INTERVAL_MS):
         """Hands a running worker its network facade and starts its
         download of run_id-name."""
         request = self.rid(name)
-        url = "https://%s:%d/paced/%s?size=%d&seed=%s&first_pause_ms=%d" % (
-            self.host, self.https_port, request, self.size, SEED, pause_ms)
+        url = "https://%s:%d/paced/%s?size=%d&seed=%s&first_pause_ms=%d&interval_ms=%d" % (
+            self.host, self.https_port, request, self.size, SEED, pause_ms, interval_ms)
         facade = apps.NetFacade(self.svc, url, request, pause_ms + 15000, pause_ms + 120000)
         # The worker has had no event yet and its start() has returned, so
         # nothing on core 1 touches its module cache now.
@@ -384,8 +451,17 @@ class Experiment:
         return n
 
     def link_event(self, name):
+        """The service's link counters. link_up also starts counting link
+        samples; link_check reports them: how many polls looked at the link,
+        how many found it down, and the longest time between two looks."""
         s = self.svc.stats
-        self.tl(name, joins=s["joins"], link_lost=s["link_lost"], state=zn.LINK_NAMES[self.svc.link])
+        fields = {"joins": s["joins"], "link_lost": s["link_lost"], "state": zn.LINK_NAMES[self.svc.link]}
+        if name == tr.LINK_UP:
+            self.link_samples = self.link_down = self.link_gap_max = 0
+            self.link_last = None
+        else:
+            fields.update(samples=self.link_samples, down=self.link_down, gap_us=self.link_gap_max)
+        self.tl(name, **fields)
 
     # ---- scenarios ----
 
@@ -476,7 +552,7 @@ class Experiment:
             self.check("owned-setup", False, "fg=%d child=%r error=%r" % (fg, child, self.fg_out and self.fg_out[1]))
             return
         # A long pause keeps the transfer in flight across the replacement.
-        ok, request = self.adopt_worker(child, "owned", 120000)
+        ok, request = self.adopt_worker(child, "owned", OWNED_PAUSE_MS, OWNED_INTERVAL_MS)
         if not ok:
             self.check("owned-worker-adopted", False)
             return
@@ -501,6 +577,8 @@ class Experiment:
         self.check("owned-late-completion-detached", not z.signal(op) and z.stats()["ops"][6] - stale0 == 1)
         self.check("owned-late-post-stale", z.post(WORKER, child, apps.START, 0) == z.STALE)
         wk = self.spawn_worker()
+        if wk:
+            self.tl(tr.WORKER_RECLAIMED, gen=wk)
         self.wout = self.out(WORKER) if wk else None
         self.pump(300)
         self.check("owned-slot-reclaimed", wk != 0 and wk != child and self.wout is not None
@@ -524,6 +602,8 @@ class Experiment:
         self.check("badboot-clock-runs", z.occupant(FG) == fg and frames >= frames0 + 2,
                    "fg=%d frames=%d->%d" % (z.occupant(FG), frames0, frames))
         wk = self.spawn_worker()
+        if wk:
+            self.tl(tr.WORKER_RECLAIMED, gen=wk)
         self.check("badboot-slot-reclaimed", wk != 0 and wk != generation, "gen=%d" % wk)
         self.stop(WORKER)
 
@@ -590,19 +670,46 @@ class Experiment:
                 log("STAT net_%s=%d" % (key, st[key]))
             log("STAT net_ended %s" % " ".join("%s=%d" % (zn.NAMES[i], n) for i, n in enumerate(st["ended"]) if n))
             log("STAT dns %r" % (_zeniba_net.dns_stats(),))
-            log("RADIO poll_gap_us_max=%d poll_gap_active_us_max=%d service_poll_us_max=%d join_ms=%d"
-                % (self.poll_gap_max, self.poll_gap_active_max, st["poll_max_us"], self.svc.join_ms))
-        log("RADIO callback_us_max=%r gc_stopped_us_max=%r" % (zs.get("max_callback_us"), zs.get("gc_stopped_max_us")))
-        stack = zs.get("stack_peak")
-        # SRAM: static data and bss, the C heap, core 0's linker stack.
+        # docs/lifecycle-gate.md#timeline-and-measurements explains every
+        # field and its scope. All of them are this run's, since this
+        # Experiment or since z.init(), except the two marked since_power_on.
+        # Service polls: core 0 calling Service.poll(). Not radio servicing.
+        if self.svc is not None:
+            log("RADIO service polls=%d gap_us_max=%d gap_active_us_max=%d gaps_over_20ms=%d gaps_over_50ms=%d "
+                "gaps_over_100ms=%d poll_us_max=%d join_ms=%d"
+                % (self.polls, self.poll_gap_max, self.poll_gap_active_max, self.poll_gaps_over[0],
+                   self.poll_gaps_over[1], self.poll_gaps_over[2], self.svc.stats["poll_max_us"], self.svc.join_ms))
+        cb = zs["max_callback_us"]
+        gs = zs["gc_stopped_max_us"]
+        log("RADIO dispatch callback0_us_max=%d callback1_us_max=%d gc_stopped0_us_max=%d gc_stopped1_us_max=%d"
+            % (cb[0], cb[1], gs[0], gs[1]))
+        log("LIMIT radio-gap unmeasured: the RADIO lines time core 0's service polls and callbacks, "
+            "not CYW43 driver servicing")
+        log("LIMIT association sampled: the link is read at each service poll, a drop shorter than "
+            "gap_active_us_max can go unseen")
+        stack = zs["stack_peak"]
+        sl = self.sram_live or [0, 0, 0]
+        sa = self.sram_arena or [0, 0]
+        live, arena = board.mem()
+        # SRAM: static data and bss, malloc (the C heap) and core 0's stack.
+        # malloc_live_* are bytes handed out now, sampled; arena_* is the
+        # region malloc holds, which only grows and survives a soft reset.
+        log("MEM sram power_on_run=%d samples=%d sample_ms=%d static=%d malloc_live_begin=%d malloc_live_max=%d "
+            "malloc_live_end=%d arena_begin=%d arena_end=%d arena_max_since_power_on=%d heap_region=%d "
+            "stack0_watermark=%d"
+            % (bs["inits"], self.sram_samples, MEM_SAMPLE_US // 1000, bs["sram_static"], sl[0], max(sl[1], live),
+               live, sa[0], arena, bs["sram_malloc_peak"], bs["sram_heap_limit"], stack[0]))
         # PSRAM: the GC heap, which also holds core 1's thread stack.
-        log("MEM sram_static=%d sram_malloc_used=%d sram_malloc_peak=%d sram_stack0_peak=%r"
-            % (bs["sram_static"], bs["sram_malloc_used"], bs["sram_malloc_peak"], stack and stack[0]))
+        # gc_used_* are this loop's samples of gc.mem_alloc() at every step;
+        # runtime_gc_used_max is the runtime's own sampled maximum since
+        # z.init(). Neither sees an allocation freed between two samples.
+        gu = self.gc_used or [0, 0, 0]
+        used_end = gc.mem_alloc()
         gc.collect()
-        log("MEM psram_size=%d psram_gc_heap=%r psram_gc_heap_peak=%r psram_gc_alloc_peak_sampled=%d "
-            "psram_stack1_peak=%r mem_free=%d"
-            % (bs["psram_size"], zs.get("heap_total"), zs.get("heap_peak_used"), self.gc_alloc_peak,
-               stack and stack[1], gc.mem_free()))
+        log("MEM psram size=%d samples=%d gc_heap=%d gc_used_begin=%d gc_used_max=%d gc_used_end=%d "
+            "gc_used_after_collect=%d runtime_gc_used_max=%d stack1_watermark=%d"
+            % (bs["psram_size"], self.gc_samples, zs["heap_total"], gu[0], max(gu[1], used_end), used_end,
+               gc.mem_alloc(), zs["heap_peak_used"], stack[1]))
         self.check("adapter-clean", zs["acks_rejected"][0] == 0 and zs["lock_violations"] == (0, 0)
                    and zs["notices_dropped"] == (0, 0),
                    "acks_rejected=%r lock_violations=%r notices_dropped=%r"
@@ -678,14 +785,29 @@ def sync_clock(st, t):
 
 
 def main():
-    identify()
     st_rtc, st_display = board.init()
+    run_id = "p8" + binascii.hexlify(os.urandom(4)).decode()
+    u = os.uname()
+    # BEGIN is the run's first line and END its last, so a capture that
+    # holds more than one run, or only part of one, shows it.
+    # power_on_run counts runs since power-on: 1 after a cold boot.
+    # version goes last because it contains spaces.
+    log("BEGIN run=%s power_on_run=%d release=%s version=%s"
+        % (run_id, board.stats()["inits"], u.release, u.version))
+    try:
+        run(run_id, st_rtc, st_display)
+    finally:
+        log("END run=%s" % run_id)
+
+
+def run(run_id, st_rtc, st_display):
+    identify()
     st, t = board.rtc()
     log("BOARD init rtc=%d display=%d rtc_now=%04d-%02d-%02dT%02d:%02d:%02d status=%d utc_year=%d"
         % (st_rtc, st_display, t[0], t[1], t[2], t[3], t[4], t[5], st, time.gmtime()[0]))
     log("CLOCK always-on timer %s utc_year=%d" % (sync_clock(st, t), time.gmtime()[0]))
     config, ca = load_config()
-    x = Experiment(config, ca)
+    x = Experiment(config, ca, run_id)
     _zeniba_net.init()
     z.init()
     earlier = p05.earlier_fixtures(prefix=FIXTURE_PREFIX)
@@ -705,8 +827,10 @@ def main():
             z.register_package(ref, fixture.root + "/" + pkg, "main.py")
         x.check("worker-loop-started", start_worker_loop())
         if config is not None:
-            log("RUN id=%s fixture=%s port=%d size=%d pause_ms=%d synthetic=%d"
-                % (x.run_id, x.host, x.https_port, x.size, x.pause_ms, x.synthetic))
+            log("RUN id=%s fixture=%s port=%d size=%d pause_ms=%d control_pause_ms=%d owned_pause_ms=%d "
+                "interval_ms=%d owned_interval_ms=%d synthetic=%d"
+                % (x.run_id, x.host, x.https_port, x.size, x.pause_ms, x.control_pause_ms, OWNED_PAUSE_MS,
+                   INTERVAL_MS, OWNED_INTERVAL_MS, x.synthetic))
             x.svc.join()
             x.pump(30000, lambda: x.svc.link == zn.LINK_UP or x.svc.link == zn.LINK_FAILED)
             x.check("join", x.svc.link == zn.LINK_UP, "link=%s join_ms=%d" % (zn.LINK_NAMES[x.svc.link], x.svc.join_ms))

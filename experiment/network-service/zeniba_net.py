@@ -374,6 +374,11 @@ class Service:
             except RuntimeError as e:
                 self.stats["refused"] += 1
                 raise NetError("no free operation handle: %s" % e)
+        # Appending to _transfers publishes the transfer to poll(). Until
+        # then nothing else refers to it, so any exception before that point,
+        # NetError, MemoryError from the ring or the list, or anything else,
+        # gives back the handle and its callback root and leaves no transfer.
+        published = False
         try:
             with self.lock:
                 live = [t for t in self._transfers if not t.closed]
@@ -384,11 +389,11 @@ class Service:
                 tid = self._allocate_id()
                 t = Transfer(self, tid, cur, host, port, path, buffer, deadline_ms, idle_ms, check_clock, op)
                 self._transfers.append(t)
+                published = True
                 self.stats["opened"] += 1
-        except NetError:
-            if op is not None:
+        finally:
+            if not published and op is not None:
                 self.sv.cancel(op)
-            raise
         return t
 
     def transfer(self, tid):

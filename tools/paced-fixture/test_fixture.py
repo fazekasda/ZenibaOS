@@ -102,6 +102,21 @@ class FixtureTest(unittest.TestCase):
         names = [e["event"] for e in self.events("good", "good-1")]
         self.assertEqual(names, ["request", "first_chunk", "pause", "complete"])
 
+    def test_records_carry_one_session_and_ordered_times(self):
+        """Every record of one log names the log's session, and the times
+        never go backwards in the order the lines were written. Two logs
+        get different sessions, so records appended to one file from two
+        server runs stay apart."""
+        self.fetcher().fetch("session-1", self.params(first_pause_ms=0))
+        self.wait_for_event("good", "session-1", "complete")
+        _, log = self.servers["good"]
+        self.assertRegex(log.session, r"^[0-9a-f]{16}$")
+        self.assertTrue(all(e["session"] == log.session for e in log.events))
+        times = [e["t_ms"] for e in log.events]
+        self.assertEqual(times, sorted(times))
+        sessions = {log.session for _, log in self.servers.values()}
+        self.assertEqual(len(sessions), len(self.servers))
+
     def test_repeated_request_is_detected(self):
         fetcher = self.fetcher()
         first = fetcher.fetch("repeat-1", self.params(first_pause_ms=0))

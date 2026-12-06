@@ -39,8 +39,13 @@
 static bool board_ready;
 static zb_rtc_status_t rtc_init_status = ZB_RTC_NOT_INITIALIZED;
 static zb_display_status_t display_init_status = ZB_DISPLAY_NOT_INITIALIZED;
-// Largest malloc arena seen by stats(): the C heap's high-water mark in SRAM.
+// Largest malloc arena seen by stats() or mem() since power-on. The arena is
+// what malloc has taken from the SRAM heap region; it is a footprint, not live
+// usage, and like every static here it survives a soft reset.
 static uint32_t malloc_arena_peak;
+// init() calls since power-on: 1 on the first run after a cold boot, one more
+// per soft reset. Tells a log which values carry over from earlier runs.
+static uint32_t init_calls;
 
 static void require_core0(void) {
     if (get_core_num() != 0) {
@@ -61,6 +66,7 @@ static void require_ready(void) {
 // display gets PIO1 with GPIO base 16. Later calls return the first result.
 static mp_obj_t zb_py_init(void) {
     require_core0();
+    ++init_calls;
     if (!board_ready) {
         rtc_init_status = zb_rtc_init();
         display_init_status = zb_display_init();
@@ -234,6 +240,7 @@ static mp_obj_t zb_py_stats(void) {
     put(dict, MP_QSTR_sram_malloc_peak, malloc_arena_peak);
     put(dict, MP_QSTR_sram_heap_limit, (uint32_t)(s.heap_limit - s.bss_end));
     put(dict, MP_QSTR_psram_size, s.psram_size);
+    put(dict, MP_QSTR_inits, init_calls);
     put(dict, MP_QSTR_dma_claimed, s.dma_claimed);
     put(dict, MP_QSTR_pio1_sm, s.pio_sm_claimed[1]);
     put(dict, MP_QSTR_pio1_base, s.pio_gpio_base[1]);
@@ -255,6 +262,23 @@ static mp_obj_t zb_py_stats(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zb_py_stats_obj, zb_py_stats);
 
+// mem() -> (malloc_live, malloc_arena): bytes malloc has handed out now, and
+// the arena it holds. One mallinfo() and a 2-tuple, cheap enough for the
+// system loop to sample. Also feeds the arena maximum of stats().
+static mp_obj_t zb_py_mem(void) {
+    require_core0();
+    struct mallinfo mi = mallinfo();
+    if ((uint32_t)mi.arena > malloc_arena_peak) {
+        malloc_arena_peak = (uint32_t)mi.arena;
+    }
+    mp_obj_t items[2] = {
+        mp_obj_new_int_from_uint((uint32_t)mi.uordblks),
+        mp_obj_new_int_from_uint((uint32_t)mi.arena),
+    };
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zb_py_mem_obj, zb_py_mem);
+
 static mp_obj_t zb_py_rgb(mp_obj_t r, mp_obj_t g, mp_obj_t b) {
     return MP_OBJ_NEW_SMALL_INT(zb_rgb565((uint8_t)arg_int(r, 0, 255), (uint8_t)arg_int(g, 0, 255),
         (uint8_t)arg_int(b, 0, 255)));
@@ -273,6 +297,7 @@ static const mp_rom_map_elem_t zb_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_rtc), MP_ROM_PTR(&zb_py_rtc_obj) },
     { MP_ROM_QSTR(MP_QSTR_rtc_set), MP_ROM_PTR(&zb_py_rtc_set_obj) },
     { MP_ROM_QSTR(MP_QSTR_stats), MP_ROM_PTR(&zb_py_stats_obj) },
+    { MP_ROM_QSTR(MP_QSTR_mem), MP_ROM_PTR(&zb_py_mem_obj) },
     { MP_ROM_QSTR(MP_QSTR_rgb), MP_ROM_PTR(&zb_py_rgb_obj) },
     { MP_ROM_QSTR(MP_QSTR_WIDTH), MP_ROM_INT(ZB_LORES_WIDTH) },
     { MP_ROM_QSTR(MP_QSTR_HEIGHT), MP_ROM_INT(ZB_LORES_HEIGHT) },

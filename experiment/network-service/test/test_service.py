@@ -1181,6 +1181,72 @@ class OperationDeliveryTests(unittest.TestCase):
         self.assertEqual(svc.active(), 0)
         self.assertEqual(sv.operations(1), 0)
 
+    def test_failed_open_unwinds_before_publication(self):
+        """Every exception between listen() and publishing the transfer,
+        including MemoryError, gives back the handle and its callback and
+        leaves no transfer or ID behind. The faults repeat more often than
+        an owner has handles, so a leak would show as a refusal, and a
+        transfer opened afterwards runs to the end."""
+
+        class FlakyList(list):
+            def __init__(self, fail):
+                super().__init__()
+                self.fail = fail
+
+            def append(self, item):
+                if self.fail:
+                    self.fail -= 1
+                    raise MemoryError("list growth")
+                super().append(item)
+
+        real_transfer = zn.Transfer
+        real_allocate = zn.Service._allocate_id
+
+        def boom(exc):
+            def raiser(*_a, **_k):
+                raise exc
+
+            return raiser
+
+        faults = [
+            ("transfer", MemoryError("ring")),
+            ("transfer", KeyError("odd")),
+            ("allocate", MemoryError("id")),
+            ("append", None),
+        ]
+        data = body(700)
+        port, sv, svc = make([HEAD_OK % 700 + data, b""])
+        for _round in range(zn.MAX_PER_OWNER + 1):
+            for where, exc in faults:
+                try:
+                    if where == "transfer":
+                        zn.Transfer = boom(exc)
+                    elif where == "allocate":
+                        svc._allocate_id = boom(exc)
+                    else:
+                        svc._transfers = FlakyList(1)
+                    with self.assertRaises((MemoryError, KeyError)):
+                        self.open(sv, svc)
+                finally:
+                    zn.Transfer = real_transfer
+                    svc.__dict__.pop("_allocate_id", None)
+                    svc._transfers = list(svc._transfers)
+                self.assertEqual(sv.operations(1), 0, where)
+                self.assertEqual(sv.ops, {}, where)
+                self.assertEqual(svc._transfers, [], where)
+                self.assertEqual(svc.active(), 0, where)
+        self.assertIs(zn.Service._allocate_id, real_allocate)
+        self.assertEqual(svc.stats["opened"], 0)
+        self.assertEqual(svc.stats["sockets_open"], 0)
+        t = self.open(sv, svc, buffer=1024)
+        self.assertEqual(self.pump(port, sv, svc, t), data)
+        self.assertEqual(t.result(), (zn.OK, 700))
+        sv.as_worker(t.close)
+        svc.poll()
+        self.assertEqual(sv.operations(1), 0)
+        self.assertEqual(svc.active(), 0)
+        self.assertEqual(svc.stats["double_end"], 0)
+
     def test_event_and_callback_transfers_coexist(self):
         data = body(600)
         port, sv, svc = make([HEAD_OK % 600 + data, b""])
