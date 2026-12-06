@@ -43,6 +43,9 @@ import zeniba_p08_trace as tr  # noqa: E402
 from host_rig import FakeSupervisor, Fixture, HostPort  # noqa: E402
 
 PERIOD = 1 << 30
+# zeniba_p08.REASONS: notice reason codes as the badge prints them.
+REASONS = {1: "requested", 2: "stopped-by-owner", 3: "owner-stopped", 4: "replaced", 5: "exited",
+           6: "start-failed", 7: "raised"}
 EVIDENCE = Path(os.environ.get("P08_EVIDENCE", "evidence"))
 VERBOSE = bool(os.environ.get("P08_VERBOSE"))
 
@@ -247,6 +250,9 @@ class Run:
         for kind, slot, generation, reason, detail in self.sv.notices():
             if kind == 2:
                 self.svc.instance_stopped(slot, generation)
+            # Into the timeline as zeniba_p08.Experiment.collect_notices does.
+            self.tl(tr.NOTICE, kind="started" if kind == 1 else "stopped", slot=slot, gen=generation,
+                    reason=REASONS.get(reason, "-"), cls=detail >> 24, line=detail & 0xFFFFFF)
         self.watch()
 
     def pump(self, ms, until=None):
@@ -310,9 +316,12 @@ class Run:
         self.tl(name, **fields)
 
     def launch_fg(self, ref, kind):
+        # The badge's launch_foreground() replaces the occupant, which the
+        # supervisor reports as stopped with reason replaced.
         old = self.sv.occupant(0)
         if old:
-            self.sv.stop(0, old)
+            self.sv.stop(0, old, reason=4)
+            self.step()
         g = self.sv.launch_foreground(ref)
         self.fg_gen = g
         self.fg_out = self.sv.instances[0].OUT if kind == "buttons" else None

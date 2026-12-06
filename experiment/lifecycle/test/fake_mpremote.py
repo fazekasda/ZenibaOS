@@ -8,6 +8,10 @@ FAKE_FAULT makes one operation fail or corrupt:
     fail:cp-to:/name     upload to /name fails
     corrupt:cp-to:/name  upload to /name stores other bytes
     fail:rm:/name        deleting /name fails
+    corrupt-first:cp-from:/name
+                         the first download of /name in FAKE_STATE's
+                         lifetime gets an extra byte (or an extra file for
+                         a directory); later downloads are good
 """
 
 import os
@@ -46,6 +50,15 @@ def main(argv):
                 shutil.copytree(badge(src), target)
             else:
                 shutil.copyfile(badge(src), target)
+            if fault == "corrupt-first:cp-from:%s" % src[1:]:
+                marker = os.path.join(os.environ["FAKE_STATE"], "corrupted")
+                if not os.path.exists(marker):
+                    open(marker, "w").close()
+                    if os.path.isdir(target):
+                        open(os.path.join(target, "stray"), "w").close()
+                    else:
+                        with open(target, "ab") as f:
+                            f.write(b"!")
         else:
             if fault == "fail:cp-to:%s" % dst[1:]:
                 return 1

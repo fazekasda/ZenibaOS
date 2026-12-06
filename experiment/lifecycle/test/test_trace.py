@@ -9,10 +9,13 @@ import contextlib
 import copy
 import io
 import json
+import math
+import random
 import re
 import sys
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -683,6 +686,131 @@ class BadgeRecords(unittest.TestCase):
         self.assertEqual(failures(checks), ["badboot-identity"])
 
 
+def notice(t, slot, gen, reason, kind="stopped"):
+    return (t, tr.NOTICE, {"kind": kind, "slot": slot, "gen": gen, "reason": reason, "cls": 0, "line": 0})
+
+
+def without(trace, name, **match):
+    """The trace less the one event that matches."""
+    hits = [e for e in trace if e[1] == name and all(e[2].get(k) == v for k, v in match.items())]
+    assert len(hits) == 1, hits
+    return [e for e in trace if e is not hits[0]]
+
+
+def moved(trace, name, t_new, **match):
+    hits = [e for e in trace if e[1] == name and all(e[2].get(k) == v for k, v in match.items())]
+    assert len(hits) == 1, hits
+    return sorted([(t_new, e[1], e[2]) if e is hits[0] else e for e in trace], key=lambda e: e[0])
+
+
+class CausalRecords(unittest.TestCase):
+    """Each record a scenario needs, removed or put out of order one at a
+    time. The rest of the run stays valid, so exactly the scenario's own
+    check fails, and the untouched run passes."""
+
+    def fails(self, scenario, trace):
+        checks, _ = analyse(badge_log(traces={scenario: lambda: trace}))
+        return failures(checks)
+
+    def test_untouched_run_passes(self):
+        self.assertEqual(failures(analyse()[0]), [])
+
+    def test_runtime_notices_are_allowed(self):
+        """What the runtime also reports on a real run: started notices for
+        every instance, the previous scenario's foreground stopped as
+        replaced by this one's first launch, and the worker stopped when a
+        scenario ends."""
+        extra = {
+            "replace": [notice(1_005_000, 0, 1, "-", "started"), notice(1_015_000, 1, 1, "-", "started"),
+                        notice(1_195_000, 0, 2, "-", "started"), notice(22_900_000, 1, 1, "requested")],
+            "raise": [notice(24_990_000, 0, 2, "replaced"), notice(24_995_000, 0, 3, "-", "started"),
+                      notice(25_005_000, 1, 2, "-", "started"), notice(30_800_000, 1, 2, "requested")],
+            "owned": [notice(39_990_000, 0, 4, "replaced"), notice(40_050_000, 1, 3, "-", "started"),
+                      notice(41_800_000, 1, 4, "requested")],
+            "badboot": [notice(47_800_000, 1, 6, "requested")],
+            "home": [notice(49_990_000, 0, 6, "replaced"), notice(53_195_000, 0, 8, "-", "started")],
+        }
+        traces = dict((s, lambda s=s: sorted(TRACES[s]() + extra[s], key=lambda e: e[0])) for s in extra)
+        self.assertEqual(failures(analyse(badge_log(traces=traces))[0]), [])
+
+    def test_replace_records(self):
+        stop = {"slot": 0, "gen": 1}
+        cases = {
+            "no replaced notice": without(good_trace(), tr.NOTICE, **stop),
+            "notice reason": edit(good_trace(), tr.NOTICE, reason="raised"),
+            "notice before replace": moved(good_trace(), tr.NOTICE, 1_177_000, **stop),
+            "notice after new foreground": moved(good_trace(), tr.NOTICE, 1_300_000, **stop),
+            "two notices": sorted(good_trace() + [notice(1_195_000, 0, 1, "replaced")], key=lambda e: e[0]),
+        }
+        for what, trace in cases.items():
+            self.assertEqual(self.fails("replace", trace), ["replace-replaced-notice"], what)
+        cases = {
+            "count before digest": moved(good_trace(), tr.SERVER_COUNT, 22_430_500),
+            "link check before count": moved(good_trace(), tr.LINK_CHECK, 22_650_000),
+            "worker stopped before link check": sorted(good_trace() + [notice(22_750_000, 1, 1, "requested")],
+                                                       key=lambda e: e[0]),
+            "new foreground stopped": sorted(good_trace() + [notice(22_750_000, 0, 2, "raised")],
+                                             key=lambda e: e[0]),
+        }
+        for what, trace in cases.items():
+            self.assertEqual(self.fails("replace", trace), ["replace-end-order"], what)
+
+    def test_raise_records(self):
+        cases = {
+            "digest before final bytes": moved(raise_trace(), tr.DIGEST, 30_405_000),
+            "clock before the count": moved(raise_trace(), tr.FG_STARTED, 30_500_000, app="clock"),
+            "count before the digest": moved(raise_trace(), tr.SERVER_COUNT, 30_410_500),
+            "count missing": without(raise_trace(), tr.SERVER_COUNT),
+            "count of another request": edit(raise_trace(), tr.SERVER_COUNT, request=REQUEST),
+            "two counts": sorted(raise_trace() + [(30_650_000, tr.SERVER_COUNT, {"request": RAISE_REQUEST,
+                                                                                  "count": 1})],
+                                 key=lambda e: e[0]),
+            "raised notice missing": without(raise_trace(), tr.NOTICE),
+            "raised notice twice": sorted(raise_trace() + [notice(25_400_000, 0, 3, "raised")], key=lambda e: e[0]),
+            "worker before raiser": moved(raise_trace(), tr.WORKER_STARTED, 24_990_000),
+            "worker stopped before the clock": sorted(raise_trace() + [notice(30_650_000, 1, 2, "requested")],
+                                                      key=lambda e: e[0]),
+            "a replace event": sorted(raise_trace() + [(25_200_000, tr.REPLACE, {"from_gen": 3, "app": "clock"})],
+                                      key=lambda e: e[0]),
+        }
+        for what, trace in cases.items():
+            self.assertEqual(self.fails("raise", trace), ["raise-identity"], what)
+
+    def test_owned_records(self):
+        cases = {
+            "owner notice missing": without(owned_trace(), tr.NOTICE, slot=0),
+            "owner notice after the clock": moved(owned_trace(), tr.NOTICE, 41_055_000, slot=0),
+            "owner notice before replace": moved(owned_trace(), tr.NOTICE, 40_990_000, slot=0),
+            "child notice missing": without(owned_trace(), tr.NOTICE, slot=1),
+            "child notice twice": sorted(owned_trace() + [notice(41_070_000, 1, 3, "owner-stopped")],
+                                         key=lambda e: e[0]),
+            "count before reclaim": moved(owned_trace(), tr.SERVER_COUNT, 41_300_000),
+            "count missing": without(owned_trace(), tr.SERVER_COUNT),
+            "count of another request": edit(owned_trace(), tr.SERVER_COUNT, request=RAISE_REQUEST),
+            "worker before owner": moved(owned_trace(), tr.WORKER_STARTED, 39_990_000),
+            "replace of another generation": edit(owned_trace(), tr.REPLACE, from_gen=4),
+        }
+        for what, trace in cases.items():
+            self.assertEqual(self.fails("owned", trace), ["owned-identity"], what)
+
+    def test_badboot_and_home_records(self):
+        cases = {
+            "worker stopped before reclaim": sorted(badboot_trace() + [notice(46_000_000, 1, 4, "requested")],
+                                                    key=lambda e: e[0]),
+            "reclaim missing": without(badboot_trace(), tr.WORKER_RECLAIMED),
+            "a server count": badboot_trace() + [(47_750_000, tr.SERVER_COUNT, {"request": REQUEST, "count": 1})],
+        }
+        for what, trace in cases.items():
+            self.assertIn("badboot-identity", self.fails("badboot", trace), what)
+        cases = {
+            "held stop twice": sorted(home_trace() + [notice(53_195_000, 0, 7, "replaced")], key=lambda e: e[0]),
+            "clock before the stop": moved(home_trace(), tr.FG_STARTED, 53_100_000, app="clock"),
+            "home taken missing": without(home_trace(), tr.HOME_TAKEN),
+        }
+        for what, trace in cases.items():
+            self.assertIn("home-identity", self.fails("home", trace), what)
+
+
 class FixturePhysics(unittest.TestCase):
     """Byte counts and durations the fixture's write loop can produce."""
 
@@ -736,81 +864,236 @@ class FixturePhysics(unittest.TestCase):
         recs = server_edit(server_log(), OWNED_REQUEST, "aborted", bytes=1024)
         self.assertEqual(failures(analyse(server=recs)[0]), [])
 
+    def with_chunk(self, request, chunk, first=None, **terminal):
+        recs = server_edit(server_log(), request, "request", chunk=chunk)
+        recs = server_edit(recs, request, "first_chunk", bytes=chunk if first is None else first)
+        for event, fields in terminal.items():
+            recs = server_edit(recs, request, event, **fields)
+        return failures(analyse(server=recs)[0])
+
+    def test_one_chunk_body_cannot_pause(self):
+        """The fixture logs `pause` just before its second write. A body
+        that fits one chunk has no second write, so a pause record next to
+        a first chunk of the whole body is not what the fixture produces."""
+        for chunk in (65536, 65537, 70000):
+            # server-order refuses to time it, so no clock either.
+            self.assertEqual(self.with_chunk(REQUEST, chunk, first=65536), [
+                "fixture-common-offset", "replace-server-first-chunk", "replace-server-order",
+                "replace-server-pause", "replace-server-paused-across-input"], chunk)
+        # A first chunk that is not a whole chunk.
+        self.assertEqual(self.with_chunk(REQUEST, 1024, first=65536),
+                         ["replace-server-first-chunk"])
+        self.assertEqual(self.with_chunk(REQUEST, 4096, first=1024), ["replace-server-first-chunk"])
+
+    def test_two_and_three_chunk_bodies(self):
+        # 65,535 + 1 and 32,768 + 32,768 bytes: the complete needs only the
+        # pause after the pause record. 32,767 makes three chunks: one
+        # interval more.
+        for chunk in (65535, 32768, 32767):
+            self.assertEqual(self.with_chunk(REQUEST, chunk), [], chunk)
+        self.assertEqual(correlate.chunks_in(65536, 32767), 3)
+        recs = server_log()
+        pause = next(r for r in recs if r.get("request_id") == REQUEST and r["event"] == "pause")
+        for chunk, need in ((32768, 20000), (32767, 20020)):
+            for delta, want in ((need - 0.1, []), (need - 0.2, ["replace-server-order"])):
+                self.assertEqual(self.with_chunk(REQUEST, chunk, complete={
+                    "t_ms": round(pause["t_ms"] + delta, 1), "duration_ms": need + 5.0}), want, (chunk, delta))
+
+    def test_owned_abort_with_large_chunks(self):
+        # Two chunks: the only abort the loop can log after a pause is on
+        # the second write, after exactly one chunk.
+        self.assertEqual(self.with_chunk(OWNED_REQUEST, 65535, aborted={"bytes": 65535}), [])
+        for sent in (1024, 2048, 65536):
+            self.assertIn("owned-server-terminal", self.with_chunk(OWNED_REQUEST, 65535, aborted={"bytes": sent}),
+                          sent)
+        # One chunk for the whole body: no pause, so no abort after one.
+        self.assertIn("owned-server-pause", self.with_chunk(OWNED_REQUEST, 65536, aborted={"bytes": 65536}))
+
     def test_unusable_chunk_parameter(self):
         for chunk in (0, None, "1024", True):
             recs = server_edit(server_log(), RAISE_REQUEST, "request", chunk=chunk)
             self.assertIn("raise-server-request", failures(analyse(server=recs)[0]), chunk)
 
 
+# ---- an independent oracle for the clock constraints ----
+
+ORACLE_R = Fraction(1, 10_000)  # 100 ppm
+
+
+def stamp_us(rec):
+    """A fixture stamp in microseconds, exactly: t_ms has one decimal."""
+    return Fraction(str(rec["t_ms"])) * 1000
+
+
+def oracle_constraints(server, traces):
+    """The documented causal constraints (docs/lifecycle-gate.md, "One clock"),
+    derived again here from the fixture records and the badge traces:
+    (fixture instant, badge time) pairs for g >= and for g <=."""
+    lows, highs = [], []
+    for scenario, request in (("replace", REQUEST), ("raise", RAISE_REQUEST), ("owned", OWNED_REQUEST)):
+        evs = traces[scenario]()
+        when = lambda name: next(t for t, n, _f in evs if n == name)  # noqa: E731
+        recs = dict((r["event"], r) for r in server if r.get("request_id") == request)
+        lows.append((stamp_us(recs["request"]) + 50, when(tr.OPEN)))
+        highs.append((stamp_us(recs["request"]) - 50, when(tr.FIRST_BYTES)))
+        highs.append((stamp_us(recs["first_chunk"]) - 5050, when(tr.FIRST_BYTES)))
+        if "complete" in recs:
+            highs.append((stamp_us(recs["complete"]) - 5050, when(tr.FINAL_BYTES)))
+        else:
+            lows.append((stamp_us(recs["aborted"]) + 50, when(tr.REPLACE)))
+    return lows, highs
+
+
+def bellman_ford(lows, highs, target=None):
+    """(feasible, least g(target)) for an increasing g with slope in
+    [1 - R, 1 + R] between fixture instants, as a system of difference
+    constraints v - u <= w solved by Bellman-Ford with exact arithmetic.
+    The least g(target) is minus the shortest path from target to the
+    zero node; None when nothing bounds it from below."""
+    points = sorted(set([x for x, _ in lows + highs] + ([target] if target is not None else [])))
+    nodes = list(range(len(points))) + ["z"]
+    index = dict((x, i) for i, x in enumerate(points))
+    edges = []
+    for i in range(len(points) - 1):
+        d = points[i + 1] - points[i]
+        edges.append((i, i + 1, (1 + ORACLE_R) * d))
+        edges.append((i + 1, i, -(1 - ORACLE_R) * d))
+    edges += [(index[x], "z", -Fraction(v)) for x, v in lows]
+    edges += [("z", index[x], Fraction(v)) for x, v in highs]
+
+    def relax(dist):
+        changed = False
+        for u, v, w in edges:
+            if dist[u] is not None and (dist[v] is None or dist[u] + w < dist[v]):
+                dist[v] = dist[u] + w
+                changed = True
+        return changed
+
+    # From a virtual source at distance 0 to every node: still improving
+    # after one pass per node means a negative cycle, so no solution.
+    dist = dict((n, Fraction(0)) for n in nodes)
+    for _ in range(len(nodes) + 1):
+        if not relax(dist):
+            break
+    else:
+        return False, None
+    if target is None:
+        return True, None
+    dist = dict((n, None) for n in nodes)
+    dist[index[target]] = Fraction(0)
+    for _ in range(len(nodes)):
+        if not relax(dist):
+            break
+    return True, None if dist["z"] is None else -dist["z"]
+
+
 class ClockBounds(unittest.TestCase):
-    """The common offset and the pause proof under the stated tolerance,
-    rounding and drift, never from an empty interval."""
+    """The common clock, the pause proof and their edges, against the
+    Bellman-Ford oracle above."""
 
-    def test_owned_shift_of_minus_111_ms_is_feasible(self):
-        recs = shifted(server_log(), OWNED_REQUEST, -111)
+    def traces(self):
+        return {"replace": good_trace, "raise": raise_trace, "owned": owned_trace}
+
+    def resume(self, server):
+        pause = next(r for r in server if r.get("request_id") == REQUEST and r["event"] == "pause")
+        return stamp_us(pause) - 50 + pause["ms"] * 1000
+
+    def test_trajectory_matches_the_oracle(self):
+        """Random constraint sets: the same verdict, the same least badge
+        time at every probed instant, exactly."""
+        rng = random.Random(8)
+        feasible = infeasible = 0
+        for _ in range(400):
+            t = correlate.Trajectory()
+            lows, highs = [], []
+            for kind, out in (("low", lows), ("high", highs)):
+                for _k in range(rng.randint(0, 4)):
+                    x = rng.randint(0, 40) * 250_000
+                    v = x + rng.randint(-3000, 3000)
+                    out.append((x, v))
+                    getattr(t, kind)(x, v, kind)
+            probe = rng.randint(0, 40) * 250_000 + rng.randint(-999, 999)
+            ok, least = bellman_ford(lows, highs, probe)
+            self.assertEqual(not t.conflicts(), ok, (lows, highs))
+            if ok:
+                feasible += 1
+                self.assertEqual(t.floor(probe), least, (lows, highs, probe))
+            else:
+                infeasible += 1
+        self.assertGreater(feasible, 50)
+        self.assertGreater(infeasible, 50)
+
+    def test_drift_is_a_rate_over_the_time_between_constraints(self):
+        t = correlate.Trajectory()
+        t.low(0, 0, "a")
+        t.high(10_000_000, 9_999_000, "b")  # 10 s later, 1 ms slower: 100 ppm exactly
+        self.assertEqual(t.conflicts(), [])
+        t.high(10_000_000, 9_998_999, "c")
+        self.assertEqual(len(t.conflicts()), 1)
+        t = correlate.Trajectory()
+        t.high(0, 0, "a")
+        t.low(10_000_000, 10_001_000, "b")
+        self.assertEqual(t.conflicts(), [])
+        t.low(10_000_000, 10_001_001, "c")
+        self.assertEqual(len(t.conflicts()), 1)
+        self.assertIsNone(correlate.Trajectory().floor(0))
+
+    def test_owned_shift_of_minus_115_5_ms_is_infeasible(self):
+        """The owned request's lower bound against the raise transfer's
+        complete: 1400 us of drift needed over 9.69 s of fixture time,
+        where 100 ppm allows 969 us. The e04909b and 99bde16 correlators
+        accepted this by letting the bound sit anywhere in a badge
+        interval."""
+        recs = shifted(server_log(), OWNED_REQUEST, -115.5)
         checks, _ = analyse(server=recs)
-        self.assertEqual(failures(checks), [])
-        d = detail(checks, "replace-server-paused-across-input")
-        lo, hi = [int(x) for x in re.search(r"at handled \[(-?\d+), (-?\d+)\]", d).groups()]
-        self.assertLessEqual(lo, hi)
+        self.assertEqual(failures(checks), ["fixture-common-offset", "replace-server-paused-across-input"])
+        d = detail(checks, "fixture-common-offset")
+        self.assertIn("owned:request>open vs raise:complete<final_bytes needs=1400.0us over=9689600us "
+                      "allows=969.0us", d)
+        self.assertEqual(bellman_ford(*oracle_constraints(recs, self.traces()))[0], False)
 
-    def test_owned_shift_feasibility_boundary(self):
-        # The owned request's lower bound meets the raise transfer's upper
-        # bounds plus 5 ms stamping, 2 x 50 us rounding and 100 ppm of the
-        # 15.2 s between them: feasible up to -115.6 ms.
-        self.assertEqual(failures(analyse(server=shifted(server_log(), OWNED_REQUEST, -115.6))[0]), [])
-        bad = failures(analyse(server=shifted(server_log(), OWNED_REQUEST, -115.7))[0])
-        self.assertEqual(bad, ["fixture-common-offset", "replace-server-paused-across-input"])
+    def test_common_offset_edges_agree_with_the_oracle(self):
+        """Every owned shift in 0.1 ms steps across both edges, plus some
+        far away: the correlator passes exactly the shifts the oracle finds
+        feasible. The edges fall at -115.0/-115.1 ms and +105.6/+105.7 ms."""
+        shifts = [round(-116.0 + i / 10, 1) for i in range(21)] + [round(104.6 + i / 10, 1) for i in range(21)]
+        shifts += [0, -111, 50, -2000, 2000]
+        verdicts = {}
+        for ms in shifts:
+            recs = shifted(server_log(), OWNED_REQUEST, ms)
+            ok = "fixture-common-offset" not in failures(analyse(server=recs)[0])
+            self.assertEqual(ok, bellman_ford(*oracle_constraints(recs, self.traces()))[0], ms)
+            verdicts[ms] = ok
+        self.assertEqual((verdicts[-115.0], verdicts[-115.1], verdicts[105.6], verdicts[105.7]),
+                         (True, False, True, False))
 
-    def test_reversed_interval_never_proves_the_pause(self):
-        """With owned shifted by -111 ms the e04909b correlator took
-        lo > hi as a valid interval and used its upper end for the start
-        of the pause and its lower end for the end. A handled press just
-        after the pause's provable end then passed."""
+    def test_pause_proof_is_the_least_feasible_badge_time(self):
+        """The provable end of the hold is the oracle's least badge time of
+        the fixture's next write over every feasible clock. A press handled
+        at it passes; one microsecond later fails. Checked with no shift and
+        at both feasibility edges."""
+        for ms in (0, -111, -115.0, 105.6):
+            recs = shifted(server_log(), OWNED_REQUEST, ms)
+            ok, least = bellman_ford(*oracle_constraints(recs, self.traces()), target=self.resume(recs))
+            self.assertTrue(ok)
+            end = math.floor(least)
+
+            def handled_at(t):
+                trace = retime(retime(good_trace(), tr.INPUT_HANDLED, t), tr.PRESS, 4_000_000)
+                return analyse(replace_badge(trace), recs)[0]
+
+            self.assertEqual(failures(handled_at(end)), [], ms)
+            self.assertEqual(failures(handled_at(end + 1)), ["replace-server-paused-across-input"], ms)
+            self.assertIn("held_us=[1175000, %d]" % end, detail(handled_at(end), "replace-server-paused-across-input"))
+        # e04909b accepted a press handled up to 21,177,100 us with owned
+        # 111 ms early.
         recs = shifted(server_log(), OWNED_REQUEST, -111)
+        trace = retime(retime(good_trace(), tr.INPUT_HANDLED, 21_177_000), tr.PRESS, 4_000_000)
+        self.assertEqual(failures(analyse(replace_badge(trace), recs)[0]), ["replace-server-paused-across-input"])
 
-        def handled_at(t):
-            trace = retime(retime(good_trace(), tr.INPUT_HANDLED, t), tr.PRESS, 4_000_000)
-            return analyse(replace_badge(trace), recs)[0]
-
-        def provable_end(checks):
-            d = detail(checks, "replace-server-paused-across-input")
-            return int(re.search(r"held_us=\[-?\d+, (-?\d+)\]", d).group(1))
-
-        # The end moves with the drift allowance at the handled time, by
-        # 1e-4 us per us: settle it at the time it is checked.
-        stop = provable_end(handled_at(4_004_000))
-        for _ in range(3):
-            stop = provable_end(handled_at(stop))
-        self.assertEqual(failures(handled_at(stop - 1)), [])
-        self.assertEqual(failures(handled_at(stop + 2)), ["replace-server-paused-across-input"])
-        # e04909b accepted a press handled up to 21,177,100 us here.
-        self.assertLess(stop, 21_171_000)
-        self.assertEqual(failures(handled_at(21_177_000)), ["replace-server-paused-across-input"])
-
-    def test_conflicting_bounds_stop_the_pause_check(self):
-        b = correlate.Bounds()
-        b.low(1000, 0, 0, "a")
-        b.high(0, 0, 0, "b")
-        self.assertTrue(b.conflicts())
-        lo, hi = b.at(0)
-        self.assertGreater(lo, hi)
+    def test_conflicting_clocks_stop_the_pause_check(self):
         checks, _ = analyse(server=shifted(server_log(), OWNED_REQUEST, -2000))
         self.assertIn("offset=False", detail(checks, "replace-server-paused-across-input"))
-
-    def test_drift_allowance_grows_with_time(self):
-        b = correlate.Bounds()
-        b.low(0, 0, 0, "a")
-        b.high(0, 0, 0, "b")
-        lo, hi = b.at(10_000_000)
-        self.assertAlmostEqual(lo, -1000)
-        self.assertAlmostEqual(hi, 1000)
-        b.low(1500, 10_000_000, 10_000_000, "c")
-        self.assertTrue(b.conflicts())
-        b = correlate.Bounds()
-        b.high(0, 0, 0, "b")
-        b.low(999, 10_000_000, 10_000_000, "c")
-        self.assertFalse(b.conflicts())
 
 
 if __name__ == "__main__":

@@ -194,7 +194,8 @@ REPLACE_CHECKS = (
     "typed", "events-unique", "events-present", "original-foreground", "replacement-foreground",
     "first-bytes-before-replacement", "replacement-before-input", "press-after-replacement",
     "input-before-final-bytes", "worker-order", "input-by-replacement", "input-physical", "worker-unchanged",
-    "bytes", "digest", "request-id", "one-server-request", "link-counters-unchanged",
+    "bytes", "digest", "request-id", "one-server-request", "link-counters-unchanged", "replaced-notice",
+    "end-order",
 )
 
 
@@ -294,4 +295,19 @@ def evaluate_replacement(events, scenario, expect):
               up and up[2]["joins"], link and link[2]["joins"], up and up[2]["link_lost"],
               link and link[2]["link_lost"], link and link[2]["state"], link and link[2]["samples"],
               link and link[2]["down"], link and link[2]["gap_us"]))
+    # The supervisor stopped the original foreground as replaced, once,
+    # after system code decided to replace it and before the new one ran.
+    stops = select(events, NOTICE, kind="stopped", slot=0, gen=old)
+    n = stops[0] if len(stops) == 1 else None
+    check("replaced-notice", n is not None and n[2]["reason"] == "replaced" and t(rep) <= t(n) <= t(fgs),
+          "notices=%d reason=%s replace=%d notice=%s fg_started=%d" % (
+              len(stops), n and n[2]["reason"], t(rep), n and t(n), t(fgs)))
+    # The end of the scenario in order: digest, the server's count, the link
+    # check. Neither the worker nor the new foreground stopped before it.
+    early = [e for e in select(events, NOTICE, kind="stopped")
+             if (e[2]["slot"] == 1 and e[2]["gen"] == gen and (link is None or t(e) < t(link)))
+             or (e[2]["slot"] == 0 and e[2]["gen"] == fgs[2]["gen"])]
+    check("end-order", count is not None and link is not None and t(dig) <= t(count) <= t(link) and not early,
+          "digest=%d count=%s link_check=%s early_stops=%d" % (
+              t(dig), count and t(count), link and t(link), len(early)))
     return checks

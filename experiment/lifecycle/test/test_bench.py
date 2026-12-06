@@ -38,6 +38,8 @@ class Bench(unittest.TestCase):
         (self.bench / "zeniba-ca.der").write_bytes(BENCH_CA)
         self.captures = base / "captures"
         self.captures.mkdir()
+        self.state = base / "fake-state"
+        self.state.mkdir()
         (self.badge / "main.py").write_text("user code\n")
         (self.badge / "p05").mkdir()
         (self.badge / "p05" / "note.txt").write_text("keep\n")
@@ -56,7 +58,7 @@ class Bench(unittest.TestCase):
 
     def bench_sh(self, *args, fault=""):
         env = dict(os.environ, BENCH=str(self.bench), DEV="/dev/fake", FAKE_BADGE=str(self.badge),
-                   FAKE_FAULT=fault, MPREMOTE="%s %s" % (sys.executable, FAKE))
+                   FAKE_FAULT=fault, FAKE_STATE=str(self.state), MPREMOTE="%s %s" % (sys.executable, FAKE))
         p = subprocess.run(["bash", str(BENCH_SH)] + list(args), env=env, capture_output=True, text=True)
         self.output.append(p.stdout + p.stderr)
         for secret in SECRETS:
@@ -118,22 +120,113 @@ class Bench(unittest.TestCase):
         self.assertTrue((self.badge / "p08-22222222").is_dir())
         self.assertIn("no verified restore", self.stops("finish"))
 
+    def snapshot(self):
+        """Every file on the badge with its bytes."""
+        out = {}
+        for dirpath, _dirs, files in os.walk(self.badge):
+            for f in files:
+                path = Path(dirpath) / f
+                out[str(path.relative_to(self.badge))] = path.read_bytes()
+        return out
+
     def test_failed_backup_stops_before_any_change(self):
         self.owner_provisioning()
-        before = {n: (self.badge / n).read_bytes() for n in ("zeniba-net.json", "zeniba-ca.der")}
+        before = self.snapshot()
         self.assertIn("backup of /zeniba-net.json failed", self.stops("record", fault="fail:cp-from:/zeniba-net.json"))
-        self.assertEqual({n: (self.badge / n).read_bytes() for n in before}, before)
-        self.assertIn("backup of /p05 failed", self.stops_fresh("record", fault="fail:cp-from:/p05"))
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn("backup of /p05 failed", self.stops("record", fault="fail:cp-from:/p05"))
+        self.assertEqual(self.snapshot(), before)
 
-    def stops_fresh(self, *args, fault=""):
-        """stops() after forgetting an earlier record."""
-        for p in self.bench.iterdir():
-            if p.name.startswith(("root-", "original-", "littlefs", "readback")):
-                if p.is_dir():
-                    shutil.rmtree(p)
-                else:
-                    p.unlink()
-        return self.stops(*args, fault=fault)
+    def test_failed_main_py_backup_is_no_record(self):
+        """A record that stopped at /main.py published the root listing but
+        not every backup. Nothing may build on it: install and restore
+        refuse, and record runs again from scratch."""
+        self.owner_provisioning()
+        before = self.snapshot()
+        self.assertIn("backup of /main.py failed", self.stops("record", fault="fail:cp-from:/main.py"))
+        self.assertFalse((self.bench / "record-complete").exists())
+        self.assertIn("no complete record", self.stops("install"))
+        self.assertIn("no complete record", self.stops("restore"))
+        self.assertIn("no verified restore", self.stops("finish"))
+        self.assertEqual(self.snapshot(), before)
+        self.ok("record")
+        self.assertEqual((self.bench / "littlefs" / "main.py").read_text(), "user code\n")
+        self.assertEqual((self.bench / "original-zeniba-net.json").read_bytes(), OWNER_KEY)
+        self.assertIn("already recorded", self.stops("record"))
+        self.ok("install")
+        self.ok("restore", self.capture("r.log", "x"))
+        self.assertEqual(self.snapshot(), before)
+        self.ok("finish")
+
+    def test_backup_copies_must_agree(self):
+        self.assertIn("the two copies of /p05 differ", self.stops("record", fault="corrupt-first:cp-from:/p05"))
+        self.assertFalse((self.bench / "record-complete").exists())
+        self.assertIn("no complete record", self.stops("install"))
+        self.ok("record")
+        self.assertFalse((self.bench / "littlefs" / "p05" / "stray").exists())
+
+    def test_failed_second_restore_keeps_the_backups(self):
+        """A verified restore, then another restore that fails part way:
+        finish must not take the first success for the badge's state."""
+        self.owner_provisioning()
+        before = self.snapshot()
+        self.ok("record")
+        self.ok("install")
+        run = self.capture("p08-run1.log", "x")
+        self.ok("restore", run)
+        for fault, why in (("fail:cp-to:/zeniba-net.json", "putting back /zeniba-net.json failed"),
+                           ("corrupt:cp-to:/zeniba-ca.der", "not the original byte for byte"),
+                           ("fail:cp-from:/zeniba-ca.der", "not the original byte for byte")):
+            self.assertIn(why, self.stops("restore", run, fault=fault))
+            self.assertFalse((self.bench / "restored").exists(), fault)
+            self.assertIn("no verified restore", self.stops("finish"))
+            self.assertEqual((self.bench / "original-zeniba-net.json").read_bytes(), OWNER_KEY)
+            self.assertEqual((self.bench / "original-zeniba-ca.der").read_bytes(), OWNER_CA)
+        self.ok("restore", run)
+        self.assertEqual(self.snapshot(), before)
+        self.ok("finish")
+        self.assertFalse(self.bench.exists())
+
+    def test_failed_restore_of_a_run_directory_is_no_success(self):
+        self.ok("record")
+        self.ok("install")
+        run = self.capture("p08-run1.log", "P08       4 ms SETUP wrote 16 package files under /p08-33333333")
+        self.ok("restore", run)
+        self.ok("install")
+        (self.badge / "p08-33333333").mkdir()
+        self.assertIn("deleting /p08-33333333 failed", self.stops("restore", run, fault="fail:rm:/p08-33333333"))
+        self.assertIn("no verified restore", self.stops("finish"))
+        self.ok("restore", run)
+        self.ok("finish")
+
+    def test_partial_install_is_restored_without_a_capture(self):
+        """install stopped on its second file, before any run: the
+        documented recovery is restore with no capture."""
+        for owner in (False, True):
+            with self.subTest(owner=owner):
+                self.setUp()
+                if owner:
+                    self.owner_provisioning()
+                before = self.snapshot()
+                self.ok("record")
+                for fault in ("fail:cp-to:/zeniba-ca.der", "corrupt:cp-to:/zeniba-ca.der" if owner else
+                              "fail:cp-to:/zeniba-net.json"):
+                    err = self.stops("install", fault=fault)
+                    self.assertIn("run restore", err)
+                    self.assertIn("no verified restore", self.stops("finish"))
+                    self.ok("restore")
+                    self.assertEqual(self.snapshot(), before)
+                self.ok("finish")
+                self.assertFalse(self.bench.exists())
+
+    def test_partly_written_bench_file_is_left_for_the_operator(self):
+        """A corrupted upload on a badge that had no such file is neither
+        the owner's nor the bench's: restore leaves it and stops."""
+        self.ok("record")
+        self.stops("install", fault="corrupt:cp-to:/zeniba-ca.der")
+        self.assertIn("not the file the bench installed", self.stops("restore"))
+        self.assertTrue((self.badge / "zeniba-ca.der").exists())
+        self.assertIn("no verified restore", self.stops("finish"))
 
     def test_install_needs_a_record_and_a_good_read_back(self):
         self.assertIn("run record first", self.stops("install"))

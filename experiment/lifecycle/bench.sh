@@ -6,12 +6,14 @@
 # except `install`, which also runs on stock firmware before the P08 image
 # is flashed.
 #
-#   bench.sh record              list the LittleFS root, back up every entry,
-#                                copy off any provisioning already there and
-#                                read each copy back byte for byte
+#   bench.sh record              list the LittleFS root, back up every entry
+#                                twice and compare the copies, copy off any
+#                                provisioning already there and read it back
+#                                byte for byte; mark the record complete last
 #   bench.sh install             install $BENCH/zeniba-net.json and
 #                                $BENCH/zeniba-ca.der and read them back
-#   bench.sh restore CAPTURE...  put the originals back and read them back,
+#   bench.sh restore [CAPTURE...]
+#                                put the originals back and read them back,
 #                                delete only what the bench installed and the
 #                                /p08-* directories the captures name, list
 #                                the root again and compare
@@ -20,7 +22,17 @@
 # BENCH names the private directory (mode 700) and DEV the badge's serial
 # port. MPREMOTE overrides the mpremote command. Every step stops at the
 # first failure and keeps $BENCH. Nothing here prints the contents of a
-# file: copies are compared with cmp -s, and only names are listed.
+# file: copies are compared with cmp -s or diff -rq into /dev/null, and only
+# names are listed.
+#
+# State in $BENCH, each file written only after what it vouches for:
+#   record-complete  every root entry backed up and checked; install and
+#                    restore need it, and record refuses to run again
+#   installed        install began: the badge may differ from the record
+#   restored         the last restore ended verified. install and restore
+#                    delete it before they touch the badge, so a failed
+#                    restore never leaves an earlier success behind, and
+#                    finish needs it
 
 set -euo pipefail
 
@@ -78,14 +90,28 @@ check_bench() {
 
 record() {
     check_bench
-    [ ! -e "$BENCH/root-before.txt" ] || die "root-before.txt exists: this bench was already recorded"
+    [ ! -e "$BENCH/record-complete" ] || die "this bench was already recorded"
+    [ ! -e "$BENCH/installed" ] || die "install ran without a complete record; restore by hand from $BENCH"
+    # A record that stopped part way left only copies; the badge has not
+    # changed since. Start it over.
+    rm -rf -- "$BENCH/root-before.txt" "$BENCH/root-before.tmp" "$BENCH/littlefs" "$BENCH/verify"
+    for f in "${PROVISIONING[@]}"; do
+        rm -f -- "$BENCH/original-$f"
+    done
     root_names > "$BENCH/root-before.tmp" || die "could not list the badge root"
     mv "$BENCH/root-before.tmp" "$BENCH/root-before.txt"
     mkdir "$BENCH/littlefs"
     while IFS= read -r name; do
         mp cp -r ":/$name" "$BENCH/littlefs/" > /dev/null || die "backup of /$name failed"
         [ -e "$BENCH/littlefs/$name" ] || die "backup of /$name is missing"
+        # Read it off the badge a second time and compare the two copies.
+        rm -rf -- "$BENCH/verify"
+        mkdir "$BENCH/verify"
+        mp cp -r ":/$name" "$BENCH/verify/" > /dev/null || die "second read of /$name failed"
+        diff -r -q -- "$BENCH/littlefs/$name" "$BENCH/verify/$name" > /dev/null 2>&1 \
+            || die "the two copies of /$name differ"
     done < "$BENCH/root-before.txt"
+    rm -rf -- "$BENCH/verify"
     for f in "${PROVISIONING[@]}"; do
         if listed "$f" "$BENCH/root-before.txt"; then
             mp cp ":/$f" "$BENCH/original-$f" > /dev/null || die "copy of /$f failed"
@@ -93,21 +119,27 @@ record() {
             echo "bench: kept the badge's own /$f"
         fi
     done
+    touch "$BENCH/record-complete"
     echo "bench: recorded $(wc -l < "$BENCH/root-before.txt") root entries; nothing on the badge changed"
+}
+
+need_record() {
+    [ -f "$BENCH/record-complete" ] || die "no complete record: run record first"
 }
 
 install() {
     check_bench
-    [ -f "$BENCH/root-before.txt" ] || die "run record first"
+    need_record
     for f in "${PROVISIONING[@]}"; do
         [ -f "$BENCH/$f" ] || die "$BENCH/$f is missing"
         if listed "$f" "$BENCH/root-before.txt"; then
             [ -f "$BENCH/original-$f" ] || die "the badge had /$f but no original copy exists"
         fi
     done
-    # From here on the badge may differ from the record: restore is due.
+    # From here on the badge may differ from the record: restore is due,
+    # and no earlier restore counts.
+    rm -f -- "$BENCH/restored"
     touch "$BENCH/installed"
-    rm -f "$BENCH/restored"
     for f in "${PROVISIONING[@]}"; do
         mp cp "$BENCH/$f" ":/$f" > /dev/null || die "install of /$f failed; run restore"
         same_on_badge "$f" "$BENCH/$f" || die "/$f did not read back the same; run restore"
@@ -117,11 +149,13 @@ install() {
 
 restore() {
     check_bench
-    [ -f "$BENCH/root-before.txt" ] || die "run record first"
-    [ "$#" -ge 1 ] || die "name the capture files of this session"
+    need_record
     for capture in "$@"; do
         [ -f "$capture" ] || die "capture $capture not found"
     done
+    # This attempt may change the badge; an earlier success no longer says
+    # anything about it.
+    rm -f -- "$BENCH/restored"
     root_names > "$BENCH/root-now.txt" || die "could not list the badge root"
     for f in "${PROVISIONING[@]}"; do
         if [ -f "$BENCH/original-$f" ]; then
@@ -140,9 +174,13 @@ restore() {
         fi
     done
     # Run directories: new since the record and named by a SETUP line of
-    # one of this session's captures.
-    grep -hoE 'SETUP wrote [0-9]+ package files under /p08-[0-9a-f]{8}$' "$@" \
-        | sed 's/.* under //' | sort -u > "$BENCH/run-dirs.txt" || true
+    # one of this session's captures. Without a capture (install stopped
+    # before any run) there are none.
+    : > "$BENCH/run-dirs.txt"
+    if [ "$#" -gt 0 ]; then
+        { grep -hoE 'SETUP wrote [0-9]+ package files under /p08-[0-9a-f]{8}$' -- "$@" || true; } \
+            | sed 's/.* under //' | sort -u > "$BENCH/run-dirs.txt"
+    fi
     root_names > "$BENCH/root-now.txt" || die "could not list the badge root"
     while IFS= read -r name; do
         listed "$name" "$BENCH/root-before.txt" && continue
@@ -163,10 +201,7 @@ restore() {
 
 finish() {
     check_bench
-    [ -f "$BENCH/restored" ] || die "no verified restore"
-    if [ -f "$BENCH/installed" ] && [ "$BENCH/installed" -nt "$BENCH/restored" ]; then
-        die "installed again after the last restore"
-    fi
+    [ -f "$BENCH/restored" ] || die "no verified restore since the last install or restore attempt"
     rm -rf -- "$BENCH"
     echo "bench: deleted the bench directory"
 }
@@ -176,5 +211,5 @@ case "${1:-}" in
     install) install ;;
     restore) shift; restore "$@" ;;
     finish) finish ;;
-    *) echo "usage: bench.sh record|install|restore CAPTURE...|finish" >&2; exit 2 ;;
+    *) echo "usage: bench.sh record|install|restore [CAPTURE...]|finish" >&2; exit 2 ;;
 esac

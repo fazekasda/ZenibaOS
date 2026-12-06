@@ -296,7 +296,9 @@ class FakeSupervisor:
         self.notes.append((1, slot, g, 0, 0))
         return g
 
-    def stop(self, slot, generation):
+    def stop(self, slot, generation, reason=1):
+        """Stops the instance. `reason` is the notice's reason code: 1
+        (requested) by default, 4 (replaced) when a launch replaces it."""
         with self.cond:
             if self.generation[slot] != generation:
                 return zn.SV_ERR_STALE
@@ -305,7 +307,7 @@ class FakeSupervisor:
             self.queues[slot] = []
             # Stop cancels every operation of the instance: its handles go stale.
             self.ops = {h: o for h, o in self.ops.items() if o[0] != slot}
-        self.notes.append((2, slot, generation, 1, 0))
+        self.notes.append((2, slot, generation, reason, 0))
         return zn.SV_OK
 
     def notices(self):
