@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# MicroPython user C module: the ZenibaOS runtime adapter (`_zeniba`) and the
-# Rust supervisor it calls. Include this from a board's USER_C_MODULES file.
+# MicroPython user C module: the ZenibaOS runtime adapter (`_zeniba`), its
+# per-instance loader and operation table, and the Rust supervisor it calls.
+# Include this from a board's USER_C_MODULES file. The board header must also
+# define mp_builtin___import__ as zeniba_import (see zeniba_loader.h).
 #
 # ZENIBA_RUST_LIB names libzenibaos.a built with the `vm` feature for
 # thumbv8m.main-none-eabi. That target uses the soft-float calling convention
@@ -16,6 +18,8 @@ add_library(usermod_zeniba INTERFACE)
 target_sources(usermod_zeniba INTERFACE
     ${CMAKE_CURRENT_LIST_DIR}/zeniba_runtime.c
     ${CMAKE_CURRENT_LIST_DIR}/zeniba_relay.c
+    ${CMAKE_CURRENT_LIST_DIR}/zeniba_loader.c
+    ${CMAKE_CURRENT_LIST_DIR}/zeniba_ops.c
 )
 target_include_directories(usermod_zeniba INTERFACE ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(usermod_zeniba INTERFACE "${ZENIBA_RUST_LIB}")

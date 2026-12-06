@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Artifact checks for the ZenibaOS P04 experiment image.
+"""Artifact checks for the ZenibaOS P04 and P05 experiment images.
 
 Inspects the built ELF, UF2, link map and Rust object without running them,
 compares them with the Tufty 3.1.1 reference ELF, and writes a report to
@@ -24,6 +24,8 @@ SOFT_FLOAT_FLAGS = 0x5000200
 EF_ARM_ABI_FLOAT_HARD = 0x400
 ABSOLUTE_FAMILY = 0xE48BFF57
 RUST_LIB = "share/zenibaos/libzenibaos-thumbv8m.main-none-eabi.a"
+# The experiment module each image freezes.
+FROZEN = {"p04": "zeniba_experiment", "p05": "zeniba_p05"}
 
 
 def run(*cmd):
@@ -87,10 +89,13 @@ def main():
     p.add_argument("--experiment", required=True)
     p.add_argument("--reference", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--variant", default="p04", choices=sorted(FROZEN))
     a = p.parse_args()
     os.makedirs(a.out)
-    elf = os.path.join(a.experiment, "zenibaos-p04-experiment.elf")
-    uf2 = os.path.join(a.experiment, "zenibaos-p04-experiment.uf2")
+    stem = os.path.join(a.experiment, "zenibaos-%s-experiment" % a.variant)
+    label = a.variant.upper()
+    elf = stem + ".elf"
+    uf2 = stem + ".uf2"
     lib = os.path.join(a.experiment, RUST_LIB)
     ref_elf = os.path.join(a.reference, "tufty2350-reference.elf")
     report = {}
@@ -103,7 +108,7 @@ def main():
         re.search(r"^ pico_board:\s+pimoroni_tufty2350$", info, re.M) is not None,
         "UF2 uses the vendor board",
     )
-    expect("zenibaos-p04" in info, "UF2 version string names the P04 experiment")
+    expect("zenibaos-" + a.variant in info, "UF2 version string names the %s experiment" % label)
     m = re.search(r"^ binary end:\s+(0x[0-9a-f]+)", info, re.M)
     end = int(m.group(1), 16) if m else None
     expect(
@@ -182,8 +187,8 @@ def main():
         expect(e == in_exp, "%s %s in the experiment" % (name, "present" if in_exp else "absent"))
     expect("zeniba_main" not in exp, "LED entry point is not linked into the experiment")
     strings = run("arm-none-eabi-strings", "-a", elf)
-    expect("zeniba_experiment" in strings, "experiment module is frozen into the image")
-    expect("ZenibaOS P04 experiment" in strings, "board name identifies the experiment")
+    expect(FROZEN[a.variant] in strings, "experiment module %s is frozen into the image" % FROZEN[a.variant])
+    expect("ZenibaOS %s experiment" % label in strings, "board name identifies the experiment")
 
     # Every archive member taken from the Rust library was pulled in by the
     # adapter for a zeniba_sv_* function, and memcpy comes from the C library.
@@ -246,8 +251,21 @@ def main():
     expect(refs == ["zeniba_runtime.c.o"], "only the adapter claims an SIO doorbell (%s)" % refs)
     d, refs = xref("zeniba_soft_reset_begin")
     expect(refs == ["main.c.o"], "the soft reset calls zeniba_soft_reset_begin (%s)" % refs)
+    # P05: the board header makes zeniba_import the port's import handler.
+    # The import statement (runtime.c) and builtins.__import__
+    # (builtinimport.c) reach it, and only the loader falls back to the
+    # default importer.
+    d, refs = xref("zeniba_import")
+    sym.append("zeniba_import defined in %s, referenced by %s" % (d, refs))
+    expect(
+        d == "zeniba_loader.c.o" and {"runtime.c.o", "builtinimport.c.o"} <= set(refs),
+        "imports reach the per-instance loader (%s)" % refs,
+    )
+    d, refs = xref("mp_builtin___import___default")
+    sym.append("mp_builtin___import___default defined in %s, referenced by %s" % (d, refs))
+    expect(refs == ["zeniba_loader.c.o"], "only the loader calls the default importer (%s)" % refs)
 
-    with open(os.path.join(a.experiment, "zenibaos-p04-experiment.dis")) as f:
+    with open(stem + ".dis") as f:
         dis = f.read()
     bodies = {}
     function = None
@@ -282,6 +300,12 @@ def main():
         found = callers_of(name)
         sym.append("direct branches to %s from %s" % (name, found))
         expect(found == expected, "the disassembly branches to %s only from %s (%s)" % (name, expected, found))
+    found = callers_of("zeniba_import")
+    sym.append("direct branches to zeniba_import from %s" % found)
+    expect("mp_import_name" in found, "mp_import_name branches to zeniba_import (%s)" % found)
+    found = callers_of("mp_builtin___import___default")
+    sym.append("direct branches to mp_builtin___import___default from %s" % found)
+    expect(found == ["zeniba_import"], "only zeniba_import branches to the default importer (%s)" % found)
     for name in ("park_isr", "zeniba_park_isr_c", "zeniba_core1_entry", "gc_helper_get_regs_and_sp"):
         expect(name in exp, "%s is linked" % name)
     expect("mp_thread_create" not in bodies, "the port's mp_thread_create is not linked")

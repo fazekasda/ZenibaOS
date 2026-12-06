@@ -33,6 +33,12 @@
 #define ZENIBA_ERR_MALFORMED (-7)
 #define ZENIBA_ERR_ARGUMENT (-8)
 
+// Event kinds from 0x8000 up belong to the adapter. The supervisor queues
+// them like any other event; system code may not post them. An operation
+// event carries a handle from zeniba_ops.h as its argument.
+#define ZENIBA_EVENT_ADAPTER_FIRST 0x8000u
+#define ZENIBA_EVENT_OPERATION 0x8001u
+
 #define ZENIBA_NOTICE_STARTED 1
 #define ZENIBA_NOTICE_STOPPED 2
 

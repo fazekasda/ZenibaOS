@@ -1,7 +1,12 @@
-# ZenibaOS P04 experiment image: the pinned Tufty 3.1.1 reference build with
+# ZenibaOS experiment images: the pinned Tufty 3.1.1 reference build with
 # RP2 threading enabled, PicoVector's core 1 rendering disabled, and the
 # ZenibaOS runtime adapter plus Rust supervisor linked in as a MicroPython
-# user C module. docs/threaded-vm.md describes the changes and how to test it.
+# user C module. docs/threaded-vm.md describes the changes and how to test
+# them.
+#
+# `variant` selects the frozen experiment: "p04" runs the threaded VM
+# experiment (zeniba_experiment.py), "p05" the per-instance loader experiment
+# (zeniba_p05.py, docs/instance-loader.md). Both link the same runtime.
 #
 # It reuses every pinned source and build step of ../../reference/tufty2350.
 # Only the board configuration below and the frozen main.py differ.
@@ -9,10 +14,26 @@
   pkgs,
   rust,
   reference,
+  variant ? "p04",
 }:
 let
   inherit (pkgs) lib;
   fs = lib.fileset;
+
+  variants = {
+    p04 = {
+      module = "zeniba_experiment";
+      source = ./zeniba_experiment.py;
+      main = ./main.py;
+    };
+    p05 = {
+      module = "zeniba_p05";
+      source = ./zeniba_p05.py;
+      main = ./main_p05.py;
+    };
+  };
+  selected = variants.${variant};
+  label = lib.toUpper variant;
 
   rustTarget = "thumbv8m.main-none-eabi";
 
@@ -69,6 +90,10 @@ let
     root = ../../firmware/runtime;
     fileset = fs.unions [
       ../../firmware/runtime/micropython.cmake
+      ../../firmware/runtime/zeniba_loader.c
+      ../../firmware/runtime/zeniba_loader.h
+      ../../firmware/runtime/zeniba_ops.c
+      ../../firmware/runtime/zeniba_ops.h
       ../../firmware/runtime/zeniba_relay.c
       ../../firmware/runtime/zeniba_relay.h
       ../../firmware/runtime/zeniba_runtime.c
@@ -78,14 +103,19 @@ let
   };
 in
 reference.overrideAttrs (old: {
-  pname = "tufty2350-zeniba-p04-experiment";
+  pname = "tufty2350-zeniba-${variant}-experiment";
 
   # Reported as the MicroPython version, so a serial log names this image.
-  MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-p04";
-  MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-p04";
+  MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-${variant}";
+  MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-${variant}";
 
   passthru = old.passthru // {
-    inherit runtimeLib runtimeSrc rustTarget;
+    inherit
+      runtimeLib
+      runtimeSrc
+      rustTarget
+      variant
+      ;
   };
 
   # Every edit fails the build if the vendor file no longer matches.
@@ -98,10 +128,10 @@ reference.overrideAttrs (old: {
     h=$board/mpconfigboard.h
     sed -i -E \
       -e 's|^#define MICROPY_PY_THREAD +\(0\)\r?$|// ZenibaOS P04: rp2 port defaults, MICROPY_PY_THREAD (1) and MICROPY_PY_THREAD_GIL (0)|' \
-      -e 's|^(#define MICROPY_HW_BOARD_NAME +)"Pimoroni Tufty 2350"(\r?)$|\1"Pimoroni Tufty 2350 (ZenibaOS P04 experiment)"\2|' \
+      -e 's|^(#define MICROPY_HW_BOARD_NAME +)"Pimoroni Tufty 2350"(\r?)$|\1"Pimoroni Tufty 2350 (ZenibaOS ${label} experiment)"\2|' \
       $h
     ! grep -q '^#define MICROPY_PY_THREAD\b' $h
-    grep -q 'ZenibaOS P04 experiment' $h
+    grep -q 'ZenibaOS ${label} experiment' $h
     # zeniba_runtime.c defines the soft reset's retirement of core 1 and the
     # point where launches reopen. main.c calls the first at soft_reset_exit
     # and the second right after mp_init() (below).
@@ -111,15 +141,26 @@ reference.overrideAttrs (old: {
     // and accept core 1 launches again only once the next VM is initialised.
     extern void zeniba_soft_reset_begin(void);
     extern void zeniba_vm_ready(void);
+
+    // ZenibaOS P05: every import goes through the per-instance loader. It
+    // resolves imports made inside an instance's callback against that
+    // instance's package and passes all others to the default importer.
+    #define mp_builtin___import__ zeniba_import
     EOF
+    # py/builtin.h lets a port replace the import handler this way, and
+    # mp_import_name() calls it for every import statement.
+    need() {
+      grep -qxF -- "$2" "$1" || { echo "pinned source changed: $1 lacks: $2" >&2; exit 1; }
+    }
+    need micropython/py/builtin.h '#ifndef mp_builtin___import__'
+    need micropython/py/builtin.h '#define mp_builtin___import__ mp_builtin___import___default'
+    need micropython/py/runtime.c '    return mp_builtin___import__(5, args);'
+    need micropython/py/builtinimport.c 'MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(mp_builtin___import___obj, 1, 5, mp_builtin___import__);'
 
     # The collector in zeniba_runtime.c replaces the port's gc_collect()
     # body and reads the allocation and finaliser tables directly
     # (zeniba_safepoint.h). Fail the build if the pinned sources it relies on
-    # change. Each line must appear exactly as written.
-    need() {
-      grep -qxF -- "$2" "$1" || { echo "pinned source changed: $1 lacks: $2" >&2; exit 1; }
-    }
+    # change. Each line must appear exactly as written (need(), above).
     mp=micropython
     need $mp/ports/rp2/main.c 'void gc_collect(void) {'
     need $mp/ports/rp2/main.c '    gc_collect_start();'
@@ -225,9 +266,9 @@ reference.overrideAttrs (old: {
     EOF
 
     # Freeze the experiment and replace the vendor launcher entry point.
-    install -Dm644 ${./zeniba_experiment.py} tufty2350/modules/zeniba/zeniba_experiment.py
+    install -Dm644 ${selected.source} tufty2350/modules/zeniba/${selected.module}.py
     test -f tufty2350/modules/common/main.py
-    install -m644 ${./main.py} tufty2350/modules/common/main.py
+    install -m644 ${selected.main} tufty2350/modules/common/main.py
     printf '\nfreeze("../modules/zeniba/")\n' >> $board/manifest.py
   '';
 
@@ -241,10 +282,10 @@ reference.overrideAttrs (old: {
   installPhase = ''
     runHook preInstall
     b=build-tufty
-    install -Dm444 $b/firmware.elf $out/zenibaos-p04-experiment.elf
-    install -Dm444 $b/firmware.elf.map $out/zenibaos-p04-experiment.elf.map
-    install -Dm444 $b/firmware.dis $out/zenibaos-p04-experiment.dis
-    install -Dm444 $b/firmware.uf2 $out/zenibaos-p04-experiment.uf2
+    install -Dm444 $b/firmware.elf $out/zenibaos-${variant}-experiment.elf
+    install -Dm444 $b/firmware.elf.map $out/zenibaos-${variant}-experiment.elf.map
+    install -Dm444 $b/firmware.dis $out/zenibaos-${variant}-experiment.dis
+    install -Dm444 $b/firmware.uf2 $out/zenibaos-${variant}-experiment.uf2
     install -Dm444 ${runtimeLib}/lib/libzenibaos.a $out/share/zenibaos/libzenibaos-${rustTarget}.a
     install -Dm444 ${../../LICENSE} $out/share/licenses/zenibaos/LICENSE
     cp -R --no-preserve=mode ${reference}/share/licenses/. $out/share/licenses/
@@ -252,6 +293,6 @@ reference.overrideAttrs (old: {
   '';
 
   meta = old.meta // {
-    description = "Tufty 2350 v3.1.1 firmware with threaded MicroPython and the ZenibaOS P04 runtime adapter";
+    description = "Tufty 2350 v3.1.1 firmware with threaded MicroPython and the ZenibaOS runtime adapter, ${label} experiment";
   };
 })

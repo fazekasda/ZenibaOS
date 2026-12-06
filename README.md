@@ -19,6 +19,8 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 
 `nix build .#tufty2350-p04-experiment` builds that firmware with threaded MicroPython, the Rust supervisor and a two-core dispatch experiment. See [threaded VM and protected dispatch](docs/threaded-vm.md).
 
+`nix build .#tufty2350-p05-experiment` builds the same firmware with per-instance packages, module caches and operations, and a loader experiment. See [per-instance loader and teardown](docs/instance-loader.md).
+
 `nix build .#tufty2350-boardtest` builds a bench image for the display, button, RTC and PSRAM drivers. See [board services](docs/board-services.md).
 
 ## Documentation
@@ -28,6 +30,7 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 - [V1 architecture](docs/architecture.md)
 - [Supervisor and adapter contract](docs/supervisor.md)
 - [Threaded VM and protected dispatch](docs/threaded-vm.md)
+- [Per-instance loader and teardown](docs/instance-loader.md)
 - [V1 implementation tasks and acceptance gates](docs/v1-implementation-plan.md)
 - [Architecture research](docs/architecture-research.md)
 - [First Tufty prototype plan](docs/prototype-plan.md)

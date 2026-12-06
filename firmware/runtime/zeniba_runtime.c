@@ -44,6 +44,8 @@
 #include "pico/platform.h"
 #include "pico/time.h"
 
+#include "zeniba_loader.h"
+#include "zeniba_ops.h"
 #include "zeniba_relay.h"
 #include "zeniba_safepoint.h"
 #include "zeniba_supervisor.h"
@@ -80,7 +82,8 @@
 // unfinalised, until a later collection finds room.
 #define FINALISE_QUEUE 32
 
-// GC roots. The registry holds app factories, `instances` the live app object
+// GC roots. The registry holds app factories and packages (a (root, entry)
+// tuple each, see zeniba_loader.h), `instances` the live app object
 // of each slot and `contexts` the ctx object passed to its callbacks. A slot's
 // entries are set by its dispatcher at launch and cleared at stop. The
 // finaliser queue holds unreachable objects whose __del__ has not run yet, and
@@ -91,6 +94,10 @@
 MP_REGISTER_ROOT_POINTER(mp_obj_t zeniba_registry[8]);
 MP_REGISTER_ROOT_POINTER(mp_obj_t zeniba_instances[2]);
 MP_REGISTER_ROOT_POINTER(mp_obj_t zeniba_contexts[2]);
+// The Python callback of each outstanding operation (zeniba_ops.h), indexed
+// by slot * ZO_PER_SLOT + the handle's index. Set and cleared by the slot's
+// own dispatcher thread.
+MP_REGISTER_ROOT_POINTER(mp_obj_t zeniba_op_callbacks[16]);
 MP_REGISTER_ROOT_POINTER(void *zeniba_finalise_queue[32]);
 MP_REGISTER_ROOT_POINTER(void *zeniba_finalising);
 MP_REGISTER_ROOT_POINTER(mp_obj_t zeniba_retire_exc);
@@ -130,6 +137,10 @@ typedef struct {
     uint32_t max_callback_us;
     uint32_t last_error;
     qstr last_error_type;
+    // Operations a Stop cancelled, and operation events dropped because
+    // their handle was no longer live.
+    uint32_t ops_cancelled;
+    uint32_t ops_stale;
 } slot_stats_t;
 
 typedef struct {
@@ -288,6 +299,59 @@ static uint32_t lock_box(void) {
 static void unlock_box(uint32_t irq) {
     cores[core()].locks_held--;
     spin_unlock(box_lock, irq);
+}
+
+_Static_assert(ZO_SLOTS == SLOTS && ZL_SLOTS == SLOTS, "one context per slot");
+_Static_assert(ZO_SLOTS * ZO_PER_SLOT == 16, "zeniba_op_callbacks size");
+
+// The operation table (zeniba_ops.c) is shared by both cores: a guest arms
+// and cancels its own operations on its own core, and core 0 posts their
+// completions. The mailbox spin lock guards it; no table call allocates or
+// runs Python. Before the first init() claims that lock, core 1 has never
+// run and the table is closed, so masking core 0's interrupts is enough; the
+// cold boot zeniba_vm_ready() reaches the table that way.
+uint32_t zo_port_lock(void) {
+    if (box_lock == NULL) {
+        return save_and_disable_interrupts();
+    }
+    return lock_box();
+}
+
+void zo_port_unlock(uint32_t state) {
+    if (box_lock == NULL) {
+        restore_interrupts(state);
+        return;
+    }
+    unlock_box(state);
+}
+
+// The loader's filesystem calls. Both dispatchers load package modules and
+// read assets, and the vendor VFS has no lock of its own, so they take turns.
+// A blocking SDK mutex: a waiting core keeps its interrupts enabled and
+// parks for a collection like any other. Created once per boot, like
+// box_lock. Never held while guest code runs.
+static mp_thread_mutex_t files_mutex;
+static bool files_mutex_ready;
+
+void zl_port_files_lock(void) {
+    mp_thread_mutex_lock(&files_mutex, 1);
+    cores[core()].locks_held++;
+}
+
+void zl_port_files_unlock(void) {
+    cores[core()].locks_held--;
+    mp_thread_mutex_unlock(&files_mutex);
+}
+
+// The slot of the instance whose callback runs on the calling thread. An
+// import resolves against that instance's package only on its dispatcher
+// thread, so system code and any other thread keep the default importer.
+int zl_port_current_slot(void) {
+    const core_state_t *c = &cores[core()];
+    if (c->generation == 0 || c->thread != mp_thread_get_state()) {
+        return -1;
+    }
+    return c->slot;
 }
 
 // Inlined, so core 1's departure runs from RAM up to the mutex functions,
@@ -945,6 +1009,9 @@ static void core1_retire_or_reboot(void) {
 void zeniba_soft_reset_begin(void) {
     vm_phase = zs_vm_event(vm_phase, ZS_VM_RESET_BEGIN, false);
     core1_retire_or_reboot();
+    // Core 1 has stopped. Operations end here, before the banner reaches any
+    // guest stream; vm_roots_clear() repeats this without effect.
+    zo_shutdown();
 }
 
 // Roots and core 1 bookkeeping of a VM, cleared when it ends and again before
@@ -952,6 +1019,14 @@ void zeniba_soft_reset_begin(void) {
 // still set them; gc_sweep_all() then frees what they point to.
 static void vm_roots_clear(void) {
     initialized = false;
+    // Outstanding operations end with the VM. zo_shutdown() makes every
+    // handle stale and closes the table before its lock is released, then
+    // tells the native cancel hook about each live one, while their
+    // callbacks are still rooted below. A completion signalled from here
+    // until the next init() is dropped, and old-VM Python that still runs
+    // cannot open a new operation. The second call, from zeniba_vm_ready(),
+    // finds nothing live, so no handle is cancelled twice.
+    zo_shutdown();
     MP_STATE_VM(zeniba_retire_exc) = MP_OBJ_NULL;
     MP_STATE_VM(zeniba_core1_stack) = NULL;
     MP_STATE_VM(zeniba_core1_arg) = NULL;
@@ -964,6 +1039,11 @@ static void vm_roots_clear(void) {
         MP_STATE_VM(zeniba_instances)[i] = MP_OBJ_NULL;
         MP_STATE_VM(zeniba_contexts)[i] = MP_OBJ_NULL;
     }
+    for (size_t i = 0; i < ZO_SLOTS * ZO_PER_SLOT; ++i) {
+        MP_STATE_VM(zeniba_op_callbacks)[i] = MP_OBJ_NULL;
+    }
+    // Package roots and module caches.
+    zl_reset();
 }
 
 // main.c calls mp_thread_deinit() during a soft reset, after
@@ -1117,19 +1197,58 @@ static void record_error(slot_stats_t *s, zeniba_ack_t *ack, uint32_t detail, qs
     s->last_error_type = type_name;
 }
 
+static mp_obj_t *op_callback(uint8_t slot, uint32_t handle) {
+    return &MP_STATE_VM(zeniba_op_callbacks)[slot * ZO_PER_SLOT + ZO_HANDLE_INDEX(handle)];
+}
+
+// Everything an instance holds, released by its dispatcher between
+// callbacks: outstanding operations first, so no completion can be posted
+// for them any more and any already queued is dropped at delivery, then the
+// operation callbacks, the package context with its module cache, and the
+// app and ctx roots. The slot is reused only after the Stop is answered.
+static void teardown(uint8_t slot, slot_stats_t *s) {
+    // A native service learns of each cancelled handle through its hook
+    // (zo_set_cancel_hook) and releases its own work.
+    uint32_t cancelled = zo_stop_slot(slot);
+    if (s != NULL) {
+        s->ops_cancelled += cancelled;
+    }
+    for (size_t i = 0; i < ZO_PER_SLOT; ++i) {
+        MP_STATE_VM(zeniba_op_callbacks)[slot * ZO_PER_SLOT + i] = MP_OBJ_NULL;
+    }
+    zl_teardown(slot);
+    MP_STATE_VM(zeniba_instances)[slot] = MP_OBJ_NULL;
+    MP_STATE_VM(zeniba_contexts)[slot] = MP_OBJ_NULL;
+}
+
 // Runs the Python side of a launch or event. Raises on any guest error.
-static mp_obj_t guest_call(const zeniba_command_t *cmd) {
+// `callback` is the operation callback for an operation event.
+static mp_obj_t guest_call(const zeniba_command_t *cmd, mp_obj_t callback) {
     mp_obj_t *instance = &MP_STATE_VM(zeniba_instances)[cmd->slot];
     mp_obj_t *ctx = &MP_STATE_VM(zeniba_contexts)[cmd->slot];
     if (cmd->kind == ZENIBA_COMMAND_LAUNCH) {
-        mp_obj_t factory = MP_STATE_VM(zeniba_registry)[cmd->arg - 1];
+        mp_obj_t app = MP_STATE_VM(zeniba_registry)[cmd->arg - 1];
         mp_obj_t ctx_items[2] = {MP_OBJ_NEW_SMALL_INT(cmd->slot), mp_obj_new_int_from_uint(cmd->generation)};
         *ctx = mp_obj_new_tuple(2, ctx_items);
-        *instance = mp_call_function_0(factory);
+        if (mp_obj_is_type(app, &mp_type_tuple)) {
+            // A package: a fresh context, then its entry module is the app.
+            // Its start() and on_event() are module-level functions.
+            size_t n;
+            mp_obj_t *items;
+            mp_obj_tuple_get(app, &n, &items);
+            zl_context_new(cmd->slot, items[0]);
+            *instance = zl_load_entry(cmd->slot, items[1]);
+        } else {
+            *instance = mp_call_function_0(app);
+        }
         mp_obj_t start[3];
         mp_load_method(*instance, MP_QSTR_start, start);
         start[2] = *ctx;
         return mp_call_method_n_kw(1, 0, start);
+    }
+    if (callback != MP_OBJ_NULL) {
+        mp_obj_t args[2] = {*ctx, mp_obj_new_int_from_uint(cmd->arg)};
+        return mp_call_function_n_kw(callback, 2, 0, args);
     }
     mp_obj_t on_event[5];
     mp_load_method(*instance, MP_QSTR_on_event, on_event);
@@ -1158,12 +1277,10 @@ static void dispatch(const zeniba_command_t *cmd, zeniba_ack_t *ack) {
         c->wrong_core++;
     }
     if (cmd->kind == ZENIBA_COMMAND_STOP) {
-        // Release the instance's roots. Timers, transfers and registrations
-        // join this list as services gain per-instance handles (P05, P07).
-        // A Stop is always answered with Continue, so it runs here even on
-        // the wrong core, which the counter above reports.
-        MP_STATE_VM(zeniba_instances)[cmd->slot] = MP_OBJ_NULL;
-        MP_STATE_VM(zeniba_contexts)[cmd->slot] = MP_OBJ_NULL;
+        // Release everything the instance holds. A Stop is always answered
+        // with Continue, so it runs here even on the wrong core, which the
+        // counter above reports.
+        teardown(cmd->slot, own_slot ? s : NULL);
         if (own_slot) {
             s->generation = 0;
             s->stops++;
@@ -1183,10 +1300,37 @@ static void dispatch(const zeniba_command_t *cmd, zeniba_ack_t *ack) {
             record_error(s, ack, ZENIBA_ERROR(ZENIBA_EXC_NO_APP, cmd->arg), MP_QSTRnull);
             return;
         }
+        // The previous instance's Stop left nothing behind. Anything still
+        // here is released now and shows up in ops_cancelled.
+        if (zo_count(cmd->slot) != 0 || zl_context_active(cmd->slot)) {
+            teardown(cmd->slot, s);
+        }
     } else {
         s->events++;
         if (s->generation != cmd->generation || MP_STATE_VM(zeniba_instances)[cmd->slot] == MP_OBJ_NULL) {
             record_error(s, ack, ZENIBA_ERROR(ZENIBA_EXC_NO_CONTEXT, 0), MP_QSTRnull);
+            return;
+        }
+    }
+    mp_obj_t callback = MP_OBJ_NULL;
+    if (cmd->kind == ZENIBA_COMMAND_EVENT && cmd->event_kind == ZENIBA_EVENT_OPERATION) {
+        // A completion runs guest code only if the operation is still live
+        // for this instance. A cancelled operation, a completion queued
+        // before a cancel, or a handle from an earlier instance is dropped
+        // here without calling Python.
+        uint8_t kind;
+        if (zo_deliver(cmd->arg, cmd->slot, cmd->generation, time_us_32(), &kind) != ZO_OK) {
+            s->ops_stale++;
+            return;
+        }
+        mp_obj_t *slot_cb = op_callback(cmd->slot, cmd->arg);
+        callback = *slot_cb;
+        if (!zo_live(cmd->arg, cmd->slot, cmd->generation)) {
+            // A one-shot timer: its entry is free again.
+            *slot_cb = MP_OBJ_NULL;
+        }
+        if (callback == MP_OBJ_NULL) {
+            s->ops_stale++;
             return;
         }
     }
@@ -1202,7 +1346,7 @@ static void dispatch(const zeniba_command_t *cmd, zeniba_ack_t *ack) {
     uint32_t began = time_us_32();
     nlr_buf_t nlr;
     if (nlr_push(&nlr) == 0) {
-        mp_obj_t result = guest_call(cmd);
+        mp_obj_t result = guest_call(cmd, callback);
         nlr_pop();
         if (result == MP_OBJ_FROM_PTR(&exit_obj)) {
             ack->status = ZENIBA_STATUS_EXIT;
@@ -1331,6 +1475,18 @@ static mp_obj_t zeniba_init(void) {
         MP_STATE_VM(zeniba_instances)[i] = MP_OBJ_NULL;
         MP_STATE_VM(zeniba_contexts)[i] = MP_OBJ_NULL;
     }
+    // Anything still live, from an init() without a soft reset in between,
+    // reaches the cancel hook before its callback is unrooted. Then the
+    // table opens.
+    zo_reset();
+    for (size_t i = 0; i < ZO_SLOTS * ZO_PER_SLOT; ++i) {
+        MP_STATE_VM(zeniba_op_callbacks)[i] = MP_OBJ_NULL;
+    }
+    if (!files_mutex_ready) {
+        mp_thread_mutex_init(&files_mutex);
+        files_mutex_ready = true;
+    }
+    zl_reset();
     memset(cores, 0, sizeof(cores));
     cores[0].thread = mp_thread_get_state();
     registry_frozen = false;
@@ -1359,6 +1515,24 @@ static mp_obj_t zeniba_register(mp_obj_t app_in, mp_obj_t factory) {
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(zeniba_register_obj, zeniba_register);
+
+// register_package(app, root, entry): launching `app` creates a new context
+// for the instance with package root `root` and runs `entry` ("main.py")
+// from it. The launch checks both; see zeniba_loader.h.
+static mp_obj_t zeniba_register_package(mp_obj_t app_in, mp_obj_t root, mp_obj_t entry) {
+    require_ready();
+    if (registry_frozen) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("register before run()"));
+    }
+    mp_int_t app = mp_obj_get_int(app_in);
+    if (app < 1 || app > ZENIBA_APPS || !mp_obj_is_str(root) || !mp_obj_is_str(entry)) {
+        mp_raise_ValueError(MP_ERROR_TEXT("app 1..8, root and entry"));
+    }
+    mp_obj_t items[2] = {root, entry};
+    MP_STATE_VM(zeniba_registry)[app - 1] = mp_obj_new_tuple(2, items);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_3(zeniba_register_package_obj, zeniba_register_package);
 
 // Copies core 1's telemetry where stats() reads it. Called on core 1 only.
 static void publish_worker_telemetry(bool measure_stack) {
@@ -1420,6 +1594,25 @@ static mp_obj_t zeniba_worker_is_ready(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_worker_ready_obj, zeniba_worker_is_ready);
 
+// Posts the completions of ready operations as events, per slot. A refused
+// post (full queue, instance stopping) leaves the operation ready for the
+// next pass and moves on to the other slot. Returns whether it posted any.
+static bool post_operations(void) {
+    bool posted = false;
+    uint32_t now = time_us_32();
+    for (uint8_t slot = 0; slot < SLOTS; ++slot) {
+        uint32_t generation, handle;
+        while (zo_next_ready(slot, now, &generation, &handle)) {
+            if (zeniba_sv_post_event(slot, generation, ZENIBA_EVENT_OPERATION, handle) != ZENIBA_OK) {
+                zo_unpost(handle);
+                break;
+            }
+            posted = true;
+        }
+    }
+    return posted;
+}
+
 // Persistent foreground dispatcher: runs for `ms` milliseconds, then returns
 // to the caller (the system code standing in for the shell). An exception
 // that ends it, Ctrl-C included, leaves only after zr_drain_stops().
@@ -1437,6 +1630,7 @@ static mp_obj_t zeniba_run(mp_obj_t ms_in) {
         for (;;) {
             bool moved = zr_service_worker(false);
             moved |= zr_service_foreground();
+            moved |= post_operations();
             zr_drain_notices();
             zr_background();
             finalise_pending();
@@ -1499,8 +1693,14 @@ static MP_DEFINE_CONST_FUN_OBJ_2(zeniba_stop_obj, zeniba_stop);
 
 static mp_obj_t zeniba_post(size_t n_args, const mp_obj_t *args) {
     require_ready();
+    mp_int_t kind = mp_obj_get_int(args[2]);
+    if (kind < 0 || kind >= (mp_int_t)ZENIBA_EVENT_ADAPTER_FIRST) {
+        // Adapter event kinds carry operation handles; only the adapter
+        // posts them.
+        mp_raise_ValueError(MP_ERROR_TEXT("event kind 0..0x7fff"));
+    }
     int32_t rc = zeniba_sv_post_event((uint8_t)mp_obj_get_int(args[0]), mp_obj_get_int_truncated(args[1]),
-        (uint16_t)mp_obj_get_int(args[2]), mp_obj_get_int_truncated(args[3]));
+        (uint16_t)kind, mp_obj_get_int_truncated(args[3]));
     return MP_OBJ_NEW_SMALL_INT(rc);
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zeniba_post_obj, 4, 4, zeniba_post);
@@ -1537,17 +1737,151 @@ static mp_obj_t zeniba_notices(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_notices_obj, zeniba_notices);
 
-// Whether each slot still holds roots: (foreground, worker).
+// Whether each slot still holds roots: (foreground, worker). The app and ctx
+// objects, a package context and any operation callback count.
 static mp_obj_t zeniba_roots(void) {
     require_ready();
     mp_obj_t items[SLOTS];
     for (size_t i = 0; i < SLOTS; ++i) {
-        items[i] = mp_obj_new_bool(MP_STATE_VM(zeniba_instances)[i] != MP_OBJ_NULL
-            || MP_STATE_VM(zeniba_contexts)[i] != MP_OBJ_NULL);
+        bool held = MP_STATE_VM(zeniba_instances)[i] != MP_OBJ_NULL
+            || MP_STATE_VM(zeniba_contexts)[i] != MP_OBJ_NULL
+            || zl_context_active((uint8_t)i);
+        for (size_t j = 0; j < ZO_PER_SLOT; ++j) {
+            held |= MP_STATE_VM(zeniba_op_callbacks)[i * ZO_PER_SLOT + j] != MP_OBJ_NULL;
+        }
+        items[i] = mp_obj_new_bool(held);
     }
     return mp_obj_new_tuple(SLOTS, items);
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_roots_obj, zeniba_roots);
+
+// ---- per-instance bindings (task P05) ----
+//
+// Guests call these from their own callbacks, on either core. They act on
+// the instance bound to the calling thread and never reach Rust.
+
+static void bound_instance(uint8_t *slot, uint32_t *generation) {
+    const core_state_t *c = &cores[core()];
+    if (c->generation == 0 || c->thread != mp_thread_get_state()) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("no instance on this thread"));
+    }
+    *slot = c->slot;
+    *generation = c->generation;
+}
+
+// Longest timer delay or period. Due times are compared as signed 32-bit
+// microsecond differences.
+#define OP_MAX_MS 2000000
+
+static uint32_t delay_arg(mp_obj_t ms_in, bool allow_zero) {
+    mp_int_t ms = mp_obj_get_int(ms_in);
+    if (ms < (allow_zero ? 0 : 1) || ms > OP_MAX_MS) {
+        mp_raise_ValueError(MP_ERROR_TEXT("delay out of range"));
+    }
+    return (uint32_t)ms * 1000u;
+}
+
+static mp_obj_t open_operation(uint8_t kind, mp_obj_t callback, uint32_t delay_us, uint32_t period_us) {
+    uint8_t slot;
+    uint32_t generation, handle = 0;
+    bound_instance(&slot, &generation);
+    if (!mp_obj_is_callable(callback)) {
+        mp_raise_TypeError(MP_ERROR_TEXT("callback must be callable"));
+    }
+    int rc = zo_open(slot, generation, kind, &handle);
+    if (rc == ZO_CLOSED) {
+        // The VM is ending: nothing may outlive it.
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("operations closed"));
+    }
+    if (rc != ZO_OK) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("too many operations"));
+    }
+    // The callback is rooted before the operation can complete. Its event
+    // reaches this slot's dispatcher only after this callback returns.
+    *op_callback(slot, handle) = callback;
+    if (kind == ZO_KIND_TIMER) {
+        zo_arm(handle, generation, time_us_32(), delay_us, period_us);
+    }
+    return mp_obj_new_int_from_uint(handle);
+}
+
+// after(ms, callback[, period_ms]) -> handle. Calls callback(ctx, handle)
+// from this instance's dispatcher once `ms` have passed, then every
+// `period_ms` if given. Ticks that the dispatcher could not deliver in time
+// merge into one. The timer ends with the instance.
+static mp_obj_t zeniba_after(size_t n_args, const mp_obj_t *args) {
+    uint32_t delay = delay_arg(args[0], true);
+    uint32_t period = n_args > 2 && args[2] != mp_const_none ? delay_arg(args[2], false) : 0;
+    return open_operation(ZO_KIND_TIMER, args[1], delay, period);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zeniba_after_obj, 2, 3, zeniba_after);
+
+// listen(callback) -> handle. Calls callback(ctx, handle) each time a native
+// service or system code completes the handle with signal(). Completions
+// that arrive before delivery merge into one.
+static mp_obj_t zeniba_listen(mp_obj_t callback) {
+    return open_operation(ZO_KIND_NATIVE, callback, 0, 0);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zeniba_listen_obj, zeniba_listen);
+
+// cancel(handle) -> bool. Ends one of this instance's operations. A
+// completion already queued for it is dropped. False if it had already
+// ended or belongs to another instance.
+static mp_obj_t zeniba_cancel(mp_obj_t handle_in) {
+    uint8_t slot;
+    uint32_t generation;
+    bound_instance(&slot, &generation);
+    uint32_t handle = (uint32_t)mp_obj_get_int_truncated(handle_in);
+    if (zo_close(handle, slot, generation) != ZO_OK) {
+        return mp_const_false;
+    }
+    *op_callback(slot, handle) = MP_OBJ_NULL;
+    return mp_const_true;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zeniba_cancel_obj, zeniba_cancel);
+
+// read(name) -> bytes. A file of this instance's package, at most 64 KiB.
+static mp_obj_t zeniba_read(mp_obj_t name) {
+    uint8_t slot;
+    uint32_t generation;
+    bound_instance(&slot, &generation);
+    return zl_read(slot, name);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zeniba_read_obj, zeniba_read);
+
+// path(name) -> str. The absolute path of a file of this instance's package.
+static mp_obj_t zeniba_path(mp_obj_t name) {
+    uint8_t slot;
+    uint32_t generation;
+    bound_instance(&slot, &generation);
+    return zl_resolve(slot, name);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zeniba_path_obj, zeniba_path);
+
+// System side, core 0.
+
+// signal(handle) -> bool. Completes a listen() handle. False if the handle
+// is no longer live: the completion is dropped and counted.
+static mp_obj_t zeniba_signal(mp_obj_t handle_in) {
+    require_ready();
+    return mp_obj_new_bool(zo_signal((uint32_t)mp_obj_get_int_truncated(handle_in)) == ZO_OK);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zeniba_signal_obj, zeniba_signal);
+
+// modules(slot) -> dict or None. The instance's private module cache, for
+// inspection from system code.
+static mp_obj_t zeniba_modules(mp_obj_t slot_in) {
+    require_ready();
+    return zl_modules((uint8_t)mp_obj_get_int(slot_in));
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zeniba_modules_obj, zeniba_modules);
+
+// operations(slot) -> int. Live operations of the slot's instance.
+static mp_obj_t zeniba_operations(mp_obj_t slot_in) {
+    require_ready();
+    return MP_OBJ_NEW_SMALL_INT(zo_count((uint8_t)mp_obj_get_int(slot_in)));
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zeniba_operations_obj, zeniba_operations);
 
 // The instance bound to the calling thread as (slot, generation), or None.
 static mp_obj_t zeniba_current(void) {
@@ -1684,6 +2018,36 @@ static mp_obj_t zeniba_stats(void) {
     put(d, MP_QSTR_finalisers, mp_obj_new_tuple(7, fins));
     // Core 1 threads since boot: launched, retired, start timeouts.
     put(d, MP_QSTR_core1, triple(core1_launches, core1_retires, core1_start_timeouts));
+    // Operations a Stop cancelled and completions dropped as stale, per slot.
+    put(d, MP_QSTR_ops_cancelled, pair(f.slot.ops_cancelled, w.slot.ops_cancelled));
+    put(d, MP_QSTR_ops_stale, pair(f.slot.ops_stale, w.slot.ops_stale));
+    // The operation table: opened, closed, cancelled, posted, delivered,
+    // stale deliveries, stale signals, refused because full, coalesced ticks.
+    zo_stats_t o = zo_stats();
+    mp_obj_t ops[9] = {
+        mp_obj_new_int_from_uint(o.opened), mp_obj_new_int_from_uint(o.closed),
+        mp_obj_new_int_from_uint(o.cancelled), mp_obj_new_int_from_uint(o.posted),
+        mp_obj_new_int_from_uint(o.delivered), mp_obj_new_int_from_uint(o.stale),
+        mp_obj_new_int_from_uint(o.signals_stale), mp_obj_new_int_from_uint(o.full),
+        mp_obj_new_int_from_uint(o.coalesced),
+    };
+    put(d, MP_QSTR_ops, mp_obj_new_tuple(9, ops));
+    // Loader counters per slot: contexts, teardowns, modules loaded, cache
+    // hits, built-in imports, rollbacks, imports not found, files read,
+    // names rejected. Each slot's dispatcher writes its own.
+    mp_obj_t loaders[SLOTS];
+    for (uint8_t i = 0; i < SLOTS; ++i) {
+        zl_stats_t l = zl_stats(i);
+        mp_obj_t v[9] = {
+            mp_obj_new_int_from_uint(l.contexts), mp_obj_new_int_from_uint(l.teardowns),
+            mp_obj_new_int_from_uint(l.loaded), mp_obj_new_int_from_uint(l.cache_hits),
+            mp_obj_new_int_from_uint(l.builtins), mp_obj_new_int_from_uint(l.rollbacks),
+            mp_obj_new_int_from_uint(l.not_found), mp_obj_new_int_from_uint(l.files_read),
+            mp_obj_new_int_from_uint(l.paths_rejected),
+        };
+        loaders[i] = mp_obj_new_tuple(9, v);
+    }
+    put(d, MP_QSTR_loader, mp_obj_new_tuple(SLOTS, loaders));
     return d;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_stats_obj, zeniba_stats);
@@ -1692,6 +2056,15 @@ static const mp_rom_map_elem_t zeniba_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__zeniba) },
     { MP_ROM_QSTR(MP_QSTR_init), MP_ROM_PTR(&zeniba_init_obj) },
     { MP_ROM_QSTR(MP_QSTR_register), MP_ROM_PTR(&zeniba_register_obj) },
+    { MP_ROM_QSTR(MP_QSTR_register_package), MP_ROM_PTR(&zeniba_register_package_obj) },
+    { MP_ROM_QSTR(MP_QSTR_after), MP_ROM_PTR(&zeniba_after_obj) },
+    { MP_ROM_QSTR(MP_QSTR_listen), MP_ROM_PTR(&zeniba_listen_obj) },
+    { MP_ROM_QSTR(MP_QSTR_cancel), MP_ROM_PTR(&zeniba_cancel_obj) },
+    { MP_ROM_QSTR(MP_QSTR_read), MP_ROM_PTR(&zeniba_read_obj) },
+    { MP_ROM_QSTR(MP_QSTR_path), MP_ROM_PTR(&zeniba_path_obj) },
+    { MP_ROM_QSTR(MP_QSTR_signal), MP_ROM_PTR(&zeniba_signal_obj) },
+    { MP_ROM_QSTR(MP_QSTR_modules), MP_ROM_PTR(&zeniba_modules_obj) },
+    { MP_ROM_QSTR(MP_QSTR_operations), MP_ROM_PTR(&zeniba_operations_obj) },
     { MP_ROM_QSTR(MP_QSTR_worker_loop), MP_ROM_PTR(&zeniba_worker_loop_obj) },
     { MP_ROM_QSTR(MP_QSTR_worker_ready), MP_ROM_PTR(&zeniba_worker_ready_obj) },
     { MP_ROM_QSTR(MP_QSTR_run), MP_ROM_PTR(&zeniba_run_obj) },

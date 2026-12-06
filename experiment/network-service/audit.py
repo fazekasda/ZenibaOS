@@ -86,6 +86,79 @@ def section_sizes(elf):
     return sizes
 
 
+def sections(elf):
+    """(address, file offset, size) of every section that occupies the file."""
+    out = []
+    for line in run("arm-none-eabi-readelf", "-SW", elf).splitlines():
+        m = re.match(r"\s*\[\s*\d+\]\s+(\S+)\s+(\S+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)", line)
+        if m and m.group(2) == "PROGBITS":
+            out.append((int(m.group(3), 16), int(m.group(4), 16), int(m.group(5), 16)))
+    return out
+
+
+def qstr_numbers(elf, wanted):
+    """Numbers of the `wanted` qstrs, read from the image's qstr pools.
+
+    Walks mp_qstr_const_pool and its prev chain as py/qstr.h lays them out:
+    prev, total_prev_len (31 bits) with is_sorted, alloc, len, the hashes
+    pointer if qstrs carry hashes, the lengths pointer and the string
+    pointers. The layout is the one under which every length entry matches
+    its NUL-terminated string. A qstr's number is total_prev_len plus its
+    index. Returns {name: number} for the names found exactly once.
+    """
+    with open(elf, "rb") as f:
+        blob = f.read()
+    secs = sections(elf)
+
+    def at(addr, n):
+        for base, off, size in secs:
+            if base <= addr and addr + n <= base + size:
+                return blob[off + addr - base : off + addr - base + n]
+        return None
+
+    def u32(addr):
+        b = at(addr, 4)
+        return None if b is None else int.from_bytes(b, "little")
+
+    def cstr(addr):
+        for base, off, size in secs:
+            if base <= addr < base + size:
+                end = blob.find(b"\0", off + addr - base, off + size)
+                return None if end < 0 else blob[off + addr - base : end]
+        return None
+
+    def strings(pool, has_hash, len_bytes):
+        count = u32(pool + 12)
+        lengths = u32(pool + (20 if has_hash else 16))
+        first = pool + (24 if has_hash else 20)
+        if count is None or lengths is None or count > 100000:
+            return None
+        out = []
+        for i in range(count):
+            ptr = u32(first + 4 * i)
+            raw = at(lengths + len_bytes * i, len_bytes)
+            text = None if ptr is None else cstr(ptr)
+            if raw is None or text is None or int.from_bytes(raw, "little") != len(text):
+                return None
+            out.append(text)
+        return out
+
+    found = {}
+    pool = symbols(elf).get("mp_qstr_const_pool", (None,))[0]
+    while pool:
+        layouts = [strings(pool, h, n) for h in (True, False) for n in (1, 2)]
+        layouts = [x for x in layouts if x is not None]
+        if len(layouts) != 1:
+            return {}
+        first = u32(pool + 4) & 0x7FFFFFFF
+        for i, text in enumerate(layouts[0]):
+            name = text.decode("latin-1")
+            if name in wanted:
+                found.setdefault(name, []).append(first + i)
+        pool = u32(pool)
+    return {k: v[0] for k, v in found.items() if len(v) == 1}
+
+
 def xrefs(map_path):
     """Cross reference table: symbol -> [defining file, referencing files...]."""
     table = {}
@@ -107,8 +180,43 @@ def xrefs(map_path):
     return table
 
 
-def functions(dis_path, wanted):
-    """Normalized instruction lists of the functions whose names match."""
+# The one qstr load whose encoding P07's extra qstrs change: zeniba_import
+# passes MP_QSTR___path__ to mp_load_method_maybe(). The number is 879 in
+# the P04 image, which the assembler encodes as movw, and 880 in the P07
+# image, which fits a Thumb-2 modified immediate and becomes mov.w.
+QSTR_LOADS = {"zeniba_import": ("__path__", "mp_load_method_maybe")}
+QSTR_LOAD = re.compile(r"^(movw|mov\.w) (r1), #(\d+)$")
+
+
+def qstr_load(body, name, qstr, callee):
+    """Rewrites each verified load of `qstr` into r1 for `callee` in `body`.
+
+    A load is verified when its immediate is the image's number for `qstr`
+    and the next branch with link calls `callee`, with no instruction in
+    between that names r1. Returns how many loads it rewrote.
+    """
+    done = 0
+    for i, insn in enumerate(body):
+        m = QSTR_LOAD.match(insn)
+        if not m or int(m.group(3)) != qstr:
+            continue
+        j = next((k for k in range(i + 1, min(i + 4, len(body))) if body[k].startswith("bl ")), None)
+        if j is None or not body[j].endswith("<%s>" % callee):
+            continue
+        if any(re.search(r"\br1\b", body[k]) for k in range(i + 1, j)):
+            continue
+        body[i] = "mov r1, #QSTR(%s)" % name
+        done += 1
+    return done
+
+
+def functions(dis_path, wanted, qstrs=None, loads=None):
+    """Normalized instruction lists of the functions whose names match.
+
+    With `qstrs` ({name: number} of this image), each function in QSTR_LOADS
+    has its verified qstr loads rewritten by name before immediates are
+    normalized, and `loads` gets {function: loads rewritten}.
+    """
     out = {}
     name = None
     body = None
@@ -131,12 +239,20 @@ def functions(dis_path, wanted):
             insn = insn.split("@")[0].strip()  # literal pool comments carry addresses
             insn = re.sub(r"<([^>+]+)(\+0x[0-9a-f]+)?>", r"<\1>", insn)
             insn = re.sub(r"\b[0-9a-f]{8}\b", "ADDR", insn)
+            body.append(insn)
+    for fn, body in out.items():
+        if fn in QSTR_LOADS and qstrs is not None:
+            name, callee = QSTR_LOADS[fn]
+            n = qstr_load(body, name, qstrs[name], callee) if name in qstrs else 0
+            if loads is not None:
+                loads[fn] = n
+        for i, insn in enumerate(body):
             # Literal loads, address arithmetic and movw/movt carry addresses
             # and qstr numbers, which shift when P07 adds code and qstrs.
+            # Other immediates, mov.w included, must match.
             if insn.startswith((".word", "ldr", "adr", "add", "movw", "movt")):
                 insn = re.sub(r"#-?\d+", "#N", insn)
-            insn = re.sub(r"0x[0-9a-f]+", "HEX", insn) if insn.startswith(".word") else insn
-            body.append(insn)
+            body[i] = re.sub(r"0x[0-9a-f]+", "HEX", insn) if insn.startswith(".word") else insn
     return out
 
 
@@ -193,8 +309,19 @@ def main():
     expect(not xr.get("gc_collect", [None])[1:], "nothing references the port's gc_collect")
 
     # P04's adapter is unchanged instruction for instruction.
-    mine = functions(base + ".dis", P04_FUNCTION)
-    theirs = functions(p04 + ".dis", P04_FUNCTION)
+    names = {n for n, _ in QSTR_LOADS.values()}
+    my_qstrs, their_qstrs = qstr_numbers(elf, names), qstr_numbers(p04 + ".elf", names)
+    for n in sorted(names):
+        expect(n in my_qstrs and n in their_qstrs,
+               "qstr %s found once in both images' qstr pools (P04 %s, P07 %s)" % (
+                   n, their_qstrs.get(n), my_qstrs.get(n)))
+    my_loads, their_loads = {}, {}
+    mine = functions(base + ".dis", P04_FUNCTION, my_qstrs, my_loads)
+    theirs = functions(p04 + ".dis", P04_FUNCTION, their_qstrs, their_loads)
+    for fn, (n, callee) in sorted(QSTR_LOADS.items()):
+        expect(my_loads.get(fn, 0) >= 1 and my_loads.get(fn) == their_loads.get(fn),
+               "%s loads qstr %s for %s in both images, compared by name (P04 %s, P07 %s)" % (
+                   fn, n, callee, their_loads.get(fn), my_loads.get(fn)))
     expect(len(theirs) >= 40, "found %d P04 adapter functions to compare" % len(theirs))
     expect(sorted(mine) == sorted(theirs),
            "same adapter functions in both images (missing %s, extra %s)" % (

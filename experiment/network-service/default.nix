@@ -140,6 +140,7 @@ let
     src = fs.toSource {
       root = ../..;
       fileset = fs.unions [
+        ./audit.py
         ./c
         ./test
         ./zeniba_net.py
