@@ -1,0 +1,752 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# ZenibaOS network service (task P07): device-owned station association and
+# per-instance HTTPS transfer handles with generation-addressed worker events.
+#
+# The service is system code. It runs on core 0, between the adapter's run()
+# calls, and is the only code that touches the radio, lwIP sockets or TLS
+# objects. Guest instances (normally the worker on core 1) call open(),
+# Transfer.readinto() and Transfer.close(). Those calls only take the service
+# lock and change Python state; they never touch a socket.
+#
+# Every transfer ends exactly once, through _finish(). The owner learns the
+# outcome from one END event unless it caused the end itself (close) or no
+# longer exists (stopped). The service never reconnects, resends or retries a
+# request. docs/network-service.md describes the contract.
+#
+# The module runs unchanged under MicroPython on the badge and under CPython
+# in the host tests. Everything platform specific is behind `port`:
+# zeniba_net_device.Port on the badge, test/host_port.py on the host.
+
+# Terminal codes. OK is the only success.
+OK = 0
+ERR_CLOCK = 1  # the clock is before the minimum UTC year, no socket was opened
+ERR_LINK = 2  # no association when needed, or the association was lost
+ERR_DNS = 3
+ERR_CONNECT = 4
+ERR_CERT_CHAIN = 5  # chain does not lead to the provisioned trust anchor
+ERR_CERT_NAME = 6  # certificate does not name the requested host
+ERR_CERT_TIME = 7  # certificate not valid at the badge's clock
+ERR_TLS = 8  # other handshake or record failure
+ERR_TIMEOUT = 9  # overall deadline or idle deadline passed
+ERR_PROTOCOL = 10  # malformed or unsupported HTTP response
+ERR_HTTP = 11  # status other than 200, detail is the status
+ERR_TRUNCATED = 12  # connection ended before Content-Length bytes
+ERR_IO = 13  # socket error after the handshake
+ERR_CANCELLED = 14  # the owner closed the transfer, no event
+ERR_STOPPED = 15  # the owner instance stopped, no event
+ERR_SHUTDOWN = 16  # the service shut down, no event
+
+NAMES = (
+    "ok",
+    "clock",
+    "link",
+    "dns",
+    "connect",
+    "cert-chain",
+    "cert-name",
+    "cert-time",
+    "tls",
+    "timeout",
+    "protocol",
+    "http",
+    "truncated",
+    "io",
+    "cancelled",
+    "stopped",
+    "shutdown",
+)
+CODES = len(NAMES)
+# Ends that the owner did not cause and still exists to hear about.
+SILENT = (ERR_CANCELLED, ERR_STOPPED, ERR_SHUTDOWN)
+
+# Worker event kinds. The supervisor carries a 16-bit kind and a 32-bit arg.
+# READABLE: arg is the handle id. Bytes are waiting in the handle's buffer.
+# END: arg is the handle id in bits 15-0 and the terminal code in bits 23-16.
+EV_READABLE = 0x4E01
+EV_END = 0x4E02
+
+# Supervisor return codes (firmware/runtime/zeniba_supervisor.h).
+SV_OK = 0
+SV_ERR_STALE = -3
+SV_ERR_STOPPING = -4
+SV_ERR_FULL = -5
+
+# Owner of transfers that system code opens for itself. It receives no
+# events and polls Transfer.result() instead.
+SYSTEM = (0xFF, 0)
+
+# Transfer phases. Every phase before END owns at most one DNS request and
+# one socket.
+NEW = 0
+WAIT_LINK = 1
+RESOLVING = 2
+CONNECTING = 3
+HANDSHAKE = 4  # TLS handshake and request write
+HEAD = 5
+BODY = 6
+DRAIN = 7  # all body bytes received, waiting for the owner to read them
+END = 8
+PHASES = ("new", "wait-link", "resolving", "connecting", "handshake", "head", "body", "drain", "end")
+
+# Association states.
+LINK_OFF = 0
+LINK_JOINING = 1
+LINK_UP = 2
+LINK_LOST = 3  # was up, went down; transfers that needed it ended with ERR_LINK
+LINK_FAILED = 4  # join did not complete
+LINK_NAMES = ("off", "joining", "up", "lost", "failed")
+
+# Limits.
+MAX_TRANSFERS = 2  # total, across instances; each holds one TLS session
+MAX_PER_OWNER = 2
+MAX_URL = 256
+MAX_HEAD = 2048  # status line plus headers
+MAX_HEADERS = 16
+MAX_HEADER_VALUE = 128
+MIN_BUFFER = 256
+MAX_BUFFER = 8192
+DEFAULT_BUFFER = 2048
+DEFAULT_DEADLINE_MS = 60000
+DEFAULT_IDLE_MS = 15000
+MAX_DEADLINE_MS = 600000
+# Bytes pulled from TLS per poll step. Bounded by free buffer space.
+READ_STEP = 512
+# Clock check: TLS needs a set clock. The stock image resets the always-on
+# timer to 2021 on every hard reset, so any year before this means unset.
+MIN_UTC_YEAR = 2025
+# Event delivery retries are bounded by the deadline; END is retried until it
+# is accepted or the owner is gone.
+
+
+def _end_arg(tid, code):
+    return (tid & 0xFFFF) | ((code & 0xFF) << 16)
+
+
+def end_code(arg):
+    return (arg >> 16) & 0xFF
+
+
+def end_id(arg):
+    return arg & 0xFFFF
+
+
+class NetError(Exception):
+    pass
+
+
+class Transfer:
+    """One HTTPS GET owned by one instance (slot, generation).
+
+    Guest-side methods: readinto(), close(), and the read-only properties.
+    Everything else belongs to the service on core 0."""
+
+    def __init__(self, svc, tid, owner, host, port, path, buffer, deadline_ms, idle_ms, check_clock):
+        self._svc = svc
+        self.id = tid
+        self.owner = owner
+        self.host = host
+        self.port = port
+        self.path = path
+        self.check_clock = check_clock
+        self.phase = NEW
+        self.code = -1
+        self.detail = 0
+        self.status = 0
+        self.headers = {}
+        self.length = -1
+        self.received = 0  # body bytes taken from TLS
+        self.delivered = 0  # body bytes the owner has read
+        self.closed = False  # owner called close()
+        self.created = svc.port.ticks_ms()
+        self.deadline_ms = deadline_ms
+        self.idle_ms = idle_ms
+        self.progress = self.created
+        # Bounded ring. head: next byte for the owner. fill: bytes waiting.
+        self._ring = bytearray(buffer)
+        self._head = 0
+        self._fill = 0
+        self._readable_posted = False
+        self._end_pending = False
+        self._dns = None
+        self._sock = None
+        self._tls = None
+        self._request = None
+        self._sent = 0
+        self._head_buf = b""
+
+    # -- guest side ---------------------------------------------------------
+
+    @property
+    def ended(self):
+        return self.phase == END
+
+    def available(self):
+        with self._svc.lock:
+            return self._fill
+
+    def readinto(self, buf):
+        """Copies waiting body bytes into `buf` and returns the count, 0 when
+        nothing is waiting. Raises NetError after close() or when the owner
+        is not the caller."""
+        svc = self._svc
+        svc._check_owner(self)
+        with svc.lock:
+            if self.closed:
+                raise NetError("closed")
+            n = min(len(buf), self._fill)
+            if n:
+                ring = self._ring
+                cap = len(ring)
+                first = min(n, cap - self._head)
+                mv = memoryview(buf)
+                mv[0:first] = ring[self._head : self._head + first]
+                if first < n:
+                    mv[first:n] = ring[0 : n - first]
+                self._head = (self._head + n) % cap
+                self._fill -= n
+                self.delivered += n
+            # The owner has looked. The next arrival posts READABLE again.
+            self._readable_posted = False
+            return n
+
+    def close(self):
+        """Ends the transfer if it is still running (code ERR_CANCELLED, no
+        event) and forgets the handle. The service releases the socket at its
+        next poll. Idempotent."""
+        svc = self._svc
+        svc._check_owner(self)
+        with svc.lock:
+            self.closed = True
+            svc._closing.append(self)
+
+    def result(self):
+        """(code, detail) once ended, else None."""
+        if self.phase != END:
+            return None
+        return (self.code, self.detail)
+
+    def header(self, name):
+        return self.headers.get(name.lower())
+
+
+class Service:
+    """Device-owned association and transfer table. Construct once in system
+    code with a port and the supervisor interface (`_zeniba` on the badge)."""
+
+    def __init__(self, port, supervisor, lock=None):
+        self.port = port
+        self.sv = supervisor
+        self.lock = lock if lock is not None else port.allocate_lock()
+        self.link = LINK_OFF
+        self.link_since = port.ticks_ms()
+        self.join_deadline = 0
+        self.join_ms = 0
+        self._config = None
+        self._ca = None
+        self._transfers = []
+        self._closing = []
+        self._next_id = 1
+        self.stats = {
+            "opened": 0,
+            "ended": [0] * CODES,
+            "double_end": 0,  # must stay 0
+            "events_posted": 0,
+            "events_full": 0,  # retried at the next poll
+            "events_stale": 0,  # owner gone: the transfer ends ERR_STOPPED
+            "readable_posts": 0,
+            "end_posts": 0,
+            "sockets_open": 0,
+            "sockets_peak": 0,
+            "dns_open": 0,
+            "buffer_peak": 0,  # largest fill seen in any ring
+            "link_lost": 0,
+            "joins": 0,
+            "poll_max_us": 0,
+            "refused": 0,  # open() calls refused synchronously
+        }
+
+    # -- association ---------------------------------------------------------
+
+    def configure(self, config, ca_der):
+        """Station credentials and the DER trust anchor. Kept in memory only."""
+        self._config = config
+        self._ca = ca_der
+
+    def join(self, timeout_ms=30000):
+        """Starts a station association. Returns at once; poll() tracks it.
+        Only system code may call this. Running transfers keep their socket
+        until poll() sees the link drop."""
+        if self._config is None:
+            raise NetError("not configured")
+        self.port.join(self._config)
+        self.stats["joins"] += 1
+        self._set_link(LINK_JOINING)
+        self.join_deadline = self.port.ticks_add(self.port.ticks_ms(), timeout_ms)
+
+    def leave(self):
+        """Ends the association. Transfers that are running end with ERR_LINK
+        at the next poll()."""
+        self.port.leave()
+
+    def _set_link(self, state):
+        if state != self.link:
+            self.link = state
+            self.link_since = self.port.ticks_ms()
+
+    def _poll_link(self, now):
+        up = self.port.link_up()
+        if self.link == LINK_JOINING:
+            if up:
+                self._set_link(LINK_UP)
+                self.join_ms = self.port.ticks_diff(now, self.link_since)
+            elif self.port.ticks_diff(self.join_deadline, now) <= 0 or self.port.join_failed():
+                self.port.leave()
+                self._set_link(LINK_FAILED)
+        elif self.link == LINK_UP and not up:
+            self.stats["link_lost"] += 1
+            self._set_link(LINK_LOST)
+
+    # -- guest API -----------------------------------------------------------
+
+    def _check_owner(self, t):
+        cur = self.sv.current()
+        if cur is not None and cur != t.owner:
+            raise NetError("not the owner")
+
+    def open(self, url, buffer=DEFAULT_BUFFER, deadline_ms=DEFAULT_DEADLINE_MS, idle_ms=DEFAULT_IDLE_MS,
+             owner=None, check_clock=True):
+        """Queues an HTTPS GET and returns its Transfer. The owner is the
+        calling instance. System code may name an owner explicitly. Raises
+        ValueError for a bad argument and NetError when no handle is free;
+        neither creates a transfer. Everything after this returns through
+        exactly one END event, or no event for close() and stop."""
+        cur = self.sv.current()
+        if cur is None:
+            if owner is None:
+                raise ValueError("system code must name an owner")
+            cur = owner
+        elif owner is not None and owner != cur:
+            raise ValueError("an instance cannot open for another")
+        host, port, path = parse_url(url)
+        if not MIN_BUFFER <= buffer <= MAX_BUFFER:
+            raise ValueError("buffer")
+        if not 0 < deadline_ms <= MAX_DEADLINE_MS or not 0 < idle_ms <= deadline_ms:
+            raise ValueError("deadline")
+        with self.lock:
+            live = [t for t in self._transfers if not t.closed]
+            mine = [t for t in live if t.owner == cur]
+            if len(self._transfers) >= MAX_TRANSFERS or len(mine) >= MAX_PER_OWNER:
+                self.stats["refused"] += 1
+                raise NetError("no free transfer handle")
+            tid = self._allocate_id()
+            t = Transfer(self, tid, cur, host, port, path, buffer, deadline_ms, idle_ms, check_clock)
+            self._transfers.append(t)
+            self.stats["opened"] += 1
+        return t
+
+    def transfer(self, tid):
+        """The caller's transfer with id `tid`, or None."""
+        cur = self.sv.current()
+        with self.lock:
+            for t in self._transfers:
+                if t.id == tid and (cur is None or t.owner == cur) and not t.closed:
+                    return t
+        return None
+
+    def _allocate_id(self):
+        used = [t.id for t in self._transfers]
+        while True:
+            tid = self._next_id
+            self._next_id = (self._next_id % 0xFFFF) + 1
+            if tid not in used:
+                return tid
+
+    # -- system side ---------------------------------------------------------
+
+    def instance_stopped(self, slot, generation):
+        """Called by system code for each stopped notice. Ends that instance's
+        transfers with ERR_STOPPED and forgets them."""
+        with self.lock:
+            victims = [t for t in self._transfers if t.owner == (slot, generation)]
+        for t in victims:
+            self._finish(t, ERR_STOPPED, 0)
+            self._forget(t)
+
+    def shutdown(self):
+        """Ends every transfer (ERR_SHUTDOWN, no event) and leaves the
+        association. Used at the end of an experiment and before a soft reset."""
+        with self.lock:
+            victims = list(self._transfers)
+        for t in victims:
+            self._finish(t, ERR_SHUTDOWN, 0)
+            self._forget(t)
+        self.port.leave()
+        self._set_link(LINK_OFF)
+
+    def active(self):
+        with self.lock:
+            return len(self._transfers)
+
+    def poll(self):
+        """One non-blocking step for the link and every transfer. Call from
+        system code on core 0, outside any callback, as often as possible."""
+        port = self.port
+        t0 = port.ticks_us()
+        now = port.ticks_ms()
+        self._poll_link(now)
+        with self.lock:
+            closing = self._closing
+            self._closing = []
+            transfers = list(self._transfers)
+        for t in closing:
+            self._finish(t, ERR_CANCELLED, 0)
+            self._forget(t)
+        for t in transfers:
+            if t.closed:
+                continue
+            if not self._owner_alive(t):
+                # Ends a running transfer silently, forgets an ended one.
+                self._finish(t, ERR_STOPPED, 0)
+                self._forget(t)
+                continue
+            if t.phase != END:
+                try:
+                    self._step(t, now)
+                except Exception as e:  # noqa: BLE001 - classify, never leak
+                    code, detail = port.classify(e, t.phase)
+                    self._finish(t, code, detail)
+            self._deliver(t)
+        took = port.ticks_diff_us(port.ticks_us(), t0)
+        if took > self.stats["poll_max_us"]:
+            self.stats["poll_max_us"] = took
+
+    def _owner_alive(self, t):
+        if t.owner == SYSTEM:
+            return True
+        slot, generation = t.owner
+        return self.sv.occupant(slot) == generation
+
+    def _forget(self, t):
+        with self.lock:
+            if t in self._transfers:
+                self._transfers.remove(t)
+
+    def _timed_out(self, t, now):
+        port = self.port
+        if port.ticks_diff(now, t.created) >= t.deadline_ms:
+            return True
+        # Idle time counts only while the service waits for the network. A
+        # full buffer waits for the owner and is bounded by the deadline.
+        if t._fill >= len(t._ring) or t.phase == DRAIN:
+            t.progress = now
+            return False
+        return port.ticks_diff(now, t.progress) >= t.idle_ms
+
+    def _step(self, t, now):
+        port = self.port
+        if t.phase == NEW:
+            if t.check_clock and port.utc_year() < MIN_UTC_YEAR:
+                self._finish(t, ERR_CLOCK, port.utc_year())
+                return
+            t.phase = WAIT_LINK
+        if self._timed_out(t, now):
+            self._finish(t, ERR_TIMEOUT, t.phase)
+            return
+        if t.phase == WAIT_LINK:
+            if self.link == LINK_UP:
+                t._dns = port.dns_start(t.host)
+                self._count_dns(1)
+                t.phase = RESOLVING
+                t.progress = now
+            elif self.link != LINK_JOINING:
+                self._finish(t, ERR_LINK, self.link)
+                return
+            else:
+                return
+        # From here on the transfer needs the association.
+        if self.link != LINK_UP:
+            self._finish(t, ERR_LINK, self.link)
+            return
+        if t.phase == RESOLVING:
+            status, addr = port.dns_poll(t._dns)
+            if status == 0:
+                return
+            t._dns = None
+            self._count_dns(-1)
+            if status < 0:
+                self._finish(t, ERR_DNS, -status)
+                return
+            t._sock = port.connect(addr, t.port)
+            self._count_socket(1)
+            t.phase = CONNECTING
+            t.progress = now
+        if t.phase == CONNECTING:
+            if not port.connected(t._sock):
+                return
+            # From here on a failure is a TLS failure, wrap_tls() included.
+            t.phase = HANDSHAKE
+            t._tls = port.wrap_tls(t._sock, t.host, self._ca)
+            t._request = (
+                "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: ZenibaOS-P07\r\n"
+                "Accept-Encoding: identity\r\nConnection: close\r\n\r\n" % (t.path, t.host)
+            ).encode()
+            t._sent = 0
+            t.progress = now
+        if t.phase == HANDSHAKE and t._request is not None:
+            while t._sent < len(t._request):
+                n = port.send(t._tls, t._request[t._sent :])
+                if n is None:
+                    return
+                t._sent += n
+                t.progress = now
+            t._request = None
+            t.phase = HEAD
+        if t.phase == HEAD:
+            if not self._read_head(t, now):
+                return
+        if t.phase == BODY:
+            self._read_body(t, now)
+        if t.phase == DRAIN:
+            with self.lock:
+                drained = t._fill == 0
+            if drained:
+                self._finish(t, OK, t.received)
+
+    def _read_head(self, t, now):
+        port = self.port
+        while True:
+            # Bytes after the head go to the empty ring, so never take more
+            # than it holds.
+            chunk = port.recv(t._tls, min(MAX_HEAD + 1 - len(t._head_buf), len(t._ring)))
+            if chunk is None:
+                return False
+            if not chunk:
+                self._finish(t, ERR_TRUNCATED, len(t._head_buf))
+                return False
+            t.progress = now
+            t._head_buf += chunk
+            end = t._head_buf.find(b"\r\n\r\n")
+            if end < 0:
+                if len(t._head_buf) > MAX_HEAD:
+                    self._finish(t, ERR_PROTOCOL, 1)
+                    return False
+                continue
+            head = t._head_buf[:end]
+            rest = t._head_buf[end + 4 :]
+            t._head_buf = b""
+            code, detail = self._parse_head(t, head)
+            if code != OK:
+                self._finish(t, code, detail)
+                return False
+            t.phase = BODY
+            if rest:
+                self._push(t, rest)
+            if t.received >= t.length:
+                self._close_socket(t)
+                t.phase = DRAIN
+            return True
+
+    def _parse_head(self, t, head):
+        try:
+            text = head.decode()
+        except UnicodeError:
+            return ERR_PROTOCOL, 2
+        lines = text.split("\r\n")
+        status = lines[0].split(" ")
+        if len(status) < 2 or not status[0].startswith("HTTP/1."):
+            return ERR_PROTOCOL, 3
+        try:
+            t.status = int(status[1])
+        except ValueError:
+            return ERR_PROTOCOL, 4
+        if t.status != 200:
+            return ERR_HTTP, t.status
+        for line in lines[1:]:
+            i = line.find(":")
+            if i <= 0:
+                return ERR_PROTOCOL, 5
+            name = line[:i].strip().lower()
+            value = line[i + 1 :].strip()
+            if name == "transfer-encoding" and value.lower() != "identity":
+                return ERR_PROTOCOL, 6
+            if name == "content-encoding" and value.lower() != "identity":
+                return ERR_PROTOCOL, 7
+            if len(t.headers) < MAX_HEADERS:
+                t.headers[name] = value[:MAX_HEADER_VALUE]
+        length = t.headers.get("content-length")
+        if length is None:
+            return ERR_PROTOCOL, 8
+        try:
+            t.length = int(length)
+        except ValueError:
+            return ERR_PROTOCOL, 9
+        if t.length < 0:
+            return ERR_PROTOCOL, 9
+        return OK, 0
+
+    def _read_body(self, t, now):
+        port = self.port
+        while t.received < t.length:
+            with self.lock:
+                free = len(t._ring) - t._fill
+            if free == 0:
+                return  # backpressure: leave the bytes in TLS/lwIP
+            want = min(free, READ_STEP, t.length - t.received)
+            chunk = port.recv(t._tls, want)
+            if chunk is None:
+                return
+            if not chunk:
+                self._finish(t, ERR_TRUNCATED, t.received)
+                return
+            t.progress = now
+            self._push(t, chunk)
+        self._close_socket(t)
+        t.phase = DRAIN
+
+    def _push(self, t, data):
+        n = len(data)
+        if t.received + n > t.length:
+            n = t.length - t.received
+            data = data[:n]
+        with self.lock:
+            ring = t._ring
+            cap = len(ring)
+            if n > cap - t._fill:
+                raise NetError("ring overflow")  # cannot happen, reads are bounded
+            tail = (t._head + t._fill) % cap
+            first = min(n, cap - tail)
+            ring[tail : tail + first] = data[:first]
+            if first < n:
+                ring[0 : n - first] = data[first:]
+            t._fill += n
+            if t._fill > self.stats["buffer_peak"]:
+                self.stats["buffer_peak"] = t._fill
+        t.received += n
+
+    def _deliver(self, t):
+        """Posts at most one READABLE and the END event. A full queue is
+        retried at the next poll. A stale owner ends the transfer silently."""
+        if t.closed:
+            return
+        if t.owner == SYSTEM:
+            t._end_pending = False
+            return
+        slot, generation = t.owner
+        if t.phase != END:
+            with self.lock:
+                want = t._fill > 0 and not t._readable_posted
+            if want:
+                rc = self._post(slot, generation, EV_READABLE, t.id)
+                if rc == SV_OK:
+                    with self.lock:
+                        t._readable_posted = True
+                    self.stats["readable_posts"] += 1
+                elif rc in (SV_ERR_STALE, SV_ERR_STOPPING):
+                    self._finish(t, ERR_STOPPED, 0)
+                    self._forget(t)
+            return
+        if t._end_pending:
+            rc = self._post(slot, generation, EV_END, _end_arg(t.id, t.code))
+            if rc == SV_OK:
+                t._end_pending = False
+                self.stats["end_posts"] += 1
+            elif rc in (SV_ERR_STALE, SV_ERR_STOPPING):
+                t._end_pending = False
+                self._forget(t)
+
+    def _post(self, slot, generation, kind, arg):
+        rc = self.sv.post(slot, generation, kind, arg)
+        if rc == SV_OK:
+            self.stats["events_posted"] += 1
+        elif rc == SV_ERR_FULL:
+            self.stats["events_full"] += 1
+        elif rc in (SV_ERR_STALE, SV_ERR_STOPPING):
+            self.stats["events_stale"] += 1
+        return rc
+
+    def _count_socket(self, d):
+        s = self.stats
+        s["sockets_open"] += d
+        if s["sockets_open"] > s["sockets_peak"]:
+            s["sockets_peak"] = s["sockets_open"]
+
+    def _count_dns(self, d):
+        self.stats["dns_open"] += d
+
+    def _close_socket(self, t):
+        port = self.port
+        if t._tls is not None:
+            port.close(t._tls)
+            t._tls = None
+            if t._sock is not None:
+                # Closing the TLS object closes the socket it wraps.
+                t._sock = None
+                self._count_socket(-1)
+        if t._sock is not None:
+            port.close(t._sock)
+            t._sock = None
+            self._count_socket(-1)
+
+    def _finish(self, t, code, detail):
+        """The only way a transfer ends. Releases DNS, socket, TLS and the
+        buffer, records the code and queues END unless the end is silent."""
+        if t.phase == END:
+            if code not in SILENT:
+                self.stats["double_end"] += 1
+            return
+        if t._dns is not None:
+            self.port.dns_cancel(t._dns)
+            t._dns = None
+            self._count_dns(-1)
+        try:
+            self._close_socket(t)
+        except Exception:  # noqa: BLE001 - a failing close must not skip the end
+            t._tls = None
+            t._sock = None
+        with self.lock:
+            t.phase = END
+            t.code = code
+            t.detail = detail
+            t._fill = 0
+            t._head = 0
+            t._ring = bytearray(0)
+            t._end_pending = code not in SILENT and not t.closed
+        self.stats["ended"][code] += 1
+
+
+def parse_url(url):
+    """https://host[:port]/path -> (host, port, path). Raises ValueError."""
+    if not isinstance(url, str) or len(url) > MAX_URL:
+        raise ValueError("url")
+    prefix = "https://"
+    if not url.startswith(prefix):
+        raise ValueError("only https:// URLs")
+    rest = url[len(prefix) :]
+    i = rest.find("/")
+    if i < 0:
+        hostport, path = rest, "/"
+    else:
+        hostport, path = rest[:i], rest[i:]
+    port = 443
+    if hostport.startswith("["):
+        raise ValueError("IPv6 literals are not supported")
+    j = hostport.find(":")
+    if j >= 0:
+        try:
+            port = int(hostport[j + 1 :])
+        except ValueError:
+            raise ValueError("port")
+        hostport = hostport[:j]
+    if not 0 < port < 65536:
+        raise ValueError("port")
+    host = hostport.lower()
+    if not host or len(host) > 253:
+        raise ValueError("host")
+    for c in host:
+        if not (("a" <= c <= "z") or ("0" <= c <= "9") or c in ".-"):
+            raise ValueError("host")
+    for c in path:
+        if ord(c) <= 0x20 or ord(c) >= 0x7F:
+            raise ValueError("path")
+    return host, port, path

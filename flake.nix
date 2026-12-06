@@ -69,6 +69,8 @@
           experiment = import ./experiment/tufty2350 { inherit pkgs rust reference; };
           # Task P02. A separate bench image. The default package stays the LED build.
           boardServices = import ./experiment/board-services { inherit pkgs reference; };
+          # Task P07. The P04 image plus the network service.
+          networkService = import ./experiment/network-service { inherit pkgs experiment; };
         in
         {
           inherit
@@ -78,6 +80,7 @@
             reference
             experiment
             boardServices
+            networkService
             ;
           shell = pkgs.mkShellNoCC {
             packages = tools ++ hostTools;
@@ -93,6 +96,7 @@
         tufty2350-reference = project.${system}.reference;
         tufty2350-p04-experiment = project.${system}.experiment;
         tufty2350-boardtest = project.${system}.boardServices.firmware;
+        tufty2350-p07-experiment = project.${system}.networkService.image;
       });
       devShells = perSystem (system: {
         default = project.${system}.shell;
@@ -108,10 +112,13 @@
             reference
             experiment
             boardServices
+            networkService
             ;
         in
         {
           board-services-tests = boardServices.hostTests;
+          network-service-tests = networkService.hostTests;
+          tufty2350-p07-experiment = networkService.check;
           tufty2350-boardtest = boardServices.check;
           # Host unit tests for the device-independent supervisor. A separate
           # native build, so the firmware package and its inputs are unchanged.
