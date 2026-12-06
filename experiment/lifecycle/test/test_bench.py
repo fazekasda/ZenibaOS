@@ -264,6 +264,75 @@ class Bench(unittest.TestCase):
         self.ok("install")
         self.assertIn("no verified restore", self.stops("finish"))
 
+    def test_failed_restore_preflight_is_no_success(self):
+        """record, install, a verified restore, then a restore naming a
+        capture that does not exist: the second restore stops before it
+        touches the badge, but finish must not take the first success for
+        it. cd397df ran this sequence as 0, 0, 0, 1, 0 and deleted the
+        backups."""
+        self.owner_provisioning()
+        before = self.snapshot()
+        run = self.capture("p08-run1.log", "P08       4 ms SETUP wrote 16 package files under /p08-44444444")
+        codes = []
+        for args in (("record",), ("install",), ("restore", run), ("restore", str(self.captures / "missing.log")),
+                     ("finish",)):
+            codes.append(self.bench_sh(*args).returncode)
+        self.assertEqual(codes, [0, 0, 0, 1, 1])
+        self.assertIn("not found", self.output[3])
+        self.assertIn("no verified restore", self.output[4])
+        self.assertFalse((self.bench / "restored").exists())
+        self.assertEqual((self.bench / "original-zeniba-net.json").read_bytes(), OWNER_KEY)
+        self.assertEqual((self.bench / "original-zeniba-ca.der").read_bytes(), OWNER_CA)
+        self.assertTrue((self.bench / "littlefs" / "main.py").is_file())
+        # Recovery: a restore with the right capture, then finish.
+        (self.badge / "p08-44444444").mkdir()
+        self.assertIn("/p08-44444444 deleted", self.ok("restore", run))
+        self.assertEqual(self.snapshot(), before)
+        self.ok("finish")
+        self.assertFalse(self.bench.exists())
+
+    def test_every_stopped_install_or_restore_voids_the_last_success(self):
+        """Each check install and restore make before touching the badge,
+        failing after a verified restore: finish refuses until a restore
+        succeeds again."""
+        self.owner_provisioning()
+        before = self.snapshot()
+        self.ok("record")
+        self.ok("install")
+        run = self.capture("r.log", "x")
+        self.ok("restore", run)
+
+        def bench_file_missing():
+            (self.bench / "zeniba-ca.der").rename(self.bench / "ca.held")
+            return lambda: (self.bench / "ca.held").rename(self.bench / "zeniba-ca.der")
+
+        def bench_open():
+            os.chmod(self.bench, 0o755)
+            return lambda: os.chmod(self.bench, 0o700)
+
+        def original_missing():
+            (self.bench / "original-zeniba-net.json").rename(self.bench / "net.held")
+            return lambda: (self.bench / "net.held").rename(self.bench / "original-zeniba-net.json")
+
+        cases = (
+            (("install",), bench_file_missing, "is missing"),
+            (("install",), original_missing, "no original copy exists"),
+            (("install",), bench_open, "mode 700"),
+            (("restore", str(self.captures / "missing.log")), lambda: (lambda: None), "not found"),
+            (("restore", run), bench_open, "mode 700"),
+        )
+        for args, breaks, why in cases:
+            with self.subTest(args=args, why=why):
+                mend = breaks()
+                self.assertIn(why, self.stops(*args))
+                mend()
+                self.assertFalse((self.bench / "restored").exists())
+                self.assertIn("no verified restore", self.stops("finish"))
+                self.ok("restore", run)
+                self.assertEqual(self.snapshot(), before)
+        self.ok("finish")
+        self.assertFalse(self.bench.exists())
+
     def test_missing_capture_and_open_directory(self):
         self.ok("record")
         self.assertIn("not found", self.stops("restore", str(self.captures / "missing.log")))

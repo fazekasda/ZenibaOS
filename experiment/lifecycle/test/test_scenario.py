@@ -323,6 +323,9 @@ class Run:
             self.sv.stop(0, old, reason=4)
             self.step()
         g = self.sv.launch_foreground(ref)
+        # The badge waits for the instance to run, which records its started
+        # notice, before fg_started.
+        self.step()
         self.fg_gen = g
         self.fg_out = self.sv.instances[0].OUT if kind == "buttons" else None
         self.fg_last = None
@@ -331,6 +334,7 @@ class Run:
 
     def start_worker(self, name, size, pause_ms):
         g = self.sv.spawn_worker(apps.WORKER)
+        self.step()
         request = "%s-%s" % (self.run_id, name)
         url = "https://zeniba-fixture.test:%d/paced/%s?size=%d&seed=zenibaos&first_pause_ms=%d" % (
             self.https_port, request, size, pause_ms)
@@ -413,6 +417,9 @@ class HostScenario(unittest.TestCase):
         self.assertEqual(r.svc.active(), 0)
         self.assertEqual(r.sv.operations(1), 0)
         self.assertEqual(r.port.open_sockets, set())
+        # The badge stops the worker at the end of the scenario.
+        r.sv.stop(1, wk)
+        r.step()
 
         # The correlator agrees with the server's log.
         r.log("END run=%s" % r.run_id)
@@ -435,7 +442,7 @@ class HostScenario(unittest.TestCase):
         for name in ("fixture-session", "fixture-monotonic", "run-requests", "replace-server-request",
                      "replace-server-first-chunk", "replace-server-pause", "replace-server-terminal",
                      "replace-server-order", "replace-causal-order", "fixture-common-offset",
-                     "replace-server-paused-across-input", "replace-link-counters-unchanged"):
+                     "replace-server-paused-across-input", "replace-link-counters-unchanged", "replace-lifecycle"):
             self.assertIn(name, names)
         EVIDENCE.mkdir(exist_ok=True)
         (EVIDENCE / "host-replace.log").write_text("\n".join(r.lines) + "\n")

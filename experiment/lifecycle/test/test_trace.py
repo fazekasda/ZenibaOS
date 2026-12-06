@@ -41,15 +41,29 @@ W2 = {"gen": 2, "token": "12345678"}  # all digits: must stay a text token
 W3 = {"gen": 3, "token": "11223344"}
 
 
+def _n(t, slot, gen, reason, kind="stopped", cls=0, line=0):
+    return (t, tr.NOTICE, {"kind": kind, "slot": slot, "gen": gen, "reason": reason, "cls": cls, "line": line})
+
+
+# The traces below hold every event zeniba_p08.py records on a passing run,
+# runtime notices included: a started notice before each fg_started,
+# worker_started and worker_reclaimed, the foreground the previous scenario
+# left stopped as replaced by the next launch, each scenario's worker
+# stopped at its end and the last clock stopped when the run ends.
+
+
 def good_trace():
     return [
         (1_000_000, tr.LINK_UP, {"joins": 1, "link_lost": 0, "state": "up"}),
+        _n(1_005_000, 0, 1, "-", "started"),
         (1_010_000, tr.FG_STARTED, {"gen": 1, "app": "clock"}),
+        _n(1_015_000, 1, 1, "-", "started"),
         (1_020_000, tr.WORKER_STARTED, dict(W1)),
         (1_021_000, tr.OPEN, dict(W1, request=REQUEST, op=1)),
         (1_175_000, tr.FIRST_BYTES, dict(W1, bytes=512)),
         (1_180_000, tr.REPLACE, {"from_gen": 1, "app": "buttons"}),
-        (1_190_000, tr.NOTICE, {"kind": "stopped", "slot": 0, "gen": 1, "reason": "replaced", "cls": 0, "line": 0}),
+        _n(1_190_000, 0, 1, "replaced"),
+        _n(1_195_000, 0, 2, "-", "started"),
         (1_200_000, tr.FG_STARTED, {"gen": 2, "app": "buttons"}),
         (4_000_000, tr.PRESS, {"seq": 1, "mask": 16, "synthetic": 0}),
         (4_004_000, tr.INPUT_HANDLED, {"gen": 2, "seq": 1}),
@@ -58,54 +72,70 @@ def good_trace():
         (22_700_000, tr.SERVER_COUNT, {"request": REQUEST, "count": 1}),
         (22_800_000, tr.LINK_CHECK, {"joins": 1, "link_lost": 0, "state": "up", "samples": 4000, "down": 0,
                                      "gap_us": 9000}),
+        _n(22_900_000, 1, 1, "requested"),
     ]
 
 
 def raise_trace():
     return [
+        _n(24_990_000, 0, 2, "replaced"),
+        _n(24_995_000, 0, 3, "-", "started"),
         (25_000_000, tr.FG_STARTED, {"gen": 3, "app": "raiser"}),
+        _n(25_005_000, 1, 2, "-", "started"),
         (25_010_000, tr.WORKER_STARTED, dict(W2)),
         (25_011_000, tr.OPEN, dict(W2, request=RAISE_REQUEST, op=2)),
         (25_120_000, tr.FIRST_BYTES, dict(W2, bytes=512)),
-        (25_300_000, tr.NOTICE, {"kind": "stopped", "slot": 0, "gen": 3, "reason": "raised", "cls": 6, "line": 9}),
+        _n(25_300_000, 0, 3, "raised", cls=6, line=9),
         (30_410_000, tr.FINAL_BYTES, dict(W2, bytes=65536, code=0)),
         (30_411_000, tr.DIGEST, dict(W2, sha=DIGEST, ok=1, header_ok=1)),
         (30_600_000, tr.SERVER_COUNT, {"request": RAISE_REQUEST, "count": 1}),
+        _n(30_650_000, 0, 4, "-", "started"),
         (30_700_000, tr.FG_STARTED, {"gen": 4, "app": "clock"}),
+        _n(30_800_000, 1, 2, "requested"),
     ]
 
 
 def owned_trace():
     return [
+        _n(39_990_000, 0, 4, "replaced"),
+        _n(39_995_000, 0, 5, "-", "started"),
         (40_000_000, tr.FG_STARTED, {"gen": 5, "app": "owner"}),
+        _n(40_050_000, 1, 3, "-", "started"),
         (40_100_000, tr.WORKER_STARTED, dict(W3)),
         (40_101_000, tr.OPEN, dict(W3, request=OWNED_REQUEST, op=3)),
         (40_220_000, tr.FIRST_BYTES, dict(W3, bytes=512)),
         (41_000_000, tr.REPLACE, {"from_gen": 5, "app": "clock"}),
-        (41_040_000, tr.NOTICE, {"kind": "stopped", "slot": 0, "gen": 5, "reason": "replaced", "cls": 0, "line": 0}),
+        _n(41_040_000, 0, 5, "replaced"),
+        _n(41_045_000, 1, 3, "owner-stopped"),
+        _n(41_048_000, 0, 6, "-", "started"),
         (41_050_000, tr.FG_STARTED, {"gen": 6, "app": "clock"}),
-        (41_060_000, tr.NOTICE, {"kind": "stopped", "slot": 1, "gen": 3, "reason": "owner-stopped", "cls": 0,
-                                 "line": 0}),
+        _n(41_390_000, 1, 4, "-", "started"),
         (41_400_000, tr.WORKER_RECLAIMED, {"gen": 4}),
         (41_700_000, tr.SERVER_COUNT, {"request": OWNED_REQUEST, "count": 1}),
+        _n(41_800_000, 1, 4, "requested"),
     ]
 
 
 def badboot_trace():
     return [
-        (45_100_000, tr.NOTICE, {"kind": "stopped", "slot": 1, "gen": 5, "reason": "start-failed", "cls": 6,
-                                 "line": 2}),
+        _n(45_100_000, 1, 5, "start-failed", cls=6, line=2),
+        _n(47_690_000, 1, 6, "-", "started"),
         (47_700_000, tr.WORKER_RECLAIMED, {"gen": 6}),
+        _n(47_800_000, 1, 6, "requested"),
     ]
 
 
 def home_trace():
     return [
+        _n(49_990_000, 0, 6, "replaced"),
+        _n(49_995_000, 0, 7, "-", "started"),
         (50_000_000, tr.FG_STARTED, {"gen": 7, "app": "long"}),
         (51_000_000, tr.HOME_PRESS, {"synthetic": 0}),
         (52_600_000, tr.HOME_TAKEN, {"gen": 7}),
-        (53_190_000, tr.NOTICE, {"kind": "stopped", "slot": 0, "gen": 7, "reason": "replaced", "cls": 0, "line": 0}),
+        _n(53_190_000, 0, 7, "replaced"),
+        _n(53_195_000, 0, 8, "-", "started"),
         (53_200_000, tr.FG_STARTED, {"gen": 8, "app": "clock"}),
+        _n(53_300_000, 0, 8, "requested"),
     ]
 
 
@@ -395,8 +425,8 @@ class Correlate(unittest.TestCase):
         server = server_log() + server_log(run=other, session="fedcba9876543210")
         checks, _ = analyse(spliced, server)
         self.assertEqual(failures(checks), [
-            "fixture-common-offset", "owned-causal-order", "owned-identity", "raise-causal-order", "raise-identity",
-            "replace-server-paused-across-input"])
+            "fixture-common-offset", "owned-causal-order", "owned-identity", "owned-lifecycle", "raise-causal-order",
+            "raise-identity", "raise-lifecycle", "replace-server-paused-across-input"])
 
     def test_fixture_records_from_two_sessions_fail(self):
         """The raise request logged by a restarted fixture: its times count
@@ -648,32 +678,30 @@ class BadgeRecords(unittest.TestCase):
             self.assertIn("home-identity", failures(checks), trace)
 
     def test_owned_child_stops_during_its_download(self):
-        def moved(t_new):
-            return sorted([(t_new, n, f) if n == tr.NOTICE and f["slot"] == 1 else (t, n, f)
-                           for t, n, f in owned_trace()], key=lambda e: e[0])
+        def moved_child(t_new):
+            return moved(owned_trace(), tr.NOTICE, t_new, reason="owner-stopped")
 
         # Stopped before its first bytes, or before its owner was replaced.
         for t_new in (40_200_000, 40_900_000):
-            checks, _ = analyse(badge_log(traces={"owned": lambda t_new=t_new: moved(t_new)}))
-            self.assertEqual(failures(checks), ["owned-identity"], t_new)
+            checks, _ = analyse(badge_log(traces={"owned": lambda t_new=t_new: moved_child(t_new)}))
+            self.assertEqual(failures(checks), ["owned-identity", "owned-lifecycle"], t_new)
         # The owner's own stop is missing, or has another reason.
-        for trace in ([e for e in owned_trace() if not (e[1] == tr.NOTICE and e[2]["slot"] == 0)],
-                      [(t, n, dict(f, reason="raised") if n == tr.NOTICE and f["slot"] == 0 else f)
-                       for t, n, f in owned_trace()]):
+        for trace in (without(owned_trace(), tr.NOTICE, slot=0, gen=5, kind="stopped"),
+                      edit_one(owned_trace(), tr.NOTICE, {"slot": 0, "gen": 5, "kind": "stopped"}, reason="raised")):
             checks, _ = analyse(badge_log(traces={"owned": lambda trace=trace: trace}))
-            self.assertEqual(failures(checks), ["owned-identity"])
+            self.assertEqual(failures(checks), ["owned-identity", "owned-lifecycle"])
 
     def test_scenarios_follow_one_another(self):
         # badboot recorded before owned's last event.
         early = [(t - 4_000_000, n, f) for t, n, f in badboot_trace()]
         self.only(badge_log(traces={"badboot": lambda: early}), "scenario-boundaries")
-        # badboot's failed worker reuses an older generation.
-        old_gen = [(t, n, dict(f, gen=4) if n == tr.NOTICE else f) for t, n, f in badboot_trace()]
-        self.only(badge_log(traces={"badboot": lambda: old_gen}), "scenario-boundaries")
+        # badboot's failed worker reuses an older generation: owned's
+        # reclaimed worker's.
+        old_gen = edit_one(badboot_trace(), tr.NOTICE, {"reason": "start-failed"}, gen=4)
+        self.only(badge_log(traces={"badboot": lambda: old_gen}), "scenario-boundaries", "badboot-lifecycle")
         # home starts a foreground generation that raise already used.
-        home = [(t, n, dict(f, gen=3) if n == tr.FG_STARTED and f["app"] == "long" else f) for t, n, f in home_trace()]
-        home = [(t, n, dict(f, gen=3) if n in (tr.HOME_TAKEN, tr.NOTICE) else f) for t, n, f in home]
-        self.only(badge_log(traces={"home": lambda: home}), "scenario-boundaries")
+        home = [(t, n, dict(f, gen=3) if f.get("gen") == 7 else f) for t, n, f in home_trace()]
+        self.only(badge_log(traces={"home": lambda: home}), "scenario-boundaries", "home-lifecycle")
         # An empty badboot scenario.
         checks, _ = analyse(badge_log(traces={"badboot": lambda: []}))
         self.assertEqual(sorted(set(failures(checks)) & {"scenario-boundaries", "badboot-identity"}),
@@ -683,7 +711,7 @@ class BadgeRecords(unittest.TestCase):
         trace = badboot_trace() + [(46_000_000, tr.NOTICE, {"kind": "stopped", "slot": 0, "gen": 6,
                                                             "reason": "raised", "cls": 6, "line": 1})]
         checks, _ = analyse(badge_log(traces={"badboot": lambda: sorted(trace, key=lambda e: e[0])}))
-        self.assertEqual(failures(checks), ["badboot-identity"])
+        self.assertEqual(failures(checks), ["badboot-identity", "badboot-lifecycle"])
 
 
 def notice(t, slot, gen, reason, kind="stopped"):
@@ -695,6 +723,13 @@ def without(trace, name, **match):
     hits = [e for e in trace if e[1] == name and all(e[2].get(k) == v for k, v in match.items())]
     assert len(hits) == 1, hits
     return [e for e in trace if e is not hits[0]]
+
+
+def edit_one(trace, name, match, **fields):
+    """The trace with the one event that matches edited."""
+    hits = [e for e in trace if e[1] == name and all(e[2].get(k) == v for k, v in match.items())]
+    assert len(hits) == 1, hits
+    return [(e[0], e[1], dict(e[2], **fields)) if e is hits[0] else e for e in trace]
 
 
 def moved(trace, name, t_new, **match):
@@ -715,74 +750,75 @@ class CausalRecords(unittest.TestCase):
     def test_untouched_run_passes(self):
         self.assertEqual(failures(analyse()[0]), [])
 
-    def test_runtime_notices_are_allowed(self):
-        """What the runtime also reports on a real run: started notices for
-        every instance, the previous scenario's foreground stopped as
-        replaced by this one's first launch, and the worker stopped when a
-        scenario ends."""
-        extra = {
-            "replace": [notice(1_005_000, 0, 1, "-", "started"), notice(1_015_000, 1, 1, "-", "started"),
-                        notice(1_195_000, 0, 2, "-", "started"), notice(22_900_000, 1, 1, "requested")],
-            "raise": [notice(24_990_000, 0, 2, "replaced"), notice(24_995_000, 0, 3, "-", "started"),
-                      notice(25_005_000, 1, 2, "-", "started"), notice(30_800_000, 1, 2, "requested")],
-            "owned": [notice(39_990_000, 0, 4, "replaced"), notice(40_050_000, 1, 3, "-", "started"),
-                      notice(41_800_000, 1, 4, "requested")],
-            "badboot": [notice(47_800_000, 1, 6, "requested")],
-            "home": [notice(49_990_000, 0, 6, "replaced"), notice(53_195_000, 0, 8, "-", "started")],
-        }
-        traces = dict((s, lambda s=s: sorted(TRACES[s]() + extra[s], key=lambda e: e[0])) for s in extra)
-        self.assertEqual(failures(analyse(badge_log(traces=traces))[0]), [])
+    def test_every_scripted_record_is_required(self):
+        """Each system-loop record of a scenario, runtime notices included,
+        removed one at a time: that scenario's lifecycle fails."""
+        for scenario, make in TRACES.items():
+            trace = make()
+            for e in trace:
+                if e[1] not in correlate.SCRIPTED:
+                    continue
+                less = [x for x in trace if x is not e]
+                self.assertIn("%s-lifecycle" % scenario, self.fails(scenario, less), (scenario, e))
 
     def test_replace_records(self):
-        stop = {"slot": 0, "gen": 1}
+        stop = {"slot": 0, "gen": 1, "kind": "stopped"}
         cases = {
             "no replaced notice": without(good_trace(), tr.NOTICE, **stop),
-            "notice reason": edit(good_trace(), tr.NOTICE, reason="raised"),
+            "notice reason": edit_one(good_trace(), tr.NOTICE, stop, reason="raised"),
             "notice before replace": moved(good_trace(), tr.NOTICE, 1_177_000, **stop),
             "notice after new foreground": moved(good_trace(), tr.NOTICE, 1_300_000, **stop),
-            "two notices": sorted(good_trace() + [notice(1_195_000, 0, 1, "replaced")], key=lambda e: e[0]),
+            "two notices": sorted(good_trace() + [notice(1_192_000, 0, 1, "replaced")], key=lambda e: e[0]),
         }
         for what, trace in cases.items():
-            self.assertEqual(self.fails("replace", trace), ["replace-replaced-notice"], what)
+            self.assertEqual(self.fails("replace", trace), ["replace-lifecycle", "replace-replaced-notice"], what)
+        worker_stop = {"slot": 1, "gen": 1, "kind": "stopped"}
         cases = {
             "count before digest": moved(good_trace(), tr.SERVER_COUNT, 22_430_500),
             "link check before count": moved(good_trace(), tr.LINK_CHECK, 22_650_000),
-            "worker stopped before link check": sorted(good_trace() + [notice(22_750_000, 1, 1, "requested")],
-                                                       key=lambda e: e[0]),
+            "worker stopped before link check": moved(good_trace(), tr.NOTICE, 22_750_000, **worker_stop),
             "new foreground stopped": sorted(good_trace() + [notice(22_750_000, 0, 2, "raised")],
                                              key=lambda e: e[0]),
         }
         for what, trace in cases.items():
-            self.assertEqual(self.fails("replace", trace), ["replace-end-order"], what)
+            self.assertEqual(self.fails("replace", trace), ["replace-end-order", "replace-lifecycle"], what)
 
     def test_raise_records(self):
+        raised = {"slot": 0, "gen": 3, "kind": "stopped"}
+        both = ["raise-identity", "raise-lifecycle"]
         cases = {
-            "digest before final bytes": moved(raise_trace(), tr.DIGEST, 30_405_000),
-            "clock before the count": moved(raise_trace(), tr.FG_STARTED, 30_500_000, app="clock"),
-            "count before the digest": moved(raise_trace(), tr.SERVER_COUNT, 30_410_500),
-            "count missing": without(raise_trace(), tr.SERVER_COUNT),
-            "count of another request": edit(raise_trace(), tr.SERVER_COUNT, request=REQUEST),
-            "two counts": sorted(raise_trace() + [(30_650_000, tr.SERVER_COUNT, {"request": RAISE_REQUEST,
+            # The worker's final bytes carry its own timestamp, so only the
+            # identity check sees this one.
+            "digest before final bytes": (moved(raise_trace(), tr.DIGEST, 30_405_000), ["raise-identity"]),
+            "clock before the count": (moved(raise_trace(), tr.FG_STARTED, 30_500_000, app="clock"), both),
+            "count before the digest": (moved(raise_trace(), tr.SERVER_COUNT, 30_410_500), both),
+            "count missing": (without(raise_trace(), tr.SERVER_COUNT), both),
+            "count of another request": (edit(raise_trace(), tr.SERVER_COUNT, request=REQUEST), both),
+            "two counts": (sorted(raise_trace() + [(30_620_000, tr.SERVER_COUNT, {"request": RAISE_REQUEST,
                                                                                   "count": 1})],
-                                 key=lambda e: e[0]),
-            "raised notice missing": without(raise_trace(), tr.NOTICE),
-            "raised notice twice": sorted(raise_trace() + [notice(25_400_000, 0, 3, "raised")], key=lambda e: e[0]),
-            "worker before raiser": moved(raise_trace(), tr.WORKER_STARTED, 24_990_000),
-            "worker stopped before the clock": sorted(raise_trace() + [notice(30_650_000, 1, 2, "requested")],
-                                                      key=lambda e: e[0]),
-            "a replace event": sorted(raise_trace() + [(25_200_000, tr.REPLACE, {"from_gen": 3, "app": "clock"})],
-                                      key=lambda e: e[0]),
+                                  key=lambda e: e[0]), both),
+            "raised notice missing": (without(raise_trace(), tr.NOTICE, **raised), both),
+            "raised notice twice": (sorted(raise_trace() + [notice(25_400_000, 0, 3, "raised")],
+                                           key=lambda e: e[0]), both),
+            "worker before raiser": (moved(raise_trace(), tr.WORKER_STARTED, 24_990_000), both),
+            "worker stopped before the clock": (moved(raise_trace(), tr.NOTICE, 30_620_000, slot=1, gen=2,
+                                                      kind="stopped"), both),
+            "a replace event": (sorted(raise_trace() + [(25_200_000, tr.REPLACE, {"from_gen": 3, "app": "clock"})],
+                                       key=lambda e: e[0]), both),
         }
-        for what, trace in cases.items():
-            self.assertEqual(self.fails("raise", trace), ["raise-identity"], what)
+        for what, (trace, want) in cases.items():
+            self.assertEqual(self.fails("raise", trace), want, what)
 
     def test_owned_records(self):
+        owner = {"slot": 0, "gen": 5, "kind": "stopped"}
+        child = {"slot": 1, "gen": 3, "kind": "stopped"}
+        both = ["owned-identity", "owned-lifecycle"]
         cases = {
-            "owner notice missing": without(owned_trace(), tr.NOTICE, slot=0),
-            "owner notice after the clock": moved(owned_trace(), tr.NOTICE, 41_055_000, slot=0),
-            "owner notice before replace": moved(owned_trace(), tr.NOTICE, 40_990_000, slot=0),
-            "child notice missing": without(owned_trace(), tr.NOTICE, slot=1),
-            "child notice twice": sorted(owned_trace() + [notice(41_070_000, 1, 3, "owner-stopped")],
+            "owner notice missing": without(owned_trace(), tr.NOTICE, **owner),
+            "owner notice after the clock": moved(owned_trace(), tr.NOTICE, 41_055_000, **owner),
+            "owner notice before replace": moved(owned_trace(), tr.NOTICE, 40_990_000, **owner),
+            "child notice missing": without(owned_trace(), tr.NOTICE, **child),
+            "child notice twice": sorted(owned_trace() + [notice(41_046_000, 1, 3, "owner-stopped")],
                                          key=lambda e: e[0]),
             "count before reclaim": moved(owned_trace(), tr.SERVER_COUNT, 41_300_000),
             "count missing": without(owned_trace(), tr.SERVER_COUNT),
@@ -791,7 +827,7 @@ class CausalRecords(unittest.TestCase):
             "replace of another generation": edit(owned_trace(), tr.REPLACE, from_gen=4),
         }
         for what, trace in cases.items():
-            self.assertEqual(self.fails("owned", trace), ["owned-identity"], what)
+            self.assertEqual(self.fails("owned", trace), both, what)
 
     def test_badboot_and_home_records(self):
         cases = {
@@ -801,14 +837,128 @@ class CausalRecords(unittest.TestCase):
             "a server count": badboot_trace() + [(47_750_000, tr.SERVER_COUNT, {"request": REQUEST, "count": 1})],
         }
         for what, trace in cases.items():
-            self.assertIn("badboot-identity", self.fails("badboot", trace), what)
+            self.assertEqual(self.fails("badboot", trace), ["badboot-identity", "badboot-lifecycle"], what)
         cases = {
-            "held stop twice": sorted(home_trace() + [notice(53_195_000, 0, 7, "replaced")], key=lambda e: e[0]),
+            "held stop twice": sorted(home_trace() + [notice(53_192_000, 0, 7, "replaced")], key=lambda e: e[0]),
             "clock before the stop": moved(home_trace(), tr.FG_STARTED, 53_100_000, app="clock"),
             "home taken missing": without(home_trace(), tr.HOME_TAKEN),
         }
         for what, trace in cases.items():
-            self.assertIn("home-identity", self.fails("home", trace), what)
+            self.assertEqual(self.fails("home", trace), ["home-identity", "home-lifecycle"], what)
+
+
+class Lifecycle(unittest.TestCase):
+    """The foreground and worker transitions zeniba_p08.py and the
+    supervisor produce, across scenario boundaries. The first three cases
+    are the independent review's mutations of cd397df, which passed it."""
+
+    def fails(self, **traces):
+        checks, _ = analyse(badge_log(traces=dict((s, lambda t=t: t) for s, t in traces.items())))
+        return failures(checks)
+
+    def test_review_owned_clock_after_reclaim_and_count(self):
+        # The owned scenario's clock recorded after the worker reclaim and
+        # the server count, re-sorted or left in file order.
+        late = moved(owned_trace(), tr.FG_STARTED, 41_800_000, app="clock")
+        self.assertEqual(self.fails(owned=late), ["owned-lifecycle"])
+        in_place = [(41_800_000, n, f) if n == tr.FG_STARTED and f["app"] == "clock" else (t, n, f)
+                    for t, n, f in owned_trace()]
+        self.assertEqual(self.fails(owned=in_place), ["owned-lifecycle"])
+        self.assertIn("time-falls", detail(analyse(badge_log(traces={"owned": lambda: in_place}))[0],
+                                           "owned-lifecycle"))
+
+    def test_review_owned_clock_raised_at_the_end(self):
+        trace = owned_trace() + [notice(41_900_000, 0, 6, "raised")]
+        self.assertEqual(self.fails(owned=trace), ["owned-lifecycle"])
+        trace = owned_trace() + [(41_900_000, tr.NOTICE, {"kind": "stopped", "slot": 0, "gen": 6, "reason": "raised",
+                                                          "cls": 6, "line": 3})]
+        self.assertEqual(self.fails(owned=trace), ["owned-lifecycle"])
+
+    def test_review_replace_after_the_last_home_clock(self):
+        for t in (53_250_000, 53_400_000):
+            trace = sorted(home_trace() + [(t, tr.REPLACE, {"from_gen": 8, "app": "buttons"})], key=lambda e: e[0])
+            self.assertEqual(self.fails(home=trace), ["home-lifecycle"], t)
+
+    def test_home_end(self):
+        end = {"slot": 0, "gen": 8, "kind": "stopped"}
+        cases = {
+            "last clock never stopped": without(home_trace(), tr.NOTICE, **end),
+            "last clock replaced": edit_one(home_trace(), tr.NOTICE, end, reason="replaced"),
+            "last clock raised": edit_one(home_trace(), tr.NOTICE, end, reason="raised", cls=6, line=4),
+            "a foreground after the end": home_trace() + [notice(53_400_000, 0, 9, "-", "started"),
+                                                          (53_410_000, tr.FG_STARTED, {"gen": 9, "app": "clock"})],
+            "a worker after the end": home_trace() + [notice(53_400_000, 1, 7, "-", "started")],
+            "home taken twice": sorted(home_trace() + [(52_700_000, tr.HOME_TAKEN, {"gen": 7})], key=lambda e: e[0]),
+        }
+        for what, trace in cases.items():
+            self.assertIn("home-lifecycle", self.fails(home=trace), what)
+
+    def test_owned_to_badboot_to_home(self):
+        """badboot leaves owned's clock running and home replaces exactly
+        that one."""
+        incoming = {"slot": 0, "kind": "stopped", "reason": "replaced", "gen": 6}
+        cases = {
+            "badboot restarts the clock": (sorted(badboot_trace() + [
+                notice(45_000_000, 0, 6, "replaced"), notice(45_010_000, 0, 7, "-", "started"),
+                (45_020_000, tr.FG_STARTED, {"gen": 7, "app": "clock"})], key=lambda e: e[0]), "badboot"),
+            "badboot stops the clock": (sorted(badboot_trace() + [notice(46_000_000, 0, 6, "requested")],
+                                               key=lambda e: e[0]), "badboot"),
+            "home stops another generation": (edit_one(home_trace(), tr.NOTICE, incoming, gen=5), "home"),
+            "home stops nothing": (without(home_trace(), tr.NOTICE, **incoming), "home"),
+        }
+        for what, (trace, scenario) in cases.items():
+            self.assertIn("%s-lifecycle" % scenario, self.fails(**{scenario: trace}), what)
+        # The owned clock already stopped as raised, home has nothing to
+        # replace: both scenarios fail.
+        owned = owned_trace() + [(41_900_000, tr.NOTICE, {"kind": "stopped", "slot": 0, "gen": 6,
+                                                          "reason": "raised", "cls": 6, "line": 3})]
+        home = without(home_trace(), tr.NOTICE, **incoming)
+        got = self.fails(owned=owned, home=home)
+        self.assertIn("owned-lifecycle", got)
+        self.assertIn("home-lifecycle", got)
+
+    def test_scenario_handover(self):
+        """Each scenario starts by stopping the foreground the previous
+        one left, by generation."""
+        cases = {
+            "raise stops the clock instead of the buttons": (
+                "raise", edit_one(raise_trace(), tr.NOTICE, {"slot": 0, "gen": 2}, gen=1)),
+            "raise stops nothing": ("raise", without(raise_trace(), tr.NOTICE, slot=0, gen=2)),
+            "owned stops the raiser": ("owned", edit_one(owned_trace(), tr.NOTICE, {"slot": 0, "gen": 4}, gen=3)),
+            "replace's worker still running into raise": (
+                "replace", without(good_trace(), tr.NOTICE, slot=1, gen=1, kind="stopped")),
+            "a failed launch": ("raise", sorted(raise_trace() + [(25_001_000, tr.FG_FAILED, {"app": "clock"})],
+                                                key=lambda e: e[0])),
+            "a stray started notice": ("badboot", sorted(badboot_trace() + [notice(46_000_000, 1, 9, "-", "started")],
+                                                         key=lambda e: e[0])),
+        }
+        for what, (scenario, trace) in cases.items():
+            self.assertIn("%s-lifecycle" % scenario, self.fails(**{scenario: trace}), what)
+
+    def test_firmware_interleavings_pass(self):
+        """What the supervisor may order either way: the owned child's
+        started notice before its owner's, and the child's stop before its
+        owner's."""
+        trace = owned_trace()
+        trace = moved(trace, tr.NOTICE, 39_993_000, slot=1, gen=3, kind="started")
+        trace = moved(trace, tr.NOTICE, 41_030_000, slot=1, gen=3, kind="stopped")
+        self.assertEqual(self.fails(owned=trace), [])
+
+    def test_badboot_without_network_launches_its_clock(self):
+        """Without provisioning zeniba_p08.py runs badboot and home only, and
+        badboot launches the clock itself."""
+        badboot = [notice(45_000_000, 0, 1, "-", "started"), (45_010_000, tr.FG_STARTED, {"gen": 1, "app": "clock"}),
+                   notice(45_100_000, 1, 1, "start-failed"), notice(47_690_000, 1, 2, "-", "started"),
+                   (47_700_000, tr.WORKER_RECLAIMED, {"gen": 2}), notice(47_800_000, 1, 2, "requested")]
+        badboot[2] = (45_100_000, tr.NOTICE, dict(badboot[2][2], cls=6, line=2))
+        home = [(t, n, dict(f, gen=f["gen"] - 5) if n in (tr.NOTICE, tr.FG_STARTED, tr.HOME_TAKEN)
+                 and f.get("slot", 0) == 0 else f) for t, n, f in home_trace()]
+        scenarios = ("badboot", "home")
+        checks, _ = analyse(badge_log(scenarios=scenarios, traces={"badboot": lambda: badboot, "home": lambda: home}),
+                            scenarios=scenarios)
+        self.assertEqual([n for n in failures(checks) if n.endswith("-lifecycle")], [])
+        self.assertEqual([n for n, _ok, _d in checks if n.endswith("-lifecycle")],
+                         ["badboot-lifecycle", "home-lifecycle"])
 
 
 class FixturePhysics(unittest.TestCase):

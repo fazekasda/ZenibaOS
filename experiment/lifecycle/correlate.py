@@ -16,7 +16,10 @@ exactly one complete run of the expected image and nothing contradicts it:
   check, a RESULT PASS that counts them, and its RADIO, MEM and LIMIT lines.
 - Every timeline event is well formed (zeniba_p08_trace.SCHEMA). The
   foregrounds, workers, generations, tokens, operation handles and request
-  IDs of each scenario fit together, and every press is physical.
+  IDs of each scenario fit together, and every press is physical. The
+  records system code writes (launches, notices, worker starts, counts) are
+  exactly the sequence the firmware produces, with the foreground each
+  scenario leaves carried into the next (lifecycle_script).
 - The fixture records of the run's requests all come from one fixture
   session that served the good certificate. Their times rise in file order.
   Each request arrived once with count 1 and the parameters the badge asked
@@ -318,10 +321,12 @@ def scenario_identity(c, name, evs, request, size, digest):
     handles and request IDs fit together. The replace scenario has its own,
     fuller checks in zeniba_p08_trace.evaluate_replacement.
 
-    Notices the runtime also delivers (instances starting, the previous
+    The runtime's other notices (instances starting, the previous
     scenario's foreground stopped as replaced by this one's first launch,
-    the worker stopped at the scenario's end) are allowed; a stop of an
-    instance this scenario relies on, before it is done with it, is not."""
+    the worker stopped at the scenario's end) are not this check's
+    business; scenario_lifecycle requires each of them exactly where the
+    firmware writes it. A stop of an instance this scenario relies on,
+    before it is done with it, fails here too."""
     problems = []
 
     def need(ok, what):
@@ -418,6 +423,247 @@ def scenario_identity(c, name, evs, request, size, digest):
             need(len(nxt) == 1 and stop is not None and t(stop) <= t(nxt[0]), "replacement-started")
         need(not counts, "no-server-count")
     return c.add("%s-identity" % name, not problems, " ".join(problems) or "ok")
+
+
+# ---- the lifecycle script ----
+#
+# System code on core 0 records these events with the time it records them
+# (zeniba_p08.Experiment.tl without t_us), in the order zeniba_p08.py runs:
+# its scenario code, the notices the supervisor queues (firmware/src/
+# supervisor/mod.rs) and the progress watch() sees. A passing run has
+# exactly the script below for each of them, in file order with times that
+# never fall. The worker's own events (open, first_bytes, final_bytes), the
+# presses and input_handled carry the guests' earlier timestamps and are
+# checked elsewhere.
+SCRIPTED = (tr.LINK_UP, tr.LINK_CHECK, tr.WORKER_STARTED, tr.WORKER_RECLAIMED, tr.REPLACE, tr.FG_STARTED,
+            tr.FG_FAILED, tr.NOTICE, tr.SERVER_COUNT, tr.DIGEST, tr.HOME_TAKEN)
+
+
+class _Sym:
+    """A generation the script names: "f" symbols are foreground
+    generations, "w" worker ones. A symbol binds to the first value it
+    matches and two symbols of one slot never share a value."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return self.name
+
+
+ANY = object()
+
+
+def _step(key, name, after=(), **fields):
+    return (key, name, tuple(after), fields)
+
+
+def _started(key, slot, sym, after):
+    return _step(key, tr.NOTICE, after, kind="started", slot=slot, gen=sym, reason="-", cls=0, line=0)
+
+
+def _stopped(key, slot, sym, reason, after):
+    # The supervisor puts an exception's class and line only into raised
+    # and start-failed notices (firmware/src/runtime.rs); the P08 apps raise
+    # ValueError, class 6.
+    if reason in ("raised", "start-failed"):
+        return _step(key, tr.NOTICE, after, kind="stopped", slot=slot, gen=sym, reason=reason, cls=6, line=ANY)
+    return _step(key, tr.NOTICE, after, kind="stopped", slot=slot, gen=sym, reason=reason, cls=0, line=0)
+
+
+def _launch(prefix, sym, app, after, incoming):
+    """launch_fg(): the incoming foreground, if any, stopped as replaced,
+    the new one's started notice, then fg_started. Returns the steps and
+    the key of fg_started."""
+    steps = []
+    if incoming is not None:
+        steps.append(_stopped(prefix + "stop-incoming", 0, incoming, "replaced", after))
+        after = (prefix + "stop-incoming",)
+    steps.append(_started(prefix + "started-" + app, 0, sym, after))
+    steps.append(_step(prefix + "fg-" + app, tr.FG_STARTED, (prefix + "started-" + app,), gen=sym, app=app))
+    return steps, prefix + "fg-" + app
+
+
+def lifecycle_script(scenario, incoming, requests):
+    """(steps, foreground left running) of one scenario as zeniba_p08.py
+    and the supervisor produce it, given the foreground generation symbol
+    the previous scenario left running (None for an empty slot). Each step
+    is (key, event name, keys it follows, field patterns)."""
+    p = scenario + ":"
+    sym = lambda n: _Sym(scenario + "." + n)  # noqa: E731
+    request = requests.get(scenario)
+    if scenario == "replace":
+        a, b, w = sym("fA"), sym("fB"), sym("w")
+        steps = [_step(p + "link-up", tr.LINK_UP)]
+        more, fg = _launch(p, a, "clock", (p + "link-up",), incoming)
+        steps += more
+        steps += [
+            _started(p + "worker-started-notice", 1, w, (fg,)),
+            _step(p + "worker-started", tr.WORKER_STARTED, (p + "worker-started-notice",), gen=w),
+            _step(p + "replace", tr.REPLACE, (p + "worker-started",), from_gen=a, app="buttons"),
+            _stopped(p + "clock-replaced", 0, a, "replaced", (p + "replace",)),
+            _started(p + "started-buttons", 0, b, (p + "clock-replaced",)),
+            _step(p + "fg-buttons", tr.FG_STARTED, (p + "started-buttons",), gen=b, app="buttons"),
+            _step(p + "digest", tr.DIGEST, (p + "fg-buttons",), gen=w),
+            _step(p + "count", tr.SERVER_COUNT, (p + "digest",), request=request),
+            _step(p + "link-check", tr.LINK_CHECK, (p + "count",)),
+            _stopped(p + "worker-stopped", 1, w, "requested", (p + "link-check",)),
+        ]
+        return steps, b
+    if scenario == "raise":
+        c, d, w = sym("fC"), sym("fD"), sym("w")
+        steps, fg = _launch(p, c, "raiser", (), incoming)
+        steps += [
+            _started(p + "worker-started-notice", 1, w, (fg,)),
+            _step(p + "worker-started", tr.WORKER_STARTED, (p + "worker-started-notice",), gen=w),
+            _stopped(p + "raised", 0, c, "raised", (p + "worker-started",)),
+            _step(p + "digest", tr.DIGEST, (p + "raised",), gen=w),
+            _step(p + "count", tr.SERVER_COUNT, (p + "digest",), request=request),
+        ]
+        # The raiser already left the slot: no replaced notice.
+        more, fg = _launch(p, d, "clock", (p + "count",), None)
+        steps += more
+        steps.append(_stopped(p + "worker-stopped", 1, w, "requested", (fg,)))
+        return steps, d
+    if scenario == "owned":
+        e, f, k, m = sym("fE"), sym("fF"), sym("wK"), sym("wL")
+        steps, fg = _launch(p, e, "owner", (), incoming)
+        first = (p + "stop-incoming",) if incoming is not None else ()
+        steps += [
+            # The owner's start() spawns its child, whose started notice
+            # may come before or after the owner's own.
+            _started(p + "child-started-notice", 1, k, first),
+            _step(p + "child-started", tr.WORKER_STARTED, (fg, p + "child-started-notice"), gen=k),
+            _step(p + "replace", tr.REPLACE, (p + "child-started",), from_gen=e, app="clock"),
+            # Replacing the owner stops it and its child, in either order.
+            # The supervisor admits the clock only after both left
+            # (Supervisor::admit_foreground).
+            _stopped(p + "owner-replaced", 0, e, "replaced", (p + "replace",)),
+            _stopped(p + "child-stopped", 1, k, "owner-stopped", (p + "replace",)),
+            _started(p + "started-clock", 0, f, (p + "owner-replaced", p + "child-stopped")),
+            _step(p + "fg-clock", tr.FG_STARTED, (p + "started-clock",), gen=f, app="clock"),
+            _started(p + "reclaim-notice", 1, m, (p + "fg-clock",)),
+            _step(p + "reclaimed", tr.WORKER_RECLAIMED, (p + "reclaim-notice",), gen=m),
+            _step(p + "count", tr.SERVER_COUNT, (p + "reclaimed",), request=request),
+            _stopped(p + "worker-stopped", 1, m, "requested", (p + "count",)),
+        ]
+        return steps, f
+    if scenario == "badboot":
+        j, m = sym("wJ"), sym("wM")
+        steps = []
+        after = ()
+        fg = incoming
+        if incoming is None:
+            # Without the network scenarios badboot launches its own clock.
+            fg = sym("fF")
+            steps, last = _launch(p, fg, "clock", (), None)
+            after = (last,)
+        steps += [
+            _stopped(p + "start-failed", 1, j, "start-failed", after),
+            _started(p + "reclaim-notice", 1, m, (p + "start-failed",)),
+            _step(p + "reclaimed", tr.WORKER_RECLAIMED, (p + "reclaim-notice",), gen=m),
+            _stopped(p + "worker-stopped", 1, m, "requested", (p + "reclaimed",)),
+        ]
+        return steps, fg
+    if scenario == "home":
+        g, h = sym("fG"), sym("fH")
+        steps, fg = _launch(p, g, "long", (), incoming)
+        steps += [
+            _step(p + "taken", tr.HOME_TAKEN, (fg,), gen=g),
+            _stopped(p + "long-replaced", 0, g, "replaced", (p + "taken",)),
+            _started(p + "started-clock", 0, h, (p + "long-replaced",)),
+            _step(p + "fg-clock", tr.FG_STARTED, (p + "started-clock",), gen=h, app="clock"),
+            # The run's end stops the last clock (zeniba_p08.run, finally).
+            _stopped(p + "end-stopped", 0, h, "requested", (p + "fg-clock",)),
+        ]
+        return steps, None
+    return [], incoming
+
+
+def _fits(ev, step, bound):
+    """New bindings if event `ev` is `step` under `bound`, else None."""
+    if ev[1] != step[1]:
+        return None
+    new = {}
+    for key, want in step[3].items():
+        got = ev[2].get(key)
+        if want is ANY:
+            continue
+        if isinstance(want, _Sym):
+            have = bound.get(want.name, new.get(want.name))
+            if have is not None:
+                if got != have:
+                    return None
+                continue
+            taken = [v for s, v in list(bound.items()) + list(new.items())
+                     if s.split(".")[-1][:1] == want.name.split(".")[-1][:1] and v == got]
+            if not isinstance(got, int) or isinstance(got, bool) or got < 1 or taken:
+                return None
+            new[want.name] = got
+        elif got != want:
+            return None
+    return new
+
+
+def match_script(events, steps, bound):
+    """Matches the scripted events (in file order) to the steps, each once
+    and after the steps it follows. Returns (bindings, problems)."""
+    best = {"depth": -1, "bound": dict(bound), "done": ()}
+
+    def rec(i, done, b):
+        if i > best["depth"]:
+            best.update(depth=i, bound=dict(b), done=tuple(done))
+        if i == len(events):
+            return b if len(done) == len(steps) else None
+        for step in steps:
+            if step[0] in done or not all(a in done for a in step[2]):
+                continue
+            new = _fits(events[i], step, b)
+            if new is None:
+                continue
+            got = rec(i + 1, done + [step[0]], dict(b, **new))
+            if got is not None:
+                return got
+        return None
+
+    got = rec(0, [], dict(bound))
+    if got is not None:
+        return got, []
+    i = best["depth"]
+    missing = [s[0] for s in steps if s[0] not in best["done"]]
+    problems = []
+    if i < len(events):
+        ev = events[i]
+        problems.append("unexpected:%d:%s:%s" % (ev[0], ev[1], ",".join(
+            "%s=%s" % kv for kv in sorted(ev[2].items()) if kv[0] in ("kind", "slot", "gen", "reason", "app",
+                                                                      "from_gen", "request"))))
+    if missing:
+        problems.append("missing:%s" % ",".join(m.split(":", 1)[1] for m in missing[:6]))
+    return best["bound"], problems
+
+
+def scenario_lifecycle(c, scenarios, per, requests):
+    """Each scenario's scripted events against lifecycle_script(), with the
+    foreground and worker generations carried across scenario boundaries:
+    a scenario must stop exactly the foreground the previous one left
+    running, and nothing may start, stop, replace or take an instance the
+    script does not."""
+    bound = {}
+    incoming = None
+    for s in scenarios:
+        steps, outgoing = lifecycle_script(s, incoming, requests)
+        events = [e for e in per.get(s, []) if e[1] in SCRIPTED]
+        problems = []
+        times = [e[0] for e in events]
+        back = next((i for i in range(1, len(times)) if not (isinstance(times[i], int) and isinstance(
+            times[i - 1], int) and times[i] >= times[i - 1])), None)
+        if back is not None:
+            problems.append("time-falls:%s:%s<%s" % (events[back][1], times[back], times[back - 1]))
+        bound, more = match_script(events, steps, bound)
+        problems += more
+        c.add("%s-lifecycle" % s, not problems, " ".join(problems) or "ok %s" % " ".join(
+            "%s=%d" % (k.split(".", 1)[1], v) for k, v in sorted(bound.items()) if k.startswith(s + ".")))
+        incoming = outgoing
 
 
 # Events that bring a new instance generation into a slot.
@@ -719,6 +965,7 @@ def analyse(badge_lines, server_events, scenarios=SCENARIOS, version=EXPECTED_VE
                 c.add(n, ok, d)
         else:
             scenario_identity(c, s, evs, requests.get(s), size, digest)
+    scenario_lifecycle(c, scenarios, per, requests)
     scenario_boundaries(c, scenarios, per)
 
     recs = pick_session(c, server_events, run + "-") if requests else None

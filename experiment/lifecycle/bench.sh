@@ -29,10 +29,11 @@
 #   record-complete  every root entry backed up and checked; install and
 #                    restore need it, and record refuses to run again
 #   installed        install began: the badge may differ from the record
-#   restored         the last restore ended verified. install and restore
-#                    delete it before they touch the badge, so a failed
-#                    restore never leaves an earlier success behind, and
-#                    finish needs it
+#   restored         the last install or restore attempt was a restore and
+#                    ended verified. install and restore delete it first,
+#                    before any check that can stop them, so an attempt
+#                    that fails, even on a bad argument, never leaves an
+#                    earlier success behind. finish needs it
 
 set -euo pipefail
 
@@ -83,6 +84,15 @@ listed() {
     grep -qxF -- "$1" "$2"
 }
 
+# The first thing install and restore do: from this attempt on, no earlier
+# restore vouches for the badge. A failure here stops the step.
+invalidate_restored() {
+    if [ -d "$BENCH" ]; then
+        rm -f -- "$BENCH/restored" || die "could not remove $BENCH/restored"
+    fi
+    [ ! -e "$BENCH/restored" ] || die "$BENCH/restored is still there"
+}
+
 check_bench() {
     [ -d "$BENCH" ] || die "$BENCH is not a directory"
     [ "$(stat -c %a "$BENCH")" = 700 ] || die "$BENCH must be mode 700"
@@ -128,6 +138,9 @@ need_record() {
 }
 
 install() {
+    # The badge may differ from the record after this: restore is due, and
+    # no earlier restore counts, even if a check below stops the install.
+    invalidate_restored
     check_bench
     need_record
     for f in "${PROVISIONING[@]}"; do
@@ -136,9 +149,6 @@ install() {
             [ -f "$BENCH/original-$f" ] || die "the badge had /$f but no original copy exists"
         fi
     done
-    # From here on the badge may differ from the record: restore is due,
-    # and no earlier restore counts.
-    rm -f -- "$BENCH/restored"
     touch "$BENCH/installed"
     for f in "${PROVISIONING[@]}"; do
         mp cp "$BENCH/$f" ":/$f" > /dev/null || die "install of /$f failed; run restore"
@@ -148,14 +158,14 @@ install() {
 }
 
 restore() {
+    # This attempt may change the badge: an earlier success no longer
+    # counts, even if a check below stops this attempt.
+    invalidate_restored
     check_bench
     need_record
     for capture in "$@"; do
         [ -f "$capture" ] || die "capture $capture not found"
     done
-    # This attempt may change the badge; an earlier success no longer says
-    # anything about it.
-    rm -f -- "$BENCH/restored"
     root_names > "$BENCH/root-now.txt" || die "could not list the badge root"
     for f in "${PROVISIONING[@]}"; do
         if [ -f "$BENCH/original-$f" ]; then
