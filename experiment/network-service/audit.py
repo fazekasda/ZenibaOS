@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Artifact checks for the ZenibaOS P07 experiment image.
+
+Inspects the built ELF, UF2, link map and disassembly without running them,
+compares them with the P04 experiment image they extend, and writes a report
+to --out. Any failed expectation exits non-zero. docs/network-service.md
+explains each check.
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+ROMFS_START = 0x10200000
+SOFT_FLOAT_FLAGS = 0x5000200
+
+# Functions of the P04 adapter, plus main(), whose instructions must not
+# change: P07 adds a module and frozen Python, nothing else.
+P04_FUNCTION = re.compile(
+    r"^(main|zeniba_\w+|__wrap_\w+|zs_\w+|zr_\w+|park_\w+|release_peer|retire_\w+|core1_\w+|"
+    r"finalise_\w+|guest_call|dispatch\w*|sample_heap|mp_thread_gc_others|gc_collect_root)$"
+)
+P07_SYMBOLS = (
+    "zn_dns_start",
+    "zn_dns_poll",
+    "zn_dns_cancel",
+    "zn_dns_reset",
+    "zeniba_net_user_cmodule",
+)
+P04_SYMBOLS = (
+    "__wrap_gc_collect",
+    "__wrap_gc_free",
+    "__wrap_gc_realloc",
+    "__wrap_mp_thread_create",
+    "__wrap_mp_thread_deinit",
+    "zeniba_soft_reset_begin",
+    "zeniba_vm_ready",
+)
+FROZEN = (
+    "zeniba_net.py",
+    "zeniba_net_device.py",
+    "zeniba_net_cases.py",
+    "zeniba_net_experiment.py",
+    "zeniba_experiment.py",
+)
+
+failures = []
+report = []
+
+
+def run(*cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+
+
+def expect(cond, msg):
+    line = ("ok   " if cond else "FAIL ") + msg
+    print(line)
+    report.append(line)
+    if not cond:
+        failures.append(msg)
+
+
+def symbols(elf):
+    table = {}
+    for line in run("arm-none-eabi-nm", elf).splitlines():
+        parts = line.split()
+        if len(parts) == 3:
+            table[parts[2]] = (int(parts[0], 16), parts[1])
+    return table
+
+
+def elf_flags(path):
+    m = re.search(r"Flags:\s+(0x[0-9a-f]+)", run("arm-none-eabi-readelf", "-h", path))
+    return int(m.group(1), 16) if m else None
+
+
+def section_sizes(elf):
+    sizes = {}
+    for line in run("arm-none-eabi-readelf", "-SW", elf).splitlines():
+        m = re.match(r"\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+([0-9a-f]+)\s+[0-9a-f]+\s+([0-9a-f]+)", line)
+        if m:
+            sizes[m.group(1)] = (int(m.group(2), 16), int(m.group(3), 16))
+    return sizes
+
+
+def xrefs(map_path):
+    """Cross reference table: symbol -> [defining file, referencing files...]."""
+    table = {}
+    current = None
+    with open(map_path) as f:
+        for line in f:
+            if line.startswith("Cross Reference Table"):
+                break
+        for line in f:
+            line = line.rstrip("\n")
+            if not line.strip() or line.startswith("Symbol "):
+                continue
+            if line[0] != " ":
+                parts = line.split()
+                current = parts[0]
+                table[current] = [parts[-1]] if len(parts) > 1 else []
+            elif current is not None:
+                table[current].append(line.strip())
+    return table
+
+
+def functions(dis_path, wanted):
+    """Normalized instruction lists of the functions whose names match."""
+    out = {}
+    name = None
+    body = None
+    head = re.compile(r"^[0-9a-f]+ <([^>]+)>:$")
+    with open(dis_path) as f:
+        for line in f:
+            m = head.match(line.rstrip("\n"))
+            if m:
+                name = m.group(1)
+                body = [] if wanted.match(name) else None
+                if body is not None:
+                    out[name] = body
+                continue
+            if body is None:
+                continue
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 3 or not parts[0].strip().endswith(":"):
+                continue
+            insn = " ".join(p.strip() for p in parts[2:])
+            insn = insn.split("@")[0].strip()  # literal pool comments carry addresses
+            insn = re.sub(r"<([^>+]+)(\+0x[0-9a-f]+)?>", r"<\1>", insn)
+            insn = re.sub(r"\b[0-9a-f]{8}\b", "ADDR", insn)
+            # Literal loads, address arithmetic and movw/movt carry addresses
+            # and qstr numbers, which shift when P07 adds code and qstrs.
+            if insn.startswith((".word", "ldr", "adr", "add", "movw", "movt")):
+                insn = re.sub(r"#-?\d+", "#N", insn)
+            insn = re.sub(r"0x[0-9a-f]+", "HEX", insn) if insn.startswith(".word") else insn
+            body.append(insn)
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--image", required=True)
+    p.add_argument("--p04", required=True)
+    p.add_argument("--out", required=True)
+    a = p.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+
+    base = os.path.join(a.image, "zenibaos-p07-experiment")
+    p04 = os.path.join(a.p04, "zenibaos-p04-experiment")
+    for ext in (".uf2", ".elf", ".elf.map", ".dis"):
+        expect(os.path.isfile(base + ext), "image has %s" % ext)
+    elf = base + ".elf"
+
+    info = run("picotool", "info", "-a", base + ".uf2")
+    with open(os.path.join(a.out, "picotool.txt"), "w") as f:
+        f.write(info)
+    expect("zenibaos-p07" in info, "UF2 version string names the P07 experiment")
+    m = re.search(r"^ binary end:\s+(0x[0-9a-f]+)", info, re.M)
+    expect(m is not None and int(m.group(1), 16) < ROMFS_START,
+           "binary ends below the ROMFS partition (%s)" % (m and m.group(1)))
+
+    expect(elf_flags(elf) == SOFT_FLOAT_FLAGS == elf_flags(p04 + ".elf"),
+           "soft-float ELF flags 0x%x, as in P04" % (elf_flags(elf) or 0))
+
+    syms = symbols(elf)
+    for s in P07_SYMBOLS + P04_SYMBOLS:
+        expect(s in syms, "symbol %s is linked" % s)
+
+    with open(elf, "rb") as f:
+        blob = f.read()
+    for name in FROZEN:
+        expect(name.encode() + b"\0" in blob, "frozen module %s" % name)
+    expect(b"ZenibaOS P07 experiment" in blob, "board name identifies the P07 experiment")
+    expect(b"ZenibaOS P04 experiment" not in blob, "no leftover P04 board name")
+    expect(b"_zeniba_net\0" in blob, "module name _zeniba_net is in the image")
+
+    # The DNS table reaches lwIP only through the API it wraps, and nothing
+    # else in the image calls it.
+    xr = xrefs(base + ".elf.map")
+    for sym in ("dns_gethostbyname", "lwip_lock_acquire", "lwip_lock_release", "ipaddr_ntoa_r"):
+        users = xr.get(sym, [])[1:]
+        expect(any(u.endswith("zeniba_dns.c.o") for u in users), "zeniba_dns.c calls %s" % sym)
+    for sym in ("zn_dns_start", "zn_dns_poll", "zn_dns_cancel", "zn_dns_reset"):
+        users = xr.get(sym, [])[1:]
+        expect(users and all(u.endswith("modzeniba_net.c.o") for u in users),
+               "only modzeniba_net.c calls %s (%s)" % (sym, ", ".join(os.path.basename(u) for u in users)))
+    for sym in ("__wrap_gc_collect",):
+        users = [os.path.basename(u) for u in xr.get(sym, [])[1:]]
+        expect("gc.c.o" in users and "modgc.c.o" in users, "gc.c and modgc.c still reach %s" % sym)
+    expect(not xr.get("gc_collect", [None])[1:], "nothing references the port's gc_collect")
+
+    # P04's adapter is unchanged instruction for instruction.
+    mine = functions(base + ".dis", P04_FUNCTION)
+    theirs = functions(p04 + ".dis", P04_FUNCTION)
+    expect(len(theirs) >= 40, "found %d P04 adapter functions to compare" % len(theirs))
+    expect(sorted(mine) == sorted(theirs),
+           "same adapter functions in both images (missing %s, extra %s)" % (
+               sorted(set(theirs) - set(mine)), sorted(set(mine) - set(theirs))))
+    differ = [n for n in theirs if n in mine and mine[n] != theirs[n]]
+    expect(not differ, "adapter functions and main() have identical normalized instructions (differ: %s)" % differ)
+
+    # lwip_tcp_send() is the patched one. In the vendor code the ERR_MEM
+    # retry goes straight from a successful tcp_output() to the 50 ms wait.
+    # The patch tests the socket timeout in between and leaves a
+    # non-blocking socket through the EAGAIN exit. Blocking sockets keep the
+    # same tcp_write, tcp_output and mp_hal_delay_ms calls as P04.
+    send_re = re.compile(r"^lwip_tcp_send$")
+    mine_send = functions(base + ".dis", send_re).get("lwip_tcp_send")
+    theirs_send = functions(p04 + ".dis", send_re).get("lwip_tcp_send")
+    expect(mine_send is not None and theirs_send is not None, "lwip_tcp_send is linked in both images")
+    if mine_send is not None and theirs_send is not None:
+        def calls(body, fn):
+            return sum(1 for i in body if i.startswith("bl ") and i.endswith("<%s>" % fn))
+
+        def retry_gap(body):
+            """Instructions between the first tcp_output() call and the wait."""
+            i = next((k for k, x in enumerate(body) if x.startswith("bl ") and x.endswith("<tcp_output>")), None)
+            if i is None:
+                return None
+            j = next((k for k in range(i + 1, len(body))
+                      if body[k].startswith("bl ") and body[k].endswith("<mp_hal_delay_ms>")), None)
+            return None if j is None else body[i + 1 : j]
+
+        expect(mine_send != theirs_send, "lwip_tcp_send differs from P04 (patched)")
+        for fn in ("tcp_write", "tcp_output", "mp_hal_delay_ms"):
+            expect(calls(mine_send, fn) == calls(theirs_send, fn) >= 1,
+                   "lwip_tcp_send calls %s as in P04 (%d)" % (fn, calls(mine_send, fn)))
+        gm, gt = retry_gap(mine_send), retry_gap(theirs_send)
+        expect(gm is not None and gt is not None, "found the ERR_MEM retry in both images")
+        if gm is not None and gt is not None:
+            def zero_tests(gap):
+                return sum(1 for x in gap if x.startswith("cmp") and x.endswith("#0"))
+
+            def exits(gap):
+                return sum(1 for x in gap if x.startswith(("beq", "cbz")))
+
+            expect(zero_tests(gm) == zero_tests(gt) + 1 and exits(gm) == exits(gt) + 1,
+                   "ERR_MEM retry tests the timeout and branches out before the wait "
+                   "(P04: %s | P07: %s)" % ("; ".join(gt), "; ".join(gm)))
+
+    # Memory: what P07 adds to SRAM and flash.
+    mine_s, theirs_s = section_sizes(elf), section_sizes(p04 + ".elf")
+    lines = []
+    for sec in (".text", ".rodata", ".data", ".bss", ".ram_vector_table", ".uninitialized_data"):
+        if sec in mine_s or sec in theirs_s:
+            a_ = mine_s.get(sec, (0, 0))[1]
+            b_ = theirs_s.get(sec, (0, 0))[1]
+            lines.append("%-22s p04=%8d p07=%8d delta=%+d" % (sec, b_, a_, a_ - b_))
+    sram_delta = sum(mine_s.get(s, (0, 0))[1] - theirs_s.get(s, (0, 0))[1] for s in (".data", ".bss"))
+    lines.append("static SRAM delta (.data + .bss): %+d bytes" % sram_delta)
+    with open(os.path.join(a.out, "memory.txt"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    expect(0 <= sram_delta <= 512, "P07 adds at most 512 bytes of static SRAM (%+d)" % sram_delta)
+
+    with open(os.path.join(a.out, "report.txt"), "w") as f:
+        f.write("\n".join(report) + "\n")
+    if failures:
+        print("%d check(s) failed" % len(failures), file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
