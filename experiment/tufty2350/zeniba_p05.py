@@ -2,10 +2,12 @@
 #
 # ZenibaOS P05 experiment: per-instance loader and teardown on Tufty 2350.
 #
-# Runs on core 0 as system code standing in for the shell. It writes small
-# test packages under /p05 on the internal LittleFS volume, starts the worker
-# dispatcher on core 1 and runs five phases through `_zeniba`, printing one
-# "P05 ..." line per event and check. It removes /p05 again at the end.
+# Runs on core 0 as system code standing in for the shell. It creates a fresh
+# directory /p05-<8 hex digits> on the internal LittleFS volume and writes
+# small test packages into it, starts the worker dispatcher on core 1 and
+# runs six phases through `_zeniba`, printing one "P05 ..." line per event
+# and check. At the end it removes the files and directories it created and
+# nothing else.
 # docs/instance-loader.md explains each check and the bench procedure.
 #
 # Guest modules keep every value that system code reads in lists they
@@ -29,7 +31,8 @@ REPORT = 2
 STOP_TICK = 3
 TICK_MS = 10
 WORKER_STACK = 16 * 1024
-ROOT = "/p05"
+# The fixture directory of this run, set by main().
+ROOT = None
 
 STARTED = 1
 STOPPED = 2
@@ -282,41 +285,118 @@ PACKAGES = {
 }
 
 
-def remove_tree(path):
+# ---- package fixture ----
+#
+# The packages live in a directory this run creates itself: FIXTURE_PREFIX
+# plus eight random hex digits, directly under the filesystem root.
+# os.mkdir() refuses a name that already exists, so the run owns the
+# directory it gets, and it tries another name instead of touching an
+# existing one. A run that cannot create a fresh directory refuses before
+# writing anything. Cleanup removes only the files and directories this run
+# created, never a whole tree, so anything else found inside stays, and so
+# does every earlier run's directory, the old /p05 among them.
+
+FIXTURE_PREFIX = "/p05-"
+FIXTURE_ATTEMPTS = 8
+EEXIST = 17
+ENOENT = 2
+
+
+def random32():
     try:
-        entries = os.listdir(path)
+        b = os.urandom(4)
+        return b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24
+    except (AttributeError, OSError):
+        return time.ticks_us() & 0xFFFFFFFF
+
+
+def errno_of(e):
+    return e.args[0] if e.args else None
+
+
+class Fixture:
+    def __init__(self, root):
+        self.root = root
+        self.files = []
+        # Directories this run created, in creation order, the root first.
+        self.dirs = [root]
+
+    @classmethod
+    def reserve(cls, parent="", rand=random32):
+        """Creates a fresh fixture directory under `parent`. Raises OSError,
+        having created nothing, if every candidate name exists or the
+        filesystem refuses."""
+        for _ in range(FIXTURE_ATTEMPTS):
+            root = "%s%s%08x" % (parent, FIXTURE_PREFIX, rand())
+            try:
+                os.mkdir(root)
+            except OSError as e:
+                if errno_of(e) == EEXIST:
+                    continue
+                raise
+            return cls(root)
+        raise OSError(EEXIST, "no fresh fixture directory after %d names" % FIXTURE_ATTEMPTS)
+
+    def _mkdir(self, path):
+        # Inside our own root only. os.mkdir() raises if something else
+        # created the path in the meantime, and the run stops there.
+        if path not in self.dirs:
+            os.mkdir(path)
+            self.dirs.append(path)
+
+    def write(self, packages):
+        """Writes every package file and returns how many. Refuses to
+        overwrite a file it did not write."""
+        for pkg, contents in packages.items():
+            for rel, text in contents.items():
+                path = "%s/%s/%s" % (self.root, pkg, rel)
+                part = self.root
+                for c in ("%s/%s" % (pkg, rel)).split("/")[:-1]:
+                    part += "/" + c
+                    self._mkdir(part)
+                try:
+                    os.stat(path)
+                except OSError as e:
+                    if errno_of(e) != ENOENT:
+                        raise
+                else:
+                    raise OSError(EEXIST, "fixture file exists: " + path)
+                # Recorded first, so cleanup removes a partly written file.
+                self.files.append(path)
+                with open(path, "w") as f:
+                    f.write(text)
+        return len(self.files)
+
+    def remove(self):
+        """Removes what this run created and returns what it could not
+        remove, such as a directory that holds a file this run did not
+        write."""
+        left = []
+        for path in reversed(self.files):
+            try:
+                os.remove(path)
+            except OSError as e:
+                if errno_of(e) != ENOENT:
+                    left.append(path)
+        for path in reversed(self.dirs):
+            try:
+                os.rmdir(path)
+            except OSError as e:
+                if errno_of(e) != ENOENT:
+                    left.append(path)
+        self.files = []
+        self.dirs = []
+        return left
+
+
+def earlier_fixtures(parent=""):
+    """Fixture directories of earlier runs. This run leaves them alone."""
+    try:
+        names = os.listdir(parent or "/")
     except OSError:
-        return
-    for name in entries:
-        full = path + "/" + name
-        if os.stat(full)[0] & 0x4000:
-            remove_tree(full)
-        else:
-            os.remove(full)
-    os.rmdir(path)
-
-
-def mkdirs(path):
-    part = ""
-    for c in path.split("/")[1:]:
-        part += "/" + c
-        try:
-            os.mkdir(part)
-        except OSError:
-            pass
-
-
-def write_packages():
-    remove_tree(ROOT)
-    files = 0
-    for pkg, contents in PACKAGES.items():
-        for rel, text in contents.items():
-            path = "%s/%s/%s" % (ROOT, pkg, rel)
-            mkdirs(path.rsplit("/", 1)[0])
-            with open(path, "w") as f:
-                f.write(text)
-            files += 1
-    return files
+        return []
+    prefix = FIXTURE_PREFIX[1:]
+    return sorted(n for n in names if n == "p05" or n.startswith(prefix))
 
 
 # ---- system helpers ----
@@ -459,7 +539,7 @@ def phase_identical_names():
 
 
 def phase_imports():
-    log("PHASE 2 nested, circular and failing imports with rollback, on both cores at once")
+    log("PHASE 2 nested, circular and failing imports with rollback, foreground then worker")
     fg = launch_fg(TREE_FG)
     wk = spawn(TREE_WK)
     check("tree-launch", fg and wk, "fg=%d worker=%d" % (fg, wk))
@@ -630,19 +710,31 @@ def start_worker_loop():
 
 
 def main():
+    global ROOT
     log("ZenibaOS P05 per-instance loader experiment, %s" % sys.implementation._machine)
     z.init()
-    log("SETUP wrote %d package files under %s" % (write_packages(), ROOT))
-    z.register_package(PKG_A, ROOT + "/pkga", "main.py")
-    z.register_package(PKG_B, ROOT + "/pkgb", "main.py")
-    z.register_package(TREE_FG, ROOT + "/tree", "main.py")
-    z.register_package(TREE_WK, ROOT + "/tree", "worker.py")
-    z.register_package(PAIR_FG, ROOT + "/pair", "main.py")
-    z.register_package(PAIR_WK, ROOT + "/pair", "worker.py")
-    z.register_package(OPS, ROOT + "/ops", "main.py")
-    z.register_package(BROKEN, ROOT + "/broken", "main.py")
-    check("worker-loop-started", start_worker_loop())
+    earlier = earlier_fixtures()
+    if earlier:
+        log("SETUP leaving earlier fixture directories alone: %s" % " ".join(earlier))
     try:
+        fixture = Fixture.reserve()
+    except OSError as e:
+        log("SETUP refused: no fresh fixture directory (%r); nothing written" % (e,))
+        check("fixture-reserved", False)
+        report()
+        return
+    ROOT = fixture.root
+    try:
+        log("SETUP wrote %d package files under %s" % (fixture.write(PACKAGES), ROOT))
+        z.register_package(PKG_A, ROOT + "/pkga", "main.py")
+        z.register_package(PKG_B, ROOT + "/pkgb", "main.py")
+        z.register_package(TREE_FG, ROOT + "/tree", "main.py")
+        z.register_package(TREE_WK, ROOT + "/tree", "worker.py")
+        z.register_package(PAIR_FG, ROOT + "/pair", "main.py")
+        z.register_package(PAIR_WK, ROOT + "/pair", "worker.py")
+        z.register_package(OPS, ROOT + "/ops", "main.py")
+        z.register_package(BROKEN, ROOT + "/broken", "main.py")
+        check("worker-loop-started", start_worker_loop())
         phase_identical_names()
         phase_imports()
         wk = phase_pair()
@@ -653,5 +745,7 @@ def main():
         stop(FG)
         stop(WORKER)
         collect_notices()
-        remove_tree(ROOT)
+        left = fixture.remove()
+        log("CLEANUP removed the fixture under %s%s" % (ROOT, "; left " + " ".join(left) if left else ""))
+    check("fixture-removed", not left, " ".join(left))
     report()

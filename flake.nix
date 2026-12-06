@@ -198,6 +198,16 @@
               cat test-log
               [ "$status" -eq 0 ]
               grep -qx 'host_loader: ok' test-log
+              # The P05 experiment's package fixture never touches what it
+              # did not create.
+              mkdir experiment
+              cp ${./experiment/tufty2350/zeniba_p05.py} experiment/zeniba_p05.py
+              fixture=$(mktemp -d "$TMPDIR/fx.XXXXXX")
+              mp/ports/unix/build-zeniba/micropython tests/unix/test_p05_fixture.py "$fixture" "$PWD/experiment" > fixture-log 2>&1 || status=$?
+              cat fixture-log
+              cat fixture-log >> test-log
+              [ "$status" -eq 0 ]
+              grep -qx 'host_p05_fixture: ok' fixture-log
               runHook postBuild
             '';
             installPhase = ''
