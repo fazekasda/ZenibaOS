@@ -22,6 +22,10 @@ uint32_t sim_dma_reg_write_addr(uint32_t ch);
 #define ZF_DMA_CTRL(n) sim_dma_reg_ctrl(n)
 #define ZF_DMA_READ_ADDR(n) sim_dma_reg_read_addr(n)
 #define ZF_DMA_WRITE_ADDR(n) sim_dma_reg_write_addr(n)
+uint32_t sim_dma_reg_trans_count(uint32_t ch);
+uint32_t sim_dma_reg_reload(uint32_t ch);
+#define ZF_DMA_TRANS_COUNT(n) sim_dma_reg_trans_count(n)
+#define ZF_DMA_TCR_RELOAD(n) sim_dma_reg_reload(n)
 
 #include "host_sim.h"
 #include "zeniba_flash.h"
@@ -257,6 +261,11 @@ bool sim_gc_collect(uint32_t park_timeout_us, uint32_t touches) {
 
 // ---- DMA ----
 
+// The simulation's own judgement of one address the channel is touching now.
+static bool sim_protected(uint32_t addr) {
+    return zf_dma_protected((zf_span_t){ addr, addr });
+}
+
 void sim_dma_config(uint32_t ch, uint32_t read_addr, uint32_t write_addr, uint32_t dur_us, int chain_to, bool enabled) {
     pthread_mutex_lock(&dma_mu);
     uint32_t chain = chain_to < 0 ? ch : (uint32_t)chain_to;
@@ -326,7 +335,7 @@ void sim_dma_update(void) {
     if (xip_off) {
         for (uint32_t i = 0; i < ZF_DMA_CHANNELS; i++) {
             if ((dma[i].reg.ctrl & ZF_DMA_CTRL_BUSY)
-                && (zf_dma_flash_addr(dma[i].reg.read_addr) || zf_dma_flash_addr(dma[i].reg.write_addr))) {
+                && (sim_protected(dma[i].reg.read_addr) || sim_protected(dma[i].reg.write_addr))) {
                 sim_count.psram_faults++;
             }
         }
@@ -402,6 +411,28 @@ uint32_t sim_dma_reg_read_addr(uint32_t ch) {
     return v;
 }
 
+uint32_t sim_dma_reg_trans_count(uint32_t ch) {
+    pthread_mutex_lock(&dma_mu);
+    uint32_t v = dma[ch].reg.trans_count;
+    pthread_mutex_unlock(&dma_mu);
+    return v;
+}
+
+uint32_t sim_dma_reg_reload(uint32_t ch) {
+    pthread_mutex_lock(&dma_mu);
+    uint32_t v = dma[ch].reg.reload;
+    pthread_mutex_unlock(&dma_mu);
+    return v;
+}
+
+void sim_dma_shape(uint32_t ch, uint32_t ctrl_bits, uint32_t trans_count, uint32_t reload) {
+    pthread_mutex_lock(&dma_mu);
+    dma[ch].reg.ctrl |= ctrl_bits;
+    dma[ch].reg.trans_count = trans_count;
+    dma[ch].reg.reload = reload;
+    pthread_mutex_unlock(&dma_mu);
+}
+
 uint32_t sim_dma_reg_write_addr(uint32_t ch) {
     pthread_mutex_lock(&dma_mu);
     uint32_t v = dma[ch].reg.write_addr;
@@ -416,7 +447,7 @@ static uint32_t hazards_now(void) {
     pthread_mutex_lock(&dma_mu);
     for (uint32_t i = 0; i < ZF_DMA_CHANNELS; i++) {
         if ((dma[i].reg.ctrl & ZF_DMA_CTRL_BUSY) && (dma[i].reg.ctrl & ZF_DMA_CTRL_EN)
-            && (zf_dma_flash_addr(dma[i].reg.read_addr) || zf_dma_flash_addr(dma[i].reg.write_addr))) {
+            && (sim_protected(dma[i].reg.read_addr) || sim_protected(dma[i].reg.write_addr))) {
             mask |= 1u << i;
         }
     }

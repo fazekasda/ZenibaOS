@@ -13,26 +13,44 @@
 # paced fixture response at the same time and checks its SHA-256 against the
 # fixture's manifest. Every line starts with "S02 "; the last is RESULT.
 #
-# Each save runs in a measured window: the network is drained and a frame is
-# started first, and the window closes when the save returns and the network
-# is drained again. One WINDOW line per save records what happened inside
-# it: flash units the service ran, core 1 loop iterations and collections,
-# frames that finished, and network bytes that arrived. Inside a flash unit
-# both cores are held by design, so this is progress between the units of
-# the save, not during a unit.
+# What the badge measures, on its own clock (an unwrapped ticks_us):
+#   WINDOW  per save: t0 just before the save, t1 when it returned, the
+#           flash units the service ran, core 1 loop iterations and
+#           collections, and frames that finished in between. Inside a flash
+#           unit both cores are held by design, so this is progress between
+#           the units of the save.
+#   NET     the body request: when open() was called, the request ID, bytes,
+#           the SHA-256 of what was read and whether it matches the manifest.
+#   READS   when body bytes were read from the service, with the running
+#           byte count. A read shows the bytes were on the badge by then; it
+#           says nothing about when they arrived.
 #
-# RESULT PASS needs all of: every save read back, the last one intact, no
-# verify error from the service, core 1 progress inside every window, a
-# collection inside at least one window, a frame finished inside at least
-# one window, a download whose size and SHA-256 match the fixture's
-# manifest, and at least one window with flash units, core 1 progress, a
-# finished frame and newly arrived network bytes all at once. Without
-# /zeniba-net.json (the P08 provisioning) the result is INCOMPLETE, never
-# PASS.
+# The badge cannot see when network bytes arrived, so it does not claim
+# that the transfer overlapped a save. experiment/storage/correlate_s02.py
+# decides that from these lines and the fixture's event log (serve
+# --log-chunks): it bounds the offset between the two clocks from causally
+# ordered pairs (the request was sent after open(), a chunk was read after
+# the fixture started writing it) and checks whether the fixture provably
+# wrote a chunk inside a save window while the digest-verified transfer ran.
+#
+# RESULT here covers the local checks: every save read back, the last one
+# intact, no verify error from the service, core 1 progress inside every
+# window, a collection inside at least one window, a frame finished inside
+# at least one window, one window with flash units, core 1 progress and a
+# finished frame at once, and a download whose size and SHA-256 match the
+# manifest. FAIL if any fails. INCOMPLETE without /zeniba-net.json (the P08
+# provisioning). Otherwise INCONCLUSIVE: the local checks passed and the
+# network overlap is for correlate_s02.py to decide. Never PASS.
+#
+# The last saves are long ones (long_saves of long_bytes each), so some
+# windows outlast the clock-offset uncertainty, which on the badge is about
+# one TLS handshake: open() is the latest badge time known to precede the
+# request.
 #
 # It writes only /zeniba-s02-settings.json and its .tmp, and removes both at
 # the end. tests: experiment/storage/test/bench.py runs main() on the host
-# with stand-ins for the board, the flash service, core 1 and the network.
+# with stand-ins; test/test_bench_net.py runs it over the real P07 service
+# and the P06 fixture on loopback and correlates the logs.
 import gc
 import hashlib
 import json
@@ -84,22 +102,43 @@ class Alloc:
             self.done = True
 
 
-class P07Net:
-    """The P07 network service with the P08 provisioning."""
+class Clock:
+    """Microseconds since the bench started, unwrapped from ticks_us. Called
+    at least every few seconds, far inside the ticks period."""
 
-    def __init__(self, config, ca):
+    def __init__(self):
+        self.last = time.ticks_us()
+        self.us = 0
+
+    def now(self):
+        t = time.ticks_us()
+        self.us += time.ticks_diff(t, self.last)
+        self.last = t
+        return self.us
+
+
+class P07Net:
+    """The P07 network service: zeniba_net.Service, its device port and the
+    P08 provisioning. The host test passes a service it built itself."""
+
+    def __init__(self, svc, zn, base):
+        self.svc = svc
+        self.zn = zn
+        self.base = base
+
+    @classmethod
+    def device(cls, config, ca):
         import _zeniba as z
         import _zeniba_net
         import zeniba_net as zn
         from zeniba_net_device import Port
 
-        self.zn = zn
         _zeniba_net.init()
         z.init()
-        self.svc = zn.Service(Port(), z)
-        self.svc.configure({"ssid": config["ssid"], "key": config.get("key", "")}, ca)
-        self.svc.join()
-        self.base = "https://%s:%d" % (config["host"], config.get("ports", {}).get("good", 8443))
+        svc = zn.Service(Port(), z)
+        svc.configure({"ssid": config["ssid"], "key": config.get("key", "")}, ca)
+        svc.join()
+        return cls(svc, zn, "https://%s:%d" % (config["host"], config.get("ports", {}).get("good", 8443)))
 
     def poll(self):
         self.svc.poll()
@@ -119,14 +158,18 @@ class P07Net:
 
 class Download:
     """One manifest request, then the paced response it describes, read
-    while the saves run and hashed as it arrives."""
+    and hashed as it is read. Records when body bytes were read (READS)."""
 
     IDLE, MANIFEST, BODY, DONE = range(4)
+    MAX_READS = 4096
 
-    def __init__(self, net, size, interval_ms):
+    def __init__(self, net, clock, size, interval_ms, first_pause_ms=0, chunk=1024):
         self.net = net
+        self.clock = clock
         self.size = size
         self.interval_ms = interval_ms
+        self.first_pause_ms = first_pause_ms
+        self.chunk = chunk
         self.state = self.IDLE
         self.t = None
         self.body = bytearray()
@@ -137,18 +180,9 @@ class Download:
         self.digest = None
         self.ok = False
         self.error = None
-        self.first_us = None   # when the first body bytes were read
-        self.end_us = None     # when the body ended
-
-    def active(self):
-        return self.state == self.BODY and self.bytes > 0
-
-    def drain(self):
-        """Polls the service once and reads everything the paced response
-        has delivered so far. Returns the bytes read now."""
-        before = self.bytes
-        self.step()
-        return self.bytes - before
+        self.request_id = None
+        self.open_us = None    # just before open() of the body request
+        self.reads = []        # (badge us after the read, body bytes read so far)
 
     def _finish(self, error):
         self.state = self.DONE
@@ -175,10 +209,10 @@ class Download:
             if self.state == self.MANIFEST:
                 self.body.extend(self.buf[:n])
             else:
-                if self.first_us is None:
-                    self.first_us = time.ticks_us()
                 self.bytes += n
                 self.hash.update(bytes(self.buf[:n]))
+                if len(self.reads) < self.MAX_READS:
+                    self.reads.append((self.clock.now(), self.bytes))
         if not self.t.ended:
             return
         result = self.t.result()
@@ -192,16 +226,26 @@ class Download:
             except (ValueError, KeyError) as e:
                 self._finish("manifest unreadable: %r" % (e,))
                 return
-            self.t = self.net.open("/paced/%s-%d?size=%d&seed=%s&interval_ms=%d" % (
-                SEED, time.ticks_ms() & 0xFFFF, self.size, SEED, self.interval_ms))
+            self.request_id = "%s-%d" % (SEED, time.ticks_ms() & 0xFFFFFF)
+            self.open_us = self.clock.now()
+            self.t = self.net.open("/paced/%s?size=%d&seed=%s&interval_ms=%d&first_pause_ms=%d&chunk=%d" % (
+                self.request_id, self.size, SEED, self.interval_ms, self.first_pause_ms, self.chunk))
             self.state = self.BODY
-            log("DOWNLOAD started size=%d sha256=%s" % (self.size, self.expected))
+            log("DOWNLOAD started request_id=%s size=%d sha256=%s" % (self.request_id, self.size, self.expected))
         else:
-            self.end_us = time.ticks_us()
             self.digest = "".join("%02x" % b for b in self.hash.digest())
             self.ok = self.bytes == self.size and self.digest == self.expected
             self._finish(None if self.ok else "size or digest mismatch")
             log("DOWNLOAD ended bytes=%d sha256=%s match=%s" % (self.bytes, self.digest, self.ok))
+
+    def report(self):
+        log("NET request_id=%s open_us=%s bytes=%d size=%d sha256=%s expected=%s match=%d interval_ms=%d "
+            "first_pause_ms=%d chunk=%d reads=%d error=%s"
+            % (self.request_id, self.open_us, self.bytes, self.size, self.digest, self.expected, self.ok,
+               self.interval_ms, self.first_pause_ms, self.chunk, len(self.reads),
+               (self.error or "none").replace(" ", "_")))
+        for i in range(0, len(self.reads), 32):
+            log("READS " + " ".join("%d:%d" % r for r in self.reads[i:i + 32]))
 
 
 def load_net():
@@ -213,15 +257,17 @@ def load_net():
     except (OSError, ValueError) as e:
         log("DOWNLOAD not configured: %s unreadable (%r)" % (CONFIG, e))
         return None, None
-    return P07Net(config, ca), config.get("s02", {})
+    return P07Net.device(config, ca), config.get("s02", {})
 
 
-def settings_text(n):
-    return json.dumps({"foreground": "apps/clock", "worker": "apps/w%d" % n, "seq": n,
-                       "pad": "x" * (200 + (n * 2731) % 9000)})
+def settings_text(n, pad=None):
+    if pad is None:
+        pad = 200 + (n * 2731) % 9000
+    return json.dumps({"foreground": "apps/clock", "worker": "apps/w%d" % n, "seq": n, "pad": "x" * pad})
 
 
-def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=None, pump_ms=20000, gc_every=200):
+def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=None, pump_ms=20000, gc_every=200,
+         long_saves=3, long_bytes=131072):
     if board is None:
         import _zeniba_board as board
     if flash is None:
@@ -231,9 +277,11 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
     if net is None:
         net, net_config = load_net()
     net_config = net_config or {}
+    clock = Clock()
 
     st_rtc, st_display = board.init()
-    log("BEGIN saves=%d display=%d partitions=%r" % (saves, st_display, flash.partitions()))
+    log("BEGIN saves=%d long_saves=%d long_bytes=%d display=%d partitions=%r"
+        % (saves, long_saves, long_bytes, st_display, flash.partitions()))
     flash.reset_stats()
 
     def frame(n):
@@ -245,30 +293,26 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
     thread.start_new_thread(alloc.run, ())
     dl = None
     if net is not None:
-        dl = Download(net, net_config.get("size", 262144), net_config.get("interval_ms", 20))
-        # Start the body before the first save, so the saves overlap it.
+        dl = Download(net, clock, net_config.get("size", 1048576), net_config.get("interval_ms", 20),
+                      net_config.get("first_pause_ms", 0), net_config.get("chunk", 1024))
+        # Start the body before the first save.
         end = time.ticks_add(time.ticks_ms(), pump_ms)
         while dl.state not in (Download.BODY, Download.DONE) and time.ticks_diff(end, time.ticks_ms()) > 0:
             dl.step()
     worst_ms = 0
     failures = 0
     text = ""
-    # One record per save: what happened between t0, taken after the network
-    # was drained and a frame started, and t1, taken when the save returned
-    # and the network was drained again. Progress inside the window is load
-    # that overlapped the save. During each flash unit inside it, both cores
-    # are held on purpose, so progress shows up between units.
     windows = []
     try:
-        for n in range(saves):
-            text = settings_text(n)
+        for n in range(saves + long_saves):
+            text = settings_text(n, long_bytes if n >= saves else None)
             if dl is not None:
-                dl.drain()
+                dl.step()
             frame(n)
             f0 = board.stats()["frames"]
             l0, c0 = alloc.loops, alloc.collections
             u0 = flash.stats()["critical_sections"]
-            t0 = time.ticks_us()
+            t0 = clock.now()
             ok = True
             try:
                 with open(TMP, "w") as f:
@@ -278,12 +322,11 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
                 ok = False
                 failures += 1
                 log("SAVE %d failed %r stats=%r" % (n, e, flash.stats()))
-            t1 = time.ticks_us()
+            t1 = clock.now()
             units = flash.stats()["critical_sections"] - u0
             loops, gcs = alloc.loops - l0, alloc.collections - c0
             frames_done = board.stats()["frames"] - f0
-            net_bytes = dl.drain() if dl is not None and dl.state == Download.BODY else 0
-            took = time.ticks_diff(t1, t0)
+            took = t1 - t0
             worst_ms = max(worst_ms, took // 1000)
             if ok:
                 with open(SETTINGS) as f:
@@ -291,9 +334,9 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
                         failures += 1
                         ok = False
                         log("SAVE %d read back differs" % n)
-            windows.append((n, took, units, loops, gcs, frames_done, net_bytes, t0, t1))
-            log("WINDOW save=%d us=%d flash_units=%d core1_loops=%d core1_gc=%d frames_done=%d net_bytes=%d"
-                % (n, took, units, loops, gcs, frames_done, net_bytes))
+            windows.append((n, took, units, loops, gcs, frames_done))
+            log("WINDOW save=%d t0_us=%d t1_us=%d us=%d bytes=%d flash_units=%d core1_loops=%d core1_gc=%d "
+                "frames_done=%d ok=%d" % (n, t0, t1, took, len(text), units, loops, gcs, frames_done, ok))
             for _ in range(20):
                 if dl is not None:
                     dl.step()
@@ -303,6 +346,7 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
             end = time.ticks_add(time.ticks_ms(), pump_ms)
             while dl.state != Download.DONE and time.ticks_diff(end, time.ticks_ms()) > 0:
                 dl.step()
+                clock.now()
             if dl.state != Download.DONE:
                 dl._finish("timed out")
     finally:
@@ -314,26 +358,16 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
         last_ok = f.read() == text
     s = flash.stats()
     b = board.stats()
-    # A window shows overlapping load when, inside it, the flash service ran
-    # units, core 1 progressed, a frame finished and network bytes arrived.
-    # The network part needs the paced transfer in flight across the whole
-    # window (first bytes before it, end after it) and the window at least
-    # one pacing interval long, so the fixture sent during it; then the
-    # bytes drained right after it arrived inside it.
-    interval_us = net_config.get("interval_ms", 20) * 1000
-
-    def in_flight(w):
-        return (dl is not None and dl.first_us is not None and time.ticks_diff(w[7], dl.first_us) > 0
-                and (dl.end_us is None or time.ticks_diff(dl.end_us, w[8]) > 0) and w[1] >= interval_us)
-
-    full = [w for w in windows if w[2] > 0 and w[3] > 0 and w[5] > 0 and w[6] > 0 and in_flight(w)]
+    full = [w for w in windows if w[2] > 0 and w[3] > 0 and w[5] > 0]
     core1_idle = [w[0] for w in windows if w[3] == 0]
     gc_windows = [w[0] for w in windows if w[4] > 0]
     log("FLASH %s" % " ".join("%s=%d" % (k, s[k]) for k in sorted(s)))
     log("LOAD core1_loops=%d core1_collections=%d core1_gap_max_us=%d frame_us_max=%d download_bytes=%d "
-        "windows=%d full_overlap=%d core1_idle_windows=%d gc_windows=%d"
+        "windows=%d local_overlap=%d core1_idle_windows=%d gc_windows=%d"
         % (alloc.loops, alloc.collections, alloc.gap_max_us, b["frame_us_max"], dl.bytes if dl else 0,
            len(windows), len(full), len(core1_idle), len(gc_windows)))
+    if dl is not None:
+        dl.report()
     for p in (TMP, SETTINGS):
         try:
             os.remove(p)
@@ -352,14 +386,19 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
         problems.append("no collection ran during a save")
     if not [w for w in windows if w[5] > 0]:
         problems.append("no frame finished during a save")
+    if not full:
+        problems.append("no save window had flash units, core 1 progress and a finished frame at once")
     if dl is not None and not dl.ok:
         problems.append("download: %s" % dl.error)
-    if dl is not None and not full:
-        problems.append("no save window had flash units, core 1 progress, a finished frame and network bytes at once")
-    verdict = "FAIL" if problems else ("INCOMPLETE" if dl is None else "PASS")
-    if dl is None and not problems:
+    if problems:
+        verdict = "FAIL"
+    elif dl is None:
+        verdict = "INCOMPLETE"
         problems.append("no download configured")
-    log("RESULT %s saves=%d failures=%d worst_save_ms=%d stall_max_us=%d%s" % (
-        verdict, saves, failures, worst_ms, s["stall_max_us"],
-        (" problems: " + "; ".join(problems)) if problems else ""))
+    else:
+        verdict = "INCONCLUSIVE"
+        problems.append("local checks passed; whether the transfer overlapped a save needs correlate_s02.py "
+                        "and the fixture log")
+    log("RESULT %s saves=%d long_saves=%d failures=%d worst_save_ms=%d stall_max_us=%d problems: %s" % (
+        verdict, saves, long_saves, failures, worst_ms, s["stall_max_us"], "; ".join(problems)))
     return verdict

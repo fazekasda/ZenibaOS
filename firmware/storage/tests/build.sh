@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds and runs the flash service host tests (task S02).
-#   tests/build.sh <littlefs dir> <output dir> [<tinyusb src> <unpatched tinyusb src>]
+#   tests/build.sh <littlefs dir> <output dir> [<tinyusb src> <unpatched tinyusb src> [<sdk regs include>]]
 # The flake check passes the pinned MicroPython lib/littlefs, and the pinned
 # TinyUSB src tree with and without experiment/storage/c/tinyusb-msc-sense.patch.
 set -eu
@@ -9,6 +9,7 @@ lfs=$1
 out=$2
 tusb=${3:-}
 tusb_unpatched=${4:-}
+sdk_regs=${5:-}
 cc=${CC:-cc}
 mkdir -p "$out"
 # The flags the image's MicroPython build compiles littlefs with
@@ -26,13 +27,27 @@ lfs_flags="-DLFS2_NO_DEBUG -DLFS2_NO_WARN -DLFS2_NO_ERROR -DLFS2_NO_ASSERT"
 host_msc() {
     "$cc" -std=c11 -O2 -g -w -pthread -I"$here" -I"$here/tests" -I"$1" \
         -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000 \
-        "$here/tests/host_msc.c" "$here/tests/host_sim.c" "$here/zeniba_flash.c" "$here/zeniba_blockdev.c" \
-        -o "$2"
+        "$here/tests/host_msc.c" "$here/tests/host_msc_cb.c" "$here/tests/host_sim.c" "$here/zeniba_flash.c" \
+        "$here/zeniba_blockdev.c" -o "$2"
 }
+if [ -n "$sdk_regs" ]; then
+    "$cc" -std=c11 -Wall -Wextra -Werror -I"$here" -I"$sdk_regs" "$here/tests/host_dma_regs.c" -o "$out/host_dma_regs"
+fi
 if [ -n "$tusb" ]; then
     host_msc "$tusb" "$out/host_msc"
     # The pinned driver as it was: the host would read 02/3A/00. Must fail.
     host_msc "$tusb_unpatched" "$out/mutant-tinyusb"
+    # The patched driver without its command-scope calls: a WRITE10 sent
+    # again after a reset inherits the abandoned one's busy count. Must fail.
+    rm -rf "$out/tusb-noscope"
+    cp -R "$tusb" "$out/tusb-noscope"
+    chmod -R u+w "$out/tusb-noscope"
+    sed -i '/tud_msc_new_command_cb(); \/\/ ZenibaOS S02/d' "$out/tusb-noscope/class/msc/msc_device.c"
+    if grep -q 'tud_msc_new_command_cb();' "$out/tusb-noscope/class/msc/msc_device.c"; then
+        echo "mutant cmdscope: calls left" >&2
+        exit 1
+    fi
+    host_msc "$out/tusb-noscope" "$out/mutant-cmdscope"
 fi
 
 # Mutants: copies of the service with one rule broken. Each must make
@@ -43,9 +58,12 @@ fi
 #   dmamask   no DMA check with both cores held
 #   busy      a busy flash channel admitted
 #   chain     chains into a flash channel ignored
+#   span      transfer spans ignored (current address only)
+#   qmiread   the QMI (DIRECT_RX) not protected
 #   reprogram channels writing DMA or flash-interface registers ignored
 #   qmi       no QMI restore
 #   verify    no read-back
+# (mutant-tinyusb and mutant-cmdscope are host_msc against altered drivers.)
 mutate() {
     name=$1
     file=$2
@@ -67,7 +85,9 @@ mutate park zeniba_flash.c 'int parked = zf_port_park_peer(ZF_PARK_TIMEOUT_US);'
 mutate dma zeniba_flash.c 'while ((verdict = zf_port_dma_check(&offender)) != 0) {' 'while ((verdict = 0) != 0) {'
 mutate dmamask zeniba_flash.c 'int verdict = zf_port_dma_check(&offender);' 'int verdict = 0; (void)zf_port_dma_check;'
 mutate busy zeniba_flash_dma.h 'busy |= 1u << i;' '(void)busy;'
-mutate chain zeniba_flash_dma.h 'chained |= 1u << next;' '(void)chained;'
+mutate chain zeniba_flash_dma.h '                chained |= 1u << i;' '                (void)chained;'
+mutate span zeniba_flash_dma.h '    if (!incr) {' '    if (1) {'
+mutate qmiread zeniba_flash_dma.h '           || zf_span_hits(s, ZF_XIP_QMI_BASE, ZF_XIP_QMI_BASE + ZF_APB_BLOCK);' '           ;'
 mutate reprogram zeniba_flash_dma.h 'reprogram |= 1u << i;' '(void)reprogram;'
 mutate qmi zeniba_flash.c 'unit.qmi_repaired = zf_port_qmi_restore(&saved) ? 1u : 0u;' '(void)saved;'
 mutate verify zeniba_flash.c 'return memcmp(f, expected, len) == 0;' 'return true;'

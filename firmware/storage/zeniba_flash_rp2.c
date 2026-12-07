@@ -26,6 +26,7 @@
 #include "hardware/dma.h"
 #include "hardware/flash.h"
 #include "hardware/structs/ioqspi.h"
+#include "hardware/structs/dma_debug.h"
 #include "hardware/structs/qmi.h"
 #include "hardware/structs/timer.h"
 #include "hardware/sync.h"
@@ -37,6 +38,8 @@
 #define ZF_DMA_CTRL(n) (dma_hw->ch[n].al1_ctrl)
 #define ZF_DMA_READ_ADDR(n) (dma_hw->ch[n].read_addr)
 #define ZF_DMA_WRITE_ADDR(n) (dma_hw->ch[n].write_addr)
+#define ZF_DMA_TRANS_COUNT(n) (dma_hw->ch[n].transfer_count)
+#define ZF_DMA_TCR_RELOAD(n) (dma_debug_hw->ch[n].dbg_tcr)
 #include "zeniba_flash_dma.h"
 
 #define ZF_RAMFUNC(name) __no_inline_not_in_flash_func(name)
@@ -53,6 +56,16 @@ _Static_assert(MICROPY_HW_FLASH_STORAGE_BASE - MICROPY_HW_ROMFS_BYTES == ZF_RECO
     "rp2_flash.c puts ROMFS right below storage");
 
 _Static_assert(DMA_CH0_CTRL_TRIG_BUSY_BITS == ZF_DMA_CTRL_BUSY, "DMA busy bit");
+_Static_assert(DMA_CH0_CTRL_TRIG_DATA_SIZE_BITS == ZF_DMA_CTRL_DATA_SIZE_MASK
+    && DMA_CH0_CTRL_TRIG_DATA_SIZE_LSB == ZF_DMA_CTRL_DATA_SIZE_LSB, "DMA data size");
+_Static_assert(DMA_CH0_CTRL_TRIG_INCR_READ_BITS == ZF_DMA_CTRL_INCR_READ
+    && DMA_CH0_CTRL_TRIG_INCR_READ_REV_BITS == ZF_DMA_CTRL_INCR_READ_REV
+    && DMA_CH0_CTRL_TRIG_INCR_WRITE_BITS == ZF_DMA_CTRL_INCR_WRITE
+    && DMA_CH0_CTRL_TRIG_INCR_WRITE_REV_BITS == ZF_DMA_CTRL_INCR_WRITE_REV, "DMA increments");
+_Static_assert(DMA_CH0_CTRL_TRIG_RING_SIZE_BITS == ZF_DMA_CTRL_RING_SIZE_MASK
+    && DMA_CH0_CTRL_TRIG_RING_SEL_BITS == ZF_DMA_CTRL_RING_SEL, "DMA ring");
+_Static_assert(DMA_CH0_TRANS_COUNT_COUNT_BITS == ZF_DMA_COUNT_MASK && DMA_CH0_TRANS_COUNT_MODE_LSB == ZF_DMA_MODE_LSB
+    && DMA_CH0_TRANS_COUNT_MODE_VALUE_NORMAL == ZF_DMA_MODE_NORMAL, "DMA transfer count");
 _Static_assert(DMA_CH0_CTRL_TRIG_EN_BITS == ZF_DMA_CTRL_EN, "DMA enable bit");
 _Static_assert(DMA_CH0_CTRL_TRIG_CHAIN_TO_BITS == ZF_DMA_CTRL_CHAIN_MASK
     && DMA_CH0_CTRL_TRIG_CHAIN_TO_LSB == ZF_DMA_CTRL_CHAIN_LSB, "DMA chain field");

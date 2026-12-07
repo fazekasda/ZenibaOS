@@ -83,13 +83,15 @@ typedef enum {
 // TinyUSB calls WRITE10 again with the same arguments after a 0 (busy)
 // return, so a refused write retries itself. A retry rewrites the whole
 // buffer, which is idempotent, but each one may erase again: give up after
-// this many consecutive busy returns for the same request.
+// this many consecutive busy returns within one command. The budget belongs
+// to the command: zf_msc_new_command() starts a fresh one, and msc_disk.c
+// calls it from tud_msc_new_command_cb(), which the S02 image's TinyUSB
+// invokes for each valid CBW and on BOT and bus resets. A host that resets
+// during a busy write and sends the same WRITE10 again gets the full budget.
 #define ZF_MSC_BUSY_RETRIES 8u
 
 typedef struct {
-    uint32_t lba;
-    uint32_t offset;
-    uint32_t busy;         // consecutive busy returns for (lba, offset)
+    uint32_t busy;         // consecutive busy returns in the current command
     uint32_t gave_up;      // requests failed after ZF_MSC_BUSY_RETRIES
     uint32_t retried_touched; // busy returns after the sector was already erased
 } zf_msc_retry_t;
@@ -103,6 +105,9 @@ void zf_msc_sense_codes(zf_sense_t sense, uint8_t *key, uint8_t *asc, uint8_t *a
 
 // READ10 over the public partition. Returns bufsize or -1 with *sense set.
 int32_t zf_msc_read(uint32_t lba, uint32_t offset, void *buf, uint32_t bufsize, zf_sense_t *sense);
+
+// A new command begins, or a reset ended the current one.
+void zf_msc_new_command(zf_msc_retry_t *retry);
 
 // WRITE10 over the public partition. Returns bufsize when written and
 // verified, 0 for "busy, call again" (bounded per request), or -1 with

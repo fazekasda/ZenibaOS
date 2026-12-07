@@ -1,11 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# Host test of the S02 bench verdict: runs zeniba_s02.main() as frozen into
-# the image, on the private littlefs mounted at "/" by zeniba_storage over
-# the fake flash, with a thread for core 1 and stand-ins for the board, the
-# flash service statistics and the P07 network service. Frames and network
-# bytes arrive on wall time, as on the badge, so the measured save windows
-# see only what really happened inside them.
+# Host test of the S02 bench's local verdict: runs zeniba_s02.main() as
+# frozen into the image, on the private littlefs mounted at "/" by
+# zeniba_storage over the fake flash, with a thread for core 1 and
+# stand-ins for the board, the flash service statistics and the P07 network
+# service. Frames finish on wall time, as on the badge, so the measured save
+# windows see only what really happened inside them.
+#
+# The bench never returns PASS: whether the transfer overlapped a save is
+# decided by correlate_s02.py from the fixture's log
+# (test/test_bench_net.py runs that over the real service and fixture).
+# Here the network stand-in only checks the digest path; transfers that end
+# before the saves or stall through them stay INCONCLUSIVE on the badge.
 #
 #   micropython -X heapsize=96M bench.py <storage dir> <fakes dir>
 import hashlib
@@ -22,6 +28,7 @@ sys.path.insert(0, src)
 
 import rp2  # noqa: E402
 import zeniba_s02  # noqa: E402
+from s02_board import Board, Flash  # noqa: E402
 import zeniba_storage as zs  # noqa: E402
 
 failures = []
@@ -33,55 +40,6 @@ def check(cond, msg):
     print(("ok   " if cond else "FAIL ") + msg)
     if not cond:
         failures.append(msg)
-
-
-class Board:
-    """A frame finishes frame_us after present(), whatever the CPU does, like
-    the DMA and its interrupt. sync=True counts it at present(): no frame
-    can finish inside a save window then."""
-    WIDTH, HEIGHT = 160, 120
-
-    def __init__(self, frame_us=300, sync=False):
-        self.frame_us = frame_us
-        self.sync = sync
-        self.started = []
-
-    def init(self):
-        return 0, 0
-
-    def fill(self, *a):
-        pass
-
-    def text(self, *a):
-        pass
-
-    def rgb(self, r, g, b):
-        return (r << 16) | (g << 8) | b
-
-    def present(self):
-        self.started.append(time.ticks_add(time.ticks_us(), 0 if self.sync else self.frame_us))
-        return 0
-
-    def ready(self):
-        return True
-
-    def stats(self):
-        now = time.ticks_us()
-        return {"frames": sum(1 for t in self.started if time.ticks_diff(now, t) >= 0), "frame_us_max": 30000}
-
-
-class Flash:
-    """The service statistics; units are the fake flash's erases and programs."""
-
-    def partitions(self):
-        return (("private", 0xF00000, 0xFE000, True),)
-
-    def reset_stats(self):
-        pass
-
-    def stats(self):
-        return {"critical_sections": rp2.counts["erase"] + rp2.counts["program"], "err_EVERIFY": 0,
-                "stall_max_us": 1000}
 
 
 def body(size):
@@ -174,7 +132,7 @@ def run(name, **kw):
     kw.setdefault("thread", _thread)
     kw.setdefault("net_config", {"size": SIZE, "interval_ms": 0})
     try:
-        return zeniba_s02.main(saves=6, flash=Flash(), pump_ms=8000, **kw)
+        return zeniba_s02.main(saves=6, flash=Flash(), pump_ms=8000, long_saves=1, long_bytes=16384, **kw)
     finally:
         vfs.umount("/")
         vfs.mount(vfs.VfsPosix(), "/")
@@ -182,14 +140,14 @@ def run(name, **kw):
 
 SIZE = 96 * 1024
 RATE = 24          # bytes per ms: the transfer lasts about 4 s, across all six saves
-check(run("everything overlaps the saves", net=Net(SIZE, RATE)) == "PASS",
-      "PASS: every window has flash units, core 1 progress, a finished frame and new network bytes")
+check(run("everything overlaps the saves", net=Net(SIZE, RATE)) == "INCONCLUSIVE",
+      "local checks pass: INCONCLUSIVE, never PASS, until correlate_s02.py decides the overlap")
 check(run("digest mismatch", net=Net(SIZE, RATE, corrupt=True)) == "FAIL",
       "a download whose bytes differ fails")
-check(run("download over before the saves", net=Net(SIZE, 1 << 20)) == "FAIL",
-      "a transfer that ended before the saves (BODY state seen, no bytes inside a window) fails")
-check(run("transfer stalled through the saves", net=Net(SIZE, RATE, gap_after=4096, gap_ms=3000)) == "FAIL",
-      "a transfer in BODY state that delivers nothing while the saves run fails")
+check(run("download over before the saves", net=Net(SIZE, 1 << 20)) == "INCONCLUSIVE",
+      "a transfer that ended before the saves is not judged on the badge (no PASS)")
+check(run("transfer stalled through the saves", net=Net(SIZE, RATE, gap_after=4096, gap_ms=3000)) == "INCONCLUSIVE",
+      "a transfer that stalled through the saves is not judged on the badge (no PASS)")
 check(run("frames finish only outside the windows", net=Net(SIZE, RATE), board=Board(sync=True)) == "FAIL",
       "frames counted when presented, never finishing inside a save, fail")
 check(run("core 1 idle", net=Net(SIZE, RATE), thread=NoThread()) == "FAIL",

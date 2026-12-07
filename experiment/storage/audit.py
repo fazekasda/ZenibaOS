@@ -320,6 +320,14 @@ def main():
            and users("zf_write_ex") == ["zeniba_blockdev.c.o"],
            "USB disk READ10/WRITE10 go through zeniba_blockdev.c and zf_write_ex (%s, %s)"
            % (users("zf_msc_write"), users("zf_write_ex")))
+    # The WRITE10 busy-retry budget belongs to one command: msc_disk.c's
+    # tud_msc_new_command_cb overrides the driver's weak default (the cross
+    # reference names the defining file first; the weak definer is not
+    # listed as a caller), and the patched driver calls it (checked in the
+    # disassembly below).
+    ncb = [os.path.basename(u) for u in xr.get("tud_msc_new_command_cb", [])]
+    expect(ncb[:1] == ["msc_disk.c.o"] and users("zf_msc_new_command") == ["msc_disk.c.o"],
+           "msc_disk.c's command-scope callback is the linked definition and calls zf_msc_new_command (%s)" % ncb)
     expect(set(users("zf_program")) >= {"rp2_flash.c.o"} and set(users("zf_erase")) >= {"rp2_flash.c.o"},
            "rp2.Flash program and ioctl erase use the service")
     expect("zeniba_blockdev.c.o" in users("zf_read"), "USB disk READ10 reads through zf_read")
@@ -339,6 +347,13 @@ def main():
     # ---- the masked section runs from RAM, on both cores ----
     funcs = parse_dis(base + ".dis")
     addrs = by_addr(funcs)
+    # The patched TinyUSB calls the command-scope callback on a bus reset
+    # (mscd_reset), on a BOT reset (mscd_control_xfer_cb, with the static
+    # proc_bot_reset inlined or not) and on each valid CBW (mscd_xfer_cb).
+    scope_callers = sorted(n for n in funcs if "tud_msc_new_command_cb" in call_sequence(funcs, addrs, n))
+    expect("mscd_reset" in scope_callers and "mscd_xfer_cb" in scope_callers
+           and ("mscd_control_xfer_cb" in scope_callers or "proc_bot_reset" in scope_callers),
+           "TinyUSB calls tud_msc_new_command_cb on bus reset, BOT reset and each CBW (%s)" % scope_callers)
     flash_end = syms["__flash_binary_end"][0]
     reached, bad, indirect = ram_closure(funcs, addrs, RAM_ROOTS, flash_end)
     with open(os.path.join(a.out, "ram-closure.txt"), "w") as f:

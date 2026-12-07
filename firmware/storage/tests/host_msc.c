@@ -14,7 +14,9 @@
 // the callback chose (range: 05/21/00, write error: 03/0C/00), never the
 // driver's NOT READY default; a busy service is retried through the driver
 // and the command passes; a service that stays busy fails the command after
-// ZF_MSC_BUSY_RETRIES calls with a bounded number of erases.
+// ZF_MSC_BUSY_RETRIES calls with a bounded number of erases; the budget
+// belongs to the command, so a BOT reset or bus reset during a busy WRITE10
+// followed by the same WRITE10 gets the full budget again.
 
 #include "class/msc/msc_device.c"
 
@@ -112,7 +114,13 @@ bool tud_control_status(uint8_t rhport, tusb_control_request_t const *request) {
 
 // ---- the S02 callbacks (msc_disk.c's, over zeniba_blockdev.c) ----
 
-static zf_msc_retry_t retry;
+// tud_msc_new_command_cb() in host_msc_cb.c resets this: the S02 image's
+// TinyUSB calls it for each valid CBW and on BOT and bus resets. The
+// unpatched driver never does.
+zf_msc_retry_t host_msc_retry;
+uint32_t host_msc_new_commands;
+#define retry host_msc_retry
+#define new_commands host_msc_new_commands
 static uint32_t write_calls;
 
 static void set_sense(uint8_t lun, zf_sense_t sense) {
@@ -184,6 +192,20 @@ static void clear_stall(uint8_t ep) {
         stalled_out = false;
     }
     mscd_control_xfer_cb(0, CONTROL_STAGE_SETUP, &req);
+}
+
+// The class request a host sends for BOT reset recovery (BOT 3.1), followed
+// by clearing both endpoint halts.
+static void bot_reset(void) {
+    tusb_control_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.bmRequestType_bit.type = TUSB_REQ_TYPE_CLASS;
+    req.bmRequestType_bit.recipient = TUSB_REQ_RCPT_INTERFACE;
+    req.bRequest = MSC_REQ_RESET;
+    req.wIndex = _mscd_itf.itf_num;
+    CHECK(mscd_control_xfer_cb(0, CONTROL_STAGE_SETUP, &req));
+    clear_stall(EP_IN);
+    clear_stall(EP_OUT);
 }
 
 // Sends a CBW. The device then wants data, retries, or answers.
@@ -332,6 +354,45 @@ int main(void) {
     printf("-- the next command after a failure starts afresh\n");
     CHECK_EQ(command(true, 41, 1), MSC_CSW_STATUS_PASSED);
     CHECK_EQ(_mscd_itf.sense_key, 0);
+
+    // A host that gives up on a busy WRITE10 resets the device and sends the
+    // same command again. The new command gets the whole budget, not what
+    // the abandoned one left.
+    const char *resets[] = { "BOT reset", "bus reset" };
+    for (int k = 0; k < 2; k++) {
+        printf("-- a %s during a busy WRITE10, then the same WRITE10\n", resets[k]);
+        memset(&retry, 0, sizeof(retry));
+        new_commands = 0;
+        write_calls = 0;
+        sim_cfg.refuse_every = 1;
+        send_cbw(true, 42, 1);
+        st = run_host(4);                      // 5 busy callbacks, no answer yet
+        CHECK_EQ(st, 0xff);
+        CHECK_EQ(write_calls, 5);
+        // The reset aborts the transfer: the driver's queued busy retry is
+        // never delivered.
+        event.pending = false;
+        if (k == 0) {
+            bot_reset();
+        } else {
+            mscd_reset(0);
+            CHECK(mscd_open(0, itf, sizeof(desc)) == sizeof(desc));
+        }
+        CHECK_EQ(_mscd_itf.stage, MSC_STAGE_CMD);
+        write_calls = 0;
+        zf_get_stats(&before);
+        CHECK_EQ(command(true, 42, 1), MSC_CSW_STATUS_FAILED);
+        zf_get_stats(&after);
+        sim_cfg.refuse_every = 0;
+        printf("   new command: %u callbacks before it failed (budget %u), %u erases, command-scope calls %u\n",
+            write_calls, ZF_MSC_BUSY_RETRIES, after.erased_sectors - before.erased_sectors, new_commands);
+        CHECK_EQ(write_calls, ZF_MSC_BUSY_RETRIES);
+        CHECK(after.erased_sectors - before.erased_sectors <= ZF_MSC_BUSY_RETRIES);
+        expect_sense(0x03, 0x0c, 0x00, "the same WRITE10, still busy");
+        // And with the service free the same command passes.
+        CHECK_EQ(command(true, 42, 1), MSC_CSW_STATUS_PASSED);
+        CHECK(memcmp(sim_flash + ZF_PUBLIC_OFFSET + 42 * BLOCK, data, BLOCK) == 0);
+    }
 
     printf("%d checks, %d failed\n", checks, failures);
     if (failures) {

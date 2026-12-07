@@ -231,7 +231,7 @@
 
  // This implementation does Not support Flash sector caching.
  #if MICROPY_FATFS_MAX_SS != FLASH_SECTOR_SIZE
-@@ -36,9 +39,20 @@
+@@ -36,9 +39,26 @@
  #endif
 
  #define BLOCK_SIZE          (FLASH_SECTOR_SIZE)
@@ -252,10 +252,16 @@
 +        tud_msc_set_sense(lun, key, asc, ascq);
 +    }
 +}
++
++// The busy-retry budget belongs to one command: the S02 image's TinyUSB
++// calls this for each new CBW and on BOT and bus resets.
++void tud_msc_new_command_cb(void) {
++    zf_msc_new_command(&zeniba_msc_retry);
++}
 
  #define WRITE_BUSY_STATUS_TIMEOUT 1000000llu
 
-@@ -104,21 +118,22 @@
+@@ -104,21 +124,22 @@
  // Callback invoked when received READ10 command.
  // Copy disk's data to buffer (up to bufsize) and return number of copied bytes.
  int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void *buffer, uint32_t bufsize) {

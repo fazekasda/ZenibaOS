@@ -108,6 +108,9 @@ void sim_dma_hw_trigger(uint32_t ch);
 uint32_t sim_dma_ctrl(uint32_t ch);
 // How many times the channel has started (CPU trigger or chain).
 uint32_t sim_dma_starts(uint32_t ch);
+// Adds CTRL bits (DATA_SIZE, INCR_*, RING_*) and sets TRANS_COUNT and the
+// DBG_TCR reload count, for the span cases.
+void sim_dma_shape(uint32_t ch, uint32_t ctrl_bits, uint32_t trans_count, uint32_t reload);
 // Sets CTRL bits directly, e.g. the latched READ_ERROR/WRITE_ERROR bits.
 void sim_dma_set_bits(uint32_t ch, uint32_t bits);
 

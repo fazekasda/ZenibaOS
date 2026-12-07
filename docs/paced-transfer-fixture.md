@@ -61,6 +61,7 @@ Each line on stdout, and in the `--log` file if given, is a JSON object with `t_
 | `request` | `request_id`, `count`, `repeat`, `peer`, parameters | A `/paced` request arrived. `count` includes this one. |
 | `repeat_detected` | `request_id`, `count`, `peer` | The ID had been seen before. |
 | `first_chunk` | `request_id`, `bytes` | First chunk written. |
+| `chunk` | `request_id`, `index`, `offset`, `bytes`, `start_ms` | Only with `serve --log-chunks`. One body chunk was written. `start_ms` is the time just before the write began, so no byte of the chunk left the server earlier; `t_ms` is after the write returned. |
 | `pause` | `request_id`, `ms` | Server starts the pause. |
 | `complete` | `request_id`, `bytes`, `sha256`, `duration_ms` | All bytes written. |
 | `aborted` | `request_id`, `bytes`, `error` | Client went away before the end. |

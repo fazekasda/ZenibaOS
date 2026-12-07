@@ -359,6 +359,28 @@ static void self_chain(zf_dma_channel_t *ch) {
     }
 }
 
+#define INCR_R ZF_DMA_CTRL_INCR_READ
+#define INCR_W ZF_DMA_CTRL_INCR_WRITE
+#define REV_R ZF_DMA_CTRL_INCR_READ_REV
+#define REV_W ZF_DMA_CTRL_INCR_WRITE_REV
+#define SIZE32 (2u << ZF_DMA_CTRL_DATA_SIZE_LSB)
+#define RING(n, w) (((uint32_t)(n) << ZF_DMA_CTRL_RING_SIZE_LSB) | ((w) ? ZF_DMA_CTRL_RING_SEL : 0u))
+#define ENDLESS (0xfu << ZF_DMA_MODE_LSB)
+#define SELF (0x1u << ZF_DMA_MODE_LSB)
+#define QMI_DIRECT_RX (QMI_REG + 0x08)
+
+static zf_dma_verdict_t one(zf_dma_channel_t c4, uint32_t *who) {
+    zf_dma_channel_t ch[ZF_DMA_CHANNELS];
+    memset(ch, 0, sizeof(ch));
+    self_chain(ch);
+    c4.ctrl |= CHAIN(4) & ~ZF_DMA_CTRL_CHAIN_MASK;
+    if (!(c4.ctrl & ZF_DMA_CTRL_CHAIN_MASK)) {
+        c4.ctrl |= CHAIN(4);
+    }
+    ch[4] = c4;
+    return zf_dma_verdict(ch, ZF_DMA_CHANNELS, who);
+}
+
 static void test_dma_rule(void) {
     begin("DMA admission rule");
     zf_dma_channel_t ch[ZF_DMA_CHANNELS];
@@ -366,66 +388,115 @@ static void test_dma_rule(void) {
     memset(ch, 0, sizeof(ch));
     self_chain(ch);
     CHECK_EQ(zf_dma_verdict(ch, ZF_DMA_CHANNELS, &who), ZF_DMA_SAFE);
-    // Normal display, radio and finished guest transfers: SRAM to PIO
-    // running, an idle display channel still pointing at a .rodata command,
-    // an idle SPI channel that wrote from a PSRAM buffer.
-    ch[0].ctrl |= EN | BUSY; ch[0].read_addr = SRAM_ADDR; ch[0].write_addr = PIO_TXF;
-    ch[1].ctrl |= EN | BUSY; ch[1].read_addr = PIO_TXF; ch[1].write_addr = SRAM_ADDR;
-    ch[2].ctrl |= EN; ch[2].read_addr = FLASH_ADDR + 12; ch[2].write_addr = PIO_TXF;
-    ch[3].ctrl |= EN; ch[3].read_addr = PSRAM_ADDR + 512; ch[3].write_addr = PIO_TXF;
+    // Normal display and radio: SRAM chunks to a PIO FIFO and back, 8 and
+    // 32 bits, running; an idle display channel still pointing at a
+    // .rodata command; an idle SPI channel that wrote from PSRAM.
+    ch[0] = (zf_dma_channel_t){ EN | BUSY | INCR_R | CHAIN(0), SRAM_ADDR, PIO_TXF, 640, 640 };
+    ch[1] = (zf_dma_channel_t){ EN | BUSY | SIZE32 | INCR_R | CHAIN(1), SRAM_ADDR, PIO_TXF, 128, 128 };
+    ch[2] = (zf_dma_channel_t){ EN | BUSY | SIZE32 | INCR_W | CHAIN(2), PIO_TXF + 0x20, SRAM_ADDR + 0x1000, 128, 128 };
+    ch[3] = (zf_dma_channel_t){ EN | INCR_R | CHAIN(3), FLASH_ADDR + 12, PIO_TXF, 0, 20 };
+    ch[5] = (zf_dma_channel_t){ EN | SIZE32 | INCR_R | CHAIN(5), PSRAM_ADDR + 512, PIO_TXF, 0, 512 };
     CHECK_EQ(zf_dma_verdict(ch, ZF_DMA_CHANNELS, &who), ZF_DMA_SAFE);
-    // A busy channel on flash, PSRAM, the XIP stream FIFOs or the boundary.
-    static const uint32_t on_flash[][2] = {
-        { FLASH_ADDR, PIO_TXF }, { SRAM_ADDR, PSRAM_ADDR }, { XIP_AUX, SRAM_ADDR }, { 0x1fffffffu, PIO_TXF },
-    };
-    for (unsigned k = 0; k < 4; k++) {
-        zf_dma_channel_t c[ZF_DMA_CHANNELS];
-        memcpy(c, ch, sizeof(c));
-        c[4].ctrl |= EN | BUSY;
-        c[4].read_addr = on_flash[k][0];
-        c[4].write_addr = on_flash[k][1];
-        CHECK_EQ(zf_dma_verdict(c, ZF_DMA_CHANNELS, &who), ZF_DMA_BUSY);
-        CHECK_EQ(who, 1u << 4);
-    }
-    // Not flash: SRAM start, the byte below XIP.
-    ch[5].ctrl |= EN | BUSY; ch[5].read_addr = 0x20000000u; ch[5].write_addr = 0x0fffffffu;
+
+    // Running on flash, PSRAM, the XIP FIFOs, the boundary byte.
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY, FLASH_ADDR, PIO_TXF, 4, 4 }, &who), ZF_DMA_BUSY);
+    CHECK_EQ(who, 1u << 4);
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY | INCR_W, SRAM_ADDR, PSRAM_ADDR, 4, 4 }, &who), ZF_DMA_BUSY);
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY, XIP_AUX, SRAM_ADDR, 4, 4 }, &who), ZF_DMA_BUSY);
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY, 0x1fffffffu, PIO_TXF, 1, 1 }, &who), ZF_DMA_BUSY);
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY | INCR_R, 0x20000000u, 0x0fffffffu, 1, 1 }, &who), ZF_DMA_SAFE);
+    // Reading the QMI's DIRECT_RX FIFO consumes it: running or chained to,
+    // refused; idle and not chained to, admitted. So are the QSPI pads and
+    // XIP control, read or written.
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY | SIZE32 | INCR_W, QMI_DIRECT_RX, SRAM_ADDR, 8, 8 }, &who),
+        ZF_DMA_BUSY);
+    CHECK_EQ(one((zf_dma_channel_t){ EN | SIZE32 | INCR_W, QMI_DIRECT_RX, SRAM_ADDR, 0, 8 }, &who), ZF_DMA_SAFE);
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY, SRAM_ADDR, QMI_REG + 0x04, 1, 1 }, &who), ZF_DMA_BUSY);
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY, SRAM_ADDR, 0x40040004u, 1, 1 }, &who), ZF_DMA_BUSY);
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY, 0x400c8000u, SRAM_ADDR, 1, 1 }, &who), ZF_DMA_BUSY);
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY, 0x40030010u, SRAM_ADDR, 1, 1 }, &who), ZF_DMA_BUSY);
+    memcpy(ch, (zf_dma_channel_t[ZF_DMA_CHANNELS]){ 0 }, sizeof(ch));
+    self_chain(ch);
+    ch[6] = (zf_dma_channel_t){ EN | BUSY | CHAIN(7), SRAM_ADDR, PIO_TXF, 4, 4 };
+    ch[7] = (zf_dma_channel_t){ EN | SIZE32 | INCR_W | CHAIN(7), QMI_DIRECT_RX, SRAM_ADDR, 0, 8 };
+    CHECK_EQ(zf_dma_verdict(ch, ZF_DMA_CHANNELS, &who), ZF_DMA_CHAINED);
+    CHECK_EQ(who, 1u << 7);
+
+    // Spans: where the current address points is not enough.
+    // A 32-bit read counting up from just below XIP's end into SRAM is
+    // fine; one counting up from SRAM's start is fine; one counting down
+    // from SRAM's start reaches XIP.
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY | SIZE32 | INCR_R, 0x20000000u, PIO_TXF, 0x100, 0x100 }, &who),
+        ZF_DMA_SAFE);
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY | SIZE32 | INCR_R | REV_R, 0x20000010u, PIO_TXF, 0x10, 0x10 }, &who),
+        ZF_DMA_BUSY);
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY | SIZE32 | INCR_R | REV_R, 0x20000010u, PIO_TXF, 0x5, 0x5 }, &who),
+        ZF_DMA_SAFE);
+    // A write that will walk from SRAM, past the peripherals' start, into
+    // the QSPI IO bank.
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY | SIZE32 | INCR_W, PIO_TXF, 0x20080000u, 0x08000000u, 0 }, &who),
+        ZF_DMA_BUSY);
+    // A count that would wrap the address space covers everything, the DMA
+    // block included: refused.
+    CHECK(one((zf_dma_channel_t){ EN | BUSY | SIZE32 | INCR_W, PIO_TXF, 0xfffffff0u, 0x10, 0x10 }, &who)
+        != ZF_DMA_SAFE);
+    // A ring keeps an incrementing address in its aligned window, whatever
+    // the count, even endless; the other side is not ringed.
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY | INCR_R | RING(8, 0), SRAM_ADDR + 0x40, PIO_TXF, ENDLESS | 1, 1 }, &who),
+        ZF_DMA_SAFE);
+    CHECK(one((zf_dma_channel_t){ EN | BUSY | INCR_R | INCR_W | RING(8, 0), SRAM_ADDR, SRAM_ADDR, ENDLESS | 1, 1 },
+        &who) != ZF_DMA_SAFE);
+    // Endless or self-triggering and moving: unbounded. Endless between
+    // fixed addresses (a PIO-to-PIO pump): bounded.
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY | INCR_R, SRAM_ADDR, PIO_TXF, ENDLESS | 1, 1 }, &who), ZF_DMA_BUSY);
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY | INCR_R, SRAM_ADDR, PIO_TXF, SELF | 1, 1 }, &who), ZF_DMA_BUSY);
+    CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY, PIO_TXF + 0x20, PIO_TXF, ENDLESS | 1, 1 }, &who), ZF_DMA_SAFE);
+
+    // Chains: a chained-to channel restarts with its reload count.
+    memcpy(ch, (zf_dma_channel_t[ZF_DMA_CHANNELS]){ 0 }, sizeof(ch));
+    self_chain(ch);
+    ch[7] = (zf_dma_channel_t){ EN | BUSY | INCR_R | CHAIN(8), SRAM_ADDR, PIO_TXF, 64, 64 };
+    ch[8] = (zf_dma_channel_t){ EN | INCR_R | CHAIN(8), SRAM_ADDR + 0x100, PIO_TXF, 0, 64 };
     CHECK_EQ(zf_dma_verdict(ch, ZF_DMA_CHANNELS, &who), ZF_DMA_SAFE);
-    // A disabled channel on flash transfers nothing, even busy (paused).
-    ch[6].ctrl = (ch[6].ctrl & ~EN) | BUSY; ch[6].read_addr = FLASH_ADDR;
-    CHECK_EQ(zf_dma_verdict(ch, ZF_DMA_CHANNELS, &who), ZF_DMA_SAFE);
-    // Chains into a flash channel: from a busy SRAM channel, from an idle
-    // one, in a repeating cycle 9 -> 3 -> 9. Busy bits do not matter.
-    zf_dma_channel_t c[ZF_DMA_CHANNELS];
-    memcpy(c, ch, sizeof(c));
-    c[7].ctrl = EN | BUSY | CHAIN(8); c[7].read_addr = SRAM_ADDR; c[7].write_addr = PIO_TXF;
-    c[8].ctrl = EN | CHAIN(8); c[8].read_addr = FLASH_ADDR; c[8].write_addr = PIO_TXF;
-    CHECK_EQ(zf_dma_verdict(c, ZF_DMA_CHANNELS, &who), ZF_DMA_CHAINED);
+    ch[8].read_addr = 0x20000000u;
+    ch[8].ctrl |= REV_R;
+    CHECK_EQ(zf_dma_verdict(ch, ZF_DMA_CHANNELS, &who), ZF_DMA_CHAINED);
     CHECK_EQ(who, 1u << 8);
-    c[7].ctrl &= ~BUSY;
-    CHECK_EQ(zf_dma_verdict(c, ZF_DMA_CHANNELS, &who), ZF_DMA_CHAINED);
-    memcpy(c, ch, sizeof(c));
-    c[9].ctrl = EN | CHAIN(3); c[9].read_addr = SRAM_ADDR; c[9].write_addr = PIO_TXF;
-    c[3].ctrl = EN | CHAIN(9); c[3].read_addr = PSRAM_ADDR; c[3].write_addr = PIO_TXF;
+    ch[8].ctrl &= ~REV_R;
+    ch[8].read_addr = FLASH_ADDR;
+    // Chained from a busy channel, from an idle one, and a repeating cycle
+    // 9 -> 3 -> 9 in every busy phase: refused. Busy bits do not matter.
+    CHECK_EQ(zf_dma_verdict(ch, ZF_DMA_CHANNELS, &who), ZF_DMA_CHAINED);
+    ch[7].ctrl &= ~BUSY;
+    CHECK_EQ(zf_dma_verdict(ch, ZF_DMA_CHANNELS, &who), ZF_DMA_CHAINED);
+    zf_dma_channel_t c[ZF_DMA_CHANNELS];
+    memcpy(c, (zf_dma_channel_t[ZF_DMA_CHANNELS]){ 0 }, sizeof(c));
+    self_chain(c);
+    c[9] = (zf_dma_channel_t){ EN | CHAIN(3), SRAM_ADDR, PIO_TXF, 4, 4 };
+    c[3] = (zf_dma_channel_t){ EN | CHAIN(9), PSRAM_ADDR, PIO_TXF, 4, 4 };
     for (unsigned phase = 0; phase < 4; phase++) {
         c[9].ctrl = (c[9].ctrl & ~BUSY) | ((phase & 1) ? BUSY : 0);
         c[3].ctrl = (c[3].ctrl & ~BUSY) | ((phase & 2) ? BUSY : 0);
-        CHECK_EQ(zf_dma_verdict(c, ZF_DMA_CHANNELS, &who), ZF_DMA_CHAINED);
+        CHECK(zf_dma_verdict(c, ZF_DMA_CHANNELS, &who) != ZF_DMA_SAFE);
+        CHECK(who & (1u << 3));
     }
-    // The same cycle between SRAM channels is the radio's business.
     c[3].read_addr = SRAM_ADDR;
     CHECK_EQ(zf_dma_verdict(c, ZF_DMA_CHANNELS, &who), ZF_DMA_SAFE);
-    // A disabled channel's chain is ignored.
-    memcpy(c, ch, sizeof(c));
-    c[7].ctrl = CHAIN(8); c[8].ctrl = EN | CHAIN(8); c[8].read_addr = FLASH_ADDR;
+    // A disabled channel's chain is ignored; a disabled channel never runs.
+    memcpy(c, (zf_dma_channel_t[ZF_DMA_CHANNELS]){ 0 }, sizeof(c));
+    self_chain(c);
+    c[7] = (zf_dma_channel_t){ CHAIN(8), SRAM_ADDR, PIO_TXF, 4, 4 };
+    c[8] = (zf_dma_channel_t){ EN | CHAIN(8), FLASH_ADDR, PIO_TXF, 0, 4 };
+    c[6] = (zf_dma_channel_t){ BUSY | CHAIN(6), FLASH_ADDR, PIO_TXF, 4, 4 };
     CHECK_EQ(zf_dma_verdict(c, ZF_DMA_CHANNELS, &who), ZF_DMA_SAFE);
-    // Channels that write DMA or flash-interface registers, idle or busy:
-    // control-block reprogramming, the QMI, the QSPI pads.
-    static const uint32_t control[] = { DMA_REG + 0x3c, DMA_REG + 0x450, QMI_REG + 0x0c, 0x40040004u, 0x400c8000u };
-    for (unsigned k = 0; k < 5; k++) {
-        memcpy(c, ch, sizeof(c));
-        c[10].ctrl = EN | CHAIN(10); c[10].read_addr = SRAM_ADDR; c[10].write_addr = control[k];
-        CHECK_EQ(zf_dma_verdict(c, ZF_DMA_CHANNELS, &who), ZF_DMA_REPROGRAM);
-        CHECK_EQ(who, 1u << 10);
+
+    // Writing the DMA block: control-block reprogramming by a running or
+    // chained-to channel is refused; an idle channel nothing starts may
+    // point there.
+    static const uint32_t control[] = { DMA_REG + 0x3c, DMA_REG + 0x450, DMA_REG + 0x00 };
+    for (unsigned k = 0; k < 3; k++) {
+        CHECK_EQ(one((zf_dma_channel_t){ EN | BUSY | SIZE32, SRAM_ADDR, control[k], 4, 4 }, &who), ZF_DMA_REPROGRAM);
+        CHECK_EQ(one((zf_dma_channel_t){ EN | SIZE32, SRAM_ADDR, control[k], 0, 4 }, &who), ZF_DMA_SAFE);
     }
 }
 
@@ -541,11 +612,28 @@ static void test_dma_wait(void) {
     no_faults("dma progress");
 
     begin("a channel that rewrites DMA registers is refused");
+    // A running control-block writer; an idle one nothing starts is fine.
     sim_dma_config(10, SRAM_ADDR, DMA_REG + 0x3c, 80, -1, true);
+    CHECK_EQ(zf_write(ZF_PART_PRIVATE, 0, pattern, SECTOR), ZF_OK);
+    sim_dma_config(10, SRAM_ADDR, DMA_REG + 0x3c, 100000000, -1, true);
+    sim_dma_trigger(10);
     CHECK_EQ(zf_write(ZF_PART_PRIVATE, 0, pattern, SECTOR), ZF_EBUSY);
     zf_get_stats(&s);
     CHECK_EQ(s.dma_refusals[ZF_DMA_REPROGRAM], 1);
+    sim_dma_abort_all();
     sim_dma_config(10, SRAM_ADDR, PIO_TXF, 80, -1, true);
+
+    begin("a running channel reading the QMI's DIRECT_RX FIFO is refused");
+    sim_dma_config(11, QMI_DIRECT_RX, SRAM_ADDR, 100000000, -1, true);
+    sim_dma_shape(11, SIZE32 | INCR_W, 8, 8);
+    sim_dma_trigger(11);
+    CHECK_EQ(zf_write(ZF_PART_PRIVATE, 0, pattern, SECTOR), ZF_EBUSY);
+    CHECK_EQ(sim_count.ops, 0);
+    zf_get_stats(&s);
+    CHECK_EQ(s.dma_refusals[ZF_DMA_BUSY], 1);
+    CHECK_EQ(s.dma_last_offender, 1u << 11);
+    sim_dma_abort_all();
+    CHECK_EQ(zf_write(ZF_PART_PRIVATE, 0, pattern, SECTOR), ZF_OK);
 
     begin("hazard appears after masking");
     sim_inject_masked_dma_hazard();
@@ -828,7 +916,14 @@ static void test_stress(void) {
     static uint8_t buf[2 * SECTOR];
     uint32_t ok = 0;
     uint32_t t0 = sim_now_us();
-    for (uint32_t k = 0; sim_now_us() - t0 < 1500000; k++) {
+    // Run for at least 1.5 s, and on until every load source has done its
+    // share, so a starved host (many runs on two CPUs) slows the test down
+    // instead of failing its liveness checks. The cap only ends a hang.
+    for (uint32_t k = 0; sim_now_us() - t0 < 60000000; k++) {
+        if (sim_now_us() - t0 >= 1500000 && ok > 5 && load.writes > 5 && busy_retries > 0
+            && sim_count.gc_collections > 10 && sim_count.gc_parked_writer > 0 && k >= 64) {
+            break;
+        }
         fill(buf, 2 * SECTOR, 1000 + k);
         uint32_t off = (k % 100) * 2 * SECTOR;
         if (write_retrying(ZF_PART_PRIVATE, off, buf, 2 * SECTOR) == ZF_OK
@@ -868,14 +963,64 @@ static int bd_read(const struct lfs2_config *c, lfs2_block_t block, lfs2_off_t o
     return zf_read(ZF_PART_PRIVATE, block * SECTOR + off, buf, size) == ZF_OK ? 0 : LFS2_ERR_IO;
 }
 
+// The status of the last program or erase this block device handed to
+// littlefs, and how it reports a refusal. Only core 0 uses this device, so
+// a failed save is attributed to the operation that failed, not to a
+// counter the other core's writes also change.
+static zf_status_t bd_last;
+static uint32_t bd_failed_ops, bd_failed_ops_total;
+enum { BD_HONEST, BD_FALSE_SUCCESS, BD_WRONG_ERRNO };
+static int bd_mode = BD_HONEST;
+
+// A zero return must mean the bytes are on flash. littlefs validates its
+// programs by reading them back and relocates on a mismatch, so a device
+// that reports success for a refused write can pass a save-level check;
+// this checks the claim where it is made.
+static uint32_t bd_false_ok;
+
+static bool all_erased(const uint8_t *p, uint32_t len) {
+    for (uint32_t i = 0; i < len; i++) {
+        if (p[i] != 0xff) {
+            return false;
+        }
+    }
+    return true;
+}
+static uint8_t bd_verify[SECTOR];
+
+static int bd_result(zf_status_t st, uint32_t offset, const void *expect, uint32_t len) {
+    bd_last = st;
+    if (st == ZF_OK || bd_mode == BD_FALSE_SUCCESS) {
+        if (len > sizeof(bd_verify) || zf_read(ZF_PART_PRIVATE, offset, bd_verify, len) != ZF_OK) {
+            bd_false_ok++;
+        } else if (expect != NULL ? memcmp(bd_verify, expect, len) != 0 : !all_erased(bd_verify, len)) {
+            bd_false_ok++;
+        }
+    }
+    if (st == ZF_OK) {
+        return 0;
+    }
+    bd_failed_ops++;
+    bd_failed_ops_total++;
+    // Negative controls: a device that hides the refusal, or reports it as
+    // something else. The contract checks must catch both.
+    if (bd_mode == BD_FALSE_SUCCESS) {
+        return 0;
+    }
+    if (bd_mode == BD_WRONG_ERRNO) {
+        return LFS2_ERR_NOSPC;
+    }
+    return LFS2_ERR_IO;
+}
+
 static int bd_prog(const struct lfs2_config *c, lfs2_block_t block, lfs2_off_t off, const void *buf, lfs2_size_t size) {
     (void)c;
-    return zf_program(ZF_PART_PRIVATE, block * SECTOR + off, buf, size) == ZF_OK ? 0 : LFS2_ERR_IO;
+    return bd_result(zf_program(ZF_PART_PRIVATE, block * SECTOR + off, buf, size), block * SECTOR + off, buf, size);
 }
 
 static int bd_erase(const struct lfs2_config *c, lfs2_block_t block) {
     (void)c;
-    return zf_erase(ZF_PART_PRIVATE, block * SECTOR, SECTOR) == ZF_OK ? 0 : LFS2_ERR_IO;
+    return bd_result(zf_erase(ZF_PART_PRIVATE, block * SECTOR, SECTOR), block * SECTOR, NULL, SECTOR);
 }
 
 static int bd_sync(const struct lfs2_config *c) {
@@ -1110,12 +1255,104 @@ static void test_refusal_periodic(void) {
 }
 
 
+// One save under the refusal contract. Returns the number of violations:
+// a save that reports success must read back the new value; one that fails
+// must report LFS2_ERR_IO for an operation the service refused with EBUSY,
+// leave the old value readable on the same mount, and succeed when retried
+// there.
+static int checked_save(lfs2_t *lfs, const char *old, const char *new_text, int *refused) {
+    int violations = 0;
+    for (int tries = 0; tries < 50; tries++) {
+        bd_failed_ops = 0;
+        int err = save(lfs, new_text);
+        if (err == 0) {
+            // Success must mean the new value on flash, not only in this
+            // mount's caches: a second mount reads it from the device.
+            if (load_settings(lfs, back, sizeof(back)) != 0 || strcmp(back, new_text) != 0) {
+                violations++;
+            }
+            lfs2_t probe;
+            if (lfs2_mount(&probe, &lfs_cfg) != 0) {
+                violations++;
+            } else {
+                if (load_settings(&probe, back, sizeof(back)) != 0 || strcmp(back, new_text) != 0) {
+                    violations++;
+                }
+                lfs2_unmount(&probe);
+            }
+            return violations;
+        }
+        (*refused)++;
+        if (err != LFS2_ERR_IO || bd_last != ZF_EBUSY) {
+            violations++;
+        }
+        if (old != NULL && (load_settings(lfs, back, sizeof(back)) != 0 || strcmp(back, old) != 0)) {
+            violations++;
+        }
+    }
+    return violations + 1;  // never succeeded on the same mount
+}
+
+static int contract_run(int mode, int *refused) {
+    sim_reset();
+    sim_bind_core(0);
+    bd_mode = BD_HONEST;
+    lfs2_t lfs;
+    int violations = 0;
+    if (lfs2_format(&lfs, &lfs_cfg) || lfs2_mount(&lfs, &lfs_cfg)) {
+        return 1000;
+    }
+    bd_mode = mode;
+    sim_cfg.refuse_every = 47;
+    *refused = 0;
+    bd_failed_ops_total = 0;
+    bd_false_ok = 0;
+    prev[0] = 0;
+    for (uint32_t n = 0; n < 20; n++) {
+        settings_text(text, n);
+        violations += checked_save(&lfs, n ? prev : NULL, text, refused);
+        memcpy(prev, text, strlen(text) + 1);
+    }
+    sim_cfg.refuse_every = 0;
+    bd_mode = BD_HONEST;
+    violations += (int)bd_false_ok;
+    // After a remount the last save that reported success must be there.
+    lfs2_unmount(&lfs);
+    if (lfs2_mount(&lfs, &lfs_cfg) != 0 || load_settings(&lfs, back, sizeof(back)) != 0 || strcmp(back, prev) != 0) {
+        violations++;
+    } else {
+        lfs2_unmount(&lfs);
+    }
+    return violations;
+}
+
+static void test_contract_controls(void) {
+    begin("the refusal contract checker, with negative controls");
+    int refused;
+    uint32_t hidden;
+    int v = contract_run(BD_HONEST, &refused);
+    printf("   honest device: %d refused saves, %d violations\n", refused, v);
+    CHECK(refused > 0);
+    CHECK_EQ(v, 0);
+    v = contract_run(BD_FALSE_SUCCESS, &refused);
+    hidden = bd_failed_ops_total;
+    printf("   device reporting success for %u refused operations: %d violations\n", (unsigned)hidden, v);
+    CHECK(hidden > 0);
+    CHECK(v > 0);
+    v = contract_run(BD_WRONG_ERRNO, &refused);
+    printf("   device reporting refusals as LFS2_ERR_NOSPC: %d refused saves, %d violations\n", refused, v);
+    CHECK(refused > 0);
+    CHECK(v > 0);
+}
+
 static void test_live_save(void) {
     begin("littlefs settings save under display, allocation and download load");
     lfs2_t lfs;
     CHECK_EQ(lfs2_format(&lfs, &lfs_cfg), 0);
     CHECK_EQ(lfs2_mount(&lfs, &lfs_cfg), 0);
     busy_retries = 0;
+    bd_false_ok = 0;
+    bd_mode = BD_HONEST;
     uint32_t refused_saves = 0;
     // Every 97th park is refused, as if the other core stayed masked past
     // the timeout: some saves fail with EBUSY on every host, and each save
@@ -1135,10 +1372,9 @@ static void test_live_save(void) {
         // back on the same mount, and retrying the save on the same mount
         // succeeds.
         while ((err = save(&lfs, text)) != 0 && tries < 50) {
-            zf_stats_t s;
-            zf_get_stats(&s);
+            // The failing operation itself was refused with EBUSY.
             CHECK_EQ(err, LFS2_ERR_IO);
-            CHECK(s.errors[-ZF_EBUSY] > 0);
+            CHECK_EQ(bd_last, ZF_EBUSY);
             if (n > 0) {
                 CHECK_EQ(load_settings(&lfs, back, sizeof(back)), 0);
                 CHECK(strcmp(prev, back) == 0);
@@ -1152,8 +1388,15 @@ static void test_live_save(void) {
         if (err != 0) {
             break;
         }
+        // A save that returned 0 holds the new value, on this mount and on
+        // flash as a second mount reads it.
         CHECK_EQ(load_settings(&lfs, back, sizeof(back)), 0);
         CHECK(strcmp(text, back) == 0);
+        lfs2_t probe;
+        CHECK_EQ(lfs2_mount(&probe, &lfs_cfg), 0);
+        CHECK_EQ(load_settings(&probe, back, sizeof(back)), 0);
+        CHECK(strcmp(text, back) == 0);
+        CHECK_EQ(lfs2_unmount(&probe), 0);
         memcpy(prev, text, strlen(text) + 1);
         saves++;
         // Foreground work between saves.
@@ -1182,6 +1425,8 @@ static void test_live_save(void) {
     CHECK_EQ(lfs2_unmount(&lfs), 0);
     CHECK_EQ(saves, 40);
     CHECK(refused_saves > 0);
+    // Every program and erase that reported success left its bytes.
+    CHECK_EQ(bd_false_ok, 0);
     CHECK_EQ(protocol_errors(), 0);
     // Every load source ran; the rates depend on the host.
     CHECK(sim_count.gc_collections > 0);
@@ -1214,20 +1459,22 @@ static void test_interrupted_save(void) {
     sim_cfg.refuse_lockouts = 1;
     int cerr = lfs2_file_close(&lfs, &f);
     int rerr = cerr ? cerr : lfs2_rename(&lfs, "settings.tmp", "settings");
+    // The failing call failed because its last device operation was
+    // refused with EBUSY, and littlefs reported it as an I/O error.
+    zf_status_t failed_with = bd_last;
     sim_cfg.refuse_lockouts = 0;
     int refused = cerr != 0 || rerr != 0;
     printf("   refused unit: close %d, rename %d\n", cerr, rerr);
     stop_peer(&p, t);
     CHECK(refused);
+    CHECK_EQ(cerr ? cerr : rerr, LFS2_ERR_IO);
+    CHECK_EQ(failed_with, ZF_EBUSY);
     lfs2_unmount(&lfs);
     // After the failed save: remount and read the earlier settings.
     CHECK_EQ(lfs2_mount(&lfs, &lfs_cfg), 0);
     char got[10000];
     CHECK_EQ(load_settings(&lfs, got, sizeof(got)), 0);
     CHECK(strcmp(got, text) == 0);
-    zf_stats_t s;
-    zf_get_stats(&s);
-    CHECK(s.errors[-ZF_EBUSY] >= 1);
     // And the next save goes through.
     CHECK_EQ(save(&lfs, back), 0);
     CHECK_EQ(load_settings(&lfs, got, sizeof(got)), 0);
@@ -1316,6 +1563,7 @@ static void test_bounds(void) {
 static int32_t tinyusb_write10(zf_msc_retry_t *r, uint32_t lba, const uint8_t *buf, uint32_t size,
     uint32_t *calls, zf_sense_t *sense) {
     *calls = 0;
+    zf_msc_new_command(r);  // the CBW
     for (;;) {
         int32_t ret = zf_msc_write(r, lba, 0, buf, size, sense);
         (*calls)++;
@@ -1384,6 +1632,7 @@ static void test_msc(void) {
     zf_get_stats(&before);
     uint32_t calls = 0;
     int32_t ret;
+    zf_msc_new_command(&r);
     do {
         // Every attempt erases, then cannot park core 1 for its first page.
         sim_cfg.allow_lockouts = 1;
@@ -1397,9 +1646,10 @@ static void test_msc(void) {
     CHECK_EQ(calls, ZF_MSC_BUSY_RETRIES);
     CHECK_EQ(after.erased_sectors - before.erased_sectors, ZF_MSC_BUSY_RETRIES);
     CHECK_EQ(r.gave_up, 1);
-    // The counter is per request: the next write starts afresh.
+    // The counter is per command: the next write starts afresh.
     sim_cfg.allow_lockouts = 0;
     sim_cfg.refuse_lockouts = 0;
+    zf_msc_new_command(&r);
     CHECK_EQ(zf_msc_write(&r, 41, 0, buf, SECTOR, &sense), SECTOR);
 
     printf("-- zf_write_ex progress across sectors\n");
@@ -1443,6 +1693,7 @@ int main(void) {
     test_stress();
     test_refusal_sweep();
     test_refusal_periodic();
+    test_contract_controls();
     test_live_save();
     test_interrupted_save();
     test_vendor_lfs_migration();

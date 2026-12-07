@@ -7,6 +7,9 @@ ld=$2
 status=0
 "$out/host_layout" "$ld" || status=1
 "$out/host_flash" || status=1
+if [ -x "$out/host_dma_regs" ]; then
+    "$out/host_dma_regs" || status=1
+fi
 if [ -x "$out/host_msc" ]; then
     "$out/host_msc" || status=1
 fi

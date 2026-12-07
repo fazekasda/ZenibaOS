@@ -1,6 +1,41 @@
 --- a/src/class/msc/msc_device.c
 +++ b/src/class/msc/msc_device.c
-@@ -878,7 +878,10 @@
+@@ -243,6 +243,10 @@
+   (void) scsi_cmd;
+ }
+
++// ZenibaOS S02: per-command state ends with the command.
++TU_ATTR_WEAK void tud_msc_new_command_cb(void) {
++}
++
+ TU_ATTR_WEAK uint8_t tud_msc_get_maxlun_cb(void) {
+   return 1;
+ }
+@@ -366,6 +370,7 @@
+ void mscd_reset(uint8_t rhport) {
+   (void) rhport;
+   tu_memclr(&_mscd_itf, sizeof(mscd_interface_t));
++  tud_msc_new_command_cb(); // ZenibaOS S02: bus reset ends the command
+ }
+
+ uint16_t mscd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint16_t max_len) {
+@@ -396,6 +401,7 @@
+   p_msc->sense_key           = 0;
+   p_msc->add_sense_code      = 0;
+   p_msc->add_sense_qualifier = 0;
++  tud_msc_new_command_cb(); // ZenibaOS S02: BOT reset ends the command
+ }
+
+ // Invoked when a control transfer occurred on an interface of this class
+@@ -496,6 +502,7 @@
+       }
+
+       memcpy(p_cbw, _mscd_epbuf.buf, sizeof(msc_cbw_t));
++      tud_msc_new_command_cb(); // ZenibaOS S02: a new command begins
+
+       TU_LOG_DRV("  SCSI Command [Lun%u]: %s\r\n", p_cbw->lun, tu_lookup_find(&_msc_scsi_cmd_table, p_cbw->command[0]));
+       // TU_LOG_MEM(CFG_TUD_MSC_LOG_LEVEL, p_cbw, xferred_bytes, 2);
+@@ -878,7 +885,10 @@
        case TUD_MSC_RET_ERROR:
          // error -> endpoint is stalled & status in CSW set to failed
          TU_LOG_DRV("  IO read() failed\r\n");
@@ -12,7 +47,7 @@
          fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
          break;
 
-@@ -935,7 +938,10 @@
+@@ -935,7 +945,10 @@
        case TUD_MSC_RET_ERROR:
          // IO error -> failed this scsi op
          TU_LOG_DRV("  IO write() failed\r\n");
@@ -23,3 +58,17 @@
 +        }
          fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
          break;
+
+--- a/src/class/msc/msc_device.h
++++ b/src/class/msc/msc_device.h
+@@ -153,6 +153,10 @@
+ // Invoked to check if device is writable as part of SCSI WRITE10
+ bool tud_msc_is_writable_cb(uint8_t lun);
+
++// ZenibaOS S02: invoked when a valid CBW starts a new command and when a BOT
++// reset or bus reset ends the current one, to drop per-command state.
++void tud_msc_new_command_cb(void);
++
+ //--------------------------------------------------------------------+
+ // Internal Class Driver API
+ //--------------------------------------------------------------------+

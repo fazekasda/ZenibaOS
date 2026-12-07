@@ -19,7 +19,12 @@
 # hostTests: the service against a simulated two-core RP2350 (QMI, DMA,
 #            lockout, P04 parking), a littlefs settings save under load,
 #            USB disk mode through the pinned TinyUSB MSC driver, the
-#            layout/linker consistency check, and ten mutants.
+#            layout/linker consistency check, and 13 mutants (DMA admission
+#            and spans checked against the pinned SDK register headers).
+# bootTests: the boot mount, a refused settings save and the bench's local
+#            verdict on the pinned unix port; then the bench over the real
+#            P07 service and the P06 fixture on loopback, judged by
+#            correlate_s02.py, with negative controls.
 # check:     artifact audit of the image against P08 (layout.py on this and
 #            earlier images, call graph and RAM placement, routing).
 #
@@ -54,6 +59,9 @@ let
   # TinyUSB replaced the sense a READ10/WRITE10 callback set with NOT READY,
   # MEDIUM NOT PRESENT; this keeps it. tests/host_msc.c runs the driver.
   tinyusbPatch = ./c/tinyusb-msc-sense.patch;
+  # A unix port with tls, _thread and VfsLfs2 for test/test_bench_net.py, as
+  # the P07 checks use. Its own test suite says nothing about S02.
+  micropythonTls = pkgs.micropython.overrideAttrs { doCheck = false; };
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
 
   image = p08.overrideAttrs (old: {
@@ -132,6 +140,10 @@ let
       # The driver's other built-in commands already default the sense only
       # when none is set; READ10 and WRITE10 now do the same.
       test "$(grep -c 'ZenibaOS S02: keep a sense the callback set' $tu)" -eq 2
+      # And it scopes per-command state: tud_msc_new_command_cb() on each
+      # valid CBW, BOT reset and bus reset.
+      test "$(grep -c 'tud_msc_new_command_cb(); // ZenibaOS S02' $tu)" -eq 3
+      grep -qx 'void tud_msc_new_command_cb(void);' $mp/lib/tinyusb/src/class/msc/msc_device.h
       ! grep -q '^        set_sense_medium_not_present(p_msc->cbw.lun);$' $tu
 
       mh=$mp/lib/pico-sdk/src/rp2_common/pico_multicore/include/pico/multicore.h
@@ -195,15 +207,17 @@ let
       cp -R --no-preserve=mode ${reference.buildRoot}/micropython/lib/tinyusb "$TMPDIR/tinyusb"
       patch -d "$TMPDIR/tinyusb" -p1 < ${tinyusbPatch}
       sh tests/build.sh ${reference.buildRoot}/micropython/lib/littlefs "$TMPDIR/out" \
-        "$TMPDIR/tinyusb/src" ${reference.buildRoot}/micropython/lib/tinyusb/src > build-log 2>&1 || { cat build-log; exit 1; }
+        "$TMPDIR/tinyusb/src" ${reference.buildRoot}/micropython/lib/tinyusb/src \
+        ${reference.buildRoot}/micropython/lib/pico-sdk/src/rp2350/hardware_regs/include > build-log 2>&1 || { cat build-log; exit 1; }
       status=0
       sh tests/run.sh "$TMPDIR/out" zeniba_layout.ld > test-log 2>&1 || status=$?
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'host_flash: ok' test-log
       grep -qx 'host_msc: ok' test-log
+      grep -q '^host_dma_regs: ok' test-log
       grep -qx 'host_layout: ok' test-log
-      test "$(grep -c '^ok   mutant ' test-log)" -eq 10
+      test "$(grep -c '^ok   mutant ' test-log)" -eq 13
       runHook postBuild
     '';
     installPhase = ''
@@ -224,11 +238,19 @@ let
         ./_boot_fat.py
         ./zeniba_storage.py
         ./zeniba_s02.py
+        ./correlate_s02.py
         ./test
         ../../firmware/storage/zeniba_layout.h
+        ../network-service/zeniba_net.py
+        ../network-service/zeniba_net_device.py
+        ../../tools/paced-fixture/fixture.py
       ];
     };
-    nativeBuildInputs = [ pkgs.python3 ];
+    PYTHONDONTWRITEBYTECODE = 1;
+    nativeBuildInputs = [
+      pkgs.python3
+      pkgs.openssl
+    ];
     dontConfigure = true;
     buildPhase = ''
       runHook preBuild
@@ -239,7 +261,7 @@ let
       upy=mp/ports/unix/build-zeniba-storage/micropython
       fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
       python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
-      cp experiment/storage/test/fake/rp2.py "$fakes/"
+      cp experiment/storage/test/fake/rp2.py experiment/storage/test/fake/s02_board.py "$fakes/"
       status=0
       for t in boot_mount settings_save bench; do
         $upy -X heapsize=96M experiment/storage/test/$t.py "$PWD/experiment/storage" "$fakes" > $t-log 2>&1 || status=1
@@ -247,6 +269,16 @@ let
         cat $t-log >> test-log
         grep -qx "$t: ok" $t-log || status=1
       done
+      # The bench over the real P07 service, mbedTLS and the P06 fixture on
+      # loopback, correlated with correlate_s02.py. The pinned unix variant
+      # has no TLS, so this uses the one the P07 checks use.
+      MICROPYTHON=${micropythonTls}/bin/micropython \
+        python3 -m unittest -v experiment/storage/test/test_bench_net.py > bench-net-log 2>&1 || status=1
+      cat bench-net-log
+      cat bench-net-log >> test-log
+      grep -qx 'OK' bench-net-log || status=1
+      grep -q '^Ran 12 tests' bench-net-log || status=1
+      ! grep -q 'skipped' bench-net-log || status=1
       [ "$status" -eq 0 ]
       runHook postBuild
     '';

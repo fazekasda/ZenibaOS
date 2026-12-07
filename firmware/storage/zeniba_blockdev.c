@@ -47,6 +47,10 @@ int32_t zf_msc_read(uint32_t lba, uint32_t offset, void *buf, uint32_t bufsize, 
     return (int32_t)bufsize;
 }
 
+void zf_msc_new_command(zf_msc_retry_t *r) {
+    r->busy = 0;
+}
+
 int32_t zf_msc_write(zf_msc_retry_t *r, uint32_t lba, uint32_t offset, const void *buf, uint32_t bufsize,
     zf_sense_t *sense) {
     uint32_t addr;
@@ -54,9 +58,6 @@ int32_t zf_msc_write(zf_msc_retry_t *r, uint32_t lba, uint32_t offset, const voi
         *sense = ZF_SENSE_RANGE;
         r->busy = 0;
         return -1;
-    }
-    if (r->busy != 0 && (r->lba != lba || r->offset != offset)) {
-        r->busy = 0;
     }
     uint32_t done = 0;
     bool touched = false;
@@ -69,8 +70,6 @@ int32_t zf_msc_write(zf_msc_retry_t *r, uint32_t lba, uint32_t offset, const voi
     if (st == ZF_EBUSY && r->busy + 1 < ZF_MSC_BUSY_RETRIES) {
         // Nothing, or whole sectors and part of one, were written. The
         // retry rewrites the whole buffer.
-        r->lba = lba;
-        r->offset = offset;
         r->busy++;
         if (touched) {
             r->retried_touched++;

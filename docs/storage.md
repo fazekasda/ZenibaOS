@@ -20,7 +20,7 @@ Offsets are from the start of flash, so `0x10000000 + offset` is the XIP read ad
 
 | Partition | Measured | Decision |
 | --- | --- | --- |
-| firmware | Built on `main` with S01 merged, the S02 image ends at `0x1703D0`: 1,508,304 bytes, 71.9% of 2 MiB, 575 KiB free. The P08 candidate on the same base uses 1,495,808 bytes and the vendor 3.1.1 image 1,368,128. | Keep the vendor 2 MiB. S02 adds 12,496 bytes. The remaining 575 KiB is the budget for S03 to U05; the shell and recovery assets that grow fastest go in ROMFS instead. |
+| firmware | Built on `main` with S01 merged, the S02 image ends at `0x170938`: 1,509,688 bytes, 72.0% of 2 MiB, 573 KiB free. The P08 candidate on the same base uses 1,495,808 bytes and the vendor 3.1.1 image 1,368,128. | Keep the vendor 2 MiB. S02 adds 13,880 bytes. The remaining 573 KiB is the budget for S03 to U05; the shell and recovery assets that grow fastest go in ROMFS instead. |
 | recovery | The vendor ROMFS (fonts) writes 419,584 bytes at `0x10200000`. | Keep the vendor 1 MiB and its address, so the vendor ROMFS UF2 stays valid. About 600 KiB remains for launcher and recovery assets. |
 | public | The vendor FAT image is 3,072 sectors; its content writes 1,740,800 bytes at `0x10300000`. | Keep the vendor 12 MiB volume and address. A USB-formatted volume, the vendor `with-filesystem` UF2 and `_msc.py`'s CRC of `0x10300000` all still line up. |
 | private | littlefs needs a few blocks per directory and file; boot selections and settings are under 1 KiB each. | The vendor 1 MiB LittleFS minus the reserved tail: 254 blocks of 4 KiB, ample for copy-on-write commits and wear levelling at `block_cycles=100`. |
@@ -123,21 +123,33 @@ One coupling remains and needs a measurement. The collector gives up after 250 m
 | P02 display | 8-bit DMA from an SRAM chunk buffer to PIO1; the DMA interrupt refills the chunk from the static SRAM framebuffer | Keeps running to the end of the current chunk, then waits for its refill interrupt. The frame is stretched by the stall, not corrupted. No client is needed. |
 | CYW43 radio | PIO SPI with one DMA channel each way between SRAM buffers and PIO | A transfer in flight completes; the next one starts after the unit. The driver's firmware download at association time reads its blobs through `cyw43_write_bytes`; if any transfer reads from flash, the DMA rule waits for it. |
 | P02 display at init | Command bytes from `.rodata` | The channel stays enabled and idle, pointing at flash, until the first frame; nothing chains to it, so it is admitted |
-| `machine.SPI` and other one-shot users, `rp2.DMA` | Any address, configured by C or by Python | Running on flash or PSRAM: waited for. Finished and idle: admitted. Chained to from another enabled channel, or writing DMA or flash-interface registers: refused until reconfigured |
+| `machine.SPI` and other one-shot users, `rp2.DMA` | Any address, configured by C or by Python | Running with a span that reaches flash, PSRAM or the flash interface (the QMI's `DIRECT_RX` included): waited for. Finished and idle: admitted. Chained to from another enabled channel with such a span, or able to write DMA registers: refused until reconfigured |
 | `machine.I2S` | Two channels chaining to each other over PSRAM buffers | Refused for as long as it streams: every flash operation fails with `ZF_EBUSY`. Not used in V1. |
 
 ### DMA admission rule
 
-[`zeniba_flash_dma.h`](../firmware/storage/zeniba_flash_dma.h) holds the rule; the badge and the host simulation include the same code with different register accessors. It reads each channel's CTRL and both addresses once, in any order, and writes nothing: no channel is disabled, aborted or reconfigured, no trigger is lost and no latched error bit is cleared.
+[`zeniba_flash_dma.h`](../firmware/storage/zeniba_flash_dma.h) holds the rule; the badge and the host simulation include the same code with different register accessors. It reads each channel's CTRL, both addresses, the transfer count and the reload count (`DBG_TCR`) once, in any order, and writes nothing: no channel is disabled, aborted or reconfigured, no trigger is lost and no latched error bit is cleared.
 
-While both cores are held, only DMA can change a channel. An idle channel's CTRL fields and addresses change only by a write to the DMA register block, and a busy channel's addresses advance within the region they point into. An idle channel starts only by a CPU write, which cannot happen now, or by a chain from another enabled channel, or by a DMA write to the DMA block. So a unit is admitted if every enabled channel satisfies:
+While both cores are held, only DMA can change a channel. An idle channel's registers change only by a write to the DMA register block. An idle channel starts only by a CPU write, which cannot happen now, by a chain from another enabled channel, or by a DMA write to the DMA block. A running channel moves its addresses only within the span its CTRL and count allow. So the rule asks, for every channel that may run (enabled and busy, or chained to by an enabled channel), which addresses it can still read and write:
 
-- R1: it does not write the DMA, XIP control, QMI or QSPI pad/IO register blocks;
-- R2: if it reads or writes XIP, PSRAM or the XIP auxiliary FIFOs, it was idle when read, and no other enabled channel chains to it.
+- the transfer size from `DATA_SIZE`, whether each address moves (`INCR_READ`, `INCR_WRITE`) and in which direction (`INCR_*_REV`);
+- the count: `TRANS_COUNT` for a busy channel, the larger of `TRANS_COUNT` and the reload count for one that may be chained into; `TRIGGER_SELF` or `ENDLESS` mode makes it unbounded;
+- `RING_SIZE` confines the address `RING_SEL` picks to its aligned window, however long the count;
+- an unbounded moving address, or a span that wraps past 2^32, covers everything.
 
-These conditions refer only to fields that cannot change behind the check, apart from BUSY. A channel that R2 accepts was idle when read, and with nothing able to trigger it, it stays idle. A channel read busy is refused, even if it finished a moment later. A disabled channel transfers nothing and cannot be enabled behind the check. Chain cycles such as 9 to 3 to 9, handoffs between register reads, and the order of the reads therefore do not matter. If the rule does not hold within 50 ms, the call fails with `ZF_EBUSY` and nothing changed. `zf_get_stats()` counts these refusals by reason (busy, chained, reprogramming) and names the offending channels.
+A unit is refused if any such channel:
 
-An earlier version of this branch scanned the busy bits twice and gated idle channels by clearing EN. Review showed that a repeating chain can hide from any number of scans, that rewriting CTRL clears latched write-one-to-clear error bits, and that a disabled channel drops a trigger. The rule above needs none of that.
+- writes anywhere in the DMA register block (REPROGRAM: it could start or rewrite any channel behind the check);
+- may be chained into and its read or write span touches a protected region (CHAINED);
+- is busy and its read or write span touches a protected region (BUSY).
+
+The protected regions are the XIP and PSRAM windows with all their aliases (`0x10000000`-`0x1fffffff`), the XIP stream FIFOs (`XIP_AUX`), the QMI, XIP control, and the QSPI pad and IO banks. The QMI is protected as a whole because reading it has side effects: a DMA read of `DIRECT_RX` (`0x400d0008`) pops the FIFO the SDK reads flash command responses from. The review of `36528d7` found that the previous rule admitted exactly that transfer into SRAM; it now gets BUSY. Display and radio channels move between SRAM and PIO FIFOs and stay admitted. A channel that is idle and not chained to cannot move, so where it points does not matter; the P02 display's idle command channel pointing at `.rodata` is admitted for that reason.
+
+Every constant the rule uses (CTRL field positions, the `TRANS_COUNT` mode field, the address map) is checked at compile time against the pinned SDK headers `hardware/regs/dma.h`, `addressmap.h` and `qmi.h` by [`host_dma_regs.c`](../firmware/storage/tests/host_dma_regs.c), and on the badge by static asserts in `zeniba_flash_rp2.c`.
+
+The rule reads fields that cannot change behind the check, apart from BUSY and the moving addresses, and those move only inside the span it computes. A channel read busy is refused, even if it finished a moment later. Chain cycles such as 9 to 3 to 9, handoffs between register reads, and the order of the reads therefore do not matter. If the rule does not hold within 50 ms, the call fails with `ZF_EBUSY` and nothing changed. `zf_get_stats()` counts these refusals by reason (busy, chained, reprogramming) and names the offending channels.
+
+Earlier versions of this branch scanned the busy bits twice and gated idle channels by clearing EN, and then checked only each channel's current addresses against the flash range. Review showed that a repeating chain can hide from any number of scans, that rewriting CTRL clears latched write-one-to-clear error bits, that a disabled channel drops a trigger, and that a current-address check misses a transfer about to step into flash and a read with side effects on a register. The span rule needs none of that.
 
 Interrupts on both cores are masked for the unit, so display and radio interrupt handlers, PendSV and lwIP timers run after it. The radio and display see one unit's stall per unit; between units both cores run normally.
 
@@ -148,7 +160,7 @@ Interrupts on both cores are masked for the unit, so display and radio interrupt
 | `rp2.Flash.writeblocks` (FAT, littlefs) | Vendor critical section, return value ignored | `zf_write` or `zf_program`. Errors come back as `-EBUSY`, `-EROFS`, `-EINVAL` or `-EIO`, never as exceptions: `extmod/vfs_blockdev.c` calls the block protocol from inside littlefs and FAT without catching, so an exception would skip their cleanup. The image build checks that none of the three functions raises. |
 | `rp2.Flash.ioctl(6)` (littlefs erase) | Vendor critical section | `zf_erase`; returns `-EBUSY`, `-EINVAL` or `-EIO` |
 | `rp2.Flash(start=, len=)` and every read and write range | `start + len` could wrap; block numbers unchecked, a large one wrapped | [`zeniba_blockdev.h`](../firmware/storage/zeniba_blockdev.h): every bound by subtraction from a size already in range; out-of-range accesses return `-EINVAL` |
-| USB disk `READ10` / `WRITE10` | The whole 13 MiB storage range including LittleFS; erase and program with interrupts off and core 1 not locked out | The public partition only (3,072 blocks); every request range-checked, including one straddling the last block; writes through `zf_write_ex` in [`zeniba_blockdev.c`](../firmware/storage/zeniba_blockdev.c). A busy service returns 0, which makes TinyUSB call again with the same arguments; the retry rewrites the whole buffer. After 8 consecutive busy returns for one request it fails with a write-error sense. It never returns a partial count: in the pinned TinyUSB, a partial return calls back with the remaining data but the original LBA. The pinned TinyUSB also replaced the sense a callback set with NOT READY, MEDIUM NOT PRESENT (02/3A/00) whenever READ10 or WRITE10 failed; [`c/tinyusb-msc-sense.patch`](../experiment/storage/c/tinyusb-msc-sense.patch) keeps the callback's sense (05/21/00 out of range, 03/0C/00 write error), as the driver's own `fail_scsi_op()` already did. |
+| USB disk `READ10` / `WRITE10` | The whole 13 MiB storage range including LittleFS; erase and program with interrupts off and core 1 not locked out | The public partition only (3,072 blocks); every request range-checked, including one straddling the last block; writes through `zf_write_ex` in [`zeniba_blockdev.c`](../firmware/storage/zeniba_blockdev.c). A busy service returns 0, which makes TinyUSB call again with the same arguments; the retry rewrites the whole buffer. After 8 consecutive busy returns within one command it fails with a write-error sense. The budget belongs to the command, not to the LBA: the S02 image's TinyUSB calls `tud_msc_new_command_cb()` for every valid CBW, on a BOT reset and on a bus reset, and `msc_disk.c` resets the count there. A host that resets the device during a busy WRITE10 and sends the same command again gets all 8 retries. It never returns a partial count: in the pinned TinyUSB, a partial return calls back with the remaining data but the original LBA. The pinned TinyUSB also replaced the sense a callback set with NOT READY, MEDIUM NOT PRESENT (02/3A/00) whenever READ10 or WRITE10 failed; [`c/tinyusb-msc-sense.patch`](../experiment/storage/c/tinyusb-msc-sense.patch) keeps the callback's sense (05/21/00 out of range, 03/0C/00 write error), as the driver's own `fail_scsi_op()` already did, and adds the command-scope callback. |
 | Any other caller of `flash_range_erase`/`flash_range_program` | | The linker wraps both; a stray caller is routed through the service and stops the badge with a panic if the service refuses. Nothing calls them today, so the guard is not linked. |
 | `machine.freq()` | Lockout, then a new flash divisor | Unchanged: it writes QMI timing, not flash. The service saves and restores whatever divisor is current. |
 
@@ -165,32 +177,33 @@ Interrupts on both cores are masked for the unit, so display and radio interrupt
 | Operations | Multi-sector write from a heap buffer, in-place rewrite from a copy of itself, erase, page programs, programming over data fails verification, first and last sectors of public and private written while reserved and firmware stay erased |
 | Calling context | Masked and handler context refused; re-entry on the holding core refused |
 | Parking | Two-core write; a peer that never unmasks gives `ZF_EBUSY` after the park timeout with nothing written and no stale request; a peer holding the service gives `ZF_EBUSY` after the lock timeout; core 1 writing from its PSRAM stack |
-| DMA rule | The verdict on register tables: display, radio and finished guest transfers admitted; busy channels on flash, PSRAM, the XIP FIFOs and the boundary refused; chains into a flash channel from busy and idle channels and a repeating 9-3-9 cycle in every busy phase refused, the same cycle over SRAM admitted; disabled channels ignored; writes to DMA, QMI, QSPI pads and XIP control refused |
-| DMA in the service | Waiting for a 5 ms flash read; a transfer that never ends gives `ZF_EBUSY` with the reason and channel; a chain into a flash channel is refused, the channels are not touched, and the chained transfer still starts when its predecessor finishes; a repeating handoff injected between two register reads is refused; latched error bits and every channel's CTRL are identical after a write; display, radio and guest channels restarting on every read do not delay a write; a channel writing DMA registers is refused; a rule failure after the mask is retried |
+| DMA rule | The verdict on register tables: display, radio and finished guest transfers admitted; busy channels on flash, PSRAM, the XIP FIFOs and the boundary refused; a busy read of the QMI's `DIRECT_RX` into SRAM refused; spans: an SRAM transfer that steps into flash within its count, downward with `INCR_*_REV`, wrapping past 2^32, unbounded in `TRIGGER_SELF` or `ENDLESS` mode, or reaching flash only after a chained reload, refused; a ring that keeps a long transfer inside SRAM admitted; chains into a flash channel from busy and idle channels and a repeating 9-3-9 cycle in every busy phase refused, the same cycle over SRAM admitted; disabled channels ignored; writes to DMA, QMI, QSPI pads and XIP control refused |
+| DMA in the service | Waiting for a 5 ms flash read; a transfer that never ends gives `ZF_EBUSY` with the reason and channel; a chain into a flash channel is refused, the channels are not touched, and the chained transfer still starts when its predecessor finishes; a repeating handoff injected between two register reads is refused; latched error bits and every channel's CTRL are identical after a write; display, radio and guest channels restarting on every read do not delay a write; a running channel writing DMA registers is refused, an idle one is not; a running `DIRECT_RX` read is refused; a rule failure after the mask is retried |
 | QMI | Flash timing restored every unit; PSRAM window repaired when the SDK callback does not restore it |
 | Verification | A stuck cell in the second sector stops a two-sector write with the first sector intact |
 | Clients | Quiesce in order, resume in reverse, a refusal resumes only those already quiesced |
 | Block-device bounds | `rp2.Flash` windows and accesses at the exact end, one byte and one sector past it, oversize aligned lengths, 32-bit wrap, negative and unaligned values |
-| USB disk mode | Range at the last block and straddling it; busy before the erase, right after it, in the middle of programming and on the last page, each through TinyUSB's retry semantics, with the number of calls and erases counted; a write that fails after every erase gives up after 8 calls; `zf_write_ex` progress across sectors |
-| Stress | 1.5 s of both cores writing (core 0 private, core 1 public from its PSRAM stack) under P04 collections, display refills and radio service on core 0, guest flash reads and SRAM-only radio chains. Every 23rd park is refused; writers resume after the sectors `zf_write_ex` reports done. Any status other than `ZF_EBUSY` fails the test. |
+| USB disk mode | Range at the last block and straddling it; busy before the erase, right after it, in the middle of programming and on the last page, each through TinyUSB's retry semantics, with the number of calls and erases counted; a write that fails after every erase gives up after 8 calls in one command; `zf_write_ex` progress across sectors |
+| Stress | At least 1.5 s of both cores writing (core 0 private, core 1 public from its PSRAM stack) under P04 collections, display refills and radio service on core 0, guest flash reads and SRAM-only radio chains, and on until every load source has done its minimum share (a 60 s cap ends a hang). Every 23rd park is refused; writers resume after the sectors `zf_write_ex` reports done. Any status other than `ZF_EBUSY` fails the test. |
 | Refusal sweep | littlefs with the image's compile flags: for every program or erase of a save, refused whole or after part of its pages. Each time, the previous settings read back on the same mount, retrying on the same mount succeeds, and a remount reads the retried save |
 | Recurring refusals | Every 3rd to 97th block operation refused over 40 saves, whole, part-programmed, or as service units: no contract break. Saves always finish when refusals are further apart than one save's operations; closer refusals starve saves without breaking the contract |
-| Live settings save | 40 littlefs write-then-rename saves of 200 to 9,200 bytes with the vendor `_boot_fat.py` geometry, under the same load for at least one second, with every 97th park refused. A refused save must leave the previous settings readable on the same mount and succeed when retried there; a fresh mount sees the last one |
-| Refused save | The other core cannot be parked during the commit: the close fails, a remount shows the previous settings, the next save succeeds |
+| Live settings save | 40 littlefs write-then-rename saves of 200 to 9,200 bytes with the vendor `_boot_fat.py` geometry, under the same load for at least one second, with every 97th park refused. A save that returns 0 must read back the new value on its mount and on a second mount of the device. A save that fails must return `LFS2_ERR_IO` for an operation the service refused with `ZF_EBUSY` (the block device records the status it handed to littlefs, so another writer's refusals cannot stand in), leave the previous settings readable on the same mount and succeed when retried there. Every program and erase that reported success must have left its bytes; a fresh mount sees the last save |
+| Contract checker controls | The save contract above, single-threaded with every 47th park refused, against an honest block device and two broken ones: one that reports success for refused operations, one that reports refusals as `LFS2_ERR_NOSPC`. The honest one has no violations; each broken one has some. littlefs reads back every program and relocates on a mismatch, so a false success can pass a save-level check; the block-level check catches it |
+| Refused save | The other core cannot be parked during the commit: the close or rename fails with `LFS2_ERR_IO` for an operation refused with `ZF_EBUSY`, a remount shows the previous settings, the next save succeeds |
 | Vendor volume | A 256-block LittleFS does not mount as the 254-block private partition |
 
 Every case also requires zero simulated faults, zero collection timeouts and no error other than `ZF_EBUSY`. The live save and stress counts, from a run of the flake check on the build host:
 
 ```
-stress: calls 1250, units 17826 (erase 1627, program pages 16199), stall max 697 us, avg 75 us, park max 888 us, dma waits 202 (max 597 us), rechecks 77
-  813 refusals (every 23rd park), each retried from zf_write_ex progress; errors other than EBUSY: 0
-  GC 446 (timeouts 0, writer parked 439), worker writes 60 (errors 0), display chunks 1223, radio 380928 B
-live save: 40 saves of 200..9200 bytes, slowest 5743 us, 10 refused with EBUSY and retried on the same mount
-  calls 479, units 1801 (erase 133, program pages 1668), stall max 653 us, avg 73 us, dma waits 14 (max 405 us)
-  GC 321 (timeouts 0, writer parked 31), worker writes 40 (errors 0), display chunks 2515, radio 460288 B
+stress: calls 1304, units 18635 (erase 1699, program pages 16936), stall max 338 us, avg 73 us, park max 96 us, dma waits 201 (max 405 us), rechecks 60
+  849 refusals (every 23rd park), each retried from zf_write_ex progress; errors other than EBUSY: 0
+  GC 447 (timeouts 0, writer parked 429), worker writes 60 (errors 0), display chunks 1149, radio 375296 B
+live save: 40 saves of 200..9200 bytes, slowest 4823 us, 10 refused with EBUSY and retried on the same mount
+  calls 480, units 1789 (erase 133, program pages 1656), stall max 277 us, avg 71 us, dma waits 13 (max 402 us)
+  GC 321 (timeouts 0, writer parked 28), worker writes 40 (errors 0), display chunks 2545, radio 466432 B
 ```
 
-That run passed all 632 `host_flash` checks and 28 `host_msc` checks; `storage-boot-tests` passed boot_mount (96), settings_save (32) and bench (8).
+That run passed all 822 `host_flash` checks (the count varies by a few with the number of refused saves), 52 `host_msc` checks and `host_dma_regs` (25 constants); `storage-boot-tests` passed boot_mount (96), settings_save (32), bench (8) and the 12 tests of `test_bench_net.py`.
 
 These numbers describe the model, with a simulated erase of 200 µs and program of 20 µs and host scheduling noise. They are not badge timings.
 
@@ -205,7 +218,16 @@ The hosted job failed three checks in the live save, with save error `-5`, the w
 
 The refusal sweeps showed the contract holds with the image's littlefs flags, including programs refused partway. While building them I also found a test artifact: when refusals came faster than one save's units, the save could never finish, and the old loop then recorded the unsaved text as the previous settings. Six copies of the test suite run at once on two CPUs all pass.
 
-The check also builds ten mutants, each with one rule removed, and requires every one to fail:
+### The review of `36528d7`
+
+Four findings, fixed host-only:
+
+- **DMA side effects.** The rule admitted a DMA read of the QMI's `DIRECT_RX` FIFO into SRAM, which consumes the flash responses the SDK reads during the operation, and it checked only current addresses. The rule now computes each channel's whole span and protects the QMI and the other flash-interface blocks as regions (see [DMA admission rule](#dma-admission-rule)). The register constants are checked against the pinned SDK headers.
+- **Network evidence.** The bench drained the network before each save and again after it, and counted bytes drained after the save as having arrived during it. Bytes buffered in TLS before t0, or received after t1, satisfied that, and the fixture's 5 s default pause after the first chunk could put every save inside a silent transfer. The bench no longer claims overlap; see [Bench procedure](#bench-procedure-not-run) and the correlator below.
+- **Refusal tests.** The live save checked a global EBUSY counter that the other core's writes also raise, and read whole statistics structs while threads ran. The block device now records the status of the operation littlefs saw fail; success is coupled to the new value read through a second mount, and a block-level check catches a device that reports success for a refused operation. Negative controls for false success and the wrong errno must fail. Sixteen copies of `host_flash` run at once on two CPUs (`taskset -c 0,1`) all pass.
+- **USB retry budget.** The busy count reset only when the LBA or offset changed, so a host that reset the device during a busy WRITE10 and sent the same command again inherited the old count. It is now scoped to the command through the driver (above), and the test drives a real BOT reset and a bus reset through the class driver.
+
+The check also builds 13 mutants, each with one rule removed, and requires every one to fail:
 
 - masked section on the caller's stack: stack faults;
 - no lockout of the other core: PSRAM and ordering faults;
@@ -213,16 +235,19 @@ The check also builds ten mutants, each with one rule removed, and requires ever
 - no DMA check while both cores are held: PSRAM and ordering faults under load;
 - busy flash channels admitted: PSRAM faults;
 - chains into flash channels ignored: PSRAM faults from the repeating handoff;
+- spans ignored (current address only): the span cases;
+- the QMI not protected: the `DIRECT_RX` read admitted;
 - DMA-register writers ignored;
 - no QMI restore: timing faults;
 - no read-back: an undetected bad program;
-- the pinned TinyUSB without the sense patch: the host reads 02/3A/00.
+- the pinned TinyUSB without the sense patch: the host reads 02/3A/00;
+- the patched TinyUSB without its command-scope calls: a WRITE10 sent again after a reset gets 3 callbacks instead of 8.
 
-`host_msc` includes the TinyUSB MSC class driver source (`msc_device.c`) with the USB device stack stubbed. It sends Command Block Wrappers through `mscd_xfer_cb()`, clears stalls through `mscd_control_xfer_cb()` as a host does, and drives the driver's own busy-retry events. A READ10 or WRITE10 past the last block reads back 05/21/00. A write the service refuses twice passes on the third callback with one erase. A write that stays busy fails after 8 callbacks with 03/0C/00, and the next command starts afresh.
+`host_msc` includes the TinyUSB MSC class driver source (`msc_device.c`) with the USB device stack stubbed. It sends Command Block Wrappers through `mscd_xfer_cb()`, clears stalls through `mscd_control_xfer_cb()` as a host does, and drives the driver's own busy-retry events. The command-scope callback lives in its own file, [`host_msc_cb.c`](../firmware/storage/tests/host_msc_cb.c), so it overrides the driver's weak default at link time as `msc_disk.c` does on the badge. A READ10 or WRITE10 past the last block reads back 05/21/00. A write the service refuses twice passes on the third callback with one erase. A write that stays busy fails after 8 callbacks with 03/0C/00, and the next command starts afresh. A WRITE10 that has used 5 callbacks when the host sends a BOT reset (the class request, then clearing both halts), or when the bus resets, is followed by the same WRITE10: it gets the full 8 callbacks before failing, and passes once the service is free.
 
 `host_layout` checks the linker assertions against the header.
 
-`nix build .#checks.x86_64-linux.storage-boot-tests` builds the unix port of the pinned MicroPython tree with its VFS, littlefs and FAT drivers. It runs three fixtures against a fake `rp2.Flash` over the public, private and reserved range. That fake returns refused writes as `-EBUSY`, as the patched C does.
+`nix build .#checks.x86_64-linux.storage-boot-tests` builds the unix port of the pinned MicroPython tree with its VFS, littlefs and FAT drivers. It runs three fixtures against a fake `rp2.Flash` over the public, private and reserved range, then the bench over the real network service. That fake returns refused writes as `-EBUSY`, as the patched C does.
 
 - [`boot_mount.py`](../experiment/storage/test/boot_mount.py) executes the image's `_boot_fat.py` for every row of the [Boot mount](#boot-mount) table. Each boot runs twice, the boot and a retry, and must not change a single flash byte or write at all where nothing is formatted. The stock volume is filled until both of its blocks in the reserved tail hold data. Afterwards it still mounts with its own geometry, and every file, provisioning included, is byte-identical. Failures inside the policy are injected:
   - a block read that reports `-EIO` and leaves the buffer as it was;
@@ -241,15 +266,18 @@ The check also builds ten mutants, each with one rule removed, and requires ever
   - at the rename.
 
   Each time the save fails with `EBUSY`, the previous settings read back on the same mount, the next save on the same mount succeeds, and a remount sees it.
-- [`bench.py`](../experiment/storage/test/bench.py) runs `zeniba_s02.main()` with a thread for core 1 and stand-ins for the board, the statistics and the network. Frames finish and network bytes arrive on wall time, and the fake flash takes time per operation, during which the core 1 thread runs. A run where everything overlaps gives `PASS`. Each of these gives `FAIL`:
+- [`bench.py`](../experiment/storage/test/bench.py) runs `zeniba_s02.main()` with a thread for core 1 and stand-ins for the board, the statistics and the network, and checks the bench's local verdict. Frames finish on wall time, and the fake flash takes time per operation, during which the core 1 thread runs. A run where the local checks pass gives `INCONCLUSIVE`, never `PASS`. A transfer that ended before the saves or stalled through them also gives `INCONCLUSIVE`: the badge cannot judge network timing. Each of these gives `FAIL`:
   - a digest mismatch;
-  - a transfer that ended before the saves;
-  - a transfer sitting in BODY state with old bytes while the saves run;
   - frames counted when presented rather than when they finish;
   - an idle core 1;
   - a core 1 that never collects.
 
   No provisioning gives `INCOMPLETE`.
+- [`test_bench_net.py`](../experiment/storage/test/test_bench_net.py) runs the bench over the production P07 service: [`bench_net.py`](../experiment/storage/test/bench_net.py) runs `zeniba_net.Service` with the badge's port, real sockets and mbedTLS under the MicroPython unix port (nixpkgs' build, since the pinned variant has no TLS), against the P06 fixture on loopback with `--log-chunks`. Only the radio and DNS are stand-ins. The service fills its 2 KiB ring and the bench polls it only between saves, as on the badge. Then [`correlate_s02.py`](../experiment/storage/correlate_s02.py) judges the logs:
+  - a paced body across the saves: `PASS`, with at least one proven window;
+  - the fixture's pause after the first chunk covering every save: no window proven, the later ones refuted. The bench had read bytes before those saves and the transfer was still open after them, which the old drain check took for overlap.
+
+  Negative controls on the passing run's own logs must give the stated verdict: a digest mismatch at either end, a repeated request and the badge's own `FAIL` give `FAIL`; windows moved after the transfer give `FAIL` (every window refuted); reads moved before the request give `INCONCLUSIVE` (the clock bounds contradict each other); missing `WINDOW`, `READS`, `NET`, `RESULT` or chunk records, a request ID the fixture never saw, windows without local load, a loose clock bound and a 20 % drift allowance give `INCONCLUSIVE`.
 
 ## Image audit
 
@@ -260,18 +288,19 @@ The check also builds ten mutants, each with one rule removed, and requires ever
 - only `zeniba_flash_rp2.c` reaches the SDK erase and program; `rp2_flash.c` and `msc_disk.c` call the service; P08 called the SDK directly; only the service starts a timed lockout;
 - every function reachable by direct branches from the masked section and from the lockout victim, followed through linker veneers, is in SRAM, and none of their literal pools points into the flash image (24 functions; the only failure-only exit, `hard_assertion_failure`, follows an SDK range assertion the service's own checks rule out). P08's victim reached flash;
 - in the function that enters the masked section the calls run park, mask, SRAM stack, unmask, release; the trampoline sets SP and clears `MSPLIM`; the victim handler makes no calls; the DMA admission check runs from RAM;
-- `msc_disk.c` reaches flash only through `zeniba_blockdev.c` and `zf_write_ex`; the frozen boot mount is `zeniba_storage` (its recovery text and confirmation token are in the image);
+- `msc_disk.c` reaches flash only through `zeniba_blockdev.c` and `zf_write_ex`, and its `tud_msc_new_command_cb` is the linked definition, which `msc_device.c` calls; the frozen boot mount is `zeniba_storage` (its recovery text and confirmation token are in the image);
 - the runtime adapter, relay, loader and operation table input sections have exactly P08's sizes;
-- memory: static SRAM grows by 6,796 bytes: `.bss` +6,124 (4 KiB staging, 2 KiB stack, service state) and `.data` +672 (the code that must run from SRAM: masked section, DMA rule, lockout victim). Flash grows by 12,496 bytes.
+- memory: static SRAM grows by 7,388 bytes: `.bss` +6,116 (4 KiB staging, 2 KiB stack, service state) and `.data` +1,272 (the code that must run from SRAM: masked section, the span-based DMA rule, lockout victim). Flash grows by 13,880 bytes.
 
-For the image built on 7 December 2026 from `main` with S01 merged, the UF2 SHA-256 was `c7761f76bf738b39d9f6120b52775db32065da2a97882ce53050441b1de1e0e3`. Rebuild and compare before any bench run; any change under `firmware/` or `experiment/` changes it.
+For the image built on 7 December 2026 from `main` with S01 merged and the fixes for the review of `36528d7`, the UF2 SHA-256 was `b1f1b92ce7af81676ce1ccc8598e6d11c09645dba84bff7f1e14ca8cc214cf3e` (3,020,288 bytes); the audit passed 76 checks. Rebuild and compare before any bench run; any change under `firmware/` or `experiment/` changes it.
 
 ## Commands
 
 ```sh
 nix build .#tufty2350-s02-storage                         # image; fails on a layout violation
 nix build .#checks.x86_64-linux.storage-tests            # host tests and mutants
-nix build .#checks.x86_64-linux.storage-boot-tests       # boot mount, settings save, bench verdict (pinned unix port)
+nix build .#checks.x86_64-linux.storage-boot-tests       # boot mount, settings save, bench verdict, bench over P07 + fixture
+nix build .#checks.x86_64-linux.paced-fixture            # the fixture, its chunk records included
 nix build .#checks.x86_64-linux.tufty2350-s02-storage    # artifact audit
 nix flake check                                          # everything
 ```
@@ -279,7 +308,8 @@ nix flake check                                          # everything
 For a quicker loop on the host tests, from a dev shell with the reference sources built:
 
 ```sh
-sh firmware/storage/tests/build.sh "$(nix build --no-link --print-out-paths .#tufty2350-reference.buildRoot)/micropython/lib/littlefs" /tmp/zf
+lib="$(nix build --no-link --print-out-paths .#tufty2350-reference.buildRoot)/micropython/lib"
+sh firmware/storage/tests/build.sh "$lib/littlefs" /tmp/zf   # add the TinyUSB trees and SDK regs for host_msc and host_dma_regs
 sh firmware/storage/tests/run.sh /tmp/zf firmware/storage/zeniba_layout.ld
 ```
 
@@ -287,34 +317,26 @@ sh firmware/storage/tests/run.sh /tmp/zf firmware/storage/zeniba_layout.ld
 
 Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose LittleFS has been backed up (`mpremote cp -r :/ backup/`).
 
-1. Flash `zenibaos-s02-storage.uf2` and record its digest. On a badge with the stock LittleFS the boot leaves it untouched and `/` unmounted (see [Boot mount](#boot-mount)). After the backup, run `zeniba_storage.format_private("ERASE PRIVATE")`, copy `/zeniba-net.json` and `/zeniba-ca.der` back, and run the [P06 fixture](paced-transfer-fixture.md) as for P08.
-2. At the REPL: `import zeniba_s02; zeniba_s02.main()`. It fetches the fixture's manifest, starts the paced download, then saves a settings file 50 times on `/` with core 1 allocating and collecting. Each save runs in a measured window: the network is drained and a frame started first, and the window closes when the save returns and the network is drained again. A `WINDOW` line per save records what happened inside it:
-   - flash units the service ran;
-   - core 1 loop iterations and collections;
-   - frames that finished;
-   - network bytes that arrived.
+1. Flash `zenibaos-s02-storage.uf2` and record its digest. On a badge with the stock LittleFS the boot leaves it untouched and `/` unmounted (see [Boot mount](#boot-mount)). After the backup, run `zeniba_storage.format_private("ERASE PRIVATE")`, copy `/zeniba-net.json` and `/zeniba-ca.der` back, and start the [P06 fixture](paced-transfer-fixture.md) as for P08 but with `serve --log fixture-events.jsonl --log-chunks`. The optional `"s02"` object in `/zeniba-net.json` sets `size` (default 1 MiB), `interval_ms` (20), `first_pause_ms` (0) and `chunk` (1024).
+2. At the REPL: `import zeniba_s02; zeniba_s02.main()`, with the output captured to `badge.log`. It fetches the fixture's manifest, starts the paced download, then saves a settings file 50 times on `/` and 3 more times at 128 KiB, with core 1 allocating and collecting. The badge records only what it can measure on its own clock:
+   - `WINDOW` per save: t0 and t1, flash units the service ran, core 1 loop iterations and collections, frames that finished, and whether the save read back. Inside a flash unit both cores are held by design, so this is progress between the units of the save, not during a unit;
+   - `NET`: the body request's ID, the time `open()` was called, bytes, the SHA-256 read and whether it matches the manifest;
+   - `READS`: when body bytes were read from the service, with the running count. A read shows the bytes were on the badge by then, nothing about when they arrived.
 
-   Inside a flash unit both cores are held by design, so this is progress between the units of the save, not during a unit. Every line starts with `S02`; the last is `RESULT`.
+   The badge's `RESULT` covers the local checks: every save read back, the last one intact, no verify error, core 1 progress inside every window, a collection and a finished frame inside at least one window, one window with flash units, core 1 progress and a finished frame at once, and a download matching the manifest. `FAIL` if any fails, `INCOMPLETE` without provisioning, otherwise `INCONCLUSIVE`. It never says `PASS`.
+3. On the host: `python3 experiment/storage/correlate_s02.py badge.log fixture-events.jsonl`. It bounds the offset between the fixture's clock and the badge's from pairs whose order causality fixes: the request reached the fixture after `open()`, and a chunk was read on the badge after the fixture started writing it. Fixture times carry 0.05 ms of rounding and the bounds widen by 200 ppm of drift (`--drift-ppm`). A counted window (local load inside) is proven when, for every offset the bounds allow, the badge had read bytes before t0, the fixture started writing a chunk inside [t0, t1], and it started another after t1. The correlator then prints `PASS`. If every counted window provably had no chunk start inside it, it prints `FAIL`, as it does for a digest mismatch at either end, a repeated or aborted request, or the badge's own `FAIL`. Missing records, contradictory bounds or only undecided windows give `INCONCLUSIVE`. Every report also states what is not measured: when bytes arrived on the badge.
 
-   `PASS` needs:
-   - every save read back, the last one intact, and no verify error;
-   - core 1 progress inside every window;
-   - a collection inside at least one window;
-   - a frame finished inside at least one window;
-   - a download matching the manifest's size and SHA-256;
-   - at least one window with flash units, core 1 progress, a finished frame and new network bytes all at once, while the transfer was in flight across that window and the window lasted at least one pacing interval.
-
-   Without provisioning the result is `INCOMPLETE`.
-3. Record the `WINDOW` lines, `FLASH` (service counters, `stall_max_us`, `park_max_us`, `stack_peak_bytes`, DMA refusals), `LOAD` and `RESULT`.
-4. Copy a file to the public volume in USB disk mode and back, and check that the host sees 12 MiB.
+   The upper bound comes from `open()`, which precedes the TLS handshake, so the offset uncertainty is about one handshake. On the host with mbedTLS on loopback it is 170 to 320 ms; on the badge it is likely around a second. Short saves then stay undecided; the 128 KiB saves exist to outlast it.
+4. Keep `badge.log` whole (`WINDOW`, `NET`, `READS`, `FLASH` with the service counters, `stall_max_us`, `park_max_us`, `stack_peak_bytes` and DMA refusals, `LOAD`, `RESULT`), the fixture log and the correlator's output.
+5. Copy a file to the public volume in USB disk mode and back, and check that the host sees 12 MiB.
 
 ## Derived budgets and open hardware questions
 
 | Quantity | Status | Value or plan |
 | --- | --- | --- |
-| Partition sizes and firmware headroom | Derived from linked artifacts | Table above; 575 KiB of firmware headroom |
+| Partition sizes and firmware headroom | Derived from linked artifacts | Table above; 573 KiB of firmware headroom |
 | UF2 placement of this and earlier images | Checked on artifacts | Build and audit |
-| Static SRAM and flash cost | Measured on the linked image | +6,796 B SRAM, +12,496 B flash |
+| Static SRAM and flash cost | Measured on the linked image | +7,388 B SRAM, +13,880 B flash |
 | SRAM service stack depth | Instrumented, not measured | `stack_peak_bytes` from the bench; the stack is 2 KiB; the masked section's own frames, including two 192-byte DMA snapshots, use about 700 B before the SDK and ROM calls |
 | Stall per unit | Model only | One erase or one 256-byte program plus restore. The flash part is unidentified ([runtime study](runtime-storage.md)); boot2 is `w25q080`, so assume a Winbond-class part until measured, whose datasheets give roughly 45 ms typical and 400 ms worst for a 4 KiB erase and under 1 ms typical, 3 ms worst for a page program. Measure on the bench. |
 | Collection timeout against a long erase | Open | Any erase over 250 ms would make a concurrent collection give up. Compare `stall_max_us` with 250 ms on the bench. |
