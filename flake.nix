@@ -171,7 +171,8 @@
           # The C header and the host build of the Rust supervisor, driven
           # from C the way the runtime adapter drives it, plus the adapter's
           # MicroPython-independent parts: the core 0 relay with a simulated
-          # worker and clock, and the collector's safepoint decisions.
+          # worker and clock, the collector's safepoint decisions, the
+          # operation table and the S01 IPC table.
           runtime-host-abi = pkgs.stdenv.mkDerivation {
             name = "check-runtime-host-abi";
             src = ./firmware;
@@ -187,10 +188,11 @@
               $CC $cflags runtime/tests/host_relay.c runtime/zeniba_relay.c "$lib" -Wl,--gc-sections -o host_relay
               $CC $cflags runtime/tests/host_safepoint.c -o host_safepoint
               $CC $cflags runtime/tests/host_ops.c runtime/zeniba_ops.c "$lib" -Wl,--gc-sections -o host_ops
-              for t in host_supervisor host_relay host_safepoint host_ops; do
+              $CC $cflags runtime/tests/host_ipc.c runtime/zeniba_ipc.c runtime/zeniba_ops.c "$lib" -Wl,--gc-sections -o host_ipc
+              for t in host_supervisor host_relay host_safepoint host_ops host_ipc; do
                 ./$t | tee -a test-log
               done
-              test "$(grep -c ': ok$' test-log)" -eq 4
+              test "$(grep -c ': ok$' test-log)" -eq 5
               runHook postBuild
             '';
             installPhase = ''
@@ -200,7 +202,8 @@
           };
           # Task P05. The per-instance loader in the unix port built from the
           # pinned MicroPython source, with every import routed through it
-          # as on the badge. tests/unix/test_loader.py drives it.
+          # as on the badge. tests/unix/test_loader.py drives it. The same
+          # build runs the S01 IPC module (tests/unix/test_ipc.py).
           runtime-host-loader = pkgs.stdenv.mkDerivation {
             name = "check-runtime-host-loader";
             src = ./firmware/runtime;
@@ -229,6 +232,13 @@
               cat op-log >> test-log
               [ "$status" -eq 0 ]
               grep -qx 'host_op_open: ok' op-log
+              # S01: the zeniba_ipc module and its codec, unchanged from the
+              # badge, with the dispatchers played by tests/unix/zipc.
+              mp/ports/unix/build-zeniba/micropython tests/unix/test_ipc.py > ipc-log 2>&1 || status=$?
+              cat ipc-log
+              cat ipc-log >> test-log
+              [ "$status" -eq 0 ]
+              grep -qx 'host_ipc_py: ok' ipc-log
               # The P05 experiment's package fixture never touches what it
               # did not create. P08 reuses it with its own prefix and packages.
               mkdir experiment

@@ -16,7 +16,7 @@ No badge has run this image. This change prepares the hardware run. The gate sta
 | P08 experiment as `main.py` | `zeniba_p08.py`, `zeniba_p08_apps.py`, `zeniba_p08_trace.py` and P05's `zeniba_p05.py` frozen | Runs the gate at boot and drops to the REPL |
 | Identity | Board name `Pimoroni Tufty 2350 (ZenibaOS P08 lifecycle)`, version `bw-1.29.0-gc-zenibaos-p08` | The banner, `os.uname()` and `picotool info` name the image |
 
-The candidate prepared for the first bench run is `zenibaos-p08-lifecycle.uf2` with SHA-256 `72733ce2a0f2e411bc8468d3a7ee60c7f34334099c1cfe2ab2bed03aba5aec6c` (1,489,664 bytes of firmware at `0x10000000`, plus the 256-byte RP2350-E10 block). The image does not depend on `docs/`, so this page can name its own candidate. Rebuild and compare before flashing. Any change under `experiment/` or `firmware/` produces a new digest, which the evidence PR must record.
+The candidate prepared for the first bench run is `zenibaos-p08-lifecycle.uf2` with SHA-256 `72b066c9f5d4074c8d3d1e7e184c99f72c3a9b57a5d3c9e3e0ccff6b1366bec8` (1,495,808 bytes of firmware at `0x10000000`, plus the 256-byte RP2350-E10 block). It includes the S01 IPC runtime ([IPC](ipc.md)). The P08 image before S01 had SHA-256 `72733ce2a0f2e411bc8468d3a7ee60c7f34334099c1cfe2ab2bed03aba5aec6c`. The image does not depend on `docs/`, so this page can name its own candidate. Rebuild and compare before flashing. Any change under `experiment/` or `firmware/` produces a new digest, which the evidence PR must record.
 
 Like the earlier experiment images, the UF2 writes only the firmware range below `0x10200000` plus the RP2350-E10 block at `0x10ffff00`. ROMFS, the FAT volume and LittleFS stay as they are.
 
@@ -61,7 +61,7 @@ Each closes the TLS object and socket, releases DNS and counts `stopped`. The ca
 
 ### Handing the service to a worker
 
-The loader shows an instance only its module cache, built-in modules and its own package files, not frozen modules. System code therefore puts a `NetFacade` into the worker's module cache as `zeniba_net` after the worker's `start()` has returned and before its first event, and the worker imports it inside that event. The facade offers `open(url, callback)`, the URL and the request ID, nothing else. This is a P08 bench mechanism. S01's service discovery replaces it.
+The loader shows an instance only its module cache, built-in modules and its own package files, not frozen modules. System code therefore puts a `NetFacade` into the worker's module cache as `zeniba_net` after the worker's `start()` has returned and before its first event, and the worker imports it inside that event. The facade offers `open(url, callback)`, the URL and the request ID, nothing else. This is a P08 bench mechanism. S01 added guest-to-guest discovery and request/reply ([`zeniba_ipc`](ipc.md)) to the shared runtime. It carries small values by copy and cannot hand out a streaming transfer, so the facade stays until a task publishes the network API to guests.
 
 ## Scenarios
 

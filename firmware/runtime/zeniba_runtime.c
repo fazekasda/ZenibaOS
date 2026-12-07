@@ -44,6 +44,8 @@
 #include "pico/platform.h"
 #include "pico/time.h"
 
+#include "zeniba_ipc.h"
+#include "zeniba_ipc_py.h"
 #include "zeniba_loader.h"
 #include "zeniba_ops.h"
 #include "zeniba_op_open.h"
@@ -324,6 +326,31 @@ void zo_port_unlock(uint32_t state) {
         return;
     }
     unlock_box(state);
+}
+
+// The IPC table (zeniba_ipc.c) is shared the same way: a client on either
+// core queues requests, a server on either core takes and answers them, and
+// core 0 expires deadlines. It takes the same lock and never calls the
+// operation table while holding it. It is used only after init().
+uint32_t zi_port_lock(void) {
+    return zo_port_lock();
+}
+
+void zi_port_unlock(uint32_t state) {
+    zo_port_unlock(state);
+}
+
+bool zi_port_signal(uint32_t handle) {
+    return zo_signal(handle) == ZO_OK;
+}
+
+bool zi_port_live(uint32_t handle, uint8_t slot, uint32_t generation) {
+    return zo_live(handle, slot, generation);
+}
+
+// zi_poll() runs on core 0 in run(), the only place it may call Rust.
+bool zi_port_instance(uint8_t slot, uint32_t generation) {
+    return zeniba_sv_occupant(slot) == generation;
 }
 
 // The loader's filesystem calls. Both dispatchers load package modules and
@@ -1208,6 +1235,9 @@ static mp_obj_t *op_callback(uint8_t slot, uint32_t handle) {
 // operation callbacks, the package context with its module cache, and the
 // app and ctx roots. The slot is reused only after the Stop is answered.
 static void teardown(uint8_t slot, slot_stats_t *s) {
+    // Requests the instance sent are dropped and requests it owes a reply
+    // end with PEER_GONE for their clients, before its own handles go.
+    zi_stop_slot(slot);
     // A native service learns of each cancelled handle through its hook
     // (zo_set_cancel_hook) and releases its own work.
     uint32_t cancelled = zo_stop_slot(slot);
@@ -1224,7 +1254,7 @@ static void teardown(uint8_t slot, slot_stats_t *s) {
 
 // Runs the Python side of a launch or event. Raises on any guest error.
 // `callback` is the operation callback for an operation event.
-static mp_obj_t guest_call(const zeniba_command_t *cmd, mp_obj_t callback) {
+static mp_obj_t guest_call(const zeniba_command_t *cmd, mp_obj_t callback, uint8_t op_kind) {
     mp_obj_t *instance = &MP_STATE_VM(zeniba_instances)[cmd->slot];
     mp_obj_t *ctx = &MP_STATE_VM(zeniba_contexts)[cmd->slot];
     if (cmd->kind == ZENIBA_COMMAND_LAUNCH) {
@@ -1246,6 +1276,9 @@ static mp_obj_t guest_call(const zeniba_command_t *cmd, mp_obj_t callback) {
         mp_load_method(*instance, MP_QSTR_start, start);
         start[2] = *ctx;
         return mp_call_method_n_kw(1, 0, start);
+    }
+    if (callback != MP_OBJ_NULL && (op_kind == ZO_KIND_IPC_REQUEST || op_kind == ZO_KIND_IPC_SERVICE)) {
+        return zi_deliver(op_kind, cmd->slot, cmd->generation, cmd->arg, callback, *ctx);
     }
     if (callback != MP_OBJ_NULL) {
         mp_obj_t args[2] = {*ctx, mp_obj_new_int_from_uint(cmd->arg)};
@@ -1314,13 +1347,13 @@ static void dispatch(const zeniba_command_t *cmd, zeniba_ack_t *ack) {
         }
     }
     mp_obj_t callback = MP_OBJ_NULL;
+    uint8_t op_kind = 0;
     if (cmd->kind == ZENIBA_COMMAND_EVENT && cmd->event_kind == ZENIBA_EVENT_OPERATION) {
         // A completion runs guest code only if the operation is still live
         // for this instance. A cancelled operation, a completion queued
         // before a cancel, or a handle from an earlier instance is dropped
         // here without calling Python.
-        uint8_t kind;
-        if (zo_deliver(cmd->arg, cmd->slot, cmd->generation, time_us_32(), &kind) != ZO_OK) {
+        if (zo_deliver(cmd->arg, cmd->slot, cmd->generation, time_us_32(), &op_kind) != ZO_OK) {
             s->ops_stale++;
             return;
         }
@@ -1347,7 +1380,7 @@ static void dispatch(const zeniba_command_t *cmd, zeniba_ack_t *ack) {
     uint32_t began = time_us_32();
     nlr_buf_t nlr;
     if (nlr_push(&nlr) == 0) {
-        mp_obj_t result = guest_call(cmd, callback);
+        mp_obj_t result = guest_call(cmd, callback, op_kind);
         nlr_pop();
         if (result == MP_OBJ_FROM_PTR(&exit_obj)) {
             ack->status = ZENIBA_STATUS_EXIT;
@@ -1488,6 +1521,7 @@ static mp_obj_t zeniba_init(void) {
         files_mutex_ready = true;
     }
     zl_reset();
+    zi_reset();
     memset(cores, 0, sizeof(cores));
     cores[0].thread = mp_thread_get_state();
     registry_frozen = false;
@@ -1631,6 +1665,7 @@ static mp_obj_t zeniba_run(mp_obj_t ms_in) {
         for (;;) {
             bool moved = zr_service_worker(false);
             moved |= zr_service_foreground();
+            zi_poll();
             moved |= post_operations();
             zr_drain_notices();
             zr_background();
@@ -1822,6 +1857,22 @@ static mp_obj_t open_operation(uint8_t kind, mp_obj_t callback, uint32_t delay_u
     bound_instance(&slot, &generation);
     return zr_open_operation(slot, generation, kind, callback,
         &MP_STATE_VM(zeniba_op_callbacks)[slot * ZO_PER_SLOT], zr_port_now_us, delay_us, period_us);
+}
+
+// The IPC binding (zeniba_ipc_py.c) acts on the same bound instance and
+// roots its callbacks with the operation callbacks.
+void zi_port_bound(uint8_t *slot, uint32_t *generation) {
+    bound_instance(slot, generation);
+}
+
+mp_obj_t *zi_port_roots(uint8_t slot) {
+    return &MP_STATE_VM(zeniba_op_callbacks)[slot * ZO_PER_SLOT];
+}
+
+// Also read with the IPC table's spin lock held: one load of the timer
+// register, no lock and no allocation.
+uint32_t zi_port_now_us(void) {
+    return time_us_32();
 }
 
 // after(ms, callback[, period_ms]) -> handle. Calls callback(ctx, handle)
@@ -2067,6 +2118,20 @@ static mp_obj_t zeniba_stats(void) {
         loaders[i] = mp_obj_new_tuple(9, v);
     }
     put(d, MP_QSTR_loader, mp_obj_new_tuple(SLOTS, loaders));
+    // IPC (S01): registered, unregistered, requests, taken, replies,
+    // results, timeouts, peer gone, missing, busy, limit, stale replies,
+    // abandoned, deepest queue, most records, longest message.
+    zi_stats_t ipc = zi_stats();
+    const uint32_t ipc_v[16] = {
+        ipc.registered, ipc.unregistered, ipc.requests, ipc.taken, ipc.replies, ipc.results, ipc.timeouts,
+        ipc.peer_gone, ipc.missing, ipc.busy, ipc.limit, ipc.stale_replies, ipc.abandoned, ipc.queue_max,
+        ipc.records_max, ipc.bytes_max,
+    };
+    mp_obj_t ipc_o[16];
+    for (size_t i = 0; i < 16; ++i) {
+        ipc_o[i] = mp_obj_new_int_from_uint(ipc_v[i]);
+    }
+    put(d, MP_QSTR_ipc, mp_obj_new_tuple(16, ipc_o));
     return d;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_stats_obj, zeniba_stats);

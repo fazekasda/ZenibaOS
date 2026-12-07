@@ -217,6 +217,12 @@ pub mod ops {
         sup.press_home();
     }
 
+    /// Clears a Home hold so the held foreground receives its queued events
+    /// again. Returns false when there is no live foreground to resume.
+    pub fn resume_foreground(sup: &mut Supervisor) -> bool {
+        sup.resume_foreground()
+    }
+
     /// The Home request once it has taken effect: `Some` with the held
     /// foreground's generation, or `Some(0)` if no foreground was live.
     /// `None` while no request is ready. Each request is reported once.
@@ -379,6 +385,12 @@ mod exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn zeniba_sv_press_home() {
         ops::press_home(supervisor());
+    }
+
+    /// Returns 1 if a live foreground was resumed after Home, otherwise 0.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zeniba_sv_resume_foreground() -> i32 {
+        i32::from(ops::resume_foreground(supervisor()))
     }
 
     /// Writes the held foreground's generation (0 if none was live) and

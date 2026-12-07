@@ -148,3 +148,6 @@ void zeniba_sv_press_home(void);
 // 1 and *generation written once a Home press has taken effect: the held
 // foreground's generation, or 0 if none was live. 0 while nothing is ready.
 int32_t zeniba_sv_take_home(uint32_t *generation);
+// Clears a Home hold: the held foreground receives its queued events again
+// (pause on Home). Returns 1 if a live foreground was resumed, otherwise 0.
+int32_t zeniba_sv_resume_foreground(void);
