@@ -254,7 +254,7 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 | Partition sizes and firmware headroom | Derived from linked artifacts | Table above; 575 KiB of firmware headroom |
 | UF2 placement of this and earlier images | Checked on artifacts | Build and audit |
 | Static SRAM and flash cost | Measured on the linked image | +8,388 B SRAM, +12,184 B flash |
-| SRAM service stack depth | Instrumented, not measured | `stack_peak_bytes` from the bench; the stack is 2 KiB, and the masked section's own frames use about 300 B before the SDK and ROM calls |
+| SRAM service stack depth | Instrumented, not measured | `stack_peak_bytes` from the bench; the stack is 2 KiB; the masked section's own frames, including two 192-byte DMA snapshots, use about 700 B before the SDK and ROM calls |
 | Stall per unit | Model only | One erase or one 256-byte program plus restore. The flash part is unidentified ([runtime study](runtime-storage.md)); boot2 is `w25q080`, so assume a Winbond-class part until measured, whose datasheets give roughly 45 ms typical and 400 ms worst for a 4 KiB erase and under 1 ms typical, 3 ms worst for a page program. Measure on the bench. |
 | Collection timeout against a long erase | Open | Any erase over 250 ms would make a concurrent collection give up. Compare `stall_max_us` with 250 ms on the bench. |
 | Radio service gap and display stretch during a save | Open | `core1_gap_max_us`, `frame_us_max` and the P08 radio gap instrumentation during the bench |
