@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// ZenibaOS flash service (task S02). zeniba_flash.h describes the contract.
+//
+// This file holds the hardware-independent part: validation, staging, the
+// per-unit sequence, client quiescing, verification and statistics. The
+// port (zeniba_flash_port.h) supplies locks, parking, DMA inspection, QMI
+// save/restore and the SDK calls. The host tests link this file unchanged
+// against a simulated port.
+//
+// Memory rules for the masked section, run_masked():
+//   * it runs on an SRAM stack the port provides (zf_port_run_on_sram_stack):
+//     the core 1 worker's own stack is in the PSRAM GC heap, which is
+//     unreachable while the flash is out of XIP mode;
+//   * it reads only `unit`, a static SRAM structure, and the static staging
+//     buffer; nothing it touches lives in flash or PSRAM;
+//   * it calls only port functions placed in SRAM, and does no division,
+//     memcpy or other library call that the compiler might place in flash.
+// The S02 image audit checks the linked call graph of run_masked().
+
+#include <string.h>
+
+#include "zeniba_flash.h"
+
+#if defined(ZF_DEVICE) && ZF_DEVICE
+#include "pico.h"
+#define ZF_RAMFUNC(name) __no_inline_not_in_flash_func(name)
+#endif
+
+#include "zeniba_flash_port.h"
+
+_Static_assert(ZF_SECTOR_BYTES % ZF_PROGRAM_CHUNK == 0, "whole program chunks per sector");
+_Static_assert(ZF_PROGRAM_CHUNK % ZF_PAGE_BYTES == 0, "program chunks are whole pages");
+
+enum { OP_ERASE = 1, OP_PROGRAM = 2 };
+
+static const zf_partition_t partitions[ZF_PART_COUNT] = {
+    [ZF_PART_FIRMWARE] = { "firmware", ZF_FIRMWARE_OFFSET, ZF_FIRMWARE_BYTES, false },
+    [ZF_PART_RECOVERY] = { "recovery", ZF_RECOVERY_OFFSET, ZF_RECOVERY_BYTES, false },
+    [ZF_PART_PUBLIC] = { "public", ZF_PUBLIC_OFFSET, ZF_PUBLIC_BYTES, true },
+    [ZF_PART_PRIVATE] = { "private", ZF_PRIVATE_OFFSET, ZF_PRIVATE_BYTES, true },
+    [ZF_PART_RESERVED] = { "reserved", ZF_RESERVED_OFFSET, ZF_RESERVED_BYTES, false },
+};
+
+// Source bytes for the unit in progress. Only the holder of the service
+// lock touches it.
+static uint8_t staging[ZF_SECTOR_BYTES] __attribute__((aligned(8)));
+
+// The unit run_masked() executes, and what it reports back. Static so that
+// run_masked() never dereferences the caller's (possibly PSRAM) stack.
+static struct {
+    uint32_t op;
+    uint32_t flash_offset;
+    uint32_t len;
+    const uint8_t *src;      // inside staging
+    uint32_t dma_busy;       // out: unit not run, DMA touched XIP/PSRAM
+    uint32_t qmi_repaired;   // out
+} unit;
+
+static zf_stats_t stats;
+static zf_client_t clients[ZF_MAX_CLIENTS];
+static uint32_t client_count;
+
+static inline bool expired(uint32_t now, uint32_t deadline) {
+    return (int32_t)(now - deadline) >= 0;
+}
+
+// Validation errors are counted before the lock is taken, possibly on both
+// cores at once, so the error counters are updated atomically. Every other
+// counter changes only under the service lock.
+static zf_status_t fail(zf_status_t status) {
+    uint32_t i = (uint32_t)-status;
+    if (i < ZF_STATUS_COUNT) {
+        __atomic_fetch_add(&stats.errors[i], 1u, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&stats.last_error, (int32_t)status, __ATOMIC_RELAXED);
+    return status;
+}
+
+void zf_init(void) {
+    memset(&stats, 0, sizeof(stats));
+    memset(clients, 0, sizeof(clients));
+    client_count = 0;
+}
+
+const zf_partition_t *zf_partition(zf_part_t part) {
+    if ((unsigned)part >= ZF_PART_COUNT) {
+        return NULL;
+    }
+    return &partitions[part];
+}
+
+const char *zf_status_name(zf_status_t status) {
+    switch (status) {
+        case ZF_OK: return "ok";
+        case ZF_EINVAL: return "EINVAL";
+        case ZF_ERANGE: return "ERANGE";
+        case ZF_EROFS: return "EROFS";
+        case ZF_EBUSY: return "EBUSY";
+        case ZF_ECONTEXT: return "ECONTEXT";
+        case ZF_EVERIFY: return "EVERIFY";
+        case ZF_ECLIENT: return "ECLIENT";
+    }
+    return "unknown";
+}
+
+zf_status_t zf_resolve(uint32_t flash_offset, uint32_t len, zf_part_t *part, uint32_t *offset) {
+    if (len == 0) {
+        return ZF_EINVAL;
+    }
+    if (flash_offset >= ZF_FLASH_BYTES || len > ZF_FLASH_BYTES - flash_offset) {
+        return ZF_ERANGE;
+    }
+    for (unsigned i = 0; i < ZF_PART_COUNT; i++) {
+        const zf_partition_t *p = &partitions[i];
+        if (flash_offset >= p->offset && flash_offset - p->offset < p->bytes) {
+            if (len > p->bytes - (flash_offset - p->offset)) {
+                return ZF_ERANGE;  // straddles into the next partition
+            }
+            *part = (zf_part_t)i;
+            *offset = flash_offset - p->offset;
+            return ZF_OK;
+        }
+    }
+    return ZF_ERANGE;
+}
+
+// Bounds and alignment shared by reads and mutations.
+static zf_status_t check_range(zf_part_t part, uint32_t offset, uint32_t len, uint32_t align) {
+    if ((unsigned)part >= ZF_PART_COUNT) {
+        return ZF_ERANGE;
+    }
+    if (len == 0 || offset % align != 0 || len % align != 0) {
+        return ZF_EINVAL;
+    }
+    const zf_partition_t *p = &partitions[part];
+    if (offset >= p->bytes || len > p->bytes - offset) {
+        return ZF_ERANGE;
+    }
+    return ZF_OK;
+}
+
+static zf_status_t check_mutation(zf_part_t part, uint32_t offset, uint32_t len, uint32_t align) {
+    zf_status_t st = check_range(part, offset, len, align);
+    if (st != ZF_OK) {
+        return st;
+    }
+    if (!partitions[part].writable) {
+        return ZF_EROFS;
+    }
+    return ZF_OK;
+}
+
+zf_status_t zf_read(zf_part_t part, uint32_t offset, void *dst, uint32_t len) {
+    zf_status_t st = check_range(part, offset, len, 1);
+    if (st != ZF_OK || dst == NULL) {
+        return st != ZF_OK ? st : ZF_EINVAL;
+    }
+    memcpy(dst, zf_port_flash_ptr(partitions[part].offset + offset), len);
+    return ZF_OK;
+}
+
+zf_status_t zf_register_client(const zf_client_t *client) {
+    if (client == NULL || client->quiesce == NULL || client->resume == NULL) {
+        return ZF_EINVAL;
+    }
+    if (client_count >= ZF_MAX_CLIENTS) {
+        return ZF_EBUSY;
+    }
+    clients[client_count++] = *client;
+    return ZF_OK;
+}
+
+void zf_get_stats(zf_stats_t *out) {
+    *out = stats;
+    out->stack_peak_bytes = zf_port_stack_peak();
+}
+
+void zf_reset_stats(void) {
+    memset(&stats, 0, sizeof(stats));
+}
+
+// ---- the masked section ----
+
+// Runs on the SRAM service stack with this core's interrupts masked and the
+// other core parked. Returns nothing; results go to `unit`.
+static void ZF_RAMFUNC(run_masked)(void) {
+    // A channel may have started between the unmasked check and the mask,
+    // for example from a chain. Back out before anything leaves XIP mode.
+    if (zf_port_xip_dma_busy()) {
+        unit.dma_busy = 1;
+        return;
+    }
+    zf_qmi_t saved;
+    zf_port_qmi_save(&saved);
+    if (unit.op == OP_ERASE) {
+        zf_port_hw_erase(unit.flash_offset, unit.len);
+    } else {
+        zf_port_hw_program(unit.flash_offset, unit.src, unit.len);
+    }
+    unit.qmi_repaired = zf_port_qmi_restore(&saved) ? 1u : 0u;
+}
+
+// ---- one unit: quiesce, park, mask, operate, restore, release ----
+
+static zf_status_t run_unit(uint32_t op, uint32_t flash_offset, const uint8_t *src, uint32_t len) {
+    uint32_t began = zf_now_us();
+    uint32_t deadline = began + ZF_QUIESCE_TIMEOUT_US;
+    zf_status_t status = ZF_OK;
+    uint32_t quiesced = 0;
+
+    for (; quiesced < client_count; quiesced++) {
+        zf_client_t *c = &clients[quiesced];
+        if (!c->quiesce(c->ctx, deadline)) {
+            status = ZF_ECLIENT;
+            goto resume;
+        }
+    }
+
+    for (;;) {
+        // Wait with interrupts enabled for DMA that reads or writes XIP or
+        // PSRAM to finish. Radio and display transfers from SRAM continue.
+        uint32_t wait_began = zf_now_us();
+        bool waited = false;
+        while (zf_port_xip_dma_busy()) {
+            waited = true;
+            if (expired(zf_now_us(), deadline)) {
+                status = ZF_EBUSY;
+                goto resume;
+            }
+        }
+        if (waited) {
+            uint32_t w = zf_now_us() - wait_began;
+            stats.dma_waits++;
+            if (w > stats.dma_wait_max_us) {
+                stats.dma_wait_max_us = w;
+            }
+        }
+
+        uint32_t park_began = zf_now_us();
+        int parked = zf_port_park_peer(ZF_PARK_TIMEOUT_US);
+        if (parked < 0) {
+            status = ZF_EBUSY;
+            goto resume;
+        }
+        uint32_t held = zf_now_us();
+        if (parked == 0) {
+            stats.parks_skipped++;
+        } else if (held - park_began > stats.park_max_us) {
+            stats.park_max_us = held - park_began;
+        }
+
+        unit.op = op;
+        unit.flash_offset = flash_offset;
+        unit.len = len;
+        unit.src = src;
+        unit.dma_busy = 0;
+        unit.qmi_repaired = 0;
+        uint32_t irq = zf_port_mask();
+        zf_port_run_on_sram_stack(run_masked);
+        zf_port_unmask(irq);
+        if (parked > 0) {
+            zf_port_release_peer();
+        }
+        uint32_t stall = zf_now_us() - held;
+
+        if (!unit.dma_busy) {
+            stats.critical_sections++;
+            stats.stall_last_us = stall;
+            stats.stall_total_us += stall;
+            if (stall > stats.stall_max_us) {
+                stats.stall_max_us = stall;
+            }
+            if (unit.qmi_repaired) {
+                stats.qmi_repairs++;
+            }
+            break;
+        }
+        stats.dma_rechecks++;
+        if (expired(zf_now_us(), deadline)) {
+            status = ZF_EBUSY;
+            goto resume;
+        }
+    }
+
+resume:
+    while (quiesced > 0) {
+        zf_client_t *c = &clients[--quiesced];
+        c->resume(c->ctx);
+    }
+    return status;
+}
+
+// Compares flash with the expected bytes, or with the erased value when
+// expected is NULL.
+static bool verify(uint32_t flash_offset, const uint8_t *expected, uint32_t len) {
+    const uint8_t *f = zf_port_flash_ptr(flash_offset);
+    if (expected != NULL) {
+        return memcmp(f, expected, len) == 0;
+    }
+    for (uint32_t i = 0; i < len; i++) {
+        if (f[i] != 0xff) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static zf_status_t erase_sector(uint32_t flash_offset) {
+    zf_status_t st = run_unit(OP_ERASE, flash_offset, NULL, ZF_SECTOR_BYTES);
+    if (st != ZF_OK) {
+        return st;
+    }
+    stats.erased_sectors++;
+    return verify(flash_offset, NULL, ZF_SECTOR_BYTES) ? ZF_OK : ZF_EVERIFY;
+}
+
+// Programs `len` staged bytes, one chunk per masked section, then verifies.
+static zf_status_t program_staged(uint32_t flash_offset, uint32_t len) {
+    for (uint32_t done = 0; done < len; done += ZF_PROGRAM_CHUNK) {
+        zf_status_t st = run_unit(OP_PROGRAM, flash_offset + done, staging + done, ZF_PROGRAM_CHUNK);
+        if (st != ZF_OK) {
+            return st;
+        }
+        stats.programmed_pages += ZF_PROGRAM_CHUNK / ZF_PAGE_BYTES;
+    }
+    return verify(flash_offset, staging, len) ? ZF_OK : ZF_EVERIFY;
+}
+
+static void stage(const void *src, uint32_t len) {
+    memcpy(staging, src, len);
+    stats.staged_bytes += len;
+}
+
+// Entry checks shared by the mutations, then the lock.
+static zf_status_t enter(zf_part_t part, uint32_t offset, uint32_t len, uint32_t align, bool needs_src, const void *src) {
+    zf_status_t st = check_mutation(part, offset, len, align);
+    if (st == ZF_OK && needs_src && src == NULL) {
+        st = ZF_EINVAL;
+    }
+    if (st != ZF_OK) {
+        return fail(st);
+    }
+    if (!zf_port_thread_context()) {
+        return fail(ZF_ECONTEXT);
+    }
+    if (!zf_port_lock(ZF_LOCK_TIMEOUT_US)) {
+        return fail(ZF_EBUSY);
+    }
+    stats.calls++;
+    return ZF_OK;
+}
+
+static zf_status_t leave(zf_status_t st) {
+    zf_port_unlock();
+    return st == ZF_OK ? ZF_OK : fail(st);
+}
+
+zf_status_t zf_erase(zf_part_t part, uint32_t offset, uint32_t len) {
+    zf_status_t st = enter(part, offset, len, ZF_SECTOR_BYTES, false, NULL);
+    if (st != ZF_OK) {
+        return st;
+    }
+    uint32_t base = partitions[part].offset + offset;
+    for (uint32_t done = 0; done < len && st == ZF_OK; done += ZF_SECTOR_BYTES) {
+        st = erase_sector(base + done);
+    }
+    return leave(st);
+}
+
+zf_status_t zf_program(zf_part_t part, uint32_t offset, const void *src, uint32_t len) {
+    zf_status_t st = enter(part, offset, len, ZF_PAGE_BYTES, true, src);
+    if (st != ZF_OK) {
+        return st;
+    }
+    uint32_t base = partitions[part].offset + offset;
+    const uint8_t *s = src;
+    for (uint32_t done = 0; done < len && st == ZF_OK;) {
+        uint32_t n = len - done < ZF_SECTOR_BYTES ? len - done : ZF_SECTOR_BYTES;
+        stage(s + done, n);
+        st = program_staged(base + done, n);
+        done += n;
+    }
+    return leave(st);
+}
+
+zf_status_t zf_write(zf_part_t part, uint32_t offset, const void *src, uint32_t len) {
+    zf_status_t st = enter(part, offset, len, ZF_SECTOR_BYTES, true, src);
+    if (st != ZF_OK) {
+        return st;
+    }
+    uint32_t base = partitions[part].offset + offset;
+    const uint8_t *s = src;
+    for (uint32_t done = 0; done < len && st == ZF_OK; done += ZF_SECTOR_BYTES) {
+        // Stage first: the source may be the sector about to be erased.
+        stage(s + done, ZF_SECTOR_BYTES);
+        st = erase_sector(base + done);
+        if (st == ZF_OK) {
+            st = program_staged(base + done, ZF_SECTOR_BYTES);
+        }
+    }
+    return leave(st);
+}

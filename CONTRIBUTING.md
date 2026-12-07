@@ -60,6 +60,8 @@ The network service (task P07) extends the P04 image with HTTPS transfers for wo
 
 The lifecycle gate (task P08) integrates the P02 board services into the P07 image as one candidate. `nix build .#tufty2350-p08-lifecycle` builds it, and `nix flake check` runs the `lifecycle-tests` and `tufty2350-p08-lifecycle` checks. The [lifecycle gate notes](docs/lifecycle-gate.md) describe the scenarios, the provisioning, the bench procedure and how to correlate the badge's trace with the fixture's log.
 
+The flash layout and flash service (task S02) extend the P08 image. `nix build .#tufty2350-s02-storage` builds it and fails if the image or any UF2 block leaves its partition. `nix flake check` runs the `storage-tests` and `tufty2350-s02-storage` checks. The [storage notes](docs/storage.md) describe the layout, the service interface for later storage tasks and the bench procedure.
+
 Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](docs/paced-transfer-fixture.md) serves the controlled download for the lifecycle experiment. `nix flake check` runs its tests.
 
 ## Sending a change

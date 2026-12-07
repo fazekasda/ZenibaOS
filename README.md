@@ -23,6 +23,8 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 
 `nix build .#tufty2350-boardtest` builds a bench image for the display, button, RTC and PSRAM drivers. See [board services](docs/board-services.md).
 
+`nix build .#tufty2350-s02-storage` builds the lifecycle candidate with the V1 flash layout and the flash service that coordinates every erase and program. See [flash layout and flash service](docs/storage.md).
+
 ## Documentation
 
 - [Contribution and development guide](CONTRIBUTING.md)
