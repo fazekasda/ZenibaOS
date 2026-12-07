@@ -292,7 +292,7 @@ The check also builds 13 mutants, each with one rule removed, and requires every
 - the runtime adapter, relay, loader and operation table input sections have exactly P08's sizes;
 - memory: static SRAM grows by 7,388 bytes: `.bss` +6,116 (4 KiB staging, 2 KiB stack, service state) and `.data` +1,272 (the code that must run from SRAM: masked section, the span-based DMA rule, lockout victim). Flash grows by 13,880 bytes.
 
-For the image built on 7 December 2026 from `main` with S01 merged and the fixes for the review of `36528d7`, the UF2 SHA-256 was `b1f1b92ce7af81676ce1ccc8598e6d11c09645dba84bff7f1e14ca8cc214cf3e` (3,020,288 bytes); the audit passed 76 checks. Rebuild and compare before any bench run; any change under `firmware/` or `experiment/` changes it.
+For the image built on 7 December 2026 from `main` with S01 merged and the fixes for the review of `36528d7`, the UF2 SHA-256 was `b1f1b92ce7af81676ce1ccc8598e6d11c09645dba84bff7f1e14ca8cc214cf3e` (3,020,288 bytes); the audit passed 101 checks. Rebuild and compare before any bench run; any change under `firmware/` or `experiment/` changes it.
 
 ## Commands
 
