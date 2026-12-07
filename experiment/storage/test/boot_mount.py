@@ -177,11 +177,17 @@ check(lfs_files(priv, PROVISIONING) == PROVISIONING, "populated: provisioning fi
 # ---- stock 3.1.1 LittleFS: 256 blocks over private + reserved tail ----
 case("legacy 1 MiB LittleFS from stock firmware")
 make_fat()
-legacy = make_lfs(PRIV, LEGACY_BYTES, PROVISIONING)
-check(rp2.FLASH[TAIL:] != b"\xff" * (len(rp2.FLASH) - TAIL) or True, "legacy: volume spans the reserved tail")
+# Nearly full, as a long-used badge may be, so its last two blocks, which lie
+# in the reserved tail, hold data.
+BULK = {"bulk%02d" % i: bytes([i]) * 32768 for i in range(24)}
+legacy_files = dict(PROVISIONING)
+legacy_files.update(BULK)
+legacy = make_lfs(PRIV, LEGACY_BYTES, legacy_files)
+tail_used = sum(1 for b in range(2) if rp2.FLASH[TAIL + b * SECTOR:TAIL + (b + 1) * SECTOR] != b"\xff" * SECTOR)
+check(tail_used == 2, "legacy: both blocks in the reserved tail hold volume data (%d of 2)" % tail_used)
 untouched_twice("legacy")
-check(lfs_files(legacy, PROVISIONING) == PROVISIONING,
-      "legacy: still mounts with its own 256-block geometry, provisioning byte-identical")
+check(lfs_files(legacy, legacy_files) == legacy_files,
+      "legacy: still mounts with its own 256-block geometry, every file byte-identical")
 logged = []
 zs.mount_boot(root="/probe", log=logged.append)
 check(len(logged) == 1 and "left unchanged" in logged[0] and "format_private('ERASE PRIVATE')" in logged[0]
@@ -259,6 +265,122 @@ untouched_twice("unknown")
 case("erased except one byte in the last block")
 rp2.FLASH[PRIV + zf.PRIVATE_BYTES - 1] = 0x00
 untouched_twice("one byte")
+
+# ---- failures inside the policy itself ----
+
+
+def blank_case(name):
+    case(name)
+    make_fat()
+
+
+blank_case("erased, but a block read reports -EIO and leaves the buffer as it was")
+# The buffer of the block before was 0xFF: a check that ignored the status
+# would call the partition erased and format it.
+rp2.fail_status.add(PRIV // SECTOR + 5)
+untouched_twice("negative read status")
+rp2.fail_status.clear()
+state, w, files, _ = boot()
+check(state[0] == zs.FORMATTED, "negative read status cleared: the erased partition is formatted (%r)" % (state,))
+
+blank_case("erased, but a block read raises")
+rp2.fail_reads.add(PRIV // SECTOR + 7)
+untouched_twice("raising read")
+
+blank_case("the block device cannot be allocated")
+rp2.ctor_fail["exc"], rp2.ctor_fail["times"] = MemoryError(), 1
+d0 = digest()
+state, w, files, system = boot()
+check(state[0] == zs.UNMOUNTED and "MemoryError" in state[1] and w == 0 and digest() == d0,
+      "allocation failure: unmounted, nothing written (%r)" % (state,))
+check(system == ["apps"], "allocation failure: the public FAT still mounts for recovery (%r)" % (system,))
+state, w, files, _ = boot()
+check(state[0] == zs.FORMATTED, "allocation failure, retry: the erased partition is formatted (%r)" % (state,))
+
+blank_case("formatting the erased partition is refused at once")
+rp2.refuse["after"], rp2.refuse["count"] = 0, 100000
+state, w, files, system = boot()
+check(state[0] == zs.UNMOUNTED and "format of the erased partition failed" in state[1] and files is None,
+      "format refused: unmounted, reason given (%r)" % (state,))
+check(system == ["apps"], "format refused: the public FAT still mounts (%r)" % (system,))
+rp2.refuse["count"] = 0
+state, w, files, _ = boot()
+check(state[0] == zs.FORMATTED, "format refused, retry: still erased, so formatted now (%r)" % (state,))
+
+blank_case("formatting the erased partition fails part-way")
+rp2.refuse["after"], rp2.refuse["count"] = 3, 100000
+state, w, files, system = boot()
+check(state[0] == zs.UNMOUNTED and "format of the erased partition failed" in state[1],
+      "format part-way: unmounted (%r)" % (state,))
+rp2.refuse["count"] = 0
+# No longer erased: the next boot never formats it again on its own. What
+# littlefs committed before the refusal may or may not mount; either way the
+# boot writes nothing.
+d0 = digest()
+for attempt in ("boot", "retry"):
+    state, w, files, _ = boot()
+    check(state[0] in (zs.MOUNTED, zs.UNMOUNTED) and w == 0 and digest() == d0,
+          "after a part-way format, %s: no format, nothing written (%r)" % (attempt, state))
+check(zs.format_private(zs.CONFIRM)[0] == zs.FORMATTED, "after a part-way format: format_private recovers")
+vfs.umount("/")
+vfs.mount(vfs.VfsPosix(), "/")
+
+
+class LfsAfterMkfs:
+    """vfs.VfsLfs2 whose mkfs succeeds and then makes the superblocks
+    unreadable, so the mount of the new volume fails."""
+
+    def __init__(self, real):
+        self.real = real
+
+    def __call__(self, *a, **k):
+        return self.real(*a, **k)
+
+    def mkfs(self, *a, **k):
+        self.real.mkfs(*a, **k)
+        rp2.fail_reads.update((PRIV // SECTOR, PRIV // SECTOR + 1))
+
+
+class VfsProxy:
+    def __init__(self):
+        self.VfsLfs2 = LfsAfterMkfs(vfs.VfsLfs2)
+
+    def __getattr__(self, name):
+        return getattr(vfs, name)
+
+
+blank_case("the new volume does not mount after the format")
+zs.vfs = VfsProxy()
+try:
+    state, w, files, system = boot()
+finally:
+    zs.vfs = vfs
+check(state[0] == zs.UNMOUNTED and "did not mount" in state[1] and files is None,
+      "remount failure: unmounted, reason given (%r)" % (state,))
+check(system == ["apps"], "remount failure: the public FAT still mounts (%r)" % (system,))
+rp2.fail_reads.clear()
+state, w, files, _ = boot()
+check(state[0] == zs.MOUNTED and files == [], "remount failure cleared: the formatted volume mounts (%r)" % (state,))
+
+case("an explicit format that fails after unmounting")
+make_lfs(PRIV, zf.PRIVATE_BYTES, PROVISIONING)
+check(zs.mount_boot(root="/probe", log=lambda s: None)[0] == zs.MOUNTED, "explicit format: volume mounted")
+rp2.refuse["after"], rp2.refuse["count"] = 2, 100000
+try:
+    zs.format_private(zs.CONFIRM)
+    check(False, "explicit format: the refused format raises")
+except OSError:
+    pass
+check(zs.private_state()[0] == zs.UNMOUNTED and "/probe" not in [p for _f, p in vfs.mount()],
+      "explicit format failed: state unmounted and nothing mounted (%r)" % (zs.private_state(),))
+rp2.refuse["count"] = 0
+try:
+    again = zs.format_private(zs.CONFIRM)
+except OSError as e:
+    again = ("raised", repr(e))
+check(again[0] == zs.FORMATTED and os.listdir("/probe") == [],
+      "explicit format, second call: no double unmount, formats and mounts (%r)" % (again,))
+vfs.umount("/probe")
 
 if failures:
     print("%d of %d checks failed" % (len(failures), checks[0]))

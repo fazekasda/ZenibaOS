@@ -3,12 +3,15 @@
 # Host test of the S02 bench verdict: runs zeniba_s02.main() as frozen into
 # the image, on the private littlefs mounted at "/" by zeniba_storage over
 # the fake flash, with a thread for core 1 and stand-ins for the board, the
-# flash service statistics and the P07 network service.
+# flash service statistics and the P07 network service. Frames and network
+# bytes arrive on wall time, as on the badge, so the measured save windows
+# see only what really happened inside them.
 #
 #   micropython -X heapsize=96M bench.py <storage dir> <fakes dir>
 import hashlib
 import json
 import sys
+import time
 
 import _thread
 import vfs
@@ -33,11 +36,15 @@ def check(cond, msg):
 
 
 class Board:
+    """A frame finishes frame_us after present(), whatever the CPU does, like
+    the DMA and its interrupt. sync=True counts it at present(): no frame
+    can finish inside a save window then."""
     WIDTH, HEIGHT = 160, 120
 
-    def __init__(self, presents=True):
-        self.frames = 0
-        self.presents = presents
+    def __init__(self, frame_us=300, sync=False):
+        self.frame_us = frame_us
+        self.sync = sync
+        self.started = []
 
     def init(self):
         return 0, 0
@@ -52,18 +59,20 @@ class Board:
         return (r << 16) | (g << 8) | b
 
     def present(self):
-        if self.presents:
-            self.frames += 1
+        self.started.append(time.ticks_add(time.ticks_us(), 0 if self.sync else self.frame_us))
         return 0
 
     def ready(self):
         return True
 
     def stats(self):
-        return {"frames": self.frames, "frame_us_max": 30000}
+        now = time.ticks_us()
+        return {"frames": sum(1 for t in self.started if time.ticks_diff(now, t) >= 0), "frame_us_max": 30000}
 
 
 class Flash:
+    """The service statistics; units are the fake flash's erases and programs."""
+
     def partitions(self):
         return (("private", 0xF00000, 0xFE000, True),)
 
@@ -71,7 +80,8 @@ class Flash:
         pass
 
     def stats(self):
-        return {"calls": 1, "err_EVERIFY": 0, "stall_max_us": 1000}
+        return {"critical_sections": rp2.counts["erase"] + rp2.counts["program"], "err_EVERIFY": 0,
+                "stall_max_us": 1000}
 
 
 def body(size):
@@ -82,20 +92,33 @@ def body(size):
 
 
 class Transfer:
-    """Delivers at most `chunk` bytes per poll, like a paced response."""
+    """Bytes become readable at `rate` bytes per ms from the open on, like a
+    paced fixture response landing in the socket buffer. With gap_after,
+    that many bytes are there at once, then nothing for gap_ms: a transfer
+    that sits in BODY state with old bytes while the saves run."""
 
-    def __init__(self, data, chunk):
+    def __init__(self, data, rate, gap_after=None, gap_ms=0):
         self.data = data
-        self.chunk = chunk
+        self.rate = rate
+        self.t0 = time.ticks_ms()
+        self.gap_after = gap_after
+        self.gap_ms = gap_ms
         self.pos = 0
         self.ended = False
-        self.budget = chunk
+
+    def arrived(self):
+        ms = time.ticks_diff(time.ticks_ms(), self.t0)
+        n = ms * self.rate
+        if self.gap_after is not None:
+            n = self.gap_after + max(0, ms - self.gap_ms) * self.rate
+        return min(len(self.data), n)
 
     def readinto(self, buf):
-        n = min(len(buf), self.budget, len(self.data) - self.pos)
+        n = min(len(buf), self.arrived() - self.pos)
+        if n <= 0:
+            return 0
         buf[:n] = self.data[self.pos:self.pos + n]
         self.pos += n
-        self.budget -= n
         if self.pos == len(self.data):
             self.ended = True
         return n
@@ -108,19 +131,18 @@ class Transfer:
 
 
 class Net:
-    def __init__(self, size, corrupt=False, chunk=512):
+    def __init__(self, size, rate, corrupt=False, gap_after=None, gap_ms=0):
         self.polls = 0
         self.data = body(size)
         self.digest = hashlib.sha256(self.data).digest()
         if corrupt:
             self.data = self.data[:-1] + bytes([self.data[-1] ^ 1])
-        self.chunk = chunk
-        self.t = None
+        self.rate = rate
+        self.gap_after = gap_after
+        self.gap_ms = gap_ms
 
     def poll(self):
         self.polls += 1
-        if self.t is not None:
-            self.t.budget = self.t.chunk
 
     def link_up(self):
         return self.polls > 3
@@ -131,10 +153,8 @@ class Net:
     def open(self, path):
         if path.startswith("/manifest"):
             doc = json.dumps({"size": len(self.data), "sha256": "".join("%02x" % b for b in self.digest)})
-            self.t = Transfer(doc.encode(), 4096)
-        else:
-            self.t = Transfer(self.data, self.chunk)
-        return self.t
+            return Transfer(doc.encode(), 1 << 20)
+        return Transfer(self.data, self.rate, self.gap_after, self.gap_ms)
 
     def ok(self, result):
         return result[0] == 0
@@ -150,25 +170,33 @@ def run(name, **kw):
     rp2.reset()
     vfs.umount("/")
     zs.mount_boot(root="/", log=lambda s: None)
+    kw.setdefault("board", Board())
+    kw.setdefault("thread", _thread)
+    kw.setdefault("net_config", {"size": SIZE, "interval_ms": 0})
     try:
-        return zeniba_s02.main(saves=6, flash=Flash(), pump_ms=5000, **kw)
+        return zeniba_s02.main(saves=6, flash=Flash(), pump_ms=8000, **kw)
     finally:
         vfs.umount("/")
         vfs.mount(vfs.VfsPosix(), "/")
 
 
-SIZE = 6 * 512 * 21  # outlasts the six saves at one chunk per poll
-check(run("everything runs", board=Board(), net=Net(SIZE), net_config={"size": SIZE}, thread=_thread) == "PASS",
-      "PASS with frames, core 1 progress and a matching overlapping download")
-check(run("digest mismatch", board=Board(), net=Net(SIZE, corrupt=True), net_config={"size": SIZE},
-          thread=_thread) == "FAIL", "a download whose bytes differ fails")
-check(run("download over before the saves", board=Board(), net=Net(SIZE, chunk=SIZE), net_config={"size": SIZE},
-          thread=_thread) == "FAIL", "a download that did not overlap a save fails")
-check(run("no frames", board=Board(presents=False), net=Net(SIZE), net_config={"size": SIZE},
-          thread=_thread) == "FAIL", "no frames presented fails")
-check(run("core 1 idle", board=Board(), net=Net(SIZE), net_config={"size": SIZE}, thread=NoThread()) == "FAIL",
-      "no core 1 allocation fails")
-check(run("no provisioning", board=Board(), net=None, thread=_thread) == "INCOMPLETE",
+SIZE = 96 * 1024
+RATE = 24          # bytes per ms: the transfer lasts about 4 s, across all six saves
+check(run("everything overlaps the saves", net=Net(SIZE, RATE)) == "PASS",
+      "PASS: every window has flash units, core 1 progress, a finished frame and new network bytes")
+check(run("digest mismatch", net=Net(SIZE, RATE, corrupt=True)) == "FAIL",
+      "a download whose bytes differ fails")
+check(run("download over before the saves", net=Net(SIZE, 1 << 20)) == "FAIL",
+      "a transfer that ended before the saves (BODY state seen, no bytes inside a window) fails")
+check(run("transfer stalled through the saves", net=Net(SIZE, RATE, gap_after=4096, gap_ms=3000)) == "FAIL",
+      "a transfer in BODY state that delivers nothing while the saves run fails")
+check(run("frames finish only outside the windows", net=Net(SIZE, RATE), board=Board(sync=True)) == "FAIL",
+      "frames counted when presented, never finishing inside a save, fail")
+check(run("core 1 idle", net=Net(SIZE, RATE), thread=NoThread()) == "FAIL",
+      "no core 1 progress inside the windows fails")
+check(run("core 1 never collects", net=Net(SIZE, RATE), gc_every=0) == "FAIL",
+      "no collection inside any window fails")
+check(run("no provisioning", net=None) == "INCOMPLETE",
       "without provisioning the result is INCOMPLETE, never PASS")
 
 if failures:

@@ -13,11 +13,22 @@
 # paced fixture response at the same time and checks its SHA-256 against the
 # fixture's manifest. Every line starts with "S02 "; the last is RESULT.
 #
+# Each save runs in a measured window: the network is drained and a frame is
+# started first, and the window closes when the save returns and the network
+# is drained again. One WINDOW line per save records what happened inside
+# it: flash units the service ran, core 1 loop iterations and collections,
+# frames that finished, and network bytes that arrived. Inside a flash unit
+# both cores are held by design, so this is progress between the units of
+# the save, not during a unit.
+#
 # RESULT PASS needs all of: every save read back, the last one intact, no
-# verify error from the service, frames presented and core 1 allocating
-# during the saves, and a download that overlapped at least one save and
-# matched the manifest's size and digest. Without /zeniba-net.json (the P08
-# provisioning) the result is INCOMPLETE, never PASS.
+# verify error from the service, core 1 progress inside every window, a
+# collection inside at least one window, a frame finished inside at least
+# one window, a download whose size and SHA-256 match the fixture's
+# manifest, and at least one window with flash units, core 1 progress, a
+# finished frame and newly arrived network bytes all at once. Without
+# /zeniba-net.json (the P08 provisioning) the result is INCOMPLETE, never
+# PASS.
 #
 # It writes only /zeniba-s02-settings.json and its .tmp, and removes both at
 # the end. tests: experiment/storage/test/bench.py runs main() on the host
@@ -42,7 +53,8 @@ class Alloc:
     """Core 1: allocate, drop, collect. Records the longest gap between two
     loop iterations, which includes every flash unit that parked core 1."""
 
-    def __init__(self):
+    def __init__(self, gc_every=200):
+        self.gc_every = gc_every
         self.stop = False
         self.started = False
         self.done = False
@@ -60,7 +72,7 @@ class Alloc:
                 if len(keep) > 64:
                     keep = []
                 self.loops += 1
-                if self.loops % 200 == 0:
+                if self.gc_every and self.loops % self.gc_every == 0:
                     gc.collect()
                     self.collections += 1
                 now = time.ticks_us()
@@ -125,9 +137,18 @@ class Download:
         self.digest = None
         self.ok = False
         self.error = None
+        self.first_us = None   # when the first body bytes were read
+        self.end_us = None     # when the body ended
 
     def active(self):
         return self.state == self.BODY and self.bytes > 0
+
+    def drain(self):
+        """Polls the service once and reads everything the paced response
+        has delivered so far. Returns the bytes read now."""
+        before = self.bytes
+        self.step()
+        return self.bytes - before
 
     def _finish(self, error):
         self.state = self.DONE
@@ -154,6 +175,8 @@ class Download:
             if self.state == self.MANIFEST:
                 self.body.extend(self.buf[:n])
             else:
+                if self.first_us is None:
+                    self.first_us = time.ticks_us()
                 self.bytes += n
                 self.hash.update(bytes(self.buf[:n]))
         if not self.t.ended:
@@ -174,6 +197,7 @@ class Download:
             self.state = self.BODY
             log("DOWNLOAD started size=%d sha256=%s" % (self.size, self.expected))
         else:
+            self.end_us = time.ticks_us()
             self.digest = "".join("%02x" % b for b in self.hash.digest())
             self.ok = self.bytes == self.size and self.digest == self.expected
             self._finish(None if self.ok else "size or digest mismatch")
@@ -197,7 +221,7 @@ def settings_text(n):
                        "pad": "x" * (200 + (n * 2731) % 9000)})
 
 
-def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=None, pump_ms=20000):
+def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=None, pump_ms=20000, gc_every=200):
     if board is None:
         import _zeniba_board as board
     if flash is None:
@@ -211,14 +235,13 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
     st_rtc, st_display = board.init()
     log("BEGIN saves=%d display=%d partitions=%r" % (saves, st_display, flash.partitions()))
     flash.reset_stats()
-    frames_before = board.stats()["frames"]
 
     def frame(n):
         board.fill(0, 0, board.WIDTH, board.HEIGHT, board.rgb(0, 0, (n * 8) & 0xFF))
         board.text(4, 40, "S02 SAVE %d" % n, 2, board.rgb(255, 255, 255))
         board.present()
 
-    alloc = Alloc()
+    alloc = Alloc(gc_every)
     thread.start_new_thread(alloc.run, ())
     dl = None
     if net is not None:
@@ -229,42 +252,53 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
             dl.step()
     worst_ms = 0
     failures = 0
-    overlapped = 0
-    alloc_stalled = 0
     text = ""
-    loops_at_start = alloc.loops
-    loops_during_saves = 0
+    # One record per save: what happened between t0, taken after the network
+    # was drained and a frame started, and t1, taken when the save returned
+    # and the network was drained again. Progress inside the window is load
+    # that overlapped the save. During each flash unit inside it, both cores
+    # are held on purpose, so progress shows up between units.
+    windows = []
     try:
         for n in range(saves):
             text = settings_text(n)
-            loops0 = alloc.loops
-            during = dl is not None and dl.active()
+            if dl is not None:
+                dl.drain()
+            frame(n)
+            f0 = board.stats()["frames"]
+            l0, c0 = alloc.loops, alloc.collections
+            u0 = flash.stats()["critical_sections"]
             t0 = time.ticks_us()
+            ok = True
             try:
                 with open(TMP, "w") as f:
                     f.write(text)
                 os.rename(TMP, SETTINGS)
             except OSError as e:
+                ok = False
                 failures += 1
                 log("SAVE %d failed %r stats=%r" % (n, e, flash.stats()))
-                continue
-            took = time.ticks_diff(time.ticks_us(), t0) // 1000
-            worst_ms = max(worst_ms, took)
-            with open(SETTINGS) as f:
-                if f.read() != text:
-                    failures += 1
-                    log("SAVE %d read back differs" % n)
-            if during and dl.state == Download.BODY:
-                overlapped += 1
-            frame(n)
+            t1 = time.ticks_us()
+            units = flash.stats()["critical_sections"] - u0
+            loops, gcs = alloc.loops - l0, alloc.collections - c0
+            frames_done = board.stats()["frames"] - f0
+            net_bytes = dl.drain() if dl is not None and dl.state == Download.BODY else 0
+            took = time.ticks_diff(t1, t0)
+            worst_ms = max(worst_ms, took // 1000)
+            if ok:
+                with open(SETTINGS) as f:
+                    if f.read() != text:
+                        failures += 1
+                        ok = False
+                        log("SAVE %d read back differs" % n)
+            windows.append((n, took, units, loops, gcs, frames_done, net_bytes, t0, t1))
+            log("WINDOW save=%d us=%d flash_units=%d core1_loops=%d core1_gc=%d frames_done=%d net_bytes=%d"
+                % (n, took, units, loops, gcs, frames_done, net_bytes))
             for _ in range(20):
                 if dl is not None:
                     dl.step()
                 if board.ready():
                     frame(n)
-            if alloc.started and alloc.loops == loops0:
-                alloc_stalled += 1
-        loops_during_saves = alloc.loops - loops_at_start
         if dl is not None:
             end = time.ticks_add(time.ticks_ms(), pump_ms)
             while dl.state != Download.DONE and time.ticks_diff(end, time.ticks_ms()) > 0:
@@ -280,12 +314,26 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
         last_ok = f.read() == text
     s = flash.stats()
     b = board.stats()
-    frames = b["frames"] - frames_before
+    # A window shows overlapping load when, inside it, the flash service ran
+    # units, core 1 progressed, a frame finished and network bytes arrived.
+    # The network part needs the paced transfer in flight across the whole
+    # window (first bytes before it, end after it) and the window at least
+    # one pacing interval long, so the fixture sent during it; then the
+    # bytes drained right after it arrived inside it.
+    interval_us = net_config.get("interval_ms", 20) * 1000
+
+    def in_flight(w):
+        return (dl is not None and dl.first_us is not None and time.ticks_diff(w[7], dl.first_us) > 0
+                and (dl.end_us is None or time.ticks_diff(dl.end_us, w[8]) > 0) and w[1] >= interval_us)
+
+    full = [w for w in windows if w[2] > 0 and w[3] > 0 and w[5] > 0 and w[6] > 0 and in_flight(w)]
+    core1_idle = [w[0] for w in windows if w[3] == 0]
+    gc_windows = [w[0] for w in windows if w[4] > 0]
     log("FLASH %s" % " ".join("%s=%d" % (k, s[k]) for k in sorted(s)))
-    log("LOAD core1_loops=%d core1_collections=%d core1_gap_max_us=%d core1_stalled_saves=%d frames=%d "
-        "frame_us_max=%d download_bytes=%d saves_during_download=%d"
-        % (alloc.loops, alloc.collections, alloc.gap_max_us, alloc_stalled, frames, b["frame_us_max"],
-           dl.bytes if dl else 0, overlapped))
+    log("LOAD core1_loops=%d core1_collections=%d core1_gap_max_us=%d frame_us_max=%d download_bytes=%d "
+        "windows=%d full_overlap=%d core1_idle_windows=%d gc_windows=%d"
+        % (alloc.loops, alloc.collections, alloc.gap_max_us, b["frame_us_max"], dl.bytes if dl else 0,
+           len(windows), len(full), len(core1_idle), len(gc_windows)))
     for p in (TMP, SETTINGS):
         try:
             os.remove(p)
@@ -298,17 +346,16 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
         problems.append("last save lost")
     if s["err_EVERIFY"]:
         problems.append("verify errors")
-    if frames < saves:
-        problems.append("%d frames for %d saves" % (frames, saves))
-    # Core 1 must keep allocating and collecting across the saves. A single
-    # save with no core 1 iteration (core1_stalled_saves) is reported, not
-    # failed: core 1 legitimately waits out each flash unit.
-    if not alloc.started or alloc.collections == 0 or loops_during_saves < saves:
-        problems.append("core 1 did not allocate through the saves")
+    if not alloc.started or core1_idle:
+        problems.append("core 1 made no progress during saves %r" % (core1_idle[:5],))
+    if not gc_windows:
+        problems.append("no collection ran during a save")
+    if not [w for w in windows if w[5] > 0]:
+        problems.append("no frame finished during a save")
     if dl is not None and not dl.ok:
         problems.append("download: %s" % dl.error)
-    if dl is not None and dl.ok and overlapped == 0:
-        problems.append("no save overlapped the download")
+    if dl is not None and not full:
+        problems.append("no save window had flash units, core 1 progress, a finished frame and network bytes at once")
     verdict = "FAIL" if problems else ("INCOMPLETE" if dl is None else "PASS")
     if dl is None and not problems:
         problems.append("no download configured")

@@ -231,7 +231,7 @@
 
  // This implementation does Not support Flash sector caching.
  #if MICROPY_FATFS_MAX_SS != FLASH_SECTOR_SIZE
-@@ -36,9 +39,26 @@
+@@ -36,9 +39,20 @@
  #endif
 
  #define BLOCK_SIZE          (FLASH_SECTOR_SIZE)
@@ -244,24 +244,18 @@
 +static zf_msc_retry_t zeniba_msc_retry;
 +
 +static void zeniba_msc_sense(uint8_t lun, zf_sense_t sense) {
-+    switch (sense) {
-+        case ZF_SENSE_RANGE:
-+            tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x21, 0x00);
-+            break;
-+        case ZF_SENSE_READ_ERROR:
-+            tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x11, 0x00);
-+            break;
-+        case ZF_SENSE_WRITE_ERROR:
-+            tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x0c, 0x00);
-+            break;
-+        default:
-+            break;
++    // The S02 image's TinyUSB keeps this sense on a failed READ10/WRITE10
++    // (experiment/storage/c/tinyusb-msc-sense.patch).
++    uint8_t key, asc, ascq;
++    zf_msc_sense_codes(sense, &key, &asc, &ascq);
++    if (key != 0) {
++        tud_msc_set_sense(lun, key, asc, ascq);
 +    }
 +}
 
  #define WRITE_BUSY_STATUS_TIMEOUT 1000000llu
 
-@@ -104,21 +124,22 @@
+@@ -104,21 +118,22 @@
  // Callback invoked when received READ10 command.
  // Copy disk's data to buffer (up to bufsize) and return number of copied bytes.
  int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void *buffer, uint32_t bufsize) {

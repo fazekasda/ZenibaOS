@@ -127,8 +127,9 @@ typedef struct {
     uint32_t parks_skipped;      // units with no other core to park
     uint32_t dma_waits;          // units that waited for XIP/PSRAM DMA
     uint32_t dma_wait_max_us;
-    uint32_t dma_rechecks;       // DMA found busy after masking, unit retried
-    uint32_t dma_gated_units;    // units that gated an armed XIP/PSRAM channel
+    uint32_t dma_rechecks;       // DMA rule failed after masking, unit retried
+    uint32_t dma_refusals[4];    // calls refused for DMA, by zf_dma_verdict_t (0 unused)
+    uint32_t dma_last_offender;  // channels behind the last DMA refusal
     uint32_t qmi_repairs;        // PSRAM window registers rewritten after an operation
     uint32_t staged_bytes;
     uint32_t stack_peak_bytes;   // deepest use of the SRAM service stack (0 on the host)

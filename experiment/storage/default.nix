@@ -18,7 +18,8 @@
 #            The build fails if the ELF or any UF2 block leaves its partition.
 # hostTests: the service against a simulated two-core RP2350 (QMI, DMA,
 #            lockout, P04 parking), a littlefs settings save under load,
-#            the layout/linker consistency check and nine mutants.
+#            USB disk mode through the pinned TinyUSB MSC driver, the
+#            layout/linker consistency check, and ten mutants.
 # check:     artifact audit of the image against P08 (layout.py on this and
 #            earlier images, call graph and RAM placement, routing).
 #
@@ -50,6 +51,9 @@ let
     ];
   };
   servicePatch = ./c/rp2-flash-service.patch;
+  # TinyUSB replaced the sense a READ10/WRITE10 callback set with NOT READY,
+  # MEDIUM NOT PRESENT; this keeps it. tests/host_msc.c runs the driver.
+  tinyusbPatch = ./c/tinyusb-msc-sense.patch;
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
 
   image = p08.overrideAttrs (old: {
@@ -58,7 +62,7 @@ let
     MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-s02";
 
     passthru = old.passthru // {
-      inherit storageSrc servicePatch;
+      inherit storageSrc servicePatch tinyusbPatch;
       p08 = p08;
     };
 
@@ -121,6 +125,15 @@ let
       # out of line, and the compiler put that copy in flash: after its echo
       # the parked core still fetched `sev; bx lr` from flash while the
       # writer could already be erasing. Force it inline.
+      # USB disk mode: the host reads the sense msc_disk.c chose.
+      tu=$mp/lib/tinyusb/src/class/msc/msc_device.c
+      test "$(grep -c '^        set_sense_medium_not_present(p_msc->cbw.lun);$' $tu)" -eq 2
+      patch -d $mp/lib/tinyusb -p1 --forward --no-backup-if-mismatch < ${tinyusbPatch}
+      # The driver's other built-in commands already default the sense only
+      # when none is set; READ10 and WRITE10 now do the same.
+      test "$(grep -c 'ZenibaOS S02: keep a sense the callback set' $tu)" -eq 2
+      ! grep -q '^        set_sense_medium_not_present(p_msc->cbw.lun);$' $tu
+
       mh=$mp/lib/pico-sdk/src/rp2_common/pico_multicore/include/pico/multicore.h
       need $mh 'static inline void multicore_fifo_push_blocking_inline(uint32_t data) {'
       sed -i 's|^static inline void multicore_fifo_push_blocking_inline(uint32_t data) {$|__force_inline static void multicore_fifo_push_blocking_inline(uint32_t data) { // ZenibaOS S02|' $mh
@@ -179,14 +192,18 @@ let
     dontConfigure = true;
     buildPhase = ''
       runHook preBuild
-      sh tests/build.sh ${reference.buildRoot}/micropython/lib/littlefs "$TMPDIR/out" > build-log 2>&1 || { cat build-log; exit 1; }
+      cp -R --no-preserve=mode ${reference.buildRoot}/micropython/lib/tinyusb "$TMPDIR/tinyusb"
+      patch -d "$TMPDIR/tinyusb" -p1 < ${tinyusbPatch}
+      sh tests/build.sh ${reference.buildRoot}/micropython/lib/littlefs "$TMPDIR/out" \
+        "$TMPDIR/tinyusb/src" ${reference.buildRoot}/micropython/lib/tinyusb/src > build-log 2>&1 || { cat build-log; exit 1; }
       status=0
       sh tests/run.sh "$TMPDIR/out" zeniba_layout.ld > test-log 2>&1 || status=$?
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'host_flash: ok' test-log
+      grep -qx 'host_msc: ok' test-log
       grep -qx 'host_layout: ok' test-log
-      test "$(grep -c '^ok   mutant ' test-log)" -eq 9
+      test "$(grep -c '^ok   mutant ' test-log)" -eq 10
       runHook postBuild
     '';
     installPhase = ''

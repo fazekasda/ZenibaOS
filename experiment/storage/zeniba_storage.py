@@ -6,16 +6,22 @@
 # The vendor _boot_fat.py formatted "/" whenever it failed to mount, which
 # erased a vendor 1 MiB LittleFS (a different block count), a volume this
 # firmware cannot read, or one it failed to read once. This module formats
-# only an erased partition, every byte 0xFF. Anything else that does not
-# mount is left exactly as it is: nothing is written, "/" stays unmounted,
-# the state says why, and the console explains the way out. Formatting such
-# a volume needs the explicit call format_private(CONFIRM).
+# only an erased partition, every byte 0xFF, read back without error.
+# Anything else that does not mount is left as it is: nothing is written,
+# "/" stays unmounted, the state says why, and the console explains the way
+# out. Formatting such a volume needs the explicit call format_private().
+#
+# Nothing here raises out of mount_boot(): whatever fails, the boot goes on
+# to mount the public FAT and start the recovery path.
 #
 # State, for the launcher and recovery screen (S03, U01):
-#   private_state()  one of MOUNTED, FORMATTED (was blank, formatted now),
-#                    UNMOUNTED (left untouched), plus a reason string
+#   private_state()  (state, reason): MOUNTED, FORMATTED (was blank and is
+#                    now formatted and mounted), UNMOUNTED (not mounted;
+#                    nothing written unless the reason says a format failed)
 #   format_private(CONFIRM)  erase and format the private partition, then
-#                    mount it; any other argument raises ValueError
+#                    mount it. Any other argument raises ValueError. On a
+#                    failure the state is UNMOUNTED and the call raises; it
+#                    can be called again.
 #
 # docs/storage.md, "Boot mount", describes the behaviour and its tests.
 import os
@@ -47,6 +53,18 @@ def private_state():
     return tuple(_state)
 
 
+def _set(state, reason):
+    _state[0] = state
+    _state[1] = reason
+
+
+def _mounted(root):
+    try:
+        return any(point == root for _fs, point in vfs.mount())
+    except Exception:
+        return False
+
+
 def _bdev():
     # rp2.Flash() covers the public and private partitions; the private one
     # is the last PRIVATE_BYTES of it.
@@ -54,10 +72,19 @@ def _bdev():
 
 
 def _blank(bdev):
+    """True only if every block reads back, without error, as 0xFF. A read
+    that reports an error (a negative return, as the block protocol does, or
+    an exception) or leaves the buffer unchanged cannot prove anything, so it
+    counts as not blank."""
     buf = bytearray(SECTOR_BYTES)
     erased = b"\xff" * SECTOR_BYTES
     for block in range(PRIVATE_BYTES // SECTOR_BYTES):
-        bdev.readblocks(block, buf)
+        # A failed read must not leave the previous block's 0xFF behind.
+        for i in range(SECTOR_BYTES):
+            buf[i] = 0
+        ret = bdev.readblocks(block, buf)
+        if ret is not None and ret != 0:
+            return False
         if buf != erased:
             return False
     return True
@@ -70,18 +97,38 @@ def _mount(bdev, root):
         # A volume that mounts but cannot be listed is not usable either.
         os.listdir(root)
     except Exception:
-        vfs.umount(root)
+        try:
+            vfs.umount(root)
+        except Exception:
+            pass
         raise
 
 
 def mount_boot(root="/", log=print):
     """Mount the private partition at root, formatting it only if it is
-    erased. Returns private_state()."""
+    erased. Never raises. Returns private_state()."""
     _root[0] = root
+    try:
+        return _mount_boot(root, log)
+    except Exception as e:
+        # Anything unexpected, an allocation failure included: report it and
+        # let the boot continue to the public volume and recovery.
+        _set(UNMOUNTED, "boot mount failed: %r" % (e,))
+        try:
+            log(RECOVERY % (PRIVATE_BYTES // 1024, _state[1], CONFIRM))
+        except Exception:
+            pass
+        return private_state()
+
+
+def _mount_boot(root, log):
+    if _mounted(root):
+        _set(UNMOUNTED, "%s is already in use" % root)
+        return private_state()
     bdev = _bdev()
     try:
         _mount(bdev, root)
-        _state[:] = [MOUNTED, ""]
+        _set(MOUNTED, "")
         return private_state()
     except Exception as e:
         failure = repr(e)
@@ -91,25 +138,44 @@ def mount_boot(root="/", log=print):
         blank = False
         failure += "; blank check failed: " + repr(e)
     if blank:
-        vfs.VfsLfs2.mkfs(bdev, progsize=PROGSIZE)
-        _mount(bdev, root)
-        _state[:] = [FORMATTED, "partition was erased"]
+        try:
+            vfs.VfsLfs2.mkfs(bdev, progsize=PROGSIZE)
+        except Exception as e:
+            # The partition is no longer erased: the next boot will not
+            # format it again on its own. format_private() can.
+            _set(UNMOUNTED, "format of the erased partition failed: %r" % (e,))
+            log(RECOVERY % (PRIVATE_BYTES // 1024, _state[1], CONFIRM))
+            return private_state()
+        try:
+            _mount(bdev, root)
+        except Exception as e:
+            _set(UNMOUNTED, "formatted, but the new volume did not mount: %r" % (e,))
+            log(RECOVERY % (PRIVATE_BYTES // 1024, _state[1], CONFIRM))
+            return private_state()
+        _set(FORMATTED, "partition was erased")
         return private_state()
-    _state[:] = [UNMOUNTED, failure]
+    _set(UNMOUNTED, failure)
     log(RECOVERY % (PRIVATE_BYTES // 1024, failure, CONFIRM))
     return private_state()
 
 
 def format_private(confirm):
     """Erase and format the private partition, then mount it. Destroys
-    everything stored there; confirm must be CONFIRM."""
+    everything stored there; confirm must be CONFIRM. Raises on failure,
+    with the state UNMOUNTED; safe to call again."""
     if confirm != CONFIRM:
         raise ValueError("format_private needs %r" % CONFIRM)
     root = _root[0]
-    if _state[0] != UNMOUNTED:
+    if _mounted(root):
         vfs.umount(root)
-    bdev = _bdev()
-    vfs.VfsLfs2.mkfs(bdev, progsize=PROGSIZE)
-    _mount(bdev, root)
-    _state[:] = [FORMATTED, "format_private"]
+    # From here / is not mounted, whatever happens next.
+    _set(UNMOUNTED, "format_private in progress")
+    try:
+        bdev = _bdev()
+        vfs.VfsLfs2.mkfs(bdev, progsize=PROGSIZE)
+        _mount(bdev, root)
+    except Exception as e:
+        _set(UNMOUNTED, "format_private failed: %r" % (e,))
+        raise
+    _set(FORMATTED, "format_private")
     return private_state()

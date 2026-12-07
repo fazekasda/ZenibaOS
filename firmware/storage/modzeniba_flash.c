@@ -42,7 +42,7 @@ static void put(mp_obj_t d, const char *key, uint64_t v) {
 static mp_obj_t zfm_stats(void) {
     zf_stats_t s;
     zf_get_stats(&s);
-    mp_obj_t d = mp_obj_new_dict(24);
+    mp_obj_t d = mp_obj_new_dict(32);
     put(d, "calls", s.calls);
     put(d, "erased_sectors", s.erased_sectors);
     put(d, "programmed_pages", s.programmed_pages);
@@ -55,6 +55,10 @@ static mp_obj_t zfm_stats(void) {
     put(d, "dma_waits", s.dma_waits);
     put(d, "dma_wait_max_us", s.dma_wait_max_us);
     put(d, "dma_rechecks", s.dma_rechecks);
+    put(d, "dma_refused_busy", s.dma_refusals[1]);
+    put(d, "dma_refused_chained", s.dma_refusals[2]);
+    put(d, "dma_refused_reprogram", s.dma_refusals[3]);
+    put(d, "dma_last_offender", s.dma_last_offender);
     put(d, "qmi_repairs", s.qmi_repairs);
     put(d, "staged_bytes", s.staged_bytes);
     put(d, "stack_peak_bytes", s.stack_peak_bytes);

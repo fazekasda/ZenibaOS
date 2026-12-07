@@ -5,7 +5,18 @@
 # reserved tail included. Flash() covers STORAGE_BYTES of it, as the patched
 # rp2_flash.c does. Every erase and program is counted, and reads of chosen
 # blocks can be made to fail.
+import time
+
 from _zeniba_flash import STORAGE_OFFSET, STORAGE_BYTES
+
+# Flash operations take time, during which the other core keeps running.
+# Sleeping also releases the unix port's GIL, so a thread standing in for
+# core 1 runs inside a save as it would on the badge.
+OP_US = 300
+
+
+def _op_time():
+    time.sleep_us(OP_US)
 
 SECTOR = 4096
 FLASH_BYTES = 0x1000000
@@ -14,6 +25,11 @@ TOTAL = FLASH_BYTES - STORAGE_OFFSET
 FLASH = bytearray(b"\xff" * TOTAL)
 counts = {"erase": 0, "program": 0, "read": 0, "refused": 0}
 fail_reads = set()  # absolute storage block numbers whose reads raise EIO
+# Blocks whose reads report -EIO through the block protocol, as the patched
+# rp2_flash.c does, and leave the buffer untouched.
+fail_status = set()
+# An exception the next Flash() constructions raise, e.g. MemoryError.
+ctor_fail = {"exc": None, "times": 0}
 # Faults by read count: after `after` more successful reads, the next
 # `times` reads raise `exc` (MemoryError models an allocation failure).
 inject = {"after": -1, "times": 0, "exc": None}
@@ -29,6 +45,8 @@ def reset():
     for k in counts:
         counts[k] = 0
     fail_reads.clear()
+    fail_status.clear()
+    ctor_fail["exc"], ctor_fail["times"] = None, 0
     inject["after"], inject["times"], inject["exc"] = -1, 0, None
     refuse["after"], refuse["count"], refuse["partial"] = 0, 0, False
 
@@ -45,6 +63,9 @@ def _refused():
 
 class Flash:
     def __init__(self, start=-1, len=-1):
+        if ctor_fail["times"] > 0:
+            ctor_fail["times"] -= 1
+            raise ctor_fail["exc"]
         if start == -1 and len == -1:
             start, len = 0, STORAGE_BYTES
         if start == -1:
@@ -71,6 +92,8 @@ class Flash:
         a = self._range(block, len(buf), offset)
         first, last = a // SECTOR, (a + len(buf) - 1) // SECTOR
         for b in range(first, last + 1):
+            if b in fail_status:
+                return -5
             if b in fail_reads:
                 raise OSError(5)
         if inject["after"] == 0 and inject["times"] > 0:
@@ -92,6 +115,7 @@ class Flash:
                     FLASH[a + i] &= buf[i]
             counts["refused"] += 1
             return -16
+        _op_time()
         if offset is None:
             if a % SECTOR or len(buf) % SECTOR:
                 raise OSError(22)
@@ -113,6 +137,7 @@ class Flash:
             if _refused():
                 counts["refused"] += 1
                 return -16
+            _op_time()
             FLASH[a:a + SECTOR] = b"\xff" * SECTOR
             counts["erase"] += 1
             return 0

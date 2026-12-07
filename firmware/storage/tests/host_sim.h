@@ -36,7 +36,8 @@ typedef struct {
     int32_t stuck_offset;         // flash byte whose bit 0 never programs to 0, or -1
     uint32_t refuse_lockouts;     // the next n lockout requests time out on the peer side
     uint32_t allow_lockouts;      // before refusing, let this many lockouts through
-    int trigger_during_op;        // channel + 1 that a hardware trigger hits mid-operation
+    uint32_t refuse_every;        // refuse every n-th lockout at once (0: never), as a peer
+                                  // that stayed masked past the park timeout would
 } sim_config_t;
 
 typedef struct {
@@ -105,6 +106,10 @@ void sim_dma_churn(uint32_t mask);
 // A hardware trigger (chain, DREQ): ignored by a disabled channel.
 void sim_dma_hw_trigger(uint32_t ch);
 uint32_t sim_dma_ctrl(uint32_t ch);
+// How many times the channel has started (CPU trigger or chain).
+uint32_t sim_dma_starts(uint32_t ch);
+// Sets CTRL bits directly, e.g. the latched READ_ERROR/WRITE_ERROR bits.
+void sim_dma_set_bits(uint32_t ch, uint32_t bits);
 
 uint32_t sim_now_us(void);
 void sim_sleep_us(uint32_t us);

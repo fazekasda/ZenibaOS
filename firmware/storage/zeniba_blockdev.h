@@ -94,6 +94,13 @@ typedef struct {
     uint32_t retried_touched; // busy returns after the sector was already erased
 } zf_msc_retry_t;
 
+// The SCSI sense key, additional sense code and qualifier for a sense; all
+// zero for ZF_SENSE_NONE. msc_disk.c passes them to tud_msc_set_sense(). The
+// pinned TinyUSB replaced any sense a callback set with NOT READY, MEDIUM NOT
+// PRESENT (02/3A/00) on a negative return; the S02 image patches it to keep
+// the callback's sense (experiment/storage/c/tinyusb-msc-sense.patch).
+void zf_msc_sense_codes(zf_sense_t sense, uint8_t *key, uint8_t *asc, uint8_t *ascq);
+
 // READ10 over the public partition. Returns bufsize or -1 with *sense set.
 int32_t zf_msc_read(uint32_t lba, uint32_t offset, void *buf, uint32_t bufsize, zf_sense_t *sense);
 

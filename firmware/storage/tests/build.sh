@@ -1,32 +1,51 @@
 #!/bin/sh
 # Builds and runs the flash service host tests (task S02).
-#   tests/build.sh <littlefs dir> <output dir>
-# The flake check passes the pinned MicroPython lib/littlefs.
+#   tests/build.sh <littlefs dir> <output dir> [<tinyusb src> <unpatched tinyusb src>]
+# The flake check passes the pinned MicroPython lib/littlefs, and the pinned
+# TinyUSB src tree with and without experiment/storage/c/tinyusb-msc-sense.patch.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 lfs=$1
 out=$2
+tusb=${3:-}
+tusb_unpatched=${4:-}
 cc=${CC:-cc}
 mkdir -p "$out"
-"$cc" -std=c11 -O2 -c -I"$lfs" "$lfs/lfs2.c" -o "$out/lfs2.o"
-"$cc" -std=c11 -O2 -c -I"$lfs" "$lfs/lfs2_util.c" -o "$out/lfs2_util.o"
+# The flags the image's MicroPython build compiles littlefs with
+# (extmod/extmod.mk), minus LFS2_NO_MALLOC: the tests let littlefs allocate.
+lfs_flags="-DLFS2_NO_DEBUG -DLFS2_NO_WARN -DLFS2_NO_ERROR -DLFS2_NO_ASSERT"
+"$cc" -std=c11 -O2 -c $lfs_flags -I"$lfs" "$lfs/lfs2.c" -o "$out/lfs2.o"
+"$cc" -std=c11 -O2 -c $lfs_flags -I"$lfs" "$lfs/lfs2_util.c" -o "$out/lfs2_util.o"
 "$cc" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I"$here" -I"$here/tests" -I"$lfs" \
-    -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000 \
+    $lfs_flags -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000 \
     "$here/tests/host_flash.c" "$here/tests/host_sim.c" "$here/zeniba_flash.c" "$here/zeniba_blockdev.c" \
     "$out/lfs2.o" "$out/lfs2_util.o" -o "$out/host_flash"
 "$cc" -std=c11 -Wall -Wextra -Werror -I"$here" "$here/tests/host_layout.c" -o "$out/host_layout"
+
+# USB disk mode through the TinyUSB MSC class driver itself.
+host_msc() {
+    "$cc" -std=c11 -O2 -g -w -pthread -I"$here" -I"$here/tests" -I"$1" \
+        -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000 \
+        "$here/tests/host_msc.c" "$here/tests/host_sim.c" "$here/zeniba_flash.c" "$here/zeniba_blockdev.c" \
+        -o "$2"
+}
+if [ -n "$tusb" ]; then
+    host_msc "$tusb" "$out/host_msc"
+    # The pinned driver as it was: the host would read 02/3A/00. Must fail.
+    host_msc "$tusb_unpatched" "$out/mutant-tinyusb"
+fi
 
 # Mutants: copies of the service with one rule broken. Each must make
 # host_flash fail, which shows the simulation detects that rule.
 #   stack     masked section on the caller's (PSRAM) stack
 #   park      no lockout of the other core
 #   dma       no DMA wait before parking (the masked check alone)
-#   dmamask   no DMA check or gating with both cores held
+#   dmamask   no DMA check with both cores held
+#   busy      a busy flash channel admitted
+#   chain     chains into a flash channel ignored
+#   reprogram channels writing DMA or flash-interface registers ignored
 #   qmi       no QMI restore
 #   verify    no read-back
-#   onepass   one pass over the DMA registers instead of an agreeing pair
-#   gate      no gating of armed XIP/PSRAM channels
-#   allbits   agreement on every busy bit (restarting SRAM channels block writes)
 mutate() {
     name=$1
     file=$2
@@ -39,16 +58,16 @@ mutate() {
     awk -v f="$from" -v t="$to" '{ i = index($0, f); if (i) { $0 = substr($0, 1, i - 1) t substr($0, i + length(f)) } print }' \
         "$here/$file" > "$dir/$file"
     "$cc" -std=c11 -O2 -w -pthread -I"$dir" -I"$here" -I"$here/tests" -I"$lfs" \
-        -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000 \
+        $lfs_flags -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000 \
         "$here/tests/host_flash.c" "$here/tests/host_sim.c" "$dir/zeniba_flash.c" "$here/zeniba_blockdev.c" \
         "$out/lfs2.o" "$out/lfs2_util.o" -o "$out/mutant-$name"
 }
 mutate stack zeniba_flash.c 'zf_port_run_on_sram_stack(run_masked);' 'run_masked();'
 mutate park zeniba_flash.c 'int parked = zf_port_park_peer(ZF_PARK_TIMEOUT_US);' 'int parked = 0;'
-mutate dma zeniba_flash.c 'zf_port_xip_dma_busy()' '0'
-mutate dmamask zeniba_flash.c 'if (!zf_port_dma_quiesce(&gated)) {' 'gated = 0; if (0) {'
+mutate dma zeniba_flash.c 'while ((verdict = zf_port_dma_check(&offender)) != 0) {' 'while ((verdict = 0) != 0) {'
+mutate dmamask zeniba_flash.c 'int verdict = zf_port_dma_check(&offender);' 'int verdict = 0; (void)zf_port_dma_check;'
+mutate busy zeniba_flash_dma.h 'busy |= 1u << i;' '(void)busy;'
+mutate chain zeniba_flash_dma.h 'chained |= 1u << next;' '(void)chained;'
+mutate reprogram zeniba_flash_dma.h 'reprogram |= 1u << i;' '(void)reprogram;'
 mutate qmi zeniba_flash.c 'unit.qmi_repaired = zf_port_qmi_restore(&saved) ? 1u : 0u;' '(void)saved;'
 mutate verify zeniba_flash.c 'return memcmp(f, expected, len) == 0;' 'return true;'
-mutate onepass zeniba_flash_dma.h 'uint32_t prev = zf_dma_snapshot(ch);' 'uint32_t prev = zf_dma_snapshot(ch); if (prev == prev) return zf_dma_xip_hazards(ch, ZF_DMA_CHANNELS, also_enabled) == 0;'
-mutate allbits zeniba_flash_dma.h 'if ((busy & rel) == (prev & rel)) {' 'if (busy == prev) {'
-mutate gate zeniba_flash_dma.h 'uint32_t g = zf_dma_gate();' 'uint32_t g = 0;'

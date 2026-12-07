@@ -1,0 +1,25 @@
+--- a/src/class/msc/msc_device.c
++++ b/src/class/msc/msc_device.c
+@@ -878,7 +878,10 @@
+       case TUD_MSC_RET_ERROR:
+         // error -> endpoint is stalled & status in CSW set to failed
+         TU_LOG_DRV("  IO read() failed\r\n");
+-        set_sense_medium_not_present(p_msc->cbw.lun);
++        // ZenibaOS S02: keep a sense the callback set; default only when it set none.
++        if (p_msc->sense_key == 0) {
++          set_sense_medium_not_present(p_msc->cbw.lun);
++        }
+         fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
+         break;
+
+@@ -935,7 +938,10 @@
+       case TUD_MSC_RET_ERROR:
+         // IO error -> failed this scsi op
+         TU_LOG_DRV("  IO write() failed\r\n");
+-        set_sense_medium_not_present(p_msc->cbw.lun);
++        // ZenibaOS S02: keep a sense the callback set; default only when it set none.
++        if (p_msc->sense_key == 0) {
++          set_sense_medium_not_present(p_msc->cbw.lun);
++        }
+         fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
+         break;

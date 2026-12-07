@@ -17,11 +17,9 @@
 // The DMA rule reads the simulated registers one at a time, as the badge
 // reads dma_hw, so the channels can move between two reads.
 uint32_t sim_dma_reg_ctrl(uint32_t ch);
-void sim_dma_reg_set_ctrl(uint32_t ch, uint32_t v);
 uint32_t sim_dma_reg_read_addr(uint32_t ch);
 uint32_t sim_dma_reg_write_addr(uint32_t ch);
 #define ZF_DMA_CTRL(n) sim_dma_reg_ctrl(n)
-#define ZF_DMA_SET_CTRL(n, v) sim_dma_reg_set_ctrl(n, v)
 #define ZF_DMA_READ_ADDR(n) sim_dma_reg_read_addr(n)
 #define ZF_DMA_WRITE_ADDR(n) sim_dma_reg_write_addr(n)
 
@@ -59,6 +57,7 @@ static _Atomic int gc_lock;
 static _Atomic int inject_masked_hazard;
 static _Atomic int handoff_watch = -1, handoff_from = -1;
 static _Atomic uint32_t churn_mask;
+static _Atomic uint32_t lockout_attempts;
 
 typedef struct {
     _Atomic uint32_t m0_timing, m1_timing, m1_rfmt, m1_rcmd, m1_wfmt, m1_wcmd;
@@ -71,6 +70,7 @@ typedef struct {
     uint32_t end_us;
 } sim_dma_t;
 static sim_dma_t dma[ZF_DMA_CHANNELS];
+static uint32_t dma_starts[ZF_DMA_CHANNELS];
 static pthread_mutex_t dma_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static inline void relax(void) {
@@ -269,6 +269,7 @@ void sim_dma_config(uint32_t ch, uint32_t read_addr, uint32_t write_addr, uint32
 
 // A CPU write to CTRL_TRIG with EN set.
 static void trigger_locked(uint32_t ch, uint32_t now) {
+    dma_starts[ch]++;
     dma[ch].reg.ctrl |= ZF_DMA_CTRL_BUSY | ZF_DMA_CTRL_EN;
     dma[ch].end_us = now + dma[ch].dur_us;
 }
@@ -325,7 +326,7 @@ void sim_dma_update(void) {
     if (xip_off) {
         for (uint32_t i = 0; i < ZF_DMA_CHANNELS; i++) {
             if ((dma[i].reg.ctrl & ZF_DMA_CTRL_BUSY)
-                && (zf_in_xip_space(dma[i].reg.read_addr) || zf_in_xip_space(dma[i].reg.write_addr))) {
+                && (zf_dma_flash_addr(dma[i].reg.read_addr) || zf_dma_flash_addr(dma[i].reg.write_addr))) {
                 sim_count.psram_faults++;
             }
         }
@@ -381,9 +382,16 @@ uint32_t sim_dma_reg_ctrl(uint32_t ch) {
     return v;
 }
 
-void sim_dma_reg_set_ctrl(uint32_t ch, uint32_t v) {
+uint32_t sim_dma_starts(uint32_t ch) {
     pthread_mutex_lock(&dma_mu);
-    dma[ch].reg.ctrl = (dma[ch].reg.ctrl & ZF_DMA_CTRL_BUSY) | (v & ~ZF_DMA_CTRL_BUSY);
+    uint32_t n = dma_starts[ch];
+    pthread_mutex_unlock(&dma_mu);
+    return n;
+}
+
+void sim_dma_set_bits(uint32_t ch, uint32_t bits) {
+    pthread_mutex_lock(&dma_mu);
+    dma[ch].reg.ctrl |= bits;
     pthread_mutex_unlock(&dma_mu);
 }
 
@@ -401,15 +409,19 @@ uint32_t sim_dma_reg_write_addr(uint32_t ch) {
     return v;
 }
 
-// The simulation's own view, read atomically: what is really running.
+// The simulation's own view, read atomically: channels really running on
+// flash or PSRAM.
 static uint32_t hazards_now(void) {
-    zf_dma_channel_t snap[ZF_DMA_CHANNELS];
+    uint32_t mask = 0;
     pthread_mutex_lock(&dma_mu);
     for (uint32_t i = 0; i < ZF_DMA_CHANNELS; i++) {
-        snap[i] = dma[i].reg;
+        if ((dma[i].reg.ctrl & ZF_DMA_CTRL_BUSY) && (dma[i].reg.ctrl & ZF_DMA_CTRL_EN)
+            && (zf_dma_flash_addr(dma[i].reg.read_addr) || zf_dma_flash_addr(dma[i].reg.write_addr))) {
+            mask |= 1u << i;
+        }
     }
     pthread_mutex_unlock(&dma_mu);
-    return zf_dma_xip_hazards(snap, ZF_DMA_CHANNELS, 0);
+    return mask;
 }
 
 // ---- the port ----
@@ -446,29 +458,24 @@ void zf_port_unlock(void) {
     svc_owner = -1;
 }
 
-bool zf_port_xip_dma_busy(void) {
-    zf_dma_channel_t ch[ZF_DMA_CHANNELS];
-    bool busy = !zf_dma_quiet(ch, 0);
+int zf_port_dma_check(uint32_t *offender) {
+    if (cores[me].masked && atomic_exchange(&inject_masked_hazard, 0)) {
+        *offender = 0;
+        return ZF_DMA_BUSY;
+    }
+    int verdict = (int)zf_dma_check(offender);
     if (!cores[me].masked) {
         sim_poll();
     }
-    return busy;
-}
-
-bool zf_port_dma_quiesce(uint32_t *gated) {
-    if (atomic_exchange(&inject_masked_hazard, 0)) {
-        *gated = 0;
-        return false;
-    }
-    return zf_dma_quiesce(gated);
-}
-
-void zf_port_dma_release(uint32_t gated) {
-    zf_dma_ungate(gated);
+    return verdict;
 }
 
 int zf_port_park_peer(uint32_t timeout_us) {
     core_t *p = &cores[1 - me];
+    // Counted with or without a peer, so single-threaded tests can use it.
+    if (sim_cfg.refuse_every && ++lockout_attempts % sim_cfg.refuse_every == 0) {
+        return -1;
+    }
     if (!p->running) {
         return 0;
     }
@@ -553,11 +560,6 @@ static void check_held(void) {
 static void enter_op(void) {
     check_held();
     xip_off = 1;
-    // Something outside the model triggers an armed channel mid-operation;
-    // a gated channel ignores it.
-    if (sim_cfg.trigger_during_op > 0) {
-        sim_dma_hw_trigger((uint32_t)(sim_cfg.trigger_during_op - 1));
-    }
     qmi.m0_timing = SIM_M0_RESET;
     qmi.m1_timing = SIM_M1_RESET;
     sim_count.ops++;

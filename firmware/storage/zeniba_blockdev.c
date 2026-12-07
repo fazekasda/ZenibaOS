@@ -16,6 +16,23 @@ static bool msc_range(uint32_t lba, uint32_t offset, uint32_t size, uint32_t *ad
     return zf_bdev_access(ZF_PUBLIC_BYTES, (intptr_t)lba, (intptr_t)offset, size, addr);
 }
 
+void zf_msc_sense_codes(zf_sense_t sense, uint8_t *key, uint8_t *asc, uint8_t *ascq) {
+    switch (sense) {
+        case ZF_SENSE_RANGE:          // ILLEGAL REQUEST, LOGICAL BLOCK ADDRESS OUT OF RANGE
+            *key = 0x05, *asc = 0x21, *ascq = 0x00;
+            return;
+        case ZF_SENSE_READ_ERROR:     // MEDIUM ERROR, UNRECOVERED READ ERROR
+            *key = 0x03, *asc = 0x11, *ascq = 0x00;
+            return;
+        case ZF_SENSE_WRITE_ERROR:    // MEDIUM ERROR, WRITE ERROR
+            *key = 0x03, *asc = 0x0c, *ascq = 0x00;
+            return;
+        default:
+            *key = 0, *asc = 0, *ascq = 0;
+            return;
+    }
+}
+
 int32_t zf_msc_read(uint32_t lba, uint32_t offset, void *buf, uint32_t bufsize, zf_sense_t *sense) {
     uint32_t addr;
     if (!msc_range(lba, offset, bufsize, &addr)) {

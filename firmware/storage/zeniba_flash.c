@@ -53,9 +53,9 @@ static struct {
     uint32_t flash_offset;
     uint32_t len;
     const uint8_t *src;      // inside staging
-    uint32_t dma_busy;       // out: unit not run, DMA touched XIP/PSRAM
+    uint32_t dma_verdict;    // out: not ZF_DMA_SAFE when the unit was refused
+    uint32_t dma_offender;   // out: channels that broke the rule
     uint32_t qmi_repaired;   // out
-    uint32_t gated;          // out: channels gated during the operation
 } unit;
 
 static zf_stats_t stats;
@@ -186,15 +186,17 @@ void zf_reset_stats(void) {
 // Runs on the SRAM service stack with this core's interrupts masked and the
 // other core parked. Returns nothing; results go to `unit`.
 static void ZF_RAMFUNC(run_masked)(void) {
-    // A channel may have started between the unmasked check and the mask,
-    // for example from a chain. Back out before anything leaves XIP mode;
-    // otherwise gate every armed channel that points at XIP or PSRAM.
-    uint32_t gated;
-    if (!zf_port_dma_quiesce(&gated)) {
-        unit.dma_busy = 1;
+    // The admission check again, with both cores held: anything a channel
+    // did since the unmasked check is visible now, and nothing but DMA can
+    // change the channels until the release. Refuse before anything leaves
+    // XIP mode; the channels are left exactly as they are.
+    uint32_t offender;
+    int verdict = zf_port_dma_check(&offender);
+    if (verdict != 0) {
+        unit.dma_verdict = (uint32_t)verdict;
+        unit.dma_offender = offender;
         return;
     }
-    unit.gated = gated;
     zf_qmi_t saved;
     zf_port_qmi_save(&saved);
     if (unit.op == OP_ERASE) {
@@ -203,7 +205,6 @@ static void ZF_RAMFUNC(run_masked)(void) {
         zf_port_hw_program(unit.flash_offset, unit.src, unit.len);
     }
     unit.qmi_repaired = zf_port_qmi_restore(&saved) ? 1u : 0u;
-    zf_port_dma_release(gated);
 }
 
 // ---- one unit: quiesce, park, mask, operate, restore, release ----
@@ -227,9 +228,13 @@ static zf_status_t run_unit(uint32_t op, uint32_t flash_offset, const uint8_t *s
         // PSRAM to finish. Radio and display transfers from SRAM continue.
         uint32_t wait_began = zf_now_us();
         bool waited = false;
-        while (zf_port_xip_dma_busy()) {
+        uint32_t offender;
+        int verdict;
+        while ((verdict = zf_port_dma_check(&offender)) != 0) {
             waited = true;
             if (expired(zf_now_us(), deadline)) {
+                stats.dma_refusals[verdict & 3]++;
+                stats.dma_last_offender = offender;
                 status = ZF_EBUSY;
                 goto resume;
             }
@@ -259,9 +264,9 @@ static zf_status_t run_unit(uint32_t op, uint32_t flash_offset, const uint8_t *s
         unit.flash_offset = flash_offset;
         unit.len = len;
         unit.src = src;
-        unit.dma_busy = 0;
+        unit.dma_verdict = 0;
+        unit.dma_offender = 0;
         unit.qmi_repaired = 0;
-        unit.gated = 0;
         uint32_t irq = zf_port_mask();
         zf_port_run_on_sram_stack(run_masked);
         zf_port_unmask(irq);
@@ -270,7 +275,7 @@ static zf_status_t run_unit(uint32_t op, uint32_t flash_offset, const uint8_t *s
         }
         uint32_t stall = zf_now_us() - held;
 
-        if (!unit.dma_busy) {
+        if (unit.dma_verdict == 0) {
             stats.critical_sections++;
             stats.stall_last_us = stall;
             stats.stall_total_us += stall;
@@ -280,13 +285,12 @@ static zf_status_t run_unit(uint32_t op, uint32_t flash_offset, const uint8_t *s
             if (unit.qmi_repaired) {
                 stats.qmi_repairs++;
             }
-            if (unit.gated) {
-                stats.dma_gated_units++;
-            }
             break;
         }
         stats.dma_rechecks++;
         if (expired(zf_now_us(), deadline)) {
+            stats.dma_refusals[unit.dma_verdict & 3]++;
+            stats.dma_last_offender = unit.dma_offender;
             status = ZF_EBUSY;
             goto resume;
         }

@@ -35,7 +35,6 @@
 
 #include "zeniba_flash.h"
 #define ZF_DMA_CTRL(n) (dma_hw->ch[n].al1_ctrl)
-#define ZF_DMA_SET_CTRL(n, v) (dma_hw->ch[n].al1_ctrl = (v))
 #define ZF_DMA_READ_ADDR(n) (dma_hw->ch[n].read_addr)
 #define ZF_DMA_WRITE_ADDR(n) (dma_hw->ch[n].write_addr)
 #include "zeniba_flash_dma.h"
@@ -58,6 +57,11 @@ _Static_assert(DMA_CH0_CTRL_TRIG_EN_BITS == ZF_DMA_CTRL_EN, "DMA enable bit");
 _Static_assert(DMA_CH0_CTRL_TRIG_CHAIN_TO_BITS == ZF_DMA_CTRL_CHAIN_MASK
     && DMA_CH0_CTRL_TRIG_CHAIN_TO_LSB == ZF_DMA_CTRL_CHAIN_LSB, "DMA chain field");
 _Static_assert(NUM_DMA_CHANNELS == ZF_DMA_CHANNELS, "DMA channel count");
+_Static_assert(XIP_BASE == ZF_XIP_SPACE_START && SRAM_BASE == ZF_XIP_SPACE_END, "XIP space");
+_Static_assert(IO_QSPI_BASE == ZF_IO_QSPI_BASE && PADS_QSPI_BASE == ZF_PADS_QSPI_BASE
+    && XIP_CTRL_BASE == ZF_XIP_CTRL_BASE && XIP_QMI_BASE == ZF_XIP_QMI_BASE, "flash interface blocks");
+_Static_assert(DMA_BASE == ZF_DMA_BASE && USBCTRL_BASE == ZF_DMA_END && XIP_AUX_BASE == ZF_XIP_AUX_BASE,
+    "DMA and XIP aux blocks");
 
 void __real_flash_range_erase(uint32_t flash_offs, size_t count);
 void __real_flash_range_program(uint32_t flash_offs, const uint8_t *data, size_t count);
@@ -107,19 +111,10 @@ void zf_port_unlock(void) {
     mutex_exit(&zf_mutex);
 }
 
-// AL1_CTRL reads and writes CTRL without the trigger side effect of
-// CTRL_TRIG.
-bool ZF_RAMFUNC(zf_port_xip_dma_busy)(void) {
-    zf_dma_channel_t ch[ZF_DMA_CHANNELS];
-    return !zf_dma_quiet(ch, 0);
-}
-
-bool ZF_RAMFUNC(zf_port_dma_quiesce)(uint32_t *gated) {
-    return zf_dma_quiesce(gated);
-}
-
-void ZF_RAMFUNC(zf_port_dma_release)(uint32_t gated) {
-    zf_dma_ungate(gated);
+// AL1_CTRL reads CTRL without the trigger side effect of CTRL_TRIG. Nothing
+// here writes a DMA register.
+int ZF_RAMFUNC(zf_port_dma_check)(uint32_t *offender) {
+    return (int)zf_dma_check(offender);
 }
 
 int zf_port_park_peer(uint32_t timeout_us) {
