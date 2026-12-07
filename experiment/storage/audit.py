@@ -412,9 +412,12 @@ def main():
     with open(os.path.join(a.out, "memory.txt"), "w") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines))
-    # Staging (4 KiB), service stack (2 KiB) and a few hundred bytes of state;
-    # the vendor's 256-byte copy buffer goes.
-    expect(0 < static - static_p08 <= 8 * 1024, "S02 adds at most 8 KiB of static SRAM (%+d)" % (static - static_p08))
+    # Staging (4 KiB), service stack (2 KiB), service state, and the code
+    # that must run from SRAM (.data holds .time_critical): the masked
+    # section, the DMA rule inlined into it, and the SDK lockout victim.
+    expect(0 < static - static_p08 <= 10 * 1024, "S02 adds at most 10 KiB of static SRAM (%+d: .data %+d, .bss %+d)" % (
+        static - static_p08, mine_s.get(".data", (0, 0))[1] - theirs_s.get(".data", (0, 0))[1],
+        mine_s.get(".bss", (0, 0))[1] - theirs_s.get(".bss", (0, 0))[1]))
 
     with open(os.path.join(a.out, "report.txt"), "w") as f:
         f.write("\n".join(aud.report) + "\n")
