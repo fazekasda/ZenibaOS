@@ -22,7 +22,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "zeniba_flash_dma.h"
+#include "zeniba_flash_dma.h"  // after the accessor macros in host_sim.c
 
 #define SIM_M0_TIMING 0x40000202u      // configured flash timing
 #define SIM_M0_RESET 0x40000004u       // what the ROM leaves behind
@@ -35,6 +35,8 @@ typedef struct {
     bool clobber_m1;              // the SDK leaves the PSRAM window at reset values
     int32_t stuck_offset;         // flash byte whose bit 0 never programs to 0, or -1
     uint32_t refuse_lockouts;     // the next n lockout requests time out on the peer side
+    uint32_t allow_lockouts;      // before refusing, let this many lockouts through
+    int trigger_during_op;        // channel + 1 that a hardware trigger hits mid-operation
 } sim_config_t;
 
 typedef struct {
@@ -91,9 +93,18 @@ bool sim_dma_busy(uint32_t ch);
 void sim_dma_abort_all(void);
 // Advances channels and checks for hazards. Called by the DMA engine thread.
 void sim_dma_update(void);
-// One-shot: the next zf_port_xip_dma_busy() call made with interrupts
-// masked reports a hazard, as if a chained channel had just started.
+// One-shot: the next masked DMA check reports a hazard.
 void sim_inject_masked_dma_hazard(void);
+// One-shot: right after the next read of channel watch's CTRL register,
+// channel from finishes and starts its chain target: the handoff a pass
+// over the channels can miss.
+void sim_dma_handoff(int watch, int from);
+// Channels in mask flip their busy bit on every read of their CTRL, like a
+// display or radio channel that restarts all the time.
+void sim_dma_churn(uint32_t mask);
+// A hardware trigger (chain, DREQ): ignored by a disabled channel.
+void sim_dma_hw_trigger(uint32_t ch);
+uint32_t sim_dma_ctrl(uint32_t ch);
 
 uint32_t sim_now_us(void);
 void sim_sleep_us(uint32_t us);

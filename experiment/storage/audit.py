@@ -28,6 +28,8 @@ RAM_ROOTS = (
     "zf_port_mask",
     "zf_port_unmask",
     "zf_port_xip_dma_busy",
+    "zf_port_dma_quiesce",
+    "zf_port_dma_release",
     "zf_port_qmi_save",
     "zf_port_qmi_restore",
     "zf_port_hw_erase",
@@ -44,13 +46,13 @@ FAILURE_ONLY = {"hard_assertion_failure"}
 S02_SYMBOLS = (
     "zf_write", "zf_erase", "zf_program", "zf_read", "zf_resolve",
     "run_masked", "zf_trampoline", "zf_port_park_peer", "zf_port_release_peer",
-    "zeniba_flash_user_cmodule", "staging", "zf_stack",
+    "zeniba_flash_user_cmodule", "staging", "zf_stack", "zf_write_ex", "zf_msc_write", "zf_msc_read",
 )
 EARLIER_SYMBOLS = (
     "zeniba_board_user_cmodule", "zb_display_init", "zeniba_sv_take_home", "zeniba_net_user_cmodule",
     "zeniba_import", "__wrap_gc_collect", "__wrap_mp_thread_create", "zeniba_vm_ready",
 )
-FROZEN = ("zeniba_s02.py", "_boot_fat.py", "zeniba_p08.py", "boot.py", "main.py")
+FROZEN = ("zeniba_s02.py", "zeniba_storage.py", "_boot_fat.py", "zeniba_p08.py", "boot.py", "main.py")
 RUNTIME_OBJECTS = ("zeniba_runtime.c.o", "zeniba_relay.c.o", "zeniba_loader.c.o", "zeniba_ops.c.o")
 
 
@@ -286,7 +288,13 @@ def main():
            and b"Pimoroni Tufty 2350 (ZenibaOS P08 lifecycle)" not in blob,
            "board name identifies the S02 image")
     expect(b"PRIVATE_BYTES\0" in blob and b"_zeniba_flash\0" in blob,
-           "_boot_fat.py sizes the private littlefs from _zeniba_flash.PRIVATE_BYTES")
+           "the boot mount sizes the private littlefs from _zeniba_flash.PRIVATE_BYTES")
+    # The frozen boot mount is the tested one: zeniba_storage's recovery
+    # text and confirmation token, and the call from _boot_fat.py.
+    expect(b"does not hold a volume this firmware can mount" in blob and b"ERASE PRIVATE" in blob
+           and b"mount_boot\0" in blob and b"format_private\0" in blob,
+           "the non-destructive boot mount (zeniba_storage) is frozen and called")
+    expect(b"mkfs\0" in blob, "the boot mount can still format an erased partition")
 
     xr = aud.xrefs(base + ".elf.map")
 
@@ -295,7 +303,8 @@ def main():
 
     with open(os.path.join(a.out, "xref.txt"), "w") as f:
         for sym in ("flash_range_erase", "flash_range_program", "__wrap_flash_range_erase",
-                    "__wrap_flash_range_program", "zf_write", "zf_program", "zf_erase", "zf_read",
+                    "__wrap_flash_range_program", "zf_write", "zf_write_ex", "zf_msc_write", "zf_msc_read",
+                    "zf_program", "zf_erase", "zf_read",
                     "zf_resolve", "multicore_lockout_start_timeout_us", "multicore_lockout_start_blocking",
                     "flash_do_cmd", "flash_start_xip"):
             f.write("%s: %s\n" % (sym, " ".join(users(sym)) or "-"))
@@ -307,11 +316,15 @@ def main():
         expect(not users("__wrap_" + sym) and "__wrap_" + sym not in syms,
                "nothing calls %s outside the service, so its __wrap_ guard is not even linked (%s)"
                % (sym, users("__wrap_" + sym)))
-    expect(set(users("zf_write")) == {"rp2_flash.c.o", "msc_disk.c.o"},
-           "rp2.Flash writeblocks and USB disk WRITE10 use zf_write (%s)" % users("zf_write"))
+    expect(set(users("zf_write")) == {"rp2_flash.c.o"},
+           "rp2.Flash writeblocks uses zf_write (%s)" % users("zf_write"))
+    expect(users("zf_msc_write") == ["msc_disk.c.o"] and users("zf_msc_read") == ["msc_disk.c.o"]
+           and users("zf_write_ex") == ["zeniba_blockdev.c.o"],
+           "USB disk READ10/WRITE10 go through zeniba_blockdev.c and zf_write_ex (%s, %s)"
+           % (users("zf_msc_write"), users("zf_write_ex")))
     expect(set(users("zf_program")) >= {"rp2_flash.c.o"} and set(users("zf_erase")) >= {"rp2_flash.c.o"},
            "rp2.Flash program and ioctl erase use the service")
-    expect("msc_disk.c.o" in users("zf_read"), "USB disk READ10 reads through zf_read")
+    expect("zeniba_blockdev.c.o" in users("zf_read"), "USB disk READ10 reads through zf_read")
     # pico_flash's flash.c references the lockout from flash_safe_execute(),
     # which nothing links.
     expect(set(users("multicore_lockout_start_timeout_us")) <= {"zeniba_flash_rp2.c.o", "flash.c.o"}

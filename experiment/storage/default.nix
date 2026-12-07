@@ -9,15 +9,16 @@
 #              * rp2_flash.c and msc_disk.c routed through the service
 #                (c/rp2-flash-service.patch);
 #              * rp2.Flash() covering exactly the public and private
-#                partitions, and _boot_fat.py mounting the private littlefs
-#                at its new size;
+#                partitions, and a _boot_fat.py that mounts the private
+#                littlefs at its new size and formats it only when erased
+#                (zeniba_storage.py);
 #              * the SDK lockout victim's FIFO push forced inline, so a
 #                parked core runs no flash code after its echo;
 #              * zeniba_s02.py frozen as the on-device bench.
 #            The build fails if the ELF or any UF2 block leaves its partition.
 # hostTests: the service against a simulated two-core RP2350 (QMI, DMA,
 #            lockout, P04 parking), a littlefs settings save under load,
-#            the layout/linker consistency check and five mutants.
+#            the layout/linker consistency check and nine mutants.
 # check:     artifact audit of the image against P08 (layout.py on this and
 #            earlier images, call graph and RAM placement, routing).
 #
@@ -37,6 +38,8 @@ let
     fileset = fs.unions [
       ../../firmware/storage/micropython.cmake
       ../../firmware/storage/modzeniba_flash.c
+      ../../firmware/storage/zeniba_blockdev.c
+      ../../firmware/storage/zeniba_blockdev.h
       ../../firmware/storage/zeniba_flash.c
       ../../firmware/storage/zeniba_flash.h
       ../../firmware/storage/zeniba_flash_dma.h
@@ -85,14 +88,16 @@ let
       #define MICROPY_HW_FLASH_STORAGE_BASE (0x300000)
       EOF
 
-      # The boot mount sizes the private littlefs from the service's layout.
-      # A vendor 1 MiB LittleFS has a different block count, fails to mount
-      # and is formatted, as _boot_fat.py does for any unmountable volume.
-      need tufty2350/modules/common/_boot_fat.py 'LFS_SIZE = 1024 * 1024  # 1MB root filesystem'
-      sed -i 's|^LFS_SIZE = 1024 \* 1024  # 1MB root filesystem$|from _zeniba_flash import PRIVATE_BYTES as LFS_SIZE  # ZenibaOS S02: zeniba_layout.h|' \
-        tufty2350/modules/common/_boot_fat.py
-      need tufty2350/modules/common/_boot_fat.py 'from _zeniba_flash import PRIVATE_BYTES as LFS_SIZE  # ZenibaOS S02: zeniba_layout.h'
-      need tufty2350/modules/common/_boot_fat.py 'bdev = rp2.Flash(start=0, len=USER_FLASH_SIZE - LFS_SIZE)'
+      # The boot mount. The vendor _boot_fat.py formats "/" whenever it fails
+      # to mount, which would erase a vendor 1 MiB LittleFS (256 blocks; the
+      # private partition has 254) and any volume it fails to read once.
+      # The replacement formats only an erased private partition and leaves
+      # anything else untouched (zeniba_storage.py). Replace only the vendor
+      # file this was written against.
+      test "$(sha256sum < tufty2350/modules/common/_boot_fat.py | cut -d' ' -f1)" \
+        = 46b33eba1fe720d073bc72d0b47c73c1ac3fc4755d92caa56eae0e43124f4db9
+      install -m644 ${./_boot_fat.py} tufty2350/modules/common/_boot_fat.py
+      install -Dm644 ${./zeniba_storage.py} tufty2350/modules/zeniba/zeniba_storage.py
 
       # Route the port's erase and program through the service. The patch
       # replaces the vendor critical section, checks block-device ranges
@@ -102,7 +107,15 @@ let
       patch -d $mp -p1 --forward --no-backup-if-mismatch < ${servicePatch}
       ! grep -q 'begin_critical_flash_section\|end_critical_flash_section\|flash_range_' $mp/ports/rp2/rp2_flash.c
       ! grep -q 'flash_range_\|save_and_disable_interrupts' $mp/ports/rp2/msc_disk.c
-      test "$(grep -c '#include "zeniba_flash.h"' $mp/ports/rp2/rp2_flash.c $mp/ports/rp2/msc_disk.c | grep -c ':1$')" -eq 2
+      test "$(grep -c '#include "zeniba_blockdev.h"' $mp/ports/rp2/rp2_flash.c $mp/ports/rp2/msc_disk.c | grep -c ':1$')" -eq 2
+      # extmod/vfs_blockdev.c calls the block protocol from inside littlefs
+      # and FAT without catching: readblocks, writeblocks and ioctl report
+      # errors as negative errno values and raise nothing.
+      for f in rp2_flash_readblocks rp2_flash_writeblocks rp2_flash_ioctl; do
+        ! sed -n "/^static mp_obj_t $f(/,/^}/p" $mp/ports/rp2/rp2_flash.c | grep -q 'mp_raise'
+        test "$(sed -n "/^static mp_obj_t $f(/,/^}/p" $mp/ports/rp2/rp2_flash.c | wc -l)" -gt 5
+      done
+      need $mp/extmod/vfs_blockdev.c '    mp_obj_t ret = mp_call_method_n_kw(n_args, 0, args);'
 
       # The lockout victim's handler runs from RAM but called the FIFO push
       # out of line, and the compiler put that copy in flash: after its echo
@@ -153,6 +166,8 @@ let
       root = ../../firmware/storage;
       fileset = fs.unions [
         ../../firmware/storage/tests
+        ../../firmware/storage/zeniba_blockdev.c
+        ../../firmware/storage/zeniba_blockdev.h
         ../../firmware/storage/zeniba_flash.c
         ../../firmware/storage/zeniba_flash.h
         ../../firmware/storage/zeniba_flash_dma.h
@@ -171,7 +186,51 @@ let
       [ "$status" -eq 0 ]
       grep -qx 'host_flash: ok' test-log
       grep -qx 'host_layout: ok' test-log
-      test "$(grep -c '^ok   mutant ' test-log)" -eq 5
+      test "$(grep -c '^ok   mutant ' test-log)" -eq 9
+      runHook postBuild
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
+  # The boot mount, a refused settings save and the bench verdict, through
+  # the VFS, littlefs and FAT drivers of the pinned MicroPython tree: its
+  # unix port runs the exact _boot_fat.py, zeniba_storage.py and
+  # zeniba_s02.py the image freezes, against a fake rp2.Flash.
+  bootTests = pkgs.stdenv.mkDerivation {
+    name = "storage-boot-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./_boot_fat.py
+        ./zeniba_storage.py
+        ./zeniba_s02.py
+        ./test
+        ../../firmware/storage/zeniba_layout.h
+      ];
+    };
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    buildPhase = ''
+      runHook preBuild
+      cp -R --no-preserve=mode ${reference.sources.micropython} mp
+      cp -R experiment/storage/test/unix-variant mp/ports/unix/variants/zeniba-storage
+      make -C mp/mpy-cross -j"$NIX_BUILD_CORES" > build-log 2>&1 || { cat build-log; exit 1; }
+      make -C mp/ports/unix -j"$NIX_BUILD_CORES" VARIANT=zeniba-storage >> build-log 2>&1 || { cat build-log; exit 1; }
+      upy=mp/ports/unix/build-zeniba-storage/micropython
+      fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
+      python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
+      cp experiment/storage/test/fake/rp2.py "$fakes/"
+      status=0
+      for t in boot_mount settings_save bench; do
+        $upy -X heapsize=96M experiment/storage/test/$t.py "$PWD/experiment/storage" "$fakes" > $t-log 2>&1 || status=1
+        cat $t-log
+        cat $t-log >> test-log
+        grep -qx "$t: ok" $t-log || status=1
+      done
+      [ "$status" -eq 0 ]
       runHook postBuild
     '';
     installPhase = ''
@@ -196,5 +255,5 @@ let
       '';
 in
 {
-  inherit image hostTests check;
+  inherit image hostTests bootTests check;
 }

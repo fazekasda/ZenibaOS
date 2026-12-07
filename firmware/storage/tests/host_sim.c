@@ -12,6 +12,19 @@
 #include <string.h>
 #include <time.h>
 
+#include <stdint.h>
+
+// The DMA rule reads the simulated registers one at a time, as the badge
+// reads dma_hw, so the channels can move between two reads.
+uint32_t sim_dma_reg_ctrl(uint32_t ch);
+void sim_dma_reg_set_ctrl(uint32_t ch, uint32_t v);
+uint32_t sim_dma_reg_read_addr(uint32_t ch);
+uint32_t sim_dma_reg_write_addr(uint32_t ch);
+#define ZF_DMA_CTRL(n) sim_dma_reg_ctrl(n)
+#define ZF_DMA_SET_CTRL(n, v) sim_dma_reg_set_ctrl(n, v)
+#define ZF_DMA_READ_ADDR(n) sim_dma_reg_read_addr(n)
+#define ZF_DMA_WRITE_ADDR(n) sim_dma_reg_write_addr(n)
+
 #include "host_sim.h"
 #include "zeniba_flash.h"
 #include "zeniba_flash_port.h"
@@ -44,6 +57,8 @@ static _Atomic uint32_t park_epoch;
 static _Atomic int svc_owner = -1;
 static _Atomic int gc_lock;
 static _Atomic int inject_masked_hazard;
+static _Atomic int handoff_watch = -1, handoff_from = -1;
+static _Atomic uint32_t churn_mask;
 
 typedef struct {
     _Atomic uint32_t m0_timing, m1_timing, m1_rfmt, m1_rcmd, m1_wfmt, m1_wcmd;
@@ -114,6 +129,9 @@ void sim_reset(void) {
     svc_owner = -1;
     gc_lock = 0;
     inject_masked_hazard = 0;
+    handoff_watch = -1;
+    handoff_from = -1;
+    churn_mask = 0;
     qmi_configured();
     pthread_mutex_lock(&dma_mu);
     memset(dma, 0, sizeof(dma));
@@ -249,9 +267,26 @@ void sim_dma_config(uint32_t ch, uint32_t read_addr, uint32_t write_addr, uint32
     pthread_mutex_unlock(&dma_mu);
 }
 
+// A CPU write to CTRL_TRIG with EN set.
 static void trigger_locked(uint32_t ch, uint32_t now) {
     dma[ch].reg.ctrl |= ZF_DMA_CTRL_BUSY | ZF_DMA_CTRL_EN;
     dma[ch].end_us = now + dma[ch].dur_us;
+}
+
+// A chain or other hardware trigger: ignored by a disabled channel.
+static void hw_trigger_locked(uint32_t ch, uint32_t now) {
+    if (dma[ch].reg.ctrl & ZF_DMA_CTRL_EN) {
+        trigger_locked(ch, now);
+    }
+}
+
+// The channel finishes now and starts the one it chains to.
+static void finish_locked(uint32_t i, uint32_t now) {
+    dma[i].reg.ctrl &= ~ZF_DMA_CTRL_BUSY;
+    uint32_t next = (dma[i].reg.ctrl & ZF_DMA_CTRL_CHAIN_MASK) >> ZF_DMA_CTRL_CHAIN_LSB;
+    if (next != i) {
+        hw_trigger_locked(next, now);
+    }
 }
 
 void sim_dma_trigger(uint32_t ch) {
@@ -282,12 +317,8 @@ void sim_dma_update(void) {
         changed = false;
         for (uint32_t i = 0; i < ZF_DMA_CHANNELS; i++) {
             if ((dma[i].reg.ctrl & ZF_DMA_CTRL_BUSY) && (int32_t)(now - dma[i].end_us) >= 0) {
-                dma[i].reg.ctrl &= ~ZF_DMA_CTRL_BUSY;
-                uint32_t next = (dma[i].reg.ctrl & ZF_DMA_CTRL_CHAIN_MASK) >> ZF_DMA_CTRL_CHAIN_LSB;
-                if (next != i && (dma[next].reg.ctrl & ZF_DMA_CTRL_EN)) {
-                    trigger_locked(next, dma[i].end_us);
-                    changed = true;
-                }
+                finish_locked(i, dma[i].end_us);
+                changed = true;
             }
         }
     }
@@ -306,6 +337,71 @@ void sim_inject_masked_dma_hazard(void) {
     inject_masked_hazard = 1;
 }
 
+void sim_dma_churn(uint32_t mask) {
+    churn_mask = mask;
+}
+
+void sim_dma_handoff(int watch, int from) {
+    handoff_from = from;
+    handoff_watch = watch;
+}
+
+void sim_dma_hw_trigger(uint32_t ch) {
+    pthread_mutex_lock(&dma_mu);
+    hw_trigger_locked(ch, sim_now_us());
+    pthread_mutex_unlock(&dma_mu);
+}
+
+uint32_t sim_dma_ctrl(uint32_t ch) {
+    pthread_mutex_lock(&dma_mu);
+    uint32_t v = dma[ch].reg.ctrl;
+    pthread_mutex_unlock(&dma_mu);
+    return v;
+}
+
+uint32_t sim_dma_reg_ctrl(uint32_t ch) {
+    sim_dma_update();
+    pthread_mutex_lock(&dma_mu);
+    uint32_t v = dma[ch].reg.ctrl;
+    // A channel that restarts all the time: its busy bit differs on every read.
+    if (churn_mask & (1u << ch)) {
+        dma[ch].reg.ctrl ^= ZF_DMA_CTRL_BUSY;
+        dma[ch].end_us = sim_now_us() + dma[ch].dur_us;
+    }
+    // One-shot: right after this read, `from` finishes and starts its chain
+    // target, which may be the channel just read.
+    if ((int)ch == handoff_watch) {
+        int from = handoff_from;
+        handoff_watch = -1;
+        if (from >= 0 && (dma[from].reg.ctrl & ZF_DMA_CTRL_BUSY)) {
+            finish_locked((uint32_t)from, sim_now_us());
+        }
+    }
+    pthread_mutex_unlock(&dma_mu);
+    return v;
+}
+
+void sim_dma_reg_set_ctrl(uint32_t ch, uint32_t v) {
+    pthread_mutex_lock(&dma_mu);
+    dma[ch].reg.ctrl = (dma[ch].reg.ctrl & ZF_DMA_CTRL_BUSY) | (v & ~ZF_DMA_CTRL_BUSY);
+    pthread_mutex_unlock(&dma_mu);
+}
+
+uint32_t sim_dma_reg_read_addr(uint32_t ch) {
+    pthread_mutex_lock(&dma_mu);
+    uint32_t v = dma[ch].reg.read_addr;
+    pthread_mutex_unlock(&dma_mu);
+    return v;
+}
+
+uint32_t sim_dma_reg_write_addr(uint32_t ch) {
+    pthread_mutex_lock(&dma_mu);
+    uint32_t v = dma[ch].reg.write_addr;
+    pthread_mutex_unlock(&dma_mu);
+    return v;
+}
+
+// The simulation's own view, read atomically: what is really running.
 static uint32_t hazards_now(void) {
     zf_dma_channel_t snap[ZF_DMA_CHANNELS];
     pthread_mutex_lock(&dma_mu);
@@ -313,7 +409,7 @@ static uint32_t hazards_now(void) {
         snap[i] = dma[i].reg;
     }
     pthread_mutex_unlock(&dma_mu);
-    return zf_dma_xip_hazards(snap, ZF_DMA_CHANNELS);
+    return zf_dma_xip_hazards(snap, ZF_DMA_CHANNELS, 0);
 }
 
 // ---- the port ----
@@ -351,15 +447,24 @@ void zf_port_unlock(void) {
 }
 
 bool zf_port_xip_dma_busy(void) {
-    sim_dma_update();
-    if (cores[me].masked && atomic_exchange(&inject_masked_hazard, 0)) {
-        return true;
-    }
-    bool busy = hazards_now() != 0;
+    zf_dma_channel_t ch[ZF_DMA_CHANNELS];
+    bool busy = !zf_dma_quiet(ch, 0);
     if (!cores[me].masked) {
         sim_poll();
     }
     return busy;
+}
+
+bool zf_port_dma_quiesce(uint32_t *gated) {
+    if (atomic_exchange(&inject_masked_hazard, 0)) {
+        *gated = 0;
+        return false;
+    }
+    return zf_dma_quiesce(gated);
+}
+
+void zf_port_dma_release(uint32_t gated) {
+    zf_dma_ungate(gated);
 }
 
 int zf_port_park_peer(uint32_t timeout_us) {
@@ -368,7 +473,9 @@ int zf_port_park_peer(uint32_t timeout_us) {
         return 0;
     }
     uint32_t t0 = sim_now_us();
-    if (sim_cfg.refuse_lockouts > 0) {
+    if (sim_cfg.allow_lockouts > 0) {
+        sim_cfg.allow_lockouts--;
+    } else if (sim_cfg.refuse_lockouts > 0) {
         sim_cfg.refuse_lockouts--;
         while (sim_now_us() - t0 < timeout_us) {
             sim_poll();
@@ -446,6 +553,11 @@ static void check_held(void) {
 static void enter_op(void) {
     check_held();
     xip_off = 1;
+    // Something outside the model triggers an armed channel mid-operation;
+    // a gated channel ignores it.
+    if (sim_cfg.trigger_during_op > 0) {
+        sim_dma_hw_trigger((uint32_t)(sim_cfg.trigger_during_op - 1));
+    }
     qmi.m0_timing = SIM_M0_RESET;
     qmi.m1_timing = SIM_M1_RESET;
     sim_count.ops++;

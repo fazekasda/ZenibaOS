@@ -43,9 +43,16 @@ bool zf_port_thread_context(void);
 bool zf_port_lock(uint32_t timeout_us);
 void zf_port_unlock(void);
 
-// True while any DMA channel that is busy, or that a busy channel chains to,
-// reads or writes the XIP/PSRAM address space. RAM.
+// True while DMA may read or write the XIP/PSRAM address space: no two
+// consecutive passes over the channels agreed, or one shows a hazard
+// (zeniba_flash_dma.h). Used with interrupts enabled to wait. RAM.
 bool zf_port_xip_dma_busy(void);
+// With both cores held: the same check, then gate every enabled idle channel
+// that points at XIP or PSRAM, then check again. True with *gated set on
+// success; false with nothing gated. RAM.
+bool zf_port_dma_quiesce(uint32_t *gated);
+// Re-enables the gated channels after the operation. RAM.
+void zf_port_dma_release(uint32_t gated);
 
 // Parks the other core in RAM code with its interrupts masked. Returns 1 when
 // parked, 0 when there is no running core to park, -1 on timeout (nothing

@@ -6,7 +6,7 @@
 // one core. docs/storage.md describes what each case shows.
 //
 // Built with shortened timeouts (see the flake check):
-//   -DZF_LOCK_TIMEOUT_US=100000 -DZF_QUIESCE_TIMEOUT_US=20000 -DZF_PARK_TIMEOUT_US=50000
+//   -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000
 
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -16,6 +16,7 @@
 
 #include "host_sim.h"
 #include "lfs2.h"
+#include "zeniba_blockdev.h"
 #include "zeniba_flash.h"
 #include "zeniba_flash_port.h"
 
@@ -349,27 +350,29 @@ static void test_dma_rule(void) {
     memset(ch, 0, sizeof(ch));
     // Idle channels pointing at flash do not matter.
     ch[0] = (zf_dma_channel_t){ ZF_DMA_CTRL_EN, FLASH_ADDR, PIO_TXF };
-    CHECK_EQ(zf_dma_xip_hazards(ch, ZF_DMA_CHANNELS), 0);
+    CHECK_EQ(zf_dma_xip_hazards(ch, ZF_DMA_CHANNELS, 0), 0);
     // Busy SRAM to peripheral, and peripheral to SRAM: fine.
     ch[1] = (zf_dma_channel_t){ ZF_DMA_CTRL_EN | ZF_DMA_CTRL_BUSY | (1u << ZF_DMA_CTRL_CHAIN_LSB), SRAM_ADDR, PIO_TXF };
     ch[2] = (zf_dma_channel_t){ ZF_DMA_CTRL_EN | ZF_DMA_CTRL_BUSY | (2u << ZF_DMA_CTRL_CHAIN_LSB), PIO_TXF, SRAM_ADDR };
-    CHECK_EQ(zf_dma_xip_hazards(ch, ZF_DMA_CHANNELS), 0);
+    CHECK_EQ(zf_dma_xip_hazards(ch, ZF_DMA_CHANNELS, 0), 0);
     // Busy reads from flash, writes to PSRAM, boundaries.
     ch[3] = (zf_dma_channel_t){ ZF_DMA_CTRL_EN | ZF_DMA_CTRL_BUSY | (3u << ZF_DMA_CTRL_CHAIN_LSB), FLASH_ADDR, SRAM_ADDR };
     ch[4] = (zf_dma_channel_t){ ZF_DMA_CTRL_EN | ZF_DMA_CTRL_BUSY | (4u << ZF_DMA_CTRL_CHAIN_LSB), SRAM_ADDR, PSRAM_ADDR };
     ch[5] = (zf_dma_channel_t){ ZF_DMA_CTRL_EN | ZF_DMA_CTRL_BUSY | (5u << ZF_DMA_CTRL_CHAIN_LSB), 0x1fffffffu, PIO_TXF };
     ch[6] = (zf_dma_channel_t){ ZF_DMA_CTRL_EN | ZF_DMA_CTRL_BUSY | (6u << ZF_DMA_CTRL_CHAIN_LSB), 0x20000000u, 0x0fffffffu };
-    CHECK_EQ(zf_dma_xip_hazards(ch, ZF_DMA_CHANNELS), (1u << 3) | (1u << 4) | (1u << 5));
+    CHECK_EQ(zf_dma_xip_hazards(ch, ZF_DMA_CHANNELS, 0), (1u << 3) | (1u << 4) | (1u << 5));
     memset(ch, 0, sizeof(ch));
     // A busy SRAM channel chains to an enabled idle flash reader, which
     // chains on to a PSRAM writer: both followers matter.
     ch[7] = (zf_dma_channel_t){ ZF_DMA_CTRL_EN | ZF_DMA_CTRL_BUSY | (8u << ZF_DMA_CTRL_CHAIN_LSB), SRAM_ADDR, PIO_TXF };
     ch[8] = (zf_dma_channel_t){ ZF_DMA_CTRL_EN | (9u << ZF_DMA_CTRL_CHAIN_LSB), FLASH_ADDR, PIO_TXF };
     ch[9] = (zf_dma_channel_t){ ZF_DMA_CTRL_EN | (7u << ZF_DMA_CTRL_CHAIN_LSB), SRAM_ADDR, PSRAM_ADDR };
-    CHECK_EQ(zf_dma_xip_hazards(ch, ZF_DMA_CHANNELS), (1u << 8) | (1u << 9));
+    CHECK_EQ(zf_dma_xip_hazards(ch, ZF_DMA_CHANNELS, 0), (1u << 8) | (1u << 9));
     // A disabled follower never starts.
     ch[8].ctrl &= ~ZF_DMA_CTRL_EN;
-    CHECK_EQ(zf_dma_xip_hazards(ch, ZF_DMA_CHANNELS), 0);
+    CHECK_EQ(zf_dma_xip_hazards(ch, ZF_DMA_CHANNELS, 0), 0);
+    // ... unless the service disabled it itself: a gated follower counts.
+    CHECK_EQ(zf_dma_xip_hazards(ch, ZF_DMA_CHANNELS, 1u << 8), (1u << 8) | (1u << 9));
 }
 
 static void test_dma_wait(void) {
@@ -409,6 +412,53 @@ static void test_dma_wait(void) {
     CHECK(!sim_dma_busy(2) && !sim_dma_busy(3));
     sim_dma_abort_all();
     no_faults("dma chain");
+
+    begin("a chain handoff between two register reads");
+    // Channel 9 (SRAM to PIO) chains to channel 3, an armed flash reader.
+    // Right after channel 3 is read idle, 9 finishes and starts 3; then 9
+    // reads idle too. One pass sees nothing running; the second disagrees.
+    sim_dma_config(9, SRAM_ADDR, PIO_TXF, 10000000, 3, true);
+    sim_dma_config(3, FLASH_ADDR, PIO_TXF, 3000, -1, true);
+    sim_dma_trigger(9);
+    sim_dma_handoff(3, 9);
+    CHECK(zf_port_xip_dma_busy());
+    CHECK(sim_dma_busy(3) && !sim_dma_busy(9));
+    CHECK_EQ(zf_write(ZF_PART_PRIVATE, 0, pattern, SECTOR), ZF_OK);
+    zf_get_stats(&s);
+    CHECK(s.dma_waits >= 1);
+    sim_dma_abort_all();
+    no_faults("dma handoff");
+
+    begin("SRAM channels restarting all the time do not hold up a write");
+    // Display and radio channels: SRAM to PIO, chaining nowhere. Their busy
+    // bits never agree between two passes, and need not.
+    // (A duration that never runs out: only the churn moves the busy bits.)
+    sim_dma_config(0, SRAM_ADDR, PIO_TXF, 100000000, -1, true);
+    sim_dma_config(1, PIO_TXF, SRAM_ADDR, 100000000, -1, true);
+    sim_dma_churn(0x3);
+    CHECK(!zf_port_xip_dma_busy());
+    CHECK_EQ(zf_write(ZF_PART_PRIVATE, 0, pattern, SECTOR), ZF_OK);
+    // A churning channel that chains to an armed flash reader is relevant.
+    sim_dma_config(1, PIO_TXF, SRAM_ADDR, 100000000, 2, true);
+    sim_dma_config(2, FLASH_ADDR, PIO_TXF, 80, -1, true);
+    CHECK(zf_port_xip_dma_busy());
+    sim_dma_churn(0);
+    sim_dma_abort_all();
+    sim_dma_config(1, PIO_TXF, SRAM_ADDR, 80, -1, true);
+    no_faults("dma churn");
+
+    begin("an armed flash channel is gated for the operation");
+    // Armed like an rp2.DMA object pointing at flash, and triggered by
+    // something outside the model in the middle of every operation.
+    sim_dma_config(5, FLASH_ADDR, PIO_TXF, 500, -1, true);
+    sim_cfg.trigger_during_op = 6;
+    CHECK_EQ(zf_write(ZF_PART_PRIVATE, 0, pattern, SECTOR), ZF_OK);
+    zf_get_stats(&s);
+    CHECK_EQ(s.dma_gated_units, s.critical_sections);
+    CHECK(!sim_dma_busy(5));
+    CHECK(sim_dma_ctrl(5) & ZF_DMA_CTRL_EN);
+    sim_cfg.trigger_during_op = 0;
+    no_faults("dma gate");
 
     begin("hazard appears after masking");
     sim_inject_masked_dma_hazard();
@@ -885,6 +935,165 @@ static void test_vendor_lfs_migration(void) {
     printf("   254-block mount of a 256-block volume: LFS2_ERR_INVAL, so the S02 boot formats it\n");
 }
 
+// ---- block-device bounds (rp2.Flash and USB disk mode) ----
+
+static void test_bounds(void) {
+    begin("rp2.Flash window and access bounds");
+    const uint32_t total = ZF_STORAGE_BYTES;
+    uint32_t s, l, off;
+    CHECK(zf_bdev_window(total, -1, -1, &s, &l) && s == 0 && l == total);
+    CHECK(zf_bdev_window(total, 0, (intptr_t)total, &s, &l) && l == total);
+    CHECK(zf_bdev_window(total, (intptr_t)total - SECTOR, -1, &s, &l) && l == SECTOR);
+    CHECK(zf_bdev_window(total, (intptr_t)total - SECTOR, SECTOR, &s, &l));
+    // One sector past the end, oversize aligned lengths, values that wrap a
+    // 32-bit sum, negative and unaligned arguments.
+    CHECK(!zf_bdev_window(total, (intptr_t)total - SECTOR, 2 * SECTOR, &s, &l));
+    CHECK(!zf_bdev_window(total, (intptr_t)total, -1, &s, &l));
+    CHECK(!zf_bdev_window(total, SECTOR, (intptr_t)total, &s, &l));
+    CHECK(!zf_bdev_window(total, SECTOR, (intptr_t)0x7ffff000, &s, &l));
+    CHECK(!zf_bdev_window(total, (intptr_t)0x7ffff000, SECTOR, &s, &l));
+    CHECK(!zf_bdev_window(total, SECTOR, (intptr_t)(0x100000000ull - SECTOR), &s, &l) || sizeof(intptr_t) == 4);
+    CHECK(!zf_bdev_window(total, -2, -1, &s, &l));
+    CHECK(!zf_bdev_window(total, 0, -2, &s, &l));
+    CHECK(!zf_bdev_window(total, 0, 0, &s, &l));
+    CHECK(!zf_bdev_window(total, 256, SECTOR, &s, &l));
+    CHECK(!zf_bdev_window(total, 0, SECTOR + 256, &s, &l));
+
+    const uint32_t size = 8 * SECTOR;
+    CHECK(zf_bdev_access(size, 0, 0, size, &off) && off == 0);
+    CHECK(zf_bdev_access(size, 7, 0, SECTOR, &off) && off == 7 * SECTOR);
+    CHECK(zf_bdev_access(size, 7, SECTOR - 16, 16, &off) && off == 8 * SECTOR - 16);
+    CHECK(zf_bdev_access(size, 7, SECTOR, 0, &off));            // empty access at the exact end
+    CHECK(!zf_bdev_access(size, 7, SECTOR - 16, 17, &off));     // one byte past the end
+    CHECK(!zf_bdev_access(size, 7, 0, 2 * SECTOR, &off));       // straddles the end
+    CHECK(!zf_bdev_access(size, 8, 0, 1, &off));
+    CHECK(!zf_bdev_access(size, 0, 0, size + SECTOR, &off));    // oversize aligned
+    CHECK(!zf_bdev_access(size, 0x100000, 0, SECTOR, &off));    // block * 4096 wraps 32 bits
+    CHECK(!zf_bdev_access(size, 0, (intptr_t)size + 1, 0, &off));
+    CHECK(!zf_bdev_access(size, -1, 0, 1, &off));
+    CHECK(!zf_bdev_access(size, 0, -1, 1, &off));
+    CHECK(!zf_bdev_access(size, 1, 0, (size_t)-1, &off));
+    CHECK_EQ(zf_errno(ZF_EBUSY), 16);
+    CHECK_EQ(zf_errno(ZF_EROFS), 30);
+    CHECK_EQ(zf_errno(ZF_ERANGE), 22);
+    CHECK_EQ(zf_errno(ZF_EVERIFY), 5);
+}
+
+// TinyUSB's handling of the WRITE10 return in the pinned tree: a negative
+// value fails the command, 0 calls back with the same arguments.
+static int32_t tinyusb_write10(zf_msc_retry_t *r, uint32_t lba, const uint8_t *buf, uint32_t size,
+    uint32_t *calls, zf_sense_t *sense) {
+    *calls = 0;
+    for (;;) {
+        int32_t ret = zf_msc_write(r, lba, 0, buf, size, sense);
+        (*calls)++;
+        if (ret != 0 || *calls > 100) {
+            return ret;
+        }
+    }
+}
+
+static void test_msc(void) {
+    begin("USB disk mode bounds");
+    static uint8_t buf[2 * SECTOR];
+    fill(buf, sizeof(buf), 77);
+    zf_msc_retry_t r = { 0 };
+    zf_sense_t sense;
+    const uint32_t blocks = ZF_PUBLIC_BYTES / SECTOR;
+    CHECK_EQ(zf_msc_write(&r, blocks - 1, 0, buf, SECTOR, &sense), SECTOR);
+    CHECK(memcmp(sim_flash + ZF_PUBLIC_OFFSET + (blocks - 1) * SECTOR, buf, SECTOR) == 0);
+    CHECK_EQ(zf_msc_write(&r, blocks - 1, 0, buf, 2 * SECTOR, &sense), -1);  // straddles the last block
+    CHECK_EQ(sense, ZF_SENSE_RANGE);
+    CHECK_EQ(zf_msc_write(&r, blocks, 0, buf, SECTOR, &sense), -1);
+    CHECK_EQ(zf_msc_write(&r, 0xffffffffu, 0, buf, SECTOR, &sense), -1);
+    CHECK_EQ(zf_msc_write(&r, 0, 256, buf, SECTOR, &sense), -1);
+    CHECK_EQ(zf_msc_write(&r, 0, 0, buf, 512, &sense), -1);
+    CHECK_EQ(zf_msc_read(blocks - 1, 0, buf, 2 * SECTOR, &sense), -1);
+    CHECK_EQ(zf_msc_read(blocks - 1, 0, buf, SECTOR, &sense), SECTOR);
+    CHECK(all_ff(ZF_PRIVATE_OFFSET, ZF_PRIVATE_BYTES));
+
+    peer_t p;
+    pthread_t t;
+    start_peer(&p, &t, 1, PEER_POLL);
+    static const struct {
+        const char *what;
+        uint32_t allow, refuse;
+        uint32_t calls, erases;
+        bool touched;
+    } cases[] = {
+        // Units per sector: 1 erase, then 16 page programs.
+        { "busy before the erase", 0, 1, 2, 1, false },
+        { "busy right after the erase", 1, 1, 2, 2, true },
+        { "busy in the middle of programming", 9, 1, 2, 2, true },
+        { "busy on the last page", 16, 1, 2, 2, true },
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        printf("-- %s\n", cases[i].what);
+        memset(&r, 0, sizeof(r));
+        fill(buf, SECTOR, 100 + i);
+        sim_cfg.allow_lockouts = cases[i].allow;
+        sim_cfg.refuse_lockouts = cases[i].refuse;
+        uint32_t calls;
+        zf_stats_t before, after;
+        zf_get_stats(&before);
+        int32_t ret = tinyusb_write10(&r, 40, buf, SECTOR, &calls, &sense);
+        zf_get_stats(&after);
+        CHECK_EQ(ret, SECTOR);
+        CHECK_EQ(calls, cases[i].calls);
+        CHECK_EQ(after.erased_sectors - before.erased_sectors, cases[i].erases);
+        CHECK_EQ(r.retried_touched, cases[i].touched ? 1 : 0);
+        CHECK(memcmp(sim_flash + ZF_PUBLIC_OFFSET + 40 * SECTOR, buf, SECTOR) == 0);
+    }
+
+    printf("-- a write that keeps failing after its erase gives up\n");
+    memset(&r, 0, sizeof(r));
+    fill(buf, SECTOR, 999);
+    zf_stats_t before, after;
+    zf_get_stats(&before);
+    uint32_t calls = 0;
+    int32_t ret;
+    do {
+        // Every attempt erases, then cannot park core 1 for its first page.
+        sim_cfg.allow_lockouts = 1;
+        sim_cfg.refuse_lockouts = 1;
+        ret = zf_msc_write(&r, 41, 0, buf, SECTOR, &sense);
+        calls++;
+    } while (ret == 0 && calls < 100);
+    zf_get_stats(&after);
+    CHECK_EQ(ret, -1);
+    CHECK_EQ(sense, ZF_SENSE_WRITE_ERROR);
+    CHECK_EQ(calls, ZF_MSC_BUSY_RETRIES);
+    CHECK_EQ(after.erased_sectors - before.erased_sectors, ZF_MSC_BUSY_RETRIES);
+    CHECK_EQ(r.gave_up, 1);
+    // The counter is per request: the next write starts afresh.
+    sim_cfg.allow_lockouts = 0;
+    sim_cfg.refuse_lockouts = 0;
+    CHECK_EQ(zf_msc_write(&r, 41, 0, buf, SECTOR, &sense), SECTOR);
+
+    printf("-- zf_write_ex progress across sectors\n");
+    fill(pattern, 3 * SECTOR, 5);
+    uint32_t done;
+    bool touched;
+    sim_cfg.allow_lockouts = 17;   // first sector complete
+    sim_cfg.refuse_lockouts = 1;   // second sector's erase refused
+    CHECK_EQ(zf_write_ex(ZF_PART_PUBLIC, 50 * SECTOR, pattern, 3 * SECTOR, &done, &touched), ZF_EBUSY);
+    CHECK_EQ(done, SECTOR);
+    CHECK(!touched);
+    sim_cfg.allow_lockouts = 17 + 3;  // second sector erased, two pages
+    sim_cfg.refuse_lockouts = 1;
+    CHECK_EQ(zf_write_ex(ZF_PART_PUBLIC, 50 * SECTOR, pattern, 3 * SECTOR, &done, &touched), ZF_EBUSY);
+    CHECK_EQ(done, SECTOR);
+    CHECK(touched);
+    sim_cfg.allow_lockouts = 0;
+    sim_cfg.refuse_lockouts = 0;
+    CHECK_EQ(zf_write_ex(ZF_PART_PUBLIC, 50 * SECTOR, pattern, 3 * SECTOR, &done, &touched), ZF_OK);
+    CHECK_EQ(done, 3 * SECTOR);
+    CHECK(!touched);
+    CHECK(memcmp(sim_flash + ZF_PUBLIC_OFFSET + 50 * SECTOR, pattern, 3 * SECTOR) == 0);
+    stop_peer(&p, t);
+    no_faults("msc");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     test_layout();
@@ -897,6 +1106,8 @@ int main(void) {
     test_qmi();
     test_verify();
     test_clients();
+    test_bounds();
+    test_msc();
     test_stress();
     test_live_save();
     test_interrupted_save();

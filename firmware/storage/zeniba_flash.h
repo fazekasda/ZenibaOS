@@ -128,6 +128,7 @@ typedef struct {
     uint32_t dma_waits;          // units that waited for XIP/PSRAM DMA
     uint32_t dma_wait_max_us;
     uint32_t dma_rechecks;       // DMA found busy after masking, unit retried
+    uint32_t dma_gated_units;    // units that gated an armed XIP/PSRAM channel
     uint32_t qmi_repairs;        // PSRAM window registers rewritten after an operation
     uint32_t staged_bytes;
     uint32_t stack_peak_bytes;   // deepest use of the SRAM service stack (0 on the host)
@@ -157,6 +158,15 @@ zf_status_t zf_program(zf_part_t part, uint32_t offset, const void *src, uint32_
 // Replaces whole sectors: for each sector, erase, then program it from src.
 // What a block device write (littlefs, FAT, USB disk mode) needs.
 zf_status_t zf_write(zf_part_t part, uint32_t offset, const void *src, uint32_t len);
+
+// zf_write, reporting how far it got: *done is the number of bytes of
+// whole sectors written and verified (a multiple of ZF_SECTOR_BYTES), and
+// *touched is true if the sector after them was erased or partly
+// programmed before the failure. Either pointer may be NULL. On ZF_OK,
+// *done == len and *touched is false. A caller that retries must rewrite
+// the touched sector in full.
+zf_status_t zf_write_ex(zf_part_t part, uint32_t offset, const void *src, uint32_t len, uint32_t *done,
+    bool *touched);
 
 // Bounds-checked read through the XIP window. Not a mutation; takes no lock.
 zf_status_t zf_read(zf_part_t part, uint32_t offset, void *dst, uint32_t len);

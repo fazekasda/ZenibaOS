@@ -142,6 +142,7 @@
           lifecycle-tests = lifecycle.hostTests;
           tufty2350-p08-lifecycle = lifecycle.check;
           storage-tests = storage.hostTests;
+          storage-boot-tests = storage.bootTests;
           tufty2350-s02-storage = storage.check;
           tufty2350-boardtest = boardServices.check;
           # Host unit tests for the device-independent supervisor. A separate

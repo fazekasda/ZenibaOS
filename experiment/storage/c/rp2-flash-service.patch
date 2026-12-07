@@ -1,17 +1,18 @@
 --- a/ports/rp2/rp2_flash.c
 +++ b/ports/rp2/rp2_flash.c
-@@ -33,6 +33,10 @@
+@@ -33,6 +33,11 @@
  #include "modrp2.h"
  #include "hardware/flash.h"
  #include "pico/binary_info.h"
 +// ZenibaOS S02: every erase and program goes through the flash service,
 +// which checks the partition, stages the data in SRAM, parks the other core,
-+// waits for XIP/PSRAM DMA and restores QMI timing before it returns.
-+#include "zeniba_flash.h"
++// quiesces XIP/PSRAM DMA and restores QMI timing before it returns.
++// zeniba_blockdev.h holds the range checks shared with the host tests.
++#include "zeniba_blockdev.h"
  #ifdef PICO_RP2350
  #include "hardware/structs/ioqspi.h"
  #include "hardware/structs/qmi.h"
-@@ -114,15 +118,9 @@
+@@ -114,15 +119,9 @@
      BINARY_INFO_BLOCK_DEV_FLAG_PT_UNKNOWN));
  #endif
 
@@ -30,7 +31,7 @@
 
  // Function to set the flash divisor to the correct divisor, assumes interrupts disabled
  // and core1 locked out if relevant.
-@@ -165,37 +163,37 @@
+@@ -165,37 +164,16 @@
      #endif
  }
 
@@ -52,24 +53,10 @@
 -        maintenance_ptr[i] = 0;
 -    }
 -    #endif
-+// ZenibaOS S02: begin_critical_flash_section() and end_critical_flash_section()
-+// are replaced by the flash service (zeniba_flash.h), which also restores the
-+// flash timing rp2_flash_set_timing_internal() used to restore here.
-+static mp_obj_t zeniba_flash_raise(int status) {
-+    mp_raise_OSError(status == ZF_EBUSY ? MP_EBUSY
-+        : status == ZF_EROFS ? MP_EROFS
-+        : (status == ZF_EINVAL || status == ZF_ERANGE) ? MP_EINVAL
-+        : MP_EIO);
-+}
-
+-
 -    return state;
-+// The byte range [offset, offset + len) must lie inside this block device.
-+static void zeniba_flash_check_range(rp2_flash_obj_t *self, uint32_t offset, size_t len) {
-+    if (offset > self->flash_size || len > self->flash_size - offset) {
-+        mp_raise_OSError(MP_EINVAL);
-+    }
- }
-
+-}
+-
 -static void end_critical_flash_section(uint32_t state) {
 -    // The ROM function to program flash will have reset the flash timing to
 -    // defaults. (PSRAM timing is restored automatically by the SDK's flash
@@ -78,24 +65,47 @@
 -    restore_interrupts(state);
 -    if (use_multicore_lockout()) {
 -        multicore_lockout_end_blocking();
-+// readblocks/writeblocks(block_num, buf[, offset]): the byte offset inside
-+// this block device, checked before any multiplication can wrap.
-+static uint32_t zeniba_flash_offset(rp2_flash_obj_t *self, size_t n_args, const mp_obj_t *args) {
-+    mp_int_t block = mp_obj_get_int(args[1]);
-+    mp_int_t extra = n_args == 4 ? mp_obj_get_int(args[3]) : 0;
-+    if (block < 0 || (mp_uint_t)block >= self->flash_size / BLOCK_SIZE_BYTES
-+        || extra < 0 || (mp_uint_t)extra > self->flash_size) {
-+        mp_raise_OSError(MP_EINVAL);
-+    }
-+    uint32_t offset = (uint32_t)block * BLOCK_SIZE_BYTES;
-+    if ((uint32_t)extra > self->flash_size - offset) {
-+        mp_raise_OSError(MP_EINVAL);
-     }
-+    return offset + (uint32_t)extra;
+-    }
++// ZenibaOS S02: begin_critical_flash_section() and end_critical_flash_section()
++// are replaced by the flash service (zeniba_flash.h), which also restores the
++// flash timing rp2_flash_set_timing_internal() used to restore here.
++//
++// The block protocol reports errors as negative errno values, never as
++// exceptions: extmod/vfs_blockdev.c calls readblocks, writeblocks and
++// ioctl from inside littlefs and FAT without catching, so an exception
++// would skip their cleanup.
++static mp_obj_t zeniba_flash_status(zf_status_t status) {
++    return status == ZF_OK ? mp_const_none : MP_OBJ_NEW_SMALL_INT(-zf_errno(status));
  }
 
  static mp_obj_t rp2_flash_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *all_args) {
-@@ -255,12 +253,10 @@
+@@ -218,21 +196,12 @@
+         return MP_OBJ_FROM_PTR(&rp2_flash_obj);
+     }
+
+-    rp2_flash_obj_t *self = mp_obj_malloc(rp2_flash_obj_t, &rp2_flash_type);
+-
+-    mp_int_t start = args[ARG_start].u_int;
+-    if (start == -1) {
+-        start = 0;
+-    } else if (!(0 <= start && start < MICROPY_HW_FLASH_STORAGE_BYTES && start % BLOCK_SIZE_BYTES == 0)) {
+-        mp_raise_ValueError(NULL);
+-    }
+-
+-    mp_int_t len = args[ARG_len].u_int;
+-    if (len == -1) {
+-        len = MICROPY_HW_FLASH_STORAGE_BYTES - start;
+-    } else if (!(0 < len && start + len <= MICROPY_HW_FLASH_STORAGE_BYTES && len % BLOCK_SIZE_BYTES == 0)) {
++    // Subtraction-based bounds: start + len cannot wrap (zeniba_blockdev.h).
++    uint32_t start, len;
++    if (!zf_bdev_window(MICROPY_HW_FLASH_STORAGE_BYTES, args[ARG_start].u_int, args[ARG_len].u_int, &start, &len)) {
+         mp_raise_ValueError(NULL);
+     }
++    rp2_flash_obj_t *self = mp_obj_malloc(rp2_flash_obj_t, &rp2_flash_type);
+
+     self->flash_base = MICROPY_HW_FLASH_STORAGE_BASE + start;
+     self->flash_size = len;
+@@ -255,11 +224,12 @@
 
  static mp_obj_t rp2_flash_readblocks(size_t n_args, const mp_obj_t *args) {
      rp2_flash_obj_t *self = MP_OBJ_TO_PTR(args[0]);
@@ -104,13 +114,14 @@
      mp_get_buffer_raise(args[2], &bufinfo, MP_BUFFER_WRITE);
 -    if (n_args == 4) {
 -        offset += mp_obj_get_int(args[3]);
--    }
-+    uint32_t offset = zeniba_flash_offset(self, n_args, args);
-+    zeniba_flash_check_range(self, offset, bufinfo.len);
++    uint32_t offset;
++    if (!zf_bdev_access(self->flash_size, mp_obj_get_int(args[1]), n_args == 4 ? mp_obj_get_int(args[3]) : 0,
++        bufinfo.len, &offset)) {
++        return MP_OBJ_NEW_SMALL_INT(-MP_EINVAL);
+     }
      memcpy(bufinfo.buf, (void *)(XIP_BASE + self->flash_base + offset), bufinfo.len);
      // mp_event_handle_nowait() is called here to avoid a fail in registering
-     // USB at boot time, if the board is busy loading files or scanning the file
-@@ -272,56 +268,24 @@
+@@ -272,57 +242,25 @@
 
  static mp_obj_t rp2_flash_writeblocks(size_t n_args, const mp_obj_t *args) {
      rp2_flash_obj_t *self = MP_OBJ_TO_PTR(args[0]);
@@ -125,11 +136,14 @@
 -        // TODO check return value
 -    } else {
 -        offset += mp_obj_get_int(args[3]);
-+    uint32_t offset = zeniba_flash_offset(self, n_args, args);
-+    zeniba_flash_check_range(self, offset, bufinfo.len);
++    uint32_t offset;
++    if (!zf_bdev_access(self->flash_size, mp_obj_get_int(args[1]), n_args == 4 ? mp_obj_get_int(args[3]) : 0,
++        bufinfo.len, &offset)) {
++        return MP_OBJ_NEW_SMALL_INT(-MP_EINVAL);
++    }
 +    zf_part_t part;
 +    uint32_t part_offset;
-+    int status = zf_resolve(self->flash_base + offset, bufinfo.len, &part, &part_offset);
++    zf_status_t status = zf_resolve(self->flash_base + offset, bufinfo.len, &part, &part_offset);
 +    if (status == ZF_OK) {
 +        // Three arguments: whole blocks, erased then programmed. Four: program
 +        // only, as littlefs does after erasing through ioctl(6).
@@ -171,17 +185,17 @@
 -            bytes_left -= COPY_BUFFER_SIZE_BYTES;
 -            mp_event_handle_nowait();
 -        }
-+    mp_event_handle_nowait();
-+    if (status != ZF_OK) {
-+        return zeniba_flash_raise(status);
-     }
+-    }
 -    #endif
 -
 -    // TODO check return value
-     return mp_const_none;
+-    return mp_const_none;
++    mp_event_handle_nowait();
++    return zeniba_flash_status(status);
  }
  static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(rp2_flash_writeblocks_obj, 3, 4, rp2_flash_writeblocks);
-@@ -341,12 +305,17 @@
+
+@@ -341,12 +279,17 @@
          case MP_BLOCKDEV_IOCTL_BLOCK_SIZE:
              return MP_OBJ_NEW_SMALL_INT(BLOCK_SIZE_BYTES);
          case MP_BLOCKDEV_IOCTL_BLOCK_ERASE: {
@@ -191,17 +205,17 @@
 -            end_critical_flash_section(atomic_state);
 -            // TODO check return value
 -            return MP_OBJ_NEW_SMALL_INT(0);
-+            mp_int_t block = mp_obj_get_int(arg_in);
-+            if (block < 0 || (mp_uint_t)block >= self->flash_size / BLOCK_SIZE_BYTES) {
++            uint32_t offset;
++            if (!zf_bdev_access(self->flash_size, mp_obj_get_int(arg_in), 0, BLOCK_SIZE_BYTES, &offset)) {
 +                return MP_OBJ_NEW_SMALL_INT(-MP_EINVAL);
 +            }
 +            zf_part_t part;
 +            uint32_t part_offset;
-+            int status = zf_resolve(self->flash_base + (uint32_t)block * BLOCK_SIZE_BYTES, BLOCK_SIZE_BYTES, &part, &part_offset);
++            zf_status_t status = zf_resolve(self->flash_base + offset, BLOCK_SIZE_BYTES, &part, &part_offset);
 +            if (status == ZF_OK) {
 +                status = zf_erase(part, part_offset, BLOCK_SIZE_BYTES);
 +            }
-+            return MP_OBJ_NEW_SMALL_INT(status == ZF_OK ? 0 : status == ZF_EBUSY ? -MP_EBUSY : -MP_EIO);
++            return MP_OBJ_NEW_SMALL_INT(-zf_errno(status));
          }
          default:
              return mp_const_none;
@@ -211,13 +225,13 @@
  #include "hardware/sync.h"
  #include "hardware/watchdog.h"
  #include "pico/stdlib.h"
-+// ZenibaOS S02: the disk is the public partition only, every access is
-+// range-checked and every write goes through the flash service.
-+#include "zeniba_flash.h"
++// ZenibaOS S02: the disk is the public partition only. zeniba_blockdev.c
++// range-checks every request and writes through the flash service.
++#include "zeniba_blockdev.h"
 
  // This implementation does Not support Flash sector caching.
  #if MICROPY_FATFS_MAX_SS != FLASH_SECTOR_SIZE
-@@ -36,9 +39,16 @@
+@@ -36,9 +39,26 @@
  #endif
 
  #define BLOCK_SIZE          (FLASH_SECTOR_SIZE)
@@ -227,32 +241,37 @@
 +#define BLOCK_COUNT         (ZF_PUBLIC_BYTES / BLOCK_SIZE)
 +_Static_assert(BLOCK_SIZE == ZF_SECTOR_BYTES, "one disk block per flash sector");
 +
-+// [lba * BLOCK_SIZE + offset, + bufsize) lies inside the disk and starts on a
-+// block boundary.
-+static bool zeniba_msc_range_ok(uint32_t lba, uint32_t offset, uint32_t bufsize) {
-+    return lba < BLOCK_COUNT && offset % BLOCK_SIZE == 0 && bufsize % BLOCK_SIZE == 0
-+           && offset <= (BLOCK_COUNT - lba) * BLOCK_SIZE
-+           && bufsize <= (BLOCK_COUNT - lba) * BLOCK_SIZE - offset;
++static zf_msc_retry_t zeniba_msc_retry;
++
++static void zeniba_msc_sense(uint8_t lun, zf_sense_t sense) {
++    switch (sense) {
++        case ZF_SENSE_RANGE:
++            tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x21, 0x00);
++            break;
++        case ZF_SENSE_READ_ERROR:
++            tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x11, 0x00);
++            break;
++        case ZF_SENSE_WRITE_ERROR:
++            tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x0c, 0x00);
++            break;
++        default:
++            break;
++    }
 +}
 
  #define WRITE_BUSY_STATUS_TIMEOUT 1000000llu
 
-@@ -104,21 +114,35 @@
+@@ -104,21 +124,22 @@
  // Callback invoked when received READ10 command.
  // Copy disk's data to buffer (up to bufsize) and return number of copied bytes.
  int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void *buffer, uint32_t bufsize) {
 -    uint32_t count = bufsize / BLOCK_SIZE;
 -    memcpy(buffer, (void *)(FLASH_MMAP_ADDR + lba * BLOCK_SIZE), count * BLOCK_SIZE);
 -    return count * BLOCK_SIZE;
-+    if (!zeniba_msc_range_ok(lba, offset, bufsize)) {
-+        tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x21, 0x00);
-+        return -1;
-+    }
-+    if (zf_read(ZF_PART_PUBLIC, lba * BLOCK_SIZE + offset, buffer, bufsize) != ZF_OK) {
-+        tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x11, 0x00);
-+        return -1;
-+    }
-+    return (int32_t)bufsize;
++    zf_sense_t sense;
++    int32_t ret = zf_msc_read(lba, offset, buffer, bufsize, &sense);
++    zeniba_msc_sense(lun, sense);
++    return ret;
  }
 
  // Callback invoked when received WRITE10 command.
@@ -265,20 +284,12 @@
 -    flash_range_program(FLASH_BASE_ADDR + lba * BLOCK_SIZE, buffer, count * BLOCK_SIZE);
 -    restore_interrupts(ints);
 -    return count * BLOCK_SIZE;
-+    if (!zeniba_msc_range_ok(lba, offset, bufsize)) {
-+        tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x21, 0x00);
-+        return -1;
-+    }
-+    int status = zf_write(ZF_PART_PUBLIC, lba * BLOCK_SIZE + offset, buffer, bufsize);
-+    if (status == ZF_EBUSY) {
-+        // TinyUSB calls again later.
-+        return 0;
-+    }
-+    if (status != ZF_OK) {
-+        tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x0c, 0x00);
-+        return -1;
-+    }
-+    return (int32_t)bufsize;
++    // bufsize, 0 (busy: TinyUSB calls again with the same arguments, a
++    // bounded number of times) or -1. Never a partial count.
++    zf_sense_t sense;
++    int32_t ret = zf_msc_write(&zeniba_msc_retry, lba, offset, buffer, bufsize, &sense);
++    zeniba_msc_sense(lun, sense);
++    return ret;
  }
 
  // Callback invoked when received an SCSI command not in built-in list below

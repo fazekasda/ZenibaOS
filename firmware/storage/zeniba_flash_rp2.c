@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "py/mpconfig.h"
+#include "py/mperrno.h"
 #include "py/mpthread.h"
 
 #include "hardware/dma.h"
@@ -33,11 +34,17 @@
 #include "pico.h"
 
 #include "zeniba_flash.h"
+#define ZF_DMA_CTRL(n) (dma_hw->ch[n].al1_ctrl)
+#define ZF_DMA_SET_CTRL(n, v) (dma_hw->ch[n].al1_ctrl = (v))
+#define ZF_DMA_READ_ADDR(n) (dma_hw->ch[n].read_addr)
+#define ZF_DMA_WRITE_ADDR(n) (dma_hw->ch[n].write_addr)
 #include "zeniba_flash_dma.h"
 
 #define ZF_RAMFUNC(name) __no_inline_not_in_flash_func(name)
 #include "zeniba_flash_port.h"
 
+// zf_errno() in zeniba_blockdev.h returns these numbers.
+_Static_assert(MP_EINVAL == 22 && MP_EBUSY == 16 && MP_EROFS == 30 && MP_EIO == 5, "errno values");
 _Static_assert(PICO_FLASH_SIZE_BYTES == ZF_FLASH_BYTES, "board flash size matches the layout");
 _Static_assert(FLASH_SECTOR_SIZE == ZF_SECTOR_BYTES && FLASH_PAGE_SIZE == ZF_PAGE_BYTES, "flash geometry");
 _Static_assert(MICROPY_HW_FLASH_STORAGE_BYTES == ZF_STORAGE_BYTES, "rp2.Flash() covers public + private");
@@ -100,15 +107,19 @@ void zf_port_unlock(void) {
     mutex_exit(&zf_mutex);
 }
 
+// AL1_CTRL reads and writes CTRL without the trigger side effect of
+// CTRL_TRIG.
 bool ZF_RAMFUNC(zf_port_xip_dma_busy)(void) {
     zf_dma_channel_t ch[ZF_DMA_CHANNELS];
-    for (uint32_t i = 0; i < ZF_DMA_CHANNELS; i++) {
-        // AL1_CTRL reads CTRL without the trigger side effect of CTRL_TRIG.
-        ch[i].ctrl = dma_hw->ch[i].al1_ctrl;
-        ch[i].read_addr = dma_hw->ch[i].read_addr;
-        ch[i].write_addr = dma_hw->ch[i].write_addr;
-    }
-    return zf_dma_xip_hazards(ch, ZF_DMA_CHANNELS) != 0;
+    return !zf_dma_quiet(ch, 0);
+}
+
+bool ZF_RAMFUNC(zf_port_dma_quiesce)(uint32_t *gated) {
+    return zf_dma_quiesce(gated);
+}
+
+void ZF_RAMFUNC(zf_port_dma_release)(uint32_t gated) {
+    zf_dma_ungate(gated);
 }
 
 int zf_port_park_peer(uint32_t timeout_us) {

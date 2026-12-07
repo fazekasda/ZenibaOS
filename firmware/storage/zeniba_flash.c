@@ -55,6 +55,7 @@ static struct {
     const uint8_t *src;      // inside staging
     uint32_t dma_busy;       // out: unit not run, DMA touched XIP/PSRAM
     uint32_t qmi_repaired;   // out
+    uint32_t gated;          // out: channels gated during the operation
 } unit;
 
 static zf_stats_t stats;
@@ -186,11 +187,14 @@ void zf_reset_stats(void) {
 // other core parked. Returns nothing; results go to `unit`.
 static void ZF_RAMFUNC(run_masked)(void) {
     // A channel may have started between the unmasked check and the mask,
-    // for example from a chain. Back out before anything leaves XIP mode.
-    if (zf_port_xip_dma_busy()) {
+    // for example from a chain. Back out before anything leaves XIP mode;
+    // otherwise gate every armed channel that points at XIP or PSRAM.
+    uint32_t gated;
+    if (!zf_port_dma_quiesce(&gated)) {
         unit.dma_busy = 1;
         return;
     }
+    unit.gated = gated;
     zf_qmi_t saved;
     zf_port_qmi_save(&saved);
     if (unit.op == OP_ERASE) {
@@ -199,6 +203,7 @@ static void ZF_RAMFUNC(run_masked)(void) {
         zf_port_hw_program(unit.flash_offset, unit.src, unit.len);
     }
     unit.qmi_repaired = zf_port_qmi_restore(&saved) ? 1u : 0u;
+    zf_port_dma_release(gated);
 }
 
 // ---- one unit: quiesce, park, mask, operate, restore, release ----
@@ -256,6 +261,7 @@ static zf_status_t run_unit(uint32_t op, uint32_t flash_offset, const uint8_t *s
         unit.src = src;
         unit.dma_busy = 0;
         unit.qmi_repaired = 0;
+        unit.gated = 0;
         uint32_t irq = zf_port_mask();
         zf_port_run_on_sram_stack(run_masked);
         zf_port_unmask(irq);
@@ -273,6 +279,9 @@ static zf_status_t run_unit(uint32_t op, uint32_t flash_offset, const uint8_t *s
             }
             if (unit.qmi_repaired) {
                 stats.qmi_repairs++;
+            }
+            if (unit.gated) {
+                stats.dma_gated_units++;
             }
             break;
         }
@@ -384,20 +393,42 @@ zf_status_t zf_program(zf_part_t part, uint32_t offset, const void *src, uint32_
     return leave(st);
 }
 
-zf_status_t zf_write(zf_part_t part, uint32_t offset, const void *src, uint32_t len) {
+zf_status_t zf_write_ex(zf_part_t part, uint32_t offset, const void *src, uint32_t len, uint32_t *done_out,
+    bool *touched_out) {
+    uint32_t done = 0;
+    bool touched = false;
     zf_status_t st = enter(part, offset, len, ZF_SECTOR_BYTES, true, src);
-    if (st != ZF_OK) {
-        return st;
-    }
-    uint32_t base = partitions[part].offset + offset;
-    const uint8_t *s = src;
-    for (uint32_t done = 0; done < len && st == ZF_OK; done += ZF_SECTOR_BYTES) {
-        // Stage first: the source may be the sector about to be erased.
-        stage(s + done, ZF_SECTOR_BYTES);
-        st = erase_sector(base + done);
-        if (st == ZF_OK) {
-            st = program_staged(base + done, ZF_SECTOR_BYTES);
+    if (st == ZF_OK) {
+        uint32_t base = partitions[part].offset + offset;
+        const uint8_t *s = src;
+        uint32_t erased_before;
+        while (done < len && st == ZF_OK) {
+            // Stage first: the source may be the sector about to be erased.
+            stage(s + done, ZF_SECTOR_BYTES);
+            erased_before = stats.erased_sectors;
+            st = erase_sector(base + done);
+            // An erase that ran, even one that then failed to verify, has
+            // changed the sector.
+            touched = st == ZF_EVERIFY || stats.erased_sectors != erased_before;
+            if (st == ZF_OK) {
+                st = program_staged(base + done, ZF_SECTOR_BYTES);
+            }
+            if (st == ZF_OK) {
+                done += ZF_SECTOR_BYTES;
+                touched = false;
+            }
         }
+        st = leave(st);
     }
-    return leave(st);
+    if (done_out != NULL) {
+        *done_out = done;
+    }
+    if (touched_out != NULL) {
+        *touched_out = touched;
+    }
+    return st;
+}
+
+zf_status_t zf_write(zf_part_t part, uint32_t offset, const void *src, uint32_t len) {
+    return zf_write_ex(part, offset, src, len, NULL, NULL);
 }

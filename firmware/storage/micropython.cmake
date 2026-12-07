@@ -15,6 +15,7 @@ add_library(usermod_zeniba_flash INTERFACE)
 target_sources(usermod_zeniba_flash INTERFACE
     ${CMAKE_CURRENT_LIST_DIR}/zeniba_flash.c
     ${CMAKE_CURRENT_LIST_DIR}/zeniba_flash_rp2.c
+    ${CMAKE_CURRENT_LIST_DIR}/zeniba_blockdev.c
     ${CMAKE_CURRENT_LIST_DIR}/modzeniba_flash.c
 )
 target_include_directories(usermod_zeniba_flash INTERFACE ${CMAKE_CURRENT_LIST_DIR})
