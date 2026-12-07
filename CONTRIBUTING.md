@@ -52,7 +52,7 @@ nix build .#checks.x86_64-linux.tufty2350-p05-experiment
 nix build .#checks.x86_64-linux.runtime-host-loader
 ```
 
-`runtime-host-loader` builds the MicroPython unix port from the pinned source with every import routed through the loader. The [loader notes](docs/instance-loader.md) describe the interfaces and the bench procedure.
+`runtime-host-loader` builds the MicroPython unix port from the pinned source with every import routed through the loader. The [loader notes](docs/instance-loader.md) describe the interfaces and the bench procedure. The same build runs the guest IPC module, and `runtime-host-abi` runs its table against the supervisor. The [IPC notes](docs/ipc.md) are the author reference.
 
 The board services for the lifecycle experiment have their own bench image and host tests. `nix build .#tufty2350-boardtest` builds the image, and `nix flake check` runs the `board-services-tests` and `tufty2350-boardtest` checks. The [board services notes](docs/board-services.md) list the interfaces, the hardware they claim and the bench steps.
 

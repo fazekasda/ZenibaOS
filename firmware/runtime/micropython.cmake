@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # MicroPython user C module: the ZenibaOS runtime adapter (`_zeniba`), its
-# per-instance loader and operation table, and the Rust supervisor it calls.
+# per-instance loader and operation table, the guest IPC module
+# (`zeniba_ipc`), and the Rust supervisor it calls.
 # Include this from a board's USER_C_MODULES file. The board header must also
 # define mp_builtin___import__ as zeniba_import (see zeniba_loader.h).
 #
@@ -20,6 +21,8 @@ target_sources(usermod_zeniba INTERFACE
     ${CMAKE_CURRENT_LIST_DIR}/zeniba_relay.c
     ${CMAKE_CURRENT_LIST_DIR}/zeniba_loader.c
     ${CMAKE_CURRENT_LIST_DIR}/zeniba_ops.c
+    ${CMAKE_CURRENT_LIST_DIR}/zeniba_ipc.c
+    ${CMAKE_CURRENT_LIST_DIR}/zeniba_ipc_py.c
 )
 target_include_directories(usermod_zeniba INTERFACE ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(usermod_zeniba INTERFACE "${ZENIBA_RUST_LIB}")

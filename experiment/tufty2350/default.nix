@@ -92,6 +92,10 @@ let
       ../../firmware/runtime/micropython.cmake
       ../../firmware/runtime/zeniba_loader.c
       ../../firmware/runtime/zeniba_loader.h
+      ../../firmware/runtime/zeniba_ipc.c
+      ../../firmware/runtime/zeniba_ipc.h
+      ../../firmware/runtime/zeniba_ipc_py.c
+      ../../firmware/runtime/zeniba_ipc_py.h
       ../../firmware/runtime/zeniba_ops.c
       ../../firmware/runtime/zeniba_ops.h
       ../../firmware/runtime/zeniba_op_open.h
