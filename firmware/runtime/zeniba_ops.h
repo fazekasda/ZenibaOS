@@ -27,6 +27,13 @@
 #define ZO_KIND_TIMER 1
 // Completed by a native service through zo_signal().
 #define ZO_KIND_NATIVE 2
+// Completed through zo_signal() like a native operation, but delivered by the
+// IPC binding (zeniba_ipc.h): a client's outstanding request and a server's
+// registration.
+#define ZO_KIND_IPC_REQUEST 3
+#define ZO_KIND_IPC_SERVICE 4
+// Kinds that zo_signal() completes: every kind except the timer.
+#define ZO_KIND_SIGNALLED(kind) ((kind) >= ZO_KIND_NATIVE && (kind) <= ZO_KIND_IPC_SERVICE)
 
 #define ZO_OK 0
 #define ZO_FULL (-1)

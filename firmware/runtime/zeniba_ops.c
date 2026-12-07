@@ -14,7 +14,7 @@ typedef struct {
     uint32_t period_us;
     uint8_t kind;
     bool armed;          // timer: scheduled
-    bool signalled;      // native: completion waiting for delivery
+    bool signalled;      // signalled kinds: completion waiting for delivery
     bool posted;         // an event for this handle is in flight
 } op_t;
 
@@ -114,7 +114,7 @@ bool zo_accepting(void) {
 }
 
 int zo_open(uint8_t slot, uint32_t generation, uint8_t kind, uint32_t *handle) {
-    if (slot >= ZO_SLOTS || generation == 0 || (kind != ZO_KIND_TIMER && kind != ZO_KIND_NATIVE)) {
+    if (slot >= ZO_SLOTS || generation == 0 || (kind != ZO_KIND_TIMER && !ZO_KIND_SIGNALLED(kind))) {
         return ZO_ARGUMENT;
     }
     uint32_t s = zo_port_lock();
@@ -216,7 +216,7 @@ int zo_signal(uint32_t handle) {
     uint32_t s = zo_port_lock();
     op_t *op = find(handle);
     int rc = ZO_STALE;
-    if (op != NULL && op->kind == ZO_KIND_NATIVE) {
+    if (op != NULL && ZO_KIND_SIGNALLED(op->kind)) {
         op->signalled = true;
         rc = ZO_OK;
     } else {
@@ -275,7 +275,7 @@ int zo_deliver(uint32_t handle, uint8_t slot, uint32_t generation, uint32_t now_
     *kind = op->kind;
     op->posted = false;
     stats.delivered++;
-    if (op->kind == ZO_KIND_NATIVE) {
+    if (ZO_KIND_SIGNALLED(op->kind)) {
         op->signalled = false;
     } else if (op->period_us == 0) {
         release(op);

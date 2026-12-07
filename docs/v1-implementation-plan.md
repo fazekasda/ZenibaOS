@@ -19,6 +19,10 @@ Each numbered row is an implementation assignment with a deliverable and a test.
 
 A software PR can supply host fixtures, artifact results and on-device test steps. Record actual hardware observations in a separate evidence PR when bench access is available. A hardware gate stays pending until an explicitly authorized test on retail Tufty produces its evidence. For each run record board, firmware commit and image digest, setup, expected and observed behavior, and relevant traces with credentials removed. Run the build and flake checks on every firmware or build PR. Keep generated images and private device files out of Git.
 
+### Sequencing before retail validation
+
+On 7 December 2026 the maintainer directed that all V1 software be finished before the retail runs. S01–S06 and U01–U05 therefore proceed on software acceptance: host tests, `nix build`, `nix flake check` and audits of the identified candidate image, with software dependencies merged first and independent review of each PR's exact head. These PRs perform no hardware operations. Every retail measurement, the P08 gate and the final on-device qualification in U05 stay deferred until the candidate exists, and each PR lists the gates it leaves open. No PR claims a hardware pass. The acceptance criteria in the tables below are unchanged; the phrase "depend on P08 passing" applies to the hardware gates, which close in that deferred run.
+
 ## 1. Reference build and lifecycle experiment
 
 | Task | Depends on | Implementation and acceptance |

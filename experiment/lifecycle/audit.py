@@ -53,6 +53,25 @@ EARLIER_SYMBOLS = (
     "zeniba_soft_reset_begin",
     "zeniba_vm_ready",
 )
+# S01: the guest IPC module and its table, in the shared runtime.
+IPC_SYMBOLS = (
+    "zeniba_ipc_module",
+    "zi_deliver",
+    "zi_poll",
+    "zi_stop_slot",
+    "zi_encode",
+    "zi_decode",
+    "zi_reserve",
+    "zi_commit",
+    "zi_take_request",
+    "zi_reply",
+    "zi_take_result",
+)
+# zeniba_ipc.h: ZI_RECORDS records of 36 header bytes and ZI_MSG_MAX payload
+# bytes, and one 32-byte registration per slot.
+IPC_RECORDS = 8
+IPC_MSG_MAX = 512
+IPC_RECORDS_BYTES = IPC_RECORDS * (36 + IPC_MSG_MAX)
 FROZEN = (
     "zeniba_p08.py",
     "zeniba_p08_apps.py",
@@ -139,8 +158,20 @@ def main():
            "soft-float ELF flags 0x%x, as in P07" % (aud.elf_flags(elf) or 0))
 
     syms = aud.symbols(elf)
-    for s in P08_SYMBOLS + EARLIER_SYMBOLS:
+    for s in P08_SYMBOLS + EARLIER_SYMBOLS + IPC_SYMBOLS:
         expect(s in syms, "symbol %s is linked" % s)
+    # The IPC records are static SRAM of the documented size.
+    sized = {}
+    for line in run("arm-none-eabi-nm", "-S", elf).splitlines():
+        parts = line.split()
+        if len(parts) == 4:
+            sized[parts[3]] = (int(parts[0], 16), int(parts[1], 16), parts[2])
+    rec = sized.get("zi_records")
+    expect(rec is not None and rec[2] in "bB" and 0x20000000 <= rec[0] < 0x20082000,
+           "IPC records are static SRAM (.bss) (%s)" % (rec,))
+    expect(rec is not None and rec[1] == IPC_RECORDS_BYTES,
+           "IPC records are %d bytes, %d records of %d payload bytes (%s)" % (
+               IPC_RECORDS_BYTES, IPC_RECORDS, IPC_MSG_MAX, rec and rec[1]))
     bad = sorted(s for s in syms if any(r.search(s) for r in FORBIDDEN) and s not in FORBIDDEN_ALLOWED)
     expect(not bad, "vendor st7789 driver and binding are not linked (%s)" % bad[:5])
     p07_syms = aud.symbols(p07 + ".elf")
@@ -154,12 +185,16 @@ def main():
     expect(b"ZenibaOS P08 lifecycle" in blob, "board name identifies the P08 image")
     expect(b"ZenibaOS P07 experiment" not in blob, "no leftover P07 board name")
     expect(b"_zeniba_board\0" in blob, "module name _zeniba_board is in the image")
+    expect(b"zeniba_ipc\0" in blob, "module name zeniba_ipc is in the image")
 
     xr = aud.xrefs(base + ".elf.map")
     for sym in ("zb_display_init", "zb_input_init", "zb_rtc_init", "zb_input_poll", "zb_display_present"):
         users = [os.path.basename(u) for u in xr.get(sym, [])[1:]]
         expect(users and all(u == "modzeniba_board.c.o" for u in users),
                "only the binding calls %s (%s)" % (sym, ", ".join(users)))
+    for sym in ("zi_poll", "zi_deliver", "zi_stop_slot", "zi_reset"):
+        users = [os.path.basename(u) for u in xr.get(sym, [])[1:]]
+        expect(users == ["zeniba_runtime.c.o"], "only the adapter calls %s (%s)" % (sym, ", ".join(users)))
     for sym in ("zeniba_sv_press_home", "zeniba_sv_take_home"):
         users = [os.path.basename(u) for u in xr.get(sym, [])[1:]]
         expect(users == ["zeniba_runtime.c.o"], "only the adapter calls %s (%s)" % (sym, ", ".join(users)))
@@ -208,6 +243,8 @@ def main():
     static_p07 = sum(theirs_s.get(s, (0, 0))[1] for s in ram)
     lines.append("static SRAM (.data + .bss + .uninitialized_data): p07=%d p08=%d delta=%+d" % (
         static_p07, static, static - static_p07))
+    lines.append("ipc records (.bss): %d bytes, %d records, %d-byte messages" % (
+        rec[1] if rec else 0, IPC_RECORDS, IPC_MSG_MAX))
     with open(os.path.join(a.out, "memory.txt"), "w") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines))

@@ -31,6 +31,7 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 - [Supervisor and adapter contract](docs/supervisor.md)
 - [Threaded VM and protected dispatch](docs/threaded-vm.md)
 - [Per-instance loader and teardown](docs/instance-loader.md)
+- [Service discovery and IPC](docs/ipc.md)
 - [V1 implementation tasks and acceptance gates](docs/v1-implementation-plan.md)
 - [Architecture research](docs/architecture-research.md)
 - [First Tufty prototype plan](docs/prototype-plan.md)

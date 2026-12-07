@@ -49,7 +49,7 @@ static uint32_t probes;
 static void on_cancel(uint32_t handle, uint8_t kind, void *ctx) {
     CHECK(locked == 0);
     CHECK(ctx == &n_cancelled);
-    CHECK(kind == ZO_KIND_TIMER || kind == ZO_KIND_NATIVE);
+    CHECK(kind == ZO_KIND_TIMER || ZO_KIND_SIGNALLED(kind));
     CHECK(n_cancelled < MAX_CANCELLED);
     if (n_cancelled < MAX_CANCELLED) {
         cancelled[n_cancelled++] = handle;

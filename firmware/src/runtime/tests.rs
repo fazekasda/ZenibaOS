@@ -389,3 +389,30 @@ fn home_latched_during_a_long_callback_is_reported_once() {
     ops::press_home(&mut sup);
     assert_eq!(ops::take_home(&mut sup), Some(0));
 }
+
+/// S01: pause on Home through the C-shaped operation. The held foreground's
+/// queued events run again after `resume_foreground`, and there is nothing to
+/// resume once it has gone.
+#[test]
+fn resume_after_home_delivers_held_events() {
+    let mut sup = Supervisor::new();
+    assert!(!ops::resume_foreground(&mut sup));
+    ops::launch_foreground(&mut sup, 1);
+    let fg = start(&mut sup, FG);
+    ops::press_home(&mut sup);
+    assert_eq!(ops::take_home(&mut sup), Some(fg));
+    assert_eq!(ops::post_event(&mut sup, FG, fg, TICK, 7), OK);
+    assert_eq!(ops::next_command(&mut sup, FG), Ok(None));
+    assert!(ops::resume_foreground(&mut sup));
+    assert_eq!(ops::phase(&sup, FG), PHASE_RUNNING);
+    let event = next(&mut sup, FG);
+    assert_eq!((event.kind, event.arg), (COMMAND_EVENT, 7));
+    assert_eq!(
+        ops::acknowledge(&mut sup, echo(event, STATUS_CONTINUE, 0)),
+        OK
+    );
+    assert_eq!(ops::stop(&mut sup, REQUESTER_SYSTEM, 0, FG, fg), OK);
+    let stop = next(&mut sup, FG);
+    ops::acknowledge(&mut sup, echo(stop, STATUS_CONTINUE, 0));
+    assert!(!ops::resume_foreground(&mut sup));
+}

@@ -10,8 +10,8 @@ Start with the Tufty 3.1.1 board integration, threaded RP2 MicroPython, and a Ru
 
 | Component | Owns | Interface |
 | --- | --- | --- |
-| Rust supervisor | Slot reservations, instance IDs, parent relationships, pending Home, service registry and request deadlines | Serializes lifecycle commands on core 0. Sends work to each dispatcher and consumes acknowledgements. |
-| C runtime adapter | Protected Python calls, thread-local active instance, per-instance import dictionaries and GC roots | Accepts a launch, event or stop. Returns an ordinary status and bounded error details to Rust. Python exceptions must land in C before control returns to Rust. [Message contract](supervisor.md) |
+| Rust supervisor | Slot reservations, instance IDs, parent relationships and pending Home | Serializes lifecycle commands on core 0. Sends work to each dispatcher and consumes acknowledgements. |
+| C runtime adapter | Protected Python calls, thread-local active instance, per-instance import dictionaries, GC roots, the service registry and request deadlines | Accepts a launch, event or stop. Returns an ordinary status and bounded error details to Rust. Python exceptions must land in C before control returns to Rust. [Message contract](supervisor.md) |
 | Native services | Display, buttons, RTC, timers, storage, wireless association, TLS transfers | Each service owns its hardware and issues generation-checked handles. IRQs record work. Guest code runs only in its dispatcher. |
 | Board adapter | Tufty pin map, clocks, PSRAM setup, PIO/DMA and IRQ allocation, sleep and reset gestures | Exposes display capabilities, input events and power transitions. Later board ports implement the same service interfaces. |
 | Firmware shell | Launcher, process manager, settings, file browser and recovery screen | Uses supervisor commands for launch, stop, deletion and settings changes. Shell and recovery assets ship in firmware. |
@@ -54,7 +54,7 @@ A proposed minimal Python interface has two entry points, `start(ctx)` and `on_e
 | Worker stop | The wearer, OS or successful spawning instance may stop the worker. Use the same teardown sequence and release only that worker's network handles. A hung callback may require a whole-badge restart. |
 | Display blank or explicit sleep | Blanking disables visible output while worker timers continue. Explicit sleep quiesces I/O and suspends processing. Wake starts the saved defaults with new instance IDs. |
 
-Use bounded SRAM queues for cross-core requests and replies. Encode strings, numbers, booleans, lists and dictionaries by value with byte and nesting limits. Reject cycles. Match each reply to both instances and the request ID. Report busy, missing service, timeout and peer termination distinctly. Reserve room to deliver terminal status, or store it directly on the outstanding operation. A paused foreground accumulates at most its configured operation count. Coalesce redraws and timer ticks. Latch Home separately so queue saturation cannot discard it.
+Use bounded SRAM queues for cross-core requests and replies. Encode strings, numbers, booleans, lists and dictionaries by value with byte and nesting limits. Reject cycles. Match each reply to both instances and the request ID. Report busy, missing service, timeout and peer termination distinctly. Reserve room to deliver terminal status, or store it directly on the outstanding operation. A paused foreground accumulates at most its configured operation count. Coalesce redraws and timer ticks. Latch Home separately so queue saturation cannot discard it. [Service discovery and IPC](ipc.md) implements this. The registry and deadlines sit in a C table beside the operation table because both dispatchers reach them and the supervisor runs only on core 0. Each record names its client and server by instance ID, and core 0 checks registrations against the supervisor every pass.
 
 ## Network and default workload
 
