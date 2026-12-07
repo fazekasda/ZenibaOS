@@ -15,7 +15,7 @@
 void zi_port_bound(uint8_t *slot, uint32_t *generation);
 // The slot's ZO_PER_SLOT operation callback roots.
 mp_obj_t *zi_port_roots(uint8_t slot);
-uint32_t zi_port_now_us(void);
+// zi_port_now_us() is declared in zeniba_ipc.h.
 
 // Encodes `value` into `buf` (ZI_MSG_MAX bytes) and returns its length.
 // Raises TypeError for an unsupported type or a non-str dict key,

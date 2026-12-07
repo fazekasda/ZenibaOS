@@ -409,7 +409,7 @@ static mp_obj_t ipc_reply(mp_obj_t rid_in, mp_obj_t value) {
     uint32_t rid = (uint32_t)mp_obj_get_int_truncated(rid_in);
     uint8_t buf[ZI_MSG_MAX];
     uint32_t len = zi_encode(value, buf);
-    return mp_obj_new_bool(zi_reply(slot, generation, zi_port_now_us(), rid, buf, len) == ZI_OK);
+    return mp_obj_new_bool(zi_reply(slot, generation, rid, buf, len) == ZI_OK);
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(ipc_reply_obj, ipc_reply);
 
@@ -434,7 +434,7 @@ mp_obj_t zi_deliver(uint8_t kind, uint8_t slot, uint32_t generation, uint32_t ha
     uint32_t len;
     if (kind == ZO_KIND_IPC_SERVICE) {
         uint32_t rid;
-        if (zi_take_request(slot, generation, zi_port_now_us(), &rid, buf, &len) != ZI_OK) {
+        if (zi_take_request(slot, generation, &rid, buf, &len) != ZI_OK) {
             return mp_const_none;
         }
         mp_obj_t args[3] = {ctx, MP_OBJ_NEW_SMALL_INT(rid), zi_decode(buf, len)};

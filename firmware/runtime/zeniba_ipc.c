@@ -390,13 +390,14 @@ int zi_commit(uint32_t record, uint32_t handle, const uint8_t *data, uint32_t le
     return rc;
 }
 
-int zi_take_request(uint8_t slot, uint32_t generation, uint32_t now_us, uint32_t *rid, uint8_t *data,
-    uint32_t *len) {
+int zi_take_request(uint8_t slot, uint32_t generation, uint32_t *rid, uint8_t *data, uint32_t *len) {
     if (slot >= ZI_SLOTS) {
         return ZI_ARGUMENT;
     }
     signals_t s = {0};
     uint32_t st = zi_port_lock();
+    // Read inside the critical section that decides.
+    uint32_t now_us = zi_port_now_us();
     service_t *svc = &services[slot];
     int rc = ZI_STALE;
     if (svc->generation == generation && generation != 0) {
@@ -436,14 +437,14 @@ int zi_take_request(uint8_t slot, uint32_t generation, uint32_t now_us, uint32_t
     return rc;
 }
 
-int zi_reply(uint8_t slot, uint32_t generation, uint32_t now_us, uint32_t rid, const uint8_t *data,
-    uint32_t len) {
+int zi_reply(uint8_t slot, uint32_t generation, uint32_t rid, const uint8_t *data, uint32_t len) {
     uint32_t index = rid & 7u;
     if (index >= ZI_RECORDS || len > ZI_MSG_MAX) {
         return ZI_ARGUMENT;
     }
     signals_t s = {0};
     uint32_t st = zi_port_lock();
+    uint32_t now_us = zi_port_now_us();
     record_t *r = &zi_records[index];
     int rc = ZI_STALE;
     bool mine = r->state == R_SERVING && make_rid(index, r->seq) == rid && r->server_slot == slot
@@ -517,13 +518,14 @@ bool zi_cancel(uint8_t slot, uint32_t generation, uint32_t handle) {
     return i >= 0;
 }
 
-void zi_poll(uint32_t now_us) {
+void zi_poll(void) {
     signals_t s = {0};
     // Liveness is asked with the lock released, so take a snapshot first.
     uint32_t handles[ZI_RECORDS], seqs[ZI_RECORDS], gens[ZI_RECORDS];
     uint8_t slots[ZI_RECORDS];
     service_t svcs[ZI_SLOTS];
     uint32_t st = zi_port_lock();
+    uint32_t now_us = zi_port_now_us();
     for (uint32_t i = 0; i < ZI_RECORDS; ++i) {
         record_t *r = &zi_records[i];
         if (expired(r, now_us)) {

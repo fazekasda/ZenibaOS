@@ -79,6 +79,10 @@ void zi_port_unlock(uint32_t state);
 bool zi_port_signal(uint32_t handle);
 // Whether the operation handle is still live for that instance (zo_live).
 bool zi_port_live(uint32_t handle, uint8_t slot, uint32_t generation);
+// The 32-bit monotonic microsecond clock. Called with the table lock held,
+// so it must not take a lock, allocate or block: a plain read of the
+// hardware timer (time_us_32() on the badge).
+uint32_t zi_port_now_us(void);
 // Whether the instance still occupies its slot (the supervisor's occupant).
 // Called from zi_poll() only, which runs on core 0.
 bool zi_port_instance(uint8_t slot, uint32_t generation);
@@ -113,24 +117,23 @@ void zi_release(uint32_t record);
 int zi_commit(uint32_t record, uint32_t handle, const uint8_t *data, uint32_t len, uint32_t deadline_us);
 // Deadlines: a request expires once the 32-bit monotonic microsecond clock
 // reaches its deadline, compared as a signed difference (see expired() in
-// zeniba_ipc.c). zi_take_request(), zi_reply() and zi_poll() all apply that
-// rule under the lock to the `now_us` they are given, so a request expires
-// at the same instant whichever runs first, and exactly one of them ends it
-// with ZI_TIMEOUT.
+// zeniba_ipc.c). zi_take_request(), zi_reply() and zi_poll() each read the
+// clock with the table lock held and decide in the same critical section, so
+// time spent waiting for the lock never makes an expired request look live.
+// A request expires at the same instant whichever runs first, and exactly
+// one of them ends it with ZI_TIMEOUT.
 //
 // The server's delivery: takes the oldest queued request for the instance
-// that has not expired at `now_us`, copies its encoded value into `data`
+// that has not expired, copies its encoded value into `data`
 // (ZI_MSG_MAX bytes) and writes its request ID. Expired requests it passes
 // end with ZI_TIMEOUT. Signals the service again if more wait. ZI_STALE if
 // none waits.
-int zi_take_request(uint8_t slot, uint32_t generation, uint32_t now_us, uint32_t *rid, uint8_t *data,
-    uint32_t *len);
+int zi_take_request(uint8_t slot, uint32_t generation, uint32_t *rid, uint8_t *data, uint32_t *len);
 // Stores the server's encoded reply and signals the client. ZI_TIMEOUT if the
-// request expired at `now_us`: it then ends with ZI_TIMEOUT and the reply is
+// request has expired: it then ends with ZI_TIMEOUT and the reply is
 // dropped. ZI_STALE if the request had already ended, has already been
 // answered or belongs to another server.
-int zi_reply(uint8_t slot, uint32_t generation, uint32_t now_us, uint32_t rid, const uint8_t *data,
-    uint32_t len);
+int zi_reply(uint8_t slot, uint32_t generation, uint32_t rid, const uint8_t *data, uint32_t len);
 // The client's delivery for its request handle: the terminal status, and
 // for ZI_OK the encoded reply. Frees the record. ZI_PENDING if the request
 // has not ended, ZI_STALE if no record belongs to the handle.
@@ -141,7 +144,7 @@ bool zi_cancel(uint8_t slot, uint32_t generation, uint32_t handle);
 // Core 0, between callbacks: ends requests past their deadline with
 // ZI_TIMEOUT, frees records whose client handle is gone, and removes
 // registrations whose server handle or instance is gone.
-void zi_poll(uint32_t now_us);
+void zi_poll(void);
 // The slot's instance is stopping: frees the requests it sent, removes its
 // registration and ends every request it has not answered with
 // ZI_PEER_GONE. Runs before the slot's operations are cancelled. Returns

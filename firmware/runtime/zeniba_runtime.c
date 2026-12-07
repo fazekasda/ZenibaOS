@@ -1665,7 +1665,7 @@ static mp_obj_t zeniba_run(mp_obj_t ms_in) {
         for (;;) {
             bool moved = zr_service_worker(false);
             moved |= zr_service_foreground();
-            zi_poll(time_us_32());
+            zi_poll();
             moved |= post_operations();
             zr_drain_notices();
             zr_background();
@@ -1869,6 +1869,8 @@ mp_obj_t *zi_port_roots(uint8_t slot) {
     return &MP_STATE_VM(zeniba_op_callbacks)[slot * ZO_PER_SLOT];
 }
 
+// Also read with the IPC table's spin lock held: one load of the timer
+// register, no lock and no allocation.
 uint32_t zi_port_now_us(void) {
     return time_us_32();
 }

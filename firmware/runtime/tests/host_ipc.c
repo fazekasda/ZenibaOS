@@ -43,8 +43,31 @@ void zo_port_unlock(uint32_t state) {
     locked--;
 }
 
+// Contention: when armed, the next acquisition of the IPC table's lock
+// advances the clock by `contention_us`, as if the caller had waited that
+// long for the other core. The clock is read only after the lock is held.
+static uint32_t contention_us;
+static bool contention_armed;
+static uint32_t contention_fired;
+
 uint32_t zi_port_lock(void) {
-    return zo_port_lock();
+    uint32_t st = zo_port_lock();
+    if (contention_armed) {
+        contention_armed = false;
+        now_us += contention_us;
+        contention_fired++;
+    }
+    return st;
+}
+
+uint32_t zi_port_now_us(void) {
+    CHECK(locked == 1);
+    return now_us;
+}
+
+static void contend(uint32_t us) {
+    contention_us = us;
+    contention_armed = true;
 }
 
 void zi_port_unlock(uint32_t state) {
@@ -113,7 +136,7 @@ static void post_only(void) {
 
 // One iteration of run(): expire deadlines, then post ready operations.
 static void core0_pass(void) {
-    zi_poll(now_us);
+    zi_poll();
     post_only();
 }
 
@@ -133,7 +156,7 @@ static bool dispatch_one(uint8_t slot) {
             uint32_t len = 0;
             if (kind == ZO_KIND_IPC_SERVICE) {
                 uint32_t rid;
-                if (zi_take_request(slot, cmd.generation, now_us, &rid, buf, &len) == ZI_OK && g->n_requests < LOG) {
+                if (zi_take_request(slot, cmd.generation, &rid, buf, &len) == ZI_OK && g->n_requests < LOG) {
                     g->rid[g->n_requests] = rid;
                     g->first[g->n_requests] = len ? buf[0] : 0;
                     g->len[g->n_requests] = len;
@@ -240,7 +263,7 @@ static int64_t request(uint8_t slot, uint32_t generation, uint32_t token, uint8_
 static int reply(uint8_t slot, uint32_t generation, uint32_t rid, uint8_t first, uint32_t len) {
     uint8_t buf[ZI_MSG_MAX];
     memset(buf, first, sizeof(buf));
-    return zi_reply(slot, generation, now_us, rid, buf, len);
+    return zi_reply(slot, generation, rid, buf, len);
 }
 
 static void fresh(void) {
@@ -374,7 +397,7 @@ static void test_timeouts(void) {
     int64_t waiting = request(FG, fg, t, 2, 1, 50);
     CHECK(queued > 0 && waiting > 0);
     now_us += 49 * 1000;
-    zi_poll(now_us);
+    zi_poll();
     CHECK(zi_stats().timeouts == 0);
     now_us += 2 * 1000;
     // Only core 0 and the foreground run: the worker is busy.
@@ -463,7 +486,83 @@ static void deadline_windows(uint32_t base) {
     CHECK(locked == 0);
 }
 
+// Each production path reads the clock after it holds the lock. The caller
+// arrives one microsecond before the deadline and the lock is granted at
+// the deadline: the decision must see the deadline.
+static void deadline_contention(uint32_t base) {
+    fresh();
+    now_us = base;
+    uint32_t fg = launch_fg(), wk = launch_worker();
+    uint32_t t = serve(WK, wk, "weather", ZI_OK);
+
+    // Take: the expired head of the queue ends TIMEOUT once and the server
+    // gets the next live request, in FIFO order.
+    int64_t a = request(FG, fg, t, 1, 1, 50);
+    int64_t b = request(FG, fg, t, 2, 1, 5000);
+    int64_t c = request(FG, fg, t, 3, 1, 5000);
+    now_us += 50 * 1000 - 1;
+    post_only();
+    contend(1);
+    dispatch_one(WK);
+    CHECK(contention_fired == 1);
+    CHECK(guests[WK].n_requests == 1 && guests[WK].first[0] == 2);
+    post_only();
+    dispatch_one(FG);
+    CHECK(guests[FG].n_results == 1 && guests[FG].handle[0] == (uint32_t)a);
+    CHECK(guests[FG].status[0] == ZI_TIMEOUT);
+    CHECK(zi_stats().timeouts == 1);
+    post_only();
+    dispatch_one(WK);
+    CHECK(guests[WK].n_requests == 2 && guests[WK].first[1] == 3);
+    CHECK(reply(WK, wk, guests[WK].rid[0], 0x20, 1) == ZI_OK);
+    CHECK(reply(WK, wk, guests[WK].rid[1], 0x30, 1) == ZI_OK);
+    settle();
+    CHECK(guests[FG].n_results == 3);
+    CHECK(guests[FG].handle[1] == (uint32_t)b && guests[FG].reply[1] == 0x20);
+    CHECK(guests[FG].handle[2] == (uint32_t)c && guests[FG].reply[2] == 0x30);
+
+    // Reply: the reply arrives one microsecond early but gets the lock at
+    // the deadline. It is dropped and the request ends TIMEOUT once.
+    int64_t d = request(FG, fg, t, 4, 1, 50);
+    post_only();
+    dispatch_one(WK);
+    CHECK(guests[WK].n_requests == 3);
+    now_us += 50 * 1000 - 1;
+    contend(1);
+    CHECK(reply(WK, wk, guests[WK].rid[2], 0x40, 1) == ZI_TIMEOUT);
+    CHECK(contention_fired == 2);
+    CHECK(reply(WK, wk, guests[WK].rid[2], 0x41, 1) == ZI_STALE);
+    settle();
+    CHECK(guests[FG].n_results == 4 && guests[FG].handle[3] == (uint32_t)d);
+    CHECK(guests[FG].status[3] == ZI_TIMEOUT && guests[FG].reply_len[3] == 0);
+    CHECK(zi_stats().timeouts == 2);
+
+    // Poll: core 0 starts its pass one microsecond early. A second poll
+    // finds nothing left.
+    int64_t e = request(FG, fg, t, 5, 1, 50);
+    now_us += 50 * 1000 - 1;
+    contend(1);
+    zi_poll();
+    CHECK(contention_fired == 3);
+    CHECK(zi_stats().timeouts == 3);
+    zi_poll();
+    CHECK(zi_stats().timeouts == 3);
+    settle();
+    CHECK(guests[FG].n_results == 5 && guests[FG].handle[4] == (uint32_t)e);
+    CHECK(guests[FG].status[4] == ZI_TIMEOUT);
+    // The worker never saw the polled request, and nothing is left held.
+    CHECK(guests[WK].n_requests == 3);
+    zi_stats_t st = zi_stats();
+    CHECK(st.timeouts == 3 && st.results == 5 && st.replies == 2);
+    CHECK(zi_count(0xff) == 0 && zo_count(FG) == 0);
+    CHECK(locked == 0);
+    contention_fired = 0;
+}
+
 static void test_deadlines_without_poll(void) {
+    deadline_contention(1000);
+    // The same three races with every deadline past the timer's wrap.
+    deadline_contention(0xffffffffu - 30 * 1000);
     deadline_windows(1000);
     // Requests made 30 ms before the timer wraps: every deadline lies past
     // the wrap, and the windows above cross it.
@@ -476,11 +575,11 @@ static void test_deadlines_without_poll(void) {
     uint32_t t = serve(WK, wk, "weather", ZI_OK);
     CHECK(request(FG, fg, t, 1, 1, 20) > 0);
     now_us += 20 * 1000 - 1; // just below the deadline, already past the wrap
-    zi_poll(now_us);
+    zi_poll();
     CHECK(zi_stats().timeouts == 0);
     now_us += 1;
-    zi_poll(now_us);
-    zi_poll(now_us);
+    zi_poll();
+    zi_poll();
     CHECK(zi_stats().timeouts == 1);
     settle();
     CHECK(guests[FG].n_results == 1 && guests[FG].status[0] == ZI_TIMEOUT);

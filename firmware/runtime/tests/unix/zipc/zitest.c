@@ -159,7 +159,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(zit_run_obj, zit_run);
 
 // poll(): core 0's deadline pass.
 static mp_obj_t zit_poll(void) {
-    zi_poll(clock_us);
+    zi_poll();
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zit_poll_obj, zit_poll);
