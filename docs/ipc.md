@@ -78,7 +78,7 @@ Requests and replies are copied by value. The receiver gets new objects, so muta
 | Python type | Encoding |
 | --- | --- |
 | `None`, `True`, `False` | 1 byte |
-| `int` | 9 bytes. Signed 64-bit range; anything larger raises `OverflowError`. |
+| `int` | 9 bytes. -2^63 to 2^63 - 1; anything outside raises `OverflowError`, checked before any byte is written. |
 | `float` | 9 bytes, IEEE double on the wire. The badge's floats are single precision. |
 | `str` | 3 bytes plus its UTF-8 length |
 | `list` | 3 bytes plus its items |
@@ -139,6 +139,12 @@ The architecture puts the service registry and request deadlines in the supervis
 
 A request is one record in static SRAM. The client's `request()` encodes the value on its stack, reserves a record, opens a `ZO_KIND_IPC_REQUEST` operation for its callback, copies the bytes in and signals the server. The server's registration is a `ZO_KIND_IPC_SERVICE` operation. Core 0 posts both kinds like any other operation event, and the dispatcher hands them to `zi_deliver()` instead of calling the callback with the handle. The server's delivery takes the oldest waiting request, copies its bytes out under the lock and decodes them outside it. It signals itself again while more wait. The reply goes into the same record, and the client's delivery copies it out, frees the record, closes the request's operation and only then decodes. A record moves through reserved, queued, serving and done, and only its client frees it, apart from the cases below.
 
+A request expires once the 32-bit monotonic microsecond timer reaches its deadline, comparing the two as a signed difference. The deadline instant itself counts as expired. Every deadline lies at most 60 s ahead, far inside the 2^31 µs (about 35 minutes) that the signed comparison handles across the timer's wrap. Three places apply the same rule under the lock, and whichever runs first ends the request with `TIMEOUT`, which happens only once because the record then holds its ending:
+
+- the server's delivery skips an expired queued request, so its handler never sees it,
+- `reply()` to an expired request ends it with `TIMEOUT` and drops the reply, so a late reply never beats the deadline, even when core 0 has not polled,
+- `zi_poll()` ends what neither of them reached, such as a request to a server that never takes it.
+
 Core 0 runs `zi_poll()` before it posts operations on every `run()` pass:
 
 - a queued or serving request past its deadline ends with `TIMEOUT`,
@@ -168,6 +174,7 @@ nix flake check
 - a round trip with replies in reverse order and a 512-byte message, then a second reply refused,
 - `BUSY` from a full queue with two clients, and `LIMIT` once a client's requests were taken,
 - `TIMEOUT` while queued and while serving, with the late reply and late take dropped,
+- deadlines with no `zi_poll()` at all: one microsecond before the deadline a take and a reply succeed; at the deadline the take skips the request and hands over the next live one, and the reply is refused. Each ends once with `TIMEOUT`, and a later poll ends nothing. Both windows run again with every deadline past the timer's wrap, and the poll agrees with them there,
 - a worker stopped with one request taken and one queued: both end `PEER_GONE` once; a new worker under the same name gets a new token, the old token is `MISSING`, the old request ID is stale for both workers and the new session works,
 - a client replaced with requests outstanding: the reply is dropped, the queued request never reaches the worker and the replacement hears nothing,
 - a held foreground with its event queue full and all four requests ended while held: it keeps four records, gets `LIMIT`, and receives three replies and one timeout after resuming,
@@ -175,7 +182,7 @@ nix flake check
 - `cancel()`, a request handle closed behind the table's back and a lost service handle,
 - 20,000 random steps of requests, replies, timeouts and stops in both slots, checking the per-client and queue bounds and that every result reaches the instance that sent the request.
 
-`runtime-host-loader` runs [`test_ipc.py`](../firmware/runtime/tests/unix/test_ipc.py) on the unix port with `zeniba_ipc_py.c` compiled unchanged. It checks round trips of every type, copies by value, every refused type, cycles through lists and dicts, the nesting and size limits at their edges, truncated and corrupt messages, and the guest calls through the same delivery path the badge uses: deferred replies, every status, registration rules, timeouts, `PEER_GONE` and name reuse, a stopped client, cancel, a raising handler and a client that does not run for a second. After every case it checks that no operation, root or record is left behind. It prints the worst-case decode sizes quoted above.
+`runtime-host-loader` runs [`test_ipc.py`](../firmware/runtime/tests/unix/test_ipc.py) on the unix port with `zeniba_ipc_py.c` compiled unchanged. It checks round trips of every type, copies by value, every refused type, integers just past and far beyond both signed 64-bit ends (refused by `request()` and `reply()` with nothing held and the request still answerable) and both ends themselves, cycles through lists and dicts, the nesting and size limits at their edges, truncated and corrupt messages, and the guest calls through the same delivery path the badge uses: deferred replies, every status, both timeout windows with no poll, registration rules, timeouts, `PEER_GONE` and name reuse, a stopped client, cancel, a raising handler and a client that does not run for a second. After every case it checks that no operation, root or record is left behind. It prints the worst-case decode sizes quoted above.
 
 The `tufty2350-p08-lifecycle` audit checks that the candidate links the module and its table, that the records are `.bss` of 4,384 bytes, and that only the adapter calls `zi_poll`, `zi_deliver`, `zi_stop_slot` and `zi_reset`. It writes the table size to `memory.txt`.
 

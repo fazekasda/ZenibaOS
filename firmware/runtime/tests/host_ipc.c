@@ -97,9 +97,9 @@ static void ack(const zeniba_command_t *cmd) {
     CHECK(zeniba_sv_acknowledge(&a) == ZENIBA_OK);
 }
 
-// One iteration of run(): expire deadlines, then post ready operations.
-static void core0_pass(void) {
-    zi_poll(now_us);
+// Posts ready operations without zi_poll(): what core 0 does between two
+// deadline passes.
+static void post_only(void) {
     for (uint8_t slot = 0; slot < ZO_SLOTS; ++slot) {
         uint32_t generation, handle;
         while (zo_next_ready(slot, now_us, &generation, &handle)) {
@@ -109,6 +109,12 @@ static void core0_pass(void) {
             }
         }
     }
+}
+
+// One iteration of run(): expire deadlines, then post ready operations.
+static void core0_pass(void) {
+    zi_poll(now_us);
+    post_only();
 }
 
 // One command on the slot's dispatcher, if it has one. Returns whether a
@@ -127,7 +133,7 @@ static bool dispatch_one(uint8_t slot) {
             uint32_t len = 0;
             if (kind == ZO_KIND_IPC_SERVICE) {
                 uint32_t rid;
-                if (zi_take_request(slot, cmd.generation, &rid, buf, &len) == ZI_OK && g->n_requests < LOG) {
+                if (zi_take_request(slot, cmd.generation, now_us, &rid, buf, &len) == ZI_OK && g->n_requests < LOG) {
                     g->rid[g->n_requests] = rid;
                     g->first[g->n_requests] = len ? buf[0] : 0;
                     g->len[g->n_requests] = len;
@@ -234,7 +240,7 @@ static int64_t request(uint8_t slot, uint32_t generation, uint32_t token, uint8_
 static int reply(uint8_t slot, uint32_t generation, uint32_t rid, uint8_t first, uint32_t len) {
     uint8_t buf[ZI_MSG_MAX];
     memset(buf, first, sizeof(buf));
-    return zi_reply(slot, generation, rid, buf, len);
+    return zi_reply(slot, generation, now_us, rid, buf, len);
 }
 
 static void fresh(void) {
@@ -388,6 +394,97 @@ static void test_timeouts(void) {
     zi_stats_t s = zi_stats();
     CHECK(s.timeouts == 2 && s.stale_replies == 1);
     CHECK(locked == 0);
+}
+
+// Deadlines decided by take and reply alone, with no zi_poll() between the
+// request and its deadline. `base` places the clock, so the windows also run
+// across the 32-bit wrap of the microsecond timer.
+static void deadline_windows(uint32_t base) {
+    fresh();
+    now_us = base;
+    uint32_t fg = launch_fg(), wk = launch_worker();
+    uint32_t t = serve(WK, wk, "weather", ZI_OK);
+    // No zi_poll() anywhere below until the end.
+    #define RUN_NO_POLL(slot) do { post_only(); dispatch_one(slot); } while (0)
+
+    // Window 1: expiry before the server takes the request. One microsecond
+    // before the deadline the server still gets it.
+    int64_t early = request(FG, fg, t, 1, 1, 50);
+    now_us += 50 * 1000 - 1;
+    RUN_NO_POLL(WK);
+    CHECK(guests[WK].n_requests == 1 && guests[WK].first[0] == 1);
+    CHECK(reply(WK, wk, guests[WK].rid[0], 0x10, 1) == ZI_OK);
+    RUN_NO_POLL(FG);
+    CHECK(guests[FG].n_results == 1 && guests[FG].handle[0] == (uint32_t)early);
+    CHECK(guests[FG].status[0] == ZI_OK);
+    // At the deadline instant the take refuses it, ends it TIMEOUT and
+    // hands the server the next live request instead.
+    int64_t late = request(FG, fg, t, 2, 1, 50);
+    int64_t live = request(FG, fg, t, 3, 1, 5000);
+    now_us += 50 * 1000;
+    RUN_NO_POLL(WK);
+    CHECK(guests[WK].n_requests == 2 && guests[WK].first[1] == 3);
+    RUN_NO_POLL(FG);
+    CHECK(guests[FG].n_results == 2 && guests[FG].handle[1] == (uint32_t)late);
+    CHECK(guests[FG].status[1] == ZI_TIMEOUT && guests[FG].reply_len[1] == 0);
+    CHECK(zi_stats().timeouts == 1);
+    CHECK(reply(WK, wk, guests[WK].rid[1], 0x30, 1) == ZI_OK);
+    RUN_NO_POLL(FG);
+    CHECK(guests[FG].n_results == 3 && guests[FG].handle[2] == (uint32_t)live && guests[FG].status[2] == ZI_OK);
+
+    // Window 2: expiry after the take and before the reply. A reply one
+    // microsecond early is accepted; one at the deadline ends the request
+    // with TIMEOUT and is dropped.
+    int64_t ok = request(FG, fg, t, 4, 1, 20);
+    int64_t slow = request(FG, fg, t, 5, 1, 20);
+    RUN_NO_POLL(WK);
+    RUN_NO_POLL(WK);
+    CHECK(guests[WK].n_requests == 4);
+    now_us += 20 * 1000 - 1;
+    CHECK(reply(WK, wk, guests[WK].rid[2], 0x40, 1) == ZI_OK);
+    now_us += 1;
+    CHECK(reply(WK, wk, guests[WK].rid[3], 0x50, 1) == ZI_TIMEOUT);
+    CHECK(reply(WK, wk, guests[WK].rid[3], 0x51, 1) == ZI_STALE);
+    RUN_NO_POLL(FG);
+    RUN_NO_POLL(FG);
+    CHECK(guests[FG].n_results == 5);
+    CHECK(guests[FG].handle[3] == (uint32_t)ok && guests[FG].status[3] == ZI_OK && guests[FG].reply[3] == 0x40);
+    CHECK(guests[FG].handle[4] == (uint32_t)slow && guests[FG].status[4] == ZI_TIMEOUT);
+    CHECK(zi_stats().timeouts == 2);
+
+    // A poll afterwards finds nothing left to end: each request ended once.
+    now_us += 100 * 1000;
+    settle();
+    CHECK(guests[FG].n_results == 5);
+    zi_stats_t s = zi_stats();
+    CHECK(s.timeouts == 2 && s.results == 5 && s.replies == 3);
+    CHECK(zi_count(0xff) == 0 && zo_count(FG) == 0);
+    #undef RUN_NO_POLL
+    CHECK(locked == 0);
+}
+
+static void test_deadlines_without_poll(void) {
+    deadline_windows(1000);
+    // Requests made 30 ms before the timer wraps: every deadline lies past
+    // the wrap, and the windows above cross it.
+    deadline_windows(0xffffffffu - 30 * 1000);
+    // The poll agrees with take and reply across the wrap: a deadline past
+    // the wrap has not expired just before it, and has at it.
+    fresh();
+    now_us = 0xffffffffu - 10 * 1000;
+    uint32_t fg = launch_fg(), wk = launch_worker();
+    uint32_t t = serve(WK, wk, "weather", ZI_OK);
+    CHECK(request(FG, fg, t, 1, 1, 20) > 0);
+    now_us += 20 * 1000 - 1; // just below the deadline, already past the wrap
+    zi_poll(now_us);
+    CHECK(zi_stats().timeouts == 0);
+    now_us += 1;
+    zi_poll(now_us);
+    zi_poll(now_us);
+    CHECK(zi_stats().timeouts == 1);
+    settle();
+    CHECK(guests[FG].n_results == 1 && guests[FG].status[0] == ZI_TIMEOUT);
+    CHECK(guests[WK].n_requests == 0);
 }
 
 // The worker serving a request stops. Every request it owes ends once with
@@ -661,6 +758,7 @@ int main(void) {
     test_round_trip();
     test_limits();
     test_timeouts();
+    test_deadlines_without_poll();
     test_peer_stop_and_name_reuse();
     test_client_stop();
     test_paused_client();

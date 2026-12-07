@@ -71,6 +71,22 @@ static void put_text(enc_t *e, mp_obj_t s) {
 
 static void encode(enc_t *e, mp_obj_t v);
 
+// Refuses an int outside the signed 64-bit range. The pinned MPZ
+// to_bytes() overflow check misses some negative values (-(2**64) encodes
+// as 0), so the range is compared explicitly before any byte is written.
+// A small int always fits: it is at most 63 bits on any port.
+static void check_int64(mp_obj_t v) {
+    if (mp_obj_is_small_int(v)) {
+        return;
+    }
+    mp_obj_t lo = mp_obj_new_int_from_ll(INT64_MIN);
+    mp_obj_t hi = mp_obj_new_int_from_ll(INT64_MAX);
+    if (mp_binary_op(MP_BINARY_OP_LESS, v, lo) == mp_const_true
+        || mp_binary_op(MP_BINARY_OP_MORE, v, hi) == mp_const_true) {
+        mp_raise_msg(&mp_type_OverflowError, MP_ERROR_TEXT("int outside signed 64-bit range"));
+    }
+}
+
 // Enters a container, refusing a cycle and excess nesting.
 static void enter(enc_t *e, mp_obj_t v) {
     for (uint32_t i = 0; i < e->depth; ++i) {
@@ -91,8 +107,8 @@ static void encode(enc_t *e, mp_obj_t v) {
         put_u8(e, v == mp_const_true ? T_TRUE : T_FALSE);
     } else if (mp_obj_is_small_int(v) || mp_obj_is_exact_type(v, &mp_type_int)) {
         uint8_t b[8];
-        // Raises OverflowError outside the signed 64-bit range.
-        mp_obj_int_to_bytes(v, sizeof(b), b, false, true, true);
+        check_int64(v);
+        mp_obj_int_to_bytes(v, sizeof(b), b, false, true, false);
         put_u8(e, T_INT);
         put(e, b, sizeof(b));
     #if MICROPY_PY_BUILTINS_FLOAT
@@ -393,7 +409,7 @@ static mp_obj_t ipc_reply(mp_obj_t rid_in, mp_obj_t value) {
     uint32_t rid = (uint32_t)mp_obj_get_int_truncated(rid_in);
     uint8_t buf[ZI_MSG_MAX];
     uint32_t len = zi_encode(value, buf);
-    return mp_obj_new_bool(zi_reply(slot, generation, rid, buf, len) == ZI_OK);
+    return mp_obj_new_bool(zi_reply(slot, generation, zi_port_now_us(), rid, buf, len) == ZI_OK);
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(ipc_reply_obj, ipc_reply);
 
@@ -418,7 +434,7 @@ mp_obj_t zi_deliver(uint8_t kind, uint8_t slot, uint32_t generation, uint32_t ha
     uint32_t len;
     if (kind == ZO_KIND_IPC_SERVICE) {
         uint32_t rid;
-        if (zi_take_request(slot, generation, &rid, buf, &len) != ZI_OK) {
+        if (zi_take_request(slot, generation, zi_port_now_us(), &rid, buf, &len) != ZI_OK) {
             return mp_const_none;
         }
         mp_obj_t args[3] = {ctx, MP_OBJ_NEW_SMALL_INT(rid), zi_decode(buf, len)};

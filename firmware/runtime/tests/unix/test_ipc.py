@@ -43,6 +43,9 @@ def fresh(fg=1, wk=1):
 
 # ---- codec ----
 
+OUT_OF_RANGE = (2**63, 2**64, 2**64 + 5, 2**100, -(2**63) - 1, -(2**64), -(2**64) - 5, -(2**100))
+IN_RANGE = (2**63 - 1, -(2**63), 2**62, -(2**62) - 1, 2**32, -(2**32))
+
 def test_codec():
     values = [
         None, True, False, 0, -1, 7, 2**31, -(2**31) - 1, 2**62, -(2**63), 2**63 - 1,
@@ -72,9 +75,14 @@ def test_codec():
         pass
     check(raises(TypeError, t.encode, L()), "refuses a list subclass")
 
-    # Integers outside signed 64 bits.
-    check(raises(OverflowError, t.encode, 2**63), "refuses 2**63")
-    check(raises(OverflowError, t.encode, -(2**63) - 1), "refuses -(2**63)-1")
+    # Integers outside signed 64 bits, positive and negative, just past the
+    # edge and far beyond it. -(2**64) once encoded as 0.
+    for bad in OUT_OF_RANGE:
+        check(raises(OverflowError, t.encode, bad), "refuses %d" % bad)
+        check(raises(OverflowError, t.encode, [1, {"k": bad}]), "refuses nested %d" % bad)
+    for good in IN_RANGE:
+        out = t.decode(t.encode(good))
+        check(out == good and type(out) is int, "round trip %d" % good)
 
     # Cycles, through lists and dicts.
     a = [1]
@@ -284,6 +292,66 @@ def test_timeout():
     check(t.held(FG) == (0, 0, 0), "nothing held after timeout")
 
 
+def test_timeout_without_poll():
+    # No poll at all: take and reply decide expiry from the same clock.
+    fresh()
+    s = Server(reply_now=False)
+    t.call(WK, ipc.register, "weather", s.handler)
+    c = Client()
+    # Expires before the worker takes it.
+    r1 = t.call(FG, ipc.request, "weather", "a", c.cb, 50)
+    t.advance(50)
+    check(t.run(WK) == 1 and s.got == [], "an expired request never reaches the handler")
+    check(t.run(FG) == 1 and c.results == [((FG, 1), r1, ipc.TIMEOUT, None)], "timeout before take %r" % (c.results,))
+    # Expires after the take, before the reply.
+    r2 = t.call(FG, ipc.request, "weather", "b", c.cb, 50)
+    t.run(WK)
+    check(len(s.got) == 1, "taken in time")
+    t.advance(49)
+    t.advance(1)
+    check(t.call(WK, ipc.reply, s.got[0][1], "late") is False, "reply at the deadline refused")
+    check(t.run(FG) == 1 and c.results[-1] == ((FG, 1), r2, ipc.TIMEOUT, None), "timeout after take %r" % (c.results,))
+    t.poll()
+    check(t.run(FG) == 0 and len(c.results) == 2, "each ends once")
+    check(t.held(FG) == (0, 0, 0), "nothing held")
+    check(t.stats()["timeouts"] == 2, "two timeouts")
+
+
+def test_int_range_guest_path():
+    fresh()
+    s = Server()
+    t.call(WK, ipc.register, "echo", s.handler)
+    c = Client()
+    for bad in OUT_OF_RANGE:
+        held = t.held(FG)
+        check(raises(OverflowError, t.call, FG, ipc.request, "echo", bad, c.cb), "request refuses %d" % bad)
+        check(t.held(FG) == held, "refused request %d holds nothing" % bad)
+    check(t.stats()["requests"] == 0, "no refused request was queued")
+    # A reply that overflows leaves the request answerable.
+    s2 = Server(reply_now=False)
+    fresh()
+    t.call(WK, ipc.register, "echo", s2.handler)
+    rid = t.call(FG, ipc.request, "echo", 0, c.cb)
+    t.run(WK)
+    for bad in OUT_OF_RANGE:
+        check(raises(OverflowError, t.call, WK, ipc.reply, s2.got[0][1], {"v": bad}), "reply refuses %d" % bad)
+    check(t.held(FG) == (1, 1, 1), "request still outstanding")
+    check(t.call(WK, ipc.reply, s2.got[0][1], list(IN_RANGE)) is True, "endpoints accepted")
+    c.results.clear()
+    t.run(FG)
+    check(c.results == [((FG, 1), rid, ipc.OK, list(IN_RANGE))], "endpoints round trip %r" % (c.results,))
+    # Endpoints as requests, through the handler and back.
+    fresh()
+    t.call(WK, ipc.register, "echo", Server().handler)
+    c.results.clear()
+    for good in IN_RANGE:
+        t.call(FG, ipc.request, "echo", good, c.cb)
+        t.run(WK)
+        t.run(FG)
+    check([r[3] for r in c.results] == [{"echo": g} for g in IN_RANGE], "request endpoints %r" % (c.results,))
+    check(t.held(FG) == (0, 0, 0) and t.held(WK) == (1, 1, 0), "nothing leaked")
+
+
 def test_peer_gone_and_name_reuse():
     fresh(wk=1)
     old = Server(reply_now=False)
@@ -401,6 +469,8 @@ def main():
     test_errors_reported()
     test_register_rules()
     test_timeout()
+    test_timeout_without_poll()
+    test_int_range_guest_path()
     test_peer_gone_and_name_reuse()
     test_client_gone()
     test_cancel()

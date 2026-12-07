@@ -111,14 +111,26 @@ void zi_release(uint32_t record);
 // server. `handle` is the client's ZO_KIND_IPC_REQUEST operation. ZI_MISSING
 // if the registration ended since zi_reserve(); the record is then free.
 int zi_commit(uint32_t record, uint32_t handle, const uint8_t *data, uint32_t len, uint32_t deadline_us);
-// The server's delivery: takes the oldest queued request for the instance,
-// copies its encoded value into `data` (ZI_MSG_MAX bytes) and writes its
-// request ID. Signals the service again if more wait. ZI_STALE if none
-// waits, for example because it timed out after the signal.
-int zi_take_request(uint8_t slot, uint32_t generation, uint32_t *rid, uint8_t *data, uint32_t *len);
-// Stores the server's encoded reply and signals the client. ZI_STALE if the
-// request ended, has already been answered or belongs to another server.
-int zi_reply(uint8_t slot, uint32_t generation, uint32_t rid, const uint8_t *data, uint32_t len);
+// Deadlines: a request expires once the 32-bit monotonic microsecond clock
+// reaches its deadline, compared as a signed difference (see expired() in
+// zeniba_ipc.c). zi_take_request(), zi_reply() and zi_poll() all apply that
+// rule under the lock to the `now_us` they are given, so a request expires
+// at the same instant whichever runs first, and exactly one of them ends it
+// with ZI_TIMEOUT.
+//
+// The server's delivery: takes the oldest queued request for the instance
+// that has not expired at `now_us`, copies its encoded value into `data`
+// (ZI_MSG_MAX bytes) and writes its request ID. Expired requests it passes
+// end with ZI_TIMEOUT. Signals the service again if more wait. ZI_STALE if
+// none waits.
+int zi_take_request(uint8_t slot, uint32_t generation, uint32_t now_us, uint32_t *rid, uint8_t *data,
+    uint32_t *len);
+// Stores the server's encoded reply and signals the client. ZI_TIMEOUT if the
+// request expired at `now_us`: it then ends with ZI_TIMEOUT and the reply is
+// dropped. ZI_STALE if the request had already ended, has already been
+// answered or belongs to another server.
+int zi_reply(uint8_t slot, uint32_t generation, uint32_t now_us, uint32_t rid, const uint8_t *data,
+    uint32_t len);
 // The client's delivery for its request handle: the terminal status, and
 // for ZI_OK the encoded reply. Frees the record. ZI_PENDING if the request
 // has not ended, ZI_STALE if no record belongs to the handle.

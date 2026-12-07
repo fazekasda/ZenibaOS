@@ -127,6 +127,23 @@ static void end_record(signals_t *s, uint32_t index, int status) {
     push_signal(s, r->client_handle, (int32_t)index, r->seq);
 }
 
+// Whether a queued or serving request's deadline has passed at `now_us`.
+// Deadlines are microseconds on the 32-bit monotonic timer, compared as a
+// signed difference, so they survive the timer's wrap as long as a deadline
+// lies less than 2^31 us (about 35 minutes) ahead. ZI_TIMEOUT_MAX_MS keeps
+// every deadline within 60 s. The deadline instant itself counts as
+// expired. With the lock held.
+static bool expired(const record_t *r, uint32_t now_us) {
+    return (r->state == R_QUEUED || r->state == R_SERVING) && (int32_t)(now_us - r->deadline_us) >= 0;
+}
+
+// Ends an expired request with ZI_TIMEOUT. A record can expire only once,
+// because ending it moves it to R_DONE. With the lock held.
+static void time_out(signals_t *s, uint32_t index) {
+    end_record(s, index, ZI_TIMEOUT);
+    stats.timeouts++;
+}
+
 // Removes the registration of `slot` and ends what it owed. With the lock
 // held.
 static void drop_service(signals_t *s, uint32_t slot) {
@@ -373,7 +390,8 @@ int zi_commit(uint32_t record, uint32_t handle, const uint8_t *data, uint32_t le
     return rc;
 }
 
-int zi_take_request(uint8_t slot, uint32_t generation, uint32_t *rid, uint8_t *data, uint32_t *len) {
+int zi_take_request(uint8_t slot, uint32_t generation, uint32_t now_us, uint32_t *rid, uint8_t *data,
+    uint32_t *len) {
     if (slot >= ZI_SLOTS) {
         return ZI_ARGUMENT;
     }
@@ -387,6 +405,12 @@ int zi_take_request(uint8_t slot, uint32_t generation, uint32_t *rid, uint8_t *d
         for (uint32_t i = 0; i < ZI_RECORDS; ++i) {
             const record_t *r = &zi_records[i];
             if (r->state != R_QUEUED || r->service_seq != svc->seq || r->server_slot != slot) {
+                continue;
+            }
+            if (expired(r, now_us)) {
+                // Its client hears TIMEOUT now, whether or not core 0 has
+                // polled, and the server never sees it.
+                time_out(&s, i);
                 continue;
             }
             waiting++;
@@ -412,7 +436,8 @@ int zi_take_request(uint8_t slot, uint32_t generation, uint32_t *rid, uint8_t *d
     return rc;
 }
 
-int zi_reply(uint8_t slot, uint32_t generation, uint32_t rid, const uint8_t *data, uint32_t len) {
+int zi_reply(uint8_t slot, uint32_t generation, uint32_t now_us, uint32_t rid, const uint8_t *data,
+    uint32_t len) {
     uint32_t index = rid & 7u;
     if (index >= ZI_RECORDS || len > ZI_MSG_MAX) {
         return ZI_ARGUMENT;
@@ -421,8 +446,15 @@ int zi_reply(uint8_t slot, uint32_t generation, uint32_t rid, const uint8_t *dat
     uint32_t st = zi_port_lock();
     record_t *r = &zi_records[index];
     int rc = ZI_STALE;
-    if (r->state == R_SERVING && make_rid(index, r->seq) == rid && r->server_slot == slot
-        && r->server_generation == generation && generation != 0) {
+    bool mine = r->state == R_SERVING && make_rid(index, r->seq) == rid && r->server_slot == slot
+        && r->server_generation == generation && generation != 0;
+    if (mine && expired(r, now_us)) {
+        // Too late: the client gets TIMEOUT, not this reply, even if core 0
+        // has not polled since the deadline.
+        time_out(&s, index);
+        stats.stale_replies++;
+        rc = ZI_TIMEOUT;
+    } else if (mine) {
         r->state = R_DONE;
         r->status = ZI_OK;
         r->len = len;
@@ -494,9 +526,8 @@ void zi_poll(uint32_t now_us) {
     uint32_t st = zi_port_lock();
     for (uint32_t i = 0; i < ZI_RECORDS; ++i) {
         record_t *r = &zi_records[i];
-        if ((r->state == R_QUEUED || r->state == R_SERVING) && (int32_t)(now_us - r->deadline_us) >= 0) {
-            end_record(&s, i, ZI_TIMEOUT);
-            stats.timeouts++;
+        if (expired(r, now_us)) {
+            time_out(&s, i);
         }
         handles[i] = r->state == R_FREE || r->state == R_RESERVED ? 0 : r->client_handle;
         seqs[i] = r->seq;
