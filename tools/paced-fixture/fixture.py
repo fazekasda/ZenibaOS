@@ -630,6 +630,10 @@ class EventLog:
         self._file = open(path, "a", buffering=1) if path else None
         self.events: list[dict] = []
 
+    def now_ms(self) -> float:
+        """The current time on this log's timeline, unrounded."""
+        return (time.monotonic() - self._t0) * 1000
+
     def emit(self, event: str, **fields) -> dict:
         with self._lock:
             # Stamped under the lock, so the order of the lines is the order
@@ -774,12 +778,18 @@ class FixtureHandler(BaseHTTPRequestHandler):
                     time.sleep(params["first_pause_ms"] / 1000)
                 elif index > 1 and params["interval_ms"]:
                     time.sleep(params["interval_ms"] / 1000)
+                # Taken before the write: no byte of this chunk leaves the
+                # server earlier. The record itself is stamped after flush().
+                start_ms = self.log.now_ms()
                 self.wfile.write(chunk)
                 self.wfile.flush()
                 sent += len(chunk)
                 digest.update(chunk)
                 if index == 0:
                     self.log.emit("first_chunk", request_id=request_id, bytes=sent)
+                if self.server.log_chunks:
+                    self.log.emit("chunk", request_id=request_id, index=index, offset=sent - len(chunk),
+                                  bytes=len(chunk), start_ms=round(start_ms, 1))  # fmt: skip
         except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError) as err:
             self.log.emit("aborted", request_id=request_id, count=count, bytes=sent,
                           error=type(err).__name__)  # fmt: skip
@@ -795,9 +805,10 @@ class FixtureServer(ThreadingHTTPServer):
     allow_reuse_address = True
     handshake_timeout = 30.0
 
-    def __init__(self, address, context: ssl.SSLContext, event_log: EventLog):
+    def __init__(self, address, context: ssl.SSLContext, event_log: EventLog, log_chunks: bool = False):
         self.ssl_context = context
         self.event_log = event_log
+        self.log_chunks = log_chunks
         self.counter = RequestCounter()
         super().__init__(address, FixtureHandler)
 
@@ -828,9 +839,10 @@ class FixtureServer(ThreadingHTTPServer):
                 pass
 
 
-def make_server(state_dir: Path, variant: str, bind: str, port: int, event_log: EventLog) -> FixtureServer:
+def make_server(state_dir: Path, variant: str, bind: str, port: int, event_log: EventLog,
+                log_chunks: bool = False) -> FixtureServer:  # fmt: skip
     source, context = load_server_context(state_dir, variant)
-    server = FixtureServer((bind, port), context, event_log)
+    server = FixtureServer((bind, port), context, event_log, log_chunks)
     server.generation = source.name if source != state_dir else None
     return server
 
@@ -1129,7 +1141,7 @@ def _raise_interrupt(signum, frame):
 def cmd_serve(args) -> int:
     state_dir = check_state_dir(Path(args.state_dir))
     event_log = EventLog(stream=sys.stdout, path=Path(args.log) if args.log else None)
-    server = make_server(state_dir, args.variant, args.bind, args.port, event_log)
+    server = make_server(state_dir, args.variant, args.bind, args.port, event_log, args.log_chunks)
     # Stop cleanly on SIGTERM too; a backgrounded job in a non-interactive
     # shell ignores SIGINT.
     signal.signal(signal.SIGTERM, _raise_interrupt)
@@ -1214,6 +1226,8 @@ def main(argv=None) -> int:
     p.add_argument("--bind", default="0.0.0.0")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--log", help="append JSON-lines events to this file as well as stdout")
+    p.add_argument("--log-chunks", action="store_true",
+                   help="log a `chunk` event for every body chunk, with the time its write started")
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("fetch", help="download from the fixture and verify the digest")

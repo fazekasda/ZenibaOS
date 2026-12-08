@@ -1,0 +1,295 @@
+--- a/ports/rp2/rp2_flash.c
++++ b/ports/rp2/rp2_flash.c
+@@ -33,6 +33,11 @@
+ #include "modrp2.h"
+ #include "hardware/flash.h"
+ #include "pico/binary_info.h"
++// ZenibaOS S02: every erase and program goes through the flash service,
++// which checks the partition, stages the data in SRAM, parks the other core,
++// quiesces XIP/PSRAM DMA and restores QMI timing before it returns.
++// zeniba_blockdev.h holds the range checks shared with the host tests.
++#include "zeniba_blockdev.h"
+ #ifdef PICO_RP2350
+ #include "hardware/structs/ioqspi.h"
+ #include "hardware/structs/qmi.h"
+@@ -114,15 +119,9 @@
+     BINARY_INFO_BLOCK_DEV_FLAG_PT_UNKNOWN));
+ #endif
+
+-// This is a workaround to pico-sdk #2201: https://github.com/raspberrypi/pico-sdk/issues/2201
+-// which means the multicore_lockout_victim_is_initialized returns true even after core1 is reset.
+-static bool use_multicore_lockout(void) {
+-    return multicore_lockout_victim_is_initialized(1 - get_core_num())
+-           #if MICROPY_PY_THREAD
+-           && core1_entry != NULL
+-           #endif
+-    ;
+-}
++// ZenibaOS S02: use_multicore_lockout() moved into the flash service
++// (zf_port_park_peer() in zeniba_flash_rp2.c), with the same pico-sdk #2201
++// workaround.
+
+ // Function to set the flash divisor to the correct divisor, assumes interrupts disabled
+ // and core1 locked out if relevant.
+@@ -165,37 +164,16 @@
+     #endif
+ }
+
+-// Flash erase and write must run with interrupts disabled and the other core suspended,
+-// because the XIP bit gets disabled.
+-static uint32_t begin_critical_flash_section(void) {
+-    if (use_multicore_lockout()) {
+-        multicore_lockout_start_blocking();
+-    }
+-    uint32_t state = save_and_disable_interrupts();
+-
+-    #if MICROPY_HW_ENABLE_PSRAM
+-    // We're about to invalidate the XIP cache, clean it first to commit any dirty writes to PSRAM
+-    // Use the upper 16k of the maintenance space (0x1bffc000 through 0x1bffffff) to workaround
+-    // incorrect behaviour of the XIP clean operation, where it also alters the tag of the associated
+-    // cache line: https://forums.raspberrypi.com/viewtopic.php?t=378249#p2263677
+-    volatile uint8_t *maintenance_ptr = (volatile uint8_t *)(XIP_SRAM_BASE + (XIP_MAINTENANCE_BASE - XIP_BASE));
+-    for (int i = 1; i < 16 * 1024; i += 8) {
+-        maintenance_ptr[i] = 0;
+-    }
+-    #endif
+-
+-    return state;
+-}
+-
+-static void end_critical_flash_section(uint32_t state) {
+-    // The ROM function to program flash will have reset the flash timing to
+-    // defaults. (PSRAM timing is restored automatically by the SDK's flash
+-    // routines via the QMI CS1 setup callback registered by psram_reinitialize.)
+-    rp2_flash_set_timing_internal(clock_get_hz(clk_sys));
+-    restore_interrupts(state);
+-    if (use_multicore_lockout()) {
+-        multicore_lockout_end_blocking();
+-    }
++// ZenibaOS S02: begin_critical_flash_section() and end_critical_flash_section()
++// are replaced by the flash service (zeniba_flash.h), which also restores the
++// flash timing rp2_flash_set_timing_internal() used to restore here.
++//
++// The block protocol reports errors as negative errno values, never as
++// exceptions: extmod/vfs_blockdev.c calls readblocks, writeblocks and
++// ioctl from inside littlefs and FAT without catching, so an exception
++// would skip their cleanup.
++static mp_obj_t zeniba_flash_status(zf_status_t status) {
++    return status == ZF_OK ? mp_const_none : MP_OBJ_NEW_SMALL_INT(-zf_errno(status));
+ }
+
+ static mp_obj_t rp2_flash_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *all_args) {
+@@ -218,21 +196,12 @@
+         return MP_OBJ_FROM_PTR(&rp2_flash_obj);
+     }
+
+-    rp2_flash_obj_t *self = mp_obj_malloc(rp2_flash_obj_t, &rp2_flash_type);
+-
+-    mp_int_t start = args[ARG_start].u_int;
+-    if (start == -1) {
+-        start = 0;
+-    } else if (!(0 <= start && start < MICROPY_HW_FLASH_STORAGE_BYTES && start % BLOCK_SIZE_BYTES == 0)) {
+-        mp_raise_ValueError(NULL);
+-    }
+-
+-    mp_int_t len = args[ARG_len].u_int;
+-    if (len == -1) {
+-        len = MICROPY_HW_FLASH_STORAGE_BYTES - start;
+-    } else if (!(0 < len && start + len <= MICROPY_HW_FLASH_STORAGE_BYTES && len % BLOCK_SIZE_BYTES == 0)) {
++    // Subtraction-based bounds: start + len cannot wrap (zeniba_blockdev.h).
++    uint32_t start, len;
++    if (!zf_bdev_window(MICROPY_HW_FLASH_STORAGE_BYTES, args[ARG_start].u_int, args[ARG_len].u_int, &start, &len)) {
+         mp_raise_ValueError(NULL);
+     }
++    rp2_flash_obj_t *self = mp_obj_malloc(rp2_flash_obj_t, &rp2_flash_type);
+
+     self->flash_base = MICROPY_HW_FLASH_STORAGE_BASE + start;
+     self->flash_size = len;
+@@ -255,11 +224,12 @@
+
+ static mp_obj_t rp2_flash_readblocks(size_t n_args, const mp_obj_t *args) {
+     rp2_flash_obj_t *self = MP_OBJ_TO_PTR(args[0]);
+-    uint32_t offset = mp_obj_get_int(args[1]) * BLOCK_SIZE_BYTES;
+     mp_buffer_info_t bufinfo;
+     mp_get_buffer_raise(args[2], &bufinfo, MP_BUFFER_WRITE);
+-    if (n_args == 4) {
+-        offset += mp_obj_get_int(args[3]);
++    uint32_t offset;
++    if (!zf_bdev_access(self->flash_size, mp_obj_get_int(args[1]), n_args == 4 ? mp_obj_get_int(args[3]) : 0,
++        bufinfo.len, &offset)) {
++        return MP_OBJ_NEW_SMALL_INT(-MP_EINVAL);
+     }
+     memcpy(bufinfo.buf, (void *)(XIP_BASE + self->flash_base + offset), bufinfo.len);
+     // mp_event_handle_nowait() is called here to avoid a fail in registering
+@@ -272,57 +242,25 @@
+
+ static mp_obj_t rp2_flash_writeblocks(size_t n_args, const mp_obj_t *args) {
+     rp2_flash_obj_t *self = MP_OBJ_TO_PTR(args[0]);
+-    uint32_t offset = mp_obj_get_int(args[1]) * BLOCK_SIZE_BYTES;
+     mp_buffer_info_t bufinfo;
+     mp_get_buffer_raise(args[2], &bufinfo, MP_BUFFER_READ);
+-    if (n_args == 3) {
+-        mp_uint_t atomic_state = begin_critical_flash_section();
+-        flash_range_erase(self->flash_base + offset, bufinfo.len);
+-        end_critical_flash_section(atomic_state);
+-        mp_event_handle_nowait();
+-        // TODO check return value
+-    } else {
+-        offset += mp_obj_get_int(args[3]);
++    uint32_t offset;
++    if (!zf_bdev_access(self->flash_size, mp_obj_get_int(args[1]), n_args == 4 ? mp_obj_get_int(args[3]) : 0,
++        bufinfo.len, &offset)) {
++        return MP_OBJ_NEW_SMALL_INT(-MP_EINVAL);
++    }
++    zf_part_t part;
++    uint32_t part_offset;
++    zf_status_t status = zf_resolve(self->flash_base + offset, bufinfo.len, &part, &part_offset);
++    if (status == ZF_OK) {
++        // Three arguments: whole blocks, erased then programmed. Four: program
++        // only, as littlefs does after erasing through ioctl(6).
++        status = n_args == 3
++            ? zf_write(part, part_offset, bufinfo.buf, bufinfo.len)
++            : zf_program(part, part_offset, bufinfo.buf, bufinfo.len);
+     }
+-
+-    // If copying from SRAM, can write direct to flash.
+-    // If copying from PSRAM/flash, use an SRAM buffer and write in chunks.
+-    #if MICROPY_HW_ENABLE_PSRAM
+-    bool write_direct = (uintptr_t)bufinfo.buf >= SRAM_BASE;
+-    #else
+-    bool write_direct = true;
+-    #endif
+-
+-    if (write_direct) {
+-        // If copying from SRAM, write direct
+-        mp_uint_t atomic_state = begin_critical_flash_section();
+-        flash_range_program(self->flash_base + offset, bufinfo.buf, bufinfo.len);
+-        end_critical_flash_section(atomic_state);
+-        mp_event_handle_nowait();
+-    }
+-    #if MICROPY_HW_ENABLE_PSRAM
+-    else {
+-        size_t bytes_left = bufinfo.len;
+-        size_t bytes_offset = 0;
+-        static uint8_t copy_buffer[COPY_BUFFER_SIZE_BYTES] = {0};
+-
+-        while (bytes_left) {
+-            memcpy(copy_buffer, bufinfo.buf + bytes_offset, MIN(bytes_left, COPY_BUFFER_SIZE_BYTES));
+-            mp_uint_t atomic_state = begin_critical_flash_section();
+-            flash_range_program(self->flash_base + offset + bytes_offset, copy_buffer, MIN(bytes_left, COPY_BUFFER_SIZE_BYTES));
+-            end_critical_flash_section(atomic_state);
+-            bytes_offset += COPY_BUFFER_SIZE_BYTES;
+-            if (bytes_left <= COPY_BUFFER_SIZE_BYTES) {
+-                break;
+-            }
+-            bytes_left -= COPY_BUFFER_SIZE_BYTES;
+-            mp_event_handle_nowait();
+-        }
+-    }
+-    #endif
+-
+-    // TODO check return value
+-    return mp_const_none;
++    mp_event_handle_nowait();
++    return zeniba_flash_status(status);
+ }
+ static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(rp2_flash_writeblocks_obj, 3, 4, rp2_flash_writeblocks);
+
+@@ -341,12 +279,17 @@
+         case MP_BLOCKDEV_IOCTL_BLOCK_SIZE:
+             return MP_OBJ_NEW_SMALL_INT(BLOCK_SIZE_BYTES);
+         case MP_BLOCKDEV_IOCTL_BLOCK_ERASE: {
+-            uint32_t offset = mp_obj_get_int(arg_in) * BLOCK_SIZE_BYTES;
+-            mp_uint_t atomic_state = begin_critical_flash_section();
+-            flash_range_erase(self->flash_base + offset, BLOCK_SIZE_BYTES);
+-            end_critical_flash_section(atomic_state);
+-            // TODO check return value
+-            return MP_OBJ_NEW_SMALL_INT(0);
++            uint32_t offset;
++            if (!zf_bdev_access(self->flash_size, mp_obj_get_int(arg_in), 0, BLOCK_SIZE_BYTES, &offset)) {
++                return MP_OBJ_NEW_SMALL_INT(-MP_EINVAL);
++            }
++            zf_part_t part;
++            uint32_t part_offset;
++            zf_status_t status = zf_resolve(self->flash_base + offset, BLOCK_SIZE_BYTES, &part, &part_offset);
++            if (status == ZF_OK) {
++                status = zf_erase(part, part_offset, BLOCK_SIZE_BYTES);
++            }
++            return MP_OBJ_NEW_SMALL_INT(-zf_errno(status));
+         }
+         default:
+             return mp_const_none;
+--- a/ports/rp2/msc_disk.c
++++ b/ports/rp2/msc_disk.c
+@@ -29,6 +29,9 @@
+ #include "hardware/sync.h"
+ #include "hardware/watchdog.h"
+ #include "pico/stdlib.h"
++// ZenibaOS S02: the disk is the public partition only. zeniba_blockdev.c
++// range-checks every request and writes through the flash service.
++#include "zeniba_blockdev.h"
+
+ // This implementation does Not support Flash sector caching.
+ #if MICROPY_FATFS_MAX_SS != FLASH_SECTOR_SIZE
+@@ -36,9 +39,26 @@
+ #endif
+
+ #define BLOCK_SIZE          (FLASH_SECTOR_SIZE)
+-#define BLOCK_COUNT         (MICROPY_HW_FLASH_STORAGE_BYTES / BLOCK_SIZE)
+-#define FLASH_BASE_ADDR     (PICO_FLASH_SIZE_BYTES - MICROPY_HW_FLASH_STORAGE_BYTES)
+-#define FLASH_MMAP_ADDR     (XIP_BASE + FLASH_BASE_ADDR)
++#define BLOCK_COUNT         (ZF_PUBLIC_BYTES / BLOCK_SIZE)
++_Static_assert(BLOCK_SIZE == ZF_SECTOR_BYTES, "one disk block per flash sector");
++
++static zf_msc_retry_t zeniba_msc_retry;
++
++static void zeniba_msc_sense(uint8_t lun, zf_sense_t sense) {
++    // The S02 image's TinyUSB keeps this sense on a failed READ10/WRITE10
++    // (experiment/storage/c/tinyusb-msc-sense.patch).
++    uint8_t key, asc, ascq;
++    zf_msc_sense_codes(sense, &key, &asc, &ascq);
++    if (key != 0) {
++        tud_msc_set_sense(lun, key, asc, ascq);
++    }
++}
++
++// The busy-retry budget belongs to one command: the S02 image's TinyUSB
++// calls this for each new CBW and on BOT and bus resets.
++void tud_msc_new_command_cb(void) {
++    zf_msc_new_command(&zeniba_msc_retry);
++}
+
+ #define WRITE_BUSY_STATUS_TIMEOUT 1000000llu
+
+@@ -104,21 +124,22 @@
+ // Callback invoked when received READ10 command.
+ // Copy disk's data to buffer (up to bufsize) and return number of copied bytes.
+ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void *buffer, uint32_t bufsize) {
+-    uint32_t count = bufsize / BLOCK_SIZE;
+-    memcpy(buffer, (void *)(FLASH_MMAP_ADDR + lba * BLOCK_SIZE), count * BLOCK_SIZE);
+-    return count * BLOCK_SIZE;
++    zf_sense_t sense;
++    int32_t ret = zf_msc_read(lba, offset, buffer, bufsize, &sense);
++    zeniba_msc_sense(lun, sense);
++    return ret;
+ }
+
+ // Callback invoked when received WRITE10 command.
+ // Process data in buffer to disk's storage and return number of written bytes
+ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t *buffer, uint32_t bufsize) {
+     last_write = get_absolute_time();
+-    uint32_t count = bufsize / BLOCK_SIZE;
+-    uint32_t ints = save_and_disable_interrupts();
+-    flash_range_erase(FLASH_BASE_ADDR + lba * BLOCK_SIZE, count * BLOCK_SIZE);
+-    flash_range_program(FLASH_BASE_ADDR + lba * BLOCK_SIZE, buffer, count * BLOCK_SIZE);
+-    restore_interrupts(ints);
+-    return count * BLOCK_SIZE;
++    // bufsize, 0 (busy: TinyUSB calls again with the same arguments, a
++    // bounded number of times) or -1. Never a partial count.
++    zf_sense_t sense;
++    int32_t ret = zf_msc_write(&zeniba_msc_retry, lba, offset, buffer, bufsize, &sense);
++    zeniba_msc_sense(lun, sense);
++    return ret;
+ }
+
+ // Callback invoked when received an SCSI command not in built-in list below

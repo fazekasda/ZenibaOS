@@ -102,6 +102,38 @@ class FixtureTest(unittest.TestCase):
         names = [e["event"] for e in self.events("good", "good-1")]
         self.assertEqual(names, ["request", "first_chunk", "pause", "complete"])
 
+    def test_chunk_records_cover_the_body_in_order(self):
+        """With log_chunks, one `chunk` record per body chunk: offsets cover
+        the body without gaps, and each write started (start_ms) no later
+        than its record and after the previous chunk's record."""
+        server, _ = self.servers["good"]
+        server.log_chunks = True
+        try:
+            self.fetcher().fetch("chunks-1", self.params(first_pause_ms=50, interval_ms=5))
+            self.wait_for_event("good", "chunks-1", "complete")
+        finally:
+            server.log_chunks = False
+        chunks = self.events("good", "chunks-1", "chunk")
+        self.assertEqual([c["index"] for c in chunks], list(range(len(chunks))))
+        self.assertEqual(sum(c["bytes"] for c in chunks), SIZE)
+        offset = 0
+        previous = None
+        for c in chunks:
+            self.assertEqual(c["offset"], offset)
+            offset += c["bytes"]
+            self.assertLessEqual(c["start_ms"], c["t_ms"])
+            if previous is not None:
+                self.assertGreaterEqual(c["start_ms"], previous["t_ms"] - 0.1)
+            previous = c
+        pause = self.events("good", "chunks-1", "pause")[0]
+        # The pause comes between chunk 0 and chunk 1.
+        self.assertGreaterEqual(chunks[1]["start_ms"] - chunks[0]["t_ms"], 50 * 0.9)
+        self.assertLessEqual(chunks[0]["t_ms"], pause["t_ms"])
+        # Without the option there are none.
+        self.fetcher().fetch("chunks-2", self.params(first_pause_ms=0))
+        self.wait_for_event("good", "chunks-2", "complete")
+        self.assertEqual(self.events("good", "chunks-2", "chunk"), [])
+
     def test_records_carry_one_session_and_ordered_times(self):
         """Every record of one log names the log's session, and the times
         never go backwards in the order the lines were written. Two logs
