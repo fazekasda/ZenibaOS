@@ -48,6 +48,10 @@ flaky = {"reads": 0, "hits": 0, "first": None, "last": None}
 # erase, or half of a program's bytes), as an interrupted NOR operation can
 # be. `hits` counts the operations refused after the cut. after -1: off.
 cut = {"after": -1, "partial": False, "hits": 0}
+# S03: an exception such as KeyboardInterrupt (Ctrl-C) raised from inside the
+# block device, once, after `after` more accepted erases or programs, as an
+# interrupt arriving in the middle of a filesystem operation would.
+interrupt = {"after": -1, "exc": None, "hits": 0}
 
 
 def reset():
@@ -61,6 +65,18 @@ def reset():
     refuse["after"], refuse["count"], refuse["partial"] = 0, 0, False
     flaky["reads"], flaky["hits"], flaky["first"], flaky["last"] = 0, 0, None, None
     cut["after"], cut["partial"], cut["hits"] = -1, False, 0
+    interrupt["after"], interrupt["exc"], interrupt["hits"] = -1, None, 0
+
+
+def _interrupt():
+    if interrupt["after"] < 0:
+        return
+    if interrupt["after"] > 0:
+        interrupt["after"] -= 1
+        return
+    interrupt["after"] = -1
+    interrupt["hits"] += 1
+    raise interrupt["exc"]
 
 
 def _cut():
@@ -135,6 +151,7 @@ class Flash:
         if block < 0 or (offset or 0) < 0 or block * SECTOR + (offset or 0) + len(buf) > self.size:
             return -22
         a = self._range(block, len(buf), offset or 0)
+        _interrupt()
         if _cut():
             if cut["partial"] and cut["hits"] == 1:
                 half = len(buf) // 2
@@ -170,6 +187,7 @@ class Flash:
             if arg < 0 or (arg + 1) * SECTOR > self.size:
                 return -22
             a = self._range(arg, SECTOR)
+            _interrupt()
             if _cut():
                 if cut["partial"] and cut["hits"] == 1:
                     FLASH[a:a + SECTOR // 2] = b"\xff" * (SECTOR // 2)

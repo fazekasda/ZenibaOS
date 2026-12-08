@@ -14,9 +14,11 @@
 #            No C changes: the flash service, layout and port patches are
 #            S02's. The build fails if the ELF or any UF2 block leaves its
 #            partition.
-# bootTests: the three S03 fixtures and eleven mutants on the pinned unix
-#            port's VFS, FAT and littlefs, against the S02 fake rp2.Flash
-#            with power-cut and transient-read injection.
+# bootTests: the four S03 fixtures and seventeen mutants on the pinned
+#            unix port's VFS, FAT and littlefs, against the S02 fake
+#            rp2.Flash with power-cut, transient-read and interrupt
+#            injection; import_shadow.py runs on a build of the port with
+#            the boot modules frozen in, as on the badge.
 # check:     artifact audit of the image against S02.
 #
 # docs/volumes.md describes the behaviour, the interfaces and the tests.
@@ -121,16 +123,24 @@ let
       cp experiment/volumes/_boot_fat.py experiment/volumes/main.py experiment/volumes/zeniba_*.py \
         experiment/storage/zeniba_storage.py "$src/"
       python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
-      cp experiment/storage/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py "$fakes/"
+      cp experiment/storage/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py \
+        experiment/volumes/test/fake/shadowlog.py "$fakes/"
+      # _boot_fat.py must keep every extensible built-in of the pinned tree
+      # in sys.modules: a same-name file on "/" would win over any it misses.
+      for n in $(grep -rhoE '^MP_REGISTER_EXTENSIBLE_MODULE\(MP_QSTR_[a-z0-9_]+' mp/py mp/extmod mp/ports/rp2 \
+                   | sed 's/.*MP_QSTR_//' | sort -u); do
+        grep -q "\"$n\"" experiment/volumes/_boot_fat.py || { echo "_boot_fat.py misses extensible built-in $n"; exit 1; }
+        echo "extensible built-in $n preloaded" >> test-log
+      done
       status=0
       python3 -I experiment/volumes/test/run.py --upy mp/ports/unix/build-zeniba-storage/micropython \
-        --src "$src" --fakes "$fakes" --log logs > test-log 2>&1 || status=$?
+        --mp mp --src "$src" --fakes "$fakes" --log logs >> test-log 2>&1 || status=$?
       cat test-log
       [ "$status" -eq 0 ]
-      for t in public_mount selection_commit recovery_boot; do
+      for t in public_mount selection_commit recovery_boot import_shadow; do
         grep -qx "ok   fixture $t" test-log
       done
-      test "$(grep -c '^ok   mutant ' test-log)" -eq 11
+      test "$(grep -c '^ok   mutant ' test-log)" -eq 17
       grep -qx 's03 host tests: ok' test-log
       runHook postBuild
     '';

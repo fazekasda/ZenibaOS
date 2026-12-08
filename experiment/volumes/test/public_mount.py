@@ -8,8 +8,12 @@ import os
 from s03_harness import (
     ENODEV, PRIVATE, PUBLIC, SECTOR, TAIL, VENDOR_FILES, boot, case, check, digest, digests,
     down, errno_of, fat_root_block, finish, flaky_public, make_legacy_private, make_private,
-    make_vendor_fat, private_names, public_files, read, writes,
+    make_vendor_fat, private_names, public_files, read, writes, at_system, owner_names, fresh,
+    raw_files,
 )
+import sys
+import vfs
+from s03_harness import Boot
 import rp2
 
 
@@ -97,6 +101,10 @@ check(b.public[0] == b.zv.MOUNTED and rep["public_created"] == ["/system/assets"
       and len(rep["public_issues"]) == 1 and "left unchanged" in rep["public_issues"][0],
       "layout conflict: assets/ created, the file apps reported and kept (%r)" % (rep,))
 check(read("/system/apps") == owner["apps"], "layout conflict: the file is byte-identical")
+check(not b.zv.needs_recovery() and b.zv.public_available() and not b.zv.layout_ok()
+      and rep["public_layout_ok"] is False,
+      "layout conflict: usable but not layout_ok, no recovery needed")
+check(any("layout needs attention" in l for l in b.rc.lines()), "layout conflict: recovery report says so")
 down()
 
 # ---- media that does not mount ----
@@ -175,8 +183,8 @@ except Exception as e:  # noqa: BLE001
     raised = e
 check(raised is None, "garbage root: the boot does not raise (%r)" % (raised,))
 print("     garbage root observed: public %r, %d writes" % (b.public, b.writes))
-check(b.public[0] in (b.zv.MOUNTED, b.zv.CORRUPT, b.zv.UNREADABLE),
-      "garbage root: a defined state (%r)" % (b.public,))
+check(b.public[0] == b.zv.CORRUPT and b.writes == 0 and "invalid root entry" in b.public[1],
+      "garbage root: entries no FAT driver writes make it corrupt, nothing written (%r)" % (b.public,))
 check(digest(PRIVATE) == priv0 and digest(TAIL) == tail0, "garbage root: private and tail untouched")
 down()
 
@@ -292,9 +300,9 @@ for partial in (False, True):
         b = boot()
         label = "cut after %d%s" % (k, " (half done)" if partial else "")
         if b.public[0] == b.zv.MOUNTED:
-            names = sorted(os.listdir("/system"))
+            names = sorted(os.listdir(b"/system"))
             old = public_files(VENDOR_FILES) == VENDOR_FILES
-            new = set(names) <= {"apps", "assets"} and not any(os.listdir("/system/" + n) for n in names)
+            new = set(names) <= {b"apps", b"assets"} and not any(os.listdir(b"/system/" + n) for n in names)
             kind = "old" if old else ("new" if new else "mixed %r" % names)
             check(old or new, "%s: the volume that mounts is the old one or the new one (%s)" % (label, kind))
         else:
@@ -314,5 +322,156 @@ check(sum(1 for o in outcomes if "no cut" in o) == 2 and any(":old" in o for o i
       and any(":corrupt" in o for o in outcomes),
       "format cuts: every operation of the format interrupted in both modes (%d cases)" % len(outcomes))
 print("     format cut outcomes: " + " ".join(outcomes))
+
+# ---- owner names in code page 437 ----
+case("owner files with non-ASCII long names, as a host writes them")
+# FatFs stores these long names in UTF-16, as Windows, macOS and Linux do;
+# the pinned build returns them in code page 437 (0x82 is e-acute, 0x8e is
+# A-umlaut), which is not UTF-8.
+CP437 = {
+    b"caf\x82.txt": b"owner text\n",
+    b"apps/\x8epfel/main.py": b"print('apfel')\n",
+    b"assets/r\x82sum\x82.bin": bytes(range(200)),
+    b"secrets.py": VENDOR_FILES["secrets.py"],
+}
+raw_files("fat", PUBLIC[0], PUBLIC[1], CP437, (b"apps", b"apps/\x8epfel", b"assets"))
+d0 = digests()
+b = boot()
+names0 = owner_names()
+check(b.public[0] == b.zv.MOUNTED and b.writes == 0 and digests() == d0 and b.zv.layout_ok(),
+      "CP437 names: mounted and layout_ok, nothing written (%r, %d)" % (b.public, b.writes))
+check(dict(n for n in names0 if not isinstance(n[1], str)) == {b"/system/" + k: v for k, v in CP437.items()},
+      "CP437 names: every owner name and its bytes preserved")
+try:
+    os.listdir("/system")
+    text = "ok"
+except UnicodeError:
+    text = "UnicodeError"
+check(text == "UnicodeError", "CP437 names: a text listing raises UnicodeError on the pinned build (%s)" % text)
+down()
+b = boot()
+check(b.writes == 0 and owner_names() == names0, "CP437 names: the second boot sees the same names")
+down()
+
+# ---- interrupts: /system never left open ----
+
+
+def guarded_after(b, label, priv_names0, priv0):
+    where = at_system(b)
+    check(where in ("fat", "placeholder"), "%s: /system holds the FAT or the placeholder (%s)" % (label, where))
+    if where == "placeholder":
+        check(errno_of(lambda: open("/system/wifi.json", "w")) == ENODEV
+              and errno_of(lambda: os.mkdir("/system/apps")) == ENODEV,
+              "%s: writes under /system refused" % label)
+        check(b.zv.needs_recovery() or b.zv.public_state()[0] == b.zv.RELEASED,
+              "%s: the state says the volume is not usable (%r)" % (label, b.zv.public_state()))
+    check(digest(PRIVATE) == priv0 and private_names() == priv_names0,
+          "%s: private volume byte-identical, no new entries" % label)
+
+
+case("Ctrl-C while the boot mounts the private volume")
+make_vendor_fat()
+make_private({"keep.txt": b"mine"})
+pn0, p0 = private_names(), digest(PRIVATE)
+rp2.inject.update(after=0, times=1, exc=KeyboardInterrupt())
+try:
+    b = boot()
+    raised = None
+except KeyboardInterrupt as e:
+    raised = e
+# boot() raised, so take the modules the interrupted boot imported.
+b = Boot()
+b.zv = sys.modules["zeniba_volumes"]
+check(raised is not None, "boot interrupted in the private mount: KeyboardInterrupt propagates")
+guarded_after(b, "boot interrupted in the private mount", pn0, p0)
+down()
+
+for mode in ("read", "write"):
+    case("Ctrl-C at every %s of a public retry" % mode)
+    count = 0
+    for k in range(60):
+        rp2.reset()
+        make_private({"keep.txt": b"mine"})
+        make_vendor_fat()
+        b = boot()
+        b.zv.release_public()
+        if mode == "write":
+            # While released, a host leaves a volume without the layout
+            # directories: the retry creates them.
+            make_vendor_fat({"secrets.py": VENDOR_FILES["secrets.py"]}, ())
+        pn0, p0 = private_names(), digest(PRIVATE)
+        if mode == "read":
+            rp2.inject.update(after=k, times=1, exc=KeyboardInterrupt())
+        else:
+            rp2.interrupt.update(after=k, exc=KeyboardInterrupt(), hits=0)
+        try:
+            b.zv.retry_public(log=lambda s: None)
+            raised = False
+        except KeyboardInterrupt:
+            raised = True
+        rp2.inject.update(after=-1, times=0)
+        rp2.interrupt["after"] = -1
+        label = "retry interrupted at %s %d" % (mode, k)
+        guarded_after(b, label, pn0, p0)
+        if raised:
+            count += 1
+            st = b.zv.retry_public(log=lambda s: None)
+            check(st[0] in (b.zv.MOUNTED, b.zv.CORRUPT), "%s: a second retry gives a defined state (%r)" % (label, st))
+        down()
+        if not raised:
+            break
+    print("     retry interrupted at each of %d %ss" % (count, mode))
+    check(count >= 2, "public retry: interrupted at each of its %d %ss" % (count, mode))
+
+case("Ctrl-C at every write of format_public, through the recovery console")
+outcomes = []
+for k in range(200):
+    rp2.reset()
+    make_private({"keep.txt": b"mine"})
+    make_vendor_fat()
+    b = boot()
+    b.st.save("clock", "weather")
+    pn0, p0 = private_names(), digest(PRIVATE)
+    answers = ["p", "ERASE PUBLIC", "q"]
+    rp2.interrupt.update(after=k, exc=KeyboardInterrupt(), hits=0)
+    try:
+        b.rc.menu(read=lambda prompt="": answers.pop(0), log=lambda s: None)
+        raised = False
+    except KeyboardInterrupt:
+        raised = True
+    rp2.interrupt["after"] = -1
+    label = "format interrupted at write %d" % k
+    guarded_after(b, label, pn0, p0)
+    if raised:
+        check(b.zv.public_state()[0] in (b.zv.UNMOUNTED, b.zv.MOUNTED), "%s: state %r" % (label, b.zv.public_state()))
+        check(b.zv.format_public(b.zv.CONFIRM, log=lambda s: None)[0] == b.zv.MOUNTED,
+              "%s: format_public again succeeds" % label)
+    check((b.st.load()["foreground"], b.st.load()["worker"]) == ("clock", "weather"), "%s: selection intact" % label)
+    down()
+    outcomes.append(k)
+    if not raised:
+        break
+check(len(outcomes) > 5, "format: interrupted at each of its %d writes" % (len(outcomes) - 1))
+
+# ---- the S05 entry contract: release before any mount ----
+case("release_public on a cold boot, before the public mount")
+make_vendor_fat()
+make_private({"keep.txt": b"mine"})
+pn0, p0, d0 = private_names(), digest(PRIVATE), digests()
+down()
+b = fresh()
+for p in [p for _f, p in vfs.mount()]:
+    vfs.umount(p)
+b.zs.mount_boot(log=lambda s: None)
+check(at_system(b) == "none", "cold: before release nothing is at /system (the hazard)")
+st = b.zv.release_public()
+check(st[0] == b.zv.RELEASED and at_system(b) == "placeholder", "cold: release_public installs the placeholder (%r)" % (st,))
+for path in ("/system/wifi.json", "/system/apps/x.py"):
+    check(errno_of(lambda: open(path, "w")) == ENODEV, "cold: open(%r, 'w') refused" % path)
+check(errno_of(lambda: os.mkdir("/system")) is not None, "cold: mkdir /system on the private volume refused")
+check(b.zv.release_public()[0] == b.zv.RELEASED and at_system(b) == "placeholder", "cold: a second release is harmless")
+check(digests() == d0 and private_names() == pn0, "cold: nothing written anywhere, private unchanged")
+check(b.zv.retry_public(log=lambda s: None)[0] == b.zv.MOUNTED, "cold: retry_public mounts the volume afterwards")
+down()
 
 finish("public_mount")

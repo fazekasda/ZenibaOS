@@ -19,19 +19,34 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FIXTURES = ("public_mount", "selection_commit", "recovery_boot")
+FIXTURES = ("public_mount", "selection_commit", "recovery_boot", "import_shadow")
+# import_shadow.py needs the modules frozen into the port, as on the badge:
+# each run builds the unix port with build_frozen.sh from its source copy.
+FROZEN = ("import_shadow",)
 
 # name, fixture that must fail, file, [(old, new), ...]
 MUTANTS = (
     ("format without confirmation", "public_mount", "zeniba_volumes.py",
      [('    if confirm != CONFIRM:\n        raise ValueError("format_public needs %r" % CONFIRM)\n', "")]),
     ("no placeholder at /system", "public_mount", "zeniba_volumes.py",
-     [("            vfs.mount(_Absent(_s[\"state\"]), PUBLIC_ROOT)", "            pass")]),
+     [("            vfs.mount(_PLACEHOLDER, PUBLIC_ROOT)\n            return\n", "            return\n")]),
+    ("transitions unguarded when an exception leaves", "public_mount", "zeniba_volumes.py",
+     [("        return fn(*args)\n    finally:\n        _guard()\n",
+       "        result = fn(*args)\n        _guard()\n        return result\n    finally:\n        pass\n")]),
+    ("boot skips the public guard after an interrupted private mount", "public_mount", "_boot_fat.py",
+     [("try:\n    zeniba_storage.mount_boot()\nfinally:\n", "if True:\n    zeniba_storage.mount_boot()\nif True:\n")]),
+    ("root listed as text", "public_mount", "zeniba_volumes.py",
+     [("        for entry in os.ilistdir(PUBLIC_ROOT.encode()):", "        for entry in os.ilistdir(PUBLIC_ROOT):"),
+      ("            _sane(entry)\n", ""),
+      ("            key = name.encode()\n", "            key = name\n"),
+      ("        mode = kinds.get(name.encode())", "        mode = kinds.get(name)")]),
+    ("root entries not checked", "public_mount", "zeniba_volumes.py",
+     [("            _sane(entry)\n", "")]),
     ("no I/O retry", "public_mount", "zeniba_volumes.py",
      [("    for _ in range(max(1, attempts)):", "    for _ in range(1):")]),
     ("listing trusted without a lookup", "public_mount", "zeniba_volumes.py",
-     [("        for name in LAYOUT_DIRS:\n            try:\n",
-       "        for name in [n for n in LAYOUT_DIRS if n in names]:\n            try:\n")]),
+     [("            key = name.encode()\n            try:\n",
+       "            key = name.encode()\n            if key not in kinds:\n                continue\n            try:\n")]),
     ("boot sector written first", "public_mount", "zeniba_volumes.py",
      [("        held = _BootSectorLast(bdev)\n        vfs.VfsFat.mkfs(held)\n        _check(held.commit())",
        "        vfs.VfsFat.mkfs(bdev)")]),
@@ -50,12 +65,30 @@ MUTANTS = (
      [("    if answer is None or answer.strip() != phrase:", "    if answer is None:")]),
     ("main.py runs apps with a broken public volume", "recovery_boot", "main.py",
      [("if zeniba_volumes.needs_recovery():", "if False:")]),
+    ("boot keeps the default module search order", "import_shadow", "_boot_fat.py",
+     [('sys.path[:] = [".frozen"] + [p for p in sys.path if p != ".frozen"]\n', "")]),
+    ("extensible built-ins not kept in sys.modules", "import_shadow", "_boot_fat.py",
+     [("        sys.modules[_name] = __import__(_name)", "        __import__(_name)")]),
 )
 
 
-def run(upy, src, fakes, name):
-    p = subprocess.run([upy, "-X", "heapsize=96M", os.path.join(HERE, name + ".py"), src, fakes],
-                       cwd=HERE, capture_output=True, text=True, timeout=1800)
+_builds = [0]
+
+
+def run(upy, src, fakes, name, mp=None):
+    if name in FROZEN:
+        if mp is None:
+            return False, "%s needs --mp, the pinned MicroPython tree" % name
+        _builds[0] += 1
+        b = subprocess.run(["sh", os.path.join(HERE, "build_frozen.sh"), mp, src, fakes,
+                            "frozen%d" % _builds[0]], capture_output=True, text=True, timeout=1800)
+        if b.returncode != 0:
+            return False, b.stdout + b.stderr
+        upy = b.stdout.strip().splitlines()[-1]
+        cmd = [upy, "-X", "heapsize=96M", os.path.join(HERE, name + ".py"), src]
+    else:
+        cmd = [upy, "-X", "heapsize=96M", os.path.join(HERE, name + ".py"), src, fakes]
+    p = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=1800)
     out = p.stdout + p.stderr
     return p.returncode == 0 and (name + ": ok") in out.splitlines(), out
 
@@ -65,11 +98,15 @@ def main():
     ap.add_argument("--upy", required=True)
     ap.add_argument("--src", required=True)
     ap.add_argument("--fakes", required=True)
+    ap.add_argument("--mp", help="pinned MicroPython tree with the zeniba-storage variant and mpy-cross, "
+                    "for the frozen-module fixture")
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--log", help="directory for each run's output")
     a = ap.parse_args()
     # The fixtures run with the test directory as working directory.
     a.upy, a.src, a.fakes = (os.path.abspath(x) for x in (a.upy, a.src, a.fakes))
+    if a.mp:
+        a.mp = os.path.abspath(a.mp)
     if a.log:
         a.log = os.path.abspath(a.log)
     failed = []
@@ -85,7 +122,7 @@ def main():
     for name in FIXTURES:
         if a.only and name not in a.only:
             continue
-        ok, out = run(a.upy, a.src, a.fakes, name)
+        ok, out = run(a.upy, a.src, a.fakes, name, a.mp)
         save(name, out)
         print(out)
         print("%s fixture %s" % ("ok  " if ok else "FAIL", name))
@@ -110,7 +147,7 @@ def main():
             else:
                 with open(path, "w") as f:
                     f.write(text)
-                ok, out = run(a.upy, msrc, a.fakes, fixture)
+                ok, out = run(a.upy, msrc, a.fakes, fixture, a.mp)
                 save("mutant " + label, out)
                 fails = [l for l in out.splitlines() if l.startswith("FAIL ")]
                 print("%s mutant %s: %s %s" % ("FAIL" if ok else "ok  ", label, fixture,

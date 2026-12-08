@@ -8,11 +8,23 @@ This page states the behaviour, the interfaces that S04, S05, S06, U01 and U03 b
 
 The S03 image is the S02 image with a new boot path and no C changes. The audit checks this (see [Image audit](#image-audit)).
 
-1. [`_boot_fat.py`](../experiment/volumes/_boot_fat.py), which the rp2 port runs before anything else, mounts the private littlefs at `/` through the unchanged S02 [`zeniba_storage.mount_boot()`](storage.md#boot-mount). An erased partition is formatted, and any other volume that fails to mount is left untouched and unmounted. It then mounts the public FAT read-write at `/system` through [`zeniba_volumes.mount_boot()`](../experiment/volumes/zeniba_volumes.py). Neither call raises.
+1. [`_boot_fat.py`](../experiment/volumes/_boot_fat.py) runs first after `mp_init()`, on every power-on and soft reset, with nothing mounted. Before it mounts anything it makes firmware code win over owner files (see [Firmware code is not shadowed](#firmware-code-is-not-shadowed)). It then mounts the private littlefs at `/` through the unchanged S02 [`zeniba_storage.mount_boot()`](storage.md#boot-mount): an erased partition is formatted, and any other volume that fails to mount is left untouched and unmounted. Last, it mounts the public FAT read-write at `/system` through [`zeniba_volumes.mount_boot()`](../experiment/volumes/zeniba_volumes.py). Neither call raises an `Exception`. The public mount runs in a `finally` clause, so an interrupt during the private mount still leaves `/system` covered before it propagates.
 2. `boot.py` is P08's (C++ allocation mode).
 3. [`main.py`](../experiment/volumes/main.py) checks `zeniba_volumes.needs_recovery()`. If the public volume is unusable it prints the [recovery](#recovery) report and leaves the badge at the REPL; no app runs. Otherwise it loads the boot selection, prints it and runs the P08 lifecycle gate, as the S02 image does, until U01 replaces it with the launcher.
 
-All three files and the modules they import are frozen, so the rp2 port runs them from the firmware partition even when a volume holds a `boot.py` or `main.py` of its own: `pyexec_file_if_exists()` prefers a frozen module.
+All three files and the modules they import are frozen. The rp2 port runs `boot.py` and `main.py` from the firmware partition even when a volume holds files of those names, because `pyexec_file_if_exists()` prefers a frozen module.
+
+### Firmware code is not shadowed
+
+Running the frozen `main.py` is not enough. Its imports, and those of the recovery and settings modules, go through `sys.path`, which `mp_init()` sets to `["", ".frozen", "/lib"]`. `""` is the current directory `/`, which becomes the private littlefs. So `/zeniba_volumes.py` on the private volume would win over the frozen module. The pinned `py/builtinimport.c` also searches the filesystem before an *extensible* built-in (`MP_REGISTER_EXTENSIBLE_MODULE`: `json`, `os`, `time`, `struct`, `errno`, `io` and 15 others), so `/json.py` would win over the built-in `json`. Built-in modules are not entered in `sys.modules` when imported, so a later `import json` searches again.
+
+`_boot_fat.py` closes both gaps while nothing is mounted, when an import can only find frozen or built-in code:
+
+1. It moves `.frozen` to the front of `sys.path`. Any module the firmware freezes then resolves to the firmware copy, now and after the volumes are mounted.
+2. It imports every extensible built-in of the pinned tree and stores each in `sys.modules`, so every later import of those names, by firmware or by an app, finds the built-in. `volumes-boot-tests` greps the pinned `py/`, `extmod/` and `ports/rp2/` for `MP_REGISTER_EXTENSIBLE_MODULE` and fails if `_boot_fat.py` misses one.
+3. It imports `zeniba_storage`, `zeniba_volumes`, `zeniba_settings` and `zeniba_recovery` before calling either mount.
+
+Owner files are not touched. An owner module with a name the firmware does not use still imports from `/` as before. Only names the firmware freezes, and the extensible built-ins, are reserved for it. The P05 loader never uses `sys.path` for app instances ([`zeniba_loader.h`](../firmware/runtime/zeniba_loader.h)), so package imports are unaffected.
 
 ## Public volume
 
@@ -25,28 +37,36 @@ All three files and the modules they import are frozen, so the rp2 port runs the
 | `ASSETS_DIR` | `/system/assets` | Shared assets | S04 defines loading |
 | `WIFI_FILE` | `/system/wifi.json` | The wearer's Wi-Fi configuration, editable over USB | S06 defines its schema and save API |
 
-The boot creates `apps/` and `assets/` when they are missing. It changes nothing else, including a file where a directory is expected: `report()["public_issues"]` names it. S03 never writes `WIFI_FILE`. A vendor volume's `main.py`, `secrets.py`, apps and assets stay byte-identical. The boot mounts and lists the volume without writing, and the vendor layout already has both directories.
+The boot creates `apps/` and `assets/` when they are missing. It changes nothing else, including a file where a directory is expected: `report()["public_issues"]` names it, and `layout_ok()` is false. Such a volume is still `mounted` and needs no recovery: the Wi-Fi file and owner files are usable, and S04 finds no apps. `main.py` prints the issue and the recovery report says the layout needs attention.
+
+Names are handled as bytes. FatFs stores long names in UTF-16, as hosts write them, and the pinned build returns them in code page 437 (`FF_LFN_UNICODE` 0, code page 437), which is not UTF-8. A host-written `café.txt` comes back as `b"caf\x82.txt"`, and `os.listdir("/system")` raises `UnicodeError` on it. The mount lists the root with `os.ilistdir(b"/system")`, so such names are owner files and are preserved like any other. S03 never writes `WIFI_FILE`. A vendor volume's `main.py`, `secrets.py`, apps and assets stay byte-identical. The boot mounts and lists the volume without writing, and the vendor layout already has both directories.
 
 ### Mount policy
 
-`mount_boot()` builds `vfs.VfsFat` over the public partition, mounts it, lists the root and looks up each layout entry. If anything fails it unmounts again. Up to `MOUNT_ATTEMPTS` (3) attempts are made for errors that can clear. It never formats.
+`mount_boot()` builds `vfs.VfsFat` over the public partition, mounts it, lists the root as bytes, checks each root entry and looks up each layout entry. If anything fails it unmounts again. Up to `MOUNT_ATTEMPTS` (3) attempts are made for errors that can clear. It never formats.
 
 | Public partition | State | Retried | Flash writes |
 | --- | --- | --- | --- |
 | A FAT volume that mounts, lists and looks up | `mounted` | | None, unless `apps/` or `assets/` is missing |
 | Read errors that clear within three attempts | `mounted`, reason "mounted on attempt n" | Yes | As above |
 | Read errors on every attempt (`EIO`, `EBUSY`, `ENOMEM`, `MemoryError`), at the boot sector or in the root directory | `unreadable`, reason "I/O error on 3 attempts" | Yes | None |
-| Every byte of the boot sector `0xFF` | `corrupt`, "the partition is erased" | No | None |
-| Boot sector zeroed, as an interrupted `format_public` leaves it | `corrupt`, "the boot sector is blank" | No | None |
-| Unknown data, an invalid BPB, a root directory whose names do not decode (`UnicodeError`) | `corrupt`, with the error | No | None |
+| Owner names in code page 437 (`café.txt` from a host) | `mounted` | | None |
+| Every byte of the boot sector `0xFF` | `corrupt`, "no FAT volume: the boot sector is erased (0xFF), as on a blank partition" | No | None |
+| Boot sector zero, as an interrupted `format_public` leaves it | `corrupt`, "no FAT volume: the boot sector is zero" | No | None |
+| Unknown data or an invalid BPB | `corrupt`, "no FAT volume this firmware can read" | No | None |
+| A root entry no FAT implementation writes: a byte below `0x20`, one of `"*/:<>?\|` or `0x7f` in its name, or a file larger than the partition | `corrupt`, "invalid root entry…" | No | None |
 
-Any state other than `mounted` logs one recovery paragraph to the console. It names the state and reason, says that nothing was written and that private settings are unaffected, and gives the recovery and format commands.
+Any state other than `mounted` logs one recovery paragraph to the console. It names the state and reason, says that this boot wrote nothing to the volume and that private settings are unaffected, and gives the recovery and format commands. The erased and zero reasons describe the boot sector only; the boot reads nothing else to tell them apart.
 
 The root is checked by lookup as well as by listing. The pinned `extmod/vfs_fat.c` ends a directory listing without an error when `f_readdir` fails, so an unreadable root directory lists as empty. A mount check that trusted the listing would then create `apps/` on top of it. A lookup of a missing name reports the I/O error. S04 must not treat a short listing as proof that a folder is absent. Look a name up with `os.stat` before deciding it is missing.
 
+The root-entry check catches a root directory of random bytes, which FatFs lists without error. Before it, such a root mounted and the boot wrote `apps/` into it.
+
 ### Writes never fall through to the private volume
 
-The private volume is mounted at `/`, so with nothing at `/system` a path such as `/system/wifi.json` would resolve into the private littlefs and create a `system` directory there. While the public volume is not mounted (`unreadable`, `corrupt`, `released`, during a format), `zeniba_volumes` mounts a placeholder at `/system` that fails every file operation with `ENODEV` (19): open, listing, stat, mkdir, remove, rename. Imports from `/system` see a missing module. The fixtures check that nothing reaches flash and that the private volume gains no entry.
+The private volume is mounted at `/`, so with nothing at `/system` a path such as `/system/wifi.json` would resolve into the private littlefs and create a `system` directory there. While the public volume is not mounted (`unreadable`, `corrupt`, `released`, `unmounted`, during a format), `zeniba_volumes` mounts a placeholder at `/system` that fails every file operation with `ENODEV` (19): open, listing, stat, mkdir, remove, rename. Imports from `/system` see a missing module. The fixtures check that nothing reaches flash and that the private volume gains no entry.
+
+Every call that changes the mount (`mount_boot`, `retry_public`, `release_public`, `format_public`) runs its work inside `try`/`finally`. The `finally` clause mounts the placeholder unless the FAT this module mounted is in place, before any exception, `KeyboardInterrupt` included, leaves the call. If it finds the state `mounted` with no FAT in place, it sets the state to `unmounted` ("a mount or unmount was interrupted"), so `needs_recovery()` is true. The placeholder is one preallocated object, and mounting it is retried after a collection. The call also holds Ctrl-C off with `micropython.kbd_intr(-1)` while it runs, and restores `kbd_intr(3)` afterwards, so a Ctrl-C typed during a format takes effect at the console afterwards. An interrupt raised inside the work by other means is covered by the `finally` clause, and the fixtures inject one at every read and write. A second interrupt arriving inside the `finally` clause itself is the one case this cannot cover.
 
 Callers should still check before writing:
 
@@ -68,7 +88,7 @@ A power cut or refused write before step 4 completes leaves a partition that doe
 
 ### Release for USB disk mode
 
-`release_public()` unmounts the volume, sets the state `released` and mounts the placeholder, so the firmware cannot write while a host owns the partition. `needs_recovery()` is false for `released`. `retry_public()` mounts it again. The caller must have stopped every guest and closed every public file first. FAT has no journal, and an open file's unflushed data is lost on unmount.
+`release_public()` unmounts the volume if it is mounted, sets the state `released` and leaves the placeholder at `/system`, so the firmware cannot write while a host owns the partition. It is valid from any state, including a cold boot where `zeniba_volumes.mount_boot()` never ran. Without it, a disk-mode boot that mounted only the private volume would have nothing at `/system`, and firmware writes there would land in private storage. A second call is harmless. `needs_recovery()` is false for `released`. `retry_public()` mounts the volume again. The caller must have stopped every guest and closed every public file first. FAT has no journal, and an open file's unflushed data is lost on unmount.
 
 ## Boot selection
 
@@ -100,18 +120,18 @@ A transient read failure is retried, up to three reads. `load()` never repairs o
 
 [`zeniba_recovery`](../experiment/volumes/zeniba_recovery.py) is frozen into the firmware partition. It never depends on a volume. The audit checks that it is flashed below `0x10200000`, and that the image writes nothing into the public or private partitions, so formatting either volume cannot remove it.
 
-- `lines()` / `show()`: the state of both volumes with reasons and any layout issues, plus how to keep files (copy them off in USB disk mode) when public is unusable.
-- `menu(read=input, log=print)`: a console loop. `r` retries the public mount. `p` formats the public volume after the wearer types `ERASE PUBLIC`. `s`, offered only while the private volume is unmounted, formats it after `ERASE PRIVATE`. `q` leaves. Any other answer to a confirmation, including EOF and Ctrl-C, cancels and writes nothing.
+- `lines()` / `show()`: the state of both volumes with reasons and any layout issues. When public is unusable, it also says how to keep its bytes before formatting: in BOOTSEL mode, `picotool save -r 0x10300000 0x10F00000 public.img`.
+- `menu(read=input, log=print)`: a console loop. `r` retries the public mount. `p` formats the public volume after the wearer types `ERASE PUBLIC`. `s`, offered only while the private volume is unmounted, formats it after `ERASE PRIVATE`. `q` leaves. Any other answer to a confirmation, including EOF and Ctrl-C at the prompt, cancels and writes nothing. An interrupt during a retry or format leaves the menu with `/system` covered (above).
 - `retry()`, `format_public(read, log)`, `format_private(read, log)`: the same steps for U01's screen.
 
-USB disk mode itself arrives with S05. The S03 image, like P08 and S02, does not yet enter it: P08's `boot.py` dropped the vendor double-tap `_msc` path. Until S05 lands, the repair-by-copy advice is for the next image, and the bootrom drive with the vendor `with-filesystem` UF2 remains the last resort.
+USB disk mode itself arrives with S05. The S03 image, like P08 and S02, does not yet enter it: P08's `boot.py` dropped the vendor double-tap `_msc` path. The recovery text therefore points to `picotool save` in BOOTSEL mode, which needs no firmware support. The bootrom drive with the vendor `with-filesystem` UF2 remains the last resort.
 
 ## For downstream tasks
 
 | Task | Use | Rules |
 | --- | --- | --- |
-| S04 discovery | `APPS_DIR`, `ASSETS_DIR`, `public_path(rel)`, `public_available()` | Enumerate only when `public_available()`. `public_path()` rejects absolute paths, empty, `.` and `..` components, backslashes and NUL. Look names up with `os.stat` rather than trusting a listing (above). |
-| S05 disk mode | `release_public()`, `retry_public()`, `public_state()`; S02's `zeniba_blockdev` range | Stop guests and close files, then `release_public()`, then export. In the disk-mode boot, call `zeniba_storage.mount_boot()` and skip `zeniba_volumes.mount_boot()`, or release right after it. Writes from the firmware then fail with `ENODEV`. |
+| S04 discovery | `APPS_DIR`, `ASSETS_DIR`, `public_path(rel)`, `public_available()`, `layout_ok()` | Enumerate only when `public_available()`. List with a bytes path, `os.ilistdir(b"/system/apps")`: a text listing raises `UnicodeError` on any code page 437 name and hides the rest. Skip a name that does not decode as UTF-8 or that `public_path()` rejects as a package, and leave it in place; it is an owner file, not corruption. `public_path()` rejects absolute paths, empty, `.` and `..` components, backslashes and NUL. Look names up with `os.stat` rather than trusting a listing (above). |
+| S05 disk mode | `release_public()`, `retry_public()`, `public_state()`; S02's `zeniba_blockdev` range | Normal boot to disk mode: stop guests and close files, then `release_public()`, then export. In a dedicated disk-mode boot, run `_boot_fat.py` as it is, or at least `zeniba_storage.mount_boot()` followed by `release_public()`, before USB starts. Never skip both public calls: with `/` mounted and nothing at `/system`, firmware writes there would land in private storage. After the release, firmware writes to `/system` fail with `ENODEV`. S05 owns everything that keeps the host's view exclusive: stopping guests and the radio, refusing MSC access before the release, flushing and eject. |
 | S06 Wi-Fi | `WIFI_FILE`, `require_public()`, `report()["wifi_file"]` (`present`, `absent`, `unavailable`) | S06 owns the schema and the save semantics. FAT has no atomic replace: a save that must survive power loss needs S06's own ordering, and "flushed" means the file was closed or `flush()`ed after `require_public()` succeeded. Do not create the file unless the wearer saves. The vendor `secrets.py` is left in place. |
 | U01 boot and recovery | `needs_recovery()`, `report()`, `zeniba_settings.load()`, `zeniba_recovery` | Check `needs_recovery()` before launching anything from `/system`. Start the selected worker first, then the foreground. A `default` source means boot with no worker and the launcher. |
 | U03 settings | `zeniba_settings.save()`, `valid_name()` | Save from thread mode with no guest writing the same file. On `OSError`, show the error and keep the previous selection. |
@@ -120,7 +140,13 @@ Calls into `zeniba_volumes` mount, unmount and format the shared VFS table. Make
 
 ## Host tests
 
-`nix build .#checks.x86_64-linux.volumes-boot-tests` builds the pinned tree's unix port with its VFS, FAT and littlefs drivers (the S02 variant). It then runs [`test/run.py`](../experiment/volumes/test/run.py) against the exact frozen sources and the S02 fake `rp2.Flash`. The fake now also models power loss: after k accepted erases or programs, the next one and every later one write nothing and report `-EIO`. In "half done" mode the operation the cut lands on is left half erased or half programmed. It also models transient read failures limited to a block range. Each fixture boots by re-importing the modules, as a soft reset does, unmounting everything and executing the image's `_boot_fat.py`.
+`nix build .#checks.x86_64-linux.volumes-boot-tests` builds the pinned tree's unix port with its VFS, FAT and littlefs drivers (the S02 variant). It then runs [`test/run.py`](../experiment/volumes/test/run.py) against the exact frozen sources and the S02 fake `rp2.Flash`. The fake also models:
+
+- power loss: after k accepted erases or programs, the next one and every later one write nothing and report `-EIO`; in "half done" mode the operation the cut lands on is left half erased or half programmed;
+- transient read failures limited to a block range;
+- an exception such as `KeyboardInterrupt` raised from inside the k-th erase or program.
+
+Each fixture boots by re-importing the modules, as a soft reset does, unmounting everything and executing the image's `_boot_fat.py`. `import_shadow.py` instead runs on a second build of the unix port with the boot modules and fakes frozen in ([`build_frozen.sh`](../experiment/volumes/test/build_frozen.sh)), so module resolution follows the pinned `.frozen` rules.
 
 [`public_mount.py`](../experiment/volumes/test/public_mount.py):
 
@@ -132,6 +158,10 @@ Calls into `zeniba_volumes` mount, unmount and format the shared VFS table. Make
 - **`release_public()`.** Writes are refused, and the retry mounts again.
 - **`format_public`.** Wrong tokens and `ERASE PRIVATE` are refused with nothing written. The confirmed format keeps the private partition, the reserved tail and the selection byte-identical. A format refused part-way by the flash service raises, and a second call formats.
 - **Power lost at every operation of `format_public`,** whole and half done, until a format completes before the cut. The reboot mounts the old volume intact or the new empty one, never a mixture. Otherwise it is `corrupt` with recovery offered, nothing written, and `format_public` repairs it. The private selection is intact in every case.
+- **Code page 437 owner names.** A volume written through the pinned FAT with long names `café.txt`, `apps/Äpfel/main.py` and `assets/résumé.bin` (stored in UTF-16 as a host writes them) mounts with `layout_ok()`, nothing written. Every name and its bytes are preserved across two boots. The test also confirms that a text listing raises `UnicodeError` on the pinned build.
+- **Garbage root directory.** A root sector of random bytes is `corrupt` ("invalid root entry"), with nothing written.
+- **Ctrl-C.** A `KeyboardInterrupt` raised at the first private read of a boot propagates, with the placeholder at `/system`. Raised at every read of a public retry, and at every write of a retry that creates the layout, `/system` holds the FAT or the placeholder afterwards. Raised at every write of `format_public` started from `zeniba_recovery.menu()`, the same holds, and a second format succeeds. After each, writes under `/system` are refused unless the FAT is in place, the private partition is byte-identical, it has no new entries, and the selection loads.
+- **Cold release (the S05 entry contract).** With only the private volume mounted, nothing is at `/system` (the hazard). `release_public()` installs the placeholder, writes to `/system/wifi.json` and `/system/apps/x.py` are refused, a second release is harmless, nothing is written anywhere, and `retry_public()` mounts the volume afterwards.
 
 [`selection_commit.py`](../experiment/volumes/test/selection_commit.py):
 
@@ -149,10 +179,21 @@ Calls into `zeniba_volumes` mount, unmount and format the shared VFS table. Make
 - Persistent public read errors go to recovery, and a retry from the menu mounts every file once they clear.
 - With both volumes unusable (legacy private and corrupt public), recovery runs. The private format is offered and cancels. Formatting public leaves the legacy private bytes alone, and formatting private after `ERASE PRIVATE` leaves public alone. After that the next boot runs the app path.
 
-`run.py` then builds 11 mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail:
+[`import_shadow.py`](../experiment/volumes/test/import_shadow.py) runs on the frozen build. The private volume holds same-name modules, at `/` and in `/lib`, for the boot and recovery modules, `zeniba_p08`, `main`, `boot`, `_boot_fat` and 15 extensible built-ins. Each records that it ran. It also holds one owner module with its own name. The boot runs as the rp2 port runs it: `sys.path` as `mp_init()` leaves it, nothing mounted, the frozen `_boot_fat.py`, then `main.py`'s code. Then:
+
+- no owner module runs, on the app path, on the recovery path and after a second soft reset;
+- every firmware module is the frozen one and `json` and `os` are the built-ins, including on imports made after the boot;
+- the owner files are byte-identical and still listed, and the owner module with its own name imports;
+- a control on the same port shows the hazard is real: with the default path and the private volume mounted, `import zeniba_settings` and `import json` run the owner's files.
+
+`run.py` then builds 17 mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. The two `import_shadow` mutants each rebuild the frozen port.
 
 - format without the confirmation check;
 - no placeholder at `/system`;
+- transitions that restore `/system` only when no exception leaves;
+- a boot that skips the public mount after an interrupted private mount;
+- the root listed as text;
+- root entries not checked;
 - no I/O retry;
 - layout entries checked only from the listing;
 - the boot sector written first;
@@ -161,7 +202,9 @@ Calls into `zeniba_volumes` mount, unmount and format the shared VFS table. Make
 - a malformed selection rewritten on load;
 - a selection read not retried;
 - recovery accepting any answer;
-- `main.py` running apps with a broken public volume.
+- `main.py` running apps with a broken public volume;
+- the boot keeping the default module search order;
+- extensible built-ins imported but not kept in `sys.modules`.
 
 A pattern that no longer matches exactly once fails the run, so a refactor cannot silently retire a mutant.
 
@@ -169,11 +212,12 @@ The S02 `storage-boot-tests` run on the extended fake unchanged, since the new c
 
 ### Results
 
-From a run of the check on the build host, 8 December 2026:
+From a run of the check on the build host, 8 December 2026, on the fixes for the review of `e9a4aac`:
 
 ```
-public_mount: 234 checks, ok
-  transient: mounted on attempt 3 after 2 failed reads; garbage root directory: corrupt (UnicodeError), 0 writes
+public_mount: 391 checks, ok
+  transient: mounted on attempt 3 after 2 failed reads; garbage root directory: corrupt (invalid root entry), 0 writes
+  Ctrl-C: at each of 2 reads and 8 writes of a retry, and each of 16 writes of format_public from the menu
   format cut outcomes (k: cut before the k-th erase or program, h: left half done):
     0:old 1-7:corrupt 8-15:new 16:no cut
     0h-7h:corrupt 8h-10h:new 11h:corrupt 12h-14h:new 15h:corrupt 16h:no cut
@@ -181,7 +225,9 @@ selection_commit: 177 checks, ok
   inline save:     0:old 1:old 2:old 3:no cut         0h:old 1h:old 2h:new 3h:no cut
   erasing save:    0-4:old 5:no cut                   0h-3h:old 4h:new 5h:no cut
 recovery_boot: 28 checks, ok
-mutants: 11 of 11 fail their fixture
+import_shadow: 22 checks, ok (frozen build)
+extensible built-ins of the pinned tree: 21, all preloaded by _boot_fat.py
+mutants: 17 of 17 fail their fixture
 ```
 
 In the format sweep, cut 0 lands on the zeroing of the boot sector and leaves the old volume whole, 1 to 7 lie inside `mkfs` before the boot sector is written, and 8 on are the layout directories on the new volume. A half-done write there (11h, 15h) leaves a FAT that reports a corrupt root directory on the next boot, which recovery repairs. In the save sweeps the record is small enough that littlefs keeps it inline: the commit is the third program of the inline save, and the save that erases a block (found after two saves) commits on its fifth operation.
@@ -196,12 +242,12 @@ In the format sweep, cut 0 lands on the zeroing of the boot sector and leaves th
 - recovery availability: every main-flash UF2 block lies in the firmware partition, none in the public or private partitions, and the frozen names `zeniba_recovery.py`, `zeniba_volumes.py`, `main.py` and `_boot_fat.py` and the recovery texts are in the flashed firmware bytes;
 - no C change: every flash-service and port symbol (`zf_*`, `rp2_flash_*`, `tud_msc_*`, `msc_*`, the masked section and the lockout) has S02's size, and static SRAM is unchanged.
 
-For the image built on 8 December 2026 from `main` at `79a07a7` with this change, the UF2 SHA-256 was `53a9c3c27f5b9dc77be3edca79ac2ae70f8ae5cdce83f5b830f7c95ef9759b49` (3,041,280 bytes) and the audit passed 36 checks:
+For the image built on 8 December 2026 from `main` at `79a07a7` with this change and the fixes for the review of `e9a4aac`, the UF2 SHA-256 was `f987b2172d1155982e3391249f781522bff18db309c14e63c72d60361c5fc91f` (3,044,864 bytes) and the audit passed 36 checks:
 
 | Quantity | S02 | S03 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,510,728 B | 1,520,340 B | +9,612 B (frozen bytecode, `.rodata` +9,600) |
-| Firmware partition free | | 576,812 B | |
+| Firmware partition use | 1,510,728 B | 1,521,956 B | +11,228 B (frozen bytecode, `.rodata` +11,216) |
+| Firmware partition free | | 575,196 B | |
 | `.text`, `.data`, `.bss` | | | unchanged |
 | Static SRAM | 229,932 B | 229,932 B | 0 |
 | Flash-service and port symbols compared | | 82 | all the same size |
@@ -212,7 +258,7 @@ Rebuild and compare before any bench run; any change under `firmware/` or `exper
 
 ```sh
 nix build .#tufty2350-s03-volumes                       # image; fails on a layout violation
-nix build .#checks.x86_64-linux.volumes-boot-tests      # fixtures and mutants
+nix build .#checks.x86_64-linux.volumes-boot-tests      # fixtures, the frozen-port import fixture and mutants
 nix build .#checks.x86_64-linux.tufty2350-s03-volumes   # artifact audit against S02
 nix build .#checks.x86_64-linux.storage-boot-tests      # S02 boot mount on the extended fake
 nix flake check                                         # everything
@@ -229,9 +275,10 @@ mkdir -p /tmp/s03/src /tmp/s03/fakes
 cp experiment/volumes/_boot_fat.py experiment/volumes/main.py experiment/volumes/zeniba_*.py \
    experiment/storage/zeniba_storage.py /tmp/s03/src/
 nix develop -c python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h /tmp/s03/fakes/_zeniba_flash.py
-cp experiment/storage/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py /tmp/s03/fakes/
+cp experiment/storage/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py \
+   experiment/volumes/test/fake/shadowlog.py /tmp/s03/fakes/
 nix develop -c python3 experiment/volumes/test/run.py --upy /tmp/mp/ports/unix/build-zeniba-storage/micropython \
-   --src /tmp/s03/src --fakes /tmp/s03/fakes [--only public_mount]
+   --mp /tmp/mp --src /tmp/s03/src --fakes /tmp/s03/fakes [--only public_mount]
 ```
 
 ## Bench procedure (not run)
@@ -248,11 +295,13 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 | Question | Status |
 | --- | --- |
 | The boot path runs on the RP2350 port: frozen `_boot_fat.py`, the placeholder VFS object at `/system`, the FAT mounted read-write | Host fixtures on the pinned tree's VFS and drivers, audited image; not run |
+| `kbd_intr(-1)` holds a Ctrl-C typed over USB serial during a mount or format, and it is delivered afterwards | Host only (interrupts injected through the flash fake) |
+| Module resolution with owner files on `/` | Pinned unix port with the modules frozen; not run on the rp2 port |
 | Time to mount and list the public volume, and three attempts on a failing one | Not measured. The fixtures use a fake with 300 µs per flash operation. |
 | Power loss during a selection save on real NOR (partial erase or program, brown-out) | Modelled as half-done operations; not observed |
 | Power loss during `format_public` | Modelled; not observed |
 | Recovery console reachable over USB serial with both volumes unusable | Host only |
-| Flash use of the frozen S03 modules | Measured on the linked image: +9,612 bytes |
+| Flash use of the frozen S03 modules | Measured on the linked image: +11,228 bytes |
 
 ## Limitations
 
@@ -260,3 +309,14 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 - Recovery is a console interface; the on-screen recovery is U01's.
 - `format_public` creates a volume with `VfsFat.mkfs` defaults (FAT12 at 4 KiB sectors, no label), the same as the vendor's in-firmware format.
 - The selection names packages; it does not check that they exist.
+
+## Review of `e9a4aac`
+
+Four blocking findings, fixed host-only:
+
+- **Code page 437 names.** A healthy FAT with a host-written `café.txt` was classified `corrupt`, because the text listing raised `UnicodeError`. The mount now lists the root as bytes and keeps such names as owner files. Corruption is now judged from root entries no FAT implementation writes, which also keeps a random root sector out of use. The S04 guidance now says to list with bytes paths.
+- **Interrupts.** A `KeyboardInterrupt` in a retry or format, after `/system` had been unmounted, left the private volume exposed under `/system`. Every transition now restores the FAT or the placeholder in a `finally` clause and holds Ctrl-C off while it runs. The boot runs the public mount even when the private mount is interrupted.
+- **Shadowed imports.** Owner files on `/` with the names of frozen modules or extensible built-ins won over the firmware on the rp2 search path. `_boot_fat.py` now puts `.frozen` first and keeps every extensible built-in in `sys.modules` before mounting anything. A frozen-port fixture proves it, and its control shows the hazard.
+- **Disk-mode handoff.** The S05 guidance allowed skipping the public calls in a disk-mode boot, which leaves nothing at `/system`. `release_public()` is now documented and tested as the cold-boot entry: it installs the placeholder from any state. S05 still owns MSC exclusivity.
+
+Also changed: the recovery reasons say what one boot sector shows rather than claiming a whole partition is erased. `layout_ok()` separates a mounted volume with layout issues from a fully usable one. The recovery text gives a backup path available today, `picotool save` in BOOTSEL mode, instead of the S05 disk mode.

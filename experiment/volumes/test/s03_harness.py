@@ -124,10 +124,15 @@ def raw_files(dev_fs_type, offset, size, files, dirs=()):
         vfs.VfsLfs2.mkfs(bdev, progsize=256)
         fs = vfs.VfsLfs2(bdev, progsize=256)
     vfs.mount(fs, "/make")
+
+    def at(name):
+        # Bytes names are written as they are (code page 437 on FAT).
+        return (b"/make/" if isinstance(name, bytes) else "/make/") + name
+
     for d in dirs:
-        os.mkdir("/make/" + d)
+        os.mkdir(at(d))
     for name, data in files.items():
-        with open("/make/" + name, "wb") as f:
+        with open(at(name), "wb") as f:
             f.write(data)
     vfs.umount("/make")
     return bdev
@@ -220,3 +225,34 @@ def case(name, private=True):
     rp2.reset()
     if private:
         make_private()
+
+
+def at_system(b):
+    """What is mounted at /system: "fat" (the volume zeniba_volumes
+    mounted), "placeholder", "none" (writes would reach the private volume)
+    or "other"."""
+    fs = None
+    for f, p in vfs.mount():
+        if p == "/system":
+            fs = f
+    if fs is None:
+        return "none"
+    if fs is b.zv._PLACEHOLDER:
+        return "placeholder"
+    if b.zv.public_available():
+        return "fat"
+    return "other"
+
+
+def owner_names(path=b"/system"):
+    """Every entry under a mounted directory tree, as bytes, with sizes."""
+    out = []
+    for entry in os.ilistdir(path):
+        name, kind = entry[0], entry[1]
+        full = path + b"/" + name
+        if kind == 0x4000:
+            out.append((full, "dir"))
+            out.extend(owner_names(full))
+        else:
+            out.append((full, read(full)))
+    return sorted(out)

@@ -68,8 +68,8 @@ d0 = digests()
 check(b.public[0] == b.zv.CORRUPT and not run_main(), "corrupt: main.py shows recovery and runs no app")
 check(digests() == d0, "corrupt: main.py and recovery wrote nothing")
 lines = b.rc.lines()
-check(any("corrupt" in l for l in lines) and any("USB disk mode" in l for l in lines),
-      "corrupt: the report names the state and the USB repair path (%r)" % (lines,))
+check(any("corrupt" in l for l in lines) and any("picotool save" in l for l in lines),
+      "corrupt: the report names the state and how to save the partition first (%r)" % (lines,))
 
 # Anything but the phrase cancels and writes nothing.
 log = []

@@ -6,28 +6,39 @@
 # The public partition (flash 0x300000, 12 MiB) holds the wearer's files:
 # apps/, assets/ and the USB-editable Wi-Fi file. It is mounted read-write at
 # PUBLIC_ROOT. This module never formats it on its own. A volume that does
-# not mount, or mounts but cannot be listed, stays unmounted, the state says
+# not mount, or mounts but cannot be read, stays unmounted, the state says
 # why, and the firmware-resident recovery (zeniba_recovery) takes over.
 # Formatting needs format_public(CONFIRM), which leaves the private
 # partition alone.
 #
-# While the public volume is not mounted, a placeholder that refuses every
-# operation with ENODEV is mounted at PUBLIC_ROOT. Without it a path under
+# PUBLIC_ROOT always holds either the public FAT or a placeholder that
+# refuses every operation with ENODEV. Without the placeholder a path under
 # PUBLIC_ROOT would fall through to the private littlefs on "/", and a write
-# meant for the public volume would land in private storage.
+# meant for the public volume would land in private storage. Every call that
+# mounts, unmounts or formats restores this in a finally clause before any
+# exception, KeyboardInterrupt included, leaves it, and holds Ctrl-C off
+# while it runs (micropython.kbd_intr), so an interrupt arrives afterwards.
+#
+# Names on the volume are handled as bytes. FatFs returns long names in code
+# page 437, which is not UTF-8: a host-written "café.txt" comes back as
+# b"caf\x82.txt", and a text listing raises UnicodeError on it. Such names
+# are owner files, not corruption.
 #
 # Shared interface (docs/volumes.md):
 #   PUBLIC_ROOT, APPS_DIR, ASSETS_DIR, WIFI_FILE   canonical locations
-#   mount_boot(log)        boot mount with retries; never raises
+#   mount_boot(log)        boot mount with retries; never raises an Exception
 #   public_state()         (state, reason)
 #   report()               dict for the launcher and recovery screen
 #   needs_recovery()       True when the public volume is unusable
-#   retry_public(log)      mount again after a failure; never raises
-#   release_public()       unmount for exclusive USB disk mode (S05)
+#   layout_ok()            mounted, and apps/ and assets/ are directories
+#   retry_public(log)      mount again after a failure
+#   release_public()       unmount for exclusive USB disk mode (S05); also
+#                          valid before any mount
 #   format_public(CONFIRM) erase the public volume after confirmation
 #   public_available(), require_public()     guards before a public write
 #   private_available(), require_private()   guards before a private write
 #   public_path(rel)       PUBLIC_ROOT-relative path, escapes rejected
+import gc
 import os
 import vfs
 
@@ -35,6 +46,11 @@ import rp2
 from _zeniba_flash import PUBLIC_BYTES, PUBLIC_OFFSET, STORAGE_OFFSET, SECTOR_BYTES
 
 import zeniba_storage
+
+try:
+    from micropython import kbd_intr as _kbd_intr
+except ImportError:  # pragma: no cover
+    _kbd_intr = None
 
 PUBLIC_ROOT = "/system"
 APPS_DIR = PUBLIC_ROOT + "/apps"
@@ -51,7 +67,7 @@ MOUNTED = "mounted"
 UNREADABLE = "unreadable"  # I/O errors on every attempt: may be transient
 CORRUPT = "corrupt"  # no FAT volume, or one this firmware cannot read
 RELEASED = "released"  # unmounted on purpose for USB disk mode
-UNMOUNTED = "unmounted"  # not attempted yet, or a format is in progress
+UNMOUNTED = "unmounted"  # not attempted yet, interrupted, or formatting
 
 CONFIRM = "ERASE PUBLIC"
 MOUNT_ATTEMPTS = 3
@@ -60,25 +76,22 @@ ENOENT = 2
 EIO = 5
 ENODEV = 19
 EINVAL = 22
+S_IFDIR = 0x4000
 
 _s = {"state": UNMOUNTED, "reason": "not attempted", "attempts": 0, "created": [], "issues": [], "fs": None}
 
 RECOVERY = (
     "ZenibaOS: the public volume (flash 0x%x, %d KiB) is %s: %s. Apps, assets "
-    "and the Wi-Fi file are unavailable; nothing was written to it. Private "
-    "settings are separate and unaffected. Recovery: `import zeniba_recovery; "
-    "zeniba_recovery.menu()`. To repair from a computer, copy the files off "
-    "in USB disk mode and back on. Formatting erases every file on the public "
-    "volume and needs `zeniba_volumes.format_public(%r)`."
+    "and the Wi-Fi file are unavailable, and this boot wrote nothing to the "
+    "volume. Private settings are separate and unaffected. Recovery: `import "
+    "zeniba_recovery; zeniba_recovery.menu()`. Formatting erases every file "
+    "on the public volume and needs `zeniba_volumes.format_public(%r)`."
 )
 
 
 class _Absent:
     """Mounted at PUBLIC_ROOT while the public volume is not: every file
     operation fails with ENODEV instead of reaching the private volume."""
-
-    def __init__(self, why):
-        self.why = why
 
     def mount(self, readonly, mkfs):
         pass
@@ -103,6 +116,10 @@ class _Absent:
         return ""
 
 
+# Allocated once, so restoring it needs no new object.
+_PLACEHOLDER = _Absent()
+
+
 def _set(state, reason):
     _s["state"] = state
     _s["reason"] = reason
@@ -124,18 +141,56 @@ def _bdev():
 
 
 def _unmount():
+    """Unmounts whatever is at PUBLIC_ROOT. Only the guarded calls below use
+    it; their finally clause puts the placeholder back."""
+    _s["fs"] = None
     if _at(PUBLIC_ROOT) is not None:
         vfs.umount(PUBLIC_ROOT)
+
+
+def _guard():
+    """Leaves the FAT or the placeholder at PUBLIC_ROOT. Called from the
+    finally clause of every transition."""
+    fs = _at(PUBLIC_ROOT)
+    if fs is not None and (fs is _PLACEHOLDER or fs is _s["fs"]):
+        return
+    if fs is not None:
+        # Not ours: a half-finished mount of a FAT that was never recorded.
+        try:
+            vfs.umount(PUBLIC_ROOT)
+        except Exception:
+            pass
     _s["fs"] = None
+    if _s["state"] == MOUNTED:
+        _set(UNMOUNTED, "a mount or unmount was interrupted")
+    for _ in range(3):
+        try:
+            vfs.mount(_PLACEHOLDER, PUBLIC_ROOT)
+            return
+        except OSError:
+            if _at(PUBLIC_ROOT) is not None:
+                return
+        except Exception:
+            pass
+        gc.collect()
 
 
-def _absent():
-    """Puts the placeholder at PUBLIC_ROOT if nothing is mounted there."""
+def _guarded(fn, *args):
+    """Runs a transition with Ctrl-C held off, and always ends with the FAT
+    or the placeholder at PUBLIC_ROOT, before any exception leaves."""
+    held = False
+    if _kbd_intr is not None:
+        try:
+            _kbd_intr(-1)
+            held = True
+        except Exception:
+            pass
     try:
-        if _at(PUBLIC_ROOT) is None:
-            vfs.mount(_Absent(_s["state"]), PUBLIC_ROOT)
-    except Exception:
-        pass
+        return fn(*args)
+    finally:
+        _guard()
+        if held:
+            _kbd_intr(3)
 
 
 def _errno(e):
@@ -203,28 +258,60 @@ def _boot_sector(bdev):
     return buf if ret is None or ret == 0 else None
 
 
+# Bytes no FAT driver writes into a short or long name (FatFs, Windows,
+# macOS and Linux reject them), besides the control characters below 0x20.
+_FORBIDDEN = b'"*/:<>?\\|\x7f'
+
+
+class _Corrupt(Exception):
+    pass
+
+
+def _sane(entry):
+    """Rejects a root entry that no FAT implementation could have written:
+    a name with a control or forbidden byte, or a file larger than the
+    partition. Code page 437 bytes 0x80-0xFF are valid owner names."""
+    name = entry[0]
+    if not name or name in (b".", b".."):
+        raise _Corrupt("invalid root entry %r" % (name,))
+    for c in name:
+        if c < 0x20 or c in _FORBIDDEN:
+            raise _Corrupt("invalid root entry name %r" % (name,))
+    if len(entry) > 3 and entry[3] > PUBLIC_BYTES:
+        raise _Corrupt("root entry %r larger than the partition (%d bytes)" % (name, entry[3]))
+
+
 def _mount_once():
-    """Mounts and lists the volume. On failure leaves nothing mounted and
+    """Mounts the volume, reads the whole root directory as bytes and looks
+    up the layout entries. On failure leaves nothing of its own mounted and
     raises. Reads only."""
     bdev = _bdev()
     fs = vfs.VfsFat(bdev)
     vfs.mount(fs, PUBLIC_ROOT)
     try:
-        names = os.listdir(PUBLIC_ROOT)
-        # The FAT listing stops without an error when a directory sector
-        # cannot be read, so an unreadable root lists as empty. A lookup
-        # does report the error: stat every layout entry, present or not.
+        # Bytes, so code page 437 names are returned as they are.
         kinds = {}
+        for entry in os.ilistdir(PUBLIC_ROOT.encode()):
+            _sane(entry)
+            kinds[entry[0]] = entry[1]
+        # The FAT listing stops without an error when a directory sector
+        # cannot be read, so an unreadable root lists as short or empty. A
+        # lookup does report the error: stat every layout entry, present or
+        # not.
         for name in LAYOUT_DIRS:
+            key = name.encode()
             try:
-                kinds[name] = os.stat(PUBLIC_ROOT + "/" + name)[0] & 0x4000
+                mode = os.stat(PUBLIC_ROOT + "/" + name)[0]
             except OSError as e:
                 if e.errno != ENOENT:
                     raise
+                if key in kinds:
+                    raise OSError(EIO)
                 continue
-            if name not in names:
+            if key not in kinds:
                 # Found by lookup but missing from the listing.
                 raise OSError(EIO)
+            kinds[key] = mode
     except BaseException:
         try:
             vfs.umount(PUBLIC_ROOT)
@@ -232,17 +319,18 @@ def _mount_once():
             pass
         raise
     _s["fs"] = fs
-    return bdev, names, kinds
+    return kinds
 
 
-def _layout(names, kinds):
+def _layout(kinds):
     """Creates the missing layout directories. Leaves every existing entry
     as it is, including a file where a directory is expected."""
     created, issues = [], []
     for name in LAYOUT_DIRS:
         path = PUBLIC_ROOT + "/" + name
-        if name in names:
-            if not kinds.get(name):
+        mode = kinds.get(name.encode())
+        if mode is not None:
+            if not mode & S_IFDIR:
                 issues.append("%s is a file, not a directory; left unchanged" % path)
             continue
         try:
@@ -261,17 +349,15 @@ def _attempt(attempts):
         _s["attempts"] += 1
         try:
             _unmount()
-            bdev, names, kinds = _mount_once()
-        except BaseException as e:
-            if isinstance(e, KeyboardInterrupt):
-                raise
+            kinds = _mount_once()
+        except Exception as e:
             kind = _classify(e)
             last = (kind, e)
             if kind == CORRUPT:
                 break
             continue
         _set(MOUNTED, "" if _s["attempts"] == 1 else "mounted on attempt %d" % _s["attempts"])
-        _layout(names, kinds)
+        _layout(kinds)
         return True
     kind, e = last
     reason = repr(e)
@@ -280,9 +366,9 @@ def _attempt(attempts):
         try:
             bs = _boot_sector(_bdev())
             if bs == b"\xff" * SECTOR_BYTES:
-                reason = "the partition is erased, no FAT volume"
+                reason = "no FAT volume: the boot sector is erased (0xFF), as on a blank partition"
             elif bs == bytes(SECTOR_BYTES):
-                reason = "the boot sector is blank, as an interrupted format_public leaves it"
+                reason = "no FAT volume: the boot sector is zero, as an interrupted format_public leaves it"
         except Exception:
             pass
     elif kind == UNREADABLE:
@@ -295,9 +381,7 @@ def _recovery_text():
     return RECOVERY % (PUBLIC_OFFSET, PUBLIC_BYTES // 1024, _s["state"], _s["reason"], CONFIRM)
 
 
-def mount_boot(log=print, attempts=MOUNT_ATTEMPTS):
-    """Mounts the public volume at PUBLIC_ROOT. Retries I/O failures up to
-    `attempts` times, never formats, never raises. Returns public_state()."""
+def _mount_boot(log, attempts):
     _s["created"], _s["issues"] = [], []
     try:
         ok = _attempt(attempts)
@@ -305,7 +389,6 @@ def mount_boot(log=print, attempts=MOUNT_ATTEMPTS):
         _set(UNREADABLE, "boot mount failed: %r" % (e,))
         ok = False
     if not ok:
-        _absent()
         try:
             log(_recovery_text())
         except Exception:
@@ -313,42 +396,44 @@ def mount_boot(log=print, attempts=MOUNT_ATTEMPTS):
     return public_state()
 
 
+def mount_boot(log=print, attempts=MOUNT_ATTEMPTS):
+    """Mounts the public volume at PUBLIC_ROOT. Retries I/O failures up to
+    `attempts` times and never formats. Raises nothing but an interrupt.
+    Returns public_state()."""
+    return _guarded(_mount_boot, log, attempts)
+
+
 def retry_public(log=print, attempts=MOUNT_ATTEMPTS):
-    """Mounts again after a failure, e.g. from the recovery screen. A
-    mounted volume is left as it is. Never raises."""
+    """Mounts again after a failure or a release, e.g. from the recovery
+    screen. A mounted volume is left as it is."""
     if public_available():
         return public_state()
-    try:
-        _unmount()
-    except Exception:
-        pass
-    return mount_boot(log=log, attempts=attempts)
+    return _guarded(_mount_boot, log, attempts)
 
 
-def release_public():
-    """Unmounts the public volume so USB disk mode can export the partition
-    exclusively (S05). The caller stops every guest and closes every file
-    first: FAT has no journal, and an open file's unflushed data is lost.
-    Afterwards public writes fail with ENODEV until the next boot or
-    retry_public(). Returns public_state()."""
+def _release():
     _unmount()
     _set(RELEASED, "released for USB disk mode")
-    _absent()
     return public_state()
 
 
-def format_public(confirm, log=print):
-    """Erases the public volume and creates an empty FAT with the layout
-    directories. Destroys every file on it; confirm must be CONFIRM. Touches
-    only the public partition. Raises on failure with the state CORRUPT and
-    the placeholder mounted; safe to call again."""
-    if confirm != CONFIRM:
-        raise ValueError("format_public needs %r" % CONFIRM)
+def release_public():
+    """Unmounts the public volume, or confirms it was never mounted, and
+    leaves the placeholder at PUBLIC_ROOT, so USB disk mode can export the
+    partition exclusively (S05). Valid from any state, including before
+    mount_boot(). The caller stops every guest and closes every public file
+    first: FAT has no journal, and an open file's unflushed data is lost.
+    Afterwards public writes fail with ENODEV until the next boot or
+    retry_public(). Returns public_state()."""
+    return _guarded(_release)
+
+
+def _format():
     _unmount()
     _set(UNMOUNTED, "format_public in progress")
-    # Nothing may write under PUBLIC_ROOT while the format runs.
-    _absent()
     try:
+        # Nothing may write under PUBLIC_ROOT while the format runs.
+        vfs.mount(_PLACEHOLDER, PUBLIC_ROOT)
         bdev = _bdev()
         # Invalidate the old volume first, then build the new one with its
         # boot sector written last.
@@ -357,15 +442,28 @@ def format_public(confirm, log=print):
         vfs.VfsFat.mkfs(held)
         _check(held.commit())
         _unmount()
-        bdev, names, kinds = _mount_once()
-    except Exception as e:
+        kinds = _mount_once()
+    except BaseException as e:
         _s["fs"] = None
-        _set(CORRUPT, "format_public failed: %r" % (e,))
-        _absent()
+        if isinstance(e, Exception):
+            _set(CORRUPT, "format_public failed: %r" % (e,))
+        else:
+            _set(UNMOUNTED, "format_public interrupted: %r" % (e,))
         raise
     _set(MOUNTED, "formatted by format_public")
-    _layout(names, kinds)
+    _layout(kinds)
     return public_state()
+
+
+def format_public(confirm, log=print):
+    """Erases the public volume and creates an empty FAT with the layout
+    directories. Destroys every file on it; confirm must be CONFIRM. Touches
+    only the public partition. Raises on failure with the state CORRUPT (or
+    UNMOUNTED if interrupted) and the placeholder mounted; safe to call
+    again."""
+    if confirm != CONFIRM:
+        raise ValueError("format_public needs %r" % CONFIRM)
+    return _guarded(_format)
 
 
 def public_state():
@@ -375,6 +473,13 @@ def public_state():
 def public_available():
     fs = _s["fs"]
     return _s["state"] == MOUNTED and fs is not None and _at(PUBLIC_ROOT) is fs
+
+
+def layout_ok():
+    """True when the volume is available and apps/ and assets/ exist as
+    directories. A mounted volume with a layout issue still serves the
+    Wi-Fi file and owner files; S04 finds no apps in it."""
+    return public_available() and not _s["issues"]
 
 
 def require_public():
@@ -426,6 +531,7 @@ def report():
         "public_attempts": _s["attempts"],
         "public_created": list(_s["created"]),
         "public_issues": list(_s["issues"]),
+        "public_layout_ok": layout_ok(),
         "private": p[0],
         "private_reason": p[1],
         "wifi_file": wifi_file_state(),

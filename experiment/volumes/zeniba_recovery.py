@@ -22,11 +22,14 @@ def lines(rep=None):
                                               ", " + r["public_reason"] if r["public_reason"] else ""))
     out.append("private volume (/): %s%s" % (r["private"],
                                              ", " + r["private_reason"] if r["private_reason"] else ""))
+    if r["public"] == zv.MOUNTED and not r["public_layout_ok"]:
+        out.append("The public volume is usable, but its layout needs attention:")
     for issue in r["public_issues"]:
         out.append("  " + issue)
     if r["public"] not in (zv.MOUNTED, zv.RELEASED):
         out.append("Apps, assets and the Wi-Fi file are unavailable until the public volume mounts.")
-        out.append("To keep its files, copy them off in USB disk mode and repair them on a computer.")
+        out.append("To keep its files before formatting, save the partition from a computer: in "
+                   "BOOTSEL mode, `picotool save -r 0x10300000 0x10F00000 public.img`.")
     return out
 
 
