@@ -14,7 +14,7 @@
 #            No C changes: the flash service, layout and port patches are
 #            S02's. The build fails if the ELF or any UF2 block leaves its
 #            partition.
-# bootTests: the four S03 fixtures and seventeen mutants on the pinned
+# bootTests: the four S03 fixtures and twenty-one mutants on the pinned
 #            unix port's VFS, FAT and littlefs, against the S02 fake
 #            rp2.Flash with power-cut, transient-read and interrupt
 #            injection; import_shadow.py runs on a build of the port with
@@ -140,7 +140,7 @@ let
       for t in public_mount selection_commit recovery_boot import_shadow; do
         grep -qx "ok   fixture $t" test-log
       done
-      test "$(grep -c '^ok   mutant ' test-log)" -eq 17
+      test "$(grep -c '^ok   mutant ' test-log)" -eq 21
       grep -qx 's03 host tests: ok' test-log
       runHook postBuild
     '';

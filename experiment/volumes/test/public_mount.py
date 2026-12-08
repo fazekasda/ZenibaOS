@@ -13,6 +13,7 @@ from s03_harness import (
 )
 import sys
 import vfs
+import s03_harness as harness
 from s03_harness import Boot
 import rp2
 
@@ -384,6 +385,8 @@ b = Boot()
 b.zv = sys.modules["zeniba_volumes"]
 check(raised is not None, "boot interrupted in the private mount: KeyboardInterrupt propagates")
 guarded_after(b, "boot interrupted in the private mount", pn0, p0)
+check(at_system(b) == "fat" and public_files(VENDOR_FILES) == VENDOR_FILES,
+      "boot interrupted in the private mount: the public volume is still mounted (%s)" % at_system(b))
 down()
 
 for mode in ("read", "write"):
@@ -454,6 +457,170 @@ for k in range(200):
 check(len(outcomes) > 5, "format: interrupted at each of its %d writes" % (len(outcomes) - 1))
 
 # ---- the S05 entry contract: release before any mount ----
+# ---- the canonical names with FAT case semantics ----
+
+
+def entries(path=b"/system"):
+    return sorted((e[0], e[1]) for e in os.ilistdir(path))
+
+
+for apps, assets in ((b"Apps", b"Assets"), (b"APPS", b"ASSETS"), (b"aPpS", b"AsSeTs")):
+    label = "layout named %s/%s" % (apps.decode(), assets.decode())
+    case(label)
+    files = {
+        apps + b"/clock/main.py": b"print('clock')\n",
+        assets + b"/font.af": b"\x01\x02" * 500,
+        b"secrets.py": VENDOR_FILES["secrets.py"],
+    }
+    raw_files("fat", PUBLIC[0], PUBLIC[1], files, (apps, apps + b"/clock", assets))
+    d0 = digests()
+    for attempt in ("boot", "second boot"):
+        b = boot()
+        rep = b.zv.report()
+        check(b.public[0] == b.zv.MOUNTED and rep["public_attempts"] == 1 and rep["public_created"] == []
+              and b.zv.layout_ok() and not b.zv.needs_recovery(),
+              "%s, %s: mounted on the first attempt, layout_ok, nothing created (%r)" % (label, attempt, rep))
+        check(b.writes == 0 and digests() == d0, "%s, %s: nothing written" % (label, attempt))
+        check(sorted(n for n, _k in entries()) == sorted([apps, assets, b"secrets.py"]),
+              "%s, %s: the names are kept as stored" % (label, attempt))
+        check(os.listdir(b"/system/apps") == [b"clock"] and read("/system/apps/clock/main.py") == files[apps + b"/clock/main.py"],
+              "%s, %s: APPS_DIR reaches the folder whatever its case" % (label, attempt))
+        check(not any("layout needs attention" in l for l in b.rc.lines()), "%s: recovery reports nothing to do" % label)
+        down()
+
+case("files named APPS and Assets where the directories belong")
+files = {b"APPS": b"a file\n", b"Assets": b"another file\n"}
+raw_files("fat", PUBLIC[0], PUBLIC[1], files, ())
+d0 = digests()
+b = boot()
+rep = b.zv.report()
+check(b.public[0] == b.zv.MOUNTED and rep["public_created"] == [] and len(rep["public_issues"]) == 2
+      and all("left unchanged" in i for i in rep["public_issues"]),
+      "same-name files: both reported, nothing created (%r)" % (rep,))
+check(b.writes == 0 and digests() == d0 and read(b"/system/APPS") == files[b"APPS"]
+      and read(b"/system/Assets") == files[b"Assets"], "same-name files: nothing written, bytes kept")
+check(not b.zv.layout_ok() and not b.zv.needs_recovery(), "same-name files: usable, not layout_ok")
+down()
+
+case("an unreadable root directory with mixed-case layout names")
+raw_files("fat", PUBLIC[0], PUBLIC[1], {b"Apps/x.py": b"x\n"}, (b"Apps", b"ASSETS"))
+rp2.fail_status.add(fat_root_block())
+no_writes_twice("mixed-case root EIO", "unreadable")
+rp2.fail_status.clear()
+down()
+
+case("a long name with DEL (0x7f)")
+# FatFs refuses to create such a name, but Windows writes it and FAT allows
+# it in long names. Make one by editing a long-name entry in place.
+raw_files("fat", PUBLIC[0], PUBLIC[1], {b"xQy.txt": b"del\n", b"secrets.py": b"s\n"}, (b"apps", b"assets"))
+root = fat_root_block() * SECTOR
+patched = 0
+for e in range(root, root + SECTOR, 32):
+    if rp2.FLASH[e + 11] == 0x0F:
+        # Long-name characters are UTF-16 starting at byte 1 of the entry.
+        for o in range(e + 1, e + 32, 2):
+            if rp2.FLASH[o] == ord("Q") and rp2.FLASH[o + 1] == 0:
+                rp2.FLASH[o] = 0x7F
+                patched += 1
+check(patched == 1, "DEL: one long-name character patched")
+d0 = digests()
+b = boot()
+check(b.public[0] == b.zv.MOUNTED and b.writes == 0 and digests() == d0 and b.zv.layout_ok(),
+      "DEL: mounted, nothing written (%r)" % (b.public,))
+check(b"x\x7fy.txt" in [n for n, _k in entries()], "DEL: the name is listed as stored (%r)" % (entries(),))
+down()
+
+# ---- interrupts already pending when a transition starts ----
+
+
+def pending_kbd(b):
+    """A Ctrl-C that arrived before the call is raised at its first check,
+    here at the call that would turn interrupts off."""
+    def kbd(c):
+        if c == -1:
+            raise KeyboardInterrupt
+    b.zv._kbd_intr = kbd
+
+
+for name in ("retry_public", "release_public", "format_public"):
+    case("an interrupt pending when %s starts" % name)
+    make_vendor_fat()
+    b = boot()
+    if name == "retry_public":
+        b.zv.release_public()
+    before = at_system(b)
+    pn0, p0, d0 = private_names(), digest(PRIVATE), digests()
+    pending_kbd(b)
+    try:
+        if name == "format_public":
+            b.zv.format_public(b.zv.CONFIRM, log=lambda s: None)
+        else:
+            getattr(b.zv, name)()
+        raised = False
+    except KeyboardInterrupt:
+        raised = True
+    check(raised and at_system(b) == before and digests() == d0,
+          "%s: the interrupt propagates, /system as before (%s), nothing written" % (name, at_system(b)))
+    guarded_after(b, name + " with a pending interrupt", pn0, p0)
+    down()
+
+case("an interrupt after the private mount, with a system directory on the private volume", private=False)
+make_vendor_fat()
+raw_files("lfs", PRIVATE[0], PRIVATE[1], {"system/wifi.json": b"private copy\n"}, ("system",))
+pn0, p0 = private_names(), digest(PRIVATE)
+calls = []
+
+
+def interrupt_after_private_mount(b):
+    real = b.zs.mount_boot
+
+    def mount_boot(*a, **k):
+        real(*a, **k)
+        raise KeyboardInterrupt
+
+    b.zs.mount_boot = mount_boot
+
+    def public_mount_boot(*a, **k):
+        # A second interrupt, raised as the call to the public mount is
+        # made: before any of its code, its try clause included, runs.
+        calls.append("public")
+        raise KeyboardInterrupt
+
+    b.zv.mount_boot = public_mount_boot
+
+
+try:
+    boot(interrupt_after_private_mount)
+    raised = False
+except KeyboardInterrupt:
+    raised = True
+b = harness.last[0]
+check(raised and b.zs.private_state()[0] == b.zs.MOUNTED and calls == ["public"],
+      "private mounted, then the boot was interrupted twice, the second time on entering the public mount")
+check(at_system(b) == "placeholder", "/system is the placeholder, not the private system directory (%s)" % at_system(b))
+check(errno_of(lambda: open("/system/wifi.json")) == ENODEV
+      and errno_of(lambda: open("/system/wifi.json", "w")) == ENODEV,
+      "reads and writes of /system/wifi.json are refused")
+check(digest(PRIVATE) == p0 and private_names() == pn0, "the private system directory is untouched")
+down()
+
+case("the boot leaves Ctrl-C off")
+make_vendor_fat()
+calls = []
+
+
+def record_kbd(b):
+    b.zv._kbd_intr = calls.append
+
+
+b = boot(record_kbd)
+check(calls and 3 not in calls, "public transitions during the boot never turn Ctrl-C on (%r)" % calls)
+calls[:] = []
+b.zv.retry_public(log=lambda s: None)
+b.zv.release_public()
+check(calls[-1] == 3, "after the boot a transition restores Ctrl-C (%r)" % calls)
+down()
+
 case("release_public on a cold boot, before the public mount")
 make_vendor_fat()
 make_private({"keep.txt": b"mine"})

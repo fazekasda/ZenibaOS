@@ -10,7 +10,7 @@ import sys
 
 from s03_harness import (
     MAIN, PRIVATE, PUBLIC, SECTOR, TAIL, VENDOR_FILES, boot, case, check, digest, digests, down,
-    finish, make_legacy_private, make_vendor_fat, public_files,
+    finish, make_legacy_private, make_vendor_fat, public_files, raw_files,
 )
 import rp2
 import zeniba_p08
@@ -57,6 +57,17 @@ check(b.st.current()["foreground"] == "clock", "healthy: main.py loaded the save
 down()
 
 # ---- corrupt public: recovery, no app ----
+case("a volume whose layout directories are named APPS and Assets")
+raw_files("fat", PUBLIC[0], PUBLIC[1], {b"APPS/clock/main.py": b"x\n"}, (b"APPS", b"APPS/clock", b"Assets"))
+b = boot()
+b.st.save("clock", None)
+down()
+d0 = digests()
+b = boot()
+check(run_main() and not b.zv.needs_recovery() and b.zv.layout_ok() and digests() == d0,
+      "APPS/Assets: main.py runs the app path, no recovery, nothing written")
+down()
+
 case("corrupt public volume")
 make_vendor_fat()
 b = boot()

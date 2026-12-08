@@ -85,6 +85,9 @@ class Boot:
     pass
 
 
+last = [None]
+
+
 def fresh():
     """Re-imports the boot modules, as a soft reset does on the badge."""
     for m in MODULES:
@@ -98,11 +101,17 @@ def fresh():
     return b
 
 
-def boot():
+def boot(prepare=None):
     """Runs the image's _boot_fat.py with nothing mounted. Leaves the
-    volumes mounted as the badge would; call down() afterwards."""
+    volumes mounted as the badge would; call down() afterwards. prepare(b),
+    if given, runs on the freshly imported modules before the boot, e.g. to
+    patch in an interrupt. If the boot raises, the exception propagates and
+    harness.last holds the modules."""
     down()
     b = fresh()
+    last[0] = b
+    if prepare is not None:
+        prepare(b)
     for p in sorted(points(), key=len, reverse=True):
         vfs.umount(p)
     w0 = writes()

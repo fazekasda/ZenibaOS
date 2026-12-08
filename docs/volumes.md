@@ -37,7 +37,9 @@ Owner files are not touched. An owner module with a name the firmware does not u
 | `ASSETS_DIR` | `/system/assets` | Shared assets | S04 defines loading |
 | `WIFI_FILE` | `/system/wifi.json` | The wearer's Wi-Fi configuration, editable over USB | S06 defines its schema and save API |
 
-The boot creates `apps/` and `assets/` when they are missing. It changes nothing else, including a file where a directory is expected: `report()["public_issues"]` names it, and `layout_ok()` is false. Such a volume is still `mounted` and needs no recovery: the Wi-Fi file and owner files are usable, and S04 finds no apps. `main.py` prints the issue and the recovery report says the layout needs attention.
+The canonical names match with FAT case semantics: the pinned FatFs looks names up case-insensitively, so a volume whose folders are `Apps` and `Assets`, `APPS` and `ASSETS` or any other mix of case already has the layout. The mount finds them by ASCII case folding, keeps their names as stored and writes nothing. `APPS_DIR` reaches the folder whatever its case. Two root entries that differ only in case cannot exist on a FAT volume, so finding them makes the volume `corrupt`.
+
+The boot creates `apps/` and `assets/` when no entry of either name, in any case, exists. It changes nothing else, including a file where a directory is expected: `report()["public_issues"]` names it, and `layout_ok()` is false. Such a volume is still `mounted` and needs no recovery: the Wi-Fi file and owner files are usable, and S04 finds no apps. `main.py` prints the issue and the recovery report says the layout needs attention.
 
 Names are handled as bytes. FatFs stores long names in UTF-16, as hosts write them, and the pinned build returns them in code page 437 (`FF_LFN_UNICODE` 0, code page 437), which is not UTF-8. A host-written `café.txt` comes back as `b"caf\x82.txt"`, and `os.listdir("/system")` raises `UnicodeError` on it. The mount lists the root with `os.ilistdir(b"/system")`, so such names are owner files and are preserved like any other. S03 never writes `WIFI_FILE`. A vendor volume's `main.py`, `secrets.py`, apps and assets stay byte-identical. The boot mounts and lists the volume without writing, and the vendor layout already has both directories.
 
@@ -54,7 +56,10 @@ Names are handled as bytes. FatFs stores long names in UTF-16, as hosts write th
 | Every byte of the boot sector `0xFF` | `corrupt`, "no FAT volume: the boot sector is erased (0xFF), as on a blank partition" | No | None |
 | Boot sector zero, as an interrupted `format_public` leaves it | `corrupt`, "no FAT volume: the boot sector is zero" | No | None |
 | Unknown data or an invalid BPB | `corrupt`, "no FAT volume this firmware can read" | No | None |
-| A root entry no FAT implementation writes: a byte below `0x20`, one of `"*/:<>?\|` or `0x7f` in its name, or a file larger than the partition | `corrupt`, "invalid root entry…" | No | None |
+| Layout folders in any case (`Apps`, `APPS`, `aPpS`) | `mounted`, `layout_ok()` | | None |
+| A root entry no FAT implementation writes: a byte below `0x20` or one of `"*/:<>?\|` in its name, two names that differ only in case, or a file larger than the partition | `corrupt`, "invalid root entry…" or "differ only in case" | No | None |
+
+DEL (`0x7f`) is not on that list. The FAT long-name rules allow it and Windows writes it, although FatFs refuses to create such a name itself. A long name containing DEL is an owner file like any other.
 
 Any state other than `mounted` logs one recovery paragraph to the console. It names the state and reason, says that this boot wrote nothing to the volume and that private settings are unaffected, and gives the recovery and format commands. The erased and zero reasons describe the boot sector only; the boot reads nothing else to tell them apart.
 
@@ -66,7 +71,13 @@ The root-entry check catches a root directory of random bytes, which FatFs lists
 
 The private volume is mounted at `/`, so with nothing at `/system` a path such as `/system/wifi.json` would resolve into the private littlefs and create a `system` directory there. While the public volume is not mounted (`unreadable`, `corrupt`, `released`, `unmounted`, during a format), `zeniba_volumes` mounts a placeholder at `/system` that fails every file operation with `ENODEV` (19): open, listing, stat, mkdir, remove, rename. Imports from `/system` see a missing module. The fixtures check that nothing reaches flash and that the private volume gains no entry.
 
-Every call that changes the mount (`mount_boot`, `retry_public`, `release_public`, `format_public`) runs its work inside `try`/`finally`. The `finally` clause mounts the placeholder unless the FAT this module mounted is in place, before any exception, `KeyboardInterrupt` included, leaves the call. If it finds the state `mounted` with no FAT in place, it sets the state to `unmounted` ("a mount or unmount was interrupted"), so `needs_recovery()` is true. The placeholder is one preallocated object, and mounting it is retried after a collection. The call also holds Ctrl-C off with `micropython.kbd_intr(-1)` while it runs, and restores `kbd_intr(3)` afterwards, so a Ctrl-C typed during a format takes effect at the console afterwards. An interrupt raised inside the work by other means is covered by the `finally` clause, and the fixtures inject one at every read and write. A second interrupt arriving inside the `finally` clause itself is the one case this cannot cover.
+The invariant is that `/system` holds the public FAT or the placeholder from before the private volume is mounted until the badge resets:
+
+- **At boot,** `_boot_fat.py` calls `zeniba_volumes.cover()` while nothing is mounted at `/`, so the placeholder is in place before the private mount. A `system` directory an owner left on the private volume is therefore never reachable through `/system`. pyexec runs the frozen boot files with interrupts off (`pyexec_frozen_module(…, false)`), and `boot_context()` makes the public transitions leave them off.
+- **In every transition** (`mount_boot`, `retry_public`, `release_public`, `format_public`), everything after entry runs inside `try`/`finally`. The `finally` clause mounts the placeholder unless the FAT this module mounted is in place, before any exception, `KeyboardInterrupt` included, leaves the call. If it finds the state `mounted` with no FAT in place, it sets the state to `unmounted` ("a mount or unmount was interrupted"), so `needs_recovery()` is true. The placeholder is one preallocated object, and mounting it is retried after a collection.
+- **A pending interrupt.** An interrupt raised as a transition is called, before its `try` clause, finds `/system` covered as the previous transition or `cover()` left it. One raised at the first statement inside is covered by the `finally` clause.
+
+While a transition runs outside the boot, `micropython.kbd_intr(-1)` makes Ctrl-C an ordinary character, and `kbd_intr(3)` afterwards restores it. In the pinned port, a Ctrl-C byte that arrives over USB CDC (`shared/tinyusb/mp_usbd_cdc.c`) or the UART REPL (`ports/rp2/uart.c`) while the interrupt character is off is put in the stdin buffer as byte `0x03`. It is not raised later as an interrupt. At the friendly REPL prompt it then reads as Ctrl-C and clears the line. A raw-REPL client such as `mpremote` may need to send Ctrl-C again once the call returns. The fixtures inject interrupts at every read and write, at the call's entry and on entering the public mount. A second interrupt arriving inside the `finally` clause itself is the one case this cannot cover.
 
 Callers should still check before writing:
 
@@ -131,7 +142,7 @@ USB disk mode itself arrives with S05. The S03 image, like P08 and S02, does not
 | Task | Use | Rules |
 | --- | --- | --- |
 | S04 discovery | `APPS_DIR`, `ASSETS_DIR`, `public_path(rel)`, `public_available()`, `layout_ok()` | Enumerate only when `public_available()`. List with a bytes path, `os.ilistdir(b"/system/apps")`: a text listing raises `UnicodeError` on any code page 437 name and hides the rest. Skip a name that does not decode as UTF-8 or that `public_path()` rejects as a package, and leave it in place; it is an owner file, not corruption. `public_path()` rejects absolute paths, empty, `.` and `..` components, backslashes and NUL. Look names up with `os.stat` rather than trusting a listing (above). |
-| S05 disk mode | `release_public()`, `retry_public()`, `public_state()`; S02's `zeniba_blockdev` range | Normal boot to disk mode: stop guests and close files, then `release_public()`, then export. In a dedicated disk-mode boot, run `_boot_fat.py` as it is, or at least `zeniba_storage.mount_boot()` followed by `release_public()`, before USB starts. Never skip both public calls: with `/` mounted and nothing at `/system`, firmware writes there would land in private storage. After the release, firmware writes to `/system` fail with `ENODEV`. S05 owns everything that keeps the host's view exclusive: stopping guests and the radio, refusing MSC access before the release, flushing and eject. |
+| S05 disk mode | `release_public()`, `retry_public()`, `public_state()`; S02's `zeniba_blockdev` range | Normal boot to disk mode: stop guests and close files, then `release_public()`, then export. In a dedicated disk-mode boot, run `_boot_fat.py` as it is, or at least `zeniba_storage.mount_boot()` followed by `release_public()`, before USB starts. Never skip both public calls: with `/` mounted and nothing at `/system`, firmware writes there would land in private storage. After the release, firmware writes to `/system` fail with `ENODEV`. S05 owns everything that keeps the host's view exclusive: stopping guests and the radio, refusing MSC access before the release, flushing and eject. While MSC exports the partition, S05 must also refuse `retry_public()`, `format_public()` and `zeniba_recovery`'s `r` and `p` (for example by not offering recovery in that boot, or by checking its own MSC state first). Either one would mount or write the partition under the host. S03 does not know whether MSC is active. |
 | S06 Wi-Fi | `WIFI_FILE`, `require_public()`, `report()["wifi_file"]` (`present`, `absent`, `unavailable`) | S06 owns the schema and the save semantics. FAT has no atomic replace: a save that must survive power loss needs S06's own ordering, and "flushed" means the file was closed or `flush()`ed after `require_public()` succeeded. Do not create the file unless the wearer saves. The vendor `secrets.py` is left in place. |
 | U01 boot and recovery | `needs_recovery()`, `report()`, `zeniba_settings.load()`, `zeniba_recovery` | Check `needs_recovery()` before launching anything from `/system`. Start the selected worker first, then the foreground. A `default` source means boot with no worker and the launcher. |
 | U03 settings | `zeniba_settings.save()`, `valid_name()` | Save from thread mode with no guest writing the same file. On `OSError`, show the error and keep the previous selection. |
@@ -160,7 +171,10 @@ Each fixture boots by re-importing the modules, as a soft reset does, unmounting
 - **Power lost at every operation of `format_public`,** whole and half done, until a format completes before the cut. The reboot mounts the old volume intact or the new empty one, never a mixture. Otherwise it is `corrupt` with recovery offered, nothing written, and `format_public` repairs it. The private selection is intact in every case.
 - **Code page 437 owner names.** A volume written through the pinned FAT with long names `café.txt`, `apps/Äpfel/main.py` and `assets/résumé.bin` (stored in UTF-16 as a host writes them) mounts with `layout_ok()`, nothing written. Every name and its bytes are preserved across two boots. The test also confirms that a text listing raises `UnicodeError` on the pinned build.
 - **Garbage root directory.** A root sector of random bytes is `corrupt` ("invalid root entry"), with nothing written.
-- **Ctrl-C.** A `KeyboardInterrupt` raised at the first private read of a boot propagates, with the placeholder at `/system`. Raised at every read of a public retry, and at every write of a retry that creates the layout, `/system` holds the FAT or the placeholder afterwards. Raised at every write of `format_public` started from `zeniba_recovery.menu()`, the same holds, and a second format succeeds. After each, writes under `/system` are refused unless the FAT is in place, the private partition is byte-identical, it has no new entries, and the selection loads.
+- **Case variants.** Volumes whose layout folders are `Apps`/`Assets`, `APPS`/`ASSETS` or `aPpS`/`AsSeTs`, populated, mount on the first attempt with `layout_ok()`, nothing created and nothing written, on two boots. The names are kept as stored, `APPS_DIR` reaches the folder, and recovery reports nothing to do. Files named `APPS` and `Assets` are reported as layout issues, nothing written, the volume usable. An unreadable root directory with mixed-case layout names is still `unreadable`.
+- **DEL.** A long name with `0x7f`, written by editing a long-name entry because FatFs will not create one, mounts with nothing written and is listed as stored.
+- **Pending interrupts.** An interrupt raised as `retry_public`, `release_public` or `format_public` turns interrupts off leaves `/system` as it was, with nothing written. A boot whose private volume holds `system/wifi.json` is interrupted after the private mount, and again as it calls the public mount. `/system` is the placeholder, reads and writes there are refused, and the private directory is untouched. The boot's own transitions never turn Ctrl-C on, and a transition after the boot restores it.
+- **Ctrl-C.** A `KeyboardInterrupt` raised at the first private read of a boot propagates, with the public volume still mounted at `/system`. Raised at every read of a public retry, and at every write of a retry that creates the layout, `/system` holds the FAT or the placeholder afterwards. Raised at every write of `format_public` started from `zeniba_recovery.menu()`, the same holds, and a second format succeeds. After each, writes under `/system` are refused unless the FAT is in place, the private partition is byte-identical, it has no new entries, and the selection loads.
 - **Cold release (the S05 entry contract).** With only the private volume mounted, nothing is at `/system` (the hazard). `release_public()` installs the placeholder, writes to `/system/wifi.json` and `/system/apps/x.py` are refused, a second release is harmless, nothing is written anywhere, and `retry_public()` mounts the volume afterwards.
 
 [`selection_commit.py`](../experiment/volumes/test/selection_commit.py):
@@ -186,13 +200,17 @@ Each fixture boots by re-importing the modules, as a soft reset does, unmounting
 - the owner files are byte-identical and still listed, and the owner module with its own name imports;
 - a control on the same port shows the hazard is real: with the default path and the private volume mounted, `import zeniba_settings` and `import json` run the owner's files.
 
-`run.py` then builds 17 mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. The two `import_shadow` mutants each rebuild the frozen port.
+`run.py` then builds 21 mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. The two `import_shadow` mutants each rebuild the frozen port.
 
 - format without the confirmation check;
 - no placeholder at `/system`;
 - transitions that restore `/system` only when no exception leaves;
 - a boot that skips the public mount after an interrupted private mount;
 - the root listed as text;
+- layout names matched literally, without FAT case folding;
+- DEL refused in long names;
+- no `cover()` before the private mount;
+- the boot's transitions turning Ctrl-C back on;
 - root entries not checked;
 - no I/O retry;
 - layout entries checked only from the listing;
@@ -212,10 +230,10 @@ The S02 `storage-boot-tests` run on the extended fake unchanged, since the new c
 
 ### Results
 
-From a run of the check on the build host, 8 December 2026, on the fixes for the review of `e9a4aac`:
+From a run of the check on the build host, 8 December 2026, on the fixes for the review of `c9a7f8d`:
 
 ```
-public_mount: 391 checks, ok
+public_mount: 449 checks, ok
   transient: mounted on attempt 3 after 2 failed reads; garbage root directory: corrupt (invalid root entry), 0 writes
   Ctrl-C: at each of 2 reads and 8 writes of a retry, and each of 16 writes of format_public from the menu
   format cut outcomes (k: cut before the k-th erase or program, h: left half done):
@@ -224,10 +242,10 @@ public_mount: 391 checks, ok
 selection_commit: 177 checks, ok
   inline save:     0:old 1:old 2:old 3:no cut         0h:old 1h:old 2h:new 3h:no cut
   erasing save:    0-4:old 5:no cut                   0h-3h:old 4h:new 5h:no cut
-recovery_boot: 28 checks, ok
+recovery_boot: 29 checks, ok
 import_shadow: 22 checks, ok (frozen build)
 extensible built-ins of the pinned tree: 21, all preloaded by _boot_fat.py
-mutants: 17 of 17 fail their fixture
+mutants: 21 of 21 fail their fixture
 ```
 
 In the format sweep, cut 0 lands on the zeroing of the boot sector and leaves the old volume whole, 1 to 7 lie inside `mkfs` before the boot sector is written, and 8 on are the layout directories on the new volume. A half-done write there (11h, 15h) leaves a FAT that reports a corrupt root directory on the next boot, which recovery repairs. In the save sweeps the record is small enough that littlefs keeps it inline: the commit is the third program of the inline save, and the save that erases a block (found after two saves) commits on its fifth operation.
@@ -242,12 +260,12 @@ In the format sweep, cut 0 lands on the zeroing of the boot sector and leaves th
 - recovery availability: every main-flash UF2 block lies in the firmware partition, none in the public or private partitions, and the frozen names `zeniba_recovery.py`, `zeniba_volumes.py`, `main.py` and `_boot_fat.py` and the recovery texts are in the flashed firmware bytes;
 - no C change: every flash-service and port symbol (`zf_*`, `rp2_flash_*`, `tud_msc_*`, `msc_*`, the masked section and the lockout) has S02's size, and static SRAM is unchanged.
 
-For the image built on 8 December 2026 from `main` at `79a07a7` with this change and the fixes for the review of `e9a4aac`, the UF2 SHA-256 was `f987b2172d1155982e3391249f781522bff18db309c14e63c72d60361c5fc91f` (3,044,864 bytes) and the audit passed 36 checks:
+For the image built on 8 December 2026 from `main` at `79a07a7` with this change and the fixes for the reviews of `e9a4aac` and `c9a7f8d`, the UF2 SHA-256 was `cf2a38d16cb557edc85c1eda85a16823dea6bc170bd3a1b37265b14f96ee4475` (3,045,376 bytes) and the audit passed 36 checks:
 
 | Quantity | S02 | S03 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,510,728 B | 1,521,956 B | +11,228 B (frozen bytecode, `.rodata` +11,216) |
-| Firmware partition free | | 575,196 B | |
+| Firmware partition use | 1,510,728 B | 1,522,348 B | +11,620 B (frozen bytecode, `.rodata` +11,608) |
+| Firmware partition free | | 574,804 B | |
 | `.text`, `.data`, `.bss` | | | unchanged |
 | Static SRAM | 229,932 B | 229,932 B | 0 |
 | Flash-service and port symbols compared | | 82 | all the same size |
@@ -295,13 +313,13 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 | Question | Status |
 | --- | --- |
 | The boot path runs on the RP2350 port: frozen `_boot_fat.py`, the placeholder VFS object at `/system`, the FAT mounted read-write | Host fixtures on the pinned tree's VFS and drivers, audited image; not run |
-| `kbd_intr(-1)` holds a Ctrl-C typed over USB serial during a mount or format, and it is delivered afterwards | Host only (interrupts injected through the flash fake) |
+| A Ctrl-C typed over USB CDC or UART during a mount or format arrives as stdin byte `0x03`, not as an interrupt | Read from the pinned port sources; interrupts injected on the host; not run |
 | Module resolution with owner files on `/` | Pinned unix port with the modules frozen; not run on the rp2 port |
 | Time to mount and list the public volume, and three attempts on a failing one | Not measured. The fixtures use a fake with 300 µs per flash operation. |
 | Power loss during a selection save on real NOR (partial erase or program, brown-out) | Modelled as half-done operations; not observed |
 | Power loss during `format_public` | Modelled; not observed |
 | Recovery console reachable over USB serial with both volumes unusable | Host only |
-| Flash use of the frozen S03 modules | Measured on the linked image: +11,228 bytes |
+| Flash use of the frozen S03 modules | Measured on the linked image: +11,620 bytes |
 
 ## Limitations
 
@@ -320,3 +338,12 @@ Four blocking findings, fixed host-only:
 - **Disk-mode handoff.** The S05 guidance allowed skipping the public calls in a disk-mode boot, which leaves nothing at `/system`. `release_public()` is now documented and tested as the cold-boot entry: it installs the placeholder from any state. S05 still owns MSC exclusivity.
 
 Also changed: the recovery reasons say what one boot sector shows rather than claiming a whole partition is erased. `layout_ok()` separates a mounted volume with layout issues from a fully usable one. The recovery text gives a backup path available today, `picotool save` in BOOTSEL mode, instead of the S05 disk mode.
+
+## Review of `c9a7f8d`
+
+One merge blocker and three further findings, fixed host-only:
+
+- **Case of the layout names.** FatFs looks names up case-insensitively, but the mount compared the byte listing with literal `apps` and `assets`. A healthy volume with `Apps` or `APPS` therefore failed with `EIO` after three attempts. The listing is now folded with ASCII case before the comparison, the stored names are kept, and genuine listing and read errors are still detected.
+- **DEL.** `0x7f` in a long name no longer makes the volume `corrupt`.
+- **Pre-try interrupt.** `/system` is now covered before the private mount. Every statement of a transition after entry is inside its `try`, and the boot keeps Ctrl-C off. The docs now state what happens to a Ctrl-C received over USB CDC or UART while interrupts are off.
+- **S05 gating.** S05 must refuse public retry and format while MSC owns the partition.

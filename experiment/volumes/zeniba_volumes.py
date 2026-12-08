@@ -175,22 +175,43 @@ def _guard():
         gc.collect()
 
 
+# The interrupt character to restore after a transition: Ctrl-C at the REPL,
+# none while _boot_fat.py runs (pyexec runs the frozen boot files with
+# interrupts off, and a transition must not turn them back on).
+_restore = [3]
+
+
+def boot_context(on):
+    """Called by _boot_fat.py around the boot mounts: transitions then leave
+    the interrupt character off instead of restoring Ctrl-C."""
+    _restore[0] = -1 if on else 3
+
+
+def cover():
+    """Puts the placeholder at PUBLIC_ROOT if nothing is mounted there.
+    _boot_fat.py calls it before mounting the private volume, so /system is
+    covered from the moment "/" is."""
+    _guard()
+
+
 def _guarded(fn, *args):
-    """Runs a transition with Ctrl-C held off, and always ends with the FAT
-    or the placeholder at PUBLIC_ROOT, before any exception leaves."""
+    """Runs a transition and always ends with the FAT or the placeholder at
+    PUBLIC_ROOT before any exception leaves. Everything after entry is inside
+    the try, so an interrupt already pending when the call starts is raised
+    where the finally clause covers it; before that, nothing has changed and
+    PUBLIC_ROOT is covered as the caller left it. While the transition runs,
+    Ctrl-C is not an interrupt: a Ctrl-C byte received over USB CDC or UART
+    meanwhile goes to stdin as an ordinary byte (0x03)."""
     held = False
-    if _kbd_intr is not None:
-        try:
+    try:
+        if _kbd_intr is not None:
             _kbd_intr(-1)
             held = True
-        except Exception:
-            pass
-    try:
         return fn(*args)
     finally:
         _guard()
         if held:
-            _kbd_intr(3)
+            _kbd_intr(_restore[0])
 
 
 def _errno(e):
@@ -258,9 +279,10 @@ def _boot_sector(bdev):
     return buf if ret is None or ret == 0 else None
 
 
-# Bytes no FAT driver writes into a short or long name (FatFs, Windows,
-# macOS and Linux reject them), besides the control characters below 0x20.
-_FORBIDDEN = b'"*/:<>?\\|\x7f'
+# Bytes the FAT specification forbids in a long name, besides the control
+# characters below 0x20. DEL (0x7f) is allowed in long names (Windows writes
+# it), so it is not listed, although FatFs itself refuses to create it.
+_FORBIDDEN = b'"*/:<>?\\|'
 
 
 class _Corrupt(Exception):
@@ -281,37 +303,50 @@ def _sane(entry):
         raise _Corrupt("root entry %r larger than the partition (%d bytes)" % (name, entry[3]))
 
 
+def _fold(name):
+    """ASCII case folding, as FAT compares the canonical names: FatFs looks
+    names up without regard to case, so "Apps" or "APPS" is apps/."""
+    return bytes(c + 32 if 65 <= c <= 90 else c for c in name)
+
+
 def _mount_once():
     """Mounts the volume, reads the whole root directory as bytes and looks
-    up the layout entries. On failure leaves nothing of its own mounted and
-    raises. Reads only."""
+    up the layout entries. Returns {layout name: (name on the volume, mode)}
+    for the layout entries present. On failure leaves nothing of its own
+    mounted and raises. Reads only."""
     bdev = _bdev()
     fs = vfs.VfsFat(bdev)
     vfs.mount(fs, PUBLIC_ROOT)
     try:
-        # Bytes, so code page 437 names are returned as they are.
-        kinds = {}
+        # Bytes, so code page 437 names are returned as they are. The
+        # entries whose names fold to a layout name, as stored.
+        listed = {}
         for entry in os.ilistdir(PUBLIC_ROOT.encode()):
             _sane(entry)
-            kinds[entry[0]] = entry[1]
+            key = _fold(entry[0])
+            if key in listed:
+                # Two entries that differ only in case: FAT cannot hold them.
+                raise _Corrupt("root entries %r and %r differ only in case" % (listed[key], entry[0]))
+            listed[key] = entry[0]
         # The FAT listing stops without an error when a directory sector
         # cannot be read, so an unreadable root lists as short or empty. A
         # lookup does report the error: stat every layout entry, present or
-        # not.
+        # not. The lookup is case-insensitive, like the folded listing.
+        kinds = {}
         for name in LAYOUT_DIRS:
-            key = name.encode()
+            stored = listed.get(name.encode())
             try:
                 mode = os.stat(PUBLIC_ROOT + "/" + name)[0]
             except OSError as e:
                 if e.errno != ENOENT:
                     raise
-                if key in kinds:
+                if stored is not None:
                     raise OSError(EIO)
                 continue
-            if key not in kinds:
+            if stored is None:
                 # Found by lookup but missing from the listing.
                 raise OSError(EIO)
-            kinds[key] = mode
+            kinds[name] = (stored, mode)
     except BaseException:
         try:
             vfs.umount(PUBLIC_ROOT)
@@ -328,10 +363,11 @@ def _layout(kinds):
     created, issues = [], []
     for name in LAYOUT_DIRS:
         path = PUBLIC_ROOT + "/" + name
-        mode = kinds.get(name.encode())
-        if mode is not None:
+        found = kinds.get(name)
+        if found is not None:
+            stored, mode = found
             if not mode & S_IFDIR:
-                issues.append("%s is a file, not a directory; left unchanged" % path)
+                issues.append("%s (stored as %r) is a file, not a directory; left unchanged" % (path, stored))
             continue
         try:
             os.mkdir(path)
