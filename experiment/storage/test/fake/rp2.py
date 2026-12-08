@@ -38,6 +38,20 @@ inject = {"after": -1, "times": 0, "exc": None}
 # With partial, a refused program first writes half of its pages, as a
 # zf_program that could not park the other core for a later page does.
 refuse = {"after": 0, "count": 0, "partial": False}
+# S03: the next `reads` block reads that touch absolute storage blocks
+# first..last (None: any block) report -EIO, as a transient read failure
+# through the patched rp2_flash.c would.
+flaky = {"reads": 0, "hits": 0, "first": None, "last": None}
+# S03: power loss. After `after` more accepted erases or programs, power is
+# lost: that operation and every later one write nothing and report -EIO.
+# With partial, the operation the cut lands on is left half done (half of an
+# erase, or half of a program's bytes), as an interrupted NOR operation can
+# be. `hits` counts the operations refused after the cut. after -1: off.
+cut = {"after": -1, "partial": False, "hits": 0}
+# S03: an exception such as KeyboardInterrupt (Ctrl-C) raised from inside the
+# block device, once, after `after` more accepted erases or programs, as an
+# interrupt arriving in the middle of a filesystem operation would.
+interrupt = {"after": -1, "exc": None, "hits": 0}
 
 
 def reset():
@@ -49,6 +63,31 @@ def reset():
     ctor_fail["exc"], ctor_fail["times"] = None, 0
     inject["after"], inject["times"], inject["exc"] = -1, 0, None
     refuse["after"], refuse["count"], refuse["partial"] = 0, 0, False
+    flaky["reads"], flaky["hits"], flaky["first"], flaky["last"] = 0, 0, None, None
+    cut["after"], cut["partial"], cut["hits"] = -1, False, 0
+    interrupt["after"], interrupt["exc"], interrupt["hits"] = -1, None, 0
+
+
+def _interrupt():
+    if interrupt["after"] < 0:
+        return
+    if interrupt["after"] > 0:
+        interrupt["after"] -= 1
+        return
+    interrupt["after"] = -1
+    interrupt["hits"] += 1
+    raise interrupt["exc"]
+
+
+def _cut():
+    """True if power is off for this mutation (S03 power-loss model)."""
+    if cut["after"] < 0:
+        return False
+    if cut["after"] > 0:
+        cut["after"] -= 1
+        return False
+    cut["hits"] += 1
+    return True
 
 
 def _refused():
@@ -96,6 +135,10 @@ class Flash:
                 return -5
             if b in fail_reads:
                 raise OSError(5)
+        if flaky["reads"] > 0 and (flaky["first"] is None or (first <= flaky["last"] and last >= flaky["first"])):
+            flaky["reads"] -= 1
+            flaky["hits"] += 1
+            return -5
         if inject["after"] == 0 and inject["times"] > 0:
             inject["times"] -= 1
             raise inject["exc"]
@@ -108,6 +151,16 @@ class Flash:
         if block < 0 or (offset or 0) < 0 or block * SECTOR + (offset or 0) + len(buf) > self.size:
             return -22
         a = self._range(block, len(buf), offset or 0)
+        _interrupt()
+        if _cut():
+            if cut["partial"] and cut["hits"] == 1:
+                half = len(buf) // 2
+                if offset is None:
+                    FLASH[a:a + half] = b"\xff" * half
+                else:
+                    for i in range(half):
+                        FLASH[a + i] &= buf[i]
+            return -5
         if _refused():
             if refuse["partial"] and offset is not None and len(buf) >= 512:
                 half = (len(buf) // 512) * 256
@@ -134,6 +187,11 @@ class Flash:
             if arg < 0 or (arg + 1) * SECTOR > self.size:
                 return -22
             a = self._range(arg, SECTOR)
+            _interrupt()
+            if _cut():
+                if cut["partial"] and cut["hits"] == 1:
+                    FLASH[a:a + SECTOR // 2] = b"\xff" * (SECTOR // 2)
+                return -5
             if _refused():
                 counts["refused"] += 1
                 return -16

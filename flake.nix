@@ -82,6 +82,9 @@
           # Task S02. The P08 image plus the V1 flash layout and the flash
           # service that routes every erase and program.
           storage = import ./experiment/storage { inherit pkgs lifecycle reference; };
+          # Task S03. The S02 image plus the public volume, the boot
+          # selections and the firmware-resident storage recovery.
+          volumes = import ./experiment/volumes { inherit pkgs storage reference; };
         in
         {
           inherit
@@ -95,6 +98,7 @@
             networkService
             lifecycle
             storage
+            volumes
             ;
           shell = pkgs.mkShellNoCC {
             packages = tools ++ hostTools;
@@ -114,6 +118,7 @@
         tufty2350-p07-experiment = project.${system}.networkService.image;
         tufty2350-p08-lifecycle = project.${system}.lifecycle.image;
         tufty2350-s02-storage = project.${system}.storage.image;
+        tufty2350-s03-volumes = project.${system}.volumes.image;
       });
       devShells = perSystem (system: {
         default = project.${system}.shell;
@@ -133,6 +138,7 @@
             networkService
             lifecycle
             storage
+            volumes
             ;
         in
         {
@@ -144,6 +150,8 @@
           storage-tests = storage.hostTests;
           storage-boot-tests = storage.bootTests;
           tufty2350-s02-storage = storage.check;
+          volumes-boot-tests = volumes.bootTests;
+          tufty2350-s03-volumes = volumes.check;
           tufty2350-boardtest = boardServices.check;
           # Host unit tests for the device-independent supervisor. A separate
           # native build, so the firmware package and its inputs are unchanged.
