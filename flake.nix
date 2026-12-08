@@ -85,6 +85,8 @@
           # Task S03. The S02 image plus the public volume, the boot
           # selections and the firmware-resident storage recovery.
           volumes = import ./experiment/volumes { inherit pkgs storage reference; };
+          # Task S04. The S03 image plus package discovery and bounded assets.
+          packages = import ./experiment/packages { inherit pkgs volumes reference; };
         in
         {
           inherit
@@ -99,6 +101,7 @@
             lifecycle
             storage
             volumes
+            packages
             ;
           shell = pkgs.mkShellNoCC {
             packages = tools ++ hostTools;
@@ -119,6 +122,7 @@
         tufty2350-p08-lifecycle = project.${system}.lifecycle.image;
         tufty2350-s02-storage = project.${system}.storage.image;
         tufty2350-s03-volumes = project.${system}.volumes.image;
+        tufty2350-s04-packages = project.${system}.packages.image;
       });
       devShells = perSystem (system: {
         default = project.${system}.shell;
@@ -139,6 +143,7 @@
             lifecycle
             storage
             volumes
+            packages
             ;
         in
         {
@@ -152,6 +157,8 @@
           tufty2350-s02-storage = storage.check;
           volumes-boot-tests = volumes.bootTests;
           tufty2350-s03-volumes = volumes.check;
+          packages-host-tests = packages.hostTests;
+          tufty2350-s04-packages = packages.check;
           tufty2350-boardtest = boardServices.check;
           # Host unit tests for the device-independent supervisor. A separate
           # native build, so the firmware package and its inputs are unchanged.

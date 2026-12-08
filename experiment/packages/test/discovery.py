@@ -1,0 +1,550 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# S04 host fixture: package discovery, assets and loader launches on the
+# pinned unix port's FAT, littlefs and VFS, with every import routed through
+# the P05 loader (firmware/runtime/zeniba_loader.c) as on the badge.
+#
+#   micropython -X heapsize=96M discovery.py <src> <fakes> <s03 test dir>
+#
+# <src> holds the S03 boot modules, zeniba_storage and zeniba_packages, as
+# the S04 image freezes them. <fakes> holds the S02 fake rp2.Flash and the
+# generated _zeniba_flash. The S03 harness boots the exact _boot_fat.py, so
+# discovery runs on the public volume S03 mounted. Prints "discovery: ok".
+import os
+import sys
+
+sys.path.insert(0, sys.argv[3])
+import s03_harness as h  # noqa: E402
+import _zltest as zl  # noqa: E402
+import rp2  # noqa: E402
+
+check = h.check
+
+FG, WK = 0, 1  # loader slots: foreground, worker
+LONG = "n" * 51  # the longest folder name the loader's 64-byte root takes
+TOO_LONG = "n" * 52
+CAFE = b"caf\x82"  # "café" as a host writes it and the pinned FatFs returns it
+
+
+def src(who):
+    return ("WHO = %r\ndef start(ctx):\n    return WHO\n" % who).encode()
+
+
+def manifest(text):
+    return text.encode() if isinstance(text, str) else text
+
+
+ICON = bytes(range(256)) * 4
+FILES = {
+    # A lone main.py: a foreground app.
+    "apps/clock/main.py": src("clock/main"),
+    "apps/clock/digits.bin": b"0123456789",
+    # Worker only, folder name in mixed case.
+    "apps/Weather/app.json": manifest('{"worker": "worker.py", "service": "weather"}'),
+    "apps/Weather/worker.py": src("Weather/worker"),
+    # Both programs, a label, a service and two display layouts.
+    "apps/dash/app.json": manifest(
+        '{"v": 1, "name": "Dashboard", "foreground": "ui.py", "worker": "bg.py", "service": "dash.feed",'
+        ' "display": [{"width": 296, "height": 128, "format": "mono1"},'
+        ' {"width": 160, "height": 120, "format": "rgb565"}]}'),
+    "apps/dash/ui.py": src("dash/ui"),
+    "apps/dash/bg.py": src("dash/bg"),
+    "apps/dash/assets/icon.bin": ICON,
+    "apps/dash/assets/exact.bin": b"\xa5" * 65536,
+    "apps/dash/assets/over.bin": b"\x5a" * 65537,
+    # 8.3 names in upper case, as some hosts store them.
+    "apps/LOUD/MAIN.PY": src("LOUD/MAIN"),
+    # A UTF-8 byte-order mark, as Notepad writes it.
+    "apps/bom/app.json": b"\xef\xbb\xbf" + manifest('{"worker": "w.py"}'),
+    "apps/bom/w.py": src("bom/w"),
+    # The longest name that fits.
+    "apps/" + LONG + "/main.py": src("long/main"),
+    # Malformed packages.
+    "apps/badjson/app.json": b"{not json",
+    "apps/badjson/main.py": src("badjson"),
+    "apps/escape/app.json": manifest('{"foreground": "../clock/main.py"}'),
+    "apps/abs/app.json": manifest('{"foreground": "/system/apps/clock/main.py"}'),
+    "apps/sub/app.json": manifest('{"foreground": "lib/main.py"}'),
+    "apps/sub/lib/main.py": src("sub"),
+    "apps/backslash/app.json": manifest('{"worker": "..\\\\clock\\\\main.py"}'),
+    "apps/notpy/app.json": manifest('{"foreground": "main.txt"}'),
+    "apps/notpy/main.txt": b"x",
+    "apps/big/app.json": b'{"worker": "w.py"}' + b" " * 200000,
+    "apps/big/w.py": src("big"),
+    "apps/edge/app.json": b'{"worker": "w.py"}' + b" " * (1024 - 18),
+    "apps/edge/w.py": src("edge"),
+    "apps/over/app.json": b'{"worker": "w.py"}' + b" " * (1025 - 18),
+    "apps/over/w.py": src("over"),
+    "apps/deep/app.json": manifest('{"display": ' + "[" * 400 + "]" * 400 + "}"),
+    "apps/deep/main.py": src("deep"),
+    "apps/v2/app.json": manifest('{"v": 2}'),
+    "apps/v2/main.py": src("v2"),
+    "apps/vtrue/app.json": manifest('{"v": true}'),
+    "apps/vtrue/main.py": src("vtrue"),
+    "apps/typo/app.json": manifest('{"foregound": "main.py"}'),
+    "apps/typo/main.py": src("typo"),
+    "apps/svcbad/app.json": manifest('{"worker": "w.py", "service": "Bad Name"}'),
+    "apps/svcbad/w.py": src("svcbad"),
+    "apps/svcnow/app.json": manifest('{"service": "lonely"}'),
+    "apps/svcnow/main.py": src("svcnow"),
+    "apps/notutf8/app.json": b'{"name": "caf\xe9"}',
+    "apps/notutf8/main.py": src("notutf8"),
+    "apps/nullfg/app.json": manifest('{"foreground": null}'),
+    "apps/nullfg/main.py": src("nullfg"),
+    "apps/badlayout/app.json": manifest('{"display": {"width": "160", "height": 120, "format": "rgb565"}}'),
+    "apps/badlayout/main.py": src("badlayout"),
+    # Well formed, but this badge lacks what they need.
+    "apps/eink/app.json": manifest('{"display": {"width": 296, "height": 128, "format": "mono1"}}'),
+    "apps/eink/main.py": src("eink"),
+    "apps/touch/app.json": manifest('{"display": {"width": 160, "height": 120, "format": "rgb565", "touch": true}}'),
+    "apps/touch/main.py": src("touch"),
+    "apps/huge/main.py": b"#" * 65537,
+    "apps/" + TOO_LONG + "/main.py": src("too long"),
+    "apps/" + "x" * 51 + "/app.json": b"{}",
+    # A worker that is missing next to a good foreground.
+    "apps/halfbad/app.json": manifest('{"worker": "gone.py"}'),
+    "apps/halfbad/main.py": src("halfbad/main"),
+    # A display layout this firmware matches, with the worker unaffected by it.
+    "apps/eboth/app.json": manifest('{"worker": "w.py", "display": {"width": 8, "height": 8, "format": "led"}}'),
+    "apps/eboth/main.py": src("eboth/main"),
+    "apps/eboth/w.py": src("eboth/w"),
+    # A stock Badgeware app: no main.py, no manifest.
+    "apps/stock/__init__.py": b"print('stock')\n",
+    "apps/manifestdir/main.py": src("manifestdir"),
+    "apps/manifestdir/app.json/x": b"",
+    "apps/dirmain/main.py/x": b"",
+    # Not packages.
+    "apps/readme.txt": b"owner notes\n",
+    "apps/._clock": b"\x00\x05\x16\x07",
+    "apps/.Trashes/x": b"",
+    "assets/font.bin": b"\x01\x02\x03" * 100,
+    "assets/Big.BIN": b"\x00" * 70000,
+    "secrets.py": b'WIFI_SSID = "home"\n',
+}
+DIRS = ["apps", "assets"]
+for _name in FILES:
+    _parts = _name.split("/")[:-1]
+    for _i in range(1, len(_parts) + 1):
+        _d = "/".join(_parts[:_i])
+        if _d not in DIRS:
+            DIRS.append(_d)
+# Code page 437 names, written as bytes so FatFs stores them as a host does.
+BYTES_FILES = {
+    b"apps/" + CAFE + b"/main.py": src("cafe"),
+    b"apps/" + CAFE + b"/r\x82sum\x82.bin": b"owner",
+}
+BYTES_DIRS = [b"apps/" + CAFE]
+
+# id -> (status, kind, foreground entry, worker entry, reason fragment)
+EXPECT = {
+    "clock": ("ok", "foreground", "main.py", None, ""),
+    "Weather": ("ok", "worker", None, "worker.py", ""),
+    "dash": ("ok", "combined", "ui.py", "bg.py", ""),
+    "LOUD": ("ok", "foreground", "main.py", None, ""),
+    "bom": ("ok", "worker", None, "w.py", ""),
+    LONG: ("ok", "foreground", "main.py", None, ""),
+    "edge": ("ok", "worker", None, "w.py", ""),
+    "badjson": ("invalid", None, None, None, "not valid JSON"),
+    "escape": ("invalid", None, None, None, "not a file directly in the package folder"),
+    "abs": ("invalid", None, None, None, "not a file directly in the package folder"),
+    "sub": ("invalid", None, None, None, "not a file directly in the package folder"),
+    "backslash": ("invalid", None, None, None, "not a file directly in the package folder"),
+    "notpy": ("invalid", None, None, None, "identifier followed by .py"),
+    "big": ("invalid", None, None, None, "larger than 1024 bytes"),
+    "over": ("invalid", None, None, None, "larger than 1024 bytes"),
+    "deep": ("invalid", None, None, None, "layout must be an object"),
+    "v2": ("invalid", None, None, None, "version 2"),
+    "vtrue": ("invalid", None, None, None, "version True"),
+    "typo": ("invalid", None, None, None, "unknown field 'foregound'"),
+    "svcbad": ("invalid", None, None, None, "service 'Bad Name'"),
+    "svcnow": ("invalid", None, None, None, "needs a worker entry"),
+    "notutf8": ("invalid", None, None, None, "not UTF-8"),
+    "nullfg": ("invalid", None, None, None, "declares no entry"),
+    "badlayout": ("invalid", None, None, None, "display width"),
+    "stock": ("invalid", None, None, None, "no main.py or app.json"),
+    "manifestdir": ("invalid", None, None, None, "app.json is a folder"),
+    "x" * 51: ("invalid", None, None, None, "declares no entry"),
+    "dirmain": ("invalid", "foreground", "main.py", None, "is a folder"),
+    "eink": ("incompatible", "foreground", "main.py", None, "needs a 296x128 mono1 display; this badge has 160x120 rgb565"),
+    "touch": ("incompatible", "foreground", "main.py", None, "160x120 rgb565 with touch"),
+    "huge": ("incompatible", "foreground", "main.py", None, "has 65537 bytes; the loader reads at most 65536"),
+    TOO_LONG: ("incompatible", None, None, None, "at most 51 fit the loader"),
+    "halfbad": ("partial", "combined", "main.py", "gone.py", "worker entry gone.py is missing"),
+    "eboth": ("partial", "combined", "main.py", "w.py", "needs a 8x8 led display"),
+}
+FOREGROUND = sorted(["clock", "dash", "LOUD", LONG, "halfbad"])
+WORKERS = sorted(["Weather", "dash", "bom", "edge", "eboth"])
+
+
+def make_volume():
+    h.raw_files("fat", h.PUBLIC[0], h.PUBLIC[1], FILES, DIRS)
+    # Add the code page 437 entries through a second mount, as bytes.
+    import vfs
+    fs = vfs.VfsFat(rp2.Raw(h.PUBLIC[0], h.PUBLIC[1]))
+    vfs.mount(fs, "/make")
+    for d in BYTES_DIRS:
+        os.mkdir(b"/make/" + d)
+    for name, data in BYTES_FILES.items():
+        with open(b"/make/" + name, "wb") as f:
+            f.write(data)
+    vfs.umount("/make")
+
+
+def load():
+    """Boots, then imports zeniba_packages against the fresh S03 modules."""
+    def prepare(b):
+        # While the host root is still mounted, as the boot modules are.
+        if "zeniba_packages" in sys.modules:
+            del sys.modules["zeniba_packages"]
+        b.zp = __import__("zeniba_packages")
+
+    return h.boot(prepare)
+
+
+def raises(exc, fn, *args):
+    try:
+        fn(*args)
+    except exc as e:
+        return e
+    except Exception as e:  # noqa: BLE001
+        return "unexpected %r" % (e,)
+    return None
+
+
+def errno_of(fn, *args):
+    try:
+        fn(*args)
+    except OSError as e:
+        return e.errno
+    except Exception as e:  # noqa: BLE001
+        return repr(e)
+    return None
+
+
+def reads():
+    return rp2.counts["read"]
+
+
+def by_id(cat):
+    return dict((p.id, p) for p in cat.packages if p.id is not None)
+
+
+# ---------------------------------------------------------------------------
+h.case("mixed volume: every kind of package together")
+make_volume()
+b = load()
+zp = b.zp
+check(b.public[0] == "mounted" and b.zv.layout_ok(), "S03 mounted the public volume with its layout")
+before = h.owner_names()
+w0 = h.writes()
+cat = zp.scan()
+check(cat.state == "scanned" and cat.reason == "", "scan state %r %r" % (cat.state, cat.reason))
+pk = by_id(cat)
+check(sorted(pk) == sorted(EXPECT), "every package folder is in the catalog (extra %r, missing %r)"
+      % (sorted(set(pk) - set(EXPECT)), sorted(set(EXPECT) - set(pk))))
+for name, (status, kind, fg, wk, why) in sorted(EXPECT.items()):
+    p = pk.get(name)
+    if p is None:
+        check(False, "%s is in the catalog" % name)
+        continue
+    got = (p.status(), p.kind(), p.foreground, p.worker)
+    check(got == (status, kind, fg, wk), "%s: status/kind/entries %r, expected %r" % (name[:12], got, (status, kind, fg, wk)))
+    r = p.reason()
+    check((why in r) if why else r == "", "%s: reason %r contains %r" % (name[:12], r, why))
+    check(p.root == (None if name == TOO_LONG else "/system/apps/" + name), "%s: root %r" % (name[:12], p.root))
+check(sorted(p.id for p in cat.foreground()) == FOREGROUND, "foreground choices %r" % sorted(p.id for p in cat.foreground()))
+check(sorted(p.id for p in cat.workers()) == WORKERS, "worker choices %r" % sorted(p.id for p in cat.workers()))
+cafe = [p for p in cat.packages if p.name == CAFE]
+check(len(cafe) == 1 and cafe[0].id is None and cafe[0].root is None and cafe[0].label == "café"
+      and cafe[0].status() == "incompatible" and "not UTF-8" in cafe[0].reason() and "café" in cafe[0].reason(),
+      "code page 437 folder: kept as bytes, labelled 'café', incompatible with a rename hint (%r)"
+      % ([(p.label, p.status(), p.reason()) for p in cafe],))
+skipped = dict(cat.skipped)
+check(skipped == {b"readme.txt": "not a folder", b"._clock": "hidden", b".Trashes": "hidden"},
+      "non-packages skipped with reasons: %r" % (cat.skipped,))
+check(pk["dash"].label == "Dashboard" and pk["dash"].service == "dash.feed" and pk["Weather"].service == "weather"
+      and pk["clock"].label == "clock" and pk["dash"].manifest and not pk["clock"].manifest,
+      "labels, manifests and service names")
+check(pk["dash"].display == [{"width": 296, "height": 128, "format": "mono1"},
+                             {"width": 160, "height": 120, "format": "rgb565"}] and pk["clock"].display is None,
+      "declared display layouts kept for U01")
+check(pk["Weather"].launch("worker") == ("/system/apps/Weather", "worker.py")
+      and pk["dash"].launch("foreground") == ("/system/apps/dash", "ui.py")
+      and pk["dash"].launch("worker") == ("/system/apps/dash", "bg.py")
+      and pk["LOUD"].launch("foreground") == ("/system/apps/LOUD", "main.py"),
+      "launch() gives the loader's (root, entry)")
+e = raises(ValueError, pk["eink"].launch, "foreground")
+check(isinstance(e, ValueError) and "296x128" in str(e), "launch() refuses an incompatible role with its reason: %r" % (e,))
+e = raises(ValueError, pk["clock"].launch, "worker")
+check(isinstance(e, ValueError) and "no worker entry" in str(e), "launch() refuses an undeclared role: %r" % (e,))
+check(pk["halfbad"].can_foreground() and not pk["halfbad"].can_worker()
+      and pk["halfbad"].reason("foreground") == "" and "gone.py" in pk["halfbad"].reason("worker"),
+      "partial package: the good role stays launchable")
+check(pk["eboth"].can_worker() and not pk["eboth"].can_foreground(), "a display requirement limits the foreground only")
+check(cat.get("CLOCK") is pk["clock"] and cat.get(b"weather") is pk["Weather"] and cat.get("nothere") is None,
+      "Catalog.get matches names as FAT does")
+check(h.writes() == w0, "scan wrote nothing (%d writes)" % (h.writes() - w0))
+check(h.owner_names() == before, "every owner file and name is byte-identical after the scan")
+check([n for n, _k in before if CAFE in n] == [b"/system/apps/caf\x82", b"/system/apps/caf\x82/main.py",
+                                              b"/system/apps/caf\x82/r\x82sum\x82.bin"],
+      "code page 437 names are stored and kept as bytes")
+
+# ---- find(): U01's checked lookup of a boot selection ----
+for name in ("clock", "Clock", "CLOCK"):
+    p = zp.find(name)
+    check(p.name == b"clock" and p.id == "clock" and p.status() == "ok" and p.launch("foreground")[0] == "/system/apps/clock",
+          "find(%r) resolves the stored folder 'clock'" % name)
+p = zp.find("weather")
+check(p.id == "Weather" and p.can_worker() and p.launch("worker") == ("/system/apps/Weather", "worker.py"),
+      "find('weather') resolves the mixed-case folder 'Weather'")
+p = zp.find("loud")
+check(p.id == "LOUD" and p.launch("foreground") == ("/system/apps/LOUD", "main.py"), "find('loud') resolves 'LOUD'")
+for name, kind in (("nothere", "missing"), ("../clock", "invalid"), (None, "invalid"), ("", "invalid"),
+                   ("eink", "incompatible"), ("badjson", "invalid"), (TOO_LONG, "incompatible")):
+    p = zp.find(name)
+    check(p.status() == kind and p.reason() != "" and not p.can_foreground() and not p.can_worker(),
+          "find(%r): %s (%s)" % (name if name is None else name[:12], p.status(), p.reason()))
+check(zp.find("café").status() == "missing", "find('café'): the UTF-8 spelling is not the code page 437 folder")
+r0 = reads()
+p = zp.find("big")
+check(p.status() == "invalid" and reads() - r0 < 40,
+      "a 200 KB app.json is refused from its size, without reading it (%d block reads)" % (reads() - r0))
+check(h.writes() == w0 and h.owner_names() == before, "find() wrote nothing")
+
+# ---- assets ----
+dash = pk["dash"]
+check(zp.read_asset(dash, "assets/icon.bin") == ICON, "read_asset returns the package file")
+check(zp.read_asset(dash, "ASSETS/ICON.BIN") == ICON, "asset names are matched as FAT matches them")
+check(zp.read_asset(dash, "assets/exact.bin") == b"\xa5" * 65536, "an asset of exactly 64 KiB is read")
+r0 = reads()
+check(errno_of(zp.read_asset, dash, "assets/over.bin") == 27 and reads() - r0 < 8,
+      "an asset over 64 KiB is refused with EFBIG from its size (%d block reads)" % (reads() - r0))
+check(errno_of(zp.read_asset, dash, "assets/icon.bin", 1023) == 27, "a caller's smaller limit is enforced")
+check(zp.read_asset(dash, "assets/icon.bin", 1024) == ICON, "a limit equal to the size is accepted")
+check(isinstance(raises(ValueError, zp.read_asset, dash, "x", 65537), ValueError), "a limit above 64 KiB is refused")
+check(errno_of(zp.read_asset, dash, "missing.bin") == 2, "a missing asset is ENOENT")
+check(errno_of(zp.read_asset, dash, "assets") == 21, "a folder is EISDIR")
+buf = bytearray(2048)
+check(zp.read_asset_into(dash, "assets/icon.bin", buf) == 1024 and buf[:1024] == ICON,
+      "read_asset_into fills a preallocated buffer")
+check(errno_of(zp.read_asset_into, dash, "assets/icon.bin", bytearray(1023)) == 27, "read_asset_into refuses a file larger than the buffer")
+check(zp.read_asset_into(dash, "assets/icon.bin", bytearray(1024)) == 1024, "read_asset_into with a buffer of exactly the size")
+check(zp.read_shared("font.bin") == b"\x01\x02\x03" * 100 and zp.read_shared("FONT.BIN") == b"\x01\x02\x03" * 100,
+      "read_shared reads /system/assets in any case")
+check(errno_of(zp.read_shared, "big.bin") == 27 and errno_of(zp.read_shared_into, "big.bin", bytearray(80000)) == 27,
+      "shared assets over 64 KiB are refused")
+r0 = reads()
+bad = ("../clock/main.py", "/system/apps/clock/main.py", "a//b", "./x", "a\\b", "", "x\0y", "assets/../../clock/main.py",
+       "a" * 97, "a/" * 49 + "b", None, b"assets/icon.bin")
+for rel in bad:
+    e = raises(ValueError, zp.read_asset, dash, rel)
+    check(isinstance(e, ValueError), "escaping or malformed asset path %r refused: %r" % (rel if not isinstance(rel, str) else rel[:20], e))
+    e = raises(ValueError, zp.read_shared, rel)
+    check(isinstance(e, ValueError), "escaping or malformed shared path %r refused" % (rel if not isinstance(rel, str) else rel[:20],))
+check(reads() == r0, "refused paths touch nothing on the volume (%d reads)" % (reads() - r0))
+check(zp.asset_path(dash, "assets/icon.bin") == "/system/apps/dash/assets/icon.bin"
+      and zp.shared_path("font.bin") == "/system/assets/font.bin", "asset_path and shared_path")
+long_pkg = pk[LONG]
+check(isinstance(raises(ValueError, zp.asset_path, long_pkg, "a" * 59), ValueError)
+      and zp.asset_path(long_pkg, "a" * 58) == "/system/apps/" + LONG + "/" + "a" * 58,
+      "asset paths stay within the rp2 port's 128-byte path buffer")
+check(isinstance(raises(ValueError, zp.read_asset, pk["eink"], "main.py"), type(None))
+      and isinstance(raises(ValueError, zp.read_asset, cafe[0], "main.py"), ValueError)
+      and isinstance(raises(ValueError, zp.read_asset, pk[TOO_LONG], "main.py"), ValueError),
+      "assets of a readable package are available; a package without a usable root has none")
+check(h.writes() == w0, "asset reads wrote nothing")
+
+# ---- launches through the P05 loader ----
+zl.reset()
+
+
+def launch(p, role, slot):
+    root, entry = p.launch(role)
+    zl.new(slot, root)
+    return zl.entry(slot, entry)
+
+
+ok = []
+for p in cat.packages:
+    for role in ("worker", "foreground"):
+        if not p.can(role):
+            continue
+        slot = WK if role == "worker" else FG
+        try:
+            m = launch(p, role, slot)
+            who = m.start(None)
+        except Exception as e:  # noqa: BLE001
+            who = repr(e)
+        exp = {"clock": "clock/main", "Weather": "Weather/worker", "LOUD": "LOUD/MAIN", "bom": "bom/w",
+               LONG: "long/main", "edge": "edge", "halfbad": "halfbad/main", "eboth": "eboth/w"}.get(p.id)
+        if p.id == "dash":
+            exp = "dash/ui" if role == "foreground" else "dash/bg"
+        check(who == exp, "loader launches %s %s from %s: %r" % (p.id[:12], role, p.launch(role), who))
+        ok.append((p.id, role))
+        zl.teardown(slot)
+check(len(ok) == len(FOREGROUND) + len(WORKERS), "every launchable role was launched (%d)" % len(ok))
+# The combined package in both slots at once, each reading its own assets.
+fg = launch(dash, "foreground", FG)
+wk = launch(dash, "worker", WK)
+zl.bind(FG)
+a = zl.read("assets/icon.bin")
+zl.bind(WK)
+b2 = zl.read("assets/icon.bin")
+zl.bind(None)
+check(fg.WHO == "dash/ui" and wk.WHO == "dash/bg" and fg is not wk and a == ICON and b2 == ICON,
+      "dash runs as foreground and worker together; the loader reads what read_asset reads")
+zl.teardown(FG)
+zl.teardown(WK)
+# The limits discovery reports are the loader's.
+e = raises(ValueError, zl.new, FG, "/system/apps/" + TOO_LONG)
+check(isinstance(e, ValueError), "the loader refuses the 65-byte root discovery called incompatible: %r" % (e,))
+zl.reset()
+zl.new(FG, "/system/apps/huge")
+e = raises(ValueError, zl.entry, FG, "main.py")
+check(isinstance(e, ValueError) and "too large" in str(e), "the loader refuses the 64 KiB + 1 entry discovery called incompatible: %r" % (e,))
+zl.teardown(FG)
+check(zl.lock_errors() == 0 and not zl.files_locked(), "loader files lock balanced")
+check(h.writes() == w0 and h.owner_names() == before, "launches wrote nothing; owner files byte-identical")
+
+# ---------------------------------------------------------------------------
+h.case("isolation: I/O and memory errors in single packages")
+make_volume()
+b = load()
+zp = b.zp
+real_open, real_os = open, zp.os
+
+
+class FlakyOs:
+    """os for zeniba_packages, failing chosen calls."""
+
+    def __init__(self, stat_fail=(), list_fail_after=None, list_names=None, list_drop=()):
+        self.stat_fail = stat_fail
+        self.list_fail_after = list_fail_after
+        self.list_names = list_names
+        self.list_drop = list_drop
+
+    def stat(self, path):
+        for frag, exc in self.stat_fail:
+            if frag in path:
+                raise exc
+        return real_os.stat(path)
+
+    def ilistdir(self, path):
+        n = 0
+        names = self.list_names
+        it = iter(names) if names is not None else real_os.ilistdir(path)
+        for e in it:
+            if self.list_fail_after is not None and n >= self.list_fail_after:
+                raise OSError(5)
+            if e[0] in self.list_drop:
+                continue
+            n += 1
+            yield e
+
+
+def flaky_open(frag, exc):
+    def o(path, *args):
+        if frag in path:
+            raise exc
+        return real_open(path, *args)
+    return o
+
+
+zp.open = flaky_open("/dash/app.json", OSError(5))
+zp.os = FlakyOs(stat_fail=(("/clock/main.py", OSError(5)), ("/bom", MemoryError()), ("/Weather/worker.py", OSError(16))))
+cat = zp.scan()
+pk = by_id(cat)
+check(cat.state == "scanned" and len(cat.packages) == len(EXPECT) + 1, "scan completes with failing packages (%s, %d)"
+      % (cat.state, len(cat.packages)))
+check(pk["dash"].status() == "unreadable" and "read error" in pk["dash"].reason(), "EIO on one manifest: dash unreadable (%s)" % pk["dash"].reason())
+check(pk["clock"].status() == "invalid" or pk["clock"].status() == "unreadable", "EIO on clock's main.py lookup: %s" % pk["clock"].status())
+check(pk["clock"].status() == "unreadable", "a failed main.py lookup is a read error, not 'missing' (%s: %s)"
+      % (pk["clock"].status(), pk["clock"].reason()))
+check(pk["bom"].status() == "unreadable" and "out of memory" in pk["bom"].reason(), "MemoryError isolated to bom (%s)" % pk["bom"].reason())
+check(pk["Weather"].status() == "unreadable" and not pk["Weather"].can_worker(), "EBUSY on the worker entry: Weather unreadable")
+check(sorted(p.id for p in cat.foreground()) == sorted(["LOUD", LONG, "halfbad"])
+      and sorted(p.id for p in cat.workers()) == sorted(["eboth", "edge"]),
+      "the other packages stay launchable (%r, %r)" % (sorted(p.id for p in cat.foreground()), sorted(p.id for p in cat.workers())))
+zp.open, zp.os = real_open, real_os
+cat = zp.scan()
+check(sorted(p.id for p in cat.foreground()) == FOREGROUND and sorted(p.id for p in cat.workers()) == WORKERS,
+      "with the errors gone, a rescan finds every package again")
+
+# A listing that fails part way keeps what it found and says so.
+zp.os = FlakyOs(list_fail_after=3)
+cat = zp.scan()
+check(cat.state == "unreadable" and "listing /system/apps failed" in cat.reason and len(cat.packages) + len(cat.skipped) == 3,
+      "a listing error mid-way: catalog unreadable, the %d entries before it kept (%s)" % (len(cat.packages), cat.reason))
+# Two names that differ only in case (FAT cannot hold them).
+zp.os = FlakyOs(list_names=[(b"clock", 0x4000, 0, 0), (b"CLOCK", 0x4000, 0, 0), (b"dash", 0x4000, 0, 0)])
+cat = zp.scan()
+check([p.status() for p in cat.packages] == ["unreadable", "unreadable", "ok"] and "differ only in case" in cat.packages[0].reason(),
+      "folders differing only in case are both refused; the neighbour is unaffected")
+# A listing cut short by a read error does not make a selected package
+# disappear: find() decides by lookup.
+zp.os = FlakyOs(list_drop=(b"Weather",))
+cat = zp.scan()
+p = zp.find("weather")
+check(cat.get("weather") is None and p.status() == "unreadable" and "lists 0 entries" in p.reason(),
+      "find(): found by lookup but absent from a short listing is unreadable, not missing (%s)" % p.reason())
+zp.os = real_os
+
+# Real read errors on the whole public partition after the mount.
+h.flaky_public(10 ** 6)
+w0 = h.writes()
+try:
+    cat = zp.scan()
+    p = zp.find("clock")
+    raised = None
+except Exception as e:  # noqa: BLE001
+    raised = e
+rp2.flaky["reads"] = 0
+check(raised is None, "persistent media read errors raise nothing from scan() or find() (%r)" % (raised,))
+if raised is None:
+    check(cat.state in ("unreadable", "scanned") and not cat.foreground() and not cat.workers()
+          and p.status() == "unreadable",
+          "with every read failing, nothing is offered for launch (%s %s; find %s)" % (cat.state, cat.reason, p.status()))
+check(h.writes() == w0, "nothing written under read errors")
+
+# ---------------------------------------------------------------------------
+h.case("public volume unusable")
+make_volume()
+rp2.FLASH[0:h.SECTOR] = b"\xff" * h.SECTOR  # erased boot sector
+b = load()
+cat = b.zp.scan()
+p = b.zp.find("clock")
+check(b.public[0] == "corrupt" and cat.state == "unavailable" and "corrupt" in cat.reason and not cat.packages,
+      "corrupt public volume: catalog unavailable (%s)" % cat.reason)
+check(p.status() == "unavailable", "find() on a corrupt volume: unavailable")
+check(isinstance(raises(ValueError, b.zp.read_asset, p, "x"), ValueError) and errno_of(b.zp.read_shared, "font.bin") == 19,
+      "assets refused without the public volume (shared: ENODEV)")
+
+h.case("apps is a file")
+h.raw_files("fat", h.PUBLIC[0], h.PUBLIC[1], {"apps": b"not a folder", "assets/x": b"1"}, ("assets",))
+b = load()
+cat = b.zp.scan()
+check(b.public[0] == "mounted" and not b.zv.layout_ok() and cat.state == "unavailable" and "is a file" in cat.reason,
+      "a file named apps: catalog unavailable (%s)" % cat.reason)
+check(b.zp.find("clock").status() == "unavailable", "find() with no apps folder: unavailable")
+
+h.case("released for USB disk mode")
+make_volume()
+b = load()
+b.zv.release_public()
+cat = b.zp.scan()
+check(cat.state == "unavailable" and "released" in cat.reason, "released volume: catalog unavailable (%s)" % cat.reason)
+b.zv.retry_public(log=lambda *_: None)
+check(sorted(p.id for p in b.zp.scan().foreground()) == FOREGROUND, "after retry_public the packages are back")
+
+h.case("more packages than the scan inspects")
+files = {}
+for i in range(70):
+    files["apps/p%02d/main.py" % i] = b"WHO = %d\n" % i
+h.raw_files("fat", h.PUBLIC[0], h.PUBLIC[1], files, ["apps", "assets"] + ["apps/p%02d" % i for i in range(70)])
+b = load()
+cat = b.zp.scan()
+check(len(cat.packages) == 64 and len(cat.skipped) == 1 and "more than 64" in cat.skipped[0][1],
+      "64 packages inspected, the 65th reported, the listing stops (%d, %r)" % (len(cat.packages), cat.skipped[:1]))
+check(b.zp.find("p69").status() == "ok", "find() reaches a package beyond the scan limit")
+
+h.finish("discovery")
