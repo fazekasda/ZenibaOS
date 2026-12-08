@@ -36,6 +36,8 @@
 #include <string.h>
 
 uint32_t model_reg(uint32_t ch, uint32_t which);
+bool model_guarded(void);
+#define ZF_DMA_GUARDED() model_guarded()
 #define ZF_DMA_CTRL(n) model_reg((n), 0)
 #define ZF_DMA_TRANS_COUNT(n) model_reg((n), 1)
 #define ZF_DMA_READ_ADDR(n) model_reg((n), 2)
@@ -62,6 +64,21 @@ typedef struct {
 } mch_t;
 
 static mch_t m[ZF_DMA_CHANNELS];
+
+// SRAM the channels read control blocks from (and may write): MEM_WORDS
+// words at MEM_BASE. Reads elsewhere return 0.
+#define MEM_BASE 0x20030000u
+#define MEM_WORDS 64u
+static uint32_t mem[MEM_WORDS];
+
+// The ownership guard: ACCESSCTRL_DMA.DMA clear. A DMA write to the DMA
+// block then raises a write bus error, which halts the channel
+// (CTRL_TRIG_AHB_ERROR in hardware/regs/dma.h), and changes nothing else.
+static bool guard;
+static uint32_t faults;     // DMA-block writes stopped by the guard
+#define ERR_WRITE (1u << 29)
+#define ERR_READ (1u << 30)
+#define ERR_AHB (1u << 31)
 static uint64_t rng = 0x9e3779b97f4a7c15ull;
 static bool live;          // after the verdict: record hazards
 static uint32_t hazards;   // transfers that touched a protected region or the DMA block
@@ -145,6 +162,84 @@ static uint32_t advance(uint32_t addr, bool incr, bool rev, uint32_t ring, uint3
     return next;
 }
 
+static uint32_t mem_read(uint32_t addr, uint32_t size) {
+    if (addr < MEM_BASE || addr - MEM_BASE >= 4u * MEM_WORDS) {
+        return 0;
+    }
+    uint32_t w = mem[(addr - MEM_BASE) / 4u];
+    uint32_t shift = 8u * (addr & 3u);
+    return size == 4 ? w : (w >> shift) & (size == 2 ? 0xffffu : 0xffu);
+}
+
+static void mem_write(uint32_t addr, uint32_t size, uint32_t v) {
+    if (addr < MEM_BASE || addr - MEM_BASE >= 4u * MEM_WORDS) {
+        return;
+    }
+    uint32_t *w = &mem[(addr - MEM_BASE) / 4u];
+    uint32_t shift = 8u * (addr & 3u);
+    uint32_t mask = size == 4 ? 0xffffffffu : (size == 2 ? 0xffffu : 0xffu) << shift;
+    *w = (*w & ~mask) | ((v << (size == 4 ? 0 : shift)) & mask);
+}
+
+// A write that reaches the DMA register block, as hardware/regs/dma.h lays
+// it out: per channel, 0x40 bytes of four alias groups, each ending in a
+// trigger register (CTRL_TRIG, AL1_TRANS_COUNT_TRIG, AL2_WRITE_ADDR_TRIG,
+// AL3_READ_ADDR_TRIG); MULTI_CHAN_TRIGGER at 0x450. A write of 0 to a
+// trigger register is a null trigger. Writing TRANS_COUNT sets the reload
+// value, and through the trigger alias also the live count. Narrow writes
+// are replicated across the word, as on the APB/AHB register bus.
+static void dma_reg_write(uint32_t addr, uint32_t size, uint32_t v) {
+    if (size == 1) {
+        v = (v & 0xffu) * 0x01010101u;
+    } else if (size == 2) {
+        v = (v & 0xffffu) * 0x00010001u;
+    }
+    uint32_t off = (addr - ZF_DMA_BASE) & ~3u;
+    if (off == 0x450u) {
+        for (uint32_t i = 0; i < ZF_DMA_CHANNELS; i++) {
+            if (v & (1u << i)) {
+                trigger(i, 0);
+            }
+        }
+        return;
+    }
+    if (off >= 0x40u * ZF_DMA_CHANNELS) {
+        return;
+    }
+    mch_t *c = &m[off / 0x40u];
+    uint32_t reg = off % 0x40u;
+    bool trig = false;
+    switch (reg) {
+        case 0x00: case 0x14: case 0x28: case 0x3c:
+            c->read_addr = v;
+            trig = reg == 0x3c;
+            break;
+        case 0x04: case 0x18: case 0x34: case 0x2c:
+            c->write_addr = v;
+            trig = reg == 0x2c;
+            break;
+        case 0x08: case 0x24: case 0x38: case 0x1c:
+            c->reload = v;   // the trigger copies it into the live count
+            trig = reg == 0x1c;
+            break;
+        case 0x0c: case 0x10: case 0x20: case 0x30: {
+            uint32_t keep = c->ctrl & (ZF_DMA_CTRL_BUSY | ERR_READ | ERR_WRITE);
+            keep &= ~(v & (ERR_READ | ERR_WRITE));   // write one to clear
+            c->ctrl = (v & ~(ZF_DMA_CTRL_BUSY | ERR_READ | ERR_WRITE | ERR_AHB)) | keep;
+            if (c->ctrl & (ERR_READ | ERR_WRITE)) {
+                c->ctrl |= ERR_AHB;
+            }
+            trig = reg == 0x0c;
+            break;
+        }
+        default:
+            break;
+    }
+    if (trig && v != 0) {
+        trigger((uint32_t)(c - m), 0);
+    }
+}
+
 static bool touches(uint32_t addr, uint32_t size) {
     zf_span_t s = { addr, addr + size - 1u < addr ? 0xffffffffu : addr + size - 1u };
     return zf_dma_protected(s);
@@ -159,24 +254,39 @@ static void step(uint32_t i) {
     uint32_t size = 1u << ((c->ctrl & ZF_DMA_CTRL_DATA_SIZE_MASK) >> ZF_DMA_CTRL_DATA_SIZE_LSB);
     uint32_t ring = (c->ctrl & ZF_DMA_CTRL_RING_SIZE_MASK) >> ZF_DMA_CTRL_RING_SIZE_LSB;
     bool ring_w = (c->ctrl & ZF_DMA_CTRL_RING_SEL) != 0;
-    if (live) {
-        bool dma_block = c->write_addr >= ZF_DMA_BASE && c->write_addr < ZF_DMA_END;
-        if (touches(c->read_addr, size) || touches(c->write_addr, size) || dma_block) {
-            hazards++;
-        }
+    uint32_t waddr = c->write_addr;
+    bool dma_block = waddr >= ZF_DMA_BASE && waddr < ZF_DMA_END;
+    if (dma_block && guard) {
+        // Bus error: the write has no effect and the channel halts.
+        faults++;
+        c->ctrl = (c->ctrl & ~ZF_DMA_CTRL_BUSY) | ERR_WRITE | ERR_AHB;
+        return;
+    }
+    if (live && (touches(c->read_addr, size) || touches(waddr, size) || dma_block)) {
+        hazards++;
     }
     transfers++;
     trigger_budget = 256;
+    uint32_t v = mem_read(c->read_addr, size);
     c->read_addr = advance(c->read_addr, c->ctrl & ZF_DMA_CTRL_INCR_READ, c->ctrl & ZF_DMA_CTRL_INCR_READ_REV,
         ring_w ? 0 : ring, size);
     c->write_addr = advance(c->write_addr, c->ctrl & ZF_DMA_CTRL_INCR_WRITE, c->ctrl & ZF_DMA_CTRL_INCR_WRITE_REV,
         ring_w ? ring : 0, size);
+    bool done = false;
     if (mode_of(c->count) != 0xfu) {
         uint32_t n = (c->count & ZF_DMA_COUNT_MASK) - 1u;
         c->count = (c->count & ~ZF_DMA_COUNT_MASK) | n;
-        if (n == 0) {
-            complete(i, 0);
-        }
+        done = n == 0;
+    }
+    // The write lands after the channel's own bookkeeping, so a channel
+    // that rewrites its own registers wins over it.
+    if (dma_block) {
+        dma_reg_write(waddr, size, v);
+    } else {
+        mem_write(waddr, size, v);
+    }
+    if (done && (c->ctrl & ZF_DMA_CTRL_BUSY)) {
+        complete(i, 0);
     }
 }
 
@@ -187,6 +297,17 @@ static void random_transfers(void) {
 }
 
 static uint32_t reads_of[ZF_DMA_CHANNELS];
+static uint8_t read_order[ZF_DMA_CHANNELS][8];
+static uint32_t guard_reads;
+
+static uint32_t total_reads;
+static bool guard_read_first;
+
+bool model_guarded(void) {
+    guard_reads++;
+    guard_read_first = total_reads == 0;
+    return guard;
+}
 
 uint32_t model_reg(uint32_t ch, uint32_t which) {
     if ((int)ch == at_ch && which == at_read) {
@@ -196,6 +317,10 @@ uint32_t model_reg(uint32_t ch, uint32_t which) {
     }
     if (random_steps) {
         random_transfers();
+    }
+    total_reads++;
+    if (reads_of[ch] < 8) {
+        read_order[ch][reads_of[ch]] = (uint8_t)which;
     }
     reads_of[ch]++;
     switch (which) {
@@ -213,8 +338,11 @@ static void reset_model(void) {
         m[i].ctrl = i << ZF_DMA_CTRL_CHAIN_LSB;   // no chain
         m[i].read_addr = m[i].write_addr = 0x20040000u;
     }
+    memset(mem, 0, sizeof(mem));
     live = false;
-    hazards = transfers = 0;
+    hazards = transfers = faults = guard_reads = total_reads = 0;
+    guard_read_first = false;
+    guard = true;
     at_ch = -1;
     random_steps = false;
     memset(reads_of, 0, sizeof(reads_of));
@@ -281,20 +409,25 @@ static void load_scene(const scene_t *s) {
 // scene is hazardous and admitted when it is not: the rule is not merely
 // strict. With transfers in between it may refuse a harmless scene, since a
 // count read before the address overstates what is left.
+// Without the guard every placement must be refused as UNGUARDED.
 static void scene(const scene_t *s) {
-    bool unsound = false;
-    for (uint32_t queue = 0; queue < 2; queue++) {
+    bool unsound = false, unguarded_ok = true;
+    for (uint32_t queue = 0; queue < 4; queue++) {
         for (uint32_t k = 0; k < 4; k++) {
             for (uint32_t r = 0; r < 5; r++) {
                 for (uint32_t n = 0; n <= 3; n++) {
                     load_scene(s);
-                    busy_trigger_queues = queue != 0;
+                    busy_trigger_queues = (queue & 1) != 0;
+                    guard = queue < 2;
                     at_ch = 4 + (int)k;
                     at_read = r;
                     at_n = n;
                     uint32_t who;
                     zf_dma_verdict_t v = zf_dma_check(&who);
                     at_ch = -1;
+                    if (!guard) {
+                        unguarded_ok = unguarded_ok && v == ZF_DMA_UNGUARDED;
+                    }
                     uint32_t h = run_on(4096);
                     if (v == ZF_DMA_SAFE && h != 0) {
                         unsound = true;
@@ -306,6 +439,7 @@ static void scene(const scene_t *s) {
         }
     }
     MCHECK(!unsound, "%s: every admitted placement stays clear", s->name);
+    MCHECK(unguarded_ok, "%s: refused as UNGUARDED in every placement without the guard", s->name);
     load_scene(s);
     uint32_t who;
     zf_dma_verdict_t v = zf_dma_check(&who);
@@ -385,6 +519,148 @@ static const scene_t scenes[] = {
       { { EN | INCR_R | CHAIN(4), 0x10012340u, PIO_TXF, 0, 20 } }, false },
 };
 
+// ---- channels that write the DMA registers ----
+//
+// A channel W writes another channel X's registers from a control block in
+// SRAM. Without the guard the write takes effect: X starts, or gets a new
+// descriptor, and reads flash. The review of 9b6aaec's interleaving: the
+// scan reads X (idle, nothing chains to it), then W makes its last write,
+// which starts X, and is idle and unchained by the time its own CTRL is
+// read. The registers as read are then all harmless, while X runs on flash.
+// With the guard, W's write raises a bus error and halts W; X never moves.
+#define X_REGS (ZF_DMA_BASE + 4u * 0x40u)   // channel 4
+#define X_CTRL_TRIG (X_REGS + 0x0cu)
+#define X_AL3 (X_REGS + 0x30u)              // CTRL, WRITE_ADDR, TRANS_COUNT, READ_ADDR_TRIG
+#define MULTI_CHAN_TRIGGER (ZF_DMA_BASE + 0x450u)
+#define FLASH_RD 0x10001000u
+
+typedef struct {
+    const char *name;
+    zf_dma_channel_t ch[4];   // channels 4 (X) to 7
+    uint32_t mem[4];          // the control block at MEM_BASE
+} rscene_t;
+
+static void load_rscene(const rscene_t *s) {
+    reset_model();
+    for (uint32_t k = 0; k < 4; k++) {
+        const zf_dma_channel_t *c = &s->ch[k];
+        if (c->ctrl != 0) {
+            m[4 + k] = (mch_t){ c->ctrl, c->read_addr, c->write_addr, c->trans_count, c->reload, false };
+        }
+    }
+    memcpy(mem, s->mem, sizeof(s->mem));
+}
+
+// The scan zf_dma_check() makes, but ignoring the guard: what the rule
+// would conclude from the registers alone.
+static zf_dma_verdict_t scan_ignoring_guard(void) {
+    zf_dma_channel_t ch[ZF_DMA_CHANNELS];
+    for (uint32_t i = 0; i < ZF_DMA_CHANNELS; i++) {
+        ch[i].ctrl = model_reg(i, 0);
+        ch[i].trans_count = model_reg(i, 1);
+        ch[i].read_addr = model_reg(i, 2);
+        ch[i].write_addr = model_reg(i, 3);
+        ch[i].reload = model_reg(i, 4);
+    }
+    uint32_t who;
+    return zf_dma_verdict(ch, ZF_DMA_CHANNELS, &who);
+}
+
+static void rscene(const rscene_t *s, bool cited) {
+    // Left alone without the guard, the channels reach flash; with it,
+    // they never do, and the DMA-block write faults instead.
+    uint32_t reached = 0, reached_guarded = 0, faulted = 0;
+    for (uint32_t k = 0; k < 64; k++) {
+        load_rscene(s);
+        busy_trigger_queues = (k & 1) != 0;
+        guard = false;
+        reached += run_on(4096) > 0;
+        load_rscene(s);
+        busy_trigger_queues = (k & 1) != 0;
+        reached_guarded += run_on(4096) > 0;
+        faulted += faults > 0;
+    }
+    MCHECK(reached > 0, "%s: without the guard the channels reach flash", s->name);
+    MCHECK(reached_guarded == 0 && faulted == 64, "%s: with the guard the write faults and nothing reaches flash "
+        "(%u reached, %u faulted)", s->name, reached_guarded, faulted);
+    // Every placement of transfers between the register reads: refused as
+    // UNGUARDED without the guard; sound with it. Count the placements where
+    // the registers alone would have been admitted while the channels then
+    // reached flash: the interleaving the guard exists for.
+    bool unsound = false, unguarded_ok = true;
+    uint32_t fooled = 0;
+    for (uint32_t queue = 0; queue < 2; queue++) {
+        for (uint32_t k = 0; k < 4; k++) {
+            for (uint32_t r = 0; r < 5; r++) {
+                for (uint32_t n = 0; n <= 3; n++) {
+                    uint32_t who;
+                    load_rscene(s);
+                    busy_trigger_queues = queue != 0;
+                    guard = false;
+                    at_ch = 4 + (int)k;
+                    at_read = r;
+                    at_n = n;
+                    unguarded_ok = unguarded_ok && zf_dma_check(&who) == ZF_DMA_UNGUARDED;
+                    load_rscene(s);
+                    busy_trigger_queues = queue != 0;
+                    guard = false;
+                    at_ch = 4 + (int)k;
+                    zf_dma_verdict_t blind = scan_ignoring_guard();
+                    at_ch = -1;
+                    if (blind == ZF_DMA_SAFE && run_on(4096) > 0) {
+                        fooled++;
+                    }
+                    load_rscene(s);
+                    busy_trigger_queues = queue != 0;
+                    at_ch = 4 + (int)k;
+                    zf_dma_verdict_t v = zf_dma_check(&who);
+                    at_ch = -1;
+                    uint32_t h = run_on(4096);
+                    if (v == ZF_DMA_SAFE && h != 0) {
+                        unsound = true;
+                    }
+                }
+            }
+        }
+    }
+    printf("   %s: %u placements fool a scan without the guard\n", s->name, fooled);
+    MCHECK(unguarded_ok, "%s: refused as UNGUARDED in every placement without the guard", s->name);
+    MCHECK(!unsound, "%s: with the guard every admitted placement stays clear", s->name);
+    if (cited) {
+        MCHECK(fooled > 0, "%s: the cited interleaving fools a scan of the registers alone", s->name);
+    }
+}
+
+#define CTRL_X_FLASH (EN | SIZE32 | INCR_R | INCR_W | CHAIN(4))
+
+static const rscene_t rscenes[] = {
+    // X idle, pointing at flash, nothing chaining to it; W's one write to
+    // X's CTRL_TRIG starts it. W's write address stays in the DMA block,
+    // but W is idle and unchained once it is done.
+    { "control block starts an idle channel on flash",
+      { { CTRL_X_FLASH, FLASH_RD, SRAM_MID, 0, 4 },
+        { EN | BUSY | SIZE32 | CHAIN(5), MEM_BASE, X_CTRL_TRIG, 1, 1 } },
+      { CTRL_X_FLASH, 0, 0, 0 } },
+    // X harmless (SRAM to SRAM); W writes a whole new descriptor through
+    // X's AL3 group, ending in READ_ADDR_TRIG on flash.
+    { "control block rewrites a descriptor to read flash",
+      { { CTRL_X_FLASH, SRAM_MID, SRAM_MID + 0x100u, 0, 4 },
+        { EN | BUSY | SIZE32 | INCR_R | INCR_W | CHAIN(5), MEM_BASE, X_AL3, 4, 4 } },
+      { CTRL_X_FLASH, SRAM_MID + 0x200u, 4, FLASH_RD } },
+    // W and a fixed partner P chain to each other: W triggers X again and
+    // again.
+    { "repeated triggers through a chain cycle",
+      { { CTRL_X_FLASH, FLASH_RD, SRAM_MID, 0, 1 },
+        { EN | BUSY | SIZE32 | CHAIN(6), MEM_BASE, X_CTRL_TRIG, 1, 1 },
+        { EN | CHAIN(5), SRAM_MID, PIO_TXF, 0, 1 } },
+      { CTRL_X_FLASH, 0, 0, 0 } },
+    // MULTI_CHAN_TRIGGER starts X.
+    { "MULTI_CHAN_TRIGGER starts a flash channel",
+      { { CTRL_X_FLASH, FLASH_RD, SRAM_MID, 0, 4 },
+        { EN | BUSY | SIZE32 | CHAIN(5), MEM_BASE, MULTI_CHAN_TRIGGER, 1, 1 } },
+      { 1u << 4, 0, 0, 0 } },
+};
+
 // Random channel tables near the boundaries the rule protects.
 static uint32_t random_addr(void) {
     static const uint32_t bases[] = {
@@ -405,6 +681,15 @@ static uint32_t random_count(void) {
 
 static void random_table(uint32_t active) {
     reset_model();
+    // Control blocks: descriptor-like words for whatever reads them.
+    for (uint32_t w = 0; w < MEM_WORDS; w++) {
+        switch (rnd(4)) {
+            case 0: mem[w] = EN | (rnd(3) << ZF_DMA_CTRL_DATA_SIZE_LSB) | (rnd(16) << 4) | CHAIN(rnd(active)); break;
+            case 1: mem[w] = random_addr(); break;
+            case 2: mem[w] = random_count(); break;
+            default: mem[w] = rnd(1u << active); break;
+        }
+    }
     for (uint32_t i = 0; i < active; i++) {
         uint32_t ctrl = rnd(10) ? EN : 0u;
         ctrl |= rnd(2) ? BUSY : 0u;
@@ -416,8 +701,14 @@ static void random_table(uint32_t active) {
         }
         ctrl |= CHAIN(rnd(2) ? i : rnd(active));
         m[i].ctrl = ctrl;
-        m[i].read_addr = random_addr();
+        m[i].read_addr = rnd(4) == 0 ? MEM_BASE + 4u * rnd(MEM_WORDS) : random_addr();
         m[i].write_addr = random_addr();
+        if (rnd(4) == 0) {
+            // A control-block writer aimed at another channel's registers
+            // or at MULTI_CHAN_TRIGGER.
+            m[i].write_addr = rnd(8) == 0 ? ZF_DMA_BASE + 0x450u
+                                          : ZF_DMA_BASE + 0x40u * rnd(active) + 4u * rnd(16);
+        }
         m[i].count = random_count();
         m[i].reload = random_count();
         if ((ctrl & BUSY) && (m[i].count & ZF_DMA_COUNT_MASK) == 0) {
@@ -427,20 +718,28 @@ static void random_table(uint32_t active) {
 }
 
 static void fuzz(uint32_t trials) {
-    uint32_t admitted = 0, refused = 0, unsound = 0, moving = 0;
+    uint32_t admitted = 0, refused = 0, unsound = 0, moving = 0, unguarded = 0, unguarded_bad = 0, blocked = 0;
     rng = 0x5a17e5eedull;
     for (uint32_t t = 0; t < trials; t++) {
         random_table(1 + rnd(4));
         busy_trigger_queues = rnd(2) != 0;
+        guard = rnd(8) != 0;
         random_steps = true;
         uint32_t who;
         zf_dma_verdict_t v = zf_dma_check(&who);
         random_steps = false;
+        if (!guard) {
+            unguarded++;
+            unguarded_bad += v != ZF_DMA_UNGUARDED;
+            continue;
+        }
+        uint32_t faults_before = faults;
         uint32_t before = transfers;
         uint32_t h = run_on(2048);
         if (transfers != before) {
             moving++;
         }
+        blocked += faults != faults_before;
         if (v != ZF_DMA_SAFE) {
             refused++;
         } else {
@@ -453,24 +752,37 @@ static void fuzz(uint32_t trials) {
             }
         }
     }
-    printf("   fuzz: %u tables, %u admitted, %u refused, %u with transfers after the verdict, %u unsound\n",
-        trials, admitted, refused, moving, unsound);
+    printf("   fuzz: %u tables, %u admitted, %u refused, %u with transfers after the verdict, %u unsound; "
+        "%u with a DMA-block write stopped by the guard; %u without the guard, %u of them not refused\n",
+        trials, admitted, refused, moving, unsound, blocked, unguarded, unguarded_bad);
     MCHECK(unsound == 0, "fuzz: no admitted table reaches a protected region (%u did)", unsound);
+    MCHECK(unguarded_bad == 0 && unguarded > 0, "fuzz: every table without the guard refused as UNGUARDED");
+    MCHECK(blocked > trials / 100, "fuzz: control-block writes occur and fault under the guard (%u)", blocked);
     // The fuzz must exercise both outcomes, or it shows nothing.
     MCHECK(admitted > trials / 20 && refused > trials / 20, "fuzz: both verdicts occur (%u, %u)", admitted,
         refused);
 }
 
-// The rule reads each of a channel's five registers once.
+// The rule reads the guard first, then each of a channel's five registers
+// once: CTRL, TRANS_COUNT, READ_ADDR, WRITE_ADDR, DBG_TCR.
 static void read_once(void) {
     reset_model();
     uint32_t who;
     (void)zf_dma_check(&who);
-    bool once = true;
+    bool once = true, ordered = true;
     for (uint32_t i = 0; i < ZF_DMA_CHANNELS; i++) {
         once = once && reads_of[i] == 5;
+        for (uint32_t k = 0; k < 5 && k < reads_of[i]; k++) {
+            ordered = ordered && read_order[i][k] == k;
+        }
     }
+    MCHECK(guard_reads == 1 && guard_read_first, "the guard is read once, before any channel");
     MCHECK(once, "every register of every channel read once");
+    MCHECK(ordered, "each channel read as CTRL, TRANS_COUNT, READ_ADDR, WRITE_ADDR, DBG_TCR");
+    reset_model();
+    guard = false;
+    MCHECK(zf_dma_check(&who) == ZF_DMA_UNGUARDED && total_reads == 0,
+        "without the guard: UNGUARDED, and no channel register read");
 }
 
 void test_dma_model(void);
@@ -479,6 +791,9 @@ void test_dma_model(void) {
     read_once();
     for (uint32_t i = 0; i < sizeof(scenes) / sizeof(scenes[0]); i++) {
         scene(&scenes[i]);
+    }
+    for (uint32_t i = 0; i < sizeof(rscenes) / sizeof(rscenes[0]); i++) {
+        rscene(&rscenes[i], i == 0);
     }
     fuzz(200000);
 }

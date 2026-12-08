@@ -217,7 +217,7 @@ let
       grep -qx 'host_msc: ok' test-log
       grep -q '^host_dma_regs: ok' test-log
       grep -qx 'host_layout: ok' test-log
-      test "$(grep -c '^ok   mutant ' test-log)" -eq 19
+      test "$(grep -c '^ok   mutant ' test-log)" -eq 20
       runHook postBuild
     '';
     installPhase = ''

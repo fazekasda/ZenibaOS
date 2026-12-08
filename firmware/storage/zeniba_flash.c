@@ -59,8 +59,13 @@ static struct {
 } unit;
 
 // Every field changes only under the statistics lock (zf_port_stats_lock),
-// one update group at a time, so a snapshot or a reset never sees half of a
-// unit's accounting and never loses a concurrent update. The lock is a leaf:
+// so a snapshot or a reset never loses or tears an update. The groups that
+// change together, in one critical section, are: a unit's park, stall,
+// recheck, refusal and QMI accounting; a DMA wait; an error's count with
+// last_error. calls, staged_bytes, erased_sectors and programmed_pages are
+// each their own update, made at different points of a call, so a snapshot
+// taken while a write runs can show, say, a unit counted before the erase
+// it belongs to. The lock is a leaf:
 // it is taken after the service lock when both are held, nothing else is
 // taken under it, and it is never held across a unit, a park, a client call
 // or the masked section.
@@ -207,6 +212,7 @@ void zf_get_stats(zf_stats_t *out) {
     *out = stats;
     stats_unlock(irq);
     out->stack_peak_bytes = zf_port_stack_peak();
+    out->dma_guarded = zf_port_dma_guarded() ? 1u : 0u;
 }
 
 void zf_reset_stats(zf_stats_t *prior) {
@@ -218,6 +224,7 @@ void zf_reset_stats(zf_stats_t *prior) {
     stats_unlock(irq);
     if (prior != NULL) {
         prior->stack_peak_bytes = zf_port_stack_peak();
+        prior->dma_guarded = zf_port_dma_guarded() ? 1u : 0u;
     }
 }
 
@@ -274,7 +281,7 @@ static zf_status_t run_unit(uint32_t op, uint32_t flash_offset, const uint8_t *s
             waited = true;
             if (expired(zf_now_us(), deadline)) {
                 uint32_t irq = stats_lock();
-                stats.dma_refusals[verdict & 3]++;
+                stats.dma_refusals[(uint32_t)verdict < ZF_DMA_VERDICTS ? (uint32_t)verdict : 0u]++;
                 stats.dma_last_offender = offender;
                 stats_unlock(irq);
                 status = ZF_EBUSY;
@@ -332,7 +339,7 @@ static zf_status_t run_unit(uint32_t op, uint32_t flash_offset, const uint8_t *s
         } else {
             stats.dma_rechecks++;
             if (give_up) {
-                stats.dma_refusals[unit.dma_verdict & 3]++;
+                stats.dma_refusals[unit.dma_verdict < ZF_DMA_VERDICTS ? unit.dma_verdict : 0u]++;
                 stats.dma_last_offender = unit.dma_offender;
             }
         }

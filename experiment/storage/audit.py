@@ -402,6 +402,35 @@ def main():
     expect(not any(op.startswith("bl") for _a, op, _x in victim),
            "the lockout victim handler makes no calls: the FIFO push is inline")
 
+    # ---- the DMA ownership guard ----
+    # zf_dma_guard_init() clears ACCESSCTRL_DMA.DMA before main(): it must be
+    # in the constructor table runtime_init() walks, and the admission check
+    # in RAM must read ACCESSCTRL (0x40060000 + 0x44) itself.
+    ctor = syms.get("zf_dma_guard_init", (None, ""))[0]
+    lo = syms.get("__init_array_start", (None, ""))[0]
+    hi = syms.get("__init_array_end", (None, ""))[0]
+    entries = []
+    if lo is not None and hi is not None and hi > lo:
+        dump = run("arm-none-eabi-objdump", "-s", "--start-address=0x%x" % lo, "--stop-address=0x%x" % hi, elf)
+        for line in dump.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and re.fullmatch(r"[0-9a-f]{8}", parts[0]):
+                for w in parts[1:5]:
+                    if re.fullmatch(r"[0-9a-f]{8}", w):
+                        entries.append(int.from_bytes(bytes.fromhex(w), "little"))
+    expect(ctor is not None and (ctor | 1) in entries,
+           "the DMA ownership guard constructor zf_dma_guard_init is in the constructor table (%d entries)"
+           % len(entries))
+    walker = [x for _a, op, x in funcs.get("runtime_init", {"insns": []})["insns"] if op == ".word"]
+    expect(lo is not None and hi is not None and "0x%08x" % lo in walker and "0x%08x" % hi in walker,
+           "runtime_init walks __init_array_start..__init_array_end")
+    guard_body = funcs.get("zf_dma_guard_init", {"insns": []})["insns"]
+    expect(any(op == "str" and "#68" in x for _a, op, x in guard_body)
+           and any(op == ".word" and x == "0x40060000" for _a, op, x in guard_body),
+           "zf_dma_guard_init writes ACCESSCTRL_DMA (0x40060044)")
+    check_lits = [x for _a, op, x in funcs.get("zf_port_dma_check", {"insns": []})["insns"] if op == ".word"]
+    expect("0x40060000" in check_lits, "the admission check in RAM reads ACCESSCTRL itself")
+
     # ---- the runtime is P08's ----
     mine = map_sections(base + ".elf.map", RUNTIME_OBJECTS)
     theirs = map_sections(p08 + ".elf.map", RUNTIME_OBJECTS)

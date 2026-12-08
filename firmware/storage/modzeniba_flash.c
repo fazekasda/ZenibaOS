@@ -8,7 +8,7 @@
 //
 //   partitions()   ((name, offset, bytes, writable), ...) in flash order
 //   stats()        dict of zf_stats_t
-//   reset_stats()  clears them; an update is never lost between the two
+//   reset_stats()  clears them and returns the dict they held at that instant
 //   PUBLIC_OFFSET, PUBLIC_BYTES, PRIVATE_OFFSET, PRIVATE_BYTES,
 //   STORAGE_OFFSET, STORAGE_BYTES, SECTOR_BYTES   layout constants
 
@@ -39,9 +39,8 @@ static void put(mp_obj_t d, const char *key, uint64_t v) {
     mp_obj_dict_store(d, mp_obj_new_str(key, strlen(key)), mp_obj_new_int_from_ull(v));
 }
 
-static mp_obj_t zfm_stats(void) {
-    zf_stats_t s;
-    zf_get_stats(&s);
+static mp_obj_t stats_dict(const zf_stats_t *p) {
+    zf_stats_t s = *p;
     mp_obj_t d = mp_obj_new_dict(32);
     put(d, "calls", s.calls);
     put(d, "erased_sectors", s.erased_sectors);
@@ -58,6 +57,8 @@ static mp_obj_t zfm_stats(void) {
     put(d, "dma_refused_busy", s.dma_refusals[1]);
     put(d, "dma_refused_chained", s.dma_refusals[2]);
     put(d, "dma_refused_reprogram", s.dma_refusals[3]);
+    put(d, "dma_refused_unguarded", s.dma_refusals[4]);
+    put(d, "dma_guarded", s.dma_guarded);
     put(d, "dma_last_offender", s.dma_last_offender);
     put(d, "qmi_repairs", s.qmi_repairs);
     put(d, "staged_bytes", s.staged_bytes);
@@ -71,11 +72,21 @@ static mp_obj_t zfm_stats(void) {
     mp_obj_dict_store(d, MP_OBJ_NEW_QSTR(MP_QSTR_last_error), MP_OBJ_NEW_SMALL_INT(s.last_error));
     return d;
 }
+
+static mp_obj_t zfm_stats(void) {
+    zf_stats_t s;
+    zf_get_stats(&s);
+    return stats_dict(&s);
+}
 static MP_DEFINE_CONST_FUN_OBJ_0(zfm_stats_obj, zfm_stats);
 
+// Returns what it cleared, taken in the same critical section as the
+// clear: stats() followed by reset_stats() could miss updates made between
+// the two calls, the value returned here cannot.
 static mp_obj_t zfm_reset_stats(void) {
-    zf_reset_stats(NULL);
-    return mp_const_none;
+    zf_stats_t prior;
+    zf_reset_stats(&prior);
+    return stats_dict(&prior);
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zfm_reset_stats_obj, zfm_reset_stats);
 

@@ -43,14 +43,18 @@ class Board:
 
 
 class Flash:
-    """The service statistics; units are the fake flash's erases and programs."""
+    """The service statistics; units are the fake flash's erases and programs.
+    guarded=False stands for an image whose DMA ownership guard is missing."""
+
+    def __init__(self, guarded=True):
+        self.guarded = guarded
 
     def partitions(self):
         return (("private", 0xF00000, 0xFE000, True),)
 
     def reset_stats(self):
-        pass
+        return self.stats()
 
     def stats(self):
         return {"critical_sections": rp2.counts["erase"] + rp2.counts["program"], "err_EVERIFY": 0,
-                "stall_max_us": 1000}
+                "stall_max_us": 1000, "dma_guarded": 1 if self.guarded else 0}

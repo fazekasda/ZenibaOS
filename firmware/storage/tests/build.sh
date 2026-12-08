@@ -59,7 +59,8 @@ fi
 #   busy      a busy flash channel admitted
 #   chain     chains into a flash channel ignored
 #   span      transfer spans ignored (current address only)
-#   order     TRANS_COUNT read after READ_ADDR (review of 380bf09, finding 1)
+#   order     TRANS_COUNT read after both addresses, once (review of 380bf09, finding 1)
+#   guard     the DMA ownership guard not checked (review of 9b6aaec)
 #   maxcount  one run of the larger of count and reload, as before that review
 #   cycle     chain cycles not unbounded (finding 2)
 #   starts    a channel's predecessors' own starts not counted
@@ -70,17 +71,24 @@ fi
 #   verify    no read-back
 #   stats     statistics updated, copied and cleared without their lock
 # (mutant-tinyusb and mutant-cmdscope are host_msc against altered drivers.)
+# mutate <name> <file> <from> <to> [<from2> <to2>]: each pattern must occur.
 mutate() {
     name=$1
     file=$2
-    from=$3
-    to=$4
     dir="$out/mutant-$name.d"
     mkdir -p "$dir"
     cp "$here/zeniba_flash.c" "$here/zeniba_flash_dma.h" "$dir/"
-    grep -qF -- "$from" "$here/$file" || { echo "mutant $name: pattern not found" >&2; exit 1; }
-    awk -v f="$from" -v t="$to" '{ i = index($0, f); if (i) { $0 = substr($0, 1, i - 1) t substr($0, i + length(f)) } print }' \
-        "$here/$file" > "$dir/$file"
+    cp "$here/$file" "$dir/$file.in"
+    shift 2
+    while [ "$#" -ge 2 ]; do
+        from=$1
+        to=$2
+        shift 2
+        grep -qF -- "$from" "$dir/$file.in" || { echo "mutant $name: pattern not found: $from" >&2; exit 1; }
+        awk -v f="$from" -v t="$to" '{ i = index($0, f); if (i) { $0 = substr($0, 1, i - 1) t substr($0, i + length(f)) } print }' \
+            "$dir/$file.in" > "$dir/$file"
+        cp "$dir/$file" "$dir/$file.in"
+    done
     "$cc" -std=c11 -O2 -w -pthread -I"$dir" -I"$here" -I"$here/tests" -I"$lfs" \
         $lfs_flags -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000 \
         "$here/tests/host_flash.c" "$here/tests/host_sim.c" "$here/tests/host_dma_model.c" "$dir/zeniba_flash.c" \
@@ -93,8 +101,10 @@ mutate dmamask zeniba_flash.c 'int verdict = zf_port_dma_check(&offender);' 'int
 mutate busy zeniba_flash_dma.h 'busy |= 1u << i;' '(void)busy;'
 mutate chain zeniba_flash_dma.h '                chained |= 1u << i;' '                (void)chained;'
 mutate span zeniba_flash_dma.h '    if (step == ZF_STEP_FIXED || beats == 1) {' '    if (1) {'
-mutate order zeniba_flash_dma.h '        ch[i].read_addr = ZF_DMA_READ_ADDR(i);' \
-    '        ch[i].read_addr = ZF_DMA_READ_ADDR(i); ch[i].trans_count = ZF_DMA_TRANS_COUNT(i);'
+mutate order zeniba_flash_dma.h '        ch[i].trans_count = ZF_DMA_TRANS_COUNT(i);' '' \
+    '        ch[i].write_addr = ZF_DMA_WRITE_ADDR(i);' \
+    '        ch[i].write_addr = ZF_DMA_WRITE_ADDR(i); ch[i].trans_count = ZF_DMA_TRANS_COUNT(i);'
+mutate guard zeniba_flash_dma.h '    if (!ZF_DMA_GUARDED()) {' '    if (0 && !ZF_DMA_GUARDED()) {'
 mutate maxcount zeniba_flash_dma.h \
     '            beats = count + (uint64_t)(uint32_t)starts[i] * (uint32_t)(reload != 0 ? reload : 1u);' \
     '            beats = count > reload ? count : reload;'

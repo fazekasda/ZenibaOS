@@ -94,6 +94,15 @@ bool sim_dma_busy(uint32_t ch);
 void sim_dma_abort_all(void);
 // Advances channels and checks for hazards. Called by the DMA engine thread.
 void sim_dma_update(void);
+// The statistics lock: how often it was taken, how many spins a core made
+// waiting for it, and a one-shot hook that the next taker runs while it
+// holds the lock.
+extern _Atomic uint32_t sim_stats_lock_taken;
+extern _Atomic uint32_t sim_stats_lock_waits;
+void sim_stats_hook(void (*fn)(void));
+// The DMA ownership guard (ACCESSCTRL_DMA.DMA clear); on after sim_reset().
+bool sim_dma_guarded(void);
+void sim_dma_set_guarded(bool guarded);
 // One-shot: the next masked DMA check reports a hazard.
 void sim_inject_masked_dma_hazard(void);
 // One-shot: right after the next read of channel watch's CTRL register,

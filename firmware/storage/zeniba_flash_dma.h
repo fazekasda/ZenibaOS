@@ -12,14 +12,28 @@
 // error bit is cleared. If the rule does not hold, the operation is refused
 // before anything changes, and the caller may retry.
 //
-// While both cores are held (the other core parked, this one masked) only
-// DMA itself can change a channel. From the RP2350 DMA chapter:
+// Ownership: only the CPU writes the DMA registers. A channel that writes
+// the DMA block (a control-block chain) could start or rewrite any channel
+// between two of the service's register reads, and then look idle and
+// unchained by the time it is read itself: no reading of the registers
+// can rule that out. So the RP2350 port denies the DMA master access to
+// the DMA register block (ACCESSCTRL_DMA.DMA = 0) from a constructor that
+// runs before main(), and zf_dma_check() reads that bit back first and
+// refuses with ZF_DMA_UNGUARDED unless it is clear. ACCESSCTRL resets with
+// LOCK.DMA set, so the DMA cannot write ACCESSCTRL to undo it. A DMA write
+// to the DMA block then raises a bus error and halts that channel instead
+// of taking effect. Control-block DMA is unsupported on this image.
+//
+// With that, and both cores held (the other core parked, this one
+// masked), only a channel's own transfers and chains change channels.
+// From the RP2350 DMA chapter:
 //
 //   * CTRL, the reload count (DBG_TCR) and an idle channel's addresses and
-//     count change only by a write to the DMA register block;
+//     count change only by a write to the DMA register block, which only
+//     the CPU can make, and both cores are held;
 //   * an enabled idle channel starts only on a trigger: a CPU write
-//     (excluded), a chain from an enabled channel that completes, or a DMA
-//     write to the DMA block. A trigger reloads TRANS_COUNT and its MODE
+//     (excluded), or a chain from an enabled channel that completes. A
+//     trigger reloads TRANS_COUNT and its MODE
 //     from DBG_TCR; it does not reload the addresses, so every run starts
 //     where the previous one stopped. A disabled channel ignores triggers
 //     and a busy disabled channel is paused;
@@ -47,13 +61,15 @@
 // TRANS_COUNT and TRANS_COUNT before the addresses (zf_dma_check), so the
 // count and the starts cover everything the channel does from the moment
 // each address was read: transfers made between the reads, and reads
-// ahead of the count, only shorten what is left. A channel idle when its CTRL was read and with no enabled channel
-// chaining to it cannot run.
+// ahead of the count, only shorten what is left. A channel idle when its
+// CTRL was read and with no enabled channel chaining to it cannot run.
 //
-// The operation is refused if, for any channel that can still transfer:
+// The operation is refused if the guard is not in place (UNGUARDED), or
+// if, for any channel that can still transfer:
 //
-//   REPROGRAM  its write span touches the DMA register block (it could start
-//              or reconfigure any channel behind the check);
+//   REPROGRAM  its write span touches the DMA register block (under the
+//              guard such a write only faults; refused anyway, so the rule
+//              does not depend on what a faulting channel does);
 //   CHAINED    it was idle and its read or write span touches a protected
 //              region;
 //   BUSY       it was busy and its span touches one.
@@ -68,6 +84,7 @@
 // The includer defines the register accessors before including this
 // header; on the badge they read dma_hw and dma_debug_hw, on the host the
 // simulation:
+//   ZF_DMA_GUARDED()  true when the DMA master cannot access the DMA block
 //   ZF_DMA_CTRL(ch)  ZF_DMA_READ_ADDR(ch)  ZF_DMA_WRITE_ADDR(ch)
 //   ZF_DMA_TRANS_COUNT(ch)  ZF_DMA_TCR_RELOAD(ch)
 // Every function is always inlined: the masked section calls them, and an
@@ -110,11 +127,19 @@
 #define ZF_XIP_AUX_BASE 0x50500000u      // XIP stream FIFOs: reading them streams flash
 #define ZF_XIP_AUX_END 0x50600000u
 
+// ACCESSCTRL (hardware/regs/accessctrl.h, platform_defs.h): the DMA
+// register, its DMA-master bit, and the write password.
+#define ZF_ACCESSCTRL_BASE 0x40060000u
+#define ZF_ACCESSCTRL_DMA_OFFSET 0x44u
+#define ZF_ACCESSCTRL_DMA_DMA_BIT 0x40u
+#define ZF_ACCESSCTRL_PASSWORD 0xacce0000u
+
 typedef enum {
     ZF_DMA_SAFE = 0,
     ZF_DMA_BUSY = 1,       // a busy channel's span touches a protected region
     ZF_DMA_CHAINED = 2,    // a chained-to channel's span touches one
     ZF_DMA_REPROGRAM = 3,  // a channel that may run writes the DMA block
+    ZF_DMA_UNGUARDED = 4,  // the DMA master may access the DMA block
 } zf_dma_verdict_t;
 
 typedef struct {
@@ -368,6 +393,12 @@ ZF_ALWAYS_INLINE zf_dma_verdict_t zf_dma_verdict(const zf_dma_channel_t *ch, uin
 // count covers every transfer left from the addresses read afterwards (a
 // count read after the address could miss the transfers made in between).
 ZF_ALWAYS_INLINE zf_dma_verdict_t zf_dma_check(uint32_t *offender) {
+    // The guard first: without it, a channel could rewrite others between
+    // the reads below.
+    if (!ZF_DMA_GUARDED()) {
+        *offender = 0;
+        return ZF_DMA_UNGUARDED;
+    }
     zf_dma_channel_t ch[ZF_DMA_CHANNELS];
     for (uint32_t i = 0; i < ZF_DMA_CHANNELS; i++) {
         ch[i].ctrl = ZF_DMA_CTRL(i);

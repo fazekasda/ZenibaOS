@@ -131,8 +131,9 @@ def run(name, **kw):
     kw.setdefault("board", Board())
     kw.setdefault("thread", _thread)
     kw.setdefault("net_config", {"size": SIZE, "interval_ms": 0})
+    kw.setdefault("flash", Flash())
     try:
-        return zeniba_s02.main(saves=6, flash=Flash(), pump_ms=8000, long_saves=1, long_bytes=16384, **kw)
+        return zeniba_s02.main(saves=6, pump_ms=8000, long_saves=1, long_bytes=16384, **kw)
     finally:
         vfs.umount("/")
         vfs.mount(vfs.VfsPosix(), "/")
@@ -154,6 +155,8 @@ check(run("core 1 idle", net=Net(SIZE, RATE), thread=NoThread()) == "FAIL",
       "no core 1 progress inside the windows fails")
 check(run("core 1 never collects", net=Net(SIZE, RATE), gc_every=0) == "FAIL",
       "no collection inside any window fails")
+check(run("DMA ownership guard missing", net=Net(SIZE, RATE), flash=Flash(guarded=False)) == "FAIL",
+      "an image without the DMA ownership guard fails")
 check(run("no provisioning", net=None) == "INCOMPLETE",
       "without provisioning the result is INCOMPLETE, never PASS")
 

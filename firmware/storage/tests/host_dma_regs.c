@@ -5,6 +5,8 @@
 // passes on the include path. A mismatch fails the compile.
 #include <stdio.h>
 
+#include "hardware/platform_defs.h"
+#include "hardware/regs/accessctrl.h"
 #include "hardware/regs/addressmap.h"
 #include "hardware/regs/dma.h"
 #include "hardware/regs/qmi.h"
@@ -37,6 +39,14 @@ SAME(ZF_XIP_QMI_BASE, XIP_QMI_BASE);
 SAME(ZF_DMA_BASE, DMA_BASE);
 SAME(ZF_DMA_END, USBCTRL_BASE);
 SAME(ZF_XIP_AUX_BASE, XIP_AUX_BASE);
+SAME(ZF_ACCESSCTRL_BASE, ACCESSCTRL_BASE);
+SAME(ZF_ACCESSCTRL_DMA_OFFSET, ACCESSCTRL_DMA_OFFSET);
+SAME(ZF_ACCESSCTRL_DMA_DMA_BIT, ACCESSCTRL_DMA_DMA_BITS);
+SAME(ZF_ACCESSCTRL_PASSWORD, ACCESSCTRL_PASSWORD_BITS);
+// The DMA cannot write ACCESSCTRL to undo the guard: LOCK.DMA is set out of reset.
+SAME(ACCESSCTRL_LOCK_RESET & ACCESSCTRL_LOCK_DMA_BITS, ACCESSCTRL_LOCK_DMA_BITS);
+// The guard is a change: out of reset the DMA may access the DMA block.
+SAME(ACCESSCTRL_DMA_RESET & ACCESSCTRL_DMA_DMA_BITS, ACCESSCTRL_DMA_DMA_BITS);
 
 int main(void) {
     // The 32 KiB windows cover each block's registers and nothing it does
@@ -54,6 +64,6 @@ int main(void) {
         printf("FAIL host_dma_regs\n");
         return 1;
     }
-    printf("host_dma_regs: ok (25 constants match the pinned SDK headers)\n");
+    printf("host_dma_regs: ok (31 constants match the pinned SDK headers)\n");
     return 0;
 }

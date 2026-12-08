@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 
+#include <stdbool.h>
 #include <stdint.h>
 
 // The DMA rule reads the simulated registers one at a time, as the badge
@@ -26,6 +27,8 @@ uint32_t sim_dma_reg_trans_count(uint32_t ch);
 uint32_t sim_dma_reg_reload(uint32_t ch);
 #define ZF_DMA_TRANS_COUNT(n) sim_dma_reg_trans_count(n)
 #define ZF_DMA_TCR_RELOAD(n) sim_dma_reg_reload(n)
+bool sim_dma_guarded(void);
+#define ZF_DMA_GUARDED() sim_dma_guarded()
 
 #include "host_sim.h"
 #include "zeniba_flash.h"
@@ -61,6 +64,7 @@ static _Atomic int gc_lock;
 static _Atomic int inject_masked_hazard;
 static _Atomic int handoff_watch = -1, handoff_from = -1;
 static _Atomic uint32_t churn_mask;
+static _Atomic bool dma_guard = true;   // ACCESSCTRL_DMA.DMA clear, as the badge's constructor leaves it
 static _Atomic uint32_t lockout_attempts;
 
 typedef struct {
@@ -136,6 +140,7 @@ void sim_reset(void) {
     handoff_watch = -1;
     handoff_from = -1;
     churn_mask = 0;
+    dma_guard = true;
     qmi_configured();
     pthread_mutex_lock(&dma_mu);
     memset(dma, 0, sizeof(dma));
@@ -343,6 +348,18 @@ void sim_dma_update(void) {
     pthread_mutex_unlock(&dma_mu);
 }
 
+bool sim_dma_guarded(void) {
+    return dma_guard;
+}
+
+void sim_dma_set_guarded(bool guarded) {
+    dma_guard = guarded;
+}
+
+bool zf_port_dma_guarded(void) {
+    return dma_guard;
+}
+
 void sim_inject_masked_dma_hazard(void) {
     inject_masked_hazard = 1;
 }
@@ -493,6 +510,12 @@ void zf_port_unlock(void) {
 // holds it, it answers no lockout or park request (it never polls).
 static atomic_flag stats_flag = ATOMIC_FLAG_INIT;
 _Atomic uint32_t sim_stats_lock_waits;
+_Atomic uint32_t sim_stats_lock_taken;
+static void (*_Atomic stats_hook)(void);
+
+void sim_stats_hook(void (*fn)(void)) {
+    stats_hook = fn;
+}
 
 uint32_t zf_port_stats_lock(void) {
     uint32_t was = 0;
@@ -503,6 +526,12 @@ uint32_t zf_port_stats_lock(void) {
     while (atomic_flag_test_and_set_explicit(&stats_flag, memory_order_acquire)) {
         sim_stats_lock_waits++;
         relax();
+    }
+    sim_stats_lock_taken++;
+    // One-shot test hook, run while this core holds the lock.
+    void (*fn)(void) = atomic_exchange(&stats_hook, NULL);
+    if (fn != NULL) {
+        fn();
     }
     return was;
 }

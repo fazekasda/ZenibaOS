@@ -25,6 +25,7 @@
 
 #include "hardware/dma.h"
 #include "hardware/flash.h"
+#include "hardware/structs/accessctrl.h"
 #include "hardware/structs/ioqspi.h"
 #include "hardware/structs/dma_debug.h"
 #include "hardware/structs/qmi.h"
@@ -35,6 +36,7 @@
 #include "pico.h"
 
 #include "zeniba_flash.h"
+#define ZF_DMA_GUARDED() ((accessctrl_hw->dma & ACCESSCTRL_DMA_DMA_BITS) == 0u)
 #define ZF_DMA_CTRL(n) (dma_hw->ch[n].al1_ctrl)
 #define ZF_DMA_READ_ADDR(n) (dma_hw->ch[n].read_addr)
 #define ZF_DMA_WRITE_ADDR(n) (dma_hw->ch[n].write_addr)
@@ -75,6 +77,10 @@ _Static_assert(IO_QSPI_BASE == ZF_IO_QSPI_BASE && PADS_QSPI_BASE == ZF_PADS_QSPI
     && XIP_CTRL_BASE == ZF_XIP_CTRL_BASE && XIP_QMI_BASE == ZF_XIP_QMI_BASE, "flash interface blocks");
 _Static_assert(DMA_BASE == ZF_DMA_BASE && USBCTRL_BASE == ZF_DMA_END && XIP_AUX_BASE == ZF_XIP_AUX_BASE,
     "DMA and XIP aux blocks");
+_Static_assert(ACCESSCTRL_BASE == ZF_ACCESSCTRL_BASE && ACCESSCTRL_DMA_OFFSET == ZF_ACCESSCTRL_DMA_OFFSET
+    && ACCESSCTRL_DMA_DMA_BITS == ZF_ACCESSCTRL_DMA_DMA_BIT && ACCESSCTRL_PASSWORD_BITS == ZF_ACCESSCTRL_PASSWORD,
+    "ACCESSCTRL DMA guard");
+_Static_assert(ZF_DMA_UNGUARDED + 1 == ZF_DMA_VERDICTS, "verdict count");
 
 void __real_flash_range_erase(uint32_t flash_offs, size_t count);
 void __real_flash_range_program(uint32_t flash_offs, const uint8_t *data, size_t count);
@@ -141,6 +147,22 @@ uint32_t zf_port_stats_lock(void) {
 void zf_port_stats_unlock(uint32_t state) {
     __atomic_clear(&zf_stats_flag, __ATOMIC_RELEASE);
     restore_interrupts_from_disabled(state);
+}
+
+// The DMA ownership guard (zeniba_flash_dma.h): the DMA master may not
+// access the DMA registers, so no channel can start or rewrite another
+// behind the admission check. Set once, before main(), from Secure
+// privileged code; ACCESSCTRL needs its password in the upper half of the
+// write. The rule reads the bit back in every check and refuses without
+// it, so a guard that did not take (or was undone) stops flash writes
+// rather than weakening the rule.
+static void __attribute__((constructor)) zf_dma_guard_init(void) {
+    uint32_t v = accessctrl_hw->dma & ACCESSCTRL_DMA_BITS;
+    accessctrl_hw->dma = ACCESSCTRL_PASSWORD_BITS | (v & ~ACCESSCTRL_DMA_DMA_BITS);
+}
+
+bool zf_port_dma_guarded(void) {
+    return ZF_DMA_GUARDED();
 }
 
 // AL1_CTRL reads CTRL without the trigger side effect of CTRL_TRIG. Nothing

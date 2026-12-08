@@ -45,7 +45,8 @@
 # window counts only events inside it, and all events inside the save.
 #
 # RESULT here covers the local checks: every save read back, the last one
-# intact, no verify error from the service, core 1 progress inside every
+# intact, no verify error from the service, the service's DMA ownership
+# guard in place, core 1 progress inside every
 # window, a collection inside at least one window, a frame finished inside
 # at least one window, one window with flash units, core 1 progress and a
 # finished frame at once, and a download whose size and SHA-256 match the
@@ -402,6 +403,8 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
         problems.append("last save lost")
     if s["err_EVERIFY"]:
         problems.append("verify errors")
+    if not s["dma_guarded"]:
+        problems.append("the DMA ownership guard is not in place (ACCESSCTRL_DMA.DMA set)")
     if not alloc.started or core1_idle:
         problems.append("core 1 made no progress during saves %r" % (core1_idle[:5],))
     if not gc_windows:

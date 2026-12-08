@@ -627,6 +627,31 @@ static void test_dma_wait(void) {
     sim_dma_abort_all();
     sim_dma_config(10, SRAM_ADDR, PIO_TXF, 80, -1, true);
 
+    begin("without the DMA ownership guard every unit is refused, channels untouched");
+    // A display-style channel running from SRAM, harmless with the guard.
+    sim_dma_config(0, SRAM_ADDR, PIO_TXF, 100000000, -1, true);
+    sim_dma_trigger(0);
+    sim_dma_set_guarded(false);
+    uint32_t ctrl_before[ZF_DMA_CHANNELS];
+    for (uint32_t i = 0; i < ZF_DMA_CHANNELS; i++) {
+        ctrl_before[i] = sim_dma_ctrl(i);
+    }
+    CHECK_EQ(zf_port_dma_check(&who), ZF_DMA_UNGUARDED);
+    CHECK_EQ(zf_write(ZF_PART_PRIVATE, 0, pattern, SECTOR), ZF_EBUSY);
+    CHECK_EQ(sim_count.ops, 0);
+    zf_get_stats(&s);
+    CHECK_EQ(s.dma_refusals[ZF_DMA_UNGUARDED], 1);
+    CHECK_EQ(s.dma_guarded, 0);
+    for (uint32_t i = 0; i < ZF_DMA_CHANNELS; i++) {
+        CHECK_EQ(sim_dma_ctrl(i), ctrl_before[i]);
+    }
+    sim_dma_set_guarded(true);
+    CHECK_EQ(zf_write(ZF_PART_PRIVATE, 0, pattern, SECTOR), ZF_OK);
+    zf_get_stats(&s);
+    CHECK_EQ(s.dma_guarded, 1);
+    sim_dma_abort_all();
+    no_faults("dma guard");
+
     begin("a running channel reading the QMI's DIRECT_RX FIFO is refused");
     sim_dma_config(11, QMI_DIRECT_RX, SRAM_ADDR, 100000000, -1, true);
     sim_dma_shape(11, SIZE32 | INCR_W, 8, 8);
@@ -753,6 +778,70 @@ static void *stats_peer_main(void *arg) {
     stats_work(p);
     sim_set_running(p->core, false);
     return NULL;
+}
+
+// Deterministic: core 0 resets the statistics; while the production reset
+// holds the statistics lock (the hook runs there), core 1 makes an invalid
+// call. Core 1 must be seen spinning on the lock, must not finish while
+// core 0 holds it, and its error must land after the reset: not in the
+// counters the reset handed back, and not lost. Then each entry point must
+// take the lock exactly once. A service that updates or resets without the
+// lock fails here whatever the scheduling: the hook never runs inside it.
+static _Atomic int sx_go, sx_done, sx_hook_ran, sx_peer_blocked;
+
+static void stats_hold_hook(void) {
+    sx_hook_ran = 1;
+    uint32_t w0 = sim_stats_lock_waits;
+    sx_go = 1;
+    uint32_t t0 = sim_now_us();
+    while (sim_stats_lock_waits == w0 && sim_now_us() - t0 < 10000000) {
+        sim_sleep_us(10);
+    }
+    sim_sleep_us(2000);
+    sx_peer_blocked = sim_stats_lock_waits != w0 && !sx_done;
+}
+
+static void *stats_blocked_peer(void *arg) {
+    (void)arg;
+    sim_bind_core(1);
+    while (!sx_go) {
+        sim_sleep_us(10);
+    }
+    static uint8_t b[SECTOR];
+    (void)zf_write(ZF_PART_PUBLIC, 1, b, SECTOR);   // EINVAL, counted under the lock
+    sx_done = 1;
+    return NULL;
+}
+
+static void test_stats_lock(void) {
+    begin("statistics: the reset holds the lock against the other core's update");
+    sx_go = sx_done = sx_hook_ran = sx_peer_blocked = 0;
+    pthread_t t;
+    pthread_create(&t, NULL, stats_blocked_peer, NULL);
+    zf_stats_t prior, after;
+    sim_stats_hook(stats_hold_hook);
+    zf_reset_stats(&prior);
+    sim_stats_hook(NULL);
+    sx_go = 1;   // in case the hook never ran
+    pthread_join(t, NULL);
+    zf_get_stats(&after);
+    CHECK(sx_hook_ran);
+    CHECK(sx_peer_blocked);
+    CHECK_EQ(prior.errors[-ZF_EINVAL], 0);
+    CHECK_EQ(after.errors[-ZF_EINVAL], 1);
+    CHECK_EQ(after.last_error, ZF_EINVAL);
+    // Each entry point takes the lock once.
+    static uint8_t b[SECTOR];
+    uint32_t n0 = sim_stats_lock_taken;
+    zf_get_stats(&after);
+    CHECK_EQ(sim_stats_lock_taken - n0, 1);
+    n0 = sim_stats_lock_taken;
+    zf_reset_stats(NULL);
+    CHECK_EQ(sim_stats_lock_taken - n0, 1);
+    n0 = sim_stats_lock_taken;
+    CHECK_EQ(zf_write(ZF_PART_PUBLIC, 1, b, SECTOR), ZF_EINVAL);
+    CHECK_EQ(sim_stats_lock_taken - n0, 1);
+    no_faults("stats lock");
 }
 
 static void test_stats_concurrency(void) {
@@ -1857,6 +1946,7 @@ int main(void) {
     checks += model_checks;
     failures += model_failures;
     test_dma_wait();
+    test_stats_lock();
     test_stats_concurrency();
     test_qmi();
     test_verify();

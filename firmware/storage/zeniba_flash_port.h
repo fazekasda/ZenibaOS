@@ -53,7 +53,12 @@ void zf_port_unlock(void);
 uint32_t zf_port_stats_lock(void);
 void zf_port_stats_unlock(uint32_t state);
 
-// The DMA admission rule (zeniba_flash_dma.h): reads every channel once,
+// True when the DMA master cannot access the DMA register block (the
+// ownership guard zeniba_flash_dma.h describes). Read for the statistics.
+bool zf_port_dma_guarded(void);
+
+// The DMA admission rule (zeniba_flash_dma.h): reads the guard, then every
+// channel once,
 // writes nothing, returns a zf_dma_verdict_t and the offending channels.
 // Called with interrupts enabled to wait, and again with both cores held,
 // where only ZF_DMA_SAFE admits the operation. RAM.

@@ -101,6 +101,8 @@ typedef struct {
 #define ZF_PROGRAM_CHUNK ZF_PAGE_BYTES
 // Registered clients.
 #define ZF_MAX_CLIENTS 4
+// DMA verdicts (zf_dma_verdict_t in zeniba_flash_dma.h, safe included).
+#define ZF_DMA_VERDICTS 5
 
 // A driver whose DMA may read or write XIP or PSRAM while the service runs.
 // quiesce() runs with interrupts enabled before each unit, on the calling
@@ -128,11 +130,13 @@ typedef struct {
     uint32_t dma_waits;          // units that waited for XIP/PSRAM DMA
     uint32_t dma_wait_max_us;
     uint32_t dma_rechecks;       // DMA rule failed after masking, unit retried
-    uint32_t dma_refusals[4];    // calls refused for DMA, by zf_dma_verdict_t (0 unused)
+    uint32_t dma_refusals[5];    // calls refused for DMA, by zf_dma_verdict_t (0 unused):
+                                 // busy, chained, reprogram, unguarded
     uint32_t dma_last_offender;  // channels behind the last DMA refusal
     uint32_t qmi_repairs;        // PSRAM window registers rewritten after an operation
     uint32_t staged_bytes;
     uint32_t stack_peak_bytes;   // deepest use of the SRAM service stack (0 on the host)
+    uint32_t dma_guarded;        // 1 if the DMA master cannot access the DMA registers
     uint32_t errors[ZF_STATUS_COUNT]; // by -status; errors[0] unused
     int32_t last_error;
 } zf_stats_t;
@@ -176,11 +180,14 @@ zf_status_t zf_read(zf_part_t part, uint32_t offset, void *dst, uint32_t len);
 // registered, ZF_EINVAL for a NULL quiesce. Call before mutations start.
 zf_status_t zf_register_client(const zf_client_t *client);
 
-// Statistics. Every update is made under a short statistics lock, one
-// group at a time (a unit's stall, park and recheck accounting, an error's
-// count and last_error), so zf_get_stats() returns a consistent cut: each
-// group is in it entirely or not at all, whichever core made it and whether
-// or not that core held the service. zf_reset_stats() copies the counters
+// Statistics. Every update is made under a short statistics lock, so
+// zf_get_stats() returns a consistent cut of the updates: each is in it
+// entirely or not at all, whichever core made it and whether or not that
+// core held the service. Updates that belong together are made as one: a
+// unit's park, stall, recheck, refusal and QMI accounting; a DMA wait; an
+// error's count with last_error. The per-call counters (calls,
+// staged_bytes, erased_sectors, programmed_pages) are separate updates made
+// as a call progresses, so a cut taken during a write can be between them. zf_reset_stats() copies the counters
 // into *prior (when not NULL) and clears them in the same critical section,
 // so every update is counted exactly once: in *prior or in a later
 // snapshot. Both may be called from either core, from thread or handler
