@@ -54,6 +54,8 @@ FILES = {
     "apps/dash/assets/over.bin": b"\x5a" * 65537,
     "apps/dash/assets/grow.bin": bytes(range(256)) * 274,  # 70,144 bytes
     "apps/dash/assets/small.bin": b"\x33" * 2000,
+    "apps/dash/tiny.bin": b"0123456789",
+    "assets/tiny.bin": b"9876543210",
     # 8.3 names in upper case, as some hosts store them.
     "apps/LOUD/MAIN.PY": src("LOUD/MAIN"),
     # A UTF-8 byte-order mark, as Notepad writes it.
@@ -375,16 +377,21 @@ class StaleOs:
 
 
 class Short:
-    """A file whose readinto returns at most `step` bytes per call."""
+    """A file whose readinto and read return at most `step` bytes per call,
+    counting the calls."""
+
+    calls = [0]
 
     def __init__(self, f, step):
         self.f, self.step = f, step
 
     def readinto(self, mv):
+        Short.calls[0] += 1
         return self.f.readinto(mv[:self.step])
 
     def read(self, n):
-        return self.f.read(n)
+        Short.calls[0] += 1
+        return self.f.read(min(n, self.step))
 
     def __enter__(self):
         return self
@@ -404,16 +411,93 @@ check(errno_of(zp.read_shared_into, "big.bin", buf) == 27 and buf[65536:] == b"\
       "the same bound for a shared asset")
 check(errno_of(zp.read_asset_into, dash, "assets/small.bin", bytearray(1024)) == 27,
       "a file that grew past the buffer is refused by the end check")
-check(errno_of(zp.read_asset, dash, "assets/grow.bin") == 27 and errno_of(zp.read_shared, "big.bin") == 27,
-      "read_asset and read_shared refuse a file that grew past the limit")
+check(errno_of(zp.read_asset, dash, "assets/grow.bin") == 11 and errno_of(zp.read_shared, "big.bin") == 11,
+      "read_asset and read_shared refuse a file that grew after its size check with EAGAIN")
 zp.os = real_os
 zp.open = lambda path, *a: Short(real_open(path, *a), 333)
 buf = bytearray(80000)
 check(zp.read_asset_into(dash, "assets/exact.bin", buf) == 65536 and buf[:65536] == b"\xa5" * 65536
       and buf[65536:] == bytes(80000 - 65536),
       "short reads are continued: 64 KiB in 333-byte reads into an oversized buffer")
-check(zp.read_shared_into("font.bin", bytearray(400)) == 300, "short reads into a shared asset buffer")
+zp.open = lambda path, *a: Short(real_open(path, *a), 64)
+Short.calls[0] = 0
+buf = bytearray(400)
+check(zp.read_shared_into("font.bin", buf) == 300 and buf[:300] == b"\x01\x02\x03" * 100 and Short.calls[0] >= 6,
+      "a shared asset read into a buffer in 64-byte short reads (%d calls)" % Short.calls[0])
+Short.calls[0] = 0
+check(zp.read_asset(dash, "assets/icon.bin") == ICON and Short.calls[0] >= 17,
+      "read_asset continues 64-byte short reads (%d calls)" % Short.calls[0])
+Short.calls[0] = 0
+check(zp.read_shared("font.bin") == b"\x01\x02\x03" * 100 and Short.calls[0] >= 5,
+      "read_shared continues 64-byte short reads (%d calls)" % Short.calls[0])
+check(zp.find("dash").status() == "ok", "app.json read in short reads")
 zp.open = real_open
+# The file holds fewer bytes than the size check saw: what is there is returned.
+zp.os = StaleOs((("small.bin", 3000), ("font.bin", 1000)))
+check(zp.read_asset(dash, "assets/small.bin") == b"\x33" * 2000 and zp.read_shared("font.bin") == b"\x01\x02\x03" * 100,
+      "a file that shrank after the size check returns its current bytes")
+# Grew, but still under the limit: refused, since the bytes read no longer
+# match the size checked.
+zp.os = StaleOs((("small.bin", 1999), ("font.bin", 299), ("/dash/app.json", 10)))
+check(errno_of(zp.read_asset, dash, "assets/small.bin") == 11 and errno_of(zp.read_shared, "font.bin") == 11,
+      "a file one byte longer than its size check is refused with EAGAIN")
+p = zp.find("dash")
+check(p.status() == "unreadable" and "OSError(11" in p.reason(), "a manifest that changed after its size check is unreadable, not invalid (%s)" % p.reason())
+zp.os = real_os
+check(zp.read_asset(dash, "assets/small.bin", 2000) == b"\x33" * 2000 and errno_of(zp.read_asset, dash, "assets/small.bin", 1999) == 27,
+      "the limit is exact: 2,000 bytes with limit 2000, EFBIG with 1999")
+
+# Default reads of tiny files with little heap left. The previous read
+# reserved limit + 1 (65,537) bytes up front, which cannot fit here.
+import gc  # noqa: E402
+
+HEAP_FREE = 48 * 1024
+
+
+def squeeze():
+    """Fills the whole heap except one contiguous HEAP_FREE-byte hole:
+    the hole is reserved first, everything else is filled down to 16-byte
+    blocks, then the hole is released."""
+    gc.collect()
+    hole = bytearray(HEAP_FREE)
+    hold = [None] * 200000
+    n = 0
+    for size in (1 << 20, 1 << 16, 1 << 12, 1 << 8, 1 << 4):
+        while n < len(hold):
+            try:
+                hold[n] = bytearray(size)
+            except MemoryError:
+                break
+            n += 1
+    del hole
+    gc.collect()
+    return hold
+
+
+hold = squeeze()
+free = gc.mem_free()
+try:
+    bytearray(65538)
+    control = False
+except MemoryError:
+    control = True
+got = []
+try:
+    got.append(zp.read_asset(dash, "tiny.bin"))
+    got.append(zp.read_shared("tiny.bin"))
+    got.append(zp.read_shared("TINY.BIN"))
+    got.append(zp.find("dash").status())
+    small = bytearray(16)
+    got.append(zp.read_shared_into("tiny.bin", small))
+except MemoryError as e:
+    got.append(e)
+free_after = gc.mem_free()
+del hold
+gc.collect()
+check(control and free < 65538, "heap squeezed to %d bytes free; a 65,538-byte allocation fails" % free)
+check(got == [b"0123456789", b"9876543210", b"9876543210", "ok", 10],
+      "with %d bytes free, default reads of 10-byte package and shared files and app.json succeed (%r)" % (free, got))
+check(free_after < 65538, "the reads ran with the heap still squeezed (%d free after)" % free_after)
 import array  # noqa: E402
 a8 = array.array("B", bytes(1024))
 check(zp.read_asset_into(dash, "assets/icon.bin", a8) == 1024 and bytes(a8) == ICON, "an array of typecode B is a byte buffer")

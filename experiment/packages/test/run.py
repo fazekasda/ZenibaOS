@@ -46,7 +46,7 @@ MUTANTS = (
      [('        raise _invalid("%s must be a file name or null" % field)\n',
        '        raise _invalid("%s must be a file name or null" % field)\n    return value\n')]),
     ("size not checked before reading",
-     [("    if st[6] > limit:\n        raise OSError(EFBIG)\n", "")]),
+     [("    if size > limit:\n        raise OSError(EFBIG)\n", "")]),
     ("asset paths not checked",
      [('    for part in rel.split("/"):\n        if part in ("", ".", "..") or "\\\\" in part or "\\0" in part:\n'
        '            raise ValueError("not a relative asset path: %r" % (rel,))\n', "")]),
@@ -74,6 +74,19 @@ MUTANTS = (
      [("        if f.read(1):\n            raise OSError(EFBIG)\n", "")]),
     ("short reads not continued",
      [("            got += k\n", "            got += k\n            break\n")]),
+    # The implementation reviewed at 8f950a6, exactly: it reserved limit + 1
+    # bytes up front. The heap regression itself must be what fails.
+    ("previous bounded read reserving limit + 1",
+     [("    with open(path, \"rb\") as f:\n        data = f.read(size)\n        while len(data) < size:\n"
+       "            more = f.read(size - len(data))\n            if not more:\n                break\n"
+       "            data += more\n        if f.read(1):\n            raise OSError(EAGAIN)\n    return data\n",
+       "    with open(path, \"rb\") as f:\n        data = f.read(limit + 1)\n    if len(data) > limit:\n"
+       "        raise OSError(EFBIG)\n    return data\n")],
+     "default reads of 10-byte package and shared files"),
+    ("bounded read ignores growth",
+     [("        if f.read(1):\n            raise OSError(EAGAIN)\n", "")]),
+    ("bounded read stops at a short read",
+     [("        while len(data) < size:\n", "        while False:\n")]),
     ("buffer type not checked",
      [("    if mv.itemsize != 1:\n", "    if False:\n")]),
 )
@@ -112,7 +125,9 @@ def main():
     print("%s fixture %s" % ("ok  " if ok else "FAIL", FIXTURE))
     if not ok:
         failed.append(FIXTURE)
-    for label, edits in MUTANTS:
+    for mutant in MUTANTS:
+        label, edits = mutant[0], mutant[1]
+        must = mutant[2] if len(mutant) > 2 else None
         work = tempfile.mkdtemp(prefix="s04-mutant-")
         try:
             msrc = os.path.join(work, "src")
@@ -132,6 +147,11 @@ def main():
                 ok, out = run(a.upy, msrc, a.fakes, a.harness)
                 save("mutant " + label, out)
                 fails = [line for line in out.splitlines() if line.startswith("FAIL ")]
+                if must is not None and not any(must in line for line in fails):
+                    # It must fail for the reason it was written for.
+                    print("FAIL mutant %s: no failing check mentions %r" % (label, must))
+                    failed.append("mutant " + label)
+                    continue
                 print("%s mutant %s: %s" % ("FAIL" if ok else "ok  ", label,
                                             "passed" if ok else "fails (%s)" % (fails[0] if fails else out.strip().splitlines()[-1:])))
                 if ok:

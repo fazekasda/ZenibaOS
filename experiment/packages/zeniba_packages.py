@@ -88,6 +88,7 @@ TRUNCATED = "truncated"  # the whole listing was read; packages beyond PACKAGES_
 
 ENOENT = 2
 EISDIR = 21
+EAGAIN = 11
 EFBIG = 27
 S_IFDIR = 0x4000
 
@@ -151,20 +152,29 @@ def _stat(path):
 
 def _read_bounded(path, limit, what):
     """Reads the whole file at path, refusing it unless it has at most
-    `limit` bytes. The size is checked on the actual file before anything is
-    allocated for it, and the read stops at limit + 1 bytes in case the file
-    grew in between."""
+    `limit` bytes. The size the file system reports is checked first, and
+    the read asks for exactly that many bytes, so a stable file costs its
+    own size, not `limit`. Short reads are continued. A file that holds
+    more bytes than it reported, because it changed after the check, is
+    refused with EAGAIN (read it again) by reading one byte past the end;
+    one that shrank returns what it now holds."""
     st = _stat(path)
     if st is None:
         raise OSError(ENOENT)
     if st[0] & S_IFDIR:
         raise _invalid("%s is a folder, not a file" % what)
-    if st[6] > limit:
+    size = st[6]
+    if size > limit:
         raise OSError(EFBIG)
     with open(path, "rb") as f:
-        data = f.read(limit + 1)
-    if len(data) > limit:
-        raise OSError(EFBIG)
+        data = f.read(size)
+        while len(data) < size:
+            more = f.read(size - len(data))
+            if not more:
+                break
+            data += more
+        if f.read(1):
+            raise OSError(EAGAIN)
     return data
 
 
@@ -761,8 +771,10 @@ def _read_into(path, buf):
     """Reads the file at path into buf. Returns the number of bytes. Writes
     at most min(len(buf), ASSET_MAX) bytes into buf whatever the file does
     meanwhile, and refuses a file longer than that with OSError(EFBIG),
-    checked from its size first and again by reading one byte past the end
-    (one 1-byte allocation). Short reads are continued."""
+    checked from its size first and again by reading one byte past the end.
+    Short reads are continued. Allocates no buffer for the data; it does
+    allocate small objects: the memoryview of buf and one slice per read,
+    the open file, and the 1-byte end check."""
     mv = _view(buf)
     zv.require_public()
     cap = min(len(mv), ASSET_MAX)
