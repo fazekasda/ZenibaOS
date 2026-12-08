@@ -61,6 +61,9 @@ ENTRY_MAX = 32
 LABEL_MAX = 32
 LAYOUTS_MAX = 4
 PACKAGES_MAX = 64
+# Entries other than inspected packages that a Catalog names individually;
+# the rest are counted.
+SKIPPED_MAX = 32
 ASSET_MAX = FILE_MAX
 # zi_name_valid() in firmware/runtime/zeniba_ipc.c.
 SERVICE_MAX = 16
@@ -80,7 +83,8 @@ MISSING = "missing"  # find(): no such folder
 UNAVAILABLE = "unavailable"  # the public volume is not usable
 
 # Catalog state.
-SCANNED = "scanned"
+SCANNED = "scanned"  # the whole listing was read and every package inspected
+TRUNCATED = "truncated"  # the whole listing was read; packages beyond PACKAGES_MAX were not inspected
 
 ENOENT = 2
 EISDIR = 21
@@ -496,11 +500,19 @@ def _inspect(pkg, display):
 class Catalog:
     """The result of scan(). Attributes:
 
-      state     SCANNED, UNAVAILABLE (no public volume or no apps folder)
-                or UNREADABLE (the apps folder could not be listed whole)
+      state     SCANNED, TRUNCATED (more than PACKAGES_MAX package
+                folders: the first PACKAGES_MAX in listing order were
+                inspected), UNAVAILABLE (no public volume or no apps folder)
+                or UNREADABLE (the listing ended with an error; what it
+                returned before is kept)
       reason    "" or why
-      packages  every package folder, in listing order, whatever its status
-      skipped   [(name bytes, reason)] for entries that are not packages
+      packages  the inspected package folders, in listing order, whatever
+                their status; at most PACKAGES_MAX
+      skipped   [(name bytes, reason)] for the first SKIPPED_MAX entries
+                that are not inspected packages
+      counts    {"hidden", "files", "uninspected"}: how many entries of
+                each kind were skipped, including those beyond skipped
+      entries   how many entries the listing returned
     """
 
     def __init__(self):
@@ -508,6 +520,13 @@ class Catalog:
         self.reason = ""
         self.packages = []
         self.skipped = []
+        self.counts = {"hidden": 0, "files": 0, "uninspected": 0}
+        self.entries = 0
+
+    def _skip(self, name, kind, reason):
+        self.counts[kind] += 1
+        if len(self.skipped) < SKIPPED_MAX:
+            self.skipped.append((name, reason))
 
     def foreground(self):
         return [p for p in self.packages if p.can_foreground()]
@@ -538,27 +557,35 @@ def _apps_ready():
     return None
 
 
-def _list_apps(key=None):
-    """(entries, error): the apps folder's entries as (name, is_dir), and
-    the exception that ended the listing early. Without key, at most
-    PACKAGES_MAX + 1 entries; with key, every entry whose folded name is
-    key, from the whole listing."""
+def _matches(key):
+    """(stored names whose folded spelling is key, error): from a walk of
+    the whole apps listing that keeps only the matches."""
     out = []
     try:
         for entry in os.ilistdir(APPS_DIR.encode()):
-            if key is not None and _fold(entry[0]) != key:
-                continue
-            out.append((entry[0], bool(entry[1] & S_IFDIR)))
-            if key is None and len(out) > PACKAGES_MAX:
-                break
+            if _fold(entry[0]) == key:
+                out.append(entry[0])
     except Exception as e:  # noqa: BLE001
         return out, e
     return out, None
 
 
+def _dup(pkg, other):
+    # FAT cannot hold two names that differ only in case; a lookup would
+    # reach only one of them, so neither is offered.
+    why = "folders %r and %r differ only in case" % (cp437(other), pkg.label)
+    pkg.problem = (UNREADABLE, why)
+    pkg.foreground = pkg.worker = None
+    pkg.errors = {}
+    return why
+
+
 def scan(display=DISPLAY):
-    """Lists every folder under APPS_DIR and inspects each. Reads only and
-    raises nothing but an interrupt. display is the board's (DISPLAY)."""
+    """Walks the whole listing of APPS_DIR and inspects the first
+    PACKAGES_MAX package folders. Memory is bounded: at most PACKAGES_MAX
+    packages and SKIPPED_MAX skipped names are kept, everything else is
+    counted. Reads only and raises nothing but an interrupt. display is the
+    board's (DISPLAY)."""
     cat = Catalog()
     try:
         why = _apps_ready()
@@ -568,35 +595,63 @@ def scan(display=DISPLAY):
     if why is not None:
         cat.state, cat.reason = UNAVAILABLE, why
         return cat
-    entries, err = _list_apps()
-    if err is not None:
-        cat.state, cat.reason = UNREADABLE, "listing %s failed: %r" % (APPS_DIR, err)
-    seen = {}
-    for name, is_dir in entries:
-        if len(cat.packages) >= PACKAGES_MAX:
-            cat.skipped.append((name, "more than %d packages; not inspected" % PACKAGES_MAX))
-            continue
-        if name[:1] == b".":
-            cat.skipped.append((name, "hidden"))
-            continue
-        if not is_dir:
-            cat.skipped.append((name, "not a folder"))
-            continue
-        key = _fold(name)
-        pkg = Package(name)
-        if key in seen:
-            # FAT cannot hold two names that differ only in case; a lookup
-            # would reach only one of them.
-            why = "folders %r and %r differ only in case" % (cp437(seen[key].name), pkg.label)
-            seen[key].problem = (UNREADABLE, why)
-            seen[key].foreground = seen[key].worker = None
-            seen[key].errors = {}
-            pkg.problem = (UNREADABLE, why)
-        else:
+    seen = {}  # folded name -> Package, for the inspected folders
+    err = None
+    try:
+        for entry in os.ilistdir(APPS_DIR.encode()):
+            cat.entries += 1
+            name = entry[0]
+            if name[:1] == b".":
+                cat._skip(name, "hidden", "hidden")
+                continue
+            if not entry[1] & S_IFDIR:
+                cat._skip(name, "files", "not a folder")
+                continue
+            key = _fold(name)
+            first = seen.get(key)
+            if first is not None:
+                why = _dup(first, name)
+                if len(cat.packages) < PACKAGES_MAX:
+                    pkg = Package(name)
+                    pkg.problem = (UNREADABLE, why)
+                    cat.packages.append(pkg)
+                else:
+                    cat._skip(name, "uninspected", why)
+                continue
+            if len(cat.packages) >= PACKAGES_MAX:
+                cat._skip(name, "uninspected", "more than %d packages; not inspected" % PACKAGES_MAX)
+                continue
+            pkg = Package(name)
             seen[key] = pkg
+            cat.packages.append(pkg)
+    except Exception as e:  # noqa: BLE001
+        err = e
+    # Inspect after the walk, so no lookup runs while the listing is open.
+    for pkg in cat.packages:
+        if pkg.problem is None:
             _inspect(pkg, display)
-        cat.packages.append(pkg)
+    if err is not None:
+        cat.state, cat.reason = UNREADABLE, "listing %s failed after %d entries: %r" % (APPS_DIR, cat.entries, err)
+    elif cat.counts["uninspected"]:
+        cat.state = TRUNCATED
+        cat.reason = "%d package folders beyond the first %d were not inspected" % (
+            cat.counts["uninspected"], PACKAGES_MAX)
     return cat
+
+
+# Bytes no FAT name may hold; a name ending in "." or " " is trimmed by the
+# lookup, so it reaches a folder of another name.
+_NOT_FAT = '"*:<>?|'
+
+
+def _fat_name(name):
+    """None, or why name can never be a stored FAT folder name."""
+    for c in name:
+        if c in _NOT_FAT:
+            return "%r contains %r, which no FAT name can hold" % (name, c)
+    if name[-1] in ". " or name[0] == " ":
+        return "%r starts with a space or ends in a dot or space, which FAT does not store" % (name,)
+    return None
 
 
 def find(name, display=DISPLAY):
@@ -610,18 +665,26 @@ def find(name, display=DISPLAY):
     try:
         if not zeniba_settings.valid_name(name) or name is None:
             raise _invalid("%r is not a package name" % (name,))
+        why = _fat_name(name)
+        if why is not None:
+            raise _invalid(why)
         why = _apps_ready()
         if why is not None:
             raise _Problem(UNAVAILABLE, why)
         if _stat(APPS_DIR + "/" + name) is None:
             raise _Problem(MISSING, "no package %r in %s" % (name, APPS_DIR))
-        # Found by lookup. The stored spelling comes from the listing; a
-        # listing that does not show it was cut short by a read error.
-        entries, err = _list_apps(_fold(raw))
-        stored = [n for n, _d in entries]
-        if len(stored) != 1:
-            raise _Problem(UNREADABLE, "%s lists %d entries named %r (%r)"
-                           % (APPS_DIR, len(stored), name, err))
+        # Found by lookup. The stored spelling comes from the listing.
+        stored, err = _matches(_fold(raw))
+        if len(stored) > 1:
+            raise _Problem(UNREADABLE, "folders named %r differ only in case" % (name,))
+        if not stored:
+            if err is None and "~" in name:
+                # FAT also answers to a long name's 8.3 alias (NNNNNN~1),
+                # which no listing shows. Permanent, not an I/O error.
+                raise _invalid("%r is a FAT short-name alias, not a stored folder name" % (name,))
+            # A listing that does not show a name the lookup found was cut
+            # short by a read error (vfs_fat ends it silently).
+            raise _Problem(UNREADABLE, "%s does not list %r, which a lookup found (%r)" % (APPS_DIR, name, err))
         pkg = Package(stored[0])
     except Exception as e:  # noqa: BLE001
         p = _io(e)
@@ -677,27 +740,47 @@ def _read(path, limit):
         raise OSError(EISDIR)
 
 
+def _view(buf):
+    """A writable byte view of buf: a bytearray, a writable memoryview of
+    bytes, or an array of typecode "b" or "B". TypeError for anything else,
+    before the volume is touched."""
+    try:
+        mv = memoryview(buf)
+    except TypeError:
+        raise TypeError("buffer must be a bytearray or a writable byte memoryview")
+    if mv.itemsize != 1:
+        raise TypeError("buffer items must be single bytes")
+    try:
+        mv[0:0] = b""
+    except TypeError:
+        raise TypeError("buffer is read-only")
+    return mv
+
+
 def _read_into(path, buf):
-    """Reads the file at path into buf, which must be large enough for the
-    whole file. Returns the number of bytes. Allocates nothing per byte."""
+    """Reads the file at path into buf. Returns the number of bytes. Writes
+    at most min(len(buf), ASSET_MAX) bytes into buf whatever the file does
+    meanwhile, and refuses a file longer than that with OSError(EFBIG),
+    checked from its size first and again by reading one byte past the end
+    (one 1-byte allocation). Short reads are continued."""
+    mv = _view(buf)
     zv.require_public()
-    n = len(buf)
+    cap = min(len(mv), ASSET_MAX)
     st = _stat(path)
     if st is None:
         raise OSError(ENOENT)
     if st[0] & S_IFDIR:
         raise OSError(EISDIR)
-    if st[6] > n or st[6] > ASSET_MAX:
+    if st[6] > cap:
         raise OSError(EFBIG)
-    mv = memoryview(buf)
     got = 0
     with open(path, "rb") as f:
-        while got < n:
-            k = f.readinto(mv[got:])
+        while got < cap:
+            k = f.readinto(mv[got:cap])
             if not k:
-                break
+                return got
             got += k
-        if got == n and f.read(1):
+        if f.read(1):
             raise OSError(EFBIG)
     return got
 

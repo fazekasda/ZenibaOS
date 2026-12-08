@@ -125,7 +125,7 @@ let
       [ "$status" -eq 0 ]
       grep -qx 'ok   fixture discovery' test-log
       grep -qx 'discovery: ok' test-log
-      test "$(grep -c '^ok   mutant ' test-log)" -eq 13
+      test "$(grep -c '^ok   mutant ' test-log)" -eq 21
       grep -qx 's04 host tests: ok' test-log
       runHook postBuild
     '';

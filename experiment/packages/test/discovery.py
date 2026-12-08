@@ -52,6 +52,8 @@ FILES = {
     "apps/dash/assets/icon.bin": ICON,
     "apps/dash/assets/exact.bin": b"\xa5" * 65536,
     "apps/dash/assets/over.bin": b"\x5a" * 65537,
+    "apps/dash/assets/grow.bin": bytes(range(256)) * 274,  # 70,144 bytes
+    "apps/dash/assets/small.bin": b"\x33" * 2000,
     # 8.3 names in upper case, as some hosts store them.
     "apps/LOUD/MAIN.PY": src("LOUD/MAIN"),
     # A UTF-8 byte-order mark, as Notepad writes it.
@@ -352,7 +354,91 @@ check(isinstance(raises(ValueError, zp.read_asset, pk["eink"], "main.py"), type(
       and isinstance(raises(ValueError, zp.read_asset, cafe[0], "main.py"), ValueError)
       and isinstance(raises(ValueError, zp.read_asset, pk[TOO_LONG], "main.py"), ValueError),
       "assets of a readable package are available; a package without a usable root has none")
+
+
+class StaleOs:
+    """os for zeniba_packages whose stat reports a smaller size for chosen
+    files, as when a file grows between the size check and the read."""
+
+    def __init__(self, sizes):
+        self.sizes = sizes
+
+    def stat(self, path):
+        st = real_os.stat(path)
+        for frag, size in self.sizes:
+            if frag in path:
+                return st[:6] + (size,) + st[7:]
+        return st
+
+    def ilistdir(self, path):
+        return real_os.ilistdir(path)
+
+
+class Short:
+    """A file whose readinto returns at most `step` bytes per call."""
+
+    def __init__(self, f, step):
+        self.f, self.step = f, step
+
+    def readinto(self, mv):
+        return self.f.readinto(mv[:self.step])
+
+    def read(self, n):
+        return self.f.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.f.close()
+
+
+real_open, real_os = open, zp.os
+zp.os = StaleOs((("grow.bin", 100), ("small.bin", 500), ("assets/big.bin", 10)))
+buf = bytearray(b"\xee" * 80000)
+check(errno_of(zp.read_asset_into, dash, "assets/grow.bin", buf) == 27 and buf[65536:] == b"\xee" * (80000 - 65536)
+      and buf[:65536] == FILES["apps/dash/assets/grow.bin"][:65536],
+      "a file that grew past 64 KiB is refused, and an 80,000-byte buffer is written only up to 64 KiB")
+buf = bytearray(b"\xee" * 80000)
+check(errno_of(zp.read_shared_into, "big.bin", buf) == 27 and buf[65536:] == b"\xee" * (80000 - 65536),
+      "the same bound for a shared asset")
+check(errno_of(zp.read_asset_into, dash, "assets/small.bin", bytearray(1024)) == 27,
+      "a file that grew past the buffer is refused by the end check")
+check(errno_of(zp.read_asset, dash, "assets/grow.bin") == 27 and errno_of(zp.read_shared, "big.bin") == 27,
+      "read_asset and read_shared refuse a file that grew past the limit")
+zp.os = real_os
+zp.open = lambda path, *a: Short(real_open(path, *a), 333)
+buf = bytearray(80000)
+check(zp.read_asset_into(dash, "assets/exact.bin", buf) == 65536 and buf[:65536] == b"\xa5" * 65536
+      and buf[65536:] == bytes(80000 - 65536),
+      "short reads are continued: 64 KiB in 333-byte reads into an oversized buffer")
+check(zp.read_shared_into("font.bin", bytearray(400)) == 300, "short reads into a shared asset buffer")
+zp.open = real_open
+import array  # noqa: E402
+a8 = array.array("B", bytes(1024))
+check(zp.read_asset_into(dash, "assets/icon.bin", a8) == 1024 and bytes(a8) == ICON, "an array of typecode B is a byte buffer")
+region = bytearray(b"\xee" * 2048)
+check(zp.read_asset_into(dash, "assets/icon.bin", memoryview(region)[100:1124]) == 1024 and region[100:1124] == ICON
+      and region[:100] == b"\xee" * 100 and region[1124:] == b"\xee" * 924,
+      "a memoryview slice receives the file and nothing outside it is written")
+r0 = reads()
+for label, bad_buf in (("array H", array.array("H", [0] * 1024)), ("bytes", bytes(1024)),
+                       ("read-only memoryview", memoryview(bytes(1024))), ("str", "x" * 1024), ("None", None)):
+    e = raises(TypeError, zp.read_asset_into, dash, "assets/icon.bin", bad_buf)
+    check(isinstance(e, TypeError), "%s refused as a buffer: %r" % (label, e))
+    check(isinstance(raises(TypeError, zp.read_shared_into, "font.bin", bad_buf), TypeError), "%s refused for a shared asset" % label)
+check(reads() == r0, "refused buffers touch nothing on the volume")
 check(h.writes() == w0, "asset reads wrote nothing")
+
+# Spellings no stored FAT folder can have are invalid, not read errors.
+for name, frag in (("clock.", "ends in a dot"), ("clock ", "ends in a dot or space"), (" clock", "starts with a space"),
+                   ("cl*ck", "no FAT name can hold"), ('cl"ock', "no FAT name can hold"),
+                   ("NNNNNN~1", "short-name alias")):
+    p = zp.find(name)
+    check(p.status() == "invalid" and frag in p.reason() and "read error" not in p.reason(),
+          "find(%r): invalid, %s" % (name, p.reason()))
+check(zp.find("Weather").id == "Weather" and zp.find(TOO_LONG).status() == "incompatible"
+      and zp.find(LONG).status() == "ok", "valid saved names keep their results")
 
 # ---- launches through the P05 loader ----
 zl.reset()
@@ -485,7 +571,7 @@ check([p.status() for p in cat.packages] == ["unreadable", "unreadable", "ok"] a
 zp.os = FlakyOs(list_drop=(b"Weather",))
 cat = zp.scan()
 p = zp.find("weather")
-check(cat.get("weather") is None and p.status() == "unreadable" and "lists 0 entries" in p.reason(),
+check(cat.get("weather") is None and p.status() == "unreadable" and "does not list 'weather'" in p.reason(),
       "find(): found by lookup but absent from a short listing is unreadable, not missing (%s)" % p.reason())
 zp.os = real_os
 
@@ -536,15 +622,115 @@ check(cat.state == "unavailable" and "released" in cat.reason, "released volume:
 b.zv.retry_public(log=lambda *_: None)
 check(sorted(p.id for p in b.zp.scan().foreground()) == FOREGROUND, "after retry_public the packages are back")
 
-h.case("more packages than the scan inspects")
+def build(order):
+    """A public FAT whose apps folder holds entries in exactly this order:
+    ("d", name) a folder, ("p", name) a package folder with main.py,
+    ("f", name) a plain file."""
+    h.raw_files("fat", h.PUBLIC[0], h.PUBLIC[1], {}, ("apps", "assets"))
+    import vfs
+    vfs.mount(vfs.VfsFat(rp2.Raw(h.PUBLIC[0], h.PUBLIC[1])), "/make")
+    for kind, name in order:
+        path = "/make/apps/" + name
+        if kind == "f":
+            with open(path, "wb") as f:
+                f.write(b"owner")
+        else:
+            os.mkdir(path)
+            if kind == "p":
+                with open(path + "/main.py", "wb") as f:
+                    f.write(src(name))
+    vfs.umount("/make")
+
+
+def noise(tag, n):
+    out = []
+    for i in range(n):
+        out.append(("d", ".%s%d" % (tag, i)))
+        out.append(("f", "%s%d.txt" % (tag, i)))
+    return out
+
+
+def interleaved(count, names=None):
+    """Packages p00.. with hidden folders and plain files before, between
+    and after them: 10 + 5 + 5 of each."""
+    names = names or ["p%02d" % i for i in range(count)]
+    half = len(names) // 2
+    return (noise("a", 10) + [("p", n) for n in names[:half]] + noise("b", 5)
+            + [("p", n) for n in names[half:]] + noise("c", 5))
+
+
+def agrees(b, cat, names):
+    bad = []
+    for n in names:
+        p, c = b.zp.find(n), cat.get(n)
+        if p.status() != "ok" or p.launch("foreground") != ("/system/apps/" + p.id, "main.py") \
+                or (c is not None and (c.name != p.name or c.status() != p.status())):
+            bad.append(n)
+    return bad
+
+
+h.case("60 packages among hidden folders and plain files")
+names = ["p%02d" % i for i in range(59)] + ["MiXed"]
+build(interleaved(60, names))
+b = load()
+cat = b.zp.scan()
+check(cat.state == "scanned" and cat.reason == "" and len(cat.packages) == 60
+      and sorted(p.id for p in cat.foreground()) == sorted(names),
+      "all 60 packages inspected past 40 unrelated entries (%s, %d)" % (cat.state, len(cat.packages)))
+check(cat.counts == {"hidden": 20, "files": 20, "uninspected": 0} and cat.entries == 100 and len(cat.skipped) == 32,
+      "skipped entries counted exactly, the first 32 named (%r, %d, %d)" % (cat.counts, cat.entries, len(cat.skipped)))
+check(cat.skipped[0] == (b".a0", "hidden") and cat.skipped[1] == (b"a0.txt", "not a folder"), "skipped names as stored, in order")
+check(cat.get("mixed").name == b"MiXed" and b.zp.find("mixed").id == "MiXed", "stored spelling kept by scan and find")
+check(agrees(b, cat, names) == [], "find() agrees with the catalog for every package")
+check(h.writes() == 0, "nothing written")
+real_os = b.zp.os
+b.zp.os = FlakyOs(list_fail_after=50)
+cat = b.zp.scan()
+b.zp.os = real_os
+check(cat.state == "unreadable" and "after 50 entries" in cat.reason and cat.entries == 50
+      and len(cat.packages) + cat.counts["hidden"] + cat.counts["files"] == 50
+      and all(p.status() == "ok" for p in cat.packages),
+      "a listing error after 50 entries keeps the packages it returned and says so (%s)" % cat.reason)
+
+h.case("exactly 64 packages among other entries")
+names = ["p%02d" % i for i in range(64)]
+build(interleaved(64))
+b = load()
+cat = b.zp.scan()
+check(cat.state == "scanned" and len(cat.packages) == 64 and cat.counts["uninspected"] == 0,
+      "64 packages: complete (%s, %d)" % (cat.state, len(cat.packages)))
+check(agrees(b, cat, names) == [], "find() agrees with the catalog for all 64")
+
+h.case("65 packages among other entries")
+names = ["p%02d" % i for i in range(65)]
+build(interleaved(65))
+b = load()
+cat = b.zp.scan()
+check(cat.state == "truncated" and "1 package folders beyond the first 64" in cat.reason and len(cat.packages) == 64
+      and cat.counts == {"hidden": 20, "files": 20, "uninspected": 1} and cat.entries == 105,
+      "65 packages: truncated, 64 inspected, 1 counted, the walk continues to the end (%s; %r)" % (cat.reason, cat.counts))
+missing = [n for n in names if cat.get(n) is None]
+check(len(missing) == 1 and b.zp.find(missing[0]).status() == "ok", "find() launches the uninspected package %r" % missing)
+check(agrees(b, cat, names) == [], "find() agrees with the catalog")
+# A folder differing only in case from an inspected one, past the limit.
+listed = [(n.encode(), 0x4000, 0, 0) for n in names[:64]] + [(b"P00", 0x4000, 0, 0)]
+b.zp.os = FlakyOs(list_names=listed)
+cat = b.zp.scan()
+b.zp.os = real_os
+check(cat.state == "truncated" and cat.get("p00").status() == "unreadable" and "differ only in case" in cat.get("p00").reason()
+      and cat.get("p01").status() == "ok",
+      "a case twin beyond the limit still disqualifies the inspected folder")
+
+h.case("more packages than the scan inspects, nothing else")
 files = {}
 for i in range(70):
     files["apps/p%02d/main.py" % i] = b"WHO = %d\n" % i
 h.raw_files("fat", h.PUBLIC[0], h.PUBLIC[1], files, ["apps", "assets"] + ["apps/p%02d" % i for i in range(70)])
 b = load()
 cat = b.zp.scan()
-check(len(cat.packages) == 64 and len(cat.skipped) == 1 and "more than 64" in cat.skipped[0][1],
-      "64 packages inspected, the 65th reported, the listing stops (%d, %r)" % (len(cat.packages), cat.skipped[:1]))
+check(cat.state == "truncated" and len(cat.packages) == 64 and cat.counts["uninspected"] == 6 and len(cat.skipped) == 6
+      and all("more than 64" in r for _n, r in cat.skipped),
+      "64 packages inspected, the other 6 named in skipped (%d, %r)" % (len(cat.packages), cat.skipped[:1]))
 check(b.zp.find("p69").status() == "ok", "find() reaches a package beyond the scan limit")
 
 h.finish("discovery")

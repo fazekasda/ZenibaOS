@@ -95,15 +95,16 @@ The badge's FAT driver returns non-ASCII names in code page 437, not UTF-8. A ho
 | Entry file and any package or shared file read through these APIs | 64 KiB | The loader's per-file read limit (`ZL_FILE_MAX`) |
 | File name inside a package | 96 bytes, and at most 123 bytes for the whole path | Loader name limit and the rp2 port's 128-byte path buffer, less 5 for a `.mpy` suffix |
 | Display layouts | 4 | |
-| Packages inspected per scan | 64 | Later folders are reported as not inspected. A boot selection beyond them is still found. |
+| Packages inspected per scan | 64 package folders | Hidden entries and plain files do not count. Later package folders are counted, not inspected, and the catalog is `truncated`. A boot selection beyond them is still found. |
+| Skipped entries named in a catalog | 32 | The rest are counted |
 
-Entries whose names start with `.`, such as the `._clock` and `.Trashes` files macOS writes, are skipped. So are plain files in `apps/`.
+Entries whose names start with `.`, such as the `._clock` file and `.Trashes` folder macOS writes, are skipped. So are plain files in `apps/`. Neither counts toward the 64.
 
 ## Discovery
 
 [`zeniba_packages`](../experiment/packages/zeniba_packages.py) is frozen into the S04 image. It runs only on request; `main.py` and the boot files are S03's and unchanged.
 
-`scan()` lists `/system/apps` with a bytes path, as [S03 requires](volumes.md#for-downstream-tasks), and inspects each folder:
+`scan()` walks the whole listing of `/system/apps` with a bytes path, as [S03 requires](volumes.md#for-downstream-tasks). It keeps the first 64 package folders, at most 32 names of skipped entries and counters for the rest, so its memory does not grow with the number of entries; its time does. After the walk it inspects each kept folder:
 
 1. The folder name must decode as UTF-8, pass `zeniba_settings.valid_name()` and fit 51 bytes.
 2. `app.json` is looked up with `os.stat`. If it exists, its size must be at most 1,024 bytes before it is opened, and the read stops at 1,025 bytes in case it grew.
@@ -138,9 +139,11 @@ Each folder becomes a `Package`. `status()` is one of:
 import zeniba_packages as zp
 
 cat = zp.scan()                 # never raises an Exception
-cat.state, cat.reason           # "scanned", or "unavailable"/"unreadable" with why
-cat.packages                    # every folder, whatever its status
-cat.skipped                     # [(name bytes, reason)] for files, hidden and uninspected entries
+cat.state, cat.reason           # see the table below
+cat.packages                    # the inspected folders (at most 64), whatever their status
+cat.skipped                     # [(name bytes, reason)], the first 32 entries not inspected
+cat.counts                      # {"hidden": n, "files": n, "uninspected": n}, all of them
+cat.entries                     # entries the listing returned
 cat.foreground(), cat.workers() # packages whose program of that role can launch
 cat.get("clock")                # by name, case-insensitive, from this scan
 
@@ -149,6 +152,13 @@ p.status(), p.reason("worker")
 root, entry = p.launch("worker")   # ValueError with the reason if it cannot launch
 _zeniba.register_package(app, root, entry)
 ```
+
+| `cat.state` | Meaning |
+| --- | --- |
+| `scanned` | The listing ended normally and every package folder was inspected |
+| `truncated` | The listing ended normally; `counts["uninspected"]` package folders past the first 64 were not inspected |
+| `unreadable` | The listing ended with an error after `entries` entries. What it returned is kept and inspected. The reason names the error. |
+| `unavailable` | No mounted public volume, or no `apps` folder |
 
 | `Package` attribute | Value |
 | --- | --- |
@@ -167,7 +177,8 @@ _zeniba.register_package(app, root, entry)
 
 Rules for the callers:
 
-- **Boot (U01).** Check `zeniba_volumes.needs_recovery()` first. Resolve each saved name with `find()`, not with a scan. `find()` decides existence with `os.stat`, so a saved `clock` still finds a folder renamed `Clock`, and a folder hidden by a short listing is `unreadable`, not `missing`. A worker that is `missing`, `invalid` or `unreadable` releases nothing, because nothing launched; continue with the foreground, as the [brief](project-brief.md#first-app-and-process-lifetimes) requires. Call `launch()` immediately before `register_package` and launch only what it returns.
+- **Boot (U01).** Check `zeniba_volumes.needs_recovery()` first. Resolve each saved name with `find()`, not with a scan. `find()` decides existence with `os.stat`, so a saved `clock` still finds a folder renamed `Clock`, and a folder hidden by a short listing is `unreadable`, not `missing`. It then walks the whole listing, keeping only names that match, to get the stored spelling. A spelling that no stored FAT name can have is `invalid` before any lookup: a character from `"*:<>?|`, a leading space, or a trailing dot or space, which FAT would trim and so reach another folder. A lookup that succeeds only through a long name's 8.3 alias, such as `NNNNNN~1`, is `invalid` too. Valid saved names, including those `zeniba_settings` allows beyond 51 bytes, keep their real result (`incompatible` for a long one). A worker that is `missing`, `invalid` or `unreadable` releases nothing, because nothing launched; continue with the foreground, as the [brief](project-brief.md#first-app-and-process-lifetimes) requires. Call `launch()` immediately before `register_package` and launch only what it returns.
+- **Registration happens before `run()`.** In the current runtime `_zeniba.register_package(app, root, entry)` takes app references 1 to 8 and raises `RuntimeError("register before run()")` once `_zeniba.run()` has started; `_zeniba.init()` clears the registry again. So U01 resolves the boot selection, and any package the launcher may start, with `find()`/`launch()` and registers them before the first `run()`. A package that appears or changes after that, for example after S05's eject, is picked up at the next boot. Registering while the runtime runs is not part of S04; it needs a runtime change first.
 - **Launcher list (U01).** Show `cat.packages` with `label` and, for anything not `ok`, `reason()`. Offer `cat.foreground()` as foreground choices.
 - **Settings (U03).** Offer `cat.foreground()` and `cat.workers()`, plus None for the worker. Save `p.id`, the stored spelling.
 - **Service names.** `service` is declarative. The worker still registers it from `start()`. U01 can show it, and a later task can check that the worker registered what it declared.
@@ -183,7 +194,13 @@ Rules for the callers:
 | `read_shared_into(rel, buf)` | into `buf` |
 | `asset_path(pkg, rel)`, `shared_path(rel)` | the checked absolute path |
 
-`rel` follows the loader's rule: non-empty components separated by `/`, none of them `.` or `..`, no backslash or NUL, not absolute, at most 96 bytes, and the whole path within 123 bytes. Anything else raises `ValueError` before the volume is touched. The size limit is checked against the actual file's size before anything is allocated. The read then stops at `limit + 1` bytes, so a file that grows in between is still refused. A file over the limit or over `len(buf)` raises `OSError(EFBIG)`, a folder `EISDIR`, a missing file `ENOENT` and a missing public volume `ENODEV`. The `_into` variants allocate nothing per read, for callers that keep one buffer.
+`rel` follows the loader's rule: non-empty components separated by `/`, none of them `.` or `..`, no backslash or NUL, not absolute, at most 96 bytes, and the whole path within 123 bytes. Anything else raises `ValueError` before the volume is touched. A file over the limit raises `OSError(EFBIG)`, a folder `EISDIR`, a missing file `ENOENT` and a missing public volume `ENODEV`.
+
+Both kinds check the size the file system reports before opening the file, and both still refuse a file that grew after that check:
+
+- `read_asset` and `read_shared` call `read(limit + 1)` once. That allocates the returned `bytes`, up to `limit + 1` bytes when the file grew, before the length check refuses it. Plan for `limit + 1` bytes of heap per call.
+- `read_asset_into` and `read_shared_into` write at most `min(len(buf), 65536)` bytes into `buf`, whatever the file does. Reads that return fewer bytes are continued. When that many bytes have arrived, one `read(1)` checks for more, the only allocation, and `EFBIG` follows if there is. A buffer larger than 64 KiB is written only in its first 64 KiB. The return value is the byte count.
+- `buf` must be a writable buffer of single bytes: a `bytearray`, a writable `memoryview` of one (a slice writes into that slice only) or an `array` of typecode `B` or `b`. `bytes`, read-only views, wider arrays such as typecode `H`, and other objects raise `TypeError` before the volume is touched.
 
 A running app reads its own files with `_zeniba.read()`, which has the same 64 KiB limit and path rule. These functions are for the launcher and settings, which run outside any package.
 
@@ -193,21 +210,23 @@ A running app reads its own files with `_zeniba.read()`, which has the same 64 K
 
 - **Mixed volume.** One volume holds 35 package folders and three other entries: a lone `main.py`; worker only, in a mixed-case folder; combined with a label, a service and two layouts; `MAIN.PY` in upper case; a manifest with a byte-order mark; the 51-byte name; a manifest of exactly 1,024 bytes. Invalid: bad JSON, four escaping entries (`../`, absolute, subfolder, backslash), a `.txt` entry, manifests of 1,025 bytes and 200 KB, 400 nested lists, versions 2 and `true`, an unknown field, a bad service name, a service without a worker, non-UTF-8 bytes, a null foreground, a string width, a stock `__init__.py` app, `app.json` and `main.py` as folders, an empty manifest. Incompatible: an e-paper layout, a layout requiring touch, a 64 KiB + 1 entry, a 52-byte name, a code page 437 name. Partial: a missing worker beside a good `main.py`, and a display mismatch beside a good worker. Each package has the expected status, kind, entries and reason, and the foreground and worker choices are exactly the launchable ones. A plain file and two hidden entries are skipped with reasons.
 - **Nothing written.** Scan, lookups, asset reads and launches perform no erase or program, and every owner file under `/system`, the code page 437 names included, is byte-identical as bytes.
-- **Lookup.** `find()` resolves `clock`, `Clock` and `CLOCK` to the stored `clock`, `weather` to `Weather` and `loud` to `LOUD`. A missing name, an escaping name, `None`, the empty name and `café` (the UTF-8 spelling of a code page 437 folder) give the right status. The 200 KB manifest is refused in 9 block reads.
+- **Lookup.** `find()` resolves `clock`, `Clock` and `CLOCK` to the stored `clock`, `weather` to `Weather` and `loud` to `LOUD`. A missing name, an escaping name, `None`, the empty name and `café` (the UTF-8 spelling of a code page 437 folder) give the right status. `clock.`, `clock `, ` clock`, `cl*ck`, `cl"ock` and the alias `NNNNNN~1` are `invalid` with no read-error reason, while `Weather`, the 51-byte name (`ok`) and the 52-byte name (`incompatible`) keep their results. The 200 KB manifest is refused in 9 block reads.
 - **Assets.** Exact 64 KiB is read; 64 KiB + 1 is refused with `EFBIG` in 4 block reads. A caller's smaller limit, a buffer of exactly the size and one byte short, upper-case names, shared assets, `ENOENT` and `EISDIR`. Twelve escaping or malformed paths are refused for both package and shared assets with zero block reads. Path lengths stop at the rp2 buffer for the longest root.
+- **Growing files and buffers.** A stat that reports a smaller size than the file holds stands in for a file that grows between check and read. A 70 KB package asset and a shared one read into an 80,000-byte buffer raise `EFBIG`, and nothing past byte 65,536 changes. A file that outgrew a 1,024-byte buffer is refused by the end check, and `read_asset`/`read_shared` refuse their grown files. A reader that returns 333 bytes at a time fills an oversized buffer with exactly 64 KiB, and a shared asset is read the same way. An `array('B')` and a `memoryview` slice receive the file, with nothing outside the slice written. `array('H')`, `bytes`, a read-only view, a `str` and `None` raise `TypeError` for both helpers with zero block reads.
 - **Loader.** Every launchable program, ten in all, is launched from the `(root, entry)` that `launch()` returns: `zl_context_new(root)` and `zl_load_entry(entry)`, as a Launch does. Each `start()` returns its own marker, including `MAIN.PY` under `/system/apps/LOUD` and the 64-byte root. The combined package runs in both slots at once and `_zeniba.read()` returns what `read_asset()` returned. The loader refuses the 65-byte root and the 64 KiB + 1 entry that discovery called incompatible, so the two sets of limits agree.
 - **Isolation.** `EIO` on one manifest, `EIO` on one `main.py` lookup, `MemoryError` on one folder and `EBUSY` on one worker entry each affect only that package, and the rest stay launchable. A listing that fails after three entries keeps them and reports the catalog `unreadable`. Two folders that differ only in case are both refused. A folder dropped from the listing is `unreadable` to `find()`, not `missing`. With every public read failing after the mount, nothing raises, nothing is offered and nothing is written.
-- **Volume states.** A corrupt public volume, a file named `apps` and a volume released for disk mode give an `unavailable` catalog and `find()` result; shared reads fail with `ENODEV`. After `retry_public()` the packages are back. With 70 folders, 64 are inspected, the 65th is reported, and `find()` still reaches the 70th.
+- **Volume states.** A corrupt public volume, a file named `apps` and a volume released for disk mode give an `unavailable` catalog and `find()` result; shared reads fail with `ENODEV`. After `retry_public()` the packages are back.
+- **Mixed listings.** Volumes whose `apps` folder holds 10 hidden folders and 10 plain files before the packages, 5 of each between the two halves and 5 of each after them. With 60 packages, one named `MiXed`, the catalog is `scanned` with all 60, counts 20 hidden and 20 files over 100 entries, names the first 32 skipped entries in listing order, and `find()` agrees with it on every package and keeps `MiXed`. A listing failing after 50 entries is `unreadable` with the packages it returned. With exactly 64 packages the catalog is complete. With 65 it is `truncated`, 64 inspected, 1 uninspected over all 105 entries, and `find()` launches the one left out. A case twin of an inspected folder that appears after the limit still disqualifies it. With 70 package folders and nothing else, 64 are inspected and the other 6 are named in `skipped`, and `find()` reaches the 70th.
 
-`run.py` then builds 13 mutants, each with one safeguard removed from a copy of `zeniba_packages.py`, and requires the fixture to fail: the folder listed as text; a listing error that aborts the scan; a package error that escapes isolation; entry paths not validated; sizes not checked before reading; asset paths not checked; folder name length, entry size, display requirements, unknown fields and service names not checked; `find()` matching case literally; and `find()` deciding from the listing.
+`run.py` then builds 21 mutants, each with one safeguard removed from a copy of `zeniba_packages.py`, and requires the fixture to fail: the folder listed as text; a listing error that aborts the scan; the package limit counting every entry (the reviewed defect); a case twin past the limit ignored; a package error that escapes isolation; entry paths not validated; sizes not checked before reading; asset paths not checked; folder name length, entry size, display requirements, unknown fields and service names not checked; `find()` matching case literally; `find()` deciding from the listing; impossible FAT spellings looked up; a short-name alias reported as a read error; `_into` reads not capped at 64 KiB; the end check skipped; short reads not continued; and buffer types not checked.
 
 ### Results
 
 From a run on the build host, 8 December 2026:
 
 ```
-discovery: 217 checks, ok
-mutants: 13 of 13 fail the fixture
+discovery: 256 checks, ok
+mutants: 21 of 21 fail the fixture
 s04 host tests: ok
 ```
 
@@ -284,4 +303,15 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 - Discovery checks that entry files exist and fit, not that they compile. A syntax error shows up when the loader imports the entry, as a P05 start failure.
 - Only the declared service name is checked. Nothing yet ensures the worker registers that name.
 - A short directory listing caused by an unreadable sector can hide packages from `scan()`; `find()` is not affected.
+- `scan()` and `find()` walk the whole `apps` listing. Memory stays bounded, but a folder with thousands of entries takes proportionally longer.
+- Packages are registered with the runtime before `run()`; see [Interface for U01 and U03](#interface-for-u01-and-u03).
 - Two folders whose names differ only in case cannot be created on FAT. If a damaged directory lists both, discovery refuses both.
+
+## Review of `d71b7e5`
+
+Fixed host-only:
+
+- **Scan limit.** The listing stopped after 65 raw entries, hidden folders and plain files included, so 60 packages beside 10 hidden folders gave a `scanned` catalog of 55. The walk now reads the whole listing and the limit counts package folders only. A catalog with more is `truncated`, with exact counts and the first 32 skipped names.
+- **Buffer reads.** `read_asset_into` with a buffer over 64 KiB could write a growing file past 64 KiB. Every write now stops at `min(len(buf), 65536)` and the end check refuses the rest. Buffer types are checked.
+- **`find()` reasons.** Spellings FAT cannot store and 8.3 aliases were reported as read errors. They are now `invalid`.
+- **Docs.** Allocation per call and the register-before-`run()` contract are stated.
