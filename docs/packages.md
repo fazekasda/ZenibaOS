@@ -221,12 +221,12 @@ s04 host tests: ok
 - every main-flash UF2 block in the firmware partition, `zeniba_packages.py` among the flashed bytes, none in the public or private partitions;
 - 138 flash-service, port, loader, IPC and operation symbols with S03's sizes, and `.text`, `.data`, `.bss` and static SRAM unchanged.
 
-For the image built on 8 December 2026 from `main` at `850d0de` with this change, the UF2 SHA-256 was `c4a2d5137526dbf2d0ca7cb0cc40b8f6ab17364c1fde7ece7eda36b0183df993` (3,066,880 bytes) and the audit passed every check:
+For the image built on 8 December 2026 from `main` at `850d0de` with this change, the UF2 SHA-256 was `6c646be1a30186cfec84af27d5aa3e25c3718b644946ad1ab76b73fe051d47b8` (3,066,880 bytes) and the audit passed 33 checks:
 
 | Quantity | S03 | S04 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,522,348 B | 1,533,040 B | +10,692 B (frozen bytecode, `.rodata` +10,688) |
-| Firmware partition free | | 564,112 B | |
+| Firmware partition use | 1,522,348 B | 1,533,024 B | +10,676 B (frozen bytecode, `.rodata` +10,672) |
+| Firmware partition free | | 564,128 B | |
 | `.text`, `.data`, `.bss` | | | unchanged |
 | Static SRAM | 229,932 B | 229,932 B | 0 |
 
@@ -276,7 +276,7 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 | Code page 437 and mixed-case names as Windows, macOS and Linux hosts write them to the real volume | Written through the pinned FatFs on the host; no host OS wrote them |
 | Scan time and heap use with 64 packages on QSPI flash | Not measured |
 | A launch from a discovered `(root, entry)` through `_zeniba.register_package` and the supervisor | The loader half runs on the host; the supervisor launch path is P05's and not repeated here |
-| Flash use of the frozen module | Measured on the linked image: +10,692 bytes |
+| Flash use of the frozen module | Measured on the linked image: +10,676 bytes |
 
 ## Limitations
 
