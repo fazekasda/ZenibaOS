@@ -57,6 +57,8 @@ The recovery text names the partition and the error, and gives both ways out: fl
 
 For S03 and U01: `zeniba_storage.private_state()` returns `(state, reason)`, and `format_private(CONFIRM)` is the hook a recovery screen calls after the wearer confirms. If the format or the mount after it fails, the state is `unmounted`, the call raises, and it can be called again; it unmounts only what is mounted. With `/` unmounted, anything that reads `/` (the P08 gate's `/zeniba-net.json`, for example) sees no files and must not create them on the posix-less root.
 
+The S03 image keeps this private policy unchanged and replaces the read-only `/system` mount with the read-write public volume, its recovery and the boot selection: see [public volume and private defaults](volumes.md).
+
 ## The flash service
 
 [`zeniba_flash.h`](../firmware/storage/zeniba_flash.h) is the contract. Every mutation names a partition and an offset inside it.

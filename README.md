@@ -25,6 +25,8 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 
 `nix build .#tufty2350-s02-storage` builds the lifecycle candidate with the V1 flash layout and the flash service that coordinates every erase and program. See [flash layout and flash service](docs/storage.md).
 
+`nix build .#tufty2350-s03-volumes` adds the read-write public volume, the atomically saved boot selection and the firmware-resident storage recovery. See [public volume and private defaults](docs/volumes.md).
+
 ## Documentation
 
 - [Contribution and development guide](CONTRIBUTING.md)
@@ -34,6 +36,7 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 - [Threaded VM and protected dispatch](docs/threaded-vm.md)
 - [Per-instance loader and teardown](docs/instance-loader.md)
 - [Service discovery and IPC](docs/ipc.md)
+- [Public volume and private defaults](docs/volumes.md)
 - [V1 implementation tasks and acceptance gates](docs/v1-implementation-plan.md)
 - [Architecture research](docs/architecture-research.md)
 - [First Tufty prototype plan](docs/prototype-plan.md)

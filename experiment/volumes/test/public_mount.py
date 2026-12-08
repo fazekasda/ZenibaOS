@@ -1,0 +1,318 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# S03 host fixture: the public FAT boot mount, its retries, the placeholder
+# that keeps public writes off the private volume, release for USB disk mode
+# and the confirmed format. docs/volumes.md, "Public volume", lists the cases.
+import os
+
+from s03_harness import (
+    ENODEV, PRIVATE, PUBLIC, SECTOR, TAIL, VENDOR_FILES, boot, case, check, digest, digests,
+    down, errno_of, fat_root_block, finish, flaky_public, make_legacy_private, make_private,
+    make_vendor_fat, private_names, public_files, read, writes,
+)
+import rp2
+
+
+def no_writes_twice(label, expect_state):
+    d0 = digests()
+    for attempt in ("boot", "retry"):
+        b = boot()
+        check(b.public[0] == expect_state, "%s %s: public %s (%r)" % (label, attempt, expect_state, b.public))
+        check(b.writes == 0 and digests() == d0,
+              "%s %s: no erase or program, every byte unchanged (%d)" % (label, attempt, b.writes))
+    return b
+
+
+def refuses_public_writes(b, label):
+    """With the public volume unusable, nothing under /system reaches flash
+    or the private volume."""
+    d0, w0 = digests(), writes()
+
+    def write():
+        with open("/system/wifi.json", "w") as f:
+            f.write("{}")
+
+    check(errno_of(write) == ENODEV, "%s: open('/system/wifi.json', 'w') fails with ENODEV" % label)
+    check(errno_of(lambda: os.mkdir("/system/apps")) == ENODEV, "%s: mkdir under /system fails with ENODEV" % label)
+    check(errno_of(lambda: os.listdir("/system")) == ENODEV, "%s: listing /system fails with ENODEV" % label)
+    check(errno_of(lambda: os.stat("/system/apps")) == ENODEV, "%s: stat under /system fails with ENODEV" % label)
+    check(errno_of(lambda: os.remove("/system/main.py")) == ENODEV, "%s: remove under /system fails" % label)
+    check(errno_of(b.zv.require_public) == ENODEV and not b.zv.public_available(),
+          "%s: require_public() raises ENODEV" % label)
+    check(b.zv.report()["wifi_file"] == "unavailable", "%s: the Wi-Fi file is reported unavailable" % label)
+    if b.zv.private_available():
+        check("system" not in private_names(), "%s: the private volume gained no 'system' entry" % label)
+    check(writes() == w0 and digests() == d0, "%s: nothing written" % label)
+
+
+# ---- a vendor volume: owner files kept, nothing written ----
+case("vendor public FAT, blank private", private=False)
+make_vendor_fat()
+fat0 = digest(PUBLIC)
+b = boot()
+check(b.private[0] == b.zs.FORMATTED and b.public[0] == b.zv.MOUNTED,
+      "vendor: private formatted, public mounted (%r, %r)" % (b.private, b.public))
+check(digest(PUBLIC) == fat0, "vendor: the public mount and listing wrote nothing to the public partition")
+check(public_files(VENDOR_FILES) == VENDOR_FILES, "vendor: every owner file reads back byte-identical")
+check(b.zv.report()["public_created"] == [] and b.zv.report()["public_issues"] == [],
+      "vendor: apps/ and assets/ exist, nothing created")
+check(not b.zv.needs_recovery() and b.zv.public_available(), "vendor: no recovery needed, public available")
+check(b.zv.report()["wifi_file"] == "absent", "vendor: no Wi-Fi file yet, reported absent")
+check(sorted(os.listdir(b.zv.APPS_DIR)) == ["clock"], "vendor: APPS_DIR lists the vendor app")
+down()
+b = no_writes_twice("vendor, mounted volume", "mounted")
+# A write through the mounted volume reaches the public partition only.
+priv0, tail0 = digest(PRIVATE), digest(TAIL)
+b.zv.require_public()
+with open(b.zv.WIFI_FILE, "w") as f:
+    f.write('{"ssid": "home"}')
+check(digest(PRIVATE) == priv0 and digest(TAIL) == tail0 and digest(PUBLIC) != fat0,
+      "vendor: a write to WIFI_FILE changes the public partition only")
+b = boot()
+check(read(b.zv.WIFI_FILE) == b'{"ssid": "home"}' and b.zv.report()["wifi_file"] == "present",
+      "vendor: the Wi-Fi file survives a reboot and is reported present")
+check(public_files(VENDOR_FILES) == VENDOR_FILES, "vendor: owner files unchanged after the write")
+down()
+
+# ---- missing layout directories ----
+case("FAT without apps/ and assets/")
+owner = {"secrets.py": VENDOR_FILES["secrets.py"], "notes.txt": b"mine\n"}
+make_vendor_fat(owner, ())
+b = boot()
+check(b.public[0] == b.zv.MOUNTED and sorted(b.zv.report()["public_created"]) == ["/system/apps", "/system/assets"],
+      "layout: both directories created (%r)" % (b.zv.report(),))
+check(public_files(owner) == owner and sorted(os.listdir("/system")) == ["apps", "assets", "notes.txt", "secrets.py"],
+      "layout: owner files kept byte-identical (%r)" % (os.listdir("/system"),))
+check(b.writes > 0, "layout: the boot wrote the directories (%d)" % b.writes)
+down()
+no_writes_twice("layout, second boot", "mounted")
+down()
+
+case("a file named apps where the directory belongs")
+owner = {"apps": b"not a directory\n"}
+make_vendor_fat(owner, ())
+b = boot()
+rep = b.zv.report()
+check(b.public[0] == b.zv.MOUNTED and rep["public_created"] == ["/system/assets"]
+      and len(rep["public_issues"]) == 1 and "left unchanged" in rep["public_issues"][0],
+      "layout conflict: assets/ created, the file apps reported and kept (%r)" % (rep,))
+check(read("/system/apps") == owner["apps"], "layout conflict: the file is byte-identical")
+down()
+
+# ---- media that does not mount ----
+case("erased public partition")
+b = no_writes_twice("erased", "corrupt")
+check("erased" in b.public[1], "erased: the reason says so (%r)" % (b.public,))
+check(b.zv.needs_recovery() and b.private[0] in (b.zs.MOUNTED, b.zs.FORMATTED),
+      "erased: recovery needed; the private volume still mounted (%r)" % (b.private,))
+refuses_public_writes(b, "erased")
+down()
+
+case("unknown data in the public partition")
+for i in range(0, 64 * SECTOR, 89):
+    rp2.FLASH[PUBLIC[0] + i] = (i * 37) & 0xFF
+b = no_writes_twice("unknown", "corrupt")
+check("no FAT volume" in b.public[1] and b.zv.report()["public_attempts"] == 1,
+      "unknown: not retried, reason given (%r)" % (b.public,))
+refuses_public_writes(b, "unknown")
+down()
+
+case("a boot sector with an invalid sector size")
+make_vendor_fat()
+rp2.FLASH[PUBLIC[0] + 11] = 0x00
+rp2.FLASH[PUBLIC[0] + 12] = 0x03  # 768 bytes per sector
+no_writes_twice("bad BPB", "corrupt")
+down()
+
+# ---- transient and persistent read failures ----
+case("two failed reads, then the volume reads")
+make_vendor_fat()
+d0 = digests()
+flaky_public(2)
+b = boot()
+check(b.public[0] == b.zv.MOUNTED and b.zv.report()["public_attempts"] == 3 and "attempt 3" in b.public[1],
+      "transient: mounted on the third attempt (%r, %d hits)" % (b.public, rp2.flaky["hits"]))
+check(digest(PUBLIC) == d0[0] and public_files(VENDOR_FILES) == VENDOR_FILES,
+      "transient: owner files intact, nothing written to the public partition")
+down()
+
+case("reads fail on every attempt")
+make_vendor_fat()
+flaky_public(10 ** 6)
+b = no_writes_twice("persistent EIO", "unreadable")
+check("I/O error on 3 attempts" in b.public[1], "persistent EIO: three attempts, reason given (%r)" % (b.public,))
+refuses_public_writes(b, "persistent EIO")
+st = b.zv.retry_public(log=lambda s: None)
+check(st[0] == b.zv.UNREADABLE and b.writes == 0, "persistent EIO: retry_public while it persists stays unreadable")
+rp2.flaky["reads"] = 0
+d0 = digests()
+st = b.zv.retry_public(log=lambda s: None)
+check(st[0] == b.zv.MOUNTED and public_files(VENDOR_FILES) == VENDOR_FILES and digests() == d0,
+      "persistent EIO cleared: retry_public mounts with every file, nothing written (%r)" % (st,))
+check(b.zv.public_available() and not b.zv.needs_recovery(), "persistent EIO cleared: public available")
+down()
+
+case("the root directory cannot be read after the mount")
+make_vendor_fat()
+rp2.fail_status.add(fat_root_block())
+b = no_writes_twice("root directory EIO", "unreadable")
+refuses_public_writes(b, "root directory EIO")
+rp2.fail_status.clear()
+check(b.zv.retry_public(log=lambda s: None)[0] == b.zv.MOUNTED and public_files(VENDOR_FILES) == VENDOR_FILES,
+      "root directory EIO cleared: retry mounts with every file")
+down()
+
+case("garbage in the root directory")
+make_vendor_fat()
+root = fat_root_block() * SECTOR
+for i in range(SECTOR):
+    rp2.FLASH[root + i] = (i * 151 + 7) & 0xFF
+priv0, tail0 = digest(PRIVATE), digest(TAIL)
+try:
+    b = boot()
+    raised = None
+except Exception as e:  # noqa: BLE001
+    raised = e
+check(raised is None, "garbage root: the boot does not raise (%r)" % (raised,))
+print("     garbage root observed: public %r, %d writes" % (b.public, b.writes))
+check(b.public[0] in (b.zv.MOUNTED, b.zv.CORRUPT, b.zv.UNREADABLE),
+      "garbage root: a defined state (%r)" % (b.public,))
+check(digest(PRIVATE) == priv0 and digest(TAIL) == tail0, "garbage root: private and tail untouched")
+down()
+
+# ---- the private volume is legacy: S02 behaviour kept, nothing written ----
+case("stock private LittleFS with a good public volume", private=False)
+make_vendor_fat()
+make_legacy_private()
+d0 = digests()
+for attempt in ("boot", "retry"):
+    b = boot()
+    check(b.private[0] == b.zs.UNMOUNTED and b.public[0] == b.zv.MOUNTED and b.writes == 0 and digests() == d0,
+          "legacy private %s: private untouched, public mounted, nothing written (%r)" % (attempt, b.private))
+check(not b.zv.private_available() and errno_of(b.zv.require_private) == ENODEV,
+      "legacy private: require_private() raises ENODEV")
+sel = b.st.load()
+check(sel["source"] == b.st.DEFAULT and sel["foreground"] is None and "not mounted" in sel["reason"],
+      "legacy private: the selection falls back to defaults (%r)" % (sel,))
+check(errno_of(lambda: b.st.save("clock", None)) == ENODEV and digests() == d0,
+      "legacy private: save() refuses with ENODEV, nothing written")
+
+
+def stray():
+    with open("/zeniba-stray", "w") as f:
+        f.write("x")
+
+
+check(errno_of(stray) is not None and digests() == d0, "legacy private: a stray write to / fails, nothing written")
+down()
+
+# ---- release for USB disk mode (S05) ----
+case("release_public for exclusive USB disk mode")
+make_vendor_fat()
+b = boot()
+d0 = digests()
+st = b.zv.release_public()
+check(st[0] == b.zv.RELEASED and not b.zv.needs_recovery(), "release: state released, not a recovery case")
+refuses_public_writes(b, "released")
+check(b.zv.retry_public(log=lambda s: None)[0] == b.zv.MOUNTED and digests() == d0,
+      "release: retry_public mounts it again, nothing written")
+down()
+
+# ---- the confirmed format ----
+case("format_public on a corrupt volume, private settings kept", private=False)
+for i in range(0, 8 * SECTOR, 13):
+    rp2.FLASH[PUBLIC[0] + i] = 0x5A
+b = boot()
+check(b.public[0] == b.zv.CORRUPT and b.private[0] == b.zs.FORMATTED, "format: corrupt public, fresh private")
+check(private_names() == [], "format: writes refused under /system left the private volume empty")
+b.st.save("clock", "weather")
+down()
+b = boot()
+priv0, tail0, pub0 = digest(PRIVATE), digest(TAIL), digest(PUBLIC)
+for wrong in ("", "yes", "erase public", "ERASE PRIVATE", None):
+    try:
+        b.zv.format_public(wrong)
+        check(False, "format_public(%r) refused" % (wrong,))
+    except ValueError:
+        check(digests() == (pub0, priv0, tail0) and b.zv.public_state()[0] == b.zv.CORRUPT,
+              "format_public(%r) refused, nothing written, state kept" % (wrong,))
+st = b.zv.format_public(b.zv.CONFIRM, log=lambda s: None)
+check(st[0] == b.zv.MOUNTED and sorted(os.listdir("/system")) == ["apps", "assets"],
+      "format: mounted with an empty layout (%r)" % (st,))
+check(digest(PRIVATE) == priv0 and digest(TAIL) == tail0, "format: private partition and reserved tail byte-identical")
+sel = b.st.load()
+check(sel["source"] == b.st.SAVED and (sel["foreground"], sel["worker"]) == ("clock", "weather"),
+      "format: the saved selection still loads on the same boot (%r)" % (sel,))
+down()
+b = boot()
+check(b.public[0] == b.zv.MOUNTED and b.writes == 0, "format: the next boot mounts it without writing")
+sel = b.st.load()
+check((sel["foreground"], sel["worker"]) == ("clock", "weather"), "format: the selection survives the reboot")
+down()
+
+case("format_public refused part-way by the flash service")
+b = boot()
+b.st.save("clock", None)
+priv0, tail0 = digest(PRIVATE), digest(TAIL)
+rp2.refuse["after"], rp2.refuse["count"] = 2, 10 ** 6
+try:
+    b.zv.format_public(b.zv.CONFIRM, log=lambda s: None)
+    raised = None
+except OSError as e:
+    raised = e
+rp2.refuse["count"] = 0
+check(raised is not None and b.zv.public_state()[0] == b.zv.CORRUPT and "format_public failed" in b.zv.public_state()[1],
+      "refused format: raises, state corrupt (%r, %r)" % (raised, b.zv.public_state()))
+refuses_public_writes(b, "refused format")
+check(digest(PRIVATE) == priv0 and digest(TAIL) == tail0, "refused format: private and tail untouched")
+check(b.zv.format_public(b.zv.CONFIRM, log=lambda s: None)[0] == b.zv.MOUNTED, "refused format: a second call formats")
+down()
+
+case("power lost at every operation of format_public, then reboot")
+# Cut power before the k-th erase or program of the format, layout included,
+# for every k until a format completes before the cut.
+outcomes = []
+for partial in (False, True):
+    for k in range(200):
+        rp2.reset()
+        make_private()
+        make_vendor_fat()
+        b = boot()
+        b.st.save("clock", None)
+        priv0, tail0 = digest(PRIVATE), digest(TAIL)
+        rp2.cut["after"], rp2.cut["partial"] = k, partial
+        try:
+            b.zv.format_public(b.zv.CONFIRM, log=lambda s: None)
+            ok = True
+        except OSError:
+            ok = False
+        hit = rp2.cut["hits"] > 0
+        rp2.cut["after"] = -1
+        d0 = digests()
+        b = boot()
+        label = "cut after %d%s" % (k, " (half done)" if partial else "")
+        if b.public[0] == b.zv.MOUNTED:
+            names = sorted(os.listdir("/system"))
+            old = public_files(VENDOR_FILES) == VENDOR_FILES
+            new = set(names) <= {"apps", "assets"} and not any(os.listdir("/system/" + n) for n in names)
+            kind = "old" if old else ("new" if new else "mixed %r" % names)
+            check(old or new, "%s: the volume that mounts is the old one or the new one (%s)" % (label, kind))
+        else:
+            kind = b.public[0]
+            check(b.writes == 0 and digests() == d0, "%s: the reboot writes nothing (%r)" % (label, b.public))
+            check(b.zv.needs_recovery(), "%s: recovery offered" % label)
+        outcomes.append("%d%s:%s%s" % (k, "h" if partial else "", kind, "" if hit else "(no cut)"))
+        if not hit:
+            break
+        check(digest(PRIVATE) == priv0 and digest(TAIL) == tail0 and b.st.load()["foreground"] == "clock",
+              "%s: private partition, reserved tail and selection intact" % label)
+        if b.public[0] != b.zv.MOUNTED:
+            check(b.zv.format_public(b.zv.CONFIRM, log=lambda s: None)[0] == b.zv.MOUNTED,
+                  "%s: format_public again repairs it" % label)
+        down()
+check(sum(1 for o in outcomes if "no cut" in o) == 2 and any(":old" in o for o in outcomes)
+      and any(":corrupt" in o for o in outcomes),
+      "format cuts: every operation of the format interrupted in both modes (%d cases)" % len(outcomes))
+print("     format cut outcomes: " + " ".join(outcomes))
+
+finish("public_mount")
