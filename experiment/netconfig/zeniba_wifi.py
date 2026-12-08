@@ -562,13 +562,13 @@ def poll():
         if _s["issued"] == _s["applied"]:
             return None
         first, last = _s["applied"] + 1, _s["issued"]
-        _s["applied"] = last
     op = (first, last) + _run()
     with _lock:
         ops = _s["ops"]
         ops.append(op)
         if len(ops) > HISTORY:
             ops.pop(0)
+        _s["applied"] = last
     return op
 
 

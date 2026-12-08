@@ -161,7 +161,9 @@ def on_save(ctx, kind, arg):
 | `result(n)` | The outcome of request `n`, below. `ValueError` for a number never handed out. |
 | `link()` | The service's link state: `off`, `joining`, `up`, `lost`, `failed` |
 
-`result(n)` returns `None` while request `n` waits, then `(state, interrupted, reason)` from the operation that served it:
+`result(n)` returns `None` while request `n` is queued or core 0 is applying it. Core 0 publishes the outcome and advances the completed request number under the same lock. Requests issued during that operation remain pending for the next poll.
+
+The published result is `(state, interrupted, reason)`.
 
 | State | Meaning | `interrupted` | `reason` |
 | --- | --- | --- | --- |
@@ -252,7 +254,7 @@ The two networks are synthetic identities, `zeniba-synthetic-a` and `zeniba-synt
 6. **Unusable settings.** With a malformed file, a guest's reconnect ends `refused` and a system `reconnect()` raises `WifiError`. The transfer running meanwhile completes, and the association stays on A with no join.
 7. **Released for disk mode.** A guest's save raises `ENODEV`; the link is unchanged.
 8. **Credentials matter.** Network B saved with a wrong key: the reconnect's join fails with bad authentication. Saved with the right key, the badge joins B. `select(None)` and a reconnect turn the link off.
-9. **Results belong to their operation.** Two requests queued before one poll are served by one operation and both report `("joining", 0, "")`. A third request, made after the file was broken over USB, reports `refused`, and the first still reports `joining`. After four more operations the first and third report `expired` and the newest its own result. A number never handed out raises `ValueError`.
+9. **Results belong to their operation.** While the simulated radio disconnects, a guest issues another request and reads the results for it and both requests in the current batch. All three are still pending. When the poll returns, both requests in the batch report `("joining", 0, "")`. The new request stays pending until the next poll. A subsequent reconnect with a malformed file reports `refused`. The fixture also checks eviction after four newer operations and `ValueError` for an unknown request number.
 10. **The radio raises during a reconnect.** A worker holds a transfer in its paced pause, and the next `connect()` of the simulated radio raises `OSError(EIO)`. The worker's request reports `("failed", 1, "join raised OSError errno 5")`. Its transfer gets exactly one END (`link`, detail 5), the link is `failed`, and the core 0 loop keeps running with no END repeated. The worker's next request joins. A system `reconnect()` with the same fault raises `WifiError` with `state` `failed` and the same reason. A system retry joins, and a transfer after it completes with the right digest.
 
 The runner then checks the two server logs: every request the fixture announced appears exactly once on the expected network's server and never on the other, the completed ones with the manifest digest and the interrupted ones without a completion, and neither server saw a repeated request. It also scans every fixture's output and both server logs for the synthetic SSIDs and keys.
@@ -283,7 +285,7 @@ The unpatched control run of `wifi_deferred_close` plays the same role for the C
 
 ### Results
 
-From the check run on the build host, 8 December 2026, on `main` at `850d0de` with this change and the fixes for the review of `5906624`:
+The host fixtures ran on 8 December 2026 against the S06 changes based on `850d0de`, including the reconnect publication fix.
 
 ```
 wifi_storage: 483 checks, ok
@@ -300,7 +302,7 @@ wifi_storage: 483 checks, ok
     whole  0-5:old 6-7:new 8:no cut
     torn   0h-1h:recovery 2h-3h:old 4h-5h:recovery 6h:new 7h:recovery 8h:no cut
 wifi_boot: 24 checks, ok
-wifi_network: 51 checks, ok
+wifi_network: 54 checks, ok
   server logs: 9 requests, each once on the expected network's server, 0 repeats
 wifi_deferred_close: 10 checks, ok
   close refused from op 0, 1, 2: the late close writes nothing, partition and host files unchanged
@@ -311,7 +313,7 @@ mutants: 15 of 15 fail their fixture
 
 A save is seven sector writes on the fake, each an erase and a program, or eight when it first promotes `wifi.new`. In every refusal sweep and every whole-operation cut sweep the outcome changes from the old record to the new one exactly once and is never anything else. Cuts 5 and 6 of a plain save fall after the old `wifi.json` was removed and before the rename completed; the reboot finds only `wifi.new` and reads it. Half-done cuts that land on a directory or FAT sector leave a volume S03 reports `corrupt`: four of seven for a plain save, five of eight from `wifi.new` alone.
 
-The timeline of the network fixture in the same run, in milliseconds from its start:
+The following timeline was recorded at `0be9694`, before the fixture added the extra request during disconnect. Times are milliseconds from fixture startup.
 
 ```
 191   link up network=A joins=1
@@ -342,7 +344,7 @@ The timeline of the network fixture in the same run, in milliseconds from its st
 - none of the synthetic SSIDs, keys or a Wi-Fi record in the ELF, the UF2 or the link map;
 - the one C change: the image ships `vfs-fat-close-invalidates.patch`, byte-identical to the repository's, and the patched `vfs_fat_file.c` it built. That file clears `fp.obj.fs` once, in the close error path. The linked `file_obj_ioctl` follows its call to `f_close()` with `movs r3, #0; str r3, [r4, #4]` on the failure branch, and S03's does not. `file_obj_ioctl` is the only function whose size changed (+8 bytes) and none was added. `.text` grows by those 8 bytes, `.data` and `.bss` are unchanged, and static SRAM is the same.
 
-For the image built on 8 December 2026 from `main` at `850d0de` with this change, the UF2 SHA-256 was `ae47b2dfffb8f715397affe31eb3d68dd16ba52d9abbc632f79df6f3133c459c` (3,060,224 bytes), and the audit passed 48 checks. The S03 image it was compared with is unchanged at `cf2a38d16cb557edc85c1eda85a16823dea6bc170bd3a1b37265b14f96ee4475`. The patch's SHA-256 is `654f5054487404046966a02e5a71cb1a10e47b00500e5a4664387e3aba04fff6`.
+The S06 UF2 with the reconnect publication fix is 3,060,224 bytes and has SHA-256 `8d348eac2dbecbb3ad13327d838ce529a9a746bbf75bc73a830a923473517883`. The audit passed 48 checks against the S03 image at `cf2a38d16cb557edc85c1eda85a16823dea6bc170bd3a1b37265b14f96ee4475`. The patch's SHA-256 is `654f5054487404046966a02e5a71cb1a10e47b00500e5a4664387e3aba04fff6`.
 
 | Quantity | S03 | S06 | Change |
 | --- | --- | --- | --- |

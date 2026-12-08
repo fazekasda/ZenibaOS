@@ -569,10 +569,34 @@ first = n[0]
 sv.call(1, g_ask, ask_reconnect)
 second = n[0]
 check(FACADE.result(first) is None and FACADE.result(second) is None, "queued requests report None")
-r = b.wf.poll()
+in_flight = []
+disconnect = _WLAN.disconnect
+
+
+def observe_batch():
+    later = FACADE.reconnect()
+    in_flight.append((FACADE.result(first), FACADE.result(second), later, FACADE.result(later)))
+
+
+def disconnect_with_guest(wlan):
+    sv.call(1, g_ask, observe_batch)
+    disconnect(wlan)
+
+
+_WLAN.disconnect = disconnect_with_guest
+try:
+    r = b.wf.poll()
+finally:
+    _WLAN.disconnect = disconnect
+check(in_flight == [(None, None, second + 1, None)], "both in-flight requests and the new request report pending")
 tl("reconnect applied requests=%d-%d result=%r" % (r[0], r[1], r[2:]))
 check(r[:2] == (first, second) and FACADE.result(first) == FACADE.result(second) == ("joining", 0, ""),
       "two requests queued before a poll are served by one operation and share its result")
+later = second + 1
+check(FACADE.result(later) is None, "publishing one batch leaves a request issued during it pending")
+r = b.wf.poll()
+check(r[:2] == (later, later) and FACADE.result(later) == ("joining", 0, ""),
+      "the next poll publishes the in-flight arrival's own result")
 pump(3000, lambda: svc.link == zn.LINK_UP)
 b.zv.release_public()
 host_write("wifi.json", b'{"v": 1, "selected": ')
