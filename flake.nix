@@ -85,6 +85,9 @@
           # Task S03. The S02 image plus the public volume, the boot
           # selections and the firmware-resident storage recovery.
           volumes = import ./experiment/volumes { inherit pkgs storage reference; };
+          # Task S06. The S03 image plus the saved network configuration:
+          # the Wi-Fi file's schema, boot reader, save API and reconnect.
+          netconfig = import ./experiment/netconfig { inherit pkgs volumes reference; };
         in
         {
           inherit
@@ -99,6 +102,7 @@
             lifecycle
             storage
             volumes
+            netconfig
             ;
           shell = pkgs.mkShellNoCC {
             packages = tools ++ hostTools;
@@ -119,6 +123,7 @@
         tufty2350-p08-lifecycle = project.${system}.lifecycle.image;
         tufty2350-s02-storage = project.${system}.storage.image;
         tufty2350-s03-volumes = project.${system}.volumes.image;
+        tufty2350-s06-netconfig = project.${system}.netconfig.image;
       });
       devShells = perSystem (system: {
         default = project.${system}.shell;
@@ -139,6 +144,7 @@
             lifecycle
             storage
             volumes
+            netconfig
             ;
         in
         {
@@ -152,6 +158,8 @@
           tufty2350-s02-storage = storage.check;
           volumes-boot-tests = volumes.bootTests;
           tufty2350-s03-volumes = volumes.check;
+          netconfig-tests = netconfig.hostTests;
+          tufty2350-s06-netconfig = netconfig.check;
           tufty2350-boardtest = boardServices.check;
           # Host unit tests for the device-independent supervisor. A separate
           # native build, so the firmware package and its inputs are unchanged.

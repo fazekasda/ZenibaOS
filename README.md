@@ -27,6 +27,8 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 
 `nix build .#tufty2350-s03-volumes` adds the read-write public volume, the atomically saved boot selection and the firmware-resident storage recovery. See [public volume and private defaults](docs/volumes.md).
 
+`nix build .#tufty2350-s06-netconfig` adds the saved Wi-Fi configuration: the USB-editable `wifi.json`, its boot reader, the save API and the explicit reconnect. See [saved network configuration](docs/network-config.md).
+
 ## Documentation
 
 - [Contribution and development guide](CONTRIBUTING.md)
@@ -37,6 +39,7 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 - [Per-instance loader and teardown](docs/instance-loader.md)
 - [Service discovery and IPC](docs/ipc.md)
 - [Public volume and private defaults](docs/volumes.md)
+- [Saved network configuration](docs/network-config.md)
 - [V1 implementation tasks and acceptance gates](docs/v1-implementation-plan.md)
 - [Architecture research](docs/architecture-research.md)
 - [First Tufty prototype plan](docs/prototype-plan.md)
