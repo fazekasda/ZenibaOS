@@ -241,12 +241,12 @@ s04 host tests: ok
 - every main-flash UF2 block in the firmware partition, `zeniba_packages.py` among the flashed bytes, none in the public or private partitions;
 - 138 flash-service, port, loader, IPC and operation symbols with S03's sizes, and `.text`, `.data`, `.bss` and static SRAM unchanged.
 
-For the image built on 8 December 2026 from `main` at `850d0de` with this change and the fixes for the review of `d71b7e5`, the UF2 SHA-256 was `c86081c79a7442c8879a44f555c9ef875854d1c5557403e5061f9dea2ba107c4` (3,069,440 bytes) and the audit passed 33 checks:
+For the image built on 8 December 2026 from `main` at `850d0de` with this change and the fixes for the reviews of `d71b7e5` and `8f950a6`, the UF2 SHA-256 was `d98fd5de2100366bd4c91eeaf0b5446eae19675816d81f5f3e5490e0d32e1d15` (3,069,440 bytes) and the audit passed 33 checks:
 
 | Quantity | S03 | S04 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,522,348 B | 1,534,216 B | +11,868 B (frozen bytecode, `.rodata` +11,864) |
-| Firmware partition free | | 562,936 B | |
+| Firmware partition use | 1,522,348 B | 1,534,256 B | +11,908 B (frozen bytecode, `.rodata` +11,904) |
+| Firmware partition free | | 562,896 B | |
 | `.text`, `.data`, `.bss` | | | unchanged |
 | Static SRAM | 229,932 B | 229,932 B | 0 |
 
@@ -296,7 +296,7 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 | Code page 437 and mixed-case names as Windows, macOS and Linux hosts write them to the real volume | Written through the pinned FatFs on the host; no host OS wrote them |
 | Scan time and heap use with 64 packages on QSPI flash | Not measured |
 | A launch from a discovered `(root, entry)` through `_zeniba.register_package` and the supervisor | The loader half runs on the host; the supervisor launch path is P05's and not repeated here |
-| Flash use of the frozen module | Measured on the linked image: +11,868 bytes |
+| Flash use of the frozen module | Measured on the linked image: +11,908 bytes |
 
 ## Limitations
 
