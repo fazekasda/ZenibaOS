@@ -22,6 +22,10 @@
 
 static int failures;
 static int checks;
+
+// host_dma_model.c: the rule against a transfer-level register model.
+void test_dma_model(void);
+extern int model_failures, model_checks;
 #define CHECK(c) do { \
         checks++; \
         if (!(c)) { \
@@ -643,6 +647,171 @@ static void test_dma_wait(void) {
     CHECK_EQ(s.critical_sections, 1 + SECTOR / ZF_PROGRAM_CHUNK);
     CHECK(memcmp(sim_flash + ZF_PRIVATE_OFFSET, pattern, SECTOR) == 0);
     no_faults("dma recheck");
+}
+
+// ---- statistics under concurrent updates ----
+
+// Both cores update the statistics as fast as they can: validation errors
+// (counted before the service lock), refusals from handler context, and
+// whole-sector writes (counted under the service lock, a unit at a time).
+// Each core also takes the statistics with zf_reset_stats(&prior) and adds
+// them to running totals. Every update must be counted exactly once, and
+// every snapshot must be a consistent cut.
+typedef struct {
+    int core;
+    uint32_t iterations;
+    _Atomic int go;
+    uint32_t einval, econtext, writes, busy, write_errors, takes, gets, torn;
+} stats_peer_t;
+
+static struct {
+    _Atomic uint64_t errors[ZF_STATUS_COUNT];
+    _Atomic uint64_t calls, erased, pages, units, staged, rechecks;
+} stats_total;
+
+// What a cut must satisfy whatever ran concurrently.
+static bool stats_consistent(const zf_stats_t *s) {
+    uint64_t errs = 0;
+    for (int i = 1; i < ZF_STATUS_COUNT; i++) {
+        errs += s->errors[i];
+    }
+    if ((errs == 0) != (s->last_error == 0)) {
+        return false;
+    }
+    if (s->last_error != 0 && (-s->last_error >= ZF_STATUS_COUNT || s->errors[-s->last_error] == 0)) {
+        return false;
+    }
+    if (s->critical_sections == 0 && (s->stall_total_us != 0 || s->stall_max_us != 0 || s->stall_last_us != 0)) {
+        return false;
+    }
+    return s->stall_max_us <= s->stall_total_us && s->stall_last_us <= s->stall_max_us;
+}
+
+static void stats_take(stats_peer_t *p) {
+    zf_stats_t prior;
+    zf_reset_stats(&prior);
+    p->takes++;
+    if (!stats_consistent(&prior)) {
+        p->torn++;
+    }
+    for (int i = 1; i < ZF_STATUS_COUNT; i++) {
+        stats_total.errors[i] += prior.errors[i];
+    }
+    stats_total.calls += prior.calls;
+    stats_total.erased += prior.erased_sectors;
+    stats_total.pages += prior.programmed_pages;
+    stats_total.units += prior.critical_sections;
+    stats_total.staged += prior.staged_bytes;
+    stats_total.rechecks += prior.dma_rechecks;
+}
+
+static void stats_work(stats_peer_t *p) {
+    static uint8_t bufs[2][SECTOR];
+    uint8_t *buf = bufs[p->core];
+    fill(buf, SECTOR, 77 + (uint32_t)p->core);
+    zf_part_t part = p->core == 0 ? ZF_PART_PRIVATE : ZF_PART_PUBLIC;
+    for (uint32_t k = 0; k < p->iterations; k++) {
+        if (zf_write(part, 1, buf, SECTOR) == ZF_EINVAL) {
+            p->einval++;
+        }
+        sim_set_handler(true);
+        if (zf_erase(part, 0, SECTOR) == ZF_ECONTEXT) {
+            p->econtext++;
+        }
+        sim_set_handler(false);
+        if (k % 997 == 0) {
+            zf_status_t st = zf_write(part, (uint32_t)(k / 997 % 8) * SECTOR, buf, SECTOR);
+            if (st == ZF_OK) {
+                p->writes++;
+            } else if (st == ZF_EBUSY) {
+                p->busy++;   // the other core was not parked in time: the contract allows it
+            } else {
+                p->write_errors++;
+            }
+        }
+        if (k % 13 == 0) {
+            stats_take(p);
+        } else if (k % 7 == 0) {
+            zf_stats_t s;
+            zf_get_stats(&s);
+            p->gets++;
+            if (!stats_consistent(&s)) {
+                p->torn++;
+            }
+        }
+        sim_poll();
+    }
+}
+
+static void *stats_peer_main(void *arg) {
+    stats_peer_t *p = arg;
+    sim_bind_core(p->core);
+    sim_set_running(p->core, true);
+    while (!p->go) {
+        sim_poll();
+    }
+    stats_work(p);
+    sim_set_running(p->core, false);
+    return NULL;
+}
+
+static void test_stats_concurrency(void) {
+    begin("statistics: snapshots and resets while both cores update them");
+    memset(&stats_total, 0, sizeof(stats_total));
+    stats_peer_t p[2];
+    memset(p, 0, sizeof(p));
+    for (int c = 0; c < 2; c++) {
+        p[c].core = c;
+        p[c].iterations = 200000;
+    }
+    pthread_t t;
+    sim_set_running(0, true);
+    pthread_create(&t, NULL, stats_peer_main, &p[1]);
+    while (!sim_core_takes_irq(1)) {
+        sim_poll();
+    }
+    p[1].go = 1;
+    stats_work(&p[0]);
+    while (sim_core_takes_irq(1)) {
+        sim_poll();   // answer core 1's lockouts until it is done
+    }
+    pthread_join(t, NULL);
+    sim_set_running(0, false);
+    stats_take(&p[0]);
+    uint32_t einval = p[0].einval + p[1].einval, econtext = p[0].econtext + p[1].econtext;
+    uint32_t writes = p[0].writes + p[1].writes, busy = p[0].busy + p[1].busy;
+    printf("   %u invalid calls, %u handler refusals, %u writes (%u refused busy), %u takes and %u snapshots "
+        "taken concurrently\n", einval, econtext, writes, busy, p[0].takes + p[1].takes, p[0].gets + p[1].gets);
+    CHECK_EQ(p[0].write_errors + p[1].write_errors, 0);
+    CHECK_EQ(einval, 2u * 200000u);
+    CHECK_EQ(econtext, 2u * 200000u);
+    CHECK_EQ(p[0].torn + p[1].torn, 0);
+    // Every update counted exactly once across all the takes.
+    CHECK_EQ(stats_total.errors[-ZF_EINVAL], einval);
+    CHECK_EQ(stats_total.errors[-ZF_ECONTEXT], econtext);
+    CHECK_EQ(stats_total.errors[-ZF_EBUSY], busy);
+    for (int i = 1; i < ZF_STATUS_COUNT; i++) {
+        if (i != -ZF_EINVAL && i != -ZF_ECONTEXT && i != -ZF_EBUSY) {
+            CHECK_EQ(stats_total.errors[i], 0);
+        }
+    }
+    // A busy write may have done part of its sector first (a slow host
+    // cannot always park the other core in time), so for the write
+    // counters the exact value lies between the completed writes and the
+    // completed plus the refused ones. Without refusals they are exact.
+    CHECK(stats_total.calls >= writes && stats_total.calls <= writes + busy);
+    CHECK(stats_total.erased >= writes && stats_total.erased <= writes + busy);
+    CHECK(stats_total.pages >= writes * (SECTOR / ZF_PAGE_BYTES)
+        && stats_total.pages <= (writes + busy) * (SECTOR / ZF_PAGE_BYTES));
+    CHECK(stats_total.units >= writes * (1 + SECTOR / ZF_PROGRAM_CHUNK)
+        && stats_total.units <= (writes + busy) * (1 + SECTOR / ZF_PROGRAM_CHUNK));
+    CHECK(stats_total.staged >= (uint64_t)writes * SECTOR && stats_total.staged <= (uint64_t)(writes + busy) * SECTOR);
+    CHECK(writes > 0);
+    zf_stats_t s;
+    zf_get_stats(&s);
+    CHECK_EQ(s.calls, 0);
+    CHECK_EQ(s.last_error, 0);
+    no_faults("stats concurrency");
 }
 
 // ---- QMI and verification ----
@@ -1684,7 +1853,11 @@ int main(void) {
     test_context();
     test_parking();
     test_dma_rule();
+    test_dma_model();
+    checks += model_checks;
+    failures += model_failures;
     test_dma_wait();
+    test_stats_concurrency();
     test_qmi();
     test_verify();
     test_clients();

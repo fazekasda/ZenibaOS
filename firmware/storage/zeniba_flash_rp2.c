@@ -124,6 +124,25 @@ void zf_port_unlock(void) {
     mutex_exit(&zf_mutex);
 }
 
+// The statistics lock. A byte flag in SRAM taken with LDAEXB/STREXB, which
+// the RP2350 bus fabric's global exclusive monitor serialises between the
+// cores (the SDK's software spin locks work the same way); interrupts are
+// masked first, so neither an interrupt nor a park request can stop the
+// holder.
+static bool zf_stats_flag;
+
+uint32_t zf_port_stats_lock(void) {
+    uint32_t irq = save_and_disable_interrupts();
+    while (__atomic_test_and_set(&zf_stats_flag, __ATOMIC_ACQUIRE)) {
+    }
+    return irq;
+}
+
+void zf_port_stats_unlock(uint32_t state) {
+    __atomic_clear(&zf_stats_flag, __ATOMIC_RELEASE);
+    restore_interrupts_from_disabled(state);
+}
+
 // AL1_CTRL reads CTRL without the trigger side effect of CTRL_TRIG. Nothing
 // here writes a DMA register.
 int ZF_RAMFUNC(zf_port_dma_check)(uint32_t *offender) {

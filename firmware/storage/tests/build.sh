@@ -19,8 +19,8 @@ lfs_flags="-DLFS2_NO_DEBUG -DLFS2_NO_WARN -DLFS2_NO_ERROR -DLFS2_NO_ASSERT"
 "$cc" -std=c11 -O2 -c $lfs_flags -I"$lfs" "$lfs/lfs2_util.c" -o "$out/lfs2_util.o"
 "$cc" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I"$here" -I"$here/tests" -I"$lfs" \
     $lfs_flags -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000 \
-    "$here/tests/host_flash.c" "$here/tests/host_sim.c" "$here/zeniba_flash.c" "$here/zeniba_blockdev.c" \
-    "$out/lfs2.o" "$out/lfs2_util.o" -o "$out/host_flash"
+    "$here/tests/host_flash.c" "$here/tests/host_sim.c" "$here/tests/host_dma_model.c" "$here/zeniba_flash.c" \
+    "$here/zeniba_blockdev.c" "$out/lfs2.o" "$out/lfs2_util.o" -o "$out/host_flash"
 "$cc" -std=c11 -Wall -Wextra -Werror -I"$here" "$here/tests/host_layout.c" -o "$out/host_layout"
 
 # USB disk mode through the TinyUSB MSC class driver itself.
@@ -59,10 +59,16 @@ fi
 #   busy      a busy flash channel admitted
 #   chain     chains into a flash channel ignored
 #   span      transfer spans ignored (current address only)
+#   order     TRANS_COUNT read after READ_ADDR (review of 380bf09, finding 1)
+#   maxcount  one run of the larger of count and reload, as before that review
+#   cycle     chain cycles not unbounded (finding 2)
+#   starts    a channel's predecessors' own starts not counted
+#   double    REV without INCR (double stride) taken as a fixed address
 #   qmiread   the QMI (DIRECT_RX) not protected
 #   reprogram channels writing DMA or flash-interface registers ignored
 #   qmi       no QMI restore
 #   verify    no read-back
+#   stats     statistics updated, copied and cleared without their lock
 # (mutant-tinyusb and mutant-cmdscope are host_msc against altered drivers.)
 mutate() {
     name=$1
@@ -77,8 +83,8 @@ mutate() {
         "$here/$file" > "$dir/$file"
     "$cc" -std=c11 -O2 -w -pthread -I"$dir" -I"$here" -I"$here/tests" -I"$lfs" \
         $lfs_flags -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000 \
-        "$here/tests/host_flash.c" "$here/tests/host_sim.c" "$dir/zeniba_flash.c" "$here/zeniba_blockdev.c" \
-        "$out/lfs2.o" "$out/lfs2_util.o" -o "$out/mutant-$name"
+        "$here/tests/host_flash.c" "$here/tests/host_sim.c" "$here/tests/host_dma_model.c" "$dir/zeniba_flash.c" \
+        "$here/zeniba_blockdev.c" "$out/lfs2.o" "$out/lfs2_util.o" -o "$out/mutant-$name"
 }
 mutate stack zeniba_flash.c 'zf_port_run_on_sram_stack(run_masked);' 'run_masked();'
 mutate park zeniba_flash.c 'int parked = zf_port_park_peer(ZF_PARK_TIMEOUT_US);' 'int parked = 0;'
@@ -86,8 +92,17 @@ mutate dma zeniba_flash.c 'while ((verdict = zf_port_dma_check(&offender)) != 0)
 mutate dmamask zeniba_flash.c 'int verdict = zf_port_dma_check(&offender);' 'int verdict = 0; (void)zf_port_dma_check;'
 mutate busy zeniba_flash_dma.h 'busy |= 1u << i;' '(void)busy;'
 mutate chain zeniba_flash_dma.h '                chained |= 1u << i;' '                (void)chained;'
-mutate span zeniba_flash_dma.h '    if (!incr) {' '    if (1) {'
+mutate span zeniba_flash_dma.h '    if (step == ZF_STEP_FIXED || beats == 1) {' '    if (1) {'
+mutate order zeniba_flash_dma.h '        ch[i].read_addr = ZF_DMA_READ_ADDR(i);' \
+    '        ch[i].read_addr = ZF_DMA_READ_ADDR(i); ch[i].trans_count = ZF_DMA_TRANS_COUNT(i);'
+mutate maxcount zeniba_flash_dma.h \
+    '            beats = count + (uint64_t)(uint32_t)starts[i] * (uint32_t)(reload != 0 ? reload : 1u);' \
+    '            beats = count > reload ? count : reload;'
+mutate cycle zeniba_flash_dma.h '            unbounded[x] = true;' '            (void)unbounded;'
+mutate starts zeniba_flash_dma.h '                    s += 1u + starts[j];' '                    s += 1u;'
+mutate double zeniba_flash_dma.h '    return rev ? ZF_STEP_DOUBLE : ZF_STEP_FIXED;' '    return ZF_STEP_FIXED;'
 mutate qmiread zeniba_flash_dma.h '           || zf_span_hits(s, ZF_XIP_QMI_BASE, ZF_XIP_QMI_BASE + ZF_APB_BLOCK);' '           ;'
 mutate reprogram zeniba_flash_dma.h 'reprogram |= 1u << i;' '(void)reprogram;'
 mutate qmi zeniba_flash.c 'unit.qmi_repaired = zf_port_qmi_restore(&saved) ? 1u : 0u;' '(void)saved;'
 mutate verify zeniba_flash.c 'return memcmp(f, expected, len) == 0;' 'return true;'
+mutate stats zeniba_flash.c '    return zf_port_stats_lock();' '    return 0;'

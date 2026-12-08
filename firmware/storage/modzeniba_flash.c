@@ -8,7 +8,7 @@
 //
 //   partitions()   ((name, offset, bytes, writable), ...) in flash order
 //   stats()        dict of zf_stats_t
-//   reset_stats()
+//   reset_stats()  clears them; an update is never lost between the two
 //   PUBLIC_OFFSET, PUBLIC_BYTES, PRIVATE_OFFSET, PRIVATE_BYTES,
 //   STORAGE_OFFSET, STORAGE_BYTES, SECTOR_BYTES   layout constants
 
@@ -74,7 +74,7 @@ static mp_obj_t zfm_stats(void) {
 static MP_DEFINE_CONST_FUN_OBJ_0(zfm_stats_obj, zfm_stats);
 
 static mp_obj_t zfm_reset_stats(void) {
-    zf_reset_stats();
+    zf_reset_stats(NULL);
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zfm_reset_stats_obj, zfm_reset_stats);

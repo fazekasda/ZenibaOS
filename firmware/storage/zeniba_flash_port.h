@@ -43,6 +43,16 @@ bool zf_port_thread_context(void);
 bool zf_port_lock(uint32_t timeout_us);
 void zf_port_unlock(void);
 
+// The statistics lock: masks this core's interrupts and spins on a flag
+// shared by both cores; returns the previous interrupt state for unlock.
+// Held only for a few stores or a copy of zf_stats_t, never across anything
+// that waits, and never inside the masked section. Callable from handler
+// context. With interrupts masked while it is held, the holder can be
+// neither interrupted on its own core nor parked by the other (parking is
+// an interrupt), so a core spinning for it waits at most one update group.
+uint32_t zf_port_stats_lock(void);
+void zf_port_stats_unlock(uint32_t state);
+
 // The DMA admission rule (zeniba_flash_dma.h): reads every channel once,
 // writes nothing, returns a zf_dma_verdict_t and the offending channels.
 // Called with interrupts enabled to wait, and again with both cores held,

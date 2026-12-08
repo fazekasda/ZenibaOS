@@ -20,7 +20,8 @@ Real runs:
 Negative controls, on the overlap run's own logs: digest mismatch at either
 end, a repeated request, the badge's FAIL, contradictory clocks, missing
 WINDOW, READS, NET or chunk records, windows moved after the transfer,
-windows with no local load, a loose clock bound and a large drift allowance.
+windows with no local load, a save call outside its window, a loose clock
+bound and a large drift allowance.
 Each must give the stated verdict, never PASS.
 
 MICROPYTHON names the binary (default: `micropython` on PATH). It needs the
@@ -54,10 +55,17 @@ import correlate_s02 as cs  # noqa: E402
 
 MICROPYTHON = os.environ.get("MICROPYTHON") or shutil.which("micropython")
 
-OVERLAP = {"saves": 4, "long_saves": 2, "long_bytes": 32768, "op_us": 1000,
+# The long saves use the badge bench's 128 KiB, so they outlast the clock
+# offset uncertainty (about one TLS handshake) even on a loaded host, where
+# a 32 KiB save of about 0.2 s stayed undecided against 0.4 to 1 s.
+OVERLAP = {"saves": 4, "long_saves": 2, "long_bytes": 131072, "op_us": 1000,
            "net": {"size": 262144, "interval_ms": 30, "first_pause_ms": 0, "chunk": 1024}}
+# The pause must stay below the P07 service's 15 s idle deadline
+# (zeniba_net.DEFAULT_IDLE_MS): at 15 s exactly, the transfer could time out
+# before the next chunk, depending on when the bench polled. 10 s still
+# covers every save, which all finish within about a second.
 PAUSE = {"saves": 4, "long_saves": 1, "long_bytes": 16384, "op_us": 1000,
-         "net": {"size": 16384, "interval_ms": 0, "first_pause_ms": 15000, "chunk": 1024}}
+         "net": {"size": 16384, "interval_ms": 0, "first_pause_ms": 10000, "chunk": 1024}}
 
 
 class Run:
@@ -164,6 +172,20 @@ class BenchOverRealService(unittest.TestCase):
         end = max(t for t, _ in reads)
         self.assertTrue([w for w in windows if reads[0][0] < w["t0_us"] and w["t1_us"] < end])
 
+    def test_window_lines_bracket_the_save(self):
+        # Every counted event lies in [t0, t1], which encloses the save call.
+        for r in (self.overlap, self.pause):
+            windows, _, _, _ = cs.parse_badge(r.badge)
+            self.assertTrue(windows)
+            for w in windows:
+                self.assertLessEqual(w["t0_us"], w["save_t0_us"])
+                self.assertLessEqual(w["save_t0_us"], w["save_t1_us"])
+                self.assertLessEqual(w["save_t1_us"], w["t1_us"])
+        # A line whose save call leaves its window is rejected.
+        badge = _sub(r"save_t1_us=(\d+)", lambda m: "save_t1_us=%d" % (int(m.group(1)) + 10_000_000),
+                     self.overlap.badge)
+        self.assertEqual(self.verdict(badge=badge), "INCONCLUSIVE")
+
     # -- negative controls on the overlap run's logs ------------------------------
 
     def verdict(self, badge=None, fixture=None, drift_ppm=200.0):
@@ -217,9 +239,9 @@ class BenchOverRealService(unittest.TestCase):
         shift = max(t for t, _ in reads) + 1_000_000
 
         def move(m):
-            return "t0_us=%d t1_us=%d" % (int(m.group(1)) + shift, int(m.group(2)) + shift)
+            return "%s=%d" % (m.group(1), int(m.group(2)) + shift)
 
-        badge = _sub(r"t0_us=(\d+) t1_us=(\d+)", move, self.overlap.badge)
+        badge = _sub(r"\b((?:save_)?t[01]_us)=(\d+)", move, self.overlap.badge)
         self.assertEqual(self.verdict(badge=badge), "FAIL")
 
     def test_windows_without_local_load_do_not_count(self):
@@ -233,7 +255,9 @@ class BenchOverRealService(unittest.TestCase):
         self.assertEqual(self.verdict(badge=badge), "INCONCLUSIVE")
 
     def test_large_drift_allowance_is_inconclusive(self):
-        self.assertEqual(self.verdict(drift_ppm=200_000), "INCONCLUSIVE")
+        # 100 %: the one upper bound, from open(), widens by seconds by the
+        # long saves, more than any save lasts.
+        self.assertEqual(self.verdict(drift_ppm=1_000_000), "INCONCLUSIVE")
 
 
 if __name__ == "__main__":

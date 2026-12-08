@@ -14,11 +14,16 @@
 # fixture's manifest. Every line starts with "S02 "; the last is RESULT.
 #
 # What the badge measures, on its own clock (an unwrapped ticks_us):
-#   WINDOW  per save: t0 just before the save, t1 when it returned, the
-#           flash units the service ran, core 1 loop iterations and
-#           collections, and frames that finished in between. Inside a flash
-#           unit both cores are held by design, so this is progress between
-#           the units of the save.
+#   WINDOW  per save: the flash units the service ran, core 1 loop
+#           iterations and collections, and frames that finished, each the
+#           difference of a counter sampled before and after the save. t0 is
+#           read before the first of those samples and t1 after the last, so
+#           every counted event happened inside [t0, t1]; save_t0 and save_t1
+#           bracket the save call itself, inside that window. The rest of the
+#           window, a few counter reads, is logged as sample_us: an event
+#           counted for a window may have happened there rather than during
+#           the save. Inside a flash unit both cores are held by design, so
+#           this is progress between the units of the save.
 #   NET     the body request: when open() was called, the request ID, bytes,
 #           the SHA-256 of what was read and whether it matches the manifest.
 #   READS   when body bytes were read from the service, with the running
@@ -32,6 +37,12 @@
 # ordered pairs (the request was sent after open(), a chunk was read after
 # the fixture started writing it) and checks whether the fixture provably
 # wrote a chunk inside a save window while the digest-verified transfer ran.
+#
+# A counter sampled before t0 or after t1 would count events from outside
+# the window: a frame that finished, or a core 1 iteration, just before the
+# save started or just after it returned. test/bench.py drives main() on a
+# logical clock with events between every two reads and checks that each
+# window counts only events inside it, and all events inside the save.
 #
 # RESULT here covers the local checks: every save read back, the last one
 # intact, no verify error from the service, core 1 progress inside every
@@ -267,7 +278,7 @@ def settings_text(n, pad=None):
 
 
 def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=None, pump_ms=20000, gc_every=200,
-         long_saves=3, long_bytes=131072):
+         long_saves=3, long_bytes=131072, clock=None, alloc=None):
     if board is None:
         import _zeniba_board as board
     if flash is None:
@@ -277,7 +288,8 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
     if net is None:
         net, net_config = load_net()
     net_config = net_config or {}
-    clock = Clock()
+    if clock is None:
+        clock = Clock()
 
     st_rtc, st_display = board.init()
     log("BEGIN saves=%d long_saves=%d long_bytes=%d display=%d partitions=%r"
@@ -289,7 +301,8 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
         board.text(4, 40, "S02 SAVE %d" % n, 2, board.rgb(255, 255, 255))
         board.present()
 
-    alloc = Alloc(gc_every)
+    if alloc is None:
+        alloc = Alloc(gc_every)
     thread.start_new_thread(alloc.run, ())
     dl = None
     if net is not None:
@@ -309,24 +322,32 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
             if dl is not None:
                 dl.step()
             frame(n)
+            # The window [t0, t1] encloses every counter sample, so the
+            # counted events all happened inside it.
+            t0 = clock.now()
             f0 = board.stats()["frames"]
             l0, c0 = alloc.loops, alloc.collections
             u0 = flash.stats()["critical_sections"]
-            t0 = clock.now()
+            ts = clock.now()
             ok = True
+            error = None
             try:
                 with open(TMP, "w") as f:
                     f.write(text)
                 os.rename(TMP, SETTINGS)
             except OSError as e:
                 ok = False
-                failures += 1
-                log("SAVE %d failed %r stats=%r" % (n, e, flash.stats()))
+                error = e
+            te = clock.now()
+            u1 = flash.stats()["critical_sections"]
+            l1, c1 = alloc.loops, alloc.collections
+            f1 = board.stats()["frames"]
             t1 = clock.now()
-            units = flash.stats()["critical_sections"] - u0
-            loops, gcs = alloc.loops - l0, alloc.collections - c0
-            frames_done = board.stats()["frames"] - f0
-            took = t1 - t0
+            units, loops, gcs, frames_done = u1 - u0, l1 - l0, c1 - c0, f1 - f0
+            if error is not None:
+                failures += 1
+                log("SAVE %d failed %r stats=%r" % (n, error, flash.stats()))
+            took = te - ts
             worst_ms = max(worst_ms, took // 1000)
             if ok:
                 with open(SETTINGS) as f:
@@ -335,8 +356,9 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
                         ok = False
                         log("SAVE %d read back differs" % n)
             windows.append((n, took, units, loops, gcs, frames_done))
-            log("WINDOW save=%d t0_us=%d t1_us=%d us=%d bytes=%d flash_units=%d core1_loops=%d core1_gc=%d "
-                "frames_done=%d ok=%d" % (n, t0, t1, took, len(text), units, loops, gcs, frames_done, ok))
+            log("WINDOW save=%d t0_us=%d t1_us=%d save_t0_us=%d save_t1_us=%d us=%d sample_us=%d bytes=%d "
+                "flash_units=%d core1_loops=%d core1_gc=%d frames_done=%d ok=%d"
+                % (n, t0, t1, ts, te, took, (t1 - t0) - took, len(text), units, loops, gcs, frames_done, ok))
             for _ in range(20):
                 if dl is not None:
                     dl.step()

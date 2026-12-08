@@ -176,10 +176,19 @@ zf_status_t zf_read(zf_part_t part, uint32_t offset, void *dst, uint32_t len);
 // registered, ZF_EINVAL for a NULL quiesce. Call before mutations start.
 zf_status_t zf_register_client(const zf_client_t *client);
 
-// A copy taken while the other core writes may mix counters from before
-// and after a unit.
+// Statistics. Every update is made under a short statistics lock, one
+// group at a time (a unit's stall, park and recheck accounting, an error's
+// count and last_error), so zf_get_stats() returns a consistent cut: each
+// group is in it entirely or not at all, whichever core made it and whether
+// or not that core held the service. zf_reset_stats() copies the counters
+// into *prior (when not NULL) and clears them in the same critical section,
+// so every update is counted exactly once: in *prior or in a later
+// snapshot. Both may be called from either core, from thread or handler
+// context, while the service runs; they never wait for the service lock or
+// a unit, only for another core's update group. stack_peak_bytes is read
+// from the SRAM stack after the cut and is not cleared by a reset.
 void zf_get_stats(zf_stats_t *out);
-void zf_reset_stats(void);
+void zf_reset_stats(zf_stats_t *prior);
 const char *zf_status_name(zf_status_t status);
 
 #ifdef __cplusplus

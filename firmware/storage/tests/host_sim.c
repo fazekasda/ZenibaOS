@@ -489,6 +489,31 @@ void zf_port_unlock(void) {
     svc_owner = -1;
 }
 
+// The statistics lock: masks the simulated core, then spins. While a core
+// holds it, it answers no lockout or park request (it never polls).
+static atomic_flag stats_flag = ATOMIC_FLAG_INIT;
+_Atomic uint32_t sim_stats_lock_waits;
+
+uint32_t zf_port_stats_lock(void) {
+    uint32_t was = 0;
+    if (me >= 0) {
+        was = cores[me].masked;
+        cores[me].masked = true;
+    }
+    while (atomic_flag_test_and_set_explicit(&stats_flag, memory_order_acquire)) {
+        sim_stats_lock_waits++;
+        relax();
+    }
+    return was;
+}
+
+void zf_port_stats_unlock(uint32_t state) {
+    atomic_flag_clear_explicit(&stats_flag, memory_order_release);
+    if (me >= 0) {
+        cores[me].masked = state != 0;
+    }
+}
+
 int zf_port_dma_check(uint32_t *offender) {
     if (cores[me].masked && atomic_exchange(&inject_masked_hazard, 0)) {
         *offender = 0;

@@ -13,36 +13,50 @@
 // before anything changes, and the caller may retry.
 //
 // While both cores are held (the other core parked, this one masked) only
-// DMA itself can change a channel:
+// DMA itself can change a channel. From the RP2350 DMA chapter:
 //
-//   * CTRL, the addresses and the transfer counts of an idle channel change
-//     only by a write to the DMA register block;
-//   * an idle channel starts only on a trigger: a CPU write (excluded), a
-//     chain from an enabled channel, or a DMA write to the DMA block;
-//   * a running channel moves its addresses within the span its CTRL and
-//     transfer count allow.
+//   * CTRL, the reload count (DBG_TCR) and an idle channel's addresses and
+//     count change only by a write to the DMA register block;
+//   * an enabled idle channel starts only on a trigger: a CPU write
+//     (excluded), a chain from an enabled channel that completes, or a DMA
+//     write to the DMA block. A trigger reloads TRANS_COUNT and its MODE
+//     from DBG_TCR; it does not reload the addresses, so every run starts
+//     where the previous one stopped. A disabled channel ignores triggers
+//     and a busy disabled channel is paused;
+//   * each transfer moves an address by the transfer size (INCR), down by
+//     it (INCR and REV), up by twice it (REV without INCR) or not at all.
+//     With RING_SIZE n only the low n bits of the address RING_SEL picks
+//     change. READ_ADDR moves as reads complete, WRITE_ADDR and the count
+//     as writes complete, so reads may run ahead of the count;
+//   * MODE TRIGGER_SELF restarts the channel when it completes, ENDLESS
+//     never decrements the count, other values are reserved.
 //
-// A channel MAY RUN if it is enabled and busy, or if another enabled channel
-// chains to it. For each channel that may run, the service computes the
-// whole read span and write span it can still cover:
+// So the service bounds every transfer a channel can still make, across
+// all the runs chaining can give it, not just the current one:
 //
-//   * DATA_SIZE gives the transfer size; INCR_READ/INCR_WRITE whether the
-//     address moves, and INCR_*_REV in which direction;
-//   * the count is TRANS_COUNT for a busy channel and the larger of
-//     TRANS_COUNT and the reload count DBG_TCR for one that may be chained
-//     into; MODE TRIGGER_SELF or ENDLESS makes it unbounded;
-//   * RING_SIZE confines the address it applies to (RING_SEL) to its
-//     aligned window, however long the count;
-//   * an unbounded moving address, or a span that wraps around 2^32, covers
-//     everything.
+//   * starts: each enabled channel j chaining to i completes at most
+//     1 + starts(j) more times; a channel on a cycle of enabled channels,
+//     a self-triggering one and everything downstream of either is
+//     unbounded;
+//   * transfers: TRANS_COUNT (at least one if busy) plus a reload count per
+//     start; unbounded with TRIGGER_SELF or ENDLESS in either register;
+//   * span: from the address read, the step and the transfers; a ring
+//     confines it to its window, an unbounded or wrapping one covers all.
 //
-// The operation is refused if, for any channel that may run:
+// The registers are read one at a time while DMA runs. CTRL is read before
+// TRANS_COUNT and TRANS_COUNT before the addresses (zf_dma_check), so the
+// count and the starts cover everything the channel does from the moment
+// each address was read: transfers made between the reads, and reads
+// ahead of the count, only shorten what is left. A channel idle when its CTRL was read and with no enabled channel
+// chaining to it cannot run.
+//
+// The operation is refused if, for any channel that can still transfer:
 //
 //   REPROGRAM  its write span touches the DMA register block (it could start
 //              or reconfigure any channel behind the check);
-//   CHAINED    a chained-to channel's read or write span touches a
-//              protected region;
-//   BUSY       a busy channel's read or write span touches one.
+//   CHAINED    it was idle and its read or write span touches a protected
+//              region;
+//   BUSY       it was busy and its span touches one.
 //
 // Protected regions are the XIP and PSRAM windows (cached, uncached,
 // maintenance and cache-as-SRAM aliases, 0x10000000-0x1fffffff), the XIP
@@ -132,76 +146,191 @@ ZF_ALWAYS_INLINE bool zf_dma_protected(zf_span_t s) {
            || zf_span_hits(s, ZF_XIP_QMI_BASE, ZF_XIP_QMI_BASE + ZF_APB_BLOCK);
 }
 
-// The addresses one side of a channel can still touch.
-ZF_ALWAYS_INLINE zf_span_t zf_dma_span(uint32_t addr, bool incr, bool rev, uint32_t ring_bits, uint32_t size,
-    uint32_t count, bool unbounded) {
+// Address step per transfer of one side of a channel (RP2350 CH_CTRL_TRIG
+// INCR_x and INCR_x_REV): none, up, down, or up by twice the transfer
+// size (INCR clear, REV set).
+typedef enum {
+    ZF_STEP_FIXED = 0,
+    ZF_STEP_UP = 1,
+    ZF_STEP_DOWN = 2,
+    ZF_STEP_DOUBLE = 3,
+} zf_dma_step_t;
+
+ZF_ALWAYS_INLINE zf_dma_step_t zf_dma_step(bool incr, bool rev) {
+    if (incr) {
+        return rev ? ZF_STEP_DOWN : ZF_STEP_UP;
+    }
+    return rev ? ZF_STEP_DOUBLE : ZF_STEP_FIXED;
+}
+
+// Beats beyond this are treated as unbounded: 2^32 transfers of even one
+// byte cover the whole address space.
+#define ZF_DMA_BEATS_CAP (1ull << 32)
+
+// The bytes one side of a channel can touch in its next `beats` transfers,
+// starting at addr, which is the address of the next transfer. beats == 0
+// touches nothing (*none is set); beats >= ZF_DMA_BEATS_CAP is unbounded.
+ZF_ALWAYS_INLINE zf_span_t zf_dma_span(uint32_t addr, zf_dma_step_t step, uint32_t ring_bits, uint32_t size,
+    uint64_t beats, bool *none) {
     zf_span_t all = { 0u, 0xffffffffu };
-    if (!incr) {
-        // A fixed address: one transfer's bytes, unless that wraps.
+    *none = false;
+    if (beats == 0) {
+        *none = true;
+        return all;
+    }
+    if (step == ZF_STEP_FIXED || beats == 1) {
+        // One address: one transfer's bytes, unless that wraps.
         if (addr > 0xffffffffu - (size - 1u)) {
             return all;
         }
         return (zf_span_t){ addr, addr + size - 1u };
     }
     if (ring_bits != 0) {
+        // Only the low ring_bits of the address change, whatever the step
+        // and the count.
         uint32_t window = 1u << ring_bits;
         uint32_t lo = addr & ~(window - 1u);
-        return (zf_span_t){ lo, lo + window - 1u };
-    }
-    if (unbounded) {
-        return all;
-    }
-    uint64_t bytes = (uint64_t)count * size;
-    if (bytes == 0) {
-        bytes = size;
-    }
-    if (!rev) {
-        if ((uint64_t)addr + bytes - 1u > 0xffffffffu) {
+        if ((uint64_t)lo + window + size - 2u > 0xffffffffu) {
             return all;
         }
-        return (zf_span_t){ addr, (uint32_t)(addr + bytes - 1u) };
+        return (zf_span_t){ lo, lo + window + size - 2u };
     }
-    // Counting down: the first transfer is at addr, the last bytes - size
-    // below it.
-    if ((uint64_t)addr + size - 1u > 0xffffffffu || (uint64_t)addr + size < bytes) {
+    if (beats >= ZF_DMA_BEATS_CAP) {
         return all;
     }
-    return (zf_span_t){ (uint32_t)(addr + size - bytes), addr + size - 1u };
+    // 32 x 32 -> 64-bit products only: the compiler emits UMULL for these
+    // instead of a library call, which could land in flash.
+    uint32_t stride = step == ZF_STEP_DOUBLE ? 2u * size : size;
+    uint64_t reach = (uint64_t)(uint32_t)(beats - 1u) * stride;  // < 2^35
+    if (step == ZF_STEP_DOWN) {
+        if (reach > addr || (uint64_t)addr + size - 1u > 0xffffffffu) {
+            return all;
+        }
+        return (zf_span_t){ (uint32_t)(addr - reach), addr + size - 1u };
+    }
+    if ((uint64_t)addr + reach + size - 1u > 0xffffffffu) {
+        return all;
+    }
+    return (zf_span_t){ addr, (uint32_t)(addr + reach + size - 1u) };
 }
 
-// The rule on one set of register values, n <= 16. *offender, if not NULL,
-// receives the mask of channels that broke the reported rule.
-ZF_ALWAYS_INLINE zf_dma_verdict_t zf_dma_verdict(const zf_dma_channel_t *ch, uint32_t n, uint32_t *offender) {
-    uint32_t chained_to = 0;
+ZF_ALWAYS_INLINE uint32_t zf_dma_chain_target(const zf_dma_channel_t *c, uint32_t i, uint32_t n) {
+    uint32_t next = (c->ctrl & ZF_DMA_CTRL_CHAIN_MASK) >> ZF_DMA_CTRL_CHAIN_LSB;
+    // A disabled channel never completes, so it never chains; CHAIN_TO equal
+    // to the channel itself means no chaining.
+    if (!(c->ctrl & ZF_DMA_CTRL_EN) || next == i || next >= n) {
+        return n;
+    }
+    return next;
+}
+
+ZF_ALWAYS_INLINE bool zf_dma_self_triggers(const zf_dma_channel_t *c) {
+    // MODE TRIGGER_SELF restarts the channel on completion; ENDLESS never
+    // decrements the count; the other values are reserved. Either register
+    // may hold the mode the channel runs in next.
+    return (c->ctrl & ZF_DMA_CTRL_EN)
+           && ((c->trans_count >> ZF_DMA_MODE_LSB) != ZF_DMA_MODE_NORMAL
+               || (c->reload >> ZF_DMA_MODE_LSB) != ZF_DMA_MODE_NORMAL);
+}
+
+// An upper bound on the number of triggers each channel can still receive
+// from chaining, ZF_DMA_BEATS_CAP for unbounded. Each enabled channel j that
+// chains to i can complete at most 1 + starts[j] more times: once for a run
+// it may be in now (or may have been in while the registers were read), and
+// once per trigger it receives. A channel on a cycle of enabled channels,
+// one that triggers itself, and everything downstream of either, is
+// unbounded.
+ZF_ALWAYS_INLINE void zf_dma_starts(const zf_dma_channel_t *ch, uint32_t n, uint64_t *starts) {
+    uint32_t next[ZF_DMA_CHANNELS];
+    bool unbounded[ZF_DMA_CHANNELS];
     for (uint32_t i = 0; i < n; i++) {
-        uint32_t next = (ch[i].ctrl & ZF_DMA_CTRL_CHAIN_MASK) >> ZF_DMA_CTRL_CHAIN_LSB;
-        if ((ch[i].ctrl & ZF_DMA_CTRL_EN) && next != i && next < n) {
-            chained_to |= 1u << next;
+        next[i] = zf_dma_chain_target(&ch[i], i, n);
+        unbounded[i] = false;
+        starts[i] = 0;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        bool source = zf_dma_self_triggers(&ch[i]);
+        // On a cycle: following the chain from i comes back to i.
+        uint32_t x = next[i];
+        for (uint32_t k = 0; k < n && x < n && !source; k++) {
+            source = x == i;
+            x = next[x];
+        }
+        if (!source) {
+            continue;
+        }
+        x = next[i];
+        for (uint32_t k = 0; k < n && x < n; k++) {
+            unbounded[x] = true;
+            x = next[x];
         }
     }
+    // The rest of the chain graph has no cycles, so at most n rounds settle
+    // it; with no chains the first round changes nothing.
+    bool changed = true;
+    for (uint32_t round = 0; round <= n && changed; round++) {
+        changed = false;
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t s = 0;
+            for (uint32_t j = 0; j < n; j++) {
+                if (next[j] == i) {
+                    s += 1u + starts[j];
+                }
+            }
+            if (unbounded[i] || s >= ZF_DMA_BEATS_CAP) {
+                s = ZF_DMA_BEATS_CAP;
+            }
+            changed = changed || s != starts[i];
+            starts[i] = s;
+        }
+    }
+}
+
+// The rule on one set of register values, n <= 16, each channel's read in
+// the order zf_dma_check() uses: CTRL, then TRANS_COUNT, then the addresses.
+// *offender, if not NULL, receives the mask of channels that broke the
+// reported rule.
+ZF_ALWAYS_INLINE zf_dma_verdict_t zf_dma_verdict(const zf_dma_channel_t *ch, uint32_t n, uint32_t *offender) {
+    uint64_t starts[ZF_DMA_CHANNELS];
+    zf_dma_starts(ch, n, starts);
     uint32_t reprogram = 0, chained = 0, busy = 0;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t c = ch[i].ctrl;
-        bool running = (c & ZF_DMA_CTRL_EN) && (c & ZF_DMA_CTRL_BUSY);
-        bool may_start = (chained_to & (1u << i)) && (c & ZF_DMA_CTRL_EN);
-        if (!running && !may_start) {
-            continue;
+        if (!(c & ZF_DMA_CTRL_EN)) {
+            continue;  // paused or idle, and blind to triggers
+        }
+        bool running = (c & ZF_DMA_CTRL_BUSY) != 0;
+        if (!running && starts[i] == 0) {
+            continue;  // idle when CTRL was read, and nothing can start it
+        }
+        // Transfers it can still make: what is left of the run seen when
+        // TRANS_COUNT was read (at least the one in flight if it was busy),
+        // plus a full reload per trigger. A count of 0 is taken as 1.
+        uint64_t count = ch[i].trans_count & ZF_DMA_COUNT_MASK;
+        uint64_t reload = ch[i].reload & ZF_DMA_COUNT_MASK;
+        if (running && count == 0) {
+            count = 1;
+        }
+        uint64_t beats;
+        if (starts[i] >= ZF_DMA_BEATS_CAP || zf_dma_self_triggers(&ch[i])) {
+            beats = ZF_DMA_BEATS_CAP;
+        } else {
+            // starts < 2^32 here and reload < 2^28: a 32 x 32 -> 64 product.
+            beats = count + (uint64_t)(uint32_t)starts[i] * (uint32_t)(reload != 0 ? reload : 1u);
         }
         uint32_t size = 1u << ((c & ZF_DMA_CTRL_DATA_SIZE_MASK) >> ZF_DMA_CTRL_DATA_SIZE_LSB);
-        uint32_t count = ch[i].trans_count & ZF_DMA_COUNT_MASK;
-        bool unbounded = (ch[i].trans_count >> ZF_DMA_MODE_LSB) != ZF_DMA_MODE_NORMAL;
-        if (may_start) {
-            // A chained start reloads the count; take the larger.
-            uint32_t reload = ch[i].reload & ZF_DMA_COUNT_MASK;
-            count = reload > count ? reload : count;
-            unbounded = unbounded || (ch[i].reload >> ZF_DMA_MODE_LSB) != ZF_DMA_MODE_NORMAL;
-        }
         uint32_t ring = (c & ZF_DMA_CTRL_RING_SIZE_MASK) >> ZF_DMA_CTRL_RING_SIZE_LSB;
         bool ring_write = (c & ZF_DMA_CTRL_RING_SEL) != 0;
-        zf_span_t rd = zf_dma_span(ch[i].read_addr, c & ZF_DMA_CTRL_INCR_READ, c & ZF_DMA_CTRL_INCR_READ_REV,
-            ring_write ? 0 : ring, size, count, unbounded);
-        zf_span_t wr = zf_dma_span(ch[i].write_addr, c & ZF_DMA_CTRL_INCR_WRITE, c & ZF_DMA_CTRL_INCR_WRITE_REV,
-            ring_write ? ring : 0, size, count, unbounded);
+        bool none;
+        zf_span_t rd = zf_dma_span(ch[i].read_addr,
+            zf_dma_step(c & ZF_DMA_CTRL_INCR_READ, c & ZF_DMA_CTRL_INCR_READ_REV), ring_write ? 0 : ring, size,
+            beats, &none);
+        if (none) {
+            continue;
+        }
+        zf_span_t wr = zf_dma_span(ch[i].write_addr,
+            zf_dma_step(c & ZF_DMA_CTRL_INCR_WRITE, c & ZF_DMA_CTRL_INCR_WRITE_REV), ring_write ? ring : 0, size,
+            beats, &none);
         if (zf_span_hits(wr, ZF_DMA_BASE, ZF_DMA_END)) {
             reprogram |= 1u << i;
         }
@@ -233,14 +362,18 @@ ZF_ALWAYS_INLINE zf_dma_verdict_t zf_dma_verdict(const zf_dma_channel_t *ch, uin
 
 #ifdef ZF_DMA_CTRL
 
-// One read of every channel's registers, then the rule.
+// One read of every channel's registers, then the rule. The order inside a
+// channel matters: CTRL first, so a channel seen idle can only have started
+// since by a chain the rule counts; TRANS_COUNT before the addresses, so the
+// count covers every transfer left from the addresses read afterwards (a
+// count read after the address could miss the transfers made in between).
 ZF_ALWAYS_INLINE zf_dma_verdict_t zf_dma_check(uint32_t *offender) {
     zf_dma_channel_t ch[ZF_DMA_CHANNELS];
     for (uint32_t i = 0; i < ZF_DMA_CHANNELS; i++) {
         ch[i].ctrl = ZF_DMA_CTRL(i);
+        ch[i].trans_count = ZF_DMA_TRANS_COUNT(i);
         ch[i].read_addr = ZF_DMA_READ_ADDR(i);
         ch[i].write_addr = ZF_DMA_WRITE_ADDR(i);
-        ch[i].trans_count = ZF_DMA_TRANS_COUNT(i);
         ch[i].reload = ZF_DMA_TCR_RELOAD(i);
     }
     return zf_dma_verdict(ch, ZF_DMA_CHANNELS, offender);

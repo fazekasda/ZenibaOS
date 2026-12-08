@@ -217,7 +217,7 @@ let
       grep -qx 'host_msc: ok' test-log
       grep -q '^host_dma_regs: ok' test-log
       grep -qx 'host_layout: ok' test-log
-      test "$(grep -c '^ok   mutant ' test-log)" -eq 13
+      test "$(grep -c '^ok   mutant ' test-log)" -eq 19
       runHook postBuild
     '';
     installPhase = ''
@@ -277,7 +277,7 @@ let
       cat bench-net-log
       cat bench-net-log >> test-log
       grep -qx 'OK' bench-net-log || status=1
-      grep -q '^Ran 12 tests' bench-net-log || status=1
+      grep -q '^Ran 13 tests' bench-net-log || status=1
       ! grep -q 'skipped' bench-net-log || status=1
       [ "$status" -eq 0 ]
       runHook postBuild

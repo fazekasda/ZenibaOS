@@ -25,19 +25,29 @@ drift * |t - e|. If some lower bound exceeds some upper bound, the logs
 contradict causality (wrong session, wrong request, a clock that jumped),
 and the verdict is INCONCLUSIVE.
 
-A save window [t0, t1] on the badge clock is proven to overlap the transfer
-when, with every offset the bounds allow:
-  - the badge had read body bytes before t0 (local, a read implies arrival),
-  - the fixture started writing some chunk inside [t0, t1], and
-  - the fixture started writing some chunk after t1.
-A window is refuted when every chunk start provably fell before t0 or after
-t1, and undecided otherwise.
-Only windows where the badge itself saw flash units, core 1 progress and a
-finished frame (WINDOW line) count. The chunk started inside the window
-excludes a window that fell into the fixture's pause or after its last
-chunk. Whether bytes arrived on the badge inside the window is not
-measured: nothing on the badge timestamps arrival, and a read after t1 says
-nothing about when the bytes came. The report says so on every run.
+Each WINDOW line has two intervals on the badge clock: the save call
+[save_t0, save_t1], and the window [t0, t1] around it, which also covers
+the counter reads, so every flash unit, core 1 iteration and collection
+and finished frame the line counts happened inside [t0, t1]. The window's
+sample_us is the part outside the save call.
+
+A save is proven to overlap the transfer when, with every offset the bounds
+allow:
+  - the badge had read body bytes before save_t0 (local, a read implies
+    arrival),
+  - the fixture started writing some chunk inside [save_t0, save_t1], and
+  - the fixture started writing some chunk after save_t1.
+A save is refuted when every chunk start provably fell before save_t0 or
+after save_t1, and undecided otherwise.
+Only saves whose window shows flash units, core 1 progress and a finished
+frame count. So a proven save establishes: the fixture was writing the
+digest-verified body while the save call ran, and in the window around
+that call (the call plus sample_us of counter reads) the service ran flash
+units, core 1 iterated and a frame finished. It does not establish that
+the core 1 iterations or the frame fell inside the call rather than the
+sample_us around it, nor when bytes arrived on the badge: nothing on the
+badge timestamps arrival, and a read after the save says nothing about
+when the bytes came. The report says so on every run.
 
 Verdict:
   FAIL          the badge's own RESULT failed, or the transfer is not one
@@ -82,7 +92,11 @@ def parse_badge(text):
             f = {k: v for k, v in KV.findall(rest)}
             try:
                 windows.append({k: int(f[k]) for k in (
-                    "save", "t0_us", "t1_us", "flash_units", "core1_loops", "frames_done", "ok")})
+                    "save", "t0_us", "t1_us", "save_t0_us", "save_t1_us", "flash_units", "core1_loops",
+                    "frames_done", "ok")})
+                w = windows[-1]
+                if not w["t0_us"] <= w["save_t0_us"] <= w["save_t1_us"] <= w["t1_us"]:
+                    raise Inconclusive("WINDOW line whose save call is not inside its window: %r" % raw)
             except (KeyError, ValueError) as e:
                 raise Inconclusive("WINDOW line without %s: %r" % (e, raw)) from None
         elif kind == "READS":
@@ -199,9 +213,13 @@ def correlate(badge_text, fixture_lines, drift_ppm=200.0):
                    and w["ok"]]
         say("windows: %d, counted (flash units, core 1 progress and a finished frame inside): %d"
             % (len(windows), len(counted)))
+        if counted:
+            say("sample_us (window minus save call) of counted windows: max %d us"
+                % max((w["t1_us"] - w["t0_us"]) - (w["save_t1_us"] - w["save_t0_us"]) for w in counted))
         proven, refuted, undecided = [], [], []
         for w in counted:
-            t0, t1 = w["t0_us"], w["t1_us"]
+            # The save call itself; local progress is counted over the window around it.
+            t0, t1 = w["save_t0_us"], w["save_t1_us"]
             lo_w = bound_at(lower, t0, t1, drift, +1) - ROUND_US
             hi_w = bound_at(upper, t0, t1, drift, -1) + ROUND_US
             # A chunk start s happened at badge time s - theta.
@@ -209,25 +227,28 @@ def correlate(badge_text, fixture_lines, drift_ppm=200.0):
             after = [i for i, s in enumerate(starts) if s - hi_w > t1]
             maybe = [i for i, s in enumerate(starts) if not (s - lo_w < t0 or s - hi_w > t1)]
             before = first_read < t0
-            desc = ("save %d [%d, %d] us (%.1f ms), offset uncertainty %.1f ms"
-                    % (w["save"], t0, t1, (t1 - t0) / 1000, (hi_w - lo_w) / 1000))
+            desc = ("save %d [%d, %d] us (%.1f ms, window %.1f ms), offset uncertainty %.1f ms"
+                    % (w["save"], t0, t1, (t1 - t0) / 1000, (w["t1_us"] - w["t0_us"]) / 1000,
+                       (hi_w - lo_w) / 1000))
             if before and inside and after:
                 i = inside[0]
                 later = [t for t, n in reads if n > chunks[i]["offset"]]
                 proven.append(w)
-                say("proven   %s: bytes read before t0 (first read %d us); chunk %d (offset %d) started between "
-                    "%d and %d us on the badge clock; chunk %d started after t1; the badge read chunk %d at "
-                    "%s us" % (desc, first_read, i, chunks[i]["offset"], starts[i] - hi_w, starts[i] - lo_w,
+                say("proven   %s: bytes read before the save (first read %d us); chunk %d (offset %d) started "
+                    "between %d and %d us on the badge clock, during the save call; chunk %d started after it; "
+                    "the badge read chunk %d at %s us" % (desc, first_read, i, chunks[i]["offset"], starts[i] - hi_w, starts[i] - lo_w,
                               after[0], i, later[0] if later else "?"))
             elif not maybe:
                 refuted.append(w)
-                say("refuted  %s: every chunk started provably before t0 or after t1" % desc)
+                say("refuted  %s: every chunk started provably before or after the save call" % desc)
             else:
                 undecided.append(w)
-                say("undecided %s: %d chunk starts may fall inside, %d provably do; bytes read before t0: %s; "
-                    "a chunk provably started after t1: %s" % (desc, len(maybe), len(inside), before, bool(after)))
-        say("not measured: when bytes arrived on the badge. A chunk the fixture started inside a window "
-            "was read only at the time shown, after the save returned.")
+                say("undecided %s: %d chunk starts may fall inside, %d provably do; bytes read before the save: "
+                    "%s; a chunk provably started after it: %s" % (desc, len(maybe), len(inside), before, bool(after)))
+        say("not measured: when bytes arrived on the badge. A chunk the fixture started during a save was "
+            "read only at the time shown, after the save returned. Local progress is counted over the window "
+            "around the save call, which includes sample_us of counter reads, so a core 1 iteration or a "
+            "finished frame may lie there rather than inside the call.")
         if proven:
             return "PASS", out, "%d of %d counted windows proven to overlap the transfer" % (len(proven), len(counted))
         if counted and len(refuted) == len(counted):

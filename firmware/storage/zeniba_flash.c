@@ -58,6 +58,12 @@ static struct {
     uint32_t qmi_repaired;   // out
 } unit;
 
+// Every field changes only under the statistics lock (zf_port_stats_lock),
+// one update group at a time, so a snapshot or a reset never sees half of a
+// unit's accounting and never loses a concurrent update. The lock is a leaf:
+// it is taken after the service lock when both are held, nothing else is
+// taken under it, and it is never held across a unit, a park, a client call
+// or the masked section.
 static zf_stats_t stats;
 static zf_client_t clients[ZF_MAX_CLIENTS];
 static uint32_t client_count;
@@ -66,20 +72,44 @@ static inline bool expired(uint32_t now, uint32_t deadline) {
     return (int32_t)(now - deadline) >= 0;
 }
 
-// Validation errors are counted before the lock is taken, possibly on both
-// cores at once, so the error counters are updated atomically. Every other
-// counter changes only under the service lock.
+static inline uint32_t stats_lock(void) {
+    return zf_port_stats_lock();
+}
+
+static inline void stats_unlock(uint32_t state) {
+    zf_port_stats_unlock(state);
+}
+
+static inline void stats_max(uint32_t *field, uint32_t v) {
+    if (v > *field) {
+        *field = v;
+    }
+}
+
+static void stats_add(uint32_t *field, uint32_t n) {
+    uint32_t irq = stats_lock();
+    *field += n;
+    stats_unlock(irq);
+}
+
+// Errors are counted on both cores, with or without the service lock (a
+// validation error, a lock timeout), and from handler context
+// (ZF_ECONTEXT). The count and last_error change together.
 static zf_status_t fail(zf_status_t status) {
     uint32_t i = (uint32_t)-status;
+    uint32_t irq = stats_lock();
     if (i < ZF_STATUS_COUNT) {
-        __atomic_fetch_add(&stats.errors[i], 1u, __ATOMIC_RELAXED);
+        stats.errors[i]++;
     }
-    __atomic_store_n(&stats.last_error, (int32_t)status, __ATOMIC_RELAXED);
+    stats.last_error = (int32_t)status;
+    stats_unlock(irq);
     return status;
 }
 
 void zf_init(void) {
+    uint32_t irq = stats_lock();
     memset(&stats, 0, sizeof(stats));
+    stats_unlock(irq);
     memset(clients, 0, sizeof(clients));
     client_count = 0;
 }
@@ -173,12 +203,22 @@ zf_status_t zf_register_client(const zf_client_t *client) {
 }
 
 void zf_get_stats(zf_stats_t *out) {
+    uint32_t irq = stats_lock();
     *out = stats;
+    stats_unlock(irq);
     out->stack_peak_bytes = zf_port_stack_peak();
 }
 
-void zf_reset_stats(void) {
+void zf_reset_stats(zf_stats_t *prior) {
+    uint32_t irq = stats_lock();
+    if (prior != NULL) {
+        *prior = stats;
+    }
     memset(&stats, 0, sizeof(stats));
+    stats_unlock(irq);
+    if (prior != NULL) {
+        prior->stack_peak_bytes = zf_port_stack_peak();
+    }
 }
 
 // ---- the masked section ----
@@ -233,18 +273,20 @@ static zf_status_t run_unit(uint32_t op, uint32_t flash_offset, const uint8_t *s
         while ((verdict = zf_port_dma_check(&offender)) != 0) {
             waited = true;
             if (expired(zf_now_us(), deadline)) {
+                uint32_t irq = stats_lock();
                 stats.dma_refusals[verdict & 3]++;
                 stats.dma_last_offender = offender;
+                stats_unlock(irq);
                 status = ZF_EBUSY;
                 goto resume;
             }
         }
         if (waited) {
             uint32_t w = zf_now_us() - wait_began;
+            uint32_t irq = stats_lock();
             stats.dma_waits++;
-            if (w > stats.dma_wait_max_us) {
-                stats.dma_wait_max_us = w;
-            }
+            stats_max(&stats.dma_wait_max_us, w);
+            stats_unlock(irq);
         }
 
         uint32_t park_began = zf_now_us();
@@ -254,11 +296,6 @@ static zf_status_t run_unit(uint32_t op, uint32_t flash_offset, const uint8_t *s
             goto resume;
         }
         uint32_t held = zf_now_us();
-        if (parked == 0) {
-            stats.parks_skipped++;
-        } else if (held - park_began > stats.park_max_us) {
-            stats.park_max_us = held - park_began;
-        }
 
         unit.op = op;
         unit.flash_offset = flash_offset;
@@ -275,22 +312,35 @@ static zf_status_t run_unit(uint32_t op, uint32_t flash_offset, const uint8_t *s
         }
         uint32_t stall = zf_now_us() - held;
 
-        if (unit.dma_verdict == 0) {
+        // The unit's accounting, as one group.
+        bool done = unit.dma_verdict == 0;
+        bool give_up = !done && expired(zf_now_us(), deadline);
+        uint32_t sirq = stats_lock();
+        if (parked == 0) {
+            stats.parks_skipped++;
+        } else {
+            stats_max(&stats.park_max_us, held - park_began);
+        }
+        if (done) {
             stats.critical_sections++;
             stats.stall_last_us = stall;
             stats.stall_total_us += stall;
-            if (stall > stats.stall_max_us) {
-                stats.stall_max_us = stall;
-            }
+            stats_max(&stats.stall_max_us, stall);
             if (unit.qmi_repaired) {
                 stats.qmi_repairs++;
             }
+        } else {
+            stats.dma_rechecks++;
+            if (give_up) {
+                stats.dma_refusals[unit.dma_verdict & 3]++;
+                stats.dma_last_offender = unit.dma_offender;
+            }
+        }
+        stats_unlock(sirq);
+        if (done) {
             break;
         }
-        stats.dma_rechecks++;
-        if (expired(zf_now_us(), deadline)) {
-            stats.dma_refusals[unit.dma_verdict & 3]++;
-            stats.dma_last_offender = unit.dma_offender;
+        if (give_up) {
             status = ZF_EBUSY;
             goto resume;
         }
@@ -319,12 +369,15 @@ static bool verify(uint32_t flash_offset, const uint8_t *expected, uint32_t len)
     return true;
 }
 
-static zf_status_t erase_sector(uint32_t flash_offset) {
+// *erased reports whether the erase ran, even if it then failed to verify.
+static zf_status_t erase_sector(uint32_t flash_offset, bool *erased) {
+    *erased = false;
     zf_status_t st = run_unit(OP_ERASE, flash_offset, NULL, ZF_SECTOR_BYTES);
     if (st != ZF_OK) {
         return st;
     }
-    stats.erased_sectors++;
+    *erased = true;
+    stats_add(&stats.erased_sectors, 1);
     return verify(flash_offset, NULL, ZF_SECTOR_BYTES) ? ZF_OK : ZF_EVERIFY;
 }
 
@@ -335,14 +388,14 @@ static zf_status_t program_staged(uint32_t flash_offset, uint32_t len) {
         if (st != ZF_OK) {
             return st;
         }
-        stats.programmed_pages += ZF_PROGRAM_CHUNK / ZF_PAGE_BYTES;
+        stats_add(&stats.programmed_pages, ZF_PROGRAM_CHUNK / ZF_PAGE_BYTES);
     }
     return verify(flash_offset, staging, len) ? ZF_OK : ZF_EVERIFY;
 }
 
 static void stage(const void *src, uint32_t len) {
     memcpy(staging, src, len);
-    stats.staged_bytes += len;
+    stats_add(&stats.staged_bytes, len);
 }
 
 // Entry checks shared by the mutations, then the lock.
@@ -360,7 +413,7 @@ static zf_status_t enter(zf_part_t part, uint32_t offset, uint32_t len, uint32_t
     if (!zf_port_lock(ZF_LOCK_TIMEOUT_US)) {
         return fail(ZF_EBUSY);
     }
-    stats.calls++;
+    stats_add(&stats.calls, 1);
     return ZF_OK;
 }
 
@@ -375,8 +428,9 @@ zf_status_t zf_erase(zf_part_t part, uint32_t offset, uint32_t len) {
         return st;
     }
     uint32_t base = partitions[part].offset + offset;
+    bool erased;
     for (uint32_t done = 0; done < len && st == ZF_OK; done += ZF_SECTOR_BYTES) {
-        st = erase_sector(base + done);
+        st = erase_sector(base + done, &erased);
     }
     return leave(st);
 }
@@ -405,15 +459,15 @@ zf_status_t zf_write_ex(zf_part_t part, uint32_t offset, const void *src, uint32
     if (st == ZF_OK) {
         uint32_t base = partitions[part].offset + offset;
         const uint8_t *s = src;
-        uint32_t erased_before;
+        bool erased;
         while (done < len && st == ZF_OK) {
             // Stage first: the source may be the sector about to be erased.
             stage(s + done, ZF_SECTOR_BYTES);
-            erased_before = stats.erased_sectors;
-            st = erase_sector(base + done);
+            st = erase_sector(base + done, &erased);
             // An erase that ran, even one that then failed to verify, has
-            // changed the sector.
-            touched = st == ZF_EVERIFY || stats.erased_sectors != erased_before;
+            // changed the sector. (Not read back from the statistics: a reset
+            // on the other core could clear them in between.)
+            touched = erased;
             if (st == ZF_OK) {
                 st = program_staged(base + done, ZF_SECTOR_BYTES);
             }
