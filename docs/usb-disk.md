@@ -13,7 +13,8 @@ No badge has run this image. Everything below comes from the linked image, the p
 | Double-tap RESET (two presses within one second) | The vendor `powman` constructor sets the same flag. The boot is the same as after a request. |
 | Disk-mode boot | `/system` gets the refusing placeholder before `/` is mounted, as in every S03 boot. The private volume is mounted. The public volume is released without being read. `main.py` exports the disk and waits. |
 | Eject on the computer | The eject's status goes out, then a watchdog reset 250 ms later boots normally with the saved apps. |
-| Cable pulled or RESET pressed in disk mode | A normal boot. Writes the computer had not finished may leave the FAT inconsistent: S03 mounts it or sends the wearer to recovery, whose `d` returns to disk mode. |
+| USB cable unplugged while the battery powers the badge | The badge stays in disk mode. Reconnecting the cable exposes the public drive again. |
+| RESET pressed once in disk mode, or power restored after a complete power loss | The badge boots normally. An interrupted write can leave the public FAT inconsistent. S03 attempts to mount it and offers recovery if the mount fails. |
 | HOME/BOOT held while tapping RESET | The RP2350 boot ROM's `RP2350` drive, before any firmware runs. S05 links nothing that can change this. |
 
 ## Ownership
@@ -146,14 +147,11 @@ disk_mode: 84 checks, ok; 6 of 6 mutants fail
 session: 5,057 checks, ok
   copy: 4 WRITE10 commands, 70 blocks
   interrupted copy: 83 blocks; 83 cut points x {intact, erased next block} x {ascending, data first}
-  ascending:  0-1: old files, 2-4: partly written, 5-70: new app, asset unreadable, ticker missing,
-              71-81: ticker unreadable, 82: app and ticker new
-  data first: 0-50: old app and asset, 51-53: partly written, 54-82: app and ticker new, asset unreadable
   every cut: private byte-identical, selection loads, volume mounts or reports recovery, repair succeeds
   host format: mkfs.fat rewrites 7 blocks; mounts, private intact
 ```
 
-The outcome rows summarise the printed table (`session-log` in the check output). "Unreadable" means the file read failed or returned bytes with the wrong hash. In every cut the FAT stayed mountable, except the interrupted format, which is meant to break it. That depends on where mtools puts directory entries and is not a property of S05; recovery handles the volumes that do not mount.
+The check's `session-log` classifies each file at every cut by its hash or read error. With zero blocks written and the next block intact, both write orders preserved the old app and asset. Erasing that next block already damaged the asset. After one completed block in ascending order, the old files survived if the next block was intact, and the app was missing if it was erased. In data-first order, the asset already failed its hash or read at that point. All interrupted copies in this fixture still mounted. The separate interrupted-format case exercised recovery after a failed mount. The exact outcomes depend on where mtools places the files and directory entries.
 
 These are host results. The flash model has no timing or electrical behaviour, and the host tools are not a desktop OS's driver (see below).
 
@@ -199,7 +197,7 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 
 1. Flash `zenibaos-s05-usbdisk.uf2` and record its digest. With apps running, plug the cable into a computer: the drive must appear without a medium, the console must keep printing and the apps must keep running.
 2. From the REPL call `import zeniba_disk; zeniba_disk.request()`. The drive must appear with 12 MiB and the vendor files. Copy an app folder and an asset, compute their SHA-256 on the computer, eject. The badge must restart into its apps, and `hashlib` on the badge must give the same digests.
-3. Press RESET twice within one second: disk mode again. Start a large copy and pull the cable halfway. Reconnect without disk mode and record what S03 reports. Repair from disk mode (recovery `d` if needed).
+3. On battery power, press RESET twice within one second to enter disk mode. Start a large copy and unplug USB partway through. Reconnect the cable and check that the host sees the public drive again. Once host I/O has stopped, unplug the cable, press RESET once, and reconnect. Read the mount or recovery state with `zeniba_volumes.report()` at the REPL. Enter disk mode again to repair the copy (use recovery's `d` if needed).
 4. In disk mode, format the drive from the computer (FAT, 4,096-byte sectors if offered). Eject and check that `zeniba_settings.load()` still returns the saved selection.
 5. Hold HOME/BOOT and tap RESET: the `RP2350` boot ROM drive must appear.
 6. Keep the console log, `zeniba_disk.status()` before each eject, the computer's OS and version, and the digests.
