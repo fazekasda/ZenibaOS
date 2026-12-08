@@ -15,8 +15,12 @@ compares them with the S03 image they extend:
     private partition;
   * no credentials: none of the synthetic test SSIDs or keys, and no Wi-Fi
     record, is in the image;
-  * no C change: every symbol of S03's ELF has the same size, the code
-    sections other than .rodata are unchanged, and static SRAM is the same.
+  * one C change, the S06 patch to the pinned vfs_fat_file.c: the image
+    ships the patch it was built with, byte-identical to the repository's,
+    and the patched source; file_obj_ioctl is the only function whose size
+    changed, and its linked code clears the file's FATFS pointer on the
+    branch where f_close() failed, which S03's does not; nothing else
+    changed size, no function was added, and static SRAM is the same.
 
 Writes report.txt, memory.txt, layout.txt and picotool.txt to --out. Any
 failed check exits 1. docs/network-config.md explains each check.
@@ -24,6 +28,7 @@ failed check exits 1. docs/network-config.md explains each check.
 
 import argparse
 import hashlib
+import re as _re
 import importlib.util
 import os
 import re
@@ -55,6 +60,7 @@ def main():
     p.add_argument("--layout-header", required=True)
     p.add_argument("--p07-audit", required=True)
     p.add_argument("--s03-audit", required=True)
+    p.add_argument("--patch", required=True, help="experiment/netconfig/c/vfs-fat-close-invalidates.patch")
     p.add_argument("--modules", nargs="+", required=True, help="the S06 sources frozen into the image")
     p.add_argument("--s03-modules", nargs="+", required=True, help="the S03 sources the image keeps")
     p.add_argument("--out", required=True)
@@ -138,20 +144,64 @@ def main():
         expect(marker not in blob and marker not in raw and marker not in linkmap,
                "no %r in the ELF, UF2 or link map" % marker.decode())
 
-    # ---- no C change ----
+    # ---- the one C change: provenance and linked code ----
+    share = os.path.join(a.image, "share", "zenibaos")
+    with open(a.patch, "rb") as f:
+        patch = f.read()
+    shipped = os.path.join(share, "vfs-fat-close-invalidates.patch")
+    expect(os.path.isfile(shipped) and open(shipped, "rb").read() == patch,
+           "the image ships the patch it was built with, identical to the repository's (sha256 %s)"
+           % hashlib.sha256(patch).hexdigest())
+    src = os.path.join(share, "vfs_fat_file.c")
+    text = open(src).read() if os.path.isfile(src) else ""
+    close = text[text.find("request == MP_STREAM_CLOSE"):][:900]
+    expect("ZenibaOS S06: the file is closed even when f_close() fails." in close
+           and close.count("self->fp.obj.fs = NULL;") == 1 and text.count("self->fp.obj.fs = NULL;") == 1,
+           "the patched vfs_fat_file.c clears fp.obj.fs once, in the MP_STREAM_CLOSE error path")
+
+    def close_path(dis):
+        """Instructions of file_obj_ioctl after its call to f_close."""
+        with open(dis) as f:
+            body = f.read()
+        at = body.find("<file_obj_ioctl>:\n")
+        if at < 0:
+            return None
+        fn = body[at:body.find("\n\n", at)]
+        call = fn.find("<f_close>")
+        # objdump lines: "addr:<TAB>bytes<TAB>mnemonic<TAB>operands"
+        return ([" ".join(l.split("\t")[2:]).strip() for l in fn[call:].splitlines()[1:9]]
+                if call >= 0 else None)
+
+    def clears_fs(ins):
+        zero = [_re.match(r"movs\s+(r\d+), #0$", i) for i in ins]
+        for n, m in enumerate(zero):
+            if m and any(_re.match(r"str\s+%s, \[r\d+, #4\]$" % m.group(1), j) for j in ins[n + 1:n + 3]):
+                return True
+        return False
+
+    mine_close, theirs_close = close_path(base + ".dis"), close_path(s03 + ".dis")
+    expect(mine_close is not None and clears_fs(mine_close),
+           "linked file_obj_ioctl stores 0 to the file's FATFS pointer after f_close() fails (%s)"
+           % "; ".join(mine_close or []))
+    expect(theirs_close is not None and not clears_fs(theirs_close),
+           "S03's file_obj_ioctl does not: the store comes from the patch")
+
     mine, theirs = s03a.sized_symbols(elf, run), s03a.sized_symbols(s03 + ".elf", run)
     common = sorted(set(mine) & set(theirs))
     differ = [n for n in common if mine[n] != theirs[n]]
     # Frozen bytecode and qstr pools live in sized data symbols that grow
-    # with the new module; every function keeps S03's size.
+    # with the new module; every function but the patched one keeps S03's
+    # size.
     funcs = set()
     for line in run("arm-none-eabi-nm", "-S", "--defined-only", elf).splitlines():
         parts = line.split()
         if len(parts) == 4 and parts[2] in "tTwW":
             funcs.add(parts[3])
     fdiff = [n for n in differ if n in funcs]
-    expect(len(common) > 1000 and not fdiff,
-           "%d symbols in both images, every function has S03's size (differ: %s)" % (len(common), fdiff[:6]))
+    expect(len(common) > 1000 and fdiff == ["file_obj_ioctl"]
+           and 0 < mine["file_obj_ioctl"] - theirs["file_obj_ioctl"] <= 16,
+           "%d symbols in both images; only file_obj_ioctl changed size (%s: %+d bytes)"
+           % (len(common), fdiff[:6], mine.get("file_obj_ioctl", 0) - theirs.get("file_obj_ioctl", 0)))
     added = sorted(n for n in set(mine) - set(theirs) if n in funcs)
     expect(not added, "no function added (%s)" % added[:6])
     mine_s, theirs_s = aud.section_sizes(elf), aud.section_sizes(s03 + ".elf")
@@ -159,7 +209,9 @@ def main():
     for sec in (".text", ".rodata", ".data", ".bss", ".uninitialized_data"):
         m_, t_ = mine_s.get(sec, (0, 0))[1], theirs_s.get(sec, (0, 0))[1]
         lines.append("%-22s s03=%8d s06=%8d delta=%+d" % (sec, t_, m_, m_ - t_))
-    for sec in (".text", ".data", ".bss"):
+    text_delta = mine_s.get(".text", (0, 0))[1] - theirs_s.get(".text", (0, 0))[1]
+    expect(0 < text_delta <= 16, ".text grows only by the patched function (%+d bytes)" % text_delta)
+    for sec in (".data", ".bss"):
         expect(mine_s.get(sec, (0, 0))[1] == theirs_s.get(sec, (0, 0))[1], "%s unchanged from S03" % sec)
     ram = (".data", ".bss", ".uninitialized_data")
     static = sum(mine_s.get(s, (0, 0))[1] for s in ram)
@@ -169,7 +221,8 @@ def main():
         lines.append("firmware partition use: s06=%d s03=%d delta=%+d, %d bytes free"
                      % (uses[0], uses[1], uses[0] - uses[1], FIRMWARE_END - FLASH_START - uses[0]))
         expect(0 < uses[0] - uses[1] <= 24 * 1024,
-               "S06 adds frozen bytecode only: %+d bytes of firmware, at most 24 KiB" % (uses[0] - uses[1]))
+               "S06 adds frozen bytecode and the patched close: %+d bytes of firmware, at most 24 KiB"
+               % (uses[0] - uses[1]))
     expect(static == static_s03, "static SRAM unchanged from S03 (%+d)" % (static - static_s03))
     with open(os.path.join(a.out, "memory.txt"), "w") as f:
         f.write("\n".join(lines) + "\n")

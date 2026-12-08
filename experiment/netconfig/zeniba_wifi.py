@@ -17,8 +17,9 @@
 #   wearer   save(), select(), forget() replace the file. A call that returns
 #            has written the new record, closed it (FatFs syncs the file and
 #            its directory entry) and read it back from the volume. A call
-#            that raises leaves the previous record or the new one, never a
-#            mixture. Guests reach these through Facade, which system code
+#            that raises, after whole sector writes, leaves a complete record
+#            on the volume: the previous one or the new one. Guests reach
+#            these through Facade, which system code
 #            puts into an instance's module cache, as P08 does for the
 #            network service: frozen modules are not importable from a
 #            package. A save changes the file only. The association and
@@ -28,12 +29,12 @@
 #            reconnect() applies the saved settings now: it ends every live
 #            transfer with one ERR_LINK (detail LINK_RECONNECT), leaves the
 #            association and joins the selected network. A guest's
-#            Facade.reconnect() queues the request; poll() applies it on
-#            core 0, where the service runs.
+#            Facade.reconnect() queues a numbered request; poll() applies the
+#            queued requests on core 0, where the service runs, as one
+#            operation whose result every one of them reports.
 #
 # Logs never contain a key or an SSID: describe() and every reason give
 # counts and field names only.
-import gc
 import json
 import os
 
@@ -82,13 +83,37 @@ _HEX = "0123456789abcdefABCDEF"
 
 # The record read at boot or by the last load(), with keys. Only this module
 # and system code use it; summaries leave the keys out.
-_s = {"record": None, "summary": None, "svc": None, "ca": None, "pending": 0, "applied": 0,
-      "last": None}
+# Reconnect requests: "issued" is the last request number handed out,
+# "applied" the last one an operation has served, "ops" the results of the
+# last HISTORY operations as (first request, last request, state,
+# interrupted transfers, reason).
+_s = {"record": None, "summary": None, "svc": None, "ca": None, "issued": 0, "applied": 0, "ops": []}
+
+# Reconnect outcomes.
+JOINING = "joining"  # left the old association, joining the selected network
+OFF = "off"  # no network selected: left the association, radio off
+REFUSED = "refused"  # settings unusable or not callable here; nothing changed
+FAILED = "failed"  # the service or radio raised; transfers were ended, link failed
+EXPIRED = "expired"  # the request is older than the kept results
+HISTORY = 4
 
 
 class WifiError(Exception):
-    """reconnect() refused: the saved settings are not usable. The
-    association and every transfer are unchanged."""
+    """reconnect() did not join. `state` is REFUSED (the saved settings are
+    not usable; the association and every transfer are unchanged) or FAILED
+    (the service or radio raised after the transfers had ended; the link is
+    left failed and another reconnect may be tried). The message is redacted:
+    no SSID, no key."""
+
+    state = REFUSED
+    interrupted = 0
+
+
+def _failed(reason, interrupted):
+    e = WifiError(reason)
+    e.state = FAILED
+    e.interrupted = interrupted
+    return e
 
 
 # ---- validation -------------------------------------------------------------
@@ -311,11 +336,24 @@ def selected_config():
 # ---- writing ----------------------------------------------------------------
 
 
-def _write(rec):
+def _write(rec, promote):
     """Writes rec to WIFI_TMP, closes it, renames it over WIFI_FILE and
-    reads it back. Raises OSError on any failure."""
+    reads it back. Raises OSError on any failure.
+
+    promote: WIFI_FILE is absent and WIFI_TMP holds the only complete record
+    (a save was cut between removing WIFI_FILE and the rename). Renaming it
+    to WIFI_FILE first, a rename onto a free name, keeps that record whole
+    before WIFI_TMP is truncated for the new one.
+
+    In the S06 image a failed close() leaves the file closed (the
+    vfs-fat-close-invalidates patch), so a writer that fails here never
+    writes again: not from its finaliser, a later collection or the
+    soft-reset sweep, on either core, after the volume was released and
+    remounted."""
     data = _encode(rec)
     zv.require_public()
+    if promote:
+        os.rename(WIFI_TMP, WIFI_FILE)
     with open(WIFI_TMP, "wb") as f:
         n = f.write(data)
         if n is not None and n != len(data):
@@ -330,30 +368,24 @@ def _write(rec):
 
 
 def _base():
-    """The record to modify: the current one, or an empty one when the file
-    is absent or malformed. Refuses to overwrite a file it cannot read."""
+    """(record to modify, promote): the current record, or an empty one when
+    the file is absent or malformed, and whether it was read from WIFI_TMP
+    alone. Refuses to overwrite a file it cannot read."""
     zv.require_public()
     rec, summ = _load()
     if summ["state"] == OK:
-        return {"selected": rec["selected"], "networks": list(rec["networks"])}
+        return {"selected": rec["selected"], "networks": list(rec["networks"]),
+                "promote": summ["source"] == "wifi.new"}
     if summ["state"] in (ABSENT, MALFORMED):
-        return {"selected": None, "networks": []}
+        return {"selected": None, "networks": [], "promote": False}
     if summ["state"] == UNAVAILABLE:
         raise OSError(ENODEV)
     raise OSError(EIO)
 
 
 def _commit(rec):
-    try:
-        _write(rec)
-    except BaseException:
-        # A FAT file whose close failed stays open, and MicroPython closes
-        # it again from its finaliser. The pinned VfsFat keeps its FATFS
-        # state across vfs.umount(), so that late close could write stale
-        # sectors after release_public() and a host's edit. Collecting now
-        # runs it while the mount that opened the file is still in place.
-        gc.collect()
-        raise
+    promote = rec.pop("promote")
+    _write(rec, promote)
     _s["record"] = rec
     _s["summary"] = _summary(OK, "", rec, "wifi.json")
     return _s["summary"]
@@ -438,26 +470,32 @@ def start():
     return True
 
 
-def _interrupt(svc, zn):
+def _redact(step, e):
+    """An exception as a reason without its message, which a port could
+    have filled with an SSID."""
+    no = getattr(e, "errno", None) if isinstance(e, OSError) else None
+    return "%s raised %s%s" % (step, type(e).__name__, "" if not isinstance(no, int) else " errno %d" % no)
+
+
+def _interrupt(svc, zn, count):
     """Ends every live transfer once: ERR_LINK with LINK_RECONNECT for a
     live owner (one END event at the next poll, to that exact instance),
     silently for an owner that has stopped. Closed transfers are left to
-    poll(), which cancels them."""
+    poll(), which cancels them. count[0] counts the ERR_LINK ends."""
     with svc.lock:
         live = [t for t in svc._transfers if not t.closed and t.phase != zn.END]
-    n = 0
     for t in live:
         if svc._owner_alive(t):
             svc._finish(t, zn.ERR_LINK, LINK_RECONNECT)
-            n += 1
+            count[0] += 1
         else:
             svc._finish(t, zn.ERR_STOPPED, 0)
             svc._forget(t)
-    return n
 
 
 def _apply():
-    """reconnect() on core 0. Returns (state, interrupted transfers)."""
+    """One reconnect on core 0. Returns (JOINING | OFF, interrupted, "") or
+    raises WifiError with state REFUSED or FAILED."""
     import zeniba_net as zn
 
     svc = _s["svc"]
@@ -469,37 +507,87 @@ def _apply():
     if summ["state"] not in (OK, ABSENT):
         raise WifiError("saved settings %s: %s" % (summ["state"], summ["reason"]))
     cfg = selected_config()
-    n = _interrupt(svc, zn)
-    svc.leave()
-    if cfg is None:
-        svc._set_link(zn.LINK_OFF)
-        return ("off", n)
-    _configure(svc, cfg)
-    svc.join()
-    return ("joining", n)
+    count = [0]
+    step = "ending transfers"
+    try:
+        _interrupt(svc, zn, count)
+        step = "leave"
+        svc.leave()
+        if cfg is None:
+            svc._set_link(zn.LINK_OFF)
+            return (OFF, count[0], "")
+        step = "configure"
+        _configure(svc, cfg)
+        step = "join"
+        svc.join()
+    except Exception as e:  # noqa: BLE001 - the core 0 loop must go on
+        # Transfers already ended keep their one END, which poll() delivers.
+        # Any transfer not reached ends with ERR_LINK at the next poll(),
+        # because the link is no longer up. Leave the radio and mark the link
+        # failed, so another reconnect starts from a known state.
+        try:
+            svc.leave()
+        except Exception:  # noqa: BLE001
+            pass
+        svc._set_link(zn.LINK_FAILED)
+        raise _failed(_redact(step, e), count[0])
+    return (JOINING, count[0], "")
 
 
 def reconnect():
     """Applies the saved settings. From system code it runs now: every live
     transfer ends with one ERR_LINK (detail LINK_RECONNECT), the association
     is left and the selected network joined (none selected: the radio stays
-    off). Raises WifiError, changing nothing, when the settings are not
-    usable. Returns (state, interrupted transfers)."""
+    off). Returns (JOINING or OFF, interrupted transfers, ""). Raises
+    WifiError: state REFUSED changes nothing; state FAILED means the
+    transfers were ended and the link is left failed."""
     return _apply()
 
 
-def poll():
-    """Applies a reconnect a guest requested. Call from the system loop on
-    core 0 beside the service's poll(). Returns the result or None."""
-    with _lock:
-        if _s["pending"] == _s["applied"]:
-            return None
-        _s["applied"] = _s["pending"]
+def _run():
     try:
-        _s["last"] = (_s["applied"],) + _apply()
+        return _apply()
     except WifiError as e:
-        _s["last"] = (_s["applied"], "refused", str(e))
-    return _s["last"]
+        return (e.state, e.interrupted, str(e))
+    except Exception as e:  # noqa: BLE001 - e.g. load() machinery
+        return (FAILED, 0, _redact("reconnect", e))
+
+
+def poll():
+    """Applies the reconnect requests guests queued since the last poll, as
+    one operation. Call from the system loop on core 0 beside the service's
+    poll(). Never raises an Exception. Returns (first request, last request,
+    state, interrupted, reason) or None when nothing was queued."""
+    with _lock:
+        if _s["issued"] == _s["applied"]:
+            return None
+        first, last = _s["applied"] + 1, _s["issued"]
+        _s["applied"] = last
+    op = (first, last) + _run()
+    with _lock:
+        ops = _s["ops"]
+        ops.append(op)
+        if len(ops) > HISTORY:
+            ops.pop(0)
+    return op
+
+
+def _request():
+    with _lock:
+        _s["issued"] += 1
+        return _s["issued"]
+
+
+def _result(n):
+    with _lock:
+        if not isinstance(n, int) or not 0 < n <= _s["issued"]:
+            raise ValueError("no such reconnect request")
+        if n > _s["applied"]:
+            return None
+        for op in _s["ops"]:
+            if op[0] <= n <= op[1]:
+                return op[2:]
+        return (EXPIRED, 0, "")
 
 
 class Facade:
@@ -525,20 +613,19 @@ class Facade:
         return forget(ssid)
 
     def reconnect(self):
-        """Asks system code to apply the saved settings. Returns the
-        request number; result(n) reports its outcome once applied. Every
+        """Asks system code to apply the saved settings. Returns a request
+        number; result(n) reports its outcome. Requests queued before core 0
+        next polls are served by one operation and report its result. Every
         transfer running then, this instance's included, ends with ERR_LINK."""
-        with _lock:
-            _s["pending"] += 1
-            return _s["pending"]
+        return _request()
 
     def result(self, n):
-        """None until request n is applied, then ("joining" | "off" |
-        "refused", detail)."""
-        last = _s["last"]
-        if last is None or last[0] < n:
-            return None
-        return last[1:]
+        """None while request n waits, then (state, interrupted, reason) of
+        the operation that served it: JOINING, OFF, REFUSED (nothing
+        changed), FAILED (transfers ended, link failed). EXPIRED once n is
+        older than the last HISTORY operations. ValueError for a number
+        never handed out."""
+        return _result(n)
 
     def link(self):
         import zeniba_net as zn

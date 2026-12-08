@@ -2,9 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Runs the S06 host fixtures and their mutants on the pinned unix port.
 
-  run.py --upy <micropython> --src <S06, S03, S02 and P07 modules>
+  run.py --upy <micropython> --control-upy <the same port without the S06
+         patch> --src <S06, S03, S02 and P07 modules>
          --fakes <fake rp2.py, zeniba_p08.py, _zeniba_flash.py>
          --fixture <tools/paced-fixture/fixture.py> [--log DIR] [--only NAME ...]
+
+--upy is built with experiment/netconfig/c/vfs-fat-close-invalidates.patch
+applied, as the image is. wifi_deferred_close runs on it and, as a control,
+on --control-upy, where it must show the late-close hazard the patch removes.
 
 The fixtures and s03_harness.py must sit beside this file; the fixtures run
 with this directory as working directory.
@@ -31,7 +36,7 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FIXTURES = ("wifi_storage", "wifi_boot", "wifi_network")
+FIXTURES = ("wifi_storage", "wifi_boot", "wifi_network", "wifi_deferred_close")
 HOST = "zeniba-fixture.test"
 BODY_SHA256 = "ac209b592a5202a8b8c5127367ac3d97113ffea1ec9b60202f27d51e5038862f"
 NETWORKS = {"A": "127.0.0.1", "B": "127.0.0.2"}
@@ -47,11 +52,13 @@ MUTANTS = (
      [("        data, err = _read_retry(WIFI_TMP)\n", "")]),
     ("the reader repairs a malformed file", "wifi_storage", "zeniba_wifi.py",
      [("        return None, _summary(MALFORMED, \"%s: %s\" % (source, why), None, source)\n",
-       "        _write({\"selected\": None, \"networks\": []})\n"
+       "        _write({\"selected\": None, \"networks\": []}, False)\n"
        "        return None, _summary(MALFORMED, \"%s: %s\" % (source, why), None, source)\n")]),
     ("a save overwrites an unreadable file", "wifi_storage", "zeniba_wifi.py",
      [("        raise OSError(ENODEV)\n    raise OSError(EIO)\n",
-       "        raise OSError(ENODEV)\n    return {\"selected\": None, \"networks\": []}\n")]),
+       "        raise OSError(ENODEV)\n    return {\"selected\": None, \"networks\": [], \"promote\": False}\n")]),
+    ("wifi.new reused without promoting it", "wifi_storage", "zeniba_wifi.py",
+     [("    if promote:\n        os.rename(WIFI_TMP, WIFI_FILE)\n", "")]),
     ("validation echoes the key", "wifi_storage", "zeniba_wifi.py",
      [("    if key == \"\":\n        return None  # open network\n",
        "    if key == \"\":\n        return None  # open network\n    if len(key) < KEY_MIN:\n"
@@ -65,17 +72,21 @@ MUTANTS = (
        "        if select:\n            rec[\"selected\"] = ssid\n        if _s[\"svc\"] is not None:\n"
        "            _s[\"svc\"].join()\n        return _commit(rec)\n")]),
     ("reconnect leaves live transfers to the poll", "wifi_network", "zeniba_wifi.py",
-     [("    n = _interrupt(svc, zn)\n", "    n = 0\n")]),
+     [("        _interrupt(svc, zn, count)\n", "        pass\n")]),
     ("reconnect ends a stopped owner's transfer as link", "wifi_network", "zeniba_wifi.py",
      [("        if svc._owner_alive(t):\n", "        if True:\n")]),
     ("reconnect applies unusable settings", "wifi_network", "zeniba_wifi.py",
      [("    if summ[\"state\"] not in (OK, ABSENT):\n", "    if False:\n")]),
+    ("result() reports the latest operation", "wifi_network", "zeniba_wifi.py",
+     [("        for op in _s[\"ops\"]:\n            if op[0] <= n <= op[1]:\n                return op[2:]\n",
+       "        return _s[\"ops\"][-1][2:]\n")]),
+    ("a radio exception escapes the reconnect", "wifi_network", "zeniba_wifi.py",
+     [("    except Exception as e:  # noqa: BLE001 - the core 0 loop must go on\n",
+       "    except WifiError as e:  # noqa: BLE001 - the core 0 loop must go on\n")]),
     ("a guest's reconnect runs at once", "wifi_network", "zeniba_wifi.py",
-     [("        with _lock:\n            _s[\"pending\"] += 1\n            return _s[\"pending\"]\n",
-       "        with _lock:\n            _s[\"pending\"] += 1\n        _s[\"applied\"] = _s[\"pending\"]\n"
-       "        try:\n            _s[\"last\"] = (_s[\"applied\"],) + _apply()\n"
-       "        except WifiError as e:\n            _s[\"last\"] = (_s[\"applied\"], \"refused\", str(e))\n"
-       "        return _s[\"pending\"]\n")]),
+     [("        return _request()\n",
+       "        n = _request()\n        _s[\"applied\"] = n\n"
+       "        _s[\"ops\"].append((n, n) + _run())\n        return n\n")]),
 )
 
 
@@ -167,13 +178,16 @@ def leaks(text):
     return [s for s in SECRETS if s in text]
 
 
-def run(a, src, name, servers, run_id):
-    cmd = [a.upy, "-X", "heapsize=96M", os.path.join(HERE, name + ".py"), src, a.fakes]
+def run(a, src, name, servers, run_id, control=False):
+    upy = a.control_upy if control else a.upy
+    cmd = [upy, "-X", "heapsize=96M", os.path.join(HERE, name + ".py"), src, a.fakes]
     if name == "wifi_network":
         cmd += [HOST, str(servers.port), os.path.join(servers.state, "ca.der"), run_id]
+    if name == "wifi_deferred_close":
+        cmd += ["control" if control else "patched"]
     p = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=1800)
     out = p.stdout + p.stderr
-    ok = p.returncode == 0 and (name + ": ok") in out.splitlines()
+    ok = p.returncode == 0 and (name + (" control" if control else "") + ": ok") in out.splitlines()
     extra = []
     leaked = leaks(out)
     if leaked:
@@ -189,13 +203,15 @@ def run(a, src, name, servers, run_id):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--upy", required=True)
+    ap.add_argument("--control-upy", required=True)
     ap.add_argument("--src", required=True)
     ap.add_argument("--fakes", required=True)
     ap.add_argument("--fixture", required=True)
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--log")
     a = ap.parse_args()
-    a.upy, a.src, a.fakes, a.fixture = (os.path.abspath(x) for x in (a.upy, a.src, a.fakes, a.fixture))
+    a.upy, a.control_upy, a.src, a.fakes, a.fixture = (
+        os.path.abspath(x) for x in (a.upy, a.control_upy, a.src, a.fakes, a.fixture))
     with open(os.path.join(HERE, "s06_harness.py")) as f:
         harness = f.read()
     missing = [s for s in SECRETS if s not in harness and s not in open(os.path.join(HERE, "wifi_network.py")).read()
@@ -231,6 +247,13 @@ def main():
             print("%s fixture %s" % ("ok  " if ok else "FAIL", name))
             if not ok:
                 failed.append(name)
+            if name == "wifi_deferred_close":
+                ok, out = run(a, a.src, name, servers, run_id(), control=True)
+                save(name + " control", out)
+                print(out)
+                print("%s control %s on the unpatched port" % ("ok  " if ok else "FAIL", name))
+                if not ok:
+                    failed.append(name + " control")
         for label, fixture, fname, edits in MUTANTS:
             if a.only and fixture not in a.only:
                 continue

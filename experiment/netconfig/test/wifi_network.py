@@ -40,6 +40,7 @@ class Radio:
     status = 0
     pending = None  # (ssid, key, ready_at)
     joins = []  # (label or "?", outcome)
+    fail_connect = 0  # the next n connect() calls raise OSError(EIO)
 
 
 class _WLAN:
@@ -55,6 +56,9 @@ class _WLAN:
         pass
 
     def connect(self, ssid, key):
+        if Radio.fail_connect:
+            Radio.fail_connect -= 1
+            raise OSError(5)  # the driver refused, as CYW43 can when busy
         Radio.associated = None
         Radio.status = 1  # joining
         Radio.pending = (ssid, key, time.ticks_add(time.ticks_ms(), JOIN_MS))
@@ -325,7 +329,7 @@ def pump(ms, until=None):
         svc.poll()
         r = b.wf.poll()
         if r is not None:
-            tl("reconnect applied request=%d result=%r" % (r[0], r[1:]))
+            tl("reconnect applied requests=%d-%d result=%r" % (r[0], r[1], r[2:]))
         for kind, slot, g in sv.notes:
             svc.instance_stopped(slot, g)
         sv.notes = []
@@ -424,7 +428,7 @@ n = [None]
 sv.call(1, g_ask, ask_reconnect)
 check(svc.link == zn.LINK_UP and label() == "A", "a guest's reconnect request changes nothing until core 0 applies it")
 pump(3000, lambda: svc.link == zn.LINK_UP and label() == "B")
-check(FACADE.result(n[0]) == ("joining", 0), "the request was applied: joining, no transfer interrupted (%r)"
+check(FACADE.result(n[0]) == ("joining", 0, ""), "the request was applied: joining, no transfer interrupted (%r)"
       % (FACADE.result(n[0]),))
 check(svc.link == zn.LINK_UP and label() == "B" and svc.stats["joins"] == joins0 + 1,
       "the badge left A and joined B with B's saved credentials")
@@ -455,8 +459,8 @@ ended0 = svc.stats["ended"][zn.ERR_LINK]
 # Core 0 applies it; before the ENDs are delivered the worker is replaced.
 svc.poll()
 r = b.wf.poll()
-tl("reconnect applied request=%d result=%r" % (r[0], r[1:]))
-check(r[1:] == ("joining", 2), "reconnect interrupted both live transfers (%r)" % (r,))
+tl("reconnect applied requests=%d-%d result=%r" % (r[0], r[1], r[2:]))
+check(r[2:] == ("joining", 2, ""), "reconnect interrupted both live transfers (%r)" % (r,))
 sv.stop(1, g_w2)
 w3 = Idle()
 g_w3 = sv.launch(1, w3)
@@ -496,7 +500,7 @@ w4 = Idle()
 g_w4 = sv.launch(1, w4)
 # No poll between the stop and the reconnect: the service has not seen it.
 r = b.wf.reconnect()
-check(r == ("joining", 0), "reconnect counts no live transfer for a stopped owner (%r)" % (r,))
+check(r == ("joining", 0, ""), "reconnect counts no live transfer for a stopped owner (%r)" % (r,))
 pump(3000, lambda: svc.link == zn.LINK_UP)
 pump(300)
 check(svc.stats["ended"][zn.ERR_STOPPED] == stopped0 + 1 and svc.stats["ended"][zn.ERR_LINK] == link0,
@@ -518,14 +522,16 @@ pump(15000, lambda: keep.first_ms is not None)
 sv.call(1, g_keep, ask_reconnect)
 pump(30000, lambda: keep.ends)
 res = FACADE.result(n[0])
-check(res is not None and res[0] == "refused" and "malformed" in res[1], "reconnect with a malformed file is refused (%r)" % (res,))
+check(res is not None and res[:2] == ("refused", 0) and "malformed" in res[2],
+      "reconnect with a malformed file is refused (%r)" % (res,))
 check(keep.ends == [(zn.OK, BODY)] and svc.stats["joins"] == joins1 and label() == "A",
       "the running transfer completed and the association stayed on A")
 try:
     b.wf.reconnect()
     check(False, "system reconnect() raises WifiError on a malformed file")
-except b.wf.WifiError:
-    check(svc.link == zn.LINK_UP, "system reconnect() raises WifiError on a malformed file, link unchanged")
+except b.wf.WifiError as e:
+    check(svc.link == zn.LINK_UP and e.state == "refused",
+          "system reconnect() raises WifiError (refused) on a malformed file, link unchanged")
 sv.stop(1, g_keep)
 pump(50)
 
@@ -543,7 +549,7 @@ pump(50)
 
 # ---- 6. a wrong key fails the join; the right one recovers ----
 b.wf.save(NET_B[0], "synthetic-wrong-key-9")
-check(b.wf.reconnect() == ("joining", 0), "reconnect to B with a wrong key starts a join")
+check(b.wf.reconnect() == ("joining", 0, ""), "reconnect to B with a wrong key starts a join")
 pump(3000, lambda: svc.link == zn.LINK_FAILED)
 check(svc.link == zn.LINK_FAILED and Radio.joins[-1] == ("B", "bad-auth"), "the join fails: bad authentication")
 b.wf.save(*NET_B)
@@ -551,8 +557,86 @@ b.wf.reconnect()
 pump(3000, lambda: svc.link == zn.LINK_UP)
 check(svc.link == zn.LINK_UP and label() == "B", "with the right key the badge joins B")
 b.wf.select(None)
-check(b.wf.reconnect() == ("off", 0) and svc.link == zn.LINK_OFF and Radio.associated is None,
+check(b.wf.reconnect() == ("off", 0, "") and svc.link == zn.LINK_OFF and Radio.associated is None,
       "selecting no network and reconnecting turns the link off")
+
+# ---- 7. results belong to the operation that served the request ----
+b.wf.select(NET_A[0])
+asker = Idle()
+g_ask = sv.launch(1, asker)
+sv.call(1, g_ask, ask_reconnect)
+first = n[0]
+sv.call(1, g_ask, ask_reconnect)
+second = n[0]
+check(FACADE.result(first) is None and FACADE.result(second) is None, "queued requests report None")
+r = b.wf.poll()
+tl("reconnect applied requests=%d-%d result=%r" % (r[0], r[1], r[2:]))
+check(r[:2] == (first, second) and FACADE.result(first) == FACADE.result(second) == ("joining", 0, ""),
+      "two requests queued before a poll are served by one operation and share its result")
+pump(3000, lambda: svc.link == zn.LINK_UP)
+b.zv.release_public()
+host_write("wifi.json", b'{"v": 1, "selected": ')
+b.zv.retry_public()
+sv.call(1, g_ask, ask_reconnect)
+third = n[0]
+pump(200, lambda: FACADE.result(third) is not None)
+check(FACADE.result(third)[0] == "refused" and FACADE.result(first) == ("joining", 0, ""),
+      "a later refused request does not change an earlier request's success (%r, %r)"
+      % (FACADE.result(first), FACADE.result(third)))
+b.zv.release_public()
+host_write("wifi.json", b'{"v": 1, "selected": null, "networks": []}')
+b.zv.retry_public()
+b.wf.save(*NET_A)
+check(svc.link == zn.LINK_UP and label() == "A", "the refused request left the link on A")
+for _ in range(b.wf.HISTORY):
+    sv.call(1, g_ask, ask_reconnect)
+    pump(3000, lambda: FACADE.result(n[0]) is not None and svc.link == zn.LINK_UP)
+check(FACADE.result(first) == ("expired", 0, "") and FACADE.result(third)[0] == "expired"
+      and FACADE.result(n[0]) == ("joining", 0, ""),
+      "after %d more operations the oldest results report expired, the newest its own" % b.wf.HISTORY)
+check(errno_of(FACADE.result, n[0] + 1) == "ValueError" and errno_of(FACADE.result, 0) == "ValueError",
+      "result() of a number never handed out raises ValueError")
+
+# ---- 8. the radio raises during a reconnect ----
+live = Fetcher("fail-join", 5000)
+sv.stop(1, g_ask)
+pump(50)
+g_live = sv.launch(1, live)
+print("S06 REQUEST %s A cut" % live.rid)
+pump(15000, lambda: live.first_ms is not None)
+Radio.fail_connect = 1
+sv.call(1, g_live, ask_reconnect)
+failed_req = n[0]
+pump(500, lambda: live.ends)
+res = FACADE.result(failed_req)
+check(res is not None and res[:2] == ("failed", 1) and res[2] == "join raised OSError errno 5",
+      "a join that raises gives the requester a terminal failed result, redacted (%r)" % (res,))
+check(live.ends == [(zn.ERR_LINK, b.wf.LINK_RECONNECT)], "the interrupted transfer got exactly one END (%r)" % (live.ends,))
+check(svc.link == zn.LINK_FAILED and Radio.associated is None, "the link is left failed, the radio left")
+pump(300)
+check(live.ends == [(zn.ERR_LINK, b.wf.LINK_RECONNECT)] and svc.stats["double_end"] == 0,
+      "the core 0 loop kept running and no END was repeated")
+sv.call(1, g_live, ask_reconnect)
+pump(3000, lambda: svc.link == zn.LINK_UP)
+check(FACADE.result(n[0]) == ("joining", 0, "") and label() == "A", "the next reconnect succeeds")
+sv.stop(1, g_live)
+pump(50)
+Radio.fail_connect = 1
+try:
+    b.wf.reconnect()
+    check(False, "a system reconnect whose join raises raises WifiError")
+except b.wf.WifiError as e:
+    check(e.state == "failed" and str(e) == "join raised OSError errno 5" and svc.link == zn.LINK_FAILED,
+          "a system reconnect whose join raises raises WifiError (failed), redacted")
+check(b.wf.reconnect() == ("joining", 0, ""), "and a system retry starts a join")
+pump(3000, lambda: svc.link == zn.LINK_UP)
+after2 = Fetcher("after-fail", 200)
+g_after2 = sv.launch(1, after2)
+print("S06 REQUEST %s A ok" % after2.rid)
+pump(30000, lambda: after2.ends)
+check(after2.ends == [(zn.OK, BODY)] and after2.digest() == BODY_SHA256, "a transfer after the recovered reconnect completes")
+sv.stop(1, g_after2)
+pump(50)
 tl("joins %s" % " ".join("%s:%s" % j for j in Radio.joins))
 
 svc.shutdown()

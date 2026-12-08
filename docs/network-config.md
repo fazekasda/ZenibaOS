@@ -93,23 +93,34 @@ They raise:
 ### What a successful save means
 
 1. `zeniba_volumes.require_public()` passes.
-2. The whole record is written to `/system/wifi.new` and the file is flushed and closed. Closing makes FatFs sync the data, the directory entry and the FAT.
-3. `wifi.new` is renamed to `wifi.json`. The pinned `vfs_fat.c` first removes the old `wifi.json` and then renames, and FatFs syncs the volume after each step.
-4. `wifi.json` is read back and compared with the record.
+2. If `wifi.json` is absent and the current record was read from `wifi.new` (a cut save left it there), `wifi.new` is first renamed to `wifi.json`, onto a free name. This keeps that record whole before `wifi.new` is reused.
+3. The whole record is written to `/system/wifi.new` and the file is flushed and closed. Closing makes FatFs sync the data, the directory entry and the FAT.
+4. `wifi.new` is renamed to `wifi.json`. The pinned `vfs_fat.c` first removes the old `wifi.json` and then renames, and FatFs syncs the volume after each step.
+5. `wifi.json` is read back and compared with the record.
 
 Every erase and program behind those steps is verified by the S02 flash service before it returns. When `save()` returns, the bytes are on flash: the fixtures read them through a second, independent FAT mount of the raw partition.
 
-FAT has no atomic replace. The order above keeps a complete record on the volume at every step, provided each sector write either completes or does not start:
+FAT has no atomic replace. Two guarantees apply, and they differ.
+
+**Whole operations.** When every sector erase or program either completes or does not happen at all, the volume holds a complete record at every step. That covers a write the flash service refuses (`EBUSY`, `EIO`), a power cut between operations, and any number of failed or repeated `save()`, `select()` and `forget()` calls on the same mount before a reboot:
 
 | Interrupted | Next boot reads |
 | --- | --- |
-| Before the rename | the old `wifi.json` |
+| Before the rename | the old `wifi.json` (or, when the save started from `wifi.new` alone, the old record under either name) |
 | Between removing `wifi.json` and the rename | the complete `wifi.new`; the summary's `source` is `wifi.new` and its reason says so |
 | After the rename | the new `wifi.json` |
 
-The reader takes `wifi.new` only when `wifi.json` is absent. The next save commits it as `wifi.json`. A save that raises has therefore left the old record or the new one. A sector write cut half way can still damage the FAT itself, which S03 documents for any FAT write. The boot then reports the public volume `corrupt` and offers recovery, and the private boot selection still loads.
+The reader takes `wifi.new` only when `wifi.json` is absent, and the next save promotes it (step 2) before writing anything else. A save that raises has therefore left the old record or the new one.
 
-A file whose close failed stays open in MicroPython, and its finaliser retries the close at a later collection. The pinned `VfsFat` keeps its internal state across `vfs.umount()`, so that late close could write stale sectors after `release_public()` and a host's edit. When a save fails, `zeniba_wifi` runs a collection at once, while the mount that opened the file is still in place.
+**Torn sectors.** A sector erase or program cut half way is outside that guarantee. In a directory or FAT sector it damages the volume, as it would for any FAT write (S03). The boot then reports the public volume `corrupt` and offers recovery, and the private boot selection still loads. The fixtures show both cases separately.
+
+### A failed writer never writes again
+
+If a save fails, the file it was writing may have failed to close. In the pinned MicroPython a failed FAT `close()` leaves the file open. Its finaliser (`__del__`, which calls the same close) retries it at whatever collection reaches it. That can be a collection on either core, a finaliser on core 0, or the soft-reset sweep (`gc_sweep_all()` in `ports/rp2/main.c`). `vfs_fat_umount()` leaves the FATFS live, so after `release_public()`, a host's edit and a remount, that late close writes the old mount's cached directory and FAT sectors over the host's data. A forced collection cannot prevent this.
+
+The S06 image therefore carries one patch to the pinned `extmod/vfs_fat_file.c`, [`c/vfs-fat-close-invalidates.patch`](../experiment/netconfig/c/vfs-fat-close-invalidates.patch). When `f_close()` fails, the file is marked closed anyway (`fp.obj.fs = NULL`) and the error is raised once, to the caller, on the calling core. A later `close()`, finaliser or sweep then does no I/O. The Wi-Fi writer is always closed by its `with` block, so a failed save's writer is dead before `save()` raises. On the badge the block device reports errors as return codes, never by raising, so `f_close()` always returns and the clearing runs.
+
+The patch applies to every FAT file in this image, apps' files included: a close that fails is reported and not retried. The image build fails if the patch does not apply, and the audit checks its provenance and linked code ([Image audit](#image-audit)).
 
 Saves are serialized by one lock, so a guest on core 1 and system code on core 0 never write at the same time. Run a save in thread mode with no guest writing `wifi.json` or `wifi.new`, under the S02 [calling rules](storage.md#calling-rules-for-s03-s05-and-later-tasks). S03's volume transitions (release, retry, format) must still run with no guest using `/system`; S05 stops guests before it releases the volume.
 
@@ -139,27 +150,41 @@ def on_save(ctx, kind, arg):
         show("not saved: storage error %d" % e.errno)
     request = zeniba_wifi.reconnect()             # asks core 0
     ...
-    zeniba_wifi.result(request)                   # None, then ("joining" | "off" | "refused", detail)
+    zeniba_wifi.result(request)                   # None while queued, then (state, interrupted, reason)
 ```
 
 | Facade call | Effect |
 | --- | --- |
 | `saved()`, `reload()` | The summary, without keys |
 | `save()`, `select()`, `forget()` | As above, in the calling callback |
-| `reconnect()` | Queues a reconnect and returns its request number. Every transfer running when core 0 applies it ends, the caller's included. |
-| `result(n)` | `None` until request `n` has been applied, then `("joining", interrupted)`, `("off", interrupted)` or `("refused", reason)` |
+| `reconnect()` | Queues a reconnect and returns its request number, 1, 2, 3 and so on. Every transfer running when core 0 applies it ends, the caller's included. |
+| `result(n)` | The outcome of request `n`, below. `ValueError` for a number never handed out. |
 | `link()` | The service's link state: `off`, `joining`, `up`, `lost`, `failed` |
+
+`result(n)` returns `None` while request `n` waits, then `(state, interrupted, reason)` from the operation that served it:
+
+| State | Meaning | `interrupted` | `reason` |
+| --- | --- | --- | --- |
+| `joining` | Left the old association and started joining the selected network | transfers ended with `link` | `""` |
+| `off` | No network selected: left the association, radio off | as above | `""` |
+| `refused` | The saved settings are not usable; nothing changed | 0 | e.g. `saved settings malformed: wifi.json: not JSON` |
+| `failed` | The service or radio raised after the transfers were ended. The link is left `failed`, and another reconnect may be tried. | as above | e.g. `join raised OSError errno 5` |
+| `expired` | The result is no longer kept | 0 | `""` |
+
+All requests queued before core 0 next polls are served by one operation, and each of them reports that operation's result. A request never reports another operation's result. The module keeps the results of the last `HISTORY` (4) operations; an older request reports `expired`. Reasons name the step and the exception type and errno only, never an exception's message, which a radio driver could have filled with an SSID.
 
 Which instances get the facade is U01's decision. A reconnect ends every instance's transfers, so the settings app (U03) is the natural holder; a worker that only needs network access does not need it.
 
 ## Reconnect
 
-`zeniba_wifi.reconnect()` from system code, or `poll()` applying a guest's request, runs on core 0 where the service runs:
+`zeniba_wifi.reconnect()` from system code, or `poll()` applying guests' requests, runs on core 0 where the service runs:
 
-1. `load()` reads the file again, so a USB edit since boot counts. If the state is not `ok` or `absent`, it raises `WifiError` (a guest's request ends `refused`). The association and every transfer are left exactly as they were.
+1. `load()` reads the file again, so a USB edit since boot counts. If the state is not `ok` or `absent`, it raises `WifiError` with `state` `refused` (a guest's request ends `refused`). The association and every transfer are left exactly as they were.
 2. Every live transfer ends once. One whose owner is still the occupant of its slot ends with `ERR_LINK`, detail `LINK_RECONNECT` (5); P07's link states use 0 to 4. The service delivers that END at its next `poll()`, to the exact `(slot, generation)` that opened the transfer. One whose owner has stopped, though the service has not yet seen the notice, ends silently with `ERR_STOPPED`. Transfers already closed by their owner are left to `poll()`, which cancels them silently.
 3. The association is left (`Service.leave()`).
-4. With a network selected, the service is configured with its credentials and joins. The result is `("joining", n)`, where `n` is the number of transfers ended in step 2. With none selected the link goes `off` and the result is `("off", n)`.
+4. With a network selected, the service is configured with its credentials and joins. The result is `("joining", n, "")`, where `n` is the number of transfers ended in step 2. With none selected the link goes `off` and the result is `("off", n, "")`.
+
+If ending the transfers, `leave()`, `configure()` or `join()` raises, the reconnect leaves the radio again, ignoring a second error, and sets the link to `failed`. System code's `reconnect()` raises `WifiError` with `state` `failed`, the count of interrupted transfers and a redacted reason. A guest's request reports `("failed", n, reason)`. `poll()` never raises, so the core 0 loop keeps running. Transfers already ended keep their one END, which the service delivers at its next poll. A transfer that step 2 did not reach ends with `link` at the next poll because the link is not up. Another reconnect starts from that state and can succeed.
 
 Step 2 runs before the join on purpose. Without it a transfer would fail with `ERR_LINK` only if a `poll()` saw the link down. If the new association came up before that, the old socket would keep reading on the new network.
 
@@ -176,7 +201,7 @@ The P07 rules still hold afterwards. Each transfer ends exactly once (`double_en
 
 ## Host tests
 
-`nix build .#checks.x86_64-linux.netconfig-tests` builds the pinned tree's unix port, with its submodules from the reference build, in the `zeniba-netcfg` variant: the S03 storage variant (VFS, FAT, littlefs) plus sockets and the pinned mbedTLS. [`test/run.py`](../experiment/netconfig/test/run.py) then runs three fixtures against the exact S06, S03, S02 and P07 sources, using the S02 fake `rp2.Flash` with S03's power-cut, refusal and read-failure injection and the S03 harness, whose `boot()` executes the image's `_boot_fat.py`.
+`nix build .#checks.x86_64-linux.netconfig-tests` builds the pinned tree's unix port, with its submodules from the reference build, in the `zeniba-netcfg` variant: the S03 storage variant (VFS, FAT, littlefs) plus sockets and the pinned mbedTLS. It builds the port twice: once unpatched as a control, then with the image's `vfs-fat-close-invalidates.patch`. [`test/run.py`](../experiment/netconfig/test/run.py) runs four fixtures on the patched port against the exact S06, S03, S02 and P07 sources, using the S02 fake `rp2.Flash` with S03's power-cut, refusal and read-failure injection and the S03 harness, whose `boot()` executes the image's `_boot_fat.py`.
 
 ### What the fixtures simulate
 
@@ -203,8 +228,9 @@ The two networks are synthetic identities, `zeniba-synthetic-a` and `zeniba-synt
 - **Unreadable.** Two failed reads are retried. With the file's data blocks failing on every read, the state is `unreadable` and a save raises without writing. When the errors clear the record loads.
 - **Unavailable.** A corrupt public volume: `unavailable`, nothing written, `save()` raises `ENODEV`, the private selection loads.
 - **Refused writes.** The flash service refuses every operation from the k-th on, for each k. The save raises `EIO` or `EBUSY` until no operation is refused. After a reboot the old or the new network loads, and a retry succeeds.
-- **Power cut at every erase and program of a save**, whole and half done. Every cut save raises. The reboot writes nothing and loads the old or the new network, or, after a half-done sector write, reports the public volume corrupt and offers recovery, with the private selection still loading. Where it loads, the next save succeeds and survives another reboot.
+- **Power cut at every erase and program of a save.** Every cut save raises, and the reboot writes nothing. After a whole-operation cut the old or the new network loads. After a half-done (torn) sector write, recovery may be offered as well, with the private selection still loading. Where a record loads, the next save succeeds and survives another reboot.
 - **Only `wifi.new`.** The reader takes it with nothing written; the next save commits `wifi.json` and removes it.
+- **Failed and repeated operations starting from `wifi.new` alone.** `wifi.json` is absent and `wifi.new` holds the only record. For `save()`, `select()` and `forget()`, the service refuses every operation from the k-th on, for each k. The badge reboots, or first retries on the same mount with refusals from the j-th operation on, for each j, then reboots. After every reboot a complete record loads, the old or the new one. A call that returned is always the one that loads. A retry after the reboot completes. A power-cut sweep of a save from the same start separates whole cuts (old or new only) from half-done ones (old, new or recovery).
 
 [`wifi_boot.py`](../experiment/netconfig/test/wifi_boot.py) runs the image's `main.py` after each boot with a stand-in P08 gate and a captured `print`. In every case `main.py` writes nothing, imports no network module and prints no synthetic SSID or key:
 
@@ -214,27 +240,32 @@ The two networks are synthetic identities, `zeniba-synthetic-a` and `zeniba-synt
 - the file's data unreadable: the app path runs offline with `unreadable`;
 - a corrupt public volume: recovery, no app and no Wi-Fi read.
 
+[`wifi_deferred_close.py`](../experiment/netconfig/test/wifi_deferred_close.py) holds on to the file object of a save whose `close()` failed. That stands in for a finaliser waiting on core 0 or for the soft-reset sweep. It sweeps every refusal point where the writer's close fails. At each one, the fixture releases the public volume as S05 does, and a host removes `wifi.new` and writes a benign sentinel `wifi.json` (an empty record) and a 4 KiB `sentinel.bin` of bytes 0 to 255. The fixture then remounts and runs the late close, which is the call the finaliser makes (`mp_stream_close`). On the patched port that close does no flash write and raises nothing. The public partition stays byte-identical, the host's files are intact, the badge reads the host's record, and a new save succeeds and survives a reboot. The same fixture runs on the unpatched control and must reproduce the hazard: there the late close writes four sectors and damages the host's files. The fake flash cannot do I/O from inside a real finaliser, because the heap is locked there, so the fixture calls `close()` itself.
+
 [`wifi_network.py`](../experiment/netconfig/test/wifi_network.py):
 
 1. **Boot and start.** Network A saved earlier; the reader selects it. `start()` returns while the link is `joining`, and the badge joins A.
 2. **Save during a paced response.** A worker opens a 65,536-byte paced download with a 1.5 s pause after the first chunk. In the callback that reads the first bytes, it saves network B through the facade. The save's flash operations finish and a raw mount shows `wifi.json` selecting B, all after the first bytes and before the final bytes. The transfer ends once with `ok`, 65,536 bytes and the manifest digest. The link stayed up on A at every sample, with no join and no loss.
-3. **Explicit reconnect, then a fetch on B.** Another instance requests a reconnect. Nothing changes until core 0 applies it: `("joining", 0)`, then the badge is on B with one more join. A new fetch completes with the right digest over network B.
-4. **Reconnect interrupts live transfers.** A foreground and a worker each hold a transfer in its paced pause on B. The foreground selects A and requests a reconnect. Core 0 applies it (`("joining", 2)`), and before the next poll the worker is stopped and replaced. The foreground gets exactly one END, `link` with detail 5, addressed to its generation. The stopped worker gets nothing and its replacement no network event. Two transfers ended with `link`, none twice. Every handle, socket and DNS entry was released at the OS level. A new transfer then completes on A.
+3. **Explicit reconnect, then a fetch on B.** Another instance requests a reconnect. Nothing changes until core 0 applies it: `("joining", 0, "")`, then the badge is on B with one more join. A new fetch completes with the right digest over network B.
+4. **Reconnect interrupts live transfers.** A foreground and a worker each hold a transfer in its paced pause on B. The foreground selects A and requests a reconnect. Core 0 applies it (`("joining", 2, "")`), and before the next poll the worker is stopped and replaced. The foreground gets exactly one END, `link` with detail 5, addressed to its generation. The stopped worker gets nothing and its replacement no network event. Two transfers ended with `link`, none twice. Every handle, socket and DNS entry was released at the OS level. A new transfer then completes on A.
 5. **A stopped owner before the reconnect.** A worker in its paced pause is stopped and replaced, and system code reconnects before the service polls. The result counts no live transfer, the transfer ends as `stopped`, not `link`, and neither instance hears anything.
 6. **Unusable settings.** With a malformed file, a guest's reconnect ends `refused` and a system `reconnect()` raises `WifiError`. The transfer running meanwhile completes, and the association stays on A with no join.
 7. **Released for disk mode.** A guest's save raises `ENODEV`; the link is unchanged.
 8. **Credentials matter.** Network B saved with a wrong key: the reconnect's join fails with bad authentication. Saved with the right key, the badge joins B. `select(None)` and a reconnect turn the link off.
+9. **Results belong to their operation.** Two requests queued before one poll are served by one operation and both report `("joining", 0, "")`. A third request, made after the file was broken over USB, reports `refused`, and the first still reports `joining`. After four more operations the first and third report `expired` and the newest its own result. A number never handed out raises `ValueError`.
+10. **The radio raises during a reconnect.** A worker holds a transfer in its paced pause, and the next `connect()` of the simulated radio raises `OSError(EIO)`. The worker's request reports `("failed", 1, "join raised OSError errno 5")`. Its transfer gets exactly one END (`link`, detail 5), the link is `failed`, and the core 0 loop keeps running with no END repeated. The worker's next request joins. A system `reconnect()` with the same fault raises `WifiError` with `state` `failed` and the same reason. A system retry joins, and a transfer after it completes with the right digest.
 
 The runner then checks the two server logs: every request the fixture announced appears exactly once on the expected network's server and never on the other, the completed ones with the manifest digest and the interrupted ones without a completion, and neither server saw a repeated request. It also scans every fixture's output and both server logs for the synthetic SSIDs and keys.
 
 ### Mutants
 
-`run.py` builds twelve mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. A pattern that no longer matches exactly once fails the run.
+`run.py` builds fifteen mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. A pattern that no longer matches exactly once fails the run.
 
 | Mutant | Fixture |
 | --- | --- |
 | `save()` returns before the rename and read-back | `wifi_storage` |
 | no fallback to `wifi.new` | `wifi_storage` |
+| `wifi.new` reused without promoting it first | `wifi_storage` |
 | the reader rewrites a malformed file | `wifi_storage` |
 | a save overwrites a file it could not read | `wifi_storage` |
 | validation quotes the key | `wifi_storage` |
@@ -245,38 +276,59 @@ The runner then checks the two server logs: every request the fixture announced 
 | reconnect ends a stopped owner's transfer with `link` | `wifi_network` |
 | reconnect applies a malformed file | `wifi_network` |
 | a guest's reconnect runs inside its callback | `wifi_network` |
+| `result(n)` reports the latest operation instead of request `n`'s | `wifi_network` |
+| an exception from the radio escapes the reconnect's recovery | `wifi_network` |
+
+The unpatched control run of `wifi_deferred_close` plays the same role for the C patch.
 
 ### Results
 
-From the check run on the build host, 8 December 2026, on `main` at `850d0de` with this change:
+From the check run on the build host, 8 December 2026, on `main` at `850d0de` with this change and the fixes for the review of `5906624`:
 
 ```
-wifi_storage: 184 checks, ok
+wifi_storage: 483 checks, ok
   refused writes (k: the service refuses from the k-th operation on):
     0-3:old 4-6:new 7:no refusal, the save returned
   power cut (k: cut before the k-th erase or program, h: left half done):
-    0-4:old 5-6:new (from wifi.new) 7:no cut
-    0h:recovery 1h-2h:old 3h-4h:recovery 5h:new (from wifi.new) 6h:recovery 7h:no cut
+    whole  0-4:old 5-6:new (from wifi.new) 7:no cut
+    torn   0h:recovery 1h-2h:old 3h-4h:recovery 5h:new (from wifi.new) 6h:recovery 7h:no cut
+  from wifi.new alone, refused from op k, then rebooted (and, per k, retried refused from op j):
+    save    0-5:old 6-7:new 8:returned   (75 retry pairs, 84 reboots, every one old or new)
+    select  0-5:old 6-7:new 8:returned   (75 retry pairs, 84 reboots)
+    forget  0-5:old 6-7:new 8:returned   (52 retry pairs, 61 reboots)
+  save from wifi.new alone, power cut:
+    whole  0-5:old 6-7:new 8:no cut
+    torn   0h-1h:recovery 2h-3h:old 4h-5h:recovery 6h:new 7h:recovery 8h:no cut
 wifi_boot: 24 checks, ok
-wifi_network: 37 checks, ok
-  server logs: 7 requests, each once on the expected network's server, 0 repeats
-mutants: 12 of 12 fail their fixture
+wifi_network: 51 checks, ok
+  server logs: 9 requests, each once on the expected network's server, 0 repeats
+wifi_deferred_close: 10 checks, ok
+  close refused from op 0, 1, 2: the late close writes nothing, partition and host files unchanged
+wifi_deferred_close control (unpatched port): ok
+  close refused from op 1 and 2: the late close writes 4 sectors and damages the host's files
+mutants: 15 of 15 fail their fixture
 ```
 
-A save is seven sector writes on the fake, each an erase and a program. In the refusal sweep and the whole-operation cut sweep the outcome changes from the old record to the new one exactly once and is never anything else. Cuts 5 and 6 fall after the old `wifi.json` was removed and before the rename completed; the reboot finds only `wifi.new` and reads it. Four of the seven half-done cuts damage a directory or FAT sector, and S03 then reports the public volume `corrupt`.
+A save is seven sector writes on the fake, each an erase and a program, or eight when it first promotes `wifi.new`. In every refusal sweep and every whole-operation cut sweep the outcome changes from the old record to the new one exactly once and is never anything else. Cuts 5 and 6 of a plain save fall after the old `wifi.json` was removed and before the rename completed; the reboot finds only `wifi.new` and reads it. Half-done cuts that land on a directory or FAT sector leave a volume S03 reports `corrupt`: four of seven for a plain save, five of eight from `wifi.new` alone.
 
 The timeline of the network fixture in the same run, in milliseconds from its start:
 
 ```
-559   link up network=A joins=1
-656   first bytes of the old download (worker generation 1)
-667   the worker's save of network B returns after 7 sector writes and 10 ms; a raw mount shows wifi.json selecting B
-2801  the old download ends ok, 65,536 bytes, digest matches; link up on A throughout
-2851  reconnect applied: joining, 0 transfers interrupted
-2881  link up network=B joins=2
-3907  the new download ends ok over B
-4152  reconnect applied: joining, 2 transfers interrupted; the foreground's END: link, detail 5
-5488  a new download ends ok over A
+191   link up network=A joins=1
+261   first bytes of the old download (worker generation 1)
+268   the worker's save of network B returns after 7 sector writes and 7 ms; a raw mount shows wifi.json selecting B
+2407  the old download ends ok, 65,536 bytes, digest matches; link up on A throughout
+2457  reconnect request 1 applied: joining, 0 transfers interrupted
+2487  link up network=B joins=2
+3431  the new download ends ok over B
+3556  request 2 applied: joining, 2 transfers interrupted; the foreground's END: link, detail 5
+4872  a new download ends ok over A
+5532  request 3 applied: refused (malformed file); the running download ends ok at 7171
+7367  requests 4 and 5 applied as one operation: joining
+7401  request 6 applied: refused; requests 7-10 applied: joining
+7653  request 11 applied: failed, 1 transfer interrupted, "join raised OSError errno 5"
+7655  the interrupted transfer's one END: link, detail 5
+7955  request 12 applied: joining; a download after it ends ok at 8967
 ```
 
 ## Image audit
@@ -288,17 +340,17 @@ The timeline of the network fixture in the same run, in milliseconds from its st
 - every frozen module name, `zeniba_wifi.py` and `zeniba_net.py` among them, and every string constant of the S06 `main.py`, `zeniba_wifi.py` and the four unchanged S03 boot modules, docstrings excluded, present in the ELF;
 - every UF2 block except the RP2350-E10 block in the firmware partition, none in the public or private partition, so the image carries no Wi-Fi file and the boot reader and recovery are flashed with the firmware;
 - none of the synthetic SSIDs, keys or a Wi-Fi record in the ELF, the UF2 or the link map;
-- no C change: every function has S03's size and none was added, `.text`, `.data` and `.bss` are unchanged, and static SRAM is the same.
+- the one C change: the image ships `vfs-fat-close-invalidates.patch`, byte-identical to the repository's, and the patched `vfs_fat_file.c` it built. That file clears `fp.obj.fs` once, in the close error path. The linked `file_obj_ioctl` follows its call to `f_close()` with `movs r3, #0; str r3, [r4, #4]` on the failure branch, and S03's does not. `file_obj_ioctl` is the only function whose size changed (+8 bytes) and none was added. `.text` grows by those 8 bytes, `.data` and `.bss` are unchanged, and static SRAM is the same.
 
-For the image built on 8 December 2026 from `main` at `850d0de` with this change, the UF2 SHA-256 was `003a89cbd84e10c27a7cdd3f7b4709d3fd5a525ccd873399c389af38db8844f9` (3,058,688 bytes), and the audit passed 47 checks. The S03 image it was compared with is unchanged at `cf2a38d16cb557edc85c1eda85a16823dea6bc170bd3a1b37265b14f96ee4475`.
+For the image built on 8 December 2026 from `main` at `850d0de` with this change, the UF2 SHA-256 was `ae47b2dfffb8f715397affe31eb3d68dd16ba52d9abbc632f79df6f3133c459c` (3,060,224 bytes), and the audit passed 48 checks. The S03 image it was compared with is unchanged at `cf2a38d16cb557edc85c1eda85a16823dea6bc170bd3a1b37265b14f96ee4475`. The patch's SHA-256 is `654f5054487404046966a02e5a71cb1a10e47b00500e5a4664387e3aba04fff6`.
 
 | Quantity | S03 | S06 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,522,348 B | 1,528,936 B | +6,588 B (frozen bytecode, `.rodata` +6,584) |
-| Firmware partition free | | 568,216 B | |
-| `.text`, `.data`, `.bss` | | | unchanged |
+| Firmware partition use | 1,522,348 B | 1,529,736 B | +7,388 B (frozen bytecode, `.rodata` +7,376; the patched close, `.text` +8) |
+| Firmware partition free | | 567,416 B | |
+| `.data`, `.bss` | | | unchanged |
 | Static SRAM | 229,932 B | 229,932 B | 0 |
-| Symbols compared | | 12,843 | every function the same size, none added |
+| Symbols compared | | 12,843 | only `file_obj_ioctl` changed size (+8 B), none added |
 
 Rebuild and compare before any bench run; any change under `firmware/` or `experiment/` changes the digest.
 
@@ -306,7 +358,7 @@ Rebuild and compare before any bench run; any change under `firmware/` or `exper
 
 ```sh
 nix build .#tufty2350-s06-netconfig                       # image; fails on a layout violation
-nix build .#checks.x86_64-linux.netconfig-tests           # fixtures, server-log checks and mutants
+nix build .#checks.x86_64-linux.netconfig-tests           # fixtures, the unpatched control, server-log checks and mutants
 nix build .#checks.x86_64-linux.tufty2350-s06-netconfig   # artifact audit against S03
 nix flake check                                           # everything
 ```
@@ -317,7 +369,9 @@ For a quicker loop, build the unix port once from the pinned tree with its submo
 mp=$(nix build --no-link --print-out-paths .#packages.x86_64-linux.tufty2350-reference.buildRoot)/micropython
 cp -R --no-preserve=mode "$mp" /tmp/mp
 cp -R experiment/netconfig/test/unix-variant /tmp/mp/ports/unix/variants/zeniba-netcfg
-nix develop -c sh -c 'make -C /tmp/mp/mpy-cross && make -C /tmp/mp/ports/unix VARIANT=zeniba-netcfg'
+nix develop -c sh -c 'make -C /tmp/mp/mpy-cross && make -C /tmp/mp/ports/unix VARIANT=zeniba-netcfg BUILD=build-control'
+patch -d /tmp/mp -p1 < experiment/netconfig/c/vfs-fat-close-invalidates.patch
+nix develop -c sh -c 'make -C /tmp/mp/ports/unix VARIANT=zeniba-netcfg'
 mkdir -p /tmp/s06/src /tmp/s06/fakes /tmp/s06/test
 cp experiment/netconfig/main.py experiment/netconfig/zeniba_wifi.py experiment/volumes/_boot_fat.py \
    experiment/volumes/zeniba_*.py experiment/storage/zeniba_storage.py \
@@ -327,6 +381,7 @@ cp experiment/storage/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.p
    experiment/volumes/test/fake/shadowlog.py /tmp/s06/fakes/
 cp experiment/netconfig/test/*.py experiment/volumes/test/s03_harness.py /tmp/s06/test/
 nix develop -c python3 -I /tmp/s06/test/run.py --upy /tmp/mp/ports/unix/build-zeniba-netcfg/micropython \
+   --control-upy /tmp/mp/ports/unix/build-control/micropython \
    --src /tmp/s06/src --fakes /tmp/s06/fakes --fixture tools/paced-fixture/fixture.py [--only wifi_network]
 ```
 
@@ -350,10 +405,12 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 | A save's flash stall during a live TLS transfer on core 0 and radio servicing during it | The save is seven sector writes on the fake; the stall on real NOR is not measured |
 | Power loss during a save on real NOR | Modelled as whole and half-done operations; not observed |
 | A host OS writing `wifi.json` through S05's disk mode | Modelled by a second FAT mount of the raw partition |
+| The patched close on the RP2350 port, and a real finaliser or soft-reset sweep after a failed save | The patched FAT code on the pinned unix port and the audited linked instructions; not run |
 
 ## Limitations
 
-- FAT has no journal. A save cut in the middle of a sector write can corrupt the public volume, as any FAT write can (S03). The boot then offers recovery and the private settings survive.
+- FAT has no journal. A save cut in the middle of a sector write can corrupt the public volume, as any FAT write can (S03). The boot then offers recovery and the private settings survive. The whole-record guarantee holds only for whole sector operations.
+- A failed FAT close is reported once and not retried, for every file in this image. Data that close could not write is lost, rather than written later through a stale mount.
 - The trust anchor is not part of the file. The service keeps the one `attach()` passes.
 - Keys are stored as plain text on a volume any host can read over USB. That matches stock Badgeware's `secrets.py`. S06 keeps them out of logs, summaries and error messages only.
 - The facade is not a security boundary. A guest holding it can read the SSIDs and change the settings; a guest can also open `/system/wifi.json` directly.

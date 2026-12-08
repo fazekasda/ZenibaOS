@@ -291,8 +291,13 @@ for partial in (False, True):
             down()
             break
         check(not ok, "%s: a cut save raises" % tag)
-        check(got.split("(")[0] in ("old", "new", "recovery"),
-              "%s: after the cut the reboot loads the old or the new network or offers recovery (%s)" % (tag, got))
+        # A whole erase or program that is cut never happens: the record
+        # survives. A half-done one is a torn sector, which FAT cannot
+        # survive in a directory or FAT sector: recovery is offered then.
+        allowed = ("old", "new", "recovery") if partial else ("old", "new")
+        check(got.split("(")[0] in allowed,
+              "%s: after the cut the reboot loads the old or the new network%s (%s)"
+              % (tag, " or offers recovery" if partial else "", got))
         check(b.writes == 0, "%s: the reboot wrote nothing" % tag)
         check(b.st.load()["source"] == "saved", "%s: the private boot selection still loads" % tag)
         if got != "recovery":
@@ -320,5 +325,143 @@ b.wf.save(NET_A[0], NET_A[1], select=False)
 check(host_read("wifi.new") is None and json.loads(host_read("wifi.json"))["selected"] == NET_B[0],
       "the next save commits wifi.json from it and leaves no wifi.new")
 down()
+
+# ---- starting from wifi.new alone: failed and repeated saves keep a record ----
+# wifi.json is absent and wifi.new holds the only record, as a save cut
+# between the removal and the rename leaves it. Every operation is refused
+# from its k-th flash operation on, then retried on the same mount with
+# refusals from the j-th on, then the badge reboots. Refusals and cuts of
+# whole operations must leave a complete record, the old or the new one;
+# only a half-done (torn) sector may send the volume to recovery.
+OLD_KEY = (NET_A[0], [NET_A[0], NET_B[0]])
+OPS = (
+    ("save", lambda wf: wf.save(*NET_C), (NET_C[0], [NET_A[0], NET_B[0], NET_C[0]])),
+    ("select", lambda wf: wf.select(NET_B[0]), (NET_B[0], [NET_A[0], NET_B[0]])),
+    ("forget", lambda wf: wf.forget(NET_A[0]), (None, [NET_B[0]])),
+)
+
+
+def fallback_start():
+    case("only wifi.new, the starting point of the sweeps")
+    b = boot()
+    b.st.save("clock", None)
+    b.wf.save(*NET_A)
+    b.zv.release_public()
+    host_remove("wifi.json")
+    host_write("wifi.new", rec(NET_A[0], NET_A, NET_B))
+    down()
+    b = boot()
+    summ = b.wf.load()
+    check(summ["source"] == "wifi.new" and (summ["selected"], ssids(summ)) == OLD_KEY,
+          "start: wifi.json absent, the record only in wifi.new")
+    down()
+    return bytes(rp2.FLASH)
+
+
+def classify(b, new_key):
+    if b.zv.needs_recovery():
+        return "recovery"
+    summ = b.wf.load()
+    if summ["state"] != "ok":
+        return summ["state"]
+    key = (summ["selected"], ssids(summ))
+    return "old" if key == OLD_KEY else "new" if key == new_key else "other"
+
+
+def attempt(op, b):
+    """True if the operation returned, False if it raised OSError, "done"
+    if it found the change already made (forget of a forgotten network)."""
+    try:
+        op(b.wf)
+        return True
+    except OSError:
+        return False
+    except ValueError:
+        return "done"
+
+
+def refused(after):
+    rp2.refuse["after"], rp2.refuse["count"], rp2.refuse["partial"] = after, 1000, False
+
+
+start = fallback_start()
+for name, op, new_key in OPS:
+    singles, pairs, runs = [], 0, 0
+    for k in range(60):
+        rp2.FLASH[:] = start
+        b = boot()
+        refused(k)
+        first = attempt(op, b)
+        rp2.refuse["count"] = 0
+        down()
+        b = boot()
+        got = classify(b, new_key)
+        runs += 1
+        if first is True:
+            check(got == "new", "%s from wifi.new alone: with nothing refused it completes (%s)" % (name, got))
+            singles.append("%d:ok" % k)
+            down()
+            break
+        check(got in ("old", "new"), "%s refused from op %d: the reboot loads a complete record (%s)" % (name, k, got))
+        again = attempt(op, b)
+        down()
+        b = boot()
+        check(again in (True, "done") and classify(b, new_key) == "new",
+              "%s refused from op %d: a retry after the reboot completes and survives another" % (name, k))
+        singles.append("%d:%s" % (k, got))
+        down()
+        # The same failure, then a retry on the same mount refused from op j.
+        for j in range(60):
+            rp2.FLASH[:] = start
+            b = boot()
+            refused(k)
+            attempt(op, b)
+            refused(j)
+            second = attempt(op, b)
+            rp2.refuse["count"] = 0
+            down()
+            b = boot()
+            got2 = classify(b, new_key)
+            runs += 1
+            pairs += 1
+            if second in (True, "done"):
+                check(got2 == "new", "%s refused from op %d, retried: a retry that returns is on flash (%s)"
+                      % (name, k, got2))
+                down()
+                break
+            check(got2 in ("old", "new"), "%s refused from op %d, retry refused from op %d: the reboot loads a "
+                  "complete record (%s)" % (name, k, j, got2))
+            down()
+    print("%s from wifi.new alone, refused from op k: %s (%d retry pairs, %d reboots)"
+          % (name, " ".join(singles), pairs, runs))
+
+for partial in (False, True):
+    outcomes = []
+    for k in range(60):
+        rp2.FLASH[:] = start
+        b = boot()
+        rp2.cut["after"], rp2.cut["partial"], rp2.cut["hits"] = k, partial, 0
+        first = attempt(OPS[0][1], b)
+        hit = rp2.cut["hits"] > 0
+        rp2.cut["after"] = -1
+        down()
+        b = boot()
+        got = classify(b, OPS[0][2])
+        tag = "%d%s" % (k, "h" if partial else "")
+        if not hit:
+            check(first is True and got == "new", "%s: save from wifi.new alone, no cut, completes" % tag)
+            outcomes.append(tag + ":no cut")
+            down()
+            break
+        allowed = ("old", "new", "recovery") if partial else ("old", "new")
+        check(got in allowed, "%s: save from wifi.new alone cut: the reboot loads %s (%s)"
+              % (tag, "a complete record or offers recovery" if partial else "a complete record", got))
+        check(b.writes == 0 and b.st.load()["source"] == "saved",
+              "%s: the reboot wrote nothing and the private selection loads" % tag)
+        if got != "recovery":
+            check(attempt(OPS[0][1], b) in (True, "done"), "%s: the next save succeeds" % tag)
+        outcomes.append(tag + ":" + got)
+        down()
+    print("save from wifi.new alone, cut outcomes%s: %s" % (" (half done)" if partial else "", " ".join(outcomes)))
 
 finish("wifi_storage")
