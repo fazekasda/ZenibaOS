@@ -232,10 +232,49 @@ def case_delete_confirm():
     check(sh.mode == "recovery", "recovery still opens")
 
 
+def case_delete_busy():
+    h.case("delete: refused while busy(); busy_begin() held for the whole deletion")
+    volume(BASE, selection=("combo", "ticker"))
+    sh = shell()
+    fg, wk = z.occupant(FG), z.occupant(WK)
+    to_delete(sh, "combo")
+    d0 = h.digest(h.PUBLIC)
+    sh.busy_begin()
+    press(sh, A)
+    sh.busy_end()
+    msg = sh.screens["filesdel"][0].message
+    check(sh.mode == "filesdel" and "Busy" in msg, "delete refused while busy() (%r)" % msg)
+    check(h.digest(h.PUBLIC) == d0 and z.occupant(FG) == fg, "a refused delete writes and stops nothing")
+    seen = []
+    sh.on("notice", lambda n: seen.append(sh.deleting))
+    press(sh, A)
+    check(seen and all(d > 0 for d in seen),
+          "every notice during the delete sees busy_begin() open, so no launch can start (%r)" % (seen,))
+    check(sh.deleting == 0 and not sh.busy(), "busy_end() closed the section")
+    check(z.occupant(WK) == wk, "the unrelated worker keeps running")
+
+
+def case_delete_default():
+    h.case("delete: the saved default is cleared and the next boot shows it")
+    volume(BASE, selection=("combo", "ticker"))
+    sh = shell()
+    to_delete(sh, "combo")
+    press(sh, A)
+    import zeniba_settings
+
+    s = zeniba_settings.load()
+    check(s["foreground"] is None and s["worker"] == "ticker", "the foreground key is cleared, the worker kept (%r)" % (s,))
+    sh = shell()
+    check(sh.logged.has("boot selection foreground=None worker='ticker'"), "the next boot shows the key cleared")
+    check(z.occupant(FG) == 0 and z.occupant(WK) != 0, "the boot starts the worker only")
+
+
 case_attach()
 case_boot_selectors()
 case_clock()
 case_browse()
 case_delete_cancel()
 case_delete_confirm()
+case_delete_busy()
+case_delete_default()
 h.finish("setup")
