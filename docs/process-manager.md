@@ -127,7 +127,7 @@ There is no mutant for "owned worker not stopped on replace" here because the su
 
 ### Results
 
-From a run on the build host, 9 December 2026, at commit `13d568d` (based on `main` at `1135e01`):
+From a run on the build host, 9 December 2026, at commit `5b5ded5` (based on `main` at `2e41322`):
 
 ```
 90 checks

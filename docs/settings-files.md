@@ -171,7 +171,7 @@ setup host tests: ok
 
 The U03 follow-up added test cases only; the image figures below are unchanged because no frozen module changed.
 
-Commit `958ceac`, based on `main` at `4618ddc`.
+Commit `5b5ded5`, based on `main` at `2e41322`.
 
 ## Image audit
 
