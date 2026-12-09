@@ -106,12 +106,14 @@ net = zeniba_s02.P07Net(svc, zn, "https://%s:%d" % (HOST, PORT))
 
 rp2.OP_US = scenario.get("op_us", 2000)
 rp2.reset()
+# The fake flash waits for this core 1 stand-in to iterate (fake/rp2.py).
+rp2.core1 = zeniba_s02.Alloc(50)
 vfs.umount("/")
 zs.mount_boot(root="/", log=lambda s: None)
 try:
     verdict = zeniba_s02.main(
-        saves=scenario["saves"], board=Board(), flash=Flash(), net=net, thread=_thread,
-        net_config=scenario["net"], pump_ms=scenario.get("pump_ms", 20000), gc_every=50,
+        saves=scenario["saves"], board=Board(), flash=Flash(), net=net, thread=_thread, alloc=rp2.core1,
+        net_config=scenario["net"], pump_ms=scenario.get("pump_ms", 20000),
         long_saves=scenario.get("long_saves", 0), long_bytes=scenario.get("long_bytes", 16384))
 finally:
     vfs.umount("/")

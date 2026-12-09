@@ -181,12 +181,14 @@ runtime-host-abi: host_supervisor ok (launch_pending checks included)
 
 The runtime rule is in `firmware/runtime`, so every image from P04 on carries it and their digests moved. Their audits pass unchanged.
 
-For the image built on 9 December 2026 from commit `2f7ccbd` (this change on `main` at `6728b94`, S06), the UF2 SHA-256 was `886c82ef1f3370b48b2c3ba4ce74735f5af508a5bcbc86c2b5c9816dbb0225b7` (3,116,544 bytes), and the audit passed 61 checks. The S05 image it is compared with, rebuilt with the runtime rule, was `07034bab6a63277ecbb9919173de0ca4a0655d0745e98a4e380cde1737cd5f68`:
+For the image built on 9 December 2026 from commit `2f7ccbd` (this change on `main` at `6728b94`, S06), the UF2 SHA-256 was `886c82ef1f3370b48b2c3ba4ce74735f5af508a5bcbc86c2b5c9816dbb0225b7` (3,116,544 bytes), and the audit passed 61 checks. The S05 image it is compared with, rebuilt with the runtime rule, was `07034bab6a63277ecbb9919173de0ca4a0655d0745e98a4e380cde1737cd5f68`.
+
+The bench `zeniba_s02.py`, frozen into S02 and every later image, now waits for core 1 to start before its first save. After that change (`main` at `5119984`), the U01 UF2 SHA-256 is `ffebae00ec94b8ce086f8a690b8515193f8d0406d1dc3150d0ed3667fbbc923d` (3,116,544 bytes) and S05's is `b9585afcdb06bb08f932c51c34d628dd867f0b1ecfeeed800de490c0fbc48e4b`. The audit passes the same 61 checks, and both images grew by 104 bytes of frozen bytecode:
 
 | Quantity | S05 | U01 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,525,192 B | 1,557,876 B | +32,684 B (frozen bytecode, `.text` +8 for the S06 patch) |
-| Firmware partition free | | 539,276 B | |
+| Firmware partition use | 1,525,296 B | 1,557,980 B | +32,684 B (frozen bytecode, `.text` +8 for the S06 patch) |
+| Firmware partition free | | 539,172 B | |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
 Any change under `firmware/` or `experiment/` changes the digest. Rebuild and compare before a bench run.
