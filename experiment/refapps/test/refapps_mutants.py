@@ -22,4 +22,8 @@ MUTANTS = (
      [("    S[\"last\"] = now\n", "    S[\"last\"] = now if S[\"last\"] is None else S[\"last\"] + PERIOD_MS\n")],
      "exactly one follow-up request",
      "apps/minutely/worker.py"),
+    ("next answered at once",
+     [("    if value == \"next\" and len(S[\"waiting\"]) < WAITING_MAX:\n", "    if False:\n")],
+     "PEER_GONE after the worker stops",
+     "apps/minutely/worker.py"),
 )

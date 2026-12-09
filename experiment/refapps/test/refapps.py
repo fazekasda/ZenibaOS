@@ -250,6 +250,27 @@ def case_block():
     check(len(after) >= 2 and min(gaps) >= 60000, "later requests stay a minute apart (%r)" % (after,))
 
 
+def case_ipc():
+    h.case("minutely: the latest result over IPC, PEER_GONE after the worker stops")
+    sh = boot_minutely(selection=("peek", "minutely"))
+    run(sh, 2000)
+    press(sh, A)
+    run(sh, 50)
+    out = z.modules(FG)["main"].OUT
+    st, v = out[-1] if out else (None, None)
+    check(st == 0 and isinstance(v, dict) and sorted(v.keys()) == ["body_digest", "seq", "status", "t_mono"],
+          "the reply is {seq, status, t_mono, body_digest} (%r)" % (out,))
+    check(v is not None and v["seq"] == 1 and v["status"] == 0 and len(v["body_digest"]) == 8
+          and 0 < v["t_mono"] <= z._ticks_ms(), "one fetch done, status OK, digest and time set (%r)" % (v,))
+    press(sh, B)
+    run(sh, 50)
+    n = len(out)
+    check(sh.stop_slot(WK, z.occupant(WK)), "the worker stops")
+    run(sh, 100)
+    check(len(out) == n + 1 and out[-1][0] == ipc.PEER_GONE,
+          "a waiting request ends with PEER_GONE after the worker stops (%r)" % (out[n:],))
+
+
 case_attach()
 case_install()
 case_offline()
@@ -257,4 +278,5 @@ case_facade()
 case_offline_no_facade()
 case_rate()
 case_block()
+case_ipc()
 h.finish("refapps")
