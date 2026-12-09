@@ -136,6 +136,26 @@ def case_stop():
     check(n and n[0][3] == REQUESTED, "the worker stopped by request (%r)" % (n,))
     check(z.occupant(WK) == 0 and sh.mode == "procs" and "stopped" not in sh.reason,
           "worker stop: slot free, no error screen (%r %r)" % (sh.mode, sh.reason))
+    h.case("processes: B on a free worker slot")
+    press(sh, B)
+    check("Nothing to stop" in last_shell_text() and z.occupant(WK) == 0 and sh.mode == "procs",
+          "B on a free worker slot says Nothing to stop and changes nothing (%r)" % (last_shell_text(),))
+    h.case("processes: a refused stop reports it and changes nothing")
+    sh = boot_holder("ticker")
+    wk = z.occupant(WK)
+    open_procs(sh)
+    press(sh, DOWN)
+    real = z.stop
+    z.stop = lambda slot, gen: -1
+    try:
+        press(sh, B)
+        run(sh, 100)
+    finally:
+        z.stop = real
+    check("#%d did not stop" % wk in last_shell_text(),
+          "a refused stop says #%d did not stop (%r)" % (wk, last_shell_text()))
+    check(z.occupant(WK) == wk and sh.mode == "procs",
+          "a refused stop leaves the worker in its slot on the Processes screen (%r %r)" % (z.occupant(WK), sh.mode))
     h.case("processes: stopping the foreground stops the worker it owns")
     sh = boot_holder()
     fg = z.occupant(FG)
@@ -231,6 +251,14 @@ def case_pause_resume():
     press(sh, A)
     check(sh.mode == "procs" and "Not held" in last_shell_text(),
           "A on a running foreground keeps the Processes screen (%r)" % (sh.mode,))
+    h.case("pause/resume: A on the worker while the foreground is held resumes nothing")
+    sh, m, w, seen = hold_with_burst()
+    open_procs(sh)
+    press(sh, DOWN)
+    press(sh, A)
+    check("Select FG to resume" in last_shell_text() and z.phase(FG) == HELD,
+          "A on the worker while the foreground is held says Select FG to resume and keeps it held (%r phase %d)"
+          % (last_shell_text(), z.phase(FG)))
 
 
 def case_switch():
@@ -352,6 +380,20 @@ def case_measure():
     check(len(gone) == 4 and z.queued(FG) == 0, "after resume the client gets PEER_GONE for each request (%r)" % (gone,))
 
 
+def case_measure_bound():
+    h.case("measurements: MEASURE keeps only the last MEASURE_MAX records")
+    sh = boot_holder()
+    pm = procman()
+    del pm.MEASURE[:]
+    for i in range(20):
+        pm.measure(sh, i)
+    check(len(pm.MEASURE) == 16,
+          "measure keeps only the last 16 of 20 records, the MEASURE_MAX bound (%d kept)" % len(pm.MEASURE))
+    check(pm.MEASURE and pm.MEASURE[0]["gen"] == 4 and pm.MEASURE[-1]["gen"] == 19,
+          "measure keeps generations 4 to 19, oldest first (%r newest %r)"
+          % (pm.MEASURE[0]["gen"] if pm.MEASURE else None, pm.MEASURE[-1]["gen"] if pm.MEASURE else None))
+
+
 case_attach()
 case_display()
 case_stop()
@@ -359,4 +401,5 @@ case_latch()
 case_pause_resume()
 case_switch()
 case_measure()
+case_measure_bound()
 h.finish("procman")
