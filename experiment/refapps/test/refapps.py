@@ -390,11 +390,60 @@ def case_sleep_refused():
         undo()
 
 
+def case_facade_relaunch():
+    h.case("netapi: a relaunched worker gets the facade again while the same service is up")
+    sh = boot_minutely()
+    import zeniba_netapi as na
+
+    run(sh, 3000)
+    gen0 = z.occupant(WK)
+    check(gen0 != 0 and na.INJECTED == [gen0], "the first worker got the facade (%r)" % (na.INJECTED,))
+    check(sh.stop_slot(WK, gen0), "the worker stops")
+    sh.scan()
+    pkg = sh.catalog.get("minutely")
+    check(pkg is not None and sh.launch(pkg, "worker"), "the worker relaunches from the catalog")
+    run(sh, 3000)
+    gen1 = z.occupant(WK)
+    check(gen1 > gen0 and na.INJECTED[-1] == gen1,
+          "the relaunched worker generation got the facade (%r, gen %d)" % (na.INJECTED, gen1))
+    check(len(worker_mod().STARTS) >= 1,
+          "the relaunched worker starts a fetch after EV_NET (%r)" % (worker_mod().STARTS,))
+
+
+def case_facade_no_service():
+    h.case("netapi: no network service: nothing is handed over, the worker keeps running")
+    files = dict(BASE)
+    files.update(REF)
+    volume(files, selection=("clock", "minutely"), wifi=WIFI)
+    dev.requests[:] = []
+    import _zeniba_net
+
+    real_init = _zeniba_net.init
+
+    def refuse():
+        raise RuntimeError("no network service")
+
+    _zeniba_net.init = refuse
+    try:
+        sh = shell()
+        import zeniba_netapi as na
+
+        check(sh.svc is None, "the service failed to start (%r)" % (sh.net_note,))
+        run(sh, 3000)
+        check(na.INJECTED == [], "nothing is handed over without a service (%r)" % (na.INJECTED,))
+        check(z.occupant(WK) != 0, "the worker still runs without the facade (%r)" % (z.occupant(WK),))
+        check(dev.requests == [], "no request without a service (%r)" % (dev.requests,))
+    finally:
+        _zeniba_net.init = real_init
+
+
 case_attach()
 case_install()
 case_offline()
 case_facade()
 case_offline_no_facade()
+case_facade_relaunch()
+case_facade_no_service()
 case_rate()
 case_block()
 case_ipc()
