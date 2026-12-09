@@ -1,0 +1,299 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# ZenibaOS U03: boot selectors and the clock setting, a shell extension
+# frozen into the U03 image (docs/settings-files.md). zeniba_shell imports
+# it on an ordinary boot and calls attach(shell), which adds two launcher
+# rows in U03's range and their screens:
+#
+#   200 "Boot apps"  the foreground and the worker a boot starts, chosen
+#                    independently from catalog.foreground() and
+#                    catalog.workers(), None for either. Saved with
+#                    zeniba_settings.save(), the selection's only writer,
+#                    as Package.id. An unchanged choice writes nothing.
+#   210 "Set clock"  year, month, day, hour, minute and second, checked
+#                    here and then set with _zeniba_board.rtc_set(). An
+#                    impossible date or time never reaches the RTC.
+#
+# Everything runs on the shell's loop between run() calls. Nothing here
+# launches or stops an app: a new selection applies at the next boot or
+# start_defaults().
+import zeniba_settings
+
+ROW_BOOT = 200
+ROW_CLOCK = 210
+MODE_BOOT = "bootapps"
+MODE_CLOCK = "setclock"
+
+FIELD_FG = 0
+FIELD_WK = 1
+FIELD_SAVE = 2
+
+# (low, high) of each clock field: year, month, day, hour, minute, second.
+# The day goes to 31 in every month; valid_time() refuses what the month
+# does not have.
+RANGES = ((2000, 2099), (1, 12), (1, 31), (0, 23), (0, 59), (0, 59))
+FIELD_COLS = (0, 5, 8, 11, 14, 17)
+FIELD_WIDTH = (4, 2, 2, 2, 2, 2)
+
+LINE = 9
+WHITE = 0xFFFF
+GREY = 0x8410
+YELLOW = 0xFFE0
+RED = 0xF800
+CYAN = 0x07FF
+
+A = 0x10
+B = 0x08
+C = 0x04
+UP = 0x02
+DOWN = 0x01
+HOME = 0x20
+
+
+# ---- boot selection ----
+
+def _fold(name):
+    return None if name is None else name.lower()
+
+
+def options(catalog, role, saved):
+    """[None, Package.id, ...] for role from the scan, and the saved name
+    at the end if the scan does not offer it (missing or broken), so the
+    screen shows what is saved and keeping it writes nothing."""
+    pkgs = catalog.foreground() if role == "foreground" else catalog.workers()
+    out = [None]
+    for p in pkgs:
+        if p.id is not None and p.id not in out:
+            out.append(p.id)
+    if saved is not None and _fold(saved) not in [_fold(o) for o in out]:
+        out.append(saved)
+    return out
+
+
+def unchanged(sel, fg, wk):
+    """True when saving (fg, wk) would not change what a boot reads."""
+    if sel["foreground"] != fg or sel["worker"] != wk:
+        return False
+    if sel["source"] == zeniba_settings.SAVED:
+        return True
+    # No record at all reads as (None, None): saving that adds nothing.
+    return fg is None and wk is None and sel["reason"] == "no saved selection"
+
+
+def save_selection(fg, wk):
+    """Saves the boot selection through zeniba_settings.save() unless it is
+    unchanged. Returns (written, selection). Raises ValueError for an
+    invalid name and OSError if the private volume cannot be written; the
+    previous selection then stays in place."""
+    cur = zeniba_settings.load()
+    if unchanged(cur, fg, wk):
+        return False, cur
+    return True, zeniba_settings.save(fg, wk)
+
+
+def _name(v, none):
+    return none if v is None else v
+
+
+class BootScreen:
+    """Two independent selectors and Save. UP/DOWN move, A and B step the
+    choice forward and back, A or B on Save saves. HOME or C leaves without
+    saving."""
+
+    def __init__(self):
+        self.open(None)
+
+    def open(self, catalog):
+        import zeniba_packages as zp
+
+        self.sel = zeniba_settings.load()
+        cat = catalog if catalog is not None else zp.Catalog()
+        self.opts = (options(cat, "foreground", self.sel["foreground"]),
+                     options(cat, "worker", self.sel["worker"]))
+        self.idx = [self.opts[0].index(self.sel["foreground"]) if self.sel["foreground"] in self.opts[0] else 0,
+                    self.opts[1].index(self.sel["worker"]) if self.sel["worker"] in self.opts[1] else 0]
+        self.row = FIELD_FG
+        self.message = ""
+
+    def values(self):
+        return self.opts[0][self.idx[0]], self.opts[1][self.idx[1]]
+
+    def draw(self, sh):
+        sh.clear()
+        sh.text(2, 1, "BOOT APPS", CYAN)
+        fg, wk = self.values()
+        rows = ("FG: " + _name(fg, "none"), "WK: " + _name(wk, "none (slot free)"), "Save")
+        y = 13
+        for i, label in enumerate(rows):
+            mark = ">" if i == self.row else " "
+            sh.text(2, y, (mark + label)[:26], YELLOW if i == self.row else WHITE)
+            y += LINE
+        s = self.sel
+        y = sh.lines(y + 4, "Saved: FG %s, WK %s" % (_name(s["foreground"], "none"), _name(s["worker"], "none")),
+                     GREY, 2)
+        sh.lines(y, "UP/DOWN move. A/B change. A on Save saves. HOME leaves.", GREY, 3)
+        if self.message:
+            sh.lines(120 - 2 * LINE, self.message, YELLOW if not self.message.startswith("Not") else RED, 2)
+        sh.present()
+
+    def key(self, sh, keys):
+        if keys & (HOME | C):
+            return sh.open_launcher("")
+        if keys & UP:
+            self.row = (self.row - 1) % 3
+        elif keys & DOWN:
+            self.row = (self.row + 1) % 3
+        elif keys & (A | B):
+            if self.row == FIELD_SAVE:
+                return self.save(sh)
+            n = len(self.opts[self.row])
+            self.idx[self.row] = (self.idx[self.row] + (1 if keys & A else -1)) % n
+            self.message = ""
+
+    def save(self, sh):
+        fg, wk = self.values()
+        try:
+            written, self.sel = save_selection(fg, wk)
+        except (OSError, ValueError) as e:
+            self.message = "Not saved: %r" % (e,)
+            sh.log("boot apps not saved: %r" % (e,))
+            return False
+        if written:
+            self.message = "Saved; applies at the next boot."
+            sh.log("boot apps saved foreground=%r worker=%r" % (fg, wk))
+        else:
+            self.message = "Unchanged; nothing written."
+        return written
+
+
+# ---- clock ----
+
+def _leap(y):
+    return y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
+
+
+def month_days(y, m):
+    return 29 if m == 2 and _leap(y) else (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)[m - 1]
+
+
+def valid_time(t):
+    """True for (year, month, day, hour, minute, second) that names a real
+    moment the RTC holds: 2000-2099, a day the month has."""
+    if len(t) != 6:
+        return False
+    for v, (lo, hi) in zip(t, RANGES):
+        if not isinstance(v, int) or not lo <= v <= hi:
+            return False
+    return t[2] <= month_days(t[0], t[1])
+
+
+def time_text(t):
+    return "%04d-%02d-%02d %02d:%02d:%02d" % tuple(t[:6])
+
+
+def set_clock(board, t):
+    """Sets the RTC to t (year, month, day, hour, minute, second) with
+    rtc_set("YYYY-MM-DD HH:MM:SS"). Returns None, or why nothing was set.
+    An invalid time is refused here, before the RTC is asked."""
+    if not valid_time(t):
+        return "%s is not a valid date and time; the clock was not set." % "-".join(str(v) for v in t[:3])
+    try:
+        st = board.rtc_set(time_text(t))
+    except (ValueError, OSError) as e:
+        return "The RTC refused %s (%r)." % (time_text(t), e)
+    if st != 0:
+        return "The RTC reports status %d after the set." % st
+    return None
+
+
+class ClockScreen:
+    """The six fields of the RTC time. UP/DOWN change the field under the
+    cursor, A moves right and on the seconds sets the clock, B moves left
+    and on the year leaves. HOME leaves without setting."""
+
+    def __init__(self):
+        self.t = [2026, 1, 1, 0, 0, 0]
+        self.cur = 0
+        self.message = ""
+
+    def open(self, board):
+        try:
+            st, now = board.rtc()
+            self.t = list(now[:6]) if st == 0 and valid_time(tuple(now[:6])) else [2026, 1, 1, 0, 0, 0]
+        except Exception:  # noqa: BLE001 - a fresh default is fine to edit
+            self.t = [2026, 1, 1, 0, 0, 0]
+        self.cur = 0
+        self.message = ""
+
+    def draw(self, sh):
+        sh.clear()
+        sh.text(2, 1, "SET CLOCK", CYAN)
+        sh.text(2, 16, time_text(self.t), WHITE, 1)
+        mark = " " * FIELD_COLS[self.cur] + "^" * FIELD_WIDTH[self.cur]
+        sh.text(2, 16 + LINE, mark, YELLOW)
+        sh.lines(16 + 3 * LINE, "UP/DOWN change. A next; A on seconds sets the clock. B back. HOME leaves.",
+                 GREY, 4)
+        if self.message:
+            sh.lines(120 - 3 * LINE, self.message, RED if "not" in self.message else YELLOW, 3)
+        sh.present()
+
+    def key(self, sh, keys):
+        if keys & HOME:
+            return sh.open_launcher("")
+        lo, hi = RANGES[self.cur]
+        if keys & UP:
+            self.t[self.cur] = lo + (self.t[self.cur] - lo + 1) % (hi - lo + 1)
+        elif keys & DOWN:
+            self.t[self.cur] = lo + (self.t[self.cur] - lo - 1) % (hi - lo + 1)
+        elif keys & A:
+            if self.cur < 5:
+                self.cur += 1
+                return
+            why = set_clock(sh.board, tuple(self.t))
+            if why is None:
+                self.message = "Clock set to %s." % time_text(self.t)
+                sh.log("clock set to " + time_text(self.t))
+            else:
+                self.message = why
+                sh.log("clock not set: " + why)
+        elif keys & B:
+            if self.cur == 0:
+                return sh.open_launcher("")
+            self.cur -= 1
+
+
+# ---- attach ----
+
+_BOOT = BootScreen()
+_CLOCK = ClockScreen()
+
+
+def _open_boot(sh, keys):
+    sh.scan()
+    _BOOT.open(sh.catalog)
+    sh.open_screen(MODE_BOOT)
+
+
+def _open_clock(sh, keys):
+    _CLOCK.open(sh.board)
+    sh.open_screen(MODE_CLOCK)
+
+
+def _boot_detail(sh):
+    s = zeniba_settings.current()
+    return "Starts FG %s, WK %s" % (_name(s["foreground"], "none"), _name(s["worker"], "none"))
+
+
+def _clock_detail(sh):
+    try:
+        st, t = sh.board.rtc()
+    except Exception:  # noqa: BLE001
+        return "RTC unavailable"
+    return ("Now " + time_text(t)) if st == 0 else "The clock is not set"
+
+
+def attach(sh):
+    sh.add_screen(MODE_BOOT, _BOOT)
+    sh.add_screen(MODE_CLOCK, _CLOCK)
+    sh.add_row(ROW_BOOT, "Boot apps", _open_boot, _boot_detail)
+    sh.add_row(ROW_CLOCK, "Set clock", _open_clock, _clock_detail)

@@ -109,6 +109,16 @@
               reference
               ;
           };
+          # Task U03. The U01 image plus the boot selectors, the clock
+          # setting and the file browser.
+          setup = import ./experiment/setup {
+            inherit
+              pkgs
+              rust
+              launcher
+              reference
+              ;
+          };
         in
         {
           inherit
@@ -127,6 +137,7 @@
             usbdisk
             netconfig
             launcher
+            setup
             ;
           shell = pkgs.mkShellNoCC {
             packages = tools ++ hostTools;
@@ -151,6 +162,7 @@
         tufty2350-s05-usbdisk = project.${system}.usbdisk.image;
         tufty2350-s06-netconfig = project.${system}.netconfig.image;
         tufty2350-u01-launcher = project.${system}.launcher.image;
+        tufty2350-u03-settings = project.${system}.setup.image;
       });
       devShells = perSystem (system: {
         default = project.${system}.shell;
@@ -175,6 +187,7 @@
             usbdisk
             netconfig
             launcher
+            setup
             ;
         in
         {
@@ -197,6 +210,8 @@
           tufty2350-s06-netconfig = netconfig.check;
           launcher-host-tests = launcher.hostTests;
           tufty2350-u01-launcher = launcher.check;
+          setup-host-tests = setup.hostTests;
+          tufty2350-u03-settings = setup.check;
           tufty2350-boardtest = boardServices.check;
           # Host unit tests for the device-independent supervisor. A separate
           # native build, so the firmware package and its inputs are unchanged.
