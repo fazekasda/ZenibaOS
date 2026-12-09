@@ -14,9 +14,12 @@ host fixtures and the image audit, never from hardware.
 
 The screen has two independent selectors, foreground and worker, plus a
 Save row. Each selector lists None first, then the package ids from the
-`zeniba_packages` catalog scan, with the saved choice positioned first.
-UP/DOWN move between rows, A and B step a choice forward and back, and
-A or B on Save saves. HOME or C leaves without saving.
+`zeniba_packages` catalog scan. A saved name the scan does not offer is
+appended at the end, so the screen shows what is saved and keeping it
+writes nothing. The cursor starts on the saved choice, compared without
+regard to case, so a saved default in different case still shows as
+saved. UP/DOWN move between rows, A and B step a choice forward and
+back, and A or B on Save saves. HOME or C leaves without saving.
 
 Saving goes through `zeniba_settings.save()`, the selection's only
 writer, storing package ids. `/zeniba/selection.json` stays
@@ -43,11 +46,21 @@ checks both trust the RTC.
 ## Files (row 220)
 
 Row 220 opens a read-only view of `/system`. A folder lists folders
-first, then files with their sizes, at most 64 entries per folder,
-sorted by name. Pages of 10 rows fit the 160 x 120 panel, with a
-`page/total` footer. UP/DOWN move, A opens a folder (".." goes up), C
-goes up, HOME leaves. A on a file only says "Read-only"; nothing in the
-browser writes.
+first, then files with their sizes, the names sorted without regard to
+case. Pages of 10 rows fit the 160 x 120 panel, with a `page/total`
+footer. UP/DOWN move, A opens a folder (".." goes up), C goes up, HOME
+leaves. A on a file only says "Read-only"; nothing in the browser
+writes.
+
+The browser reads at most 64 entries per folder, in directory order,
+before sorting. The entries shown are therefore not the first ones
+alphabetically, nothing on screen says entries were dropped, and a
+package beyond the 64th entry cannot be deleted from the badge.
+
+A name that is not UTF-8 is listed with a code page 437 label, the way
+the pinned FatFs stored it. Opening or deleting such a folder shows
+"Name not readable"; deleting a package removes the non-UTF-8 files
+inside it.
 
 ### Deleting an app
 
@@ -56,12 +69,20 @@ confirmation, which lists what `affected()` reports: the slots,
 generations and reasons the stop would touch. A deletes; B, C or HOME
 keeps the package, and cancel writes nothing.
 
-`delete_package()` runs in a fixed order: refuse while `busy()`;
-`busy_begin()`; `stop_package()`; remove the folder tree; clear the
-saved selection keys that name the package; `busy_end()`. If an app does
-not stop, nothing was deleted and the busy section still closes. Every
-stop goes through `sh.stop_package()`; the task code never calls
-`_zeniba.stop` or `sh.z.stop` itself.
+`delete_package()` runs in a fixed order: refuse while `busy()`; refuse
+a package nested deeper than the depth limit, `DEPTH_MAX` (8) levels,
+with "Folder too deep" before anything is stopped; `busy_begin()`;
+`stop_package()`; remove the folder tree; clear the saved selection keys
+that name the package; `busy_end()`. Every stop goes through
+`sh.stop_package()`; the task code never calls `_zeniba.stop` or
+`sh.z.stop` itself.
+
+If an app does not stop, nothing was deleted and the busy section still
+closes. If the removal fails part-way, the apps are already stopped, some
+files may be gone, the saved selection is kept, and the screen shows
+"Delete failed: ..." with the OSError number. If saving the cleared
+selection fails after a successful removal, the same failure message is
+shown although the folder is gone; the busy section still closes.
 
 ## Interfaces used
 
@@ -86,25 +107,41 @@ one case per behavior:
 
 - attach: both modules attach and add rows 200, 210 and 220
 - boot apps: FG and WK chosen independently, None included, saved and booted
+- boot apps: a saved default in different case is shown and kept when another field is saved
 - set clock: the clock app draws the new time; an invalid time is refused
 - files: folders, sizes and pages inside the 160 x 120 panel; nothing written
 - delete: B keeps the package; files byte-identical, generations unchanged
+- delete scope: B deletes only app folders directly under /system/apps
+- delete: HOME and C both cancel the confirmation and keep the package
 - delete: A stops what affected() lists, frees the slots, removes the folder
 - delete: refused while busy(); busy_begin() held for the whole deletion
 - delete: the saved default is cleared and the next boot shows it
+- delete: a package deeper than DEPTH_MAX is refused before stopping anything
+- delete failures: stop failure keeps files and clears busy; remove failure clears busy and allows launch
+- delete: a package holding a name that is not UTF-8 lists, deletes and clears the selection
+- files: A and B on a folder whose name is not readable are refused with Name not readable
 
 The mutants each remove one behavior and must fail a designated check:
 
 | Mutant | Removes | Check it must fail |
 | --- | --- | --- |
-| Files row not registered | `add_row` for row 220 | rows in order |
+| Files row not registered | the `add_row` call for row 220 | rows in order |
 | an invalid time reaches the RTC | the `valid_time()` guard | never reaches rtc_set |
+| an unchanged choice writes anyway | the `unchanged()` guard | saving an unchanged choice writes nothing |
 | the worker selector is not saved | saving the new worker | the boot log shows the saved pair |
 | pages taller than the panel | `PAGE = 10` (13 instead) | inside the 160 x 120 panel |
 | delete without stopping the package | the `stop_package()` call | both slots are free after the delete |
 | delete not refused while busy | the `busy()` guard | refused while busy |
 | deletion without busy_begin | the `busy_begin()` call | no launch can start |
 | saved default not cleared | the `clear_selection()` call | the foreground key is cleared |
+| B deletes .. in /system/apps | the `..` exclusion (a typo'd name) | B on .. is refused |
+| a text listing of the root raises on a name that is not UTF-8 | the bytes path in `os.ilistdir()` | Files opens |
+| the unreadable-name guard is off for B | the `readable` check on B | mode stays the Files screen |
+| B deletes any folder under /system | the `path == APPS` scope | B on the /system folder assets is refused |
+| HOME does not cancel the delete confirmation | HOME among the cancel keys | HOME cancels |
+| too-deep package is not refused | the `tree_depth_ok()` check | Folder too deep |
+| busy_end skipped on failure path | the `busy_end()` in `finally` | remove failure: busy is cleared |
+| stop_package failure ignored | the stop failure return | stop failure: the package folder still exists |
 
 The fixtures add their modules to `shellkit.EXTRA`, because the boot
 unmounts the host root and the shell cannot import a module from the
@@ -116,13 +153,13 @@ before that.
 From a run on the build host, 9 December 2026:
 
 ```
-68 checks
+130 checks
 setup: ok
-mutants: 8 passed of 8
+mutants: 17 passed of 17
 setup host tests: ok
 ```
 
-Commit `1713433`, on `main` at `4618ddc`.
+Commit `b4c23eb`, based on `main` at `4618ddc`.
 
 ## Image audit
 
@@ -140,14 +177,14 @@ Commit `1713433`, on `main` at `4618ddc`.
 
 | Quantity | U01 | U03 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,566,116 B | 1,573,932 B | +7,816 B (frozen bytecode, `.rodata` +7,808, `.text` +0) |
-| Firmware partition free | | 523,220 B | |
+| Firmware partition use | 1,566,116 B | 1,574,436 B | +8,320 B (frozen bytecode, `.rodata` +8,312, `.text` +0) |
+| Firmware partition free | | 522,716 B | |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
 The audit passed 18 checks. For the image built on 9 December 2026 from
-commit `1713433`, the UF2 SHA-256 was
-`bfc2c757b404e36b1b036d6fbb3baea803665673379c7edc365132c14868496e`
-(3,148,800 bytes).
+commit `b4c23eb`, the UF2 SHA-256 was
+`d921f095b1336630a34a17b22b9b97a769ce5590ae3afefe86ad104ae3564428`
+(3,149,824 bytes).
 
 ## Commands
 
@@ -168,12 +205,21 @@ nix flake check                                            # everything
 | A real core-1 guest stopping within 3 s before the delete | untested |
 | The selection surviving a reset on the littlefs volume | untested |
 | A TLS connection after setting the clock | untested |
+| A FAT volume written by a computer with names outside ASCII | untested |
+| HOME delivered to the extension screens on the badge | untested |
+| Delete/launch serialization with real core-1 timing | untested |
 
 ## Limitations
 
 - Deletion works only for folders directly under `/system/apps`.
-- The browser reads at most 64 entries per folder and shows the first
-  ones.
+- The browser reads at most 64 entries per folder in directory order,
+  before sorting, and shows them without any notice of what was
+  dropped; a package beyond the 64th entry cannot be deleted from the
+  badge.
 - A delete that cannot stop an app changes nothing: no folder is
   removed and no key is cleared.
+- A delete that fails part-way leaves the apps stopped and some files
+  gone; the screen shows "Delete failed: ...", and the same message
+  appears if saving the cleared selection fails after the folder is
+  gone.
 - The clock cannot be set before 2000 or after 2099.
