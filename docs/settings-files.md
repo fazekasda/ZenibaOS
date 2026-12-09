@@ -82,7 +82,9 @@ closes. If the removal fails part-way, the apps are already stopped, some
 files may be gone, the saved selection is kept, and the screen shows
 "Delete failed: ..." with the OSError number. If saving the cleared
 selection fails after a successful removal, the same failure message is
-shown although the folder is gone; the busy section still closes.
+shown although the folder is gone; the busy section still closes. A read
+error while checking the folder depth also shows "Delete failed: ..."
+and stops nothing.
 
 ## Interfaces used
 
@@ -118,6 +120,7 @@ one case per behavior:
 - delete: the saved default is cleared and the next boot shows it
 - delete: a package deeper than DEPTH_MAX is refused before stopping anything
 - delete failures: stop failure keeps files and clears busy; remove failure clears busy and allows launch
+- delete failure: a read error while checking the depth shows Delete failed and stops nothing
 - delete: a package holding a name that is not UTF-8 lists, deletes and clears the selection
 - files: A and B on a folder whose name is not readable are refused with Name not readable
 
@@ -139,8 +142,12 @@ The mutants each remove one behavior and must fail a designated check:
 | the unreadable-name guard is off for B | the `readable` check on B | mode stays the Files screen |
 | B deletes any folder under /system | the `path == APPS` scope | B on the /system folder assets is refused |
 | HOME does not cancel the delete confirmation | HOME among the cancel keys | HOME cancels |
-| too-deep package is not refused | the `tree_depth_ok()` check | Folder too deep |
+| too-deep package is not refused | the `depth_ok` refusal | Folder too deep |
+| depth-walk read error not reported as Delete failed | the `try` guard around `tree_depth_ok()` | depth read error shows a Delete failed message |
 | busy_end skipped on failure path | the `busy_end()` in `finally` | remove failure: busy is cleared |
+| depth check one deeper than remove | the `DEPTH_MAX` bound, one level deeper | Folder too deep |
+| readable always True | the `readable` guard on removal | marks the name that is not UTF-8 unreadable |
+| clear_selection foreground compares exactly | the case fold on the foreground key | differently-cased saved foreground key |
 | stop_package failure ignored | the stop failure return | stop failure: the package folder still exists |
 
 The fixtures add their modules to `shellkit.EXTRA`, because the boot
@@ -153,13 +160,13 @@ before that.
 From a run on the build host, 9 December 2026:
 
 ```
-130 checks
+154 checks
 setup: ok
-mutants: 17 passed of 17
+mutants: 21 passed of 21
 setup host tests: ok
 ```
 
-Commit `b4c23eb`, based on `main` at `4618ddc`.
+Commit `958ceac`, based on `main` at `4618ddc`.
 
 ## Image audit
 
@@ -177,13 +184,13 @@ Commit `b4c23eb`, based on `main` at `4618ddc`.
 
 | Quantity | U01 | U03 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,566,116 B | 1,574,436 B | +8,320 B (frozen bytecode, `.rodata` +8,312, `.text` +0) |
-| Firmware partition free | | 522,716 B | |
+| Firmware partition use | 1,566,116 B | 1,574,484 B | +8,368 B (frozen bytecode, `.rodata` +8,360, `.text` +0) |
+| Firmware partition free | | 522,668 B | |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
 The audit passed 18 checks. For the image built on 9 December 2026 from
-commit `b4c23eb`, the UF2 SHA-256 was
-`d921f095b1336630a34a17b22b9b97a769ce5590ae3afefe86ad104ae3564428`
+commit `958ceac`, the UF2 SHA-256 was
+`05b82d12b892901cad13f25fbff3907abfa8c40001d5ea5acc8432a2427c847f`
 (3,149,824 bytes).
 
 ## Commands
