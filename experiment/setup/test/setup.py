@@ -180,8 +180,62 @@ def case_browse():
         board.text, board.present = real_text, real_present
 
 
+def to_delete(sh, name):
+    """Files, then /system/apps, then B on the folder name."""
+    open_row(sh, "Files")
+    scr = sh.screens["files"][0]
+    check(goto(sh, scr, "apps"), "/system lists apps")
+    press(sh, A)
+    check(goto(sh, scr, name), "/system/apps lists %s" % name)
+    press(sh, B)
+    check(sh.mode == "filesdel", "B on %s asks first (%r)" % (name, sh.mode))
+
+
+def case_delete_cancel():
+    h.case("delete: B keeps the package; files byte-identical, generations unchanged")
+    volume(BASE, selection=("combo", "combo"))
+    sh = shell()
+    fg, wk = z.occupant(FG), z.occupant(WK)
+    to_delete(sh, "combo")
+    text = last_shell_text()
+    check("held foreground #%d" % fg in text and "worker #%d" % wk in text,
+          "the confirmation lists affected(): the held foreground and the worker (%r)" % text)
+    d0, w0 = h.digest(h.PUBLIC), h.writes()
+    press(sh, B)
+    check(sh.mode == "files", "B returns to the browser")
+    check(h.digest(h.PUBLIC) == d0 and h.writes() == w0, "cancel leaves the files byte-identical")
+    check(z.occupant(FG) == fg and z.occupant(WK) == wk and z.phase(FG) == HELD,
+          "cancel leaves the generations unchanged and the foreground held")
+
+
+def case_delete_confirm():
+    h.case("delete: A stops what affected() lists, frees the slots, removes the folder")
+    volume(BASE, selection=("combo", "combo"))
+    sh = shell()
+    fg, wk = z.occupant(FG), z.occupant(WK)
+    to_delete(sh, "combo")
+    press(sh, A)
+    check(sh.mode == "launcher" and sh.reason == "Deleted combo", "the launcher says Deleted combo (%r)" % sh.reason)
+    check(z.occupant(FG) == 0 and z.occupant(WK) == 0, "both slots are free after the delete")
+    nf = [n for n in sh.notices if n[0] == 2 and n[1] == FG and n[2] == fg]
+    nw = [n for n in sh.notices if n[0] == 2 and n[1] == WK and n[2] == wk]
+    check(nf and nf[0][3] == 1 and nw and nw[0][3] == 1, "both stopped by request (%r %r)" % (nf, nw))
+    try:
+        os.stat("/system/apps/combo")
+        gone = False
+    except OSError:
+        gone = True
+    check(gone, "the folder is removed")
+    check(sh.catalog.get("combo") is None and sh.catalog.get("clock") is not None, "scan() drops combo only")
+    check(select(sh, "Storage and recovery"), "recovery row listed")
+    press(sh, A)
+    check(sh.mode == "recovery", "recovery still opens")
+
+
 case_attach()
 case_boot_selectors()
 case_clock()
 case_browse()
+case_delete_cancel()
+case_delete_confirm()
 h.finish("setup")

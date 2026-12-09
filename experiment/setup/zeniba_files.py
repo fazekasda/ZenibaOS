@@ -153,13 +153,111 @@ class FilesScreen:
 
 
 def ask_delete(sh, name):
-    """Step 3: deletion arrives in step 4."""
-    _FILES.message = "Read-only"
+    """Opens the delete confirmation for the folder APPS/name."""
+    _DELETE.pkg_id = name
+    _DELETE.affected = sh.affected(name)
+    _DELETE.message = ""
+    sh.open_screen(MODE_DELETE)
+
+
+# ---- deletion ----
+
+def remove_tree(path, depth=0):
+    """Removes path and everything under it. Raises OSError on failure."""
+    if depth > DEPTH_MAX:
+        raise OSError(36, "too deep")
+    for e in list(os.ilistdir(path)):
+        name = e[0]
+        if name in (".", ".."):
+            continue
+        p = path + "/" + name
+        if e[1] & S_IFDIR:
+            remove_tree(p, depth + 1)
+        else:
+            os.remove(p)
+    os.rmdir(path)
+
+
+def clear_selection(pkg_id):
+    """Clears each saved boot selection key (foreground, worker) that names
+    pkg_id, as FAT compares names. Returns True if it wrote."""
+    sel = zeniba_settings.load()
+    if sel["source"] != zeniba_settings.SAVED:
+        return False
+    key = pkg_id.lower()
+    fg, wk = sel["foreground"], sel["worker"]
+    nfg = None if fg is not None and fg.lower() == key else fg
+    nwk = None if wk is not None and wk.lower() == key else wk
+    if (nfg, nwk) == (fg, wk):
+        return False
+    zeniba_settings.save(nfg, nwk)
+    return True
+
+
+def delete_package(sh, pkg_id):
+    """Stops and deletes the package folder APPS/pkg_id, in this order:
+    refuse while busy(); busy_begin(); stop_package(); remove the folder;
+    clear the saved selection keys; busy_end(). Returns None once deleted,
+    or why nothing was deleted."""
+    if sh.busy():
+        return "Busy; try again"
+    sh.busy_begin()
+    try:
+        if not sh.stop_package(pkg_id):
+            return "An app did not stop; nothing was deleted."
+        remove_tree(APPS + "/" + pkg_id)
+        clear_selection(pkg_id)
+    except OSError as e:
+        return "Delete failed: %d" % (e.args[0] if e.args else 0)
+    finally:
+        sh.busy_end()
+    return None
+
+
+class DeleteScreen:
+    """Lists what stops first. A deletes, B, C or HOME keeps the package."""
+
+    def __init__(self):
+        self.pkg_id = None
+        self.affected = []
+        self.message = ""
+
+    def draw(self, sh):
+        sh.clear()
+        sh.text(2, 1, ("Delete %s?" % self.pkg_id)[:COLS], YELLOW)
+        y = 13
+        if self.affected:
+            sh.text(2, y, "Stops first:", WHITE)
+            y += LINE
+            for _slot, gen, why in self.affected[:4]:
+                sh.text(2, y, ("  %s #%d" % (why, gen))[:COLS], WHITE)
+                y += LINE
+        else:
+            sh.text(2, y, "Nothing of it is running.", GREY)
+            y += LINE
+        sh.lines(y + 4, "A: delete. B: keep it.", GREY, 2)
+        if self.message:
+            sh.lines(FOOT - LINE, self.message, RED, 2)
+        sh.present()
+
+    def key(self, sh, keys):
+        if keys & A:
+            why = delete_package(sh, self.pkg_id)
+            if why is None:
+                sh.log("deleted package %s" % self.pkg_id)
+                _FILES.load(APPS)
+                return sh.open_launcher("Deleted %s" % self.pkg_id)
+            self.message = why
+            sh.log("delete of %s refused: %s" % (self.pkg_id, why))
+        elif keys & (B | C | HOME):
+            _FILES.message = "Kept"
+            sh.open_screen(MODE_FILES)
 
 
 # ---- attach ----
 
 _FILES = FilesScreen()
+_DELETE = DeleteScreen()
 
 
 def _open(sh, keys):
@@ -169,4 +267,5 @@ def _open(sh, keys):
 
 def attach(sh):
     sh.add_screen(MODE_FILES, _FILES)
+    sh.add_screen(MODE_DELETE, _DELETE)
     sh.add_row(ROW_FILES, "Files", _open, "Browse /system.")

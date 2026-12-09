@@ -21,4 +21,8 @@ MUTANTS = (
      [("PAGE = 10\n", "PAGE = 13\n")],
      "inside the 160 x 120 panel",
      "zeniba_files.py"),
+    ("delete without stopping the package",
+     [("        if not sh.stop_package(pkg_id):\n", "        if False:\n")],
+     "both slots are free after the delete",
+     "zeniba_files.py"),
 )
