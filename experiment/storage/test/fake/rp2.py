@@ -13,10 +13,26 @@ from _zeniba_flash import STORAGE_OFFSET, STORAGE_BYTES
 # Sleeping also releases the unix port's GIL, so a thread standing in for
 # core 1 runs inside a save as it would on the badge.
 OP_US = 300
+# The thread standing in for core 1 (zeniba_s02.Alloc: started, done, stop,
+# loops), or None. A busy host can leave that thread unscheduled for longer
+# than a whole save, which the badge's core 1 never is. After each operation
+# the fake waits, at most CORE1_WAIT_US, until a running stand-in has made
+# one more iteration. It never adds iterations: a thread that never started
+# or stopped is not waited for, and one that stalls still shows none.
+core1 = None
+CORE1_WAIT_US = 50000
 
 
 def _op_time():
+    c = core1
+    l0 = c.loops if c is not None else 0
     time.sleep_us(OP_US)
+    if c is None:
+        return
+    end = time.ticks_add(time.ticks_us(), CORE1_WAIT_US)
+    while (c.started and not c.done and not c.stop and c.loops == l0
+           and time.ticks_diff(end, time.ticks_us()) > 0):
+        time.sleep_us(50)
 
 SECTOR = 4096
 FLASH_BYTES = 0x1000000
@@ -55,6 +71,8 @@ interrupt = {"after": -1, "exc": None, "hits": 0}
 
 
 def reset():
+    global core1
+    core1 = None
     FLASH[:] = b"\xff" * TOTAL
     for k in counts:
         counts[k] = 0

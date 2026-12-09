@@ -279,7 +279,7 @@ def settings_text(n, pad=None):
 
 
 def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=None, pump_ms=20000, gc_every=200,
-         long_saves=3, long_bytes=131072, clock=None, alloc=None):
+         long_saves=3, long_bytes=131072, clock=None, alloc=None, core1_start_ms=500):
     if board is None:
         import _zeniba_board as board
     if flash is None:
@@ -305,6 +305,12 @@ def main(saves=50, board=None, flash=None, net=None, net_config=None, thread=Non
     if alloc is None:
         alloc = Alloc(gc_every)
     thread.start_new_thread(alloc.run, ())
+    # A save window opened before core 1 runs measures nothing. On the badge
+    # core 1 starts within microseconds; a host thread may wait for a busy
+    # scheduler. A core 1 that never starts still fails below.
+    end = time.ticks_add(time.ticks_ms(), core1_start_ms)
+    while not alloc.loops and not alloc.done and time.ticks_diff(end, time.ticks_ms()) > 0:
+        time.sleep_ms(1)
     dl = None
     if net is not None:
         dl = Download(net, clock, net_config.get("size", 1048576), net_config.get("interval_ms", 20),

@@ -132,6 +132,8 @@ def run(name, **kw):
     kw.setdefault("thread", _thread)
     kw.setdefault("net_config", {"size": SIZE, "interval_ms": 0})
     kw.setdefault("flash", Flash())
+    # The fake flash waits for this core 1 stand-in to iterate (fake/rp2.py).
+    kw["alloc"] = rp2.core1 = zeniba_s02.Alloc(kw.pop("gc_every", 200))
     try:
         return zeniba_s02.main(saves=6, pump_ms=8000, long_saves=1, long_bytes=16384, **kw)
     finally:
