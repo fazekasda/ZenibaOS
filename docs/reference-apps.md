@@ -1,0 +1,334 @@
+# Reference apps and power states (U04)
+
+Two reference apps and two launcher rows. The apps are ordinary V1 apps,
+installed over USB, not frozen into the image. The foreground app
+`apps/clock` draws the RTC time and needs no network. The worker
+`apps/minutely` fetches one HTTPS URL at most once per monotonic minute
+through the network facade and serves the latest result over IPC. Row 300
+"Screen off" blanks the panel while the apps keep running. Row 310 "Sleep"
+stops both apps, ends every transfer and leaves the link, then blanks the
+panel. `zeniba_netapi` and `zeniba_power`, the modules behind the facade and
+the two rows, are shell extensions frozen into the U04 image beside
+`zeniba_shell.py`. No badge has run this: everything below comes from the
+host fixtures and the artifact audit.
+
+## Installing the apps
+
+Put `apps/clock` and `apps/minutely` into the badge's `apps/` folder over
+USB disk mode (row 200), eject, and boot. Each folder needs an `app.json`:
+the clock's names no worker, the worker's names the worker and its service
+(`{"name": "Minutely", "worker": "worker.py", "service": "minutely"}`).
+Then choose them under "Boot apps" (U03), which saves the selection to
+`/zeniba/selection.json`, or pick them per boot in the launcher. The host
+test copies the two apps this way and checks the installed worker is
+byte-identical to the repository's.
+
+The clock needs no network: it draws and repeats with or without Wi-Fi. The
+worker's fetch needs Wi-Fi, so `wifi.json` must name a network, and the
+HTTPS server's certificate is validated against the trust anchor
+`/system/ca.der`, which the shell reads once when the network starts
+(`zeniba_shell.py:130`). Without the anchor the shell still joins and the
+transfer fails certificate validation, which the worker records as status
+`-1`.
+
+## The clock
+
+The whole app is `apps/clock/main.py`, 41 lines.
+
+- `draw()` reads the RTC with `b.rtc()` (line 16). When the status is
+  unset (`st != 0`) it prints "clock not set" (line 19) and records no
+  time.
+- Otherwise it prints `HH:MM:SS` from the RTC's hour, minute and second
+  fields and a date line with the weekday name (lines 22-24).
+- `start()` draws once and re-arms `tick()` with `z.after(1000, tick,
+  1000)`, so the time is redrawn every second (lines 34-36).
+- `on_event()` redraws on `EV_RESUMED`, `0x4202`, the event the shell posts
+  after a Home hold ends and the foreground comes back (lines 10, 39-41).
+
+There is no failure path to describe: the app never touches the network,
+and an unset RTC is the only error state and is drawn as text.
+
+## The minutely worker
+
+The state machine is `apps/minutely/worker.py`. The constants at lines
+13-16 are the limits: `URL = "https://example.com/"`, `PERIOD_MS = 60000`,
+`POLL_MS = 5000`, `WAITING_MAX = 4`.
+
+- **start** (lines 84-86): registers the IPC service "minutely" with
+  `on_request` and schedules `tick` every `POLL_MS` = 5000 ms.
+- **EV_NET** (`0x4E10`, lines 90-94): the facade arrived in this
+  instance's module cache as `zeniba_net`. The worker imports it from its
+  own cache, keeps it, and calls `fetch()` once immediately. Before this
+  event the worker has no network handle; `fetch()` returns without doing
+  anything while it is `None` (line 33). Nothing is requested offline.
+- **tick** (lines 80-81): calls `fetch()` on each 5-second pass.
+- **fetch** (lines 29-44): starts one request only if the facade is here,
+  no transfer is in flight (`S["t"] is None`), and `due()` says at least
+  `PERIOD_MS` = 60000 ms passed since the last start, measured with
+  `ticks_diff` on the service's monotonic clock (lines 23-26). The first
+  fetch after EV_NET is always due. A start records its time in `S["last"]`
+  and in `STARTS`, resets the digest and size, and calls `net.open(URL)`.
+  If `open()` raises, for a server that refuses or a link already down, the
+  worker keeps no handle and calls `finish(-1, now)`: the reply carries
+  status `-1` and the next attempt can only happen a minute later, because
+  `S["last"]` was already set. Missed minutes add nothing: the rate rule
+  measures from the last start, not from the last scheduled minute.
+- **EV_READABLE** (`0x4E01`, lines 95-96): `read()` pulls the body in
+  256-byte `readinto` chunks until the stream is empty (lines 47-60). Each
+  byte folds into a rolling 32-bit digest, `d = (d * 31 + byte) &
+  0xFFFFFFFF` (lines 56-59), and `S["size"]` counts the bytes.
+- **EV_END** (`0x4E02`, lines 97-105): reads the last bytes, takes
+  `result()`, closes the transfer and calls `finish()` with the service's
+  end code, or `-1` when the end code is `None` (line 105).
+- **finish** (lines 63-70): bumps `LATEST["seq"]`, records the status, the
+  monotonic time and the digest as an 8-digit hex string, then replies to
+  every waiting "next" client with a copy of `LATEST`.
+
+The IPC service "minutely" answers two values (lines 73-77). "latest" is
+answered at once with a copy of `LATEST`, which starts as `{seq: 0, status:
+-1, t_mono: 0, body_digest: ""}` (line 19) and after a completed fetch is
+`{seq, status, t_mono, body_digest}`. `body_digest` is the rolling 32-bit
+fold of the body, not a cryptographic hash; it detects that the bytes
+changed, nothing more. "next" parks the request id in a waiting list and is
+answered at the next `finish()`. The list is capped at `WAITING_MAX` = 4: a
+fifth "next" while four wait gets the current `LATEST` at once instead of
+parking. If the worker stops while a client waits, the unanswered request
+ends with `PEER_GONE`, which the host test checks.
+
+To point the worker at another server, edit `URL` at `worker.py:13` in the
+copy installed on the badge's `apps/minutely` folder and reset. It is a
+constant in the app, not a setting; U04 adds no settings keys.
+
+## The network facade
+
+`experiment/refapps/zeniba_netapi.py` is frozen into the image. A worker
+sees only its own module cache, so system code hands it the network: the
+facade is put into the worker's cache as `zeniba_net` and the worker is
+told with `EV_NET`, `0x4E10`. The worker must not touch the network before
+the event arrives.
+
+The hand-over (`hand_over`, lines 63-81) runs five checks before it acts,
+and each loop pass re-runs them:
+
+1. a worker process exists (`sh.procs[WORKER]`);
+2. the shell's network service exists and the runtime runs (`sh.svc`,
+   `sh.runtime`);
+3. this (generation, service) pair has not already been handed the facade
+   (lines 69-70), so a restart or a new service after quiesce and
+   `start_defaults()` gets it again;
+4. the worker slot still holds that generation and its phase is
+   `PHASE_RUNNING` = 2 (line 71), so a facade never lands in a worker that
+   was stopped or has not returned from `start()`;
+5. the worker's module cache exists (lines 73-75).
+
+Then it installs `Facade(sh.svc)` as `"zeniba_net"` in the cache and posts
+`EV_NET` to that generation (lines 76-77). Every injection is recorded in
+`INJECTED` (line 79). If any check fails nothing is handed over and no
+request can happen: an offline clock-only boot injects nothing, which a
+host test checks.
+
+The hand-over runs from the "step" hook, not only from "started" (lines
+83-86). At boot the shell starts the saved worker before `start_network()`
+creates the service, so the "started" notice arrives while `Shell.svc` is
+still `None`. The step hook is re-evaluated every loop pass, so the facade
+lands as soon as both sides exist, in any order.
+
+The `Facade` (lines 29-60) is what the worker sees of the network service:
+
+- `open(url, deadline_ms=DEADLINE_MS, idle_ms=IDLE_MS)` queues a GET owned
+  by the calling instance with `buffer=BUFFER` and returns its Transfer.
+  The limits are `DEADLINE_MS` = 60000 and `IDLE_MS` = 15000 (lines 21-22),
+  `BUFFER` = 1024 (line 23).
+- `transfer(tid)`, `end_id(arg)` and `end_code(arg)` decode the event
+  arguments the service posts.
+- `ticks_ms()` and `ticks_diff(a, b)` expose the service's monotonic clock,
+  which is what the worker's rate rule measures with.
+
+The event numbers the facade posts are `EV_NET` = `0x4E10` (line 20),
+`EV_READABLE` = `0x4E01` and `EV_END` = `0x4E02`, taken from
+`zeniba_net` and mirrored on the class (lines 33-36, and
+`worker.py:10-12`).
+
+## Screen off (row 300)
+
+Row 300 "Screen off" (`zeniba_power.py:108`). Choosing it runs `blank()`
+(lines 64-70): `resume()` returns a foreground that Home had held, the
+"blank" screen opens, and the backlight goes to 0. The apps keep running
+and their transfers complete: the screen-off host test completes a fetch
+while the backlight stays at 0.
+
+The blank screen receives every press, HOME included. The first press turns
+the backlight to `BACKLIGHT_ON` = 255 and gives the display back:
+`resume()` to the held foreground, or the launcher when nothing can be
+resumed (lines 47-52). That press is consumed by the blank screen and never
+delivered to the app, so the foreground does not see the wake.
+
+Failure handling is small on purpose: `sh.board.backlight()` is wrapped so
+an exception is logged and not raised, because a dark panel is not worth a
+crash (lines 35-39).
+
+## Sleep (row 310)
+
+Row 310 "Sleep" (`zeniba_power.py:109`). Choosing it runs `sleep()` (lines
+73-84). First `sh.quiesce()`: both slots stopped and verified empty, every
+transfer ended, the link left. If quiesce fails, nothing sleeps: the shell
+shows the message "An app did not stop", the row returns `False` and the
+backlight stays on (lines 75-79). A host test pins a worker that does not
+stop and checks sleep is refused.
+
+When quiesce succeeds, the "sleep" screen opens, the backlight goes to 0,
+and each loop pass waits `SLEEP_POLL_MS` = 15 ms longer through the step
+hook `slow_poll()` (lines 98-101), so input is polled slower while asleep.
+The 15 ms sits under the shell's 20 ms slow-hook warning (line 29). While
+asleep no timer fires a request: the host test runs two virtual minutes and
+sees no new request and every pass wait exactly `SLEEP_POLL_MS`.
+
+Any press wakes (lines 60-61, 87-95): the backlight goes to 255, the
+launcher opens, and `start_defaults()` starts the saved worker and
+foreground with higher generations and joins the network again. The new
+worker gets the facade again and fetches again, which the host test checks
+against `INJECTED`. The code does not check whether a restart succeeds:
+`wake()` calls `start_defaults()` and returns, so a wake that cannot
+restart an app leaves the launcher up with no error path in this module.
+
+This is software sleep only. The MCU's dormant modes are not used in V1
+(line 21): the core keeps running and only the polling slows.
+
+## Host tests
+
+```
+nix build .#checks.x86_64-linux.refapps-host-tests
+```
+
+The fixtures run the real Rust supervisor through `_zsv` against the
+repository's apps and the two frozen modules. Only the C adapter and the
+network device are Python stand-ins. The network stand-in
+(`experiment/refapps/test/fake/zeniba_net_device.py`) overlays the
+launcher's radio stand-in with a scripted HTTPS server on the virtual
+clock: every connection is one GET, and `HTTP["delay_ms"]` after
+`connect()` is when the response arrives, with status `HTTP["status"]` and
+body `HTTP["body"]` (lines 12-14). `requests` records the virtual time of
+each connect. No socket, DNS or TLS runs, so the tests say nothing about a
+real radio.
+
+The eleven cases, one line each:
+
+- attach: both extensions attach and rows 300 and 310 list in order;
+- install: the apps copied in USB disk mode, ejected, and an ordinary boot
+  finds them, with the installed worker byte-identical;
+- clock-only boot offline: no `wifi.json`, the worker slot stays free, no
+  join, the link stays off and the clock keeps drawing;
+- netapi: `zeniba_net` arrives with EV_NET once the worker runs and the
+  service exists, exactly once, and the transfer ends OK;
+- clock-only boot offline: no facade handed out and no request made;
+- minutely: at most one request per monotonic minute over 10 virtual
+  minutes, starts at least 60000 ms apart;
+- minutely: a 3-minute block produces exactly one follow-up request, and
+  later requests stay a minute apart;
+- minutely: the latest result over IPC as `{seq, status, t_mono,
+  body_digest}`, and a waiting "next" ends with `PEER_GONE` after the
+  worker stops;
+- screen off across a fetch: the transfer completes with the backlight at 0
+  until a press, and the wake press is consumed;
+- sleep: both slots free, no transfers, the link left, backlight 0, no
+  timers, no requests while asleep, and wake restarts with higher
+  generations and a fresh facade;
+- sleep: refused while a slot does not stop.
+
+Eight mutants (`experiment/refapps/test/refapps_mutants.py`), each a
+one-line deletion that a check must catch:
+
+| Mutant | What it removes | Check that must fail |
+| --- | --- | --- |
+| Sleep row not registered | the `add_row` for row 310 | rows in order |
+| facade handed over without the start event | the `post` of EV_NET | the worker's transfer ends OK |
+| no minute limit | the `PERIOD_MS` test in `due()` | at most 10 requests in 10 virtual minutes |
+| missed minutes replayed | coalescing, `S["last"]` steps by `PERIOD_MS` instead of jumping to now | exactly one follow-up request |
+| next answered at once | the waiting list for "next" | PEER_GONE after the worker stops |
+| wake press delivered to the app | the press consumption on the blank screen | the wake press is consumed |
+| sleep ignores a failed quiesce | the refusal when quiesce fails | sleep refused while a slot does not stop |
+| wake without start_defaults | the restart of the saved apps | wake restarts the saved apps with higher generations |
+
+### Results
+
+From a run on the build host, 9 December 2026, from commit `2961a28`:
+
+```
+51 checks
+refapps: ok
+mutants: 8 passed of 8
+refapps host tests: ok
+```
+
+## Image audit
+
+`nix build .#checks.x86_64-linux.tufty2350-u04-refapps` runs
+`experiment/refapps/audit.py` against the built image and the U01 launcher
+image it extends:
+
+- identity: the UF2 version string names the U04 image and the ELF's board
+  name is "Pimoroni Tufty 2350 (ZenibaOS U04 refapps)", not U01's;
+- layout: `experiment/storage/layout.py` on both images, and frozen
+  bytecode growth of at most `GROWTH_MAX` = 65536 bytes;
+- the frozen code is the tested source: `zeniba_netapi.py`,
+  `zeniba_power.py` and `zeniba_shell.py` are frozen module names, and
+  every string constant of the two new modules and of `zeniba_shell.py` is
+  in the image;
+- nothing else changed: no function changed size against U01 with an empty
+  allowlist, no function was added, and static SRAM is U01's.
+
+The apps are not in the image. `experiment/refapps/default.nix` freezes
+only `zeniba_netapi.py`, `zeniba_power.py` and U01's `zeniba_shell.py`
+beside the launcher, and the build compares the frozen `zeniba_shell.py`
+byte for byte with U01's; `apps/clock` and `apps/minutely` reach a badge
+only through USB disk mode.
+
+For the image built on 9 December 2026 from commit `2961a28` (the audit
+step of this task), the UF2 SHA-256 was
+`3c467f46366cd00995dcb07ca0837fd1f9860ac093eced067e30d82cafe70608`
+(3,138,048 bytes) and the audit passed 18 checks. The growth is 2,512 bytes
+of frozen bytecode, all of it `.rodata` (+2,504 bytes, `.text` unchanged):
+
+| Quantity | U01 | U04 | Change |
+| --- | --- | --- | --- |
+| Firmware partition use | 1,566,116 B | 1,568,628 B | +2,512 B (frozen bytecode) |
+| Firmware partition free | 531,036 B | 528,524 B | -2,512 B |
+| Static SRAM | 229,976 B | 229,976 B | 0 |
+
+## Commands
+
+```sh
+nix build .#tufty2350-u04-refapps                         # image; fails on a layout violation
+nix build .#checks.x86_64-linux.refapps-host-tests        # app, facade and power fixtures, mutants
+nix build .#checks.x86_64-linux.tufty2350-u04-refapps     # artifact audit against U01
+nix flake check                                           # everything
+```
+
+## What still needs a badge
+
+No badge has run any of this. Every row below is open:
+
+| Question | Status |
+| --- | --- |
+| A real USB copy of the two apps and eject on a host computer | Not run; the fixture's host write mounts the raw partition on the build host |
+| HTTPS to a real server with `/system/ca.der` and a set clock | Not run; the stand-in has no socket, DNS or TLS |
+| One request per monotonic minute over an hour on the real clock | Not run; the fixture spans 10 virtual minutes and a 3-minute block |
+| The transfer completing with the backlight off | Not run; the fixture blanks with the stand-in radio |
+| Current draw asleep versus awake | Not measured |
+| Wake latency, and higher generations, on the badge | Not run |
+| The panel staying dark while the foreground draws | Not run; the fixture watches the stand-in's backlight level |
+
+## Limitations
+
+- One transfer at a time per worker: `fetch()` returns while a transfer is
+  in flight (`worker.py:33`), so a slow server delays the next minute's
+  request instead of overlapping it.
+- The URL is a constant in the installed app (`worker.py:13`). Changing it
+  means editing the file on the badge; U04 adds no settings keys.
+- Software sleep only: the MCU's dormant modes are not used in V1
+  (`zeniba_power.py:21`), so sleep saves the panel and the radio, not the
+  core.
+- The body digest is a rolling 32-bit fold (`worker.py:56-59`), not a
+  cryptographic hash. It detects change, not tampering.
+- "next" waits are capped at `WAITING_MAX` = 4 (`worker.py:16`). A fifth
+  caller is answered with the current result at once rather than parked.
