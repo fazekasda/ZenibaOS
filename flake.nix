@@ -109,6 +109,15 @@
               reference
               ;
           };
+          # Task U02. The U01 image plus the process manager and the Home hook.
+          procman = import ./experiment/procman {
+            inherit
+              pkgs
+              rust
+              launcher
+              reference
+              ;
+          };
           # Task U03. The U01 image plus the boot selectors, the clock
           # setting and the file browser.
           setup = import ./experiment/setup {
@@ -137,6 +146,7 @@
             usbdisk
             netconfig
             launcher
+            procman
             setup
             ;
           shell = pkgs.mkShellNoCC {
@@ -162,6 +172,7 @@
         tufty2350-s05-usbdisk = project.${system}.usbdisk.image;
         tufty2350-s06-netconfig = project.${system}.netconfig.image;
         tufty2350-u01-launcher = project.${system}.launcher.image;
+        tufty2350-u02-procman = project.${system}.procman.image;
         tufty2350-u03-settings = project.${system}.setup.image;
       });
       devShells = perSystem (system: {
@@ -187,6 +198,7 @@
             usbdisk
             netconfig
             launcher
+            procman
             setup
             ;
         in
@@ -210,6 +222,8 @@
           tufty2350-s06-netconfig = netconfig.check;
           launcher-host-tests = launcher.hostTests;
           tufty2350-u01-launcher = launcher.check;
+          procman-host-tests = procman.hostTests;
+          tufty2350-u02-procman = procman.check;
           setup-host-tests = setup.hostTests;
           tufty2350-u03-settings = setup.check;
           tufty2350-boardtest = boardServices.check;
