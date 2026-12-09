@@ -69,12 +69,24 @@ B on a package while a worker runs shows "Worker slot busy". Stopping a worker i
 | Item | Action |
 | --- | --- |
 | Retry the app volume | `zeniba_recovery.retry()`. On success the launcher opens. |
-| USB disk mode | Stops both slots if the runtime is up, then `zeniba_disk.request()` |
-| Format the app volume | A confirmation screen, then `zeniba_recovery.format_public()`. Private settings are kept. |
+| USB disk mode | The [stop](#stopping-before-format-and-disk-mode), then `zeniba_disk.request()` |
+| Format the app volume | A confirmation screen, the [stop](#stopping-before-format-and-disk-mode), then `zeniba_recovery.format_public()`. Private settings are kept. |
 | Format settings volume | The same for the private volume |
 | Open the launcher | The launcher, with whatever the public volume offers |
 
 The confirmation screen erases only after three presses of B. Any other button cancels and writes nothing. In a disk-mode boot the menu leaves out retry, disk mode and the app volume format, because the USB host owns the public volume.
+
+### Stopping before format and disk mode
+
+S03 formats the public volume and S05 releases it only after every guest has stopped and every public file is closed. Recovery can be reached from the launcher while a worker and a held foreground still run, so both the app volume format and USB disk mode, from the launcher or from recovery, first go through `Shell.stop_guests()`:
+
+1. If the runtime is up, it asks the supervisor to stop both slots and runs the dispatchers for up to 3,000 ms (`STOP_MS`) until both are empty.
+2. Only if both slots are empty does it shut the network service down (`Service.shutdown()`, which ends every transfer and leaves the association). The network stays off until the next reset.
+3. It returns whether both slots are empty.
+
+If a slot is still occupied after 3,000 ms, for example because a callback never returns, nothing touches the volume. The format is refused with "An app did not stop, so nothing was erased." on the recovery screen. Disk mode is refused before `zeniba_disk.request()` releases the volume, with "An app did not stop; USB disk mode was refused.", and the badge does not reset. The app that did not stop and the network keep running, and RESET clears them.
+
+Without a runtime, for example in recovery reached at boot or after a boot with no saved apps, no guest can run. The stop then only shuts down a network service that the boot started, and the format or disk mode goes ahead. Formatting the settings volume needs no stop: guests do not open the private volume.
 
 **USB disk mode.** "USB DISK MODE" with the instructions. The screen is drawn before `zeniba_disk.run()` exports the volume. After the eject it says "Drive ejected; restarting".
 
@@ -123,11 +135,15 @@ A guest that spawns an owned worker by app reference gets whatever the reference
 - **Listing.** 21 packages and the two system rows. Tags `FG`, `WK` and `FG+WK`. An e-paper package and an invalid manifest are marked and explained, and A on the e-paper package launches nothing. Twelve more packages each launch from the launcher and draw their own name, so more than eight distinct packages are registered after `run()`. The boot worker stays the same instance throughout, and B on a second worker is refused while it runs.
 - **Recovery and disk mode.** A public volume with an erased boot sector opens recovery with no runtime, launch or radio. One B on the format confirmation writes nothing, another button cancels. "USB disk mode" releases the public volume and requests one disk-mode reset. The next boot, a disk-mode boot, draws the disk screen and exports the volume with no runtime started.
 - **Disk mode from the launcher.** Both slots are free before the reset is requested.
+- **Format from the launcher.** With the clock, Ticker and a joined network running, Home, "Storage and recovery" and the three-press format. When `zeniba_volumes.format_public()` is first called, both slots are free, the network service has left the association and nothing has been written. The launcher opens on the new volume with nothing restarted.
+- **Format refused.** The same, with the worker's stop never completing. No `format_public()` call, no write and a byte-identical public partition. Recovery says nothing was erased, the volume stays mounted, and the worker and network keep running.
+- **Disk mode refused.** "USB disk mode" from the launcher with the worker's stop never completing: no reset requested, the volume still mounted, the refusal on screen and the worker still running.
+- **Disk mode from recovery without a runtime.** After a boot with no saved apps and a saved network, the launcher, "Storage and recovery", then "USB disk mode". The network service is shut down before the one disk-mode reset.
 - **Gesture.** C held starts nothing and opens recovery, from which the launcher opens and the clock launches with no worker.
 - **Wi-Fi.** With a saved network and an association that takes 2 s, the service is created and the join starts after the foreground runs. The selection is read before the launch. The clock ticks while joining, the link comes up after 2 s, and both apps keep running. With a network that never answers, the join fails at the service's 30 s deadline and the clock draws at least 30 different times meanwhile.
 - **Format.** Three presses of B format a public volume whose boot sector is zero. Nothing is written after one or two. The launcher opens and the private partition is byte-identical.
 
-[`run.py`](../experiment/launcher/test/run.py) then builds 14 mutants, each removing one safeguard from a copy of `zeniba_shell.py`. Each must fail a check that names its reason: foreground before worker, Wi-Fi before the foreground, disk boot not checked first, gesture ignored, unusable volume not sent to recovery, failed foreground keeping the display, a skipped worker ending the boot, launches using only the boot registration, registration not waiting out a pending launch, disk mode without stopping the apps, an incompatible package launched, Home not latched, format after one press, and a worker's stop reason dropped.
+[`run.py`](../experiment/launcher/test/run.py) then builds 18 mutants, each removing one safeguard from a copy of `zeniba_shell.py`. Each must fail a check that names its reason: foreground before worker, Wi-Fi before the foreground, disk boot not checked first, gesture ignored, unusable volume not sent to recovery, failed foreground keeping the display, a skipped worker ending the boot, launches using only the boot registration, registration not waiting out a pending launch, disk mode without stopping the apps, format without stopping the apps, format with a slot still occupied, disk mode with a slot still occupied, recovery's disk mode without the stop, an incompatible package launched, Home not latched, format after one press, and a worker's stop reason dropped.
 
 The supervisor's own tests add `launch_pending_covers_every_unacknowledged_launch`: reserved, handed out and acknowledged launches, a failed start, a replacement queued behind its stopping foreground and owned worker, and a Home hold. `runtime-host-abi` checks the exported function around a launch and its acknowledgement.
 
@@ -140,8 +156,8 @@ The `_zeniba` stand-in is Python, not `zeniba_runtime.c`. Its register rule mirr
 From a run on the build host, 9 December 2026:
 
 ```
-shell: 127 checks, ok
-mutants: 14 of 14 fail the fixture
+shell: 150 checks, ok
+mutants: 18 of 18 fail the fixture
 u01 host tests: ok
 supervisor-tests: 38 passed
 runtime-host-abi: host_supervisor ok (launch_pending checks included)
@@ -163,12 +179,12 @@ runtime-host-abi: host_supervisor ok (launch_pending checks included)
 
 The runtime rule is in `firmware/runtime`, so every image from P04 on carries it and their digests moved. Their audits pass unchanged.
 
-For the image built on 9 December 2026 from this change on `main` at `6728b94` (S06), the UF2 SHA-256 was `a308494c8f0b00cd5de75fa7955ce780a5e5029a9162312e5a81507ae9e1f967` (3,115,520 bytes), and the audit passed 61 checks. The S05 image it is compared with, rebuilt with the runtime rule, was `07034bab6a63277ecbb9919173de0ca4a0655d0745e98a4e380cde1737cd5f68`:
+For the image built on 9 December 2026 from commit `2f7ccbd` (this change on `main` at `6728b94`, S06), the UF2 SHA-256 was `886c82ef1f3370b48b2c3ba4ce74735f5af508a5bcbc86c2b5c9816dbb0225b7` (3,116,544 bytes), and the audit passed 61 checks. The S05 image it is compared with, rebuilt with the runtime rule, was `07034bab6a63277ecbb9919173de0ca4a0655d0745e98a4e380cde1737cd5f68`:
 
 | Quantity | S05 | U01 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,525,192 B | 1,557,372 B | +32,180 B (frozen bytecode, `.text` +8 for the S06 patch) |
-| Firmware partition free | | 539,780 B | |
+| Firmware partition use | 1,525,192 B | 1,557,876 B | +32,684 B (frozen bytecode, `.text` +8 for the S06 patch) |
+| Firmware partition free | | 539,276 B | |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
 Any change under `firmware/` or `experiment/` changes the digest. Rebuild and compare before a bench run.
@@ -216,7 +232,7 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 - Stop-on-Home. A held foreground stays held until another app replaces it. Resume and the process manager are U02's.
 - The launcher cannot stop a worker. B while one runs reports the slot busy.
 - Boot waits up to 1,000 ms for the worker's `start()`. A worker whose `start()` takes longer starts the foreground anyway, and a foreground launch from the launcher waits up to 3,000 ms for registration until the worker's launch is acknowledged.
-- A foreground whose `start()` runs longer than 3,000 ms keeps the display. Its stop notice opens the launcher when it ends. A callback that never returns needs RESET.
+- A foreground whose `start()` runs longer than 3,000 ms keeps the display. Its stop notice opens the launcher when it ends. A callback that never returns needs RESET, and until then the app volume format and USB disk mode are refused.
 - The recovery gesture is read once, before the input service starts. A C press after that is an ordinary button.
 - The shell reads `/system/ca.der` once, when the network starts. A changed anchor applies after a reset.
 - Safe start through the gesture leaves Wi-Fi off until the next normal boot.
