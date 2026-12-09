@@ -224,9 +224,130 @@ def case_pause_resume():
           "A on a running foreground keeps the Processes screen (%r)" % (sh.mode,))
 
 
+def case_switch():
+    h.case("switching apps tears down the outgoing owner; an independent worker keeps its generation")
+    sh = boot_holder()
+    fg = z.occupant(FG)
+    w = spawn_owned(sh)
+    press(sh, HOME)
+    check(select(sh, "clock"), "clock listed")
+    press(sh, A)
+    run(sh, 100)
+    nf, nw = stops(sh, FG, fg), stops(sh, WK, w)
+    check(nf and nf[0][3] == REPLACED and nw and nw[0][3] == OWNER_STOPPED,
+          "Holder replaced, its worker OWNER_STOPPED (%r %r)" % (nf, nw))
+    check(z.occupant(WK) == 0, "the worker slot is free")
+    press(sh, HOME)
+    check(select(sh, "Ticker"), "Ticker listed")
+    press(sh, B)
+    t = z.occupant(WK)
+    check(t > 0 and z.owner(WK) == 0, "Ticker runs as an independent worker")
+    check(select(sh, "Holder"), "Holder listed")
+    press(sh, A)
+    run(sh, 100)
+    press(sh, HOME)
+    check(select(sh, "clock"), "clock listed again")
+    press(sh, A)
+    run(sh, 100)
+    check(z.occupant(WK) == t, "the independent worker keeps its generation across two switches")
+
+
+# Copied from experiment/launcher/test/seams.py (DASH, WEATHER): a client
+# that sends IPC requests on buttons and a worker that serves "weather".
+DASH = b"""import zeniba_ipc as ipc
+import _zeniba_board as b
+OUT = {"got": [], "sent": [], "err": []}
+
+
+def cb(ctx, rid, status, value):
+    OUT["got"].append((rid, status, repr(value)))
+    if type(value) is dict:
+        value["t"].append(9)
+
+
+def start(ctx):
+    b.fill(0, 0, b.WIDTH, b.HEIGHT, 0)
+    b.text(4, 50, "DASH", 2, 0xFFFF)
+    b.present()
+
+
+def on_event(ctx, kind, arg):
+    if kind != 0x4201:
+        return
+    if arg & 0x10:
+        OUT["sent"].append(ipc.request("weather", "latest", cb, 1000))
+    if arg & 0x08:
+        for _ in range(5):
+            OUT["sent"].append(ipc.request("weather", "slow", cb, 60000))
+    if arg & 0x02:
+        OUT["sent"].append(ipc.request("weather", "slow", cb, 300))
+    if arg & 0x01:
+        try:
+            ipc.request("weather", "x" * 600, cb)
+        except ValueError:
+            OUT["err"].append("ValueError")
+"""
+
+WEATHER = b"""import zeniba_ipc as ipc
+OUT = {"n": 0, "held": [], "latest": {"t": [1, 2]}}
+
+
+def on_request(ctx, rid, value):
+    if value == "latest":
+        OUT["n"] += 1
+        ipc.reply(rid, OUT["latest"])
+    else:
+        OUT["held"].append(rid)
+
+
+def start(ctx):
+    ipc.register("weather", on_request)
+
+
+def on_event(ctx, kind, arg):
+    pass
+"""
+
+
+def case_measure():
+    h.case("measurements: launcher-open memory and queued IPC (host figures; badge figures deferred)")
+    files = dict(FILES)
+    files.update({"apps/dash/main.py": DASH, "apps/weather/app.json": b'{"worker": "w.py"}',
+                  "apps/weather/w.py": WEATHER})
+    volume(files, selection=("dash", "weather"))
+    sh = shell()
+    dash = z.modules(FG)["main"].OUT
+    press(sh, A)
+    run(sh, 20)
+    press(sh, B)
+    run(sh, 20)
+    check(len(dash["got"]) == 1 and len([r for r in dash["sent"] if r > 0]) == 5,
+          "one round trip, then four slow requests outstanding (%r)" % (dash["sent"],))
+    press(sh, HOME)
+    m = procman().MEASURE[-1] if procman().MEASURE else {}
+    print("measure home: gen=%r queued=%r free=%r alloc=%r ipc=%r" % (
+        m.get("gen"), m.get("queued"), m.get("free"), m.get("alloc"), m.get("ipc")))
+    check(m.get("free", 0) > 0 and len(m.get("ipc", ())) == 16 and m["ipc"] != (0,) * 16,
+          "Home recorded the heap and non-zero IPC counters")
+    open_procs(sh)
+    press(sh, DOWN)
+    press(sh, B)
+    run(sh, 50)
+    q = z.queued(FG)
+    print("measure held client: queued=%d ipc=%r" % (q, tuple(z.stats()["ipc"])))
+    check(q >= 1 and ("q%d" % q) in last_shell_text(), "Processes shows the endings queued for the held client (%d)" % q)
+    press(sh, UP)
+    press(sh, A)
+    run(sh, 50)
+    gone = [g for g in dash["got"] if g[1] == -5]
+    check(len(gone) == 4 and z.queued(FG) == 0, "after resume the client gets PEER_GONE for each request (%r)" % (gone,))
+
+
 case_attach()
 case_display()
 case_stop()
 case_latch()
 case_pause_resume()
+case_switch()
+case_measure()
 h.finish("procman")
