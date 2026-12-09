@@ -1,0 +1,42 @@
+--- a/src/class/msc/msc_device.c
++++ b/src/class/msc/msc_device.c
+@@ -247,6 +247,12 @@
+ TU_ATTR_WEAK void tud_msc_new_command_cb(void) {
+ }
+
++// ZenibaOS S05: the whole READ10/WRITE10 is checked before its data stage.
++TU_ATTR_WEAK bool tud_msc_rdwr10_check_cb(uint8_t lun, bool write, uint32_t lba, uint16_t blocks, uint32_t total_bytes) {
++  (void) lun; (void) write; (void) lba; (void) blocks; (void) total_bytes;
++  return true;
++}
++
+ TU_ATTR_WEAK uint8_t tud_msc_get_maxlun_cb(void) {
+   return 1;
+ }
+@@ -523,6 +529,12 @@
+
+         if (status != MSC_CSW_STATUS_PASSED) {
+           fail_scsi_op(p_msc, status);
++        } else if (p_cbw->total_bytes > 0 && // ZenibaOS S05: whole range first
++                   !tud_msc_rdwr10_check_cb(p_cbw->lun, SCSI_CMD_WRITE_10 == p_cbw->command[0],
++                                            rdwr10_get_lba(p_cbw->command), rdwr10_get_blockcount(p_cbw),
++                                            p_cbw->total_bytes)) {
++          // The callback set the sense; no data moves.
++          fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
+         } else if (p_cbw->total_bytes > 0) {
+           if (SCSI_CMD_READ_10 == p_cbw->command[0]) {
+             proc_read10_cmd(p_msc);
+--- a/src/class/msc/msc_device.h
++++ b/src/class/msc/msc_device.h
+@@ -157,6 +157,11 @@
+ // reset or bus reset ends the current one, to drop per-command state.
+ void tud_msc_new_command_cb(void);
+
++// ZenibaOS S05: invoked for a READ10 or WRITE10 with a data stage before any
++// data moves, with the command's LBA, block count and transfer length. Return
++// false after setting the sense to fail the command without a data stage.
++bool tud_msc_rdwr10_check_cb(uint8_t lun, bool write, uint32_t lba, uint16_t blocks, uint32_t total_bytes);
++
+ //--------------------------------------------------------------------+
+ // Internal Class Driver API
+ //--------------------------------------------------------------------+

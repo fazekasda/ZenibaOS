@@ -16,8 +16,15 @@
 # PUBLIC_ROOT would fall through to the private littlefs on "/", and a write
 # meant for the public volume would land in private storage. Every call that
 # mounts, unmounts or formats restores this in a finally clause before any
-# exception, KeyboardInterrupt included, leaves it, and holds Ctrl-C off
-# while it runs (micropython.kbd_intr), so an interrupt arrives afterwards.
+# exception, KeyboardInterrupt included, leaves it. While it runs, Ctrl-C is
+# not an interrupt (micropython.kbd_intr(-1)): the pinned port puts a Ctrl-C
+# byte received over USB CDC or UART meanwhile in stdin as an ordinary byte
+# (0x03), and does not raise it later.
+#
+# USB disk mode (S05) owns the public partition for a whole disk-mode boot.
+# In such a boot (_zeniba_disk.disk_boot(), only in images that link S05)
+# mount_boot() releases the volume instead of mounting it, and retry_public()
+# and format_public() refuse, so no firmware mount overlaps the host's.
 #
 # Names on the volume are handled as bytes. FatFs returns long names in code
 # page 437, which is not UTF-8: a host-written "café.txt" comes back as
@@ -34,6 +41,7 @@
 #   retry_public(log)      mount again after a failure
 #   release_public()       unmount for exclusive USB disk mode (S05); also
 #                          valid before any mount
+#   disk_owned()           True in an S05 disk-mode boot
 #   format_public(CONFIRM) erase the public volume after confirmation
 #   public_available(), require_public()     guards before a public write
 #   private_available(), require_private()   guards before a private write
@@ -51,6 +59,13 @@ try:
     from micropython import kbd_intr as _kbd_intr
 except ImportError:  # pragma: no cover
     _kbd_intr = None
+
+# The S05 ownership module, a C built-in that no file can shadow. Images
+# without S05 do not have it, and nothing below changes for them.
+try:
+    import _zeniba_disk
+except ImportError:
+    _zeniba_disk = None
 
 PUBLIC_ROOT = "/system"
 APPS_DIR = PUBLIC_ROOT + "/apps"
@@ -74,6 +89,7 @@ MOUNT_ATTEMPTS = 3
 
 ENOENT = 2
 EIO = 5
+EBUSY = 16
 ENODEV = 19
 EINVAL = 22
 S_IFDIR = 0x4000
@@ -417,8 +433,27 @@ def _recovery_text():
     return RECOVERY % (PUBLIC_OFFSET, PUBLIC_BYTES // 1024, _s["state"], _s["reason"], CONFIRM)
 
 
+DISK_REASON = "USB disk mode owns the public volume in this boot"
+
+
+def disk_owned():
+    """True in an S05 disk-mode boot: the USB host owns the public partition
+    from the start of the boot until the reset after eject, so nothing here
+    mounts or formats it. Fails closed if the S05 module cannot answer."""
+    if _zeniba_disk is None:
+        return False
+    try:
+        return bool(_zeniba_disk.disk_boot() or _zeniba_disk.host_owns())
+    except Exception:
+        return True
+
+
 def _mount_boot(log, attempts):
     _s["created"], _s["issues"] = [], []
+    if disk_owned():
+        _unmount()
+        _set(RELEASED, DISK_REASON)
+        return public_state()
     try:
         ok = _attempt(attempts)
     except Exception as e:
@@ -435,14 +470,18 @@ def _mount_boot(log, attempts):
 def mount_boot(log=print, attempts=MOUNT_ATTEMPTS):
     """Mounts the public volume at PUBLIC_ROOT. Retries I/O failures up to
     `attempts` times and never formats. Raises nothing but an interrupt.
-    Returns public_state()."""
+    In an S05 disk-mode boot it releases the volume instead (state RELEASED,
+    reason DISK_REASON) and reads nothing. Returns public_state()."""
     return _guarded(_mount_boot, log, attempts)
 
 
 def retry_public(log=print, attempts=MOUNT_ATTEMPTS):
     """Mounts again after a failure or a release, e.g. from the recovery
-    screen. A mounted volume is left as it is."""
+    screen. A mounted volume is left as it is. In an S05 disk-mode boot it
+    reads and writes nothing and returns the RELEASED state."""
     if public_available():
+        return public_state()
+    if disk_owned():
         return public_state()
     return _guarded(_mount_boot, log, attempts)
 
@@ -499,6 +538,9 @@ def format_public(confirm, log=print):
     again."""
     if confirm != CONFIRM:
         raise ValueError("format_public needs %r" % CONFIRM)
+    if disk_owned():
+        # S05: the USB host owns the partition; it can format it itself.
+        raise OSError(EBUSY)
     return _guarded(_format)
 
 

@@ -192,7 +192,7 @@ Interrupts on both cores are masked for the unit, so display and radio interrupt
 | Any other caller of `flash_range_erase`/`flash_range_program` | | The linker wraps both; a stray caller is routed through the service and stops the badge with a panic if the service refuses. Nothing calls them today, so the guard is not linked. |
 | `machine.freq()` | Lockout, then a new flash divisor | Unchanged: it writes QMI timing, not flash. The service saves and restores whatever divisor is current. |
 
-[`c/rp2-flash-service.patch`](../experiment/storage/c/rp2-flash-service.patch) holds the port changes. USB disk mode as a workflow (entry, eject, exclusivity) belongs to S05; S02 only routes its writes and bounds its range.
+[`c/rp2-flash-service.patch`](../experiment/storage/c/rp2-flash-service.patch) holds the port changes. USB disk mode as a workflow (entry, eject, exclusivity) belongs to S05; S02 only routes its writes and bounds its range. The S05 image replaces `msc_disk.c` and adds a whole-command range check to TinyUSB ([USB disk mode](usb-disk.md)).
 
 ## Host tests
 

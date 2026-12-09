@@ -1,0 +1,67 @@
+--- a/ports/rp2/rp2_flash.c
++++ b/ports/rp2/rp2_flash.c
+@@ -38,6 +38,9 @@
+ // quiesces XIP/PSRAM DMA and restores QMI timing before it returns.
+ // zeniba_blockdev.h holds the range checks shared with the host tests.
+ #include "zeniba_blockdev.h"
++// ZenibaOS S05: while USB disk mode owns the public partition, every access
++// that touches it fails with -EBUSY (zeniba_disk.h).
++#include "zeniba_disk.h"
+ #ifdef PICO_RP2350
+ #include "hardware/structs/ioqspi.h"
+ #include "hardware/structs/qmi.h"
+@@ -231,6 +234,9 @@
+         bufinfo.len, &offset)) {
+         return MP_OBJ_NEW_SMALL_INT(-MP_EINVAL);
+     }
++    if (!zd_firmware_access(self->flash_base + offset, bufinfo.len)) { // ZenibaOS S05
++        return MP_OBJ_NEW_SMALL_INT(-MP_EBUSY);
++    }
+     memcpy(bufinfo.buf, (void *)(XIP_BASE + self->flash_base + offset), bufinfo.len);
+     // mp_event_handle_nowait() is called here to avoid a fail in registering
+     // USB at boot time, if the board is busy loading files or scanning the file
+@@ -249,6 +255,9 @@
+         bufinfo.len, &offset)) {
+         return MP_OBJ_NEW_SMALL_INT(-MP_EINVAL);
+     }
++    if (!zd_firmware_access(self->flash_base + offset, bufinfo.len)) { // ZenibaOS S05
++        return MP_OBJ_NEW_SMALL_INT(-MP_EBUSY);
++    }
+     zf_part_t part;
+     uint32_t part_offset;
+     zf_status_t status = zf_resolve(self->flash_base + offset, bufinfo.len, &part, &part_offset);
+@@ -283,6 +292,9 @@
+             if (!zf_bdev_access(self->flash_size, mp_obj_get_int(arg_in), 0, BLOCK_SIZE_BYTES, &offset)) {
+                 return MP_OBJ_NEW_SMALL_INT(-MP_EINVAL);
+             }
++            if (!zd_firmware_access(self->flash_base + offset, BLOCK_SIZE_BYTES)) { // ZenibaOS S05
++                return MP_OBJ_NEW_SMALL_INT(-MP_EBUSY);
++            }
+             zf_part_t part;
+             uint32_t part_offset;
+             zf_status_t status = zf_resolve(self->flash_base + offset, BLOCK_SIZE_BYTES, &part, &part_offset);
+--- a/ports/rp2/modrp2.c
++++ b/ports/rp2/modrp2.c
+@@ -96,16 +96,14 @@
+ MP_DEFINE_CONST_FUN_OBJ_0(rp2_is_msc_busy_obj, rp2_is_msc_busy);
+
+
+-extern bool rp2_tud_set_msc_ready();
++// ZenibaOS S05: rp2.enable_msc() hands the public partition to the USB host
++// only through zeniba_disk.c: in a disk-mode boot, with no FAT mounted, both
++// guest slots free and the radio off. Otherwise it raises OSError and the
++// disk stays NOT READY. Returns True when it exported the disk, None if the
++// host already owned it (modzeniba_disk.c).
++extern mp_obj_t zeniba_disk_enable_msc(void);
+ static mp_obj_t rp2_enable_user_msc() {
+-    mp_usbd_init(); // USB is not normally initialised until after boot scripts
+-    if (rp2_tud_set_msc_ready()) {
+-        /*for(;;) {
+-            mp_event_handle_nowait();
+-        }*/
+-       return mp_const_true;
+-    }
+-    return mp_const_none;
++    return zeniba_disk_enable_msc();
+ }
+ MP_DEFINE_CONST_FUN_OBJ_0(rp2_enable_user_msc_obj, rp2_enable_user_msc);
