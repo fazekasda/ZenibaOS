@@ -171,8 +171,13 @@ def hold_with_burst():
     pm.measure = spy
     try:
         gen = z.occupant(FG)
-        for _ in range(3):
-            z.post(FG, gen, EV_BUTTONS, B)
+        # The first burst event runs now and presses HOME from inside its
+        # callback; the other two are posted before the shell polls that
+        # press, so they are still queued when the Home hook takes effect.
+        z.post(FG, gen, EV_BUTTONS, B)
+        sh.loop(1)                      # the long callback runs and presses HOME
+        z.post(FG, gen, EV_BUTTONS, B)
+        z.post(FG, gen, EV_BUTTONS, B)
         run(sh, 50)
     finally:
         pm.measure = real
@@ -186,7 +191,9 @@ def case_latch():
     gen, phase, in_cb, ran, queued = seen[0] if seen else (0, 0, True, 0, 0)
     check(phase == HELD, "the home hook runs with the foreground held (phase %d)" % phase)
     check(not in_cb, "no callback was running when the hook ran")
-    check(ran + queued == 3, "each burst event ran before the hold or waits queued (%d + %d)" % (ran, queued))
+    check(ran == 1 and queued == 2,
+          "one burst event ran before the hold and two wait queued (1 ran, 2 queued; saw %d ran, %d queued)"
+          % (ran, queued))
     check(sh.mode == "launcher", "the launcher opened")
     t0 = m.OUT["ticks"]
     qmax = 0
@@ -199,7 +206,9 @@ def case_latch():
     meas = procman().MEASURE
     last = meas[-1] if meas else {}
     check(last.get("gen") == gen and last.get("free", 0) > 0 and last.get("alloc", 0) > 0
-          and len(last.get("ipc", ())) == 16, "Home recorded memory and the IPC counters (%r)" % (last,))
+          and len(last.get("ipc", ())) == 16
+          and last.get("phase") == HELD and last.get("queued") == 2,
+          "Home recorded the held phase, the two queued events, memory and the IPC counters (%r)" % (last,))
 
 
 def case_pause_resume():
@@ -214,7 +223,7 @@ def case_pause_resume():
     check(z.modules(FG)["main"] is m, "the same module instance: its state is kept")
     evs = m.OUT["events"]
     check(len([e for e in evs if e == (EV_BUTTONS, B)]) == 3 and evs[-1] == (EV_RESUMED, 0),
-          "queued events first, then EV_RESUMED (%r)" % (evs,))
+          "the burst order holds across the hold: [B, B, B, EV_RESUMED] with the two held events delivered after the resume (%r)" % (evs,))
     check(m.OUT["ticks"] > t0, "its timer runs again")
     check(z.occupant(WK) == w and z.owner(WK) == fg, "the owned worker kept its generation")
     h.case("pause/resume: A on a running foreground does nothing")

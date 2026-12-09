@@ -26,4 +26,11 @@ MUTANTS = (
      [("    if not sh.runtime or sh.z.phase(FG) != PHASE_HELD:\n", "    if not sh.runtime:\n")],
      "A on a running foreground keeps the Processes screen",
      "zeniba_procman.py"),
+    # R14 (review finding 1 on PR #22): the measurement must record the
+    # foreground's queued count, not the worker's.
+    ("R14: measure records the worker's queue count",
+     [("        \"queued\": sh.z.queued(FG) if sh.runtime else 0,\n",
+       "        \"queued\": sh.z.queued(WORKER) if sh.runtime else 0,\n")],
+     "Home recorded the held phase, the two queued events",
+     "zeniba_procman.py"),
 )
