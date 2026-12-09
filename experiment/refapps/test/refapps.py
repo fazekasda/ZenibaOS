@@ -277,6 +277,18 @@ def case_worker_no_overlap():
     check(len(w.STARTS) == n and w.S["t"] is live, "never two requests in flight (%d starts, was %d)" % (len(w.STARTS), n))
 
 
+def case_worker_http_error():
+    h.case("minutely: an HTTP error status is reported, not success")
+    sh = boot_minutely()
+    dev.HTTP["status"] = 500
+    try:
+        run(sh, 5000)
+        w = worker_mod()
+        check(w.LATEST["seq"] >= 1 and w.LATEST["status"] == 11, "an HTTP 500 is reported as ERR_HTTP (%r)" % (w.LATEST,))
+    finally:
+        dev.HTTP["status"] = 200
+
+
 def case_ipc():
     h.case("minutely: the latest result over IPC, PEER_GONE after the worker stops")
     sh = boot_minutely(selection=("peek", "minutely"))
@@ -475,6 +487,7 @@ case_rate()
 case_block()
 case_worker_timeout()
 case_worker_no_overlap()
+case_worker_http_error()
 case_ipc()
 case_blank()
 case_blank_foreground_dies()
