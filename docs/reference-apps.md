@@ -251,7 +251,8 @@ one-line deletion that a check must catch:
 
 ### Results
 
-From a run on the build host, 9 December 2026, from commit `2961a28`:
+From a run on the build host, 9 December 2026, at commit `7425900`
+(based on `main` at `2e41322`):
 
 ```
 51 checks
@@ -283,8 +284,8 @@ beside the launcher, and the build compares the frozen `zeniba_shell.py`
 byte for byte with U01's; `apps/clock` and `apps/minutely` reach a badge
 only through USB disk mode.
 
-For the image built on 9 December 2026 from commit `2961a28` (the audit
-step of this task), the UF2 SHA-256 was
+For the image built on 9 December 2026 at commit `7425900` (based on
+`main` at `2e41322`, the audit step of this task), the UF2 SHA-256 was
 `3c467f46366cd00995dcb07ca0837fd1f9860ac093eced067e30d82cafe70608`
 (3,138,048 bytes) and the audit passed 18 checks. The growth is 2,512 bytes
 of frozen bytecode, all of it `.rodata` (+2,504 bytes, `.text` unchanged):
