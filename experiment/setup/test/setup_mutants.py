@@ -8,4 +8,13 @@ MUTANTS = (
      [("    sh.add_row(ROW_FILES, \"Files\", _open, \"Browse /system.\")\n", "    pass\n")],
      "rows in order",
      "zeniba_files.py"),
+    ("an invalid time reaches the RTC",
+     [("    if not valid_time(t):\n", "    if False:\n")],
+     "never reaches rtc_set",
+     "zeniba_prefs.py"),
+    ("the worker selector is not saved",
+     [("            written, self.sel = save_selection(fg, wk)\n",
+       "            written, self.sel = save_selection(fg, self.sel[\"worker\"])\n")],
+     "the boot log shows the saved pair",
+     "zeniba_prefs.py"),
 )
