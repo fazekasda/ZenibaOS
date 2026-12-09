@@ -255,11 +255,12 @@ The `_zeniba` stand-in is Python, not `zeniba_runtime.c`. Its register rule mirr
 From a run on the build host, 9 December 2026:
 
 ```
+fake names: _zeniba, zeniba_ipc, _zeniba_board and _zeniba_net match their C tables
 shell: 150 checks, ok
 mutants: 18 passed of 18
 shell host tests: ok
-seams: 99 checks, ok
-mutants: 4 passed of 4
+seams: 131 checks, ok
+mutants: 9 passed of 9
 seams host tests: ok
 supervisor-tests: 39 passed
 runtime-host-abi: host_supervisor ok (launch_pending, owner, queued and resume checks included)
@@ -294,15 +295,15 @@ The bench `zeniba_s02.py`, frozen into S02 and every later image, now waits for 
 | Firmware partition free | | 539,172 B | |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
-For the image built on 9 December 2026 with the shell seams (commit `257a4f3` before its rebase, on `main` at `5119984`, U01), the UF2 SHA-256 was `1aea9ace4f4a1303ce4fcd479d910bc1ee515d16727026ddc9c1f9e561dfa14c` (3,131,392 bytes), and the audit passed 72 checks. The S05 image it is compared with, rebuilt with the same runtime, was `3bd8e5e0868cbda33b63ec8f506a6c07051d5aa33d934ab7df219e05944147c7`:
+For the image built on 9 December 2026 with the shell seams and their review fixes (commit `24edb21` before its rebase, on `main` at `5119984`, U01), the UF2 SHA-256 was `7b60bb9181fc1e9882a36762d93ae79c82a195c86ba03538b0908d5f5c569244` (3,132,928 bytes), and the audit passed 72 checks. The S05 image it is compared with, rebuilt with the same runtime, was `3bd8e5e0868cbda33b63ec8f506a6c07051d5aa33d934ab7df219e05944147c7`:
 
 | Quantity | S05 | U01 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,525,608 B | 1,565,196 B | +39,588 B (frozen bytecode, `.text` +8 for the S06 patch) |
-| Firmware partition free | | 531,956 B | |
+| Firmware partition use | 1,525,608 B | 1,566,004 B | +40,396 B (frozen bytecode, `.text` +8 for the S06 patch) |
+| Firmware partition free | | 531,148 B | |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
-The first U01 image (`886c82ef1f3370b48b2c3ba4ce74735f5af508a5bcbc86c2b5c9816dbb0225b7`, 3,116,544 bytes) used 1,557,876 B with 539,276 B free. The seams add 7,320 B. That is 6,976 B of `.rodata` for the frozen shell bytecode and strings, and 344 B of `.text` for the three bindings and the two Rust exports in every image. Static SRAM did not change.
+The first U01 image (`886c82ef1f3370b48b2c3ba4ce74735f5af508a5bcbc86c2b5c9816dbb0225b7`, 3,116,544 bytes) used 1,557,876 B with 539,276 B free. The seams add 8,128 B. That is 7,784 B of `.rodata` for the frozen shell bytecode and strings, and 344 B of `.text` for the three bindings and the two Rust exports in every image. The review fixes account for 808 B of that `.rodata` (reference clearing, the late `OWNED_REF` registration, the `busy_begin()` refusals and `EV_RESUMED`), with no change to `.text` or to any function's size. Static SRAM did not change.
 
 Any change under `firmware/` or `experiment/` changes the digest. Rebuild and compare before a bench run.
 
