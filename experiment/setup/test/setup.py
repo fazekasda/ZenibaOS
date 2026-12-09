@@ -135,13 +135,24 @@ def case_clock():
     check(any(s.startswith("03:04:0") for s in seen), "the clock draws the new time (%r)" % (seen[:3],))
 
 
+def shown(raw):
+    """An entry name as text: bytes that do not decode show as code page 437."""
+    if isinstance(raw, str):
+        return raw
+    try:
+        return raw.decode()
+    except UnicodeError:
+        import zeniba_packages
+        return zeniba_packages.cp437(raw)
+
+
 def goto(sh, scr, name):
     """DOWN until the entry called name is selected."""
     for _ in range(len(scr.entries)):
-        if scr.entries[scr.sel][0] == name:
+        if shown(scr.entries[scr.sel][0]) == name:
             return True
         press(sh, DOWN)
-    return scr.entries[scr.sel][0] == name
+    return bool(scr.entries) and shown(scr.entries[scr.sel][0]) == name
 
 
 def case_browse():
@@ -173,7 +184,7 @@ def case_browse():
         check(scr.path == "/system" and goto(sh, scr, "apps"), "/system lists apps")
         press(sh, A)
         check(scr.path == "/system/apps", "A opens /system/apps (%r)" % scr.path)
-        want = [e[0] for e in scr.entries if e[0] != ".."]
+        want = [shown(e[0]) for e in scr.entries if shown(e[0]) != ".."]
         seen = []
         for _ in range(len(scr.entries)):
             for s in board._frames("shell")[-1][2]:
@@ -334,6 +345,85 @@ def case_delete_default():
     check(z.occupant(FG) == 0 and z.occupant(WK) != 0, "the boot starts the worker only")
 
 
+def case_unreadable_file():
+    h.case("delete: a package holding a name that is not UTF-8 lists, deletes and clears the selection")
+    files = dict(BASE)
+    files[b"caf\x82.txt"] = b"x"                # a root file, stored as code page 437
+    files[b"apps/combo/caf\x82.txt"] = b"y"     # inside the existing combo folder
+    h.make_vendor_fat(files, shellkit.dirs_of(BASE))
+    b = shellkit.boot()
+    b.st.save("combo", None)
+    h.down()
+    sh = shell()
+    import zeniba_files as zf
+
+    open_row(sh, "Files")
+    scr = sh.screens["files"][0]
+    check(sh.mode == "files" and not sh.logged.has("raised") and scr.path == "/system" and scr.entries,
+          "Files opens on a volume with a name that is not UTF-8 (%r, %r)" % (sh.mode, scr.message))
+    try:
+        entries = zf.list_dir("/system")
+        err = None
+    except Exception as e:  # noqa: BLE001
+        entries, err = [], repr(e)
+    check(err is None and any(shown(e[0]) == "caf\u00e9.txt" for e in entries),
+          "list_dir(/system) lists the name that is not UTF-8 as caf\u00e9.txt (%r)" % (err,))
+    to_delete(sh, "combo")
+    press(sh, A)
+    check(sh.mode == "launcher" and sh.reason == "Deleted combo", "the package deletes (%r)" % sh.reason)
+    try:
+        os.stat("/system/apps/combo")
+        gone = False
+    except OSError:
+        gone = True
+    check(gone, "the whole package folder, including the file that is not UTF-8, is removed")
+    check(sh.catalog.get("combo") is None, "scan() no longer lists combo")
+    import zeniba_settings
+
+    s = zeniba_settings.load()
+    check(s["foreground"] is None, "the saved foreground key is cleared (%r)" % (s,))
+
+
+def case_unreadable_guard():
+    h.case("files: A and B on a folder whose name is not readable are refused with Name not readable")
+    volume(BASE)
+    sh = shell()
+    import zeniba_files as zf
+
+    real = zf.list_dir
+
+    def fake(path):
+        entries = real(path)
+        # The port's mkdir raises on a name that is not UTF-8, so the entry
+        # list_dir would return for such a folder is injected here. The
+        # four-item shape only exists once the listing keeps raw bytes
+        # names; before that there is nothing to inject and the checks
+        # below fail on their own.
+        if path == "/system/apps" and entries and len(entries[0]) == 4:
+            entries = entries + [(b"d\x82p", True, 0, False)]
+        return entries
+
+    zf.list_dir = fake
+    try:
+        w0 = h.writes()
+        open_row(sh, "Files")
+        check(sh.mode == "files", "Files opens (%r)" % sh.mode)
+        scr = sh.screens["files"][0]
+        check(goto(sh, scr, "apps"), "/system lists apps")
+        press(sh, A)
+        check(scr.path == "/system/apps", "A opens /system/apps (%r)" % scr.path)
+        check(goto(sh, scr, "d\u00e9p"), "the injected unreadable folder is listed")
+        press(sh, A)
+        check(scr.message == "Name not readable" and scr.path == "/system/apps",
+              "A on an unreadable name shows Name not readable and the path is unchanged (%r, %r)" % (scr.message, scr.path))
+        press(sh, B)
+        check(sh.mode == "files" and scr.message == "Name not readable" and sh.deleting == 0
+              and h.writes() == w0,
+              "B on an unreadable name shows Name not readable: the mode stays the Files screen and the write log is unchanged (%r, %r)" % (sh.mode, scr.message))
+    finally:
+        zf.list_dir = real
+
+
 case_attach()
 case_boot_selectors()
 case_boot_case_fold()
@@ -345,4 +435,6 @@ case_delete_cancel_keys()
 case_delete_confirm()
 case_delete_busy()
 case_delete_default()
+case_unreadable_file()
+case_unreadable_guard()
 h.finish("setup")

@@ -12,6 +12,7 @@
 # Everything runs on the shell's loop between run() calls.
 import os
 
+import zeniba_packages
 import zeniba_settings
 import zeniba_volumes as zv
 
@@ -46,20 +47,38 @@ HOME = 0x20
 # ---- listing ----
 
 def list_dir(path):
-    """[(name, is_dir, size)] of path, folders first, at most ENTRIES_MAX.
-    Raises OSError if path cannot be listed."""
+    """[(name, is_dir, size, readable)] of path, folders first, at most
+    ENTRIES_MAX. name is the raw bytes; readable says whether it decodes as
+    UTF-8 (a name that does not is code page 437 on the pinned FatFs). The
+    listing uses a bytes path: a text listing raises UnicodeError on the
+    first such name. Raises OSError if path cannot be listed."""
     out = []
-    for e in os.ilistdir(path):
+    raw = path.encode()
+    for e in os.ilistdir(raw):
         if len(out) >= ENTRIES_MAX:
             break
         name = e[0]
-        if name in (".", ".."):
+        if name in (b".", b".."):
             continue
         is_dir = (e[1] & S_IFDIR) != 0
-        size = 0 if is_dir else (e[3] if len(e) > 3 else os.stat(path + "/" + name)[6])
-        out.append((name, is_dir, size))
-    out.sort(key=lambda t: (not t[1], t[0].lower()))
+        try:
+            name.decode()
+            readable = True
+        except UnicodeError:
+            readable = False
+        size = 0 if is_dir else (e[3] if len(e) > 3 else os.stat(raw + b"/" + name)[6])
+        out.append((name, is_dir, size, readable))
+    out.sort(key=lambda t: (not t[1], label(t[0]).lower()))
     return out
+
+
+def label(name):
+    """A raw bytes name as display text: decoded UTF-8 when it decodes,
+    else code page 437, the way the pinned FatFs stored it."""
+    try:
+        return name.decode()
+    except UnicodeError:
+        return zeniba_packages.cp437(name)
 
 
 def size_text(n):
@@ -70,11 +89,11 @@ def size_text(n):
 
 def entry_text(e, mark):
     """One list line of at most COLS characters: mark, name, size."""
-    name, is_dir, size = e
-    label = name + "/" if is_dir and name != ".." else name
+    name, is_dir, size = e[0], e[1], e[2]
+    text = label(name) + "/" if is_dir and name != b".." else label(name)
     right = "" if is_dir else size_text(size)
     room = COLS - len(mark) - len(right) - (1 if right else 0)
-    s = mark + label[:room]
+    s = mark + text[:room]
     if right:
         s = s + " " * (COLS - len(s) - len(right)) + right
     return s
@@ -98,11 +117,11 @@ class FilesScreen:
         self.message = ""
         try:
             self.entries = list_dir(path)
-        except OSError as e:
+        except Exception as e:  # noqa: BLE001
             self.entries = []
-            self.message = "Cannot read: %d" % (e.args[0] if e.args else 0)
+            self.message = "Cannot read: %s" % (e.args[0] if e.args else 0,)
         if path != ROOT:
-            self.entries.insert(0, ("..", True, 0))
+            self.entries.insert(0, (b"..", True, 0, True))
 
     def up(self, sh):
         if self.path == ROOT:
@@ -139,17 +158,23 @@ class FilesScreen:
             self.sel = (self.sel + 1) % n
             self.message = ""
         elif keys & A:
-            name, is_dir, _size = self.entries[self.sel]
-            if name == "..":
+            name, is_dir, _size, readable = self.entries[self.sel]
+            if name == b"..":
                 return self.up(sh)
             if is_dir:
-                return self.load(self.path + "/" + name)
+                if not readable:
+                    self.message = "Name not readable"
+                    return
+                return self.load(self.path + "/" + label(name))
             self.message = "Read-only"
         elif keys & B:
-            name, is_dir, _size = self.entries[self.sel]
-            if self.path == APPS and is_dir and name != "..":
-                return ask_delete(sh, name)
-            self.message = "Not an app folder"
+            name, is_dir, _size, readable = self.entries[self.sel]
+            if self.path == APPS and is_dir and name != b"..":
+                if readable:
+                    return ask_delete(sh, label(name))
+                self.message = "Name not readable"
+            else:
+                self.message = "Not an app folder"
 
 
 def ask_delete(sh, name):
@@ -163,19 +188,22 @@ def ask_delete(sh, name):
 # ---- deletion ----
 
 def remove_tree(path, depth=0):
-    """Removes path and everything under it. Raises OSError on failure."""
+    """Removes path and everything under it, working in bytes: a str path is
+    encoded, a bytes path is used as it is, so a name that is not UTF-8 does
+    not stop the walk. Raises OSError on failure."""
     if depth > DEPTH_MAX:
         raise OSError(36, "too deep")
-    for e in list(os.ilistdir(path)):
+    root = path.encode() if isinstance(path, str) else path
+    for e in list(os.ilistdir(root)):
         name = e[0]
-        if name in (".", ".."):
+        if name in (b".", b".."):
             continue
-        p = path + "/" + name
+        p = root + b"/" + name
         if e[1] & S_IFDIR:
             remove_tree(p, depth + 1)
         else:
             os.remove(p)
-    os.rmdir(path)
+    os.rmdir(root)
 
 
 def clear_selection(pkg_id):
@@ -207,8 +235,8 @@ def delete_package(sh, pkg_id):
             return "An app did not stop; nothing was deleted."
         remove_tree(APPS + "/" + pkg_id)
         clear_selection(pkg_id)
-    except OSError as e:
-        return "Delete failed: %d" % (e.args[0] if e.args else 0)
+    except Exception as e:  # noqa: BLE001
+        return "Delete failed: %s" % (e.args[0] if e.args else 0,)
     finally:
         sh.busy_end()
     return None
