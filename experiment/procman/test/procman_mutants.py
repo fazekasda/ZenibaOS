@@ -22,4 +22,8 @@ MUTANTS = (
        "            self.home(self.fg_gen)\n            self.note(\"home_press\")\n")],
      "the home hook runs with the foreground held",
      "zeniba_shell.py"),
+    ("resume without the held check",
+     [("    if not sh.runtime or sh.z.phase(FG) != PHASE_HELD:\n", "    if not sh.runtime:\n")],
+     "A on a running foreground keeps the Processes screen",
+     "zeniba_procman.py"),
 )

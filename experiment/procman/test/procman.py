@@ -202,8 +202,31 @@ def case_latch():
           and len(last.get("ipc", ())) == 16, "Home recorded memory and the IPC counters (%r)" % (last,))
 
 
+def case_pause_resume():
+    h.case("pause/resume: A on the held foreground resumes the same instance")
+    sh, m, w, seen = hold_with_burst()
+    fg = z.occupant(FG)
+    t0 = m.OUT["ticks"]
+    open_procs(sh)
+    press(sh, A)
+    run(sh, 300)
+    check(sh.mode == "app" and z.phase(FG) == RUNNING and z.occupant(FG) == fg, "the same foreground runs again")
+    check(z.modules(FG)["main"] is m, "the same module instance: its state is kept")
+    evs = m.OUT["events"]
+    check(len([e for e in evs if e == (EV_BUTTONS, B)]) == 3 and evs[-1] == (EV_RESUMED, 0),
+          "queued events first, then EV_RESUMED (%r)" % (evs,))
+    check(m.OUT["ticks"] > t0, "its timer runs again")
+    check(z.occupant(WK) == w and z.owner(WK) == fg, "the owned worker kept its generation")
+    h.case("pause/resume: A on a running foreground does nothing")
+    sh.open_screen("procs")
+    press(sh, A)
+    check(sh.mode == "procs" and "Not held" in last_shell_text(),
+          "A on a running foreground keeps the Processes screen (%r)" % (sh.mode,))
+
+
 case_attach()
 case_display()
 case_stop()
 case_latch()
+case_pause_resume()
 h.finish("procman")
