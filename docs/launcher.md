@@ -295,15 +295,17 @@ The bench `zeniba_s02.py`, frozen into S02 and every later image, now waits for 
 | Firmware partition free | | 539,172 B | |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
-For the image built on 9 December 2026 with the shell seams and their review fixes (commit `24edb21` before its rebase, on `main` at `5119984`, U01), the UF2 SHA-256 was `7b60bb9181fc1e9882a36762d93ae79c82a195c86ba03538b0908d5f5c569244` (3,132,928 bytes), and the audit passed 72 checks. The S05 image it is compared with, rebuilt with the same runtime, was `3bd8e5e0868cbda33b63ec8f506a6c07051d5aa33d934ab7df219e05944147c7`:
+For the image built on 9 December 2026 from commit `90eb68d` (the shell seams and their review fixes, on `main` at `23b6c54`, U01), the UF2 SHA-256 was `c4b0168ccfb84ce500cefcf32614fe2af21ae47a8a209235492c72ae04ae5589` (3,132,928 bytes), and the audit passed 72 checks. The S05 image it is compared with, rebuilt with the same runtime, was `b9271ced0ae0c8c1d4d23398ae03168b38b9f2b01d5b60a77f29718949a3bf20`:
 
 | Quantity | S05 | U01 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,525,608 B | 1,566,004 B | +40,396 B (frozen bytecode, `.text` +8 for the S06 patch) |
-| Firmware partition free | | 531,148 B | |
+| Firmware partition use | 1,525,712 B | 1,566,116 B | +40,404 B (frozen bytecode, `.text` +8 for the S06 patch) |
+| Firmware partition free | | 531,036 B | |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
-The first U01 image (`886c82ef1f3370b48b2c3ba4ce74735f5af508a5bcbc86c2b5c9816dbb0225b7`, 3,116,544 bytes) used 1,557,876 B with 539,276 B free. The seams add 8,128 B. That is 7,784 B of `.rodata` for the frozen shell bytecode and strings, and 344 B of `.text` for the three bindings and the two Rust exports in every image. The review fixes account for 808 B of that `.rodata` (reference clearing, the late `OWNED_REF` registration, the `busy_begin()` refusals and `EV_RESUMED`), with no change to `.text` or to any function's size. Static SRAM did not change.
+Before the rebase onto `23b6c54`, the same change at commit `24edb21` (on `main` at `5119984`) built U01 `7b60bb9181fc1e9882a36762d93ae79c82a195c86ba03538b0908d5f5c569244` (3,132,928 bytes, 1,566,004 B used, 531,148 B free) against S05 `3bd8e5e0868cbda33b63ec8f506a6c07051d5aa33d934ab7df219e05944147c7` (1,525,608 B). The core 1 wait in `zeniba_s02.py` adds 104 B to S05 and, with alignment, 112 B to U01. Its audit also passed 72 checks.
+
+The reviewed U01 image (`886c82ef1f3370b48b2c3ba4ce74735f5af508a5bcbc86c2b5c9816dbb0225b7`, commit `2f7ccbd`, 3,116,544 bytes) used 1,557,876 B with 539,276 B free. U01 on `main` at `23b6c54` (`ffebae00ec94b8ce086f8a690b8515193f8d0406d1dc3150d0ed3667fbbc923d`) uses 1,557,980 B with 539,172 B free. Against that, the seams add 8,136 B. That is 7,792 B of `.rodata` for the frozen shell bytecode and strings, and 344 B of `.text` for the three bindings and the two Rust exports in every image. Before the rebase, the review fixes accounted for 808 B of that `.rodata` (reference clearing, the late `OWNED_REF` registration, the `busy_begin()` refusals and `EV_RESUMED`), with no change to `.text` or to any function's size. Static SRAM did not change.
 
 Any change under `firmware/` or `experiment/` changes the digest. Rebuild and compare before a bench run.
 
