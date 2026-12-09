@@ -392,6 +392,7 @@ def case_measure_bound():
     check(pm.MEASURE and pm.MEASURE[0]["gen"] == 4 and pm.MEASURE[-1]["gen"] == 19,
           "measure keeps generations 4 to 19, oldest first (%r newest %r)"
           % (pm.MEASURE[0]["gen"] if pm.MEASURE else None, pm.MEASURE[-1]["gen"] if pm.MEASURE else None))
+    check(pm.MEASURE[-1]["phase"] == RUNNING, "measure records the live phase")
 
 
 def case_notice_redraw():
@@ -403,6 +404,8 @@ def case_notice_redraw():
     check(not sh.dirty, "the Processes screen drew and is clean (dirty %r)" % sh.dirty)
     n0 = len(shell_frames())
     check(sh.stop_slot(FG, fg), "the foreground stop was requested")
+    check(sh.dirty and len(shell_frames()) == n0,
+          "the notice hook only marks the screen dirty")
     run(sh, 50)
     check(len(shell_frames()) > n0,
           "a notice redraws the Processes screen (%d -> %d frames)" % (n0, len(shell_frames())))

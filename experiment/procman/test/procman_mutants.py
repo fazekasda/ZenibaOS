@@ -57,4 +57,15 @@ MUTANTS = (
      [("    sh.on(\"notice\", lambda n: notice(sh, n))\n", "    pass\n")],
      "a notice redraws the Processes screen",
      "zeniba_procman.py"),
+    # U02 follow-up notes 2 and 3: the notice hook must only mark the
+    # screen dirty, and the measurement must record the live phase.
+    ("N2: the notice hook draws immediately",
+     [("        sh.dirty = True\n", "        sh.draw()\n")],
+     "the notice hook only marks the screen dirty",
+     "zeniba_procman.py"),
+    ("N3: measure records the held phase",
+     [("        \"phase\": sh.z.phase(FG) if sh.runtime else 0,\n",
+       "        \"phase\": PHASE_HELD,\n")],
+     "measure records the live phase",
+     "zeniba_procman.py"),
 )

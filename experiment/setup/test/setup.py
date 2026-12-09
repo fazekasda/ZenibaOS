@@ -498,6 +498,23 @@ def case_delete_case_fold_clear():
           "the next boot shows the key still cleared")
 
 
+def case_delete_worker_case_fold():
+    h.case("delete: the saved worker key clears when its differently-cased package deletes")
+    volume(BASE, selection=(None, "TICKER"))
+    sh = shell()
+    to_delete(sh, "ticker")
+    press(sh, A)
+    check(sh.mode == "launcher" and sh.reason == "Deleted ticker", "the package deletes (%r)" % sh.reason)
+    import zeniba_settings
+
+    s = zeniba_settings.load()
+    check(s["worker"] is None,
+          "the saved worker key cleared despite the different case (%r)" % (s,))
+    sh = shell()
+    check(sh.logged.has("boot selection foreground=None worker=None"),
+          "the next boot shows the key still cleared")
+
+
 def case_delete_failures():
     h.case("delete failures: stop failure keeps files and clears busy; remove failure clears busy and allows launch")
     # --- Part 1: stop_package returns False ---
@@ -598,6 +615,7 @@ case_delete_confirm()
 case_delete_busy()
 case_delete_default()
 case_delete_case_fold_clear()
+case_delete_worker_case_fold()
 case_delete_too_deep()
 case_delete_failures()
 case_delete_depth_read_error()

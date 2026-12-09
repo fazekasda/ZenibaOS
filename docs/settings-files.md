@@ -118,7 +118,9 @@ one case per behavior:
 - delete: A stops what affected() lists, frees the slots, removes the folder
 - delete: refused while busy(); busy_begin() held for the whole deletion
 - delete: the saved default is cleared and the next boot shows it
-- delete: a package deeper than DEPTH_MAX is refused before stopping anything
+- delete: clearing the selection folds case, as FAT compares names
+- delete: the saved worker key clears when its differently-cased package deletes
+- delete: a package one folder deeper than DEPTH_MAX is refused; one exactly at the limit deletes
 - delete failures: stop failure keeps files and clears busy; remove failure clears busy and allows launch
 - delete failure: a read error while checking the depth shows Delete failed and stops nothing
 - delete: a package holding a name that is not UTF-8 lists, deletes and clears the selection
@@ -146,8 +148,9 @@ The mutants each remove one behavior and must fail a designated check:
 | depth-walk read error not reported as Delete failed | the `try` guard around `tree_depth_ok()` | depth read error shows a Delete failed message |
 | busy_end skipped on failure path | the `busy_end()` in `finally` | remove failure: busy is cleared |
 | depth check one deeper than remove | the `DEPTH_MAX` bound, one level deeper | Folder too deep |
-| readable always True | the `readable` guard on removal | marks the name that is not UTF-8 unreadable |
+| readable always True | the UTF-8 decode result in `list_dir()` | marks the name that is not UTF-8 unreadable |
 | clear_selection foreground compares exactly | the case fold on the foreground key | differently-cased saved foreground key |
+| clear_selection worker compares exactly | the case fold on the worker key | the saved worker key cleared |
 | stop_package failure ignored | the stop failure return | stop failure: the package folder still exists |
 
 The fixtures add their modules to `shellkit.EXTRA`, because the boot
@@ -160,13 +163,15 @@ before that.
 From a run on the build host, 9 December 2026:
 
 ```
-154 checks
+161 checks
 setup: ok
-mutants: 21 passed of 21
+mutants: 22 passed of 22
 setup host tests: ok
 ```
 
-Commit `958ceac`, based on `main` at `4618ddc`.
+The U03 follow-up added test cases only; the image figures below are unchanged because no frozen module changed.
+
+Commit `5b5ded5`, based on `main` at `2e41322`.
 
 ## Image audit
 
