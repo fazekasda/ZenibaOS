@@ -1,0 +1,179 @@
+# Settings and file browser (U03)
+
+U03 adds three launcher rows. Row 200 "Boot apps" chooses the foreground
+and the worker a boot starts, each independently or None. Row 210
+"Set clock" sets the real-time clock from six fields. Row 220 "Files"
+browses the public volume read-only and deletes app packages from
+`/system/apps`.
+
+Both modules are frozen into the U03 image and attach on an ordinary
+boot. No badge has run this image: every statement below comes from the
+host fixtures and the image audit, never from hardware.
+
+## Boot apps (row 200)
+
+The screen has two independent selectors, foreground and worker, plus a
+Save row. Each selector lists None first, then the package ids from the
+`zeniba_packages` catalog scan, with the saved choice positioned first.
+UP/DOWN move between rows, A and B step a choice forward and back, and
+A or B on Save saves. HOME or C leaves without saving.
+
+Saving goes through `zeniba_settings.save()`, the selection's only
+writer, storing package ids. `/zeniba/selection.json` stays
+`{foreground, worker}` and only U03 writes it. An unchanged choice
+writes nothing; the screen says "Unchanged; nothing written." A new
+choice applies at the next boot or `start_defaults()`; nothing here
+launches or stops an app.
+
+## Set clock (row 210)
+
+The screen edits six fields: year, month, day, hour, minute and second.
+It opens with the RTC's current time when the board reports one, or a
+fresh default of 2026-01-01 00:00:00. UP/DOWN change the field under the
+cursor within its range, A moves right and on the seconds sets the
+clock, B moves left and on the year leaves. HOME leaves without setting.
+
+The year range is 2000 to 2099; the other fields are a real month day,
+hour 0-23, minute and second 0-59, and `valid_time()` refuses a day the
+month does not have, February included. An impossible date or time never
+reaches `_zeniba_board.rtc_set()`; the refusal is shown on screen and
+logged. This matters because the clock app and the TLS certificate time
+checks both trust the RTC.
+
+## Files (row 220)
+
+Row 220 opens a read-only view of `/system`. A folder lists folders
+first, then files with their sizes, at most 64 entries per folder,
+sorted by name. Pages of 10 rows fit the 160 x 120 panel, with a
+`page/total` footer. UP/DOWN move, A opens a folder (".." goes up), C
+goes up, HOME leaves. A on a file only says "Read-only"; nothing in the
+browser writes.
+
+### Deleting an app
+
+B on a folder directly under `/system/apps` opens the delete
+confirmation, which lists what `affected()` reports: the slots,
+generations and reasons the stop would touch. A deletes; B, C or HOME
+keeps the package, and cancel writes nothing.
+
+`delete_package()` runs in a fixed order: refuse while `busy()`;
+`busy_begin()`; `stop_package()`; remove the folder tree; clear the
+saved selection keys that name the package; `busy_end()`. If an app does
+not stop, nothing was deleted and the busy section still closes. Every
+stop goes through `sh.stop_package()`; the task code never calls
+`_zeniba.stop` or `sh.z.stop` itself.
+
+## Interfaces used
+
+| Call | Used for |
+| --- | --- |
+| `add_row` | the three launcher rows 200, 210, 220 |
+| `add_screen` | the boot, clock, files and delete screens |
+| `open_screen` | opening a screen from a row or from a folder |
+| `open_launcher` | leaving any screen back to the launcher |
+| `affected` | listing what a delete would stop, on the confirmation |
+| `stop_package` | stopping a package's instances before removal |
+| `busy` | refusing a delete while the shell is busy |
+| `busy_begin`/`busy_end` | holding the busy section for the whole deletion |
+| `zeniba_settings.load`/`save` | reading and writing `/zeniba/selection.json` |
+| `_zeniba_board.rtc`/`rtc_set` | reading the current time, setting the clock |
+| `zeniba_packages` catalog | the foreground and worker choice lists |
+
+## Host tests
+
+`nix build .#checks.x86_64-linux.setup-host-tests` runs the U03 fixture,
+one case per behavior:
+
+- attach: both modules attach and add rows 200, 210 and 220
+- boot apps: FG and WK chosen independently, None included, saved and booted
+- set clock: the clock app draws the new time; an invalid time is refused
+- files: folders, sizes and pages inside the 160 x 120 panel; nothing written
+- delete: B keeps the package; files byte-identical, generations unchanged
+- delete: A stops what affected() lists, frees the slots, removes the folder
+- delete: refused while busy(); busy_begin() held for the whole deletion
+- delete: the saved default is cleared and the next boot shows it
+
+The mutants each remove one behavior and must fail a designated check:
+
+| Mutant | Removes | Check it must fail |
+| --- | --- | --- |
+| Files row not registered | `add_row` for row 220 | rows in order |
+| an invalid time reaches the RTC | the `valid_time()` guard | never reaches rtc_set |
+| the worker selector is not saved | saving the new worker | the boot log shows the saved pair |
+| pages taller than the panel | `PAGE = 10` (13 instead) | inside the 160 x 120 panel |
+| delete without stopping the package | the `stop_package()` call | both slots are free after the delete |
+| delete not refused while busy | the `busy()` guard | refused while busy |
+| deletion without busy_begin | the `busy_begin()` call | no launch can start |
+| saved default not cleared | the `clear_selection()` call | the foreground key is cleared |
+
+The fixtures add their modules to `shellkit.EXTRA`, because the boot
+unmounts the host root and the shell cannot import a module from the
+source tree later; `shellkit.boot()` imports the names in EXTRA fresh
+before that.
+
+### Results
+
+From a run on the build host, 9 December 2026:
+
+```
+68 checks
+setup: ok
+mutants: 8 passed of 8
+setup host tests: ok
+```
+
+Commit `1713433`, on `main` at `4618ddc`.
+
+## Image audit
+
+`nix build .#checks.x86_64-linux.tufty2350-u03-settings` runs
+[`audit.py`](../experiment/setup/audit.py) against the built image:
+
+- identity: board name and version string;
+- layout: the S02 layout tool on both images, and firmware growth;
+- the frozen code is the tested source: every string constant of this
+  task's modules and of `zeniba_shell.py` is in the image, and the
+  module names are frozen; the image build already fails unless the
+  frozen `zeniba_shell.py` is U01's byte for byte;
+- no function changed size and none was added, against an empty
+  allowlist, and static SRAM is U01's.
+
+| Quantity | U01 | U03 | Change |
+| --- | --- | --- | --- |
+| Firmware partition use | 1,566,116 B | 1,573,932 B | +7,816 B (frozen bytecode, `.rodata` +7,808, `.text` +0) |
+| Firmware partition free | | 523,220 B | |
+| Static SRAM | 229,976 B | 229,976 B | 0 |
+
+The audit passed 18 checks. For the image built on 9 December 2026 from
+commit `1713433`, the UF2 SHA-256 was
+`bfc2c757b404e36b1b036d6fbb3baea803665673379c7edc365132c14868496e`
+(3,148,800 bytes).
+
+## Commands
+
+```sh
+nix build .#tufty2350-u03-settings                         # image; fails on a layout violation
+nix build .#checks.x86_64-linux.setup-host-tests           # fixture cases and mutants
+nix build .#checks.x86_64-linux.tufty2350-u03-settings     # artifact audit against U01
+nix flake check                                            # everything
+```
+
+## What still needs a badge
+
+| Question | Status |
+| --- | --- |
+| Rows and screens legible on the 160 x 120 panel | untested |
+| `rtc_set()` on the real RTC, and the time surviving a reset | untested |
+| Deleting a package of real size from the QSPI FAT, and how long it takes | untested |
+| A real core-1 guest stopping within 3 s before the delete | untested |
+| The selection surviving a reset on the littlefs volume | untested |
+| A TLS connection after setting the clock | untested |
+
+## Limitations
+
+- Deletion works only for folders directly under `/system/apps`.
+- The browser reads at most 64 entries per folder and shows the first
+  ones.
+- A delete that cannot stop an app changes nothing: no folder is
+  removed and no key is cleared.
+- The clock cannot be set before 2000 or after 2099.
