@@ -88,6 +88,8 @@ If a slot is still occupied after 3,000 ms, for example because a callback never
 
 Without a runtime, for example in recovery reached at boot or after a boot with no saved apps, no guest can run. The stop then only shuts down a network service that the boot started, and the format or disk mode goes ahead. Formatting the settings volume needs no stop: guests do not open the private volume.
 
+The stop covers only the wearer menus in the shell. After Ctrl-C at the console, `zeniba_recovery.menu()`, S03's developer path outside the shell, can still format the app volume while core-1 guests are resident.
+
 **USB disk mode.** "USB DISK MODE" with the instructions. The screen is drawn before `zeniba_disk.run()` exports the volume. After the eject it says "Drive ejected; restarting".
 
 ## Launching any listed package
@@ -113,7 +115,7 @@ A guest that spawns an owned worker by app reference gets whatever the reference
 
 | Task | Where | What to know |
 | --- | --- | --- |
-| U02 process manager and Home | `Shell.collect()`, `Shell.input()`, `Shell.open_launcher()` | U01 ships stop-on-Home. Home holds the foreground and opens the launcher, and launching replaces it. The supervisor's `resume_foreground()` has no Python binding yet. `Shell.fg_gen`, `wk_gen`, `wk_label` and `worker_note` hold what each slot runs. The worker's owner is the supervisor's. A process manager stops through `_zeniba.stop(slot, generation)` as system code. |
+| U02 process manager and Home | `Shell.collect()`, `Shell.input()`, `Shell.open_launcher()` | U01 ships hold-on-Home, not stop-on-Home. Home holds the foreground and opens the launcher, and launching another app replaces it. Until then the held foreground, any worker it owns and its `after()` timers stay resident. U02 chooses between pause/resume and stop-on-Home, and owns verifying that a stopped foreground's child is cleaned up. The supervisor's `resume_foreground()` has no Python binding yet. `Shell.fg_gen`, `wk_gen`, `wk_label` and `worker_note` hold what each slot runs. The worker's owner is the supervisor's. A process manager stops through `_zeniba.stop(slot, generation)` as system code. |
 | U03 settings and file browser | `zeniba_settings.save()`, `Shell.scan()` | Offer `catalog.foreground()` and `catalog.workers()`, saving `Package.id`. The boot picks up a new selection at the next reset. Deleting a package must not race a launch: the shell launches only from its own loop, so a browser that runs as a shell screen is serialized with it. Install `zeniba_wifi.facade()` into the settings app's module cache after its `start()` returns. |
 | U04 reference apps | Event `0x4201`, `/system/ca.der` | Foreground apps receive button masks as event `0x4201`. A worker's HTTPS needs the trust anchor on the public volume. The network service object is `Shell.svc`. Hand a worker its facade as P08 does, through `_zeniba.modules(slot)`. |
 | U05 qualification | `Shell.events`, the `ZenibaOS:` console lines | Every boot decision, launch, stop and link change goes to the console. `Shell.events` keeps the last 128 with their times and `Shell.notices` the last 32 supervisor notices. `main.py`'s loop is `Shell.loop()`. |
@@ -229,7 +231,7 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 
 ## Limitations
 
-- Stop-on-Home. A held foreground stays held until another app replaces it. Resume and the process manager are U02's.
+- Hold-on-Home. Home holds the foreground. It, any worker it owns and its `after()` timers stay resident until another app replaces it. Resume, stop-on-Home and the process manager are U02's.
 - The launcher cannot stop a worker. B while one runs reports the slot busy.
 - Boot waits up to 1,000 ms for the worker's `start()`. A worker whose `start()` takes longer starts the foreground anyway, and a foreground launch from the launcher waits up to 3,000 ms for registration until the worker's launch is acknowledged.
 - A foreground whose `start()` runs longer than 3,000 ms keeps the display. Its stop notice opens the launcher when it ends. A callback that never returns needs RESET, and until then the app volume format and USB disk mode are refused.
