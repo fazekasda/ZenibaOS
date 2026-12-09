@@ -99,6 +99,16 @@
           # Task S06. The S03 image plus the saved network configuration:
           # the Wi-Fi file's schema, boot reader, save API and reconnect.
           netconfig = import ./experiment/netconfig { inherit pkgs volumes reference; };
+          # Task U01. The S05 image with S04's discovery, S06's settings
+          # and the firmware launcher, boot order and recovery screens.
+          launcher = import ./experiment/launcher {
+            inherit
+              pkgs
+              rust
+              usbdisk
+              reference
+              ;
+          };
         in
         {
           inherit
@@ -116,6 +126,7 @@
             packages
             usbdisk
             netconfig
+            launcher
             ;
           shell = pkgs.mkShellNoCC {
             packages = tools ++ hostTools;
@@ -139,6 +150,7 @@
         tufty2350-s04-packages = project.${system}.packages.image;
         tufty2350-s05-usbdisk = project.${system}.usbdisk.image;
         tufty2350-s06-netconfig = project.${system}.netconfig.image;
+        tufty2350-u01-launcher = project.${system}.launcher.image;
       });
       devShells = perSystem (system: {
         default = project.${system}.shell;
@@ -162,6 +174,7 @@
             packages
             usbdisk
             netconfig
+            launcher
             ;
         in
         {
@@ -182,6 +195,8 @@
           tufty2350-s05-usbdisk = usbdisk.check;
           netconfig-tests = netconfig.hostTests;
           tufty2350-s06-netconfig = netconfig.check;
+          launcher-host-tests = launcher.hostTests;
+          tufty2350-u01-launcher = launcher.check;
           tufty2350-boardtest = boardServices.check;
           # Host unit tests for the device-independent supervisor. A separate
           # native build, so the firmware package and its inputs are unchanged.

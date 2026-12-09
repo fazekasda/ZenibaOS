@@ -29,6 +29,8 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 
 `nix build .#tufty2350-s06-netconfig` adds the saved Wi-Fi configuration: the USB-editable `wifi.json`, its boot reader, the save API and the explicit reconnect. See [saved network configuration](docs/network-config.md).
 
+`nix build .#tufty2350-u01-launcher` combines package discovery, USB disk mode and the Wi-Fi settings with the firmware launcher: the boot order for the saved worker and foreground, the app list and the on-screen recovery. See [launcher, boot and recovery](docs/launcher.md).
+
 ## Documentation
 
 - [Contribution and development guide](CONTRIBUTING.md)
@@ -40,6 +42,7 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 - [Service discovery and IPC](docs/ipc.md)
 - [Public volume and private defaults](docs/volumes.md)
 - [Saved network configuration](docs/network-config.md)
+- [Launcher, boot and recovery](docs/launcher.md)
 - [V1 implementation tasks and acceptance gates](docs/v1-implementation-plan.md)
 - [Architecture research](docs/architecture-research.md)
 - [First Tufty prototype plan](docs/prototype-plan.md)

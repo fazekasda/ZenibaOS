@@ -68,6 +68,8 @@ Exclusive USB disk mode (task S05) extends the S03 image. `nix build .#tufty2350
 
 The saved network configuration (task S06) extends the S03 image with one patch to the pinned FAT driver. `nix build .#tufty2350-s06-netconfig` builds it, and `nix flake check` runs the `netconfig-tests` and `tufty2350-s06-netconfig` checks. The host tests use synthetic network names and keys only; never put real ones in a test, log or report. The [network configuration notes](docs/network-config.md) describe the file, the API for U01, U03 and U04, and the tests.
 
+The launcher, boot order and recovery screens (task U01) combine S04, S05 and S06 into one image. `nix build .#tufty2350-u01-launcher` builds it, and `nix flake check` runs the `launcher-host-tests` and `tufty2350-u01-launcher` checks. The host tests drive the shell against the host build of the Rust supervisor and the P05 loader. The [launcher notes](docs/launcher.md) describe the boot, the screens, the runtime change and the integration points for U02 to U05.
+
 Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](docs/paced-transfer-fixture.md) serves the controlled download for the lifecycle experiment. `nix flake check` runs its tests.
 
 ## Sending a change
