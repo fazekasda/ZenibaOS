@@ -103,5 +103,27 @@ def case_attach():
     check(labels == ["Processes", "USB disk mode", "Storage and recovery"], "rows in order (%r)" % (labels,))
 
 
+def case_display():
+    h.case("processes: FG and WK with generation, package, phase and owner")
+    sh = boot_holder()
+    fg = z.occupant(FG)
+    w = spawn_owned(sh)
+    open_procs(sh)
+    text = last_shell_text()
+    check("FG Holder #%d" % fg in text and "held" in text, "FG line: Holder, its generation, held (%r)" % text)
+    check("WK Holder #%d" % w in text and "owned by Holder" in text,
+          "Processes shows the worker owned by Holder (%r)" % text)
+    h.case("processes: an independent worker")
+    sh = boot_holder("ticker")
+    wk = z.occupant(WK)
+    open_procs(sh)
+    text = last_shell_text()
+    check("WK Ticker #%d" % wk in text and "running independent" in text,
+          "WK line: Ticker, running, independent (%r)" % text)
+    press(sh, HOME)
+    check(sh.mode == "launcher", "HOME returns to the launcher")
+
+
 case_attach()
+case_display()
 h.finish("procman")

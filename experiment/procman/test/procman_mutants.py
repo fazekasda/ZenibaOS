@@ -9,4 +9,8 @@ MUTANTS = (
      [("    sh.add_row(ROW_PROCS, \"Processes\", _open, _detail)\n", "    pass\n")],
      "rows in order",
      "zeniba_procman.py"),
+    ("owned worker shown as independent",
+     [("    if p.owner_gen:\n", "    if False:\n")],
+     "Processes shows the worker owned by Holder",
+     "zeniba_procman.py"),
 )
