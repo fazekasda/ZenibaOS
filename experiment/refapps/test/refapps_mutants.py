@@ -26,4 +26,9 @@ MUTANTS = (
      [("    if value == \"next\" and len(S[\"waiting\"]) < WAITING_MAX:\n", "    if False:\n")],
      "PEER_GONE after the worker stops",
      "apps/minutely/worker.py"),
+    ("wake press delivered to the app",
+     [("        _light(sh, BACKLIGHT_ON)\n        sh.log(\"screen on\")\n",
+       "        _light(sh, BACKLIGHT_ON)\n        sh.log(\"screen on\")\n        sh.z.post(0, sh.fg_gen, 0x4201, keys)\n")],
+     "the wake press is consumed",
+     "zeniba_power.py"),
 )

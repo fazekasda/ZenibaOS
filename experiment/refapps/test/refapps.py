@@ -271,6 +271,40 @@ def case_ipc():
           "a waiting request ends with PEER_GONE after the worker stops (%r)" % (out[n:],))
 
 
+def case_blank():
+    h.case("screen off across a fetch: the transfer completes with the backlight at 0 until a press")
+    sh = boot_minutely(ref_clock=False)
+    run(sh, 1000)
+    w = worker_mod()
+    seq0 = w.LATEST["seq"]
+    dev.HTTP["delay_ms"] = 5000
+    clock = z.modules(FG)["main"].OUT
+    press(sh, HOME)
+    check(select(sh, "Screen off"), "Screen off listed")
+    levels = []
+    real = board.backlight
+
+    def spy(level):
+        levels.append(level)
+        return real(level)
+
+    board.backlight = spy
+    try:
+        press(sh, A)
+        check(sh.mode == "blank" and board._state["backlight"] == 0, "screen off: blank screen, backlight 0")
+        check(z.phase(FG) == RUNNING, "the foreground keeps running")
+        presses = len(clock[2])
+        long_run(sh, 70000)
+        check(w.LATEST["seq"] > seq0 and w.LATEST["status"] == 0, "a fetch completed while blank (%r)" % (w.LATEST,))
+        check(levels == [0] and sh.mode == "blank", "the backlight stayed at 0 until a press (%r)" % (levels,))
+        press(sh, A)
+        check(board._state["backlight"] == 255 and sh.mode == "app", "a press turns the backlight on and resumes the app")
+        run(sh, 100)
+        check(len(clock[2]) == presses, "the wake press is consumed, not delivered to the app")
+    finally:
+        board.backlight = real
+
+
 case_attach()
 case_install()
 case_offline()
@@ -279,4 +313,5 @@ case_offline_no_facade()
 case_rate()
 case_block()
 case_ipc()
+case_blank()
 h.finish("refapps")
