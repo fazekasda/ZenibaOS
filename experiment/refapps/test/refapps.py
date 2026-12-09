@@ -439,6 +439,22 @@ def case_blank_foreground_dies():
     check(board._state["backlight"] == 255, "the backlight is back on after the blank screen was left")
 
 
+def case_blank_home():
+    h.case("screen off: HOME also wakes the screen and is consumed")
+    sh = boot_minutely(ref_clock=False)
+    run(sh, 1000)
+    clock = z.modules(FG)["main"].OUT
+    press(sh, HOME)
+    check(select(sh, "Screen off"), "Screen off listed")
+    press(sh, A)
+    check(sh.mode == "blank" and board._state["backlight"] == 0, "screen off")
+    presses = len(clock[2])
+    press(sh, HOME)
+    run(sh, 100)
+    check(board._state["backlight"] == 255 and sh.mode == "app", "HOME wakes the blank screen and resumes the app (%r)" % (sh.mode,))
+    check(len(clock[2]) == presses, "the HOME wake press is not delivered to the app")
+
+
 def case_sleep():
     h.case("sleep: both slots free, no transfers, link off, backlight 0, no timers; wake restarts")
     sh = boot_minutely()
@@ -554,6 +570,7 @@ case_worker_waiters()
 case_ipc()
 case_blank()
 case_blank_foreground_dies()
+case_blank_home()
 case_sleep()
 case_sleep_refused()
 h.finish("refapps")
