@@ -80,7 +80,7 @@ What S06 and U01 need from S05 is only the existing contract. Close or flush pub
 | `zeniba_disk.disk_boot()`, `state()`, `host_owns()`, `status()` | For a disk-mode screen. `status()` adds the C statistics and the S03 public state. |
 | `zeniba_disk.run()` | `main.py` calls it in a disk-mode boot. It returns `False` after printing the reason if the export is refused. |
 
-Check `zeniba_disk.disk_boot()` before anything else at boot and launch nothing when it is true. `main.py` does this today. The disk-mode screen is U01's: the S05 boot draws nothing, because the display service is one of the things it does not start.
+Check `zeniba_disk.disk_boot()` before anything else at boot and launch nothing when it is true. `main.py` does this today. The disk-mode screen is U01's: the S05 boot draws nothing, because the display service is one of the things it does not start. The [U01 image](launcher.md) draws it before `run()`.
 
 ### S04 and S06
 
@@ -218,6 +218,6 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 ## Limitations
 
 - FAT has no journal. A cable pulled mid-copy can leave lost clusters or a broken file. S05 keeps the private partition safe and keeps disk mode reachable for the repair; it does not repair the FAT itself.
-- The disk-mode boot shows no screen. U01 owns the display.
+- The S05 image's disk-mode boot shows no screen. The [U01 image](launcher.md) draws one.
 - `request()` without a `stop()` relies on the reset to stop guests; files they had open and unflushed are lost, as with RESET.
 - `powman.reset_into_msc()` and the vendor `import _msc` both reach the same disk-mode boot; neither stops guests first.

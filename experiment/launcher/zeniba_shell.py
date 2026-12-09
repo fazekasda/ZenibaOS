@@ -1,0 +1,922 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# ZenibaOS U01: the firmware shell. Frozen into the U01 image and run by its
+# main.py on core 0, so it works whatever the public volume holds: missing,
+# corrupt or full of broken apps.
+#
+# Boot, in this order (docs/launcher.md):
+#
+#   1. Disk-mode boot (S05: double-tap RESET or a request from the launcher
+#      or recovery): draw the USB disk screen and run zeniba_disk.run().
+#      Nothing else starts: no runtime, no guest, no radio.
+#   2. Recovery gesture: C held while the badge starts opens recovery and
+#      starts nothing saved. Read from the pins before the input service
+#      claims them.
+#   3. Unusable public volume (S03): on-screen recovery, no app.
+#   4. Ordinary boot: the S03 selection and the S06 boot reader. The saved
+#      worker and foreground are resolved with zeniba_packages.find() and
+#      registered before the first run(). The worker is spawned first, as
+#      an independent instance, and given WORKER_START_MS to start or fail.
+#      Then the foreground launches. Only after it is running, or has
+#      failed into the launcher, does the network service start and the
+#      Wi-Fi join begin (S06 attach/start), so association never delays the
+#      first frame.
+#
+# The system loop then polls the buttons, the network service and the
+# runtime. A foreground that is missing, fails to start, raises or exits
+# returns the display to the built-in launcher with the reason; an
+# independent worker keeps running. Home holds the foreground (P08 latch)
+# and opens the launcher; launching another app replaces it.
+#
+# The launcher lists zeniba_packages.scan() with each package's role and
+# display compatibility. A launch re-resolves the package with find() and
+# registers it under FG_REF or WORKER_REF just before the supervisor launch.
+# Registration after run() needs the U01 runtime rule: system code between
+# run() calls, no launch pending (OSError(EBUSY) otherwise). So any number
+# of listed packages can be launched, not just eight registered at boot.
+import time
+
+import zeniba_volumes as zv
+
+FG = 0
+WORKER = 1
+# App references the shell uses. The boot registers both before the first
+# run(); the launcher re-registers them before each launch.
+FG_REF = 1
+WORKER_REF = 2
+
+TICK_MS = 5
+WORKER_START_MS = 1000
+FG_START_MS = 3000
+SETTLE_MS = 3000
+STOP_MS = 3000
+WORKER_STACK = 16 * 1024
+# The shell keeps the most recent notices and events only, so a long
+# session does not grow the heap.
+NOTICES_MAX = 32
+EVENTS_MAX = 128
+
+# The event kind a foreground receives for button presses; the argument is
+# the mask of buttons pressed since the last event (A 0x10, B 0x08,
+# C 0x04, UP 0x02, DOWN 0x01). HOME is the shell's and never delivered.
+EV_BUTTONS = 0x4201
+
+# Supervisor notice kinds and stop reasons (zeniba_supervisor.h).
+STARTED = 1
+STOPPED = 2
+REQUESTED = 1
+STOPPED_BY_OWNER = 2
+OWNER_STOPPED = 3
+REPLACED = 4
+EXITED = 5
+START_FAILED = 6
+RAISED = 7
+REASON_TEXT = {REQUESTED: "stopped", STOPPED_BY_OWNER: "stopped by its owner", OWNER_STOPPED: "its owner stopped",
+               REPLACED: "replaced", EXITED: "exited", START_FAILED: "failed to start", RAISED: "raised"}
+PHASE_RUNNING = 2
+PHASE_HELD = 3
+# Exception classes of the bounded error detail (zeniba_supervisor.h).
+EXC_NAMES = {1: "an exception", 2: "MemoryError", 3: "KeyboardInterrupt", 4: "RuntimeError", 5: "TypeError",
+             6: "ValueError", 7: "AttributeError", 8: "NameError", 9: "ImportError", 10: "OSError",
+             11: "LookupError", 12: "ArithmeticError", 13: "AssertionError", 0xF0: "no registered app",
+             0xF1: "no context", 0xF2: "a native lock held", 0xF3: "the wrong core"}
+
+# Recovery gesture: C (GPIO 10, active low) held while the badge starts.
+GESTURE_PIN = 10
+GESTURE_MASK = 0x04
+# Trust anchor for the network service: DER, on the public volume.
+TRUST_FILE = zv.PUBLIC_ROOT + "/ca.der"
+TRUST_MAX = 4096
+
+EBUSY = 16
+
+# Screen: 160 x 120, 5 x 7 glyphs at 6 px per character and 9 px per line.
+W = 160
+H = 120
+COLS = 26
+LINE = 9
+ROWS = 7
+BLACK = 0
+WHITE = 0xFFFF
+GREY = 0x8410
+YELLOW = 0xFFE0
+RED = 0xF800
+GREEN = 0x07E0
+CYAN = 0x07FF
+
+A = 0x10
+B = 0x08
+C = 0x04
+UP = 0x02
+DOWN = 0x01
+HOME = 0x20
+
+_ticks = time.ticks_ms
+_diff = time.ticks_diff
+
+
+def _deadline(ms):
+    return time.ticks_add(_ticks(), ms)
+
+
+def _log(text):
+    print("ZenibaOS: " + text)
+
+
+def _boot_buttons():
+    """The buttons held now, from the pins, before the input service
+    claims them. Only the recovery gesture is read."""
+    try:
+        import machine
+
+        pin = machine.Pin(GESTURE_PIN, machine.Pin.IN, machine.Pin.PULL_UP)
+        time.sleep_us(100)
+        return GESTURE_MASK if pin.value() == 0 else 0
+    except Exception:  # noqa: BLE001 - no gesture is the safe answer
+        return 0
+
+
+def _start_core1(z):
+    """Starts the P04 worker dispatcher on core 1 once per boot."""
+    import _thread
+
+    _thread.stack_size(WORKER_STACK)
+    _thread.start_new_thread(z.worker_loop, ())
+    end = _deadline(1000)
+    while not z.worker_ready() and _diff(end, _ticks()) > 0:
+        time.sleep_ms(1)
+    return z.worker_ready()
+
+
+def wrap(text, cols=COLS):
+    """Words into lines of at most cols characters."""
+    out = []
+    for para in str(text).split("\n"):
+        line = ""
+        for word in para.split(" "):
+            while len(word) > cols:
+                if line:
+                    out.append(line)
+                    line = ""
+                out.append(word[:cols])
+                word = word[cols:]
+            if not line:
+                line = word
+            elif len(line) + 1 + len(word) <= cols:
+                line += " " + word
+            else:
+                out.append(line)
+                line = word
+        out.append(line)
+    return out
+
+
+def error_text(detail):
+    cls = detail >> 24
+    line = detail & 0xFFFFFF
+    name = EXC_NAMES.get(cls, "error %d" % cls)
+    return name + (" at line %d" % line if line and cls < 0xF0 else "")
+
+
+def stop_text(reason, detail):
+    text = REASON_TEXT.get(reason, "stopped")
+    if reason in (START_FAILED, RAISED):
+        text += ": " + error_text(detail)
+    return text
+
+
+class Item:
+    """One launcher row: a package or a system action."""
+
+    def __init__(self, label, pkg=None, action=None):
+        self.label = label
+        self.pkg = pkg
+        self.action = action
+
+
+class Shell:
+    def __init__(self, log=_log, console=print):
+        import _zeniba
+        import _zeniba_board
+
+        self.z = _zeniba
+        self.board = _zeniba_board
+        self.log = log
+        self.console = console
+        self.display_ok = False
+        self.board_ok = False
+        self.presses = 0
+        self.zn = None
+        self.runtime = False
+        self.mode = None
+        self.reason = ""
+        self.message = ""
+        self.items = []
+        self.sel = 0
+        self.top = 0
+        self.catalog = None
+        self.fg_gen = 0
+        self.fg_label = None
+        self.wk_gen = 0
+        self.wk_label = None
+        self.worker_note = ""
+        self.notices = []
+        self.svc = None
+        self.wifi = None
+        self.net_note = "off"
+        self.net_started = False
+        self.recovery_items = []
+        self.confirm = None
+        self.dirty = True
+        self.safe = False
+        self.selection = None
+        self.events = []  # (what, ms, fields), the last EVENTS_MAX
+
+    # ---- small helpers ----
+
+    def note(self, what, **fields):
+        self.events.append((what, _ticks(), fields))
+        if len(self.events) > EVENTS_MAX:
+            self.events.pop(0)
+
+    def ensure_runtime(self):
+        if self.runtime:
+            return True
+        self.z.init()
+        ok = _start_core1(self.z)
+        self.runtime = True
+        if not ok:
+            self.log("worker dispatcher did not start; workers cannot run")
+        return ok
+
+    def pump(self, ms, until=None):
+        self.ensure_runtime()
+        end = _deadline(ms)
+        while True:
+            self.z.run(TICK_MS)
+            self.collect()
+            if until is not None and until():
+                return True
+            if _diff(end, _ticks()) <= 0:
+                return until is not None and until()
+
+    def collect(self):
+        """Takes the supervisor's notices and applies them."""
+        if not self.runtime:
+            return
+        for n in self.z.notices():
+            kind, slot, gen, reason, detail = n
+            self.notices.append(n)
+            if len(self.notices) > NOTICES_MAX:
+                self.notices.pop(0)
+            if kind != STOPPED:
+                continue
+            if self.svc is not None:
+                try:
+                    self.svc.instance_stopped(slot, gen)
+                except Exception:  # noqa: BLE001
+                    pass
+            if slot == FG and gen == self.fg_gen:
+                self.fg_gen = 0
+                if reason != REPLACED:
+                    why = "%s %s" % (self.fg_label, stop_text(reason, detail))
+                    self.log("foreground " + why)
+                    self.note("fg_stopped", reason=reason, detail=detail)
+                    self.open_launcher(why)
+            elif slot == WORKER and gen == self.wk_gen:
+                self.wk_gen = 0
+                self.worker_note = "%s %s" % (self.wk_label, stop_text(reason, detail))
+                self.log("worker " + self.worker_note)
+                self.note("wk_stopped", reason=reason, detail=detail)
+                self.dirty = True
+
+    def stopped(self, slot, gen):
+        for n in self.notices:
+            if n[0] == STOPPED and n[1] == slot and n[2] == gen:
+                return n
+        return None
+
+    def register(self, ref, root, entry):
+        """Registers a package, waiting out a pending launch. Returns None
+        or the reason it could not be registered."""
+        end = _deadline(SETTLE_MS)
+        while True:
+            try:
+                self.z.register_package(ref, root, entry)
+                return None
+            except OSError as e:
+                if e.args[0] != EBUSY:
+                    return "cannot register: %r" % (e,)
+            if _diff(end, _ticks()) <= 0:
+                return "another program is still starting; try again"
+            self.z.run(TICK_MS)
+            self.collect()
+
+    # ---- display ----
+
+    def clear(self, color=BLACK):
+        if self.display_ok:
+            self.board.fill(0, 0, W, H, color)
+
+    def text(self, x, y, s, color=WHITE, scale=1):
+        if self.display_ok:
+            self.board.text(x, y, s, scale, color)
+
+    def present(self):
+        if not self.display_ok:
+            return
+        end = _deadline(200)
+        while self.board.present() != 0 and _diff(end, _ticks()) > 0:
+            self.board.ready()
+
+    def lines(self, y, text, color=WHITE, rows=99):
+        for s in wrap(text)[:rows]:
+            self.text(2, y, s, color)
+            y += LINE
+        return y
+
+    # ---- boot ----
+
+    def boot(self):
+        held = _boot_buttons()
+        try:
+            import zeniba_disk as zd
+        except ImportError:
+            zd = None
+        if zd is not None and zd.disk_boot():
+            return self.disk_boot(zd)
+        self.init_board()
+        if held & GESTURE_MASK:
+            self.safe = True
+            self.log("recovery gesture (C held): saved apps not started")
+            self.note("gesture")
+            return self.open_recovery("C was held at start: saved apps were not started.")
+        if zv.needs_recovery():
+            self.log("public volume unusable: %s %s" % zv.public_state())
+            return self.open_recovery("The app volume cannot be used.")
+        if not zv.layout_ok():
+            for issue in zv.report()["public_issues"]:
+                self.log("public volume layout: " + issue)
+        import zeniba_settings
+
+        sel = zeniba_settings.load()
+        self.selection = sel
+        self.log("boot selection foreground=%r worker=%r (%s%s)" % (
+            sel["foreground"], sel["worker"], sel["source"], ", " + sel["reason"] if sel["reason"] else ""))
+        try:
+            import zeniba_wifi
+
+            self.wifi = zeniba_wifi
+            zeniba_wifi.boot_read(self.console)
+        except ImportError:
+            self.wifi = None
+        self.start_saved(sel["worker"], sel["foreground"])
+        self.start_network()
+
+    def init_board(self):
+        try:
+            st_rtc, st_display = self.board.init()
+        except Exception as e:  # noqa: BLE001 - recovery still runs on the console
+            self.log("board services failed: %r" % (e,))
+            return
+        self.board_ok = True
+        self.display_ok = st_display == 0
+        if not self.display_ok:
+            self.log("display init status %d; console only" % st_display)
+
+    def disk_boot(self, zd):
+        self.init_board()
+        self.mode = "disk"
+        self.draw_disk("The computer owns the app drive. Copy files, then eject it to restart.")
+
+        def log(s):
+            print(s)
+            if "ejected" in s:
+                self.draw_disk("Drive ejected; restarting.")
+
+        if not zd.run(log):
+            self.open_recovery("USB disk mode was refused. Press RESET to restart normally.")
+            return False
+        return True
+
+    def draw_disk(self, msg):
+        self.clear()
+        self.text(2, 4, "USB DISK MODE", YELLOW, 2)
+        self.lines(30, msg)
+        self.lines(84, "HOME+RESET: firmware update. RESET: restart.", GREY)
+        self.present()
+
+    def resolve(self, name, role):
+        """(root, entry, label) for a saved name, or (None, reason, label)."""
+        import zeniba_packages as zp
+
+        p = zp.find(name)
+        label = p.label if p.label else name
+        try:
+            root, entry = p.launch(role)
+        except ValueError as e:
+            st = p.status()
+            return None, "%s %r %s: %s" % (role, name, "is missing" if st == zp.MISSING else "cannot start",
+                                            e.args[0] if e.args else st), label
+        return root, entry, label
+
+    def start_saved(self, worker, foreground):
+        """The boot launch order: worker, then foreground."""
+        wk = fg = None
+        why = ""
+        if worker is not None:
+            wk = self.resolve(worker, "worker")
+            if wk[0] is None:
+                self.worker_note = wk[1]
+                self.log(wk[1] + "; continuing without a worker")
+                self.note("wk_skipped", why=wk[1])
+                wk = None
+        if foreground is None:
+            why = "No default app is chosen yet."
+        else:
+            fg = self.resolve(foreground, "foreground")
+            if fg[0] is None:
+                why = fg[1]
+                self.log(why)
+                fg = None
+        if wk is None and fg is None:
+            self.note("no_saved_apps")
+            self.open_launcher(why)
+            return
+        self.ensure_runtime()
+        # Both refs are registered before the first run(): nothing a slow
+        # worker start does can then hold up the foreground's registration.
+        if wk is not None:
+            self.z.register_package(WORKER_REF, wk[0], wk[1])
+        if fg is not None:
+            self.z.register_package(FG_REF, fg[0], fg[1])
+        if wk is not None:
+            self.spawn(wk[2], WORKER_START_MS)
+        if fg is not None:
+            self.launch_foreground(fg[2])
+        else:
+            self.open_launcher(why)
+
+    def spawn(self, label, wait_ms):
+        """Starts WORKER_REF as an independent worker. True once running."""
+        if self.z.occupant(WORKER):
+            self.message = "Worker slot busy: %s" % (self.wk_label or "a worker")
+            return False
+        gen = self.z.spawn_worker(WORKER_REF)
+        if gen <= 0:
+            self.message = "Worker not started (%d)" % gen
+            return False
+        self.wk_gen = gen
+        self.wk_label = label
+        self.worker_note = "%s starting" % label
+        self.note("wk_spawn", gen=gen)
+        self.log("worker %s spawned as instance %d" % (label, gen))
+        self.pump(wait_ms, lambda: self.z.phase(WORKER) == PHASE_RUNNING and self.z.occupant(WORKER) == gen
+                  or self.stopped(WORKER, gen) is not None)
+        if self.wk_gen == gen and self.z.phase(WORKER) == PHASE_RUNNING:
+            self.worker_note = "%s running" % label
+            self.note("wk_running", gen=gen)
+            return True
+        if self.stopped(WORKER, gen) is not None:
+            self.message = "Worker " + self.worker_note
+        return False
+
+    def launch_foreground(self, label):
+        """Launches FG_REF, replacing any foreground. True once running."""
+        old = self.z.occupant(FG)
+        gen = self.z.launch_foreground(FG_REF)
+        self.note("fg_launch", gen=gen)
+        if gen == 0:
+            self.pump(STOP_MS, lambda: self.z.occupant(FG) not in (0, old))
+            gen = self.z.occupant(FG)
+            if gen in (0, old):
+                self.open_launcher("%s could not replace the current app" % label)
+                return False
+        self.fg_gen = gen
+        self.fg_label = label
+        self.mode = "app"
+        self.log("foreground %s launched as instance %d" % (label, gen))
+        self.pump(FG_START_MS, lambda: self.fg_gen != gen or (
+            self.z.phase(FG) == PHASE_RUNNING and self.z.occupant(FG) == gen))
+        if self.fg_gen == gen and self.z.phase(FG) == PHASE_RUNNING:
+            self.note("fg_running", gen=gen)
+            return True
+        if self.fg_gen == gen:
+            # start() is still running after FG_START_MS: it keeps the
+            # display; the loop takes its notice when it ends.
+            self.note("fg_slow", gen=gen)
+            return True
+        return False
+
+    # ---- network (S06) ----
+
+    def read_trust(self):
+        try:
+            st = __import__("os").stat(TRUST_FILE)
+            if st[6] > TRUST_MAX:
+                self.log("%s larger than %d bytes; ignored" % (TRUST_FILE, TRUST_MAX))
+                return None
+            with open(TRUST_FILE, "rb") as f:
+                return f.read(TRUST_MAX)
+        except OSError:
+            return None
+
+    def start_network(self):
+        """S06's U01 wiring, after the foreground has started: create the
+        service, attach it with the trust anchor, start the join. Returns
+        at once; poll() tracks the join."""
+        if self.net_started or self.safe or self.wifi is None:
+            if self.wifi is None and not self.safe:
+                self.net_note = "no Wi-Fi settings module"
+            return
+        self.net_started = True
+        self.note("net_start")
+        try:
+            import _zeniba_net
+            import zeniba_net as zn
+            from zeniba_net_device import Port
+
+            _zeniba_net.init()
+            self.zn = zn
+            self.svc = zn.Service(Port(), self.z)
+            self.wifi.attach(self.svc, self.read_trust())
+            joining = self.wifi.start()
+        except Exception as e:  # noqa: BLE001 - offline is a usable state
+            self.svc = None
+            self.net_note = "network unavailable (%s)" % type(e).__name__
+            self.log(self.net_note)
+            return
+        self.net_note = "joining" if joining else "offline: " + self.wifi.current()["state"]
+        self.log("Wi-Fi " + ("join started" if joining else "stays off (%s)" % self.wifi.current()["state"]))
+        self.note("net_joining" if joining else "net_off")
+
+    def poll_network(self):
+        if self.svc is None:
+            return
+        try:
+            self.svc.poll()
+            self.wifi.poll()
+        except Exception as e:  # noqa: BLE001
+            self.log("network poll raised %r" % (e,))
+        name = self.zn.LINK_NAMES[self.svc.link]
+        if name != self.net_note:
+            self.net_note = name
+            self.note("link", state=name)
+            self.dirty = True
+
+    # ---- the system loop ----
+
+    def loop(self, steps=-1):
+        while steps != 0:
+            if steps > 0:
+                steps -= 1
+            self.step()
+
+    def step(self):
+        self.poll_network()
+        self.input()
+        if self.runtime:
+            self.z.run(TICK_MS)
+            self.collect()
+        else:
+            # Recovery or the launcher before any launch: nothing to run.
+            time.sleep_ms(TICK_MS)
+        if self.mode in ("launcher", "recovery", "confirm") and self.dirty:
+            self.draw()
+
+    def input(self):
+        if not self.board_ok:
+            return
+        ev = self.board.poll()
+        pressed = ev[0] if ev is not None else 0
+        if pressed & HOME and self.mode == "app" and self.runtime:
+            self.z.press_home()
+            self.note("home_press")
+        if self.runtime:
+            h = self.z.take_home()
+            if h is not None:
+                self.note("home_taken", gen=h)
+                self.open_launcher("Home")
+        other = pressed & ~HOME
+        if not other:
+            return
+        if self.mode == "app":
+            if self.fg_gen and self.z.phase(FG) == PHASE_RUNNING:
+                self.z.post(FG, self.fg_gen, EV_BUTTONS, other)
+        elif self.mode == "launcher":
+            self.launcher_key(other)
+        elif self.mode == "recovery":
+            self.recovery_key(other)
+        elif self.mode == "confirm":
+            self.confirm_key(other)
+
+    # ---- launcher ----
+
+    def open_launcher(self, why=""):
+        self.mode = "launcher"
+        self.reason = why
+        self.scan()
+        self.note("launcher", why=why)
+        self.dirty = True
+        self.draw()
+
+    def scan(self):
+        import zeniba_packages as zp
+
+        cat = zp.scan()
+        self.catalog = cat
+        items = [Item(p.label, pkg=p) for p in cat.packages]
+        items.append(Item("USB disk mode", action="disk"))
+        items.append(Item("Storage and recovery", action="recovery"))
+        self.items = items
+        if self.sel >= len(items):
+            self.sel = 0
+        self.log("launcher: %d packages (%s)%s" % (len(cat.packages), cat.state,
+                                                   ", " + cat.reason if cat.reason else ""))
+
+    @staticmethod
+    def tag(p):
+        fg, wk = p.can("foreground"), p.can("worker")
+        if fg and wk:
+            return "FG+WK"
+        if fg:
+            return "FG"
+        if wk:
+            return "WK"
+        return "!"
+
+    def detail(self, item):
+        if item.action == "disk":
+            return "Restart as a USB drive to copy apps. Eject to restart."
+        if item.action == "recovery":
+            return "Volume state, retry, format."
+        p = item.pkg
+        if p.status() == "ok":
+            roles = []
+            if p.can("foreground"):
+                roles.append("A: open")
+            if p.can("worker"):
+                roles.append("B: run worker")
+            return " ".join(roles)
+        return "%s: %s" % (p.status(), p.reason())
+
+    def draw(self):
+        self.dirty = False
+        if self.mode == "launcher":
+            self.draw_launcher()
+        elif self.mode == "recovery":
+            self.draw_recovery()
+        elif self.mode == "confirm":
+            self.draw_confirm()
+
+    def draw_launcher(self):
+        self.clear()
+        self.text(2, 1, "ZenibaOS", CYAN)
+        status = "W:" + (self.wk_label if self.wk_gen else "-") + " N:" + self.net_note
+        self.text(56, 1, status[:17], GREY)
+        y = 11
+        if self.reason:
+            y = self.lines(y, self.reason, YELLOW, 2)
+        if self.worker_note and not self.wk_gen:
+            # Why no worker runs: missing, failed to start, stopped.
+            y = self.lines(y, "Worker: " + self.worker_note, GREY, 2)
+        rows = max(1, ROWS - (y - 11) // LINE)
+        if self.sel < self.top:
+            self.top = self.sel
+        if self.sel >= self.top + rows:
+            self.top = self.sel - rows + 1
+        for i in range(self.top, min(len(self.items), self.top + rows)):
+            it = self.items[i]
+            mark = ">" if i == self.sel else " "
+            tag = "" if it.pkg is None else self.tag(it.pkg)
+            color = WHITE if it.pkg is None or tag != "!" else GREY
+            self.text(2, y, (mark + it.label)[:20], YELLOW if i == self.sel else color)
+            self.text(124, y, tag, color)
+            y += LINE
+        if self.items:
+            self.lines(H - 3 * LINE, self.detail(self.items[self.sel]), GREY, 2)
+        if self.message:
+            self.text(2, H - LINE, self.message[:COLS], RED)
+        self.present()
+
+    def launcher_key(self, keys):
+        n = len(self.items)
+        if keys & UP:
+            self.sel = (self.sel - 1) % n
+        elif keys & DOWN:
+            self.sel = (self.sel + 1) % n
+        elif keys & C:
+            self.scan()
+        elif keys & (A | B):
+            it = self.items[self.sel]
+            if it.action == "disk":
+                return self.disk_request()
+            if it.action == "recovery":
+                return self.open_recovery("")
+            self.launch(it.pkg, "foreground" if keys & A else "worker")
+        self.dirty = True
+
+    def launch(self, pkg, role):
+        """Launches one role of a listed package through the supervisor."""
+        import zeniba_packages as zp
+
+        self.message = ""
+        if pkg.id is None:
+            self.message = "Rename this folder"
+            return False
+        # Checked again now: the scan may be older than the volume.
+        p = zp.find(pkg.id)
+        try:
+            root, entry = p.launch(role)
+        except ValueError as e:
+            why = e.args[0] if e.args else p.status()
+            self.message = why[:60]
+            self.log("launch refused: %s %s: %s" % (pkg.id, role, why))
+            return False
+        self.ensure_runtime()
+        if role == "worker" and self.z.occupant(WORKER):
+            self.message = "Worker slot busy: %s" % (self.wk_label or "worker")
+            return False
+        why = self.register(FG_REF if role == "foreground" else WORKER_REF, root, entry)
+        if why is not None:
+            self.message = why
+            return False
+        self.log("launch %s %s from %s/%s" % (role, p.id, root, entry))
+        self.note("launch", name=p.id, role=role)
+        if role == "worker":
+            ok = self.spawn(p.label, WORKER_START_MS)
+            if ok:
+                self.message = "Worker %s running" % p.label
+            self.dirty = True
+            return ok
+        self.reason = ""
+        return self.launch_foreground(p.label)
+
+    # ---- stopping, disk mode ----
+
+    def stop_guests(self):
+        """Stops both slots through the supervisor, gives them STOP_MS to
+        empty, then shuts the network service down. True only when both
+        slots are confirmed free: formatting the public volume and USB disk
+        mode go ahead only then (S03, S05). On False the slot still
+        occupied keeps running, the network is left as it is and the caller
+        must not touch the volume. Without a runtime no guest can run, so
+        only the network is stopped."""
+        fg = wk = 0
+        if self.runtime:
+            for slot in (FG, WORKER):
+                gen = self.z.occupant(slot)
+                if gen:
+                    self.z.stop(slot, gen)
+            self.pump(STOP_MS, lambda: not self.z.occupant(FG) and not self.z.occupant(WORKER))
+            fg, wk = self.z.occupant(FG), self.z.occupant(WORKER)
+        free = not fg and not wk
+        if free and self.svc is not None:
+            try:
+                self.svc.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+            self.svc = None
+            self.net_note = "off"
+        self.note("stopped_all", fg=fg, wk=wk, net=self.svc is None)
+        if not free:
+            self.log("apps did not stop within %d ms (foreground %d, worker %d)" % (STOP_MS, fg, wk))
+        return free
+
+    def stop_all(self):
+        """The stop for zeniba_disk.request(): stop_guests(), raising
+        OSError(EBUSY) when a slot is still occupied, so request() releases
+        nothing and does not reset."""
+        if not self.stop_guests():
+            self.reason = "An app did not stop; USB disk mode was refused."
+            raise OSError(EBUSY, "an app did not stop")
+
+    def disk_request(self):
+        try:
+            import zeniba_disk as zd
+        except ImportError:
+            self.message = "No USB disk mode"
+            return False
+        self.draw_disk("Stopping apps and restarting as a USB drive...")
+        self.note("disk_request")
+        try:
+            zd.request(stop=self.stop_all, log=print)
+        except OSError as e:
+            self.log("USB disk mode refused: %r" % (e,))
+            self.note("disk_refused")
+        self.message = "USB disk mode refused"
+        self.dirty = True
+        return False
+
+    # ---- recovery ----
+
+    def open_recovery(self, why):
+        import zeniba_storage as zs
+
+        self.mode = "recovery"
+        self.reason = why
+        items = []
+        if not zv.disk_owned():
+            if zv.needs_recovery():
+                items.append(("Retry the app volume", "retry"))
+            items.append(("USB disk mode", "disk"))
+            items.append(("Format the app volume", "format_public"))
+        if zs.private_state()[0] == zs.UNMOUNTED:
+            items.append(("Format settings volume", "format_private"))
+        items.append(("Open the launcher", "launcher"))
+        self.recovery_items = items
+        self.sel = 0
+        self.note("recovery", why=why)
+        self.dirty = True
+        self.draw()
+
+    def draw_recovery(self):
+        import zeniba_recovery as zr
+
+        self.clear()
+        self.text(2, 1, "RECOVERY", RED)
+        y = 11
+        if self.reason:
+            y = self.lines(y, self.reason, YELLOW, 2)
+        rep = zr.lines()[1:3]
+        for r in rep:
+            y = self.lines(y, r, GREY, 2)
+        for i, (label, _a) in enumerate(self.recovery_items):
+            self.text(2, y, (">" if i == self.sel else " ") + label, YELLOW if i == self.sel else WHITE)
+            y += LINE
+        if self.message:
+            self.text(2, H - LINE, self.message[:COLS], RED)
+        self.present()
+
+    def recovery_key(self, keys):
+        import zeniba_recovery as zr
+
+        n = len(self.recovery_items)
+        if keys & UP:
+            self.sel = (self.sel - 1) % n
+        elif keys & DOWN:
+            self.sel = (self.sel + 1) % n
+        elif keys & A:
+            action = self.recovery_items[self.sel][1]
+            self.note("recovery_action", action=action)
+            if action == "retry":
+                state = zr.retry(log=print)
+                self.message = "app volume: %s" % state[0]
+                if not zv.needs_recovery():
+                    return self.open_launcher("App volume mounted.")
+                return self.open_recovery(self.reason)
+            if action == "disk":
+                # The same stop as from the launcher, with or without a
+                # runtime: the network started at boot is shut down too.
+                return self.disk_request()
+            elif action in ("format_public", "format_private"):
+                self.confirm = action
+                self.mode = "confirm"
+                self.presses = 0
+            elif action == "launcher":
+                return self.open_launcher(self.reason)
+        self.dirty = True
+
+    def draw_confirm(self):
+        what = "app volume (apps, assets, Wi-Fi file)" if self.confirm == "format_public" else \
+            "settings volume (boot selections)"
+        self.clear()
+        self.text(2, 1, "ERASE?", RED, 2)
+        y = self.lines(22, "This erases every file on the %s." % what)
+        self.lines(y + 4, "Press B three times to erase. Any other button cancels. (%d/3)" % self.presses, YELLOW)
+        self.present()
+
+    def confirm_key(self, keys):
+        import zeniba_recovery as zr
+        import zeniba_storage as zs
+
+        if keys != B:
+            self.note("confirm_cancelled")
+            self.message = "Cancelled; nothing was written."
+            return self.open_recovery(self.reason)
+        self.presses += 1
+        self.dirty = True
+        if self.presses < 3:
+            return
+        if self.confirm == "format_public":
+            # S03: every guest stopped and every public file closed first.
+            why = self.reason
+            if not self.stop_guests():
+                self.note("format_refused")
+                self.message = "Apps did not stop; refused"
+                return self.open_recovery("An app did not stop, so nothing was erased.")
+            self.reason = why
+        phrase = zv.CONFIRM if self.confirm == "format_public" else zs.CONFIRM
+        fn = zr.format_public if self.confirm == "format_public" else zr.format_private
+        state = fn(read=lambda _p: phrase, log=print)
+        self.note("formatted", target=self.confirm, state=state)
+        self.message = "%s: %s" % (self.confirm, state if isinstance(state, str) else state[0])
+        if not zv.needs_recovery():
+            return self.open_launcher("Formatted. Copy apps over USB disk mode.")
+        return self.open_recovery(self.reason)
+
+
+def main():
+    sh = Shell()
+    sh.boot()
+    sh.loop()

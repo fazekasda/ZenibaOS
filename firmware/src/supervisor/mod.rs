@@ -601,6 +601,20 @@ impl Supervisor {
         })
     }
 
+    /// True while some app reference may still be read for a launch: a
+    /// foreground app is queued, or an occupant's `Launch` has not been
+    /// handed to its dispatcher or not yet acknowledged. While this is false
+    /// no dispatcher reads the app registry until the next launch request,
+    /// so system code may change what an `AppRef` names (U01).
+    pub fn launch_pending(&self) -> bool {
+        self.queued_foreground.is_some()
+            || self.slots.iter().any(|s| {
+                s.occupant.as_ref().is_some_and(|i| {
+                    !i.launched || matches!(i.in_flight, Some((CommandKind::Launch, _)))
+                })
+            })
+    }
+
     /// True if `id` occupies its slot and is not stopping.
     pub fn is_live(&self, id: InstanceId) -> bool {
         self.occupant(id.slot)
