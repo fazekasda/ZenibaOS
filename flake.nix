@@ -85,6 +85,15 @@
           # Task S03. The S02 image plus the public volume, the boot
           # selections and the firmware-resident storage recovery.
           volumes = import ./experiment/volumes { inherit pkgs storage reference; };
+          # Task S05. The S03 image plus exclusive USB disk mode.
+          usbdisk = import ./experiment/usbdisk {
+            inherit
+              pkgs
+              volumes
+              storage
+              reference
+              ;
+          };
           # Task S06. The S03 image plus the saved network configuration:
           # the Wi-Fi file's schema, boot reader, save API and reconnect.
           netconfig = import ./experiment/netconfig { inherit pkgs volumes reference; };
@@ -102,6 +111,7 @@
             lifecycle
             storage
             volumes
+            usbdisk
             netconfig
             ;
           shell = pkgs.mkShellNoCC {
@@ -123,6 +133,7 @@
         tufty2350-p08-lifecycle = project.${system}.lifecycle.image;
         tufty2350-s02-storage = project.${system}.storage.image;
         tufty2350-s03-volumes = project.${system}.volumes.image;
+        tufty2350-s05-usbdisk = project.${system}.usbdisk.image;
         tufty2350-s06-netconfig = project.${system}.netconfig.image;
       });
       devShells = perSystem (system: {
@@ -144,6 +155,7 @@
             lifecycle
             storage
             volumes
+            usbdisk
             netconfig
             ;
         in
@@ -158,6 +170,9 @@
           tufty2350-s02-storage = storage.check;
           volumes-boot-tests = volumes.bootTests;
           tufty2350-s03-volumes = volumes.check;
+          usbdisk-host-tests = usbdisk.hostTests;
+          usbdisk-boot-tests = usbdisk.bootTests;
+          tufty2350-s05-usbdisk = usbdisk.check;
           netconfig-tests = netconfig.hostTests;
           tufty2350-s06-netconfig = netconfig.check;
           tufty2350-boardtest = boardServices.check;

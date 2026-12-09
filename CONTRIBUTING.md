@@ -62,6 +62,8 @@ The lifecycle gate (task P08) integrates the P02 board services into the P07 ima
 
 The flash layout and flash service (task S02) extend the P08 image. `nix build .#tufty2350-s02-storage` builds it and fails if the image or any UF2 block leaves its partition. `nix flake check` runs the `storage-tests` and `tufty2350-s02-storage` checks. The [storage notes](docs/storage.md) describe the layout, the service interface for later storage tasks and the bench procedure.
 
+Exclusive USB disk mode (task S05) extends the S03 image. `nix build .#tufty2350-s05-usbdisk` builds it, and `nix flake check` runs the `usbdisk-host-tests`, `usbdisk-boot-tests` and `tufty2350-s05-usbdisk` checks. The boot tests need no badge: they drive the pinned TinyUSB MSC driver and the host's own FAT tools (mtools, dosfstools) against the image's code. The [USB disk mode notes](docs/usb-disk.md) describe the gestures, the ownership rules, the interfaces for U01, S04 and S06, and the bench steps.
+
 The saved network configuration (task S06) extends the S03 image with one patch to the pinned FAT driver. `nix build .#tufty2350-s06-netconfig` builds it, and `nix flake check` runs the `netconfig-tests` and `tufty2350-s06-netconfig` checks. The host tests use synthetic network names and keys only; never put real ones in a test, log or report. The [network configuration notes](docs/network-config.md) describe the file, the API for U01, U03 and U04, and the tests.
 
 Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](docs/paced-transfer-fixture.md) serves the controlled download for the lifecycle experiment. `nix flake check` runs its tests.
