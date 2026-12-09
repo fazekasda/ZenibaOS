@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "py/gc.h"
+#include "py/mperrno.h"
 #include "py/mphal.h"
 #include "py/mpthread.h"
 #include "py/runtime.h"
@@ -1554,10 +1555,25 @@ static MP_DEFINE_CONST_FUN_OBJ_2(zeniba_register_obj, zeniba_register);
 // register_package(app, root, entry): launching `app` creates a new context
 // for the instance with package root `root` and runs `entry` ("main.py")
 // from it. The launch checks both; see zeniba_loader.h.
+//
+// Before the first run() any caller may register. After it (U01), only
+// system code on core 0 between run() calls may, and only while the
+// supervisor reports no launch pending: no foreground is queued and every
+// occupant's Launch has been acknowledged. A dispatcher reads the registry
+// only while running a Launch, so nothing reads the entry being replaced,
+// and the next Launch reaches core 1 through the mailbox spin lock, which
+// orders this write before that read. Instances already running keep the
+// package they were launched with. A pending launch raises OSError(EBUSY);
+// pump run() and register again.
 static mp_obj_t zeniba_register_package(mp_obj_t app_in, mp_obj_t root, mp_obj_t entry) {
     require_ready();
     if (registry_frozen) {
-        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("register before run()"));
+        if (core() != 0 || in_loop || cores[0].generation != 0) {
+            mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("register after run(): system code only"));
+        }
+        if (zeniba_sv_launch_pending()) {
+            mp_raise_OSError(MP_EBUSY);
+        }
     }
     mp_int_t app = mp_obj_get_int(app_in);
     if (app < 1 || app > ZENIBA_APPS || !mp_obj_is_str(root) || !mp_obj_is_str(entry)) {

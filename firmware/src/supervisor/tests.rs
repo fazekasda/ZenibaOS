@@ -1330,3 +1330,71 @@ fn check_invariants(sup: &Supervisor, fake: &FakeDispatcher) {
         }
     }
 }
+
+/// U01 changes what an `AppRef` names only while no launch may still read
+/// it. `launch_pending` must stay true from every launch request until that
+/// launch's acknowledgement: reserved but not handed out, handed out but not
+/// acknowledged, and queued behind a stopping foreground or owned worker.
+#[test]
+fn launch_pending_covers_every_unacknowledged_launch() {
+    let mut sup = Supervisor::new();
+    let mut fake = FakeDispatcher::default();
+    assert!(!sup.launch_pending());
+
+    // Reserved, then handed out, then acknowledged.
+    let clock = started(sup.launch_foreground(CLOCK));
+    assert!(sup.launch_pending());
+    fake.begin(&mut sup, Slot::Foreground);
+    assert!(sup.launch_pending());
+    fake.finish(&mut sup, Slot::Foreground);
+    assert!(!sup.launch_pending());
+
+    // A worker launch, and one whose start raises: pending until its ack.
+    let worker = sup.spawn_worker(Requester::System, WEATHER).unwrap();
+    assert!(sup.launch_pending());
+    fake.run(&mut sup);
+    assert!(sup.is_live(worker) && !sup.launch_pending());
+    sup.stop(Requester::System, worker).unwrap();
+    assert!(
+        !sup.launch_pending(),
+        "a stop alone reads no registry entry"
+    );
+    fake.run(&mut sup);
+    fake.start_outcome.insert(DASHBOARD, Outcome::Raised(6));
+    sup.spawn_worker(Requester::System, DASHBOARD).unwrap();
+    fake.begin(&mut sup, Slot::Worker);
+    assert!(sup.launch_pending());
+    fake.finish(&mut sup, Slot::Worker);
+    assert!(!sup.launch_pending(), "a failed start has been read");
+    fake.run(&mut sup);
+    assert_eq!(sup.instance(Slot::Worker), None);
+    fake.start_outcome.clear();
+
+    // Replacement: queued while the old foreground and its owned worker stop.
+    let owned = sup
+        .spawn_worker(Requester::Instance(clock), WEATHER)
+        .unwrap();
+    fake.run(&mut sup);
+    assert!(sup.is_live(owned) && !sup.launch_pending());
+    sup.post_event(clock, tick(0)).unwrap();
+    fake.begin(&mut sup, Slot::Foreground);
+    assert_eq!(sup.launch_foreground(LAUNCHER), ForegroundLaunch::Queued);
+    assert!(sup.launch_pending());
+    fake.finish(&mut sup, Slot::Foreground);
+    // Stop the foreground first; the owned worker still holds the queue.
+    fake.step(&mut sup, Slot::Foreground);
+    assert_eq!(sup.instance(Slot::Foreground), None);
+    assert!(sup.launch_pending(), "queued behind the owned worker");
+    fake.step(&mut sup, Slot::Worker);
+    let next = sup.instance(Slot::Foreground).unwrap();
+    assert_eq!(next.app, LAUNCHER);
+    assert!(sup.launch_pending());
+    fake.run(&mut sup);
+    assert!(!sup.launch_pending());
+
+    // A Home hold and a held foreground do not count.
+    sup.press_home();
+    assert!(sup.take_home().is_some());
+    assert!(!sup.launch_pending());
+    notices(&mut sup);
+}

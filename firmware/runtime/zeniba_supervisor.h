@@ -142,6 +142,10 @@ uint32_t zeniba_sv_notices_dropped(void);
 uint32_t zeniba_sv_occupant(uint8_t slot);
 // ZENIBA_PHASE_* of the slot's occupant, or ZENIBA_ERR_ARGUMENT.
 int32_t zeniba_sv_phase(uint8_t slot);
+// 1 while a launch may still read the app registry: a foreground app is
+// queued, or an occupant's Launch is not yet handed out or acknowledged.
+// While it is 0 no dispatcher reads the registry (U01).
+int32_t zeniba_sv_launch_pending(void);
 // Latches a Home press (P08). It takes effect once the foreground has no
 // callback outstanding. A full event queue cannot discard it.
 void zeniba_sv_press_home(void);

@@ -45,8 +45,10 @@ static int32_t ack(const zeniba_command_t *cmd, uint8_t status, uint32_t detail)
 
 int main(void) {
     zeniba_sv_reset();
+    CHECK(zeniba_sv_launch_pending() == 0);
     uint32_t fg = 0, worker = 0;
     CHECK(zeniba_sv_launch_foreground(1, &fg) == ZENIBA_OK && fg == 1);
+    CHECK(zeniba_sv_launch_pending() == 1);
     CHECK(zeniba_sv_spawn_worker(ZENIBA_REQUESTER_SYSTEM, 0, 2, &worker) == ZENIBA_OK && worker == 1);
     uint32_t again = 77;
     CHECK(zeniba_sv_spawn_worker(ZENIBA_REQUESTER_SYSTEM, 0, 2, &again) == ZENIBA_ERR_BUSY && again == 0);
@@ -57,8 +59,12 @@ int main(void) {
     CHECK(wl.kind == ZENIBA_COMMAND_LAUNCH && wl.arg == 2);
     zeniba_command_t none;
     CHECK(zeniba_sv_next_command(ZENIBA_SLOT_WORKER, &none) == 0);
+    CHECK(zeniba_sv_launch_pending() == 1);
     CHECK(ack(&wl, ZENIBA_STATUS_CONTINUE, 0) == ZENIBA_OK);
+    CHECK(zeniba_sv_launch_pending() == 1);
     CHECK(ack(&fl, ZENIBA_STATUS_CONTINUE, 0) == ZENIBA_OK);
+    // U01: no launch is pending, so the registry may change.
+    CHECK(zeniba_sv_launch_pending() == 0);
 
     // Worker and foreground events are in flight together; the foreground raises.
     CHECK(zeniba_sv_post_event(ZENIBA_SLOT_FOREGROUND, fg, 1, 10) == ZENIBA_OK);

@@ -231,6 +231,12 @@ pub mod ops {
             .map(|home| home.foreground.map_or(0, |id| id.generation))
     }
 
+    /// 1 while a launch may still read the app registry, else 0. See
+    /// [`Supervisor::launch_pending`].
+    pub fn launch_pending(sup: &Supervisor) -> i32 {
+        i32::from(sup.launch_pending())
+    }
+
     /// The slot's `PHASE_*` value, or `ERR_ARGUMENT`.
     pub fn phase(sup: &Supervisor, slot: u8) -> i32 {
         let Some(slot) = Slot::from_raw(slot) else {
@@ -380,6 +386,11 @@ mod exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn zeniba_sv_phase(slot: u8) -> i32 {
         ops::phase(supervisor(), slot)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zeniba_sv_launch_pending() -> i32 {
+        ops::launch_pending(supervisor())
     }
 
     #[unsafe(no_mangle)]
