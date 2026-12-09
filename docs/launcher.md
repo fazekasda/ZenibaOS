@@ -163,12 +163,12 @@ runtime-host-abi: host_supervisor ok (launch_pending checks included)
 
 The runtime rule is in `firmware/runtime`, so every image from P04 on carries it and their digests moved. Their audits pass unchanged.
 
-For the image built on 9 December 2026 from this change on `main` at `6728b94` (S06), the UF2 SHA-256 was `DIGEST` (SIZE bytes):
+For the image built on 9 December 2026 from this change on `main` at `6728b94` (S06), the UF2 SHA-256 was `a308494c8f0b00cd5de75fa7955ce780a5e5029a9162312e5a81507ae9e1f967` (3,115,520 bytes), and the audit passed 61 checks. The S05 image it is compared with, rebuilt with the runtime rule, was `07034bab6a63277ecbb9919173de0ca4a0655d0745e98a4e380cde1737cd5f68`:
 
 | Quantity | S05 | U01 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | S05USE B | U01USE B | DELTAUSE B (frozen bytecode, `.text` +8 for the S06 patch) |
-| Firmware partition free | | FREE B | |
+| Firmware partition use | 1,525,192 B | 1,557,372 B | +32,180 B (frozen bytecode, `.text` +8 for the S06 patch) |
+| Firmware partition free | | 539,780 B | |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
 Any change under `firmware/` or `experiment/` changes the digest. Rebuild and compare before a bench run.
