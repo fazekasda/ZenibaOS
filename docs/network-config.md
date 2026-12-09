@@ -199,7 +199,7 @@ The P07 rules still hold afterwards. Each transfer ends exactly once (`double_en
 | U01 launcher and boot | `boot_read()` is already in `main.py`. After the foreground starts: `attach(svc, ca)`, `start()`. In the core 0 loop: `poll()` beside `svc.poll()`. Install `facade()` into the module cache of the instances allowed to change settings. |
 | U03 settings | `facade()`: `saved()` for the list, `save()`, `select()`, `forget()`, `reconnect()` and `result()`. Show `ValueError` text as is; it never contains the key. On `OSError(ENODEV)` say the disk is in use or unavailable. |
 | U04 reference worker | Nothing new: open transfers as in P07 and treat an `ERR_LINK` END as a failed attempt, retried at the next scheduled minute. |
-| S05 disk mode | Nothing new. While the volume is released, saves raise `ENODEV`. A dedicated disk-mode boot never runs the reader. |
+| S05 disk mode | Nothing new: S06 follows S03's contract, which [S05](usb-disk.md#s04-and-s06) keeps. In a disk-mode boot the public volume is `released`, so `boot_read()` reports `unavailable`, saves raise `ENODEV`, and the host's edit is read at the next normal boot after the eject. Before `zeniba_disk.request()` releases the volume, its `stop()` must stop the guests and close public files, which ends any save in progress. S05's `rp2.Flash` gate refuses a leaked writer's late write while the host owns the partition. The S06 close patch stops a failed writer from writing at all. The two are separate task images now; an image that combines them (U01) keeps both. |
 
 ## Host tests
 
@@ -285,7 +285,7 @@ The unpatched control run of `wifi_deferred_close` plays the same role for the C
 
 ### Results
 
-The host fixtures ran on 8 December 2026 against the S06 changes based on `850d0de`, including the reconnect publication fix.
+The host fixtures ran on 9 December 2026 at the merge of `main` at `ff2605c` (S05 merged) into S06, with the reconnect publication fix. The S03 modules include S05's `disk_owned()` and recovery changes. Without `_zeniba_disk`, as in the S06 image and its fixtures, they behave as S03 did, and every number below is unchanged from the run on `850d0de` except the network timeline.
 
 ```
 wifi_storage: 483 checks, ok
@@ -313,25 +313,27 @@ mutants: 15 of 15 fail their fixture
 
 A save is seven sector writes on the fake, each an erase and a program, or eight when it first promotes `wifi.new`. In every refusal sweep and every whole-operation cut sweep the outcome changes from the old record to the new one exactly once and is never anything else. Cuts 5 and 6 of a plain save fall after the old `wifi.json` was removed and before the rename completed; the reboot finds only `wifi.new` and reads it. Half-done cuts that land on a directory or FAT sector leave a volume S03 reports `corrupt`: four of seven for a plain save, five of eight from `wifi.new` alone.
 
-The following timeline was recorded at `0be9694`, before the fixture added the extra request during disconnect. Times are milliseconds from fixture startup.
+The network fixture's timeline in the same run, in milliseconds from fixture startup:
 
 ```
-191   link up network=A joins=1
-261   first bytes of the old download (worker generation 1)
-268   the worker's save of network B returns after 7 sector writes and 7 ms; a raw mount shows wifi.json selecting B
-2407  the old download ends ok, 65,536 bytes, digest matches; link up on A throughout
-2457  reconnect request 1 applied: joining, 0 transfers interrupted
-2487  link up network=B joins=2
-3431  the new download ends ok over B
-3556  request 2 applied: joining, 2 transfers interrupted; the foreground's END: link, detail 5
-4872  a new download ends ok over A
-5532  request 3 applied: refused (malformed file); the running download ends ok at 7171
-7367  requests 4 and 5 applied as one operation: joining
-7401  request 6 applied: refused; requests 7-10 applied: joining
-7653  request 11 applied: failed, 1 transfer interrupted, "join raised OSError errno 5"
-7655  the interrupted transfer's one END: link, detail 5
-7955  request 12 applied: joining; a download after it ends ok at 8967
+135   link up network=A joins=1
+195   first bytes of the old download (worker generation 1)
+200   the worker's save of network B returns after 7 sector writes and 5 ms; a raw mount shows wifi.json selecting B
+2328  the old download ends ok, 65,536 bytes, digest matches; link up on A throughout
+2378  reconnect request 1 applied: joining, 0 transfers interrupted
+2408  link up network=B joins=2
+3351  the new download ends ok over B
+3478  request 2 applied: joining, 2 transfers interrupted; the foreground's END: link, detail 5
+4752  a new download ends ok over A
+5302  request 3 applied: refused (malformed file); the running download ends ok at 6934
+7119  requests 4 and 5 applied as one operation: joining
+7151  request 7 applied: refused; requests 8-11 applied: joining
+7385  request 12 applied: failed, 1 transfer interrupted, "join raised OSError errno 5"
+7387  the interrupted transfer's one END: link, detail 5
+7687  request 13 applied: joining; a download after it ends ok at 8687
 ```
+
+A guest issues request 6 while requests 4 and 5 are being applied. All three report pending until that operation's result is published. Request 6 is then served by the next poll, which the fixture calls directly, so it has no timeline line.
 
 ## Image audit
 
@@ -344,15 +346,17 @@ The following timeline was recorded at `0be9694`, before the fixture added the e
 - none of the synthetic SSIDs, keys or a Wi-Fi record in the ELF, the UF2 or the link map;
 - the one C change: the image ships `vfs-fat-close-invalidates.patch`, byte-identical to the repository's, and the patched `vfs_fat_file.c` it built. That file clears `fp.obj.fs` once, in the close error path. The linked `file_obj_ioctl` follows its call to `f_close()` with `movs r3, #0; str r3, [r4, #4]` on the failure branch, and S03's does not. `file_obj_ioctl` is the only function whose size changed (+8 bytes) and none was added. `.text` grows by those 8 bytes, `.data` and `.bss` are unchanged, and static SRAM is the same.
 
-The S06 UF2 with the reconnect publication fix is 3,060,224 bytes and has SHA-256 `8d348eac2dbecbb3ad13327d838ce529a9a746bbf75bc73a830a923473517883`. The audit passed 48 checks against the S03 image at `cf2a38d16cb557edc85c1eda85a16823dea6bc170bd3a1b37265b14f96ee4475`. The patch's SHA-256 is `654f5054487404046966a02e5a71cb1a10e47b00500e5a4664387e3aba04fff6`.
+Built on 9 December 2026 from the merge of `main` at `ff2605c` into S06, the S06 UF2 is 3,062,784 bytes with SHA-256 `364ccdfdd1473e5f7aabef7a3728062a7ab850f4e6e5194c1e7bce9b789436e9`. The audit passed 48 checks against the S03 image as `main` now builds it: `7e316ba893a46aa891025911bb6730b10ca92ac951e984a82f3551072b25fe6f`, which moved with S05's changes to the S03 modules, as [volumes](volumes.md#s05-changes-to-this-module-set) records. The patch's SHA-256 is `654f5054487404046966a02e5a71cb1a10e47b00500e5a4664387e3aba04fff6`.
 
 | Quantity | S03 | S06 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,522,348 B | 1,529,736 B | +7,388 B (frozen bytecode, `.rodata` +7,376; the patched close, `.text` +8) |
-| Firmware partition free | | 567,416 B | |
+| Firmware partition use | 1,523,556 B | 1,530,936 B | +7,380 B (frozen bytecode, `.rodata` +7,368; the patched close, `.text` +8) |
+| Firmware partition free | | 566,216 B | |
 | `.data`, `.bss` | | | unchanged |
 | Static SRAM | 229,932 B | 229,932 B | 0 |
-| Symbols compared | | 12,843 | only `file_obj_ioctl` changed size (+8 B), none added |
+| Symbols compared | | 12,853 | only `file_obj_ioctl` changed size (+8 B), none added |
+
+Earlier builds on `850d0de`, kept for reference: the S06 UF2 at `0be9694` had SHA-256 `ae47b2dfffb8f715397affe31eb3d68dd16ba52d9abbc632f79df6f3133c459c`, and with the publication fix (`e1c9a61`) `8d348eac2dbecbb3ad13327d838ce529a9a746bbf75bc73a830a923473517883`. Both were 3,060,224 bytes and audited against S03 `cf2a38d16cb557edc85c1eda85a16823dea6bc170bd3a1b37265b14f96ee4475`.
 
 Rebuild and compare before any bench run; any change under `firmware/` or `experiment/` changes the digest.
 
