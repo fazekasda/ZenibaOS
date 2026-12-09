@@ -86,7 +86,7 @@ The first is the measurement the hook took when Home opened the launcher: genera
 
 ## Host tests
 
-`nix build .#checks.x86_64-linux.procman-host-tests` builds the MicroPython unix port, runs [`procman.py`](../experiment/procman/test/procman.py) against the shell, and runs the eleven mutants of [`procman_mutants.py`](../experiment/procman/test/procman_mutants.py). The host runs the real Rust supervisor through `_zsv`, including `press_home` and `settle()`; only the C adapter is a Python stand-in, as described in [launcher.md](launcher.md#host-tests).
+`nix build .#checks.x86_64-linux.procman-host-tests` builds the MicroPython unix port, runs [`procman.py`](../experiment/procman/test/procman.py) against the shell, and runs the thirteen mutants of [`procman_mutants.py`](../experiment/procman/test/procman_mutants.py). The host runs the real Rust supervisor through `_zsv`, including `press_home` and `settle()`; only the C adapter is a Python stand-in, as described in [launcher.md](launcher.md#host-tests).
 
 The cases:
 
@@ -98,7 +98,7 @@ The cases:
 - `processes: a refused stop reports it and changes nothing` - a stop the supervisor refuses shows `#<gen> did not stop` and leaves the worker in its slot on the Processes screen.
 - `processes: stopping the foreground stops the worker it owns` - the foreground stops by request, its owned worker with reason OWNER_STOPPED, both slots free, no error screen, and the screen says what stopped.
 - `processes: a notice redraws the Processes screen` - a stop notice redraws the screen while it is shown, and the screen stays up.
-- `processes: a notice while the launcher is shown leaves it alone` - a notice while the launcher is shown keeps the launcher.
+- `processes: a notice while the launcher is shown leaves it alone` - A notice while the launcher is shown keeps the launcher. The hook's mode guard only saves a redraw and is not observable from outside.
 - `Home: the hook runs once the foreground is held and its callback has returned` - one Home took effect, the phase is held, no callback was running, one burst event ran and two wait queued, the launcher opened, no timer runs while held, the queue stays within 8, the owned worker keeps its generation, and the measurement records the held phase, the two queued events, the heap and sixteen IPC counters.
 - `pause/resume: A on the held foreground resumes the same instance` - the same generation and the same module object run again, the burst order holds across the hold (the two held events arrive after the resume, then EV_RESUMED last), the timer runs again, and the owned worker kept its generation.
 - `pause/resume: A on a running foreground does nothing` - A shows `Not held` and keeps the Processes screen.
@@ -120,6 +120,8 @@ The mutants, each of which must fail a designated check:
 - `R9: the Nothing to stop guard dropped` drops the free-slot guard; `case_stop` fails on `Nothing to stop and changes nothing`.
 - `R10: A on the worker resumes the held foreground` drops the selection check on A; `case_pause_resume` fails on `Select FG to resume and keeps it held`.
 - `N6: the notice hook not registered` drops the `on("notice")` registration; `case_notice_redraw` fails on `a notice redraws the Processes screen`.
+- `N2: the notice hook draws immediately` calls `sh.draw()` instead of setting `sh.dirty`; `case_notice_redraw` fails on `the notice hook only marks the screen dirty`.
+- `N3: measure records the held phase` stores the held constant instead of the live phase; `case_measure_bound` fails on `measure records the live phase`.
 
 There is no mutant for "owned worker not stopped on replace" here because the supervisor does that, not the shell extension. The teardown is asserted in `case_switch`: the test checks the OWNER_STOPPED notice for the owned worker and the free worker slot after the replace.
 
@@ -128,11 +130,13 @@ There is no mutant for "owned worker not stopped on replace" here because the su
 From a run on the build host, 9 December 2026, at commit `13d568d` (based on `main` at `1135e01`):
 
 ```
-88 checks
+90 checks
 procman: ok
-mutants: 11 passed of 11
+mutants: 13 passed of 13
 procman host tests: ok
 ```
+
+The U02 follow-up added checks only; the image figures below are unchanged because no frozen module changed.
 
 ## Image audit
 
