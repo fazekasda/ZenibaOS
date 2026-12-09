@@ -14,4 +14,12 @@ MUTANTS = (
      [("    rc = sh.z.post(WORKER, p.gen, EV_NET, 0)\n", "    rc = 0\n")],
      "the worker's transfer ends OK",
      "zeniba_netapi.py"),
+    ("no minute limit",
+     [("    return net.ticks_diff(net.ticks_ms(), S[\"last\"]) >= PERIOD_MS\n", "    return True\n")],
+     "at most 10 requests in 10 virtual minutes",
+     "apps/minutely/worker.py"),
+    ("missed minutes replayed",
+     [("    S[\"last\"] = now\n", "    S[\"last\"] = now if S[\"last\"] is None else S[\"last\"] + PERIOD_MS\n")],
+     "exactly one follow-up request",
+     "apps/minutely/worker.py"),
 )

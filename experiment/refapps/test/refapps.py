@@ -169,9 +169,92 @@ def case_offline_no_facade():
     check(na.INJECTED == [] and dev.requests == [], "nothing handed out, nothing requested")
 
 
+# A foreground client of service "minutely": A asks for "latest", B for
+# "next" (answered after the next completed fetch).
+PEEK = b"""import zeniba_ipc as ipc
+OUT = []
+
+
+def cb(ctx, rid, status, value):
+    OUT.append((status, value))
+
+
+def start(ctx):
+    pass
+
+
+def on_event(ctx, kind, arg):
+    if kind == 0x4201 and arg & 0x10:
+        ipc.request("minutely", "latest", cb, 1000)
+    if kind == 0x4201 and arg & 0x08:
+        ipc.request("minutely", "next", cb, 60000)
+"""
+
+
+def boot_minutely(selection=("clock", "minutely"), ref_clock=True, delay_ms=200):
+    """Boots with Wi-Fi, the minutely worker and PEEK; the reference clock
+    unless ref_clock is False (then shellkit's clock, which records button
+    events in OUT[2])."""
+    files = dict(BASE)
+    files.update(REF if ref_clock else dict((k, v) for k, v in REF.items() if not k.startswith("apps/clock/")))
+    files["apps/peek/main.py"] = PEEK
+    volume(files, selection=selection, wifi=WIFI)
+    dev.requests[:] = []
+    dev.HTTP.update(delay_ms=delay_ms, status=200, body=b"minutely ok")
+    return shell()
+
+
+def long_run(sh, ms):
+    """run() in one-minute chunks, dropping the recorded frames between
+    chunks: the board stand-in keeps every frame, and ten virtual minutes
+    of clock frames fragment the 96 MB host heap."""
+    import gc
+
+    while ms > 0:
+        step = min(ms, 60000)
+        run(sh, step)
+        ms -= step
+        del board._state["frames"][:]
+        gc.collect()
+
+
+def worker_mod():
+    return z.modules(WK)["worker"]
+
+def case_rate():
+    h.case("minutely: at most one request per monotonic minute over 10 virtual minutes")
+    sh = boot_minutely()
+    long_run(sh, 600000)
+    w = worker_mod()
+    starts = list(w.STARTS)
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    check(9 <= len(starts) <= 10, "at most 10 requests in 10 virtual minutes, about one a minute (%d)" % len(starts))
+    check(len(dev.requests) == len(starts), "each start reached the server once (%d)" % len(dev.requests))
+    check(gaps and min(gaps) >= 60000, "request starts at least 60,000 ms apart (min %r)" % (min(gaps) if gaps else None,))
+    check(w.LATEST["seq"] >= len(starts) - 1 and w.LATEST["status"] == 0, "the requests ended OK (%r)" % (w.LATEST,))
+
+
+def case_block():
+    h.case("minutely: a 3-minute block produces exactly one follow-up request")
+    sh = boot_minutely()
+    long_run(sh, 70000)
+    w = worker_mod()
+    t0 = z._ticks_ms()
+    z._advance(180000)
+    long_run(sh, 59000)
+    after = [t - t0 for t in w.STARTS if t >= t0]
+    check(len(after) == 1, "a 3-minute block produces exactly one follow-up request (%r)" % (after,))
+    long_run(sh, 70000)
+    after = [t - t0 for t in w.STARTS if t >= t0]
+    gaps = [b - a for a, b in zip(after, after[1:])]
+    check(len(after) >= 2 and min(gaps) >= 60000, "later requests stay a minute apart (%r)" % (after,))
+
+
 case_attach()
 case_install()
 case_offline()
 case_facade()
 case_offline_no_facade()
+case_rate()
+case_block()
 h.finish("refapps")
