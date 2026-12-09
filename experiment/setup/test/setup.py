@@ -9,7 +9,7 @@
 import os
 
 import shellkit
-from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, UP, WK, board, check, clock_seconds, h,  # noqa: F401
+from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, UP, WK, app, board, check, clock_seconds, h,  # noqa: F401
                       last_shell_text, press, run, select, shell, volume, z)
 
 # The boot unmounts the host root, so the shell cannot import a module from
@@ -424,6 +424,33 @@ def case_unreadable_guard():
         zf.list_dir = real
 
 
+def case_delete_too_deep():
+    h.case("delete: a package deeper than DEPTH_MAX is refused before stopping anything")
+    files = dict(BASE)
+    # Build a package "deep" with a file nested DEPTH_MAX+2 folders deep.
+    # DEPTH_MAX=8, so we need folders 0..9 (10 levels) with a file at the bottom.
+    deep_path = "/".join("apps/deep/d%d" % i for i in range(10))
+    files["apps/deep/app.json"] = b'{"name": "Deep", "foreground": "main.py"}'
+    files["apps/deep/main.py"] = app(50)
+    files[deep_path + "/file.txt"] = b"deep payload"
+    volume(files, selection=("combo", None))
+    sh = shell()
+    fg = z.occupant(FG)
+    d0 = h.digest(h.PUBLIC)
+    to_delete(sh, "deep")
+    press(sh, A)
+    # The message "Folder too deep" must be shown and the screen stays on filesdel
+    msg = sh.screens["filesdel"][0].message
+    check("Folder too deep" in msg,
+          "delete of a too-deep package shows Folder too deep (%r)" % msg)
+    # Files must be byte-identical (nothing was removed)
+    check(h.digest(h.PUBLIC) == d0, "too-deep delete leaves the files byte-identical")
+    # The running foreground generation must be unchanged (nothing was stopped)
+    check(z.occupant(FG) == fg, "too-deep delete does not stop the running app (%d != %d)" % (z.occupant(FG), fg))
+    # sh.busy() must be False (no busy section was opened)
+    check(not sh.busy(), "too-deep delete leaves busy() False")
+
+
 case_attach()
 case_boot_selectors()
 case_boot_case_fold()
@@ -435,6 +462,7 @@ case_delete_cancel_keys()
 case_delete_confirm()
 case_delete_busy()
 case_delete_default()
+case_delete_too_deep()
 case_unreadable_file()
 case_unreadable_guard()
 h.finish("setup")

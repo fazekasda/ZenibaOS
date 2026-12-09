@@ -62,4 +62,8 @@ MUTANTS = (
      [("        elif keys & (B | C | HOME):\n", "        elif keys & (B | C):\n")],
      "HOME cancels",
      "zeniba_files.py"),
+    ("too-deep package is not refused",
+     [("    if not tree_depth_ok(APPS + \"/\" + pkg_id):\n", "    if False:\n")],
+     "Folder too deep",
+     "zeniba_files.py"),
 )

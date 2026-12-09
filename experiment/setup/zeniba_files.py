@@ -206,6 +206,22 @@ def remove_tree(path, depth=0):
     os.rmdir(root)
 
 
+def tree_depth_ok(path, depth=0):
+    """Returns True if every folder under path is within DEPTH_MAX levels.
+    Walks the tree read-only, working in bytes like remove_tree."""
+    if depth > DEPTH_MAX:
+        return False
+    root = path.encode() if isinstance(path, str) else path
+    for e in list(os.ilistdir(root)):
+        name = e[0]
+        if name in (b".", b".."):
+            continue
+        if e[1] & S_IFDIR:
+            if not tree_depth_ok(root + b"/" + name, depth + 1):
+                return False
+    return True
+
+
 def clear_selection(pkg_id):
     """Clears each saved boot selection key (foreground, worker) that names
     pkg_id, as FAT compares names. Returns True if it wrote."""
@@ -224,11 +240,13 @@ def clear_selection(pkg_id):
 
 def delete_package(sh, pkg_id):
     """Stops and deletes the package folder APPS/pkg_id, in this order:
-    refuse while busy(); busy_begin(); stop_package(); remove the folder;
-    clear the saved selection keys; busy_end(). Returns None once deleted,
-    or why nothing was deleted."""
+    refuse while busy(); refuse if too deep; busy_begin(); stop_package();
+    remove the folder; clear the saved selection keys; busy_end(). Returns
+    None once deleted, or why nothing was deleted."""
     if sh.busy():
         return "Busy; try again"
+    if not tree_depth_ok(APPS + "/" + pkg_id):
+        return "Folder too deep"
     sh.busy_begin()
     try:
         if not sh.stop_package(pkg_id):
