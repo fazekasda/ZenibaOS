@@ -245,7 +245,11 @@ def delete_package(sh, pkg_id):
     None once deleted, or why nothing was deleted."""
     if sh.busy():
         return "Busy; try again"
-    if not tree_depth_ok(APPS + "/" + pkg_id):
+    try:
+        depth_ok = tree_depth_ok(APPS + "/" + pkg_id)
+    except Exception as e:  # noqa: BLE001
+        return "Delete failed: %s" % (e.args[0] if e.args else 0,)
+    if not depth_ok:
         return "Folder too deep"
     sh.busy_begin()
     try:

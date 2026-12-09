@@ -551,6 +551,41 @@ def case_delete_failures():
           "remove failure: the shell can launch after the failed delete")
 
 
+def case_delete_depth_read_error():
+    h.case("delete failure: a read error while checking the depth shows Delete failed and stops nothing")
+    volume(BASE, selection=("combo", None))
+    sh = shell()
+    fg = z.occupant(FG)
+    to_delete(sh, "combo")
+    d0 = h.digest(h.PUBLIC)
+    import zeniba_files as zf
+
+    real_depth = zf.tree_depth_ok
+
+    def fake_depth_fail(path, depth=0):
+        raise OSError(5, "I/O error")
+
+    zf.tree_depth_ok = fake_depth_fail
+    try:
+        press(sh, A)
+    finally:
+        zf.tree_depth_ok = real_depth
+    msg = sh.screens["filesdel"][0].message
+    check(msg.startswith("Delete failed"),
+          "depth read error shows a Delete failed message (%r)" % msg)
+    check(not (sh.mode == "launcher" and "failed" in sh.reason),
+          "the shell is not thrown back to the launcher with a failed reason (%r, %r)" % (sh.mode, sh.reason))
+    try:
+        os.stat("/system/apps/combo")
+        gone = False
+    except OSError:
+        gone = True
+    check(not gone and h.digest(h.PUBLIC) == d0, "the package folder still exists with all its files")
+    check(z.occupant(FG) == fg and z.phase(FG) == HELD,
+          "the running foreground keeps its generation (was %d, now %d)" % (fg, z.occupant(FG)))
+    check(not sh.busy(), "no busy section was opened")
+
+
 case_attach()
 case_boot_selectors()
 case_boot_case_fold()
@@ -565,6 +600,7 @@ case_delete_default()
 case_delete_case_fold_clear()
 case_delete_too_deep()
 case_delete_failures()
+case_delete_depth_read_error()
 case_unreadable_file()
 case_unreadable_guard()
 h.finish("setup")
