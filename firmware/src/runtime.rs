@@ -211,6 +211,28 @@ pub mod ops {
             .map_or(0, |info| info.id.generation)
     }
 
+    /// Generation of the foreground instance that owns the slot's occupant,
+    /// or 0 when the slot is free, its occupant is independent or the slot
+    /// is out of range. Only a worker can have an owner.
+    pub fn owner(sup: &Supervisor, slot: u8) -> u32 {
+        Slot::from_raw(slot)
+            .and_then(|slot| sup.instance(slot))
+            .and_then(|info| info.owner)
+            .map_or(0, |id| id.generation)
+    }
+
+    /// Events queued for the slot's occupant and not yet handed to its
+    /// dispatcher: 0 when the slot is free, or `ERR_ARGUMENT`. A held
+    /// foreground's events wait here until it resumes or stops.
+    pub fn queued(sup: &Supervisor, slot: u8) -> i32 {
+        let Some(slot) = Slot::from_raw(slot) else {
+            return ERR_ARGUMENT;
+        };
+        sup.instance(slot).map_or(0, |info| {
+            i32::try_from(info.queued_events).unwrap_or(i32::MAX)
+        })
+    }
+
     /// Latches a Home press. It takes effect once the foreground has no
     /// callback outstanding, and a full event queue cannot discard it.
     pub fn press_home(sup: &mut Supervisor) {
@@ -386,6 +408,16 @@ mod exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn zeniba_sv_phase(slot: u8) -> i32 {
         ops::phase(supervisor(), slot)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zeniba_sv_owner(slot: u8) -> u32 {
+        ops::owner(supervisor(), slot)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zeniba_sv_queued(slot: u8) -> i32 {
+        ops::queued(supervisor(), slot)
     }
 
     #[unsafe(no_mangle)]

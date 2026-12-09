@@ -22,15 +22,15 @@ class _Lock:
 
 class Port:
     def __init__(self):
-        log.append(("port", _zeniba.ticks_ms()))
+        log.append(("port", _zeniba._ticks_ms()))
         self.joined = None
         self.ssid = None
 
     def ticks_ms(self):
-        return _zeniba.ticks_ms()
+        return _zeniba._ticks_ms()
 
     def ticks_us(self):
-        return _zeniba.ticks_ms() * 1000
+        return _zeniba._ticks_ms() * 1000
 
     def ticks_add(self, a, b):
         return a + b
@@ -48,17 +48,17 @@ class Port:
         return _Lock()
 
     def join(self, config):
-        self.joined = _zeniba.ticks_ms()
+        self.joined = _zeniba._ticks_ms()
         self.ssid = config["ssid"]
         log.append(("join", self.joined))
 
     def leave(self):
-        log.append(("leave", _zeniba.ticks_ms()))
+        log.append(("leave", _zeniba._ticks_ms()))
         self.joined = None
 
     def link_up(self):
         up = RADIO["up_after"]
-        return self.joined is not None and up is not None and _zeniba.ticks_ms() - self.joined >= up
+        return self.joined is not None and up is not None and _zeniba._ticks_ms() - self.joined >= up
 
     def join_failed(self):
         return False

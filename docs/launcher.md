@@ -17,11 +17,13 @@ No badge has run this image. Everything below comes from the linked image, the p
 | 3 | `zeniba_volumes.needs_recovery()`: the public volume is corrupt, unreadable or unmounted (S03) | The recovery screen. No app runs. |
 | 4 | Ordinary boot | Saved worker, then saved foreground, then Wi-Fi |
 
+Only an ordinary boot (row 4) attaches the shell's [extensions](#extensions), after the board services start and the checks above have chosen it. A recovery boot, through the gesture or an unusable volume, runs no extension code. An extension that fails to attach is left out and the boot carries on.
+
 The gesture is read from GPIO 10 with its pull-up before the input service claims the pins. HOME cannot be the gesture: holding HOME/BOOT during RESET enters the RP2350 boot ROM before any firmware runs, and U01 leaves that alone.
 
 An ordinary boot runs in this order:
 
-1. `zeniba_settings.load()` and `zeniba_wifi.boot_read()`, as S03 and S06 do. Both only read.
+1. The extensions attach. Then `zeniba_settings.load()` and `zeniba_wifi.boot_read()` run, as S03 and S06 do. Both only read.
 2. Each saved name is resolved with `zeniba_packages.find()`. A worker that is missing, invalid or unreadable is logged and skipped, and the boot continues with the foreground. Nothing claimed the worker slot, so there is nothing to release.
 3. If anything resolved, `_zeniba.init()` and the core 1 dispatcher start. The worker is registered as app reference 2 and the foreground as reference 1, both before the first `run()`.
 4. The worker is spawned by system code, so it is independent of any foreground. The shell then runs the dispatchers until the worker's `start()` has returned or failed, for at most 1,000 ms. A failed start comes back as a supervisor notice, and the supervisor frees the slot before the foreground launches.
@@ -53,7 +55,7 @@ The line number is the innermost traceback line the adapter reports. A worker th
 
 The panel shows 160 × 120 pixels doubled, about 26 characters by 13 lines.
 
-**Launcher.** The first line shows the worker in the slot and the link state. A reason, if any, follows in yellow. Then one row per package from `zeniba_packages.scan()`, in listing order, then "USB disk mode" and "Storage and recovery". Each package row ends with its tag: `FG` (foreground can launch), `WK` (worker can launch), `FG+WK` or `!`. The selected row's detail is at the bottom. For a usable package it says which buttons start which program. For any other it gives the S04 status and reason, for example `incompatible: needs a 296x128 mono1 display; this badge has 160x120 rgb565`.
+**Launcher.** The first line shows the worker in the slot and the link state. A reason, if any, follows in yellow. Then one row per package from `zeniba_packages.scan()`, in listing order, then the rows from `add_row()` by order: any extension rows below 900, "USB disk mode" (900) and "Storage and recovery" (910). Each package row ends with its tag: `FG` (foreground can launch), `WK` (worker can launch), `FG+WK` or `!`. The selected row's detail is at the bottom. For a usable package it says which buttons start which program. For any other it gives the S04 status and reason, for example `incompatible: needs a 296x128 mono1 display; this badge has 160x120 rgb565`.
 
 | Button | Launcher action |
 | --- | --- |
@@ -81,7 +83,7 @@ The confirmation screen erases only after three presses of B. Any other button c
 S03 formats the public volume and S05 releases it only after every guest has stopped and every public file is closed. Recovery can be reached from the launcher while a worker and a held foreground still run, so both the app volume format and USB disk mode, from the launcher or from recovery, first go through `Shell.stop_guests()`:
 
 1. If the runtime is up, it asks the supervisor to stop both slots and runs the dispatchers for up to 3,000 ms (`STOP_MS`) until both are empty.
-2. Only if both slots are empty does it shut the network service down (`Service.shutdown()`, which ends every transfer and leaves the association). The network stays off until the next reset.
+2. Only if both slots are empty does it shut the network service down (`Service.shutdown()`, which ends every transfer and leaves the association). An exception from `shutdown()` is logged and the service is dropped anyway. The network stays off until `start_defaults()` or the next reset.
 3. It returns whether both slots are empty.
 
 If a slot is still occupied after 3,000 ms, for example because a callback never returns, nothing touches the volume. The format is refused with "An app did not stop, so nothing was erased." on the recovery screen. Disk mode is refused before `zeniba_disk.request()` releases the volume, with "An app did not stop; USB disk mode was refused.", and the badge does not reset. The app that did not stop and the network keep running, and RESET clears them.
@@ -109,25 +111,100 @@ U01 changes one rule in [`zeniba_runtime.c`](../firmware/runtime/zeniba_runtime.
 
 The shell uses two references. A foreground launch registers the package as reference 1 and a worker launch as reference 2, each just after `find()` and `launch()` checked the package again. So the launcher can open any of the 64 packages a scan inspects, and a package copied over USB appears after the next scan without a reboot. The P05 and P08 experiments register before `run()` and behave as before.
 
-A guest that spawns an owned worker by app reference gets whatever the reference names at that moment. The shell does not hand references to guests, so guests that spawn workers need a reference from system code first. That belongs to U02 and U04.
+Once a launch has been acknowledged, and the shell has taken its started or failed notice, the shell registers the reference it used again with the package root and an empty entry. The loader refuses an empty entry, so a guest that spawns reference 1 or 2 gets a worker that fails to start with `ValueError` and runs no code. The registration is refused while any launch is pending, so it cannot overtake the launch that used the reference. The shell tries again after the next notices. It also clears reference 1 when it registered a foreground and then gave the launch up. Every shell launch registers its reference just before the launch, so nothing in the shell launches from a cleared reference.
+
+A guest that spawns an owned worker by app reference gets whatever the reference names at that moment. The shell therefore keeps a third reference, `OWNED_REF` (3), pointed at the launching foreground's own worker entry ([owned workers](#reserved-rows-and-owned-workers)).
 
 ## For later tasks
 
+U02, U03 and U04 extend the shell without editing [`zeniba_shell.py`](../experiment/launcher/zeniba_shell.py). Each adds a frozen module under its own `experiment/<dir>/` and the lines in `flake.nix` that freeze it. The interface below is the contract between them. It changes only in a PR that lands before the tasks that depend on the change.
+
+### Extensions
+
+The shell knows five module names, `EXTENSIONS = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")`, and tries them in that order. Only an ordinary boot imports them, once the disk-mode check, the recovery gesture and the volume check have chosen it, and before the saved selection loads. A recovery-gesture boot and a boot into recovery because the public volume is unusable run no extension code, so an `attach()` that raises or never returns cannot keep recovery from opening. Recovery opened later from the launcher shows its core rows only. A module that is not in the image is skipped without a log line. For one that is, the shell calls `mod.attach(shell)`, and `attach()` registers rows, screens and hooks. If the import fails for another reason, or `attach()` raises, the shell logs it, removes everything that module registered and carries on. A broken extension loses its own feature. The saved apps still start, and recovery and USB disk mode still open. `Shell.extensions` lists the modules that attached. A hook or `attach()` that never returns does stop an ordinary boot. Only RESET with the gesture gets past it.
+
+Every hook, row action and screen method runs on the shell's loop on core 0, between `_zeniba.run()` calls. None runs inside a guest callback, and `emit()` refuses to call hooks while an instance is bound. The shell calls each hook at most once per event. A hook that raises is logged and skipped, and the shell applies the event anyway. A hook that takes longer than 20 ms (`HOOK_SLOW_MS`) is logged. Python cannot preempt a hook, so keep each one short. The buttons, the network poll and both dispatchers wait for it. Calls that wait, such as `stop_slot()`, are bounded by their own timeouts and run the dispatchers while they wait. Hooks may nest, for example a `notice` hook that stops a slot, up to four levels. Notices can then be applied out of order. A hook that calls `stop_slot()` from inside `collect()` applies the stop's notice before the shell has finished the notices it was handling, and an outer `notice` or `started` hook can run after an inner one for a later notice. Key any state on `(slot, gen)`, never on arrival order, and treat a notice for a generation that is no longer in `procs` as already handled.
+
+### The interface
+
+| Call | What it does |
+| --- | --- |
+| `add_row(order, label, action, detail="")` | A launcher row after the packages. Rows sort by `order`, then by registration. A or B on the row calls `action(shell, keys)`. `detail` is a string or `detail(shell)`, shown at the bottom. An action that raises leaves "`label` failed" on the launcher. |
+| `add_screen(mode, screen)` | A screen for `shell.mode == mode`. The shell calls `screen.draw(shell)` when `shell.dirty` is set and `screen.key(shell, keys)` for every press, with HOME as bit `0x20`. `open_screen(mode)` shows it. A screen that raises returns the wearer to the launcher with the reason. The modes `app`, `launcher`, `recovery`, `confirm` and `disk` are the shell's own. |
+| `on(event, fn)` | Adds a hook. The events are below. |
+| `procs` | `{FG: Proc or None, WORKER: Proc or None}`. A `Proc` has `gen`, `pkg_id`, `label`, `role` (`"foreground"` or `"worker"`), `owner_gen` (the owning foreground's generation, 0 for an independent worker) and `held`. The shell updates it from its own launches and from the supervisor's notices. |
+| `stop_slot(slot, gen, wait_ms=STOP_MS)` | Asks the supervisor to stop that instance as system code and runs the dispatchers until the slot no longer holds it, for at most 3,000 ms. The shell expects the stop, so its notice opens no error screen. A foreground in front gives way to the launcher with no reason. Stopping a foreground also stops the worker it owns. Returns whether `gen` is gone. |
+| `affected(pkg_id)` | `[(slot, gen, why)]` for the package's running instances, foreground first: its foreground, running or held, the worker that foreground owns, and its independent worker. `why` is `"foreground"`, `"held foreground"`, `"worker owned by <label>"` or `"worker"`. |
+| `stop_package(pkg_id)` | `stop_slot()` for each entry of `affected()`. True once none is left. |
+| `quiesce()` | Stops both slots and then the network service through `stop_guests()`. The service's `shutdown()` ends every transfer and leaves the association. True only with both slots verified empty and the service gone. The stops are expected, so no error screen opens. |
+| `start_defaults()` | Reloads the saved selection, starts it with `start_saved()` as a boot does (worker, then foreground) and starts the network again. Each new instance has a higher generation than any before it. If a foreground is still live, the shell points `OWNED_REF` at the new package's worker only after the worker spawn, just before the new foreground launches. After a recovery-gesture boot (`Shell.safe`) it starts the saved apps but not the network, which stays off until the next ordinary boot. No extension is attached in such a boot, so only system code can call it then. Returns False, having done nothing, while a `busy_begin()` section is open, and True otherwise. |
+| `busy()` | True while the shell is launching or stopping, while a `busy_begin()` has no matching `busy_end()`, or while a slot is starting or stopping. That covers every moment the supervisor's `launch_pending()` is true. |
+| `busy_begin()`, `busy_end()` | Open and close a section, such as U03's deletion. While one is open, `busy()` is true and the shell's own `launch()` and `start_defaults()` refuse with no side effects: no registration, hook, launch or change to the slots. `launch()` returns False and logs the refusal, and A or B on a launcher package shows "Busy; try again". A `busy_end()` without an open section is ignored. |
+| `resume()` | `_zeniba.resume()` for the foreground. True for any live foreground, held or not, and False when none is live. A held app is in front again, its queued events run, and then it receives `EV_RESUMED`. |
+| `EV_RESUMED` (`0x4202`) | The event kind, argument 0, that a foreground receives when `resume()` ends a Home hold. The shell posts it after resuming, so it arrives after the events queued during the hold. A foreground that keeps its display state in memory should redraw on it, because a shell screen may have drawn over the panel while it was held. A `resume()` of a foreground that was not held posts nothing. |
+| `OWNED_REF` (3) | The app reference a foreground passes to `_zeniba.spawn_worker()` for a worker it owns. See below. |
+
+`stop_all()` and `stop_guests()` keep their U01 behavior. Disk mode and the app-volume format still stop through them, and still refuse to touch the volume while a slot is occupied. After `stop_guests()` or `quiesce()` the network stays off until `start_defaults()`, or the next reset.
+
+### Events
+
+| Event | Arguments | When |
+| --- | --- | --- |
+| `notice` | `n = (kind, slot, gen, reason, detail)` | After the shell has applied each supervisor notice |
+| `started` | `slot, gen, proc` | When an instance's `start()` has returned. A worker the shell did not spawn is one a foreground spawned, and its `Proc` takes the owner's package and label. |
+| `home` | `gen` | When a Home press has taken effect and the supervisor holds foreground `gen` (0 if none was live). Return True to claim it. |
+| `before_launch` | `role, pkg` | Before the shell registers a package for launch, from the launcher or a boot. `pkg` is the S04 `Package`. |
+| `step` | none | At the end of every pass of the system loop |
+
+Only one hook may claim `home`. A second `on("home", ...)` raises `ValueError`, and the extension that made it is dropped if it did so in `attach()`. The Home latch itself is unchanged. While an app is in front, HOME calls `_zeniba.press_home()`. The supervisor holds the foreground once its current callback returns, and `take_home()` reports the held generation once. Only then does the shell call the `home` hook, with the foreground already held. The hook may open a screen, stop the app (stop-on-Home) or call `resume()` (pause). The shell marks `procs[FG].held` before the call. If no hook claims the press, or the hook raises, U01's hold-on-Home applies: the foreground stays held and the launcher opens with "Home". The press that a hook answers with a screen is not delivered to that screen again.
+
+### Reserved rows and owned workers
+
+| Range | Owner |
+| --- | --- |
+| 100–199 | U02 process manager |
+| 200–299 | U03 settings and file browser |
+| 300–399 | U04 reference apps and power |
+| 900 | USB disk mode (shell) |
+| 910 | Storage and recovery (shell) |
+
+Before each foreground launch, from the launcher or a boot, the shell points `OWNED_REF` at that package's own worker entry. A boot does this before the first `run()`. When `start_defaults()` replaces a live foreground, it does so after the worker spawn and immediately before the launch, so the old foreground, which keeps running while the new worker starts, cannot spawn the new package's worker. A foreground can then start the worker of its own package with `_zeniba.spawn_worker(OWNED_REF)`, and the supervisor records it as the owner, which `_zeniba.owner(WORKER)` reports. If the package has no worker and the reference still names another package's worker, the shell registers the package root with an empty entry, which the loader refuses. The spawn then fails to start with `ValueError` and runs no code. If the reference has never named a worker, the shell leaves it unregistered and the spawn fails with "no registered app". The supervisor stops an owned worker with its owner, so replacing or stopping the foreground ends it. References 1 and 2 name an empty entry once each shell launch has been acknowledged ([launching](#launching-any-listed-package)), so a guest's `spawn_worker(1)` or `spawn_worker(2)` fails to start and runs no code. A guest can therefore start only its own package's worker. This needs no runtime change. The runtime still accepts a guest's spawn of any reference. Until the clearing registration succeeds, a spawn of 1 or 2 reaches the package the shell has just launched. That is from the launch until the first `collect()` after its acknowledgement, longer only while another launch is pending.
+
+### What each task builds on
+
 | Task | Where | What to know |
 | --- | --- | --- |
-| U02 process manager and Home | `Shell.collect()`, `Shell.input()`, `Shell.open_launcher()` | U01 ships hold-on-Home, not stop-on-Home. Home holds the foreground and opens the launcher, and launching another app replaces it. Until then the held foreground, any worker it owns and its `after()` timers stay resident. U02 chooses between pause/resume and stop-on-Home, and owns verifying that a stopped foreground's child is cleaned up. The supervisor's `resume_foreground()` has no Python binding yet. `Shell.fg_gen`, `wk_gen`, `wk_label` and `worker_note` hold what each slot runs. The worker's owner is the supervisor's. A process manager stops through `_zeniba.stop(slot, generation)` as system code. |
-| U03 settings and file browser | `zeniba_settings.save()`, `Shell.scan()` | Offer `catalog.foreground()` and `catalog.workers()`, saving `Package.id`. The boot picks up a new selection at the next reset. Deleting a package must not race a launch: the shell launches only from its own loop, so a browser that runs as a shell screen is serialized with it. Install `zeniba_wifi.facade()` into the settings app's module cache after its `start()` returns. |
-| U04 reference apps | Event `0x4201`, `/system/ca.der` | Foreground apps receive button masks as event `0x4201`. A worker's HTTPS needs the trust anchor on the public volume. The network service object is `Shell.svc`. Hand a worker its facade as P08 does, through `_zeniba.modules(slot)`. |
-| U05 qualification | `Shell.events`, the `ZenibaOS:` console lines | Every boot decision, launch, stop and link change goes to the console. `Shell.events` keeps the last 128 with their times and `Shell.notices` the last 32 supervisor notices. `main.py`'s loop is `Shell.loop()`. |
+| U02 process manager and Home | `procs`, `affected()`, `stop_slot()`, `on("home")`, `resume()`, `_zeniba.owner()`, `_zeniba.queued()` | Rows 100–199 and one screen. Show both slots from `procs` and the owner from `owner_gen`. Stop through `stop_slot()` only. The `home` hook decides between pause/resume and stop-on-Home. `_zeniba.queued(slot)` counts the events waiting for a held foreground. `_zeniba.stats()["ipc"]` holds the S01 counters for the queued-IPC measurement. |
+| U03 settings and file browser | `stop_package()`, `affected()`, `busy()`, `zeniba_settings.save()` | Rows 200–299. Before deleting a package, list `affected()` for the confirmation, check `busy()`, hold `busy_begin()`/`busy_end()` around the deletion and stop with `stop_package()`. A browser that runs as a shell screen is serialized with launches, because the shell launches only from its own loop. Offer `catalog.foreground()` and `catalog.workers()` and save `Package.id`. Set the RTC with `_zeniba_board.rtc_set("YYYY-MM-DD HH:MM:SS")`. |
+| U04 reference apps and power | `quiesce()`, `start_defaults()`, `add_screen()`, `OWNED_REF`, events `0x4201` and `0x4202`, `Shell.svc` | Rows 300–399. Sleep is `quiesce()`, then the backlight. Wake is `start_defaults()`, which starts the saved worker and foreground with new generations and joins the network again. Foreground apps receive button masks as event `0x4201` and `EV_RESUMED` (`0x4202`) after a Home hold ends. A worker's HTTPS needs the trust anchor `/system/ca.der`. See the blanking and network facade patterns below. |
+| U05 qualification | `Shell.events`, the `ZenibaOS:` console lines, `EV_RESUMED` | Every boot decision, launch, stop, link change and extension failure goes to the console. `Shell.events` keeps the last 128 with their times and `Shell.notices` the last 32 supervisor notices. `main.py`'s loop is `Shell.loop()`. The app author guide documents `0x4201` (buttons) and `0x4202` (`EV_RESUMED`, redraw after a Home hold). |
+
+**Blanking (U04).** Blank the panel with a screen: `add_screen("blank", screen)` in `attach()`, then `open_screen("blank")` and the backlight off. While the mode is not `app`, the screen receives every press, HOME included, through `screen.key(shell, keys)`, and the foreground receives none. The foreground keeps running and its timers keep firing. The shell does not stop its frames reaching the panel, which stays dark only because the backlight is off. The screen consumes the wake press: in `key()`, restore the backlight and call `shell.resume()` or `open_launcher()`. The press is not delivered to the app. Use `quiesce()` instead when the apps must stop.
+
+**Network facade (U04).** The loader shows a worker only its own module cache, so system code hands it the network facade. Do it in the `started` hook for the worker's slot and generation: put the facade into `_zeniba.modules(WORKER)`, then post a start event with `_zeniba.post(WORKER, gen, kind, 0)`. The worker must not use the network before that event arrives. On the badge, core 1 may already be running the worker's callbacks when the shell takes the `started` notice, so the worker can only rely on the facade being there once the event arrives. This is P08's pattern: [`adopt_worker()`](../experiment/lifecycle/zeniba_p08.py) and the worker in [`zeniba_p08_apps.py`](../experiment/lifecycle/zeniba_p08_apps.py), described in [the lifecycle gate](lifecycle-gate.md).
+
+### Runtime bindings for the seams
+
+This change adds the only `firmware/` code of the wave: two supervisor queries and a Python binding for a third call that already existed.
+
+| Python | Rust export | Who may call |
+| --- | --- | --- |
+| `_zeniba.owner(slot)` | `zeniba_sv_owner(slot)`: the owning foreground's generation, or 0 | Any caller on core 0, like `occupant()` |
+| `_zeniba.queued(slot)` | `zeniba_sv_queued(slot)`: events queued for the occupant and not yet dispatched, 0 when free, `ERR_ARGUMENT` for a bad slot | Any caller on core 0 |
+| `_zeniba.resume()` | `zeniba_sv_resume_foreground()`: clears a Home hold | System code only, like `press_home()` |
+
+Both queries read `Supervisor::instance()`. The supervisor test `owner_and_queued_report_instance_data` covers an independent and an owned worker, held events counted and resumed in order, and an owner stop dropping its queue while the worker reports its owner until its own stop completes. `runtime-host-abi` drives the three C functions the same way.
 
 ## Host tests
 
-`nix build .#checks.x86_64-linux.launcher-host-tests` builds the pinned tree's unix port with the S03 storage drivers, S06's close patch, every import routed through the P05 loader (`_zltest`), the S05 `_zeniba_disk` with its hardware hooks simulated, and `_zsv`. `_zsv` exposes the host build of the Rust supervisor through the same `zeniba_sv_*` functions `zeniba_runtime.c` calls. A Python stand-in plays the C adapter around them in [`fake/_zeniba.py`](../experiment/launcher/test/fake/_zeniba.py): the dispatch loop, the registry with the U01 rule, package launches through `zl_context_new()` and `zl_load_entry()`, and `after()` timers on a virtual millisecond clock. Both slots run on one thread. Slot reservation, generations, ownership, stop rules, the Home latch, notices and `launch_pending()` are the real supervisor's.
+`nix build .#checks.x86_64-linux.launcher-host-tests` builds the pinned tree's unix port with the S03 storage drivers, S06's close patch, every import routed through the P05 loader (`_zltest`), the S05 `_zeniba_disk` with its hardware hooks simulated, and `_zsv`. `_zsv` exposes the host build of the Rust supervisor through the same `zeniba_sv_*` functions `zeniba_runtime.c` calls. A Python stand-in plays the C adapter around them in [`fake/_zeniba.py`](../experiment/launcher/test/fake/_zeniba.py): the dispatch loop, the registry with the U01 rule, package launches through `zl_context_new()` and `zl_load_entry()`, and `after()` timers on a virtual millisecond clock. Both slots run on one thread. Slot reservation, generations, ownership, stop rules, the Home latch, notices, `launch_pending()`, `owner()`, `queued()` and `resume()` are the real supervisor's. [`fake/zeniba_ipc.py`](../experiment/launcher/test/fake/zeniba_ipc.py) stands in for S01's `zeniba_ipc` with its names, limits and statuses, and `_zeniba.stats()["ipc"]` returns its counters. The board stand-in has `rtc_set()` with the C binding's parsing.
 
-[`shell.py`](../experiment/launcher/test/shell.py) writes real packages to the public FAT, boots each case through the image's `_boot_fat.py` and runs `zeniba_shell` with the stand-ins for the display and buttons, the network port and `_thread`. Presses go through the board stand-in's `poll()`, as the input service reports them. The clock app reads `rtc()` and redraws every second with `after()`.
+Before the fixtures run, [`fake_names.py`](../experiment/launcher/test/fake_names.py) checks that the public names of `_zeniba`, `zeniba_ipc`, `_zeniba_board` and `_zeniba_net` are exactly the keys of their C module tables, read from `zeniba_runtime.c`, `zeniba_ipc_py.c`, `modzeniba_board.c` and `modzeniba_net.c` at build time. A guest that passes the fixtures therefore uses no name the badge lacks. What only a fixture needs is private (`_ticks_ms()`, `_advance()`, `_press()`, `_frames()`, `_state`, `_inits`). Device calls the fixtures do not exercise, such as `_zeniba.listen()` or the DNS calls, raise `NotImplementedError`.
+
+[`shellkit.py`](../experiment/launcher/test/shellkit.py) holds the helpers, the app sources and the stand-in setup. It writes real packages to the public FAT, boots each case through the image's `_boot_fat.py` and runs `zeniba_shell` with the stand-ins for the display and buttons, the network port and `_thread`. Presses go through the board stand-in's `poll()`, as the input service reports them. The clock app reads `rtc()` and redraws every second with `after()`. Later tasks import `shellkit` from their own fixtures. [`shell.py`](../experiment/launcher/test/shell.py) has the U01 cases:
 
 - **Registration.** After `run()`, a reference registers with nothing pending. A pending worker launch makes `register_package` raise `EBUSY`, the shell's `register()` waits it out, and the running clock keeps the package it was launched with.
-- **No worker selected.** The clock starts with the worker slot free, draws four new times in 3.2 s, and only the foreground was registered, before `run()`. Without a Wi-Fi file the radio never joins.
+- **No worker selected.** The clock starts with the worker slot free, draws four new times in 3.2 s, and only the foreground was registered with an entry, before `run()`. The empty-entry registration that clears reference 1 afterwards is left out of this count, and out of the count of packages registered after `run()` in the listing case. Without a Wi-Fi file the radio never joins.
 - **Missing worker.** The skip is logged, nothing claims the slot and the clock runs. Home, then B on Ticker starts an independent worker in the free slot, and A on the clock brings it back with the worker still running.
 - **Raising worker.** The worker is spawned and has failed, with `RuntimeError`, before the foreground launches. The slot is free and its timer gone, the launcher shows the reason and the clock runs. The slot is then reclaimed as above.
 - **Independent worker.** The worker is spawned and running before the foreground launches, and the launch order is worker, then foreground. Home holds the clock. Replacing it with an app that raises after start shows `crasher raised: ValueError at line 6`. An app that returns `EXIT` shows `exiter exited`. The worker is the same instance throughout and keeps counting.
@@ -145,25 +222,51 @@ A guest that spawns an owned worker by app reference gets whatever the reference
 - **Wi-Fi.** With a saved network and an association that takes 2 s, the service is created and the join starts after the foreground runs. The selection is read before the launch. The clock ticks while joining, the link comes up after 2 s, and both apps keep running. With a network that never answers, the join fails at the service's 30 s deadline and the clock draws at least 30 different times meanwhile.
 - **Format.** Three presses of B format a public volume whose boot sector is zero. Nothing is written after one or two. The launcher opens and the private partition is byte-identical.
 
-[`run.py`](../experiment/launcher/test/run.py) then builds 18 mutants, each removing one safeguard from a copy of `zeniba_shell.py`. Each must fail a check that names its reason: foreground before worker, Wi-Fi before the foreground, disk boot not checked first, gesture ignored, unusable volume not sent to recovery, failed foreground keeping the display, a skipped worker ending the boot, launches using only the boot registration, registration not waiting out a pending launch, disk mode without stopping the apps, format without stopping the apps, format with a slot still occupied, disk mode with a slot still occupied, recovery's disk mode without the stop, an incompatible package launched, Home not latched, format after one press, and a worker's stop reason dropped.
+[`run.py`](../experiment/launcher/test/run.py) runs one fixture (`--fixture`) and then its mutants (`--mutants`, a module defining `MUTANTS`). Each mutant removes one safeguard from a copy of a file in `<src>`, `zeniba_shell.py` unless it names another, and must fail a check that names its reason. A pattern that is not found exactly once fails the run. It prints `mutants: N passed of M`, and the derivation requires N = M. The paths of the temporary `<src>`, `<fakes>` and mutant copies are written as `<src>`, `<fakes>` and `<mutant>` in the output and the saved logs, so `nix build --rebuild` reproduces them. Later tasks add their own fixture and mutants module to `default.nix`.
 
-The supervisor's own tests add `launch_pending_covers_every_unacknowledged_launch`: reserved, handed out and acknowledged launches, a failed start, a replacement queued behind its stopping foreground and owned worker, and a Home hold. `runtime-host-abi` checks the exported function around a launch and its acknowledgement.
+[`mutants.py`](../experiment/launcher/test/mutants.py) has the 18 U01 mutants for `shell.py`: foreground before worker, Wi-Fi before the foreground, disk boot not checked first, gesture ignored, unusable volume not sent to recovery, failed foreground keeping the display, a skipped worker ending the boot, launches using only the boot registration, registration not waiting out a pending launch, disk mode without stopping the apps, format without stopping the apps, format with a slot still occupied, disk mode with a slot still occupied, recovery's disk mode without the stop, an incompatible package launched, Home not latched, format after one press, and a worker's stop reason dropped. Four patterns were rebased onto the seam refactor without changing what they remove, and the launch-order one again for the `OWNED_REF` fix. The boot launch order now passes the package id, and `start_saved()` has the late `OWNED_REF` registration between the worker spawn and the foreground launch, so the mutant removes the spawn and puts it after the launch, inside the foreground branch. The boot's network start is told apart from `start_defaults()` by the line before it. The two stop-notice patterns moved into `Shell.ended()` one indent left, and the failed-foreground one includes the line before it, because `start_saved()` has an `open_launcher(why)` at the same depth.
+
+[`seams.py`](../experiment/launcher/test/seams.py) checks the interface in [For later tasks](#for-later-tasks), with extension stand-ins put into `sys.modules` under the `EXTENSIONS` names:
+
+- **Extensions.** Two attach, a third whose `attach()` raises after registering a row, a screen and a step hook leaves none of them behind, and the two absent names are skipped quietly. The clock still boots. The rows come out by order (120 before 150, both before 900 and 910), not by attach order. A raising row action and a raising `notice` hook are contained, and the notice is applied anyway. A row opens its screen, which gets UP and HOME. An unclaimed Home holds the clock and opens the launcher. `resume()` brings it back. A claimed Home opens the hook's screen without a launcher, and a second `home` hook is refused. On a recovery-gesture boot and on a boot into recovery because the volume is unusable, with one extension whose `attach()` raises and one that stands in for an `attach()` that never returns by recording its call, recovery opens, neither is called and nothing of either is registered.
+- **`stop_slot`.** The worker's notice is `REQUESTED` and the launcher shows no error. Stopping the clock in front opens the launcher with no reason. A worker whose stop never completes returns False after 3,000 ms.
+- **`OWNED_REF`.** Owner spawns `OWNED_REF` and gets its own `bg.py`, with `owner(WORKER)` equal to its generation and the shell's `Proc` naming Owner. `affected()` lists the foreground, then the owned worker, and "held foreground" after Home. Replacing Owner with a foreground that has no worker stops the owned worker (`OWNER_STOPPED`), and that foreground's own `spawn_worker(OWNED_REF)` starts nothing of Owner's. It fails to start. An independent worker has owner 0.
+- **References 1 and 2.** After a boot with Owner and Ticker both name an empty entry. With the worker slot freed, Owner's `spawn_worker(2)` and `spawn_worker(1)` each fail to start with `ValueError` from an empty entry, running no code, and `spawn_worker(OWNED_REF)` still starts Owner's `bg.py`. A launcher launch registers reference 1 again and clears it after.
+- **`busy_begin()`.** While a section is open, `launch()` of a worker and of a foreground and `start_defaults()` return False with no registration, `before_launch` hook, launch or change to the busy count, and A on a launcher package shows "Busy; try again". After `busy_end()` a launch works, and an extra `busy_end()` is ignored.
+- **`OWNED_REF` window.** Grabber, a foreground without a worker, is armed to try `spawn_worker(OWNED_REF)` every millisecond from the first `run()` of `start_defaults()`, with Owner and a worker that fails to start saved. Its spawn is accepted once the failed worker leaves the slot, and fails with "no registered app" instead of starting Owner's `bg.py`. Owner then replaces it and gets its own worker.
+- **`resume()`.** True for a running foreground, with no `EV_RESUMED`. After Home, it ends the hold and Owner receives `EV_RESUMED` once. False with no foreground.
+- **`stop_package`.** On a held Owner with its owned worker, both slots end free, the foreground by request and the worker with its owner, with no error screen.
+- **`quiesce` and `start_defaults`.** With the clock, Ticker and a joined network, `quiesce()` empties both slots and leaves the association. `start_defaults()` starts both again with higher generations, joins again and the link comes back. With the worker's stop never completing, `quiesce()` returns False and leaves the worker and network running.
+- **`busy()`.** True while a worker launch is pending and inside a launch's `before_launch` hook, False when idle.
+- **Format and disk mode with an owned worker.** Both slots are empty before the first format write and before the disk-mode reset.
+- **`zeniba_ipc` stand-in.** Round trips copied by value, the counters in `stats()["ipc"]`, `LIMIT` after four outstanding requests, endings held while the client is held (`queued()` counts them) and delivered as `PEER_GONE` after `resume()`, `MISSING` once the server stopped, an oversize value refused, and `TIMEOUT` from a server that does not answer.
+- **`rtc_set`.** Sets and reads back the time with its weekday, rolls the date over, accepts `T` and a trailing newline, and refuses malformed or impossible times.
+
+[`seams_mutants.py`](../experiment/launcher/test/seams_mutants.py) has 9 mutants: `stop_slot` returning without asking the supervisor, `quiesce()` reporting success without checking the slots, `OWNED_REF` left naming another package's worker, launcher rows ignoring their order, references 1 and 2 never cleared, `launch()` ignoring an open `busy_begin()` section, `OWNED_REF` pointed at the new package before the worker spawn while a foreground is live, extensions attached before the recovery decisions, and `resume()` posting no `EV_RESUMED`.
+
+The supervisor's own tests add `launch_pending_covers_every_unacknowledged_launch`: reserved, handed out and acknowledged launches, a failed start, a replacement queued behind its stopping foreground and owned worker, and a Home hold. `runtime-host-abi` checks the exported function around a launch and its acknowledgement. `owner_and_queued_report_instance_data` and the matching part of `host_supervisor` cover the seam bindings ([runtime bindings](#runtime-bindings-for-the-seams)).
 
 ### What the stand-ins do not show
 
-The `_zeniba` stand-in is Python, not `zeniba_runtime.c`. Its register rule mirrors the C. The audit checks the linked C. Both slots run on one thread, so the tests do not show core 1 timing, a worker `start()` that outlasts the 1,000 ms wait while the foreground launches, or a collection during a launch. The display and buttons are stand-ins with the module's names and return values. The radio is a link that comes up after a set delay. No socket, TLS or DNS runs.
+The `_zeniba` stand-in is Python, not `zeniba_runtime.c`. Its register rule mirrors the C. The audit checks the linked C. Both slots run on one thread, so the tests do not show core 1 timing, a worker `start()` that outlasts the 1,000 ms wait while the foreground launches, or a collection during a launch. The display and buttons are stand-ins with the module's names and return values. The radio is a link that comes up after a set delay. No socket, TLS or DNS runs. The `zeniba_ipc` stand-in checks types, sizes and limits but does not encode bytes. It does not model single-precision floats, the eight operation entries per instance, the microsecond clock and its wrap, lock contention between the cores, or corrupt messages. Extensions are Python objects in `sys.modules`, not frozen modules.
 
 ### Results
 
 From a run on the build host, 9 December 2026:
 
 ```
+fake names: _zeniba, zeniba_ipc, _zeniba_board and _zeniba_net match their C tables
 shell: 150 checks, ok
-mutants: 18 of 18 fail the fixture
-u01 host tests: ok
-supervisor-tests: 38 passed
-runtime-host-abi: host_supervisor ok (launch_pending checks included)
+mutants: 18 passed of 18
+shell host tests: ok
+seams: 131 checks, ok
+mutants: 9 passed of 9
+seams host tests: ok
+supervisor-tests: 39 passed
+runtime-host-abi: host_supervisor ok (launch_pending, owner, queued and resume checks included)
 ```
+
+The U01 fixture's output is byte-identical to its output before the seam refactor, and each U01 mutant fails the same checks as before.
 
 ## Image audit
 
@@ -176,14 +279,15 @@ runtime-host-abi: host_supervisor ok (launch_pending checks included)
 - S05's gate: the three `rp2.Flash` block functions call `zd_firmware_access`, the MSC callbacks reach `zd_state`, and `zd_export` checks the boot kind, the FAT mount table, both supervisor slots and the radio;
 - S06's fix: `file_obj_ioctl` stores zero to the file's FATFS pointer after a failed `f_close()`, and S05's does not;
 - U01's rule: `zeniba_register_package` calls `zeniba_sv_launch_pending` and `mp_raise_OSError`, and the refusal text is linked;
+- the seam bindings: the Rust library exports `zeniba_sv_owner`, `zeniba_sv_queued` and `zeniba_sv_resume_foreground`, `zeniba_owner`, `zeniba_queued` and `zeniba_resume` call them, and the names `owner`, `queued`, `resume` and the extension module names are linked;
 - `file_obj_ioctl` is the only function whose size differs from S05, no function was added and static SRAM is unchanged;
 - no synthetic network name or key from the fixtures is in the ELF, UF2 or link map.
 
-The runtime rule is in `firmware/runtime`, so every image from P04 on carries it and their digests moved. Their audits pass unchanged.
+The runtime rule and the seam bindings are in `firmware/runtime`, so every image from P04 on carries them and their digests moved. Their audits pass unchanged. The S05 image this audit compares with has the bindings too, so they add no function to the comparison.
 
 For the image built on 9 December 2026 from commit `2f7ccbd` (this change on `main` at `6728b94`, S06), the UF2 SHA-256 was `886c82ef1f3370b48b2c3ba4ce74735f5af508a5bcbc86c2b5c9816dbb0225b7` (3,116,544 bytes), and the audit passed 61 checks. The S05 image it is compared with, rebuilt with the runtime rule, was `07034bab6a63277ecbb9919173de0ca4a0655d0745e98a4e380cde1737cd5f68`.
 
-The bench `zeniba_s02.py`, frozen into S02 and every later image, now waits for core 1 to start before its first save. After that change (`main` at `5119984`), the U01 UF2 SHA-256 is `ffebae00ec94b8ce086f8a690b8515193f8d0406d1dc3150d0ed3667fbbc923d` (3,116,544 bytes) and S05's is `b9585afcdb06bb08f932c51c34d628dd867f0b1ecfeeed800de490c0fbc48e4b`. The audit passes the same 61 checks, and both images grew by 104 bytes of frozen bytecode:
+The bench `zeniba_s02.py`, frozen into S02 and every later image, now waits for core 1 to start before its first save. After that change (commit `23b6c54`, PR #20, on `main` at `5119984`), the U01 UF2 SHA-256 is `ffebae00ec94b8ce086f8a690b8515193f8d0406d1dc3150d0ed3667fbbc923d` (3,116,544 bytes) and S05's is `b9585afcdb06bb08f932c51c34d628dd867f0b1ecfeeed800de490c0fbc48e4b`. The audit passes the same 61 checks, and both images grew by 104 bytes of frozen bytecode:
 
 | Quantity | S05 | U01 | Change |
 | --- | --- | --- | --- |
@@ -191,13 +295,25 @@ The bench `zeniba_s02.py`, frozen into S02 and every later image, now waits for 
 | Firmware partition free | | 539,172 B | |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
+For the image built on 9 December 2026 from commit `90eb68d` (the shell seams and their review fixes, on `main` at `23b6c54`, U01), the UF2 SHA-256 was `c4b0168ccfb84ce500cefcf32614fe2af21ae47a8a209235492c72ae04ae5589` (3,132,928 bytes), and the audit passed 72 checks. The S05 image it is compared with, rebuilt with the same runtime, was `b9271ced0ae0c8c1d4d23398ae03168b38b9f2b01d5b60a77f29718949a3bf20`:
+
+| Quantity | S05 | U01 | Change |
+| --- | --- | --- | --- |
+| Firmware partition use | 1,525,712 B | 1,566,116 B | +40,404 B (frozen bytecode, `.text` +8 for the S06 patch) |
+| Firmware partition free | | 531,036 B | |
+| Static SRAM | 229,976 B | 229,976 B | 0 |
+
+Before the rebase onto `23b6c54`, the same change at commit `24edb21` (on `main` at `5119984`) built U01 `7b60bb9181fc1e9882a36762d93ae79c82a195c86ba03538b0908d5f5c569244` (3,132,928 bytes, 1,566,004 B used, 531,148 B free) against S05 `3bd8e5e0868cbda33b63ec8f506a6c07051d5aa33d934ab7df219e05944147c7` (1,525,608 B). The core 1 wait in `zeniba_s02.py` adds 104 B to S05 and, with alignment, 112 B to U01. Its audit also passed 72 checks.
+
+The reviewed U01 image (`886c82ef1f3370b48b2c3ba4ce74735f5af508a5bcbc86c2b5c9816dbb0225b7`, commit `2f7ccbd`, 3,116,544 bytes) used 1,557,876 B with 539,276 B free. U01 on `main` at `23b6c54` (`ffebae00ec94b8ce086f8a690b8515193f8d0406d1dc3150d0ed3667fbbc923d`) uses 1,557,980 B with 539,172 B free. Against that, the seams add 8,136 B. That is 7,792 B of `.rodata` for the frozen shell bytecode and strings, and 344 B of `.text` for the three bindings and the two Rust exports in every image. Before the rebase, the review fixes accounted for 808 B of that `.rodata` (reference clearing, the late `OWNED_REF` registration, the `busy_begin()` refusals and `EV_RESUMED`), with no change to `.text` or to any function's size. Static SRAM did not change.
+
 Any change under `firmware/` or `experiment/` changes the digest. Rebuild and compare before a bench run.
 
 ## Commands
 
 ```sh
 nix build .#tufty2350-u01-launcher                         # image; fails on a layout violation
-nix build .#checks.x86_64-linux.launcher-host-tests        # shell fixture and mutants
+nix build .#checks.x86_64-linux.launcher-host-tests        # shell and seams fixtures, mutants
 nix build .#checks.x86_64-linux.tufty2350-u01-launcher     # artifact audit against S05
 nix flake check                                            # everything
 ```
@@ -233,8 +349,9 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 
 ## Limitations
 
-- Hold-on-Home. Home holds the foreground. It, any worker it owns and its `after()` timers stay resident until another app replaces it. Resume, stop-on-Home and the process manager are U02's.
-- The launcher cannot stop a worker. B while one runs reports the slot busy.
+- Hold-on-Home. Home holds the foreground. It, any worker it owns and its `after()` timers stay resident until another app replaces it. Resume, stop-on-Home and the process manager are U02's, through the `home` hook.
+- References 1 and 2 are cleared only after each launch is acknowledged. Until then a guest that spawns them reaches the package the shell has just launched ([owned workers](#reserved-rows-and-owned-workers)).
+- The launcher cannot stop a worker. B while one runs reports the slot busy. `Shell.stop_slot()` exists for U02's process manager, which has no screen yet.
 - Boot waits up to 1,000 ms for the worker's `start()`. A worker whose `start()` takes longer starts the foreground anyway, and a foreground launch from the launcher waits up to 3,000 ms for registration until the worker's launch is acknowledged.
 - A foreground whose `start()` runs longer than 3,000 ms keeps the display. Its stop notice opens the launcher when it ends. A callback that never returns needs RESET, and until then the app volume format and USB disk mode are refused.
 - The recovery gesture is read once, before the input service starts. A C press after that is an ordinary button.

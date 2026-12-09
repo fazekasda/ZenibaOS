@@ -5,304 +5,11 @@
 #
 #   micropython -X heapsize=96M shell.py <src> <fakes> <volumes test dir>
 #
-# <src> holds what the U01 image freezes: _boot_fat.py, main.py and the
-# S02-S06 modules with zeniba_shell. <fakes> holds the S05 rp2.Flash (with
-# the S02 fake beside it as rp2_s02.py), the generated _zeniba_flash and
-# the U01 stand-ins: _zeniba (dispatcher around the real Rust supervisor
-# _zsv and loader _zltest), _zeniba_board, _zeniba_net, _thread and
-# zeniba_net_device. Every boot runs the image's _boot_fat.py; the shell
-# then boots exactly as main.py makes it, with the virtual clock of the
-# _zeniba stand-in and the recovery gesture injected. Packages are real
-# folders on the public FAT, discovered by zeniba_packages and launched by
-# zeniba_loader.c. Prints "shell: ok".
-import sys
-
-sys.path.insert(0, sys.argv[3])
-
-import s03_harness as h  # noqa: E402
-from s03_harness import check  # noqa: E402
-import _zeniba as z  # noqa: E402
-import _zeniba_board as board  # noqa: E402
-import _zeniba_disk as zdc  # noqa: E402
+# shellkit.py describes the arguments and the helpers. Prints "shell: ok".
+from shellkit import (A, B, BASE, C, DOWN, EV_BUTTONS, FG, HELD, HOME, MANY, RUNNING, UP, WIFI, WK,  # noqa: F401
+                      at, board, check, clock_seconds, dev, disk_boot, ev, h, last_shell_text, live_format,
+                      press, rp2, run, select, shell, stuck, to_recovery, volume, worker_out, z, zdc)
 import _zeniba_net  # noqa: E402
-import rp2  # noqa: E402
-import zeniba_net_device as dev  # noqa: E402
-
-h.MODULES = h.MODULES + ("zeniba_disk",)
-EXTRA = ("zeniba_packages", "zeniba_wifi", "zeniba_net", "zeniba_shell")
-FG, WK = 0, 1
-A, B, C, UP, DOWN, HOME = board.A, board.B, board.C, board.UP, board.DOWN, board.HOME
-RUNNING, HELD = 2, 3
-EV_BUTTONS = 0x4201
-
-CLOCK = b"""import _zeniba as z
-import _zeniba_board as b
-OUT = [0, None, []]
-
-
-def draw():
-    st, t = b.rtc()
-    s = "%02d:%02d:%02d" % (t[3], t[4], t[5])
-    b.fill(0, 0, b.WIDTH, b.HEIGHT, 0)
-    b.text(16, 50, s, 3, 0xFFFF)
-    b.present()
-    OUT[0] += 1
-    OUT[1] = s
-
-
-def tick(ctx, h):
-    draw()
-
-
-def start(ctx):
-    draw()
-    z.after(1000, tick, 1000)
-
-
-def on_event(ctx, kind, arg):
-    if kind == 0x4201:
-        OUT[2].append(arg)
-"""
-
-RAISER = b"""import _zeniba_board as b
-
-
-def start(ctx):
-    raise ValueError("raiser never starts")
-
-
-def on_event(ctx, kind, arg):
-    pass
-"""
-
-CRASHER = b"""import _zeniba as z
-import _zeniba_board as b
-
-
-def tick(ctx, h):
-    raise ValueError("crasher fails after start")
-
-
-def start(ctx):
-    b.fill(0, 0, b.WIDTH, b.HEIGHT, 0)
-    b.text(4, 50, "CRASHER", 2, 0xFFFF)
-    b.present()
-    z.after(500, tick)
-
-
-def on_event(ctx, kind, arg):
-    pass
-"""
-
-EXITER = b"""import _zeniba as z
-
-
-def start(ctx):
-    pass
-
-
-def on_event(ctx, kind, arg):
-    return z.EXIT
-"""
-
-TICKER = b"""import _zeniba as z
-OUT = [0, None]
-
-
-def tick(ctx, h):
-    OUT[0] += 1
-
-
-def start(ctx):
-    OUT[1] = ctx[1]
-    z.after(100, tick, 100)
-
-
-def on_event(ctx, kind, arg):
-    pass
-"""
-
-BADWORKER = b"""import _zeniba as z
-
-
-def start(ctx):
-    z.after(100, start)
-    raise RuntimeError("bad worker")
-
-
-def on_event(ctx, kind, arg):
-    pass
-"""
-
-
-def app(n):
-    return ("""import _zeniba_board as b
-NAME = "APP %02d"
-
-
-def start(ctx):
-    b.fill(0, 0, b.WIDTH, b.HEIGHT, 0)
-    b.text(4, 50, NAME, 2, 0xFFFF)
-    b.present()
-
-
-def on_event(ctx, kind, arg):
-    pass
-""" % n).encode()
-
-
-BASE = {
-    "apps/clock/main.py": CLOCK,
-    "apps/ticker/app.json": b'{"worker": "worker.py", "name": "Ticker"}',
-    "apps/ticker/worker.py": TICKER,
-    "apps/badworker/app.json": b'{"worker": "w.py"}',
-    "apps/badworker/w.py": BADWORKER,
-    "apps/raiser/main.py": RAISER,
-    "apps/crasher/main.py": CRASHER,
-    "apps/exiter/main.py": EXITER,
-    "apps/eink/app.json": b'{"display": {"width": 296, "height": 128, "format": "mono1"}}',
-    "apps/eink/main.py": app(99),
-    "apps/badjson/app.json": b"{not json",
-    "apps/badjson/main.py": app(98),
-    "apps/combo/app.json": b'{"name": "Combo", "foreground": "ui.py", "worker": "bg.py"}',
-    "apps/combo/ui.py": app(97),
-    "apps/combo/bg.py": TICKER,
-}
-MANY = 12
-WIFI = b'{"v": 1, "selected": "lab-net", "networks": [{"ssid": "lab-net", "key": "synthetic-key-1"}]}'
-
-
-class Log:
-    def __init__(self):
-        self.lines = []
-
-    def __call__(self, s):
-        self.lines.append(s)
-
-    def has(self, part):
-        return any(part in s for s in self.lines)
-
-
-class Stop(Exception):
-    pass
-
-
-def dirs_of(files):
-    out = []
-    for name in files:
-        parts = name.split("/")[:-1]
-        for i in range(1, len(parts) + 1):
-            d = "/".join(parts[:i])
-            if d not in out:
-                out.append(d)
-    return out
-
-
-def volume(files, selection=None, wifi=None, many=0):
-    files = dict(files)
-    for i in range(many):
-        files["apps/app%02d/main.py" % i] = app(i)
-    if wifi is not None:
-        files["wifi.json"] = wifi
-    h.make_vendor_fat(files, dirs_of(files))
-    if selection is not None:
-        b = boot()
-        b.st.save(*selection)
-        h.down()
-
-
-def _fresh(_b):
-    # After the S03 modules are re-imported and before anything is
-    # unmounted: the U01 image's other frozen modules, fresh.
-    for m in EXTRA:
-        __import__(m)
-
-
-def boot(disk=False):
-    """A reset: fresh module state, the S05 boot kind, then _boot_fat.py."""
-    for m in EXTRA:
-        sys.modules.pop(m, None)
-    zdc._sim(disk, True, True)
-    return h.boot(_fresh)
-
-
-def shell(held=0, disk=False):
-    """Boots and runs main.py's zeniba_shell.main() up to its loop."""
-    boot(disk)
-    z._clear()
-    board.reset()
-    dev.log[:] = []
-    _zeniba_net.inits[0] = 0
-    import zeniba_shell
-
-    zeniba_shell._ticks = z.ticks_ms
-    zeniba_shell._boot_buttons = lambda: held
-    log = Log()
-    sh = zeniba_shell.Shell(log=log, console=log)
-    sh.boot()
-    sh.logged = log
-    return sh
-
-
-def ev(sh, name, n=1):
-    """The n-th event called name: (time, fields), or None."""
-    seen = 0
-    for e in sh.events:
-        if e[0] == name:
-            seen += 1
-            if seen == n:
-                return e[1], e[2]
-    return None
-
-
-def at(sh, name):
-    e = ev(sh, name)
-    return None if e is None else e[0]
-
-
-def run(sh, ms):
-    sh.loop(ms // 5)
-
-
-def press(sh, mask, steps=2):
-    board.press(mask)
-    sh.loop(steps)
-
-
-def select(sh, label):
-    labels = [i.label for i in sh.items]
-    if label not in labels:
-        return False
-    for _ in range((labels.index(label) - sh.sel) % len(labels)):
-        press(sh, DOWN, 1)
-    return sh.items[sh.sel].label == label
-
-
-def shell_frames(since=0):
-    return [f[2] for f in board.frames("shell", since)]
-
-
-def last_shell_text():
-    fs = shell_frames()
-    return " ".join(fs[-1]) if fs else ""
-
-
-def clock_seconds(since=0, until=None):
-    """Distinct times the clock drew from slot 0."""
-    out = []
-    for t, who, texts in board.state["frames"]:
-        if t < since or (until is not None and t > until) or not isinstance(who, tuple) or who[0] != FG:
-            continue
-        for s in texts:
-            if len(s) == 8 and s[2] == ":" and s not in out:
-                out.append(s)
-    return out
-
-
-def worker_out():
-    m = z.modules(WK)
-    return None if m is None or "worker" not in m else m["worker"].OUT
-
 
 # ---- cases ----
 
@@ -321,7 +28,9 @@ def case_no_worker():
     check(at(sh, "net_off") is not None, "no Wi-Fi file: the radio stays off")
     check(not any(e[0] == "join" for e in dev.log), "no join")
     check(sh.logged.has("Wi-Fi settings absent"), "the S06 boot reader ran")
-    regs = z._s["registrations"]
+    # Live entries only: the shell clears reference 1 with an empty entry
+    # once the launch is acknowledged (the seams fixture checks that).
+    regs = [r for r in z._s["registrations"] if r[2]]
     check(len(regs) == 1 and regs[0][0] == 1 and regs[0][1] == "/system/apps/clock" and not regs[0][3],
           "only the foreground was registered, before run() (%r)" % (regs,))
     h.down()
@@ -487,12 +196,12 @@ def case_listing():
         if not select(sh, "app%02d" % i):
             continue
         press(sh, A)
-        frames = [f for f in board.state["frames"] if isinstance(f[1], tuple) and f[1][0] == FG]
+        frames = [f for f in board._state["frames"] if isinstance(f[1], tuple) and f[1][0] == FG]
         if sh.mode == "app" and frames and "APP %02d" % i in frames[-1][2]:
             ok += 1
         press(sh, HOME)
     check(ok == MANY, "all %d extra packages launched from the launcher (%d)" % (MANY, ok))
-    after_run = [r for r in z._s["registrations"] if r[3]]
+    after_run = [r for r in z._s["registrations"] if r[3] and r[2]]
     roots = set(r[1] for r in after_run)
     check(len(roots) >= MANY and len(set(r[1] for r in z._s["registrations"])) > 8,
           "%d distinct packages registered after run()" % len(roots))
@@ -548,34 +257,8 @@ def case_recovery_disk():
     check(sh is not None and sh.mode == "disk", "disk screen")
     check("USB DISK MODE" in last_shell_text(), "drawn")
     check(zdc.state() == zdc.EXPORTED, "the public volume is exported")
-    check(z._s["inits"] == 0 and board.state["inits"] == 1, "no runtime, display only")
+    check(z._s["inits"] == 0 and board._state["inits"] == 1, "no runtime, display only")
     h.down()
-
-
-def disk_boot():
-    import zeniba_disk  # noqa: F401  (fresh after boot)
-
-    sh = [None]
-
-    def stop(ms):
-        raise Stop()
-
-    try:
-        boot(True)
-        z._clear()
-        board.reset()
-        import zeniba_disk
-        import zeniba_shell
-
-        zeniba_disk._sleep = stop
-        zeniba_shell._ticks = z.ticks_ms
-        zeniba_shell._boot_buttons = lambda: 0
-        s = zeniba_shell.Shell(log=Log())
-        sh[0] = s
-        s.boot()
-    except Stop:
-        pass
-    return sh[0]
 
 
 def case_launcher_disk():
@@ -624,7 +307,7 @@ def case_network():
     join = [e[1] for e in dev.log if e[0] == "join"]
     check(fg is not None and port and join and port[0] >= fg and join[0] >= fg,
           "service created and join started after the foreground ran (fg %r port %r join %r)" % (fg, port, join))
-    check(_zeniba_net.inits[0] == 1, "the network stack initialised once")
+    check(_zeniba_net._inits[0] == 1, "the network stack initialised once")
     check(at(sh, "net_joining") is not None and sh.net_note == "joining", "joining")
     check(sh.logged.lines.index([s for s in sh.logged.lines if "boot selection" in s][0]) <
           sh.logged.lines.index([s for s in sh.logged.lines if "foreground clock launched" in s][0]),
@@ -674,62 +357,6 @@ def case_format():
     check(zv.public_available(), "the public volume mounts")
     check(h.digest(h.PRIVATE) == priv, "private partition byte-identical")
     h.down()
-
-
-def stuck(slot):
-    """Makes the supervisor stop of one slot never complete, as with a
-    callback that never returns. Returns the undo."""
-    real = z.stop
-
-    def stop(s, gen):
-        return 0 if s == slot else real(s, gen)
-
-    z.stop = stop
-
-    def undo():
-        z.stop = real
-
-    return undo
-
-
-def to_recovery(sh, item):
-    """Home, then the launcher's "Storage and recovery", then item."""
-    if sh.mode == "app":
-        press(sh, HOME)
-    check(select(sh, "Storage and recovery"), "Storage and recovery listed")
-    press(sh, A)
-    labels = [i[0] for i in sh.recovery_items]
-    check(sh.mode == "recovery" and item in labels, "recovery offers %r (%r)" % (item, labels))
-    for _ in range((labels.index(item) - sh.sel) % len(labels)):
-        press(sh, DOWN)
-
-
-def live_format(sh):
-    """Formats the public volume from the launcher's recovery. Returns what
-    the shell had stopped when zeniba_volumes.format_public() was first
-    called (None if it never was) and the write count before the confirm."""
-    import zeniba_volumes as zv
-
-    to_recovery(sh, "Format the app volume")
-    press(sh, A)
-    check(sh.mode == "confirm", "format asks first")
-    w0 = h.writes()
-    seen = [None]
-    real = zv.format_public
-
-    def spy(confirm, log=print):
-        if seen[0] is None:
-            seen[0] = {"fg": z.occupant(FG), "wk": z.occupant(WK), "writes": h.writes() - w0,
-                       "leave": any(e[0] == "leave" for e in dev.log), "svc": sh.svc is not None}
-        return real(confirm, log)
-
-    zv.format_public = spy
-    try:
-        for _ in range(3):
-            press(sh, B)
-    finally:
-        zv.format_public = real
-    return seen[0], w0
 
 
 def case_live_format():

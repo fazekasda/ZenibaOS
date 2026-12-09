@@ -3,8 +3,9 @@
 // `_zsv`: the Rust supervisor on the unix port, for the U01 shell fixtures.
 // Each function is one zeniba_sv_* call from zeniba_supervisor.h, the same
 // calls zeniba_runtime.c makes, so the shell is driven against the real
-// slot reservation, generations, ownership, stop rules, Home latch and the
-// launch_pending() rule that gates registration after run().
+// slot reservation, generations, ownership, stop rules, Home latch, the
+// launch_pending() rule that gates registration after run(), and the owner,
+// queued and resume queries the shell's seams use.
 
 #include "py/runtime.h"
 
@@ -110,6 +111,21 @@ static mp_obj_t zsv_phase(mp_obj_t slot) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zsv_phase_obj, zsv_phase);
 
+static mp_obj_t zsv_owner(mp_obj_t slot) {
+    return u32(zeniba_sv_owner(mp_obj_get_int(slot)));
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zsv_owner_obj, zsv_owner);
+
+static mp_obj_t zsv_queued(mp_obj_t slot) {
+    return MP_OBJ_NEW_SMALL_INT(zeniba_sv_queued(mp_obj_get_int(slot)));
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zsv_queued_obj, zsv_queued);
+
+static mp_obj_t zsv_resume_foreground(void) {
+    return mp_obj_new_bool(zeniba_sv_resume_foreground() != 0);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zsv_resume_foreground_obj, zsv_resume_foreground);
+
 static mp_obj_t zsv_launch_pending(void) {
     return mp_obj_new_bool(zeniba_sv_launch_pending() != 0);
 }
@@ -147,6 +163,9 @@ static const mp_rom_map_elem_t zsv_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_take_notice), MP_ROM_PTR(&zsv_take_notice_obj) },
     { MP_ROM_QSTR(MP_QSTR_occupant), MP_ROM_PTR(&zsv_occupant_obj) },
     { MP_ROM_QSTR(MP_QSTR_phase), MP_ROM_PTR(&zsv_phase_obj) },
+    { MP_ROM_QSTR(MP_QSTR_owner), MP_ROM_PTR(&zsv_owner_obj) },
+    { MP_ROM_QSTR(MP_QSTR_queued), MP_ROM_PTR(&zsv_queued_obj) },
+    { MP_ROM_QSTR(MP_QSTR_resume_foreground), MP_ROM_PTR(&zsv_resume_foreground_obj) },
     { MP_ROM_QSTR(MP_QSTR_launch_pending), MP_ROM_PTR(&zsv_launch_pending_obj) },
     { MP_ROM_QSTR(MP_QSTR_press_home), MP_ROM_PTR(&zsv_press_home_obj) },
     { MP_ROM_QSTR(MP_QSTR_take_home), MP_ROM_PTR(&zsv_take_home_obj) },

@@ -416,3 +416,74 @@ fn resume_after_home_delivers_held_events() {
     ops::acknowledge(&mut sup, echo(stop, STATUS_CONTINUE, 0));
     assert!(!ops::resume_foreground(&mut sup));
 }
+
+/// U01 shell seams: `owner` and `queued` report the supervisor's instance
+/// data for a process manager, and `resume_foreground` releases a Home hold
+/// with the held events intact.
+#[test]
+fn owner_and_queued_report_instance_data() {
+    let mut sup = Supervisor::new();
+    assert_eq!((ops::owner(&sup, FG), ops::owner(&sup, WORKER)), (0, 0));
+    assert_eq!((ops::queued(&sup, FG), ops::queued(&sup, WORKER)), (0, 0));
+    assert_eq!(ops::owner(&sup, 2), 0);
+    assert_eq!(ops::queued(&sup, 2), ERR_ARGUMENT);
+
+    // An independent worker has no owner.
+    let (code, independent) = ops::spawn_worker(&mut sup, REQUESTER_SYSTEM, 0, 2);
+    assert_eq!(code, OK);
+    assert_eq!(start(&mut sup, WORKER), independent);
+    assert_eq!(ops::owner(&sup, WORKER), 0);
+    assert_eq!(
+        ops::stop(&mut sup, REQUESTER_SYSTEM, 0, WORKER, independent),
+        OK
+    );
+    let stop = next(&mut sup, WORKER);
+    ops::acknowledge(&mut sup, echo(stop, STATUS_CONTINUE, 0));
+
+    // A worker spawned by the foreground names it, while it starts and runs.
+    ops::launch_foreground(&mut sup, 1);
+    let fg = start(&mut sup, FG);
+    assert_eq!(ops::owner(&sup, FG), 0);
+    let (code, owned) = ops::spawn_worker(&mut sup, FG, fg, 3);
+    assert_eq!(code, OK);
+    assert_eq!(ops::owner(&sup, WORKER), fg);
+    assert_eq!(start(&mut sup, WORKER), owned);
+    assert_eq!(ops::owner(&sup, WORKER), fg);
+
+    // Held events wait in the queue and are counted until the resume.
+    ops::press_home(&mut sup);
+    assert_eq!(ops::take_home(&mut sup), Some(fg));
+    for arg in 0..3 {
+        assert_eq!(ops::post_event(&mut sup, FG, fg, TICK, arg), OK);
+    }
+    assert_eq!(ops::post_event(&mut sup, WORKER, owned, TICK, 9), OK);
+    assert_eq!((ops::queued(&sup, FG), ops::queued(&sup, WORKER)), (3, 1));
+    assert_eq!(ops::next_command(&mut sup, FG), Ok(None));
+    assert!(ops::resume_foreground(&mut sup));
+    let event = next(&mut sup, FG);
+    assert_eq!((event.kind, event.arg), (COMMAND_EVENT, 0));
+    assert_eq!(ops::queued(&sup, FG), 2);
+    assert_eq!(
+        ops::acknowledge(&mut sup, echo(event, STATUS_CONTINUE, 0)),
+        OK
+    );
+
+    // The owner stops: its queued events are dropped and the worker
+    // reports its owner until its own stop completes.
+    let worker_event = next(&mut sup, WORKER);
+    assert_eq!(ops::stop(&mut sup, REQUESTER_SYSTEM, 0, FG, fg), OK);
+    assert_eq!(ops::queued(&sup, FG), 0);
+    assert_eq!(ops::phase(&sup, WORKER), PHASE_STOPPING);
+    assert_eq!(ops::owner(&sup, WORKER), fg);
+    ops::acknowledge(&mut sup, echo(worker_event, STATUS_CONTINUE, 0));
+    let fg_stop = next(&mut sup, FG);
+    ops::acknowledge(&mut sup, echo(fg_stop, STATUS_CONTINUE, 0));
+    let worker_stop = next(&mut sup, WORKER);
+    assert_eq!(worker_stop.kind, COMMAND_STOP);
+    ops::acknowledge(&mut sup, echo(worker_stop, STATUS_CONTINUE, 0));
+    assert_eq!(
+        (ops::owner(&sup, WORKER), ops::queued(&sup, WORKER)),
+        (0, 0)
+    );
+    assert!(!ops::resume_foreground(&mut sup));
+}

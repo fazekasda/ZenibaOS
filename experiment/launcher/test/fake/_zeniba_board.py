@@ -1,12 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Host stand-in for the badge's _zeniba_board (experiment/lifecycle/c/
-# modzeniba_board.c) for the U01 shell fixtures. Same names, arguments and
-# return values. The framebuffer is a list of the strings drawn since the
+# modzeniba_board.c) for the U01 shell fixtures. The same public names as
+# its module table (test/fake_names.py checks them against the C source),
+# arguments and return values; what only a fixture uses is private
+# (_reset, _press, _frames, _state). The framebuffer is a list of the strings drawn since the
 # last full-screen fill; present() records it as a frame with the drawer
 # (the shell, or the instance bound by the _zeniba stand-in) and the
 # virtual time. Presses are scheduled by the fixture and returned by poll()
-# as the input service reports them. rtc() runs on the virtual clock.
+# as the input service reports them. rtc() runs on the virtual clock and
+# returns (status, (year, month, day, hour, minute, second, weekday)) with
+# 0 = Sunday, as modzeniba_board.c does. rtc_set("YYYY-MM-DD HH:MM:SS")
+# takes the text zb_time_parse() accepts ("T" for the space and a trailing
+# CR or LF too), raises ValueError otherwise, sets the clock from the
+# current virtual time on and returns the read-back status: 0, which also
+# clears an unset (oscillator-stop) status. The fixture can make the next
+# set fail with _state["set_status"].
 import _zeniba
 
 WIDTH = 160
@@ -18,20 +27,57 @@ C = 0x04
 UP = 0x02
 DOWN = 0x01
 
-state = {}
+_state = {}
 
 
-def reset(rtc_status=0, display_status=0, base=(2026, 12, 9, 12, 0, 0)):
-    state.update(inits=0, rtc_status=rtc_status, display_status=display_status, base=base, texts=[],
-                 frames=[], presses=[], polls=0, backlight=None)
+def _reset(rtc_status=0, display_status=0, base=(2026, 12, 9, 12, 0, 0)):
+    _state.update(inits=0, rtc_status=rtc_status, display_status=display_status, base=_seconds(*base),
+                 base_at=0, texts=[], frames=[], presses=[], polls=0, backlight=None, rtc_sets=[],
+                 set_status=0)
 
 
-reset()
+def _days(y, m, d):
+    """Days from 2000-01-01."""
+    n = 0
+    for yy in range(2000, y):
+        n += 366 if _leap(yy) else 365
+    for mm in range(1, m):
+        n += _month_days(y, mm)
+    return n + d - 1
+
+
+def _leap(y):
+    return y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
+
+
+def _month_days(y, m):
+    return 29 if m == 2 and _leap(y) else (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)[m - 1]
+
+
+def _seconds(y, mo, d, h, mi, s):
+    return ((_days(y, mo, d) * 24 + h) * 60 + mi) * 60 + s
+
+
+def _civil(t):
+    days, rest = divmod(t, 86400)
+    weekday = (days + 6) % 7  # 2000-01-01 was a Saturday
+    y = 2000
+    while days >= (366 if _leap(y) else 365):
+        days -= 366 if _leap(y) else 365
+        y += 1
+    m = 1
+    while days >= _month_days(y, m):
+        days -= _month_days(y, m)
+        m += 1
+    return (y, m, days + 1, rest // 3600, rest // 60 % 60, rest % 60, weekday)
+
+
+_reset()
 
 
 def init():
-    state["inits"] += 1
-    return (state["rtc_status"], state["display_status"])
+    _state["inits"] += 1
+    return (_state["rtc_status"], _state["display_status"])
 
 
 def _who():
@@ -41,18 +87,18 @@ def _who():
 
 def fill(x, y, w, h, color):
     if x <= 0 and y <= 0 and x + w >= WIDTH and y + h >= HEIGHT:
-        state["texts"] = []
+        _state["texts"] = []
 
 
 def text(x, y, s, scale, color):
     if not 1 <= scale <= 8:
         raise ValueError("out of range")
-    state["texts"].append(s)
+    _state["texts"].append(s)
     return len(s) * 6 * scale
 
 
 def present(vsync=False):
-    state["frames"].append((_zeniba.ticks_ms(), _who(), list(state["texts"])))
+    _state["frames"].append((_zeniba._ticks_ms(), _who(), list(_state["texts"])))
     return 0
 
 
@@ -61,29 +107,56 @@ def ready():
 
 
 def backlight(level):
-    state["backlight"] = level
+    _state["backlight"] = level
 
 
-def press(mask, at=None):
+def _press(mask, at=None):
     """Schedules a press (and its release) for the next poll at or after
     virtual time `at`."""
-    state["presses"].append((_zeniba.ticks_ms() if at is None else at, mask))
+    _state["presses"].append((_zeniba._ticks_ms() if at is None else at, mask))
 
 
 def poll():
-    state["polls"] += 1
-    now = _zeniba.ticks_ms()
-    for i, (t, mask) in enumerate(state["presses"]):
+    _state["polls"] += 1
+    now = _zeniba._ticks_ms()
+    for i, (t, mask) in enumerate(_state["presses"]):
         if t <= now:
-            del state["presses"][i]
+            del _state["presses"][i]
             return (mask, mask, 0, now * 1000, now * 1000, 0, 0)
     return None
 
 
 def rtc():
-    y, mo, d, h, mi, s = state["base"]
-    t = s + mi * 60 + h * 3600 + _zeniba.ticks_ms() // 1000
-    return (state["rtc_status"], (y, mo, d, (t // 3600) % 24, (t // 60) % 60, t % 60))
+    t = _state["base"] + (_zeniba._ticks_ms() - _state["base_at"]) // 1000
+    return (_state["rtc_status"], _civil(t))
+
+
+def _parse(text):
+    s = str(text)
+    if len(s) == 20 and s[19] in "\r\n":
+        s = s[:19]
+    if (len(s) != 19 or s[4] != "-" or s[7] != "-" or s[10] not in " T" or s[13] != ":" or s[16] != ":"
+            or not all(s[i].isdigit() for i in (0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18))):
+        return None
+    y, mo, d, h, mi, se = (int(s[0:4]), int(s[5:7]), int(s[8:10]), int(s[11:13]), int(s[14:16]),
+                           int(s[17:19]))
+    if not (2000 <= y <= 2099 and 1 <= mo <= 12 and 1 <= d <= _month_days(y, mo) and h < 24 and mi < 60
+            and se < 60):
+        return None
+    return (y, mo, d, h, mi, se)
+
+
+def rtc_set(text):
+    t = _parse(text)
+    if t is None:
+        raise ValueError("expected YYYY-MM-DD HH:MM:SS")
+    _state["rtc_sets"].append((_zeniba._ticks_ms(), t))
+    st = _state["set_status"]
+    if st == 0:
+        _state["base"] = _seconds(*t)
+        _state["base_at"] = _zeniba._ticks_ms()
+        _state["rtc_status"] = 0
+    return st
 
 
 def rgb(r, g, b):
@@ -91,13 +164,13 @@ def rgb(r, g, b):
 
 
 def stats():
-    return {"inits": state["inits"], "frames": len(state["frames"])}
+    return {"inits": _state["inits"], "frames": len(_state["frames"])}
 
 
 def mem():
     return (0, 0)
 
 
-def frames(who=None, since=0):
-    return [f for f in state["frames"] if f[0] >= since and (who is None or f[1] == who or
+def _frames(who=None, since=0):
+    return [f for f in _state["frames"] if f[0] >= since and (who is None or f[1] == who or
                                                              (isinstance(f[1], tuple) and f[1][0] == who))]
