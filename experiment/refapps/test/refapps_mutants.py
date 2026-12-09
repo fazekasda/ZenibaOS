@@ -31,4 +31,12 @@ MUTANTS = (
        "        _light(sh, BACKLIGHT_ON)\n        sh.log(\"screen on\")\n        sh.z.post(0, sh.fg_gen, 0x4201, keys)\n")],
      "the wake press is consumed",
      "zeniba_power.py"),
+    ("sleep ignores a failed quiesce",
+     [("    if not sh.quiesce():\n", "    if not (sh.quiesce() or True):\n")],
+     "sleep refused while a slot does not stop",
+     "zeniba_power.py"),
+    ("wake without start_defaults",
+     [("    sh.start_defaults()\n", "    pass\n")],
+     "wake restarts the saved apps with higher generations",
+     "zeniba_power.py"),
 )

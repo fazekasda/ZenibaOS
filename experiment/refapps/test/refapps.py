@@ -305,6 +305,57 @@ def case_blank():
         board.backlight = real
 
 
+def case_sleep():
+    h.case("sleep: both slots free, no transfers, link off, backlight 0, no timers; wake restarts")
+    sh = boot_minutely()
+    run(sh, 1000)
+    fg0, wk0 = z.occupant(FG), z.occupant(WK)
+    import zeniba_netapi as na
+    import zeniba_power as zp
+
+    waits = []
+    zp._sleep = lambda ms: waits.append(ms)
+    press(sh, HOME)
+    check(select(sh, "Sleep"), "Sleep listed")
+    press(sh, A)
+    check(sh.mode == "sleep" and zp.STATE["asleep"], "the sleep screen is open")
+    check(z.occupant(FG) == 0 and z.occupant(WK) == 0, "sleep leaves both slots free")
+    check(sh.svc is None and any(e[0] == "leave" for e in dev.log), "no transfers and the link left")
+    check(z.operations(FG) == 0 and z.operations(WK) == 0, "no timers left")
+    check(board._state["backlight"] == 0, "backlight 0")
+    n = len(dev.requests)
+    long_run(sh, 120000)
+    check(len(dev.requests) == n, "no request while asleep")
+    check(waits and all(ms == zp.SLEEP_POLL_MS for ms in waits), "input is polled slower while asleep")
+    press(sh, A)
+    run(sh, 3000)
+    fg1, wk1 = z.occupant(FG), z.occupant(WK)
+    check(fg1 > fg0 and wk1 > wk0, "wake restarts the saved apps with higher generations (%d>%d, %d>%d)" % (fg1, fg0, wk1, wk0))
+    check(sh.svc is not None and sh.net_note == "up", "the network is back (%r)" % sh.net_note)
+    check(board._state["backlight"] == 255, "backlight on")
+    check(na.INJECTED and na.INJECTED[-1] == wk1 and len(dev.requests) > n,
+          "the new worker gets the facade and fetches again (%r)" % (na.INJECTED,))
+
+
+def case_sleep_refused():
+    h.case("sleep: refused while a slot does not stop")
+    sh = boot_minutely()
+    run(sh, 1000)
+    import zeniba_power as zp
+
+    zp._sleep = lambda ms: None
+    undo = stuck(WK)
+    try:
+        press(sh, HOME)
+        check(select(sh, "Sleep"), "Sleep listed")
+        press(sh, A)
+        check(not zp.STATE["asleep"] and sh.mode != "sleep" and board._state["backlight"] != 0,
+              "sleep refused while a slot does not stop")
+        check(z.occupant(WK) != 0, "the stuck worker still runs")
+    finally:
+        undo()
+
+
 case_attach()
 case_install()
 case_offline()
@@ -314,4 +365,6 @@ case_rate()
 case_block()
 case_ipc()
 case_blank()
+case_sleep()
+case_sleep_refused()
 h.finish("refapps")
