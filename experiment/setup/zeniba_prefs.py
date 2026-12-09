@@ -56,6 +56,18 @@ def _fold(name):
     return None if name is None else name.lower()
 
 
+def _start(opts, saved):
+    """The index of the saved name in opts, matched case-insensitively, so
+    a saved default in different case still shows as saved and saving
+    another field keeps it. None and names the scan does not offer start
+    at 0."""
+    fold = _fold(saved)
+    for i, o in enumerate(opts):
+        if _fold(o) == fold:
+            return i
+    return 0
+
+
 def options(catalog, role, saved):
     """[None, Package.id, ...] for role from the scan, and the saved name
     at the end if the scan does not offer it (missing or broken), so the
@@ -110,8 +122,8 @@ class BootScreen:
         cat = catalog if catalog is not None else zp.Catalog()
         self.opts = (options(cat, "foreground", self.sel["foreground"]),
                      options(cat, "worker", self.sel["worker"]))
-        self.idx = [self.opts[0].index(self.sel["foreground"]) if self.sel["foreground"] in self.opts[0] else 0,
-                    self.opts[1].index(self.sel["worker"]) if self.sel["worker"] in self.opts[1] else 0]
+        self.idx = [_start(self.opts[0], self.sel["foreground"]),
+                    _start(self.opts[1], self.sel["worker"])]
         self.row = FIELD_FG
         self.message = ""
 

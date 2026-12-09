@@ -72,11 +72,33 @@ def case_boot_selectors():
     check(sh.logged.has("boot selection foreground='clock' worker='ticker'"), "the boot log shows the saved pair")
     check(z.occupant(FG) != 0 and z.occupant(WK) != 0, "both slots run after the reboot")
     open_row(sh, "Boot apps")
+    scr = sh.screens["bootapps"][0]
+    check(scr.values() == ("clock", "ticker"), "the saved pair shows as saved (%r)" % (scr.values(),))
+    w0 = h.writes()
+    save_boot(sh)
+    check(h.writes() == w0, "saving an unchanged choice writes nothing")
+    check(scr.message == "Unchanged; nothing written.", "the unchanged save says so (%r)" % (scr.message,))
     check(choose(sh, 1, None), "WK None chosen")
     save_boot(sh)
     sh = shell()
     check(sh.logged.has("boot selection foreground='clock' worker=None"), "the boot log shows worker None")
     check(z.occupant(FG) != 0 and z.occupant(WK) == 0, "worker None leaves the slot free")
+
+
+def case_boot_case_fold():
+    h.case("boot apps: a saved default in different case is shown and kept when another field is saved")
+    volume(BASE, selection=("CLOCK", None))
+    sh = shell()
+    open_row(sh, "Boot apps")
+    check(sh.mode == "bootapps", "Boot apps opens its screen (%r)" % sh.mode)
+    import zeniba_prefs as zp
+    scr = sh.screens["bootapps"][0]
+    check(zp._fold(scr.values()[0]) == "clock", "FG shows the saved clock despite its case (%r)" % (scr.values(),))
+    check(choose(sh, 1, "ticker"), "WK ticker chosen")
+    save_boot(sh)
+    import zeniba_settings
+    s = zeniba_settings.load()
+    check(zp._fold(s["foreground"]) == "clock", "saving the worker keeps the foreground (%r)" % (s,))
 
 
 def case_clock():
@@ -271,6 +293,7 @@ def case_delete_default():
 
 case_attach()
 case_boot_selectors()
+case_boot_case_fold()
 case_clock()
 case_browse()
 case_delete_cancel()
