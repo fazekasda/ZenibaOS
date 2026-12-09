@@ -13,4 +13,8 @@ MUTANTS = (
      [("    if p.owner_gen:\n", "    if False:\n")],
      "Processes shows the worker owned by Holder",
      "zeniba_procman.py"),
+    ("stop bypasses the supervisor",
+     [("    ok = sh.stop_slot(slot, gen)\n", "    ok = sh.z.stop(slot, gen) == 0\n")],
+     "no error screen",
+     "zeniba_procman.py"),
 )

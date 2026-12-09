@@ -124,6 +124,35 @@ def case_display():
     check(sh.mode == "launcher", "HOME returns to the launcher")
 
 
+def case_stop():
+    h.case("processes: B stops the selected worker through stop_slot(); REQUESTED, no error screen")
+    sh = boot_holder("ticker")
+    wk = z.occupant(WK)
+    open_procs(sh)
+    press(sh, DOWN)
+    press(sh, B)
+    run(sh, 100)
+    n = stops(sh, WK, wk)
+    check(n and n[0][3] == REQUESTED, "the worker stopped by request (%r)" % (n,))
+    check(z.occupant(WK) == 0 and sh.mode == "procs" and "stopped" not in sh.reason,
+          "worker stop: slot free, no error screen (%r %r)" % (sh.mode, sh.reason))
+    h.case("processes: stopping the foreground stops the worker it owns")
+    sh = boot_holder()
+    fg = z.occupant(FG)
+    w = spawn_owned(sh)
+    open_procs(sh)
+    press(sh, B)
+    run(sh, 100)
+    nf, nw = stops(sh, FG, fg), stops(sh, WK, w)
+    check(nf and nf[0][3] == REQUESTED and nw and nw[0][3] == OWNER_STOPPED,
+          "FG stopped by request, its worker OWNER_STOPPED (%r %r)" % (nf, nw))
+    check(z.occupant(FG) == 0 and z.occupant(WK) == 0, "both slots free")
+    check(sh.mode == "procs" and "stopped" not in sh.reason,
+          "foreground stop: no error screen (%r %r)" % (sh.mode, sh.reason))
+    check("Stopped #%d" % fg in last_shell_text(), "the screen says what stopped")
+
+
 case_attach()
 case_display()
+case_stop()
 h.finish("procman")
