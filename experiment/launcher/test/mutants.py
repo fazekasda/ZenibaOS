@@ -10,10 +10,10 @@ onto the seam refactor (U01 shell seams) keep their meaning: see the PR.
 # label, [(old, new), ...], text a failing check must contain
 MUTANTS = (
     ("foreground launched before the worker",
-     [("            if wk is not None:\n                self.spawn(wk[2], WORKER_START_MS, wk[3].id)\n"
-       "            if fg is not None:\n                self.launch_foreground(fg[2], fg[3].id)\n",
-       "            if fg is not None:\n                self.launch_foreground(fg[2], fg[3].id)\n"
-       "            if wk is not None:\n                self.spawn(wk[2], WORKER_START_MS, wk[3].id)\n")],
+     [("            if wk is not None:\n                self.spawn(wk[2], WORKER_START_MS, wk[3].id)\n", ""),
+      ("                self.launch_foreground(fg[2], fg[3].id)\n",
+       "                self.launch_foreground(fg[2], fg[3].id)\n"
+       "                if wk is not None:\n                    self.spawn(wk[2], WORKER_START_MS, wk[3].id)\n")],
      "before the foreground launched"),
     ("Wi-Fi joined before the foreground",
      [("            self.wifi = None\n        self.start_saved(sel[\"worker\"], sel[\"foreground\"])\n"

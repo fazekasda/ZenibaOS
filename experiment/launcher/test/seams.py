@@ -14,15 +14,20 @@
 import sys
 
 from shellkit import (A, B, BASE, DOWN, FG, HELD, HOME, RUNNING, UP, WIFI, WK, at, board, check, clock_seconds,  # noqa: F401
-                      dev, ev, h, last_shell_text, live_format, press, run, select, shell, stuck, volume, z, zdc)
+                      dev, ev, h, last_shell_text, live_format, press, rp2, run, select, shell, stuck, volume, z,
+                      zdc)
 
 STARTED, STOPPED = 1, 2
 REQUESTED, OWNER_STOPPED, START_FAILED = 1, 3, 6
 OWNED_REF = 3
+VALUE_ERROR = 6
+EV_RESUMED = 0x4202
 
+# A spawns OWNED_REF, B and UP the shell's references 2 and 1. OUT[1]
+# records the EV_RESUMED events.
 OWNER = b"""import _zeniba as z
 import _zeniba_board as b
-OUT = [[]]
+OUT = [[], []]
 
 
 def start(ctx):
@@ -34,6 +39,33 @@ def start(ctx):
 def on_event(ctx, kind, arg):
     if kind == 0x4201 and arg & 0x10:
         OUT[0].append(z.spawn_worker(3))
+    if kind == 0x4201 and arg & 0x08:
+        OUT[0].append(z.spawn_worker(2))
+    if kind == 0x4201 and arg & 0x02:
+        OUT[0].append(z.spawn_worker(1))
+    if kind == 0x4202:
+        OUT[1].append(arg)
+"""
+
+# A foreground without a worker. Once event 0x4300 arms it, it tries
+# OWNED_REF every millisecond until a spawn is accepted, and records each
+# result.
+GRABBER = b"""import _zeniba as z
+OUT = []
+
+
+def tick(ctx, h):
+    if not OUT or OUT[-1] <= 0:
+        OUT.append(z.spawn_worker(3))
+
+
+def start(ctx):
+    pass
+
+
+def on_event(ctx, kind, arg):
+    if kind == 0x4300:
+        z.after(1, tick, 1)
 """
 
 TICKER = b"""import _zeniba as z
@@ -113,6 +145,7 @@ SEAMS.update({
     "apps/owner/main.py": OWNER,
     "apps/owner/bg.py": TICKER,
     "apps/loner/main.py": OWNER,
+    "apps/grabber/main.py": GRABBER,
     "apps/dash/main.py": DASH,
     "apps/weather/app.json": b'{"worker": "w.py"}',
     "apps/weather/w.py": WEATHER,
@@ -290,15 +323,38 @@ def case_extensions():
           "a raising notice hook is logged, the notice applied and the clock keeps running")
     install()
     h.down()
-    h.case("extensions: a raising attach() does not stop recovery")
-    reset_state()
-    install(zeniba_files=files)
-    volume(SEAMS, ("clock", "ticker"))
-    sh = shell(held=board.C)
-    check(sh.mode == "recovery" and "C was held" in last_shell_text() and not sh.extensions,
-          "the gesture still opens recovery")
-    install()
-    h.down()
+    for what in ("gesture", "unusable volume"):
+        h.case("extensions: a %s recovery runs no extension code" % what)
+        reset_state()
+        called = []
+
+        def raising(sh):
+            called.append("raising")
+            raise ValueError("attach fails")
+
+        def hanging(sh):
+            # Stands in for an attach() that would never return: it only
+            # records the call, so a run that reaches it fails the check
+            # below instead of hanging the fixture.
+            called.append("hanging")
+
+        install(zeniba_procman=hanging, zeniba_files=raising)
+        if what == "gesture":
+            volume(SEAMS, ("clock", "ticker"))
+            sh = shell(held=board.C)
+            shown = "C was held" in last_shell_text()
+        else:
+            volume(SEAMS, ("clock", "ticker"))
+            rp2.FLASH[h.PUBLIC[0]:h.PUBLIC[0] + 4096] = b"\xff" * 4096
+            sh = shell()
+            shown = "cannot be used" in last_shell_text()
+        check(sh.mode == "recovery" and shown and not sh.extensions,
+              "the %s still opens recovery (%r)" % (what, last_shell_text()))
+        check(called == [], "no extension code runs on a %s recovery boot (%r)" % (what, called))
+        check(rows(sh) == [] and sh.screens == {} and all(not v for v in sh.hooks.values()),
+              "nothing of an extension is registered (%r)" % (sh.rows,))
+        install()
+        h.down()
 
 
 def case_stop_slot():
@@ -393,6 +449,140 @@ def case_owned():
     sh = shell()
     check(z.owner(WK) == 0 and sh.procs[WK].owner_gen == 0 and sh.affected("ticker") == [(WK, z.occupant(WK), "worker")],
           "owner(WORKER) is 0 and affected() names the worker")
+    h.down()
+
+
+def launch_of(gen):
+    """The _zeniba stand-in's record (slot, gen, ref, root, entry) of the
+    worker launch gen, or None."""
+    for l in z._s["launches"]:
+        if l[0] == WK and l[1] == gen:
+            return l
+    return None
+
+
+def case_refs():
+    h.case("references 1 and 2: cleared once the shell's launches are acknowledged")
+    reset_state()
+    install()
+    volume(SEAMS, ("owner", "ticker"))
+    sh = shell()
+    reg = z._s["registry"]
+    check(reg[0] == ("/system/apps/owner", "") and reg[1] == ("/system/apps/ticker", ""),
+          "references 1 and 2 are cleared after the boot launches (%r)" % (reg[:3],))
+    check(sh.mode == "app" and z.phase(FG) == RUNNING and z.phase(WK) == RUNNING, "Owner and Ticker run")
+    check(sh.stop_slot(WK, z.occupant(WK)), "the worker slot is freed")
+    out = z.modules(FG)["main"].OUT[0]
+    for ref, key in ((2, B), (1, UP)):
+        press(sh, key)
+        run(sh, 50)
+        gen = out[-1] if out else 0
+        n = gen > 0 and stops(sh, WK, gen)
+        l = launch_of(gen)
+        check(n and n[0][3] == START_FAILED and n[0][4] >> 24 == VALUE_ERROR and l is not None and l[2] == ref
+              and l[4] == "" and z.occupant(WK) == 0,
+              "a guest's spawn_worker(%d) fails to start and runs no code: references 1 and 2 are cleared (%r %r)"
+              % (ref, n, l))
+    press(sh, A)
+    run(sh, 50)
+    gen = out[-1]
+    l = launch_of(gen)
+    check(gen > 0 and z.occupant(WK) == gen and z.phase(WK) == RUNNING and l[2] == OWNED_REF
+          and l[3:] == ("/system/apps/owner", "bg.py") and z.owner(WK) == z.occupant(FG),
+          "spawn_worker(OWNED_REF) still starts Owner's own worker (%r)" % (l,))
+    check(z.occupant(FG) and z.phase(FG) == RUNNING and sh.mode == "app", "and Owner keeps running")
+    # A launcher launch uses its reference again and clears it after.
+    press(sh, HOME)
+    check(select(sh, "clock"), "clock listed")
+    press(sh, A)
+    check(sh.mode == "app" and sh.procs[FG].pkg_id == "clock" and z.phase(FG) == RUNNING
+          and reg[0] == ("/system/apps/clock", ""), "a launcher launch re-registers reference 1, then clears it (%r)"
+          % (reg[0],))
+    h.down()
+
+
+def case_deleting():
+    h.case("busy_begin(): the shell's launch() and start_defaults() refuse")
+    reset_state()
+    install(zeniba_procman=procman)
+    volume(SEAMS, ("clock", None))
+    sh = shell()
+    import zeniba_packages as zp
+
+    fg = z.occupant(FG)
+    regs, before = len(z._s["registrations"]), len(ST["before"])
+    sh.busy_begin()
+    check(sh.busy(), "busy() inside the section")
+    ok = sh.launch(zp.find("ticker"), "worker")
+    ok2 = sh.launch(zp.find("crasher"), "foreground")
+    ok3 = sh.start_defaults()
+    check(ok is False and ok2 is False and ok3 is False,
+          "launch() and start_defaults() refuse while busy_begin() is open")
+    check(len(z._s["registrations"]) == regs and len(ST["before"]) == before and z.occupant(FG) == fg
+          and z.occupant(WK) == 0 and sh.ops == 1,
+          "and do nothing: no registration, hook, launch or busy count (%r)" % (z._s["registrations"][regs:],))
+    press(sh, HOME)
+    check(select(sh, "crasher"), "crasher listed")
+    press(sh, A)
+    check(sh.mode == "launcher" and z.occupant(FG) == fg and sh.message == "Busy; try again",
+          "a launch from the launcher is refused too (%r)" % sh.message)
+    sh.busy_end()
+    sh.busy_end()
+    check(not sh.busy() and sh.ops == 0, "busy_end() closes it; an extra busy_end() is ignored")
+    check(sh.launch(zp.find("ticker"), "worker") and z.phase(WK) == RUNNING, "launch() works again")
+    h.down()
+
+
+def case_owned_window():
+    h.case("start_defaults with a live foreground: it cannot obtain the new package's worker")
+    reset_state()
+    install()
+    volume(SEAMS, ("grabber", None))
+    sh = shell()
+    check(sh.mode == "app" and sh.procs[FG].pkg_id == "grabber" and z.phase(FG) == RUNNING, "Grabber runs")
+    run(sh, 20)
+    out = z.modules(FG)["main"].OUT
+    import zeniba_settings
+
+    zeniba_settings.save("owner", "badworker")
+    # Armed now, Grabber runs from the first run() of start_defaults(): the
+    # saved worker's start, which fails and frees the slot.
+    z.post(FG, z.occupant(FG), 0x4300, 0)
+    sh.start_defaults()
+    # Its spawn is accepted once the failed worker has left the slot.
+    gen = out[-1] if out else 0
+    check(gen > 0, "Grabber's OWNED_REF spawn was accepted while the saved worker started (%r)" % (out[-3:],))
+    n = stops(sh, WK, gen)
+    check(launch_of(gen) is None and n and n[0][3] == START_FAILED and n[0][4] >> 24 == 0xF0,
+          "the earlier foreground cannot obtain the new package's worker: OWNED_REF names nothing yet (%r %r)"
+          % (launch_of(gen), n))
+    check(sh.mode == "app" and sh.procs[FG].pkg_id == "owner" and z.phase(FG) == RUNNING, "Owner replaced it")
+    press(sh, A)
+    run(sh, 50)
+    gen = z.modules(FG)["main"].OUT[0][-1]
+    l = launch_of(gen)
+    check(gen > 0 and l is not None and l[3:] == ("/system/apps/owner", "bg.py") and z.owner(WK) == z.occupant(FG),
+          "Owner itself gets its worker through OWNED_REF (%r)" % (l,))
+    h.down()
+
+
+def case_resume():
+    h.case("resume(): EV_RESUMED after a Home hold")
+    reset_state()
+    install()
+    volume(SEAMS, ("owner", None))
+    sh = shell()
+    out = z.modules(FG)["main"].OUT[1]
+    check(sh.resume() and out == [] and sh.mode == "app", "resume() is True for a running foreground, with no event")
+    run(sh, 20)
+    check(out == [], "a foreground that was not held gets no EV_RESUMED (%r)" % (out,))
+    press(sh, HOME)
+    check(z.phase(FG) == HELD and sh.mode == "launcher", "Owner is held")
+    check(sh.resume() and z.phase(FG) == RUNNING and sh.mode == "app", "resume() ends the hold")
+    run(sh, 20)
+    check(out == [0], "the resumed foreground receives EV_RESUMED once (%r)" % (out,))
+    sh.stop_slot(FG, z.occupant(FG))
+    check(not sh.resume(), "resume() is False with no foreground")
     h.down()
 
 
@@ -569,6 +759,10 @@ def case_rtc():
 case_extensions()
 case_stop_slot()
 case_owned()
+case_refs()
+case_deleting()
+case_owned_window()
+case_resume()
 case_stop_package()
 case_quiesce()
 case_busy()

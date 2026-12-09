@@ -28,7 +28,9 @@ def case_no_worker():
     check(at(sh, "net_off") is not None, "no Wi-Fi file: the radio stays off")
     check(not any(e[0] == "join" for e in dev.log), "no join")
     check(sh.logged.has("Wi-Fi settings absent"), "the S06 boot reader ran")
-    regs = z._s["registrations"]
+    # Live entries only: the shell clears reference 1 with an empty entry
+    # once the launch is acknowledged (the seams fixture checks that).
+    regs = [r for r in z._s["registrations"] if r[2]]
     check(len(regs) == 1 and regs[0][0] == 1 and regs[0][1] == "/system/apps/clock" and not regs[0][3],
           "only the foreground was registered, before run() (%r)" % (regs,))
     h.down()
@@ -199,7 +201,7 @@ def case_listing():
             ok += 1
         press(sh, HOME)
     check(ok == MANY, "all %d extra packages launched from the launcher (%d)" % (MANY, ok))
-    after_run = [r for r in z._s["registrations"] if r[3]]
+    after_run = [r for r in z._s["registrations"] if r[3] and r[2]]
     roots = set(r[1] for r in after_run)
     check(len(roots) >= MANY and len(set(r[1] for r in z._s["registrations"])) > 8,
           "%d distinct packages registered after run()" % len(roots))

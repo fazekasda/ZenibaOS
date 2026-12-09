@@ -36,11 +36,12 @@
 # of listed packages can be launched, not just eight registered at boot.
 #
 # Extensions (U02-U04) are frozen modules named in EXTENSIONS. Each one
-# that imports gets attach(shell) after the disk-boot check and before
-# anything else the boot decides; it adds launcher rows (add_row), screens
+# that imports gets attach(shell) on an ordinary boot only, once the
+# disk-mode, gesture and volume checks have chosen it, so recovery never
+# depends on extension code; it adds launcher rows (add_row), screens
 # (add_screen) and hooks (on). A module that is absent is skipped; one that
 # fails to import or whose attach() raises is logged and everything it
-# registered is dropped, so boot and recovery continue without it. Every
+# registered is dropped, so the boot continues without it. Every
 # hook, row action and screen call runs on this loop between run() calls,
 # never inside a guest callback, and an exception from one is logged and
 # contained. docs/launcher.md, "For later tasks", is the contract.
@@ -51,13 +52,17 @@ import zeniba_volumes as zv
 FG = 0
 WORKER = 1
 # App references the shell uses. The boot registers both before the first
-# run(); the launcher re-registers them before each launch.
+# run(); the launcher re-registers them before each launch. Once the launch
+# has been acknowledged (its started or failed notice taken), the shell
+# registers the reference again with an empty entry, which the loader
+# refuses: a guest that spawns 1 or 2 gets a worker that runs no code.
 FG_REF = 1
 WORKER_REF = 2
 # The reference a foreground passes to _zeniba.spawn_worker() for a worker it
 # owns. Before each foreground launch the shell points it at that package's
 # own worker entry, or, if it has none and the reference names another
-# package's worker, at an entry the loader refuses.
+# package's worker, at an entry the loader refuses. While another foreground
+# is live (start_defaults()), only after the worker spawn.
 OWNED_REF = 3
 
 # Frozen shell extensions, attached in this order if present.
@@ -91,6 +96,9 @@ EVENTS_MAX = 128
 # the mask of buttons pressed since the last event (A 0x10, B 0x08,
 # C 0x04, UP 0x02, DOWN 0x01). HOME is the shell's and never delivered.
 EV_BUTTONS = 0x4201
+# The event kind a foreground receives, argument 0, when resume() ends a
+# Home hold: after the events queued while it was held, so it can redraw.
+EV_RESUMED = 0x4202
 
 # Supervisor notice kinds and stop reasons (zeniba_supervisor.h).
 STARTED = 1
@@ -312,6 +320,9 @@ class Shell:
         self.expected = []  # (slot, gen) of stops the shell requested
         self.ops = 0  # launches, stops and deletions in progress (busy())
         self.owned_ref = None  # what OWNED_REF names: (root, entry) or None
+        self.ref_roots = {}  # FG_REF/WORKER_REF: the root last registered
+        self.to_clear = []  # of those, the refs to register empty again
+        self.deleting = 0  # open busy_begin() sections
         self.next_fg = (None, None)  # (label, pkg_id) of a queued launch
         self._seq = 0
         self._owner = None
@@ -361,6 +372,29 @@ class Shell:
             elif kind == STOPPED:
                 self.ended(slot, gen, reason, detail)
             self.emit("notice", n)
+        if self.to_clear:
+            self.clear_refs()
+
+    def used(self, ref):
+        """A launch from ref is being made, or was given up: once nothing is
+        pending, clear_refs() registers ref with an empty entry."""
+        if ref in self.ref_roots and ref not in self.to_clear:
+            self.to_clear.append(ref)
+
+    def clear_refs(self):
+        """Registers each used FG_REF/WORKER_REF as (root, ""), which the
+        loader refuses, so a guest's spawn_worker(1) or (2) runs no code.
+        Registration is refused while any launch is pending, so this cannot
+        overtake the launch that used the reference; it is tried again after
+        the next notices."""
+        for ref in list(self.to_clear):
+            try:
+                self.z.register_package(ref, self.ref_roots[ref], "")
+            except OSError as e:
+                if e.args[0] == EBUSY:
+                    return
+                self.log("cannot clear app reference %d: %r" % (ref, e))
+            self.to_clear.remove(ref)
 
     def ended(self, slot, gen, reason, detail):
         """Applies one STOPPED notice."""
@@ -441,6 +475,10 @@ class Shell:
         while True:
             try:
                 self.z.register_package(ref, root, entry)
+                if ref in (FG_REF, WORKER_REF):
+                    self.ref_roots[ref] = root
+                    if ref in self.to_clear:
+                        self.to_clear.remove(ref)
                 return None
             except OSError as e:
                 if e.args[0] != EBUSY:
@@ -484,7 +522,6 @@ class Shell:
         if zd is not None and zd.disk_boot():
             return self.disk_boot(zd)
         self.init_board()
-        self.attach_extensions()
         if held & GESTURE_MASK:
             self.safe = True
             self.log("recovery gesture (C held): saved apps not started")
@@ -493,6 +530,8 @@ class Shell:
         if zv.needs_recovery():
             self.log("public volume unusable: %s %s" % zv.public_state())
             return self.open_recovery("The app volume cannot be used.")
+        # An ordinary boot: only now does extension code run.
+        self.attach_extensions()
         if not zv.layout_ok():
             for issue in zv.report()["public_issues"]:
                 self.log("public volume layout: " + issue)
@@ -584,9 +623,14 @@ class Shell:
             self.open_launcher(why)
             return
         self.ensure_runtime()
+        # With a foreground still live (start_defaults() without quiesce()),
+        # OWNED_REF names the new package's worker only just before the new
+        # foreground launches: the live one runs while the worker starts
+        # and must not be able to spawn that worker.
+        late = self.z.occupant(FG) != 0
         self.ops += 1
         try:
-            # At boot both refs are registered before the first run():
+            # At boot all refs are registered before the first run():
             # nothing a slow worker start does can then hold up the
             # foreground's registration. Later (start_defaults()) register()
             # waits out a pending launch.
@@ -596,15 +640,19 @@ class Shell:
             if fg is not None:
                 self.emit("before_launch", "foreground", fg[3])
                 fg = self.register_saved(FG_REF, fg)
-                if fg is not None and self.register_owned(fg[3]) is not None:
+                if fg is not None and not late and self.register_owned(fg[3]) is not None:
                     fg = None
                 if fg is None:
                     why = "The saved app could not be registered."
             if wk is not None:
                 self.spawn(wk[2], WORKER_START_MS, wk[3].id)
+            if fg is not None and late and self.register_owned(fg[3]) is not None:
+                fg = None
+                why = "The saved app could not be registered."
             if fg is not None:
                 self.launch_foreground(fg[2], fg[3].id)
             else:
+                self.used(FG_REF)
                 self.open_launcher(why)
         finally:
             self.ops -= 1
@@ -632,6 +680,7 @@ class Shell:
 
     def spawn(self, label, wait_ms, pkg_id=None):
         """Starts WORKER_REF as an independent worker. True once running."""
+        self.used(WORKER_REF)
         if self.z.occupant(WORKER):
             self.message = "Worker slot busy: %s" % (self.wk_label or "a worker")
             return False
@@ -657,6 +706,7 @@ class Shell:
 
     def launch_foreground(self, label, pkg_id=None):
         """Launches FG_REF, replacing any foreground. True once running."""
+        self.used(FG_REF)
         old = self.z.occupant(FG)
         self.next_fg = (label, pkg_id)
         gen = self.z.launch_foreground(FG_REF)
@@ -815,15 +865,22 @@ class Shell:
         self.open_launcher("Home")
 
     def resume(self):
-        """Resumes the foreground Home holds: its queued events run again
-        and it owns the display. False when there is none to resume."""
-        if not self.runtime or not self.z.resume():
+        """Gives the foreground the display back. A held one runs its
+        queued events again and then receives EV_RESUMED, so it can redraw.
+        True for any live foreground, held or not; False when none is
+        live."""
+        if not self.runtime:
+            return False
+        held = self.z.phase(FG) == PHASE_HELD
+        if not self.z.resume():
             return False
         p = self.procs[FG]
         if p is not None:
             p.held = False
         self.mode = "app"
         self.reason = ""
+        if held and self.fg_gen:
+            self.z.post(FG, self.fg_gen, EV_RESUMED, 0)
         self.note("resumed", gen=self.fg_gen)
         return True
 
@@ -954,10 +1011,15 @@ class Shell:
         return any(self.z.phase(s) in (PHASE_STARTING, PHASE_STOPPING) for s in (FG, WORKER))
 
     def busy_begin(self):
+        """Opens a section (U03's deletion) during which busy() is true and
+        the shell's own launch() and start_defaults() refuse."""
+        self.deleting += 1
         self.ops += 1
 
     def busy_end(self):
-        self.ops = max(0, self.ops - 1)
+        if self.deleting:
+            self.deleting -= 1
+            self.ops = max(0, self.ops - 1)
 
     def stop_slot(self, slot, gen, wait_ms=STOP_MS):
         """Stops instance gen in slot through the supervisor as system code
@@ -1048,7 +1110,12 @@ class Shell:
     def start_defaults(self):
         """Starts the saved defaults as a boot does (U04 wake): reloads the
         selection, start_saved() and start_network(). New instances get
-        higher generations than any before."""
+        higher generations than any before. After a safe (gesture) boot the
+        network stays off. False, with nothing done, while a busy_begin()
+        section is open; True otherwise."""
+        if self.deleting:
+            self.log("start_defaults refused: a deletion is in progress")
+            return False
         import zeniba_settings
 
         sel = zeniba_settings.load()
@@ -1057,6 +1124,7 @@ class Shell:
         self.note("start_defaults")
         self.start_saved(sel["worker"], sel["foreground"])
         self.start_network()
+        return True
 
     # ---- launcher ----
 
@@ -1168,7 +1236,10 @@ class Shell:
             it = self.items[self.sel]
             if it.pkg is None:
                 return self.run_row(it, keys)
-            self.launch(it.pkg, "foreground" if keys & A else "worker")
+            if self.deleting:
+                self.message = "Busy; try again"
+            else:
+                self.launch(it.pkg, "foreground" if keys & A else "worker")
         self.dirty = True
 
     def run_row(self, it, keys):
@@ -1182,7 +1253,11 @@ class Shell:
             return False
 
     def launch(self, pkg, role):
-        """Launches one role of a listed package through the supervisor."""
+        """Launches one role of a listed package through the supervisor.
+        False, with nothing done, while a busy_begin() section is open."""
+        if self.deleting:
+            self.log("launch of %s refused: a deletion is in progress" % (pkg.id,))
+            return False
         self.ops += 1
         try:
             return self._launch(pkg, role)
@@ -1213,6 +1288,8 @@ class Shell:
         why = self.register(FG_REF if role == "foreground" else WORKER_REF, root, entry)
         if why is None and role == "foreground":
             why = self.register_owned(p)
+            if why is not None:
+                self.used(FG_REF)
         if why is not None:
             self.message = why
             return False
