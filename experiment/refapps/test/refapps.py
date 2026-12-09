@@ -312,6 +312,44 @@ def case_worker_open_fails():
         na.Facade.open = orig
 
 
+def case_worker_waiters():
+    h.case("minutely: at most WAITING_MAX = 4 waiting 'next' requests, cleared after each fetch")
+    sh = boot_minutely(selection=("peek", "minutely"))
+    # The IPC fake allows OUTSTANDING = 4 requests per client, so a fifth
+    # "next" from PEEK never reaches the worker: the cap is exercised by
+    # calling on_request directly with a stub that records the replies.
+    # The presses come after 12 s so their 60 s timeouts land after the
+    # next fetch (about 65 s, POLL_MS = 5000), and the list is cleared by
+    # the real fetch rather than by the timeouts.
+    run(sh, 12000)
+    w = worker_mod()
+    calls = []
+
+    class _Record(object):
+        def reply(self, rid, value):
+            calls.append(rid)
+
+    real_ipc = w.ipc
+    w.ipc = _Record()
+    try:
+        for i in range(5):
+            w.on_request(None, 100 + i, "next")
+        check(len(w.S["waiting"]) == 4 and calls == [104],
+              "the fifth 'next' is answered at once, four wait (%d replies, %d waiting)" % (len(calls), len(w.S["waiting"])))
+    finally:
+        w.ipc = real_ipc
+    del w.S["waiting"][:]
+    out = z.modules(FG)["main"].OUT
+    n0 = len(out)
+    for _ in range(4):
+        press(sh, B)
+        run(sh, 50)
+    long_run(sh, 56000)
+    check(w.S["waiting"] == [], "the waiting list is empty after the next fetch (%r)" % (w.S["waiting"],))
+    check(len(out) == n0 + 4 and all(st == 0 for st, _ in out[n0:]),
+          "each waiting request got exactly one OK reply (%d)" % (len(out) - n0,))
+
+
 def case_ipc():
     h.case("minutely: the latest result over IPC, PEER_GONE after the worker stops")
     sh = boot_minutely(selection=("peek", "minutely"))
@@ -512,6 +550,7 @@ case_worker_timeout()
 case_worker_no_overlap()
 case_worker_http_error()
 case_worker_open_fails()
+case_worker_waiters()
 case_ipc()
 case_blank()
 case_blank_foreground_dies()
