@@ -250,6 +250,33 @@ def case_block():
     check(len(after) >= 2 and min(gaps) >= 60000, "later requests stay a minute apart (%r)" % (after,))
 
 
+def case_worker_timeout():
+    h.case("minutely: a request with no reply times out and the next one starts a minute after the last")
+    sh = boot_minutely(delay_ms=90000)
+    long_run(sh, 30000)
+    w = worker_mod()
+    check(w.LATEST["status"] == 9 and w.S["t"] is None, "the silent request ended with ERR_TIMEOUT (%r)" % (w.LATEST,))
+    n = len(w.STARTS)
+    long_run(sh, 40000)
+    check(len(w.STARTS) == n + 1 and w.STARTS[-1] - w.STARTS[-2] >= 60000, "the next request starts a minute after the last start (%r)" % (w.STARTS,))
+
+
+def case_worker_no_overlap():
+    h.case("minutely: no second request while one is in flight")
+    sh = boot_minutely(delay_ms=10000)
+    run(sh, 3000)
+    w = worker_mod()
+    live = w.S["t"]
+    check(live is not None, "a request is in flight")
+    n = len(w.STARTS)
+    w.S["last"] = w.S["last"] - 61000  # a minute is due
+    try:
+        w.fetch()
+    except Exception:
+        pass
+    check(len(w.STARTS) == n and w.S["t"] is live, "never two requests in flight (%d starts, was %d)" % (len(w.STARTS), n))
+
+
 def case_ipc():
     h.case("minutely: the latest result over IPC, PEER_GONE after the worker stops")
     sh = boot_minutely(selection=("peek", "minutely"))
@@ -446,6 +473,8 @@ case_facade_relaunch()
 case_facade_no_service()
 case_rate()
 case_block()
+case_worker_timeout()
+case_worker_no_overlap()
 case_ipc()
 case_blank()
 case_blank_foreground_dies()
