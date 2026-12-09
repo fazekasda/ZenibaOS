@@ -217,6 +217,7 @@ A running app reads its own files with `_zeniba.read()`, which has the same 64 K
 - **Loader.** Every launchable program, ten in all, is launched from the `(root, entry)` that `launch()` returns: `zl_context_new(root)` and `zl_load_entry(entry)`, as a Launch does. Each `start()` returns its own marker, including `MAIN.PY` under `/system/apps/LOUD` and the 64-byte root. The combined package runs in both slots at once and `_zeniba.read()` returns what `read_asset()` returned. The loader refuses the 65-byte root and the 64 KiB + 1 entry that discovery called incompatible, so the two sets of limits agree.
 - **Isolation.** `EIO` on one manifest, `EIO` on one `main.py` lookup, `MemoryError` on one folder and `EBUSY` on one worker entry each affect only that package, and the rest stay launchable. A listing that fails after three entries keeps them and reports the catalog `unreadable`. Two folders that differ only in case are both refused. A folder dropped from the listing is `unreadable` to `find()`, not `missing`. With every public read failing after the mount, nothing raises, nothing is offered and nothing is written.
 - **Volume states.** A corrupt public volume, a file named `apps` and a volume released for disk mode give an `unavailable` catalog and `find()` result; shared reads fail with `ENODEV`. After `retry_public()` the packages are back.
+- **S05 disk-mode boot.** With a stand-in for S05's `_zeniba_disk` reporting a disk-mode boot, the merged `zeniba_volumes` releases the volume at boot. `scan()` and `find()` are `unavailable` and offer nothing, shared reads fail with `ENODEV`, package reads are refused, and discovery reads and writes no block of the partition. `retry_public()` leaves the volume released, and S04 never calls it.
 - **Mixed listings.** Volumes whose `apps` folder holds 10 hidden folders and 10 plain files before the packages, 5 of each between the two halves and 5 of each after them. With 60 packages, one named `MiXed`, the catalog is `scanned` with all 60, counts 20 hidden and 20 files over 100 entries, names the first 32 skipped entries in listing order, and `find()` agrees with it on every package and keeps `MiXed`. A listing failing after 50 entries is `unreadable` with the packages it returned. With exactly 64 packages the catalog is complete. With 65 it is `truncated`, 64 inspected, 1 uninspected over all 105 entries, and `find()` launches the one left out. A case twin of an inspected folder that appears after the limit still disqualifies it. With 70 package folders and nothing else, 64 are inspected and the other 6 are named in `skipped`, and `find()` reaches the 70th.
 
 `run.py` then builds 24 mutants, each with one safeguard removed from a copy of `zeniba_packages.py`, and requires the fixture to fail: the folder listed as text; a listing error that aborts the scan; the package limit counting every entry (the reviewed defect); a case twin past the limit ignored; a package error that escapes isolation; entry paths not validated; sizes not checked before reading; asset paths not checked; folder name length, entry size, display requirements, unknown fields and service names not checked; `find()` matching case literally; `find()` deciding from the listing; impossible FAT spellings looked up; a short-name alias reported as a read error; `_into` reads not capped at 64 KiB; the end check skipped; short reads not continued; buffer types not checked; the previous bounded read that reserved `limit + 1` bytes, which must fail the little-heap check itself; growth during a bounded read ignored; and a bounded read stopping at a short read.
@@ -226,7 +227,7 @@ A running app reads its own files with `_zeniba.read()`, which has the same 64 K
 From a run on the build host, 8 December 2026:
 
 ```
-discovery: 266 checks, ok
+discovery: 273 checks, ok
 mutants: 24 of 24 fail the fixture
 s04 host tests: ok
 ```
@@ -241,12 +242,12 @@ s04 host tests: ok
 - every main-flash UF2 block in the firmware partition, `zeniba_packages.py` among the flashed bytes, none in the public or private partitions;
 - 138 flash-service, port, loader, IPC and operation symbols with S03's sizes, and `.text`, `.data`, `.bss` and static SRAM unchanged.
 
-For the image built on 8 December 2026 from `main` at `850d0de` with this change and the fixes for the reviews of `d71b7e5` and `8f950a6`, the UF2 SHA-256 was `d98fd5de2100366bd4c91eeaf0b5446eae19675816d81f5f3e5490e0d32e1d15` (3,069,440 bytes) and the audit passed 33 checks:
+For the image built on 9 December 2026 from this change merged with `main` at `ff2605c` (S05), the UF2 SHA-256 was `8df09a001b47dbb72dfd4fdbc29cd0a348986b86e2b62679f051a019ae3470ad` (3,071,488 bytes) and the audit passed 33 checks. The S03 image it is compared with includes S05's changes to the shared volume modules, with SHA-256 `7e316ba893a46aa891025911bb6730b10ca92ac951e984a82f3551072b25fe6f`, as [S05 recorded](volumes.md#s05-changes-to-this-module-set).
 
 | Quantity | S03 | S04 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,522,348 B | 1,534,256 B | +11,908 B (frozen bytecode, `.rodata` +11,904) |
-| Firmware partition free | | 562,896 B | |
+| Firmware partition use | 1,523,556 B | 1,535,472 B | +11,916 B (frozen bytecode, `.rodata` +11,912) |
+| Firmware partition free | | 561,680 B | |
 | `.text`, `.data`, `.bss` | | | unchanged |
 | Static SRAM | 229,932 B | 229,932 B | 0 |
 
@@ -296,7 +297,7 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 | Code page 437 and mixed-case names as Windows, macOS and Linux hosts write them to the real volume | Written through the pinned FatFs on the host; no host OS wrote them |
 | Scan time and heap use with 64 packages on QSPI flash | Not measured |
 | A launch from a discovered `(root, entry)` through `_zeniba.register_package` and the supervisor | The loader half runs on the host; the supervisor launch path is P05's and not repeated here |
-| Flash use of the frozen module | Measured on the linked image: +11,908 bytes |
+| Flash use of the frozen module | Measured on the linked image: +11,916 bytes |
 
 ## Limitations
 
@@ -323,3 +324,7 @@ Fixed host-only:
 
 - **Allocation for small files.** `read_asset` and `read_shared` called `read(65537)` by default, and the pinned `py/stream.c` allocates that before reading, so a 10-byte asset needed 64 KiB of contiguous heap. They now ask for the reported size, continue short reads and refuse growth with `EAGAIN`. A heap-constrained fixture shows the difference.
 - **Docs.** The allocations of the `_into` helpers are listed in full.
+
+## Merge with S05
+
+S05 (`ff2605c`) changed the shared S03 modules: in a disk-mode boot `zeniba_volumes.mount_boot()` releases the public volume, and `retry_public()` and `format_public()` refuse. S04 needed no code change. It already finds no volume when `public_available()` is false and never remounts. A fixture case now checks that in a disk-mode boot. S04 and S05 both extend the S03 image separately. The S04 image does not link S05's disk mode, and the merge leaves the S03 and S05 images and the S05 checks identical to `main`.

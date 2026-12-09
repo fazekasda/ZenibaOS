@@ -706,6 +706,42 @@ check(cat.state == "unavailable" and "released" in cat.reason, "released volume:
 b.zv.retry_public(log=lambda *_: None)
 check(sorted(p.id for p in b.zp.scan().foreground()) == FOREGROUND, "after retry_public the packages are back")
 
+h.case("S05 disk-mode boot: the public volume belongs to the USB host")
+make_volume()
+
+
+class DiskBoot:
+    """Stands in for S05's _zeniba_disk in a disk-mode boot."""
+
+    def disk_boot(self):
+        return True
+
+    def host_owns(self):
+        return True
+
+
+sys.modules["_zeniba_disk"] = DiskBoot()
+try:
+    b = load()
+    zp = b.zp
+    r0, w0 = reads(), h.writes()
+    cat = zp.scan()
+    p = zp.find("clock")
+    shared = errno_of(zp.read_shared, "font.bin")
+    shared_into = errno_of(zp.read_shared_into, "font.bin", bytearray(400))
+    retried = b.zv.retry_public(log=lambda *_: None)
+finally:
+    del sys.modules["_zeniba_disk"]
+check(b.public == ("released", b.zv.DISK_REASON) and b.zv.disk_owned(), "S05 released the volume at boot (%r)" % (b.public,))
+check(cat.state == "unavailable" and "released" in cat.reason and not cat.packages and not cat.foreground() and not cat.workers(),
+      "scan() offers nothing while the host owns the volume (%s)" % cat.reason)
+check(p.status() == "unavailable" and not p.can_foreground(), "find() is unavailable, not missing (%s)" % p.reason())
+check(shared == 19 and shared_into == 19, "shared reads fail with ENODEV")
+check(isinstance(raises(ValueError, zp.read_asset, p, "main.py"), ValueError), "package reads refused")
+check(reads() == r0 and h.writes() == w0, "discovery read and wrote nothing on the partition (%d reads, %d writes)" % (reads() - r0, h.writes() - w0))
+check(retried[0] == "released" and not b.zv.public_available(), "the volume stays released; S04 never remounts it")
+
+
 def build(order):
     """A public FAT whose apps folder holds entries in exactly this order:
     ("d", name) a folder, ("p", name) a package folder with main.py,
