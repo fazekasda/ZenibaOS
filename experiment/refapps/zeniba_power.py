@@ -29,7 +29,7 @@ BACKLIGHT_ON = 255
 SLEEP_POLL_MS = 15  # under the shell's 20 ms slow-hook warning
 
 _sleep = time.sleep_ms  # fixtures replace this
-STATE = {"asleep": False, "wakes": 0}
+STATE = {"asleep": False, "wakes": 0, "dark": False}
 
 
 def _light(sh, level):
@@ -47,6 +47,7 @@ class Blank:
     def key(self, sh, keys):
         # The wake press: consumed here, never posted to the app.
         _light(sh, BACKLIGHT_ON)
+        STATE["dark"] = False
         sh.log("screen on")
         if not sh.resume():
             sh.open_launcher("")
@@ -66,6 +67,7 @@ def blank(sh, keys):
     sh.resume()
     sh.open_screen(MODE_BLANK)
     _light(sh, 0)
+    STATE["dark"] = True
     sh.log("screen off")
     return True
 
@@ -80,6 +82,7 @@ def sleep(sh, keys):
     STATE["asleep"] = True
     sh.open_screen(MODE_SLEEP)
     _light(sh, 0)
+    STATE["dark"] = True
     sh.log("sleep: apps stopped, network off")
     return True
 
@@ -90,6 +93,7 @@ def wake(sh):
     STATE["asleep"] = False
     STATE["wakes"] += 1
     _light(sh, BACKLIGHT_ON)
+    STATE["dark"] = False
     sh.log("wake: starting the saved apps")
     sh.open_launcher("")
     sh.start_defaults()
@@ -97,6 +101,11 @@ def wake(sh):
 
 def slow_poll(sh):
     """The step hook: while asleep each loop pass waits SLEEP_POLL_MS."""
+    # A dark panel must never outlive the screen that made it dark: if the
+    # blank or sleep mode is left without a key (a crash, a stop), light up.
+    if STATE["dark"] and sh.mode != MODE_BLANK and sh.mode != MODE_SLEEP:
+        _light(sh, BACKLIGHT_ON)
+        STATE["dark"] = False
     if STATE["asleep"] and sh.mode == MODE_SLEEP:
         _sleep(SLEEP_POLL_MS)
 

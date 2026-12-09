@@ -305,6 +305,40 @@ def case_blank():
         board.backlight = real
 
 
+# A foreground that raises from a timer 2 s after start: it must crash while
+# the blank screen is open (case_blank_foreground_dies).
+BOOM = b"""import _zeniba as z
+
+
+def boom(ctx, h):
+    raise RuntimeError("crash while dark")
+
+
+def start(ctx):
+    z.after(2000, boom)
+
+
+def on_event(ctx, kind, arg):
+    pass
+"""
+
+
+def case_blank_foreground_dies():
+    h.case("screen off: a foreground that crashes while blank restores the backlight")
+    files = dict(BASE)
+    files["apps/boom/main.py"] = BOOM
+    volume(files, selection=("boom", None))
+    sh = shell()
+    run(sh, 500)
+    press(sh, HOME)
+    check(select(sh, "Screen off"), "Screen off listed")
+    press(sh, A)
+    check(sh.mode == "blank" and board._state["backlight"] == 0, "screen off with the foreground held")
+    run(sh, 3000)
+    check(sh.mode == "launcher", "the crash returns to the launcher")
+    check(board._state["backlight"] == 255, "the backlight is back on after the blank screen was left")
+
+
 def case_sleep():
     h.case("sleep: both slots free, no transfers, link off, backlight 0, no timers; wake restarts")
     sh = boot_minutely()
@@ -365,6 +399,7 @@ case_rate()
 case_block()
 case_ipc()
 case_blank()
+case_blank_foreground_dies()
 case_sleep()
 case_sleep_refused()
 h.finish("refapps")
