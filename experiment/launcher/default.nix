@@ -11,7 +11,7 @@
 #            launch is pending) is in firmware/runtime and so in every
 #            image. The build fails if the ELF or any UF2 block leaves its
 #            partition.
-# hostTests: shell.py and fourteen mutants on the pinned unix port with the
+# hostTests: shell.py and eighteen mutants on the pinned unix port with the
 #            S03 storage drivers, the S06 patch, the P05 loader, the S05
 #            _zeniba_disk with simulated hooks and the Rust supervisor
 #            (host build) behind the zeniba_sv_* functions.
@@ -186,7 +186,7 @@ let
       [ "$status" -eq 0 ]
       grep -qx 'ok   fixture shell' test-log
       grep -qx 'shell: ok' test-log
-      test "$(grep -c '^ok   mutant ' test-log)" -eq 14
+      test "$(grep -c '^ok   mutant ' test-log)" -eq 18
       grep -qx 'u01 host tests: ok' test-log
       runHook postBuild
     '';

@@ -676,6 +676,142 @@ def case_format():
     h.down()
 
 
+def stuck(slot):
+    """Makes the supervisor stop of one slot never complete, as with a
+    callback that never returns. Returns the undo."""
+    real = z.stop
+
+    def stop(s, gen):
+        return 0 if s == slot else real(s, gen)
+
+    z.stop = stop
+
+    def undo():
+        z.stop = real
+
+    return undo
+
+
+def to_recovery(sh, item):
+    """Home, then the launcher's "Storage and recovery", then item."""
+    if sh.mode == "app":
+        press(sh, HOME)
+    check(select(sh, "Storage and recovery"), "Storage and recovery listed")
+    press(sh, A)
+    labels = [i[0] for i in sh.recovery_items]
+    check(sh.mode == "recovery" and item in labels, "recovery offers %r (%r)" % (item, labels))
+    for _ in range((labels.index(item) - sh.sel) % len(labels)):
+        press(sh, DOWN)
+
+
+def live_format(sh):
+    """Formats the public volume from the launcher's recovery. Returns what
+    the shell had stopped when zeniba_volumes.format_public() was first
+    called (None if it never was) and the write count before the confirm."""
+    import zeniba_volumes as zv
+
+    to_recovery(sh, "Format the app volume")
+    press(sh, A)
+    check(sh.mode == "confirm", "format asks first")
+    w0 = h.writes()
+    seen = [None]
+    real = zv.format_public
+
+    def spy(confirm, log=print):
+        if seen[0] is None:
+            seen[0] = {"fg": z.occupant(FG), "wk": z.occupant(WK), "writes": h.writes() - w0,
+                       "leave": any(e[0] == "leave" for e in dev.log), "svc": sh.svc is not None}
+        return real(confirm, log)
+
+    zv.format_public = spy
+    try:
+        for _ in range(3):
+            press(sh, B)
+    finally:
+        zv.format_public = real
+    return seen[0], w0
+
+
+def case_live_format():
+    h.case("format from the launcher: both slots and the network stopped before the first write")
+    volume(BASE, ("clock", "ticker"), wifi=WIFI)
+    sh = shell()
+    check(z.phase(FG) == RUNNING and z.phase(WK) == RUNNING and sh.svc is not None,
+          "the clock, a worker and the network run")
+    seen, _w0 = live_format(sh)
+    check(seen is not None and seen["fg"] == 0 and seen["wk"] == 0 and seen["writes"] == 0 and seen["leave"]
+          and not seen["svc"], "both slots free and the network stopped before the first format write (%r)" % (seen,))
+    import zeniba_volumes as zv
+
+    check(sh.mode == "launcher" and zv.public_available(), "formatted, the launcher shown")
+    check(z.occupant(FG) == 0 and z.occupant(WK) == 0 and sh.net_note == "off", "nothing restarted on the new volume")
+    h.down()
+    h.case("format from the launcher: refused while a slot does not stop")
+    volume(BASE, ("clock", "ticker"), wifi=WIFI)
+    sh = shell()
+    import zeniba_volumes as zv
+
+    wk = z.occupant(WK)
+    pub = h.digest(h.PUBLIC)
+    undo = stuck(WK)
+    try:
+        seen, w0 = live_format(sh)
+    finally:
+        undo()
+    check(seen is None and h.writes() == w0 and h.digest(h.PUBLIC) == pub,
+          "format refused with a slot occupied; the volume untouched")
+    check(zv.public_available(), "format refused: the volume stays mounted")
+    text = last_shell_text()
+    check(sh.mode == "recovery" and "nothing was erased" in text, "the refusal is on screen (%r)" % text)
+    check(z.occupant(WK) == wk and z.phase(WK) == RUNNING and sh.svc is not None,
+          "the worker that did not stop and the network are left running")
+    h.down()
+
+
+def case_disk_refused():
+    h.case("USB disk mode from the launcher: refused while a slot does not stop")
+    volume(BASE, ("clock", "ticker"))
+    sh = shell()
+    wk = z.occupant(WK)
+    press(sh, HOME)
+    check(select(sh, "USB disk mode"), "listed")
+    undo = stuck(WK)
+    reset = False
+    try:
+        press(sh, A)
+    except SystemExit:
+        reset = True
+    finally:
+        undo()
+    import zeniba_volumes as zv
+
+    check(not reset and zdc._sim_log()[3] == 0 and zv.public_available(),
+          "disk mode refused with a slot occupied: no reset, the volume still mounted")
+    text = last_shell_text()
+    check("did not stop" in text, "the disk-mode refusal is on screen (%r)" % text)
+    check(z.occupant(WK) == wk and z.phase(WK) == RUNNING, "the worker that did not stop keeps running")
+    h.down()
+
+
+def case_recovery_disk_network():
+    h.case("USB disk mode from recovery without a runtime: the network is shut down first")
+    volume(BASE, wifi=WIFI)
+    sh = shell()
+    check(sh.mode == "launcher" and not sh.runtime and sh.svc is not None,
+          "no saved apps: the launcher, no runtime, the network started")
+    to_recovery(sh, "USB disk mode")
+    try:
+        press(sh, A)
+        check(False, "disk mode did not reset")
+    except SystemExit:
+        pass
+    stopped = ev(sh, "stopped_all")
+    check(stopped is not None and stopped[1]["net"] and any(e[0] == "leave" for e in dev.log),
+          "the network is shut down before the disk-mode reset")
+    check(zdc._sim_log()[3] == 1, "one disk-mode reset")
+    h.down()
+
+
 def case_registration():
     h.case("registration after run(): refused while a launch is pending, then accepted")
     volume(BASE, ("clock", None))
@@ -713,4 +849,7 @@ case_launcher_disk()
 case_gesture()
 case_network()
 case_format()
+case_live_format()
+case_disk_refused()
+case_recovery_disk_network()
 h.finish("shell")

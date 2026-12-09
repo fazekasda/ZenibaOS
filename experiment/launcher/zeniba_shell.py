@@ -754,22 +754,42 @@ class Shell:
 
     # ---- stopping, disk mode ----
 
-    def stop_all(self):
-        """Stops both slots through the supervisor and shuts the network
-        service down, for zeniba_disk.request()."""
+    def stop_guests(self):
+        """Stops both slots through the supervisor, gives them STOP_MS to
+        empty, then shuts the network service down. True only when both
+        slots are confirmed free: formatting the public volume and USB disk
+        mode go ahead only then (S03, S05). On False the slot still
+        occupied keeps running, the network is left as it is and the caller
+        must not touch the volume. Without a runtime no guest can run, so
+        only the network is stopped."""
+        fg = wk = 0
         if self.runtime:
             for slot in (FG, WORKER):
                 gen = self.z.occupant(slot)
                 if gen:
                     self.z.stop(slot, gen)
             self.pump(STOP_MS, lambda: not self.z.occupant(FG) and not self.z.occupant(WORKER))
-        if self.svc is not None:
+            fg, wk = self.z.occupant(FG), self.z.occupant(WORKER)
+        free = not fg and not wk
+        if free and self.svc is not None:
             try:
                 self.svc.shutdown()
             except Exception:  # noqa: BLE001
                 pass
-        self.note("stopped_all", fg=self.z.occupant(FG) if self.runtime else 0,
-                  wk=self.z.occupant(WORKER) if self.runtime else 0)
+            self.svc = None
+            self.net_note = "off"
+        self.note("stopped_all", fg=fg, wk=wk, net=self.svc is None)
+        if not free:
+            self.log("apps did not stop within %d ms (foreground %d, worker %d)" % (STOP_MS, fg, wk))
+        return free
+
+    def stop_all(self):
+        """The stop for zeniba_disk.request(): stop_guests(), raising
+        OSError(EBUSY) when a slot is still occupied, so request() releases
+        nothing and does not reset."""
+        if not self.stop_guests():
+            self.reason = "An app did not stop; USB disk mode was refused."
+            raise OSError(EBUSY, "an app did not stop")
 
     def disk_request(self):
         try:
@@ -779,7 +799,13 @@ class Shell:
             return False
         self.draw_disk("Stopping apps and restarting as a USB drive...")
         self.note("disk_request")
-        zd.request(stop=self.stop_all, log=print)
+        try:
+            zd.request(stop=self.stop_all, log=print)
+        except OSError as e:
+            self.log("USB disk mode refused: %r" % (e,))
+            self.note("disk_refused")
+        self.message = "USB disk mode refused"
+        self.dirty = True
         return False
 
     # ---- recovery ----
@@ -840,14 +866,9 @@ class Shell:
                     return self.open_launcher("App volume mounted.")
                 return self.open_recovery(self.reason)
             if action == "disk":
-                self.draw_disk("Restarting as a USB drive...")
-                if self.runtime:
-                    import zeniba_disk as zd
-
-                    zd.request(stop=self.stop_all, log=print)
-                else:
-                    zr.disk_mode(print)
-                self.message = "USB disk mode refused"
+                # The same stop as from the launcher, with or without a
+                # runtime: the network started at boot is shut down too.
+                return self.disk_request()
             elif action in ("format_public", "format_private"):
                 self.confirm = action
                 self.mode = "confirm"
@@ -877,6 +898,14 @@ class Shell:
         self.dirty = True
         if self.presses < 3:
             return
+        if self.confirm == "format_public":
+            # S03: every guest stopped and every public file closed first.
+            why = self.reason
+            if not self.stop_guests():
+                self.note("format_refused")
+                self.message = "Apps did not stop; refused"
+                return self.open_recovery("An app did not stop, so nothing was erased.")
+            self.reason = why
         phrase = zv.CONFIRM if self.confirm == "format_public" else zs.CONFIRM
         fn = zr.format_public if self.confirm == "format_public" else zr.format_private
         state = fn(read=lambda _p: phrase, log=print)
