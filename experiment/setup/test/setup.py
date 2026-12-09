@@ -322,10 +322,21 @@ def case_delete_busy():
     check(sh.mode == "filesdel" and "Busy" in msg, "delete refused while busy() (%r)" % msg)
     check(h.digest(h.PUBLIC) == d0 and z.occupant(FG) == fg, "a refused delete writes and stops nothing")
     seen = []
-    sh.on("notice", lambda n: seen.append(sh.deleting))
+    launch_results = []
+    import zeniba_packages as zp
+
+    def _busy_notice_hook(n):
+        seen.append(sh.deleting)
+        # Try to launch a different package while the delete is in progress.
+        result = sh.launch(zp.find("ticker"), "foreground")
+        launch_results.append(result)
+
+    sh.on("notice", _busy_notice_hook)
     press(sh, A)
     check(seen and all(d > 0 for d in seen),
           "every notice during the delete sees busy_begin() open, so no launch can start (%r)" % (seen,))
+    check(launch_results and not any(launch_results),
+          "launch() during the delete is refused (results %r)" % (launch_results,))
     check(sh.deleting == 0 and not sh.busy(), "busy_end() closed the section")
     check(z.occupant(WK) == wk, "the unrelated worker keeps running")
 
@@ -451,6 +462,59 @@ def case_delete_too_deep():
     check(not sh.busy(), "too-deep delete leaves busy() False")
 
 
+def case_delete_failures():
+    h.case("delete failures: stop failure keeps files and clears busy; remove failure clears busy and allows launch")
+    # --- Part 1: stop_package returns False ---
+    volume(BASE, selection=("combo", None))
+    sh = shell()
+    to_delete(sh, "combo")
+    d0 = h.digest(h.PUBLIC)
+    real_stop = sh.stop_package
+
+    def fake_stop_fail(pkg_id):
+        return False
+
+    sh.stop_package = fake_stop_fail
+    try:
+        press(sh, A)
+    finally:
+        sh.stop_package = real_stop
+    msg = sh.screens["filesdel"][0].message
+    check("An app did not stop" in msg,
+          "stop failure shows the failure message on screen (%r)" % msg)
+    check(sh.deleting == 0 and not sh.busy(),
+          "stop failure: busy is cleared (deleting=%d busy=%r)" % (sh.deleting, sh.busy()))
+    check(h.digest(h.PUBLIC) == d0,
+          "stop failure: the package folder still exists with all its files")
+    # --- Part 2: remove_tree raises OSError ---
+    volume(BASE, selection=("combo", None))
+    sh = shell()
+    to_delete(sh, "combo")
+    import zeniba_files as zf
+
+    real_remove = zf.remove_tree
+
+    def fake_remove_fail(path, depth=0):
+        raise OSError(5, "I/O error")
+
+    zf.remove_tree = fake_remove_fail
+    try:
+        press(sh, A)
+    finally:
+        zf.remove_tree = real_remove
+    msg = sh.screens["filesdel"][0].message
+    check("Delete failed" in msg,
+          "remove failure shows the failure message on screen (%r)" % msg)
+    check(sh.deleting == 0 and not sh.busy(),
+          "remove failure: busy is cleared (deleting=%d busy=%r)" % (sh.deleting, sh.busy()))
+    # The shell can launch an app after a failed delete.
+    run(sh, 200)
+    import zeniba_packages as zp
+
+    check(sh.launch(zp.find("ticker"), "worker"),
+          "remove failure: the shell can launch after the failed delete")
+
+
 case_attach()
 case_boot_selectors()
 case_boot_case_fold()
@@ -463,6 +527,7 @@ case_delete_confirm()
 case_delete_busy()
 case_delete_default()
 case_delete_too_deep()
+case_delete_failures()
 case_unreadable_file()
 case_unreadable_guard()
 h.finish("setup")
