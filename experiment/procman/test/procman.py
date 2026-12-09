@@ -152,7 +152,58 @@ def case_stop():
     check("Stopped #%d" % fg in last_shell_text(), "the screen says what stopped")
 
 
+def hold_with_burst():
+    """Holder with its owned worker gets three long B callbacks; the first
+    presses HOME from inside its callback. Returns (sh, Holder's module,
+    worker gen, seen), seen holding what the Home hook observed:
+    (gen, phase, callback running, events run, events queued)."""
+    sh = boot_holder()
+    m = z.modules(FG)["main"]
+    w = spawn_owned(sh)
+    pm = procman()
+    seen = []
+    real = pm.measure
+
+    def spy(sh_, gen):
+        seen.append((gen, z.phase(FG), m.OUT["in_cb"], len(m.OUT["events"]), z.queued(FG)))
+        return real(sh_, gen)
+
+    pm.measure = spy
+    try:
+        gen = z.occupant(FG)
+        for _ in range(3):
+            z.post(FG, gen, EV_BUTTONS, B)
+        run(sh, 50)
+    finally:
+        pm.measure = real
+    return sh, m, w, seen
+
+
+def case_latch():
+    h.case("Home: the hook runs once the foreground is held and its callback has returned")
+    sh, m, w, seen = hold_with_burst()
+    check(len(seen) == 1, "one Home took effect (%r)" % (seen,))
+    gen, phase, in_cb, ran, queued = seen[0] if seen else (0, 0, True, 0, 0)
+    check(phase == HELD, "the home hook runs with the foreground held (phase %d)" % phase)
+    check(not in_cb, "no callback was running when the hook ran")
+    check(ran + queued == 3, "each burst event ran before the hold or waits queued (%d + %d)" % (ran, queued))
+    check(sh.mode == "launcher", "the launcher opened")
+    t0 = m.OUT["ticks"]
+    qmax = 0
+    for _ in range(20):
+        run(sh, 100)
+        qmax = max(qmax, z.queued(FG))
+    check(m.OUT["ticks"] == t0, "no timer callback runs while held")
+    check(qmax <= 8, "queued events stay within the supervisor queue of 8 (max %d)" % qmax)
+    check(z.occupant(WK) == w and z.owner(WK) == z.occupant(FG), "the owned worker keeps its generation while held")
+    meas = procman().MEASURE
+    last = meas[-1] if meas else {}
+    check(last.get("gen") == gen and last.get("free", 0) > 0 and last.get("alloc", 0) > 0
+          and len(last.get("ipc", ())) == 16, "Home recorded memory and the IPC counters (%r)" % (last,))
+
+
 case_attach()
 case_display()
 case_stop()
+case_latch()
 h.finish("procman")

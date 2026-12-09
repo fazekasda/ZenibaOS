@@ -17,4 +17,9 @@ MUTANTS = (
      [("    ok = sh.stop_slot(slot, gen)\n", "    ok = sh.z.stop(slot, gen) == 0\n")],
      "no error screen",
      "zeniba_procman.py"),
+    ("Home not latched",
+     [("            self.z.press_home()\n            self.note(\"home_press\")\n",
+       "            self.home(self.fg_gen)\n            self.note(\"home_press\")\n")],
+     "the home hook runs with the foreground held",
+     "zeniba_shell.py"),
 )
