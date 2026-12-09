@@ -230,6 +230,49 @@ def case_delete_cancel():
           "cancel leaves the generations unchanged and the foreground held")
 
 
+def case_delete_scope():
+    h.case("delete scope: B deletes only app folders directly under /system/apps")
+    files = dict(BASE)
+    files["assets/readme.txt"] = b"keep"
+    volume(files, selection=("combo", "combo"))
+    sh = shell()
+    d0, w0 = h.digest(h.PUBLIC), h.writes()
+    open_row(sh, "Files")
+    scr = sh.screens["files"][0]
+    check(goto(sh, scr, "apps"), "/system lists apps")
+    press(sh, A)
+    check(goto(sh, scr, ".."), "/system/apps lists ..")
+    press(sh, B)
+    check(sh.mode == "files" and scr.message == "Not an app folder"
+          and h.digest(h.PUBLIC) == d0 and h.writes() == w0,
+          "delete scope: B on .. is refused: the Files screen stays, the message says Not an app folder, the volume is unchanged")
+    press(sh, C)
+    check(goto(sh, scr, "assets"), "/system lists assets")
+    press(sh, B)
+    check(sh.mode == "files" and scr.message == "Not an app folder"
+          and h.digest(h.PUBLIC) == d0 and h.writes() == w0,
+          "delete scope: B on the /system folder assets is refused: the Files screen stays, the message says Not an app folder, the volume is unchanged")
+
+
+def case_delete_cancel_keys():
+    h.case("delete: HOME and C both cancel the confirmation and keep the package")
+    volume(BASE, selection=("combo", "combo"))
+    sh = shell()
+    fg, wk = z.occupant(FG), z.occupant(WK)
+    to_delete(sh, "combo")
+    d0, w0 = h.digest(h.PUBLIC), h.writes()
+    press(sh, HOME)
+    check(sh.mode == "files" and h.digest(h.PUBLIC) == d0 and h.writes() == w0
+          and z.occupant(FG) == fg and z.occupant(WK) == wk and z.phase(FG) == HELD,
+          "delete: HOME cancels: files byte-identical, generations unchanged, back in the Files screen")
+    press(sh, B)
+    check(sh.mode == "filesdel", "B re-opens the confirmation for the same folder")
+    press(sh, C)
+    check(sh.mode == "files" and h.digest(h.PUBLIC) == d0 and h.writes() == w0
+          and z.occupant(FG) == fg and z.occupant(WK) == wk and z.phase(FG) == HELD,
+          "delete: C cancels: files byte-identical, generations unchanged, back in the Files screen")
+
+
 def case_delete_confirm():
     h.case("delete: A stops what affected() lists, frees the slots, removes the folder")
     volume(BASE, selection=("combo", "combo"))
@@ -297,6 +340,8 @@ case_boot_case_fold()
 case_clock()
 case_browse()
 case_delete_cancel()
+case_delete_scope()
+case_delete_cancel_keys()
 case_delete_confirm()
 case_delete_busy()
 case_delete_default()
