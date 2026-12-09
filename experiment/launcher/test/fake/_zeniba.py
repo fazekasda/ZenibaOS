@@ -18,9 +18,19 @@
 # events. register_package() follows the U01 rule of the C adapter: free
 # before the first run(); afterwards system code only, outside run(), and
 # OSError(EBUSY) while _zsv.launch_pending(). Like require_ready(), every
-# system call but init() raises RuntimeError until init() has run. Guests import this module and
-# _zeniba_board from their instance's module cache, where launch() puts
-# them, because the loader shows an instance nothing else.
+# system call but init() raises RuntimeError until init() has run. Guests
+# import this module, _zeniba_board and zeniba_ipc from their instance's
+# module cache, where launch() puts them, because the loader shows an
+# instance nothing else.
+#
+# owner(), queued() and resume() are the U01 seam bindings: the real
+# supervisor's zeniba_sv_owner, zeniba_sv_queued and
+# zeniba_sv_resume_foreground, with resume() for system code only as in
+# zeniba_runtime.c. Operations are entries in one table: after() timers and
+# the zeniba_ipc stand-in's request and service handles (_op_open). An
+# entry is posted as an OPERATION event when it is due, and retried while
+# the instance's queue is full, as core 0 does. The eight-entry limit per
+# instance is not modelled.
 import io
 import sys
 
@@ -34,6 +44,7 @@ LAUNCH, EVENT, STOP = 1, 2, 3
 CONTINUE, EXIT_STATUS, RAISED_STATUS = 0, 1, 2
 OPERATION = 0x8001
 EBUSY = 16
+NEVER = 1 << 60
 
 BUSY = -1
 DENIED = -2
@@ -79,6 +90,9 @@ def init():
     _s["instances"] = [None] * SLOTS
     _s["timers"] = {}
     _s["inits"] += 1
+    m = _ipc()
+    if m is not None:
+        m._reset()
 
 
 def _ready():
@@ -199,8 +213,28 @@ def roots():
     return tuple(i is not None for i in _s["instances"])
 
 
+def owner(slot):
+    _ready()
+    return sv.owner(slot)
+
+
+def queued(slot):
+    _ready()
+    return sv.queued(slot)
+
+
+def resume():
+    _require_system("system code only")
+    return sv.resume_foreground()
+
+
+def _ipc():
+    return sys.modules.get("zeniba_ipc")
+
+
 def stats():
-    return {"launches": len(_s["launches"])}
+    m = _ipc()
+    return {"launches": len(_s["launches"]), "ipc": m._stats() if m is not None else (0,) * 16}
 
 
 # ---- guest calls ----
@@ -217,8 +251,36 @@ def after(ms, callback, period_ms=None):
     slot, gen = _bound()
     h = _s["next_op"]
     _s["next_op"] += 1
-    _s["timers"][h] = [slot, gen, _s["now"] + ms, period_ms, callback, False]
+    _s["timers"][h] = [slot, gen, _s["now"] + ms, period_ms, callback, False, False]
     return h
+
+
+def _op_open(slot, gen, callback):
+    """An operation entry that stays open until _op_close(): each
+    _op_signal() posts it once and the dispatcher calls callback(ctx, h)."""
+    h = _s["next_op"]
+    _s["next_op"] += 1
+    _s["timers"][h] = [slot, gen, NEVER, None, callback, False, True]
+    return h
+
+
+def _op_signal(h):
+    t = _s["timers"].get(h)
+    if t is None:
+        return False
+    # Due now. A signal while the entry is posted makes it due again, so
+    # it is posted once more after this dispatch.
+    t[2] = _s["now"]
+    return True
+
+
+def _op_close(h):
+    return _s["timers"].pop(h, None) is not None
+
+
+def _op_live(h, slot, gen):
+    t = _s["timers"].get(h)
+    return t is not None and (t[0], t[1]) == (slot, gen)
 
 
 def cancel(handle):
@@ -278,6 +340,10 @@ def launch(slot, gen, app):
     cache = zl.modules(slot)
     cache["_zeniba"] = sys.modules["_zeniba"]
     cache["_zeniba_board"] = sys.modules["_zeniba_board"]
+    # The fixture imports the zeniba_ipc stand-in before any boot (shellkit
+    # does); importing it here would go through this instance's loader.
+    if _ipc() is not None:
+        cache["zeniba_ipc"] = _ipc()
     m = zl.entry(slot, name)
     _s["instances"][slot] = m
     return m.start((slot, gen))
@@ -288,6 +354,10 @@ class _NoApp(Exception):
 
 
 def _teardown(slot):
+    # As zeniba_runtime.c: zi_stop_slot() before the slot's operations go.
+    m = _ipc()
+    if m is not None:
+        m._stop_slot(slot)
     for h in [h for h, t in _s["timers"].items() if t[0] == slot]:
         del _s["timers"][h]
     zl.teardown(slot)
@@ -312,7 +382,7 @@ def _dispatch(cmd):
                 r = None
                 if t is not None and (t[0], t[1]) == (slot, gen):
                     t[5] = False
-                    if t[3] is None:
+                    if t[3] is None and not t[6]:
                         del _s["timers"][arg]
                     r = t[4]((slot, gen), arg)
             else:
@@ -343,10 +413,15 @@ def _fire():
                 moved = True
                 if t[3] is not None:
                     t[2] = now + t[3]
+                elif t[6]:
+                    t[2] = NEVER
     return moved
 
 
 def _service():
+    m = _ipc()
+    if m is not None:
+        m._poll()
     moved = True
     while moved:
         moved = _fire()

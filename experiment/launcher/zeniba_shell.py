@@ -34,6 +34,16 @@
 # Registration after run() needs the U01 runtime rule: system code between
 # run() calls, no launch pending (OSError(EBUSY) otherwise). So any number
 # of listed packages can be launched, not just eight registered at boot.
+#
+# Extensions (U02-U04) are frozen modules named in EXTENSIONS. Each one
+# that imports gets attach(shell) after the disk-boot check and before
+# anything else the boot decides; it adds launcher rows (add_row), screens
+# (add_screen) and hooks (on). A module that is absent is skipped; one that
+# fails to import or whose attach() raises is logged and everything it
+# registered is dropped, so boot and recovery continue without it. Every
+# hook, row action and screen call runs on this loop between run() calls,
+# never inside a guest callback, and an exception from one is logged and
+# contained. docs/launcher.md, "For later tasks", is the contract.
 import time
 
 import zeniba_volumes as zv
@@ -44,6 +54,27 @@ WORKER = 1
 # run(); the launcher re-registers them before each launch.
 FG_REF = 1
 WORKER_REF = 2
+# The reference a foreground passes to _zeniba.spawn_worker() for a worker it
+# owns. Before each foreground launch the shell points it at that package's
+# own worker entry, or, if it has none and the reference names another
+# package's worker, at an entry the loader refuses.
+OWNED_REF = 3
+
+# Frozen shell extensions, attached in this order if present.
+EXTENSIONS = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
+# Shell.on() events: "notice"(n), "started"(slot, gen, proc), "home"(gen)
+# returning True when handled, "before_launch"(role, pkg), "step"().
+EVENTS = ("notice", "started", "home", "before_launch", "step")
+# Modes the shell draws itself; add_screen() takes any other name.
+CORE_MODES = ("app", "launcher", "recovery", "confirm", "disk")
+# Launcher rows after the packages, by order. Reserved: U02 100-199,
+# U03 200-299, U04 300-399.
+ROW_DISK = 900
+ROW_RECOVERY = 910
+# A hook that takes longer is logged.
+HOOK_SLOW_MS = 20
+# Stops the shell asked for and has not yet seen end.
+EXPECT_MAX = 8
 
 TICK_MS = 5
 WORKER_START_MS = 1000
@@ -73,8 +104,11 @@ START_FAILED = 6
 RAISED = 7
 REASON_TEXT = {REQUESTED: "stopped", STOPPED_BY_OWNER: "stopped by its owner", OWNER_STOPPED: "its owner stopped",
                REPLACED: "replaced", EXITED: "exited", START_FAILED: "failed to start", RAISED: "raised"}
+PHASE_STARTING = 1
 PHASE_RUNNING = 2
 PHASE_HELD = 3
+PHASE_STOPPING = 4
+STALE = -3
 # Exception classes of the bounded error detail (zeniba_supervisor.h).
 EXC_NAMES = {1: "an exception", 2: "MemoryError", 3: "KeyboardInterrupt", 4: "RuntimeError", 5: "TypeError",
              6: "ValueError", 7: "AttributeError", 8: "NameError", 9: "ImportError", 10: "OSError",
@@ -186,12 +220,51 @@ def stop_text(reason, detail):
 
 
 class Item:
-    """One launcher row: a package or a system action."""
+    """One launcher row: a package, or a row from add_row() whose action is
+    called as action(shell, keys)."""
 
-    def __init__(self, label, pkg=None, action=None):
+    def __init__(self, label, pkg=None, action=None, detail="", order=0):
         self.label = label
         self.pkg = pkg
         self.action = action
+        self.detail = detail
+        self.order = order
+
+
+class Proc:
+    """What the shell knows about one slot's occupant (Shell.procs). gen is
+    the supervisor generation; owner_gen the owning foreground's, or 0 for
+    an independent worker; held is True while Home holds the foreground."""
+
+    def __init__(self, gen, pkg_id, label, role, owner_gen=0):
+        self.gen = gen
+        self.pkg_id = pkg_id
+        self.label = label
+        self.role = role
+        self.owner_gen = owner_gen
+        self.held = False
+
+    def __repr__(self):
+        return "<Proc %s %d %r%s%s>" % (self.role, self.gen, self.pkg_id,
+                                        " owner %d" % self.owner_gen if self.owner_gen else "",
+                                        " held" if self.held else "")
+
+
+def owned_entry(p):
+    """(root, entry) for OWNED_REF before p's foreground launches: its own
+    worker, or (root, "") when it has none, which the loader refuses."""
+    try:
+        return p.launch("worker")
+    except ValueError:
+        return (p.root, "")
+
+
+def _row_disk(sh, keys):
+    return sh.disk_request()
+
+
+def _row_recovery(sh, keys):
+    return sh.open_recovery("")
 
 
 class Shell:
@@ -224,13 +297,27 @@ class Shell:
         self.svc = None
         self.wifi = None
         self.net_note = "off"
-        self.net_started = False
         self.recovery_items = []
         self.confirm = None
         self.dirty = True
         self.safe = False
         self.selection = None
         self.events = []  # (what, ms, fields), the last EVENTS_MAX
+        # The extension seams (docs/launcher.md, "For later tasks").
+        self.procs = {FG: None, WORKER: None}
+        self.rows = []  # (order, seq, label, action, detail, owner)
+        self.screens = {}  # mode: (screen, owner)
+        self.hooks = dict((e, []) for e in EVENTS)  # event: [(fn, owner)]
+        self.extensions = []
+        self.expected = []  # (slot, gen) of stops the shell requested
+        self.ops = 0  # launches, stops and deletions in progress (busy())
+        self.owned_ref = None  # what OWNED_REF names: (root, entry) or None
+        self.next_fg = (None, None)  # (label, pkg_id) of a queued launch
+        self._seq = 0
+        self._owner = None
+        self._depth = 0
+        self.add_row(ROW_DISK, "USB disk mode", _row_disk, "Restart as a USB drive to copy apps. Eject to restart.")
+        self.add_row(ROW_RECOVERY, "Storage and recovery", _row_recovery, "Volume state, retry, format.")
 
     # ---- small helpers ----
 
@@ -269,26 +356,77 @@ class Shell:
             self.notices.append(n)
             if len(self.notices) > NOTICES_MAX:
                 self.notices.pop(0)
-            if kind != STOPPED:
-                continue
-            if self.svc is not None:
-                try:
-                    self.svc.instance_stopped(slot, gen)
-                except Exception:  # noqa: BLE001
-                    pass
-            if slot == FG and gen == self.fg_gen:
-                self.fg_gen = 0
-                if reason != REPLACED:
-                    why = "%s %s" % (self.fg_label, stop_text(reason, detail))
-                    self.log("foreground " + why)
-                    self.note("fg_stopped", reason=reason, detail=detail)
-                    self.open_launcher(why)
-            elif slot == WORKER and gen == self.wk_gen:
-                self.wk_gen = 0
-                self.worker_note = "%s %s" % (self.wk_label, stop_text(reason, detail))
-                self.log("worker " + self.worker_note)
-                self.note("wk_stopped", reason=reason, detail=detail)
-                self.dirty = True
+            if kind == STARTED:
+                self.emit("started", slot, gen, self.started(slot, gen))
+            elif kind == STOPPED:
+                self.ended(slot, gen, reason, detail)
+            self.emit("notice", n)
+
+    def ended(self, slot, gen, reason, detail):
+        """Applies one STOPPED notice."""
+        if self.svc is not None:
+            try:
+                self.svc.instance_stopped(slot, gen)
+            except Exception:  # noqa: BLE001
+                pass
+        p = self.procs[slot]
+        if p is not None and p.gen == gen:
+            self.procs[slot] = None
+        expected = (slot, gen) in self.expected
+        if expected:
+            self.expected.remove((slot, gen))
+        if slot == FG and gen == self.fg_gen:
+            self.fg_gen = 0
+            if expected:
+                # stop_slot(), stop_package() or quiesce(): no error.
+                self.log("foreground %s stopped by the shell" % self.fg_label)
+                self.note("fg_stopped", reason=reason, detail=detail, expected=True)
+                if self.mode == "app":
+                    self.open_launcher("")
+            elif reason != REPLACED:
+                why = "%s %s" % (self.fg_label, stop_text(reason, detail))
+                self.log("foreground " + why)
+                self.note("fg_stopped", reason=reason, detail=detail)
+                self.open_launcher(why)
+        elif slot == WORKER and gen == self.wk_gen:
+            self.wk_gen = 0
+            self.worker_note = "%s %s" % (self.wk_label, stop_text(reason, detail))
+            self.log("worker " + self.worker_note)
+            self.note("wk_stopped", reason=reason, detail=detail)
+            self.dirty = True
+
+    def started(self, slot, gen):
+        """The Proc for a STARTED notice. A worker the shell did not spawn is
+        one a foreground spawned through OWNED_REF: it gets the owner's
+        package and label."""
+        p = self.procs[slot]
+        if p is not None and p.gen == gen:
+            return p
+        if slot == FG:
+            label, pkg_id = self.next_fg
+            p = Proc(gen, pkg_id, label, "foreground")
+        else:
+            owner = self.z.owner(WORKER)
+            fg = self.procs[FG]
+            if owner and fg is not None and fg.gen == owner:
+                p = Proc(gen, fg.pkg_id, fg.label, "worker", owner)
+            else:
+                p = Proc(gen, None, "worker %d" % gen, "worker", owner)
+            self.wk_gen = gen
+            self.wk_label = p.label
+            self.worker_note = "%s running" % p.label
+            self.log("worker %s started as instance %d, owned by %d" % (p.label, gen, owner))
+            self.note("wk_owned", gen=gen, owner=owner)
+            self.dirty = True
+        self.procs[slot] = p
+        return p
+
+    def expect(self, slot, gen):
+        """Marks a stop the shell requests, so its notice opens no error."""
+        if (slot, gen) not in self.expected:
+            self.expected.append((slot, gen))
+            if len(self.expected) > EXPECT_MAX:
+                self.expected.pop(0)
 
     def stopped(self, slot, gen):
         for n in self.notices:
@@ -346,6 +484,7 @@ class Shell:
         if zd is not None and zd.disk_boot():
             return self.disk_boot(zd)
         self.init_board()
+        self.attach_extensions()
         if held & GESTURE_MASK:
             self.safe = True
             self.log("recovery gesture (C held): saved apps not started")
@@ -407,7 +546,8 @@ class Shell:
         self.present()
 
     def resolve(self, name, role):
-        """(root, entry, label) for a saved name, or (None, reason, label)."""
+        """(root, entry, label, package) for a saved name, or (None, reason,
+        label, package)."""
         import zeniba_packages as zp
 
         p = zp.find(name)
@@ -417,8 +557,8 @@ class Shell:
         except ValueError as e:
             st = p.status()
             return None, "%s %r %s: %s" % (role, name, "is missing" if st == zp.MISSING else "cannot start",
-                                            e.args[0] if e.args else st), label
-        return root, entry, label
+                                            e.args[0] if e.args else st), label, p
+        return root, entry, label, p
 
     def start_saved(self, worker, foreground):
         """The boot launch order: worker, then foreground."""
@@ -444,20 +584,53 @@ class Shell:
             self.open_launcher(why)
             return
         self.ensure_runtime()
-        # Both refs are registered before the first run(): nothing a slow
-        # worker start does can then hold up the foreground's registration.
-        if wk is not None:
-            self.z.register_package(WORKER_REF, wk[0], wk[1])
-        if fg is not None:
-            self.z.register_package(FG_REF, fg[0], fg[1])
-        if wk is not None:
-            self.spawn(wk[2], WORKER_START_MS)
-        if fg is not None:
-            self.launch_foreground(fg[2])
-        else:
-            self.open_launcher(why)
+        self.ops += 1
+        try:
+            # At boot both refs are registered before the first run():
+            # nothing a slow worker start does can then hold up the
+            # foreground's registration. Later (start_defaults()) register()
+            # waits out a pending launch.
+            if wk is not None:
+                self.emit("before_launch", "worker", wk[3])
+                wk = self.register_saved(WORKER_REF, wk)
+            if fg is not None:
+                self.emit("before_launch", "foreground", fg[3])
+                fg = self.register_saved(FG_REF, fg)
+                if fg is not None and self.register_owned(fg[3]) is not None:
+                    fg = None
+                if fg is None:
+                    why = "The saved app could not be registered."
+            if wk is not None:
+                self.spawn(wk[2], WORKER_START_MS, wk[3].id)
+            if fg is not None:
+                self.launch_foreground(fg[2], fg[3].id)
+            else:
+                self.open_launcher(why)
+        finally:
+            self.ops -= 1
 
-    def spawn(self, label, wait_ms):
+    def register_saved(self, ref, r):
+        why = self.register(ref, r[0], r[1])
+        if why is None:
+            return r
+        self.log("%s not started: %s" % (r[2], why))
+        return None
+
+    def register_owned(self, p):
+        """Points OWNED_REF at p's own worker before p's foreground
+        launches. A package without a worker leaves the reference alone
+        while it names no other package's worker. Returns None or the
+        reason it could not be registered."""
+        root, entry = owned_entry(p)
+        if not entry:
+            if not self.owned_ref or not self.owned_ref[1]:
+                return None
+        why = self.register(OWNED_REF, root, entry)
+        if why is None:
+            self.owned_ref = (root, entry)
+        return why
+
+    def spawn(self, label, wait_ms, pkg_id=None):
         """Starts WORKER_REF as an independent worker. True once running."""
         if self.z.occupant(WORKER):
             self.message = "Worker slot busy: %s" % (self.wk_label or "a worker")
@@ -466,6 +639,7 @@ class Shell:
         if gen <= 0:
             self.message = "Worker not started (%d)" % gen
             return False
+        self.procs[WORKER] = Proc(gen, pkg_id, label, "worker")
         self.wk_gen = gen
         self.wk_label = label
         self.worker_note = "%s starting" % label
@@ -481,9 +655,10 @@ class Shell:
             self.message = "Worker " + self.worker_note
         return False
 
-    def launch_foreground(self, label):
+    def launch_foreground(self, label, pkg_id=None):
         """Launches FG_REF, replacing any foreground. True once running."""
         old = self.z.occupant(FG)
+        self.next_fg = (label, pkg_id)
         gen = self.z.launch_foreground(FG_REF)
         self.note("fg_launch", gen=gen)
         if gen == 0:
@@ -494,6 +669,9 @@ class Shell:
                 return False
         self.fg_gen = gen
         self.fg_label = label
+        p = self.procs[FG]
+        if p is None or p.gen != gen:
+            self.procs[FG] = Proc(gen, pkg_id, label, "foreground")
         self.mode = "app"
         self.log("foreground %s launched as instance %d" % (label, gen))
         self.pump(FG_START_MS, lambda: self.fg_gen != gen or (
@@ -525,11 +703,13 @@ class Shell:
         """S06's U01 wiring, after the foreground has started: create the
         service, attach it with the trust anchor, start the join. Returns
         at once; poll() tracks the join."""
-        if self.net_started or self.safe or self.wifi is None:
+        if self.svc is not None or self.safe or self.wifi is None:
+            # Running already, a safe start, or no S06 module. After
+            # stop_guests() or quiesce() svc is None, so start_defaults()
+            # starts it again.
             if self.wifi is None and not self.safe:
                 self.net_note = "no Wi-Fi settings module"
             return
-        self.net_started = True
         self.note("net_start")
         try:
             import _zeniba_net
@@ -583,12 +763,19 @@ class Shell:
             time.sleep_ms(TICK_MS)
         if self.mode in ("launcher", "recovery", "confirm") and self.dirty:
             self.draw()
+        elif self.mode in self.screens and self.dirty:
+            self.draw()
+        if self.hooks["step"]:
+            self.emit("step")
 
     def input(self):
         if not self.board_ok:
             return
         ev = self.board.poll()
         pressed = ev[0] if ev is not None else 0
+        # The mode the press was made in: a screen that a "home" hook opens
+        # for this press does not also receive it.
+        mode = self.mode
         if pressed & HOME and self.mode == "app" and self.runtime:
             self.z.press_home()
             self.note("home_press")
@@ -596,7 +783,12 @@ class Shell:
             h = self.z.take_home()
             if h is not None:
                 self.note("home_taken", gen=h)
-                self.open_launcher("Home")
+                self.home(h)
+        if mode in self.screens:
+            # An extension screen gets every button, HOME included.
+            if pressed and self.mode == mode:
+                self.screen_key(pressed)
+            return
         other = pressed & ~HOME
         if not other:
             return
@@ -609,6 +801,262 @@ class Shell:
             self.recovery_key(other)
         elif self.mode == "confirm":
             self.confirm_key(other)
+
+    def home(self, gen):
+        """A Home press has taken effect: the supervisor holds the
+        foreground gen (0 if none was live). The one "home" hook may claim
+        it; otherwise U01's hold-on-Home: the launcher opens."""
+        p = self.procs[FG]
+        if p is not None and p.gen == gen:
+            p.held = True
+        if self.hooks["home"] and self.emit("home", gen):
+            self.note("home_handled", gen=gen)
+            return
+        self.open_launcher("Home")
+
+    def resume(self):
+        """Resumes the foreground Home holds: its queued events run again
+        and it owns the display. False when there is none to resume."""
+        if not self.runtime or not self.z.resume():
+            return False
+        p = self.procs[FG]
+        if p is not None:
+            p.held = False
+        self.mode = "app"
+        self.reason = ""
+        self.note("resumed", gen=self.fg_gen)
+        return True
+
+    # ---- extensions ----
+
+    def attach_extensions(self, names=EXTENSIONS):
+        """Imports each frozen extension and calls its attach(shell). Absent
+        modules are skipped. A failed import or attach() is logged and what
+        it registered is dropped; the boot carries on without it."""
+        for name in names:
+            try:
+                mod = __import__(name)
+            except ImportError as e:
+                if "'%s'" % name not in str(e):
+                    self.log("extension %s failed to import: %r" % (name, e))
+                    self.note("ext_failed", name=name)
+                continue
+            except Exception as e:  # noqa: BLE001 - an extension never stops the boot
+                self.log("extension %s failed to import: %r" % (name, e))
+                self.note("ext_failed", name=name)
+                continue
+            self._owner = name
+            try:
+                mod.attach(self)
+            except Exception as e:  # noqa: BLE001
+                self.log("extension %s attach() raised %r; continuing without it" % (name, e))
+                self.note("ext_failed", name=name)
+                self.drop(name)
+                continue
+            finally:
+                self._owner = None
+            self.extensions.append(name)
+            self.log("extension %s attached" % name)
+            self.note("ext_attached", name=name)
+
+    def drop(self, owner):
+        """Removes every row, screen and hook an extension registered."""
+        self.rows = [r for r in self.rows if r[5] != owner]
+        for mode in [m for m, v in self.screens.items() if v[1] == owner]:
+            del self.screens[mode]
+        for event in EVENTS:
+            self.hooks[event] = [h for h in self.hooks[event] if h[1] != owner]
+
+    def add_row(self, order, label, action, detail=""):
+        """A launcher row after the packages, placed by order (core: disk
+        900, recovery 910). A or B on it calls action(shell, keys). detail
+        is a str or detail(shell) -> str for the bottom lines."""
+        if not callable(action):
+            raise TypeError("action(shell, keys)")
+        self.rows.append((order, self._seq, label, action, detail, self._owner))
+        self._seq += 1
+        self.rows.sort(key=lambda r: (r[0], r[1]))
+        self.dirty = True
+
+    def add_screen(self, mode, screen):
+        """A screen the shell shows in mode: screen.draw(shell) when dirty,
+        screen.key(shell, keys) for every press, HOME included."""
+        if mode in CORE_MODES or mode in self.screens:
+            raise ValueError("mode %r is taken" % (mode,))
+        self.screens[mode] = (screen, self._owner)
+
+    def open_screen(self, mode):
+        if mode not in self.screens:
+            raise ValueError("no screen %r" % (mode,))
+        self.mode = mode
+        self.message = ""
+        self.note("screen", mode=mode)
+        self.dirty = True
+        self.draw()
+
+    def on(self, event, fn):
+        """Adds a hook. Exactly one hook may claim "home"."""
+        if event not in self.hooks:
+            raise ValueError("no event %r" % (event,))
+        if event == "home" and self.hooks["home"]:
+            raise ValueError("Home is claimed by %s" % (self.hooks["home"][0][1],))
+        self.hooks[event].append((fn, self._owner))
+
+    def emit(self, event, *args):
+        """Calls each hook for event once, in registration order, on this
+        loop between run() calls. An exception is logged and contained.
+        Nested emits stop at depth 4. True if any hook returned true."""
+        hooks = self.hooks[event]
+        if not hooks or self._depth >= 4 or (self.runtime and self.z.current() is not None):
+            return False
+        handled = False
+        self._depth += 1
+        try:
+            for fn, owner in list(hooks):
+                t0 = _ticks()
+                try:
+                    r = fn(*args)
+                except Exception as e:  # noqa: BLE001 - a hook never stops the shell
+                    self.log("%s hook of %s raised %r" % (event, owner, e))
+                    self.note("hook_error", event=event, owner=owner)
+                    continue
+                ms = _diff(_ticks(), t0)
+                if ms > HOOK_SLOW_MS:
+                    self.log("%s hook of %s took %d ms" % (event, owner, ms))
+                handled = handled or bool(r)
+        finally:
+            self._depth -= 1
+        return handled
+
+    def screen_key(self, keys):
+        try:
+            self.screens[self.mode][0].key(self, keys)
+        except Exception as e:  # noqa: BLE001
+            return self.screen_failed(e)
+        self.dirty = True
+
+    def screen_failed(self, e):
+        mode = self.mode
+        self.log("screen %s raised %r" % (mode, e))
+        self.note("screen_error", mode=mode)
+        self.open_launcher("%s failed: %s" % (mode, type(e).__name__))
+
+    # ---- processes ----
+
+    def busy(self):
+        """True while a launch, stop or deletion is in progress: the shell
+        is launching or stopping (or busy_begin() is open), or a slot is
+        starting or stopping. Covers every time launch_pending() is true."""
+        if self.ops:
+            return True
+        if not self.runtime:
+            return False
+        return any(self.z.phase(s) in (PHASE_STARTING, PHASE_STOPPING) for s in (FG, WORKER))
+
+    def busy_begin(self):
+        self.ops += 1
+
+    def busy_end(self):
+        self.ops = max(0, self.ops - 1)
+
+    def stop_slot(self, slot, gen, wait_ms=STOP_MS):
+        """Stops instance gen in slot through the supervisor as system code
+        and runs the dispatchers until the slot no longer holds it, for at
+        most wait_ms. The stop is expected: its notice opens no error. A
+        foreground's owned worker stops with it. True once gen is gone."""
+        if not self.runtime or not gen or self.z.occupant(slot) != gen:
+            return True
+        self.expect(slot, gen)
+        if slot == FG:
+            w = self.z.occupant(WORKER)
+            if w and self.z.owner(WORKER) == gen:
+                self.expect(WORKER, w)
+        self.ops += 1
+        try:
+            rc = self.z.stop(slot, gen)
+            self.note("stop", slot=slot, gen=gen, rc=rc)
+            if rc not in (0, STALE):
+                self.log("stop of slot %d instance %d refused (%d)" % (slot, gen, rc))
+                return False
+            ok = self.pump(wait_ms, lambda: self.z.occupant(slot) != gen)
+        finally:
+            self.ops -= 1
+        if not ok:
+            self.log("slot %d instance %d did not stop within %d ms" % (slot, gen, wait_ms))
+        return ok
+
+    def affected(self, pkg_id):
+        """[(slot, gen, why)] of the running instances of a package, the
+        foreground first: its foreground, running or held, any worker that
+        foreground owns, and its independent worker."""
+        out = []
+        if not self.runtime or pkg_id is None:
+            return out
+        fg = self.procs[FG]
+        fg_gen = 0
+        if fg is not None and fg.pkg_id == pkg_id and self.z.occupant(FG) == fg.gen:
+            fg_gen = fg.gen
+            out.append((FG, fg.gen, "held foreground" if self.z.phase(FG) == PHASE_HELD else "foreground"))
+        w = self.z.occupant(WORKER)
+        if w:
+            wk = self.procs[WORKER]
+            if fg_gen and self.z.owner(WORKER) == fg_gen:
+                out.append((WORKER, w, "worker owned by %s" % fg.label))
+            elif wk is not None and wk.gen == w and wk.pkg_id == pkg_id:
+                out.append((WORKER, w, "worker"))
+        return out
+
+    def stop_package(self, pkg_id):
+        """Stops everything affected(pkg_id) names through stop_slot(). True
+        once none of it runs."""
+        self.ops += 1
+        try:
+            for slot, gen, why in self.affected(pkg_id):
+                if self.z.occupant(slot) == gen:
+                    self.log("stopping %s of %s (instance %d)" % (why, pkg_id, gen))
+                    self.stop_slot(slot, gen)
+            left = self.affected(pkg_id)
+        finally:
+            self.ops -= 1
+        self.note("stop_package", pkg=pkg_id, left=len(left))
+        return not left
+
+    def quiesce(self):
+        """Stops everything (U04 sleep): both slots through stop_guests(),
+        then the network service, which ends every transfer and leaves the
+        association. True only with both slots verified empty and the
+        network off. The stops are expected, so no error screen opens."""
+        if self.runtime:
+            for slot in (FG, WORKER):
+                gen = self.z.occupant(slot)
+                if gen:
+                    self.expect(slot, gen)
+        self.ops += 1
+        try:
+            free = self.stop_guests()
+        finally:
+            self.ops -= 1
+        empty = not self.runtime or (not self.z.occupant(FG) and not self.z.occupant(WORKER))
+        ok = free and empty and self.svc is None
+        self.note("quiesced", ok=ok)
+        if not ok:
+            self.log("quiesce incomplete: slots %d %d, network %s" % (
+                self.z.occupant(FG) if self.runtime else 0, self.z.occupant(WORKER) if self.runtime else 0,
+                "off" if self.svc is None else "on"))
+        return ok
+
+    def start_defaults(self):
+        """Starts the saved defaults as a boot does (U04 wake): reloads the
+        selection, start_saved() and start_network(). New instances get
+        higher generations than any before."""
+        import zeniba_settings
+
+        sel = zeniba_settings.load()
+        self.selection = sel
+        self.log("defaults foreground=%r worker=%r" % (sel["foreground"], sel["worker"]))
+        self.note("start_defaults")
+        self.start_saved(sel["worker"], sel["foreground"])
+        self.start_network()
 
     # ---- launcher ----
 
@@ -626,8 +1074,8 @@ class Shell:
         cat = zp.scan()
         self.catalog = cat
         items = [Item(p.label, pkg=p) for p in cat.packages]
-        items.append(Item("USB disk mode", action="disk"))
-        items.append(Item("Storage and recovery", action="recovery"))
+        for order, _seq, label, action, detail, _owner in self.rows:
+            items.append(Item(label, action=action, detail=detail, order=order))
         self.items = items
         if self.sel >= len(items):
             self.sel = 0
@@ -646,10 +1094,14 @@ class Shell:
         return "!"
 
     def detail(self, item):
-        if item.action == "disk":
-            return "Restart as a USB drive to copy apps. Eject to restart."
-        if item.action == "recovery":
-            return "Volume state, retry, format."
+        if item.pkg is None:
+            d = item.detail
+            if callable(d):
+                try:
+                    return str(d(self))
+                except Exception as e:  # noqa: BLE001
+                    return "detail failed: %s" % type(e).__name__
+            return d
         p = item.pkg
         if p.status() == "ok":
             roles = []
@@ -668,6 +1120,11 @@ class Shell:
             self.draw_recovery()
         elif self.mode == "confirm":
             self.draw_confirm()
+        elif self.mode in self.screens:
+            try:
+                self.screens[self.mode][0].draw(self)
+            except Exception as e:  # noqa: BLE001
+                self.screen_failed(e)
 
     def draw_launcher(self):
         self.clear()
@@ -709,15 +1166,30 @@ class Shell:
             self.scan()
         elif keys & (A | B):
             it = self.items[self.sel]
-            if it.action == "disk":
-                return self.disk_request()
-            if it.action == "recovery":
-                return self.open_recovery("")
+            if it.pkg is None:
+                return self.run_row(it, keys)
             self.launch(it.pkg, "foreground" if keys & A else "worker")
         self.dirty = True
 
+    def run_row(self, it, keys):
+        try:
+            return it.action(self, keys)
+        except Exception as e:  # noqa: BLE001 - an extension row never stops the shell
+            self.log("row %s raised %r" % (it.label, e))
+            self.note("row_error", label=it.label)
+            self.message = ("%s failed" % it.label)[:COLS]
+            self.dirty = True
+            return False
+
     def launch(self, pkg, role):
         """Launches one role of a listed package through the supervisor."""
+        self.ops += 1
+        try:
+            return self._launch(pkg, role)
+        finally:
+            self.ops -= 1
+
+    def _launch(self, pkg, role):
         import zeniba_packages as zp
 
         self.message = ""
@@ -737,20 +1209,23 @@ class Shell:
         if role == "worker" and self.z.occupant(WORKER):
             self.message = "Worker slot busy: %s" % (self.wk_label or "worker")
             return False
+        self.emit("before_launch", role, p)
         why = self.register(FG_REF if role == "foreground" else WORKER_REF, root, entry)
+        if why is None and role == "foreground":
+            why = self.register_owned(p)
         if why is not None:
             self.message = why
             return False
         self.log("launch %s %s from %s/%s" % (role, p.id, root, entry))
         self.note("launch", name=p.id, role=role)
         if role == "worker":
-            ok = self.spawn(p.label, WORKER_START_MS)
+            ok = self.spawn(p.label, WORKER_START_MS, p.id)
             if ok:
                 self.message = "Worker %s running" % p.label
             self.dirty = True
             return ok
         self.reason = ""
-        return self.launch_foreground(p.label)
+        return self.launch_foreground(p.label, p.id)
 
     # ---- stopping, disk mode ----
 
@@ -774,8 +1249,8 @@ class Shell:
         if free and self.svc is not None:
             try:
                 self.svc.shutdown()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001 - the service is dropped either way
+                self.log("network shutdown raised %r; the service is dropped" % (e,))
             self.svc = None
             self.net_note = "off"
         self.note("stopped_all", fg=fg, wk=wk, net=self.svc is None)

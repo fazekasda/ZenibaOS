@@ -1771,8 +1771,26 @@ static mp_obj_t zeniba_phase(mp_obj_t slot_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zeniba_phase_obj, zeniba_phase);
 
+// owner(slot) -> int. Generation of the foreground that owns the slot's
+// occupant, or 0 when the slot is free or its occupant is independent. A
+// query, like occupant(): any caller on core 0.
+static mp_obj_t zeniba_owner(mp_obj_t slot_in) {
+    require_ready();
+    return mp_obj_new_int_from_uint(zeniba_sv_owner((uint8_t)mp_obj_get_int(slot_in)));
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zeniba_owner_obj, zeniba_owner);
+
+// queued(slot) -> int. Events queued for the slot's occupant and not yet
+// dispatched (a held foreground's wait here), 0 when the slot is free, or
+// ZENIBA_ERR_ARGUMENT. Any caller on core 0.
+static mp_obj_t zeniba_queued(mp_obj_t slot_in) {
+    require_ready();
+    return MP_OBJ_NEW_SMALL_INT(zeniba_sv_queued((uint8_t)mp_obj_get_int(slot_in)));
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zeniba_queued_obj, zeniba_queued);
+
 // Home belongs to system code, which reads the buttons. A guest callback
-// on core 0 cannot press or take it.
+// on core 0 cannot press, take or resume it.
 static void require_system(void) {
     require_ready();
     if (cores[0].generation != 0) {
@@ -1803,6 +1821,15 @@ static mp_obj_t zeniba_take_home(void) {
     return mp_obj_new_int_from_uint(generation);
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_take_home_obj, zeniba_take_home);
+
+// resume() -> bool. Clears a Home hold: the held foreground receives its
+// queued events again (pause on Home). False when no live foreground is
+// there to resume. System code only, like press_home().
+static mp_obj_t zeniba_resume(void) {
+    require_system();
+    return mp_obj_new_bool(zeniba_sv_resume_foreground() != 0);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_resume_obj, zeniba_resume);
 
 // Returns and clears queued notices as (kind, slot, generation, reason, detail).
 static mp_obj_t zeniba_notices(void) {
@@ -2174,8 +2201,11 @@ static const mp_rom_map_elem_t zeniba_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_post), MP_ROM_PTR(&zeniba_post_obj) },
     { MP_ROM_QSTR(MP_QSTR_occupant), MP_ROM_PTR(&zeniba_occupant_obj) },
     { MP_ROM_QSTR(MP_QSTR_phase), MP_ROM_PTR(&zeniba_phase_obj) },
+    { MP_ROM_QSTR(MP_QSTR_owner), MP_ROM_PTR(&zeniba_owner_obj) },
+    { MP_ROM_QSTR(MP_QSTR_queued), MP_ROM_PTR(&zeniba_queued_obj) },
     { MP_ROM_QSTR(MP_QSTR_press_home), MP_ROM_PTR(&zeniba_press_home_obj) },
     { MP_ROM_QSTR(MP_QSTR_take_home), MP_ROM_PTR(&zeniba_take_home_obj) },
+    { MP_ROM_QSTR(MP_QSTR_resume), MP_ROM_PTR(&zeniba_resume_obj) },
     { MP_ROM_QSTR(MP_QSTR_notices), MP_ROM_PTR(&zeniba_notices_obj) },
     { MP_ROM_QSTR(MP_QSTR_roots), MP_ROM_PTR(&zeniba_roots_obj) },
     { MP_ROM_QSTR(MP_QSTR_current), MP_ROM_PTR(&zeniba_current_obj) },

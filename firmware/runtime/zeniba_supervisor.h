@@ -142,6 +142,12 @@ uint32_t zeniba_sv_notices_dropped(void);
 uint32_t zeniba_sv_occupant(uint8_t slot);
 // ZENIBA_PHASE_* of the slot's occupant, or ZENIBA_ERR_ARGUMENT.
 int32_t zeniba_sv_phase(uint8_t slot);
+// Generation of the foreground that owns the slot's occupant, or 0 when the
+// slot is free, the occupant is independent or the slot is out of range.
+uint32_t zeniba_sv_owner(uint8_t slot);
+// Events queued for the slot's occupant and not yet handed to its
+// dispatcher, 0 when the slot is free, or ZENIBA_ERR_ARGUMENT.
+int32_t zeniba_sv_queued(uint8_t slot);
 // 1 while a launch may still read the app registry: a foreground app is
 // queued, or an occupant's Launch is not yet handed out or acknowledged.
 // While it is 0 no dispatcher reads the registry (U01).

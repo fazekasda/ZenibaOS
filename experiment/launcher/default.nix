@@ -11,10 +11,13 @@
 #            launch is pending) is in firmware/runtime and so in every
 #            image. The build fails if the ELF or any UF2 block leaves its
 #            partition.
-# hostTests: shell.py and eighteen mutants on the pinned unix port with the
-#            S03 storage drivers, the S06 patch, the P05 loader, the S05
-#            _zeniba_disk with simulated hooks and the Rust supervisor
-#            (host build) behind the zeniba_sv_* functions.
+# hostTests: run.py with two fixtures and their mutants on the pinned unix
+#            port with the S03 storage drivers, the S06 patch, the P05
+#            loader, the S05 _zeniba_disk with simulated hooks and the Rust
+#            supervisor (host build) behind the zeniba_sv_* functions:
+#            shell.py (U01) with mutants.py, seams.py (the extension API for
+#            U02-U04) with seams_mutants.py. Later tasks add their own
+#            fixture and mutants module the same way.
 # check:     artifact audit of the image against S05.
 #
 # docs/launcher.md describes the boot, the screens, the interfaces and the
@@ -179,15 +182,22 @@ let
       cp experiment/storage/test/fake/rp2.py "$fakes/rp2_s02.py"
       cp experiment/usbdisk/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py \
         experiment/volumes/test/fake/shadowlog.py experiment/launcher/test/fake/*.py "$fakes/"
-      status=0
-      python3 -I experiment/launcher/test/run.py --upy mp/ports/unix/build-zeniba-shell/micropython \
-        --src "$src" --fakes "$fakes" --harness experiment/volumes/test --log logs > test-log 2>&1 || status=$?
-      cat test-log
-      [ "$status" -eq 0 ]
-      grep -qx 'ok   fixture shell' test-log
-      grep -qx 'shell: ok' test-log
-      test "$(grep -c '^ok   mutant ' test-log)" -eq 18
-      grep -qx 'u01 host tests: ok' test-log
+      : > test-log
+      for pair in shell:mutants seams:seams_mutants; do
+        fixture=''${pair%%:*}
+        status=0
+        python3 -I experiment/launcher/test/run.py --upy mp/ports/unix/build-zeniba-shell/micropython \
+          --src "$src" --fakes "$fakes" --harness experiment/volumes/test \
+          --fixture "$fixture" --mutants "''${pair#*:}" --log "logs/$fixture" > "$fixture-log" 2>&1 || status=$?
+        cat "$fixture-log"
+        cat "$fixture-log" >> test-log
+        [ "$status" -eq 0 ]
+        grep -qx "ok   fixture $fixture" "$fixture-log"
+        grep -qx "$fixture: ok" "$fixture-log"
+        # Every mutant the module defines was caught.
+        grep -Eqx 'mutants: ([1-9][0-9]*) passed of \1' "$fixture-log"
+        grep -qx "$fixture host tests: ok" "$fixture-log"
+      done
       runHook postBuild
     '';
     installPhase = ''

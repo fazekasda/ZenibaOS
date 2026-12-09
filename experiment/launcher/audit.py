@@ -21,6 +21,10 @@ compares them with the S05 image they extend:
     pointer after a failed f_close(), which the S05 image's does not;
   * U01's runtime rule is linked: zeniba_register_package calls
     zeniba_sv_launch_pending and carries the system-code message;
+  * the seam bindings are linked: _zeniba.owner(), queued() and resume()
+    call zeniba_sv_owner, zeniba_sv_queued and zeniba_sv_resume_foreground,
+    which the Rust library exports, and the shell's extension names are in
+    the image;
   * no other function changed size, none was added, static SRAM is S05's;
   * no credentials: the synthetic fixture network is not in the image.
 
@@ -192,6 +196,15 @@ def main():
            "U01: zeniba_register_package asks the supervisor for a pending launch and raises OSError")
     expect(b"register after run(): system code only" in blob, "U01: the system-code refusal is linked")
     expect("zeniba_sv_launch_pending" in funcs, "U01: zeniba_sv_launch_pending is exported by the Rust library")
+    # The U01 shell seams: three _zeniba bindings over the supervisor's
+    # instance data and its Home hold. They are in firmware/runtime, so the
+    # S05 image has them too and the size comparison below is unchanged.
+    for binding, export in (("zeniba_owner", "zeniba_sv_owner"), ("zeniba_queued", "zeniba_sv_queued"),
+                            ("zeniba_resume", "zeniba_sv_resume_foreground")):
+        expect(export in funcs, "seams: %s is exported by the Rust library" % export)
+        expect(export in calls_(binding), "seams: %s calls %s" % (binding, export))
+    for qstr in (b"owner\0", b"queued\0", b"resume\0", b"zeniba_procman\0", b"zeniba_power\0"):
+        expect(qstr in blob, "seams: the name %r is linked" % qstr[:-1].decode())
     with open(os.path.join(a.out, "xref.txt"), "w") as f:
         f.write("\n".join(xref) + "\n")
 

@@ -142,6 +142,38 @@ int main(void) {
     CHECK(zeniba_sv_take_home(&held) == 0);
     CHECK(zeniba_sv_phase(ZENIBA_SLOT_FOREGROUND) == ZENIBA_PHASE_HELD);
 
+    // U01 shell seams: owner and queued from the instance data, and resume
+    // releasing the hold with the held events intact.
+    CHECK(zeniba_sv_owner(ZENIBA_SLOT_FOREGROUND) == 0 && zeniba_sv_owner(ZENIBA_SLOT_WORKER) == 0);
+    CHECK(zeniba_sv_owner(7) == 0 && zeniba_sv_queued(7) == ZENIBA_ERR_ARGUMENT);
+    CHECK(zeniba_sv_queued(ZENIBA_SLOT_WORKER) == 0);
+    CHECK(zeniba_sv_post_event(ZENIBA_SLOT_FOREGROUND, fg, 1, 20) == ZENIBA_OK);
+    CHECK(zeniba_sv_post_event(ZENIBA_SLOT_FOREGROUND, fg, 1, 21) == ZENIBA_OK);
+    CHECK(zeniba_sv_queued(ZENIBA_SLOT_FOREGROUND) == 2);
+    CHECK(zeniba_sv_next_command(ZENIBA_SLOT_FOREGROUND, &none) == 0);
+    CHECK(zeniba_sv_resume_foreground() == 1);
+    CHECK(zeniba_sv_phase(ZENIBA_SLOT_FOREGROUND) == ZENIBA_PHASE_RUNNING);
+    zeniba_command_t fr = next(ZENIBA_SLOT_FOREGROUND);
+    CHECK(fr.kind == ZENIBA_COMMAND_EVENT && fr.arg == 20);
+    CHECK(zeniba_sv_queued(ZENIBA_SLOT_FOREGROUND) == 1);
+    CHECK(ack(&fr, ZENIBA_STATUS_CONTINUE, 0) == ZENIBA_OK);
+    uint32_t owned = 0;
+    CHECK(zeniba_sv_spawn_worker(ZENIBA_SLOT_FOREGROUND, fg, 3, &owned) == ZENIBA_OK && owned != 0);
+    CHECK(zeniba_sv_owner(ZENIBA_SLOT_WORKER) == fg);
+    zeniba_command_t ol = next(ZENIBA_SLOT_WORKER);
+    CHECK(ol.kind == ZENIBA_COMMAND_LAUNCH && ol.arg == 3);
+    CHECK(ack(&ol, ZENIBA_STATUS_CONTINUE, 0) == ZENIBA_OK);
+    CHECK(zeniba_sv_owner(ZENIBA_SLOT_WORKER) == fg);
+    // The owner stops: its queue is dropped and the owned worker stops too.
+    CHECK(zeniba_sv_stop(ZENIBA_REQUESTER_SYSTEM, 0, ZENIBA_SLOT_FOREGROUND, fg) == ZENIBA_OK);
+    CHECK(zeniba_sv_queued(ZENIBA_SLOT_FOREGROUND) == 0);
+    CHECK(zeniba_sv_resume_foreground() == 0);
+    zeniba_command_t os = next(ZENIBA_SLOT_FOREGROUND);
+    CHECK(os.kind == ZENIBA_COMMAND_STOP && ack(&os, ZENIBA_STATUS_CONTINUE, 0) == ZENIBA_OK);
+    zeniba_command_t ws2 = next(ZENIBA_SLOT_WORKER);
+    CHECK(ws2.kind == ZENIBA_COMMAND_STOP && ack(&ws2, ZENIBA_STATUS_CONTINUE, 0) == ZENIBA_OK);
+    CHECK(zeniba_sv_owner(ZENIBA_SLOT_WORKER) == 0 && zeniba_sv_occupant(ZENIBA_SLOT_WORKER) == 0);
+
     // Reset discards everything, as at a VM soft reset.
     zeniba_sv_reset();
     CHECK(zeniba_sv_occupant(ZENIBA_SLOT_FOREGROUND) == 0);
