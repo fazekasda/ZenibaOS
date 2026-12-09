@@ -379,6 +379,8 @@ def case_unreadable_file():
         entries, err = [], repr(e)
     check(err is None and any(shown(e[0]) == "caf\u00e9.txt" for e in entries),
           "list_dir(/system) lists the name that is not UTF-8 as caf\u00e9.txt (%r)" % (err,))
+    check([e[3] for e in entries if e[0] == b"caf\x82.txt"] == [False],
+          "list_dir marks the name that is not UTF-8 unreadable")
     to_delete(sh, "combo")
     press(sh, A)
     check(sh.mode == "launcher" and sh.reason == "Deleted combo", "the package deletes (%r)" % sh.reason)
@@ -436,30 +438,64 @@ def case_unreadable_guard():
 
 
 def case_delete_too_deep():
-    h.case("delete: a package deeper than DEPTH_MAX is refused before stopping anything")
+    h.case("delete: a package one folder deeper than DEPTH_MAX is refused; one exactly at the limit deletes")
     files = dict(BASE)
-    # Build a package "deep" with a file nested DEPTH_MAX+2 folders deep.
-    # DEPTH_MAX=8, so we need folders 0..9 (10 levels) with a file at the bottom.
-    deep_path = "/".join("apps/deep/d%d" % i for i in range(10))
-    files["apps/deep/app.json"] = b'{"name": "Deep", "foreground": "main.py"}'
-    files["apps/deep/main.py"] = app(50)
-    files[deep_path + "/file.txt"] = b"deep payload"
+    # Two packages under /system/apps. "deep9" nests DEPTH_MAX+1 = 9 folders
+    # (d0..d8, a file at the bottom): tree_depth_ok visits them at depth
+    # 1..9 and refuses at the 9th, where remove_tree would raise too. "deep8"
+    # nests exactly DEPTH_MAX = 8 folders (d0..d7), the deepest tree that
+    # deletes. Each holds a file at the bottom.
+    files["apps/deep9/app.json"] = b'{"name": "Deep9", "foreground": "main.py"}'
+    files["apps/deep9/main.py"] = app(51)
+    files["apps/deep9/" + "/".join("d%d" % i for i in range(9)) + "/file.txt"] = b"deep payload"
+    files["apps/deep8/app.json"] = b'{"name": "Deep8", "foreground": "main.py"}'
+    files["apps/deep8/main.py"] = app(50)
+    files["apps/deep8/" + "/".join("d%d" % i for i in range(8)) + "/file.txt"] = b"shallow payload"
     volume(files, selection=("combo", None))
     sh = shell()
     fg = z.occupant(FG)
+    # One folder past the limit: refused before anything happens.
     d0 = h.digest(h.PUBLIC)
-    to_delete(sh, "deep")
+    to_delete(sh, "deep9")
     press(sh, A)
     # The message "Folder too deep" must be shown and the screen stays on filesdel
     msg = sh.screens["filesdel"][0].message
     check("Folder too deep" in msg,
-          "delete of a too-deep package shows Folder too deep (%r)" % msg)
+          "delete of a package DEPTH_MAX+1 folders deep shows Folder too deep (%r)" % msg)
     # Files must be byte-identical (nothing was removed)
     check(h.digest(h.PUBLIC) == d0, "too-deep delete leaves the files byte-identical")
     # The running foreground generation must be unchanged (nothing was stopped)
     check(z.occupant(FG) == fg, "too-deep delete does not stop the running app (%d != %d)" % (z.occupant(FG), fg))
     # sh.busy() must be False (no busy section was opened)
     check(not sh.busy(), "too-deep delete leaves busy() False")
+    # Exactly at the limit: the delete goes through.
+    to_delete(sh, "deep8")
+    press(sh, A)
+    check(sh.mode == "launcher" and sh.reason == "Deleted deep8",
+          "a package DEPTH_MAX folders deep deletes (%r)" % sh.reason)
+    try:
+        os.stat("/system/apps/deep8")
+        gone = False
+    except OSError:
+        gone = True
+    check(gone, "the package folder at the depth limit is removed")
+    check(sh.catalog.get("deep8") is None, "scan() no longer lists deep8")
+
+def case_delete_case_fold_clear():
+    h.case("delete: clearing the selection folds case, as FAT compares names")
+    volume(BASE, selection=("COMBO", None))
+    sh = shell()
+    to_delete(sh, "combo")
+    press(sh, A)
+    check(sh.mode == "launcher" and sh.reason == "Deleted combo", "the package deletes (%r)" % sh.reason)
+    import zeniba_settings
+
+    s = zeniba_settings.load()
+    check(s["foreground"] is None,
+          "deleting combo clears the differently-cased saved foreground key (%r)" % (s,))
+    sh = shell()
+    check(sh.logged.has("boot selection foreground=None worker=None"),
+          "the next boot shows the key still cleared")
 
 
 def case_delete_failures():
@@ -526,6 +562,7 @@ case_delete_cancel_keys()
 case_delete_confirm()
 case_delete_busy()
 case_delete_default()
+case_delete_case_fold_clear()
 case_delete_too_deep()
 case_delete_failures()
 case_unreadable_file()
