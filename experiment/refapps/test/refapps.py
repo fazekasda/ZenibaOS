@@ -111,7 +111,67 @@ def case_offline():
     check(sh.svc is None or sh.svc.link == 0, "the link stays off")
 
 
+# A worker that opens one GET on EV_NET (0x4E10), reads it on EV_READABLE
+# (0x4E01) and records the result on EV_END (0x4E02).
+NETW = b"""OUT = {"code": None, "body": b"", "t": []}
+T = [None]
+
+
+def start(ctx):
+    pass
+
+
+def on_event(ctx, kind, arg):
+    if kind == 0x4E10:
+        import zeniba_net
+        OUT["t"].append(zeniba_net.ticks_ms())
+        T[0] = zeniba_net.open("https://example.com/")
+    elif kind == 0x4E01:
+        buf = bytearray(64)
+        n = T[0].readinto(buf)
+        OUT["body"] += bytes(buf[:n])
+    elif kind == 0x4E02:
+        OUT["code"] = T[0].result()
+        T[0].close()
+"""
+
+
+def case_facade():
+    h.case("netapi: zeniba_net arrives with EV_NET once the worker runs and the service exists")
+    files = dict(BASE)
+    files.update({"apps/netw/app.json": b'{"worker": "w.py"}', "apps/netw/w.py": NETW})
+    volume(files, selection=("clock", "netw"), wifi=WIFI)
+    dev.requests[:] = []
+    dev.HTTP.update(delay_ms=200, status=200, body=b"minutely ok")
+    sh = shell()
+    import zeniba_netapi as na
+
+    run(sh, 3000)
+    out = z.modules(WK)["w"].OUT
+    check(na.INJECTED == [z.occupant(WK)], "the worker got the facade once (%r)" % (na.INJECTED,))
+    check(len(out["t"]) == 1 and dev.requests and dev.requests[0] >= out["t"][0],
+          "no request before EV_NET (%r %r)" % (out["t"], dev.requests))
+    check(out["code"] is not None and out["code"][0] == 0 and out["body"] == b"minutely ok",
+          "the worker's transfer ends OK (%r)" % (out,))
+    check(len(dev.requests) == 1, "exactly one request (%r)" % (dev.requests,))
+
+
+def case_offline_no_facade():
+    h.case("clock-only boot offline: no facade handed out, no request")
+    files = dict(BASE)
+    files.update(REF)
+    volume(files, selection=("clock", None))
+    dev.requests[:] = []
+    sh = shell()
+    import zeniba_netapi as na
+
+    run(sh, 3000)
+    check(na.INJECTED == [] and dev.requests == [], "nothing handed out, nothing requested")
+
+
 case_attach()
 case_install()
 case_offline()
+case_facade()
+case_offline_no_facade()
 h.finish("refapps")

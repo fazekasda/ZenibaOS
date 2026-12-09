@@ -10,4 +10,8 @@ MUTANTS = (
        "    pass\n")],
      "rows in order",
      "zeniba_power.py"),
+    ("facade handed over without the start event",
+     [("    rc = sh.z.post(WORKER, p.gen, EV_NET, 0)\n", "    rc = 0\n")],
+     "the worker's transfer ends OK",
+     "zeniba_netapi.py"),
 )
