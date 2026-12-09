@@ -113,7 +113,75 @@ def case_clock():
     check(any(s.startswith("03:04:0") for s in seen), "the clock draws the new time (%r)" % (seen[:3],))
 
 
+def goto(sh, scr, name):
+    """DOWN until the entry called name is selected."""
+    for _ in range(len(scr.entries)):
+        if scr.entries[scr.sel][0] == name:
+            return True
+        press(sh, DOWN)
+    return scr.entries[scr.sel][0] == name
+
+
+def case_browse():
+    h.case("files: folders, sizes and pages inside the 160 x 120 panel; nothing written")
+    volume(BASE, selection=("clock", None), many=12)
+    sh = shell()
+    import zeniba_files as zf
+
+    drawn = []
+    per_frame = []
+    real_text, real_present = board.text, board.present
+
+    def text_spy(x, y, s, scale, color):
+        if sh.mode in ("files", "filesdel"):
+            drawn.append((x, y, s, scale))
+        return real_text(x, y, s, scale, color)
+
+    def present_spy(vsync=False):
+        if sh.mode in ("files", "filesdel"):
+            per_frame.append(len(board._state["texts"]))
+        return real_present(vsync)
+
+    board.text, board.present = text_spy, present_spy
+    try:
+        w0 = h.writes()
+        open_row(sh, "Files")
+        check(sh.mode == "files", "Files opens its screen (%r)" % sh.mode)
+        scr = sh.screens["files"][0]
+        check(scr.path == "/system" and goto(sh, scr, "apps"), "/system lists apps")
+        press(sh, A)
+        check(scr.path == "/system/apps", "A opens /system/apps (%r)" % scr.path)
+        want = [e[0] for e in scr.entries if e[0] != ".."]
+        seen = []
+        for _ in range(len(scr.entries)):
+            for s in board._frames("shell")[-1][2]:
+                seen.append(s[1:].rstrip("/"))
+            press(sh, DOWN)
+        missing = [n for n in want if n not in seen]
+        check(len(want) >= 21 and not missing,
+              "paging shows every package folder (%d, missing %r)" % (len(want), missing[:3]))
+        check(goto(sh, scr, "clock"), "clock listed")
+        press(sh, A)
+        check(goto(sh, scr, "main.py"), "main.py listed in clock/")
+        size = zf.size_text(len(shellkit.CLOCK))
+        lines = board._frames("shell")[-1][2]
+        check(any("main.py" in s and s.endswith(size) for s in lines), "a file shows its size %s (%r)" % (size, lines))
+        press(sh, A)
+        check(scr.message == "Read-only" and scr.path == "/system/apps/clock", "A on a file opens nothing")
+        press(sh, C)
+        check(scr.path == "/system/apps", "C goes up (%r)" % scr.path)
+        press(sh, HOME)
+        check(sh.mode == "launcher", "HOME leaves")
+        check(per_frame and max(per_frame) <= 13, "at most 13 lines per frame (%r)" % (max(per_frame or [0]),))
+        bad = [d for d in drawn if d[0] < 0 or d[1] < 0 or d[0] + len(d[2]) * 6 * d[3] > 160 or d[1] + 8 * d[3] > 120]
+        check(drawn and not bad, "every text line lies inside the 160 x 120 panel (%r)" % (bad[:2],))
+        check(h.writes() == w0, "browsing writes nothing")
+    finally:
+        board.text, board.present = real_text, real_present
+
+
 case_attach()
 case_boot_selectors()
 case_clock()
+case_browse()
 h.finish("setup")

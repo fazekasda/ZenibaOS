@@ -17,4 +17,8 @@ MUTANTS = (
        "            written, self.sel = save_selection(fg, self.sel[\"worker\"])\n")],
      "the boot log shows the saved pair",
      "zeniba_prefs.py"),
+    ("pages taller than the panel",
+     [("PAGE = 10\n", "PAGE = 13\n")],
+     "inside the 160 x 120 panel",
+     "zeniba_files.py"),
 )
