@@ -289,6 +289,29 @@ def case_worker_http_error():
         dev.HTTP["status"] = 200
 
 
+def case_worker_open_fails():
+    h.case("minutely: a failed open is reported and the next try waits a minute")
+    # shellkit.boot() pops and re-imports EXTRA, so bind and patch only
+    # after the boot: the Facade class the hand-over uses is this fresh one.
+    sh = boot_minutely()
+    import zeniba_netapi as na
+
+    def refuse(self, url, deadline_ms=0, idle_ms=0):
+        raise OSError(12)
+
+    orig = na.Facade.open
+    na.Facade.open = refuse
+    try:
+        run(sh, 3000)
+        w = worker_mod()
+        check(w.LATEST["seq"] >= 1 and w.LATEST["status"] == -1, "a failed open is reported as status -1 (%r)" % (w.LATEST,))
+        long_run(sh, 65000)
+        s = list(w.STARTS)
+        check(len(s) >= 2 and s[1] - s[0] >= 60000, "the next try starts a minute after the failed one (%r)" % (s,))
+    finally:
+        na.Facade.open = orig
+
+
 def case_ipc():
     h.case("minutely: the latest result over IPC, PEER_GONE after the worker stops")
     sh = boot_minutely(selection=("peek", "minutely"))
@@ -488,6 +511,7 @@ case_block()
 case_worker_timeout()
 case_worker_no_overlap()
 case_worker_http_error()
+case_worker_open_fails()
 case_ipc()
 case_blank()
 case_blank_foreground_dies()
