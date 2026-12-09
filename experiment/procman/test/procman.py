@@ -7,7 +7,7 @@
 # Prints "procman: ok".
 import shellkit
 from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, RUNNING, TICKER, UP, WK, board, check,  # noqa: F401
-                      h, last_shell_text, press, run, select, shell, stuck, volume, z)
+                      h, last_shell_text, press, run, select, shell, shell_frames, stuck, volume, z)
 
 # The boot unmounts the host root, so the shell cannot import a module from
 # <src> later: shellkit.boot() imports the names in EXTRA fresh, before that.
@@ -394,9 +394,32 @@ def case_measure_bound():
           % (pm.MEASURE[0]["gen"] if pm.MEASURE else None, pm.MEASURE[-1]["gen"] if pm.MEASURE else None))
 
 
+def case_notice_redraw():
+    h.case("processes: a notice redraws the Processes screen")
+    sh = boot_holder("ticker")
+    fg = z.occupant(FG)
+    open_procs(sh)
+    run(sh, 50)
+    check(not sh.dirty, "the Processes screen drew and is clean (dirty %r)" % sh.dirty)
+    n0 = len(shell_frames())
+    check(sh.stop_slot(FG, fg), "the foreground stop was requested")
+    run(sh, 50)
+    check(len(shell_frames()) > n0,
+          "a notice redraws the Processes screen (%d -> %d frames)" % (n0, len(shell_frames())))
+    check(sh.mode == "procs" and stops(sh, FG, fg), "the screen stays up after the notice (%r)" % sh.mode)
+    h.case("processes: a notice while the launcher is shown leaves it alone")
+    press(sh, HOME)
+    check(sh.mode == "launcher", "HOME returns to the launcher")
+    wk = z.occupant(WK)
+    check(sh.stop_slot(WK, wk), "the worker stop was requested")
+    run(sh, 50)
+    check(sh.mode == "launcher", "a notice while the launcher is shown keeps the launcher (%r)" % sh.mode)
+
+
 case_attach()
 case_display()
 case_stop()
+case_notice_redraw()
 case_latch()
 case_pause_resume()
 case_switch()

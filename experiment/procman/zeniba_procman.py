@@ -10,6 +10,10 @@
 #                    stop is expected and opens no error screen; stopping
 #                    a foreground also stops the worker it owns. A on a
 #                    held foreground resumes it with resume().
+#   on("notice")     a notice can change what the screen shows (a queued
+#                    count, a phase), so while the screen is up the hook
+#                    marks it dirty and the next loop step redraws it. Any
+#                    other mode ignores notices.
 #   on("home")       the one Home hook. U02 ships pause/resume: the
 #                    supervisor already holds the foreground when the hook
 #                    runs; the hook records memory and queue figures and
@@ -105,6 +109,15 @@ def home(sh, gen):
     return False
 
 
+def notice(sh, n):
+    """The "notice" hook: a STOPPED or STARTED notice changes what the
+    Processes screen shows. Mark it dirty so the shell redraws it on its
+    next step; in any other mode the notice is the launcher's, not this
+    screen's, and nothing happens here."""
+    if sh.mode == MODE:
+        sh.dirty = True
+
+
 def stop(sh, slot):
     """Stops the occupant of slot through the supervisor (stop_slot()).
     Returns the message to show."""
@@ -176,3 +189,4 @@ def attach(sh):
     sh.add_screen(MODE, _SCREEN)
     sh.add_row(ROW_PROCS, "Processes", _open, _detail)
     sh.on("home", lambda gen: home(sh, gen))
+    sh.on("notice", lambda n: notice(sh, n))

@@ -52,4 +52,9 @@ MUTANTS = (
        "            self.message = resume_held(sh)\n")],
      "Select FG to resume and keeps it held",
      "zeniba_procman.py"),
+    # Note 6 on PR #22: the Processes screen must redraw on notices.
+    ("N6: the notice hook not registered",
+     [("    sh.on(\"notice\", lambda n: notice(sh, n))\n", "    pass\n")],
+     "a notice redraws the Processes screen",
+     "zeniba_procman.py"),
 )
