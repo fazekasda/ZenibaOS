@@ -35,7 +35,7 @@ Owner files are not touched. An owner module with a name the firmware does not u
 | `PUBLIC_ROOT` | `/system` | The public FAT, read-write. The same mount point as stock 3.x, so a vendor volume's files keep their paths. | S03 |
 | `APPS_DIR` | `/system/apps` | One folder per package | S04 defines packages |
 | `ASSETS_DIR` | `/system/assets` | Shared assets | S04 defines loading |
-| `WIFI_FILE` | `/system/wifi.json` | The wearer's Wi-Fi configuration, editable over USB | S06 defines its schema and save API |
+| `WIFI_FILE` | `/system/wifi.json` | The wearer's Wi-Fi configuration, editable over USB | S06 defines its schema and save API ([saved network configuration](network-config.md)) |
 
 The canonical names match with FAT case semantics: the pinned FatFs looks names up case-insensitively, so a volume whose folders are `Apps` and `Assets`, `APPS` and `ASSETS` or any other mix of case already has the layout. The mount finds them by ASCII case folding, keeps their names as stored and writes nothing. `APPS_DIR` reaches the folder whatever its case. Two root entries that differ only in case cannot exist on a FAT volume, so finding them makes the volume `corrupt`.
 

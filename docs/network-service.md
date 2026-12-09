@@ -249,5 +249,5 @@ P08 runs the full lifecycle matrix on top of this image.
 - The handshake runs inside the first `send()`. mbedTLS performs each handshake step synchronously, so one `poll()` can take as long as one ECDSA operation. Only the bench can say how long that is.
 - Two TLS sessions at once is a guess at what the heap holds. P08 measures it.
 - Only HTTPS GET with `Content-Length` is supported. No redirects, chunked encoding, compression, IPv6 or client certificates.
-- One trust anchor, held in memory. Saved network settings and their file format are S06's work.
+- One trust anchor, held in memory. The [saved network configuration](network-config.md) (S06) stores the station credentials in `/system/wifi.json` and adds an explicit reconnect on top of `leave()` and `join()`. This page's service is unchanged by it.
 - The service runs in the system code of this experiment. Without a callback it delivers through `_zeniba.post()`. P08 added the operation-handle path: `open(..., callback=cb)` takes a `listen()` handle for the calling instance, `poll()` completes it with `signal()`, and a stale handle ends the transfer silently as a stale post does. The [lifecycle gate notes](lifecycle-gate.md#network-events-through-operation-handles) describe it. Neither path adds a hook to the shared runtime.
