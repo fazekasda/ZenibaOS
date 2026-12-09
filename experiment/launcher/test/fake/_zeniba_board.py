@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Host stand-in for the badge's _zeniba_board (experiment/lifecycle/c/
-# modzeniba_board.c) for the U01 shell fixtures. Same names, arguments and
-# return values. The framebuffer is a list of the strings drawn since the
+# modzeniba_board.c) for the U01 shell fixtures. The same public names as
+# its module table (test/fake_names.py checks them against the C source),
+# arguments and return values; what only a fixture uses is private
+# (_reset, _press, _frames, _state). The framebuffer is a list of the strings drawn since the
 # last full-screen fill; present() records it as a frame with the drawer
 # (the shell, or the instance bound by the _zeniba stand-in) and the
 # virtual time. Presses are scheduled by the fixture and returned by poll()
@@ -13,7 +15,7 @@
 # CR or LF too), raises ValueError otherwise, sets the clock from the
 # current virtual time on and returns the read-back status: 0, which also
 # clears an unset (oscillator-stop) status. The fixture can make the next
-# set fail with set_status.
+# set fail with _state["set_status"].
 import _zeniba
 
 WIDTH = 160
@@ -25,11 +27,11 @@ C = 0x04
 UP = 0x02
 DOWN = 0x01
 
-state = {}
+_state = {}
 
 
-def reset(rtc_status=0, display_status=0, base=(2026, 12, 9, 12, 0, 0)):
-    state.update(inits=0, rtc_status=rtc_status, display_status=display_status, base=_seconds(*base),
+def _reset(rtc_status=0, display_status=0, base=(2026, 12, 9, 12, 0, 0)):
+    _state.update(inits=0, rtc_status=rtc_status, display_status=display_status, base=_seconds(*base),
                  base_at=0, texts=[], frames=[], presses=[], polls=0, backlight=None, rtc_sets=[],
                  set_status=0)
 
@@ -70,12 +72,12 @@ def _civil(t):
     return (y, m, days + 1, rest // 3600, rest // 60 % 60, rest % 60, weekday)
 
 
-reset()
+_reset()
 
 
 def init():
-    state["inits"] += 1
-    return (state["rtc_status"], state["display_status"])
+    _state["inits"] += 1
+    return (_state["rtc_status"], _state["display_status"])
 
 
 def _who():
@@ -85,18 +87,18 @@ def _who():
 
 def fill(x, y, w, h, color):
     if x <= 0 and y <= 0 and x + w >= WIDTH and y + h >= HEIGHT:
-        state["texts"] = []
+        _state["texts"] = []
 
 
 def text(x, y, s, scale, color):
     if not 1 <= scale <= 8:
         raise ValueError("out of range")
-    state["texts"].append(s)
+    _state["texts"].append(s)
     return len(s) * 6 * scale
 
 
 def present(vsync=False):
-    state["frames"].append((_zeniba.ticks_ms(), _who(), list(state["texts"])))
+    _state["frames"].append((_zeniba._ticks_ms(), _who(), list(_state["texts"])))
     return 0
 
 
@@ -105,28 +107,28 @@ def ready():
 
 
 def backlight(level):
-    state["backlight"] = level
+    _state["backlight"] = level
 
 
-def press(mask, at=None):
+def _press(mask, at=None):
     """Schedules a press (and its release) for the next poll at or after
     virtual time `at`."""
-    state["presses"].append((_zeniba.ticks_ms() if at is None else at, mask))
+    _state["presses"].append((_zeniba._ticks_ms() if at is None else at, mask))
 
 
 def poll():
-    state["polls"] += 1
-    now = _zeniba.ticks_ms()
-    for i, (t, mask) in enumerate(state["presses"]):
+    _state["polls"] += 1
+    now = _zeniba._ticks_ms()
+    for i, (t, mask) in enumerate(_state["presses"]):
         if t <= now:
-            del state["presses"][i]
+            del _state["presses"][i]
             return (mask, mask, 0, now * 1000, now * 1000, 0, 0)
     return None
 
 
 def rtc():
-    t = state["base"] + (_zeniba.ticks_ms() - state["base_at"]) // 1000
-    return (state["rtc_status"], _civil(t))
+    t = _state["base"] + (_zeniba._ticks_ms() - _state["base_at"]) // 1000
+    return (_state["rtc_status"], _civil(t))
 
 
 def _parse(text):
@@ -148,12 +150,12 @@ def rtc_set(text):
     t = _parse(text)
     if t is None:
         raise ValueError("expected YYYY-MM-DD HH:MM:SS")
-    state["rtc_sets"].append((_zeniba.ticks_ms(), t))
-    st = state["set_status"]
+    _state["rtc_sets"].append((_zeniba._ticks_ms(), t))
+    st = _state["set_status"]
     if st == 0:
-        state["base"] = _seconds(*t)
-        state["base_at"] = _zeniba.ticks_ms()
-        state["rtc_status"] = 0
+        _state["base"] = _seconds(*t)
+        _state["base_at"] = _zeniba._ticks_ms()
+        _state["rtc_status"] = 0
     return st
 
 
@@ -162,13 +164,13 @@ def rgb(r, g, b):
 
 
 def stats():
-    return {"inits": state["inits"], "frames": len(state["frames"])}
+    return {"inits": _state["inits"], "frames": len(_state["frames"])}
 
 
 def mem():
     return (0, 0)
 
 
-def frames(who=None, since=0):
-    return [f for f in state["frames"] if f[0] >= since and (who is None or f[1] == who or
+def _frames(who=None, since=0):
+    return [f for f in _state["frames"] if f[0] >= since and (who is None or f[1] == who or
                                                              (isinstance(f[1], tuple) and f[1][0] == who))]

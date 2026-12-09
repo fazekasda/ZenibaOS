@@ -11,7 +11,8 @@
 #            launch is pending) is in firmware/runtime and so in every
 #            image. The build fails if the ELF or any UF2 block leaves its
 #            partition.
-# hostTests: run.py with two fixtures and their mutants on the pinned unix
+# hostTests: fake_names.py (each stand-in has exactly the public names of
+#            its C module's table), then run.py with two fixtures and their mutants on the pinned unix
 #            port with the S03 storage drivers, the S06 patch, the P05
 #            loader, the S05 _zeniba_disk with simulated hooks and the Rust
 #            supervisor (host build) behind the zeniba_sv_* functions:
@@ -145,6 +146,11 @@ let
         ../../firmware/runtime/zeniba_loader.c
         ../../firmware/runtime/zeniba_loader.h
         ../../firmware/runtime/tests/unix/zeniba
+        # fake_names.py reads the real module tables.
+        ../../firmware/runtime/zeniba_runtime.c
+        ../../firmware/runtime/zeniba_ipc_py.c
+        ../lifecycle/c/modzeniba_board.c
+        ../network-service/c/modzeniba_net.c
       ];
     };
     PYTHONDONTWRITEBYTECODE = 1;
@@ -182,7 +188,14 @@ let
       cp experiment/storage/test/fake/rp2.py "$fakes/rp2_s02.py"
       cp experiment/usbdisk/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py \
         experiment/volumes/test/fake/shadowlog.py experiment/launcher/test/fake/*.py "$fakes/"
-      : > test-log
+      # Each stand-in publishes exactly the names of the C module's table.
+      python3 -I experiment/launcher/test/fake_names.py \
+        experiment/launcher/test/fake/_zeniba.py=firmware/runtime/zeniba_runtime.c:zeniba_module_globals_table \
+        experiment/launcher/test/fake/zeniba_ipc.py=firmware/runtime/zeniba_ipc_py.c:zeniba_ipc_globals_table \
+        experiment/launcher/test/fake/_zeniba_board.py=experiment/lifecycle/c/modzeniba_board.c:zb_module_globals_table \
+        experiment/launcher/test/fake/_zeniba_net.py=experiment/network-service/c/modzeniba_net.c:zn_module_globals_table \
+        > test-log
+      cat test-log
       for pair in shell:mutants seams:seams_mutants; do
         fixture=''${pair%%:*}
         status=0

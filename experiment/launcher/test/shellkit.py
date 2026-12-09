@@ -241,12 +241,12 @@ def shell(held=0, disk=False):
     """Boots and runs main.py's zeniba_shell.main() up to its loop."""
     boot(disk)
     z._clear()
-    board.reset()
+    board._reset()
     dev.log[:] = []
-    _zeniba_net.inits[0] = 0
+    _zeniba_net._inits[0] = 0
     import zeniba_shell
 
-    zeniba_shell._ticks = z.ticks_ms
+    zeniba_shell._ticks = z._ticks_ms
     zeniba_shell._boot_buttons = lambda: held
     log = Log()
     sh = zeniba_shell.Shell(log=log, console=log)
@@ -276,7 +276,7 @@ def run(sh, ms):
 
 
 def press(sh, mask, steps=2):
-    board.press(mask)
+    board._press(mask)
     sh.loop(steps)
 
 
@@ -290,7 +290,7 @@ def select(sh, label):
 
 
 def shell_frames(since=0):
-    return [f[2] for f in board.frames("shell", since)]
+    return [f[2] for f in board._frames("shell", since)]
 
 
 def last_shell_text():
@@ -301,7 +301,7 @@ def last_shell_text():
 def clock_seconds(since=0, until=None):
     """Distinct times the clock drew from slot 0."""
     out = []
-    for t, who, texts in board.state["frames"]:
+    for t, who, texts in board._state["frames"]:
         if t < since or (until is not None and t > until) or not isinstance(who, tuple) or who[0] != FG:
             continue
         for s in texts:
@@ -327,12 +327,12 @@ def disk_boot():
     try:
         boot(True)
         z._clear()
-        board.reset()
+        board._reset()
         import zeniba_disk
         import zeniba_shell
 
         zeniba_disk._sleep = stop
-        zeniba_shell._ticks = z.ticks_ms
+        zeniba_shell._ticks = z._ticks_ms
         zeniba_shell._boot_buttons = lambda: 0
         s = zeniba_shell.Shell(log=Log())
         sh[0] = s

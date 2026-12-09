@@ -283,7 +283,7 @@ def case_extensions():
     import zeniba_packages as zp
 
     check(sh.launch(zp.find("ticker"), "worker"), "a worker starts while the notice hook raises")
-    t0 = z.ticks_ms()
+    t0 = z._ticks_ms()
     run(sh, 1100)
     check(sh.logged.has("notice hook of zeniba_procman raised") and sh.procs[WK] is not None
           and sh.procs[WK].pkg_id == "ticker" and z.phase(FG) == RUNNING and clock_seconds(since=t0),
@@ -330,13 +330,13 @@ def case_stop_slot():
     sh = shell()
     wk = z.occupant(WK)
     undo = stuck(WK)
-    t0 = z.ticks_ms()
+    t0 = z._ticks_ms()
     try:
         ok = sh.stop_slot(WK, wk)
     finally:
         undo()
-    check(not ok and z.occupant(WK) == wk and 3000 <= z.ticks_ms() - t0 <= 3100,
-          "stop_slot gives up after STOP_MS (%r, %d ms)" % (ok, z.ticks_ms() - t0))
+    check(not ok and z.occupant(WK) == wk and 3000 <= z._ticks_ms() - t0 <= 3100,
+          "stop_slot gives up after STOP_MS (%r, %d ms)" % (ok, z._ticks_ms() - t0))
     h.down()
 
 
@@ -433,7 +433,7 @@ def case_quiesce():
           "start_defaults: strictly higher generations (%d>%d, %d>%d)" % (nfg, fg, nwk, wk))
     check(sh.mode == "app" and sh.procs[FG].gen == nfg and sh.procs[WK].gen == nwk, "the defaults run")
     check(sh.svc is not None and len([e for e in dev.log if e[0] == "join"]) == joins + 1, "the network restarted")
-    t0 = z.ticks_ms()
+    t0 = z._ticks_ms()
     run(sh, 1200)
     check(sh.net_note == "up" and len(clock_seconds(since=t0)) >= 1,
           "link up again, clock ticking (%r %r)" % (sh.net_note, clock_seconds(since=t0)))
@@ -548,12 +548,12 @@ def case_ipc():
 
 def case_rtc():
     h.case("_zeniba_board.rtc_set")
-    board.reset(rtc_status=1)
+    board._reset(rtc_status=1)
     check(board.rtc()[0] == 1, "unset clock")
     check(board.rtc_set("2027-01-02 03:04:05") == 0, "set")
     st, t = board.rtc()
     check(st == 0 and t == (2027, 1, 2, 3, 4, 5, 6), "read back with its weekday (%r)" % (t,))
-    z.advance(86400 * 1000 + 1000)
+    z._advance(86400 * 1000 + 1000)
     check(board.rtc()[1][:6] == (2027, 1, 3, 3, 4, 6), "the date rolls over (%r)" % (board.rtc()[1],))
     check(board.rtc_set("2028-02-29T23:59:59\n") == 0 and board.rtc()[1][:3] == (2028, 2, 29), "T and a newline")
     for bad in ("2027-02-29 00:00:00", "2100-01-01 00:00:00", "2027-13-01 00:00:00", "2027-01-01 24:00:00",
@@ -563,7 +563,7 @@ def case_rtc():
             check(False, "accepted %r" % bad)
         except ValueError:
             pass
-    check(len(board.state["rtc_sets"]) == 2, "malformed times are refused")
+    check(len(board._state["rtc_sets"]) == 2, "malformed times are refused")
 
 
 case_extensions()

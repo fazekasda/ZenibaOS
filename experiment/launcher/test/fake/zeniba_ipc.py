@@ -2,8 +2,9 @@
 #
 # Host stand-in for the badge's zeniba_ipc module (task S01,
 # firmware/runtime/zeniba_ipc.c and zeniba_ipc_py.c; docs/ipc.md) for the
-# shell fixtures of U01 and the tasks that build on it. Same calls, constants,
-# limits and statuses:
+# shell fixtures of U01 and the tasks that build on it. The same public
+# names as the C module's table (test/fake_names.py checks them against
+# zeniba_ipc_py.c), with its limits and statuses:
 #
 #   register(name, handler) -> OK or BUSY; RuntimeError on a second register
 #   unregister() -> bool; unanswered requests end with PEER_GONE
@@ -44,7 +45,8 @@ BUSY = -2
 LIMIT = -3
 TIMEOUT = -4
 PEER_GONE = -5
-STALE = -6
+# Internal to zeniba_ipc.c, not in the module table.
+_STALE = -6
 
 MSG_MAX = 512
 NEST_MAX = 8
@@ -53,7 +55,7 @@ QUEUE_DEPTH = 4
 NAME_MAX = 16
 TIMEOUT_DEFAULT_MS = 2000
 TIMEOUT_MAX_MS = 60000
-RECORDS = 8
+_RECORDS = 8
 
 # _zeniba.stats()["ipc"] order (zi_stats_t).
 (_REGISTERED, _UNREGISTERED, _REQUESTS, _TAKEN, _REPLIES, _RESULTS, _TIMEOUTS, _PEER_GONE, _MISSING, _BUSY,
@@ -145,7 +147,7 @@ def _copy(v):
 
 
 def _now():
-    return _z.ticks_ms()
+    return _z._ticks_ms()
 
 
 def _bound():
@@ -350,7 +352,7 @@ def request(service, value, callback, timeout_ms=TIMEOUT_DEFAULT_MS):
     if len(_records(client)) >= OUTSTANDING:
         _count(_LIMIT)
         return LIMIT
-    if len(reg["queue"]) >= QUEUE_DEPTH or len(_records()) >= RECORDS:
+    if len(reg["queue"]) >= QUEUE_DEPTH or len(_records()) >= _RECORDS:
         _count(_BUSY)
         return BUSY
     rid = _st["rid"]

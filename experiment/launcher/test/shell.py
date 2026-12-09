@@ -194,7 +194,7 @@ def case_listing():
         if not select(sh, "app%02d" % i):
             continue
         press(sh, A)
-        frames = [f for f in board.state["frames"] if isinstance(f[1], tuple) and f[1][0] == FG]
+        frames = [f for f in board._state["frames"] if isinstance(f[1], tuple) and f[1][0] == FG]
         if sh.mode == "app" and frames and "APP %02d" % i in frames[-1][2]:
             ok += 1
         press(sh, HOME)
@@ -255,7 +255,7 @@ def case_recovery_disk():
     check(sh is not None and sh.mode == "disk", "disk screen")
     check("USB DISK MODE" in last_shell_text(), "drawn")
     check(zdc.state() == zdc.EXPORTED, "the public volume is exported")
-    check(z._s["inits"] == 0 and board.state["inits"] == 1, "no runtime, display only")
+    check(z._s["inits"] == 0 and board._state["inits"] == 1, "no runtime, display only")
     h.down()
 
 
@@ -305,7 +305,7 @@ def case_network():
     join = [e[1] for e in dev.log if e[0] == "join"]
     check(fg is not None and port and join and port[0] >= fg and join[0] >= fg,
           "service created and join started after the foreground ran (fg %r port %r join %r)" % (fg, port, join))
-    check(_zeniba_net.inits[0] == 1, "the network stack initialised once")
+    check(_zeniba_net._inits[0] == 1, "the network stack initialised once")
     check(at(sh, "net_joining") is not None and sh.net_note == "joining", "joining")
     check(sh.logged.lines.index([s for s in sh.logged.lines if "boot selection" in s][0]) <
           sh.logged.lines.index([s for s in sh.logged.lines if "foreground clock launched" in s][0]),
