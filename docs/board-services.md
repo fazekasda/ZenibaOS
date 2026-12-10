@@ -204,7 +204,7 @@ Build `nix build .#tufty2350-reference` and flash `result/tufty2350-reference.uf
 | Function | Step | Pass |
 | --- | --- | --- |
 | Display | Stock launcher appears | Readable image, correct colors and orientation |
-| Buttons | `mpremote exec "from machine import Pin; print([Pin.board.BUTTON_A.value(), Pin.board.BUTTON_HOME.value()])"` while holding A | `[0, 1]` |
+| Buttons | `mpremote exec "from machine import Pin; a = Pin(Pin.board.BUTTON_A, Pin.IN, Pin.PULL_UP); h = Pin(Pin.board.BUTTON_HOME, Pin.IN, Pin.PULL_UP); print([a.value(), h.value()])"` while holding A | `[0, 1]`. Configure the pins as inputs first: after Ctrl-C stops the stock launcher, `Pin.board.BUTTON_A.value()` alone read 1 throughout every press on the retail badge (10 December 2026) |
 | RTC | `mpremote exec "from machine import I2C; from pcf85063a import PCF85063A; print(PCF85063A(I2C()).datetime())"` twice, 5 s apart | Seconds advance |
 | PSRAM | `mpremote exec "import gc; print(gc.mem_free())"` | Several MB free, since the GC heap is in PSRAM |
 | Wi-Fi | `mpremote exec "import network; w=network.WLAN(network.STA_IF); w.active(True); print(w.scan())"`, then connect to the test network | Networks listed, `w.isconnected()` true |

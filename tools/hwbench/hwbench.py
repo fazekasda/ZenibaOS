@@ -10,6 +10,8 @@
                                          record the operator's result for the
                                          pending manual step, then continue
     hwbench.py skip ID --note TEXT       record a step as skipped
+    hwbench.py record ID --verdict V --note TEXT [--value K=V ...] [--attach FILE ...]
+                                         record a step run by hand
     hwbench.py status                    the session, the pending step, the mux
     hwbench.py report                    the session as Markdown on stdout
     hwbench.py photo NAME                attach a webcam frame (HWBENCH_CAMERA)
@@ -484,6 +486,23 @@ def cmd_skip(args):
     return rc if args.no_continue else _continue(ctx, args.id, rc)
 
 
+def cmd_record(args):
+    """Records a step the operator or the agent ran by hand, with its
+    evidence, and moves the phase on past it."""
+    ctx = Ctx(open_session(), repo_root())
+    step = phases.find_step(args.id)
+    state = ctx.session.get_state()
+    if state.get("pending") and state["pending"]["id"] != args.id:
+        raise SystemExit("step %s is pending; finish it first" % state["pending"]["id"])
+    files = [ctx.session.attach(a) for a in args.attach or []]
+    _record(ctx, step, args.verdict, note=args.note, data=_values(args.value), attachments=files,
+            started=time.time())
+    ctx.session.set_state({"phase": step.phase, "next": step.id})
+    if args.verdict in ("pass", "skip", "info"):
+        _advance(ctx, step)
+    return EXIT_DONE if args.verdict != "fail" else EXIT_FAIL
+
+
 def cmd_status(args):
     s = open_session()
     print("session  %s" % s.path)
@@ -547,6 +566,13 @@ def main(argv=None):
     p.add_argument("--note", required=True)
     p.add_argument("--no-continue", action="store_true")
     p.set_defaults(fn=cmd_skip)
+    p = sub.add_parser("record", help="record a step run by hand, with its evidence")
+    p.add_argument("id")
+    p.add_argument("--verdict", required=True, choices=("pass", "fail", "skip", "info"))
+    p.add_argument("--note", required=True)
+    p.add_argument("--value", action="append")
+    p.add_argument("--attach", action="append")
+    p.set_defaults(fn=cmd_record)
     p = sub.add_parser("status")
     p.set_defaults(fn=cmd_status)
     p = sub.add_parser("report")

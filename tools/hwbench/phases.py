@@ -738,7 +738,7 @@ PHASES = {
         Step("H1.07", "Set both clocks to UTC and check them", action=h1_clocks, gates=("P02 RTC",)),
         Step("H1.08", "Stock Wi-Fi: scan and join the hotspot", action=h1_stock_checks, gates=("P02 Wi-Fi",)),
         Step("H1.09", "Stock button read", "manual",
-             instruction="Hold A and keep holding it until the step is recorded; answer done while holding.",
+             instruction="Answer done first; then, within 15 s, press and hold A for about 3 s.",
              screen="Any", after=lambda ctx: _buttons_held(ctx), gates=("P02 buttons",)),
     ],
     "H2": [
@@ -966,11 +966,27 @@ def _boot_rom_seen():
 
 
 def _buttons_held(ctx):
+    """Samples A and HOME for 20 s; passes once A reads pressed (0) while
+    HOME reads released (1)."""
     b = badge_ready(ctx)
-    out = b.run("from machine import Pin\nprint([Pin.board.BUTTON_A.value(), Pin.board.BUTTON_HOME.value()])")
-    if "[0, 1]" not in out:
-        raise StepError("expected [0, 1] with A held, got %s" % out.strip())
-    return {"buttons": out.strip()}
+    code = (
+        "from machine import Pin\nimport time\n"
+        "a = Pin(Pin.board.BUTTON_A, Pin.IN, Pin.PULL_UP)\n"
+        "h = Pin(Pin.board.BUTTON_HOME, Pin.IN, Pin.PULL_UP)\n"
+        "seen = None\nn = 0\nt = time.ticks_ms()\n"
+        "while time.ticks_diff(time.ticks_ms(), t) < 20000:\n"
+        "    v = [a.value(), h.value()]\n"
+        "    n += 1\n"
+        "    if v == [0, 1]:\n"
+        "        seen = time.ticks_diff(time.ticks_ms(), t)\n"
+        "        break\n"
+        "    time.sleep_ms(20)\n"
+        "print('BUTTONS', seen, n)\n"
+    )
+    out = b.run(code, timeout=40).strip().splitlines()[-1]
+    if "None" in out:
+        raise StepError("A never read pressed with HOME released in 20 s: %s" % out)
+    return {"buttons": out}
 
 
 def _boardtest_time(ctx):
