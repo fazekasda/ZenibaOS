@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Host mock of the Pico SDK GPIO calls src/input.c uses. test/input_tests.c
-// implements them against simulated pin levels and edge latch registers.
+// Host mock of the Pico SDK GPIO calls src/input.c and src/display.c use.
+// test/input_tests.c implements them against simulated pin levels and edge
+// latch registers, test/display_tests.c against the TE pin.
 #pragma once
 
 #include "hardware/irq.h"
@@ -13,12 +14,16 @@ typedef unsigned int uint;
 typedef void (*irq_handler_t)(void);
 
 #define GPIO_IN false
+#define GPIO_OUT true
+#define GPIO_FUNC_PWM 4
 #define GPIO_IRQ_EDGE_FALL 0x4u
 #define GPIO_IRQ_EDGE_RISE 0x8u
 
 void gpio_init(uint pin);
 void gpio_set_dir(uint pin, bool out);
 void gpio_pull_up(uint pin);
+void gpio_put(uint pin, bool high);
+void gpio_set_function(uint pin, int function);
 bool gpio_get(uint pin);
 uint32_t gpio_get_all(void);
 uint32_t gpio_get_irq_event_mask(uint pin);

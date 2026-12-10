@@ -8,9 +8,9 @@ This plan turns the open hardware gates of the V1 candidate into recorded runs o
 
 | Item | Value |
 | --- | --- |
-| Candidate | `tufty2350-v1-candidate`, UF2 sha256 `9db8911c46d10a0b25a6c6be0b1912f35e354e1713de92a8ecf939b8d97def7d`, built from commit `f36acf8`, which adds fixes HF1 to HF5; see [hardware fixes](v1-hardware-fixes.md) and [V1 qualification](v1-qualification.md#the-candidate) |
-| P08 image | `tufty2350-p08-lifecycle`, UF2 sha256 `e5cc64e367fb15254988cd044894c1d67eef50690adffe6456bdfa9315aadf3d` |
-| Board test image | `tufty2350-boardtest`, UF2 sha256 `d10a79ff318e71f8076c9a8a79a97992d9ac66b90598d18715ae78dde22932ec` |
+| Candidate | `tufty2350-v1-candidate`, UF2 sha256 `3a0ba78203ba54ed2962b008a45fb75d4107becdf76d4d530a06b6b5b673d783`, built from commit `3e4b897`, which adds fixes HF1 to HF6; see [hardware fixes](v1-hardware-fixes.md) and [V1 qualification](v1-qualification.md#the-candidate) |
+| P08 image | `tufty2350-p08-lifecycle`, UF2 sha256 `377ccbec0dc7d8791ef2b7388dbefa04973afb838d631eea27770e0b41df6dc0` |
+| Board test image | `tufty2350-boardtest`, UF2 sha256 `cb83890442892f1b5bdae520a299b2efc23512794b267f5210a06b024d05c807` |
 | Stock firmware for restore | `tufty2350-reference` (`tufty2350-reference.uf2`, sha256 `f122e00d79a3d070e8f0579f63c79684aa02bcd6a87b77583e92bba6af99e6bc`) and its `with-filesystem` variant |
 
 Session 1 ran the earlier candidate, UF2 sha256 `608c9f18…ab138`, built from `main` at `9b4b603`; its evidence records those digests.

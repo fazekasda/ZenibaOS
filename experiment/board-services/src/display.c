@@ -274,6 +274,12 @@ static void panel_init(void) {
 
 zb_display_status_t zb_display_init(void) {
     if (state != STATE_UNINIT) {
+        // A MicroPython soft reset stops every PWM slice (machine_pwm_deinit_all
+        // in ports/rp2/machine_pwm.c), which freezes the backlight pin high or
+        // low. Start the slice again at the boot level: an app may have left
+        // the panel dark. The rest of the display survives the reset.
+        pwm_set_enabled(pwm_gpio_to_slice_num(PIN_BL), true);
+        zb_display_set_backlight(BACKLIGHT_DEFAULT);
         return ZB_DISPLAY_OK;
     }
     // The block's GPIO window must cover GPIO32..39. Setting the base fails
@@ -330,12 +336,15 @@ zb_display_status_t zb_display_init(void) {
 
     // Interrupts are shared with other owners: DMA_IRQ_1 for the channel,
     // IO_IRQ_BANK0 for TE through a raw handler that touches only GPIO21, as
-    // CYW43 does for GPIO24.
+    // CYW43 does for GPIO24. MicroPython's machine_pin handler acknowledges
+    // every pin's edges, so the TE handler must run ahead of it, as the button
+    // handler does (src/input.c).
     dma_irqn_acknowledge_channel(DISPLAY_DMA_IRQ_INDEX, (uint)dma_channel);
     irq_add_shared_handler(DMA_IRQ_1, display_dma_irq, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
     dma_irqn_set_channel_enabled(DISPLAY_DMA_IRQ_INDEX, (uint)dma_channel, true);
     irq_set_enabled(DMA_IRQ_1, true);
-    gpio_add_raw_irq_handler_masked(1u << PIN_TE, display_te_irq);
+    gpio_add_raw_irq_handler_with_order_priority_masked(1u << PIN_TE, display_te_irq,
+                                                        PICO_SHARED_IRQ_HANDLER_HIGHEST_ORDER_PRIORITY);
     irq_set_enabled(IO_IRQ_BANK0, true);
 
     resources = (zb_display_resources_t){

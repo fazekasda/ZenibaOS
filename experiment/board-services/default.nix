@@ -90,6 +90,11 @@ let
           -fno-sanitize-recover=all -Iinclude -Itest/mock src/buttons.c test/input_tests.c \
           -o input_tests
         ./input_tests >> test-log
+        # What src/display.c keeps across a soft reset, against the same mocks.
+        cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function $opt -fsanitize=address,undefined \
+          -fno-sanitize-recover=all -Iinclude -Itest/mock src/frame.c test/display_tests.c -lm \
+          -o display_tests
+        ./display_tests >> test-log
       done
       runHook postBuild
     '';
