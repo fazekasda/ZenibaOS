@@ -35,4 +35,8 @@ MUTANTS = (
      [("        clear_selection(pkg_id)\n", "        pass\n")],
      "the saved worker is cleared",
      "zeniba_files.py"),
+    ("a foreground that fails is not reported",
+     [("            elif reason != REPLACED:\n", "            elif False:\n")],
+     "the broken clock returns to the launcher with the reason",
+     "zeniba_shell.py"),
 )

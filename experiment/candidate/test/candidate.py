@@ -344,10 +344,45 @@ def goto(sh, scr, name):
     return False
 
 
+# A copy that stopped halfway: the clock without its last lines, which
+# leaves start() calling a name that is not defined yet.
+def broken_clock():
+    src = REF["apps/clock/main.py"]
+    return src[:src.index(b"def tick(")] + b"\n\ndef start(ctx):\n    draw()\n    tick_later()\n"
+
+
+def workflow_repair(sh):
+    stage("workflow: an interrupted copy breaks the clock")
+    usb_copy(sh, {"apps/clock/main.py": broken_clock()})
+    sh = boot_once()
+    text = last_shell_text()
+    check(sh.mode == "launcher" and "clock failed to start" in text,
+          "the broken clock returns to the launcher with the reason (%r)" % text)
+    check(z.occupant(FG) == 0, "the foreground slot is free")
+    labels = [i.label for i in sh.items]
+    check("USB disk mode" in labels and "Storage and recovery" in labels, "disk mode and recovery stay listed")
+    stage("workflow: the recovery gesture starts nothing")
+    sh = boot_once(held=C)
+    check(sh.mode == "recovery" and z._s["inits"] == 0 and not dev.log,
+          "C held at start: recovery, nothing started, no radio")
+    check(sh.extensions == [], "a recovery boot attaches no extension (%r)" % (sh.extensions,))
+    stage("workflow: copying the clock again repairs it")
+    sh = boot_once()
+    usb_copy(sh, {"apps/clock/main.py": REF["apps/clock/main.py"]})
+    sh = boot_once()
+    t0 = z._ticks_ms()
+    run(sh, 2100)
+    check(sh.mode == "app" and z.phase(FG) == RUNNING, "the repaired clock boots as the default")
+    check(len(clock_seconds(since=t0)) >= 2, "the repaired clock draws the time")
+    with open("/system/apps/clock/main.py", "rb") as f:
+        check(f.read() == REF["apps/clock/main.py"], "the repaired clock is byte-identical")
+
+
 case_attach()
 case_coexist()
 case_routing()
 sh = workflow_install()
 sh = workflow_home_stop(sh)
 sh = workflow_delete(sh)
+workflow_repair(sh)
 h.finish("candidate")
