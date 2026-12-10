@@ -510,5 +510,16 @@ class TreeTest(unittest.TestCase):
             self.assertEqual(f.read(), b"print(1)")
 
 
+class SerialCaseTest(unittest.TestCase):
+    def test_glob_matches_both_cases(self):
+        import fnmatch
+
+        g = devices.serial_glob("49a88fae7ca2f00b")
+        for name in ("usb-Pimoroni_Pimoroni_Tufty_2350_MicroPython_49a88fae7ca2f00b-if00",
+                     "usb-Raspberry_Pi_Pico_49A88FAE7CA2F00B-if00"):
+            self.assertTrue(fnmatch.fnmatchcase("/dev/serial/by-id/" + name, g), name)
+        self.assertFalse(fnmatch.fnmatchcase("/dev/serial/by-id/usb-X_49a88fae7ca2f00c-if00", g))
+
+
 if __name__ == "__main__":
     unittest.main()

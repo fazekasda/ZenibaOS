@@ -37,6 +37,13 @@ def usb_serial(path):
     return m.group(1) if m else None
 
 
+def serial_glob(serial, byid_dir="/dev/serial/by-id"):
+    """A glob for the badge's CDC port under any image: the serial number
+    matched without regard to case."""
+    cls = "".join("[%s%s]" % (c.lower(), c.upper()) if c.isalpha() else c for c in serial)
+    return "%s/usb-*_%s-if00" % (byid_dir, cls)
+
+
 def find_serial_ports(byid_dir="/dev/serial/by-id", serial=None):
     """Sorted list of full paths in ``byid_dir`` whose names end with
     ``-if00``, filtered by ``serial`` when given. Missing directory -> []."""
@@ -48,7 +55,7 @@ def find_serial_ports(byid_dir="/dev/serial/by-id", serial=None):
     for name in names:
         if not name.endswith("-if00"):
             continue
-        if serial is not None and usb_serial(name) != serial:
+        if serial is not None and (usb_serial(name) or "").lower() != serial.lower():
             continue
         out.append(os.path.join(byid_dir, name))
     return sorted(out)
@@ -111,7 +118,9 @@ def find_volume(tree, serial=None):
         disk = dev if "parent" not in dev or dev["parent"] is None else dev["parent"]
         if disk.get("tran") != "usb":
             continue
-        if serial is not None and disk.get("serial") != serial:
+        # Images differ in the case of the same serial: stock MicroPython
+        # reports 49a88fae..., the pico-sdk board test 49A88FAE....
+        if serial is not None and (disk.get("serial") or "").lower() != serial.lower():
             continue
         candidates.append(dev)
     if not candidates:
