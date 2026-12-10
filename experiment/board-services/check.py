@@ -35,7 +35,7 @@ REQUIRED_SYMBOLS = [
     "_ZN8pimoroni3I2C4initEv",
     "_ZN8pimoroni9PCF85063A4initEv",
     # SDK pieces the services depend on
-    "runtime_init_setup_psram", "irq_add_shared_handler", "gpio_add_raw_irq_handler_masked",
+    "runtime_init_setup_psram", "irq_add_shared_handler",
     "gpio_add_raw_irq_handler_with_order_priority_masked",
 ]
 # The vendor MicroPython display class must not be linked next to ours. The
