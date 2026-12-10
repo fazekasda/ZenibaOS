@@ -6,12 +6,12 @@ No hardware operation was performed for U05: no badge was flashed, run or measur
 
 ## The candidate
 
-The candidate is the image built at commit `e9e6ee4`, on base `origin/main` at `5e7ad45`. Every commit of this branch from step 6 on builds the same UF2, because the later steps change docs only.
+The candidate is the image built at commit `e9e6ee4`, on base `origin/main` at `5e7ad45`. Later commits on this branch change only docs and the audit, which is not part of the image, so the image is the same. The artifact audit confirms the digest is unchanged at the PR head.
 
 | Item | Value |
 | --- | --- |
 | Package | `tufty2350-v1-candidate` |
-| Built from commit | `e9e6ee4` (short SHA of START), on base `origin/main` at `5e7ad45` |
+| Built from commit | `e9e6ee4`, on base `origin/main` at `5e7ad45` |
 | UF2 sha256 | `2b9b1f74ca62e8b9d4ecc1e32516eefc525e8285776d42913932f46a752a1fe7` |
 | UF2 size | 3,159,552 bytes |
 | Board name string | `Pimoroni Tufty 2350 (ZenibaOS V1 candidate)` |
@@ -30,18 +30,18 @@ The reference apps are not frozen. Packages are discovered as folders under `/sy
 
 ## Integrated host evidence
 
-`experiment/candidate/test/candidate.py` is a fixture on U04's unix port. It attaches all five shell extensions together in the `EXTENSIONS` order, puts the reference apps from `apps/` on the public volume, and runs the wearer workflow on that one volume across reboots: install over USB, eject, choose and boot the defaults, Home, inspect and stop the worker, delete its package, then break the clock with an interrupted copy and repair it with the recovery gesture and a fresh copy.
+`experiment/candidate/test/candidate.py` is a fixture on U04's unix port. It attaches all five shell extensions together in the `EXTENSIONS` order, puts the reference apps from `apps/` on the public volume, and runs the wearer workflow on that one volume across reboots: install over USB, eject, choose and boot the defaults, Home, inspect and stop the worker, delete its package, then break the clock with an interrupted copy, confirm that the recovery gesture starts nothing, and repair it with a fresh copy over USB.
 
 | Stage | What it shows |
 | --- | --- |
 | attach: all five extensions attach in EXTENSIONS order; rows in order | Every extension attaches, in the `EXTENSIONS` order, and the launcher rows come out in the fixed order |
 | coexist: reserved row ranges, one home claimant, distinct screens | Each extension's rows lie in its reserved range, exactly one module claims Home, and no two extensions share a screen |
 | coexist: every stop an extension makes goes through the shell | A stop an extension makes is routed through the shell's expect() path, not past it |
-| workflow: install over USB, eject, choose and boot the defaults | A USB install of the two apps, an eject, and the first boot choose and start the saved defaults |
+| workflow: install over USB, eject, choose and boot the defaults | A USB install of the two apps, an eject, and the first boot choosing and starting the saved defaults |
 | workflow: Boot apps saves clock and minutely | Boot apps saves the clock as foreground and minutely as worker |
 | workflow: the reboot starts the defaults | A reboot starts both saved defaults without further input |
-| workflow: Home holds the clock and opens the launcher | Home holds the clock, stops the worker and opens the launcher |
-| workflow: Processes shows both slots and stops the worker | Processes lists both slots and stops the worker through the shell |
+| workflow: Home holds the clock and opens the launcher | Home holds the clock and opens the launcher; the worker keeps running |
+| workflow: Processes shows both slots and the worker stop | Processes lists both slots and stops its worker through the shell |
 | workflow: Files deletes the minutely package | Files deletes the minutely package from the volume |
 | workflow: the next boot starts the clock alone | The next boot starts the clock alone, with no worker |
 | workflow: an interrupted copy breaks the clock | An interrupted copy of the clock package breaks the foreground |
@@ -135,6 +135,8 @@ Every earlier task left gates open until an authorized run on a retail badge rec
 | Task | Where | Open items | Summary |
 | --- | --- | --- | --- |
 | P02 | [board-services](board-services.md#open-hardware-gates) | 10 | Display, buttons, RTC, PSRAM and Wi-Fi behavior on a backed-up badge: correct picture, TE polarity, frame time, button latency during transfers, RTC across battery removal, PSRAM tests, core resources and display with radio together. |
+| P04 | [threaded-vm](threaded-vm.md#bench-procedure) | 11 | The P04 experiment's eleven phases on a retail badge: core 1 start and stop against forced collections, 40 rapid thread launches, allocation under a 1 ms timer interrupt, raised failures and owner-stopped notices in both slots, a late drain after a 3 s sleep, socket churn with finalisers, and the stack, heap and collection limits. |
+| P05 | [instance-loader](instance-loader.md#bench-procedure) | 6 | The P05 experiment's six phases on a retail badge: per-instance package files and refused escaping names, tree imports on both cores with rollback, twenty foreground replacements against a growing worker, cancelled and stale operations, a start-failed stop, and cleanup that leaves the badge's files alone. |
 | P07 | [network-service](network-service.md#open-hardware-gates) | 5 | No part of P07 has run on a badge: CYW43 association and rejoin, DNS through `_zeniba_net`, certificate rejection on an unset clock, handshake blocking of core 0, and the heap cost of two TLS sessions. |
 | P08 | [lifecycle-gate](lifecycle-gate.md#open-hardware-gates) | 5 | P08's whole acceptance is a hardware gate: the `replace` timeline on one monotonic clock, the controls, display with buttons and radio in one image, radio poll gaps, and SRAM and PSRAM under combined load, with two instrument questions left open even after a pass. |
 | S01 | [ipc](ipc.md#on-device-steps-deferred) | 5 | The deferred on-device steps: flash the identified candidate, register a worker and foreground pair, record IPC stats and endings, press Home with requests outstanding, and compare memory peaks against P08. |
