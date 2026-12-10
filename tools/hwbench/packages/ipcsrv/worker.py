@@ -46,3 +46,9 @@ def start(ctx):
         z.after(2000, flush, 2000)
     except Exception as e:
         print("IPCSRV error %r" % (e,))
+
+
+def on_event(ctx, kind, arg):
+    # The shell posts EV_NET once Wi-Fi is up. An instance without on_event is
+    # stopped by its first event (AttributeError).
+    pass
