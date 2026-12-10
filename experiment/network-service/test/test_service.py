@@ -946,7 +946,7 @@ class ServiceTests(unittest.TestCase):
         # line with no LF yet is still waiting for more.
         t = self.framing(self.CHUNKED_HEAD, (b"5;" + b"a" * 63,))
         self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 0))
-        # The same 65 bytes across two reads, then one more byte: the
+        # The same 65 bytes in one read, then one more byte in a second read: the
         # 66th byte ends the line, and the transfer with protocol 13.
         t = self.framing(self.CHUNKED_HEAD, (b"5;" + b"a" * 63, b"a"))
         self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 13))

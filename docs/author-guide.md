@@ -356,7 +356,7 @@ A guest can start only its own package's worker. References 1 and 2 name an empt
 | Network buffer per transfer | 1,024 bytes | design limit |
 | Network deadlines | 60,000 ms overall, 15,000 ms idle | design limit |
 | Trust anchor `/system/ca.der` | 4,096 bytes | design limit |
-| Firmware partition use | 1,579,368 bytes used, 517,784 bytes free | image figure |
+| Firmware partition use | 1,582,192 bytes used, 514,960 bytes free | image figure |
 | Static SRAM | 229,976 bytes | image figure |
 | Button-to-pixel latency | not measured | not measured |
 | Callback duration | not measured | not measured |

@@ -1,6 +1,6 @@
 # Fixes for the V1 hardware findings
 
-[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. Nothing here is implemented yet; the maintainer will fix them in a dedicated session and then repeat the affected runs.
+[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented on `v1/hw-validation`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Each one's hardware re-check, listed in its section, is still open.
 
 Each task below follows the shape of the [implementation plan](v1-implementation-plan.md): one reviewable PR, host tests that fail before the change and pass after it, and the hardware steps that must pass again on the rebuilt image. HF1 to HF3 block hardware gates; HF4 is legibility. They touch different files and can land in any order.
 
@@ -88,5 +88,5 @@ Two procedure points stay open for the next session:
 
 The fixes change the candidate's UF2 digest. Before the next bench session:
 
-1. Rebuild, record the new digests in `docs/v1-qualification.md`, `docs/v1-bench.md` and `IMAGES` in `tools/hwbench/phases.py`, and run `nix flake check`.
+1. Rebuild, record the new digests in `docs/v1-qualification.md`, `docs/v1-bench.md` and `IMAGES` in `tools/hwbench/phases.py`, and run `nix flake check`. Done on 10 December 2026: the rebuilt candidate's UF2 sha256 is `ebd3ddc000666528e9f3d9fdeeabdef0a383bbad6e184f2dcb64a2553c3e2dfb`.
 2. Repeat on the badge: H0.01, the REPL tap test, H3 (all four P08 runs), H4.01, H5.03 and H5.04, then continue with H6 to H9.
