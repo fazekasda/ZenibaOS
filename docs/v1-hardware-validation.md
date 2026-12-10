@@ -2,7 +2,7 @@
 
 This plan turns the open hardware gates of the V1 candidate into recorded runs on one retail Tufty 2350. It orders the runs so that each one depends only on runs already passed, says which steps a person must do, and names the evidence each step leaves. [`tools/hwbench`](../tools/hwbench/README.md) runs the host side of every step and stops for the operator at the manual ones.
 
-Nothing here has run yet. The result of each run goes into a separate evidence document and PR, as the [implementation plan](v1-implementation-plan.md#dispatch-and-evidence) requires.
+Session 1 (10 December 2026) ran H0 to H5; its results and findings are in [evidence/v1-hw-session-1.md](evidence/v1-hw-session-1.md). The result of each run goes into an evidence document, as the [implementation plan](v1-implementation-plan.md#dispatch-and-evidence) requires.
 
 ## What is being validated
 
