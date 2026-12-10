@@ -138,6 +138,18 @@
               reference
               ;
           };
+          # Task U05. The V1 candidate: the U01 image with all five
+          # extensions, and the integrated install-to-recovery fixture.
+          candidate = import ./experiment/candidate {
+            inherit
+              pkgs
+              launcher
+              procman
+              setup
+              refapps
+              reference
+              ;
+          };
         in
         {
           inherit
@@ -159,6 +171,7 @@
             procman
             setup
             refapps
+            candidate
             ;
           shell = pkgs.mkShellNoCC {
             packages = tools ++ hostTools;
@@ -186,6 +199,7 @@
         tufty2350-u02-procman = project.${system}.procman.image;
         tufty2350-u03-settings = project.${system}.setup.image;
         tufty2350-u04-refapps = project.${system}.refapps.image;
+        tufty2350-v1-candidate = project.${system}.candidate.image;
       });
       devShells = perSystem (system: {
         default = project.${system}.shell;
@@ -213,6 +227,7 @@
             procman
             setup
             refapps
+            candidate
             ;
         in
         {
@@ -241,6 +256,8 @@
           tufty2350-u03-settings = setup.check;
           refapps-host-tests = refapps.hostTests;
           tufty2350-u04-refapps = refapps.check;
+          candidate-host-tests = candidate.hostTests;
+          tufty2350-v1-candidate = candidate.check;
           tufty2350-boardtest = boardServices.check;
           # Host unit tests for the device-independent supervisor. A separate
           # native build, so the firmware package and its inputs are unchanged.

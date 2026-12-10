@@ -1,0 +1,182 @@
+# ZenibaOS V1 candidate image and integrated host evidence (task U05).
+#
+# image:     the U01 launcher image with all five shell extensions frozen
+#            beside zeniba_shell: U02's zeniba_procman, U03's zeniba_prefs
+#            and zeniba_files, U04's zeniba_netapi and zeniba_power. The
+#            sources are the ones the per-task images freeze, unchanged.
+#            The reference apps are not frozen: a wearer installs them from
+#            apps/ over USB, so the check records their digests instead.
+# hostTests: run.py from experiment/launcher/test with test/candidate.py and
+#            test/candidate_mutants.py on U04's unix port: every extension
+#            attached together, apps/clock and apps/minutely in <src>/apps,
+#            and the wearer workflow from install to repair.
+# check:     audit.py against the U01 image and the U02, U03 and U04 images.
+#
+# docs/v1-qualification.md describes the candidate and the evidence.
+{
+  pkgs,
+  launcher,
+  procman,
+  setup,
+  refapps,
+  reference,
+}:
+let
+  inherit (pkgs) lib;
+  fs = lib.fileset;
+  u01 = launcher.image;
+  layoutHeader = ../../firmware/storage/zeniba_layout.h;
+  # The modules this image freezes, in the shell's EXTENSIONS order.
+  modules = [
+    ../procman/zeniba_procman.py
+    ../setup/zeniba_prefs.py
+    ../setup/zeniba_files.py
+    ../refapps/zeniba_netapi.py
+    ../refapps/zeniba_power.py
+  ];
+  # The reference apps the bench installs over USB.
+  apps = [
+    ../../apps/clock/main.py
+    ../../apps/minutely/app.json
+    ../../apps/minutely/worker.py
+  ];
+
+  image = u01.overrideAttrs (old: {
+    pname = "tufty2350-zeniba-v1-candidate";
+    MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-v1-candidate";
+    MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-v1-candidate";
+    passthru = old.passthru // {
+      u01 = u01;
+    };
+    postUnpack = old.postUnpack + ''
+
+      # ZenibaOS U05: rename the image and freeze every extension module.
+      sed -i 's|"Pimoroni Tufty 2350 (ZenibaOS U01 launcher)"|"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"|' $board/mpconfigboard.h
+      grep -q 'ZenibaOS V1 candidate' $board/mpconfigboard.h
+      # The shell is U01's, byte for byte.
+      cmp tufty2350/modules/zeniba/zeniba_shell.py ${../launcher/zeniba_shell.py}
+      for m in zeniba_procman zeniba_prefs zeniba_files zeniba_netapi zeniba_power; do
+        test ! -e tufty2350/modules/zeniba/$m.py
+      done
+      install -m644 ${../procman/zeniba_procman.py} tufty2350/modules/zeniba/zeniba_procman.py
+      install -m644 ${../setup/zeniba_prefs.py} tufty2350/modules/zeniba/zeniba_prefs.py
+      install -m644 ${../setup/zeniba_files.py} tufty2350/modules/zeniba/zeniba_files.py
+      install -m644 ${../refapps/zeniba_netapi.py} tufty2350/modules/zeniba/zeniba_netapi.py
+      install -m644 ${../refapps/zeniba_power.py} tufty2350/modules/zeniba/zeniba_power.py
+    '';
+    installPhase = builtins.replaceStrings [ "zenibaos-u01-launcher" ] [ "zenibaos-v1-candidate" ] old.installPhase;
+    meta = old.meta // {
+      description = "The U01 launcher image with every V1 shell extension: the V1 candidate";
+    };
+  });
+
+  hostTests = pkgs.stdenv.mkDerivation {
+    name = "candidate-host-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test
+        ../procman/zeniba_procman.py
+        ../setup/zeniba_prefs.py
+        ../setup/zeniba_files.py
+        ../refapps/zeniba_netapi.py
+        ../refapps/zeniba_power.py
+        ../refapps/test/fake
+        ../../apps/clock/main.py
+        ../../apps/minutely
+        ../launcher/main.py
+        ../launcher/zeniba_shell.py
+        ../launcher/test/run.py
+        ../launcher/test/shellkit.py
+        ../launcher/test/fake
+        ../packages/zeniba_packages.py
+        ../netconfig/zeniba_wifi.py
+        ../network-service/zeniba_net.py
+        ../usbdisk/zeniba_disk.py
+        ../usbdisk/test/fake/rp2.py
+        ../volumes/_boot_fat.py
+        ../volumes/zeniba_volumes.py
+        ../volumes/zeniba_settings.py
+        ../volumes/zeniba_recovery.py
+        ../volumes/test/s03_harness.py
+        ../volumes/test/fake
+        ../storage/zeniba_storage.py
+        ../storage/test/fake/rp2.py
+        ../storage/test/gen_layout.py
+        ../../firmware/storage/zeniba_layout.h
+      ];
+    };
+    PYTHONDONTWRITEBYTECODE = 1;
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    buildPhase = ''
+      runHook preBuild
+      src=$(mktemp -d "$TMPDIR/src.XXXXXX")
+      fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
+      # What the candidate image freezes: U01's modules, then all five extensions.
+      cp experiment/volumes/_boot_fat.py experiment/volumes/zeniba_volumes.py experiment/volumes/zeniba_settings.py \
+        experiment/volumes/zeniba_recovery.py experiment/storage/zeniba_storage.py experiment/usbdisk/zeniba_disk.py \
+        experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py \
+        experiment/network-service/zeniba_net.py experiment/launcher/zeniba_shell.py experiment/launcher/main.py "$src/"
+      cp experiment/procman/zeniba_procman.py experiment/setup/zeniba_prefs.py experiment/setup/zeniba_files.py \
+        experiment/refapps/zeniba_netapi.py experiment/refapps/zeniba_power.py "$src/"
+      # The reference apps, for the fixture to install and for mutants.
+      mkdir -p "$src/apps/clock" "$src/apps/minutely"
+      cp apps/clock/main.py "$src/apps/clock/"
+      cp apps/minutely/app.json apps/minutely/worker.py "$src/apps/minutely/"
+      python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
+      cp experiment/storage/test/fake/rp2.py "$fakes/rp2_s02.py"
+      cp experiment/usbdisk/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py \
+        experiment/volumes/test/fake/shadowlog.py experiment/launcher/test/fake/*.py "$fakes/"
+      # U04's scripted HTTPS stand-in overlays the launcher's.
+      for f in experiment/refapps/test/fake/*.py; do
+        cp "$f" "$fakes/"
+      done
+      : > test-log
+      for pair in candidate:candidate_mutants; do
+        fixture=''${pair%%:*}
+        status=0
+        python3 -I experiment/launcher/test/run.py --upy ${refapps.port}/bin/micropython \
+          --src "$src" --fakes "$fakes" --harness experiment/volumes/test \
+          --fixture "experiment/candidate/test/$fixture.py" --mutants "experiment/candidate/test/''${pair#*:}.py" \
+          --log "logs/$fixture" > "$fixture-log" 2>&1 || status=$?
+        cat "$fixture-log"
+        cat "$fixture-log" >> test-log
+        [ "$status" -eq 0 ]
+        grep -qx "ok   fixture $fixture" "$fixture-log"
+        grep -qx "$fixture: ok" "$fixture-log"
+        grep -Eqx 'mutants: ([1-9][0-9]*) passed of \1' "$fixture-log"
+        grep -qx "$fixture host tests: ok" "$fixture-log"
+      done
+      runHook postBuild
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp -R test-log logs "$out/"
+    '';
+  };
+
+  check =
+    pkgs.runCommand "check-tufty2350-v1-candidate"
+      {
+        nativeBuildInputs = [
+          pkgs.picotool
+          pkgs.gcc-arm-embedded
+          pkgs.python3
+        ];
+      }
+      ''
+        python3 -I ${./audit.py} --image ${image} --u01 ${u01} \
+          --tasks ${procman.image} ${setup.image} ${refapps.image} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --p07-audit ${../network-service/audit.py} --s05-audit ${../usbdisk/audit.py} \
+          --shell ${../launcher/zeniba_shell.py} \
+          --modules ${lib.concatMapStringsSep " " (m: "${m}") modules} \
+          --apps ${lib.concatMapStringsSep " " (m: "${m}") apps} \
+          --p08 ${../lifecycle/zeniba_p08.py} ${../lifecycle/zeniba_p08_apps.py} ${../lifecycle/zeniba_p08_trace.py} \
+          --out "$out"
+      '';
+in
+{
+  inherit image hostTests check;
+}
