@@ -128,6 +128,16 @@
               reference
               ;
           };
+          # Task U04. The U01 image plus the guest network facade, screen off
+          # and software sleep. The reference apps live under apps/.
+          refapps = import ./experiment/refapps {
+            inherit
+              pkgs
+              rust
+              launcher
+              reference
+              ;
+          };
         in
         {
           inherit
@@ -148,6 +158,7 @@
             launcher
             procman
             setup
+            refapps
             ;
           shell = pkgs.mkShellNoCC {
             packages = tools ++ hostTools;
@@ -174,6 +185,7 @@
         tufty2350-u01-launcher = project.${system}.launcher.image;
         tufty2350-u02-procman = project.${system}.procman.image;
         tufty2350-u03-settings = project.${system}.setup.image;
+        tufty2350-u04-refapps = project.${system}.refapps.image;
       });
       devShells = perSystem (system: {
         default = project.${system}.shell;
@@ -200,6 +212,7 @@
             launcher
             procman
             setup
+            refapps
             ;
         in
         {
@@ -226,6 +239,8 @@
           tufty2350-u02-procman = procman.check;
           setup-host-tests = setup.hostTests;
           tufty2350-u03-settings = setup.check;
+          refapps-host-tests = refapps.hostTests;
+          tufty2350-u04-refapps = refapps.check;
           tufty2350-boardtest = boardServices.check;
           # Host unit tests for the device-independent supervisor. A separate
           # native build, so the firmware package and its inputs are unchanged.
