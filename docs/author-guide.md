@@ -281,7 +281,7 @@ Every transfer ends exactly once with one terminal code:
 
 | Code | Name | Meaning |
 | --- | --- | --- |
-| 0 | `ok` | All `Content-Length` bytes delivered to the owner |
+| 0 | `ok` | All body bytes delivered to the owner |
 | 1 | `clock` | Clock before 2025, nothing sent |
 | 2 | `link` | No association when needed, or it was lost |
 | 3 | `dns` | Lookup failed |

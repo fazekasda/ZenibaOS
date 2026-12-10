@@ -49,7 +49,11 @@ class MicroPythonPort(unittest.TestCase):
         self.assertEqual(len(result), 1, log)
         self.assertTrue(result[0].startswith("P07 RESULT PASS"), result[0])
         checks = [line for line in log.splitlines() if line.startswith("P07 CHECK")]
-        self.assertGreater(len(checks), 20)
+        # The chunked-framing case ran and every one of its checks passed:
+        # 35 checks in total, four more than before the chunked case existed.
+        self.assertGreater(len(checks), 30)
+        for name in ("chunked-transfer", "chunked-backpressure", "chunked-released", "chunked-one-request"):
+            self.assertIn("P07 CHECK PASS " + name, log)
         # The certificate failures went through mbedTLS's verify path.
         self.assertIn("cert-wrong-host code=cert-name", log)
         self.assertIn("cert-untrusted code=cert-chain", log)
