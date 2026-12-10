@@ -882,7 +882,7 @@ PHASES = {
              instruction="Watch the clock for 70 s. Note the time it shows against your phone's UTC time.",
              screen="HH:MM:SS advancing every second and the date",
              asks=("clock_offset_s",), timeout=5.0,
-             after=lambda ctx: _dns_seen(ctx, "example.com"), gates=("U04 HTTPS with ca.der", "U03 RTC"), photo=True),
+             after=lambda ctx: _worker_latest(ctx), gates=("U04 HTTPS with ca.der", "U03 RTC"), photo=True),
         Step("H5.05", "HOME opens the launcher with the clock held", "manual",
              instruction="Press HOME once.", screen="The launcher, worker minutely shown in its first line",
              expect=(("home hook", _ZEN + r"procman: Home gen=\d+"),), timeout=10.0,
@@ -1098,7 +1098,41 @@ def _p08_restore(ctx):
     return r
 
 
-def _dns_seen(ctx, name):
+def _worker_latest(ctx):
+    """The minutely worker's own record of its fetches, read from its
+    module cache at the REPL: LATEST (seq, status, digest) and STARTS. The
+    shell stops at Ctrl-C, so the badge soft-resets afterwards; a soft
+    reset keeps the always-on timer and restarts the saved defaults.
+    Status 0 is a complete fetch; 1 is ERR_CLOCK, 10 ERR_PROTOCOL
+    (docs/network-service.md, terminal codes)."""
+    b = badge_ready(ctx)
+    out = b.run(
+        "import _zeniba as z\n"
+        "m = z.modules(1)\n"
+        "w = m.get('worker') if m else None\n"
+        "print(repr((w.LATEST, w.STARTS) if w else None))\n"
+    ).strip().splitlines()[-1]
+    import ast
+
+    got = ast.literal_eval(out)
+    off = b.mark("soft reset after worker check")
+    b.soft_reset()
+    try:
+        b.expect(_ZEN + r"foreground \S+ launched", 30.0, since=off)
+    except Exception:
+        raise StepError("the shell did not restart after the soft reset")
+    if got is None:
+        raise StepError("no minutely worker in slot 1")
+    latest, starts = got
+    data = {"worker_latest": latest, "worker_starts_ms": starts}
+    if latest.get("status") != 0 or latest.get("seq", 0) < 1:
+        raise StepError("the worker's last fetch ended with status %r after %d requests: %r"
+                        % (latest.get("status"), len(starts), latest))
+    data.update(_dns_seen(ctx, "example.com", required=False))
+    return data
+
+
+def _dns_seen(ctx, name, required=True):
     """Counts the hotspot dnsmasq's log lines for `name` since the step
     began, from the journal."""
     state = ctx.session.get_state()
@@ -1106,7 +1140,7 @@ def _dns_seen(ctx, name):
     p = subprocess.run(["journalctl", "--since", "@%d" % int(since), "-o", "cat", "--no-pager", "-g",
                         "query\\[A\\] " + name.replace(".", "\\.")], capture_output=True, text=True)
     n = len([x for x in p.stdout.splitlines() if name in x])
-    if n == 0:
+    if n == 0 and required:
         raise StepError("no DNS query for %s from the badge since the step began" % name)
     return {"dns_queries_" + name: n}
 

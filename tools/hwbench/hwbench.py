@@ -419,7 +419,7 @@ def cmd_init(args):
         "repo_dirty": dirty,
         "host": os.uname().nodename,
         "operator_note": args.note or "",
-        "board": {},
+        "board": {"usb_serial": args.serial} if args.serial else {},
         "images": {},
     }
     s = evidence.Session.create(session_path(), info=info)
@@ -547,6 +547,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("init")
     p.add_argument("--note")
+    p.add_argument("--serial", help="the badge's USB serial number, when H1.02 will not run in this session")
     p.set_defaults(fn=cmd_init)
     p = sub.add_parser("mux")
     p.add_argument("action", choices=("start", "stop", "status"))

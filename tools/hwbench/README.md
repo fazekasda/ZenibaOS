@@ -62,3 +62,53 @@ The log is JSON Lines, one object per line, appended and flushed per record:
 ### Session directory (`evidence.py`)
 
 A session lives outside the repository in a directory of mode 700, given by `HWBENCH_SESSION`. It holds `session.json` (board identity, image digests, repository commit, host), `steps.jsonl` (one record per step), `serial.jsonl` (the mux log), `mux.sock` and `attachments/`. Credentials never enter it: the Wi-Fi file and keys stay in the bench's private directory described in the plan.
+
+## Running a session
+
+The commands below run from the repository root inside `nix develop .#bench`. `BENCH` is the private directory (mode 700) that holds the Wi-Fi key, the provisioning files and the badge backups; `HWBENCH_SESSION` is a new, empty session directory.
+
+```sh
+umask 077
+export BENCH=~/.local/state/zeniba-bench/private
+export HWBENCH_SESSION=~/.local/state/zeniba-bench/session-2
+hw() { python3 tools/hwbench/hwbench.py "$@"; }
+
+hw init --note "what this session is for" --serial 49a88fae7ca2f00b   # --serial when H1 does not run
+hw mux start              # pairs every image's port by the serial number, in either case
+hw list H5                # the steps of a phase
+hw run H5                 # runs until a manual step or a failure
+hw done H5.02 --pass --note "what the screen showed"   # records it and continues
+hw record H6.03 --verdict pass --note "..." --attach file   # a step run by hand
+hw photo name             # one webcam frame (HWBENCH_CAMERA, default /dev/video4)
+hw report > report.md
+hw mux stop
+```
+
+`run` exits 0 when the phase is complete, 3 when it waits for the operator and 1 when a step failed. A failed step keeps its place; run it again with `run PHASE --only ID` or record what happened with `record`.
+
+### Network
+
+The badge joins a 2.4 GHz NetworkManager hotspot on the host. Its shared-mode dnsmasq must resolve the fixture name and log queries, which takes one root-owned file, `/etc/NetworkManager/dnsmasq-shared.d/zeniba-bench.conf`:
+
+```text
+address=/zeniba-fixture.test/10.42.0.1
+log-queries
+```
+
+H0.07 creates the connection `zeniba-bench` with the SSID and key from `$BENCH/hotspot.json`. On NixOS the firewall drops DHCP, DNS and port 8443 from the hotspot interface. Accept that interface for the session; the rule lasts until a reboot or a firewall reload:
+
+```sh
+sudo iptables -I nixos-fw 1 -i wlp0s20f3 -j nixos-fw-accept
+```
+
+The badge's DNS queries then appear in `journalctl` as `dnsmasq[...]: query[A] ... from 10.42.0.x`.
+
+### Things the first session learned
+
+- Each image enumerates under its own USB name (stock `Pimoroni_..._MicroPython_<serial>`, board test `Raspberry_Pi_Pico_<SERIAL>` in upper case, candidate `..._ZenibaOS_V1_candida_<serial>`), so the mux matches the serial number only.
+- Boot output written before the host reopens the port after a reset is lost. Steps that need a boot line wait for a later one, or ask the badge again (the board test's `diag`).
+- In the candidate's USB disk mode the serial port stays up beside the drive. After an eject the badge resets 250 ms later, and `eject()` waits for the port to drop and return and for a shell boot line.
+- Ctrl-C at the console stops the candidate's shell. A soft reset (Ctrl-D) runs it again and keeps the always-on timer; a hard reset restarts that timer at 2021.
+- Console checks are regular expressions over the badge's own wording. Before writing one, read the line in the source (`self.log(...)` in `experiment/launcher/zeniba_shell.py` and the extensions): worker labels come from `app.json`, so the worker logs as `Minutely`.
+- In P08 the operator presses A the moment PRESS A appears, and HOME while the clock is frozen. A relayed prompt arrives too late for the fixture's 20 s pause.
+- To test whether the badge saw a button, let the badge watch the pin and end the test itself (`machine.mem32[0xd0000004]` is the SIO input register), so the operator is never racing a time window.
