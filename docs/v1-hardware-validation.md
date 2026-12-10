@@ -2,7 +2,7 @@
 
 This plan turns the open hardware gates of the V1 candidate into recorded runs on one retail Tufty 2350. It orders the runs so that each one depends only on runs already passed, says which steps a person must do, and names the evidence each step leaves. [`tools/hwbench`](../tools/hwbench/README.md) runs the host side of every step and stops for the operator at the manual ones.
 
-[Session 1](evidence/v1-hw-session-1.md) (10 December 2026) ran H0 to H5 on the candidate before the fixes HF1 to HF4. Session 2 runs H0 and H2 to H10 on the rebuilt one, with the re-checks of the four fixes as steps H3.10, H4.06, H5.04 and H5.14. The result of each run goes into an evidence document, as the [implementation plan](v1-implementation-plan.md#dispatch-and-evidence) requires.
+[Session 1](evidence/v1-hw-session-1.md) (10 December 2026) ran H0 to H5 on the candidate before the fixes HF1 to HF4. Session 2 runs H0 and H2 to H10 on the rebuilt one, with the re-checks of the fixes as steps H3.10, H3.11, H4.06, H5.04 and H5.14. The result of each run goes into an evidence document, as the [implementation plan](v1-implementation-plan.md#dispatch-and-evidence) requires.
 
 ## What is being validated
 
@@ -78,7 +78,7 @@ Flash `zenibaos-boardtest.uf2` and run the [board services checks](board-service
 
 ### H3 · P08 lifecycle gate (P08 image)
 
-Follow the [lifecycle gate](lifecycle-gate.md#bench-procedure) as written. P08 reads its provisioning from the stock LittleFS, so this phase runs before the candidate formats it. `bench record` and `bench install` on stock firmware, flash the P08 image, the HF1 tap test (H3.10: one short tap while nothing polls the input service must come back as one press), three soft runs and one cold run, each correlated with `correlate.py`. Manual: A and HOME when the log asks, the replug for the cold run, a video of the `replace` screen. Gates: P08's five items, and the P04, P05 and P07 items its scenarios cover.
+Follow the [lifecycle gate](lifecycle-gate.md#bench-procedure) as written. P08 reads its provisioning from the stock LittleFS, so this phase runs before the candidate formats it. `bench record` and `bench install` on stock firmware, flash the P08 image, the HF1 tap test (H3.10: one short tap while nothing polls the input service must come back as one press) and the same after a soft reset with taps made at the pin (H3.11, HF5), three soft runs and one cold run, each correlated with `correlate.py`. Manual: A and HOME when the log asks, the replug for the cold run, a video of the `replace` screen. Gates: P08's five items, and the P04, P05 and P07 items its scenarios cover.
 
 ### H4 · Candidate bring-up
 

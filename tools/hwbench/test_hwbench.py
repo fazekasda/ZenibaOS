@@ -250,6 +250,22 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("another board", str(e.exception))
         mounted.assert_not_called()
 
+    def test_another_boards_boot_drive_is_not_flashed(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        ctx.session.update_info(board={"usb_serial": "49a88fae7ca2f00b"})
+        import devices
+
+        drive = {"path": "/dev/sdz1", "serial": None, "parent": {"serial": "E0C9125B0D9B"}}
+        with mock.patch.object(phases, "image_path", return_value=Path("x.uf2")), \
+                mock.patch.object(devices, "lsblk", return_value=[]), \
+                mock.patch.object(devices, "find_boot_drive", return_value=drive), \
+                mock.patch.object(type(ctx.badge()), "connected", return_value=False), \
+                mock.patch.object(devices, "mount") as mounted:
+            with self.assertRaises(phases.StepError) as e:
+                phases.flash(ctx, "candidate")
+        self.assertIn("not the badge's", str(e.exception))
+        mounted.assert_not_called()
+
     def test_flash_needs_the_mux(self):
         _quiet(["mux", "stop"])
         ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())

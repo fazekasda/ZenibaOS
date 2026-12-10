@@ -309,6 +309,11 @@ def flash(ctx, name):
     if drive is None:
         raise NeedOperator("Hold HOME (BOOT), press and release RESET, then release HOME.",
                            "The screen goes dark; the host sees an RP2350 drive")
+    serial = (ctx.session.info.get("board", {}).get("usb_serial") or "").lower()
+    found = ((drive.get("parent") or drive).get("serial") or "").lower()
+    if serial and found != serial:
+        # The boot ROM reports the same serial number as the images.
+        raise StepError("the RP2350 boot drive %s has serial %s, not the badge's %s" % (drive["path"], found, serial))
     mnt = d.mount(drive["path"])
     t0 = time.monotonic()
     digest = d.copy_file(str(uf2), os.path.join(mnt, uf2.name))
@@ -1181,6 +1186,8 @@ PHASES = {
                          "shows DONE.",
              screen="TAP A ONCE, then DONE", after=lambda ctx: _hf1_result(ctx),
              gates=("HF1 button edges", "P08 controls")),
+        Step("H3.11", "HF5: taps after a soft reset, made at the pin", action=h3_soft_reset_taps,
+             gates=("HF5 soft reset",)),
         Step("H3.04", "Soft run 1", "manual", action=lambda ctx: _p08_soft_start(ctx),
              instruction="Watch the badge for about 4 minutes. When the screen shows PRESS A, press A once, "
                          "within 15 s. Later the clock stops advancing for up to 12 s: press HOME once while it is "
@@ -1511,6 +1518,16 @@ def _hf1_result(ctx):
     ctx.badge().interrupt()
     if not got["ok"]:
         raise StepError("the tap did not come back as one press: %r" % got)
+    return got
+
+
+def h3_soft_reset_taps(ctx):
+    b = badge_ready(ctx, timeout=30.0)
+    if not b.raw_soft_reset():
+        raise StepError("no raw prompt after the soft reset")
+    got = parsed(badgecode.parse_padtap, b.run(badgecode.PADTAP).splitlines())
+    if not got["ok"] or got["inits"] < 2:
+        raise StepError("taps were lost after the soft reset: %r" % got)
     return got
 
 

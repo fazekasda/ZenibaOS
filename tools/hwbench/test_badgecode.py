@@ -49,7 +49,7 @@ def ipc_run():
 
 class CompileTest(unittest.TestCase):
     def test_every_snippet_compiles(self):
-        for name, code in (("irqtest", bc.irqtest_code()), ("clocks", bc.CLOCKS), ("ipc", bc.IPCBENCH),
+        for name, code in (("irqtest", bc.irqtest_code()), ("clocks", bc.CLOCKS), ("padtap", bc.PADTAP), ("ipc", bc.IPCBENCH),
                            ("held", bc.held_code(3)), ("hometime", bc.hometime_code(5))):
             compile(code, name, "exec")
             self.assertNotIn("%%", code, name)
@@ -120,6 +120,18 @@ class IrqTest(unittest.TestCase):
         lines = run_irqtest(FakeBadgePins(200000, 280000, True))
         with self.assertRaises(ValueError):
             bc.parse_irqtest(lines[:-1])
+
+
+class PadTapTest(unittest.TestCase):
+    GOOD = "PADTAP inits=2 inte=12 taps=10 seen=10 presses=10 lost=0"
+
+    def test_verdict(self):
+        self.assertTrue(bc.parse_padtap([self.GOOD])["ok"])
+        for bad in (self.GOOD.replace("inte=12", "inte=0"), self.GOOD.replace("seen=10", "seen=9"),
+                    self.GOOD.replace("lost=0", "lost=1")):
+            self.assertFalse(bc.parse_padtap([bad])["ok"], bad)
+        with self.assertRaises(ValueError):
+            bc.parse_padtap(["Traceback"])
 
 
 class ClocksTest(unittest.TestCase):
