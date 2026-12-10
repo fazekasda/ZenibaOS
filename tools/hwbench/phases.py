@@ -742,26 +742,28 @@ PHASES = {
              screen="Any", after=lambda ctx: _buttons_held(ctx), gates=("P02 buttons",)),
     ],
     "H2": [
-        Step("H2.01", "Flash the board test image", action=lambda ctx: flash(ctx, "boardtest"),
-             expect=(("boot report", r"\[boot\]"), ("psram", r"\[psram\] available=1 size=8388608"),
-                     ("clock", r"\[clock\] sys_hz=250000000"), ("claims", r"\[claims\]")),
-             timeout=20.0, gates=("P02 PSRAM", "P02 clock", "P02 claims")),
-        Step("H2.02", "Set the board test clock", action=lambda ctx: _boardtest_time(ctx),
+        Step("H2.01", "Flash the board test image", action=lambda ctx: flash(ctx, "boardtest")),
+        Step("H2.02", "Board test report (diag, psram)", action=lambda ctx: _boardtest_cmds(ctx, "diag", "psram"),
+             expect=(("psram", r"\[psram\] available=1 size=8388608"), ("psram test", r"\[psram-test\].*errors=0"),
+                     ("clock", r"\[clock\] sys_hz=250000000 .*vreg_mv=1200"), ("claims", r"\[claims\]"),
+                     ("display hw", r"\[display-hw\]")),
+             timeout=30.0, gates=("P02 PSRAM", "P02 clock", "P02 claims")),
+        Step("H2.03", "Set the board test clock", action=lambda ctx: _boardtest_time(ctx),
              expect=(("rtc set", r"\[console\] rtc set status=ok"),), gates=("P02 RTC set",)),
-        Step("H2.03", "Screen, doubling and RTC drawn", "manual",
+        Step("H2.04", "Screen, doubling and RTC drawn", "manual",
              instruction="Photograph the screen. Check: ZENIBA BOARD TEST, date, large time advancing each "
                          "second in white with RTC OK, six button boxes, square 2x2 pixels, no tearing.",
              screen="ZENIBA BOARD TEST with the time advancing", gates=("P02 display", "P02 RTC drawn"), photo=True),
-        Step("H2.04", "Buttons during transfers", "manual",
+        Step("H2.05", "Buttons during transfers", "manual",
              instruction="Press each of A, B, C, UP, DOWN and HOME several times, short and long. Then tap "
                          "each as briefly as you can, five times each. Keep going for at least 60 s in total.",
              screen="A box turns green while its button is held",
-             expect=(("streaming press", r"context=streaming during_transfer=1"),
+             expect=(("streaming press", r"context=streaming .*during_transfer=1"),
                      ("10 s report", r"\[input\].*latency_us_max"), ("display report", r"\[display\].*frame_us_min"),
                      ("memory", r"\[sram\].*stack_status=ok")),
              timeout=70.0, gates=("P02 buttons during transfer", "P02 latency", "P02 frame timing", "P02 TE",
                                  "P02 memory")),
-        Step("H2.05", "Button-to-pixel on the board test", "measure",
+        Step("H2.06", "Button-to-pixel on the board test", "measure",
              instruction="Film 10 presses of A at 240 fps or faster, finger and screen in frame. Count frames "
                          "from first contact to the box turning green. Record min/median/max in ms.",
              asks=("b2p_min_ms", "b2p_median_ms", "b2p_max_ms", "fps"), gates=("U05 button-to-pixel",)),
@@ -987,6 +989,16 @@ def _buttons_held(ctx):
     if "None" in out:
         raise StepError("A never read pressed with HOME released in 20 s: %s" % out)
     return {"buttons": out}
+
+
+def _boardtest_cmds(ctx, *cmds):
+    b = ctx.badge()
+    if not b.wait_connected(30.0):
+        raise StepError("no serial port after flashing the board test")
+    time.sleep(1.0)
+    for c in cmds:
+        b.write((c + "\r").encode())
+        time.sleep(1.5)
 
 
 def _boardtest_time(ctx):
