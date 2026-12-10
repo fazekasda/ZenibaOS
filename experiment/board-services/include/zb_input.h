@@ -48,6 +48,9 @@ typedef struct {
     uint32_t gpio_mask;          // the pins this service owns
 } zb_input_stats_t;
 
+// The first call sets the pins and the handler up. Later calls only enable the
+// edge interrupts again, which a MicroPython soft reset disables; call it once
+// after every soft reset.
 void zb_input_init(void);
 // Raw pressed mask, ZB_BUTTON_* bits, without debouncing.
 uint8_t zb_input_raw(void);

@@ -735,7 +735,78 @@ static void test_button_irq_leaves_other_pins(void) {
     CHECK(hw.latch[other] == latched);
 }
 
+// What a MicroPython soft reset does to the bank: machine_pin_deinit()
+// disables every pin's edge interrupts and removes its own handler, then
+// machine_pin_init() adds that handler again. Static data, the button handler
+// and its registration survive.
+static void soft_reset(void) {
+    unsigned kept = 0;
+    for (unsigned k = 0; k < shared_handler_count; k++) {
+        if (shared_handlers[k].handler != micropython_gpio_irq) {
+            shared_handlers[kept++] = shared_handlers[k];
+        }
+    }
+    shared_handler_count = kept;
+    for (uint pin = 0; pin < 32; pin++) {
+        gpio_set_irq_enabled(pin, GPIO_IRQ_EDGE_FALL | GPIO_IRQ_EDGE_RISE, false);
+    }
+    shared_register(micropython_gpio_irq, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
+}
+
+// HF5: after a soft reset the next init arms the edges again, so a tap that no
+// poll sees still arrives, without registering the handler a second time or
+// losing the counters.
+static void test_init_after_soft_reset_rearms(void) {
+    reset_with_foreign();
+    log_t log = {0};
+    edge_irq(PIN_HOME, false, 1000);
+    edge_irq(PIN_HOME, true, 41000);
+    poll_plain(&log, 50000);
+    CHECK(log.presses == 1 && stats.presses == 1);
+
+    soft_reset();
+    zb_input_init();
+    CHECKF(shared_handler_count == 2, "shared handlers %u", shared_handler_count);
+    for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
+        CHECKF(hw.enabled[button_pins[i]] == BUTTON_EDGES, "pin %u enabled 0x%x", button_pins[i],
+               (unsigned)hw.enabled[button_pins[i]]);
+    }
+    hw.now = 100000;
+    set_pin(PIN_HOME, false);
+    shared_dispatch();
+    hw.now = 140000;
+    set_pin(PIN_HOME, true);
+    shared_dispatch();
+    zb_input_event_t ev = poll_plain(&log, 150000);
+    CHECK(ev.buttons.pressed == ZB_BUTTON_HOME);
+    CHECK(ev.buttons.press_edge_us[IDX_HOME] == 100000);
+    CHECKF(stats.presses == 2, "presses %u", stats.presses);
+    CHECK(stats.lost_taps == 0);
+}
+
+// A button that goes down while the edges are off, between the soft reset and
+// the init, is found by its level at the next polls.
+static void test_press_during_soft_reset_is_resynchronized(void) {
+    reset_with_foreign();
+    log_t log = {0};
+    poll_plain(&log, 1000);
+    soft_reset();
+    hw.now = 2000;
+    set_pin(PIN_A, false);
+    zb_input_init();
+    CHECK(!latch_pending());
+    unsigned pressed = 0;
+    for (uint32_t t = 3000; t < 10000; t += 1000) {
+        hw.now = t;
+        pressed += zb_input_poll().buttons.pressed == ZB_BUTTON_A;
+    }
+    CHECKF(pressed == 1, "pressed %u", pressed);
+    CHECK(stats.resyncs == 1);
+}
+
 int main(void) {
+    test_init_after_soft_reset_rearms();
+    test_press_during_soft_reset_is_resynchronized();
     test_shared_dispatch_keeps_tap();
     test_button_irq_leaves_other_pins();
     test_stable_home();

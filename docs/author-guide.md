@@ -356,7 +356,7 @@ A guest can start only its own package's worker. References 1 and 2 name an empt
 | Network buffer per transfer | 1,024 bytes | design limit |
 | Network deadlines | 60,000 ms overall, 15,000 ms idle | design limit |
 | Trust anchor `/system/ca.der` | 4,096 bytes | design limit |
-| Firmware partition use | 1,582,192 bytes used, 514,960 bytes free | image figure |
+| Firmware partition use | 1,582,216 bytes used, 514,936 bytes free | image figure |
 | Static SRAM | 229,976 bytes | image figure |
 | Button-to-pixel latency | not measured | not measured |
 | Callback duration | not measured | not measured |
@@ -365,7 +365,7 @@ A guest can start only its own package's worker. References 1 and 2 name an empt
 | SRAM and PSRAM peaks | not measured | not measured |
 | Battery current | not measured | not measured |
 
-The design limits are constants read from the `main` base named in the earlier sections of this guide. The image figures come from the candidate audit, `nix build .#checks.x86_64-linux.tufty2350-v1-candidate`, for the candidate image `ebd3ddc0…` (see [v1-qualification.md](v1-qualification.md)); no badge has run the candidate. The [V1 bench procedure](v1-bench.md) describes how the `not measured` rows will be measured.
+The design limits are constants read from the `main` base named in the earlier sections of this guide. The image figures come from the candidate audit, `nix build .#checks.x86_64-linux.tufty2350-v1-candidate`, for the candidate image `9db8911c…` (see [v1-qualification.md](v1-qualification.md)); no badge has run the candidate. The [V1 bench procedure](v1-bench.md) describes how the `not measured` rows will be measured.
 
 ## Recovery
 
