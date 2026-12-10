@@ -69,6 +69,7 @@ function(zeniba_board_attach)
         hardware_psram
         hardware_pwm
         hardware_vreg
+        pico_aon_timer
     )
 endfunction()
 cmake_language(DEFER CALL zeniba_board_attach)

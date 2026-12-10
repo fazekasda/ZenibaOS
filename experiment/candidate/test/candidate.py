@@ -106,10 +106,12 @@ def route_spy():
     SPY[0] = True
 
 
-def boot_once(held=0):
-    """A reset of the badge that keeps the flash, with the stop spy on."""
+def boot_once(held=0, **board_state):
+    """A reset of the badge that keeps the flash, with the stop spy on.
+
+    Keyword arguments go to board._reset() through shell()."""
     route_spy()
-    sh = shell(held=held)
+    sh = shell(held=held, **board_state)
     CUR[0] = sh
     return sh
 
@@ -216,6 +218,31 @@ def save_boot(sh):
 
 def stopped(sh, slot, gen):
     return [n for n in sh.notices if n[0] == STOPPED and n[1] == slot and n[2] == gen]
+
+
+def case_clock_after_hard_reset():
+    h.case("clock: after a hard reset with the timer at 2021, the first worker fetch is not ERR_CLOCK")
+    files = dict(BASE)
+    files.update(REF)
+    volume(files, selection=("clock", "minutely"), wifi=WIFI)
+    dev.requests[:] = []
+    dev.HTTP.update(delay_ms=200, status=200, body=b"minutely ok")
+    sh = boot_once(aon=(2021, 1, 1, 0, 0, 0))
+    check(sh.logged.has("clock copied-from-pcf85063a"), "the boot log shows the copy (%r)" % (sh.logged.lines,))
+    run(sh, 3000)
+    w = worker_mod()
+    check(w is not None and w.LATEST["seq"] >= 1 and w.LATEST["status"] == 0,
+          "the first fetch ended OK, not ERR_CLOCK (%r)" % (w.LATEST if w else None,))
+    check(len(dev.requests) == 1, "one request reached the scripted server (%r)" % (dev.requests,))
+    dev.requests[:] = []
+    dev.HTTP.update(delay_ms=200, status=200, body=b"minutely ok")
+    sh = boot_once(aon=(2021, 1, 1, 0, 0, 0), rtc_status=1)
+    check(sh.logged.has("clock unset"), "the control boot logs the refusal (%r)" % (sh.logged.lines,))
+    run(sh, 3000)
+    w = worker_mod()
+    check(w is not None and w.LATEST["seq"] >= 1 and w.LATEST["status"] == 1,
+          "the control: the timer at 2021 ends the fetch ERR_CLOCK (%r)" % (w.LATEST if w else None,))
+    check(dev.requests == [], "the control opened no socket (%r)" % (dev.requests,))
 
 
 def worker_mod():
@@ -424,6 +451,7 @@ case_attach()
 case_coexist()
 case_routing()
 case_delete_running()
+case_clock_after_hard_reset()
 sh = workflow_install()
 sh = workflow_home_stop(sh)
 sh = workflow_delete(sh)

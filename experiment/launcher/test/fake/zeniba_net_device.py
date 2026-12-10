@@ -6,7 +6,10 @@
 # network that never answers (the service's join deadline then fails it).
 # Every construction and join is recorded with its virtual time, so a
 # fixture can show the association started after the foreground.
+# utc_year() reads the fake board's always-on timer, so a boot with the
+# timer at 2021 fails the service's MIN_UTC_YEAR check.
 import _zeniba
+import _zeniba_board
 
 RADIO = {"up_after": 0}
 log = []
@@ -42,7 +45,7 @@ class Port:
         return a - b
 
     def utc_year(self):
-        return 2026
+        return _zeniba_board._aon_year()
 
     def allocate_lock(self):
         return _Lock()

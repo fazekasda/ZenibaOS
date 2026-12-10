@@ -37,6 +37,7 @@ P08_SYMBOLS = (
     "zb_rtc_init",
     "zb_rtc_read",
     "zb_rtc_set",
+    "zb_rtc_sync_clock",
     "zb_diag_collect",
     # Home through the supervisor
     "zeniba_sv_press_home",

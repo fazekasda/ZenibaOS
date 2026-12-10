@@ -48,6 +48,7 @@ target_include_directories(zeniba_board_services INTERFACE
 pico_generate_pio_header(zeniba_board_services
     ${ZENIBA_TUFTY2350_DIR}/modules/c/st7789/st7789_parallel.pio)
 target_link_libraries(zeniba_board_services INTERFACE
+    pico_aon_timer
     pico_stdlib
     hardware_dma
     hardware_i2c
