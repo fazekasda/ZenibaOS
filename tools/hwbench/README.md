@@ -23,6 +23,7 @@ Every module is a flat file in this directory. Tests are `test_<module>.py` next
 | `evidence.py` | The session directory: identity, step records and attachments |
 | `report.py` | Renders a session as Markdown for an evidence PR |
 | `phases.py` | The steps of each phase of the plan |
+| packages/probe/ | A foreground app that shows the minutely worker's latest result, installed on the badge for the bench |
 | `hwbench.py` | The command line |
 
 ## Interfaces
