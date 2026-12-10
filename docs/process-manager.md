@@ -127,7 +127,7 @@ There is no mutant for "owned worker not stopped on replace" here because the su
 
 ### Results
 
-From a run on the build host, 9 December 2026, at commit `5b5ded5` (based on `main` at `2e41322`):
+From a run on the build host, 9 December 2026, at commit `5b5ded5` (PR #24 branch; squash-merged as `92827c8`) (based on `main` at `2e41322`):
 
 ```
 90 checks
@@ -155,7 +155,7 @@ The U02 follow-up added checks only; the image figures below are unchanged becau
 
 The U01 free figure is the one published for U01 `c4b0168c...` in [launcher.md](launcher.md#image-audit); the U01 image this audit compares with has that SHA-256.
 
-The U02 UF2 built on 9 December 2026 from commit `13d568d` (based on `main` at `1135e01`):
+The U02 UF2 built on 9 December 2026 from commit `13d568d` (PR #22 branch; squash-merged as `2e41322`) (based on `main` at `1135e01`):
 
 - SHA-256: `6778325ccfcc8ca8155818da2a20123a2aeb930821c329c1f3d965e2fcaf71f9`
 - Size: 3,137,536 bytes

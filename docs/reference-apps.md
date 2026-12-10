@@ -324,7 +324,7 @@ minimal edit that a check must catch:
 
 ### Results
 
-From a run on the build host, 9 December 2026, at commit `5f19a4d`, the
+From a run on the build host, 9 December 2026, at commit `5f19a4d` (PR #23 branch; squash-merged as `5e7ad45`), the
 last commit that changed code or tests (based on `main` at `2e41322`):
 
 ```
@@ -357,7 +357,7 @@ beside the launcher, and the build compares the frozen `zeniba_shell.py`
 byte for byte with U01's; `apps/clock` and `apps/minutely` reach a badge
 only through USB disk mode.
 
-For the image built on 9 December 2026 at commit `935ea14` (based on
+For the image built on 9 December 2026 at commit `935ea14` (PR #23 branch; squash-merged as `5e7ad45`) (based on
 `main` at `2e41322`, the audit step of this task), the UF2 SHA-256 was
 `9adaa1863e3569393cb0c78cd569d249deb8a4a68249a200d13844db9e3e71ad`
 (3,138,048 bytes) and the audit passed 18 checks. The growth is 2,592 bytes

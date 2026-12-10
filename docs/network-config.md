@@ -356,7 +356,7 @@ Built on 9 December 2026 from the merge of `main` at `ff2605c` into S06, the S06
 | Static SRAM | 229,932 B | 229,932 B | 0 |
 | Symbols compared | | 12,853 | only `file_obj_ioctl` changed size (+8 B), none added |
 
-Earlier builds on `850d0de`, kept for reference: the S06 UF2 at `0be9694` had SHA-256 `ae47b2dfffb8f715397affe31eb3d68dd16ba52d9abbc632f79df6f3133c459c`, and with the publication fix (`e1c9a61`) `8d348eac2dbecbb3ad13327d838ce529a9a746bbf75bc73a830a923473517883`. Both were 3,060,224 bytes and audited against S03 `cf2a38d16cb557edc85c1eda85a16823dea6bc170bd3a1b37265b14f96ee4475`.
+Earlier builds on `850d0de`, kept for reference: the S06 UF2 at `0be9694` (PR #16 branch; squash-merged as `6728b94`) had SHA-256 `ae47b2dfffb8f715397affe31eb3d68dd16ba52d9abbc632f79df6f3133c459c`, and with the publication fix (`e1c9a61`) (PR #16 branch; squash-merged as `6728b94`) `8d348eac2dbecbb3ad13327d838ce529a9a746bbf75bc73a830a923473517883`. Both were 3,060,224 bytes and audited against S03 `cf2a38d16cb557edc85c1eda85a16823dea6bc170bd3a1b37265b14f96ee4475`.
 
 Rebuild and compare before any bench run; any change under `firmware/` or `experiment/` changes the digest.
 
