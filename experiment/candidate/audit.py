@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Artifact checks for the ZenibaOS V1 candidate image (task U05).
+
+Inspects the built ELF and UF2 without running them and compares them with
+the U01 launcher image they extend and with the U02, U03 and U04 images
+that each freeze a part of the same extensions:
+
+  * identity: board name and version string;
+  * layout: the S02 layout tool on all five images, firmware growth;
+  * the frozen code is the tested source: every string constant of the
+    five extension modules, of zeniba_shell.py and of the three P08 gate
+    modules (so the bench can repeat P08 on this image) is in the image, and
+    every name in the shell's EXTENSIONS tuple is frozen (the image build
+    already fails unless the frozen zeniba_shell.py is U01's byte for byte);
+  * no function changed size and none was added (empty allowlist), and
+    static SRAM is U01's;
+  * the candidate's growth over U01 is the U02, U03 and U04 images' growth
+    added up, within SLACK bytes, so it adds nothing they do not;
+  * the reference apps the bench installs: each Python file compiles, the
+    worker's app.json names its entry and service, and their sha256 digests
+    are recorded.
+
+Writes report.txt, memory.txt, apps.txt, layout.txt and picotool.txt to
+--out. Any failed check exits 1.
+"""
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+
+FLASH_START = 0x10000000
+FIRMWARE_END = 0x10200000
+TAG = "v1-candidate"
+NAME = "zenibaos-v1-candidate"
+BOARD = b"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"
+EXT = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
+TASKS = ("zenibaos-u02-procman", "zenibaos-u03-settings", "zenibaos-u04-refapps")
+APPS = ("apps/clock/main.py", "apps/minutely/app.json", "apps/minutely/worker.py")
+# Functions allowed to differ in size from U01. Must stay empty.
+ALLOW = ()
+GROWTH_MAX = 64 * 1024
+# Alignment and the frozen string pool differ a little once the five
+# modules share one image; anything larger means other code changed.
+SLACK = 256
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--image", required=True)
+    p.add_argument("--u01", required=True)
+    p.add_argument("--tasks", nargs=3, required=True, help="the U02, U03 and U04 images")
+    p.add_argument("--layout", required=True, help="experiment/storage/layout.py")
+    p.add_argument("--layout-header", required=True)
+    p.add_argument("--p07-audit", required=True)
+    p.add_argument("--s05-audit", required=True)
+    p.add_argument("--shell", required=True, help="experiment/launcher/zeniba_shell.py")
+    p.add_argument("--modules", nargs=5, required=True, help="the five extension sources")
+    p.add_argument("--apps", nargs=3, required=True, help="the reference app files, in APPS order")
+    p.add_argument("--p08", nargs=3, required=True, help="zeniba_p08.py, zeniba_p08_apps.py, zeniba_p08_trace.py")
+    p.add_argument("--out", required=True)
+    a = p.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    aud = load_module("p07_audit", a.p07_audit)
+    s05a = load_module("s05_audit", a.s05_audit)
+    expect, run = aud.expect, aud.run
+
+    base = os.path.join(a.image, NAME)
+    u01 = os.path.join(a.u01, "zenibaos-u01-launcher")
+    tasks = [os.path.join(d, n) for d, n in zip(a.tasks, TASKS)]
+    for ext in (".uf2", ".elf", ".elf.map", ".dis"):
+        expect(os.path.isfile(base + ext), "image has %s" % ext)
+    elf, uf2 = base + ".elf", base + ".uf2"
+    with open(uf2, "rb") as f:
+        raw = f.read()
+    digest = hashlib.sha256(raw).hexdigest()
+    with open(u01 + ".uf2", "rb") as f:
+        u01_digest = hashlib.sha256(f.read()).hexdigest()
+
+    # ---- identity and layout ----
+    info = run("picotool", "info", "-a", uf2)
+    with open(os.path.join(a.out, "picotool.txt"), "w") as f:
+        f.write(info)
+    expect("zenibaos-" + TAG in info, "UF2 version string names the V1 candidate")
+    with open(elf, "rb") as f:
+        blob = f.read()
+    expect(BOARD in blob and b"(ZenibaOS U01 launcher)" not in blob, "board name identifies the image")
+    cmd = [sys.executable, "-I", a.layout, "--layout", a.layout_header]
+    for b in [base, u01] + tasks:
+        cmd += ["--elf", b + ".elf", "--uf2", b + ".uf2"]
+    lay = subprocess.run(cmd, capture_output=True, text=True)
+    with open(os.path.join(a.out, "layout.txt"), "w") as f:
+        f.write(lay.stdout + lay.stderr)
+    expect(lay.returncode == 0, "layout.py: this image, U01, U02, U03 and U04 fit the V1 layout")
+    uses = [int(u) for u in re.findall(r"firmware use: (\d+) bytes", lay.stdout)]
+    expect(len(uses) == 5, "layout.py reports all five images' firmware use (%r)" % uses)
+
+    # ---- frozen sources ----
+    with open(a.shell) as f:
+        shell_src = f.read()
+    m = re.search(r"^EXTENSIONS = \(([^)]*)\)", shell_src, re.M)
+    names = tuple(re.findall(r'"([a-z_]+)"', m.group(1))) if m else ()
+    expect(names == EXT, "the shell's EXTENSIONS are the five V1 extensions (%r)" % (names,))
+    for name in EXT + ("zeniba_shell",):
+        expect(name.encode() + b".py\0" in blob, "frozen module %s.py" % name)
+    # The P08 gate is still frozen, so the bench can repeat it on this image.
+    for path in list(a.modules) + [a.shell] + list(a.p08):
+        consts = s05a.string_constants(path)
+        missing = [c for c in consts if c.encode() not in blob]
+        expect(consts and not missing, "%s: all %d string constants are in the image (missing %r)"
+               % (os.path.basename(path).split("-", 1)[-1], len(consts), missing[:3]))
+    shell_sha = hashlib.sha256(shell_src.encode()).hexdigest()
+
+    # ---- nothing else changed ----
+    mine = {n: v[1] for n, v in s05a.symbols(elf, run).items()}
+    theirs = {n: v[1] for n, v in s05a.symbols(u01 + ".elf", run).items()}
+    fset = set()
+    for line in run("arm-none-eabi-nm", "-S", "--defined-only", elf).splitlines():
+        parts = line.split()
+        if len(parts) == 4 and parts[2] in "tTwW":
+            fset.add(parts[3])
+    common = sorted(set(mine) & set(theirs))
+    fdiff = [n for n in common if mine[n] != theirs[n] and n in fset and n not in ALLOW]
+    expect(len(common) > 1000 and not fdiff,
+           "%d symbols in both images; no function changed size (%s)" % (len(common), fdiff[:6]))
+    added = sorted(n for n in set(mine) - set(theirs) if n in fset)
+    expect(not added, "no function added (%s)" % added[:6])
+    mine_s, theirs_s = aud.section_sizes(elf), aud.section_sizes(u01 + ".elf")
+    lines = ["image sha256 %s (%d bytes)" % (digest, len(raw)), "u01 image sha256 %s" % u01_digest,
+             "zeniba_shell.py sha256 %s" % shell_sha]
+    for sec in (".text", ".rodata", ".data", ".bss", ".uninitialized_data"):
+        m_, t_ = mine_s.get(sec, (0, 0))[1], theirs_s.get(sec, (0, 0))[1]
+        lines.append("%-22s u01=%8d %s=%8d delta=%+d" % (sec, t_, TAG, m_, m_ - t_))
+    ram = (".data", ".bss", ".uninitialized_data")
+    static = sum(mine_s.get(s, (0, 0))[1] for s in ram)
+    static_u01 = sum(theirs_s.get(s, (0, 0))[1] for s in ram)
+    lines.append("static SRAM: u01=%d %s=%d delta=%+d" % (static_u01, TAG, static, static - static_u01))
+    if len(uses) == 5:
+        grow = uses[0] - uses[1]
+        parts = [u - uses[1] for u in uses[2:]]
+        lines.append("firmware partition use: %s=%d u01=%d delta=%+d, %d bytes free"
+                     % (TAG, uses[0], uses[1], grow, FIRMWARE_END - FLASH_START - uses[0]))
+        lines.append("task growth over u01: u02=%+d u03=%+d u04=%+d sum=%+d" % (parts[0], parts[1], parts[2],
+                                                                               sum(parts)))
+        expect(0 < grow <= GROWTH_MAX, "frozen bytecode added: %+d bytes, at most %d" % (grow, GROWTH_MAX))
+        expect(abs(grow - sum(parts)) <= SLACK,
+               "growth %+d is the U02, U03 and U04 growth added up (%+d), within %d bytes"
+               % (grow, sum(parts), SLACK))
+    expect(static == static_u01, "static SRAM unchanged from U01 (%+d)" % (static - static_u01))
+
+    # ---- the reference apps ----
+    app_lines = []
+    for rel, path in zip(APPS, a.apps):
+        with open(path, "rb") as f:
+            data = f.read()
+        app_lines.append("%s sha256 %s (%d bytes)" % (rel, hashlib.sha256(data).hexdigest(), len(data)))
+        if rel.endswith(".py"):
+            try:
+                compile(data, rel, "exec")
+                ok = True
+            except SyntaxError:
+                ok = False
+            expect(ok, "%s compiles" % rel)
+        else:
+            try:
+                meta = json.loads(data)
+            except ValueError:
+                meta = {}
+            expect(meta.get("worker") == "worker.py" and meta.get("service") == "minutely",
+                   "%s names worker.py and service minutely (%r)" % (rel, meta))
+    with open(os.path.join(a.out, "apps.txt"), "w") as f:
+        f.write("\n".join(app_lines) + "\n")
+    lines += app_lines
+    with open(os.path.join(a.out, "memory.txt"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    with open(os.path.join(a.out, "report.txt"), "w") as f:
+        f.write("\n".join(aud.report) + "\n" + "\n".join(lines) + "\n")
+    if aud.failures:
+        print("%d check(s) failed" % len(aud.failures), file=sys.stderr)
+        sys.exit(1)
+    print("audit: %d checks, ok" % len(aud.report))
+
+
+if __name__ == "__main__":
+    main()
