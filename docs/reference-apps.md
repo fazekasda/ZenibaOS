@@ -15,21 +15,30 @@ host fixtures and the artifact audit.
 ## Installing the apps
 
 Put `apps/clock` and `apps/minutely` into the badge's `apps/` folder over
-USB disk mode (row 200), eject, and boot. Each folder needs an `app.json`:
-the clock's names no worker, the worker's names the worker and its service
+USB disk mode (row 900, a launcher core row; rows 200-299 are U03's),
+eject, and boot. Each folder needs an `app.json`: the clock's names no
+worker, the worker's names the worker and its service
 (`{"name": "Minutely", "worker": "worker.py", "service": "minutely"}`).
-Then choose them under "Boot apps" (U03), which saves the selection to
-`/zeniba/selection.json`, or pick them per boot in the launcher. The host
+Then set the default selection by editing `/zeniba/selection.json`, or
+with Boot apps in an image that includes U03 (the U04 image does not
+contain U03), or pick them per boot in the launcher. The host
 test copies the two apps this way and checks the installed worker is
 byte-identical to the repository's.
 
-The clock needs no network: it draws and repeats with or without Wi-Fi. The
-worker's fetch needs Wi-Fi, so `wifi.json` must name a network, and the
-HTTPS server's certificate is validated against the trust anchor
-`/system/ca.der`, which the shell reads once when the network starts
-(`zeniba_shell.py:130`). Without the anchor the shell still joins and the
-transfer fails certificate validation, which the worker records as status
-`-1`.
+The clock needs no network: it draws and repeats with or without Wi-Fi.
+With no `wifi.json` the shell still creates the network service with the
+link off. The worker's fetch needs Wi-Fi, so `wifi.json` must name a
+network, and the HTTPS server's certificate is validated against the
+trust anchor `/system/ca.der`, which the shell reads once when the
+network starts (`zeniba_shell.py:130`). Without the anchor the shell
+still joins and the transfer fails certificate validation. The worker
+records the code from `result()`: `ERR_CERT_CHAIN` = 5 (the chain does
+not lead to the provisioned trust anchor), `ERR_CERT_NAME` = 6 (the
+certificate does not name the requested host) or `ERR_CERT_TIME` = 7
+(the certificate is not valid at the badge's clock)
+(`zeniba_net.py:37-39`). The status is 0 for OK, a positive `zeniba_net`
+code for a failure, and `-1` only when `open()` raises or `result()` is
+`None`.
 
 ## The clock
 
@@ -68,10 +77,14 @@ The state machine is `apps/minutely/worker.py`. The constants at lines
   `ticks_diff` on the service's monotonic clock (lines 23-26). The first
   fetch after EV_NET is always due. A start records its time in `S["last"]`
   and in `STARTS`, resets the digest and size, and calls `net.open(URL)`.
-  If `open()` raises, for a server that refuses or a link already down, the
-  worker keeps no handle and calls `finish(-1, now)`: the reply carries
-  status `-1` and the next attempt can only happen a minute later, because
-  `S["last"]` was already set. Missed minutes add nothing: the rate rule
+  `open()` raises only for a bad argument or when no handle is free
+  (`zeniba_net.py:345-347`), never for a server that refuses or a link
+  that is down: a refusal or a dead link ends through `EV_END` with a
+  status, and for a link that never came up the reviewer saw status 2,
+  `ERR_LINK`, once a minute. If `open()` does raise, the worker keeps no
+  handle and calls `finish(-1, now)`: the reply carries status `-1` and
+  the next attempt can only happen a minute later, because `S["last"]`
+  was already set. Missed minutes add nothing: the rate rule
   measures from the last start, not from the last scheduled minute.
 - **EV_READABLE** (`0x4E01`, lines 95-96): `read()` pulls the body in
   256-byte `readinto` chunks until the stream is empty (lines 47-60). Each
@@ -133,7 +146,14 @@ creates the service, so the "started" notice arrives while `Shell.svc` is
 still `None`. The step hook is re-evaluated every loop pass, so the facade
 lands as soon as both sides exist, in any order.
 
-The `Facade` (lines 29-60) is what the worker sees of the network service:
+The `Facade` (lines 29-60) is what the worker sees of the network
+service. It is a cooperative interface, not an isolation boundary: a
+guest can reach the whole network `Service` through `zeniba_net._svc`
+and through any `Transfer._svc`, and from there call `shutdown()`,
+`leave()` and `configure()`, read `_config` (the Wi-Fi credentials) and
+`_ca`, and get raw sockets. The reachable internals are listed in the
+Limitations section. Real isolation would need a change in the S06
+network service, which is outside U04. The facade offers:
 
 - `open(url, deadline_ms=DEADLINE_MS, idle_ms=IDLE_MS)` queues a GET owned
   by the calling instance with `buffer=BUFFER` and returns its Transfer.
@@ -201,8 +221,9 @@ nix build .#checks.x86_64-linux.refapps-host-tests
 ```
 
 The fixtures run the real Rust supervisor through `_zsv` against the
-repository's apps and the two frozen modules. Only the C adapter and the
-network device are Python stand-ins. The network stand-in
+repository's apps and the two frozen modules. The board, the
+`zeniba_ipc` stand-in and the radio are Python stand-ins too, beside the
+C adapter and the network device. The network stand-in
 (`experiment/refapps/test/fake/zeniba_net_device.py`) overlays the
 launcher's radio stand-in with a scripted HTTPS server on the virtual
 clock: every connection is one GET, and `HTTP["delay_ms"]` after
@@ -217,7 +238,8 @@ The eleven cases, one line each:
 - install: the apps copied in USB disk mode, ejected, and an ordinary boot
   finds them, with the installed worker byte-identical;
 - clock-only boot offline: no `wifi.json`, the worker slot stays free, no
-  join, the link stays off and the clock keeps drawing;
+  join, the link stays off (the service may still exist with the link
+  off) and the clock keeps drawing;
 - netapi: `zeniba_net` arrives with EV_NET once the worker runs and the
   service exists, exactly once, and the transfer ends OK;
 - clock-only boot offline: no facade handed out and no request made;
@@ -318,6 +340,13 @@ No badge has run any of this. Every row below is open:
 | Current draw asleep versus awake | Not measured |
 | Wake latency, and higher generations, on the badge | Not run |
 | The panel staying dark while the foreground draws | Not run; the fixture watches the stand-in's backlight level |
+| The RTC holding a set time | Not run; the facade uses `check_clock=True`, so with an unset RTC every request ends `ERR_CLOCK` |
+| Real Wi-Fi leave timing on Sleep, and rejoin timing on wake | Not run; the fixture leaves and joins with the stand-in radio |
+| The worker on core 1 calling the facade while core 0 polls the service | Not run |
+| TLS heap use with a real certificate chain | Not run; the stand-in has no TLS |
+| Button response at the slower polling rate while asleep | Not run |
+| `ticks_ms` wrap in the worker's minute limiter | Not run; the fixture spans 10 virtual minutes |
+| The hand-over guard that checks the worker's occupant and phase (`zeniba_netapi.py:71`) | Checked only on the badge; on the host core 1 is still inside `start()`, so the guard cannot be reached |
 
 ## Limitations
 
@@ -333,3 +362,12 @@ No badge has run any of this. Every row below is open:
   cryptographic hash. It detects change, not tampering.
 - "next" waits are capped at `WAITING_MAX` = 4 (`worker.py:16`). A fifth
   caller is answered with the current result at once rather than parked.
+- The facade is not an isolation boundary. A guest reaches the whole
+  network `Service` through `zeniba_net._svc` (`zeniba_netapi.py:39`)
+  and through any `Transfer._svc` (`zeniba_net.py:155`), and from there
+  can call `shutdown()` (`zeniba_net.py:427`), `leave()`
+  (`zeniba_net.py:312`) and `configure()` (`zeniba_net.py:296`), read
+  `_config`, which holds the Wi-Fi credentials, and `_ca`
+  (`zeniba_net.py:267-268`), and get raw sockets. A cooperative worker
+  follows the facade; a curious one does not have to. Real isolation
+  needs a change in the S06 network service, which is outside U04.
