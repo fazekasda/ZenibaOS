@@ -41,6 +41,8 @@ set -euo pipefail
 read -r -a MP <<< "${MPREMOTE:-mpremote}"
 PROVISIONING=(zeniba-net.json zeniba-ca.der)
 RUN_DIR='^/p08-[0-9a-f]{8}$'
+# The LittleFS root without mount points, sorted, as one repr() line.
+ROOT_LIST=$'import os\ntry:\n    import vfs\n    m = [p[1:] for _, p in vfs.mount()]\nexcept Exception:\n    m = []\nprint(repr(sorted(n for n in os.listdir(\'/\') if n not in m)))'
 
 die() {
     echo "bench: STOP: $*" >&2
@@ -61,7 +63,10 @@ mp() {
 # The LittleFS root, one name per line, sorted.
 root_names() {
     local raw
-    raw=$(mp exec "import os; print(repr(sorted(os.listdir('/'))))") || return 1
+    # Mount points (/rom and /system on stock 3.x, /system on ZenibaOS)
+    # appear in the root listing but are not the LittleFS volume: leave
+    # them out of the record and of every later comparison.
+    raw=$(mp exec "$ROOT_LIST") || return 1
     python3 -I -c '
 import ast, sys
 lines = [l for l in sys.stdin.read().splitlines() if l.startswith("[")]
