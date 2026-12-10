@@ -1,0 +1,138 @@
+# V1 qualification (U05)
+
+U05 delivers four things: the V1 candidate image, the integrated host fixture that runs every extension and the reference apps together on one volume, the [author guide](author-guide.md), and the [bench procedure](v1-bench.md) that turns the open hardware gates into recorded runs.
+
+No hardware operation was performed for U05: no badge was flashed, run or measured. Every result below comes from a host fixture or an artifact audit.
+
+## The candidate
+
+The candidate is the image built at commit `e9e6ee4`, on base `origin/main` at `5e7ad45`. Every commit of this branch from step 6 on builds the same UF2, because the later steps change docs only.
+
+| Item | Value |
+| --- | --- |
+| Package | `tufty2350-v1-candidate` |
+| Built from commit | `e9e6ee4` (short SHA of START), on base `origin/main` at `5e7ad45` |
+| UF2 sha256 | `2b9b1f74ca62e8b9d4ecc1e32516eefc525e8285776d42913932f46a752a1fe7` |
+| UF2 size | 3,159,552 bytes |
+| Board name string | `Pimoroni Tufty 2350 (ZenibaOS V1 candidate)` |
+| `zeniba_shell.py` sha256 | `a1b2ed87765ae3823bc8abd941d9cbd1ee42a9a09773aaaeb274eefd29016506` |
+| U01 base image sha256 | `c4b0168ccfb84ce500cefcf32614fe2af21ae47a8a209235492c72ae04ae5589` |
+| Frozen extension `zeniba_procman` (U02) | `experiment/procman/zeniba_procman.py` |
+| Frozen extension `zeniba_prefs` (U03) | `experiment/setup/zeniba_prefs.py` |
+| Frozen extension `zeniba_files` (U03) | `experiment/setup/zeniba_files.py` |
+| Frozen extension `zeniba_netapi` (U04) | `experiment/refapps/zeniba_netapi.py` |
+| Frozen extension `zeniba_power` (U04) | `experiment/refapps/zeniba_power.py` |
+| Reference app `apps/clock/main.py` sha256 | `a378fa3dd43935f4b81d04ac3ba978a7e07672d5dd936b667e566d3743095970` |
+| Reference app `apps/minutely/app.json` sha256 | `c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e` |
+| Reference app `apps/minutely/worker.py` sha256 | `48cec9890b8aa44862490336383197bdcd58b7b51edd16adb984c06903a5d2e8` |
+
+The reference apps are not frozen. Packages are discovered as folders under `/system/apps`, which is the badge's USB drive mounted at `/system`, so a wearer installs the apps over USB the same way the host fixture does. The audit records their digests instead of freezing them, and the fixture's workflow case installs them over USB like the wearer does.
+
+## Integrated host evidence
+
+`experiment/candidate/test/candidate.py` is a fixture on U04's unix port. It attaches all five shell extensions together in the `EXTENSIONS` order, puts the reference apps from `apps/` on the public volume, and runs the wearer workflow on that one volume across reboots: install over USB, eject, choose and boot the defaults, Home, inspect and stop the worker, delete its package, then break the clock with an interrupted copy and repair it with the recovery gesture and a fresh copy.
+
+| Stage | What it shows |
+| --- | --- |
+| attach: all five extensions attach in EXTENSIONS order; rows in order | Every extension attaches, in the `EXTENSIONS` order, and the launcher rows come out in the fixed order |
+| coexist: reserved row ranges, one home claimant, distinct screens | Each extension's rows lie in its reserved range, exactly one module claims Home, and no two extensions share a screen |
+| coexist: every stop an extension makes goes through the shell | A stop an extension makes is routed through the shell's expect() path, not past it |
+| workflow: install over USB, eject, choose and boot the defaults | A USB install of the two apps, an eject, and the first boot choose and start the saved defaults |
+| workflow: Boot apps saves clock and minutely | Boot apps saves the clock as foreground and minutely as worker |
+| workflow: the reboot starts the defaults | A reboot starts both saved defaults without further input |
+| workflow: Home holds the clock and opens the launcher | Home holds the clock, stops the worker and opens the launcher |
+| workflow: Processes shows both slots and stops the worker | Processes lists both slots and stops the worker through the shell |
+| workflow: Files deletes the minutely package | Files deletes the minutely package from the volume |
+| workflow: the next boot starts the clock alone | The next boot starts the clock alone, with no worker |
+| workflow: an interrupted copy breaks the clock | An interrupted copy of the clock package breaks the foreground |
+| workflow: the recovery gesture starts nothing | The recovery gesture starts nothing while the clock is broken |
+| workflow: copying the clock again repairs it | Copying the clock again repairs it and the workflow closes |
+
+The mutants in `experiment/candidate/test/candidate_mutants.py` each break one rule and must fail their designated check:
+
+| Mutant | What it removes | The check that catches it |
+| --- | --- | --- |
+| U04 also claims home | A second home claimant added to `zeniba_power.py`; the shell then drops the power module | `all five extensions attached` |
+| Sleep row outside U04's range | `ROW_SLEEP`'s place in U04's reserved range (310 becomes 150) | `each extension's rows lie in its reserved range` |
+| the shell accepts a second home claimant | The shell's refusal of a second home claimant | `a second home claimant is refused` |
+| Processes stops through the supervisor directly | The shell's stop routing in `zeniba_procman.py` | `every stop routed through the shell's expect()` |
+| Boot apps drops the worker | The saved worker in the Boot apps selection | `the pair is saved` |
+| U02 claims Home without opening the launcher | The launcher opening in U02's home hook | `Home opens the launcher with the clock held` |
+| deleting a package keeps it as the saved worker | The `clear_selection()` call on package delete | `the saved worker is cleared` |
+| a foreground that fails is not reported | The shell's report of a failed foreground | `the broken clock returns to the launcher with the reason` |
+
+### Results
+
+From a run on the build host, 10 December 2026, at commit `e9e6ee4`:
+
+```text
+68 checks
+candidate: ok
+mutants: 8 passed of 8
+candidate host tests: ok
+```
+
+Each of the eight mutants fails its designated check, so all eight `ok   mutant` lines appear in the log.
+
+## Image audit
+
+`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py), which passed 32 checks on the image built at `e9e6ee4`. The audit inspects the built ELF and UF2 without running them and covers:
+
+- identity: the board name and version string;
+- layout: the S02 layout tool on the candidate and the U01, U02, U03 and U04 images, and the firmware growth;
+- the frozen code is the tested source: every string constant of the five extension modules, of `zeniba_shell.py` and of the three P08 gate modules is in the image, and every name in the shell's `EXTENSIONS` tuple is frozen;
+- no function changed size and none was added, and static SRAM is U01's;
+- the candidate's growth over U01 is the U02, U03 and U04 images' growth added up, within a slack of 256 bytes, so it adds nothing they do not;
+- the reference apps the bench installs: each Python file compiles, the worker's `app.json` names its entry and service, and their sha256 digests are recorded.
+
+| Quantity | U01 | Candidate | Change |
+| --- | --- | --- | --- |
+| Firmware partition use | 1,566,116 B | 1,579,368 B | +13,252 B |
+| Firmware partition free | 531,036 B | 517,784 B | -13,252 B |
+| Static SRAM | 229,976 B | 229,976 B | 0 |
+
+The task growth line records each task image's growth over U01 and their sum: `u02=+2260 u03=+8368 u04=+2592 sum=+13220`. The candidate's +13,252 B is that sum within 256 bytes, so the candidate adds no growth the per-task images did not already carry.
+
+The P08 gate modules `zeniba_p08`, `zeniba_p08_apps` and `zeniba_p08_trace` are still frozen in the image, with all of their string constants in the ELF (183, 14 and 69 respectively), so the bench can repeat P08 on this image.
+
+## Commands
+
+```sh
+nix build .#tufty2350-v1-candidate                          # image; fails on a layout violation
+nix build .#checks.x86_64-linux.tufty2350-v1-candidate      # artifact audit against U01-U04
+nix build .#checks.x86_64-linux.candidate-host-tests        # integrated fixture and mutants
+nix flake check                                             # everything
+```
+
+## Open hardware gates
+
+Every earlier task left gates open until an authorized run on a retail badge records them. None of this has run: the rows below are gathered from each task doc, and the candidate the bench flashes is the image named in [the candidate table](#the-candidate).
+
+| Task | Where | Open items | Summary |
+| --- | --- | --- | --- |
+| P02 | [board-services](board-services.md#open-hardware-gates) | 10 | Display, buttons, RTC, PSRAM and Wi-Fi behavior on a backed-up badge: correct picture, TE polarity, frame time, button latency during transfers, RTC across battery removal, PSRAM tests, core resources and display with radio together. |
+| P07 | [network-service](network-service.md#open-hardware-gates) | 5 | No part of P07 has run on a badge: CYW43 association and rejoin, DNS through `_zeniba_net`, certificate rejection on an unset clock, handshake blocking of core 0, and the heap cost of two TLS sessions. |
+| P08 | [lifecycle-gate](lifecycle-gate.md#open-hardware-gates) | 5 | P08's whole acceptance is a hardware gate: the `replace` timeline on one monotonic clock, the controls, display with buttons and radio in one image, radio poll gaps, and SRAM and PSRAM under combined load, with two instrument questions left open even after a pass. |
+| S01 | [ipc](ipc.md#on-device-steps-deferred) | 5 | The deferred on-device steps: flash the identified candidate, register a worker and foreground pair, record IPC stats and endings, press Home with requests outstanding, and compare memory peaks against P08. |
+| S02 | [storage](storage.md#derived-budgets-and-open-hardware-questions) | 11 | Bench-side storage questions: the real flash part's erase and program stall times, a collection timeout against a long erase, radio and display gaps during a save, PSRAM integrity across flash operations, and electrical behavior the models do not cover. |
+| S03 | [volumes](volumes.md#what-still-needs-a-badge) | 8 | Boot path and volume behavior on the RP2350 port, mount and list timings, Ctrl-C during a mount, power loss during a save or a format on real NOR, and the recovery console over USB serial. |
+| S04 | [packages](packages.md#what-still-needs-a-badge) | 5 | The frozen package loader on the rp2 port, real host-written file names and cases, scan time and heap with 64 packages, and a launch through `_zeniba.register_package`. |
+| S05 | [usb-disk](usb-disk.md#what-still-needs-a-badge) | 8 | Double-tap RESET into disk mode on retail hardware, the boot ROM path and OTP, the eject's status reaching the host, the radio staying off, desktop OS mount and eject behavior, copy throughput, and power loss during a host write. |
+| S06 | [network-config](network-config.md#what-still-needs-a-badge) | 6 | The frozen boot reader and a real `disconnect()` then `connect()`, a save's flash stall during a live TLS transfer, power loss during a save, a host-written `wifi.json`, and the patched close on the RP2350 port. |
+| U01 | [launcher](launcher.md#what-still-needs-a-badge) | 8 | The frozen shell on the rp2 port, GPIO 10 at reset, real frame and start timings, registration after `run()`, screen legibility, scan time with 64 packages, TLS with the badge's trust anchor, and the disk screen through export, copy and eject. |
+| U02 | [process-manager](process-manager.md#what-still-needs-a-badge) | 8 | The latch with a long core-1 callback, memory bounded over minutes, IPC endings on the real table, the Home hook against its 20 ms budget, event overflow past 8, Home to drawing delay, Processes legibility, and real stop times. |
+| U03 | [settings-files](settings-files.md#what-still-needs-a-badge) | 9 | Legibility on the panel, the real RTC and its survival, real-size package deletes, a core-1 guest stopping within 3 s before a delete, the selection surviving a reset, TLS after setting the clock, non-ASCII names, HOME on the extension screens, and delete and launch serialization with real timing. |
+| U04 | [reference-apps](reference-apps.md#what-still-needs-a-badge) | 14 | The whole reference-app workflow on a badge: a real USB copy, HTTPS with the badge's clock and anchor, an hour of per-minute requests, transfers with the backlight off, current draw and wake latency, Wi-Fi leave and rejoin, core-1 facade calls, TLS heap, button response asleep, `ticks_ms` wrap, and the hand-over guard. |
+
+U05's own gates, all of them open:
+
+| Gate | Status |
+| --- | --- |
+| [The P08 repeat on this candidate](v1-bench.md) | Open |
+| [The integrated workflow on a badge: install, eject, defaults, Home, stop, delete, repair](v1-bench.md) | Open |
+| [Button-to-pixel latency](v1-bench.md) | Open |
+| [Callback duration](v1-bench.md) | Open |
+| [Radio servicing gaps](v1-bench.md) | Open |
+| [Flash stalls during a save](v1-bench.md) | Open |
+| [SRAM and PSRAM peaks under the combined workload](v1-bench.md) | Open |
+| [The ten-hour timed run](v1-bench.md) | Open |
