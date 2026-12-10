@@ -6,7 +6,7 @@ No hardware operation was performed for U05: no badge was flashed, run or measur
 
 ## The candidate
 
-The candidate is the image built at commit `e9e6ee4`, on base `origin/main` at `5e7ad45`. Later commits on this branch change only docs and the audit, which is not part of the image, so the image is the same. The artifact audit confirms the digest is unchanged at the PR head.
+The candidate is the image built at commit `e9e6ee4`, on base `origin/main` at `5e7ad45`. Later commits on this branch change only docs and the audit, which is not part of the image, so the image is the same. The artifact audit records the image digest, and it matches the value above.
 
 | Item | Value |
 | --- | --- |
@@ -76,14 +76,14 @@ Each of the eight mutants fails its designated check, so all eight `ok   mutant`
 
 ## Image audit
 
-`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py), which passed 35 checks on the image built at `e9e6ee4`. The audit inspects the built ELF and UF2 without running them and covers:
+`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py) (35 checks), which passes for this image. The audit inspects the built ELF and UF2 without running them and covers:
 
 - identity: the board name and version string;
 - layout: the S02 layout tool on the candidate and the U01, U02, U03 and U04 images, and the firmware growth;
 - the frozen code is the tested source: every string constant of the five extension modules, of `zeniba_shell.py` and of the three P08 gate modules is in the image, and every name in the shell's `EXTENSIONS` tuple is frozen;
 - no function changed size and none was added, and static SRAM is U01's;
 - the candidate's growth over U01 is the U02, U03 and U04 images' growth added up, within a slack of 256 bytes, so it adds nothing they do not;
-- the reference apps the bench installs: each Python file compiles, the worker's `app.json` names its entry and service, and their sha256 digests are recorded.
+- the reference apps the bench installs: each Python file compiles, the worker's `app.json` names its entry and service, and their sha256 digests are pinned.
 
 | Quantity | U01 | Candidate | Change |
 | --- | --- | --- | --- |

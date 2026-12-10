@@ -2,7 +2,7 @@
 
 Nothing on this page has been run. No hardware operation was performed for U05. Each run needs the maintainer's explicit request for that badge, a backup of its files first, and a separate evidence PR that records the board, the candidate commit and image digest, the setup, expected and observed behavior, and traces with credentials removed.
 
-The candidate's identity, digests and host evidence are in [V1 qualification](v1-qualification.md). The runs below turn its open hardware gates into recorded runs. This procedure was written at commit `899720b`; the commands and digests here refer to that commit unless they name another.
+The candidate's identity, digests and host evidence are in [V1 qualification](v1-qualification.md). The runs below turn its open hardware gates into recorded runs. The commands and digests here refer to the candidate image with UF2 SHA-256 `2b9b1f74ca62e8b9d4ecc1e32516eefc525e8285776d42913932f46a752a1fe7`. See [V1 qualification](v1-qualification.md) for its identification.
 
 ## Before any run
 
@@ -11,19 +11,19 @@ The candidate's identity, digests and host evidence are in [V1 qualification](v1
    nix build .#tufty2350-v1-candidate
    sha256sum result/zenibaos-v1-candidate.uf2
    ```
-   At `899720b` the digest is `2b9b1f74ca62e8b9d4ecc1e32516eefc525e8285776d42913932f46a752a1fe7`, the same as in the [candidate table](v1-qualification.md#the-candidate). Record the digest you get.
+   The digest is `2b9b1f74ca62e8b9d4ecc1e32516eefc525e8285776d42913932f46a752a1fe7`, the same as in the [candidate table](v1-qualification.md#the-candidate). Record the digest you get.
 2. Build the audit and record its `memory.txt` and `apps.txt`:
    ```sh
    nix build .#checks.x86_64-linux.tufty2350-v1-candidate -o v1-audit
    cat v1-audit/memory.txt v1-audit/apps.txt
    ```
-   At `899720b` the audit checks 32 artifacts and records the three reference app digests in `apps.txt`. The audit also checks that the P08 gate modules are still frozen in the image, so the repeat below can run on it.
+   The audit runs 35 checks and pins the three reference app digests in `apps.txt`. The audit also checks that the P08 gate modules are still frozen in the image, so the repeat below can run on it.
 3. Back up the badge as in [board services](board-services.md#1-back-up-the-badge), then record the private volume with `bench record` as in [the lifecycle gate](lifecycle-gate.md#bench-procedure). `record` writes `root-before.txt`, copies every root entry and reads each copy back, and once complete it refuses to run again.
 4. Flash: hold HOME (BOOT), press RESET and copy `result/zenibaos-v1-candidate.uf2` to the `RP2350` drive. The candidate boots the shell directly; the `COLD BOOT` screen belongs to the P08 image's own `main.py` and does not appear here.
 
 ## Repeat P08 on the candidate
 
-The candidate keeps the P08 gate modules frozen: the audit at `899720b` checks that `zeniba_p08.py`, `zeniba_p08_apps.py` and `zeniba_p08_trace.py` have all of their string constants in the image. But the gate does not start by itself. On P08's own image, `main.py` runs `zeniba_p08.main()` at boot; the candidate's `main.py` runs the shell. Start the gate by hand:
+The candidate keeps the P08 gate modules frozen: the audit checks that `zeniba_p08.py`, `zeniba_p08_apps.py` and `zeniba_p08_trace.py` have all of their string constants in the image. But the gate does not start by itself. On P08's own image, `main.py` runs `zeniba_p08.main()` at boot; the candidate's `main.py` runs the shell. Start the gate by hand:
 
 1. Provision as in [the lifecycle gate](lifecycle-gate.md#bench-procedure): the fixture's certificates and server, `bench record`, then `bench install`. P08 reads `/zeniba-net.json` (`CONFIG` in `experiment/lifecycle/zeniba_p08.py`) and the trust anchor `/zeniba-ca.der`; both live on the private volume, which the candidate mounts at `/` (`PRIVATE_ROOT` in `experiment/volumes/zeniba_volumes.py`).
 2. Boot with C held at start. The host fixture shows this starts recovery and nothing else: `C held at start: recovery, nothing started, no radio`, and a recovery boot attaches no extension.
