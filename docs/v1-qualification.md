@@ -6,7 +6,7 @@ No hardware operation was performed for U05: no badge was flashed, run or measur
 
 ## The candidate
 
-The candidate is identified by its UF2 SHA-256 below. Built from `main` after the V1 closure follow-up PR merged; the audit records the image digest, and it matches the value below.
+The candidate is identified by its UF2 SHA-256 below. Built on the head of PR #26 (V1 closure), whose tree is squash-merged into `main` unchanged; the audit records the image digest, and it matches the value below.
 
 | Item | Value |
 | --- | --- |
@@ -64,7 +64,7 @@ The mutants in `experiment/candidate/test/candidate_mutants.py` each break one r
 
 ### Results
 
-From a run on the build host, 10 December 2026:
+From a run on the build host, 10 December 2026, measured on the head of PR #26 (V1 closure), whose tree is squash-merged into `main` unchanged:
 
 ```text
 73 checks

@@ -378,6 +378,6 @@ The design limits are constants read from the `main` base named in the earlier s
 | A worker you want stopped | Processes (row 100): select the slot and press B. Stopping a foreground also stops the worker it owns. |
 | A worker you do not want started at boot | Boot apps (row 200): set either slot to `None`. |
 | A corrupt app volume | Storage and recovery (row 910): "Retry the app volume" first; if that fails, "Format the app volume", which erases only after three presses of B and keeps the private settings. |
-| First boot after stock firmware | The settings volume is unmounted. Storage and recovery (row 910): "Format settings volume", then confirm. |
+| First boot after stock firmware | The settings volume is unmounted. Back up the badge first ([board services](board-services.md#1-back-up-the-badge)): the format erases the stock firmware's files on the settings volume. Storage and recovery (row 910): "Format settings volume", then confirm. |
 | New firmware | Hold HOME/BOOT while pressing RESET. The RP2350 boot ROM drive appears before any firmware runs. |
 | The console | Ctrl-C at the USB console leaves the shell; `zeniba_recovery.menu()` is the console recovery. |

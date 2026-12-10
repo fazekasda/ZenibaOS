@@ -333,7 +333,7 @@ minimal edit that a check must catch:
 
 ### Results
 
-From a run on the build host, on `main` after the V1 closure follow-up PR merged:
+From a run on the build host, measured on the head of PR #26 (V1 closure), whose tree is squash-merged into `main` unchanged:
 
 ```
 91 checks
@@ -365,8 +365,8 @@ beside the launcher, and the build compares the frozen `zeniba_shell.py`
 byte for byte with U01's; `apps/clock` and `apps/minutely` reach a badge
 only through USB disk mode.
 
-For the image built on `main` after the V1 closure follow-up PR merged, the
-UF2 SHA-256 was
+For the image built on the head of PR #26 (V1 closure), whose tree is
+squash-merged into `main` unchanged, the UF2 SHA-256 was
 `c3260194ce215a030c2b17b62880b01110749852fd86e4c7e57ca700f6a52d59`
 (3,138,048 bytes) and the audit passed 18 checks. The growth is 2,592 bytes
 of frozen bytecode, all of it `.rodata` (+2,584 bytes, `.text` unchanged):
