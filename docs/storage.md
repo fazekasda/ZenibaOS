@@ -143,7 +143,7 @@ One coupling remains and needs a measurement. The collector gives up after 250 m
 
 [`zeniba_flash_dma.h`](../firmware/storage/zeniba_flash_dma.h) holds the rule; the badge and the host simulation include the same code with different register accessors. It reads each channel's registers once and writes nothing: no channel is disabled, aborted or reconfigured, no trigger is lost and no latched error bit is cleared.
 
-**Ownership: only the CPU writes the DMA registers.** The review of `9b6aaec` found an interleaving no reading of the registers can rule out. The scan reads channel X, idle with nothing chaining to it. Then channel W's last write, into X's `CTRL_TRIG`, starts X on flash. By the time the scan reads W, W is idle and unchained, so it is skipped. Every register as read is harmless while X runs. A control block can also rewrite descriptors, rewrite W itself, or trigger through `MULTI_CHAN_TRIGGER`, all between two reads. So the image takes that ability away:
+**Ownership: only the CPU writes the DMA registers.** The review of `9b6aaec` (PR #13 branch; squash-merged as `79a07a7`) found an interleaving no reading of the registers can rule out. The scan reads channel X, idle with nothing chaining to it. Then channel W's last write, into X's `CTRL_TRIG`, starts X on flash. By the time the scan reads W, W is idle and unchained, so it is skipped. Every register as read is harmless while X runs. A control block can also rewrite descriptors, rewrite W itself, or trigger through `MULTI_CHAN_TRIGGER`, all between two reads. So the image takes that ability away:
 
 - `zf_dma_guard_init()`, a constructor in `zeniba_flash_rp2.c` that the SDK's `runtime_init()` runs before `main()`, clears `ACCESSCTRL_DMA.DMA`. The DMA master then may not access the DMA register block, and a DMA write there raises a bus error and halts that channel (`CTRL_TRIG.AHB_ERROR`). ACCESSCTRL takes its password (`0xacce` in the upper half) and Secure privileged writes only. `LOCK.DMA` is set out of reset, so the DMA cannot write ACCESSCTRL to undo the guard.
 - The rule reads the guard back first, in every check, from RAM. If the DMA bit is set (the write did not take, or something cleared it), the unit is refused with `ZF_DMA_UNGUARDED` and the channels are left alone; the service does not re-apply the guard behind a running guest's back. `stats()` reports `dma_guarded` and the bench fails without it.
@@ -246,11 +246,11 @@ statistics: 400000 invalid calls, 400000 handler refusals, 401 writes (1 refused
 
 That run of `nix flake check` passed all 965 `host_flash` checks (the count varies by a few with the number of refused saves), 52 `host_msc` checks and `host_dma_regs` (31 constants), and all 20 mutants failed. `storage-boot-tests` passed boot_mount (96), settings_save (32), bench (12) and the 13 tests of `test_bench_net.py`; in its overlap run the correlator proved 2 of 6 saves, with a clock-offset uncertainty of 98 ms.
 
-On one CPU (`taskset -c 0`) both statistics tests pass, and the `stats` mutant fails at the deterministic lock test in each of three runs. The stress test's liveness checks (worker writes, collections) fail on one CPU, on this branch and on `dedd8f2` alike: two simulated cores need two host CPUs to make progress inside its 60 s cap. The hosted runner has two.
+On one CPU (`taskset -c 0`) both statistics tests pass, and the `stats` mutant fails at the deterministic lock test in each of three runs. The stress test's liveness checks (worker writes, collections) fail on one CPU, on this branch and on `dedd8f2` (PR #13 branch; squash-merged as `79a07a7`) alike: two simulated cores need two host CPUs to make progress inside its 60 s cap. The hosted runner has two.
 
 These numbers describe the model, with a simulated erase of 200 µs and program of 20 µs and host scheduling noise. They are not badge timings.
 
-### The hosted CI failure on `f1ae092`
+### The hosted CI failure on `f1ae092` (PR #13 branch; squash-merged as `79a07a7`)
 
 The hosted job failed three checks in the live save, with save error `-5`, the wrong settings read back, and four failed worker writes. The live save and stress tests treated `ZF_EBUSY` as a failure. On a 2-vCPU runner, the simulation's wall-clock lock, park and DMA timeouts expire, so the service correctly refused some units (the slowest save took 1.19 s), and littlefs reported the refusal as `-EIO`. That is the API working, not a protocol error, but the tests did not exercise or check the refusal contract. They now:
 
@@ -261,7 +261,7 @@ The hosted job failed three checks in the live save, with save error `-5`, the w
 
 The refusal sweeps showed the contract holds with the image's littlefs flags, including programs refused partway. While building them I also found a test artifact: when refusals came faster than one save's units, the save could never finish, and the old loop then recorded the unsaved text as the previous settings. Six copies of the test suite run at once on two CPUs all pass.
 
-### The review of `36528d7`
+### The review of `36528d7` (PR #13 branch; squash-merged as `79a07a7`)
 
 Four findings, fixed host-only:
 
@@ -270,7 +270,7 @@ Four findings, fixed host-only:
 - **Refusal tests.** The live save checked a global EBUSY counter that the other core's writes also raise, and read whole statistics structs while threads ran. The block device now records the status of the operation littlefs saw fail; success is coupled to the new value read through a second mount, and a block-level check catches a device that reports success for a refused operation. Negative controls for false success and the wrong errno must fail. Sixteen copies of `host_flash` run at once on two CPUs (`taskset -c 0,1`) all pass.
 - **USB retry budget.** The busy count reset only when the LBA or offset changed, so a host that reset the device during a busy WRITE10 and sent the same command again inherited the old count. It is now scoped to the command through the driver (above), and the test drives a real BOT reset and a bus reset through the class driver.
 
-### The review of `dedd8f2`
+### The review of `dedd8f2` (PR #13 branch; squash-merged as `79a07a7`)
 
 Four findings, fixed host-only:
 
@@ -281,7 +281,7 @@ Four findings, fixed host-only:
 
 While running the checks, `test_bench_net.py`'s initial-pause scenario failed once with `ERR_TIMEOUT`. Its 15 s fixture pause equalled the P07 service's 15 s idle deadline, so whether the transfer survived the pause depended on when the bench polled. The pause is now 10 s, still far longer than the saves it must cover.
 
-### The review of `9b6aaec` and its hosted CI run
+### The review of `9b6aaec` and its hosted CI run (PR #13 branch; squash-merged as `79a07a7`)
 
 - **DMA reprogramming during the scan.** A channel's last write into another channel's registers can start it between two of the scan's reads, after which the writer is idle and unchained and the started channel was already read idle. Counting starts over the chain graph cannot see that, so the image now enforces an ownership rule: only the CPU may write DMA registers (see [DMA admission rule](#dma-admission-rule)). The register model now executes DMA-block writes, reproduces the cited interleaving and shows that the guard closes it. A new `guard` mutant, which skips the guard check, must fail. The audit checks that the guard constructor is in the constructor table `runtime_init()` walks and that the RAM-resident check reads ACCESSCTRL.
 - **Statistics comments and Python reset.** The comments said a snapshot never sees half of a unit's accounting; the per-call counters are separate updates, and the comments now say which updates go together. `_zeniba_flash.reset_stats()` returned `None`, so a Python `stats()` then `reset_stats()` could lose updates in between; it now returns what it cleared.
@@ -297,9 +297,9 @@ The check also builds 20 mutants, each with one rule removed, and requires every
 - busy flash channels admitted: PSRAM faults;
 - chains into flash channels ignored: PSRAM faults from the repeating handoff;
 - spans ignored (current address only): the span cases;
-- the count read after both addresses (the order before the review of `380bf09`): the reverse-read and double-stride cases, the fuzz and the read-order check;
+- the count read after both addresses (the order before the review of `380bf09` (PR #13 branch; squash-merged as `79a07a7`)): the reverse-read and double-stride cases, the fuzz and the read-order check;
 - the DMA ownership guard not checked: every scene run without the guard is admitted instead of refused as UNGUARDED;
-- one run of the larger of count and reload (the rule before the review of `dedd8f2`): the shared-predecessor case and the fuzz;
+- one run of the larger of count and reload (the rule before the review of `dedd8f2` (PR #13 branch; squash-merged as `79a07a7`)): the shared-predecessor case and the fuzz;
 - chain cycles not unbounded: the cycle 1 KiB above XIP;
 - a predecessor's own starts not counted: the shared-predecessor case;
 - the double stride taken as a fixed address: the double-stride cases and the fuzz;
@@ -363,7 +363,7 @@ The check also builds 20 mutants, each with one rule removed, and requires every
 - the runtime adapter, relay, loader and operation table input sections have exactly P08's sizes;
 - memory: static SRAM grows by 7,748 bytes: `.bss` +6,124 (4 KiB staging, 2 KiB stack, service state) and `.data` +1,624 (the code that must run from SRAM: masked section, the DMA rule with its chain bound and guard read, lockout victim). Flash grows by 14,920 bytes.
 
-For the image built on 8 December 2026 from `main` with S01 merged and the fixes for the review of `9b6aaec`, the UF2 SHA-256 was `3d2cd0e993aeb5635a7269a2fd6dcad638f5a8027b77d6e1d825ff8a3c4d2d21` (3,022,336 bytes); the audit passed 105 checks. Rebuild and compare before any bench run; any change under `firmware/` or `experiment/` changes it.
+For the image built on 8 December 2026 from `main` with S01 merged and the fixes for the review of `9b6aaec` (PR #13 branch; squash-merged as `79a07a7`), the UF2 SHA-256 was `3d2cd0e993aeb5635a7269a2fd6dcad638f5a8027b77d6e1d825ff8a3c4d2d21` (3,022,336 bytes); the audit passed 105 checks. Rebuild and compare before any bench run; any change under `firmware/` or `experiment/` changes it.
 
 ## Commands
 

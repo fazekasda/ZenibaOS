@@ -35,6 +35,19 @@ MUTANTS = (
      [("        clear_selection(pkg_id)\n", "        pass\n")],
      "the saved worker is cleared",
      "zeniba_files.py"),
+    ("Files deletes without stopping the package",
+     [("        if not sh.stop_package(pkg_id):\n", "        if False:\n")],
+     "the running worker was stopped through the shell before the delete",
+     "zeniba_files.py"),
+    ("Files removes the folder before stopping the package",
+     [("        if not sh.stop_package(pkg_id):\n"
+       "            return \"An app did not stop; nothing was deleted.\"\n"
+       "        remove_tree(APPS + \"/\" + pkg_id)\n",
+       "        remove_tree(APPS + \"/\" + pkg_id)\n"
+       "        if not sh.stop_package(pkg_id):\n"
+       "            return \"An app did not stop; nothing was deleted.\"\n")],
+     "the worker slot was already free when the first file was removed",
+     "zeniba_files.py"),
     ("a foreground that fails is not reported",
      [("            elif reason != REPLACED:\n", "            elif False:\n")],
      "the broken clock returns to the launcher with the reason",

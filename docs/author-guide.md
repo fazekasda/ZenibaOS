@@ -365,7 +365,7 @@ A guest can start only its own package's worker. References 1 and 2 name an empt
 | SRAM and PSRAM peaks | not measured | not measured |
 | Battery current | not measured | not measured |
 
-The design limits are constants read from the `main` base named in the earlier sections of this guide. The image figures come from the candidate audit, `nix build .#checks.x86_64-linux.tufty2350-v1-candidate`, for the candidate image `2b9b1f74…` (see [v1-qualification.md](v1-qualification.md)); no badge has run the candidate. The [V1 bench procedure](v1-bench.md) describes how the `not measured` rows will be measured.
+The design limits are constants read from the `main` base named in the earlier sections of this guide. The image figures come from the candidate audit, `nix build .#checks.x86_64-linux.tufty2350-v1-candidate`, for the candidate image `608c9f18…` (see [v1-qualification.md](v1-qualification.md)); no badge has run the candidate. The [V1 bench procedure](v1-bench.md) describes how the `not measured` rows will be measured.
 
 ## Recovery
 
@@ -378,5 +378,6 @@ The design limits are constants read from the `main` base named in the earlier s
 | A worker you want stopped | Processes (row 100): select the slot and press B. Stopping a foreground also stops the worker it owns. |
 | A worker you do not want started at boot | Boot apps (row 200): set either slot to `None`. |
 | A corrupt app volume | Storage and recovery (row 910): "Retry the app volume" first; if that fails, "Format the app volume", which erases only after three presses of B and keeps the private settings. |
+| First boot after stock firmware | The settings volume is unmounted. Back up the badge first ([board services](board-services.md#1-back-up-the-badge)): the format erases the stock firmware's files on the settings volume. Storage and recovery (row 910): "Format settings volume", then confirm. |
 | New firmware | Hold HOME/BOOT while pressing RESET. The RP2350 boot ROM drive appears before any firmware runs. |
 | The console | Ctrl-C at the USB console leaves the shell; `zeniba_recovery.menu()` is the console recovery. |

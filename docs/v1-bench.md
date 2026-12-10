@@ -2,7 +2,7 @@
 
 Nothing on this page has been run. No hardware operation was performed for U05. Each run needs the maintainer's explicit request for that badge, a backup of its files first, and a separate evidence PR that records the board, the candidate commit and image digest, the setup, expected and observed behavior, and traces with credentials removed.
 
-The candidate's identity, digests and host evidence are in [V1 qualification](v1-qualification.md). The runs below turn its open hardware gates into recorded runs. The commands and digests here refer to the candidate image with UF2 SHA-256 `2b9b1f74ca62e8b9d4ecc1e32516eefc525e8285776d42913932f46a752a1fe7`. See [V1 qualification](v1-qualification.md) for its identification.
+The candidate's identity, digests and host evidence are in [V1 qualification](v1-qualification.md). The runs below turn its open hardware gates into recorded runs. The commands and digests here refer to the candidate image with UF2 SHA-256 `608c9f1802d48602e79f89ded791aae4b9502dd3b17959ffbc1af4cc957ab138`. See [V1 qualification](v1-qualification.md) for its identification.
 
 ## Before any run
 
@@ -11,21 +11,22 @@ The candidate's identity, digests and host evidence are in [V1 qualification](v1
    nix build .#tufty2350-v1-candidate
    sha256sum result/zenibaos-v1-candidate.uf2
    ```
-   The digest is `2b9b1f74ca62e8b9d4ecc1e32516eefc525e8285776d42913932f46a752a1fe7`, the same as in the [candidate table](v1-qualification.md#the-candidate). Record the digest you get.
+   The digest is `608c9f1802d48602e79f89ded791aae4b9502dd3b17959ffbc1af4cc957ab138`, the same as in the [candidate table](v1-qualification.md#the-candidate). Record the digest you get.
 2. Build the audit and record its `memory.txt` and `apps.txt`:
    ```sh
    nix build .#checks.x86_64-linux.tufty2350-v1-candidate -o v1-audit
    cat v1-audit/memory.txt v1-audit/apps.txt
    ```
-   The audit runs 35 checks and pins the three reference app digests in `apps.txt`. The audit also checks that the P08 gate modules are still frozen in the image, so the repeat below can run on it.
+   The audit runs 35 checks and pins the three reference app digests (`APP_SHA256` in `experiment/candidate/audit.py`) and records them in `apps.txt`. The audit also checks that the P08 gate modules are still frozen in the image, so the repeat below can run on it.
 3. Back up the badge as in [board services](board-services.md#1-back-up-the-badge), then record the private volume with `bench record` as in [the lifecycle gate](lifecycle-gate.md#bench-procedure). `record` writes `root-before.txt`, copies every root entry and reads each copy back, and once complete it refuses to run again.
 4. Flash: hold HOME (BOOT), press RESET and copy `result/zenibaos-v1-candidate.uf2` to the `RP2350` drive. The candidate boots the shell directly; the `COLD BOOT` screen belongs to the P08 image's own `main.py` and does not appear here.
+5. On a badge that last ran stock 3.x firmware, open Storage and recovery (launcher row 910), choose Format settings volume and confirm. The candidate leaves a stock LittleFS volume [unmounted](storage.md#boot-mount), and the confirmation screen erases only after three presses of B, as described in [the launcher](launcher.md#screens). Until the format, Boot apps reports `Not saved` and `bench install` has no volume to write. After this format, the owner's stock files come back from the board backup taken in step 3 ([board services](board-services.md#1-back-up-the-badge)), reflashed with the stock firmware, not through `bench restore`, which would stop at its `root-before.txt` comparison. Record that the format was done.
 
 ## Repeat P08 on the candidate
 
 The candidate keeps the P08 gate modules frozen: the audit checks that `zeniba_p08.py`, `zeniba_p08_apps.py` and `zeniba_p08_trace.py` have all of their string constants in the image. But the gate does not start by itself. On P08's own image, `main.py` runs `zeniba_p08.main()` at boot; the candidate's `main.py` runs the shell. Start the gate by hand:
 
-1. Provision as in [the lifecycle gate](lifecycle-gate.md#bench-procedure): the fixture's certificates and server, `bench record`, then `bench install`. P08 reads `/zeniba-net.json` (`CONFIG` in `experiment/lifecycle/zeniba_p08.py`) and the trust anchor `/zeniba-ca.der`; both live on the private volume, which the candidate mounts at `/` (`PRIVATE_ROOT` in `experiment/volumes/zeniba_volumes.py`).
+1. Provision as in [the lifecycle gate](lifecycle-gate.md#bench-procedure): the fixture's certificates and server, `bench record`, then `bench install`. `bench install` runs after the format in [Before any run](#before-any-run), step 5. P08 reads `/zeniba-net.json` (`CONFIG` in `experiment/lifecycle/zeniba_p08.py`) and the trust anchor `/zeniba-ca.der`; both live on the private volume, which the candidate mounts at `/` (`PRIVATE_ROOT` in `experiment/volumes/zeniba_volumes.py`).
 2. Boot with C held at start. The host fixture shows this starts recovery and nothing else: `C held at start: recovery, nothing started, no radio`, and a recovery boot attaches no extension.
 3. At the console press Ctrl-C, which leaves the shell (`experiment/launcher/main.py`), then run the gate:
    ```text
@@ -39,7 +40,7 @@ Running P08 from the candidate's REPL is untested. If the gate refuses to start 
 
 The order follows the workflow of the host fixture `experiment/candidate/test/candidate.py`. Each item says what to do and quotes the check the fixture makes for the same step; the badge evidence records what you saw against that check. The fixture's attach and coexist cases run on the host only and have no badge step.
 
-1. In USB disk mode, copy `apps/clock` and `apps/minutely` from this repository to `/system/apps`, and copy `wifi.json` to `/system/`. Copy, over USB disk mode, a DER root certificate (at most 4,096 bytes) that validates the server named by `URL` in `apps/minutely/worker.py` to `/system/ca.der`. P08 reads its anchor from `/zeniba-ca.der` on the private volume, installed by `bench install`, while the shell and its workers read `/system/ca.der` on the public volume. The fixture's install case checks `clock is installed as a foreground app`, `minutely is installed as a worker with service minutely` and `the installed clock is byte-identical`.
+1. In USB disk mode, copy `apps/clock` and `apps/minutely` from this repository to `/system/apps`, and copy `wifi.json` ([the Wi-Fi file](network-config.md#the-wi-fi-file)) to `/system/`. Enter USB disk mode from launcher row 900, "USB disk mode", the recovery menu's "USB disk mode", or a double-tap of RESET, as [the USB disk doc](usb-disk.md) describes. Copy, over USB disk mode, a DER root certificate (at most 4,096 bytes) that validates the server named by `URL` in `apps/minutely/worker.py` to `/system/ca.der`. P08 reads its anchor from `/zeniba-ca.der` on the private volume, installed by `bench install`, while the shell and its workers read `/system/ca.der` on the public volume. The fixture's install case checks `clock is installed as a foreground app`, `minutely is installed as a worker with service minutely` and `the installed clock is byte-identical`.
 2. Eject the badge from the host. The fixture performs the eject inside the same case, and its boot afterwards finds both packages, as in item 1's checks.
 3. Choose Boot apps, select clock as the foreground and minutely as the worker. The fixture checks `Boot apps opens its screen`, `FG clock and WK minutely chosen` and `the pair is saved`.
 4. Reset. The fixture checks `the boot log shows the saved pair`, `both defaults run after the reboot`, `the reference clock draws the time` and `the worker got the network and its first fetch ended OK`.
@@ -66,6 +67,8 @@ Run these with the candidate flashed and the workload above active, so the measu
 | SRAM and PSRAM peaks | The P08 `MEM` lines: `sram static`, `malloc_live_max`, `arena_max_since_power_on`, `gc_used_max`, the stack watermarks. Quote the cold run: only the first run after a cold boot has arena numbers that start clean, and record `power_on_run` with every `MEM` line. | The P08 run log | Not run |
 | Queued IPC and launcher-open memory | U02's console line `procman: Home gen=%d queued=%d free=%d alloc=%d`, printed when Home holds the foreground | The badge log of a run that presses Home with requests outstanding | Not run |
 
+- Flash stalls: the S02 bench samples core 1's loop counter just outside each save call (`l0, c0` before and `l1, c1` after, in `experiment/storage/zeniba_s02.py`), so a core 1 that is blocked for the whole save can still show progress. Only the "a collection ran during a save" rule catches that case. Read the flash-stall result with that in mind. The fix is deferred to the hardware bench phase.
+
 ## Timed power run
 
 The planning workload is ten screen-on hours with the clock displayed and one web update per minute.
@@ -73,7 +76,7 @@ The planning workload is ten screen-on hours with the clock displayed and one we
 1. Start on a full charge.
 2. Boot the candidate, choose clock as the foreground and minutely as the worker through Boot apps, and let it run for ten hours with one request a minute.
 3. Log the completed requests, their lateness, the screen-on time and the elapsed time until the badge shuts down or the battery empties.
-4. Brightness. The board starts the backlight at 230 of 255 (`BACKLIGHT_DEFAULT` in `experiment/board-services/src/display.c`). U04's Screen off sets the backlight to 0, and waking from it or from Sleep sets `BACKLIGHT_ON = 255` (`experiment/refapps/zeniba_power.py`). There is no wearer brightness setting, so the planning estimate's "50% brightness" has no setting on this image. Record the level actually used for the whole run.
+4. Brightness. The board starts the backlight at 230 of 255 (`BACKLIGHT_DEFAULT` in `experiment/board-services/src/display.c`). U04's Screen off sets the backlight to 0, and waking from it or from Sleep restores the boot level with `BACKLIGHT_ON = 230` (`experiment/refapps/zeniba_power.py`). There is no wearer brightness setting, so the planning estimate's "50% brightness" has no setting on this image. Record the level actually used for the whole run.
 5. The battery is a 1,000 mAh LiPo per Pimoroni's specification ([hardware](hardware.md)). That is a specification, not a measurement.
 6. Fill the measured inputs, the baseline current, the charge per request, the usable capacity assumption and the brightness level, into the [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate).
 

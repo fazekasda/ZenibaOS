@@ -378,9 +378,52 @@ def workflow_repair(sh):
         check(f.read() == REF["apps/clock/main.py"], "the repaired clock is byte-identical")
 
 
+def case_delete_running():
+    h.case("Files: deleting a package stops its running worker first")
+    files = dict(BASE)
+    files.update(REF)
+    volume(files, selection=("clock", "minutely"), wifi=WIFI)
+    sh = boot_once()
+    run(sh, 3000)
+    wk = z.occupant(WK)
+    check(wk != 0, "minutely runs as the worker")
+    del ROUTE[:]
+    # Record who holds the worker slot when zeniba_files removes its first
+    # file: the stop must have freed it already. The boot re-imported the
+    # extension, so patch the module attribute only after boot_once().
+    import zeniba_files
+
+    SEEN = []
+    real_remove_tree = zeniba_files.remove_tree
+
+    def spy_remove_tree(path, depth=0):
+        if not SEEN:
+            SEEN.append(z.occupant(WK))
+        return real_remove_tree(path, depth)
+
+    zeniba_files.remove_tree = spy_remove_tree
+    try:
+        press(sh, HOME)
+        open_row(sh, "Files")
+        scr = sh.screens["files"][0]
+        check(goto(sh, scr, "apps"), "/system lists apps")
+        press(sh, A)
+        check(goto(sh, scr, "minutely"), "/system/apps lists minutely")
+        press(sh, B)
+        press(sh, A)
+        run(sh, 100)
+        check(z.occupant(WK) == 0 and [(s, g, e) for s, g, e in ROUTE] == [(WK, wk, True)],
+              "the running worker was stopped through the shell before the delete (%r)" % (ROUTE,))
+        check(SEEN and SEEN[0] == 0,
+              "the worker slot was already free when the first file was removed (%r)" % (SEEN,))
+    finally:
+        zeniba_files.remove_tree = real_remove_tree
+
+
 case_attach()
 case_coexist()
 case_routing()
+case_delete_running()
 sh = workflow_install()
 sh = workflow_home_stop(sh)
 sh = workflow_delete(sh)

@@ -32,7 +32,7 @@ An ordinary boot runs in this order:
 
 With no saved foreground the launcher opens with "No default app is chosen yet". With a saved worker and no usable foreground, the worker starts and the launcher opens.
 
-The trust anchor for HTTPS is `/system/ca.der`, a DER certificate of at most 4,096 bytes on the public volume, read once when the network starts. Without it the service still joins, and HTTPS transfers fail certificate validation. S06 left the anchor's location to later tasks. This is U01's choice so a wearer can install one over USB, and U03 or U04 can move it.
+The trust anchor for HTTPS is `/system/ca.der`, a DER certificate of at most 4,096 bytes on the public volume, read once when the network starts. Without it the service still joins, and HTTPS transfers fail certificate validation. S06 left the anchor's location to later tasks. This is U01's choice so a wearer can install one over USB. Neither U03 nor U04 moved it, so `/system/ca.der` is the trust anchor for V1.
 
 ## The system loop
 
@@ -285,7 +285,7 @@ The U01 fixture's output is byte-identical to its output before the seam refacto
 
 The runtime rule and the seam bindings are in `firmware/runtime`, so every image from P04 on carries them and their digests moved. Their audits pass unchanged. The S05 image this audit compares with has the bindings too, so they add no function to the comparison.
 
-For the image built on 9 December 2026 from commit `2f7ccbd` (this change on `main` at `6728b94`, S06), the UF2 SHA-256 was `886c82ef1f3370b48b2c3ba4ce74735f5af508a5bcbc86c2b5c9816dbb0225b7` (3,116,544 bytes), and the audit passed 61 checks. The S05 image it is compared with, rebuilt with the runtime rule, was `07034bab6a63277ecbb9919173de0ca4a0655d0745e98a4e380cde1737cd5f68`.
+For the image built on 9 December 2026 from commit `2f7ccbd` (PR #18 branch; squash-merged as `5119984`) (this change on `main` at `6728b94`, S06), the UF2 SHA-256 was `886c82ef1f3370b48b2c3ba4ce74735f5af508a5bcbc86c2b5c9816dbb0225b7` (3,116,544 bytes), and the audit passed 61 checks. The S05 image it is compared with, rebuilt with the runtime rule, was `07034bab6a63277ecbb9919173de0ca4a0655d0745e98a4e380cde1737cd5f68`.
 
 The bench `zeniba_s02.py`, frozen into S02 and every later image, now waits for core 1 to start before its first save. After that change (commit `23b6c54`, PR #20, on `main` at `5119984`), the U01 UF2 SHA-256 is `ffebae00ec94b8ce086f8a690b8515193f8d0406d1dc3150d0ed3667fbbc923d` (3,116,544 bytes) and S05's is `b9585afcdb06bb08f932c51c34d628dd867f0b1ecfeeed800de490c0fbc48e4b`. The audit passes the same 61 checks, and both images grew by 104 bytes of frozen bytecode:
 
@@ -295,7 +295,7 @@ The bench `zeniba_s02.py`, frozen into S02 and every later image, now waits for 
 | Firmware partition free | | 539,172 B | |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
-For the image built on 9 December 2026 from commit `90eb68d` (the shell seams and their review fixes, on `main` at `23b6c54`, U01), the UF2 SHA-256 was `c4b0168ccfb84ce500cefcf32614fe2af21ae47a8a209235492c72ae04ae5589` (3,132,928 bytes), and the audit passed 72 checks. The S05 image it is compared with, rebuilt with the same runtime, was `b9271ced0ae0c8c1d4d23398ae03168b38b9f2b01d5b60a77f29718949a3bf20`:
+For the image built on 9 December 2026 from commit `90eb68d` (PR #19 branch; squash-merged as `4618ddc`) (the shell seams and their review fixes, on `main` at `23b6c54`, U01), the UF2 SHA-256 was `c4b0168ccfb84ce500cefcf32614fe2af21ae47a8a209235492c72ae04ae5589` (3,132,928 bytes), and the audit passed 72 checks. The S05 image it is compared with, rebuilt with the same runtime, was `b9271ced0ae0c8c1d4d23398ae03168b38b9f2b01d5b60a77f29718949a3bf20`:
 
 | Quantity | S05 | U01 | Change |
 | --- | --- | --- | --- |
@@ -303,9 +303,9 @@ For the image built on 9 December 2026 from commit `90eb68d` (the shell seams an
 | Firmware partition free | | 531,036 B | |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
-Before the rebase onto `23b6c54`, the same change at commit `24edb21` (on `main` at `5119984`) built U01 `7b60bb9181fc1e9882a36762d93ae79c82a195c86ba03538b0908d5f5c569244` (3,132,928 bytes, 1,566,004 B used, 531,148 B free) against S05 `3bd8e5e0868cbda33b63ec8f506a6c07051d5aa33d934ab7df219e05944147c7` (1,525,608 B). The core 1 wait in `zeniba_s02.py` adds 104 B to S05 and, with alignment, 112 B to U01. Its audit also passed 72 checks.
+Before the rebase onto `23b6c54`, the same change at commit `24edb21` (PR #19 branch; squash-merged as `4618ddc`) (on `main` at `5119984`) built U01 `7b60bb9181fc1e9882a36762d93ae79c82a195c86ba03538b0908d5f5c569244` (3,132,928 bytes, 1,566,004 B used, 531,148 B free) against S05 `3bd8e5e0868cbda33b63ec8f506a6c07051d5aa33d934ab7df219e05944147c7` (1,525,608 B). The core 1 wait in `zeniba_s02.py` adds 104 B to S05 and, with alignment, 112 B to U01. Its audit also passed 72 checks.
 
-The reviewed U01 image (`886c82ef1f3370b48b2c3ba4ce74735f5af508a5bcbc86c2b5c9816dbb0225b7`, commit `2f7ccbd`, 3,116,544 bytes) used 1,557,876 B with 539,276 B free. U01 on `main` at `23b6c54` (`ffebae00ec94b8ce086f8a690b8515193f8d0406d1dc3150d0ed3667fbbc923d`) uses 1,557,980 B with 539,172 B free. Against that, the seams add 8,136 B. That is 7,792 B of `.rodata` for the frozen shell bytecode and strings, and 344 B of `.text` for the three bindings and the two Rust exports in every image. Before the rebase, the review fixes accounted for 808 B of that `.rodata` (reference clearing, the late `OWNED_REF` registration, the `busy_begin()` refusals and `EV_RESUMED`), with no change to `.text` or to any function's size. Static SRAM did not change.
+The reviewed U01 image (`886c82ef1f3370b48b2c3ba4ce74735f5af508a5bcbc86c2b5c9816dbb0225b7`, commit `2f7ccbd` (PR #18 branch; squash-merged as `5119984`), 3,116,544 bytes) used 1,557,876 B with 539,276 B free. U01 on `main` at `23b6c54` (`ffebae00ec94b8ce086f8a690b8515193f8d0406d1dc3150d0ed3667fbbc923d`) uses 1,557,980 B with 539,172 B free. Against that, the seams add 8,136 B. That is 7,792 B of `.rodata` for the frozen shell bytecode and strings, and 344 B of `.text` for the three bindings and the two Rust exports in every image. Before the rebase, the review fixes accounted for 808 B of that `.rodata` (reference clearing, the late `OWNED_REF` registration, the `busy_begin()` refusals and `EV_RESUMED`), with no change to `.text` or to any function's size. Static SRAM did not change.
 
 Any change under `firmware/` or `experiment/` changes the digest. Rebuild and compare before a bench run.
 

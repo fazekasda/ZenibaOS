@@ -171,7 +171,7 @@ setup host tests: ok
 
 The U03 follow-up added test cases only; the image figures below are unchanged because no frozen module changed.
 
-Commit `5b5ded5`, based on `main` at `2e41322`.
+Commit `5b5ded5` (PR #24 branch; squash-merged as `92827c8`), based on `main` at `2e41322`.
 
 ## Image audit
 
@@ -194,7 +194,7 @@ Commit `5b5ded5`, based on `main` at `2e41322`.
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
 The audit passed 18 checks. For the image built on 9 December 2026 from
-commit `958ceac`, the UF2 SHA-256 was
+commit `958ceac` (PR #21 branch; squash-merged as `1135e01`), the UF2 SHA-256 was
 `05b82d12b892901cad13f25fbff3907abfa8c40001d5ea5acc8432a2427c847f`
 (3,149,824 bytes).
 

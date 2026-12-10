@@ -230,7 +230,7 @@ The S02 `storage-boot-tests` run on the extended fake unchanged, since the new c
 
 ### Results
 
-From a run of the check on the build host, 8 December 2026, on the fixes for the review of `c9a7f8d`:
+From a run of the check on the build host, 8 December 2026, on the fixes for the review of `c9a7f8d` (PR #14 branch; squash-merged as `850d0de`):
 
 ```
 public_mount: 449 checks, ok
@@ -260,7 +260,7 @@ In the format sweep, cut 0 lands on the zeroing of the boot sector and leaves th
 - recovery availability: every main-flash UF2 block lies in the firmware partition, none in the public or private partitions, and the frozen names `zeniba_recovery.py`, `zeniba_volumes.py`, `main.py` and `_boot_fat.py` and the recovery texts are in the flashed firmware bytes;
 - no C change: every flash-service and port symbol (`zf_*`, `rp2_flash_*`, `tud_msc_*`, `msc_*`, the masked section and the lockout) has S02's size, and static SRAM is unchanged.
 
-For the image built on 8 December 2026 from `main` at `79a07a7` with this change and the fixes for the reviews of `e9a4aac` and `c9a7f8d`, the UF2 SHA-256 was `cf2a38d16cb557edc85c1eda85a16823dea6bc170bd3a1b37265b14f96ee4475` (3,045,376 bytes) and the audit passed 36 checks:
+For the image built on 8 December 2026 from `main` at `79a07a7` with this change and the fixes for the reviews of `e9a4aac` (PR #14 branch; squash-merged as `850d0de`) and `c9a7f8d` (PR #14 branch; squash-merged as `850d0de`), the UF2 SHA-256 was `cf2a38d16cb557edc85c1eda85a16823dea6bc170bd3a1b37265b14f96ee4475` (3,045,376 bytes) and the audit passed 36 checks:
 
 | Quantity | S02 | S03 | Change |
 | --- | --- | --- | --- |
@@ -328,7 +328,7 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 - `format_public` creates a volume with `VfsFat.mkfs` defaults (FAT12 at 4 KiB sectors, no label), the same as the vendor's in-firmware format.
 - The selection names packages; it does not check that they exist.
 
-## Review of `e9a4aac`
+## Review of `e9a4aac` (PR #14 branch; squash-merged as `850d0de`)
 
 Four blocking findings, fixed host-only:
 
@@ -339,7 +339,7 @@ Four blocking findings, fixed host-only:
 
 Also changed: the recovery reasons say what one boot sector shows rather than claiming a whole partition is erased. `layout_ok()` separates a mounted volume with layout issues from a fully usable one. The recovery text gives a backup path available today, `picotool save` in BOOTSEL mode, instead of the S05 disk mode.
 
-## Review of `c9a7f8d`
+## Review of `c9a7f8d` (PR #14 branch; squash-merged as `850d0de`)
 
 One merge blocker and three further findings, fixed host-only:
 

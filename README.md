@@ -17,7 +17,7 @@ The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pi
 
 `nix build .#tufty2350-v1-candidate` builds the V1 candidate. To write apps for it, start with the [app author guide](docs/author-guide.md).
 
-Each V1 task has its own image. S02 to S06 and U01 each build on the one before; U02, U03 and U04 each add one extension to U01; the candidate combines them:
+Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build on S03; U01 builds on S05; U02, U03 and U04 each add one extension to U01; the candidate also builds on U01 and carries every extension:
 
 | Package | Adds | Notes |
 | --- | --- | --- |

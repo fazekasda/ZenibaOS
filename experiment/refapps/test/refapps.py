@@ -323,8 +323,12 @@ def case_worker_waiters():
     # "next" from PEEK never reaches the worker: the cap is exercised by
     # calling on_request directly with a stub that records the replies.
     # The presses come after 12 s so their 60 s timeouts land after the
-    # next fetch (about 65 s, POLL_MS = 5000), and the list is cleared by
-    # the real fetch rather than by the timeouts.
+    # next fetch, and the list is cleared by the real fetch rather than by
+    # the timeouts or by tick()'s early reply. The presses wait five more
+    # seconds: they park at three polls, so the early reply needs 11 polls
+    # and lands at about 70 s, after the fetch (about 65 s) and its clear.
+    # The run ends at about 67 s, between the fetch's clear and the early
+    # reply, so the check sees the fetch's clear and not tick()'s rebuild.
     run(sh, 12000)
     w = worker_mod()
     calls = []
@@ -343,15 +347,39 @@ def case_worker_waiters():
     finally:
         w.ipc = real_ipc
     del w.S["waiting"][:]
+    run(sh, 5000)
     out = z.modules(FG)["main"].OUT
     n0 = len(out)
+    seq_before = w.LATEST["seq"]
     for _ in range(4):
         press(sh, B)
         run(sh, 50)
-    long_run(sh, 56000)
+    long_run(sh, 50000)
     check(w.S["waiting"] == [], "the waiting list is empty after the next fetch (%r)" % (w.S["waiting"],))
     check(len(out) == n0 + 4 and all(st == 0 for st, _ in out[n0:]),
           "each waiting request got exactly one OK reply (%d)" % (len(out) - n0,))
+    check(all(v["seq"] > seq_before for st, v in out[-4:]),
+          "every waiter got the fetch that ended after it parked (%r)" % (out[-4:],))
+
+
+def case_worker_next_before_timeout():
+    h.case("minutely: a parked 'next' is answered with LATEST after NEXT_POLLS polls, before the 60 s IPC timeout")
+    sh = boot_minutely(selection=("peek", "minutely"))
+    run(sh, 5050)  # just after the 5 s poll; the first fetch has ended
+    w = worker_mod()
+    out = z.modules(FG)["main"].OUT
+    seq0 = w.LATEST["seq"]
+    check(seq0 >= 1 and w.S["t"] is None, "the first fetch has ended (%r)" % (w.LATEST,))
+    press(sh, B)
+    run(sh, 50)
+    n0 = len(out)
+    check(len(w.S["waiting"]) == 1, "the 'next' is parked (%r)" % (w.S["waiting"],))
+    long_run(sh, 49900)  # about 55 s virtual: 50 s after parking
+    check(len(out) == n0, "a parked next is not answered before 50 s (%r)" % (out[n0:],))
+    long_run(sh, 5500)  # about 60.5 s: just past the 11th poll after parking
+    check(len(out) == n0 + 1 and out[n0][0] == 0 and out[n0][1]["seq"] == seq0,
+          "a parked next is answered within 55 s with the last completed fetch (%r)" % (out[n0:],))
+    check(w.S["waiting"] == [], "the answered waiter is removed (%r)" % (w.S["waiting"],))
 
 
 def case_ipc():
@@ -377,6 +405,8 @@ def case_ipc():
 
 def case_blank():
     h.case("screen off across a fetch: the transfer completes with the backlight at 0 until a press")
+    import zeniba_power as zp
+
     sh = boot_minutely(ref_clock=False)
     run(sh, 1000)
     w = worker_mod()
@@ -402,9 +432,10 @@ def case_blank():
         check(w.LATEST["seq"] > seq0 and w.LATEST["status"] == 0, "a fetch completed while blank (%r)" % (w.LATEST,))
         check(levels == [0] and sh.mode == "blank", "the backlight stayed at 0 until a press (%r)" % (levels,))
         press(sh, A)
-        check(board._state["backlight"] == 255 and sh.mode == "app", "a press turns the backlight on and resumes the app")
+        check(board._state["backlight"] == zp.BACKLIGHT_ON and sh.mode == "app", "a press turns the backlight on and resumes the app")
         run(sh, 100)
         check(len(clock[2]) == presses, "the wake press is consumed, not delivered to the app")
+        check(zp.BACKLIGHT_ON == 230, "wake restores the boot brightness 230")
     finally:
         board.backlight = real
 
@@ -429,6 +460,8 @@ def on_event(ctx, kind, arg):
 
 def case_blank_foreground_dies():
     h.case("screen off: a foreground that crashes while blank restores the backlight")
+    import zeniba_power as zp
+
     files = dict(BASE)
     files["apps/boom/main.py"] = BOOM
     volume(files, selection=("boom", None))
@@ -440,11 +473,13 @@ def case_blank_foreground_dies():
     check(sh.mode == "blank" and board._state["backlight"] == 0, "screen off with the foreground held")
     run(sh, 3000)
     check(sh.mode == "launcher", "the crash returns to the launcher")
-    check(board._state["backlight"] == 255, "the backlight is back on after the blank screen was left")
+    check(board._state["backlight"] == zp.BACKLIGHT_ON, "the backlight is back on after the blank screen was left")
 
 
 def case_blank_home():
     h.case("screen off: HOME also wakes the screen and is consumed")
+    import zeniba_power as zp
+
     sh = boot_minutely(ref_clock=False)
     run(sh, 1000)
     clock = z.modules(FG)["main"].OUT
@@ -455,7 +490,7 @@ def case_blank_home():
     presses = len(clock[2])
     press(sh, HOME)
     run(sh, 100)
-    check(board._state["backlight"] == 255 and sh.mode == "app", "HOME wakes the blank screen and resumes the app (%r)" % (sh.mode,))
+    check(board._state["backlight"] == zp.BACKLIGHT_ON and sh.mode == "app", "HOME wakes the blank screen and resumes the app (%r)" % (sh.mode,))
     check(len(clock[2]) == presses, "the HOME wake press is not delivered to the app")
 
 
@@ -502,7 +537,7 @@ def case_sleep():
     fg1, wk1 = z.occupant(FG), z.occupant(WK)
     check(fg1 > fg0 and wk1 > wk0, "wake restarts the saved apps with higher generations (%d>%d, %d>%d)" % (fg1, fg0, wk1, wk0))
     check(sh.svc is not None and sh.net_note == "up", "the network is back (%r)" % sh.net_note)
-    check(board._state["backlight"] == 255, "backlight on")
+    check(board._state["backlight"] == zp.BACKLIGHT_ON, "backlight on")
     check(na.INJECTED and na.INJECTED[-1] == wk1 and len(dev.requests) > n,
           "the new worker gets the facade and fetches again (%r)" % (na.INJECTED,))
 
@@ -621,6 +656,7 @@ case_worker_no_overlap()
 case_worker_http_error()
 case_worker_open_fails()
 case_worker_waiters()
+case_worker_next_before_timeout()
 case_ipc()
 case_blank()
 case_blank_foreground_dies()

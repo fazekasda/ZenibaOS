@@ -6,13 +6,12 @@ No hardware operation was performed for U05: no badge was flashed, run or measur
 
 ## The candidate
 
-The candidate is the image built at commit `e9e6ee4`, on base `origin/main` at `5e7ad45`. Later commits on this branch change only docs and the audit, which is not part of the image, so the image is the same. The artifact audit records the image digest, and it matches the value above.
+The candidate is identified by its UF2 SHA-256 below. Built on the head of PR #26 (V1 closure), whose tree is squash-merged into `main` unchanged; the audit records the image digest, and it matches the value below.
 
 | Item | Value |
 | --- | --- |
 | Package | `tufty2350-v1-candidate` |
-| Built from commit | `e9e6ee4`, on base `origin/main` at `5e7ad45` |
-| UF2 sha256 | `2b9b1f74ca62e8b9d4ecc1e32516eefc525e8285776d42913932f46a752a1fe7` |
+| UF2 sha256 | `608c9f1802d48602e79f89ded791aae4b9502dd3b17959ffbc1af4cc957ab138` |
 | UF2 size | 3,159,552 bytes |
 | Board name string | `Pimoroni Tufty 2350 (ZenibaOS V1 candidate)` |
 | `zeniba_shell.py` sha256 | `a1b2ed87765ae3823bc8abd941d9cbd1ee42a9a09773aaaeb274eefd29016506` |
@@ -24,7 +23,7 @@ The candidate is the image built at commit `e9e6ee4`, on base `origin/main` at `
 | Frozen extension `zeniba_power` (U04) | `experiment/refapps/zeniba_power.py` |
 | Reference app `apps/clock/main.py` sha256 | `a378fa3dd43935f4b81d04ac3ba978a7e07672d5dd936b667e566d3743095970` |
 | Reference app `apps/minutely/app.json` sha256 | `c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e` |
-| Reference app `apps/minutely/worker.py` sha256 | `48cec9890b8aa44862490336383197bdcd58b7b51edd16adb984c06903a5d2e8` |
+| Reference app `apps/minutely/worker.py` sha256 | `bbf000f32a01fb0b568fbba94eff17700c275165da6485914cb186b21341252c` |
 
 The reference apps are not frozen. Packages are discovered as folders under `/system/apps`, which is the badge's USB drive mounted at `/system`, so a wearer installs the apps over USB the same way the host fixture does. The audit records their digests instead of freezing them, and the fixture's workflow case installs them over USB like the wearer does. The audit also pins the three app digests above and fails a check if any of the three files changes.
 
@@ -42,6 +41,7 @@ The reference apps are not frozen. Packages are discovered as folders under `/sy
 | workflow: the reboot starts the defaults | A reboot starts both saved defaults without further input |
 | workflow: Home holds the clock and opens the launcher | Home holds the clock and opens the launcher; the worker keeps running |
 | workflow: Processes shows both slots and stops the worker | Processes lists both slots and stops its worker through the shell |
+| Files: deleting a package stops its running worker first | A delete of the minutely package stops its running worker through the shell before the delete happens, and the worker slot is already free when the first file is removed |
 | workflow: Files deletes the minutely package | Files deletes the minutely package from the volume |
 | workflow: the next boot starts the clock alone | The next boot starts the clock alone, with no worker |
 | workflow: an interrupted copy breaks the clock | An interrupted copy of the clock package breaks the foreground |
@@ -59,20 +59,22 @@ The mutants in `experiment/candidate/test/candidate_mutants.py` each break one r
 | Boot apps drops the worker | The saved worker in the Boot apps selection | `the pair is saved` |
 | U02 claims Home without opening the launcher | The launcher opening in U02's home hook | `Home opens the launcher with the clock held` |
 | deleting a package keeps it as the saved worker | The `clear_selection()` call on package delete | `the saved worker is cleared` |
+| Files deletes without stopping the package | The stop-before-delete call in `zeniba_files.py` | `the running worker was stopped through the shell before the delete` |
+| Files removes the folder before stopping the package | The stop-before-delete order in `zeniba_files.py`: the folder removal moves ahead of the stop call | `the worker slot was already free when the first file was removed` |
 | a foreground that fails is not reported | The shell's report of a failed foreground | `the broken clock returns to the launcher with the reason` |
 
 ### Results
 
-From a run on the build host, 10 December 2026, at commit `e9e6ee4`:
+From a run on the build host, 10 December 2026, measured on the head of PR #26 (V1 closure), whose tree is squash-merged into `main` unchanged:
 
 ```text
-68 checks
+74 checks
 candidate: ok
-mutants: 8 passed of 8
+mutants: 10 passed of 10
 candidate host tests: ok
 ```
 
-Each of the eight mutants fails its designated check, so all eight `ok   mutant` lines appear in the log.
+Each of the ten mutants fails its designated check, so all ten `ok   mutant` lines appear in the log.
 
 ## Image audit
 
@@ -117,7 +119,7 @@ budget         baseline may reach (850 - 30) / 10 = 82 mA before ten hours fail
 sensitivity    at 0.2 mAh per update: 120 mAh for updates, baseline budget (850 - 120) / 10 = 73 mA
 ```
 
-A runtime claim needs the separate timed whole-board run in [the bench procedure](v1-bench.md#timed-power-run). The candidate has no 50% brightness setting (boot level 230 of 255, wake 255), so the run must record the level it used.
+A runtime claim needs the separate timed whole-board run in [the bench procedure](v1-bench.md#timed-power-run). The candidate has no 50% brightness setting (boot level 230 of 255; wake restores the boot level 230), so the run must record the level it used.
 
 ## Commands
 
