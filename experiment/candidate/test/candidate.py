@@ -146,7 +146,125 @@ def open_row(sh, label):
     press(sh, A)
 
 
+def host_write(files):
+    """The USB host writes files to the exported public volume: a FAT
+    mount of the raw partition bytes, outside the firmware's gate."""
+    import os
+    import vfs
+
+    bdev = rp2.Raw(h.PUBLIC[0], h.PUBLIC[1])
+    vfs.mount(vfs.VfsFat(bdev), "/host")
+    try:
+        for name, data in files.items():
+            parts = name.split("/")
+            for i in range(1, len(parts)):
+                try:
+                    os.mkdir("/host/" + "/".join(parts[:i]))
+                except OSError:
+                    pass
+            with open("/host/" + name, "wb") as f:
+                f.write(data)
+    finally:
+        vfs.umount("/host")
+
+
+def usb_copy(sh, files):
+    """USB disk mode from the launcher row, the host copies files, eject.
+    Returns whether every step happened; the flash keeps the result."""
+    if sh.mode == "app":
+        press(sh, HOME)
+    elif sh.mode != "launcher":
+        sh.open_launcher("")
+    check(select(sh, "USB disk mode"), "USB disk mode listed")
+    r0 = zdc._sim_log()[3]
+    try:
+        press(sh, A)
+        check(False, "disk mode did not reset")
+    except SystemExit:
+        pass
+    h.down()
+    check(zdc._sim_log()[3] == r0 + 1, "one disk-mode reset requested")
+    d = disk_boot()
+    exported = d is not None and zdc.state() == zdc.EXPORTED
+    check(exported, "the disk-mode boot exports the public volume")
+    if exported:
+        host_write(files)
+    zdc._sim_eject()
+    check(zdc.state() == zdc.EJECTED, "the host ejected the drive")
+    h.down()
+    return exported
+
+
+def choose(sh, field, value):
+    """Steps the Boot apps selector field (0 FG, 1 WK) with A until it shows value."""
+    scr = sh.screens["bootapps"][0]
+    while scr.row != field:
+        press(sh, DOWN)
+    for _ in range(len(scr.opts[field])):
+        if scr.values()[field] == value:
+            return True
+        press(sh, A)
+    return scr.values()[field] == value
+
+
+def save_boot(sh):
+    scr = sh.screens["bootapps"][0]
+    while scr.row != 2:
+        press(sh, DOWN)
+    press(sh, A)
+
+
+def stopped(sh, slot, gen):
+    return [n for n in sh.notices if n[0] == STOPPED and n[1] == slot and n[2] == gen]
+
+
+def worker_mod():
+    m = z.modules(WK)
+    return None if m is None or "worker" not in m else m["worker"]
+
+
+def workflow_install():
+    h.case("workflow: install over USB, eject, choose and boot the defaults")
+    files = dict((k, v) for k, v in BASE.items() if not k.startswith("apps/clock/"))
+    volume(files, wifi=WIFI)
+    del ROUTE[:]
+    sh = boot_once()
+    check(sh.mode == "launcher" and sh.catalog.get("clock") is None and sh.catalog.get("minutely") is None,
+          "a fresh volume: the launcher, no clock and no minutely")
+    usb_copy(sh, REF)
+    sh = boot_once()
+    clock, mn = sh.catalog.get("clock"), sh.catalog.get("minutely")
+    check(clock is not None and clock.can_foreground(), "clock is installed as a foreground app")
+    check(mn is not None and mn.can_worker() and mn.service == "minutely",
+          "minutely is installed as a worker with service minutely")
+    with open("/system/apps/clock/main.py", "rb") as f:
+        check(f.read() == REF["apps/clock/main.py"], "the installed clock is byte-identical")
+    stage("workflow: Boot apps saves clock and minutely")
+    open_row(sh, "Boot apps")
+    check(sh.mode == "bootapps", "Boot apps opens its screen (%r)" % sh.mode)
+    check(choose(sh, 0, "clock") and choose(sh, 1, "minutely"), "FG clock and WK minutely chosen")
+    save_boot(sh)
+    import zeniba_settings
+
+    s = zeniba_settings.load()
+    check(s["foreground"] == "clock" and s["worker"] == "minutely", "the pair is saved (%r)" % (s,))
+    stage("workflow: the reboot starts the defaults")
+    dev.requests[:] = []
+    dev.HTTP.update(delay_ms=200, status=200, body=b"minutely ok")
+    sh = boot_once()
+    check(sh.logged.has("boot selection foreground='clock' worker='minutely'"), "the boot log shows the saved pair")
+    t0 = z._ticks_ms()
+    run(sh, 3000)
+    check(z.phase(FG) == RUNNING and z.phase(WK) == RUNNING, "both defaults run after the reboot")
+    check(len(clock_seconds(since=t0)) >= 2, "the reference clock draws the time (%r)" % (clock_seconds(since=t0),))
+    w = worker_mod()
+    check(w is not None and w.LATEST["seq"] >= 1 and w.LATEST["status"] == 0 and len(dev.requests) == 1,
+          "the worker got the network and its first fetch ended OK (%r)" % (w.LATEST if w else None,))
+    return sh
+
+
 case_attach()
 case_coexist()
 case_routing()
+sh = workflow_install()
 h.finish("candidate")

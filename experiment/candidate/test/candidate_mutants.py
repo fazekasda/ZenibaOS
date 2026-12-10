@@ -22,4 +22,9 @@ MUTANTS = (
      [("    ok = sh.stop_slot(slot, gen)\n", "    ok = sh.z.stop(slot, gen) == 0\n")],
      "routed through the shell",
      "zeniba_procman.py"),
+    ("Boot apps drops the worker",
+     [("            written, self.sel = save_selection(fg, wk)\n",
+       "            written, self.sel = save_selection(fg, None)\n")],
+     "the pair is saved",
+     "zeniba_prefs.py"),
 )
