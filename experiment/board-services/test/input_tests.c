@@ -91,7 +91,7 @@ static void access(void) {
 //
 // Models the SDK's shared IO_IRQ_BANK0 handlers: each registration carries an
 // order priority and higher priorities run first. test_shared_dispatch_keeps_tap
-// uses shared_dispatch to run them in the worst-case order.
+// uses shared_dispatch to run them in the SDK's order.
 
 #define SHARED_HANDLER_MAX 4
 
@@ -130,9 +130,9 @@ void gpio_add_raw_irq_handler_with_order_priority_masked(uint32_t mask, irq_hand
     hw.handler = handler;
 }
 
-// Runs every registered handler in descending order priority; handlers of
-// equal priorities run in registration order, the worst case seen on the
-// badge, where MicroPython registers at boot before zb_input_init.
+// Runs every registered handler in descending order priority. Among equals the
+// newest registration runs first: the pinned SDK's irq_add_shared_handler()
+// inserts a handler ahead of those with the same priority.
 static void shared_dispatch(void) {
     shared_handler_t order[SHARED_HANDLER_MAX];
     unsigned n = shared_handler_count;
@@ -142,7 +142,7 @@ static void shared_dispatch(void) {
         for (unsigned b = a + 1; b < n; b++) {
             if (order[b].order_priority > order[best].order_priority ||
                 (order[b].order_priority == order[best].order_priority &&
-                 order[b].seq < order[best].seq)) {
+                 order[b].seq > order[best].seq)) {
                 best = b;
             }
         }
@@ -685,7 +685,7 @@ static void test_latch_taken_by_poll(void) {
 // HF1: MicroPython's machine_pin handler runs on the same bank interrupt and
 // acknowledges every pin's edges. A 40 ms tap of A, delivered only through the
 // edge latches with no poll in between, must still be reported once the
-// handlers run in the worst-case order.
+// handlers run in the SDK's order.
 static void test_shared_dispatch_keeps_tap(void) {
     reset_with_foreign();
     // The button handler must be registered ahead of the default priority.
@@ -755,7 +755,8 @@ static void soft_reset(void) {
 
 // HF5: after a soft reset the next init arms the edges again, so a tap that no
 // poll sees still arrives, without registering the handler a second time or
-// losing the counters.
+// losing the counters. This needs HF1 too: MicroPython's handler is now the
+// newest registration and would run first at an equal priority.
 static void test_init_after_soft_reset_rearms(void) {
     reset_with_foreign();
     log_t log = {0};
