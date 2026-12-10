@@ -75,6 +75,9 @@ class BadgeTest(unittest.TestCase):
         self.assertEqual(self.badge.run(code), "2450\n")
 
     def test_find_and_expect(self):
+        # Wait for the boot prompt before marking: otherwise the prompt's
+        # unflushed partial can merge with the emitted line (see _flush_partial).
+        self.assertTrue(self.badge.interrupt())
         off = self.badge.mark("emit")
         self.fake.emit("ZenibaOS: hello world\r\n")
         line = self.badge.expect(r"hello (\w+)", 2, since=off)
