@@ -187,6 +187,15 @@ Failure handling is small on purpose: `sh.board.backlight()` is wrapped so
 an exception is logged and not raised, because a dark panel is not worth a
 crash (lines 35-39).
 
+A dark panel must never outlive the screen that made it dark. `STATE` keeps
+a `dark` flag, set when `blank()` or `sleep()` blacks the panel and cleared
+by `Blank.key()` and `wake()`. The step hook checks it every loop pass: if
+the flag is set while the mode is neither "blank" nor "sleep", the screen
+was left without a key, a foreground crash returning to the launcher for
+example, and the backlight goes back to `BACKLIGHT_ON` (lines 104-108).
+A host test boots a foreground that crashes while the blank screen is open
+and checks the launcher comes back with the backlight at 255.
+
 ## Sleep (row 310)
 
 Row 310 "Sleep" (`zeniba_power.py:109`). Choosing it runs `sleep()` (lines
@@ -232,7 +241,7 @@ body `HTTP["body"]` (lines 12-14). `requests` records the virtual time of
 each connect. No socket, DNS or TLS runs, so the tests say nothing about a
 real radio.
 
-The eleven cases, one line each:
+The twenty-two cases, one line each, in run order:
 
 - attach: both extensions attach and rows 300 and 310 list in order;
 - install: the apps copied in USB disk mode, ejected, and an ordinary boot
@@ -243,43 +252,75 @@ The eleven cases, one line each:
 - netapi: `zeniba_net` arrives with EV_NET once the worker runs and the
   service exists, exactly once, and the transfer ends OK;
 - clock-only boot offline: no facade handed out and no request made;
+- netapi: a relaunched worker gets the facade again while the same service
+  is up;
+- netapi: with no network service nothing is handed over and the worker
+  keeps running without the facade and without making a request;
 - minutely: at most one request per monotonic minute over 10 virtual
   minutes, starts at least 60000 ms apart;
 - minutely: a 3-minute block produces exactly one follow-up request, and
   later requests stay a minute apart;
+- minutely: a request with no reply ends `ERR_TIMEOUT` and the next one
+  starts a minute after the last start;
+- minutely: no second request while one is in flight, even when a minute
+  is due;
+- minutely: an HTTP error status is reported, not success (a 500 comes
+  back as `ERR_HTTP`, 11);
+- minutely: a failed `open()` is reported as status -1 and the next try
+  waits a minute;
+- minutely: at most `WAITING_MAX` = 4 waiting "next" requests, a fifth is
+  answered at once, and the list is cleared after each fetch;
 - minutely: the latest result over IPC as `{seq, status, t_mono,
   body_digest}`, and a waiting "next" ends with `PEER_GONE` after the
   worker stops;
 - screen off across a fetch: the transfer completes with the backlight at 0
   until a press, and the wake press is consumed;
+- screen off: a foreground that crashes while blank restores the backlight
+  when the crash returns to the launcher;
+- screen off: HOME also wakes the screen, resumes the held app, and the
+  press is not delivered to the app;
 - sleep: both slots free, no transfers, the link left, backlight 0, no
   timers, no requests while asleep, and wake restarts with higher
   generations and a fresh facade;
-- sleep: refused while a slot does not stop.
+- sleep: refused while a slot does not stop;
+- power: the slow-poll wait runs only while asleep, none while awake and
+  none after waking;
+- clock: redraws at once on EV_RESUMED, before its next tick.
 
-Eight mutants (`experiment/refapps/test/refapps_mutants.py`), each a
-one-line deletion that a check must catch:
+Nineteen mutants (`experiment/refapps/test/refapps_mutants.py`), each a
+one-line deletion or replacement that a check must catch:
 
 | Mutant | What it removes | Check that must fail |
 | --- | --- | --- |
 | Sleep row not registered | the `add_row` for row 310 | rows in order |
 | facade handed over without the start event | the `post` of EV_NET | the worker's transfer ends OK |
+| hand-over ignores the worker generation | the generation half of the handed-over check | the relaunched worker generation got the facade |
+| hand-over without the service check | the `sh.svc is None` guard | nothing is handed over without a service |
 | no minute limit | the `PERIOD_MS` test in `due()` | at most 10 requests in 10 virtual minutes |
+| second request while one is in flight | the in-flight guard in `fetch()` | never two requests in flight |
 | missed minutes replayed | coalescing, `S["last"]` steps by `PERIOD_MS` instead of jumping to now | exactly one follow-up request |
+| HTTP errors reported as success | the end code, `finish(0, ...)` | an HTTP 500 is reported as ERR_HTTP |
+| open failure not reported | `finish(-1, now)` when `open()` raises | a failed open is reported as status -1 |
 | next answered at once | the waiting list for "next" | PEER_GONE after the worker stops |
+| no cap on waiting requests | the `WAITING_MAX` cap | the fifth 'next' is answered at once, four wait |
+| waiting list never cleared | the reset of the waiting list in `finish()` | the waiting list is empty after the next fetch |
+| blank screen ignores HOME | waking on the HOME bit in `Blank.key()` | HOME wakes the blank screen and resumes the app |
 | wake press delivered to the app | the press consumption on the blank screen | the wake press is consumed |
+| step hook does not restore the backlight when the dark screen is left | the `dark` flag check in `slow_poll()` | the backlight is back on |
 | sleep ignores a failed quiesce | the refusal when quiesce fails | sleep refused while a slot does not stop |
+| slow-poll wait while awake | the asleep guard on the sleep wait | no wait while awake |
 | wake without start_defaults | the restart of the saved apps | wake restarts the saved apps with higher generations |
+| clock ignores EV_RESUMED | the redraw in `on_event()` | the clock redraws on EV_RESUMED |
 
 ### Results
 
-From a run on the build host, 9 December 2026, at commit `7425900`
-(based on `main` at `2e41322`):
+From a run on the build host, 9 December 2026, at commit `935ea14`, the
+last commit that changed code or tests (based on `main` at `2e41322`):
 
 ```
-51 checks
+84 checks
 refapps: ok
-mutants: 8 passed of 8
+mutants: 19 passed of 19
 refapps host tests: ok
 ```
 
@@ -306,16 +347,16 @@ beside the launcher, and the build compares the frozen `zeniba_shell.py`
 byte for byte with U01's; `apps/clock` and `apps/minutely` reach a badge
 only through USB disk mode.
 
-For the image built on 9 December 2026 at commit `7425900` (based on
+For the image built on 9 December 2026 at commit `935ea14` (based on
 `main` at `2e41322`, the audit step of this task), the UF2 SHA-256 was
-`3c467f46366cd00995dcb07ca0837fd1f9860ac093eced067e30d82cafe70608`
-(3,138,048 bytes) and the audit passed 18 checks. The growth is 2,512 bytes
-of frozen bytecode, all of it `.rodata` (+2,504 bytes, `.text` unchanged):
+`9adaa1863e3569393cb0c78cd569d249deb8a4a68249a200d13844db9e3e71ad`
+(3,138,048 bytes) and the audit passed 18 checks. The growth is 2,592 bytes
+of frozen bytecode, all of it `.rodata` (+2,584 bytes, `.text` unchanged):
 
 | Quantity | U01 | U04 | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,566,116 B | 1,568,628 B | +2,512 B (frozen bytecode) |
-| Firmware partition free | 531,036 B | 528,524 B | -2,512 B |
+| Firmware partition use | 1,566,116 B | 1,568,708 B | +2,592 B (frozen bytecode) |
+| Firmware partition free | 531,036 B | 528,444 B | -2,592 B |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
 ## Commands
