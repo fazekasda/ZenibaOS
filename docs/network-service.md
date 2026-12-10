@@ -172,6 +172,7 @@ The service sends each request at most once. It never reconnects, resends, follo
 | --- | --- | --- |
 | `join` | Station association | Link up within 30 s |
 | `good` | 65,536-byte paced body, 1 KiB ring, 256-byte reads | One `ok` END, 65,536 bytes, SHA-256 matches the manifest and the response header, ring peak at most 1 KiB, handles released, server count 1 |
+| `chunked` | The same body with `framing=chunked`: 100-byte HTTP chunks, smaller than the service's 512-byte read step | One `ok` END, byte count and digests as in `good`, ring peak at most 1 KiB, handles released, server count 1 |
 | `clock` | Clock set to 2021 | One `clock` END, server count 0. On the badge, also with the service check off: one `cert-time` END, server count 0 |
 | `cert-wrong-host` | Server presents a certificate for `wrong-host.invalid` | One `cert-name` END, no bytes, handles released, no request |
 | `cert-untrusted` | Server certificate from an unprovisioned CA | One `cert-chain` END, as above |
