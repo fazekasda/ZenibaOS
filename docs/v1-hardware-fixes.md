@@ -1,0 +1,92 @@
+# Fixes for the V1 hardware findings
+
+[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. Nothing here is implemented yet; the maintainer will fix them in a dedicated session and then repeat the affected runs.
+
+Each task below follows the shape of the [implementation plan](v1-implementation-plan.md): one reviewable PR, host tests that fail before the change and pass after it, and the hardware steps that must pass again on the rebuilt image. HF1 to HF3 block hardware gates; HF4 is legibility. They touch different files and can land in any order.
+
+## HF1 · Button edges survive MicroPython's GPIO handler
+
+**Defect.** `ports/rp2/machine_pin.c` in the pinned MicroPython (`gpio_irq`, added with `irq_add_shared_handler(IO_IRQ_BANK0, gpio_irq, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY)`) reads `iobank0_hw->intr` and acknowledges every pin's pending edges, including pins it has no IRQ object for. `experiment/board-services/src/input.c:121` registers the button handler with `gpio_add_raw_irq_handler_masked()`, whose order priority is also `PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY` (0x80). The SDK calls handlers of equal priority in undefined order. On the badge MicroPython's ran first, so `service_pin()` found no latch and the debouncer saw only what `zb_input_poll()` sampled. A tap that starts and ends between two polls leaves no trace: no press, no `resyncs`, no `lost_taps`.
+
+**Change.** Register the button handler ahead of MicroPython's:
+
+```c
+gpio_add_raw_irq_handler_with_order_priority_masked(BUTTON_GPIO_MASK, input_gpio_irq,
+                                                    PICO_SHARED_IRQ_HANDLER_HIGHEST_ORDER_PRIORITY);
+```
+
+`service_pin()` acknowledges only the button pins' bits, so MicroPython's handler still serves every other pin. The pure-C board test image has no MicroPython handler and behaves the same before and after. Do not patch the vendor handler: the order fix keeps the vendor tree unchanged and survives a MicroPython update.
+
+**Host tests.** The board-services mocks (`experiment/board-services/test/mock/pico`) model `gpio_add_raw_irq_handler_masked`. Add the priority variant to the mock, record the order priority each handler registers with, and add a test that a second shared handler at the default priority which acknowledges every latch runs after `input_gpio_irq`: a press and release delivered through the shared dispatch while no poll runs must still produce a press event. The test fails on the current registration.
+
+**Image impact.** `input.c` is linked into the P08 image and into every image from S02 on, including the candidate. Their UF2 digests change. The candidate audit compares function sizes with U01 (`experiment/candidate/audit.py`, "no function changed size"), so the rebuilt U01 baseline and the candidate must change together, or the audit's allowlist must name `zb_input_init`.
+
+**Hardware re-check.**
+
+1. At a REPL on the P08 image, the busy-loop tap test from session 1 (`IRQTEST`, in the session-1 attachments as `h3-irq-latch-test.txt`): one short tap of A during a loop that never polls must come back from `board.poll()` as a press, with `presses` up by one.
+2. P08 soft runs 1 to 3 and the cold run (H3.04 to H3.08), with `home-taken`, `home-latched-during-callback` and `home-preempts-queue` passing and `CORRELATE PASS`.
+3. `latency_us` of the `replace` press in the low milliseconds, as on the board test, instead of 99 ms.
+
+## HF2 · Set the TLS clock from the PCF85063A
+
+**Defect.** mbedTLS and the network service read the RP2350 always-on timer (`machine.RTC`, `time.time()`), which a hard reset restarts at 2021-01-01. The candidate never copies the PCF85063A into it, so every worker request after a hard reset ends with `ERR_CLOCK` (`zeniba_net.MIN_UTC_YEAR = 2025`). `_zeniba_board.rtc_set()` (`experiment/lifecycle/c/modzeniba_board.c:204`, calling `zb_rtc_set()` in `experiment/board-services/src/rtc.cpp:93`) writes only the PCF85063A, so Set clock (U03, `experiment/setup/zeniba_prefs.py:213`) does not help either. P08 avoids the problem with its own `sync_clock()` in `experiment/lifecycle/zeniba_p08.py`.
+
+**Change.** Two parts, both in board services so that P08, the shell and every app see one rule:
+
+1. `zb_rtc_set()` or its MicroPython binding sets the always-on timer to the same UTC time after the PCF85063A write verifies, with `aon_timer_set_time()`. `rtc_set()` then means "set the badge's clock", as `settings-files.md` already says.
+2. `board.init()` (called by `Shell.init_board()`, `experiment/launcher/zeniba_shell.py:556`) copies a valid PCF85063A time (status 0, year 2025 or later) into the always-on timer when the timer reads a year before 2025, and reports which it did, as P08's `sync_clock()` does (`kept`, `copied-from-pcf85063a`, `unset`). The shell logs that result on the console. P08 keeps its own call, which then finds the timer kept.
+
+Doing the copy in Python in `zeniba_shell.py` would also work, but it leaves `rtc_set()` writing one clock, and every future image would have to repeat the copy.
+
+**Host tests.** In the board-services host tests, `rtc_set()` must leave both the PCF85063A register file and the always-on timer at the target, and `init()` must copy, keep or refuse exactly as `sync_clock()` does for each case (timer 2021 with a valid chip, timer already valid, chip unset or stopped). In the candidate fixture, boot with the timer at 2021 and a valid chip: the minutely worker's first request must not end with `ERR_CLOCK`.
+
+**Hardware re-check.** After a hard reset with clock and minutely saved, the console shows the copy, `time.localtime()` at the REPL reads the PCF85063A's time, and the worker's first request reaches DNS (the hotspot's query log). After Set clock, both clocks read the new time.
+
+## HF3 · Accept chunked responses, or give the worker a length-framed server
+
+**Defect.** `https://example.com/`, the reference worker's URL (`apps/minutely/worker.py:14`), is served by Cloudflare. To the service's exact request it answers `HTTP/1.1 200 OK` with `Transfer-Encoding: chunked` and no `Content-Length`. `Service._parse_head()` in `experiment/network-service/zeniba_net.py` refuses any `Transfer-Encoding` ("Content-Length is the only framing the service accepts"), so every fetch ends with `ERR_PROTOCOL`, detail 6, after a successful TLS handshake.
+
+**Change, preferred.** Decode `Transfer-Encoding: chunked` in the service, keeping its bounded streaming and backpressure:
+
+- Accept `chunked` as the only transfer coding, and refuse a response that has both it and `Content-Length` (RFC 9112 section 6.3), as well as any other coding.
+- Parse each chunk-size line as hex digits with optional `;` extensions, ending at CRLF, with a fixed line limit (64 bytes) and a fixed total size limit. Hand the owner only chunk data, through the same ring and `readinto()`.
+- The terminating `0` chunk and its trailer section, up to a fixed size, end the transfer with `OK` and the byte count. EOF before it is `ERR_TRUNCATED`; a malformed size line or a missing CRLF after a chunk is `ERR_PROTOCOL` with a new detail.
+- `docs/network-service.md` and the author guide then name both framings.
+
+**Change, smaller.** Point the reference worker at a URL that sends `Content-Length`, for example a static file from a server under the project's control, and record its trust anchor in the U04 docs. That fixes the reference app but leaves any wearer's worker unable to fetch from most CDNs, so it is the stopgap, not the fix.
+
+**Host tests.** Add a `chunked` framing option to the paced fixture (`tools/paced-fixture/fixture.py serve`), so the same pacing, pause and digest checks run over chunked bodies, including a chunk boundary inside the pause and chunks smaller than the service's read size. Network-service host tests: a body split into many chunks arrives byte-identical with the manifest digest; extensions are ignored; a bad hex size, an oversize size line, `chunked` together with `Content-Length`, a missing final chunk and an oversize trailer each end with the stated code once.
+
+**Hardware re-check.** With HF2 in place: minutely's `LATEST` status 0 with a body digest, one request a minute for an hour (H7.02), and the P08 runs still `CORRELATE PASS` with the `Content-Length` fixture.
+
+## HF4 · Glyphs for the shell's punctuation
+
+**Defect.** The font in `experiment/board-services/src/clockface.c` has space, `- : . / =`, the digits and A to Z. Every other character draws as a solid block (`unknown_glyph`). On the badge this hit the launcher's `!` tag, underscores in package names, parentheses in the recovery screen and apostrophes and commas in reasons.
+
+**Change.** Add 5 × 7 glyphs for the printable ASCII punctuation: at least `! " # % & ' ( ) * + , ; < > ? @ [ ] _` and the backslash. Keep lower case mapped to upper case.
+
+**Host test.** The candidate audit already extracts every string constant of the frozen shell and extension modules. Add a check that every character of those constants, and of the package labels the S04 fixtures use, is either a letter, a digit or a glyph in the font table. It fails today on `!`, `_` and `(`.
+
+**Hardware re-check.** Photograph the launcher with the stock packages listed and the recovery screen: no solid blocks.
+
+## Procedure and bench fixes already made
+
+These came out of session 1 and are already on the `v1/hw-validation` branch:
+
+| Fix | Where |
+| --- | --- |
+| `bench.sh record` leaves out mount points (`/rom`, `/system`) reported by `vfs.mount()` | `experiment/lifecycle/bench.sh`, test in `experiment/lifecycle/test/test_bench.py` |
+| The P02 stock button check configures the pins as pulled-up inputs first | `docs/board-services.md` |
+| The bench matches the board test's and the shell's console lines as printed, waits for the reset after an eject, and stops waiting when the badge prints a failure | `tools/hwbench/phases.py`, `tools/hwbench/hwbench.py` |
+
+Two procedure points stay open for the next session:
+
+- P08's `replace` press must follow the PRESS A screen at once. A press after the fixture's 20 s pause fails `replace-server-paused-across-input` on a good run. The operator should watch the screen, not wait for a relayed prompt.
+- The board test's `frame_us_min` was 7,386 µs against the documented minimum of 7,400. Either the threshold in `docs/board-services.md` is too tight for this panel or the frame timing needs a look; decide which before closing P02.
+
+## After the fixes
+
+The fixes change the candidate's UF2 digest. Before the next bench session:
+
+1. Rebuild, record the new digests in `docs/v1-qualification.md`, `docs/v1-bench.md` and `IMAGES` in `tools/hwbench/phases.py`, and run `nix flake check`.
+2. Repeat on the badge: H0.01, the REPL tap test, H3 (all four P08 runs), H4.01, H5.03 and H5.04, then continue with H6 to H9.
