@@ -36,6 +36,7 @@ The reference apps are not frozen. Packages are discovered as folders under `/sy
 | attach: all five extensions attach in EXTENSIONS order; rows in order | Every extension attaches, in the `EXTENSIONS` order, and the launcher rows come out in the fixed order |
 | coexist: reserved row ranges, one home claimant, distinct screens | Each extension's rows lie in its reserved range, exactly one module claims Home, and no two extensions share a screen |
 | coexist: every stop an extension makes goes through the shell | A stop an extension makes is routed through the shell's expect() path, not past it |
+| clock: after a hard reset with the timer at 2021, the first worker fetch is not ERR_CLOCK | A hard reset restarts the always-on timer at 2021; `board.init()` copies the PCF85063A time and the minutely worker's first fetch ends OK, while the control boot with an unset chip logs `clock unset` and its fetch ends ERR_CLOCK without a socket |
 | workflow: install over USB, eject, choose and boot the defaults | A USB install of the two apps, an eject, and the first boot choosing and starting the saved defaults |
 | workflow: Boot apps saves clock and minutely | Boot apps saves the clock as foreground and minutely as worker |
 | workflow: the reboot starts the defaults | A reboot starts both saved defaults without further input |

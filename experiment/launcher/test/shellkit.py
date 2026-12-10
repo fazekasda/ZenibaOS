@@ -237,11 +237,15 @@ def boot(disk=False):
     return h.boot(_fresh)
 
 
-def shell(held=0, disk=False):
-    """Boots and runs main.py's zeniba_shell.main() up to its loop."""
+def shell(held=0, disk=False, **board_state):
+    """Boots and runs main.py's zeniba_shell.main() up to its loop.
+
+    Keyword arguments go to board._reset(): a case can boot with a chosen
+    chip status (rtc_status=...) or always-on timer start (aon=(y, mo, d,
+    h, mi, s))."""
     boot(disk)
     z._clear()
-    board._reset()
+    board._reset(**board_state)
     dev.log[:] = []
     _zeniba_net._inits[0] = 0
     import zeniba_shell
