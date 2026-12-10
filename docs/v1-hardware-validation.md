@@ -78,7 +78,7 @@ Flash `zenibaos-boardtest.uf2` and run the [board services checks](board-service
 
 ### H3 · P08 lifecycle gate (P08 image)
 
-Follow the [lifecycle gate](lifecycle-gate.md#bench-procedure) as written. P08 reads its provisioning from the stock LittleFS, so this phase runs before the candidate formats it. `bench record` and `bench install` on stock firmware, flash the P08 image, the HF1 tap test (H3.10: one short tap while nothing polls the input service must come back as one press) and the same after a soft reset with taps made at the pin (H3.11, HF5), three soft runs and one cold run, each correlated with `correlate.py`. Manual: A and HOME when the log asks, the replug for the cold run, a video of the `replace` screen. Gates: P08's five items, and the P04, P05 and P07 items its scenarios cover.
+Follow the [lifecycle gate](lifecycle-gate.md#bench-procedure) as written. P08 reads its provisioning from the stock LittleFS, so this phase runs before the candidate formats it. `bench record` and `bench install` on stock firmware, flash the P08 image, the HF1 tap test (H3.10: one short tap while nothing polls the input service must come back as one press) and the same after a soft reset with taps made at the pin (H3.11, HF5, which also checks that the backlight runs, HF6), three soft runs and one cold run, each correlated with `correlate.py`. Manual: A and HOME when the log asks, the replug for the cold run, a video of the `replace` screen. Gates: P08's five items, and the P04, P05 and P07 items its scenarios cover.
 
 ### H4 · Candidate bring-up
 

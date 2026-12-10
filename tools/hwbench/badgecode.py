@@ -104,10 +104,11 @@ def parse_irqtest(lines):
             "presses": presses, "lost": lost, "ok": tap_us >= 0 and presses == 1 and seen == 1 and lost == 0}
 
 
-# HF5: the same after a soft reset, without a person. The bench pulls A's pin
+# HF5 and HF6: the same after a soft reset, without a person. The bench pulls A's pin
 # low from software, as the button does against the pull-up, ten times with no
 # poll in between. Also reports which edges the interrupt controller has
-# enabled for A (PROC0_INTE, 0xc is both).
+# enabled for A (PROC0_INTE, 0xc is both) and whether the backlight's PWM
+# slice runs (CH5_CSR bit 0).
 PADTAP = """
 import machine, time
 import _zeniba_board as bd
@@ -130,8 +131,8 @@ for tap in range(10):
             seen += 1
         time.sleep_ms(1)
 s1 = bd.stats()
-print('PADTAP inits=%d inte=%d taps=10 seen=%d presses=%d lost=%d' % (
-    s1['inits'], (m[0x40028248] >> 28) & 0xf, seen, s1['presses'] - s0['presses'], s1['lost_taps'] - s0['lost_taps']))
+print('PADTAP inits=%d inte=%d backlight=%d taps=10 seen=%d presses=%d lost=%d' % (
+    s1['inits'], (m[0x40028248] >> 28) & 0xf, m[0x400a8064] & 1, seen, s1['presses'] - s0['presses'], s1['lost_taps'] - s0['lost_taps']))
 """
 
 
@@ -140,7 +141,7 @@ def parse_padtap(lines):
     if not got:
         raise ValueError("no PADTAP line")
     r = _fields(got[-1])
-    return dict(r, ok=r["inte"] == 0xc and r["seen"] == r["presses"] == r["taps"] and r["lost"] == 0)
+    return dict(r, ok=r["inte"] == 0xc and r["backlight"] == 1 and r["seen"] == r["presses"] == r["taps"] and r["lost"] == 0)
 
 
 # HF2: both clocks, and what board.init() did with the always-on timer.

@@ -1186,8 +1186,8 @@ PHASES = {
                          "shows DONE.",
              screen="TAP A ONCE, then DONE", after=lambda ctx: _hf1_result(ctx),
              gates=("HF1 button edges", "P08 controls")),
-        Step("H3.11", "HF5: taps after a soft reset, made at the pin", action=lambda ctx: h3_soft_reset_taps(ctx),
-             gates=("HF5 soft reset",)),
+        Step("H3.11", "HF5, HF6: taps made at the pin and the backlight after a soft reset", action=lambda ctx: h3_soft_reset_taps(ctx),
+             gates=("HF5 buttons", "HF6 backlight")),
         Step("H3.04", "Soft run 1", "manual", action=lambda ctx: _p08_soft_start(ctx),
              instruction="Watch the badge for about 4 minutes. When the screen shows PRESS A, press A once, "
                          "within 15 s. Later the clock stops advancing for up to 12 s: press HOME once while it is "
@@ -1527,7 +1527,7 @@ def h3_soft_reset_taps(ctx):
         raise StepError("no raw prompt after the soft reset")
     got = parsed(badgecode.parse_padtap, b.run(badgecode.PADTAP).splitlines())
     if not got["ok"] or got["inits"] < 2:
-        raise StepError("taps were lost after the soft reset: %r" % got)
+        raise StepError("taps or the backlight were lost after the soft reset: %r" % got)
     return got
 
 

@@ -123,12 +123,12 @@ class IrqTest(unittest.TestCase):
 
 
 class PadTapTest(unittest.TestCase):
-    GOOD = "PADTAP inits=2 inte=12 taps=10 seen=10 presses=10 lost=0"
+    GOOD = "PADTAP inits=2 inte=12 backlight=1 taps=10 seen=10 presses=10 lost=0"
 
     def test_verdict(self):
         self.assertTrue(bc.parse_padtap([self.GOOD])["ok"])
         for bad in (self.GOOD.replace("inte=12", "inte=0"), self.GOOD.replace("seen=10", "seen=9"),
-                    self.GOOD.replace("lost=0", "lost=1")):
+                    self.GOOD.replace("lost=0", "lost=1"), self.GOOD.replace("backlight=1", "backlight=0")):
             self.assertFalse(bc.parse_padtap([bad])["ok"], bad)
         with self.assertRaises(ValueError):
             bc.parse_padtap(["Traceback"])
