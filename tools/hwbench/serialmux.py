@@ -179,7 +179,8 @@ class Mux:
             pass
         self._fd = None
         self._path = None
-        self._rxbuf = b""
+        # A partial line can be the last output before a reset: log it.
+        self._flush_partial(float("inf"))
         self._next_open = time.monotonic() + self._reopen_interval
         self._write_record("ev", "close %s" % reason)
 
@@ -329,8 +330,11 @@ class Mux:
             self._close_port(reason)
             return {"ok": False, "error": reason}
         self._tx_bytes += n
-        self._write_record("tx", data.decode("utf-8",
-                                             errors="backslashreplace"))
+        # "log" replaces the text of a write that carries a secret.
+        text = obj.get("log")
+        if not isinstance(text, str):
+            text = data.decode("utf-8", errors="backslashreplace")
+        self._write_record("tx", text)
         return {"ok": True, "n": n}
 
     def _write_port(self, data):

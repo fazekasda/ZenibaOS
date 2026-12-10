@@ -79,7 +79,7 @@ class Ctx:
 
     def run(self, argv, check=True, capture=True, timeout=None, input=None, cwd=None):
         """Runs a host command from the repository root and returns its stdout."""
-        self.out("$ " + " ".join(shlex.quote(str(a)) for a in argv))
+        self.out("$ " + self.session.mask(" ".join(shlex.quote(str(a)) for a in argv)))
         p = subprocess.run(
             [str(a) for a in argv],
             cwd=str(cwd or self.repo),
@@ -90,7 +90,7 @@ class Ctx:
         )
         if check and p.returncode != 0:
             tail = (p.stderr or p.stdout or "").strip().splitlines()[-15:]
-            raise phases.StepError("%s exited %d:\n%s" % (argv[0], p.returncode, "\n".join(tail)))
+            raise phases.StepError(self.session.mask("%s exited %d:\n%s" % (argv[0], p.returncode, "\n".join(tail))))
         return p.stdout if capture else ""
 
 
@@ -186,15 +186,24 @@ def _checks(ctx, step, offset, deadline):
         return [{"name": name, "ok": False, "detail": "no serial log: the mux is not running"}
                 for name, _ in step.expect]
     badge = ctx.badge()
+    settled = None
     while True:
         found = badge.find_since(offset, [pattern for _, pattern in step.expect])
         failed = [hit for hit in badge.find_since(offset, list(step.fail_on)) if hit] if step.fail_on else []
-        if all(found) or failed or time.monotonic() >= deadline:
+        now = time.monotonic()
+        if all(found) and settled is None:
+            # A line in fail_on can follow the expected ones: "launched" is
+            # printed before the app's start() has returned.
+            settled = now + step.settle
+        if failed or now >= (deadline if settled is None else settled):
             out = [
                 {"name": name, "ok": bool(hit), "detail": hit or "not seen: /%s/" % pattern}
                 for (name, pattern), hit in zip(step.expect, found)
             ]
             out += [{"name": "failure line", "ok": False, "detail": hit} for hit in failed]
+            if step.in_order and all(found):
+                at = [badge.first_index(offset, pattern) for _, pattern in step.expect]
+                out.append({"name": "in this order", "ok": at == sorted(at), "detail": "lines %r" % (at,)})
             return out
         time.sleep(0.2)
 
@@ -280,6 +289,7 @@ def run_one(ctx, step, resumed=None):
     started = time.time()
     offset = resumed["offset"] if resumed else _mark(ctx, step)
     data = dict(resumed.get("data", {})) if resumed else {}
+    files = list(resumed.get("attachments", ())) if resumed else []
     ctx.session.set_state({"phase": step.phase, "next": step.id})
     try:
         if step.action is not None:
@@ -296,7 +306,7 @@ def run_one(ctx, step, resumed=None):
         _prompt(step, {"instruction": need.instruction, "screen": need.screen})
         return EXIT_MANUAL
     except phases.StepError as e:
-        _record(ctx, step, "fail", observed=str(e), data=data, started=started,
+        _record(ctx, step, "fail", observed=str(e), data=data, started=started, attachments=files,
                 checks=_checks(ctx, step, offset, time.monotonic()))
         return EXIT_FAIL
     except Exception as e:  # noqa: BLE001 - a bench bug must still leave a record
@@ -304,9 +314,9 @@ def run_one(ctx, step, resumed=None):
 
         tb = traceback.format_exc().strip().splitlines()
         _record(ctx, step, "fail", observed="%s: %s" % (type(e).__name__, e),
-                data=dict(data, traceback=tb[-6:]), started=started)
+                data=dict(data, traceback=tb[-6:]), started=started, attachments=files)
         return EXIT_FAIL
-    if step.kind == "manual" and not resumed:
+    if step.needs_operator and not resumed:
         ctx.session.set_state({
             "phase": step.phase,
             "next": step.id,
@@ -317,9 +327,7 @@ def run_one(ctx, step, resumed=None):
     checks = _checks(ctx, step, offset, time.monotonic() + step.timeout)
     ok = all(c["ok"] for c in checks)
     verdict = "pass" if ok else "fail"
-    if step.kind == "measure" and ok and not checks:
-        verdict = "info"
-    _record(ctx, step, verdict, checks=checks, data=data, started=started,
+    _record(ctx, step, verdict, checks=checks, data=data, started=started, attachments=files,
             observed=data.pop("observed", "") if "observed" in data else "")
     if not ok:
         return EXIT_FAIL
@@ -335,16 +343,27 @@ def _advance(ctx, step):
     ctx.session.set_state({"phase": step.phase, "next": nxt})
 
 
+def _need_asks(step, data):
+    """A step that asks for values cannot pass without them."""
+    missing = [k for k in step.asks if data.get(k) in (None, "")]
+    if missing:
+        raise SystemExit("step %s needs --value for: %s" % (step.id, ", ".join(missing)))
+
+
 def finish_manual(ctx, step_id, passed, note, values, attach, skip=False):
     state = ctx.session.get_state()
     pending = state.get("pending")
     step = phases.find_step(step_id)
-    if pending is None or pending["id"] != step_id:
+    if pending is not None and pending["id"] != step_id:
+        raise SystemExit("step %s is pending; finish it first" % pending["id"])
+    if pending is None:
         if not skip:
             raise SystemExit("step %s is not waiting for the operator" % step_id)
         pending = {"id": step_id, "offset": None, "started": time.time(), "data": {}, "resume": False}
     data = dict(pending.get("data", {}))
     data.update(values)
+    if passed and not pending.get("resume"):
+        _need_asks(step, data)
     files = [ctx.session.attach(a) for a in attach]
     if skip:
         _record(ctx, step, "skip", note=note, data=data, attachments=files, started=pending["started"])
@@ -354,17 +373,22 @@ def finish_manual(ctx, step_id, passed, note, values, attach, skip=False):
     if pending.get("resume"):
         # An auto step that needed the operator: run its action again now.
         ctx.session.set_state({"phase": step.phase, "next": step.id})
+        if not passed:
+            _record(ctx, step, "fail", observed=note, data=data, attachments=files, started=pending["started"],
+                    checks=[{"name": "operator", "ok": False, "detail": note or "not as expected"}])
+            return EXIT_FAIL
         if note:
             data["operator"] = note
-        return run_one(ctx, step, resumed={"offset": pending["offset"], "data": data})
+        return run_one(ctx, step, resumed={"offset": pending["offset"], "data": data, "attachments": files})
     checks = []
     try:
         if step.after is not None:
             got = step.after(ctx)
             if got:
                 data.update(got)
-    except phases.StepError as e:
-        checks.append({"name": "host check", "ok": False, "detail": str(e)})
+    except Exception as e:  # noqa: BLE001 - the operator's work must leave a record
+        what = str(e) if isinstance(e, phases.StepError) else "%s: %s" % (type(e).__name__, e)
+        checks.append({"name": "host check", "ok": False, "detail": what})
     checks += _checks(ctx, step, pending["offset"], time.monotonic() + step.timeout)
     checks.insert(0, {"name": "operator", "ok": bool(passed), "detail": note or ("as expected" if passed else "not as expected")})
     ok = all(c["ok"] for c in checks)
@@ -401,12 +425,19 @@ def session_path():
     return Path(p)
 
 
-def open_session():
+def open_session(recording=False):
+    """Opens the session with the secrets it must never store. Commands
+    that run or record steps refuse to start without BENCH, because the
+    list of secrets is there."""
     s = evidence.Session.open(session_path())
-    if os.environ.get("BENCH"):
-        redact = Path(os.environ["BENCH"]) / "redact.txt"
-        if redact.exists():
-            s.set_redactions([v for v in redact.read_text().splitlines() if v.strip()])
+    bench = os.environ.get("BENCH")
+    if not bench:
+        if recording:
+            raise SystemExit("set BENCH to the private bench directory: it lists the secrets to keep out")
+        return s
+    redact = Path(bench) / "redact.txt"
+    if redact.exists():
+        s.set_redactions([v for v in redact.read_text().splitlines() if v.strip()])
     return s
 
 
@@ -436,7 +467,7 @@ def cmd_mux(args):
 
             device = devices.serial_glob(serial)
         else:
-            device = args.device or s.info.get("mux_device") or phases.DEFAULT_SERIAL_GLOB
+            device = args.device or s.info.get("mux_device") or phases.only_serial_port()
         return mux_start(s, device)
     if args.action == "stop":
         return mux_stop(s)
@@ -458,7 +489,7 @@ def cmd_list(args):
 
 
 def cmd_run(args):
-    ctx = Ctx(open_session(), repo_root())
+    ctx = Ctx(open_session(recording=True), repo_root())
     return run_steps(ctx, args.phase, start=args.start, only=args.only)
 
 
@@ -484,13 +515,13 @@ def _continue(ctx, step_id, rc):
 
 
 def cmd_done(args):
-    ctx = Ctx(open_session(), repo_root())
+    ctx = Ctx(open_session(recording=True), repo_root())
     rc = finish_manual(ctx, args.id, args.passed, args.note or "", _values(args.value), args.attach or [])
     return rc if args.no_continue else _continue(ctx, args.id, rc)
 
 
 def cmd_skip(args):
-    ctx = Ctx(open_session(), repo_root())
+    ctx = Ctx(open_session(recording=True), repo_root())
     rc = finish_manual(ctx, args.id, False, args.note, {}, [], skip=True)
     return rc if args.no_continue else _continue(ctx, args.id, rc)
 
@@ -498,13 +529,16 @@ def cmd_skip(args):
 def cmd_record(args):
     """Records a step the operator or the agent ran by hand, with its
     evidence, and moves the phase on past it."""
-    ctx = Ctx(open_session(), repo_root())
+    ctx = Ctx(open_session(recording=True), repo_root())
     step = phases.find_step(args.id)
     state = ctx.session.get_state()
     if state.get("pending") and state["pending"]["id"] != args.id:
         raise SystemExit("step %s is pending; finish it first" % state["pending"]["id"])
+    values = _values(args.value)
+    if args.verdict in ("pass", "info"):
+        _need_asks(step, values)
     files = [ctx.session.attach(a) for a in args.attach or []]
-    _record(ctx, step, args.verdict, note=args.note, data=_values(args.value), attachments=files,
+    _record(ctx, step, args.verdict, note=args.note, data=values, attachments=files,
             started=time.time())
     ctx.session.set_state({"phase": step.phase, "next": step.id})
     if args.verdict in ("pass", "skip", "info"):
@@ -538,7 +572,12 @@ def cmd_photo(args):
 def cmd_report(args):
     import report
 
-    sys.stdout.write(report.render(open_session()))
+    s = open_session(recording=True)
+    leaks = s.leaks()
+    if leaks:
+        print("hwbench: a secret is in these session files: %s" % ", ".join(leaks), file=sys.stderr)
+        return EXIT_FAIL
+    sys.stdout.write(report.render(s))
     return 0
 
 
@@ -551,7 +590,8 @@ def main(argv=None):
     p.set_defaults(fn=cmd_init)
     p = sub.add_parser("mux")
     p.add_argument("action", choices=("start", "stop", "status"))
-    p.add_argument("--device", help="serial device path or glob (default: the session's, else %s)" % phases.DEFAULT_SERIAL_GLOB)
+    p.add_argument("--device", help="serial device path or glob (default: the session's, else the only Raspberry Pi or "
+                                       "Pimoroni port)")
     p.set_defaults(fn=cmd_mux)
     p = sub.add_parser("list")
     p.add_argument("phase", nargs="?")

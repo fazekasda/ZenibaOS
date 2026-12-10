@@ -255,6 +255,22 @@ class FindBootDriveTest(unittest.TestCase):
     def test_none_without_boot_drive(self):
         self.assertIsNone(devices.find_boot_drive(fresh(NORMAL_TREE)))
 
+    def test_two_boot_drives_are_ambiguous(self):
+        second = json.loads(json.dumps(BOOT_TREE).replace("sdc", "sdd"))
+        with self.assertRaises(devices.AmbiguousDevice) as e:
+            devices.find_boot_drive(fresh(BOOT_TREE + second))
+        self.assertIn("/dev/sdd1", str(e.exception))
+
+    def test_a_disk_that_is_not_usb_is_ignored(self):
+        tree = fresh(BOOT_TREE)
+        tree[0]["tran"] = "nvme"
+        self.assertIsNone(devices.find_boot_drive(tree))
+
+    def test_waiting_does_not_hide_the_ambiguity(self):
+        second = json.loads(json.dumps(BOOT_TREE).replace("sdc", "sdd"))
+        with self.assertRaises(devices.AmbiguousDevice):
+            devices.wait_for(lambda: devices.find_boot_drive(fresh(BOOT_TREE + second)), 1.0)
+
 
 class FindVolumeTest(unittest.TestCase):
     def test_normal_mode_none(self):

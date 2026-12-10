@@ -427,8 +427,8 @@
             mkdir "$out"
             cp *-info "$out/"
           '';
-          # Host verification for the P06 paced HTTPS fixture. Runs on loopback
-          # with throwaway certificates generated inside the build sandbox.
+          # Unit tests of the hardware validation bench, against a fake badge on
+          # a pseudo-terminal. No hardware and no network.
           hwbench =
             pkgs.runCommand "check-hwbench"
               {
@@ -445,6 +445,8 @@
                 mkdir "$out"
                 cp test-log "$out/"
               '';
+          # Host verification for the P06 paced HTTPS fixture. Runs on loopback
+          # with throwaway certificates generated inside the build sandbox.
           paced-fixture =
             pkgs.runCommand "check-paced-fixture"
               {

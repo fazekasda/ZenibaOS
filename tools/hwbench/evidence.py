@@ -99,6 +99,27 @@ class Session:
     def set_redactions(self, values):
         self._redactions = [str(v) for v in values if len(str(v)) >= 4]
 
+    def add_redactions(self, values):
+        self.set_redactions(list(self._redactions) + [v for v in values if v not in self._redactions])
+
+    def mask(self, text):
+        """`text` with every remembered secret replaced, for printing."""
+        for secret in self._redactions:
+            text = text.replace(secret, "[redacted]")
+        return text
+
+    def leaks(self):
+        """Names of the session's files that hold a remembered secret. The
+        serial, fixture and mux logs are written without going through
+        record() or attach(), so this is what checks them."""
+        out = []
+        for p in sorted(self.path.rglob("*")):
+            if p.is_file() and not p.is_symlink():
+                data = p.read_bytes()
+                if any(s.encode("utf-8") in data for s in self._redactions):
+                    out.append(str(p.relative_to(self.path)))
+        return out
+
     def _check_redacted(self, obj):
         for text in _walk_strings(obj):
             for secret in self._redactions:

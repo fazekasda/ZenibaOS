@@ -81,10 +81,17 @@ class RenderTest(unittest.TestCase):
         self.assertLess(first, second)
         # Repeated step appears once, with its latest record.
         self.assertEqual(self.text.count("operator skipped"), 1)
-        self.assertNotIn("line one", self.text)
+        self.assertEqual(self.text.count("| H1.01 |"), 1)
+
+    def test_earlier_attempts_are_shown(self):
+        self.assertIn("- `H1.01` attempt 1, PASS: line one<br>line two", self.text)
+        self.session.record("H1.02", phase="Phase 1: identify", title="Check flash", kind="auto", verdict="pass")
+        text = render(self.session)
+        self.assertIn("| H1.02 | Check flash | PASS (earlier: FAIL) |", text)
+        self.assertIn("- `H1.02` attempt 1, FAIL: mismatch sha: differs", text)
 
     def test_verdicts_upper_case_and_escaping(self):
-        self.assertIn("| H1.01 | Identify \\| the board | SKIP | operator skipped |  |",
+        self.assertIn("| H1.01 | Identify \\| the board | SKIP (earlier: PASS) | operator skipped |  |",
                       self.text)
         self.assertIn("| H1.02 | Check flash | FAIL | mismatch |  |", self.text)
         self.assertIn("| H2.01 | Boot info | INFO | banner<br>seen |  |", self.text)

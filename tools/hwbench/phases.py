@@ -24,9 +24,9 @@ import subprocess
 import time
 from pathlib import Path
 
-# The serial port of any Raspberry Pi RP2350 USB device in CDC mode: stock
-# MicroPython, the ZenibaOS images and the board test all use VID 2e8a.
-DEFAULT_SERIAL_GLOB = "/dev/serial/by-id/usb-*-if00"
+# USB names of the images the bench runs: stock MicroPython and the ZenibaOS
+# images enumerate as Pimoroni, the board test as a Raspberry Pi Pico.
+BADGE_PORT_NAMES = ("usb-Pimoroni_", "usb-Raspberry_Pi_")
 
 FIXTURE_HOST = "zeniba-fixture.test"
 FIXTURE_PORT = 8443
@@ -75,7 +75,7 @@ class NeedOperator(Exception):
 
 class Step:
     def __init__(self, id, title, kind="auto", *, action=None, after=None, instruction="", screen="",
-                 expect=(), timeout=10.0, gates=(), asks=(), photo=False, fail_on=()):
+                 expect=(), timeout=10.0, gates=(), asks=(), photo=False, fail_on=(), settle=0.0, in_order=False):
         self.id = id
         self.phase = id.split(".")[0]
         self.title = title
@@ -91,6 +91,15 @@ class Step:
         self.photo = photo
         # Console lines that end the wait for `expect` at once, as a failure.
         self.fail_on = tuple(fail_on)
+        # Seconds to keep watching for `fail_on` after `expect` has matched.
+        self.settle = settle
+        # The `expect` lines must also appear in the order given.
+        self.in_order = in_order
+
+    @property
+    def needs_operator(self):
+        """A manual step, or a measurement the host does not take itself."""
+        return self.kind == "manual" or (self.kind == "measure" and self.action is None)
 
 
 # Host helpers -----------------------------------------------------------
@@ -178,13 +187,19 @@ def write_private(path, data, mode=0o600):
 
 
 def hotspot_env(ctx):
-    """The hotspot's SSID and passphrase, generated once and kept in BENCH."""
+    """The hotspot's SSID and passphrase, generated once and kept in BENCH.
+    Registers both as secrets of the session before anyone uses them."""
     p = bench_file(ctx, "hotspot.json")
+    redact = bench_file(ctx, "redact.txt")
     if not p.exists():
         cfg = {"ssid": "zeniba-bench-" + secrets.token_hex(2), "key": secrets.token_urlsafe(18)}
         write_private(p, json.dumps(cfg))
-        write_private(bench_file(ctx, "redact.txt"), cfg["ssid"] + "\n" + cfg["key"] + "\n")
-    return json.loads(p.read_text())
+    cfg = json.loads(p.read_text())
+    known = redact.read_text().splitlines() if redact.exists() else []
+    if cfg["ssid"] not in known or cfg["key"] not in known:
+        write_private(redact, "\n".join([cfg["ssid"], cfg["key"]] + known) + "\n")
+    ctx.session.add_redactions([cfg["ssid"], cfg["key"]])
+    return cfg
 
 
 def snapshot(ctx, name):
@@ -210,6 +225,18 @@ def devices():
     import devices as d
 
     return d
+
+
+def only_serial_port():
+    """A glob for the one badge on this host, whatever image it runs.
+    Stops when there is none or more than one."""
+    d = devices()
+    ports = [p for p in d.find_serial_ports() if os.path.basename(p).startswith(BADGE_PORT_NAMES)]
+    serials = sorted(set(d.usb_serial(p) for p in ports if d.usb_serial(p)))
+    if len(serials) != 1:
+        raise SystemExit("cannot tell which serial port is the badge (%d found); give --device, or the badge's "
+                         "serial number with init --serial" % len(serials))
+    return d.serial_glob(serials[0])
 
 
 def badge_ready(ctx, timeout=20.0):
@@ -260,6 +287,9 @@ def flash(ctx, name):
     uf2 = image_path(ctx, name)
     drive = d.find_boot_drive(d.lsblk())
     how = "already in the boot ROM"
+    if drive is not None and ctx.mux_running() and ctx.badge().connected():
+        raise StepError("%s is an RP2350 boot drive, but the badge is still running: it belongs to another board"
+                        % drive.get("path"))
     if drive is None and ctx.mux_running() and ctx.badge().connected():
         b = ctx.badge()
         if b.interrupt(timeout=3.0):
@@ -282,6 +312,9 @@ def flash(ctx, name):
 def public_volume(ctx, timeout=30.0):
     d = devices()
     serial = ctx.session.info.get("board", {}).get("usb_serial")
+    if not serial:
+        raise StepError("the badge's USB serial number is not known, so any USB drive could match: "
+                        "run H1.02 or start the session with init --serial")
     vol = d.wait_for(lambda: d.find_volume(d.lsblk(), serial=serial), timeout)
     if vol is None:
         raise StepError("the public volume did not appear over USB")
@@ -431,7 +464,10 @@ def h0_hotspot(ctx):
         ctx.run(["nmcli", "connection", "add", "type", "wifi", "ifname", wifi[0], "con-name", HOTSPOT_CON,
                  "autoconnect", "no", "ssid", hs["ssid"], "802-11-wireless.mode", "ap",
                  "802-11-wireless.band", "bg", "ipv4.method", "shared", "ipv4.addresses", HOTSPOT_ADDR + "/24",
-                 "ipv6.method", "disabled", "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", hs["key"]])
+                 "ipv6.method", "disabled", "wifi-sec.key-mgmt", "wpa-psk"])
+        # The key goes in on stdin: arguments show in the process list.
+        ctx.run(["nmcli", "connection", "edit", HOTSPOT_CON],
+                input="set wifi-sec.psk %s\nsave persistent\nquit\n" % hs["key"])
     ctx.run(["nmcli", "connection", "up", HOTSPOT_CON], timeout=60)
     addrs = dns_query(HOTSPOT_ADDR, FIXTURE_HOST)
     if HOTSPOT_ADDR not in addrs:
@@ -460,6 +496,10 @@ def fixture_start(ctx, variant="good", log_chunks=False):
                          start_new_session=True)
     pidf.write_text("%d\n" % p.pid)
     time.sleep(1.0)
+    if p.poll() is not None:
+        pidf.unlink()
+        raise StepError("the fixture exited with code %d; is port %d taken? See %s"
+                        % (p.returncode, FIXTURE_PORT, out.name))
 
 
 def h0_fixture_serving(ctx):
@@ -537,7 +577,7 @@ def bench_sh(ctx, *args):
                            env=env, capture_output=True, text=True, timeout=1800)
     finally:
         if was:
-            hwbench.mux_start(ctx.session, ctx.session.info.get("mux_device") or DEFAULT_SERIAL_GLOB)
+            hwbench.mux_start(ctx.session, ctx.session.info["mux_device"])
             ctx._badge = None
     out = (p.stdout + p.stderr).strip()
     if p.returncode != 0:
@@ -584,7 +624,7 @@ def h1_stock_checks(ctx):
         "w.disconnect()\n"
         "w.active(False)\n" % (hs["ssid"], hs["ssid"], hs["key"])
     )
-    out = b.run(code, timeout=60)
+    out = b.run(code, timeout=60, secret=True)
     scan = [x for x in out.splitlines() if x.startswith("SCAN")]
     join = [x for x in out.splitlines() if x.startswith("JOIN")]
     if not scan or not scan[-1].endswith("True"):
@@ -624,6 +664,8 @@ def h4_disk_check(ctx):
 
 
 def h5_install(ctx):
+    if not bench_file(ctx, "tufty-drive.sha256").exists():
+        raise StepError("no backup of the drive in BENCH (H1.04); this step replaces apps on it")
     vol, mnt = enter_disk_mode(ctx)
     replaced = []
     for name in ("clock", "minutely"):
@@ -719,6 +761,9 @@ def h10_restore_drive(ctx):
 # The phases -------------------------------------------------------------
 
 _ZEN = "^ZenibaOS: "
+# The shell prints "launched" before the app's start() has returned, so only
+# this line says whether the clock runs.
+_FG_FAILED = _ZEN + r"foreground clock (failed to start|raised)"
 _BY_AGENT = ("Not scripted yet: the agent driving the bench runs this step by hand from the plan and "
              "records the result with done or skip.")
 
@@ -864,7 +909,7 @@ PHASES = {
     ],
     "H5": [
         Step("H5.01", "Install clock and minutely over USB, eject", action=h5_install,
-             expect=(("two packages", _ZEN + r"launcher: \d+ packages"),), timeout=30.0,
+             expect=(("launcher scan", _ZEN + r"launcher: \d+ packages"),), timeout=30.0,
              gates=("U04 real USB copy", "S05 copy and eject", "U01 disk screen")),
         Step("H5.02", "Boot apps: clock and minutely", "manual",
              instruction="In the launcher open Boot apps (A). Choose clock as the foreground and minutely as the "
@@ -877,7 +922,7 @@ PHASES = {
                      ("worker first", _ZEN + r"worker [Mm]inutely spawned as instance \d+"),
                      ("foreground", _ZEN + r"foreground clock launched as instance \d+"),
                      ("join after fg", _ZEN + r"Wi-Fi join started")),
-             timeout=30.0, gates=("U01 boot order", "U01 join after foreground", "S06 boot reader")),
+             in_order=True, fail_on=(_FG_FAILED,), settle=2.0, timeout=30.0, gates=("U01 boot order", "U01 join after foreground", "S06 boot reader")),
         Step("H5.04", "The clock draws the time; the worker fetches", "manual",
              instruction="Watch the clock for 70 s. Note the time it shows against your phone's UTC time.",
              screen="HH:MM:SS advancing every second and the date",
@@ -899,9 +944,10 @@ PHASES = {
         Step("H5.08", "Reset: the clock alone", action=h5_reset,
              expect=(("boot log", _ZEN + r"boot selection foreground='clock' worker=None"),
                      ("foreground", _ZEN + r"foreground clock launched")), timeout=30.0,
+             fail_on=(_FG_FAILED,), settle=2.0,
              gates=("U03 selection survives reset",)),
         Step("H5.09", "Break the clock with a half copy", action=h5_truncate_clock,
-             expect=(("failure", _ZEN + r"foreground .*clock|clock.*(raised|failed)"),), timeout=30.0),
+             expect=(("failure", _FG_FAILED),), timeout=30.0),
         Step("H5.10", "The broken clock returns to the launcher", "manual",
              instruction="Read the launcher.",
              screen="Launcher with 'clock failed to start' and a reason; USB disk mode and Storage and "
@@ -913,6 +959,7 @@ PHASES = {
              gates=("U01 recovery with broken app",), photo=True),
         Step("H5.12", "Repair the clock over USB", action=h5_repair_clock,
              expect=(("clock back", _ZEN + r"foreground clock launched"),), timeout=30.0,
+             fail_on=(_FG_FAILED,), settle=3.0,
              gates=("U05 repair", "S05 repair")),
         Step("H5.13", "The repaired clock is the default", "manual",
              instruction="Read the screen.", screen="The clock, advancing every second",
@@ -1068,6 +1115,11 @@ def _p08_export(ctx, name):
     the correlator and bench restore read."""
     state = ctx.session.get_state()
     off = state.get("pending", {}).get("offset") or 0
+    try:
+        # The operator may answer before the run is over.
+        ctx.badge().expect(r"P08 .* END run=", 600.0, since=off)
+    except Exception:
+        raise StepError("the P08 run printed no END line")
     lines = [ln.text for ln in ctx.badge().lines_since(off)]
     p = ctx.path / (name + ".log")
     p.write_text("\n".join(lines) + "\n")

@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import evidence
 import fakebadge
@@ -36,6 +37,9 @@ def _needs_flag(ctx):
     return {"flag": True}
 
 
+SECRET = "a-test-passphrase"
+
+
 class RunnerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -45,9 +49,12 @@ class RunnerTest(unittest.TestCase):
         self.fake = fakebadge.FakeBadge(str(self.link)).start()
         self.addCleanup(self.fake.stop)
         self.session = d / "session"
-        old = os.environ.get("HWBENCH_SESSION")
-        os.environ["HWBENCH_SESSION"] = str(self.session)
-        self.addCleanup(self._restore_env, old)
+        self.bench = d / "bench"
+        self.bench.mkdir(mode=0o700)
+        phases.write_private(self.bench / "redact.txt", SECRET + "\n")
+        for name, value in (("HWBENCH_SESSION", self.session), ("BENCH", self.bench)):
+            self.addCleanup(self._restore_env, name, os.environ.get(name))
+            os.environ[name] = str(value)
         phases.PHASES["T9"] = [
             phases.Step("T9.01", "Hello through the raw REPL", action=_hello,
                         expect=(("answer", r"hello 42"),), timeout=3.0, gates=("test gate",)),
@@ -62,11 +69,17 @@ class RunnerTest(unittest.TestCase):
         self.addCleanup(_quiet, ["mux", "stop"])
 
     @staticmethod
-    def _restore_env(old):
+    def _restore_env(name, old):
         if old is None:
-            os.environ.pop("HWBENCH_SESSION", None)
+            os.environ.pop(name, None)
         else:
-            os.environ["HWBENCH_SESSION"] = old
+            os.environ[name] = old
+
+    def _phase(self, *steps):
+        phases.PHASES["T9"] = list(steps)
+
+    def _last(self, step_id):
+        return evidence.Session.open(self.session).latest()[step_id]
 
     def _verdicts(self):
         return {k: v["verdict"] for k, v in evidence.Session.open(self.session).latest().items()}
@@ -111,12 +124,171 @@ class RunnerTest(unittest.TestCase):
         state = evidence.Session.open(self.session).get_state()
         self.assertEqual(state["next"], "T9.02")
 
+    def test_a_failure_on_a_resumed_step_is_a_failure(self):
+        proof = Path(self.tmp.name) / "proof.txt"
+        proof.write_text("x")
+        self.assertEqual(_quiet(["run", "T9", "--only", "T9.03"])[0], hwbench.EXIT_MANUAL)
+        (self.session / "flag").write_text("x")  # the action would pass now
+        rc, out = _quiet(["done", "T9.03", "--fail", "--note", "could not", "--attach", str(proof)])
+        self.assertEqual(rc, hwbench.EXIT_FAIL, out)
+        rec = self._last("T9.03")
+        self.assertEqual((rec["verdict"], [a["name"] for a in rec["attachments"]]), ("fail", ["proof.txt"]))
+
+    def test_a_resumed_step_keeps_its_attachments(self):
+        proof = Path(self.tmp.name) / "proof.txt"
+        proof.write_text("x")
+        _quiet(["run", "T9", "--only", "T9.03"])
+        (self.session / "flag").write_text("x")
+        _quiet(["done", "T9.03", "--pass", "--attach", str(proof), "--no-continue"])
+        rec = self._last("T9.03")
+        self.assertEqual((rec["verdict"], [a["name"] for a in rec["attachments"]]), ("pass", ["proof.txt"]))
+
+    def test_a_measurement_waits_for_its_values(self):
+        self._phase(phases.Step("T9.01", "Measure", "measure", instruction="Read the meter.", asks=("ma", "v")))
+        rc, out = _quiet(["run", "T9"])
+        self.assertEqual(rc, hwbench.EXIT_MANUAL, out)
+        self.assertEqual(self._verdicts(), {})
+        with self.assertRaises(SystemExit) as e:
+            _quiet(["done", "T9.01", "--pass", "--value", "ma=70"])
+        self.assertIn("v", str(e.exception))
+        with self.assertRaises(SystemExit):
+            _quiet(["record", "T9.01", "--verdict", "info", "--note", "x"])
+        rc, out = _quiet(["done", "T9.01", "--pass", "--value", "ma=70", "--value", "v=5"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._last("T9.01")["data"], {"ma": "70", "v": "5"})
+
+    def test_skip_refuses_while_another_step_is_pending(self):
+        _quiet(["run", "T9", "--only", "T9.03"])
+        with self.assertRaises(SystemExit):
+            _quiet(["skip", "T9.02", "--note", "x"])
+        self.assertEqual(evidence.Session.open(self.session).get_state()["pending"]["id"], "T9.03")
+
+    def test_an_after_check_that_breaks_leaves_a_record(self):
+        def broken(ctx):
+            raise phases.NeedOperator("connect it")
+
+        self._phase(phases.Step("T9.01", "Breaks", "manual", instruction="x", after=broken))
+        _quiet(["run", "T9"])
+        rc, out = _quiet(["done", "T9.01", "--pass"])
+        self.assertEqual(rc, hwbench.EXIT_FAIL, out)
+        self.assertEqual(self._last("T9.01")["verdict"], "fail")
+
+    def _launch(self, *lines):
+        def action(ctx):
+            for line in lines:
+                self.fake.emit("ZenibaOS: %s\r\n" % line)
+
+        return action
+
+    def test_a_failure_line_after_the_expected_one_fails(self):
+        self._phase(phases.Step("T9.01", "Launch", expect=(("up", phases._ZEN + "foreground clock launched"),),
+                                action=self._launch("foreground clock launched as instance 1",
+                                                    "foreground clock failed to start: AttributeError"),
+                                fail_on=(phases._FG_FAILED,), settle=1.0, timeout=3.0))
+        self.assertEqual(_quiet(["run", "T9"])[0], hwbench.EXIT_FAIL)
+
+    def test_expected_lines_out_of_order_fail(self):
+        for first, second, want in (("one", "two", "pass"), ("two", "one", "fail")):
+            self._phase(phases.Step("T9.01", "Order", expect=(("1", "ZenibaOS: one"), ("2", "ZenibaOS: two")),
+                                    action=self._launch(first, second), in_order=True, timeout=3.0))
+            _quiet(["run", "T9", "--only", "T9.01"])
+            self.assertEqual(self._last("T9.01")["verdict"], want)
+
+    def test_secrets_stay_out_of_the_session(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        said = []
+        ctx.out = said.append
+        ctx.run(["true", SECRET])
+        self.assertEqual(said, ["$ true [redacted]"])
+        with self.assertRaises(phases.StepError) as e:
+            ctx.run(["sh", "-c", "echo %s >&2; exit 3" % SECRET])
+        self.assertNotIn(SECRET, str(e.exception))
+        b = phases.badge_ready(ctx, timeout=5.0)
+        self.assertEqual(b.run("x = %r\nprint(len(x))" % SECRET, secret=True).strip(), str(len(SECRET)))
+        self.assertEqual(ctx.session.leaks(), [])
+        self.assertIn("[code withheld]", (self.session / "serial.jsonl").read_text())
+
+        # What slips past all of that stops the report.
+        (self.session / "fixture.out").write_text("key " + SECRET)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rc, out = _quiet(["report"])
+        self.assertEqual((rc, out), (hwbench.EXIT_FAIL, ""))
+        self.assertIn("fixture.out", err.getvalue())
+        self.assertNotIn(SECRET, err.getvalue())
+
+    def test_a_generated_key_is_a_secret_at_once(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        hs = phases.hotspot_env(ctx)
+        with self.assertRaises(evidence.SessionError):
+            ctx.session.update_info(oops=hs["key"])
+        self.assertIn(hs["key"], (self.bench / "redact.txt").read_text())
+        self.assertIn(SECRET, (self.bench / "redact.txt").read_text())
+
+    def test_recording_needs_the_list_of_secrets(self):
+        del os.environ["BENCH"]
+        with self.assertRaises(SystemExit):
+            _quiet(["run", "T9"])
+        self.assertEqual(self._verdicts(), {})
+
+    def test_the_public_volume_needs_a_known_badge(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        with self.assertRaises(phases.StepError) as e:
+            phases.public_volume(ctx, timeout=0.1)
+        self.assertIn("serial number", str(e.exception))
+
+    def test_a_boot_drive_beside_a_running_badge_is_not_flashed(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        self.assertTrue(ctx.badge().wait_connected(3.0))
+        import devices
+
+        with mock.patch.object(phases, "image_path", return_value=Path("x.uf2")), \
+                mock.patch.object(devices, "lsblk", return_value=[]), \
+                mock.patch.object(devices, "find_boot_drive", return_value={"path": "/dev/sdz1"}), \
+                mock.patch.object(devices, "mount") as mounted:
+            with self.assertRaises(phases.StepError) as e:
+                phases.flash(ctx, "candidate")
+        self.assertIn("another board", str(e.exception))
+        mounted.assert_not_called()
+
     def test_done_refuses_a_step_that_is_not_pending(self):
         with self.assertRaises(SystemExit):
             _quiet(["done", "T9.02", "--pass"])
 
 
+class OnlySerialPortTest(unittest.TestCase):
+    PIMORONI = "/dev/serial/by-id/usb-Pimoroni_Pimoroni_Tufty_2350_MicroPython_49a88fae7ca2f00b-if00"
+    OTHER = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00"
+
+    def _with(self, *ports):
+        import devices
+
+        return mock.patch.object(devices, "find_serial_ports", return_value=list(ports))
+
+    def test_one_badge(self):
+        with self._with(self.OTHER, self.PIMORONI):
+            self.assertIn("49[aA]88", phases.only_serial_port())
+
+    def test_none_or_two_is_refused(self):
+        for ports in ((), (self.OTHER,), (self.PIMORONI, self.PIMORONI.replace("49a8", "59a8"))):
+            with self._with(*ports), self.assertRaises(SystemExit):
+                phases.only_serial_port()
+
+
 class PhaseTableTest(unittest.TestCase):
+    def test_every_measurement_without_an_action_waits_for_values(self):
+        for steps in phases.PHASES.values():
+            for s in steps:
+                if s.kind == "measure" and s.action is None:
+                    self.assertTrue(s.needs_operator and s.asks, s.id)
+
+    def test_the_broken_clock_check_does_not_match_a_launch(self):
+        import re
+
+        _, pattern = phases.find_step("H5.09").expect[0]
+        self.assertFalse(re.search(pattern, "ZenibaOS: foreground clock launched as instance 1"))
+        self.assertTrue(re.search(pattern, "ZenibaOS: foreground clock failed to start: AttributeError"))
+        self.assertIn(phases._FG_FAILED, phases.find_step("H5.12").fail_on)
+
     def test_step_ids_are_unique_and_in_their_phase(self):
         seen = set()
         for name, steps in phases.PHASES.items():

@@ -124,12 +124,15 @@ class Badge:
         reply = serialmux.request(self._sock, {"op": "mark", "label": label})
         return int(reply["offset"])
 
-    def write(self, data):
-        """Send bytes to the badge; raise OSError when the reply is not ok."""
-        reply = serialmux.request(self._sock, {
-            "op": "write",
-            "data": base64.b64encode(data).decode("ascii"),
-        })
+    def write(self, data, log=None):
+        """Send bytes to the badge; raise OSError when the reply is not ok.
+
+        ``log`` is written to the serial log in place of the bytes, for a
+        write that carries a secret."""
+        req = {"op": "write", "data": base64.b64encode(data).decode("ascii")}
+        if log is not None:
+            req["log"] = log
+        reply = serialmux.request(self._sock, req)
         if not reply.get("ok"):
             raise OSError(reply.get("error") or "not connected")
 
@@ -173,6 +176,14 @@ class Badge:
                     break
             out.append(match)
         return out
+
+    def first_index(self, offset, pattern):
+        """Position of the first line since ``offset`` that matches
+        ``pattern``, or None."""
+        for i, line in enumerate(self.lines_since(offset)):
+            if re.search(pattern, line.text):
+                return i
+        return None
 
     def expect(self, pattern, timeout, since):
         """Wait for a line matching ``pattern``; return its text.
@@ -238,8 +249,9 @@ class Badge:
         self.write(b"\r\x01")
         self._wait_stream(off, lambda t: _RAW_READY in t, timeout)
 
-    def exec(self, code, timeout=30.0):
-        """Run ``code`` (str) through the raw REPL.
+    def exec(self, code, timeout=30.0, secret=False):
+        """Run ``code`` (str) through the raw REPL. With ``secret`` the
+        serial log gets a placeholder instead of the code.
 
         Returns ``(stdout, stderr)`` as strings with "\\r\\n" normalised
         to "\\n". Raises :class:`ReplError` when the badge reports an
@@ -249,8 +261,9 @@ class Badge:
         self._enter_raw("exec", _left(deadline))
         off = self.mark("exec code")
         data = code.encode("utf-8")
+        log = "[code withheld]" if secret else None
         for i in range(0, len(data), _EXEC_CHUNK):
-            self.write(data[i : i + _EXEC_CHUNK])
+            self.write(data[i : i + _EXEC_CHUNK], log=log)
             time.sleep(0.01)
         self.write(b"\x04")
         text = self._wait_stream(off, _raw_result_done, _left(deadline))
@@ -261,13 +274,13 @@ class Badge:
         self.write(b"\x02")  # back to the friendly REPL, no wait
         return stdout, stderr
 
-    def run(self, code, timeout=30.0):
-        """Run ``code`` and return its stdout.
+    def run(self, code, timeout=30.0, secret=False):
+        """Run ``code`` and return its stdout. ``secret`` as in exec().
 
         Raises :class:`ReplError` (with ``.stdout``/``.stderr`` set)
         when the code raised on the badge.
         """
-        out, err = self.exec(code, timeout)
+        out, err = self.exec(code, timeout, secret=secret)
         if err.strip():
             raise ReplError(err, stdout=out, stderr=err)
         return out

@@ -8,8 +8,12 @@ The first retail run of the [V1 hardware validation plan](../v1-hardware-validat
 | Candidate | `tufty2350-v1-candidate`, UF2 sha256 `608c9f18…ab138`, built from `main` at `9b4b603` |
 | Other images | P08 `1a85531d…9acf66`, board test `c9858f2f…91e91`, stock `f122e00d…e6bc` |
 | Bench | Linux host, 2.4 GHz NetworkManager hotspot with dnsmasq (fixture name and query log), inline USB meter, webcam on the badge |
-| Bench code | `v1/hw-validation` at `c04d304` (`tools/hwbench`) |
-| Result | 51 steps: 44 passed, 2 failed, 5 skipped or deferred |
+| Bench code | `tools/hwbench` on `v1/hw-validation`, started at `9d47e1e` (the commit in the report) and fixed during the session up to `c04d304` |
+| Result | 51 steps: 44 passed, 2 failed, 5 skipped or deferred. This counts the last record of each step |
+
+Thirteen steps have at least one earlier record marked failed. Eight passed when they ran again, after a fix to the bench, its procedure or its private directory: H0.04, H1.04, H1.06, H1.09, H2.02, H3.01, H5.01 and H5.12. Five were recorded again from the same run, because the bench had missed or misread the badge's output: H2.01, H2.05, H4.01, H5.03 and H5.06. The report lists only the last record of each step, and the notes of these five say what was misread. Commits `4202e92` to `c04d304` are the bench fixes.
+
+A review after the session found that the console check of H5.09 was too loose: it accepted `foreground clock launched as instance 1`, which a working clock prints too, so that check shows nothing. The result itself rests on H5.10, where the console printed `foreground clock failed to start: AttributeError` and the launcher showed the same reason. The check now matches only the failure line.
 
 ## Findings
 
@@ -52,9 +56,9 @@ Effect: the reference worker cannot succeed against its documented server. Propo
 
 | Area | Evidence |
 | --- | --- |
-| Board (P02) | Picture, colours and 2 × 2 doubling; RTC drawn and set; 8 MiB PSRAM test with 0 errors (43.7 MB/s write, 34.3 MB/s read); clock 250 MHz at 1.2 V; PIO1 base 16, one state machine, one DMA channel; 244 presses with 203 during DMA transfers, 0 lost taps, latency 2.0 to 2.4 ms; TE timeouts 0 |
+| Board (P02) | Picture, colours and 2 × 2 doubling; RTC drawn and set; 8 MiB PSRAM test with 0 errors (43.7 MB/s write, 34.3 MB/s read); clock 250 MHz at 1.2 V; PIO1 base 16, one state machine, one DMA channel; 244 presses, 98 of them while a frame was streaming, 0 lost taps, latency 2.0 to 2.4 ms; TE timeouts 0 |
 | P08 `replace` | Every badge check: replacement before the press, press handled before final bytes, one server request, matching digest, unchanged worker identity, link counters unchanged. Correlator: causal order and one common clock across the three transfers. `raise`, `owned` and `badboot` passed |
-| Network (P07, U01) | Association with the hotspot, DNS through the badge's resolver, HTTPS from a core-1 worker through the facade, an ECDSA P-256/P-384 chain validated against `/system/ca.der` |
+| Network (P07, U01) | Association with the hotspot, DNS through the badge's resolver, and the TLS handshake of a request opened by a core-1 worker through the facade, with an ECDSA P-256/P-384 chain validated against `/system/ca.der`. No worker fetch completed (findings 2 and 3); P08's transfers from the fixture did |
 | Storage and boot (S02, S03, S05) | Stock LittleFS left unmounted and untouched; Format settings volume through the three-press confirmation; selection saved and read across resets; double-tap RESET into disk mode; 12 MiB drive mounted on Linux with all 193 stock files byte-identical; eject resets into a normal boot; HOME + RESET still reaches the boot ROM |
 | Shell (U01 to U04) | Frozen shell on the rp2 port with every extension attached; C at reset opens recovery and starts nothing; boot order worker, foreground, then Wi-Fi join (0.9 s later); Boot apps saves the pair; HOME opens the launcher with the clock held (`procman: Home gen=1 queued=0 free=8187552 alloc=71520`); Processes stops the worker; Files deletes minutely and clears the saved worker; a half-copied clock fails with `AttributeError` and returns to the launcher; a USB copy repairs it; the minutely limiter starts one request per minute |
 | Packages (S04) | 17 stock packages with host-written underscore names scanned and reported unusable with a reason; the reference apps install byte-identical over USB |

@@ -54,14 +54,14 @@ The log is JSON Lines, one object per line, appended and flushed per record:
 
 | Request | Reply |
 | --- | --- |
-| `{"op": "write", "data": "<base64>"}` | `{"ok": true, "n": <bytes written>}`, or `{"ok": false, "error": "not connected"}` |
+| `{"op": "write", "data": "<base64>"}` | `{"ok": true, "n": <bytes written>}`, or `{"ok": false, "error": "not connected"}`. With `"log": "<text>"` the serial log gets that text instead of the bytes, for a write that carries a secret |
 | `{"op": "mark", "label": "<text>"}` | `{"ok": true, "offset": <log size in bytes after the mark record>}` |
 | `{"op": "status"}` | `{"ok": true, "connected": <bool>, "path": "<device>", "log": "<log path>", "offset": <log size in bytes>, "rx_bytes": <n>, "tx_bytes": <n>}` |
 | `{"op": "stop"}` | `{"ok": true}`, then the mux closes the port and exits |
 
 ### Session directory (`evidence.py`)
 
-A session lives outside the repository in a directory of mode 700, given by `HWBENCH_SESSION`. It holds `session.json` (board identity, image digests, repository commit, host), `steps.jsonl` (one record per step), `serial.jsonl` (the mux log), `mux.sock` and `attachments/`. Credentials never enter it: the Wi-Fi file and keys stay in the bench's private directory described in the plan.
+A session lives outside the repository in a directory of mode 700, given by `HWBENCH_SESSION`. It holds `session.json` (board identity, image digests, repository commit, host), `steps.jsonl` (one record per step), `serial.jsonl` (the mux log), `mux.sock` and `attachments/`. Credentials must never enter it: the Wi-Fi file and keys stay in the bench's private directory described in the plan. `$BENCH/redact.txt` lists them, one per line. Records and attachments that contain one are refused, printed commands and their errors show `[redacted]`, code that carries one is logged as `[code withheld]`, and `report` searches every file of the session and stops if it finds one. The commands that run or record steps refuse to start without `BENCH`.
 
 ## Running a session
 
@@ -84,7 +84,7 @@ hw report > report.md
 hw mux stop
 ```
 
-`run` exits 0 when the phase is complete, 3 when it waits for the operator and 1 when a step failed. A failed step keeps its place; run it again with `run PHASE --only ID` or record what happened with `record`.
+`run` exits 0 when the phase is complete, 3 when it waits for the operator and 1 when a step failed. A step that asks for values, such as a current reading, passes only with every `--value` it names. A failed step keeps its place; run it again with `run PHASE --only ID` or record what happened with `record`.
 
 ### Network
 
@@ -109,6 +109,7 @@ The badge's DNS queries then appear in `journalctl` as `dnsmasq[...]: query[A] .
 - Boot output written before the host reopens the port after a reset is lost. Steps that need a boot line wait for a later one, or ask the badge again (the board test's `diag`).
 - In the candidate's USB disk mode the serial port stays up beside the drive. After an eject the badge resets 250 ms later, and `eject()` waits for the port to drop and return and for a shell boot line.
 - Ctrl-C at the console stops the candidate's shell. A soft reset (Ctrl-D) runs it again and keeps the always-on timer; a hard reset restarts that timer at 2021.
+- The shell prints `foreground clock launched` before the app's `start()` has returned. A step that needs the app running must also watch for `failed to start` for a moment: `fail_on` and `settle` in `phases.py`.
 - Console checks are regular expressions over the badge's own wording. Before writing one, read the line in the source (`self.log(...)` in `experiment/launcher/zeniba_shell.py` and the extensions): worker labels come from `app.json`, so the worker logs as `Minutely`.
 - In P08 the operator presses A the moment PRESS A appears, and HOME while the clock is frozen. A relayed prompt arrives too late for the fixture's 20 s pause.
 - To test whether the badge saw a button, let the badge watch the pin and end the test itself (`machine.mem32[0xd0000004]` is the SIO input register), so the operator is never racing a time window.

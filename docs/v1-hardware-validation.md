@@ -64,11 +64,13 @@ A step passes when every log check matches and the operator's observation matche
 | H1.02 | auto | `os.uname()`, `gc.mem_free()`, the USB serial number | Stock version, PSRAM heap size |
 | H1.03 | manual | Double-press RESET for the stock disk mode | `TUFTY` drive appears |
 | H1.04 | auto | Copy the whole drive to `$BENCH/tufty-drive/`, hash every file, eject | File list and digests |
-| H1.05 | auto | `bench record`: LittleFS root backup, read back twice | `root-before.txt` |
-| H1.06 | auto | Set both clocks with the `fixture.py rtc` snippet through the raw REPL, then `rtc --check` and `rtc-state` | `RTC_OK`, `trusted` |
-| H1.07 | manual | Hold HOME, press RESET | `RP2350` drive, `picotool info -a` for chip and board |
+| H1.05 | manual | Press RESET if the eject did not restart the badge | The stock launcher |
+| H1.06 | auto | `bench record`: LittleFS root backup, read back twice | `root-before.txt` |
+| H1.07 | auto | Set both clocks with the `fixture.py rtc` snippet through the raw REPL, then `rtc --check` and `rtc-state` | `RTC_OK`, `trusted` |
+| H1.08 | auto | Stock Wi-Fi: scan, then join the hotspot | The hotspot listed, the join time |
+| H1.09 | manual | Hold A for 3 s | A reads pressed while HOME reads released |
 
-The P02 stock checks run here too, through the REPL: buttons read with A held, both clocks advancing, PSRAM heap, a Wi-Fi scan that lists the hotspot and an association with it.
+H1.02, H1.07, H1.08 and H1.09 are also the P02 checks on stock firmware: PSRAM heap, both clocks, Wi-Fi and buttons.
 
 ### H2 · Board services (board test image, P02)
 
@@ -85,10 +87,10 @@ Follow the [lifecycle gate](lifecycle-gate.md#bench-procedure) as written. P08 r
 | H4.01 | auto | Flash the candidate | Digest, boot log: frozen shell on the rp2 port, private volume `unmounted` with the stock reason (S02, S03, U01) |
 | H4.02 | manual | Storage and recovery, Format settings volume, three presses of B | Private volume `formatted` then `mounted`, the confirmation screen photographed (S03, U01) |
 | H4.03 | manual | Reset with C held | Recovery screen, "C was held at start", nothing started, no radio (U01: GPIO 10) |
-| H4.04 | manual | Double-press RESET | USB disk screen, public drive with the stock files, no radio (S05) |
-| H4.05 | auto | Hash the drive against the H1 backup, eject | Same files; status reaches the host; normal boot after (S05) |
-| H4.06 | manual | Hold HOME, press RESET | `RP2350` drive still reachable (S05), then reset back |
-| H4.07 | auto | First-frame time after reset, from the log timestamps | U01 timing |
+| H4.04 | manual | Double-press RESET; the host then hashes the drive against the H1 backup and ejects it | USB disk screen, the stock files unchanged, no radio, status reaches the host, normal boot after (S05) |
+| H4.05 | manual | Hold HOME, press RESET | `RP2350` drive still reachable (S05), then reset back |
+
+The first-frame time after a reset (U01) comes from the log timestamps of H4.01 and H5.03.
 
 ### H5 · The wearer workflow
 

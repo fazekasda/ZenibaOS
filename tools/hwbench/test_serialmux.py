@@ -137,6 +137,38 @@ class SerialMuxTest(unittest.TestCase):
         self.assertEqual(last["s"], "x")
         self.assertFalse(last["p"])
 
+    def test_a_partial_line_before_a_close_is_logged(self):
+        master, slave = self.new_pty()
+        link = os.path.join(self.tmp, "ttyUSB0")
+        os.symlink(os.ttyname(slave), link)
+        self.start_mux(link, partial_ms=60000)
+        self.wait_open(link)
+        os.write(master, b"last words")
+        deadline = time.monotonic() + 2.0
+        while serialmux.request(self.sock_path, {"op": "status"})["rx_bytes"] < 10:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        os.unlink(link)
+        self.masters.remove(master)
+        os.close(master)
+        recs = self.wait_for(lambda rs: any(r["d"] == "ev" and r["s"].startswith("close") for r in rs))
+        kinds = [(r["d"], r["s"]) for r in recs if r["d"] == "rx" or r["s"].startswith("close")]
+        self.assertEqual(kinds[0], ("rx", "last words"))
+        self.assertTrue(kinds[1][1].startswith("close"))
+
+    def test_a_secret_write_logs_its_placeholder(self):
+        master, slave = self.new_pty()
+        link = os.path.join(self.tmp, "ttyUSB0")
+        os.symlink(os.ttyname(slave), link)
+        self.start_mux(link)
+        self.wait_open(link)
+        reply = serialmux.request(self.sock_path, {"op": "write", "log": "[withheld]",
+                                                   "data": base64.b64encode(b"hunter2\n").decode()})
+        self.assertTrue(reply["ok"])
+        recs = self.wait_for(lambda rs: any(r["d"] == "tx" for r in rs))
+        self.assertEqual([r["s"] for r in recs if r["d"] == "tx"], ["[withheld]"])
+        self.assertNotIn("hunter2", "".join(r["s"] for r in recs))
+
     def test_write_request(self):
         master, slave = self.new_pty()
         link = os.path.join(self.tmp, "ttyUSB0")

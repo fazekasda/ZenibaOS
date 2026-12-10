@@ -4,7 +4,8 @@
 `render(session)` is a pure function of `session.info` and
 `session.steps()`: it reads nothing else and writes nothing. The output is
 a Markdown document with a session summary table, one table per phase
-(latest record of each step only), the per-step check and data details,
+(the latest record of each step, and what any earlier one said), the
+per-step check and data details,
 and a list of attachments.
 """
 
@@ -43,6 +44,34 @@ def _commit_line(info):
     return commit
 
 
+def _verdict(rec, earlier):
+    """The verdict cell. A step that was recorded more than once says so."""
+    label = _VERDICT_LABELS.get(rec["verdict"], rec["verdict"])
+    if not earlier:
+        return label
+    before = ", ".join(_VERDICT_LABELS.get(r["verdict"], r["verdict"]) for r in earlier)
+    return f"{label} (earlier: {before})"
+
+
+def _earlier_attempts(out, phase, attempts):
+    """What the superseded records of a phase said."""
+    rows = []
+    for step_id, recs in attempts.items():
+        for n, rec in enumerate(recs[:-1], 1):
+            if rec["phase"] != phase:
+                continue
+            missed = "; ".join(f"{c.get('name', '')}: {c.get('detail', '')}"
+                               for c in rec.get("checks") or () if not c.get("ok"))
+            why = " ".join(x for x in (rec.get("observed") or "", missed) if x)
+            label = _VERDICT_LABELS.get(rec["verdict"], rec["verdict"])
+            rows.append(f"- `{_cell(step_id)}` attempt {n}, {label}: {_cell(why) or 'no note'}")
+    if rows:
+        out.append("Earlier attempts:")
+        out.append("")
+        out.extend(rows)
+        out.append("")
+
+
 def _phase_details(out, phase, latest):
     """Append the check bullets and data blocks for one phase."""
     phase_steps = [step_id for step_id, rec in latest.items()
@@ -77,8 +106,10 @@ def render(session):
     info = session.info
     steps = session.steps()
     latest = {}
+    attempts = {}
     for rec in steps:
         latest[rec["step"]] = rec
+        attempts.setdefault(rec["step"], []).append(rec)
 
     out = []
     out.append(f"# Hardware bench session {session.path.name}")
@@ -115,9 +146,10 @@ def render(session):
                 continue
             gates = ", ".join(rec.get("gates") or ())
             out.append(f"| {_cell(rec['step'])} | {_cell(rec['title'])} | "
-                       f"{_VERDICT_LABELS.get(rec['verdict'], rec['verdict'])} | "
+                       f"{_verdict(rec, attempts[step_id][:-1])} | "
                        f"{_cell(rec['observed'])} | {_cell(gates)} |")
         out.append("")
+        _earlier_attempts(out, phase, attempts)
         _phase_details(out, phase, latest)
 
     out.append("## Attachments")

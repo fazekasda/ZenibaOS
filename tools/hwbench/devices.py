@@ -89,13 +89,29 @@ def _iter_children(children, parent):
             yield from _iter_children(grandchildren, parent)
 
 
+class AmbiguousDevice(ValueError):
+    """More than one device could be the badge. Never guess."""
+
+
 def find_boot_drive(tree):
-    """The first device with ``label == "RP2350"`` and ``fstype == "vfat"``,
-    else None."""
+    """The one USB device with ``label == "RP2350"`` and ``fstype ==
+    "vfat"``, else None. Raises AmbiguousDevice when there are several:
+    any RP2350 board in its boot ROM looks the same."""
+    found = []
     for dev in iter_devices(tree):
-        if dev.get("label") == "RP2350" and dev.get("fstype") == "vfat":
-            return dev
-    return None
+        if dev.get("label") != "RP2350" or dev.get("fstype") != "vfat":
+            continue
+        if _disk_of(dev).get("tran") != "usb":
+            continue
+        found.append(dev)
+    if len(found) > 1:
+        raise AmbiguousDevice("several RP2350 boot drives: %s" % ", ".join(d.get("path", "?") for d in found))
+    return found[0] if found else None
+
+
+def _disk_of(dev):
+    """The disk of a device: itself, or its parent for a partition."""
+    return dev if dev.get("parent") is None else dev["parent"]
 
 
 def find_volume(tree, serial=None):
@@ -104,7 +120,7 @@ def find_volume(tree, serial=None):
     Candidates: devices with ``fstype == "vfat"``, label not ``"RP2350"``,
     ``size`` > 0, whose disk (the device itself if a disk, else its
     parent) has ``tran == "usb"``. When ``serial`` is given, the disk's
-    ``serial`` must equal it. Raises ValueError naming candidate paths
+    ``serial`` must equal it. Raises AmbiguousDevice naming candidate paths
     when there is more than one candidate.
     """
     candidates = []
@@ -115,7 +131,7 @@ def find_volume(tree, serial=None):
             continue
         if not dev.get("size"):
             continue
-        disk = dev if "parent" not in dev or dev["parent"] is None else dev["parent"]
+        disk = _disk_of(dev)
         if disk.get("tran") != "usb":
             continue
         # Images differ in the case of the same serial: stock MicroPython
@@ -127,7 +143,7 @@ def find_volume(tree, serial=None):
         return None
     if len(candidates) > 1:
         paths = ", ".join(c.get("path", c.get("name", "?")) for c in candidates)
-        raise ValueError(f"multiple candidate volumes: {paths}")
+        raise AmbiguousDevice(f"multiple candidate volumes: {paths}")
     return candidates[0]
 
 
@@ -231,7 +247,8 @@ def medium_present(disk):
 
 def wait_for(fn, timeout, interval=0.2):
     """Call ``fn()`` until it returns a truthy value or ``timeout`` seconds
-    pass. Returns the value, or None. Exceptions from ``fn`` count as falsy.
+    pass. Returns the value, or None. Exceptions from ``fn`` count as falsy,
+    except AmbiguousDevice, which waiting does not resolve.
     """
     deadline = time.monotonic() + timeout
     while True:
@@ -239,6 +256,8 @@ def wait_for(fn, timeout, interval=0.2):
             value = fn()
             if value:
                 return value
+        except AmbiguousDevice:
+            raise
         except Exception:
             pass
         if time.monotonic() >= deadline:
