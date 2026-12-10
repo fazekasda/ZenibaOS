@@ -240,7 +240,7 @@ class FakeBadge:
                 source = bytes(self._raw).decode("utf-8", "replace")
                 self._raw = bytearray()
                 self.emit("OK")
-                output, error = self._execute(source)
+                output, error = self._execute(source, echo=False)
                 self.emit(output)
                 self.emit("\x04")
                 self.emit(error)
@@ -251,12 +251,17 @@ class FakeBadge:
         else:
             self._raw.append(byte)
 
-    def _execute(self, source):
-        """Run source in the namespace; return (captured output, error text)."""
+    def _execute(self, source, echo=True):
+        """Run source in the namespace; return (captured output, error text).
+        The friendly REPL echoes an expression's value; the raw REPL, like
+        MicroPython's, runs the source as a file and echoes nothing."""
         captured = io.StringIO()
         error = ""
         try:
             with contextlib.redirect_stdout(captured):
+                if not echo:
+                    exec(compile(source, "<stdin>", "exec"), self.namespace)
+                    return captured.getvalue().replace("\n", "\r\n"), error
                 try:
                     value = eval(source, self.namespace)
                     if value is not None:
