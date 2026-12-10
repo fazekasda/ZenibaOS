@@ -108,6 +108,13 @@ fifth "next" while four wait gets the current `LATEST` at once instead of
 parking. If the worker stops while a client waits, the unanswered request
 ends with `PEER_GONE`, which the host test checks.
 
+A "next" request is answered when the next fetch ends. The next fetch starts
+60 to 65 s after the previous one (`PERIOD_MS` 60000 checked every `POLL_MS`
+5000), plus the transfer time. A client's IPC timeout is at most 60 s
+(`TIMEOUT_MAX_MS` 60000 in `zeniba_ipc`). So a "next" sent soon after a fetch
+can end with the IPC timeout status instead of a result. The client should
+then ask again or ask for "latest", which is always answered at once.
+
 To point the worker at another server, edit `URL` at `worker.py:13` in the
 copy installed on the badge's `apps/minutely` folder and reset. It is a
 constant in the app, not a setting; U04 adds no settings keys.
@@ -171,8 +178,8 @@ The event numbers the facade posts are `EV_NET` = `0x4E10` (line 20),
 
 ## Screen off (row 300)
 
-Row 300 "Screen off" (`zeniba_power.py:108`). Choosing it runs `blank()`
-(lines 64-70): `resume()` returns a foreground that Home had held, the
+Row 300 "Screen off" (`zeniba_power.py:117`). Choosing it runs `blank()`
+(lines 65-72): `resume()` returns a foreground that Home had held, the
 "blank" screen opens, and the backlight goes to 0. The apps keep running
 and their transfers complete: the screen-off host test completes a fetch
 while the backlight stays at 0.
@@ -180,7 +187,7 @@ while the backlight stays at 0.
 The blank screen receives every press, HOME included. The first press turns
 the backlight to `BACKLIGHT_ON` = 255 and gives the display back:
 `resume()` to the held foreground, or the launcher when nothing can be
-resumed (lines 47-52). That press is consumed by the blank screen and never
+resumed (lines 47-53). That press is consumed by the blank screen and never
 delivered to the app, so the foreground does not see the wake.
 
 Failure handling is small on purpose: `sh.board.backlight()` is wrapped so
@@ -198,21 +205,21 @@ and checks the launcher comes back with the backlight at 255.
 
 ## Sleep (row 310)
 
-Row 310 "Sleep" (`zeniba_power.py:109`). Choosing it runs `sleep()` (lines
-73-84). First `sh.quiesce()`: both slots stopped and verified empty, every
+Row 310 "Sleep" (`zeniba_power.py:118`). Choosing it runs `sleep()` (lines
+75-87). First `sh.quiesce()`: both slots stopped and verified empty, every
 transfer ended, the link left. If quiesce fails, nothing sleeps: the shell
 shows the message "An app did not stop", the row returns `False` and the
-backlight stays on (lines 75-79). A host test pins a worker that does not
+backlight stays on (lines 77-81). A host test pins a worker that does not
 stop and checks sleep is refused.
 
 When quiesce succeeds, the "sleep" screen opens, the backlight goes to 0,
 and each loop pass waits `SLEEP_POLL_MS` = 15 ms longer through the step
-hook `slow_poll()` (lines 98-101), so input is polled slower while asleep.
+hook `slow_poll()` (lines 102-110), so input is polled slower while asleep.
 The 15 ms sits under the shell's 20 ms slow-hook warning (line 29). While
 asleep no timer fires a request: the host test runs two virtual minutes and
 sees no new request and every pass wait exactly `SLEEP_POLL_MS`.
 
-Any press wakes (lines 60-61, 87-95): the backlight goes to 255, the
+Any press wakes (lines 61-62, 90-99): the backlight goes to 255, the
 launcher opens, and `start_defaults()` starts the saved worker and
 foreground with higher generations and joins the network again. The new
 worker gets the facade again and fetches again, which the host test checks
@@ -241,7 +248,7 @@ body `HTTP["body"]` (lines 12-14). `requests` records the virtual time of
 each connect. No socket, DNS or TLS runs, so the tests say nothing about a
 real radio.
 
-The twenty-two cases, one line each, in run order:
+The twenty-three cases, one line each, in run order:
 
 - attach: both extensions attach and rows 300 and 310 list in order;
 - install: the apps copied in USB disk mode, ejected, and an ordinary boot
@@ -285,10 +292,11 @@ The twenty-two cases, one line each, in run order:
 - sleep: refused while a slot does not stop;
 - power: the slow-poll wait runs only while asleep, none while awake and
   none after waking;
-- clock: redraws at once on EV_RESUMED, before its next tick.
+- clock: redraws at once on EV_RESUMED, before its next tick;
+- screen off: no slow-poll wait while the blank screen is open.
 
-Nineteen mutants (`experiment/refapps/test/refapps_mutants.py`), each a
-one-line deletion or replacement that a check must catch:
+Twenty mutants (`experiment/refapps/test/refapps_mutants.py`), each a
+minimal edit that a check must catch:
 
 | Mutant | What it removes | Check that must fail |
 | --- | --- | --- |
@@ -309,18 +317,19 @@ one-line deletion or replacement that a check must catch:
 | step hook does not restore the backlight when the dark screen is left | the `dark` flag check in `slow_poll()` | the backlight is back on |
 | sleep ignores a failed quiesce | the refusal when quiesce fails | sleep refused while a slot does not stop |
 | slow-poll wait while awake | the asleep guard on the sleep wait | no wait while awake |
+| slow-poll wait while blank | extends the asleep guard to also match MODE_BLANK | no wait while the blank screen is open |
 | wake without start_defaults | the restart of the saved apps | wake restarts the saved apps with higher generations |
 | clock ignores EV_RESUMED | the redraw in `on_event()` | the clock redraws on EV_RESUMED |
 
 ### Results
 
-From a run on the build host, 9 December 2026, at commit `935ea14`, the
+From a run on the build host, 9 December 2026, at commit `5f19a4d`, the
 last commit that changed code or tests (based on `main` at `2e41322`):
 
 ```
-84 checks
+87 checks
 refapps: ok
-mutants: 19 passed of 19
+mutants: 20 passed of 20
 refapps host tests: ok
 ```
 
@@ -403,6 +412,13 @@ No badge has run any of this. Every row below is open:
   cryptographic hash. It detects change, not tampering.
 - "next" waits are capped at `WAITING_MAX` = 4 (`worker.py:16`). A fifth
   caller is answered with the current result at once rather than parked.
+- A "next" request is answered when the next fetch ends. The next fetch
+  starts 60 to 65 s after the previous one (`PERIOD_MS` 60000 checked every
+  `POLL_MS` 5000), plus the transfer time. A client's IPC timeout is at most
+  60 s (`TIMEOUT_MAX_MS` 60000 in `zeniba_ipc`). So a "next" sent soon after
+  a fetch can end with the IPC timeout status instead of a result. The
+  client should then ask again or ask for "latest", which is always answered
+  at once.
 - The facade is not an isolation boundary. A guest reaches the whole
   network `Service` through `zeniba_net._svc` (`zeniba_netapi.py:39`)
   and through any `Transfer._svc` (`zeniba_net.py:155`), and from there
