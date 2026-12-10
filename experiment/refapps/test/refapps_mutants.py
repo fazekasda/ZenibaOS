@@ -94,4 +94,8 @@ MUTANTS = (
      [("    if kind == EV_RESUMED:\n        draw()\n", "    if kind == EV_RESUMED:\n        pass\n")],
      "the clock redraws on EV_RESUMED",
      "apps/clock/main.py"),
+    ("wake sets full brightness",
+     [("BACKLIGHT_ON = 230", "BACKLIGHT_ON = 255")],
+     "wake restores the boot brightness 230",
+     "zeniba_power.py"),
 )

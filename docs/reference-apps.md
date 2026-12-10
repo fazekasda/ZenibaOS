@@ -185,7 +185,7 @@ and their transfers complete: the screen-off host test completes a fetch
 while the backlight stays at 0.
 
 The blank screen receives every press, HOME included. The first press turns
-the backlight to `BACKLIGHT_ON` = 255 and gives the display back:
+the backlight to `BACKLIGHT_ON` = 230, the boot level, and gives the display back:
 `resume()` to the held foreground, or the launcher when nothing can be
 resumed (lines 47-53). That press is consumed by the blank screen and never
 delivered to the app, so the foreground does not see the wake.
@@ -201,7 +201,7 @@ the flag is set while the mode is neither "blank" nor "sleep", the screen
 was left without a key, a foreground crash returning to the launcher for
 example, and the backlight goes back to `BACKLIGHT_ON` (lines 104-108).
 A host test boots a foreground that crashes while the blank screen is open
-and checks the launcher comes back with the backlight at 255.
+and checks the launcher comes back with the backlight at 230, the boot level.
 
 ## Sleep (row 310)
 
@@ -219,8 +219,8 @@ The 15 ms sits under the shell's 20 ms slow-hook warning (line 29). While
 asleep no timer fires a request: the host test runs two virtual minutes and
 sees no new request and every pass wait exactly `SLEEP_POLL_MS`.
 
-Any press wakes (lines 61-62, 90-99): the backlight goes to 255, the
-launcher opens, and `start_defaults()` starts the saved worker and
+Any press wakes (lines 61-62, 90-99): the backlight goes to 230, the boot
+level, the launcher opens, and `start_defaults()` starts the saved worker and
 foreground with higher generations and joins the network again. The new
 worker gets the facade again and fetches again, which the host test checks
 against `INJECTED`. The code does not check whether a restart succeeds:

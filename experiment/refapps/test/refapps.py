@@ -377,6 +377,8 @@ def case_ipc():
 
 def case_blank():
     h.case("screen off across a fetch: the transfer completes with the backlight at 0 until a press")
+    import zeniba_power as zp
+
     sh = boot_minutely(ref_clock=False)
     run(sh, 1000)
     w = worker_mod()
@@ -402,9 +404,10 @@ def case_blank():
         check(w.LATEST["seq"] > seq0 and w.LATEST["status"] == 0, "a fetch completed while blank (%r)" % (w.LATEST,))
         check(levels == [0] and sh.mode == "blank", "the backlight stayed at 0 until a press (%r)" % (levels,))
         press(sh, A)
-        check(board._state["backlight"] == 255 and sh.mode == "app", "a press turns the backlight on and resumes the app")
+        check(board._state["backlight"] == zp.BACKLIGHT_ON and sh.mode == "app", "a press turns the backlight on and resumes the app")
         run(sh, 100)
         check(len(clock[2]) == presses, "the wake press is consumed, not delivered to the app")
+        check(zp.BACKLIGHT_ON == 230, "wake restores the boot brightness 230")
     finally:
         board.backlight = real
 
@@ -429,6 +432,8 @@ def on_event(ctx, kind, arg):
 
 def case_blank_foreground_dies():
     h.case("screen off: a foreground that crashes while blank restores the backlight")
+    import zeniba_power as zp
+
     files = dict(BASE)
     files["apps/boom/main.py"] = BOOM
     volume(files, selection=("boom", None))
@@ -440,11 +445,13 @@ def case_blank_foreground_dies():
     check(sh.mode == "blank" and board._state["backlight"] == 0, "screen off with the foreground held")
     run(sh, 3000)
     check(sh.mode == "launcher", "the crash returns to the launcher")
-    check(board._state["backlight"] == 255, "the backlight is back on after the blank screen was left")
+    check(board._state["backlight"] == zp.BACKLIGHT_ON, "the backlight is back on after the blank screen was left")
 
 
 def case_blank_home():
     h.case("screen off: HOME also wakes the screen and is consumed")
+    import zeniba_power as zp
+
     sh = boot_minutely(ref_clock=False)
     run(sh, 1000)
     clock = z.modules(FG)["main"].OUT
@@ -455,7 +462,7 @@ def case_blank_home():
     presses = len(clock[2])
     press(sh, HOME)
     run(sh, 100)
-    check(board._state["backlight"] == 255 and sh.mode == "app", "HOME wakes the blank screen and resumes the app (%r)" % (sh.mode,))
+    check(board._state["backlight"] == zp.BACKLIGHT_ON and sh.mode == "app", "HOME wakes the blank screen and resumes the app (%r)" % (sh.mode,))
     check(len(clock[2]) == presses, "the HOME wake press is not delivered to the app")
 
 
@@ -502,7 +509,7 @@ def case_sleep():
     fg1, wk1 = z.occupant(FG), z.occupant(WK)
     check(fg1 > fg0 and wk1 > wk0, "wake restarts the saved apps with higher generations (%d>%d, %d>%d)" % (fg1, fg0, wk1, wk0))
     check(sh.svc is not None and sh.net_note == "up", "the network is back (%r)" % sh.net_note)
-    check(board._state["backlight"] == 255, "backlight on")
+    check(board._state["backlight"] == zp.BACKLIGHT_ON, "backlight on")
     check(na.INJECTED and na.INJECTED[-1] == wk1 and len(dev.requests) > n,
           "the new worker gets the facade and fetches again (%r)" % (na.INJECTED,))
 

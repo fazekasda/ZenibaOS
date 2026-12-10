@@ -25,7 +25,7 @@ ROW_BLANK = 300
 ROW_SLEEP = 310
 MODE_BLANK = "blank"
 MODE_SLEEP = "sleep"
-BACKLIGHT_ON = 255
+BACKLIGHT_ON = 230  # the boot level, BACKLIGHT_DEFAULT in experiment/board-services/src/display.c
 SLEEP_POLL_MS = 15  # under the shell's 20 ms slow-hook warning
 
 _sleep = time.sleep_ms  # fixtures replace this
