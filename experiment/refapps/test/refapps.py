@@ -201,7 +201,11 @@ def boot_minutely(selection=("clock", "minutely"), ref_clock=True, delay_ms=200)
     volume(files, selection=selection, wifi=WIFI)
     dev.requests[:] = []
     dev.HTTP.update(delay_ms=delay_ms, status=200, body=b"minutely ok")
-    return shell()
+    sh = shell()
+    import zeniba_power as zp
+
+    zp._sleep = lambda ms: None  # no real waits on the host; cases that count waits patch again
+    return sh
 
 
 def long_run(sh, ms):
@@ -506,6 +510,27 @@ def case_sleep_refused():
         undo()
 
 
+def case_power_wait_awake():
+    h.case("power: the slow-poll wait runs only while asleep")
+    sh = boot_minutely()
+    import zeniba_power as zp
+
+    waits = []
+    zp._sleep = lambda ms: waits.append(ms)
+    run(sh, 1000)
+    check(waits == [], "no wait while awake (%d)" % len(waits))
+    press(sh, HOME)
+    check(select(sh, "Sleep"), "Sleep listed")
+    press(sh, A)
+    run(sh, 1000)
+    check(len(waits) > 0, "waits while asleep (%d)" % len(waits))
+    press(sh, A)
+    run(sh, 3000)
+    n = len(waits)
+    run(sh, 1000)
+    check(len(waits) == n, "no wait after waking (%d new)" % (len(waits) - n))
+
+
 def case_facade_relaunch():
     h.case("netapi: a relaunched worker gets the facade again while the same service is up")
     sh = boot_minutely()
@@ -573,4 +598,5 @@ case_blank_foreground_dies()
 case_blank_home()
 case_sleep()
 case_sleep_refused()
+case_power_wait_awake()
 h.finish("refapps")
