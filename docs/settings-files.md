@@ -41,7 +41,9 @@ hour 0-23, minute and second 0-59, and `valid_time()` refuses a day the
 month does not have, February included. An impossible date or time never
 reaches `_zeniba_board.rtc_set()`; the refusal is shown on screen and
 logged. This matters because the clock app and the TLS certificate time
-checks both trust the RTC.
+checks both trust the RTC. A successful `rtc_set()` sets both the
+PCF85063A and the RP2350 always-on timer that `time.time()` and TLS
+read, so a clock set here works for HTTPS at once.
 
 ## Files (row 220)
 
@@ -99,7 +101,7 @@ and stops nothing.
 | `busy` | refusing a delete while the shell is busy |
 | `busy_begin`/`busy_end` | holding the busy section for the whole deletion |
 | `zeniba_settings.load`/`save` | reading and writing `/zeniba/selection.json` |
-| `_zeniba_board.rtc`/`rtc_set` | reading the current time, setting the clock |
+| `_zeniba_board.rtc`/`rtc_set` | reading the current time, setting the PCF85063A and the always-on timer |
 | `zeniba_packages` catalog | the foreground and worker choice lists |
 
 ## Host tests

@@ -118,11 +118,14 @@ The 2 ms threshold applies to observation times, not to the pin. An interrupt ob
 zb_rtc_status_t zb_rtc_init(void);       /* POWER_EN high, 10 ms, I2C0 at 400 kHz, probe */
 zb_rtc_status_t zb_rtc_read(zb_time_t *out);
 zb_rtc_status_t zb_rtc_set(const zb_time_t *t);
+zb_clock_sync_t zb_rtc_sync_clock(void);
 ```
 
 Statuses are `OK`, `UNSET` (oscillator-stop flag set: the time is decoded but must not be trusted, for example by TLS), `INVALID` (non-BCD or impossible date), `IO_ERROR` and `NOT_INITIALIZED`. The service builds on `pimoroni::I2C` and `pimoroni::PCF85063A` from the pinned pimoroni-pico. Both directions use the SDK's timeout variants on the vendor bus object, at most 5 ms per transfer, through `zb_rtc_io`. The vendor `get_datetime` and `set_datetime` are not linked, and the audit fails if they are: both use the blocking calls, which wait forever if SCL is held low, and drop the I2C result, and `get_datetime` also masks the oscillator-stop flag.
 
-`zb_rtc_set` writes the register address and all seven time registers in one 8-byte transaction with the flag clear. A negative result or fewer than 8 bytes returns `IO_ERROR` at once, with no read-back, because the old time may still read as valid. After a complete write it reads the time back. It returns that read's status (`UNSET` if the flag did not clear), and `IO_ERROR` if a valid read-back is earlier than the written time or more than 2 s later. `[rtc] sets= set_errors=` count the results. Host tests run this against a fake bus that fails, shortens or ignores each transfer.
+`zb_rtc_set` writes the register address and all seven time registers in one 8-byte transaction with the flag clear. A negative result or fewer than 8 bytes returns `IO_ERROR` at once, with no read-back, because the old time may still read as valid. After a complete write it reads the time back. It returns that read's status (`UNSET` if the flag did not clear), and `IO_ERROR` if a valid read-back is earlier than the written time or more than 2 s later. Once the chip write verifies it sets the RP2350 always-on timer, the clock `time.time()`, `machine.RTC` and mbedTLS read, to the same UTC time; `IO_ERROR` if the chip verified but the timer refused the set. `[rtc] sets= set_errors=` count the results. Host tests run this against a fake bus that fails, shortens or ignores each transfer.
+
+`zb_rtc_sync_clock()` applies P08's `sync_clock()` rule to the badge and never writes the chip. It returns `ZB_CLOCK_KEPT` when the timer already reads a year of 2025 or later; otherwise, if the chip read returns `OK` with year 2025 or later, it sets the timer to that time and returns `ZB_CLOCK_COPIED`; any other case returns `ZB_CLOCK_UNSET` and leaves the timer alone. `ZB_CLOCK_MIN_YEAR` (2025) is `zeniba_net.MIN_UTC_YEAR`: a clock earlier than it fails TLS with `ERR_CLOCK`. `ZB_CLOCK_UNSET` also comes back before `zb_rtc_init`.
 
 ### Diagnostics
 

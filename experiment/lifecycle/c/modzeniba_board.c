@@ -46,6 +46,8 @@ static uint32_t malloc_arena_peak;
 // init() calls since power-on: 1 on the first run after a cold boot, one more
 // per soft reset. Tells a log which values carry over from earlier runs.
 static uint32_t init_calls;
+// What the last init() did with the always-on timer, as clock_sync() reports.
+static zb_clock_sync_t clock_sync_result = ZB_CLOCK_UNSET;
 
 static void require_core0(void) {
     if (get_core_num() != 0) {
@@ -64,6 +66,9 @@ static void require_ready(void) {
 // which also powers the panel), then the display, then the buttons, as
 // docs/board-services.md requires. Call it before the radio starts so the
 // display gets PIO1 with GPIO base 16. Later calls return the first result.
+// Every call also copies a valid PCF85063A time into the always-on timer
+// when the timer reads a year before 2025, and clock_sync() reports what
+// the last call did with it.
 static mp_obj_t zb_py_init(void) {
     require_core0();
     ++init_calls;
@@ -73,6 +78,8 @@ static mp_obj_t zb_py_init(void) {
         zb_input_init();
         board_ready = true;
     }
+    // The always-on timer survives a soft reset, so later calls find it kept.
+    clock_sync_result = zb_rtc_sync_clock();
     mp_obj_t items[2] = {
         MP_OBJ_NEW_SMALL_INT(rtc_init_status),
         MP_OBJ_NEW_SMALL_INT(display_init_status),
@@ -200,7 +207,9 @@ static mp_obj_t zb_py_rtc(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zb_py_rtc_obj, zb_py_rtc);
 
-// rtc_set("YYYY-MM-DD HH:MM:SS") -> status. Writes and verifies the clock.
+// rtc_set("YYYY-MM-DD HH:MM:SS") -> status. Writes and verifies the
+// PCF85063A, then sets the always-on timer to the same UTC time. Status as
+// before: 0 ok, otherwise an error status.
 static mp_obj_t zb_py_rtc_set(mp_obj_t text) {
     require_ready();
     zb_time_t t;
@@ -210,6 +219,16 @@ static mp_obj_t zb_py_rtc_set(mp_obj_t text) {
     return MP_OBJ_NEW_SMALL_INT(zb_rtc_set(&t));
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zb_py_rtc_set_obj, zb_py_rtc_set);
+
+// clock_sync() -> 'kept', 'copied-from-pcf85063a' or 'unset': what the last
+// init() did with the always-on timer (time.time() and TLS read it), by P08's
+// sync_clock() rule.
+static mp_obj_t zb_py_clock_sync(void) {
+    require_ready();
+    const char *name = zb_clock_sync_name(clock_sync_result);
+    return mp_obj_new_str(name, strlen(name));
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zb_py_clock_sync_obj, zb_py_clock_sync);
 
 static void put(mp_obj_t dict, qstr key, uint32_t value) {
     mp_obj_dict_store(dict, MP_OBJ_NEW_QSTR(key), mp_obj_new_int_from_uint(value));
@@ -296,6 +315,7 @@ static const mp_rom_map_elem_t zb_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_poll), MP_ROM_PTR(&zb_py_poll_obj) },
     { MP_ROM_QSTR(MP_QSTR_rtc), MP_ROM_PTR(&zb_py_rtc_obj) },
     { MP_ROM_QSTR(MP_QSTR_rtc_set), MP_ROM_PTR(&zb_py_rtc_set_obj) },
+    { MP_ROM_QSTR(MP_QSTR_clock_sync), MP_ROM_PTR(&zb_py_clock_sync_obj) },
     { MP_ROM_QSTR(MP_QSTR_stats), MP_ROM_PTR(&zb_py_stats_obj) },
     { MP_ROM_QSTR(MP_QSTR_mem), MP_ROM_PTR(&zb_py_mem_obj) },
     { MP_ROM_QSTR(MP_QSTR_rgb), MP_ROM_PTR(&zb_py_rgb_obj) },
