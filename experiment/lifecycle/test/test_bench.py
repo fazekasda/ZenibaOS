@@ -58,7 +58,8 @@ class Bench(unittest.TestCase):
 
     def bench_sh(self, *args, fault="", dev="/dev/fake"):
         env = dict(os.environ, BENCH=str(self.bench), DEV=dev, FAKE_BADGE=str(self.badge),
-                   FAKE_FAULT=fault, FAKE_STATE=str(self.state), MPREMOTE="%s %s" % (sys.executable, FAKE))
+                   FAKE_FAULT=fault, FAKE_STATE=str(self.state), MPREMOTE="%s %s" % (sys.executable, FAKE),
+                   FAKE_MOUNTS=getattr(self, "mounts", ""))
         if dev is None:
             del env["DEV"]
         p = subprocess.run(["bash", str(BENCH_SH)] + list(args), env=env, capture_output=True, text=True)
@@ -111,6 +112,24 @@ class Bench(unittest.TestCase):
         self.ok("install")
         self.ok("restore", self.capture("p08-run1.log", "no SETUP line"))
         self.assertEqual(self.root(), before)
+        self.ok("finish")
+
+    def test_mount_points_are_not_the_littlefs_root(self):
+        """Stock 3.1.1 lists its ROMFS at /rom and its FAT at /system in the
+        root. The record leaves them out, so neither is copied over serial
+        nor compared at restore, and the restore still verifies."""
+        (self.badge / "rom").mkdir()
+        (self.badge / "rom" / "font.af").write_text("romfs\n")
+        (self.badge / "system").mkdir()
+        (self.badge / "system" / "apps").mkdir()
+        self.mounts = "rom,system"
+        self.ok("record")
+        listed = (self.bench / "root-before.txt").read_text().split()
+        self.assertNotIn("rom", listed)
+        self.assertNotIn("system", listed)
+        self.assertFalse((self.bench / "littlefs" / "rom").exists())
+        self.ok("install")
+        self.ok("restore", self.capture("p08-run1.log", "no SETUP line"))
         self.ok("finish")
 
     def test_unnamed_directory_is_left_and_stops_the_restore(self):

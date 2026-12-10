@@ -14,8 +14,16 @@
 # takes the text zb_time_parse() accepts ("T" for the space and a trailing
 # CR or LF too), raises ValueError otherwise, sets the clock from the
 # current virtual time on and returns the read-back status: 0, which also
-# clears an unset (oscillator-stop) status. The fixture can make the next
-# set fail with _state["set_status"].
+# clears an unset (oscillator-stop) status and sets the always-on timer to
+# the same time. The fixture can make the next set fail with
+# _state["set_status"].
+#
+# The always-on timer (machine.RTC, time.time() and TLS read it) runs on
+# the same virtual clock, modelled by _state["aon"] and _state["aon_at"].
+# _reset(aon=(y, mo, d, h, mi, s)) starts it at a time other than the chip
+# time; None (the default) keeps it equal to the chip time. init() applies
+# P08's sync_clock() rule and stores the result in _state["clock_sync"],
+# which clock_sync() returns: "kept", "copied-from-pcf85063a" or "unset".
 import _zeniba
 
 WIDTH = 160
@@ -30,10 +38,11 @@ DOWN = 0x01
 _state = {}
 
 
-def _reset(rtc_status=0, display_status=0, base=(2026, 12, 9, 12, 0, 0)):
+def _reset(rtc_status=0, display_status=0, base=(2026, 12, 9, 12, 0, 0), aon=None):
     _state.update(inits=0, rtc_status=rtc_status, display_status=display_status, base=_seconds(*base),
-                 base_at=0, texts=[], frames=[], presses=[], polls=0, backlight=None, rtc_sets=[],
-                 set_status=0)
+                 base_at=0, aon=_seconds(*base) if aon is None else _seconds(*aon), aon_at=0, texts=[],
+                 frames=[], presses=[], polls=0, backlight=None, rtc_sets=[], set_status=0,
+                 clock_sync="unset")
 
 
 def _days(y, m, d):
@@ -75,9 +84,37 @@ def _civil(t):
 _reset()
 
 
+def _rtc_seconds():
+    return _state["base"] + (_zeniba._ticks_ms() - _state["base_at"]) // 1000
+
+
+def _aon_seconds():
+    return _state["aon"] + (_zeniba._ticks_ms() - _state["aon_at"]) // 1000
+
+
+def _aon_year():
+    return _civil(_aon_seconds())[0]
+
+
 def init():
     _state["inits"] += 1
+    # P08's sync_clock() rule: a timer at 2025 or later is kept; otherwise a
+    # valid chip time (status 0, year 2025 or later) is copied into it.
+    if _aon_year() >= 2025:
+        _state["clock_sync"] = "kept"
+    else:
+        t = _civil(_rtc_seconds())
+        if _state["rtc_status"] == 0 and t[0] >= 2025:
+            _state["aon"] = _rtc_seconds()
+            _state["aon_at"] = _zeniba._ticks_ms()
+            _state["clock_sync"] = "copied-from-pcf85063a"
+        else:
+            _state["clock_sync"] = "unset"
     return (_state["rtc_status"], _state["display_status"])
+
+
+def clock_sync():
+    return _state["clock_sync"]
 
 
 def _who():
@@ -156,6 +193,8 @@ def rtc_set(text):
         _state["base"] = _seconds(*t)
         _state["base_at"] = _zeniba._ticks_ms()
         _state["rtc_status"] = 0
+        _state["aon"] = _state["base"]
+        _state["aon_at"] = _zeniba._ticks_ms()
     return st
 
 

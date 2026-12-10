@@ -12,6 +12,7 @@ server on a loopback port and fetch from it with certificate verification.
 from __future__ import annotations
 
 import hashlib
+import socket
 import ssl
 import tempfile
 import threading
@@ -85,6 +86,7 @@ class FixtureTest(unittest.TestCase):
         expected = fixture.manifest(SIZE, "zenibaos")
         self.assertEqual(result["bytes"], SIZE)
         self.assertEqual(result["content_length"], SIZE)
+        self.assertEqual(result["transfer_encoding"], "")
         self.assertEqual(result["sha256"], expected["sha256"])
         self.assertEqual(result["expected_sha256"], expected["sha256"])
         self.assertEqual(result["server_request_id"], "good-1")
@@ -134,6 +136,83 @@ class FixtureTest(unittest.TestCase):
         self.wait_for_event("good", "chunks-2", "complete")
         self.assertEqual(self.events("good", "chunks-2", "chunk"), [])
 
+    def test_chunked_framing_delivers_the_same_body(self):
+        """framing=chunked decodes (client-side) to the manifest body; the
+        result reports Transfer-Encoding: chunked and no Content-Length."""
+        result = self.fetcher().fetch("chunked-1", self.params(framing="chunked"), read_size=256)
+        expected = fixture.manifest(SIZE, "zenibaos")
+        self.assertEqual(result["bytes"], SIZE)
+        self.assertEqual(result["sha256"], expected["sha256"])
+        self.assertEqual(result["expected_sha256"], expected["sha256"])
+        self.assertEqual(result["transfer_encoding"], "chunked")
+        self.assertEqual(result["content_length"], -1)
+        complete = self.wait_for_event("good", "chunked-1", "complete")[0]
+        self.assertEqual(complete["bytes"], SIZE)
+        self.assertEqual(complete["sha256"], expected["sha256"])
+
+    def test_chunked_framing_on_the_wire(self):
+        """The raw response carries Transfer-Encoding: chunked and no
+        Content-Length; the chunk framing parsed by hand is one piece per
+        `chunk` bytes plus a terminator, and ends with 0\\r\\n\\r\\n."""
+        size, chunk = 350, 100
+        expected = fixture.manifest(size, "zenibaos")
+        server, _ = self.servers["good"]
+        context = ssl.create_default_context(cafile=str(self.state / "ca.crt"))
+        with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=10) as raw:
+            with context.wrap_socket(raw, server_hostname=HOST) as tls:
+                tls.sendall(("GET /paced/raw-chunked?size=%d&chunk=%d&first_pause_ms=0&interval_ms=0"
+                             "&framing=chunked HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n"
+                             % (size, chunk, HOST)).encode())
+                data = b""
+                while True:
+                    piece = tls.recv(4096)
+                    if not piece:
+                        break
+                    data += piece
+        head, _, body = data.partition(b"\r\n\r\n")
+        head_l = head.lower()
+        self.assertIn(b"transfer-encoding: chunked", head_l)
+        self.assertNotIn(b"content-length", head_l)
+        self.assertIn(("x-zeniba-body-sha256: " + expected["sha256"]).encode(), head.lower())
+        # Hand-parsed chunk framing: sizes, data and CRLFs, then the terminator.
+        sizes = []
+        rest = body
+        while True:
+            line, _, rest = rest.partition(b"\r\n")
+            n = int(line, 16)
+            if n == 0:
+                break
+            sizes.append(n)
+            self.assertEqual(rest[n:n + 2], b"\r\n")
+            rest = rest[n + 2:]
+        self.assertEqual(sizes, [100, 100, 100, 50])
+        # What remains after the "0" size line is the empty trailer section.
+        self.assertEqual(rest, b"\r\n")
+        self.assertTrue(body.endswith(b"0\r\n\r\n"))
+        decoded = b"".join(fixture.body_chunks(size, "zenibaos", chunk))
+        self.assertEqual(hashlib.sha256(decoded).hexdigest(), expected["sha256"])
+        # The framing bytes on the wire are only the size lines and CRLFs.
+        framed = sum(len("%x" % n) + 2 + n + 2 for n in sizes) + len(b"0\r\n\r\n")
+        self.assertEqual(len(body), framed)
+
+    def test_chunked_framing_pauses_between_chunks(self):
+        """With log_chunks, the pause falls between the first and second
+        chunk events for chunked framing too, so a chunk boundary lands
+        inside the pause."""
+        server, _ = self.servers["good"]
+        server.log_chunks = True
+        try:
+            self.fetcher().fetch("chunked-pause", self.params(framing="chunked", first_pause_ms=50, interval_ms=5))
+            self.wait_for_event("good", "chunked-pause", "complete")
+        finally:
+            server.log_chunks = False
+        chunks = self.events("good", "chunked-pause", "chunk")
+        self.assertEqual(sum(c["bytes"] for c in chunks), SIZE)
+        pause = self.events("good", "chunked-pause", "pause")[0]
+        self.assertLessEqual(chunks[0]["t_ms"], pause["t_ms"])
+        self.assertLessEqual(pause["t_ms"], chunks[1]["start_ms"])
+        self.assertGreaterEqual(chunks[1]["start_ms"] - chunks[0]["t_ms"], 50 * 0.9)
+
     def test_records_carry_one_session_and_ordered_times(self):
         """Every record of one log names the log's session, and the times
         never go backwards in the order the lines were written. Two logs
@@ -179,7 +258,8 @@ class FixtureTest(unittest.TestCase):
 
     def test_bad_parameters_rejected(self):
         fetcher = self.fetcher()
-        for query in (f"size={fixture.MAX_SIZE + 1}", "chunk=0", "first_pause_ms=-1", "seed=bad/seed", "size=x"):
+        for query in (f"size={fixture.MAX_SIZE + 1}", "chunk=0", "first_pause_ms=-1", "seed=bad/seed",
+                      "size=x", "framing=bogus"):
             with self.subTest(query=query), self.assertRaisesRegex(RuntimeError, "HTTP 400"):
                 fetcher.get_json(f"/paced/bad-param?{query}")
         with self.assertRaisesRegex(RuntimeError, "HTTP 400"):

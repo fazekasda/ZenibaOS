@@ -46,6 +46,7 @@ The `/paced` and `/manifest` endpoints accept these query parameters:
 | `chunk` | 1024 | 1 to 65536 | Bytes per write. The first chunk is exactly this size unless the body is shorter. |
 | `first_pause_ms` | 5000 | 0 to 600000 | Pause after sending the first chunk. |
 | `interval_ms` | 20 | 0 to 10000 | Pause between later chunks. |
+| `framing` | `length` | `length` or `chunked` | `chunked` sends the same body as HTTP chunks of `chunk` bytes with `Transfer-Encoding: chunked` instead of `Content-Length`; the pause and interval fall between those chunks, and the digest header and manifest are unchanged. `fetch --framing chunked` sends the same parameter. |
 
 Out-of-range values get HTTP 400 and are not counted. With the defaults a transfer takes about 6.3 seconds: 5 seconds of pause plus 63 chunks at 20 ms.
 

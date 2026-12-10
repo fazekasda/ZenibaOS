@@ -6,6 +6,7 @@ parsing, deadlines and resource release on every path."""
 
 from __future__ import annotations
 
+import hashlib
 import sys
 import threading
 import unittest
@@ -216,6 +217,21 @@ def body(n):
     return bytes((i * 7) & 0xFF for i in range(n))
 
 
+def chunked(data, sizes):
+    """Encodes data as chunked transfer-coding: chunks cycle through `sizes`,
+    each as `<hex size>CRLF<piece>CRLF`, ending with the 0 chunk."""
+    out = bytearray()
+    i = 0
+    k = 0
+    while i < len(data):
+        piece = data[i : i + sizes[k % len(sizes)]]
+        out += b"%x\r\n" % len(piece) + piece + b"\r\n"
+        i += len(piece)
+        k += 1
+    out += b"0\r\n\r\n"
+    return bytes(out)
+
+
 def run(port, svc, steps=50, ms=10):
     for _ in range(steps):
         svc.poll()
@@ -269,6 +285,52 @@ class ServiceTests(unittest.TestCase):
         svc.poll()
         self.assertEqual(svc.active(), 0)
         self.assertEqual(svc.stats["double_end"], 0)
+
+    CHUNKED_HEAD = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Zeniba-Body-Sha256: abc\r\n\r\n"
+    CHUNK_SIZES = [1, 7, 100, 511, 512, 513, 2000]
+
+    def test_chunked_transfer(self):
+        data = body(5000)
+        resp = self.CHUNKED_HEAD + chunked(data, self.CHUNK_SIZES)
+        script = [resp[i : i + 333] for i in range(0, len(resp), 333)] + [b""]
+        port, sv, svc = make(script)
+        t = self.open(sv, svc, buffer=512)
+        got = bytearray()
+        events = []
+        for _ in range(400):
+            svc.poll()
+            port.now += 10
+            evs = sv.take()
+            events += evs
+            if any(k == zn.EV_READABLE for k, _ in evs):
+                got += self.read_all(sv, t)
+        self.assertEqual(bytes(got), data)
+        self.assertEqual(ends(events), [(t.id, zn.OK)])
+        self.assertEqual(t.result(), (zn.OK, 5000))
+        self.assertEqual(t.header("X-Zeniba-Body-Sha256"), "abc")
+        self.assertTrue(all(n <= 512 for n in port.conns[0].reads))
+        self.assertLessEqual(svc.stats["buffer_peak"], 512)
+        self.assertTrue(port.conns[0].closed)
+        self.assertEqual(svc.stats["sockets_open"], 0)
+        self.assertEqual(svc.stats["double_end"], 0)
+
+    def test_chunked_one_byte_reads(self):
+        # The same response one byte per recv: every decoder state must
+        # survive being entered and left a byte at a time.
+        data = body(5000)
+        resp = self.CHUNKED_HEAD + chunked(data, self.CHUNK_SIZES)
+        script = [resp[i : i + 1] for i in range(len(resp))] + [b""]
+        port, sv, svc = make(script)
+        t = self.open(sv, svc, buffer=512)
+        got = bytearray()
+        for _ in range(len(script) + 20):
+            svc.poll()
+            port.now += 1
+            got += self.read_all(sv, t)
+            if t.ended:
+                break
+        self.assertEqual(bytes(got), data)
+        self.assertEqual(t.result(), (zn.OK, 5000))
 
     def test_end_waits_for_drain_and_survives_full_queue(self):
         port, sv, svc = make([HEAD_OK % 10 + body(10), b""], depth=1)
@@ -341,7 +403,7 @@ class ServiceTests(unittest.TestCase):
     def test_http_errors(self):
         cases = [
             (b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", zn.ERR_HTTP, 404),
-            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", zn.ERR_PROTOCOL, 6),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, identity\r\n\r\n", zn.ERR_PROTOCOL, 6),
             (b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: identity\r\n\r\n", zn.ERR_PROTOCOL, 6),
             (b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\n\r\n", zn.ERR_PROTOCOL, 7),
             (b"HTTP/1.1 200 OK\r\nX: y\r\n\r\n", zn.ERR_PROTOCOL, 8),
@@ -782,7 +844,7 @@ class ServiceTests(unittest.TestCase):
             (b"Content-Length : 3", 5),
             (b"Content-Length: 3\r\n  9", 5),  # folded continuation line
             (b"Content-Length: 3\r\n\tX: y", 5),
-            (b"Content-Length: 3\r\nTransfer-Encoding: chunked", 6),
+            (b"Content-Length: 3\r\nTransfer-Encoding: chunked", 11),
         ]
         for line, detail in cases:
             with self.subTest(line=line):
@@ -790,9 +852,228 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(t.result(), (zn.ERR_PROTOCOL, detail))
                 self.assertEqual(t.delivered, 0)
 
+    def test_chunked_with_content_length_rejected(self):
+        # RFC 9112 section 6.3: both headers is a protocol error, either order.
+        for head in (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\nabc",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\nabc",
+        ):
+            with self.subTest(head=head[:40]):
+                t = self.framing(head)
+                self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 11))
+                self.assertEqual(t.delivered, 0)
+
     def test_short_body_never_ok(self):
         t = self.framing(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc")
         self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 3))
+
+    # -- chunked decoding -------------------------------------------------------
+
+    def pump(self, port, sv, svc, t, steps):
+        """Polls and reads like the runtime until the transfer ends or the
+        steps run out, returning the bytes the owner read."""
+        got = bytearray()
+        events = []
+        for _ in range(steps):
+            svc.poll()
+            port.now += 10
+            events += sv.take()
+            got += self.read_all(sv, t, 100)
+            if t.ended:
+                break
+        return bytes(got), events
+
+    def test_chunked_digest_matches(self):
+        data = body(3000)
+        digest = hashlib.sha256(data).hexdigest().encode()
+        head = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                b"X-Zeniba-Body-Sha256: " + digest + b"\r\n\r\n")
+        resp = head + chunked(data, [1, 999, 700])
+        script = [resp[i : i + 600] for i in range(0, len(resp), 600)] + [b""]
+        port, sv, svc = make(script)
+        t = self.open(sv, svc, buffer=512)
+        got, events = self.pump(port, sv, svc, t, len(script) + 20)
+        self.assertEqual(bytes(got), data)
+        self.assertEqual(hashlib.sha256(bytes(got)).hexdigest().encode(),
+                         t.header("X-Zeniba-Body-Sha256").encode())
+        self.assertEqual(t.result(), (zn.OK, 3000))
+        self.assertEqual(ends(events), [(t.id, zn.OK)])
+
+    def test_chunked_extensions_ignored(self):
+        pieces = [b"12345", b"6789a", b"bcdef", b"1234567890", b"abcdefghij"]
+        lines = [b"5;name=value", b"5 ;a", b'5\t;a="q x"', b"A", b"000a"]
+        enc = b"".join(line + b"\r\n" + piece + b"\r\n" for line, piece in zip(lines, pieces))
+        enc += b"0\r\n\r\n"
+        port, sv, svc = make([self.CHUNKED_HEAD + enc, b""])
+        t = self.open(sv, svc, buffer=256)
+        got, _events = self.pump(port, sv, svc, t, 60)
+        self.assertEqual(bytes(got), b"".join(pieces))
+        self.assertEqual(t.result(), (zn.OK, 35))
+
+    def test_chunked_trailer_accepted(self):
+        data = body(120)
+        # chunked() ends with the 0 chunk and its empty line; keep the 0
+        # chunk and add trailer fields before the empty line.
+        enc = chunked(data, [100])[:-2] + b"X-Foo: bar\r\nX-Baz: 1\r\n\r\n"
+        port, sv, svc = make([self.CHUNKED_HEAD + enc, b""])
+        t = self.open(sv, svc, buffer=256)
+        got, _events = self.pump(port, sv, svc, t, 60)
+        self.assertEqual(bytes(got), data)  # nothing from the trailer
+        self.assertEqual(t.result(), (zn.OK, 120))
+
+    def test_chunked_bad_size_lines(self):
+        cases = [b"xyz\r\n", b"\r\n", b"5 5\r\n", b"-5\r\n", b"0x5\r\n",
+                 b" 5\r\n", b"5\n", b"5\x00\r\n"]
+        for bad in cases:
+            with self.subTest(bad=bad):
+                t = self.framing(self.CHUNKED_HEAD, (bad + b"abc",))
+                self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 12))
+                self.assertEqual(t.delivered, 0)
+
+    def test_chunked_size_line_limit(self):
+        # Exactly 64 bytes of size line with extensions is accepted.
+        line = b"5;" + b"a" * 62
+        t = self.framing(self.CHUNKED_HEAD, (line + b"\r\n12345\r\n0\r\n\r\n",))
+        self.assertEqual(t.result(), (zn.OK, 5))
+        # One byte more ends with protocol on the LF.
+        t = self.framing(self.CHUNKED_HEAD, (line + b"a\r\n",))
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 13))
+        # A long line with no LF at all ends at the 66th byte, without
+        # waiting for the LF.
+        t = self.framing(self.CHUNKED_HEAD, (b"5;" + b"a" * 198,))
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 13))
+        # A partial line may reach MAX_CHUNK_LINE + 1 bytes, so a 65-byte
+        # line with no LF yet is still waiting for more.
+        t = self.framing(self.CHUNKED_HEAD, (b"5;" + b"a" * 63,))
+        self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 0))
+        # The same 65 bytes in one read, then one more byte in a second read: the
+        # 66th byte ends the line, and the transfer with protocol 13.
+        t = self.framing(self.CHUNKED_HEAD, (b"5;" + b"a" * 63, b"a"))
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 13))
+
+    def test_chunked_missing_crlf_after_data(self):
+        for bad in (b"3\r\nabcX\r\n0\r\n\r\n", b"3\r\nabc\n0\r\n\r\n"):
+            with self.subTest(bad=bad):
+                t = self.framing(self.CHUNKED_HEAD, (bad,))
+                self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 14))
+
+    def test_chunked_missing_final_chunk(self):
+        # A complete data chunk, then EOF without the terminating chunk.
+        t = self.framing(self.CHUNKED_HEAD, (b"3\r\nabc\r\n",))
+        self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 3))
+        # EOF in the middle of a size line, of chunk data and of a trailer.
+        t = self.framing(self.CHUNKED_HEAD, (b"100",))
+        self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 0))
+        t = self.framing(self.CHUNKED_HEAD, (b"5\r\nabc",))
+        self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 3))
+        t = self.framing(self.CHUNKED_HEAD, (b"5\r\nabcde\r\n0\r\n",))
+        self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 5))
+        t = self.framing(self.CHUNKED_HEAD, (b"5\r\nabcde\r\n0\r\nX-Foo",))
+        self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 5))
+
+    def test_chunked_trailer_limit(self):
+        # The trailer section counts every CRLF: 508 bytes of one field plus
+        # its CRLF and the 2 bytes of the empty line is exactly 512.
+        fields = b"X: " + b"a" * 505
+        t = self.framing(self.CHUNKED_HEAD, (b"5\r\nabcde\r\n0\r\n" + fields + b"\r\n\r\n",))
+        self.assertEqual(t.result(), (zn.OK, 5))
+        # One byte more is over the limit.
+        over = b"X: " + b"a" * 506
+        t = self.framing(self.CHUNKED_HEAD, (b"5\r\nabcde\r\n0\r\n" + over + b"\r\n\r\n",))
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 15))
+        # A trailer line ending in a bare LF.
+        t = self.framing(self.CHUNKED_HEAD, (b"5\r\nabcde\r\n0\r\nX-Foo: bar\n0\r\n\r\n",))
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 15))
+        # A partial trailer line with no LF at all is cut at the limit
+        # instead of being buffered until the connection ends.
+        t = self.framing(self.CHUNKED_HEAD, (b"5\r\nabcde\r\n0\r\n" + b"X: " + b"a" * 597,))
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 15))
+
+    def test_chunked_total_limit(self):
+        # 0x40000000 is over the decoded limit; the size line decides before
+        # any data could arrive.
+        t = self.framing(self.CHUNKED_HEAD, (b"40000000\r\n",))
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 16))
+        self.assertEqual(t.delivered, 0)
+        # A size line at exactly the cap is accepted; the transfer waits
+        # for data and ends at EOF.
+        t = self.framing(self.CHUNKED_HEAD, (b"3FFFFFFF\r\n",))
+        self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 0))
+        # The cap counts the bytes already received: a 5-byte chunk plus a
+        # 0x3FFFFFFB size line totals 0x40000000, one over the cap. The
+        # None step lets the owner read the five bytes before the next
+        # line ends the transfer.
+        t = self.framing(self.CHUNKED_HEAD, (b"5\r\nabcde\r\n", None, b"3FFFFFFB\r\n"))
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 16))
+        self.assertEqual(t.delivered, 5)
+        # With 0x3FFFFFFA the total is exactly the cap, so the line is
+        # accepted and the transfer ends at EOF after the five bytes.
+        t = self.framing(self.CHUNKED_HEAD, (b"5\r\nabcde\r\n3FFFFFFA\r\n",))
+        self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 5))
+
+    def test_chunked_transfer_codings(self):
+        for line in (b"Transfer-Encoding: gzip",
+                     b"Transfer-Encoding: gzip, chunked",
+                     b"Transfer-Encoding: chunked, gzip",
+                     b"Transfer-Encoding: identity"):
+            with self.subTest(line=line):
+                head = b"HTTP/1.1 200 OK\r\n" + line + b"\r\n\r\n"
+                t = self.framing(head, (b"abc",))
+                self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 6))
+                self.assertEqual(t.delivered, 0)
+        # Two Transfer-Encoding headers, however equal.
+        head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+        t = self.framing(head, (chunked(b"abc", [3]),))
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 6))
+        # An HTTP/1.0 message with Transfer-Encoding has faulty framing.
+        head = b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        t = self.framing(head, (chunked(b"abc", [3]),))
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 6))
+        # The coding name is case-insensitive.
+        head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n"
+        t = self.framing(head, (chunked(b"abc", [3]),))
+        self.assertEqual(t.result(), (zn.OK, 3))
+
+    def test_chunked_backpressure(self):
+        data = body(4096)
+        resp = self.CHUNKED_HEAD + chunked(data, [1000, 2000, 500])
+        script = [resp[i : i + 1500] for i in range(0, len(resp), 1500)]
+        port, sv, svc = make(script)
+        t = self.open(sv, svc, buffer=256)
+        for _ in range(20):
+            svc.poll()
+            port.now += 10
+        self.assertEqual(t._fill, 256)
+        taken = t.received
+        run(port, svc, 20)
+        self.assertEqual(t.received, taken)  # nothing more until the owner reads
+        self.assertLessEqual(svc.stats["buffer_peak"], 256)
+        got, _events = self.pump(port, sv, svc, t, 200)
+        self.assertEqual(bytes(got), data)
+        self.assertEqual(t.result(), (zn.OK, 4096))
+
+    def test_chunked_ends_once_and_releases(self):
+        # A protocol error in the first data that arrives with the head.
+        port, sv, svc = make([self.CHUNKED_HEAD + b"xyz\r\n", b""])
+        t = self.open(sv, svc, buffer=256)
+        got, events = self.pump(port, sv, svc, t, 20)
+        self.assertEqual(bytes(got), b"")
+        self.assertEqual(ends(events), [(t.id, zn.ERR_PROTOCOL)])
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 12))
+        self.assertEqual(t.delivered, 0)
+        self.assertEqual(svc.stats["sockets_open"], 0)
+        self.assertTrue(port.conns[0].closed)
+        # EOF before the terminating chunk; the owner reads the chunk data
+        # before the last poll sees the end of stream.
+        port, sv, svc = make([self.CHUNKED_HEAD + b"3\r\nabc\r\n", None, b""])
+        t = self.open(sv, svc, buffer=256)
+        got, events = self.pump(port, sv, svc, t, 20)
+        self.assertEqual(bytes(got), b"abc")
+        self.assertEqual(ends(events), [(t.id, zn.ERR_TRUNCATED)])
+        self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 3))
+        self.assertEqual(svc.stats["sockets_open"], 0)
+        self.assertTrue(port.conns[0].closed)
+        self.assertEqual(svc.stats["double_end"], 0)
 
     # -- head octets and status line -------------------------------------------
 

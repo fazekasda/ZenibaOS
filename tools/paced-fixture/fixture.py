@@ -694,12 +694,16 @@ def parse_body_params(query: dict) -> dict:
     seed = query.get("seed", [DEFAULT_SEED])[-1]
     if not SEED_RE.match(seed):
         raise BadParameter("seed must match [A-Za-z0-9._-]{1,64}")
+    framing = query.get("framing", ["length"])[-1]
+    if framing not in ("length", "chunked"):
+        raise BadParameter("framing must be length or chunked")
     return {
         "size": _int_param(query, "size", DEFAULT_SIZE, 0, MAX_SIZE),
         "seed": seed,
         "chunk": _int_param(query, "chunk", DEFAULT_CHUNK, 1, MAX_CHUNK),
         "first_pause_ms": _int_param(query, "first_pause_ms", DEFAULT_FIRST_PAUSE_MS, 0, MAX_PAUSE_MS),
         "interval_ms": _int_param(query, "interval_ms", DEFAULT_INTERVAL_MS, 0, MAX_INTERVAL_MS),
+        "framing": framing,
     }
 
 
@@ -759,7 +763,10 @@ class FixtureHandler(BaseHTTPRequestHandler):
         expected = manifest(params["size"], params["seed"])
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(params["size"]))
+        if params["framing"] == "chunked":
+            self.send_header("Transfer-Encoding", "chunked")
+        else:
+            self.send_header("Content-Length", str(params["size"]))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.send_header("X-Zeniba-Request-Id", request_id)
@@ -781,7 +788,10 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 # Taken before the write: no byte of this chunk leaves the
                 # server earlier. The record itself is stamped after flush().
                 start_ms = self.log.now_ms()
-                self.wfile.write(chunk)
+                if params["framing"] == "chunked":
+                    self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                else:
+                    self.wfile.write(chunk)
                 self.wfile.flush()
                 sent += len(chunk)
                 digest.update(chunk)
@@ -790,6 +800,11 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 if self.server.log_chunks:
                     self.log.emit("chunk", request_id=request_id, index=index, offset=sent - len(chunk),
                                   bytes=len(chunk), start_ms=round(start_ms, 1))  # fmt: skip
+            if params["framing"] == "chunked":
+                # Terminating zero-size chunk; its framing bytes are not
+                # part of the body, so `sent` and the digest stay unchanged.
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError) as err:
             self.log.emit("aborted", request_id=request_id, count=count, bytes=sent,
                           error=type(err).__name__)  # fmt: skip
@@ -882,7 +897,13 @@ class Fetcher:
 
     def fetch(self, request_id: str, params: dict, read_size: int = 4096, stop_after: int | None = None) -> dict:
         """Stream /paced/<request_id>, hashing incrementally. Returns a result record."""
-        query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+        params = {k: v for k, v in params.items() if v is not None}
+        framing = params.pop("framing", "length")
+        if framing not in ("length", "chunked"):
+            raise ValueError(f"framing must be length or chunked, not {framing!r}")
+        query = urllib.parse.urlencode(params)
+        if framing == "chunked":
+            query += ("&" if query else "") + "framing=chunked"
         path = f"/paced/{urllib.parse.quote(request_id)}" + (f"?{query}" if query else "")
         t0 = time.monotonic()
 
@@ -918,6 +939,7 @@ class Fetcher:
                 "server_request_id": resp.getheader("X-Zeniba-Request-Id"),
                 "server_count": int(resp.getheader("X-Zeniba-Request-Count", "0")),
                 "content_length": int(resp.getheader("Content-Length", "-1")),
+                "transfer_encoding": resp.getheader("Transfer-Encoding", ""),
                 "expected_sha256": resp.getheader("X-Zeniba-Body-Sha256"),
                 "bytes": received,
                 "sha256": digest.hexdigest(),
@@ -1170,6 +1192,7 @@ def cmd_fetch(args) -> int:
         "chunk": args.chunk,
         "first_pause_ms": args.first_pause_ms,
         "interval_ms": args.interval_ms,
+        "framing": args.framing,
     }
     request_id = args.id or f"host-{os.getpid()}-{int(time.time())}"
     result = fetcher.fetch(request_id, params)
@@ -1241,6 +1264,8 @@ def main(argv=None) -> int:
     p.add_argument("--chunk", type=int, default=DEFAULT_CHUNK)
     p.add_argument("--first-pause-ms", type=int, default=DEFAULT_FIRST_PAUSE_MS)
     p.add_argument("--interval-ms", type=int, default=DEFAULT_INTERVAL_MS)
+    p.add_argument("--framing", choices=("length", "chunked"), default="length",
+                   help="response framing: Content-Length or chunked transfer coding")
     p.set_defaults(func=cmd_fetch)
 
     p = sub.add_parser("rtc", help="print MicroPython that sets and verifies both Tufty clocks in UTC")

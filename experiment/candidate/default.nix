@@ -174,6 +174,7 @@ let
           --modules ${lib.concatMapStringsSep " " (m: "${m}") modules} \
           --apps ${lib.concatMapStringsSep " " (m: "${m}") apps} \
           --p08 ${../lifecycle/zeniba_p08.py} ${../lifecycle/zeniba_p08_apps.py} ${../lifecycle/zeniba_p08_trace.py} \
+          --font ${../board-services/src/clockface.c} --labels ${../packages/test/discovery.py} \
           --out "$out"
       '';
 in

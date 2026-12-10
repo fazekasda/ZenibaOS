@@ -170,10 +170,12 @@ class Cases:
             if n[0] == STOPPED:
                 self.svc.instance_stopped(n[1], n[2])
 
-    def url(self, variant, rid, size=BODY_SIZE, pause=2000, interval=5, chunk=1024):
+    def url(self, variant, rid, size=BODY_SIZE, pause=2000, interval=5, chunk=1024, framing="length"):
         host, port = self.rig.endpoint[variant]
-        return "https://%s:%d/paced/%s-%s?size=%d&first_pause_ms=%d&interval_ms=%d&chunk=%d" % (
+        url = "https://%s:%d/paced/%s-%s?size=%d&first_pause_ms=%d&interval_ms=%d&chunk=%d" % (
             host, port, self.rig.run_id, rid, size, pause, interval, chunk)
+        # Only the chunked cases change the URL; every existing URL stays identical.
+        return url + ("&framing=chunked" if framing == "chunked" else "")
 
     def rid(self, name):
         return "%s-%s" % (self.rig.run_id, name)
@@ -260,6 +262,33 @@ class Cases:
         self.svc.poll()
         rig.check("good-released", self.released() and self.ended_delta(before, zn.OK) == 1, _res(self))
         self.count_check("good-one-request", "good", 1)
+
+    def case_chunked(self):
+        """The same body over HTTP chunked framing: 100-byte chunks, smaller
+        than the service's 512-byte read step, so several chunks share one
+        ring fill. The default 2000 ms first pause lands between chunks."""
+        rig = self.rig
+        before = self.ends()
+        g = self.spawn((self.url("good", "chunked", chunk=100, framing="chunked"), 1024, 256, "read", 15000, True))
+        self.pump(60000, self.finished)
+        ends = self.quiet_ends()
+        rig.check(
+            "chunked-transfer",
+            R[R_GEN] == g and ends == 1 and R[R_CODE] == zn.OK and R[R_STATUS] == 200
+            and R[R_BYTES] == BODY_SIZE and R[R_DIGEST] == BODY_SHA256
+            and R[R_HEADER_DIGEST] == BODY_SHA256 and R[R_FOREIGN] == 0,
+            "code=%s ends=%d bytes=%d digest=%s open_error=%s" % (
+                _name(R[R_CODE]), ends, R[R_BYTES], R[R_DIGEST][:16], R[R_OPEN_ERROR]),
+        )
+        rig.check(
+            "chunked-backpressure",
+            self.svc.stats["buffer_peak"] <= 1024,
+            "buffer_peak=%d readable_posts=%d" % (self.svc.stats["buffer_peak"], self.svc.stats["readable_posts"]),
+        )
+        self.stop_worker()
+        self.svc.poll()
+        rig.check("chunked-released", self.released() and self.ended_delta(before, zn.OK) == 1, _res(self))
+        self.count_check("chunked-one-request", "chunked", 1)
 
     def case_clock(self):
         rig = self.rig
@@ -387,6 +416,7 @@ class Cases:
         if join and not self.case_join():
             return
         self.case_good()
+        self.case_chunked()
         self.case_clock()
         self.case_bad_cert("wrong-host", zn.ERR_CERT_NAME)
         self.case_bad_cert("untrusted", zn.ERR_CERT_CHAIN)

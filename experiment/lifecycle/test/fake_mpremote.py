@@ -37,7 +37,12 @@ def main(argv):
     cmd, args = argv[2], argv[3:]
     if cmd == "exec":
         assert "os.listdir('/')" in args[0]
-        print(repr(sorted(os.listdir(root))))
+        names = os.listdir(root)
+        if "vfs.mount()" in args[0]:
+            # FAKE_MOUNTS names root entries that stand for mount points.
+            mounts = [m for m in os.environ.get("FAKE_MOUNTS", "").split(",") if m]
+            names = [n for n in names if n not in mounts]
+        print(repr(sorted(names)))
         return 0
     if cmd == "cp":
         args = [a for a in args if a not in ("-r", "-f")]

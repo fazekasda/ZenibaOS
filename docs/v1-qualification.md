@@ -6,16 +6,16 @@ No hardware operation was performed for U05: no badge was flashed, run or measur
 
 ## The candidate
 
-The candidate is identified by its UF2 SHA-256 below. Built on the head of PR #26 (V1 closure), whose tree is squash-merged into `main` unchanged; the audit records the image digest, and it matches the value below.
+The candidate is identified by its UF2 SHA-256 below. It was rebuilt on 10 December 2026 from `v1/hw-validation` at `19ebbf8`, which is `main`'s V1 candidate plus the four hardware fixes HF1 to HF4 from session 1 ([hardware fixes](v1-hardware-fixes.md)); the audit records the image digest, and it matches the value below.
 
 | Item | Value |
 | --- | --- |
 | Package | `tufty2350-v1-candidate` |
-| UF2 sha256 | `608c9f1802d48602e79f89ded791aae4b9502dd3b17959ffbc1af4cc957ab138` |
-| UF2 size | 3,159,552 bytes |
+| UF2 sha256 | `ebd3ddc000666528e9f3d9fdeeabdef0a383bbad6e184f2dcb64a2553c3e2dfb` |
+| UF2 size | 3,165,184 bytes |
 | Board name string | `Pimoroni Tufty 2350 (ZenibaOS V1 candidate)` |
-| `zeniba_shell.py` sha256 | `a1b2ed87765ae3823bc8abd941d9cbd1ee42a9a09773aaaeb274eefd29016506` |
-| U01 base image sha256 | `c4b0168ccfb84ce500cefcf32614fe2af21ae47a8a209235492c72ae04ae5589` |
+| `zeniba_shell.py` sha256 | `5e0d94bfc8d25aad87997999ccdbfcf1bcc7c566f709d1b2efe200f39a5f727f` |
+| U01 base image sha256 | `f165fcf4c92572a59097ed88854f402e5a424dffcc1f3d89719d1d5d24a780df` |
 | Frozen extension `zeniba_procman` (U02) | `experiment/procman/zeniba_procman.py` |
 | Frozen extension `zeniba_prefs` (U03) | `experiment/setup/zeniba_prefs.py` |
 | Frozen extension `zeniba_files` (U03) | `experiment/setup/zeniba_files.py` |
@@ -36,6 +36,7 @@ The reference apps are not frozen. Packages are discovered as folders under `/sy
 | attach: all five extensions attach in EXTENSIONS order; rows in order | Every extension attaches, in the `EXTENSIONS` order, and the launcher rows come out in the fixed order |
 | coexist: reserved row ranges, one home claimant, distinct screens | Each extension's rows lie in its reserved range, exactly one module claims Home, and no two extensions share a screen |
 | coexist: every stop an extension makes goes through the shell | A stop an extension makes is routed through the shell's expect() path, not past it |
+| clock: after a hard reset with the timer at 2021, the first worker fetch is not ERR_CLOCK | A hard reset restarts the always-on timer at 2021; `board.init()` copies the PCF85063A time and the minutely worker's first fetch ends OK, while the control boot with an unset chip logs `clock unset` and its fetch ends ERR_CLOCK without a socket |
 | workflow: install over USB, eject, choose and boot the defaults | A USB install of the two apps, an eject, and the first boot choosing and starting the saved defaults |
 | workflow: Boot apps saves clock and minutely | Boot apps saves the clock as foreground and minutely as worker |
 | workflow: the reboot starts the defaults | A reboot starts both saved defaults without further input |
@@ -65,10 +66,10 @@ The mutants in `experiment/candidate/test/candidate_mutants.py` each break one r
 
 ### Results
 
-From a run on the build host, 10 December 2026, measured on the head of PR #26 (V1 closure), whose tree is squash-merged into `main` unchanged:
+From a run on the build host, 10 December 2026, on `v1/hw-validation` at `19ebbf8`:
 
 ```text
-74 checks
+80 checks
 candidate: ok
 mutants: 10 passed of 10
 candidate host tests: ok
@@ -78,22 +79,23 @@ Each of the ten mutants fails its designated check, so all ten `ok   mutant` lin
 
 ## Image audit
 
-`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py) (35 checks), which passes for this image. The audit inspects the built ELF and UF2 without running them and covers:
+`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py) (36 checks), which passes for this image. The audit inspects the built ELF and UF2 without running them and covers:
 
 - identity: the board name and version string;
 - layout: the S02 layout tool on the candidate and the U01, U02, U03 and U04 images, and the firmware growth;
 - the frozen code is the tested source: every string constant of the five extension modules, of `zeniba_shell.py` and of the three P08 gate modules is in the image, and every name in the shell's `EXTENSIONS` tuple is frozen;
 - no function changed size and none was added, and static SRAM is U01's;
 - the candidate's growth over U01 is the U02, U03 and U04 images' growth added up, within a slack of 256 bytes, so it adds nothing they do not;
-- the reference apps the bench installs: each Python file compiles, the worker's `app.json` names its entry and service, and their sha256 digests are pinned.
+- the reference apps the bench installs: each Python file compiles, the worker's `app.json` names its entry and service, and their sha256 digests are pinned;
+- glyph coverage: every character the shell and the extensions draw, and every package and manifest name the S04 fixture uses, is a letter, a digit or a glyph of the clockface font.
 
 | Quantity | U01 | Candidate | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,566,116 B | 1,579,368 B | +13,252 B |
-| Firmware partition free | 531,036 B | 517,784 B | -13,252 B |
+| Firmware partition use | 1,568,932 B | 1,582,192 B | +13,260 B |
+| Firmware partition free | 528,220 B | 514,960 B | -13,260 B |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
-The task growth line records each task image's growth over U01 and their sum: `u02=+2260 u03=+8368 u04=+2592 sum=+13220`. The candidate's +13,252 B is that sum within 256 bytes, so the candidate adds no growth the per-task images did not already carry.
+The task growth line records each task image's growth over U01 and their sum: `u02=+2260 u03=+8368 u04=+2592 sum=+13220`. The candidate's +13,260 B is that sum within 256 bytes, so the candidate adds no growth the per-task images did not already carry.
 
 The P08 gate modules `zeniba_p08`, `zeniba_p08_apps` and `zeniba_p08_trace` are still frozen in the image, with all of their string constants in the ELF (183, 14 and 69 respectively), so the bench can repeat P08 on this image.
 

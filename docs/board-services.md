@@ -118,11 +118,14 @@ The 2 ms threshold applies to observation times, not to the pin. An interrupt ob
 zb_rtc_status_t zb_rtc_init(void);       /* POWER_EN high, 10 ms, I2C0 at 400 kHz, probe */
 zb_rtc_status_t zb_rtc_read(zb_time_t *out);
 zb_rtc_status_t zb_rtc_set(const zb_time_t *t);
+zb_clock_sync_t zb_rtc_sync_clock(void);
 ```
 
 Statuses are `OK`, `UNSET` (oscillator-stop flag set: the time is decoded but must not be trusted, for example by TLS), `INVALID` (non-BCD or impossible date), `IO_ERROR` and `NOT_INITIALIZED`. The service builds on `pimoroni::I2C` and `pimoroni::PCF85063A` from the pinned pimoroni-pico. Both directions use the SDK's timeout variants on the vendor bus object, at most 5 ms per transfer, through `zb_rtc_io`. The vendor `get_datetime` and `set_datetime` are not linked, and the audit fails if they are: both use the blocking calls, which wait forever if SCL is held low, and drop the I2C result, and `get_datetime` also masks the oscillator-stop flag.
 
-`zb_rtc_set` writes the register address and all seven time registers in one 8-byte transaction with the flag clear. A negative result or fewer than 8 bytes returns `IO_ERROR` at once, with no read-back, because the old time may still read as valid. After a complete write it reads the time back. It returns that read's status (`UNSET` if the flag did not clear), and `IO_ERROR` if a valid read-back is earlier than the written time or more than 2 s later. `[rtc] sets= set_errors=` count the results. Host tests run this against a fake bus that fails, shortens or ignores each transfer.
+`zb_rtc_set` writes the register address and all seven time registers in one 8-byte transaction with the flag clear. A negative result or fewer than 8 bytes returns `IO_ERROR` at once, with no read-back, because the old time may still read as valid. After a complete write it reads the time back. It returns that read's status (`UNSET` if the flag did not clear), and `IO_ERROR` if a valid read-back is earlier than the written time or more than 2 s later. Once the chip write verifies it sets the RP2350 always-on timer, the clock `time.time()`, `machine.RTC` and mbedTLS read, to the same UTC time; `IO_ERROR` if the chip verified but the timer refused the set. `[rtc] sets= set_errors=` count the results. Host tests run this against a fake bus that fails, shortens or ignores each transfer.
+
+`zb_rtc_sync_clock()` applies P08's `sync_clock()` rule to the badge and never writes the chip. It returns `ZB_CLOCK_KEPT` when the timer already reads a year of 2025 or later; otherwise, if the chip read returns `OK` with year 2025 or later, it sets the timer to that time and returns `ZB_CLOCK_COPIED`; any other case returns `ZB_CLOCK_UNSET` and leaves the timer alone. `ZB_CLOCK_MIN_YEAR` (2025) is `zeniba_net.MIN_UTC_YEAR`: a clock earlier than it fails TLS with `ERR_CLOCK`. `ZB_CLOCK_UNSET` also comes back before `zb_rtc_init`. The sync reads the chip through `zb_rtc_sync_aon`, not `zb_rtc_read`, so the `[rtc] reads=` and `errors=` counters count only `zb_rtc_read` calls and the boot sync's chip read is not included.
 
 ### Diagnostics
 
@@ -139,7 +142,7 @@ The display and input services take only what the vendor display and input code 
 | One DMA channel | Display | `dma_claim_unused_channel`, reported as `display-hw dma=` |
 | `DMA_IRQ_1` | Display | `irq_add_shared_handler`. The handler acknowledges only its own channel. |
 | `IO_IRQ_BANK0`, GPIO21 rising edge | Display (TE) | `gpio_add_raw_irq_handler_masked`. The edge is enabled only while a VSYNC present waits. |
-| `IO_IRQ_BANK0`, GPIO6, 7, 9, 10, 11, 22 falling and rising edges | Input | `gpio_add_raw_irq_handler_masked` |
+| `IO_IRQ_BANK0`, GPIO6, 7, 9, 10, 11, 22 falling and rising edges | Input | `gpio_add_raw_irq_handler_with_order_priority_masked` at `PICO_SHARED_IRQ_HANDLER_HIGHEST_ORDER_PRIORITY`. MicroPython's machine_pin handler shares the bank interrupt at the default order priority and acknowledges every pin's edges, so this handler must run ahead of it. |
 | PWM slice 5 channel A (GPIO26) | Display backlight | |
 | GPIO27, 28, 30, 31, 32 to 39 | Display | CS, DC, WR, RD, D0 to D7 |
 | I2C0 on GPIO4/5 at 400 kHz, GPIO41 | RTC | GPIO41 also powers the panel |
@@ -204,7 +207,7 @@ Build `nix build .#tufty2350-reference` and flash `result/tufty2350-reference.uf
 | Function | Step | Pass |
 | --- | --- | --- |
 | Display | Stock launcher appears | Readable image, correct colors and orientation |
-| Buttons | `mpremote exec "from machine import Pin; print([Pin.board.BUTTON_A.value(), Pin.board.BUTTON_HOME.value()])"` while holding A | `[0, 1]` |
+| Buttons | `mpremote exec "from machine import Pin; a = Pin(Pin.board.BUTTON_A, Pin.IN, Pin.PULL_UP); h = Pin(Pin.board.BUTTON_HOME, Pin.IN, Pin.PULL_UP); print([a.value(), h.value()])"` while holding A | `[0, 1]`. Configure the pins as inputs first: after Ctrl-C stops the stock launcher, `Pin.board.BUTTON_A.value()` alone read 1 throughout every press on the retail badge (10 December 2026) |
 | RTC | `mpremote exec "from machine import I2C; from pcf85063a import PCF85063A; print(PCF85063A(I2C()).datetime())"` twice, 5 s apart | Seconds advance |
 | PSRAM | `mpremote exec "import gc; print(gc.mem_free())"` | Several MB free, since the GC heap is in PSRAM |
 | Wi-Fi | `mpremote exec "import network; w=network.WLAN(network.STA_IF); w.active(True); print(w.scan())"`, then connect to the test network | Networks listed, `w.isconnected()` true |

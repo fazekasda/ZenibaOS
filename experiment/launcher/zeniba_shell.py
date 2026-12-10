@@ -558,6 +558,7 @@ class Shell:
             self.log("board services failed: %r" % (e,))
             return
         self.board_ok = True
+        self.log("clock %s" % self.board.clock_sync())
         self.display_ok = st_display == 0
         if not self.display_ok:
             self.log("display init status %d; console only" % st_display)

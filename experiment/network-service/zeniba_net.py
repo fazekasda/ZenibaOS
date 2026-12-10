@@ -122,6 +122,16 @@ DEFAULT_IDLE_MS = 15000
 MAX_DEADLINE_MS = 600000
 # Bytes pulled from TLS per poll step. Bounded by free buffer space.
 READ_STEP = 512
+# Chunked response decoding (Transfer-Encoding: chunked).
+MAX_CHUNK_LINE = 64  # chunk-size line with its extensions, CRLF excluded
+MAX_TRAILER = 512  # trailer section after the last chunk, CRLFs included
+MAX_CHUNKED_BODY = 0x3FFFFFFF  # decoded body; stays a small int on MicroPython
+# chunked decoder states
+CH_SIZE = 0  # reading a chunk-size line
+CH_DATA = 1  # copying chunk data
+CH_DATA_END = 2  # expecting the CRLF after chunk data
+CH_TRAILER = 3  # reading trailer lines after the 0 chunk
+CH_DONE = 4  # the empty line after the trailer was read
 # Clock check: TLS needs a set clock. The stock image resets the always-on
 # timer to 2021 on every hard reset, so any year before this means unset.
 MIN_UTC_YEAR = 2025
@@ -186,6 +196,13 @@ class Transfer:
         self._request = None
         self._sent = 0
         self._head_buf = b""
+        # Chunked decoding state. chunked stays False for Content-Length
+        # bodies, where length is the whole body from the start.
+        self.chunked = False
+        self._chunk_state = CH_SIZE
+        self._chunk_left = 0
+        self._line = b""  # partial chunk-size or trailer line
+        self._trailer = 0  # trailer bytes accounted, CRLFs included
 
     # -- guest side ---------------------------------------------------------
 
@@ -595,6 +612,19 @@ class Service:
                 self._finish(t, code, detail)
                 return False
             t.phase = BODY
+            if t.chunked:
+                # The head read never takes more than the ring holds, and
+                # decoding never produces more bytes than it consumes, so
+                # the bytes after the head fit.
+                if rest:
+                    code, detail = self._feed_chunked(t, rest)
+                    if code != OK:
+                        self._finish(t, code, detail)
+                        return False
+                    if t._chunk_state == CH_DONE:
+                        self._close_socket(t)
+                        t.phase = DRAIN
+                return True
             if rest:
                 self._push(t, rest)
             if t.received >= t.length:
@@ -625,9 +655,12 @@ class Service:
         if t.status != 200:
             return ERR_HTTP, t.status
         # Framing comes from every header line, before the capped copy below
-        # drops or shortens anything.
+        # drops or shortens anything. Two framings are accepted: a single
+        # Content-Length, or Transfer-Encoding: chunked alone on HTTP/1.1.
         fields = []
         length = -1
+        te = 0  # Transfer-Encoding headers seen
+        chunked = False
         for raw in lines[1:]:
             line = raw.decode()  # ASCII, checked above
             i = line.find(":")
@@ -637,8 +670,11 @@ class Service:
             name = line[:i].lower()
             value = line[i + 1 :].strip(" \t")
             if name == "transfer-encoding":
-                # Content-Length is the only framing the service accepts.
-                return ERR_PROTOCOL, 6
+                # The decision waits for every line; only "chunked" survives.
+                te += 1
+                if value.lower() == "chunked":
+                    chunked = True
+                continue
             if name == "content-encoding" and value.lower() != "identity":
                 return ERR_PROTOCOL, 7
             if name == "content-length":
@@ -649,9 +685,20 @@ class Service:
                     return ERR_PROTOCOL, 10
                 length = n
             fields.append((name, value))
-        if length < 0:
-            return ERR_PROTOCOL, 8
-        t.length = length
+        if te:
+            # RFC 9112: chunked is the only accepted transfer coding, only
+            # with HTTP/1.1 framing (a 1.0 message with Transfer-Encoding
+            # has faulty framing), and never together with Content-Length
+            # (section 6.3).
+            if te != 1 or not chunked or not status.startswith(b"HTTP/1.1"):
+                return ERR_PROTOCOL, 6
+            if length >= 0:
+                return ERR_PROTOCOL, 11
+            t.chunked = True  # t.length stays -1 until the last chunk
+        else:
+            if length < 0:
+                return ERR_PROTOCOL, 8
+            t.length = length
         # Diagnostic copy for header(). It never decides framing.
         for name, value in fields:
             if name in t.headers or len(t.headers) < MAX_HEADERS:
@@ -659,6 +706,9 @@ class Service:
         return OK, 0
 
     def _read_body(self, t, now):
+        if t.chunked:
+            self._read_chunked_body(t, now)
+            return
         port = self.port
         while t.received < t.length:
             with self.lock:
@@ -677,9 +727,106 @@ class Service:
         self._close_socket(t)
         t.phase = DRAIN
 
+    def _read_chunked_body(self, t, now):
+        """The body of a chunked response: pull bounded amounts, decode, and
+        push only chunk data into the ring. Ends at the terminating 0 chunk
+        and its trailer; EOF before that is ERR_TRUNCATED."""
+        port = self.port
+        while t._chunk_state != CH_DONE:
+            with self.lock:
+                free = len(t._ring) - t._fill
+            if free == 0:
+                return  # backpressure: leave the bytes in TLS/lwIP
+            want = min(free, READ_STEP)
+            chunk = port.recv(t._tls, want)
+            if chunk is None:
+                return
+            if not chunk:
+                self._finish(t, ERR_TRUNCATED, t.received)
+                return
+            t.progress = now
+            code, detail = self._feed_chunked(t, chunk)
+            if code != OK:
+                self._finish(t, code, detail)
+                return
+        self._close_socket(t)
+        t.phase = DRAIN
+
+    def _feed_chunked(self, t, data):
+        """Pushes the chunk data in `data` into the ring, keeping the decoder
+        state across calls. Returns (OK, 0) unless the framing is bad; bytes
+        after the empty trailer line are ignored."""
+        i = 0
+        n = len(data)
+        while i < n and t._chunk_state != CH_DONE:
+            if t._chunk_state == CH_DATA:
+                take = min(t._chunk_left, n - i)
+                self._push(t, data[i : i + take])
+                i += take
+                t._chunk_left -= take
+                if t._chunk_left == 0:
+                    t._chunk_state = CH_DATA_END
+                    t._line = b""
+            elif t._chunk_state == CH_DATA_END:
+                take = min(2 - len(t._line), n - i)
+                t._line += data[i : i + take]
+                i += take
+                if not b"\r\n".startswith(t._line):
+                    return ERR_PROTOCOL, 14  # not the CRLF after the chunk
+                if t._line == b"\r\n":
+                    t._line = b""
+                    t._chunk_state = CH_SIZE
+            else:
+                # CH_SIZE or CH_TRAILER: accumulate to the LF.
+                j = data.find(b"\n", i)
+                if j < 0:
+                    t._line += data[i:]
+                    i = n
+                    if t._chunk_state == CH_SIZE:
+                        if len(t._line) > MAX_CHUNK_LINE + 1:
+                            return ERR_PROTOCOL, 13
+                    elif t._trailer + len(t._line) > MAX_TRAILER:
+                        return ERR_PROTOCOL, 15
+                    break
+                t._line += data[i:j]
+                i = j + 1
+                line = t._line
+                t._line = b""
+                if not line.endswith(b"\r"):
+                    # A bare LF is not a line end (RFC 9112 section 2.2).
+                    return ERR_PROTOCOL, 12 if t._chunk_state == CH_SIZE else 15
+                line = line[:-1]
+                if t._chunk_state == CH_SIZE:
+                    if len(line) > MAX_CHUNK_LINE:
+                        return ERR_PROTOCOL, 13
+                    if not _is_text(line):
+                        return ERR_PROTOCOL, 12  # also rejects a bare CR
+                    size_text = line.split(b";", 1)[0].rstrip(b" \t")
+                    if not _is_hex(size_text):
+                        return ERR_PROTOCOL, 12
+                    size = int(size_text, 16)
+                    if t.received + size > MAX_CHUNKED_BODY:
+                        return ERR_PROTOCOL, 16
+                    if size == 0:
+                        t._chunk_state = CH_TRAILER
+                        t._trailer = 0
+                    else:
+                        t._chunk_left = size
+                        t._chunk_state = CH_DATA
+                    # Extensions after ";" are ignored; only _is_text applies.
+                else:
+                    t._trailer += len(line) + 2
+                    if t._trailer > MAX_TRAILER or not _is_text(line):
+                        return ERR_PROTOCOL, 15
+                    if not line:
+                        # Trailer fields are ignored; the empty line ends it.
+                        t._chunk_state = CH_DONE
+                        t.length = t.received
+        return OK, 0
+
     def _push(self, t, data):
         n = len(data)
-        if t.received + n > t.length:
+        if not t.chunked and t.received + n > t.length:
             n = t.length - t.received
             data = data[:n]
         with self.lock:
@@ -835,6 +982,16 @@ def _is_text(line):
 def _is_digits(b):
     for c in b:
         if not 0x30 <= c <= 0x39:
+            return False
+    return True
+
+
+def _is_hex(b):
+    """True when b is 1 or more ASCII hex digits."""
+    if not b:
+        return False
+    for c in b:
+        if not (0x30 <= c <= 0x39 or 0x61 <= c <= 0x66 or 0x41 <= c <= 0x46):
             return False
     return True
 
