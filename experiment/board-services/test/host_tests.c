@@ -687,6 +687,68 @@ static void test_clockface(void) {
     }
 }
 
+static unsigned glyph_pixel_count(uint16_t *fb, uint16_t color) {
+    unsigned n = 0;
+    for (int y = 0; y < ZB_GLYPH_H; y++) {
+        for (int x = 0; x < ZB_GLYPH_W; x++) {
+            n += fb[y * ZB_LORES_WIDTH + x] == color;
+        }
+    }
+    return n;
+}
+
+// Draws one character at (0, 0) on a cleared framebuffer and counts the
+// pixels set in its 5x7 cell.
+static unsigned draw_cell(uint16_t *fb, char c, uint16_t color) {
+    for (unsigned i = 0; i < ZB_LORES_PIXELS; i++) {
+        fb[i] = 0;
+    }
+    char s[2] = {c, '\0'};
+    zb_draw_text(fb, 0, 0, s, 1, color);
+    return glyph_pixel_count(fb, color);
+}
+
+static void test_font_covers_printable_ascii(void) {
+    static uint16_t fb[ZB_LORES_PIXELS];
+    const uint16_t white = zb_rgb565(255, 255, 255);
+
+    // Every printable ASCII character has a glyph: no cell may be the
+    // solid block unknown_glyph draws (all 35 pixels), except that the
+    // space must be empty.
+    for (int c = 0x20; c <= 0x7e; c++) {
+        unsigned n = draw_cell(fb, (char)c, white);
+        if (c == ' ') {
+            CHECK(n == 0);
+        } else {
+            CHECK(n > 0 && n < 35);
+        }
+    }
+
+    // Lower case maps to its upper case glyph, pixel for pixel.
+    for (char c = 'a'; c <= 'z'; c++) {
+        uint8_t lower[ZB_GLYPH_W * ZB_GLYPH_H];
+        unsigned k = 0;
+        draw_cell(fb, c, white);
+        for (int y = 0; y < ZB_GLYPH_H; y++) {
+            for (int x = 0; x < ZB_GLYPH_W; x++) {
+                lower[k++] = fb[y * ZB_LORES_WIDTH + x] == white;
+            }
+        }
+        draw_cell(fb, (char)(c - 'a' + 'A'), white);
+        k = 0;
+        for (int y = 0; y < ZB_GLYPH_H; y++) {
+            for (int x = 0; x < ZB_GLYPH_W; x++) {
+                CHECK(lower[k++] == (fb[y * ZB_LORES_WIDTH + x] == white));
+            }
+        }
+    }
+
+    // A character with no glyph draws the solid block, so the check above
+    // really detects a missing glyph.
+    CHECK(draw_cell(fb, (char)0x7f, white) == 35);
+    CHECK(draw_cell(fb, (char)0x80, white) == 35);
+}
+
 // zb_convert_column needs only uint16_t alignment. With the 32-bit stores it
 // used to have, UBSan's alignment check fails on this call.
 static void test_convert_column_alignment(void) {
@@ -977,6 +1039,7 @@ int main(void) {
     test_stack_watermark();
     test_press_context();
     test_clockface();
+    test_font_covers_printable_ascii();
     printf("board-services host tests: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
