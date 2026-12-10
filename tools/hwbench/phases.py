@@ -297,12 +297,24 @@ def enter_disk_mode(ctx):
 
 
 def eject(ctx, vol):
+    """Ejects the candidate's public volume and waits for the normal boot
+    after it. In disk mode the badge keeps its serial port beside the
+    drive, so the reset the eject triggers (250 ms later) shows as the port
+    closing and opening again, then the shell's boot lines."""
     d = devices()
-    d.unmount(vol["path"])
-    d.eject(vol["path"])
     b = ctx.badge()
+    off = b.mark("eject")
+    d.unmount(vol["path"])
+    how = d.eject(vol["path"])
+    if not b.wait_disconnected(15.0):
+        raise StepError("the badge did not reset after the eject (%s)" % how)
     if not b.wait_connected(30.0):
         raise StepError("the badge did not come back on serial after the eject")
+    try:
+        b.expect(_ZEN + r"launcher: \d+ packages|foreground \S+ launched|recovery|Recovery", 40.0, since=off)
+    except Exception:
+        raise StepError("no shell boot line after the eject")
+    return how
 
 
 def copy_into(ctx, mnt, rel_src, rel_dst):
@@ -613,6 +625,15 @@ def h4_disk_check(ctx):
 
 def h5_install(ctx):
     vol, mnt = enter_disk_mode(ctx)
+    replaced = []
+    for name in ("clock", "minutely"):
+        # A stock badge ships its own apps/clock (a Badgeware app). The
+        # fixture installs onto a volume without one, so the bench removes
+        # it first; it is in the H1 drive backup.
+        old = Path(mnt) / "apps" / name
+        if old.exists():
+            replaced.append("%s (%d files)" % (name, sum(1 for p in old.rglob("*") if p.is_file())))
+            shutil.rmtree(old)
     digests = {}
     digests.update(copy_into(ctx, mnt, "apps/clock", "apps/clock"))
     digests.update(copy_into(ctx, mnt, "apps/minutely", "apps/minutely"))
@@ -631,7 +652,7 @@ def h5_install(ctx):
     if bad:
         raise StepError("files differ on the badge after the eject: %r" % bad)
     reset_via_repl(ctx)
-    return {"copied": sorted(digests), "verified_on_badge": len(digests) - 1}
+    return {"copied": sorted(digests), "verified_on_badge": len(digests) - 1, "removed_stock": replaced}
 
 
 def h5_reset(ctx):
@@ -816,7 +837,8 @@ PHASES = {
     ],
     "H4": [
         Step("H4.01", "Flash the candidate", action=h4_flash_candidate,
-             expect=(("private unmounted", r"private partition .* does not hold a volume this firmware can mount"),),
+             expect=(("private unmounted", _ZEN + r"boot selection .*private volume not mounted"),
+                     ("launcher", _ZEN + r"launcher: \d+ packages")),
              timeout=30.0,
              gates=("U01 frozen shell on rp2", "S02 boot mount on stock LittleFS")),
         Step("H4.02", "Format settings volume from recovery", "manual",
@@ -852,7 +874,7 @@ PHASES = {
              timeout=10.0, gates=("U03 boot selectors",), photo=True),
         Step("H5.03", "Reset: the defaults start", action=h5_reset,
              expect=(("boot log", _ZEN + r"boot selection foreground='clock' worker='minutely'"),
-                     ("worker first", _ZEN + r"worker minutely spawned as instance \d+"),
+                     ("worker first", _ZEN + r"worker [Mm]inutely spawned as instance \d+"),
                      ("foreground", _ZEN + r"foreground clock launched as instance \d+"),
                      ("join after fg", _ZEN + r"Wi-Fi join started")),
              timeout=30.0, gates=("U01 boot order", "U01 join after foreground", "S06 boot reader")),
@@ -868,7 +890,7 @@ PHASES = {
         Step("H5.06", "Processes stops the worker", "manual",
              instruction="Open Processes (A). Move to the worker slot (DOWN) and press B. Then go back with HOME.",
              screen="FG clock held, WK minutely running independent; after B the worker slot is free",
-             expect=(("stop", _ZEN + r"stopping .*minutely"),), timeout=10.0,
+             expect=(("stop", _ZEN + r"worker [Mm]inutely stopped"),), timeout=10.0,
              gates=("U02 Processes", "U02 stop times"), photo=True),
         Step("H5.07", "Files deletes the minutely package", "manual",
              instruction="Open Files (A), go to apps, then minutely. Press B and confirm the delete.",
