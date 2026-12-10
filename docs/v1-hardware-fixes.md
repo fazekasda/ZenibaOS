@@ -1,6 +1,6 @@
 # Fixes for the V1 hardware findings
 
-[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service.
+[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service. HF8 and HF9 were found on the candidate and are not fixed yet.
 
 Each task below follows the shape of the [implementation plan](v1-implementation-plan.md): one reviewable PR, host tests that fail before the change and pass after it, and the hardware steps that must pass again on the rebuilt image. HF1 to HF3 block hardware gates; HF4 is legibility. They touch different files and can land in any order.
 
@@ -114,6 +114,32 @@ The display's TE interrupt also had the order problem of HF1: after a soft reset
 **Host test.** `test_join_time_is_measured` in `experiment/network-service/test/test_service.py`: a join that takes 2,340 ms must report 2,340, also when the clock ticks inside the poll. It reported 0 before.
 
 **Hardware re-check.** The four P08 runs report a plausible `join_ms`, and the cold run reaches `CORRELATE PASS`.
+
+## HF8 · An app without `on_event` survives its first event
+
+**Status.** Found in session 2, not fixed. The maintainer decides between the two changes below.
+
+**Defect.** The dispatcher in `firmware/runtime/zeniba_runtime.c` loads `on_event` with `mp_load_method()` for every event. An instance that does not define it raises `AttributeError` and is stopped. The shell sends events no author asked for: `EV_NET` to every worker once Wi-Fi is up, `EV_BUTTONS` to the foreground at the first press and `EV_RESUMED` after HOME. The author guide lists `on_event` among the callbacks and does not say that it is required, and the example worker in [docs/ipc.md](ipc.md) has none.
+
+On the badge, the bench worker `ipcsrv`, written after that example, stopped with `worker ipcsrv raised: AttributeError` as soon as the shell handed it the network facade. Its client's four requests ended with `PEER_GONE`.
+
+**Change, preferred.** Load the method with `mp_load_method_maybe()` and drop the event when the instance has none. `start()` stays required.
+
+**Change, smaller.** Say in the author guide that every app needs `on_event`, and add it to the examples.
+
+**Host test.** A package without `on_event` must still run after a posted event in the instance-loader tests.
+
+**Hardware re-check.** `ipcsrv` without its `on_event` keeps answering after the Wi-Fi join.
+
+## HF9 · Refusals by service name are counted
+
+**Status.** Found in session 2, not fixed. It affects a statistic only.
+
+**Defect.** `ipc_request()` in `firmware/runtime/zeniba_ipc_py.c` returns `MISSING` for an unknown name straight after `zi_lookup()`, which counts nothing. Only a stale token reaches `zi_reserve()`, where `stats.missing` is counted. On the badge `_zeniba.stats()["ipc"]` showed 0 after several refusals, while [docs/ipc.md](ipc.md) describes the field as the `MISSING` refusals.
+
+**Change.** Count the refusal in `zi_lookup()` when it is called for a request, or at the return in `ipc_request()`.
+
+**Host test.** A request to an unknown name raises the counter by one.
 
 ## Procedure and bench fixes already made
 

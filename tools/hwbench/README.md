@@ -116,4 +116,7 @@ The badge's DNS queries then appear in `journalctl` as `dnsmasq[...]: query[A] .
 - The shell prints `foreground clock launched` before the app's `start()` has returned. A step that needs the app running must also watch for `failed to start` for a moment: `fail_on` and `settle` in `phases.py`.
 - Console checks are regular expressions over the badge's own wording. Before writing one, read the line in the source (`self.log(...)` in `experiment/launcher/zeniba_shell.py` and the extensions): worker labels come from `app.json`, so the worker logs as `Minutely`.
 - In P08 the operator presses A the moment PRESS A appears, and HOME while the clock is frozen. A relayed prompt arrives too late for the fixture's 20 s pause.
+- Tell the operator before every P08 run which screens follow, and that A on a `COLD BOOT` screen starts a run. RESET leads to that screen, so a press of RESET instead of HOME spoils the run without looking like a fault.
+- A MicroPython soft reset is not a fresh start for the hardware. It disables pin interrupts and stops PWM. Check state after a soft reset as well as after a hard one before blaming a driver.
+- The badge caches DNS answers, so the number of queries in the hotspot's log is not the number of requests. Read the worker's `STARTS`, or hand out answers with a short lifetime (`max-ttl=1` in the dnsmasq file above).
 - To test whether the badge saw a button, let the badge watch the pin and end the test itself (`machine.mem32[0xd0000004]` is the SIO input register), so the operator is never racing a time window.

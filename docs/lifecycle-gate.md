@@ -221,7 +221,9 @@ bench() { nix shell nixpkgs#mpremote nixpkgs#python3 -c experiment/lifecycle/ben
      'until mpremote connect "$DEV" repl --capture p08-run4.log; do sleep 0.5; done'
    ```
    Once the capture shows `Connected` and the screen says `COLD BOOT`, press A. Press A and HOME when the log asks, as in step 7, and leave with Ctrl-X after `END`. Do not press Ctrl-D in this capture: a soft reset would make it a soft run. A capture that holds two runs, or part of one, fails `run-bounded`, and one whose `BEGIN` does not say `power_on_run=1` is not the cold run.
-9. Correlate each run once the fixture has logged the end of its `owned` transfer. That record, `aborted`, arrives about 120 s after the `owned` scenario's first chunk, which is after the badge prints `END`. Wait for it, then correlate:
+
+   The PCF85063A keeps the time only while the LiPo or USB powers the badge. After a cut of both, even for a few seconds, it reports the time as unset, TLS refuses to run and the run skips `replace`, `raise` and `owned`. With the LiPo fitted, unplugging USB does not cut the power. So for the cold run: remove the LiPo, unplug USB for at least 5 s and plug it back in. At `COLD BOOT` press Ctrl-C, set the clock with `_zeniba_board.rtc_set("YYYY-MM-DD HH:MM:SS")` in UTC, and run `machine.reset()`. The badge shows `COLD BOOT` again, every counter and static starts from zero, and `BEGIN` reports `power_on_run=1`.
+9. Correlate each run once the fixture has logged the end of its `owned` transfer. That record, `aborted`, arrives about 120 s after the `owned` scenario's first chunk, which is after the badge prints `END`. The fixture notices the closed connection only if the badge still answers on the network. After the last run of a session, join the network again from the REPL, or the record takes up to 15 minutes. Wait for it, then correlate:
    ```sh
    RUN=$(sed -n 's/.* BEGIN run=\(p8[0-9a-f]*\) .*/\1/p' p08-run1.log)
    grep "\"$RUN-owned\"" p08-good.jsonl | grep -q '"aborted"' && \
