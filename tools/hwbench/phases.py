@@ -510,7 +510,11 @@ def bench_sh(ctx, *args):
     was = ctx.mux_running()
     dev = None
     if was:
+        if not ctx.badge().wait_connected(30.0):
+            raise StepError("no serial port for bench.sh")
         dev = ctx.badge().status().get("path")
+        if not dev:
+            raise StepError("the mux reports no port path")
         hwbench.mux_stop(ctx.session)
         time.sleep(0.5)
     env = dict(os.environ, BENCH=str(ctx.need_bench()), DEV=dev or os.environ.get("DEV", ""))
@@ -769,23 +773,26 @@ PHASES = {
              asks=("b2p_min_ms", "b2p_median_ms", "b2p_max_ms", "fps"), gates=("U05 button-to-pixel",)),
     ],
     "H3": [
+        Step("H3.00", "Back to stock firmware for bench install", action=lambda ctx: flash(ctx, "stock")),
         Step("H3.01", "Install the P08 provisioning on stock firmware (bench install)",
              action=lambda ctx: {"bench": bench_sh(ctx, "install").splitlines()[-1]}),
         Step("H3.02", "Fixture serving with its own log for P08", action=lambda ctx: fixture_start(ctx)),
         Step("H3.03", "Flash the P08 image", action=lambda ctx: flash(ctx, "p08")),
         Step("H3.04", "Soft run 1", "manual", action=lambda ctx: _p08_soft_start(ctx),
-             instruction="Watch the badge. When the screen shows PRESS A, press A once. When the log asks for "
-                         "HOME (about 12 s of a frozen screen during `long`), press HOME once. Film the replace "
-                         "part. Answer done after the badge prints END.",
+             instruction="Watch the badge for about 4 minutes. When the screen shows PRESS A, press A once, "
+                         "within 15 s. Later the clock stops advancing for up to 12 s: press HOME once while it is "
+                         "frozen. The agent also relays the console's ACTION lines. Answer done after the run ends.",
              screen="CLOCK, then PRESS A while the download pauses, then the clock again",
              expect=(("result", r"P08 .* RESULT PASS"), ("end", r"P08 .* END run=")), timeout=600.0,
              after=lambda ctx: _p08_export(ctx, "p08-run1"), gates=("P08 replace", "P08 controls")),
         Step("H3.05", "Soft run 2", "manual", action=lambda ctx: _p08_soft_start(ctx),
-             instruction="As run 1: A at PRESS A, HOME when asked. Answer done after END.",
+             instruction="As run 1: A within 15 s of PRESS A, HOME once while the clock is frozen. Answer done "
+                         "after the run ends.",
              expect=(("result", r"P08 .* RESULT PASS"), ("end", r"P08 .* END run=")), timeout=600.0,
              after=lambda ctx: _p08_export(ctx, "p08-run2")),
         Step("H3.06", "Soft run 3", "manual", action=lambda ctx: _p08_soft_start(ctx),
-             instruction="As run 1: A at PRESS A, HOME when asked. Answer done after END.",
+             instruction="As run 1: A within 15 s of PRESS A, HOME once while the clock is frozen. Answer done "
+                         "after the run ends.",
              expect=(("result", r"P08 .* RESULT PASS"), ("end", r"P08 .* END run=")), timeout=600.0,
              after=lambda ctx: _p08_export(ctx, "p08-run3")),
         Step("H3.07", "Cold run", "manual",
