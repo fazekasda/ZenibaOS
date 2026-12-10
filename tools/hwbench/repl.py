@@ -59,7 +59,7 @@ def _raw_result_done(text):
     Raises :class:`ReplError` when the stream starts with anything else
     than "OK" (an error report instead of a result).
     """
-    if text and not text.startswith("OK"):
+    if len(text) >= 2 and not text.startswith("OK"):
         raise ReplError(text, stdout="", stderr=text)
     first = text.find("\x04", 2)
     if first < 0:

@@ -44,7 +44,18 @@ class FakeBadge:
         self.banner = banner
         self.boot_text = "ZenibaOS: boot\r\n"
         self.app_running = False
-        self.namespace = {"machine": _Machine(self)}
+        machine = _Machine(self)
+        real_import = __builtins__["__import__"] if isinstance(__builtins__, dict) else __builtins__.__import__
+
+        def _import(name, *args, **kwargs):
+            # `import machine` on the badge gives the simulator's machine.
+            if name == "machine":
+                return machine
+            return real_import(name, *args, **kwargs)
+
+        builtins = dict(__builtins__ if isinstance(__builtins__, dict) else vars(__builtins__))
+        builtins["__import__"] = _import
+        self.namespace = {"machine": machine, "__builtins__": builtins}
         self._mode = "friendly"
         self._line = ""
         self._raw = bytearray()
