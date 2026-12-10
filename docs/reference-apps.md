@@ -282,9 +282,10 @@ The twenty-four cases, one line each, in run order:
 - minutely: a failed `open()` is reported as status -1 and the next try
   waits a minute;
 - minutely: at most `WAITING_MAX` = 4 waiting "next" requests, a fifth is
-  answered at once, and the list is cleared after each fetch;
-- minutely: a parked "next" is answered with LATEST before the 60 s IPC
-  timeout, after `NEXT_POLLS` = 11 polls of `POLL_MS` (about 55 s);
+  answered at once, the list is cleared after each fetch, and every waiter
+  got the fetch that ended after it parked;
+- minutely: a parked "next" is answered with LATEST after `NEXT_POLLS` = 11
+  polls, before the 60 s IPC timeout (not before 50 s, within 55 s);
 - minutely: the latest result over IPC as `{seq, status, t_mono,
   body_digest}`, and a waiting "next" ends with `PEER_GONE` after the
   worker stops;
@@ -303,7 +304,7 @@ The twenty-four cases, one line each, in run order:
   none after waking;
 - clock: redraws at once on EV_RESUMED, before its next tick.
 
-Twenty-two mutants (`experiment/refapps/test/refapps_mutants.py`), each a
+Twenty-four mutants (`experiment/refapps/test/refapps_mutants.py`), each a
 minimal edit that a check must catch:
 
 | Mutant | What it removes | Check that must fail |
@@ -321,6 +322,8 @@ minimal edit that a check must catch:
 | no cap on waiting requests | the `WAITING_MAX` cap | the fifth 'next' is answered at once, four wait |
 | waiting list never cleared | the reset of the waiting list in `finish()` | the waiting list is empty after the next fetch |
 | parked next never answered early | the `NEXT_POLLS` early reply in `tick()` | a parked next is answered within 55 s |
+| next answered at the next poll | NEXT_POLLS = 11 becomes 1 | a parked next is not answered before 50 s |
+| next answered a poll late | NEXT_POLLS = 11 becomes 12 | a parked next is answered within 55 s |
 | blank screen ignores HOME | waking on the HOME bit in `Blank.key()` | HOME wakes the blank screen and resumes the app |
 | wake press delivered to the app | the press consumption on the blank screen | the wake press is consumed |
 | step hook does not restore the backlight when the dark screen is left | the `dark` flag check in `slow_poll()` | the backlight is back on |
@@ -336,9 +339,9 @@ minimal edit that a check must catch:
 From a run on the build host, measured on the head of PR #26 (V1 closure), whose tree is squash-merged into `main` unchanged:
 
 ```
-91 checks
+94 checks
 refapps: ok
-mutants: 22 passed of 22
+mutants: 24 passed of 24
 refapps host tests: ok
 ```
 

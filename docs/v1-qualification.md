@@ -41,7 +41,7 @@ The reference apps are not frozen. Packages are discovered as folders under `/sy
 | workflow: the reboot starts the defaults | A reboot starts both saved defaults without further input |
 | workflow: Home holds the clock and opens the launcher | Home holds the clock and opens the launcher; the worker keeps running |
 | workflow: Processes shows both slots and stops the worker | Processes lists both slots and stops its worker through the shell |
-| Files: deleting a package stops its running worker first | A delete of the minutely package stops its running worker through the shell before the delete happens |
+| Files: deleting a package stops its running worker first | A delete of the minutely package stops its running worker through the shell before the delete happens, and the worker slot is already free when the first file is removed |
 | workflow: Files deletes the minutely package | Files deletes the minutely package from the volume |
 | workflow: the next boot starts the clock alone | The next boot starts the clock alone, with no worker |
 | workflow: an interrupted copy breaks the clock | An interrupted copy of the clock package breaks the foreground |
@@ -60,6 +60,7 @@ The mutants in `experiment/candidate/test/candidate_mutants.py` each break one r
 | U02 claims Home without opening the launcher | The launcher opening in U02's home hook | `Home opens the launcher with the clock held` |
 | deleting a package keeps it as the saved worker | The `clear_selection()` call on package delete | `the saved worker is cleared` |
 | Files deletes without stopping the package | The stop-before-delete call in `zeniba_files.py` | `the running worker was stopped through the shell before the delete` |
+| Files removes the folder before stopping the package | The stop-before-delete order in `zeniba_files.py`: the folder removal moves ahead of the stop call | `the worker slot was already free when the first file was removed` |
 | a foreground that fails is not reported | The shell's report of a failed foreground | `the broken clock returns to the launcher with the reason` |
 
 ### Results
@@ -67,13 +68,13 @@ The mutants in `experiment/candidate/test/candidate_mutants.py` each break one r
 From a run on the build host, 10 December 2026, measured on the head of PR #26 (V1 closure), whose tree is squash-merged into `main` unchanged:
 
 ```text
-73 checks
+74 checks
 candidate: ok
-mutants: 9 passed of 9
+mutants: 10 passed of 10
 candidate host tests: ok
 ```
 
-Each of the nine mutants fails its designated check, so all nine `ok   mutant` lines appear in the log.
+Each of the ten mutants fails its designated check, so all ten `ok   mutant` lines appear in the log.
 
 ## Image audit
 
