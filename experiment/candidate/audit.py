@@ -19,7 +19,7 @@ that each freeze a part of the same extensions:
     added up, within SLACK bytes, so it adds nothing they do not;
   * the reference apps the bench installs: each Python file compiles, the
     worker's app.json names its entry and service, and their sha256 digests
-    are recorded.
+    are pinned: the audit fails if a file's digest differs from APP_SHA256.
 
 Writes report.txt, memory.txt, apps.txt, layout.txt and picotool.txt to
 --out. Any failed check exits 1.

@@ -41,7 +41,7 @@ The reference apps are not frozen. Packages are discovered as folders under `/sy
 | workflow: Boot apps saves clock and minutely | Boot apps saves the clock as foreground and minutely as worker |
 | workflow: the reboot starts the defaults | A reboot starts both saved defaults without further input |
 | workflow: Home holds the clock and opens the launcher | Home holds the clock and opens the launcher; the worker keeps running |
-| workflow: Processes shows both slots and the worker stop | Processes lists both slots and stops its worker through the shell |
+| workflow: Processes shows both slots and stops the worker | Processes lists both slots and stops its worker through the shell |
 | workflow: Files deletes the minutely package | Files deletes the minutely package from the volume |
 | workflow: the next boot starts the clock alone | The next boot starts the clock alone, with no worker |
 | workflow: an interrupted copy breaks the clock | An interrupted copy of the clock package breaks the foreground |

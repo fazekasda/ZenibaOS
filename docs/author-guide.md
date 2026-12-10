@@ -19,7 +19,7 @@ The smallest package is a folder with a single `main.py`. That makes it a foregr
 | `service` | Name the worker registers with [`zeniba_ipc`](ipc.md): 1 to 16 characters of `a`-`z`, `0`-`9`, `_`, `-` and `.`, starting with a letter. Needs `worker`. | No service |
 | `display` | One display layout, or a list of 1 to 4. The foreground runs if any layout matches the badge. | No requirement |
 
-Limits, read from `experiment/packages/zeniba_packages.py` at commit `cc4142d`:
+Limits, read from `experiment/packages/zeniba_packages.py` on `main` at `5e7ad45`:
 
 | Limit | Value |
 | --- | --- |
@@ -66,7 +66,7 @@ The IPC callbacks are covered in [Services between apps](#services-between-apps-
 
 HOME is the shell's event and is never delivered to an app.
 
-Each instance queues at most eight events. `post_event` returns `Full` beyond that. A long callback delays everything else of that app, because the dispatcher runs one callback at a time.
+Each instance holds at most eight pending events (`EVENT_QUEUE_DEPTH = 8` in `firmware/src/supervisor/mod.rs`). A ninth event is refused with `FULL` (-5) and dropped. A long callback delays everything else of that app, because the dispatcher runs one callback at a time.
 
 ## Imports and files
 
@@ -93,7 +93,7 @@ The built-ins an app uses are `_zeniba` (timers, operations, package files), `_z
 | --- | --- |
 | `fill(x, y, w, h, color)`, `text(x, y, s, scale, color)` | Draw into the 160 × 120 RGB565 framebuffer |
 | `present(vsync=False)` | `0`, or `1` while a frame is still pending or on the wire |
-| `rtc()` | PCF85063A status: 0 ok, 1 unset, 2 invalid, 3 I/O error, 4 not initialised |
+| `rtc()` | `(status, time)`: the PCF85063A status, 0 ok, 1 unset, 2 invalid, 3 I/O error, 4 not initialised, and a time tuple `(year, month, day, hour, minute, second, weekday)` |
 | `rgb(r, g, b)` | Helper |
 | `WIDTH`, `HEIGHT` | The framebuffer size, 160 and 120 |
 ## Example: the clock
@@ -212,7 +212,7 @@ Running the worker and this client needs `wifi.json` naming the network, `/syste
 
 ## Services between apps (zeniba_ipc)
 
-Apps talk through the built-in module `zeniba_ipc`. Every call acts on the instance whose callback is running and raises `RuntimeError` outside a callback. Calls and results, read from [IPC](ipc.md) and `firmware/runtime/zeniba_ipc.h` at commit `da008b5`:
+Apps talk through the built-in module `zeniba_ipc`. Every call acts on the instance whose callback is running and raises `RuntimeError` outside a callback. Calls and results, read from [IPC](ipc.md) and `firmware/runtime/zeniba_ipc.h` on `main` at `5e7ad45`:
 
 | Call | Result |
 | --- | --- |
@@ -234,7 +234,7 @@ Statuses are module constants. Every failure code is negative:
 | `TIMEOUT` | -4 | No reply before the deadline |
 | `PEER_GONE` | -5 | The server stopped or unregistered first |
 
-Limits, from `firmware/runtime/zeniba_ipc.h` at commit `da008b5`:
+Limits, from `firmware/runtime/zeniba_ipc.h` on `main` at `5e7ad45`:
 
 | Constant | Value | What it bounds |
 | --- | --- | --- |
@@ -264,7 +264,7 @@ A worker sees only its own module cache, so system code hands it the network in 
 2. System code puts a `Facade` into the worker's module cache as `zeniba_net`.
 3. The module posts `EV_NET` (`0x4E10`) to that worker generation. The worker must not touch the network before the event arrives.
 
-The facade, from `experiment/refapps/zeniba_netapi.py` at commit `da008b5`:
+The facade, from `experiment/refapps/zeniba_netapi.py` on `main` at `5e7ad45`:
 
 | Call | Result |
 | --- | --- |
@@ -275,7 +275,7 @@ The facade, from `experiment/refapps/zeniba_netapi.py` at commit `da008b5`:
 
 A transfer is read with `readinto()` on `EV_READABLE` (`0x4E01`), finished with `result()` on `EV_END` (`0x4E02`), and closed with `close()`. The events the service posts to the owner are `EV_NET` `0x4E10`, `EV_READABLE` `0x4E01` (transfer ID) and `EV_END` `0x4E02` (transfer ID in bits 15 to 0, terminal code in bits 23 to 16).
 
-The limits, from `experiment/network-service/zeniba_net.py` and `zeniba_netapi.py` at commit `da008b5`: at most 2 transfers at once in total and 2 per app, URLs up to 256 bytes, a 1,024-byte buffer per transfer, and an overall deadline of 60,000 ms and an idle deadline of 15,000 ms by default.
+The limits, from `experiment/network-service/zeniba_net.py` and `zeniba_netapi.py` on `main` at `5e7ad45`: at most 2 transfers at once in total and 2 per app, URLs up to 256 bytes, a 1,024-byte buffer per transfer, and an overall deadline of 60,000 ms and an idle deadline of 15,000 ms by default.
 
 Every transfer ends exactly once with one terminal code:
 
@@ -305,7 +305,7 @@ HTTPS validates the server's chain against the trust anchor `/system/ca.der`, a 
 
 ## When an app fails
 
-A foreground that stops for any reason other than replacement returns the wearer to the launcher with the reason. The launcher texts, from [launcher.md](launcher.md) at commit `2a4bc45`:
+A foreground that stops for any reason other than replacement returns the wearer to the launcher with the reason. The launcher texts, from [launcher.md](launcher.md) on `main` at `5e7ad45`:
 
 | What happened | What the wearer sees |
 | --- | --- |
@@ -321,7 +321,7 @@ The line number is the innermost traceback line the adapter reports. The badge n
 
 A foreground starts the worker of its own package with `_zeniba.spawn_worker(3)`, the constant `OWNED_REF` (`OWNED_REF = 3` in `experiment/launcher/zeniba_shell.py`). Before each launch the shell points `OWNED_REF` at that package's own worker entry, and the supervisor records the foreground as the owner, which `_zeniba.owner(WORKER)` reports. The supervisor stops an owned worker with its owner: replacing or stopping the foreground ends the worker. A worker the system spawned at boot is independent and survives foreground changes.
 
-The results, from `firmware/runtime/zeniba_supervisor.h` at commit `2a4bc45`:
+The results, from `firmware/runtime/zeniba_supervisor.h` on `main` at `5e7ad45`:
 
 | Name | Value | Meaning |
 | --- | --- | --- |
@@ -365,7 +365,7 @@ A guest can start only its own package's worker. References 1 and 2 name an empt
 | SRAM and PSRAM peaks | not measured | not measured |
 | Battery current | not measured | not measured |
 
-The design limits are constants read from the commits named in the earlier sections of this guide. The image figures come from the candidate audit, `nix build .#checks.x86_64-linux.tufty2350-v1-candidate`, at commit `2a4bc45`; no badge has run the candidate. The [V1 bench procedure](v1-bench.md) describes how the `not measured` rows will be measured.
+The design limits are constants read from the `main` base named in the earlier sections of this guide. The image figures come from the candidate audit, `nix build .#checks.x86_64-linux.tufty2350-v1-candidate`, for the candidate image `2b9b1f74…` (see [v1-qualification.md](v1-qualification.md)); no badge has run the candidate. The [V1 bench procedure](v1-bench.md) describes how the `not measured` rows will be measured.
 
 ## Recovery
 
