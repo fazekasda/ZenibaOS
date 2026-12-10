@@ -323,8 +323,12 @@ def case_worker_waiters():
     # "next" from PEEK never reaches the worker: the cap is exercised by
     # calling on_request directly with a stub that records the replies.
     # The presses come after 12 s so their 60 s timeouts land after the
-    # next fetch (about 65 s, POLL_MS = 5000), and the list is cleared by
-    # the real fetch rather than by the timeouts.
+    # next fetch, and the list is cleared by the real fetch rather than by
+    # the timeouts or by tick()'s early reply. The presses wait five more
+    # seconds: they park at three polls, so the early reply needs 11 polls
+    # and lands at about 70 s, after the fetch (about 65 s) and its clear.
+    # The run ends at about 67 s, between the fetch's clear and the early
+    # reply, so the check sees the fetch's clear and not tick()'s rebuild.
     run(sh, 12000)
     w = worker_mod()
     calls = []
@@ -343,12 +347,13 @@ def case_worker_waiters():
     finally:
         w.ipc = real_ipc
     del w.S["waiting"][:]
+    run(sh, 5000)
     out = z.modules(FG)["main"].OUT
     n0 = len(out)
     for _ in range(4):
         press(sh, B)
         run(sh, 50)
-    long_run(sh, 56000)
+    long_run(sh, 50000)
     check(w.S["waiting"] == [], "the waiting list is empty after the next fetch (%r)" % (w.S["waiting"],))
     check(len(out) == n0 + 4 and all(st == 0 for st, _ in out[n0:]),
           "each waiting request got exactly one OK reply (%d)" % (len(out) - n0,))
@@ -356,20 +361,20 @@ def case_worker_waiters():
 
 def case_worker_next_before_timeout():
     h.case("minutely: a parked 'next' is answered with LATEST before the 60 s IPC timeout")
-    # A slow server ends the fetch with ERR_TIMEOUT at about 91 s, past the
-    # 60 s IPC timeout. The parked "next" must be answered from LATEST by
-    # tick() at 55 s, before the request can time out.
-    sh = boot_minutely(selection=("peek", "minutely"), delay_ms=90000)
-    run(sh, 3000)  # the first fetch is in flight
+    # A "next" sent just after a fetch ended would wait for the following
+    # fetch, which starts about 65 s later: past the 60 s IPC timeout.
+    # tick() answers it from LATEST after NEXT_POLLS polls (55 s).
+    sh = boot_minutely(selection=("peek", "minutely"))
+    run(sh, 2000)  # the first fetch has ended
     w = worker_mod()
     out = z.modules(FG)["main"].OUT
-    press(sh, B)  # a "next" with a 60 s timeout, parked while the fetch runs
+    check(w.LATEST["seq"] >= 1 and w.S["t"] is None, "the first fetch has ended (%r)" % (w.LATEST,))
+    press(sh, B)
     run(sh, 50)
     n0 = len(out)
-    timeouts = z.stats()["ipc"][ipc._TIMEOUTS]
-    check(len(w.S["waiting"]) == 1, "the 'next' is parked while the fetch is in flight (%r)" % (w.S["waiting"],))
+    check(len(w.S["waiting"]) == 1, "the 'next' is parked (%r)" % (w.S["waiting"],))
     long_run(sh, 58000)
-    check(len(out) >= n0 + 1 and out[n0][0] == 0 and z.stats()["ipc"][ipc._TIMEOUTS] == timeouts,
+    check(len(out) >= n0 + 1 and out[n0][0] == 0,
           "a parked next is answered within 55 s (%r)" % (out[n0:],))
 
 

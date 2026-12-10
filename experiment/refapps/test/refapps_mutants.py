@@ -58,7 +58,7 @@ MUTANTS = (
      "the waiting list is empty after the next fetch",
      "apps/minutely/worker.py"),
     ("parked next never answered early",
-     [("        if time.ticks_diff(now, parked_at) >= NEXT_MAX_MS:\n", "        if False:\n")],
+     [("        if S[\"ticks\"] - parked_at >= NEXT_POLLS:\n", "        if False:\n")],
      "a parked next is answered within 55 s",
      "apps/minutely/worker.py"),
     ("blank screen ignores HOME",

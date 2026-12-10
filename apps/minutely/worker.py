@@ -4,9 +4,8 @@
 # monotonic minute through the zeniba_net facade, missed minutes coalesced
 # into one request, and the latest result served over zeniba_ipc as
 # service "minutely". A parked "next" is answered when the next fetch ends
-# or after NEXT_MAX_MS, whichever comes first (docs/reference-apps.md).
+# or after NEXT_POLLS polls, whichever comes first (docs/reference-apps.md).
 import _zeniba as z
-import time
 import zeniba_ipc as ipc
 
 EV_NET = 0x4E10  # zeniba_netapi: the facade is in this instance's cache
@@ -16,11 +15,11 @@ URL = "https://example.com/"
 PERIOD_MS = 60000
 POLL_MS = 5000
 WAITING_MAX = 4
-NEXT_MAX_MS = 55000  # answer a parked "next" before the 60 s IPC timeout cap
+NEXT_POLLS = 11  # answer a parked "next" after 11 polls (55 s), before the 60 s IPC timeout cap
 
-# "waiting" holds (rid, parked_at) pairs: the request id and the ticks_ms
-# when the "next" parked.
-S = {"net": None, "t": None, "last": None, "digest": 0, "size": 0, "waiting": []}
+# "waiting" holds (rid, parked_ticks) pairs: the request id and the poll
+# count when the "next" parked.
+S = {"net": None, "t": None, "last": None, "digest": 0, "size": 0, "waiting": [], "ticks": 0}
 LATEST = {"seq": 0, "status": -1, "t_mono": 0, "body_digest": ""}
 STARTS = []  # t_mono of every request start, for the fixtures
 
@@ -77,18 +76,19 @@ def finish(status, now):
 
 def on_request(ctx, rid, value):
     if value == "next" and len(S["waiting"]) < WAITING_MAX:
-        S["waiting"].append((rid, time.ticks_ms()))
+        S["waiting"].append((rid, S["ticks"]))
     else:
         ipc.reply(rid, dict(LATEST))
 
 
 def tick(ctx, h):
     # Answer waiters parked long enough to hit the IPC timeout before the
-    # next fetch even starts.
-    now = time.ticks_ms()
+    # next fetch even starts. The count is polls, virtual in the fixture
+    # and real on the badge, so the early reply is testable.
+    S["ticks"] += 1
     parked, S["waiting"] = S["waiting"], []
     for rid, parked_at in parked:
-        if time.ticks_diff(now, parked_at) >= NEXT_MAX_MS:
+        if S["ticks"] - parked_at >= NEXT_POLLS:
             ipc.reply(rid, dict(LATEST))
         else:
             S["waiting"].append((rid, parked_at))
