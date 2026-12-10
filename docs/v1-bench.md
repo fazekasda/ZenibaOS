@@ -2,7 +2,7 @@
 
 Nothing on this page has been run. No hardware operation was performed for U05. Each run needs the maintainer's explicit request for that badge, a backup of its files first, and a separate evidence PR that records the board, the candidate commit and image digest, the setup, expected and observed behavior, and traces with credentials removed.
 
-The candidate's identity, digests and host evidence are in [V1 qualification](v1-qualification.md). The runs below turn its open hardware gates into recorded runs. The commands and digests here refer to the candidate image with UF2 SHA-256 `608c9f1802d48602e79f89ded791aae4b9502dd3b17959ffbc1af4cc957ab138`. See [V1 qualification](v1-qualification.md) for its identification.
+The candidate's identity, digests and host evidence are in [V1 qualification](v1-qualification.md). The runs below turn its open hardware gates into recorded runs. The commands and digests here refer to the candidate image with UF2 SHA-256 `ebd3ddc000666528e9f3d9fdeeabdef0a383bbad6e184f2dcb64a2553c3e2dfb`. See [V1 qualification](v1-qualification.md) for its identification.
 
 ## Before any run
 
@@ -11,13 +11,13 @@ The candidate's identity, digests and host evidence are in [V1 qualification](v1
    nix build .#tufty2350-v1-candidate
    sha256sum result/zenibaos-v1-candidate.uf2
    ```
-   The digest is `608c9f1802d48602e79f89ded791aae4b9502dd3b17959ffbc1af4cc957ab138`, the same as in the [candidate table](v1-qualification.md#the-candidate). Record the digest you get.
+   The digest is `ebd3ddc000666528e9f3d9fdeeabdef0a383bbad6e184f2dcb64a2553c3e2dfb`, the same as in the [candidate table](v1-qualification.md#the-candidate). Record the digest you get.
 2. Build the audit and record its `memory.txt` and `apps.txt`:
    ```sh
    nix build .#checks.x86_64-linux.tufty2350-v1-candidate -o v1-audit
    cat v1-audit/memory.txt v1-audit/apps.txt
    ```
-   The audit runs 35 checks and pins the three reference app digests (`APP_SHA256` in `experiment/candidate/audit.py`) and records them in `apps.txt`. The audit also checks that the P08 gate modules are still frozen in the image, so the repeat below can run on it.
+   The audit runs 36 checks and pins the three reference app digests (`APP_SHA256` in `experiment/candidate/audit.py`) and records them in `apps.txt`. The audit also checks that the P08 gate modules are still frozen in the image, so the repeat below can run on it.
 3. Back up the badge as in [board services](board-services.md#1-back-up-the-badge), then record the private volume with `bench record` as in [the lifecycle gate](lifecycle-gate.md#bench-procedure). `record` writes `root-before.txt`, copies every root entry and reads each copy back, and once complete it refuses to run again.
 4. Flash: hold HOME (BOOT), press RESET and copy `result/zenibaos-v1-candidate.uf2` to the `RP2350` drive. The candidate boots the shell directly; the `COLD BOOT` screen belongs to the P08 image's own `main.py` and does not appear here.
 5. On a badge that last ran stock 3.x firmware, open Storage and recovery (launcher row 910), choose Format settings volume and confirm. The candidate leaves a stock LittleFS volume [unmounted](storage.md#boot-mount), and the confirmation screen erases only after three presses of B, as described in [the launcher](launcher.md#screens). Until the format, Boot apps reports `Not saved` and `bench install` has no volume to write. After this format, the owner's stock files come back from the board backup taken in step 3 ([board services](board-services.md#1-back-up-the-badge)), reflashed with the stock firmware, not through `bench restore`, which would stop at its `root-before.txt` comparison. Record that the format was done.

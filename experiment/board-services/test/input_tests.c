@@ -716,8 +716,28 @@ static void test_shared_dispatch_keeps_tap(void) {
     CHECKF(stats.presses == presses_before + 1, "presses %u", stats.presses);
 }
 
+// HF1: the button handler acknowledges only the button pins' edges, so a
+// pending edge on some other pin -- one MicroPython (or the display TE
+// interrupt) has an IRQ object for -- survives input_gpio_irq() untouched.
+static void test_button_irq_leaves_other_pins(void) {
+    reset_with_foreign();
+    // Pin 8 is not a button pin (buttons are 6,7,9,10,11,22). Give it an
+    // enabled IRQ object and a pending falling edge, as set_pin() would for
+    // any pin with edges armed.
+    const uint other = 8;
+    gpio_set_irq_enabled(other, BUTTON_EDGES, true);
+    set_pin(other, false);
+    uint32_t latched = hw.latch[other];
+    CHECK(latched != 0);
+    // Run only the button handler, not the shared dispatch that would also
+    // run MicroPython's handler.
+    input_gpio_irq();
+    CHECK(hw.latch[other] == latched);
+}
+
 int main(void) {
     test_shared_dispatch_keeps_tap();
+    test_button_irq_leaves_other_pins();
     test_stable_home();
     test_latch_taken_by_poll();
     test_review_race();

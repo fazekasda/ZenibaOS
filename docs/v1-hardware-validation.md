@@ -8,10 +8,12 @@ Session 1 (10 December 2026) ran H0 to H5; its results and findings are in [evid
 
 | Item | Value |
 | --- | --- |
-| Candidate | `tufty2350-v1-candidate`, UF2 sha256 `608c9f1802d48602e79f89ded791aae4b9502dd3b17959ffbc1af4cc957ab138`, built from `main` at `9b4b603` ([V1 qualification](v1-qualification.md#the-candidate)) |
-| P08 image | `tufty2350-p08-lifecycle`, UF2 sha256 `1a85531d21455f3eaaac845a2d8d22a38a8716f6c060b94013aad91ca59acf66` |
-| Board test image | `tufty2350-boardtest`, UF2 sha256 `c9858f2f07999ed731990ce5abb443db5ef5d671de595d7039faa5d9fdd91e91` |
+| Candidate | `tufty2350-v1-candidate`, UF2 sha256 `ebd3ddc000666528e9f3d9fdeeabdef0a383bbad6e184f2dcb64a2553c3e2dfb`, built from `v1/hw-validation` at `19ebbf8`, which adds fixes HF1 to HF4; see [hardware fixes](v1-hardware-fixes.md) and [V1 qualification](v1-qualification.md#the-candidate) |
+| P08 image | `tufty2350-p08-lifecycle`, UF2 sha256 `1bc5595cbf13e4e79c9dc417f1a2c68f178e4cdd2207a506770bd712ef3faae8` |
+| Board test image | `tufty2350-boardtest`, UF2 sha256 `246d18b17ef1bc8ed954f2fcff33f954af6f3b7914c73a5a8c431df019f54331` |
 | Stock firmware for restore | `tufty2350-reference` (`tufty2350-reference.uf2`, sha256 `f122e00d79a3d070e8f0579f63c79684aa02bcd6a87b77583e92bba6af99e6bc`) and its `with-filesystem` variant |
+
+Session 1 ran the earlier candidate, UF2 sha256 `608c9f18…ab138`, built from `main` at `9b4b603`; its evidence records those digests.
 
 Scope, as the maintainer chose on 10 December 2026: the board check, the P08 gate, the candidate's wearer workflow, U05's measurements and every per-task item that can run on the candidate image. The per-task experiment images (P04, P05, P07, S02 to S06) are flashed afterwards only for items the candidate runs leave open.
 

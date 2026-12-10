@@ -301,7 +301,7 @@ Every transfer ends exactly once with one terminal code:
 
 Codes 14 to 16 send no event, because the owner either caused the end or no longer exists. Every other code sends exactly one `EV_END`.
 
-HTTPS validates the server's chain against the trust anchor `/system/ca.der`, a DER certificate of at most 4,096 bytes that the shell reads when the network starts. Wi-Fi comes from `wifi.json` on the same drive; with no `wifi.json` the shell still creates the network service with the link off. The badge clock must read 2025 or later, or a transfer ends with code 1 and sends nothing. The service sends each request at most once: it never reconnects, resends, follows a redirect or reopens a transfer after a failure, so any retry is the app's decision. The facade is a cooperative interface, not an isolation boundary. [Network service](network-service.md) and [reference apps](reference-apps.md) cover the rest.
+HTTPS validates the server's chain against the trust anchor `/system/ca.der`, a DER certificate of at most 4,096 bytes that the shell reads when the network starts. The response must carry one `Content-Length` value (repeated headers must agree), on HTTP/1.0 or HTTP/1.1, or `Transfer-Encoding: chunked` alone on an HTTP/1.1 status line; any other transfer coding, both headers together, or neither header ends the transfer with code 10 (`protocol`). Wi-Fi comes from `wifi.json` on the same drive; with no `wifi.json` the shell still creates the network service with the link off. The badge clock must read 2025 or later, or a transfer ends with code 1 and sends nothing. The service sends each request at most once: it never reconnects, resends, follows a redirect or reopens a transfer after a failure, so any retry is the app's decision. The facade is a cooperative interface, not an isolation boundary. [Network service](network-service.md) and [reference apps](reference-apps.md) cover the rest.
 
 ## When an app fails
 
@@ -356,7 +356,7 @@ A guest can start only its own package's worker. References 1 and 2 name an empt
 | Network buffer per transfer | 1,024 bytes | design limit |
 | Network deadlines | 60,000 ms overall, 15,000 ms idle | design limit |
 | Trust anchor `/system/ca.der` | 4,096 bytes | design limit |
-| Firmware partition use | 1,579,368 bytes used, 517,784 bytes free | image figure |
+| Firmware partition use | 1,582,192 bytes used, 514,960 bytes free | image figure |
 | Static SRAM | 229,976 bytes | image figure |
 | Button-to-pixel latency | not measured | not measured |
 | Callback duration | not measured | not measured |
@@ -365,7 +365,7 @@ A guest can start only its own package's worker. References 1 and 2 name an empt
 | SRAM and PSRAM peaks | not measured | not measured |
 | Battery current | not measured | not measured |
 
-The design limits are constants read from the `main` base named in the earlier sections of this guide. The image figures come from the candidate audit, `nix build .#checks.x86_64-linux.tufty2350-v1-candidate`, for the candidate image `608c9f18…` (see [v1-qualification.md](v1-qualification.md)); no badge has run the candidate. The [V1 bench procedure](v1-bench.md) describes how the `not measured` rows will be measured.
+The design limits are constants read from the `main` base named in the earlier sections of this guide. The image figures come from the candidate audit, `nix build .#checks.x86_64-linux.tufty2350-v1-candidate`, for the candidate image `ebd3ddc0…` (see [v1-qualification.md](v1-qualification.md)); no badge has run the candidate. The [V1 bench procedure](v1-bench.md) describes how the `not measured` rows will be measured.
 
 ## Recovery
 

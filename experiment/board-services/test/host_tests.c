@@ -1114,6 +1114,9 @@ static void test_rtc_clock_sync(void) {
     a = (fake_aon_t){year2021, true, true, 0};
     CHECK(zb_rtc_sync_aon(&gbus, &aon) == ZB_CLOCK_UNSET);
     CHECK(memcmp(before, g.regs, sizeof before) == 0 && g.last_write_len == 1);
+    // The fake refuses before touching the timer, so it still holds 2021
+    // and runs; this pins the fake's contract that case (g) relies on.
+    CHECK(a.now == year2021 && a.running);
 
     // (h) Boundary: exactly ZB_CLOCK_MIN_UNIX_S is KEPT, one second less is
     // COPIED from a valid chip.

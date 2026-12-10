@@ -75,6 +75,10 @@ class BadgeTest(unittest.TestCase):
         self.assertEqual(self.badge.run(code), "2450\n")
 
     def test_find_and_expect(self):
+        # Safe to mark after interrupt(): it returns only once the badge's
+        # reply, newline included, and its prompt are flushed, so nothing
+        # unflushed is left to merge with the emitted line.
+        self.assertTrue(self.badge.interrupt())
         off = self.badge.mark("emit")
         self.fake.emit("ZenibaOS: hello world\r\n")
         line = self.badge.expect(r"hello (\w+)", 2, since=off)
@@ -106,6 +110,19 @@ class BadgeTest(unittest.TestCase):
         self.fake.disconnect()
         with self.assertRaises((repl.ReplTimeout, OSError)):
             self.badge.exec("print(1)", timeout=1)
+
+
+class FreshPromptTest(unittest.TestCase):
+    def test_stale_prompt_without_newline(self):
+        self.assertFalse(repl._fresh_prompt(">>> "))
+        self.assertFalse(repl._fresh_prompt(""))
+        self.assertFalse(repl._fresh_prompt("\r\n>>> x"))
+
+    def test_reply_with_newline_before_prompt(self):
+        self.assertTrue(repl._fresh_prompt("\r\n>>> "))
+        self.assertTrue(
+            repl._fresh_prompt("Traceback...\r\nKeyboardInterrupt: \r\n>>> "))
+        self.assertTrue(repl._fresh_prompt(">>> \r\n>>> "))
 
 
 if __name__ == "__main__":

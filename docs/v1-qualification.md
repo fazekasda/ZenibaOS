@@ -6,16 +6,16 @@ No hardware operation was performed for U05: no badge was flashed, run or measur
 
 ## The candidate
 
-The candidate is identified by its UF2 SHA-256 below. Built on the head of PR #26 (V1 closure), whose tree is squash-merged into `main` unchanged; the audit records the image digest, and it matches the value below.
+The candidate is identified by its UF2 SHA-256 below. It was rebuilt on 10 December 2026 from `v1/hw-validation` at `19ebbf8`, which is `main`'s V1 candidate plus the four hardware fixes HF1 to HF4 from session 1 ([hardware fixes](v1-hardware-fixes.md)); the audit records the image digest, and it matches the value below.
 
 | Item | Value |
 | --- | --- |
 | Package | `tufty2350-v1-candidate` |
-| UF2 sha256 | `608c9f1802d48602e79f89ded791aae4b9502dd3b17959ffbc1af4cc957ab138` |
-| UF2 size | 3,159,552 bytes |
+| UF2 sha256 | `ebd3ddc000666528e9f3d9fdeeabdef0a383bbad6e184f2dcb64a2553c3e2dfb` |
+| UF2 size | 3,165,184 bytes |
 | Board name string | `Pimoroni Tufty 2350 (ZenibaOS V1 candidate)` |
-| `zeniba_shell.py` sha256 | `a1b2ed87765ae3823bc8abd941d9cbd1ee42a9a09773aaaeb274eefd29016506` |
-| U01 base image sha256 | `c4b0168ccfb84ce500cefcf32614fe2af21ae47a8a209235492c72ae04ae5589` |
+| `zeniba_shell.py` sha256 | `5e0d94bfc8d25aad87997999ccdbfcf1bcc7c566f709d1b2efe200f39a5f727f` |
+| U01 base image sha256 | `f165fcf4c92572a59097ed88854f402e5a424dffcc1f3d89719d1d5d24a780df` |
 | Frozen extension `zeniba_procman` (U02) | `experiment/procman/zeniba_procman.py` |
 | Frozen extension `zeniba_prefs` (U03) | `experiment/setup/zeniba_prefs.py` |
 | Frozen extension `zeniba_files` (U03) | `experiment/setup/zeniba_files.py` |
@@ -66,10 +66,10 @@ The mutants in `experiment/candidate/test/candidate_mutants.py` each break one r
 
 ### Results
 
-From a run on the build host, 10 December 2026, measured on the head of PR #26 (V1 closure), whose tree is squash-merged into `main` unchanged:
+From a run on the build host, 10 December 2026, on `v1/hw-validation` at `19ebbf8`:
 
 ```text
-74 checks
+80 checks
 candidate: ok
 mutants: 10 passed of 10
 candidate host tests: ok
@@ -91,11 +91,11 @@ Each of the ten mutants fails its designated check, so all ten `ok   mutant` lin
 
 | Quantity | U01 | Candidate | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,566,116 B | 1,579,368 B | +13,252 B |
-| Firmware partition free | 531,036 B | 517,784 B | -13,252 B |
+| Firmware partition use | 1,568,932 B | 1,582,192 B | +13,260 B |
+| Firmware partition free | 528,220 B | 514,960 B | -13,260 B |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
-The task growth line records each task image's growth over U01 and their sum: `u02=+2260 u03=+8368 u04=+2592 sum=+13220`. The candidate's +13,252 B is that sum within 256 bytes, so the candidate adds no growth the per-task images did not already carry.
+The task growth line records each task image's growth over U01 and their sum: `u02=+2260 u03=+8368 u04=+2592 sum=+13220`. The candidate's +13,260 B is that sum within 256 bytes, so the candidate adds no growth the per-task images did not already carry.
 
 The P08 gate modules `zeniba_p08`, `zeniba_p08_apps` and `zeniba_p08_trace` are still frozen in the image, with all of their string constants in the ELF (183, 14 and 69 respectively), so the bench can repeat P08 on this image.
 
