@@ -417,9 +417,17 @@ class EjectTest(unittest.TestCase):
             ("udisksctl", "info"): info_err,
             ("udisksctl", "power-off"): power_err,
         })
-        with unittest.mock.patch("os.path.exists", return_value=True):
+        with unittest.mock.patch("os.path.exists", return_value=True), \
+                unittest.mock.patch.object(devices, "medium_present", return_value=True):
             with self.assertRaises(RuntimeError):
                 devices.eject("/dev/sdb", run)
+
+    def test_dropped_medium_counts_as_ejected(self):
+        err = subprocess.CalledProcessError(1, ["udisksctl"], "", "gone")
+        run = FakeRun({("udisksctl", "info"): err, ("udisksctl", "power-off"): err})
+        with unittest.mock.patch("os.path.exists", return_value=True), \
+                unittest.mock.patch.object(devices, "medium_present", return_value=False):
+            self.assertEqual(devices.eject("/dev/sdb", run), "gone")
 
 
 class WaitForTest(unittest.TestCase):

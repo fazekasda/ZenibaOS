@@ -294,6 +294,13 @@ def run_one(ctx, step, resumed=None):
         _record(ctx, step, "fail", observed=str(e), data=data, started=started,
                 checks=_checks(ctx, step, offset, time.monotonic()))
         return EXIT_FAIL
+    except Exception as e:  # noqa: BLE001 - a bench bug must still leave a record
+        import traceback
+
+        tb = traceback.format_exc().strip().splitlines()
+        _record(ctx, step, "fail", observed="%s: %s" % (type(e).__name__, e),
+                data=dict(data, traceback=tb[-6:]), started=started)
+        return EXIT_FAIL
     if step.kind == "manual" and not resumed:
         ctx.session.set_state({
             "phase": step.phase,

@@ -476,11 +476,23 @@ def h1_drive_backup(ctx):
     vol = public_volume(ctx, timeout=5.0)
     mnt = d.mount(vol["path"])
     dst = bench_file(ctx, "tufty-drive")
-    if dst.exists():
-        raise StepError("%s exists; the drive backup runs once" % dst)
-    digests = d.copy_tree(mnt, str(dst))
-    write_private(bench_file(ctx, "tufty-drive.sha256"),
-                  "".join("%s  %s\n" % (v, k) for k, v in sorted(digests.items())))
+    listing = bench_file(ctx, "tufty-drive.sha256")
+    if listing.exists():
+        # A backup from an earlier attempt: check it against the drive.
+        digests = d.tree_digests(mnt)
+        if listing.read_text() != "".join("%s  %s\n" % (v, k) for k, v in sorted(digests.items())):
+            raise StepError("the drive differs from the backup in %s" % dst)
+    else:
+        if dst.exists():
+            shutil.rmtree(dst)
+        old = os.umask(0o077)
+        try:
+            digests = d.copy_tree(mnt, str(dst))
+        finally:
+            os.umask(old)
+        if d.tree_digests(str(dst)) != digests:
+            raise StepError("the backup copy does not read back")
+        write_private(listing, "".join("%s  %s\n" % (v, k) for k, v in sorted(digests.items())))
     listing = "".join("%s  %s\n" % (v, k) for k, v in sorted(digests.items()))
     p = ctx.path / "tufty-drive-listing.txt"
     p.write_text(listing)

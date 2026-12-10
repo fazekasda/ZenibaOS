@@ -186,6 +186,7 @@
               openssl
               dosfstools
               ffmpeg
+              glib
             ];
           };
         }

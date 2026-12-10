@@ -194,7 +194,7 @@ def eject(path, run=subprocess.run):
             ]
             run(gdbus, capture_output=True, text=True, check=True)
             return "eject"
-    except subprocess.CalledProcessError:
+    except (subprocess.CalledProcessError, FileNotFoundError):
         pass
     try:
         run(
@@ -202,10 +202,22 @@ def eject(path, run=subprocess.run):
             capture_output=True, text=True, check=True,
         )
         return "power-off"
-    except subprocess.CalledProcessError:
-        if not os.path.exists(disk):
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        if not os.path.exists(disk) or not medium_present(disk):
+            # The badge reset itself or dropped its medium on the eject;
+            # its USB disk node stays, with size 0.
             return "gone"
         raise RuntimeError(f"eject failed for {disk}: device still present")
+
+
+def medium_present(disk):
+    """True while the block device reports a non-zero size."""
+    name = os.path.basename(disk)
+    try:
+        with open("/sys/block/%s/size" % name) as f:
+            return int(f.read().strip() or "0") > 0
+    except (OSError, ValueError):
+        return False
 
 
 def wait_for(fn, timeout, interval=0.2):
