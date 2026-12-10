@@ -177,6 +177,16 @@
             packages = tools ++ hostTools;
             PICO_SDK_PATH = sdkPath;
           };
+          # The hardware validation bench (tools/hwbench): host tools only.
+          benchShell = pkgs.mkShellNoCC {
+            packages = with pkgs; [
+              python3
+              mpremote
+              picotool
+              openssl
+              dosfstools
+            ];
+          };
         }
       );
     in
@@ -203,6 +213,7 @@
       });
       devShells = perSystem (system: {
         default = project.${system}.shell;
+        bench = project.${system}.benchShell;
       });
       formatter = perSystem (system: project.${system}.pkgs.nixfmt);
       checks = perSystem (
@@ -416,6 +427,22 @@
           '';
           # Host verification for the P06 paced HTTPS fixture. Runs on loopback
           # with throwaway certificates generated inside the build sandbox.
+          hwbench =
+            pkgs.runCommand "check-hwbench"
+              {
+                nativeBuildInputs = [ pkgs.python3 ];
+                PYTHONDONTWRITEBYTECODE = 1;
+              }
+              ''
+                status=0
+                cp -r ${./tools/hwbench} hwbench
+                chmod -R u+w hwbench
+                python3 -m unittest discover -s hwbench -v > test-log 2>&1 || status=$?
+                cat test-log
+                [ "$status" -eq 0 ]
+                mkdir "$out"
+                cp test-log "$out/"
+              '';
           paced-fixture =
             pkgs.runCommand "check-paced-fixture"
               {
