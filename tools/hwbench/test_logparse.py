@@ -69,6 +69,18 @@ class ReadLogTest(unittest.TestCase):
 
 
 class LinesTest(unittest.TestCase):
+    def test_prompt_and_reconnect_end_a_line(self):
+        recs = [
+            {"t": 1.0, "m": 1.0, "d": "rx", "s": ">>> ", "p": True},
+            {"t": 2.0, "m": 2.0, "d": "rx", "s": "ZenibaOS: after the prompt", "p": False},
+            {"t": 3.0, "m": 3.0, "d": "rx", "s": "\x04>", "p": True},
+            {"t": 4.0, "m": 4.0, "d": "ev", "s": "close EIO"},
+            {"t": 5.0, "m": 5.0, "d": "ev", "s": "open /dev/ttyACM0"},
+            {"t": 6.0, "m": 6.0, "d": "rx", "s": "ZenibaOS: booted", "p": False},
+        ]
+        self.assertEqual([ln.text for ln in lines(recs)],
+                         [">>> ", "ZenibaOS: after the prompt", "\x04>", "ZenibaOS: booted"])
+
     def test_joins_partials_keeping_first_t_m(self):
         records = [
             rx("hello ", p=True, t=10.0, m=20.0),

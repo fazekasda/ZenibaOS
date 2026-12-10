@@ -69,12 +69,21 @@ def lines(records: Sequence[dict]) -> List[Line]:
 
     Consecutive rx records where the earlier one has ``p: true`` are
     joined into one line; the line carries the t and m of its first
-    record. A trailing partial line is returned as-is. tx and ev
-    records are ignored but do not break joining.
+    record. A trailing partial line is returned as-is. A partial line
+    that ends with the REPL prompt ">>> " ends there, and an ev record
+    for the port closing or opening ends any partial line before it;
+    other tx and ev records do not break joining.
     """
     out: List[Line] = []
     pending: Optional[Line] = None
     for record in records:
+        if record.get("d") == "ev" and record.get("s", "").startswith(("open", "close")):
+            # The port closed or reopened: the badge reset, so a partial
+            # line before it never continues after it.
+            if pending is not None:
+                out.append(pending)
+                pending = None
+            continue
         if record.get("d") != "rx":
             continue
         text = record.get("s", "")
@@ -82,7 +91,8 @@ def lines(records: Sequence[dict]) -> List[Line]:
             pending = Line(text, record.get("t", 0.0), record.get("m", 0.0))
         else:
             pending = pending._replace(text=pending.text + text)
-        if not record.get("p", False):
+        # A REPL prompt ends a line: whatever follows it is new output.
+        if not record.get("p", False) or pending.text.endswith(PROMPT):
             out.append(pending)
             pending = None
     if pending is not None:
@@ -148,6 +158,8 @@ def find_all(items: Sequence[Union[Line, str]], pattern: str) -> List[str]:
     """All lines matching ``pattern`` with ``re.search``, in order."""
     return [text for text in _texts(items) if re.search(pattern, text)]
 
+
+PROMPT = ">>> "
 
 _P08 = re.compile(r"^P08\s+(\d+) ms (.*)$")
 _HOME = re.compile(

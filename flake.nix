@@ -185,6 +185,7 @@
               picotool
               openssl
               dosfstools
+              ffmpeg
             ];
           };
         }
