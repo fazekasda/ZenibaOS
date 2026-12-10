@@ -1,0 +1,1 @@
+{"v": 1, "name": "ipcsrv", "foreground": null, "worker": "worker.py", "service": "weather"}
