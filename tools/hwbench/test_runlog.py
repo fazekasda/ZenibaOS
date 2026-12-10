@@ -222,6 +222,15 @@ class WatchTests(unittest.TestCase):
         with open(self.path, encoding="utf-8") as handle:
             return [json.loads(line) for line in handle if line.strip()]
 
+    def test_a_torn_line_does_not_spoil_the_restart(self):
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write('{"t": 900.0, "kind": "start"}\n{"t": 960.0, "kin')
+        why = self.run_watch(Clock(1000.0), [None], [[]], [], dead_after=1)
+        self.assertEqual(why, "dead")
+        records = runlog.load(self.path)
+        self.assertEqual(records[0], {"t": 900.0, "kind": "start"})
+        self.assertEqual([r["kind"] for r in records], ["start", "start", "ping", "stop"])
+
     def test_schedule_does_not_drift(self):
         # Each round costs 10 s of work; sleeps must stay 50 s, not shrink.
         clock = Clock(1000.0)

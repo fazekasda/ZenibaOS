@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Package generator and scan timing for the H6.04 bench step.
+"""Package generator and scan timing for the H6.15 bench step.
 
-The H6.04 step times ``zeniba_packages.scan()`` on the badge with 5, 30 and
+The H6.15 step times ``zeniba_packages.scan()`` on the badge with 5, 30 and
 64 trivial packages installed. This module builds those packages on the host
 (:func:`package_names`, :func:`package_files`, :func:`generate`), renders the
 MicroPython code that times one scan at the badge's raw REPL
@@ -41,7 +41,7 @@ MAX_PACKAGES = 64
 _MAIN_TEMPLATE = '''# SPDX-License-Identifier: Apache-2.0
 #
 # ZenibaOS hwbench bench package "{name}": a trivial foreground app for the
-# H6.04 package-scan timing run.
+# H6.15 package-scan timing run.
 import _zeniba as z
 import _zeniba_board as b
 
@@ -59,7 +59,7 @@ def start(ctx):
 _BG_TEMPLATE = '''# SPDX-License-Identifier: Apache-2.0
 #
 # ZenibaOS hwbench bench package "{name}": a worker that ticks once a second,
-# so the H6.04 scan also inspects a combined package with app.json.
+# so the H6.15 scan also inspects a combined package with app.json.
 import _zeniba as z
 
 S = {{"n": 0}}
@@ -74,7 +74,7 @@ def start(ctx):
 '''
 
 _LINE = re.compile(
-    r"^SCANBENCH i=(\d+) us=(\d+) free0=(\d+) free1=(\d+) held=(\d+)"
+    r"^SCANBENCH i=(\d+) us=(\d+) free0=(\d+) free1=(\d+) held=(-?\d+)"
     r" state=(\S+) packages=(\d+) ok=(\d+)$"
 )
 
@@ -229,7 +229,7 @@ def parse_scan(text):
 def main(argv=None):
     """Command line: generate bench packages under --out."""
     ap = argparse.ArgumentParser(
-        description="Generate trivial bench packages for the H6.04 scan timing."
+        description="Generate trivial bench packages for the H6.15 scan timing."
     )
     ap.add_argument("--out", required=True, help="directory to write into")
     ap.add_argument("--count", type=int, required=True,

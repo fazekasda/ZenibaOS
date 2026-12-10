@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for the H6.04 package generator and scan timing module."""
+"""Tests for the H6.15 package generator and scan timing module."""
 
 import contextlib
 import hashlib

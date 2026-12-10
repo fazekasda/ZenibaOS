@@ -124,6 +124,18 @@ def load(path):
     return records
 
 
+def drop_torn_line(path):
+    """Cuts a last line without its newline, which a crash left behind:
+    the next record would otherwise be glued to it."""
+    try:
+        with open(path, "r+b") as handle:
+            data = handle.read()
+            if data and not data.endswith(b"\n"):
+                handle.truncate(data.rfind(b"\n") + 1)
+    except FileNotFoundError:
+        pass
+
+
 def watch(path, host, name, *, interval=60.0, dead_after=10, max_s=None,
           clock=time.time, sleep=time.sleep, ping_fn=ping,
           queries_fn=read_queries):
@@ -138,6 +150,7 @@ def watch(path, host, name, *, interval=60.0, dead_after=10, max_s=None,
     written are not written again. Returns the stop reason: "dead",
     "max" or "interrupted".
     """
+    drop_torn_line(path)
     records = load(path)
     starts = [rec["t"] for rec in records if rec.get("kind") == "start"]
     start_t = starts[0] if starts else clock()
