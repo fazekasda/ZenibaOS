@@ -101,8 +101,22 @@ uint8_t zb_input_raw(void) {
     return pressed;
 }
 
+// Enables both edges of every button and drops what was latched before.
+static void arm_edges(void) {
+    for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
+        gpio_acknowledge_irq(button_pins[i], BUTTON_EDGES);
+        gpio_set_irq_enabled(button_pins[i], BUTTON_EDGES, true);
+    }
+    irq_set_enabled(IO_IRQ_BANK0, true);
+}
+
 void zb_input_init(void) {
     if (initialized) {
+        // A MicroPython soft reset disables the edge interrupts of every pin
+        // (machine_pin_deinit in ports/rp2/machine_pin.c). The handler stays
+        // registered and the debouncer keeps its state: a level that changed
+        // meanwhile is resynchronized by the next poll.
+        arm_edges();
         return;
     }
     for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
@@ -124,11 +138,7 @@ void zb_input_init(void) {
     // button bits, so the other handler still sees every other pin.
     gpio_add_raw_irq_handler_with_order_priority_masked(BUTTON_GPIO_MASK, input_gpio_irq,
                                                         PICO_SHARED_IRQ_HANDLER_HIGHEST_ORDER_PRIORITY);
-    for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
-        gpio_acknowledge_irq(button_pins[i], BUTTON_EDGES);
-        gpio_set_irq_enabled(button_pins[i], BUTTON_EDGES, true);
-    }
-    irq_set_enabled(IO_IRQ_BANK0, true);
+    arm_edges();
     initialized = true;
 }
 
