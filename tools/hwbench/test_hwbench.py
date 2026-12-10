@@ -130,6 +130,15 @@ class PhaseTableTest(unittest.TestCase):
                 if s.kind == "manual":
                     self.assertTrue(s.instruction, s.id)
 
+    def test_no_top_level_name_is_defined_twice(self):
+        import ast
+
+        for mod in ("phases.py", "hwbench.py"):
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), mod), encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            names = [n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))]
+            self.assertEqual(sorted(n for n in set(names) if names.count(n) > 1), [], mod)
+
     def test_expectations_compile(self):
         import re
 
