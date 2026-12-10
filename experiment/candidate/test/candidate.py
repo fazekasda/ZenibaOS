@@ -263,8 +263,91 @@ def workflow_install():
     return sh
 
 
+def workflow_home_stop(sh):
+    stage("workflow: Home holds the clock and opens the launcher")
+    import zeniba_procman
+
+    fg, wk = z.occupant(FG), z.occupant(WK)
+    n0 = len(zeniba_procman.MEASURE)
+    press(sh, HOME)
+    check(sh.mode == "launcher" and z.phase(FG) == HELD, "Home opens the launcher with the clock held (%r)" % sh.mode)
+    check(len(zeniba_procman.MEASURE) == n0 + 1 and zeniba_procman.MEASURE[-1]["gen"] == fg,
+          "U02's Home hook recorded the held clock")
+    stage("workflow: Processes shows both slots and stops the worker")
+    open_row(sh, "Processes")
+    text = last_shell_text()
+    check("FG clock #%d" % fg in text and "held" in text, "Processes shows the held clock (%r)" % text)
+    check("WK Minutely #%d" % wk in text and "running independent" in text,
+          "Processes shows minutely running independent (%r)" % text)
+    import zeniba_netapi
+
+    given = list(zeniba_netapi.INJECTED)
+    n_req = len(dev.requests)
+    press(sh, DOWN)
+    press(sh, B)
+    run(sh, 100)
+    n = stopped(sh, WK, wk)
+    check(n and n[0][3] == REQUESTED, "the worker stopped by request (%r)" % (n,))
+    check(z.occupant(WK) == 0 and sh.mode == "procs" and "stopped" not in sh.reason,
+          "worker stop: slot free, no error screen (%r %r)" % (sh.mode, sh.reason))
+    check(z.occupant(FG) == fg and z.phase(FG) == HELD, "the held clock is untouched")
+    check([(s, g) for s, g, e in ROUTE] == [(WK, wk)] and ROUTE[0][2],
+          "the one stop routed through the shell (%r)" % (ROUTE,))
+    run(sh, 70000)
+    check(len(dev.requests) == n_req and zeniba_netapi.INJECTED == given,
+          "no request and no hand-over after the stop")
+    return sh
+
+
+def workflow_delete(sh):
+    stage("workflow: Files deletes the minutely package")
+    open_row(sh, "Files")
+    scr = sh.screens["files"][0]
+    check(goto(sh, scr, "apps"), "/system lists apps")
+    press(sh, A)
+    check(goto(sh, scr, "minutely"), "/system/apps lists minutely")
+    press(sh, B)
+    check(sh.mode == "filesdel", "B on minutely asks first (%r)" % sh.mode)
+    press(sh, A)
+    check(sh.mode == "launcher" and sh.reason == "Deleted minutely", "the launcher says Deleted minutely (%r)"
+          % sh.reason)
+    import os
+
+    try:
+        os.stat("/system/apps/minutely")
+        gone = False
+    except OSError:
+        gone = True
+    check(gone and sh.catalog.get("minutely") is None and sh.catalog.get("clock") is not None,
+          "the folder is gone and the clock stays listed")
+    import zeniba_settings
+
+    s = zeniba_settings.load()
+    check(s["foreground"] == "clock" and s["worker"] is None, "the saved worker is cleared, the clock kept (%r)" % (s,))
+    stage("workflow: the next boot starts the clock alone")
+    dev.requests[:] = []
+    sh = boot_once()
+    run(sh, 2000)
+    check(sh.logged.has("boot selection foreground='clock' worker=None"), "the boot log shows worker None")
+    check(z.phase(FG) == RUNNING and z.occupant(WK) == 0 and dev.requests == [],
+          "the clock runs, the worker slot is free, no request")
+    return sh
+
+
+def goto(sh, scr, name):
+    """DOWN until the entry called name is selected."""
+    for _ in range(len(scr.entries)):
+        e = scr.entries[scr.sel][0]
+        if (e.decode() if isinstance(e, bytes) else e) == name:
+            return True
+        press(sh, DOWN)
+    return False
+
+
 case_attach()
 case_coexist()
 case_routing()
 sh = workflow_install()
+sh = workflow_home_stop(sh)
+sh = workflow_delete(sh)
 h.finish("candidate")

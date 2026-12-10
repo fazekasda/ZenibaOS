@@ -27,4 +27,12 @@ MUTANTS = (
        "            written, self.sel = save_selection(fg, None)\n")],
      "the pair is saved",
      "zeniba_prefs.py"),
+    ("U02 claims Home without opening the launcher",
+     [("    measure(sh, gen)\n    return False\n", "    measure(sh, gen)\n    return True\n")],
+     "Home opens the launcher with the clock held",
+     "zeniba_procman.py"),
+    ("deleting a package keeps it as the saved worker",
+     [("        clear_selection(pkg_id)\n", "        pass\n")],
+     "the saved worker is cleared",
+     "zeniba_files.py"),
 )
