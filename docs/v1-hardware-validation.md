@@ -8,8 +8,8 @@ Session 1 (10 December 2026) ran H0 to H5; its results and findings are in [evid
 
 | Item | Value |
 | --- | --- |
-| Candidate | `tufty2350-v1-candidate`, UF2 sha256 `3a0ba78203ba54ed2962b008a45fb75d4107becdf76d4d530a06b6b5b673d783`, built from commit `3e4b897`, which adds fixes HF1 to HF6; see [hardware fixes](v1-hardware-fixes.md) and [V1 qualification](v1-qualification.md#the-candidate) |
-| P08 image | `tufty2350-p08-lifecycle`, UF2 sha256 `377ccbec0dc7d8791ef2b7388dbefa04973afb838d631eea27770e0b41df6dc0` |
+| Candidate | `tufty2350-v1-candidate`, UF2 sha256 `6107cc7b4bde6e16cca966e92d2dea4d395679fd561350f45de64e7825757667`, built from commit `d4468c9`, which adds fixes HF1 to HF7; see [hardware fixes](v1-hardware-fixes.md) and [V1 qualification](v1-qualification.md#the-candidate) |
+| P08 image | `tufty2350-p08-lifecycle`, UF2 sha256 `1512bb3429642fa009c82ba53108835699a9f9bdf931a5b6c4431a87f5f7ca50` |
 | Board test image | `tufty2350-boardtest`, UF2 sha256 `cb83890442892f1b5bdae520a299b2efc23512794b267f5210a06b024d05c807` |
 | Stock firmware for restore | `tufty2350-reference` (`tufty2350-reference.uf2`, sha256 `f122e00d79a3d070e8f0579f63c79684aa02bcd6a87b77583e92bba6af99e6bc`) and its `with-filesystem` variant |
 
