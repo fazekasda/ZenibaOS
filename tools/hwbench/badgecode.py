@@ -290,6 +290,52 @@ def between_start(endings, end):
     return [s for i, s in endings if i < end and s == 0]
 
 
+# S02: zeniba_s02.main() with the fixture. main() starts core 1's allocator
+# first and saves as soon as it has opened the body request. On the badge the
+# TLS handshake then took 11 s, because the allocator's collections stop both
+# cores, and the correlator cannot bridge that with saves of 2 s. So here
+# open() returns only once the first body bytes are on the badge, core 1
+# starts then, and the long saves are longer than the handshake. The
+# allocator runs through every save, as in main(). The request time is still
+# taken before open(), as the correlator needs.
+S02BENCH = """
+print()
+import _thread, time
+import zeniba_s02 as s2
+class Later:
+    fn = None
+    def start_new_thread(self, fn, args):
+        self.fn = fn
+later = Later()
+alloc = s2.Alloc()
+net, cfg = s2.load_net()
+real = net.open
+def open_body(path):
+    t = real(path)
+    if path.startswith('/paced/'):
+        while not t.ended and not t.received:
+            net.poll()
+        _thread.start_new_thread(later.fn, ())
+        while not alloc.loops and not alloc.done:
+            time.sleep_ms(1)
+    return t
+net.open = open_body
+cfg = dict(cfg or {})
+cfg['size'] = %(size)d
+cfg['interval_ms'] = %(interval_ms)d
+s2.main(net=net, net_config=cfg, alloc=alloc, thread=later, core1_start_ms=0, long_bytes=%(long_bytes)d,
+        pump_ms=60000)
+"""
+
+
+def s02_code(size=393216, interval_ms=100, long_bytes=163840):
+    """The badge reads nothing during a save, so the server's send buffer
+    fills, and from then on it starts no chunk the correlator could place
+    inside the save. One chunk every 100 ms leaves more than a second of room.
+    The whole transfer must also end within the service's 60 s deadline."""
+    return S02BENCH % {"size": size, "interval_ms": interval_ms, "long_bytes": long_bytes}
+
+
 # U02: a held foreground over minutes, with the saved worker running.
 HELD = SHELL + """
 import zeniba_procman

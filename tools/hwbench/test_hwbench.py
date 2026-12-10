@@ -266,6 +266,18 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("not the badge's", str(e.exception))
         mounted.assert_not_called()
 
+    def test_the_fixture_stops_when_this_process_started_it(self):
+        import subprocess
+        import sys
+
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        (ctx.path / "fixture.pid").write_text("%d good\n" % p.pid)
+        self.assertEqual(phases.fixture_pid(ctx), (p.pid, "good"))
+        phases.fixture_stop(ctx)
+        self.assertEqual(phases.fixture_pid(ctx), (None, None))
+        p.returncode = 0  # collected by fixture_pid()
+
     def test_flash_needs_the_mux(self):
         _quiet(["mux", "stop"])
         ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())

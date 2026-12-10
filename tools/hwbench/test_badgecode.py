@@ -6,6 +6,8 @@ import calendar
 import contextlib
 import io
 import sys
+import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -49,7 +51,7 @@ def ipc_run():
 
 class CompileTest(unittest.TestCase):
     def test_every_snippet_compiles(self):
-        for name, code in (("irqtest", bc.irqtest_code()), ("clocks", bc.CLOCKS), ("padtap", bc.PADTAP), ("ipc", bc.IPCBENCH),
+        for name, code in (("irqtest", bc.irqtest_code()), ("clocks", bc.CLOCKS), ("padtap", bc.PADTAP), ("s02", bc.s02_code()), ("ipc", bc.IPCBENCH),
                            ("held", bc.held_code(3)), ("hometime", bc.hometime_code(5))):
             compile(code, name, "exec")
             self.assertNotIn("%%", code, name)
@@ -120,6 +122,51 @@ class IrqTest(unittest.TestCase):
         lines = run_irqtest(FakeBadgePins(200000, 280000, True))
         with self.assertRaises(ValueError):
             bc.parse_irqtest(lines[:-1])
+
+
+class S02Test(unittest.TestCase):
+    def test_the_first_bytes_arrive_before_the_bench_goes_on(self):
+        seen = []
+
+        class Transfer:
+            ended = False
+            received = 0
+
+        class Net:
+            polls = 0
+
+            def open(self, path):
+                self.last = Transfer()
+                return self.last
+
+            def poll(self):
+                self.polls += 1
+                if self.polls == 5:
+                    self.last.received = 512
+
+        class Alloc:
+            stop = done = False
+            loops = 0
+
+            def run(self):
+                self.loops = 1
+
+        def main(net, net_config, alloc, thread, core1_start_ms, long_bytes, pump_ms):
+            self.assertEqual((core1_start_ms, long_bytes), (0, 999))
+            thread.start_new_thread(alloc.run, ())
+            seen.append(net.open("/manifest?size=1").received)
+            seen.append(alloc.loops)
+            seen.append(net.open("/paced/x").received)
+            seen.append(alloc.loops)
+            seen.append((net.polls, net_config))
+
+        s02 = types.SimpleNamespace(load_net=lambda: (Net(), {"size": 7}), main=main, Alloc=Alloc)
+        clock = types.SimpleNamespace(sleep_ms=lambda n: time.sleep(n / 1000))
+        core1 = types.SimpleNamespace(
+            start_new_thread=lambda fn, args: threading.Thread(target=fn, args=args, daemon=True).start())
+        with mock.patch.dict(sys.modules, {"zeniba_s02": s02, "time": clock, "_thread": core1}), contextlib.redirect_stdout(io.StringIO()):
+            exec(compile(bc.s02_code(5, 30, 999), "s02", "exec"), {})
+        self.assertEqual(seen, [0, 0, 512, 1, (5, {"size": 5, "interval_ms": 30})])
 
 
 class PadTapTest(unittest.TestCase):

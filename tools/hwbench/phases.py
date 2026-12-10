@@ -398,6 +398,8 @@ def script_wait(ctx, since, done, timeout):
         if any(re.search(done, x) for x in lines):
             return lines
         if any(x.startswith("Traceback (most recent call last)") or "\x04Traceback" in x for x in lines):
+            time.sleep(0.5)  # the rest of the traceback
+            lines = [ln.text for ln in b.lines_since(since)]
             raise StepError("the script raised:\n" + "\n".join(lines[-8:]))
         if time.monotonic() >= deadline:
             raise StepError("no line matching %r in %d s; last lines:\n%s" % (done, timeout, "\n".join(lines[-5:])))
@@ -551,8 +553,15 @@ def fixture_pid(ctx):
     """(pid, name) of the running fixture, or (None, None)."""
     try:
         pid, name = (ctx.path / "fixture.pid").read_text().split()
-        os.kill(int(pid), 0)
-        return int(pid), name
+        pid = int(pid)
+        try:
+            # A fixture this process started stays a zombie until it is
+            # collected, and a zombie still takes signals.
+            os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            pass
+        os.kill(pid, 0)
+        return pid, name
     except (OSError, ValueError):
         return None, None
 
@@ -897,7 +906,7 @@ def h6_p08_start(ctx, fresh):
 def h6_s02(ctx):
     fixture_start(ctx, log_chunks=True)
     try:
-        off = script_start(ctx, "print()\nimport zeniba_s02\nzeniba_s02.main()\n")
+        off = script_start(ctx, badgecode.s02_code())
         lines = script_wait(ctx, off, r"^S02 RESULT ", 600)
     finally:
         fixture_start(ctx)
