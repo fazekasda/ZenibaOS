@@ -1,6 +1,6 @@
 # Fixes for the V1 hardware findings
 
-[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service. HF8 and HF9 were found on the candidate and are not fixed yet.
+[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service. HF8 to HF10 were found on the candidate and are not fixed yet. HF10 decides whether the badge can run for ten hours.
 
 Each task below follows the shape of the [implementation plan](v1-implementation-plan.md): one reviewable PR, host tests that fail before the change and pass after it, and the hardware steps that must pass again on the rebuilt image. HF1 to HF3 block hardware gates; HF4 is legibility. They touch different files and can land in any order.
 
@@ -140,6 +140,20 @@ On the badge, the bench worker `ipcsrv`, written after that example, stopped wit
 **Change.** Count the refusal in `zi_lookup()` when it is called for a request, or at the return in `ipc_request()`.
 
 **Host test.** A request to an unknown name raises the counter by one.
+
+## HF10 · Wi-Fi power saving is on outside P08
+
+**Status.** Found in session 2, not fixed. It blocks the ten-hour target.
+
+**Defect.** `Port.join()` in `experiment/network-service/zeniba_net_device.py` sets `PM_NONE`, with the comment that P08 measures radio service gaps with power saving off. The shell uses the same port, so the product never lets the radio sleep. The [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate) assumes 5 mA for an associated radio with power saving.
+
+With the clock in front, the worker running and the LiPo unplugged, the USB meter read a steady 153 mA at 5.12 V, or 0.78 W. Without Wi-Fi the launcher drew 93 mA at the same brightness, 0.48 W. Ten hours at 0.78 W need 7.8 Wh, and a 1,000 mAh LiPo holds about 3.7 Wh.
+
+**Change.** Let the owner of the service choose the power mode: `PM_NONE` for P08 and the other benches, and a power-saving mode for the shell. The measurements of session 2 decide which mode.
+
+**Host test.** The shell's join uses the power-saving mode and P08's uses `PM_NONE`.
+
+**Hardware re-check.** The current with the clock and the worker, the worker's fetches over an hour, and the rejoin after the hotspot was away.
 
 ## Procedure and bench fixes already made
 
