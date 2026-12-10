@@ -36,6 +36,7 @@ The reference apps are not frozen. Packages are discovered as folders under `/sy
 | attach: all five extensions attach in EXTENSIONS order; rows in order | Every extension attaches, in the `EXTENSIONS` order, and the launcher rows come out in the fixed order |
 | coexist: reserved row ranges, one home claimant, distinct screens | Each extension's rows lie in its reserved range, exactly one module claims Home, and no two extensions share a screen |
 | coexist: every stop an extension makes goes through the shell | A stop an extension makes is routed through the shell's expect() path, not past it |
+| clock: after a hard reset with the timer at 2021, the first worker fetch is not ERR_CLOCK | A hard reset restarts the always-on timer at 2021; `board.init()` copies the PCF85063A time and the minutely worker's first fetch ends OK, while the control boot with an unset chip logs `clock unset` and its fetch ends ERR_CLOCK without a socket |
 | workflow: install over USB, eject, choose and boot the defaults | A USB install of the two apps, an eject, and the first boot choosing and starting the saved defaults |
 | workflow: Boot apps saves clock and minutely | Boot apps saves the clock as foreground and minutely as worker |
 | workflow: the reboot starts the defaults | A reboot starts both saved defaults without further input |
@@ -78,14 +79,15 @@ Each of the ten mutants fails its designated check, so all ten `ok   mutant` lin
 
 ## Image audit
 
-`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py) (35 checks), which passes for this image. The audit inspects the built ELF and UF2 without running them and covers:
+`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py) (36 checks), which passes for this image. The audit inspects the built ELF and UF2 without running them and covers:
 
 - identity: the board name and version string;
 - layout: the S02 layout tool on the candidate and the U01, U02, U03 and U04 images, and the firmware growth;
 - the frozen code is the tested source: every string constant of the five extension modules, of `zeniba_shell.py` and of the three P08 gate modules is in the image, and every name in the shell's `EXTENSIONS` tuple is frozen;
 - no function changed size and none was added, and static SRAM is U01's;
 - the candidate's growth over U01 is the U02, U03 and U04 images' growth added up, within a slack of 256 bytes, so it adds nothing they do not;
-- the reference apps the bench installs: each Python file compiles, the worker's `app.json` names its entry and service, and their sha256 digests are pinned.
+- the reference apps the bench installs: each Python file compiles, the worker's `app.json` names its entry and service, and their sha256 digests are pinned;
+- glyph coverage: every character the shell and the extensions draw, and every package and manifest name the S04 fixture uses, is a letter, a digit or a glyph of the clockface font.
 
 | Quantity | U01 | Candidate | Change |
 | --- | --- | --- | --- |

@@ -17,6 +17,7 @@
 #include "hardware/i2c.h"
 #include "hardware/timer.h"
 #include "pcf85063a.hpp"
+#include "pico/aon_timer.h"
 #include "pico/time.h"
 #include "zb_rtc_io.h"
 
@@ -50,6 +51,32 @@ int bus_read(void *ctx, uint8_t *dst, size_t len) {
 
 zb_rtc_bus_t sdk_bus() {
     return zb_rtc_bus_t{bus->get_i2c(), bus_write, bus_read};
+}
+
+bool aon_get(void *ctx, uint32_t *unix_s) {
+    (void)ctx;
+    if (!aon_timer_is_running()) {
+        return false;
+    }
+    struct timespec ts;
+    if (!aon_timer_get_time(&ts)) {
+        return false;
+    }
+    *unix_s = (uint32_t)ts.tv_sec;
+    return true;
+}
+
+bool aon_set(void *ctx, uint32_t unix_s) {
+    (void)ctx;
+    struct timespec ts = {};
+    ts.tv_sec = (time_t)unix_s;
+    // On RP2350 aon_timer_set_time stops and starts the POWMAN timer itself;
+    // a stopped timer needs aon_timer_start.
+    return aon_timer_is_running() ? aon_timer_set_time(&ts) : aon_timer_start(&ts);
+}
+
+zb_aon_t sdk_aon() {
+    return zb_aon_t{nullptr, aon_get, aon_set};
 }
 
 }  // namespace
@@ -95,12 +122,22 @@ extern "C" zb_rtc_status_t zb_rtc_set(const zb_time_t *t) {
         return ZB_RTC_NOT_INITIALIZED;
     }
     zb_rtc_bus_t b = sdk_bus();
-    zb_rtc_status_t status = zb_rtc_bus_set(&b, t);
+    zb_aon_t aon = sdk_aon();
+    zb_rtc_status_t status = zb_rtc_bus_set_clocks(&b, &aon, t);
     stats.sets++;
     if (status != ZB_RTC_OK) {
         stats.set_errors++;
     }
     return status;
+}
+
+extern "C" zb_clock_sync_t zb_rtc_sync_clock(void) {
+    if (!rtc) {
+        return ZB_CLOCK_UNSET;
+    }
+    zb_rtc_bus_t b = sdk_bus();
+    zb_aon_t aon = sdk_aon();
+    return zb_rtc_sync_aon(&b, &aon);
 }
 
 extern "C" void zb_rtc_get_stats(zb_rtc_stats_t *out) {

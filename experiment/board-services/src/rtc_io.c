@@ -37,3 +37,48 @@ zb_rtc_status_t zb_rtc_bus_set(const zb_rtc_bus_t *bus, const zb_time_t *t) {
     }
     return ZB_RTC_OK;
 }
+
+const char *zb_clock_sync_name(zb_clock_sync_t s) {
+    switch (s) {
+        case ZB_CLOCK_KEPT:
+            return "kept";
+        case ZB_CLOCK_COPIED:
+            return "copied-from-pcf85063a";
+        case ZB_CLOCK_UNSET:
+            return "unset";
+    }
+    return "unset";
+}
+
+zb_rtc_status_t zb_rtc_bus_set_clocks(const zb_rtc_bus_t *bus, const zb_aon_t *aon,
+                                      const zb_time_t *t) {
+    if (!zb_time_valid(t)) {
+        return ZB_RTC_INVALID;
+    }
+    zb_rtc_status_t status = zb_rtc_bus_set(bus, t);
+    if (status != ZB_RTC_OK) {
+        return status;
+    }
+    uint32_t unix_s = zb_time_to_seconds(t) + ZB_UNIX_2000_S;
+    if (!aon->set(aon->ctx, unix_s)) {
+        return ZB_RTC_IO_ERROR;
+    }
+    return ZB_RTC_OK;
+}
+
+zb_clock_sync_t zb_rtc_sync_aon(const zb_rtc_bus_t *bus, const zb_aon_t *aon) {
+    uint32_t now;
+    if (aon->get(aon->ctx, &now) && now >= ZB_CLOCK_MIN_UNIX_S) {
+        return ZB_CLOCK_KEPT;
+    }
+    zb_time_t t;
+    zb_rtc_status_t status = zb_rtc_bus_read(bus, &t);
+    if (status != ZB_RTC_OK || t.year < ZB_CLOCK_MIN_YEAR) {
+        return ZB_CLOCK_UNSET;
+    }
+    uint32_t unix_s = zb_time_to_seconds(&t) + ZB_UNIX_2000_S;
+    if (!aon->set(aon->ctx, unix_s)) {
+        return ZB_CLOCK_UNSET;
+    }
+    return ZB_CLOCK_COPIED;
+}

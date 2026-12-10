@@ -30,11 +30,12 @@ Every call runs on core 0 only and raises `RuntimeError` elsewhere, so the foreg
 
 | Call | Result |
 | --- | --- |
-| `init()` | `(rtc_status, display_status)`. RTC first (it raises POWER_EN), then display, then buttons. Call before the radio starts. Later calls return the first result. |
+| `init()` | `(rtc_status, display_status)`. RTC first (it raises POWER_EN), then display, then buttons. Call before the radio starts. Later calls return the first result. Every call also copies a valid PCF85063A time (status 0, year 2025 or later) into the always-on timer when the timer reads a year before 2025, as P08's `sync_clock()` does; `clock_sync()` reports what the last call did. |
 | `fill(x, y, w, h, color)`, `text(x, y, s, scale, color)` | Draw into the 160 × 120 RGB565 framebuffer. Each waits for the previous frame to leave the DMA engine and raises `OSError(ETIMEDOUT)` after 200 ms. |
 | `present(vsync=False)` | 0, or 1 while a frame is still pending or on the wire |
 | `poll()` | `None` or `(pressed, released, held, first_edge_us, now_us, lost, queued)`. Runs the TE fallback too. |
-| `rtc()`, `rtc_set("YYYY-MM-DD HH:MM:SS")` | PCF85063A status (0 ok, 1 unset, 2 invalid, 3 I/O error, 4 not initialised) and time |
+| `rtc()`, `rtc_set("YYYY-MM-DD HH:MM:SS")` | PCF85063A status (0 ok, 1 unset, 2 invalid, 3 I/O error, 4 not initialised) and time. `rtc_set()` verifies the PCF85063A, then sets the always-on timer that `time.time()` and TLS read to the same UTC time |
+| `clock_sync()` | `'kept'`, `'copied-from-pcf85063a'` or `'unset'`: what the last `init()` did with the always-on timer |
 | `stats()` | Display, input and RTC counters, static SRAM, malloc's live bytes now, the largest malloc arena seen since power-on, the SRAM heap region, PSRAM size, claimed DMA and PIO resources, and `inits`: `init()` calls since power-on, 1 on the first run after a cold boot |
 | `mem()` | `(malloc_live, malloc_arena)` from one `mallinfo()`. Cheap enough for the system loop to sample every 100 ms. |
 | `rgb(r, g, b)`, `WIDTH`, `HEIGHT`, `HOME`, `A`, `B`, `C`, `UP`, `DOWN` | Helpers and the vendor button bits |

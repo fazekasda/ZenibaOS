@@ -439,6 +439,24 @@ def case_recovery_disk_network():
     h.down()
 
 
+def case_clock():
+    h.case("clock: the boot log reports what board.init() did with the always-on timer")
+    volume(BASE, ("clock", None))
+    sh = shell()
+    check(sh.logged.has("clock kept"), "a timer at the chip time is kept (%r)" % (sh.logged.lines,))
+    h.down()
+    h.case("clock: a timer at 2021 with a valid chip copies the PCF85063A time")
+    sh = shell(aon=(2021, 1, 1, 0, 0, 0))
+    check(sh.logged.has("clock copied-from-pcf85063a"), "the copy is logged (%r)" % (sh.logged.lines,))
+    check(board._aon_year() == 2026, "the timer now reads the chip's year (%d)" % (board._aon_year(),))
+    h.down()
+    h.case("clock: a timer at 2021 with an unset chip stays unset")
+    sh = shell(aon=(2021, 1, 1, 0, 0, 0), rtc_status=1)
+    check(sh.logged.has("clock unset"), "the refusal is logged (%r)" % (sh.logged.lines,))
+    check(board._aon_year() == 2021, "the timer is left at 2021 (%d)" % (board._aon_year(),))
+    h.down()
+
+
 def case_registration():
     h.case("registration after run(): refused while a launch is pending, then accepted")
     volume(BASE, ("clock", None))
@@ -479,4 +497,5 @@ case_format()
 case_live_format()
 case_disk_refused()
 case_recovery_disk_network()
+case_clock()
 h.finish("shell")

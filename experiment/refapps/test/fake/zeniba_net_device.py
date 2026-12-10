@@ -6,8 +6,11 @@
 # the real zeniba_net.Service runs whole transfers. Every connection is one
 # GET. HTTP["delay_ms"] after connect() the response arrives: status
 # HTTP["status"], body HTTP["body"]. requests records the virtual time of
-# each connect(). No socket, DNS or TLS runs.
+# each connect(). No socket, DNS or TLS runs. utc_year() reads the fake
+# board's always-on timer, so a boot with the timer at 2021 fails the
+# service's MIN_UTC_YEAR check.
 import _zeniba
+import _zeniba_board
 
 RADIO = {"up_after": 0}
 HTTP = {"delay_ms": 200, "status": 200, "body": b"minutely ok"}
@@ -53,7 +56,7 @@ class Port:
         return a - b
 
     def utc_year(self):
-        return 2026
+        return _zeniba_board._aon_year()
 
     def allocate_lock(self):
         return _Lock()

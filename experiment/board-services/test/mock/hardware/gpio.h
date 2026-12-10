@@ -4,6 +4,8 @@
 // implements them against simulated pin levels and edge latch registers.
 #pragma once
 
+#include "hardware/irq.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -23,3 +25,5 @@ uint32_t gpio_get_irq_event_mask(uint pin);
 void gpio_acknowledge_irq(uint pin, uint32_t events);
 void gpio_set_irq_enabled(uint pin, uint32_t events, bool enabled);
 void gpio_add_raw_irq_handler_masked(uint32_t mask, irq_handler_t handler);
+void gpio_add_raw_irq_handler_with_order_priority_masked(uint32_t gpio_mask, irq_handler_t handler,
+                                                         uint8_t order_priority);

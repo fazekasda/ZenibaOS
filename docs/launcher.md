@@ -17,7 +17,7 @@ No badge has run this image. Everything below comes from the linked image, the p
 | 3 | `zeniba_volumes.needs_recovery()`: the public volume is corrupt, unreadable or unmounted (S03) | The recovery screen. No app runs. |
 | 4 | Ordinary boot | Saved worker, then saved foreground, then Wi-Fi |
 
-Only an ordinary boot (row 4) attaches the shell's [extensions](#extensions), after the board services start and the checks above have chosen it. A recovery boot, through the gesture or an unusable volume, runs no extension code. An extension that fails to attach is left out and the boot carries on.
+Only an ordinary boot (row 4) attaches the shell's [extensions](#extensions), after the board services start and the checks above have chosen it. A recovery boot, through the gesture or an unusable volume, runs no extension code. An extension that fails to attach is left out and the boot carries on. The board services start first, and the shell logs on the console what `board.init()` did with the RP2350 always-on timer that `time.time()` and TLS read — `clock kept`, `clock copied-from-pcf85063a` or `clock unset`, the words `_zeniba_board.clock_sync()` reports.
 
 The gesture is read from GPIO 10 with its pull-up before the input service claims the pins. HOME cannot be the gesture: holding HOME/BOOT during RESET enters the RP2350 boot ROM before any firmware runs, and U01 leaves that alone.
 

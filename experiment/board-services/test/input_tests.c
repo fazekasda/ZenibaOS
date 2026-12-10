@@ -87,6 +87,32 @@ static void access(void) {
     }
 }
 
+// ---- shared handler table ----
+//
+// Models the SDK's shared IO_IRQ_BANK0 handlers: each registration carries an
+// order priority and higher priorities run first. test_shared_dispatch_keeps_tap
+// uses shared_dispatch to run them in the worst-case order.
+
+#define SHARED_HANDLER_MAX 4
+
+typedef struct {
+    irq_handler_t handler;
+    uint8_t order_priority;
+    unsigned seq;  // Registration order, earliest first.
+} shared_handler_t;
+
+static shared_handler_t shared_handlers[SHARED_HANDLER_MAX];
+static unsigned shared_handler_count;
+static unsigned shared_handler_seq;
+
+static void shared_register(irq_handler_t handler, uint8_t order_priority) {
+    CHECK(shared_handler_count < SHARED_HANDLER_MAX);
+    shared_handlers[shared_handler_count++] =
+        (shared_handler_t){.handler = handler,
+                           .order_priority = order_priority,
+                           .seq = shared_handler_seq++};
+}
+
 void gpio_init(uint pin) { (void)pin; }
 void gpio_set_dir(uint pin, bool out) { (void)pin; (void)out; }
 void gpio_pull_up(uint pin) { (void)pin; }
@@ -94,7 +120,50 @@ void busy_wait_us_32(uint32_t us) { hw.now += us; }
 void irq_set_enabled(unsigned num, bool enabled) { (void)num; (void)enabled; }
 void gpio_add_raw_irq_handler_masked(uint32_t mask, irq_handler_t handler) {
     (void)mask;
+    shared_register(handler, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
     hw.handler = handler;
+}
+void gpio_add_raw_irq_handler_with_order_priority_masked(uint32_t mask, irq_handler_t handler,
+                                                         uint8_t order_priority) {
+    (void)mask;
+    shared_register(handler, order_priority);
+    hw.handler = handler;
+}
+
+// Runs every registered handler in descending order priority; handlers of
+// equal priorities run in registration order, the worst case seen on the
+// badge, where MicroPython registers at boot before zb_input_init.
+static void shared_dispatch(void) {
+    shared_handler_t order[SHARED_HANDLER_MAX];
+    unsigned n = shared_handler_count;
+    memcpy(order, shared_handlers, n * sizeof order[0]);
+    for (unsigned a = 0; a < n; a++) {
+        unsigned best = a;
+        for (unsigned b = a + 1; b < n; b++) {
+            if (order[b].order_priority > order[best].order_priority ||
+                (order[b].order_priority == order[best].order_priority &&
+                 order[b].seq < order[best].seq)) {
+                best = b;
+            }
+        }
+        if (best != a) {
+            shared_handler_t swap = order[a];
+            order[a] = order[best];
+            order[best] = swap;
+        }
+    }
+    for (unsigned k = 0; k < n; k++) {
+        order[k].handler();
+    }
+}
+
+// Models ports/rp2/machine_pin.c: a shared handler at the default order
+// priority that acknowledges every pin's pending edges, including pins it
+// has no IRQ object for.
+static void micropython_gpio_irq(void) {
+    for (unsigned i = 0; i < 32; i++) {
+        hw.latch[i] = 0;
+    }
 }
 void gpio_set_irq_enabled(uint pin, uint32_t events, bool enabled) {
     hw.enabled[pin] = enabled ? (hw.enabled[pin] | events) : (hw.enabled[pin] & ~events);
@@ -154,13 +223,29 @@ static void edge_irq(uint pin, bool high, uint32_t t) {
 
 // ---- adapter state ----
 
-static void reset(void) {
+static void reset_state(void) {
     memset(&hw, 0, sizeof hw);
     hw.levels = UINT32_MAX;
     memset(&debounce, 0, sizeof debounce);
     memset(&stats, 0, sizeof stats);
     last_poll_us = 0;
     initialized = false;
+    shared_handler_count = 0;
+    shared_handler_seq = 0;
+}
+
+static void reset(void) {
+    reset_state();
+    zb_input_init();
+    CHECK(initialized);
+    CHECK(!latch_pending());
+}
+
+// reset(), but with the MicroPython model handler registered at the default
+// priority first, as it is on the badge, before zb_input_init() runs.
+static void reset_with_foreign(void) {
+    reset_state();
+    shared_register(micropython_gpio_irq, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
     zb_input_init();
     CHECK(initialized);
     CHECK(!latch_pending());
@@ -597,7 +682,42 @@ static void test_latch_taken_by_poll(void) {
     CHECK(ev.buttons.press_edge_us[IDX_HOME] == 1500);
 }
 
+// HF1: MicroPython's machine_pin handler runs on the same bank interrupt and
+// acknowledges every pin's edges. A 40 ms tap of A, delivered only through the
+// edge latches with no poll in between, must still be reported once the
+// handlers run in the worst-case order.
+static void test_shared_dispatch_keeps_tap(void) {
+    reset_with_foreign();
+    // The button handler must be registered ahead of the default priority.
+    bool found = false;
+    for (unsigned k = 0; k < shared_handler_count; k++) {
+        if (shared_handlers[k].handler == input_gpio_irq) {
+            found = true;
+            CHECKF(shared_handlers[k].order_priority == PICO_SHARED_IRQ_HANDLER_HIGHEST_ORDER_PRIORITY,
+                   "button handler priority 0x%02x", shared_handlers[k].order_priority);
+        }
+    }
+    CHECK(found);
+    CHECKF(shared_handler_count == 2, "shared handlers %u", shared_handler_count);
+
+    uint32_t t0 = hw.now;
+    uint32_t presses_before = stats.presses;
+    // Tap: press at t0, release 40 ms later, both through the shared dispatch
+    // only. The press level outlasts ZB_BUTTON_SETTLE_US (2 ms).
+    hw.now = t0;
+    set_pin(PIN_A, false);
+    shared_dispatch();
+    hw.now = t0 + 40000;
+    set_pin(PIN_A, true);
+    shared_dispatch();
+
+    zb_input_event_t ev = zb_input_poll();
+    CHECK(ev.buttons.pressed & ZB_BUTTON_A);
+    CHECKF(stats.presses == presses_before + 1, "presses %u", stats.presses);
+}
+
 int main(void) {
+    test_shared_dispatch_keeps_tap();
     test_stable_home();
     test_latch_taken_by_poll();
     test_review_race();
