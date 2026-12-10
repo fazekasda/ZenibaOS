@@ -63,6 +63,8 @@ typedef struct {
     uint32_t busy_rejections;      // zb_display_present calls refused with BUSY
 } zb_display_stats_t;
 
+// The first call claims and sets up the hardware. Later calls only start the
+// backlight again at the boot level, which a MicroPython soft reset stops.
 zb_display_status_t zb_display_init(void);
 // Framebuffer readiness: true when nothing is pending or on the wire, so the
 // caller may draw and present. False while waiting for TE, while streaming,
