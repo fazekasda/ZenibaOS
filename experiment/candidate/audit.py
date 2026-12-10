@@ -91,9 +91,26 @@ def fixture_labels(path):
     return sorted(labels)
 
 
+def drawn_constants(path):
+    """Every string constant of a module except docstrings. Unlike the
+    image check's string_constants() it keeps short ones: the launcher's
+    "!" tag and the "'%s'" quotes are what the badge drew as blocks."""
+    with open(path) as f:
+        tree = ast.parse(f.read())
+    docs = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.ClassDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
+                docs.add(id(first.value))
+    return sorted({n.value for n in ast.walk(tree)
+                   if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs})
+
+
 def glyph_gaps(strings, font):
-    """Characters of strings that are neither a letter, a digit nor a glyph."""
-    allowed = set(string.ascii_letters) | set(string.digits) | set(font)
+    """Characters of strings that are neither a letter, a digit nor a glyph.
+    A newline only separates the lines the shell draws, so it needs none."""
+    allowed = set(string.ascii_letters) | set(string.digits) | set(font) | {"\n"}
     return sorted({c for s in strings for c in s if c not in allowed})
 
 
@@ -167,7 +184,7 @@ def main():
     # manifest name the S04 fixture uses, must be displayable by the font.
     drawn = []
     for path in [a.shell] + list(a.modules):
-        drawn += s05a.string_constants(path)
+        drawn += drawn_constants(path)
     labels = fixture_labels(a.labels)
     skipped = [l for l in labels if not l.isascii()]
     gaps = glyph_gaps(drawn + [l for l in labels if l.isascii()], font_chars(a.font))
