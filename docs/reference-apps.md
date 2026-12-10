@@ -60,21 +60,23 @@ and an unset RTC is the only error state and is drawn as text.
 ## The minutely worker
 
 The state machine is `apps/minutely/worker.py`. The constants at lines
-13-16 are the limits: `URL = "https://example.com/"`, `PERIOD_MS = 60000`,
+14-17 are the limits: `URL = "https://example.com/"`, `PERIOD_MS = 60000`,
 `POLL_MS = 5000`, `WAITING_MAX = 4`.
 
-- **start** (lines 84-86): registers the IPC service "minutely" with
+- **start** (lines 98-100): registers the IPC service "minutely" with
   `on_request` and schedules `tick` every `POLL_MS` = 5000 ms.
-- **EV_NET** (`0x4E10`, lines 90-94): the facade arrived in this
+- **EV_NET** (`0x4E10`, lines 104-108): the facade arrived in this
   instance's module cache as `zeniba_net`. The worker imports it from its
   own cache, keeps it, and calls `fetch()` once immediately. Before this
   event the worker has no network handle; `fetch()` returns without doing
-  anything while it is `None` (line 33). Nothing is requested offline.
-- **tick** (lines 80-81): calls `fetch()` on each 5-second pass.
-- **fetch** (lines 29-44): starts one request only if the facade is here,
+  anything while it is `None` (line 37). Nothing is requested offline.
+- **tick** (lines 84-95): counts the polls, answers parked "next"
+  requests once they have been parked for `NEXT_POLLS` (11) polls, and then
+  calls `fetch()`.
+- **fetch** (lines 33-48): starts one request only if the facade is here,
   no transfer is in flight (`S["t"] is None`), and `due()` says at least
   `PERIOD_MS` = 60000 ms passed since the last start, measured with
-  `ticks_diff` on the service's monotonic clock (lines 23-26). The first
+  `ticks_diff` on the service's monotonic clock (lines 27-30). The first
   fetch after EV_NET is always due. A start records its time in `S["last"]`
   and in `STARTS`, resets the digest and size, and calls `net.open(URL)`.
   `open()` raises only for a bad argument or when no handle is free
@@ -86,20 +88,20 @@ The state machine is `apps/minutely/worker.py`. The constants at lines
   the next attempt can only happen a minute later, because `S["last"]`
   was already set. Missed minutes add nothing: the rate rule
   measures from the last start, not from the last scheduled minute.
-- **EV_READABLE** (`0x4E01`, lines 95-96): `read()` pulls the body in
-  256-byte `readinto` chunks until the stream is empty (lines 47-60). Each
+- **EV_READABLE** (`0x4E01`, lines 109-110): `read()` pulls the body in
+  256-byte `readinto` chunks until the stream is empty (lines 51-64). Each
   byte folds into a rolling 32-bit digest, `d = (d * 31 + byte) &
-  0xFFFFFFFF` (lines 56-59), and `S["size"]` counts the bytes.
-- **EV_END** (`0x4E02`, lines 97-105): reads the last bytes, takes
+  0xFFFFFFFF` (lines 60-63), and `S["size"]` counts the bytes.
+- **EV_END** (`0x4E02`, lines 111-119): reads the last bytes, takes
   `result()`, closes the transfer and calls `finish()` with the service's
-  end code, or `-1` when the end code is `None` (line 105).
-- **finish** (lines 63-70): bumps `LATEST["seq"]`, records the status, the
+  end code, or `-1` when the end code is `None` (line 119).
+- **finish** (lines 67-74): bumps `LATEST["seq"]`, records the status, the
   monotonic time and the digest as an 8-digit hex string, then replies to
   every waiting "next" client with a copy of `LATEST`.
 
-The IPC service "minutely" answers two values (lines 73-77). "latest" is
+The IPC service "minutely" answers two values (lines 77-81). "latest" is
 answered at once with a copy of `LATEST`, which starts as `{seq: 0, status:
--1, t_mono: 0, body_digest: ""}` (line 19) and after a completed fetch is
+-1, t_mono: 0, body_digest: ""}` (line 23) and after a completed fetch is
 `{seq, status, t_mono, body_digest}`. `body_digest` is the rolling 32-bit
 fold of the body, not a cryptographic hash; it detects that the bytes
 changed, nothing more. "next" parks the request id, with the poll count it
@@ -112,10 +114,14 @@ A "next" request is answered when the next fetch ends, or after `NEXT_POLLS`
 = 11 polls of `POLL_MS` (about 55 s) with the latest result, whichever comes
 first. `tick()` runs every `POLL_MS` 5000, counts the polls, and first
 replies with `LATEST` to every waiter parked for `NEXT_POLLS` polls or more,
-so a "next" sent soon after a fetch cannot outlive the client's IPC timeout,
-at most 60 s (`TIMEOUT_MAX_MS` 60000 in `zeniba_ipc`) without an answer.
+so a "next" parked before a fetch is answered within about 55 s. That only
+beats the client's IPC timeout when the client passes a timeout of 55 s or
+more: the ceiling is `ZI_TIMEOUT_MAX_MS` 60000 (`zeniba_ipc.h:42`) but the
+default client timeout is `ZI_TIMEOUT_DEFAULT_MS` 2000 ms
+(`zeniba_ipc.h:41`), so a client that keeps the default can already have
+timed out before the early reply.
 
-To point the worker at another server, edit `URL` at `worker.py:13` in the
+To point the worker at another server, edit `URL` at `worker.py:14` in the
 copy installed on the badge's `apps/minutely` folder and reset. It is a
 constant in the app, not a setting; U04 adds no settings keys.
 
@@ -174,7 +180,7 @@ network service, which is outside U04. The facade offers:
 The event numbers the facade posts are `EV_NET` = `0x4E10` (line 20),
 `EV_READABLE` = `0x4E01` and `EV_END` = `0x4E02`, taken from
 `zeniba_net` and mirrored on the class (lines 33-36, and
-`worker.py:10-12`).
+`worker.py:11-13`).
 
 ## Screen off (row 300)
 
@@ -404,21 +410,24 @@ No badge has run any of this. Every row below is open:
 ## Limitations
 
 - One transfer at a time per worker: `fetch()` returns while a transfer is
-  in flight (`worker.py:33`), so a slow server delays the next minute's
+  in flight (`worker.py:37`), so a slow server delays the next minute's
   request instead of overlapping it.
-- The URL is a constant in the installed app (`worker.py:13`). Changing it
+- The URL is a constant in the installed app (`worker.py:14`). Changing it
   means editing the file on the badge; U04 adds no settings keys.
 - Software sleep only: the MCU's dormant modes are not used in V1
   (`zeniba_power.py:21`), so sleep saves the panel and the radio, not the
   core.
-- The body digest is a rolling 32-bit fold (`worker.py:56-59`), not a
+- The body digest is a rolling 32-bit fold (`worker.py:60-63`), not a
   cryptographic hash. It detects change, not tampering.
-- "next" waits are capped at `WAITING_MAX` = 4 (`worker.py:16`). A fifth
+- "next" waits are capped at `WAITING_MAX` = 4 (`worker.py:17`). A fifth
   caller is answered with the current result at once rather than parked.
 - A "next" request is answered when the next fetch ends, or after
   `NEXT_POLLS` = 11 polls of `POLL_MS` (about 55 s) with the latest result,
-  whichever comes first. A "next" answered early carries the `LATEST` of the
-  fetch that was running, not of a fetch that starts later.
+  whichever comes first. A "next" answered early carries the `LATEST` of
+  the last completed fetch, not of a fetch that starts later. On the badge a
+  timer delivery that is a full poll late merges the missed polls into one,
+  so under heavy load the poll count can lag real time and the early reply
+  can come after 60 s.
 - The facade is not an isolation boundary. A guest reaches the whole
   network `Service` through `zeniba_net._svc` (`zeniba_netapi.py:39`)
   and through any `Transfer._svc` (`zeniba_net.py:155`), and from there
