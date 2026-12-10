@@ -720,17 +720,27 @@ static void test_font_covers_printable_ascii(void) {
         if (c == ' ') {
             CHECK(n == 0);
         } else {
-            CHECK(n < 35);
+            CHECK(n > 0 && n < 35);
         }
     }
 
-    // Lower case maps to its upper case glyph.
+    // Lower case maps to its upper case glyph, pixel for pixel.
     for (char c = 'a'; c <= 'z'; c++) {
+        uint8_t lower[ZB_GLYPH_W * ZB_GLYPH_H];
+        unsigned k = 0;
         draw_cell(fb, c, white);
-        unsigned lower = glyph_pixel_count(fb, white);
+        for (int y = 0; y < ZB_GLYPH_H; y++) {
+            for (int x = 0; x < ZB_GLYPH_W; x++) {
+                lower[k++] = fb[y * ZB_LORES_WIDTH + x] == white;
+            }
+        }
         draw_cell(fb, (char)(c - 'a' + 'A'), white);
-        unsigned upper = glyph_pixel_count(fb, white);
-        CHECK(lower == upper);
+        k = 0;
+        for (int y = 0; y < ZB_GLYPH_H; y++) {
+            for (int x = 0; x < ZB_GLYPH_W; x++) {
+                CHECK(lower[k++] == (fb[y * ZB_LORES_WIDTH + x] == white));
+            }
+        }
     }
 
     // A character with no glyph draws the solid block, so the check above

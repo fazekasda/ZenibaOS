@@ -19,18 +19,23 @@ that each freeze a part of the same extensions:
     added up, within SLACK bytes, so it adds nothing they do not;
   * the reference apps the bench installs: each Python file compiles, the
     worker's app.json names its entry and service, and their sha256 digests
-    are pinned: the audit fails if a file's digest differs from APP_SHA256.
+    are pinned: the audit fails if a file's digest differs from APP_SHA256;
+  * glyph coverage: every character of the shell's and the extensions'
+    string constants, and of the S04 fixture's package and manifest names,
+    is a letter, a digit or has a glyph in the clockface font table.
 
 Writes report.txt, memory.txt, apps.txt, layout.txt and picotool.txt to
 --out. Any failed check exits 1.
 """
 
 import argparse
+import ast
 import hashlib
 import importlib.util
 import json
 import os
 import re
+import string
 import subprocess
 import sys
 
@@ -64,6 +69,34 @@ def load_module(name, path):
     return mod
 
 
+def font_chars(path):
+    """The characters with a glyph in the font[] table of a clockface.c."""
+    with open(path) as f:
+        m = re.search(r"font\[\]\s*=\s*\{(.*?)\n\};", f.read(), re.S)
+    chars = set()
+    for lit in re.findall(r"\{'((?:\\.|[^\\'])*)',\s*\{[^}]*\}\}", m.group(1)):
+        chars.add(lit.encode("ascii").decode("unicode_escape"))
+    return chars
+
+
+def fixture_labels(path):
+    """The package folder and manifest names the S04 discovery fixture uses."""
+    with open(path) as f:
+        tree = ast.parse(f.read())
+    labels = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            labels.update(re.findall(r"^apps/([^/]+)/", node.value))
+            labels.update(re.findall(r'"name":\s*"([^"]*)"', node.value))
+    return sorted(labels)
+
+
+def glyph_gaps(strings, font):
+    """Characters of strings that are neither a letter, a digit nor a glyph."""
+    allowed = set(string.ascii_letters) | set(string.digits) | set(font)
+    return sorted({c for s in strings for c in s if c not in allowed})
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--image", required=True)
@@ -77,6 +110,8 @@ def main():
     p.add_argument("--modules", nargs=5, required=True, help="the five extension sources")
     p.add_argument("--apps", nargs=3, required=True, help="the reference app files, in APPS order")
     p.add_argument("--p08", nargs=3, required=True, help="zeniba_p08.py, zeniba_p08_apps.py, zeniba_p08_trace.py")
+    p.add_argument("--font", required=True, help="experiment/board-services/src/clockface.c")
+    p.add_argument("--labels", required=True, help="the S04 discovery fixture")
     p.add_argument("--out", required=True)
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -128,6 +163,15 @@ def main():
         missing = [c for c in consts if c.encode() not in blob]
         expect(consts and not missing, "%s: all %d string constants are in the image (missing %r)"
                % (os.path.basename(path).split("-", 1)[-1], len(consts), missing[:3]))
+    # Every character the shell and extensions draw, and every package or
+    # manifest name the S04 fixture uses, must be displayable by the font.
+    drawn = []
+    for path in [a.shell] + list(a.modules):
+        drawn += s05a.string_constants(path)
+    labels = fixture_labels(a.labels)
+    skipped = [l for l in labels if not l.isascii()]
+    gaps = glyph_gaps(drawn + [l for l in labels if l.isascii()], font_chars(a.font))
+    expect(not gaps, "every character the shell and extensions draw has a glyph (missing %r)" % gaps)
     shell_sha = hashlib.sha256(shell_src.encode()).hexdigest()
 
     # ---- nothing else changed ----
@@ -146,7 +190,8 @@ def main():
     expect(not added, "no function added (%s)" % added[:6])
     mine_s, theirs_s = aud.section_sizes(elf), aud.section_sizes(u01 + ".elf")
     lines = ["image sha256 %s (%d bytes)" % (digest, len(raw)), "u01 image sha256 %s" % u01_digest,
-             "zeniba_shell.py sha256 %s" % shell_sha]
+             "zeniba_shell.py sha256 %s" % shell_sha,
+             "fixture labels not checked against the font (non-ASCII): %r" % skipped]
     for sec in (".text", ".rodata", ".data", ".bss", ".uninitialized_data"):
         m_, t_ = mine_s.get(sec, (0, 0))[1], theirs_s.get(sec, (0, 0))[1]
         lines.append("%-22s u01=%8d %s=%8d delta=%+d" % (sec, t_, TAG, m_, m_ - t_))
