@@ -73,7 +73,7 @@ Doing the copy in Python in `zeniba_shell.py` would also work, but it leaves `rt
 
 ## HF5 · Button edges survive a soft reset
 
-**Defect.** Found in session 2, when the first soft run of P08 on the HF1 image saw no button at all. A MicroPython soft reset calls `machine_pin_deinit()` (`ports/rp2/machine_pin.c`), which disables the edge interrupts of every GPIO. Board services stay initialised across a soft reset, so the next `_zeniba_board.init()` skipped `zb_input_init()`, and `zb_input_init()` itself returned early. From then until the next hard reset a button was seen only when a poll happened to find it down.
+**Defect.** Found in session 2, when the first soft run of P08 on the HF1 image saw no button at all. A MicroPython soft reset calls `machine_pin_deinit()` (`ports/rp2/machine_pin.c`), which disables the edge interrupts of every GPIO except the reserved CYW43 pin. Board services stay initialised across a soft reset, so the next `_zeniba_board.init()` skipped `zb_input_init()`, and `zb_input_init()` itself returned early. From then until the next hard reset a button was seen only when a poll happened to find it down.
 
 Measured at the REPL: `PROC0_INTE` for GPIO6, 7, 9, 10, 11 and 22 reads `0xc` (both edges) after a hard reset and `0x0` after a soft reset. With A's pin pulled low for 40 ms ten times and no poll in between, the presses that arrived were:
 
@@ -95,7 +95,7 @@ The last column shows that the handler order of HF1 matters as well.
 
 ## HF6 · The backlight survives a soft reset
 
-**Defect.** Found by the review of HF5 and confirmed on the badge in session 2. A soft reset also calls `machine_pwm_deinit_all()` (`ports/rp2/machine_pwm.c`), which stops every PWM slice. The backlight is slice 5, and nothing started it again. The counter stops where it is, so the pin stays high or low: full brightness, or a dark panel in about one soft reset out of five at the boot level. After such a reset the badge showed a dark panel, `CH5_CSR` read 0 and the counter stood at `0xf7fa`, above the compare level `0xc7ca`. Setting the brightness has no effect until the next hard reset.
+**Defect.** Found by the review of HF5 and confirmed on the badge in session 2. A soft reset also calls `machine_pwm_deinit_all()` (`ports/rp2/machine_pwm.c`), which stops every PWM slice. The backlight is slice 5, and nothing started it again. The counter stops where it is, so the pin stays high or low: full brightness, or a dark panel in about one soft reset out of five at the boot level. After such a reset the badge showed a dark panel, `CH5_CSR` read 0 and the counter stood at `0xf7fa`, above the compare level `0xc7ca`. Until the next hard reset the brightness can only switch the panel fully on or off: with the counter standing still, a level is either above it or below it.
 
 The display's TE interrupt also had the order problem of HF1: after a soft reset MicroPython's handler would clear its latch first, and a synchronized frame would wait for the 50 ms fallback. The shell and P08 do not use synchronized frames, but apps can.
 
