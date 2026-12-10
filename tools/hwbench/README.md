@@ -23,7 +23,8 @@ Every module is a flat file in this directory. Tests are `test_<module>.py` next
 | `evidence.py` | The session directory: identity, step records and attachments |
 | `report.py` | Renders a session as Markdown for an evidence PR |
 | `phases.py` | The steps of each phase of the plan |
-| `scanbench.py` | Generates trivial packages and times the badge's package scan (H6.15) |
+| `badgecode.py` | The MicroPython snippets the bench runs at the raw REPL (the HF1 tap test, both clocks, IPC, a held foreground, Home timing) and the parsers for what they print |
+| `scanbench.py` | Generates trivial packages and times the badge's package scan (H6.14) |
 | `runlog.py` | Logs pings to the badge and its DNS queries through a long run and summarises them (H7.02, H9.01) |
 | `cutloop.py` | Saves the boot selection in a loop while the operator cuts the power, and judges what came back (H8.01) |
 | `packages/probe/` | A foreground app that shows the minutely worker's latest result, installed on the badge for the bench |

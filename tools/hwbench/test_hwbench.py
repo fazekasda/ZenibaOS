@@ -250,6 +250,79 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("another board", str(e.exception))
         mounted.assert_not_called()
 
+    def test_flash_needs_the_mux(self):
+        _quiet(["mux", "stop"])
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        with mock.patch.object(phases, "image_path", return_value=Path("x.uf2")):
+            with self.assertRaises(phases.StepError) as e:
+                phases.flash(ctx, "candidate")
+        self.assertIn("mux", str(e.exception))
+
+    def test_an_error_that_quotes_a_secret_still_leaves_a_record(self):
+        def action(ctx):
+            raise phases.StepError("bad line: " + SECRET)
+
+        self._phase(phases.Step("T9.01", "Leaky", action=action))
+        self.assertEqual(_quiet(["run", "T9"])[0], hwbench.EXIT_FAIL)
+        self.assertEqual(self._last("T9.01")["observed"], "bad line: [redacted]")
+
+    def test_a_lost_list_of_secrets_stops_recording(self):
+        (self.bench / "redact.txt").unlink()
+        phases.write_private(self.bench / "hotspot.json", "{}")
+        with self.assertRaises(SystemExit):
+            _quiet(["run", "T9"])
+        with self.assertRaises(SystemExit):
+            _quiet(["report"])
+
+    def test_attachments_survive_a_second_request(self):
+        proof = Path(self.tmp.name) / "proof.txt"
+        proof.write_text("x")
+        _quiet(["run", "T9", "--only", "T9.03"])
+        self.assertEqual(_quiet(["done", "T9.03", "--pass", "--attach", str(proof)])[0], hwbench.EXIT_MANUAL)
+        (self.session / "flag").write_text("x")
+        _quiet(["done", "T9.03", "--pass", "--no-continue"])
+        self.assertEqual([a["name"] for a in self._last("T9.03")["attachments"]], ["proof.txt"])
+
+    def test_checks_read_only_what_follows_the_last_reset(self):
+        def action(ctx):
+            self._launch("foreground clock launched as instance 1")(ctx)
+            time.sleep(0.3)
+            ctx.check_from = ctx.badge().mark("reset")
+
+        self._phase(phases.Step("T9.01", "Reset", action=action, timeout=0.5,
+                                expect=(("up", phases._ZEN + "foreground clock launched"),)))
+        self.assertEqual(_quiet(["run", "T9"])[0], hwbench.EXIT_FAIL)
+
+    def test_a_reported_failure_does_not_wait_and_keeps_the_capture(self):
+        self._phase(phases.Step("T9.01", "P08", "manual", instruction="x", timeout=60.0,
+                                expect=(("end", r"P08 .* END run="),),
+                                after=lambda ctx: phases._p08_export(ctx, "p08-run9")))
+        _quiet(["run", "T9"])
+        self.fake.emit("P08 0 ms BEGIN run=p8aa power_on_run=1 version=x\r\n")
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        rc, out = _quiet(["done", "T9.01", "--fail", "--note", "hung"])
+        self.assertEqual(rc, hwbench.EXIT_FAIL, out)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertIn("BEGIN run=p8aa", (self.session / "p08-run9.log").read_text())
+
+    def test_a_script_runs_on_a_fresh_interpreter(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        off = phases.script_start(ctx, "print()\nfor i in range(3):\n    print('TAG i=%d' % i)\nprint('TAG done')\n")
+        lines = phases.script_wait(ctx, off, "^TAG done", 5)
+        self.assertEqual([x for x in lines if x.startswith("TAG i")], ["TAG i=0", "TAG i=1", "TAG i=2"])
+        off = phases.script_start(ctx, "print()\nraise ValueError('no')\n")
+        with self.assertRaises(phases.StepError) as e:
+            phases.script_wait(ctx, off, "^TAG done", 5)
+        self.assertIn("ValueError", str(e.exception))
+        self.assertTrue(ctx.badge().interrupt())
+
+    def test_a_blank_value_is_no_value(self):
+        self._phase(phases.Step("T9.01", "Measure", "measure", instruction="x", asks=("ma",)))
+        _quiet(["run", "T9"])
+        with self.assertRaises(SystemExit):
+            _quiet(["done", "T9.01", "--pass", "--value", "ma= "])
+
     def test_done_refuses_a_step_that_is_not_pending(self):
         with self.assertRaises(SystemExit):
             _quiet(["done", "T9.02", "--pass"])

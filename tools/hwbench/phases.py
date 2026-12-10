@@ -15,14 +15,21 @@ to record, or None.
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import struct
 import subprocess
 import time
 from pathlib import Path
+
+import badgecode
+import cutloop
+import logparse
+import scanbench
 
 # USB names of the images the bench runs: stock MicroPython and the ZenibaOS
 # images enumerate as Pimoroni, the board test as a Raspberry Pi Pico.
@@ -285,12 +292,15 @@ def flash(ctx, name):
     machine.bootloader() when a REPL answers, else asks for HOME + RESET."""
     d = devices()
     uf2 = image_path(ctx, name)
+    if not ctx.mux_running():
+        raise StepError("the serial mux is not running, so nothing tells the badge from another RP2350 board: "
+                        "hwbench.py mux start")
     drive = d.find_boot_drive(d.lsblk())
     how = "already in the boot ROM"
-    if drive is not None and ctx.mux_running() and ctx.badge().connected():
+    if drive is not None and ctx.badge().connected():
         raise StepError("%s is an RP2350 boot drive, but the badge is still running: it belongs to another board"
                         % drive.get("path"))
-    if drive is None and ctx.mux_running() and ctx.badge().connected():
+    if drive is None and ctx.badge().connected():
         b = ctx.badge()
         if b.interrupt(timeout=3.0):
             b.bootloader()
@@ -362,8 +372,60 @@ def copy_into(ctx, mnt, rel_src, rel_dst):
     return {rel_dst: d.copy_file(str(src), str(dst))}
 
 
+def script_start(ctx, code):
+    """Starts bench code in the raw REPL of a fresh interpreter, where the
+    frozen main.py has not run. Returns the log offset of its output."""
+    b = badge_ready(ctx, timeout=30.0)
+    if not b.raw_soft_reset():
+        raise StepError("no raw prompt after the soft reset")
+    off = b.mark("script")
+    b.exec_nowait(code)
+    return off
+
+
+def script_wait(ctx, since, done, timeout):
+    """The script's output lines once one matches `done`. A traceback or
+    the timeout fails the step."""
+    b = ctx.badge()
+    deadline = time.monotonic() + timeout
+    while True:
+        lines = [ln.text for ln in b.lines_since(since)]
+        if any(re.search(done, x) for x in lines):
+            return lines
+        if any(x.startswith("Traceback (most recent call last)") or "\x04Traceback" in x for x in lines):
+            raise StepError("the script raised:\n" + "\n".join(lines[-8:]))
+        if time.monotonic() >= deadline:
+            raise StepError("no line matching %r in %d s; last lines:\n%s" % (done, timeout, "\n".join(lines[-5:])))
+        time.sleep(0.5)
+
+
+def script_offset(ctx):
+    """Where the pending step's script began printing."""
+    return ctx.session.get_state()["pending"]["data"]["script_offset"]
+
+
+def parsed(fn, *args):
+    """A parser's result; its ValueError is a failed step."""
+    try:
+        return fn(*args)
+    except ValueError as e:
+        raise StepError(str(e))
+
+
+def keep_lines(ctx, name, lines):
+    """Attaches a script's output to the session. Returns the name."""
+    p = ctx.path / name
+    p.write_text("\n".join(lines) + "\n")
+    a = ctx.session.attach(str(p))
+    p.unlink()
+    return a["name"]
+
+
 def reset_via_repl(ctx):
+    """Hard reset. The step's console checks then read only this boot, not
+    an earlier one of the same step."""
     b = badge_ready(ctx)
+    ctx.check_from = b.mark("reset")
     b.reset()
     if not b.wait_disconnected(10.0):
         raise StepError("the badge did not reset")
@@ -465,9 +527,11 @@ def h0_hotspot(ctx):
                  "autoconnect", "no", "ssid", hs["ssid"], "802-11-wireless.mode", "ap",
                  "802-11-wireless.band", "bg", "ipv4.method", "shared", "ipv4.addresses", HOTSPOT_ADDR + "/24",
                  "ipv6.method", "disabled", "wifi-sec.key-mgmt", "wpa-psk"])
-        # The key goes in on stdin: arguments show in the process list.
-        ctx.run(["nmcli", "connection", "edit", HOTSPOT_CON],
-                input="set wifi-sec.psk %s\nsave persistent\nquit\n" % hs["key"])
+    # Every time, so that a connection left half made gets its key. It goes
+    # in on stdin: arguments show in the process list.
+    ctx.run(["nmcli", "connection", "edit", HOTSPOT_CON],
+            input="set 802-11-wireless.ssid %s\nset wifi-sec.psk %s\nsave persistent\nquit\n"
+                  % (hs["ssid"], hs["key"]))
     ctx.run(["nmcli", "connection", "up", HOTSPOT_CON], timeout=60)
     addrs = dns_query(HOTSPOT_ADDR, FIXTURE_HOST)
     if HOTSPOT_ADDR not in addrs:
@@ -478,28 +542,49 @@ def h0_hotspot(ctx):
     return {"hotspot": HOTSPOT_CON, "addr": HOTSPOT_ADDR, "fixture_dns": addrs, "example_dns": ex}
 
 
-def fixture_start(ctx, variant="good", log_chunks=False):
-    pidf = ctx.path / ("fixture-%s.pid" % variant)
-    if pidf.exists():
-        try:
-            os.kill(int(pidf.read_text()), 0)
-            return
-        except (OSError, ValueError):
-            pass
-    log = ctx.path / ("fixture-%s.jsonl" % variant)
-    argv = ["python3", str(ctx.repo / "tools/paced-fixture/fixture.py"), "serve", "--variant", variant,
-            "--port", str(FIXTURE_PORT), "--log", str(log)]
+def fixture_pid(ctx):
+    """(pid, name) of the running fixture, or (None, None)."""
+    try:
+        pid, name = (ctx.path / "fixture.pid").read_text().split()
+        os.kill(int(pid), 0)
+        return int(pid), name
+    except (OSError, ValueError):
+        return None, None
+
+
+def fixture_stop(ctx):
+    pid, _ = fixture_pid(ctx)
+    if pid is not None:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(50):
+            if fixture_pid(ctx)[0] is None:
+                break
+            time.sleep(0.1)
+        else:
+            raise StepError("the fixture (pid %d) did not stop" % pid)
+    (ctx.path / "fixture.pid").unlink(missing_ok=True)
+
+
+def fixture_start(ctx, log_chunks=False):
+    """The good variant on the fixture port, logging to fixture-good.jsonl,
+    or with every chunk logged to fixture-chunks.jsonl for the S02 bench."""
+    name = "chunks" if log_chunks else "good"
+    if fixture_pid(ctx)[1] == name:
+        return
+    fixture_stop(ctx)
+    argv = ["python3", str(ctx.repo / "tools/paced-fixture/fixture.py"), "serve", "--variant", "good",
+            "--port", str(FIXTURE_PORT), "--log", str(ctx.path / ("fixture-%s.jsonl" % name))]
     if log_chunks:
         argv.append("--log-chunks")
-    out = open(ctx.path / ("fixture-%s.out" % variant), "ab")
-    p = subprocess.Popen(argv, cwd=str(ctx.repo), stdout=out, stderr=out, stdin=subprocess.DEVNULL,
-                         start_new_session=True)
-    pidf.write_text("%d\n" % p.pid)
+    with open(ctx.path / ("fixture-%s.out" % name), "ab") as out:
+        p = subprocess.Popen(argv, cwd=str(ctx.repo), stdout=out, stderr=out, stdin=subprocess.DEVNULL,
+                             start_new_session=True)
+    (ctx.path / "fixture.pid").write_text("%d %s\n" % (p.pid, name))
     time.sleep(1.0)
     if p.poll() is not None:
-        pidf.unlink()
-        raise StepError("the fixture exited with code %d; is port %d taken? See %s"
-                        % (p.returncode, FIXTURE_PORT, out.name))
+        (ctx.path / "fixture.pid").unlink()
+        raise StepError("the fixture exited with code %d; is port %d taken? See fixture-%s.out"
+                        % (p.returncode, FIXTURE_PORT, name))
 
 
 def h0_fixture_serving(ctx):
@@ -647,10 +732,7 @@ def h4_disk_check(ctx):
     d = devices()
     vol = public_volume(ctx, timeout=10.0)
     mnt = d.mount(vol["path"])
-    want = {}
-    for line in bench_file(ctx, "tufty-drive.sha256").read_text().splitlines():
-        digest, _, name = line.partition("  ")
-        want[name] = digest
+    want = listing(ctx, "tufty-drive.sha256")
     got = d.tree_digests(mnt)
     missing = sorted(set(want) - set(got))
     changed = sorted(k for k in set(want) & set(got) if want[k] != got[k])
@@ -732,6 +814,250 @@ def h5_repair_clock(ctx):
     return {"clock_sha256": got}
 
 
+def h5_clock_set(ctx):
+    """After Set clock (U03) both clocks hold the time the operator set.
+    Then the host puts the right UTC time back through rtc_set()."""
+    b = badge_ready(ctx)
+    got = parsed(badgecode.parse_clocks, b.run(badgecode.CLOCKS).splitlines(), time.time())
+    if got["status"] != 0 or abs(got["aon_minus_rtc_s"]) > 1:
+        raise StepError("the clocks differ after Set clock: %r" % got)
+    line = [x for x in (ln.text for ln in b.lines_since(ctx.session.get_state()["pending"]["offset"] or 0))
+            if "clock set to " in x]
+    if not line:
+        raise StepError("the console did not print the time that was set")
+    off = b.run("import _zeniba_board as bd\nprint(bd.rtc_set(%r))\n" % time.strftime(
+        "%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 0.3))).strip()
+    back = parsed(badgecode.parse_clocks, b.run(badgecode.CLOCKS).splitlines(), time.time())
+    if off != "0" or abs(back["rtc_offset_s"]) > 2 or abs(back["aon_minus_rtc_s"]) > 1:
+        raise StepError("the right time did not go back: rtc_set %s, %r" % (off, back))
+    reset_via_repl(ctx)
+    return {"set_by_wearer": line[-1].split("clock set to ", 1)[1], "after_set": got, "after_restore": back}
+
+
+# H4 · The drive as it was in H1 -----------------------------------------
+
+
+def h4_drive_contents(ctx):
+    """Puts the H1 backup back on the public volume in USB disk mode and
+    removes everything else, so that H4.04 compares against stock."""
+    want = listing(ctx, "tufty-drive.sha256")
+    src = bench_file(ctx, "tufty-drive")
+    vol, mnt = enter_disk_mode(ctx)
+    d = devices()
+    have = d.tree_digests(mnt)
+    extra = sorted(set(have) - set(want))
+    for rel in extra:
+        os.unlink(os.path.join(mnt, rel))
+    for base, dirs, files in os.walk(mnt, topdown=False):
+        if base != mnt and not dirs and not files and "System Volume Information" not in base:
+            os.rmdir(base)
+    t0 = time.monotonic()
+    copied = 0
+    todo = sorted(k for k in want if have.get(k) != want[k])
+    for rel in todo:
+        d.copy_file(str(src / rel), os.path.join(mnt, rel))
+        copied += (src / rel).stat().st_size
+    took = time.monotonic() - t0
+    eject(ctx, vol)
+    return {"removed": len(extra), "copied_files": len(todo), "copied_bytes": copied, "copy_s": round(took, 1)}
+
+
+def listing(ctx, name):
+    """{relative path: sha256} from a `sha256  path` file in BENCH."""
+    want = {}
+    for line in bench_file(ctx, name).read_text().splitlines():
+        digest, _, rel = line.partition("  ")
+        want[rel] = digest
+    return want
+
+
+# H6 · Benches from the candidate's REPL ---------------------------------
+
+
+CANDIDATE_VERSION = "bw-1.29.0-gc-zenibaos-v1-candidate"
+P08_CANDIDATE = ["p08-cand1", "p08-cand2", "p08-cand3", "p08-cand4"]
+
+
+def h6_p08_start(ctx, fresh):
+    """Starts the P08 gate from the candidate's REPL. `fresh` starts it on
+    a new interpreter; otherwise it follows the recovery boot, as
+    docs/v1-bench.md describes."""
+    b = badge_ready(ctx, timeout=30.0)
+    if fresh and not b.raw_soft_reset():
+        raise StepError("no raw prompt after the soft reset")
+    b.exec_nowait("print()\nimport zeniba_p08\nzeniba_p08.main()\n")
+    return {"started": "on a fresh interpreter" if fresh else "after the recovery boot"}
+
+
+def h6_s02(ctx):
+    fixture_start(ctx, log_chunks=True)
+    try:
+        off = script_start(ctx, "print()\nimport zeniba_s02\nzeniba_s02.main()\n")
+        lines = script_wait(ctx, off, r"^S02 RESULT ", 600)
+    finally:
+        fixture_start(ctx)
+    log = ctx.path / "s02-badge.log"
+    log.write_text("\n".join(lines) + "\n")
+    out = ctx.run(["python3", "experiment/storage/correlate_s02.py", str(log),
+                   str(ctx.path / "fixture-chunks.jsonl")], check=False)
+    (ctx.path / "s02-correlate.txt").write_text(out)
+    for name in ("s02-badge.log", "s02-correlate.txt", "fixture-chunks.jsonl"):
+        ctx.session.attach(str(ctx.path / name))
+    data = {"result": [x for x in lines if x.startswith("S02 RESULT")][-1],
+            "flash": [x for x in lines if x.startswith("S02 FLASH")][-1:],
+            "load": [x for x in lines if x.startswith("S02 LOAD")][-1:],
+            "correlate": out.strip().splitlines()[-1] if out.strip() else ""}
+    reset_via_repl(ctx)
+    if "RESULT INCONCLUSIVE" not in data["result"]:
+        raise StepError("the badge's local checks did not pass: %s" % data["result"])
+    if not re.search(r"\bPASS\b", out) or re.search(r"\b(FAIL|INCONCLUSIVE)\b", data["correlate"]):
+        raise StepError("the correlator did not print PASS: %r" % data)
+    return data
+
+
+def select_defaults(ctx, foreground, worker):
+    b = badge_ready(ctx, timeout=30.0)
+    out = b.run("import zeniba_settings as zs\nprint('SELECTED', zs.save(%r, %r))\n" % (foreground, worker))
+    if "'source': 'saved'" not in out:
+        raise StepError("the selection was not saved: %s" % out.strip())
+
+
+def h6_ipc_install(ctx):
+    vol, mnt = enter_disk_mode(ctx)
+    digests = {}
+    for name in ("ipcsrv", "ipcfg"):
+        digests.update(copy_into(ctx, mnt, "tools/hwbench/packages/" + name, "apps/" + name))
+    eject(ctx, vol)
+    select_defaults(ctx, "ipcfg", "ipcsrv")
+    return {"copied": {k: v for k, v in digests.items() if "__pycache__" not in k}}
+
+
+def h6_ipc_start(ctx):
+    off = script_start(ctx, badgecode.IPCBENCH)
+    script_wait(ctx, off, r"IPCBENCH press HOME", 90)
+    return {"script_offset": off}
+
+
+def h6_ipc_result(ctx):
+    lines = script_wait(ctx, script_offset(ctx), r"IPCBENCH done", 90)
+    name = keep_lines(ctx, "h6-ipc.txt", lines)
+    got = parsed(badgecode.parse_ipcbench, lines)
+    select_defaults(ctx, "clock", "minutely")
+    reset_via_repl(ctx)
+    bad = [k for k, ok in got["checks"].items() if not ok]
+    if bad:
+        raise StepError("IPC checks failed: %s; see %s" % ("; ".join(bad), name))
+    return {"checks": sorted(got["checks"]), "ipc": got["stages"]["resumed"]["ipc"],
+            "queued_while_held": got["stages"]["waited"]["queued"], "after_stop": got["after_stop"],
+            "alloc": {k: v["alloc"] for k, v in got["stages"].items()}, "log": name}
+
+
+def h6_scan(ctx):
+    """Scan time and heap with 5, 30 and 64 packages, clock and minutely
+    among them and running. The other packages move out of apps/ first, so
+    the counts are exact, and come back at the end."""
+    out = {}
+    d = devices()
+    vol, mnt = enter_disk_mode(ctx)
+    apps, aside = Path(mnt) / "apps", Path(mnt) / "apps-aside"
+    if aside.exists():
+        raise StepError("apps-aside exists from an earlier attempt; put it back by hand")
+    apps.rename(aside)
+    for name in ("clock", "minutely"):
+        copy_into(ctx, mnt, "apps/" + name, "apps/" + name)
+    done = 2
+    try:
+        for count in (5, 30, 64):
+            if vol is None:
+                vol, mnt = enter_disk_mode(ctx)
+                apps, aside = Path(mnt) / "apps", Path(mnt) / "apps-aside"
+            scanbench.generate(str(apps), count - done, start=done - 2)
+            done = count
+            subprocess.run(["sync", "-f", str(mnt)], check=True)
+            eject(ctx, vol)
+            vol = None
+            off = script_start(ctx, badgecode.SHELL + "run(5000)\n" + scanbench.scan_code()
+                               + "print('SCANBENCH done worker=%d' % z.phase(1))\n")
+            lines = script_wait(ctx, off, r"^SCANBENCH done worker=2", 180)
+            got = parsed(scanbench.parse_scan, "\n".join(lines))
+            if (got["packages"], got["ok"], got["state"]) != (count, count, "scanned"):
+                raise StepError("%d packages scanned as %r" % (count, got))
+            out[str(count)] = got
+    finally:
+        if vol is None:
+            vol, mnt = enter_disk_mode(ctx)
+            apps, aside = Path(mnt) / "apps", Path(mnt) / "apps-aside"
+        if apps.exists():
+            shutil.rmtree(apps)
+        aside.rename(apps)
+        d.unmount(vol["path"])
+        eject(ctx, vol)
+    return {"scan": out}
+
+
+# H7 · Measurements the badge takes itself -------------------------------
+
+
+def h7_home_time(ctx):
+    off = script_start(ctx, badgecode.hometime_code(10))
+    lines = script_wait(ctx, off, r"HOMETIME done", 120)
+    got = parsed(badgecode.parse_hometime, lines)
+    reset_via_repl(ctx)
+    return got
+
+
+def h7_held(ctx, minutes=10):
+    off = script_start(ctx, badgecode.held_code(minutes))
+    lines = script_wait(ctx, off, r"HELD done", minutes * 60 + 120)
+    name = keep_lines(ctx, "h7-held.txt", lines)
+    got = parsed(badgecode.parse_held, lines)
+    reset_via_repl(ctx)
+    if not got["resumed"]:
+        raise StepError("the foreground did not resume: %r" % got)
+    return dict(got, log=name)
+
+
+# H8 · Power cuts --------------------------------------------------------
+
+
+# Three pairs, so that an older selection coming back shows: with two, the
+# one before the last is always the one being written.
+CUT_PAIRS = (("clock", None), ("clock", "minutely"), (None, "minutely"))
+
+
+def h8_cuts(ctx, cuts=10, wait_s=120):
+    """The badge saves the selection in a loop while the operator pulls the
+    cable, with no battery fitted. After every cut the selection must be
+    the last one saved or the one being saved. The screen tells the operator when to pull."""
+    b = badge_ready(ctx, timeout=30.0)
+    results, saves = [], []
+    for cut in range(1, cuts + 1):
+        off = b.mark("cut %d" % cut)
+        b.exec_nowait("print()\n" + cutloop.loop_code(cut, CUT_PAIRS))
+        if not b.wait_disconnected(wait_s):
+            raise StepError("cut %d: the cable was not pulled in %d s" % (cut, wait_s))
+        saved = cutloop.parse_saved([ln.text for ln in b.lines_since(off)])
+        saves += [x["us"] for x in saved]
+        if not b.wait_connected(wait_s):
+            raise StepError("cut %d: the cable did not come back in %d s" % (cut, wait_s))
+        time.sleep(4.0)  # let the shell boot and start the saved apps
+        b = badge_ready(ctx)
+        check = parsed(cutloop.parse_check, b.run(cutloop.check_code()).splitlines())
+        got = cutloop.judge(saved, check, CUT_PAIRS)
+        ctx.out("cut %d: %s, %d saves, in flight %s" % (cut, got["why"], got["saves"], got["in_flight"]))
+        results.append(dict(got, private=check["private"]))
+    b.run("import zeniba_settings as zs\nzs.save('clock', 'minutely')\n")
+    reset_via_repl(ctx)
+    total = cutloop.summarize(results)
+    saves.sort()
+    data = {"summary": total, "cuts": results,
+            "save_ms": {"median": round(saves[len(saves) // 2] / 1000, 1), "max": round(saves[-1] / 1000, 1)}
+            if saves else {}}
+    if total["failed"]:
+        raise StepError("the selection was lost or old after cuts %r: %r" % (total["failed"], results))
+    return data
+
+
 # H10 · Restore ----------------------------------------------------------
 
 
@@ -746,10 +1072,7 @@ def h10_restore_drive(ctx):
     src = bench_file(ctx, "tufty-drive")
     d.copy_tree(str(src), mnt)
     got = d.tree_digests(mnt)
-    want = {}
-    for line in bench_file(ctx, "tufty-drive.sha256").read_text().splitlines():
-        digest, _, name = line.partition("  ")
-        want[name] = digest
+    want = listing(ctx, "tufty-drive.sha256")
     bad = sorted(k for k in want if got.get(k) != want[k])
     d.unmount(vol["path"])
     d.eject(vol["path"])
@@ -766,6 +1089,13 @@ _ZEN = "^ZenibaOS: "
 _FG_FAILED = _ZEN + r"foreground clock (failed to start|raised)"
 _BY_AGENT = ("Not scripted yet: the agent driving the bench runs this step by hand from the plan and "
              "records the result with done or skip.")
+
+_P08_PRESSES = ("When the screen shows PRESS A, press A once, at once. Later the clock stops advancing for up to "
+                "12 s: press HOME once while it is frozen. Answer after the clock has run again for a moment and the "
+                "screen no longer changes.")
+_P08_SCREEN = "CLOCK, then PRESS A while the download pauses, then the clock again"
+_P08_EXPECT = (("result", r"P08 .* RESULT PASS"), ("end", r"P08 .* END run="))
+_P08_FAIL = (r"P08 .* RESULT (FAIL|SKIP)",)
 
 PHASE_TITLES = {
     "H0": "Host preflight",
@@ -842,10 +1172,15 @@ PHASES = {
     ],
     "H3": [
         Step("H3.00", "Back to stock firmware for bench install", action=lambda ctx: flash(ctx, "stock")),
-        Step("H3.01", "Install the P08 provisioning on stock firmware (bench install)",
-             action=lambda ctx: {"bench": bench_sh(ctx, "install").splitlines()[-1]}),
+        Step("H3.01", "Record the LittleFS root and install the P08 provisioning (bench record, install)",
+             action=lambda ctx: _p08_install(ctx)),
         Step("H3.02", "Fixture serving with its own log for P08", action=lambda ctx: fixture_start(ctx)),
         Step("H3.03", "Flash the P08 image", action=lambda ctx: flash(ctx, "p08")),
+        Step("H3.10", "HF1: a tap that no poll sees still arrives", "manual", action=lambda ctx: _hf1_start(ctx),
+             instruction="The screen shows TAP A ONCE. Give A one short tap, whenever you like. The screen then "
+                         "shows DONE.",
+             screen="TAP A ONCE, then DONE", after=lambda ctx: _hf1_result(ctx),
+             gates=("HF1 button edges", "P08 controls")),
         Step("H3.04", "Soft run 1", "manual", action=lambda ctx: _p08_soft_start(ctx),
              instruction="Watch the badge for about 4 minutes. When the screen shows PRESS A, press A once, "
                          "within 15 s. Later the clock stops advancing for up to 12 s: press HOME once while it is "
@@ -897,6 +1232,8 @@ PHASES = {
              screen="Recovery: 'C was held at start'",
              expect=(("gesture", _ZEN + r"recovery gesture \(C held\)"),), timeout=30.0,
              gates=("U01 GPIO 10 at reset", "U01 recovery"), photo=True),
+        Step("H4.07", "Put the stock files back on the public volume", action=h4_drive_contents,
+             gates=("S05 copy throughput",)),
         Step("H4.04", "Double-tap RESET into USB disk mode", "manual",
              instruction="Press RESET twice within one second.",
              screen="USB DISK MODE with the instructions; the host sees the public drive",
@@ -906,6 +1243,11 @@ PHASES = {
                          "is dark, then press RESET once more to boot the candidate.",
              screen="Dark screen; the host sees the RP2350 drive",
              after=lambda ctx: _boot_rom_seen(), gates=("S05 BOOTSEL",)),
+        Step("H4.06", "HF4: punctuation in the launcher and in recovery", "manual",
+             instruction="In the launcher, press DOWN until one of the stock packages, for example iss_tracker, is "
+                         "selected. Then open Storage and recovery.",
+             screen="No solid blocks: the ! tag, underscores, parentheses, commas and apostrophes are readable",
+             gates=("HF4 glyphs", "U01 legibility"), photo=True),
     ],
     "H5": [
         Step("H5.01", "Install clock and minutely over USB, eject", action=h5_install,
@@ -964,19 +1306,58 @@ PHASES = {
         Step("H5.13", "The repaired clock is the default", "manual",
              instruction="Read the screen.", screen="The clock, advancing every second",
              gates=("U05 integrated workflow",), photo=True),
+        Step("H5.14", "HF2: Set clock sets both clocks", "manual",
+             instruction="HOME, then Set clock (A). Press A three times to reach the hour, press UP once, then "
+                         "press A three more times. The host puts the right time back afterwards.",
+             screen="SET CLOCK, then 'Clock set to ...'",
+             expect=(("set", _ZEN + r"clock set to \d{4}-"),), after=h5_clock_set,
+             gates=("HF2 rtc_set", "U03 rtc_set"), photo=True),
     ],
     "H6": [
-        Step("H6.01", "P08 repeat on the candidate", "manual",
-             instruction="Follow docs/v1-bench.md 'Repeat P08 on the candidate'. The agent runs bench record and "
-                         "install against the candidate's private volume and starts zeniba_p08.main() from the "
-                         "REPL; press A and HOME when asked.",
-             gates=("U05 P08 repeat", "U05 callback duration", "U05 radio gaps", "U05 memory peaks")),
-        Step("H6.02", "S02 flash stalls from the candidate", "manual",
-             instruction="The agent starts the fixture with --log-chunks and zeniba_s02.main() from the REPL.",
-             gates=("U05 flash stalls", "S02 stalls")),
-        Step("H6.03", "S01 IPC on the badge", "manual", instruction="docs/ipc.md on-device steps.",
-             gates=("S01", "U02 queued IPC")),
-        Step("H6.04", "Scan time with 5, 30 and 64 packages", "manual", instruction="docs/packages.md step 5.",
+        Step("H6.01", "P08 on the candidate: record its private volume and install the provisioning",
+             action=lambda ctx: _p08_install(ctx)),
+        Step("H6.02", "Recovery boot before the gate", "manual",
+             instruction="Hold C, press and release RESET, keep holding C until the recovery screen shows.",
+             screen="Recovery: 'C was held at start'",
+             expect=(("gesture", _ZEN + r"recovery gesture \(C held\)"),), timeout=30.0),
+        Step("H6.03", "P08 on the candidate, run 1", "manual", action=lambda ctx: h6_p08_start(ctx, fresh=False),
+             instruction=_P08_PRESSES, screen=_P08_SCREEN,
+             expect=_P08_EXPECT, timeout=600.0, fail_on=_P08_FAIL,
+             after=lambda ctx: _p08_export(ctx, "p08-cand1"),
+             gates=("U05 P08 repeat", "U05 callback duration", "U05 radio gaps")),
+        Step("H6.04", "P08 on the candidate, run 2", "manual", action=lambda ctx: h6_p08_start(ctx, fresh=True),
+             instruction=_P08_PRESSES, screen=_P08_SCREEN,
+             expect=_P08_EXPECT, timeout=600.0, fail_on=_P08_FAIL,
+             after=lambda ctx: _p08_export(ctx, "p08-cand2"), gates=("U05 P08 repeat",)),
+        Step("H6.05", "P08 on the candidate, run 3", "manual", action=lambda ctx: h6_p08_start(ctx, fresh=True),
+             instruction=_P08_PRESSES, screen=_P08_SCREEN,
+             expect=_P08_EXPECT, timeout=600.0, fail_on=_P08_FAIL,
+             after=lambda ctx: _p08_export(ctx, "p08-cand3"), gates=("U05 P08 repeat",)),
+        Step("H6.06", "Cold boot into recovery", "manual",
+             instruction="Unplug the USB cable and the LiPo, wait 10 s, then hold C while you plug the USB cable "
+                         "back in. Keep holding C until the recovery screen shows. Leave the LiPo out.",
+             screen="Recovery: 'C was held at start'",
+             expect=(("gesture", _ZEN + r"recovery gesture \(C held\)"),), timeout=30.0),
+        Step("H6.07", "P08 on the candidate, cold run", "manual", action=lambda ctx: h6_p08_start(ctx, fresh=False),
+             instruction=_P08_PRESSES, screen=_P08_SCREEN,
+             expect=_P08_EXPECT, timeout=600.0, fail_on=_P08_FAIL,
+             after=lambda ctx: _p08_export(ctx, "p08-cand4"), gates=("U05 P08 repeat", "U05 memory peaks")),
+        Step("H6.08", "Correlate the four runs on the candidate",
+             action=lambda ctx: _p08_correlate(ctx, P08_CANDIDATE, CANDIDATE_VERSION),
+             gates=("U05 P08 repeat", "U05 radio gaps", "U05 memory peaks")),
+        Step("H6.09", "S02: saves under load, correlated with the fixture", action=h6_s02,
+             gates=("U05 flash stalls", "S02 stalls", "S02 DMA guard")),
+        Step("H6.10", "Put the candidate's private volume back (bench restore)",
+             action=lambda ctx: _p08_restore(ctx, image=None, captures="p08-cand*.log")),
+        Step("H6.11", "Install the IPC bench packages", action=h6_ipc_install),
+        Step("H6.12", "S01: IPC across a stop, a restart and Home", "manual", action=h6_ipc_start,
+             instruction="The screen shows IPCFG weather with counters. Press HOME once. The launcher opens, and "
+                         "after 5 s the app comes back by itself.",
+             screen="The launcher for 5 s, then IPCFG weather again",
+             after=h6_ipc_result, gates=("S01", "U02 queued IPC", "U05 queued IPC")),
+        Step("H6.13", "Put clock and minutely back as the defaults", action=h5_install,
+             expect=(("defaults", _ZEN + r"foreground clock launched"),), timeout=30.0),
+        Step("H6.14", "Scan time and heap with 5, 30 and 64 packages", action=h6_scan,
              gates=("S04 scan time", "U01 scan time")),
     ],
     "H7": [
@@ -1005,11 +1386,14 @@ PHASES = {
         Step("H7.06", "Wi-Fi leave and rejoin", "manual",
              instruction="The agent stops the hotspot for 60 s and starts it again. Watch the launcher's link "
                          "state.", asks=("rejoin_s",), gates=("U04 rejoin", "U01 join")),
+        Step("H7.07", "Home to the launcher's frame, on the badge's clock", action=h7_home_time,
+             gates=("U02 Home to launcher",)),
+        Step("H7.08", "A foreground held for ten minutes", action=h7_held,
+             gates=("U02 held memory",)),
     ],
     "H8": [
-        Step("H8.01", "Power cut during selection saves", "manual",
-             instruction="LiPo unplugged. The agent loops selection saves from the REPL; pull the cable 10 times "
-                         "at random moments.", gates=("S03 power loss", "S06 power loss")),
+        Step("H8.01", "Power cut during selection saves, ten times", action=h8_cuts,
+             gates=("S03 power loss", "S06 power loss")),
         Step("H8.02", "USB pulled during a host copy", "manual", instruction=_BY_AGENT,
              gates=("S05 interrupted copy",)),
         Step("H8.03", "Host format of the public volume", "manual", instruction=_BY_AGENT,
@@ -1101,12 +1485,37 @@ def _boardtest_time(ctx):
     b.write(time.strftime("time %Y-%m-%d %H:%M:%S\r", time.gmtime()).encode())
 
 
+def _p08_install(ctx):
+    """bench install, after bench record when this private directory has no
+    record yet. Each P08 bench needs a directory of its own: record refuses
+    to run twice, and restore compares with the record."""
+    out = []
+    if not (ctx.need_bench() / "record-complete").exists():
+        out.append(bench_sh(ctx, "record").splitlines()[-1])
+    out.append(bench_sh(ctx, "install").splitlines()[-1])
+    return {"bench": out}
+
+
+def _hf1_start(ctx):
+    """Starts the HF1 tap test; it waits for the tap and ends itself."""
+    b = badge_ready(ctx, timeout=30.0)
+    off = b.mark("irqtest")
+    b.exec_nowait(badgecode.irqtest_code(900))
+    b.expect(r"IRQTEST start ", 10.0, since=off)
+    return {"script_offset": off}
+
+
+def _hf1_result(ctx):
+    lines = script_wait(ctx, script_offset(ctx), r"IRQTEST end ", 15)
+    got = parsed(badgecode.parse_irqtest, lines)
+    ctx.badge().interrupt()
+    if not got["ok"]:
+        raise StepError("the tap did not come back as one press: %r" % got)
+    return got
+
+
 def _p08_soft_start(ctx):
-    b = ctx.badge()
-    if not b.wait_connected(20.0):
-        raise StepError("no serial port")
-    b.write(b"\x03")
-    time.sleep(0.3)
+    b = badge_ready(ctx)
     b.write(b"\x04")
 
 
@@ -1115,34 +1524,53 @@ def _p08_export(ctx, name):
     the correlator and bench restore read."""
     state = ctx.session.get_state()
     off = state.get("pending", {}).get("offset") or 0
+    ended = True
     try:
         # The operator may answer before the run is over.
-        ctx.badge().expect(r"P08 .* END run=", 600.0, since=off)
+        ctx.badge().expect(r"P08 .* END run=", 600.0 if ctx.operator_passed else 0.0, since=off)
     except Exception:
-        raise StepError("the P08 run printed no END line")
+        ended = False
     lines = [ln.text for ln in ctx.badge().lines_since(off)]
     p = ctx.path / (name + ".log")
     p.write_text("\n".join(lines) + "\n")
+    if not ended:
+        raise StepError("the P08 run printed no END line; the capture so far is %s" % p.name)
     return {"capture": p.name, "lines": len(lines)}
 
 
-def _p08_correlate(ctx, runs):
-    out = {}
+def _p08_correlate(ctx, runs, version=None):
+    """Correlates each capture once the fixture has logged the end of its
+    `owned` transfer, about 120 s after the badge's END."""
+    out, metrics = {}, {}
     log = ctx.path / "fixture-good.jsonl"
     for r in runs:
         cap = ctx.path / (r + ".log")
+        text = cap.read_text()
+        run = re.search(r" BEGIN run=(p8[0-9a-f]+) ", text)
+        if run is None:
+            raise StepError("%s holds no BEGIN line" % cap.name)
+        deadline = time.monotonic() + 180
+        while not any('"%s-owned"' % run.group(1) in x and '"aborted"' in x for x in log.read_text().splitlines()):
+            if time.monotonic() > deadline:
+                raise StepError("the fixture never logged the aborted transfer of %s" % run.group(1))
+            time.sleep(2)
         merged = ctx.path / (r + "-merged.txt")
-        res = ctx.run(["python3", "experiment/lifecycle/correlate.py", "--badge", str(cap), "--fixture", str(log),
-                       "--out", str(merged)], check=False)
+        argv = ["python3", "experiment/lifecycle/correlate.py", "--badge", str(cap), "--fixture", str(log),
+                "--out", str(merged)]
+        res = ctx.run(argv + (["--version", version] if version else []), check=False)
         out[r] = "CORRELATE PASS" in res
+        metrics[r] = re.findall(r"P08 +-?\d+ ms ((?:RADIO|MEM|LIMIT|RESULT|BEGIN|BOARD) .*)", text)
+        for p in (cap, merged):
+            if p.exists():
+                ctx.session.attach(str(p))
     if not all(out.values()):
         raise StepError("correlation failed: %r" % out)
-    return {"correlate": out}
+    return {"correlate": out, "metrics": metrics}
 
 
-def _p08_restore(ctx):
-    r = flash(ctx, "stock")
-    caps = sorted(str(p) for p in ctx.path.glob("p08-run*.log"))
+def _p08_restore(ctx, image="stock", captures="p08-run*.log"):
+    r = flash(ctx, image) if image else {}
+    caps = sorted(str(p) for p in ctx.path.glob(captures))
     out = bench_sh(ctx, "restore", *caps)
     if "restore verified" not in out:
         raise StepError("bench restore did not verify")
@@ -1158,6 +1586,7 @@ def _worker_latest(ctx):
     Status 0 is a complete fetch; 1 is ERR_CLOCK, 10 ERR_PROTOCOL
     (docs/network-service.md, terminal codes)."""
     b = badge_ready(ctx)
+    clocks = parsed(badgecode.parse_clocks, b.run(badgecode.CLOCKS).splitlines(), time.time())
     out = b.run(
         "import _zeniba as z\n"
         "m = z.modules(1)\n"
@@ -1176,7 +1605,12 @@ def _worker_latest(ctx):
     if got is None:
         raise StepError("no minutely worker in slot 1")
     latest, starts = got
-    data = {"worker_latest": latest, "worker_starts_ms": starts}
+    data = {"worker_latest": latest, "worker_starts_ms": starts, "clocks": clocks}
+    # HF2. The boot's own line, "clock copied-from-pcf85063a", is printed
+    # before the host can reopen the port; clock_sync() returns its value.
+    if clocks["sync"] != "copied-from-pcf85063a" or int(clocks["aon"][:4]) < 2025 \
+            or abs(clocks["aon_minus_rtc_s"]) > 1:
+        raise StepError("the always-on timer was not set from the PCF85063A at boot: %r" % clocks)
     if latest.get("status") != 0 or latest.get("seq", 0) < 1:
         raise StepError("the worker's last fetch ended with status %r after %d requests: %r"
                         % (latest.get("status"), len(starts), latest))

@@ -116,7 +116,8 @@ class Session:
         for p in sorted(self.path.rglob("*")):
             if p.is_file() and not p.is_symlink():
                 data = p.read_bytes()
-                if any(s.encode("utf-8") in data for s in self._redactions):
+                forms = [f for s in self._redactions for f in (s, json.dumps(s)[1:-1])]
+                if any(f.encode("utf-8") in data for f in forms):
                     out.append(str(p.relative_to(self.path)))
         return out
 

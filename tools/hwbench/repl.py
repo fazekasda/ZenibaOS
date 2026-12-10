@@ -291,7 +291,10 @@ class Badge:
         For code that resets the badge, where no result can come back.
         """
         self._enter_raw("exec nowait", timeout)
-        self.write(code.encode("utf-8"))
+        data = code.encode("utf-8")
+        for i in range(0, len(data), _EXEC_CHUNK):
+            self.write(data[i : i + _EXEC_CHUNK])
+            time.sleep(0.01)
         self.write(b"\x04")
 
     def reset(self):
@@ -301,6 +304,19 @@ class Badge:
     def bootloader(self):
         """Boot the badge's bootloader through ``machine.bootloader()``."""
         self.exec_nowait("import machine\nmachine.bootloader()")
+
+    def raw_soft_reset(self, timeout=15.0):
+        """Soft reset that stays in the raw REPL: a fresh interpreter on
+        which the frozen main.py has not run. Returns True when the raw
+        prompt came back."""
+        self._enter_raw("raw soft reset", timeout)
+        off = self.mark("raw soft reset sent")
+        self.write(b"\x04")
+        try:
+            self._wait_stream(off, lambda t: "soft reboot" in t and _RAW_READY in t, timeout)
+            return True
+        except ReplTimeout:
+            return False
 
     def soft_reset(self):
         """Soft reboot with Ctrl-D from the friendly prompt.

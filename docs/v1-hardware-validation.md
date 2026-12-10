@@ -2,7 +2,7 @@
 
 This plan turns the open hardware gates of the V1 candidate into recorded runs on one retail Tufty 2350. It orders the runs so that each one depends only on runs already passed, says which steps a person must do, and names the evidence each step leaves. [`tools/hwbench`](../tools/hwbench/README.md) runs the host side of every step and stops for the operator at the manual ones.
 
-Session 1 (10 December 2026) ran H0 to H5; its results and findings are in [evidence/v1-hw-session-1.md](evidence/v1-hw-session-1.md). The result of each run goes into an evidence document, as the [implementation plan](v1-implementation-plan.md#dispatch-and-evidence) requires.
+[Session 1](evidence/v1-hw-session-1.md) (10 December 2026) ran H0 to H5 on the candidate before the fixes HF1 to HF4. Session 2 runs H0 and H2 to H10 on the rebuilt one, with the re-checks of the four fixes as steps H3.10, H4.06, H5.04 and H5.14. The result of each run goes into an evidence document, as the [implementation plan](v1-implementation-plan.md#dispatch-and-evidence) requires.
 
 ## What is being validated
 
@@ -78,7 +78,7 @@ Flash `zenibaos-boardtest.uf2` and run the [board services checks](board-service
 
 ### H3 · P08 lifecycle gate (P08 image)
 
-Follow the [lifecycle gate](lifecycle-gate.md#bench-procedure) as written. P08 reads its provisioning from the stock LittleFS, so this phase runs before the candidate formats it. `bench install` on stock firmware, flash the P08 image, three soft runs and one cold run, each correlated with `correlate.py`. Manual: A and HOME when the log asks, the replug for the cold run, a video of the `replace` screen. Gates: P08's five items, and the P04, P05 and P07 items its scenarios cover.
+Follow the [lifecycle gate](lifecycle-gate.md#bench-procedure) as written. P08 reads its provisioning from the stock LittleFS, so this phase runs before the candidate formats it. `bench record` and `bench install` on stock firmware, flash the P08 image, the HF1 tap test (H3.10: one short tap while nothing polls the input service must come back as one press), three soft runs and one cold run, each correlated with `correlate.py`. Manual: A and HOME when the log asks, the replug for the cold run, a video of the `replace` screen. Gates: P08's five items, and the P04, P05 and P07 items its scenarios cover.
 
 ### H4 · Candidate bring-up
 
@@ -89,6 +89,8 @@ Follow the [lifecycle gate](lifecycle-gate.md#bench-procedure) as written. P08 r
 | H4.03 | manual | Reset with C held | Recovery screen, "C was held at start", nothing started, no radio (U01: GPIO 10) |
 | H4.04 | manual | Double-press RESET; the host then hashes the drive against the H1 backup and ejects it | USB disk screen, the stock files unchanged, no radio, status reaches the host, normal boot after (S05) |
 | H4.05 | manual | Hold HOME, press RESET | `RP2350` drive still reachable (S05), then reset back |
+| H4.06 | manual | Select a stock package in the launcher, then open recovery | No solid blocks in `!`, `_`, `( )`, `'` and `,` (HF4) |
+| H4.07 | auto | Before H4.04, in disk mode: put the H1 drive backup back and remove everything else | Copy time (S05) |
 
 The first-frame time after a reset (U01) comes from the log timestamps of H4.01 and H5.03.
 
@@ -111,17 +113,25 @@ The 13 steps of the [V1 bench](v1-bench.md#the-wearer-workflow-on-a-badge), in t
 | H5.11 | manual | Reset with C held | Recovery, nothing started, no radio, no extension attached |
 | H5.12 | auto | Disk mode, copy the intact `main.py` back, eject | Digest matches |
 | H5.13 | auto | Reset | The repaired clock boots as the default and draws the time |
+| H5.14 | manual | Set clock: one hour later, then set | `clock set to ...`; the PCF85063A and the always-on timer both hold the new time (HF2). The host then sets the right time through `rtc_set()` |
 
 Gates: U05's integrated workflow, and the U01, U02, U03, U04 and S04 to S06 items it exercises: the shell frozen on the rp2 port, a real USB copy and eject, HTTPS with `/system/ca.der` and the set clock, the Processes and Files screens on the panel, real stop and delete times.
 
 ### H6 · Benches from the candidate's REPL
 
+The P08 and IPC steps start on the badge's raw REPL after a soft reset that does not run the frozen `main.py`, or after a recovery boot where noted. `$BENCH` must be a private directory of its own here, because `bench record` runs once per directory.
+
 | Step | What | Gates |
 | --- | --- | --- |
-| H6.1 | P08 repeat on the candidate: a new `$BENCH` record of the candidate's private volume, `bench install`, Ctrl-C out of the shell, `zeniba_p08.main()`, three soft runs and the cold run, correlated. If the gate refuses to start on the candidate, record the message and the fallback to H3's image | U05 P08 repeat, callback duration, radio gaps, memory peaks |
-| H6.2 | `zeniba_s02.main()` with the fixture serving `--log-chunks`, correlated with `correlate_s02.py` | U05 flash stalls, S02 |
-| H6.3 | S01 IPC steps with two test packages: answers, `PEER_GONE` then `MISSING` after a stop, Home with requests outstanding | S01, U02 queued IPC |
-| H6.4 | 64 generated packages copied in disk mode; scan time and heap at 5, 30 and 64 with the launcher open and a worker running | S04, U01 scan time |
+| H6.01 | `bench record` of the candidate's private volume, then `bench install` | |
+| H6.02 to H6.05 | Recovery boot (C held), then three runs of `zeniba_p08.main()` | U05 P08 repeat, callback duration, radio gaps |
+| H6.06, H6.07 | Cold boot into recovery, then the cold run. The recovery boot already counts as one start, so `BEGIN` reports `power_on_run=2` | U05 memory peaks |
+| H6.08 | Correlate the four runs with the candidate's version string. If the gate refuses to start on the candidate, record the message and fall back to H3's image | U05 P08 repeat |
+| H6.09 | `zeniba_s02.main()` with the fixture serving `--log-chunks`, correlated with `correlate_s02.py` | U05 flash stalls, S02 |
+| H6.10 | `bench restore` | |
+| H6.11, H6.12 | The packages `ipcsrv` and `ipcfg`: answers, `PEER_GONE` then `MISSING` after a stop by system code, a new worker, HOME with four requests outstanding | S01, U02 queued IPC |
+| H6.13 | `clock` and `minutely` installed again as the defaults | |
+| H6.14 | Generated packages copied in disk mode: scan time and heap at 5, 30 and 64, with clock and minutely among them and running | S04, U01 scan time |
 
 ### H7 · Measurements under the combined workload
 
@@ -132,17 +142,18 @@ With clock and minutely running:
 | Button-to-pixel latency | 10 presses of DOWN in the launcher and 10 of A on the clock, filmed at 240 fps; count frames from contact to the first changed pixel | U05 |
 | Home to launcher drawn | The same video, HOME presses | U02 |
 | Home hook time | `procman: Home` lines and any `hook ... took` line | U02 |
-| Held foreground over 10 minutes | `gc.mem_free()` before and after, `procman: Home` lines | U02 |
+| Held foreground over 10 minutes | `gc.mem_free()` and queued events once a minute (H7.08) | U02 |
 | Per-minute requests for one hour | dnsmasq query log on the hotspot, the worker's sequence on its screen | U04 |
 | Screen off across a fetch, sleep and wake | Rows 300 and 310: panel dark, fetch completes, wake restarts the defaults with new instance numbers, wake latency on video | U04 |
 | Current: awake, screen off, asleep, during a fetch | Inline meter, LiPo unplugged, 60 s average each | U04, U05 power inputs |
 | Wi-Fi leave and rejoin | Hotspot stopped for 60 s, then started | U01, U04 |
+| Home press to the launcher's frame, without the button and the panel | Ten presses by system code, timed with `ticks_us()` (H7.07) | U02 |
 
 ### H8 · Robustness
 
 | Step | What | Gates |
 | --- | --- | --- |
-| H8.1 | Power cut during a selection save, LiPo unplugged, repeated 10 times; each boot must print one of the saved pairs | S03, S06 |
+| H8.1 | Power cut during a selection save, LiPo unplugged, repeated 10 times. The loop saves three pairs in turn; after each cut the selection must be the last one printed or the one being saved | S03, S06 |
 | H8.2 | USB unplugged during a large host copy, then repair | S05, U04 |
 | H8.3 | `mkfs.fat -S 4096` from the host in disk mode; the selection survives | S05 |
 | H8.4 | Names outside ASCII and mixed case written by Linux (`Café`, `CLOCK`) | S04, U03 |

@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The on-badge snippets compile, and their parsers accept only complete
+runs that show what they claim."""
+
+import calendar
+import contextlib
+import io
+import sys
+import types
+import unittest
+from unittest import mock
+
+import badgecode as bc
+
+IPC = (2, 1, 20, 19, 18, 18, 0, 1, 3, 0, 0, 0, 0, 4, 6, 40)
+
+
+def ipc_line(tag, out, queued, phase, ipc=IPC):
+    return "IPCBENCH %s out=%d queued=%d phase=%d ipc=%r free=8000000 alloc=70000" % (tag, out, queued, phase, ipc)
+
+
+def ipc_run():
+    """The console of a good S01 run."""
+    return [
+        "OK",
+        "ZenibaOS: foreground ipcfg launched as instance 1",
+        "IPCFG end rid=1 status=0 value={'n': 1} out=3 t=100",
+        ipc_line("answering", 4, 0, 2),
+        "IPCBENCH stopping gen=1 out=4",
+        "IPCFG end rid=5 status=-5 value=None out=3 t=200",
+        "IPCFG end rid=6 status=-5 value=None out=2 t=200",
+        "IPCFG refused status=-1 out=0",
+        ipc_line("stopped", 0, 0, 2),
+        "IPCBENCH relaunched ok=1 gen=2",
+        "IPCFG end rid=9 status=0 value={'n': 1} out=3 t=300",
+        ipc_line("restarted", 4, 0, 2),
+        "IPCBENCH press HOME",
+        ipc_line("held", 4, 0, 3),
+        ipc_line("waited", 4, 4, 3),
+        "IPCBENCH resume ok=1",
+        "IPCFG end rid=20 status=0 value={} out=3 t=400",
+        "IPCFG end rid=21 status=0 value={} out=2 t=400",
+        "IPCFG end rid=22 status=0 value={} out=1 t=400",
+        "IPCFG end rid=23 status=0 value={} out=0 t=400",
+        ipc_line("resumed", 4, 0, 2),
+        "IPCBENCH done",
+    ]
+
+
+class CompileTest(unittest.TestCase):
+    def test_every_snippet_compiles(self):
+        for name, code in (("irqtest", bc.irqtest_code()), ("clocks", bc.CLOCKS), ("ipc", bc.IPCBENCH),
+                           ("held", bc.held_code(3)), ("hometime", bc.hometime_code(5))):
+            compile(code, name, "exec")
+            self.assertNotIn("%%", code, name)
+            self.assertNotRegex(code, r"\bf['\"]", name)
+
+
+class FakeBadgePins:
+    """The modules irqtest_code() imports, with a tap scripted in time."""
+
+    def __init__(self, down_us, up_us, latched):
+        self.now = 0
+        self.down, self.up, self.latched = down_us, up_us, latched
+        self.delivered = False
+        fake = self
+
+        class Mem:
+            def __getitem__(self, addr):
+                assert addr == 0xd0000004
+                pressed = fake.down <= fake.now < fake.up
+                return 0 if pressed else 1 << 7
+
+        def ticks_us():
+            fake.now += 1000
+            return fake.now
+
+        self.time = types.SimpleNamespace(
+            ticks_us=ticks_us, ticks_ms=lambda: ticks_us() // 1000, ticks_diff=lambda a, b: a - b,
+            sleep_ms=lambda n: None)
+        self.machine = types.SimpleNamespace(mem32=Mem())
+        self.board = types.SimpleNamespace(
+            WIDTH=160, HEIGHT=120, poll=self.poll, stats=self.stats, fill=lambda *a: None, text=lambda *a: None,
+            present=lambda: 0)
+
+    def poll(self):
+        if self.now > self.up and self.latched and not self.delivered:
+            self.delivered = True
+            return (0x10, 0x10, 0, self.down, self.now, 0, 0)
+        return None
+
+    def stats(self):
+        return {"presses": 3 + self.delivered, "resyncs": 1, "lost_taps": 0}
+
+
+def run_irqtest(pins, wait_s=2):
+    out = io.StringIO()
+    mods = {"_zeniba_board": pins.board, "time": pins.time, "machine": pins.machine}
+    with mock.patch.dict(sys.modules, mods), contextlib.redirect_stdout(out):
+        exec(compile(bc.irqtest_code(wait_s), "irqtest", "exec"), {})
+    return out.getvalue().splitlines()
+
+
+class IrqTest(unittest.TestCase):
+    def test_a_latched_tap_passes(self):
+        got = bc.parse_irqtest(run_irqtest(FakeBadgePins(200000, 280000, True)))
+        self.assertTrue(got["ok"], got)
+        self.assertEqual((got["presses"], got["lost"]), (1, 0))
+        self.assertAlmostEqual(got["tap_ms"], 80, delta=3)
+
+    def test_a_tap_the_interrupt_missed_fails(self):
+        got = bc.parse_irqtest(run_irqtest(FakeBadgePins(200000, 280000, False)))
+        self.assertEqual((got["ok"], got["presses"], got["events"]), (False, 0, []))
+
+    def test_no_tap_fails(self):
+        got = bc.parse_irqtest(run_irqtest(FakeBadgePins(10 ** 9, 10 ** 9 + 1, True)))
+        self.assertEqual((got["ok"], got["tap_ms"]), (False, None))
+
+    def test_a_cut_run_is_an_error(self):
+        lines = run_irqtest(FakeBadgePins(200000, 280000, True))
+        with self.assertRaises(ValueError):
+            bc.parse_irqtest(lines[:-1])
+
+
+class ClocksTest(unittest.TestCase):
+    HOST = calendar.timegm((2026, 12, 11, 8, 0, 0, 0, 0, 0))
+
+    def test_both_clocks(self):
+        got = bc.parse_clocks(["CLOCKS sync=copied-from-pcf85063a status=0", "CLOCKS aon=(2026, 12, 11, 8, 0, 2)",
+                               "CLOCKS rtc=(2026, 12, 11, 8, 0, 1)"], self.HOST)
+        self.assertEqual((got["sync"], got["status"], got["aon_minus_rtc_s"], got["rtc_offset_s"]),
+                         ("copied-from-pcf85063a", 0, 1, 1.0))
+        self.assertEqual(got["aon"], "2026-12-11 08:00:02")
+
+    def test_a_timer_at_2021_shows(self):
+        got = bc.parse_clocks(["CLOCKS sync=unset status=0", "CLOCKS aon=(2021, 1, 1, 0, 3, 0)",
+                               "CLOCKS rtc=(2026, 12, 11, 8, 0, 0)"], self.HOST)
+        self.assertLess(got["aon_minus_rtc_s"], -1000000)
+
+    def test_incomplete(self):
+        with self.assertRaises(ValueError):
+            bc.parse_clocks(["CLOCKS sync=kept status=0"], self.HOST)
+
+
+class IpcTest(unittest.TestCase):
+    def failed(self, lines):
+        got = bc.parse_ipcbench(lines)
+        self.assertFalse(got["ok"])
+        return [k for k, ok in got["checks"].items() if not ok]
+
+    def test_a_good_run(self):
+        got = bc.parse_ipcbench(ipc_run())
+        self.assertTrue(got["ok"], got["checks"])
+        self.assertEqual(got["after_stop"], [-5, -5, -1])
+        self.assertEqual(got["stages"]["resumed"]["ipc"]["records_max"], 6)
+
+    def test_an_unfinished_run_is_an_error(self):
+        for lines in (ipc_run()[:-1], [x for x in ipc_run() if " held " not in x]):
+            with self.assertRaises(ValueError):
+                bc.parse_ipcbench(lines)
+
+    def test_no_peer_gone(self):
+        self.assertEqual(self.failed([x for x in ipc_run() if "status=-5" not in x]),
+                         ["PEER_GONE for each parked request"])
+
+    def test_an_answer_after_the_stop(self):
+        lines = ipc_run()
+        lines.insert(lines.index("IPCBENCH stopping gen=1 out=4") + 1, "IPCFG end rid=4 status=0 value={} out=3 t=1")
+        self.assertIn("PEER_GONE for each parked request", self.failed(lines))
+
+    def test_an_ending_while_held(self):
+        lines = ipc_run()
+        lines.insert(lines.index(ipc_line("waited", 4, 4, 3)), "IPCFG end rid=20 status=0 value={} out=3 t=390")
+        self.assertEqual(self.failed(lines), ["no ending while held"])
+
+    def test_fewer_than_four_endings_after_the_resume(self):
+        self.assertEqual(self.failed([x for x in ipc_run() if "rid=23" not in x]), ["four endings after the resume"])
+
+    def test_too_many_records(self):
+        many = IPC[:14] + (9,) + IPC[15:]
+        lines = [ipc_line("resumed", 4, 0, 2, many) if "IPCBENCH resumed" in x else x for x in ipc_run()]
+        self.assertEqual(self.failed(lines), ["records_max at most 8"])
+
+
+class HeldTest(unittest.TestCase):
+    LINES = ["HELD i=-1 ms=20000 phase=2 queued=0 free=8000 alloc=900",
+             "HELD i=0 ms=5 phase=3 queued=0 free=7900 alloc=1000",
+             "HELD i=1 ms=60010 phase=3 queued=1 free=7890 alloc=1010",
+             "HELD i=2 ms=120005 phase=3 queued=1 free=7880 alloc=1020",
+             "HELD resume ok=1",
+             "HELD i=3 ms=125000 phase=2 queued=0 free=7900 alloc=1000", "HELD done"]
+
+    def test_growth(self):
+        got = bc.parse_held(self.LINES)
+        self.assertEqual((got["minutes"], got["alloc_growth"], got["growth_per_min"], got["queued_max"],
+                          got["resumed"]), (2.0, 20, 10, 1, True))
+
+    def test_not_held_or_cut(self):
+        for lines in (self.LINES[:-1], [x.replace("phase=3", "phase=2") for x in self.LINES]):
+            with self.assertRaises(ValueError):
+                bc.parse_held(lines)
+
+
+class HomeTimeTest(unittest.TestCase):
+    def test_spread(self):
+        lines = ["HOMETIME i=%d mode=launcher drawn_us=%d sent_us=%d" % (i, 30000 + i * 1000, 40000 + i * 1000)
+                 for i in range(5)] + ["HOMETIME done"]
+        got = bc.parse_hometime(lines)
+        self.assertEqual(got["drawn"], {"min_ms": 30.0, "median_ms": 32.0, "max_ms": 34.0})
+        self.assertEqual(got["presses"], 5)
+        with self.assertRaises(ValueError):
+            bc.parse_hometime(lines[:-1])
+        with self.assertRaises(ValueError):
+            bc.parse_hometime([x.replace("launcher", "app") for x in lines])
+
+
+if __name__ == "__main__":
+    unittest.main()
