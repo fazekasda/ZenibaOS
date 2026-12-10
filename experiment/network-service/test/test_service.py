@@ -942,6 +942,14 @@ class ServiceTests(unittest.TestCase):
         # waiting for the LF.
         t = self.framing(self.CHUNKED_HEAD, (b"5;" + b"a" * 198,))
         self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 13))
+        # A partial line may reach MAX_CHUNK_LINE + 1 bytes, so a 65-byte
+        # line with no LF yet is still waiting for more.
+        t = self.framing(self.CHUNKED_HEAD, (b"5;" + b"a" * 63,))
+        self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 0))
+        # The same 65 bytes across two reads, then one more byte: the
+        # 66th byte ends the line, and the transfer with protocol 13.
+        t = self.framing(self.CHUNKED_HEAD, (b"5;" + b"a" * 63, b"a"))
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 13))
 
     def test_chunked_missing_crlf_after_data(self):
         for bad in (b"3\r\nabcX\r\n0\r\n\r\n", b"3\r\nabc\n0\r\n\r\n"):
@@ -976,6 +984,10 @@ class ServiceTests(unittest.TestCase):
         # A trailer line ending in a bare LF.
         t = self.framing(self.CHUNKED_HEAD, (b"5\r\nabcde\r\n0\r\nX-Foo: bar\n0\r\n\r\n",))
         self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 15))
+        # A partial trailer line with no LF at all is cut at the limit
+        # instead of being buffered until the connection ends.
+        t = self.framing(self.CHUNKED_HEAD, (b"5\r\nabcde\r\n0\r\n" + b"X: " + b"a" * 597,))
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 15))
 
     def test_chunked_total_limit(self):
         # 0x40000000 is over the decoded limit; the size line decides before
@@ -983,6 +995,21 @@ class ServiceTests(unittest.TestCase):
         t = self.framing(self.CHUNKED_HEAD, (b"40000000\r\n",))
         self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 16))
         self.assertEqual(t.delivered, 0)
+        # A size line at exactly the cap is accepted; the transfer waits
+        # for data and ends at EOF.
+        t = self.framing(self.CHUNKED_HEAD, (b"3FFFFFFF\r\n",))
+        self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 0))
+        # The cap counts the bytes already received: a 5-byte chunk plus a
+        # 0x3FFFFFFB size line totals 0x40000000, one over the cap. The
+        # None step lets the owner read the five bytes before the next
+        # line ends the transfer.
+        t = self.framing(self.CHUNKED_HEAD, (b"5\r\nabcde\r\n", None, b"3FFFFFFB\r\n"))
+        self.assertEqual(t.result(), (zn.ERR_PROTOCOL, 16))
+        self.assertEqual(t.delivered, 5)
+        # With 0x3FFFFFFA the total is exactly the cap, so the line is
+        # accepted and the transfer ends at EOF after the five bytes.
+        t = self.framing(self.CHUNKED_HEAD, (b"5\r\nabcde\r\n3FFFFFFA\r\n",))
+        self.assertEqual(t.result(), (zn.ERR_TRUNCATED, 5))
 
     def test_chunked_transfer_codings(self):
         for line in (b"Transfer-Encoding: gzip",
