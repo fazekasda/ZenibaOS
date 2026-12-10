@@ -85,4 +85,8 @@ MUTANTS = (
      [("    sh.start_defaults()\n", "    pass\n")],
      "wake restarts the saved apps with higher generations",
      "zeniba_power.py"),
+    ("clock ignores EV_RESUMED",
+     [("    if kind == EV_RESUMED:\n        draw()\n", "    if kind == EV_RESUMED:\n        pass\n")],
+     "the clock redraws on EV_RESUMED",
+     "apps/clock/main.py"),
 )

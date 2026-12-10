@@ -531,6 +531,19 @@ def case_power_wait_awake():
     check(len(waits) == n, "no wait after waking (%d new)" % (len(waits) - n))
 
 
+def case_clock_resumed():
+    h.case("clock: redraws at once on EV_RESUMED")
+    sh = boot_minutely()
+    run(sh, 1000)
+    out = z.modules(FG)["main"].OUT
+    press(sh, HOME)
+    run(sh, 200)
+    n = out[0]
+    check(sh.resume(), "the held clock resumes")
+    run(sh, 50)
+    check(out[0] > n, "the clock redraws on EV_RESUMED, before its next tick (%d -> %d)" % (n, out[0]))
+
+
 def case_facade_relaunch():
     h.case("netapi: a relaunched worker gets the facade again while the same service is up")
     sh = boot_minutely()
@@ -599,4 +612,5 @@ case_blank_home()
 case_sleep()
 case_sleep_refused()
 case_power_wait_awake()
+case_clock_resumed()
 h.finish("refapps")
