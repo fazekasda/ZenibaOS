@@ -118,7 +118,12 @@ void zb_input_init(void) {
     last_poll_us = now;
     stats.gpio_mask = BUTTON_GPIO_MASK;
 
-    gpio_add_raw_irq_handler_masked(BUTTON_GPIO_MASK, input_gpio_irq);
+    // MicroPython's machine_pin handler shares IO_IRQ_BANK0 at the default
+    // order priority and acknowledges every pin's pending edges, so this
+    // handler must run ahead of it. service_pin() acknowledges only the
+    // button bits, so the other handler still sees every other pin.
+    gpio_add_raw_irq_handler_with_order_priority_masked(BUTTON_GPIO_MASK, input_gpio_irq,
+                                                        PICO_SHARED_IRQ_HANDLER_HIGHEST_ORDER_PRIORITY);
     for (unsigned i = 0; i < ZB_BUTTON_COUNT; i++) {
         gpio_acknowledge_irq(button_pins[i], BUTTON_EDGES);
         gpio_set_irq_enabled(button_pins[i], BUTTON_EDGES, true);
