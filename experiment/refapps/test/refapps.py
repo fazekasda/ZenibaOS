@@ -350,6 +350,7 @@ def case_worker_waiters():
     run(sh, 5000)
     out = z.modules(FG)["main"].OUT
     n0 = len(out)
+    seq_before = w.LATEST["seq"]
     for _ in range(4):
         press(sh, B)
         run(sh, 50)
@@ -357,25 +358,28 @@ def case_worker_waiters():
     check(w.S["waiting"] == [], "the waiting list is empty after the next fetch (%r)" % (w.S["waiting"],))
     check(len(out) == n0 + 4 and all(st == 0 for st, _ in out[n0:]),
           "each waiting request got exactly one OK reply (%d)" % (len(out) - n0,))
+    check(all(v["seq"] > seq_before for st, v in out[-4:]),
+          "every waiter got the fetch that ended after it parked (%r)" % (out[-4:],))
 
 
 def case_worker_next_before_timeout():
-    h.case("minutely: a parked 'next' is answered with LATEST before the 60 s IPC timeout")
-    # A "next" sent just after a fetch ended would wait for the following
-    # fetch, which starts about 65 s later: past the 60 s IPC timeout.
-    # tick() answers it from LATEST after NEXT_POLLS polls (55 s).
+    h.case("minutely: a parked 'next' is answered with LATEST after NEXT_POLLS polls, before the 60 s IPC timeout")
     sh = boot_minutely(selection=("peek", "minutely"))
-    run(sh, 2000)  # the first fetch has ended
+    run(sh, 5050)  # just after the 5 s poll; the first fetch has ended
     w = worker_mod()
     out = z.modules(FG)["main"].OUT
-    check(w.LATEST["seq"] >= 1 and w.S["t"] is None, "the first fetch has ended (%r)" % (w.LATEST,))
+    seq0 = w.LATEST["seq"]
+    check(seq0 >= 1 and w.S["t"] is None, "the first fetch has ended (%r)" % (w.LATEST,))
     press(sh, B)
     run(sh, 50)
     n0 = len(out)
     check(len(w.S["waiting"]) == 1, "the 'next' is parked (%r)" % (w.S["waiting"],))
-    long_run(sh, 58000)
-    check(len(out) >= n0 + 1 and out[n0][0] == 0,
-          "a parked next is answered within 55 s (%r)" % (out[n0:],))
+    long_run(sh, 49900)  # about 55 s virtual: 50 s after parking
+    check(len(out) == n0, "a parked next is not answered before 50 s (%r)" % (out[n0:],))
+    long_run(sh, 5500)  # about 60.5 s: just past the 11th poll after parking
+    check(len(out) == n0 + 1 and out[n0][0] == 0 and out[n0][1]["seq"] == seq0,
+          "a parked next is answered within 55 s with the last completed fetch (%r)" % (out[n0:],))
+    check(w.S["waiting"] == [], "the answered waiter is removed (%r)" % (w.S["waiting"],))
 
 
 def case_ipc():
