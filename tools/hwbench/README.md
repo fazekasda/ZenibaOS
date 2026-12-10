@@ -24,6 +24,8 @@ Every module is a flat file in this directory. Tests are `test_<module>.py` next
 | `report.py` | Renders a session as Markdown for an evidence PR |
 | `phases.py` | The steps of each phase of the plan |
 | packages/probe/ | A foreground app that shows the minutely worker's latest result, installed on the badge for the bench |
+| packages/ipcsrv/ | A worker serving "weather" over IPC, answering parked requests every 2 s, for the S01 bench |
+| packages/ipcfg/ | A foreground keeping 4 "weather" requests outstanding and printing every ending, for the S01 bench |
 | `hwbench.py` | The command line |
 
 ## Interfaces
