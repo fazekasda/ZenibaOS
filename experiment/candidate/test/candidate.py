@@ -378,9 +378,33 @@ def workflow_repair(sh):
         check(f.read() == REF["apps/clock/main.py"], "the repaired clock is byte-identical")
 
 
+def case_delete_running():
+    h.case("Files: deleting a package stops its running worker first")
+    files = dict(BASE)
+    files.update(REF)
+    volume(files, selection=("clock", "minutely"), wifi=WIFI)
+    sh = boot_once()
+    run(sh, 3000)
+    wk = z.occupant(WK)
+    check(wk != 0, "minutely runs as the worker")
+    del ROUTE[:]
+    press(sh, HOME)
+    open_row(sh, "Files")
+    scr = sh.screens["files"][0]
+    check(goto(sh, scr, "apps"), "/system lists apps")
+    press(sh, A)
+    check(goto(sh, scr, "minutely"), "/system/apps lists minutely")
+    press(sh, B)
+    press(sh, A)
+    run(sh, 100)
+    check(z.occupant(WK) == 0 and [(s, g) for s, g, e in ROUTE] == [(WK, wk)],
+          "the running worker was stopped through the shell before the delete (%r)" % (ROUTE,))
+
+
 case_attach()
 case_coexist()
 case_routing()
+case_delete_running()
 sh = workflow_install()
 sh = workflow_home_stop(sh)
 sh = workflow_delete(sh)
