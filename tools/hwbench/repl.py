@@ -24,6 +24,15 @@ import serialmux
 __all__ = ["ReplError", "ReplTimeout", "Badge"]
 
 _PROMPT = ">>> "
+
+
+def _fresh_prompt(text):
+    """True when ``text`` (the stream since a mark) ends in a prompt the
+    badge printed after that mark: a reply to CR or Ctrl-C always puts a
+    newline before its prompt, while a stale prompt flushed late has none."""
+    return text.endswith(_PROMPT) and "\n" in text
+
+
 _RAW_READY = "raw REPL; CTRL-B to exit\n>"
 _EXEC_CHUNK = 256
 _POLL_FIND = 0.05
@@ -201,9 +210,11 @@ class Badge:
     def interrupt(self, timeout=5.0):
         """Get to the friendly prompt with Ctrl-C.
 
-        Returns True when the prompt was seen before ``timeout``, else
-        False. If no prompt shows within 1 s, sends Ctrl-B once to leave
-        a raw REPL.
+        Returns True when the badge's reply to the interrupt, newline
+        included, and a prompt printed after that reply were seen before
+        ``timeout``, else False: a stale boot prompt flushed after the
+        mark does not count. If no prompt shows within 1 s, sends Ctrl-B
+        once to leave a raw REPL.
         """
         off = self.mark("interrupt")
         self.write(b"\r\x03\x03")
@@ -211,7 +222,7 @@ class Badge:
         deadline = start + timeout
         sent_ctrl_b = False
         while True:
-            if self.stream_since(off).endswith(_PROMPT):
+            if _fresh_prompt(self.stream_since(off)):
                 return True
             now = time.monotonic()
             if now >= deadline:
