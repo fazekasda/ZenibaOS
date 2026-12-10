@@ -42,6 +42,13 @@ BOARD = b"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"
 EXT = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
 TASKS = ("zenibaos-u02-procman", "zenibaos-u03-settings", "zenibaos-u04-refapps")
 APPS = ("apps/clock/main.py", "apps/minutely/app.json", "apps/minutely/worker.py")
+# The digests docs/v1-qualification.md records; a change to apps/ must
+# update both, or the audit fails.
+APP_SHA256 = {
+    "apps/clock/main.py": "a378fa3dd43935f4b81d04ac3ba978a7e07672d5dd936b667e566d3743095970",
+    "apps/minutely/app.json": "c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e",
+    "apps/minutely/worker.py": "48cec9890b8aa44862490336383197bdcd58b7b51edd16adb984c06903a5d2e8",
+}
 # Functions allowed to differ in size from U01. Must stay empty.
 ALLOW = ()
 GROWTH_MAX = 64 * 1024
@@ -166,6 +173,8 @@ def main():
         with open(path, "rb") as f:
             data = f.read()
         app_lines.append("%s sha256 %s (%d bytes)" % (rel, hashlib.sha256(data).hexdigest(), len(data)))
+        digest = hashlib.sha256(data).hexdigest()
+        expect(digest == APP_SHA256[rel], "%s has the pinned digest (%s)" % (rel, digest))
         if rel.endswith(".py"):
             try:
                 compile(data, rel, "exec")

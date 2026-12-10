@@ -26,7 +26,7 @@ The candidate is the image built at commit `e9e6ee4`, on base `origin/main` at `
 | Reference app `apps/minutely/app.json` sha256 | `c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e` |
 | Reference app `apps/minutely/worker.py` sha256 | `48cec9890b8aa44862490336383197bdcd58b7b51edd16adb984c06903a5d2e8` |
 
-The reference apps are not frozen. Packages are discovered as folders under `/system/apps`, which is the badge's USB drive mounted at `/system`, so a wearer installs the apps over USB the same way the host fixture does. The audit records their digests instead of freezing them, and the fixture's workflow case installs them over USB like the wearer does.
+The reference apps are not frozen. Packages are discovered as folders under `/system/apps`, which is the badge's USB drive mounted at `/system`, so a wearer installs the apps over USB the same way the host fixture does. The audit records their digests instead of freezing them, and the fixture's workflow case installs them over USB like the wearer does. The audit also pins the three app digests above and fails a check if any of the three files changes.
 
 ## Integrated host evidence
 
@@ -76,7 +76,7 @@ Each of the eight mutants fails its designated check, so all eight `ok   mutant`
 
 ## Image audit
 
-`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py), which passed 32 checks on the image built at `e9e6ee4`. The audit inspects the built ELF and UF2 without running them and covers:
+`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py), which passed 35 checks on the image built at `e9e6ee4`. The audit inspects the built ELF and UF2 without running them and covers:
 
 - identity: the board name and version string;
 - layout: the S02 layout tool on the candidate and the U01, U02, U03 and U04 images, and the firmware growth;
