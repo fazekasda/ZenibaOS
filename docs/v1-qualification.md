@@ -95,6 +95,30 @@ The task growth line records each task image's growth over U01 and their sum: `u
 
 The P08 gate modules `zeniba_p08`, `zeniba_p08_apps` and `zeniba_p08_trace` are still frozen in the image, with all of their string constants in the ELF (183, 14 and 69 respectively), so the bench can repeat P08 on this image.
 
+## Ten-hour power estimate
+
+The project brief sets the planning workload at ten screen-on hours at 50% brightness with one web update per minute, 600 updates over ten hours. The implementation plan gives a 100 mA average ceiling against a nominal 1,000 mAh cell. No input below was measured: each is documented by the vendor or assumed, and the estimate is a planning figure, not a runtime claim.
+
+| Input | Value | Kind | Source |
+| --- | --- | --- | --- |
+| Nominal cell capacity | 1,000 mAh | Documented, not measured | Pimoroni's specification, [hardware reference](hardware.md) |
+| Usable share down to the 3.6 V cutoff | 85%, so 850 mAh | Assumed | Placeholder until the timed run |
+| Baseline current: clock in front, backlight at 50%, Wi-Fi associated, worker idle | 70 mA | Assumed: MCU and PSRAM 30, panel and backlight 35, radio associated with power saving 5 | To be measured on the badge |
+| Charge per scheduled update: one HTTPS GET with a TLS handshake | 0.05 mAh (about 1.5 s at 120 mA above baseline) | Assumed | To be measured on the badge |
+| Scheduled updates | 600 (one a minute for ten hours) | Workload | Project brief |
+
+```text
+ceiling        1,000 mAh / 10 h = 100 mA average (nominal); 850 mAh / 10 h = 85 mA (usable)
+updates        600 x 0.05 mAh = 30 mAh over ten hours = 3 mA average
+average        70 mA + 3 mA = 73 mA
+ten hours      73 mA x 10 h = 730 mAh, 120 mAh under the 850 mAh usable
+estimate       850 mAh / 73 mA = 11.6 h
+budget         baseline may reach (850 - 30) / 10 = 82 mA before ten hours fail
+sensitivity    at 0.2 mAh per update: 120 mAh for updates, baseline budget (850 - 120) / 10 = 73 mA
+```
+
+A runtime claim needs the separate timed whole-board run in [the bench procedure](v1-bench.md#timed-power-run). The candidate has no 50% brightness setting (boot level 230 of 255, wake 255), so the run must record the level it used.
+
 ## Commands
 
 ```sh
