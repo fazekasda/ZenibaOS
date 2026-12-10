@@ -302,3 +302,81 @@ Every transfer ends exactly once with one terminal code:
 Codes 14 to 16 send no event, because the owner either caused the end or no longer exists. Every other code sends exactly one `EV_END`.
 
 HTTPS validates the server's chain against the trust anchor `/system/ca.der`, a DER certificate of at most 4,096 bytes that the shell reads when the network starts. Wi-Fi comes from `wifi.json` on the same drive; with no `wifi.json` the shell still creates the network service with the link off. The badge clock must read 2025 or later, or a transfer ends with code 1 and sends nothing. The service sends each request at most once: it never reconnects, resends, follows a redirect or reopens a transfer after a failure, so any retry is the app's decision. The facade is a cooperative interface, not an isolation boundary. [Network service](network-service.md) and [reference apps](reference-apps.md) cover the rest.
+
+## When an app fails
+
+A foreground that stops for any reason other than replacement returns the wearer to the launcher with the reason. The launcher texts, from [launcher.md](launcher.md) at commit `2a4bc45`:
+
+| What happened | What the wearer sees |
+| --- | --- |
+| `start()` raised | `raiser failed to start: ValueError at line 5` |
+| A callback raised | `crasher raised: ValueError at line 6` |
+| `_zeniba.EXIT` or `SystemExit` | `exiter exited` |
+| Saved name not found | `foreground 'ghost' is missing: no package 'ghost' in /system/apps` |
+| A worker stopped | `Worker: badworker failed to start: RuntimeError at line 6` under the launcher title, and the worker slot is free for another worker |
+
+The line number is the innermost traceback line the adapter reports. The badge names these exception classes by name (`EXC_NAMES` in `experiment/launcher/zeniba_shell.py`): `MemoryError`, `KeyboardInterrupt`, `RuntimeError`, `TypeError`, `ValueError`, `AttributeError`, `NameError`, `ImportError`, `OSError`, `LookupError`, `ArithmeticError`, `AssertionError`. The same table also names four codes that are not exceptions: `no registered app` (0xF0), `no context` (0xF1), `a native lock held` (0xF2) and `the wrong core` (0xF3).
+
+## Owned workers
+
+A foreground starts the worker of its own package with `_zeniba.spawn_worker(3)`, the constant `OWNED_REF` (`OWNED_REF = 3` in `experiment/launcher/zeniba_shell.py`). Before each launch the shell points `OWNED_REF` at that package's own worker entry, and the supervisor records the foreground as the owner, which `_zeniba.owner(WORKER)` reports. The supervisor stops an owned worker with its owner: replacing or stopping the foreground ends the worker. A worker the system spawned at boot is independent and survives foreground changes.
+
+The results, from `firmware/runtime/zeniba_supervisor.h` at commit `2a4bc45`:
+
+| Name | Value | Meaning |
+| --- | --- | --- |
+| `BUSY` | -1 | The slot is taken: reserved, stopping or occupied, so the spawn cannot succeed |
+| `DENIED` | -2 | The requester may not do this: a worker instance, or a stop from someone who is neither system nor owner |
+| `STALE` | -3 | The instance or `id` no longer occupies its slot |
+| `STOPPING` | -4 | The instance is stopping and rejects new events |
+| `FULL` | -5 | The instance's event queue, which holds eight, is full |
+
+An owner stops its worker with `_zeniba.stop(1, gen)`, the worker slot 1 and the worker's generation. Anyone else gets `DENIED`, as the supervisor's rules say in [supervisor.md](supervisor.md).
+
+A guest can start only its own package's worker. References 1 and 2 name an empty entry once each shell launch has been acknowledged, so `spawn_worker(1)` or `spawn_worker(2)` fails to start and runs no code, and a package without a worker fails with `ValueError` or "no registered app" ([launcher.md](launcher.md), reserved rows and owned workers).
+
+## Limits
+
+| Limit | Value | Kind |
+| --- | --- | --- |
+| `app.json` file size | 1,024 bytes | design limit |
+| Any package file | 64 KiB | design limit |
+| File name inside a package | 96 bytes, the whole path 123 bytes | design limit |
+| Folder name | 51 bytes | design limit |
+| Label | 32 bytes | design limit |
+| Packages per scan | 64 | design limit |
+| Events queued per instance | 8 | design limit |
+| IPC requests outstanding per instance (`OUTSTANDING`) | 4 | design limit |
+| IPC queue depth per service (`QUEUE_DEPTH`) | 4 | design limit |
+| IPC message size (`MSG_MAX`) | 512 bytes | design limit |
+| Service name (`NAME_MAX`) | 16 bytes | design limit |
+| IPC deadline | 2,000 ms default, 60,000 ms maximum | design limit |
+| Network transfers at once | 2 in total, 2 per app | design limit |
+| Network URL | 256 bytes | design limit |
+| Network buffer per transfer | 1,024 bytes | design limit |
+| Network deadlines | 60,000 ms overall, 15,000 ms idle | design limit |
+| Trust anchor `/system/ca.der` | 4,096 bytes | design limit |
+| Firmware partition use | 1,579,368 bytes used, 517,784 bytes free | image figure |
+| Static SRAM | 229,976 bytes | image figure |
+| Button-to-pixel latency | not measured | not measured |
+| Callback duration | not measured | not measured |
+| Radio gaps | not measured | not measured |
+| Flash stalls | not measured | not measured |
+| SRAM and PSRAM peaks | not measured | not measured |
+| Battery current | not measured | not measured |
+
+The design limits are constants read from the commits named in the earlier sections of this guide. The image figures come from the candidate audit, `nix build .#checks.x86_64-linux.tufty2350-v1-candidate`, at commit `2a4bc45`; no badge has run the candidate. The [V1 bench procedure](v1-bench.md) describes how the `not measured` rows will be measured.
+
+## Recovery
+
+| Situation | What to do |
+| --- | --- |
+| An app fails at boot | The launcher opens with the reason. Fix the app over USB: copy the corrected files to the badge's drive. |
+| An app keeps the badge from reaching the launcher | Hold C while the badge starts. The recovery screen opens with "C was held at start", no saved worker, no foreground and no Wi-Fi, and no extension runs. |
+| A broken or deleted app | USB disk mode: the launcher's disk row (900), the recovery menu's "USB disk mode", or a double-tap of RESET. Copy the app again to the drive, then eject: the eject resets the badge into its saved apps. |
+| An app you want gone | Files (row 220): open the package and press B to delete, then confirm. |
+| A worker you want stopped | Processes (row 100): select the slot and press B. Stopping a foreground also stops the worker it owns. |
+| A worker you do not want started at boot | Boot apps (row 200): set either slot to `None`. |
+| A corrupt app volume | Storage and recovery (row 910): "Retry the app volume" first; if that fails, "Format the app volume", which erases only after three presses of B and keeps the private settings. |
+| New firmware | Hold HOME/BOOT while pressing RESET. The RP2350 boot ROM drive appears before any firmware runs. |
+| The console | Ctrl-C at the USB console leaves the shell; `zeniba_recovery.menu()` is the console recovery. |
