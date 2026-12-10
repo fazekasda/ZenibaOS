@@ -53,6 +53,7 @@ class Mux:
         self._rxbuf = b""
         self._line_t = 0.0
         self._line_m = 0.0
+        self._last_m = 0.0
         # Control sockets: fileno -> (socket, input buffer).
         self._srv = None
         self._clients = {}
@@ -210,6 +211,7 @@ class Mux:
         m = time.monotonic()
         if not self._rxbuf:
             self._line_t, self._line_m = t, m
+        self._last_m = m
         self._rxbuf += data
         while b"\n" in self._rxbuf:
             line, _, self._rxbuf = self._rxbuf.partition(b"\n")
@@ -218,9 +220,11 @@ class Mux:
             self._write_record("rx", line.decode("utf-8",
                                                  errors="backslashreplace"),
                                t=self._line_t, m=self._line_m, p=False)
+            # Bytes after this newline arrived in the same read.
+            self._line_t, self._line_m = t, m
 
     def _flush_partial(self, now):
-        if self._rxbuf and (now - self._line_m) >= self._partial_s:
+        if self._rxbuf and (now - self._last_m) >= self._partial_s:
             text = self._rxbuf.decode("utf-8", errors="backslashreplace")
             self._rxbuf = b""
             self._write_record("rx", text, t=self._line_t,
@@ -333,10 +337,13 @@ class Mux:
         """Write all bytes to the port, retrying on BlockingIOError."""
         total = 0
         view = memoryview(data)
+        deadline = time.monotonic() + 2.0
         while view:
             try:
                 n = os.write(self._fd, view)
             except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise OSError(errno.EAGAIN, "the port did not take the bytes")
                 time.sleep(0.01)
                 continue
             total += n
