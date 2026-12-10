@@ -459,6 +459,22 @@ def case_blank_home():
     check(len(clock[2]) == presses, "the HOME wake press is not delivered to the app")
 
 
+def case_blank_no_wait():
+    h.case("screen off: no slow-poll wait while the blank screen is open")
+    sh = boot_minutely(ref_clock=False)
+    run(sh, 1000)
+    import zeniba_power as zp
+
+    waits = []
+    zp._sleep = lambda ms: waits.append(ms)
+    press(sh, HOME)
+    check(select(sh, "Screen off"), "Screen off listed")
+    press(sh, A)
+    check(sh.mode == "blank", "the blank screen is open")
+    run(sh, 1000)
+    check(waits == [], "no wait while the blank screen is open (%d)" % len(waits))
+
+
 def case_sleep():
     h.case("sleep: both slots free, no transfers, link off, backlight 0, no timers; wake restarts")
     sh = boot_minutely()
@@ -609,6 +625,7 @@ case_ipc()
 case_blank()
 case_blank_foreground_dies()
 case_blank_home()
+case_blank_no_wait()
 case_sleep()
 case_sleep_refused()
 case_power_wait_awake()
