@@ -188,11 +188,14 @@ def _checks(ctx, step, offset, deadline):
     badge = ctx.badge()
     while True:
         found = badge.find_since(offset, [pattern for _, pattern in step.expect])
-        if all(found) or time.monotonic() >= deadline:
-            return [
+        failed = [hit for hit in badge.find_since(offset, list(step.fail_on)) if hit] if step.fail_on else []
+        if all(found) or failed or time.monotonic() >= deadline:
+            out = [
                 {"name": name, "ok": bool(hit), "detail": hit or "not seen: /%s/" % pattern}
                 for (name, pattern), hit in zip(step.expect, found)
             ]
+            out += [{"name": "failure line", "ok": False, "detail": hit} for hit in failed]
+            return out
         time.sleep(0.2)
 
 
@@ -427,7 +430,13 @@ def cmd_init(args):
 def cmd_mux(args):
     s = open_session()
     if args.action == "start":
-        device = args.device or s.info.get("mux_device") or phases.DEFAULT_SERIAL_GLOB
+        serial = s.info.get("board", {}).get("usb_serial")
+        if not args.device and serial:
+            import devices
+
+            device = devices.serial_glob(serial)
+        else:
+            device = args.device or s.info.get("mux_device") or phases.DEFAULT_SERIAL_GLOB
         return mux_start(s, device)
     if args.action == "stop":
         return mux_stop(s)

@@ -75,7 +75,7 @@ class NeedOperator(Exception):
 
 class Step:
     def __init__(self, id, title, kind="auto", *, action=None, after=None, instruction="", screen="",
-                 expect=(), timeout=10.0, gates=(), asks=(), photo=False):
+                 expect=(), timeout=10.0, gates=(), asks=(), photo=False, fail_on=()):
         self.id = id
         self.phase = id.split(".")[0]
         self.title = title
@@ -89,6 +89,8 @@ class Step:
         self.gates = tuple(gates)
         self.asks = tuple(asks)
         self.photo = photo
+        # Console lines that end the wait for `expect` at once, as a failure.
+        self.fail_on = tuple(fail_on)
 
 
 # Host helpers -----------------------------------------------------------
@@ -784,16 +786,19 @@ PHASES = {
                          "frozen. The agent also relays the console's ACTION lines. Answer done after the run ends.",
              screen="CLOCK, then PRESS A while the download pauses, then the clock again",
              expect=(("result", r"P08 .* RESULT PASS"), ("end", r"P08 .* END run=")), timeout=600.0,
+             fail_on=(r"P08 .* RESULT (FAIL|SKIP)",),
              after=lambda ctx: _p08_export(ctx, "p08-run1"), gates=("P08 replace", "P08 controls")),
         Step("H3.05", "Soft run 2", "manual", action=lambda ctx: _p08_soft_start(ctx),
              instruction="As run 1: A within 15 s of PRESS A, HOME once while the clock is frozen. Answer done "
                          "after the run ends.",
              expect=(("result", r"P08 .* RESULT PASS"), ("end", r"P08 .* END run=")), timeout=600.0,
+             fail_on=(r"P08 .* RESULT (FAIL|SKIP)",),
              after=lambda ctx: _p08_export(ctx, "p08-run2")),
         Step("H3.06", "Soft run 3", "manual", action=lambda ctx: _p08_soft_start(ctx),
              instruction="As run 1: A within 15 s of PRESS A, HOME once while the clock is frozen. Answer done "
                          "after the run ends.",
              expect=(("result", r"P08 .* RESULT PASS"), ("end", r"P08 .* END run=")), timeout=600.0,
+             fail_on=(r"P08 .* RESULT (FAIL|SKIP)",),
              after=lambda ctx: _p08_export(ctx, "p08-run3")),
         Step("H3.07", "Cold run", "manual",
              instruction="Unplug the USB cable, switch the badge off and on with the LiPo removed so it is "
@@ -801,7 +806,7 @@ PHASES = {
                          "A and HOME as before. Answer done after END.",
              screen="COLD BOOT, then the run",
              expect=(("cold", r"P08 .* BEGIN run=\S+ power_on_run=1 "), ("result", r"P08 .* RESULT PASS"),
-                     ("end", r"P08 .* END run=")), timeout=600.0,
+                     ("end", r"P08 .* END run=")), timeout=600.0, fail_on=(r"P08 .* RESULT (FAIL|SKIP)",),
              after=lambda ctx: _p08_export(ctx, "p08-run4"), gates=("P08 memory cold run",)),
         Step("H3.08", "Correlate the four runs", action=lambda ctx: _p08_correlate(ctx, ["p08-run1", "p08-run2",
                                                                                          "p08-run3", "p08-run4"]),
