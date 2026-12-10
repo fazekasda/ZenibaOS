@@ -1,0 +1,388 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# U05 fixture: the V1 candidate on the host (docs/v1-qualification.md).
+# All five shell extensions attached together, the reference apps from
+# apps/, and the wearer workflow on one public volume across reboots:
+# install over USB, eject, choose and boot the defaults, Home, inspect and
+# stop the worker, delete its package, then break and repair the clock.
+#
+#   micropython -X heapsize=96M candidate.py <src> <fakes> <volumes test dir>
+#
+# Prints "candidate: ok".
+import sys
+
+import shellkit
+from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, RUNNING, UP, WIFI, WK, board, check,  # noqa: F401
+                      clock_seconds, dev, disk_boot, h, last_shell_text, press, rp2, run, select, shell, volume,
+                      z, zdc)
+
+# The boot unmounts the host root, so the shell cannot import a module from
+# <src> later: shellkit.boot() imports the names in EXTRA fresh, before that.
+TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
+shellkit.EXTRA = shellkit.EXTRA + TASK_MODULES
+
+SRC = sys.argv[1]
+STOPPED, REQUESTED = 2, 1
+
+
+def _read(rel):
+    with open(SRC + "/" + rel, "rb") as f:
+        return f.read()
+
+
+# Read now, while the host root is still mounted.
+REF = {
+    "apps/clock/main.py": _read("apps/clock/main.py"),
+    "apps/minutely/app.json": _read("apps/minutely/app.json"),
+    "apps/minutely/worker.py": _read("apps/minutely/worker.py"),
+}
+SOURCES = dict((m, _read(m + ".py").decode()) for m in TASK_MODULES)
+ROWS = ["Processes", "Boot apps", "Set clock", "Files", "Screen off", "Sleep", "USB disk mode",
+        "Storage and recovery"]
+# docs/launcher.md, "Reserved rows and owned workers".
+RANGES = {"zeniba_procman": (100, 199), "zeniba_prefs": (200, 299), "zeniba_files": (200, 299),
+          "zeniba_netapi": (300, 399), "zeniba_power": (300, 399), None: (900, 910)}
+
+
+def stage(name):
+    """A step of the workflow. Unlike h.case() it keeps the flash, so the
+    next step starts from what this one left."""
+    print("-- " + name)
+
+
+def case_attach():
+    h.case("attach: all five extensions attach in EXTENSIONS order; rows in order")
+    volume(BASE, selection=("clock", None))
+    sh = shell()
+    check(sh.extensions == list(TASK_MODULES), "all five extensions attached (%r)" % (sh.extensions,))
+    labels = [r[2] for r in sh.rows]
+    check(labels == ROWS, "rows in order (%r)" % (labels,))
+    check(sh.mode == "app" and z.phase(FG) == RUNNING, "the saved clock runs with every extension attached")
+
+
+def case_coexist():
+    h.case("coexist: reserved row ranges, one home claimant, distinct screens")
+    volume(BASE, selection=("clock", None))
+    sh = shell()
+    bad = [(r[2], r[0], r[5]) for r in sh.rows
+           if r[5] not in RANGES or not RANGES[r[5]][0] <= r[0] <= RANGES[r[5]][1]]
+    check(not bad, "each extension's rows lie in its reserved range (%r)" % (bad,))
+    homes = [owner for fn, owner in sh.hooks["home"]]
+    check(homes == ["zeniba_procman"], "exactly one home hook, U02's (%r)" % (homes,))
+    try:
+        sh.on("home", lambda gen: True)
+        refused = False
+    except ValueError:
+        refused = True
+    check(refused and len(sh.hooks["home"]) == 1, "a second home claimant is refused")
+    owners = sorted((mode, v[1]) for mode, v in sh.screens.items())
+    check(owners == [("blank", "zeniba_power"), ("bootapps", "zeniba_prefs"), ("files", "zeniba_files"),
+                     ("filesdel", "zeniba_files"), ("procs", "zeniba_procman"), ("setclock", "zeniba_prefs"),
+                     ("sleep", "zeniba_power")], "each screen has one owner (%r)" % (owners,))
+    steps = sorted(owner for fn, owner in sh.hooks["step"])
+    check(steps == ["zeniba_netapi", "zeniba_power"], "step hooks: netapi and power (%r)" % (steps,))
+
+
+# Every call of the supervisor's stop: (slot, gen, expected), expected
+# meaning the running shell had marked it with expect() first, as
+# stop_slot(), stop_package() and quiesce() do. CUR[0] is that shell.
+ROUTE = []
+CUR = [None]
+SPY = [False]
+
+
+def route_spy():
+    """Wraps _zeniba.stop once; the wrapper stays for the whole run."""
+    if SPY[0]:
+        return
+    real = z.stop
+
+    def stop(slot, gen):
+        sh = CUR[0]
+        ROUTE.append((slot, gen, sh is not None and (slot, gen) in sh.expected))
+        return real(slot, gen)
+
+    z.stop = stop
+    SPY[0] = True
+
+
+def boot_once(held=0):
+    """A reset of the badge that keeps the flash, with the stop spy on."""
+    route_spy()
+    sh = shell(held=held)
+    CUR[0] = sh
+    return sh
+
+
+def case_routing():
+    h.case("coexist: every stop an extension makes goes through the shell")
+    for m in TASK_MODULES:
+        src = SOURCES[m]
+        check("z.stop(" not in src and "_zeniba.stop" not in src,
+              "%s does not call the supervisor's stop directly" % m)
+    files = dict(BASE)
+    files.update(REF)
+    volume(files, selection=("clock", "minutely"), wifi=WIFI)
+    del ROUTE[:]
+    sh = boot_once()
+    run(sh, 1000)
+    wk = z.occupant(WK)
+    open_row(sh, "Processes")
+    press(sh, DOWN)
+    press(sh, B)
+    run(sh, 100)
+    check(z.occupant(WK) == 0 and sh.mode == "procs", "Processes stopped the worker")
+    check([(s, g) for s, g, e in ROUTE] == [(WK, wk)], "one supervisor stop, for the worker (%r)" % (ROUTE,))
+    check(ROUTE and all(e for s, g, e in ROUTE), "every stop routed through the shell's expect() (%r)" % (ROUTE,))
+
+
+def open_row(sh, label):
+    """From anywhere: the launcher, then A on the row called label."""
+    if sh.mode == "app":
+        press(sh, HOME)
+    elif sh.mode != "launcher":
+        sh.open_launcher("")
+    check(select(sh, label), "launcher lists %r" % label)
+    press(sh, A)
+
+
+def host_write(files):
+    """The USB host writes files to the exported public volume: a FAT
+    mount of the raw partition bytes, outside the firmware's gate."""
+    import os
+    import vfs
+
+    bdev = rp2.Raw(h.PUBLIC[0], h.PUBLIC[1])
+    vfs.mount(vfs.VfsFat(bdev), "/host")
+    try:
+        for name, data in files.items():
+            parts = name.split("/")
+            for i in range(1, len(parts)):
+                try:
+                    os.mkdir("/host/" + "/".join(parts[:i]))
+                except OSError:
+                    pass
+            with open("/host/" + name, "wb") as f:
+                f.write(data)
+    finally:
+        vfs.umount("/host")
+
+
+def usb_copy(sh, files):
+    """USB disk mode from the launcher row, the host copies files, eject.
+    Returns whether every step happened; the flash keeps the result."""
+    if sh.mode == "app":
+        press(sh, HOME)
+    elif sh.mode != "launcher":
+        sh.open_launcher("")
+    check(select(sh, "USB disk mode"), "USB disk mode listed")
+    r0 = zdc._sim_log()[3]
+    try:
+        press(sh, A)
+        check(False, "disk mode did not reset")
+    except SystemExit:
+        pass
+    h.down()
+    check(zdc._sim_log()[3] == r0 + 1, "one disk-mode reset requested")
+    d = disk_boot()
+    exported = d is not None and zdc.state() == zdc.EXPORTED
+    check(exported, "the disk-mode boot exports the public volume")
+    if exported:
+        host_write(files)
+    zdc._sim_eject()
+    check(zdc.state() == zdc.EJECTED, "the host ejected the drive")
+    h.down()
+    return exported
+
+
+def choose(sh, field, value):
+    """Steps the Boot apps selector field (0 FG, 1 WK) with A until it shows value."""
+    scr = sh.screens["bootapps"][0]
+    while scr.row != field:
+        press(sh, DOWN)
+    for _ in range(len(scr.opts[field])):
+        if scr.values()[field] == value:
+            return True
+        press(sh, A)
+    return scr.values()[field] == value
+
+
+def save_boot(sh):
+    scr = sh.screens["bootapps"][0]
+    while scr.row != 2:
+        press(sh, DOWN)
+    press(sh, A)
+
+
+def stopped(sh, slot, gen):
+    return [n for n in sh.notices if n[0] == STOPPED and n[1] == slot and n[2] == gen]
+
+
+def worker_mod():
+    m = z.modules(WK)
+    return None if m is None or "worker" not in m else m["worker"]
+
+
+def workflow_install():
+    h.case("workflow: install over USB, eject, choose and boot the defaults")
+    files = dict((k, v) for k, v in BASE.items() if not k.startswith("apps/clock/"))
+    volume(files, wifi=WIFI)
+    del ROUTE[:]
+    sh = boot_once()
+    check(sh.mode == "launcher" and sh.catalog.get("clock") is None and sh.catalog.get("minutely") is None,
+          "a fresh volume: the launcher, no clock and no minutely")
+    usb_copy(sh, REF)
+    sh = boot_once()
+    clock, mn = sh.catalog.get("clock"), sh.catalog.get("minutely")
+    check(clock is not None and clock.can_foreground(), "clock is installed as a foreground app")
+    check(mn is not None and mn.can_worker() and mn.service == "minutely",
+          "minutely is installed as a worker with service minutely")
+    with open("/system/apps/clock/main.py", "rb") as f:
+        check(f.read() == REF["apps/clock/main.py"], "the installed clock is byte-identical")
+    stage("workflow: Boot apps saves clock and minutely")
+    open_row(sh, "Boot apps")
+    check(sh.mode == "bootapps", "Boot apps opens its screen (%r)" % sh.mode)
+    check(choose(sh, 0, "clock") and choose(sh, 1, "minutely"), "FG clock and WK minutely chosen")
+    save_boot(sh)
+    import zeniba_settings
+
+    s = zeniba_settings.load()
+    check(s["foreground"] == "clock" and s["worker"] == "minutely", "the pair is saved (%r)" % (s,))
+    stage("workflow: the reboot starts the defaults")
+    dev.requests[:] = []
+    dev.HTTP.update(delay_ms=200, status=200, body=b"minutely ok")
+    sh = boot_once()
+    check(sh.logged.has("boot selection foreground='clock' worker='minutely'"), "the boot log shows the saved pair")
+    t0 = z._ticks_ms()
+    run(sh, 3000)
+    check(z.phase(FG) == RUNNING and z.phase(WK) == RUNNING, "both defaults run after the reboot")
+    check(len(clock_seconds(since=t0)) >= 2, "the reference clock draws the time (%r)" % (clock_seconds(since=t0),))
+    w = worker_mod()
+    check(w is not None and w.LATEST["seq"] >= 1 and w.LATEST["status"] == 0 and len(dev.requests) == 1,
+          "the worker got the network and its first fetch ended OK (%r)" % (w.LATEST if w else None,))
+    return sh
+
+
+def workflow_home_stop(sh):
+    stage("workflow: Home holds the clock and opens the launcher")
+    import zeniba_procman
+
+    fg, wk = z.occupant(FG), z.occupant(WK)
+    n0 = len(zeniba_procman.MEASURE)
+    press(sh, HOME)
+    check(sh.mode == "launcher" and z.phase(FG) == HELD, "Home opens the launcher with the clock held (%r)" % sh.mode)
+    check(len(zeniba_procman.MEASURE) == n0 + 1 and zeniba_procman.MEASURE[-1]["gen"] == fg,
+          "U02's Home hook recorded the held clock")
+    stage("workflow: Processes shows both slots and stops the worker")
+    open_row(sh, "Processes")
+    text = last_shell_text()
+    check("FG clock #%d" % fg in text and "held" in text, "Processes shows the held clock (%r)" % text)
+    check("WK Minutely #%d" % wk in text and "running independent" in text,
+          "Processes shows minutely running independent (%r)" % text)
+    import zeniba_netapi
+
+    given = list(zeniba_netapi.INJECTED)
+    n_req = len(dev.requests)
+    press(sh, DOWN)
+    press(sh, B)
+    run(sh, 100)
+    n = stopped(sh, WK, wk)
+    check(n and n[0][3] == REQUESTED, "the worker stopped by request (%r)" % (n,))
+    check(z.occupant(WK) == 0 and sh.mode == "procs" and "stopped" not in sh.reason,
+          "worker stop: slot free, no error screen (%r %r)" % (sh.mode, sh.reason))
+    check(z.occupant(FG) == fg and z.phase(FG) == HELD, "the held clock is untouched")
+    check([(s, g) for s, g, e in ROUTE] == [(WK, wk)] and ROUTE[0][2],
+          "the one stop routed through the shell (%r)" % (ROUTE,))
+    run(sh, 70000)
+    check(len(dev.requests) == n_req and zeniba_netapi.INJECTED == given,
+          "no request and no hand-over after the stop")
+    return sh
+
+
+def workflow_delete(sh):
+    stage("workflow: Files deletes the minutely package")
+    open_row(sh, "Files")
+    scr = sh.screens["files"][0]
+    check(goto(sh, scr, "apps"), "/system lists apps")
+    press(sh, A)
+    check(goto(sh, scr, "minutely"), "/system/apps lists minutely")
+    press(sh, B)
+    check(sh.mode == "filesdel", "B on minutely asks first (%r)" % sh.mode)
+    press(sh, A)
+    check(sh.mode == "launcher" and sh.reason == "Deleted minutely", "the launcher says Deleted minutely (%r)"
+          % sh.reason)
+    import os
+
+    try:
+        os.stat("/system/apps/minutely")
+        gone = False
+    except OSError:
+        gone = True
+    check(gone and sh.catalog.get("minutely") is None and sh.catalog.get("clock") is not None,
+          "the folder is gone and the clock stays listed")
+    import zeniba_settings
+
+    s = zeniba_settings.load()
+    check(s["foreground"] == "clock" and s["worker"] is None, "the saved worker is cleared, the clock kept (%r)" % (s,))
+    stage("workflow: the next boot starts the clock alone")
+    dev.requests[:] = []
+    sh = boot_once()
+    run(sh, 2000)
+    check(sh.logged.has("boot selection foreground='clock' worker=None"), "the boot log shows worker None")
+    check(z.phase(FG) == RUNNING and z.occupant(WK) == 0 and dev.requests == [],
+          "the clock runs, the worker slot is free, no request")
+    return sh
+
+
+def goto(sh, scr, name):
+    """DOWN until the entry called name is selected."""
+    for _ in range(len(scr.entries)):
+        e = scr.entries[scr.sel][0]
+        if (e.decode() if isinstance(e, bytes) else e) == name:
+            return True
+        press(sh, DOWN)
+    return False
+
+
+# A copy that stopped halfway: the clock without its last lines, which
+# leaves start() calling a name that is not defined yet.
+def broken_clock():
+    src = REF["apps/clock/main.py"]
+    return src[:src.index(b"def tick(")] + b"\n\ndef start(ctx):\n    draw()\n    tick_later()\n"
+
+
+def workflow_repair(sh):
+    stage("workflow: an interrupted copy breaks the clock")
+    usb_copy(sh, {"apps/clock/main.py": broken_clock()})
+    sh = boot_once()
+    text = last_shell_text()
+    check(sh.mode == "launcher" and "clock failed to start" in text,
+          "the broken clock returns to the launcher with the reason (%r)" % text)
+    check(z.occupant(FG) == 0, "the foreground slot is free")
+    labels = [i.label for i in sh.items]
+    check("USB disk mode" in labels and "Storage and recovery" in labels, "disk mode and recovery stay listed")
+    stage("workflow: the recovery gesture starts nothing")
+    sh = boot_once(held=C)
+    check(sh.mode == "recovery" and z._s["inits"] == 0 and not dev.log,
+          "C held at start: recovery, nothing started, no radio")
+    check(sh.extensions == [], "a recovery boot attaches no extension (%r)" % (sh.extensions,))
+    stage("workflow: copying the clock again repairs it")
+    sh = boot_once()
+    usb_copy(sh, {"apps/clock/main.py": REF["apps/clock/main.py"]})
+    sh = boot_once()
+    t0 = z._ticks_ms()
+    run(sh, 2100)
+    check(sh.mode == "app" and z.phase(FG) == RUNNING, "the repaired clock boots as the default")
+    check(len(clock_seconds(since=t0)) >= 2, "the repaired clock draws the time")
+    with open("/system/apps/clock/main.py", "rb") as f:
+        check(f.read() == REF["apps/clock/main.py"], "the repaired clock is byte-identical")
+
+
+case_attach()
+case_coexist()
+case_routing()
+sh = workflow_install()
+sh = workflow_home_stop(sh)
+sh = workflow_delete(sh)
+workflow_repair(sh)
+h.finish("candidate")

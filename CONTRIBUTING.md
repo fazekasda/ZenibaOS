@@ -70,6 +70,14 @@ The saved network configuration (task S06) extends the S03 image with one patch 
 
 The launcher, boot order and recovery screens (task U01) combine S04, S05 and S06 into one image. `nix build .#tufty2350-u01-launcher` builds it, and `nix flake check` runs the `launcher-host-tests` and `tufty2350-u01-launcher` checks. The host tests drive the shell against the host build of the Rust supervisor and the P05 loader. The [launcher notes](docs/launcher.md) describe the boot, the screens, the runtime change and the integration points for U02 to U05.
 
+The process manager (task U02), the settings and file browser (task U03) and the reference apps with screen off and sleep (task U04) are shell extensions: frozen modules that the U01 shell attaches without changing `zeniba_shell.py`. Each has its own image and checks, `nix build .#tufty2350-u02-procman`, `.#tufty2350-u03-settings` and `.#tufty2350-u04-refapps`, and `nix flake check` runs `procman-host-tests`, `setup-host-tests`, `refapps-host-tests` and the three image audits. Their notes are [process manager and Home](docs/process-manager.md), [settings and file browser](docs/settings-files.md) and [reference apps and power states](docs/reference-apps.md). The reference apps themselves live under `apps/`, ready to copy to a badge.
+
+The V1 candidate (task U05) freezes all five extensions into the U01 image. `nix build .#tufty2350-v1-candidate` builds it, and `nix flake check` runs `candidate-host-tests`, which walks the wearer workflow from install to repair with every extension attached, and the `tufty2350-v1-candidate` audit. The [V1 qualification](docs/v1-qualification.md) identifies the candidate and lists the open hardware gates, the [V1 bench procedure](docs/v1-bench.md) describes the deferred badge runs, and the [app author guide](docs/author-guide.md) is the reference for writing apps.
+
+### Adding a shell extension
+
+A new launcher feature is a frozen module with an `attach(shell)` function, in its own `experiment/<dir>/`, with an image and an audit that follow `experiment/refapps/default.nix` and `experiment/refapps/audit.py`. Register rows, screens and hooks only through the interface in [launcher notes, "For later tasks"](docs/launcher.md#for-later-tasks), keep rows inside a reserved range, stop apps only through `stop_slot()`, `stop_package()` or `quiesce()`, and leave `zeniba_shell.py` unchanged. The host fixture runs through `experiment/launcher/test/run.py` with a mutants module, and every mutant must fail a check that names what it removed. A new module also needs its name in the shell's `EXTENSIONS` tuple, which changes the U01 contract: land that change on its own first, then add the module to `experiment/candidate/default.nix`.
+
 Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](docs/paced-transfer-fixture.md) serves the controlled download for the lifecycle experiment. `nix flake check` runs its tests.
 
 ## Sending a change

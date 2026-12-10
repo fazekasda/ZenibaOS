@@ -286,14 +286,14 @@ The twenty-three cases, one line each, in run order:
   when the crash returns to the launcher;
 - screen off: HOME also wakes the screen, resumes the held app, and the
   press is not delivered to the app;
+- screen off: no slow-poll wait while the blank screen is open;
 - sleep: both slots free, no transfers, the link left, backlight 0, no
   timers, no requests while asleep, and wake restarts with higher
   generations and a fresh facade;
 - sleep: refused while a slot does not stop;
 - power: the slow-poll wait runs only while asleep, none while awake and
   none after waking;
-- clock: redraws at once on EV_RESUMED, before its next tick;
-- screen off: no slow-poll wait while the blank screen is open.
+- clock: redraws at once on EV_RESUMED, before its next tick.
 
 Twenty mutants (`experiment/refapps/test/refapps_mutants.py`), each a
 minimal edit that a check must catch:

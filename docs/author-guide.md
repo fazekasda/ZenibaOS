@@ -1,0 +1,382 @@
+# Writing apps for ZenibaOS V1
+
+This guide is for people who write apps for the V1 badge release. It covers what an app package looks like, the callbacks and events your code receives, how imports and package files work, and the board API a foreground app draws with.
+
+V1 has two process slots: one foreground app, dispatched on core 0, and one worker, dispatched on core 1. The V1 image is `tufty2350-v1-candidate` (see [V1 qualification](v1-qualification.md)). No badge has run the candidate, so this guide describes the code and its host tests, not observations on hardware. Where this guide gives a limit or a constant, it names the commit the values were read from.
+
+## A package
+
+An app is a folder under `apps/` on the badge's USB drive. The firmware mounts the drive at `/system`, so `apps/clock/` is `/system/apps/clock/`.
+
+The smallest package is a folder with a single `main.py`. That makes it a foreground app. An optional `app.json` beside the entry file adds a worker, a service name or a display requirement. Every field of `app.json` is optional, the firmware reads the file as JSON and never runs it, and a field that is not in the table below makes the manifest invalid, so a typo is reported instead of ignored.
+
+| Field | Value | Absent |
+| --- | --- | --- |
+| `v` | `1` | Treated as version 1 |
+| `name` | The label the launcher shows, 1 to 32 UTF-8 bytes, no control characters | The folder name |
+| `foreground` | Entry file of the foreground program, or `null` for none | `main.py` if the folder has one, else none |
+| `worker` | Entry file of the background program, or `null` | No worker |
+| `service` | Name the worker registers with [`zeniba_ipc`](ipc.md): 1 to 16 characters of `a`-`z`, `0`-`9`, `_`, `-` and `.`, starting with a letter. Needs `worker`. | No service |
+| `display` | One display layout, or a list of 1 to 4. The foreground runs if any layout matches the badge. | No requirement |
+
+Limits, read from `experiment/packages/zeniba_packages.py` on `main` at `5e7ad45`:
+
+| Limit | Value |
+| --- | --- |
+| `app.json` file size | 1,024 bytes |
+| Folder name | 51 bytes |
+| Entry file name | 32 bytes |
+| Any package file | 64 KiB |
+| File name inside a package | 96 bytes; the whole path 123 bytes |
+| Declared display layouts | 4 |
+| Packages per scan | 64 |
+| Label | 32 bytes |
+| Service name | 16 characters |
+
+Tufty 2350 matches exactly the layout `{"width": 160, "height": 120, "format": "rgb565"}`. For naming rules, case and how the launcher discovers packages, see [app packages and assets](packages.md).
+
+## Callbacks
+
+Your entry file defines module-level functions. The loaded module is the app object.
+
+| Callback | Called when | Notes |
+| --- | --- | --- |
+| `start(ctx)` | The launcher starts the app | Runs after the entry module is loaded |
+| `on_event(ctx, kind, arg)` | An event is delivered to the app | Events are queued; see [Events](#events) |
+| `after()` callback `(ctx, handle)` | After `ms` have passed, then every `period_ms` if given | `_zeniba.after(ms, callback[, period_ms])`. Ticks that delivery missed merge into one. Delays run up to 2,000,000 ms |
+| `listen()` callback `(ctx, handle)` | The handle is completed | `_zeniba.listen(callback)`. Completions that arrive before delivery merge into one |
+
+`ctx` is the tuple `(slot, generation)`, which identifies this running instance.
+
+Callbacks run one at a time per app: the instance's dispatcher runs them in turn, so a long callback delays everything else of that app. To leave, return `_zeniba.EXIT` from a callback, or raise `SystemExit`; the app exits. Any other exception stops the app with status Raised.
+
+Each instance has eight operation entries. Timers from `after()`, `listen()`, IPC requests and registrations, and network transfers all share them. When all eight are in use, a new one raises `RuntimeError("too many operations")`.
+
+The IPC callbacks are covered in [Services between apps](#services-between-apps-zeniba_ipc).
+
+## Events
+
+| Kind | Name | Who receives it | Argument |
+| --- | --- | --- | --- |
+| `0x4201` | `EV_BUTTONS` | Foreground | Mask of buttons pressed since the last event: A `0x10`, B `0x08`, C `0x04`, UP `0x02`, DOWN `0x01` |
+| `0x4202` | `EV_RESUMED` | Foreground | `0`. Delivered when a Home hold ends, after the events queued during the hold. Redraw here |
+| `0x4E10` | `EV_NET` | A worker that uses the network | `0`. The `zeniba_net` facade is in the instance's module cache |
+| `0x4E01` | `EV_READABLE` | A worker that uses the network | Transfer identity; the facade decodes it with `end_id()` |
+| `0x4E02` | `EV_END` | A worker that uses the network | Transfer identity; the facade decodes the result with `end_code()` |
+
+HOME is the shell's event and is never delivered to an app.
+
+Each instance holds at most eight pending events (`EVENT_QUEUE_DEPTH = 8` in `firmware/src/supervisor/mod.rs`). A ninth event is refused with `FULL` (-5) and dropped. A long callback delays everything else of that app, because the dispatcher runs one callback at a time.
+
+## Imports and files
+
+An import from an app resolves against its own instance only, in this order:
+
+1. The instance's module cache.
+2. Non-extensible built-in modules, such as `gc`, `sys` and `_zeniba`.
+3. Package files: `<name>.py`, `<name>.mpy`, or a directory `<name>/` for a submodule.
+4. Extensible built-in modules, such as `json` and `os`, so a package file can shadow them.
+
+Anything else raises `ImportError`. An app never sees frozen modules, `sys.modules`, `sys.path`, the working directory or another package's files. Module names must be identifiers. Sources and `.mpy` files are read whole into the heap, at most 64 KiB each.
+
+`_zeniba.read(name)` returns a package file as bytes. `_zeniba.path(name)` returns its absolute path, for APIs that open files themselves. Names are package-relative, at most 96 bytes, and no component may be `.` or `..`, so two packages can both read `asset.txt` and each gets its own.
+
+The built-ins an app uses are `_zeniba` (timers, operations, package files), `_zeniba_board` (display and RTC, foreground only) and `zeniba_ipc` (requests and services, see [Services between apps](#services-between-apps-zeniba_ipc)).
+
+`zeniba_net` is not a built-in module. The system puts the network facade into the worker's module cache before the first event, and the worker imports `zeniba_net` inside the `0x4E10` event ([The network (workers)](#the-network-workers) covers the network API).
+
+## The board API
+
+`_zeniba_board` is the drawing and clock API. Every call runs on core 0 only and raises `RuntimeError` elsewhere, so the foreground may draw and a worker that calls it gets `RuntimeError`. The framebuffer is 160 × 120 RGB565 in static SRAM and never reaches Python.
+
+| Call | Result |
+| --- | --- |
+| `fill(x, y, w, h, color)`, `text(x, y, s, scale, color)` | Draw into the 160 × 120 RGB565 framebuffer |
+| `present(vsync=False)` | `0`, or `1` while a frame is still pending or on the wire |
+| `rtc()` | `(status, time)`: the PCF85063A status, 0 ok, 1 unset, 2 invalid, 3 I/O error, 4 not initialised, and a time tuple `(year, month, day, hour, minute, second, weekday)` |
+| `rgb(r, g, b)` | Helper |
+| `WIDTH`, `HEIGHT` | The framebuffer size, 160 and 120 |
+## Example: the clock
+
+The clock is the reference foreground app. It reads the real-time clock with `_zeniba_board.rtc()`, draws the time, and schedules the next redraw with `z.after(1000, tick, 1000)`, one second later. When the RTC status is not 0 it draws "clock not set" instead of a time, and it redraws on `EV_RESUMED` (`0x4202`) after a Home hold ends. It uses no network, so it runs the same with or without Wi-Fi.
+
+```python
+import _zeniba as z
+import _zeniba_board as b
+
+EV_RESUMED = 0x4202
+DAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+OUT = [0, None]
+
+
+def draw():
+    st, t = b.rtc()
+    b.fill(0, 0, b.WIDTH, b.HEIGHT, 0)
+    if st != 0:
+        b.text(2, 50, "clock not set", 2, 0xFFE0)
+        OUT[1] = None
+    else:
+        s = "%02d:%02d:%02d" % (t[3], t[4], t[5])
+        b.text(8, 40, s, 3, 0xFFFF)
+        b.text(8, 80, "%s %04d-%02d-%02d" % (DAYS[t[6] % 7], t[0], t[1], t[2]), 1, 0x8410)
+        OUT[1] = s
+    b.present()
+    OUT[0] += 1
+
+
+def tick(ctx, h):
+    draw()
+
+
+def start(ctx):
+    draw()
+    z.after(1000, tick, 1000)
+
+
+def on_event(ctx, kind, arg):
+    if kind == EV_RESUMED:
+        draw()
+```
+
+To run it, copy `apps/clock` to the badge's `apps/` folder over USB disk mode, eject the drive, then choose it in Boot apps or press A on it in the launcher. [Reference apps and power states](reference-apps.md) covers installing both reference apps.
+
+## Example: the minutely worker
+
+The minutely worker pairs a background fetch with a service other apps can call. Its `app.json` names the worker and the service it registers:
+
+```json
+{"name": "Minutely", "worker": "worker.py", "service": "minutely"}
+```
+
+```python
+def on_request(ctx, rid, value):
+    if value == "next" and len(S["waiting"]) < WAITING_MAX:
+        S["waiting"].append(rid)
+    else:
+        ipc.reply(rid, dict(LATEST))
+
+
+def tick(ctx, h):
+    fetch()
+
+
+def start(ctx):
+    ipc.register("minutely", on_request)
+    z.after(POLL_MS, tick, POLL_MS)
+
+
+def on_event(ctx, kind, arg):
+    if kind == EV_NET:
+        import zeniba_net
+
+        S["net"] = zeniba_net
+        fetch()
+    elif kind == EV_READABLE:
+        read()
+    elif kind == EV_END:
+        t = S["t"]
+        if t is None:
+            return
+        read()
+        code = t.result()
+        t.close()
+        S["t"] = None
+        finish(code[0] if code is not None else -1, S["net"].ticks_ms())
+```
+
+The worker registers `minutely`, then a timer runs `fetch()` every 5,000 ms (`POLL_MS`), and `fetch()` starts a request only if the facade is there, no request is in flight, and at least 60,000 ms (`PERIOD_MS`) have passed since the last start, measured with the facade's `ticks_ms()` and `ticks_diff()`, so missed minutes add nothing. A `"latest"` request is answered at once with a copy of the current `LATEST` dict, and a `"next"` request is parked until the running transfer ends, up to 4 of them (`WAITING_MAX`); a `"next"` beyond the cap is answered at once as well. `LATEST` is the dict `{seq, status, t_mono, body_digest}`: each finished transfer bumps `seq`, records the terminal code from `result()` as `status` (or -1 when `open()` raised), the ticks at the finish as `t_mono`, and a rolling hash of the body as `body_digest`.
+
+The client below is the fixture's tested client, `PEEK` in `experiment/refapps/test/refapps.py`:
+
+```python
+import zeniba_ipc as ipc
+OUT = []
+
+
+def cb(ctx, rid, status, value):
+    OUT.append((status, value))
+
+
+def start(ctx):
+    pass
+
+
+def on_event(ctx, kind, arg):
+    if kind == 0x4201 and arg & 0x10:
+        ipc.request("minutely", "latest", cb, 1000)
+    if kind == 0x4201 and arg & 0x08:
+        ipc.request("minutely", "next", cb, 60000)
+```
+
+Running the worker and this client needs `wifi.json` naming the network, `/system/ca.der` holding a certificate for the URL's server, and a set clock, because a clock before 2025 ends every transfer with code 1; set it with the Set clock row (row 210, [settings files](settings-files.md)). The host fixture shows the worker's behavior; no badge has run it. See [reference apps and power states](reference-apps.md) for the full description.
+
+## Services between apps (zeniba_ipc)
+
+Apps talk through the built-in module `zeniba_ipc`. Every call acts on the instance whose callback is running and raises `RuntimeError` outside a callback. Calls and results, read from [IPC](ipc.md) and `firmware/runtime/zeniba_ipc.h` on `main` at `5e7ad45`:
+
+| Call | Result |
+| --- | --- |
+| `register(name, handler)` | `OK`, or `BUSY` if another live instance holds `name`. The calling instance serves `name` until it unregisters or stops. `handler(ctx, rid, value)` runs once per request. A second `register()` from the same instance raises `RuntimeError`. |
+| `unregister()` | `True` if the instance had a name. Requests it has not answered end with `PEER_GONE`. |
+| `lookup(name)` | A token for the current registration of `name`, or `None` |
+| `request(service, value, callback[, timeout_ms])` | A request ID (a positive int), or `MISSING`, `BUSY` or `LIMIT`. `service` is a name or a token. `callback(ctx, rid, status, value)` runs exactly once, unless the request is cancelled. `timeout_ms` defaults to 2,000 and may be 1 to 60,000. |
+| `reply(rid, value)` | `True` if the reply was stored. `False` if the request had already ended: it timed out, its client cancelled or stopped, or it was answered before. |
+| `cancel(rid)` | `True` if this instance's request was still outstanding. Its callback will not run, and a later reply is dropped. |
+
+Statuses are module constants. Every failure code is negative:
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `OK` | 0 | Registered, or the server replied |
+| `MISSING` | -1 | No live registration under that name or token |
+| `BUSY` | -2 | The service queue is full, or the name is taken |
+| `LIMIT` | -3 | The caller already has 4 outstanding requests |
+| `TIMEOUT` | -4 | No reply before the deadline |
+| `PEER_GONE` | -5 | The server stopped or unregistered first |
+
+Limits, from `firmware/runtime/zeniba_ipc.h` on `main` at `5e7ad45`:
+
+| Constant | Value | What it bounds |
+| --- | --- | --- |
+| `MSG_MAX` | 512 | Encoded bytes of one request or reply |
+| `NEST_MAX` | 8 | Containers inside one value |
+| `OUTSTANDING` | 4 | Requests one instance has that have not ended |
+| `QUEUE_DEPTH` | 4 | Requests waiting for one service |
+| `NAME_MAX` | 16 | Bytes in a service name |
+| `TIMEOUT_DEFAULT_MS` | 2,000 | Default request deadline |
+| `TIMEOUT_MAX_MS` | 60,000 | Largest request deadline |
+
+Requests and replies are copied by value: the receiver gets new objects, so mutating them never changes the sender's data. A value may be `None`, `bool`, `int`, `float`, `str`, `list`, or a `dict` with `str` keys; anything else raises `TypeError`. The checks run in the sender's callback before anything is queued, so a refused `request()` holds nothing.
+
+Three rules to keep in mind:
+
+- A name gives the right to send requests, nothing more. A client that found a worker by name gets `DENIED` from `_zeniba.stop()`; stopping a worker follows the supervisor's rules, not IPC.
+- When a server stops for any reason, every request it had taken or that was waiting for it ends with `PEER_GONE`.
+- A client that is not taking events, such as a foreground held by Home, still holds at most 4 outstanding requests: endings wait in the request, not in a queue, and timeouts keep counting while the client is held.
+
+[IPC](ipc.md) covers tokens, value encoding, the eight operation entries and the rest.
+
+## The network (workers)
+
+A worker sees only its own module cache, so system code hands it the network in three steps:
+
+1. The worker's `start()` has returned (its phase is running) and the shell's network service exists.
+2. System code puts a `Facade` into the worker's module cache as `zeniba_net`.
+3. The module posts `EV_NET` (`0x4E10`) to that worker generation. The worker must not touch the network before the event arrives.
+
+The facade, from `experiment/refapps/zeniba_netapi.py` on `main` at `5e7ad45`:
+
+| Call | Result |
+| --- | --- |
+| `open(url, deadline_ms=60000, idle_ms=15000)` | Queues one HTTPS GET owned by the calling instance and returns its `Transfer`, with a 1,024-byte buffer |
+| `transfer(tid)` | The `Transfer` for an event's transfer ID |
+| `end_id(arg)`, `end_code(arg)` | Decode a `0x4E02` event argument into its transfer ID and terminal code |
+| `ticks_ms()`, `ticks_diff(a, b)` | The service's monotonic clock, which a rate rule measures with |
+
+A transfer is read with `readinto()` on `EV_READABLE` (`0x4E01`), finished with `result()` on `EV_END` (`0x4E02`), and closed with `close()`. The events the service posts to the owner are `EV_NET` `0x4E10`, `EV_READABLE` `0x4E01` (transfer ID) and `EV_END` `0x4E02` (transfer ID in bits 15 to 0, terminal code in bits 23 to 16).
+
+The limits, from `experiment/network-service/zeniba_net.py` and `zeniba_netapi.py` on `main` at `5e7ad45`: at most 2 transfers at once in total and 2 per app, URLs up to 256 bytes, a 1,024-byte buffer per transfer, and an overall deadline of 60,000 ms and an idle deadline of 15,000 ms by default.
+
+Every transfer ends exactly once with one terminal code:
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| 0 | `ok` | All `Content-Length` bytes delivered to the owner |
+| 1 | `clock` | Clock before 2025, nothing sent |
+| 2 | `link` | No association when needed, or it was lost |
+| 3 | `dns` | Lookup failed |
+| 4 | `connect` | TCP connect failed |
+| 5 | `cert-chain` | Chain does not lead to the trust anchor |
+| 6 | `cert-name` | Certificate does not name the host |
+| 7 | `cert-time` | Certificate not valid at the badge clock |
+| 8 | `tls` | Other handshake or record failure |
+| 9 | `timeout` | Overall or idle deadline passed |
+| 10 | `protocol` | Malformed or unsupported response |
+| 11 | `http` | Status other than 200 |
+| 12 | `truncated` | Connection ended early |
+| 13 | `io` | Socket error after the handshake |
+| 14 | `cancelled` | The owner called `close()` |
+| 15 | `stopped` | The owner instance stopped |
+| 16 | `shutdown` | System code shut the service down |
+
+Codes 14 to 16 send no event, because the owner either caused the end or no longer exists. Every other code sends exactly one `EV_END`.
+
+HTTPS validates the server's chain against the trust anchor `/system/ca.der`, a DER certificate of at most 4,096 bytes that the shell reads when the network starts. Wi-Fi comes from `wifi.json` on the same drive; with no `wifi.json` the shell still creates the network service with the link off. The badge clock must read 2025 or later, or a transfer ends with code 1 and sends nothing. The service sends each request at most once: it never reconnects, resends, follows a redirect or reopens a transfer after a failure, so any retry is the app's decision. The facade is a cooperative interface, not an isolation boundary. [Network service](network-service.md) and [reference apps](reference-apps.md) cover the rest.
+
+## When an app fails
+
+A foreground that stops for any reason other than replacement returns the wearer to the launcher with the reason. The launcher texts, from [launcher.md](launcher.md) on `main` at `5e7ad45`:
+
+| What happened | What the wearer sees |
+| --- | --- |
+| `start()` raised | `raiser failed to start: ValueError at line 5` |
+| A callback raised | `crasher raised: ValueError at line 6` |
+| `_zeniba.EXIT` or `SystemExit` | `exiter exited` |
+| Saved name not found | `foreground 'ghost' is missing: no package 'ghost' in /system/apps` |
+| A worker stopped | `Worker: badworker failed to start: RuntimeError at line 6` under the launcher title, and the worker slot is free for another worker |
+
+The line number is the innermost traceback line the adapter reports. The badge names these exception classes by name (`EXC_NAMES` in `experiment/launcher/zeniba_shell.py`): `MemoryError`, `KeyboardInterrupt`, `RuntimeError`, `TypeError`, `ValueError`, `AttributeError`, `NameError`, `ImportError`, `OSError`, `LookupError`, `ArithmeticError`, `AssertionError`. The same table also names four codes that are not exceptions: `no registered app` (0xF0), `no context` (0xF1), `a native lock held` (0xF2) and `the wrong core` (0xF3).
+
+## Owned workers
+
+A foreground starts the worker of its own package with `_zeniba.spawn_worker(3)`, the constant `OWNED_REF` (`OWNED_REF = 3` in `experiment/launcher/zeniba_shell.py`). Before each launch the shell points `OWNED_REF` at that package's own worker entry, and the supervisor records the foreground as the owner, which `_zeniba.owner(WORKER)` reports. The supervisor stops an owned worker with its owner: replacing or stopping the foreground ends the worker. A worker the system spawned at boot is independent and survives foreground changes.
+
+The results, from `firmware/runtime/zeniba_supervisor.h` on `main` at `5e7ad45`:
+
+| Name | Value | Meaning |
+| --- | --- | --- |
+| `BUSY` | -1 | The slot is taken: reserved, stopping or occupied, so the spawn cannot succeed |
+| `DENIED` | -2 | The requester may not do this: a worker instance, or a stop from someone who is neither system nor owner |
+| `STALE` | -3 | The instance or `id` no longer occupies its slot |
+| `STOPPING` | -4 | The instance is stopping and rejects new events |
+| `FULL` | -5 | The instance's event queue, which holds eight, is full |
+
+An owner stops its worker with `_zeniba.stop(1, gen)`, the worker slot 1 and the worker's generation. Anyone else gets `DENIED`, as the supervisor's rules say in [supervisor.md](supervisor.md).
+
+A guest can start only its own package's worker. References 1 and 2 name an empty entry once each shell launch has been acknowledged, so `spawn_worker(1)` or `spawn_worker(2)` fails to start and runs no code, and a package without a worker fails with `ValueError` or "no registered app" ([launcher.md](launcher.md), reserved rows and owned workers).
+
+## Limits
+
+| Limit | Value | Kind |
+| --- | --- | --- |
+| `app.json` file size | 1,024 bytes | design limit |
+| Any package file | 64 KiB | design limit |
+| File name inside a package | 96 bytes, the whole path 123 bytes | design limit |
+| Folder name | 51 bytes | design limit |
+| Label | 32 bytes | design limit |
+| Packages per scan | 64 | design limit |
+| Events queued per instance | 8 | design limit |
+| IPC requests outstanding per instance (`OUTSTANDING`) | 4 | design limit |
+| IPC queue depth per service (`QUEUE_DEPTH`) | 4 | design limit |
+| IPC message size (`MSG_MAX`) | 512 bytes | design limit |
+| Service name (`NAME_MAX`) | 16 bytes | design limit |
+| IPC deadline | 2,000 ms default, 60,000 ms maximum | design limit |
+| Network transfers at once | 2 in total, 2 per app | design limit |
+| Network URL | 256 bytes | design limit |
+| Network buffer per transfer | 1,024 bytes | design limit |
+| Network deadlines | 60,000 ms overall, 15,000 ms idle | design limit |
+| Trust anchor `/system/ca.der` | 4,096 bytes | design limit |
+| Firmware partition use | 1,579,368 bytes used, 517,784 bytes free | image figure |
+| Static SRAM | 229,976 bytes | image figure |
+| Button-to-pixel latency | not measured | not measured |
+| Callback duration | not measured | not measured |
+| Radio gaps | not measured | not measured |
+| Flash stalls | not measured | not measured |
+| SRAM and PSRAM peaks | not measured | not measured |
+| Battery current | not measured | not measured |
+
+The design limits are constants read from the `main` base named in the earlier sections of this guide. The image figures come from the candidate audit, `nix build .#checks.x86_64-linux.tufty2350-v1-candidate`, for the candidate image `2b9b1f74…` (see [v1-qualification.md](v1-qualification.md)); no badge has run the candidate. The [V1 bench procedure](v1-bench.md) describes how the `not measured` rows will be measured.
+
+## Recovery
+
+| Situation | What to do |
+| --- | --- |
+| An app fails at boot | The launcher opens with the reason. Fix the app over USB: copy the corrected files to the badge's drive. |
+| An app keeps the badge from reaching the launcher | Hold C while the badge starts. The recovery screen opens with "C was held at start", no saved worker, no foreground and no Wi-Fi, and no extension runs. |
+| A broken or deleted app | USB disk mode: the launcher's disk row (900), the recovery menu's "USB disk mode", or a double-tap of RESET. Copy the app again to the drive, then eject: the eject resets the badge into its saved apps. |
+| An app you want gone | Files (row 220): open the package and press B to delete, then confirm. |
+| A worker you want stopped | Processes (row 100): select the slot and press B. Stopping a foreground also stops the worker it owns. |
+| A worker you do not want started at boot | Boot apps (row 200): set either slot to `None`. |
+| A corrupt app volume | Storage and recovery (row 910): "Retry the app volume" first; if that fails, "Format the app volume", which erases only after three presses of B and keeps the private settings. |
+| New firmware | Hold HOME/BOOT while pressing RESET. The RP2350 boot ROM drive appears before any firmware runs. |
+| The console | Ctrl-C at the USB console leaves the shell; `zeniba_recovery.menu()` is the console recovery. |

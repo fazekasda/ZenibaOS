@@ -2,7 +2,7 @@
 
 ZenibaOS is an experimental Rust firmware project for the Pimoroni Tufty 2350. Its goal is to run a Python foreground app and an independent wireless worker, with apps and assets installed over USB mass storage. Badger 2350 and Blinky 2350 are later targets.
 
-The current build is a bring-up image. The Pico SDK initializes a rear LED and calls a Rust entry point that blinks it once per second. The Python runtime, launcher, networking and app storage are planned features.
+The default build is still the LED bring-up image: the Pico SDK initializes a rear LED and calls a Rust entry point that blinks it once per second. The V1 software is built as a series of images on the pinned Tufty 3.1.1 MicroPython build. The last of them, the V1 candidate, adds a Rust supervisor for one foreground app and one worker, per-app module caches, HTTPS for workers, a firmware launcher, USB disk mode for installing apps, saved Wi-Fi settings and on-screen recovery. No badge has run the candidate yet. [V1 qualification](docs/v1-qualification.md) identifies it and lists what still needs a badge.
 
 ## Build for Tufty
 
@@ -15,40 +15,58 @@ nix flake check
 
 The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pinned development environment with `nix develop`. Building and inspecting the image requires no connected badge.
 
-`nix build .#tufty2350-reference` rebuilds the stock Pimoroni 3.1.1 firmware from pinned sources for comparison. See [the reference build](docs/reference-build.md).
+`nix build .#tufty2350-v1-candidate` builds the V1 candidate. To write apps for it, start with the [app author guide](docs/author-guide.md).
 
-`nix build .#tufty2350-p04-experiment` builds that firmware with threaded MicroPython, the Rust supervisor and a two-core dispatch experiment. See [threaded VM and protected dispatch](docs/threaded-vm.md).
+Each V1 task has its own image. S02 to S06 and U01 each build on the one before; U02, U03 and U04 each add one extension to U01; the candidate combines them:
 
-`nix build .#tufty2350-p05-experiment` builds the same firmware with per-instance packages, module caches and operations, and a loader experiment. See [per-instance loader and teardown](docs/instance-loader.md).
-
-`nix build .#tufty2350-boardtest` builds a bench image for the display, button, RTC and PSRAM drivers. See [board services](docs/board-services.md).
-
-`nix build .#tufty2350-s02-storage` builds the lifecycle candidate with the V1 flash layout and the flash service that coordinates every erase and program. See [flash layout and flash service](docs/storage.md).
-
-`nix build .#tufty2350-s03-volumes` adds the read-write public volume, the atomically saved boot selection and the firmware-resident storage recovery. See [public volume and private defaults](docs/volumes.md).
-
-`nix build .#tufty2350-s06-netconfig` adds the saved Wi-Fi configuration: the USB-editable `wifi.json`, its boot reader, the save API and the explicit reconnect. See [saved network configuration](docs/network-config.md).
-
-`nix build .#tufty2350-u01-launcher` combines package discovery, USB disk mode and the Wi-Fi settings with the firmware launcher: the boot order for the saved worker and foreground, the app list and the on-screen recovery. See [launcher, boot and recovery](docs/launcher.md).
+| Package | Adds | Notes |
+| --- | --- | --- |
+| `tufty2350-reference` | The stock Pimoroni 3.1.1 firmware, rebuilt from pinned sources | [Reference build](docs/reference-build.md) |
+| `tufty2350-p04-experiment` | Threaded MicroPython, the Rust supervisor and two-core dispatch | [Threaded VM](docs/threaded-vm.md) |
+| `tufty2350-p05-experiment` | Per-instance packages, module caches and operations | [Loader](docs/instance-loader.md) |
+| `tufty2350-boardtest` | A bench image for the display, buttons, RTC and PSRAM | [Board services](docs/board-services.md) |
+| `tufty2350-p07-experiment` | Wi-Fi and HTTPS transfers owned by workers | [Network service](docs/network-service.md) |
+| `tufty2350-p08-lifecycle` | The lifecycle gate: board services, network and both slots together | [Lifecycle gate](docs/lifecycle-gate.md) |
+| `tufty2350-s02-storage` | The V1 flash layout and the flash service | [Storage](docs/storage.md) |
+| `tufty2350-s03-volumes` | The public volume, the saved boot selection and storage recovery | [Volumes](docs/volumes.md) |
+| `tufty2350-s04-packages` | Package discovery and bounded assets | [Packages](docs/packages.md) |
+| `tufty2350-s05-usbdisk` | Exclusive USB disk mode | [USB disk mode](docs/usb-disk.md) |
+| `tufty2350-s06-netconfig` | The saved Wi-Fi configuration | [Network configuration](docs/network-config.md) |
+| `tufty2350-u01-launcher` | The firmware launcher, boot order and recovery screens | [Launcher](docs/launcher.md) |
+| `tufty2350-u02-procman` | The process manager and pause on Home | [Process manager](docs/process-manager.md) |
+| `tufty2350-u03-settings` | Boot app selectors, the clock setting and the file browser | [Settings and files](docs/settings-files.md) |
+| `tufty2350-u04-refapps` | The worker network facade, screen off and sleep | [Reference apps](docs/reference-apps.md) |
+| `tufty2350-v1-candidate` | All of the above in one image | [V1 qualification](docs/v1-qualification.md) |
 
 ## Documentation
 
 - [Contribution and development guide](CONTRIBUTING.md)
+- [App author guide](docs/author-guide.md)
+- [V1 qualification](docs/v1-qualification.md) and [V1 bench procedure](docs/v1-bench.md)
 - [Project brief and decisions](docs/project-brief.md)
 - [V1 architecture](docs/architecture.md)
+- [V1 implementation tasks and acceptance gates](docs/v1-implementation-plan.md)
 - [Supervisor and adapter contract](docs/supervisor.md)
 - [Threaded VM and protected dispatch](docs/threaded-vm.md)
 - [Per-instance loader and teardown](docs/instance-loader.md)
 - [Service discovery and IPC](docs/ipc.md)
+- [Network service and worker events](docs/network-service.md)
+- [Paced HTTPS transfer fixture](docs/paced-transfer-fixture.md)
+- [Retail lifecycle gate](docs/lifecycle-gate.md)
+- [Flash layout and flash service](docs/storage.md)
 - [Public volume and private defaults](docs/volumes.md)
+- [App packages and assets](docs/packages.md)
+- [Exclusive USB disk mode](docs/usb-disk.md)
 - [Saved network configuration](docs/network-config.md)
 - [Launcher, boot and recovery](docs/launcher.md)
-- [V1 implementation tasks and acceptance gates](docs/v1-implementation-plan.md)
+- [Process manager and Home](docs/process-manager.md)
+- [Settings and file browser](docs/settings-files.md)
+- [Reference apps and power states](docs/reference-apps.md)
+- [Board services for the Tufty experiment](docs/board-services.md)
+- [Tufty 3.1.1 reference build](docs/reference-build.md)
+- [Hardware reference](docs/hardware.md)
 - [Architecture research](docs/architecture-research.md)
 - [First Tufty prototype plan](docs/prototype-plan.md)
-- [Hardware reference](docs/hardware.md)
-- [Tufty 3.1.1 reference build](docs/reference-build.md)
-- [Board services for the Tufty experiment](docs/board-services.md)
 - [Rust and Zig research](docs/language.md)
 - [User runtimes, IPC and USB storage](docs/runtime-storage.md)
 
