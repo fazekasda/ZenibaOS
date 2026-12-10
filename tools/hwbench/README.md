@@ -27,6 +27,7 @@ Every module is a flat file in this directory. Tests are `test_<module>.py` next
 | `scanbench.py` | Generates trivial packages and times the badge's package scan (H6.14) |
 | `runlog.py` | Logs pings to the badge and its DNS queries through a long run and summarises them (H7.02, H9.01) |
 | `cutloop.py` | Saves the boot selection in a loop while the operator cuts the power, and judges what came back (H8.01) |
+| `cue.py` | Plays a sound when the P08 run asks the operator for a press, and repeats it until the badge has logged the press (H3, H6) |
 | `packages/probe/` | A foreground app that shows the minutely worker's latest result, installed on the badge for the bench |
 | `packages/ipcsrv/` | A worker serving "weather" over IPC, answering parked requests every 2 s, for the S01 bench |
 | `packages/ipcfg/` | A foreground keeping 4 "weather" requests outstanding and printing every ending, for the S01 bench |
