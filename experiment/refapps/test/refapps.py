@@ -354,6 +354,25 @@ def case_worker_waiters():
           "each waiting request got exactly one OK reply (%d)" % (len(out) - n0,))
 
 
+def case_worker_next_before_timeout():
+    h.case("minutely: a parked 'next' is answered with LATEST before the 60 s IPC timeout")
+    # A slow server ends the fetch with ERR_TIMEOUT at about 91 s, past the
+    # 60 s IPC timeout. The parked "next" must be answered from LATEST by
+    # tick() at 55 s, before the request can time out.
+    sh = boot_minutely(selection=("peek", "minutely"), delay_ms=90000)
+    run(sh, 3000)  # the first fetch is in flight
+    w = worker_mod()
+    out = z.modules(FG)["main"].OUT
+    press(sh, B)  # a "next" with a 60 s timeout, parked while the fetch runs
+    run(sh, 50)
+    n0 = len(out)
+    timeouts = z.stats()["ipc"][ipc._TIMEOUTS]
+    check(len(w.S["waiting"]) == 1, "the 'next' is parked while the fetch is in flight (%r)" % (w.S["waiting"],))
+    long_run(sh, 58000)
+    check(len(out) >= n0 + 1 and out[n0][0] == 0 and z.stats()["ipc"][ipc._TIMEOUTS] == timeouts,
+          "a parked next is answered within 55 s (%r)" % (out[n0:],))
+
+
 def case_ipc():
     h.case("minutely: the latest result over IPC, PEER_GONE after the worker stops")
     sh = boot_minutely(selection=("peek", "minutely"))
@@ -628,6 +647,7 @@ case_worker_no_overlap()
 case_worker_http_error()
 case_worker_open_fails()
 case_worker_waiters()
+case_worker_next_before_timeout()
 case_ipc()
 case_blank()
 case_blank_foreground_dies()

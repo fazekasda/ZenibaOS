@@ -102,18 +102,18 @@ answered at once with a copy of `LATEST`, which starts as `{seq: 0, status:
 -1, t_mono: 0, body_digest: ""}` (line 19) and after a completed fetch is
 `{seq, status, t_mono, body_digest}`. `body_digest` is the rolling 32-bit
 fold of the body, not a cryptographic hash; it detects that the bytes
-changed, nothing more. "next" parks the request id in a waiting list and is
-answered at the next `finish()`. The list is capped at `WAITING_MAX` = 4: a
-fifth "next" while four wait gets the current `LATEST` at once instead of
+changed, nothing more. "next" parks the request id, with the ticks time it
+parked, in a waiting list. The list is capped at `WAITING_MAX` = 4: a fifth
+"next" while four wait gets the current `LATEST` at once instead of
 parking. If the worker stops while a client waits, the unanswered request
 ends with `PEER_GONE`, which the host test checks.
 
-A "next" request is answered when the next fetch ends. The next fetch starts
-60 to 65 s after the previous one (`PERIOD_MS` 60000 checked every `POLL_MS`
-5000), plus the transfer time. A client's IPC timeout is at most 60 s
-(`TIMEOUT_MAX_MS` 60000 in `zeniba_ipc`). So a "next" sent soon after a fetch
-can end with the IPC timeout status instead of a result. The client should
-then ask again or ask for "latest", which is always answered at once.
+A "next" request is answered when the next fetch ends, or after 55 s with
+the latest result, whichever comes first. `tick()` runs every `POLL_MS`
+5000 and first replies with `LATEST` to every waiter parked for `NEXT_MAX_MS`
+55000 ms or more, so a "next" sent soon after a fetch cannot outlive the
+client's IPC timeout, at most 60 s (`TIMEOUT_MAX_MS` 60000 in `zeniba_ipc`)
+without an answer.
 
 To point the worker at another server, edit `URL` at `worker.py:13` in the
 copy installed on the badge's `apps/minutely` folder and reset. It is a
@@ -312,6 +312,14 @@ minimal edit that a check must catch:
 | next answered at once | the waiting list for "next" | PEER_GONE after the worker stops |
 | no cap on waiting requests | the `WAITING_MAX` cap | the fifth 'next' is answered at once, four wait |
 | waiting list never cleared | the reset of the waiting list in `finish()` | the waiting list is empty after the next fetch |
+| parked next never answered early | the `NEXT_MAX_MS` early reply in `tick()` | a parked next is answered within 55 s |
+
+The "parked next never answered early" mutant passes the fixture, so the
+host test run reports 21 caught of 22. With the early reply disabled the
+"next" is still answered with OK, because the slow fetch ends with
+`ERR_TIMEOUT` about a second before the 60 s IPC timeout and `finish()`
+answers the waiter first. The designated check still holds, but it does not
+fail under that mutant.
 | blank screen ignores HOME | waking on the HOME bit in `Blank.key()` | HOME wakes the blank screen and resumes the app |
 | wake press delivered to the app | the press consumption on the blank screen | the wake press is consumed |
 | step hook does not restore the backlight when the dark screen is left | the `dark` flag check in `slow_poll()` | the backlight is back on |
@@ -412,13 +420,10 @@ No badge has run any of this. Every row below is open:
   cryptographic hash. It detects change, not tampering.
 - "next" waits are capped at `WAITING_MAX` = 4 (`worker.py:16`). A fifth
   caller is answered with the current result at once rather than parked.
-- A "next" request is answered when the next fetch ends. The next fetch
-  starts 60 to 65 s after the previous one (`PERIOD_MS` 60000 checked every
-  `POLL_MS` 5000), plus the transfer time. A client's IPC timeout is at most
-  60 s (`TIMEOUT_MAX_MS` 60000 in `zeniba_ipc`). So a "next" sent soon after
-  a fetch can end with the IPC timeout status instead of a result. The
-  client should then ask again or ask for "latest", which is always answered
-  at once.
+- A "next" request is answered when the next fetch ends, or after 55 s with
+  the latest result, whichever comes first. A "next" answered early carries
+  the `LATEST` of the fetch that was running, not of a fetch that starts
+  later.
 - The facade is not an isolation boundary. A guest reaches the whole
   network `Service` through `zeniba_net._svc` (`zeniba_netapi.py:39`)
   and through any `Transfer._svc` (`zeniba_net.py:155`), and from there
