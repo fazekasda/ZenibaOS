@@ -816,15 +816,15 @@ PHASES = {
     ],
     "H4": [
         Step("H4.01", "Flash the candidate", action=h4_flash_candidate,
-             expect=(("private unmounted", r"unmounted|stock"),), timeout=30.0,
+             expect=(("private unmounted", r"private partition .* does not hold a volume this firmware can mount"),),
+             timeout=30.0,
              gates=("U01 frozen shell on rp2", "S02 boot mount on stock LittleFS")),
         Step("H4.02", "Format settings volume from recovery", "manual",
              instruction="On the badge: in the launcher move to Storage and recovery (near the bottom) and press "
                          "A. Choose Format settings volume, press A, then press B three times to confirm. "
                          "Photograph the confirmation screen before the third press.",
              screen="Confirmation asking for three presses of B, then the volume formatted",
-             expect=(("private formatted", r"format|mounted"),), timeout=20.0,
-             gates=("S03 format private", "U01 confirmation"), photo=True),
+             after=lambda ctx: _private_mounted(ctx), gates=("S03 format private", "U01 confirmation"), photo=True),
         Step("H4.03", "Recovery gesture: C held at reset", "manual",
              instruction="Hold C, press and release RESET, keep holding C until the recovery screen shows.",
              screen="Recovery: 'C was held at start'",
@@ -848,7 +848,7 @@ PHASES = {
              instruction="In the launcher open Boot apps (A). Choose clock as the foreground and minutely as the "
                          "worker, and save. Go back to the launcher.",
              screen="Boot apps with FG clock and WK minutely",
-             expect=(("saved pair", _ZEN + r"defaults foreground='clock' worker='minutely'|boot selection"),),
+             expect=(("saved pair", _ZEN + r"boot apps saved foreground='clock' worker='minutely'"),),
              timeout=10.0, gates=("U03 boot selectors",), photo=True),
         Step("H5.03", "Reset: the defaults start", action=h5_reset,
              expect=(("boot log", _ZEN + r"boot selection foreground='clock' worker='minutely'"),
@@ -970,6 +970,18 @@ PHASES = {
 
 
 # Small actions used above -----------------------------------------------
+
+
+def _private_mounted(ctx):
+    """After the format: the private volume is mounted and lists, read at
+    the REPL; then the badge resets back into the shell."""
+    b = badge_ready(ctx)
+    out = b.run("import zeniba_storage, os\nprint(repr(zeniba_storage.private_state()))\nprint(repr(os.listdir('/')))")
+    lines = out.strip().splitlines()
+    if not lines or "'mounted'" not in lines[0] and "'formatted'" not in lines[0]:
+        raise StepError("private volume not mounted after the format: %s" % out.strip())
+    reset_via_repl(ctx)
+    return {"private_state": lines[0], "root": lines[-1]}
 
 
 def _boot_rom_seen():
