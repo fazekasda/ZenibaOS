@@ -2,7 +2,7 @@
 
 Nothing on this page has been run. No hardware operation was performed for U05. Each run needs the maintainer's explicit request for that badge, a backup of its files first, and a separate evidence PR that records the board, the candidate commit and image digest, the setup, expected and observed behavior, and traces with credentials removed.
 
-The candidate's identity, digests and host evidence are in [V1 qualification](v1-qualification.md). The runs below turn its open hardware gates into recorded runs. The commands and digests here refer to the candidate image with UF2 SHA-256 `2b9b1f74ca62e8b9d4ecc1e32516eefc525e8285776d42913932f46a752a1fe7`. See [V1 qualification](v1-qualification.md) for its identification.
+The candidate's identity, digests and host evidence are in [V1 qualification](v1-qualification.md). The runs below turn its open hardware gates into recorded runs. The commands and digests here refer to the candidate image with UF2 SHA-256 `608c9f1802d48602e79f89ded791aae4b9502dd3b17959ffbc1af4cc957ab138`. See [V1 qualification](v1-qualification.md) for its identification.
 
 ## Before any run
 
@@ -11,7 +11,7 @@ The candidate's identity, digests and host evidence are in [V1 qualification](v1
    nix build .#tufty2350-v1-candidate
    sha256sum result/zenibaos-v1-candidate.uf2
    ```
-   The digest is `2b9b1f74ca62e8b9d4ecc1e32516eefc525e8285776d42913932f46a752a1fe7`, the same as in the [candidate table](v1-qualification.md#the-candidate). Record the digest you get.
+   The digest is `608c9f1802d48602e79f89ded791aae4b9502dd3b17959ffbc1af4cc957ab138`, the same as in the [candidate table](v1-qualification.md#the-candidate). Record the digest you get.
 2. Build the audit and record its `memory.txt` and `apps.txt`:
    ```sh
    nix build .#checks.x86_64-linux.tufty2350-v1-candidate -o v1-audit
@@ -76,7 +76,7 @@ The planning workload is ten screen-on hours with the clock displayed and one we
 1. Start on a full charge.
 2. Boot the candidate, choose clock as the foreground and minutely as the worker through Boot apps, and let it run for ten hours with one request a minute.
 3. Log the completed requests, their lateness, the screen-on time and the elapsed time until the badge shuts down or the battery empties.
-4. Brightness. The board starts the backlight at 230 of 255 (`BACKLIGHT_DEFAULT` in `experiment/board-services/src/display.c`). U04's Screen off sets the backlight to 0, and waking from it or from Sleep sets `BACKLIGHT_ON = 255` (`experiment/refapps/zeniba_power.py`). There is no wearer brightness setting, so the planning estimate's "50% brightness" has no setting on this image. Record the level actually used for the whole run.
+4. Brightness. The board starts the backlight at 230 of 255 (`BACKLIGHT_DEFAULT` in `experiment/board-services/src/display.c`). U04's Screen off sets the backlight to 0, and waking from it or from Sleep restores the boot level with `BACKLIGHT_ON = 230` (`experiment/refapps/zeniba_power.py`). There is no wearer brightness setting, so the planning estimate's "50% brightness" has no setting on this image. Record the level actually used for the whole run.
 5. The battery is a 1,000 mAh LiPo per Pimoroni's specification ([hardware](hardware.md)). That is a specification, not a measurement.
 6. Fill the measured inputs, the baseline current, the charge per request, the usable capacity assumption and the brightness level, into the [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate).
 
