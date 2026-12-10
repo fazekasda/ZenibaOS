@@ -2,7 +2,7 @@
 
 ZenibaOS runs one foreground Python app and one optional Python worker on a Tufty 2350. A Rust supervisor manages their lifetimes. The device owns the Wi-Fi association. Each process owns its Python modules and its outstanding operations. Replacing the clock while an independent worker is halfway through an HTTPS response must leave the worker reading the next byte of that same response.
 
-This is the implementation design. The repository currently builds an LED bring-up image. Product decisions are in the [project brief](project-brief.md), runtime evidence and alternatives in the [architecture research](architecture-research.md), and the first hardware experiment in the [prototype plan](prototype-plan.md).
+This is the implementation design. The repository currently builds the V1 candidate image (`tufty2350-v1-candidate`), described in the [V1 qualification](v1-qualification.md). Product decisions are in the [project brief](project-brief.md), runtime evidence and alternatives in the [architecture research](architecture-research.md), and the first hardware experiment in the [prototype plan](prototype-plan.md).
 
 ## Execution and ownership
 

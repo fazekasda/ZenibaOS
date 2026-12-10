@@ -4,6 +4,8 @@ V1 lets the wearer copy a Python clock and a wireless worker onto the badge, sel
 
 ## Starting point and design constraints
 
+At plan time (December 2026) the checkout contained:
+
 | Area | Present in this checkout | Consequence for V1 |
 | --- | --- | --- |
 | Build | The [flake](../flake.nix) builds an RP2350 ELF and UF2. [CMake](../firmware/CMakeLists.txt) links a hard-float Rust static library with the Pico SDK. CI inspects image metadata. | Keep these entry points and add a pinned Tufty 3.1.1 reference build. Image metadata alone cannot verify the pin map, panel, radio or Python execution. |

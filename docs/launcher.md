@@ -32,7 +32,7 @@ An ordinary boot runs in this order:
 
 With no saved foreground the launcher opens with "No default app is chosen yet". With a saved worker and no usable foreground, the worker starts and the launcher opens.
 
-The trust anchor for HTTPS is `/system/ca.der`, a DER certificate of at most 4,096 bytes on the public volume, read once when the network starts. Without it the service still joins, and HTTPS transfers fail certificate validation. S06 left the anchor's location to later tasks. This is U01's choice so a wearer can install one over USB, and U03 or U04 can move it.
+The trust anchor for HTTPS is `/system/ca.der`, a DER certificate of at most 4,096 bytes on the public volume, read once when the network starts. Without it the service still joins, and HTTPS transfers fail certificate validation. S06 left the anchor's location to later tasks. This is U01's choice so a wearer can install one over USB. Neither U03 nor U04 moved it, so `/system/ca.der` is the trust anchor for V1.
 
 ## The system loop
 

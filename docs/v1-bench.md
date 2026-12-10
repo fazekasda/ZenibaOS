@@ -17,7 +17,7 @@ The candidate's identity, digests and host evidence are in [V1 qualification](v1
    nix build .#checks.x86_64-linux.tufty2350-v1-candidate -o v1-audit
    cat v1-audit/memory.txt v1-audit/apps.txt
    ```
-   The audit runs 35 checks and pins the three reference app digests in `apps.txt`. The audit also checks that the P08 gate modules are still frozen in the image, so the repeat below can run on it.
+   The audit runs 35 checks and pins the three reference app digests (`APP_SHA256` in `experiment/candidate/audit.py`) and records them in `apps.txt`. The audit also checks that the P08 gate modules are still frozen in the image, so the repeat below can run on it.
 3. Back up the badge as in [board services](board-services.md#1-back-up-the-badge), then record the private volume with `bench record` as in [the lifecycle gate](lifecycle-gate.md#bench-procedure). `record` writes `root-before.txt`, copies every root entry and reads each copy back, and once complete it refuses to run again.
 4. Flash: hold HOME (BOOT), press RESET and copy `result/zenibaos-v1-candidate.uf2` to the `RP2350` drive. The candidate boots the shell directly; the `COLD BOOT` screen belongs to the P08 image's own `main.py` and does not appear here.
 5. On a badge that last ran stock 3.x firmware, open Storage and recovery (launcher row 910), choose Format settings volume and confirm. The candidate leaves a stock LittleFS volume [unmounted](storage.md#boot-mount), and the confirmation screen erases only after three presses of B, as described in [the launcher](launcher.md#stopping-before-format-and-disk-mode). Until the format, Boot apps reports `Not saved` and `bench install` has no volume to write.
@@ -66,6 +66,8 @@ Run these with the candidate flashed and the workload above active, so the measu
 | Flash stalls | `zeniba_s02.main()`, the S02 bench the image carries from the S02 storage base. Its `WINDOW` lines count the flash units per save window, and the log carries `stall_max_us`. Start it from the candidate's REPL as for P08, with the fixture serving and provisioning in place, and correlate with `experiment/storage/correlate_s02.py`. | `badge.log` and the correlator's output | Not run |
 | SRAM and PSRAM peaks | The P08 `MEM` lines: `sram static`, `malloc_live_max`, `arena_max_since_power_on`, `gc_used_max`, the stack watermarks. Quote the cold run: only the first run after a cold boot has arena numbers that start clean, and record `power_on_run` with every `MEM` line. | The P08 run log | Not run |
 | Queued IPC and launcher-open memory | U02's console line `procman: Home gen=%d queued=%d free=%d alloc=%d`, printed when Home holds the foreground | The badge log of a run that presses Home with requests outstanding | Not run |
+
+- Flash stalls: the S02 bench samples core 1's loop counter just outside each save call (`l0, c0` before and `l1, c1` after, in `experiment/storage/zeniba_s02.py`), so a core 1 that is blocked for the whole save can still show progress. Only the "a collection ran during a save" rule catches that case. Read the flash-stall result with that in mind. The fix is deferred to the hardware bench phase.
 
 ## Timed power run
 
