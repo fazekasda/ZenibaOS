@@ -248,7 +248,7 @@ body `HTTP["body"]` (lines 12-14). `requests` records the virtual time of
 each connect. No socket, DNS or TLS runs, so the tests say nothing about a
 real radio.
 
-The twenty-three cases, one line each, in run order:
+The twenty-four cases, one line each, in run order:
 
 - attach: both extensions attach and rows 300 and 310 list in order;
 - install: the apps copied in USB disk mode, ejected, and an ordinary boot
@@ -277,6 +277,8 @@ The twenty-three cases, one line each, in run order:
   waits a minute;
 - minutely: at most `WAITING_MAX` = 4 waiting "next" requests, a fifth is
   answered at once, and the list is cleared after each fetch;
+- minutely: a parked "next" is answered with LATEST before the 60 s IPC
+  timeout, after `NEXT_POLLS` = 11 polls of `POLL_MS` (about 55 s);
 - minutely: the latest result over IPC as `{seq, status, t_mono,
   body_digest}`, and a waiting "next" ends with `PEER_GONE` after the
   worker stops;
@@ -295,7 +297,7 @@ The twenty-three cases, one line each, in run order:
   none after waking;
 - clock: redraws at once on EV_RESUMED, before its next tick.
 
-Twenty mutants (`experiment/refapps/test/refapps_mutants.py`), each a
+Twenty-two mutants (`experiment/refapps/test/refapps_mutants.py`), each a
 minimal edit that a check must catch:
 
 | Mutant | What it removes | Check that must fail |
@@ -321,16 +323,16 @@ minimal edit that a check must catch:
 | slow-poll wait while blank | extends the asleep guard to also match MODE_BLANK | no wait while the blank screen is open |
 | wake without start_defaults | the restart of the saved apps | wake restarts the saved apps with higher generations |
 | clock ignores EV_RESUMED | the redraw in `on_event()` | the clock redraws on EV_RESUMED |
+| wake sets full brightness | `BACKLIGHT_ON = 230` becomes 255 | wake restores the boot brightness 230 |
 
 ### Results
 
-From a run on the build host, 9 December 2026, at commit `5f19a4d` (PR #23 branch; squash-merged as `5e7ad45`), the
-last commit that changed code or tests (based on `main` at `2e41322`):
+From a run on the build host, on `main` after the V1 closure follow-up PR merged:
 
 ```
-87 checks
+91 checks
 refapps: ok
-mutants: 20 passed of 20
+mutants: 22 passed of 22
 refapps host tests: ok
 ```
 
@@ -357,9 +359,9 @@ beside the launcher, and the build compares the frozen `zeniba_shell.py`
 byte for byte with U01's; `apps/clock` and `apps/minutely` reach a badge
 only through USB disk mode.
 
-For the image built on 9 December 2026 at commit `935ea14` (PR #23 branch; squash-merged as `5e7ad45`) (based on
-`main` at `2e41322`, the audit step of this task), the UF2 SHA-256 was
-`9adaa1863e3569393cb0c78cd569d249deb8a4a68249a200d13844db9e3e71ad`
+For the image built on `main` after the V1 closure follow-up PR merged, the
+UF2 SHA-256 was
+`c3260194ce215a030c2b17b62880b01110749852fd86e4c7e57ca700f6a52d59`
 (3,138,048 bytes) and the audit passed 18 checks. The growth is 2,592 bytes
 of frozen bytecode, all of it `.rodata` (+2,584 bytes, `.text` unchanged):
 
