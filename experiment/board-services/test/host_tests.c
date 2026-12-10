@@ -822,6 +822,35 @@ static int fake_read(void *ctx, uint8_t *dst, size_t len) {
     return (int)len;
 }
 
+// The badge's always-on timer, the one time.time(), machine.RTC and mbedTLS
+// read. After a hard reset it reads 2021-01-01; set() starts a stopped timer.
+typedef struct {
+    uint32_t now;
+    bool running;
+    bool refuse;  // set(): the timer refuses, and keeps its time
+    unsigned sets;
+} fake_aon_t;
+
+static bool fake_aon_get(void *ctx, uint32_t *unix_s) {
+    fake_aon_t *a = ctx;
+    if (!a->running) {
+        return false;
+    }
+    *unix_s = a->now;
+    return true;
+}
+
+static bool fake_aon_set(void *ctx, uint32_t unix_s) {
+    fake_aon_t *a = ctx;
+    a->sets++;
+    if (a->refuse) {
+        return false;
+    }
+    a->now = unix_s;
+    a->running = true;
+    return true;
+}
+
 static void test_rtc_bus(void) {
     // The device holds a valid, running, but wrong time.
     const uint8_t stale[7] = {0x00, 0x00, 0x09, 0x01, 0x04, 0x01, 0x26};  // 2026-01-01 09:00:00
@@ -911,6 +940,135 @@ static void test_rtc_bus(void) {
     CHECK(zb_time_parse("2099-12-31 23:59:59", &t) && zb_time_to_seconds(&t) == 36525u * 86400u - 1u);
 }
 
+static void test_rtc_clock_sync(void) {
+    // 2026-03-04 05:06:07 UTC, computed once with
+    // date -u -d '2026-03-04 05:06:07' +%s.
+    const uint32_t target_unix = 1772600767u;
+    const uint32_t year2021 = 1609459200u;  // 2021-01-01, where a hard reset leaves the timer
+    zb_time_t want;
+    CHECK(zb_time_parse("2026-03-04 05:06:07", &want));
+
+    fake_rtc_t f;
+    fake_aon_t a;
+    zb_rtc_bus_t bus = {&f, fake_write, fake_read};
+    zb_aon_t aon = {&a, fake_aon_get, fake_aon_set};
+#define FAKE_RESET()                              \
+    do {                                          \
+        memset(&f, 0, sizeof f);                  \
+        memset(&a, 0, sizeof a);                  \
+        a.now = year2021;                         \
+        a.running = true;                         \
+        zb_rtc_encode(&want, f.regs);             \
+    } while (0)
+
+    // zb_rtc_bus_set_clocks: both clocks land on the target.
+    FAKE_RESET();
+    CHECK(zb_rtc_bus_set_clocks(&bus, &aon, &want) == ZB_RTC_OK);
+    zb_time_t chip;
+    CHECK(zb_rtc_bus_read(&bus, &chip) == ZB_RTC_OK);
+    CHECK(memcmp(&chip, &want, sizeof chip) == 0);
+    CHECK(zb_time_to_seconds(&chip) + ZB_UNIX_2000_S == target_unix);
+    CHECK(a.now == target_unix && a.sets == 1);
+
+    // The chip write fails: IO_ERROR, the timer is untouched.
+    FAKE_RESET();
+    f.time_write_rc = -1;
+    CHECK(zb_rtc_bus_set_clocks(&bus, &aon, &want) == ZB_RTC_IO_ERROR);
+    CHECK(a.now == year2021 && a.sets == 0);
+
+    // An invalid time: INVALID, nothing moves.
+    FAKE_RESET();
+    zb_time_t bad = want;
+    bad.month = 11;
+    bad.day = 31;
+    CHECK(zb_rtc_bus_set_clocks(&bus, &aon, &bad) == ZB_RTC_INVALID);
+    CHECK(a.now == year2021 && a.sets == 0 && f.writes == 0 && f.reads == 0);
+
+    // The timer refuses the set: IO_ERROR, but the chip is written.
+    FAKE_RESET();
+    a.refuse = true;
+    CHECK(zb_rtc_bus_set_clocks(&bus, &aon, &want) == ZB_RTC_IO_ERROR);
+    CHECK(zb_rtc_bus_read(&bus, &chip) == ZB_RTC_OK && memcmp(&chip, &want, sizeof chip) == 0);
+#undef FAKE_RESET
+
+    // zb_rtc_sync_aon.
+    // (a) Timer at 2021, valid 2026 chip: COPIED, timer equals the chip time,
+    // the chip is only read, never written.
+    fake_rtc_t g;
+    zb_rtc_bus_t gbus = {&g, fake_write, fake_read};
+    zb_rtc_encode(&want, g.regs);
+    a = (fake_aon_t){year2021, true, false, 0};
+    CHECK(zb_rtc_sync_aon(&gbus, &aon) == ZB_CLOCK_COPIED);
+    CHECK(a.now == target_unix);
+    // One read transaction: a 1-byte pointer write and a read, no 8-byte write.
+    CHECK(g.reads == 1 && g.writes == 1 && g.last_write_len == 1);
+
+    // (b) Timer already valid: KEPT, timer unchanged and no bus transfer.
+    a = (fake_aon_t){target_unix, true, false, 0};
+    memset(&g, 0, sizeof g);
+    zb_rtc_encode(&want, g.regs);
+    CHECK(zb_rtc_sync_aon(&gbus, &aon) == ZB_CLOCK_KEPT);
+    CHECK(a.now == target_unix && a.sets == 0);
+    CHECK(g.writes == 0 && g.reads == 0);
+
+    // (c) Timer at 2021, the chip's oscillator-stop flag set: UNSET, timer
+    // unchanged.
+    memset(&g, 0, sizeof g);
+    zb_rtc_encode(&want, g.regs);
+    g.regs[0] |= 0x80u;
+    a = (fake_aon_t){year2021, true, false, 0};
+    CHECK(zb_rtc_sync_aon(&gbus, &aon) == ZB_CLOCK_UNSET);
+    CHECK(a.now == year2021 && a.sets == 0);
+
+    // (d) Timer at 2021, a valid chip time in 2024: UNSET.
+    zb_time_t y2024;
+    CHECK(zb_time_parse("2024-06-01 12:00:00", &y2024));
+    memset(&g, 0, sizeof g);
+    zb_rtc_encode(&y2024, g.regs);
+    a = (fake_aon_t){year2021, true, false, 0};
+    CHECK(zb_rtc_sync_aon(&gbus, &aon) == ZB_CLOCK_UNSET);
+    CHECK(a.now == year2021 && a.sets == 0);
+
+    // (e) Timer at 2021, the chip read fails: UNSET.
+    memset(&g, 0, sizeof g);
+    g.read_rc = -1;
+    a = (fake_aon_t){year2021, true, false, 0};
+    CHECK(zb_rtc_sync_aon(&gbus, &aon) == ZB_CLOCK_UNSET);
+    CHECK(a.now == year2021 && a.sets == 0);
+
+    // (f) The timer is not running, the chip valid: COPIED, set() starts it.
+    memset(&g, 0, sizeof g);
+    zb_rtc_encode(&want, g.regs);
+    a = (fake_aon_t){0, false, false, 0};
+    CHECK(zb_rtc_sync_aon(&gbus, &aon) == ZB_CLOCK_COPIED);
+    CHECK(a.now == target_unix && a.running);
+
+    // (g) Timer at 2021, valid chip, the timer refuses: UNSET, the chip's
+    // registers are unchanged (reads only).
+    memset(&g, 0, sizeof g);
+    zb_rtc_encode(&want, g.regs);
+    uint8_t before[ZB_RTC_TIME_REGS];
+    memcpy(before, g.regs, sizeof before);
+    a = (fake_aon_t){year2021, true, true, 0};
+    CHECK(zb_rtc_sync_aon(&gbus, &aon) == ZB_CLOCK_UNSET);
+    CHECK(memcmp(before, g.regs, sizeof before) == 0 && g.last_write_len == 1);
+
+    // (h) Boundary: exactly ZB_CLOCK_MIN_UNIX_S is KEPT, one second less is
+    // COPIED from a valid chip.
+    memset(&g, 0, sizeof g);
+    zb_rtc_encode(&want, g.regs);
+    a = (fake_aon_t){ZB_CLOCK_MIN_UNIX_S, true, false, 0};
+    CHECK(zb_rtc_sync_aon(&gbus, &aon) == ZB_CLOCK_KEPT);
+    CHECK(g.writes == 0 && g.reads == 0 && g.last_write_len == 0);
+    a = (fake_aon_t){ZB_CLOCK_MIN_UNIX_S - 1u, true, false, 0};
+    CHECK(zb_rtc_sync_aon(&gbus, &aon) == ZB_CLOCK_COPIED);
+    CHECK(a.now == target_unix);
+
+    CHECK(strcmp(zb_clock_sync_name(ZB_CLOCK_KEPT), "kept") == 0);
+    CHECK(strcmp(zb_clock_sync_name(ZB_CLOCK_COPIED), "copied-from-pcf85063a") == 0);
+    CHECK(strcmp(zb_clock_sync_name(ZB_CLOCK_UNSET), "unset") == 0);
+}
+
 static void test_press_context(void) {
     const zb_display_state_t S = ZB_DISPLAY_STATE_STREAMING;
 #define CTX(s0, q0, c0, b0, s1, q1, c1, b1)                          \
@@ -974,6 +1132,7 @@ int main(void) {
     test_debounce_queue();
     test_time();
     test_rtc_bus();
+    test_rtc_clock_sync();
     test_stack_watermark();
     test_press_context();
     test_clockface();

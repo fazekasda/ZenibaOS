@@ -10,6 +10,7 @@
 
 #include <stdint.h>
 
+#include "zb_rtc_io.h"
 #include "zb_time.h"
 
 #ifdef __cplusplus
@@ -31,9 +32,14 @@ typedef struct {
 zb_rtc_status_t zb_rtc_init(void);
 zb_rtc_status_t zb_rtc_read(zb_time_t *out);
 // Writes the time and clears the oscillator-stop flag in one bounded 8-byte
-// I2C write, then reads it back. OK only if the whole write went through and
-// the read-back is OK and matches. Rejects invalid times. See zb_rtc_io.h.
+// I2C write, then reads it back, and sets the always-on timer to the same
+// time once the chip write verifies. OK only if the whole write went
+// through, the read-back is OK and matches, and the timer took the time.
+// Rejects invalid times. See zb_rtc_io.h.
 zb_rtc_status_t zb_rtc_set(const zb_time_t *t);
+// Applies zb_rtc_sync_aon to the badge's PCF85063A and always-on timer.
+// ZB_CLOCK_UNSET before zb_rtc_init.
+zb_clock_sync_t zb_rtc_sync_clock(void);
 void zb_rtc_get_stats(zb_rtc_stats_t *out);
 
 #ifdef __cplusplus
