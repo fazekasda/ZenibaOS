@@ -52,7 +52,7 @@ Callbacks run one at a time per app: the instance's dispatcher runs them in turn
 
 Each instance has eight operation entries. Timers from `after()`, `listen()`, IPC requests and registrations, and network transfers all share them. When all eight are in use, a new one raises `RuntimeError("too many operations")`.
 
-The IPC callbacks are covered in [Services between apps](#services-between-apps-zeniba_ipc). Part 2 of this guide adds that section.
+The IPC callbacks are covered in [Services between apps](#services-between-apps-zeniba_ipc).
 
 ## Events
 
@@ -83,7 +83,7 @@ Anything else raises `ImportError`. An app never sees frozen modules, `sys.modul
 
 The built-ins an app uses are `_zeniba` (timers, operations, package files), `_zeniba_board` (display and RTC, foreground only) and `zeniba_ipc` (requests and services, see [Services between apps](#services-between-apps-zeniba_ipc)).
 
-`zeniba_net` is not a built-in module. The system puts the network facade into the worker's module cache before the first event, and the worker imports `zeniba_net` inside the `0x4E10` event (part 2 of this guide covers the network API).
+`zeniba_net` is not a built-in module. The system puts the network facade into the worker's module cache before the first event, and the worker imports `zeniba_net` inside the `0x4E10` event ([The network (workers)](#the-network-workers) covers the network API).
 
 ## The board API
 
@@ -96,3 +96,209 @@ The built-ins an app uses are `_zeniba` (timers, operations, package files), `_z
 | `rtc()` | PCF85063A status: 0 ok, 1 unset, 2 invalid, 3 I/O error, 4 not initialised |
 | `rgb(r, g, b)` | Helper |
 | `WIDTH`, `HEIGHT` | The framebuffer size, 160 and 120 |
+## Example: the clock
+
+The clock is the reference foreground app. It reads the real-time clock with `_zeniba_board.rtc()`, draws the time, and schedules the next redraw with `z.after(1000, tick, 1000)`, one second later. When the RTC status is not 0 it draws "clock not set" instead of a time, and it redraws on `EV_RESUMED` (`0x4202`) after a Home hold ends. It uses no network, so it runs the same with or without Wi-Fi.
+
+```python
+import _zeniba as z
+import _zeniba_board as b
+
+EV_RESUMED = 0x4202
+DAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+OUT = [0, None]
+
+
+def draw():
+    st, t = b.rtc()
+    b.fill(0, 0, b.WIDTH, b.HEIGHT, 0)
+    if st != 0:
+        b.text(2, 50, "clock not set", 2, 0xFFE0)
+        OUT[1] = None
+    else:
+        s = "%02d:%02d:%02d" % (t[3], t[4], t[5])
+        b.text(8, 40, s, 3, 0xFFFF)
+        b.text(8, 80, "%s %04d-%02d-%02d" % (DAYS[t[6] % 7], t[0], t[1], t[2]), 1, 0x8410)
+        OUT[1] = s
+    b.present()
+    OUT[0] += 1
+
+
+def tick(ctx, h):
+    draw()
+
+
+def start(ctx):
+    draw()
+    z.after(1000, tick, 1000)
+
+
+def on_event(ctx, kind, arg):
+    if kind == EV_RESUMED:
+        draw()
+```
+
+To run it, copy `apps/clock` to the badge's `apps/` folder over USB disk mode, eject the drive, then choose it in Boot apps or press A on it in the launcher. [Reference apps and power states](reference-apps.md) covers installing both reference apps.
+
+## Example: the minutely worker
+
+The minutely worker pairs a background fetch with a service other apps can call. Its `app.json` names the worker and the service it registers:
+
+```json
+{"name": "Minutely", "worker": "worker.py", "service": "minutely"}
+```
+
+```python
+def on_request(ctx, rid, value):
+    if value == "next" and len(S["waiting"]) < WAITING_MAX:
+        S["waiting"].append(rid)
+    else:
+        ipc.reply(rid, dict(LATEST))
+
+
+def tick(ctx, h):
+    fetch()
+
+
+def start(ctx):
+    ipc.register("minutely", on_request)
+    z.after(POLL_MS, tick, POLL_MS)
+
+
+def on_event(ctx, kind, arg):
+    if kind == EV_NET:
+        import zeniba_net
+
+        S["net"] = zeniba_net
+        fetch()
+    elif kind == EV_READABLE:
+        read()
+    elif kind == EV_END:
+        t = S["t"]
+        if t is None:
+            return
+        read()
+        code = t.result()
+        t.close()
+        S["t"] = None
+        finish(code[0] if code is not None else -1, S["net"].ticks_ms())
+```
+
+The worker registers `minutely`, then a timer runs `fetch()` every 5,000 ms (`POLL_MS`), and `fetch()` starts a request only if the facade is there, no request is in flight, and at least 60,000 ms (`PERIOD_MS`) have passed since the last start, measured with the facade's `ticks_ms()` and `ticks_diff()`, so missed minutes add nothing. A `"latest"` request is answered at once with a copy of the current `LATEST` dict, and a `"next"` request is parked until the running transfer ends, up to 4 of them (`WAITING_MAX`); a `"next"` beyond the cap is answered at once as well. `LATEST` is the dict `{seq, status, t_mono, body_digest}`: each finished transfer bumps `seq`, records the terminal code from `result()` as `status` (or -1 when `open()` raised), the ticks at the finish as `t_mono`, and a rolling hash of the body as `body_digest`.
+
+The client below is the fixture's tested client, `PEEK` in `experiment/refapps/test/refapps.py`:
+
+```python
+import zeniba_ipc as ipc
+OUT = []
+
+
+def cb(ctx, rid, status, value):
+    OUT.append((status, value))
+
+
+def start(ctx):
+    pass
+
+
+def on_event(ctx, kind, arg):
+    if kind == 0x4201 and arg & 0x10:
+        ipc.request("minutely", "latest", cb, 1000)
+    if kind == 0x4201 and arg & 0x08:
+        ipc.request("minutely", "next", cb, 60000)
+```
+
+Running the worker and this client needs `wifi.json` naming the network, `/system/ca.der` holding a certificate for the URL's server, and a set clock, because a clock before 2025 ends every transfer with code 1; set it with the Set clock row (row 210, [settings files](settings-files.md)). The host fixture shows the worker's behavior; no badge has run it. See [reference apps and power states](reference-apps.md) for the full description.
+
+## Services between apps (zeniba_ipc)
+
+Apps talk through the built-in module `zeniba_ipc`. Every call acts on the instance whose callback is running and raises `RuntimeError` outside a callback. Calls and results, read from [IPC](ipc.md) and `firmware/runtime/zeniba_ipc.h` at commit `da008b5`:
+
+| Call | Result |
+| --- | --- |
+| `register(name, handler)` | `OK`, or `BUSY` if another live instance holds `name`. The calling instance serves `name` until it unregisters or stops. `handler(ctx, rid, value)` runs once per request. A second `register()` from the same instance raises `RuntimeError`. |
+| `unregister()` | `True` if the instance had a name. Requests it has not answered end with `PEER_GONE`. |
+| `lookup(name)` | A token for the current registration of `name`, or `None` |
+| `request(service, value, callback[, timeout_ms])` | A request ID (a positive int), or `MISSING`, `BUSY` or `LIMIT`. `service` is a name or a token. `callback(ctx, rid, status, value)` runs exactly once, unless the request is cancelled. `timeout_ms` defaults to 2,000 and may be 1 to 60,000. |
+| `reply(rid, value)` | `True` if the reply was stored. `False` if the request had already ended: it timed out, its client cancelled or stopped, or it was answered before. |
+| `cancel(rid)` | `True` if this instance's request was still outstanding. Its callback will not run, and a later reply is dropped. |
+
+Statuses are module constants. Every failure code is negative:
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `OK` | 0 | Registered, or the server replied |
+| `MISSING` | -1 | No live registration under that name or token |
+| `BUSY` | -2 | The service queue is full, or the name is taken |
+| `LIMIT` | -3 | The caller already has 4 outstanding requests |
+| `TIMEOUT` | -4 | No reply before the deadline |
+| `PEER_GONE` | -5 | The server stopped or unregistered first |
+
+Limits, from `firmware/runtime/zeniba_ipc.h` at commit `da008b5`:
+
+| Constant | Value | What it bounds |
+| --- | --- | --- |
+| `MSG_MAX` | 512 | Encoded bytes of one request or reply |
+| `NEST_MAX` | 8 | Containers inside one value |
+| `OUTSTANDING` | 4 | Requests one instance has that have not ended |
+| `QUEUE_DEPTH` | 4 | Requests waiting for one service |
+| `NAME_MAX` | 16 | Bytes in a service name |
+| `TIMEOUT_DEFAULT_MS` | 2,000 | Default request deadline |
+| `TIMEOUT_MAX_MS` | 60,000 | Largest request deadline |
+
+Requests and replies are copied by value: the receiver gets new objects, so mutating them never changes the sender's data. A value may be `None`, `bool`, `int`, `float`, `str`, `list`, or a `dict` with `str` keys; anything else raises `TypeError`. The checks run in the sender's callback before anything is queued, so a refused `request()` holds nothing.
+
+Three rules to keep in mind:
+
+- A name gives the right to send requests, nothing more. A client that found a worker by name gets `DENIED` from `_zeniba.stop()`; stopping a worker follows the supervisor's rules, not IPC.
+- When a server stops for any reason, every request it had taken or that was waiting for it ends with `PEER_GONE`.
+- A client that is not taking events, such as a foreground held by Home, still holds at most 4 outstanding requests: endings wait in the request, not in a queue, and timeouts keep counting while the client is held.
+
+[IPC](ipc.md) covers tokens, value encoding, the eight operation entries and the rest.
+
+## The network (workers)
+
+A worker sees only its own module cache, so system code hands it the network in three steps:
+
+1. The worker's `start()` has returned (its phase is running) and the shell's network service exists.
+2. System code puts a `Facade` into the worker's module cache as `zeniba_net`.
+3. The module posts `EV_NET` (`0x4E10`) to that worker generation. The worker must not touch the network before the event arrives.
+
+The facade, from `experiment/refapps/zeniba_netapi.py` at commit `da008b5`:
+
+| Call | Result |
+| --- | --- |
+| `open(url, deadline_ms=60000, idle_ms=15000)` | Queues one HTTPS GET owned by the calling instance and returns its `Transfer`, with a 1,024-byte buffer |
+| `transfer(tid)` | The `Transfer` for an event's transfer ID |
+| `end_id(arg)`, `end_code(arg)` | Decode a `0x4E02` event argument into its transfer ID and terminal code |
+| `ticks_ms()`, `ticks_diff(a, b)` | The service's monotonic clock, which a rate rule measures with |
+
+A transfer is read with `readinto()` on `EV_READABLE` (`0x4E01`), finished with `result()` on `EV_END` (`0x4E02`), and closed with `close()`. The events the service posts to the owner are `EV_NET` `0x4E10`, `EV_READABLE` `0x4E01` (transfer ID) and `EV_END` `0x4E02` (transfer ID in bits 15 to 0, terminal code in bits 23 to 16).
+
+The limits, from `experiment/network-service/zeniba_net.py` and `zeniba_netapi.py` at commit `da008b5`: at most 2 transfers at once in total and 2 per app, URLs up to 256 bytes, a 1,024-byte buffer per transfer, and an overall deadline of 60,000 ms and an idle deadline of 15,000 ms by default.
+
+Every transfer ends exactly once with one terminal code:
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| 0 | `ok` | All `Content-Length` bytes delivered to the owner |
+| 1 | `clock` | Clock before 2025, nothing sent |
+| 2 | `link` | No association when needed, or it was lost |
+| 3 | `dns` | Lookup failed |
+| 4 | `connect` | TCP connect failed |
+| 5 | `cert-chain` | Chain does not lead to the trust anchor |
+| 6 | `cert-name` | Certificate does not name the host |
+| 7 | `cert-time` | Certificate not valid at the badge clock |
+| 8 | `tls` | Other handshake or record failure |
+| 9 | `timeout` | Overall or idle deadline passed |
+| 10 | `protocol` | Malformed or unsupported response |
+| 11 | `http` | Status other than 200 |
+| 12 | `truncated` | Connection ended early |
+| 13 | `io` | Socket error after the handshake |
+| 14 | `cancelled` | The owner called `close()` |
+| 15 | `stopped` | The owner instance stopped |
+| 16 | `shutdown` | System code shut the service down |
+
+Codes 14 to 16 send no event, because the owner either caused the end or no longer exists. Every other code sends exactly one `EV_END`.
+
+HTTPS validates the server's chain against the trust anchor `/system/ca.der`, a DER certificate of at most 4,096 bytes that the shell reads when the network starts. Wi-Fi comes from `wifi.json` on the same drive; with no `wifi.json` the shell still creates the network service with the link off. The badge clock must read 2025 or later, or a transfer ends with code 1 and sends nothing. The service sends each request at most once: it never reconnects, resends, follows a redirect or reopens a transfer after a failure, so any retry is the app's decision. The facade is a cooperative interface, not an isolation boundary. [Network service](network-service.md) and [reference apps](reference-apps.md) cover the rest.
