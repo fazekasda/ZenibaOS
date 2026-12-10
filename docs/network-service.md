@@ -84,7 +84,7 @@ Each transfer then moves through `new`, `wait-link`, `resolving`, `connecting`, 
 
 Body bytes go into a ring buffer of the requested size. `poll()` reads from TLS only as much as the ring has room for. When it is full, the service stops reading, and the bytes wait in mbedTLS and lwIP until TCP flow control slows the server. The owner gets one `READABLE` event when bytes arrive, and another only after it has called `readinto()`. The service therefore never queues more than one `READABLE` per transfer.
 
-The idle deadline counts only time the service spends waiting on the network. A full ring or the `drain` phase waits on the owner, which only the overall deadline bounds. The response must carry `Content-Length`. The service checks the whole head byte by byte before it reads the status code or any field. Lines end only at CRLF, so a lone CR or LF cannot start a hidden `Content-Length` or `Transfer-Encoding` that another parser would honour. That check also runs before the status code, so a 404 with a lone LF in a header ends with `protocol`, not `http`. The service reads framing from every header line before it stores the capped copy that `header()` returns, so a header past the 16th or a value past 128 bytes still counts. The response ends with `protocol` when:
+The idle deadline counts only time the service spends waiting on the network. A full ring or the `drain` phase waits on the owner, which only the overall deadline bounds. The response must carry `Content-Length`, or `Transfer-Encoding: chunked` alone on an HTTP/1.1 status line. A chunked body is decoded in the service and pushed into the same ring under the same backpressure, so only chunk data reaches `readinto()`. Chunk extensions and trailer fields are ignored. Three limits bound decoding: a chunk-size line of at most 64 bytes, a trailer section of at most 512 bytes including the CRLFs, and at most 0x3FFFFFFF decoded bytes, decided from the size line before any data arrives. The service checks the whole head byte by byte before it reads the status code or any field. Lines end only at CRLF, so a lone CR or LF cannot start a hidden `Content-Length` or `Transfer-Encoding` that another parser would honour. That check also runs before the status code, so a 404 with a lone LF in a header ends with `protocol`, not `http`. The service reads framing from every header line before it stores the capped copy that `header()` returns, so a header past the 16th or a value past 128 bytes still counts. The response ends with `protocol` when:
 
 | Detail | Reason |
 | --- | --- |
@@ -93,11 +93,17 @@ The idle deadline counts only time the service spends waiting on the network. A 
 | 3 | The status line does not start with `HTTP/1.0 ` or `HTTP/1.1 ` |
 | 4 | The status code is not three digits followed by the end of the line or one space, for example `+200`, `2000` or a tab after `200` |
 | 5 | A header line has no name, a space before the colon or a folded continuation |
-| 6 | Any `Transfer-Encoding` header, including `identity` |
+| 6 | A `Transfer-Encoding` other than a single `chunked` on HTTP/1.1 |
 | 7 | A `Content-Encoding` other than `identity` |
-| 8 | No `Content-Length` |
+| 8 | Neither `Content-Length` nor `Transfer-Encoding: chunked` |
 | 9 | A `Content-Length` value that is not 1 to 10 ASCII digits, such as `3, 3`, `+3` or `-1` |
 | 10 | Two `Content-Length` values that differ, for example `9` and `3` |
+| 11 | `Transfer-Encoding: chunked` together with `Content-Length`, in either order |
+| 12 | A chunk-size line that is not hex, is empty, ends in a bare LF or carries a control byte |
+| 13 | A chunk-size line longer than 64 bytes, CRLF excluded |
+| 14 | Chunk data not followed by CRLF |
+| 15 | A trailer section over 512 bytes including the CRLFs, a trailer line ending in a bare LF, or a control byte in it |
+| 16 | More than 0x3FFFFFFF decoded bytes, decided from the size line |
 
 Repeated identical `Content-Length` lines are accepted. A body shorter than `Content-Length` ends with `truncated`, never `ok`. When all bytes are in the ring, the service closes the socket and the transfer stays in `drain` until the owner has read them, then ends with `ok`.
 
@@ -117,7 +123,7 @@ The service closes the TLS object and then the TCP socket it saved at connect. C
 
 | Code | Name | Meaning | Detail |
 | --- | --- | --- | --- |
-| 0 | `ok` | All `Content-Length` bytes delivered to the owner | byte count |
+| 0 | `ok` | All body bytes delivered to the owner: every `Content-Length` byte, or every chunk up to the terminating chunk | byte count |
 | 1 | `clock` | Clock before 2025, nothing sent | year |
 | 2 | `link` | No association when needed, or it was lost | link state |
 | 3 | `dns` | Lookup failed | lwIP or table error |
@@ -129,7 +135,7 @@ The service closes the TLS object and then the TCP socket it saved at connect. C
 | 9 | `timeout` | Overall or idle deadline passed | phase |
 | 10 | `protocol` | Malformed or unsupported response | reason |
 | 11 | `http` | Status other than 200 | status |
-| 12 | `truncated` | Connection ended early | bytes received |
+| 12 | `truncated` | Connection ended early, including EOF before the terminating chunk | bytes received |
 | 13 | `io` | Socket error after the handshake | errno |
 | 14 | `cancelled` | The owner called `close()` | |
 | 15 | `stopped` | The owner instance stopped | |
@@ -154,7 +160,7 @@ The service sends each request at most once. It never reconnects, resends, follo
 
 - `host_dns` builds `zeniba_dns.c` against a scripted lwIP stub at `-O0` and `-O2` with AddressSanitizer and UBSan. It covers cached answers, pending lookups, failures, table exhaustion, cancel followed by a late callback, reuse of an entry while lwIP still holds the old request, stale tokens and malformed names.
 - `host_lwip_send` builds `lwip_tcp_send()` cut from the pinned `modlwip.c` with the P07 patch applied, against a scripted lwIP, at `-O0` and `-O2` with the same sanitizers. Under `ERR_MEM` a non-blocking socket returns `EAGAIN` after one `tcp_write()` and no sleep, then sends the same bytes once the pressure is gone. A full send buffer, an output error and a socket error are reported as before. Blocking and timed sockets still wait in 50 ms steps, up to 200. The unpatched function fails the first case.
-- `test_service.py` drives the service with a scripted port and supervisor: drain before `ok`, `END` surviving a full queue, backpressure, ring wraparound, truncation, I/O errors, HTTP errors, an empty body, an unset clock, DNS and connect failures, both deadlines, a full buffer that is not idle, link loss while waiting and while running, join timeout, stopped owners in every phase, stale posts, cancel, limits, owner checks, ID reuse, system-owned transfers and shutdown. Regressions for the review fixes: a transfer under send pressure gets one send attempt per poll and ends at its idle or overall deadline while a second transfer completes; a failed asynchronous handshake still closes the TCP socket; conflicting, malformed and capped framing headers, including `9` then `3` with a three-byte body; a lone CR or LF hiding a second `Content-Length` or a `Transfer-Encoding` in a header value or the status line, other control and non-ASCII bytes, and malformed status lines such as `HTTP/1.abc +200 OK`, each ending with one `protocol` END, no `READABLE`, nothing delivered or stored and the socket closed, also when the head arrives a byte at a time; valid heads (`HTTP/1.0`, no reason phrase, tabs in values) fed a byte at a time and followed by a body that fills the ring; repeated close, close after removal, removal after close and a worker thread closing while core 0 polls, with the close queue never above two.
+- `test_service.py` drives the service with a scripted port and supervisor: drain before `ok`, `END` surviving a full queue, backpressure, ring wraparound, truncation, I/O errors, HTTP errors, an empty body, an unset clock, DNS and connect failures, both deadlines, a full buffer that is not idle, link loss while waiting and while running, join timeout, stopped owners in every phase, stale posts, cancel, limits, owner checks, ID reuse, system-owned transfers and shutdown. Regressions for the review fixes: a transfer under send pressure gets one send attempt per poll and ends at its idle or overall deadline while a second transfer completes; a failed asynchronous handshake still closes the TCP socket; conflicting, malformed and capped framing headers, including `9` then `3` with a three-byte body; a lone CR or LF hiding a second `Content-Length` or a `Transfer-Encoding` in a header value or the status line, other control and non-ASCII bytes, and malformed status lines such as `HTTP/1.abc +200 OK`, each ending with one `protocol` END, no `READABLE`, nothing delivered or stored and the socket closed, also when the head arrives a byte at a time; valid heads (`HTTP/1.0`, no reason phrase, tabs in values) fed a byte at a time and followed by a body that fills the ring; repeated close, close after removal, removal after close and a worker thread closing while core 0 polls, with the close queue never above two. The chunked transfer-coding tests cover a body whose SHA-256 matches its header, ignored extensions and accepted trailers, bad size lines and the 64-byte size line limit, a missing CRLF after chunk data, EOF before the terminating chunk, the trailer and total-size limits, accepted and rejected `Transfer-Encoding` codings, backpressure with a full ring, and one END with the socket released on every error path.
 - `test_fixture_cases.py` starts three P06 servers on loopback, one per certificate variant, and runs `zeniba_net_cases.py` with CPython's `ssl` module. It runs once with callbacks on the polling thread and once on a second thread, as on core 1. Extra cases kill the server mid-body (`truncated`), connect to a closed port (`connect`), resolve an unknown name (`dns`), request a missing path (`http` 404) and fail the join (`link`). The fixture logs confirm one request per case that reached HTTP, none for the clock and certificate cases, and a `tls_error` on both bad-certificate servers.
 - `test_micropython_port.py` runs the same cases under the MicroPython 1.29 unix port with `zeniba_net_device.Port` unchanged. Its socket, `select` and `tls` calls are real, so the certificate failures come from mbedTLS's verify path as on the badge. Only `network` and `_zeniba_net` are stand-ins. The unix port's mbedTLS reads the host clock, so this run cannot check `clock-unset-tls`. This run adds `cert-wrong-host-tcp-closed`, `cert-untrusted-tcp-closed` and `all-tcp-closed`: every TCP socket the port created reports `fileno() == -1`, so the close reached the operating system. A second run, `mpy_head.py`, feeds 14 heads straight to the head parser under the same binary: valid heads, lone CR and LF, NUL, non-ASCII, bad versions and bad status codes.
 
@@ -166,6 +172,7 @@ The service sends each request at most once. It never reconnects, resends, follo
 | --- | --- | --- |
 | `join` | Station association | Link up within 30 s |
 | `good` | 65,536-byte paced body, 1 KiB ring, 256-byte reads | One `ok` END, 65,536 bytes, SHA-256 matches the manifest and the response header, ring peak at most 1 KiB, handles released, server count 1 |
+| `chunked` | The same body with `framing=chunked`: 100-byte HTTP chunks, smaller than the service's 512-byte read step | One `ok` END, byte count and digests as in `good`, ring peak at most 1 KiB, handles released, server count 1 |
 | `clock` | Clock set to 2021 | One `clock` END, server count 0. On the badge, also with the service check off: one `cert-time` END, server count 0 |
 | `cert-wrong-host` | Server presents a certificate for `wrong-host.invalid` | One `cert-name` END, no bytes, handles released, no request |
 | `cert-untrusted` | Server certificate from an unprovisioned CA | One `cert-chain` END, as above |
@@ -248,6 +255,6 @@ P08 runs the full lifecycle matrix on top of this image.
 
 - The handshake runs inside the first `send()`. mbedTLS performs each handshake step synchronously, so one `poll()` can take as long as one ECDSA operation. Only the bench can say how long that is.
 - Two TLS sessions at once is a guess at what the heap holds. P08 measures it.
-- Only HTTPS GET with `Content-Length` is supported. No redirects, chunked encoding, compression, IPv6 or client certificates.
+- Only HTTPS GET with `Content-Length` or `Transfer-Encoding: chunked` is supported. No redirects, compression, IPv6 or client certificates.
 - One trust anchor, held in memory. The [saved network configuration](network-config.md) (S06) stores the station credentials in `/system/wifi.json` and adds an explicit reconnect on top of `leave()` and `join()`. This page's service is unchanged by it.
 - The service runs in the system code of this experiment. Without a callback it delivers through `_zeniba.post()`. P08 added the operation-handle path: `open(..., callback=cb)` takes a `listen()` handle for the calling instance, `poll()` completes it with `signal()`, and a stale handle ends the transfer silently as a stale post does. The [lifecycle gate notes](lifecycle-gate.md#network-events-through-operation-handles) describe it. Neither path adds a hook to the shared runtime.

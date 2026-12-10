@@ -38,10 +38,16 @@ class FixtureCases(unittest.TestCase):
         self.addCleanup(rig.sv.close)
         return rig
 
+    CHUNKED_CHECKS = ("chunked-transfer", "chunked-backpressure", "chunked-released", "chunked-one-request")
+
     def assert_passed(self, rig):
         failed = rig.failures()
         self.assertEqual(failed, [], "\n".join("%s: %s" % (n, d) for n, _ok, d in failed))
         self.assertGreater(len(rig.results), 20)
+        # The chunked-framing case ran and every one of its checks was reached.
+        names = [name for name, _ok, _d in rig.results]
+        for name in self.CHUNKED_CHECKS:
+            self.assertIn(name, names)
 
     def server_requests(self, variant, request_id):
         return [e for e in self.fixture.events(variant) if e.get("request_id") == request_id and e["event"] == "request"]
@@ -54,7 +60,7 @@ class FixtureCases(unittest.TestCase):
         self.assertEqual(rig.port.dns_pending(), 0)
         # The server log agrees: one request for each case that reached HTTP,
         # none for the certificate and clock cases, never a repeat.
-        for name, want in (("good", 1), ("link", 1), ("stopped", 1), ("cancel", 1), ("idle", 1),
+        for name, want in (("good", 1), ("chunked", 1), ("link", 1), ("stopped", 1), ("cancel", 1), ("idle", 1),
                            ("clock", 0)):
             self.assertEqual(len(self.server_requests("good", "%s-%s" % (rig.run_id, name))), want, name)
         self.assertFalse([e for e in self.fixture.events("good") if e["event"] == "repeat_detected"])
