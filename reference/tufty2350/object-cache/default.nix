@@ -31,6 +31,9 @@ pkgs.writeText "object-cache.sh" ''
     export CCACHE_NODIRECT=1
     export CCACHE_COMPILERCHECK="string:${toolchain}"
     export CCACHE_IGNOREOPTIONS=-Wno-error=uninitialized
+    # Off until configurePhase is done: CMake's probes print the names of their
+    # random directories, which would end up in `objects`.
+    export CCACHE_DISABLE=1
     export CMAKE_C_COMPILER_LAUNCHER=${pkgs.ccache}/bin/ccache
     export CMAKE_CXX_COMPILER_LAUNCHER=${pkgs.ccache}/bin/ccache
     mkdir "$CCACHE_DIR"

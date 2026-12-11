@@ -245,6 +245,7 @@ pkgs.stdenv.mkDerivation (finalAttrs: {
       -DMICROPY_BOARD=tufty \
       -DPython_EXECUTABLE=${python}/bin/python3 \
       "''${pioasmFlags[@]}"
+    unset CCACHE_DISABLE
 
     runHook postConfigure
   '';
