@@ -8,7 +8,12 @@
   };
 
   outputs =
-    { nixpkgs, rust-overlay, ... }:
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+      ...
+    }:
     let
       systems = [
         "x86_64-linux"
@@ -212,6 +217,18 @@
         tufty2350-u03-settings = project.${system}.setup.image;
         tufty2350-u04-refapps = project.${system}.refapps.image;
         tufty2350-v1-candidate = project.${system}.candidate.image;
+        # Every check, in the two groups CI builds and stores. See ci/default.nix.
+        inherit
+          (import ./ci {
+            inherit (project.${system}) pkgs;
+            checks = self.checks.${system};
+            images = nixpkgs.lib.filterAttrs (
+              name: _: nixpkgs.lib.hasPrefix "tufty2350" name
+            ) self.packages.${system};
+          })
+          ci-images
+          ci-host-tests
+          ;
       });
       devShells = perSystem (system: {
         default = project.${system}.shell;
