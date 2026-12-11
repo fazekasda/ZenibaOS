@@ -89,13 +89,13 @@ All steps of H5 pass on the candidate: install over USB, eject, choose the defau
 | --- | --- | --- |
 | Button service, board test image | 72 presses, 32 of them during a transfer, 0 lost; latency 2,000 / 2,004 / 2,257 µs min / median / max; frame 7,389 to 7,661 µs; 0 TE timeouts | H2.05 |
 | DOWN in the launcher to its frame sent | 200 presses made at the pin, 0 lost; 21 / 22 / 68 ms min / median / max. The finger and the panel are not in it | H7.09 |
-| HOME to the launcher's frame sent | 304 / 305 / 306 ms with 20 packages installed. The Home hook takes 139 to 151 ms of that over 21 presses in the serial log, against a budget of 20 ms, almost all of it `gc.collect()`; the package scan takes 111 ms | H7.07, H5.05 |
+| HOME to the launcher's frame sent | 304 / 305 / 306 ms with 20 packages installed. The Home hook takes 139 to 151 ms of that over 21 presses, against a budget of 20 ms, almost all of it `gc.collect()`; the package scan takes 111 ms. The package count, the hook and the scan are from the serial log | H7.07, H5.05 |
 | Wake from Sleep to the clock started | 241 ms | H7.04 |
 | Flash stall during 50 saves under load | 58.7 ms at most. 3 of 53 windows proven to overlap the transfer, `CORRELATE RESULT PASS`; the longest save took 2.7 s for 160 KiB | H6.09 |
 | Settings save | 8.6 ms median, 133 ms at most, over 1,100 saves | H8.01 |
 | IPC | `PEER_GONE` for each of four parked requests, `MISSING` after it, answers after a restart. Five events were queued while HOME held the client; at most four of them are endings, as it keeps four requests out. At least four endings arrived after the resume | H6.12 |
 | Package scan | 36 / 224 / 498 ms for 5 / 30 / 64 packages; 448 / 8,992 / 22,048 B of heap held | H6.14 |
-| App held for ten minutes | Heap in use 70,752 B at the start and 74,272 B at the end, 77,408 B at most. The 3.5 KB come with the first minute; after that the samples stay at 74.2 KB but for one. At most 1 event queued | H7.08 |
+| App held for ten minutes | Heap in use 70,752 B at the start and 74,272 B at the end, 77,408 B at most. The 3.5 KB come with the first minute; after that the samples stay at 74.2 KB but for one (from the step's log). At most 1 event queued | H7.08 |
 | Requests in an hour | 59 started and 59 finished in 60.8 min, gaps 60 to 65 s, never under a minute. The last one's status is 0; the worker does not keep the others' | H7.02 |
 | Fetches with the screen off | 2 started and finished in 140 s | H7.03 |
 | Current at 5.1 V from USB | 153 mA with the clock in front, 86 mA with the screen off, 48 mA asleep | H7.05 |
@@ -107,12 +107,12 @@ The 48 mA asleep is with both apps stopped, Wi-Fi off and the panel dark. The pr
 
 | What | Result | Step |
 | --- | --- | --- |
-| Power cut during settings saves | 10 of 10: the selection is the last one saved, or the one being saved (one cut). The LiPo was out, and after each cut the console shows a new boot | H8.01 |
+| Power cut during settings saves | 10 of 10: the selection is the last one saved, or the one being saved (one cut). The LiPo was out, and the serial log has a new boot after each cut | H8.01 |
 | USB pulled in the middle of a copy | The drive mounts, the 13 complete files are intact, the unfinished package is refused with its reason and the clock runs. A new copy repairs it | H8.02 |
 | `mkfs.fat -S 4096` from the host | The volume mounts with `apps/` and `assets/` created again, and the selection is kept | H8.03 |
 | `CLOCK` and `Café` written by Linux | `CLOCK` starts as the saved `clock`. `Café` is listed with the request to rename it | H8.04 |
 | USB out for 32 s, the LiPo unplugged in that time | The RTC reports the time as unset and the clock says `CLOCK NOT SET`. Its registers were 5 s behind, so the time itself had nearly survived; the firmware is right not to trust it | H8.05 |
-| Four malformed `wifi.json` files | The reason is logged, Wi-Fi stays off, the apps start and the launcher's tools work | H8.06 |
+| Four malformed `wifi.json` files | The reason is logged, Wi-Fi stays off, the apps start, and Files, Processes, Boot apps, Set clock and recovery open. HOME closes the first four | H8.06 |
 | Hotspot off for 60 and 81 s | **Fails**, HF11 | H7.06 |
 
 ## Still open

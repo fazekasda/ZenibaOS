@@ -369,14 +369,15 @@ def held_code(minutes=10):
 
 
 # What the heap in use may grow by over the whole hold. Opening the launcher
-# takes 3 to 4 KB of it once, and a sample can fall into a fetch.
+# takes 3 to 4 KB of it once. A sample can fall into a fetch, so the medians of
+# the first and the last three samples are compared.
 HELD_GROWTH_MAX = 16 * 1024
 
 
 def parse_held(lines):
     """Heap figures of the held foreground: the first and last sample while
-    held, the growth between them and per minute, and whether it stayed
-    within HELD_GROWTH_MAX."""
+    held, the growth between them and per minute, and whether the heap
+    stayed within HELD_GROWTH_MAX."""
     got = _tagged(lines, "HELD")
     if "done" not in got:
         raise ValueError("the held run did not finish")
@@ -386,10 +387,11 @@ def parse_held(lines):
         raise ValueError("the foreground was not held: %r" % (rows,))
     growth = held[-1]["alloc"] - held[0]["alloc"]
     minutes = (held[-1]["ms"] - held[0]["ms"]) / 60000
+    first, last = (sorted(r["alloc"] for r in part)[len(part) // 2] for part in (held[:3], held[-3:]))
     return {"minutes": round(minutes, 1), "alloc_first": held[0]["alloc"], "alloc_last": held[-1]["alloc"],
             "alloc_growth": growth, "alloc_max": max(r["alloc"] for r in held), "free_last": held[-1]["free"],
             "queued_max": max(r["queued"] for r in held), "growth_per_min": round(growth / minutes) if minutes else None,
-            "bounded": growth <= HELD_GROWTH_MAX, "resumed": rows[-1]["phase"] == 2}
+            "bounded": last - first <= HELD_GROWTH_MAX, "resumed": rows[-1]["phase"] == 2}
 
 
 # U02: from a Home press (system code) to the launcher's frame on its way,

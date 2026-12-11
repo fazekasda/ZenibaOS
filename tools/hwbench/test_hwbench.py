@@ -238,6 +238,7 @@ class RunnerTest(unittest.TestCase):
 
     def test_a_boot_drive_beside_a_running_badge_is_not_flashed(self):
         ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        ctx.session.update_info(board={"usb_serial": "49a88fae7ca2f00b"})
         self.assertTrue(ctx.badge().wait_connected(3.0))
         import devices
 
@@ -308,6 +309,19 @@ class RunnerTest(unittest.TestCase):
                 phases.flash(ctx, "candidate")
         self.assertIn("names no badge", str(e.exception))
         mounted.assert_not_called()
+
+    def test_a_session_without_a_serial_leaves_the_badge_running(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        ctx.session.update_info(board={})
+        import devices
+
+        with mock.patch.object(phases, "image_path", return_value=Path("x.uf2")), \
+                mock.patch.object(devices, "lsblk", return_value=[]), \
+                mock.patch.object(devices, "find_boot_drive", return_value=None), \
+                mock.patch.object(type(ctx.badge()), "bootloader") as boot:
+            with self.assertRaises(phases.StepError):
+                phases.flash(ctx, "candidate")
+        boot.assert_not_called()
 
     def test_flash_needs_the_mux(self):
         _quiet(["mux", "stop"])
@@ -450,6 +464,52 @@ class PhaseTableTest(unittest.TestCase):
             for s in steps:
                 for _, pattern in s.expect:
                     re.compile(pattern)
+
+
+class StepActionTest(unittest.TestCase):
+    """Step actions whose badge and drive are stand-ins."""
+
+    def test_a_growing_heap_fails_the_held_step(self):
+        good = {"resumed": True, "bounded": True}
+        for got, fails in ((good, False), (dict(good, bounded=False), True), (dict(good, resumed=False), True)):
+            with mock.patch.object(phases, "script_start", return_value=0), \
+                    mock.patch.object(phases, "script_wait", return_value=[]), \
+                    mock.patch.object(phases, "keep_lines", return_value="held.txt"), \
+                    mock.patch.object(phases, "parsed", return_value=got), \
+                    mock.patch.object(phases, "reset_via_repl"):
+                if fails:
+                    with self.assertRaises(phases.StepError):
+                        phases.h7_held(None)
+                else:
+                    self.assertEqual(phases.h7_held(None)["log"], "held.txt")
+
+    def _scan(self, root, **patches):
+        (root / "apps" / "mine").mkdir(parents=True)
+        (root / "apps" / "mine" / "main.py").write_text("x = 1\n")
+        with mock.patch.object(phases, "enter_disk_mode", return_value=({"path": "/dev/sdz"}, str(root))), \
+                mock.patch.object(phases, "devices", return_value=mock.Mock()), \
+                mock.patch.object(phases, "eject") as eject:
+            with contextlib.ExitStack() as stack:
+                for target, name, value in patches.get("broken", ()):
+                    stack.enter_context(mock.patch.object(target, name, value))
+                with self.assertRaises(OSError):
+                    phases.h6_scan(None)
+        eject.assert_called_once()
+        self.assertEqual((root / "apps" / "mine" / "main.py").read_text(), "x = 1\n")
+        self.assertEqual(sorted(p.name for p in (root / "apps").iterdir()), ["mine"])
+        self.assertFalse((root / "apps-aside").exists())
+
+    def test_the_scan_step_puts_the_apps_back_when_it_cannot_start(self):
+        def half_copy(_ctx, mnt, _src, dst):
+            (Path(mnt) / dst).mkdir(parents=True)
+            raise OSError("drive full")
+
+        def no_rename(_self, _target):
+            raise OSError("read-only")
+
+        for broken in ((phases, "copy_into", half_copy), (Path, "rename", no_rename)):
+            with tempfile.TemporaryDirectory() as tmp:
+                self._scan(Path(tmp), broken=(broken,))
 
 
 if __name__ == "__main__":

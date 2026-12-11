@@ -262,8 +262,19 @@ class HeldTest(unittest.TestCase):
 
     def test_unbounded_growth(self):
         self.assertTrue(bc.parse_held(self.LINES)["bounded"])
-        self.assertFalse(bc.parse_held([x.replace("alloc=1020", "alloc=%d" % (1001 + bc.HELD_GROWTH_MAX))
-                                        for x in self.LINES])["bounded"])
+
+        def held(allocs):
+            return (["HELD i=%d ms=%d phase=3 queued=0 free=0 alloc=%d" % (i, i * 60000 + 5, a)
+                     for i, a in enumerate(allocs)]
+                    + ["HELD i=%d ms=1 phase=2 queued=0 free=0 alloc=1000" % len(allocs), "HELD done"])
+
+        big = 1001 + bc.HELD_GROWTH_MAX
+        for allocs, bounded in (([1000] * 8, True), ([1000, 1000, 1000, big, big, big], False),
+                                ([1000 * i for i in range(1, 30)], False),
+                                # One sample inside a fetch, at either end.
+                                ([1000] * 7 + [big], True), ([big] + [1000] * 7, True),
+                                ([big, 1000, 1000, big, big, big], False)):
+            self.assertEqual(bc.parse_held(held(allocs))["bounded"], bounded, allocs)
 
     def test_not_held_or_cut(self):
         for lines in (self.LINES[:-1], [x.replace("phase=3", "phase=2") for x in self.LINES]):

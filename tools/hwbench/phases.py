@@ -295,6 +295,10 @@ def flash(ctx, name):
     if not ctx.mux_running():
         raise StepError("the serial mux is not running, so nothing tells the badge from another RP2350 board: "
                         "hwbench.py mux start")
+    serial = (ctx.session.info.get("board", {}).get("usb_serial") or "").lower()
+    if not serial:
+        # Before the badge is sent to its boot ROM, so it keeps running.
+        raise StepError("the session names no badge; create it with `init --serial`, so that no other RP2350 is flashed")
     drive = d.find_boot_drive(d.lsblk())
     how = "already in the boot ROM"
     if drive is not None and ctx.badge().connected():
@@ -309,10 +313,7 @@ def flash(ctx, name):
     if drive is None:
         raise NeedOperator("Hold HOME (BOOT), press and release RESET, then release HOME.",
                            "The screen goes dark; the host sees an RP2350 drive")
-    serial = (ctx.session.info.get("board", {}).get("usb_serial") or "").lower()
     found = ((drive.get("parent") or drive).get("serial") or "").lower()
-    if not serial:
-        raise StepError("the session names no badge; create it with `init --serial`, so that no other RP2350 is flashed")
     if found != serial:
         # The boot ROM reports the same serial number as the images.
         raise StepError("the RP2350 boot drive %s has serial %s, not the badge's %s" % (drive["path"], found, serial))
