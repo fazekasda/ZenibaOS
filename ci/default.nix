@@ -57,23 +57,31 @@ let
     cat ${toString (lib.attrValues digests)} > "$out"
   '';
 
+  # `stored` lists every output CI may store for the group, for ci/results.sh.
+  # All of them are links in the group, so restoring the group restores each
+  # one, and a later change to one image needs only that image's digest again.
   group =
-    name: groupChecks: extra: stored:
+    name: links:
     let
-      reports = lib.mapAttrs report groupChecks;
-      farm = pkgs.linkFarm "ci-${name}" (reports // extra);
+      farm = pkgs.linkFarm "ci-${name}" links;
     in
     farm.overrideAttrs {
-      # Every output CI may store for this group. ci/results.sh reads it.
-      passthru.stored =
-        lib.mapAttrs' (check: lib.nameValuePair "report-${check}") reports // stored // { group = farm; };
+      passthru.stored = links // {
+        group = farm;
+      };
     };
 
   isImageAudit = name: _: lib.hasPrefix "tufty2350" name;
 in
 {
-  ci-images = group "images" (lib.filterAttrs isImageAudit checks) { SHA256SUMS = sums; } (
-    lib.mapAttrs' (image: lib.nameValuePair "digest-${image}") digests // { digests = sums; }
+  ci-images = group "images" (
+    lib.mapAttrs report (lib.filterAttrs isImageAudit checks)
+    // lib.mapAttrs' (name: lib.nameValuePair "digests/${name}") digests
+    // {
+      SHA256SUMS = sums;
+    }
   );
-  ci-host-tests = group "host-tests" (lib.filterAttrs (n: c: !isImageAudit n c) checks) { } { };
+  ci-host-tests = group "host-tests" (
+    lib.mapAttrs report (lib.filterAttrs (name: check: !isImageAudit name check) checks)
+  );
 }

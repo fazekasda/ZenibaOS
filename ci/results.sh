@@ -154,6 +154,10 @@ case "$command" in
       if nix-store --check-validity "$path" 2>/dev/null; then paths+=("$path"); fi
     done <<<"$allowed"
     [ ${#paths[@]} -gt 0 ] || die "no results to store"
+    if nix-store --check-validity "$(nix eval --raw ".#ci-$group.outPath")" 2>/dev/null &&
+      [ ${#paths[@]} -ne "$(wc -l <<<"$allowed")" ]; then
+      die "the group is complete, but some of its results are not linked from it"
+    fi
     verify "$allowed" "${paths[@]}"
 
     # Start from an empty directory, so the cache holds this commit's results
