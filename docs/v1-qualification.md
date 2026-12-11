@@ -6,16 +6,16 @@ No hardware operation was performed for U05: no badge was flashed, run or measur
 
 ## The candidate
 
-The candidate is identified by its UF2 SHA-256 below. It was rebuilt on 10 December 2026 from commit `d4468c9`, which adds the hardware fixes HF1 to HF7 from the bench sessions ([hardware fixes](v1-hardware-fixes.md)); the audit records the image digest, and it matches the value below.
+The candidate is identified by its UF2 SHA-256 below. It was rebuilt on 11 December 2026 from commit `281a457`, which adds the hardware fixes HF1 to HF9 from the bench sessions ([hardware fixes](v1-hardware-fixes.md)); the audit records the image digest, and it matches the value below.
 
 | Item | Value |
 | --- | --- |
 | Package | `tufty2350-v1-candidate` |
-| UF2 sha256 | `6107cc7b4bde6e16cca966e92d2dea4d395679fd561350f45de64e7825757667` |
+| UF2 sha256 | `b07fa13c5916308928062b75d7ee1e07cd4ae9d487ca254d4c49eb478fed8526` |
 | UF2 size | 3,165,184 bytes |
 | Board name string | `Pimoroni Tufty 2350 (ZenibaOS V1 candidate)` |
 | `zeniba_shell.py` sha256 | `5e0d94bfc8d25aad87997999ccdbfcf1bcc7c566f709d1b2efe200f39a5f727f` |
-| U01 base image sha256 | `fc90ecce943f5bef2cbc9987d342fe7e64b83348e96bbf8d7a8a83e04f4650c9` |
+| U01 base image sha256 | `68592228d39aa9b570fcc24aed11aaa1f31dcc33f39e01e51a6b0fb401423282` |
 | Frozen extension `zeniba_procman` (U02) | `experiment/procman/zeniba_procman.py` |
 | Frozen extension `zeniba_prefs` (U03) | `experiment/setup/zeniba_prefs.py` |
 | Frozen extension `zeniba_files` (U03) | `experiment/setup/zeniba_files.py` |
@@ -91,8 +91,8 @@ Each of the ten mutants fails its designated check, so all ten `ok   mutant` lin
 
 | Quantity | U01 | Candidate | Change |
 | --- | --- | --- | --- |
-| Firmware partition use | 1,568,980 B | 1,582,240 B | +13,260 B |
-| Firmware partition free | 528,172 B | 514,912 B | -13,260 B |
+| Firmware partition use | 1,569,076 B | 1,582,336 B | +13,260 B |
+| Firmware partition free | 528,076 B | 514,816 B | -13,260 B |
 | Static SRAM | 229,976 B | 229,976 B | 0 |
 
 The task growth line records each task image's growth over U01 and their sum: `u02=+2260 u03=+8368 u04=+2592 sum=+13220`. The candidate's +13,260 B is that sum within 256 bytes, so the candidate adds no growth the per-task images did not already carry.

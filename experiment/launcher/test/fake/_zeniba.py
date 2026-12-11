@@ -409,8 +409,9 @@ def _dispatch(cmd):
                         del _s["timers"][arg]
                     r = t[4]((slot, gen), arg)
             else:
-                m = _s["instances"][slot]
-                r = m.on_event((slot, gen), event_kind, arg)
+                # on_event is optional, as in zl_call_event().
+                on_event = getattr(_s["instances"][slot], "on_event", None)
+                r = None if on_event is None else on_event((slot, gen), event_kind, arg)
             if r is EXIT:
                 status = _EXIT_STATUS
         except SystemExit:

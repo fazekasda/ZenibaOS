@@ -307,7 +307,14 @@ static void test_names(void) {
     CHECK(zi_unregister(WK, wk, &handle) == ZI_STALE);
     CHECK(zo_close(handle, WK, wk) == ZO_OK);
     CHECK(zi_lookup("weather", 7, &token) == ZI_MISSING);
+    CHECK(zi_stats().missing == 0);
     CHECK(request(FG, fg, t, 1, 4, 100) == ZI_MISSING);
+    CHECK(zi_stats().missing == 1);
+    // A request by name counts its refusal, a lookup does not (HF9).
+    CHECK(zi_target("weather", 7, &token) == ZI_MISSING);
+    CHECK(zi_stats().missing == 2);
+    CHECK(zi_target("clock", 5, &token) == ZI_OK && token == token_of("clock"));
+    CHECK(zi_stats().missing == 2);
     CHECK(locked == 0);
 }
 

@@ -233,7 +233,9 @@ class Sup:
                 if app is None or g != self.generation[slot]:
                     continue
                 self.delivered.append((slot, g, kind, arg))
-                self.call(slot, g, app.on_event, (slot, g), kind, arg)
+                # on_event is optional, as in zl_call_event().
+                if hasattr(app, "on_event"):
+                    self.call(slot, g, app.on_event, (slot, g), kind, arg)
 
 
 # ---- guests ---------------------------------------------------------------------

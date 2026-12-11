@@ -272,16 +272,26 @@ int zi_unregister(uint8_t slot, uint32_t generation, uint32_t *handle) {
     return rc;
 }
 
-int zi_lookup(const char *name, uint32_t len, uint32_t *token) {
+static int lookup(const char *name, uint32_t len, uint32_t *token, bool count) {
     uint32_t st = zi_port_lock();
     service_t *svc = find_name(name, len);
     int rc = ZI_MISSING;
     if (svc != NULL) {
         *token = make_token((uint32_t)(svc - services), svc->seq);
         rc = ZI_OK;
+    } else if (count) {
+        stats.missing++;
     }
     zi_port_unlock(st);
     return rc;
+}
+
+int zi_lookup(const char *name, uint32_t len, uint32_t *token) {
+    return lookup(name, len, token, false);
+}
+
+int zi_target(const char *name, uint32_t len, uint32_t *token) {
+    return lookup(name, len, token, true);
 }
 
 int zi_reserve(uint8_t slot, uint32_t generation, uint32_t token, uint32_t *record) {

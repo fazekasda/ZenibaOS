@@ -364,7 +364,7 @@ static mp_obj_t ipc_request(size_t n_args, const mp_obj_t *args) {
         const char *name;
         uint32_t len;
         name_arg(args[0], &name, &len);
-        if (zi_lookup(name, len, &token) != ZI_OK) {
+        if (zi_target(name, len, &token) != ZI_OK) {
             return MP_OBJ_NEW_SMALL_INT(ZI_MISSING);
         }
     } else {

@@ -42,7 +42,7 @@ Your entry file defines module-level functions. The loaded module is the app obj
 | Callback | Called when | Notes |
 | --- | --- | --- |
 | `start(ctx)` | The launcher starts the app | Runs after the entry module is loaded |
-| `on_event(ctx, kind, arg)` | An event is delivered to the app | Events are queued; see [Events](#events) |
+| `on_event(ctx, kind, arg)` | An event is delivered to the app | Optional. Without it the app's events are dropped. Events are queued; see [Events](#events) |
 | `after()` callback `(ctx, handle)` | After `ms` have passed, then every `period_ms` if given | `_zeniba.after(ms, callback[, period_ms])`. Ticks that delivery missed merge into one. Delays run up to 2,000,000 ms |
 | `listen()` callback `(ctx, handle)` | The handle is completed | `_zeniba.listen(callback)`. Completions that arrive before delivery merge into one |
 
@@ -356,7 +356,7 @@ A guest can start only its own package's worker. References 1 and 2 name an empt
 | Network buffer per transfer | 1,024 bytes | design limit |
 | Network deadlines | 60,000 ms overall, 15,000 ms idle | design limit |
 | Trust anchor `/system/ca.der` | 4,096 bytes | design limit |
-| Firmware partition use | 1,582,240 bytes used, 514,912 bytes free | image figure |
+| Firmware partition use | 1,582,336 bytes used, 514,816 bytes free | image figure |
 | Static SRAM | 229,976 bytes | image figure |
 | Button-to-pixel latency | not measured | not measured |
 | Callback duration | not measured | not measured |
@@ -365,7 +365,7 @@ A guest can start only its own package's worker. References 1 and 2 name an empt
 | SRAM and PSRAM peaks | not measured | not measured |
 | Battery current | not measured | not measured |
 
-The design limits are constants read from the `main` base named in the earlier sections of this guide. The image figures come from the candidate audit, `nix build .#checks.x86_64-linux.tufty2350-v1-candidate`, for the candidate image `6107cc7b…` (see [v1-qualification.md](v1-qualification.md)); no badge has run the candidate. The [V1 bench procedure](v1-bench.md) describes how the `not measured` rows will be measured.
+The design limits are constants read from the `main` base named in the earlier sections of this guide. The image figures come from the candidate audit, `nix build .#checks.x86_64-linux.tufty2350-v1-candidate`, for the candidate image `b07fa13c…` (see [v1-qualification.md](v1-qualification.md)); no badge has run the candidate. The [V1 bench procedure](v1-bench.md) describes how the `not measured` rows will be measured.
 
 ## Recovery
 

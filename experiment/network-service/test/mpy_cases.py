@@ -160,7 +160,9 @@ class Sup:
                 continue
             self.ctx = (1, g)
             try:
-                app.on_event((1, g), kind, arg)
+                # on_event is optional, as in zl_call_event().
+                if hasattr(app, "on_event"):
+                    app.on_event((1, g), kind, arg)
             finally:
                 self.ctx = None
 
