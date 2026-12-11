@@ -35,7 +35,10 @@
 #include "zb_rtc.h"
 
 // Hardware stays initialised across a soft reset: the interrupt handlers,
-// the PIO program and the DMA channel are claimed once per power-on.
+// the PIO program and the DMA channel are claimed once per power-on. Two
+// things do not: MicroPython disables every pin's edge interrupts and stops
+// every PWM slice, so each init() enables the button edges and starts the
+// backlight again.
 static bool board_ready;
 static zb_rtc_status_t rtc_init_status = ZB_RTC_NOT_INITIALIZED;
 static zb_display_status_t display_init_status = ZB_DISPLAY_NOT_INITIALIZED;
@@ -65,7 +68,9 @@ static void require_ready(void) {
 // init() -> (rtc_status, display_status). RTC first (it raises POWER_EN,
 // which also powers the panel), then the display, then the buttons, as
 // docs/board-services.md requires. Call it before the radio starts so the
-// display gets PIO1 with GPIO base 16. Later calls return the first result.
+// display gets PIO1 with GPIO base 16. Later calls return the first result,
+// enable the button edge interrupts again and put the backlight back to its
+// boot level, both of which a soft reset takes away.
 // Every call also copies a valid PCF85063A time into the always-on timer
 // when the timer reads a year before 2025, and clock_sync() reports what
 // the last call did with it.
@@ -75,9 +80,11 @@ static mp_obj_t zb_py_init(void) {
     if (!board_ready) {
         rtc_init_status = zb_rtc_init();
         display_init_status = zb_display_init();
-        zb_input_init();
         board_ready = true;
+    } else if (display_init_status == ZB_DISPLAY_OK) {
+        zb_display_init();
     }
+    zb_input_init();
     // The always-on timer survives a soft reset, so later calls find it kept.
     clock_sync_result = zb_rtc_sync_clock();
     mp_obj_t items[2] = {

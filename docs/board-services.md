@@ -141,9 +141,9 @@ The display and input services take only what the vendor display and input code 
 | One PIO1 state machine, 2 instructions | Display | `pio_claim_unused_sm`, `pio_add_program`. The number is chosen at run time and reported as `display-hw sm=`. |
 | One DMA channel | Display | `dma_claim_unused_channel`, reported as `display-hw dma=` |
 | `DMA_IRQ_1` | Display | `irq_add_shared_handler`. The handler acknowledges only its own channel. |
-| `IO_IRQ_BANK0`, GPIO21 rising edge | Display (TE) | `gpio_add_raw_irq_handler_masked`. The edge is enabled only while a VSYNC present waits. |
-| `IO_IRQ_BANK0`, GPIO6, 7, 9, 10, 11, 22 falling and rising edges | Input | `gpio_add_raw_irq_handler_with_order_priority_masked` at `PICO_SHARED_IRQ_HANDLER_HIGHEST_ORDER_PRIORITY`. MicroPython's machine_pin handler shares the bank interrupt at the default order priority and acknowledges every pin's edges, so this handler must run ahead of it. |
-| PWM slice 5 channel A (GPIO26) | Display backlight | |
+| `IO_IRQ_BANK0`, GPIO21 rising edge | Display (TE) | Registered as the button handler below, for the same reason. The edge is enabled only while a VSYNC present waits. |
+| `IO_IRQ_BANK0`, GPIO6, 7, 9, 10, 11, 22 falling and rising edges | Input | `gpio_add_raw_irq_handler_with_order_priority_masked` at `PICO_SHARED_IRQ_HANDLER_HIGHEST_ORDER_PRIORITY`. MicroPython's machine_pin handler shares the bank interrupt at the default order priority and acknowledges every pin's edges, so this handler must run ahead of it. The pinned SDK runs the newest of equal priorities first, which is MicroPython's after every soft reset. A MicroPython soft reset disables the edge interrupts of every pin; a later `zb_input_init()` enables the six again, and `_zeniba_board.init()` calls it every time. |
+| PWM slice 5 channel A (GPIO26) | Display backlight | A MicroPython soft reset stops every slice; a later `zb_display_init()` starts this one again at the boot level, and `_zeniba_board.init()` calls it every time. |
 | GPIO27, 28, 30, 31, 32 to 39 | Display | CS, DC, WR, RD, D0 to D7 |
 | I2C0 on GPIO4/5 at 400 kHz, GPIO41 | RTC | GPIO41 also powers the panel |
 | Core 1 | Not used | P04 |

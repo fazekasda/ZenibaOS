@@ -19,6 +19,8 @@ A review after the session found that the console check of H5.09 was too loose: 
 
 ### 1. Button taps between two polls are lost in every MicroPython image (high)
 
+> Corrected after session 2: the observations below are right, the cause is incomplete. Both tests followed a soft reset, which disables the edge interrupts of every pin and registers MicroPython's handler again, ahead of the button handler ([HF5](../v1-hardware-fixes.md#hf5--button-edges-survive-a-soft-reset)). After a hard reset the same image catches every tap.
+
 MicroPython's rp2 GPIO interrupt handler (`ports/rp2/machine_pin.c`, `gpio_irq`) acknowledges the pending edge latches of every pin, whether or not MicroPython has an IRQ object for it. The board-services button handler (`experiment/board-services/src/input.c`) registers on the same shared `IO_IRQ_BANK0` at the same order priority, 0x80, and the SDK calls handlers of equal priority in undefined order. On the badge MicroPython's handler ran first, so the board-services latches were already clear and buttons were only seen by polls.
 
 Evidence: at the P08 REPL a 289 ms tap of A, visible on the SIO pin level during a busy loop that never polled the input service, produced no input event and changed neither `presses` nor `resyncs`. In P08 run 1 the HOME press during the `long` callbacks never reached the input service (`BOARD presses=1 lost_taps=0`), and the three `home-*` checks failed. The A press in `replace` arrived 99 ms after its edge (`latency_us=99392`), where the board test, which has no MicroPython handler, measured 2.0 to 2.4 ms.

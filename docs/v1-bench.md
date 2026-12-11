@@ -2,7 +2,7 @@
 
 Nothing on this page has been run. No hardware operation was performed for U05. Each run needs the maintainer's explicit request for that badge, a backup of its files first, and a separate evidence PR that records the board, the candidate commit and image digest, the setup, expected and observed behavior, and traces with credentials removed.
 
-The candidate's identity, digests and host evidence are in [V1 qualification](v1-qualification.md). The runs below turn its open hardware gates into recorded runs. The commands and digests here refer to the candidate image with UF2 SHA-256 `ebd3ddc000666528e9f3d9fdeeabdef0a383bbad6e184f2dcb64a2553c3e2dfb`. See [V1 qualification](v1-qualification.md) for its identification.
+The candidate's identity, digests and host evidence are in [V1 qualification](v1-qualification.md). The runs below turn its open hardware gates into recorded runs. The commands and digests here refer to the candidate image with UF2 SHA-256 `3a0ba78203ba54ed2962b008a45fb75d4107becdf76d4d530a06b6b5b673d783`. See [V1 qualification](v1-qualification.md) for its identification.
 
 ## Before any run
 
@@ -11,7 +11,7 @@ The candidate's identity, digests and host evidence are in [V1 qualification](v1
    nix build .#tufty2350-v1-candidate
    sha256sum result/zenibaos-v1-candidate.uf2
    ```
-   The digest is `ebd3ddc000666528e9f3d9fdeeabdef0a383bbad6e184f2dcb64a2553c3e2dfb`, the same as in the [candidate table](v1-qualification.md#the-candidate). Record the digest you get.
+   The digest is `3a0ba78203ba54ed2962b008a45fb75d4107becdf76d4d530a06b6b5b673d783`, the same as in the [candidate table](v1-qualification.md#the-candidate). Record the digest you get.
 2. Build the audit and record its `memory.txt` and `apps.txt`:
    ```sh
    nix build .#checks.x86_64-linux.tufty2350-v1-candidate -o v1-audit

@@ -1,10 +1,12 @@
 # Fixes for the V1 hardware findings
 
-[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented on `v1/hw-validation`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Each one's hardware re-check, listed in its section, is still open.
+[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found two more, HF5 and HF6. Both are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix.
 
 Each task below follows the shape of the [implementation plan](v1-implementation-plan.md): one reviewable PR, host tests that fail before the change and pass after it, and the hardware steps that must pass again on the rebuilt image. HF1 to HF3 block hardware gates; HF4 is legibility. They touch different files and can land in any order.
 
 ## HF1 · Button edges survive MicroPython's GPIO handler
+
+**Correction after session 2.** The change is right and needed, but the defect is not what session 1 thought, and the change alone did not fix it. The pinned SDK's `irq_add_shared_handler()` runs the newest of several equal priorities first. After a hard reset that is the button handler, so session 1's image catches every tap. A soft reset registers MicroPython's handler again, which puts it first, and also disables the edge interrupts ([HF5](#hf5--button-edges-survive-a-soft-reset)). Session 1's tap test and its P08 run both followed a soft reset. With only one of the two fixes, taps are still lost there.
 
 **Defect.** `ports/rp2/machine_pin.c` in the pinned MicroPython (`gpio_irq`, added with `irq_add_shared_handler(IO_IRQ_BANK0, gpio_irq, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY)`) reads `iobank0_hw->intr` and acknowledges every pin's pending edges, including pins it has no IRQ object for. `experiment/board-services/src/input.c:121` registers the button handler with `gpio_add_raw_irq_handler_masked()`, whose order priority is also `PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY` (0x80). The SDK calls handlers of equal priority in undefined order. On the badge MicroPython's ran first, so `service_pin()` found no latch and the debouncer saw only what `zb_input_poll()` sampled. A tap that starts and ends between two polls leaves no trace: no press, no `resyncs`, no `lost_taps`.
 
@@ -69,6 +71,40 @@ Doing the copy in Python in `zeniba_shell.py` would also work, but it leaves `rt
 
 **Hardware re-check.** Photograph the launcher with the stock packages listed and the recovery screen: no solid blocks.
 
+## HF5 · Button edges survive a soft reset
+
+**Defect.** Found in session 2, when the first soft run of P08 on the HF1 image saw no button at all. A MicroPython soft reset calls `machine_pin_deinit()` (`ports/rp2/machine_pin.c`), which disables the edge interrupts of every GPIO except the reserved CYW43 pin. Board services stay initialised across a soft reset, so the next `_zeniba_board.init()` skipped `zb_input_init()`, and `zb_input_init()` itself returned early. From then until the next hard reset a button was seen only when a poll happened to find it down.
+
+Measured at the REPL: `PROC0_INTE` for GPIO6, 7, 9, 10, 11 and 22 reads `0xc` (both edges) after a hard reset and `0x0` after a soft reset. With A's pin pulled low for 40 ms ten times and no poll in between, the presses that arrived were:
+
+| P08 image | After a hard reset | After a soft reset | After a soft reset, edges enabled by hand |
+| --- | --- | --- | --- |
+| `1a85531d…9acf66`, without HF1 and HF5 | 10 of 10 | 0 of 10 | 0 of 10 |
+| `1bc5595c…3faae8`, with HF1 | 10 of 10 | 0 of 10 | 10 of 10 |
+| `e5cc64e3…aadf3d`, with HF1 and HF5 | 10 of 10 | 10 of 10 | not needed |
+
+The last column shows that the handler order of HF1 matters as well.
+
+**Effect.** The three soft runs of P08 start with Ctrl-D, so their HOME press during a long callback could not arrive. On the candidate, only a soft reset from the console leads there. RESET, power-on and the restart after USB disk mode are hard resets.
+
+**Change.** `zb_input_init()` enables the edges again when it is called a second time, and `_zeniba_board.init()` calls it every time. The handler stays registered, the counters are kept, and a level that changed while the edges were off is resynchronized by the next poll. A tap that starts and ends between the soft reset and that `init()` is lost and not counted.
+
+**Host test.** `test_init_after_soft_reset_rearms` in `experiment/board-services/test/input_tests.c` models the soft reset: every edge off, MicroPython's handler removed and added again, the newest of equal priorities first. A tap that no poll sees must then arrive after the second `zb_input_init()`, with the handler registered once. It fails without this change, with all six pins at `0x0`, and it fails without HF1.
+
+**Hardware re-check.** P08 soft runs 1 to 3 with the `home-*` checks and `CORRELATE PASS`, and the tap test after a soft reset (H3.11).
+
+## HF6 · The backlight survives a soft reset
+
+**Defect.** Found by the review of HF5 and confirmed on the badge in session 2. A soft reset also calls `machine_pwm_deinit_all()` (`ports/rp2/machine_pwm.c`), which stops every PWM slice. The backlight is slice 5, and nothing started it again. The counter stops where it is, so the pin stays high or low: full brightness, or a dark panel in about one soft reset out of five at the boot level. After such a reset the badge showed a dark panel, `CH5_CSR` read 0 and the counter stood at `0xf7fa`, above the compare level `0xc7ca`. Until the next hard reset the brightness can only switch the panel fully on or off: with the counter standing still, a level is either above it or below it.
+
+The display's TE interrupt also had the order problem of HF1: after a soft reset MicroPython's handler would clear its latch first, and a synchronized frame would wait for the 50 ms fallback. The shell and P08 do not use synchronized frames, but apps can.
+
+**Change.** `zb_display_init()` starts the slice again and sets the boot level when it is called a second time, and `_zeniba_board.init()` calls it every time. The TE handler registers at the highest order priority, as the button handler does.
+
+**Host test.** `experiment/board-services/test/display_tests.c` runs `src/display.c` against mocked registers: after a soft reset the next init must light the panel at the boot level, even if an app had switched it off, and a synchronized frame must start from the TE edge. It fails on the old code at the slice, the level and the priority.
+
+**Hardware re-check.** The panel stays lit through the three soft runs of P08, and H3.11 reads the slice's enable bit after a soft reset.
+
 ## Procedure and bench fixes already made
 
 These came out of session 1 and are already on the `v1/hw-validation` branch:
@@ -88,5 +124,5 @@ Two procedure points stay open for the next session:
 
 The fixes change the candidate's UF2 digest. Before the next bench session:
 
-1. Rebuild, record the new digests in `docs/v1-qualification.md`, `docs/v1-bench.md` and `IMAGES` in `tools/hwbench/phases.py`, and run `nix flake check`. Done on 10 December 2026: the rebuilt candidate's UF2 sha256 is `ebd3ddc000666528e9f3d9fdeeabdef0a383bbad6e184f2dcb64a2553c3e2dfb`.
+1. Rebuild, record the new digests in `docs/v1-qualification.md`, `docs/v1-bench.md` and `IMAGES` in `tools/hwbench/phases.py`, and run `nix flake check`. Done on 10 December 2026: the candidate with HF1 to HF4 had UF2 sha256 `ebd3ddc0…e2dfb`, and with HF5 and HF6 it is `3a0ba78203ba54ed2962b008a45fb75d4107becdf76d4d530a06b6b5b673d783`.
 2. Repeat on the badge: H0.01, the REPL tap test, H3 (all four P08 runs), H4.01, H5.03 and H5.04, then continue with H6 to H9.
