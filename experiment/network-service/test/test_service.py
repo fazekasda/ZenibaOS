@@ -499,7 +499,8 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(t.result(), (zn.ERR_LINK, zn.LINK_LOST))
         self.assertEqual(ends(sv.take()), [(t.id, zn.ERR_LINK)])
         self.assertEqual(svc.stats["sockets_open"], 0)
-        # A new transfer on a lost link fails at once; nothing reconnects.
+        # A new transfer on a lost link fails at once. The first automatic
+        # retry comes 5 s after the drop (LinkRecoveryTests).
         t2 = self.open(sv, svc)
         run(port, svc, 3)
         self.assertEqual(t2.result(), (zn.ERR_LINK, zn.LINK_LOST))
@@ -1565,6 +1566,275 @@ class OperationDeliveryTests(unittest.TestCase):
         self.assertEqual(kinds, [zn.EV_READABLE, sv.EVENT_OPERATION])
         self.assertIsNone(legacy.op)
         self.assertIsNotNone(t.op)
+
+
+class RadioPort(ScriptPort):
+    """ScriptPort that records join and leave calls with their virtual time.
+    A join brings the link up only while `answer` is set; `raise_in` names a
+    call ("join" or "leave") whose next invocation raises OSError."""
+
+    def __init__(self, script=(), **kw):
+        super().__init__(script, **kw)
+        self.calls = []
+        self.answer = False
+        self.raise_in = None
+
+    def _call(self, name):
+        self.calls.append((name, self.now))
+        if self.raise_in == name:
+            self.raise_in = None
+            raise OSError(5, "radio")
+
+    def join(self, config):
+        self._call("join")
+        if self.answer:
+            self.up = True
+
+    def leave(self):
+        self._call("leave")
+        self.up = False
+
+
+def radio(script=()):
+    port = RadioPort(script)
+    sv = Sup()
+    svc = zn.Service(port, sv)
+    svc.configure({"ssid": "x"}, b"ca")
+    port.up = False
+    return port, sv, svc
+
+
+# HF11: pauses before each automatic retry, counted from the end of the
+# previous attempt (the moment the link entered lost or failed).
+PAUSES = (5000, 15000, 30000, 60000, 60000, 60000)
+JOIN_MS = 30000
+
+
+class LinkRecoveryTests(unittest.TestCase):
+    """HF11: the service leaves `lost` and `failed` by itself."""
+
+    def open(self, sv, svc, url="https://h.test:8443/paced/x", **kw):
+        return sv.as_worker(svc.open, url, **kw)
+
+    def drain(self, port, sv, svc, t, steps=200):
+        for _ in range(steps):
+            svc.poll()
+            port.now += 10
+            buf = bytearray(256)
+            while sv.as_worker(t.readinto, buf):
+                pass
+            if t.result() is not None:
+                return t.result()
+        return t.result()
+
+    def up_and_drop(self, port, svc):
+        port.answer = True
+        svc.join()
+        run(port, svc, 2)
+        self.assertEqual(svc.link, zn.LINK_UP)
+        port.answer = False
+        port.calls.clear()
+        port.up = False
+        svc.poll()
+        self.assertEqual(svc.link, zn.LINK_LOST)
+        t0 = port.now
+        port.now += 10
+        return t0
+
+    def joins_at(self, port):
+        return [t for name, t in port.calls if name == "join"]
+
+    def test_link_returns_by_itself(self):
+        data = body(300)
+        port, sv, svc = radio([HEAD_OK % 300 + data, b""])
+        self.up_and_drop(port, svc)
+        joins = svc.stats["joins"]
+        run(port, svc, 100)
+        self.assertEqual(svc.link, zn.LINK_LOST)
+        port.up = True  # the driver joined again on its own
+        svc.poll()
+        self.assertEqual(svc.link, zn.LINK_UP)
+        self.assertEqual(port.calls, [])
+        self.assertEqual(svc.stats["joins"], joins)
+        self.assertEqual(svc.stats["link_lost"], 1)
+        self.assertEqual(svc.stats["retries"], 0)
+        t = self.open(sv, svc, buffer=512)
+        self.assertEqual(self.drain(port, sv, svc, t), (zn.OK, 300))
+        self.assertEqual(len(port.conns), 1)
+
+    def test_failed_link_returns_by_itself(self):
+        port, sv, svc = radio()
+        svc.join(timeout_ms=1000)
+        run(port, svc, 101)
+        self.assertEqual(svc.link, zn.LINK_FAILED)
+        port.up = True
+        svc.poll()
+        self.assertEqual(svc.link, zn.LINK_UP)
+        self.assertEqual(svc.stats["joins"], 1)
+
+    def test_retry_schedule(self):
+        port, sv, svc = radio()
+        t0 = self.up_and_drop(port, svc)
+        joins = svc.stats["joins"]
+        run(port, svc, 499)
+        self.assertEqual(port.calls, [], "no join before 5 s")
+        run(port, svc, 1)
+        self.assertEqual(port.calls, [("leave", t0 + 5000), ("join", t0 + 5000)])
+        self.assertEqual(svc.link, zn.LINK_JOINING)
+        run(port, svc, 33000, ms=10)  # 330 s
+        expected = []
+        t = t0
+        for pause in PAUSES:
+            t += pause
+            if t > port.now:
+                break
+            expected += [("leave", t), ("join", t)]
+            t += JOIN_MS
+        # A retry that times out does not call leave(): only the leave right
+        # before each join appears.
+        self.assertEqual(port.calls, expected)
+        self.assertGreaterEqual(len(expected), 10)
+        self.assertEqual(svc.stats["joins"] - joins, len(expected) // 2)
+        self.assertEqual(svc.stats["retries"], len(expected) // 2)
+        self.assertEqual(svc.stats["link_lost"], 1)
+
+    def test_no_retry_after_leave(self):
+        for when in (0, 2000, 6000):  # lost, lost, during a retry join
+            port, sv, svc = radio()
+            self.up_and_drop(port, svc)
+            run(port, svc, when // 10)
+            svc.leave()
+            port.calls.clear()
+            run(port, svc, 30000)  # 300 s
+            self.assertEqual(self.joins_at(port), [], when)
+
+    def test_no_retry_after_shutdown(self):
+        port, sv, svc = radio()
+        self.up_and_drop(port, svc)
+        svc.shutdown()
+        port.calls.clear()
+        run(port, svc, 30000)
+        self.assertEqual(port.calls, [])
+        self.assertEqual(svc.link, zn.LINK_OFF)
+
+    def test_no_retry_from_off_or_unconfigured(self):
+        port, sv, svc = radio()
+        run(port, svc, 30000)
+        self.assertEqual(port.calls, [])
+        port, sv, svc = radio()
+        svc._config = None
+        svc.link = zn.LINK_LOST
+        run(port, svc, 30000)
+        self.assertEqual(port.calls, [])
+
+    def test_first_join_failure_is_retried(self):
+        port, sv, svc = radio()
+        svc.join()
+        states = []
+        for _ in range(3600):  # 36 s
+            svc.poll()
+            states.append(svc.link)
+            port.now += 10
+        # The first join keeps leave-on-timeout; the retry follows 5 s later.
+        self.assertEqual(port.calls, [("join", 1000), ("leave", 31000), ("leave", 36000), ("join", 36000)])
+        self.assertIn(zn.LINK_FAILED, states)
+        self.assertEqual(states[states.index(zn.LINK_FAILED) - 1], zn.LINK_JOINING)
+        self.assertGreaterEqual(states.count(zn.LINK_FAILED), 2)
+        # The retry times out at 66 s without leaving.
+        run(port, svc, 3100)
+        self.assertEqual(port.calls[4:], [])
+        self.assertEqual(svc.link, zn.LINK_FAILED)
+        # It joins in the next attempt, 15 s later.
+        port.answer = True
+        run(port, svc, 1500)
+        self.assertEqual(port.calls[4:], [("leave", 81000), ("join", 81000)])
+        self.assertEqual(svc.link, zn.LINK_UP)
+        self.assertEqual(svc.stats["retries"], 2)
+        self.assertEqual(svc.stats["joins"], 3)
+
+    def test_retry_that_raises(self):
+        for where in ("join", "leave"):
+            port, sv, svc = radio([None] * 100)
+            t0 = self.up_and_drop(port, svc)
+            run(port, svc, 499)
+            t = self.open(sv, svc)
+            port.raise_in = where
+            svc.poll()  # the retry raises inside this poll
+            self.assertEqual(svc.link, zn.LINK_FAILED, where)
+            # The same poll still stepped the new transfer.
+            self.assertEqual(t.result(), (zn.ERR_LINK, zn.LINK_FAILED), where)
+            self.assertEqual(svc.stats["retries"], 1)
+            port.now += 10
+            # The next attempt follows after the second pause.
+            port.answer = True
+            run(port, svc, 1499)
+            self.assertEqual(self.joins_at(port)[1:], [], where)
+            run(port, svc, 1)
+            self.assertEqual(self.joins_at(port)[-1], t0 + 5000 + 15000, where)
+            run(port, svc, 1)
+            self.assertEqual(svc.link, zn.LINK_UP, where)
+            self.assertEqual(svc.stats["retries"], 2)
+
+    def test_success_resets_the_schedule(self):
+        port, sv, svc = radio()
+        t0 = self.up_and_drop(port, svc)
+        run(port, svc, 3500)  # first retry at 5 s times out at 35 s
+        port.answer = True
+        run(port, svc, 1501)  # second retry at 50 s joins
+        self.assertEqual(self.joins_at(port), [t0 + 5000, t0 + 50000])
+        self.assertEqual(svc.link, zn.LINK_UP)
+        port.answer = False
+        port.calls.clear()
+        port.up = False
+        svc.poll()
+        t1 = port.now
+        self.assertEqual(svc.stats["link_lost"], 2)
+        run(port, svc, 501)
+        self.assertEqual(self.joins_at(port), [t1 + 5000])
+
+    def test_transfers_during_a_retry(self):
+        data = body(300)
+        port, sv, svc = radio([HEAD_OK % 300 + data, b""])
+        self.up_and_drop(port, svc)
+        run(port, svc, 500)
+        self.assertEqual(svc.link, zn.LINK_JOINING)
+        # One waits for the retry and completes once the link is up.
+        t = self.open(sv, svc, buffer=512)
+        run(port, svc, 300)
+        self.assertIsNone(t.result())
+        self.assertEqual(t.phase, zn.WAIT_LINK)
+        port.up = True
+        self.assertEqual(self.drain(port, sv, svc, t), (zn.OK, 300))
+        self.assertEqual(len(port.conns), 1)
+        self.assertEqual(port.conns[0].sent.count(b"GET "), 1)
+        # One that outlasts its deadline while the retry runs ends ERR_TIMEOUT.
+        port, sv, svc = radio()
+        self.up_and_drop(port, svc)
+        run(port, svc, 500)
+        t2 = self.open(sv, svc, deadline_ms=2000, idle_ms=2000)
+        run(port, svc, 201)
+        self.assertEqual(t2.result(), (zn.ERR_TIMEOUT, zn.WAIT_LINK))
+        self.assertEqual(port.conns, [])
+        self.assertEqual(svc.stats["double_end"], 0)
+
+    def test_running_transfer_ends_once_at_the_drop(self):
+        port, sv, svc = radio([None] * 10000)
+        port.answer = True
+        svc.join()
+        run(port, svc, 2)
+        t = self.open(sv, svc)
+        run(port, svc, 3)
+        self.assertEqual(t.phase, zn.HEAD)
+        port.answer = False
+        port.up = False
+        svc.poll()
+        self.assertEqual(t.result(), (zn.ERR_LINK, zn.LINK_LOST))
+        port.answer = True
+        run(port, svc, 600)
+        self.assertEqual(svc.link, zn.LINK_UP)
+        self.assertEqual(ends(sv.take()), [(t.id, zn.ERR_LINK)])
+        self.assertEqual(len(port.conns), 1)
+        self.assertEqual(svc.stats["double_end"], 0)
 
 
 if __name__ == "__main__":

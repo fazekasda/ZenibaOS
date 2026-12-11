@@ -332,6 +332,23 @@ def case_network():
     check(sh.mode == "app" and z.phase(FG) == RUNNING, "still running")
     dev.RADIO["up_after"] = 0
     h.down()
+    h.case("Wi-Fi: a boot offline joins once the network answers, without the wearer")
+    volume(BASE, ("clock", None), wifi=WIFI)
+    dev.RADIO["up_after"] = None
+    sh = shell()
+    run(sh, 31000)
+    failed = ev(sh, "link")
+    check(failed is not None and failed[1]["state"] == "failed", "the first join fails at its deadline (%r)" % (failed,))
+    dev.RADIO["up_after"] = 0  # the access point is back
+    run(sh, 6000)
+    st = [e[2]["state"] for e in sh.events if e[0] == "link"]
+    joins = [e[1] for e in dev.log if e[0] == "join"]
+    check(st[-1:] == ["up"] and len(joins) == 2 and joins[1] - failed[0] >= 5000,
+          "an automatic retry 5 s after the failure brings the link up (%r joins %r failed at %r)"
+          % (st, joins, failed and failed[0]))
+    check(sh.mode == "app" and z.phase(FG) == RUNNING, "still running after the retry")
+    dev.RADIO["up_after"] = 0
+    h.down()
 
 
 def case_format():
