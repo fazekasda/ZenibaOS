@@ -199,7 +199,9 @@ Two things need a decision in the change, because `join()` was written for the f
 
 ## HF12 · Small things on the launcher's screens
 
-**Status.** Found in session 2, not fixed. None of them blocks a gate.
+**Status.** Found in session 2. Fixed in the HF12 pull request; the hardware re-check is pending: H4.02 (the settings format message), H5.07 (the selection stays on Files after the delete) and H8.04 (`Café` reads `CAF?`). None of them blocks a gate.
+
+The fix lives in the shell. `Shell.text()` draws each character outside printable ASCII (0x20-0x7E) as one `?`, so every string the shell and its extensions draw is one cell per character and the launcher's 20-character slice and tag column line up. Apps that draw text themselves through `_zeniba_board.text`, such as `apps/clock`, are not covered by this mapping. After `Format settings volume` the launcher says `Settings erased: boot apps cleared. Apps kept.`; the private volume holds only the boot selection. `scan()` finds the launcher's selected row again by its package folder name or its `add_row()` registration, and falls back to the row number when that row is gone. The launcher keeps its own row number while recovery uses the selection for its menu, so leaving recovery returns to the row the wearer left.
 
 - A letter outside ASCII draws as one solid block per UTF-8 byte: `Café` reads `CAF■■`. The launcher asks the wearer to rename such a folder, so the name should be readable. One placeholder glyph per character would do.
 - After `Format settings volume` the launcher says `Formatted. Copy apps over USB disk mode.`, although only the settings were erased and the apps are still there. `confirm_key()` in `zeniba_shell.py` uses the message of the app volume for both.
