@@ -119,9 +119,9 @@ The display's TE interrupt also had the order problem of HF1: after a soft reset
 
 **Defect.** Found in session 2. The dispatcher in `firmware/runtime/zeniba_runtime.c` loaded `on_event` with `mp_load_method()` for every event, so an instance that does not define it raised `AttributeError` and was stopped. The shell sends events no author asked for: `EV_NET` to every worker once Wi-Fi is up, `EV_BUTTONS` to the foreground at the first press and `EV_RESUMED` after HOME. The author guide listed `on_event` among the callbacks without saying that it is required, and the example worker in [ipc.md](ipc.md) has none. On the badge the bench worker `ipcsrv`, written after that example, stopped with `worker ipcsrv raised: AttributeError` as soon as the shell handed it the network facade, and its client's four requests ended with `PEER_GONE`.
 
-**Change.** `on_event` is optional. `zl_call_event()` in `firmware/runtime/zeniba_loader.c` loads it with `mp_load_method_maybe()` and drops the event when the app has none. `start()` stays required. The function sits in the loader because the host tests compile that file, which they cannot do with `zeniba_runtime.c`. The author guide says that the callback is optional.
+**Change.** `on_event` is optional. `zl_call_event()` in `firmware/runtime/zeniba_loader.c` loads it with `mp_load_method_protected()` and drops the event when the app has none, also when the app's own `__getattr__` raises `AttributeError` for the name. `start()` stays required. The function sits in the loader because the host tests compile that file, which they cannot do with `zeniba_runtime.c`. The author guide says that the callback is optional.
 
-**Host test.** `test_events` in `firmware/runtime/tests/unix/test_loader.py`: a package and a class instance without `on_event` accept an event, one with it gets the arguments unchanged, and an `AttributeError` raised inside a callback still reaches the dispatcher. It fails on the old call.
+**Host test.** `test_events` in `firmware/runtime/tests/unix/test_loader.py`: a package and a class instance without `on_event` accept an event, one with it gets the arguments unchanged, an app whose `__getattr__` refuses the name counts as having none, and an `AttributeError` raised inside a callback still reaches the dispatcher. It fails on the old call.
 
 **Hardware re-check.** The bench worker `ipcsrv` without its `on_event` keeps answering after the Wi-Fi join.
 
@@ -155,5 +155,5 @@ The documented minimum for the board test's `frame_us_min` was wrong, not the fr
 
 The fixes change the candidate's UF2 digest. Before the next bench session:
 
-1. Rebuild, record the new digests in `docs/v1-qualification.md`, `docs/v1-bench.md` and `IMAGES` in `tools/hwbench/phases.py`, and run `nix flake check`. Done on 10 and 11 December 2026: the candidate with HF1 to HF4 had UF2 sha256 `ebd3ddc0…e2dfb`, with HF5 to HF7 it was `6107cc7b…57667`, and with HF8 and HF9 it is `1447411a9b5b5c0d46de318e5e0309dcf5e4189b33eaaea2a6a09d16a6910e52`.
+1. Rebuild, record the new digests in `docs/v1-qualification.md`, `docs/v1-bench.md` and `IMAGES` in `tools/hwbench/phases.py`, and run `nix flake check`. Done on 10 and 11 December 2026: the candidate with HF1 to HF4 had UF2 sha256 `ebd3ddc0…e2dfb`, with HF5 to HF7 it was `6107cc7b…57667`, and with HF8 and HF9 it is `b07fa13c5916308928062b75d7ee1e07cd4ae9d487ca254d4c49eb478fed8526`.
 2. Repeat on the badge: H0.01, the REPL tap test, H3 (all four P08 runs), H4.01, H5.03 and H5.04, then continue with H6 to H9.
