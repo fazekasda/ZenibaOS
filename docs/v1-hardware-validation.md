@@ -147,6 +147,7 @@ With clock and minutely running:
 | Screen off across a fetch, sleep and wake | Rows 300 and 310: panel dark, fetch completes, wake restarts the defaults with new instance numbers, wake latency on video | U04 |
 | Current: awake, screen off, asleep, during a fetch | Inline meter, LiPo unplugged, 60 s average each | U04, U05 power inputs |
 | Wi-Fi leave and rejoin | Hotspot stopped for 60 s, then started | U01, U04 |
+| DOWN in the launcher to its frame, without the finger and the panel, and presses lost | 200 presses made at the pin with varying gaps, timed with `ticks_us()` (H7.09) | U05, P02 |
 | Home press to the launcher's frame, without the button and the panel | Ten presses by system code, timed with `ticks_us()` (H7.07) | U02 |
 
 ### H8 · Robustness

@@ -3,7 +3,7 @@
 parsers for what they print.
 
 Each snippet prints lines that start with its own tag (``IRQTEST``,
-``CLOCKS``, ``IPCBENCH``, ``HELD``, ``HOMETIME``), and the parser next to it
+``CLOCKS``, ``IPCBENCH``, ``HELD``, ``HOMETIME``, ``DOWNTIME``), and the parser next to it
 turns those lines into numbers. The parsers raise ValueError when the lines
 do not show a complete run, so a cut-off run never passes.
 
@@ -426,3 +426,66 @@ def parse_hometime(lines):
                 "max_ms": round(v[-1] / 1000, 1)}
 
     return {"presses": len(rows), "drawn": spread("drawn_us"), "sent": spread("sent_us")}
+
+
+# DOWN in the launcher, pressed by pulling its pin (GPIO6) low through the
+# SIO registers, so the edge takes the button's whole path. Gaps and hold
+# times vary, and the worker keeps fetching. A press that moves nothing
+# within 400 ms counts as lost.
+DOWNTIME = SHELL + """
+import machine
+m = machine.mem32
+PIN = 1 << 6
+run(8000)
+z.press_home()
+run(1500)
+s0 = sh.board.stats()
+for i in range(%(count)d):
+    run(60 + i * 37 %% 240)
+    hold = 25000 + i * 13 %% 90 * 1000
+    was, down, drawn, sent = sh.sel, True, -1, -1
+    m[0xd0000020] = PIN
+    m[0xd0000038] = PIN
+    t = time.ticks_us()
+    while True:
+        sh.step()
+        us = time.ticks_diff(time.ticks_us(), t)
+        if down and us >= hold:
+            m[0xd0000040] = PIN
+            down = False
+        if drawn < 0 and sh.sel != was and not sh.dirty:
+            drawn = us
+            while sh.board.present():
+                pass
+            sent = time.ticks_diff(time.ticks_us(), t)
+        if not down and (drawn >= 0 or us > 400000):
+            break
+    print('DOWNTIME i=%%d moved=%%d drawn_us=%%d sent_us=%%d' %% (i, (sh.sel - was) %% len(sh.items), drawn, sent))
+s1 = sh.board.stats()
+print('DOWNTIME end presses=%%d lost_taps=%%d resyncs=%%d' %% tuple(
+    s1[k] - s0[k] for k in ('presses', 'lost_taps', 'resyncs')))
+print('DOWNTIME done')
+"""
+
+
+def downtime_code(count=200):
+    return SHELL + DOWNTIME[len(SHELL):] % {"count": count}
+
+
+def parse_downtime(lines):
+    got = _tagged(lines, "DOWNTIME")
+    ends = [_fields(x[4:]) for x in got if x.startswith("end ")]
+    rows = [_fields(x) for x in got if x.startswith("i=")]
+    if "done" not in got or not ends or not rows:
+        raise ValueError("the DOWN timing run did not finish")
+    seen = [r for r in rows if r["moved"] == 1]
+
+    def spread(key):
+        v = sorted(r[key] for r in seen)
+        return {"min_ms": round(v[0] / 1000, 1), "median_ms": round(v[len(v) // 2] / 1000, 1),
+                "p95_ms": round(v[len(v) * 95 // 100] / 1000, 1), "max_ms": round(v[-1] / 1000, 1)}
+
+    return {"made": len(rows), "moved_one": len(seen), "counted": ends[-1]["presses"],
+            "lost_taps": ends[-1]["lost_taps"], "drawn": spread("drawn_us") if seen else {},
+            "sent": spread("sent_us") if seen else {},
+            "ok": len(seen) == len(rows) == ends[-1]["presses"] and ends[-1]["lost_taps"] == 0}

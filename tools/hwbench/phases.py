@@ -811,7 +811,10 @@ def h5_truncate_clock(ctx):
     got = badge_sha256(b, "/system/apps/clock/main.py")
     if got != hashlib.sha256(half).hexdigest():
         raise StepError("the truncated clock on the badge has sha256 %s" % got)
-    reset_via_repl(ctx)
+    # The eject has already restarted the badge, but the console drops what it
+    # prints before the host opens the port, and the failure is among that. A
+    # soft reset boots the shell again with the port open.
+    b.soft_reset()
     return {"truncated_bytes": len(half), "of": len(src)}
 
 
@@ -1019,6 +1022,17 @@ def h7_home_time(ctx):
     got = parsed(badgecode.parse_hometime, lines)
     reset_via_repl(ctx)
     return got
+
+
+def h7_down_time(ctx):
+    off = script_start(ctx, badgecode.downtime_code(200))
+    lines = script_wait(ctx, off, r"DOWNTIME done", 180)
+    name = keep_lines(ctx, "h7-down.txt", lines)
+    got = parsed(badgecode.parse_downtime, lines)
+    reset_via_repl(ctx)
+    if not got["ok"]:
+        raise StepError("DOWN presses were lost or counted twice: %r" % got)
+    return dict(got, log=name)
 
 
 def h7_held(ctx, minutes=10):
@@ -1407,6 +1421,8 @@ PHASES = {
              gates=("U02 Home to launcher",)),
         Step("H7.08", "A foreground held for ten minutes", action=h7_held,
              gates=("U02 held memory",)),
+        Step("H7.09", "200 DOWN presses at the pin to the launcher's frame", action=h7_down_time,
+             gates=("U05 button-to-pixel", "P02 buttons")),
     ],
     "H8": [
         Step("H8.01", "Power cut during selection saves, ten times", action=h8_cuts,

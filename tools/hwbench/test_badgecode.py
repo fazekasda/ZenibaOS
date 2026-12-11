@@ -53,7 +53,8 @@ def ipc_run():
 class CompileTest(unittest.TestCase):
     def test_every_snippet_compiles(self):
         for name, code in (("irqtest", bc.irqtest_code()), ("clocks", bc.CLOCKS), ("padtap", bc.PADTAP), ("s02", bc.s02_code()), ("ipc", bc.IPCBENCH),
-                           ("held", bc.held_code(3)), ("hometime", bc.hometime_code(5))):
+                           ("held", bc.held_code(3)), ("hometime", bc.hometime_code(5)),
+                           ("downtime", bc.downtime_code(7))):
             compile(code, name, "exec")
             self.assertNotIn("%%", code, name)
             self.assertNotRegex(code, r"\bf['\"]", name)
@@ -276,6 +277,31 @@ class HomeTimeTest(unittest.TestCase):
             bc.parse_hometime(lines[:-1])
         with self.assertRaises(ValueError):
             bc.parse_hometime([x.replace("launcher", "app") for x in lines])
+
+
+class DownTimeTest(unittest.TestCase):
+    def run_lines(self, moved=None, presses=20, lost=0):
+        rows = ["DOWNTIME i=%d moved=%d drawn_us=%d sent_us=%d" % (i, (moved or {}).get(i, 1), 10000 + i * 1000,
+                                                                  18000 + i * 1000) for i in range(20)]
+        return rows + ["DOWNTIME end presses=%d lost_taps=%d resyncs=0" % (presses, lost), "DOWNTIME done"]
+
+    def test_a_good_run(self):
+        got = bc.parse_downtime(self.run_lines())
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["drawn"], {"min_ms": 10.0, "median_ms": 20.0, "p95_ms": 29.0, "max_ms": 29.0})
+
+    def test_a_lost_press(self):
+        for lines in (self.run_lines(moved={7: 0}), self.run_lines(moved={7: 2}), self.run_lines(presses=19),
+                      self.run_lines(lost=1)):
+            self.assertFalse(bc.parse_downtime(lines)["ok"])
+
+    def test_a_lost_press_stays_out_of_the_times(self):
+        lines = self.run_lines(moved={0: 0})
+        self.assertEqual(bc.parse_downtime(lines)["drawn"]["min_ms"], 11.0)
+
+    def test_an_unfinished_run_is_an_error(self):
+        with self.assertRaises(ValueError):
+            bc.parse_downtime(self.run_lines()[:-1])
 
 
 if __name__ == "__main__":
