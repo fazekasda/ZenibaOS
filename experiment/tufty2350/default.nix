@@ -114,6 +114,10 @@ reference.overrideAttrs (old: {
   MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-${variant}";
   MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-${variant}";
 
+  # The reference objects. The image that extends this one takes its objects
+  # in turn, see ../../reference/tufty2350/object-cache.
+  objectSeed = reference.objects;
+
   passthru = old.passthru // {
     inherit
       runtimeLib

@@ -58,6 +58,7 @@ let
     pname = "tufty2350-zeniba-p07-experiment";
     MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-p07";
     MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-p07";
+    objectSeed = experiment.objects;
 
     passthru = old.passthru // {
       inherit netSrc;

@@ -6,7 +6,8 @@
 # records why:
 #   * picotool 2.3.0 is built here from pinned source instead of by CMake's
 #     FetchContent at configure time,
-#   * ccache is not used,
+#   * ccache keeps its results in the Nix store, see object-cache/,
+#   * mpy-cross, ffsmake and pioasm are built once, see host-tools.nix,
 #   * MicroPython's manifest tool walks frozen-module directories in sorted
 #     order, so the firmware does not depend on the build filesystem,
 #   * the version string and build date are fixed to the values in the
@@ -115,6 +116,12 @@ let
     place ${sources.oofatfs} $out/tools/ffsmake/oofatfs
   '';
 
+  objectCache = import ./object-cache {
+    inherit pkgs;
+    toolchain = armToolchain;
+  };
+  hostTools = import ./host-tools.nix { inherit pkgs buildRoot; };
+
   licenseFiles = {
     tufty2350 = "tufty2350/LICENSE";
     micropython = "micropython/LICENSE";
@@ -141,10 +148,23 @@ let
     qrcodegen = "picovector-micropython/picovector/lib/qrcodegen/LICENSE";
   };
 in
-pkgs.stdenv.mkDerivation {
+pkgs.stdenv.mkDerivation (finalAttrs: {
   pname = "tufty2350-reference";
   inherit version;
   src = buildRoot;
+
+  # `objects` holds the ccache results of this build. An image that overrides
+  # this derivation sets `objectSeed` to the `objects` of the image it extends
+  # and compiles only what differs.
+  outputs = [ "out" ] ++ lib.optional finalAttrs.shareBuilds "objects";
+  objectSeed = null;
+  # False gives `passthru.uncached`: every object and host tool compiled in
+  # this derivation.
+  shareBuilds = true;
+  # The cache must not become part of an image's closure.
+  disallowedReferences = lib.optionals finalAttrs.shareBuilds (
+    [ "objects" ] ++ lib.optional (finalAttrs.objectSeed != null) finalAttrs.objectSeed
+  );
 
   nativeBuildInputs = [
     pkgs.cmake
@@ -174,6 +194,10 @@ pkgs.stdenv.mkDerivation {
       python
       buildRoot
       ;
+    uncached = finalAttrs.finalPackage.overrideAttrs {
+      shareBuilds = false;
+      objectSeed = null;
+    };
   };
 
   unpackPhase = ''
@@ -187,14 +211,27 @@ pkgs.stdenv.mkDerivation {
   configurePhase = ''
     runHook preConfigure
 
+    pioasmFlags=()
+    if [ -n "$shareBuilds" ]; then
+      source ${hostTools}
+      hostToolsSetup
+      source ${objectCache}
+      objectCacheSetup
+    fi
+
     # ci_tools_clone: build the ffsmake host tool in place.
-    cmake -S tools/ffsmake -B tools/ffsmake/build -G Ninja
-    cmake --build tools/ffsmake/build
+    if [ ! -e tools/ffsmake/build/ffsmake ]; then
+      cmake -S tools/ffsmake -B tools/ffsmake/build -G Ninja
+      cmake --build tools/ffsmake/build
+    fi
 
     # ci_micropython_build_mpy_cross
-    make -C micropython/mpy-cross -j"$NIX_BUILD_CORES"
+    if [ ! -e micropython/mpy-cross/build/mpy-cross ]; then
+      make -C micropython/mpy-cross -j"$NIX_BUILD_CORES"
+    fi
 
-    # ci_cmake_configure, minus ccache and with picotool supplied.
+    # ci_cmake_configure, with picotool supplied. ccache comes from the
+    # environment that objectCacheSetup exports.
     cmake -S micropython/ports/rp2 -B build-tufty -G Ninja \
       -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
       -Dpicotool_DIR=${picotool}/picotool \
@@ -206,7 +243,8 @@ pkgs.stdenv.mkDerivation {
       -DUSER_C_MODULES="$CI_BUILD_ROOT/tufty2350/board/usermodules.cmake" \
       -DMICROPY_BOARD_DIR="$CI_BUILD_ROOT/tufty2350/board" \
       -DMICROPY_BOARD=tufty \
-      -DPython_EXECUTABLE=${python}/bin/python3
+      -DPython_EXECUTABLE=${python}/bin/python3 \
+      "''${pioasmFlags[@]}"
 
     runHook postConfigure
   '';
@@ -215,6 +253,13 @@ pkgs.stdenv.mkDerivation {
     runHook preBuild
     cmake --build build-tufty -j"$NIX_BUILD_CORES"
     runHook postBuild
+  '';
+
+  # An override that replaces installPhase still runs this hook.
+  postInstall = ''
+    if [ -n "$shareBuilds" ]; then
+      objectCacheCollect
+    fi
   '';
 
   installPhase = ''
@@ -241,4 +286,4 @@ pkgs.stdenv.mkDerivation {
     description = "Stock Pimoroni Tufty 2350 MicroPython firmware v${version}, rebuilt from pinned sources";
     platforms = lib.platforms.linux;
   };
-}
+})

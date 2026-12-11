@@ -30,6 +30,7 @@ let
     pname = "tufty2350-zeniba-u02-procman";
     MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-u02";
     MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-u02";
+    objectSeed = u01.objects;
     passthru = old.passthru // {
       u01 = u01;
     };

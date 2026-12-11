@@ -54,6 +54,7 @@ let
     pname = "tufty2350-zeniba-s05-usbdisk";
     MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-s05";
     MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-s05";
+    objectSeed = s03.objects;
 
     passthru = old.passthru // {
       inherit diskSrc portPatch tinyusbPatch;

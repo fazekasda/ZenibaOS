@@ -47,6 +47,7 @@ let
     pname = "tufty2350-zeniba-p08-lifecycle";
     MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-p08";
     MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-p08";
+    objectSeed = p07.objects;
 
     passthru = old.passthru // {
       inherit boardSrc cSrc;

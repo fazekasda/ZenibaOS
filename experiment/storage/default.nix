@@ -68,6 +68,7 @@ let
     pname = "tufty2350-zeniba-s02-storage";
     MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-s02";
     MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-s02";
+    objectSeed = p08.objects;
 
     passthru = old.passthru // {
       inherit storageSrc servicePatch tinyusbPatch;

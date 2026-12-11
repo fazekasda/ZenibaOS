@@ -53,6 +53,7 @@ let
     pname = "tufty2350-zeniba-u01-launcher";
     MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-u01";
     MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-u01";
+    objectSeed = s05.objects;
 
     passthru = old.passthru // {
       s05 = s05;
