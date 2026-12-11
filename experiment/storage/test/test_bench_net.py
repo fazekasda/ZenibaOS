@@ -58,8 +58,11 @@ MICROPYTHON = os.environ.get("MICROPYTHON") or shutil.which("micropython")
 # The long saves use the badge bench's 128 KiB, so they outlast the clock
 # offset uncertainty (about one TLS handshake) even on a loaded host, where
 # a 32 KiB save of about 0.2 s stayed undecided against 0.4 to 1 s.
+# A save is proven only if a chunk starts after it, so the transfer, 512
+# chunks in about 15 s, must outlast the first long save. That save ends
+# between 4 and 14 s; a transfer of 8 s ended first in one run of eight.
 OVERLAP = {"saves": 4, "long_saves": 2, "long_bytes": 131072, "op_us": 1000,
-           "net": {"size": 262144, "interval_ms": 30, "first_pause_ms": 0, "chunk": 1024}}
+           "net": {"size": 524288, "interval_ms": 30, "first_pause_ms": 0, "chunk": 1024}}
 # The pause must stay below the P07 service's 15 s idle deadline
 # (zeniba_net.DEFAULT_IDLE_MS): at 15 s exactly, the transfer could time out
 # before the next chunk, depending on when the bench polled. 10 s still
