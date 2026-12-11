@@ -4,10 +4,13 @@
 
   run.py --upy <unix port with _zeniba_disk> --src <boot modules>
          --fakes <fakes> --voltest <experiment/volumes/test> [--log DIR]
+         [--jobs N]
 
 disk_mode.py must print "disk_mode: ok". Each mutant removes one ownership
 rule from a copy of the modules and must make it fail; a pattern that does
 not occur exactly once is an error, so a refactor cannot retire a mutant.
+--jobs runs that many of them at once, each in its own process on its own
+copy of the modules; the results are printed in the order of MUTANTS.
 """
 import argparse
 import os
@@ -15,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -48,18 +52,19 @@ def main():
     for k in ("upy", "src", "fakes", "voltest"):
         ap.add_argument("--" + k, required=True)
     ap.add_argument("--log")
+    ap.add_argument("--jobs", type=int, default=1)
     a = ap.parse_args()
     for k in ("upy", "src", "fakes", "voltest"):
         setattr(a, k, os.path.abspath(getattr(a, k)))
     if a.log:
         os.makedirs(a.log, exist_ok=True)
     failed = []
-    ok, out = run(a, a.src)
-    print(out)
-    print("%s fixture disk_mode" % ("ok  " if ok else "FAIL"))
-    if not ok:
-        failed.append("disk_mode")
-    for label, fname, edits in MUTANTS:
+
+    def fixture_run():
+        ok, out = run(a, a.src)
+        return ok, "%s\n%s fixture disk_mode" % (out, "ok  " if ok else "FAIL"), "disk_mode"
+
+    def mutant_run(label, fname, edits):
         work = tempfile.mkdtemp(prefix="s05-mutant-")
         try:
             msrc = os.path.join(work, "src")
@@ -69,26 +74,30 @@ def main():
                 text = f.read()
             for old, new in edits:
                 if text.count(old) != 1:
-                    print("FAIL mutant %r: pattern found %d times: %r" % (label, text.count(old), old))
-                    failed.append("mutant " + label)
-                    break
+                    return False, "FAIL mutant %r: pattern found %d times: %r" % (
+                        label, text.count(old), old), "mutant " + label
                 text = text.replace(old, new)
-            else:
-                with open(path, "w") as f:
-                    f.write(text)
-                ok, out = run(a, msrc)
-                if a.log:
-                    safe = "".join(c if c.isalnum() else "_" for c in label)
-                    with open(os.path.join(a.log, "mutant_" + safe + ".log"), "w") as f:
-                        f.write(out)
-                fails = [l for l in out.splitlines() if l.startswith("FAIL ")]
-                print("%s mutant %s: %s" % ("FAIL" if ok else "ok  ", label,
-                                            "passed" if ok else "fails (%s)" % (fails[0] if fails else
-                                                                                out.strip().splitlines()[-1:])))
-                if ok:
-                    failed.append("mutant " + label)
+            with open(path, "w") as f:
+                f.write(text)
+            ok, out = run(a, msrc)
         finally:
             shutil.rmtree(work)
+        if a.log:
+            safe = "".join(c if c.isalnum() else "_" for c in label)
+            with open(os.path.join(a.log, "mutant_" + safe + ".log"), "w") as f:
+                f.write(out)
+        fails = [l for l in out.splitlines() if l.startswith("FAIL ")]
+        return not ok, "%s mutant %s: %s" % (
+            "FAIL" if ok else "ok  ", label,
+            "passed" if ok else "fails (%s)" % (fails[0] if fails else out.strip().splitlines()[-1:])), "mutant " + label
+
+    with ThreadPoolExecutor(max(1, a.jobs)) as pool:
+        tasks = [pool.submit(fixture_run)] + [pool.submit(mutant_run, *m) for m in MUTANTS]
+        for task in tasks:
+            good, report, name = task.result()
+            print(report, flush=True)
+            if not good:
+                failed.append(name)
     if failed:
         print("FAILED: " + ", ".join(failed))
         sys.exit(1)

@@ -2,10 +2,8 @@
 #
 # image:     the U01 launcher image plus zeniba_netapi and zeniba_power,
 #            frozen beside zeniba_shell. Nothing else changes.
-# port:      the U01 shell fixtures' unix port (the same build steps as
-#            experiment/launcher/default.nix), built once and reused by
-#            every fixture run.
-# hostTests: run.py from experiment/launcher/test with test/refapps.py and
+# hostTests: on the U01 shell fixtures' unix port (experiment/unix-ports.nix),
+#            run.py from experiment/launcher/test with test/refapps.py and
 #            test/refapps_mutants.py, with apps/clock and apps/minutely in <src>/apps.
 # check:     audit.py against the U01 image.
 #
@@ -19,6 +17,7 @@
 let
   inherit (pkgs) lib;
   fs = lib.fileset;
+  ports = import ../unix-ports.nix { inherit pkgs rust reference; };
   u01 = launcher.image;
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
   # The modules this task freezes into the image.
@@ -52,54 +51,6 @@ let
       description = "The U01 launcher image with the U04 network facade, screen off and sleep";
     };
   });
-
-  port = pkgs.stdenv.mkDerivation {
-    name = "zeniba-shell-unix-port";
-    src = fs.toSource {
-      root = ../..;
-      fileset = fs.unions [
-        ../launcher/test/unix-variant
-        ../launcher/test/unix
-        ../netconfig/c/vfs-fat-close-invalidates.patch
-        ../../firmware/Cargo.toml
-        ../../firmware/Cargo.lock
-        ../../firmware/src
-        ../../firmware/storage/zeniba_layout.h
-        ../../firmware/storage/zeniba_flash.h
-        ../../firmware/usbdisk
-        ../../firmware/runtime/zeniba_supervisor.h
-        ../../firmware/runtime/zeniba_loader.c
-        ../../firmware/runtime/zeniba_loader.h
-        ../../firmware/runtime/tests/unix/zeniba
-      ];
-    };
-    nativeBuildInputs = [
-      pkgs.python3
-      rust
-    ];
-    dontConfigure = true;
-    buildPhase = ''
-      runHook preBuild
-      export CARGO_HOME="$TMPDIR/cargo-home"
-      cargo build --offline --locked --release --features vm --manifest-path firmware/Cargo.toml \
-        --target-dir "$TMPDIR/target" > build-log 2>&1 || { cat build-log; exit 1; }
-      cp -R --no-preserve=mode ${reference.sources.micropython} mp
-      cp -R experiment/launcher/test/unix-variant mp/ports/unix/variants/zeniba-shell
-      patch -d mp -p1 --forward --no-backup-if-mismatch < experiment/netconfig/c/vfs-fat-close-invalidates.patch
-      mods=$(mktemp -d "$TMPDIR/mods.XXXXXX")
-      ln -s "$PWD/firmware/runtime/tests/unix/zeniba" "$mods/zeniba"
-      ln -s "$PWD/firmware/usbdisk/tests/unix/zdisk" "$mods/zdisk"
-      ln -s "$PWD/experiment/launcher/test/unix/zsv" "$mods/zsv"
-      make -C mp/mpy-cross -j"$NIX_BUILD_CORES" >> build-log 2>&1 || { cat build-log; exit 1; }
-      make -C mp/ports/unix -j"$NIX_BUILD_CORES" VARIANT=zeniba-shell USER_C_MODULES="$mods" \
-        ZENIBA_RUNTIME_DIR="$PWD/firmware/runtime" ZENIBA_SV_LIB="$TMPDIR/target/release/libzenibaos.a" \
-        >> build-log 2>&1 || { cat build-log; exit 1; }
-      runHook postBuild
-    '';
-    installPhase = ''
-      install -Dm755 mp/ports/unix/build-zeniba-shell/micropython "$out/bin/micropython"
-    '';
-  };
 
   hostTests = pkgs.stdenv.mkDerivation {
     name = "refapps-host-tests";
@@ -162,10 +113,10 @@ let
       for pair in refapps:refapps_mutants; do
         fixture=''${pair%%:*}
         status=0
-        python3 -I experiment/launcher/test/run.py --upy ${port}/bin/micropython \
+        python3 -I experiment/launcher/test/run.py --upy ${ports.shell}/bin/micropython \
           --src "$src" --fakes "$fakes" --harness experiment/volumes/test \
           --fixture "experiment/refapps/test/$fixture.py" --mutants "experiment/refapps/test/''${pair#*:}.py" \
-          --log "logs/$fixture" > "$fixture-log" 2>&1 || status=$?
+          --log "logs/$fixture" --jobs "$NIX_BUILD_CORES" > "$fixture-log" 2>&1 || status=$?
         cat "$fixture-log"
         cat "$fixture-log" >> test-log
         [ "$status" -eq 0 ]
@@ -201,5 +152,5 @@ let
       '';
 in
 {
-  inherit image port hostTests check;
+  inherit image hostTests check;
 }

@@ -6,6 +6,7 @@
          patch> --src <S06, S03, S02 and P07 modules>
          --fakes <fake rp2.py, zeniba_p08.py, _zeniba_flash.py>
          --fixture <tools/paced-fixture/fixture.py> [--log DIR] [--only NAME ...]
+         [--jobs N]
 
 --upy is built with experiment/netconfig/c/vfs-fat-close-invalidates.patch
 applied, as the image is. wifi_deferred_close runs on it and, as a control,
@@ -16,14 +17,19 @@ with this directory as working directory.
 
 wifi_network.py needs two P06 servers for the fixture host on one port: one
 on 127.0.0.1 for simulated network A and one on 127.0.0.2 for network B.
-This runner starts them with throwaway certificates, then checks each
-request the fixture announced against the server logs: exactly one request
-on the expected network's server, none on the other, the expected digest
-for a completed one and no repeat anywhere.
+This runner starts a pair with throwaway certificates for each run of it,
+so no run sees another's requests. It then checks each request the fixture
+announced against the server logs: exactly one request on the expected
+network's server, none on the other, the expected digest for a completed one
+and no repeat anywhere.
 
 Every fixture's output and every server log is scanned for the synthetic
 SSIDs and keys. Each mutant removes one safeguard from a copy of the sources
 and must make its fixture fail. Exit status 0 only if everything passes.
+
+--jobs runs that many fixtures and mutants at once; the results are printed
+in the order of the tables below. The wait for a wifi_network run is the
+servers' pacing, so those runs overlap even on one core.
 """
 import argparse
 import json
@@ -33,7 +39,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURES = ("wifi_storage", "wifi_boot", "wifi_network", "wifi_deferred_close")
@@ -93,16 +101,26 @@ MUTANTS = (
 class Servers:
     """Two P06 servers on one port, one per simulated network."""
 
-    def __init__(self, fixture, workdir):
+    # One pair starts at a time: the port is free until its servers listen.
+    starting = threading.Lock()
+
+    def __init__(self, fixture, state, workdir):
         self.fixture = fixture
         self.work = workdir
-        self.state = os.path.join(workdir, "state")
+        self.state = state
         self.procs = []
         self.logs = {}
 
     def start(self):
-        subprocess.run([sys.executable, self.fixture, "certs", "--state-dir", self.state, "--hostname", HOST],
-                       check=True, capture_output=True)
+        try:
+            with self.starting:
+                self._start()
+        except BaseException:
+            self.stop()
+            raise
+        return self
+
+    def _start(self):
         for _ in range(20):
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
@@ -128,7 +146,6 @@ class Servers:
                 if time.monotonic() > deadline:
                     raise RuntimeError("P06 server did not start")
                 time.sleep(0.05)
-        return self
 
     def events(self, net):
         with open(self.logs[net]) as f:
@@ -178,7 +195,7 @@ def leaks(text):
     return [s for s in SECRETS if s in text]
 
 
-def run(a, src, name, servers, run_id, control=False):
+def run_fixture(a, src, name, servers, run_id, control=False):
     upy = a.control_upy if control else a.upy
     cmd = [upy, "-X", "heapsize=96M", os.path.join(HERE, name + ".py"), src, a.fakes]
     if name == "wifi_network":
@@ -200,6 +217,27 @@ def run(a, src, name, servers, run_id, control=False):
     return ok, out + "".join("\n" + l for l in extra)
 
 
+def run(a, src, name, run_id, control=False):
+    """One run of a fixture. Returns whether it passed, its output and the
+    logs of the servers it had, if any."""
+    if name != "wifi_network":
+        return run_fixture(a, src, name, None, run_id, control) + ({},)
+    work = tempfile.mkdtemp(prefix="s06-servers-")
+    try:
+        servers = Servers(a.fixture, a.state, work).start()
+        try:
+            ok, out = run_fixture(a, src, name, servers, run_id, control)
+        finally:
+            servers.stop()
+        logs = {}
+        for net, log in servers.logs.items():
+            with open(log) as f:
+                logs[net] = f.read()
+        return ok, out, logs
+    finally:
+        shutil.rmtree(work)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--upy", required=True)
@@ -209,6 +247,7 @@ def main():
     ap.add_argument("--fixture", required=True)
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--log")
+    ap.add_argument("--jobs", type=int, default=1)
     a = ap.parse_args()
     a.upy, a.control_upy, a.src, a.fakes, a.fixture = (
         os.path.abspath(x) for x in (a.upy, a.control_upy, a.src, a.fakes, a.fixture))
@@ -222,10 +261,7 @@ def main():
     if a.log:
         a.log = os.path.abspath(a.log)
         os.makedirs(a.log, exist_ok=True)
-    work = tempfile.mkdtemp(prefix="s06-")
-    servers = Servers(a.fixture, work).start()
     failed = []
-    counter = [0]
 
     def save(name, out):
         if a.log:
@@ -233,67 +269,82 @@ def main():
             with open(os.path.join(a.log, safe + ".log"), "w") as f:
                 f.write(out)
 
-    def run_id():
-        counter[0] += 1
-        return "s06-%x-%d" % (os.getpid(), counter[0])
-
-    try:
-        for name in FIXTURES:
-            if a.only and name not in a.only:
-                continue
-            ok, out = run(a, a.src, name, servers, run_id())
-            save(name, out)
-            print(out)
-            print("%s fixture %s" % ("ok  " if ok else "FAIL", name))
-            if not ok:
-                failed.append(name)
-            if name == "wifi_deferred_close":
-                ok, out = run(a, a.src, name, servers, run_id(), control=True)
-                save(name + " control", out)
-                print(out)
-                print("%s control %s on the unpatched port" % ("ok  " if ok else "FAIL", name))
-                if not ok:
-                    failed.append(name + " control")
-        for label, fixture, fname, edits in MUTANTS:
-            if a.only and fixture not in a.only:
-                continue
-            mwork = tempfile.mkdtemp(prefix="s06-mutant-")
-            try:
-                msrc = os.path.join(mwork, "src")
-                shutil.copytree(a.src, msrc)
-                path = os.path.join(msrc, fname)
-                with open(path) as f:
-                    text = f.read()
-                for old, new in edits:
-                    if text.count(old) != 1:
-                        print("FAIL mutant %r: pattern found %d times: %r" % (label, text.count(old), old))
-                        failed.append("mutant " + label)
-                        break
-                    text = text.replace(old, new)
-                else:
-                    with open(path, "w") as f:
-                        f.write(text)
-                    ok, out = run(a, msrc, fixture, servers, run_id())
-                    save("mutant " + label, out)
-                    fails = [l for l in out.splitlines() if l.startswith("FAIL ")]
-                    print("%s mutant %s: %s %s" % ("FAIL" if ok else "ok  ", label, fixture,
-                                                   "passed" if ok else "fails (%s)" % (
-                                                       fails[0] if fails else out.strip().splitlines()[-1:])))
-                    if ok:
-                        failed.append("mutant " + label)
-            finally:
-                shutil.rmtree(mwork)
-    finally:
-        servers.stop()
-        for net, log in servers.logs.items():
-            with open(log) as f:
-                text = f.read()
+    def save_servers(name, logs):
+        """Keeps the server logs. Returns a report line and a failure for
+        each one that names a synthetic credential."""
+        lines, names = [], []
+        for net, text in logs.items():
             if leaks(text):
-                print("FAIL server log %s contains synthetic credentials" % net)
-                failed.append("server log " + net)
+                lines.append("FAIL server log %s of %s contains synthetic credentials" % (net, name))
+                names.append("server log %s of %s" % (net, name))
             if a.log:
-                shutil.copy(log, os.path.join(a.log, "server-%s.jsonl" % net))
-        shutil.rmtree(work)
+                safe = "".join(c if c.isalnum() else "_" for c in name)
+                with open(os.path.join(a.log, "%s-server-%s.jsonl" % (safe, net)), "w") as f:
+                    f.write(text)
+        return lines, names
+
+    # Each task returns its report lines and the names of what failed.
+    def fixture_run(run_id, name, control):
+        ok, out, logs = run(a, a.src, name, run_id, control)
+        label = name + (" control" if control else "")
+        save(label, out)
+        lines, names = save_servers(label, logs)
+        what = "control %s on the unpatched port" % name if control else "fixture " + name
+        return [out, "%s %s" % ("ok  " if ok else "FAIL", what)] + lines, ([] if ok else [label]) + names
+
+    def mutant_run(run_id, label, fixture, fname, edits):
+        name = "mutant " + label
+        mwork = tempfile.mkdtemp(prefix="s06-mutant-")
+        try:
+            msrc = os.path.join(mwork, "src")
+            shutil.copytree(a.src, msrc)
+            path = os.path.join(msrc, fname)
+            with open(path) as f:
+                text = f.read()
+            for old, new in edits:
+                if text.count(old) != 1:
+                    return ["FAIL mutant %r: pattern found %d times: %r" % (label, text.count(old), old)], [name]
+                text = text.replace(old, new)
+            with open(path, "w") as f:
+                f.write(text)
+            ok, out, logs = run(a, msrc, fixture, run_id)
+        finally:
+            shutil.rmtree(mwork)
+        save(name, out)
+        lines, names = save_servers(name, logs)
+        fails = [l for l in out.splitlines() if l.startswith("FAIL ")]
+        return ["%s mutant %s: %s %s" % ("FAIL" if ok else "ok  ", label, fixture,
+                                         "passed" if ok else "fails (%s)" % (
+                                             fails[0] if fails else out.strip().splitlines()[-1:]))] + lines, (
+            [name] if ok else []) + names
+
+    state = tempfile.mkdtemp(prefix="s06-state-")
+    try:
+        a.state = os.path.join(state, "state")
+        subprocess.run([sys.executable, a.fixture, "certs", "--state-dir", a.state, "--hostname", HOST],
+                       check=True, capture_output=True)
+        with ThreadPoolExecutor(max(1, a.jobs)) as pool:
+            tasks = []
+
+            def submit(fn, *args):
+                tasks.append(pool.submit(fn, "s06-%x-%d" % (os.getpid(), len(tasks) + 1), *args))
+
+            for name in FIXTURES:
+                if a.only and name not in a.only:
+                    continue
+                submit(fixture_run, name, False)
+                if name == "wifi_deferred_close":
+                    submit(fixture_run, name, True)
+            for mutant in MUTANTS:
+                if a.only and mutant[1] not in a.only:
+                    continue
+                submit(mutant_run, *mutant)
+            for task in tasks:
+                lines, names = task.result()
+                print("\n".join(lines), flush=True)
+                failed += names
+    finally:
+        shutil.rmtree(state)
     if failed:
         print("FAILED: " + ", ".join(failed))
         sys.exit(1)

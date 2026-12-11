@@ -25,6 +25,7 @@
 let
   inherit (pkgs) lib;
   fs = lib.fileset;
+  ports = import ../unix-ports.nix { inherit pkgs reference; };
   s03 = volumes.image;
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
   # Applied with `patch -p1` inside the pinned micropython tree, by the image
@@ -94,9 +95,6 @@ let
     };
   });
 
-  # The pinned tree with its submodules, so the unix port builds mbedTLS.
-  mpTree = "${reference.buildRoot}/micropython";
-
   hostTests = pkgs.stdenv.mkDerivation {
     name = "netconfig-tests";
     src = fs.toSource {
@@ -104,8 +102,7 @@ let
       fileset = fs.unions [
         ./main.py
         ./zeniba_wifi.py
-        ./c
-        ./test
+        (fs.difference ./test ./test/unix-variant)
         ../volumes/_boot_fat.py
         ../volumes/zeniba_volumes.py
         ../volumes/zeniba_settings.py
@@ -130,15 +127,6 @@ let
     dontConfigure = true;
     buildPhase = ''
       runHook preBuild
-      cp -R --no-preserve=mode ${mpTree} mp
-      cp -R experiment/netconfig/test/unix-variant mp/ports/unix/variants/zeniba-netcfg
-      make -C mp/mpy-cross -j"$NIX_BUILD_CORES" > build-log 2>&1 || { cat build-log; exit 1; }
-      # The control: the pinned FAT driver as S03 and earlier images have it.
-      make -C mp/ports/unix -j"$NIX_BUILD_CORES" VARIANT=zeniba-netcfg BUILD=build-control >> build-log 2>&1 \
-        || { cat build-log; exit 1; }
-      # The port the fixtures run on carries the image's patch.
-      patch -d mp -p1 --forward --no-backup-if-mismatch < experiment/netconfig/c/vfs-fat-close-invalidates.patch
-      make -C mp/ports/unix -j"$NIX_BUILD_CORES" VARIANT=zeniba-netcfg >> build-log 2>&1 || { cat build-log; exit 1; }
       src=$(mktemp -d "$TMPDIR/src.XXXXXX")
       fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
       tests=$(mktemp -d "$TMPDIR/tests.XXXXXX")
@@ -154,9 +142,10 @@ let
         experiment/volumes/test/fake/shadowlog.py "$fakes/"
       cp experiment/netconfig/test/*.py experiment/volumes/test/s03_harness.py "$tests/"
       status=0
-      python3 -I "$tests/run.py" --upy mp/ports/unix/build-zeniba-netcfg/micropython \
-        --control-upy mp/ports/unix/build-control/micropython \
-        --src "$src" --fakes "$fakes" --fixture tools/paced-fixture/fixture.py --log logs > test-log 2>&1 || status=$?
+      python3 -I "$tests/run.py" --upy ${ports.netcfg}/bin/micropython \
+        --control-upy ${ports.netcfgControl}/bin/micropython \
+        --src "$src" --fakes "$fakes" --fixture tools/paced-fixture/fixture.py --log logs \
+        --jobs "$NIX_BUILD_CORES" > test-log 2>&1 || status=$?
       cat test-log
       [ "$status" -eq 0 ]
       for t in wifi_storage wifi_boot wifi_network wifi_deferred_close; do

@@ -7,6 +7,7 @@ code on both sides of the cable.
   session.py --upy <unix port with _zeniba_disk> --src <boot modules>
              --fakes <fake rp2, _zeniba_flash> --voltest <S03 test dir>
              --host-disk <host_disk binary> --work <scratch dir>
+             [--jobs N]
 
 The badge side alternates two programs over one flash image:
 
@@ -23,6 +24,10 @@ disk through READ10 ("dump"), edits that view with those tools, and writes
 back every 4 KiB block they changed as WRITE10 commands of up to 32 blocks,
 in ascending block order as a writeback queue sends them (or data first, for
 the interruption sweep), then SYNCHRONIZE CACHE and the eject.
+
+The sweep's cuts are independent: each starts from a copy of the same flash
+image. --jobs runs that many at once, each in its own scratch directory, and
+prints their checks in sweep order.
 """
 import argparse
 import hashlib
@@ -32,6 +37,9 @@ import random
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 BLOCK = 4096
 PUBLIC_BYTES = 0xC00000
@@ -40,19 +48,33 @@ MAX_RUN = 32
 
 failures = []
 checks = [0]
+# Set in a sweep worker: what one cut prints and fails, for the main thread
+# to report in order.
+cut_report = threading.local()
+
+
+def say(text):
+    lines = getattr(cut_report, "lines", None)
+    if lines is None:
+        print(text, flush=True)
+    else:
+        lines.append(text)
 
 
 def check(cond, msg):
+    say(("ok   " if cond else "FAIL ") + msg)
+    if getattr(cut_report, "lines", None) is not None:
+        cut_report.checks.append((bool(cond), msg))
+        return
     checks[0] += 1
-    print(("ok   " if cond else "FAIL ") + msg, flush=True)
     if not cond:
         failures.append(msg)
 
 
 class Session:
-    def __init__(self, a):
+    def __init__(self, a, work):
         self.a = a
-        self.work = a.work
+        self.work = work
         os.makedirs(self.work, exist_ok=True)
         self.image = os.path.join(self.work, "flash.img")
         self.payload = os.path.join(self.work, "payload.bin")
@@ -68,7 +90,7 @@ class Session:
         for line in p.stdout.splitlines():
             if line.startswith("RESULT "):
                 return json.loads(line[7:])
-        print(p.stdout + p.stderr)
+        say(p.stdout + p.stderr)
         raise RuntimeError("fw_step %s failed" % step)
 
     def device(self, lines):
@@ -78,7 +100,7 @@ class Session:
         p = subprocess.run([self.a.host_disk, "replay", self.image, script], capture_output=True, text=True,
                            timeout=600)
         if p.returncode != 0:
-            print(p.stdout + p.stderr)
+            say(p.stdout + p.stderr)
             raise RuntimeError("host_disk replay failed")
         return p.stdout.splitlines()
 
@@ -164,10 +186,11 @@ def main():
     for k in ("upy", "src", "fakes", "voltest", "host_disk", "work"):
         ap.add_argument("--" + k.replace("_", "-"), dest=k, required=True)
     ap.add_argument("--sweep-step", type=int, default=1, help="test every n-th cut point")
+    ap.add_argument("--jobs", type=int, default=1, help="cut points to test at once")
     a = ap.parse_args()
     for k in ("upy", "src", "fakes", "voltest", "host_disk", "work"):
         setattr(a, k, os.path.abspath(getattr(a, k)))
-    s = Session(a)
+    s = Session(a, a.work)
     w = s.work
     rnd = random.Random(5005)
 
@@ -204,21 +227,21 @@ def main():
         for k, (dest, _) in spec.items():
             s.tool("mcopy", "-o", "-i", view, os.path.join(w, prefix + k), "::/" + dest)
 
-    def boot_ok(label, want, sel=True):
+    def boot_ok(label, want, sel=True, s=s):
         r = s.fw("normal", *names)
         check(r["public"] == "mounted" and not r["needs_recovery"],
               "%s: normal boot mounts the public volume (%s, %s)" % (label, r["public"], r["public_reason"]))
         ok = all(r["files"].get(k) == v for k, v in want.items())
         check(ok, "%s: every copied file reads back with its SHA-256 on the badge" % label)
         if not ok:
-            print(json.dumps(r["files"], indent=1))
+            say(json.dumps(r["files"], indent=1))
         check(r["private_sha256"] == private0, "%s: private partition byte-identical" % label)
         if sel:
             check(r["selection"] == ["clock", "ticker", "saved"], "%s: saved selection loads (%r)" % (label, r["selection"]))
         check(r["state"] == 0, "%s: firmware owns the partition again" % label)
         return r
 
-    def disk_boot(label, via="request"):
+    def disk_boot(label, via="request", s=s):
         r = s.fw(via)
         check(r["disk_requests"] == 1, "%s: %s asks for a disk-mode reset" % (label, via))
         r = s.fw("disk")
@@ -274,46 +297,70 @@ def main():
     s.host_view(view0)
     shutil.copy(view0, edit)
     copy(edit, files2, prefix="v2-")
+
+    def cut_point(order, runs, new, k, torn):
+        """One interrupted copy and its repair, on a session of its own.
+        Returns the outcome."""
+        label = "%s cut %d%s" % (order, k, "h" if torn else "")
+        with tempfile.TemporaryDirectory(prefix="cut-", dir=w) as work:
+            c = Session(a, work)
+            shutil.copy(base, c.image)
+            c.send(runs, new, cut=k, torn=torn)
+            r = c.fw("normal", *names)
+            check(r["private_sha256"] == private0, "%s: private partition byte-identical" % label)
+            check(r["selection"] == ["clock", "ticker", "saved"], "%s: saved selection loads" % label)
+            if r["needs_recovery"]:
+                kind = r["public"]
+            else:
+                states = []
+                for dest in want2:
+                    got = r["files"].get(dest)
+                    states.append("new" if got == want2[dest] else "old" if got == want1.get(dest)
+                                  else "missing" if got == "errno 2" else "bad")
+                kind = "mounted:" + "".join(x[0] for x in states)
+            # Repair: back to disk mode (recovery's d when the volume is
+            # unusable, the launcher's request otherwise), then the host
+            # checks the volume, or formats it if it does not mount, and
+            # copies the files again.
+            disk_boot(label, via="recover" if r["needs_recovery"] else "request", s=c)
+            cview, fixed = os.path.join(work, "view.img"), os.path.join(work, "fixed.img")
+            c.host_view(cview)
+            shutil.copy(cview, fixed)
+            fsck = c.tool("fsck.fat", "-a", "-w", fixed)
+            if r["needs_recovery"] or fsck.returncode not in (0, 1):
+                c.tool("mkfs.fat", "-S", "4096", "-n", "ZENIBA", fixed)
+                copy(fixed, files2, prefix="v2-")
+            else:
+                copy(fixed, files2, prefix="v2-")
+            fruns, fnew = c.runs(cview, fixed)
+            eject_ok(c.send(fruns, fnew), label + " repair")
+            boot_ok(label + " repaired", want2, s=c)
+        return "%d%s:%s" % (k, "h" if torn else "", kind)
+
+    def reported(*args):
+        """cut_point() in a worker: its outcome, or the exception that ended
+        it, with what it printed and checked."""
+        cut_report.lines, cut_report.checks = [], []
+        try:
+            return cut_point(*args), None, cut_report.lines, cut_report.checks
+        except Exception as e:  # noqa: BLE001 - raised again in sweep order
+            return None, e, cut_report.lines, cut_report.checks
+
     outcomes = {}
-    for order in ("ascending", "data-first"):
-        runs, new = s.runs(view0, edit, order)
-        total = sum(n for _, n in runs)
-        print("   %s: %d WRITE10 commands, %d blocks" % (order, len(runs), total))
-        for k in range(0, total, a.sweep_step):
-            for torn in (False, True):
-                label = "%s cut %d%s" % (order, k, "h" if torn else "")
-                shutil.copy(base, s.image)
-                s.send(runs, new, cut=k, torn=torn)
-                r = s.fw("normal", *names)
-                check(r["private_sha256"] == private0, "%s: private partition byte-identical" % label)
-                check(r["selection"] == ["clock", "ticker", "saved"], "%s: saved selection loads" % label)
-                if r["needs_recovery"]:
-                    kind = r["public"]
-                else:
-                    states = []
-                    for dest in want2:
-                        got = r["files"].get(dest)
-                        states.append("new" if got == want2[dest] else "old" if got == want1.get(dest)
-                                      else "missing" if got == "errno 2" else "bad")
-                    kind = "mounted:" + "".join(x[0] for x in states)
-                outcomes.setdefault(order, []).append("%d%s:%s" % (k, "h" if torn else "", kind))
-                # Repair: back to disk mode (recovery's d when the volume is
-                # unusable, the launcher's request otherwise), then the host
-                # checks the volume, or formats it if it does not mount, and
-                # copies the files again.
-                disk_boot(label, via="recover" if r["needs_recovery"] else "request")
-                s.host_view(view)
-                fixed = os.path.join(w, "fixed.img")
-                shutil.copy(view, fixed)
-                fsck = s.tool("fsck.fat", "-a", "-w", fixed)
-                if r["needs_recovery"] or fsck.returncode not in (0, 1):
-                    s.tool("mkfs.fat", "-S", "4096", "-n", "ZENIBA", fixed)
-                    copy(fixed, files2, prefix="v2-")
-                else:
-                    copy(fixed, files2, prefix="v2-")
-                fruns, fnew = s.runs(view, fixed)
-                eject_ok(s.send(fruns, fnew), label + " repair")
-                boot_ok(label + " repaired", want2)
+    with ThreadPoolExecutor(max(1, a.jobs)) as pool:
+        for order in ("ascending", "data-first"):
+            runs, new = s.runs(view0, edit, order)
+            total = sum(n for _, n in runs)
+            print("   %s: %d WRITE10 commands, %d blocks" % (order, len(runs), total))
+            for outcome, error, lines, made in pool.map(
+                    lambda cut: reported(order, runs, new, *cut),
+                    [(k, torn) for k in range(0, total, a.sweep_step) for torn in (False, True)]):
+                print("\n".join(lines), flush=True)
+                checks[0] += len(made)
+                failures.extend(msg for good, msg in made if not good)
+                if error is not None:
+                    raise error
+                outcomes.setdefault(order, []).append(outcome)
     for order, items in outcomes.items():
         print("   %s outcomes (k: blocks written before the cut, h: next block left erased;"
               " mounted:<per file o/n/m/b> = old, new, missing or bad content):" % order)

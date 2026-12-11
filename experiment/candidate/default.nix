@@ -7,7 +7,7 @@
 #            The reference apps are not frozen: a wearer installs them from
 #            apps/ over USB, so the check records their digests instead.
 # hostTests: run.py from experiment/launcher/test with test/candidate.py and
-#            test/candidate_mutants.py on U04's unix port: every extension
+#            test/candidate_mutants.py on U01's unix port: every extension
 #            attached together, apps/clock and apps/minutely in <src>/apps,
 #            and the wearer workflow from install to repair.
 # check:     audit.py against the U01 image and the U02, U03 and U04 images.
@@ -136,10 +136,10 @@ let
       for pair in candidate:candidate_mutants; do
         fixture=''${pair%%:*}
         status=0
-        python3 -I experiment/launcher/test/run.py --upy ${refapps.port}/bin/micropython \
+        python3 -I experiment/launcher/test/run.py --upy ${launcher.port}/bin/micropython \
           --src "$src" --fakes "$fakes" --harness experiment/volumes/test \
           --fixture "experiment/candidate/test/$fixture.py" --mutants "experiment/candidate/test/''${pair#*:}.py" \
-          --log "logs/$fixture" > "$fixture-log" 2>&1 || status=$?
+          --log "logs/$fixture" --jobs "$NIX_BUILD_CORES" > "$fixture-log" 2>&1 || status=$?
         cat "$fixture-log"
         cat "$fixture-log" >> test-log
         [ "$status" -eq 0 ]

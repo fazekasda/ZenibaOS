@@ -52,7 +52,7 @@ nix build .#checks.x86_64-linux.tufty2350-p05-experiment
 nix build .#checks.x86_64-linux.runtime-host-loader
 ```
 
-`runtime-host-loader` builds the MicroPython unix port from the pinned source with every import routed through the loader. The [loader notes](docs/instance-loader.md) describe the interfaces and the bench procedure. The same build runs the guest IPC module, and `runtime-host-abi` runs its table against the supervisor. The [IPC notes](docs/ipc.md) are the author reference.
+`runtime-host-loader` runs on a build of the MicroPython unix port from the pinned source with every import routed through the loader. The [loader notes](docs/instance-loader.md) describe the interfaces and the bench procedure. The same build runs the guest IPC module, and `runtime-host-abi` runs its table against the supervisor. The [IPC notes](docs/ipc.md) are the author reference.
 
 The board services for the lifecycle experiment have their own bench image and host tests. `nix build .#tufty2350-boardtest` builds the image, and `nix flake check` runs the `board-services-tests` and `tufty2350-boardtest` checks. The [board services notes](docs/board-services.md) list the interfaces, the hardware they claim and the bench steps.
 
@@ -73,6 +73,12 @@ The launcher, boot order and recovery screens (task U01) combine S04, S05 and S0
 The process manager (task U02), the settings and file browser (task U03) and the reference apps with screen off and sleep (task U04) are shell extensions: frozen modules that the U01 shell attaches without changing `zeniba_shell.py`. Each has its own image and checks, `nix build .#tufty2350-u02-procman`, `.#tufty2350-u03-settings` and `.#tufty2350-u04-refapps`, and `nix flake check` runs `procman-host-tests`, `setup-host-tests`, `refapps-host-tests` and the three image audits. Their notes are [process manager and Home](docs/process-manager.md), [settings and file browser](docs/settings-files.md) and [reference apps and power states](docs/reference-apps.md). The reference apps themselves live under `apps/`, ready to copy to a badge.
 
 The V1 candidate (task U05) freezes all five extensions into the U01 image. `nix build .#tufty2350-v1-candidate` builds it, and `nix flake check` runs `candidate-host-tests`, which walks the wearer workflow from install to repair with every extension attached, and the `tufty2350-v1-candidate` audit. The [V1 qualification](docs/v1-qualification.md) identifies the candidate and lists the open hardware gates, the [V1 bench procedure](docs/v1-bench.md) describes the deferred badge runs, and the [app author guide](docs/author-guide.md) is the reference for writing apps.
+
+### Host test ports and runners
+
+[`experiment/unix-ports.nix`](experiment/unix-ports.nix) builds every configuration of the pinned unix port that the host checks run on, each as one derivation that all its checks share. A check that needs another variant, patch or C module gets its own entry there. Do not change an entry that other checks use.
+
+The fixture runners take `--jobs N` and run that many fixtures and mutants at once, each in its own process with its own copy of the modules. They print the results in the order of their tables. The derivations pass `NIX_BUILD_CORES`, so `nix build --cores N` sets the limit. A runner must give each run its own scratch files and ports, and a test that measures real time must stay reliable on a loaded machine or run alone.
 
 ### Adding a shell extension
 
