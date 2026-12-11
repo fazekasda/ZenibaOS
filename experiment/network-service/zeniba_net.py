@@ -340,8 +340,9 @@ class Service:
         up = self.port.link_up()
         if self.link == LINK_JOINING:
             if up:
-                self._set_link(LINK_UP)
+                # Before _set_link(), which restarts link_since.
                 self.join_ms = self.port.ticks_diff(now, self.link_since)
+                self._set_link(LINK_UP)
             elif self.port.ticks_diff(self.join_deadline, now) <= 0 or self.port.join_failed():
                 self.port.leave()
                 self._set_link(LINK_FAILED)

@@ -6,16 +6,16 @@ No hardware operation was performed for U05: no badge was flashed, run or measur
 
 ## The candidate
 
-The candidate is identified by its UF2 SHA-256 below. It was rebuilt on 10 December 2026 from commit `3e4b897`, which adds the hardware fixes HF1 to HF6 from the bench sessions ([hardware fixes](v1-hardware-fixes.md)); the audit records the image digest, and it matches the value below.
+The candidate is identified by its UF2 SHA-256 below. It was rebuilt on 10 December 2026 from commit `d4468c9`, which adds the hardware fixes HF1 to HF7 from the bench sessions ([hardware fixes](v1-hardware-fixes.md)); the audit records the image digest, and it matches the value below.
 
 | Item | Value |
 | --- | --- |
 | Package | `tufty2350-v1-candidate` |
-| UF2 sha256 | `3a0ba78203ba54ed2962b008a45fb75d4107becdf76d4d530a06b6b5b673d783` |
+| UF2 sha256 | `6107cc7b4bde6e16cca966e92d2dea4d395679fd561350f45de64e7825757667` |
 | UF2 size | 3,165,184 bytes |
 | Board name string | `Pimoroni Tufty 2350 (ZenibaOS V1 candidate)` |
 | `zeniba_shell.py` sha256 | `5e0d94bfc8d25aad87997999ccdbfcf1bcc7c566f709d1b2efe200f39a5f727f` |
-| U01 base image sha256 | `e984b0d6ff7d481e1f632444b8012b411287ebd317527635fb1db0673ad29018` |
+| U01 base image sha256 | `fc90ecce943f5bef2cbc9987d342fe7e64b83348e96bbf8d7a8a83e04f4650c9` |
 | Frozen extension `zeniba_procman` (U02) | `experiment/procman/zeniba_procman.py` |
 | Frozen extension `zeniba_prefs` (U03) | `experiment/setup/zeniba_prefs.py` |
 | Frozen extension `zeniba_files` (U03) | `experiment/setup/zeniba_files.py` |

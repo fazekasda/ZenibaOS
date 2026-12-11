@@ -505,6 +505,31 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(t2.result(), (zn.ERR_LINK, zn.LINK_LOST))
         self.assertEqual(len(port.conns), 1)
 
+    def test_join_time_is_measured(self):
+        # HF7: the time from join() to the poll that finds the link up, also
+        # when a millisecond passes inside that poll.
+        for tick in (0, 1):
+            port, sv, svc = make()
+            port.up = False
+            svc.join(timeout_ms=10000)
+            start = port.now
+            port.now = start + 2100
+            svc.poll()
+            self.assertEqual(svc.link, zn.LINK_JOINING)
+            port.now = start + 2340
+            port.up = True
+            ticks_ms = port.ticks_ms
+
+            def late(ticks=ticks_ms, calls=[0]):
+                calls[0] += 1
+                return ticks() + (tick if calls[0] > 1 else 0)
+
+            port.ticks_ms = late
+            svc.poll()
+            port.ticks_ms = ticks_ms
+            self.assertEqual(svc.link, zn.LINK_UP)
+            self.assertEqual(svc.join_ms, 2340)
+
     def test_join_timeout(self):
         port, sv, svc = make()
         port.up = False

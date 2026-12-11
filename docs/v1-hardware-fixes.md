@@ -1,6 +1,6 @@
 # Fixes for the V1 hardware findings
 
-[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found two more, HF5 and HF6. Both are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix.
+[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service.
 
 Each task below follows the shape of the [implementation plan](v1-implementation-plan.md): one reviewable PR, host tests that fail before the change and pass after it, and the hardware steps that must pass again on the rebuilt image. HF1 to HF3 block hardware gates; HF4 is legibility. They touch different files and can land in any order.
 
@@ -105,6 +105,16 @@ The display's TE interrupt also had the order problem of HF1: after a soft reset
 
 **Hardware re-check.** The panel stays lit through the three soft runs of P08, and H3.11 reads the slice's enable bit after a soft reset.
 
+## HF7 · The Wi-Fi join time is measured
+
+**Defect.** Found in session 2. `Service._poll_link()` in `experiment/network-service/zeniba_net.py` set the link up and then computed `join_ms` from `link_since`, which setting the link had just restarted. The join time was therefore always 0 ms, or -1 ms when a millisecond passed inside that poll. P08's correlator requires a non-negative value (`run-metrics`), so the cold run passed 55 of 55 checks on the badge and then failed the correlation with 64 of 65.
+
+**Change.** Compute `join_ms` before `_set_link(LINK_UP)`.
+
+**Host test.** `test_join_time_is_measured` in `experiment/network-service/test/test_service.py`: a join that takes 2,340 ms must report 2,340, also when the clock ticks inside the poll. It reported 0 before.
+
+**Hardware re-check.** The four P08 runs report a plausible `join_ms`, and the cold run reaches `CORRELATE PASS`.
+
 ## Procedure and bench fixes already made
 
 These came out of session 1 and are already on the `v1/hw-validation` branch:
@@ -124,5 +134,5 @@ Two procedure points stay open for the next session:
 
 The fixes change the candidate's UF2 digest. Before the next bench session:
 
-1. Rebuild, record the new digests in `docs/v1-qualification.md`, `docs/v1-bench.md` and `IMAGES` in `tools/hwbench/phases.py`, and run `nix flake check`. Done on 10 December 2026: the candidate with HF1 to HF4 had UF2 sha256 `ebd3ddc0…e2dfb`, and with HF5 and HF6 it is `3a0ba78203ba54ed2962b008a45fb75d4107becdf76d4d530a06b6b5b673d783`.
+1. Rebuild, record the new digests in `docs/v1-qualification.md`, `docs/v1-bench.md` and `IMAGES` in `tools/hwbench/phases.py`, and run `nix flake check`. Done on 10 December 2026: the candidate with HF1 to HF4 had UF2 sha256 `ebd3ddc0…e2dfb`, and with HF5 to HF7 it is `6107cc7b4bde6e16cca966e92d2dea4d395679fd561350f45de64e7825757667`.
 2. Repeat on the badge: H0.01, the REPL tap test, H3 (all four P08 runs), H4.01, H5.03 and H5.04, then continue with H6 to H9.
