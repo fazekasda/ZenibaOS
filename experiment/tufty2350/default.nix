@@ -25,11 +25,14 @@ let
       module = "zeniba_experiment";
       source = ./zeniba_experiment.py;
       main = ./main.py;
+      objectSeed = reference.objects;
     };
     p05 = {
       module = "zeniba_p05";
       source = ./zeniba_p05.py;
       main = ./main_p05.py;
+      # Only frozen Python and the image's name differ from P04.
+      objectSeed = (import ./. { inherit pkgs rust reference; }).objects;
     };
   };
   selected = variants.${variant};
@@ -114,9 +117,8 @@ reference.overrideAttrs (old: {
   MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-${variant}";
   MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-${variant}";
 
-  # The reference objects. The image that extends this one takes its objects
-  # in turn, see ../../reference/tufty2350/object-cache.
-  objectSeed = reference.objects;
+  # Compiled objects to start from, see ../../reference/tufty2350/object-cache.
+  inherit (selected) objectSeed;
 
   passthru = old.passthru // {
     inherit

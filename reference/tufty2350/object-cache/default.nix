@@ -9,8 +9,8 @@
 #
 #   * Only ccache's preprocessor mode is used. Its direct mode records file
 #     times, which would make `objects` differ between two builds.
-#   * cpp-with-text.c tightens that mode, so that an object is reused only
-#     when a cold build would give the same bytes, debug columns included.
+#     That mode keys an object on its preprocessed tokens and their lines.
+#     docs/reference-build.md describes the one thing this leaves out.
 #   * collect.py removes the creation times, so `nix build --rebuild` accepts
 #     the output.
 #   * Every file in the store has the same modification time, which ccache
@@ -21,10 +21,6 @@
 #     flag cannot change an object, so it is left out of the key.
 { pkgs, toolchain }:
 let
-  cppWithText = pkgs.runCommandCC "cpp-with-text" { buildInputs = [ pkgs.xxhash ]; } ''
-    mkdir -p $out/bin
-    $CC -O2 -Wall -Wextra -Werror ${./cpp-with-text.c} -o $out/bin/cpp-with-text
-  '';
   collectPython = pkgs.python3.withPackages (ps: [ ps.xxhash ]);
 in
 # Sourced by the image's configurePhase.
@@ -35,7 +31,6 @@ pkgs.writeText "object-cache.sh" ''
     export CCACHE_NODIRECT=1
     export CCACHE_COMPILERCHECK="string:${toolchain}"
     export CCACHE_IGNOREOPTIONS=-Wno-error=uninitialized
-    export CCACHE_PREFIX_CPP=${cppWithText}/bin/cpp-with-text
     export CMAKE_C_COMPILER_LAUNCHER=${pkgs.ccache}/bin/ccache
     export CMAKE_CXX_COMPILER_LAUNCHER=${pkgs.ccache}/bin/ccache
     mkdir "$CCACHE_DIR"
