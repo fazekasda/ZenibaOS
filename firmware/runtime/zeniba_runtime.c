@@ -1264,7 +1264,8 @@ static mp_obj_t guest_call(const zeniba_command_t *cmd, mp_obj_t callback, uint8
         *ctx = mp_obj_new_tuple(2, ctx_items);
         if (mp_obj_is_type(app, &mp_type_tuple)) {
             // A package: a fresh context, then its entry module is the app.
-            // Its start() and on_event() are module-level functions.
+            // Its start() and its on_event(), if any, are module-level
+            // functions.
             size_t n;
             mp_obj_t *items;
             mp_obj_tuple_get(app, &n, &items);
@@ -1285,12 +1286,7 @@ static mp_obj_t guest_call(const zeniba_command_t *cmd, mp_obj_t callback, uint8
         mp_obj_t args[2] = {*ctx, mp_obj_new_int_from_uint(cmd->arg)};
         return mp_call_function_n_kw(callback, 2, 0, args);
     }
-    mp_obj_t on_event[5];
-    mp_load_method(*instance, MP_QSTR_on_event, on_event);
-    on_event[2] = *ctx;
-    on_event[3] = MP_OBJ_NEW_SMALL_INT(cmd->event_kind);
-    on_event[4] = mp_obj_new_int_from_uint(cmd->arg);
-    return mp_call_method_n_kw(3, 0, on_event);
+    return zl_call_event(*instance, *ctx, cmd->event_kind, cmd->arg);
 }
 
 // Executes one command on the calling core and fills in its acknowledgement.

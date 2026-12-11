@@ -117,33 +117,27 @@ The display's TE interrupt also had the order problem of HF1: after a soft reset
 
 ## HF8 · An app without `on_event` survives its first event
 
-**Status.** Found in session 2, not fixed. The maintainer decides between the two changes below.
+**Defect.** Found in session 2. The dispatcher in `firmware/runtime/zeniba_runtime.c` loaded `on_event` with `mp_load_method()` for every event, so an instance that does not define it raised `AttributeError` and was stopped. The shell sends events no author asked for: `EV_NET` to every worker once Wi-Fi is up, `EV_BUTTONS` to the foreground at the first press and `EV_RESUMED` after HOME. The author guide listed `on_event` among the callbacks without saying that it is required, and the example worker in [ipc.md](ipc.md) has none. On the badge the bench worker `ipcsrv`, written after that example, stopped with `worker ipcsrv raised: AttributeError` as soon as the shell handed it the network facade, and its client's four requests ended with `PEER_GONE`.
 
-**Defect.** The dispatcher in `firmware/runtime/zeniba_runtime.c` loads `on_event` with `mp_load_method()` for every event. An instance that does not define it raises `AttributeError` and is stopped. The shell sends events no author asked for: `EV_NET` to every worker once Wi-Fi is up, `EV_BUTTONS` to the foreground at the first press and `EV_RESUMED` after HOME. The author guide lists `on_event` among the callbacks and does not say that it is required, and the example worker in [docs/ipc.md](ipc.md) has none.
+**Change.** `on_event` is optional. `zl_call_event()` in `firmware/runtime/zeniba_loader.c` loads it with `mp_load_method_maybe()` and drops the event when the app has none. `start()` stays required. The function sits in the loader because the host tests compile that file, which they cannot do with `zeniba_runtime.c`. The author guide says that the callback is optional.
 
-On the badge, the bench worker `ipcsrv`, written after that example, stopped with `worker ipcsrv raised: AttributeError` as soon as the shell handed it the network facade. Its client's four requests ended with `PEER_GONE`.
+**Host test.** `test_events` in `firmware/runtime/tests/unix/test_loader.py`: a package and a class instance without `on_event` accept an event, one with it gets the arguments unchanged, and an `AttributeError` raised inside a callback still reaches the dispatcher. It fails on the old call.
 
-**Change, preferred.** Load the method with `mp_load_method_maybe()` and drop the event when the instance has none. `start()` stays required.
-
-**Change, smaller.** Say in the author guide that every app needs `on_event`, and add it to the examples.
-
-**Host test.** A package without `on_event` must still run after a posted event in the instance-loader tests.
-
-**Hardware re-check.** `ipcsrv` without its `on_event` keeps answering after the Wi-Fi join.
+**Hardware re-check.** The bench worker `ipcsrv` without its `on_event` keeps answering after the Wi-Fi join.
 
 ## HF9 · Refusals by service name are counted
 
-**Status.** Found in session 2, not fixed. It affects a statistic only.
+**Defect.** Found in session 2. It affects a statistic only. `ipc_request()` in `firmware/runtime/zeniba_ipc_py.c` returned `MISSING` for an unknown name straight after `zi_lookup()`, which counts nothing. Only a stale token reached `zi_reserve()`, where the refusal is counted. On the badge `_zeniba.stats()["ipc"]` showed 0 after several refusals, while [ipc.md](ipc.md) describes the field as the `MISSING` refusals.
 
-**Defect.** `ipc_request()` in `firmware/runtime/zeniba_ipc_py.c` returns `MISSING` for an unknown name straight after `zi_lookup()`, which counts nothing. Only a stale token reaches `zi_reserve()`, where `stats.missing` is counted. On the badge `_zeniba.stats()["ipc"]` showed 0 after several refusals, while [docs/ipc.md](ipc.md) describes the field as the `MISSING` refusals.
+**Change.** `request()` finds a name with the new `zi_target()`, which counts the refusal in the same critical section. `lookup()` still counts nothing: a `None` from it is an answer, not a refusal.
 
-**Change.** Count the refusal in `zi_lookup()` when it is called for a request, or at the return in `ipc_request()`.
+**Host test.** `host_ipc` and `test_ipc.py` check that a request to an unknown name raises the counter by one and a lookup does not.
 
-**Host test.** A request to an unknown name raises the counter by one.
+**Hardware re-check.** The counter rises by the number of refused requests in H6.11.
 
 ## HF10 · Ten hours on the battery need less power
 
-**Status.** Found in session 2, not fixed. It blocks the ten-hour target.
+**Status.** Found in session 2, not fixed. It blocks the ten-hour target. On 11 December 2026 the maintainer put the battery target aside for now.
 
 **Measured.** The candidate `6107cc7b…`, the clock in front, the worker fetching once a minute, the LiPo unplugged. An inline USB meter counted the energy over about six minutes per row. The worker's fetches succeeded in every Wi-Fi mode.
 
@@ -156,6 +150,16 @@ On the badge, the bench worker `ipcsrv`, written after that example, stopped wit
 | `PM_PERFORMANCE` | 64 | 0.43 W | 85 mA |
 | `PM_PERFORMANCE` | 0, dark | 0.39 W | 77 mA |
 | Wi-Fi off | 230 | 0.62 W | 120 mA |
+
+Three runs of one hour on the same image, with `PM_NONE`, confirm the first row and add the launcher's `Screen off` and `Sleep`. The first hour ran the shell as it boots. For the other two the same shell was started from the REPL, which called the functions behind the two rows:
+
+| State | Power | Current |
+| --- | --- | --- |
+| Clock in front, backlight 230 | 0.78 W | 153 mA |
+| Screen off, the worker fetching once a minute | 0.45 W | 87 mA |
+| Sleep: both apps stopped, Wi-Fi off, panel dark | 0.26 W | 50 mA |
+
+So Sleep would empty 850 usable mAh in 17 h with a linear regulator. Waking took 335 ms until the saved apps had started and 3.2 s until Wi-Fi was back.
 
 The [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate) allows a baseline of 82 mA and assumes 70. What the battery delivers depends on the badge's regulator, which is not documented. If it is linear, the current is the same from the LiPo, and 850 usable mAh last 5.6 h as the candidate is today. If it switches, the power is the same, and they last about 4 h. The timed run (H9) decides.
 
@@ -182,14 +186,15 @@ These came out of session 1 and are already on the `v1/hw-validation` branch:
 | The P02 stock button check configures the pins as pulled-up inputs first | `docs/board-services.md` |
 | The bench matches the board test's and the shell's console lines as printed, waits for the reset after an eject, and stops waiting when the badge prints a failure | `tools/hwbench/phases.py`, `tools/hwbench/hwbench.py` |
 
-Two procedure points stay open for the next session:
+One procedure point stays open for the next session:
 
 - P08's `replace` press must follow the PRESS A screen at once. A press after the fixture's 20 s pause fails `replace-server-paused-across-input` on a good run. The operator should watch the screen, not wait for a relayed prompt.
-- The board test's `frame_us_min` was 7,386 µs against the documented minimum of 7,400. Either the threshold in `docs/board-services.md` is too tight for this panel or the frame timing needs a look; decide which before closing P02.
+
+The documented minimum for the board test's `frame_us_min` was wrong, not the frame timing. Both sessions measured just below 7,400 µs: 7,386 and 7,389. A frame is 153,600 bytes, each takes 2 cycles of a 250 MHz / 6 clock, and that is 7,372.8 µs. The 7,400 was this figure rounded up. [board-services.md](board-services.md) now asks for at least 7,372.
 
 ## After the fixes
 
 The fixes change the candidate's UF2 digest. Before the next bench session:
 
-1. Rebuild, record the new digests in `docs/v1-qualification.md`, `docs/v1-bench.md` and `IMAGES` in `tools/hwbench/phases.py`, and run `nix flake check`. Done on 10 December 2026: the candidate with HF1 to HF4 had UF2 sha256 `ebd3ddc0…e2dfb`, and with HF5 to HF7 it is `6107cc7b4bde6e16cca966e92d2dea4d395679fd561350f45de64e7825757667`.
+1. Rebuild, record the new digests in `docs/v1-qualification.md`, `docs/v1-bench.md` and `IMAGES` in `tools/hwbench/phases.py`, and run `nix flake check`. Done on 10 and 11 December 2026: the candidate with HF1 to HF4 had UF2 sha256 `ebd3ddc0…e2dfb`, with HF5 to HF7 it was `6107cc7b…57667`, and with HF8 and HF9 it is `1447411a9b5b5c0d46de318e5e0309dcf5e4189b33eaaea2a6a09d16a6910e52`.
 2. Repeat on the badge: H0.01, the REPL tap test, H3 (all four P08 runs), H4.01, H5.03 and H5.04, then continue with H6 to H9.

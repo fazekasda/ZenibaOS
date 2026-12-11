@@ -153,7 +153,7 @@ Core 0 runs `zi_poll()` before it posts operations on every `run()` pass:
 
 A Stop calls `zi_stop_slot()` before it cancels the slot's operations: it frees the requests the instance sent, removes its registration and ends what it owed. Every change happens under the operation table's spin lock. The IPC table never calls the operation table while holding it, and it signals handles only after releasing it. `host_ipc` checks that with one shared lock counter. `_zeniba.signal()` can complete an IPC handle like a `listen()` handle. Delivery then finds nothing ended and runs no guest code.
 
-`_zeniba.stats()["ipc"]` returns, in order: registrations, unregistrations, requests, requests taken, replies, results delivered, timeouts, `PEER_GONE` endings, `MISSING`, `BUSY` and `LIMIT` refusals, stale replies, records freed because their client went away, the deepest service queue, the most records in use and the longest message.
+`_zeniba.stats()["ipc"]` returns, in order: registrations, unregistrations, requests, requests taken, replies, results delivered, timeouts, `PEER_GONE` endings, `MISSING`, `BUSY` and `LIMIT` refusals of requests, by name or token, stale replies, records freed because their client went away, the deepest service queue, the most records in use and the longest message.
 
 ### Packages
 

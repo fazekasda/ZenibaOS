@@ -269,11 +269,15 @@ def parse_ipcbench(lines):
     after_stop = between("at-stopping", "stopped")
     after_resume = between("at-resume", "resumed")
     last = stages["resumed"]["ipc"]
+    # The counter is read and printed on core 0, as are the refusals.
+    refused = between("answering", "restarted").count(_MISSING)
+    counted = stages["restarted"]["ipc"]["missing"] - stages["answering"]["ipc"]["missing"]
     first_missing = after_stop.index(_MISSING) if _MISSING in after_stop else len(after_stop)
     checks = {
         "answered before the stop": bool(between_start(endings, at["answering"])),
         "PEER_GONE for each parked request": after_stop[:first_missing].count(_PEER_GONE) == first_missing > 0,
         "then MISSING": _MISSING in after_stop and _PEER_GONE not in after_stop[first_missing:],
+        "each MISSING counted once (HF9)": counted == refused > 0,
         "answered after the restart": 0 in between("at-relaunched", "restarted"),
         "held by HOME": stages["held"]["phase"] == 3 and stages["waited"]["phase"] == 3,
         "no ending while held": not between("held", "waited"),
@@ -281,8 +285,8 @@ def parse_ipcbench(lines):
         "records_max at most 8": last["records_max"] <= 8,
         "no timeout or stale reply": last["timeouts"] == 0 and last["stale"] == 0,
     }
-    return {"stages": stages, "after_stop": after_stop, "after_resume": after_resume, "checks": checks,
-            "ok": all(checks.values())}
+    return {"stages": stages, "after_stop": after_stop, "after_resume": after_resume, "refused": refused,
+            "checks": checks, "ok": all(checks.values())}
 
 
 def between_start(endings, end):

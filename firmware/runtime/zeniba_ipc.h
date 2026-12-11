@@ -106,6 +106,8 @@ int zi_unregister(uint8_t slot, uint32_t generation, uint32_t *handle);
 // one registration: after the server stops and another registers the same
 // name, the old token is ZI_MISSING.
 int zi_lookup(const char *name, uint32_t len, uint32_t *token);
+// zi_lookup() for a request by name: a ZI_MISSING counts as a refusal.
+int zi_target(const char *name, uint32_t len, uint32_t *token);
 // Reserves a record for a request from the client instance to the
 // registration `token`. ZI_MISSING, ZI_LIMIT or ZI_BUSY. Writes the record.
 int zi_reserve(uint8_t slot, uint32_t generation, uint32_t token, uint32_t *record);

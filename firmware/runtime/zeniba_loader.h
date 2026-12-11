@@ -67,6 +67,10 @@ bool zl_context_active(uint8_t slot);
 // calling thread must be bound to the slot. Raises whatever the module
 // raises; the module is then absent from the cache.
 mp_obj_t zl_load_entry(uint8_t slot, mp_obj_t entry);
+// Calls the app object's on_event(ctx, kind, arg) and returns its result.
+// The callback is optional: without one the event is dropped and the result
+// is None. Raises whatever the callback raises.
+mp_obj_t zl_call_event(mp_obj_t app, mp_obj_t ctx, uint32_t kind, uint32_t arg);
 // Releases the slot's context: the module cache and the root. Its modules
 // become garbage unless something else still refers to them.
 void zl_teardown(uint8_t slot);

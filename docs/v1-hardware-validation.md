@@ -8,8 +8,8 @@ This plan turns the open hardware gates of the V1 candidate into recorded runs o
 
 | Item | Value |
 | --- | --- |
-| Candidate | `tufty2350-v1-candidate`, UF2 sha256 `6107cc7b4bde6e16cca966e92d2dea4d395679fd561350f45de64e7825757667`, built from commit `d4468c9`, which adds fixes HF1 to HF7; see [hardware fixes](v1-hardware-fixes.md) and [V1 qualification](v1-qualification.md#the-candidate) |
-| P08 image | `tufty2350-p08-lifecycle`, UF2 sha256 `1512bb3429642fa009c82ba53108835699a9f9bdf931a5b6c4431a87f5f7ca50` |
+| Candidate | `tufty2350-v1-candidate`, UF2 sha256 `1447411a9b5b5c0d46de318e5e0309dcf5e4189b33eaaea2a6a09d16a6910e52`, built from commit `fdb4f12`, which adds fixes HF1 to HF9; see [hardware fixes](v1-hardware-fixes.md) and [V1 qualification](v1-qualification.md#the-candidate) |
+| P08 image | `tufty2350-p08-lifecycle`, UF2 sha256 `933cf4de3a5dca05176cf0ecd1fa91986ab72c41822bc81de1a99ed04e9c4247` |
 | Board test image | `tufty2350-boardtest`, UF2 sha256 `cb83890442892f1b5bdae520a299b2efc23512794b267f5210a06b024d05c807` |
 | Stock firmware for restore | `tufty2350-reference` (`tufty2350-reference.uf2`, sha256 `f122e00d79a3d070e8f0579f63c79684aa02bcd6a87b77583e92bba6af99e6bc`) and its `with-filesystem` variant |
 
@@ -129,7 +129,7 @@ The P08 and IPC steps start on the badge's raw REPL after a soft reset that does
 | H6.08 | Correlate the four runs with the candidate's version string. If the gate refuses to start on the candidate, record the message and fall back to H3's image | U05 P08 repeat |
 | H6.09 | `zeniba_s02.main()` with the fixture serving `--log-chunks`, correlated with `correlate_s02.py` | U05 flash stalls, S02 |
 | H6.10 | `bench restore` | |
-| H6.11, H6.12 | The packages `ipcsrv` and `ipcfg`: answers, `PEER_GONE` then `MISSING` after a stop by system code, a new worker, HOME with four requests outstanding | S01, U02 queued IPC |
+| H6.11, H6.12 | The packages `ipcsrv` and `ipcfg`: answers, `PEER_GONE` then `MISSING` after a stop by system code, a new worker, HOME with four requests outstanding. `ipcsrv` has no `on_event`, so its answers after the Wi-Fi join re-check HF8, and the `MISSING` counter must rise by the refusals the foreground saw, which re-checks HF9 | S01, U02 queued IPC |
 | H6.13 | `clock` and `minutely` installed again as the defaults | |
 | H6.14 | Generated packages copied in disk mode: scan time and heap at 5, 30 and 64, with clock and minutely among them and running | S04, U01 scan time |
 

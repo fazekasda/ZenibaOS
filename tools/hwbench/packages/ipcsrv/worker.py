@@ -4,7 +4,9 @@
 # zeniba_ipc and answers every parked request every 2 s, so a person at the
 # bench can watch the S01 scenario: requests park, the flush answers them,
 # and stopping this worker ends every request with PEER_GONE. Every event is
-# printed on the USB console as one line starting with "IPCSRV ".
+# printed on the USB console as one line starting with "IPCSRV ". It has no
+# on_event on purpose: the shell posts EV_NET once Wi-Fi is up, and before HF8
+# that stopped this worker.
 import _zeniba as z
 import zeniba_ipc as ipc
 import time
@@ -46,9 +48,3 @@ def start(ctx):
         z.after(2000, flush, 2000)
     except Exception as e:
         print("IPCSRV error %r" % (e,))
-
-
-def on_event(ctx, kind, arg):
-    # The shell posts EV_NET once Wi-Fi is up. An instance without on_event is
-    # stopped by its first event (AttributeError).
-    pass

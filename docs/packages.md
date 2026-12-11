@@ -45,7 +45,7 @@ apps/
 }
 ```
 
-The entry files are ordinary package modules for the [P05 loader](instance-loader.md#packages-and-imports): module-level `start(ctx)` and `on_event(ctx, kind, arg)`, imports from the package folder, and `_zeniba.read(name)` for the package's own files.
+The entry files are ordinary package modules for the [P05 loader](instance-loader.md#packages-and-imports): module-level `start(ctx)` and, optionally, `on_event(ctx, kind, arg)`, imports from the package folder, and `_zeniba.read(name)` for the package's own files.
 
 ### `app.json` fields
 

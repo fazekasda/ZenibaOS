@@ -47,9 +47,9 @@ CAMERA = os.environ.get("HWBENCH_CAMERA", "/dev/video4")
 # Package, file in the build output, expected sha256 (docs/v1-hardware-validation.md).
 IMAGES = {
     "candidate": ("tufty2350-v1-candidate", "zenibaos-v1-candidate.uf2",
-                  "6107cc7b4bde6e16cca966e92d2dea4d395679fd561350f45de64e7825757667"),
+                  "1447411a9b5b5c0d46de318e5e0309dcf5e4189b33eaaea2a6a09d16a6910e52"),
     "p08": ("tufty2350-p08-lifecycle", "zenibaos-p08-lifecycle.uf2",
-            "1512bb3429642fa009c82ba53108835699a9f9bdf931a5b6c4431a87f5f7ca50"),
+            "933cf4de3a5dca05176cf0ecd1fa91986ab72c41822bc81de1a99ed04e9c4247"),
     "boardtest": ("tufty2350-boardtest", "zenibaos-boardtest.uf2",
                   "cb83890442892f1b5bdae520a299b2efc23512794b267f5210a06b024d05c807"),
     "stock": ("tufty2350-reference", "tufty2350-reference.uf2",
@@ -963,6 +963,7 @@ def h6_ipc_result(ctx):
         raise StepError("IPC checks failed: %s; see %s" % ("; ".join(bad), name))
     return {"checks": sorted(got["checks"]), "ipc": got["stages"]["resumed"]["ipc"],
             "queued_while_held": got["stages"]["waited"]["queued"], "after_stop": got["after_stop"],
+            "refused": got["refused"],
             "alloc": {k: v["alloc"] for k, v in got["stages"].items()}, "log": name}
 
 

@@ -14,7 +14,8 @@ from unittest import mock
 
 import badgecode as bc
 
-IPC = (2, 1, 20, 19, 18, 18, 0, 1, 3, 0, 0, 0, 0, 4, 6, 40)
+IPC = (2, 1, 20, 19, 18, 18, 0, 1, 1, 0, 0, 0, 0, 4, 6, 40)
+IPC_BEFORE = IPC[:8] + (0,) + IPC[9:]  # no request refused yet
 
 
 def ipc_line(tag, out, queued, phase, ipc=IPC):
@@ -27,7 +28,7 @@ def ipc_run():
         "OK",
         "ZenibaOS: foreground ipcfg launched as instance 1",
         "IPCFG end rid=1 status=0 value={'n': 1} out=3 t=100",
-        ipc_line("answering", 4, 0, 2),
+        ipc_line("answering", 4, 0, 2, IPC_BEFORE),
         "IPCBENCH stopping gen=1 out=4",
         "IPCFG end rid=5 status=-5 value=None out=3 t=200",
         "IPCFG end rid=6 status=-5 value=None out=2 t=200",
@@ -221,6 +222,10 @@ class IpcTest(unittest.TestCase):
     def test_no_peer_gone(self):
         self.assertEqual(self.failed([x for x in ipc_run() if "status=-5" not in x]),
                          ["PEER_GONE for each parked request"])
+
+    def test_uncounted_refusals(self):
+        lines = [ipc_line("restarted", 4, 0, 2, IPC_BEFORE) if "IPCBENCH restarted" in x else x for x in ipc_run()]
+        self.assertEqual(self.failed(lines), ["each MISSING counted once (HF9)"])
 
     def test_an_answer_after_the_stop(self):
         lines = ipc_run()
