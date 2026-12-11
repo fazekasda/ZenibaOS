@@ -55,7 +55,7 @@ The pimoroni-pico submodules are the Bosch BME280, BME68x, BME690 and BMP280 dri
 The derivation differs from the vendor CI in six places:
 
 1. CMake's `Findpicotool` normally clones picotool at configure time. Here picotool 2.3.0 is built from the pinned source with the same options (`PICOTOOL_NO_LIBUSB`, `PICOTOOL_FLAT_INSTALL`) and passed in as `picotool_DIR`.
-2. ccache is not used.
+2. The vendor keeps its ccache directory on the CI runner. Here ccache starts empty for the reference and its results become a Nix store output, see [Shared objects](#shared-objects-between-images).
 3. The version string is set to `bw-1.29.0-gc,  `, exactly what the published image reports. The release job ran `micropython_version` without a board or tag, so the trailing fields are empty.
 4. `SOURCE_DATE_EPOCH` is the v3.1.1 commit time, 2026-09-23 11:04:25 UTC. `__DATE__` reads `Sep 23 2026` like the release. `__TIME__` reads `11:04:25`. The release was built at `11:09:41`.
 5. Host tools such as mpy-cross, ffsmake and the Python scripts run on nixpkgs GCC and Python 3.14 instead of Ubuntu 24.04 packages. They do not change the ROMFS bytes, as the comparison below shows.
@@ -64,6 +64,26 @@ The derivation differs from the vendor CI in six places:
 `ffsmake` copies the FAT volume with `nftw`, which also follows directory order. The ext4 and tmpfs builds above produced different `fatfs.bin` files, and so different `tufty2350-reference-with-filesystem.uf2` files, with or without the patch. That image is not compared with anything published, so the audit does not check its bytes.
 
 Like the vendor CI, the Python environment has no `mpy_cross` module. ROMFS therefore keeps `.py` sources and the build prints a warning about it.
+
+### Shared objects between images
+
+The ZenibaOS images override this derivation, so each one starts from the same sources and recompiles mostly the same files. To avoid that, every image has a second output, `objects`, with the ccache results its build used. An image sets `objectSeed` to the `objects` of the image it extends, copies them into its own ccache directory and compiles what differs. The directory is an input like any other. It needs no sandbox exception and no ccache on the host, and Nix rebuilds it when its inputs change. [`object-cache/`](../reference/tufty2350/object-cache/default.nix) holds the settings.
+
+Every store file has the same modification time, so ccache identifies the compiler by the toolchain's store path. [`collect.py`](../reference/tufty2350/object-cache/collect.py) keeps only the results the build used and replaces their creation times with `SOURCE_DATE_EPOCH`, so `--rebuild` accepts `objects` too. The derivation fails if an image's `out` refers to a cache.
+
+[`host-tools.nix`](../reference/tufty2350/host-tools.nix) builds mpy-cross, ffsmake and pioasm once for all images. An image whose patches touch the sources of one of these tools builds that tool itself.
+
+ccache compares preprocessed sources, which hold no comments and only single spaces. If a file differs from the parent image's file in comments or spacing alone, the ELF's debug information can keep the parent's column numbers. Loaded bytes are unaffected. Every image therefore also has an `uncached` variant that compiles all objects and host tools in its own derivation. Use it for a cold ELF or to verify a release:
+
+```sh
+nix build .#tufty2350-v1-candidate -o cached
+nix build .#tufty2350-v1-candidate.uncached -o cold
+diff -r cached cold
+```
+
+`cold` still copies its licence texts from the image it extends, so Nix builds that image as well.
+
+The `objects` outputs contain compiled PicoVector code. The [redistribution terms](#redistribution-terms) apply to them as they do to the images: do not upload them to a binary cache or a CI cache.
 
 ## Evidence from the artifacts
 
