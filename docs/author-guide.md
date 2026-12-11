@@ -358,14 +358,14 @@ A guest can start only its own package's worker. References 1 and 2 name an empt
 | Trust anchor `/system/ca.der` | 4,096 bytes | design limit |
 | Firmware partition use | 1,582,336 bytes used, 514,816 bytes free | image figure |
 | Static SRAM | 229,976 bytes | image figure |
-| Button-to-pixel latency | not measured | not measured |
-| Callback duration | not measured | not measured |
-| Radio gaps | not measured | not measured |
-| Flash stalls | not measured | not measured |
-| SRAM and PSRAM peaks | not measured | not measured |
-| Battery current | not measured | not measured |
+| Button-to-pixel latency | 22 ms median, 68 ms at most, from the pin to the sent frame in the launcher | measured, without the finger and the panel |
+| Callback duration | 476 ms the longest on core 1 in P08; keep yours far shorter | measured |
+| Radio gaps | 149 ms the longest between service polls during a transfer in P08 | measured |
+| Flash stalls | 58.7 ms the longest that one flash operation stops both cores | measured |
+| SRAM and PSRAM peaks | arena 3,220 bytes, heap 8,131,136 of 8,259,072 bytes under P08's garbage load | measured |
+| Battery current | 153 mA at 5.1 V from USB with the clock in front, 86 mA with the screen off, 48 mA asleep | measured |
 
-The design limits are constants read from the `main` base named in the earlier sections of this guide. The image figures come from the candidate audit, `nix build .#checks.x86_64-linux.tufty2350-v1-candidate`, for the candidate image `b07fa13c…` (see [v1-qualification.md](v1-qualification.md)); no badge has run the candidate. The [V1 bench procedure](v1-bench.md) describes how the `not measured` rows will be measured.
+The design limits are constants read from the `main` base named in the earlier sections of this guide. The image figures come from the candidate audit, `nix build .#checks.x86_64-linux.tufty2350-v1-candidate`, for the candidate image `b07fa13c…` (see [v1-qualification.md](v1-qualification.md)); [session 2](evidence/v1-hw-session-2.md) ran it on a badge, which is where the measured rows come from. The [V1 bench procedure](v1-bench.md) describes the instruments.
 
 ## Recovery
 
