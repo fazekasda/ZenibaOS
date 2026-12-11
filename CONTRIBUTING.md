@@ -52,7 +52,7 @@ nix build .#checks.x86_64-linux.tufty2350-p05-experiment
 nix build .#checks.x86_64-linux.runtime-host-loader
 ```
 
-`runtime-host-loader` builds the MicroPython unix port from the pinned source with every import routed through the loader. The [loader notes](docs/instance-loader.md) describe the interfaces and the bench procedure. The same build runs the guest IPC module, and `runtime-host-abi` runs its table against the supervisor. The [IPC notes](docs/ipc.md) are the author reference.
+`runtime-host-loader` runs on a build of the MicroPython unix port from the pinned source with every import routed through the loader. The [loader notes](docs/instance-loader.md) describe the interfaces and the bench procedure. The same build runs the guest IPC module, and `runtime-host-abi` runs its table against the supervisor. The [IPC notes](docs/ipc.md) are the author reference.
 
 The board services for the lifecycle experiment have their own bench image and host tests. `nix build .#tufty2350-boardtest` builds the image, and `nix flake check` runs the `board-services-tests` and `tufty2350-boardtest` checks. The [board services notes](docs/board-services.md) list the interfaces, the hardware they claim and the bench steps.
 
@@ -77,6 +77,12 @@ The V1 candidate (task U05) freezes all five extensions into the U01 image. `nix
 ### Reusing objects between images
 
 Each Tufty image compiles only what differs from the image it extends. Its `objects` output holds the ccache results of its build, and the next image names them as `objectSeed`. A new image needs one line beside its version string, for example `objectSeed = u01.objects;`. Pick the image whose C sources and board header are closest: a new C name that MicroPython interns changes a generated header that half of the files include, and those are compiled again. The build log ends with ccache's hit rate and the CPU time. `nix build .#<image>.uncached` builds the same image without any cache. The [reference build notes](docs/reference-build.md#shared-objects-between-images) explain the mechanism and its limits.
+
+### Host test ports and runners
+
+[`experiment/unix-ports.nix`](experiment/unix-ports.nix) builds every configuration of the pinned unix port that the host checks run on, each as one derivation that all its checks share. A check that needs another variant, patch or C module gets its own entry there. Do not change an entry that other checks use.
+
+The fixture runners take `--jobs N` and run that many fixtures and mutants at once, each in its own process with its own copy of the modules. They print the results in the order of their tables. The derivations pass `NIX_BUILD_CORES`, so `nix build --cores N` sets the limit. A runner must give each run its own scratch files and ports, and a test that measures real time must stay reliable on a loaded machine or run alone.
 
 ### Adding a shell extension
 

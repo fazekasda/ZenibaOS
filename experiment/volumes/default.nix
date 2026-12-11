@@ -30,6 +30,7 @@
 let
   inherit (pkgs) lib;
   fs = lib.fileset;
+  ports = import ../unix-ports.nix { inherit pkgs reference; };
   s02 = storage.image;
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
 
@@ -117,8 +118,8 @@ let
       runHook preBuild
       cp -R --no-preserve=mode ${reference.sources.micropython} mp
       cp -R experiment/storage/test/unix-variant mp/ports/unix/variants/zeniba-storage
-      make -C mp/mpy-cross -j"$NIX_BUILD_CORES" > build-log 2>&1 || { cat build-log; exit 1; }
-      make -C mp/ports/unix -j"$NIX_BUILD_CORES" VARIANT=zeniba-storage >> build-log 2>&1 || { cat build-log; exit 1; }
+      # import_shadow.py's builds of the port freeze the modules.
+      install -Dm755 ${ports.mpyCross}/bin/mpy-cross mp/mpy-cross/build/mpy-cross
       src=$(mktemp -d "$TMPDIR/src.XXXXXX")
       fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
       cp experiment/volumes/_boot_fat.py experiment/volumes/main.py experiment/volumes/zeniba_*.py \
@@ -134,8 +135,8 @@ let
         echo "extensible built-in $n preloaded" >> test-log
       done
       status=0
-      python3 -I experiment/volumes/test/run.py --upy mp/ports/unix/build-zeniba-storage/micropython \
-        --mp mp --src "$src" --fakes "$fakes" --log logs >> test-log 2>&1 || status=$?
+      python3 -I experiment/volumes/test/run.py --upy ${ports.storage}/bin/micropython \
+        --mp mp --src "$src" --fakes "$fakes" --log logs --jobs "$NIX_BUILD_CORES" >> test-log 2>&1 || status=$?
       cat test-log
       [ "$status" -eq 0 ]
       for t in public_mount selection_commit recovery_boot import_shadow; do

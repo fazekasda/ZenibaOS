@@ -5,7 +5,7 @@
   run.py --upy <micropython> --src <dir with the S03 boot modules,
          zeniba_storage and zeniba_packages> --fakes <dir with fake rp2.py,
          zeniba_p08.py, shadowlog.py and _zeniba_flash.py>
-         --harness <experiment/volumes/test> [--log DIR]
+         --harness <experiment/volumes/test> [--log DIR] [--jobs N]
 
 <micropython> is the zeniba-packages variant: the FAT and littlefs drivers
 with every import routed through the P05 loader and its _zltest bindings.
@@ -14,6 +14,9 @@ from a copy of zeniba_packages.py and must make the fixture fail; a mutant
 whose pattern is not found exactly once is an error, so a refactor cannot
 silently retire it. Exit status 0 only if the fixture passes and every
 mutant fails.
+
+--jobs runs that many of them at once, each in its own process on its own
+copy of the modules; the results are printed in the order of MUTANTS.
 """
 import argparse
 import os
@@ -21,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURE = "discovery"
@@ -106,6 +110,7 @@ def main():
     ap.add_argument("--fakes", required=True)
     ap.add_argument("--harness", required=True)
     ap.add_argument("--log", help="directory for each run's output")
+    ap.add_argument("--jobs", type=int, default=1, help="fixture and mutant runs at once")
     a = ap.parse_args()
     a.upy, a.src, a.fakes, a.harness = (os.path.abspath(x) for x in (a.upy, a.src, a.fakes, a.harness))
     if a.log:
@@ -119,15 +124,12 @@ def main():
             with open(os.path.join(a.log, safe + ".log"), "w") as f:
                 f.write(out)
 
-    ok, out = run(a.upy, a.src, a.fakes, a.harness)
-    save(FIXTURE, out)
-    print(out)
-    print("%s fixture %s" % ("ok  " if ok else "FAIL", FIXTURE))
-    if not ok:
-        failed.append(FIXTURE)
-    for mutant in MUTANTS:
-        label, edits = mutant[0], mutant[1]
-        must = mutant[2] if len(mutant) > 2 else None
+    def fixture_run():
+        ok, out = run(a.upy, a.src, a.fakes, a.harness)
+        save(FIXTURE, out)
+        return ok, "%s\n%s fixture %s" % (out, "ok  " if ok else "FAIL", FIXTURE), FIXTURE
+
+    def mutant_run(label, edits, must=None):
         work = tempfile.mkdtemp(prefix="s04-mutant-")
         try:
             msrc = os.path.join(work, "src")
@@ -137,27 +139,30 @@ def main():
                 text = f.read()
             for old, new in edits:
                 if text.count(old) != 1:
-                    print("FAIL mutant %r: pattern found %d times: %r" % (label, text.count(old), old))
-                    failed.append("mutant " + label)
-                    break
+                    return False, "FAIL mutant %r: pattern found %d times: %r" % (
+                        label, text.count(old), old), "mutant " + label
                 text = text.replace(old, new)
-            else:
-                with open(path, "w") as f:
-                    f.write(text)
-                ok, out = run(a.upy, msrc, a.fakes, a.harness)
-                save("mutant " + label, out)
-                fails = [line for line in out.splitlines() if line.startswith("FAIL ")]
-                if must is not None and not any(must in line for line in fails):
-                    # It must fail for the reason it was written for.
-                    print("FAIL mutant %s: no failing check mentions %r" % (label, must))
-                    failed.append("mutant " + label)
-                    continue
-                print("%s mutant %s: %s" % ("FAIL" if ok else "ok  ", label,
-                                            "passed" if ok else "fails (%s)" % (fails[0] if fails else out.strip().splitlines()[-1:])))
-                if ok:
-                    failed.append("mutant " + label)
+            with open(path, "w") as f:
+                f.write(text)
+            ok, out = run(a.upy, msrc, a.fakes, a.harness)
         finally:
             shutil.rmtree(work)
+        save("mutant " + label, out)
+        fails = [l for l in out.splitlines() if l.startswith("FAIL ")]
+        if must is not None and not any(must in line for line in fails):
+            # It must fail for the reason it was written for.
+            return False, "FAIL mutant %s: no failing check mentions %r" % (label, must), "mutant " + label
+        return not ok, "%s mutant %s: %s" % (
+            "FAIL" if ok else "ok  ", label,
+            "passed" if ok else "fails (%s)" % (fails[0] if fails else out.strip().splitlines()[-1:])), "mutant " + label
+
+    with ThreadPoolExecutor(max(1, a.jobs)) as pool:
+        tasks = [pool.submit(fixture_run)] + [pool.submit(mutant_run, *m) for m in MUTANTS]
+        for task in tasks:
+            good, report, name = task.result()
+            print(report, flush=True)
+            if not good:
+                failed.append(name)
     print("mutants: %d" % len(MUTANTS))
     if failed:
         print("FAILED: " + ", ".join(failed))

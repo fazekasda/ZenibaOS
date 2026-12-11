@@ -1,0 +1,178 @@
+# The pinned MicroPython unix port, as the host tests run it.
+#
+# Several checks run fixtures on the same build of the port. Each distinct
+# configuration (tree, patch, variant, user C modules) is one derivation
+# here, so a build compiles it once however many checks use it. Two checks
+# may share a port only when all four are the same; a check that needs
+# anything else gets its own entry.
+#
+#   mpyCross        mpy-cross of the pinned tree
+#   storage         VFS, FAT and littlefs (S02, S03)
+#   storageDisk     storage plus the S05 _zeniba_disk
+#   packages        storage with imports through the loader (S04)
+#   loader          the loader and IPC modules, no FAT or littlefs (P05, S01)
+#   netcfg          storage plus sockets and mbedTLS, with the S06 patch
+#   netcfgControl   netcfg without the patch
+#   shell           packages plus the S06 patch, the S05 _zeniba_disk and the
+#                   Rust supervisor (U01 to U05); the only one that needs rust
+{
+  pkgs,
+  reference,
+  rust ? null,
+}:
+let
+  inherit (pkgs) lib;
+  fs = lib.fileset;
+  tree = reference.sources.micropython;
+  closePatch = ./netconfig/c/vfs-fat-close-invalidates.patch;
+
+  # The loader, IPC and operation table test modules and the runtime sources
+  # they compile.
+  runtimeModules = fs.unions [
+    ../firmware/runtime/zeniba_loader.c
+    ../firmware/runtime/zeniba_loader.h
+    ../firmware/runtime/zeniba_ipc.c
+    ../firmware/runtime/zeniba_ipc.h
+    ../firmware/runtime/zeniba_ipc_py.c
+    ../firmware/runtime/zeniba_ipc_py.h
+    ../firmware/runtime/zeniba_ops.c
+    ../firmware/runtime/zeniba_ops.h
+    ../firmware/runtime/zeniba_op_open.h
+    ../firmware/runtime/tests/unix/zeniba
+    ../firmware/runtime/tests/unix/zipc
+    ../firmware/runtime/tests/unix/zops
+  ];
+  diskModule = fs.unions [
+    ../firmware/storage/zeniba_layout.h
+    ../firmware/storage/zeniba_flash.h
+    ../firmware/usbdisk/modzeniba_disk.c
+    ../firmware/usbdisk/zeniba_disk.c
+    ../firmware/usbdisk/zeniba_disk.h
+    ../firmware/usbdisk/tests/unix
+  ];
+
+  # No port here freezes anything, so none needs mpy-cross. The binary stays
+  # unstripped, as the checks built it.
+  mkPort =
+    {
+      name,
+      variant,
+      # The name the variant's checks have always built it under.
+      variantName ? "zeniba-${name}",
+      mp ? tree,
+      patch ? null,
+      modules ? null,
+      userModules ? null,
+      nativeBuildInputs ? [ ],
+      preMake ? "",
+      makeFlags ? "",
+    }:
+    pkgs.stdenv.mkDerivation {
+      name = "zeniba-unix-port-${name}";
+      src = fs.toSource {
+        root = ../.;
+        fileset = if modules == null then variant else fs.union variant modules;
+      };
+      nativeBuildInputs = [ pkgs.python3 ] ++ nativeBuildInputs;
+      dontConfigure = true;
+      dontStrip = true;
+      buildPhase = ''
+        runHook preBuild
+        cp -R --no-preserve=mode ${mp} mp
+        cp -R ${lib.path.removePrefix ../. variant} mp/ports/unix/variants/${variantName}
+        ${lib.optionalString (patch != null) "patch -d mp -p1 --forward --no-backup-if-mismatch < ${patch}"}
+        ${preMake}
+        make -C mp/ports/unix -j"$NIX_BUILD_CORES" VARIANT=${variantName} \
+          ${lib.optionalString (userModules != null) "USER_C_MODULES=\"${userModules}\""} ${makeFlags} \
+          >> build-log 2>&1 || { cat build-log; exit 1; }
+        runHook postBuild
+      '';
+      installPhase = ''
+        install -Dm755 mp/ports/unix/build-${variantName}/micropython "$out/bin/micropython"
+      '';
+    };
+in
+{
+  mpyCross = pkgs.stdenv.mkDerivation {
+    name = "zeniba-mpy-cross";
+    src = tree;
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      runHook preBuild
+      make -C mpy-cross -j"$NIX_BUILD_CORES" > build-log 2>&1 || { cat build-log; exit 1; }
+      runHook postBuild
+    '';
+    installPhase = ''
+      install -Dm755 mpy-cross/build/mpy-cross "$out/bin/mpy-cross"
+    '';
+  };
+
+  storage = mkPort {
+    name = "storage";
+    variant = ./storage/test/unix-variant;
+  };
+  storageDisk = mkPort {
+    name = "storage-disk";
+    variantName = "zeniba-storage";
+    variant = ./storage/test/unix-variant;
+    modules = diskModule;
+    userModules = "$PWD/firmware/usbdisk/tests/unix";
+  };
+  packages = mkPort {
+    name = "packages";
+    variant = ./packages/test/unix-variant;
+    modules = runtimeModules;
+    userModules = "$PWD/firmware/runtime/tests/unix";
+  };
+  loader = mkPort {
+    name = "loader";
+    variantName = "zeniba";
+    variant = ../firmware/runtime/tests/unix/variant;
+    modules = runtimeModules;
+    userModules = "$PWD/firmware/runtime/tests/unix";
+  };
+  # The tree with its submodules, so the port builds mbedTLS.
+  netcfg = mkPort {
+    name = "netcfg";
+    variant = ./netconfig/test/unix-variant;
+    mp = "${reference.buildRoot}/micropython";
+    patch = closePatch;
+  };
+  netcfgControl = mkPort {
+    name = "netcfg-control";
+    variantName = "zeniba-netcfg";
+    variant = ./netconfig/test/unix-variant;
+    mp = "${reference.buildRoot}/micropython";
+  };
+  shell = mkPort {
+    name = "shell";
+    variant = ./launcher/test/unix-variant;
+    patch = closePatch;
+    modules = fs.unions [
+      diskModule
+      ./launcher/test/unix
+      ../firmware/Cargo.toml
+      ../firmware/Cargo.lock
+      ../firmware/src
+      ../firmware/runtime/zeniba_supervisor.h
+      ../firmware/runtime/zeniba_loader.c
+      ../firmware/runtime/zeniba_loader.h
+      ../firmware/runtime/tests/unix/zeniba
+    ];
+    nativeBuildInputs = [ rust ];
+    # The supervisor, built for the host as runtime-host-abi builds it.
+    preMake = ''
+      export CARGO_HOME="$TMPDIR/cargo-home"
+      cargo build --offline --locked --release --features vm --manifest-path firmware/Cargo.toml \
+        --target-dir "$TMPDIR/target" > build-log 2>&1 || { cat build-log; exit 1; }
+      mods=$(mktemp -d "$TMPDIR/mods.XXXXXX")
+      ln -s "$PWD/firmware/runtime/tests/unix/zeniba" "$mods/zeniba"
+      ln -s "$PWD/firmware/usbdisk/tests/unix/zdisk" "$mods/zdisk"
+      ln -s "$PWD/experiment/launcher/test/unix/zsv" "$mods/zsv"
+    '';
+    userModules = "$mods";
+    makeFlags = ''ZENIBA_RUNTIME_DIR="$PWD/firmware/runtime" ZENIBA_SV_LIB="$TMPDIR/target/release/libzenibaos.a"'';
+  };
+}

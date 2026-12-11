@@ -57,9 +57,23 @@ def finish(name):
     print(name + ": ok")
 
 
+_ERASED = b"\xff" * SECTOR
+
+
 def digest(region):
+    """Equal for two contents of a region exactly when the bytes are equal.
+    Hashes the address and content of each sector that is not erased: the
+    partitions are mostly erased, and hashing all of it took more than half
+    of the fixtures' time."""
     a, n = region
-    return hashlib.sha256(rp2.FLASH[a:a + n]).digest()
+    mv = memoryview(rp2.FLASH)
+    h = hashlib.sha256()
+    for o in range(a, a + n, SECTOR):
+        sector = mv[o:min(o + SECTOR, a + n)]
+        if sector != _ERASED:
+            h.update(b"%08x" % o)
+            h.update(sector)
+    return h.digest()
 
 
 def digests():

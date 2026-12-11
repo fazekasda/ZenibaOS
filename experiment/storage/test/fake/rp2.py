@@ -38,7 +38,37 @@ SECTOR = 4096
 FLASH_BYTES = 0x1000000
 TOTAL = FLASH_BYTES - STORAGE_OFFSET
 
-FLASH = bytearray(b"\xff" * TOTAL)
+# MicroPython builds b"\xff" * n and runs `FLASH[i] &= b` one byte at a time,
+# which took a third of the fixtures' time. _erase() and _program() do the
+# same to FLASH with block copies.
+_ERASED = memoryview(b"\xff" * SECTOR)
+# The temporary leaves as much free heap below FLASH, and the fixtures'
+# objects go there. With FLASH at the bottom, every allocation of more than
+# one block searches past it, which made the bench's saves several times
+# slower.
+FLASH = bytearray(bytearray(TOTAL))
+
+
+def _erase(a, n):
+    for o in range(a, a + n, SECTOR):
+        k = min(SECTOR, a + n - o)
+        FLASH[o:o + k] = _ERASED[:k]
+
+
+def _program(a, buf):
+    """Clears the bits buf has clear, as NOR flash does: over erased bytes
+    that is a copy. With a stand-in for core 1 it always takes the byte loop:
+    the bench fixtures measure saves in real time, and test_bench_net.py
+    needs them to last longer than its clock bounds are wide."""
+    n = len(buf)
+    if core1 is None and n <= SECTOR and memoryview(FLASH)[a:a + n] == _ERASED[:n]:
+        FLASH[a:a + n] = buf
+    else:
+        for i in range(n):
+            FLASH[a + i] &= buf[i]
+
+
+_erase(0, TOTAL)
 counts = {"erase": 0, "program": 0, "read": 0, "refused": 0}
 fail_reads = set()  # absolute storage block numbers whose reads raise EIO
 # Blocks whose reads report -EIO through the block protocol, as the patched
@@ -73,7 +103,7 @@ interrupt = {"after": -1, "exc": None, "hits": 0}
 def reset():
     global core1
     core1 = None
-    FLASH[:] = b"\xff" * TOTAL
+    _erase(0, TOTAL)
     for k in counts:
         counts[k] = 0
     fail_reads.clear()
@@ -174,26 +204,23 @@ class Flash:
             if cut["partial"] and cut["hits"] == 1:
                 half = len(buf) // 2
                 if offset is None:
-                    FLASH[a:a + half] = b"\xff" * half
+                    _erase(a, half)
                 else:
-                    for i in range(half):
-                        FLASH[a + i] &= buf[i]
+                    _program(a, memoryview(buf)[:half])
             return -5
         if _refused():
             if refuse["partial"] and offset is not None and len(buf) >= 512:
                 half = (len(buf) // 512) * 256
-                for i in range(half):
-                    FLASH[a + i] &= buf[i]
+                _program(a, memoryview(buf)[:half])
             counts["refused"] += 1
             return -16
         _op_time()
         if offset is None:
             if a % SECTOR or len(buf) % SECTOR:
                 raise OSError(22)
-            FLASH[a:a + len(buf)] = b"\xff" * len(buf)
+            _erase(a, len(buf))
             counts["erase"] += len(buf) // SECTOR
-        for i in range(len(buf)):
-            FLASH[a + i] &= buf[i]
+        _program(a, buf)
         counts["program"] += 1
 
     def ioctl(self, op, arg):
@@ -208,13 +235,13 @@ class Flash:
             _interrupt()
             if _cut():
                 if cut["partial"] and cut["hits"] == 1:
-                    FLASH[a:a + SECTOR // 2] = b"\xff" * (SECTOR // 2)
+                    _erase(a, SECTOR // 2)
                 return -5
             if _refused():
                 counts["refused"] += 1
                 return -16
             _op_time()
-            FLASH[a:a + SECTOR] = b"\xff" * SECTOR
+            _erase(a, SECTOR)
             counts["erase"] += 1
             return 0
         if op in (1, 2, 3):
@@ -238,9 +265,8 @@ class Raw:
     def writeblocks(self, block, buf, offset=None):
         a = self.base + block * SECTOR + (offset or 0)
         if offset is None:
-            FLASH[a:a + len(buf)] = b"\xff" * len(buf)
-        for i in range(len(buf)):
-            FLASH[a + i] &= buf[i]
+            _erase(a, len(buf))
+        _program(a, buf)
 
     def ioctl(self, op, arg):
         if op == 4:
@@ -249,6 +275,6 @@ class Raw:
             return SECTOR
         if op == 6:
             a = self.base + arg * SECTOR
-            FLASH[a:a + SECTOR] = b"\xff" * SECTOR
+            _erase(a, SECTOR)
             return 0
         return 0

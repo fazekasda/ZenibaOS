@@ -4,12 +4,16 @@
 
   run.py --upy <micropython> --src <dir with the S03 and S02 boot modules>
          --fakes <dir with fake rp2.py, zeniba_p08.py and _zeniba_flash.py>
-         [--only NAME ...]
+         [--only NAME ...] [--jobs N]
 
 Each fixture must print "<name>: ok". Each mutant removes one safeguard from
 a copy of the modules and must make the named fixture fail; a mutant whose
 pattern is not found exactly once is an error, so a refactor cannot silently
 retire it. Exit status 0 only if every fixture passes and every mutant fails.
+
+--jobs runs that many fixtures and mutants at once. Each has its own process,
+its own simulated flash and its own copy of the modules, and the results are
+printed in the order of the tables below whichever finishes first.
 """
 import argparse
 import os
@@ -17,12 +21,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURES = ("public_mount", "selection_commit", "recovery_boot", "import_shadow")
 # import_shadow.py needs the modules frozen into the port, as on the badge:
 # each run builds the unix port with build_frozen.sh from its source copy.
+# The builds share a directory, so they run one at a time, and after the
+# first only the frozen modules are compiled again.
 FROZEN = ("import_shadow",)
+frozen_lock = threading.Lock()
 
 # name, fixture that must fail, file, [(old, new), ...]
 MUTANTS = (
@@ -79,22 +88,28 @@ MUTANTS = (
 )
 
 
-_builds = [0]
+def build_frozen(mp, src, fakes, out, jobs):
+    with frozen_lock:
+        return subprocess.run(["sh", os.path.join(HERE, "build_frozen.sh"), mp, src, fakes, out],
+                              capture_output=True, text=True, timeout=1800,
+                              env=dict(os.environ, NIX_BUILD_CORES=str(jobs)))
 
 
 def run(upy, src, fakes, name, mp=None):
-    if name in FROZEN:
-        if mp is None:
-            return False, "%s needs --mp, the pinned MicroPython tree" % name
-        _builds[0] += 1
-        b = subprocess.run(["sh", os.path.join(HERE, "build_frozen.sh"), mp, src, fakes,
-                            "frozen%d" % _builds[0]], capture_output=True, text=True, timeout=1800)
+    if name not in FROZEN:
+        return execute(name, [upy, "-X", "heapsize=96M", os.path.join(HERE, name + ".py"), src, fakes])
+    if mp is None:
+        return False, "%s needs --mp, the pinned MicroPython tree" % name
+    with tempfile.TemporaryDirectory(prefix="s03-frozen-") as work:
+        frozen = os.path.join(work, "micropython")
+        b = build_frozen(mp, src, fakes, frozen, 1)
         if b.returncode != 0:
-            return False, b.stdout + b.stderr
-        upy = b.stdout.strip().splitlines()[-1]
-        cmd = [upy, "-X", "heapsize=96M", os.path.join(HERE, name + ".py"), src]
-    else:
-        cmd = [upy, "-X", "heapsize=96M", os.path.join(HERE, name + ".py"), src, fakes]
+            # Not a caught mutant: nothing ran.
+            raise RuntimeError("build_frozen.sh failed\n" + b.stdout + b.stderr)
+        return execute(name, [frozen, "-X", "heapsize=96M", os.path.join(HERE, name + ".py"), src])
+
+
+def execute(name, cmd):
     p = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=1800)
     out = p.stdout + p.stderr
     return p.returncode == 0 and (name + ": ok") in out.splitlines(), out
@@ -109,6 +124,7 @@ def main():
                     "for the frozen-module fixture")
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--log", help="directory for each run's output")
+    ap.add_argument("--jobs", type=int, default=1, help="fixtures and mutants to run at once")
     a = ap.parse_args()
     # The fixtures run with the test directory as working directory.
     a.upy, a.src, a.fakes = (os.path.abspath(x) for x in (a.upy, a.src, a.fakes))
@@ -126,18 +142,14 @@ def main():
             with open(os.path.join(a.log, safe + ".log"), "w") as f:
                 f.write(out)
 
-    for name in FIXTURES:
-        if a.only and name not in a.only:
-            continue
+    a.jobs = max(1, a.jobs)
+
+    def fixture_run(name):
         ok, out = run(a.upy, a.src, a.fakes, name, a.mp)
         save(name, out)
-        print(out)
-        print("%s fixture %s" % ("ok  " if ok else "FAIL", name))
-        if not ok:
-            failed.append(name)
-    for label, fixture, fname, edits in MUTANTS:
-        if a.only and fixture not in a.only:
-            continue
+        return ok, "%s\n%s fixture %s" % (out, "ok  " if ok else "FAIL", name), name
+
+    def mutant_run(label, fixture, fname, edits):
         work = tempfile.mkdtemp(prefix="s03-mutant-")
         try:
             msrc = os.path.join(work, "src")
@@ -147,22 +159,32 @@ def main():
                 text = f.read()
             for old, new in edits:
                 if text.count(old) != 1:
-                    print("FAIL mutant %r: pattern found %d times: %r" % (label, text.count(old), old))
-                    failed.append("mutant " + label)
-                    break
+                    return False, "FAIL mutant %r: pattern found %d times: %r" % (
+                        label, text.count(old), old), "mutant " + label
                 text = text.replace(old, new)
-            else:
-                with open(path, "w") as f:
-                    f.write(text)
-                ok, out = run(a.upy, msrc, a.fakes, fixture, a.mp)
-                save("mutant " + label, out)
-                fails = [l for l in out.splitlines() if l.startswith("FAIL ")]
-                print("%s mutant %s: %s %s" % ("FAIL" if ok else "ok  ", label, fixture,
-                                               "passed" if ok else "fails (%s)" % (fails[0] if fails else out.strip().splitlines()[-1:])))
-                if ok:
-                    failed.append("mutant " + label)
+            with open(path, "w") as f:
+                f.write(text)
+            ok, out = run(a.upy, msrc, a.fakes, fixture, a.mp)
         finally:
             shutil.rmtree(work)
+        save("mutant " + label, out)
+        fails = [l for l in out.splitlines() if l.startswith("FAIL ")]
+        return not ok, "%s mutant %s: %s %s" % (
+            "FAIL" if ok else "ok  ", label, fixture,
+            "passed" if ok else "fails (%s)" % (fails[0] if fails else out.strip().splitlines()[-1:])), "mutant " + label
+
+    if a.mp and (not a.only or set(FROZEN) & set(a.only)):
+        # Compile the port itself on every core before anything else runs.
+        # A failure shows again in the fixture's own build.
+        build_frozen(a.mp, a.src, a.fakes, os.devnull, a.jobs)
+    with ThreadPoolExecutor(a.jobs) as pool:
+        tasks = [pool.submit(fixture_run, name) for name in FIXTURES if not a.only or name in a.only]
+        tasks += [pool.submit(mutant_run, *m) for m in MUTANTS if not a.only or m[1] in a.only]
+        for task in tasks:
+            good, report, name = task.result()
+            print(report, flush=True)
+            if not good:
+                failed.append(name)
     if failed:
         print("FAILED: " + ", ".join(failed))
         sys.exit(1)

@@ -384,6 +384,8 @@ sh firmware/storage/tests/build.sh "$lib/littlefs" /tmp/zf   # add the TinyUSB t
 sh firmware/storage/tests/run.sh /tmp/zf firmware/storage/zeniba_layout.ld
 ```
 
+Both scripts take `--jobs N` as their first argument: compilers at once for `build.sh`, mutants at once for `run.sh`. The unmutated tests always run one after another, before any mutant. A mutant counts as caught only when it prints a failed check, so one that cannot start fails the run.
+
 ## Bench procedure (not run)
 
 Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose LittleFS has been backed up (`mpremote cp -r :/ backup/`).

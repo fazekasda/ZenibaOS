@@ -32,6 +32,7 @@
 let
   inherit (pkgs) lib;
   fs = lib.fileset;
+  ports = import ../unix-ports.nix { inherit pkgs rust reference; };
   s05 = usbdisk.image;
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
   closePatch = ../netconfig/c/vfs-fat-close-invalidates.patch;
@@ -121,10 +122,9 @@ let
       fileset = fs.unions [
         ./main.py
         ./zeniba_shell.py
-        ./test
+        (fs.difference ./test (fs.union ./test/unix ./test/unix-variant))
         ../packages/zeniba_packages.py
         ../netconfig/zeniba_wifi.py
-        ../netconfig/c/vfs-fat-close-invalidates.patch
         ../network-service/zeniba_net.py
         ../usbdisk/zeniba_disk.py
         ../usbdisk/test/fake/rp2.py
@@ -137,16 +137,7 @@ let
         ../storage/zeniba_storage.py
         ../storage/test/fake/rp2.py
         ../storage/test/gen_layout.py
-        ../../firmware/Cargo.toml
-        ../../firmware/Cargo.lock
-        ../../firmware/src
         ../../firmware/storage/zeniba_layout.h
-        ../../firmware/storage/zeniba_flash.h
-        ../../firmware/usbdisk
-        ../../firmware/runtime/zeniba_supervisor.h
-        ../../firmware/runtime/zeniba_loader.c
-        ../../firmware/runtime/zeniba_loader.h
-        ../../firmware/runtime/tests/unix/zeniba
         # fake_names.py reads the real module tables.
         ../../firmware/runtime/zeniba_runtime.c
         ../../firmware/runtime/zeniba_ipc_py.c
@@ -155,29 +146,10 @@ let
       ];
     };
     PYTHONDONTWRITEBYTECODE = 1;
-    nativeBuildInputs = [
-      pkgs.python3
-      rust
-    ];
+    nativeBuildInputs = [ pkgs.python3 ];
     dontConfigure = true;
     buildPhase = ''
       runHook preBuild
-      # The supervisor, built for the host as runtime-host-abi builds it.
-      export CARGO_HOME="$TMPDIR/cargo-home"
-      cargo build --offline --locked --release --features vm --manifest-path firmware/Cargo.toml \
-        --target-dir "$TMPDIR/target" > build-log 2>&1 || { cat build-log; exit 1; }
-      cp -R --no-preserve=mode ${reference.sources.micropython} mp
-      cp -R experiment/launcher/test/unix-variant mp/ports/unix/variants/zeniba-shell
-      # The image's FAT driver: S06's close patch.
-      patch -d mp -p1 --forward --no-backup-if-mismatch < experiment/netconfig/c/vfs-fat-close-invalidates.patch
-      mods=$(mktemp -d "$TMPDIR/mods.XXXXXX")
-      ln -s "$PWD/firmware/runtime/tests/unix/zeniba" "$mods/zeniba"
-      ln -s "$PWD/firmware/usbdisk/tests/unix/zdisk" "$mods/zdisk"
-      ln -s "$PWD/experiment/launcher/test/unix/zsv" "$mods/zsv"
-      make -C mp/mpy-cross -j"$NIX_BUILD_CORES" >> build-log 2>&1 || { cat build-log; exit 1; }
-      make -C mp/ports/unix -j"$NIX_BUILD_CORES" VARIANT=zeniba-shell USER_C_MODULES="$mods" \
-        ZENIBA_RUNTIME_DIR="$PWD/firmware/runtime" ZENIBA_SV_LIB="$TMPDIR/target/release/libzenibaos.a" \
-        >> build-log 2>&1 || { cat build-log; exit 1; }
       src=$(mktemp -d "$TMPDIR/src.XXXXXX")
       fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
       # What the U01 image freezes.
@@ -200,9 +172,10 @@ let
       for pair in shell:mutants seams:seams_mutants; do
         fixture=''${pair%%:*}
         status=0
-        python3 -I experiment/launcher/test/run.py --upy mp/ports/unix/build-zeniba-shell/micropython \
+        python3 -I experiment/launcher/test/run.py --upy ${ports.shell}/bin/micropython \
           --src "$src" --fakes "$fakes" --harness experiment/volumes/test \
-          --fixture "$fixture" --mutants "''${pair#*:}" --log "logs/$fixture" > "$fixture-log" 2>&1 || status=$?
+          --fixture "$fixture" --mutants "''${pair#*:}" --log "logs/$fixture" \
+          --jobs "$NIX_BUILD_CORES" > "$fixture-log" 2>&1 || status=$?
         cat "$fixture-log"
         cat "$fixture-log" >> test-log
         [ "$status" -eq 0 ]
@@ -239,4 +212,6 @@ let
 in
 {
   inherit image hostTests check;
+  # The fixtures' unix port, for the candidate's.
+  port = ports.shell;
 }
