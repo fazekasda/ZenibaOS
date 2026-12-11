@@ -68,4 +68,11 @@ MUTANTS = (
        "        \"phase\": PHASE_HELD,\n")],
      "measure records the live phase",
      "zeniba_procman.py"),
+    # HF13: a gc.collect() in the Home hook cost 139 to 151 ms per press
+    # on the badge.
+    ("HF13: the Home hook collects garbage",
+     [("    m = {\n        \"gen\": gen,\n",
+       "    gc.collect()\n    m = {\n        \"gen\": gen,\n")],
+     "the Home hook does not collect",
+     "zeniba_procman.py"),
 )

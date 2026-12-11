@@ -419,6 +419,53 @@ def case_notice_redraw():
     check(sh.mode == "launcher", "a notice while the launcher is shown keeps the launcher (%r)" % sh.mode)
 
 
+class CountingGC:
+    """Stands in for procman's gc module: collect() counts and costs about
+    what the badge measured (HF13); the heap figures come from the real gc."""
+
+    def __init__(self, real):
+        self.real = real
+        self.collects = 0
+
+    def collect(self):
+        self.collects += 1
+        z._advance(140)
+
+    def mem_free(self):
+        return self.real.mem_free()
+
+    def mem_alloc(self):
+        return self.real.mem_alloc()
+
+
+def case_home_no_collect():
+    h.case("Home: the hook records the heap without a gc.collect() (HF13)")
+    sh = boot_holder()
+    pm = procman()
+    real = pm.gc
+    fake = CountingGC(real)
+    n0 = len(sh.logged.lines)
+    pm.gc = fake
+    try:
+        press(sh, HOME)
+    finally:
+        pm.gc = real
+    lines = sh.logged.lines[n0:]
+    slow = [s for s in lines if "home hook of zeniba_procman took" in s]
+    check(sh.mode == "launcher", "HOME opened the launcher (%r)" % sh.mode)
+    check(fake.collects == 0 and not slow,
+          "the Home hook does not collect (%d collects, %r)" % (fake.collects, slow))
+    last = pm.MEASURE[-1] if pm.MEASURE else {}
+    check(last.get("gen") == z.occupant(FG) and last.get("phase") == HELD and last.get("queued") == 0
+          and len(last.get("ipc", ())) == 16
+          and type(last.get("free")) is int and type(last.get("alloc")) is int
+          and last["free"] > 0 and last["alloc"] > 0,
+          "the record keeps gen, phase, queued, ipc and the heap (%r)" % (last,))
+    want = "procman: Home gen=%d queued=%d free=%d alloc=%d" % (
+        last.get("gen", -1), last.get("queued", -1), last.get("free", -1), last.get("alloc", -1))
+    check(want in lines, "the console line keeps its format (%r not in %r)" % (want, lines))
+
+
 case_attach()
 case_display()
 case_stop()
@@ -428,4 +475,5 @@ case_pause_resume()
 case_switch()
 case_measure()
 case_measure_bound()
+case_home_no_collect()
 h.finish("procman")
