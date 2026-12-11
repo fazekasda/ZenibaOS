@@ -84,6 +84,14 @@ static mp_obj_t zlt_entry(mp_obj_t slot_in, mp_obj_t name) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(zlt_entry_obj, zlt_entry);
 
+// event(app, ctx, kind, arg): delivers one event, as a dispatcher does.
+static mp_obj_t zlt_event(size_t n_args, const mp_obj_t *args) {
+    (void)n_args;
+    return zl_call_event(args[0], args[1], (uint32_t)mp_obj_get_int_truncated(args[2]),
+        (uint32_t)mp_obj_get_int_truncated(args[3]));
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zlt_event_obj, 4, 4, zlt_event);
+
 static mp_obj_t zlt_teardown(mp_obj_t slot) {
     zl_teardown(slot_arg(slot));
     return mp_const_none;
@@ -145,6 +153,7 @@ static const mp_rom_map_elem_t zlt_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_reset), MP_ROM_PTR(&zlt_reset_obj) },
     { MP_ROM_QSTR(MP_QSTR_new), MP_ROM_PTR(&zlt_new_obj) },
     { MP_ROM_QSTR(MP_QSTR_entry), MP_ROM_PTR(&zlt_entry_obj) },
+    { MP_ROM_QSTR(MP_QSTR_event), MP_ROM_PTR(&zlt_event_obj) },
     { MP_ROM_QSTR(MP_QSTR_teardown), MP_ROM_PTR(&zlt_teardown_obj) },
     { MP_ROM_QSTR(MP_QSTR_modules), MP_ROM_PTR(&zlt_modules_obj) },
     { MP_ROM_QSTR(MP_QSTR_root), MP_ROM_PTR(&zlt_root_obj) },

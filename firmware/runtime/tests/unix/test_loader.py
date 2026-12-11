@@ -232,6 +232,12 @@ if MPY:
     with open(MPY, "rb") as src:
         write("tree/compiled.mpy", src.read(), "wb")
 
+# Apps for test_events(): one without on_event (HF8), and one whose callback
+# records, returns and raises.
+write("quiet/main.py", "def start(ctx):\n    pass\n")
+write("loud/main.py", "SEEN = []\ndef on_event(ctx, kind, arg):\n    SEEN.append((ctx, kind, arg))\n"
+      "    if kind == 1:\n        raise AttributeError('guest')\n    return kind\n")
+
 # A module that only the default importer can see, through sys.path.
 write("syspath/outside.py", "WHERE = 'sys.path'\n")
 sys.path.append(BASE + "/syspath")
@@ -532,10 +538,44 @@ def test_owner():
     check("torn down contexts collected", grown < 24 * 1024, "heap grew by %d" % grown)
 
 
+def test_events():
+    # on_event is optional: the shell posts events no app asked for, and one
+    # that handles none keeps running (HF8).
+    zl.reset()
+    zl.new(FG, BASE + "/quiet")
+    zl.new(WORKER, BASE + "/loud")
+    quiet, loud = zl.entry(FG, "main.py"), zl.entry(WORKER, "main.py")
+    check("event without on_event dropped", zl.event(quiet, (FG, 1), 0x4201, 7) is None)
+    check("no on_event was added", not hasattr(quiet, "on_event"))
+    # With a callback it arrives unchanged, and its result comes back.
+    big = 0xFFFFFFFF
+    check("event result", zl.event(loud, (WORKER, 2), 0x4202, big) == 0x4202)
+    check("event arguments", loud.SEEN == [((WORKER, 2), 0x4202, big)], loud.SEEN)
+    # An AttributeError of the guest's own code is not taken for a missing
+    # callback.
+    check("guest AttributeError raised", raises(AttributeError, zl.event, loud, (WORKER, 2), 1, 0))
+
+    # Apps registered as factories are class instances.
+    class Quiet:
+        def start(self, ctx):
+            pass
+
+    class Loud(Quiet):
+        def on_event(self, ctx, kind, arg):
+            return (self, ctx, kind, arg)
+
+    app = Loud()
+    check("instance without on_event", zl.event(Quiet(), (FG, 1), 2, 3) is None)
+    check("instance event", zl.event(app, (FG, 1), 2, 3) == (app, (FG, 1), 2, 3))
+    zl.teardown(FG)
+    zl.teardown(WORKER)
+
+
 test_same_package_pair()
 test_identical_names()
 test_imports()
 test_owner()
+test_events()
 zl.reset()
 if failures:
     print("host_loader: %d failures" % len(failures))

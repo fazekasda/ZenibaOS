@@ -218,7 +218,9 @@ def test_errors_reported():
     c = Client()
     # Missing service, by name and by stale token.
     check(t.call(FG, ipc.request, "weather", 1, c.cb) == ipc.MISSING, "missing")
+    check(t.stats()["missing"] == 1, "a refusal by name is counted")
     check(t.call(FG, ipc.lookup, "weather") is None, "lookup missing")
+    check(t.stats()["missing"] == 1, "a lookup is not a refusal")
     s = Server(reply_now=False)
     t.call(WK, ipc.register, "weather", s.handler)
     # Busy: the worker's queue holds QUEUE_DEPTH untaken requests.
