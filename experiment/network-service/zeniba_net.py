@@ -103,9 +103,16 @@ PHASES = ("new", "wait-link", "resolving", "connecting", "handshake", "head", "b
 LINK_OFF = 0
 LINK_JOINING = 1
 LINK_UP = 2
-LINK_LOST = 3  # was up, went down; transfers that needed it ended with ERR_LINK
-LINK_FAILED = 4  # join did not complete
+LINK_LOST = 3  # was up, went down; transfers that needed it ended with ERR_LINK; rejoined automatically
+LINK_FAILED = 4  # join did not complete; rejoined automatically
 LINK_NAMES = ("off", "joining", "up", "lost", "failed")
+
+# HF11: from lost or failed the service joins again by itself, unless system
+# code called leave() or shutdown(). Each pause is counted from the moment the
+# link entered lost or failed, so from the end of the previous attempt; the
+# last one repeats. The sequence restarts when the link is up again.
+RETRY_PAUSES_MS = (5000, 15000, 30000, 60000)
+JOIN_TIMEOUT_MS = 30000
 
 # Limits.
 MAX_TRANSFERS = 2  # total, across instances; each holds one TLS session
@@ -281,6 +288,9 @@ class Service:
         self.link_since = port.ticks_ms()
         self.join_deadline = 0
         self.join_ms = 0
+        self._left = False  # leave() or shutdown() since the last join(): no automatic retry
+        self._retrying = False  # the current join is an automatic retry
+        self._retry_n = 0  # automatic retries since the link was last up
         self._config = None
         self._ca = None
         self._transfers = []
@@ -301,6 +311,7 @@ class Service:
             "buffer_peak": 0,  # largest fill seen in any ring
             "link_lost": 0,
             "joins": 0,
+            "retries": 0,  # automatic rejoins started from lost or failed (HF11)
             "poll_max_us": 0,
             "refused": 0,  # open() calls refused synchronously
             "close_errors": 0,  # port.close() raised; the socket is released anyway
@@ -315,20 +326,29 @@ class Service:
         self._config = config
         self._ca = ca_der
 
-    def join(self, timeout_ms=30000):
+    def join(self, timeout_ms=JOIN_TIMEOUT_MS):
         """Starts a station association. Returns at once; poll() tracks it.
         Only system code may call this. Running transfers keep their socket
-        until poll() sees the link drop."""
+        until poll() sees the link drop. Clears a previous leave(), so a later
+        loss or failure is retried automatically."""
         if self._config is None:
             raise NetError("not configured")
+        self._left = False
+        self._retrying = False
+        self._retry_n = 0
+        self._start_join(timeout_ms)
+
+    def _start_join(self, timeout_ms):
         self.port.join(self._config)
         self.stats["joins"] += 1
         self._set_link(LINK_JOINING)
         self.join_deadline = self.port.ticks_add(self.port.ticks_ms(), timeout_ms)
 
     def leave(self):
-        """Ends the association. Transfers that are running end with ERR_LINK
-        at the next poll()."""
+        """Ends the association and stops automatic rejoining until the next
+        join(). Keeps the link state and the configuration. Transfers that
+        are running end with ERR_LINK at the next poll()."""
+        self._left = True
         self.port.leave()
 
     def _set_link(self, state):
@@ -337,18 +357,46 @@ class Service:
             self.link_since = self.port.ticks_ms()
 
     def _poll_link(self, now):
-        up = self.port.link_up()
+        port = self.port
+        up = port.link_up()
         if self.link == LINK_JOINING:
             if up:
                 # Before _set_link(), which restarts link_since.
-                self.join_ms = self.port.ticks_diff(now, self.link_since)
+                self.join_ms = port.ticks_diff(now, self.link_since)
+                self._retry_n = 0
                 self._set_link(LINK_UP)
-            elif self.port.ticks_diff(self.join_deadline, now) <= 0 or self.port.join_failed():
-                self.port.leave()
+            elif port.ticks_diff(self.join_deadline, now) <= 0 or port.join_failed():
+                # A first join leaves the radio. A retry does not, so the
+                # driver's own recovery keeps running until the next retry,
+                # which leaves right before it joins.
+                if not self._retrying:
+                    port.leave()
                 self._set_link(LINK_FAILED)
-        elif self.link == LINK_UP and not up:
-            self.stats["link_lost"] += 1
-            self._set_link(LINK_LOST)
+        elif self.link == LINK_UP:
+            if not up:
+                self.stats["link_lost"] += 1
+                self._set_link(LINK_LOST)
+        elif self.link == LINK_LOST or self.link == LINK_FAILED:
+            if up:
+                # The driver rejoined by itself. No join, no counter moves.
+                self._retry_n = 0
+                self._set_link(LINK_UP)
+            elif self._config is not None and not self._left:
+                pause = RETRY_PAUSES_MS[min(self._retry_n, len(RETRY_PAUSES_MS) - 1)]
+                if port.ticks_diff(now, self.link_since) >= pause:
+                    self._retry()
+
+    def _retry(self):
+        # Never raises: poll() must go on to step the transfers.
+        self._retry_n += 1
+        self.stats["retries"] += 1
+        self._retrying = True
+        try:
+            self.port.leave()
+            self._start_join(JOIN_TIMEOUT_MS)
+        except Exception:  # noqa: BLE001 - the attempt failed, the next pause applies
+            self.link = LINK_FAILED
+            self.link_since = self.port.ticks_ms()
 
     # -- guest API -----------------------------------------------------------
 
@@ -450,6 +498,7 @@ class Service:
         for t in victims:
             self._finish(t, ERR_SHUTDOWN, 0)
             self._forget(t)
+        self._left = True
         self.port.leave()
         self._set_link(LINK_OFF)
 

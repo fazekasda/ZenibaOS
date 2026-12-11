@@ -282,9 +282,10 @@ def evaluate_replacement(events, scenario, expect):
           and count[2]["request"] == opened[2]["request"],
           "count=%s" % (count and count[2]["count"]))
     # What the service saw, not the radio: link_lost and joins move only when
-    # a service poll finds the link down or system code joins again, and
-    # `samples` counts those polls. A drop and recovery between two polls
-    # leaves no trace here. docs/lifecycle-gate.md#timeline-and-measurements.
+    # a service poll finds the link down or a join starts: system code's, or
+    # the service's own retry after a loss (HF11). A driver that rejoins by
+    # itself moves neither. `samples` counts those polls. A drop and recovery
+    # between two polls leaves no trace here. docs/lifecycle-gate.md#timeline-and-measurements.
     link = first(events, LINK_CHECK)
     up = first(events, LINK_UP)
     ok = (link is not None and up is not None and up[2]["state"] == link[2]["state"] == "up"

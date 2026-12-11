@@ -79,4 +79,8 @@ MUTANTS = (
     ("a stopped worker's reason is not kept",
      [("            self.worker_note = \"%s %s\" % (self.wk_label, stop_text(reason, detail))\n", "")],
      "reason is kept"),
+    ("the network service never rejoins (HF11)",
+     [("                if port.ticks_diff(now, self.link_since) >= pause:\n",
+       "                if False:\n")],
+     "an automatic retry", "zeniba_net.py"),
 )

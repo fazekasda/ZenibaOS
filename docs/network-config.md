@@ -170,7 +170,7 @@ The published result is `(state, interrupted, reason)`.
 | `joining` | Left the old association and started joining the selected network | transfers ended with `link` | `""` |
 | `off` | No network selected: left the association, radio off | as above | `""` |
 | `refused` | The saved settings are not usable; nothing changed | 0 | e.g. `saved settings malformed: wifi.json: not JSON` |
-| `failed` | The service or radio raised after the transfers were ended. The link is left `failed`, and another reconnect may be tried. | as above | e.g. `join raised OSError errno 5` |
+| `failed` | The service or radio raised after the transfers were ended. The link is left `failed` and the service does not retry it by itself; another reconnect may be tried. | as above | e.g. `join raised OSError errno 5` |
 | `expired` | The result is no longer kept | 0 | `""` |
 
 All requests queued before core 0 next polls are served by one operation, and each of them reports that operation's result. A request never reports another operation's result. The module keeps the results of the last `HISTORY` (4) operations; an older request reports `expired`. Reasons name the step and the exception type and errno only, never an exception's message, which a radio driver could have filled with an SSID.
@@ -186,11 +186,11 @@ Which instances get the facade is U01's decision. A reconnect ends every instanc
 3. The association is left (`Service.leave()`).
 4. With a network selected, the service is configured with its credentials and joins. The result is `("joining", n, "")`, where `n` is the number of transfers ended in step 2. With none selected the link goes `off` and the result is `("off", n, "")`.
 
-If ending the transfers, `leave()`, `configure()` or `join()` raises, the reconnect leaves the radio again, ignoring a second error, and sets the link to `failed`. System code's `reconnect()` raises `WifiError` with `state` `failed`, the count of interrupted transfers and a redacted reason. A guest's request reports `("failed", n, reason)`. `poll()` never raises, so the core 0 loop keeps running. Transfers already ended keep their one END, which the service delivers at its next poll. A transfer that step 2 did not reach ends with `link` at the next poll because the link is not up. Another reconnect starts from that state and can succeed.
+If ending the transfers, `leave()`, `configure()` or `join()` raises, the reconnect leaves the radio again, ignoring a second error, and sets the link to `failed`. System code's `reconnect()` raises `WifiError` with `state` `failed`, the count of interrupted transfers and a redacted reason. A guest's request reports `("failed", n, reason)`. `poll()` never raises, so the core 0 loop keeps running. Transfers already ended keep their one END, which the service delivers at its next poll. A transfer that step 2 did not reach ends with `link` at the next poll because the link is not up. Another reconnect starts from that state and can succeed. Because the reconnect called `leave()`, the service does not retry this `failed` link by itself. A join that the reconnect started and that fails later on its own, for example with a wrong key or no access point, is retried by the service on its schedule ([network service](network-service.md#association)).
 
 Step 2 runs before the join on purpose. Without it a transfer would fail with `ERR_LINK` only if a `poll()` saw the link down. If the new association came up before that, the old socket would keep reading on the new network.
 
-The P07 rules still hold afterwards. Each transfer ends exactly once (`double_end` stays 0), END is never posted to a stale generation, a replacement instance in the same slot hears nothing of its predecessor's transfers, and the service never retries. A transfer opened after the reconnect waits in `wait-link` until the new association is up and then runs normally.
+The P07 rules still hold afterwards. Each transfer ends exactly once (`double_end` stays 0), END is never posted to a stale generation, a replacement instance in the same slot hears nothing of its predecessor's transfers, and the service never sends a request twice. A transfer opened after the reconnect waits in `wait-link` until the new association is up and then runs normally.
 
 ## For downstream tasks
 
@@ -255,13 +255,13 @@ The two networks are synthetic identities, `zeniba-synthetic-a` and `zeniba-synt
 7. **Released for disk mode.** A guest's save raises `ENODEV`; the link is unchanged.
 8. **Credentials matter.** Network B saved with a wrong key: the reconnect's join fails with bad authentication. Saved with the right key, the badge joins B. `select(None)` and a reconnect turn the link off.
 9. **Results belong to their operation.** While the simulated radio disconnects, a guest issues another request and reads the results for it and both requests in the current batch. All three are still pending. When the poll returns, both requests in the batch report `("joining", 0, "")`. The new request stays pending until the next poll. A subsequent reconnect with a malformed file reports `refused`. The fixture also checks eviction after four newer operations and `ValueError` for an unknown request number.
-10. **The radio raises during a reconnect.** A worker holds a transfer in its paced pause, and the next `connect()` of the simulated radio raises `OSError(EIO)`. The worker's request reports `("failed", 1, "join raised OSError errno 5")`. Its transfer gets exactly one END (`link`, detail 5), the link is `failed`, and the core 0 loop keeps running with no END repeated. The worker's next request joins. A system `reconnect()` with the same fault raises `WifiError` with `state` `failed` and the same reason. A system retry joins, and a transfer after it completes with the right digest.
+10. **The radio raises during a reconnect.** A worker holds a transfer in its paced pause, and the next `connect()` of the simulated radio raises `OSError(EIO)`. The worker's request reports `("failed", 1, "join raised OSError errno 5")`. Its transfer gets exactly one END (`link`, detail 5), the link is `failed`, and the core 0 loop keeps running with no END repeated. The worker's next request joins. A system `reconnect()` with the same fault raises `WifiError` with `state` `failed` and the same reason. A system retry joins, and a transfer after it completes with the right digest. Before that, with the failure moved 6 s into the past, no automatic retry joins, because the reconnect called `leave()`.
 
 The runner then checks the two server logs: every request the fixture announced appears exactly once on the expected network's server and never on the other, the completed ones with the manifest digest and the interrupted ones without a completion, and neither server saw a repeated request. It also scans every fixture's output and both server logs for the synthetic SSIDs and keys.
 
 ### Mutants
 
-`run.py` builds fifteen mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. A pattern that no longer matches exactly once fails the run. `--jobs` runs that many fixtures and mutants at once. Every `wifi_network` run has its own pair of P06 servers.
+`run.py` builds sixteen mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. A pattern that no longer matches exactly once fails the run. `--jobs` runs that many fixtures and mutants at once. Every `wifi_network` run has its own pair of P06 servers.
 
 | Mutant | Fixture |
 | --- | --- |
@@ -280,6 +280,7 @@ The runner then checks the two server logs: every request the fixture announced 
 | a guest's reconnect runs inside its callback | `wifi_network` |
 | `result(n)` reports the latest operation instead of request `n`'s | `wifi_network` |
 | an exception from the radio escapes the reconnect's recovery | `wifi_network` |
+| the service's automatic rejoin ignores `leave()` (HF11) | `wifi_network` |
 
 The unpatched control run of `wifi_deferred_close` plays the same role for the C patch.
 

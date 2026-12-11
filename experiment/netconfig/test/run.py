@@ -95,6 +95,9 @@ MUTANTS = (
      [("        return _request()\n",
        "        n = _request()\n        _s[\"applied\"] = n\n"
        "        _s[\"ops\"].append((n, n) + _run())\n        return n\n")]),
+    ("an automatic rejoin ignores leave() (HF11)", "wifi_network", "zeniba_net.py",
+     [("            elif self._config is not None and not self._left:\n",
+       "            elif self._config is not None:\n")]),
 )
 
 

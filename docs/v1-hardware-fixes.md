@@ -178,7 +178,7 @@ The first and the fourth together reach about 93 mA at level 128. With a linear 
 
 ## HF11 · Wi-Fi comes back after an outage
 
-**Status.** Found in session 2 (H7.06), not fixed. After any loss of the access point the badge stays offline until it restarts or the wearer uses `Sleep` and wakes it.
+**Status.** Found in session 2 (H7.06). Fixed in the HF11 pull request: from `lost` or `failed` the service goes back to `up` when the driver rejoins by itself, and otherwise joins again after 5, 15, 30 and then every 60 s ([network service](network-service.md#association)). Hardware re-check pending: H7.06 with 60 s and 3 min outages and a boot with the hotspot off, and P08 on both images. Before the fix, after any loss of the access point the badge stayed offline until it restarted or the wearer used `Sleep` and woke it.
 
 **Defect.** `Service._poll_link()` in `experiment/network-service/zeniba_net.py` goes from `up` to `lost` when the link drops, and from `joining` to `failed` when a join takes over 30 s. It has no way out of either state, and nothing in the shell calls `join()` again. Two runs on the candidate `b07fa13c…` with the bench's hotspot:
 
