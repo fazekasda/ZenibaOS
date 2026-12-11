@@ -572,8 +572,10 @@ mp_obj_t zl_load_entry(uint8_t slot, mp_obj_t entry) {
 mp_obj_t zl_call_event(mp_obj_t app, mp_obj_t ctx, uint32_t kind, uint32_t arg) {
     mp_obj_t on_event[5];
     // The shell posts events the app never asked for, so an app that handles
-    // none must not be stopped by them.
-    mp_load_method_maybe(app, MP_QSTR_on_event, on_event);
+    // none must not be stopped by them. The protected load also takes an
+    // AttributeError from the app's own __getattr__ for "no callback"; it ends
+    // before the call, so the callback's own errors still get out.
+    mp_load_method_protected(app, MP_QSTR_on_event, on_event, false);
     if (on_event[0] == MP_OBJ_NULL) {
         return mp_const_none;
     }
