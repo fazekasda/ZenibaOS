@@ -238,6 +238,7 @@ class RunnerTest(unittest.TestCase):
 
     def test_a_boot_drive_beside_a_running_badge_is_not_flashed(self):
         ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        ctx.session.update_info(board={"usb_serial": "49a88fae7ca2f00b"})
         self.assertTrue(ctx.badge().wait_connected(3.0))
         import devices
 
@@ -249,6 +250,151 @@ class RunnerTest(unittest.TestCase):
                 phases.flash(ctx, "candidate")
         self.assertIn("another board", str(e.exception))
         mounted.assert_not_called()
+
+    def test_another_boards_boot_drive_is_not_flashed(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        ctx.session.update_info(board={"usb_serial": "49a88fae7ca2f00b"})
+        import devices
+
+        drive = {"path": "/dev/sdz1", "serial": None, "parent": {"serial": "E0C9125B0D9B"}}
+        with mock.patch.object(phases, "image_path", return_value=Path("x.uf2")), \
+                mock.patch.object(devices, "lsblk", return_value=[]), \
+                mock.patch.object(devices, "find_boot_drive", return_value=drive), \
+                mock.patch.object(type(ctx.badge()), "connected", return_value=False), \
+                mock.patch.object(devices, "mount") as mounted:
+            with self.assertRaises(phases.StepError) as e:
+                phases.flash(ctx, "candidate")
+        self.assertIn("not the badge's", str(e.exception))
+        mounted.assert_not_called()
+
+    def test_the_fixture_stops_when_this_process_started_it(self):
+        import subprocess
+        import sys
+
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "fixture.py"])
+        (ctx.path / "fixture.pid").write_text("%d good\n" % p.pid)
+        self.assertEqual(phases.fixture_pid(ctx), (p.pid, "good"))
+        phases.fixture_stop(ctx)
+        self.assertEqual(phases.fixture_pid(ctx), (None, None))
+        p.returncode = 0  # collected by fixture_pid()
+
+    def test_a_stale_pid_file_stops_nothing(self):
+        import subprocess
+        import sys
+
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            (ctx.path / "fixture.pid").write_text("%d good\n" % p.pid)
+            self.assertEqual(phases.fixture_pid(ctx), (None, None))
+            phases.fixture_stop(ctx)
+            self.assertIsNone(p.poll())
+        finally:
+            p.kill()
+            p.wait()
+
+    def test_a_session_without_a_serial_flashes_nothing(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        ctx.session.update_info(board={})
+        import devices
+
+        drive = {"path": "/dev/sdz1", "serial": None, "parent": {"serial": "E0C9125B0D9B"}}
+        with mock.patch.object(phases, "image_path", return_value=Path("x.uf2")), \
+                mock.patch.object(devices, "lsblk", return_value=[]), \
+                mock.patch.object(devices, "find_boot_drive", return_value=drive), \
+                mock.patch.object(type(ctx.badge()), "connected", return_value=False), \
+                mock.patch.object(devices, "mount") as mounted:
+            with self.assertRaises(phases.StepError) as e:
+                phases.flash(ctx, "candidate")
+        self.assertIn("names no badge", str(e.exception))
+        mounted.assert_not_called()
+
+    def test_a_session_without_a_serial_leaves_the_badge_running(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        ctx.session.update_info(board={})
+        import devices
+
+        with mock.patch.object(phases, "image_path", return_value=Path("x.uf2")), \
+                mock.patch.object(devices, "lsblk", return_value=[]), \
+                mock.patch.object(devices, "find_boot_drive", return_value=None), \
+                mock.patch.object(type(ctx.badge()), "bootloader") as boot:
+            with self.assertRaises(phases.StepError):
+                phases.flash(ctx, "candidate")
+        boot.assert_not_called()
+
+    def test_flash_needs_the_mux(self):
+        _quiet(["mux", "stop"])
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        with mock.patch.object(phases, "image_path", return_value=Path("x.uf2")):
+            with self.assertRaises(phases.StepError) as e:
+                phases.flash(ctx, "candidate")
+        self.assertIn("mux", str(e.exception))
+
+    def test_an_error_that_quotes_a_secret_still_leaves_a_record(self):
+        def action(ctx):
+            raise phases.StepError("bad line: " + SECRET)
+
+        self._phase(phases.Step("T9.01", "Leaky", action=action))
+        self.assertEqual(_quiet(["run", "T9"])[0], hwbench.EXIT_FAIL)
+        self.assertEqual(self._last("T9.01")["observed"], "bad line: [redacted]")
+
+    def test_a_lost_list_of_secrets_stops_recording(self):
+        (self.bench / "redact.txt").unlink()
+        phases.write_private(self.bench / "hotspot.json", "{}")
+        with self.assertRaises(SystemExit):
+            _quiet(["run", "T9"])
+        with self.assertRaises(SystemExit):
+            _quiet(["report"])
+
+    def test_attachments_survive_a_second_request(self):
+        proof = Path(self.tmp.name) / "proof.txt"
+        proof.write_text("x")
+        _quiet(["run", "T9", "--only", "T9.03"])
+        self.assertEqual(_quiet(["done", "T9.03", "--pass", "--attach", str(proof)])[0], hwbench.EXIT_MANUAL)
+        (self.session / "flag").write_text("x")
+        _quiet(["done", "T9.03", "--pass", "--no-continue"])
+        self.assertEqual([a["name"] for a in self._last("T9.03")["attachments"]], ["proof.txt"])
+
+    def test_checks_read_only_what_follows_the_last_reset(self):
+        def action(ctx):
+            self._launch("foreground clock launched as instance 1")(ctx)
+            time.sleep(0.3)
+            ctx.check_from = ctx.badge().mark("reset")
+
+        self._phase(phases.Step("T9.01", "Reset", action=action, timeout=0.5,
+                                expect=(("up", phases._ZEN + "foreground clock launched"),)))
+        self.assertEqual(_quiet(["run", "T9"])[0], hwbench.EXIT_FAIL)
+
+    def test_a_reported_failure_does_not_wait_and_keeps_the_capture(self):
+        self._phase(phases.Step("T9.01", "P08", "manual", instruction="x", timeout=60.0,
+                                expect=(("end", r"P08 .* END run="),),
+                                after=lambda ctx: phases._p08_export(ctx, "p08-run9")))
+        _quiet(["run", "T9"])
+        self.fake.emit("P08 0 ms BEGIN run=p8aa power_on_run=1 version=x\r\n")
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        rc, out = _quiet(["done", "T9.01", "--fail", "--note", "hung"])
+        self.assertEqual(rc, hwbench.EXIT_FAIL, out)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertIn("BEGIN run=p8aa", (self.session / "p08-run9.log").read_text())
+
+    def test_a_script_runs_on_a_fresh_interpreter(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        off = phases.script_start(ctx, "print()\nfor i in range(3):\n    print('TAG i=%d' % i)\nprint('TAG done')\n")
+        lines = phases.script_wait(ctx, off, "^TAG done", 5)
+        self.assertEqual([x for x in lines if x.startswith("TAG i")], ["TAG i=0", "TAG i=1", "TAG i=2"])
+        off = phases.script_start(ctx, "print()\nraise ValueError('no')\n")
+        with self.assertRaises(phases.StepError) as e:
+            phases.script_wait(ctx, off, "^TAG done", 5)
+        self.assertIn("ValueError", str(e.exception))
+        self.assertTrue(ctx.badge().interrupt())
+
+    def test_a_blank_value_is_no_value(self):
+        self._phase(phases.Step("T9.01", "Measure", "measure", instruction="x", asks=("ma",)))
+        _quiet(["run", "T9"])
+        with self.assertRaises(SystemExit):
+            _quiet(["done", "T9.01", "--pass", "--value", "ma= "])
 
     def test_done_refuses_a_step_that_is_not_pending(self):
         with self.assertRaises(SystemExit):
@@ -318,6 +464,52 @@ class PhaseTableTest(unittest.TestCase):
             for s in steps:
                 for _, pattern in s.expect:
                     re.compile(pattern)
+
+
+class StepActionTest(unittest.TestCase):
+    """Step actions whose badge and drive are stand-ins."""
+
+    def test_a_growing_heap_fails_the_held_step(self):
+        good = {"resumed": True, "bounded": True}
+        for got, fails in ((good, False), (dict(good, bounded=False), True), (dict(good, resumed=False), True)):
+            with mock.patch.object(phases, "script_start", return_value=0), \
+                    mock.patch.object(phases, "script_wait", return_value=[]), \
+                    mock.patch.object(phases, "keep_lines", return_value="held.txt"), \
+                    mock.patch.object(phases, "parsed", return_value=got), \
+                    mock.patch.object(phases, "reset_via_repl"):
+                if fails:
+                    with self.assertRaises(phases.StepError):
+                        phases.h7_held(None)
+                else:
+                    self.assertEqual(phases.h7_held(None)["log"], "held.txt")
+
+    def _scan(self, root, **patches):
+        (root / "apps" / "mine").mkdir(parents=True)
+        (root / "apps" / "mine" / "main.py").write_text("x = 1\n")
+        with mock.patch.object(phases, "enter_disk_mode", return_value=({"path": "/dev/sdz"}, str(root))), \
+                mock.patch.object(phases, "devices", return_value=mock.Mock()), \
+                mock.patch.object(phases, "eject") as eject:
+            with contextlib.ExitStack() as stack:
+                for target, name, value in patches.get("broken", ()):
+                    stack.enter_context(mock.patch.object(target, name, value))
+                with self.assertRaises(OSError):
+                    phases.h6_scan(None)
+        eject.assert_called_once()
+        self.assertEqual((root / "apps" / "mine" / "main.py").read_text(), "x = 1\n")
+        self.assertEqual(sorted(p.name for p in (root / "apps").iterdir()), ["mine"])
+        self.assertFalse((root / "apps-aside").exists())
+
+    def test_the_scan_step_puts_the_apps_back_when_it_cannot_start(self):
+        def half_copy(_ctx, mnt, _src, dst):
+            (Path(mnt) / dst).mkdir(parents=True)
+            raise OSError("drive full")
+
+        def no_rename(_self, _target):
+            raise OSError("read-only")
+
+        for broken in ((phases, "copy_into", half_copy), (Path, "rename", no_rename)):
+            with tempfile.TemporaryDirectory() as tmp:
+                self._scan(Path(tmp), broken=(broken,))
 
 
 if __name__ == "__main__":

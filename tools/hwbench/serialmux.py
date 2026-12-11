@@ -191,6 +191,7 @@ class Mux:
             except OSError:
                 pass
             self._fd = None
+            self._flush_partial(float("inf"))
         self._path = None
 
     def _read_port(self):
