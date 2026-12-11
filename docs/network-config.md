@@ -261,7 +261,7 @@ The runner then checks the two server logs: every request the fixture announced 
 
 ### Mutants
 
-`run.py` builds fifteen mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. A pattern that no longer matches exactly once fails the run.
+`run.py` builds fifteen mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. A pattern that no longer matches exactly once fails the run. `--jobs` runs that many fixtures and mutants at once. Every `wifi_network` run has its own pair of P06 servers.
 
 | Mutant | Fixture |
 | --- | --- |
@@ -388,7 +388,7 @@ cp experiment/storage/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.p
 cp experiment/netconfig/test/*.py experiment/volumes/test/s03_harness.py /tmp/s06/test/
 nix develop -c python3 -I /tmp/s06/test/run.py --upy /tmp/mp/ports/unix/build-zeniba-netcfg/micropython \
    --control-upy /tmp/mp/ports/unix/build-control/micropython \
-   --src /tmp/s06/src --fakes /tmp/s06/fakes --fixture tools/paced-fixture/fixture.py [--only wifi_network]
+   --src /tmp/s06/src --fakes /tmp/s06/fakes --fixture tools/paced-fixture/fixture.py [--only wifi_network] [--jobs 4]
 ```
 
 ## Bench procedure (not run)

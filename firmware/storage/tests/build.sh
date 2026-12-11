@@ -1,10 +1,16 @@
 #!/bin/sh
 # Builds and runs the flash service host tests (task S02).
-#   tests/build.sh <littlefs dir> <output dir> [<tinyusb src> <unpatched tinyusb src> [<sdk regs include>]]
+#   tests/build.sh [--jobs N] <littlefs dir> <output dir> [<tinyusb src> <unpatched tinyusb src> [<sdk regs include>]]
 # The flake check passes the pinned MicroPython lib/littlefs, and the pinned
 # TinyUSB src tree with and without experiment/storage/c/tinyusb-msc-sense.patch.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
+. "$here/tests/jobs.sh"
+jobs=1
+if [ "${1:-}" = --jobs ]; then
+    jobs=$2
+    shift 2
+fi
 lfs=$1
 out=$2
 tusb=${3:-}
@@ -15,23 +21,31 @@ mkdir -p "$out"
 # The flags the image's MicroPython build compiles littlefs with
 # (extmod/extmod.mk), minus LFS2_NO_MALLOC: the tests let littlefs allocate.
 lfs_flags="-DLFS2_NO_DEBUG -DLFS2_NO_WARN -DLFS2_NO_ERROR -DLFS2_NO_ASSERT"
-"$cc" -std=c11 -O2 -c $lfs_flags -I"$lfs" "$lfs/lfs2.c" -o "$out/lfs2.o"
-"$cc" -std=c11 -O2 -c $lfs_flags -I"$lfs" "$lfs/lfs2_util.c" -o "$out/lfs2_util.o"
-"$cc" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -I"$here" -I"$here/tests" -I"$lfs" \
-    $lfs_flags -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000 \
-    "$here/tests/host_flash.c" "$here/tests/host_sim.c" "$here/tests/host_dma_model.c" "$here/zeniba_flash.c" \
-    "$here/zeniba_blockdev.c" "$out/lfs2.o" "$out/lfs2_util.o" -o "$out/host_flash"
-"$cc" -std=c11 -Wall -Wextra -Werror -I"$here" "$here/tests/host_layout.c" -o "$out/host_layout"
+start "$cc" -std=c11 -O2 -c $lfs_flags -I"$lfs" "$lfs/lfs2.c" -o "$out/lfs2.o"
+start "$cc" -std=c11 -O2 -c $lfs_flags -I"$lfs" "$lfs/lfs2_util.c" -o "$out/lfs2_util.o"
+# host_flash's own objects. The mutants of zeniba_flash.c link them too.
+flash_flags="-std=c11 -O2 -pthread $lfs_flags"
+flash_flags="$flash_flags -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000"
+host_objects=
+for c in tests/host_flash tests/host_sim tests/host_dma_model zeniba_flash zeniba_blockdev; do
+    start "$cc" $flash_flags -g -Wall -Wextra -Werror -I"$here" -I"$here/tests" -I"$lfs" \
+        -c "$here/$c.c" -o "$out/${c#tests/}.o"
+    [ "$c" = zeniba_flash ] || host_objects="$host_objects $out/${c#tests/}.o"
+done
+host_objects="$host_objects $out/lfs2.o $out/lfs2_util.o"
+finish
+start "$cc" -pthread "$out/zeniba_flash.o" $host_objects -o "$out/host_flash"
+start "$cc" -std=c11 -Wall -Wextra -Werror -I"$here" "$here/tests/host_layout.c" -o "$out/host_layout"
 
 # USB disk mode through the TinyUSB MSC class driver itself.
 host_msc() {
-    "$cc" -std=c11 -O2 -g -w -pthread -I"$here" -I"$here/tests" -I"$1" \
+    start "$cc" -std=c11 -O2 -g -w -pthread -I"$here" -I"$here/tests" -I"$1" \
         -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000 \
         "$here/tests/host_msc.c" "$here/tests/host_msc_cb.c" "$here/tests/host_sim.c" "$here/zeniba_flash.c" \
         "$here/zeniba_blockdev.c" -o "$2"
 }
 if [ -n "$sdk_regs" ]; then
-    "$cc" -std=c11 -Wall -Wextra -Werror -I"$here" -I"$sdk_regs" "$here/tests/host_dma_regs.c" -o "$out/host_dma_regs"
+    start "$cc" -std=c11 -Wall -Wextra -Werror -I"$here" -I"$sdk_regs" "$here/tests/host_dma_regs.c" -o "$out/host_dma_regs"
 fi
 if [ -n "$tusb" ]; then
     host_msc "$tusb" "$out/host_msc"
@@ -89,8 +103,13 @@ mutate() {
             "$dir/$file.in" > "$dir/$file"
         cp "$dir/$file" "$dir/$file.in"
     done
-    "$cc" -std=c11 -O2 -w -pthread -I"$dir" -I"$here" -I"$here/tests" -I"$lfs" \
-        $lfs_flags -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000 \
+    if [ "$file" = zeniba_flash.c ]; then
+        start "$cc" $flash_flags -w -I"$dir" -I"$here" -I"$here/tests" -I"$lfs" \
+            "$dir/zeniba_flash.c" $host_objects -o "$out/mutant-$name"
+        return
+    fi
+    # The tests compile the mutated header too.
+    start "$cc" $flash_flags -w -I"$dir" -I"$here" -I"$here/tests" -I"$lfs" \
         "$here/tests/host_flash.c" "$here/tests/host_sim.c" "$here/tests/host_dma_model.c" "$dir/zeniba_flash.c" \
         "$here/zeniba_blockdev.c" "$out/lfs2.o" "$out/lfs2_util.o" -o "$out/mutant-$name"
 }
@@ -116,3 +135,4 @@ mutate reprogram zeniba_flash_dma.h 'reprogram |= 1u << i;' '(void)reprogram;'
 mutate qmi zeniba_flash.c 'unit.qmi_repaired = zf_port_qmi_restore(&saved) ? 1u : 0u;' '(void)saved;'
 mutate verify zeniba_flash.c 'return memcmp(f, expected, len) == 0;' 'return true;'
 mutate stats zeniba_flash.c '    return zf_port_stats_lock();' '    return 0;'
+finish

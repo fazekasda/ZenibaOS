@@ -200,7 +200,7 @@ Each fixture boots by re-importing the modules, as a soft reset does, unmounting
 - the owner files are byte-identical and still listed, and the owner module with its own name imports;
 - a control on the same port shows the hazard is real: with the default path and the private volume mounted, `import zeniba_settings` and `import json` run the owner's files.
 
-`run.py` then builds 21 mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. The two `import_shadow` mutants each rebuild the frozen port.
+`run.py` then builds 21 mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. The two `import_shadow` mutants each freeze their modules into the port again. `--jobs` runs that many fixtures and mutants at once, but the frozen builds share a directory and take turns.
 
 - format without the confirmation check;
 - no placeholder at `/system`;
@@ -296,7 +296,7 @@ nix develop -c python3 -I experiment/storage/test/gen_layout.py firmware/storage
 cp experiment/storage/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py \
    experiment/volumes/test/fake/shadowlog.py /tmp/s03/fakes/
 nix develop -c python3 experiment/volumes/test/run.py --upy /tmp/mp/ports/unix/build-zeniba-storage/micropython \
-   --mp /tmp/mp --src /tmp/s03/src --fakes /tmp/s03/fakes [--only public_mount]
+   --mp /tmp/mp --src /tmp/s03/src --fakes /tmp/s03/fakes [--only public_mount] [--jobs 4]
 ```
 
 ## Bench procedure (not run)

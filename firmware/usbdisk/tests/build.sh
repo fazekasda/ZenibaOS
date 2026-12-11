@@ -1,10 +1,16 @@
 #!/bin/sh
 # Builds the S05 host tests and their mutants.
-#   tests/build.sh <output dir> <tinyusb src (S02 + S05 patches)> <tinyusb src (S02 patch only)>
+#   tests/build.sh [--jobs N] <output dir> <tinyusb src (S02 + S05 patches)> <tinyusb src (S02 patch only)>
 # The flake check passes the pinned TinyUSB tree with the patches applied.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 storage=$here/../storage
+. "$storage/tests/jobs.sh"
+jobs=1
+if [ "${1:-}" = --jobs ]; then
+    jobs=$2
+    shift 2
+fi
 out=$1
 tusb=$2
 tusb_s02=$3
@@ -15,7 +21,7 @@ mkdir -p "$out"
 # ownership module, the S02 block rules and flash service on the simulation.
 build() {
     # build <output> <tinyusb src> <msc_disk.c> <zeniba_disk.c>
-    "$cc" -std=c11 -O2 -g -w -pthread -DZD_HOST -I"$here" -I"$storage" -I"$storage/tests" -I"$2" \
+    start "$cc" -std=c11 -O2 -g -w -pthread -DZD_HOST -I"$here" -I"$storage" -I"$storage/tests" -I"$2" \
         -DZF_LOCK_TIMEOUT_US=1000000 -DZF_QUIESCE_TIMEOUT_US=200000 -DZF_PARK_TIMEOUT_US=200000 \
         "$here/tests/host_disk.c" "$3" "$4" "$storage/tests/host_sim.c" "$storage/zeniba_flash.c" \
         "$storage/zeniba_blockdev.c" -o "$1"
@@ -51,3 +57,4 @@ mutate gate msc_disk.c '    return zd_state() == ZD_EXPORTED;' '    return true;
 mutate firmware zeniba_disk.c '    if (state == ZD_FIRMWARE) {' '    if (1) {'
 mutate eject zeniba_disk.c '        state = ZD_EJECTED;' '        (void)0;'
 mutate export zeniba_disk.c '    if (zd_port_fat_mounted()) {' '    if (0) {'
+finish
