@@ -311,6 +311,7 @@ def run_one(ctx, step, resumed=None):
         _prompt(step, {"instruction": need.instruction, "screen": need.screen})
         return EXIT_MANUAL
     except phases.StepError as e:
+        data.update(e.data)
         _record(ctx, step, "fail", observed=ctx.session.mask(str(e)), data=data, started=started, attachments=files,
                 checks=_checks(ctx, step, offset, time.monotonic()))
         return EXIT_FAIL

@@ -370,28 +370,32 @@ def held_code(minutes=10):
 
 # What the heap in use may grow by over the whole hold. Opening the launcher
 # takes 3 to 4 KB of it once. A sample can fall into a fetch, so the medians of
-# the first and the last three samples are compared.
+# the first and the last three samples are compared. With six samples or
+# more, the two medians share no sample.
 HELD_GROWTH_MAX = 16 * 1024
+HELD_MIN_SAMPLES = 6
 
 
 def parse_held(lines):
-    """Heap figures of the held foreground: the first and last sample while
-    held, the growth between them and per minute, and whether the heap
-    stayed within HELD_GROWTH_MAX."""
+    """Heap figures of the held foreground: the medians of the first and
+    the last three samples while held, the growth between them (in total
+    and per minute) and whether it stayed within HELD_GROWTH_MAX. The raw
+    first and last samples are kept beside them."""
     got = _tagged(lines, "HELD")
     if "done" not in got:
         raise ValueError("the held run did not finish")
     rows = [_fields(x) for x in got if x.startswith("i=")]
     held = [r for r in rows if r["phase"] == 3]
-    if len(held) < 2:
-        raise ValueError("the foreground was not held: %r" % (rows,))
-    growth = held[-1]["alloc"] - held[0]["alloc"]
+    if len(held) < HELD_MIN_SAMPLES:
+        raise ValueError("%d held samples, %d needed: %r" % (len(held), HELD_MIN_SAMPLES, rows))
     minutes = (held[-1]["ms"] - held[0]["ms"]) / 60000
-    first, last = (sorted(r["alloc"] for r in part)[len(part) // 2] for part in (held[:3], held[-3:]))
-    return {"minutes": round(minutes, 1), "alloc_first": held[0]["alloc"], "alloc_last": held[-1]["alloc"],
-            "alloc_growth": growth, "alloc_max": max(r["alloc"] for r in held), "free_last": held[-1]["free"],
+    first, last = (sorted(r["alloc"] for r in part)[1] for part in (held[:3], held[-3:]))
+    growth = last - first
+    return {"minutes": round(minutes, 1), "samples": len(held), "alloc_first_median": first,
+            "alloc_last_median": last, "alloc_growth": growth, "alloc_first": held[0]["alloc"],
+            "alloc_last": held[-1]["alloc"], "alloc_max": max(r["alloc"] for r in held), "free_last": held[-1]["free"],
             "queued_max": max(r["queued"] for r in held), "growth_per_min": round(growth / minutes) if minutes else None,
-            "bounded": last - first <= HELD_GROWTH_MAX, "resumed": rows[-1]["phase"] == 2}
+            "bounded": growth <= HELD_GROWTH_MAX, "resumed": rows[-1]["phase"] == 2}
 
 
 # U02: from a Home press (system code) to the launcher's frame on its way,
@@ -497,3 +501,119 @@ def parse_downtime(lines):
             "lost_taps": ends[-1]["lost_taps"], "drawn": spread("drawn_us") if seen else {},
             "sent": spread("sent_us") if seen else {},
             "ok": len(seen) == len(rows) == ends[-1]["presses"] and ends[-1]["lost_taps"] == 0}
+
+
+# U04 rejoin (H7.06): the shell with its saved defaults, watched while the
+# host switches the hotspot off and on. A line whenever the radio's status,
+# the worker's record or the shell's link note changes, and one every 10 s
+# besides. The worker never has two requests in flight, so a change of
+# LATEST after a new entry in STARTS is the end of that new request.
+REJOIN = SHELL + """
+try:
+    import network
+    wl = network.WLAN(network.STA_IF)
+except Exception:
+    wl = None
+def snap():
+    m = z.modules(1)
+    m = m.get('worker') if m else None
+    w = (m.LATEST or {}) if m else {}
+    return (wl.status() if wl else -99, len(m.STARTS) if m else -1, w.get('seq'), w.get('status'), sh.net_note)
+t0 = time.ticks_ms()
+print('REJOIN start')
+last = None
+beat = el = 0
+while el < %(total_ms)d:
+    run(50)
+    el = time.ticks_diff(time.ticks_ms(), t0)
+    s = snap()
+    if s != last or el >= beat:
+        print('REJOIN ms=%%d wlan=%%d starts=%%d seq=%%r status=%%r note=%%r' %% ((el,) + s))
+        last = s
+        beat = el + 10000
+print('REJOIN done')
+"""
+
+
+def rejoin_code(total_s):
+    """The watch, ending by itself `total_s` seconds after its start line."""
+    return SHELL + REJOIN[len(SHELL):] % {"total_ms": int(total_s * 1000)}
+
+
+# The worst case after the hotspot is back: a 60 s pause between retries plus
+# a join with its 30 s deadline, then one minutely request.
+REJOIN_UP_S = 100
+REJOIN_FETCH_S = 150
+
+_REJOIN_ROW = re.compile(r"REJOIN ms=(\d+) wlan=(-?\d+) starts=(-?\d+) seq=(\S+) status=(\S+) note=(.*)$")
+
+
+def _literal(text):
+    try:
+        return ast.literal_eval(text)
+    except (ValueError, SyntaxError):
+        return text
+
+
+def _changes(values):
+    out = []
+    for v in values:
+        if not out or out[-1] != v:
+            out.append(v)
+    return out
+
+
+def judge_rejoin(lines, off_t, on_t):
+    """Judges one rejoin run. `lines` are (host time, text) pairs of the
+    console since the watch started; `off_t` and `on_t` are the host times
+    at which the hotspot went off and came back.
+
+    Passes when the link left `up` while the hotspot was off, was `up`
+    again within REJOIN_UP_S of the hotspot's return, and a worker request
+    that started after that ended with status 0 within REJOIN_FETCH_S of
+    the hotspot's return. A traceback fails the run; a run without its
+    done line is a ValueError."""
+    rows = []
+    traceback = done = False
+    for t, text in lines:
+        traceback = traceback or "Traceback" in text
+        done = done or "REJOIN done" in text
+        m = _REJOIN_ROW.search(text)
+        if m:
+            rows.append({"t": t, "ms": int(m.group(1)), "wlan": int(m.group(2)), "starts": int(m.group(3)),
+                         "seq": _literal(m.group(4)), "status": _literal(m.group(5)),
+                         "note": _literal(m.group(6).strip())})
+    if not traceback and not (done and rows):
+        raise ValueError("the rejoin run did not finish: %d lines, done line %s" % (len(rows), done))
+    # The badge's own clock, placed on the host's: a line reaches the host
+    # some time after it was printed, never before.
+    if rows:
+        base = min(r["t"] - r["ms"] / 1000 for r in rows)
+        for r in rows:
+            r["at"] = base + r["ms"] / 1000
+    after = [r for r in rows if r["at"] >= off_t]
+    drop = next((i for i, r in enumerate(after) if r["note"] != "up"), None)
+    up = None if drop is None else next((i for i in range(drop, len(after)) if after[i]["note"] == "up"), None)
+    good = start = None
+    if up is not None:
+        base_starts = after[up]["starts"]
+        start = next((i for i in range(up + 1, len(after)) if after[i]["starts"] > base_starts), None)
+    if start is not None:
+        seq = after[start]["seq"]
+        good = next((i for i in range(start + 1, len(after))
+                     if after[i]["seq"] != seq and after[i]["status"] == 0), None)
+    up_s = None if up is None else round(after[up]["at"] - on_t, 1)
+    fetch_s = None if good is None else round(after[good]["at"] - on_t, 1)
+    checks = {
+        "no traceback": not traceback,
+        "the link left up while the hotspot was off": drop is not None and after[drop]["at"] < on_t,
+        "the link stayed down until the hotspot was back": up_s is not None and up_s >= -1,
+        "link up within %d s" % REJOIN_UP_S: up_s is not None and up_s <= REJOIN_UP_S,
+        "a request started after that ended OK within %d s" % REJOIN_FETCH_S:
+            fetch_s is not None and fetch_s <= REJOIN_FETCH_S,
+    }
+    last = rows[-1] if rows else {}
+    return {"off_s": round(on_t - off_t, 1), "up_after_on_s": up_s, "fetch_after_on_s": fetch_s,
+            "notes": _changes(r["note"] for r in after), "wlan": _changes(r["wlan"] for r in after),
+            "starts": last.get("starts"), "last_status": last.get("status"),
+            "failed": [k for k, ok in checks.items() if not ok], "ok": all(checks.values())}
