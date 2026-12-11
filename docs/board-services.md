@@ -142,7 +142,7 @@ The display and input services take only what the vendor display and input code 
 | One DMA channel | Display | `dma_claim_unused_channel`, reported as `display-hw dma=` |
 | `DMA_IRQ_1` | Display | `irq_add_shared_handler`. The handler acknowledges only its own channel. |
 | `IO_IRQ_BANK0`, GPIO21 rising edge | Display (TE) | Registered as the button handler below, for the same reason. The edge is enabled only while a VSYNC present waits. |
-| `IO_IRQ_BANK0`, GPIO6, 7, 9, 10, 11, 22 falling and rising edges | Input | `gpio_add_raw_irq_handler_with_order_priority_masked` at `PICO_SHARED_IRQ_HANDLER_HIGHEST_ORDER_PRIORITY`. MicroPython's machine_pin handler shares the bank interrupt at the default order priority and acknowledges every pin's edges, so this handler must run ahead of it. The pinned SDK runs the newest of equal priorities first, which is MicroPython's after every soft reset. A MicroPython soft reset disables the edge interrupts of every pin; a later `zb_input_init()` enables the six again, and `_zeniba_board.init()` calls it every time. |
+| `IO_IRQ_BANK0`, GPIO6, 7, 9, 10, 11, 22 falling and rising edges | Input | `gpio_add_raw_irq_handler_with_order_priority_masked` at `PICO_SHARED_IRQ_HANDLER_HIGHEST_ORDER_PRIORITY`. MicroPython's machine_pin handler shares the bank interrupt at the default order priority and acknowledges every pin's edges, so this handler must run ahead of it. The pinned SDK runs the newest of equal priorities first, which is MicroPython's after every soft reset. A MicroPython soft reset disables the edge interrupts of every pin the board does not reserve, these six included; a later `zb_input_init()` enables the six again, and `_zeniba_board.init()` calls it every time. |
 | PWM slice 5 channel A (GPIO26) | Display backlight | A MicroPython soft reset stops every slice; a later `zb_display_init()` starts this one again at the boot level, and `_zeniba_board.init()` calls it every time. |
 | GPIO27, 28, 30, 31, 32 to 39 | Display | CS, DC, WR, RD, D0 to D7 |
 | I2C0 on GPIO4/5 at 400 kHz, GPIO41 | RTC | GPIO41 also powers the panel |
@@ -172,7 +172,7 @@ These are calculations from the code, not measurements.
 | Quantity | Expected | Reported as |
 | --- | --- | --- |
 | PIO clock | 250 MHz / 6 = 41.7 MHz, 2 cycles per byte, 20.8 MB/s | `display-hw clkdiv_x256=1536` |
-| Frame on the wire | 153,600 bytes, at least 7.4 ms | `display frame_us_*` |
+| Frame on the wire | 153,600 bytes at 12 system clocks each, at least 7,373 µs | `display frame_us_*` |
 | Column conversion in the interrupt | 120 pixels, a few microseconds, 158 times per frame | `display irq_refill_us_*` |
 | Panel refresh with `FRCTRL2 0x0F` | about 60 Hz per the vendor table | `display te_wait_us_max` |
 | RTC read | 9 bytes at 400 kHz, about 0.25 ms | `rtc read_us_*` |
@@ -230,7 +230,7 @@ Build `nix build .#tufty2350-reference` and flash `result/tufty2350-reference.uf
 | Button during transfer | Press each button a few times, short and long, HOME included | A box turns green while held. Some `[event]` lines show `context=streaming during_transfer=1` together with `dma_busy_before=1 dma_busy_after=1` or `dma_chunks` above 0, and `[app] presses_streaming` is above 0. Lines with `context=wait-te`, `idle`, `mixed`, `unconfirmed` or `display-off` do not count as handled during a transfer. Record `presses_unconfirmed` | `[event]`, `[input]`, `[app]` |
 | Short taps | Tap each button as briefly as possible | One press and one release per tap. No press without a matching release. Record `coalesced`, `late`, `resyncs` and `lost_taps` | `[event]`, `[input]` |
 | Latency | Same | `latency_us` about 2,000 to 3,000 predicted. Record the value | `[input] latency_us_max` |
-| Frame timing | Read a 10 s report | `frame_us_min` at least 7,400. `te_timeouts=0` | `[display]` |
+| Frame timing | Read a 10 s report | `frame_us_min` at least 7,372. `te_timeouts=0` | `[display]` |
 | TE | Same | `te_waits` grows with `frames`, `te_wait_us_max` below about 17,000 | `[display]` |
 | PSRAM | Boot report, and `psram` | `[psram] available=1 size=8388608`, `[psram-test] ... errors=0` | `[psram]`, `[psram-test]` |
 | Clock | Boot report | `[clock] sys_hz=250000000 vreg_mv=1200` | `[clock]` |
