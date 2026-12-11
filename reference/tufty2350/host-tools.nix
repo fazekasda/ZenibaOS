@@ -2,9 +2,8 @@
 # the build machine. They are built here once from the reference sources, where
 # every image would otherwise build the same three again.
 #
-# `setup` is a script for an image's configurePhase, to be sourced in the
-# image's source tree. It puts each tool where the in-tree build would leave
-# it, but only while the sources the tool is built from equal the reference
+# The result is a script for an image's configurePhase, to be sourced in the
+# image's source tree. It points the firmware build at each tool, but only while the sources the tool is built from equal the reference
 # sources. An image that patches them builds its own tool.
 { pkgs, buildRoot }:
 let
@@ -53,7 +52,7 @@ let
       cmake --build pioasm-build
       make -C micropython/mpy-cross -j"$NIX_BUILD_CORES"
       # mpyCrossSources must cover every file mpy-cross was compiled from, or
-      # the comparison in `setup` would miss a change.
+      # the comparison in hostToolsSetup would miss a change.
       (
         cd micropython/mpy-cross
         find build -name '*.P' -exec cat {} + | tr -s ' \\' '\n\n' | grep '\.[ch]$' | sort -u \
@@ -89,7 +88,9 @@ pkgs.writeText "tufty2350-host-tools.sh" ''
       install -Dm755 ${tools}/ffsmake tools/ffsmake/build/ffsmake
     fi
     if hostToolSourcesUnchanged ${toString mpyCrossSources}; then
-      install -Dm755 ${tools}/mpy-cross micropython/mpy-cross/build/mpy-cross
+      # With this set, py/mkrules.cmake defines no rule for mpy-cross. ninja
+      # would run that rule even if the binary were already in place.
+      export MICROPY_MPYCROSS=${tools}/mpy-cross
     fi
     pioasmFlags=()
     if hostToolSourcesUnchanged ${toString pioasmSources}; then

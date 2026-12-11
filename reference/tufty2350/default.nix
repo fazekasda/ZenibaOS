@@ -226,7 +226,7 @@ pkgs.stdenv.mkDerivation (finalAttrs: {
     fi
 
     # ci_micropython_build_mpy_cross
-    if [ ! -e micropython/mpy-cross/build/mpy-cross ]; then
+    if [ -z "''${MICROPY_MPYCROSS:-}" ]; then
       make -C micropython/mpy-cross -j"$NIX_BUILD_CORES"
     fi
 

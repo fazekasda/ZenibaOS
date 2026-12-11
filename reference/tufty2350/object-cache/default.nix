@@ -7,10 +7,13 @@
 # compiles only what changed. The cache is an ordinary store path, so it needs
 # no sandbox exception and no state on the host.
 #
-#   * Only ccache's preprocessor mode is used. Its direct mode records file
-#     times, which would make `objects` differ between two builds.
-#     That mode keys an object on its preprocessed tokens and their lines.
-#     docs/reference-build.md describes the one thing this leaves out.
+#   * ccache first compares the source and every header it read (direct mode),
+#     then the preprocessed source. docs/reference-build.md describes what the
+#     two leave out.
+#   * Direct mode would put the day of the build into the key of every file
+#     that mentions __DATE__, and `objects` would differ the next day. The
+#     compiler takes __DATE__ and __TIME__ from SOURCE_DATE_EPOCH, so ccache
+#     ignores the macros and that value is part of the compiler's identity.
 #   * collect.py removes the creation times, so `nix build --rebuild` accepts
 #     the output.
 #   * Every file in the store has the same modification time, which ccache
@@ -28,8 +31,8 @@ pkgs.writeText "object-cache.sh" ''
   objectCacheSetup() {
     export CCACHE_CONFIGPATH=/dev/null
     export CCACHE_DIR="$NIX_BUILD_TOP/ccache"
-    export CCACHE_NODIRECT=1
-    export CCACHE_COMPILERCHECK="string:${toolchain}"
+    export CCACHE_SLOPPINESS=time_macros
+    export CCACHE_COMPILERCHECK="string:${toolchain} $SOURCE_DATE_EPOCH"
     export CCACHE_IGNOREOPTIONS=-Wno-error=uninitialized
     # Off until configurePhase is done: CMake's probes print the names of their
     # random directories, which would end up in `objects`.
@@ -44,7 +47,7 @@ pkgs.writeText "object-cache.sh" ''
   }
 
   objectCacheCollect() {
-    ${pkgs.ccache}/bin/ccache --show-stats
+    ${pkgs.ccache}/bin/ccache --show-stats -v
     echo "CPU time, user and system, of the build shell and of its children:"
     times
     ${collectPython}/bin/python3 -I ${./collect.py} "$CCACHE_DIR" "$objects" "$SOURCE_DATE_EPOCH"
