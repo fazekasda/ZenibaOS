@@ -1,6 +1,6 @@
 # Fixes for the V1 hardware findings
 
-[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service. HF8 to HF10 were found on the candidate and are not fixed yet. HF10 is the badge's power draw, which is well over what ten hours allow.
+[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service. HF8 to HF12 were found on the candidate. HF8 is an app stopped for a callback it does not have, and HF9 a counter that missed refusals; both are fixed. HF10 is the badge's power draw, which is well over what ten hours allow. HF11 is a Wi-Fi link that never comes back after an outage. HF12 collects small things on the launcher's screens. HF10 to HF12 are open.
 
 Each task below follows the shape of the [implementation plan](v1-implementation-plan.md): one reviewable PR, host tests that fail before the change and pass after it, and the hardware steps that must pass again on the rebuilt image. HF1 to HF3 block hardware gates; HF4 is legibility. They touch different files and can land in any order.
 
@@ -175,6 +175,33 @@ The [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate) allows a ba
 The first and the fourth together reach about 93 mA at level 128. With a linear regulator that is about nine hours, so ten hours need at least one of the others as well.
 
 **Hardware re-check.** The table above, then the timed run.
+
+## HF11 · Wi-Fi comes back after an outage
+
+**Status.** Found in session 2 (H7.06), not fixed. After any loss of the access point the badge stays offline until it restarts or the wearer uses `Sleep` and wakes it.
+
+**Defect.** `Service._poll_link()` in `experiment/network-service/zeniba_net.py` goes from `up` to `lost` when the link drops, and from `joining` to `failed` when a join takes over 30 s. It has no way out of either state, and nothing in the shell calls `join()` again. Two runs on the candidate `b07fa13c…` with the bench's hotspot:
+
+| Hotspot off for | What the radio did | What the service did |
+| --- | --- | --- |
+| 60 s | Joined again by itself 8 s after the hotspot was back: a DHCP lease, `WLAN.status()` 3, `isconnected()` true | Stayed `lost`. The worker's next three fetches, up to 186 s after the hotspot was back, ended with `ERR_LINK` before any DNS query |
+| 81 s | Gave up, `WLAN.status()` -2, and did not join in the 160 s after the hotspot was back | Stayed `lost` |
+
+So the CYW43 driver retries only for about a minute, and the service ignores it when it succeeds. The [launcher](launcher.md) shows `N:lost` throughout. Leaving the range of an access point for two minutes is ordinary use for a badge, and the host fixtures only tested a link that system code joins again.
+
+**Change.** In `_poll_link()`: `lost` or `failed` goes to `up` as soon as the port reports the link up. While the link is `lost` or `failed` and the service is configured and was not told to leave, `poll()` starts a new join after a pause that grows, for example 5, 15, 30 and then every 60 s, and starts over after a success. `leave()`, `Sleep` and a reconnect with other settings cancel the retry. Transfers keep their rule: each ends once with `ERR_LINK` and nothing is sent twice.
+
+**Host test.** In `experiment/network-service/test/test_service.py`: the port's link drops and returns by itself, and the next transfer completes. The link drops and the port stays down until `join()` is called again: the service calls it after the pause, not earlier, and not at all after `leave()`. A first join that fails is tried again.
+
+**Hardware re-check.** H7.06 with the hotspot off for 60 s and for 3 minutes, and a boot with the hotspot off that is switched on later. P08 on both images, because `zeniba_net.py` is part of them.
+
+## HF12 · Small things on the launcher's screens
+
+**Status.** Found in session 2, not fixed. None of them blocks a gate.
+
+- A letter outside ASCII draws as one solid block per UTF-8 byte: `Café` reads `CAF■■`. The launcher asks the wearer to rename such a folder, so the name should be readable. One placeholder glyph per character would do.
+- After `Format settings volume` the launcher says `Formatted. Copy apps over USB disk mode.`, although only the settings were erased and the apps are still there. `confirm_key()` in `zeniba_shell.py` uses the message of the app volume for both.
+- After a delete in Files the launcher keeps its row number, but its list is one row shorter. The row below Files, `Screen off`, is then selected, and one more press of A turns the panel off.
 
 ## Procedure and bench fixes already made
 
