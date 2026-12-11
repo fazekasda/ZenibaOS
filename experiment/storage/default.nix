@@ -37,6 +37,7 @@
 let
   inherit (pkgs) lib;
   fs = lib.fileset;
+  ports = import ../unix-ports.nix { inherit pkgs reference; };
   p08 = lifecycle.image;
 
   storageSrc = fs.toSource {
@@ -206,11 +207,11 @@ let
       runHook preBuild
       cp -R --no-preserve=mode ${reference.buildRoot}/micropython/lib/tinyusb "$TMPDIR/tinyusb"
       patch -d "$TMPDIR/tinyusb" -p1 < ${tinyusbPatch}
-      sh tests/build.sh ${reference.buildRoot}/micropython/lib/littlefs "$TMPDIR/out" \
+      sh tests/build.sh --jobs "$NIX_BUILD_CORES" ${reference.buildRoot}/micropython/lib/littlefs "$TMPDIR/out" \
         "$TMPDIR/tinyusb/src" ${reference.buildRoot}/micropython/lib/tinyusb/src \
         ${reference.buildRoot}/micropython/lib/pico-sdk/src/rp2350/hardware_regs/include > build-log 2>&1 || { cat build-log; exit 1; }
       status=0
-      sh tests/run.sh "$TMPDIR/out" zeniba_layout.ld > test-log 2>&1 || status=$?
+      sh tests/run.sh --jobs "$NIX_BUILD_CORES" "$TMPDIR/out" zeniba_layout.ld > test-log 2>&1 || status=$?
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'host_flash: ok' test-log
@@ -239,7 +240,7 @@ let
         ./zeniba_storage.py
         ./zeniba_s02.py
         ./correlate_s02.py
-        ./test
+        (fs.difference ./test ./test/unix-variant)
         ../../firmware/storage/zeniba_layout.h
         ../network-service/zeniba_net.py
         ../network-service/zeniba_net_device.py
@@ -254,11 +255,7 @@ let
     dontConfigure = true;
     buildPhase = ''
       runHook preBuild
-      cp -R --no-preserve=mode ${reference.sources.micropython} mp
-      cp -R experiment/storage/test/unix-variant mp/ports/unix/variants/zeniba-storage
-      make -C mp/mpy-cross -j"$NIX_BUILD_CORES" > build-log 2>&1 || { cat build-log; exit 1; }
-      make -C mp/ports/unix -j"$NIX_BUILD_CORES" VARIANT=zeniba-storage >> build-log 2>&1 || { cat build-log; exit 1; }
-      upy=mp/ports/unix/build-zeniba-storage/micropython
+      upy=${ports.storage}/bin/micropython
       fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
       python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
       cp experiment/storage/test/fake/rp2.py experiment/storage/test/fake/s02_board.py "$fakes/"

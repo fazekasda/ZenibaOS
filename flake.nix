@@ -259,6 +259,7 @@
             refapps
             candidate
             ;
+          unixPorts = import ./experiment/unix-ports.nix { inherit pkgs reference; };
         in
         {
           board-services-tests = boardServices.hostTests;
@@ -355,30 +356,26 @@
             dontConfigure = true;
             buildPhase = ''
               runHook preBuild
-              cp -R --no-preserve=mode ${reference.sources.micropython} mp
-              cp -R tests/unix/variant mp/ports/unix/variants/zeniba
-              make -C mp/mpy-cross -j"$NIX_BUILD_CORES" > build-log 2>&1 || { cat build-log; exit 1; }
-              make -C mp/ports/unix -j"$NIX_BUILD_CORES" VARIANT=zeniba \
-                USER_C_MODULES="$PWD/tests/unix" >> build-log 2>&1 || { cat build-log; exit 1; }
+              upy=${unixPorts.loader}/bin/micropython
               printf 'VALUE = 1234\ndef f(x):\n    return x * 2\n' > compiled.py
-              mp/mpy-cross/build/mpy-cross compiled.py -o compiled.mpy
+              ${unixPorts.mpyCross}/bin/mpy-cross compiled.py -o compiled.mpy
               # Package roots are limited to 64 bytes.
               scratch=$(mktemp -d "$TMPDIR/zl.XXXXXX")
               status=0
-              mp/ports/unix/build-zeniba/micropython tests/unix/test_loader.py "$scratch" compiled.mpy > test-log 2>&1 || status=$?
+              $upy tests/unix/test_loader.py "$scratch" compiled.mpy > test-log 2>&1 || status=$?
               cat test-log
               [ "$status" -eq 0 ]
               grep -qx 'host_loader: ok' test-log
               # after() and listen() roll an operation back when converting
               # its handle raises, with small and badge-sized large handles.
-              mp/ports/unix/build-zeniba/micropython tests/unix/test_op_open.py > op-log 2>&1 || status=$?
+              $upy tests/unix/test_op_open.py > op-log 2>&1 || status=$?
               cat op-log
               cat op-log >> test-log
               [ "$status" -eq 0 ]
               grep -qx 'host_op_open: ok' op-log
               # S01: the zeniba_ipc module and its codec, unchanged from the
               # badge, with the dispatchers played by tests/unix/zipc.
-              mp/ports/unix/build-zeniba/micropython tests/unix/test_ipc.py > ipc-log 2>&1 || status=$?
+              $upy tests/unix/test_ipc.py > ipc-log 2>&1 || status=$?
               cat ipc-log
               cat ipc-log >> test-log
               [ "$status" -eq 0 ]
@@ -389,7 +386,7 @@
               cp ${./experiment/tufty2350/zeniba_p05.py} experiment/zeniba_p05.py
               cp ${./experiment/lifecycle/zeniba_p08_apps.py} experiment/zeniba_p08_apps.py
               fixture=$(mktemp -d "$TMPDIR/fx.XXXXXX")
-              mp/ports/unix/build-zeniba/micropython tests/unix/test_p05_fixture.py "$fixture" "$PWD/experiment" > fixture-log 2>&1 || status=$?
+              $upy tests/unix/test_p05_fixture.py "$fixture" "$PWD/experiment" > fixture-log 2>&1 || status=$?
               cat fixture-log
               cat fixture-log >> test-log
               [ "$status" -eq 0 ]

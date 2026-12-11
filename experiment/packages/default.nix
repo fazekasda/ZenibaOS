@@ -22,6 +22,7 @@
 let
   inherit (pkgs) lib;
   fs = lib.fileset;
+  ports = import ../unix-ports.nix { inherit pkgs reference; };
   s03 = volumes.image;
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
   module = ./zeniba_packages.py;
@@ -77,7 +78,8 @@ let
       root = ../..;
       fileset = fs.unions [
         module
-        ./test
+        ./test/discovery.py
+        ./test/run.py
         ../volumes/_boot_fat.py
         ../volumes/main.py
         ../volumes/zeniba_volumes.py
@@ -89,16 +91,6 @@ let
         ../storage/test/fake/rp2.py
         ../storage/test/gen_layout.py
         ../../firmware/storage/zeniba_layout.h
-        ../../firmware/runtime/zeniba_loader.c
-        ../../firmware/runtime/zeniba_loader.h
-        ../../firmware/runtime/zeniba_ipc.c
-        ../../firmware/runtime/zeniba_ipc.h
-        ../../firmware/runtime/zeniba_ipc_py.c
-        ../../firmware/runtime/zeniba_ipc_py.h
-        ../../firmware/runtime/zeniba_ops.c
-        ../../firmware/runtime/zeniba_ops.h
-        ../../firmware/runtime/zeniba_op_open.h
-        ../../firmware/runtime/tests/unix
       ];
     };
     PYTHONDONTWRITEBYTECODE = 1;
@@ -106,11 +98,6 @@ let
     dontConfigure = true;
     buildPhase = ''
       runHook preBuild
-      cp -R --no-preserve=mode ${reference.sources.micropython} mp
-      cp -R experiment/packages/test/unix-variant mp/ports/unix/variants/zeniba-packages
-      make -C mp/mpy-cross -j"$NIX_BUILD_CORES" > build-log 2>&1 || { cat build-log; exit 1; }
-      make -C mp/ports/unix -j"$NIX_BUILD_CORES" VARIANT=zeniba-packages \
-        USER_C_MODULES="$PWD/firmware/runtime/tests/unix" >> build-log 2>&1 || { cat build-log; exit 1; }
       src=$(mktemp -d "$TMPDIR/src.XXXXXX")
       fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
       cp experiment/volumes/_boot_fat.py experiment/volumes/main.py experiment/volumes/zeniba_*.py \
@@ -119,8 +106,9 @@ let
       cp experiment/storage/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py \
         experiment/volumes/test/fake/shadowlog.py "$fakes/"
       status=0
-      python3 -I experiment/packages/test/run.py --upy mp/ports/unix/build-zeniba-packages/micropython \
-        --src "$src" --fakes "$fakes" --harness experiment/volumes/test --log logs > test-log 2>&1 || status=$?
+      python3 -I experiment/packages/test/run.py --upy ${ports.packages}/bin/micropython \
+        --src "$src" --fakes "$fakes" --harness experiment/volumes/test --log logs \
+        --jobs "$NIX_BUILD_CORES" > test-log 2>&1 || status=$?
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'ok   fixture discovery' test-log

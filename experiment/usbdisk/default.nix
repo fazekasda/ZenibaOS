@@ -34,6 +34,7 @@
 let
   inherit (pkgs) lib;
   fs = lib.fileset;
+  ports = import ../unix-ports.nix { inherit pkgs reference; };
   s03 = volumes.image;
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
 
@@ -145,10 +146,11 @@ let
     dontConfigure = true;
     buildPhase = ''
       runHook preBuild
-      sh usbdisk/tests/build.sh "$TMPDIR/out" ${tinyusbTrees}/s05/src ${tinyusbTrees}/s02/src > build-log 2>&1 \
+      sh usbdisk/tests/build.sh --jobs "$NIX_BUILD_CORES" "$TMPDIR/out" \
+        ${tinyusbTrees}/s05/src ${tinyusbTrees}/s02/src > build-log 2>&1 \
         || { cat build-log; exit 1; }
       status=0
-      sh usbdisk/tests/run.sh "$TMPDIR/out" > test-log 2>&1 || status=$?
+      sh usbdisk/tests/run.sh --jobs "$NIX_BUILD_CORES" "$TMPDIR/out" > test-log 2>&1 || status=$?
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'host_disk: ok' test-log
@@ -180,10 +182,7 @@ let
         ../storage/zeniba_storage.py
         ../storage/test/fake/rp2.py
         ../storage/test/gen_layout.py
-        ../storage/test/unix-variant
         ../../firmware/storage/zeniba_layout.h
-        ../../firmware/storage/zeniba_flash.h
-        ../../firmware/usbdisk
       ];
     };
     PYTHONDONTWRITEBYTECODE = 1;
@@ -195,12 +194,7 @@ let
     dontConfigure = true;
     buildPhase = ''
       runHook preBuild
-      cp -R --no-preserve=mode ${reference.sources.micropython} mp
-      cp -R experiment/storage/test/unix-variant mp/ports/unix/variants/zeniba-storage
-      make -C mp/mpy-cross -j"$NIX_BUILD_CORES" > build-log 2>&1 || { cat build-log; exit 1; }
-      make -C mp/ports/unix -j"$NIX_BUILD_CORES" VARIANT=zeniba-storage \
-        USER_C_MODULES="$PWD/firmware/usbdisk/tests/unix" >> build-log 2>&1 || { cat build-log; exit 1; }
-      upy=$PWD/mp/ports/unix/build-zeniba-storage/micropython
+      upy=${ports.storageDisk}/bin/micropython
       src=$(mktemp -d "$TMPDIR/src.XXXXXX")
       fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
       cp experiment/volumes/_boot_fat.py experiment/volumes/zeniba_*.py experiment/storage/zeniba_storage.py \
@@ -211,15 +205,19 @@ let
         experiment/volumes/test/fake/shadowlog.py "$fakes/"
       status=0
       python3 -I experiment/usbdisk/test/run.py --upy "$upy" --src "$src" --fakes "$fakes" \
-        --voltest experiment/volumes/test --log logs > test-log 2>&1 || status=$?
+        --voltest experiment/volumes/test --log logs --jobs "$NIX_BUILD_CORES" > test-log 2>&1 || status=$?
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'disk_mode: ok' test-log
       test "$(grep -c '^ok   mutant ' test-log)" -eq 6
       grep -qx 's05 disk_mode tests: ok' test-log
+      # The sessions rewrite whole flash and disk images for every cut; keep
+      # them in memory where there is a /dev/shm.
+      work=$(mktemp -d /dev/shm/session.XXXXXX) || work=$(mktemp -d "$TMPDIR/session.XXXXXX")
       python3 -I experiment/usbdisk/test/session.py --upy "$upy" --src "$src" --fakes "$fakes" \
         --voltest experiment/volumes/test --host-disk ${hostTests}/bin/host_disk \
-        --work "$TMPDIR/session" > session-log 2>&1 || status=$?
+        --work "$work" --jobs "$NIX_BUILD_CORES" > session-log 2>&1 || status=$?
+      rm -rf "$work"
       grep -v '^ok ' session-log
       tail -n 2 session-log
       [ "$status" -eq 0 ]

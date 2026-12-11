@@ -29,7 +29,7 @@ The reference apps are not frozen. Packages are discovered as folders under `/sy
 
 ## Integrated host evidence
 
-`experiment/candidate/test/candidate.py` is a fixture on U04's unix port. It attaches all five shell extensions together in the `EXTENSIONS` order, puts the reference apps from `apps/` on the public volume, and runs the wearer workflow on that one volume across reboots: install over USB, eject, choose and boot the defaults, Home, inspect and stop the worker, delete its package, then break the clock with an interrupted copy, confirm that the recovery gesture starts nothing, and repair it with a fresh copy over USB.
+`experiment/candidate/test/candidate.py` is a fixture on U01's unix port. It attaches all five shell extensions together in the `EXTENSIONS` order, puts the reference apps from `apps/` on the public volume, and runs the wearer workflow on that one volume across reboots: install over USB, eject, choose and boot the defaults, Home, inspect and stop the worker, delete its package, then break the clock with an interrupted copy, confirm that the recovery gesture starts nothing, and repair it with a fresh copy over USB.
 
 | Stage | What it shows |
 | --- | --- |
