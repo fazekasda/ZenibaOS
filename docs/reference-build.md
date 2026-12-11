@@ -73,7 +73,7 @@ Every store file has the same modification time, so ccache identifies the compil
 
 [`host-tools.nix`](../reference/tufty2350/host-tools.nix) builds mpy-cross, ffsmake and pioasm once for all images. An image whose patches touch the sources of one of these tools builds that tool itself.
 
-ccache reuses an object when the source and every header it was compiled from are unchanged, or else when the preprocessed source is. Each test leaves something out. The first does not notice a new header that would now be found earlier in the include path than the recorded one. The second sees no comments and only single spaces. If a file differs from the parent image's file in comments or spacing alone, the ELF's debug information can keep the parent's column numbers. Loaded bytes are unaffected. Every image therefore also has an `uncached` variant that compiles all objects and host tools in its own derivation. Use it to rule out both cases and to verify a release:
+ccache reuses an object when the source and every header it was compiled from are unchanged, or else when the preprocessed source is. Each test leaves something out. The first does not notice a new header that would now be found earlier in the include path than the recorded one, or a new header that a `__has_include` test would now find. PicoVector's `config.hpp` uses one for `picovector.config.hpp`. The second sees no comments and only single spaces. If a file differs from the parent image's file in comments or spacing alone, the ELF's debug information can keep the parent's column numbers. Loaded bytes are unaffected. Every image therefore also has an `uncached` variant that compiles all objects and host tools in its own derivation. CI does not run this comparison, so run it before a release and after adding a header with the name of an existing one:
 
 ```sh
 nix build .#tufty2350-v1-candidate -o cached
@@ -82,6 +82,8 @@ diff -r cached cold
 ```
 
 `cold` still copies its licence texts from the image it extends, so Nix builds that image as well.
+
+The manifests in `objects` record `/build/root/...` paths, and with `-g` ccache also hashes the working directory. Without the sandbox the build directory differs every time, so `objects` changes between builds and a seed gives no hits. The images are still correct, only slower.
 
 The `objects` outputs contain compiled PicoVector code. The [redistribution terms](#redistribution-terms) apply to them as they do to the images: do not upload them to a binary cache or a CI cache.
 

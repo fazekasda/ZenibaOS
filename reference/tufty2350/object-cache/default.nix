@@ -21,7 +21,10 @@
 #     the identity instead.
 #   * CMake puts -Wno-error=uninitialized in a different place once an image
 #     links another SDK library, and ccache hashes arguments in order. The
-#     flag cannot change an object, so it is left out of the key.
+#     flag cannot change an object, so it is left out of the key. It can change
+#     whether a build fails: an image that drops the drivers which add it (bme68x,
+#     bme69x) could reuse objects that now fail -Werror=uninitialized. Its
+#     `.uncached` build would show the error.
 { pkgs, toolchain }:
 let
   collectPython = pkgs.python3.withPackages (ps: [ ps.xxhash ]);
