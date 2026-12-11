@@ -172,7 +172,7 @@ These are calculations from the code, not measurements.
 | Quantity | Expected | Reported as |
 | --- | --- | --- |
 | PIO clock | 250 MHz / 6 = 41.7 MHz, 2 cycles per byte, 20.8 MB/s | `display-hw clkdiv_x256=1536` |
-| Frame on the wire | 153,600 bytes at 12 system clocks each, at least 7,373 µs | `display frame_us_*` |
+| Frame on the wire | 153,600 bytes at 12 system clocks each, 7,372.8 µs at least | `display frame_us_*` |
 | Column conversion in the interrupt | 120 pixels, a few microseconds, 158 times per frame | `display irq_refill_us_*` |
 | Panel refresh with `FRCTRL2 0x0F` | about 60 Hz per the vendor table | `display te_wait_us_max` |
 | RTC read | 9 bytes at 400 kHz, about 0.25 ms | `rtc read_us_*` |

@@ -235,6 +235,7 @@ if MPY:
 # Apps for test_events(): one without on_event (HF8), and one whose callback
 # records, returns and raises.
 write("quiet/main.py", "def start(ctx):\n    pass\n")
+write("dynamic/main.py", "def __getattr__(name):\n    raise AttributeError(name)\n")
 write("loud/main.py", "SEEN = []\ndef on_event(ctx, kind, arg):\n    SEEN.append((ctx, kind, arg))\n"
       "    if kind == 1:\n        raise AttributeError('guest')\n    return kind\n")
 
@@ -564,9 +565,24 @@ def test_events():
         def on_event(self, ctx, kind, arg):
             return (self, ctx, kind, arg)
 
+    class Dynamic(Quiet):
+        def __getattr__(self, name):
+            raise AttributeError(name)
+
+    class Broken(Quiet):
+        def __getattr__(self, name):
+            raise ValueError(name)
+
     app = Loud()
     check("instance without on_event", zl.event(Quiet(), (FG, 1), 2, 3) is None)
     check("instance event", zl.event(app, (FG, 1), 2, 3) == (app, (FG, 1), 2, 3))
+    # A __getattr__ that does not know the name means no callback. Any other
+    # error from it is the guest's.
+    zl.teardown(FG)
+    zl.new(FG, BASE + "/dynamic")
+    check("module __getattr__", zl.event(zl.entry(FG, "main.py"), (FG, 1), 2, 3) is None)
+    check("class __getattr__", zl.event(Dynamic(), (FG, 1), 2, 3) is None)
+    check("broken __getattr__ raised", raises(ValueError, zl.event, Broken(), (FG, 1), 2, 3))
     zl.teardown(FG)
     zl.teardown(WORKER)
 

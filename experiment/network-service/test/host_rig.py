@@ -341,7 +341,9 @@ class FakeSupervisor:
             self._call(slot, g, callback, (slot, g), arg)
             return True
         self.delivered_to.append((slot, g, kind, arg))
-        self._call(slot, g, app.on_event, (slot, g), kind, arg)
+        # on_event is optional, as in zl_call_event().
+        if hasattr(app, "on_event"):
+            self._call(slot, g, app.on_event, (slot, g), kind, arg)
         return True
 
     def run(self, ms):
