@@ -1,6 +1,6 @@
 # Fixes for the V1 hardware findings
 
-[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service. HF8 to HF12 were found on the candidate. HF8 is an app stopped for a callback it does not have, and HF9 a counter that missed refusals; both are fixed. HF10 is the badge's power draw, which is well over what ten hours allow. HF11 is a Wi-Fi link that never comes back after an outage. HF12 collects small things on the launcher's screens. HF10 to HF12 are open.
+[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service. HF8 to HF13 were found on the candidate. HF8 is an app stopped for a callback it does not have, and HF9 a counter that missed refusals; both are fixed. HF10 is the badge's power draw, which is well over what ten hours allow. HF11 is a Wi-Fi link that never comes back after an outage. HF12 collects small things on the launcher's screens. HF13 is a Home hook that takes seven times its budget. HF10 to HF13 are open.
 
 Each task below follows the shape of the [implementation plan](v1-implementation-plan.md): one reviewable PR, host tests that fail before the change and pass after it, and the hardware steps that must pass again on the rebuilt image. HF1 to HF3 block hardware gates; HF4 is legibility. They touch different files and can land in any order.
 
@@ -202,6 +202,18 @@ So the CYW43 driver retries only for about a minute, and the service ignores it 
 - A letter outside ASCII draws as one solid block per UTF-8 byte: `Café` reads `CAF■■`. The launcher asks the wearer to rename such a folder, so the name should be readable. One placeholder glyph per character would do.
 - After `Format settings volume` the launcher says `Formatted. Copy apps over USB disk mode.`, although only the settings were erased and the apps are still there. `confirm_key()` in `zeniba_shell.py` uses the message of the app volume for both.
 - After a delete in Files the launcher keeps its row number, but its list is one row shorter. The row below Files, `Screen off`, is then selected, and one more press of A turns the panel off.
+
+## HF13 · The Home hook keeps its budget
+
+**Status.** Found in session 2 (H5.05, H7.07), not fixed.
+
+**Defect.** A shell hook may take 20 ms (`HOOK_SLOW_MS` in `experiment/launcher/zeniba_shell.py`). U02's hook takes 140 to 149 ms at every HOME press on the badge, and the shell logs `home hook of zeniba_procman took 140 ms` each time. `measure()` in `experiment/procman/zeniba_procman.py` starts with a `gc.collect()`, so that the heap figures of its console line and its record are clean. That is nearly half of the 305 ms from HOME to the launcher's frame. Most of the rest is the package scan, 224 ms for 30 packages.
+
+**Change.** Open the launcher without the collection. Either take the record without it, and say in [process-manager.md](process-manager.md) that the heap figure includes garbage, or collect and record after the launcher has been drawn.
+
+**Host test.** The procman fixture: the hook does not collect before the launcher's first frame, and the record still holds the generation, the phase, the queued events and the IPC counters.
+
+**Hardware re-check.** H5.05 without the slow-hook line, and H7.07: about 165 ms instead of 305. H7.08 still shows bounded memory.
 
 ## Procedure and bench fixes already made
 

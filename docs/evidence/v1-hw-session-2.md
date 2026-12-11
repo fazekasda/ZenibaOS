@@ -27,6 +27,7 @@ Seven steps have an earlier attempt marked failed that passes now. Six of them f
 | [HF10](../v1-hardware-fixes.md#hf10--ten-hours-on-the-battery-need-less-power): the badge draws 153 mA where ten hours allow 82 | H7.05 | Open, put aside by the maintainer |
 | [HF11](../v1-hardware-fixes.md#hf11--wi-fi-comes-back-after-an-outage): Wi-Fi never comes back after an outage | H7.06 | Open |
 | [HF12](../v1-hardware-fixes.md#hf12--small-things-on-the-launchers-screens): small things on the launcher's screens | H4.02, H5.07, H8.04 | Open |
+| [HF13](../v1-hardware-fixes.md#hf13--the-home-hook-keeps-its-budget): the Home hook takes 140 to 149 ms against a budget of 20 ms | H5.05, H7.07 | Open |
 
 The four fixes from session 1 hold on the badge: no lost tap (HF1), both clocks set and the worker's fetches accepted after a hard reset (HF2), status 0 from `https://example.com/`, which answers in chunks (HF3), and no solid block for any punctuation in the launcher or recovery (HF4).
 
@@ -92,7 +93,7 @@ The 48 mA asleep is with both apps stopped, Wi-Fi off and the panel dark. The pr
 
 ## Still open
 
-- **HF11**, then H7.06 and P08 again on the rebuilt images.
+- **HF10 to HF13**, which the maintainer wants fixed in a later change, then H7.06 and P08 again on the rebuilt images.
 - **Button-to-pixel with the finger and the panel** (H7.01). The maintainer filmed presses at 240 fps, but the thumb rested on the button, so the moment of contact cannot be seen. H7.09 measures the rest of the way.
 - **The ten-hour run** (H9), put off with HF10.
 - **The restore** (H10).
