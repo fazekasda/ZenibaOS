@@ -27,14 +27,19 @@ stored_paths() {
     jq -r '.[]' | sort -u
 }
 
+# The names ci/default.nix gives its outputs. A firmware image, its `objects`
+# output and a vendor source tree all have other names. This holds even if the
+# allowlist is wrong, for example because an image was added to a group.
+stored_name='^/nix/store/[0-9a-z]{32}-ci-(report-[a-z0-9-]+|digest-[a-z0-9-]+|image-digests|images|host-tests)$'
+
 # verify ALLOWLIST PATH...: the closure of the paths must stay inside the
-# allowlist, and every file in it must be small text.
+# allowlist, carry the names above, and hold nothing but small text files.
 verify() {
   local allowed=$1 closure path file bad=0
   shift
   closure=$(nix-store --query --requisites "$@" | sort -u)
   while read -r path; do
-    if ! grep -qxF "$path" <<<"$allowed"; then
+    if ! grep -qxF "$path" <<<"$allowed" || ! [[ $path =~ $stored_name ]]; then
       echo "forbidden: $path is not a CI report" >&2
       bad=1
       continue
@@ -62,25 +67,39 @@ expect() {
 }
 
 self_test() {
-  local tmp image text linked large
+  local tmp image objects text linked binary large
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' RETURN
-  printf 'UF2\n\x57\x51\x5d\x9e\0\0\0\0' >"$tmp/image.uf2"
-  echo 'audit: ok' >"$tmp/report.txt"
-  image=$(nix-store --add "$tmp/image.uf2")
-  text=$(nix-store --add "$tmp/report.txt")
+  image=$tmp/tufty2350-zeniba-fake
+  objects=$tmp/tufty2350-zeniba-fake-objects
+  text=$tmp/ci-report-fake
+  binary=$tmp/ci-report-fake-binary
+  large=$tmp/ci-report-fake-large
+  mkdir "$image" "$objects"
+  printf 'UF2\n\x57\x51\x5d\x9e\0\0\0\0' | tee "$image/fake.uf2" >"$binary"
+  echo 'a text file in a ccache directory' >"$objects/stats"
+  echo 'audit: ok' >"$text"
+  head -c $((max_file_bytes + 1)) /dev/zero | tr '\0' x >"$large"
+  image=$(nix-store --add "$image")
+  objects=$(nix-store --add "$objects")
+  text=$(nix-store --add "$text")
+  binary=$(nix-store --add "$binary")
+  large=$(nix-store --add "$large")
   linked=$(nix-instantiate --eval --read-write-mode --expr \
-    "builtins.toFile \"linked.txt\" \"\${builtins.storePath \"$image\"}\"" | tr -d '"')
-  head -c $((max_file_bytes + 1)) /dev/zero | tr '\0' x >"$tmp/image.dis"
-  large=$(nix-store --add "$tmp/image.dis")
+    "builtins.toFile \"ci-report-fake-linked\" \"\${builtins.storePath \"$image\"}\"" | tr -d '"')
 
   expect ok "$text" "$text"
-  # Not a CI report.
+  # Not in the allowlist.
   expect refused "$text" "$image"
-  # A listed report whose closure holds an image.
-  expect refused "$linked" "$linked"
-  # Listed, but the content is binary, or too large to be a report.
+  expect refused "$text" "$objects"
+  # In the allowlist by mistake.
   expect refused "$image" "$image"
+  expect refused "$objects" "$objects"
+  # A listed report whose closure holds an image, also when both are listed.
+  expect refused "$linked" "$linked"
+  expect refused "$linked"$'\n'"$image" "$linked"
+  # A listed report that is binary, or too large.
+  expect refused "$binary" "$binary"
   expect refused "$large" "$large"
 }
 
