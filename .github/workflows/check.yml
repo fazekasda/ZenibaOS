@@ -46,8 +46,11 @@ jobs:
       # commit is never wrong. It holds fewer of the results this run needs.
       - id: key
         run: echo "key=results-$GROUP-$(ci/results.sh key "$GROUP")" >> "$GITHUB_OUTPUT"
+      # Not for a fork: an earlier commit of the same pull request could have
+      # changed this workflow and stored results that were never built.
       - name: Restore earlier results
         id: restore
+        if: ${{ !github.event.pull_request.head.repo.fork }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.RESULTS }}

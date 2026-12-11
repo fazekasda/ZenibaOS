@@ -32,15 +32,19 @@ let
       }
       ''
         mkdir "$out"
-        cd ${check}
-        find . -type f | sort | while read -r file; do
-          case "''${file##*/}" in
-            *.txt | *.log | *.jsonl | *.info | *-info | test-log | session-log)
-              install -Dm444 "$file" "$out/$file" ;;
-            *)
-              echo "$file" >> "$out/omitted.txt" ;;
-          esac
-        done
+        if [ -d ${check} ]; then
+          cd ${check}
+          find . -type f | sort | while read -r file; do
+            case "''${file##*/}" in
+              *.txt | *.log | *.jsonl | *.info | *-info | test-log | session-log)
+                install -Dm444 "$file" "$out/$file" ;;
+              *)
+                echo "$file" >> "$out/omitted.txt" ;;
+            esac
+          done
+        else
+          echo "the output is a plain file" > "$out/omitted.txt"
+        fi
       '';
 
   # SHA-256 of an image's UF2 files, as text, so the digests are still known

@@ -12,9 +12,9 @@
 # GROUP is images or host-tests. The directory is a file:// Nix binary cache.
 set -euo pipefail
 
-# A report is a few KiB of text. The largest log is about 340 KiB, a link map
-# or disassembly of an image is over 4 MiB.
-max_file_bytes=$((1024 * 1024))
+# All files of one report together. The largest report is about 1 MB, a link
+# map or disassembly of an image is over 4 MiB.
+max_report_bytes=$((2 * 1024 * 1024))
 
 die() {
   echo "ci/results.sh: $*" >&2
@@ -35,7 +35,7 @@ stored_name='^/nix/store/[0-9a-z]{32}-ci-(report-[a-z0-9-]+|digest-[a-z0-9-]+|im
 # verify ALLOWLIST PATH...: the closure of the paths must stay inside the
 # allowlist, carry the names above, and hold nothing but small text files.
 verify() {
-  local allowed=$1 closure path file bad=0
+  local allowed=$1 closure path file size target bad=0
   shift
   closure=$(nix-store --query --requisites "$@" | sort -u)
   while read -r path; do
@@ -44,15 +44,27 @@ verify() {
       bad=1
       continue
     fi
+    size=0
     while IFS= read -r -d '' file; do
-      if [ "$(stat -c %s "$file")" -gt "$max_file_bytes" ]; then
-        echo "forbidden: $file is larger than $max_file_bytes bytes" >&2
-        bad=1
-      elif [ "$(tr -d '\0' <"$file" | wc -c)" -ne "$(stat -c %s "$file")" ]; then
+      size=$((size + $(stat -c %s "$file")))
+      if [ "$(tr -d '\0' <"$file" | wc -c)" -ne "$(stat -c %s "$file")" ]; then
         echo "forbidden: $file is not text" >&2
         bad=1
       fi
     done < <(find "$path" -type f -print0)
+    if [ "$size" -gt "$max_report_bytes" ]; then
+      echo "forbidden: $path holds more than $max_report_bytes bytes" >&2
+      bad=1
+    fi
+    # The workflow copies the reports with links followed, so a link may only
+    # lead to another verified path.
+    while IFS= read -r -d '' file; do
+      target=$(readlink "$file")
+      if ! grep -qxF "$target" <<<"$allowed"; then
+        echo "forbidden: $file links to $target" >&2
+        bad=1
+      fi
+    done < <(find "$path" -type l -print0)
   done <<<"$closure"
   [ "$bad" -eq 0 ] || die "refusing to store these results"
 }
@@ -67,29 +79,38 @@ expect() {
 }
 
 self_test() {
-  local tmp image objects text linked binary large
+  local tmp image objects text other linked symlink binary large
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' RETURN
   image=$tmp/tufty2350-zeniba-fake
   objects=$tmp/tufty2350-zeniba-fake-objects
   text=$tmp/ci-report-fake
+  other=$tmp/ci-report-fake-other
+  symlink=$tmp/ci-report-fake-symlink
   binary=$tmp/ci-report-fake-binary
   large=$tmp/ci-report-fake-large
-  mkdir "$image" "$objects"
+  mkdir "$image" "$objects" "$symlink" "$large"
   printf 'UF2\n\x57\x51\x5d\x9e\0\0\0\0' | tee "$image/fake.uf2" >"$binary"
   echo 'a text file in a ccache directory' >"$objects/stats"
   echo 'audit: ok' >"$text"
-  head -c $((max_file_bytes + 1)) /dev/zero | tr '\0' x >"$large"
+  echo 'another audit: ok' >"$other"
+  # Too large only as a whole.
+  head -c $((max_report_bytes / 2 + 1)) /dev/zero | tr '\0' x | tee "$large/a.txt" >"$large/b.txt"
   image=$(nix-store --add "$image")
   objects=$(nix-store --add "$objects")
   text=$(nix-store --add "$text")
+  other=$(nix-store --add "$other")
+  # nix-store --add records no reference, as unsafeDiscardReferences does.
+  ln -s "$image/fake.uf2" "$symlink/audit.txt"
+  symlink=$(nix-store --add "$symlink")
   binary=$(nix-store --add "$binary")
   large=$(nix-store --add "$large")
   linked=$(nix-instantiate --eval --read-write-mode --expr \
     "builtins.toFile \"ci-report-fake-linked\" \"\${builtins.storePath \"$image\"}\"" | tr -d '"')
 
   expect ok "$text" "$text"
-  # Not in the allowlist.
+  # Not in the allowlist. The first has an allowed name.
+  expect refused "$text" "$other"
   expect refused "$text" "$image"
   expect refused "$text" "$objects"
   # In the allowlist by mistake.
@@ -98,6 +119,8 @@ self_test() {
   # A listed report whose closure holds an image, also when both are listed.
   expect refused "$linked" "$linked"
   expect refused "$linked"$'\n'"$image" "$linked"
+  # A listed report that links to an image without depending on it.
+  expect refused "$symlink" "$symlink"
   # A listed report that is binary, or too large.
   expect refused "$binary" "$binary"
   expect refused "$large" "$large"
@@ -140,8 +163,8 @@ case "$command" in
   build)
     mkdir -p "$1"
     # The results in DIR are unsigned. They come from this repository's own
-    # cache scope, see .github/workflows/check.yml.
-    nix build ".#ci-$group" --keep-going --print-build-logs --out-link "result-$group" \
+    # cache scope, see .github/workflows/check.yml. A damaged one is built again.
+    nix build ".#ci-$group" --keep-going --fallback --print-build-logs --out-link "result-$group" \
       --extra-substituters "file://$(realpath "$1")?trusted=1" "${@:2}"
     ;;
 
