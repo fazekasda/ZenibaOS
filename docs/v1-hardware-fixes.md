@@ -191,6 +191,8 @@ So the CYW43 driver retries only for about a minute, and the service ignores it 
 
 **Change.** In `_poll_link()`: `lost` or `failed` goes to `up` as soon as the port reports the link up. While the link is `lost` or `failed` and the service is configured and was not told to leave, `poll()` starts a new join after a pause that grows, for example 5, 15, 30 and then every 60 s, and starts over after a success. `leave()`, `Sleep` and a reconnect with other settings cancel the retry. Transfers keep their rule: each ends once with `ERR_LINK` and nothing is sent twice.
 
+Two things need a decision in the change, because `join()` was written for the first join. It sets `joining`, where a new transfer waits for the link instead of ending at once with `ERR_LINK`. During a retry that is right, and the transfer's own deadline bounds the wait. And a join that times out calls `port.leave()`, which also stops the radio from joining again by itself. A retry should therefore leave only right before it joins again, not when it gives up.
+
 **Host test.** In `experiment/network-service/test/test_service.py`: the port's link drops and returns by itself, and the next transfer completes. The link drops and the port stays down until `join()` is called again: the service calls it after the pause, not earlier, and not at all after `leave()`. A first join that fails is tried again.
 
 **Hardware re-check.** H7.06 with the hotspot off for 60 s and for 3 minutes, and a boot with the hotspot off that is switched on later. P08 on both images, because `zeniba_net.py` is part of them.
@@ -207,11 +209,11 @@ So the CYW43 driver retries only for about a minute, and the service ignores it 
 
 **Status.** Found in session 2 (H5.05, H7.07), not fixed.
 
-**Defect.** A shell hook may take 20 ms (`HOOK_SLOW_MS` in `experiment/launcher/zeniba_shell.py`). U02's hook takes 140 to 149 ms at every HOME press on the badge, and the shell logs `home hook of zeniba_procman took 140 ms` each time. `measure()` in `experiment/procman/zeniba_procman.py` starts with a `gc.collect()`, so that the heap figures of its console line and its record are clean. That is nearly half of the 305 ms from HOME to the launcher's frame. Most of the rest is the package scan, 224 ms for 30 packages.
+**Defect.** A shell hook may take 20 ms (`HOOK_SLOW_MS` in `experiment/launcher/zeniba_shell.py`). U02's hook takes 139 to 151 ms at every HOME press on the badge, and the shell logs `home hook of zeniba_procman took 140 ms` each time. `measure()` in `experiment/procman/zeniba_procman.py` starts with a `gc.collect()`, so that the heap figures of its console line and its record are clean. That is nearly half of the 305 ms from HOME to the launcher's frame. The scan of the 20 packages installed then takes another 111 ms.
 
-**Change.** Open the launcher without the collection. Either take the record without it, and say in [process-manager.md](process-manager.md) that the heap figure includes garbage, or collect and record after the launcher has been drawn.
+**Change.** Open the launcher without the collection. Take the record without it, and say in [process-manager.md](process-manager.md) that the heap figure includes garbage. Collecting after the launcher's first frame would only move the pause: the wearer's next press would then wait up to 140 ms.
 
-**Host test.** The procman fixture: the hook does not collect before the launcher's first frame, and the record still holds the generation, the phase, the queued events and the IPC counters.
+**Host test.** The procman fixture: the hook does not collect, and the record still holds the generation, the phase, the queued events and the IPC counters.
 
 **Hardware re-check.** H5.05 without the slow-hook line, and H7.07: about 165 ms instead of 305. H7.08 still shows bounded memory.
 

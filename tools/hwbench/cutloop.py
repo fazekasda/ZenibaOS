@@ -42,6 +42,7 @@ _SEL = re.compile(
 )
 _PRIVATE = re.compile(r"^CUTCHECK private=(.*)$")
 _ROOT = re.compile(r"^CUTCHECK root=(\[.*\])$")
+_RESTARTED = re.compile(r"^CUTCHECK restarted=([01])$")
 
 _LOOP = """\
 import time
@@ -49,6 +50,7 @@ import _zeniba_board as b
 import zeniba_settings as zs
 cut = %(cut)d
 pairs = %(pairs)r
+CUTLOOP_RAN = cut
 sel = zs.load()
 print('CUTLOOP start cut=%%d foreground=%%r worker=%%r source=%%s' %% (cut, sel['foreground'], sel['worker'], sel['source']))
 b.fill(0, 0, b.WIDTH, b.HEIGHT, 0)
@@ -74,6 +76,7 @@ sel = zs.load()
 print('CUTCHECK selection foreground=%r worker=%r source=%s reason=%r' % (sel['foreground'], sel['worker'], sel['source'], sel['reason']))
 print('CUTCHECK private=%r' % (zeniba_storage.private_state(),))
 print('CUTCHECK root=%r' % (sorted(os.listdir('/')),))
+print('CUTCHECK restarted=%d' % ('CUTLOOP_RAN' not in globals()))
 """
 
 
@@ -87,7 +90,9 @@ def loop_code(cut, pairs=PAIRS):
 
 def check_code():
     """MicroPython code for the raw REPL: print the selection, the
-    private state and the root listing, one CUTCHECK line each."""
+    private state, the root listing and whether the interpreter is a new
+    one, one CUTCHECK line each. The loop leaves a global behind, so a
+    badge that kept running, on a battery, still has it."""
     return _CHECK
 
 
@@ -132,8 +137,8 @@ def parse_saved(lines):
 def parse_check(lines):
     """The last complete set of CUTCHECK lines as a dict with
     "foreground", "worker", "source", "reason", "private" (the text as
-    printed) and "root" (a list). Raises ValueError when no line has
-    all three parts."""
+    printed), "root" (a list) and "restarted". Raises ValueError when no
+    set has all the parts."""
     last = None
     pending = None
     for text in lines:
@@ -146,6 +151,7 @@ def parse_check(lines):
                 "reason": ast.literal_eval(match.group(4)),
                 "private": None,
                 "root": None,
+                "restarted": None,
             }
             continue
         if pending is None:
@@ -157,7 +163,10 @@ def parse_check(lines):
             match = _ROOT.match(text)
             if match is not None:
                 pending["root"] = ast.literal_eval(match.group(1))
-        if pending["private"] is not None and pending["root"] is not None:
+            match = _RESTARTED.match(text)
+            if match is not None:
+                pending["restarted"] = match.group(1) == "1"
+        if None not in (pending["private"], pending["root"], pending["restarted"]):
             last = pending
             pending = None
     if last is None:
@@ -170,7 +179,8 @@ def judge(saved, check, pairs=PAIRS):
     lines before the cut and ``check`` is :func:`parse_check` after it.
     The selection is ok when it is saved, matches a pair and is either
     the pair whose save was printed last or the next one in the cycle,
-    whose save was under way or finished but whose print was lost."""
+    whose save was under way or finished but whose print was lost. A badge
+    that did not restart lost no power, so that cut counts as failed."""
     last_saved_pair = saved[-1]["pair"] if saved else None
     found_pair = None
     came = (check["foreground"], check["worker"])
@@ -186,7 +196,9 @@ def judge(saved, check, pairs=PAIRS):
         "saves": len(saved),
         "in_flight": False,
     }
-    if not saved:
+    if not check["restarted"]:
+        result["why"] = "the badge kept running: take the battery out"
+    elif not saved:
         result["why"] = "no save before the cut"
     elif check["source"] != "saved":
         result["why"] = "selection is not saved: %s %s" % (

@@ -127,7 +127,7 @@ The P08 and IPC steps start on the badge's raw REPL after a soft reset that does
 | H6.02 to H6.05 | Recovery boot (C held), then three runs of `zeniba_p08.main()` | U05 P08 repeat, callback duration, radio gaps |
 | H6.06, H6.07 | Cold boot into recovery, then the cold run. The recovery boot already counts as one start, so `BEGIN` reports `power_on_run=2` | U05 memory peaks |
 | H6.08 | Correlate the four runs with the candidate's version string. If the gate refuses to start on the candidate, record the message and fall back to H3's image | U05 P08 repeat |
-| H6.09 | `zeniba_s02.main()` with the fixture serving `--log-chunks`, correlated with `correlate_s02.py` | U05 flash stalls, S02 |
+| H6.09 | `zeniba_s02.main()` with the fixture serving `--log-chunks`, correlated with `correlate_s02.py`. The bench starts core 1 and the saves after the first body bytes and uses longer saves and a slower stream, because the TLS handshake takes 11 s while core 1 allocates (`s02_code()`) | U05 flash stalls, S02 |
 | H6.10 | `bench restore` | |
 | H6.11, H6.12 | The packages `ipcsrv` and `ipcfg`: answers, `PEER_GONE` then `MISSING` after a stop by system code, a new worker, HOME with four requests outstanding. `ipcsrv` has no `on_event`, so its answers after the Wi-Fi join re-check HF8, and the `MISSING` counter must rise by the refusals the foreground saw, which re-checks HF9 | S01, U02 queued IPC |
 | H6.13 | `clock` and `minutely` installed again as the defaults | |

@@ -368,9 +368,15 @@ def held_code(minutes=10):
     return SHELL + HELD[len(SHELL):] % {"minutes": minutes}
 
 
+# What the heap in use may grow by over the whole hold. Opening the launcher
+# takes 3 to 4 KB of it once, and a sample can fall into a fetch.
+HELD_GROWTH_MAX = 16 * 1024
+
+
 def parse_held(lines):
     """Heap figures of the held foreground: the first and last sample while
-    held, the growth between them and per minute."""
+    held, the growth between them and per minute, and whether it stayed
+    within HELD_GROWTH_MAX."""
     got = _tagged(lines, "HELD")
     if "done" not in got:
         raise ValueError("the held run did not finish")
@@ -383,7 +389,7 @@ def parse_held(lines):
     return {"minutes": round(minutes, 1), "alloc_first": held[0]["alloc"], "alloc_last": held[-1]["alloc"],
             "alloc_growth": growth, "alloc_max": max(r["alloc"] for r in held), "free_last": held[-1]["free"],
             "queued_max": max(r["queued"] for r in held), "growth_per_min": round(growth / minutes) if minutes else None,
-            "resumed": rows[-1]["phase"] == 2}
+            "bounded": growth <= HELD_GROWTH_MAX, "resumed": rows[-1]["phase"] == 2}
 
 
 # U02: from a Home press (system code) to the launcher's frame on its way,
@@ -478,7 +484,7 @@ def parse_downtime(lines):
     rows = [_fields(x) for x in got if x.startswith("i=")]
     if "done" not in got or not ends or not rows:
         raise ValueError("the DOWN timing run did not finish")
-    seen = [r for r in rows if r["moved"] == 1]
+    seen = [r for r in rows if r["moved"] == 1 and 0 <= r["drawn_us"] <= r["sent_us"]]
 
     def spread(key):
         v = sorted(r[key] for r in seen)

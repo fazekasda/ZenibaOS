@@ -11,11 +11,11 @@ import unittest
 import runlog
 
 LOG = """\
-1765372800.123456 razorback dnsmasq[4242]: query[A] example.com from 10.42.0.153
-1765372801.000000 razorback dnsmasq[4242]: query[AAAA] example.com from 10.42.0.153
-1765372802.000000 razorback dnsmasq[4242]: query[A] www.example.com from 10.42.0.153
-1765372803.000000 razorback dnsmasq[4242]: query[A] example.com from 10.42.0.15
-1765372804.000000 razorback dnsmasq[4242]: reply example.com is 93.184.216.34
+1765372800.123456 bench-host dnsmasq[4242]: query[A] example.com from 10.42.0.153
+1765372801.000000 bench-host dnsmasq[4242]: query[AAAA] example.com from 10.42.0.153
+1765372802.000000 bench-host dnsmasq[4242]: query[A] www.example.com from 10.42.0.153
+1765372803.000000 bench-host dnsmasq[4242]: query[A] example.com from 10.42.0.15
+1765372804.000000 bench-host dnsmasq[4242]: reply example.com is 93.184.216.34
 garbage line without a timestamp
 """
 
@@ -33,7 +33,7 @@ class ParseQueriesTests(unittest.TestCase):
 
     def test_client_is_exact(self):
         # A prefix of the real address must not match.
-        text = ("1765372800.000000 razorback dnsmasq[1]: "
+        text = ("1765372800.000000 bench-host dnsmasq[1]: "
                 "query[A] example.com from 10.42.0.153\n")
         self.assertEqual(runlog.parse_queries(text, "example.com",
                                               "10.42.0.15"),
@@ -44,9 +44,9 @@ class ParseQueriesTests(unittest.TestCase):
 
     def test_sorted_and_deduplicated_by_sort(self):
         text = ("\n".join([
-            "1765372805.000000 razorback dnsmasq[1]: query[A] a.test from 10.0.0.1",
-            "1765372802.000000 razorback dnsmasq[1]: query[A] a.test from 10.0.0.1",
-            "1765372803.500000 razorback dnsmasq[1]: query[A] a.test from 10.0.0.1",
+            "1765372805.000000 bench-host dnsmasq[1]: query[A] a.test from 10.0.0.1",
+            "1765372802.000000 bench-host dnsmasq[1]: query[A] a.test from 10.0.0.1",
+            "1765372803.500000 bench-host dnsmasq[1]: query[A] a.test from 10.0.0.1",
         ]))
         self.assertEqual(runlog.parse_queries(text, "a.test", "10.0.0.1"),
                          [1765372802.0, 1765372803.5, 1765372805.0])
@@ -83,12 +83,20 @@ class ReadQueriesTests(unittest.TestCase):
 
     def test_exit_one_is_empty_not_an_error(self):
         def fake_run(argv, **kwargs):
-            return FakeProc(1, "", "Failed to add match 'query\\[A\\]'.")
+            return FakeProc(1, "-- No entries --\n", "")
 
         self.assertEqual(
             runlog.read_queries("example.com", "10.42.0.153", 0,
                                 run=fake_run),
             [])
+
+    def test_exit_one_with_a_message_raises(self):
+        def fake_run(argv, **kwargs):
+            return FakeProc(1, "", "Failed to open the journal")
+
+        with self.assertRaises(RuntimeError):
+            runlog.read_queries("example.com", "10.42.0.153", 0,
+                                run=fake_run)
 
     def test_other_exit_code_raises(self):
         def fake_run(argv, **kwargs):

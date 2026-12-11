@@ -226,6 +226,17 @@ class TestCheckCode(unittest.TestCase):
         self.assertEqual(check["reason"], "")
         self.assertEqual(check["private"], "('mounted', '')")
         self.assertEqual(check["root"], ["app", "boot.py", "zeniba"])
+        self.assertIs(check["restarted"], True)
+
+    def test_a_badge_that_kept_running_still_has_the_loops_global(self):
+        self.assertIn("\nCUTLOOP_RAN = cut\n", loop_code(3))
+        for ran, restarted in ((False, "1"), (True, "0")):
+            line = check_code().splitlines()[-1]
+            scope = {"CUTLOOP_RAN": 3} if ran else {}
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(line, scope)
+            self.assertEqual(out.getvalue(), "CUTCHECK restarted=%s\n" % restarted)
 
     def test_missing_lines_raise(self):
         settings = FakeSettings(
@@ -284,17 +295,19 @@ class TestParsers(unittest.TestCase):
             "CUTCHECK selection foreground='clock' worker=None source=saved reason=''",
             "CUTCHECK private=('mounted', '')",
             "CUTCHECK root=['boot.py', 'zeniba']",
+            "CUTCHECK restarted=1",
         ]
         second = [
             "CUTCHECK selection foreground='clock' worker='minutely' source=saved reason=''",
             "CUTCHECK private=('mounted', '')",
             "CUTCHECK root=['app', 'boot.py']",
+            "CUTCHECK restarted=1",
         ]
         check = parse_check(first + ["noise"] + second)
         self.assertEqual(check["worker"], "minutely")
         self.assertEqual(check["root"], ["app", "boot.py"])
         # An incomplete second set does not displace the first.
-        check = parse_check(first + second[:2])
+        check = parse_check(first + second[:3])
         self.assertEqual(check["worker"], None)
 
 
@@ -305,7 +318,7 @@ def saved_pairs(*pairs):
     ]
 
 
-def check_of(foreground, worker, source="saved", reason=""):
+def check_of(foreground, worker, source="saved", reason="", restarted=True):
     return {
         "foreground": foreground,
         "worker": worker,
@@ -313,10 +326,16 @@ def check_of(foreground, worker, source="saved", reason=""):
         "reason": reason,
         "private": "('mounted', '')",
         "root": ["boot.py"],
+        "restarted": restarted,
     }
 
 
 class TestJudge(unittest.TestCase):
+    def test_no_restart_is_no_power_cut(self):
+        result = judge(saved_pairs(0, 1, 0), check_of("clock", None, restarted=False))
+        self.assertFalse(result["ok"])
+        self.assertIn("battery", result["why"])
+
     def test_ok_printed(self):
         result = judge(saved_pairs(0, 1, 0), check_of("clock", None))
         self.assertTrue(result["ok"])

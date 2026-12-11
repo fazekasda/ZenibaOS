@@ -31,7 +31,7 @@ import sys
 import time
 
 # journalctl -o short-unix line, e.g.
-# 1765372800.123456 razorback dnsmasq[4242]: query[A] example.com from 10.42.0.153
+# 1765372800.123456 bench-host dnsmasq[4242]: query[A] example.com from 10.42.0.153
 _QUERY_LINE = re.compile(
     r"^\s*(\d+(?:\.\d+)?)\s+\S+\s+dnsmasq\[\d+\]:\s+"
     r"query\[A\]\s+(\S+)\s+from\s+(\S+)\s*$")
@@ -67,8 +67,8 @@ def read_queries(name, client, since, run=subprocess.run):
     argv = ["journalctl", "-o", "short-unix", "--no-pager",
             "--since", f"@{int(since)}", "-g", r"query\[A\]"]
     proc = run(argv, capture_output=True, text=True)
-    if proc.returncode == 1:
-        # journalctl exits 1 when -g matches nothing: an empty log.
+    if proc.returncode == 1 and not (proc.stderr or "").strip():
+        # journalctl exits 1 without a message when -g matches nothing.
         return []
     if proc.returncode != 0:
         raise RuntimeError(f"journalctl failed: {(proc.stderr or '').strip()}")

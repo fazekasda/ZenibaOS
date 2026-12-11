@@ -271,12 +271,43 @@ class RunnerTest(unittest.TestCase):
         import sys
 
         ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
-        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "fixture.py"])
         (ctx.path / "fixture.pid").write_text("%d good\n" % p.pid)
         self.assertEqual(phases.fixture_pid(ctx), (p.pid, "good"))
         phases.fixture_stop(ctx)
         self.assertEqual(phases.fixture_pid(ctx), (None, None))
         p.returncode = 0  # collected by fixture_pid()
+
+    def test_a_stale_pid_file_stops_nothing(self):
+        import subprocess
+        import sys
+
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            (ctx.path / "fixture.pid").write_text("%d good\n" % p.pid)
+            self.assertEqual(phases.fixture_pid(ctx), (None, None))
+            phases.fixture_stop(ctx)
+            self.assertIsNone(p.poll())
+        finally:
+            p.kill()
+            p.wait()
+
+    def test_a_session_without_a_serial_flashes_nothing(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        ctx.session.update_info(board={})
+        import devices
+
+        drive = {"path": "/dev/sdz1", "serial": None, "parent": {"serial": "E0C9125B0D9B"}}
+        with mock.patch.object(phases, "image_path", return_value=Path("x.uf2")), \
+                mock.patch.object(devices, "lsblk", return_value=[]), \
+                mock.patch.object(devices, "find_boot_drive", return_value=drive), \
+                mock.patch.object(type(ctx.badge()), "connected", return_value=False), \
+                mock.patch.object(devices, "mount") as mounted:
+            with self.assertRaises(phases.StepError) as e:
+                phases.flash(ctx, "candidate")
+        self.assertIn("names no badge", str(e.exception))
+        mounted.assert_not_called()
 
     def test_flash_needs_the_mux(self):
         _quiet(["mux", "stop"])

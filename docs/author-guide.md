@@ -359,7 +359,7 @@ A guest can start only its own package's worker. References 1 and 2 name an empt
 | Firmware partition use | 1,582,336 bytes used, 514,816 bytes free | image figure |
 | Static SRAM | 229,976 bytes | image figure |
 | Button-to-pixel latency | 22 ms median, 68 ms at most, from the pin to the sent frame in the launcher | measured, without the finger and the panel |
-| Callback duration | 476 ms the longest on core 1 in P08; keep yours far shorter | measured |
+| Callback duration | 577 ms the longest on core 1 in P08; keep yours far shorter | measured |
 | Radio gaps | 149 ms the longest between service polls during a transfer in P08 | measured |
 | Flash stalls | 58.7 ms the longest that one flash operation stops both cores | measured |
 | SRAM and PSRAM peaks | arena 3,220 bytes, heap 8,131,136 of 8,259,072 bytes under P08's garbage load | measured |

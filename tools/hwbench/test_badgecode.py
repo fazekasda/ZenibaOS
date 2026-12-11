@@ -260,6 +260,11 @@ class HeldTest(unittest.TestCase):
         self.assertEqual((got["minutes"], got["alloc_growth"], got["growth_per_min"], got["queued_max"],
                           got["resumed"]), (2.0, 20, 10, 1, True))
 
+    def test_unbounded_growth(self):
+        self.assertTrue(bc.parse_held(self.LINES)["bounded"])
+        self.assertFalse(bc.parse_held([x.replace("alloc=1020", "alloc=%d" % (1001 + bc.HELD_GROWTH_MAX))
+                                        for x in self.LINES])["bounded"])
+
     def test_not_held_or_cut(self):
         for lines in (self.LINES[:-1], [x.replace("phase=3", "phase=2") for x in self.LINES]):
             with self.assertRaises(ValueError):
@@ -294,6 +299,10 @@ class DownTimeTest(unittest.TestCase):
         for lines in (self.run_lines(moved={7: 0}), self.run_lines(moved={7: 2}), self.run_lines(presses=19),
                       self.run_lines(lost=1)):
             self.assertFalse(bc.parse_downtime(lines)["ok"])
+
+    def test_a_press_without_a_time_is_not_good(self):
+        lines = [x.replace("drawn_us=17000", "drawn_us=-1") for x in self.run_lines()]
+        self.assertFalse(bc.parse_downtime(lines)["ok"])
 
     def test_a_lost_press_stays_out_of_the_times(self):
         lines = self.run_lines(moved={0: 0})

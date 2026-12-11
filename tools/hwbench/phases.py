@@ -311,7 +311,9 @@ def flash(ctx, name):
                            "The screen goes dark; the host sees an RP2350 drive")
     serial = (ctx.session.info.get("board", {}).get("usb_serial") or "").lower()
     found = ((drive.get("parent") or drive).get("serial") or "").lower()
-    if serial and found != serial:
+    if not serial:
+        raise StepError("the session names no badge; create it with `init --serial`, so that no other RP2350 is flashed")
+    if found != serial:
         # The boot ROM reports the same serial number as the images.
         raise StepError("the RP2350 boot drive %s has serial %s, not the badge's %s" % (drive["path"], found, serial))
     mnt = d.mount(drive["path"])
@@ -561,6 +563,10 @@ def fixture_pid(ctx):
         except ChildProcessError:
             pass
         os.kill(pid, 0)
+        # The file can outlive the fixture, and after a reboot its number may
+        # belong to any process.
+        if b"fixture.py" not in Path("/proc/%d/cmdline" % pid).read_bytes():
+            return None, None
         return pid, name
     except (OSError, ValueError):
         return None, None
@@ -980,11 +986,11 @@ def h6_scan(ctx):
     apps, aside = Path(mnt) / "apps", Path(mnt) / "apps-aside"
     if aside.exists():
         raise StepError("apps-aside exists from an earlier attempt; put it back by hand")
-    apps.rename(aside)
-    for name in ("clock", "minutely"):
-        copy_into(ctx, mnt, "apps/" + name, "apps/" + name)
     done = 2
     try:
+        apps.rename(aside)
+        for name in ("clock", "minutely"):
+            copy_into(ctx, mnt, "apps/" + name, "apps/" + name)
         for count in (5, 30, 64):
             if vol is None:
                 vol, mnt = enter_disk_mode(ctx)
@@ -1005,9 +1011,10 @@ def h6_scan(ctx):
         if vol is None:
             vol, mnt = enter_disk_mode(ctx)
             apps, aside = Path(mnt) / "apps", Path(mnt) / "apps-aside"
-        if apps.exists():
-            shutil.rmtree(apps)
-        aside.rename(apps)
+        if aside.exists():
+            if apps.exists():
+                shutil.rmtree(apps)
+            aside.rename(apps)
         d.unmount(vol["path"])
         eject(ctx, vol)
     return {"scan": out}
@@ -1043,6 +1050,8 @@ def h7_held(ctx, minutes=10):
     reset_via_repl(ctx)
     if not got["resumed"]:
         raise StepError("the foreground did not resume: %r" % got)
+    if not got["bounded"]:
+        raise StepError("the heap grew while the foreground was held: %r" % got)
     return dict(got, log=name)
 
 
