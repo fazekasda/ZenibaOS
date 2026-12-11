@@ -84,8 +84,9 @@ def describe(sh, slot):
 def measure(sh, gen):
     """Records what the launcher opens with after a Home press: the held
     generation, its phase and queued events, the S01 IPC counters and the
-    heap. Returns the record."""
-    gc.collect()
+    heap. Returns the record. It does not collect garbage first: on the
+    badge a gc.collect() here took about 140 ms of every Home press
+    (HF13), so free and alloc include garbage not yet collected."""
     m = {
         "gen": gen,
         "phase": sh.z.phase(FG) if sh.runtime else 0,
