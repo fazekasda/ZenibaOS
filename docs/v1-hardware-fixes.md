@@ -207,7 +207,7 @@ Two things need a decision in the change, because `join()` was written for the f
 
 ## HF13 · The Home hook keeps its budget
 
-**Status.** Found in session 2 (H5.05, H7.07), not fixed.
+**Status.** Found in session 2 (H5.05, H7.07). Fixed in this PR: `measure()` no longer calls `gc.collect()`, and the procman fixture checks that a HOME press collects nothing and logs no slow-hook line. Hardware re-check pending (H5.05, H7.07, H7.08).
 
 **Defect.** A shell hook may take 20 ms (`HOOK_SLOW_MS` in `experiment/launcher/zeniba_shell.py`). U02's hook takes 139 to 151 ms at every HOME press on the badge, and the shell logs `home hook of zeniba_procman took 140 ms` each time. `measure()` in `experiment/procman/zeniba_procman.py` starts with a `gc.collect()`, so that the heap figures of its console line and its record are clean. That is nearly half of the 305 ms from HOME to the launcher's frame. The scan of the 20 packages installed then takes another 111 ms.
 

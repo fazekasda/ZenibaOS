@@ -463,7 +463,7 @@ def case_home_no_collect():
           "the record keeps gen, phase, queued, ipc and the heap (%r)" % (last,))
     want = "procman: Home gen=%d queued=%d free=%d alloc=%d" % (
         last.get("gen", -1), last.get("queued", -1), last.get("free", -1), last.get("alloc", -1))
-    check(want in lines, "the console line keeps its format (%r not in %r)" % (want, lines))
+    check(want in lines, "the console line keeps its format (want %r, logged %r)" % (want, lines))
 
 
 case_attach()
