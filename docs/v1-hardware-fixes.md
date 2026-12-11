@@ -1,6 +1,6 @@
 # Fixes for the V1 hardware findings
 
-[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service.
+[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service. HF8 to HF13 were found on the candidate. HF8 is an app stopped for a callback it does not have, and HF9 a counter that missed refusals; both are fixed. HF10 is the badge's power draw, which is well over what ten hours allow. HF11 is a Wi-Fi link that never comes back after an outage. HF12 collects small things on the launcher's screens. HF13 is a Home hook that takes seven times its budget. HF10 to HF13 are open.
 
 Each task below follows the shape of the [implementation plan](v1-implementation-plan.md): one reviewable PR, host tests that fail before the change and pass after it, and the hardware steps that must pass again on the rebuilt image. HF1 to HF3 block hardware gates; HF4 is legibility. They touch different files and can land in any order.
 
@@ -134,6 +134,88 @@ The display's TE interrupt also had the order problem of HF1: after a soft reset
 **Host test.** `host_ipc` and `test_ipc.py` check that a request to an unknown name raises the counter by one and a lookup does not.
 
 **Hardware re-check.** The counter rises by the number of refused requests in H6.11.
+
+## HF10 · Ten hours on the battery need less power
+
+**Status.** Found in session 2, not fixed. It blocks the ten-hour target. On 11 December 2026 the maintainer put the battery target aside for now.
+
+**Measured.** The candidate `6107cc7b…`, the clock in front, the worker fetching once a minute, the LiPo unplugged. An inline USB meter counted the energy over about six minutes per row. The worker's fetches succeeded in every Wi-Fi mode.
+
+| Wi-Fi power mode | Backlight | Power | Current at 5.12 V |
+| --- | --- | --- | --- |
+| `PM_NONE`, as today | 230, the boot level | 0.78 W | 152 mA |
+| `PM_PERFORMANCE` | 230 | 0.74 W | 144 mA |
+| `PM_POWERSAVE` | 230 | 0.73 W | 142 mA |
+| `PM_PERFORMANCE` | 128 | 0.48 W | 93 mA |
+| `PM_PERFORMANCE` | 64 | 0.43 W | 85 mA |
+| `PM_PERFORMANCE` | 0, dark | 0.39 W | 77 mA |
+| Wi-Fi off | 230 | 0.62 W | 120 mA |
+
+Three runs of one hour on the same image, with `PM_NONE`, confirm the first row and add the launcher's `Screen off` and `Sleep`. The first hour ran the shell as it boots. For the other two the same shell was started from the REPL, which called the functions behind the two rows:
+
+| State | Power | Current |
+| --- | --- | --- |
+| Clock in front, backlight 230 | 0.78 W | 153 mA |
+| Screen off, the worker fetching once a minute | 0.45 W | 87 mA |
+| Sleep: both apps stopped, Wi-Fi off, panel dark | 0.26 W | 50 mA |
+
+So Sleep would empty 850 usable mAh in 17 h with a linear regulator. Waking took 335 ms until the saved apps had started and 3.2 s until Wi-Fi was back.
+
+The [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate) allows a baseline of 82 mA and assumes 70. What the battery delivers depends on the badge's regulator, which is not documented. If it is linear, the current is the same from the LiPo, and 850 usable mAh last 5.6 h as the candidate is today. If it switches, the power is the same, and they last about 4 h. The timed run (H9) decides.
+
+**Where it goes.** The backlight is the largest part: 0.34 W at the boot level and 0.08 W at 128. Wi-Fi takes 0.12 to 0.16 W. Power saving gains only 0.04 to 0.05 W of that, although `Port.join()` in `experiment/network-service/zeniba_net_device.py` switches it off for every user, with a comment that only P08's measurement needs that. The rest, 0.27 W with a dark panel and no Wi-Fi by subtraction, is the processor, the PSRAM and the board.
+
+**Possible changes**, by effect:
+
+1. A lower boot level for the backlight, or a brightness setting for the wearer. The project brief plans with 50% brightness, and the image has no such setting.
+2. Wi-Fi off between the worker's updates.
+3. Less work while idle on both cores, or a lower clock than 250 MHz.
+4. Wi-Fi power saving in the shell, `PM_NONE` only in the benches.
+
+The first and the fourth together reach about 93 mA at level 128. With a linear regulator that is about nine hours, so ten hours need at least one of the others as well.
+
+**Hardware re-check.** The table above, then the timed run.
+
+## HF11 · Wi-Fi comes back after an outage
+
+**Status.** Found in session 2 (H7.06), not fixed. After any loss of the access point the badge stays offline until it restarts or the wearer uses `Sleep` and wakes it.
+
+**Defect.** `Service._poll_link()` in `experiment/network-service/zeniba_net.py` goes from `up` to `lost` when the link drops, and from `joining` to `failed` when a join takes over 30 s. It has no way out of either state, and nothing in the shell calls `join()` again. Two runs on the candidate `b07fa13c…` with the bench's hotspot:
+
+| Hotspot off for | What the radio did | What the service did |
+| --- | --- | --- |
+| 60 s | Joined again by itself 8 s after the hotspot was back: a DHCP lease, `WLAN.status()` 3, `isconnected()` true | Stayed `lost`. The worker's next three fetches, up to 186 s after the hotspot was back, ended with `ERR_LINK` before any DNS query |
+| 81 s | Gave up, `WLAN.status()` -2, and did not join in the 160 s after the hotspot was back | Stayed `lost` |
+
+So the CYW43 driver retries only for about a minute, and the service ignores it when it succeeds. The [launcher](launcher.md) shows `N:lost` throughout. Leaving the range of an access point for two minutes is ordinary use for a badge, and the host fixtures only tested a link that system code joins again.
+
+**Change.** In `_poll_link()`: `lost` or `failed` goes to `up` as soon as the port reports the link up. While the link is `lost` or `failed` and the service is configured and was not told to leave, `poll()` starts a new join after a pause that grows, for example 5, 15, 30 and then every 60 s, and starts over after a success. `leave()`, `Sleep` and a reconnect with other settings cancel the retry. Transfers keep their rule: each ends once with `ERR_LINK` and nothing is sent twice.
+
+Two things need a decision in the change, because `join()` was written for the first join. It sets `joining`, where a new transfer waits for the link instead of ending at once with `ERR_LINK`. During a retry that is right, and the transfer's own deadline bounds the wait. And a join that times out calls `port.leave()`, which also stops the radio from joining again by itself. A retry should therefore leave only right before it joins again, not when it gives up.
+
+**Host test.** In `experiment/network-service/test/test_service.py`: the port's link drops and returns by itself, and the next transfer completes. The link drops and the port stays down until `join()` is called again: the service calls it after the pause, not earlier, and not at all after `leave()`. A first join that fails is tried again.
+
+**Hardware re-check.** H7.06 with the hotspot off for 60 s and for 3 minutes, and a boot with the hotspot off that is switched on later. P08 on both images, because `zeniba_net.py` is part of them.
+
+## HF12 · Small things on the launcher's screens
+
+**Status.** Found in session 2, not fixed. None of them blocks a gate.
+
+- A letter outside ASCII draws as one solid block per UTF-8 byte: `Café` reads `CAF■■`. The launcher asks the wearer to rename such a folder, so the name should be readable. One placeholder glyph per character would do.
+- After `Format settings volume` the launcher says `Formatted. Copy apps over USB disk mode.`, although only the settings were erased and the apps are still there. `confirm_key()` in `zeniba_shell.py` uses the message of the app volume for both.
+- After a delete in Files the launcher keeps its row number, but its list is one row shorter. The row below Files, `Screen off`, is then selected, and one more press of A turns the panel off.
+
+## HF13 · The Home hook keeps its budget
+
+**Status.** Found in session 2 (H5.05, H7.07), not fixed.
+
+**Defect.** A shell hook may take 20 ms (`HOOK_SLOW_MS` in `experiment/launcher/zeniba_shell.py`). U02's hook takes 139 to 151 ms at every HOME press on the badge, and the shell logs `home hook of zeniba_procman took 140 ms` each time. `measure()` in `experiment/procman/zeniba_procman.py` starts with a `gc.collect()`, so that the heap figures of its console line and its record are clean. That is nearly half of the 305 ms from HOME to the launcher's frame. The scan of the 20 packages installed then takes another 111 ms.
+
+**Change.** Open the launcher without the collection. Take the record without it, and say in [process-manager.md](process-manager.md) that the heap figure includes garbage. Collecting after the launcher's first frame would only move the pause: the wearer's next press would then wait up to 140 ms.
+
+**Host test.** The procman fixture: the hook does not collect, and the record still holds the generation, the phase, the queued events and the IPC counters.
+
+**Hardware re-check.** H5.05 without the slow-hook line, and H7.07: about 165 ms instead of 305. H7.08 still shows bounded memory.
 
 ## Procedure and bench fixes already made
 

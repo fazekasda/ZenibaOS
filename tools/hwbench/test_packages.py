@@ -215,6 +215,10 @@ class TestIpcManifests(unittest.TestCase):
 
 
 class TestIpcSrvBehaviour(unittest.TestCase):
+    def test_has_no_on_event(self):
+        # Its answers after the Wi-Fi join are the badge check of HF8.
+        self.assertFalse(hasattr(self.worker, "on_event"))
+
     def setUp(self):
         self.after_calls = []
         self.registered = []

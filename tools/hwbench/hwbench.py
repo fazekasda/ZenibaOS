@@ -53,6 +53,10 @@ class Ctx:
         self._badge = None
         bench = os.environ.get("BENCH")
         self.bench = Path(bench) if bench else None
+        # Set by a step's action: the checks read only what follows.
+        self.check_from = None
+        # False while `done --fail` runs a step's `after`: no long waits.
+        self.operator_passed = True
 
     @property
     def path(self):
@@ -291,6 +295,7 @@ def run_one(ctx, step, resumed=None):
     data = dict(resumed.get("data", {})) if resumed else {}
     files = list(resumed.get("attachments", ())) if resumed else []
     ctx.session.set_state({"phase": step.phase, "next": step.id})
+    ctx.check_from = None
     try:
         if step.action is not None:
             got = step.action(ctx)
@@ -300,20 +305,20 @@ def run_one(ctx, step, resumed=None):
         ctx.session.set_state({
             "phase": step.phase,
             "next": step.id,
-            "pending": {"id": step.id, "offset": offset, "started": started, "data": data,
+            "pending": {"id": step.id, "offset": offset, "started": started, "data": data, "attachments": files,
                         "resume": True, "instruction": need.instruction, "screen": need.screen},
         })
         _prompt(step, {"instruction": need.instruction, "screen": need.screen})
         return EXIT_MANUAL
     except phases.StepError as e:
-        _record(ctx, step, "fail", observed=str(e), data=data, started=started, attachments=files,
+        _record(ctx, step, "fail", observed=ctx.session.mask(str(e)), data=data, started=started, attachments=files,
                 checks=_checks(ctx, step, offset, time.monotonic()))
         return EXIT_FAIL
     except Exception as e:  # noqa: BLE001 - a bench bug must still leave a record
         import traceback
 
-        tb = traceback.format_exc().strip().splitlines()
-        _record(ctx, step, "fail", observed="%s: %s" % (type(e).__name__, e),
+        tb = ctx.session.mask(traceback.format_exc()).strip().splitlines()
+        _record(ctx, step, "fail", observed=ctx.session.mask("%s: %s" % (type(e).__name__, e)),
                 data=dict(data, traceback=tb[-6:]), started=started, attachments=files)
         return EXIT_FAIL
     if step.needs_operator and not resumed:
@@ -324,7 +329,7 @@ def run_one(ctx, step, resumed=None):
         })
         _prompt(step, {})
         return EXIT_MANUAL
-    checks = _checks(ctx, step, offset, time.monotonic() + step.timeout)
+    checks = _checks(ctx, step, ctx.check_from or offset, time.monotonic() + step.timeout)
     ok = all(c["ok"] for c in checks)
     verdict = "pass" if ok else "fail"
     _record(ctx, step, verdict, checks=checks, data=data, started=started, attachments=files,
@@ -345,7 +350,7 @@ def _advance(ctx, step):
 
 def _need_asks(step, data):
     """A step that asks for values cannot pass without them."""
-    missing = [k for k in step.asks if data.get(k) in (None, "")]
+    missing = [k for k in step.asks if data.get(k) is None or not str(data[k]).strip()]
     if missing:
         raise SystemExit("step %s needs --value for: %s" % (step.id, ", ".join(missing)))
 
@@ -364,7 +369,7 @@ def finish_manual(ctx, step_id, passed, note, values, attach, skip=False):
     data.update(values)
     if passed and not pending.get("resume"):
         _need_asks(step, data)
-    files = [ctx.session.attach(a) for a in attach]
+    files = list(pending.get("attachments", ())) + [ctx.session.attach(a) for a in attach]
     if skip:
         _record(ctx, step, "skip", note=note, data=data, attachments=files, started=pending["started"])
         ctx.session.set_state({"phase": step.phase, "next": step.id})
@@ -381,6 +386,7 @@ def finish_manual(ctx, step_id, passed, note, values, attach, skip=False):
             data["operator"] = note
         return run_one(ctx, step, resumed={"offset": pending["offset"], "data": data, "attachments": files})
     checks = []
+    ctx.operator_passed = bool(passed)
     try:
         if step.after is not None:
             got = step.after(ctx)
@@ -388,8 +394,8 @@ def finish_manual(ctx, step_id, passed, note, values, attach, skip=False):
                 data.update(got)
     except Exception as e:  # noqa: BLE001 - the operator's work must leave a record
         what = str(e) if isinstance(e, phases.StepError) else "%s: %s" % (type(e).__name__, e)
-        checks.append({"name": "host check", "ok": False, "detail": what})
-    checks += _checks(ctx, step, pending["offset"], time.monotonic() + step.timeout)
+        checks.append({"name": "host check", "ok": False, "detail": ctx.session.mask(what)})
+    checks += _checks(ctx, step, pending["offset"], time.monotonic() + (step.timeout if passed else 0))
     checks.insert(0, {"name": "operator", "ok": bool(passed), "detail": note or ("as expected" if passed else "not as expected")})
     ok = all(c["ok"] for c in checks)
     _record(ctx, step, "pass" if ok else "fail", observed=note, checks=checks, data=data,
@@ -438,6 +444,8 @@ def open_session(recording=False):
     redact = Path(bench) / "redact.txt"
     if redact.exists():
         s.set_redactions([v for v in redact.read_text().splitlines() if v.strip()])
+    elif recording and ((Path(bench) / "hotspot.json").exists() or s.steps()):
+        raise SystemExit("%s is missing: it lists the secrets to keep out of the session" % redact)
     return s
 
 

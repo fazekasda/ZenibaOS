@@ -23,6 +23,11 @@ Every module is a flat file in this directory. Tests are `test_<module>.py` next
 | `evidence.py` | The session directory: identity, step records and attachments |
 | `report.py` | Renders a session as Markdown for an evidence PR |
 | `phases.py` | The steps of each phase of the plan |
+| `badgecode.py` | The MicroPython snippets the bench runs at the raw REPL (the HF1 tap test, both clocks, IPC, a held foreground, Home timing) and the parsers for what they print |
+| `scanbench.py` | Generates trivial packages and times the badge's package scan (H6.14) |
+| `runlog.py` | Logs pings to the badge and its DNS queries through a long run and summarises them (H7.02, H9.01) |
+| `cutloop.py` | Saves the boot selection in a loop while the operator cuts the power, and judges what came back (H8.01) |
+| `cue.py` | Plays a sound when the P08 run asks the operator for a press, and repeats it until the badge has logged the press (H3, H6) |
 | `packages/probe/` | A foreground app that shows the minutely worker's latest result, installed on the badge for the bench |
 | `packages/ipcsrv/` | A worker serving "weather" over IPC, answering parked requests every 2 s, for the S01 bench |
 | `packages/ipcfg/` | A foreground keeping 4 "weather" requests outstanding and printing every ending, for the S01 bench |
@@ -112,4 +117,7 @@ The badge's DNS queries then appear in `journalctl` as `dnsmasq[...]: query[A] .
 - The shell prints `foreground clock launched` before the app's `start()` has returned. A step that needs the app running must also watch for `failed to start` for a moment: `fail_on` and `settle` in `phases.py`.
 - Console checks are regular expressions over the badge's own wording. Before writing one, read the line in the source (`self.log(...)` in `experiment/launcher/zeniba_shell.py` and the extensions): worker labels come from `app.json`, so the worker logs as `Minutely`.
 - In P08 the operator presses A the moment PRESS A appears, and HOME while the clock is frozen. A relayed prompt arrives too late for the fixture's 20 s pause.
+- Tell the operator before every P08 run which screens follow, and that A on a `COLD BOOT` screen starts a run. RESET leads to that screen, so a press of RESET instead of HOME spoils the run without looking like a fault.
+- A MicroPython soft reset is not a fresh start for the hardware. It disables pin interrupts and stops PWM. Check state after a soft reset as well as after a hard one before blaming a driver.
+- The badge caches DNS answers, so the number of queries in the hotspot's log is not the number of requests. Read the worker's `STARTS`, or hand out answers with a short lifetime (`max-ttl=1` in the dnsmasq file above).
 - To test whether the badge saw a button, let the badge watch the pin and end the test itself (`machine.mem32[0xd0000004]` is the SIO input register), so the operator is never racing a time window.
