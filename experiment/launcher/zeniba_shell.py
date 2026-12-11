@@ -190,6 +190,17 @@ def _start_core1(z):
     return z.worker_ready()
 
 
+def printable(s):
+    """s with each character outside printable ASCII (0x20-0x7E) as "?". The
+    font draws bytes, one cell each, so a letter such as e-acute would draw
+    one block per UTF-8 byte and overflow the width wrap() counted in
+    characters. A str that needs no change, and anything not a str, is
+    returned as it is."""
+    if not isinstance(s, str) or not s or (" " <= min(s) and max(s) <= "~"):
+        return s
+    return "".join(c if " " <= c <= "~" else "?" for c in s)
+
+
 def wrap(text, cols=COLS):
     """Words into lines of at most cols characters."""
     out = []
@@ -231,12 +242,15 @@ class Item:
     """One launcher row: a package, or a row from add_row() whose action is
     called as action(shell, keys)."""
 
-    def __init__(self, label, pkg=None, action=None, detail="", order=0):
+    def __init__(self, label, pkg=None, action=None, detail="", order=0, key=None):
         self.label = label
         self.pkg = pkg
         self.action = action
         self.detail = detail
         self.order = order
+        # What scan() finds the row by again: the package folder name, or
+        # the add_row() registration number. Labels need not be unique.
+        self.key = key
 
 
 class Proc:
@@ -294,6 +308,9 @@ class Shell:
         self.message = ""
         self.items = []
         self.sel = 0
+        # The launcher's own row: sel while the launcher shows, kept while
+        # recovery borrows sel for its menu.
+        self.lsel = 0
         self.top = 0
         self.catalog = None
         self.fg_gen = 0
@@ -496,7 +513,7 @@ class Shell:
 
     def text(self, x, y, s, color=WHITE, scale=1):
         if self.display_ok:
-            self.board.text(x, y, s, scale, color)
+            self.board.text(x, y, printable(s), scale, color)
 
     def present(self):
         if not self.display_ok:
@@ -1140,14 +1157,23 @@ class Shell:
     def scan(self):
         import zeniba_packages as zp
 
+        # The row selected on the launcher, found again by key: a delete or
+        # a new folder moves the rows after it. Gone, the index stays.
+        sel = self.lsel
+        old = self.items[sel].key if sel < len(self.items) else None
         cat = zp.scan()
         self.catalog = cat
-        items = [Item(p.label, pkg=p) for p in cat.packages]
-        for order, _seq, label, action, detail, _owner in self.rows:
-            items.append(Item(label, action=action, detail=detail, order=order))
+        items = [Item(p.label, pkg=p, key=p.name) for p in cat.packages]
+        for order, seq, label, action, detail, _owner in self.rows:
+            items.append(Item(label, action=action, detail=detail, order=order, key=seq))
         self.items = items
-        if self.sel >= len(items):
-            self.sel = 0
+        for i, it in enumerate(items):
+            if it.key == old:
+                sel = i
+                break
+        if sel >= len(items):
+            sel = 0
+        self.sel = self.lsel = sel
         self.log("launcher: %d packages (%s)%s" % (len(cat.packages), cat.state,
                                                    ", " + cat.reason if cat.reason else ""))
 
@@ -1228,9 +1254,9 @@ class Shell:
     def launcher_key(self, keys):
         n = len(self.items)
         if keys & UP:
-            self.sel = (self.sel - 1) % n
+            self.sel = self.lsel = (self.sel - 1) % n
         elif keys & DOWN:
-            self.sel = (self.sel + 1) % n
+            self.sel = self.lsel = (self.sel + 1) % n
         elif keys & C:
             self.scan()
         elif keys & (A | B):
@@ -1465,6 +1491,9 @@ class Shell:
         self.note("formatted", target=self.confirm, state=state)
         self.message = "%s: %s" % (self.confirm, state if isinstance(state, str) else state[0])
         if not zv.needs_recovery():
+            if self.confirm == "format_private":
+                # The private volume holds the boot selection only.
+                return self.open_launcher("Settings erased: boot apps cleared. Apps kept.")
             return self.open_launcher("Formatted. Copy apps over USB disk mode.")
         return self.open_recovery(self.reason)
 
