@@ -494,13 +494,17 @@ class StepActionTest(unittest.TestCase):
                 else:
                     self.assertEqual(phases.h7_held(None)["log"], "held.txt")
 
-    def _rejoin(self, verdicts=None, wait=None):
+    def _rejoin(self, verdicts=None, wait=None, sleep=None, mark=None, switch=None):
         """Runs H7.06 with a stand-in badge. Returns the step's result or
-        StepError, and the host's switches, sleeps and attached logs."""
+        the exception it raised, and the host's switches, sleeps and
+        attached logs. `wait` gets each awaited pattern and the number of
+        scripts started; `sleep`, `mark` and `switch` may raise."""
         events = []
         verdicts = dict(verdicts or {})
         badge = mock.Mock()
         badge.lines_since.return_value = [phases.logparse.Line("REJOIN done", 5.0, 5.0)]
+        if mark:
+            badge.mark.side_effect = mark
         ctx = mock.Mock()
         ctx.badge.return_value = badge
         names = iter("abc")
@@ -514,8 +518,18 @@ class StepActionTest(unittest.TestCase):
         def script_wait(ctx, off, done, timeout):
             events.append(("wait", done))
             if wait:
-                wait(done)
+                wait(done, events.count("start"))
             return []
+
+        def do_switch(on):
+            events.append(("hotspot", on))
+            if switch:
+                switch(on)
+
+        def do_sleep(s):
+            events.append(("sleep", s))
+            if sleep:
+                sleep(s)
 
         with mock.patch.object(phases, "script_start", side_effect=lambda ctx, code: events.append("start") or 7), \
                 mock.patch.object(phases, "script_wait", side_effect=script_wait), \
@@ -523,11 +537,14 @@ class StepActionTest(unittest.TestCase):
                 mock.patch.object(phases.badgecode, "judge_rejoin", side_effect=judge), \
                 mock.patch.object(phases, "reset_via_repl"):
             try:
-                got = phases.h7_rejoin(ctx, switch=lambda on: events.append(("hotspot", on)),
-                                       sleep=lambda s: events.append(("sleep", s)))
-            except phases.StepError as e:
+                got = phases.h7_rejoin(ctx, switch=do_switch, sleep=do_sleep)
+            except BaseException as e:
                 got = e
         return got, events
+
+    @staticmethod
+    def _switches(events):
+        return [e[1] for e in events if e[0] == "hotspot"]
 
     def test_rejoin_runs_three_outages(self):
         got, events = self._rejoin()
@@ -541,21 +558,68 @@ class StepActionTest(unittest.TestCase):
         self.assertEqual([got[k]["log"] for k in "abc"], ["h7-rejoin-a.txt", "h7-rejoin-b.txt", "h7-rejoin-c.txt"])
         self.assertTrue(all(e[2] for e in events if e[0] == "judge"))
 
+    def test_the_ready_pattern_matches_the_snippets_row(self):
+        row = "REJOIN ms=4100 wlan=3 starts=1 seq=1 status=0 joins=1 retries=None note='up'"
+        self.assertRegex(row, phases.REJOIN_READY_RE)
+        self.assertNotRegex(row.replace("status=0", "status=5"), phases.REJOIN_READY_RE)
+        self.assertNotRegex(row.replace("'up'", "'joining'"), phases.REJOIN_READY_RE)
+
     def test_rejoin_fails_when_one_run_fails(self):
         got, _ = self._rejoin(verdicts={"b": False})
         self.assertIsInstance(got, phases.StepError)
         self.assertIn("b: link up within 100 s", str(got))
         self.assertEqual(sorted(got.data), ["a", "b", "c"])
 
-    def test_rejoin_turns_the_hotspot_back_on_after_an_error(self):
-        def wait(done):
+    def test_an_error_after_the_hotspot_is_back_does_not_switch_again(self):
+        def wait(done, started):
             if "done" in done:
                 raise phases.StepError("the script raised")
 
         got, events = self._rejoin(wait=wait)
         self.assertIsInstance(got, phases.StepError)
         self.assertIn("run a:", str(got))
-        self.assertEqual([e for e in events if e[0] == "hotspot"], [("hotspot", False), ("hotspot", True)])
+        self.assertEqual(self._switches(events), [False, True])
+
+    def test_an_interrupt_during_the_outage_turns_the_hotspot_back_on(self):
+        def sleep(s):
+            raise KeyboardInterrupt
+
+        got, events = self._rejoin(sleep=sleep)
+        self.assertIsInstance(got, KeyboardInterrupt)
+        self.assertEqual(self._switches(events), [False, True])
+
+    def test_an_error_before_the_shell_started_turns_the_hotspot_back_on(self):
+        # Sub-run c switches the hotspot off before the soft reset.
+        def wait(done, started):
+            if started == 3 and "start" in done:
+                raise phases.StepError("no start line")
+
+        got, events = self._rejoin(wait=wait)
+        self.assertIsInstance(got, phases.StepError)
+        self.assertIn("run c:", str(got))
+        self.assertEqual(self._switches(events), [False, True, False, True, False, True])
+
+    def test_a_failed_mark_turns_the_hotspot_back_on(self):
+        def mark(text):
+            if text == "hotspot down":
+                raise OSError("the mux went away")
+
+        got, events = self._rejoin(mark=mark)
+        self.assertIsInstance(got, OSError)
+        self.assertEqual(str(got), "the mux went away")
+        self.assertEqual(self._switches(events), [False, True])
+
+    def test_a_failed_restore_does_not_hide_the_error(self):
+        def mark(text):
+            raise OSError("the mux went away")
+
+        def switch(on):
+            if on:
+                raise RuntimeError("nmcli timed out")
+
+        got, events = self._rejoin(mark=mark, switch=switch)
+        self.assertIsInstance(got, OSError)
+        self.assertEqual(self._switches(events), [False, True])
 
     def _scan(self, root, **patches):
         (root / "apps" / "mine").mkdir(parents=True)

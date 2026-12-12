@@ -5,6 +5,7 @@ runs that show what they claim."""
 import calendar
 import contextlib
 import io
+import re
 import sys
 import threading
 import time
@@ -345,9 +346,10 @@ class DownTimeTest(unittest.TestCase):
 class FakeShellBadge:
     """The modules rejoin_code() imports. The clock moves 10 ms per read;
     the link drops at 5 s and comes back at 12 s, and the worker starts a
-    request at 15 s that ends OK at 16 s."""
+    request at 15 s that ends OK at 16 s. The service retries a join at
+    8 s and 11 s. With `svc` False the shell has no network service."""
 
-    def __init__(self):
+    def __init__(self, svc=True):
         self.now = 0
         fake = self
 
@@ -363,10 +365,13 @@ class FakeShellBadge:
             net_note = "up"
 
             def boot(self):
-                pass
+                self.svc = types.SimpleNamespace(stats={"joins": 1, "retries": 0}) if svc else None
 
             def step(self):
                 t = fake.now
+                if self.svc is not None:
+                    retries = (t >= 8000) + (t >= 11000)
+                    self.svc.stats.update(joins=1 + retries, retries=retries)
                 self.net_note = "lost" if 5000 <= t < 12000 else "up"
                 if t >= 15000 and len(fake.worker.STARTS) == 1:
                     fake.worker.STARTS.append(t)
@@ -388,9 +393,9 @@ class FakeShellBadge:
         }
 
 
-def run_rejoin(total_s):
+def run_rejoin(total_s, svc=True):
     out = io.StringIO()
-    fake = FakeShellBadge()
+    fake = FakeShellBadge(svc)
     with mock.patch.dict(sys.modules, fake.modules), contextlib.redirect_stdout(out):
         exec(compile(bc.rejoin_code(total_s), "rejoin", "exec"), {})
     return out.getvalue().splitlines()
@@ -401,10 +406,11 @@ class RejoinTest(unittest.TestCase):
     OFF, ON = T0 + 30, T0 + 90
 
     @classmethod
-    def row(cls, ms, note, starts, seq, status, wlan=3):
+    def row(cls, ms, note, starts, seq, status, wlan=3, joins=1, retries=0):
         # Each line reaches the host 20 ms after the badge printed it.
         return (cls.T0 + ms / 1000 + 0.02,
-                "REJOIN ms=%d wlan=%d starts=%d seq=%r status=%r note=%r" % (ms, wlan, starts, seq, status, note))
+                "REJOIN ms=%d wlan=%d starts=%d seq=%r status=%r joins=%r retries=%r note=%r"
+                % (ms, wlan, starts, seq, status, joins, retries, note))
 
     def good(self):
         return [
@@ -413,10 +419,10 @@ class RejoinTest(unittest.TestCase):
             self.row(40000, "lost", 1, 1, 0, wlan=-1),
             self.row(50000, "lost", 2, 1, 0, wlan=-1),  # a request while the hotspot is off
             self.row(55000, "lost", 2, 2, 5, wlan=-1),
-            self.row(100000, "joining", 2, 2, 5, wlan=1),
-            self.row(120000, "up", 2, 2, 5),
-            self.row(125000, "up", 3, 2, 5),
-            self.row(140000, "up", 3, 3, 0),
+            self.row(100000, "joining", 2, 2, 5, wlan=1, joins=2, retries=1),
+            self.row(120000, "up", 2, 2, 5, joins=2, retries=1),
+            self.row(125000, "up", 3, 2, 5, joins=2, retries=1),
+            self.row(140000, "up", 3, 3, 0, joins=2, retries=1),
             (self.T0 + 300, "REJOIN done"),
         ]
 
@@ -430,6 +436,15 @@ class RejoinTest(unittest.TestCase):
         self.assertEqual(got["notes"], ["lost", "joining", "up"])
         self.assertEqual(got["wlan"], [-1, 1, 3])
         self.assertEqual((got["starts"], got["last_status"], got["failed"]), (3, 0, []))
+        self.assertEqual((got["joins"], got["retries"]), (2, 1))
+
+    def test_joins_and_retries_do_not_change_the_verdict(self):
+        for joins, retries in ((None, None), (9, 8)):
+            lines = [(t, re.sub(r"joins=\S+ retries=\S+", "joins=%r retries=%r" % (joins, retries), x))
+                     for t, x in self.good()]
+            got = self.judge(lines)
+            self.assertTrue(got["ok"], got)
+            self.assertEqual((got["joins"], got["retries"]), (joins, retries))
 
     def test_the_link_never_up(self):
         lines = [(t, x.replace("note='up'", "note='failed'")) if t > self.ON else (t, x) for t, x in self.good()]
@@ -504,15 +519,23 @@ class RejoinTest(unittest.TestCase):
         lines = run_rejoin(30)
         self.assertEqual((lines[1], lines[-1]), ("REJOIN start", "REJOIN done"))
         rows = [x for x in lines if x.startswith("REJOIN ms=")]
-        # Changes at 5 s (radio, then link), 11 s, 12 s, 15 s, 16 s, and a
-        # heartbeat every 10 s where nothing changed.
+        # Changes at 5 s (radio, then link), 8 s (a retry), 11 s (radio and a
+        # retry), 12 s, 15 s, 16 s, and a heartbeat every 10 s where nothing
+        # changed.
         self.assertLess(len(rows), 15, rows)
-        self.assertRegex(rows[0], r"^REJOIN ms=\d+ wlan=3 starts=1 seq=1 status=0 note='up'$")
+        self.assertRegex(rows[0], r"^REJOIN ms=\d+ wlan=3 starts=1 seq=1 status=0 joins=1 retries=0 note='up'$")
         self.assertTrue(any("note='lost'" in x for x in rows))
         got = bc.judge_rejoin([(1000 + int(x.split()[1][3:]) / 1000, x) if x.startswith("REJOIN ms=")
                                else (1000.0, x) for x in lines], 1003.0, 1011.0)
         self.assertTrue(got["ok"], got)
         self.assertEqual((got["notes"], got["starts"]), (["lost", "up"], 2))
+        self.assertEqual((got["joins"], got["retries"]), (3, 2))
+        # Each retry adds at most one row, so the bound above still holds.
+        self.assertEqual(bc._changes(int(x.split("retries=")[1].split()[0]) for x in rows), [0, 1, 2])
+
+    def test_the_snippet_without_a_network_service(self):
+        rows = [x for x in run_rejoin(5, svc=False) if x.startswith("REJOIN ms=")]
+        self.assertRegex(rows[0], r" joins=None retries=None note='up'$")
 
 
 if __name__ == "__main__":

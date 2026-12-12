@@ -146,7 +146,7 @@ With clock and minutely running:
 | Per-minute requests for one hour | dnsmasq query log on the hotspot, the worker's sequence on its screen | U04 |
 | Screen off across a fetch, sleep and wake | Rows 300 and 310: panel dark, fetch completes, wake restarts the defaults with new instance numbers, wake latency on video | U04 |
 | Current: awake, screen off, asleep, during a fetch | Inline meter, LiPo unplugged, 60 s average each | U04, U05 power inputs |
-| Wi-Fi leave and rejoin | Scripted (H7.06), three runs: the hotspot off for 60 s, off for 180 s, and off during a soft reset and back 80 s after the shell started. The badge prints the link note, `WLAN.status()` and the worker's `STARTS` and `LATEST` when they change. Each run passes when the link is `up` within 100 s of the hotspot's return and a request that started after that ends with status 0 within 150 s | U01, U04 |
+| Wi-Fi leave and rejoin | Scripted (H7.06), three runs: the hotspot off for 60 s, off for 180 s, and off during a soft reset and back 80 s after the shell started. The badge prints the link note, `WLAN.status()`, the worker's `STARTS` and `LATEST` and the network service's `joins` and `retries` when they change. Each run passes when the link left `up` while the hotspot was off, is `up` again within 100 s of the hotspot's return, and a request that started after that ends with status 0 within 150 s. The runs take about 450 s, 570 s and 320 s | U01, U04 |
 | DOWN in the launcher to its frame, without the finger and the panel, and presses lost | 200 presses made at the pin with varying gaps, timed with `ticks_us()` (H7.09) | U05, P02 |
 | Home press to the launcher's frame, without the button and the panel | Ten presses by system code, timed with `ticks_us()` (H7.07) | U02 |
 

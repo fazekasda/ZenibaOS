@@ -1069,6 +1069,12 @@ def h7_held(ctx, minutes=10):
 REJOIN_RUNS = (("a", 60, False), ("b", 180, False), ("c", 80, True))
 # Before an outage the watch waits for the link and one good request.
 REJOIN_READY_S = 150
+# The badge's loop runs this much past the fetch deadline. Both nmcli calls
+# (up to 60 s each) and the host's polling come out of it. Sub-runs last
+# about 450 s, 570 s and 320 s: about 22 minutes, plus the resets.
+REJOIN_SLACK_S = 90
+# The watch's row once the link is up and the worker's last request was good.
+REJOIN_READY_RE = r"^REJOIN ms=.* status=0 .*note='up'$"
 
 
 def hotspot_switch(ctx):
@@ -1083,18 +1089,27 @@ def hotspot_switch(ctx):
 def _rejoin_run(ctx, switch, name, off_s, boot_off, sleep):
     """One sub-run of H7.06: the shell's link and the worker watched on the
     badge while the hotspot goes off and comes back. Returns the judge's
-    values with the host times of both switches."""
+    values with the host times of both switches. Once the hotspot may have
+    gone off, any error turns it back on before it propagates."""
     times = {}
+    # off: a switch off was attempted; on: a switch on completed.
+    state = {"off": False, "on": False}
     ready_s = 0 if boot_off else REJOIN_READY_S
-    total_s = ready_s + off_s + badgecode.REJOIN_FETCH_S + 20
+    total_s = ready_s + off_s + badgecode.REJOIN_FETCH_S + REJOIN_SLACK_S
 
-    def flip(on):
-        switch(on)
-        t = time.time()
-        what = "up" if on else "down"
+    def note(what, t):
         ctx.badge().mark("hotspot %s" % what)
         ctx.out("H7.06 %s: hotspot %s at %.3f" % (name, what, t))
+
+    def flip(on):
+        if not on:
+            state["off"] = True
+        switch(on)
+        t = time.time()
+        if on:
+            state["on"] = True
         times["on" if on else "off"] = t
+        note("up" if on else "down", t)
 
     try:
         if boot_off:
@@ -1104,14 +1119,28 @@ def _rejoin_run(ctx, switch, name, off_s, boot_off, sleep):
         if boot_off:
             sleep(off_s)
         else:
-            script_wait(ctx, off, r"^REJOIN ms=.* status=0 note='up'$", ready_s)
+            script_wait(ctx, off, REJOIN_READY_RE, ready_s)
             flip(False)
             sleep(off_s)
         flip(True)
         script_wait(ctx, off, r"^REJOIN done", total_s + 60)
-    finally:
-        if "off" in times and "on" not in times:
-            flip(True)
+    except BaseException:
+        if state["off"] and not state["on"]:
+            # Not flip(): its mark may be what failed. Nothing here may hide
+            # the error that got us here.
+            try:
+                switch(True)
+            except Exception as e:
+                try:
+                    ctx.out("H7.06 %s: could not turn the hotspot back on: %r" % (name, e))
+                except Exception:
+                    pass
+            else:
+                try:
+                    note("up after an error", time.time())
+                except Exception:
+                    pass
+        raise
     lines = ctx.badge().lines_since(off)
     log = keep_lines(ctx, "h7-rejoin-%s.txt" % name, ["%.3f %s" % (ln.t, ln.text) for ln in lines])
     got = parsed(badgecode.judge_rejoin, [(ln.t, ln.text) for ln in lines], times["off"], times["on"])
@@ -1504,7 +1533,11 @@ PHASES = {
              asks=("awake_ma", "screen_off_ma", "asleep_ma", "fetch_peak_ma", "usb_v"),
              gates=("U04 current", "U05 power inputs")),
         Step("H7.06", "Wi-Fi leave and rejoin: 60 s and 180 s outages, and a boot with the hotspot off",
-             action=h7_rejoin, gates=("U04 rejoin", "U01 join")),
+             action=h7_rejoin,
+             instruction="Three sub-runs of about 450 s, 570 s and 320 s: about 22 minutes, plus the resets. The "
+                         "hotspot is switched off and on with nmcli and is turned back on if the step stops while "
+                         "it is off.",
+             gates=("U04 rejoin", "U01 join")),
         Step("H7.07", "Home to the launcher's frame, on the badge's clock", action=h7_home_time,
              gates=("U02 Home to launcher",)),
         Step("H7.08", "A foreground held for ten minutes", action=h7_held,

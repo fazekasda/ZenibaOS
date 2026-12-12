@@ -108,7 +108,7 @@ sudo iptables -I nixos-fw 1 -i wlp0s20f3 -j nixos-fw-accept
 
 The badge's DNS queries then appear in `journalctl` as `dnsmasq[...]: query[A] ... from 10.42.0.x`.
 
-H7.06 switches the hotspot off and on with `nmcli connection down|up zeniba-bench` and logs the host time of each switch, in its output and as a mark in the serial log. If the step stops early, it turns the hotspot back on.
+H7.06 switches the hotspot off and on with `nmcli connection down|up zeniba-bench` and logs the host time of each switch, in its output and as a mark in the serial log. If anything fails or interrupts the step after it tried to switch the hotspot off, it switches the hotspot back on before the error goes up. The three sub-runs take about 450 s, 570 s and 320 s, about 22 minutes plus the resets.
 
 ### Things the first session learned
 

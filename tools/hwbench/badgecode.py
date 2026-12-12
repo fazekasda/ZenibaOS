@@ -507,7 +507,9 @@ def parse_downtime(lines):
 # host switches the hotspot off and on. A line whenever the radio's status,
 # the worker's record or the shell's link note changes, and one every 10 s
 # besides. The worker never has two requests in flight, so a change of
-# LATEST after a new entry in STARTS is the end of that new request.
+# LATEST after a new entry in STARTS is the end of that new request. The
+# service's joins and retries (HF11; None without it) are part of the row:
+# each changes at most once a join, about one a minute while the link is down.
 REJOIN = SHELL + """
 try:
     import network
@@ -518,7 +520,9 @@ def snap():
     m = z.modules(1)
     m = m.get('worker') if m else None
     w = (m.LATEST or {}) if m else {}
-    return (wl.status() if wl else -99, len(m.STARTS) if m else -1, w.get('seq'), w.get('status'), sh.net_note)
+    v = sh.svc.stats if sh.svc is not None else {}
+    return (wl.status() if wl else -99, len(m.STARTS) if m else -1, w.get('seq'), w.get('status'),
+            v.get('joins'), v.get('retries'), sh.net_note)
 t0 = time.ticks_ms()
 print('REJOIN start')
 last = None
@@ -528,7 +532,7 @@ while el < %(total_ms)d:
     el = time.ticks_diff(time.ticks_ms(), t0)
     s = snap()
     if s != last or el >= beat:
-        print('REJOIN ms=%%d wlan=%%d starts=%%d seq=%%r status=%%r note=%%r' %% ((el,) + s))
+        print('REJOIN ms=%%d wlan=%%d starts=%%d seq=%%r status=%%r joins=%%r retries=%%r note=%%r' %% ((el,) + s))
         last = s
         beat = el + 10000
 print('REJOIN done')
@@ -545,7 +549,8 @@ def rejoin_code(total_s):
 REJOIN_UP_S = 100
 REJOIN_FETCH_S = 150
 
-_REJOIN_ROW = re.compile(r"REJOIN ms=(\d+) wlan=(-?\d+) starts=(-?\d+) seq=(\S+) status=(\S+) note=(.*)$")
+_REJOIN_ROW = re.compile(r"REJOIN ms=(\d+) wlan=(-?\d+) starts=(-?\d+) seq=(\S+) status=(\S+)"
+                         r" joins=(\S+) retries=(\S+) note=(.*)$")
 
 
 def _literal(text):
@@ -572,7 +577,8 @@ def judge_rejoin(lines, off_t, on_t):
     again within REJOIN_UP_S of the hotspot's return, and a worker request
     that started after that ended with status 0 within REJOIN_FETCH_S of
     the hotspot's return. A traceback fails the run; a run without its
-    done line is a ValueError."""
+    done line is a ValueError. The service's last joins and retries
+    counts are reported and do not change the verdict."""
     rows = []
     traceback = done = False
     for t, text in lines:
@@ -582,7 +588,8 @@ def judge_rejoin(lines, off_t, on_t):
         if m:
             rows.append({"t": t, "ms": int(m.group(1)), "wlan": int(m.group(2)), "starts": int(m.group(3)),
                          "seq": _literal(m.group(4)), "status": _literal(m.group(5)),
-                         "note": _literal(m.group(6).strip())})
+                         "joins": _literal(m.group(6)), "retries": _literal(m.group(7)),
+                         "note": _literal(m.group(8).strip())})
     if not traceback and not (done and rows):
         raise ValueError("the rejoin run did not finish: %d lines, done line %s" % (len(rows), done))
     # The badge's own clock, placed on the host's: a line reaches the host
@@ -596,6 +603,8 @@ def judge_rejoin(lines, off_t, on_t):
     up = None if drop is None else next((i for i in range(drop, len(after)) if after[i]["note"] == "up"), None)
     good = start = None
     if up is not None:
+        # A request that started in the same 50 ms step as the link came up
+        # already shows in this row, so it counts as before: this fails safe.
         base_starts = after[up]["starts"]
         start = next((i for i in range(up + 1, len(after)) if after[i]["starts"] > base_starts), None)
     if start is not None:
@@ -615,5 +624,6 @@ def judge_rejoin(lines, off_t, on_t):
     last = rows[-1] if rows else {}
     return {"off_s": round(on_t - off_t, 1), "up_after_on_s": up_s, "fetch_after_on_s": fetch_s,
             "notes": _changes(r["note"] for r in after), "wlan": _changes(r["wlan"] for r in after),
-            "starts": last.get("starts"), "last_status": last.get("status"),
+            "starts": last.get("starts"), "last_status": last.get("status"), "joins": last.get("joins"),
+            "retries": last.get("retries"),
             "failed": [k for k, ok in checks.items() if not ok], "ok": all(checks.values())}
