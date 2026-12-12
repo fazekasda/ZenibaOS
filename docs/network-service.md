@@ -1,6 +1,6 @@
 # Network service and worker events (P07)
 
-Task P07 in the [V1 plan](v1-implementation-plan.md#1-reference-build-and-lifecycle-experiment) puts the vendor CYW43, lwIP and mbedTLS stack behind one service. The badge owns the station association. Each guest instance owns its HTTPS transfers and hears about them through supervisor events tagged with its generation. The service validates the certificate chain and host name against the badge clock, enforces deadlines, streams through a bounded buffer and never retries on its own.
+Task P07 in the [V1 plan](v1-implementation-plan.md#1-reference-build-and-lifecycle-experiment) puts the vendor CYW43, lwIP and mbedTLS stack behind one service. The badge owns the station association. Each guest instance owns its HTTPS transfers and hears about them through supervisor events tagged with its generation. The service validates the certificate chain and host name against the badge clock, enforces deadlines and streams through a bounded buffer. It never resends a request on its own; it rejoins the network after an outage (HF11).
 
 The code lives in [`experiment/network-service/`](../experiment/network-service). It extends the [P04 threaded VM image](threaded-vm.md) and changes nothing P04 builds. The P07 image adds one patch to the pinned vendor tree, described under [Non-blocking send](#non-blocking-send). The [P06 fixture](paced-transfer-fixture.md) is the server for every test.
 
@@ -154,7 +154,7 @@ Codes 14 to 16 send no event, because the owner either caused the end or no long
 
 ### No hidden retries
 
-The service sends each request at most once. It never reconnects, resends, follows a redirect or reopens a transfer after a failure. Any retry is the owner's decision and appears to the server as a new request. The cases check the fixture's request count for every case that reached HTTP.
+The service sends each request at most once. It never resends a request, follows a redirect or reopens a transfer after a failure. The association is rejoined after an outage ([Association](#association)), but a transfer that ended is not retried. Any retry is the owner's decision and appears to the server as a new request. The cases check the fixture's request count for every case that reached HTTP.
 
 ## Tests
 
