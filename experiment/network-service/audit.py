@@ -28,6 +28,11 @@ P07_SYMBOLS = (
     "zn_dns_poll",
     "zn_dns_cancel",
     "zn_dns_reset",
+    "zn_scan_start",
+    "zn_scan_poll",
+    "zn_scan_get",
+    "zn_scan_cancel",
+    "zn_scan_reset",
     "zeniba_net_user_cmodule",
 )
 P04_SYMBOLS = (
@@ -44,6 +49,7 @@ FROZEN = (
     "zeniba_net_device.py",
     "zeniba_net_cases.py",
     "zeniba_net_experiment.py",
+    "zeniba_wifiscan.py",
     "zeniba_experiment.py",
 )
 
@@ -303,6 +309,27 @@ def main():
         users = xr.get(sym, [])[1:]
         expect(users and all(u.endswith("modzeniba_net.c.o") for u in users),
                "only modzeniba_net.c calls %s (%s)" % (sym, ", ".join(os.path.basename(u) for u in users)))
+    # SET05: the scan reaches the driver only through cyw43_wifi_scan(), its
+    # state and the lwIP lock, and only the module binding calls the table.
+    # The vendor's blocking WLAN.scan() stays the only other caller.
+    for sym in ("cyw43_wifi_scan", "cyw43_state", "lwip_lock_acquire", "lwip_lock_release"):
+        users = xr.get(sym, [])[1:]
+        expect(any(u.endswith("zeniba_scan.c.o") for u in users), "zeniba_scan.c uses %s" % sym)
+    # Everything the object references. No gc_*, m_* or mp_obj_*: the CYW43
+    # callback, which runs from PendSV, has no way to allocate or raise.
+    allowed = {"cyw43_wifi_scan", "cyw43_state", "lwip_lock_acquire", "lwip_lock_release",
+               "memcmp", "memcpy", "memset"}
+    refs = {sym for sym, files in xr.items() if any(u.endswith("zeniba_scan.c.o") for u in files[1:])}
+    expect(refs and refs <= allowed, "zeniba_scan.c references only the driver, the lock and mem* (%s)"
+           % ", ".join(sorted(refs)))
+    users = sorted(os.path.basename(u) for u in xr.get("cyw43_wifi_scan", [])[1:])
+    expect(users == ["network_cyw43.c.o", "zeniba_scan.c.o"],
+           "cyw43_wifi_scan is called by the vendor WLAN and zeniba_scan.c only (%s)" % ", ".join(users))
+    for sym in ("zn_scan_start", "zn_scan_poll", "zn_scan_count", "zn_scan_get", "zn_scan_hidden",
+                "zn_scan_cancel", "zn_scan_reset", "zn_scan_active", "zn_scan_get_stats"):
+        users = xr.get(sym, [])[1:]
+        expect(users and all(u.endswith("modzeniba_net.c.o") for u in users),
+               "only modzeniba_net.c calls %s (%s)" % (sym, ", ".join(os.path.basename(u) for u in users)))
     for sym in ("__wrap_gc_collect",):
         users = [os.path.basename(u) for u in xr.get(sym, [])[1:]]
         expect("gc.c.o" in users and "modgc.c.o" in users, "gc.c and modgc.c still reach %s" % sym)
@@ -381,7 +408,10 @@ def main():
     with open(os.path.join(a.out, "memory.txt"), "w") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines))
-    expect(0 <= sram_delta <= 512, "P07 adds at most 512 bytes of static SRAM (%+d)" % sram_delta)
+    # Was 512, with 288 used by DNS and the service. SET05 adds 692: 16 rows
+    # of 38 bytes, 36 bytes of state and 48 of counters, measured at 980 in
+    # all. The table is static so that the callback never allocates.
+    expect(0 <= sram_delta <= 1024, "P07 adds at most 1024 bytes of static SRAM (%+d)" % sram_delta)
 
     with open(os.path.join(a.out, "report.txt"), "w") as f:
         f.write("\n".join(report) + "\n")
