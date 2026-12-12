@@ -139,7 +139,7 @@ ten hours need                 85 mA on average, 56% of today's current
 
 Which of the two applies depends on the badge's regulator, which is not documented. The candidate misses the ten-hour target either way. [HF10](v1-hardware-fixes.md#hf10--ten-hours-on-the-battery-need-less-power) breaks the draw down and lists the changes that would help; the maintainer has put the target aside for now. The charge of a single update is too small for the meter to separate from the baseline.
 
-A runtime claim needs the separate timed whole-board run in [the bench procedure](v1-bench.md#timed-power-run). The candidate has no 50% brightness setting (boot level 230 of 255; wake restores the boot level 230), so the run must record the level it used.
+A runtime claim needs the separate timed whole-board run in [the bench procedure](v1-bench.md#timed-power-run). The candidate has no brightness setting for the wearer. The board boots at level 230 of 255, and the shell runs at 128 once the power extension has attached; waking from Screen off or Sleep restores 128 ([HF10](v1-hardware-fixes.md#hf10--ten-hours-on-the-battery-need-less-power), option 1). The run must record the level it used.
 
 ## Commands
 

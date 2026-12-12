@@ -163,7 +163,7 @@ With clock and minutely running:
 
 ### H9 · Timed power run
 
-Full charge, then the LiPo alone: clock and minutely, backlight at the boot level 230 of 255. The host pings the badge's hotspot address once a minute and keeps the dnsmasq query log, so it records each completed request and the minute the badge stops answering. Fill the measured inputs into the [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate). Gate: U05's timed run.
+Full charge, then the LiPo alone: clock and minutely, backlight at the shell's level 128 of 255 (the board boots at 230; the power extension sets 128). The host pings the badge's hotspot address once a minute and keeps the dnsmasq query log, so it records each completed request and the minute the badge stops answering. Fill the measured inputs into the [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate). Gate: U05's timed run.
 
 ### H10 · Restore and report
 

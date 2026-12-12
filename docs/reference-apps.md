@@ -182,51 +182,74 @@ The event numbers the facade posts are `EV_NET` = `0x4E10` (line 20),
 `zeniba_net` and mirrored on the class (lines 33-36, and
 `worker.py:11-13`).
 
+## Backlight level
+
+The board lights the panel at its boot level 230 of 255
+(`BACKLIGHT_DEFAULT` in `experiment/board-services/src/display.c`), also
+after a soft reset. The board test and P08 keep that level. The shell runs
+at `BACKLIGHT_ON` = 128 (line 34): `attach()` sets it as its last step
+(lines 126-129), and every place that lights the panel again restores it.
+On the bench 128 drew about 51 mA less than 230 ([HF10](v1-hardware-fixes.md#hf10--ten-hours-on-the-battery-need-less-power)).
+The PWM follows a gamma 2.8 curve, so 128 is about a quarter of the duty
+and about half the perceived brightness.
+
+The shell attaches its extensions after `init_board()` and before it
+starts the saved apps, so the shell's first frame is already drawn at 128.
+Between the board's init and `attach()` the panel is lit at 230 for the
+clock check, the volume checks and the import of the other four
+extensions, in the order of tens of milliseconds. After a hard reset the
+panel shows black then, because the display init clears its memory; after
+a soft reset it still shows the last frame. Recovery (the C gesture or an
+unusable volume), the launcher that recovery opens, and USB disk mode
+attach no extension and stay at 230.
+When the display failed to start, `attach()` leaves the backlight alone,
+as the shell leaves the panel alone.
+
 ## Screen off (row 300)
 
-Row 300 "Screen off" (`zeniba_power.py:117`). Choosing it runs `blank()`
-(lines 65-72): `resume()` returns a foreground that Home had held, the
+Row 300 "Screen off" (`zeniba_power.py:123`). Choosing it runs `blank()`
+(lines 71-78): `resume()` returns a foreground that Home had held, the
 "blank" screen opens, and the backlight goes to 0. The apps keep running
 and their transfers complete: the screen-off host test completes a fetch
 while the backlight stays at 0.
 
 The blank screen receives every press, HOME included. The first press turns
-the backlight to `BACKLIGHT_ON` = 230, the boot level, and gives the display back:
+the backlight to `BACKLIGHT_ON` = 128, the shell's level, and gives the display back:
 `resume()` to the held foreground, or the launcher when nothing can be
-resumed (lines 47-53). That press is consumed by the blank screen and never
+resumed (lines 53-59). That press is consumed by the blank screen and never
 delivered to the app, so the foreground does not see the wake.
 
 Failure handling is small on purpose: `sh.board.backlight()` is wrapped so
 an exception is logged and not raised, because a dark panel is not worth a
-crash (lines 35-39).
+crash (lines 41-45).
 
 A dark panel must never outlive the screen that made it dark. `STATE` keeps
 a `dark` flag, set when `blank()` or `sleep()` blacks the panel and cleared
 by `Blank.key()` and `wake()`. The step hook checks it every loop pass: if
 the flag is set while the mode is neither "blank" nor "sleep", the screen
 was left without a key, a foreground crash returning to the launcher for
-example, and the backlight goes back to `BACKLIGHT_ON` (lines 104-108).
+example, and the backlight goes back to `BACKLIGHT_ON` (lines 110-114).
 A host test boots a foreground that crashes while the blank screen is open
-and checks the launcher comes back with the backlight at 230, the boot level.
+and checks the launcher comes back with the backlight at 128.
 
 ## Sleep (row 310)
 
-Row 310 "Sleep" (`zeniba_power.py:118`). Choosing it runs `sleep()` (lines
-75-87). First `sh.quiesce()`: both slots stopped and verified empty, every
+Row 310 "Sleep" (`zeniba_power.py:124`). Choosing it runs `sleep()` (lines
+81-93). First `sh.quiesce()`: both slots stopped and verified empty, every
 transfer ended, the link left. If quiesce fails, nothing sleeps: the shell
 shows the message "An app did not stop", the row returns `False` and the
-backlight stays on (lines 77-81). A host test pins a worker that does not
+backlight stays on (lines 83-87). A host test pins a worker that does not
 stop and checks sleep is refused.
 
 When quiesce succeeds, the "sleep" screen opens, the backlight goes to 0,
 and each loop pass waits `SLEEP_POLL_MS` = 15 ms longer through the step
-hook `slow_poll()` (lines 102-110), so input is polled slower while asleep.
-The 15 ms sits under the shell's 20 ms slow-hook warning (line 29). While
+hook `slow_poll()` (lines 108-116), so input is polled slower while asleep.
+The 15 ms sits under the shell's 20 ms slow-hook warning (line 35). While
 asleep no timer fires a request: the host test runs two virtual minutes and
 sees no new request and every pass wait exactly `SLEEP_POLL_MS`.
 
-Any press wakes (lines 61-62, 90-99): the backlight goes to 230, the boot
-level, the launcher opens, and `start_defaults()` starts the saved worker and
+Any press wakes (lines 67-68, 96-105): the backlight goes to 128, the
+shell's level, the launcher opens, and `start_defaults()` starts the saved worker and
 foreground with higher generations and joins the network again. The new
 worker gets the facade again and fetches again, which the host test checks
 against `INJECTED`. The code does not check whether a restart succeeds:
@@ -254,9 +277,13 @@ body `HTTP["body"]` (lines 12-14). `requests` records the virtual time of
 each connect. No socket, DNS or TLS runs, so the tests say nothing about a
 real radio.
 
-The twenty-four cases, one line each, in run order:
+The twenty-five cases, one line each, in run order:
 
-- attach: both extensions attach and rows 300 and 310 list in order;
+- attach: both extensions attach, rows 300 and 310 list in order, and the
+  backlight is 128;
+- backlight: 128 after an ordinary boot and again after the next boot,
+  230 in recovery, which attaches no extension, and no backlight call when
+  the display failed;
 - install: the apps copied in USB disk mode, ejected, and an ordinary boot
   finds them, with the installed worker byte-identical;
 - clock-only boot offline: no `wifi.json`, the worker slot stays free, no
@@ -290,21 +317,21 @@ The twenty-four cases, one line each, in run order:
   body_digest}`, and a waiting "next" ends with `PEER_GONE` after the
   worker stops;
 - screen off across a fetch: the transfer completes with the backlight at 0
-  until a press, and the wake press is consumed;
+  until a press, the press restores 128, and the wake press is consumed;
 - screen off: a foreground that crashes while blank restores the backlight
-  when the crash returns to the launcher;
+  to 128 when the crash returns to the launcher;
 - screen off: HOME also wakes the screen, resumes the held app, and the
   press is not delivered to the app;
 - screen off: no slow-poll wait while the blank screen is open;
 - sleep: both slots free, no transfers, the link left, backlight 0, no
   timers, no requests while asleep, and wake restarts with higher
-  generations and a fresh facade;
+  generations and a fresh facade, with the backlight at 128;
 - sleep: refused while a slot does not stop;
 - power: the slow-poll wait runs only while asleep, none while awake and
   none after waking;
 - clock: redraws at once on EV_RESUMED, before its next tick.
 
-Twenty-four mutants (`experiment/refapps/test/refapps_mutants.py`), each a
+Twenty-six mutants (`experiment/refapps/test/refapps_mutants.py`), each a
 minimal edit that a check must catch:
 
 | Mutant | What it removes | Check that must fail |
@@ -332,16 +359,18 @@ minimal edit that a check must catch:
 | slow-poll wait while blank | extends the asleep guard to also match MODE_BLANK | no wait while the blank screen is open |
 | wake without start_defaults | the restart of the saved apps | wake restarts the saved apps with higher generations |
 | clock ignores EV_RESUMED | the redraw in `on_event()` | the clock redraws on EV_RESUMED |
-| wake sets full brightness | `BACKLIGHT_ON = 230` becomes 255 | wake restores the boot brightness 230 |
+| wake sets full brightness | `BACKLIGHT_ON = 128` becomes 255 | the blank-screen key restores the shell's level 128 |
+| attach does not set the level | the backlight call at the end of `attach()` | attach sets the backlight to 128 |
+| attach lights a display that failed | the `display_ok` guard in `attach()` | no backlight call when the display failed |
 
 ### Results
 
-From a run on the build host, measured on the head of PR #26 (V1 closure), whose tree is squash-merged into `main` unchanged:
+From a run on the build host, on the HF10 backlight branch (`v1/HF10-backlight`, commit `78c46fd`):
 
 ```
-94 checks
+101 checks
 refapps: ok
-mutants: 24 passed of 24
+mutants: 26 passed of 26
 refapps host tests: ok
 ```
 
@@ -368,7 +397,7 @@ beside the launcher, and the build compares the frozen `zeniba_shell.py`
 byte for byte with U01's; `apps/clock` and `apps/minutely` reach a badge
 only through USB disk mode.
 
-For the image built on the head of PR #26 (V1 closure), whose tree is
+Historical: for the image built on the head of PR #26 (V1 closure), whose tree is
 squash-merged into `main` unchanged, the UF2 SHA-256 was
 `c3260194ce215a030c2b17b62880b01110749852fd86e4c7e57ca700f6a52d59`
 (3,138,048 bytes) and the audit passed 18 checks. The growth is 2,592 bytes
@@ -418,7 +447,7 @@ No badge has run any of this. Every row below is open:
 - The URL is a constant in the installed app (`worker.py:14`). Changing it
   means editing the file on the badge; U04 adds no settings keys.
 - Software sleep only: the MCU's dormant modes are not used in V1
-  (`zeniba_power.py:21`), so sleep saves the panel and the radio, not the
+  (`zeniba_power.py:27`), so sleep saves the panel and the radio, not the
   core.
 - The body digest is a rolling 32-bit fold (`worker.py:60-63`), not a
   cryptographic hash. It detects change, not tampering.

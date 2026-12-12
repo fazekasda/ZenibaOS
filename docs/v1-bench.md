@@ -76,7 +76,7 @@ The planning workload is ten screen-on hours with the clock displayed and one we
 1. Start on a full charge.
 2. Boot the candidate, choose clock as the foreground and minutely as the worker through Boot apps, and let it run for ten hours with one request a minute.
 3. Log the completed requests, their lateness, the screen-on time and the elapsed time until the badge shuts down or the battery empties.
-4. Brightness. The board starts the backlight at 230 of 255 (`BACKLIGHT_DEFAULT` in `experiment/board-services/src/display.c`). U04's Screen off sets the backlight to 0, and waking from it or from Sleep restores the boot level with `BACKLIGHT_ON = 230` (`experiment/refapps/zeniba_power.py`). There is no wearer brightness setting, so the planning estimate's "50% brightness" has no setting on this image. Record the level actually used for the whole run.
+4. Brightness. The board starts the backlight at 230 of 255 (`BACKLIGHT_DEFAULT` in `experiment/board-services/src/display.c`). U04's power extension sets the shell's level, `BACKLIGHT_ON = 128`, in `attach()` (`experiment/refapps/zeniba_power.py`). Screen off and Sleep set the backlight to 0, and waking from either restores 128. There is no wearer brightness setting, so the planning estimate's "50% brightness" has no setting on this image. Record the level actually used for the whole run.
 5. The battery is a 1,000 mAh LiPo per Pimoroni's specification ([hardware](hardware.md)). That is a specification, not a measurement.
 6. Fill the measured inputs, the baseline current, the charge per request, the usable capacity assumption and the brightness level, into the [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate).
 
