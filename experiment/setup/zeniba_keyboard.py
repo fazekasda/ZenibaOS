@@ -7,9 +7,12 @@
 #
 # A Keyboard has the shell's screen methods, draw(sh) and key(sh, keys), so
 # a caller can hand it to add_screen() or call both from its own screen.
-# Each key() call is one press event; a press that the shell repeats while
-# a button is held is simply another event, so nothing here needs to know
-# how long a button was held.
+# Each key() call is one press event. Keyboard.repeat names the buttons a
+# held press may repeat, A, C, UP and DOWN, for the SET00 shell's
+# screen.repeat; B and HOME never repeat. A screen that wraps a keyboard
+# forwards that mask while the keyboard is in front. The shell marks a
+# repeated call with sh.repeating; the discard confirmation ignores those,
+# so a held navigation button cannot dismiss it.
 #
 #   UP/DOWN  previous/next row, wrapping      A/C  left/right, wrapping
 #   B        press the key under the cursor   HOME cancel (asks first once
@@ -119,11 +122,16 @@ def name_problem(text):
 
 class Keyboard:
     """See docs/keyboard.md. title is the masthead; value the text to start
-    from, printable ASCII of at most limit characters; limit the most
+    from, printable ASCII of at most limit (and limit_for(value))
+    characters; limit the most
     characters the buffer holds; limit_for(text) an optional tighter limit
     for a candidate text; secret starts the text hidden and adds Show/Hide;
     validate(text) gives None or a reason; done(sh, text) and cancel(sh) are
     called once, when the keyboard finishes."""
+
+    # The SET00 screen.repeat mask: navigation only. B types and HOME
+    # leaves, so neither repeats.
+    repeat = UP | DOWN | A | C
 
     def __init__(self, title, value="", limit=32, secret=False, validate=None, limit_for=None,
                  done=None, cancel=None):
@@ -134,6 +142,8 @@ class Keyboard:
         for c in value:
             if not _printable(c):
                 raise ValueError("value holds a character the keyboard cannot type")
+        if limit_for is not None and len(value) > limit_for(value):
+            raise ValueError("value is longer than the limit for it")
         self.title = title
         self.limit = limit
         self.secret = bool(secret)
@@ -232,6 +242,8 @@ class Keyboard:
         if self.state in (DONE, CANCELLED) or not keys:
             return self.state
         if self.state == CONFIRM:
+            if getattr(sh, "repeating", False):
+                return self.state  # a held button must not answer the question
             if keys & HOME or not keys & B:
                 self.state = EDITING  # HOME, A, C, UP or DOWN keeps the text
             else:
@@ -306,9 +318,11 @@ class Keyboard:
         if self._n >= self.limit:
             return self._say("Limit: %d characters." % self.limit)
         if self.limit_for is not None:
-            n = self._n + 1
-            if n > self.limit_for(self._text() + c):
-                return self._say("Limit: %d characters." % self._limit_now())
+            # The limit of the text this character would make: after 63 hex
+            # digits a non-hex 64th meets the 63 of a passphrase.
+            room = self.limit_for(self._text() + c)
+            if self._n + 1 > room:
+                return self._say("Limit: %d characters." % room)
         self._buf[self._n] = ord(c)
         self._n += 1
         self.dirty = True

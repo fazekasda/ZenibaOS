@@ -15,7 +15,9 @@ No badge has shown it. Everything below comes from the host fixture and the prev
 
 A vertical move keeps its column: from `m`, DOWN three times reaches Done and a fourth returns to `m`. Rows of different lengths take the key nearest that column.
 
-The keyboard reads presses only. Every `key()` call is one press, so a press that a later shell repeats while a button is held is just another call. Holding B on Bksp deletes one character per repeat and stops at empty. A mask with several bits is handled as UP, DOWN, A, C and then B. HOME in a mask is handled alone.
+The keyboard reads presses only. Every `key()` call is one press event, and it needs no held-button API. A mask with several bits is handled as UP, DOWN, A, C and then B. HOME in a mask is handled alone.
+
+`Keyboard.repeat` is `UP | DOWN | A | C` (`0x17`), the mask for the SET00 shell's `screen.repeat` (in the [launcher notes](launcher.md) once SET00 lands). Only navigation repeats. B and HOME never do, so each typed character, each Bksp, Done and HOME is a separate press. A screen that wraps a keyboard forwards the mask while the keyboard is in front, and returns 0 once it has finished (see [Using it](#using-it)). A repeated call, marked by `sh.repeating`, moves the cursor as a press would. On the discard confirmation, repeated calls are ignored, so a navigation button held into the confirmation cannot close it. Only a fresh press answers it.
 
 ## Layout
 
@@ -57,6 +59,13 @@ class WifiScreen:
     def __init__(self):
         self.kb = None
 
+    @property
+    def repeat(self):
+        # SET00 repeats held A, C, UP and DOWN while the keyboard is in front.
+        kb = self.kb
+        active = kb is not None and kb.state in (zk.EDITING, zk.CONFIRM)
+        return kb.repeat if active else 0
+
     def edit_key(self, sh):
         self.kb = zk.wifi_key(done=self.saved, cancel=self.back)
         sh.open_screen("wifi")
@@ -79,14 +88,14 @@ class WifiScreen:
 # in attach(): sh.add_screen("wifi", screen)
 ```
 
-A `Keyboard` has the shell's screen methods, so `sh.add_screen(mode, kb)` also works when one keyboard is enough. Make a new `Keyboard` for each edit.
+A `Keyboard` has the shell's screen methods and the `repeat` attribute, so `sh.add_screen(mode, kb)` also works when one keyboard is enough. Make a new `Keyboard` for each edit.
 
 ### `Keyboard(title, value="", limit=32, secret=False, validate=None, limit_for=None, done=None, cancel=None)`
 
 | Argument | Meaning |
 | --- | --- |
 | `title` | The masthead, and the field's name on the discard confirmation |
-| `value` | The text to start from. It must be printable ASCII of at most `limit` characters, or `ValueError` is raised. The message does not quote the value. A name the keyboard cannot type, such as a UTF-8 SSID, cannot be edited here. Pass `""` for it. |
+| `value` | The text to start from. It must be printable ASCII of at most `limit` characters, and of at most `limit_for(value)` when that is given, or `ValueError` is raised. The message does not quote the value. A name the keyboard cannot type, such as a UTF-8 SSID, cannot be edited here. Pass `""` for it. |
 | `limit` | The most characters the buffer holds |
 | `limit_for(text)` | A tighter limit for a candidate text. A character is typed only if the result is no longer than `limit_for(result)`. The counter shows `limit_for(current text)`. |
 | `secret` | Starts hidden and adds Show/Hide |
@@ -98,6 +107,7 @@ A `Keyboard` has the shell's screen methods, so `sh.add_screen(mode, kb)` also w
 | --- | --- |
 | `draw(sh)` | Draws the frame through `sh.fill()`, `sh.text()` and `zeniba_ui`, then `sh.present()` |
 | `key(sh, keys)` | One press, a mask with the shell's bits: DOWN `0x01`, UP `0x02`, C `0x04`, B `0x08`, A `0x10`, HOME `0x20`. Returns `state`. After `DONE` or `CANCELLED` presses do nothing. |
+| `repeat` | `UP \| DOWN \| A \| C`, for SET00's `screen.repeat`. Forward it from a wrapping screen. |
 | `state` | `EDITING`, `CONFIRM`, `DONE` or `CANCELLED` |
 | `len(kb)` | The number of characters typed |
 | `wipe()` | Zeroes the buffer. Call it if you drop a keyboard before it finishes. |
@@ -111,7 +121,7 @@ A `Keyboard` has the shell's screen methods, so `sh.add_screen(mode, kb)` also w
 | `ssid(title="Network name", value="", done, cancel)` | 32 | No | 1-32 printable characters |
 | `name(title="Name", value="", limit=26, done, cancel)` | `limit` | No | Anything that is not blank |
 
-`wpa2_problem()`, `wpa2_limit()`, `ssid_problem()` and `name_problem()` are the validators and limit behind them. The WPA2 and SSID rules match [`zeniba_wifi`](network-config.md): the fixture runs both on the same samples, so the keyboard does not accept a key or name that `zeniba_wifi.save()` refuses. For the Wi-Fi key the counter shows 64 while the key could still be a raw PSK, and a 64th character that would make it neither a passphrase nor hex is refused with "Limit: 63 characters."
+`wpa2_problem()`, `wpa2_limit()`, `ssid_problem()` and `name_problem()` are the validators and limit behind them. The WPA2 and SSID rules match [`zeniba_wifi`](network-config.md): the fixture runs both on the same samples, so the keyboard does not accept a key or name that `zeniba_wifi.save()` refuses. For the Wi-Fi key the counter shows 64 while the key could still be a raw PSK, and a 64th character that would make it neither a passphrase nor hex is refused with "Limit: 63 characters." The message gives the limit of the text the character would have made, so after 63 hex digits it says 63, not 64. `wifi_key(value=...)` refuses a start key that breaks the same rule, such as 64 characters that are not all hex.
 
 ### Secrets
 
@@ -124,13 +134,13 @@ A `Keyboard` has the shell's screen methods, so `sh.add_screen(mode, kb)` also w
 `nix build .#checks.x86_64-linux.setup-host-tests` runs [`keyboard.py`](../experiment/setup/test/keyboard.py) on the U01 shell fixtures' unix port after U03's own fixture. Each case boots the shell, opens a keyboard as a shell screen and drives it with button presses through the board stand-in:
 
 - **Layout.** Every page, a hidden and a shown key, a name longer than the field, a refused Done, a ready name, the limit and the discard confirmation. Each frame passes the UI01 console rules: it starts with a full clear, stays inside the panel, has no text over text or across the edge of its background, uses printable ASCII only, and keeps text at a contrast of 4.5 to 1 or more. In addition, no text is wider than 26 columns. The strip, the counter, the page labels and the dim Done are checked.
-- **Navigation.** Both wraps, 13 repeated C presses and 4 repeated DOWN presses going once round, the column kept through the action row, masks with several bits, and repeated B on Bksp.
+- **Navigation.** Both wraps. The repeat mask is exactly `0x17` and the wrapper forwards it. B and HOME are not repeated. A held C (a press and 12 repeats) and a held DOWN (a press and 3 repeats) go once round. The column is kept through the action row, masks with several bits work, and separate B presses on Bksp delete to empty.
 - **Reachability.** A search over the moves and the page key reaches every printable character and every action key. All 95 printable characters are then typed in order with real presses and come back from Done unchanged.
-- **Validation.** The WPA2 and SSID rules agree with `zeniba_wifi.valid_key()` and `valid_ssid()` on 21 samples. 7 characters are refused and 8 accepted. A non-hex 64th character is refused, a 64th hex digit is accepted, and a 65th is refused. An empty key is accepted, a 33rd SSID character is refused, a blank name is refused, and a bad start value raises without quoting it.
+- **Validation.** The WPA2 and SSID rules agree with `zeniba_wifi.valid_key()` and `valid_ssid()` on 21 samples. 7 characters are refused and 8 accepted. A non-hex 64th character is refused, also after 63 hex digits, with "Limit: 63 characters." A 64th hex digit is accepted and a 65th is refused. A start key over its own limit is refused. An empty key is accepted, a 33rd SSID character is refused, a blank name is refused, and a bad start value raises without quoting it.
 - **Redaction.** A synthetic key is typed hidden. No frame draws any three of its characters together, nor the key itself. Neither `repr()`, the shell's log nor its events hold it. Done hands it over and leaves the buffer zeroed.
-- **Cancellation.** HOME with nothing typed cancels at once. After typing it asks, and A, C, UP, DOWN and HOME keep the text. B discards, calls `cancel` once and zeroes the buffer, and later presses do nothing.
+- **Cancellation.** HOME with nothing typed cancels at once. After typing it asks, and A, C, UP, DOWN and HOME keep the text. Repeated A, C, UP and DOWN leave the confirmation open. B discards, calls `cancel` once and zeroes the buffer, and later presses do nothing.
 
-[`keyboard_mutants.py`](../experiment/setup/test/keyboard_mutants.py) has 22 mutants. Each must fail the check that names its fault.
+[`keyboard_mutants.py`](../experiment/setup/test/keyboard_mutants.py) has 26 mutants. Each must fail the check that names its fault.
 
 ```
 nix build .#keyboard-preview
@@ -144,5 +154,5 @@ Not run. With the [V1 bench procedure](v1-bench.md), once a screen uses the keyb
 
 1. Read every lower case letter at arm's length at the boot backlight. Check that `g q y`, `l 1 I |`, `o 0 O` and `c C`, `s S`, `v V`, `w W`, `x X`, `z Z` are easy to tell apart.
 2. Type a 20-character mixed key and time it. Count presses against the host figure.
-3. Hold a button if the shell by then repeats presses, and check that the cursor and Bksp follow without skipping.
+3. On an image with SET00, hold C and DOWN on the keyboard and check that the cursor follows without skipping. Hold B and check that it types one character. Hold DOWN into the discard confirmation and check that it stays open.
 4. Press HOME after typing and check that only B discards.

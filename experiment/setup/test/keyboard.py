@@ -127,6 +127,13 @@ class Host:
         self.done = []
         self.cancelled = 0
 
+    @property
+    def repeat(self):
+        """SET00's screen.repeat, forwarded from the keyboard while one is
+        in front; nothing repeats once it has finished."""
+        kb = self.kb
+        return kb.repeat if kb is not None and kb.state in kb_states() else 0
+
     def draw(self, sh):
         self.kb.draw(sh)
 
@@ -140,6 +147,25 @@ class Host:
     def on_cancel(self, sh):
         self.cancelled += 1
         sh.open_launcher("")
+
+
+def kb_states():
+    import zeniba_keyboard as zk
+    return (zk.EDITING, zk.CONFIRM)
+
+
+def held(sh, host, mask):
+    """One repeated key() call as the SET00 shell makes it for a held
+    button: only for a button the screen's repeat mask names, with
+    sh.repeating true during the call. False if the mask refuses it."""
+    if not mask & host.repeat:
+        return False
+    sh.repeating = True
+    try:
+        press(sh, mask)
+    finally:
+        sh.repeating = False
+    return True
 
 
 def start(make, **kw):
@@ -310,14 +336,21 @@ def case_navigation():
     check(kb.at() == "m", "A from the first key wraps to the last (%r)" % kb.at())
     press(sh, C)
     check(kb.at() == "a", "C from the last key wraps to the first (%r)" % kb.at())
-    # Repeated presses, as a held button repeats them: thirteen steps
-    # right go once round the row.
-    for _ in range(13):
-        press(sh, C)
-    check(kb.at() == "a", "13 repeated C presses go once round the row wraps (%r)" % kb.at())
-    for _ in range(4):
-        press(sh, DOWN)
-    check(kb.at() == "a", "4 repeated DOWN presses go once round the rows wraps (%r)" % kb.at())
+    # The repeat mask is navigation only, and the wrapper forwards it.
+    check(zk.Keyboard.repeat == UP | DOWN | A | C == 0x17 and host.repeat == zk.Keyboard.repeat,
+          "the repeat mask is exactly UP|DOWN|A|C and the wrapper forwards it (%#x, %#x)"
+          % (zk.Keyboard.repeat, host.repeat))
+    check(not held(sh, host, B) and not held(sh, host, HOME), "B and HOME do not repeat")
+    # Held navigation: one press, then repeats. Thirteen steps right go
+    # once round the row, four down once round the rows.
+    press(sh, C)
+    for _ in range(12):
+        held(sh, host, C)
+    check(kb.at() == "a", "a held C going 13 steps once round the row wraps (%r)" % kb.at())
+    press(sh, DOWN)
+    for _ in range(3):
+        held(sh, host, DOWN)
+    check(kb.at() == "a", "a held DOWN going 4 steps once round the rows wraps (%r)" % kb.at())
     press(sh, A)
     for _ in range(3):
         press(sh, DOWN)
@@ -329,14 +362,15 @@ def case_navigation():
     check(kb.row == 3 and kb.at() == zk.SPACE, "UP|C moves up and then right (%r)" % kb.at())
     press(sh, DOWN | B)
     check(kb.row == 0 and kb._text() == kb.at(), "DOWN|B moves and then types (%d typed)" % len(kb))
-    # A held B repeats backspace.
+    # B does not repeat: each Bksp is its own press.
     press(sh, UP)
     for _ in range(3):
         type_text(sh, kb, "z")
     go(sh, kb, zk.BKSP)
     for _ in range(9):
         press(sh, B)
-    check(len(kb) == 0 and kb.state == zk.EDITING, "repeated B on Bksp deletes to empty and stops (%d)" % len(kb))
+    check(len(kb) == 0 and kb.state == zk.EDITING,
+          "separate B presses on Bksp delete to empty and stop (%d)" % len(kb))
     h.down()
 
 
@@ -399,7 +433,9 @@ def case_validation():
     kb = reopen(sh, host, zk.wifi_key, value="a" * 63)
     check("63/64" in texts(), "63 hex digits count against 64 (%r)" % (texts()[:3],))
     type_text(sh, kb, "g")
-    check(len(kb) == 63, "a 64th character that is not hex is refused after hex digits (%d)" % len(kb))
+    check(len(kb) == 63 and band(DANGER) == "Limit: 63 characters.",
+          "a 64th character that is not hex is refused after hex digits, at the 63 limit (%d, %r)"
+          % (len(kb), band(DANGER)))
     type_text(sh, kb, "F")
     check(len(kb) == 64 and "64/64" in texts(), "a 64th hex digit is accepted")
     type_text(sh, kb, "0")
@@ -429,6 +465,15 @@ def case_validation():
             msg = str(e)
         check(msg is not None and value not in msg and "caf" not in msg,
               "a start value the keyboard cannot hold is refused without quoting it (%r)" % msg)
+    for value in ("g" * 64, "a" * 63 + "g"):
+        try:
+            zk.wifi_key(value=value)
+            msg = None
+        except ValueError as e:
+            msg = str(e)
+        check(msg is not None and value not in msg,
+              "a start key over its own limit is refused without quoting it (%r)" % msg)
+    check(len(zk.wifi_key(value="a" * 64)) == 64, "a start key of 64 hex digits is taken")
     h.down()
 
 
@@ -472,9 +517,15 @@ def case_cancel():
         press(sh, keep)
         check(kb.state == zk.EDITING and len(kb) == 2, "mask %#x keeps the text" % keep)
         press(sh, HOME)
+    # A button held into the confirmation repeats there; a repeat must not
+    # answer it.
+    for nav in (A, C, UP, DOWN):
+        held(sh, host, nav)
+        check(kb.state == zk.CONFIRM and len(kb) == 2, "a repeated %#x leaves the confirmation open" % nav)
     press(sh, B)
     check(kb.state == zk.CANCELLED and host.cancelled == 2 and not host.done,
           "B on the confirmation discards and cancels once")
+    check(host.repeat == 0, "nothing repeats once the keyboard has finished (%#x)" % host.repeat)
     check(len(kb) == 0 and not any(kb._buf), "discard leaves the buffer zeroed")
     for mask in (B, HOME, A):
         press(sh, mask)
