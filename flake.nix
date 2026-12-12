@@ -217,6 +217,8 @@
         tufty2350-u03-settings = project.${system}.setup.image;
         tufty2350-u04-refapps = project.${system}.refapps.image;
         tufty2350-v1-candidate = project.${system}.candidate.image;
+        # Every UI01 screen as a PNG, from the draw calls. Not a check.
+        ui-preview = project.${system}.candidate.preview;
         # Every check, in the two groups CI builds and stores. See ci/default.nix.
         inherit
           (import ./ci {

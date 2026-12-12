@@ -33,6 +33,7 @@ Writes report.txt, memory.txt, layout.txt, xref.txt and picotool.txt to
 """
 
 import argparse
+import ast
 import hashlib
 import importlib.util
 import os
@@ -46,7 +47,7 @@ FIRMWARE_END = 0x10200000
 PUBLIC_START, PRIVATE_END = 0x10300000, 0x10FFE000
 FROZEN = ("_boot_fat.py", "main.py", "zeniba_volumes.py", "zeniba_settings.py", "zeniba_recovery.py",
           "zeniba_storage.py", "zeniba_net.py", "zeniba_disk.py", "zeniba_packages.py", "zeniba_wifi.py",
-          "zeniba_shell.py")
+          "zeniba_shell.py", "zeniba_ui.py")
 FORBIDDEN = (b"lab-net", b"synthetic-key-1", b'{"v": 1, "selected"')
 
 
@@ -145,6 +146,15 @@ def main():
             expect(b"zeniba_shell\0" in blob and b"ZenibaOS: boot selection foreground" not in blob,
                    "main.py: the shell's qstr is linked and the S05 main.py's boot line is gone")
             continue
+        if path.endswith("-zeniba_ui.py") and not consts:
+            # UI01's drawing module has no string long enough to look for.
+            # The names of its functions are qstrs of the image instead.
+            with open(path) as f:
+                names = [n.name for n in ast.parse(f.read()).body if isinstance(n, ast.FunctionDef)]
+            missing = [n for n in names if n.encode() + b"\0" not in blob]
+            expect(names and not missing, "zeniba_ui.py: all %d function names are in the image (missing %r)"
+                   % (len(names), missing[:3]))
+            continue
         missing = [c for c in consts if c.encode() not in blob]
         expect(consts and not missing, "%s: all %d string constants are in the image (missing %r)"
                % (os.path.basename(path).split("-", 1)[-1], len(consts), missing[:3]))
@@ -164,7 +174,7 @@ def main():
     image = bytearray(FIRMWARE_END - FLASH_START)
     for ad, payload in blocks.items():
         image[ad - FLASH_START:ad - FLASH_START + len(payload)] = payload
-    for name in ("zeniba_shell.py", "zeniba_recovery.py", "zeniba_disk.py", "main.py", "_boot_fat.py"):
+    for name in ("zeniba_shell.py", "zeniba_ui.py", "zeniba_recovery.py", "zeniba_disk.py", "main.py", "_boot_fat.py"):
         at = bytes(image).find(name.encode() + b"\0")
         expect(at >= 0, "%s is in the flashed firmware partition" % name)
 

@@ -20,6 +20,7 @@ writes nothing. The cursor starts on the saved choice, compared without
 regard to case, so a saved default in different case still shows as
 saved. UP/DOWN move between rows, A and B step a choice forward and
 back, and A or B on Save saves. HOME or C leaves without saving.
+The saved pair stays on screen under the rows.
 
 Saving goes through `zeniba_settings.save()`, the selection's only
 writer, storing package ids. `/zeniba/selection.json` stays
@@ -49,8 +50,10 @@ read, so a clock set here works for HTTPS at once.
 
 Row 220 opens a read-only view of `/system`. A folder lists folders
 first, then files with their sizes, the names sorted without regard to
-case. Pages of 10 rows fit the 160 x 120 panel, with a `page/total`
-footer. UP/DOWN move, A opens a folder (".." goes up), C goes up, HOME
+case. Pages of 7 rows fit the 160 x 120 panel. The status line shows the
+path, cut at its start when it is long, and `Page n/m`; the masthead
+counts the entries. A selected name too long for its row is written out
+below the list. UP/DOWN move, A opens a folder (".." goes up), C goes up, HOME
 leaves. A on a file only says "Read-only"; nothing in the browser
 writes.
 
@@ -136,7 +139,7 @@ The mutants each remove one behavior and must fail a designated check:
 | an invalid time reaches the RTC | the `valid_time()` guard | never reaches rtc_set |
 | an unchanged choice writes anyway | the `unchanged()` guard | saving an unchanged choice writes nothing |
 | the worker selector is not saved | saving the new worker | the boot log shows the saved pair |
-| pages taller than the panel | `PAGE = 10` (13 instead) | inside the 160 x 120 panel |
+| pages taller than the panel | `PAGE = 7` (13 instead) | inside the 160 x 120 panel |
 | delete without stopping the package | the `stop_package()` call | both slots are free after the delete |
 | delete not refused while busy | the `busy()` guard | refused while busy |
 | deletion without busy_begin | the `busy_begin()` call | no launch can start |

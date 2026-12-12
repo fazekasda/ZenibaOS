@@ -47,7 +47,9 @@
 # contained. docs/launcher.md, "For later tasks", is the contract.
 import time
 
+import zeniba_ui as ui
 import zeniba_volumes as zv
+from zeniba_ui import printable, wrap
 
 FG = 0
 WORKER = 1
@@ -132,19 +134,15 @@ TRUST_MAX = 4096
 
 EBUSY = 16
 
-# Screen: 160 x 120, 5 x 7 glyphs at 6 px per character and 9 px per line.
+# Screen: 160 x 120, 5 x 7 glyphs at 6 px per character. LINE is the pitch of
+# Shell.lines(). The look of the firmware's own screens is zeniba_ui's;
+# clear() without a colour stays black, which Screen off and Sleep rely on.
 W = 160
 H = 120
 COLS = 26
 LINE = 9
-ROWS = 7
 BLACK = 0
 WHITE = 0xFFFF
-GREY = 0x8410
-YELLOW = 0xFFE0
-RED = 0xF800
-GREEN = 0x07E0
-CYAN = 0x07FF
 
 A = 0x10
 B = 0x08
@@ -188,40 +186,6 @@ def _start_core1(z):
     while not z.worker_ready() and _diff(end, _ticks()) > 0:
         time.sleep_ms(1)
     return z.worker_ready()
-
-
-def printable(s):
-    """s with each character outside printable ASCII (0x20-0x7E) as "?". The
-    font draws bytes, one cell each, so a letter such as e-acute would draw
-    one block per UTF-8 byte and overflow the width wrap() counted in
-    characters. A str that needs no change, and anything not a str, is
-    returned as it is."""
-    if not isinstance(s, str) or not s or (" " <= min(s) and max(s) <= "~"):
-        return s
-    return "".join(c if " " <= c <= "~" else "?" for c in s)
-
-
-def wrap(text, cols=COLS):
-    """Words into lines of at most cols characters."""
-    out = []
-    for para in str(text).split("\n"):
-        line = ""
-        for word in para.split(" "):
-            while len(word) > cols:
-                if line:
-                    out.append(line)
-                    line = ""
-                out.append(word[:cols])
-                word = word[cols:]
-            if not line:
-                line = word
-            elif len(line) + 1 + len(word) <= cols:
-                line += " " + word
-            else:
-                out.append(line)
-                line = word
-        out.append(line)
-    return out
 
 
 def error_text(detail):
@@ -306,6 +270,7 @@ class Shell:
         self.mode = None
         self.reason = ""
         self.message = ""
+        self.good = None  # the message that reports a success, not an error
         self.items = []
         self.sel = 0
         # The launcher's own row: sel while the launcher shows, kept while
@@ -507,9 +472,12 @@ class Shell:
 
     # ---- display ----
 
-    def clear(self, color=BLACK):
+    def fill(self, x, y, w, h, color):
         if self.display_ok:
-            self.board.fill(0, 0, W, H, color)
+            self.board.fill(x, y, w, h, color)
+
+    def clear(self, color=BLACK):
+        self.fill(0, 0, W, H, color)
 
     def text(self, x, y, s, color=WHITE, scale=1):
         if self.display_ok:
@@ -596,10 +564,18 @@ class Shell:
         return True
 
     def draw_disk(self, msg):
-        self.clear()
-        self.text(2, 4, "USB DISK MODE", YELLOW, 2)
-        self.lines(30, msg)
-        self.lines(84, "HOME+RESET: firmware update. RESET: restart.", GREY)
+        ui.screen(self, "USB DISK MODE", rail=ui.KEY)
+        # A floppy disk: shell, shutter with its slot, label.
+        self.fill(64, 20, 32, 30, ui.FOCUS)
+        self.fill(94, 20, 2, 2, ui.CANVAS)
+        self.fill(71, 20, 18, 10, ui.INK)
+        self.fill(82, 22, 4, 6, ui.FOCUS)
+        self.fill(68, 35, 24, 15, ui.TEXT)
+        self.fill(71, 39, 18, 1, ui.RULE)
+        self.fill(71, 43, 12, 1, ui.RULE)
+        ui.paragraph(self, 56, msg, ui.TEXT, 4, 9)
+        ui.keys(self, (("HOME+RESET", "FIRMWARE"),), 97)
+        ui.keys(self, (("RESET", "RESTART"),))
         self.present()
 
     def resolve(self, name, role):
@@ -1199,12 +1175,15 @@ class Shell:
             return d
         p = item.pkg
         if p.status() == "ok":
+            # The key strip says which button starts which of them.
             roles = []
             if p.can("foreground"):
-                roles.append("A: open")
+                roles.append("App")
             if p.can("worker"):
-                roles.append("B: run worker")
-            return " ".join(roles)
+                roles.append("Worker")
+            where = "%s in apps/%s" % (" + ".join(roles), p.id)
+            # The longest folder name just fits the two lines on its own.
+            return where if len(wrap(where)) <= 2 else p.id
         return "%s: %s" % (p.status(), p.reason())
 
     def draw(self):
@@ -1221,35 +1200,54 @@ class Shell:
             except Exception as e:  # noqa: BLE001
                 self.screen_failed(e)
 
-    def draw_launcher(self):
-        self.clear()
-        self.text(2, 1, "ZenibaOS", CYAN)
-        status = "W:" + (self.wk_label if self.wk_gen else "-") + " N:" + self.net_note
-        self.text(56, 1, status[:17], GREY)
-        y = 11
+    def draw_notices(self, y):
+        """The launcher's standing notices from y: why it opened, and why no
+        worker runs. Returns the y below them."""
+        y0 = y
         if self.reason:
-            y = self.lines(y, self.reason, YELLOW, 2)
-        if self.worker_note and not self.wk_gen:
-            # Why no worker runs: missing, failed to start, stopped.
-            y = self.lines(y, "Worker: " + self.worker_note, GREY, 2)
-        rows = max(1, ROWS - (y - 11) // LINE)
-        if self.sel < self.top:
-            self.top = self.sel
-        if self.sel >= self.top + rows:
-            self.top = self.sel - rows + 1
-        for i in range(self.top, min(len(self.items), self.top + rows)):
+            y = ui.paragraph(self, y, self.reason, ui.KEY, 3)
+        if self.worker_note and not self.wk_gen and self.worker_note not in self.message:
+            # Missing, failed to start, stopped. Together at most five
+            # lines, four beside a message, so the list keeps its rows.
+            left = (4 if self.message else 5) - (y - y0) // ui.LINE
+            y = ui.paragraph(self, y, "Worker: " + self.worker_note, rows=min(3, left))
+        return y + 1 if y != y0 else y
+
+    def draw_launcher(self):
+        n = len(self.items)
+        ui.screen(self, "ZenibaOS", ui.position(self.sel, n))
+        wk = "W:" + (self.wk_label if self.wk_gen else "-")
+        ui.status(self, wk, ui.clip("N:" + self.net_note, max(12, ui.COLS - 1 - len(wk))))
+        y = self.draw_notices(ui.BODY_Y)
+        # As many message lines as leave two rows, one at least.
+        fit = (ui.DETAIL_Y - 3 - y - 2 * ui.ROW) // ui.LINE
+        end = ui.message(self, self.message, self.message == self.good, max(1, min(3, fit)))
+        rows = max(1, (end - y) // ui.ROW)
+        self.top = ui.window(self.sel, self.top, n, rows)
+        for i in range(self.top, min(n, self.top + rows)):
             it = self.items[i]
-            mark = ">" if i == self.sel else " "
             tag = "" if it.pkg is None else self.tag(it.pkg)
-            color = WHITE if it.pkg is None or tag != "!" else GREY
-            self.text(2, y, (mark + it.label)[:20], YELLOW if i == self.sel else color)
-            self.text(124, y, tag, color)
-            y += LINE
-        if self.items:
-            self.lines(H - 3 * LINE, self.detail(self.items[self.sel]), GREY, 2)
-        if self.message:
-            self.text(2, H - LINE, self.message[:COLS], RED)
+            ui.row(self, y, it.label, tag, i == self.sel, ui.SOFT if tag == "!" else ui.TEXT)
+            y += ui.ROW
+        if n:
+            ui.paragraph(self, ui.DETAIL_Y, self.detail(self.items[self.sel]))
+            ui.keys(self, self.launcher_keys(self.items[self.sel]))
         self.present()
+
+    def launcher_keys(self, item):
+        """What A, B and C do for the selected row. B is dim while a worker
+        holds the slot: the shell would refuse it."""
+        p = item.pkg
+        out = []
+        if p is None:
+            out.append(("A", "SELECT"))
+        else:
+            if p.can("foreground"):
+                out.append(("A", "OPEN"))
+            if p.can("worker"):
+                out.append(("B", "BUSY", False) if self.wk_gen else ("B", "WORKER"))
+        out.append(("C", "RESCAN"))
+        return out
 
     def launcher_key(self, keys):
         n = len(self.items)
@@ -1325,7 +1323,7 @@ class Shell:
         if role == "worker":
             ok = self.spawn(p.label, WORKER_START_MS, p.id)
             if ok:
-                self.message = "Worker %s running" % p.label
+                self.good = self.message = "Worker %s running" % p.label
             self.dirty = True
             return ok
         self.reason = ""
@@ -1410,21 +1408,24 @@ class Shell:
         self.draw()
 
     def draw_recovery(self):
-        import zeniba_recovery as zr
-
-        self.clear()
-        self.text(2, 1, "RECOVERY", RED)
-        y = 11
+        n = len(self.recovery_items)
+        ui.screen(self, "RECOVERY", ui.position(self.sel, n), ui.KEY)
+        y = 14
         if self.reason:
-            y = self.lines(y, self.reason, YELLOW, 2)
-        rep = zr.lines()[1:3]
-        for r in rep:
-            y = self.lines(y, r, GREY, 2)
-        for i, (label, _a) in enumerate(self.recovery_items):
-            self.text(2, y, (">" if i == self.sel else " ") + label, YELLOW if i == self.sel else WHITE)
-            y += LINE
-        if self.message:
-            self.text(2, H - LINE, self.message[:COLS], RED)
+            y = ui.paragraph(self, y, self.reason, ui.KEY) + 1
+        rep = zv.report()
+        for name, key in (("App volume", "public"), ("Settings", "private")):
+            why = rep[key + "_reason"]
+            y = ui.paragraph(self, y, "%s: %s%s" % (name, rep[key], ", " + why if why else ""),
+                             ui.SOFT if rep[key] == zv.MOUNTED else ui.TEXT)
+        y += 2
+        end = ui.message(self, self.message, self.message == self.good, bottom=ui.KEYS_Y - 1)
+        rows = max(1, (end - y) // ui.ROW)
+        top = ui.window(self.sel, 0, n, rows)
+        for i in range(top, min(n, top + rows)):
+            ui.row(self, y, self.recovery_items[i][0], selected=i == self.sel)
+            y += ui.ROW
+        ui.keys(self, (("A", "SELECT"),))
         self.present()
 
     def recovery_key(self, keys):
@@ -1457,12 +1458,20 @@ class Shell:
         self.dirty = True
 
     def draw_confirm(self):
-        what = "app volume (apps, assets, Wi-Fi file)" if self.confirm == "format_public" else \
-            "settings volume (boot selections)"
-        self.clear()
-        self.text(2, 1, "ERASE?", RED, 2)
-        y = self.lines(22, "This erases every file on the %s." % what)
-        self.lines(y + 4, "Press B three times to erase. Any other button cancels. (%d/3)" % self.presses, YELLOW)
+        public = self.confirm == "format_public"
+        ui.screen(self, "ERASE?", "%d/3" % self.presses, ui.DANGER)
+        self.text(ui.X, 18, "APP VOLUME" if public else "SETTINGS", ui.DANGER, 2)
+        y = ui.paragraph(self, 37, "This erases every file on the %s." % (
+            "app volume (apps, assets, Wi-Fi file)" if public else "settings volume (boot selections)"),
+            ui.TEXT, 3, 9)
+        # One block per press, filled as they come.
+        for i in range(3):
+            self.fill(ui.X + i * 53, 69, 50, 8, ui.DANGER if i < self.presses else ui.RULE)
+            if i >= self.presses:
+                self.fill(ui.X + i * 53 + 1, 70, 48, 6, ui.CANVAS)
+        ui.paragraph(self, 82, "Press B three times to erase. A, C, UP or DOWN cancels.",
+                     ui.KEY, 3, 9)
+        ui.keys(self, (("A", "CANCEL"), ("B", "ERASE %d/3" % (self.presses + 1))), danger="B")
         self.present()
 
     def confirm_key(self, keys):
@@ -1471,7 +1480,7 @@ class Shell:
 
         if keys != B:
             self.note("confirm_cancelled")
-            self.message = "Cancelled; nothing was written."
+            self.good = self.message = "Cancelled; nothing was written."
             return self.open_recovery(self.reason)
         self.presses += 1
         self.dirty = True

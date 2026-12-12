@@ -60,6 +60,7 @@ Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build o
 - [Saved network configuration](docs/network-config.md)
 - [Launcher, boot and recovery](docs/launcher.md)
 - [Process manager and Home](docs/process-manager.md)
+- [Console design of the firmware screens](docs/console-design.md)
 - [Settings and file browser](docs/settings-files.md)
 - [Reference apps and power states](docs/reference-apps.md)
 - [Board services for the Tufty experiment](docs/board-services.md)

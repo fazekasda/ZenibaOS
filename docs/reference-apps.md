@@ -30,7 +30,7 @@ With no `wifi.json` the shell still creates the network service with the
 link off. The worker's fetch needs Wi-Fi, so `wifi.json` must name a
 network, and the HTTPS server's certificate is validated against the
 trust anchor `/system/ca.der`, which the shell reads once when the
-network starts (`zeniba_shell.py:130`). Without the anchor the shell
+network starts (`zeniba_shell.py:132`). Without the anchor the shell
 still joins and the transfer fails certificate validation. The worker
 records the code from `result()`: `ERR_CERT_CHAIN` = 5 (the chain does
 not lead to the provisioned trust anchor), `ERR_CERT_NAME` = 6 (the
@@ -42,17 +42,23 @@ code for a failure, and `-1` only when `open()` raises or `result()` is
 
 ## The clock
 
-The whole app is `apps/clock/main.py`, 41 lines.
+The whole app is `apps/clock/main.py`, 57 lines.
 
-- `draw()` reads the RTC with `b.rtc()` (line 16). When the status is
-  unset (`st != 0`) it prints "clock not set" (line 19) and records no
-  time.
-- Otherwise it prints `HH:MM:SS` from the RTC's hour, minute and second
-  fields and a date line with the weekday name (lines 22-24).
+- `draw()` reads the RTC with `b.rtc()` (line 22). When the status is
+  unset (`st != 0`) it prints `--:--` and "clock not set" (lines 30-31)
+  and records no time.
+- Otherwise it prints `HH:MM` at five times the font size, so it reads
+  from a few steps away, and `:SS` below it, both from the RTC's fields.
+  The date with the weekday name is at the top right (lines 34-40). The
+  bar between them grows by two pixels each second and starts again each
+  minute.
+- The face uses the colours of the firmware screens
+  ([console design](console-design.md)). The app carries its own copy of
+  the values and the mark: an app imports nothing from the shell.
 - `start()` draws once and re-arms `tick()` with `z.after(1000, tick,
-  1000)`, so the time is redrawn every second (lines 34-36).
+  1000)`, so the time is redrawn every second (lines 50-52).
 - `on_event()` redraws on `EV_RESUMED`, `0x4202`, the event the shell posts
-  after a Home hold ends and the foreground comes back (lines 10, 39-41).
+  after a Home hold ends and the foreground comes back (lines 11, 55-57).
 
 There is no failure path to describe: the app never touches the network,
 and an unset RTC is the only error state and is drawn as text.

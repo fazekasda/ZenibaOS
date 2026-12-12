@@ -25,7 +25,9 @@ The candidate is identified by its UF2 SHA-256 below. It was rebuilt on 11 Decem
 | Reference app `apps/minutely/app.json` sha256 | `c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e` |
 | Reference app `apps/minutely/worker.py` sha256 | `bbf000f32a01fb0b568fbba94eff17700c275165da6485914cb186b21341252c` |
 
-The reference apps are not frozen. Packages are discovered as folders under `/system/apps`, which is the badge's USB drive mounted at `/system`, so a wearer installs the apps over USB the same way the host fixture does. The audit records their digests instead of freezing them, and the fixture's workflow case installs them over USB like the wearer does. The audit also pins the three app digests above and fails a check if any of the three files changes.
+The reference apps are not frozen. Packages are discovered as folders under `/system/apps`, which is the badge's USB drive mounted at `/system`, so a wearer installs the apps over USB the same way the host fixture does. The audit records their digests instead of freezing them, and the fixture's workflow case installs them over USB like the wearer does. The audit also pins the three app digests and fails a check if any of the three files changes.
+
+UI01 redrew the firmware screens and the clock after that build ([console design](console-design.md)). The table above still names the image and the clock the bench session ran. The audit now pins the redrawn clock, `apps/clock/main.py` sha256 `8e83016482a8d1eff621177b20e98a4db91e62038adbbde457da202244020842`; the two minutely files are unchanged. No badge has run an image with the redrawn screens, so the screen observations below are about the earlier layout.
 
 ## Integrated host evidence
 

@@ -31,7 +31,7 @@ FIRMWARE_END = 0x10200000
 TAG = "u04"
 NAME = "zenibaos-u04-refapps"
 BOARD = b"Pimoroni Tufty 2350 (ZenibaOS U04 refapps)"
-FROZEN = ("zeniba_netapi.py", "zeniba_power.py", "zeniba_shell.py")
+FROZEN = ("zeniba_netapi.py", "zeniba_power.py", "zeniba_shell.py", "zeniba_ui.py")
 # Functions allowed to differ in size from U01. Must stay empty.
 ALLOW = ()
 GROWTH_MAX = 64 * 1024

@@ -7,7 +7,10 @@
 # (_reset, _press, _frames, _state). The framebuffer is a list of the strings drawn since the
 # last full-screen fill; present() records it as a frame with the drawer
 # (the shell, or the instance bound by the _zeniba stand-in) and the
-# virtual time. Presses are scheduled by the fixture and returned by poll()
+# virtual time. Every fill() and text() since that fill is kept too, as
+# ("fill", x, y, w, h, color) and ("text", x, y, s, scale, color), and
+# _state["shown"] holds those of the last frame presented. Both calls take
+# only the arguments the C binding takes. Presses are scheduled by the fixture and returned by poll()
 # as the input service reports them. rtc() runs on the virtual clock and
 # returns (status, (year, month, day, hour, minute, second, weekday)) with
 # 0 = Sunday, as modzeniba_board.c does. rtc_set("YYYY-MM-DD HH:MM:SS")
@@ -41,6 +44,7 @@ _state = {}
 def _reset(rtc_status=0, display_status=0, base=(2026, 12, 9, 12, 0, 0), aon=None):
     _state.update(inits=0, rtc_status=rtc_status, display_status=display_status, base=_seconds(*base),
                  base_at=0, aon=_seconds(*base) if aon is None else _seconds(*aon), aon_at=0, texts=[],
+                 ops=[], shown=[],
                  frames=[], presses=[], polls=0, backlight=None, rtc_sets=[], set_status=0,
                  clock_sync="unset")
 
@@ -126,20 +130,40 @@ def _who():
     return "shell" if cur is None else cur
 
 
+def _int(v, lo, hi):
+    if not isinstance(v, int):
+        raise TypeError("can't convert to int")
+    if not lo <= v <= hi:
+        raise ValueError("out of range")
+
+
 def fill(x, y, w, h, color):
+    _int(x, -32768, 32767)
+    _int(y, -32768, 32767)
+    _int(w, 0, 32767)
+    _int(h, 0, 32767)
+    _int(color, 0, 0xFFFF)
     if x <= 0 and y <= 0 and x + w >= WIDTH and y + h >= HEIGHT:
         _state["texts"] = []
+        _state["ops"] = []
+    _state["ops"].append(("fill", x, y, w, h, color))
 
 
 def text(x, y, s, scale, color):
-    if not 1 <= scale <= 8:
-        raise ValueError("out of range")
+    _int(x, -32768, 32767)
+    _int(y, -32768, 32767)
+    if not isinstance(s, str):
+        raise TypeError("can't convert to str")
+    _int(scale, 1, 8)
+    _int(color, 0, 0xFFFF)
     _state["texts"].append(s)
+    _state["ops"].append(("text", x, y, s, scale, color))
     return len(s) * 6 * scale
 
 
 def present(vsync=False):
     _state["frames"].append((_zeniba._ticks_ms(), _who(), list(_state["texts"])))
+    _state["shown"] = list(_state["ops"])
     return 0
 
 

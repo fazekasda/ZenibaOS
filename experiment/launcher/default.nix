@@ -41,6 +41,7 @@ let
   modules = [
     ./main.py
     ./zeniba_shell.py
+    ./zeniba_ui.py
     ../packages/zeniba_packages.py
     ../netconfig/zeniba_wifi.py
     ../usbdisk/zeniba_disk.py
@@ -76,11 +77,12 @@ let
 
       # S04 discovery and S06 settings, as their images freeze them.
       test -f tufty2350/modules/zeniba/zeniba_net.py
-      for m in zeniba_packages zeniba_wifi zeniba_shell; do
+      for m in zeniba_packages zeniba_wifi zeniba_ui zeniba_shell; do
         test ! -e tufty2350/modules/zeniba/$m.py
       done
       install -m644 ${../packages/zeniba_packages.py} tufty2350/modules/zeniba/zeniba_packages.py
       install -m644 ${../netconfig/zeniba_wifi.py} tufty2350/modules/zeniba/zeniba_wifi.py
+      install -m644 ${./zeniba_ui.py} tufty2350/modules/zeniba/zeniba_ui.py
       install -m644 ${./zeniba_shell.py} tufty2350/modules/zeniba/zeniba_shell.py
 
       # S06: a FAT file whose f_close() fails is closed anyway, so no
@@ -122,6 +124,7 @@ let
       fileset = fs.unions [
         ./main.py
         ./zeniba_shell.py
+        ./zeniba_ui.py
         (fs.difference ./test (fs.union ./test/unix ./test/unix-variant))
         ../packages/zeniba_packages.py
         ../netconfig/zeniba_wifi.py
@@ -156,7 +159,8 @@ let
       cp experiment/volumes/_boot_fat.py experiment/volumes/zeniba_volumes.py experiment/volumes/zeniba_settings.py \
         experiment/volumes/zeniba_recovery.py experiment/storage/zeniba_storage.py experiment/usbdisk/zeniba_disk.py \
         experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py \
-        experiment/network-service/zeniba_net.py experiment/launcher/zeniba_shell.py experiment/launcher/main.py "$src/"
+        experiment/network-service/zeniba_net.py experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py \
+        experiment/launcher/main.py "$src/"
       python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
       cp experiment/storage/test/fake/rp2.py "$fakes/rp2_s02.py"
       cp experiment/usbdisk/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py \

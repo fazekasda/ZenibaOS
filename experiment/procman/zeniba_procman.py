@@ -23,6 +23,8 @@
 # Everything runs on the shell's loop between run() calls.
 import gc
 
+import zeniba_ui as ui
+
 ROW_PROCS = 100
 MODE = "procs"
 FG = 0
@@ -30,13 +32,6 @@ WORKER = 1
 PHASE_HELD = 3
 PHASES = ("free", "starting", "running", "held", "stopping")
 MEASURE_MAX = 16
-COLS = 26
-LINE = 9
-
-WHITE = 0xFFFF
-GREY = 0x8410
-YELLOW = 0xFFE0
-CYAN = 0x07FF
 
 A = 0x10
 B = 0x08
@@ -62,23 +57,29 @@ def owner_text(sh, p):
     return "independent"
 
 
-def describe(sh, slot):
-    """Two lines for one slot: tag, label and generation; then phase, and
-    the owner (worker) or the queued event count (foreground)."""
-    tag = "FG" if slot == FG else "WK"
+def live(sh, slot):
+    """The Proc in slot if the supervisor still has that instance there."""
     p = sh.procs[slot]
     gen = sh.z.occupant(slot) if sh.runtime else 0
-    if p is None or not gen or p.gen != gen:
-        return ("%s -" % tag, "  free")
-    first = "%s %s #%d" % (tag, p.label or p.pkg_id or "?", p.gen)
-    second = "  " + phase_name(sh.z.phase(slot))
+    return p if p is not None and gen and p.gen == gen else None
+
+
+def describe(sh, slot):
+    """(name, gen, state) of one slot: tag and label; "#<generation>", ""
+    for a free slot; then the phase with the owner (worker) or the queued
+    event count (foreground)."""
+    tag = "FG" if slot == FG else "WK"
+    p = live(sh, slot)
+    if p is None:
+        return ("%s -" % tag, "", "free")
+    state = phase_name(sh.z.phase(slot))
     if slot == WORKER:
-        second += " " + owner_text(sh, p)
+        state += " " + owner_text(sh, p)
     else:
         q = sh.z.queued(FG)
         if q:
-            second += " q%d" % q
-    return (first[:COLS - 1], second[:COLS])
+            state += " q%d" % q
+    return ("%s %s" % (tag, p.label or p.pkg_id or "?"), "#%d" % p.gen, state)
 
 
 def measure(sh, gen):
@@ -146,18 +147,24 @@ class ProcScreen:
         self.message = ""
 
     def draw(self, sh):
-        sh.clear()
-        sh.text(2, 1, "PROCESSES", CYAN)
-        y = 13
+        held = sh.runtime and sh.z.phase(FG) == PHASE_HELD
+        ui.screen(sh, "PROCESSES", ui.position(self.sel, 2))
+        ui.status(sh, "Slot", "Instance")
+        y = ui.BODY_Y + 1
         for slot in (FG, WORKER):
-            first, second = describe(sh, slot)
-            mark = ">" if slot == self.sel else " "
-            sh.text(2, y, mark + first, YELLOW if slot == self.sel else WHITE)
-            sh.text(2, y + LINE, second, GREY)
-            y += 2 * LINE + 4
-        sh.lines(y + 4, "A: resume  B: stop  HOME: back", GREY, 2)
-        if self.message:
-            sh.lines(120 - 2 * LINE, self.message, YELLOW, 2)
+            name, gen, state = describe(sh, slot)
+            ui.row(sh, y, name, gen, slot == self.sel, tag_color=ui.FOCUS)
+            # The state may name the owner, so it gets a second line.
+            ui.paragraph(sh, y + 11, state, pitch=9, indent=1)
+            y += 33
+        ui.message(sh, self.message, self.message.startswith("Stopped"), bottom=ui.KEYS_Y - 1)
+        keys = []
+        if self.sel == FG and held:
+            keys.append(("A", "RESUME"))
+        if live(sh, self.sel) is not None:
+            keys.append(("B", "STOP"))
+        keys += [("C", "BACK"), ("HOME", "BACK")] if len(keys) < 2 else [("C", "BACK")]
+        ui.keys(sh, keys)
         sh.present()
 
     def key(self, sh, keys):
@@ -182,7 +189,7 @@ def _open(sh, keys):
 
 
 def _detail(sh):
-    return "%s; %s" % (describe(sh, FG)[0], describe(sh, WORKER)[0])
+    return "; ".join(" ".join(describe(sh, s)[:2]).rstrip() for s in (FG, WORKER))
 
 
 def attach(sh):

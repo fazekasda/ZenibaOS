@@ -53,9 +53,9 @@ The line number is the innermost traceback line the adapter reports. A worker th
 
 ## Screens
 
-The panel shows 160 × 120 pixels doubled, about 26 characters by 13 lines.
+The panel shows 160 × 120 pixels doubled, 26 characters in a line. Every screen is drawn with [`zeniba_ui.py`](../experiment/launcher/zeniba_ui.py), a module without imports or state that is frozen beside the shell, so recovery and USB disk mode have it too. [Console design](console-design.md) describes the layout, the colours and the preview.
 
-**Launcher.** The first line shows the worker in the slot and the link state. A reason, if any, follows in yellow. Then one row per package from `zeniba_packages.scan()`, in listing order, then the rows from `add_row()` by order: any extension rows below 900, "USB disk mode" (900) and "Storage and recovery" (910). Each package row ends with its tag: `FG` (foreground can launch), `WK` (worker can launch), `FG+WK` or `!`. The selected row's detail is at the bottom. For a usable package it says which buttons start which program. For any other it gives the S04 status and reason, for example `incompatible: needs a 296x128 mono1 display; this badge has 160x120 rgb565`. A character outside printable ASCII draws as one `?`, so `café` reads `caf?`, one cell per character. Apps that draw through `_zeniba_board.text` themselves are not covered by this mapping.
+**Launcher.** The title bar counts the rows. The line under it shows the worker in the slot (`W:`) and the link state (`N:`). A reason, if any, follows in amber. Then one row per package from `zeniba_packages.scan()`, in listing order, then the rows from `add_row()` by order: any extension rows below 900, "USB disk mode" (900) and "Storage and recovery" (910). Each package row ends with its tag: `FG` (foreground can launch), `WK` (worker can launch), `FG+WK` or `!`. The selected row is a cyan bar that starts with `>`, and its detail is below the list. For a usable package it says what the package holds and its folder. The key strip at the bottom names the buttons that do something for that row, and shows a dim `B BUSY` while a worker holds the slot. For any other it gives the S04 status and reason, for example `incompatible: needs a 296x128 mono1 display; this badge has 160x120 rgb565`. A character outside printable ASCII draws as one `?`, so `café` reads `caf?`, one cell per character. Apps that draw through `_zeniba_board.text` themselves are not covered by this mapping.
 
 A rescan (C, Home, the return from an app, recovery or an extension screen) keeps the selected row: the shell finds it again by its package folder name or by its `add_row()` registration, so a delete from Files leaves Files selected. If the selected package is gone, the row number stays, or the first row if the list got shorter. Recovery has its own selection; leaving it, the launcher selects the row it was left on.
 
@@ -78,7 +78,7 @@ B on a package while a worker runs shows "Worker slot busy". Stopping a worker i
 | Format settings volume | A confirmation screen, then `zeniba_recovery.format_private()`. The private volume holds only the boot selection. The launcher then says "Settings erased: boot apps cleared. Apps kept." |
 | Open the launcher | The launcher, with whatever the public volume offers |
 
-The confirmation screen erases only after three presses of B. Any other button cancels and writes nothing. In a disk-mode boot the menu leaves out retry, disk mode and the app volume format, because the USB host owns the public volume.
+The confirmation screen has a coral title bar, names the volume in double size and fills one of three boxes for each press. It erases only after three presses of B. A, C, UP or DOWN cancels and writes nothing. In a disk-mode boot the menu leaves out retry, disk mode and the app volume format, because the USB host owns the public volume.
 
 ### Stopping before format and disk mode
 
@@ -279,7 +279,7 @@ The U01 fixture's output is byte-identical to its output before the seam refacto
 
 - identity: the version string and board name;
 - `layout.py` on both images, and growth of at most 96 KiB;
-- every frozen module, and every string constant of the shell and of the S03 to S06 modules it uses, in the ELF, so the frozen code is the tested source. `main.py` has no string constant. The audit checks that the shell's name is linked and S05's boot line is gone;
+- every frozen module, and every string constant of the shell and of the S03 to S06 modules it uses, in the ELF, so the frozen code is the tested source. `main.py` has no string constant. The audit checks that the shell's name is linked and S05's boot line is gone. `zeniba_ui.py` has none either, so the audit looks for the names of all its functions;
 - every main-flash UF2 block in the firmware partition and none in the public or private partitions, with the shell, recovery, disk and boot modules in the flashed bytes;
 - S05's gate: the three `rp2.Flash` block functions call `zd_firmware_access`, the MSC callbacks reach `zd_state`, and `zd_export` checks the boot kind, the FAT mount table, both supervisor slots and the radio;
 - S06's fix: `file_obj_ioctl` stores zero to the file's FATFS pointer after a failed `f_close()`, and S05's does not;
@@ -347,7 +347,7 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 | GPIO 10 reads low with C held after RESET, before the input service starts | Not run |
 | The first frame's time after reset, the worker's 1,000 ms start window and the join starting after the foreground on the real timeline | Host virtual clock only |
 | Registration after `run()` on the badge: core 1 picks up the new registry entry at the next launch | Linked and audited; the C path has not run |
-| Screen legibility of the 26-character lines and wrapped reasons on the panel | Not seen |
+| Screen legibility of the 26-character lines and wrapped reasons on the panel | Not seen in the UI01 layout. [Console design](console-design.md#on-a-badge) lists what to look at |
 | Scan time for 64 packages on QSPI flash, with the launcher open and a worker running | Not measured |
 | Association, DNS and TLS with the trust anchor from `/system/ca.der` | Not run; the fixtures stop at the link state |
 | The S05 disk screen staying up through export, copy and eject | Not run |
