@@ -98,6 +98,10 @@ def _aon_year():
 
 def init():
     _state["inits"] += 1
+    # zb_display_init() lights the panel at BACKLIGHT_DEFAULT, 230, after
+    # every init that leaves the display working (HF6).
+    if _state["display_status"] == 0:
+        _state["backlight"] = 230
     # P08's sync_clock() rule: a timer at 2025 or later is kept; otherwise a
     # valid chip time (status 0, year 2025 or later) is copied into it.
     if _aon_year() >= 2025:
