@@ -44,13 +44,14 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FIXTURES = ("wifi_storage", "wifi_boot", "wifi_network", "wifi_deferred_close")
+FIXTURES = ("wifi_storage", "wifi_boot", "wifi_network", "wifi_deferred_close", "wifi_trial")
 HOST = "zeniba-fixture.test"
 BODY_SHA256 = "ac209b592a5202a8b8c5127367ac3d97113ffea1ec9b60202f27d51e5038862f"
 NETWORKS = {"A": "127.0.0.1", "B": "127.0.0.2"}
 # The synthetic identities of s06_harness.py. Checked against its source.
 SECRETS = ("zeniba-synthetic-a", "synthetic-passphrase-a1", "zeniba-synthetic-b", "synthetic-passphrase-b2",
-           "zeniba-synthetic-c", "zeniba-synthetic-d", "ab" * 32, "synthetic-wrong-key-9")
+           "zeniba-synthetic-c", "zeniba-synthetic-d", "ab" * 32, "synthetic-wrong-key-9",
+           "zeniba-synthetic-e", "synthetic-passphrase-e5")
 
 # name, fixture that must fail, file, [(old, new), ...]
 MUTANTS = (
@@ -98,6 +99,26 @@ MUTANTS = (
     ("an automatic rejoin ignores leave() (HF11)", "wifi_network", "zeniba_net.py",
      [("            elif self._config is not None and not self._left:\n",
        "            elif self._config is not None:\n")]),
+    # SET03
+    ("leave keeps the old DHCP address", "wifi_trial", "zeniba_net_device.py",
+     [("                w.ipconfig(dhcp4=False)\n", "")]),
+    ("a failed trial leaves its credentials in the service", "wifi_trial", "zeniba_wifi.py",
+     [("        # The service left the radio and will not retry (join(once=True)).\n"
+       "        svc.configure(None, _s[\"ca\"])\n",
+       "        # The service left the radio and will not retry (join(once=True)).\n")]),
+    ("a Join & save trial saves when the join fails", "wifi_trial", "zeniba_wifi.py",
+     [("    if svc.link == zn.LINK_UP:\n        if t[\"mode\"] == SAVED:\n",
+       "    if svc.link in (zn.LINK_UP, zn.LINK_FAILED):\n        if t[\"mode\"] == SAVED:\n")]),
+    ("forgetting the live network keeps the link", "wifi_trial", "zeniba_wifi.py",
+     [("        return True, _go_offline(svc)\n", "        return True, 0\n")]),
+    ("cancel_join() leaves the join running", "wifi_trial", "zeniba_wifi.py",
+     [("    try:\n        svc.leave()\n    except Exception:  # noqa: BLE001\n        pass\n"
+       "    svc.configure(None, _s[\"ca\"])\n    svc._set_link(zn.LINK_OFF)\n",
+       "    svc.configure(None, _s[\"ca\"])\n    svc._set_link(zn.LINK_OFF)\n")]),
+    ("status reports the saved selection as the live network", "wifi_trial", "zeniba_wifi.py",
+     [("        out[\"ssid\"] = net\n", "        out[\"ssid\"] = summ[\"selected\"]\n")]),
+    ("a trial keeps its key after it ends", "wifi_trial", "zeniba_wifi.py",
+     [("    t[\"key\"] = None  # the unsaved key lives on only in the service's config\n", "")]),
 )
 
 

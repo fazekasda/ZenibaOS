@@ -36,6 +36,9 @@ class Port:
     def __init__(self):
         self.wlan = network.WLAN(network.STA_IF)
         self._pollers = {}
+        # Radio power saving. Off by default: P08 measures radio servicing
+        # gaps with it off, and HF10 leaves the choice to a later Power menu.
+        self.power_save = False
 
     # -- time ------------------------------------------------------------------
 
@@ -56,12 +59,26 @@ class Port:
     def join(self, config):
         w = self.wlan
         w.active(True)
+        self._apply_pm()
+        w.connect(config["ssid"], config.get("key", ""))
+
+    def _apply_pm(self):
         # Power saving lengthens radio service gaps; P08 measures with it off.
+        w = self.wlan
         try:
-            w.config(pm=w.PM_NONE)
+            w.config(pm=w.PM_POWERSAVE if self.power_save else w.PM_NONE)
         except (AttributeError, ValueError, OSError):
             pass
-        w.connect(config["ssid"], config.get("key", ""))
+
+    def set_power_save(self, on):
+        """Applies at once while the radio is on, and at every join."""
+        self.power_save = bool(on)
+        try:
+            active = self.wlan.active()
+        except (AttributeError, OSError):
+            active = False
+        if active:
+            self._apply_pm()
 
     def leave(self):
         w = self.wlan
@@ -69,12 +86,37 @@ class Port:
             w.disconnect()
         except OSError:
             pass
+        # disconnect() returns before the driver reports the link down, and
+        # lwIP keeps the old DHCP address until a new lease replaces it, so
+        # WLAN.status() can still read 3 (got IP) for the network just left,
+        # or read 3 right after the next association with the old address.
+        # Releasing the lease clears the address at once (lwIP's
+        # dhcp_release_and_stop sets it to 0.0.0.0); starting DHCP again
+        # arms it for the next link up. Only while the radio is on: the
+        # netif does not exist before active(True).
+        try:
+            if w.active():
+                w.ipconfig(dhcp4=False)
+                w.ipconfig(dhcp4=True)
+        except (AttributeError, TypeError, ValueError, OSError):
+            pass
 
     def link_up(self):
         return self.wlan.status() == STAT_GOT_IP
 
     def join_failed(self):
         return self.wlan.status() in STAT_FAILED
+
+    def join_status(self):
+        """The driver's link status: 1 joining, 2 no address yet, 3 up,
+        -1 failed, -2 no network, -3 refused (CYW43_LINK_*)."""
+        return self.wlan.status()
+
+    def rssi(self):
+        return self.wlan.status("rssi")
+
+    def ip(self):
+        return self.wlan.ifconfig()[0]
 
     # -- DNS ---------------------------------------------------------------------
 

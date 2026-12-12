@@ -1837,5 +1837,203 @@ class LinkRecoveryTests(unittest.TestCase):
         self.assertEqual(svc.stats["double_end"], 0)
 
 
+class StatusPort(RadioPort):
+    """RadioPort with the device port's optional reports: the driver's
+    status, signal, address and power saving. `stale` keeps the link up
+    after leave(), as CYW43 does until its link-down event arrives."""
+
+    def __init__(self, script=(), **kw):
+        super().__init__(script, **kw)
+        self.status = 0
+        self.stale = False
+        self.pm = []
+
+    def leave(self):
+        self._call("leave")
+        if not self.stale:
+            self.up = False
+
+    def join_failed(self):
+        return self.status in (-1, -2, -3)
+
+    def join_status(self):
+        return self.status
+
+    def rssi(self):
+        return -61
+
+    def ip(self):
+        return "192.0.2.7"
+
+    def set_power_save(self, on):
+        self.pm.append(on)
+
+
+def status_radio(script=()):
+    port = StatusPort(script)
+    sv = Sup()
+    svc = zn.Service(port, sv)
+    svc.configure({"ssid": "x"}, b"ca")
+    port.up = False
+    return port, sv, svc
+
+
+class SingleAttemptTests(unittest.TestCase):
+    """SET03: join(once=True), the stale-link guard, failure reasons and the
+    reports the settings UI reads."""
+
+    def joins(self, port):
+        return [t for name, t in port.calls if name == "join"]
+
+    def test_failed_single_attempt_is_not_retried(self):
+        for status, failure in ((-3, zn.FAIL_REJECTED), (-2, zn.FAIL_NOT_FOUND), (-1, zn.FAIL_JOIN)):
+            port, sv, svc = status_radio()
+            svc.join(once=True)
+            run(port, svc, 5)
+            port.status = status
+            svc.poll()
+            self.assertEqual(svc.link, zn.LINK_FAILED, status)
+            self.assertEqual(svc.failure, failure, status)
+            self.assertEqual(port.calls[-1][0], "leave", status)
+            port.status = 0
+            run(port, svc, 30000)  # 300 s
+            self.assertEqual(len(self.joins(port)), 1, status)
+            self.assertEqual(svc.stats["retries"], 0, status)
+            self.assertEqual(svc.link, zn.LINK_FAILED, status)
+
+    def test_single_attempt_timeout(self):
+        for status, failure in ((1, zn.FAIL_TIMEOUT), (2, zn.FAIL_NO_ADDRESS)):
+            port, sv, svc = status_radio()
+            port.status = status
+            svc.join(timeout_ms=1000, once=True)
+            run(port, svc, 99)
+            self.assertEqual(svc.link, zn.LINK_JOINING)
+            run(port, svc, 2)
+            self.assertEqual((svc.link, svc.failure), (zn.LINK_FAILED, failure))
+            run(port, svc, 30000)
+            self.assertEqual(len(self.joins(port)), 1)
+        # Without a status report a timeout is a timeout.
+        port, sv, svc = radio()
+        svc.join(timeout_ms=1000, once=True)
+        run(port, svc, 101)
+        self.assertEqual(svc.failure, zn.FAIL_TIMEOUT)
+
+    def test_ordinary_join_failure_still_retried(self):
+        port, sv, svc = status_radio()
+        svc.join()
+        run(port, svc, 2)
+        port.status = -3
+        svc.poll()
+        self.assertEqual(svc.failure, zn.FAIL_REJECTED)
+        port.status = 0
+        run(port, svc, 600)
+        self.assertEqual(len(self.joins(port)), 2)
+        self.assertIsNone(svc.failure, "a new attempt clears the reason")
+
+    def test_successful_single_attempt_retries_after_loss(self):
+        port, sv, svc = status_radio()
+        port.answer = True
+        svc.join(once=True)
+        run(port, svc, 2)
+        self.assertEqual(svc.link, zn.LINK_UP)
+        port.answer = False
+        port.up = False
+        svc.poll()
+        self.assertEqual(svc.link, zn.LINK_LOST)
+        run(port, svc, 501)
+        self.assertEqual(len(self.joins(port)), 2, "the same network is joined again after 5 s")
+        self.assertEqual(svc.stats["retries"], 1)
+
+    def test_stale_link_after_leave_is_not_the_new_join(self):
+        port, sv, svc = status_radio()
+        port.answer = True
+        svc.join()
+        run(port, svc, 2)
+        self.assertEqual(svc.link, zn.LINK_UP)
+        # leave() returns while the driver still reports the old link.
+        port.stale = True
+        port.answer = False
+        svc.leave()
+        svc.configure({"ssid": "y"}, b"ca")
+        svc.join(timeout_ms=2000, once=True)
+        run(port, svc, 100)
+        self.assertEqual(svc.link, zn.LINK_JOINING, "the old network's link does not count")
+        port.up = False  # the driver's link-down event
+        svc.poll()
+        self.assertEqual(svc.link, zn.LINK_JOINING)
+        port.up = True  # the new association
+        svc.poll()
+        self.assertEqual(svc.link, zn.LINK_UP)
+        # A stale link that never drops ends the attempt at its deadline.
+        port, sv, svc = status_radio()
+        port.answer = True
+        svc.join()
+        run(port, svc, 2)
+        port.stale = True
+        port.answer = False
+        svc.leave()
+        svc.join(timeout_ms=1000, once=True)
+        run(port, svc, 101)
+        self.assertEqual((svc.link, svc.failure), (zn.LINK_FAILED, zn.FAIL_TIMEOUT))
+        run(port, svc, 30000)
+        self.assertEqual(len(self.joins(port)), 2)
+
+    def test_first_join_without_leave_accepts_an_up_link(self):
+        # A join that follows no leave() keeps the old behaviour: a port
+        # that reads up is up (boot after a soft reset with the radio on).
+        port, sv, svc = status_radio()
+        port.up = True
+        svc.join()
+        svc.poll()
+        self.assertEqual(svc.link, zn.LINK_UP)
+
+    def test_reports(self):
+        port, sv, svc = status_radio([None] * 100)
+        self.assertEqual(svc.details(), {"rssi": None, "ip": None})
+        self.assertEqual(svc.network(), "x")
+        port.answer = True
+        svc.join()
+        run(port, svc, 2)
+        self.assertEqual(svc.details(), {"rssi": -61, "ip": "192.0.2.7"})
+        self.assertEqual(svc.live_transfers(), 0)
+        t1 = sv.as_worker(svc.open, "https://h.test/a")
+        t2 = sv.as_worker(svc.open, "https://h.test/b")
+        self.assertEqual(svc.live_transfers(), 2)
+        sv.as_worker(t1.close)
+        self.assertEqual(svc.live_transfers(), 1)
+        svc._finish(t2, zn.ERR_LINK, 0)
+        self.assertEqual(svc.live_transfers(), 0)
+        svc.configure(None, b"ca")
+        self.assertIsNone(svc.network())
+        # A port without the optional reports.
+        port, sv, svc = radio()
+        port.answer = True
+        svc.join()
+        run(port, svc, 2)
+        self.assertEqual(svc.details(), {"rssi": None, "ip": None})
+
+    def test_power_save_is_reversible_and_off_by_default(self):
+        port, sv, svc = status_radio()
+        self.assertFalse(svc.power_save)
+        self.assertTrue(svc.set_power_save(True))
+        self.assertFalse(svc.set_power_save(False))
+        self.assertEqual(port.pm, [True, False])
+        port, sv, svc = radio()  # no set_power_save in the port
+        self.assertTrue(svc.set_power_save(True))
+        self.assertTrue(svc.power_save)
+
+    def test_raising_retry_reports_radio(self):
+        port, sv, svc = status_radio()
+        port.answer = True
+        svc.join()
+        run(port, svc, 2)
+        port.answer = False
+        port.up = False
+        svc.poll()
+        port.raise_in = "join"
+        run(port, svc, 501)
+        self.assertEqual((svc.link, svc.failure), (zn.LINK_FAILED, zn.FAIL_RADIO))
+
+
 if __name__ == "__main__":
     unittest.main()

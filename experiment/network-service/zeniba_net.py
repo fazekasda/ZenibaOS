@@ -114,6 +114,17 @@ LINK_NAMES = ("off", "joining", "up", "lost", "failed")
 RETRY_PAUSES_MS = (5000, 15000, 30000, 60000)
 JOIN_TIMEOUT_MS = 30000
 
+# Why the last join ended in LINK_FAILED (Service.failure). The port reports
+# the driver's status; without it a failure is FAIL_TIMEOUT or FAIL_JOIN.
+# FAIL_REJECTED does not prove a wrong key: the driver reports the same
+# status for other refusals during the handshake.
+FAIL_TIMEOUT = "timeout"  # no answer before the join deadline
+FAIL_NOT_FOUND = "not-found"  # no access point with that name answered
+FAIL_REJECTED = "rejected"  # the access point refused the join; the key may be wrong
+FAIL_NO_ADDRESS = "no-address"  # associated, but no address before the deadline
+FAIL_JOIN = "failed"  # the driver reported a failure without a reason
+FAIL_RADIO = "radio"  # the port raised while starting the join
+
 # Limits.
 MAX_TRANSFERS = 2  # total, across instances; each holds one TLS session
 MAX_PER_OWNER = 2
@@ -291,6 +302,17 @@ class Service:
         self._left = False  # leave() or shutdown() since the last join(): no automatic retry
         self._retrying = False  # the current join is an automatic retry
         self._retry_n = 0  # automatic retries since the link was last up
+        # join(once=True) until the link is up: a failure leaves the radio
+        # and is not retried.
+        self._once = False
+        # The port reported the link down since the current join started.
+        # Until then a link that reads up is the previous association, not
+        # this join's (the driver can report the old link and address for a
+        # while after Port.leave() returns).
+        self._seen_down = True
+        self._after_leave = False  # port.leave() ran since the last join started
+        self.failure = None  # FAIL_* of the last join that failed; None once a join starts
+        self.power_save = False  # radio power saving; off unless system code turns it on
         self._config = None
         self._ca = None
         self._transfers = []
@@ -326,29 +348,100 @@ class Service:
         self._config = config
         self._ca = ca_der
 
-    def join(self, timeout_ms=JOIN_TIMEOUT_MS):
+    def join(self, timeout_ms=JOIN_TIMEOUT_MS, once=False):
         """Starts a station association. Returns at once; poll() tracks it.
         Only system code may call this. Running transfers keep their socket
         until poll() sees the link drop. Clears a previous leave(), so a later
-        loss or failure is retried automatically."""
+        loss or failure is retried automatically.
+
+        once: a single attempt. If this join fails or times out, the radio
+        is left and nothing retries it, as after leave(). Once the link has
+        been up, a later loss is retried like any other."""
         if self._config is None:
             raise NetError("not configured")
         self._left = False
         self._retrying = False
         self._retry_n = 0
+        self._once = once
         self._start_join(timeout_ms)
 
     def _start_join(self, timeout_ms):
+        # After a leave, a link that still reads up belongs to the network
+        # just left. Read before port.join(), which in a test port can bring
+        # the link up at once.
+        self._seen_down = not (self._after_leave and self.port.link_up())
+        self._after_leave = False
+        self.failure = None
         self.port.join(self._config)
         self.stats["joins"] += 1
         self._set_link(LINK_JOINING)
         self.join_deadline = self.port.ticks_add(self.port.ticks_ms(), timeout_ms)
+
+    def _failure(self, timed_out):
+        """FAIL_* for a join that is ending now, from the driver's status if
+        the port reports one."""
+        status = None
+        js = getattr(self.port, "join_status", None)
+        if js is not None:
+            try:
+                status = js()
+            except Exception:  # noqa: BLE001 - the reason is optional
+                status = None
+        if status == -3:
+            return FAIL_REJECTED
+        if status == -2:
+            return FAIL_NOT_FOUND
+        if status == -1:
+            return FAIL_JOIN
+        if timed_out:
+            return FAIL_NO_ADDRESS if status == 2 else FAIL_TIMEOUT
+        return FAIL_JOIN
+
+    def network(self):
+        """The SSID the service is configured for (joining, up or being
+        retried), or None. System code only; never log it."""
+        cfg = self._config
+        return None if cfg is None else cfg.get("ssid")
+
+    def details(self):
+        """{"rssi", "ip"} of the association while the link is up, each None
+        when the port cannot tell. Both None while the link is not up."""
+        out = {"rssi": None, "ip": None}
+        if self.link != LINK_UP:
+            return out
+        for name in ("rssi", "ip"):
+            fn = getattr(self.port, name, None)
+            if fn is not None:
+                try:
+                    out[name] = fn()
+                except Exception:  # noqa: BLE001 - optional
+                    pass
+        return out
+
+    def set_power_save(self, on):
+        """Turns radio power saving on or off: now, if the port can, and at
+        every later join. Off by default. Returns the new setting."""
+        self.power_save = bool(on)
+        fn = getattr(self.port, "set_power_save", None)
+        if fn is not None:
+            fn(self.power_save)
+        return self.power_save
+
+    def live_transfers(self):
+        """Transfers that have neither ended nor been closed: what a change
+        of network would interrupt."""
+        with self.lock:
+            return len([t for t in self._transfers if not t.closed and t.phase != END])
 
     def leave(self):
         """Ends the association and stops automatic rejoining until the next
         join(). Keeps the link state and the configuration. Transfers that
         are running end with ERR_LINK at the next poll()."""
         self._left = True
+        self._port_leave()
+
+    def _port_leave(self):
+        self._after_leave = True
         self.port.leave()
 
     def _set_link(self, state):
@@ -360,18 +453,28 @@ class Service:
         port = self.port
         up = port.link_up()
         if self.link == LINK_JOINING:
-            if up:
+            if not up:
+                self._seen_down = True
+            if up and self._seen_down:
                 # Before _set_link(), which restarts link_since.
                 self.join_ms = port.ticks_diff(now, self.link_since)
                 self._retry_n = 0
+                self._once = False
                 self._set_link(LINK_UP)
-            elif port.ticks_diff(self.join_deadline, now) <= 0 or port.join_failed():
-                # A first join leaves the radio. A retry does not, so the
-                # driver's own recovery keeps running until the next retry,
-                # which leaves right before it joins.
-                if not self._retrying:
-                    port.leave()
-                self._set_link(LINK_FAILED)
+            else:
+                timed_out = port.ticks_diff(self.join_deadline, now) <= 0
+                if timed_out or (not up and port.join_failed()):
+                    self.failure = self._failure(timed_out)
+                    # A first join leaves the radio. A retry does not, so the
+                    # driver's own recovery keeps running until the next
+                    # retry, which leaves right before it joins. A single
+                    # attempt (once) is not retried at all.
+                    if not self._retrying:
+                        self._port_leave()
+                    if self._once:
+                        self._once = False
+                        self._left = True
+                    self._set_link(LINK_FAILED)
         elif self.link == LINK_UP:
             if not up:
                 self.stats["link_lost"] += 1
@@ -392,9 +495,10 @@ class Service:
         self.stats["retries"] += 1
         self._retrying = True
         try:
-            self.port.leave()
+            self._port_leave()
             self._start_join(JOIN_TIMEOUT_MS)
         except Exception:  # noqa: BLE001 - the attempt failed, the next pause applies
+            self.failure = FAIL_RADIO
             self.link = LINK_FAILED
             self.link_since = self.port.ticks_ms()
 
@@ -499,7 +603,7 @@ class Service:
             self._finish(t, ERR_SHUTDOWN, 0)
             self._forget(t)
         self._left = True
-        self.port.leave()
+        self._port_leave()
         self._set_link(LINK_OFF)
 
     def active(self):

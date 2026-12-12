@@ -149,11 +149,11 @@ let
         --jobs "$NIX_BUILD_CORES" > test-log 2>&1 || status=$?
       cat test-log
       [ "$status" -eq 0 ]
-      for t in wifi_storage wifi_boot wifi_network wifi_deferred_close; do
+      for t in wifi_storage wifi_boot wifi_network wifi_deferred_close wifi_trial; do
         grep -qx "ok   fixture $t" test-log
       done
       grep -qx 'ok   control wifi_deferred_close on the unpatched port' test-log
-      test "$(grep -c '^ok   mutant ' test-log)" -eq 16
+      test "$(grep -c '^ok   mutant ' test-log)" -eq 23
       test "$(grep -c '^ok   server [AB]: ' test-log)" -ge 9
       grep -qx 's06 host tests: ok' test-log
       runHook postBuild

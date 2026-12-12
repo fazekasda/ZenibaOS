@@ -1,6 +1,6 @@
 # Saved network configuration (S06)
 
-Task S06 of the [V1 plan](v1-implementation-plan.md#2-services-storage-and-recovery) stores the wearer's Wi-Fi settings in one file on the public volume and connects them to the [P07 network service](network-service.md). The file is `zeniba_volumes.WIFI_FILE`, `/system/wifi.json`, which S03 placed and which a computer edits over USB. Python code reads and writes the same file. A save that returns is on flash. A save never disturbs the running association or a transfer. An explicit reconnect applies the saved settings and ends each interrupted transfer with exactly one error.
+Task S06 of the [V1 plan](v1-implementation-plan.md#2-services-storage-and-recovery) stores the wearer's Wi-Fi settings in one file on the public volume and connects them to the [P07 network service](network-service.md). The file is `zeniba_volumes.WIFI_FILE`, `/system/wifi.json`, which S03 placed and which a computer edits over USB. Python code reads and writes the same file. A save that returns is on flash. A save never disturbs the running association or a transfer. An explicit reconnect applies the saved settings and ends each interrupted transfer with exactly one error. Task SET03 added the system calls for the Wi-Fi settings screen: single-attempt trial joins with unsaved credentials, profile edits, disable, forget and status ([Trial joins and status](#trial-joins-and-status)).
 
 The code is [`experiment/netconfig/`](../experiment/netconfig): the module [`zeniba_wifi.py`](../experiment/netconfig/zeniba_wifi.py), the image's [`main.py`](../experiment/netconfig/main.py), the [audit](../experiment/netconfig/audit.py) and the [host fixtures](../experiment/netconfig/test). No badge has run the S06 image. Everything below comes from the sources, the pinned MicroPython tree and host fixtures. The radio in those fixtures is simulated (see [What the fixtures simulate](#what-the-fixtures-simulate)).
 
@@ -192,18 +192,99 @@ Step 2 runs before the join on purpose. Without it a transfer would fail with `E
 
 The P07 rules still hold afterwards. Each transfer ends exactly once (`double_end` stays 0), END is never posted to a stale generation, a replacement instance in the same slot hears nothing of its predecessor's transfers, and the service never sends a request twice. A transfer opened after the reconnect waits in `wait-link` until the new association is up and then runs normally.
 
+## Trial joins and status
+
+Task SET03 adds the calls the Wi-Fi settings screen (SET06) needs. They are module functions for system code on core 0, where the shell and its extensions run. None of them is on the guest facade, and the S06 calls above keep their behaviour: `save()`, `select()` and `forget()` still change only the file, and `reconnect()` still applies the saved settings. Calls that change the network refuse with `WifiError` (state `refused`) when no service is attached or when a guest callback calls them.
+
+### Joining without saving first
+
+`join_network(ssid, key="", save=False, replace=None, discard_malformed=False, timeout_ms=None)` starts one join with credentials that need not be saved and returns `trial()` at once. `poll()`, which the shell already calls beside `svc.poll()`, finishes it.
+
+1. The SSID and key are validated (`ValueError`). With `save=True` the save is planned against the current file before anything else happens. `FullError` comes when four networks are saved, the SSID is new and `replace` names none of them. `ValueError` comes when `replace` is not saved, `MalformedError` for a malformed file without `discard_malformed=True`, and `OSError` when the file cannot be read or the volume is away. Nothing has changed when any of them is raised.
+2. A trial still joining is cancelled. Every live transfer ends once with `ERR_LINK`, detail `LINK_RECONNECT`, as in a reconnect, and the association is left. The service is configured with the trial's credentials and starts a single attempt, `Service.join(timeout_ms, once=True)`.
+3. When the link comes up for this join, with an address:
+   - **Join once** (`save=False`): the phase is `connected` and nothing is written. The badge stays on this network until the next restart, USB disk mode or Sleep, all of which build a new service that `attach()` and `start()` set up from the file. If the access point goes away meanwhile, the service joins it again on the HF11 schedule.
+   - **Join & save** (`save=True`): the network is saved and selected in one write, taking `replace`'s place if that is needed. The phase is `saved`. If that write raises (the volume went away, the file changed into something malformed, a fifth network appeared), the phase is `connected-not-saved` with the reason, the link stays up on the new network and the file is unchanged.
+4. When the attempt fails, times out or the port raises, the phase is `failed` with a `failure` reason. The service has left the radio and does not retry it. The trial's credentials are dropped from the service and the module, and the badge does not fall back to the saved network or any other. The wearer can reconnect explicitly.
+
+`cancel_join()` ends a trial that is still joining: it leaves the radio, drops the credentials and turns the link `off`, with no retry and no fallback. A `reconnect()`, a later `join_network()` or `attach()` of a new service also cancels it. `trial()` returns the current or last trial: `n`, `mode` (`once` or `saved`), `ssid`, `phase` (`joining`, `connected`, `saved`, `connected-not-saved`, `failed`, `cancelled`), `failure`, `hint`, `reason` and `interrupted` (transfers its start ended). It never contains the key.
+
+Failure reasons come from the driver's link status at the moment the join ends:
+
+| `failure` | When | `hint` |
+| --- | --- | --- |
+| `rejected` | CYW43 reported bad authentication (-3) | The network refused the join. The password may be wrong. |
+| `not-found` | No access point with that name (-2) | Network not found. It may be out of range or switched off. |
+| `failed` | The driver reported a failure without a reason (-1) | The join failed. |
+| `no-address` | Associated, but no DHCP address before the deadline (status 2) | Joined, but the network gave no address. |
+| `timeout` | No answer before the deadline | No answer from the network in time. |
+| `radio` | The port raised while starting the join | The radio reported an error. |
+
+`rejected` does not prove a wrong password. The driver reports the same status for other refusals in the handshake, so the hint says only that it may be wrong.
+
+### Changing networks while a link is up
+
+Two driver behaviours could make a trial look successful on the old network. CYW43's `disconnect()` returns before the driver reports the link down, so `WLAN.status()` still reads 3 (up) for a moment afterwards. And lwIP keeps the netif's DHCP address across associations: on the next link-up DHCP asks the new network for the old address, and until it is refused `status()` reads 3 with the old network's address. The pinned `cyw43_tcpip_link_status()` reports 3 whenever the netif's link flag is set and its address is not zero.
+
+Two changes guard against this:
+
+- `zeniba_net_device.Port.leave()` releases the DHCP lease after `disconnect()` (`WLAN.ipconfig(dhcp4=False)`, which runs lwIP's `dhcp_release_and_stop()` and sets the address to 0.0.0.0) and starts DHCP again (`dhcp4=True`) for the next link-up. From then on `status()` reads 2 or less until the new network gives an address. It does this only while the radio is active, because the netif does not exist before `active(True)`.
+- `Service` accepts the link as up for a join that followed a `leave()` only after the port has reported it down at least once since that join started. A link that never drops ends the attempt at its deadline. A first join that followed no `leave()`, such as the boot join, behaves as before.
+
+A trial also requires that the join it started is the service's current one (`stats["joins"]`) and that the service is still configured for the trial's SSID. Anything else that joined in between cancels the trial instead of reporting its link.
+
+### Editing the saved networks
+
+| Call | Effect |
+| --- | --- |
+| `replace(old, ssid, key="", select=True)` | One write: `ssid` takes the place of the saved `old`, selected unless `select` is `False`. With `ssid == old` it only changes the key. |
+| `edit(ssid, new_ssid=None, key=None)` | One write: renames and/or rekeys a saved network. The selection follows a rename. |
+| `rekey(ssid, key)` | `edit(ssid, key=key)` |
+| `forget_network(ssid)` | Forgets one network and applies it: if the service is configured for that network (up, joining or being retried), every live transfer ends, the radio is left and the link goes `off`. Returns `{"summary", "disconnected", "interrupted"}`. |
+| `forget_all(confirm=False)` | Forgets every network after the wearer confirmed: `confirm` must be `True`, otherwise `ValueError` and nothing is written. If the badge is on a network that was saved, it disconnects as above. |
+| `disable()` | Wi-Fi off for good: the file selects no network, then every live transfer ends, the radio is left and the link goes `off`. Returns `{"interrupted", "saved", "reason"}`. |
+
+These refuse a malformed file with `MalformedError` (a `ValueError`), which the settings screen turns into a confirmation. `join_network(..., discard_malformed=True)` replaces the file with a record holding the new network, and `forget_all(True)` replaces it with an empty one. `forget_all()` never overwrites a file it could not read. S06's `save()`, `select()` and `forget()` still replace a malformed file without asking, so that USB-edit recovery and the facade keep working as before.
+
+`disable()` writes only when the file selects a network. A malformed or absent file already boots offline and is left as it is. When the file cannot be read or the volume is away, the radio still goes off, `saved` is `False` and `reason` says why. Selecting `None` with `select()` and then `reconnect()` remains the S06 way to do the same in two steps.
+
+Nothing here falls back to another saved network. After a failed trial, a forgotten live network or `disable()` the link stays `off` or `failed` until the wearer chooses a network.
+
+### Status
+
+`status()` returns what the settings screen shows. It never contains a key.
+
+| Key | Meaning |
+| --- | --- |
+| `link` | The service's link state: `off`, `joining`, `up`, `lost`, `failed` |
+| `ssid` | The network the badge is on, only while the link is `up` |
+| `target` | The network being joined or retried, or whose join failed |
+| `source` | Where that network came from: `saved` (`start()`, `reconnect()` or a saved trial), `once` (a Join once session or a trial that joined but did not save) or `trial` (still joining) |
+| `selected` | The saved selection from the last load or save. It can differ from `ssid` during a Join once session. |
+| `settings` | The file's state (`ok`, `absent`, `malformed`, ...) |
+| `rssi`, `ip` | Signal in dBm (`WLAN.status("rssi")`) and the address, while `up`. `None` when the port cannot tell. |
+| `transfers` | Live transfers a change of network would end (`Service.live_transfers()`), for the switching warning |
+| `failure`, `hint` | While the link is `failed`: the reason and its wearer text, as in the table above |
+| `power_save` | The radio power-saving setting |
+| `trial` | `trial()` |
+
+### Radio power saving
+
+`set_power_save(on)` turns CYW43 power saving (`PM_POWERSAVE`) on or off, at once if the radio is active and at every later join. `power_save()` reads the setting. It is off by default, so every image keeps `PM_NONE` as before, which P08's measurements need. The setting lives in RAM and survives a new service through `attach()`. It is gone after a restart, so the later Power menu decides whether to store it. [HF10](v1-hardware-fixes.md#hf10--ten-hours-on-the-battery-need-less-power) measured the gain at about 0.04 W.
+
 ## For downstream tasks
 
 | Task | Use |
 | --- | --- |
 | U01 launcher and boot | `boot_read()` is already in `main.py`. After the foreground starts: `attach(svc, ca)`, `start()`. In the core 0 loop: `poll()` beside `svc.poll()`. Install `facade()` into the module cache of the instances allowed to change settings. The [U01 shell](launcher.md#boot) does the first three and installs the facade nowhere yet. |
 | U03 settings | `facade()`: `saved()` for the list, `save()`, `select()`, `forget()`, `reconnect()` and `result()`. Show `ValueError` text as is; it never contains the key. On `OSError(ENODEV)` say the disk is in use or unavailable. |
+| SET06 Wi-Fi screen | System code, not the facade ([Trial joins and status](#trial-joins-and-status)). Before a switch, warn when `status()["transfers"]` is not 0. Join once and Join & save are `join_network(ssid, key, save=...)`; watch `trial()` after each `poll()` and offer `cancel_join()` while it is `joining`. On `FullError` ask which network to replace and pass it as `replace`. On `MalformedError` ask before passing `discard_malformed=True`. Show `hint` for a failure and `connected-not-saved` with its reason. Show `ssid` and `selected` separately. Off is `disable()`, Forget is `forget_network()`, Forget all is `forget_all(True)` after a confirmation, edits are `edit()` and `replace()`. Power saving for the Power menu is `set_power_save()`. Show an SSID only on screen, never in the log. |
 | U04 reference worker | Nothing new: open transfers as in P07 and treat an `ERR_LINK` END as a failed attempt, retried at the next scheduled minute. |
 | S05 disk mode | Nothing new: S06 follows S03's contract, which [S05](usb-disk.md#s04-and-s06) keeps. In a disk-mode boot the public volume is `released`, so `boot_read()` reports `unavailable`, saves raise `ENODEV`, and the host's edit is read at the next normal boot after the eject. Before `zeniba_disk.request()` releases the volume, its `stop()` must stop the guests and close public files, which ends any save in progress. S05's `rp2.Flash` gate refuses a leaked writer's late write while the host owns the partition. The S06 close patch stops a failed writer from writing at all. The two are separate task images now; an image that combines them (U01) keeps both. |
 
 ## Host tests
 
-`nix build .#checks.x86_64-linux.netconfig-tests` builds the pinned tree's unix port, with its submodules from the reference build, in the `zeniba-netcfg` variant: the S03 storage variant (VFS, FAT, littlefs) plus sockets and the pinned mbedTLS. It builds the port twice: once unpatched as a control, then with the image's `vfs-fat-close-invalidates.patch`. [`test/run.py`](../experiment/netconfig/test/run.py) runs four fixtures on the patched port against the exact S06, S03, S02 and P07 sources, using the S02 fake `rp2.Flash` with S03's power-cut, refusal and read-failure injection and the S03 harness, whose `boot()` executes the image's `_boot_fat.py`.
+`nix build .#checks.x86_64-linux.netconfig-tests` builds the pinned tree's unix port, with its submodules from the reference build, in the `zeniba-netcfg` variant: the S03 storage variant (VFS, FAT, littlefs) plus sockets and the pinned mbedTLS. It builds the port twice: once unpatched as a control, then with the image's `vfs-fat-close-invalidates.patch`. [`test/run.py`](../experiment/netconfig/test/run.py) runs five fixtures on the patched port against the exact S06, S03, S02 and P07 sources, using the S02 fake `rp2.Flash` with S03's power-cut, refusal and read-failure injection and the S03 harness, whose `boot()` executes the image's `_boot_fat.py`.
 
 ### What the fixtures simulate
 
@@ -257,11 +338,28 @@ The two networks are synthetic identities, `zeniba-synthetic-a` and `zeniba-synt
 9. **Results belong to their operation.** While the simulated radio disconnects, a guest issues another request and reads the results for it and both requests in the current batch. All three are still pending. When the poll returns, both requests in the batch report `("joining", 0, "")`. The new request stays pending until the next poll. A subsequent reconnect with a malformed file reports `refused`. The fixture also checks eviction after four newer operations and `ValueError` for an unknown request number.
 10. **The radio raises during a reconnect.** A worker holds a transfer in its paced pause, and the next `connect()` of the simulated radio raises `OSError(EIO)`. The worker's request reports `("failed", 1, "join raised OSError errno 5")`. Its transfer gets exactly one END (`link`, detail 5), the link is `failed`, and the core 0 loop keeps running with no END repeated. The worker's next request joins. A system `reconnect()` with the same fault raises `WifiError` with `state` `failed` and the same reason. A system retry joins, and a transfer after it completes with the right digest. Before that, with the failure moved 6 s into the past, no automatic retry joins, because the reconnect called `leave()`.
 
+[`wifi_trial.py`](../experiment/netconfig/test/wifi_trial.py) covers [Trial joins and status](#trial-joins-and-status) with the P07 service and the badge port unchanged. Its `network.WLAN` stand-in keeps both driver behaviours described in [Changing networks while a link is up](#changing-networks-while-a-link-is-up): `status()` reads 3 for 40 ms after `disconnect()`, and the netif keeps its address into the next association unless `ipconfig(dhcp4=False)` clears it. Each network has its own address. Transfers resolve a host whose DNS answer never arrives, so they stay live until something ends them, and no server runs. In order:
+
+1. **Status.** Before the join and on the saved network A: `ssid` A, `source` `saved`, A's address, a signal, power saving off (`PM_NONE`), and the live transfer counted.
+2. **Refusals.** From a guest callback `WifiError`, with a bad key `ValueError`; nothing changed.
+3. **Join once with a wrong key.** Returns at once in `joining` with the worker's transfer ended once (`link`, detail 5). It fails as `rejected` with the hint, and the credentials are gone from the service and the module. Status shows the reason, no live network and A still selected. One join attempt, the file byte-identical, and with the link's last change moved 6 s back, no retry and no join of A.
+4. **Not found, timeout, no address.** An unknown network fails as `not-found`. A silent one is still joining at 250 ms and fails as `timeout` at its 300 ms deadline. One that associates without a lease fails as `no-address`. None is retried.
+5. **Cancel.** `cancel_join()` during a 2 s join: `cancelled`, link `off`, no association afterwards, no retry.
+6. **Join once succeeds.** From A to B: connected, `ssid` B, `source` `once`, `selected` still A, B's address and not A's, the file unchanged. After an outage the service joins B again by itself. A new service, as after Sleep, joins the saved network A.
+7. **Join & save.** With a wrong key it fails and writes nothing. With the right key nothing is written before the association, then B is saved and selected with its key. With four networks saved, a fifth without `replace` raises `FullError` before any join. With `replace` the new network takes the old one's place in one save, the same number of flash operations as a plain save. With the volume released during the join the phase is `connected-not-saved` with `save raised OSError errno 19`, and the file is unchanged.
+8. **Malformed file.** `join_network(save=True)`, `replace()`, `edit()` and `forget_network()` raise `MalformedError` with nothing written or joined. With `discard_malformed=True` Join & save replaces the file.
+9. **Edits.** `rekey()` changes only the key. `edit()` renames and rekeys, and the selection follows. A rename onto a saved name is refused. `replace()` swaps networks. None touches the link.
+10. **Forget.** Forgetting another network leaves the link up. Forgetting the live one disconnects, ends its transfer once and is not retried. `forget_all()` without confirmation writes nothing. With it, everything is forgotten and the live network disconnects. It also replaces a malformed file.
+11. **Disable.** Ends the transfer, turns the link off and saves the selection as none. A later `start()` stays off. With the volume away the radio still goes off, and `saved` is `False` with the reason.
+12. **Reconnect and power saving.** A reconnect cancels a running trial and joins the saved network. `set_power_save(True)` configures `PM_POWERSAVE` at once and for the next join, and `False` restores `PM_NONE`.
+
+Every reason, hint and error message is checked for the synthetic SSIDs and keys, and the service ends with no double end and no socket or DNS request open.
+
 The runner then checks the two server logs: every request the fixture announced appears exactly once on the expected network's server and never on the other, the completed ones with the manifest digest and the interrupted ones without a completion, and neither server saw a repeated request. It also scans every fixture's output and both server logs for the synthetic SSIDs and keys.
 
 ### Mutants
 
-`run.py` builds sixteen mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. A pattern that no longer matches exactly once fails the run. `--jobs` runs that many fixtures and mutants at once. Every `wifi_network` run has its own pair of P06 servers.
+`run.py` builds twenty-three mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. A pattern that no longer matches exactly once fails the run. `--jobs` runs that many fixtures and mutants at once. Every `wifi_network` run has its own pair of P06 servers.
 
 | Mutant | Fixture |
 | --- | --- |
@@ -281,6 +379,15 @@ The runner then checks the two server logs: every request the fixture announced 
 | `result(n)` reports the latest operation instead of request `n`'s | `wifi_network` |
 | an exception from the radio escapes the reconnect's recovery | `wifi_network` |
 | the service's automatic rejoin ignores `leave()` (HF11) | `wifi_network` |
+| `Port.leave()` keeps the old DHCP address | `wifi_trial` |
+| a failed trial leaves its credentials in the service | `wifi_trial` |
+| a Join & save trial saves when the join fails | `wifi_trial` |
+| forgetting the live network keeps the link | `wifi_trial` |
+| `cancel_join()` leaves the join running | `wifi_trial` |
+| `status()` reports the saved selection as the live network | `wifi_trial` |
+| a trial keeps its key after it ends | `wifi_trial` |
+
+The service's own SET03 rules (a failed single attempt is not retried, a stale link after `leave()` does not count, the failure reasons, power saving, `live_transfers()` and `details()`) are unit tests in the P07 suite, `SingleAttemptTests` in [`test_service.py`](../experiment/network-service/test/test_service.py). In this fixture the module also drops a failed trial's credentials, so a service that retried would have nothing to join.
 
 The unpatched control run of `wifi_deferred_close` plays the same role for the C patch.
 
@@ -311,6 +418,8 @@ wifi_deferred_close control (unpatched port): ok
   close refused from op 1 and 2: the late close writes 4 sectors and damages the host's files
 mutants: 15 of 15 fail their fixture
 ```
+
+SET03 ran the same check on 12 December 2026 on its branch from `main` at `6f9f523`. `wifi_storage` passed 483 checks, `wifi_boot` 24, `wifi_network` 55 with 9 server-log requests, `wifi_deferred_close` 10 and its control, `wifi_trial` 82, and 23 of 23 mutants failed their fixture. The P07 unit tests, 88 with the nine `SingleAttemptTests`, passed as well.
 
 A save is seven sector writes on the fake, each an erase and a program, or eight when it first promotes `wifi.new`. In every refusal sweep and every whole-operation cut sweep the outcome changes from the old record to the new one exactly once and is never anything else. Cuts 5 and 6 of a plain save fall after the old `wifi.json` was removed and before the rename completed; the reboot finds only `wifi.new` and reads it. Half-done cuts that land on a directory or FAT sector leave a volume S03 reports `corrupt`: four of seven for a plain save, five of eight from `wifi.new` alone.
 
@@ -413,6 +522,9 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 | Power loss during a save on real NOR | Modelled as whole and half-done operations; not observed |
 | A host OS writing `wifi.json` through S05's disk mode | Modelled by a second FAT mount of the raw partition |
 | The patched close on the RP2350 port, and a real finaliser or soft-reset sweep after a failed save | The patched FAT code on the pinned unix port and the audited linked instructions; not run |
+| SET03: `ipconfig(dhcp4=False)` then `dhcp4=True` after `disconnect()` clears the address and the next association gets a fresh lease | Read from the pinned `network_lwip.c` and lwIP's `dhcp_release_and_stop()`; simulated; not run |
+| SET03: the CYW43 status at the end of a failed join (-3 wrong key, -2 no network, 2 no lease), `WLAN.status("rssi")` and `ifconfig()` while up | Simulated; not run |
+| SET03: `PM_POWERSAVE` switched on and off while associated, and its effect on transfers and current | Simulated; HF10 measured the current on a badge with the setting fixed per run |
 
 ## Limitations
 
