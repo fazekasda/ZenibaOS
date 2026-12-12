@@ -146,6 +146,8 @@ let
         ../../firmware/runtime/zeniba_ipc_py.c
         ../lifecycle/c/modzeniba_board.c
         ../network-service/c/modzeniba_net.c
+        # fake_power.py reads the percentage table.
+        ../board-services/src/power_calc.c
       ];
     };
     PYTHONDONTWRITEBYTECODE = 1;
@@ -172,6 +174,9 @@ let
         experiment/launcher/test/fake/_zeniba_board.py=experiment/lifecycle/c/modzeniba_board.c:zb_module_globals_table \
         experiment/launcher/test/fake/_zeniba_net.py=experiment/network-service/c/modzeniba_net.c:zn_module_globals_table \
         > test-log
+      # The power and rear-light stand-ins follow the badge code (SET04).
+      python3 -I experiment/launcher/test/fake_power.py experiment/launcher/test/fake/_zeniba_board.py \
+        experiment/board-services/src/power_calc.c >> test-log
       cat test-log
       for pair in shell:mutants seams:seams_mutants; do
         fixture=''${pair%%:*}

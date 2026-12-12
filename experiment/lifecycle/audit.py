@@ -189,7 +189,8 @@ def main():
     expect(b"zeniba_ipc\0" in blob, "module name zeniba_ipc is in the image")
 
     xr = aud.xrefs(base + ".elf.map")
-    for sym in ("zb_display_init", "zb_input_init", "zb_rtc_init", "zb_input_poll", "zb_display_present"):
+    for sym in ("zb_display_init", "zb_input_init", "zb_rtc_init", "zb_input_poll", "zb_display_present",
+                "zb_power_usb", "zb_power_light", "zb_power_battery", "zb_lights_set", "zb_lights_reset"):
         users = [os.path.basename(u) for u in xr.get(sym, [])[1:]]
         expect(users and all(u == "modzeniba_board.c.o" for u in users),
                "only the binding calls %s (%s)" % (sym, ", ".join(users)))

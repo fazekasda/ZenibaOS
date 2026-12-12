@@ -3,7 +3,8 @@
 // `_zeniba_board`: MicroPython binding of the P02 board services for the
 // P08 lifecycle image. It replaces the vendor `st7789` module and exposes
 // the display (160 x 120 RGB565, pixel doubled), the six buttons, the
-// PCF85063A clock and a memory snapshot.
+// PCF85063A clock, a memory snapshot, and (SET04) USB presence, battery
+// voltage, the raw ambient light reading and the four rear lights.
 //
 // Every board service belongs to the core that initialised it. init() runs
 // on core 0 from system code, so every call here refuses any other core:
@@ -32,13 +33,16 @@
 #include "zb_diag.h"
 #include "zb_display.h"
 #include "zb_input.h"
+#include "zb_power.h"
 #include "zb_rtc.h"
 
 // Hardware stays initialised across a soft reset: the interrupt handlers,
 // the PIO program and the DMA channel are claimed once per power-on. Two
 // things do not: MicroPython disables every pin's edge interrupts and stops
 // every PWM slice, so each init() enables the button edges and starts the
-// backlight again.
+// backlight again. A soft reset also stops the rear lights' PWM slices,
+// which freezes each light at its last output, so each init() turns the
+// lights off if anything left them on PWM.
 static bool board_ready;
 static zb_rtc_status_t rtc_init_status = ZB_RTC_NOT_INITIALIZED;
 static zb_display_status_t display_init_status = ZB_DISPLAY_NOT_INITIALIZED;
@@ -85,6 +89,7 @@ static mp_obj_t zb_py_init(void) {
         zb_display_init();
     }
     zb_input_init();
+    zb_lights_reset();
     // The always-on timer survives a soft reset, so later calls find it kept.
     clock_sync_result = zb_rtc_sync_clock();
     mp_obj_t items[2] = {
@@ -237,6 +242,73 @@ static mp_obj_t zb_py_clock_sync(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zb_py_clock_sync_obj, zb_py_clock_sync);
 
+// usb() -> bool: VBUS_DETECT (GPIO12), True while USB supplies power. It
+// says nothing about a data connection or about charging.
+static mp_obj_t zb_py_usb(void) {
+    require_ready();
+    return mp_obj_new_bool(zb_power_usb());
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zb_py_usb_obj, zb_py_usb);
+
+static void sense_check(zb_sense_status_t st) {
+    if (st == ZB_SENSE_BUSY) {
+        mp_raise_OSError(MP_EBUSY);
+    }
+    if (st != ZB_SENSE_OK) {
+        mp_raise_OSError(MP_EIO);
+    }
+}
+
+// light() -> 0..65535: LIGHT_SENSE (GPIO43, ADC 3), the mean of 8
+// conversions in the scale of machine.ADC.read_u16() and the vendor
+// badge.light_level(). Raw and uncalibrated. OSError(EBUSY) while the ADC
+// is free running or another core changed its channel mid-reading.
+static mp_obj_t zb_py_light(void) {
+    require_ready();
+    uint16_t v = 0;
+    sense_check(zb_power_light(&v));
+    return MP_OBJ_NEW_SMALL_INT(v);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zb_py_light_obj, zb_py_light);
+
+// battery() -> (millivolts, percent): the vendor formula, 2 x 1.1 V x
+// VBAT_SENSE / SENSE_1V1, and the vendor's logistic curve to 0..100. The
+// percentage is an approximation and reads high while USB charges the
+// cell. OSError(EBUSY) as light(); OSError(EIO) on an ADC error or a
+// SENSE_1V1 reading outside its plausible window.
+static mp_obj_t zb_py_battery(void) {
+    require_ready();
+    zb_battery_t b;
+    sense_check(zb_power_battery(&b));
+    mp_obj_t items[2] = {MP_OBJ_NEW_SMALL_INT(b.millivolts), MP_OBJ_NEW_SMALL_INT(b.percent)};
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zb_py_battery_obj, zb_py_battery);
+
+// lights() -> (cl0, cl1, cl2, cl3); lights(level) sets all four;
+// lights(cl0, cl1, cl2, cl3) sets each. Brightness 0..255, all 0 at boot
+// and after every init(). Returns the levels now in effect.
+static mp_obj_t zb_py_lights(size_t n_args, const mp_obj_t *args) {
+    require_ready();
+    if (n_args != 0 && n_args != 1 && n_args != ZB_LIGHTS) {
+        mp_raise_TypeError(MP_ERROR_TEXT("lights() takes 0, 1 or 4 levels"));
+    }
+    uint8_t lv[ZB_LIGHTS];
+    if (n_args) {
+        for (size_t i = 0; i < ZB_LIGHTS; i++) {
+            lv[i] = (uint8_t)arg_int(args[n_args == 1 ? 0 : i], 0, 255);
+        }
+        zb_lights_set(lv);
+    }
+    zb_lights_get(lv);
+    mp_obj_t items[ZB_LIGHTS];
+    for (size_t i = 0; i < ZB_LIGHTS; i++) {
+        items[i] = MP_OBJ_NEW_SMALL_INT(lv[i]);
+    }
+    return mp_obj_new_tuple(ZB_LIGHTS, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zb_py_lights_obj, 0, ZB_LIGHTS, zb_py_lights);
+
 static void put(mp_obj_t dict, qstr key, uint32_t value) {
     mp_obj_dict_store(dict, MP_OBJ_NEW_QSTR(key), mp_obj_new_int_from_uint(value));
 }
@@ -325,6 +397,10 @@ static const mp_rom_map_elem_t zb_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_clock_sync), MP_ROM_PTR(&zb_py_clock_sync_obj) },
     { MP_ROM_QSTR(MP_QSTR_stats), MP_ROM_PTR(&zb_py_stats_obj) },
     { MP_ROM_QSTR(MP_QSTR_mem), MP_ROM_PTR(&zb_py_mem_obj) },
+    { MP_ROM_QSTR(MP_QSTR_usb), MP_ROM_PTR(&zb_py_usb_obj) },
+    { MP_ROM_QSTR(MP_QSTR_light), MP_ROM_PTR(&zb_py_light_obj) },
+    { MP_ROM_QSTR(MP_QSTR_battery), MP_ROM_PTR(&zb_py_battery_obj) },
+    { MP_ROM_QSTR(MP_QSTR_lights), MP_ROM_PTR(&zb_py_lights_obj) },
     { MP_ROM_QSTR(MP_QSTR_rgb), MP_ROM_PTR(&zb_py_rgb_obj) },
     { MP_ROM_QSTR(MP_QSTR_WIDTH), MP_ROM_INT(ZB_LORES_WIDTH) },
     { MP_ROM_QSTR(MP_QSTR_HEIGHT), MP_ROM_INT(ZB_LORES_HEIGHT) },

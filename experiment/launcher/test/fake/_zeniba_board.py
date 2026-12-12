@@ -27,6 +27,14 @@
 # time; None (the default) keeps it equal to the chip time. init() applies
 # P08's sync_clock() rule and stores the result in _state["clock_sync"],
 # which clock_sync() returns: "kept", "copied-from-pcf85063a" or "unset".
+#
+# Power and rear lights (SET04): usb() returns _state["usb"]; light()
+# returns _state["light"]; battery() turns _state["battery_mv"] into
+# (millivolts, percent) with the same 10 mV table as src/power_calc.c.
+# _state["sense_error"] set to an errno (16 EBUSY, 5 EIO) makes light() and
+# battery() raise OSError with it, as the C binding does. lights() takes 0,
+# 1 or 4 levels 0..255 and returns the four in effect; init() turns them off,
+# as zb_lights_reset() does after a soft reset.
 import _zeniba
 
 WIDTH = 160
@@ -46,7 +54,8 @@ def _reset(rtc_status=0, display_status=0, base=(2026, 12, 9, 12, 0, 0), aon=Non
                  base_at=0, aon=_seconds(*base) if aon is None else _seconds(*aon), aon_at=0, texts=[],
                  ops=[], shown=[],
                  frames=[], presses=[], polls=0, backlight=None, rtc_sets=[], set_status=0,
-                 clock_sync="unset")
+                 clock_sync="unset", usb=False, light=1000, battery_mv=3900, sense_error=0,
+                 lights=[0, 0, 0, 0])
 
 
 def _days(y, m, d):
@@ -102,6 +111,7 @@ def _aon_year():
 
 def init():
     _state["inits"] += 1
+    _state["lights"] = [0, 0, 0, 0]
     # zb_display_init() lights the panel at BACKLIGHT_DEFAULT, 230, after
     # every init that leaves the display working (HF6).
     if _state["display_status"] == 0:
@@ -241,3 +251,48 @@ def mem():
 def _frames(who=None, since=0):
     return [f for f in _state["frames"] if f[0] >= since and (who is None or f[1] == who or
                                                              (isinstance(f[1], tuple) and f[1][0] == who))]
+
+
+def usb():
+    return bool(_state["usb"])
+
+
+def _sense():
+    if _state["sense_error"]:
+        raise OSError(_state["sense_error"])
+
+
+def light():
+    _sense()
+    return _state["light"]
+
+
+# src/power_calc.c: the vendor battery_level() curve at 3050..3630 mV.
+_CURVE = (0, 1, 1, 1, 1, 2, 2, 2, 3, 4, 5, 6, 8, 9, 11, 13, 16, 18, 21, 24,
+          27, 30, 33, 36, 39, 42, 45, 48, 51, 53, 56, 59, 61, 63, 66, 68, 70, 72, 74, 76,
+          77, 79, 81, 82, 84, 85, 87, 88, 89, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100)
+
+
+def _percent(mv):
+    if mv <= 3050:
+        return 0
+    i, f = divmod(mv - 3050, 10)
+    if i >= len(_CURVE) - 1:
+        return _CURVE[-1]
+    return (_CURVE[i] * (10 - f) + _CURVE[i + 1] * f + 5) // 10
+
+
+def battery():
+    _sense()
+    mv = _state["battery_mv"]
+    return (mv, _percent(mv))
+
+
+def lights(*levels):
+    if len(levels) not in (0, 1, 4):
+        raise TypeError("lights() takes 0, 1 or 4 levels")
+    for v in levels:
+        _int(v, 0, 255)
+    if levels:
+        _state["lights"] = list(levels) * 4 if len(levels) == 1 else list(levels)
+    return tuple(_state["lights"])

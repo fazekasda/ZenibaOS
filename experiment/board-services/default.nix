@@ -95,6 +95,12 @@ let
           -fno-sanitize-recover=all -Iinclude -Itest/mock src/frame.c test/display_tests.c -lm \
           -o display_tests
         ./display_tests >> test-log
+        # The power service (src/power.c) against its own mocks, and its
+        # arithmetic against the vendor formulas.
+        cc -std=c11 -Wall -Wextra -Werror $opt -fsanitize=address,undefined \
+          -fno-sanitize-recover=all -Iinclude -Itest/mock_power src/power_calc.c test/power_tests.c -lm \
+          -o power_tests
+        ./power_tests >> test-log
       done
       runHook postBuild
     '';
