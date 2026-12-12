@@ -26,7 +26,8 @@ NET_A = ("zeniba-synthetic-a", "synthetic-passphrase-a1")
 NET_B = ("zeniba-synthetic-b", "synthetic-passphrase-b2")
 NET_C = ("zeniba-synthetic-c", "")
 NET_D = ("zeniba-synthetic-d", "ab" * 32)
-SECRETS = (NET_A[0], NET_A[1], NET_B[0], NET_B[1], NET_C[0], NET_D[0], NET_D[1])
+NET_E = ("zeniba-synthetic-e", "synthetic-passphrase-e5")  # SET03 wifi_trial
+SECRETS = (NET_A[0], NET_A[1], NET_B[0], NET_B[1], NET_C[0], NET_D[0], NET_D[1], NET_E[0], NET_E[1])
 
 
 def boot(prepare=None):
