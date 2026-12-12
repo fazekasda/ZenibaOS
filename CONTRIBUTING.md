@@ -74,6 +74,10 @@ The process manager (task U02), the settings and file browser (task U03) and the
 
 The V1 candidate (task U05) freezes all five extensions into the U01 image. `nix build .#tufty2350-v1-candidate` builds it, and `nix flake check` runs `candidate-host-tests`, which walks the wearer workflow from install to repair with every extension attached, and the `tufty2350-v1-candidate` audit. The [V1 qualification](docs/v1-qualification.md) identifies the candidate and lists the open hardware gates, the [V1 bench procedure](docs/v1-bench.md) describes the deferred badge runs, and the [app author guide](docs/author-guide.md) is the reference for writing apps.
 
+### Reusing objects between images
+
+Each Tufty image compiles only what differs from the image it extends. Its `objects` output holds the ccache results of its build, and the next image names them as `objectSeed`. A new image needs one line beside its version string, for example `objectSeed = u01.objects;`. Pick the image whose C sources and board header are closest: a new C name that MicroPython interns changes a generated header that half of the files include, and those are compiled again. The build log ends with ccache's hit rate and the CPU time. `nix build .#<image>.uncached` builds the same image without any cache. The [reference build notes](docs/reference-build.md#shared-objects-between-images) explain the mechanism and its limits.
+
 ### Host test ports and runners
 
 [`experiment/unix-ports.nix`](experiment/unix-ports.nix) builds every configuration of the pinned unix port that the host checks run on, each as one derivation that all its checks share. A check that needs another variant, patch or C module gets its own entry there. Do not change an entry that other checks use.

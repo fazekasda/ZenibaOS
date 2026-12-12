@@ -36,6 +36,7 @@ let
     pname = "tufty2350-zeniba-s06-netconfig";
     MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-s06";
     MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-s06";
+    objectSeed = s03.objects;
 
     passthru = old.passthru // {
       s03 = s03;
