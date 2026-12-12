@@ -18,6 +18,12 @@
 #                     foreground with higher generations and joins the
 #                     network again. If quiesce() fails nothing sleeps.
 #
+# Backlight (HF10, option 1): attach() sets BACKLIGHT_ON, 128 of 255, and
+# every place that lights the panel again restores it. The board boots at
+# 230 (BACKLIGHT_DEFAULT in experiment/board-services/src/display.c, kept
+# for the board test and P08); 128 draws about 51 mA less. Recovery and USB
+# disk mode attach no extension and stay at 230.
+#
 # Software sleep only: the MCU's dormant modes are not used in V1.
 import time
 
@@ -25,7 +31,7 @@ ROW_BLANK = 300
 ROW_SLEEP = 310
 MODE_BLANK = "blank"
 MODE_SLEEP = "sleep"
-BACKLIGHT_ON = 230  # the boot level, BACKLIGHT_DEFAULT in experiment/board-services/src/display.c
+BACKLIGHT_ON = 128  # the shell's level (HF10); the board boots at 230
 SLEEP_POLL_MS = 15  # under the shell's 20 ms slow-hook warning
 
 _sleep = time.sleep_ms  # fixtures replace this
@@ -117,3 +123,7 @@ def attach(sh):
     sh.add_row(ROW_BLANK, "Screen off", blank, "Panel off; apps keep running. Any button wakes.")
     sh.add_row(ROW_SLEEP, "Sleep", sleep, "Stop apps and Wi-Fi. Any button restarts the saved apps.")
     sh.on("step", lambda: slow_poll(sh))
+    # Last, so a failed attach leaves the board's level. Only a display that
+    # started: the shell does not draw on one that failed either.
+    if sh.display_ok:
+        _light(sh, BACKLIGHT_ON)
