@@ -172,7 +172,7 @@ def case_browse():
 
     def present_spy(vsync=False):
         if sh.mode in ("files", "filesdel"):
-            per_frame.append(len(board._state["texts"]))
+            per_frame.append(len(set(o[2] for o in board._state["ops"] if o[0] == "text")))
         return real_present(vsync)
 
     board.text, board.present = text_spy, present_spy

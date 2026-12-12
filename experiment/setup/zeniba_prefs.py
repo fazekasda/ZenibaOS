@@ -18,6 +18,7 @@
 # launches or stops an app: a new selection applies at the next boot or
 # start_defaults().
 import zeniba_settings
+import zeniba_ui as ui
 
 ROW_BOOT = 200
 ROW_CLOCK = 210
@@ -32,15 +33,9 @@ FIELD_SAVE = 2
 # The day goes to 31 in every month; valid_time() refuses what the month
 # does not have.
 RANGES = ((2000, 2099), (1, 12), (1, 31), (0, 23), (0, 59), (0, 59))
-FIELD_COLS = (0, 5, 8, 11, 14, 17)
-FIELD_WIDTH = (4, 2, 2, 2, 2, 2)
-
-LINE = 9
-WHITE = 0xFFFF
-GREY = 0x8410
-YELLOW = 0xFFE0
-RED = 0xF800
-CYAN = 0x07FF
+FIELD_NAMES = ("Year", "Month", "Day", "Hour", "Minute", "Second")
+# Where each field is drawn at twice the font size: the date above the time.
+FIELD_XY = ((20, 27), (80, 27), (116, 27), (32, 53), (68, 53), (104, 53))
 
 A = 0x10
 B = 0x08
@@ -126,26 +121,34 @@ class BootScreen:
                     _start(self.opts[1], self.sel["worker"])]
         self.row = FIELD_FG
         self.message = ""
+        self.good = False  # message reports a success
 
     def values(self):
         return self.opts[0][self.idx[0]], self.opts[1][self.idx[1]]
 
     def draw(self, sh):
-        sh.clear()
-        sh.text(2, 1, "BOOT APPS", CYAN)
+        ui.screen(sh, "BOOT APPS", ui.position(self.row, 3))
+        ui.status(sh, "Started at each boot")
         fg, wk = self.values()
-        rows = ("FG: " + _name(fg, "none"), "WK: " + _name(wk, "none (slot free)"), "Save")
-        y = 13
-        for i, label in enumerate(rows):
-            mark = ">" if i == self.row else " "
-            sh.text(2, y, (mark + label)[:26], YELLOW if i == self.row else WHITE)
-            y += LINE
+        y = ui.BODY_Y + 1
+        for i, label in enumerate(("FG: " + _name(fg, "none"), "WK: " + _name(wk, "none (slot free)"), "Save")):
+            ui.row(sh, y, label, selected=i == self.row)
+            y += ui.ROW
         s = self.sel
-        y = sh.lines(y + 4, "Saved: FG %s, WK %s" % (_name(s["foreground"], "none"), _name(s["worker"], "none")),
-                     GREY, 2)
-        sh.lines(y, "UP/DOWN move. A/B change. A on Save saves. HOME leaves.", GREY, 3)
+        # One line each, two for a long name while no message needs the room.
+        y += 4
+        for tag, key in (("FG", "foreground"), ("WK", "worker")):
+            v = _name(s[key], "none")
+            if self.message:
+                v = ui.name_lines(v, 1, ui.COLS - 10)[0]
+            y = ui.name(sh, y, "Saved %s: %s" % (tag, v))
         if self.message:
-            sh.lines(120 - 2 * LINE, self.message, YELLOW if not self.message.startswith("Not") else RED, 2)
+            ui.message(sh, self.message, self.good, 3, ui.KEYS_Y - 1)
+        else:
+            # What the key strip does not say.
+            ui.paragraph(sh, ui.DETAIL_Y, "Up/Down: move to Save\nC/HOME: exit without Save")
+        ui.keys(sh, (("A", "SAVE"), ("B", "SAVE"), ("C", "BACK")) if self.row == FIELD_SAVE
+                else (("A", "NEXT"), ("B", "PREV"), ("C", "BACK")))
         sh.present()
 
     def key(self, sh, keys):
@@ -167,14 +170,14 @@ class BootScreen:
         try:
             written, self.sel = save_selection(fg, wk)
         except (OSError, ValueError) as e:
-            self.message = "Not saved: %r" % (e,)
+            self.message, self.good = "Not saved: %r" % (e,), False
             sh.log("boot apps not saved: %r" % (e,))
             return False
         if written:
-            self.message = "Saved; applies at the next boot."
+            self.message, self.good = "Saved; applies at the next boot.", True
             sh.log("boot apps saved foreground=%r worker=%r" % (fg, wk))
         else:
-            self.message = "Unchanged; nothing written."
+            self.message, self.good = "Unchanged; nothing written.", True
         return written
 
 
@@ -227,6 +230,7 @@ class ClockScreen:
         self.t = [2026, 1, 1, 0, 0, 0]
         self.cur = 0
         self.message = ""
+        self.good = False  # message reports a success
 
     def open(self, board):
         try:
@@ -236,17 +240,29 @@ class ClockScreen:
             self.t = [2026, 1, 1, 0, 0, 0]
         self.cur = 0
         self.message = ""
+        self.good = False  # message reports a success
 
     def draw(self, sh):
-        sh.clear()
-        sh.text(2, 1, "SET CLOCK", CYAN)
-        sh.text(2, 16, time_text(self.t), WHITE, 1)
-        mark = " " * FIELD_COLS[self.cur] + "^" * FIELD_WIDTH[self.cur]
-        sh.text(2, 16 + LINE, mark, YELLOW)
-        sh.lines(16 + 3 * LINE, "UP/DOWN change. A next; A on seconds sets the clock. B back. HOME leaves.",
-                 GREY, 4)
+        ui.screen(sh, "SET CLOCK", ui.position(self.cur, 6))
+        ui.status(sh, FIELD_NAMES[self.cur], "%d-%d" % RANGES[self.cur])
+        for x, y, s in ((68, 27, "-"), (104, 27, "-"), (56, 53, ":"), (92, 53, ":")):
+            sh.text(x, y, s, ui.SOFT, 2)
+        for i, v in enumerate(self.t):
+            s = "%04d" % v if i == 0 else "%02d" % v
+            x, y = FIELD_XY[i]
+            if i == self.cur:
+                # The bar and the rule under it: the cursor without colour.
+                sh.fill(x - 2, y - 2, len(s) * 12 + 2, 18, ui.FOCUS)
+                sh.fill(x - 2, y + 17, len(s) * 12 + 2, 2, ui.KEY)
+            sh.text(x, y, s, ui.INK if i == self.cur else ui.TEXT, 2)
         if self.message:
-            sh.lines(120 - 3 * LINE, self.message, RED if "not" in self.message else YELLOW, 3)
+            ui.message(sh, self.message, self.good, 3, ui.KEYS_Y - 1)
+        else:
+            # What the key strip does not say.
+            ui.paragraph(sh, ui.DETAIL_Y, "Up/Down: change the value\n" + (
+                "HOME: exit without setting" if self.cur == 5 else "A on Second sets the clock"))
+        ui.keys(sh, (("A", "SET" if self.cur == 5 else "NEXT"), ("B", "PREV" if self.cur else "EXIT"),
+                     ("HOME", "EXIT")))
         sh.present()
 
     def key(self, sh, keys):
@@ -262,7 +278,8 @@ class ClockScreen:
                 self.cur += 1
                 return
             why = set_clock(sh.board, tuple(self.t))
-            if why is None:
+            self.good = why is None
+            if self.good:
                 self.message = "Clock set to %s." % time_text(self.t)
                 sh.log("clock set to " + time_text(self.t))
             else:

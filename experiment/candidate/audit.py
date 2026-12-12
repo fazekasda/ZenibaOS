@@ -50,7 +50,7 @@ APPS = ("apps/clock/main.py", "apps/minutely/app.json", "apps/minutely/worker.py
 # The digests docs/v1-qualification.md records; a change to apps/ must
 # update both, or the audit fails.
 APP_SHA256 = {
-    "apps/clock/main.py": "a378fa3dd43935f4b81d04ac3ba978a7e07672d5dd936b667e566d3743095970",
+    "apps/clock/main.py": "8e83016482a8d1eff621177b20e98a4db91e62038adbbde457da202244020842",
     "apps/minutely/app.json": "c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e",
     "apps/minutely/worker.py": "bbf000f32a01fb0b568fbba94eff17700c275165da6485914cb186b21341252c",
 }
@@ -124,6 +124,7 @@ def main():
     p.add_argument("--p07-audit", required=True)
     p.add_argument("--s05-audit", required=True)
     p.add_argument("--shell", required=True, help="experiment/launcher/zeniba_shell.py")
+    p.add_argument("--ui", required=True, help="experiment/launcher/zeniba_ui.py")
     p.add_argument("--modules", nargs=5, required=True, help="the five extension sources")
     p.add_argument("--apps", nargs=3, required=True, help="the reference app files, in APPS order")
     p.add_argument("--p08", nargs=3, required=True, help="zeniba_p08.py, zeniba_p08_apps.py, zeniba_p08_trace.py")
@@ -172,7 +173,7 @@ def main():
     m = re.search(r"^EXTENSIONS = \(([^)]*)\)", shell_src, re.M)
     names = tuple(re.findall(r'"([a-z_]+)"', m.group(1))) if m else ()
     expect(names == EXT, "the shell's EXTENSIONS are the five V1 extensions (%r)" % (names,))
-    for name in EXT + ("zeniba_shell",):
+    for name in EXT + ("zeniba_shell", "zeniba_ui"):
         expect(name.encode() + b".py\0" in blob, "frozen module %s.py" % name)
     # The P08 gate is still frozen, so the bench can repeat it on this image.
     for path in list(a.modules) + [a.shell] + list(a.p08):
@@ -183,7 +184,7 @@ def main():
     # Every character the shell and extensions draw, and every package or
     # manifest name the S04 fixture uses, must be displayable by the font.
     drawn = []
-    for path in [a.shell] + list(a.modules):
+    for path in [a.shell, a.ui] + list(a.modules):
         drawn += drawn_constants(path)
     labels = fixture_labels(a.labels)
     skipped = [l for l in labels if not l.isascii()]

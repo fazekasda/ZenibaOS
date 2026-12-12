@@ -20,6 +20,7 @@ writes nothing. The cursor starts on the saved choice, compared without
 regard to case, so a saved default in different case still shows as
 saved. UP/DOWN move between rows, A and B step a choice forward and
 back, and A or B on Save saves. HOME or C leaves without saving.
+The saved pair stays on screen under the rows, one line for each name.
 
 Saving goes through `zeniba_settings.save()`, the selection's only
 writer, storing package ids. `/zeniba/selection.json` stays
@@ -35,6 +36,9 @@ It opens with the RTC's current time when the board reports one, or a
 fresh default of 2026-01-01 00:00:00. UP/DOWN change the field under the
 cursor within its range, A moves right and on the seconds sets the
 clock, B moves left and on the year leaves. HOME leaves without setting.
+The key strip says `PREV` where B moves left and `EXIT` where a key
+leaves. The result is blue only when `rtc_set()` succeeded; an invalid
+time, an RTC status and an `OSError` are all coral.
 
 The year range is 2000 to 2099; the other fields are a real month day,
 hour 0-23, minute and second 0-59, and `valid_time()` refuses a day the
@@ -49,8 +53,10 @@ read, so a clock set here works for HTTPS at once.
 
 Row 220 opens a read-only view of `/system`. A folder lists folders
 first, then files with their sizes, the names sorted without regard to
-case. Pages of 10 rows fit the 160 x 120 panel, with a `page/total`
-footer. UP/DOWN move, A opens a folder (".." goes up), C goes up, HOME
+case. Pages of 7 rows fit the 160 x 120 panel. The status line shows the
+path, cut at its start when it is long, and `Page n/m`; the masthead
+counts the entries. A selected name too long for its row is written out
+below the list. UP/DOWN move, A opens a folder (".." goes up), C goes up, HOME
 leaves. A on a file only says "Read-only"; nothing in the browser
 writes.
 
@@ -70,6 +76,15 @@ B on a folder directly under `/system/apps` opens the delete
 confirmation, which lists what `affected()` reports: the slots,
 generations and reasons the stop would touch. A deletes; B, C or HOME
 keeps the package, and cancel writes nothing.
+
+Each affected instance has its own line with its `#generation` at the
+right edge, and a worker's owner is on up to two lines below it, so a
+long name never pushes a generation out. A package that can run has a
+folder name of at most 51 bytes, but B deletes any folder here, and FAT
+allows 255 characters. The target gets three lines. A name that needs
+more keeps its start and its end around `<...>`, which no FAT name can
+contain, so two names that differ only at the end still look different.
+Two names that differ only in the hidden middle do not.
 
 `delete_package()` runs in a fixed order: refuse while `busy()`; refuse
 a package nested deeper than the depth limit, `DEPTH_MAX` (8) levels,
@@ -136,7 +151,7 @@ The mutants each remove one behavior and must fail a designated check:
 | an invalid time reaches the RTC | the `valid_time()` guard | never reaches rtc_set |
 | an unchanged choice writes anyway | the `unchanged()` guard | saving an unchanged choice writes nothing |
 | the worker selector is not saved | saving the new worker | the boot log shows the saved pair |
-| pages taller than the panel | `PAGE = 10` (13 instead) | inside the 160 x 120 panel |
+| pages taller than the panel | `PAGE = 7` (13 instead) | inside the 160 x 120 panel |
 | delete without stopping the package | the `stop_package()` call | both slots are free after the delete |
 | delete not refused while busy | the `busy()` guard | refused while busy |
 | deletion without busy_begin | the `busy_begin()` call | no launch can start |

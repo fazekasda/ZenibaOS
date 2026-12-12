@@ -31,7 +31,7 @@ FIRMWARE_END = 0x10200000
 TAG = "u02"
 NAME = "zenibaos-u02-procman"
 BOARD = b"Pimoroni Tufty 2350 (ZenibaOS U02 procman)"
-FROZEN = ("zeniba_procman.py", "zeniba_shell.py")
+FROZEN = ("zeniba_procman.py", "zeniba_shell.py", "zeniba_ui.py")
 # Functions allowed to differ in size from U01. Must stay empty.
 ALLOW = ()
 GROWTH_MAX = 64 * 1024

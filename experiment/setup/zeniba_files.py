@@ -14,6 +14,7 @@ import os
 
 import zeniba_packages
 import zeniba_settings
+import zeniba_ui as ui
 import zeniba_volumes as zv
 
 ROW_FILES = 220
@@ -24,17 +25,7 @@ APPS = zv.APPS_DIR
 S_IFDIR = 0x4000
 ENTRIES_MAX = 64
 DEPTH_MAX = 8
-PAGE = 10
-COLS = 26
-LINE = 9
-TOP = 11
-FOOT = 120 - LINE
-
-WHITE = 0xFFFF
-GREY = 0x8410
-YELLOW = 0xFFE0
-RED = 0xF800
-CYAN = 0x07FF
+PAGE = 7
 
 A = 0x10
 B = 0x08
@@ -87,15 +78,18 @@ def size_text(n):
     return "%dK" % ((n + 1023) // 1024)
 
 
+def full_name(e):
+    return label(e[0]) + "/" if e[1] and e[0] != b".." else label(e[0])
+
+
 def entry_text(e, mark):
-    """One list line of at most COLS characters: mark, name, size."""
-    name, is_dir, size = e[0], e[1], e[2]
-    text = label(name) + "/" if is_dir and name != b".." else label(name)
-    right = "" if is_dir else size_text(size)
-    room = COLS - len(mark) - len(right) - (1 if right else 0)
-    s = mark + text[:room]
+    """One list line of at most ui.COLS characters: mark, name, size."""
+    text = full_name(e)
+    right = "" if e[1] else size_text(e[2])
+    room = ui.COLS - len(mark) - len(right) - (1 if right else 0)
+    s = mark + ui.clip(text, room)
     if right:
-        s = s + " " * (COLS - len(s) - len(right)) + right
+        s = s + " " * (ui.COLS - len(s) - len(right)) + right
     return s
 
 
@@ -110,11 +104,13 @@ class FilesScreen:
         self.entries = []
         self.sel = 0
         self.message = ""
+        self.good = False  # message reports a success
 
     def load(self, path):
         self.path = path
         self.sel = 0
         self.message = ""
+        self.good = False
         try:
             self.entries = list_dir(path)
         except Exception as e:  # noqa: BLE001
@@ -129,25 +125,55 @@ class FilesScreen:
         self.load(self.path[:self.path.rfind("/")])
 
     def draw(self, sh):
-        sh.clear()
-        title = self.path if len(self.path) <= COLS else "..." + self.path[-(COLS - 3):]
-        sh.text(2, 1, title, CYAN)
+        n = len(self.entries)
+        pages = max(1, (n + PAGE - 1) // PAGE)
+        ui.screen(sh, "FILES", ui.position(self.sel, n))
+        page = "%d/%d" % (self.sel // PAGE + 1, pages)
+        ui.status(sh, ui.tail(self.path, ui.COLS - 6 - len(page)), "PAGE " + page)
         top = (self.sel // PAGE) * PAGE
-        y = TOP
-        for i in range(top, min(len(self.entries), top + PAGE)):
-            mark = ">" if i == self.sel else " "
-            sh.text(2, y, entry_text(self.entries[i], mark), YELLOW if i == self.sel else WHITE)
-            y += LINE
-        pages = max(1, (len(self.entries) + PAGE - 1) // PAGE)
-        foot = self.message or "%d/%d A:open B:delete" % (top // PAGE + 1, pages)
-        sh.text(2, FOOT, foot[:COLS], RED if self.message else GREY)
+        y = ui.BODY_Y
+        for i in range(top, min(n, top + PAGE)):
+            here = i == self.sel
+            if here:
+                sh.fill(0, y, ui.W, ui.BAR, ui.FOCUS)
+            sh.text(ui.X, y + 1, entry_text(self.entries[i], ">" if here else " "),
+                    ui.INK if here else ui.SOFT if self.entries[i][1] else ui.TEXT)
+            y += ui.ROW
+        if self.message:
+            ui.message(sh, self.message, self.good, bottom=ui.KEYS_Y - 1)
+        elif n and len(full_name(self.entries[self.sel])) > ui.COLS - 7:
+            # A name the row may have cut.
+            ui.name(sh, ui.DETAIL_Y, full_name(self.entries[self.sel]))
+        ui.keys(sh, self.actions())
         sh.present()
+
+    def actions(self):
+        """The keys that act on the selected entry; A on a file and B on
+        anything but an app folder are refused, so neither is offered."""
+        name, is_dir, _size, readable = self.entries[self.sel] if self.entries else (b"", False, 0, False)
+        out = []
+        if is_dir and readable:
+            out.append(("A", "UP" if name == b".." else "OPEN"))
+        if self.app_folder() and readable:
+            out.append(("B", "DELETE"))
+        out.append(("C", "BACK" if self.path == ROOT else "UP"))
+        if len(out) < 3:
+            out.append(("HOME", "BACK"))
+        return out
+
+    def app_folder(self):
+        """True if the selected entry is a folder directly under APPS."""
+        if not self.entries:
+            return False
+        name, is_dir = self.entries[self.sel][:2]
+        return self.path == APPS and is_dir and name != b".."
 
     def key(self, sh, keys):
         if keys & HOME:
             return sh.open_launcher("")
         if keys & C:
             return self.up(sh)
+        self.good = False  # every key below clears or replaces the message
         n = len(self.entries)
         if not n:
             return
@@ -168,8 +194,8 @@ class FilesScreen:
                 return self.load(self.path + "/" + label(name))
             self.message = "Read-only"
         elif keys & B:
-            name, is_dir, _size, readable = self.entries[self.sel]
-            if self.path == APPS and is_dir and name != b"..":
+            name, readable = self.entries[self.sel][0], self.entries[self.sel][3]
+            if self.app_folder():
                 if readable:
                     return ask_delete(sh, label(name))
                 self.message = "Name not readable"
@@ -273,21 +299,34 @@ class DeleteScreen:
         self.message = ""
 
     def draw(self, sh):
-        sh.clear()
-        sh.text(2, 1, ("Delete %s?" % self.pkg_id)[:COLS], YELLOW)
-        y = 13
-        if self.affected:
-            sh.text(2, y, "Stops first:", WHITE)
-            y += LINE
-            for _slot, gen, why in self.affected[:4]:
-                sh.text(2, y, ("  %s #%d" % (why, gen))[:COLS], WHITE)
-                y += LINE
+        ui.screen(sh, "DELETE?", rail=ui.DANGER)
+        # Any folder can be deleted, so the name can be longer than the 51
+        # bytes a package may have, up to FAT's 255 characters: large if it
+        # fits, else on up to three lines that keep its start and its end.
+        if len(self.pkg_id) * 2 <= ui.COLS:
+            sh.text(ui.X, 18, self.pkg_id, ui.DANGER, 2)
+            y = 38
         else:
-            sh.text(2, y, "Nothing of it is running.", GREY)
-            y += LINE
-        sh.lines(y + 4, "A: delete. B: keep it.", GREY, 2)
+            y = ui.name(sh, 14, "apps/%s" % self.pkg_id, ui.DANGER, 3) + 2
+        if self.affected:
+            sh.text(ui.X, y, "Stops first:", ui.KEY)
+            y += 9
+            # At most a foreground and a worker. The instance number has its
+            # own column; a worker's owner goes below, on up to two lines.
+            for _slot, gen, why in self.affected:
+                why, _sep, owner = why.partition(" owned by ")
+                ui.status(sh, why + " owned by" if owner else why, "#%d" % gen, y - 1, ui.TEXT)
+                y += ui.LINE
+                if owner:
+                    y = ui.name(sh, y, owner)
+        else:
+            sh.text(ui.X, y, "Nothing of it is running.", ui.SOFT)
+            y += 10
         if self.message:
-            sh.lines(FOOT - LINE, self.message, RED, 2)
+            ui.message(sh, self.message, bottom=ui.KEYS_Y - 1)
+        else:
+            ui.paragraph(sh, ui.DETAIL_Y, "Deletes the app folder and everything in it.")
+        ui.keys(sh, (("A", "DELETE"), ("B", "KEEP"), ("C", "KEEP")), danger="A")
         sh.present()
 
     def key(self, sh, keys):
@@ -296,11 +335,11 @@ class DeleteScreen:
             if why is None:
                 sh.log("deleted package %s" % self.pkg_id)
                 _FILES.load(APPS)
-                return sh.open_launcher("Deleted %s" % self.pkg_id)
+                return sh.open_launcher("Deleted %s" % self.pkg_id, True)
             self.message = why
             sh.log("delete of %s refused: %s" % (self.pkg_id, why))
         elif keys & (B | C | HOME):
-            _FILES.message = "Kept"
+            _FILES.message, _FILES.good = "Kept", True
             sh.open_screen(MODE_FILES)
 
 

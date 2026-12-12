@@ -30,7 +30,7 @@ An ordinary boot runs in this order:
 5. The foreground launches. If it starts, it owns the display and the buttons. If it is missing or its `start()` raises, the launcher opens with the reason.
 6. Only now does the network start: `_zeniba_net.init()`, the P07 service with the badge port, `zeniba_wifi.attach(svc, trust)` and `zeniba_wifi.start()`. `start()` returns at once, and the system loop polls the service and `zeniba_wifi.poll()` from then on. Association therefore never delays the first frame.
 
-With no saved foreground the launcher opens with "No default app is chosen yet". With a saved worker and no usable foreground, the worker starts and the launcher opens.
+With no saved foreground the launcher opens with "No default app set." With a saved worker and no usable foreground, the worker starts and the launcher opens.
 
 The trust anchor for HTTPS is `/system/ca.der`, a DER certificate of at most 4,096 bytes on the public volume, read once when the network starts. Without it the service still joins, and HTTPS transfers fail certificate validation. S06 left the anchor's location to later tasks. This is U01's choice so a wearer can install one over USB. Neither U03 nor U04 moved it, so `/system/ca.der` is the trust anchor for V1.
 
@@ -53,9 +53,9 @@ The line number is the innermost traceback line the adapter reports. A worker th
 
 ## Screens
 
-The panel shows 160 × 120 pixels doubled, about 26 characters by 13 lines.
+The panel shows 160 × 120 pixels doubled, 26 characters in a line. Every screen is drawn with [`zeniba_ui.py`](../experiment/launcher/zeniba_ui.py), a module without imports or state that is frozen beside the shell, so recovery and USB disk mode have it too. [Console design](console-design.md) describes the layout, the colours and the preview.
 
-**Launcher.** The first line shows the worker in the slot and the link state. A reason, if any, follows in yellow. Then one row per package from `zeniba_packages.scan()`, in listing order, then the rows from `add_row()` by order: any extension rows below 900, "USB disk mode" (900) and "Storage and recovery" (910). Each package row ends with its tag: `FG` (foreground can launch), `WK` (worker can launch), `FG+WK` or `!`. The selected row's detail is at the bottom. For a usable package it says which buttons start which program. For any other it gives the S04 status and reason, for example `incompatible: needs a 296x128 mono1 display; this badge has 160x120 rgb565`. A character outside printable ASCII draws as one `?`, so `café` reads `caf?`, one cell per character. Apps that draw through `_zeniba_board.text` themselves are not covered by this mapping.
+**Launcher.** The title bar counts the rows. The line under it shows the worker in the slot (`Worker:`) and the link state (`Net:`), shortened to `N:` and `W:` when the line is full. The reason the launcher opened, if any, follows in amber, or on a blue band when it reports a success such as a format or a delete. After a Home press the title says "ZenibaOS Home" instead, and the list keeps the row. Then one row per package from `zeniba_packages.scan()`, in listing order, then the rows from `add_row()` by order: any extension rows below 900, "USB disk mode" (900) and "Storage and recovery" (910). Each package row ends with its tag: `FG` (foreground can launch), `WK` (worker can launch), `FG+WK` or `!`. The selected row is a cyan bar that starts with `>`, and its detail is below the list. For a usable package it says what the package holds and its folder. The key strip at the bottom names the buttons that do something for that row, and shows a dim `B BUSY` while a worker holds the slot. For any other it gives the S04 status and reason, for example `incompatible: needs a 296x128 mono1 display; this badge has 160x120 rgb565`. A character outside printable ASCII draws as one `?`, so `café` reads `caf?`, one cell per character. Apps that draw through `_zeniba_board.text` themselves are not covered by this mapping.
 
 A rescan (C, Home, the return from an app, recovery or an extension screen) keeps the selected row: the shell finds it again by its package folder name or by its `add_row()` registration, so a delete from Files leaves Files selected. If the selected package is gone, the row number stays, or the first row if the list got shorter. Recovery has its own selection; leaving it, the launcher selects the row it was left on.
 
@@ -72,13 +72,13 @@ B on a package while a worker runs shows "Worker slot busy". Stopping a worker i
 
 | Item | Action |
 | --- | --- |
-| Retry the app volume | `zeniba_recovery.retry()`. On success the launcher opens. |
+| Retry the app volume | `zeniba_recovery.retry()`. On success the launcher opens with "App volume mounted." |
 | USB disk mode | The [stop](#stopping-before-format-and-disk-mode), then `zeniba_disk.request()` |
-| Format the app volume | A confirmation screen, the [stop](#stopping-before-format-and-disk-mode), then `zeniba_recovery.format_public()`. Private settings are kept. The launcher then says "Formatted. Copy apps over USB disk mode." |
-| Format settings volume | A confirmation screen, then `zeniba_recovery.format_private()`. The private volume holds only the boot selection. The launcher then says "Settings erased: boot apps cleared. Apps kept." |
+| Format the app volume | A confirmation screen, the [stop](#stopping-before-format-and-disk-mode), then `zeniba_recovery.format_public()`. Private settings are kept. The launcher then says "Formatted. Copy apps over USB disk mode." If it fails, recovery opens again with "App volume format failed" and the state. |
+| Format settings volume | A confirmation screen, then `zeniba_recovery.format_private()`. The private volume holds only the boot selection. The launcher then says "Settings erased: boot apps cleared. Apps kept.", or recovery says "Settings erased" if the app volume is still unusable. If the format fails, recovery opens again with "Settings format failed" and the state. Until UI01 a failed one opened the launcher and claimed success. |
 | Open the launcher | The launcher, with whatever the public volume offers |
 
-The confirmation screen erases only after three presses of B. Any other button cancels and writes nothing. In a disk-mode boot the menu leaves out retry, disk mode and the app volume format, because the USB host owns the public volume.
+The confirmation screen has a coral title bar, names the volume in double size and fills one of three boxes for each press. It erases only after three presses of B. A, C, UP or DOWN cancels and writes nothing. In a disk-mode boot the menu leaves out retry, disk mode and the app volume format, because the USB host owns the public volume.
 
 ### Stopping before format and disk mode
 
@@ -132,6 +132,7 @@ Every hook, row action and screen method runs on the shell's loop on core 0, bet
 | Call | What it does |
 | --- | --- |
 | `add_row(order, label, action, detail="")` | A launcher row after the packages. Rows sort by `order`, then by registration. A or B on the row calls `action(shell, keys)`. `detail` is a string or `detail(shell)`, shown at the bottom. An action that raises leaves "`label` failed" on the launcher. |
+| `say(text, good=False)` | Sets the message the launcher and recovery show. It is drawn as an error unless `good` says that it reports a success. `open_launcher(why, good=False)` takes the same flag for its reason. |
 | `add_screen(mode, screen)` | A screen for `shell.mode == mode`. The shell calls `screen.draw(shell)` when `shell.dirty` is set and `screen.key(shell, keys)` for every press, with HOME as bit `0x20`. `open_screen(mode)` shows it. A screen that raises returns the wearer to the launcher with the reason. The modes `app`, `launcher`, `recovery`, `confirm` and `disk` are the shell's own. |
 | `on(event, fn)` | Adds a hook. The events are below. |
 | `procs` | `{FG: Proc or None, WORKER: Proc or None}`. A `Proc` has `gen`, `pkg_id`, `label`, `role` (`"foreground"` or `"worker"`), `owner_gen` (the owning foreground's generation, 0 for an independent worker) and `held`. The shell updates it from its own launches and from the supervisor's notices. |
@@ -279,7 +280,7 @@ The U01 fixture's output is byte-identical to its output before the seam refacto
 
 - identity: the version string and board name;
 - `layout.py` on both images, and growth of at most 96 KiB;
-- every frozen module, and every string constant of the shell and of the S03 to S06 modules it uses, in the ELF, so the frozen code is the tested source. `main.py` has no string constant. The audit checks that the shell's name is linked and S05's boot line is gone;
+- every frozen module, and every string constant of the shell and of the S03 to S06 modules it uses, in the ELF, so the frozen code is the tested source. `main.py` has no string constant. The audit checks that the shell's name is linked and S05's boot line is gone. `zeniba_ui.py` has none either, so the audit looks for the names of all its functions;
 - every main-flash UF2 block in the firmware partition and none in the public or private partitions, with the shell, recovery, disk and boot modules in the flashed bytes;
 - S05's gate: the three `rp2.Flash` block functions call `zd_firmware_access`, the MSC callbacks reach `zd_state`, and `zd_export` checks the boot kind, the FAT mount table, both supervisor slots and the radio;
 - S06's fix: `file_obj_ioctl` stores zero to the file's FATFS pointer after a failed `f_close()`, and S05's does not;
@@ -329,7 +330,7 @@ For a quicker loop, build the port once and rerun the fixture. `experiment/launc
 
 Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose LittleFS and FAT have been backed up.
 
-1. Flash `zenibaos-u01-launcher.uf2` and record its digest. With no selection saved, the launcher must appear with "No default app is chosen yet".
+1. Flash `zenibaos-u01-launcher.uf2` and record its digest. With no selection saved, the launcher must appear with "No default app set."
 2. Enter USB disk mode from the launcher. Copy `apps/clock/main.py`, a worker-only package, a package whose `start()` raises, an e-paper-only package and twelve small foreground apps. Eject. The badge restarts into the launcher.
 3. At the REPL, after Ctrl-C, run `import zeniba_settings as s; s.save("clock", None)`. Reset. The clock must appear with the worker slot free. Repeat with a missing worker name, then with the raising worker. Each time the clock must tick, and B on the worker package in the launcher must start a worker.
 4. Save the worker and the clock. Reset with a `wifi.json` naming a network and with `/system/ca.der`. Record the console times of `foreground clock launched` and `Wi-Fi join started`. Unplug the access point and repeat: the clock must keep ticking.
@@ -347,7 +348,7 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 | GPIO 10 reads low with C held after RESET, before the input service starts | Not run |
 | The first frame's time after reset, the worker's 1,000 ms start window and the join starting after the foreground on the real timeline | Host virtual clock only |
 | Registration after `run()` on the badge: core 1 picks up the new registry entry at the next launch | Linked and audited; the C path has not run |
-| Screen legibility of the 26-character lines and wrapped reasons on the panel | Not seen |
+| Screen legibility of the 26-character lines and wrapped reasons on the panel | Not seen in the UI01 layout. [Console design](console-design.md#on-a-badge) lists what to look at |
 | Scan time for 64 packages on QSPI flash, with the launcher open and a worker running | Not measured |
 | Association, DNS and TLS with the trust anchor from `/system/ca.der` | Not run; the fixtures stop at the link state |
 | The S05 disk screen staying up through export, copy and eject | Not run |

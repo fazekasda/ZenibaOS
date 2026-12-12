@@ -40,7 +40,7 @@ import zeniba_net_device as dev  # noqa: E402
 import zeniba_ipc  # noqa: E402,F401 - before any boot mounts the volumes; _zeniba hands it to guests
 
 h.MODULES = h.MODULES + ("zeniba_disk",)
-EXTRA = ("zeniba_packages", "zeniba_wifi", "zeniba_net", "zeniba_shell")
+EXTRA = ("zeniba_packages", "zeniba_wifi", "zeniba_net", "zeniba_ui", "zeniba_shell")
 FG, WK = 0, 1
 A, B, C, UP, DOWN, HOME = board.A, board.B, board.C, board.UP, board.DOWN, board.HOME
 RUNNING, HELD = 2, 3
@@ -303,12 +303,15 @@ def last_shell_text():
 
 
 def clock_seconds(since=0, until=None):
-    """Distinct times the clock drew from slot 0."""
+    """Distinct times the clock drew from slot 0, as HH:MM:SS. The fixture's
+    own clock draws that string; apps/clock draws HH:MM and then :SS."""
     out = []
     for t, who, texts in board._state["frames"]:
         if t < since or (until is not None and t > until) or not isinstance(who, tuple) or who[0] != FG:
             continue
-        for s in texts:
+        big = [s for s in texts if len(s) == 5 and s[2] == ":"]
+        small = [s for s in texts if len(s) == 3 and s[0] == ":"]
+        for s in texts + [p + q for p, q in zip(big, small)]:
             if len(s) == 8 and s[2] == ":" and s not in out:
                 out.append(s)
     return out
