@@ -58,6 +58,7 @@ def case_attach():
     labels = [r[2] for r in sh.rows]
     check(labels == ROWS, "rows in order (%r)" % (labels,))
     check(sh.mode == "app" and z.phase(FG) == RUNNING, "the saved clock runs with every extension attached")
+    check(board._state["backlight"] == 128, "the candidate shell runs at backlight 128 (%r)" % (board._state["backlight"],))
 
 
 def case_coexist():

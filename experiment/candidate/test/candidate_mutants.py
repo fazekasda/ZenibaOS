@@ -52,4 +52,8 @@ MUTANTS = (
      [("            elif reason != REPLACED:\n", "            elif False:\n")],
      "the broken clock returns to the launcher with the reason",
      "zeniba_shell.py"),
+    ("U04 leaves the board's backlight level",
+     [("    if sh.display_ok:\n        _light(sh, BACKLIGHT_ON)\n", "")],
+     "the candidate shell runs at backlight 128",
+     "zeniba_power.py"),
 )
