@@ -208,6 +208,11 @@ panel shows black then, because the display init clears its memory; after
 a soft reset it still shows the last frame. Recovery (the C gesture or an
 unusable volume), the launcher that recovery opens, and USB disk mode
 attach no extension and stay at 230.
+Since SET00 the shell itself lights recovery opened from the launcher, its
+erase confirmation and the USB disk screen at 230 too. Leaving them, it
+restores the wearer's level from `Shell.set_level()`, which this extension
+does not call, so the launcher stays at 230 until the next Screen off or
+Sleep wake ([launcher notes](launcher.md#input-idle-and-the-backlight-set00)).
 When the display failed to start, `attach()` leaves the backlight alone,
 as the shell leaves the panel alone.
 

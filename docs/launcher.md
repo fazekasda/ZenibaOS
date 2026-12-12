@@ -158,6 +158,8 @@ Every hook, row action and screen method runs on the shell's loop on core 0, bet
 | `home` | `gen` | When a Home press has taken effect and the supervisor holds foreground `gen` (0 if none was live). Return True to claim it. |
 | `before_launch` | `role, pkg` | Before the shell registers a package for launch, from the launcher or a boot. `pkg` is the S04 `Package`. |
 | `step` | none | At the end of every pass of the system loop |
+| `blank` | none | When the [auto blank](#input-idle-and-the-backlight-set00) has turned the backlight off |
+| `wake` | `why` | When an auto-blanked panel is lit again: `"press"` for the wake press, `"screen"` when the screen or a `keep_awake()` owner no longer allows it dark |
 
 Only one hook may claim `home`. A second `on("home", ...)` raises `ValueError`, and the extension that made it is dropped if it did so in `attach()`. The Home latch itself is unchanged. While an app is in front, HOME calls `_zeniba.press_home()`. The supervisor holds the foreground once its current callback returns, and `take_home()` reports the held generation once. Only then does the shell call the `home` hook, with the foreground already held. The hook may open a screen, stop the app (stop-on-Home) or call `resume()` (pause). The shell marks `procs[FG].held` before the call. If no hook claims the press, or the hook raises, U01's hold-on-Home applies: the foreground stays held and the launcher opens with "Home". The press that a hook answers with a screen is not delivered to that screen again.
 
@@ -180,11 +182,41 @@ Before each foreground launch, from the launcher or a boot, the shell points `OW
 | U02 process manager and Home | `procs`, `affected()`, `stop_slot()`, `on("home")`, `resume()`, `_zeniba.owner()`, `_zeniba.queued()` | Rows 100–199 and one screen. Show both slots from `procs` and the owner from `owner_gen`. Stop through `stop_slot()` only. The `home` hook decides between pause/resume and stop-on-Home. `_zeniba.queued(slot)` counts the events waiting for a held foreground. `_zeniba.stats()["ipc"]` holds the S01 counters for the queued-IPC measurement. |
 | U03 settings and file browser | `stop_package()`, `affected()`, `busy()`, `zeniba_settings.save()` | Rows 200–299. Before deleting a package, list `affected()` for the confirmation, check `busy()`, hold `busy_begin()`/`busy_end()` around the deletion and stop with `stop_package()`. A browser that runs as a shell screen is serialized with launches, because the shell launches only from its own loop. Offer `catalog.foreground()` and `catalog.workers()` and save `Package.id`. Set the RTC with `_zeniba_board.rtc_set("YYYY-MM-DD HH:MM:SS")`. |
 | U04 reference apps and power | `quiesce()`, `start_defaults()`, `add_screen()`, `OWNED_REF`, events `0x4201` and `0x4202`, `Shell.svc` | Rows 300–399. Sleep is `quiesce()`, then the backlight. Wake is `start_defaults()`, which starts the saved worker and foreground with new generations and joins the network again. Foreground apps receive button masks as event `0x4201` and `EV_RESUMED` (`0x4202`) after a Home hold ends. A worker's HTTPS needs the trust anchor `/system/ca.der`. See the blanking and network facade patterns below. |
+| SET01 settings menu and later settings pages | [Input, idle and the backlight](#input-idle-and-the-backlight-set00), `Shell.board`, `Shell.svc`, `Shell.wifi`, `Shell.net_note`, `zeniba_settings` | Pages are extension screens. Opt into repeat with `screen.repeat`, keep a live preview lit with `screen.awake` or `keep_awake()`, store the wearer's brightness and blank delay and apply them with `set_level()` and `set_auto_blank()` from `attach()`. |
 | U05 qualification | `Shell.events`, the `ZenibaOS:` console lines, `EV_RESUMED` | Every boot decision, launch, stop, link change and extension failure goes to the console. `Shell.events` keeps the last 128 with their times and `Shell.notices` the last 32 supervisor notices. `main.py`'s loop is `Shell.loop()`. The app author guide documents `0x4201` (buttons) and `0x4202` (`EV_RESUMED`, redraw after a Home hold). |
 
 **Blanking (U04).** Blank the panel with a screen: `add_screen("blank", screen)` in `attach()`, then `open_screen("blank")` and the backlight off. While the mode is not `app`, the screen receives every press, HOME included, through `screen.key(shell, keys)`, and the foreground receives none. The foreground keeps running and its timers keep firing. The shell does not stop its frames reaching the panel, which stays dark only because the backlight is off. The screen consumes the wake press: in `key()`, restore the backlight and call `shell.resume()` or `open_launcher()`. The press is not delivered to the app. Use `quiesce()` instead when the apps must stop.
 
 **Network facade (U04).** The loader shows a worker only its own module cache, so system code hands it the network facade. Do it in the `started` hook for the worker's slot and generation: put the facade into `_zeniba.modules(WORKER)`, then post a start event with `_zeniba.post(WORKER, gen, kind, 0)`. The worker must not use the network before that event arrives. On the badge, core 1 may already be running the worker's callbacks when the shell takes the `started` notice, so the worker can only rely on the facade being there once the event arrives. This is P08's pattern: [`adopt_worker()`](../experiment/lifecycle/zeniba_p08.py) and the worker in [`zeniba_p08_apps.py`](../experiment/lifecycle/zeniba_p08_apps.py), described in [the lifecycle gate](lifecycle-gate.md).
+
+### Input, idle and the backlight (SET00)
+
+SET00 adds what the settings pages need from the shell: held-button repeat for navigation, idle time, an auto blank that keeps everything as it was, and a fixed backlight for recovery and disk mode. It adds no row, screen or setting. With no extension using it, the shell behaves as before: no button repeats, the panel never blanks by itself and the only backlight changes are the 230 of recovery and disk mode, described below.
+
+| Call or attribute | What it does |
+| --- | --- |
+| `screen.repeat` | A mask on an `add_screen()` screen. Of the buttons it names, only A, C, UP and DOWN (`REPEAT_KEYS`) repeat. While one of them stays held after a press on that screen, the shell calls `screen.key(shell, keys)` again after 400 ms (`REPEAT_DELAY_MS`) and then every 120 ms (`REPEAT_MS`), with `Shell.repeating` true during the call. Without the attribute nothing repeats. |
+| `Shell.repeating` | True only inside a repeated `key()` call, so a page can tell a repeat from a press, for example to step faster or to refuse a repeated A. |
+| `idle_ms()` | Milliseconds since the last button edge, press or release, repeated key or `touch()`. |
+| `touch()` | Counts as wearer activity. The auto blank starts counting again. |
+| `set_auto_blank(ms)` | Turns the backlight off after `ms` of idle time. 0, the default, turns the auto blank off. Another value raises `ValueError`. `Shell.auto_blank_ms` holds the setting. |
+| `screen.awake` | True, or `awake(shell)` returning True, keeps the panel lit while that screen shows: a live preview, a destructive confirmation or a page that is busy. An `awake()` that raises counts as True and is logged. |
+| `keep_awake(owner, on=True)` | Holds the panel lit, and lights it if it is blanked, until `keep_awake(owner, False)`: for work that is not tied to one screen. |
+| `Shell.blanked` | True while the auto blank has the panel dark. |
+| `set_level(level)` | The wearer's backlight level, 1 to 255. It applies at once unless the panel is blanked or recovery or disk mode shows. Another value raises `ValueError`. `Shell.level` is None until something sets it, and the shell then uses 230. |
+| `restore_level()` | Applies the wearer's level again. The shell calls it when it leaves recovery or disk mode. An extension calls it after it has changed the backlight itself. |
+| `light(level)` | Sets the backlight through `_zeniba_board.backlight()` when the display works, and logs an exception instead of raising it. |
+| `BACKLIGHT_BOOT` (230) | The board's own level, which recovery, the erase confirmation and the USB disk screen always use. |
+
+**Repeat.** Only extension screens repeat, and only buttons pressed on that screen. A press on the launcher that opens a page, or a press on a page that opens another page or the same page again, does not repeat on the page it opened, however long the button stays held. B and HOME never repeat, two buttons pressed together do not repeat, and a new press, the release, a blank or another screen ends a repeat. The launcher, recovery and apps get one key per press as before. The shell knows a button is still held from the `held` mask that `_zeniba_board.poll()` returns with every edge.
+
+**Auto blank.** Once `idle_ms()` reaches `auto_blank_ms`, with no button held, the shell turns the backlight off and does nothing else. The mode, the screen object and anything a page has not saved stay as they were, and the shell draws no frame. A running foreground keeps running and drawing behind the dark panel, a held one stays held, and the worker, its transfers and the network carry on. The first press afterwards lights the panel at the wearer's level and goes nowhere else. The app, the screen and the launcher do not receive it, HOME does not hold the app, and a held button does not start a repeat. The panel then shows the last frame, as current as its app or screen kept it. The shell records `auto_blank` and `wake` in `Shell.events` and calls the `blank` and `wake` hooks.
+
+The auto blank never darkens recovery, the erase confirmation, the USB disk screen, U04's `blank` and `sleep` screens, a screen whose `awake` is true, while a `keep_awake()` owner holds it or while a `busy_begin()` section is open. If one of those comes up while the panel is blanked, the panel lights again. Screen off and Sleep (U04) work as before. They set the backlight themselves and their screens take the first press.
+
+**Backlight.** Recovery, its erase confirmation and the USB disk screen set the backlight to 230 on every path: at boot after the gesture or with an unusable volume, from the launcher, after a refused disk mode and in a disk-mode boot. Leaving them for any other screen restores the wearer's level, `set_level()` or 230 until one is set. A wake from the auto blank restores the same level, or 230 when the screen is one of those three. With U04's power extension alone, which sets 128 through `_zeniba_board.backlight()` and not through `set_level()`, the launcher therefore stays at 230 after recovery until the next Screen off or Sleep wake. A settings extension that calls `set_level()` closes that gap.
+
+**System services for settings pages.** A page uses the shell's own objects and adds no service of its own: `Shell.board` (`_zeniba_board`, for the RTC and the backlight), `Shell.svc` (the network service, None while the network is off), `Shell.wifi` (`zeniba_wifi`, the saved networks), `Shell.net_note` (the link state the status line shows), `Shell.selection` and `zeniba_settings` (the boot selection), `Shell.safe` (a recovery-gesture boot) and the process calls above. Pages run on the shell's loop like every screen, so they are serialized with launches and the network poll.
 
 ### Runtime bindings for the seams
 
@@ -248,6 +280,19 @@ Before the fixtures run, [`fake_names.py`](../experiment/launcher/test/fake_name
 - **`zeniba_ipc` stand-in.** Round trips copied by value, the counters in `stats()["ipc"]`, `LIMIT` after four outstanding requests, endings held while the client is held (`queued()` counts them) and delivered as `PEER_GONE` after `resume()`, `MISSING` once the server stopped, an oversize value refused, and `TIMEOUT` from a server that does not answer.
 - **`rtc_set`.** Sets and reads back the time with its weekday, rolls the date over, accepts `T` and a trailing newline, and refuses malformed or impossible times.
 
+[`settings_shell.py`](../experiment/launcher/test/settings_shell.py) checks [input, idle and the backlight](#input-idle-and-the-backlight-set00) with a stand-in settings extension whose pages count their keys and keep a pending value. `_zeniba_board._hold(mask, ms)` reports a press with its button held and the release at a later poll, as the input service does.
+
+- **Inert.** Without an extension, a minute of idle time changes no backlight and blanks nothing. An app gets one event for a held A and the launcher moves one row for a held DOWN.
+- **Repeat.** A page without `repeat` gets one key for a held UP. An opted-in page gets the press, then the first repeat 400 ms or later after it and five or six more in the next 600 ms, each marked with `repeating`, and nothing after the release. B and HOME do not repeat even when the mask names them, and UP with DOWN together does not either. A held on the launcher opens the page without giving it a key. A held A that opens another page, or the same page again, does not repeat there.
+- **Idle.** `idle_ms()` grows, a press and `touch()` reset it, and `set_auto_blank()` and `set_level()` refuse bad values.
+- **Auto blank over an app.** With the clock, Ticker and a joined network, the backlight goes off after 2 s idle, not before. The mode stays `app`, the shell draws no frame, the clock keeps drawing, the worker keeps counting and the network keeps its link. The wake press lights the panel at 230, the clock receives nothing, and the next press reaches it. After `set_level(100)` a HOME wake press restores 100 and does not hold the clock.
+- **Auto blank over a held app.** On the launcher with the clock held, a held UP keeps the panel lit. Once released, it blanks. The wake press moves no row and the clock stays held.
+- **Auto blank on a page.** The page blanks in place with its pending value and draws nothing. A held wake press is consumed and does not repeat.
+- **Pages that stay lit.** An `awake` page, `blank` and `sleep` screens, an `awake(shell)` page while it returns True, a `keep_awake()` owner and an open `busy_begin()` section keep the panel lit. An awake page and a new `keep_awake()` owner light a blanked panel.
+- **Backlight.** With the wearer's level at 90, recovery from the launcher and its erase confirmation are at 230 and never blank, and the launcher returns to 90. A refused USB disk mode lights the disk screen at 230 and the launcher returns to 90. A gesture boot opens recovery at 230.
+
+[`settings_shell_mutants.py`](../experiment/launcher/test/settings_shell_mutants.py) has 21 mutants: every screen repeating, B and HOME repeating, a repeat without the delay, a repeat that outlives the release, a hold carried into the next screen, presses not counted as activity, the wake press delivered, a frame drawn for the blank, the blank leaving the mode, recovery and U04's screens blanking, `awake` ignored, `keep_awake()` ignored, a blank during a deletion, a blank while a button is held, a blanked panel left dark when its screen must not be, a wake at 230 instead of the wearer's level, `set_level()` not applying the level, recovery and disk mode keeping the wearer's level, 230 kept after recovery, and `set_level()` accepting any value.
+
 [`seams_mutants.py`](../experiment/launcher/test/seams_mutants.py) has 9 mutants: `stop_slot` returning without asking the supervisor, `quiesce()` reporting success without checking the slots, `OWNED_REF` left naming another package's worker, launcher rows ignoring their order, references 1 and 2 never cleared, `launch()` ignoring an open `busy_begin()` section, `OWNED_REF` pointed at the new package before the worker spawn while a foreground is live, extensions attached before the recovery decisions, and `resume()` posting no `EV_RESUMED`.
 
 The supervisor's own tests add `launch_pending_covers_every_unacknowledged_launch`: reserved, handed out and acknowledged launches, a failed start, a replacement queued behind its stopping foreground and owned worker, and a Home hold. `runtime-host-abi` checks the exported function around a launch and its acknowledgement. `owner_and_queued_report_instance_data` and the matching part of `host_supervisor` cover the seam bindings ([runtime bindings](#runtime-bindings-for-the-seams)).
@@ -258,7 +303,7 @@ The `_zeniba` stand-in is Python, not `zeniba_runtime.c`. Its register rule mirr
 
 ### Results
 
-From a run on the build host, 9 December 2026, with the shell figures from 12 December 2026 (HF11, after HF12):
+From a run on the build host, 9 December 2026, with the shell figures from 12 December 2026 (HF11, after HF12) and the settings shell figures from 12 December 2026 (SET00):
 
 ```
 fake names: _zeniba, zeniba_ipc, _zeniba_board and _zeniba_net match their C tables
@@ -268,6 +313,9 @@ shell host tests: ok
 seams: 131 checks, ok
 mutants: 9 passed of 9
 seams host tests: ok
+settings_shell: 78 checks, ok
+mutants: 21 passed of 21
+settings_shell host tests: ok
 supervisor-tests: 39 passed
 runtime-host-abi: host_supervisor ok (launch_pending, owner, queued and resume checks included)
 ```
@@ -319,7 +367,7 @@ Any change under `firmware/` or `experiment/` changes the digest. Rebuild and co
 
 ```sh
 nix build .#tufty2350-u01-launcher                         # image; fails on a layout violation
-nix build .#checks.x86_64-linux.launcher-host-tests        # shell and seams fixtures, mutants
+nix build .#checks.x86_64-linux.launcher-host-tests        # shell, seams and settings shell fixtures, mutants
 nix build .#checks.x86_64-linux.tufty2350-u01-launcher     # artifact audit against S05
 nix flake check                                            # everything
 ```
@@ -352,6 +400,8 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 | Scan time for 64 packages on QSPI flash, with the launcher open and a worker running | Not measured |
 | Association, DNS and TLS with the trust anchor from `/system/ca.der` | Not run; the fixtures stop at the link state |
 | The S05 disk screen staying up through export, copy and eject | Not run |
+| SET00 navigation repeat on the real buttons: the `held` mask arrives with the press, 400 ms and 120 ms feel right, no repeat after a page change | Host stand-in only; no extension opts in yet |
+| SET00 auto blank and wake on the panel: the last frame comes back unchanged, the wake press is swallowed, recovery and the disk screen read at 230 | Host stand-in only; nothing enables the auto blank yet |
 
 ## Limitations
 
@@ -363,3 +413,4 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 - The recovery gesture is read once, before the input service starts. A C press after that is an ordinary button.
 - The shell reads `/system/ca.der` once, when the network starts. A changed anchor applies after a reset.
 - Safe start through the gesture leaves Wi-Fi off until the next normal boot.
+- The shell learns which buttons are held only from the `held` mask that comes with each button edge. If the input service drops a release (its `lost` count), the button counts as held until its next edge, so its repeat goes on and the auto blank waits.

@@ -4,7 +4,7 @@
 # modzeniba_board.c) for the U01 shell fixtures. The same public names as
 # its module table (test/fake_names.py checks them against the C source),
 # arguments and return values; what only a fixture uses is private
-# (_reset, _press, _frames, _state). The framebuffer is a list of the strings drawn since the
+# (_reset, _press, _hold, _frames, _state). The framebuffer is a list of the strings drawn since the
 # last full-screen fill; present() records it as a frame with the drawer
 # (the shell, or the instance bound by the _zeniba stand-in) and the
 # virtual time. Every fill() and text() since that fill is kept too, as
@@ -178,16 +178,25 @@ def backlight(level):
 def _press(mask, at=None):
     """Schedules a press (and its release) for the next poll at or after
     virtual time `at`."""
-    _state["presses"].append((_zeniba._ticks_ms() if at is None else at, mask))
+    _state["presses"].append((_zeniba._ticks_ms() if at is None else at, mask, mask, 0))
+
+
+def _hold(mask, ms, at=None):
+    """Schedules a press of mask held for ms: one poll reports it pressed
+    and held, a later one released, as the input service does for a hold
+    that spans polls."""
+    t = _zeniba._ticks_ms() if at is None else at
+    _state["presses"].append((t, mask, 0, mask))
+    _state["presses"].append((t + ms, 0, mask, 0))
 
 
 def poll():
     _state["polls"] += 1
     now = _zeniba._ticks_ms()
-    for i, (t, mask) in enumerate(_state["presses"]):
+    for i, (t, pressed, released, held) in enumerate(_state["presses"]):
         if t <= now:
             del _state["presses"][i]
-            return (mask, mask, 0, now * 1000, now * 1000, 0, 0)
+            return (pressed, released, held, now * 1000, now * 1000, 0, 0)
     return None
 
 
