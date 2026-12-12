@@ -1,6 +1,6 @@
 # Console design of the firmware screens (UI01)
 
-UI01 redraws every screen the firmware shows, and the bundled clock, as one 1990s DOS and BBS console. Keys, actions, boot order, recovery and the confirmation rules are unchanged. The drawing calls are the same two the shell used before, `_zeniba_board.fill()` and `text()`, and the font is the same 5 x 7 one.
+UI01 redraws every screen the firmware shows, and the bundled clock, as one 1990s DOS and BBS console. Keys, actions, boot order, recovery and the confirmation rules are unchanged. The drawing calls are the same two the shell used before, `_zeniba_board.fill()` and `text()`, and the font is the same 5 x 7 one. Since SET02 it draws lower case letters as their own glyphs instead of as capitals ([keyboard notes](keyboard.md#the-font)).
 
 No badge has shown these screens. The layout is checked on the host, and the pictures come from the same C code the badge runs. [On a badge](#on-a-badge) lists what only the panel can answer.
 

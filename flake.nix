@@ -219,6 +219,8 @@
         tufty2350-v1-candidate = project.${system}.candidate.image;
         # Every UI01 screen as a PNG, from the draw calls. Not a check.
         ui-preview = project.${system}.candidate.preview;
+        # The SET02 keyboard's frames as PNG files. Not a check.
+        keyboard-preview = project.${system}.setup.preview;
         # Every check, in the two groups CI builds and stores. See ci/default.nix.
         inherit
           (import ./ci {

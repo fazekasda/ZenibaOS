@@ -724,22 +724,41 @@ static void test_font_covers_printable_ascii(void) {
         }
     }
 
-    // Lower case maps to its upper case glyph, pixel for pixel.
-    for (char c = 'a'; c <= 'z'; c++) {
-        uint8_t lower[ZB_GLYPH_W * ZB_GLYPH_H];
+    // Every printable character draws its own pattern, so a typed key or a
+    // name never reads as another character. In particular each lower case
+    // letter is its own glyph: it differs from its capital in at least four
+    // pixels, and the x-height letters leave the top row empty, which every
+    // capital uses.
+    static uint8_t cells[0x7f - 0x20][ZB_GLYPH_W * ZB_GLYPH_H];
+    for (int c = 0x20; c <= 0x7e; c++) {
         unsigned k = 0;
-        draw_cell(fb, c, white);
+        draw_cell(fb, (char)c, white);
         for (int y = 0; y < ZB_GLYPH_H; y++) {
             for (int x = 0; x < ZB_GLYPH_W; x++) {
-                lower[k++] = fb[y * ZB_LORES_WIDTH + x] == white;
+                cells[c - 0x20][k++] = fb[y * ZB_LORES_WIDTH + x] == white;
             }
         }
-        draw_cell(fb, (char)(c - 'a' + 'A'), white);
-        k = 0;
-        for (int y = 0; y < ZB_GLYPH_H; y++) {
-            for (int x = 0; x < ZB_GLYPH_W; x++) {
-                CHECK(lower[k++] == (fb[y * ZB_LORES_WIDTH + x] == white));
-            }
+    }
+    for (int a = 0; a < 0x7f - 0x20; a++) {
+        for (int b = a + 1; b < 0x7f - 0x20; b++) {
+            CHECK(memcmp(cells[a], cells[b], sizeof cells[a]) != 0);
+        }
+    }
+    for (char c = 'a'; c <= 'z'; c++) {
+        const uint8_t *lower = cells[c - 0x20];
+        const uint8_t *upper = cells[c - 'a' + 'A' - 0x20];
+        unsigned differ = 0, lower_top = 0, upper_top = 0;
+        for (int i = 0; i < ZB_GLYPH_W * ZB_GLYPH_H; i++) {
+            differ += lower[i] != upper[i];
+        }
+        for (int x = 0; x < ZB_GLYPH_W; x++) {
+            lower_top += lower[x];
+            upper_top += upper[x];
+        }
+        CHECK(differ >= 4);
+        CHECK(upper_top > 0);
+        if (!strchr("bdfhijklt", c)) {
+            CHECK(lower_top == 0);
         }
     }
 
