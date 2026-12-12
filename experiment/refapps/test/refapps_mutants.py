@@ -113,11 +113,11 @@ MUTANTS = (
      "the blank-screen key restores the shell's level 128",
      "zeniba_power.py"),
     ("attach does not set the level",
-     [("    if sh.display_ok:\n        _light(sh, BACKLIGHT_ON)\n", "")],
+     [("    sh.set_level(BACKLIGHT_ON)\n", "")],
      "attach sets the backlight to 128",
      "zeniba_power.py"),
     ("attach lights a display that failed",
-     [("    if sh.display_ok:\n", "    if True:\n")],
+     [("    sh.set_level(BACKLIGHT_ON)\n", "    sh.board.backlight(BACKLIGHT_ON)\n")],
      "no backlight call when the display failed",
      "zeniba_power.py"),
 )

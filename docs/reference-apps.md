@@ -193,8 +193,10 @@ The event numbers the facade posts are `EV_NET` = `0x4E10` (line 20),
 The board lights the panel at its boot level 230 of 255
 (`BACKLIGHT_DEFAULT` in `experiment/board-services/src/display.c`), also
 after a soft reset. The board test and P08 keep that level. The shell runs
-at `BACKLIGHT_ON` = 128 (line 34): `attach()` sets it as its last step
-(lines 126-129), and every place that lights the panel again restores it.
+at `BACKLIGHT_ON` = 128 (line 34): `attach()` registers it as the shell's
+wearer level with `Shell.set_level()` as its last step (lines 126-130),
+which lights the panel at 128 when the display works, and every place that
+lights the panel again restores it.
 On the bench 128 drew about 51 mA less than 230 ([HF10](v1-hardware-fixes.md#hf10--ten-hours-on-the-battery-need-less-power)).
 The PWM follows a gamma 2.8 curve, so 128 is about a quarter of the duty
 and about half the perceived brightness.
@@ -210,9 +212,8 @@ unusable volume), the launcher that recovery opens, and USB disk mode
 attach no extension and stay at 230.
 Since SET00 the shell itself lights recovery opened from the launcher, its
 erase confirmation and the USB disk screen at 230 too. Leaving them, it
-restores the wearer's level from `Shell.set_level()`, which this extension
-does not call, so the launcher stays at 230 until the next Screen off or
-Sleep wake ([launcher notes](launcher.md#input-idle-and-the-backlight-set00)).
+restores the wearer's level, the 128 that `attach()` registered
+([launcher notes](launcher.md#input-idle-and-the-backlight-set00)).
 When the display failed to start, `attach()` leaves the backlight alone,
 as the shell leaves the panel alone.
 
@@ -371,8 +372,8 @@ minimal edit that a check must catch:
 | wake without start_defaults | the restart of the saved apps | wake restarts the saved apps with higher generations |
 | clock ignores EV_RESUMED | the redraw in `on_event()` | the clock redraws on EV_RESUMED |
 | wake sets full brightness | `BACKLIGHT_ON = 128` becomes 255 | the blank-screen key restores the shell's level 128 |
-| attach does not set the level | the backlight call at the end of `attach()` | attach sets the backlight to 128 |
-| attach lights a display that failed | the `display_ok` guard in `attach()` | no backlight call when the display failed |
+| attach does not set the level | the `set_level()` call at the end of `attach()` | attach sets the backlight to 128 |
+| attach lights a display that failed | `set_level()`, which skips a failed display, replaced by a direct backlight call | no backlight call when the display failed |
 
 ### Results
 
