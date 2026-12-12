@@ -68,7 +68,12 @@ HOST_CHECKS = ("candidate-host-tests", "lifecycle-tests", "paced-fixture", "hwbe
 
 
 class StepError(Exception):
-    """The step failed; the message says why."""
+    """The step failed; the message says why. `data` is recorded with the
+    failure, so the figures that failed stay in the report."""
+
+    def __init__(self, message, data=None):
+        super().__init__(message)
+        self.data = data or {}
 
 
 class NeedOperator(Exception):
@@ -1050,10 +1055,113 @@ def h7_held(ctx, minutes=10):
     got = parsed(badgecode.parse_held, lines)
     reset_via_repl(ctx)
     if not got["resumed"]:
-        raise StepError("the foreground did not resume: %r" % got)
+        raise StepError("the foreground did not resume: %r" % got, data=dict(got, log=name))
     if not got["bounded"]:
-        raise StepError("the heap grew while the foreground was held: %r" % got)
+        raise StepError("the heap grew by %d bytes while the foreground was held (median of the first three "
+                        "samples %d, of the last three %d; first sample %d, last %d); see %s"
+                        % (got["alloc_growth"], got["alloc_first_median"], got["alloc_last_median"],
+                           got["alloc_first"], got["alloc_last"], name), data=dict(got, log=name))
     return dict(got, log=name)
+
+
+# H7.06: (name, seconds off, the hotspot already off at the soft reset).
+# With a boot while off, the hotspot comes back 80 s after the shell started.
+REJOIN_RUNS = (("a", 60, False), ("b", 180, False), ("c", 80, True))
+# Before an outage the watch waits for the link and one good request.
+REJOIN_READY_S = 150
+# The badge's loop runs this much past the fetch deadline. Both nmcli calls
+# (up to 60 s each) and the host's polling come out of it. Sub-runs last
+# about 450 s, 570 s and 320 s: about 22 minutes, plus the resets.
+REJOIN_SLACK_S = 90
+# The watch's row once the link is up and the worker's last request was good.
+REJOIN_READY_RE = r"^REJOIN ms=.* status=0 .*note='up'$"
+
+
+def hotspot_switch(ctx):
+    """Switches the bench hotspot on (True) or off (False)."""
+
+    def switch(on):
+        ctx.run(["nmcli", "connection", "up" if on else "down", HOTSPOT_CON], timeout=60)
+
+    return switch
+
+
+def _rejoin_run(ctx, switch, name, off_s, boot_off, sleep):
+    """One sub-run of H7.06: the shell's link and the worker watched on the
+    badge while the hotspot goes off and comes back. Returns the judge's
+    values with the host times of both switches. Once the hotspot may have
+    gone off, any error turns it back on before it propagates."""
+    times = {}
+    # off: a switch off was attempted; on: a switch on completed.
+    state = {"off": False, "on": False}
+    ready_s = 0 if boot_off else REJOIN_READY_S
+    total_s = ready_s + off_s + badgecode.REJOIN_FETCH_S + REJOIN_SLACK_S
+
+    def note(what, t):
+        ctx.badge().mark("hotspot %s" % what)
+        ctx.out("H7.06 %s: hotspot %s at %.3f" % (name, what, t))
+
+    def flip(on):
+        if not on:
+            state["off"] = True
+        switch(on)
+        t = time.time()
+        if on:
+            state["on"] = True
+        times["on" if on else "off"] = t
+        note("up" if on else "down", t)
+
+    try:
+        if boot_off:
+            flip(False)
+        off = script_start(ctx, badgecode.rejoin_code(total_s))
+        script_wait(ctx, off, r"^REJOIN start", 60)
+        if boot_off:
+            sleep(off_s)
+        else:
+            script_wait(ctx, off, REJOIN_READY_RE, ready_s)
+            flip(False)
+            sleep(off_s)
+        flip(True)
+        script_wait(ctx, off, r"^REJOIN done", total_s + 60)
+    except BaseException:
+        if state["off"] and not state["on"]:
+            # Not flip(): its mark may be what failed. Nothing here may hide
+            # the error that got us here.
+            try:
+                switch(True)
+            except Exception as e:
+                try:
+                    ctx.out("H7.06 %s: could not turn the hotspot back on: %r" % (name, e))
+                except Exception:
+                    pass
+            else:
+                try:
+                    note("up after an error", time.time())
+                except Exception:
+                    pass
+        raise
+    lines = ctx.badge().lines_since(off)
+    log = keep_lines(ctx, "h7-rejoin-%s.txt" % name, ["%.3f %s" % (ln.t, ln.text) for ln in lines])
+    got = parsed(badgecode.judge_rejoin, [(ln.t, ln.text) for ln in lines], times["off"], times["on"])
+    return dict(got, hotspot_off_t=round(times["off"], 3), hotspot_on_t=round(times["on"], 3), log=log)
+
+
+def h7_rejoin(ctx, switch=None, sleep=time.sleep):
+    """U04 rejoin: three outages on the candidate, each judged by
+    badgecode.judge_rejoin. The step passes when all three pass."""
+    switch = switch or hotspot_switch(ctx)
+    runs = {}
+    for name, off_s, boot_off in REJOIN_RUNS:
+        try:
+            runs[name] = _rejoin_run(ctx, switch, name, off_s, boot_off, sleep)
+        except StepError as e:
+            raise StepError("run %s: %s" % (name, e), data=runs)
+    reset_via_repl(ctx)
+    bad = ["%s: %s" % (k, "; ".join(r["failed"])) for k, r in runs.items() if not r["ok"]]
+    if bad:
+        raise StepError("the badge did not rejoin in time: %s" % " | ".join(bad), data=runs)
+    return runs
 
 
 # H8 · Power cuts --------------------------------------------------------
@@ -1424,9 +1532,12 @@ PHASES = {
                          "screen off, asleep, and the peak during a fetch.",
              asks=("awake_ma", "screen_off_ma", "asleep_ma", "fetch_peak_ma", "usb_v"),
              gates=("U04 current", "U05 power inputs")),
-        Step("H7.06", "Wi-Fi leave and rejoin", "manual",
-             instruction="The agent stops the hotspot for 60 s and starts it again. Watch the launcher's link "
-                         "state.", asks=("rejoin_s",), gates=("U04 rejoin", "U01 join")),
+        Step("H7.06", "Wi-Fi leave and rejoin: 60 s and 180 s outages, and a boot with the hotspot off",
+             action=h7_rejoin,
+             instruction="Three sub-runs of about 450 s, 570 s and 320 s: about 22 minutes, plus the resets. The "
+                         "hotspot is switched off and on with nmcli and is turned back on if the step stops while "
+                         "it is off.",
+             gates=("U04 rejoin", "U01 join")),
         Step("H7.07", "Home to the launcher's frame, on the badge's clock", action=h7_home_time,
              gates=("U02 Home to launcher",)),
         Step("H7.08", "A foreground held for ten minutes", action=h7_held,

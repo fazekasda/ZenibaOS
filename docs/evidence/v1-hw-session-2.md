@@ -111,8 +111,8 @@ The 48 mA asleep is with both apps stopped, Wi-Fi off and the panel dark. The pr
 | USB pulled in the middle of a copy | The drive mounts, the 13 complete files are intact, the unfinished package is refused with its reason and the clock runs. A new copy repairs it | H8.02 |
 | `mkfs.fat -S 4096` from the host | The volume mounts with `apps/` and `assets/` created again, and the selection is kept | H8.03 |
 | `CLOCK` and `Café` written by Linux | `CLOCK` starts as the saved `clock`. `Café` is listed with the request to rename it | H8.04 |
-| USB out for 32 s, the LiPo unplugged in that time | The RTC reports the time as unset and the clock says `CLOCK NOT SET`. Its registers were 5 s behind, so the time itself had nearly survived; the firmware is right not to trust it | H8.05 |
-| Four malformed `wifi.json` files | The reason is logged, Wi-Fi stays off, the apps start, and Files, Processes, Boot apps, Set clock and recovery open. HOME closes the first four | H8.06 |
+| USB out for 32 s, the LiPo unplugged in that time | The RTC reports the time as unset and the clock says `CLOCK NOT SET`. Its registers were 5 s behind, so the time itself had nearly survived; the firmware is right not to trust it. The 32 s and the 5 s come from the log attached to H8.05 | H8.05 |
+| Four malformed `wifi.json` files | The reason is logged, Wi-Fi stays off, the apps start, and Files, Processes, Boot apps, Set clock and recovery open. HOME closes the first four, as the log attached to H8.06 shows | H8.06 |
 | Hotspot off for 60 and 81 s | **Fails**, HF11 | H7.06 |
 
 ## Still open

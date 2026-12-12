@@ -23,7 +23,7 @@ Every module is a flat file in this directory. Tests are `test_<module>.py` next
 | `evidence.py` | The session directory: identity, step records and attachments |
 | `report.py` | Renders a session as Markdown for an evidence PR |
 | `phases.py` | The steps of each phase of the plan |
-| `badgecode.py` | The MicroPython snippets the bench runs at the raw REPL (the HF1 tap test, both clocks, IPC, a held foreground, Home timing) and the parsers for what they print |
+| `badgecode.py` | The MicroPython snippets the bench runs at the raw REPL (the HF1 tap test, both clocks, IPC, a held foreground, Home timing, the Wi-Fi rejoin watch) and the parsers for what they print |
 | `scanbench.py` | Generates trivial packages and times the badge's package scan (H6.14) |
 | `runlog.py` | Logs pings to the badge and its DNS queries through a long run and summarises them (H7.02, H9.01) |
 | `cutloop.py` | Saves the boot selection in a loop while the operator cuts the power, and judges what came back (H8.01) |
@@ -107,6 +107,8 @@ sudo iptables -I nixos-fw 1 -i wlp0s20f3 -j nixos-fw-accept
 ```
 
 The badge's DNS queries then appear in `journalctl` as `dnsmasq[...]: query[A] ... from 10.42.0.x`.
+
+H7.06 switches the hotspot off and on with `nmcli connection down|up zeniba-bench` and logs the host time of each switch, in its output and as a mark in the serial log. If anything fails or interrupts the step after it tried to switch the hotspot off, it switches the hotspot back on before the error goes up. The three sub-runs take about 450 s, 570 s and 320 s, about 22 minutes plus the resets.
 
 ### Things the first session learned
 
