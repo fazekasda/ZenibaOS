@@ -156,6 +156,34 @@ MIN_UTC_YEAR = 2025
 # Event delivery retries are bounded by the deadline; END is retried until it
 # is accepted or the owner is gone.
 
+# Network time (SET09A, docs/network-time.md): one SNTP query at a time, for
+# system code only. The answer is not authenticated.
+NTP_PORT = 123
+NTP_SIZE = 48  # an SNTP message without extension fields or a MAC
+TIME_DEADLINE_MS = 5000  # from query_time() to the answer, the DNS lookup included
+# Smallest distance between two lookups. SNTP clients must not ask more often
+# (RFC 4330, section 10). It also outlasts the 14 s that the pinned lwIP keeps
+# an abandoned lookup in its four-entry table, so repeated queries cannot take
+# the entries that transfers need.
+TIME_INTERVAL_MS = 15000
+TIME_MAX_AGE_MS = 60000  # TimeQuery.utc() answers for this long
+TIME_READS = 4  # datagrams taken per poll(), the size of modlwip's queue
+MIN_UTC = 1735689600  # 2025-01-01T00:00:00Z, the first second of MIN_UTC_YEAR
+MAX_UTC = 4102444799  # 2099-12-31T23:59:59Z
+NTP_UNIX = 2208988800  # seconds from 1900 to 1970
+# Why a reply was not used. FOREIGN is ignored, because anyone can send it.
+# The others answer our cookie, end the query with ERR_PROTOCOL and are its
+# detail.
+TIME_OK = 0
+TIME_FOREIGN = 1  # not 48 bytes, or it does not echo our cookie
+TIME_MODE = 2  # not a server reply
+TIME_VERSION = 3  # not the version we asked with
+TIME_KISS = 4  # stratum 0, kiss of death: the server refuses service
+TIME_LEAP = 5  # the server says its clock is not synchronized
+TIME_STRATUM = 6  # stratum above 15
+TIME_ZERO = 7  # no transmit timestamp
+TIME_RANGE = 8  # outside 2025 to 2099
+
 
 def _end_arg(tid, code):
     return (tid & 0xFFFF) | ((code & 0xFF) << 16)
@@ -287,6 +315,55 @@ class Transfer:
         return self.headers.get(name.lower())
 
 
+class TimeQuery:
+    """One SNTP query, from Service.query_time(). System code polls result()
+    and then reads utc(). Only Service changes the fields."""
+
+    def __init__(self, svc, host, port):
+        self._svc = svc
+        self.host = host
+        self.port = port
+        self.phase = NEW  # then RESOLVING, HEAD (waiting for the reply), END
+        self.code = -1
+        self.detail = 0
+        self.created = svc.port.ticks_ms()
+        self.rtt_ms = -1  # request sent to reply read: the bound on the error of utc()
+        self.ignored = 0  # datagrams that did not answer this query
+        self.expired = False
+        self._dns = None
+        self._sock = None
+        self._cookie = b""
+        self._sent = 0
+        self._utc = 0  # server transmit time: whole seconds, then milliseconds
+        self._ms = 0
+        self._read = 0  # ticks when the reply was read
+
+    def result(self):
+        """(code, detail) once ended, else None."""
+        if self.phase != END:
+            return None
+        return (self.code, self.detail)
+
+    def utc(self):
+        """Current Unix time in whole seconds: the server's transmit time plus
+        the time since the reply was read. None unless the query ended OK, and
+        None once the answer is TIME_MAX_AGE_MS old, superseded by another
+        query or followed by shutdown()."""
+        if self.phase != END or self.code != OK or self.expired:
+            return None
+        port = self._svc.port
+        age = port.ticks_diff(port.ticks_ms(), self._read)
+        if not 0 <= age <= TIME_MAX_AGE_MS:
+            return None
+        return self._utc + (self._ms + age) // 1000
+
+    def cancel(self):
+        """Ends a running query with ERR_CANCELLED and releases its lookup and
+        socket at once. Does nothing after the end. System code only."""
+        self._svc._system_only()
+        self._svc._finish_time(self, ERR_CANCELLED, 0)
+
+
 class Service:
     """Device-owned association and transfer table. Construct once in system
     code with a port and the supervisor interface (`_zeniba` on the badge)."""
@@ -318,6 +395,8 @@ class Service:
         self._transfers = []
         self._closing = []
         self._next_id = 1
+        self._time = None  # the last TimeQuery, running or ended
+        self._time_asked = None  # ticks of its lookup, until TIME_INTERVAL_MS passed
         self.stats = {
             "opened": 0,
             "ended": [0] * CODES,
@@ -339,6 +418,8 @@ class Service:
             "close_errors": 0,  # port.close() raised; the socket is released anyway
             "signals": 0,  # operation handles completed (callback delivery)
             "signals_stale": 0,  # handle already stale: the transfer ended silently
+            "time_queries": 0,
+            "time_ended": [0] * CODES,
         }
 
     # -- association ---------------------------------------------------------
@@ -366,6 +447,7 @@ class Service:
         self._start_join(timeout_ms)
 
     def _start_join(self, timeout_ms):
+        self._end_time(ERR_LINK, self.link)  # it belongs to the old association
         # After a leave, a link that still reads up belongs to the network
         # just left. Read before port.join(), which in a test port can bring
         # the link up at once.
@@ -436,11 +518,12 @@ class Service:
     def leave(self):
         """Ends the association and stops automatic rejoining until the next
         join(). Keeps the link state and the configuration. Transfers that
-        are running end with ERR_LINK at the next poll()."""
+        are running end with ERR_LINK at the next poll(), a time query now."""
         self._left = True
         self._port_leave()
 
     def _port_leave(self):
+        self._end_time(ERR_LINK, self.link)
         self._after_leave = True
         self.port.leave()
 
@@ -583,6 +666,150 @@ class Service:
             if tid not in used:
                 return tid
 
+    # -- network time --------------------------------------------------------
+
+    def _system_only(self):
+        if self.sv.current() is not None:
+            raise NetError("system code only")
+
+    def time_wait_ms(self):
+        """Milliseconds until query_time() accepts another query, 0 when only
+        a running query can still refuse it."""
+        if self._time_asked is None:
+            return 0
+        port = self.port
+        left = TIME_INTERVAL_MS - port.ticks_diff(port.ticks_ms(), self._time_asked)
+        return max(0, left)
+
+    def query_time(self, host, port=NTP_PORT):
+        """Starts one SNTP query and returns its TimeQuery. poll() runs it:
+        one lookup, one datagram, no retry. It ends within TIME_DEADLINE_MS
+        and at once when the link is not up. Never sets a clock. System code
+        on core 0 only. Raises ValueError for a bad host or port, NetError
+        from a guest callback, while a query runs, or while time_wait_ms()
+        is not 0."""
+        self._system_only()
+        if isinstance(host, str):
+            host = host.lower()
+        _check_host(host)
+        if not 0 < port < 65536:
+            raise ValueError("port")
+        if self._time is not None and self._time.phase != END:
+            raise NetError("a time query is running")
+        if self.time_wait_ms():
+            raise NetError("too soon after the last time query")
+        q = TimeQuery(self, host, port)
+        if self._time is not None:
+            self._time.expired = True
+        self._time = q
+        self.stats["time_queries"] += 1
+        return q
+
+    def _poll_time(self):
+        # time_wait_ms() and utc() compare ticks, which wrap after days. Both
+        # references are dropped here long before that.
+        if self._time_asked is not None and not self.time_wait_ms():
+            self._time_asked = None
+        q = self._time
+        if q is None:
+            return
+        if q.phase == END:
+            if q.code != OK or q.utc() is None:
+                q.expired = True
+                self._time = None
+            return
+        try:
+            # Not poll()'s `now`: a TLS step may have taken long since.
+            self._step_time(q, self.port.ticks_ms())
+        except Exception as e:  # noqa: BLE001 - classify, never leak
+            detail = e.args[0] if isinstance(e, OSError) and e.args else 0
+            if isinstance(e, MemoryError):
+                detail = 0xFFFF
+            self._finish_time(q, ERR_DNS if q.phase == RESOLVING else ERR_IO,
+                              abs(detail) if isinstance(detail, int) else 0)
+
+    def _step_time(self, q, now):
+        port = self.port
+        if self.link != LINK_UP or self._left:
+            self._finish_time(q, ERR_LINK, self.link)
+            return
+        if port.ticks_diff(now, q.created) >= TIME_DEADLINE_MS:
+            self._finish_time(q, ERR_TIMEOUT, q.phase)
+            return
+        if q.phase == NEW:
+            q.phase = RESOLVING
+            q._dns = port.dns_start(q.host)
+            self._count_dns(1)
+            self._time_asked = now
+        if q.phase == RESOLVING:
+            status, addr = port.dns_poll(q._dns)
+            if status == 0:
+                return
+            q._dns = None
+            self._count_dns(-1)
+            if status < 0:
+                self._finish_time(q, ERR_DNS, -status)
+                return
+            q.phase = HEAD
+            q._sock = port.udp_open(addr, q.port)
+            self._count_socket(1)
+            # Random bits instead of our clock. The server only copies them
+            # back, and a sender that did not see the request cannot.
+            q._cookie = port.random(8)
+            q._sent = port.ticks_ms()
+            # 0x23: leap 0, version 4, mode 3 (client).
+            if port.udp_send(q._sock, b"\x23" + bytes(39) + q._cookie) != NTP_SIZE:
+                self._finish_time(q, ERR_IO, 0)
+                return
+        for _ in range(TIME_READS):
+            # One byte more than a valid reply, so a longer one shows.
+            got = port.udp_recv(q._sock, NTP_SIZE + 1)
+            if got is None:
+                return
+            data, from_server = got
+            reason, utc, ms = parse_time(data, q._cookie) if from_server else (TIME_FOREIGN, 0, 0)
+            if reason == TIME_FOREIGN:
+                q.ignored += 1
+                continue
+            if reason != TIME_OK:
+                self._finish_time(q, ERR_PROTOCOL, reason)
+                return
+            q._read = port.ticks_ms()
+            q.rtt_ms = port.ticks_diff(q._read, q._sent)
+            q._utc = utc
+            q._ms = ms
+            self._finish_time(q, OK, 0)
+            return
+
+    def _end_time(self, code, detail):
+        if self._time is not None:
+            self._finish_time(self._time, code, detail)
+
+    def _finish_time(self, q, code, detail):
+        """The only way a time query ends. Never raises: leave(), join() and
+        shutdown() go on after it."""
+        if q.phase == END:
+            return
+        dns, sock = q._dns, q._sock
+        q._dns = None
+        q._sock = None
+        q.phase = END
+        q.code = code
+        q.detail = detail
+        self.stats["time_ended"][code] += 1
+        if dns is not None:
+            self._count_dns(-1)
+            try:
+                self.port.dns_cancel(dns)
+            except Exception:  # noqa: BLE001
+                self.stats["close_errors"] += 1
+        if sock is not None:
+            self._count_socket(-1)
+            try:
+                self.port.close(sock)
+            except Exception:  # noqa: BLE001
+                self.stats["close_errors"] += 1
+
     # -- system side ---------------------------------------------------------
 
     def instance_stopped(self, slot, generation):
@@ -597,6 +824,9 @@ class Service:
     def shutdown(self):
         """Ends every transfer (ERR_SHUTDOWN, no event) and leaves the
         association. Used at the end of an experiment and before a soft reset."""
+        self._end_time(ERR_SHUTDOWN, 0)
+        if self._time is not None:
+            self._time.expired = True  # poll() no longer ages it
         with self.lock:
             victims = list(self._transfers)
         for t in victims:
@@ -639,6 +869,7 @@ class Service:
                     code, detail = port.classify(e, t.phase)
                     self._finish(t, code, detail)
             self._deliver(t)
+        self._poll_time()
         took = port.ticks_diff_us(port.ticks_us(), t0)
         if took > self.stats["poll_max_us"]:
             self.stats["poll_max_us"] = took
@@ -1161,6 +1392,44 @@ def _parse_length(value):
     return int(value)
 
 
+def parse_time(data, cookie):
+    """An SNTP reply to a request that carried `cookie` -> (reason, Unix
+    seconds, milliseconds). The seconds mean something only with TIME_OK."""
+    if len(data) != NTP_SIZE or data[24:32] != cookie:
+        return TIME_FOREIGN, 0, 0
+    if data[0] & 7 != 4:
+        return TIME_MODE, 0, 0
+    if (data[0] >> 3) & 7 != 4:
+        return TIME_VERSION, 0, 0
+    # Before the leap check: a kiss of death usually carries leap 3 too.
+    if data[1] == 0:
+        return TIME_KISS, 0, 0
+    if data[0] >> 6 == 3:
+        return TIME_LEAP, 0, 0
+    if data[1] > 15:
+        return TIME_STRATUM, 0, 0
+    seconds = int.from_bytes(data[40:44], "big")
+    fraction = int.from_bytes(data[44:48], "big")
+    if seconds == 0 and fraction == 0:
+        return TIME_ZERO, 0, 0
+    # The 32-bit seconds wrap on 2036-02-07. 2025 to 2099 is shorter than one
+    # era, so at most one era puts the value in range.
+    utc = seconds - NTP_UNIX
+    if utc < MIN_UTC:
+        utc += 1 << 32
+    if utc > MAX_UTC:
+        return TIME_RANGE, 0, 0
+    return TIME_OK, utc, (fraction * 1000) >> 32
+
+
+def _check_host(host):
+    if not isinstance(host, str) or not 0 < len(host) <= 253:
+        raise ValueError("host")
+    for c in host:
+        if not (("a" <= c <= "z") or ("0" <= c <= "9") or c in ".-"):
+            raise ValueError("host")
+
+
 def parse_url(url):
     """https://host[:port]/path -> (host, port, path). Raises ValueError."""
     if not isinstance(url, str) or len(url) > MAX_URL:
@@ -1187,11 +1456,7 @@ def parse_url(url):
     if not 0 < port < 65536:
         raise ValueError("port")
     host = hostport.lower()
-    if not host or len(host) > 253:
-        raise ValueError("host")
-    for c in host:
-        if not (("a" <= c <= "z") or ("0" <= c <= "9") or c in ".-"):
-            raise ValueError("host")
+    _check_host(host)
     for c in path:
         if ord(c) <= 0x20 or ord(c) >= 0x7F:
             raise ValueError("path")
