@@ -1,6 +1,6 @@
 # Fixes for the V1 hardware findings
 
-[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service. HF8 to HF13 were found on the candidate. HF8 is an app stopped for a callback it does not have, and HF9 a counter that missed refusals; both are fixed. HF10 is the badge's power draw, which is well over what ten hours allow. HF11 is a Wi-Fi link that never comes back after an outage. HF12 collects small things on the launcher's screens. HF13 is a Home hook that takes seven times its budget. HF10 to HF13 are open.
+[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service. HF8 to HF13 were found on the candidate. HF8 is an app stopped for a callback it does not have, and HF9 a counter that missed refusals; both are fixed. HF10 is the badge's power draw, which is well over what ten hours allow. HF11 is a Wi-Fi link that never comes back after an outage. HF12 collects small things on the launcher's screens. HF13 was a Home hook that took seven times its budget. It is fixed in PR #40, and its hardware re-check is pending. HF10 to HF12 are open.
 
 Each task below follows the shape of the [implementation plan](v1-implementation-plan.md): one reviewable PR, host tests that fail before the change and pass after it, and the hardware steps that must pass again on the rebuilt image. HF1 to HF3 block hardware gates; HF4 is legibility. They touch different files and can land in any order.
 
@@ -199,7 +199,9 @@ Two things need a decision in the change, because `join()` was written for the f
 
 ## HF12 · Small things on the launcher's screens
 
-**Status.** Found in session 2, not fixed. None of them blocks a gate.
+**Status.** Found in session 2. Fixed in PR #42; the hardware re-check is pending: H4.02 (the settings format message), H5.07 (the selection stays on Files after the delete) and H8.04 (`Café` reads `CAF?`). None of them blocks a gate.
+
+The fix lives in the shell. `Shell.text()` draws each character outside printable ASCII (0x20-0x7E) as one `?`, so every string the shell and its extensions draw is one cell per character and the launcher's 20-character slice and tag column line up. Apps that draw text themselves through `_zeniba_board.text`, such as `apps/clock`, are not covered by this mapping. After `Format settings volume` the launcher says `Settings erased: boot apps cleared. Apps kept.`; the private volume holds only the boot selection. `scan()` finds the launcher's selected row again by its package folder name or its `add_row()` registration, and falls back to the row number when that row is gone. The launcher keeps its own row number while recovery uses the selection for its menu, so leaving recovery returns to the row the wearer left.
 
 - A letter outside ASCII draws as one solid block per UTF-8 byte: `Café` reads `CAF■■`. The launcher asks the wearer to rename such a folder, so the name should be readable. One placeholder glyph per character would do.
 - After `Format settings volume` the launcher says `Formatted. Copy apps over USB disk mode.`, although only the settings were erased and the apps are still there. `confirm_key()` in `zeniba_shell.py` uses the message of the app volume for both.
@@ -207,7 +209,7 @@ Two things need a decision in the change, because `join()` was written for the f
 
 ## HF13 · The Home hook keeps its budget
 
-**Status.** Found in session 2 (H5.05, H7.07), not fixed.
+**Status.** Found in session 2 (H5.05, H7.07). Fixed in PR #40: `measure()` no longer calls `gc.collect()`, and the procman fixture checks that a HOME press collects nothing and logs no slow-hook line. Hardware re-check pending (H5.05, H7.07, H7.08).
 
 **Defect.** A shell hook may take 20 ms (`HOOK_SLOW_MS` in `experiment/launcher/zeniba_shell.py`). U02's hook takes 139 to 151 ms at every HOME press on the badge, and the shell logs `home hook of zeniba_procman took 140 ms` each time. `measure()` in `experiment/procman/zeniba_procman.py` starts with a `gc.collect()`, so that the heap figures of its console line and its record are clean. That is nearly half of the 305 ms from HOME to the launcher's frame. The scan of the 20 packages installed then takes another 111 ms.
 

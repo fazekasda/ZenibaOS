@@ -99,4 +99,8 @@ MUTANTS = (
        "        sh.stop_package(pkg_id)\n")],
      "stop failure: the package folder still exists",
      "zeniba_files.py"),
+    ("the row after a delete is kept by index",
+     [("            if it.key == old:\n", "            if False:\n")],
+     "keeps Files selected",
+     "zeniba_shell.py"),
 )

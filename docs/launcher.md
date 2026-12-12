@@ -55,7 +55,9 @@ The line number is the innermost traceback line the adapter reports. A worker th
 
 The panel shows 160 × 120 pixels doubled, about 26 characters by 13 lines.
 
-**Launcher.** The first line shows the worker in the slot and the link state. A reason, if any, follows in yellow. Then one row per package from `zeniba_packages.scan()`, in listing order, then the rows from `add_row()` by order: any extension rows below 900, "USB disk mode" (900) and "Storage and recovery" (910). Each package row ends with its tag: `FG` (foreground can launch), `WK` (worker can launch), `FG+WK` or `!`. The selected row's detail is at the bottom. For a usable package it says which buttons start which program. For any other it gives the S04 status and reason, for example `incompatible: needs a 296x128 mono1 display; this badge has 160x120 rgb565`.
+**Launcher.** The first line shows the worker in the slot and the link state. A reason, if any, follows in yellow. Then one row per package from `zeniba_packages.scan()`, in listing order, then the rows from `add_row()` by order: any extension rows below 900, "USB disk mode" (900) and "Storage and recovery" (910). Each package row ends with its tag: `FG` (foreground can launch), `WK` (worker can launch), `FG+WK` or `!`. The selected row's detail is at the bottom. For a usable package it says which buttons start which program. For any other it gives the S04 status and reason, for example `incompatible: needs a 296x128 mono1 display; this badge has 160x120 rgb565`. A character outside printable ASCII draws as one `?`, so `café` reads `caf?`, one cell per character. Apps that draw through `_zeniba_board.text` themselves are not covered by this mapping.
+
+A rescan (C, Home, the return from an app, recovery or an extension screen) keeps the selected row: the shell finds it again by its package folder name or by its `add_row()` registration, so a delete from Files leaves Files selected. If the selected package is gone, the row number stays, or the first row if the list got shorter. Recovery has its own selection; leaving it, the launcher selects the row it was left on.
 
 | Button | Launcher action |
 | --- | --- |
@@ -72,8 +74,8 @@ B on a package while a worker runs shows "Worker slot busy". Stopping a worker i
 | --- | --- |
 | Retry the app volume | `zeniba_recovery.retry()`. On success the launcher opens. |
 | USB disk mode | The [stop](#stopping-before-format-and-disk-mode), then `zeniba_disk.request()` |
-| Format the app volume | A confirmation screen, the [stop](#stopping-before-format-and-disk-mode), then `zeniba_recovery.format_public()`. Private settings are kept. |
-| Format settings volume | The same for the private volume |
+| Format the app volume | A confirmation screen, the [stop](#stopping-before-format-and-disk-mode), then `zeniba_recovery.format_public()`. Private settings are kept. The launcher then says "Formatted. Copy apps over USB disk mode." |
+| Format settings volume | A confirmation screen, then `zeniba_recovery.format_private()`. The private volume holds only the boot selection. The launcher then says "Settings erased: boot apps cleared. Apps kept." |
 | Open the launcher | The launcher, with whatever the public volume offers |
 
 The confirmation screen erases only after three presses of B. Any other button cancels and writes nothing. In a disk-mode boot the menu leaves out retry, disk mode and the app volume format, because the USB host owns the public volume.
@@ -220,11 +222,14 @@ Before the fixtures run, [`fake_names.py`](../experiment/launcher/test/fake_name
 - **Disk mode from recovery without a runtime.** After a boot with no saved apps and a saved network, the launcher, "Storage and recovery", then "USB disk mode". The network service is shut down before the one disk-mode reset.
 - **Gesture.** C held starts nothing and opens recovery, from which the launcher opens and the clock launches with no worker.
 - **Wi-Fi.** With a saved network and an association that takes 2 s, the service is created and the join starts after the foreground runs. The selection is read before the launch. The clock ticks while joining, the link comes up after 2 s, and both apps keep running. With a network that never answers, the join fails at the service's 30 s deadline and the clock draws at least 30 different times meanwhile. The service then retries the join by itself (HF11), so the status line may show `N:joining` again. In a second boot the network starts answering after the failure, and the link comes up through the retry 5 s later, without any wearer action.
-- **Format.** Three presses of B format a public volume whose boot sector is zero. Nothing is written after one or two. The launcher opens and the private partition is byte-identical.
+- **Format.** Three presses of B format a public volume whose boot sector is zero. Nothing is written after one or two. The launcher opens with "Formatted. Copy apps over USB disk mode." and the private partition is byte-identical.
+- **Names outside ASCII.** A folder written by a host as `caf\x82` (code page 437) is listed as `café` and drawn as `>caf?` with its reason, one cell per character. Every string the shell draws is printable ASCII, and a string that already is passes through without a copy.
+- **Selection after a rescan.** With clock selected, a package listed before it is removed and C pressed: clock stays selected. A new package that lands before it: clock stays selected. "USB disk mode" stays selected when a package is removed. When the selected package itself is removed, the row number stays. Home from the clock keeps the clock row, and "Open the launcher" in recovery returns to "Storage and recovery".
+- **Settings format.** With both littlefs superblocks zeroed, recovery offers "Format settings volume". Three presses of B format it, the public partition is byte-identical, and the launcher says "Settings erased: boot apps cleared. Apps kept."
 
 [`run.py`](../experiment/launcher/test/run.py) runs one fixture (`--fixture`) and then its mutants (`--mutants`, a module defining `MUTANTS`). Each mutant removes one safeguard from a copy of a file in `<src>`, `zeniba_shell.py` unless it names another, and must fail a check that names its reason. A pattern that is not found exactly once fails the run. `--jobs` runs that many of them at once and keeps the output in table order. It prints `mutants: N passed of M`, and the derivation requires N = M. The paths of the temporary `<src>`, `<fakes>` and mutant copies are written as `<src>`, `<fakes>` and `<mutant>` in the output and the saved logs, so `nix build --rebuild` reproduces them. Later tasks add their own fixture and mutants module to `default.nix`.
 
-[`mutants.py`](../experiment/launcher/test/mutants.py) has the 19 mutants for `shell.py`: foreground before worker, Wi-Fi before the foreground, disk boot not checked first, gesture ignored, unusable volume not sent to recovery, failed foreground keeping the display, a skipped worker ending the boot, launches using only the boot registration, registration not waiting out a pending launch, disk mode without stopping the apps, format without stopping the apps, format with a slot still occupied, disk mode with a slot still occupied, recovery's disk mode without the stop, an incompatible package launched, Home not latched, format after one press, a worker's stop reason dropped, and (HF11, in a copy of `zeniba_net.py`) a service that never rejoins by itself. Four patterns were rebased onto the seam refactor without changing what they remove, and the launch-order one again for the `OWNED_REF` fix. The boot launch order now passes the package id, and `start_saved()` has the late `OWNED_REF` registration between the worker spawn and the foreground launch, so the mutant removes the spawn and puts it after the launch, inside the foreground branch. The boot's network start is told apart from `start_defaults()` by the line before it. The two stop-notice patterns moved into `Shell.ended()` one indent left, and the failed-foreground one includes the line before it, because `start_saved()` has an `open_launcher(why)` at the same depth.
+[`mutants.py`](../experiment/launcher/test/mutants.py) has the 23 mutants for `shell.py`: foreground before worker, Wi-Fi before the foreground, disk boot not checked first, gesture ignored, unusable volume not sent to recovery, failed foreground keeping the display, a skipped worker ending the boot, launches using only the boot registration, registration not waiting out a pending launch, disk mode without stopping the apps, format without stopping the apps, format with a slot still occupied, disk mode with a slot still occupied, recovery's disk mode without the stop, an incompatible package launched, Home not latched, format after one press, a worker's stop reason dropped, text drawn byte by byte, the settings format reusing the app-volume message, a rescan keeping the index, the rescan taking recovery's selection for the launcher's, and (HF11, in a copy of `zeniba_net.py`) a service that never rejoins by itself. Four patterns were rebased onto the seam refactor without changing what they remove, and the launch-order one again for the `OWNED_REF` fix. The boot launch order now passes the package id, and `start_saved()` has the late `OWNED_REF` registration between the worker spawn and the foreground launch, so the mutant removes the spawn and puts it after the launch, inside the foreground branch. The boot's network start is told apart from `start_defaults()` by the line before it. The two stop-notice patterns moved into `Shell.ended()` one indent left, and the failed-foreground one includes the line before it, because `start_saved()` has an `open_launcher(why)` at the same depth.
 
 [`seams.py`](../experiment/launcher/test/seams.py) checks the interface in [For later tasks](#for-later-tasks), with extension stand-ins put into `sys.modules` under the `EXTENSIONS` names:
 
@@ -252,12 +257,12 @@ The `_zeniba` stand-in is Python, not `zeniba_runtime.c`. Its register rule mirr
 
 ### Results
 
-From a run on the build host, 9 December 2026:
+From a run on the build host, 9 December 2026, with the shell figures from 12 December 2026 (HF11, after HF12):
 
 ```
 fake names: _zeniba, zeniba_ipc, _zeniba_board and _zeniba_net match their C tables
-shell: 150 checks, ok
-mutants: 18 passed of 18
+shell: 188 checks, ok
+mutants: 23 passed of 23
 shell host tests: ok
 seams: 131 checks, ok
 mutants: 9 passed of 9
