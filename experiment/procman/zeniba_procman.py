@@ -122,12 +122,12 @@ def notice(sh, n):
 
 def stop(sh, slot):
     """Stops the occupant of slot through the supervisor (stop_slot()).
-    Returns the message to show."""
+    Returns the message to show and whether it reports a success."""
     gen = sh.z.occupant(slot) if sh.runtime else 0
     if not gen:
-        return "Nothing to stop"
+        return "Nothing to stop", False
     ok = sh.stop_slot(slot, gen)
-    return ("Stopped #%d" % gen) if ok else ("#%d did not stop" % gen)
+    return ("Stopped #%d" if ok else "#%d did not stop") % gen, ok
 
 
 def resume_held(sh):
@@ -145,6 +145,7 @@ class ProcScreen:
     def __init__(self):
         self.sel = FG
         self.message = ""
+        self.good = False  # message reports a success
 
     def draw(self, sh):
         held = sh.runtime and sh.z.phase(FG) == PHASE_HELD
@@ -157,7 +158,7 @@ class ProcScreen:
             # The state may name the owner, so it gets a second line.
             ui.paragraph(sh, y + 11, state, pitch=9, indent=1)
             y += 33
-        ui.message(sh, self.message, self.message.startswith("Stopped"), bottom=ui.KEYS_Y - 1)
+        ui.message(sh, self.message, self.good, bottom=ui.KEYS_Y - 1)
         keys = []
         if self.sel == FG and held:
             keys.append(("A", "RESUME"))
@@ -174,8 +175,9 @@ class ProcScreen:
             self.sel = WORKER if self.sel == FG else FG
             self.message = ""
         elif keys & B:
-            self.message = stop(sh, self.sel)
+            self.message, self.good = stop(sh, self.sel)
         elif keys & A:
+            self.good = False
             self.message = resume_held(sh) if self.sel == FG else "Select FG to resume"
 
 

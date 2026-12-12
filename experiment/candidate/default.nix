@@ -206,6 +206,14 @@ let
     "clock"
     "clock-unset"
     "clock-last-second"
+    "launcher-home"
+    "launcher-deleted"
+    "delete-long-name-refused"
+    "delete-elided-for-speakers"
+    "set-clock-rtc-status"
+    "format-apps-failed"
+    "format-apps-done"
+    "format-settings-in-recovery"
   ];
   board = ../board-services;
   preview = pkgs.stdenv.mkDerivation {

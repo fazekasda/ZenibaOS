@@ -104,11 +104,13 @@ class FilesScreen:
         self.entries = []
         self.sel = 0
         self.message = ""
+        self.good = False  # message reports a success
 
     def load(self, path):
         self.path = path
         self.sel = 0
         self.message = ""
+        self.good = False
         try:
             self.entries = list_dir(path)
         except Exception as e:  # noqa: BLE001
@@ -138,10 +140,10 @@ class FilesScreen:
                     ui.INK if here else ui.SOFT if self.entries[i][1] else ui.TEXT)
             y += ui.ROW
         if self.message:
-            ui.message(sh, self.message, self.message == "Kept", bottom=ui.KEYS_Y - 1)
+            ui.message(sh, self.message, self.good, bottom=ui.KEYS_Y - 1)
         elif n and len(full_name(self.entries[self.sel])) > ui.COLS - 7:
             # A name the row may have cut.
-            ui.paragraph(sh, ui.DETAIL_Y, full_name(self.entries[self.sel]))
+            ui.name(sh, ui.DETAIL_Y, full_name(self.entries[self.sel]))
         ui.keys(sh, self.actions())
         sh.present()
 
@@ -171,6 +173,7 @@ class FilesScreen:
             return sh.open_launcher("")
         if keys & C:
             return self.up(sh)
+        self.good = False  # every key below clears or replaces the message
         n = len(self.entries)
         if not n:
             return
@@ -297,18 +300,25 @@ class DeleteScreen:
 
     def draw(self, sh):
         ui.screen(sh, "DELETE?", rail=ui.DANGER)
-        # The whole name, 51 bytes at most: large if it fits, else in full
-        # on up to three lines.
+        # Any folder can be deleted, so the name can be longer than the 51
+        # bytes a package may have, up to FAT's 255 characters: large if it
+        # fits, else on up to three lines that keep its start and its end.
         if len(self.pkg_id) * 2 <= ui.COLS:
             sh.text(ui.X, 18, self.pkg_id, ui.DANGER, 2)
             y = 38
         else:
-            y = ui.paragraph(sh, 16, "apps/%s" % self.pkg_id, ui.DANGER, 3, 9) + 4
+            y = ui.name(sh, 14, "apps/%s" % self.pkg_id, ui.DANGER, 3) + 2
         if self.affected:
             sh.text(ui.X, y, "Stops first:", ui.KEY)
-            y += 10
-            for _slot, gen, why in self.affected[:3]:
-                y = ui.paragraph(sh, y, "%s #%d" % (why, gen), ui.TEXT, 3, indent=1)
+            y += 9
+            # At most a foreground and a worker. The instance number has its
+            # own column; a worker's owner goes below, on up to two lines.
+            for _slot, gen, why in self.affected:
+                why, _sep, owner = why.partition(" owned by ")
+                ui.status(sh, why + " owned by" if owner else why, "#%d" % gen, y - 1, ui.TEXT)
+                y += ui.LINE
+                if owner:
+                    y = ui.name(sh, y, owner)
         else:
             sh.text(ui.X, y, "Nothing of it is running.", ui.SOFT)
             y += 10
@@ -325,11 +335,11 @@ class DeleteScreen:
             if why is None:
                 sh.log("deleted package %s" % self.pkg_id)
                 _FILES.load(APPS)
-                return sh.open_launcher("Deleted %s" % self.pkg_id)
+                return sh.open_launcher("Deleted %s" % self.pkg_id, True)
             self.message = why
             sh.log("delete of %s refused: %s" % (self.pkg_id, why))
         elif keys & (B | C | HOME):
-            _FILES.message = "Kept"
+            _FILES.message, _FILES.good = "Kept", True
             sh.open_screen(MODE_FILES)
 
 

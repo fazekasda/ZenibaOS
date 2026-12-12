@@ -102,6 +102,17 @@ def fold(text, rows, cols=COLS):
     return out
 
 
+def name_lines(s, rows, cols=COLS):
+    """A name in at most rows lines, broken at the width and not at spaces.
+    A longer one keeps its start and its end around "<...>", which ends a
+    line. No FAT name contains < or >, so the mark is never part of one."""
+    s = printable(str(s))
+    if len(s) > rows * cols:
+        end = cols * (rows // 2) if rows > 1 else (cols - 5) // 2
+        s = s[:rows * cols - end - 5] + "<...>" + s[len(s) - end:]
+    return [s[i:i + cols] for i in range(0, len(s), cols)]
+
+
 def right_x(s, scale=1, edge=W - X):
     """The x at which s ends at edge."""
     return edge - (len(s) * CELL - 1) * scale
@@ -143,8 +154,9 @@ def status(sh, left, right="", y=STATUS_Y, color=SOFT):
     """One line of state: left cut to what right leaves."""
     if right:
         right = clip(right, COLS - 4)
-        sh.text(right_x(right), y + 1, right, color)
     sh.text(X, y + 1, clip(left, COLS - (len(right) + 1 if right else 0)), color)
+    if right:
+        sh.text(right_x(right), y + 1, right, color)
 
 
 def paragraph(sh, y, text, color=SOFT, rows=2, pitch=LINE, indent=0):
@@ -152,6 +164,14 @@ def paragraph(sh, y, text, color=SOFT, rows=2, pitch=LINE, indent=0):
     Returns the y below it."""
     for s in fold(text, rows, COLS - indent):
         sh.text(X + indent * CELL, y, s, color)
+        y += pitch
+    return y
+
+
+def name(sh, y, s, color=SOFT, rows=2, pitch=LINE):
+    """name_lines() from y. Returns the y below them."""
+    for line in name_lines(s, rows):
+        sh.text(X, y, line, color)
         y += pitch
     return y
 

@@ -26,11 +26,11 @@ The framebuffer is 160 x 120. The panel shows each pixel as 2 x 2. A character c
 
 Some screens need to spend the rows differently:
 
-- A message is a band of one to three lines that ends where the detail starts. The list gives up rows for it and scrolls, so the selected row and its detail both stay visible. Boot reasons do the same from the top of the list.
+- A message is a band of one to three lines that ends where the detail starts. The list gives up rows for it and scrolls, so the selected row and its detail both stay visible. Boot reasons do the same from the top of the list. A normal Home press adds no line: the title says "ZenibaOS Home".
 - Recovery puts the volume states above its menu and has no detail lines.
 - USB disk mode has two key strips, because `HOME+RESET` is too wide to share one.
 
-The selected row has three signs: the bar, the inverted text and a `>`. Errors are dark text on a coral band, results are light text on blue. A key that the shell would refuse now has a dim cap, such as `B BUSY` while a worker holds the slot. Text that does not fit ends in `..`, and the full name or reason is below the list or on the next screen where there is room. Characters outside printable ASCII draw as `?`, one cell each.
+The selected row has three signs: the bar, the inverted text and a `>`. Errors are dark text on a coral band, results are light text on blue. The code that did the work says which one it is, in a flag beside the text; no screen guesses from the words. Amber is the reason a screen opened. A key that the shell would refuse now has a dim cap, such as `B BUSY` while a worker holds the slot. The lines above the key strip say only what the strip does not. Text that does not fit ends in `..`, and the full name or reason is below the list or on the next screen where there is room. A delete target or a saved boot app that is still too long keeps its start and its end around `<...>`. Characters outside printable ASCII draw as `?`, one cell each.
 
 The two confirmations, erase and delete, have a coral title bar and the target in double size. Recovery and USB disk mode have an amber one. Each erase press fills one of three boxes.
 
@@ -69,7 +69,7 @@ def draw(self, sh):
 
 The strip is not clipped. The console fixture fails if one leaves the panel. Apps should not import this module, which is not part of the app API; the clock has its own copy of the colours and the mark.
 
-The redraw adds 3,212 bytes to the U01 image and 4,852 bytes to the V1 candidate, which leaves 509,020 bytes of the firmware partition free. Static SRAM is unchanged.
+The redraw adds 4,132 bytes to the U01 image and 6,068 bytes to the V1 candidate, which leaves 507,804 bytes of the firmware partition free. Static SRAM is unchanged.
 
 ## Pictures without a badge
 
@@ -94,12 +94,12 @@ The pictures show geometry and RGB565 values. They do not show the panel's contr
 - every character is printable ASCII, and text has a contrast of at least 4.5 to 1 against what is behind it;
 - a list has exactly one focus bar, over the full width, and only that row starts with `>`.
 
-It also checks the key strips against what the keys do, the target and the press count of both confirmations, names of 51 bytes, long errors, a full list, and that the dark screens are one black fill. [`console_mutants.py`](../experiment/candidate/test/console_mutants.py) has 18 mutants, and each must fail the check that names its fault.
+It also checks the key strips against what the keys do, the target and the press count of both confirmations, names of 51 bytes and of 250 characters, the largest instance numbers, long errors, the colour of every format, RTC and save result, a full list, and that the dark screens are one black fill. [`console_mutants.py`](../experiment/candidate/test/console_mutants.py) has 25 mutants, and each must fail the check that names its fault.
 
 ```
-184 checks
+256 checks
 console: ok
-mutants: 18 passed of 18
+mutants: 25 passed of 25
 console host tests: ok
 ```
 

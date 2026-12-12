@@ -31,6 +31,21 @@ FILES["apps/%s/main.py" % LONG] = CLOCK_APP
 FILES["apps/%s/data-with-an-equally-long-file-name.bin" % LONG] = b"x" * 5000
 FILES["apps/%s/app.json" % LONG] = b'{"foreground": "main.py", "worker": "bg.py"}'
 FILES["apps/%s/bg.py" % LONG] = shellkit.TICKER
+# A package of that name whose foreground starts its own worker on A. With no
+# name in app.json the shell falls back to the folder for its label.
+OWNER = b"""import _zeniba as z
+
+
+def start(ctx):
+    pass
+
+
+def on_event(ctx, kind, arg):
+    if kind == 0x4201 and arg & 0x10:
+        z.spawn_worker(3)
+"""
+OWNED = dict(FILES)
+OWNED["apps/%s/main.py" % LONG] = OWNER
 
 SEEN = []
 
@@ -175,8 +190,9 @@ def case_launcher():
     check(select(sh, "clock"), "clock listed")
     list_screen("launcher")
     check(focus() == [">clock", "FG"], "the row shows its name and role (%r)" % (focus(),))
+    check("No default app set." in texts(), "the routine reason takes one line (%r)" % (texts(),))
     check("%d/%d" % (sh.sel + 1, n) in texts(), "the masthead shows the position in the list (%r)" % (texts()[:2],))
-    check("W:-" in texts() and "N:up" in texts(), "the status line shows the worker and the link (%r)" % (texts(),))
+    check("Worker:-" in texts() and "Net:up" in texts(), "the status line shows the worker and the link (%r)" % (texts(),))
     check(labels() == [("A", "OPEN"), ("C", "RESCAN")], "keys of a foreground app (%r)" % (labels(),))
     check(select(sh, "Ticker"), "Ticker listed")
     check(labels() == [("B", "WORKER"), ("C", "RESCAN")], "keys of a worker with the slot free (%r)" % (labels(),))
@@ -184,7 +200,7 @@ def case_launcher():
     list_screen("launcher-worker-started")
     check(band(RAIL) == "Worker Ticker running" and not band(DANGER), "a started worker is reported as a result, "
           "not as an error (%r)" % (texts(),))
-    check("W:Ticker" in texts(), "the status line names the worker")
+    check("Worker:Ticker" in texts(), "the status line names the worker")
     check(labels() == [("B", "BUSY"), ("C", "RESCAN")] and strip()[0][2] != KEY,
           "B is dim and says BUSY while a worker holds the slot (%r)" % (strip(),))
     check(select(sh, "Combo"), "Combo listed")
@@ -216,6 +232,23 @@ def case_launcher():
             break
     list_screen("launcher-crowded")
     check([s for s in texts() if s.endswith("..")], "text that was cut says so")
+    h.down()
+    h.case("launcher: the status line's names, and a routine Home press")
+    volume(FILES, ("clock", "ticker"))
+    sh = shell()
+    press(sh, HOME)
+    list_screen("launcher-home")
+    check(sh.reason == "Home" and "ZenibaOS Home" in texts() and len([s for s in texts() if "Home" in s]) == 1,
+          "Home is said in the masthead and takes no row (%r %r)" % (sh.reason, texts()))
+    check("clock" in focus()[0] or len([o for o in shown() if o[0] == "text" and 22 <= o[2] < 92 and o[1] == 2]) == 7,
+          "seven rows (%r)" % (texts(),))
+    for wk, net, want in (("Minutely", "up", ["Net:up", "Worker:Minutely"]),
+                          ("Minutely", "joining", ["N:joining", "Worker:Minutely"]),
+                          (LONG[:20], "up", ["N:up", "W:" + LONG[:17] + ".."])):
+        sh.wk_label, sh.net_note = wk, net
+        sh.draw()
+        line = sorted(o[3] for o in shown() if o[0] == "text" and o[2] == 14)
+        check(line == want and not faults(shown()), "the longest names that fit (%r)" % (line,))
     h.down()
 
 
@@ -277,6 +310,9 @@ def case_settings():
     sh = shell()
     open_row(sh, "Boot apps")
     list_screen("boot-apps")
+    t = texts()
+    check("Saved FG: clock" in t and "Saved WK: ticker" in t, "the saved pair, one line each (%r)" % (t,))
+    check("Up/Down: move to Save" in t and "C/HOME: exit without Save" in t, "what the keys do not say (%r)" % (t,))
     check(focus() == [">FG: clock"] and labels()[:2] == [("A", "NEXT"), ("B", "PREV")], "A and B step the choice (%r %r)"
           % (focus(), labels()))
     scr = sh.screens["bootapps"][0]
@@ -288,10 +324,27 @@ def case_settings():
     press(sh, A)
     list_screen("boot-apps-saved")
     check(band(RAIL) == "Saved; applies at the next boot.", "the save is confirmed (%r)" % (texts(),))
-    scr.message = "Not saved: OSError(28, 'No space left on device, and the reason goes on')"
-    redraw(sh)
+    press(sh, A)
+    check(band(RAIL) == "Unchanged; nothing written.", "an unchanged save is no error (%r)" % (texts(),))
+    import zeniba_settings
+
+    press(sh, UP)
+    press(sh, A)
+    press(sh, DOWN)
+    real = zeniba_settings.save
+
+    def full(fg, wk):
+        raise OSError(28, "No space left on device, and the reason goes on")
+
+    zeniba_settings.save = full
+    try:
+        press(sh, A)
+    finally:
+        zeniba_settings.save = real
     list_screen("boot-apps-error")
-    check(band(DANGER).startswith("Not saved"), "a failed save is an error band")
+    check(band(DANGER).startswith("Not saved") and not band(RAIL), "a failed save is an error band (%r)" % (texts(),))
+    press(sh, A)
+    check(band(RAIL).startswith("Saved;") and not band(DANGER), "and the next one that works is a result")
     open_row(sh, "Set clock")
     scr = sh.screens["setclock"][0]
     names = []
@@ -302,9 +355,10 @@ def case_settings():
         want = ("%04d" if i == 0 else "%02d") % scr.t[i]
         check(len(cursor) == 1 and on == [want], "the cursor is on field %d (%r, %r)" % (i + 1, on, want))
         names.append(labels()[:2])
+        check(labels()[2] == ("HOME", "EXIT"), "HOME leaves from every field")
         if i < 5:
             press(sh, A)
-    check(names[0] == [("A", "NEXT"), ("B", "BACK")] and names[1] == [("A", "NEXT"), ("B", "PREV")]
+    check(names[0] == [("A", "NEXT"), ("B", "EXIT")] and names[1] == [("A", "NEXT"), ("B", "PREV")]
           and names[5] == [("A", "SET"), ("B", "PREV")], "A and B name what they do on each field (%r)" % (names,))
     press(sh, A)
     shot("set-clock-done")
@@ -313,6 +367,29 @@ def case_settings():
     press(sh, A)
     shot("set-clock-refused")
     check(band(DANGER).endswith("the clock was not set."), "a refusal is a whole error band (%r)" % (texts(),))
+    scr.t = [2026, 12, 9, 12, 0, 0]
+    # The RTC's own failures, whose words do not say "not".
+    board._state["set_status"] = 3
+    press(sh, A)
+    shot("set-clock-rtc-status")
+    check(band(DANGER).startswith("The RTC reports status 3") and not band(RAIL),
+          "an RTC status is an error, not a result (%r)" % (texts(),))
+    board._state["set_status"] = 0
+    real = board.rtc_set
+
+    def broken(_text):
+        raise OSError(5)
+
+    board.rtc_set = broken
+    try:
+        press(sh, A)
+    finally:
+        board.rtc_set = real
+    shot("set-clock-rtc-error")
+    check(band(DANGER).startswith("The RTC refused") and not band(RAIL),
+          "an RTC that raises is an error, not a result (%r)" % (texts(),))
+    press(sh, A)
+    check(band(RAIL).startswith("Clock set to") and not band(DANGER), "a set that works after them is a result")
     h.down()
 
 
@@ -365,16 +442,71 @@ def case_files():
     list_screen("files-kept")
     check(band(RAIL) == "Kept" and scr.path == "/system/apps", "keeping is confirmed")
     check(goto(LONG.encode()), "long folder listed")
+    h.down()
+    h.case("files: a delete that stops a long-named app and the worker it owns")
+    volume(OWNED, (LONG, None))
+    sh = shell()
+    press(sh, A)
+    run(sh, 200)
+    gens = z.occupant(FG), z.occupant(WK)
+    press(sh, HOME)
+    open_row(sh, "Files")
+    scr = sh.screens["files"][0]
+    check(goto(b"apps"), "apps listed")
+    press(sh, A)
+    check(goto(LONG.encode()), "long folder listed")
     press(sh, B)
     d = sh.screens["filesdel"][0]
-    d.affected = [(FG, 1234, "held foreground"), (WK, 1235, "worker owned by " + LONG[:32])]
+    check(d.affected == [(FG, gens[0], "held foreground"), (WK, gens[1], "worker owned by " + LONG)],
+          "the shell names the folder as the owner (%r)" % (d.affected,))
+
+    def whole(name, g):
+        shot(name)
+        t = texts()
+        check("".join(t).count(LONG) == 2 and t.count("#%d" % g[0]) + t.count("#%d" % g[1]) == (2 if g[0] != g[1] else 4),
+              "%s: the whole target, the whole owner and both instances (%r)" % (name, t))
+
+    whole("delete-long-name", gens)
+    undo = stuck(FG)
+    try:
+        press(sh, A)
+    finally:
+        undo()
+    check(band(DANGER) == "An app did not stop; nothing was deleted.", "the refusal is whole (%r)" % (texts(),))
+    whole("delete-long-name-refused", gens)
+    top = (1 << 32) - 2, (1 << 32) - 1
+    d.affected = [(FG, top[0], "held foreground"), (WK, top[1], "worker owned by " + LONG)]
     redraw(sh)
-    shot("delete-long-name")
-    t = "".join(texts())
-    check(LONG in t and "#1234" in t and "#1235" in t, "the whole target and both instances (%r)" % (texts(),))
-    d.message = "An app did not stop; nothing was deleted."
-    redraw(sh)
-    shot("delete-long-name-refused")
+    whole("delete-largest-instances", top)
+    h.case("files: names longer than a package may have")
+    faces = []
+    for end in ("-for-visitors", "-for-speakers"):
+        name = "badge " + "x" * 230 + end
+        d.pkg_id, d.message = name, ""
+        d.affected = [(FG, 1234, "held foreground"), (WK, 1235, "worker owned by " + name)]
+        redraw(sh)
+        shot("delete-elided" + end)
+        t = texts()
+        lines = [o[3] for o in shown() if o[0] == "text" and o[5] == DANGER]
+        check(len(lines) == 3 and lines[0].startswith("apps/badge x") and lines[1].endswith("<...>")
+              and lines[2].endswith(end), "the target keeps its start and its end around a mark (%r)" % (lines,))
+        check("#1234" in t and "#1235" in t and [s for s in t if s.endswith("<...>") and s not in lines],
+              "both instances, and the owner cut the same way (%r)" % (t,))
+        faces.append(lines)
+    check(faces[0] != faces[1], "two names that differ at the end look different")
+    h.down()
+    h.case("files: the launcher reports a delete as a result")
+    volume(FILES, ("clock", None))
+    sh = shell()
+    open_row(sh, "Files")
+    scr = sh.screens["files"][0]
+    goto(b"apps")
+    press(sh, A)
+    goto(b"combo")
+    press(sh, B)
+    press(sh, A)
+    list_screen("launcher-deleted")
+    check(band(RAIL) == "Deleted combo" and not band(DANGER), "deleted (%r)" % (texts(),))
     h.down()
 
 
@@ -426,9 +558,92 @@ def case_recovery():
     h.down()
 
 
+def erase(sh, item):
+    to_confirm(sh, item)
+    for _ in range(3):
+        press(sh, B)
+
+
+def case_format():
+    def fails(*_a, **_k):
+        raise OSError(5, "flash write failed")
+
+    def settings_broken():
+        rp2.FLASH[h.PRIVATE[0]:h.PRIVATE[0] + 8192] = b"\x00" * 8192
+
+    def apps_broken():
+        rp2.FLASH[h.PUBLIC[0]:h.PUBLIC[0] + 4096] = b"\xff" * 4096
+
+    h.case("format results: the app volume")
+    volume(FILES, ("clock", None))
+    apps_broken()
+    sh = shell()
+    import zeniba_volumes as zv  # each boot imports its modules afresh
+
+    real = zv._format
+    zv._format = fails
+    try:
+        erase(sh, "Format the app volume")
+    finally:
+        zv._format = real
+    list_screen("format-apps-failed")
+    check(sh.mode == "recovery" and band(DANGER).startswith("App volume format failed:") and not band(RAIL),
+          "a failed app volume format is an error in recovery (%r %r)" % (sh.mode, texts()))
+    erase(sh, "Format the app volume")
+    list_screen("format-apps-done")
+    check(sh.mode == "launcher" and band(RAIL).startswith("Formatted.") and not band(DANGER),
+          "a good one is a result on the launcher, with no error left (%r %r)" % (sh.mode, texts()))
+    press(sh, DOWN)
+    check(band(RAIL).startswith("Formatted.") and not band(DANGER), "also after the next key")
+    sh.stop_guests = lambda: False
+    press(sh, UP)
+    check(select(sh, "USB disk mode"), "USB disk mode listed")
+    press(sh, A)
+    check(band(DANGER) == "USB disk mode refused" and not band(RAIL),
+          "a refusal after it does not inherit the result's colour (%r)" % (texts(),))
+    h.down()
+
+    h.case("format results: the settings volume")
+    volume(FILES)
+    settings_broken()
+    sh = shell()
+    to_recovery(sh, "Format settings volume")
+    import zeniba_storage as zs
+
+    good, zs.format_private = zs.format_private, fails
+    try:
+        erase(sh, "Format settings volume")
+    finally:
+        zs.format_private = good
+    list_screen("format-settings-failed")
+    check(sh.mode == "recovery" and band(DANGER).startswith("Settings format failed:") and not band(RAIL),
+          "a failed settings format is an error and claims nothing (%r %r)" % (sh.mode, texts()))
+    erase(sh, "Format settings volume")
+    list_screen("format-settings-done")
+    check(sh.mode == "launcher" and band(RAIL).startswith("Settings erased:") and not band(DANGER),
+          "a good one is a result on the launcher (%r %r)" % (sh.mode, texts()))
+    h.down()
+
+    h.case("format results: the settings volume while the app volume is unusable")
+    volume(FILES)
+    settings_broken()
+    apps_broken()
+    sh = shell()
+    erase(sh, "Format settings volume")
+    list_screen("format-settings-in-recovery")
+    check(sh.mode == "recovery" and band(RAIL).startswith("Settings erased:") and not band(DANGER),
+          "the result stays a result in recovery (%r %r)" % (sh.mode, texts()))
+    to = [i[0] for i in sh.recovery_items].index("Retry the app volume")
+    for _ in range((to - sh.sel) % len(sh.recovery_items)):
+        press(sh, DOWN)
+    press(sh, A)
+    check(band(DANGER).startswith("app volume:") and not band(RAIL), "a retry that fails is an error (%r)" % (texts(),))
+    h.down()
+
+
 def to_confirm(sh, item):
     names = [i[0] for i in sh.recovery_items]
-    while sh.sel != names.index(item):
+    for _ in range((names.index(item) - sh.sel) % len(names)):
         press(sh, DOWN)
     press(sh, A)
     check(sh.mode == "confirm", "%s asks first" % item)
@@ -508,6 +723,13 @@ def case_parts():
     long = ui.fold("word " * 30 + "x" * 60, 2)
     check(len(long) == 2 and max(len(s) for s in long) <= 26 and long[1].endswith(".."), "fold marks a cut (%r)" % (long,))
     check(ui.fold("one line", 2) == ["one line"], "and leaves short text alone")
+    check(ui.name_lines("a b" * 8, 2) == ["a b" * 8] and ui.name_lines("x" * 52, 2) == ["x" * 26] * 2,
+          "a name that fits is whole")
+    for rows in (1, 2, 3):
+        out = ui.name_lines("start" + "x" * 250 + "end", rows)
+        check(len(out) == rows and max(len(s) for s in out) <= 26 and out[0].startswith("start")
+              and out[-1].endswith("end") and len([s for s in out if "<...>" in s]) == 1,
+              "a longer one keeps both ends in %d lines (%r)" % (rows, out))
     check([ui.window(s, 0, 10, 3) for s in (0, 2, 3, 9)] == [0, 0, 1, 7] and ui.window(1, 5, 10, 3) == 1
           and ui.window(0, 5, 2, 7) == 0, "window follows the selection and stays inside the list")
     ui.screen(sh, "café\n" * 9, "1234567890123456")
@@ -523,6 +745,7 @@ case_processes()
 case_settings()
 case_files()
 case_recovery()
+case_format()
 case_disk()
 case_clock()
 case_dark()

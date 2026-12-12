@@ -121,6 +121,7 @@ class BootScreen:
                     _start(self.opts[1], self.sel["worker"])]
         self.row = FIELD_FG
         self.message = ""
+        self.good = False  # message reports a success
 
     def values(self):
         return self.opts[0][self.idx[0]], self.opts[1][self.idx[1]]
@@ -134,12 +135,18 @@ class BootScreen:
             ui.row(sh, y, label, selected=i == self.row)
             y += ui.ROW
         s = self.sel
-        y = ui.paragraph(sh, y + 4, "Saved: FG %s, WK %s" % (_name(s["foreground"], "none"),
-                                                             _name(s["worker"], "none")), rows=3)
+        # One line each, two for a long name while no message needs the room.
+        y += 4
+        for tag, key in (("FG", "foreground"), ("WK", "worker")):
+            v = _name(s[key], "none")
+            if self.message:
+                v = ui.name_lines(v, 1, ui.COLS - 10)[0]
+            y = ui.name(sh, y, "Saved %s: %s" % (tag, v))
         if self.message:
-            ui.message(sh, self.message, not self.message.startswith("Not"), 3, ui.KEYS_Y - 1)
+            ui.message(sh, self.message, self.good, 3, ui.KEYS_Y - 1)
         else:
-            ui.paragraph(sh, ui.DETAIL_Y, "UP/DOWN move. A on Save saves. HOME leaves.")
+            # What the key strip does not say.
+            ui.paragraph(sh, ui.DETAIL_Y, "Up/Down: move to Save\nC/HOME: exit without Save")
         ui.keys(sh, (("A", "SAVE"), ("B", "SAVE"), ("C", "BACK")) if self.row == FIELD_SAVE
                 else (("A", "NEXT"), ("B", "PREV"), ("C", "BACK")))
         sh.present()
@@ -163,14 +170,14 @@ class BootScreen:
         try:
             written, self.sel = save_selection(fg, wk)
         except (OSError, ValueError) as e:
-            self.message = "Not saved: %r" % (e,)
+            self.message, self.good = "Not saved: %r" % (e,), False
             sh.log("boot apps not saved: %r" % (e,))
             return False
         if written:
-            self.message = "Saved; applies at the next boot."
+            self.message, self.good = "Saved; applies at the next boot.", True
             sh.log("boot apps saved foreground=%r worker=%r" % (fg, wk))
         else:
-            self.message = "Unchanged; nothing written."
+            self.message, self.good = "Unchanged; nothing written.", True
         return written
 
 
@@ -223,6 +230,7 @@ class ClockScreen:
         self.t = [2026, 1, 1, 0, 0, 0]
         self.cur = 0
         self.message = ""
+        self.good = False  # message reports a success
 
     def open(self, board):
         try:
@@ -232,6 +240,7 @@ class ClockScreen:
             self.t = [2026, 1, 1, 0, 0, 0]
         self.cur = 0
         self.message = ""
+        self.good = False  # message reports a success
 
     def draw(self, sh):
         ui.screen(sh, "SET CLOCK", ui.position(self.cur, 6))
@@ -247,11 +256,13 @@ class ClockScreen:
                 sh.fill(x - 2, y + 17, len(s) * 12 + 2, 2, ui.KEY)
             sh.text(x, y, s, ui.INK if i == self.cur else ui.TEXT, 2)
         if self.message:
-            ui.message(sh, self.message, "not" not in self.message, 3, ui.KEYS_Y - 1)
+            ui.message(sh, self.message, self.good, 3, ui.KEYS_Y - 1)
         else:
-            ui.paragraph(sh, 83, "UP/DOWN change. A next; A on seconds sets the clock. B back. HOME leaves.", rows=3)
-        ui.keys(sh, (("A", "SET" if self.cur == 5 else "NEXT"), ("B", "PREV" if self.cur else "BACK"),
-                     ("HOME", "BACK")))
+            # What the key strip does not say.
+            ui.paragraph(sh, ui.DETAIL_Y, "Up/Down: change the value\n" + (
+                "HOME: exit without setting" if self.cur == 5 else "A on Second sets the clock"))
+        ui.keys(sh, (("A", "SET" if self.cur == 5 else "NEXT"), ("B", "PREV" if self.cur else "EXIT"),
+                     ("HOME", "EXIT")))
         sh.present()
 
     def key(self, sh, keys):
@@ -267,7 +278,8 @@ class ClockScreen:
                 self.cur += 1
                 return
             why = set_clock(sh.board, tuple(self.t))
-            if why is None:
+            self.good = why is None
+            if self.good:
                 self.message = "Clock set to %s." % time_text(self.t)
                 sh.log("clock set to " + time_text(self.t))
             else:

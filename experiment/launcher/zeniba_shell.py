@@ -143,6 +143,7 @@ COLS = 26
 LINE = 9
 BLACK = 0
 WHITE = 0xFFFF
+HOME_REASON = "Home"  # why the launcher opened after a Home press
 
 A = 0x10
 B = 0x08
@@ -270,7 +271,8 @@ class Shell:
         self.mode = None
         self.reason = ""
         self.message = ""
-        self.good = None  # the message that reports a success, not an error
+        self.good = False  # message reports a success; say() sets both
+        self.reason_good = False  # the same for reason, on the launcher
         self.items = []
         self.sel = 0
         # The launcher's own row: sel while the launcher shows, kept while
@@ -605,7 +607,7 @@ class Shell:
                 self.note("wk_skipped", why=wk[1])
                 wk = None
         if foreground is None:
-            why = "No default app is chosen yet."
+            why = "No default app set."
         else:
             fg = self.resolve(foreground, "foreground")
             if fg[0] is None:
@@ -676,11 +678,11 @@ class Shell:
         """Starts WORKER_REF as an independent worker. True once running."""
         self.used(WORKER_REF)
         if self.z.occupant(WORKER):
-            self.message = "Worker slot busy: %s" % (self.wk_label or "a worker")
+            self.say("Worker slot busy: %s" % (self.wk_label or "a worker"))
             return False
         gen = self.z.spawn_worker(WORKER_REF)
         if gen <= 0:
-            self.message = "Worker not started (%d)" % gen
+            self.say("Worker not started (%d)" % gen)
             return False
         self.procs[WORKER] = Proc(gen, pkg_id, label, "worker")
         self.wk_gen = gen
@@ -695,7 +697,7 @@ class Shell:
             self.note("wk_running", gen=gen)
             return True
         if self.stopped(WORKER, gen) is not None:
-            self.message = "Worker " + self.worker_note
+            self.say("Worker " + self.worker_note)
         return False
 
     def launch_foreground(self, label, pkg_id=None):
@@ -856,7 +858,7 @@ class Shell:
         if self.hooks["home"] and self.emit("home", gen):
             self.note("home_handled", gen=gen)
             return
-        self.open_launcher("Home")
+        self.open_launcher(HOME_REASON)
 
     def resume(self):
         """Gives the foreground the display back. A held one runs its
@@ -940,7 +942,7 @@ class Shell:
         if mode not in self.screens:
             raise ValueError("no screen %r" % (mode,))
         self.mode = mode
-        self.message = ""
+        self.say("")
         self.note("screen", mode=mode)
         self.dirty = True
         self.draw()
@@ -1122,9 +1124,18 @@ class Shell:
 
     # ---- launcher ----
 
-    def open_launcher(self, why=""):
+    def say(self, text, good=False):
+        """The message of the launcher and of recovery. It is an error unless
+        the caller says it reports a success."""
+        self.message = text
+        self.good = good
+
+    def open_launcher(self, why="", good=False):
+        """Opens the launcher with why it opened. good marks why as the
+        result of something the wearer did."""
         self.mode = "launcher"
         self.reason = why
+        self.reason_good = good
         self.scan()
         self.note("launcher", why=why)
         self.dirty = True
@@ -1204,7 +1215,11 @@ class Shell:
         """The launcher's standing notices from y: why it opened, and why no
         worker runs. Returns the y below them."""
         y0 = y
-        if self.reason:
+        if self.reason_good and self.reason:
+            end = y + len(ui.fold(self.reason, 3)) * ui.LINE + 2
+            ui.message(self, self.reason, True, 3, end)
+            y = end + 1
+        elif self.reason and self.reason != HOME_REASON:
             y = ui.paragraph(self, y, self.reason, ui.KEY, 3)
         if self.worker_note and not self.wk_gen and self.worker_note not in self.message:
             # Missing, failed to start, stopped. Together at most five
@@ -1215,13 +1230,19 @@ class Shell:
 
     def draw_launcher(self):
         n = len(self.items)
-        ui.screen(self, "ZenibaOS", ui.position(self.sel, n))
-        wk = "W:" + (self.wk_label if self.wk_gen else "-")
-        ui.status(self, wk, ui.clip("N:" + self.net_note, max(12, ui.COLS - 1 - len(wk))))
+        # A Home press is routine, so it goes beside the name, not in a row.
+        ui.screen(self, "ZenibaOS Home" if self.reason == HOME_REASON else "ZenibaOS", ui.position(self.sel, n))
+        wk = self.wk_label if self.wk_gen else "-"
+        # The longest names of the two that fit the line.
+        for w, net in (("Worker:", "Net:"), ("Worker:", "N:"), ("W:", "N:")):
+            if len(w) + len(wk) + 1 + len(net) + len(self.net_note) <= ui.COLS:
+                break
+        wk = w + wk
+        ui.status(self, wk, ui.clip(net + self.net_note, max(12, ui.COLS - 1 - len(wk))))
         y = self.draw_notices(ui.BODY_Y)
         # As many message lines as leave two rows, one at least.
         fit = (ui.DETAIL_Y - 3 - y - 2 * ui.ROW) // ui.LINE
-        end = ui.message(self, self.message, self.message == self.good, max(1, min(3, fit)))
+        end = ui.message(self, self.message, self.good, max(1, min(3, fit)))
         rows = max(1, (end - y) // ui.ROW)
         self.top = ui.window(self.sel, self.top, n, rows)
         for i in range(self.top, min(n, self.top + rows)):
@@ -1262,7 +1283,7 @@ class Shell:
             if it.pkg is None:
                 return self.run_row(it, keys)
             if self.deleting:
-                self.message = "Busy; try again"
+                self.say("Busy; try again")
             else:
                 self.launch(it.pkg, "foreground" if keys & A else "worker")
         self.dirty = True
@@ -1273,7 +1294,7 @@ class Shell:
         except Exception as e:  # noqa: BLE001 - an extension row never stops the shell
             self.log("row %s raised %r" % (it.label, e))
             self.note("row_error", label=it.label)
-            self.message = ("%s failed" % it.label)[:COLS]
+            self.say(("%s failed" % it.label)[:COLS])
             self.dirty = True
             return False
 
@@ -1292,9 +1313,9 @@ class Shell:
     def _launch(self, pkg, role):
         import zeniba_packages as zp
 
-        self.message = ""
+        self.say("")
         if pkg.id is None:
-            self.message = "Rename this folder"
+            self.say("Rename this folder")
             return False
         # Checked again now: the scan may be older than the volume.
         p = zp.find(pkg.id)
@@ -1302,12 +1323,12 @@ class Shell:
             root, entry = p.launch(role)
         except ValueError as e:
             why = e.args[0] if e.args else p.status()
-            self.message = why[:60]
+            self.say(why[:60])
             self.log("launch refused: %s %s: %s" % (pkg.id, role, why))
             return False
         self.ensure_runtime()
         if role == "worker" and self.z.occupant(WORKER):
-            self.message = "Worker slot busy: %s" % (self.wk_label or "worker")
+            self.say("Worker slot busy: %s" % (self.wk_label or "worker"))
             return False
         self.emit("before_launch", role, p)
         why = self.register(FG_REF if role == "foreground" else WORKER_REF, root, entry)
@@ -1316,14 +1337,14 @@ class Shell:
             if why is not None:
                 self.used(FG_REF)
         if why is not None:
-            self.message = why
+            self.say(why)
             return False
         self.log("launch %s %s from %s/%s" % (role, p.id, root, entry))
         self.note("launch", name=p.id, role=role)
         if role == "worker":
             ok = self.spawn(p.label, WORKER_START_MS, p.id)
             if ok:
-                self.good = self.message = "Worker %s running" % p.label
+                self.say("Worker %s running" % p.label, True)
             self.dirty = True
             return ok
         self.reason = ""
@@ -1366,13 +1387,14 @@ class Shell:
         nothing and does not reset."""
         if not self.stop_guests():
             self.reason = "An app did not stop; USB disk mode was refused."
+            self.reason_good = False
             raise OSError(EBUSY, "an app did not stop")
 
     def disk_request(self):
         try:
             import zeniba_disk as zd
         except ImportError:
-            self.message = "No USB disk mode"
+            self.say("No USB disk mode")
             return False
         self.draw_disk("Stopping apps and restarting as a USB drive...")
         self.note("disk_request")
@@ -1381,7 +1403,7 @@ class Shell:
         except OSError as e:
             self.log("USB disk mode refused: %r" % (e,))
             self.note("disk_refused")
-        self.message = "USB disk mode refused"
+        self.say("USB disk mode refused")
         self.dirty = True
         return False
 
@@ -1417,9 +1439,9 @@ class Shell:
         for name, key in (("App volume", "public"), ("Settings", "private")):
             why = rep[key + "_reason"]
             y = ui.paragraph(self, y, "%s: %s%s" % (name, rep[key], ", " + why if why else ""),
-                             ui.SOFT if rep[key] == zv.MOUNTED else ui.TEXT)
+                             ui.SOFT if rep[key] in (zv.MOUNTED, "formatted") else ui.TEXT)
         y += 2
-        end = ui.message(self, self.message, self.message == self.good, bottom=ui.KEYS_Y - 1)
+        end = ui.message(self, self.message, self.good, bottom=ui.KEYS_Y - 1)
         rows = max(1, (end - y) // ui.ROW)
         top = ui.window(self.sel, 0, n, rows)
         for i in range(top, min(n, top + rows)):
@@ -1441,9 +1463,10 @@ class Shell:
             self.note("recovery_action", action=action)
             if action == "retry":
                 state = zr.retry(log=print)
-                self.message = "app volume: %s" % state[0]
                 if not zv.needs_recovery():
-                    return self.open_launcher("App volume mounted.")
+                    self.say("")
+                    return self.open_launcher("App volume mounted.", True)
+                self.say("app volume: %s" % state[0])
                 return self.open_recovery(self.reason)
             if action == "disk":
                 # The same stop as from the launcher, with or without a
@@ -1480,7 +1503,7 @@ class Shell:
 
         if keys != B:
             self.note("confirm_cancelled")
-            self.good = self.message = "Cancelled; nothing was written."
+            self.say("Cancelled; nothing was written.", True)
             return self.open_recovery(self.reason)
         self.presses += 1
         self.dirty = True
@@ -1491,19 +1514,26 @@ class Shell:
             why = self.reason
             if not self.stop_guests():
                 self.note("format_refused")
-                self.message = "Apps did not stop; refused"
+                self.say("Apps did not stop; refused")
                 return self.open_recovery("An app did not stop, so nothing was erased.")
             self.reason = why
         phrase = zv.CONFIRM if self.confirm == "format_public" else zs.CONFIRM
         fn = zr.format_public if self.confirm == "format_public" else zr.format_private
         state = fn(read=lambda _p: phrase, log=print)
         self.note("formatted", target=self.confirm, state=state)
-        self.message = "%s: %s" % (self.confirm, state if isinstance(state, str) else state[0])
+        # A state, or a word when the format was refused before it began.
+        got = state if isinstance(state, str) else state[0]
+        if got != (zv.MOUNTED if self.confirm == "format_public" else zs.FORMATTED):
+            # It may have erased part of the volume: say only that it failed.
+            self.say("%s format failed: %s" % ("App volume" if self.confirm == "format_public" else "Settings", got))
+            return self.open_recovery(self.reason)
+        self.say("")
+        if self.confirm == "format_public":
+            return self.open_launcher("Formatted. Copy apps over USB disk mode.", True)
+        # The private volume holds the boot selection only.
         if not zv.needs_recovery():
-            if self.confirm == "format_private":
-                # The private volume holds the boot selection only.
-                return self.open_launcher("Settings erased: boot apps cleared. Apps kept.")
-            return self.open_launcher("Formatted. Copy apps over USB disk mode.")
+            return self.open_launcher("Settings erased: boot apps cleared. Apps kept.", True)
+        self.say("Settings erased: boot apps cleared.", True)
         return self.open_recovery(self.reason)
 
 

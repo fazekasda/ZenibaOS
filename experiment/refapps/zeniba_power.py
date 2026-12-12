@@ -81,7 +81,7 @@ def blank(sh, keys):
 def sleep(sh, keys):
     """Row 310."""
     if not sh.quiesce():
-        sh.message = "An app did not stop"
+        sh.say("An app did not stop")
         sh.dirty = True
         sh.log("sleep refused: quiesce() failed")
         return False
