@@ -30,7 +30,7 @@ Every call runs on core 0 only and raises `RuntimeError` elsewhere, so the foreg
 
 | Call | Result |
 | --- | --- |
-| `init()` | `(rtc_status, display_status)`. RTC first (it raises POWER_EN), then display, then buttons. Call before the radio starts. Later calls return the first result. Every call enables the button edge interrupts and puts the backlight back to its boot level, both of which a soft reset takes away, and copies a valid PCF85063A time (status 0, year 2025 or later) into the always-on timer when the timer reads a year before 2025, as P08's `sync_clock()` does; `clock_sync()` reports what the last call did. |
+| `init()` | `(rtc_status, display_status)`. RTC first (it raises POWER_EN), then display, then buttons. Call before the radio starts. Later calls return the first result. Every call enables the button edge interrupts and puts the backlight back to its boot level, both of which a soft reset takes away, turns the rear lights off if a soft reset froze them on, and copies a valid PCF85063A time (status 0, year 2025 or later) into the always-on timer when the timer reads a year before 2025, as P08's `sync_clock()` does; `clock_sync()` reports what the last call did. |
 | `fill(x, y, w, h, color)`, `text(x, y, s, scale, color)` | Draw into the 160 × 120 RGB565 framebuffer. Each waits for the previous frame to leave the DMA engine and raises `OSError(ETIMEDOUT)` after 200 ms. |
 | `present(vsync=False)` | 0, or 1 while a frame is still pending or on the wire |
 | `poll()` | `None` or `(pressed, released, held, first_edge_us, now_us, lost, queued)`. Runs the TE fallback too. |
@@ -38,6 +38,10 @@ Every call runs on core 0 only and raises `RuntimeError` elsewhere, so the foreg
 | `clock_sync()` | `'kept'`, `'copied-from-pcf85063a'` or `'unset'`: what the last `init()` did with the always-on timer |
 | `stats()` | Display, input and RTC counters, static SRAM, malloc's live bytes now, the largest malloc arena seen since power-on, the SRAM heap region, PSRAM size, claimed DMA and PIO resources, and `inits`: `init()` calls since power-on, 1 on the first run after a cold boot |
 | `mem()` | `(malloc_live, malloc_arena)` from one `mallinfo()`. Cheap enough for the system loop to sample every 100 ms. |
+| `usb()` | `True` while VBUS_DETECT (GPIO12) reports USB power. Not a data connection, not charging (SET04) |
+| `battery()` | `(millivolts, percent)` by the vendor formula and curve. The percentage is approximate. `OSError(EBUSY)` if the ADC is busy, `OSError(EIO)` on an implausible reference ([board services](board-services.md#power-sensing-and-rear-lights)) |
+| `light()` | Raw LIGHT_SENSE reading, 0 to 65535 in `machine.ADC.read_u16()` scale, uncalibrated. Errors as `battery()` |
+| `lights()`, `lights(level)`, `lights(cl0, cl1, cl2, cl3)` | Rear white LEDs, brightness 0 to 255 each. Returns the four levels. All 0 at boot, and every `init()` turns them off |
 | `rgb(r, g, b)`, `WIDTH`, `HEIGHT`, `HOME`, `A`, `B`, `C`, `UP`, `DOWN` | Helpers and the vendor button bits |
 
 The driver sources compile into the firmware target, not as user-module sources, because MicroPython's qstr scan preprocesses every user-module source before pioasm has generated the display's PIO header.

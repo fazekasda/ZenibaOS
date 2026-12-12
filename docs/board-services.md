@@ -20,10 +20,13 @@ P02 owns the drivers and their C interfaces. P04 owns MicroPython startup, the t
 | `include/zb_stack.h`, `src/stack.c` | Stack watermark scan with guard words, device independent |
 | `include/zb_time.h`, `src/time.c` | RTC register decoding and time text, device independent |
 | `include/zb_clockface.h`, `src/clockface.c` | 5 × 7 font and clock screen, device independent |
+| `include/zb_power.h`, `src/power.c` | USB presence, battery voltage, ambient light, rear lights (SET04) |
+| `src/power_calc.c` | Battery millivolts and percentage, ADC scaling, light duty, device independent |
 | `board_services.cmake` | `zeniba_board_services` Pico SDK INTERFACE library |
 | `boardtest/` | Bench image: clock, buttons and diagnostics over USB serial |
 | `test/host_tests.c` | Host tests of the device-independent files |
 | `test/input_tests.c`, `test/mock/` | Host tests of `src/input.c` against mocked GPIO latch and pin registers |
+| `test/power_tests.c`, `test/mock_power/` | Host tests of `src/power.c` against mocked ADC, GPIO and PWM, and of `src/power_calc.c` against the vendor formulas |
 | `check.py` | Artifact audit of the bench image |
 
 ## Commands
@@ -46,6 +49,9 @@ gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude \
 gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude -Itest/mock \
   src/buttons.c test/input_tests.c -o /tmp/zb-input-tests
 /tmp/zb-input-tests
+gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude -Itest/mock_power \
+  src/power_calc.c test/power_tests.c -lm -o /tmp/zb-power-tests
+/tmp/zb-power-tests
 ```
 
 ## Build configuration
@@ -131,6 +137,44 @@ Statuses are `OK`, `UNSET` (oscillator-stop flag set: the time is decoded but mu
 
 `zb_diag_collect` and `zb_diag_print` report one `[topic] key=value` line per topic: `clock`, `sram`, `psram`, `claims`, `display-hw`, `display`, `input` and `rtc`. `zb_diag_psram_test` writes and verifies a PSRAM range through the uncached alias at `0x15000000` and reports throughput. It destroys the range, so an integrated image may only run it on PSRAM nothing else uses. `zb_diag_paint_stack` fills the unused core 0 stack so `stack_peak` reports the deepest use. `[sram] stack_status=` says whether that number is a measurement: `ok`, `unpainted` (painting never ran, no measurement) or `exhausted` (one of the 8 guard words at the bottom of the stack was overwritten, so the stack reached its limit and may have overflowed). Only `ok` is a valid peak.
 
+### Power sensing and rear lights
+
+Task SET04 adds USB presence, battery voltage, the ambient light reading and the four rear white LEDs. It provides the mechanism only: automatic lighting, power screens and policy are SET07. Like every other service here, these calls belong to core 0.
+
+```c
+bool zb_power_usb(void);                               /* VBUS_DETECT, GPIO12 */
+zb_sense_status_t zb_power_light(uint16_t *out);       /* 0..65535, read_u16() scale */
+zb_sense_status_t zb_power_battery(zb_battery_t *out); /* mV, percent, both raw means */
+void zb_lights_set(const uint8_t level[4]);            /* CL0..CL3, 0..255 */
+void zb_lights_get(uint8_t level[4]);
+void zb_lights_reset(void);                            /* init() after a soft reset */
+```
+
+`_zeniba_board` binds them as `usb()`, `battery()`, `light()` and `lights()` ([lifecycle gate](lifecycle-gate.md#_zeniba_board)). `light()` and `battery()` raise `OSError(EBUSY)` for `ZB_SENSE_BUSY` and `OSError(EIO)` for `ZB_SENSE_ERROR`.
+
+Sources: the vendor board header and `pins.csv`, `modules/common/badgeware/badge.py`, `modules/c/powman/powman.c` and `modules/python/hardware_test.py`, all tufty2350 v3.1.1.
+
+| Quantity | Pin | How it is read | Vendor equivalent |
+| --- | --- | --- | --- |
+| USB power | GPIO12 VBUS_DETECT | `gpio_get`. High while USB supplies power. If the pin has another function, the service first restores the vendor configuration: SIO input with no pull. | `badge.usb_connected()` |
+| Battery voltage | GPIO40 VBAT_SENSE (ADC 0), GPIO42 SENSE_1V1 (ADC 2) | mV = 2 × 1100 × mean(VBAT) / mean(1V1), rounded. The divider halves the cell voltage, and the ratio to the 1.1 V reference cancels supply drift. | `badge.battery_voltage()`, the same formula on `read_u16()` means; host tests agree within 1.5 mV |
+| Battery percentage | | `round(123 − 123 / (1 + (v / 3.2)^80)^0.165)` clamped to 0 to 100, from a 10 mV table with interpolation, within 1 of the formula | `badge.battery_level()` |
+| Ambient light | GPIO43 LIGHT_SENSE (ADC 3) | Mean of 8 conversions, scaled like `read_u16()`: `raw << 4 \| raw >> 8` | `badge.light_level()`. The factory test accepts 100 to 2000 |
+| Rear lights | GPIO0 to 3, CL0 to CL3 | PWM slice 0 A/B and slice 1 A/B, divider 1, wrap 65535 (about 3.8 kHz at 250 MHz), compare level = level² × 65535 / 255² | `badge.caselights()`: 500 Hz, gamma 2.2 on a 0.0 to 1.0 value |
+
+ADC sharing. The ADC has one multiplexer, and MicroPython's `machine.ADC` selects and converts without a lock, from either core. Each reading enables the block only if nobody has (as `machine.ADC` does), configures its pin with `adc_gpio_init`, discards the first conversion after switching the multiplexer, and averages the next 8. Each select and conversion takes about 2 µs at the 48 MHz ADC clock and runs with core 0's interrupts masked. After each conversion the service checks that the multiplexer still holds its channel. If a `machine.ADC` call on core 1 changed it, the reading fails with `ZB_SENSE_BUSY` instead of returning another channel's value. The reading also refuses to start while the ADC is free running, in round robin or feeding its FIFO. It puts the previously selected channel back. The service never touches the temperature sensor, the clock divider or the FIFO.
+
+Rear lights and boot. The vendor powman constructor runs before `main()` on every reset. It leaves CL0 to CL3 as SIO outputs driven low and VBUS_DETECT as a pull-less input. The service touches neither pin group until it is called, so boot behavior is unchanged and the lights stay off. Any non-zero level gives all four pins to PWM. When all four levels are 0, the pins return to SIO outputs driven low, and only then do both slices stop. A MicroPython soft reset stops every PWM slice, which would freeze each light at its last output, so each `init()` calls `zb_lights_reset()`. It turns the lights off if this service or anything else left a light pin on PWM, and does nothing on a cold boot. A watchdog reset, the USB disk-mode reboot and the vendor long-press power-off all reset the chip, and the constructor (or `disable_caselight_pwm()` in the power-off path) drives the lights low again.
+
+Sleep, power and other owners:
+
+- V1 sleep is software only (U04). The panel goes dark, but the MCU keeps running, so lit rear lights stay lit. SET07's policy must call `lights(0)` before sleep or screen-off. The lights draw an unmeasured current on top of the 10-hour budget.
+- The backlight is PWM slice 5 (GPIO26). No other pin the images drive maps to slices 0 and 1: the display pins are SIO or PIO, and GPIO16 to 19 are unused. CYW43 uses PIO on GPIO23 to 25 and 29, and none of those is an ADC input on RP2350B. These calls do not touch the radio. Charge status (CYW43 GPIO2, CHARGE_STAT) is therefore not offered, because reading it needs the radio.
+- Apps must not use `machine.PWM` or `machine.Pin` on GPIO0 to 3, or `machine.ADC` on GPIO40, 42 and 43. A `machine.ADC` read on core 1 can make a reading here fail with `EBUSY`. It cannot make one wrong.
+- Foreground apps reach these calls through `_zeniba_board` like the rest of the module. The rear lights are meant for the system, and the author guide does not list them.
+
+Limitations: no reading has been taken on a retail badge. `SENSE_1V1` is treated as exactly 1.1 V, as the vendor does. The divider ratio, the reference's tolerance and whether `VBAT_SENSE` reads the cell or the charger path are unverified ([hardware study](hardware.md#power-and-sleep)). While USB charges the cell, the voltage and percentage read high. The vendor curve reaches 100% at 3.64 V and 0% at 3.05 V, ignores load, temperature and age, and resolves little of a LiPo's upper range, so it can drive a gauge but not a runtime estimate. The light value is raw: its direction (brighter is larger) and any lux scale are unknown. The rear lights' PWM frequency and gamma differ from the vendor's.
+
 ## Hardware ownership
 
 The display and input services take only what the vendor display and input code take, plus button edge interrupts. They share interrupt lines through the SDK's shared and raw handler APIs, the way CYW43 shares `IO_IRQ_BANK0` for GPIO24.
@@ -146,9 +190,12 @@ The display and input services take only what the vendor display and input code 
 | PWM slice 5 channel A (GPIO26) | Display backlight | A MicroPython soft reset stops every slice; a later `zb_display_init()` starts this one again at the boot level, and `_zeniba_board.init()` calls it every time. |
 | GPIO27, 28, 30, 31, 32 to 39 | Display | CS, DC, WR, RD, D0 to D7 |
 | I2C0 on GPIO4/5 at 400 kHz, GPIO41 | RTC | GPIO41 also powers the panel |
+| GPIO12 VBUS_DETECT | Power (read only) | Configured by the vendor powman constructor. Restored to an SIO input with no pull if found with another function. |
+| ADC, GPIO40, 42, 43 (channels 0, 2, 3) | Power | Shared block, see [power sensing](#power-sensing-and-rear-lights). Enabled on first use if nobody has. |
+| PWM slices 0 and 1, GPIO0 to 3 | Rear lights | Taken on the first non-zero level, released when all four are 0 and by `init()` after a soft reset. The bench image keeps its heartbeat on GPIO0 and does not call the lights. |
 | Core 1 | Not used | P04 |
 | GPIO24 (CYW43 data and host wake) | Not touched | P07 |
-| GPIO0 | Bench image only | Heartbeat on rear LED CL0 |
+| GPIO0 | Bench image only | Heartbeat on rear LED CL0. The `_zeniba_board` images give GPIO0 to 3 to the rear lights instead |
 
 CYW43 takes the first PIO block whose window covers GPIO23 to 29 and has a free state machine and program space ([peripheral table](reference-build.md#peripheral-allocation)). Initialize the display before the radio so PIO1 gets base 16 before anything else loads a program there.
 
@@ -239,6 +286,22 @@ Build `nix build .#tufty2350-reference` and flash `result/tufty2350-reference.uf
 
 If `te_timeouts` grows with every frame, the TE edge never arrives. Record that, since it settles the polarity question, and note that the frames still present.
 
+### 4. Power sensing and rear lights (SET04)
+
+These steps run on any image with `_zeniba_board`, such as the V1 candidate. Stop the shell with Ctrl-C over `mpremote`. Then run `import _zeniba_board as b; b.init()` and use the calls below. Record the multimeter readings next to the badge's values.
+
+| Check | What to do | Pass |
+| --- | --- | --- |
+| Boot state | Power on and watch the rear lights through boot, the launcher and a soft reset | Lights stay dark. `b.lights()` is `(0, 0, 0, 0)` |
+| USB | `b.usb()` on USB, then on battery only (log over a USB isolator, or show the value on screen) | `True`, then `False` |
+| Battery voltage | `b.battery()` five times on battery, and measure the cell at its connector | Within 50 mV of the meter. Record the readings, their spread and the meter value |
+| Charging offset | `b.battery()` on USB with a partly charged cell | Record how far it reads above the battery-only value |
+| Light | `b.light()` covered, in room light and under a lamp | Record the three values. Check whether brighter reads larger and the room value falls within the factory 100 to 2000 |
+| Lights | `b.lights(255)`, `b.lights(16)`, `b.lights(255, 0, 0, 0)`, each `(0, 255, 0, 0)` in turn, then `b.lights(0)` | Each LED lights alone in CL0 to CL3 order, with no visible flicker at 16. `lights(0)` turns all off |
+| Soft reset | `b.lights(255)`, then Ctrl-D, then `b.init()` | Lights off after `init()` |
+| Coexistence | With the lights at 255, draw a frame, change `b.backlight()` and fetch over Wi-Fi | Backlight and lights independent, display and transfer unaffected |
+| ADC sharing | `import machine; machine.ADC(machine.ADC.CORE_TEMP).read_u16()`, then `b.battery()` | The battery reading is unchanged |
+
 ## Open hardware gates
 
 These stay pending until an authorized run on a retail Tufty records them.
@@ -253,3 +316,4 @@ These stay pending until an authorized run on a retail Tufty records them.
 8. The run-time PIO state machine, DMA channel and interrupt core.
 9. Core 0 stack peak with `stack_status=ok`, and heap peak.
 10. Display and radio together. This image does not start CYW43, so P04 or P07 records coexistence once both run in one image.
+11. SET04: VBUS_DETECT level on and off USB; battery millivolts against a meter on battery and on USB; light readings in three lighting conditions, with their direction; each rear light alone and dimmed without flicker; lights dark through boot and off after a soft reset; lights and backlight independent while Wi-Fi transfers.

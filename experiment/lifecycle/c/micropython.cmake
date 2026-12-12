@@ -52,6 +52,8 @@ function(zeniba_board_attach)
         ${zb}/src/display.c
         ${zb}/src/frame.c
         ${zb}/src/input.c
+        ${zb}/src/power.c
+        ${zb}/src/power_calc.c
         ${zb}/src/rtc.cpp
         ${zb}/src/rtc_io.c
         ${zb}/src/stack.c
@@ -62,6 +64,7 @@ function(zeniba_board_attach)
         ${ZENIBA_TUFTY2350_DIR}/modules/c/st7789/st7789_parallel.pio
         OUTPUT_DIR ${CMAKE_BINARY_DIR}/zeniba_board)
     target_link_libraries(${MICROPY_TARGET}
+        hardware_adc
         hardware_dma
         hardware_i2c
         hardware_irq

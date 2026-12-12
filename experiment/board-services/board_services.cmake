@@ -36,6 +36,8 @@ target_sources(zeniba_board_services INTERFACE
     ${_zb_dir}/src/display.c
     ${_zb_dir}/src/frame.c
     ${_zb_dir}/src/input.c
+    ${_zb_dir}/src/power.c
+    ${_zb_dir}/src/power_calc.c
     ${_zb_dir}/src/rtc.cpp
     ${_zb_dir}/src/rtc_io.c
     ${_zb_dir}/src/stack.c
@@ -50,6 +52,7 @@ pico_generate_pio_header(zeniba_board_services
 target_link_libraries(zeniba_board_services INTERFACE
     pico_aon_timer
     pico_stdlib
+    hardware_adc
     hardware_dma
     hardware_i2c
     hardware_irq
