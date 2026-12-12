@@ -45,6 +45,27 @@
 # hook, row action and screen call runs on this loop between run() calls,
 # never inside a guest callback, and an exception from one is logged and
 # contained. docs/launcher.md, "For later tasks", is the contract.
+#
+# Settings shell contract (SET00, docs/launcher.md, "Input, idle and the
+# backlight"). Nothing in it acts until an extension opts in.
+#   * Navigation repeat: an extension screen with a `repeat` mask (A, C, UP,
+#     DOWN only) gets key() again while one of those is held, after
+#     REPEAT_DELAY_MS and then every REPEAT_MS, with Shell.repeating set.
+#     Only a press made on that screen repeats: a hold carried over from
+#     the screen before, or from a wake press, never does. Core screens and
+#     apps get no repeat.
+#   * Idle: every button edge, repeat and touch() is activity; idle_ms() is
+#     the time since the last.
+#   * Auto blank: with auto_blank_ms > 0, the backlight goes off after that
+#     much idle time, without changing the mode or drawing: the screen,
+#     its pending state, a held or running foreground, the worker and the
+#     network are left alone. The first press afterwards only lights the
+#     panel again and is consumed, HOME included. Recovery, the erase
+#     confirmation, disk mode, U04's manual blank and sleep, a screen whose
+#     `awake` is true and any keep_awake() owner never blank.
+#   * Backlight: recovery, its confirmation and USB disk mode always run
+#     at BACKLIGHT_BOOT (230). Leaving them, and every wake, restores the
+#     wearer's level: set_level(), or 230 until something sets one.
 import time
 
 import zeniba_ui as ui
@@ -71,7 +92,8 @@ OWNED_REF = 3
 EXTENSIONS = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
 # Shell.on() events: "notice"(n), "started"(slot, gen, proc), "home"(gen)
 # returning True when handled, "before_launch"(role, pkg), "step"().
-EVENTS = ("notice", "started", "home", "before_launch", "step")
+# "blank"() and "wake"(why) report the SET00 auto blank.
+EVENTS = ("notice", "started", "home", "before_launch", "step", "blank", "wake")
 # Modes the shell draws itself; add_screen() takes any other name.
 CORE_MODES = ("app", "launcher", "recovery", "confirm", "disk")
 # Launcher rows after the packages, by order. Reserved: U02 100-199,
@@ -151,6 +173,19 @@ C = 0x04
 UP = 0x02
 DOWN = 0x01
 HOME = 0x20
+
+# SET00. Buttons a screen may opt into repeating, and the timing.
+REPEAT_KEYS = A | C | UP | DOWN
+REPEAT_DELAY_MS = 400
+REPEAT_MS = 120
+# The level the board lights the panel at (BACKLIGHT_DEFAULT in
+# experiment/board-services/src/display.c) and the screens that always use
+# it, whatever the wearer chose, so recovery and disk mode stay readable.
+BACKLIGHT_BOOT = 230
+BRIGHT_MODES = ("recovery", "confirm", "disk")
+# Modes the auto blank never darkens. "blank" and "sleep" are U04's: they
+# own the backlight themselves and take the first press.
+AWAKE_MODES = BRIGHT_MODES + ("blank", "sleep")
 
 _ticks = time.ticks_ms
 _diff = time.ticks_diff
@@ -311,6 +346,20 @@ class Shell:
         self._seq = 0
         self._owner = None
         self._depth = 0
+        # SET00: input, idle and the backlight (docs/launcher.md).
+        self.held = 0  # buttons the input service reports held
+        self.last_input = _ticks()  # last button edge, repeat or touch()
+        self.repeating = False  # True during a repeated screen.key()
+        self.rep_key = 0  # the one button repeating, or 0
+        self.rep_mode = None
+        self.rep_seq = 0
+        self.rep_at = 0
+        self.screen_seq = 0  # counts open_screen() calls
+        self.auto_blank_ms = 0  # 0: never
+        self.blanked = False
+        self.level = None  # the wearer's backlight level; None: BACKLIGHT_BOOT
+        self.bright = False  # the shell lit a BRIGHT_MODES screen at 230
+        self.awake = []  # keep_awake() owners
         self.add_row(ROW_DISK, "USB disk mode", _row_disk, "Restart as a USB drive to copy apps. Eject to restart.")
         self.add_row(ROW_RECOVERY, "Storage and recovery", _row_recovery, "Volume state, retry, format.")
 
@@ -566,6 +615,7 @@ class Shell:
         return True
 
     def draw_disk(self, msg):
+        self.bright_screen()
         ui.screen(self, "USB DISK MODE", rail=ui.KEY)
         # A floppy disk: shell, shutter with its slot, label.
         self.fill(64, 20, 32, 30, ui.FOCUS)
@@ -811,6 +861,10 @@ class Shell:
             self.draw()
         elif self.mode in self.screens and self.dirty:
             self.draw()
+        if self.bright and self.mode not in BRIGHT_MODES:
+            self.bright = False
+            self.restore_level()
+        self.check_blank()
         if self.hooks["step"]:
             self.emit("step")
 
@@ -819,6 +873,13 @@ class Shell:
             return
         ev = self.board.poll()
         pressed = ev[0] if ev is not None else 0
+        if ev is not None:
+            self.held = ev[2]
+            self.last_input = _ticks()
+        if self.blanked and pressed:
+            # The wake press lights the panel and goes nowhere else.
+            self.wake("press")
+            pressed = 0
         # The mode the press was made in: a screen that a "home" hook opens
         # for this press does not also receive it.
         mode = self.mode
@@ -833,7 +894,12 @@ class Shell:
         if mode in self.screens:
             # An extension screen gets every button, HOME included.
             if pressed and self.mode == mode:
+                seq = self.screen_seq
+                self.rep_key = 0
                 self.screen_key(pressed)
+                self.arm_repeat(mode, seq, pressed)
+            elif not pressed:
+                self.repeat()
             return
         other = pressed & ~HOME
         if not other:
@@ -941,6 +1007,8 @@ class Shell:
     def open_screen(self, mode):
         if mode not in self.screens:
             raise ValueError("no screen %r" % (mode,))
+        self.screen_seq += 1
+        self.rep_key = 0
         self.mode = mode
         self.say("")
         self.note("screen", mode=mode)
@@ -993,6 +1061,146 @@ class Shell:
         self.log("screen %s raised %r" % (mode, e))
         self.note("screen_error", mode=mode)
         self.open_launcher("%s failed: %s" % (mode, type(e).__name__))
+
+    # ---- input, idle and the backlight (SET00) ----
+
+    def arm_repeat(self, mode, seq, pressed):
+        """After a press on an extension screen: if that screen is still
+        open and its `repeat` mask names the button, which is still held,
+        the button repeats from REPEAT_DELAY_MS on. One button at a time."""
+        if self.mode != mode or self.screen_seq != seq:
+            return
+        keys = pressed & self.held & REPEAT_KEYS & getattr(self.screens[mode][0], "repeat", 0)
+        if keys and not keys & (keys - 1):
+            self.rep_key = keys
+            self.rep_mode = mode
+            self.rep_seq = seq
+            self.rep_at = time.ticks_add(_ticks(), REPEAT_DELAY_MS)
+
+    def repeat(self):
+        """Calls screen.key() again for the repeating button when it is due.
+        Its release, a new press, a blank or another screen ends it."""
+        k = self.rep_key
+        if not k:
+            return
+        if self.mode != self.rep_mode or self.screen_seq != self.rep_seq or not self.held & k or self.blanked:
+            self.rep_key = 0
+            return
+        now = _ticks()
+        if _diff(now, self.rep_at) < 0:
+            return
+        # A loop pass that ran late does not produce a burst.
+        self.rep_at = time.ticks_add(now, REPEAT_MS)
+        self.last_input = now
+        self.repeating = True
+        try:
+            self.screen_key(k)
+        finally:
+            self.repeating = False
+
+    def touch(self):
+        """Counts as wearer activity: the auto blank starts counting again."""
+        self.last_input = _ticks()
+
+    def idle_ms(self):
+        """Milliseconds since the last button edge, repeat or touch()."""
+        return _diff(_ticks(), self.last_input)
+
+    def set_auto_blank(self, ms):
+        """Blanks the backlight after ms of idle time; 0 turns that off."""
+        if not isinstance(ms, int) or ms < 0:
+            raise ValueError("auto blank ms")
+        self.auto_blank_ms = ms
+        self.touch()
+
+    def keep_awake(self, owner, on=True):
+        """While any owner holds it, the auto blank does not darken the
+        panel, and a blanked panel lights again: for a live preview or
+        work that is not tied to one screen."""
+        if on and owner not in self.awake:
+            self.awake.append(owner)
+        elif not on and owner in self.awake:
+            self.awake.remove(owner)
+
+    def can_blank(self):
+        """Whether the auto blank may darken what shows now."""
+        if not self.display_ok or self.mode is None or self.mode in AWAKE_MODES or self.awake or self.deleting:
+            return False
+        if self.mode in self.screens:
+            a = getattr(self.screens[self.mode][0], "awake", False)
+            if callable(a):
+                try:
+                    a = a(self)
+                except Exception as e:  # noqa: BLE001 - when in doubt, stay lit
+                    self.log("screen %s awake() raised %r" % (self.mode, e))
+                    return False
+            if a:
+                return False
+        return True
+
+    def check_blank(self):
+        """Once per loop pass: blank after auto_blank_ms of idle time, or
+        light a blanked panel again once its screen may no longer be dark."""
+        if self.blanked:
+            if not self.can_blank():
+                self.wake("screen")
+            return
+        if (self.auto_blank_ms > 0 and not self.held and _diff(_ticks(), self.last_input) >= self.auto_blank_ms
+                and self.can_blank()):
+            self.blanked = True
+            self.rep_key = 0
+            self.light(0)
+            self.note("auto_blank", mode=self.mode)
+            self.log("auto blank in %s" % (self.mode,))
+            self.emit("blank")
+
+    def wake(self, why):
+        """Lights an auto-blanked panel at the level its screen uses. The
+        screen and the apps are as they were."""
+        if not self.blanked:
+            return
+        self.blanked = False
+        self.last_input = _ticks()
+        self.light(BACKLIGHT_BOOT if self.mode in BRIGHT_MODES else self.wearer_level())
+        self.note("wake", why=why)
+        self.log("wake (%s)" % why)
+        self.emit("wake", why)
+
+    def light(self, level):
+        """Sets the backlight, 0 to 255, when the display works."""
+        if not self.display_ok:
+            return
+        try:
+            self.board.backlight(level)
+        except Exception as e:  # noqa: BLE001 - a dark panel is not worth a crash
+            self.log("backlight(%d) raised %r" % (level, e))
+
+    def wearer_level(self):
+        return self.level if self.level else BACKLIGHT_BOOT
+
+    def set_level(self, level):
+        """The wearer's backlight level, 1 to 255, for every screen except
+        recovery and disk mode. Applied at once unless the panel is blanked
+        or one of those shows. restore_level() applies it again."""
+        if not isinstance(level, int) or not 1 <= level <= 255:
+            raise ValueError("backlight level 1-255")
+        self.level = level
+        if not self.blanked and not self.bright:
+            self.light(level)
+
+    def restore_level(self):
+        """Puts the wearer's level back: after recovery or disk mode, and
+        for an extension that changed the backlight itself."""
+        if not self.blanked:
+            self.light(self.wearer_level())
+
+    def bright_screen(self):
+        """Recovery, its confirmation and disk mode: BACKLIGHT_BOOT, never
+        blanked."""
+        self.bright = True
+        self.blanked = False
+        self.rep_key = 0
+        self.light(BACKLIGHT_BOOT)
 
     # ---- processes ----
 
@@ -1414,6 +1622,7 @@ class Shell:
 
         self.mode = "recovery"
         self.reason = why
+        self.bright_screen()
         items = []
         if not zv.disk_owned():
             if zv.needs_recovery():

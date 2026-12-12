@@ -59,6 +59,60 @@ def case_attach():
     check(labels == ROWS, "rows in order (%r)" % (labels,))
     check(sh.mode == "app" and z.phase(FG) == RUNNING, "the saved clock runs with every extension attached")
     check(board._state["backlight"] == 128, "the candidate shell runs at backlight 128 (%r)" % (board._state["backlight"],))
+    check(sh.level == 128, "U04 registers 128 as the shell's wearer level (%r)" % (sh.level,))
+
+
+def case_recovery_backlight():
+    h.case("backlight: recovery and USB disk mode at 230, the launcher back at 128 (SET00)")
+    volume(BASE, selection=("clock", None))
+    sh = shell()
+    press(sh, HOME)
+    check(select(sh, "Storage and recovery"), "recovery listed")
+    press(sh, A)
+    check(sh.mode == "recovery" and board._state["backlight"] == 230,
+          "recovery from the launcher runs at 230 (%r)" % (board._state["backlight"],))
+    labels = [i[0] for i in sh.recovery_items]
+    for _ in range(labels.index("Format the app volume")):
+        press(sh, DOWN)
+    press(sh, A)
+    check(sh.mode == "confirm" and board._state["backlight"] == 230, "the erase confirmation runs at 230")
+    press(sh, A)
+    labels = [i[0] for i in sh.recovery_items]
+    for _ in range((labels.index("Open the launcher") - sh.sel) % len(labels)):
+        press(sh, DOWN)
+    press(sh, A)
+    check(sh.mode == "launcher" and board._state["backlight"] == 128,
+          "returning from recovery restores 128 (%r)" % (board._state["backlight"],))
+    check(select(sh, "Screen off"), "Screen off listed")
+    press(sh, A)
+    check(sh.mode == "blank" and board._state["backlight"] == 0, "Screen off still darkens the panel")
+    press(sh, A)
+    check(board._state["backlight"] == 128, "and its wake still restores 128 (%r)" % (board._state["backlight"],))
+    real = sh.stop_all
+
+    def refuse():
+        raise OSError(16, "an app did not stop")
+
+    sh.stop_all = refuse
+    seen = []
+    light = board.backlight
+
+    def spy(level):
+        seen.append(level)
+        light(level)
+
+    board.backlight = spy
+    try:
+        if sh.mode == "app":
+            press(sh, HOME)
+        check(select(sh, "USB disk mode"), "USB disk mode listed")
+        press(sh, A)
+    finally:
+        sh.stop_all = real
+        board.backlight = light
+    check(230 in seen and sh.mode == "launcher" and board._state["backlight"] == 128,
+          "a refused USB disk mode runs at 230, then the launcher is back at 128 (%r)" % (seen,))
+    h.down()
 
 
 def case_coexist():
@@ -457,4 +511,6 @@ sh = workflow_install()
 sh = workflow_home_stop(sh)
 sh = workflow_delete(sh)
 workflow_repair(sh)
+# Last: it fails on purpose for mutants the workflow catches first.
+case_recovery_backlight()
 h.finish("candidate")

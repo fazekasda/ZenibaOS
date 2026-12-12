@@ -12,12 +12,14 @@
 #            image. The build fails if the ELF or any UF2 block leaves its
 #            partition.
 # hostTests: fake_names.py (each stand-in has exactly the public names of
-#            its C module's table), then run.py with two fixtures and their mutants on the pinned unix
+#            its C module's table), then run.py with three fixtures and their mutants on the pinned unix
 #            port with the S03 storage drivers, the S06 patch, the P05
 #            loader, the S05 _zeniba_disk with simulated hooks and the Rust
 #            supervisor (host build) behind the zeniba_sv_* functions:
 #            shell.py (U01) with mutants.py, seams.py (the extension API for
-#            U02-U04) with seams_mutants.py. Later tasks add their own
+#            U02-U04) with seams_mutants.py, settings_shell.py (SET00: input
+#            repeat, idle, auto blank and the backlight) with
+#            settings_shell_mutants.py. Later tasks add their own
 #            fixture and mutants module the same way.
 # check:     artifact audit of the image against S05.
 #
@@ -178,7 +180,7 @@ let
       python3 -I experiment/launcher/test/fake_power.py experiment/launcher/test/fake/_zeniba_board.py \
         experiment/board-services/src/power_calc.c >> test-log
       cat test-log
-      for pair in shell:mutants seams:seams_mutants; do
+      for pair in shell:mutants seams:seams_mutants settings_shell:settings_shell_mutants; do
         fixture=''${pair%%:*}
         status=0
         python3 -I experiment/launcher/test/run.py --upy ${ports.shell}/bin/micropython \

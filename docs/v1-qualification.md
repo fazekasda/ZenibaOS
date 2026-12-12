@@ -50,6 +50,7 @@ UI01 redrew the firmware screens and the clock after that build ([console design
 | workflow: an interrupted copy breaks the clock | An interrupted copy of the clock package breaks the foreground |
 | workflow: the recovery gesture starts nothing | The recovery gesture starts nothing while the clock is broken |
 | workflow: copying the clock again repairs it | Copying the clock again repairs it and the workflow closes |
+| backlight: recovery and USB disk mode at 230, the launcher back at 128 (SET00) | Recovery from the launcher and its erase confirmation run at 230 and the launcher returns to 128. Screen off still darkens the panel and its wake restores 128. A refused USB disk mode lights the disk screen at 230 and the launcher returns to 128. Runs last. |
 
 The mutants in `experiment/candidate/test/candidate_mutants.py` each break one rule and must fail their designated check:
 
@@ -65,6 +66,9 @@ The mutants in `experiment/candidate/test/candidate_mutants.py` each break one r
 | Files deletes without stopping the package | The stop-before-delete call in `zeniba_files.py` | `the running worker was stopped through the shell before the delete` |
 | Files removes the folder before stopping the package | The stop-before-delete order in `zeniba_files.py`: the folder removal moves ahead of the stop call | `the worker slot was already free when the first file was removed` |
 | a foreground that fails is not reported | The shell's report of a failed foreground | `the broken clock returns to the launcher with the reason` |
+| U04 leaves the board's backlight level | U04's `set_level(BACKLIGHT_ON)` in `attach()` | `the candidate shell runs at backlight 128` |
+| U04 lights 128 without registering it with the shell | `set_level()` replaced by U04's own backlight call, as before SET00 | `returning from recovery restores 128` |
+| recovery from the launcher keeps the wearer's level | The shell's 230 when recovery opens | `recovery from the launcher runs at 230` |
 
 ### Results
 
