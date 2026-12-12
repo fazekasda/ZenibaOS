@@ -4,10 +4,16 @@
 #            frozen beside zeniba_shell. Nothing else changes.
 # hostTests: on the U01 shell fixtures' unix port (experiment/unix-ports.nix),
 #            run.py from experiment/launcher/test with test/setup.py and
-#            test/setup_mutants.py.
+#            test/setup_mutants.py, then test/keyboard.py and
+#            test/keyboard_mutants.py for the SET02 keyboard.
+# preview:   not a check: the keyboard frames of test/keyboard.py replayed
+#            through the badge's font, fill and pixel doubling, as PNG files.
 # check:     audit.py against the U01 image.
 #
-# docs/settings-files.md describes the behaviour and the tests.
+# docs/settings-files.md describes the behaviour and the tests, and
+# docs/keyboard.md the keyboard. zeniba_keyboard is a library for later
+# screens and is not frozen into this image: the task that first imports it
+# freezes it beside its own module.
 {
   pkgs,
   rust,
@@ -54,61 +60,70 @@ let
     };
   });
 
+  hostSource = fs.toSource {
+    root = ../..;
+    fileset = fs.unions [
+      ./zeniba_prefs.py
+      ./zeniba_files.py
+      ./zeniba_keyboard.py
+      ./test
+      ../launcher/main.py
+      ../launcher/zeniba_shell.py
+      ../launcher/zeniba_ui.py
+      ../launcher/test/run.py
+      ../launcher/test/shellkit.py
+      ../launcher/test/fake
+      ../packages/zeniba_packages.py
+      ../netconfig/zeniba_wifi.py
+      ../network-service/zeniba_net.py
+      ../usbdisk/zeniba_disk.py
+      ../usbdisk/test/fake/rp2.py
+      ../volumes/_boot_fat.py
+      ../volumes/zeniba_volumes.py
+      ../volumes/zeniba_settings.py
+      ../volumes/zeniba_recovery.py
+      ../volumes/test/s03_harness.py
+      ../volumes/test/fake
+      ../storage/zeniba_storage.py
+      ../storage/test/fake/rp2.py
+      ../storage/test/gen_layout.py
+      ../../firmware/storage/zeniba_layout.h
+    ];
+  };
+  # $src holds the modules the fixtures import, $fakes the stand-ins for the
+  # badge.
+  stage = ''
+    src=$(mktemp -d "$TMPDIR/src.XXXXXX")
+    fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
+    # What the U03 image freezes: U01's modules, then this task's, and the
+    # SET02 keyboard, which the image does not freeze.
+    cp experiment/volumes/_boot_fat.py experiment/volumes/zeniba_volumes.py experiment/volumes/zeniba_settings.py \
+      experiment/volumes/zeniba_recovery.py experiment/storage/zeniba_storage.py experiment/usbdisk/zeniba_disk.py \
+      experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py \
+      experiment/network-service/zeniba_net.py experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py \
+      experiment/launcher/main.py "$src/"
+    cp experiment/setup/zeniba_prefs.py experiment/setup/zeniba_files.py experiment/setup/zeniba_keyboard.py "$src/"
+    python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
+    cp experiment/storage/test/fake/rp2.py "$fakes/rp2_s02.py"
+    cp experiment/usbdisk/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py \
+      experiment/volumes/test/fake/shadowlog.py experiment/launcher/test/fake/*.py "$fakes/"
+    # This task's fakes, if any, overlay the launcher's.
+    for f in experiment/setup/test/fake/*.py; do
+      cp "$f" "$fakes/"
+    done
+  '';
+
   hostTests = pkgs.stdenv.mkDerivation {
     name = "setup-host-tests";
-    src = fs.toSource {
-      root = ../..;
-      fileset = fs.unions [
-        ./zeniba_prefs.py
-        ./zeniba_files.py
-        ./test
-        ../launcher/main.py
-        ../launcher/zeniba_shell.py
-        ../launcher/zeniba_ui.py
-        ../launcher/test/run.py
-        ../launcher/test/shellkit.py
-        ../launcher/test/fake
-        ../packages/zeniba_packages.py
-        ../netconfig/zeniba_wifi.py
-        ../network-service/zeniba_net.py
-        ../usbdisk/zeniba_disk.py
-        ../usbdisk/test/fake/rp2.py
-        ../volumes/_boot_fat.py
-        ../volumes/zeniba_volumes.py
-        ../volumes/zeniba_settings.py
-        ../volumes/zeniba_recovery.py
-        ../volumes/test/s03_harness.py
-        ../volumes/test/fake
-        ../storage/zeniba_storage.py
-        ../storage/test/fake/rp2.py
-        ../storage/test/gen_layout.py
-        ../../firmware/storage/zeniba_layout.h
-      ];
-    };
+    src = hostSource;
     PYTHONDONTWRITEBYTECODE = 1;
     nativeBuildInputs = [ pkgs.python3 ];
     dontConfigure = true;
     buildPhase = ''
       runHook preBuild
-      src=$(mktemp -d "$TMPDIR/src.XXXXXX")
-      fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
-      # What the U03 image freezes: U01's modules, then this task's.
-      cp experiment/volumes/_boot_fat.py experiment/volumes/zeniba_volumes.py experiment/volumes/zeniba_settings.py \
-        experiment/volumes/zeniba_recovery.py experiment/storage/zeniba_storage.py experiment/usbdisk/zeniba_disk.py \
-        experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py \
-        experiment/network-service/zeniba_net.py experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py \
-        experiment/launcher/main.py "$src/"
-      cp experiment/setup/zeniba_prefs.py experiment/setup/zeniba_files.py "$src/"
-      python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
-      cp experiment/storage/test/fake/rp2.py "$fakes/rp2_s02.py"
-      cp experiment/usbdisk/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py \
-        experiment/volumes/test/fake/shadowlog.py experiment/launcher/test/fake/*.py "$fakes/"
-      # This task's fakes, if any, overlay the launcher's.
-      for f in experiment/setup/test/fake/*.py; do
-        cp "$f" "$fakes/"
-      done
+      ${stage}
       : > test-log
-      for pair in setup:setup_mutants; do
+      for pair in setup:setup_mutants keyboard:keyboard_mutants; do
         fixture=''${pair%%:*}
         status=0
         python3 -I experiment/launcher/test/run.py --upy ${ports.shell}/bin/micropython \
@@ -131,6 +146,47 @@ let
     '';
   };
 
+  # The keyboard frames on the contact sheet, in reading order.
+  sheet = [
+    "kb-key-empty"
+    "kb-upper"
+    "kb-symbols"
+    "kb-key-hidden"
+    "kb-key-shown"
+    "kb-name-long"
+    "kb-ssid-refused"
+    "kb-ssid-ready"
+    "kb-key-limit"
+    "kb-discard"
+  ];
+  board = ../board-services;
+  preview = pkgs.stdenv.mkDerivation {
+    name = "zeniba-keyboard-preview";
+    src = hostSource;
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    buildPhase = ''
+      runHook preBuild
+      ${stage}
+      $CC -std=c11 -Wall -Wextra -Werror -I${board}/include ${../candidate/preview/replay.c} \
+        ${board}/src/clockface.c ${board}/src/frame.c ${board}/src/time.c -o replay
+      (cd experiment/setup/test
+        MICROPYPATH=.frozen:$PWD/../../launcher/test ZENIBA_SHOTS=1 ${ports.shell}/bin/micropython \
+          -X heapsize=96M keyboard.py "$src" "$fakes" "$PWD/../../volumes/test") > keyboard-log 2>&1 \
+        || { tail -n 40 keyboard-log; exit 1; }
+      grep -qx 'keyboard: ok' keyboard-log
+      mkdir ppm png
+      grep '^SHOT' keyboard-log > shots
+      ./replay ppm < shots
+      python3 -I ${../candidate/preview/sheet.py} ppm png ${lib.concatStringsSep " " sheet}
+      runHook postBuild
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp shots png/*.png "$out/"
+    '';
+  };
+
   check =
     pkgs.runCommand "check-tufty2350-u03-settings"
       {
@@ -150,5 +206,10 @@ let
       '';
 in
 {
-  inherit image hostTests check;
+  inherit
+    image
+    hostTests
+    preview
+    check
+    ;
 }

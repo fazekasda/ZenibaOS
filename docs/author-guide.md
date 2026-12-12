@@ -98,7 +98,7 @@ The built-ins an app uses are `_zeniba` (timers, operations, package files), `_z
 | `WIDTH`, `HEIGHT` | The framebuffer size, 160 and 120 |
 ## Example: the clock
 
-The clock is the reference foreground app. It reads the real-time clock with `_zeniba_board.rtc()`, draws the time, and schedules the next redraw with `z.after(1000, tick, 1000)`, one second later. When the RTC status is not 0 it draws "clock not set" instead of a time, and it redraws on `EV_RESUMED` (`0x4202`) after a Home hold ends. It uses no network, so it runs the same with or without Wi-Fi. `text()` draws the 5 x 7 firmware font in cells of 6 x 8 pixels times `scale`, so `HH:MM` at scale 5 is 145 pixels wide. The colours and the stepped mark are the firmware screens' ([console design](console-design.md)); your app can use any RGB565 value.
+The clock is the reference foreground app. It reads the real-time clock with `_zeniba_board.rtc()`, draws the time, and schedules the next redraw with `z.after(1000, tick, 1000)`, one second later. When the RTC status is not 0 it draws "clock not set" instead of a time, and it redraws on `EV_RESUMED` (`0x4202`) after a Home hold ends. It uses no network, so it runs the same with or without Wi-Fi. `text()` draws the 5 x 7 firmware font, all printable ASCII in both cases, in cells of 6 x 8 pixels times `scale`, so `HH:MM` at scale 5 is 145 pixels wide. The colours and the stepped mark are the firmware screens' ([console design](console-design.md)); your app can use any RGB565 value.
 
 ```python
 import _zeniba as z

@@ -65,7 +65,7 @@ Doing the copy in Python in `zeniba_shell.py` would also work, but it leaves `rt
 
 **Defect.** The font in `experiment/board-services/src/clockface.c` has space, `- : . / =`, the digits and A to Z. Every other character draws as a solid block (`unknown_glyph`). On the badge this hit the launcher's `!` tag, underscores in package names, parentheses in the recovery screen and apostrophes and commas in reasons.
 
-**Change.** Add 5 × 7 glyphs for the printable ASCII punctuation: at least `! " # % & ' ( ) * + , ; < > ? @ [ ] _` and the backslash. Keep lower case mapped to upper case.
+**Change.** Add 5 × 7 glyphs for the printable ASCII punctuation: at least `! " # % & ' ( ) * + , ; < > ? @ [ ] _` and the backslash. Keep lower case mapped to upper case. (SET02 later gave lower case its own glyphs, see the [keyboard notes](keyboard.md#the-font).)
 
 **Host test.** The candidate audit already extracts every string constant of the frozen shell and extension modules. Add a check that every character of those constants, and of the package labels the S04 fixtures use, is either a letter, a digit or a glyph in the font table. It fails today on `!`, `_` and `(`.
 
