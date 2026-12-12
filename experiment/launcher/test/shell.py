@@ -7,9 +7,14 @@
 #
 # shellkit.py describes the arguments and the helpers. Prints "shell: ok".
 from shellkit import (A, B, BASE, C, DOWN, EV_BUTTONS, FG, HELD, HOME, MANY, RUNNING, UP, WIFI, WK,  # noqa: F401
-                      at, board, check, clock_seconds, dev, disk_boot, ev, h, last_shell_text, live_format,
-                      press, rp2, run, select, shell, stuck, to_recovery, volume, worker_out, z, zdc)
+                      app, at, board, check, clock_seconds, dev, disk_boot, ev, h, last_shell_text, live_format,
+                      press, rp2, run, select, shell, shell_frames, stuck, to_recovery, volume, worker_out, z, zdc)
 import _zeniba_net  # noqa: E402
+import shellkit  # noqa: E402
+
+# What the launcher says after each recovery format (HF12).
+APPS_FORMATTED = "Formatted. Copy apps over USB disk mode."
+SETTINGS_FORMATTED = "Settings erased: boot apps cleared. Apps kept."
 
 # ---- cases ----
 
@@ -352,6 +357,8 @@ def case_format():
     check(h.writes() == w0 and sh.mode == "confirm", "nothing written after two presses")
     press(sh, B)
     check(sh.mode == "launcher", "formatted, launcher shown")
+    check(sh.reason == APPS_FORMATTED and APPS_FORMATTED in last_shell_text(),
+          "the app volume format asks for the apps to be copied back (%r)" % (sh.reason,))
     import zeniba_volumes as zv
 
     check(zv.public_available(), "the public volume mounts")
@@ -480,6 +487,104 @@ def case_registration():
     h.down()
 
 
+def case_names():
+    h.case("non-ASCII names: one placeholder cell per character, ASCII drawn as it is")
+    files = dict(BASE)
+    files[b"apps/caf\x82/main.py"] = app(96)  # "café" as a host writes it in code page 437
+    h.make_vendor_fat(files, shellkit.dirs_of(BASE) + [b"apps/caf\x82"])
+    sh = shell()
+    check(sh.mode == "launcher", "no saved apps: the launcher")
+    check(select(sh, "caf\u00e9"), "the code page 437 folder is listed as caf\u00e9")
+    drawn = shell_frames()[-1]
+    check(">caf?" in drawn, "caf\u00e9 is drawn as caf?, one cell per character (%r)" % (drawn,))
+    bad = [s for s in drawn if [c for c in s if not " " <= c <= "~"]]
+    check(not bad, "every string drawn is printable ASCII, one cell per character (%r)" % (bad,))
+    check("ZenibaOS" in drawn, "an ASCII string is drawn unchanged")
+    import zeniba_shell
+
+    pr = getattr(zeniba_shell, "printable", None)
+    s = "Storage and recovery"
+    check(pr is not None and pr(s) is s, "an ASCII string passes through without a copy")
+    check(pr is not None and pr("a\u00e9\u20ac\n~") == "a???~", "each character outside 0x20-0x7E becomes one ?")
+    h.down()
+
+
+def _rm_package(name):
+    import os
+
+    d = "/system/apps/" + name
+    for f in os.listdir(d):
+        os.remove(d + "/" + f)
+    os.rmdir(d)
+
+
+def case_selection():
+    h.case("rescan: the selected row is kept by identity, not by index")
+    volume(BASE)
+    sh = shell()
+    check(sh.mode == "launcher", "no saved apps: the launcher")
+    labels = [i.label for i in sh.items]
+    check(labels.index("crasher") < labels.index("clock"), "crasher is listed before clock (%r)" % (labels,))
+    check(select(sh, "clock"), "clock listed")
+    _rm_package("crasher")
+    press(sh, C)
+    check(sh.items[sh.sel].label == "clock",
+          "a package listed earlier removed: the rescan keeps clock selected (%r)" % (sh.items[sh.sel].label,))
+    import os
+
+    os.mkdir("/system/apps/aaa")
+    with open("/system/apps/aaa/main.py", "wb") as f:
+        f.write(app(95))
+    press(sh, C)
+    labels = [i.label for i in sh.items]
+    check("aaa" in labels and sh.items[sh.sel].label == "clock",
+          "a package added: the rescan keeps clock selected (%r, %r)" % (labels, sh.items[sh.sel].label))
+    check(select(sh, "USB disk mode"), "USB disk mode listed")
+    _rm_package("badjson")
+    press(sh, C)
+    check(sh.items[sh.sel].label == "USB disk mode",
+          "a package removed: the rescan keeps the USB disk mode row selected (%r)" % (sh.items[sh.sel].label,))
+    check(select(sh, "exiter"), "exiter listed")
+    i = sh.sel
+    _rm_package("exiter")
+    press(sh, C)
+    check(sh.sel == i and "exiter" not in [it.label for it in sh.items],
+          "the selected package removed: the rescan keeps the index (%d, %d)" % (sh.sel, i))
+    check(select(sh, "clock"), "clock listed")
+    press(sh, A)
+    check(sh.mode == "app", "the clock runs")
+    press(sh, HOME)
+    check(sh.mode == "launcher" and sh.items[sh.sel].label == "clock", "Home: the launcher keeps the clock row selected")
+    to_recovery(sh, "Open the launcher")
+    press(sh, A)
+    check(sh.mode == "launcher" and sh.items[sh.sel].label == "Storage and recovery",
+          "back from recovery: the launcher selects the row it was left on (%r)" % (sh.items[sh.sel].label,))
+    h.down()
+
+
+def case_format_settings():
+    h.case("recovery format of the settings volume: its own message, the apps kept")
+    volume(BASE)
+    # Both littlefs superblocks zeroed: the boot leaves the volume unmounted.
+    rp2.FLASH[h.PRIVATE[0]:h.PRIVATE[0] + 8192] = b"\x00" * 8192
+    sh = shell()
+    check(sh.mode == "launcher", "no saved apps: the launcher")
+    pub = h.digest(h.PUBLIC)
+    to_recovery(sh, "Format settings volume")
+    press(sh, A)
+    check(sh.mode == "confirm", "format asks first")
+    for _ in range(3):
+        press(sh, B)
+    import zeniba_storage as zs
+
+    check(zs.private_state()[0] == zs.FORMATTED, "the settings volume is formatted (%r)" % (zs.private_state(),))
+    check(h.digest(h.PUBLIC) == pub, "public partition byte-identical")
+    text = last_shell_text()
+    check(sh.mode == "launcher" and sh.reason == SETTINGS_FORMATTED and SETTINGS_FORMATTED in text,
+          "the settings format says what was erased and that the apps are kept (%r)" % (text,))
+    h.down()
+
+
 case_registration()
 case_no_worker()
 case_missing_worker()
@@ -498,4 +603,7 @@ case_live_format()
 case_disk_refused()
 case_recovery_disk_network()
 case_clock()
+case_names()
+case_selection()
+case_format_settings()
 h.finish("shell")

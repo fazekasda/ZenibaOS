@@ -117,7 +117,7 @@ one case per behavior:
 - delete: B keeps the package; files byte-identical, generations unchanged
 - delete scope: B deletes only app folders directly under /system/apps
 - delete: HOME and C both cancel the confirmation and keep the package
-- delete: A stops what affected() lists, frees the slots, removes the folder
+- delete: A stops what affected() lists, frees the slots, removes the folder, and the launcher keeps Files selected
 - delete: refused while busy(); busy_begin() held for the whole deletion
 - delete: the saved default is cleared and the next boot shows it
 - delete: clearing the selection folds case, as FAT compares names
@@ -154,6 +154,7 @@ The mutants each remove one behavior and must fail a designated check:
 | clear_selection foreground compares exactly | the case fold on the foreground key | differently-cased saved foreground key |
 | clear_selection worker compares exactly | the case fold on the worker key | the saved worker key cleared |
 | stop_package failure ignored | the stop failure return | stop failure: the package folder still exists |
+| the row after a delete is kept by index | `scan()` finding the selected row by its key (`zeniba_shell.py`) | keeps Files selected |
 
 The fixtures add their modules to `shellkit.EXTRA`, because the boot
 unmounts the host root and the shell cannot import a module from the
@@ -162,12 +163,12 @@ before that.
 
 ### Results
 
-From a run on the build host, 9 December 2026:
+From a run on the build host, 11 December 2026:
 
 ```
-161 checks
+162 checks
 setup: ok
-mutants: 22 passed of 22
+mutants: 23 passed of 23
 setup host tests: ok
 ```
 

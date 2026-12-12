@@ -292,6 +292,8 @@ def case_delete_confirm():
     to_delete(sh, "combo")
     press(sh, A)
     check(sh.mode == "launcher" and sh.reason == "Deleted combo", "the launcher says Deleted combo (%r)" % sh.reason)
+    sel = sh.items[sh.sel].label if sh.items else None
+    check(sel == "Files", "after the delete the launcher keeps Files selected, not the row below it (%r)" % (sel,))
     check(z.occupant(FG) == 0 and z.occupant(WK) == 0, "both slots are free after the delete")
     nf = [n for n in sh.notices if n[0] == 2 and n[1] == FG and n[2] == fg]
     nw = [n for n in sh.notices if n[0] == 2 and n[1] == WK and n[2] == wk]

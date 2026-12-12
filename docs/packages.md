@@ -83,7 +83,7 @@ FAT compares names without regard to ASCII case. The firmware does the same: `Cl
 
 Use ASCII letters, digits, `-`, `_` and `.` in folder names, at most 51 bytes. The loader takes package roots of at most 64 bytes, and `/system/apps/` uses 13 of them. A longer name is listed with that reason.
 
-The badge's FAT driver returns non-ASCII names in code page 437, not UTF-8. A host-written `café` reaches the firmware as the bytes `caf\x82`. The loader takes text paths, so such a folder cannot be launched. The launcher lists it as `café` with a request to rename it, and nothing on the drive changes.
+The badge's FAT driver returns non-ASCII names in code page 437, not UTF-8. A host-written `café` reaches the firmware as the bytes `caf\x82`. The loader takes text paths, so such a folder cannot be launched. The launcher labels it `café` with a request to rename it, and nothing on the drive changes. The font has printable ASCII only, so the launcher draws each other character as one `?`: the row reads `CAF?` on the badge, whose font shows letters in upper case.
 
 ### Limits
 
