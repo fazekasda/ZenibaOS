@@ -1420,7 +1420,8 @@ PHASES = {
              screen="Dark; after a press the saved apps start with new instance numbers",
              asks=("wake_ms",), gates=("U04 sleep and wake", "U04 wake latency"), photo=True),
         Step("H7.05", "Current draw", "measure",
-             instruction="LiPo unplugged, meter inline. Read the 60 s average current with: clock in front, "
+             instruction="LiPo unplugged, meter inline. Read the 60 s average current with: clock in front "
+                         "(backlight 128, the shell's level), "
                          "screen off, asleep, and the peak during a fetch.",
              asks=("awake_ma", "screen_off_ma", "asleep_ma", "fetch_peak_ma", "usb_v"),
              gates=("U04 current", "U05 power inputs")),

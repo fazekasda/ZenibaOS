@@ -200,7 +200,8 @@ clock check, the volume checks and the import of the other four
 extensions, in the order of tens of milliseconds. After a hard reset the
 panel shows black then, because the display init clears its memory; after
 a soft reset it still shows the last frame. Recovery (the C gesture or an
-unusable volume) and USB disk mode attach no extension and stay at 230.
+unusable volume), the launcher that recovery opens, and USB disk mode
+attach no extension and stay at 230.
 When the display failed to start, `attach()` leaves the backlight alone,
 as the shell leaves the panel alone.
 
@@ -396,7 +397,7 @@ beside the launcher, and the build compares the frozen `zeniba_shell.py`
 byte for byte with U01's; `apps/clock` and `apps/minutely` reach a badge
 only through USB disk mode.
 
-For the image built on the head of PR #26 (V1 closure), whose tree is
+Historical: for the image built on the head of PR #26 (V1 closure), whose tree is
 squash-merged into `main` unchanged, the UF2 SHA-256 was
 `c3260194ce215a030c2b17b62880b01110749852fd86e4c7e57ca700f6a52d59`
 (3,138,048 bytes) and the audit passed 18 checks. The growth is 2,592 bytes
