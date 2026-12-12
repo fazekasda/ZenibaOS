@@ -9,7 +9,7 @@
 #            vfs_fat_file.c: a FAT file whose close() fails is closed anyway,
 #            so no finaliser, collection or soft-reset sweep retries it
 #            later. Nothing S03 or an earlier image builds changes.
-# hostTests: the four S06 fixtures and fifteen mutants on the pinned unix
+# hostTests: the four S06 fixtures and sixteen mutants on the pinned unix
 #            port with the S03 storage drivers, the pinned mbedTLS and the
 #            same patch, plus the late-close fixture on an unpatched build
 #            as a control. The network fixture runs the P07 service and
@@ -152,7 +152,7 @@ let
         grep -qx "ok   fixture $t" test-log
       done
       grep -qx 'ok   control wifi_deferred_close on the unpatched port' test-log
-      test "$(grep -c '^ok   mutant ' test-log)" -eq 15
+      test "$(grep -c '^ok   mutant ' test-log)" -eq 16
       test "$(grep -c '^ok   server [AB]: ' test-log)" -ge 9
       grep -qx 's06 host tests: ok' test-log
       runHook postBuild

@@ -180,16 +180,16 @@ The first and the fourth together reach about 93 mA at level 128. With a linear 
 
 ## HF11 · Wi-Fi comes back after an outage
 
-**Status.** Found in session 2 (H7.06), not fixed. After any loss of the access point the badge stays offline until it restarts or the wearer uses `Sleep` and wakes it.
+**Status.** Found in session 2 (H7.06). Fixed in PR #43: from `lost` or `failed` the service goes back to `up` when the driver rejoins by itself, and otherwise joins again after 5, 15, 30 and then every 60 s ([network service](network-service.md#association)). Hardware re-check pending: H7.06 with 60 s and 3 min outages and a boot with the hotspot off, and P08 on both images. Before the fix, after any loss of the access point the badge stayed offline until it restarted or the wearer used `Sleep` and woke it.
 
-**Defect.** `Service._poll_link()` in `experiment/network-service/zeniba_net.py` goes from `up` to `lost` when the link drops, and from `joining` to `failed` when a join takes over 30 s. It has no way out of either state, and nothing in the shell calls `join()` again. Two runs on the candidate `b07fa13c…` with the bench's hotspot:
+**Defect.** `Service._poll_link()` in `experiment/network-service/zeniba_net.py` went from `up` to `lost` when the link dropped, and from `joining` to `failed` when a join took over 30 s. It had no way out of either state, and nothing in the shell called `join()` again. Two runs on the candidate `b07fa13c…` with the bench's hotspot:
 
 | Hotspot off for | What the radio did | What the service did |
 | --- | --- | --- |
 | 60 s | Joined again by itself 8 s after the hotspot was back: a DHCP lease, `WLAN.status()` 3, `isconnected()` true | Stayed `lost`. The worker's next three fetches, up to 186 s after the hotspot was back, ended with `ERR_LINK` before any DNS query |
 | 81 s | Gave up, `WLAN.status()` -2, and did not join in the 160 s after the hotspot was back | Stayed `lost` |
 
-So the CYW43 driver retries only for about a minute, and the service ignores it when it succeeds. The [launcher](launcher.md) shows `N:lost` throughout. Leaving the range of an access point for two minutes is ordinary use for a badge, and the host fixtures only tested a link that system code joins again.
+So the CYW43 driver retries only for about a minute, and the service ignored it when it succeeded. The [launcher](launcher.md) showed `N:lost` throughout. Leaving the range of an access point for two minutes is ordinary use for a badge, and the host fixtures had only tested a link that system code joined again.
 
 **Change.** In `_poll_link()`: `lost` or `failed` goes to `up` as soon as the port reports the link up. While the link is `lost` or `failed` and the service is configured and was not told to leave, `poll()` starts a new join after a pause that grows, for example 5, 15, 30 and then every 60 s, and starts over after a success. `leave()`, `Sleep` and a reconnect with other settings cancel the retry. Transfers keep their rule: each ends once with `ERR_LINK` and nothing is sent twice.
 

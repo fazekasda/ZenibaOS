@@ -93,4 +93,8 @@ MUTANTS = (
     ("recovery's selection taken for the launcher's",
      [("        sel = self.lsel\n        old = self.items[sel].key", "        sel = self.sel\n        old = self.items[sel].key")],
      "back from recovery"),
+    ("the network service never rejoins (HF11)",
+     [("                if port.ticks_diff(now, self.link_since) >= pause:\n",
+       "                if False:\n")],
+     "an automatic retry", "zeniba_net.py"),
 )

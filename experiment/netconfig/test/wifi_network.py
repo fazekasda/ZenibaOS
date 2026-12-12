@@ -642,6 +642,15 @@ check(svc.link == zn.LINK_FAILED and Radio.associated is None, "the link is left
 pump(300)
 check(live.ends == [(zn.ERR_LINK, b.wf.LINK_RECONNECT)] and svc.stats["double_end"] == 0,
       "the core 0 loop kept running and no END was repeated")
+# HF11: the reconnect left the radio, so the service does not rejoin by
+# itself. Move the failure 6 s into the past instead of waiting out the
+# first 5 s retry pause.
+joins_failed = svc.stats["joins"]
+svc.link_since = time.ticks_add(svc.link_since, -6000)
+pump(300)
+check(svc.link == zn.LINK_FAILED and Radio.associated is None and svc.stats["joins"] == joins_failed,
+      "after a reconnect that raised, no automatic retry joins (%s, joins %d -> %d)"
+      % (zn.LINK_NAMES[svc.link], joins_failed, svc.stats["joins"]))
 sv.call(1, g_live, ask_reconnect)
 pump(3000, lambda: svc.link == zn.LINK_UP)
 check(FACADE.result(n[0]) == ("joining", 0, "") and label() == "A", "the next reconnect succeeds")

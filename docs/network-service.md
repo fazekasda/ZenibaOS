@@ -1,6 +1,6 @@
 # Network service and worker events (P07)
 
-Task P07 in the [V1 plan](v1-implementation-plan.md#1-reference-build-and-lifecycle-experiment) puts the vendor CYW43, lwIP and mbedTLS stack behind one service. The badge owns the station association. Each guest instance owns its HTTPS transfers and hears about them through supervisor events tagged with its generation. The service validates the certificate chain and host name against the badge clock, enforces deadlines, streams through a bounded buffer and never retries on its own.
+Task P07 in the [V1 plan](v1-implementation-plan.md#1-reference-build-and-lifecycle-experiment) puts the vendor CYW43, lwIP and mbedTLS stack behind one service. The badge owns the station association. Each guest instance owns its HTTPS transfers and hears about them through supervisor events tagged with its generation. The service validates the certificate chain and host name against the badge clock, enforces deadlines and streams through a bounded buffer. It never resends a request on its own; it rejoins the network after an outage (HF11).
 
 The code lives in [`experiment/network-service/`](../experiment/network-service). It extends the [P04 threaded VM image](threaded-vm.md) and changes nothing P04 builds. The P07 image adds one patch to the pinned vendor tree, described under [Non-blocking send](#non-blocking-send). The [P06 fixture](paced-transfer-fixture.md) is the server for every test.
 
@@ -51,9 +51,11 @@ DNS needed its own module because the pinned `socket.getaddrinfo()` spins in `po
 
 ## Association
 
-`Service.configure(config, ca_der)` takes the station credentials and the DER trust anchor and keeps them in memory. `join()` starts an association and returns. `poll()` moves the link through `off`, `joining`, `up`, `failed` (join did not finish within the timeout or the driver reported failure) and `lost` (was up, went down). Power saving is turned off for the bench so radio servicing gaps stay measurable.
+`Service.configure(config, ca_der)` takes the station credentials and the DER trust anchor and keeps them in memory. `join()` starts an association and returns. `poll()` moves the link through `off`, `joining`, `up`, `failed` (join did not finish within the timeout or the driver reported failure) and `lost` (was up, went down). From `lost` or `failed` the link goes back to `up` as soon as the driver reports it up, without a join and without moving `joins` or `link_lost`. Power saving is turned off for the bench so radio servicing gaps stay measurable.
 
-The association belongs to the badge. Only system code may call `join()` and `leave()`, and no guest stop or transfer end changes it. A transfer that needs the link while it is down ends with `link`. A transfer opened while the badge is still joining waits in `wait-link` until the link is up or its deadline passes. Nothing reconnects by itself. After a loss, system code must call `join()` again, and a transfer that ended with `link` stays ended.
+The association belongs to the badge. Only system code may call `join()` and `leave()`, and no guest stop or transfer end changes it. A transfer that needs the link while it is down ends with `link`. A transfer opened while the badge is still joining waits in `wait-link` until the link is up or its deadline passes. A transfer that ended with `link` stays ended; nothing is sent twice.
+
+The service joins again by itself (HF11). While the link is `lost` or `failed`, the service is configured and system code has not called `leave()` or `shutdown()` since its last `join()`, `poll()` starts a new join after a pause: 5 s, 15 s, 30 s, then every 60 s (`RETRY_PAUSES_MS`). Each pause counts from the moment the link entered `lost` or `failed`, so from the end of the previous attempt. The sequence starts over once the link is `up`. A retry calls `port.leave()` right before it joins, then joins like `join()`: the link is `joining`, so a new transfer waits in `wait-link` until its own deadline, `joins` moves, and the 30 s deadline applies. A retry that reaches its deadline goes to `failed` without calling `port.leave()`, so the driver's own recovery keeps running until the next retry. A first `join()` that times out still leaves the radio. If the port raises during a retry, the attempt counts as failed, the link is `failed`, the next pause applies, and the same `poll()` still steps the transfers. A wrong key is retried on the same schedule, because the device port cannot tell it from a missing access point. `stats["retries"]` counts the retries started. Sleep and USB disk mode shut the service down and wake builds a new one; a `zeniba_wifi` reconnect that fails calls `leave()` first, and one with no network selected turns the link `off`, so neither is retried.
 
 ## Transfers
 
@@ -152,7 +154,7 @@ Codes 14 to 16 send no event, because the owner either caused the end or no long
 
 ### No hidden retries
 
-The service sends each request at most once. It never reconnects, resends, follows a redirect or reopens a transfer after a failure. Any retry is the owner's decision and appears to the server as a new request. The cases check the fixture's request count for every case that reached HTTP.
+The service sends each request at most once. It never resends a request, follows a redirect or reopens a transfer after a failure. The association is rejoined after an outage ([Association](#association)), but a transfer that ended is not retried. Any retry is the owner's decision and appears to the server as a new request. The cases check the fixture's request count for every case that reached HTTP.
 
 ## Tests
 
@@ -179,7 +181,7 @@ The service sends each request at most once. It never reconnects, resends, follo
 | `idle-deadline` | 1 s idle deadline against a 4 s first-chunk pause | One `timeout` END after the first chunk, server count 1 |
 | `cancel` | Owner closes after the first bytes | No END, one `cancelled`, handles released, server count 1 |
 | `stopped-worker` | Worker holds bytes unread and is stopped mid-transfer, a new worker takes the slot | Old instance gets no END, the replacement gets no network events but keeps receiving ticks, one `stopped`, handles released, server count 1 |
-| `link-drop` | Association left after the first bytes, then rejoined | One `link` END with fewer than 65,536 bytes, handles released, rejoin succeeds, server count 1 |
+| `link-drop` | Association left at the port after the first bytes, then rejoined; the service may rejoin by itself first | One `link` END with fewer than 65,536 bytes, handles released, rejoin succeeds, server count 1 |
 | final | | `double_end` 0, no transfer, socket or DNS entry open |
 
 On the badge the experiment adds `dns-released` (no `_zeniba_net` entry in use) and `adapter-clean` (no rejected acknowledgements or lock violations in P04's adapter).
@@ -243,7 +245,7 @@ Record for each run: firmware commit and UF2 digest, soft or cold boot, the full
 
 No part of P07 has run on a badge yet. The host runs prove the service logic against real TLS stacks, including the device port under mbedTLS. They cannot show these, which need the bench:
 
-- CYW43 association, loss and rejoin timing, and `WLAN.status()` codes during a real drop.
+- CYW43 association, loss and rejoin timing, and `WLAN.status()` codes during a real drop. Session 2 (H7.06) saw the driver rejoin by itself 8 s after a 60 s outage (`WLAN.status()` 3) and give up after an 81 s one (`WLAN.status()` -2). The service's automatic rejoin (HF11) has not been re-checked on the badge yet.
 - lwIP DNS through `_zeniba_net` against a real resolver, and late callbacks after cancel.
 - mbedTLS rejecting the certificate on an unset badge clock (`clock-unset-tls`).
 - How long a TLS handshake step blocks core 0 inside `poll()`, and its effect on worker dispatch and radio servicing.

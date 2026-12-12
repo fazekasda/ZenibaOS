@@ -432,7 +432,7 @@ No badge has run any of this. Every row below is open:
 | Wake latency, and higher generations, on the badge | Not run |
 | The panel staying dark while the foreground draws | Not run; the fixture watches the stand-in's backlight level |
 | The RTC holding a set time | Not run; the facade uses `check_clock=True`, so with an unset RTC every request ends `ERR_CLOCK` |
-| Real Wi-Fi leave timing on Sleep, and rejoin timing on wake | Not run; the fixture leaves and joins with the stand-in radio |
+| Real Wi-Fi leave timing on Sleep, and rejoin timing on wake | Not run; the fixture leaves and joins with the stand-in radio. The service's automatic rejoin after an outage while awake (HF11) is tested on the host only; its re-check is H7.06 |
 | The worker on core 1 calling the facade while core 0 polls the service | Not run |
 | TLS heap use with a real certificate chain | Not run; the stand-in has no TLS |
 | Button response at the slower polling rate while asleep | Not run |
