@@ -137,7 +137,9 @@ The display's TE interrupt also had the order problem of HF1: after a soft reset
 
 ## HF10 · Ten hours on the battery need less power
 
-**Status.** Found in session 2, not fixed. It blocks the ten-hour target. On 11 December 2026 the maintainer put the battery target aside for now.
+**Status.** Found in session 2. It blocks the ten-hour target. On 11 December 2026 the maintainer put the battery target aside for now. On 12 December 2026 the maintainer chose option 1 below, a lower backlight level, and left the other options open: Wi-Fi power saving by default, a brightness setting for the wearer, Wi-Fi off between updates, the clock rate, idle work and a deeper Sleep.
+
+Option 1 is done in the HF10 backlight PR: the power extension (`experiment/refapps/zeniba_power.py`) sets `BACKLIGHT_ON` = 128 in `attach()`, and the blank-screen key, wake from Sleep and the step hook's safety net restore 128 instead of 230. The board's boot level, `BACKLIGHT_DEFAULT` 230 in `experiment/board-services/src/display.c`, stays for the board test and P08, so the panel is lit at 230 from the board's init until the extensions attach, before the shell's first frame. Recovery and USB disk mode attach no extension and stay at 230. Host tests in the refapps and candidate fixtures check the level on every path. The hardware re-check is pending: H7.05's current with the clock in front, then the decision on the ten-hour run.
 
 **Measured.** The candidate `6107cc7b…`, the clock in front, the worker fetching once a minute, the LiPo unplugged. An inline USB meter counted the energy over about six minutes per row. The worker's fetches succeeded in every Wi-Fi mode.
 

@@ -1449,8 +1449,8 @@ PHASES = {
     ],
     "H9": [
         Step("H9.01", "Ten-hour run on the LiPo", "measure",
-             instruction="Charge fully, unplug USB, boot clock and minutely. The host pings the badge and logs DNS "
-                         "queries until it stops answering.",
+             instruction="Charge fully, unplug USB, boot clock and minutely, backlight at the shell's level 128. The "
+                         "host pings the badge and logs DNS queries until it stops answering.",
              asks=("hours", "requests", "late_requests"), gates=("U05 timed run",)),
     ],
     "H10": [
