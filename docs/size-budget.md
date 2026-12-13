@@ -55,10 +55,10 @@ SET10's System page, measured on `v1/SET10-system` from `main` at `10ef699` (the
 
 | Image | Growth over U01 | Firmware use | Free | Over `main` |
 | --- | --- | --- | --- | --- |
-| U03 | +83,720 B | 1,676,060 B | 421,092 B | +9,988 B |
-| Candidate | +88,644 B | 1,680,984 B | 416,168 B | +9,972 B |
+| U03 | +83,744 B | 1,676,084 B | 421,068 B | +10,012 B |
+| Candidate | +88,676 B | 1,681,016 B | 416,136 B | +10,004 B |
 
-"Over `main`" is against the Date & time figures above. That leaves 9,660 B under 96 KiB for the guest API, and 22,952 B above the 393,216 B free floor.
+"Over `main`" is against the Date & time figures above. That leaves 9,628 B under 96 KiB for the guest API, and 22,920 B above the 393,216 B free floor.
 
 ## Why the free-space floor
 

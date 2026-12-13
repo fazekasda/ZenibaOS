@@ -181,10 +181,10 @@ SET09B's Date & time page used to log the network a sync asked on. This PR chang
 
 | Image | Growth over U01 | Firmware use | Free | Over `main` |
 | --- | --- | --- | --- | --- |
-| U03 | +83,720 B | 1,676,060 B | 421,092 B | +9,988 B |
-| Candidate | +88,644 B | 1,680,984 B | 416,168 B | +9,972 B |
+| U03 | +83,744 B | 1,676,084 B | 421,068 B | +10,012 B |
+| Candidate | +88,676 B | 1,681,016 B | 416,136 B | +10,004 B |
 
-The candidate stays 9,660 B under the 98,304 B growth limit and 22,952 B above the 393,216 B free floor. No limit changed. Static SRAM is unchanged from U01. See [size-budget.md](size-budget.md).
+The candidate stays 9,628 B under the 98,304 B growth limit and 22,920 B above the 393,216 B free floor. No limit changed. Static SRAM is unchanged from U01. See [size-budget.md](size-budget.md).
 
 ## What still needs a badge
 
