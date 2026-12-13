@@ -256,7 +256,7 @@ Record for each run: firmware commit and UF2 digest, soft or cold boot, the full
 
 No part of P07 has run on a badge yet. The host runs prove the service logic against real TLS stacks, including the device port under mbedTLS. They cannot show these, which need the bench:
 
-- CYW43 association, loss and rejoin timing, and `WLAN.status()` codes during a real drop. Session 2 (H7.06) saw the driver rejoin by itself 8 s after a 60 s outage (`WLAN.status()` 3) and give up after an 81 s one (`WLAN.status()` -2). The service's automatic rejoin (HF11) has not been re-checked on the badge yet.
+- CYW43 association, loss and rejoin timing, and `WLAN.status()` codes during a real drop. Session 2 (H7.06) saw the driver rejoin by itself 8 s after a 60 s outage (`WLAN.status()` 3) and give up after an 81 s one (`WLAN.status()` -2). In [session 3](evidence/v1-hw-session-3.md), the service recovered after 60 s and 180 s outages and an offline boot. A fresh request succeeded in all three cases.
 - lwIP DNS through `_zeniba_net` against a real resolver, and late callbacks after cancel.
 - mbedTLS rejecting the certificate on an unset badge clock (`clock-unset-tls`).
 - How long a TLS handshake step blocks core 0 inside `poll()`, and its effect on worker dispatch and radio servicing.
