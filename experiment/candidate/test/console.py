@@ -18,9 +18,9 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HOME, UP, WIFI, WK, board, check,
 
 TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power",
                 "zeniba_wifi_page", "zeniba_keyboard", "zeniba_display", "zeniba_device", "zeniba_power_page",
-                "zeniba_time_page", "zeniba_profile")
-# rows of the Settings menu (SET01, SET06, SET07, SET09B, SET08)
-SETTINGS = ("Wi-Fi", "Display", "Power", "Date & time", "Profile", "Boot apps")
+                "zeniba_time_page", "zeniba_profile", "zeniba_system")
+# rows of the Settings menu (SET01, SET06, SET07, SET09B, SET08, SET10)
+SETTINGS = ("Wi-Fi", "Display", "Power", "Date & time", "Profile", "Boot apps", "System")
 shellkit.EXTRA = shellkit.EXTRA + ("zeniba_wifiscan",) + TASK_MODULES
 with open(sys.argv[1] + "/apps/clock/main.py", "rb") as _f:
     CLOCK_APP = _f.read()
@@ -316,9 +316,9 @@ def case_display():
     sh = shell()
     press(sh, HOME)
     check(select(sh, "Settings"), "Settings listed")
-    # Two lines of detail: the last page is cut, as any long detail is.
-    check("Wi-Fi, Display, Power," in texts() and "Date & time, Profile, Bo.." in texts(),
-          "the launcher names the pages (%r)" % (texts(),))
+    # Two lines of detail, a short name for each of the seven pages.
+    check("Wi-Fi, display, power," in texts() and "time, profile, boot, info" in texts(),
+          "the launcher names the pages uncut (%r)" % (texts(),))
     press(sh, A)
     list_screen("settings")
     check([s[1:] for s in texts() if s[:1] in "> "] == list(SETTINGS),
@@ -427,6 +427,41 @@ def case_profile():
     shot("profile-share")
     check(labels() == [("A", "SHARE"), ("B", "KEEP OFF")] and "trust." in " ".join(texts()),
           "the question and its keys (%r)" % (labels(),))
+    h.down()
+
+
+def case_system():
+    h.case("system: the facts, the reset questions and a partial result (SET10)")
+    volume(FILES, ("clock", "ticker"), wifi=WIFI)
+    sh = shell()
+    run(sh, 1500)
+    import zeniba_system as zs
+
+    zs.uname = lambda: ("rp2", "rp2", "1.29.0", "bw-1.29.0-gc-zenibaos-v1-candidate on 2026-09-23",
+                        "Pimoroni Tufty 2350 (ZenibaOS V1 candidate) with RP2350")
+    open_row(sh, "System")
+    list_screen("system")
+    check(focus() == [">Device", "Tufty 2350"] and labels() == [("A", "SHOW"), ("C", "BACK")],
+          "the board on the first row; A shows (%r %r)" % (focus(), labels()))
+    press(sh, DOWN)
+    press(sh, DOWN)
+    press(sh, A)
+    shot("system-network")
+    check("Link: up" in texts() and "On lab-net (saved)" in texts() and labels() == [("C", "BACK")],
+          "the live network and its source (%r)" % (texts(),))
+    press(sh, C)
+    press(sh, DOWN)
+    press(sh, DOWN)
+    press(sh, A)
+    shot("system-reset-all")
+    check(shown()[1][5] == DANGER and strip() == [("A", "RESET", DANGER), ("B", "KEEP", KEY), ("C", "KEEP", KEY)],
+          "a coral masthead, A resets (%r)" % (strip(),))
+    press(sh, B)
+    press(sh, DOWN)
+    press(sh, A)
+    shot("system-forget")
+    check(strip()[0] == ("A", "FORGET", DANGER) and "Leaves lab-net." in " ".join(texts()),
+          "A forgets; the link it leaves (%r)" % (texts(),))
     h.down()
 
 
@@ -1122,6 +1157,7 @@ case_display()
 case_wifi()
 case_power()
 case_profile()
+case_system()
 case_settings()
 case_files()
 case_recovery()

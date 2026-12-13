@@ -113,7 +113,7 @@ The two automatic brightness fields are in Display's section, so Reset display c
 | `zeniba_display.reset(sh)` | Display's defaults in the file and in use: level 3/5, no dim, no screen off, awake on USB, automatic brightness off and both readings gone |
 | `zeniba_power_page.reset(sh)` | Removes the `power` section: Wi-Fi power saving off on the radio, rear lights off |
 
-Both raise `OSError` or `ValueError` like `zeniba_device.Section.reset()`, with the file unchanged. A reset of every setting calls both.
+Both raise `OSError` or `ValueError` like `zeniba_device.Section.reset()`, with the file unchanged. Reset preferences on the [System page](system-page.md#reset-preferences) calls both, and its Reset display calls the first.
 
 ## Host tests
 

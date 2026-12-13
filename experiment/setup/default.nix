@@ -4,8 +4,8 @@
 #            the settings pages zeniba_prefs brings in: SET06's
 #            zeniba_wifi_page with the SET02 keyboard it imports, SET01's
 #            zeniba_display and zeniba_device, SET07's zeniba_power_page and
-#            SET09B's zeniba_time_page and SET08's zeniba_profile, frozen
-#            beside zeniba_shell. Nothing else changes; zeniba_wifiscan is
+#            SET09B's zeniba_time_page, SET08's zeniba_profile and SET10's
+#            zeniba_system, frozen beside zeniba_shell. Nothing else changes; zeniba_wifiscan is
 #            already U01's.
 # hostTests: on the U01 shell fixtures' unix port (experiment/unix-ports.nix),
 #            run.py from experiment/launcher/test with test/wifi.py and
@@ -18,9 +18,11 @@
 #            test/timepage.py and test/timepage_mutants.py for the SET09B Date & time
 #            page, network time and the local time apps see, and
 #            test/profile.py and test/profile_mutants.py for the SET08
-#            Profile page and the zeniba_wearer snapshots.
-# preview:   not a check: the frames of test/wifi.py, test/keyboard.py and
-#            test/profile.py
+#            Profile page and the zeniba_wearer snapshots, and
+#            test/system.py and test/system_mutants.py for the SET10 System
+#            page and its three resets.
+# preview:   not a check: the frames of test/wifi.py, test/keyboard.py,
+#            test/profile.py and test/system.py
 #            replayed through the badge's font, fill and pixel doubling, as
 #            PNG files.
 # check:     audit.py against the U01 image.
@@ -28,8 +30,8 @@
 # docs/settings-files.md describes the behaviour and the tests,
 # docs/wifi-settings.md the Wi-Fi page, docs/display-settings.md the Display
 # page and the preference file, docs/keyboard.md the keyboard and
-# docs/power-settings.md the Power page and docs/profile.md the Profile
-# page.
+# docs/power-settings.md the Power page, docs/profile.md the Profile
+# page and docs/system-page.md the System page.
 {
   pkgs,
   rust,
@@ -53,6 +55,7 @@ let
     ./zeniba_power_page.py
     ./zeniba_time_page.py
     ./zeniba_profile.py
+    ./zeniba_system.py
   ];
 
   image = u01.overrideAttrs (old: {
@@ -71,7 +74,7 @@ let
       # The shell is U01's, byte for byte.
       cmp tufty2350/modules/zeniba/zeniba_shell.py ${../launcher/zeniba_shell.py}
       cmp tufty2350/modules/zeniba/zeniba_ui.py ${../launcher/zeniba_ui.py}
-      for m in zeniba_wifi_page zeniba_keyboard zeniba_prefs zeniba_files zeniba_display zeniba_device zeniba_power_page zeniba_time_page zeniba_profile; do
+      for m in zeniba_wifi_page zeniba_keyboard zeniba_prefs zeniba_files zeniba_display zeniba_device zeniba_power_page zeniba_time_page zeniba_profile zeniba_system; do
         test ! -e tufty2350/modules/zeniba/$m.py
       done
       test -f tufty2350/modules/zeniba/zeniba_wifiscan.py
@@ -84,12 +87,13 @@ let
       install -m644 ${./zeniba_power_page.py} tufty2350/modules/zeniba/zeniba_power_page.py
       install -m644 ${./zeniba_time_page.py} tufty2350/modules/zeniba/zeniba_time_page.py
       install -m644 ${./zeniba_profile.py} tufty2350/modules/zeniba/zeniba_profile.py
+      install -m644 ${./zeniba_system.py} tufty2350/modules/zeniba/zeniba_system.py
     '';
     installPhase =
       builtins.replaceStrings [ "zenibaos-u01-launcher" ] [ "zenibaos-u03-settings" ]
         old.installPhase;
     meta = old.meta // {
-      description = "The U01 launcher image with the Settings menu (Wi-Fi, display, power, profile, boot apps, clock) and the file browser";
+      description = "The U01 launcher image with the Settings menu (Wi-Fi, display, power, clock, profile, boot apps, system) and the file browser";
     };
   });
 
@@ -129,6 +133,7 @@ let
       ./zeniba_power_page.py
       ./zeniba_time_page.py
       ./zeniba_profile.py
+      ./zeniba_system.py
       ../../apps/clock/main.py
     ];
   };
@@ -145,7 +150,8 @@ let
       experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py experiment/launcher/main.py "$src/"
     cp experiment/setup/zeniba_wifi_page.py experiment/setup/zeniba_prefs.py experiment/setup/zeniba_files.py experiment/setup/zeniba_display.py \
       experiment/setup/zeniba_device.py experiment/setup/zeniba_keyboard.py "$src/"
-    cp experiment/setup/zeniba_power_page.py experiment/setup/zeniba_time_page.py experiment/setup/zeniba_profile.py "$src/"
+    cp experiment/setup/zeniba_power_page.py experiment/setup/zeniba_time_page.py experiment/setup/zeniba_profile.py \
+      experiment/setup/zeniba_system.py "$src/"
     # The reference clock, which shows the local time the Date & time page hands it.
     mkdir -p "$src/apps/clock"
     cp apps/clock/main.py "$src/apps/clock/"
@@ -169,7 +175,7 @@ let
       runHook preBuild
       ${stage}
       : > test-log
-      for pair in wifi:wifi_mutants setup:setup_mutants display:display_mutants keyboard:keyboard_mutants power:power_mutants timepage:timepage_mutants profile:profile_mutants; do
+      for pair in wifi:wifi_mutants setup:setup_mutants display:display_mutants keyboard:keyboard_mutants power:power_mutants timepage:timepage_mutants profile:profile_mutants system:system_mutants; do
         fixture=''${pair%%:*}
         status=0
         python3 -I experiment/launcher/test/run.py --upy ${ports.shell}/bin/micropython \
@@ -243,6 +249,21 @@ let
     "profile-not-saved"
     "profile-share"
     "profile-shared"
+    "launcher-settings"
+    "settings-seven"
+    "system"
+    "system-device"
+    "system-storage"
+    "system-network"
+    "system-network-more"
+    "system-network-failed"
+    "system-reset-display"
+    "system-changed"
+    "system-reset-all"
+    "system-reset-all-done"
+    "system-reset-partial"
+    "system-forget"
+    "system-forget-partial"
   ];
   board = ../board-services;
   preview = pkgs.stdenv.mkDerivation {
@@ -255,7 +276,7 @@ let
       ${stage}
       $CC -std=c11 -Wall -Wextra -Werror -I${board}/include ${../candidate/preview/replay.c} \
         ${board}/src/clockface.c ${board}/src/frame.c ${board}/src/time.c -o replay
-      for fixture in wifi keyboard profile; do
+      for fixture in wifi keyboard profile system; do
         (cd experiment/setup/test
           MICROPYPATH=.frozen:$PWD/../../launcher/test ZENIBA_SHOTS=1 ${ports.shell}/bin/micropython \
             -X heapsize=96M $fixture.py "$src" "$fakes" "$PWD/../../volumes/test") > $fixture-log 2>&1 \
@@ -263,7 +284,7 @@ let
         grep -qx "$fixture: ok" $fixture-log
       done
       mkdir ppm png
-      grep -h '^SHOT' wifi-log keyboard-log profile-log > shots
+      grep -h '^SHOT' wifi-log keyboard-log profile-log system-log > shots
       ./replay ppm < shots
       python3 -I ${../candidate/preview/sheet.py} ppm png ${lib.concatStringsSep " " sheet}
       runHook postBuild

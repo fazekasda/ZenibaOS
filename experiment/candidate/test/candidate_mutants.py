@@ -127,4 +127,17 @@ MUTANTS = (
       ("            HAND[slot] = None\n            continue\n", "            continue\n")],
      "after Sleep the new apps get zeniba_wearer",
      "zeniba_profile.py"),
+    # SET10 with every extension attached.
+    ("the System page is not attached",
+     [("\"zeniba_profile\",\n         \"zeniba_system\")", "\"zeniba_profile\")")],
+     "all seven rows on the menu at once",
+     "zeniba_prefs.py"),
+    ("Reset preferences stops the running apps",
+     [("        zp.save_selection(None, None)\n", "        zp.save_selection(None, None)\n        sh.quiesce()\n")],
+     "both apps keep running; the worker keeps zeniba_net",
+     "zeniba_system.py"),
+    ("Forget all stops the worker with the link",
+     [("        r = w.forget_all(confirm=True)\n", "        r = w.forget_all(confirm=True)\n        sh.quiesce()\n")],
+     "the worker keeps running without the link",
+     "zeniba_system.py"),
 )

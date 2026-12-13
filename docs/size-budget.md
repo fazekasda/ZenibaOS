@@ -51,6 +51,15 @@ SET09B's Date & time page, measured on the merge of `main` at `fc3cf90` (Wi-Fi, 
 
 "Over `main`" is against the Profile figures above; after them, `fc3cf90` changed no firmware source. That leaves 19,632 B under 96 KiB for System (SET10) and the guest API. This is a margin, not an open allowance.
 
+SET10's System page, measured on `v1/SET10-system` from `main` at `10ef699` (the merge of #56), 13 December 2026. All six pages are in one image:
+
+| Image | Growth over U01 | Firmware use | Free | Over `main` |
+| --- | --- | --- | --- | --- |
+| U03 | +83,744 B | 1,676,084 B | 421,068 B | +10,012 B |
+| Candidate | +88,676 B | 1,681,016 B | 416,136 B | +10,004 B |
+
+"Over `main`" is against the Date & time figures above. That leaves 9,628 B under 96 KiB for the guest API, and 22,920 B above the 393,216 B free floor.
+
 ## Why the free-space floor
 
 `GROWTH_MAX` is relative to U01, so it cannot see U01 itself growing. `FREE_MIN` is an absolute floor on the partition. With U01 as measured, a candidate at the full 98,304 B of growth would use 1,690,644 B and leave 406,508 B free, which passes the 393,216 B floor. The floor therefore fails first only if U01 also grows by more than 13,292 B. Either check failing means the budget needs a new decision. Do not raise a limit to make a page fit without one.

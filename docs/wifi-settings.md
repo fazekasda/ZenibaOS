@@ -28,7 +28,7 @@ The status line names what the badge is on now and its signal, such as `On lab-n
 
 **A saved network** offers Connect (Reconnect when it is live), Change password and Forget. Forget asks first, in coral. If the network is in use the question says what ends and is checked again on A. Change password is offered only for a network saved as secured. It types a new key and saves it with `edit()`. The new key is used at the next join and nothing reconnects. An open network has no password to change, and giving it one would make it a secured network that no longer joins. If the network became open while the keyboard was up (an edit over USB, say), Done changes nothing and says `Not changed: it is not saved as a secured network.`
 
-**Wi-Fi off** is `disable()`. The file then selects no network, the radio is left and the link stays off across restarts until the wearer picks a network. Saved networks and their keys stay: the result says `Wi-Fi off. Saved networks kept.` If the file could not be written the radio is off anyway and the page says `Off now, but not saved:` with the reason. Removing every network at once is SET10's system-wide Forget all.
+**Wi-Fi off** is `disable()`. The file then selects no network, the radio is left and the link stays off across restarts until the wearer picks a network. Saved networks and their keys stay: the result says `Wi-Fi off. Saved networks kept.` If the file could not be written the radio is off anyway and the page says `Off now, but not saved:` with the reason. Removing every network at once is Forget all networks on the [System page](system-page.md#forget-all-networks).
 
 ## Joining
 

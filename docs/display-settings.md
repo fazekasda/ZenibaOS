@@ -21,7 +21,7 @@ UP and DOWN move, A opens or switches, C goes back to Settings and HOME to the l
 
 The levels are in steps of the board's gamma curve. `zb_display_backlight()` adds a floor of an eighth of the duty, so 48 is already close to the darkest the panel can show: about 13% duty, against 18, 25, 43 and 78% for the others.
 
-**Reset display.** A resets and any other button keeps the settings. Only this page's fields leave the file, the automatic brightness and its two readings included. `zeniba_display.reset(sh)` does the same for a later reset of every setting. The boot apps, the Wi-Fi networks and the clock are not touched.
+**Reset display.** A resets and any other button keeps the settings. Only this page's fields leave the file, the automatic brightness and its two readings included. `zeniba_display.reset(sh)` does the same for Reset display and Reset preferences on the [System page](system-page.md). The boot apps, the Wi-Fi networks and the clock are not touched.
 
 ## Idle
 

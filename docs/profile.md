@@ -95,7 +95,7 @@ How it is delivered: the shell's `step` hook stores one entry in a slot's module
 | --- | --- |
 | `zeniba_profile.reset(sh)` | Removes the `profile` section, so every field is empty and sharing is off. It empties every snapshot handed to apps, and each app gets `EV_WEARER` with 0. |
 
-It raises `OSError` or `ValueError` like `zeniba_device.Section.reset()`, with the file unchanged. Even then it revokes the snapshots and turns sharing off until the next boot. A reset of every setting calls it beside `zeniba_display.reset()` and `zeniba_power_page.reset()` ([power settings](power-settings.md#for-later-tasks-set10)).
+It raises `OSError` or `ValueError` like `zeniba_device.Section.reset()`, with the file unchanged. Even then it revokes the snapshots and turns sharing off until the next boot. Reset preferences on the [System page](system-page.md#reset-preferences) calls it first, before `zeniba_display.reset()`, `zeniba_power_page.reset()` and `zeniba_time_page.reset()`.
 
 `zeniba_profile.stop_sharing(sh)` is the page's Off. It saves `s=False`, then turns sharing off in use and revokes, even if the save failed. It returns `(good, message)`.
 

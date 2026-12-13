@@ -36,8 +36,8 @@ import zeniba_ui as ui
 ROW_SETTINGS = 200
 MODE_MENU = "settings"
 # Modules with settings pages, attached in this order. One the image does
-# not freeze is skipped without a trace: no row, no placeholder. The names
-# after the first are reserved for the pages to come.
+# not freeze is skipped without a trace: no row, no placeholder. SET10's
+# System page is the last.
 PAGES = ("zeniba_display", "zeniba_wifi_page", "zeniba_power_page", "zeniba_time_page", "zeniba_profile",
          "zeniba_system")
 # Where this module's own pages go in the menu.
@@ -464,8 +464,14 @@ def _open_menu(sh, keys):
     sh.open_screen(MODE_MENU)
 
 
+# What the launcher's Settings row says for each page, short enough that all
+# seven fit its two detail lines: "Wi-Fi, display, power, time, profile,
+# boot, info".
+SHORT = {"Wi-Fi": "Wi-Fi", "Date & time": "time", "Set clock": "clock", "Boot apps": "boot", "System": "info"}
+
+
 def _menu_detail(sh):
-    return ", ".join(i.label for i in _MENU.items(sh))
+    return ", ".join(SHORT.get(i.label, i.label.lower()) for i in _MENU.items(sh))
 
 
 def attach_pages(sh):

@@ -253,7 +253,8 @@ class Sync:
             return "Not asked: %r" % (e,)
         self.reset()
         self.q, self.svc, self.net, self.auto, self.phase = q, sh.svc, st["ssid"], auto, "asking"
-        sh.log("time: asking %s on %s%s" % (SERVER, st["ssid"], " (auto)" if auto else ""))
+        # The source, never the network name: the log is diagnostics, the name stays on the screen.
+        sh.log("time: asking %s on the %s network%s" % (SERVER, st.get("source"), " (auto)" if auto else ""))
         return None
 
     def same_link(self, sh):

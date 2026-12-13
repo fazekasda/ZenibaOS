@@ -9,6 +9,7 @@
 #   micropython -X heapsize=96M candidate.py <src> <fakes> <volumes test dir>
 #
 # Prints "candidate: ok".
+import json
 import sys
 
 import shellkit
@@ -21,12 +22,14 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, RUNNING, UP, WIFI, WK
 TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
 # What zeniba_prefs brings in: SET06's Wi-Fi page and the keyboard it
 # imports, SET01's Display page and device file, SET07's Power page,
-# SET09B's Date & time page and SET08's Profile page.
+# SET09B's Date & time page, SET08's Profile page and SET10's System page.
 LIBS = ("zeniba_wifi_page", "zeniba_keyboard", "zeniba_display", "zeniba_device", "zeniba_power_page",
-        "zeniba_time_page", "zeniba_profile")
+        "zeniba_time_page", "zeniba_profile", "zeniba_system")
 # The pages, which attach as extensions, in zeniba_prefs.PAGES order.
-PAGES = ("zeniba_display", "zeniba_wifi_page", "zeniba_power_page", "zeniba_time_page", "zeniba_profile")
-SETTINGS = ("Wi-Fi", "Display", "Power", "Date & time", "Profile", "Boot apps")  # rows of the Settings menu
+PAGES = ("zeniba_display", "zeniba_wifi_page", "zeniba_power_page", "zeniba_time_page", "zeniba_profile",
+         "zeniba_system")
+# rows of the Settings menu
+SETTINGS = ("Wi-Fi", "Display", "Power", "Date & time", "Profile", "Boot apps", "System")
 shellkit.EXTRA = shellkit.EXTRA + ("zeniba_wifiscan",) + TASK_MODULES + LIBS
 
 SRC = sys.argv[1]
@@ -304,15 +307,16 @@ def case_coexist():
                      ("profileshare", "zeniba_profile"),
                      ("setclock", "zeniba_prefs"),
                      ("settings", "zeniba_prefs"),
-                     ("sleep", "zeniba_power"), ("timesync", "zeniba_time_page"), ("wifi", "zeniba_wifi_page"),
+                     ("sleep", "zeniba_power"), ("sysask", "zeniba_system"), ("sysinfo", "zeniba_system"),
+                     ("system", "zeniba_system"), ("timesync", "zeniba_time_page"), ("wifi", "zeniba_wifi_page"),
                      ("wifiask", "zeniba_wifi_page"), ("wifijoin", "zeniba_wifi_page"), ("wifikb", "zeniba_wifi_page"),
                      ("wifinet", "zeniba_wifi_page"), ("wifipick", "zeniba_wifi_page"),
                      ("wifiprof", "zeniba_wifi_page"), ("wifiscan", "zeniba_wifi_page")],
           "each screen has one owner (%r)" % (owners,))
     steps = sorted(owner for fn, owner in sh.hooks["step"])
     check(steps == ["zeniba_display", "zeniba_netapi", "zeniba_power", "zeniba_power_page", "zeniba_profile",
-                    "zeniba_time_page", "zeniba_wifi_page"],
-          "step hooks: display, netapi, power, the power, profile, time and Wi-Fi pages (%r)" % (steps,))
+                    "zeniba_system", "zeniba_time_page", "zeniba_wifi_page"],
+          "step hooks: display, netapi, power, the power, profile, system, time and Wi-Fi pages (%r)" % (steps,))
 
 
 # Every call of the supervisor's stop: (slot, gen, expected), expected
@@ -947,6 +951,79 @@ def case_profile():
     h.down()
 
 
+def case_system():
+    h.case("system: all seven Settings rows, both resets and Forget all with every extension; apps keep running (SET10)")
+    files = dict(BASE)
+    files.update(REF)
+    files["assets/notes.txt"] = b"the wearer's own file"
+    volume(files, selection=("clock", "minutely"), wifi=WIFI)
+    sh = shell()
+    run(sh, 1500)
+    import zeniba_display as zd
+    import zeniba_power_page as pw
+    import zeniba_profile as zpr
+    import zeniba_time_page as tp
+    import zeniba_settings
+    import zeniba_wifi
+
+    zd.PREFS.save(level=176, dim=15)
+    zd.apply(sh)
+    pw.PREFS.save(rear=1, psave=True)
+    pw.apply_psave(sh, True)
+    tp.save(sh, off=120, h24=False)
+    zpr.save(sh, n="Ada Example", s=True)
+    run(sh, 300)
+    fg, wk = sh.procs[FG].gen, sh.procs[WK].gen
+    net = z.modules(WK).get("zeniba_net")
+    fw = z.modules(FG).get("zeniba_wearer")
+    check(net is not None and fw is not None and fw.shared() and zeniba_wifi.status()["link"] == "up"
+          and zeniba_wifi.power_save() and board._state["lights"][0] > 0,
+          "the worker holds zeniba_net, the clock the shared profile, the link is up, power saving and lights on")
+    sh.open_launcher("")
+    check(select(sh, "Settings"), "Settings listed")
+    press(sh, A)
+    rows = [s[1:] for s in board._frames("shell")[-1][2] if s[:1] in "> "]
+    check(rows == list(SETTINGS), "all seven rows on the menu at once (%r)" % (rows,))
+    for label in SETTINGS:
+        open_row(sh, label)
+        check(sh.mode not in ("launcher", "app"), "%s opens" % label)
+        sh.open_launcher("")
+    wifi0 = h.read("/system/wifi.json")
+    pub0 = h.digest(h.PUBLIC)
+    open_row(sh, "System")
+    for _ in range(4):
+        press(sh, DOWN)
+    press(sh, A)
+    check(sh.mode == "sysask", "Reset preferences asks")
+    press(sh, A)
+    check(sh.mode == "system" and not fw.shared(), "a fresh A resets; the clock loses the profile at once")
+    check(json.loads(h.read("/zeniba/device.json")) == {"v": 1}, "every page's section is gone")
+    sel = zeniba_settings.load()
+    check((sel["foreground"], sel["worker"]) == (None, None), "no boot apps")
+    procs = [getattr(sh.procs[s], "gen", None) for s in (FG, WK)]
+    check(procs == [fg, wk] and z.modules(WK).get("zeniba_net") is net,
+          "both apps keep running; the worker keeps zeniba_net")
+    check(sh.level == 128 and not zeniba_wifi.power_save() and board._state["lights"][0] == 0,
+          "the level, power saving and rear lights back at once")
+    check(h.read("/system/wifi.json") == wifi0 and h.digest(h.PUBLIC) == pub0, "networks, apps and files kept")
+    press(sh, DOWN)
+    press(sh, A)
+    check(sh.mode == "sysask", "Forget all networks asks")
+    press(sh, A)
+    run(sh, 300)
+    check(json.loads(h.read("/system/wifi.json")) == {"v": 1, "selected": None, "networks": []}
+          and zeniba_wifi.status()["link"] == "off", "every network forgotten; Wi-Fi off")
+    check(sh.procs[WK] is not None and sh.procs[WK].gen == wk and z.phase(WK) in (RUNNING, HELD),
+          "the worker keeps running without the link")
+    open_row(sh, "Processes")
+    check(sh.mode == "procs", "Processes still opens")
+    sh = shell()
+    run(sh, 1000)
+    check(sh.procs[FG] is None and sh.procs[WK] is None and sys.modules["zeniba_wifi"].status()["link"] == "off",
+          "the next boot starts no app and stays offline (%r)" % (sys.modules["zeniba_wifi"].status()["link"],))
+    h.down()
+
+
 case_attach()
 case_local_time()
 case_coexist()
@@ -962,6 +1039,7 @@ case_clock_after_hard_reset()
 case_power_states()
 case_two_handovers()
 case_profile()
+case_system()
 sh = workflow_install()
 sh = workflow_home_stop(sh)
 sh = workflow_delete(sh)
