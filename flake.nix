@@ -293,6 +293,17 @@
           tufty2350-u04-refapps = refapps.check;
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
+          # The firmware size budget of the U03 and candidate audits at its
+          # boundaries (docs/size-budget.md).
+          size-budget-tests =
+            pkgs.runCommand "check-size-budget-tests" { nativeBuildInputs = [ pkgs.python3 ]; }
+              ''
+                mkdir "$out"
+                python3 -I ${./experiment/candidate/test/size_budget.py} \
+                  --audit u03=${./experiment/setup/audit.py} \
+                  --audit candidate=${./experiment/candidate/audit.py} > "$out/test-log.txt"
+                cat "$out/test-log.txt"
+              '';
           tufty2350-boardtest = boardServices.check;
           # Host unit tests for the device-independent supervisor. A separate
           # native build, so the firmware package and its inputs are unchanged.
