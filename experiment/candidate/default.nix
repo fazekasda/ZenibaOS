@@ -116,6 +116,7 @@ let
       ../launcher/zeniba_shell.py
       ../launcher/zeniba_ui.py
       ../launcher/test/run.py
+      ../launcher/test/report_size.py
       ../launcher/test/shellkit.py
       ../launcher/test/fake
       ../packages/zeniba_packages.py
@@ -192,6 +193,12 @@ let
         grep -Eqx 'mutants: ([1-9][0-9]*) passed of \1' "$fixture-log"
         grep -qx "$fixture host tests: ok" "$fixture-log"
       done
+      # CI stores this output as one report of at most 2 MiB (ci/results.sh).
+      # Keep it within 1 MiB, so pages and mutants still to come have room.
+      python3 -I experiment/launcher/test/report_size.py $((1024 * 1024)) test-log logs/* > report-size \
+        || { cat report-size; exit 1; }
+      cat report-size
+      cat report-size >> test-log
       runHook postBuild
     '';
     installPhase = ''
