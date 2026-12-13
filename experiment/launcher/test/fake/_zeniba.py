@@ -38,6 +38,7 @@
 # device calls the shell fixtures do not use (register, listen, signal,
 # core, world_stopped, core1_reusable, retire_core1) raise
 # NotImplementedError.
+import gc as _gc
 import io as _io
 import sys as _sys
 
@@ -72,7 +73,7 @@ _s = {}
 def _clear():
     _s.update(now=0, registry=[None] * _APPS, frozen=False, in_loop=False, cur=None, ready=False,
               instances=[None] * _SLOTS, timers={}, next_op=1, inits=0, launches=[], registrations=[],
-              refused=[], core1=0, board=None)
+              refused=[], core1=0, board=None, heap=None)
 
 
 _clear()
@@ -255,9 +256,27 @@ def _ipc():
     return _sys.modules.get("zeniba_ipc")
 
 
+_HEAP_SAMPLE_MS = 2000
+
+
+def _sample_heap():
+    """The runtime's periodic heap sample after HF14: stats() returns the
+    last one, taken at most every _HEAP_SAMPLE_MS of the virtual clock, and
+    does not walk the heap itself. The figures are the unix port's, and
+    taking them costs no virtual time."""
+    h = _s["heap"]
+    if h is None or _s["now"] - h[0] >= _HEAP_SAMPLE_MS:
+        used = _gc.mem_alloc()
+        total = used + _gc.mem_free()
+        h = _s["heap"] = (_s["now"], used, total, max(used, h[3] if h else 0))
+    return h
+
+
 def stats():
     m = _ipc()
-    return {"launches": len(_s["launches"]), "ipc": m._stats() if m is not None else (0,) * 16}
+    _, used, total, peak = _sample_heap()
+    return {"launches": len(_s["launches"]), "ipc": m._stats() if m is not None else (0,) * 16,
+            "heap_total": total, "heap_used": used, "heap_peak_used": peak}
 
 
 # ---- guest calls ----

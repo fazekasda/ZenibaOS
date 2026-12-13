@@ -1234,6 +1234,8 @@ _ZEN = "^ZenibaOS: "
 # The shell prints "launched" before the app's start() has returned, so only
 # this line says whether the clock runs.
 _FG_FAILED = _ZEN + r"foreground clock (failed to start|raised)"
+# The shell's line for a U02 hook over HOOK_SLOW_MS (zeniba_shell.py, HF13).
+_PROCMAN_SLOW = _ZEN + r"\w+ hook of zeniba_procman took \d+ ms"
 _BY_AGENT = ("Not scripted yet: the agent driving the bench runs this step by hand from the plan and "
              "records the result with done or skip.")
 
@@ -1422,6 +1424,8 @@ PHASES = {
         Step("H5.05", "HOME opens the launcher with the clock held", "manual",
              instruction="Press HOME once.", screen="The launcher, worker minutely shown under the title bar",
              expect=(("home hook", _ZEN + r"procman: Home gen=\d+"),), timeout=10.0,
+             # The shell logs a slow hook after the hook returns (HF13).
+             fail_on=(_PROCMAN_SLOW,), settle=1.0,
              gates=("U02 Home", "U02 Home hook"), photo=True),
         Step("H5.06", "Processes stops the worker", "manual",
              instruction="Open Processes (A). Move to the worker slot (DOWN) and press B. Then go back with HOME.",

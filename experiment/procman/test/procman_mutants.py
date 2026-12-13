@@ -68,11 +68,28 @@ MUTANTS = (
        "        \"phase\": PHASE_HELD,\n")],
      "measure records the live phase",
      "zeniba_procman.py"),
-    # HF13: a gc.collect() in the Home hook cost 139 to 151 ms per press
-    # on the badge.
+    # HF13: the Home hook must walk no heap. On the badge a gc.collect()
+    # there cost 139 to 151 ms per press in session 2, and in session 3
+    # gc.mem_free() and gc.mem_alloc() still cost about 46 ms each.
     ("HF13: the Home hook collects garbage",
-     [("    m = {\n        \"gen\": gen,\n",
+     [("import zeniba_ui as ui\n", "import gc\n\nimport zeniba_ui as ui\n"),
+      ("    m = {\n        \"gen\": gen,\n",
        "    gc.collect()\n    m = {\n        \"gen\": gen,\n")],
-     "the Home hook does not collect",
+     "the Home hook does not collect or walk the heap",
+     "zeniba_procman.py"),
+    ("HF13: the Home hook reads the heap with gc.mem_free() and gc.mem_alloc()",
+     [("import zeniba_ui as ui\n", "import gc\n\nimport zeniba_ui as ui\n"),
+      ("        \"free\": st[\"heap_total\"] - used if st else 0,\n        \"alloc\": used,\n",
+       "        \"free\": gc.mem_free(),\n        \"alloc\": gc.mem_alloc(),\n")],
+     "the Home hook does not collect or walk the heap",
+     "zeniba_procman.py"),
+    ("HF13: alloc records the heap peak, not the last sample",
+     [("    used = st[\"heap_used\"] if st else 0\n", "    used = st[\"heap_peak_used\"] if st else 0\n")],
+     "with free and alloc from stats()",
+     "zeniba_procman.py"),
+    ("HF13: without the runtime the hook reads the host heap",
+     [("import zeniba_ui as ui\n", "import gc\n\nimport zeniba_ui as ui\n"),
+      ("    used = st[\"heap_used\"] if st else 0\n", "    used = st[\"heap_used\"] if st else gc.mem_alloc()\n")],
+     "without the runtime free and alloc are 0",
      "zeniba_procman.py"),
 )

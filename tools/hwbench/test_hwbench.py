@@ -443,6 +443,19 @@ class PhaseTableTest(unittest.TestCase):
         self.assertTrue(re.search(pattern, "ZenibaOS: foreground clock failed to start: AttributeError"))
         self.assertIn(phases._FG_FAILED, phases.find_step("H5.12").fail_on)
 
+    def test_home_fails_on_a_slow_procman_hook(self):
+        # HF13: session 3 logged this line in H5.05 and the step passed.
+        import re
+
+        step = phases.find_step("H5.05")
+        self.assertIn(phases._PROCMAN_SLOW, step.fail_on)
+        self.assertGreater(step.settle, 0)
+        self.assertTrue(re.search(phases._PROCMAN_SLOW, "ZenibaOS: home hook of zeniba_procman took 136 ms"))
+        _, pattern = step.expect[0]
+        line = "ZenibaOS: procman: Home gen=2 queued=0 free=7000000 alloc=1000000"
+        self.assertTrue(re.search(pattern, line))
+        self.assertFalse(re.search(phases._PROCMAN_SLOW, line))
+
     def test_step_ids_are_unique_and_in_their_phase(self):
         seen = set()
         for name, steps in phases.PHASES.items():

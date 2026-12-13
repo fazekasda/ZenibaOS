@@ -420,50 +420,83 @@ def case_notice_redraw():
 
 
 class CountingGC:
-    """Stands in for procman's gc module: collect() counts and costs about
-    what the badge measured (HF13); the heap figures come from the real gc."""
+    """Stands in for procman's gc module with the costs the badge measured
+    (HF13): collect() 140 ms as session 2 saw it in the hook, mem_free()
+    and mem_alloc() 46 ms each, because each walks the allocation table of
+    the 8 MB heap. Every call counts and advances the virtual clock."""
 
     def __init__(self, real):
         self.real = real
-        self.collects = 0
+        self.calls = []
 
     def collect(self):
-        self.collects += 1
+        self.calls.append("collect")
         z._advance(140)
 
     def mem_free(self):
+        self.calls.append("mem_free")
+        z._advance(46)
         return self.real.mem_free()
 
     def mem_alloc(self):
+        self.calls.append("mem_alloc")
+        z._advance(46)
         return self.real.mem_alloc()
 
 
-def case_home_no_collect():
-    h.case("Home: the hook records the heap without a gc.collect() (HF13)")
+def case_home_no_walk():
+    h.case("Home: the hook walks no heap; it records the runtime's last heap sample (HF13)")
+    import gc
+
     sh = boot_holder()
     pm = procman()
-    real = pm.gc
-    fake = CountingGC(real)
+    fake = CountingGC(gc)
+    real_stats = z.stats
+    got = []
+
+    def stats():
+        # The runtime's figures, then figures the badge could give with a
+        # peak above the last sample, so the record shows which it took.
+        st = real_stats()
+        got.append(st)
+        badge = dict(st)
+        badge.update(heap_total=8 << 20, heap_used=3 << 20, heap_peak_used=5 << 20)
+        return badge
+
     n0 = len(sh.logged.lines)
     pm.gc = fake
+    z.stats = stats
     try:
         press(sh, HOME)
     finally:
-        pm.gc = real
+        pm.gc = gc
+        z.stats = real_stats
     lines = sh.logged.lines[n0:]
-    slow = [s for s in lines if "home hook of zeniba_procman took" in s]
+    slow = [s for s in lines if "hook of zeniba_procman took" in s]
     check(sh.mode == "launcher", "HOME opened the launcher (%r)" % sh.mode)
-    check(fake.collects == 0 and not slow,
-          "the Home hook does not collect (%d collects, %r)" % (fake.collects, slow))
+    check(not fake.calls and not slow,
+          "the Home hook does not collect or walk the heap (calls %r, %r)" % (fake.calls, slow))
+    st = got[-1] if got else {}
+    check(len(got) == 1, "the Home press reads stats() once (%d calls)" % len(got))
+    check(0 < st.get("heap_used", 0) < st.get("heap_total", 0) and st.get("heap_peak_used", 0) >= st["heap_used"],
+          "the fake runtime's stats() gives the last heap sample (%r)" % (st,))
     last = pm.MEASURE[-1] if pm.MEASURE else {}
-    check(last.get("gen") == z.occupant(FG) and last.get("phase") == HELD and last.get("queued") == 0
-          and len(last.get("ipc", ())) == 16
-          and type(last.get("free")) is int and type(last.get("alloc")) is int
-          and last["free"] > 0 and last["alloc"] > 0,
-          "the record keeps gen, phase, queued, ipc and the heap (%r)" % (last,))
+    check(sorted(last) == ["alloc", "free", "gen", "ipc", "phase", "queued"]
+          and last.get("gen") == z.occupant(FG) and last.get("phase") == HELD and last.get("queued") == 0
+          and last.get("ipc") == tuple(st.get("ipc", ())) and len(last["ipc"]) == 16
+          and last.get("alloc") == 3 << 20 and last.get("free") == 5 << 20,
+          "the record keeps gen, phase, queued and ipc, with free and alloc from stats() (%r)" % (last,))
     want = "procman: Home gen=%d queued=%d free=%d alloc=%d" % (
         last.get("gen", -1), last.get("queued", -1), last.get("free", -1), last.get("alloc", -1))
     check(want in lines, "the console line keeps its format (want %r, logged %r)" % (want, lines))
+    h.case("Home: without the runtime the record holds no heap figures")
+    sh.runtime = False
+    try:
+        m = pm.measure(sh, 7)
+    finally:
+        sh.runtime = True
+    check(m == {"gen": 7, "phase": 0, "queued": 0, "ipc": (), "free": 0, "alloc": 0},
+          "without the runtime free and alloc are 0 (%r)" % (m,))
 
 
 case_attach()
@@ -475,5 +508,5 @@ case_pause_resume()
 case_switch()
 case_measure()
 case_measure_bound()
-case_home_no_collect()
+case_home_no_walk()
 h.finish("procman")
