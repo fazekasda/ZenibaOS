@@ -224,12 +224,15 @@ def on_event(ctx, kind, arg):
 """
 
 
-def boot_minutely(selection=("clock", "minutely"), ref_clock=True, delay_ms=200):
+def boot_minutely(selection=("clock", "minutely"), ref_clock=True, delay_ms=200, extra=None):
     """Boots with Wi-Fi, the minutely worker and PEEK; the reference clock
     unless ref_clock is False (then shellkit's clock, which records button
-    events in OUT[2])."""
+    events in OUT[2]). extra holds more volume files, e.g. a url.txt for
+    apps/minutely."""
     files = dict(BASE)
     files.update(REF if ref_clock else dict((k, v) for k, v in REF.items() if not k.startswith("apps/clock/")))
+    if extra:
+        files.update(extra)
     files["apps/peek/main.py"] = PEEK
     volume(files, selection=selection, wifi=WIFI)
     dev.requests[:] = []
@@ -347,6 +350,91 @@ def case_worker_open_fails():
         check(len(s) >= 2 and s[1] - s[0] >= 60000, "the next try starts a minute after the failed one (%r)" % (s,))
     finally:
         na.Facade.open = orig
+
+
+def open_spy():
+    """Patches the freshly imported Facade.open to record the URL of every
+    request, and returns (spy urls list, restore callable)."""
+    import zeniba_netapi as na
+
+    urls = []
+    orig = na.Facade.open
+
+    def spy(self, *a, **kw):
+        urls.append(a[0] if a else kw.get("url"))
+        return orig(self, *a, **kw)
+
+    na.Facade.open = spy
+
+    def restore():
+        na.Facade.open = orig
+
+    return urls, restore
+
+
+def case_url_default():
+    h.case("minutely: with no url.txt the built-in URL is fetched")
+    sh = boot_minutely()
+    urls, restore = open_spy()
+    try:
+        run(sh, 3000)
+        w = worker_mod()
+        check(w.S["url"] == "https://example.com/" and not w.S["url_bad"], "the built-in URL is kept (%r)" % (w.S["url"],))
+        check(urls == ["https://example.com/"] and w.LATEST["status"] == 0,
+              "the fetch uses the built-in URL (%r, %r)" % (urls, w.LATEST))
+    finally:
+        restore()
+
+
+def case_url_file():
+    h.case("minutely: a valid url.txt overrides the URL, newline included")
+    sh = boot_minutely(extra={"apps/minutely/url.txt": b"https://zeniba.example/day\n"})
+    urls, restore = open_spy()
+    try:
+        run(sh, 3000)
+        w = worker_mod()
+        check(w.S["url"] == "https://zeniba.example/day" and not w.S["url_bad"],
+              "the file's URL replaces the built-in one (%r)" % (w.S["url"],))
+        check(urls == ["https://zeniba.example/day"] and w.LATEST["status"] == 0 and len(dev.requests) == 1,
+              "the fetch goes to the file's URL once (%r, %r)" % (urls, w.LATEST))
+    finally:
+        restore()
+
+
+def case_url_invalid():
+    h.case("minutely: an invalid url.txt makes no request and reports status -1 as the latest")
+    sh = boot_minutely(extra={"apps/minutely/url.txt": b"http://example.com/\n"})
+    long_run(sh, 70000)  # several polls and due minutes pass
+    w = worker_mod()
+    check(w.S["url_bad"] and w.S["url"] == "https://example.com/", "the file is marked invalid (%r)" % (w.S,))
+    check(dev.requests == [] and w.STARTS == [], "no request with an invalid url.txt (%r)" % (dev.requests,))
+    check(w.LATEST["seq"] == 1 and w.LATEST["status"] == -1,
+          "the failure is the latest status, reported once (%r)" % (w.LATEST,))
+    check(w.S["ticks"] >= 13, "the poll schedule still runs, only the fetch is stopped (%d)" % (w.S["ticks"],))
+
+    sh = boot_minutely(extra={"apps/minutely/url.txt": b"x" * 65537})
+    run(sh, 6000)
+    w = worker_mod() if z.occupant(WK) else None
+    check(w is not None and w.LATEST["status"] == -1 and w.LATEST["seq"] == 1 and not dev.requests,
+          "a file over the loader limit leaves the worker alive with one failure and no request")
+
+
+def case_url_validation():
+    h.case("minutely: valid_url accepts one ASCII https URL up to 256 bytes with one trailing newline")
+    sh = boot_minutely()
+    w = worker_mod()
+    good = [b"https://example.com/", b"https://example.com/\n", b"https://example.com/\r\n",
+            b"https://e.co", b"https://example.com/x?y=1&z=2#f", b"https://" + b"a" * 248]
+    for g in good:
+        check(w.valid_url(g) is not None, "valid url.txt accepted: %r" % (g,))
+    check(w.valid_url(b"https://e.co\n") == "https://e.co", "the accepted URL is the bytes without the newline")
+    bad = [b"", b"\n", b"https://", b"http://example.com/", b"ftp://example.com/", b"example.com/",
+           b"HTTPS://example.com/", b"https://example.com/a\nb", b"https://example.com/a\n\n",
+           b"  https://example.com/", b"https://example.com/ ", b"https://exa mple.com/",
+           b"https://example.com/\t", b"https://example.com/\x00", b"https://example.com/\x7f",
+           b"https://ex\xe4mple.com/", b"https://" + b"a" * 249, b"https://example.com/\r\r"]
+    for b in bad:
+        check(w.valid_url(b) is None, "invalid url.txt rejected: %r" % (b,))
 
 
 def case_worker_waiters():
@@ -689,6 +777,10 @@ case_worker_timeout()
 case_worker_no_overlap()
 case_worker_http_error()
 case_worker_open_fails()
+case_url_default()
+case_url_file()
+case_url_invalid()
+case_url_validation()
 case_worker_waiters()
 case_worker_next_before_timeout()
 case_ipc()

@@ -4,7 +4,9 @@ Two reference apps and two launcher rows. The apps are ordinary V1 apps,
 installed over USB, not frozen into the image. The foreground app
 `apps/clock` draws the RTC time and needs no network. The worker
 `apps/minutely` fetches one HTTPS URL at most once per monotonic minute
-through the network facade and serves the latest result over IPC. Row 300
+through the network facade — the built-in URL, or one an optional
+`url.txt` in the app folder names — and serves the latest result over IPC.
+Row 300
 "Screen off" blanks the panel while the apps keep running. Row 310 "Sleep"
 stops both apps, ends every transfer and leaves the link, then blanks the
 panel. `zeniba_netapi` and `zeniba_power`, the modules behind the facade and
@@ -73,25 +75,29 @@ and an unset RTC is the only error state and is drawn as text.
 ## The minutely worker
 
 The state machine is `apps/minutely/worker.py`. The constants at lines
-14-17 are the limits: `URL = "https://example.com/"`, `PERIOD_MS = 60000`,
-`POLL_MS = 5000`, `WAITING_MAX = 4`.
+17-23 are the limits: `URL = "https://example.com/"`, `URL_FILE =
+"url.txt"`, `URL_MAX = 256`, `PERIOD_MS = 60000`, `POLL_MS = 5000`,
+`WAITING_MAX = 4`.
 
-- **start** (lines 98-100): registers the IPC service "minutely" with
-  `on_request` and schedules `tick` every `POLL_MS` = 5000 ms.
-- **EV_NET** (`0x4E10`, lines 104-108): the facade arrived in this
+- **start** (lines 144-149): loads the URL (below), registers the IPC
+  service "minutely" with `on_request`, reports an invalid `url.txt`
+  as the latest status (lines 147-148) and schedules `tick` every
+  `POLL_MS` = 5000 ms.
+- **EV_NET** (`0x4E10`, lines 153-157): the facade arrived in this
   instance's module cache as `zeniba_net`. The worker imports it from its
   own cache, keeps it, and calls `fetch()` once immediately. Before this
   event the worker has no network handle; `fetch()` returns without doing
-  anything while it is `None` (line 37). Nothing is requested offline.
-- **tick** (lines 84-95): counts the polls, answers parked "next"
+  anything while it is `None` (line 83). Nothing is requested offline.
+- **tick** (lines 130-141): counts the polls, answers parked "next"
   requests once they have been parked for `NEXT_POLLS` (11) polls, and then
   calls `fetch()`.
-- **fetch** (lines 33-48): starts one request only if the facade is here,
-  no transfer is in flight (`S["t"] is None`), and `due()` says at least
+- **fetch** (lines 79-94): starts one request only if the facade is here,
+  no transfer is in flight (`S["t"] is None`), the URL is not marked
+  invalid, and `due()` says at least
   `PERIOD_MS` = 60000 ms passed since the last start, measured with
-  `ticks_diff` on the service's monotonic clock (lines 27-30). The first
+  `ticks_diff` on the service's monotonic clock (lines 73-76). The first
   fetch after EV_NET is always due. A start records its time in `S["last"]`
-  and in `STARTS`, resets the digest and size, and calls `net.open(URL)`.
+  and in `STARTS`, resets the digest and size, and calls `net.open(S["url"])`.
   `open()` raises only for a bad argument or when no handle is free
   (`zeniba_net.py:345-347`), never for a server that refuses or a link
   that is down: a refusal or a dead link ends through `EV_END` with a
@@ -101,20 +107,20 @@ The state machine is `apps/minutely/worker.py`. The constants at lines
   the next attempt can only happen a minute later, because `S["last"]`
   was already set. Missed minutes add nothing: the rate rule
   measures from the last start, not from the last scheduled minute.
-- **EV_READABLE** (`0x4E01`, lines 109-110): `read()` pulls the body in
-  256-byte `readinto` chunks until the stream is empty (lines 51-64). Each
+- **EV_READABLE** (`0x4E01`, lines 158-159): `read()` pulls the body in
+  256-byte `readinto` chunks until the stream is empty (lines 97-110). Each
   byte folds into a rolling 32-bit digest, `d = (d * 31 + byte) &
-  0xFFFFFFFF` (lines 60-63), and `S["size"]` counts the bytes.
-- **EV_END** (`0x4E02`, lines 111-119): reads the last bytes, takes
+  0xFFFFFFFF` (lines 107-108), and `S["size"]` counts the bytes.
+- **EV_END** (`0x4E02`, lines 160-168): reads the last bytes, takes
   `result()`, closes the transfer and calls `finish()` with the service's
-  end code, or `-1` when the end code is `None` (line 119).
-- **finish** (lines 67-74): bumps `LATEST["seq"]`, records the status, the
+  end code, or `-1` when the end code is `None` (line 168).
+- **finish** (lines 113-120): bumps `LATEST["seq"]`, records the status, the
   monotonic time and the digest as an 8-digit hex string, then replies to
   every waiting "next" client with a copy of `LATEST`.
 
-The IPC service "minutely" answers two values (lines 77-81). "latest" is
+The IPC service "minutely" answers two values (lines 123-127). "latest" is
 answered at once with a copy of `LATEST`, which starts as `{seq: 0, status:
--1, t_mono: 0, body_digest: ""}` (line 23) and after a completed fetch is
+-1, t_mono: 0, body_digest: ""}` (line 29) and after a completed fetch is
 `{seq, status, t_mono, body_digest}`. `body_digest` is the rolling 32-bit
 fold of the body, not a cryptographic hash; it detects that the bytes
 changed, nothing more. "next" parks the request id, with the poll count it
@@ -134,9 +140,19 @@ default client timeout is `ZI_TIMEOUT_DEFAULT_MS` 2000 ms
 (`zeniba_ipc.h:41`), so a client that keeps the default can already have
 timed out before the early reply.
 
-To point the worker at another server, edit `URL` at `worker.py:14` in the
-copy installed on the badge's `apps/minutely` folder and reset. It is a
-constant in the app, not a setting; U04 adds no settings keys.
+To point the worker at another server, put a `url.txt` in the installed
+`apps/minutely` folder on the badge's public volume and reset. `start()`
+reads it with `_zeniba.read("url.txt")` (lines 58-70), and reads it again
+on every start, so a wake picks up an edit. Only a missing file uses the
+built-in `URL`. Read errors and files over the loader’s 64 KiB limit return
+the same failure status as malformed content. The file must hold one
+valid URL: an ASCII `https://` URL of at most `URL_MAX` = 256 bytes, with
+at most one trailing newline (`\n` or `\r\n`), and no other space, tab or
+control character (`valid_url`, lines 33-55). Bytes that are not a valid
+URL stop every request — no network call happens at all — and the failure
+is reported as the latest status, `{seq: 1, status: -1, t_mono: 0,
+body_digest: "00000000"}`, while the poll schedule keeps running. It is a
+file in the app, not a setting; U04 adds no settings keys.
 
 ## The network facade
 
@@ -193,7 +209,7 @@ network service, which is outside U04. The facade offers:
 The event numbers the facade posts are `EV_NET` = `0x4E10` (line 20),
 `EV_READABLE` = `0x4E01` and `EV_END` = `0x4E02`, taken from
 `zeniba_net` and mirrored on the class (lines 33-36, and
-`worker.py:11-13`).
+`worker.py:14-16`).
 
 ## Backlight level
 
@@ -291,10 +307,11 @@ launcher's radio stand-in with a scripted HTTPS server on the virtual
 clock: every connection is one GET, and `HTTP["delay_ms"]` after
 `connect()` is when the response arrives, with status `HTTP["status"]` and
 body `HTTP["body"]` (lines 12-14). `requests` records the virtual time of
-each connect. No socket, DNS or TLS runs, so the tests say nothing about a
+each connect. The URL cases patch the facade's `open` to record which URL
+was requested. No socket, DNS or TLS runs, so the tests say nothing about a
 real radio.
 
-The twenty-five cases, one line each, in run order:
+The twenty-nine cases, one line each, in run order:
 
 - attach: both extensions attach, rows 300 and 310 list in order, and the
   backlight is 128;
@@ -325,6 +342,15 @@ The twenty-five cases, one line each, in run order:
   back as `ERR_HTTP`, 11);
 - minutely: a failed `open()` is reported as status -1 and the next try
   waits a minute;
+- minutely: with no `url.txt` the built-in URL is fetched and the transfer
+  ends OK;
+- minutely: a valid `url.txt` overrides the URL, one request goes to the
+  file's URL and no other, a trailing newline accepted;
+- minutely: an invalid `url.txt` makes no request at all and reports status
+  -1 as the latest, while the poll schedule keeps running;
+- minutely: `valid_url` accepts one ASCII https URL up to 256 bytes with one
+  trailing newline and rejects everything else (empty file, wrong scheme,
+  embedded space or newline, non-ASCII bytes, 257 bytes);
 - minutely: at most `WAITING_MAX` = 4 waiting "next" requests, a fifth is
   answered at once, the list is cleared after each fetch, and every waiter
   got the fetch that ended after it parked;
@@ -348,7 +374,7 @@ The twenty-five cases, one line each, in run order:
   none after waking;
 - clock: redraws at once on EV_RESUMED, before its next tick.
 
-Twenty-six mutants (`experiment/refapps/test/refapps_mutants.py`), each a
+Thirty-three mutants (`experiment/refapps/test/refapps_mutants.py`), each a
 minimal edit that a check must catch:
 
 | Mutant | What it removes | Check that must fail |
@@ -368,6 +394,14 @@ minimal edit that a check must catch:
 | parked next never answered early | the `NEXT_POLLS` early reply in `tick()` | a parked next is answered within 55 s |
 | next answered at the next poll | NEXT_POLLS = 11 becomes 1 | a parked next is not answered before 50 s |
 | next answered a poll late | NEXT_POLLS = 11 becomes 12 | a parked next is answered within 55 s |
+| url.txt contents ignored | the `valid_url` result in `load_url()`, always the built-in URL | the file's URL replaces the built-in one |
+| an invalid url.txt still fetches | the `url_bad` guard in `fetch()` | no request with an invalid url.txt |
+| an invalid url.txt is not reported | the `finish(-1, 0)` in `start()` | the failure is the latest status, reported once |
+| oversized file crashes the worker | skip the loader error handler | a file over the loader limit leaves the worker alive |
+| URL length limit removed | the `URL_MAX` test in `valid_url()` | invalid url.txt rejected (257 bytes) |
+| https scheme not required | the `https://` prefix test | invalid url.txt rejected (http) |
+| URL whitespace and control characters allowed | the character loop in `valid_url()` | invalid url.txt rejected (embedded newline) |
+| URL non-ASCII bytes allowed | the ASCII byte check, decode becomes utf-8 with replacement | invalid url.txt rejected (non-ASCII byte) |
 | blank screen ignores HOME | waking on the HOME bit in `Blank.key()` | HOME wakes the blank screen and resumes the app |
 | wake press delivered to the app | the press consumption on the blank screen | the wake press is consumed |
 | step hook does not restore the backlight when the dark screen is left | the `dark` flag check in `slow_poll()` | the backlight is back on |
@@ -382,12 +416,12 @@ minimal edit that a check must catch:
 
 ### Results
 
-From a run on the build host, on the HF10 backlight branch (`v1/HF10-backlight`, commit `78c46fd`):
+Linux host run with the oversized-file regression case included.
 
 ```
-101 checks
+135 checks
 refapps: ok
-mutants: 26 passed of 26
+mutants: 34 passed of 34
 refapps host tests: ok
 ```
 
@@ -455,20 +489,23 @@ No badge has run any of this. Every row below is open:
 | Button response at the slower polling rate while asleep | Not run |
 | `ticks_ms` wrap in the worker's minute limiter | Not run; the fixture spans 10 virtual minutes |
 | The hand-over guard that checks the worker's occupant and phase (`zeniba_netapi.py:71`) | Checked only on the badge; on the host core 1 is still inside `start()`, so the guard cannot be reached |
+| Editing `url.txt` on the badge over USB and resetting | Not run; the fixture writes the volume on the build host |
 
 ## Limitations
 
 - One transfer at a time per worker: `fetch()` returns while a transfer is
-  in flight (`worker.py:37`), so a slow server delays the next minute's
+  in flight (`worker.py:81`), so a slow server delays the next minute's
   request instead of overlapping it.
-- The URL is a constant in the installed app (`worker.py:14`). Changing it
-  means editing the file on the badge; U04 adds no settings keys.
+- The URL is the built-in constant (`worker.py:17`) or one from an optional
+  `url.txt` in the installed app folder; an invalid `url.txt` stops every
+  request. Changing it means editing the file on the badge; U04 adds no
+  settings keys.
 - Software sleep only: the MCU's dormant modes are not used in V1,
   so sleep saves the panel and the radio, not the
   core.
-- The body digest is a rolling 32-bit fold (`worker.py:60-63`), not a
+- The body digest is a rolling 32-bit fold (`worker.py:105-106`), not a
   cryptographic hash. It detects change, not tampering.
-- "next" waits are capped at `WAITING_MAX` = 4 (`worker.py:17`). A fifth
+- "next" waits are capped at `WAITING_MAX` = 4 (`worker.py:22`). A fifth
   caller is answered with the current result at once rather than parked.
 - A "next" request is answered when the next fetch ends, or after
   `NEXT_POLLS` = 11 polls of `POLL_MS` (about 55 s) with the latest result,
