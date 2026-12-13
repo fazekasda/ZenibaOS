@@ -9,10 +9,12 @@ that each freeze a part of the same extensions:
   * identity: board name and version string;
   * layout: the S02 layout tool on all five images, firmware growth;
   * the frozen code is the tested source: every string constant of the
-    five extension modules, of zeniba_shell.py and of the three P08 gate
-    modules (so the bench can repeat P08 on this image) is in the image, and
+    five extension modules, of the settings pages and what they import,
+    of zeniba_shell.py and of the three P08 gate modules (so the bench can repeat P08 on this image) is in the image, and
     every name in the shell's EXTENSIONS tuple is frozen (the image build
     already fails unless the frozen zeniba_shell.py is U01's byte for byte);
+  * settings pages: of the modules zeniba_prefs names in PAGES exactly the
+    ones given here are frozen, and no other module of ours is;
   * no function changed size and none was added (empty allowlist), and
     static SRAM is U01's;
   * the candidate's growth over U01 is the U02, U03 and U04 images' growth
@@ -46,6 +48,10 @@ NAME = "zenibaos-v1-candidate"
 BOARD = b"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"
 EXT = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
 TASKS = ("zenibaos-u02-procman", "zenibaos-u03-settings", "zenibaos-u04-refapps")
+# Frozen modules that are not in the shell's EXTENSIONS: the settings pages
+# of zeniba_prefs.PAGES that this image has, and what they import.
+PAGES = ("zeniba_display",)
+LIBS = PAGES + ("zeniba_device",)
 APPS = ("apps/clock/main.py", "apps/minutely/app.json", "apps/minutely/worker.py")
 # The digests docs/v1-qualification.md records; a change to apps/ must
 # update both, or the audit fails.
@@ -126,6 +132,7 @@ def main():
     p.add_argument("--shell", required=True, help="experiment/launcher/zeniba_shell.py")
     p.add_argument("--ui", required=True, help="experiment/launcher/zeniba_ui.py")
     p.add_argument("--modules", nargs=5, required=True, help="the five extension sources")
+    p.add_argument("--libs", nargs=len(LIBS), required=True, help="the LIBS sources, in that order")
     p.add_argument("--apps", nargs=3, required=True, help="the reference app files, in APPS order")
     p.add_argument("--p08", nargs=3, required=True, help="zeniba_p08.py, zeniba_p08_apps.py, zeniba_p08_trace.py")
     p.add_argument("--font", required=True, help="experiment/board-services/src/clockface.c")
@@ -173,10 +180,19 @@ def main():
     m = re.search(r"^EXTENSIONS = \(([^)]*)\)", shell_src, re.M)
     names = tuple(re.findall(r'"([a-z_]+)"', m.group(1))) if m else ()
     expect(names == EXT, "the shell's EXTENSIONS are the five V1 extensions (%r)" % (names,))
-    for name in EXT + ("zeniba_shell", "zeniba_ui"):
+    for name in EXT + LIBS + ("zeniba_shell", "zeniba_ui"):
         expect(name.encode() + b".py\0" in blob, "frozen module %s.py" % name)
+    with open(a.modules[EXT.index("zeniba_prefs")]) as f:
+        m = re.search(r"^PAGES = \(([^)]*)\)", f.read(), re.M)
+    pages = tuple(re.findall(r'"([a-z_]+)"', m.group(1))) if m else ()
+    frozen = tuple(n for n in pages if n.encode() + b".py\0" in blob)
+    expect(frozen == PAGES, "of the settings pages %r exactly %r are frozen (%r)" % (pages, PAGES, frozen))
+    with open(u01 + ".elf", "rb") as f:
+        base_mods = set(re.findall(rb"\b(zeniba_[a-z0-9_]+)\.py\0", f.read()))
+    new = sorted(n.decode() for n in set(re.findall(rb"\b(zeniba_[a-z0-9_]+)\.py\0", blob)) - base_mods)
+    expect(new == sorted(EXT + LIBS), "the modules added to U01's are the extensions and LIBS (%r)" % (new,))
     # The P08 gate is still frozen, so the bench can repeat it on this image.
-    for path in list(a.modules) + [a.shell] + list(a.p08):
+    for path in list(a.modules) + list(a.libs) + [a.shell] + list(a.p08):
         consts = s05a.string_constants(path)
         missing = [c for c in consts if c.encode() not in blob]
         expect(consts and not missing, "%s: all %d string constants are in the image (missing %r)"
@@ -184,7 +200,7 @@ def main():
     # Every character the shell and extensions draw, and every package or
     # manifest name the S04 fixture uses, must be displayable by the font.
     drawn = []
-    for path in [a.shell, a.ui] + list(a.modules):
+    for path in [a.shell, a.ui] + list(a.modules) + list(a.libs):
         drawn += drawn_constants(path)
     labels = fixture_labels(a.labels)
     skipped = [l for l in labels if not l.isascii()]

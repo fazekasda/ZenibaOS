@@ -94,10 +94,10 @@ The pictures show geometry and RGB565 values. They do not show the panel's contr
 - every character is printable ASCII, and text has a contrast of at least 4.5 to 1 against what is behind it;
 - a list has exactly one focus bar, over the full width, and only that row starts with `>`.
 
-It also checks the key strips against what the keys do, the target and the press count of both confirmations, names of 51 bytes and of 250 characters, the largest instance numbers, long errors, the colour of every format, RTC and save result, a full list, and that the dark screens are one black fill. [`console_mutants.py`](../experiment/candidate/test/console_mutants.py) has 25 mutants, and each must fail the check that names its fault.
+It also checks the key strips against what the keys do, the target and the press count of both confirmations, names of 51 bytes and of 250 characters, the largest instance numbers, long errors, the colour of every format, RTC and save result, a full list, every state of the Settings menu and its Display page, and that the dark screens are one black fill. [`console_mutants.py`](../experiment/candidate/test/console_mutants.py) has 25 mutants, and each must fail the check that names its fault.
 
 ```
-256 checks
+304 checks
 console: ok
 mutants: 25 passed of 25
 console host tests: ok

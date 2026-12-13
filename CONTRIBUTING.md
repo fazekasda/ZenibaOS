@@ -76,6 +76,8 @@ The V1 candidate (task U05) freezes all five extensions into the U01 image. `nix
 
 `nix build .#ui-preview` draws every firmware screen and the clock into PNG files, without a badge. The [console design notes](docs/console-design.md) describe the layout and how the preview is made. Build it after a change to a screen and look at the result.
 
+The Settings menu and its Display page (task SET01) belong to the U03 image. `setup-host-tests` runs their fixture and mutants after U03's. A new settings page registers itself in the menu; [settings notes, "Adding a settings page"](docs/settings-files.md#adding-a-settings-page) is the contract, and the [display settings notes](docs/display-settings.md) describe the preference file that pages share.
+
 The on-screen keyboard (task SET02) is a library for later screens, in `experiment/setup/zeniba_keyboard.py`. `setup-host-tests` runs its fixture and mutants after U03's, and `nix build .#keyboard-preview` draws its frames. The [keyboard notes](docs/keyboard.md) describe the keys, the API for callers and the tests.
 
 ### Reusing objects between images

@@ -16,7 +16,9 @@ import shellkit
 from shellkit import (A, B, BASE, C, DOWN, FG, HOME, UP, WIFI, WK, board, check, dev, disk_boot, h,  # noqa: F401
                       last_shell_text, press, rp2, run, select, shell, stuck, to_recovery, volume, z)
 
-TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
+TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power",
+                "zeniba_display", "zeniba_device")
+SETTINGS = ("Display", "Boot apps", "Set clock")  # rows of the Settings menu (SET01)
 shellkit.EXTRA = shellkit.EXTRA + TASK_MODULES
 with open(sys.argv[1] + "/apps/clock/main.py", "rb") as _f:
     CLOCK_APP = _f.read()
@@ -168,6 +170,8 @@ def open_row(sh, label):
         press(sh, HOME)
     elif sh.mode != "launcher":
         sh.open_launcher("")
+    if label in SETTINGS:
+        return check(shellkit.open_setting(sh, label), "Settings lists %r" % label)
     check(select(sh, label), "launcher lists %r" % label)
     press(sh, A)
 
@@ -304,6 +308,95 @@ def case_processes():
     h.down()
 
 
+def case_display():
+    h.case("settings and display: the menu, each choice, the preview, results and failures (SET01)")
+    volume(FILES, ("clock", "ticker"))
+    sh = shell()
+    press(sh, HOME)
+    check(select(sh, "Settings"), "Settings listed")
+    check("Display, Set clock, Boot" in texts(), "the launcher names the pages (%r)" % (texts(),))
+    press(sh, A)
+    list_screen("settings")
+    check([s[1:] for s in texts() if s[:1] in "> "] == ["Display", "Set clock", "Boot apps"],
+          "the pages there are and no other (%r)" % (texts(),))
+    check(labels() == [("A", "OPEN"), ("C", "BACK")], "keys of the menu (%r)" % (labels(),))
+    press(sh, A)
+    list_screen("display")
+    check(focus() == [">Brightness", "3/5"] and labels() == [("A", "CHANGE"), ("C", "BACK")],
+          "the level in use (%r %r)" % (focus(), labels()))
+    press(sh, A)
+    shot("brightness")
+    check("Keep this level?" not in texts() and "Saved: 3/5" in texts(), "nothing to keep yet (%r)" % (texts(),))
+    press(sh, UP)
+    shot("brightness-preview")
+    check("4/5" in texts() and "Goes back in 10 s." in texts(), "the shown level and the time left (%r)" % (texts(),))
+    check(labels() == [("A", "KEEP"), ("B", "CANCEL"), ("C", "BACK")], "keep or cancel (%r)" % (labels(),))
+    run(sh, 4000)
+    check("Goes back in 6 s." in texts(), "the seconds count down (%r)" % (texts(),))
+    for i in range(4):
+        press(sh, UP if i == 0 else DOWN)
+        check(not faults(shown()), "level %s is drawn whole (%r)" % (texts()[1:2], faults(shown())[:2]))
+    run(sh, 11000)
+    list_screen("display-timed-out")
+    check(band(RAIL) == "Not kept after 10 s.", "the time-out says why (%r)" % (texts(),))
+    press(sh, DOWN)
+    press(sh, A)
+    list_screen("dim-after")
+    check(focus() == [">Never", "saved"], "the saved time is selected (%r)" % (focus(),))
+    press(sh, UP)
+    press(sh, A)
+    list_screen("display-saved")
+    check(band(RAIL) == "Saved." and focus() == [">Dim after", "5 min"], "the choice is saved (%r)" % (texts(),))
+    press(sh, DOWN)
+    press(sh, A)
+    list_screen("screen-off-after")
+    press(sh, DOWN)
+    press(sh, A)
+    press(sh, UP)
+    list_screen("display-no-dim")
+    check("Never dims: the screen is" in texts(), "a dim that cannot happen says so (%r)" % (texts(),))
+    press(sh, DOWN)
+    press(sh, DOWN)
+    board._state["usb"] = True
+    run(sh, 20)
+    list_screen("display-usb")
+    check("USB power" in texts() and labels()[0] == ("A", "SWITCH"), "USB power shows at once (%r)" % (texts(),))
+    import zeniba_device
+
+    real = zeniba_device._write
+
+    def full(rec):
+        raise OSError(28, "No space left on device, and the reason goes on")
+
+    zeniba_device._write = full
+    try:
+        press(sh, A)
+    finally:
+        zeniba_device._write = real
+    list_screen("display-error")
+    check(band(DANGER).startswith("Not saved") and focus() == [">Awake on USB", "On"],
+          "a failed save is an error band and changes nothing (%r)" % (texts(),))
+    press(sh, DOWN)
+    press(sh, A)
+    shot("display-reset")
+    check(shown()[1][5] == DANGER and strip() == [("A", "RESET", DANGER), ("B", "KEEP", KEY), ("C", "KEEP", KEY)],
+          "a coral masthead, A resets (%r)" % (strip(),))
+    press(sh, A)
+    list_screen("display-after-reset")
+    check(band(RAIL) == "Display settings reset.", "the reset is confirmed (%r)" % (texts(),))
+    press(sh, C)
+    check(focus() == [">Display"], "C goes back to the menu, on the same row (%r)" % (focus(),))
+    import zeniba_prefs
+
+    for i in range(9):
+        zeniba_prefs.add_page(sh, 100 + i, "A page with a name too long %d" % i, lambda s, k: 1 // 0, "Detail")
+    press(sh, UP)
+    press(sh, A)
+    list_screen("settings-crowded")
+    check(band(DANGER).startswith("A page with a name too"), "a page that raises leaves its name (%r)" % (texts(),))
+    h.down()
+
+
 def case_settings():
     h.case("boot apps and set clock")
     volume(FILES, ("clock", "ticker"))
@@ -358,7 +451,7 @@ def case_settings():
         check(labels()[2] == ("HOME", "EXIT"), "HOME leaves from every field")
         if i < 5:
             press(sh, A)
-    check(names[0] == [("A", "NEXT"), ("B", "EXIT")] and names[1] == [("A", "NEXT"), ("B", "PREV")]
+    check(names[0] == [("A", "NEXT"), ("B", "BACK")] and names[1] == [("A", "NEXT"), ("B", "PREV")]
           and names[5] == [("A", "SET"), ("B", "PREV")], "A and B name what they do on each field (%r)" % (names,))
     press(sh, A)
     shot("set-clock-done")
@@ -537,7 +630,10 @@ def case_recovery():
     sh.confirm, sh.presses, sh.mode = "format_private", 0, "confirm"
     redraw(sh)
     shot("confirm-settings")
-    check("SETTINGS" in texts() and "boot selections" in last_shell_text(), "the settings volume is named")
+    check("SETTINGS" in texts() and "boot apps, device preferences" in last_shell_text(), "the settings volume is named")
+    check([o[3] for o in shown() if o[0] == "text" and 37 <= o[2] < 69] ==
+          ["This erases every file on", "the settings volume (boot", "apps, device preferences)."],
+          "the settings confirmation names what it erases in three whole lines (%r)" % (texts(),))
     sh.open_recovery("")
     h.down()
     h.case("recovery: both volumes unusable, every item reachable")
@@ -620,8 +716,8 @@ def case_format():
           "a failed settings format is an error and claims nothing (%r %r)" % (sh.mode, texts()))
     erase(sh, "Format settings volume")
     list_screen("format-settings-done")
-    check(sh.mode == "launcher" and band(RAIL).startswith("Settings erased:") and not band(DANGER),
-          "a good one is a result on the launcher (%r %r)" % (sh.mode, texts()))
+    check(sh.mode == "launcher" and band(RAIL) == "Boot apps and preferences erased. Apps kept." and not band(DANGER),
+          "a good one is a result on the launcher that names the preferences (%r %r)" % (sh.mode, texts()))
     h.down()
 
     h.case("format results: the settings volume while the app volume is unusable")
@@ -631,8 +727,8 @@ def case_format():
     sh = shell()
     erase(sh, "Format settings volume")
     list_screen("format-settings-in-recovery")
-    check(sh.mode == "recovery" and band(RAIL).startswith("Settings erased:") and not band(DANGER),
-          "the result stays a result in recovery (%r %r)" % (sh.mode, texts()))
+    check(sh.mode == "recovery" and band(RAIL) == "Boot apps and preferences erased." and not band(DANGER),
+          "the result stays a result in recovery and names the preferences (%r %r)" % (sh.mode, texts()))
     to = [i[0] for i in sh.recovery_items].index("Retry the app volume")
     for _ in range((to - sh.sel) % len(sh.recovery_items)):
         press(sh, DOWN)
@@ -742,6 +838,7 @@ def case_parts():
 case_launcher()
 case_failures()
 case_processes()
+case_display()
 case_settings()
 case_files()
 case_recovery()

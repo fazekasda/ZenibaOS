@@ -293,6 +293,8 @@ def delete_package(sh, pkg_id):
 class DeleteScreen:
     """Lists what stops first. A deletes, B, C or HOME keeps the package."""
 
+    awake = True  # the auto blank and the dim leave the question readable
+
     def __init__(self):
         self.pkg_id = None
         self.affected = []

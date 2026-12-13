@@ -34,7 +34,7 @@ Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build o
 | `tufty2350-s06-netconfig` | The saved Wi-Fi configuration | [Network configuration](docs/network-config.md) |
 | `tufty2350-u01-launcher` | The firmware launcher, boot order and recovery screens | [Launcher](docs/launcher.md) |
 | `tufty2350-u02-procman` | The process manager and pause on Home | [Process manager](docs/process-manager.md) |
-| `tufty2350-u03-settings` | Boot app selectors, the clock setting and the file browser | [Settings and files](docs/settings-files.md) |
+| `tufty2350-u03-settings` | The Settings menu (display, boot apps, clock) and the file browser | [Settings and files](docs/settings-files.md) |
 | `tufty2350-u04-refapps` | The worker network facade, screen off and sleep | [Reference apps](docs/reference-apps.md) |
 | `tufty2350-v1-candidate` | All of the above in one image | [V1 qualification](docs/v1-qualification.md) |
 
@@ -63,6 +63,7 @@ Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build o
 - [Process manager and Home](docs/process-manager.md)
 - [Console design of the firmware screens](docs/console-design.md)
 - [Settings and file browser](docs/settings-files.md)
+- [Display settings and device preferences](docs/display-settings.md)
 - [Reference apps and power states](docs/reference-apps.md)
 - [Board services for the Tufty experiment](docs/board-services.md)
 - [Tufty 3.1.1 reference build](docs/reference-build.md)

@@ -14,18 +14,19 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, UP, WK, app, board, c
 
 # The boot unmounts the host root, so the shell cannot import a module from
 # <src> later: shellkit.boot() imports the names in EXTRA fresh, before that.
-TASK_MODULES = ("zeniba_prefs", "zeniba_files")
+TASK_MODULES = ("zeniba_prefs", "zeniba_files", "zeniba_display", "zeniba_device")
+SETTINGS = ("Boot apps", "Set clock")  # rows of the Settings menu (SET01)
 shellkit.EXTRA = shellkit.EXTRA + TASK_MODULES
 
 
 def case_attach():
-    h.case("attach: both modules attach and add rows 200, 210 and 220")
+    h.case("attach: both modules attach and add rows 200 and 220")
     volume(BASE, selection=("clock", None))
     sh = shell()
     check("zeniba_prefs" in sh.extensions and "zeniba_files" in sh.extensions,
           "both extensions attached (%r)" % (sh.extensions,))
     labels = [r[2] for r in sh.rows]
-    check(labels == ["Boot apps", "Set clock", "Files", "USB disk mode", "Storage and recovery"],
+    check(labels == ["Settings", "Files", "USB disk mode", "Storage and recovery"],
           "rows in order (%r)" % (labels,))
 
 
@@ -35,6 +36,8 @@ def open_row(sh, label):
         press(sh, HOME)
     elif sh.mode != "launcher":
         sh.open_launcher("")
+    if label in SETTINGS:
+        return check(shellkit.open_setting(sh, label), "Settings lists %r" % label)
     check(select(sh, label), "launcher lists %r" % label)
     press(sh, A)
 
@@ -80,6 +83,11 @@ def case_boot_selectors():
     check(scr.message == "Unchanged; nothing written.", "the unchanged save says so (%r)" % (scr.message,))
     check(choose(sh, 1, None), "WK None chosen")
     save_boot(sh)
+    press(sh, C)
+    check(sh.mode == "settings", "C goes back to Settings (%r)" % sh.mode)
+    open_row(sh, "Boot apps")
+    press(sh, HOME)
+    check(sh.mode == "launcher", "HOME leaves for the launcher (%r)" % sh.mode)
     sh = shell()
     check(sh.logged.has("boot selection foreground='clock' worker=None"), "the boot log shows worker None")
     check(z.occupant(FG) != 0 and z.occupant(WK) == 0, "worker None leaves the slot free")
@@ -122,6 +130,12 @@ def case_clock():
         press(sh, A)
         check(calls == [], "an invalid time never reaches rtc_set (%r)" % (calls,))
         check(board.rtc()[1][:3] == (2026, 12, 9), "the RTC keeps its date")
+        scr.t = [2030, 1, 2, 3, 4, 5]
+        scr.cur = 0
+        press(sh, B)
+        check(sh.mode == "settings" and calls == [], "B on the year goes back to Settings, the clock not set")
+        press(sh, A)
+        check(sh.mode == "setclock", "its row is still selected (%r)" % sh.mode)
         scr.t = [2030, 1, 2, 3, 4, 5]
         scr.cur = 5
         press(sh, A)
@@ -230,6 +244,7 @@ def case_delete_cancel():
     sh = shell()
     fg, wk = z.occupant(FG), z.occupant(WK)
     to_delete(sh, "combo")
+    check(not sh.can_blank(), "the confirmation never goes dark")
     text = last_shell_text()
     check("held foreground #%d" % fg in text and "worker #%d" % wk in text,
           "the confirmation lists affected(): the held foreground and the worker (%r)" % text)

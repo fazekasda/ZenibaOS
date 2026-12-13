@@ -193,10 +193,12 @@ The event numbers the facade posts are `EV_NET` = `0x4E10` (line 20),
 The board lights the panel at its boot level 230 of 255
 (`BACKLIGHT_DEFAULT` in `experiment/board-services/src/display.c`), also
 after a soft reset. The board test and P08 keep that level. The shell runs
-at `BACKLIGHT_ON` = 128 (line 34): `attach()` registers it as the shell's
-wearer level with `Shell.set_level()` as its last step (lines 126-130),
-which lights the panel at 128 when the display works, and every place that
-lights the panel again restores it.
+at the wearer's level, which Display in Settings saves
+([display settings](display-settings.md)) and which is 128 until then. In an
+image without those settings, such as this one, nothing has set a level, and
+`attach()` registers `BACKLIGHT_ON` = 128 with `Shell.set_level()` as its
+last step. That lights the panel when the display works, and every place
+that lights it again calls `Shell.restore_level()`.
 On the bench 128 drew about 51 mA less than 230 ([HF10](v1-hardware-fixes.md#hf10--ten-hours-on-the-battery-need-less-power)).
 The PWM follows a gamma 2.8 curve, so 128 is about a quarter of the duty
 and about half the perceived brightness.
@@ -212,64 +214,60 @@ unusable volume), the launcher that recovery opens, and USB disk mode
 attach no extension and stay at 230.
 Since SET00 the shell itself lights recovery opened from the launcher, its
 erase confirmation and the USB disk screen at 230 too. Leaving them, it
-restores the wearer's level, the 128 that `attach()` registered
+restores the wearer's level
 ([launcher notes](launcher.md#input-idle-and-the-backlight-set00)).
 When the display failed to start, `attach()` leaves the backlight alone,
 as the shell leaves the panel alone.
 
 ## Screen off (row 300)
 
-Row 300 "Screen off" (`zeniba_power.py:123`). Choosing it runs `blank()`
-(lines 71-78): `resume()` returns a foreground that Home had held, the
+Row 300 "Screen off". Choosing it runs `blank()`: `resume()` returns a foreground that Home had held, the
 "blank" screen opens, and the backlight goes to 0. The apps keep running
 and their transfers complete: the screen-off host test completes a fetch
 while the backlight stays at 0.
 
 The blank screen receives every press, HOME included. The first press turns
-the backlight to `BACKLIGHT_ON` = 128, the shell's level, and gives the display back:
+the backlight to the wearer's level with `restore_level()`, and gives the display back:
 `resume()` to the held foreground, or the launcher when nothing can be
-resumed (lines 53-59). That press is consumed by the blank screen and never
+resumed. That press is consumed by the blank screen and never
 delivered to the app, so the foreground does not see the wake.
 
-Failure handling is small on purpose: `sh.board.backlight()` is wrapped so
-an exception is logged and not raised, because a dark panel is not worth a
-crash (lines 41-45).
+The backlight goes through `Shell.light()`, which logs an exception and
+does not raise it, because a dark panel is not worth a crash.
 
 A dark panel must never outlive the screen that made it dark. `STATE` keeps
 a `dark` flag, set when `blank()` or `sleep()` blacks the panel and cleared
 by `Blank.key()` and `wake()`. The step hook checks it every loop pass: if
 the flag is set while the mode is neither "blank" nor "sleep", the screen
 was left without a key, a foreground crash returning to the launcher for
-example, and the backlight goes back to `BACKLIGHT_ON` (lines 110-114).
+example, and the backlight goes back to the wearer's level.
 A host test boots a foreground that crashes while the blank screen is open
 and checks the launcher comes back with the backlight at 128.
 
 ## Sleep (row 310)
 
-Row 310 "Sleep" (`zeniba_power.py:124`). Choosing it runs `sleep()` (lines
-81-93). First `sh.quiesce()`: both slots stopped and verified empty, every
+Row 310 "Sleep". Choosing it runs `sleep()`. First `sh.quiesce()`: both slots stopped and verified empty, every
 transfer ended, the link left. If quiesce fails, nothing sleeps: the shell
 shows the message "An app did not stop", the row returns `False` and the
-backlight stays on (lines 83-87). A host test pins a worker that does not
+backlight stays on. A host test pins a worker that does not
 stop and checks sleep is refused.
 
 When quiesce succeeds, the "sleep" screen opens, the backlight goes to 0,
 and each loop pass waits `SLEEP_POLL_MS` = 15 ms longer through the step
-hook `slow_poll()` (lines 108-116), so input is polled slower while asleep.
-The 15 ms sits under the shell's 20 ms slow-hook warning (line 35). While
+hook `slow_poll()`, so input is polled slower while asleep.
+The 15 ms sits under the shell's 20 ms slow-hook warning. While
 asleep no timer fires a request: the host test runs two virtual minutes and
 sees no new request and every pass wait exactly `SLEEP_POLL_MS`.
 
-Any press wakes (lines 67-68, 96-105): the backlight goes to 128, the
-shell's level, the launcher opens, and `start_defaults()` starts the saved worker and
+Any press wakes: the backlight goes to the
+wearer's level, the launcher opens, and `start_defaults()` starts the saved worker and
 foreground with higher generations and joins the network again. The new
 worker gets the facade again and fetches again, which the host test checks
 against `INJECTED`. The code does not check whether a restart succeeds:
 `wake()` calls `start_defaults()` and returns, so a wake that cannot
 restart an app leaves the launcher up with no error path in this module.
 
-This is software sleep only. The MCU's dormant modes are not used in V1
-(line 21): the core keeps running and only the polling slows.
+This is software sleep only. The MCU's dormant modes are not used in V1: the core keeps running and only the polling slows.
 
 ## Host tests
 
@@ -458,8 +456,8 @@ No badge has run any of this. Every row below is open:
   request instead of overlapping it.
 - The URL is a constant in the installed app (`worker.py:14`). Changing it
   means editing the file on the badge; U04 adds no settings keys.
-- Software sleep only: the MCU's dormant modes are not used in V1
-  (`zeniba_power.py:27`), so sleep saves the panel and the radio, not the
+- Software sleep only: the MCU's dormant modes are not used in V1,
+  so sleep saves the panel and the radio, not the
   core.
 - The body digest is a rolling 32-bit fold (`worker.py:60-63`), not a
   cryptographic hash. It detects change, not tampering.

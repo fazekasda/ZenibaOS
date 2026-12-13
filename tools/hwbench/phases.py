@@ -1403,8 +1403,8 @@ PHASES = {
              expect=(("launcher scan", _ZEN + r"launcher: \d+ packages"),), timeout=30.0,
              gates=("U04 real USB copy", "S05 copy and eject", "U01 disk screen")),
         Step("H5.02", "Boot apps: clock and minutely", "manual",
-             instruction="In the launcher open Boot apps (A). Choose clock as the foreground and minutely as the "
-                         "worker, and save. Go back to the launcher.",
+             instruction="In the launcher open Settings (A), then Boot apps (A). Choose clock as the "
+                         "foreground and minutely as the worker, and save. Go back to the launcher.",
              screen="Boot apps with FG clock and WK minutely",
              expect=(("saved pair", _ZEN + r"boot apps saved foreground='clock' worker='minutely'"),),
              timeout=10.0, gates=("U03 boot selectors",), photo=True),
@@ -1456,8 +1456,8 @@ PHASES = {
              instruction="Read the screen.", screen="The clock, advancing every second",
              gates=("U05 integrated workflow",), photo=True),
         Step("H5.14", "HF2: Set clock sets both clocks", "manual",
-             instruction="HOME, then Set clock (A). Press A three times to reach the hour, press UP once, then "
-                         "press A three more times. The host puts the right time back afterwards.",
+             instruction="HOME, then Settings (A) and Set clock (A). Press A three times to reach the "
+                         "hour, press UP once, then press A three more times. The host puts the right time back afterwards.",
              screen="SET CLOCK, then 'Clock set to ...'",
              expect=(("set", _ZEN + r"clock set to \d{4}-"),), after=h5_clock_set,
              gates=("HF2 rtc_set", "U03 rtc_set"), photo=True),

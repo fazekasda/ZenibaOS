@@ -1,27 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# ZenibaOS U03: boot selectors and the clock setting, a shell extension
-# frozen into the U03 image (docs/settings-files.md). zeniba_shell imports
-# it on an ordinary boot and calls attach(shell), which adds two launcher
-# rows in U03's range and their screens:
+# ZenibaOS U03 and SET01: the Settings menu, the boot selectors and the
+# clock setting, a shell extension frozen into the U03 image
+# (docs/settings-files.md). zeniba_shell imports it on an ordinary boot and
+# calls attach(shell), which adds one launcher row, 200 "Settings", and
+# these pages behind it:
 #
-#   200 "Boot apps"  the foreground and the worker a boot starts, chosen
-#                    independently from catalog.foreground() and
-#                    catalog.workers(), None for either. Saved with
-#                    zeniba_settings.save(), the selection's only writer,
-#                    as Package.id. An unchanged choice writes nothing.
-#   210 "Set clock"  year, month, day, hour, minute and second, checked
-#                    here and then set with _zeniba_board.rtc_set(). An
-#                    impossible date or time never reaches the RTC.
+#   "Boot apps"  the foreground and the worker a boot starts, chosen
+#                independently from catalog.foreground() and
+#                catalog.workers(), None for either. Saved with
+#                zeniba_settings.save(), the selection's only writer, as
+#                Package.id. An unchanged choice writes nothing.
+#   "Set clock"  year, month, day, hour, minute and second, checked here
+#                and then set with _zeniba_board.rtc_set(). An impossible
+#                date or time never reaches the RTC.
+#
+# Every other page is a frozen module of its own that calls add_page() from
+# its attach(shell): the modules named in PAGES, which attach() below has the
+# shell attach if the image has them, or any later shell extension. The menu
+# lists what registered and nothing else. docs/settings-files.md, "Adding a
+# settings page", is the contract.
 #
 # Everything runs on the shell's loop between run() calls. Nothing here
 # launches or stops an app: a new selection applies at the next boot or
 # start_defaults().
+import sys
+
 import zeniba_settings
+import zeniba_shell
 import zeniba_ui as ui
 
-ROW_BOOT = 200
-ROW_CLOCK = 210
+ROW_SETTINGS = 200
+MODE_MENU = "settings"
+# Modules with settings pages, attached in this order. One the image does
+# not freeze is skipped without a trace: no row, no placeholder. The names
+# after the first are reserved for the pages to come.
+PAGES = ("zeniba_display", "zeniba_wifi_page", "zeniba_power_page", "zeniba_time_page", "zeniba_profile",
+         "zeniba_system")
+# Where this module's own pages go in the menu.
+ORDER_CLOCK = 40
+ORDER_BOOT = 60
 MODE_BOOT = "bootapps"
 MODE_CLOCK = "setclock"
 
@@ -43,6 +61,65 @@ C = 0x04
 UP = 0x02
 DOWN = 0x01
 HOME = 0x20
+
+
+# ---- the menu ----
+
+class Menu:
+    """The pages by order. A opens one, C and HOME leave for the launcher."""
+
+    repeat = UP | DOWN
+
+    def __init__(self):
+        self.pages = []  # (order, seq, label, action, detail, owner)
+        self.sel = 0
+        self.top = 0
+
+    def items(self, sh):
+        """The launcher's own row type, so Shell.detail() and run_row()
+        contain a page that raises. A page whose module failed to attach is
+        left out, like its screens."""
+        return [zeniba_shell.Item(p[2], action=p[3], detail=p[4]) for p in self.pages
+                if p[5] in (None, __name__) or p[5] in sh.extensions]
+
+    def draw(self, sh):
+        items = self.items(sh)
+        n = len(items)
+        self.sel = min(self.sel, n - 1)
+        ui.screen(sh, "SETTINGS", ui.position(self.sel, n))
+        rows = (ui.message(sh, sh.message, sh.good) - ui.BODY_Y) // ui.ROW
+        self.top = ui.window(self.sel, self.top, n, rows)
+        for i in range(self.top, min(n, self.top + rows)):
+            ui.row(sh, ui.BODY_Y + (i - self.top) * ui.ROW, items[i].label, selected=i == self.sel)
+        ui.paragraph(sh, ui.DETAIL_Y, sh.detail(items[self.sel]))
+        ui.keys(sh, (("A", "OPEN"), ("C", "BACK")))
+        sh.present()
+
+    def key(self, sh, keys):
+        items = self.items(sh)
+        if keys & (HOME | C):
+            return sh.open_launcher("")
+        if keys & (UP | DOWN):
+            self.sel = (self.sel + (1 if keys & DOWN else -1)) % len(items)
+            sh.say("")
+        elif keys & A:
+            sh.run_row(items[self.sel], keys)
+
+
+def add_page(sh, order, label, action, detail=""):
+    """Adds a row to Settings, sorted by order, then by registration. The
+    arguments are those of Shell.add_row(): A calls action(shell, keys),
+    which opens the page's screen, and detail is a str or detail(shell) ->
+    str. Call it from attach(shell)."""
+    if not callable(action):
+        raise TypeError("action(shell, keys)")
+    _MENU.pages.append((order, len(_MENU.pages), label, action, detail, sh._owner))
+    _MENU.pages.sort(key=lambda p: (p[0], p[1]))
+
+
+def back(sh):
+    """Returns from a page to Settings, with that page's row selected."""
+    sh.open_screen(MODE_MENU)
 
 
 # ---- boot selection ----
@@ -104,8 +181,8 @@ def _name(v, none):
 
 class BootScreen:
     """Two independent selectors and Save. UP/DOWN move, A and B step the
-    choice forward and back, A or B on Save saves. HOME or C leaves without
-    saving."""
+    choice forward and back, A or B on Save saves. C goes back to Settings
+    and HOME to the launcher, both without saving."""
 
     def __init__(self):
         self.open(None)
@@ -152,8 +229,10 @@ class BootScreen:
         sh.present()
 
     def key(self, sh, keys):
-        if keys & (HOME | C):
+        if keys & HOME:
             return sh.open_launcher("")
+        if keys & C:
+            return back(sh)
         if keys & UP:
             self.row = (self.row - 1) % 3
         elif keys & DOWN:
@@ -224,7 +303,7 @@ def set_clock(board, t):
 class ClockScreen:
     """The six fields of the RTC time. UP/DOWN change the field under the
     cursor, A moves right and on the seconds sets the clock, B moves left
-    and on the year leaves. HOME leaves without setting."""
+    and on the year goes back to Settings. HOME leaves without setting."""
 
     def __init__(self):
         self.t = [2026, 1, 1, 0, 0, 0]
@@ -261,7 +340,7 @@ class ClockScreen:
             # What the key strip does not say.
             ui.paragraph(sh, ui.DETAIL_Y, "Up/Down: change the value\n" + (
                 "HOME: exit without setting" if self.cur == 5 else "A on Second sets the clock"))
-        ui.keys(sh, (("A", "SET" if self.cur == 5 else "NEXT"), ("B", "PREV" if self.cur else "EXIT"),
+        ui.keys(sh, (("A", "SET" if self.cur == 5 else "NEXT"), ("B", "PREV" if self.cur else "BACK"),
                      ("HOME", "EXIT")))
         sh.present()
 
@@ -287,12 +366,13 @@ class ClockScreen:
                 sh.log("clock not set: " + why)
         elif keys & B:
             if self.cur == 0:
-                return sh.open_launcher("")
+                return back(sh)
             self.cur -= 1
 
 
 # ---- attach ----
 
+_MENU = Menu()
 _BOOT = BootScreen()
 _CLOCK = ClockScreen()
 
@@ -321,8 +401,34 @@ def _clock_detail(sh):
     return ("Now " + time_text(t)) if st == 0 else "The clock is not set"
 
 
+def _open_menu(sh, keys):
+    _MENU.sel = 0
+    sh.open_screen(MODE_MENU)
+
+
+def _menu_detail(sh):
+    return ", ".join(i.label for i in _MENU.items(sh))
+
+
+def attach_pages(sh):
+    """Has the shell attach the PAGES modules as it attaches extensions: a
+    missing one is skipped, and one that fails is dropped alone. Only the
+    frozen modules are searched, so a file on the private volume with the
+    name of a page this image does not have never runs."""
+    path = list(sys.path)
+    sys.path[:] = [".frozen"]
+    try:
+        sh.attach_extensions(PAGES)
+    finally:
+        sys.path[:] = path
+
+
 def attach(sh):
+    sh.add_screen(MODE_MENU, _MENU)
     sh.add_screen(MODE_BOOT, _BOOT)
     sh.add_screen(MODE_CLOCK, _CLOCK)
-    sh.add_row(ROW_BOOT, "Boot apps", _open_boot, _boot_detail)
-    sh.add_row(ROW_CLOCK, "Set clock", _open_clock, _clock_detail)
+    sh.add_row(ROW_SETTINGS, "Settings", _open_menu, _menu_detail)
+    add_page(sh, ORDER_CLOCK, "Set clock", _open_clock, _clock_detail)
+    add_page(sh, ORDER_BOOT, "Boot apps", _open_boot, _boot_detail)
+    # Last: the shell forgets that this module is attaching.
+    attach_pages(sh)

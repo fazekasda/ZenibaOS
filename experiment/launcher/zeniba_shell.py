@@ -1694,7 +1694,7 @@ class Shell:
         ui.screen(self, "ERASE?", "%d/3" % self.presses, ui.DANGER)
         self.text(ui.X, 18, "APP VOLUME" if public else "SETTINGS", ui.DANGER, 2)
         y = ui.paragraph(self, 37, "This erases every file on the %s." % (
-            "app volume (apps, assets, Wi-Fi file)" if public else "settings volume (boot selections)"),
+            "app volume (apps, assets, Wi-Fi file)" if public else "settings volume (boot apps, device preferences)"),
             ui.TEXT, 3, 9)
         # One block per press, filled as they come.
         for i in range(3):
@@ -1739,10 +1739,11 @@ class Shell:
         self.say("")
         if self.confirm == "format_public":
             return self.open_launcher("Formatted. Copy apps over USB disk mode.", True)
-        # The private volume holds the boot selection only.
+        # The private volume holds the boot selection and the device
+        # preferences (SET01).
         if not zv.needs_recovery():
-            return self.open_launcher("Settings erased: boot apps cleared. Apps kept.", True)
-        self.say("Settings erased: boot apps cleared.", True)
+            return self.open_launcher("Boot apps and preferences erased. Apps kept.", True)
+        self.say("Boot apps and preferences erased.", True)
         return self.open_recovery(self.reason)
 
 

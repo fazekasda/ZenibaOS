@@ -19,7 +19,10 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, RUNNING, UP, WIFI, WK
 # The boot unmounts the host root, so the shell cannot import a module from
 # <src> later: shellkit.boot() imports the names in EXTRA fresh, before that.
 TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
-shellkit.EXTRA = shellkit.EXTRA + TASK_MODULES
+# What zeniba_prefs brings in (SET01).
+LIBS = ("zeniba_display", "zeniba_device")
+SETTINGS = ("Display", "Boot apps", "Set clock")  # rows of the Settings menu
+shellkit.EXTRA = shellkit.EXTRA + TASK_MODULES + LIBS
 
 SRC = sys.argv[1]
 STOPPED, REQUESTED = 2, 1
@@ -36,8 +39,8 @@ REF = {
     "apps/minutely/app.json": _read("apps/minutely/app.json"),
     "apps/minutely/worker.py": _read("apps/minutely/worker.py"),
 }
-SOURCES = dict((m, _read(m + ".py").decode()) for m in TASK_MODULES)
-ROWS = ["Processes", "Boot apps", "Set clock", "Files", "Screen off", "Sleep", "USB disk mode",
+SOURCES = dict((m, _read(m + ".py").decode()) for m in TASK_MODULES + LIBS)
+ROWS = ["Processes", "Settings", "Files", "Screen off", "Sleep", "USB disk mode",
         "Storage and recovery"]
 # docs/launcher.md, "Reserved rows and owned workers".
 RANGES = {"zeniba_procman": (100, 199), "zeniba_prefs": (200, 299), "zeniba_files": (200, 299),
@@ -54,12 +57,13 @@ def case_attach():
     h.case("attach: all five extensions attach in EXTENSIONS order; rows in order")
     volume(BASE, selection=("clock", None))
     sh = shell()
-    check(sh.extensions == list(TASK_MODULES), "all five extensions attached (%r)" % (sh.extensions,))
+    check([e for e in sh.extensions if e != "zeniba_display"] == list(TASK_MODULES)
+          and "zeniba_display" in sh.extensions, "all five extensions attached (%r)" % (sh.extensions,))
     labels = [r[2] for r in sh.rows]
     check(labels == ROWS, "rows in order (%r)" % (labels,))
     check(sh.mode == "app" and z.phase(FG) == RUNNING, "the saved clock runs with every extension attached")
     check(board._state["backlight"] == 128, "the candidate shell runs at backlight 128 (%r)" % (board._state["backlight"],))
-    check(sh.level == 128, "U04 registers 128 as the shell's wearer level (%r)" % (sh.level,))
+    check(sh.level == 128, "128 is the wearer's level until one is saved (%r)" % (sh.level,))
 
 
 def case_recovery_backlight():
@@ -115,6 +119,77 @@ def case_recovery_backlight():
     h.down()
 
 
+def case_wearer_level():
+    h.case("backlight: every way back lights the saved level; idle over the running apps (SET01)")
+    volume(BASE, selection=("clock", "ticker"))
+    sh = shell()
+    open_row(sh, "Display")
+    check(sh.mode == "display", "Display opens its page (%r)" % sh.mode)
+    import zeniba_display as zd
+
+    zd.PREFS.save(level=176, dim=15, off=30)
+    sh = shell()
+    lit = board._state
+    check(lit["backlight"] == 176 and sh.level == 176, "the saved level is in use after a boot (%r)" % (sh.level,))
+    press(sh, HOME)
+    check(select(sh, "Screen off"), "Screen off listed")
+    press(sh, A)
+    check(sh.mode == "blank" and lit["backlight"] == 0, "Screen off darkens the panel")
+    run(sh, 40000)
+    check(sh.mode == "blank" and lit["backlight"] == 0 and not sh.blanked, "and the idle times leave it alone")
+    press(sh, A)
+    check(lit["backlight"] == 176, "the wake from Screen off lights the saved level (%r)" % (lit["backlight"],))
+    check(sh.mode == "app", "and resumes the clock")
+    press(sh, HOME)
+    check(select(sh, "Screen off"), "Screen off listed")
+    press(sh, A)
+    run(sh, 40000)
+    sh.open_launcher("the app ended")
+    run(sh, 20)
+    check(lit["backlight"] == 176, "a dark screen left without a key lights the saved level (%r)"
+          % (lit["backlight"],))
+    import zeniba_power
+
+    zeniba_power._sleep = lambda ms: None
+    check(select(sh, "Sleep"), "Sleep listed")
+    press(sh, A)
+    check(sh.mode == "sleep" and lit["backlight"] == 0, "Sleep darkens the panel")
+    press(sh, A)
+    check(lit["backlight"] == 176, "the wake from Sleep lights the saved level (%r)" % (lit["backlight"],))
+    run(sh, 1000)
+    check(sh.mode == "app" and z.phase(FG) == RUNNING and z.occupant(WK), "the saved apps run again")
+    fg, wk = z.occupant(FG), z.occupant(WK)
+    run(sh, 15100)
+    check(lit["backlight"] == 48 and not sh.blanked, "dim over the running clock (%r)" % (lit["backlight"],))
+    run(sh, 15100)
+    check(lit["backlight"] == 0 and sh.blanked, "then off")
+    press(sh, HOME)
+    check(lit["backlight"] == 176 and sh.mode == "app" and z.phase(FG) == RUNNING,
+          "the wake press lights the saved level and does not hold the clock (%r)" % (sh.mode,))
+    check((z.occupant(FG), z.occupant(WK)) == (fg, wk), "the same clock and worker run")
+    # A dimmed launcher, then Screen off: the press undims and darkens.
+    press(sh, HOME)
+    check(select(sh, "Screen off"), "Screen off listed")
+    run(sh, 15100)
+    check(lit["backlight"] == 48, "the launcher dims")
+    press(sh, A)
+    run(sh, 100)
+    check(sh.mode == "blank" and lit["backlight"] == 0, "Screen off from a dimmed launcher stays dark (%r)"
+          % (lit["backlight"],))
+    press(sh, A)
+    press(sh, HOME)
+    check(select(sh, "Storage and recovery"), "recovery listed")
+    run(sh, 15100)
+    press(sh, A)
+    run(sh, 60000)
+    check(sh.mode == "recovery" and lit["backlight"] == 230, "recovery from a dimmed launcher stays at 230 (%r)"
+          % (lit["backlight"],))
+    sh = shell(held=C)
+    run(sh, 60000)
+    check(sh.mode == "recovery" and lit["backlight"] == 230, "a gesture boot ignores the saved level and times")
+    h.down()
+
+
 def case_coexist():
     h.case("coexist: reserved row ranges, one home claimant, distinct screens")
     volume(BASE, selection=("clock", None))
@@ -131,11 +206,14 @@ def case_coexist():
         refused = True
     check(refused and len(sh.hooks["home"]) == 1, "a second home claimant is refused")
     owners = sorted((mode, v[1]) for mode, v in sh.screens.items())
-    check(owners == [("blank", "zeniba_power"), ("bootapps", "zeniba_prefs"), ("files", "zeniba_files"),
+    check(owners == [("blank", "zeniba_power"), ("bootapps", "zeniba_prefs"),
+                     ("display", "zeniba_display"), ("displevel", "zeniba_display"),
+                     ("disppick", "zeniba_display"), ("dispreset", "zeniba_display"), ("files", "zeniba_files"),
                      ("filesdel", "zeniba_files"), ("procs", "zeniba_procman"), ("setclock", "zeniba_prefs"),
+                     ("settings", "zeniba_prefs"),
                      ("sleep", "zeniba_power")], "each screen has one owner (%r)" % (owners,))
     steps = sorted(owner for fn, owner in sh.hooks["step"])
-    check(steps == ["zeniba_netapi", "zeniba_power"], "step hooks: netapi and power (%r)" % (steps,))
+    check(steps == ["zeniba_display", "zeniba_netapi", "zeniba_power"], "step hooks: display, netapi and power (%r)" % (steps,))
 
 
 # Every call of the supervisor's stop: (slot, gen, expected), expected
@@ -173,7 +251,7 @@ def boot_once(held=0, **board_state):
 
 def case_routing():
     h.case("coexist: every stop an extension makes goes through the shell")
-    for m in TASK_MODULES:
+    for m in TASK_MODULES + LIBS:
         src = SOURCES[m]
         check("z.stop(" not in src and "_zeniba.stop" not in src,
               "%s does not call the supervisor's stop directly" % m)
@@ -199,6 +277,8 @@ def open_row(sh, label):
         press(sh, HOME)
     elif sh.mode != "launcher":
         sh.open_launcher("")
+    if label in SETTINGS:
+        return check(shellkit.open_setting(sh, label), "Settings lists %r" % label)
     check(select(sh, label), "launcher lists %r" % label)
     press(sh, A)
 
@@ -504,6 +584,7 @@ def case_delete_running():
 
 case_attach()
 case_coexist()
+case_wearer_level()
 case_routing()
 case_delete_running()
 case_clock_after_hard_reset()
