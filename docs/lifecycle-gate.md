@@ -219,7 +219,7 @@ bench() { nix shell nixpkgs#mpremote nixpkgs#python3 -c experiment/lifecycle/ben
    nix shell nixpkgs#mpremote -c mpremote connect "$DEV" repl --capture p08-run1.log
    ```
    The first time, press Ctrl-C to leave the waiting cold boot for the REPL. Press Ctrl-D for a soft reset. When the log says `ACTION press A` and the screen shows `PRESS A`, press A once. When it says `ACTION press HOME`, press HOME once while the badge is busy. The run ends with `RESULT` and `END`. Leave the REPL with Ctrl-X so the next run goes to a new file. Repeat twice (`p08-run2.log`, `p08-run3.log`).
-8. Capture the cold run. A cold boot starts the run before the host can open the USB console, and output written before then is lost. So the first run after power-on waits on a `COLD BOOT` screen for A before it prints `BEGIN`. It is still the cold run: nothing resets, and `BEGIN` reports `power_on_run=1`. Start a capture that keeps retrying until the port appears, then unplug and replug the badge:
+8. Capture the cold run. A cold boot starts the run before the host can open the USB console, and output written before then is lost once it passes the 2 KiB the console holds ([HF15](v1-hardware-fixes.md#hf15--boot-lines-survive-until-the-host-opens-the-usb-console)). So the first run after power-on waits on a `COLD BOOT` screen for A before it prints `BEGIN`. It is still the cold run: nothing resets, and `BEGIN` reports `power_on_run=1`. Start a capture that keeps retrying until the port appears, then unplug and replug the badge:
    ```sh
    nix shell nixpkgs#mpremote -c sh -c \
      'until mpremote connect "$DEV" repl --capture p08-run4.log; do sleep 0.5; done'

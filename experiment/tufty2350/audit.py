@@ -19,6 +19,9 @@ import sys
 ROMFS_START = 0x10200000
 SRAM_START = 0x20000000
 SRAM_END = 0x20082000
+# HF15: CDC TX FIFO depth set in the board header, and tinyusb's default.
+CDC_TX_FIFO = 2048
+REF_CDC_TX_FIFO = 256
 # ELF e_flags: EABI version 5 plus EF_ARM_ABI_FLOAT_SOFT, as in the reference.
 SOFT_FLOAT_FLAGS = 0x5000200
 EF_ARM_ABI_FLOAT_HARD = 0x400
@@ -835,6 +838,18 @@ def main():
         "core 0 stack size unchanged from the reference",
     )
     expect(exp["__bss_end__"][0] <= exp["__StackBottom"][0], "static SRAM ends below the core 0 stack")
+    # HF15: the CDC TX FIFO holds the whole boot log until the host opens
+    # the console. tinyusb's _cdcd_itf holds that FIFO's buffer, so it grows
+    # by exactly the added depth over the reference's 256-byte default.
+    cdc_ref = ref.get("_cdcd_itf", (0, 0, ""))[1]
+    cdc_exp = exp.get("_cdcd_itf", (0, 0, ""))[1]
+    mem.append("tinyusb _cdcd_itf: reference %d bytes, experiment %d bytes" % (cdc_ref, cdc_exp))
+    expect(
+        cdc_ref > 0 and cdc_exp == cdc_ref + CDC_TX_FIFO - REF_CDC_TX_FIFO,
+        "HF15: _cdcd_itf carries a %d-byte CDC TX FIFO, so the boot log survives until the host "
+        "opens the console (reference %d bytes, experiment %d, expected %d)"
+        % (CDC_TX_FIFO, cdc_ref, cdc_exp, cdc_ref + CDC_TX_FIFO - REF_CDC_TX_FIFO),
+    )
     big = sorted(
         (
             (size, name)

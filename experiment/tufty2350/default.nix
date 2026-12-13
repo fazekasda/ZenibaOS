@@ -158,6 +158,14 @@ reference.overrideAttrs (old: {
     // resolves imports made inside an instance's callback against that
     // instance's package and passes all others to the default importer.
     #define mp_builtin___import__ zeniba_import
+
+    // ZenibaOS HF15: boot prints about 1.2 KiB before the host reopens the
+    // USB console after a reset. Until then mp_usbd_cdc_tx_strn() overwrites
+    // the CDC TX FIFO (256 bytes by default), and tinyusb's overwrite reads
+    // the data back out of order once it has wrapped. 2048 bytes keeps the
+    // whole boot log, in order. tusb_config.h sets the default under #ifndef
+    // and reaches this header first, through py/mpconfig.h.
+    #define CFG_TUD_CDC_TX_BUFSIZE (2048)
     EOF
     # py/builtin.h lets a port replace the import handler this way, and
     # mp_import_name() calls it for every import statement.
