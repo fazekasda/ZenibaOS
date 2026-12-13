@@ -15,9 +15,9 @@ import shellkit
 from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, RUNNING, UP, WIFI, WK, board, check, clock_seconds,  # noqa: F401
                       dev, h, last_shell_text, press, rp2, run, select, shell, shell_frames, volume, worker_out, z)
 
-shellkit.EXTRA = shellkit.EXTRA + ("zeniba_prefs", "zeniba_files", "zeniba_display", "zeniba_device")
+shellkit.EXTRA = shellkit.EXTRA + ("zeniba_prefs", "zeniba_files", "zeniba_display", "zeniba_device", "zeniba_power_page")
 FILE = "/zeniba/device.json"
-DEFAULTS = {"level": 128, "dim": 0, "off": 0, "usb": True}
+DEFAULTS = {"level": 128, "dim": 0, "off": 0, "usb": True, "auto": False, "cal": None}
 
 
 def lit():
@@ -106,10 +106,10 @@ def case_menu():
     press(sh, HOME)
     check(select(sh, "Settings"), "Settings listed")
     press(sh, A)
-    check(sh.mode == "settings" and menu_labels(sh) == ["Display", "Set clock", "Boot apps"],
-          "the three pages and no placeholder (%r)" % (menu_labels(sh),))
+    check(sh.mode == "settings" and menu_labels(sh) == ["Display", "Power", "Set clock", "Boot apps"],
+          "the pages in the image and no placeholder (%r)" % (menu_labels(sh),))
     check(not any("failed to import" in s for s in sh.logged.lines), "an absent page leaves no log line")
-    for label, mode in (("Display", "display"), ("Set clock", "setclock"), ("Boot apps", "bootapps")):
+    for label, mode in (("Display", "display"), ("Power", "power"), ("Set clock", "setclock"), ("Boot apps", "bootapps")):
         press(sh, A)
         check(sh.mode == mode, "%s opens (%r)" % (label, sh.mode))
         press(sh, B if mode == "setclock" else C)
@@ -136,7 +136,7 @@ def case_menu():
     press(sh, HOME)
     check(select(sh, "Settings"), "Settings listed")
     press(sh, A)
-    check(menu_labels(sh) == ["Wi-Fi", "Display", "Set clock", "Boot apps"],
+    check(menu_labels(sh) == ["Wi-Fi", "Display", "Power", "Set clock", "Boot apps"],
           "a page whose attach() raised has no row (%r)" % (menu_labels(sh),))
     check("testSystem" not in sh.screens and sh.logged.has("extension zeniba_system attach() raised"),
           "nor a screen, and the log says why")
@@ -286,8 +286,9 @@ def case_save_fails():
     press(sh, DOWN)
     press(sh, A)
     check(scr.message.startswith("Not saved") and sh.auto_blank_ms == 0, "a refused time is not in use")
-    press(sh, DOWN)
-    press(sh, DOWN)
+    press(sh, UP)
+    press(sh, UP)
+    press(sh, UP)
     press(sh, A)
     press(sh, A)
     check(scr.message.startswith("Not reset") and lit() == 96 and prefs().get("level") == 96,
@@ -447,7 +448,7 @@ def case_reset():
     h.case("reset: asks first, then only the display settings go")
     sh = boot(saved=dict(DEFAULTS, level=230, dim=15, off=30, usb=False))
     sel = h.read("/zeniba/selection.json")
-    scr = page(sh, 4)
+    scr = page(sh, 5)
     before = h.read(FILE)
     for key in (B, C, UP, A | B):
         press(sh, A)

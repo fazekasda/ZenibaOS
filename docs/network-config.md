@@ -270,7 +270,7 @@ Nothing here falls back to another saved network. After a failed trial, a forgot
 
 ### Radio power saving
 
-`set_power_save(on)` turns CYW43 power saving (`PM_POWERSAVE`) on or off, at once if the radio is active and at every later join. `power_save()` reads the setting. It is off by default, so every image keeps `PM_NONE` as before, which P08's measurements need. The setting lives in RAM and survives a new service through `attach()`. It is gone after a restart, so the later Power menu decides whether to store it. [HF10](v1-hardware-fixes.md#hf10--ten-hours-on-the-battery-need-less-power) measured the gain at about 0.04 W.
+`set_power_save(on)` turns CYW43 power saving (`PM_POWERSAVE`) on or off, at once if the radio is active and at every later join. `power_save()` reads the setting. It is off by default, so every image keeps `PM_NONE` as before, which P08's measurements need. The setting lives in RAM and survives a new service through `attach()`. It is gone after a restart. The Power page (SET07) stores the wearer's choice and sets it again at every boot ([power settings](power-settings.md#wi-fi-power-saving)). [HF10](v1-hardware-fixes.md#hf10--ten-hours-on-the-battery-need-less-power) measured the gain at about 0.04 W.
 
 ## For downstream tasks
 

@@ -19,9 +19,9 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, RUNNING, UP, WIFI, WK
 # The boot unmounts the host root, so the shell cannot import a module from
 # <src> later: shellkit.boot() imports the names in EXTRA fresh, before that.
 TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
-# What zeniba_prefs brings in (SET01).
-LIBS = ("zeniba_display", "zeniba_device")
-SETTINGS = ("Display", "Boot apps", "Set clock")  # rows of the Settings menu
+# What zeniba_prefs brings in (SET01, SET07).
+LIBS = ("zeniba_display", "zeniba_device", "zeniba_power_page")
+SETTINGS = ("Display", "Boot apps", "Set clock", "Power")  # rows of the Settings menu
 shellkit.EXTRA = shellkit.EXTRA + TASK_MODULES + LIBS
 
 SRC = sys.argv[1]
@@ -57,8 +57,8 @@ def case_attach():
     h.case("attach: all five extensions attach in EXTENSIONS order; rows in order")
     volume(BASE, selection=("clock", None))
     sh = shell()
-    check([e for e in sh.extensions if e != "zeniba_display"] == list(TASK_MODULES)
-          and "zeniba_display" in sh.extensions, "all five extensions attached (%r)" % (sh.extensions,))
+    check([e for e in sh.extensions if e not in LIBS] == list(TASK_MODULES)
+          and "zeniba_display" in sh.extensions and "zeniba_power_page" in sh.extensions, "all five extensions attached (%r)" % (sh.extensions,))
     labels = [r[2] for r in sh.rows]
     check(labels == ROWS, "rows in order (%r)" % (labels,))
     check(sh.mode == "app" and z.phase(FG) == RUNNING, "the saved clock runs with every extension attached")
@@ -206,14 +206,16 @@ def case_coexist():
         refused = True
     check(refused and len(sh.hooks["home"]) == 1, "a second home claimant is refused")
     owners = sorted((mode, v[1]) for mode, v in sh.screens.items())
-    check(owners == [("blank", "zeniba_power"), ("bootapps", "zeniba_prefs"),
+    check(owners == [("autolight", "zeniba_power_page"), ("blank", "zeniba_power"), ("bootapps", "zeniba_prefs"),
                      ("display", "zeniba_display"), ("displevel", "zeniba_display"),
                      ("disppick", "zeniba_display"), ("dispreset", "zeniba_display"), ("files", "zeniba_files"),
-                     ("filesdel", "zeniba_files"), ("procs", "zeniba_procman"), ("setclock", "zeniba_prefs"),
+                     ("filesdel", "zeniba_files"), ("power", "zeniba_power_page"), ("procs", "zeniba_procman"),
+                     ("setclock", "zeniba_prefs"),
                      ("settings", "zeniba_prefs"),
                      ("sleep", "zeniba_power")], "each screen has one owner (%r)" % (owners,))
     steps = sorted(owner for fn, owner in sh.hooks["step"])
-    check(steps == ["zeniba_display", "zeniba_netapi", "zeniba_power"], "step hooks: display, netapi and power (%r)" % (steps,))
+    check(steps == ["zeniba_display", "zeniba_netapi", "zeniba_power", "zeniba_power_page"],
+          "step hooks: display, netapi, power and the power page (%r)" % (steps,))
 
 
 # Every call of the supervisor's stop: (slot, gen, expected), expected
@@ -582,12 +584,66 @@ def case_delete_running():
         zeniba_files.remove_tree = real_remove_tree
 
 
+def case_power_states():
+    h.case("power: rear lights, auto brightness and Wi-Fi power saving over Screen off and Sleep (SET07)")
+    volume(BASE, selection=("clock", "ticker"), wifi=WIFI)
+    shell()
+    import zeniba_display as zd
+    import zeniba_power_page as pp
+
+    pp.PREFS.save(rear=1, psave=True)
+    zd.PREFS.save(auto=True, cal=[200, 3000])
+    sh = shell()
+    import zeniba_power
+
+    zeniba_power._sleep = lambda ms: None
+    lit = board._state
+    lit["light"] = 3000
+    run(sh, 100)
+    check(lit["lights"] == [48] * 4 and lit["backlight"] == 230 and sh.svc.power_save is True,
+          "a boot lights the rear, follows the light and saves radio power (%r %r)" % (lit["lights"], lit["backlight"]))
+    press(sh, HOME)
+    check(select(sh, "Screen off"), "Screen off listed")
+    press(sh, A)
+    check(sh.mode == "blank" and lit["backlight"] == 0 and lit["lights"] == [0] * 4,
+          "Screen off turns the rear lights off (%r)" % (lit["lights"],))
+    lit["light"] = 200
+    run(sh, 20000)
+    check(lit["backlight"] == 0 and lit["lights"] == [0] * 4,
+          "Screen off stays dark while the light changes (%r)" % (lit["backlight"],))
+    press(sh, A)
+    run(sh, 100)
+    check(sh.mode == "app" and lit["backlight"] == 48 and lit["lights"] == [48] * 4,
+          "the wake lights both, at the level the light gives (%r %r)" % (lit["backlight"], lit["lights"]))
+    press(sh, HOME)
+    check(select(sh, "Screen off"), "Screen off listed")
+    press(sh, A)
+    sh.open_launcher("the app ended")
+    run(sh, 20)
+    check(lit["lights"] == [48] * 4 and lit["backlight"] == 48,
+          "a dark screen left without a key lights both (%r)" % (lit["lights"],))
+    check(select(sh, "Sleep"), "Sleep listed")
+    press(sh, A)
+    check(sh.mode == "sleep" and lit["backlight"] == 0 and lit["lights"] == [0] * 4 and sh.svc is None,
+          "Sleep turns the rear lights off (%r)" % (lit["lights"],))
+    lit["light"] = 3000
+    run(sh, 20000)
+    check(lit["backlight"] == 0, "Sleep stays dark while the light changes (%r)" % (lit["backlight"],))
+    press(sh, A)
+    run(sh, 1000)
+    check(sh.mode == "app" and lit["lights"] == [48] * 4 and lit["backlight"] == 230,
+          "the wake from Sleep lights both again (%r %r)" % (lit["lights"], lit["backlight"]))
+    check(sh.svc is not None and sh.svc.power_save is True, "the new network service saves radio power too")
+    h.down()
+
+
 case_attach()
 case_coexist()
 case_wearer_level()
 case_routing()
 case_delete_running()
 case_clock_after_hard_reset()
+case_power_states()
 sh = workflow_install()
 sh = workflow_home_stop(sh)
 sh = workflow_delete(sh)

@@ -14,7 +14,7 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, UP, WK, app, board, c
 
 # The boot unmounts the host root, so the shell cannot import a module from
 # <src> later: shellkit.boot() imports the names in EXTRA fresh, before that.
-TASK_MODULES = ("zeniba_prefs", "zeniba_files", "zeniba_display", "zeniba_device")
+TASK_MODULES = ("zeniba_prefs", "zeniba_files", "zeniba_display", "zeniba_device", "zeniba_power_page")
 SETTINGS = ("Boot apps", "Set clock")  # rows of the Settings menu (SET01)
 shellkit.EXTRA = shellkit.EXTRA + TASK_MODULES
 

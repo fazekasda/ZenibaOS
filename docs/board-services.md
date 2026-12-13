@@ -139,7 +139,7 @@ Statuses are `OK`, `UNSET` (oscillator-stop flag set: the time is decoded but mu
 
 ### Power sensing and rear lights
 
-Task SET04 adds USB presence, battery voltage, the ambient light reading and the four rear white LEDs. It provides the mechanism only: automatic lighting, power screens and policy are SET07. Like every other service here, these calls belong to core 0.
+Task SET04 adds USB presence, battery voltage, the ambient light reading and the four rear white LEDs. It provides the mechanism only: automatic lighting, power screens and policy are SET07 ([power settings](power-settings.md)). Like every other service here, these calls belong to core 0.
 
 ```c
 bool zb_power_usb(void);                               /* VBUS_DETECT, GPIO12 */
@@ -168,7 +168,7 @@ Rear lights and boot. The vendor powman constructor runs before `main()` on ever
 
 Sleep, power and other owners:
 
-- V1 sleep is software only (U04). The panel goes dark, but the MCU keeps running, so lit rear lights stay lit. SET07's policy must call `lights(0)` before sleep or screen-off. The lights draw an unmeasured current on top of the 10-hour budget.
+- V1 sleep is software only (U04). The panel goes dark, but the MCU keeps running, so lit rear lights stay lit. SET07's policy turns them off with the panel ([rear lights](power-settings.md#rear-lights)). The lights draw an unmeasured current on top of the 10-hour budget.
 - The backlight is PWM slice 5 (GPIO26). No other pin the images drive maps to slices 0 and 1: the display pins are SIO or PIO, and GPIO16 to 19 are unused. CYW43 uses PIO on GPIO23 to 25 and 29, and none of those is an ADC input on RP2350B. These calls do not touch the radio. Charge status (CYW43 GPIO2, CHARGE_STAT) is therefore not offered, because reading it needs the radio.
 - Apps must not use `machine.PWM` or `machine.Pin` on GPIO0 to 3, or `machine.ADC` on GPIO40, 42 and 43. A `machine.ADC` read on core 1 can make a reading here fail with `EBUSY`. It cannot make one wrong.
 - Foreground apps reach these calls through `_zeniba_board` like the rest of the module. The rear lights are meant for the system, and the author guide does not list them.

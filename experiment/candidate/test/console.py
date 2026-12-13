@@ -17,8 +17,8 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HOME, UP, WIFI, WK, board, check,
                       last_shell_text, press, rp2, run, select, shell, stuck, to_recovery, volume, z)
 
 TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power",
-                "zeniba_display", "zeniba_device")
-SETTINGS = ("Display", "Boot apps", "Set clock")  # rows of the Settings menu (SET01)
+                "zeniba_display", "zeniba_device", "zeniba_power_page")
+SETTINGS = ("Display", "Boot apps", "Set clock", "Power")  # rows of the Settings menu (SET01, SET07)
 shellkit.EXTRA = shellkit.EXTRA + TASK_MODULES
 with open(sys.argv[1] + "/apps/clock/main.py", "rb") as _f:
     CLOCK_APP = _f.read()
@@ -314,10 +314,10 @@ def case_display():
     sh = shell()
     press(sh, HOME)
     check(select(sh, "Settings"), "Settings listed")
-    check("Display, Set clock, Boot" in texts(), "the launcher names the pages (%r)" % (texts(),))
+    check("Display, Power, Set clock," in texts(), "the launcher names the pages (%r)" % (texts(),))
     press(sh, A)
     list_screen("settings")
-    check([s[1:] for s in texts() if s[:1] in "> "] == ["Display", "Set clock", "Boot apps"],
+    check([s[1:] for s in texts() if s[:1] in "> "] == ["Display", "Power", "Set clock", "Boot apps"],
           "the pages there are and no other (%r)" % (texts(),))
     check(labels() == [("A", "OPEN"), ("C", "BACK")], "keys of the menu (%r)" % (labels(),))
     press(sh, A)
@@ -377,6 +377,11 @@ def case_display():
     check(band(DANGER).startswith("Not saved") and focus() == [">Awake on USB", "On"],
           "a failed save is an error band and changes nothing (%r)" % (texts(),))
     press(sh, DOWN)
+    list_screen("display-auto-row")
+    check(focus() == [">Auto brightness", "Off"] and "Reset display" not in texts() and "6/6" not in texts(),
+          "the sixth row scrolls the list (%r)" % (texts(),))
+    press(sh, DOWN)
+    check(">Reset display" in texts() and "Brightness" not in " ".join(texts()), "and the last one (%r)" % (texts(),))
     press(sh, A)
     shot("display-reset")
     check(shown()[1][5] == DANGER and strip() == [("A", "RESET", DANGER), ("B", "KEEP", KEY), ("C", "KEEP", KEY)],
@@ -394,6 +399,65 @@ def case_display():
     press(sh, A)
     list_screen("settings-crowded")
     check(band(DANGER).startswith("A page with a name too"), "a page that raises leaves its name (%r)" % (texts(),))
+    h.down()
+
+
+def case_power():
+    h.case("power and auto brightness: readings, choices, the wearer's readings and refusals (SET07)")
+    volume(FILES, ("clock", "ticker"), wifi=WIFI)
+    sh = shell()
+    board._state["battery_mv"] = 3812
+    open_row(sh, "Power")
+    list_screen("power")
+    check(focus() == [">USB power", "No"] and labels() == [("A", "READ"), ("C", "BACK")],
+          "USB power first, A reads again (%r %r)" % (focus(), labels()))
+    check("3812 mV" in texts() and [s for s in texts() if s[:1] == "~" and s[-1:] == "%"],
+          "millivolts and a percentage marked approximate (%r)" % (texts(),))
+    board._state["usb"] = True
+    press(sh, A)
+    press(sh, DOWN)
+    list_screen("power-usb")
+    check("USB power" in texts() and "Reads high while on USB." in texts(), "on USB it says so (%r)" % (texts(),))
+    press(sh, DOWN)
+    press(sh, DOWN)
+    press(sh, A)
+    list_screen("power-saved")
+    check(band(RAIL) == "Saved." and focus() == [">Wi-Fi saving", "On"], "power saving on (%r)" % (texts(),))
+    press(sh, DOWN)
+    press(sh, A)
+    check(focus() == [">Rear lights", "Low"], "rear lights Low (%r)" % (focus(),))
+    sh.wifi, wifi = None, sh.wifi
+    press(sh, UP)
+    press(sh, A)
+    list_screen("power-no-wifi")
+    check(focus() == [">Wi-Fi saving", "N/A"] and band(DANGER) == "Wi-Fi power saving is not available.",
+          "without the network module it says so (%r)" % (texts(),))
+    sh.wifi = wifi
+    open_row(sh, "Display")
+    for _ in range(4):
+        press(sh, DOWN)
+    press(sh, A)
+    list_screen("auto-brightness")
+    check(focus() == [">Auto brightness", "Off"] and "1000" in texts() and labels() == [("A", "SWITCH"), ("C", "BACK")],
+          "off, with the sensor's raw reading (%r)" % (texts(),))
+    press(sh, A)
+    list_screen("auto-brightness-refused")
+    check(band(DANGER) == "Take both readings first.", "it needs the wearer's readings (%r)" % (texts(),))
+    board._state["light"] = 150
+    press(sh, DOWN)
+    press(sh, A)
+    board._state["light"] = 2800
+    press(sh, DOWN)
+    press(sh, A)
+    press(sh, UP)
+    press(sh, UP)
+    press(sh, A)
+    list_screen("auto-brightness-on")
+    check(focus() == [">Auto brightness", "On"] and "150" in texts() and "2800" in texts() and band(RAIL) == "Saved.",
+          "on, with both readings (%r)" % (texts(),))
+    press(sh, C)
+    list_screen("display-auto-on")
+    check(focus() == [">Auto brightness", "On"], "Display shows it (%r)" % (focus(),))
     h.down()
 
 
@@ -839,6 +903,7 @@ case_launcher()
 case_failures()
 case_processes()
 case_display()
+case_power()
 case_settings()
 case_files()
 case_recovery()

@@ -135,7 +135,7 @@ MUTANTS = (
      "the question stays lit",
      DISPLAY),
     ("a reset is not in use before the next boot",
-     [("        apply(sh)\n        sh.log(\"display settings reset\")\n", "        sh.log(\"display settings reset\")\n")],
+     [("    apply(sh)\n    sh.log(\"display settings reset\")\n", "    sh.log(\"display settings reset\")\n")],
      "in use at once",
      DISPLAY),
     # Idle.

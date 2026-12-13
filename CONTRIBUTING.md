@@ -80,6 +80,8 @@ The Settings menu and its Display page (task SET01) belong to the U03 image. `se
 
 The on-screen keyboard (task SET02) is a library for later screens, in `experiment/setup/zeniba_keyboard.py`. `setup-host-tests` runs its fixture and mutants after U03's, and `nix build .#keyboard-preview` draws its frames. The [keyboard notes](docs/keyboard.md) describe the keys, the API for callers and the tests.
 
+The Power page, the rear lights and automatic brightness (task SET07) are a settings page in `experiment/setup/zeniba_power_page.py`, frozen into the U03 image and the candidate. `setup-host-tests` runs their fixture and mutants after the keyboard's, and `candidate-host-tests` checks them beside U04's Screen off and Sleep. The [power settings notes](docs/power-settings.md) describe the page, the stored fields, the reset calls for later tasks and what still needs a badge.
+
 ### Reusing objects between images
 
 Each Tufty image compiles only what differs from the image it extends. Its `objects` output holds the ccache results of its build, and the next image names them as `objectSeed`. A new image needs one line beside its version string, for example `objectSeed = u01.objects;`. Pick the image whose C sources and board header are closest: a new C name that MicroPython interns changes a generated header that half of the files include, and those are compiled again. The build log ends with ccache's hit rate and the CPU time. `nix build .#<image>.uncached` builds the same image without any cache. The [reference build notes](docs/reference-build.md#shared-objects-between-images) explain the mechanism and its limits.
