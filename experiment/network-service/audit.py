@@ -21,7 +21,7 @@ SOFT_FLOAT_FLAGS = 0x5000200
 # change: P07 adds a module and frozen Python, nothing else.
 P04_FUNCTION = re.compile(
     r"^(main|zeniba_\w+|__wrap_\w+|zs_\w+|zr_\w+|park_\w+|release_peer|retire_\w+|core1_\w+|"
-    r"finalise_\w+|guest_call|dispatch\w*|sample_heap|mp_thread_gc_others|gc_collect_root)$"
+    r"finalise_\w+|guest_call|dispatch\w*|heap_walk|mp_thread_gc_others|gc_collect_root)$"
 )
 P07_SYMBOLS = (
     "zn_dns_start",
@@ -350,6 +350,7 @@ def main():
                "%s loads qstr %s for %s in both images, compared by name (P04 %s, P07 %s)" % (
                    fn, n, callee, their_loads.get(fn), my_loads.get(fn)))
     expect(len(theirs) >= 40, "found %d P04 adapter functions to compare" % len(theirs))
+    expect("heap_walk" in theirs and "heap_walk" in mine, "the heap walk (HF14) is among the compared functions")
     expect(sorted(mine) == sorted(theirs),
            "same adapter functions in both images (missing %s, extra %s)" % (
                sorted(set(theirs) - set(mine)), sorted(set(mine) - set(theirs))))

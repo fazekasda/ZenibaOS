@@ -140,7 +140,7 @@ Every number belongs to this run unless its name ends in `since_power_on`. "This
 | `MEM psram size`, `gc_heap` | PSRAM size and the GC heap in it | image |
 | `gc_used_begin`, `_max`, `_end` | `gc.mem_alloc()` at every loop step, `samples` times. An allocation freed between two steps is missed. | run, sampled |
 | `gc_used_after_collect` | After one final collection: what the run left live | run |
-| `runtime_gc_used_max` | The runtime's own maximum of used GC heap, sampled at dispatch | since `init()`, sampled |
+| `runtime_gc_used_max` | The runtime's own maximum of used GC heap: `heap_peak_used` of `_zeniba.stats()`, from one `gc_info()` sample at `init()` and at most one every 2 s in `run()`. It misses a peak shorter than 2 s and any use since the last sample, so `gc_used_max`, sampled at every loop step, is the closer figure. | since `init()`, sampled |
 | `stack1_watermark` | Deepest use of core 1's thread stack, a GC heap block in PSRAM | since `init()` |
 
 The first run after a cold boot is the only one whose arena numbers start clean. Record `power_on_run` with every `MEM` line you quote, and quote the cold run for arena growth.
