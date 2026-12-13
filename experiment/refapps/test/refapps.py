@@ -412,6 +412,12 @@ def case_url_invalid():
           "the failure is the latest status, reported once (%r)" % (w.LATEST,))
     check(w.S["ticks"] >= 13, "the poll schedule still runs, only the fetch is stopped (%d)" % (w.S["ticks"],))
 
+    sh = boot_minutely(extra={"apps/minutely/url.txt": b"x" * 65537})
+    run(sh, 6000)
+    w = worker_mod() if z.occupant(WK) else None
+    check(w is not None and w.LATEST["status"] == -1 and w.LATEST["seq"] == 1 and not dev.requests,
+          "a file over the loader limit leaves the worker alive with one failure and no request")
+
 
 def case_url_validation():
     h.case("minutely: valid_url accepts one ASCII https URL up to 256 bytes with one trailing newline")

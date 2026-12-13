@@ -62,7 +62,7 @@ APPS = ("apps/clock/main.py", "apps/minutely/app.json", "apps/minutely/worker.py
 APP_SHA256 = {
     "apps/clock/main.py": "864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20",
     "apps/minutely/app.json": "c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e",
-    "apps/minutely/worker.py": "3bffdab9f9f1ebbf12c2ae8c254b499096905bfc1bd8aa4a7aa04ea5fbc091c2",
+    "apps/minutely/worker.py": "e48ae9f2f5caeff7faf5134f3b1be523861e9c23718a08c1a62b4f6e16aa9165",
 }
 # Functions allowed to differ in size from U01. Must stay empty.
 ALLOW = ()

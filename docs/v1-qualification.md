@@ -40,7 +40,7 @@ The candidate from `9aabf25` includes the seven Settings pages and HF13 to HF15.
 | Frozen settings modules | `zeniba_prefs`, `zeniba_wifi_page`, `zeniba_display`, `zeniba_power_page`, `zeniba_time_page`, `zeniba_profile`, `zeniba_system`, with `zeniba_device` and `zeniba_keyboard` |
 | Reference app `apps/clock/main.py` sha256 | `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20` |
 | Reference app `apps/minutely/app.json` sha256 | `c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e` |
-| Reference app `apps/minutely/worker.py` sha256 | `3bffdab9f9f1ebbf12c2ae8c254b499096905bfc1bd8aa4a7aa04ea5fbc091c2` |
+| Reference app `apps/minutely/worker.py` sha256 | `e48ae9f2f5caeff7faf5134f3b1be523861e9c23718a08c1a62b4f6e16aa9165` |
 | Image audit | 58 checks, ok |
 
 The bench verifies these digests against `IMAGES` in [phases.py](../tools/hwbench/phases.py) before flashing.

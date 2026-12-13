@@ -57,13 +57,15 @@ def valid_url(data):
 
 def load_url():
     # start() asks once, and again on every start, so a wake picks up an
-    # edit. No url.txt (or one that cannot be read) keeps the built-in
+    # edit. Only an absent url.txt keeps the built-in
     # URL; bytes that are not a valid URL mark url_bad, which stops
     # fetch() and is reported as the latest status.
     try:
         data = z.read(URL_FILE)
-    except OSError:
-        return URL, False
+    except OSError as err:
+        return URL, not (err.args and err.args[0] == 2)  # only ENOENT uses the default
+    except ValueError:  # the loader rejects files larger than 64 KiB
+        return URL, True
     url = valid_url(data)
     return (URL, True) if url is None else (url, False)
 

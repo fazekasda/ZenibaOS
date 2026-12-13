@@ -79,23 +79,23 @@ The state machine is `apps/minutely/worker.py`. The constants at lines
 "url.txt"`, `URL_MAX = 256`, `PERIOD_MS = 60000`, `POLL_MS = 5000`,
 `WAITING_MAX = 4`.
 
-- **start** (lines 142-147): loads the URL (below), registers the IPC
+- **start** (lines 144-149): loads the URL (below), registers the IPC
   service "minutely" with `on_request`, reports an invalid `url.txt`
-  as the latest status (lines 145-146) and schedules `tick` every
+  as the latest status (lines 147-148) and schedules `tick` every
   `POLL_MS` = 5000 ms.
-- **EV_NET** (`0x4E10`, lines 151-155): the facade arrived in this
+- **EV_NET** (`0x4E10`, lines 153-157): the facade arrived in this
   instance's module cache as `zeniba_net`. The worker imports it from its
   own cache, keeps it, and calls `fetch()` once immediately. Before this
   event the worker has no network handle; `fetch()` returns without doing
-  anything while it is `None` (line 81). Nothing is requested offline.
-- **tick** (lines 128-139): counts the polls, answers parked "next"
+  anything while it is `None` (line 83). Nothing is requested offline.
+- **tick** (lines 130-141): counts the polls, answers parked "next"
   requests once they have been parked for `NEXT_POLLS` (11) polls, and then
   calls `fetch()`.
-- **fetch** (lines 77-92): starts one request only if the facade is here,
+- **fetch** (lines 79-94): starts one request only if the facade is here,
   no transfer is in flight (`S["t"] is None`), the URL is not marked
   invalid, and `due()` says at least
   `PERIOD_MS` = 60000 ms passed since the last start, measured with
-  `ticks_diff` on the service's monotonic clock (lines 71-74). The first
+  `ticks_diff` on the service's monotonic clock (lines 73-76). The first
   fetch after EV_NET is always due. A start records its time in `S["last"]`
   and in `STARTS`, resets the digest and size, and calls `net.open(S["url"])`.
   `open()` raises only for a bad argument or when no handle is free
@@ -107,18 +107,18 @@ The state machine is `apps/minutely/worker.py`. The constants at lines
   the next attempt can only happen a minute later, because `S["last"]`
   was already set. Missed minutes add nothing: the rate rule
   measures from the last start, not from the last scheduled minute.
-- **EV_READABLE** (`0x4E01`, lines 156-157): `read()` pulls the body in
-  256-byte `readinto` chunks until the stream is empty (lines 95-108). Each
+- **EV_READABLE** (`0x4E01`, lines 158-159): `read()` pulls the body in
+  256-byte `readinto` chunks until the stream is empty (lines 97-110). Each
   byte folds into a rolling 32-bit digest, `d = (d * 31 + byte) &
-  0xFFFFFFFF` (lines 105-106), and `S["size"]` counts the bytes.
-- **EV_END** (`0x4E02`, lines 158-166): reads the last bytes, takes
+  0xFFFFFFFF` (lines 107-108), and `S["size"]` counts the bytes.
+- **EV_END** (`0x4E02`, lines 160-168): reads the last bytes, takes
   `result()`, closes the transfer and calls `finish()` with the service's
-  end code, or `-1` when the end code is `None` (line 166).
-- **finish** (lines 111-118): bumps `LATEST["seq"]`, records the status, the
+  end code, or `-1` when the end code is `None` (line 168).
+- **finish** (lines 113-120): bumps `LATEST["seq"]`, records the status, the
   monotonic time and the digest as an 8-digit hex string, then replies to
   every waiting "next" client with a copy of `LATEST`.
 
-The IPC service "minutely" answers two values (lines 121-125). "latest" is
+The IPC service "minutely" answers two values (lines 123-127). "latest" is
 answered at once with a copy of `LATEST`, which starts as `{seq: 0, status:
 -1, t_mono: 0, body_digest: ""}` (line 29) and after a completed fetch is
 `{seq, status, t_mono, body_digest}`. `body_digest` is the rolling 32-bit
@@ -142,9 +142,10 @@ timed out before the early reply.
 
 To point the worker at another server, put a `url.txt` in the installed
 `apps/minutely` folder on the badge's public volume and reset. `start()`
-reads it with `_zeniba.read("url.txt")` (lines 58-68), and reads it again
-on every start, so a wake picks up an edit. A missing file, or one that
-cannot be read, keeps the built-in `URL` (line 17). The file must hold one
+reads it with `_zeniba.read("url.txt")` (lines 58-70), and reads it again
+on every start, so a wake picks up an edit. Only a missing file uses the
+built-in `URL`. Read errors and files over the loader’s 64 KiB limit return
+the same failure status as malformed content. The file must hold one
 valid URL: an ASCII `https://` URL of at most `URL_MAX` = 256 bytes, with
 at most one trailing newline (`\n` or `\r\n`), and no other space, tab or
 control character (`valid_url`, lines 33-55). Bytes that are not a valid
@@ -396,6 +397,7 @@ minimal edit that a check must catch:
 | url.txt contents ignored | the `valid_url` result in `load_url()`, always the built-in URL | the file's URL replaces the built-in one |
 | an invalid url.txt still fetches | the `url_bad` guard in `fetch()` | no request with an invalid url.txt |
 | an invalid url.txt is not reported | the `finish(-1, 0)` in `start()` | the failure is the latest status, reported once |
+| oversized file crashes the worker | skip the loader error handler | a file over the loader limit leaves the worker alive |
 | URL length limit removed | the `URL_MAX` test in `valid_url()` | invalid url.txt rejected (257 bytes) |
 | https scheme not required | the `https://` prefix test | invalid url.txt rejected (http) |
 | URL whitespace and control characters allowed | the character loop in `valid_url()` | invalid url.txt rejected (embedded newline) |
@@ -414,12 +416,12 @@ minimal edit that a check must catch:
 
 ### Results
 
-From a run on the build host, on the url.txt branch (`v1/minutely-url`, commit `aada283`):
+Linux host run with the oversized-file regression case included.
 
 ```
-134 checks
+135 checks
 refapps: ok
-mutants: 33 passed of 33
+mutants: 34 passed of 34
 refapps host tests: ok
 ```
 
