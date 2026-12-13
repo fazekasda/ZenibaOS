@@ -630,7 +630,10 @@ def case_recovery():
     sh.confirm, sh.presses, sh.mode = "format_private", 0, "confirm"
     redraw(sh)
     shot("confirm-settings")
-    check("SETTINGS" in texts() and "boot selections" in last_shell_text(), "the settings volume is named")
+    check("SETTINGS" in texts() and "boot apps, device preferences" in last_shell_text(), "the settings volume is named")
+    check([o[3] for o in shown() if o[0] == "text" and 37 <= o[2] < 69] ==
+          ["This erases every file on", "the settings volume (boot", "apps, device preferences)."],
+          "the settings confirmation names what it erases in three whole lines (%r)" % (texts(),))
     sh.open_recovery("")
     h.down()
     h.case("recovery: both volumes unusable, every item reachable")
@@ -713,8 +716,8 @@ def case_format():
           "a failed settings format is an error and claims nothing (%r %r)" % (sh.mode, texts()))
     erase(sh, "Format settings volume")
     list_screen("format-settings-done")
-    check(sh.mode == "launcher" and band(RAIL).startswith("Settings erased:") and not band(DANGER),
-          "a good one is a result on the launcher (%r %r)" % (sh.mode, texts()))
+    check(sh.mode == "launcher" and band(RAIL) == "Boot apps and preferences erased. Apps kept." and not band(DANGER),
+          "a good one is a result on the launcher that names the preferences (%r %r)" % (sh.mode, texts()))
     h.down()
 
     h.case("format results: the settings volume while the app volume is unusable")
@@ -724,8 +727,8 @@ def case_format():
     sh = shell()
     erase(sh, "Format settings volume")
     list_screen("format-settings-in-recovery")
-    check(sh.mode == "recovery" and band(RAIL).startswith("Settings erased:") and not band(DANGER),
-          "the result stays a result in recovery (%r %r)" % (sh.mode, texts()))
+    check(sh.mode == "recovery" and band(RAIL) == "Boot apps and preferences erased." and not band(DANGER),
+          "the result stays a result in recovery and names the preferences (%r %r)" % (sh.mode, texts()))
     to = [i[0] for i in sh.recovery_items].index("Retry the app volume")
     for _ in range((to - sh.sel) % len(sh.recovery_items)):
         press(sh, DOWN)

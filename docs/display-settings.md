@@ -81,7 +81,7 @@ PREFS.reset()              # this section's defaults
 
 A save writes `/zeniba/device.new`, closes it and renames it over the file, as the [boot selection](volumes.md) does. Power lost at any erase or program leaves the old file or the new one. Add a field by adding it to the section. Change `VERSION` only if old firmware must not read the new file.
 
-"Format settings volume" in recovery erases this file with the boot selection. Its confirmation, in the shell, still names the boot selections only.
+"Format settings volume" in recovery erases this file with the boot selection. Its confirmation names both, "boot apps, device preferences", and the result says "Boot apps and preferences erased."
 
 ## Host tests
 

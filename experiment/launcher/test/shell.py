@@ -14,7 +14,7 @@ import shellkit  # noqa: E402
 
 # What the launcher says after each recovery format (HF12).
 APPS_FORMATTED = "Formatted. Copy apps over USB disk mode."
-SETTINGS_FORMATTED = "Settings erased: boot apps cleared. Apps kept."
+SETTINGS_FORMATTED = "Boot apps and preferences erased. Apps kept."
 
 # ---- cases ----
 
@@ -590,6 +590,9 @@ def case_format_settings():
     to_recovery(sh, "Format settings volume")
     press(sh, A)
     check(sh.mode == "confirm", "format asks first")
+    text = last_shell_text()
+    check("boot apps" in text and "device preferences" in text and ".." not in text,
+          "the confirmation names the boot apps and the device preferences in full (%r)" % (text,))
     for _ in range(3):
         press(sh, B)
     import zeniba_storage as zs
