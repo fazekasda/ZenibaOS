@@ -478,6 +478,8 @@ def case_sync_now():
         check(sh.mode == "timesync" and len(net.asked) == 1 and net.asked[0][1] == "pool.ntp.org",
               "A asks pool.ntp.org once (%r)" % (net.asked,))
         check("Asking on lab-net" in last_shell_text(), "it says which network it asks on (%r)" % (last_shell_text(),))
+        check(sh.logged.has("time: asking pool.ntp.org on the saved network") and not sh.logged.has("(auto)"),
+              "the log names the server and the source, manual (%r)" % (sh.logged.lines[-3:],))
         run(sh, 1000)
         text = last_shell_text()
         check("Change: +95 s" in text and "Not verified" in text and "lab-net" in text,
@@ -490,6 +492,8 @@ def case_sync_now():
               "A writes the time at the moment of A (%r, %r)" % (sets.calls, zp().civil(want)))
         check(tp().PREFS.get("conf") == rtc_s() and tp().PREFS.get("sum") == 0, "Sync now confirms the clock")
         check("Clock set from the network" in last_shell_text(), "it says so (%r)" % (last_shell_text(),))
+        check(sh.logged.has("time: sync now Clock set from the network.") and private_log(sh) == [],
+              "a manual sync logs its outcome and no network name (%r)" % (private_log(sh),))
         press(sh, A)
         check(len(net.asked) == 1, "A after the set asks nothing")
         press(sh, B)
@@ -579,7 +583,14 @@ def case_sync_now():
     run(sh, 1000)
     check("bad reply" in last_shell_text() and tp().PREFS.get("auto") is False and tp().SYNC.kiss,
           "auto off after the server refuses (%r)" % (section(),))
+    check(sh.logged.has("time: No time: bad reply") and private_log(sh) == [],
+          "a failed manual sync logs the error and no network name (%r)" % (private_log(sh),))
     h.down()
+
+
+def private_log(sh):
+    """No network name in any time log line."""
+    return [s for s in sh.logged.lines if "lab-net" in s or "home-net" in s]
 
 
 # ---- auto sync ----
@@ -625,6 +636,8 @@ def case_auto():
     run(sh, 1000)
     check(abs(rtc_s() - net.true_s()) <= 1 and section()["sum"] == 31, "+30 s applied, counted with a second for the save (%r)" % (section(),))
     check(section()["last"] > 0 and "Auto sync: +30 s" in tp().SYNC.note, "noted (%r)" % (tp().SYNC.note,))
+    check(sh.logged.has("time: asking pool.ntp.org on the saved network (auto)") and sh.logged.has("time: Auto sync: +30 s")
+          and private_log(sh) == [], "an automatic sync logs source and outcome, no network name (%r)" % (private_log(sh),))
     jump(sh, 23 * HOUR)
     check(len(net.asked) == 1, "no second query within 24 h (%r)" % (len(net.asked),))
     net.base += 100
@@ -730,6 +743,9 @@ def case_auto():
         jump(sh, HOUR)
     check(len(net.asked) == 1 and "DNS" in tp().SYNC.note, "a failure is not retried within the day (%r)"
           % (net.asked,))
+    check(sh.logged.has("time: asking pool.ntp.org on the saved network (auto)")
+          and sh.logged.has("time: Auto sync: DNS failed.") and private_log(sh) == [],
+          "a failed automatic sync logs source and error, no network name (%r)" % ([l for l in sh.logged.lines if l.startswith("time")],))
     h.down()
     sh = boot()
     tp().PREFS.save(**confirmed(sh))

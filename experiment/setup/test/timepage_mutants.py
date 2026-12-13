@@ -275,4 +275,9 @@ MUTANTS = (
      [("    PREFS.reset()\n    SYNC.reset()\n", "    SYNC.reset()\n")],
      "reset() removes the time section",
      TIME),
+    # Diagnostics privacy.
+    ("the sync log names the network",
+     [('st.get("source"), " (auto)"', 'st["ssid"], " (auto)"')],
+     "no network name",
+     TIME),
 )

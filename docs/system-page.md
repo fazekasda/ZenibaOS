@@ -125,7 +125,7 @@ The log line counts networks and transfers: `system: forgot all networks (2 save
 
 The page's own log lines start with `system:` and hold page names, counts and error numbers only. The fixtures check every such line and every shell event against the synthetic network names, keys, the address and a profile name. The facts screens draw a network's name and the address, which the Wi-Fi page draws too. They never draw a key, and nothing on the page reads the contents of `ca.der`.
 
-SET09B's Date & time page logs the network an automatic sync asks on (`time: asking pool.ntp.org on <network>`). That line is the Date & time page's and is unchanged here.
+SET09B's Date & time page used to log the network a sync asked on. This PR changes that line to name the link's source instead (`time: asking pool.ntp.org on the saved network (auto)`); see [date and time](date-time.md#sync-now). No settings page log line now carries a network name.
 
 ## Host tests
 

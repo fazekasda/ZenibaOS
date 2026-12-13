@@ -44,6 +44,8 @@ Nothing is written before A. A takes `utc()` at that moment, sets the RTC and re
 
 B or C goes back to the page and HOME to the launcher. Leaving the screen, including for one the shell opens, cancels a running query and drops an answer. A failure shows its cause (`no link`, `DNS failed`, `no reply`, `bad reply`, `I/O error`), and A asks again once the 15 s are over. A refusal by the server (kiss of death) also turns auto sync off. A successful set confirms the clock.
 
+The log records each query by server and by where the link came from, never by network name: `time: asking pool.ntp.org on the saved network`, with ` (auto)` for auto sync, then the outcome or the cause (`time: sync now Clock set from the network.`, `time: No time: bad reply.`, `time: Auto sync: DNS failed.`). The answer screen still names the network for the wearer.
+
 ## Auto sync
 
 Off by default. When on, it asks at most once a day and only when all of this holds:
@@ -115,8 +117,8 @@ It raises `OSError` or `ValueError` like `zeniba_device.Section.reset()`, with t
 - offset and format: 15 minute steps, both ends and the wrap, saved on A only, 12h and 24h
 - editor: local to UTC, the day, month and year rolling over both ways at -12:00, -3:00, +0:45, +5:30 and +14:00, leap days, a UTC result outside 2000-2099, invalid dates, an unset RTC offline
 - clock app: local time and the offset, an app changing its copy, a new copy after a change, the redraw on `EV_LOCALTIME`, 12h, rollover in four directions, UTC without the page, an unset RTC
-- Sync now: offline, one query and the answer as a claim, nothing before A, `utc()` at A, unset and large changes, B, HOME and leaving cancel, the 15 s wait, an old answer, a changed link, an RTC that does not keep the time, a refusing server
-- auto: off by default, no query before a confirmation, a day's correction counted up to 300 s, no second query within 24 h or after a reboot, over 120 s, a slow reply, an RTC write that fails, an unset RTC, a trial join, a transfer before and during the query, a link change, a failure not retried, a refusal turning it off, turning it off during a query
+- Sync now: offline, one query and the answer as a claim, nothing before A, `utc()` at A, unset and large changes, B, HOME and leaving cancel, the 15 s wait, an old answer, a changed link, an RTC that does not keep the time, a refusing server; the log names the server, the link's source and the outcome but no network name
+- auto: off by default, no query before a confirmation, a day's correction counted up to 300 s, no second query within 24 h or after a reboot, over 120 s, a slow reply, an RTC write that fails, an unset RTC, a trial join, a transfer before and during the query, a link change, a failure not retried, a refusal turning it off, turning it off during a query, the log of a correction and of a failure with no network name
 - auto and the file: an unwritable file (no query, one save attempt a day, a query after a reboot that can write), a file at 2,048 bytes whose budget cannot grow (the clock unchanged, also after a reboot), a counter another writer raised during the query, a transfer that starts during the budget save, auto turned off in the pass the reply arrives, a confirmation and an Off that are not saved, a read that fails (offset kept, nothing asked)
 - auto counting: a correction that grows by 1 s during the budget save (applied, within the second counted) or 2 s (not applied); at the 120 s and 300 s limits, growth by 1 s is not applied
 - `reset()`
@@ -183,6 +185,7 @@ It raises `OSError` or `ValueError` like `zeniba_device.Section.reset()`, with t
 | a read that fails drops the offset in use | a read that fails keeps the offset in use |
 | a manual confirmation that is not saved is not shown | the editor says the confirmation was not saved |
 | reset() keeps the time section | reset() removes the time section |
+| the sync log names the network | no network name |
 
 [`candidate.py`](../experiment/candidate/test/candidate.py) installs the real clock beside every extension and checks local time in 12h format across midnight, and again after Sleep, with a new foreground generation. Its mutant makes the hand-over ignore the generation. [`console.py`](../experiment/candidate/test/console.py) checks the new screens and the local clock faces for overlap, edges, contrast and glyphs, with one mutant that drops the amber of a large change, and `nix build .#ui-preview` draws them. With the Wi-Fi page in the same image, it also runs an automatic sync on the saved network twice. Left alone, the sync applies its +30 s. When the wearer reconnects through the Wi-Fi page while the query is out, nothing is written and the row says the link changed. Its mutant drops that link check.
 
