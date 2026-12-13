@@ -42,7 +42,7 @@ P03 and P06 can start while P01 is being prepared. P02 and P04 may proceed indep
 
 ## 2. Services, storage and recovery
 
-All tasks in this and the following phase depend on P08 passing. Additional prerequisites are listed per task.
+These phases depend on the merged software prerequisites listed per task. The [automated Linux checks](v1-qualification.md#automated-acceptance) determine V1 acceptance. See [session 3](evidence/v1-hw-session-3.md) for the P08 runs on earlier images.
 
 | Task | Additional prerequisites | Implementation and acceptance |
 | --- | --- | --- |

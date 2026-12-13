@@ -30,7 +30,7 @@ The digest `sha256sum` prints and the one the audit records must match each othe
 
 ### Current build
 
-The current candidate adds direct resume from the launcher. Install the updated Minutely app separately over USB for the optional `url.txt` override. The UF2 leaves installed apps in place.
+The current candidate adds direct resume from the launcher. [An automated run on a retail badge](evidence/v1-automated-resume.md) recorded the Home and resume cycles on this image. Install the updated Minutely app separately over USB for the optional `url.txt` override. The UF2 leaves installed apps in place.
 
 | Item | Value |
 | --- | --- |
@@ -101,6 +101,12 @@ UI01 redrew the firmware screens and the clock after that build ([console design
 | workflow: copying the clock again repairs it | Copying the clock again repairs it and the workflow closes |
 | backlight: recovery and USB disk mode at 230, the launcher back at 128 (SET00) | Recovery from the launcher and its erase confirmation run at 230 and the launcher returns to 128. Screen off still darkens the panel and its wake restores 128. A refused USB disk mode lights the disk screen at 230 and the launcher returns to 128. Runs last. |
 
+The fixture also checks three interactions across components.
+
+- After USB installation and eject, the first TLS connection uses the host in `apps/minutely/url.txt`.
+- Selecting the held clock resumes the same foreground generation. The independent worker keeps its generation and request count.
+- Cancelling deletion in Files keeps the worker running and preserves its source byte for byte.
+
 The mutants in `experiment/candidate/test/candidate_mutants.py` each break one rule and must fail their designated check:
 
 | Mutant | What it removes | The check that catches it |
@@ -133,16 +139,13 @@ The mutants in `experiment/candidate/test/candidate_mutants.py` each break one r
 
 ### Results
 
-From a run on the build host, 10 December 2026, on `v1/hw-validation` at `19ebbf8`:
+Run the integrated checks from a clean checkout.
 
-```text
-80 checks
-candidate: ok
-mutants: 10 passed of 10
-candidate host tests: ok
+```sh
+nix build .#checks.x86_64-linux.candidate-host-tests -o result
 ```
 
-Each of the ten mutants fails its designated check, so all ten `ok   mutant` lines appear in the log.
+Inspect `result/test-log` for the candidate and console results. Each fixture reports the number of checks and how many deliberately introduced faults (mutants) the tests detected. A successful build requires both fixtures to pass and every mutant to fail its designated check.
 
 ## Image audit
 
