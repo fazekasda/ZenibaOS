@@ -112,4 +112,10 @@ MUTANTS = (
      [("        zeniba_wifi.set_power_save(True)\n", "        pass\n")],
      "saves radio power",
      "zeniba_power_page.py"),
+    # SET08 with U02 and U04 attached.
+    ("a new generation keeps the old facade",
+     [("        if st is None or st[0] != p.gen:\n", "        if st is None:\n"),
+      ("            HAND[slot] = None\n            continue\n", "            continue\n")],
+     "after Sleep the new apps get zeniba_wearer",
+     "zeniba_profile.py"),
 )

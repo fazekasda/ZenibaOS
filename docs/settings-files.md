@@ -46,7 +46,7 @@ def attach(sh):
 | 20 | Display | `zeniba_display` |
 | 30 | Power | `zeniba_power_page` ([power settings](power-settings.md)) |
 | 40 | Set clock; Date & time later | `zeniba_prefs`; `zeniba_time_page` (reserved) |
-| 50 | Profile | `zeniba_profile` (reserved) |
+| 50 | Profile | `zeniba_profile` ([profile](profile.md)) |
 | 60 | Boot apps | `zeniba_prefs` |
 | 90 | System | `zeniba_system` (reserved) |
 

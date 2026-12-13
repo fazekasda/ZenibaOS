@@ -33,6 +33,13 @@ Both pages together, measured on the merge of `main` at `6237248` into #53 (the 
 
 That is 36,964 B of candidate growth over `main` at `5a5fec9`: the two increments above plus about 1,000 B from the Wi-Fi review fixes.
 
+SET08's Profile page, measured on `main` at `a84aa29` (the merge of #53, the same firmware sources as the row above) with `zeniba_profile` added:
+
+| Image | Growth over U01 | Firmware use | Free | Over `main` |
+| --- | --- | --- | --- | --- |
+| U03 | +62,496 B | 1,654,836 B | 442,316 B | +5,396 B |
+| Candidate | +67,428 B | 1,659,768 B | 437,384 B | +5,380 B |
+
 The measured 62,048 B leaves 3,488 B under the old 64 KiB limit. The rest of this section is projection. The remaining settings pages (Date & time, Profile, System) and the guest API are projected to bring the candidate's growth over U01 to about 81 to 94 KB. That is an estimate, not a build. Even read as KiB, 94 is under 96 KiB, so the new limit gives the projection a margin of a few KB, not an open allowance.
 
 ## Why the free-space floor

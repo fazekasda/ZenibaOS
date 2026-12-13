@@ -20,11 +20,13 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, RUNNING, UP, WIFI, WK
 # <src> later: shellkit.boot() imports the names in EXTRA fresh, before that.
 TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
 # What zeniba_prefs brings in: SET06's Wi-Fi page and the keyboard it
-# imports, SET01's Display page and device file, SET07's Power page.
-LIBS = ("zeniba_wifi_page", "zeniba_keyboard", "zeniba_display", "zeniba_device", "zeniba_power_page")
+# imports, SET01's Display page and device file, SET07's Power page, SET08's
+# Profile page.
+LIBS = ("zeniba_wifi_page", "zeniba_keyboard", "zeniba_display", "zeniba_device", "zeniba_power_page",
+        "zeniba_profile")
 # The pages, which attach as extensions, in zeniba_prefs.PAGES order.
-PAGES = ("zeniba_display", "zeniba_wifi_page", "zeniba_power_page")
-SETTINGS = ("Wi-Fi", "Display", "Power", "Set clock", "Boot apps")  # rows of the Settings menu
+PAGES = ("zeniba_display", "zeniba_wifi_page", "zeniba_power_page", "zeniba_profile")
+SETTINGS = ("Wi-Fi", "Display", "Power", "Set clock", "Profile", "Boot apps")  # rows of the Settings menu
 shellkit.EXTRA = shellkit.EXTRA + ("zeniba_wifiscan",) + TASK_MODULES + LIBS
 
 SRC = sys.argv[1]
@@ -298,6 +300,8 @@ def case_coexist():
                      ("display", "zeniba_display"), ("displevel", "zeniba_display"),
                      ("disppick", "zeniba_display"), ("dispreset", "zeniba_display"), ("files", "zeniba_files"),
                      ("filesdel", "zeniba_files"), ("power", "zeniba_power_page"), ("procs", "zeniba_procman"),
+                     ("profile", "zeniba_profile"), ("profilekb", "zeniba_profile"),
+                     ("profileshare", "zeniba_profile"),
                      ("setclock", "zeniba_prefs"),
                      ("settings", "zeniba_prefs"),
                      ("sleep", "zeniba_power"), ("wifi", "zeniba_wifi_page"), ("wifiask", "zeniba_wifi_page"),
@@ -306,8 +310,9 @@ def case_coexist():
                      ("wifiprof", "zeniba_wifi_page"), ("wifiscan", "zeniba_wifi_page")],
           "each screen has one owner (%r)" % (owners,))
     steps = sorted(owner for fn, owner in sh.hooks["step"])
-    check(steps == ["zeniba_display", "zeniba_netapi", "zeniba_power", "zeniba_power_page", "zeniba_wifi_page"],
-          "step hooks: display, netapi, power, the power page and the Wi-Fi page (%r)" % (steps,))
+    check(steps == ["zeniba_display", "zeniba_netapi", "zeniba_power", "zeniba_power_page", "zeniba_profile",
+                    "zeniba_wifi_page"],
+          "step hooks: display, netapi, power, the power and profile pages and the Wi-Fi page (%r)" % (steps,))
 
 
 # Every call of the supervisor's stop: (slot, gen, expected), expected
@@ -826,6 +831,40 @@ def case_power_states():
     h.down()
 
 
+def case_profile():
+    h.case("profile: the snapshot beside zeniba_net, new copies after Sleep, gone when sharing ends (SET08)")
+    volume(BASE, selection=("clock", "ticker"), wifi=WIFI)
+    shell()
+    import zeniba_profile as zpr
+
+    zpr.PREFS.save(n="Ada Example", d="badge-7", s=True)
+    sh = shell()
+    import zeniba_power
+
+    zeniba_power._sleep = lambda ms: None
+    zpr = sys.modules["zeniba_profile"]  # this boot's module
+    run(sh, 300)
+    fw, ww = z.modules(FG).get("zeniba_wearer"), z.modules(WK).get("zeniba_wearer")
+    check(fw is not None and ww is not None and fw.get("name") == "Ada Example" and ww.get("device") == "badge-7",
+          "both apps of a boot get zeniba_wearer")
+    check("zeniba_net" in z.modules(WK) and z.modules(WK)["zeniba_net"] is not ww,
+          "the worker keeps zeniba_net beside it")
+    gens = sh.procs[FG].gen, sh.procs[WK].gen
+    press(sh, HOME)
+    check(select(sh, "Sleep"), "Sleep listed")
+    press(sh, A)
+    press(sh, A)
+    run(sh, 1000)
+    nf, nw = z.modules(FG).get("zeniba_wearer"), z.modules(WK).get("zeniba_wearer")
+    check((sh.procs[FG].gen, sh.procs[WK].gen) != gens and nf is not None and nw is not None and nf is not fw
+          and nw is not ww and nf.get("name") == "Ada Example",
+          "after Sleep the new apps get zeniba_wearer (%r)" % ((nf, nw),))
+    zpr.stop_sharing(sh)
+    check(not nf.shared() and not nw.shared() and nw.get("name") == "", "Off empties both at once")
+    check(zpr.PREFS.get("n") == "Ada Example" and sh.svc is not None, "the fields stay; the network is untouched")
+    h.down()
+
+
 case_attach()
 case_coexist()
 case_wearer_level()
@@ -838,6 +877,7 @@ case_routing()
 case_delete_running()
 case_clock_after_hard_reset()
 case_power_states()
+case_profile()
 sh = workflow_install()
 sh = workflow_home_stop(sh)
 sh = workflow_delete(sh)
