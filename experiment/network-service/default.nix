@@ -1,7 +1,9 @@
 # ZenibaOS P07 network service (task P07).
 #
-# image:     the P04 experiment image plus the `_zeniba_net` user C module,
-#            the frozen network service and one patch to the pinned
+# image:     the P04 experiment image plus the `_zeniba_net` user C module
+#            (DNS, and the Wi-Fi scan of task SET05 with its optional
+#            helper zeniba_wifiscan.py), the frozen network service and one
+#            patch to the pinned
 #            extmod/modlwip.c (non-blocking TCP send never waits for lwIP
 #            queue space), with main.py running the P07 experiment. Everything
 #            P04 builds or patches is reused unchanged.
@@ -30,6 +32,9 @@ let
       ./c/zeniba_dns.c
       ./c/zeniba_dns.h
       ./c/zeniba_dns_lwip.h
+      ./c/zeniba_scan.c
+      ./c/zeniba_scan.h
+      ./c/zeniba_scan_cyw43.h
     ];
   };
 
@@ -47,11 +52,25 @@ let
     test "$(grep -c '^}$' "$2")" -eq 1
   '';
 
+  # Compares cyw43_ev_scan_result_t in the host stub with the pinned driver.
+  scanStructSame = ''
+    struct() {
+      sed -n '/^typedef struct _cyw43_ev_scan_result_t {/,/^} cyw43_ev_scan_result_t;/p' "$1" \
+        | sed 's|///<.*||; s|[[:space:]]||g' | grep -v '^$'
+    }
+    struct ${experiment.src}/micropython/lib/cyw43-driver/src/cyw43_ll.h > scan-struct-pinned
+    struct test/scan_stub/zeniba_scan_cyw43.h > scan-struct-stub
+    test "$(wc -l < scan-struct-pinned)" -ge 10
+    cmp scan-struct-pinned scan-struct-stub
+    echo "== cyw43_ev_scan_result_t matches the pinned driver" >> test-log
+  '';
+
   modules = [
     ./zeniba_net.py
     ./zeniba_net_device.py
     ./zeniba_net_cases.py
     ./zeniba_net_experiment.py
+    ./zeniba_wifiscan.py
   ];
 
   image = experiment.overrideAttrs (old: {
@@ -105,6 +124,29 @@ let
       need $mp/lib/lwip/src/include/lwip/dns.h 'err_t            dns_gethostbyname(const char *hostname, ip_addr_t *addr,'
       grep -q '^set(MICROPY_PY_NETWORK_CYW43 ON)' $board/mpconfigboard.cmake
 
+      # SET05: zeniba_scan.c drives the escan through the driver's own scan
+      # state (c/zeniba_scan_cyw43.h). Fail the build if the pinned driver
+      # changes how that state is set, read or cleared.
+      cy=$mp/lib/cyw43-driver/src
+      need $cy/cyw43.h '    volatile uint32_t wifi_scan_state;'
+      need $cy/cyw43.h '    void *wifi_scan_env;'
+      need $cy/cyw43.h '    int (*wifi_scan_cb)(void *, const cyw43_ev_scan_result_t *);'
+      need $cy/cyw43.h '    return self->wifi_scan_state == 1;'
+      need $cy/cyw43.h 'extern cyw43_t cyw43_state;'
+      need $cy/cyw43_ctrl.c '    if (ev->event_type == CYW43_EV_ESCAN_RESULT && self->wifi_scan_state == 1) {'
+      need $cy/cyw43_ctrl.c '            int ret = self->wifi_scan_cb(self->wifi_scan_env, &ev->u.scan_result);'
+      need $cy/cyw43_ctrl.c '            self->wifi_scan_state = 2;'
+      need $cy/cyw43_ctrl.c '    self->wifi_scan_state = 1;'
+      need $cy/cyw43_ctrl.c '    self->wifi_scan_env = env;'
+      need $cy/cyw43_ctrl.c '    self->wifi_scan_cb = result_cb;'
+      need $cy/cyw43_ctrl.c '    ret = cyw43_ll_wifi_scan(&self->cyw43_ll, opts);'
+      need $cy/cyw43_ll.c '    ev->u.scan_result.channel &= 0xff;'
+      need $cy/cyw43_ll.c '    if (scan_res->bss.capability & DOT11_CAP_PRIVACY) {'
+      need $mp/extmod/cyw43_config_common.h '#define CYW43_THREAD_ENTER              MICROPY_PY_LWIP_ENTER'
+      need $mp/ports/rp2/mphalport.h '#define MICROPY_PY_LWIP_ENTER   lwip_lock_acquire();'
+      # Only init, start and completion write the state.
+      test "$(grep -c 'wifi_scan_state = ' $cy/cyw43_ctrl.c)" -eq 3
+
       ${lib.concatMapStringsSep "\n" (
         m: "install -Dm644 ${m} tufty2350/modules/zeniba/${baseNameOf m}"
       ) modules}
@@ -147,6 +189,7 @@ let
         ./zeniba_net.py
         ./zeniba_net_cases.py
         ./zeniba_net_device.py
+        ./zeniba_wifiscan.py
         ../../tools/paced-fixture/fixture.py
       ];
     };
@@ -168,6 +211,15 @@ let
           -Itest/dns_stub -Ic c/zeniba_dns.c test/host_dns.c -o host_dns
         echo "== host_dns $opt" >> test-log
         ./host_dns >> test-log
+      done
+      # The scan table against a scripted driver. Its result struct must be
+      # the pinned driver's, comments and spacing aside.
+      ${scanStructSame}
+      for opt in -O0 -O2; do
+        $CC -std=c11 -Wall -Wextra -Werror $opt -fsanitize=address,undefined -fno-sanitize-recover=all \
+          -Itest/scan_stub -Ic c/zeniba_scan.c test/host_scan.c -o host_scan
+        echo "== host_scan $opt" >> test-log
+        ./host_scan >> test-log
       done
       # lwip_tcp_send() from the image's own source: the pinned modlwip.c
       # with the P07 patch applied the same way the image build applies it.
