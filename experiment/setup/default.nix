@@ -2,21 +2,25 @@
 #
 # image:     the U01 launcher image plus zeniba_prefs and zeniba_files, and
 #            SET01's zeniba_display and zeniba_device, which zeniba_prefs
-#            brings in, frozen beside zeniba_shell. Nothing else changes.
+#            brings in, frozen beside zeniba_shell, and SET07's
+#            zeniba_power_page, which zeniba_prefs attaches. Nothing else
+#            changes.
 # hostTests: on the U01 shell fixtures' unix port (experiment/unix-ports.nix),
 #            run.py from experiment/launcher/test with test/setup.py and
 #            test/setup_mutants.py, then test/display.py and
-#            test/display_mutants.py for the SET01 menu and Display page, and
+#            test/display_mutants.py for the SET01 menu and Display page,
 #            test/keyboard.py and test/keyboard_mutants.py for the SET02
-#            keyboard.
+#            keyboard, and test/power.py and test/power_mutants.py for the
+#            SET07 Power page, rear lights and automatic brightness.
 # preview:   not a check: the keyboard frames of test/keyboard.py replayed
 #            through the badge's font, fill and pixel doubling, as PNG files.
 # check:     audit.py against the U01 image.
 #
 # docs/settings-files.md describes the behaviour and the tests,
-# docs/display-settings.md the Display page and the preference file, and
-# docs/keyboard.md the keyboard. zeniba_keyboard is a library for later
-# screens and is not frozen into this image: the task that first imports it
+# docs/display-settings.md the Display page and the preference file,
+# docs/keyboard.md the keyboard and docs/power-settings.md the Power page.
+# zeniba_keyboard is a library for later screens and is not frozen into
+# this image: the task that first imports it
 # freezes it beside its own module.
 {
   pkgs,
@@ -36,6 +40,7 @@ let
     ./zeniba_files.py
     ./zeniba_display.py
     ./zeniba_device.py
+    ./zeniba_power_page.py
   ];
 
   image = u01.overrideAttrs (old: {
@@ -54,13 +59,14 @@ let
       # The shell is U01's, byte for byte.
       cmp tufty2350/modules/zeniba/zeniba_shell.py ${../launcher/zeniba_shell.py}
       cmp tufty2350/modules/zeniba/zeniba_ui.py ${../launcher/zeniba_ui.py}
-      for m in zeniba_prefs zeniba_files zeniba_display zeniba_device; do
+      for m in zeniba_prefs zeniba_files zeniba_display zeniba_device zeniba_power_page; do
         test ! -e tufty2350/modules/zeniba/$m.py
       done
       install -m644 ${./zeniba_prefs.py} tufty2350/modules/zeniba/zeniba_prefs.py
       install -m644 ${./zeniba_files.py} tufty2350/modules/zeniba/zeniba_files.py
       install -m644 ${./zeniba_display.py} tufty2350/modules/zeniba/zeniba_display.py
       install -m644 ${./zeniba_device.py} tufty2350/modules/zeniba/zeniba_device.py
+      install -m644 ${./zeniba_power_page.py} tufty2350/modules/zeniba/zeniba_power_page.py
     '';
     installPhase =
       builtins.replaceStrings [ "zenibaos-u01-launcher" ] [ "zenibaos-u03-settings" ]
@@ -100,6 +106,7 @@ let
       ../storage/test/fake/rp2.py
       ../storage/test/gen_layout.py
       ../../firmware/storage/zeniba_layout.h
+      ./zeniba_power_page.py
     ];
   };
   # $src holds the modules the fixtures import, $fakes the stand-ins for the
@@ -116,6 +123,7 @@ let
       experiment/launcher/main.py "$src/"
     cp experiment/setup/zeniba_prefs.py experiment/setup/zeniba_files.py experiment/setup/zeniba_display.py \
       experiment/setup/zeniba_device.py experiment/setup/zeniba_keyboard.py "$src/"
+    cp experiment/setup/zeniba_power_page.py "$src/"
     python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
     cp experiment/storage/test/fake/rp2.py "$fakes/rp2_s02.py"
     cp experiment/usbdisk/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py \
@@ -136,7 +144,7 @@ let
       runHook preBuild
       ${stage}
       : > test-log
-      for pair in setup:setup_mutants display:display_mutants keyboard:keyboard_mutants; do
+      for pair in setup:setup_mutants display:display_mutants keyboard:keyboard_mutants power:power_mutants; do
         fixture=''${pair%%:*}
         status=0
         python3 -I experiment/launcher/test/run.py --upy ${ports.shell}/bin/micropython \

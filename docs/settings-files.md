@@ -44,7 +44,7 @@ def attach(sh):
 | --- | --- | --- |
 | 10 | Wi-Fi | `zeniba_wifi_page` (reserved) |
 | 20 | Display | `zeniba_display` |
-| 30 | Power | `zeniba_power_page` (reserved) |
+| 30 | Power | `zeniba_power_page` ([power settings](power-settings.md)) |
 | 40 | Set clock; Date & time later | `zeniba_prefs`; `zeniba_time_page` (reserved) |
 | 50 | Profile | `zeniba_profile` (reserved) |
 | 60 | Boot apps | `zeniba_prefs` |
