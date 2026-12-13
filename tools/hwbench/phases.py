@@ -220,9 +220,27 @@ def snapshot(ctx, name):
     if not os.path.exists(CAMERA) or shutil.which("ffmpeg") is None:
         return None
     tmp = ctx.path / ("%s.jpg" % name)
-    p = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "v4l2", "-input_format", "mjpeg", "-video_size",
-                        "1920x1080", "-i", CAMERA, "-vf", "select=gte(n\\,20)", "-frames:v", "1", "-y", str(tmp)],
-                       capture_output=True, text=True, timeout=30)
+    # The C920 resets its lens when streaming starts. Apply the bench
+    # settings during warmup, after opening the stream and before capture.
+    profile = (Path("/sys/class/video4linux") / Path(CAMERA).resolve().name / "name")
+    tune = (profile.is_file() and profile.read_text().strip() == "HD Pro Webcam C920"
+            and shutil.which("v4l2-ctl") and os.environ.get("HWBENCH_TUNE", "1") != "0")
+    frame = 40 if tune else 20
+    cmd = ["ffmpeg", "-loglevel", "error", "-f", "v4l2", "-input_format", "mjpeg",
+           "-video_size", "1920x1080", "-i", CAMERA, "-vf", "select=gte(n\\,%d)" % frame,
+           "-frames:v", "1", "-q:v", "2", "-y", str(tmp)]
+    with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as p:
+        try:
+            if tune:
+                time.sleep(0.6)
+                if p.poll() is None:
+                    for controls in ("focus_automatic_continuous=0,auto_exposure=1,white_balance_automatic=0",
+                                     "focus_absolute=100,exposure_time_absolute=156,gain=48,white_balance_temperature=5600"):
+                        subprocess.run(["v4l2-ctl", "-d", CAMERA, "-c", controls], timeout=3, check=True)
+            p.communicate(timeout=30)
+        finally:
+            if p.poll() is None:
+                p.kill()
     if p.returncode != 0 or not tmp.exists():
         return None
     a = ctx.session.attach(str(tmp), tmp.name)
