@@ -63,4 +63,10 @@ All tasks in this and the following phase depend on P08 passing. Additional prer
 | U04 · Reference apps and power states | U01, S01, S06 | Install an RTC clock and independent worker through USB. Have the worker submit at most one HTTPS update per monotonic minute, coalesce missed ticks and expose its latest result to a foreground client over IPC. Verify clock-only boot offline. Blank across a fetch and observe completion with backlight off. Explicit sleep quiesces work and wake restarts saved defaults with new IDs. |
 | U05 · Integrated qualification and author guide | U02, U03, U04 | On one identified candidate image, repeat P08 and exercise install → eject → boot defaults → Home → inspect/stop worker → delete → repair a broken app. Document the shipped Python callbacks, supported imports, package schema, service/error contracts, measured limits and recovery commands with runnable clock/worker examples. Capture button-to-pixel latency, callback duration, radio gaps, flash stalls and memory peaks under the combined workload. |
 
-For U05, report the ten-hour planning estimate at 50% brightness with 600 scheduled updates. State usable battery capacity, baseline battery current and incremental charge per request, identifying measured and assumed inputs. Ten hours on a nominal 1,000 mAh cell gives a 100 mA average ceiling. A runtime claim requires a separate timed whole-board run. The main agent closes V1 implementation when the integrated PRs are merged, acceptance results reference the tested image, and the public instructions reproduce the install, boot and recovery workflow.
+## V1 completion criteria
+
+Use the [automated Linux checks](v1-qualification.md#automated-acceptance) for acceptance. The original task rows retain the design and bench experiments for traceability. Manual procedures and battery measurements are outside V1 acceptance.
+
+1. In parallel, make the candidate the default build, resume a held foreground from its launcher row, and read the minutely endpoint from an optional USB file.
+2. Exercise these changes together in the candidate fixture. Check process generations across Home, the HTTPS destination after USB install and the existing stop, delete and repair workflow.
+3. Audit the combined image and reference app digests and record automated results. Keep earlier badge evidence tied to the image that produced it.

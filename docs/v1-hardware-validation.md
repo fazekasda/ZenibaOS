@@ -163,9 +163,7 @@ With clock and minutely running:
 | H8.5 | RTC across a LiPo removal with USB unplugged; the oscillator-stop flag | P02, U03 |
 | H8.6 | Malformed `wifi.json` over USB; offline tools still work | S06 |
 
-### H9 · Timed power run
-
-Full charge, then the LiPo alone: clock and minutely, backlight at the shell's level 128 of 255 (the board boots at 230; the shell sets 128 unless Display in Settings saved another level). The host pings the badge's hotspot address once a minute and keeps the dnsmasq query log, so it records each completed request and the minute the badge stops answering. Fill the measured inputs into the [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate). Gate: U05's timed run.
+H9 is retired. Its identifier remains reserved for historical power measurements.
 
 ### H10 · Restore and report
 
@@ -179,7 +177,7 @@ Flash the stock `with-filesystem` image, copy the H1 drive backup back over USB 
 | 2 | H3 | About 2 hours, mostly waiting on the paced transfers |
 | 3 | H4, H5 | About 2 hours |
 | 4 | H6, H7 | About 4 hours, one of them the per-minute hour |
-| 5 | H8, H9 | About 2 hours, then 10 to 12 unattended hours |
+| 5 | H8 | About 2 hours |
 | 6 | H10 and the evidence PR | About 1 hour |
 
-A failure in H1 to H4 stops the campaign until it is understood: every later phase assumes the board, the image and the volumes work. A failure in H5 to H9 is recorded and the next independent step runs.
+A failure in H1 to H4 stops the campaign until it is understood: every later phase assumes the board, the image and the volumes work. A failure in H5 to H8 is recorded and the next independent step runs.

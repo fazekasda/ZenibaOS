@@ -165,7 +165,7 @@ Three runs of one hour on the same image, with `PM_NONE`, confirm the first row 
 
 So Sleep would empty 850 usable mAh in 17 h with a linear regulator. Waking took 335 ms until the saved apps had started and 3.2 s until Wi-Fi was back.
 
-The [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate) allows a baseline of 82 mA and assumes 70. What the battery delivers depends on the badge's regulator, which is not documented. If it is linear, the current is the same from the LiPo, and 850 usable mAh last 5.6 h as the candidate is today. If it switches, the power is the same, and they last about 4 h. The timed run (H9) decides.
+The earlier battery estimate is preserved in [session 2](evidence/v1-hw-session-2.md). V1 has no battery target.
 
 **Where it goes.** The backlight is the largest part: 0.34 W at the boot level and 0.08 W at 128. Wi-Fi takes 0.12 to 0.16 W. Power saving gains only 0.04 to 0.05 W of that, although `Port.join()` in `experiment/network-service/zeniba_net_device.py` switches it off for every user, with a comment that only P08's measurement needs that. The rest, 0.27 W with a dark panel and no Wi-Fi by subtraction, is the processor, the PSRAM and the board.
 

@@ -1,12 +1,14 @@
 # V1 qualification (U05)
 
-U05 delivers four things: the V1 candidate image, the integrated host fixture that runs every extension and the reference apps together on one volume, the [author guide](author-guide.md), and the [bench procedure](v1-bench.md) that turns the open hardware gates into recorded runs.
+## Automated acceptance
 
-No hardware operation was performed for U05 itself. Every result below comes from a host fixture or an artifact audit, except where a section names a bench session. [Session 2](evidence/v1-hw-session-2.md) ran the candidate on a retail badge; its results are in [Open hardware gates](#open-hardware-gates) and in the power estimate.
+V1 targets the integrated Tufty 2350 workflow on Linux. Run the [commands below](#commands) from a clean checkout. Require a passing candidate image audit, integrated host fixture including its mutation tests, and full flake checks. The host simulates USB, storage, radio and input. Record the UF2 digest separately for any automated retail run.
+
+Manual checks, other desktop hosts, battery measurements and repeat runs of earlier experimental images do not block V1. [Hardware evidence](#open-hardware-gates) still tracks unmeasured behavior, including TLS memory use, interrupted writes, and deleting an active worker on a real badge. See the [author guide](author-guide.md) for installing apps and the [bench procedure](v1-bench.md) for optional follow-up.
 
 ## The candidate
 
-`nix build .#tufty2350-v1-candidate` builds the candidate as `result/zenibaos-v1-candidate.uf2`. Plain `nix build` does not: the default package is the LED bring-up image, `result/zenibaos.uf2`, with no MicroPython, shell or Settings pages. The candidate's board name ends in `(ZenibaOS V1 candidate)`, and its version string is `bw-1.29.0-gc-zenibaos-v1-candidate`.
+`nix build .#tufty2350-v1-candidate` builds the candidate as `result/zenibaos-v1-candidate.uf2`. Plain `nix build` produces the same files. Use `nix build .#tufty2350-led` for the LED bring-up image. The candidate's board name ends in `(ZenibaOS V1 candidate)`, and its version string is `bw-1.29.0-gc-zenibaos-v1-candidate`.
 
 The UF2 SHA-256 identifies the build, and a change to the frozen sources changes it. Session 3 used two builds. The 11 December image remains here for comparison.
 
@@ -165,48 +167,6 @@ The task growth line records each task image's growth over U01 and their sum: `u
 
 The P08 gate modules `zeniba_p08`, `zeniba_p08_apps` and `zeniba_p08_trace` are still frozen in the image, with all of their string constants in the ELF (183, 14 and 69 respectively), so the bench can repeat P08 on this image.
 
-## Ten-hour power estimate
-
-The project brief sets the planning workload at ten screen-on hours at 50% brightness with one web update per minute, 600 updates over ten hours. The implementation plan gives a 100 mA average ceiling against a nominal 1,000 mAh cell. No input in this first table was measured: each is documented by the vendor or assumed, and the estimate is a planning figure, not a runtime claim. The measured inputs follow it, and they are twice as high.
-
-| Input | Value | Kind | Source |
-| --- | --- | --- | --- |
-| Nominal cell capacity | 1,000 mAh | Documented, not measured | Pimoroni's specification, [hardware reference](hardware.md) |
-| Usable share down to the 3.6 V cutoff | 85%, so 850 mAh | Assumed | Placeholder until the timed run |
-| Baseline current: clock in front, backlight at 50%, Wi-Fi associated, worker idle | 70 mA | Assumed: MCU and PSRAM 30, panel and backlight 35, radio associated with power saving 5 | To be measured on the badge |
-| Charge per scheduled update: one HTTPS GET with a TLS handshake | 0.05 mAh (about 1.5 s at 120 mA above baseline) | Assumed | To be measured on the badge |
-| Scheduled updates | 600 (one a minute for ten hours) | Workload | Project brief |
-
-```text
-ceiling        1,000 mAh / 10 h = 100 mA average (nominal); 850 mAh / 10 h = 85 mA (usable)
-updates        600 x 0.05 mAh = 30 mAh over ten hours = 3 mA average
-average        70 mA + 3 mA = 73 mA
-ten hours      73 mA x 10 h = 730 mAh, 120 mAh under the 850 mAh usable
-estimate       850 mAh / 73 mA = 11.6 h
-budget         baseline may reach (850 - 30) / 10 = 82 mA before ten hours fail
-sensitivity    at 0.2 mAh per update: 120 mAh for updates, baseline budget (850 - 120) / 10 = 73 mA
-```
-
-### Measured on the badge
-
-[Session 2](evidence/v1-hw-session-2.md#measurements) measured the candidate from USB at 5.1 V, with the LiPo out:
-
-| State | Current | Power | Over |
-| --- | --- | --- | --- |
-| Clock in front, backlight at the boot level 230, one update a minute | 153 mA | 0.78 W | 60 min |
-| Screen off, one update a minute | 86 mA | 0.44 W | 10 min |
-| Sleep | 48 mA | 0.24 W | 10 min |
-
-```text
-estimate, linear regulator     850 mAh / 153 mA = 5.6 h
-estimate, switching regulator  850 mAh x 3.7 V / 0.78 W = 4.0 h
-ten hours need                 85 mA on average, 56% of the session 2 current
-```
-
-Which of the two applies depends on the badge's regulator, which is not documented. The candidate misses the ten-hour target either way. [HF10](v1-hardware-fixes.md#hf10--ten-hours-on-the-battery-need-less-power) breaks the draw down and lists the changes that would help; the maintainer has put the target aside for now. The charge of a single update is too small for the meter to separate from the baseline.
-
-A runtime claim needs the separate timed whole-board run in [the bench procedure](v1-bench.md#timed-power-run). [Display settings](display-settings.md) now offers five brightness levels. The shell defaults to 128 of 255. [Session 3](evidence/v1-hw-session-3.md) measured about 103 mA at that level over 611 s with clock in front. The run must record the level it used.
-
 ## Commands
 
 ```sh
@@ -249,4 +209,3 @@ U05's own gates:
 | [Radio servicing gaps](v1-bench.md) | Session 3 candidate maximum was 105.725 ms between active service polls. Driver servicing remains unmeasured |
 | [Flash stalls during a save](v1-bench.md) | Recorded: 58.7 ms |
 | [SRAM and PSRAM peaks under the combined workload](v1-bench.md) | Recorded |
-| [The ten-hour timed run](v1-bench.md) | Open, deferred by the maintainer. The 4.0 to 5.6 h estimate used the earlier brightness of 230 |
