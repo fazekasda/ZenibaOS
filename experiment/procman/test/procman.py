@@ -421,9 +421,11 @@ def case_notice_redraw():
 
 class CountingGC:
     """Stands in for procman's gc module with the costs the badge measured
-    (HF13): collect() 140 ms as session 2 saw it in the hook, mem_free()
-    and mem_alloc() 46 ms each, because each walks the allocation table of
-    the 8 MB heap. Every call counts and advances the virtual clock."""
+    (HF13): mem_free() and mem_alloc() 46 ms each, because each walks the
+    allocation table of the 8 MB heap. collect() took 6 to 12 ms at the
+    REPL; it is charged 140 ms, about the whole hook in session 2, so that a
+    collection back in the hook fails the budget on any heap. Every call
+    counts and advances the virtual clock."""
 
     def __init__(self, real):
         self.real = real

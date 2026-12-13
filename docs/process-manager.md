@@ -26,20 +26,20 @@ The keys (`ProcScreen.key()`, zeniba_procman.py:179-189):
 
 ## Stopping
 
-Every stop goes through `sh.stop_slot(slot, gen)` (zeniba_procman.py:137). The shell runs it as system code: it registers the expected stop, and for the foreground it also registers the worker when that worker's owner is the foreground generation (zeniba_shell.py:1020-1031). The supervisor stops the owned worker with reason `OWNER_STOPPED` (3), so stopping the foreground stops its owned worker too; the host test asserts both notices, `REQUESTED` for the foreground and `OWNER_STOPPED` for the worker (procman.py:167-168).
+Every stop goes through `sh.stop_slot(slot, gen)` (zeniba_procman.py:137). The shell runs it as system code: it registers the expected stop, and for the foreground it also registers the worker when that worker's owner is the foreground generation (zeniba_shell.py:1228-1239). The supervisor stops the owned worker with reason `OWNER_STOPPED` (3), so stopping the foreground stops its owned worker too; the host test asserts both notices, `REQUESTED` for the foreground and `OWNER_STOPPED` for the worker (procman.py:167-168).
 
 The stop is expected, so it opens no error screen: the shell's reason stays clear and the screen stays on `procs` (asserted in procman.py:136-138 and 169-171).
 
-`stop_slot()` gives the stop `STOP_MS = 3000` milliseconds to finish (zeniba_shell.py:90, 1020). If the slot still holds the instance after that, the shell logs `slot %d instance %d did not stop within %d ms` (zeniba_shell.py:1043) and `stop()` shows `#<gen> did not stop` on the Processes screen (zeniba_procman.py:139). A stop that the supervisor refuses is logged as refused and shown the same way. Pressing B on a free slot shows `Nothing to stop` (zeniba_procman.py:134-137).
+`stop_slot()` gives the stop `STOP_MS = 3000` milliseconds to finish (zeniba_shell.py:112, 1228). If the slot still holds the instance after that, the shell logs `slot %d instance %d did not stop within %d ms` (zeniba_shell.py:1251) and `stop()` shows `#<gen> did not stop` on the Processes screen (zeniba_procman.py:139). A stop that the supervisor refuses is logged as refused and shown the same way. Pressing B on a free slot shows `Nothing to stop` (zeniba_procman.py:134-137).
 
 ## Home: pause and resume
 
 The Home mechanism has four steps:
 
-1. Latch. While an app is in front, a HOME press calls `_zeniba.press_home()` (zeniba_shell.py:826), which sets the supervisor's `home_latched` flag (firmware/src/supervisor/mod.rs:467-468).
+1. Latch. While an app is in front, a HOME press calls `_zeniba.press_home()` (zeniba_shell.py:887), which sets the supervisor's `home_latched` flag (firmware/src/supervisor/mod.rs:467-468).
 2. Hold after the callback returns. The supervisor delivers a latched Home only when the foreground has no callback running (`settle()`, firmware/src/supervisor/mod.rs:717-731). It then marks the instance held. While held, the supervisor dispatches no further commands to the instance (firmware/src/supervisor/mod.rs:505).
-3. `take_home()`. The shell's input loop calls `_zeniba.take_home()` every pass and receives the held generation once (zeniba_shell.py:828-832).
-4. The hook. The shell calls `self.home(gen)`, which runs the one `home` hook with the foreground already held (zeniba_shell.py:851-861). U02's hook (`home()`, zeniba_procman.py:114-119) records the measurement and returns False, so the shell opens the launcher and the app stays held. This is pause: U02 ships pause/resume, not stop-on-Home.
+3. `take_home()`. The shell's input loop calls `_zeniba.take_home()` every pass and receives the held generation once (zeniba_shell.py:889-893).
+4. The hook. The shell calls `self.home(gen)`, which runs the one `home` hook with the foreground already held (zeniba_shell.py:917-927). U02's hook (`home()`, zeniba_procman.py:114-119) records the measurement and returns False, so the shell opens the launcher and the app stays held. This is pause: U02 ships pause/resume, not stop-on-Home.
 
 While the foreground is held, what is kept:
 
@@ -48,9 +48,9 @@ While the foreground is held, what is kept:
 - Queued events, up to 8. Events posted while the foreground is held wait in the supervisor's event queue, whose depth is `EVENT_QUEUE_DEPTH = 8` (firmware/src/supervisor/mod.rs:22; the lifecycle model uses the same `EVENT_QUEUE = 8`, experiment/lifecycle/zeniba_p08.py:71). The latch case holds a real queued burst: the first event runs and presses HOME from inside its callback, then two more are posted before the shell polls the press. When the hook takes effect, one burst event has run and two wait queued (procman.py:214-216), and the queued count never exceeds 8 (procman.py:224).
 - Timers are not dispatched. The host test runs the held app for two seconds of virtual time and checks no timer callback runs (procman.py:223).
 
-`resume()` (zeniba_shell.py:863-881) gives the display back: it calls `_zeniba.resume()`, so the app runs its queued events again, and then posts `EV_RESUMED` (`0x4202`, zeniba_shell.py:103) once, so the app can redraw. The host test asserts the burst order holds across the hold: the two held events arrive after the resume, then `EV_RESUMED` last (procman.py:245-246). On the Processes screen, A calls `resume_held()` (zeniba_procman.py:141-146): if the foreground is not held it shows `Not held` and changes nothing; if `_zeniba.resume()` fails it shows `Nothing to resume`.
+`resume()` (zeniba_shell.py:929-946) gives the display back: it calls `_zeniba.resume()`, so the app runs its queued events again, and then posts `EV_RESUMED` (`0x4202`, zeniba_shell.py:125) once, so the app can redraw. The host test asserts the burst order holds across the hold: the two held events arrive after the resume, then `EV_RESUMED` last (procman.py:245-246). On the Processes screen, A calls `resume_held()` (zeniba_procman.py:141-146): if the foreground is not held it shows `Not held` and changes nothing; if `_zeniba.resume()` fails it shows `Nothing to resume`.
 
-Switching apps stops the held app and its owned worker: launching another app replaces the outgoing foreground (`REPLACED`, 4) and the supervisor stops the owned worker (`OWNER_STOPPED`, 3). An independent worker keeps running and keeps its generation across two switches; the host test asserts both halves (procman.py:265-289, `launch_foreground`, zeniba_shell.py:703).
+Switching apps stops the held app and its owned worker: launching another app replaces the outgoing foreground (`REPLACED`, 4) and the supervisor stops the owned worker (`OWNER_STOPPED`, 3). An independent worker keeps running and keeps its generation across two switches; the host test asserts both halves (procman.py:265-289, `launch_foreground`, zeniba_shell.py:753).
 
 Stop-on-Home is the fallback this task did not ship. The hook could stop the held foreground and return True instead. The host evidence meets the conditions pause needs: the queue is bounded at 8, timers stop while held, the module state and the owned worker are kept, and resume brings the same instance back with its queued events. Stop-on-Home stays the fallback if the badge shows unbounded memory growth while a foreground is held for minutes.
 
@@ -72,7 +72,7 @@ The first is the measurement the hook took when Home opened the launcher: genera
 | `sh.add_row(100, "Processes", ...)` | Registers the Processes row (zeniba_procman.py:208) |
 | `sh.add_screen("procs", ...)` | Registers the Processes screen (zeniba_procman.py:207) |
 | `sh.open_screen("procs")` | Opens the screen from the row action (zeniba_procman.py:198) |
-| `sh.open_launcher("")` | HOME or C returns to the launcher; the shell also opens it when the hook returns False (zeniba_procman.py:181, zeniba_shell.py:861) |
+| `sh.open_launcher("")` | HOME or C returns to the launcher; the shell also opens it when the hook returns False (zeniba_procman.py:181, zeniba_shell.py:927) |
 | `sh.on("home", ...)` | The one Home hook (zeniba_procman.py:209) |
 | `sh.on("notice", ...)` | Redraws the Processes screen when a notice arrives while it is shown (zeniba_procman.py:210) |
 | `sh.procs` | Reads both slots' labels, generations and owner for the screen (zeniba_procman.py:53, 61) |
@@ -80,7 +80,7 @@ The first is the measurement the hook took when Home opened the launcher: genera
 | `sh.resume()` | A resumes a held foreground (zeniba_procman.py:146) |
 | `_zeniba.phase(slot)` | The phase line and the held check (zeniba_procman.py:74, 101, 144) |
 | `_zeniba.occupant(slot)` | The generation of each slot, for display and for the stop (zeniba_procman.py:62, 134) |
-| `_zeniba.owner(slot)` | The shell fills the worker's owner generation from it; the screen shows `owned by` or `independent` (zeniba_shell.py:427, zeniba_procman.py:52) |
+| `_zeniba.owner(slot)` | The shell fills the worker's owner generation from it; the screen shows `owned by` or `independent` (zeniba_shell.py:476, zeniba_procman.py:52) |
 | `_zeniba.queued(slot)` | The `q<N>` count and the measurements (zeniba_procman.py:78, 102) |
 | `_zeniba.stats()` | The sixteen IPC counters and the last heap sample (`heap_total`, `heap_used`) in the measurements (zeniba_procman.py:97) |
 
@@ -106,7 +106,7 @@ The cases:
 - `switching apps tears down the outgoing owner; an independent worker keeps its generation` - replacing the foreground stops it (REPLACED) and its owned worker (OWNER_STOPPED); an independent worker keeps its generation across two switches.
 - `measurements: launcher-open memory and queued IPC (host figures; badge figures deferred)` - one IPC round trip, then four slow requests; after the worker is stopped while the client is held, the queued endings show on the screen, and after resume the client receives PEER_GONE (-5) for each of the four.
 - `measurements: MEASURE keeps only the last MEASURE_MAX records` - twenty measurements go in, sixteen come out, the newest sixteen generations, oldest first.
-- `Home: the hook walks no heap; it records the runtime's last heap sample (HF13)` - procman's `gc` is replaced by a fake that charges the badge's costs to the virtual clock and counts every call: `collect()` 140 ms, `mem_free()` and `mem_alloc()` 46 ms each. `_zeniba.stats()` is wrapped to return a heap sample whose peak differs from its `heap_used`. A HOME press through the shell must make no call to the fake, read `stats()` once and log no `hook of zeniba_procman took` line. The record holds exactly gen, phase, queued, ipc, free and alloc: the held phase, the queued count, the IPC counters of that `stats()`, `alloc = heap_used` and `free = heap_total - heap_used`. The console line keeps its format. The fake runtime's own `stats()` gives `heap_used`, `heap_total` and `heap_peak_used`.
+- `Home: the hook walks no heap; it records the runtime's last heap sample (HF13)` - procman's `gc` is replaced by a fake that charges the badge's costs to the virtual clock and counts every call: `mem_free()` and `mem_alloc()` 46 ms each, as measured, and `collect()` 140 ms, about the whole hook in session 2 (the badge measured 6 to 12 ms for a collection). `_zeniba.stats()` is wrapped to return a heap sample whose peak differs from its `heap_used`. A HOME press through the shell must make no call to the fake, read `stats()` once and log no `hook of zeniba_procman took` line. The record holds exactly gen, phase, queued, ipc, free and alloc: the held phase, the queued count, the IPC counters of that `stats()`, `alloc = heap_used` and `free = heap_total - heap_used`. The console line keeps its format. The fake runtime's own `stats()` gives `heap_used`, `heap_total` and `heap_peak_used`.
 - `Home: without the runtime the record holds no heap figures` - with `sh.runtime` false, `measure()` records `free` and `alloc` as 0 and an empty IPC tuple.
 
 The mutants, each of which must fail a designated check:
@@ -186,7 +186,7 @@ No badge has run this image. The table lists what the host evidence cannot answe
 | Does the latch hold its timing with core 1 running a long callback? | Open. The host build of the Rust supervisor delivers the latch, but both slots run on one thread, so a press while a core-1 callback is in flight is not exercised. |
 | Does memory stay bounded while a foreground is held for minutes? | Open. The host figures are unix-port heap numbers; badge growth over minutes is unmeasured. Stop-on-Home is the fallback if it grows without bound. |
 | Do IPC endings queue correctly on the real S01 table while held? | Open. The host stand-in for `zeniba_ipc` counts queued endings; the real table's behaviour on the badge is unmeasured. |
-| How long does the Home hook take on the badge against `HOOK_SLOW_MS = 20` (zeniba_shell.py:82)? | Session 2 measured 139 to 151 ms. Session 3 still measured 136 ms after the `gc.collect()` was gone: `gc.mem_free()`, `gc.mem_alloc()` and the heap walk in `_zeniba.stats()` took about 46 ms each. The hook now walks no heap and reads the runtime's last heap sample ([HF13](v1-hardware-fixes.md#hf13--the-home-hook-keeps-its-budget), with HF14); the hardware re-check (H5.05 without the slow-hook line, H7.07, H7.08) is pending. |
+| How long does the Home hook take on the badge against `HOOK_SLOW_MS = 20` (zeniba_shell.py:104)? | Session 2 measured 139 to 151 ms. Session 3 still measured 136 ms after the `gc.collect()` was gone: `gc.mem_free()`, `gc.mem_alloc()` and the heap walk in `_zeniba.stats()` took about 46 ms each. The hook now walks no heap and reads the runtime's last heap sample ([HF13](v1-hardware-fixes.md#hf13--the-home-hook-keeps-its-budget), with HF14); the hardware re-check (H5.05 without the slow-hook line, H7.07, H7.08) is pending. |
 | What happens to a held foreground when more than 8 events are posted? Which are dropped, and does the app survive? | Open. The host test only checks the queue stays within 8; overflow is not tested on the host either. |
 | How long passes between a Home press and the launcher drawing? | Open. The host runs on a virtual clock, so no badge delay is measured. |
 | Is the Processes screen legible on the panel? | Open for the UI01 layout. The host checks its draw calls for overlap, width and contrast ([console design](console-design.md#checks)); no badge has shown it. |

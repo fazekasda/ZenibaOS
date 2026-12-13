@@ -68,9 +68,10 @@ MUTANTS = (
        "        \"phase\": PHASE_HELD,\n")],
      "measure records the live phase",
      "zeniba_procman.py"),
-    # HF13: the Home hook must walk no heap. On the badge a gc.collect()
-    # there cost 139 to 151 ms per press in session 2, and in session 3
-    # gc.mem_free() and gc.mem_alloc() still cost about 46 ms each.
+    # HF13: the Home hook must walk no heap. In session 2 the hook took 139
+    # to 151 ms per press; in session 3, with its gc.collect() gone, it
+    # still took 136 ms, because gc.mem_free(), gc.mem_alloc() and the
+    # stats() walk cost about 46 ms each.
     ("HF13: the Home hook collects garbage",
      [("import zeniba_ui as ui\n", "import gc\n\nimport zeniba_ui as ui\n"),
       ("    m = {\n        \"gen\": gen,\n",
