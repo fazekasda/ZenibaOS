@@ -2,7 +2,7 @@
 
 Nothing on this page has been run. No hardware operation was performed for U05. Each run needs the maintainer's explicit request for that badge, a backup of its files first, and a separate evidence PR that records the board, the candidate commit and image digest, the setup, expected and observed behavior, and traces with credentials removed.
 
-The candidate's identity, digests and host evidence are in [V1 qualification](v1-qualification.md). The runs below turn its open hardware gates into recorded runs. The commands and digests here refer to the candidate image with UF2 SHA-256 `b07fa13c5916308928062b75d7ee1e07cd4ae9d487ca254d4c49eb478fed8526`. See [V1 qualification](v1-qualification.md) for its identification.
+The candidate's identity, digests and host evidence are in [V1 qualification](v1-qualification.md). The runs below turn its open hardware gates into recorded runs. Sessions 1 and 2 ran the 11 December 2026 bench image, UF2 SHA-256 `b07fa13c5916308928062b75d7ee1e07cd4ae9d487ca254d4c49eb478fed8526`; that digest is historical. The current sources build a different image. [V1 qualification](v1-qualification.md#the-candidate) names both, and every run records the digest it flashed.
 
 ## Before any run
 
@@ -11,13 +11,15 @@ The candidate's identity, digests and host evidence are in [V1 qualification](v1
    nix build .#tufty2350-v1-candidate
    sha256sum result/zenibaos-v1-candidate.uf2
    ```
-   The digest is `b07fa13c5916308928062b75d7ee1e07cd4ae9d487ca254d4c49eb478fed8526`, the same as in the [candidate table](v1-qualification.md#the-candidate). Record the digest you get.
+   Use the `.#tufty2350-v1-candidate` package. Plain `nix build` makes the LED bring-up image, `result/zenibaos.uf2`, which has no shell and no Settings pages: do not flash it for these runs. Compare the digest with the current build in the [candidate table](v1-qualification.md#current-build-host-only). At commit `951aaac6bcbe2ded03891efab2403eb92d241514`, the seven-page candidate with the System page, it is `2e14f8a54df8f47e339b426473650a365149854e0c91a2ee6174158693134699`, from a host build no badge has run. A newer commit gives another digest; record it with the commit. The 11 December bench image, `b07fa13c…`, is not what the current sources build.
+
+   `bench` (`tools/hwbench`) still pins `b07fa13c…` and refuses any other image. Before a run on a newer image, move that pin in its own change.
 2. Build the audit and record its `memory.txt` and `apps.txt`:
    ```sh
    nix build .#checks.x86_64-linux.tufty2350-v1-candidate -o v1-audit
    cat v1-audit/memory.txt v1-audit/apps.txt
    ```
-   The audit runs 36 checks and pins the three reference app digests (`APP_SHA256` in `experiment/candidate/audit.py`) and records them in `apps.txt`. The audit also checks that the P08 gate modules are still frozen in the image, so the repeat below can run on it.
+   On the current build the audit runs 57 checks (36 on the 11 December bench image). Check that every check line in `v1-audit/report.txt` reads `ok` and that its `image sha256` line matches step 1. It pins the three reference app digests (`APP_SHA256` in `experiment/candidate/audit.py`) and records them in `apps.txt`. The audit also checks that the P08 gate modules are still frozen in the image, so the repeat below can run on it.
 3. Back up the badge as in [board services](board-services.md#1-back-up-the-badge), then record the private volume with `bench record` as in [the lifecycle gate](lifecycle-gate.md#bench-procedure). `record` writes `root-before.txt`, copies every root entry and reads each copy back, and once complete it refuses to run again.
 4. Flash: hold HOME (BOOT), press RESET and copy `result/zenibaos-v1-candidate.uf2` to the `RP2350` drive. The candidate boots the shell directly; the `COLD BOOT` screen belongs to the P08 image's own `main.py` and does not appear here.
 5. On a badge that last ran stock 3.x firmware, open Storage and recovery (launcher row 910), choose Format settings volume and confirm. The candidate leaves a stock LittleFS volume [unmounted](storage.md#boot-mount), and the confirmation screen erases only after three presses of B, as described in [the launcher](launcher.md#screens). Until the format, Boot apps reports `Not saved` and `bench install` has no volume to write. After this format, the owner's stock files come back from the board backup taken in step 3 ([board services](board-services.md#1-back-up-the-badge)), reflashed with the stock firmware, not through `bench restore`, which would stop at its `root-before.txt` comparison. Record that the format was done.

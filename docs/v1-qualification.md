@@ -6,7 +6,47 @@ No hardware operation was performed for U05 itself. Every result below comes fro
 
 ## The candidate
 
-The candidate is identified by its UF2 SHA-256 below. It was rebuilt on 11 December 2026 from commit `281a457`, which adds the hardware fixes HF1 to HF9 from the bench sessions ([hardware fixes](v1-hardware-fixes.md)); the audit records the image digest, and it matches the value below.
+`nix build .#tufty2350-v1-candidate` builds the candidate as `result/zenibaos-v1-candidate.uf2`. Plain `nix build` does not: the default package is the LED bring-up image, `result/zenibaos.uf2`, with no MicroPython, shell or Settings pages. The candidate's board name ends in `(ZenibaOS V1 candidate)`, and its version string is `bw-1.29.0-gc-zenibaos-v1-candidate`.
+
+The UF2 SHA-256 identifies the build, and a change to the frozen sources changes it. Two digests matter:
+
+- **the current build** below, which a host built and audited and no badge has run;
+- **the bench image of 11 December 2026**, which sessions 1 and 2 ran. Its table further down is historical and its digest no longer comes out of the current sources.
+
+To check a build, run:
+
+```sh
+nix build .#tufty2350-v1-candidate
+sha256sum result/zenibaos-v1-candidate.uf2
+nix build .#checks.x86_64-linux.tufty2350-v1-candidate -o v1-audit
+grep 'image sha256' v1-audit/report.txt
+```
+
+The digest `sha256sum` prints and the one the audit records must match each other and the current build's row. A different digest means different sources: name the commit with the digest wherever you record it.
+
+### Current build (host only)
+
+Built and audited on the host on 13 December 2026 from commit `951aaac6bcbe2ded03891efab2403eb92d241514` (`v1/SET10-system`, PR #58). It has all seven Settings pages (Wi-Fi, Display, Power, Date & time, Profile, Boot apps and System). No badge has run it, and nothing below about a bench session applies to it.
+
+| Item | Value |
+| --- | --- |
+| Package | `tufty2350-v1-candidate` |
+| UF2 sha256 | `2e14f8a54df8f47e339b426473650a365149854e0c91a2ee6174158693134699` |
+| UF2 size | 3,362,816 bytes |
+| Board name string | `Pimoroni Tufty 2350 (ZenibaOS V1 candidate)` |
+| `zeniba_shell.py` sha256 | `b660f5869ce81324756588be92bf0980acb8322b0585e16399dc069e3fa8fe85` |
+| U01 base image sha256 | `d12965ae645072118c0ce70b77aa255898f86d507db3a3b4d225b1260fb23589` |
+| Frozen settings modules | `zeniba_prefs`, `zeniba_wifi_page`, `zeniba_display`, `zeniba_power_page`, `zeniba_time_page`, `zeniba_profile`, `zeniba_system`, with `zeniba_device` and `zeniba_keyboard` |
+| Reference app `apps/clock/main.py` sha256 | `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20` |
+| Reference app `apps/minutely/app.json` sha256 | `c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e` |
+| Reference app `apps/minutely/worker.py` sha256 | `bbf000f32a01fb0b568fbba94eff17700c275165da6485914cb186b21341252c` |
+| Image audit | 57 checks, ok |
+
+The bench tool still pins the 11 December image (`IMAGES` in `tools/hwbench/phases.py`) and refuses any other. A bench run on the current build first needs that pin moved, in its own change.
+
+### Bench image, 11 December 2026 (historical)
+
+This is the image sessions [1](evidence/v1-hw-session-1.md) and [2](evidence/v1-hw-session-2.md) ran. It was rebuilt on 11 December 2026 from commit `281a457`, which adds the hardware fixes HF1 to HF9 from the bench sessions ([hardware fixes](v1-hardware-fixes.md)); its audit recorded the image digest, and it matched the value below. It predates UI01 and SET10 and has no System page.
 
 | Item | Value |
 | --- | --- |
@@ -102,7 +142,7 @@ Each of the ten mutants fails its designated check, so all ten `ok   mutant` lin
 
 ## Image audit
 
-`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py) (36 checks), which passes for this image. The audit inspects the built ELF and UF2 without running them and covers:
+`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py). On the current build it runs 57 checks and passes. The 11 December run on the bench image ran 36 checks. The audit inspects the built ELF and UF2 without running them and covers:
 
 - identity: the board name and version string;
 - layout: the S02 layout tool on the candidate and the U01, U02, U03 and U04 images, firmware growth of at most 96 KiB and at least 384 KiB left free in the firmware partition ([size budget](size-budget.md));
@@ -111,6 +151,8 @@ Each of the ten mutants fails its designated check, so all ten `ok   mutant` lin
 - the candidate's growth over U01 is the U02, U03 and U04 images' growth added up, within a slack of 256 bytes, so it adds nothing they do not;
 - the reference apps the bench installs: each Python file compiles, the worker's `app.json` names its entry and service, and their sha256 digests are pinned;
 - glyph coverage: every character the shell and the extensions draw, and every package and manifest name the S04 fixture uses, is a letter, a digit or a glyph of the clockface font.
+
+The figures below are the 11 December bench image's. The current build's are in [size budget](size-budget.md) (+88,676 B over U01 and 416,136 B free at `951aaac`).
 
 | Quantity | U01 | Candidate | Change |
 | --- | --- | --- | --- |
