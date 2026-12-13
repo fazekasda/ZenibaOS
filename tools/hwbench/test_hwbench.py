@@ -324,7 +324,8 @@ class RunnerTest(unittest.TestCase):
         boot.assert_not_called()
 
     def test_flash_needs_the_mux(self):
-        _quiet(["mux", "stop"])
+        self.assertEqual(_quiet(["mux", "stop"])[0], 0)
+        self.assertFalse(hwbench.mux_alive(self.session))
         ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
         with mock.patch.object(phases, "image_path", return_value=Path("x.uf2")):
             with self.assertRaises(phases.StepError) as e:

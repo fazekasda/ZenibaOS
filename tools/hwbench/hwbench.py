@@ -165,6 +165,14 @@ def mux_stop(session):
         pid = mux_pid(path)
         if pid:
             os.kill(pid, signal.SIGTERM)
+    # The stop reply precedes socket cleanup. Wait until a subsequent
+    # status or flash command will no longer see the old mux as live.
+    deadline = time.monotonic() + 5.0
+    while mux_alive(path):
+        if time.monotonic() >= deadline:
+            print("mux did not stop within 5 seconds", file=sys.stderr)
+            return 1
+        time.sleep(0.02)
     print("mux stopped")
     return 0
 
