@@ -191,6 +191,7 @@
               openssl
               dosfstools
               ffmpeg
+              v4l-utils
               glib
             ];
           };

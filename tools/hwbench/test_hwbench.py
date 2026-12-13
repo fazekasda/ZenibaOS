@@ -663,5 +663,32 @@ class StepActionTest(unittest.TestCase):
                 self._scan(Path(tmp), broken=(broken,))
 
 
+class SnapshotTests(unittest.TestCase):
+    def test_camera_controls(self):
+        for model, enabled, tuned in (("HD Pro Webcam C920", "1", True),
+                                      ("HD Pro Webcam C920", "0", False),
+                                      ("Other", "1", False)):
+            with self.subTest(model=model, enabled=enabled), tempfile.TemporaryDirectory() as tmp:
+                ctx = mock.Mock(path=Path(tmp))
+                with (mock.patch.dict(os.environ, HWBENCH_TUNE=enabled),
+                      mock.patch.object(phases, "CAMERA", tmp),
+                      mock.patch.object(phases.shutil, "which", return_value="available"),
+                      mock.patch.object(Path, "is_file", return_value=True),
+                      mock.patch.object(Path, "read_text", return_value=model),
+                      mock.patch.object(phases.time, "sleep"),
+                      mock.patch.object(phases.subprocess, "Popen") as start,
+                      mock.patch.object(phases.subprocess, "run") as controls):
+                    proc = start.return_value.__enter__.return_value
+                    proc.poll.side_effect = [None, 0] if tuned else [0]
+                    proc.returncode = 0
+                    (ctx.path / "frame.jpg").touch()
+                    phases.snapshot(ctx, "frame")
+                    ctx.session.attach.assert_called_once()
+                    self.assertEqual(controls.call_count, 2 if tuned else 0)
+                    if tuned:
+                        self.assertIn("focus_absolute=100", controls.call_args.args[0][-1])
+                        self.assertIn("exposure_time_absolute=156", controls.call_args.args[0][-1])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,10 @@ nix develop .#bench        # python3, mpremote, picotool, openssl
 python3 -m unittest discover -s tools/hwbench -v
 ```
 
+## Bench camera
+
+The bench shell includes `v4l2-ctl`. On the Logitech HD Pro Webcam C920, `hw photo` sets manual focus 100, exposure 156 (15.6 ms), gain 48 and white balance 5600 K after streaming starts. These values suit the current distance to the badge. Set `HWBENCH_TUNE=0` to leave camera controls alone. Other models use their existing settings.
+
 ## Modules
 
 Every module is a flat file in this directory. Tests are `test_<module>.py` next to it and use `unittest` only. No test touches real hardware, the network or files outside a temporary directory.
