@@ -18,6 +18,8 @@ that each freeze a part of the same extensions:
     ones given here are frozen, and no other module of ours is;
   * no function changed size and none was added (empty allowlist), and
     static SRAM is U01's;
+  * HF15: tinyusb's CDC interface carries the 2048-byte TX FIFO, so the
+    boot log survives until the host opens the USB console;
   * the candidate's growth over U01 is the U02, U03 and U04 images' growth
     added up, within SLACK bytes, so it adds nothing they do not;
   * the reference apps the bench installs: each Python file compiles, the
@@ -71,6 +73,9 @@ FREE_MIN = 384 * 1024
 # Alignment and the frozen string pool differ a little once the five
 # modules share one image; anything larger means other code changed.
 SLACK = 256
+# HF15: tinyusb's _cdcd_itf with the 2048-byte CDC TX FIFO P04 sets in the
+# board header (the 256-byte default gives 604 bytes).
+CDC_ITF_BYTES = 604 + 2048 - 256
 
 
 def size_budget(grow, free):
@@ -263,6 +268,9 @@ def main():
                "growth %+d is the U02, U03 and U04 growth added up (%+d), within %d bytes"
                % (grow, sum(parts), SLACK))
     expect(static == static_u01, "static SRAM unchanged from U01 (%+d)" % (static - static_u01))
+    expect(mine.get("_cdcd_itf") == CDC_ITF_BYTES,
+           "HF15: _cdcd_itf is %r bytes, %d with a 2048-byte CDC TX FIFO that keeps the boot log "
+           "until the host opens the console" % (mine.get("_cdcd_itf"), CDC_ITF_BYTES))
 
     # ---- the reference apps ----
     app_lines = []

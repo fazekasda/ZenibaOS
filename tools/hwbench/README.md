@@ -113,7 +113,7 @@ H7.06 switches the hotspot off and on with `nmcli connection down|up zeniba-benc
 ### Things the first session learned
 
 - Each image enumerates under its own USB name (stock `Pimoroni_..._MicroPython_<serial>`, board test `Raspberry_Pi_Pico_<SERIAL>` in upper case, candidate `..._ZenibaOS_V1_candida_<serial>`), so the mux matches the serial number only.
-- Boot output written before the host reopens the port after a reset is lost. Steps that need a boot line wait for a later one, or ask the badge again (the board test's `diag`).
+- The MicroPython images from P04 on, the candidate included, keep up to 2 KiB of console output written before the host reopens the port after a reset, enough for the candidate's boot log of about 1.2 KiB ([HF15](../../docs/v1-hardware-fixes.md#hf15--boot-lines-survive-until-the-host-opens-the-usb-console)). Before HF15 they kept 256 bytes and lost or reordered the rest, as the stock image still does. The board test image is unchanged. Steps that need a boot line from those images wait for a later one, or ask the badge again (the board test's `diag`).
 - In the candidate's USB disk mode the serial port stays up beside the drive. After an eject the badge resets 250 ms later, and `eject()` waits for the port to drop and return and for a shell boot line.
 - Ctrl-C at the console stops the candidate's shell. A soft reset (Ctrl-D) runs it again and keeps the always-on timer; a hard reset restarts that timer at 2021.
 - The shell prints `foreground clock launched` before the app's `start()` has returned. A step that needs the app running must also watch for `failed to start` for a moment: `fail_on` and `settle` in `phases.py`.

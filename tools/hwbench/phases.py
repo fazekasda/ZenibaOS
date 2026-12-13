@@ -823,9 +823,10 @@ def h5_truncate_clock(ctx):
     got = badge_sha256(b, "/system/apps/clock/main.py")
     if got != hashlib.sha256(half).hexdigest():
         raise StepError("the truncated clock on the badge has sha256 %s" % got)
-    # The eject has already restarted the badge, but the console drops what it
-    # prints before the host opens the port, and the failure is among that. A
-    # soft reset boots the shell again with the port open.
+    # The eject has already restarted the badge. Images before HF15 dropped what
+    # it printed before the host opened the port, and the failure was among
+    # that. A soft reset boots the shell again with the port open, so the step
+    # sees the failure on every image.
     b.soft_reset()
     return {"truncated_bytes": len(half), "of": len(src)}
 
@@ -1776,7 +1777,8 @@ def _worker_latest(ctx):
     latest, starts = got
     data = {"worker_latest": latest, "worker_starts_ms": starts, "clocks": clocks}
     # HF2. The boot's own line, "clock copied-from-pcf85063a", is printed
-    # before the host can reopen the port; clock_sync() returns its value.
+    # before the host can reopen the port, and images before HF15 lost it;
+    # clock_sync() returns its value.
     if clocks["sync"] != "copied-from-pcf85063a" or int(clocks["aon"][:4]) < 2025 \
             or abs(clocks["aon_minus_rtc_s"]) > 1:
         raise StepError("the always-on timer was not set from the PCF85063A at boot: %r" % clocks)
