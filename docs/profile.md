@@ -2,7 +2,7 @@
 
 SET08 adds the Profile page to Settings: the wearer's name, organization, a contact line and a name for the badge. It also adds an opt-in switch that lets running apps read these fields. Everything stays on the badge. Sharing with apps is off until the wearer turns it on.
 
-The page is [`zeniba_profile.py`](../experiment/setup/zeniba_profile.py), frozen into the U03 image and the candidate. `zeniba_prefs` attaches it on an ordinary boot as page 50, between Set clock (Date & time once SET09B lands) and Boot apps. Recovery and USB disk mode never run it.
+The page is [`zeniba_profile.py`](../experiment/setup/zeniba_profile.py), frozen into the U03 image and the candidate. `zeniba_prefs` attaches it on an ordinary boot as page 50, between Date & time and Boot apps (after Set clock in an image without the Date & time page). Recovery and USB disk mode never run it.
 
 No badge has shown it. Everything below comes from the host fixture, the preview and the image audits.
 

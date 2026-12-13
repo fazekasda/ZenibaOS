@@ -5,8 +5,8 @@
 #            and zeniba_files, U04's zeniba_netapi and zeniba_power, and
 #            what zeniba_prefs brings in: SET06's zeniba_wifi_page with the
 #            SET02 zeniba_keyboard, SET01's zeniba_display and
-#            zeniba_device, SET07's zeniba_power_page and SET08's
-#            zeniba_profile. The
+#            zeniba_device, SET07's zeniba_power_page, SET09B's
+#            zeniba_time_page and SET08's zeniba_profile. The
 #            sources are the ones the per-task images freeze, unchanged.
 #            The reference apps are not frozen: a wearer installs them from
 #            apps/ over USB, so the check records their digests instead.
@@ -48,6 +48,7 @@ let
     ../setup/zeniba_display.py
     ../setup/zeniba_wifi_page.py
     ../setup/zeniba_power_page.py
+    ../setup/zeniba_time_page.py
     ../setup/zeniba_profile.py
     ../setup/zeniba_keyboard.py
     ../setup/zeniba_device.py
@@ -75,7 +76,7 @@ let
       # The shell is U01's, byte for byte.
       cmp tufty2350/modules/zeniba/zeniba_shell.py ${../launcher/zeniba_shell.py}
       cmp tufty2350/modules/zeniba/zeniba_ui.py ${../launcher/zeniba_ui.py}
-      for m in zeniba_wifi_page zeniba_keyboard zeniba_procman zeniba_prefs zeniba_files zeniba_netapi zeniba_power zeniba_display zeniba_device zeniba_power_page zeniba_profile; do
+      for m in zeniba_wifi_page zeniba_keyboard zeniba_procman zeniba_prefs zeniba_files zeniba_netapi zeniba_power zeniba_display zeniba_device zeniba_power_page zeniba_time_page zeniba_profile; do
         test ! -e tufty2350/modules/zeniba/$m.py
       done
       install -m644 ${../setup/zeniba_wifi_page.py} tufty2350/modules/zeniba/zeniba_wifi_page.py
@@ -88,6 +89,7 @@ let
       install -m644 ${../refapps/zeniba_netapi.py} tufty2350/modules/zeniba/zeniba_netapi.py
       install -m644 ${../refapps/zeniba_power.py} tufty2350/modules/zeniba/zeniba_power.py
       install -m644 ${../setup/zeniba_power_page.py} tufty2350/modules/zeniba/zeniba_power_page.py
+      install -m644 ${../setup/zeniba_time_page.py} tufty2350/modules/zeniba/zeniba_time_page.py
       install -m644 ${../setup/zeniba_profile.py} tufty2350/modules/zeniba/zeniba_profile.py
     '';
     installPhase =
@@ -139,6 +141,7 @@ let
       ../storage/test/gen_layout.py
       ../../firmware/storage/zeniba_layout.h
       ../setup/zeniba_power_page.py
+      ../setup/zeniba_time_page.py
       ../setup/zeniba_profile.py
     ];
   };
@@ -157,7 +160,7 @@ let
     cp experiment/procman/zeniba_procman.py experiment/setup/zeniba_prefs.py experiment/setup/zeniba_files.py \
       experiment/setup/zeniba_display.py experiment/setup/zeniba_device.py \
       experiment/refapps/zeniba_netapi.py experiment/refapps/zeniba_power.py "$src/"
-    cp experiment/setup/zeniba_power_page.py experiment/setup/zeniba_profile.py "$src/"
+    cp experiment/setup/zeniba_power_page.py experiment/setup/zeniba_time_page.py experiment/setup/zeniba_profile.py "$src/"
     # The reference apps, for the fixture to install and for mutants.
     mkdir -p "$src/apps/clock" "$src/apps/minutely"
     cp apps/clock/main.py "$src/apps/clock/"
@@ -274,6 +277,18 @@ let
     "power-usb"
     "power-saved"
     "power-no-wifi"
+    "date-time"
+    "date-time-offset"
+    "date-time-12h"
+    "date-time-auto"
+    "date-time-wait"
+    "time-sync-asking"
+    "time-sync-answer"
+    "time-sync-done"
+    "time-sync-large"
+    "time-sync-failed"
+    "clock-local"
+    "clock-local-12h"
     "profile"
     "profile-share"
   ];

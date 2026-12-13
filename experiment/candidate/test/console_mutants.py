@@ -116,4 +116,12 @@ MUTANTS = (
      [("        b.text(8, 36, \"%02d:%02d\"", "        b.text(2, 36, \"%02d:%02d\"")],
      "is centred",
      "apps/clock/main.py"),
+    ("a large network time change looks like any answer",
+     [("ui.KEY if big else ui.SOFT", "ui.SOFT")],
+     "a large change is marked",
+     "zeniba_time_page.py"),
+    ("an automatic answer outlives a Wi-Fi reconnect",
+     [("        if not ok:\n            return \"the link changed.\"\n", "")],
+     "a reconnect during the query: nothing written",
+     "zeniba_time_page.py"),
 )

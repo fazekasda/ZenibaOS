@@ -1,6 +1,6 @@
 # Network time (SET09A)
 
-The [network service](network-service.md) can ask a time server for the current UTC time. Task SET09A adds one SNTP query for system code. It does not set a clock, write the RTC, choose a server or start by itself, and it has no user interface. SET09B will start the query from a settings screen and decide what to do with the answer.
+The [network service](network-service.md) can ask a time server for the current UTC time. Task SET09A adds one SNTP query for system code. It does not set a clock, write the RTC, choose a server or start by itself, and it has no user interface. SET09B's [Date & time page](date-time.md) starts the query for Sync now and for auto sync, and decides what to do with the answer.
 
 **The answer is not authenticated.** SNTP has no signature. The checks below stop a sender who cannot see the request, but anyone on the path can return any time they like, for example the access point, the DNS server or the time server. Read [Using the result](#using-the-result) before setting a clock from it.
 

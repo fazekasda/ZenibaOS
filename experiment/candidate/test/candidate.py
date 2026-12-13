@@ -20,13 +20,13 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, RUNNING, UP, WIFI, WK
 # <src> later: shellkit.boot() imports the names in EXTRA fresh, before that.
 TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
 # What zeniba_prefs brings in: SET06's Wi-Fi page and the keyboard it
-# imports, SET01's Display page and device file, SET07's Power page, SET08's
-# Profile page.
+# imports, SET01's Display page and device file, SET07's Power page,
+# SET09B's Date & time page and SET08's Profile page.
 LIBS = ("zeniba_wifi_page", "zeniba_keyboard", "zeniba_display", "zeniba_device", "zeniba_power_page",
-        "zeniba_profile")
+        "zeniba_time_page", "zeniba_profile")
 # The pages, which attach as extensions, in zeniba_prefs.PAGES order.
-PAGES = ("zeniba_display", "zeniba_wifi_page", "zeniba_power_page", "zeniba_profile")
-SETTINGS = ("Wi-Fi", "Display", "Power", "Set clock", "Profile", "Boot apps")  # rows of the Settings menu
+PAGES = ("zeniba_display", "zeniba_wifi_page", "zeniba_power_page", "zeniba_time_page", "zeniba_profile")
+SETTINGS = ("Wi-Fi", "Display", "Power", "Date & time", "Profile", "Boot apps")  # rows of the Settings menu
 shellkit.EXTRA = shellkit.EXTRA + ("zeniba_wifiscan",) + TASK_MODULES + LIBS
 
 SRC = sys.argv[1]
@@ -296,7 +296,7 @@ def case_coexist():
         refused = True
     check(refused and len(sh.hooks["home"]) == 1, "a second home claimant is refused")
     owners = sorted((mode, v[1]) for mode, v in sh.screens.items())
-    check(owners == [("autolight", "zeniba_power_page"), ("blank", "zeniba_power"), ("bootapps", "zeniba_prefs"),
+    check(owners == [("autolight", "zeniba_power_page"), ("blank", "zeniba_power"), ("bootapps", "zeniba_prefs"), ("datetime", "zeniba_time_page"),
                      ("display", "zeniba_display"), ("displevel", "zeniba_display"),
                      ("disppick", "zeniba_display"), ("dispreset", "zeniba_display"), ("files", "zeniba_files"),
                      ("filesdel", "zeniba_files"), ("power", "zeniba_power_page"), ("procs", "zeniba_procman"),
@@ -304,15 +304,15 @@ def case_coexist():
                      ("profileshare", "zeniba_profile"),
                      ("setclock", "zeniba_prefs"),
                      ("settings", "zeniba_prefs"),
-                     ("sleep", "zeniba_power"), ("wifi", "zeniba_wifi_page"), ("wifiask", "zeniba_wifi_page"),
-                     ("wifijoin", "zeniba_wifi_page"), ("wifikb", "zeniba_wifi_page"),
+                     ("sleep", "zeniba_power"), ("timesync", "zeniba_time_page"), ("wifi", "zeniba_wifi_page"),
+                     ("wifiask", "zeniba_wifi_page"), ("wifijoin", "zeniba_wifi_page"), ("wifikb", "zeniba_wifi_page"),
                      ("wifinet", "zeniba_wifi_page"), ("wifipick", "zeniba_wifi_page"),
                      ("wifiprof", "zeniba_wifi_page"), ("wifiscan", "zeniba_wifi_page")],
           "each screen has one owner (%r)" % (owners,))
     steps = sorted(owner for fn, owner in sh.hooks["step"])
     check(steps == ["zeniba_display", "zeniba_netapi", "zeniba_power", "zeniba_power_page", "zeniba_profile",
-                    "zeniba_wifi_page"],
-          "step hooks: display, netapi, power, the power and profile pages and the Wi-Fi page (%r)" % (steps,))
+                    "zeniba_time_page", "zeniba_wifi_page"],
+          "step hooks: display, netapi, power, the power, profile, time and Wi-Fi pages (%r)" % (steps,))
 
 
 # Every call of the supervisor's stop: (slot, gen, expected), expected
@@ -831,6 +831,88 @@ def case_power_states():
     h.down()
 
 
+def case_local_time():
+    h.case("time: the installed clock shows local time, and again after Sleep with a new generation (SET09B)")
+    files = dict(BASE)
+    files["apps/clock/main.py"] = REF["apps/clock/main.py"]
+    volume(files, selection=("clock", "ticker"), wifi=WIFI)
+    shell()
+    import zeniba_time_page as tp
+
+    tp.PREFS.save(off=120, h24=False)
+    sh = shell(base=(2026, 12, 9, 22, 30, 0))
+    import zeniba_power
+
+    zeniba_power._sleep = lambda ms: None
+    run(sh, 1500)
+    gen = sh.procs[FG].gen
+    frames = [f[2] for f in board._state["frames"] if isinstance(f[1], tuple) and f[1][0] == FG]
+    text = " ".join(frames[-1]) if frames else ""
+    check("12:30" in text and "AM" in text and "2026-12-10" in text and "UTC+02:00" in text,
+          "the installed clock shows local time, 12:30 AM the next day (%r)" % (text,))
+    press(sh, HOME)
+    check(select(sh, "Sleep"), "Sleep listed")
+    press(sh, A)
+    check(sh.mode == "sleep" and sh.svc is None, "Sleep")
+    press(sh, A)
+    t0 = z._ticks_ms()
+    run(sh, 1500)
+    frames = [f[2] for f in board._state["frames"] if f[0] >= t0 and isinstance(f[1], tuple) and f[1][0] == FG]
+    text = " ".join(frames[-1]) if frames else ""
+    check(sh.procs[FG] is not None and sh.procs[FG].gen != gen and "UTC+02:00" in text and "AM" in text,
+          "after the wake the new clock shows local time (%r)" % (text,))
+    h.down()
+
+
+def case_two_handovers():
+    h.case("time and profile: both guest modules and both events reach the clock, and again after Sleep (SET08, SET09B)")
+    files = dict(BASE)
+    files["apps/clock/main.py"] = REF["apps/clock/main.py"]
+    volume(files, selection=("clock", "ticker"), wifi=WIFI)
+    shell()
+    import zeniba_profile as zpr
+    import zeniba_time_page as tp
+
+    tp.PREFS.save(off=120, h24=False)
+    zpr.PREFS.save(n="Ada Example", d="badge-7", s=True)
+    sh = shell(base=(2026, 12, 9, 22, 30, 0))
+    import zeniba_power
+
+    zeniba_power._sleep = lambda ms: None
+    posts = []
+    real = z.post
+
+    def spy(slot, gen, kind, arg):
+        posts.append((slot, gen, kind))
+        return real(slot, gen, kind, arg)
+
+    z.post = spy
+    try:
+        for when in ("at boot", "after Sleep"):
+            t0 = z._ticks_ms()
+            if when != "at boot":
+                press(sh, HOME)
+                check(select(sh, "Sleep"), "Sleep listed")
+                del posts[:]
+                press(sh, A)
+                press(sh, A)
+            run(sh, 1500)
+            gen = sh.procs[FG].gen
+            mods = z.modules(FG)
+            fg = sorted(k for s, g, k in posts if s == FG and g == gen and k in (0x4210, 0x4220))
+            check(mods.get("zeniba_time") is not None and mods.get("zeniba_wearer") is not None
+                  and mods["zeniba_time"].label() == "UTC+02:00" and mods["zeniba_wearer"].get("name") == "Ada Example",
+                  "%s the clock holds zeniba_time and zeniba_wearer" % when)
+            check(fg == [0x4210, 0x4220], "%s one EV_LOCALTIME and one EV_WEARER for this generation (%r)" % (when, posts))
+            frames = [f[2] for f in board._state["frames"] if f[0] >= t0 and isinstance(f[1], tuple) and f[1][0] == FG]
+            text = " ".join(frames[-1]) if frames else ""
+            check("12:30" in text and "AM" in text and "UTC+02:00" in text,
+                  "%s the clock draws local time beside the profile (%r)" % (when, text))
+    finally:
+        z.post = real
+    h.down()
+
+
 def case_profile():
     h.case("profile: the snapshot beside zeniba_net, new copies after Sleep, gone when sharing ends (SET08)")
     volume(BASE, selection=("clock", "ticker"), wifi=WIFI)
@@ -866,6 +948,7 @@ def case_profile():
 
 
 case_attach()
+case_local_time()
 case_coexist()
 case_wearer_level()
 try:
@@ -877,6 +960,7 @@ case_routing()
 case_delete_running()
 case_clock_after_hard_reset()
 case_power_states()
+case_two_handovers()
 case_profile()
 sh = workflow_install()
 sh = workflow_home_stop(sh)

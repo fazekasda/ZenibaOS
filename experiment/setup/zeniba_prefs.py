@@ -13,7 +13,10 @@
 #                Package.id. An unchanged choice writes nothing.
 #   "Set clock"  year, month, day, hour, minute and second, checked here
 #                and then set with _zeniba_board.rtc_set(). An impossible
-#                date or time never reaches the RTC.
+#                date or time never reaches the RTC. SET09B's Date & time
+#                page (zeniba_time_page) replaces the row and opens the same
+#                editor in local time; the row stays only in an image
+#                without that page or when the page fails to attach.
 #
 # Every other page is a frozen module of its own that calls add_page() from
 # its attach(shell): the modules named in PAGES, which attach() below has the
@@ -285,6 +288,47 @@ def time_text(t):
     return "%04d-%02d-%02d %02d:%02d:%02d" % tuple(t[:6])
 
 
+# Time helpers (SET09B). The RTC holds UTC. These move between a time tuple
+# and seconds since 2000-01-01 00:00:00, so an offset is plain arithmetic
+# and rolls over days, months and years.
+
+def days(y, m, d):
+    """Days from 2000-01-01 to y-m-d, for y in 2000-2099."""
+    n = (y - 2000) * 365 + (y - 1997) // 4 + d - 1
+    for i in range(1, m):
+        n += month_days(y, i)
+    return n
+
+
+def seconds(t):
+    """(year, month, day, hour, minute, second, ...) to seconds since 2000."""
+    return days(t[0], t[1], t[2]) * 86400 + t[3] * 3600 + t[4] * 60 + t[5]
+
+
+def civil(s):
+    """Seconds since 2000 to (year, month, day, hour, minute, second,
+    weekday), weekday 0 = Sunday as rtc() gives it. s may be negative."""
+    d, r = divmod(s, 86400)
+    wd = (d + 6) % 7  # 2000-01-01 was a Saturday
+    y = 2000
+    while d < 0:
+        y -= 1
+        d += 366 if _leap(y) else 365
+    while d >= (366 if _leap(y) else 365):
+        d -= 366 if _leap(y) else 365
+        y += 1
+    m = 1
+    while d >= month_days(y, m):
+        d -= month_days(y, m)
+        m += 1
+    return (y, m, d + 1, r // 3600, r // 60 % 60, r % 60, wd)
+
+
+def shift(t, minutes):
+    """The time tuple t moved by minutes, across any rollover."""
+    return civil(seconds(t) + minutes * 60)
+
+
 def set_clock(board, t):
     """Sets the RTC to t (year, month, day, hour, minute, second) with
     rtc_set("YYYY-MM-DD HH:MM:SS"). Returns None, or why nothing was set.
@@ -303,18 +347,26 @@ def set_clock(board, t):
 class ClockScreen:
     """The six fields of the RTC time. UP/DOWN change the field under the
     cursor, A moves right and on the seconds sets the clock, B moves left
-    and on the year goes back to Settings. HOME leaves without setting."""
+    and on the year goes back to Settings. HOME leaves without setting.
+    With an offset (SET09B) the fields are local time, off minutes ahead of
+    the UTC the RTC holds; B on the year calls leave(sh), and done(sh) runs
+    after a successful set."""
 
     def __init__(self):
         self.t = [2026, 1, 1, 0, 0, 0]
         self.cur = 0
         self.message = ""
         self.good = False  # message reports a success
+        self.off = 0
+        self.leave = back
+        self.done = None
 
-    def open(self, board):
+    def open(self, board, off=0, leave=back, done=None):
+        self.off, self.leave, self.done = off, leave, done
         try:
             st, now = board.rtc()
-            self.t = list(now[:6]) if st == 0 and valid_time(tuple(now[:6])) else [2026, 1, 1, 0, 0, 0]
+            ok = st == 0 and valid_time(tuple(now[:6]))
+            self.t = list(shift(now, off)[:6]) if ok else [2026, 1, 1, 0, 0, 0]
         except Exception:  # noqa: BLE001 - a fresh default is fine to edit
             self.t = [2026, 1, 1, 0, 0, 0]
         self.cur = 0
@@ -356,17 +408,23 @@ class ClockScreen:
             if self.cur < 5:
                 self.cur += 1
                 return
-            why = set_clock(sh.board, tuple(self.t))
+            t = tuple(self.t)
+            if self.off and valid_time(t):
+                # Local to UTC; a result outside 2000-2099 is refused below.
+                t = shift(t, -self.off)[:6]
+            why = set_clock(sh.board, t)
             self.good = why is None
             if self.good:
                 self.message = "Clock set to %s." % time_text(self.t)
-                sh.log("clock set to " + time_text(self.t))
+                sh.log("clock set to %s UTC" % time_text(t))
+                if self.done is not None:
+                    self.done(sh)
             else:
                 self.message = why
                 sh.log("clock not set: " + why)
         elif keys & B:
             if self.cur == 0:
-                return back(sh)
+                return self.leave(sh)
             self.cur -= 1
 
 
@@ -428,7 +486,9 @@ def attach(sh):
     sh.add_screen(MODE_BOOT, _BOOT)
     sh.add_screen(MODE_CLOCK, _CLOCK)
     sh.add_row(ROW_SETTINGS, "Settings", _open_menu, _menu_detail)
-    add_page(sh, ORDER_CLOCK, "Set clock", _open_clock, _clock_detail)
     add_page(sh, ORDER_BOOT, "Boot apps", _open_boot, _boot_detail)
     # Last: the shell forgets that this module is attaching.
     attach_pages(sh)
+    if "zeniba_time_page" not in sh.extensions:
+        # No Date & time page: the UTC editor keeps the clock settable.
+        add_page(sh, ORDER_CLOCK, "Set clock", _open_clock, _clock_detail)

@@ -113,7 +113,7 @@ The 13 steps of the [V1 bench](v1-bench.md#the-wearer-workflow-on-a-badge), in t
 | H5.11 | manual | Reset with C held | Recovery, nothing started, no radio, no extension attached |
 | H5.12 | auto | Disk mode, copy the intact `main.py` back, eject | Digest matches |
 | H5.13 | auto | Reset | The repaired clock boots as the default and draws the time |
-| H5.14 | manual | Settings, Set clock: one hour later, then set | `clock set to ...`; the PCF85063A and the always-on timer both hold the new time (HF2). The host then sets the right time through `rtc_set()` |
+| H5.14 | manual | Settings, Date & time, Set manually: one hour later, then set | `clock set to ...`; the PCF85063A and the always-on timer both hold the new time (HF2). The host then sets the right time through `rtc_set()` |
 
 Gates: U05's integrated workflow, and the U01, U02, U03, U04 and S04 to S06 items it exercises: the shell frozen on the rp2 port, a real USB copy and eject, HTTPS with `/system/ca.der` and the set clock, the Processes and Files screens on the panel, real stop and delete times.
 

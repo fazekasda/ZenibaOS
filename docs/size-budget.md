@@ -40,7 +40,16 @@ SET08's Profile page, measured on `main` at `a84aa29` (the merge of #53, the sam
 | U03 | +62,496 B | 1,654,836 B | 442,316 B | +5,396 B |
 | Candidate | +67,428 B | 1,659,768 B | 437,384 B | +5,380 B |
 
-The measured 62,048 B leaves 3,488 B under the old 64 KiB limit. The rest of this section is projection. The remaining settings pages (Date & time, Profile, System) and the guest API are projected to bring the candidate's growth over U01 to about 81 to 94 KB. That is an estimate, not a build. Even read as KiB, 94 is under 96 KiB, so the new limit gives the projection a margin of a few KB, not an open allowance.
+The measured 62,048 B leaves 3,488 B under the old 64 KiB limit. Before Date & time and Profile were built, the remaining settings pages (Date & time, Profile, System) and the guest API were projected to bring the candidate's growth over U01 to about 81 to 94 KB.
+
+SET09B's Date & time page, measured on the merge of `main` at `fc3cf90` (Wi-Fi, Power and Profile pages) into `v1/SET09B-clock`, 13 December 2026. All four pages are in one image:
+
+| Image | Growth over U01 | Firmware use | Free | Over `main` |
+| --- | --- | --- | --- | --- |
+| U03 | +73,732 B | 1,666,072 B | 431,080 B | +11,236 B |
+| Candidate | +78,672 B | 1,671,012 B | 426,140 B | +11,244 B |
+
+"Over `main`" is against the Profile figures above; after them, `fc3cf90` changed no firmware source. That leaves 19,632 B under 96 KiB for System (SET10) and the guest API. This is a margin, not an open allowance.
 
 ## Why the free-space floor
 
