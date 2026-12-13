@@ -2,7 +2,7 @@
 
 ZenibaOS is an experimental Rust firmware project for the Pimoroni Tufty 2350. Its goal is to run a Python foreground app and an independent wireless worker, with apps and assets installed over USB mass storage. Badger 2350 and Blinky 2350 are later targets.
 
-The default build is still the LED bring-up image: the Pico SDK initializes a rear LED and calls a Rust entry point that blinks it once per second. The V1 software is built as a series of images on the pinned Tufty 3.1.1 MicroPython build. The last of them, the V1 candidate, adds a Rust supervisor for one foreground app and one worker, per-app module caches, HTTPS for workers, a firmware launcher, USB disk mode for installing apps, saved Wi-Fi settings and on-screen recovery. No badge has run the candidate yet. [V1 qualification](docs/v1-qualification.md) identifies it and lists what still needs a badge.
+The default build is the V1 candidate, the last of the series of images built on the pinned Tufty 3.1.1 MicroPython build. It adds a Rust supervisor for one foreground app and one worker, per-app module caches, HTTPS for workers, a firmware launcher, USB disk mode for installing apps, saved Wi-Fi settings and on-screen recovery. The LED bring-up image, in which the Pico SDK initializes a rear LED and calls a Rust entry point that blinks it once per second, stays available as `tufty2350` and `tufty2350-led`. Retail badges have run the candidate in bench sessions 1 to 3. [V1 qualification](docs/v1-qualification.md) identifies the current build and lists the open hardware gates.
 
 ## Build for Tufty
 
@@ -13,9 +13,9 @@ nix build
 nix flake check
 ```
 
-The build produces `result/zenibaos.uf2` and `result/zenibaos.elf`. Enter the pinned development environment with `nix develop`. Building and inspecting the image requires no connected badge.
+The build produces the V1 candidate as `result/zenibaos-v1-candidate.uf2` and `result/zenibaos-v1-candidate.elf`. Enter the pinned development environment with `nix develop`. Building and inspecting the image requires no connected badge.
 
-`nix build .#tufty2350-v1-candidate` builds the V1 candidate. To write apps for it, start with the [app author guide](docs/author-guide.md).
+`nix build .#tufty2350` or `.#tufty2350-led` builds the LED bring-up image as `result/zenibaos.uf2`. To write apps for the candidate, start with the [app author guide](docs/author-guide.md).
 
 Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build on S03; U01 builds on S05; U02, U03 and U04 each add one extension to U01; the candidate also builds on U01 and carries every extension:
 

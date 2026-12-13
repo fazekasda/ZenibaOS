@@ -77,7 +77,7 @@
             inherit pkgs rust reference;
             variant = "p05";
           };
-          # Task P02. A separate bench image. The default package stays the LED build.
+          # Task P02. A separate bench image.
           boardServices = import ./experiment/board-services { inherit pkgs reference; };
           # Task P07. The P04 image plus the network service.
           networkService = import ./experiment/network-service { inherit pkgs experiment; };
@@ -199,8 +199,12 @@
     in
     {
       packages = perSystem (system: {
-        default = project.${system}.firmware;
+        # The default build is the V1 candidate, the same image as
+        # tufty2350-v1-candidate. The LED bring-up image stays reachable as
+        # tufty2350 and as the alias tufty2350-led.
+        default = project.${system}.candidate.image;
         tufty2350 = project.${system}.firmware;
+        tufty2350-led = project.${system}.firmware;
         tufty2350-reference = project.${system}.reference;
         tufty2350-p04-experiment = project.${system}.experiment;
         tufty2350-p05-experiment = project.${system}.experimentP05;

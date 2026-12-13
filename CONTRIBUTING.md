@@ -4,13 +4,13 @@ ZenibaOS targets the Pimoroni Tufty 2350 first. The [project brief](docs/project
 
 ## Development environment
 
-Use Nix with `nix-command` and `flakes` enabled. The flake exposes a Linux development shell, a Tufty firmware package and artifact checks. Both the shell and the package use the locked Pico SDK, Arm compiler and Rust toolchain. Cargo targets the Cortex-M33 hard-float ABI for the LED image and the soft-float ABI for the MicroPython experiment.
+Use Nix with `nix-command` and `flakes` enabled. The flake exposes a Linux development shell, the Tufty firmware packages and artifact checks. The default package is the V1 candidate; the LED bring-up image is `tufty2350`, also aliased as `tufty2350-led`. Both the shell and the packages use the locked Pico SDK, Arm compiler and Rust toolchain. Cargo targets the Cortex-M33 hard-float ABI for the LED image and the soft-float ABI for the MicroPython experiment.
 
 From the repository root, build and inspect the default package:
 
 ```sh
 nix build
-nix develop -c picotool info -a result/zenibaos.uf2
+nix develop -c picotool info -a result/zenibaos-v1-candidate.uf2
 nix flake check
 ```
 
