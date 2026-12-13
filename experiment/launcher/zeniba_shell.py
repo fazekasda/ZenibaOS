@@ -26,7 +26,8 @@
 # runtime. A foreground that is missing, fails to start, raises or exits
 # returns the display to the built-in launcher with the reason; an
 # independent worker keeps running. Home holds the foreground (P08 latch)
-# and opens the launcher; launching another app replaces it.
+# and opens the launcher; launching another app replaces it, while A on the
+# held app's own launcher row resumes that held instance instead.
 #
 # The launcher lists zeniba_packages.scan() with each package's role and
 # display compatibility. A launch re-resolves the package with find() and
@@ -946,6 +947,18 @@ class Shell:
         self.note("resumed", gen=self.fg_gen)
         return True
 
+    def resume_row(self):
+        """A on the launcher row of the foreground Home holds (the RESUME
+        key): resume() brings that held instance back -- the same
+        generation, its queued events first and then EV_RESUMED -- while
+        the worker and every other row stay as they are. Returns True when
+        the hold ended."""
+        if self.resume():
+            self.say("")
+            return True
+        self.say("Nothing to resume")
+        return False
+
     # ---- extensions ----
 
     def attach_extensions(self, names=EXTENSIONS):
@@ -1465,18 +1478,31 @@ class Shell:
 
     def launcher_keys(self, item):
         """What A, B and C do for the selected row. B is dim while a worker
-        holds the slot: the shell would refuse it."""
+        holds the slot: the shell would refuse it. A reads RESUME on the row
+        of the foreground Home holds: A there resumes that held instance
+        instead of launching a new one."""
         p = item.pkg
         out = []
         if p is None:
             out.append(("A", "SELECT"))
         else:
             if p.can("foreground"):
-                out.append(("A", "OPEN"))
+                out.append(("A", "RESUME") if self.held_row(item) else ("A", "OPEN"))
             if p.can("worker"):
                 out.append(("B", "BUSY", False) if self.wk_gen else ("B", "WORKER"))
         out.append(("C", "RESCAN"))
         return out
+
+    def held_row(self, item):
+        """True when item is the row of the foreground the supervisor holds:
+        its package is the held one, its Proc is still the supervisor's
+        occupant and the phase is HELD. A on such a row resumes that held
+        instance (resume_row()) instead of launching a new one; every other
+        row keeps OPEN."""
+        p = self.procs[FG]
+        return (self.runtime and p is not None and p.pkg_id is not None
+                and item.pkg is not None and item.pkg.id == p.pkg_id
+                and self.z.occupant(FG) == p.gen and self.z.phase(FG) == PHASE_HELD)
 
     def launcher_key(self, keys):
         n = len(self.items)
@@ -1492,6 +1518,8 @@ class Shell:
                 return self.run_row(it, keys)
             if self.deleting:
                 self.say("Busy; try again")
+            elif keys & A and self.held_row(it):
+                self.resume_row()
             else:
                 self.launch(it.pkg, "foreground" if keys & A else "worker")
         self.dirty = True
