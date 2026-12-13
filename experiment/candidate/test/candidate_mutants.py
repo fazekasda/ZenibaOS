@@ -117,4 +117,14 @@ MUTANTS = (
        "    if p is None or not sh.runtime or HAND[\"ver\"] == VER[0]:\n")],
      "after the wake the new clock shows local time",
      "zeniba_time_page.py"),
+    ("the local time hand-over posts no event",
+     [("    rc = sh.z.post(FG, p.gen, EV_LOCALTIME, 0)\n", "    rc = 0\n")],
+     "after Sleep one EV_LOCALTIME and one EV_WEARER for this generation",
+     "zeniba_time_page.py"),
+    # SET08 with U02 and U04 attached.
+    ("a new generation keeps the old facade",
+     [("        if st is None or st[0] != p.gen:\n", "        if st is None:\n"),
+      ("            HAND[slot] = None\n            continue\n", "            continue\n")],
+     "after Sleep the new apps get zeniba_wearer",
+     "zeniba_profile.py"),
 )

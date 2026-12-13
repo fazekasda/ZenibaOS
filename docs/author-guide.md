@@ -64,6 +64,7 @@ The IPC callbacks are covered in [Services between apps](#services-between-apps-
 | `0x4E10` | `EV_NET` | A worker that uses the network | `0`. The `zeniba_net` facade is in the instance's module cache |
 | `0x4E01` | `EV_READABLE` | A worker that uses the network | Transfer identity; the facade decodes it with `end_id()` |
 | `0x4E02` | `EV_END` | A worker that uses the network | Transfer identity; the facade decodes the result with `end_code()` |
+| `0x4220` | `EV_WEARER` | Foreground and worker, only while the wearer shares the profile | `1`: the `zeniba_wearer` snapshot is new or changed. `0`: the wearer stopped sharing ([The wearer's profile](#the-wearers-profile-zeniba_wearer)) |
 
 HOME is the shell's event and is never delivered to an app.
 
@@ -85,6 +86,8 @@ Anything else raises `ImportError`. An app never sees frozen modules, `sys.modul
 The built-ins an app uses are `_zeniba` (timers, operations, package files), `_zeniba_board` (display and RTC, foreground only) and `zeniba_ipc` (requests and services, see [Services between apps](#services-between-apps-zeniba_ipc)).
 
 `zeniba_net` is not a built-in module. The system puts the network facade into the worker's module cache before the first event, and the worker imports `zeniba_net` inside the `0x4E10` event ([The network (workers)](#the-network-workers) covers the network API).
+
+`zeniba_wearer` is not a built-in module either. While the wearer shares the profile, the system puts a read-only snapshot into each running app's module cache and posts `EV_WEARER` (`0x4220`). Without sharing, importing it raises `ImportError` ([The wearer's profile](#the-wearers-profile-zeniba_wearer)).
 
 ### Local time (`zeniba_time`)
 
@@ -358,6 +361,25 @@ Every transfer ends exactly once with one terminal code:
 Codes 14 to 16 send no event, because the owner either caused the end or no longer exists. Every other code sends exactly one `EV_END`.
 
 HTTPS validates the server's chain against the trust anchor `/system/ca.der`, a DER certificate of at most 4,096 bytes that the shell reads when the network starts. The response must carry one `Content-Length` value (repeated headers must agree), on HTTP/1.0 or HTTP/1.1, or `Transfer-Encoding: chunked` alone on an HTTP/1.1 status line; any other transfer coding, both headers together, or neither header ends the transfer with code 10 (`protocol`). Wi-Fi comes from `wifi.json` on the same drive; with no `wifi.json` the shell still creates the network service with the link off. The badge clock must read 2025 or later, or a transfer ends with code 1 and sends nothing. Wi-Fi comes back by itself after an outage: the service rejoins the network. A transfer that ended is never retried: the service sends each request at most once and never resends, follows a redirect or reopens a transfer after a failure, so any retry is the app's decision. The facade is a cooperative interface, not an isolation boundary. [Network service](network-service.md) and [reference apps](reference-apps.md) cover the rest.
+
+## The wearer's profile (zeniba_wearer)
+
+The wearer can type a name, an organization, a contact line and a device name on the [Profile page](profile.md). Apps get them only if the wearer turns on Share with apps, which is off by default. Then the foreground and the worker each get their own read-only snapshot as `zeniba_wearer`, followed by `EV_WEARER` (`0x4220`, argument 1). A change brings `EV_WEARER` with 1 again. When the wearer turns sharing off or the profile is reset, the snapshot is emptied and `EV_WEARER` comes with 0.
+
+```python
+def on_event(ctx, kind, arg):
+    if kind == 0x4220:  # EV_WEARER
+        import zeniba_wearer as w
+        name = w.get("name") if w.shared() else ""
+```
+
+| Call | Result |
+| --- | --- |
+| `shared()` | `True` while the wearer shares the profile |
+| `get(field)` | `"name"`, `"org"`, `"contact"` or `"device"`: the text, or `""` |
+| `profile()` | A new dict of the four fields, `{}` while not shared |
+
+The snapshot cannot change the settings, and what an app does to its copy reaches no other app. The wearer is told that an app may keep what it read, so an app should drop the text it shows or holds when `EV_WEARER` comes with 0. [Profile, "For app authors"](profile.md#for-app-authors-zeniba_wearer) has the details.
 
 ## When an app fails
 

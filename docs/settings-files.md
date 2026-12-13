@@ -47,7 +47,7 @@ def attach(sh):
 | 20 | Display | `zeniba_display` |
 | 30 | Power | `zeniba_power_page` ([power settings](power-settings.md)) |
 | 40 | Date & time; Set clock only without that page | `zeniba_time_page` ([date and time](date-time.md)); `zeniba_prefs` |
-| 50 | Profile | `zeniba_profile` (reserved) |
+| 50 | Profile | `zeniba_profile` ([profile](profile.md)) |
 | 60 | Boot apps | `zeniba_prefs` |
 | 90 | System | `zeniba_system` (reserved) |
 

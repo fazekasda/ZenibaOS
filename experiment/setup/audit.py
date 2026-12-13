@@ -33,7 +33,8 @@ TAG = "u03"
 NAME = "zenibaos-u03-settings"
 BOARD = b"Pimoroni Tufty 2350 (ZenibaOS U03 settings)"
 FROZEN = ("zeniba_wifi_page.py", "zeniba_keyboard.py", "zeniba_prefs.py", "zeniba_files.py", "zeniba_display.py",
-          "zeniba_device.py", "zeniba_shell.py", "zeniba_ui.py", "zeniba_power_page.py", "zeniba_time_page.py")
+          "zeniba_device.py", "zeniba_shell.py", "zeniba_ui.py", "zeniba_power_page.py", "zeniba_time_page.py",
+          "zeniba_profile.py")
 # Functions allowed to differ in size from U01. Must stay empty.
 ALLOW = ()
 # Firmware size budget (docs/size-budget.md): what this image may add over

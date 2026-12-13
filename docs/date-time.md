@@ -188,24 +188,26 @@ It raises `OSError` or `ValueError` like `zeniba_device.Section.reset()`, with t
 
 ### Results
 
-From a run on the build host, 13 December 2026, on `v1/SET09B-clock` after merging `main` at `a84aa29` (the Wi-Fi page, #53). `nix build` and `nix flake check` passed.
+From a run on the build host, 13 December 2026, on `v1/SET09B-clock` after merging `main` at `fc3cf90` (the Wi-Fi page, #53, and the Profile page, #57). `nix build` and `nix flake check` passed.
 
 ```text
 setup-host-tests, timepage: 177 checks, mutants: 60 passed of 60
-setup-host-tests, wifi, setup, display, keyboard, power: 443, 168, 154, 104, 143 checks; 30, 23, 38, 26, 32 mutants
-candidate-host-tests:       162 checks, mutants: 24 passed of 24
-console:                    386 checks, mutants: 28 passed of 28
+setup-host-tests, wifi, setup, display, keyboard, power, profile: 443, 168, 154, 104, 143, 141 checks; 30, 23, 38, 26, 32, 24 mutants
+candidate-host-tests:       176 checks, mutants: 26 passed of 26
+console:                    393 checks, mutants: 28 passed of 28
 refapps-host-tests:         101 checks, mutants: 26 passed of 26
 ```
 
 | Image | Audit | Firmware partition use | Change from U01 | Static SRAM | Image SHA-256 |
 | --- | --- | --- | --- | --- | --- |
-| U03 settings | 33 checks, ok | 1,660,740 B | +68,400 B | unchanged | `39b9806844c099e3ceae90fa9bbfad13cc6070e4e1a7e288e35234384704e975` |
-| V1 candidate | 53 checks, ok | 1,665,664 B | +73,324 B | unchanged | `5b9cca5fe4094f857a3c5cae1ecabe8f2d86a1c0c5d3a07b4d831b04e1266edb` |
+| U03 settings | 35 checks, ok | 1,666,072 B | +73,732 B | unchanged | `95c71f75d59a6efd18d7b5f1c77e0c280107ec7524af47104bdc7d45ec7674dc` |
+| V1 candidate | 55 checks, ok | 1,671,012 B | +78,672 B | unchanged | `072d5cc58ec73a667396cff65c154ecb982097d2f1b138d9437c7083cbd2df02` |
 
-The page adds 11,300 B to U03 and 11,276 B to the candidate over `main` with the Wi-Fi and Power pages ([size budget](size-budget.md)). The audits were not relaxed: no function changed size or was added, the candidate's growth is the sum of the task images', and the clock's pinned digest is now `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20`. The refapps mutant that removes the clock's `EV_RESUMED` redraw was updated to the new line.
+The page adds 11,236 B to U03 and 11,244 B to the candidate over `main` with the Wi-Fi, Power and Profile pages ([size budget](size-budget.md)). The audits were not relaxed: no function changed size or was added, the candidate's growth is the sum of the task images', and the clock's pinned digest is now `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20`. The refapps mutant that removes the clock's `EV_RESUMED` redraw was updated to the new line.
 
-The report-size check passed: setup-host-tests holds 391,666 B and candidate-host-tests 184,600 B, against its 1 MiB budget. `ci/results.sh export host-tests` verified and stored all 22 reports with the 2 MiB limit unchanged. The largest settings report, `ci-report-setup-host-tests`, holds 442,616 B.
+The report-size check passed: setup-host-tests holds 433,869 B and candidate-host-tests 201,345 B, against its 1 MiB budget. `ci/results.sh export host-tests` verified and stored all 22 reports with the 2 MiB limit unchanged. The setup report, `ci-report-setup-host-tests`, holds 490,672 B.
+
+[`candidate.py`](../experiment/candidate/test/candidate.py) also checks that the Date & time and Profile hand-overs coexist. The clock gets `zeniba_time` and `zeniba_wearer`, and exactly one `EV_LOCALTIME` and one `EV_WEARER` for its generation. It checks this at boot and again after Sleep, and the clock draws local time in both. Its mutant drops the `EV_LOCALTIME` post.
 
 ## What still needs a badge
 

@@ -33,16 +33,23 @@ Both pages together, measured on the merge of `main` at `6237248` into #53 (the 
 
 That is 36,964 B of candidate growth over `main` at `5a5fec9`: the two increments above plus about 1,000 B from the Wi-Fi review fixes.
 
-The measured 62,048 B leaves 3,488 B under the old 64 KiB limit. Before Date & time was built, the remaining settings pages (Date & time, Profile, System) and the guest API were projected to bring the candidate's growth over U01 to about 81 to 94 KB.
+SET08's Profile page, measured on `main` at `a84aa29` (the merge of #53, the same firmware sources as the row above) with `zeniba_profile` added:
 
-SET09B's Date & time page, measured on the merge of `main` at `a84aa29` (the Wi-Fi and Power pages) into `v1/SET09B-clock`, 13 December 2026. All three pages are in one image:
+| Image | Growth over U01 | Firmware use | Free | Over `main` |
+| --- | --- | --- | --- | --- |
+| U03 | +62,496 B | 1,654,836 B | 442,316 B | +5,396 B |
+| Candidate | +67,428 B | 1,659,768 B | 437,384 B | +5,380 B |
 
-| Image | Growth over U01 | Firmware use | Free |
-| --- | --- | --- | --- |
-| U03 | +68,400 B | 1,660,740 B | 436,412 B |
-| Candidate | +73,324 B | 1,665,664 B | 431,488 B |
+The measured 62,048 B leaves 3,488 B under the old 64 KiB limit. Before Date & time and Profile were built, the remaining settings pages (Date & time, Profile, System) and the guest API were projected to bring the candidate's growth over U01 to about 81 to 94 KB.
 
-The page adds 11,300 B to U03 and 11,276 B to the candidate over the figures above. The `a84aa29` merge changed only test tooling after them. That leaves 24,980 B under 96 KiB for Profile (SET08), System (SET10) and the guest API. Against the old projection of 81 to 94 KB in all, those three would take about 8 to 21 KB more. That is an estimate, not a build, and at the high end it leaves only a few KB. It is not an open allowance.
+SET09B's Date & time page, measured on the merge of `main` at `fc3cf90` (Wi-Fi, Power and Profile pages) into `v1/SET09B-clock`, 13 December 2026. All four pages are in one image:
+
+| Image | Growth over U01 | Firmware use | Free | Over `main` |
+| --- | --- | --- | --- | --- |
+| U03 | +73,732 B | 1,666,072 B | 431,080 B | +11,236 B |
+| Candidate | +78,672 B | 1,671,012 B | 426,140 B | +11,244 B |
+
+"Over `main`" is against the Profile figures above; after them, `fc3cf90` changed no firmware source. That leaves 19,632 B under 96 KiB for System (SET10) and the guest API. This is a margin, not an open allowance.
 
 ## Why the free-space floor
 

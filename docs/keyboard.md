@@ -1,6 +1,6 @@
 # On-screen keyboard (SET02)
 
-[`zeniba_keyboard.py`](../experiment/setup/zeniba_keyboard.py) lets the wearer type short text with the five buttons: a network name, a Wi-Fi key, a badge name. It is a library for shell screens. It adds no launcher row, no extension and no network code. The [Wi-Fi page](wifi-settings.md) (SET06) is its first user and freezes it into the U03 image and the candidate. Personalization will use it too.
+[`zeniba_keyboard.py`](../experiment/setup/zeniba_keyboard.py) lets the wearer type short text with the five buttons: a network name, a Wi-Fi key, a badge name. It is a library for shell screens. It adds no launcher row, no extension and no network code. The [Wi-Fi page](wifi-settings.md) (SET06) is its first user and freezes it into the U03 image and the candidate. The [Profile page](profile.md) (SET08) uses it for the wearer's name, organization, contact and device name.
 
 No badge has shown it. Everything below comes from the host fixture and the preview, which use the shell, `zeniba_ui` and the badge's C font.
 
