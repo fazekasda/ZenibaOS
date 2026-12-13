@@ -264,7 +264,7 @@ def on_event(ctx, kind, arg):
         ipc.request("minutely", "next", cb, 60000)
 ```
 
-Running the worker and this client needs `wifi.json` naming the network, `/system/ca.der` holding a certificate for the URL's server, and a set clock, because a clock before 2025 ends every transfer with code 1; set it with the Set clock row (row 210, [settings files](settings-files.md)). The host fixture shows the worker's behavior; no badge has run it. See [reference apps and power states](reference-apps.md) for the full description.
+Running the worker and this client needs `wifi.json` naming the network, `/system/ca.der` holding a certificate for the URL's server, and a set clock, because a clock before 2025 ends every transfer with code 1; set it in Settings, Date & time, with Set manually or Sync now ([date and time](date-time.md)). The host fixture shows the worker's behavior; no badge has run it. See [reference apps and power states](reference-apps.md) for the full description.
 
 ## Services between apps (zeniba_ipc)
 

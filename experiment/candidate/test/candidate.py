@@ -19,10 +19,14 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, RUNNING, UP, WIFI, WK
 # The boot unmounts the host root, so the shell cannot import a module from
 # <src> later: shellkit.boot() imports the names in EXTRA fresh, before that.
 TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
-# What zeniba_prefs brings in (SET01, SET07, SET09B).
-LIBS = ("zeniba_display", "zeniba_device", "zeniba_power_page", "zeniba_time_page")
-SETTINGS = ("Display", "Boot apps", "Date & time", "Power")  # rows of the Settings menu
-shellkit.EXTRA = shellkit.EXTRA + TASK_MODULES + LIBS
+# What zeniba_prefs brings in: SET06's Wi-Fi page and the keyboard it
+# imports, SET01's Display page and device file, SET07's Power page and
+# SET09B's Date & time page.
+LIBS = ("zeniba_wifi_page", "zeniba_keyboard", "zeniba_display", "zeniba_device", "zeniba_power_page", "zeniba_time_page")
+# The pages, which attach as extensions, in zeniba_prefs.PAGES order.
+PAGES = ("zeniba_display", "zeniba_wifi_page", "zeniba_power_page", "zeniba_time_page")
+SETTINGS = ("Wi-Fi", "Display", "Power", "Date & time", "Boot apps")  # rows of the Settings menu
+shellkit.EXTRA = shellkit.EXTRA + ("zeniba_wifiscan",) + TASK_MODULES + LIBS
 
 SRC = sys.argv[1]
 STOPPED, REQUESTED = 2, 1
@@ -47,6 +51,90 @@ RANGES = {"zeniba_procman": (100, 199), "zeniba_prefs": (200, 299), "zeniba_file
           "zeniba_netapi": (300, 399), "zeniba_power": (300, 399), None: (900, 910)}
 
 
+# ---- SET06: the radio a Wi-Fi scan and a join meet ----
+# The scan stand-in: a scan runs SCAN["ms"] on the virtual clock and hears
+# AIR_ROWS. WLAN reports the current port's link, the way CYW43 does.
+AIR_ROWS = [(b"lab-net", -48, True, 6), (b"cafe-open", -61, False, 1), (b"home-net", -70, True, 11)]
+SCAN = {"token": 0, "active": False, "at": 0, "ms": 1500, "starts": 0, "cancels": 0}
+PORT = [None]
+_BasePort = dev.Port
+
+
+class _Port(_BasePort):
+    def __init__(self):
+        _BasePort.__init__(self)
+        PORT[0] = self
+
+    def rssi(self):
+        return -50 if self.joined is not None else None
+
+    def ip(self):
+        return "192.168.4.20"
+
+
+class _WLAN:
+    def __init__(self, iface):
+        pass
+
+    def active(self, on=None):
+        port = PORT[0]
+        return None if on is not None else port is not None and port.joined is not None
+
+    def status(self, what=None):
+        port = PORT[0]
+        if port is None or port.joined is None:
+            return 0
+        return 3 if port.link_up() else 1
+
+
+class _Network:
+    STA_IF = 0
+    WLAN = _WLAN
+
+
+def _scan_start(timeout_ms):
+    if SCAN["active"]:
+        raise OSError(16)
+    SCAN["token"] += 1
+    SCAN.update(active=True, at=z._ticks_ms())
+    SCAN["starts"] += 1
+    return SCAN["token"]
+
+
+def _scan_poll(token):
+    if token != SCAN["token"]:
+        raise ValueError("token")
+    if not SCAN["active"]:
+        return _zeniba_net.SCAN_ECANCELLED
+    if z._ticks_ms() - SCAN["at"] < SCAN["ms"]:
+        return None
+    return len(AIR_ROWS)
+
+
+def _scan_results(token):
+    if token != SCAN["token"] or not SCAN["active"]:
+        raise ValueError("token")
+    SCAN["active"] = False
+    return list(AIR_ROWS), 0
+
+
+def _scan_cancel(token):
+    if token == SCAN["token"] and SCAN["active"]:
+        SCAN["active"] = False
+        SCAN["cancels"] += 1
+
+
+import _zeniba_net  # noqa: E402
+
+sys.modules["network"] = _Network()
+dev.Port = _Port
+_zeniba_net.scan_active = lambda: SCAN["active"]
+_zeniba_net.scan_start = _scan_start
+_zeniba_net.scan_poll = _scan_poll
+_zeniba_net.scan_results = _scan_results
+_zeniba_net.scan_cancel = _scan_cancel
+
+
 def stage(name):
     """A step of the workflow. Unlike h.case() it keeps the flash, so the
     next step starts from what this one left."""
@@ -57,8 +145,9 @@ def case_attach():
     h.case("attach: all five extensions attach in EXTENSIONS order; rows in order")
     volume(BASE, selection=("clock", None))
     sh = shell()
-    check([e for e in sh.extensions if e not in LIBS] == list(TASK_MODULES)
-          and "zeniba_display" in sh.extensions and "zeniba_power_page" in sh.extensions, "all five extensions attached (%r)" % (sh.extensions,))
+    check([e for e in sh.extensions if e not in PAGES] == list(TASK_MODULES)
+          and [e for e in sh.extensions if e in PAGES] == list(PAGES),
+          "all five extensions attached, and the three pages (%r)" % (sh.extensions,))
     labels = [r[2] for r in sh.rows]
     check(labels == ROWS, "rows in order (%r)" % (labels,))
     check(sh.mode == "app" and z.phase(FG) == RUNNING, "the saved clock runs with every extension attached")
@@ -212,10 +301,15 @@ def case_coexist():
                      ("filesdel", "zeniba_files"), ("power", "zeniba_power_page"), ("procs", "zeniba_procman"),
                      ("setclock", "zeniba_prefs"),
                      ("settings", "zeniba_prefs"),
-                     ("sleep", "zeniba_power"), ("timesync", "zeniba_time_page")], "each screen has one owner (%r)" % (owners,))
+                     ("sleep", "zeniba_power"), ("timesync", "zeniba_time_page"), ("wifi", "zeniba_wifi_page"),
+                     ("wifiask", "zeniba_wifi_page"), ("wifijoin", "zeniba_wifi_page"), ("wifikb", "zeniba_wifi_page"),
+                     ("wifinet", "zeniba_wifi_page"), ("wifipick", "zeniba_wifi_page"),
+                     ("wifiprof", "zeniba_wifi_page"), ("wifiscan", "zeniba_wifi_page")],
+          "each screen has one owner (%r)" % (owners,))
     steps = sorted(owner for fn, owner in sh.hooks["step"])
-    check(steps == ["zeniba_display", "zeniba_netapi", "zeniba_power", "zeniba_power_page", "zeniba_time_page"],
-          "step hooks: display, netapi, power, the power page and the time page (%r)" % (steps,))
+    check(steps == ["zeniba_display", "zeniba_netapi", "zeniba_power", "zeniba_power_page", "zeniba_time_page",
+                    "zeniba_wifi_page"],
+          "step hooks: display, netapi, power, the power, time and Wi-Fi pages (%r)" % (steps,))
 
 
 # Every call of the supervisor's stop: (slot, gen, expected), expected
@@ -283,6 +377,103 @@ def open_row(sh, label):
         return check(shellkit.open_setting(sh, label), "Settings lists %r" % label)
     check(select(sh, label), "launcher lists %r" % label)
     press(sh, A)
+
+
+def wifi_row(sh, label):
+    """Selects the row of the Wi-Fi screen in front whose label starts with
+    label."""
+    scr = sh.screens[sh.mode][0] if sh.mode in sh.screens else None
+    labels = [r[1] for r in scr.rows(sh)] if hasattr(scr, "rows") else []
+    hit = [i for i, l in enumerate(labels) if l.startswith(label)]
+    check(hit, "%s lists %r (%r)" % (sh.mode, label, labels))
+    if not hit:
+        return
+    for _ in range((hit[0] - scr.sel) % len(labels)):
+        press(sh, DOWN)
+
+
+def sleep_and_wake(sh):
+    import zeniba_power
+
+    zeniba_power._sleep = lambda ms: None
+    press(sh, HOME) if sh.mode == "app" else sh.open_launcher("")
+    check(select(sh, "Sleep"), "Sleep listed")
+    press(sh, A)
+    check(sh.mode == "sleep" and sh.svc is None, "asleep, the network off")
+    press(sh, A)
+    run(sh, 1000)
+
+
+def case_wifi():
+    h.case("wifi: the page beside every extension; Sleep ends a join-once and wipes a typed password (SET06)")
+    volume(BASE, selection=("clock", None), wifi=shellkit.WIFI)
+    SCAN.update(token=0, active=False, ms=1500, starts=0, cancels=0)
+    sh = shell()
+    # Dim after 15 s and off after 30 s, so the idle times can act.
+    sys.modules["zeniba_display"].PREFS.save(level=128, dim=15, off=30)
+    sh = shell()
+    run(sh, 1000)
+    # The boot imports the modules fresh: these are the shell's.
+    W, P = sys.modules["zeniba_wifi"], sys.modules["zeniba_wifi_page"]
+    open_row(sh, "Wi-Fi")
+    check(sh.mode == "wifi" and W.status()["link"] == "up", "Settings opens Wi-Fi, on lab-net (%r)" % (sh.mode,))
+    if sh.mode != "wifi":
+        # A mutant broke the way there; the cases after this one name it.
+        h.down()
+        return
+    # A slow scan keeps the panel lit through the Display page's idle times.
+    SCAN["ms"] = 20000
+    wifi_row(sh, "Join a network")
+    press(sh, A)
+    check(sh.mode == "wifiscan" and SCAN["active"], "a scan runs")
+    run(sh, 16000)
+    check(board._state["backlight"] == 128 and not sh.blanked, "no dim while scanning (%r)"
+          % (board._state["backlight"],))
+    run(sh, 4500)
+    check(P.SCAN.phase == "done", "the scan finishes (%r)" % (P.SCAN.phase,))
+    # Join once cafe-open, then Sleep: the wake rejoins the saved lab-net.
+    wifi_row(sh, "cafe-open")
+    press(sh, A)
+    check(sh.mode == "wifinet", "cafe-open: join choices")
+    press(sh, A)
+    check(sh.mode == "wifiask", "Join once: asks before leaving lab-net")
+    press(sh, A)
+    run(sh, 600)
+    st = W.status()
+    check(st["ssid"] == "cafe-open" and st["source"] == "once" and st["selected"] == "lab-net",
+          "on cafe-open once, lab-net still the choice (%r)" % (st,))
+    sleep_and_wake(sh)
+    run(sh, 600)
+    st = W.status()
+    check(st["ssid"] == "lab-net" and st["link"] == "up" and PORT[0].ssid == "lab-net",
+          "after Sleep the badge is back on lab-net (%r)" % (st,))
+    check(SCAN["cancels"] == 0 and not SCAN["active"], "no scan left behind (%r)" % (SCAN,))
+    # A password half typed on the hidden keyboard, then Sleep: the
+    # keyboard and the flow are gone.
+    SCAN["ms"] = 1500
+    open_row(sh, "Wi-Fi")
+    wifi_row(sh, "Join a network")
+    press(sh, A)
+    run(sh, 1600)
+    wifi_row(sh, "home-net")
+    press(sh, A)
+    press(sh, A)  # Join once
+    k = P.KB.kb
+    check(sh.mode == "wifikb" and k is not None and k.hidden and P.FLOW[0] is not None,
+          "home-net: the password keyboard, hidden, for a join in progress (%r)" % (k,))
+    press(sh, B)
+    press(sh, B)
+    drawn = [o[3] for o in board._state["shown"] if o[0] == "text"]
+    check(k._n == 2 and "**" in drawn and not [t for t in drawn if "aa" in t],
+          "a password half typed, drawn masked (%r)" % (drawn[:4],))
+    sleep_and_wake(sh)
+    check(k._n == 0 and bytes(k._buf) == bytes(len(k._buf)) and P.KB.kb is None and P.FLOW[0] is None,
+          "Sleep wiped the password keyboard and dropped the flow")
+    open_row(sh, "Wi-Fi")
+    check(sh.mode == "wifi" and P.KB.kb is None, "Wi-Fi opens fresh on its page (%r)" % (sh.mode,))
+    secret = [l for l in sh.logged.lines if "synthetic-key-1" in l or "cafe-open" in l or "lab-net" in l]
+    check(not secret, "no SSID or key in the log (%r)" % (secret,))
+    h.down()
 
 
 def host_write(files):
@@ -674,6 +865,11 @@ case_attach()
 case_local_time()
 case_coexist()
 case_wearer_level()
+try:
+    case_wifi()
+except Exception as e:  # noqa: BLE001 - a mutant that breaks the way there must not hide the later cases
+    check(False, "the Wi-Fi case ran to its end (%r)" % (e,))
+    h.down()
 case_routing()
 case_delete_running()
 case_clock_after_hard_reset()

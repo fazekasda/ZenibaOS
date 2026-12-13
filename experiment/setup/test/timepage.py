@@ -623,20 +623,20 @@ def case_auto():
     run(sh, 6000)
     check(len(net.asked) == 1, "one query on the saved network (%r)" % (net.asked,))
     run(sh, 1000)
-    check(abs(rtc_s() - net.true_s()) <= 1 and section()["sum"] == 30, "+30 s applied, counted (%r)" % (section(),))
+    check(abs(rtc_s() - net.true_s()) <= 1 and section()["sum"] == 31, "+30 s applied, counted with a second for the save (%r)" % (section(),))
     check(section()["last"] > 0 and "Auto sync: +30 s" in tp().SYNC.note, "noted (%r)" % (tp().SYNC.note,))
     jump(sh, 23 * HOUR)
     check(len(net.asked) == 1, "no second query within 24 h (%r)" % (len(net.asked),))
     net.base += 100
     jump(sh, 1 * HOUR + 60000)
-    check(len(net.asked) == 2 and section()["sum"] == 130, "the next day: +100 s, 130 in all (%r)" % (section(),))
+    check(len(net.asked) == 2 and section()["sum"] == 132, "the next day: +100 s, 132 in all (%r)" % (section(),))
     net.base += 120
     jump(sh, DAY)
-    check(len(net.asked) == 3 and section()["sum"] == 250, "+120 s, 250 in all (%r)" % (section(),))
+    check(len(net.asked) == 3 and section()["sum"] == 252, "+120 s counts 120, the step limit: 252 in all (%r)" % (section(),))
     before = rtc_s()
     net.base += 60
     jump(sh, DAY)
-    check(len(net.asked) == 4 and section()["sum"] == 250 and abs(rtc_s() - DAY // 1000 - 6 - before) <= 2,
+    check(len(net.asked) == 4 and section()["sum"] == 252 and abs(rtc_s() - DAY // 1000 - 6 - before) <= 2,
           "corrections past 300 s in total wait for the wearer (%r)" % (section(),))
     check("Use Sync now" in tp().SYNC.note, "the page says so (%r)" % (tp().SYNC.note,))
     sh = reboot(sh)
@@ -668,7 +668,7 @@ def case_auto():
     sets = Sets(keep=False)
     try:
         run(sh, 1000)
-        check(len(sets.calls) == 1 and section()["sum"] == 20 and "did not keep" in tp().SYNC.note,
+        check(len(sets.calls) == 1 and section()["sum"] == 21 and "did not keep" in tp().SYNC.note,
               "an automatic write the RTC does not keep is reported and still counted (%r %r)"
               % (tp().SYNC.note, section()))
     finally:
@@ -795,7 +795,7 @@ def case_auto_storage():
         w.undo()
     sh = reboot(sh, net={"skew": 30})
     run(sh, 6000)
-    check(len(NET[0].asked) == 1 and section()["sum"] == 30, "after a reboot that can write it asks (%r)"
+    check(len(NET[0].asked) == 1 and section()["sum"] == 31, "after a reboot that can write it asks (%r)"
           % (section(),))
     h.down()
 
@@ -847,7 +847,7 @@ def case_auto_storage():
         run(sh, 1500)
     finally:
         w.undo()
-    check(w.calls == 1 and section()["sum"] == 30 and abs(rtc_s() - 1 - before) <= 1 and "transfer" in tp().SYNC.note,
+    check(w.calls == 1 and section()["sum"] == 31 and abs(rtc_s() - 1 - before) <= 1 and "transfer" in tp().SYNC.note,
           "a transfer that starts during the budget save: counted, not applied (%r %r)" % (tp().SYNC.note, section()))
     h.down()
 
@@ -878,7 +878,10 @@ def case_auto_storage():
         press(sh, A)
     finally:
         w.undo()
-    check(scr.good and w.calls == 1, "the clock is set, the confirmation not saved (%r %d %r)" % (scr.message, w.calls, sh.mode))
+    check(w.calls == 1 and tp().rtc_now(board) // 60 % 60 == 30, "the clock is set, the confirmation not saved (%r)"
+          % (scr.message,))
+    check(not scr.good and scr.message == "Clock set. Auto sync paused: the confirmation was not saved.",
+          "the editor says the confirmation was not saved (%r)" % (scr.message,))
     page(sh, 4)
     check(focus_text(sh) == "Paused", "the page says Paused (%r)" % (last_shell_text(),))
     jump(sh, DAY + HOUR)
@@ -899,6 +902,57 @@ def case_auto_storage():
     check(net.asked == [], "Off that is not saved still stops auto sync (%r)" % (net.asked,))
     press(sh, A)
     check(section()["auto"] is False and not tp().SYNC.hold, "Off saved on the next try")
+    h.down()
+
+
+def case_auto_counted():
+    h.case("auto: the correction written is never more than the one counted")
+    for skew, grow, sum0, applied, counted, name in (
+            (30, 1, 0, True, 31, "+30 s grows by 1 s in the save: within the second counted"),
+            (30, 2, 0, False, 31, "+30 s grows by 2 s in the save: not applied, 31 counted"),
+            (120, 0, 0, True, 120, "+120 s: 120 counted, the step limit"),
+            (120, 1, 0, False, 120, "+120 s grows to 121 s in the save: not applied"),
+            (20, 0, 280, True, 300, "280 + 20 s: 300 counted, the total limit"),
+            (20, 1, 280, False, 300, "280 + 20 s grows to 21 s in the save: not applied")):
+        sh = boot()
+        tp().PREFS.save(**confirmed(sh, sum=sum0))
+        net = Net(sh, skew=skew, after=1000)
+        run(sh, 100)
+        once = [grow]
+
+        def later():
+            net.base += once[0]
+            once[0] = 0
+
+        w = Writes(after=later)
+        before = rtc_s()
+        try:
+            run(sh, 1500)
+        finally:
+            w.undo()
+        moved = rtc_s() - 1 - before
+        ok = (abs(moved - skew - grow) <= 1) if applied else (abs(moved) <= 1 and "grew" in tp().SYNC.note)
+        check(len(net.asked) == 1 and w.calls == 1 and section()["sum"] == counted and ok,
+              "%s (%r %r %d)" % (name, tp().SYNC.note, section(), moved))
+        h.down()
+
+    h.case("auto: a read that fails keeps the offset in use and asks nothing")
+    sh = boot(time={"off": 330, "auto": True, "conf": 3})
+    dev = sys.modules["zeniba_device"]
+    real = dev._read
+
+    def broken():
+        raise OSError(5)
+
+    net = Net(sh, skew=30)
+    dev._read = broken
+    try:
+        jump(sh, DAY + HOUR)
+    finally:
+        dev._read = real
+    check(net.asked == [] and "unreadable" in tp().SYNC.note, "a read that fails: not asked (%r)" % (tp().SYNC.note,))
+    check(tp().PREFS.get("off") == 330 and tp().PREFS.get("auto") is True,
+          "a read that fails keeps the offset in use (%r)" % (tp().PREFS.values,))
     h.down()
 
 
@@ -930,5 +984,6 @@ case_clock_app()
 case_sync_now()
 case_auto()
 case_auto_storage()
+case_auto_counted()
 case_reset()
 h.finish("timepage")

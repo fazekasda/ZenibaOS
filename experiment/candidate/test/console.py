@@ -17,10 +17,10 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HOME, UP, WIFI, WK, board, check,
                       last_shell_text, press, rp2, run, select, shell, stuck, to_recovery, volume, z)
 
 TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power",
-                "zeniba_display", "zeniba_device", "zeniba_power_page", "zeniba_time_page")
-# Rows of the Settings menu (SET01, SET07, SET09B)
-SETTINGS = ("Display", "Boot apps", "Date & time", "Power")
-shellkit.EXTRA = shellkit.EXTRA + TASK_MODULES
+                "zeniba_wifi_page", "zeniba_keyboard", "zeniba_display", "zeniba_device", "zeniba_power_page",
+                "zeniba_time_page")
+SETTINGS = ("Wi-Fi", "Display", "Power", "Date & time", "Boot apps")  # rows of the Settings menu (SET01, SET06, SET07, SET09B)
+shellkit.EXTRA = shellkit.EXTRA + ("zeniba_wifiscan",) + TASK_MODULES
 with open(sys.argv[1] + "/apps/clock/main.py", "rb") as _f:
     CLOCK_APP = _f.read()
 SHOTS = os.getenv("ZENIBA_SHOTS")
@@ -315,13 +315,14 @@ def case_display():
     sh = shell()
     press(sh, HOME)
     check(select(sh, "Settings"), "Settings listed")
-    check("Display, Power, Date &" in texts() and "time, Boot apps" in texts(), "the launcher names the pages (%r)"
-          % (texts(),))
+    check("Wi-Fi, Display, Power," in texts() and "Date & time, Boot apps" in texts(),
+          "the launcher names the pages (%r)" % (texts(),))
     press(sh, A)
     list_screen("settings")
-    check([s[1:] for s in texts() if s[:1] in "> "] == ["Display", "Power", "Date & time", "Boot apps"],
+    check([s[1:] for s in texts() if s[:1] in "> "] == ["Wi-Fi", "Display", "Power", "Date & time", "Boot apps"],
           "the pages there are and no other (%r)" % (texts(),))
     check(labels() == [("A", "OPEN"), ("C", "BACK")], "keys of the menu (%r)" % (labels(),))
+    press(sh, DOWN)
     press(sh, A)
     list_screen("display")
     check(focus() == [">Brightness", "3/5"] and labels() == [("A", "CHANGE"), ("C", "BACK")],
@@ -398,6 +399,7 @@ def case_display():
     for i in range(9):
         zeniba_prefs.add_page(sh, 100 + i, "A page with a name too long %d" % i, lambda s, k: 1 // 0, "Detail")
     press(sh, UP)
+    press(sh, UP)  # past Wi-Fi, the first row, to the last
     press(sh, A)
     list_screen("settings-crowded")
     check(band(DANGER).startswith("A page with a name too"), "a page that raises leaves its name (%r)" % (texts(),))
@@ -955,6 +957,88 @@ def case_datetime():
         h.down()
 
 
+def case_time_and_wifi():
+    h.case("date & time with the Wi-Fi page: a reconnect during an automatic sync (SET06, SET09B)")
+    for reconnect in (False, True):
+        volume(FILES, ("clock", None), wifi=WIFI)
+        sh = shell()
+        tp = sys.modules["zeniba_time_page"]
+        zp = sys.modules["zeniba_prefs"]
+        tp.PREFS.save(auto=True, conf=zp.seconds(board.rtc()[1]), last=0)
+        asks = []
+
+        class Q:
+            rtt_ms = 40
+
+            def __init__(self):
+                self.at = z._ticks_ms()
+
+            def result(self):
+                return (0, 0) if z._ticks_ms() - self.at >= 20000 else None
+
+            def utc(self):
+                return zp.seconds(board.rtc()[1]) + 30 + 946684800
+
+            def cancel(self):
+                pass
+
+        def query(host, port=123):
+            asks.append(host)
+            return Q()
+
+        sh.svc.query_time = query
+        sh.svc.time_wait_ms = lambda: 0
+        run(sh, 6000)
+        check(len(asks) == 1 and tp.SYNC.q is not None, "an automatic query on the saved network (%r)" % (asks,))
+        before = zp.seconds(board.rtc()[1])
+        if reconnect:
+            open_row(sh, "Wi-Fi")
+            while focus()[0] != ">lab-net":
+                press(sh, DOWN)
+            press(sh, A)
+            check(focus() is not None and focus()[0] == ">Reconnect", "Reconnect offered (%r)" % (focus(),))
+            press(sh, A)
+            check("CONNECT?" in texts(), "Reconnect asks first (%r)" % (texts(),))
+            press(sh, A)
+            check(sh.wifi.status()["ssid"] == "lab-net", "joined lab-net again (%r)" % (sh.wifi.status(),))
+        run(sh, 21000)
+        moved = zp.seconds(board.rtc()[1]) - before
+        if reconnect:
+            # 21 s pass either way; +30 s on top would make it about 51.
+            check(moved <= 23 and "link changed" in tp.SYNC.note and tp.SYNC.q is None,
+                  "a reconnect during the query: nothing written (%r %d)" % (tp.SYNC.note, moved))
+        else:
+            check(moved >= 49 and "+30 s" in tp.SYNC.note, "left alone it applies +30 s (%r %d)" % (tp.SYNC.note, moved))
+        h.down()
+
+
+def case_wifi():
+    h.case("wifi: the page, a saved network and the name keyboard (SET06)")
+    volume(FILES, ("clock", None), wifi=WIFI)
+    sh = shell()
+    run(sh, 1000)
+    open_row(sh, "Wi-Fi")
+    list_screen("wifi")
+    check(focus() is not None and focus()[0] == ">Status" and "On lab-net" in texts(),
+          "the status row first, the live network named (%r %r)" % (focus(), texts()))
+    check(labels() == [("C", "BACK")] and "Saved choice: lab-net" in texts(),
+          "the status row only reads; the saved choice apart (%r %r)" % (labels(), texts()))
+    press(sh, DOWN)
+    check(focus() is not None and focus()[0] == ">lab-net", "the saved network next (%r)" % (focus(),))
+    press(sh, A)
+    list_screen("wifi-network")
+    check([s[1:] for s in texts() if s[:1] in "> "] == ["Reconnect", "Change password", "Forget"],
+          "a saved network's actions (%r)" % (texts(),))
+    press(sh, C)
+    while focus()[0] != ">Hidden network":
+        press(sh, DOWN)
+    press(sh, A)
+    shot("wifi-hidden-name")
+    check(sh.mode == "wifikb", "Hidden network: the name keyboard (%r)" % (sh.mode,))
+    press(sh, HOME)
+    h.down()
+
+
 def case_dark():
     h.case("screen off and sleep stay black")
     volume(FILES, ("clock", None))
@@ -1011,6 +1095,7 @@ case_launcher()
 case_failures()
 case_processes()
 case_display()
+case_wifi()
 case_power()
 case_settings()
 case_files()
@@ -1019,6 +1104,7 @@ case_format()
 case_disk()
 case_clock()
 case_datetime()
+case_time_and_wifi()
 case_dark()
 case_no_display()
 case_parts()

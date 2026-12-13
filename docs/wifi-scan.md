@@ -1,6 +1,6 @@
 # Wi-Fi scan (SET05)
 
-Task SET05 lets system code list the Wi-Fi networks around the badge without blocking its loop. The later Wi-Fi settings screen (SET06) uses it to offer networks to join. This task adds no screen and changes no boot, shell or extension behavior.
+Task SET05 lets system code list the Wi-Fi networks around the badge without blocking its loop. The [Wi-Fi settings page](wifi-settings.md) (SET06) uses it to offer networks to join. This task adds no screen and changes no boot, shell or extension behavior.
 
 The vendor's `network.WLAN.scan()` cannot serve a settings screen. It waits up to 10 s on core 0, so buttons, workers and the network service stall for the whole scan. It also builds Python objects inside the CYW43 result callback, which runs from PendSV. SET05 adds a native scan to `_zeniba_net` that returns at once and copies results into a fixed table, plus an optional Python helper for the radio handling.
 
@@ -191,6 +191,6 @@ None of the following has run on a retail badge yet. Record the image, the acces
 
 ## Not in this task
 
-- The settings screen and its keys (SET06).
+- The settings screen and its keys ([SET06](wifi-settings.md)).
 - Joining a scanned network, trial joins and saved profiles (SET03, `zeniba_wifi`).
 - Telling WPA3, enterprise or WEP apart, and scanning for one SSID or a hidden network by name.

@@ -88,6 +88,15 @@ MUTANTS = (
      [("        self.reason = why\n        self.bright_screen()\n", "        self.reason = why\n")],
      "recovery from the launcher runs at 230",
      "zeniba_shell.py"),
+    # SET06 with U04 attached.
+    ("Sleep leaves the Wi-Fi password keyboard holding its text",
+     [("    SCAN.stop(sh)\n    KB.drop()\n    drop_flow()\n", "    SCAN.stop(sh)\n")],
+     "Sleep wiped the password keyboard and dropped the flow",
+     "zeniba_wifi_page.py"),
+    ("the Display page may dim the panel over a Wi-Fi scan",
+     [("        return self.phase in (\"scanning\", \"waiting\")\n", "        return False\n")],
+     "no dim while scanning",
+     "zeniba_wifi_page.py"),
     # SET07 with U04 attached.
     ("the rear lights stay lit in Screen off and Sleep",
      [("        if sh.blanked or sh.bright or sh.mode is None or sh.mode in zeniba_shell.AWAKE_MODES:\n",

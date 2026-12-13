@@ -360,9 +360,16 @@ class Sync:
     def fresh(self):
         """Reads the time section again, so nothing acts on a value in
         memory the file no longer holds. False when it cannot be read or
-        does not hold a confirmed clock with auto sync on."""
+        does not hold a confirmed clock with auto sync on. A read that
+        fails keeps the values in use, the offset among them."""
+        old = PREFS.values
         PREFS.load()
-        return not PREFS.reason and PREFS.get("auto") and PREFS.get("conf")
+        if PREFS.reason:
+            PREFS.values = old
+            return False
+        if (old["off"], old["h24"]) != (PREFS.get("off"), PREFS.get("h24")):
+            VER[0] += 1
+        return PREFS.get("auto") and PREFS.get("conf")
 
     def auto_check(self, sh):
         if not self.due(sh):
@@ -409,13 +416,16 @@ class Sync:
         if u is None or now is None:
             return self.fail(sh, "Auto sync: no usable answer.")
         d = u - now
-        total = PREFS.get("sum") + abs(d)
-        if abs(d) > STEP_MAX_S or total > SUM_MAX_S:
+        left = SUM_MAX_S - PREFS.get("sum")
+        if abs(d) > STEP_MAX_S or abs(d) > left:
             return self.fail(sh, "Auto sync: %s off. Use Sync now." % delta_text(d))
         if d:
             # Counted before the clock moves: a write that fails or is cut
-            # short has used its share. Unrecorded, nothing is written.
-            good, msg = save(sh, sum=total)
+            # short has used its share. Unrecorded, nothing is written. One
+            # second more, where the limits allow it, for the RTC's step
+            # during the save.
+            c = min(abs(d) + 1, STEP_MAX_S, left)
+            good, msg = save(sh, sum=PREFS.get("sum") + c)
             if not good:
                 return self.fail(sh, "Auto sync: not applied; " + msg)
             # The save can take a while: look again, then write at once.
@@ -423,8 +433,13 @@ class Sync:
             if why:
                 return self.fail(sh, "Auto sync: " + why)
             u, now = self.answer(sh)
-            if u is None or now is None or abs(u - now) > abs(d) + KEEP_S:
+            if u is None or now is None:
                 return self.fail(sh, "Auto sync: the answer went stale.")
+            if abs(u - now) > c:
+                # Never more than was counted: wait for the next day.
+                return self.fail(sh, "Auto sync: not applied; the change grew to %d s after it was counted."
+                                 % abs(u - now))
+            d = u - now
             why = write_utc(sh.board, u)
             if why:
                 return self.fail(sh, "Auto sync: " + why)
@@ -445,6 +460,12 @@ def local_now(sh):
 
 def _back(sh):
     PAGE.open(sh)
+
+
+def _set_by_hand(sh):
+    """The editor set the clock: confirm it, and say so if that failed."""
+    if confirm(sh):
+        zp._CLOCK.message, zp._CLOCK.good = "Clock set. " + HOLD_CONF, False
 
 
 class Page:
@@ -514,7 +535,7 @@ class Page:
         elif keys & A:
             self.message = ""
             if self.sel == 0:
-                zp._CLOCK.open(sh.board, PREFS.get("off"), _back, confirm)
+                zp._CLOCK.open(sh.board, PREFS.get("off"), _back, _set_by_hand)
                 sh.open_screen(zp.MODE_CLOCK)
             elif self.sel == 1:
                 self.edit = PREFS.get("off")

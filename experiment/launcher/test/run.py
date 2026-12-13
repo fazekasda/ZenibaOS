@@ -28,6 +28,12 @@ the saved logs, so the logs do not depend on mktemp.
 
 --jobs runs that many of them at once, each in its own process on its own
 copy of <src>; the results are printed in the order of MUTANTS.
+
+--log keeps the whole output of the fixture and of every mutant that is not
+caught as it must be. A caught mutant's log is brief: the cases with a
+failing check, those checks (the first BRIEF_FAILS of them) and the last
+lines. The rest repeats the fixture's own log, and CI stores every log in a
+report of at most 2 MiB (ci/results.sh).
 """
 import argparse
 import importlib.util
@@ -40,6 +46,33 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODULE = "zeniba_shell.py"
+BRIEF_FAILS = 20  # failing checks kept in a caught mutant's log
+BRIEF_TAIL = 3  # last lines kept, for the fixture's own verdict
+
+
+def brief(label, must, out):
+    """The log of a caught mutant: what failed and where, not the passing
+    checks that the fixture's own log already holds."""
+    lines = out.splitlines()
+    keep, case, fails = [], None, 0
+    for line in lines:
+        if line.startswith("-- "):
+            case = line
+        elif line.startswith("FAIL ") or line.startswith("Traceback") or line.startswith("  File ") \
+                or (keep and keep[-1].startswith("  File ") and not line.startswith(("ok ", "-- "))):
+            if line.startswith("FAIL "):
+                fails += 1
+                if fails > BRIEF_FAILS:
+                    continue
+            if case is not None:
+                keep.append(case)
+                case = None
+            keep.append(line)
+    head = ["mutant %s: caught, %d failing checks; must mention %r." % (label, fails, must),
+            "Brief log: the cases that failed and their checks. The passing checks are in the fixture's log."]
+    if fails > BRIEF_FAILS:
+        keep.append("... %d more failing checks" % (fails - BRIEF_FAILS))
+    return "\n".join(head + keep + ["..."] + lines[-BRIEF_TAIL:]) + "\n"
 
 
 def resolve(name):
@@ -126,14 +159,16 @@ def main():
             ok, out = r.run(msrc, [(msrc, "<mutant>")])
         finally:
             shutil.rmtree(work)
-        save(name, out)
         fails = [line for line in out.splitlines() if line.startswith("FAIL ")]
         if ok:
+            save(name, out)
             return False, "FAIL mutant %s: passed" % label, name
         if not any(must in line for line in fails):
             # It must fail for the reason it was written for.
+            save(name, out)
             return False, "FAIL mutant %s: no failing check mentions %r (%s)" % (
                 label, must, fails[:2] or out.strip().splitlines()[-1:]), name
+        save(name, brief(label, must, out))
         return True, "ok   mutant %s: fails (%s)" % (label, [f for f in fails if must in f][0]), name
 
     caught = 0
