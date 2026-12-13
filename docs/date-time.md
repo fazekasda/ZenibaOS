@@ -54,17 +54,25 @@ Off by default. When on, it asks at most once a day and only when all of this ho
 - no HTTPS transfer is running and the 15 s since the last query are over;
 - 24 hours have passed since the last automatic query, both by the RTC (kept in the file, so a reboot does not ask again) and by the boot's monotonic clock.
 
-It looks at most every 5 s. A query that is started counts, whatever its result, so a failure waits a day too: there is no retry. Auto sync never turns Wi-Fi on, wakes the panel, or starts anything during Sleep, when the network service does not exist.
+It looks at most every 5 s. Once due, it reads the `time` section from the file again and asks only if the file still holds auto sync on and a confirmed clock. It then records the attempt (`last`) and asks only if that save succeeded. Whatever happens after it became due, it does not try again for 24 hours of this boot: a file that cannot be written gets one failed save a day, not one per check. An attempt that was recorded counts whatever its result, so a failure waits a day too: there is no retry. Auto sync never turns Wi-Fi on, wakes the panel, or starts anything during Sleep, when the network service does not exist.
 
-The answer is written without asking only if:
+The answer is written without asking only if, when it arrives:
 
+- auto sync is still on, in the same loop pass included, and not paused;
+- the link stayed up on the same network for the whole query;
+- no transfer is running (a transfer that started and ended during the query is not seen);
 - the reply's round trip was at most 1,000 ms;
-- the correction is at most 120 s;
-- the corrections it made since the wearer last confirmed, added up as absolute values, stay at most 300 s;
-- the link did not go down or change network during the query;
-- no transfer started during the query.
+- the file, read again, still holds auto sync on and a confirmation, and its correction counter plus this correction, as absolute values, stays at most 300 s;
+- the correction is at most 120 s.
 
-Otherwise nothing is written, and the Auto sync row's detail line says why, for example `Auto sync: +3h00m off. Use Sync now.` The write takes `utc()` at that moment and reads the RTC back. A write the RTC does not keep counts nothing. A refusal by the server turns auto sync off and saves that. Turning auto sync off cancels a running query.
+The new counter is saved before the RTC changes. If that save fails, for example in a file at the 2,048-byte limit or a volume that cannot be written, nothing is written. After the save the checks above run again with a fresh `utc()`, because the save can take a while, and the RTC is written at once. A write the RTC does not keep has still used its share. Otherwise the Auto sync row's detail line says why, for example `Auto sync: +3h00m off. Use Sync now.` Turning auto sync off cancels a running query.
+
+Some saves cannot be undone in memory alone, and these pause auto sync until the next boot. The row then says `Paused`:
+
+- a confirmation that is not saved, by hand or from Sync now (the clock is still set, and the screen says the confirmation was not saved);
+- Off that is not saved: the file still says on, so nothing turns it back on at the next attempt; A tries the save again.
+
+A refusal by the server turns auto sync off and saves that. If the save fails it stays off until the next boot.
 
 ## What apps see
 
@@ -109,6 +117,7 @@ It raises `OSError` or `ValueError` like `zeniba_device.Section.reset()`, with t
 - clock app: local time and the offset, an app changing its copy, a new copy after a change, the redraw on `EV_LOCALTIME`, 12h, rollover in four directions, UTC without the page, an unset RTC
 - Sync now: offline, one query and the answer as a claim, nothing before A, `utc()` at A, unset and large changes, B, HOME and leaving cancel, the 15 s wait, an old answer, a changed link, an RTC that does not keep the time, a refusing server
 - auto: off by default, no query before a confirmation, a day's correction counted up to 300 s, no second query within 24 h or after a reboot, over 120 s, a slow reply, an RTC write that fails, an unset RTC, a trial join, a transfer before and during the query, a link change, a failure not retried, a refusal turning it off, turning it off during a query
+- auto and the file: an unwritable file (no query, one save attempt a day, a query after a reboot that can write), a file at 2,048 bytes whose budget cannot grow (the clock unchanged, also after a reboot), a counter another writer raised during the query, a transfer that starts during the budget save, auto turned off in the pass the reply arrives, a confirmation and an Off that are not saved
 - `reset()`
 
 | Mutant | Must fail |
@@ -157,7 +166,16 @@ It raises `OSError` or `ValueError` like `zeniba_device.Section.reset()`, with t
 | an automatic answer is applied after the link changed | a link change during the query: not applied |
 | a failed automatic query is retried | a failure is not retried within the day |
 | turning auto sync off leaves its query running | turning auto off cancels it |
-| an automatic write that fails counts as done | an automatic write the RTC does not keep counts nothing |
+| an automatic write that fails is reported as done | an automatic write the RTC does not keep is reported and still counted |
+| auto sync asks although the attempt was not recorded | an unwritable file: not asked |
+| an unrecorded attempt is tried on every check | no write loop: one attempt in a day |
+| the budget is saved after the clock moves | a budget that cannot be saved: the clock unchanged |
+| a budget save that fails is ignored | a budget that cannot be saved: the clock unchanged |
+| the budget comes from memory | the budget is read from the file |
+| no second look after the budget save | a transfer that starts during the budget save: counted, not applied |
+| an answer that arrives as auto sync is turned off is applied | auto off in the same pass as the reply: not applied |
+| a confirmation that is not saved is ignored | a confirmation that is not saved pauses auto sync |
+| an Off that is not saved is ignored | Off that is not saved still stops auto sync |
 | reset() keeps the time section | reset() removes the time section |
 
 [`candidate.py`](../experiment/candidate/test/candidate.py) installs the real clock beside every extension and checks local time in 12h format across midnight, and again after Sleep, with a new foreground generation. Its mutant makes the hand-over ignore the generation. [`console.py`](../experiment/candidate/test/console.py) checks the new screens and the local clock faces for overlap, edges, contrast and glyphs, with one mutant that drops the amber of a large change, and `nix build .#ui-preview` draws them.
@@ -167,8 +185,8 @@ It raises `OSError` or `ValueError` like `zeniba_device.Section.reset()`, with t
 From a run on the build host, 13 December 2026, on `v1/SET09B-clock` from `main` at `6237248`. `nix build` and `nix flake check` passed.
 
 ```text
-setup-host-tests, timepage: 146 checks, mutants: 46 passed of 46
-setup-host-tests, setup, display, keyboard, power: unchanged and passing (23, 38, 26, 32 mutants)
+setup-host-tests, timepage: 168 checks, mutants: 55 passed of 55
+setup-host-tests, setup, display, keyboard, power: 168, 154, 104, 143 checks; 23, 38, 26, 32 mutants
 candidate-host-tests:       135 checks, mutants: 22 passed of 22
 console:                    367 checks, mutants: 27 passed of 27
 refapps-host-tests:         101 checks, mutants: 26 passed of 26
@@ -176,10 +194,12 @@ refapps-host-tests:         101 checks, mutants: 26 passed of 26
 
 | Image | Audit | Firmware partition use | Change from U01 | Static SRAM | UF2 SHA-256 |
 | --- | --- | --- | --- | --- | --- |
-| U03 settings | 29 checks, ok | 1,631,292 B | +38,952 B | unchanged | `3ee626d6349345a085ee513a0d0834d6e9a8d1e9203a362c169ce2a1dd0871b9` |
-| V1 candidate | 49 checks, ok | 1,636,224 B | +43,884 B | unchanged | `09cf94d9fa923b20b2b0f99024377a2138c65353605210c4c3713bc9d5e91662` |
+| U03 settings | 29 checks, ok | 1,632,100 B | +39,760 B | unchanged | `d182360df9e9f487da3bef63eecc78a574e7a47c4d84762bc14c342a2a9af129` |
+| V1 candidate | 49 checks, ok | 1,637,024 B | +44,684 B | unchanged | `b6d3a5435c0979c6eb068d9da431935ae63c4e09c2b3b5fb36d103de06f87441` |
 
-The page adds 10,188 B to U03 and 10,172 B to the candidate ([size budget](size-budget.md)). The audits were not relaxed: no function changed size or was added, the candidate's growth is the sum of the task images', and the clock's pinned digest is now `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20`. The refapps mutant that removes the clock's `EV_RESUMED` redraw was updated to the new line.
+The page adds 10,996 B to U03 and 10,972 B to the candidate ([size budget](size-budget.md)). The audits were not relaxed: no function changed size or was added, the candidate's growth is the sum of the task images', and the clock's pinned digest is now `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20`. The refapps mutant that removes the clock's `EV_RESUMED` redraw was updated to the new line.
+
+The review fixes (attempt and budget saved first, second look before the write, paused auto sync) were measured in the same way after the change. `ci/results.sh export host-tests` stored all 22 reports. The largest, `ci-report-setup-host-tests`, holds 2,075,992 B against the unchanged 2,097,152 B limit; most of it is the 56 timepage mutant logs. The shorter mutant logs in #53 give it room again once that lands.
 
 ## What still needs a badge
 
@@ -191,3 +211,6 @@ The page adds 10,188 B to U03 and 10,172 B to the candidate ([size budget](size-
 | The local time surviving a reset, and the offset applied at the first frame after boot | Not run |
 | The new screens and the 12h clock face legible on the panel | Not run; `ui-preview` only |
 | A badge that loses power during the save after a sync | Not run; the preference file's power cuts are simulated in SET01 |
+| Auto sync with the preference file at 2,048 bytes and with the private volume read-only: no clock change, one save attempt a day, the same after a reset | Not run; bench case below |
+
+Bench case for the file limits: on a badge whose clock was confirmed, turn auto sync on and set `last` in `/zeniba/device.json` to two days ago. Pad the file with an extra section to exactly 2,048 bytes, with `sum` at 0. Set the RTC 30 s slow and connect to the saved network. Expect one query, `last` updated, `sum` still 0, the RTC still 30 s slow and `not applied` on the Auto sync row. Reset the badge and expect no query within the day. Repeat with the private volume unable to take a write (for example full), expecting `not asked` and no query.

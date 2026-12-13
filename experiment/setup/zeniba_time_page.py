@@ -136,14 +136,23 @@ def save(sh, **changes):
     return True, "Saved." if written else "Unchanged; nothing written."
 
 
+HOLD_CONF = "Auto sync paused: the confirmation was not saved."
+HOLD_OFF = "Auto sync paused: Off was not saved."
+
+
 def confirm(sh, now=None):
     """The wearer set or accepted the clock: small automatic fixes may
-    follow, counted from here."""
+    follow, counted from here. None, or why it was not saved; auto sync
+    then waits until a confirmation is saved or the next boot."""
     if now is None:
         now = rtc_now(sh.board)
     good, msg = save(sh, conf=now or 0, sum=0)
     if not good:
-        sh.log("clock confirmation not saved")
+        SYNC.hold = SYNC.note = HOLD_CONF
+        return msg
+    if SYNC.hold == HOLD_CONF:
+        SYNC.hold = ""
+    return None
 
 
 # ---- what apps see ----
@@ -212,6 +221,7 @@ class Sync:
         self.auto_at = None  # ticks of this boot's last automatic query
         self.check_at = 0
         self.kiss = False
+        self.hold = ""       # why auto sync waits for this boot, after a failed save
         self.note = ""       # what auto sync did last
         self.reset()
 
@@ -271,7 +281,7 @@ class Sync:
         else:
             r = q.result()
         if r is None:
-            if self.auto and not PREFS.get("auto"):
+            if self.auto and (not PREFS.get("auto") or self.hold):
                 self.fail(sh, "Auto sync: cancelled.")
             return
         if self.auto:
@@ -295,9 +305,11 @@ class Sync:
 
     def refused(self, sh):
         self.kiss = True
+        good = True
         if PREFS.get("auto"):
-            save(sh, auto=False)
-        self.note = "The server refused; auto sync off."
+            good, _msg = save(sh, auto=False)
+        # Not saved: kiss holds it off until the next boot.
+        self.note = "The server refused; auto sync off." + ("" if good else " Not saved.")
 
     # -- Sync now --
 
@@ -320,14 +332,16 @@ class Sync:
             if why:
                 self.phase, self.message = "failed", why
             else:
-                confirm(sh, u)
-                self.phase, self.message, self.good = "done", "Clock set from the network.", True
+                why = confirm(sh, u)
+                self.phase, self.message, self.good = "done", "Clock set from the network.", why is None
+                if why:
+                    self.message += " " + HOLD_CONF
         sh.log("time: sync now %s" % (self.message,))
 
     # -- auto sync --
 
     def due(self, sh):
-        if not PREFS.get("auto") or self.kiss or sh.svc is None:
+        if not PREFS.get("auto") or self.kiss or self.hold or sh.svc is None:
             return False
         now_ms = _ticks()
         if self.auto_at is not None and _diff(now_ms, self.auto_at) < DAY_MS:
@@ -343,15 +357,40 @@ class Sync:
         return (st is not None and st["link"] == "up" and st["source"] == "saved" and st["ssid"] == st["selected"]
                 and not st["transfers"] and sh.svc.time_wait_ms() == 0)
 
+    def fresh(self):
+        """Reads the time section again, so nothing acts on a value in
+        memory the file no longer holds. False when it cannot be read or
+        does not hold a confirmed clock with auto sync on."""
+        PREFS.load()
+        return not PREFS.reason and PREFS.get("auto") and PREFS.get("conf")
+
     def auto_check(self, sh):
         if not self.due(sh):
             return
+        # Set first: whatever happens next, nothing is tried again for a day.
         self.auto_at = _ticks()
-        # Asked counts: a failure waits a day too.
-        save(sh, last=rtc_now(sh.board))
+        if not self.fresh():
+            self.note = "Auto sync: not asked; settings %s." % (PREFS.reason or "changed")
+            return
+        # Asked counts: a failure waits a day too. Unrecorded, it is not asked.
+        good, msg = save(sh, last=rtc_now(sh.board))
+        if not good:
+            self.note = "Auto sync: not asked; " + msg
+            return
         why = self.start(sh, True)
         if why:
             self.note = why
+
+    def unsafe(self, sh):
+        """Why an automatic answer may not be written now, or None."""
+        ok, st = self.same_link(sh)
+        if not PREFS.get("auto") or self.hold:
+            return "cancelled."
+        if not ok:
+            return "the link changed."
+        if st["transfers"]:
+            return "a transfer is running."
+        return None
 
     def auto_done(self, sh, r):
         if r[0] != OK:
@@ -359,15 +398,14 @@ class Sync:
             if r == (ERR_PROTOCOL, TIME_KISS):
                 self.refused(sh)
             return
-        ok, st = self.same_link(sh)
-        rtt = self.q.rtt_ms
-        u, now = self.answer(sh)
-        if not ok:
-            return self.fail(sh, "Auto sync: the link changed.")
-        if st["transfers"]:
-            return self.fail(sh, "Auto sync: a transfer was running.")
-        if not 0 <= rtt <= RTT_MAX_MS:
+        why = self.unsafe(sh)
+        if why:
+            return self.fail(sh, "Auto sync: " + why)
+        if not 0 <= self.q.rtt_ms <= RTT_MAX_MS:
             return self.fail(sh, "Auto sync: reply too slow.")
+        if not self.fresh():
+            return self.fail(sh, "Auto sync: not applied; settings %s." % (PREFS.reason or "changed"))
+        u, now = self.answer(sh)
         if u is None or now is None:
             return self.fail(sh, "Auto sync: no usable answer.")
         d = u - now
@@ -375,11 +413,21 @@ class Sync:
         if abs(d) > STEP_MAX_S or total > SUM_MAX_S:
             return self.fail(sh, "Auto sync: %s off. Use Sync now." % delta_text(d))
         if d:
-            # Nothing else runs on this loop between the checks and the write.
+            # Counted before the clock moves: a write that fails or is cut
+            # short has used its share. Unrecorded, nothing is written.
+            good, msg = save(sh, sum=total)
+            if not good:
+                return self.fail(sh, "Auto sync: not applied; " + msg)
+            # The save can take a while: look again, then write at once.
+            why = self.unsafe(sh)
+            if why:
+                return self.fail(sh, "Auto sync: " + why)
+            u, now = self.answer(sh)
+            if u is None or now is None or abs(u - now) > abs(d) + KEEP_S:
+                return self.fail(sh, "Auto sync: the answer went stale.")
             why = write_utc(sh.board, u)
             if why:
                 return self.fail(sh, "Auto sync: " + why)
-            save(sh, sum=total)
         self.reset()
         self.note = "Auto sync: %s." % delta_text(d)
         sh.log("time: " + self.note)
@@ -425,7 +473,7 @@ class Page:
              else "No daylight saving: change it."),
             ("Clock format", "24h" if h24 else "12h", "How apps show the hours."),
             ("Sync now", "", "Asks %s. Not verified." % SERVER),
-            ("Auto sync", "On" if PREFS.get("auto") else "Off",
+            ("Auto sync", ("Paused" if SYNC.hold else "On") if PREFS.get("auto") else "Off",
              SYNC.note or "Daily on saved Wi-Fi; small fixes only."),
         )
 
@@ -483,6 +531,11 @@ class Page:
                 if on:
                     SYNC.kiss = False
                 self.good, self.message = save(sh, auto=on)
+                if not self.good and not on:
+                    # Still on in the file: off in use until the next boot.
+                    SYNC.hold = SYNC.note = HOLD_OFF
+                elif self.good and SYNC.hold == HOLD_OFF:
+                    SYNC.hold = ""
                 if on and self.good and not PREFS.get("conf"):
                     self.message = "On. Set or sync the clock once first."
 

@@ -67,15 +67,22 @@ def boot(time=None, wifi=WIFI, selection=("clock", None), keep=False, **state):
     return sh
 
 
-def reboot(sh, **state):
-    """A reset with the volumes as they are now, the RTC carried over."""
+def reboot(sh, net=None, **state):
+    """A reset with the volumes as they are now, the RTC carried over. With
+    net, the scripted time server (Net(sh, **net), in NET[0]) is in place
+    before the first loop pass, so auto sync never reaches the real one."""
     now = rtc_s()
     shellkit.boot()
     h.down()
     t = zp().civil(now)[:6]
     sh = shell(base=t, **state)
+    if net is not None:
+        NET[0] = Net(sh, **net)
     run(sh, 100)
     return sh
+
+
+NET = [None]
 
 
 def without_page(**state):
@@ -661,8 +668,9 @@ def case_auto():
     sets = Sets(keep=False)
     try:
         run(sh, 1000)
-        check(len(sets.calls) == 1 and section()["sum"] == 0 and "did not keep" in tp().SYNC.note,
-              "an automatic write the RTC does not keep counts nothing (%r)" % (tp().SYNC.note,))
+        check(len(sets.calls) == 1 and section()["sum"] == 20 and "did not keep" in tp().SYNC.note,
+              "an automatic write the RTC does not keep is reported and still counted (%r %r)"
+              % (tp().SYNC.note, section()))
     finally:
         sets.undo()
     h.down()
@@ -744,6 +752,161 @@ def case_auto():
     h.down()
 
 
+class Writes:
+    """zeniba_device's file writes, counted; fail=OSError makes each raise,
+    after=f runs f once a write has succeeded."""
+
+    def __init__(self, fail=None, after=None):
+        self.dev = sys.modules["zeniba_device"]
+        self.real, self.fail, self.after, self.calls = self.dev._write, fail, after, 0
+        self.dev._write = self
+
+    def __call__(self, rec):
+        self.calls += 1
+        if self.fail is not None:
+            raise self.fail
+        self.real(rec)
+        if self.after is not None:
+            self.after()
+
+    def undo(self):
+        self.dev._write = self.real
+
+
+def store(rec):
+    with open(FILE, "w") as f:
+        f.write(json.dumps(rec))
+
+
+def case_auto_storage():
+    h.case("auto: an unwritable file: not asked, no write loop, asked after a reboot that can write")
+    sh = boot()
+    tp().PREFS.save(**confirmed(sh))
+    net = Net(sh, skew=30)
+    w = Writes(fail=OSError(28))
+    try:
+        run(sh, 6000)
+        check(net.asked == [] and w.calls == 1 and "not asked" in tp().SYNC.note,
+              "an unwritable file: not asked (%r %d)" % (tp().SYNC.note, w.calls))
+        for _ in range(6):
+            jump(sh, 3 * HOUR)
+        check(net.asked == [] and w.calls == 1, "no write loop: one attempt in a day (%d)" % w.calls)
+    finally:
+        w.undo()
+    sh = reboot(sh, net={"skew": 30})
+    run(sh, 6000)
+    check(len(NET[0].asked) == 1 and section()["sum"] == 30, "after a reboot that can write it asks (%r)"
+          % (section(),))
+    h.down()
+
+    h.case("auto: a budget that cannot be saved (file at 2,048 bytes): the clock unchanged, also after a reboot")
+    sh = boot()
+    now = rtc_s()
+    sec = {"off": 0, "h24": True, "auto": True, "conf": now - 5 * DAY // 1000, "sum": 0, "last": now - 2 * DAY // 1000}
+    rec = {"v": 1, "time": sec, "pad": ""}
+    rec["pad"] = "x" * (2048 - len(json.dumps(rec)))
+    store(rec)
+    check(len(json.dumps(rec)) == 2048, "the file is at the limit (%d)" % len(json.dumps(rec)))
+    sh = reboot(sh, net={"skew": 30})
+    net = NET[0]
+    before = rtc_s() - 1
+    run(sh, 7000)
+    check(len(net.asked) == 1 and section()["last"] > sec["last"], "the attempt is recorded at the same size")
+    check(abs(rtc_s() - 7 - before) <= 1 and section()["sum"] == 0 and "not applied" in tp().SYNC.note,
+          "a budget that cannot be saved: the clock unchanged (%r)" % (tp().SYNC.note,))
+    sh = reboot(sh, net={"skew": 30})
+    jump(sh, 2 * HOUR)
+    check(NET[0].asked == [] and section()["sum"] == 0, "after a reboot: nothing counted, no query within the day")
+    h.down()
+
+    h.case("auto: the budget is read from the file, not from memory")
+    sh = boot()
+    tp().PREFS.save(**confirmed(sh))
+    net = Net(sh, skew=30, after=1000)
+    before = rtc_s()
+    run(sh, 100)
+    check(len(net.asked) == 1, "asked")
+    # Another writer, between the query and its answer.
+    rec = stored()
+    rec["time"]["sum"] = 290
+    store(rec)
+    run(sh, 6900)
+    check(len(net.asked) == 1 and abs(rtc_s() - 7 - before) <= 1 and section()["sum"] == 290,
+          "the budget is read from the file: 290 + 30 waits (%r)" % (section(),))
+    h.down()
+
+    h.case("auto: a transfer that starts during the budget save: counted, not applied")
+    sh = boot()
+    tp().PREFS.save(**confirmed(sh))
+    net = Net(sh, skew=30, after=1000)
+    run(sh, 100)
+    check(len(net.asked) == 1, "asked")
+    w = Writes(after=lambda: setattr(sh.svc, "live_transfers", lambda: 1))
+    before = rtc_s()
+    try:
+        run(sh, 1500)
+    finally:
+        w.undo()
+    check(w.calls == 1 and section()["sum"] == 30 and abs(rtc_s() - 1 - before) <= 1 and "transfer" in tp().SYNC.note,
+          "a transfer that starts during the budget save: counted, not applied (%r %r)" % (tp().SYNC.note, section()))
+    h.down()
+
+    h.case("auto: turned off in the same pass as the reply: not applied")
+    sh = boot()
+    tp().PREFS.save(**confirmed(sh))
+    net = Net(sh, skew=30, after=1000)
+    run(sh, 100)
+    check(len(net.asked) == 1, "asked")
+    tp().PREFS.save(auto=False)
+    z._advance(1000)
+    before = rtc_s()
+    sh.step()
+    check(rtc_s() == before and tp().SYNC.q is None and "cancelled" in tp().SYNC.note,
+          "auto off in the same pass as the reply: not applied (%r)" % (tp().SYNC.note,))
+    h.down()
+
+    h.case("auto: a confirmation or an Off that is not saved pauses auto sync for the boot")
+    sh = boot()
+    tp().PREFS.save(**confirmed(sh, last=rtc_s()))
+    net = Net(sh, skew=30)
+    page(sh)
+    press(sh, A)
+    scr = sh.screens["setclock"][0]
+    scr.t[4], scr.cur = 30, 5
+    w = Writes(fail=OSError(28))
+    try:
+        press(sh, A)
+    finally:
+        w.undo()
+    check(scr.good and w.calls == 1, "the clock is set, the confirmation not saved (%r %d %r)" % (scr.message, w.calls, sh.mode))
+    page(sh, 4)
+    check(focus_text(sh) == "Paused", "the page says Paused (%r)" % (last_shell_text(),))
+    jump(sh, DAY + HOUR)
+    check(net.asked == [], "a confirmation that is not saved pauses auto sync (%r)" % (net.asked,))
+    h.down()
+    sh = boot()
+    tp().PREFS.save(**confirmed(sh, last=rtc_s()))
+    net = Net(sh, skew=30)
+    page(sh, 4)
+    w = Writes(fail=OSError(28))
+    try:
+        press(sh, A)
+    finally:
+        w.undo()
+    scr = sh.screens["datetime"][0]
+    check(not scr.good and section()["auto"] is True and tp().SYNC.hold, "Off not saved (%r)" % (scr.message,))
+    jump(sh, DAY + HOUR)
+    check(net.asked == [], "Off that is not saved still stops auto sync (%r)" % (net.asked,))
+    press(sh, A)
+    check(section()["auto"] is False and not tp().SYNC.hold, "Off saved on the next try")
+    h.down()
+
+
+def focus_text(sh):
+    scr = sh.screens["datetime"][0]
+    return scr.rows(sh)[scr.sel][1]
+
+
 def case_reset():
     h.case("reset(): the defaults, the RTC untouched, the other sections kept")
     sh = boot(time={"off": 120, "h24": False, "auto": True, "conf": 3})
@@ -766,5 +929,6 @@ case_editor()
 case_clock_app()
 case_sync_now()
 case_auto()
+case_auto_storage()
 case_reset()
 h.finish("timepage")
