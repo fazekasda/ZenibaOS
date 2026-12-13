@@ -1,0 +1,37 @@
+# Firmware size budget (SET-BUDGET)
+
+The U03 settings audit ([`experiment/setup/audit.py`](../experiment/setup/audit.py)) and the V1 candidate audit ([`experiment/candidate/audit.py`](../experiment/candidate/audit.py)) hold two size limits. Both compare what [`layout.py`](../experiment/storage/layout.py) measures for the linked image against the 2 MiB firmware partition of [`zeniba_layout.h`](../firmware/storage/zeniba_layout.h) (`ZF_FIRMWARE_BYTES` = 2,097,152 B).
+
+| Limit | Value | Fails when |
+| --- | --- | --- |
+| `GROWTH_MAX`: firmware use added over the U01 image | 96 KiB = 98,304 B | growth is 0 or less, or over 98,304 B |
+| `FREE_MIN`: bytes left in the firmware partition | 384 KiB = 393,216 B | fewer than 393,216 B are free |
+
+Both live in `size_budget()` in each audit. Until this change the growth limit was 64 KiB and the free space was only reported. U02 and U04 keep their 64 KiB growth limit. Every other audit check is unchanged: static SRAM equal to U01's, no function added or changed in size, the frozen module names, the candidate's growth within 256 B of the U02, U03 and U04 growth added up, and the S02 layout.
+
+## Why the limit moved
+
+The growth limit is a tripwire for frozen Python. It is not a flash limit. The 64 KiB dates from U03's first image (`1135e01`), which froze only Boot apps, Set clock and the file browser and grew by 8,368 B ([settings notes](settings-files.md#image-audit)). The settings pages are larger. The table gives the audit figures from the build host on 13 December 2026, for `main` and the heads of the two open settings PRs. Each row is a separate build. U01 is the same image in all of them: 1,592,340 B used, 504,812 B free.
+
+| Image | Commit | Growth over U01 | Firmware use | Free |
+| --- | --- | --- | --- | --- |
+| U03 | `main` at `5a5fec9` | +20,120 B | 1,612,460 B | 484,692 B |
+| Candidate | `main` at `5a5fec9` | +25,084 B | 1,617,424 B | 479,728 B |
+| U03 | SET06 Wi-Fi page (#53) at `8cfffd47` | +47,472 B | 1,639,812 B | 457,340 B |
+| Candidate | SET06 Wi-Fi page (#53) at `8cfffd47` | +52,436 B | 1,644,776 B | 452,376 B |
+| U03 | SET07 Power page (#54) at `2840009` | +28,764 B | 1,621,104 B | 476,048 B |
+| Candidate | SET07 Power page (#54) at `2840009` | +33,712 B | 1,626,052 B | 471,100 B |
+
+Against `main`, the Wi-Fi page adds 27,352 B to the candidate and the Power page adds 8,628 B. These two numbers are measured.
+
+The rest of this section is projection. No image holds both pages yet. Adding the two measured increments to `main` gives about 61,064 B of candidate growth, which leaves about 4.5 KB under the old 64 KiB limit. The remaining settings pages (Date & time, Profile, System) and the guest API are projected to bring the candidate's growth over U01 to about 81 to 94 KB. That is an estimate, not a build. Even read as KiB, 94 is under 96 KiB, so the new limit gives the projection a margin of a few KB, not an open allowance.
+
+## Why the free-space floor
+
+`GROWTH_MAX` is relative to U01, so it cannot see U01 itself growing. `FREE_MIN` is an absolute floor on the partition. With U01 as measured, a candidate at the full 98,304 B of growth would use 1,690,644 B and leave 406,508 B free, which passes the 393,216 B floor. The floor therefore fails first only if U01 also grows by more than 13,292 B. Either check failing means the budget needs a new decision. Do not raise a limit to make a page fit without one.
+
+## Tests
+
+`nix build .#checks.x86_64-linux.size-budget-tests` runs [`experiment/candidate/test/size_budget.py`](../experiment/candidate/test/size_budget.py) against both audits. It checks both limits at the boundary: 98,304 B growth and 393,216 B free pass, 98,305 B growth or 393,215 B free fail, each failing only its own check and naming the measured value and the limit. Growth of 0 or less fails. It also checks that `main()` passes every `size_budget()` result to `expect()` and that no other check reads the limits.
+
+The image audits `tufty2350-u03-settings` and `tufty2350-v1-candidate` run the same checks on the built images.

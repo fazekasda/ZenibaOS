@@ -6,7 +6,8 @@ Inspects the built ELF and UF2 without running them and compares them with
 the U01 launcher image they extend:
 
   * identity: board name and version string;
-  * layout: the S02 layout tool on both images, firmware growth;
+  * layout: the S02 layout tool on both images, firmware growth and the
+    free space left (size_budget(), docs/size-budget.md);
   * the frozen code is the tested source: every string constant of this
     task's modules and of zeniba_shell.py is in the image, and the module
     names are frozen (the image build already fails unless the frozen
@@ -35,7 +36,18 @@ FROZEN = ("zeniba_prefs.py", "zeniba_files.py", "zeniba_display.py", "zeniba_dev
           "zeniba_power_page.py")
 # Functions allowed to differ in size from U01. Must stay empty.
 ALLOW = ()
-GROWTH_MAX = 64 * 1024
+# Firmware size budget (docs/size-budget.md): what this image may add over
+# U01, and what its firmware partition must keep free.
+GROWTH_MAX = 96 * 1024
+FREE_MIN = 384 * 1024
+
+
+def size_budget(grow, free):
+    """The firmware size checks as (passed, message) pairs: grow is the
+    firmware use this image adds over U01, free the bytes left in its
+    firmware partition, both as layout.py measures them."""
+    return [(0 < grow <= GROWTH_MAX, "frozen bytecode added: %+d bytes, at most %d" % (grow, GROWTH_MAX)),
+            (free >= FREE_MIN, "firmware partition keeps %d bytes free, at least %d" % (free, FREE_MIN))]
 
 
 def load_module(name, path):
@@ -87,7 +99,9 @@ def main():
     with open(os.path.join(a.out, "layout.txt"), "w") as f:
         f.write(lay.stdout + lay.stderr)
     expect(lay.returncode == 0, "layout.py: this image and U01 fit the V1 layout")
-    uses = [int(u) for u in re.findall(r"firmware use: (\d+) bytes", lay.stdout)]
+    fw = [(int(u), int(f)) for u, f in
+          re.findall(r"firmware use: (\d+) bytes \(.*?\), (\d+) bytes \(\d+ KiB\) free", lay.stdout)]
+    uses = [u for u, _ in fw]
     expect(len(uses) == 2, "layout.py reports both images' firmware use (%r)" % uses)
 
     # ---- frozen sources ----
@@ -127,9 +141,11 @@ def main():
     lines.append("static SRAM: u01=%d %s=%d delta=%+d" % (static_u01, TAG, static, static - static_u01))
     if len(uses) == 2:
         lines.append("firmware partition use: %s=%d u01=%d delta=%+d, %d bytes free"
-                     % (TAG, uses[0], uses[1], uses[0] - uses[1], FIRMWARE_END - FLASH_START - uses[0]))
-        expect(0 < uses[0] - uses[1] <= GROWTH_MAX,
-               "frozen bytecode added: %+d bytes, at most %d" % (uses[0] - uses[1], GROWTH_MAX))
+                     % (TAG, uses[0], uses[1], uses[0] - uses[1], fw[0][1]))
+        expect(fw[0][1] == FIRMWARE_END - FLASH_START - uses[0],
+               "layout.py's free bytes are what the 2 MiB firmware partition leaves (%d)" % fw[0][1])
+        for ok, msg in size_budget(uses[0] - uses[1], fw[0][1]):
+            expect(ok, msg)
     expect(static == static_u01, "static SRAM unchanged from U01 (%+d)" % (static - static_u01))
     with open(os.path.join(a.out, "memory.txt"), "w") as f:
         f.write("\n".join(lines) + "\n")

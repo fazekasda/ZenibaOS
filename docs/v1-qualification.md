@@ -98,7 +98,7 @@ Each of the ten mutants fails its designated check, so all ten `ok   mutant` lin
 `nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py) (36 checks), which passes for this image. The audit inspects the built ELF and UF2 without running them and covers:
 
 - identity: the board name and version string;
-- layout: the S02 layout tool on the candidate and the U01, U02, U03 and U04 images, and the firmware growth;
+- layout: the S02 layout tool on the candidate and the U01, U02, U03 and U04 images, firmware growth of at most 96 KiB and at least 384 KiB left free in the firmware partition ([size budget](size-budget.md));
 - the frozen code is the tested source: every string constant of the five extension modules, of `zeniba_shell.py` and of the three P08 gate modules is in the image, and every name in the shell's `EXTENSIONS` tuple is frozen;
 - no function changed size and none was added, and static SRAM is U01's;
 - the candidate's growth over U01 is the U02, U03 and U04 images' growth added up, within a slack of 256 bytes, so it adds nothing they do not;
