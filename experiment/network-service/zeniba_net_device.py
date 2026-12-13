@@ -6,12 +6,14 @@
 #   association  network.WLAN(STA_IF), the CYW43 driver
 #   DNS          _zeniba_net, a non-blocking wrapper of lwIP dns_gethostbyname
 #   TCP          modlwip sockets, non-blocking
+#   UDP          modlwip sockets, non-blocking, for the SNTP query (SET09A)
 #   TLS          the `tls` module (mbedTLS), CERT_REQUIRED, SNI and hostname
 #                check, trust anchor loaded from DER
 #   clock        time.gmtime(), the always-on timer that mbedTLS also reads
 #
 # Every call here runs on core 0 from Service.poll(), join() or leave().
 import errno
+import os
 import select
 import socket
 import time
@@ -36,6 +38,7 @@ class Port:
     def __init__(self):
         self.wlan = network.WLAN(network.STA_IF)
         self._pollers = {}
+        self._peers = {}  # id of a UDP socket -> its server's address
         # Radio power saving. Off by default: P08 measures radio servicing
         # gaps with it off, and HF10 leaves the choice to a later Power menu.
         self.power_save = False
@@ -188,8 +191,45 @@ class Port:
                 return b""
             raise
 
+    # -- UDP ---------------------------------------------------------------------
+
+    def random(self, n):
+        return os.urandom(n)
+
+    def udp_open(self, addr, port):
+        """A non-blocking UDP socket connected to the numeric address `addr`.
+        lwIP then drops datagrams from any other address or port, so they
+        cannot fill modlwip's four-entry queue."""
+        # No socket type: the pinned getaddrinfo() warns about SOCK_DGRAM.
+        peer = socket.getaddrinfo(addr, port)[0][-1]
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.setblocking(False)
+            s.connect(peer)
+            self._peers[id(s)] = peer
+        except BaseException:
+            s.close()
+            raise
+        return s
+
+    def udp_send(self, s, data):
+        return s.send(data)
+
+    def udp_recv(self, s, n):
+        """None when nothing is waiting, else (data, from_server). A longer
+        datagram is cut to n bytes. The source is compared as well, because
+        lwIP takes any sender on a socket connected to 0.0.0.0."""
+        try:
+            data, source = s.recvfrom(n)
+        except OSError as e:
+            if e.errno == errno.EAGAIN:
+                return None
+            raise
+        return data, source == self._peers[id(s)]
+
     def close(self, s):
         self._pollers.pop(id(s), None)
+        self._peers.pop(id(s), None)
         s.close()
 
     # -- errors ------------------------------------------------------------------
