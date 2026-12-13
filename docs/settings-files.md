@@ -3,8 +3,9 @@
 Two launcher rows. Row 200 "Settings" opens a menu of settings pages:
 "Display" ([its own notes](display-settings.md)), "Date & time"
 ([its own notes](date-time.md)), which replaced U03's "Set clock" and opens
-the same six-field editor in local time, and "Boot apps", which chooses the
-foreground and the worker a boot starts, each independently or None. Row
+the same six-field editor in local time, "Boot apps", which chooses the
+foreground and the worker a boot starts, each independently or None, and
+the other pages in the table below, seven in all with "System" last. Row
 220 "Files" browses the public volume read-only and deletes app packages
 from `/system/apps`. U03 had Boot apps and Set clock as launcher rows 200
 and 210; SET01 moved them into the menu.
@@ -20,7 +21,12 @@ the launcher, as HOME does from here and from every page. C in a page, or B
 on the first field of Set clock, comes back to the menu with that page still
 selected. The lines at the bottom say what the selected page is set to. The
 menu shows only pages that are in the image, so there are no rows for
-things that do not exist yet.
+things that do not exist yet. Its seven rows fit the panel at once.
+
+The launcher's Settings row lists a short name for each page,
+`zeniba_prefs.SHORT`, so all seven fit its two detail lines: `Wi-Fi,
+display, power,` and `time, profile, boot, info`. A page without a short
+name is listed by its label in lower case.
 
 ### Adding a settings page
 
@@ -49,9 +55,9 @@ def attach(sh):
 | 40 | Date & time; Set clock only without that page | `zeniba_time_page` ([date and time](date-time.md)); `zeniba_prefs` |
 | 50 | Profile | `zeniba_profile` ([profile](profile.md)) |
 | 60 | Boot apps | `zeniba_prefs` |
-| 90 | System | `zeniba_system` (reserved) |
+| 90 | System | `zeniba_system` ([system page](system-page.md)) |
 
-`zeniba_prefs.PAGES` already names the reserved modules. At the end of its
+`zeniba_prefs.PAGES` names these modules. At the end of its
 `attach()` it has the shell attach each one that the image freezes, so a new
 page with one of these names needs no change to the menu, to the shell or to
 its `EXTENSIONS`. A missing one is skipped without a log line. One that

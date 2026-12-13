@@ -52,7 +52,7 @@ TASKS = ("zenibaos-u02-procman", "zenibaos-u03-settings", "zenibaos-u04-refapps"
 # Frozen modules that are not in the shell's EXTENSIONS: the settings pages
 # of zeniba_prefs.PAGES that this image has, and what they import.
 PAGES = ("zeniba_display", "zeniba_wifi_page", "zeniba_power_page", "zeniba_time_page",
-         "zeniba_profile")  # in zeniba_prefs.PAGES order
+         "zeniba_profile", "zeniba_system")  # in zeniba_prefs.PAGES order
 LIBS = PAGES + ("zeniba_keyboard", "zeniba_device")
 APPS = ("apps/clock/main.py", "apps/minutely/app.json", "apps/minutely/worker.py")
 # The digests docs/v1-qualification.md records; a change to apps/ must

@@ -105,7 +105,7 @@ A field that is not valid reads as its default. The section takes about 100 byte
 | --- | --- |
 | `zeniba_time_page.reset(sh)` | Removes the `time` section: offset 0, 24h, auto sync off, no confirmation. Cancels a running query. The RTC keeps its time |
 
-It raises `OSError` or `ValueError` like `zeniba_device.Section.reset()`, with the file unchanged.
+It raises `OSError` or `ValueError` like `zeniba_device.Section.reset()`, with the file unchanged. Reset preferences on the [System page](system-page.md#reset-preferences) calls it.
 
 ## Host tests
 
