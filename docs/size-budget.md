@@ -24,7 +24,16 @@ The growth limit is a tripwire for frozen Python. It is not a flash limit. The 6
 
 Against `main`, the Wi-Fi page adds 27,352 B to the candidate and the Power page adds 8,628 B. These two numbers are measured.
 
-The rest of this section is projection. No image holds both pages yet. Adding the two measured increments to `main` gives about 61,064 B of candidate growth, which leaves about 4.5 KB under the old 64 KiB limit. The remaining settings pages (Date & time, Profile, System) and the guest API are projected to bring the candidate's growth over U01 to about 81 to 94 KB. That is an estimate, not a build. Even read as KiB, 94 is under 96 KiB, so the new limit gives the projection a margin of a few KB, not an open allowance.
+Both pages together, measured on the merge of `main` at `6237248` into #53 (the Wi-Fi page with its review fixes and the Power page):
+
+| Image | Growth over U01 | Firmware use | Free |
+| --- | --- | --- | --- |
+| U03 | +57,100 B | 1,649,440 B | 447,712 B |
+| Candidate | +62,048 B | 1,654,388 B | 442,764 B |
+
+That is 36,964 B of candidate growth over `main` at `5a5fec9`: the two increments above plus about 1,000 B from the Wi-Fi review fixes.
+
+The measured 62,048 B leaves 3,488 B under the old 64 KiB limit. The rest of this section is projection. The remaining settings pages (Date & time, Profile, System) and the guest API are projected to bring the candidate's growth over U01 to about 81 to 94 KB. That is an estimate, not a build. Even read as KiB, 94 is under 96 KiB, so the new limit gives the projection a margin of a few KB, not an open allowance.
 
 ## Why the free-space floor
 

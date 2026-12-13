@@ -3,8 +3,9 @@
 # image:     the U01 launcher image with all five shell extensions frozen
 #            beside zeniba_shell: U02's zeniba_procman, U03's zeniba_prefs
 #            and zeniba_files, U04's zeniba_netapi and zeniba_power, and
-#            SET01's zeniba_display and zeniba_device, which zeniba_prefs
-#            brings in, and SET07's zeniba_power_page, which it attaches. The
+#            what zeniba_prefs brings in: SET06's zeniba_wifi_page with the
+#            SET02 zeniba_keyboard, SET01's zeniba_display and
+#            zeniba_device, and SET07's zeniba_power_page. The
 #            sources are the ones the per-task images freeze, unchanged.
 #            The reference apps are not frozen: a wearer installs them from
 #            apps/ over USB, so the check records their digests instead.
@@ -41,11 +42,13 @@ let
     ../refapps/zeniba_power.py
   ];
   # Modules the shell does not name: settings pages, which zeniba_prefs
-  # attaches, and what they import.
+  # attaches, and what they import, in audit.py's LIBS order.
   libs = [
     ../setup/zeniba_display.py
-    ../setup/zeniba_device.py
+    ../setup/zeniba_wifi_page.py
     ../setup/zeniba_power_page.py
+    ../setup/zeniba_keyboard.py
+    ../setup/zeniba_device.py
   ];
   # The reference apps the bench installs over USB.
   apps = [
@@ -70,9 +73,11 @@ let
       # The shell is U01's, byte for byte.
       cmp tufty2350/modules/zeniba/zeniba_shell.py ${../launcher/zeniba_shell.py}
       cmp tufty2350/modules/zeniba/zeniba_ui.py ${../launcher/zeniba_ui.py}
-      for m in zeniba_procman zeniba_prefs zeniba_files zeniba_netapi zeniba_power zeniba_display zeniba_device zeniba_power_page; do
+      for m in zeniba_wifi_page zeniba_keyboard zeniba_procman zeniba_prefs zeniba_files zeniba_netapi zeniba_power zeniba_display zeniba_device zeniba_power_page; do
         test ! -e tufty2350/modules/zeniba/$m.py
       done
+      install -m644 ${../setup/zeniba_wifi_page.py} tufty2350/modules/zeniba/zeniba_wifi_page.py
+      install -m644 ${../setup/zeniba_keyboard.py} tufty2350/modules/zeniba/zeniba_keyboard.py
       install -m644 ${../procman/zeniba_procman.py} tufty2350/modules/zeniba/zeniba_procman.py
       install -m644 ${../setup/zeniba_prefs.py} tufty2350/modules/zeniba/zeniba_prefs.py
       install -m644 ${../setup/zeniba_files.py} tufty2350/modules/zeniba/zeniba_files.py
@@ -95,6 +100,8 @@ let
     root = ../..;
     fileset = fs.unions [
       ./test
+      ../setup/zeniba_wifi_page.py
+      ../setup/zeniba_keyboard.py
       ../procman/zeniba_procman.py
       ../setup/zeniba_prefs.py
       ../setup/zeniba_files.py
@@ -109,11 +116,13 @@ let
       ../launcher/zeniba_shell.py
       ../launcher/zeniba_ui.py
       ../launcher/test/run.py
+      ../launcher/test/report_size.py
       ../launcher/test/shellkit.py
       ../launcher/test/fake
       ../packages/zeniba_packages.py
       ../netconfig/zeniba_wifi.py
       ../network-service/zeniba_net.py
+      ../network-service/zeniba_wifiscan.py
       ../usbdisk/zeniba_disk.py
       ../usbdisk/test/fake/rp2.py
       ../volumes/_boot_fat.py
@@ -138,8 +147,9 @@ let
     cp experiment/volumes/_boot_fat.py experiment/volumes/zeniba_volumes.py experiment/volumes/zeniba_settings.py \
       experiment/volumes/zeniba_recovery.py experiment/storage/zeniba_storage.py experiment/usbdisk/zeniba_disk.py \
       experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py \
-      experiment/network-service/zeniba_net.py experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py \
-      experiment/launcher/main.py "$src/"
+      experiment/network-service/zeniba_net.py experiment/network-service/zeniba_wifiscan.py \
+      experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py experiment/launcher/main.py "$src/"
+    cp experiment/setup/zeniba_wifi_page.py experiment/setup/zeniba_keyboard.py "$src/"
     cp experiment/procman/zeniba_procman.py experiment/setup/zeniba_prefs.py experiment/setup/zeniba_files.py \
       experiment/setup/zeniba_display.py experiment/setup/zeniba_device.py \
       experiment/refapps/zeniba_netapi.py experiment/refapps/zeniba_power.py "$src/"
@@ -183,6 +193,12 @@ let
         grep -Eqx 'mutants: ([1-9][0-9]*) passed of \1' "$fixture-log"
         grep -qx "$fixture host tests: ok" "$fixture-log"
       done
+      # CI stores this output as one report of at most 2 MiB (ci/results.sh).
+      # Keep it within 1 MiB, so pages and mutants still to come have room.
+      python3 -I experiment/launcher/test/report_size.py $((1024 * 1024)) test-log logs/* > report-size \
+        || { cat report-size; exit 1; }
+      cat report-size
+      cat report-size >> test-log
       runHook postBuild
     '';
     installPhase = ''
@@ -206,6 +222,9 @@ let
     "processes-refused"
     "processes-long-names"
     "settings"
+    "wifi"
+    "wifi-network"
+    "wifi-hidden-name"
     "display"
     "brightness"
     "brightness-preview"

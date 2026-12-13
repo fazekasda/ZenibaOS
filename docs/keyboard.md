@@ -1,6 +1,6 @@
 # On-screen keyboard (SET02)
 
-[`zeniba_keyboard.py`](../experiment/setup/zeniba_keyboard.py) lets the wearer type short text with the five buttons: a network name, a Wi-Fi key, a badge name. It is a library for shell screens. It adds no launcher row, no extension and no network code, and nothing in the V1 images imports it yet. The personalization and Wi-Fi screens that come later use it and freeze it beside their own module.
+[`zeniba_keyboard.py`](../experiment/setup/zeniba_keyboard.py) lets the wearer type short text with the five buttons: a network name, a Wi-Fi key, a badge name. It is a library for shell screens. It adds no launcher row, no extension and no network code. The [Wi-Fi page](wifi-settings.md) (SET06) is its first user and freezes it into the U03 image and the candidate. Personalization will use it too.
 
 No badge has shown it. Everything below comes from the host fixture and the preview, which use the shell, `zeniba_ui` and the badge's C font.
 
@@ -150,7 +150,7 @@ writes the frames as 320 x 240 PNG files and `contact-sheet.png`, through the ba
 
 ## On a badge
 
-Not run. With the [V1 bench procedure](v1-bench.md), once a screen uses the keyboard:
+Not run. With the [V1 bench procedure](v1-bench.md), on the Wi-Fi page's Hidden network and password keyboards:
 
 1. Read every lower case letter at arm's length at the boot backlight. Check that `g q y`, `l 1 I |`, `o 0 O` and `c C`, `s S`, `v V`, `w W`, `x X`, `z Z` are easy to tell apart.
 2. Type a 20-character mixed key and time it. Count presses against the host figure.
