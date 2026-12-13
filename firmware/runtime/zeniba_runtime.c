@@ -51,6 +51,7 @@
 #include "zeniba_ops.h"
 #include "zeniba_op_open.h"
 #include "zeniba_relay.h"
+#include "zeniba_heapsample.h"
 #include "zeniba_safepoint.h"
 #include "zeniba_supervisor.h"
 
@@ -70,7 +71,6 @@
 // AppRef values 1..ZENIBA_APPS index the registry.
 #define ZENIBA_APPS 8
 #define STACK_PAINT 0x5aa5c33cu
-#define HEAP_SAMPLE_US 50000u
 // How long a collection waits for the other core to park before it gives up
 // and collects nothing. See __wrap_gc_collect.
 #define PARK_TIMEOUT_US 250000u
@@ -226,7 +226,8 @@ static bool initialized;
 static bool in_loop;
 static bool registry_frozen;
 static bool interrupt_pending;
-static uint32_t heap_peak_used, heap_total, heap_last_sample;
+// The last gc_info() sample. zeniba_heapsample.h says when it is taken.
+static zh_heap_t heap_sample;
 static mp_sched_node_t relay_node;
 static mp_sched_node_t finalise_node;
 static bool finalise_running;
@@ -1172,14 +1173,15 @@ static void own_telemetry(telemetry_t *t, bool measure_stack) {
     t->refused = c->refused;
 }
 
-static void sample_heap(void) {
+// One walk of the whole allocation table under the GC lock: about 45 ms on
+// the badge's 8 MB heap. Kept out of line so that the audit can check that
+// only init() and run() walk, never stats().
+static __attribute__((noinline)) void heap_walk(void *ctx, uint32_t *total, uint32_t *used) {
+    (void)ctx;
     gc_info_t info;
     gc_info(&info);
-    heap_total = info.total;
-    if (info.used > heap_peak_used) {
-        heap_peak_used = info.used;
-    }
-    heap_last_sample = time_us_32();
+    *total = (uint32_t)info.total;
+    *used = (uint32_t)info.used;
 }
 
 // ---- protected calls ----
@@ -1523,9 +1525,8 @@ static mp_obj_t zeniba_init(void) {
     cores[0].thread = mp_thread_get_state();
     registry_frozen = false;
     interrupt_pending = false;
-    heap_peak_used = 0;
     paint_stack((uint32_t *)&__StackBottom, (uint32_t *)&__StackTop);
-    sample_heap();
+    zh_reset(&heap_sample, time_us_32(), heap_walk, NULL);
     initialized = true;
     return mp_const_none;
 }
@@ -1682,9 +1683,7 @@ static mp_obj_t zeniba_run(mp_obj_t ms_in) {
             zr_drain_notices();
             zr_background();
             finalise_pending();
-            if (time_us_32() - heap_last_sample >= HEAP_SAMPLE_US) {
-                sample_heap();
-            }
+            zh_poll(&heap_sample, time_us_32(), heap_walk, NULL);
             if (interrupt_pending) {
                 interrupt_pending = false;
                 mp_raise_type(&mp_type_KeyboardInterrupt);
@@ -2061,7 +2060,8 @@ static void put(mp_obj_t dict, qstr key, mp_obj_t value) {
 
 static mp_obj_t zeniba_stats(void) {
     require_ready();
-    sample_heap();
+    // The last sample that init() or run() took. stats() does not walk.
+    zh_heap_t h = zh_last(&heap_sample);
     // Snapshots first, then the allocations that build the dict.
     telemetry_t f, w;
     own_telemetry(&f, true);
@@ -2093,8 +2093,9 @@ static mp_obj_t zeniba_stats(void) {
     put(d, MP_QSTR_stack_size, pair(f.stack_size, w.stack_size));
     put(d, MP_QSTR_stack_peak, pair(f.stack_peak, w.stack_peak));
     put(d, MP_QSTR_stack_core1_base, mp_obj_new_int_from_uint(w.stack_base));
-    put(d, MP_QSTR_heap_total, mp_obj_new_int_from_uint(heap_total));
-    put(d, MP_QSTR_heap_peak_used, mp_obj_new_int_from_uint(heap_peak_used));
+    put(d, MP_QSTR_heap_total, mp_obj_new_int_from_uint(h.total));
+    put(d, MP_QSTR_heap_used, mp_obj_new_int_from_uint(h.used));
+    put(d, MP_QSTR_heap_peak_used, mp_obj_new_int_from_uint(h.peak));
     put(d, MP_QSTR_acks_rejected, pair(r.acks_rejected, r.last_ack_error));
     put(d, MP_QSTR_lock_violations, pair(f.lock_violations, w.lock_violations));
     put(d, MP_QSTR_wrong_core, pair(f.wrong_core, w.wrong_core));

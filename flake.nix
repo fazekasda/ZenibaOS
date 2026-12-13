@@ -331,8 +331,9 @@
           # The C header and the host build of the Rust supervisor, driven
           # from C the way the runtime adapter drives it, plus the adapter's
           # MicroPython-independent parts: the core 0 relay with a simulated
-          # worker and clock, the collector's safepoint decisions, the
-          # operation table and the S01 IPC table.
+          # worker and clock, the collector's safepoint decisions, the heap
+          # sampling rule on a fake clock, the operation table and the S01 IPC
+          # table.
           runtime-host-abi = pkgs.stdenv.mkDerivation {
             name = "check-runtime-host-abi";
             src = ./firmware;
@@ -347,12 +348,13 @@
               $CC $cflags runtime/tests/host_supervisor.c "$lib" -Wl,--gc-sections -o host_supervisor
               $CC $cflags runtime/tests/host_relay.c runtime/zeniba_relay.c "$lib" -Wl,--gc-sections -o host_relay
               $CC $cflags runtime/tests/host_safepoint.c -o host_safepoint
+              $CC $cflags runtime/tests/host_heapsample.c -o host_heapsample
               $CC $cflags runtime/tests/host_ops.c runtime/zeniba_ops.c "$lib" -Wl,--gc-sections -o host_ops
               $CC $cflags runtime/tests/host_ipc.c runtime/zeniba_ipc.c runtime/zeniba_ops.c "$lib" -Wl,--gc-sections -o host_ipc
-              for t in host_supervisor host_relay host_safepoint host_ops host_ipc; do
+              for t in host_supervisor host_relay host_safepoint host_heapsample host_ops host_ipc; do
                 ./$t | tee -a test-log
               done
-              test "$(grep -c ': ok$' test-log)" -eq 5
+              test "$(grep -c ': ok$' test-log)" -eq 6
               runHook postBuild
             '';
             installPhase = ''
