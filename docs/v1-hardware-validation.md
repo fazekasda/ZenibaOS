@@ -101,7 +101,7 @@ The 13 steps of the [V1 bench](v1-bench.md#the-wearer-workflow-on-a-badge), in t
 | Step | Kind | Action | Console evidence |
 | --- | --- | --- | --- |
 | H5.01 | auto | Copy `apps/clock`, `apps/minutely`, `wifi.json` and `ca.der` to `/system`, eject | Digests match after the eject; `launcher: 2 packages` |
-| H5.02 | manual | Launcher, Boot apps: foreground clock, worker minutely | `defaults foreground='clock' worker='minutely'` |
+| H5.02 | manual | Launcher, Settings, Boot apps: foreground clock, worker minutely | `defaults foreground='clock' worker='minutely'` |
 | H5.03 | auto | Reset through the REPL | `boot selection foreground='clock' worker='minutely'`, `worker minutely spawned`, `foreground clock launched`, `Wi-Fi join started` in that order |
 | H5.04 | manual | Read the clock; wait for the first fetch | The time advances; the worker's first fetch ends OK; dnsmasq logs one `example.com` query |
 | H5.05 | manual | HOME | Launcher opens with the clock held; `procman: Home gen=...` |
@@ -113,7 +113,7 @@ The 13 steps of the [V1 bench](v1-bench.md#the-wearer-workflow-on-a-badge), in t
 | H5.11 | manual | Reset with C held | Recovery, nothing started, no radio, no extension attached |
 | H5.12 | auto | Disk mode, copy the intact `main.py` back, eject | Digest matches |
 | H5.13 | auto | Reset | The repaired clock boots as the default and draws the time |
-| H5.14 | manual | Set clock: one hour later, then set | `clock set to ...`; the PCF85063A and the always-on timer both hold the new time (HF2). The host then sets the right time through `rtc_set()` |
+| H5.14 | manual | Settings, Set clock: one hour later, then set | `clock set to ...`; the PCF85063A and the always-on timer both hold the new time (HF2). The host then sets the right time through `rtc_set()` |
 
 Gates: U05's integrated workflow, and the U01, U02, U03, U04 and S04 to S06 items it exercises: the shell frozen on the rp2 port, a real USB copy and eject, HTTPS with `/system/ca.der` and the set clock, the Processes and Files screens on the panel, real stop and delete times.
 
@@ -163,7 +163,7 @@ With clock and minutely running:
 
 ### H9 · Timed power run
 
-Full charge, then the LiPo alone: clock and minutely, backlight at the shell's level 128 of 255 (the board boots at 230; the power extension sets 128). The host pings the badge's hotspot address once a minute and keeps the dnsmasq query log, so it records each completed request and the minute the badge stops answering. Fill the measured inputs into the [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate). Gate: U05's timed run.
+Full charge, then the LiPo alone: clock and minutely, backlight at the shell's level 128 of 255 (the board boots at 230; the shell sets 128 unless Display in Settings saved another level). The host pings the badge's hotspot address once a minute and keeps the dnsmasq query log, so it records each completed request and the minute the badge stops answering. Fill the measured inputs into the [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate). Gate: U05's timed run.
 
 ### H10 · Restore and report
 

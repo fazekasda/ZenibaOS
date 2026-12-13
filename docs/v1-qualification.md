@@ -39,6 +39,7 @@ UI01 redrew the firmware screens and the clock after that build ([console design
 | coexist: reserved row ranges, one home claimant, distinct screens | Each extension's rows lie in its reserved range, exactly one module claims Home, and no two extensions share a screen |
 | coexist: every stop an extension makes goes through the shell | A stop an extension makes is routed through the shell's expect() path, not past it |
 | clock: after a hard reset with the timer at 2021, the first worker fetch is not ERR_CLOCK | A hard reset restarts the always-on timer at 2021; `board.init()` copies the PCF85063A time and the minutely worker's first fetch ends OK, while the control boot with an unset chip logs `clock unset` and its fetch ends ERR_CLOCK without a socket |
+| backlight: every way back lights the saved level; idle over the running apps (SET01) | With 176 saved, a boot, the wakes from Screen off and Sleep and a dark screen left without a key all light 176. Dim and screen off run over the clock and the worker, which keep their instances. Recovery stays at 230, also after the gesture. |
 | workflow: install over USB, eject, choose and boot the defaults | A USB install of the two apps, an eject, and the first boot choosing and starting the saved defaults |
 | workflow: Boot apps saves clock and minutely | Boot apps saves the clock as foreground and minutely as worker |
 | workflow: the reboot starts the defaults | A reboot starts both saved defaults without further input |
@@ -66,8 +67,13 @@ The mutants in `experiment/candidate/test/candidate_mutants.py` each break one r
 | Files deletes without stopping the package | The stop-before-delete call in `zeniba_files.py` | `the running worker was stopped through the shell before the delete` |
 | Files removes the folder before stopping the package | The stop-before-delete order in `zeniba_files.py`: the folder removal moves ahead of the stop call | `the worker slot was already free when the first file was removed` |
 | a foreground that fails is not reported | The shell's report of a failed foreground | `the broken clock returns to the launcher with the reason` |
-| U04 leaves the board's backlight level | U04's `set_level(BACKLIGHT_ON)` in `attach()` | `the candidate shell runs at backlight 128` |
-| U04 lights 128 without registering it with the shell | `set_level()` replaced by U04's own backlight call, as before SET00 | `returning from recovery restores 128` |
+| Display leaves the board's backlight level | The level that `zeniba_display` sets in `attach()` | `the candidate shell runs at backlight 128` |
+| Display lights its level without registering it with the shell | `set_level()` replaced by a backlight call | `returning from recovery restores 128` |
+| U04 replaces the saved level with its own | U04's check that no level is set yet | `the saved level is in use after a boot` |
+| Screen off wakes at 128 | `restore_level()` on the wake press | `the wake from Screen off lights the saved level` |
+| Sleep wakes at 128 | `restore_level()` in `wake()` | `the wake from Sleep lights the saved level` |
+| the step hook lights 128 when a dark screen is left | `restore_level()` in `slow_poll()` | `a dark screen left without a key lights the saved level` |
+| the end of a dim lights a screen that is off on purpose | The check for dark and bright screens when a dim ends | `Screen off from a dimmed launcher stays dark` |
 | recovery from the launcher keeps the wearer's level | The shell's 230 when recovery opens | `recovery from the launcher runs at 230` |
 
 ### Results

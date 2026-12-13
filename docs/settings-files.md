@@ -1,16 +1,77 @@
 # Settings and file browser (U03)
 
-U03 adds three launcher rows. Row 200 "Boot apps" chooses the foreground
-and the worker a boot starts, each independently or None. Row 210
-"Set clock" sets the real-time clock from six fields. Row 220 "Files"
-browses the public volume read-only and deletes app packages from
-`/system/apps`.
+Two launcher rows. Row 200 "Settings" opens a menu of settings pages:
+"Display" ([its own notes](display-settings.md)), "Set clock", which sets
+the real-time clock from six fields, and "Boot apps", which chooses the
+foreground and the worker a boot starts, each independently or None. Row
+220 "Files" browses the public volume read-only and deletes app packages
+from `/system/apps`. U03 had Boot apps and Set clock as launcher rows 200
+and 210; SET01 moved them into the menu.
 
-Both modules are frozen into the U03 image and attach on an ordinary
+The modules are frozen into the U03 image and attach on an ordinary
 boot. No badge has run this image: every statement below comes from the
 host fixtures and the image audit, never from hardware.
 
-## Boot apps (row 200)
+## Settings (row 200)
+
+UP and DOWN move, held buttons repeat, and A opens a page. C goes back to
+the launcher, as HOME does from here and from every page. C in a page, or B
+on the first field of Set clock, comes back to the menu with that page still
+selected. The lines at the bottom say what the selected page is set to. The
+menu shows only pages that are in the image, so there are no rows for
+things that do not exist yet.
+
+### Adding a settings page
+
+A page is an extension screen plus one call. The module is frozen into the
+image and has an `attach(shell)`, like a [shell
+extension](launcher.md#for-later-tasks):
+
+```python
+import zeniba_prefs
+
+def attach(sh):
+    sh.add_screen("wifi", SCREEN)
+    zeniba_prefs.add_page(sh, 10, "Wi-Fi", lambda sh, keys: sh.open_screen("wifi"), detail)
+```
+
+| Call | What it does |
+| --- | --- |
+| `zeniba_prefs.add_page(sh, order, label, action, detail="")` | Adds the row. The arguments are those of `Shell.add_row()`: A calls `action(shell, keys)`, and `detail` is a string or `detail(shell)`. Rows sort by `order`, then by registration. |
+| `zeniba_prefs.back(sh)` | Opens the menu again with the page's row selected. A page calls it for C, and `sh.open_launcher("")` for HOME. |
+
+| Order | Page | Module |
+| --- | --- | --- |
+| 10 | Wi-Fi | `zeniba_wifi_page` (reserved) |
+| 20 | Display | `zeniba_display` |
+| 30 | Power | `zeniba_power_page` (reserved) |
+| 40 | Set clock; Date & time later | `zeniba_prefs`; `zeniba_time_page` (reserved) |
+| 50 | Profile | `zeniba_profile` (reserved) |
+| 60 | Boot apps | `zeniba_prefs` |
+| 90 | System | `zeniba_system` (reserved) |
+
+`zeniba_prefs.PAGES` already names the reserved modules. At the end of its
+`attach()` it has the shell attach each one that the image freezes, so a new
+page with one of these names needs no change to the menu, to the shell or to
+its `EXTENSIONS`. A missing one is skipped without a log line. One that
+raises loses its own row, screens and hooks, and the other pages stay. A
+module that is in `EXTENSIONS` after `zeniba_prefs`, such as
+`zeniba_power`, can call `add_page()` from its own `attach()` too.
+
+Only frozen modules are tried. The private volume is on the import path, and
+without that rule a file there named after a reserved page would run as
+system code.
+
+To ship a page, freeze its module in `experiment/setup/default.nix` (the
+U03 image, its `modules` and the fixture's sources) and in
+`experiment/candidate/default.nix` (`libs`), and add its name to `FROZEN`
+in the first audit and to `PAGES`, or `LIBS` for a module it imports, in the
+second. The candidate's audit fails if a page is frozen that it does not
+name. Store what the wearer chooses with
+[`zeniba_device.Section`](display-settings.md#the-preference-file), and set
+`screen.awake` while something must stay readable.
+
+## Boot apps (in Settings)
 
 The screen has two independent selectors, foreground and worker, plus a
 Save row. Each selector lists None first, then the package ids from the
@@ -19,7 +80,8 @@ appended at the end, so the screen shows what is saved and keeping it
 writes nothing. The cursor starts on the saved choice, compared without
 regard to case, so a saved default in different case still shows as
 saved. UP/DOWN move between rows, A and B step a choice forward and
-back, and A or B on Save saves. HOME or C leaves without saving.
+back, and A or B on Save saves. C goes back to Settings and HOME to the
+launcher, both without saving.
 The saved pair stays on screen under the rows, one line for each name.
 
 Saving goes through `zeniba_settings.save()`, the selection's only
@@ -29,15 +91,15 @@ writes nothing; the screen says "Unchanged; nothing written." A new
 choice applies at the next boot or `start_defaults()`; nothing here
 launches or stops an app.
 
-## Set clock (row 210)
+## Set clock (in Settings)
 
 The screen edits six fields: year, month, day, hour, minute and second.
 It opens with the RTC's current time when the board reports one, or a
 fresh default of 2026-01-01 00:00:00. UP/DOWN change the field under the
 cursor within its range, A moves right and on the seconds sets the
-clock, B moves left and on the year leaves. HOME leaves without setting.
-The key strip says `PREV` where B moves left and `EXIT` where a key
-leaves. The result is blue only when `rtc_set()` succeeded; an invalid
+clock, B moves left and on the year goes back to Settings. HOME leaves
+for the launcher without setting. The key strip says `PREV` or `BACK` for
+B and `EXIT` for HOME. The result is blue only when `rtc_set()` succeeded; an invalid
 time, an RTC status and an `OSError` are all coral.
 
 The year range is 2000 to 2099; the other fields are a real month day,
@@ -107,8 +169,10 @@ and stops nothing.
 
 | Call | Used for |
 | --- | --- |
-| `add_row` | the three launcher rows 200, 210, 220 |
-| `add_screen` | the boot, clock, files and delete screens |
+| `add_row` | the launcher rows 200 and 220 |
+| `attach_extensions` | attaching the settings pages |
+| `detail`, `run_row` | a menu row's detail and action, with a failure contained |
+| `add_screen` | the menu, boot, clock, files and delete screens |
 | `open_screen` | opening a screen from a row or from a folder |
 | `open_launcher` | leaving any screen back to the launcher |
 | `affected` | listing what a delete would stop, on the confirmation |
@@ -122,9 +186,10 @@ and stops nothing.
 ## Host tests
 
 `nix build .#checks.x86_64-linux.setup-host-tests` runs the U03 fixture,
-one case per behavior:
+one case per behavior (the menu and Display have [their own
+fixture](display-settings.md#host-tests)):
 
-- attach: both modules attach and add rows 200, 210 and 220
+- attach: both modules attach and add rows 200 and 220
 - boot apps: FG and WK chosen independently, None included, saved and booted
 - boot apps: a saved default in different case is shown and kept when another field is saved
 - set clock: the clock app draws the new time; an invalid time is refused

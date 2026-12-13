@@ -153,7 +153,7 @@ def on_event(ctx, kind, arg):
         draw()
 ```
 
-To run it, copy `apps/clock` to the badge's `apps/` folder over USB disk mode, eject the drive, then choose it in Boot apps or press A on it in the launcher. [Reference apps and power states](reference-apps.md) covers installing both reference apps.
+To run it, copy `apps/clock` to the badge's `apps/` folder over USB disk mode, eject the drive, then choose it in Settings, Boot apps or press A on it in the launcher. [Reference apps and power states](reference-apps.md) covers installing both reference apps.
 
 ## Example: the minutely worker
 
@@ -391,7 +391,7 @@ The design limits are constants read from the `main` base named in the earlier s
 | A broken or deleted app | USB disk mode: the launcher's disk row (900), the recovery menu's "USB disk mode", or a double-tap of RESET. Copy the app again to the drive, then eject: the eject resets the badge into its saved apps. |
 | An app you want gone | Files (row 220): open the package and press B to delete, then confirm. |
 | A worker you want stopped | Processes (row 100): select the slot and press B. Stopping a foreground also stops the worker it owns. |
-| A worker you do not want started at boot | Boot apps (row 200): set either slot to `None`. |
+| A worker you do not want started at boot | Settings, Boot apps: set either slot to `None`. |
 | A corrupt app volume | Storage and recovery (row 910): "Retry the app volume" first; if that fails, "Format the app volume", which erases only after three presses of B and keeps the private settings. |
 | First boot after stock firmware | The settings volume is unmounted. Back up the badge first ([board services](board-services.md#1-back-up-the-badge)): the format erases the stock firmware's files on the settings volume. Storage and recovery (row 910): "Format settings volume", then confirm. |
 | New firmware | Hold HOME/BOOT while pressing RESET. The RP2350 boot ROM drive appears before any firmware runs. |

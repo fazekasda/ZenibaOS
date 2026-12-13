@@ -2,7 +2,9 @@
 #
 # image:     the U01 launcher image with all five shell extensions frozen
 #            beside zeniba_shell: U02's zeniba_procman, U03's zeniba_prefs
-#            and zeniba_files, U04's zeniba_netapi and zeniba_power. The
+#            and zeniba_files, U04's zeniba_netapi and zeniba_power, and
+#            SET01's zeniba_display and zeniba_device, which zeniba_prefs
+#            brings in. The
 #            sources are the ones the per-task images freeze, unchanged.
 #            The reference apps are not frozen: a wearer installs them from
 #            apps/ over USB, so the check records their digests instead.
@@ -38,6 +40,12 @@ let
     ../refapps/zeniba_netapi.py
     ../refapps/zeniba_power.py
   ];
+  # Modules the shell does not name: settings pages, which zeniba_prefs
+  # attaches, and what they import.
+  libs = [
+    ../setup/zeniba_display.py
+    ../setup/zeniba_device.py
+  ];
   # The reference apps the bench installs over USB.
   apps = [
     ../../apps/clock/main.py
@@ -61,16 +69,20 @@ let
       # The shell is U01's, byte for byte.
       cmp tufty2350/modules/zeniba/zeniba_shell.py ${../launcher/zeniba_shell.py}
       cmp tufty2350/modules/zeniba/zeniba_ui.py ${../launcher/zeniba_ui.py}
-      for m in zeniba_procman zeniba_prefs zeniba_files zeniba_netapi zeniba_power; do
+      for m in zeniba_procman zeniba_prefs zeniba_files zeniba_netapi zeniba_power zeniba_display zeniba_device; do
         test ! -e tufty2350/modules/zeniba/$m.py
       done
       install -m644 ${../procman/zeniba_procman.py} tufty2350/modules/zeniba/zeniba_procman.py
       install -m644 ${../setup/zeniba_prefs.py} tufty2350/modules/zeniba/zeniba_prefs.py
       install -m644 ${../setup/zeniba_files.py} tufty2350/modules/zeniba/zeniba_files.py
+      install -m644 ${../setup/zeniba_display.py} tufty2350/modules/zeniba/zeniba_display.py
+      install -m644 ${../setup/zeniba_device.py} tufty2350/modules/zeniba/zeniba_device.py
       install -m644 ${../refapps/zeniba_netapi.py} tufty2350/modules/zeniba/zeniba_netapi.py
       install -m644 ${../refapps/zeniba_power.py} tufty2350/modules/zeniba/zeniba_power.py
     '';
-    installPhase = builtins.replaceStrings [ "zenibaos-u01-launcher" ] [ "zenibaos-v1-candidate" ] old.installPhase;
+    installPhase =
+      builtins.replaceStrings [ "zenibaos-u01-launcher" ] [ "zenibaos-v1-candidate" ]
+        old.installPhase;
     meta = old.meta // {
       description = "The U01 launcher image with every V1 shell extension: the V1 candidate";
     };
@@ -84,6 +96,8 @@ let
       ../procman/zeniba_procman.py
       ../setup/zeniba_prefs.py
       ../setup/zeniba_files.py
+      ../setup/zeniba_display.py
+      ../setup/zeniba_device.py
       ../refapps/zeniba_netapi.py
       ../refapps/zeniba_power.py
       ../refapps/test/fake
@@ -124,6 +138,7 @@ let
       experiment/network-service/zeniba_net.py experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py \
       experiment/launcher/main.py "$src/"
     cp experiment/procman/zeniba_procman.py experiment/setup/zeniba_prefs.py experiment/setup/zeniba_files.py \
+      experiment/setup/zeniba_display.py experiment/setup/zeniba_device.py \
       experiment/refapps/zeniba_netapi.py experiment/refapps/zeniba_power.py "$src/"
     # The reference apps, for the fixture to install and for mutants.
     mkdir -p "$src/apps/clock" "$src/apps/minutely"
@@ -186,6 +201,16 @@ let
     "processes-stopped"
     "processes-refused"
     "processes-long-names"
+    "settings"
+    "display"
+    "brightness"
+    "brightness-preview"
+    "display-timed-out"
+    "dim-after"
+    "screen-off-after"
+    "display-usb"
+    "display-error"
+    "display-reset"
     "boot-apps"
     "boot-apps-error"
     "set-clock-1"
@@ -259,6 +284,7 @@ let
           --p07-audit ${../network-service/audit.py} --s05-audit ${../usbdisk/audit.py} \
           --shell ${../launcher/zeniba_shell.py} --ui ${../launcher/zeniba_ui.py} \
           --modules ${lib.concatMapStringsSep " " (m: "${m}") modules} \
+          --libs ${lib.concatMapStringsSep " " (m: "${m}") libs} \
           --apps ${lib.concatMapStringsSep " " (m: "${m}") apps} \
           --p08 ${../lifecycle/zeniba_p08.py} ${../lifecycle/zeniba_p08_apps.py} ${../lifecycle/zeniba_p08_trace.py} \
           --font ${../board-services/src/clockface.c} --labels ${../packages/test/discovery.py} \

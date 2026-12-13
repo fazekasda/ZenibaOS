@@ -293,6 +293,21 @@ def select(sh, label):
     return sh.items[sh.sel].label == label
 
 
+def open_setting(sh, label):
+    """From the launcher: Settings (SET01), then A on its row called label."""
+    if not select(sh, "Settings"):
+        return False
+    press(sh, A)
+    menu = sh.screens["settings"][0]
+    labels = [i.label for i in menu.items(sh)]
+    if label not in labels:
+        return False
+    for _ in range((labels.index(label) - menu.sel) % len(labels)):
+        press(sh, DOWN)
+    press(sh, A)
+    return True
+
+
 def shell_frames(since=0):
     return [f[2] for f in board._frames("shell", since)]
 
