@@ -2,7 +2,7 @@
 
 Task P08 of the [V1 plan](v1-implementation-plan.md#1-reference-build-and-lifecycle-experiment) runs the [prototype evidence matrix](prototype-plan.md#evidence-to-collect) on one integrated image. This page covers that image, what it runs, how to provision a bench, the commands, what a passing run looks like and how to line the badge's trace up with the fixture's log.
 
-No badge has run this image. This change prepares the hardware run. The gate stays pending until an authorized run on a retail Tufty 2350 records the observations below in a separate evidence PR. Nothing here claims a hardware result.
+[Session 3](evidence/v1-hw-session-3.md) recorded four passing P08 captures and four passing candidate captures before HF15. The procedure below describes how to repeat those checks.
 
 ## The candidate image
 

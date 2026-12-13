@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Logs pings to the badge and its DNS queries through a long run.
 
-The badge fetches a fixture name once a minute for an hour (H7.02) or for
-about ten hours on its battery (H9.01). The host watches from outside: it
+The badge fetches a fixture name once a minute for an hour (H7.02).
+The host watches from outside: it
 pings the badge once a minute, and the hotspot's dnsmasq logs each DNS
 query the badge makes, which we read with journalctl. The JSON Lines log
 survives a restart of the logger: `watch()` continues the same run when

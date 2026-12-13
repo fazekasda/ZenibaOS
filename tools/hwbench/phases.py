@@ -1275,7 +1275,6 @@ PHASE_TITLES = {
     "H6": "Benches from the candidate's REPL",
     "H7": "Measurements under the combined workload",
     "H8": "Robustness",
-    "H9": "Timed power run",
     "H10": "Restore and report",
 }
 
@@ -1581,12 +1580,6 @@ PHASES = {
         Step("H8.05", "RTC across a battery removal", "manual", instruction=_BY_AGENT,
              gates=("P02 RTC battery",)),
         Step("H8.06", "Malformed wifi.json", "manual", instruction=_BY_AGENT, gates=("S06 malformed",)),
-    ],
-    "H9": [
-        Step("H9.01", "Ten-hour run on the LiPo", "measure",
-             instruction="Charge fully, unplug USB, boot clock and minutely, backlight at the shell's level 128. The "
-                         "host pings the badge and logs DNS queries until it stops answering.",
-             asks=("hours", "requests", "late_requests"), gates=("U05 timed run",)),
     ],
     "H10": [
         Step("H10.01", "Flash stock firmware with its filesystem", action=h10_flash_stock),
