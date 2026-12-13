@@ -11,7 +11,7 @@ The candidate's identity, digests and host evidence are in [V1 qualification](v1
    nix build .#tufty2350-v1-candidate
    sha256sum result/zenibaos-v1-candidate.uf2
    ```
-   Plain `nix build` and `nix build .#tufty2350-v1-candidate` select the same firmware. Compare the candidate with the [current build](v1-qualification.md#current-build). At `9aabf25` its SHA-256 is `26ea7b5e77d4c20dcb8dffdab852c3295ed2c8f5e2f370c77fdfe04f9a7e041a`.
+   Plain `nix build` and `nix build .#tufty2350-v1-candidate` select the same firmware. Compare the candidate with the [current build](v1-qualification.md#current-build). Its SHA-256 is `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
 
    H0.01 checks every digest against `IMAGES` in `tools/hwbench/phases.py`. Record the commit and digest for each image used.
 2. Build the audit and record its `memory.txt` and `apps.txt`:

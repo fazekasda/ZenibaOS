@@ -12,7 +12,8 @@ Manual checks, other desktop hosts, battery measurements and repeat runs of earl
 
 The UF2 SHA-256 identifies the build, and a change to the frozen sources changes it. Session 3 used two builds. The 11 December image remains here for comparison.
 
-- **the current build** below, used for the HF15 recheck on the retail badge
+- **the current build** below with launcher resume
+- **the HF15 candidate** `26ea7b5e…`, used for the targeted boot and Wi-Fi recheck
 - **the pre-HF15 candidate** `316c8dbd…`, used for the [session 3 P08 runs](evidence/v1-hw-session-3.md)
 - **the bench image of 11 December 2026**, which sessions 1 and 2 ran. Its table further down is historical and its digest no longer comes out of the current sources.
 
@@ -29,16 +30,16 @@ The digest `sha256sum` prints and the one the audit records must match each othe
 
 ### Current build
 
-The candidate from `9aabf25` includes the seven Settings pages and HF13 to HF15. [Session 3](evidence/v1-hw-session-3.md) separates the checks on this image from those on the preceding build.
+The current candidate adds direct resume from the launcher. Install the updated Minutely app separately over USB for the optional `url.txt` override. The UF2 leaves installed apps in place.
 
 | Item | Value |
 | --- | --- |
 | Package | `tufty2350-v1-candidate` |
-| UF2 sha256 | `26ea7b5e77d4c20dcb8dffdab852c3295ed2c8f5e2f370c77fdfe04f9a7e041a` |
-| UF2 size | 3,362,816 bytes |
+| UF2 sha256 | `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb` |
+| UF2 size | 3,363,328 bytes |
 | Board name string | `Pimoroni Tufty 2350 (ZenibaOS V1 candidate)` |
-| `zeniba_shell.py` sha256 | `b660f5869ce81324756588be92bf0980acb8322b0585e16399dc069e3fa8fe85` |
-| U01 base image sha256 | `5638e8c0bdb0921a0e1f0a5b96bce15610e04c0169a72b818e4d4e503f3988bf` |
+| `zeniba_shell.py` sha256 | `bc3ee58a731aa975dc1e66de2b6c61f4b47f3292abe204c189500c856a18d973` |
+| U01 base image sha256 | `b0eada8178894a770595a775547e71beb19450c799792791b5e9f1afc9fe3fe7` |
 | Frozen settings modules | `zeniba_prefs`, `zeniba_wifi_page`, `zeniba_display`, `zeniba_power_page`, `zeniba_time_page`, `zeniba_profile`, `zeniba_system`, with `zeniba_device` and `zeniba_keyboard` |
 | Reference app `apps/clock/main.py` sha256 | `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20` |
 | Reference app `apps/minutely/app.json` sha256 | `c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e` |
@@ -155,7 +156,7 @@ Each of the ten mutants fails its designated check, so all ten `ok   mutant` lin
 - the reference apps the bench installs: each Python file compiles, the worker's `app.json` names its entry and service, and their sha256 digests are pinned;
 - glyph coverage: every character the shell and the extensions draw, and every package and manifest name the S04 fixture uses, is a letter, a digit or a glyph of the clockface font.
 
-The figures below describe the 11 December bench image. At `9aabf25` the candidate uses 1,681,112 B of flash, 88,692 B over U01, leaving 416,040 B free. Static SRAM use is 232,472 B on both images.
+The figures below describe the 11 December bench image. The current candidate uses 1,681,376 B of flash, 88,660 B over U01, leaving 415,776 B free. Static SRAM use is 232,472 B on both images.
 
 | Quantity | U01 | Candidate | Change |
 | --- | --- | --- | --- |
