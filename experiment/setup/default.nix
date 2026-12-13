@@ -1,23 +1,25 @@
 # ZenibaOS U03 settings and file browser (task U03).
 #
 # image:     the U01 launcher image plus zeniba_prefs and zeniba_files, and
-#            SET01's zeniba_display and zeniba_device, which zeniba_prefs
-#            brings in, frozen beside zeniba_shell. Nothing else changes.
+#            the settings pages zeniba_prefs brings in: SET06's
+#            zeniba_wifi_page with the SET02 keyboard it imports, and SET01's
+#            zeniba_display and zeniba_device, frozen beside zeniba_shell.
+#            Nothing else changes; zeniba_wifiscan is already U01's.
 # hostTests: on the U01 shell fixtures' unix port (experiment/unix-ports.nix),
-#            run.py from experiment/launcher/test with test/setup.py and
-#            test/setup_mutants.py, then test/display.py and
+#            run.py from experiment/launcher/test with test/wifi.py and
+#            test/wifi_mutants.py for the SET06 Wi-Fi page, then
+#            test/setup.py and test/setup_mutants.py, test/display.py and
 #            test/display_mutants.py for the SET01 menu and Display page, and
 #            test/keyboard.py and test/keyboard_mutants.py for the SET02
 #            keyboard.
-# preview:   not a check: the keyboard frames of test/keyboard.py replayed
-#            through the badge's font, fill and pixel doubling, as PNG files.
+# preview:   not a check: the frames of test/wifi.py and test/keyboard.py
+#            replayed through the badge's font, fill and pixel doubling, as
+#            PNG files.
 # check:     audit.py against the U01 image.
 #
 # docs/settings-files.md describes the behaviour and the tests,
-# docs/display-settings.md the Display page and the preference file, and
-# docs/keyboard.md the keyboard. zeniba_keyboard is a library for later
-# screens and is not frozen into this image: the task that first imports it
-# freezes it beside its own module.
+# docs/wifi-settings.md the Wi-Fi page, docs/display-settings.md the Display
+# page and the preference file, and docs/keyboard.md the keyboard.
 {
   pkgs,
   rust,
@@ -32,6 +34,8 @@ let
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
   # The modules this task freezes into the image.
   modules = [
+    ./zeniba_wifi_page.py
+    ./zeniba_keyboard.py
     ./zeniba_prefs.py
     ./zeniba_files.py
     ./zeniba_display.py
@@ -54,9 +58,12 @@ let
       # The shell is U01's, byte for byte.
       cmp tufty2350/modules/zeniba/zeniba_shell.py ${../launcher/zeniba_shell.py}
       cmp tufty2350/modules/zeniba/zeniba_ui.py ${../launcher/zeniba_ui.py}
-      for m in zeniba_prefs zeniba_files zeniba_display zeniba_device; do
+      for m in zeniba_wifi_page zeniba_keyboard zeniba_prefs zeniba_files zeniba_display zeniba_device; do
         test ! -e tufty2350/modules/zeniba/$m.py
       done
+      test -f tufty2350/modules/zeniba/zeniba_wifiscan.py
+      install -m644 ${./zeniba_wifi_page.py} tufty2350/modules/zeniba/zeniba_wifi_page.py
+      install -m644 ${./zeniba_keyboard.py} tufty2350/modules/zeniba/zeniba_keyboard.py
       install -m644 ${./zeniba_prefs.py} tufty2350/modules/zeniba/zeniba_prefs.py
       install -m644 ${./zeniba_files.py} tufty2350/modules/zeniba/zeniba_files.py
       install -m644 ${./zeniba_display.py} tufty2350/modules/zeniba/zeniba_display.py
@@ -66,13 +73,14 @@ let
       builtins.replaceStrings [ "zenibaos-u01-launcher" ] [ "zenibaos-u03-settings" ]
         old.installPhase;
     meta = old.meta // {
-      description = "The U01 launcher image with the Settings menu (display, boot apps, clock) and the file browser";
+      description = "The U01 launcher image with the Settings menu (Wi-Fi, display, boot apps, clock) and the file browser";
     };
   });
 
   hostSource = fs.toSource {
     root = ../..;
     fileset = fs.unions [
+      ./zeniba_wifi_page.py
       ./zeniba_prefs.py
       ./zeniba_files.py
       ./zeniba_display.py
@@ -88,6 +96,7 @@ let
       ../packages/zeniba_packages.py
       ../netconfig/zeniba_wifi.py
       ../network-service/zeniba_net.py
+      ../network-service/zeniba_wifiscan.py
       ../usbdisk/zeniba_disk.py
       ../usbdisk/test/fake/rp2.py
       ../volumes/_boot_fat.py
@@ -107,14 +116,13 @@ let
   stage = ''
     src=$(mktemp -d "$TMPDIR/src.XXXXXX")
     fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
-    # What the U03 image freezes: U01's modules, then this task's, and the
-    # SET02 keyboard, which the image does not freeze.
+    # What the U03 image freezes: U01's modules, then this task's.
     cp experiment/volumes/_boot_fat.py experiment/volumes/zeniba_volumes.py experiment/volumes/zeniba_settings.py \
       experiment/volumes/zeniba_recovery.py experiment/storage/zeniba_storage.py experiment/usbdisk/zeniba_disk.py \
       experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py \
-      experiment/network-service/zeniba_net.py experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py \
-      experiment/launcher/main.py "$src/"
-    cp experiment/setup/zeniba_prefs.py experiment/setup/zeniba_files.py experiment/setup/zeniba_display.py \
+      experiment/network-service/zeniba_net.py experiment/network-service/zeniba_wifiscan.py \
+      experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py experiment/launcher/main.py "$src/"
+    cp experiment/setup/zeniba_wifi_page.py experiment/setup/zeniba_prefs.py experiment/setup/zeniba_files.py experiment/setup/zeniba_display.py \
       experiment/setup/zeniba_device.py experiment/setup/zeniba_keyboard.py "$src/"
     python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
     cp experiment/storage/test/fake/rp2.py "$fakes/rp2_s02.py"
@@ -136,7 +144,7 @@ let
       runHook preBuild
       ${stage}
       : > test-log
-      for pair in setup:setup_mutants display:display_mutants keyboard:keyboard_mutants; do
+      for pair in wifi:wifi_mutants setup:setup_mutants display:display_mutants keyboard:keyboard_mutants; do
         fixture=''${pair%%:*}
         status=0
         python3 -I experiment/launcher/test/run.py --upy ${ports.shell}/bin/micropython \
@@ -159,8 +167,28 @@ let
     '';
   };
 
-  # The keyboard frames on the contact sheet, in reading order.
+  # The Wi-Fi and keyboard frames on the contact sheet, in reading order.
   sheet = [
+    "wifi"
+    "wifi-scan"
+    "wifi-scan-waiting"
+    "wifi-join-choice"
+    "wifi-join-save-warning"
+    "wifi-security"
+    "wifi-password"
+    "wifi-replace"
+    "wifi-malformed"
+    "wifi-confirm"
+    "wifi-confirm-changed"
+    "wifi-joining"
+    "wifi-joined-once"
+    "wifi-once"
+    "wifi-saved"
+    "wifi-failed"
+    "wifi-not-saved"
+    "wifi-cancelled"
+    "wifi-network"
+    "wifi-forget"
     "kb-key-empty"
     "kb-upper"
     "kb-symbols"
@@ -183,13 +211,15 @@ let
       ${stage}
       $CC -std=c11 -Wall -Wextra -Werror -I${board}/include ${../candidate/preview/replay.c} \
         ${board}/src/clockface.c ${board}/src/frame.c ${board}/src/time.c -o replay
-      (cd experiment/setup/test
-        MICROPYPATH=.frozen:$PWD/../../launcher/test ZENIBA_SHOTS=1 ${ports.shell}/bin/micropython \
-          -X heapsize=96M keyboard.py "$src" "$fakes" "$PWD/../../volumes/test") > keyboard-log 2>&1 \
-        || { tail -n 40 keyboard-log; exit 1; }
-      grep -qx 'keyboard: ok' keyboard-log
+      for fixture in wifi keyboard; do
+        (cd experiment/setup/test
+          MICROPYPATH=.frozen:$PWD/../../launcher/test ZENIBA_SHOTS=1 ${ports.shell}/bin/micropython \
+            -X heapsize=96M $fixture.py "$src" "$fakes" "$PWD/../../volumes/test") > $fixture-log 2>&1 \
+          || { tail -n 40 $fixture-log; exit 1; }
+        grep -qx "$fixture: ok" $fixture-log
+      done
       mkdir ppm png
-      grep '^SHOT' keyboard-log > shots
+      grep -h '^SHOT' wifi-log keyboard-log > shots
       ./replay ppm < shots
       python3 -I ${../candidate/preview/sheet.py} ppm png ${lib.concatStringsSep " " sheet}
       runHook postBuild

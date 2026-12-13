@@ -17,9 +17,9 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HOME, UP, WIFI, WK, board, check,
                       last_shell_text, press, rp2, run, select, shell, stuck, to_recovery, volume, z)
 
 TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power",
-                "zeniba_display", "zeniba_device")
-SETTINGS = ("Display", "Boot apps", "Set clock")  # rows of the Settings menu (SET01)
-shellkit.EXTRA = shellkit.EXTRA + TASK_MODULES
+                "zeniba_wifi_page", "zeniba_keyboard", "zeniba_display", "zeniba_device")
+SETTINGS = ("Wi-Fi", "Display", "Boot apps", "Set clock")  # rows of the Settings menu (SET01, SET06)
+shellkit.EXTRA = shellkit.EXTRA + ("zeniba_wifiscan",) + TASK_MODULES
 with open(sys.argv[1] + "/apps/clock/main.py", "rb") as _f:
     CLOCK_APP = _f.read()
 SHOTS = os.getenv("ZENIBA_SHOTS")
@@ -314,12 +314,13 @@ def case_display():
     sh = shell()
     press(sh, HOME)
     check(select(sh, "Settings"), "Settings listed")
-    check("Display, Set clock, Boot" in texts(), "the launcher names the pages (%r)" % (texts(),))
+    check("Wi-Fi, Display, Set clock," in texts(), "the launcher names the pages (%r)" % (texts(),))
     press(sh, A)
     list_screen("settings")
-    check([s[1:] for s in texts() if s[:1] in "> "] == ["Display", "Set clock", "Boot apps"],
+    check([s[1:] for s in texts() if s[:1] in "> "] == ["Wi-Fi", "Display", "Set clock", "Boot apps"],
           "the pages there are and no other (%r)" % (texts(),))
     check(labels() == [("A", "OPEN"), ("C", "BACK")], "keys of the menu (%r)" % (labels(),))
+    press(sh, DOWN)
     press(sh, A)
     list_screen("display")
     check(focus() == [">Brightness", "3/5"] and labels() == [("A", "CHANGE"), ("C", "BACK")],
@@ -391,6 +392,7 @@ def case_display():
     for i in range(9):
         zeniba_prefs.add_page(sh, 100 + i, "A page with a name too long %d" % i, lambda s, k: 1 // 0, "Detail")
     press(sh, UP)
+    press(sh, UP)  # past Wi-Fi, the first row, to the last
     press(sh, A)
     list_screen("settings-crowded")
     check(band(DANGER).startswith("A page with a name too"), "a page that raises leaves its name (%r)" % (texts(),))
@@ -783,6 +785,33 @@ def case_clock():
         h.down()
 
 
+def case_wifi():
+    h.case("wifi: the page, a saved network and the name keyboard (SET06)")
+    volume(FILES, ("clock", None), wifi=WIFI)
+    sh = shell()
+    run(sh, 1000)
+    open_row(sh, "Wi-Fi")
+    list_screen("wifi")
+    check(focus() is not None and focus()[0] == ">Status" and "On lab-net" in texts(),
+          "the status row first, the live network named (%r %r)" % (focus(), texts()))
+    check(labels() == [("C", "BACK")] and "Saved choice: lab-net" in texts(),
+          "the status row only reads; the saved choice apart (%r %r)" % (labels(), texts()))
+    press(sh, DOWN)
+    check(focus() is not None and focus()[0] == ">lab-net", "the saved network next (%r)" % (focus(),))
+    press(sh, A)
+    list_screen("wifi-network")
+    check([s[1:] for s in texts() if s[:1] in "> "] == ["Reconnect", "Change password", "Forget"],
+          "a saved network's actions (%r)" % (texts(),))
+    press(sh, C)
+    while focus()[0] != ">Hidden network":
+        press(sh, DOWN)
+    press(sh, A)
+    shot("wifi-hidden-name")
+    check(sh.mode == "wifikb", "Hidden network: the name keyboard (%r)" % (sh.mode,))
+    press(sh, HOME)
+    h.down()
+
+
 def case_dark():
     h.case("screen off and sleep stay black")
     volume(FILES, ("clock", None))
@@ -839,6 +868,7 @@ case_launcher()
 case_failures()
 case_processes()
 case_display()
+case_wifi()
 case_settings()
 case_files()
 case_recovery()
