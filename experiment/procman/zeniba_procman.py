@@ -16,13 +16,12 @@
 #                    other mode ignores notices.
 #   on("home")       the one Home hook. U02 ships pause/resume: the
 #                    supervisor already holds the foreground when the hook
-#                    runs; the hook records memory and queue figures and
-#                    returns False, so the shell opens the launcher and the
-#                    app stays held (paused) until A on it here.
+#                    runs; the hook records queue figures and the last heap
+#                    sample without walking the heap, and returns
+#                    False, so the shell opens the launcher and the app
+#                    stays held (paused) until A on it here.
 #
 # Everything runs on the shell's loop between run() calls.
-import gc
-
 import zeniba_ui as ui
 
 ROW_PROCS = 100
@@ -85,16 +84,25 @@ def describe(sh, slot):
 def measure(sh, gen):
     """Records what the launcher opens with after a Home press: the held
     generation, its phase and queued events, the S01 IPC counters and the
-    heap. Returns the record. It does not collect garbage first: on the
-    badge a gc.collect() here took about 140 ms of every Home press
-    (HF13), so free and alloc include garbage not yet collected."""
+    heap. Returns the record.
+
+    It walks no heap (HF13). On the badge gc.mem_free() and gc.mem_alloc()
+    each walk the allocation table of the 8 MB heap, about 46 ms a call,
+    and gc.collect() takes 6 to 12 ms more; the hook may take 20 ms. One
+    stats() call gives the IPC counters and the runtime's last heap
+    sample (HF14): alloc is heap_used and free is heap_total - heap_used.
+    The sample can be up to about 2 s old and counts garbage not yet
+    collected. Without the runtime there is no sample, and free and alloc
+    are 0."""
+    st = sh.z.stats() if sh.runtime else None
+    used = st["heap_used"] if st else 0
     m = {
         "gen": gen,
         "phase": sh.z.phase(FG) if sh.runtime else 0,
         "queued": sh.z.queued(FG) if sh.runtime else 0,
-        "ipc": tuple(sh.z.stats()["ipc"]) if sh.runtime else (),
-        "free": gc.mem_free(),
-        "alloc": gc.mem_alloc(),
+        "ipc": tuple(st["ipc"]) if st else (),
+        "free": st["heap_total"] - used if st else 0,
+        "alloc": used,
     }
     MEASURE.append(m)
     if len(MEASURE) > MEASURE_MAX:
