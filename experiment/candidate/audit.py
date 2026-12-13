@@ -7,7 +7,8 @@ the U01 launcher image they extend and with the U02, U03 and U04 images
 that each freeze a part of the same extensions:
 
   * identity: board name and version string;
-  * layout: the S02 layout tool on all five images, firmware growth;
+  * layout: the S02 layout tool on all five images, firmware growth and
+    the free space left (size_budget(), docs/size-budget.md);
   * the frozen code is the tested source: every string constant of the
     five extension modules, of the settings pages and what they import,
     of zeniba_shell.py and of the three P08 gate modules (so the bench can repeat P08 on this image) is in the image, and
@@ -50,7 +51,7 @@ EXT = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zenib
 TASKS = ("zenibaos-u02-procman", "zenibaos-u03-settings", "zenibaos-u04-refapps")
 # Frozen modules that are not in the shell's EXTENSIONS: the settings pages
 # of zeniba_prefs.PAGES that this image has, and what they import.
-PAGES = ("zeniba_display", "zeniba_wifi_page")  # in zeniba_prefs.PAGES order
+PAGES = ("zeniba_display", "zeniba_wifi_page", "zeniba_power_page")  # in zeniba_prefs.PAGES order
 LIBS = PAGES + ("zeniba_keyboard", "zeniba_device")
 APPS = ("apps/clock/main.py", "apps/minutely/app.json", "apps/minutely/worker.py")
 # The digests docs/v1-qualification.md records; a change to apps/ must
@@ -62,10 +63,21 @@ APP_SHA256 = {
 }
 # Functions allowed to differ in size from U01. Must stay empty.
 ALLOW = ()
-GROWTH_MAX = 64 * 1024
+# Firmware size budget (docs/size-budget.md): what this image may add over
+# U01, and what its firmware partition must keep free.
+GROWTH_MAX = 96 * 1024
+FREE_MIN = 384 * 1024
 # Alignment and the frozen string pool differ a little once the five
 # modules share one image; anything larger means other code changed.
 SLACK = 256
+
+
+def size_budget(grow, free):
+    """The firmware size checks as (passed, message) pairs: grow is the
+    firmware use this image adds over U01, free the bytes left in its
+    firmware partition, both as layout.py measures them."""
+    return [(0 < grow <= GROWTH_MAX, "frozen bytecode added: %+d bytes, at most %d" % (grow, GROWTH_MAX)),
+            (free >= FREE_MIN, "firmware partition keeps %d bytes free, at least %d" % (free, FREE_MIN))]
 
 
 def load_module(name, path):
@@ -171,7 +183,9 @@ def main():
     with open(os.path.join(a.out, "layout.txt"), "w") as f:
         f.write(lay.stdout + lay.stderr)
     expect(lay.returncode == 0, "layout.py: this image, U01, U02, U03 and U04 fit the V1 layout")
-    uses = [int(u) for u in re.findall(r"firmware use: (\d+) bytes", lay.stdout)]
+    fw = [(int(u), int(f)) for u, f in
+          re.findall(r"firmware use: (\d+) bytes \(.*?\), (\d+) bytes \(\d+ KiB\) free", lay.stdout)]
+    uses = [u for u, _ in fw]
     expect(len(uses) == 5, "layout.py reports all five images' firmware use (%r)" % uses)
 
     # ---- frozen sources ----
@@ -237,10 +251,13 @@ def main():
         grow = uses[0] - uses[1]
         parts = [u - uses[1] for u in uses[2:]]
         lines.append("firmware partition use: %s=%d u01=%d delta=%+d, %d bytes free"
-                     % (TAG, uses[0], uses[1], grow, FIRMWARE_END - FLASH_START - uses[0]))
+                     % (TAG, uses[0], uses[1], grow, fw[0][1]))
         lines.append("task growth over u01: u02=%+d u03=%+d u04=%+d sum=%+d" % (parts[0], parts[1], parts[2],
                                                                                sum(parts)))
-        expect(0 < grow <= GROWTH_MAX, "frozen bytecode added: %+d bytes, at most %d" % (grow, GROWTH_MAX))
+        expect(fw[0][1] == FIRMWARE_END - FLASH_START - uses[0],
+               "layout.py's free bytes are what the 2 MiB firmware partition leaves (%d)" % fw[0][1])
+        for ok, msg in size_budget(grow, fw[0][1]):
+            expect(ok, msg)
         expect(abs(grow - sum(parts)) <= SLACK,
                "growth %+d is the U02, U03 and U04 growth added up (%+d), within %d bytes"
                % (grow, sum(parts), SLACK))

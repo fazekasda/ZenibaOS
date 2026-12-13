@@ -88,6 +88,7 @@ MUTANTS = (
      [("        self.reason = why\n        self.bright_screen()\n", "        self.reason = why\n")],
      "recovery from the launcher runs at 230",
      "zeniba_shell.py"),
+    # SET06 with U04 attached.
     ("Sleep leaves the Wi-Fi password keyboard holding its text",
      [("    SCAN.stop(sh)\n    KB.drop()\n    drop_flow()\n", "    SCAN.stop(sh)\n")],
      "Sleep wiped the password keyboard and dropped the flow",
@@ -96,4 +97,19 @@ MUTANTS = (
      [("        return self.phase in (\"scanning\", \"waiting\")\n", "        return False\n")],
      "no dim while scanning",
      "zeniba_wifi_page.py"),
+    # SET07 with U04 attached.
+    ("the rear lights stay lit in Screen off and Sleep",
+     [("        if sh.blanked or sh.bright or sh.mode is None or sh.mode in zeniba_shell.AWAKE_MODES:\n",
+       "        if sh.blanked or sh.bright or sh.mode is None or sh.mode in zeniba_shell.BRIGHT_MODES:\n")],
+     "Screen off turns the rear lights off",
+     "zeniba_power_page.py"),
+    ("auto brightness runs over Screen off and Sleep",
+     [("        return (sh.blanked or sh.bright or not sh.display_ok or sh.mode in zeniba_shell.AWAKE_MODES\n",
+       "        return (sh.blanked or sh.bright or not sh.display_ok or sh.mode in zeniba_shell.BRIGHT_MODES\n")],
+     "Screen off stays dark while the light changes",
+     "zeniba_power_page.py"),
+    ("the saved Wi-Fi power saving is not set before the boot's join",
+     [("        zeniba_wifi.set_power_save(True)\n", "        pass\n")],
+     "saves radio power",
+     "zeniba_power_page.py"),
 )

@@ -20,10 +20,11 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, RUNNING, UP, WIFI, WK
 # <src> later: shellkit.boot() imports the names in EXTRA fresh, before that.
 TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
 # What zeniba_prefs brings in: SET06's Wi-Fi page and the keyboard it
-# imports, SET01's Display page and device file.
-LIBS = ("zeniba_wifi_page", "zeniba_keyboard", "zeniba_display", "zeniba_device")
-PAGES = ("zeniba_display", "zeniba_wifi_page")  # the pages, which attach as extensions, in attach order
-SETTINGS = ("Wi-Fi", "Display", "Boot apps", "Set clock")  # rows of the Settings menu
+# imports, SET01's Display page and device file, SET07's Power page.
+LIBS = ("zeniba_wifi_page", "zeniba_keyboard", "zeniba_display", "zeniba_device", "zeniba_power_page")
+# The pages, which attach as extensions, in zeniba_prefs.PAGES order.
+PAGES = ("zeniba_display", "zeniba_wifi_page", "zeniba_power_page")
+SETTINGS = ("Wi-Fi", "Display", "Power", "Set clock", "Boot apps")  # rows of the Settings menu
 shellkit.EXTRA = shellkit.EXTRA + ("zeniba_wifiscan",) + TASK_MODULES + LIBS
 
 SRC = sys.argv[1]
@@ -145,7 +146,7 @@ def case_attach():
     sh = shell()
     check([e for e in sh.extensions if e not in PAGES] == list(TASK_MODULES)
           and [e for e in sh.extensions if e in PAGES] == list(PAGES),
-          "all five extensions attached, and both pages (%r)" % (sh.extensions,))
+          "all five extensions attached, and the three pages (%r)" % (sh.extensions,))
     labels = [r[2] for r in sh.rows]
     check(labels == ROWS, "rows in order (%r)" % (labels,))
     check(sh.mode == "app" and z.phase(FG) == RUNNING, "the saved clock runs with every extension attached")
@@ -293,10 +294,11 @@ def case_coexist():
         refused = True
     check(refused and len(sh.hooks["home"]) == 1, "a second home claimant is refused")
     owners = sorted((mode, v[1]) for mode, v in sh.screens.items())
-    check(owners == [("blank", "zeniba_power"), ("bootapps", "zeniba_prefs"),
+    check(owners == [("autolight", "zeniba_power_page"), ("blank", "zeniba_power"), ("bootapps", "zeniba_prefs"),
                      ("display", "zeniba_display"), ("displevel", "zeniba_display"),
                      ("disppick", "zeniba_display"), ("dispreset", "zeniba_display"), ("files", "zeniba_files"),
-                     ("filesdel", "zeniba_files"), ("procs", "zeniba_procman"), ("setclock", "zeniba_prefs"),
+                     ("filesdel", "zeniba_files"), ("power", "zeniba_power_page"), ("procs", "zeniba_procman"),
+                     ("setclock", "zeniba_prefs"),
                      ("settings", "zeniba_prefs"),
                      ("sleep", "zeniba_power"), ("wifi", "zeniba_wifi_page"), ("wifiask", "zeniba_wifi_page"),
                      ("wifijoin", "zeniba_wifi_page"), ("wifikb", "zeniba_wifi_page"),
@@ -304,8 +306,8 @@ def case_coexist():
                      ("wifiprof", "zeniba_wifi_page"), ("wifiscan", "zeniba_wifi_page")],
           "each screen has one owner (%r)" % (owners,))
     steps = sorted(owner for fn, owner in sh.hooks["step"])
-    check(steps == ["zeniba_display", "zeniba_netapi", "zeniba_power", "zeniba_wifi_page"],
-          "step hooks: display, netapi, power and the Wi-Fi page (%r)" % (steps,))
+    check(steps == ["zeniba_display", "zeniba_netapi", "zeniba_power", "zeniba_power_page", "zeniba_wifi_page"],
+          "step hooks: display, netapi, power, the power page and the Wi-Fi page (%r)" % (steps,))
 
 
 # Every call of the supervisor's stop: (slot, gen, expected), expected
@@ -771,6 +773,59 @@ def case_delete_running():
         zeniba_files.remove_tree = real_remove_tree
 
 
+def case_power_states():
+    h.case("power: rear lights, auto brightness and Wi-Fi power saving over Screen off and Sleep (SET07)")
+    volume(BASE, selection=("clock", "ticker"), wifi=WIFI)
+    shell()
+    import zeniba_display as zd
+    import zeniba_power_page as pp
+
+    pp.PREFS.save(rear=1, psave=True)
+    zd.PREFS.save(auto=True, cal=[200, 3000])
+    sh = shell()
+    import zeniba_power
+
+    zeniba_power._sleep = lambda ms: None
+    lit = board._state
+    lit["light"] = 3000
+    run(sh, 100)
+    check(lit["lights"] == [48] * 4 and lit["backlight"] == 230 and sh.svc.power_save is True,
+          "a boot lights the rear, follows the light and saves radio power (%r %r)" % (lit["lights"], lit["backlight"]))
+    press(sh, HOME)
+    check(select(sh, "Screen off"), "Screen off listed")
+    press(sh, A)
+    check(sh.mode == "blank" and lit["backlight"] == 0 and lit["lights"] == [0] * 4,
+          "Screen off turns the rear lights off (%r)" % (lit["lights"],))
+    lit["light"] = 200
+    run(sh, 20000)
+    check(lit["backlight"] == 0 and lit["lights"] == [0] * 4,
+          "Screen off stays dark while the light changes (%r)" % (lit["backlight"],))
+    press(sh, A)
+    run(sh, 100)
+    check(sh.mode == "app" and lit["backlight"] == 48 and lit["lights"] == [48] * 4,
+          "the wake lights both, at the level the light gives (%r %r)" % (lit["backlight"], lit["lights"]))
+    press(sh, HOME)
+    check(select(sh, "Screen off"), "Screen off listed")
+    press(sh, A)
+    sh.open_launcher("the app ended")
+    run(sh, 20)
+    check(lit["lights"] == [48] * 4 and lit["backlight"] == 48,
+          "a dark screen left without a key lights both (%r)" % (lit["lights"],))
+    check(select(sh, "Sleep"), "Sleep listed")
+    press(sh, A)
+    check(sh.mode == "sleep" and lit["backlight"] == 0 and lit["lights"] == [0] * 4 and sh.svc is None,
+          "Sleep turns the rear lights off (%r)" % (lit["lights"],))
+    lit["light"] = 3000
+    run(sh, 20000)
+    check(lit["backlight"] == 0, "Sleep stays dark while the light changes (%r)" % (lit["backlight"],))
+    press(sh, A)
+    run(sh, 1000)
+    check(sh.mode == "app" and lit["lights"] == [48] * 4 and lit["backlight"] == 230,
+          "the wake from Sleep lights both again (%r %r)" % (lit["lights"], lit["backlight"]))
+    check(sh.svc is not None and sh.svc.power_save is True, "the new network service saves radio power too")
+    h.down()
+
+
 case_attach()
 case_coexist()
 case_wearer_level()
@@ -782,6 +837,7 @@ except Exception as e:  # noqa: BLE001 - a mutant that breaks the way there must
 case_routing()
 case_delete_running()
 case_clock_after_hard_reset()
+case_power_states()
 sh = workflow_install()
 sh = workflow_home_stop(sh)
 sh = workflow_delete(sh)

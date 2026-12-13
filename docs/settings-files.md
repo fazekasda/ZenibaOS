@@ -44,7 +44,7 @@ def attach(sh):
 | --- | --- | --- |
 | 10 | Wi-Fi | [`zeniba_wifi_page`](wifi-settings.md) |
 | 20 | Display | `zeniba_display` |
-| 30 | Power | `zeniba_power_page` (reserved) |
+| 30 | Power | `zeniba_power_page` ([power settings](power-settings.md)) |
 | 40 | Set clock; Date & time later | `zeniba_prefs`; `zeniba_time_page` (reserved) |
 | 50 | Profile | `zeniba_profile` (reserved) |
 | 60 | Boot apps | `zeniba_prefs` |
@@ -262,7 +262,8 @@ Commit `5b5ded5` (PR #24 branch; squash-merged as `92827c8`), based on `main` at
 [`audit.py`](../experiment/setup/audit.py) against the built image:
 
 - identity: board name and version string;
-- layout: the S02 layout tool on both images, and firmware growth;
+- layout: the S02 layout tool on both images, firmware growth of at most
+  96 KiB and at least 384 KiB left free ([size budget](size-budget.md));
 - the frozen code is the tested source: every string constant of this
   task's modules and of `zeniba_shell.py` is in the image, and the
   module names are frozen; the image build already fails unless the

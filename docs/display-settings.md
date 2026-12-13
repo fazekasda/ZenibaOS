@@ -12,15 +12,16 @@ No badge has run this. Every statement comes from the host fixtures and the imag
 | Dim after | Never, 15 s, 30 s, 1 min, 5 min | Never |
 | Screen off | Never, 30 s, 1 min, 2 min, 5 min, 15 min | Never |
 | Awake on USB | On, Off | On |
-| Reset display | Asks, then puts the four defaults back | |
+| Auto brightness | Opens SET07's screen ([power settings](power-settings.md#automatic-brightness)) | Off |
+| Reset display | Asks, then puts the defaults back, automatic brightness off | |
 
-UP and DOWN move, A opens or switches, C goes back to Settings and HOME to the launcher. A time is chosen from a list and saved with A. Every save is one write, and a choice that is already saved writes nothing. A save that fails says `Not saved` with the reason. The old choice then stays in the file and in use.
+UP and DOWN move, A opens or switches, C goes back to Settings and HOME to the launcher. The list shows five rows at a time and scrolls. A time is chosen from a list and saved with A. Every save is one write, and a choice that is already saved writes nothing. A save that fails says `Not saved` with the reason. The old choice then stays in the file and in use.
 
 **Brightness.** UP and DOWN show a level at once. A keeps it. B, C and HOME put the saved level back, and so do ten seconds without a press, so a level that is too dark to read undoes itself. Each press starts the ten seconds again, and the screen counts them down. The saved level also comes back if anything else takes the screen over. Nothing is written before A.
 
 The levels are in steps of the board's gamma curve. `zb_display_backlight()` adds a floor of an eighth of the duty, so 48 is already close to the darkest the panel can show: about 13% duty, against 18, 25, 43 and 78% for the others.
 
-**Reset display.** A resets and any other button keeps the settings. Only this page's fields leave the file. The boot apps, the Wi-Fi networks and the clock are not touched.
+**Reset display.** A resets and any other button keeps the settings. Only this page's fields leave the file, the automatic brightness and its two readings included. `zeniba_display.reset(sh)` does the same for a later reset of every setting. The boot apps, the Wi-Fi networks and the clock are not touched.
 
 ## Idle
 
@@ -43,17 +44,17 @@ A boot with the recovery gesture runs no settings code. It stays lit at 230 what
 
 ## Which level the panel has
 
-The wearer's level is `Shell.level`. `zeniba_display` sets it at the end of its `attach()`, before the saved apps start. Everything that lights the panel again asks the shell for it: leaving recovery or a refused USB disk mode, the wake from an auto blank, the end of a dim, a cancelled preview, and in `zeniba_power` the wake from Screen off, the wake from Sleep and the check in `slow_poll()` that a dark panel does not outlive its screen. `zeniba_power` sets its own 128 only if nothing has set a level, which is the case in the U04 image.
+The wearer's level is `Shell.level`. `zeniba_display` sets it at the end of its `attach()`, before the saved apps start. With automatic brightness on, SET07 sets this level from the light sensor, and the saved Brightness is its fallback ([power settings](power-settings.md#how-it-moves-the-level)). Everything that lights the panel again asks the shell for it: leaving recovery or a refused USB disk mode, the wake from an auto blank, the end of a dim, a cancelled preview, and in `zeniba_power` the wake from Screen off, the wake from Sleep and the check in `slow_poll()` that a dark panel does not outlive its screen. `zeniba_power` sets its own 128 only if nothing has set a level, which is the case in the U04 image.
 
 ## The preference file
 
 `/zeniba/device.json` is on the private volume beside the boot selection, and is a file of its own. The USB drive does not show it. It is not part of `zeniba_settings` (the boot apps) or of `/system/wifi.json`.
 
 ```json
-{"v": 1, "display": {"level": 128, "dim": 0, "off": 0, "usb": true}}
+{"v": 1, "display": {"level": 128, "dim": 0, "off": 0, "usb": true, "auto": false, "cal": null}}
 ```
 
-`dim` and `off` are seconds, 0 for never. [`zeniba_device.py`](../experiment/setup/zeniba_device.py) is the only code that reads or writes the file. Each page declares one section with the default and the valid values of each field:
+`dim` and `off` are seconds, 0 for never. `auto` and `cal` belong to SET07's automatic brightness ([power settings](power-settings.md#the-settings)), which also adds a `power` section. [`zeniba_device.py`](../experiment/setup/zeniba_device.py) is the only code that reads or writes the file. Each page declares one section with the default and the valid values of each field:
 
 ```python
 import zeniba_device

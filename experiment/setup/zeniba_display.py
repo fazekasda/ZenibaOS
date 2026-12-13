@@ -14,6 +14,9 @@
 #   Screen off    the shell's auto blank (SET00): the panel goes dark and the
 #                 first press only lights it.
 #   Awake on USB  with USB power neither of the two runs.
+#   Auto brightness  SET07's screen in zeniba_power_page, if the image has
+#                 it. Its two fields are in this section, so Reset display
+#                 clears them; Brightness is its fallback level.
 #   Reset display the defaults, after a confirmation.
 #
 # The shell owns the wearer's level (set_level()) and the auto blank. This
@@ -34,7 +37,9 @@ MODE_PAGE = "display"
 MODE_LEVEL = "displevel"
 MODE_PICK = "disppick"
 MODE_RESET = "dispreset"
+MODE_AUTO = "autolight"  # SET07's automatic brightness screen
 OWNER = "display-usb"  # the keep_awake() owner
+SHOWN = 5  # list rows on the page at once
 
 # The middle one is U04's 128 and the top one the board's boot level. The
 # PWM has a floor of an eighth of the duty, so a level under the lowest
@@ -47,11 +52,21 @@ PREVIEW_MS = 10000
 DIM_S = (0, 15, 30, 60, 300)
 OFF_S = (0, 30, 60, 120, 300, 900)
 
+
+def _reading(v):
+    return v is None or (type(v) is int and 0 <= v <= 65535)
+
+
 PREFS = zeniba_device.Section("display", {
     "level": (128, LEVELS),
     "dim": (0, DIM_S),
     "off": (0, OFF_S),
     "usb": (True, (True, False)),
+    # SET07: automatic brightness, and the wearer's dark and bright light
+    # readings, [dark, bright] with None for one not taken.
+    "auto": (False, (True, False)),
+    "cal": (None, lambda v: v is None or (isinstance(v, list) and len(v) == 2 and _reading(v[0])
+                                          and _reading(v[1]))),
 })
 
 A = 0x10
@@ -95,6 +110,16 @@ def save(sh, **changes):
 def apply(sh):
     sh.set_level(PREFS.get("level"))
     sh.set_auto_blank(PREFS.get("off") * 1000)
+
+
+def reset(sh):
+    """The display defaults, automatic brightness off and its readings gone,
+    in the file and in use. Raises OSError or ValueError like
+    zeniba_device.Section.reset(), with nothing changed. For Reset display
+    and a later reset of every setting (SET10)."""
+    PREFS.reset()
+    apply(sh)
+    sh.log("display settings reset")
 
 
 # ---- idle ----
@@ -149,6 +174,7 @@ class Page:
 
     def __init__(self):
         self.sel = 0
+        self.top = 0
         self.message = ""
         self.good = False
 
@@ -156,26 +182,32 @@ class Page:
         self.message, self.good = message, good
         sh.open_screen(MODE_PAGE)
 
-    def rows(self):
+    def rows(self, sh):
         """(label, value, key action, detail)"""
         dim, off = PREFS.get("dim"), PREFS.get("off")
+        auto = sh.screens.get(MODE_AUTO)
         return (
-            ("Brightness", level_text(PREFS.get("level")), "CHANGE", "Shows each level before you keep it."),
+            ("Brightness", level_text(PREFS.get("level")), "CHANGE",
+             "With auto on: when it cannot read." if PREFS.get("auto") and auto
+             else "Shows each level before you keep it."),
             ("Dim after", seconds_text(dim), "CHANGE",
              "Never dims: the screen is off by then." if off and dim >= off
              else "Lowest level. The next press also acts."),
             ("Screen off", seconds_text(off), "CHANGE", "Apps keep running. The next press only wakes."),
             ("Awake on USB", "On" if PREFS.get("usb") else "Off", "SWITCH",
              "On USB power the screen does not dim or go off."),
+            ("Auto brightness", auto[0].value(sh) if auto else "N/A", "OPEN",
+             "Follows the light sensor. Off unless you turn it on." if auto else "Not in this image."),
             ("Reset display", "", "SELECT", "Back to the defaults. Asks first."),
         )
 
     def draw(self, sh):
-        rows = self.rows()
+        rows = self.rows(sh)
         ui.screen(sh, "DISPLAY", ui.position(self.sel, len(rows)))
         ui.status(sh, "Saved settings", "USB power" if IDLE.power else "")
-        for i, r in enumerate(rows):
-            ui.row(sh, ui.BODY_Y + i * ui.ROW, r[0], r[1], i == self.sel)
+        self.top = ui.window(self.sel, self.top, len(rows), SHOWN)
+        for i in range(self.top, min(len(rows), self.top + SHOWN)):
+            ui.row(sh, ui.BODY_Y + (i - self.top) * ui.ROW, rows[i][0], rows[i][1], i == self.sel)
         ui.message(sh, self.message, self.good)
         ui.paragraph(sh, ui.DETAIL_Y, rows[self.sel][3])
         ui.keys(sh, (("A", rows[self.sel][2]), ("C", "BACK")))
@@ -187,7 +219,7 @@ class Page:
         if keys & C:
             return zeniba_prefs.back(sh)
         if keys & (UP | DOWN):
-            self.sel = (self.sel + (1 if keys & DOWN else -1)) % 5
+            self.sel = (self.sel + (1 if keys & DOWN else -1)) % 6
             self.message = ""
         elif keys & A:
             if self.sel == 0:
@@ -198,6 +230,12 @@ class Page:
                 PICK.open(sh, "off", "SCREEN OFF AFTER", OFF_S)
             elif self.sel == 3:
                 self.good, self.message = save(sh, usb=not PREFS.get("usb"))
+            elif self.sel == 4:
+                auto = sh.screens.get(MODE_AUTO)
+                if auto:
+                    auto[0].open(sh)
+                else:
+                    self.good, self.message = False, "Not in this image."
             else:
                 sh.open_screen(MODE_RESET)
 
@@ -335,7 +373,7 @@ class Reset:
     def draw(self, sh):
         ui.screen(sh, "RESET?", rail=ui.DANGER)
         sh.text(ui.X, 18, "DISPLAY", ui.DANGER, 2)
-        ui.paragraph(sh, 40, "Brightness 3/5, no dim, no screen off, awake on USB.", ui.TEXT, 3, 9)
+        ui.paragraph(sh, 40, "Brightness 3/5, auto off, no dim, no screen off, awake on USB.", ui.TEXT, 3, 9)
         ui.paragraph(sh, 72, "Boot apps, Wi-Fi and the clock are kept.", rows=2)
         ui.keys(sh, (("A", "RESET"), ("B", "KEEP"), ("C", "KEEP")), danger="A")
         sh.present()
@@ -346,12 +384,10 @@ class Reset:
         if keys != A:
             return PAGE.open(sh, "Kept", True)
         try:
-            PREFS.reset()
+            reset(sh)
         except (OSError, ValueError, MemoryError) as e:
             sh.log("display settings not reset: %r" % (e,))
             return PAGE.open(sh, "Not reset: %r" % (e,))
-        apply(sh)
-        sh.log("display settings reset")
         PAGE.open(sh, "Display settings reset.", True)
 
 
@@ -368,8 +404,8 @@ def _open(sh, keys):
 
 
 def _detail(sh):
-    return "Brightness %s, dim %s, off %s" % (level_text(PREFS.get("level")), seconds_text(PREFS.get("dim")),
-                                              seconds_text(PREFS.get("off")))
+    level = "auto" if PREFS.get("auto") and MODE_AUTO in sh.screens else level_text(PREFS.get("level"))
+    return "Brightness %s, dim %s, off %s" % (level, seconds_text(PREFS.get("dim")), seconds_text(PREFS.get("off")))
 
 
 def attach(sh):

@@ -39,6 +39,7 @@ UI01 redrew the firmware screens and the clock after that build ([console design
 | coexist: reserved row ranges, one home claimant, distinct screens | Each extension's rows lie in its reserved range, exactly one module claims Home, and no two extensions share a screen |
 | coexist: every stop an extension makes goes through the shell | A stop an extension makes is routed through the shell's expect() path, not past it |
 | clock: after a hard reset with the timer at 2021, the first worker fetch is not ERR_CLOCK | A hard reset restarts the always-on timer at 2021; `board.init()` copies the PCF85063A time and the minutely worker's first fetch ends OK, while the control boot with an unset chip logs `clock unset` and its fetch ends ERR_CLOCK without a socket |
+| power: rear lights, auto brightness and Wi-Fi power saving over Screen off and Sleep (SET07) | With the rear lights on Low, automatic brightness on and power saving saved on, a boot lights the rear, follows the light and sets power saving before the join. Screen off and Sleep turn the rear lights off and stay dark while the light changes; every wake lights both at the level the light gives, and the network service after Sleep saves power too |
 | backlight: every way back lights the saved level; idle over the running apps (SET01) | With 176 saved, a boot, the wakes from Screen off and Sleep and a dark screen left without a key all light 176. Dim and screen off run over the clock and the worker, which keep their instances. Recovery stays at 230, also after the gesture. |
 | wifi: the page beside every extension; Sleep ends a join-once and wipes a typed password (SET06) | The Wi-Fi page opens from Settings with every extension attached. A slow scan keeps the panel lit through the Display idle times. A join once to an open network ends at Sleep, and the wake joins the saved network again. A half-typed name is wiped by Sleep and the page opens fresh. No SSID or key reaches the log ([Wi-Fi settings](wifi-settings.md)). |
 | workflow: install over USB, eject, choose and boot the defaults | A USB install of the two apps, an eject, and the first boot choosing and starting the saved defaults |
@@ -76,6 +77,9 @@ The mutants in `experiment/candidate/test/candidate_mutants.py` each break one r
 | the step hook lights 128 when a dark screen is left | `restore_level()` in `slow_poll()` | `a dark screen left without a key lights the saved level` |
 | the end of a dim lights a screen that is off on purpose | The check for dark and bright screens when a dim ends | `Screen off from a dimmed launcher stays dark` |
 | recovery from the launcher keeps the wearer's level | The shell's 230 when recovery opens | `recovery from the launcher runs at 230` |
+| the rear lights stay lit in Screen off and Sleep | U04's dark screens in `zeniba_power_page.py`'s rule for the rear lights | `Screen off turns the rear lights off` |
+| auto brightness runs over Screen off and Sleep | U04's dark screens among the pauses of automatic brightness | `Screen off stays dark while the light changes` |
+| the saved Wi-Fi power saving is not set before the boot's join | The `set_power_save(True)` in `zeniba_power_page.attach()` | `saves radio power` |
 
 ### Results
 
@@ -95,7 +99,7 @@ Each of the ten mutants fails its designated check, so all ten `ok   mutant` lin
 `nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py) (36 checks), which passes for this image. The audit inspects the built ELF and UF2 without running them and covers:
 
 - identity: the board name and version string;
-- layout: the S02 layout tool on the candidate and the U01, U02, U03 and U04 images, and the firmware growth;
+- layout: the S02 layout tool on the candidate and the U01, U02, U03 and U04 images, firmware growth of at most 96 KiB and at least 384 KiB left free in the firmware partition ([size budget](size-budget.md));
 - the frozen code is the tested source: every string constant of the five extension modules, of `zeniba_shell.py` and of the three P08 gate modules is in the image, and every name in the shell's `EXTENSIONS` tuple is frozen;
 - no function changed size and none was added, and static SRAM is U01's;
 - the candidate's growth over U01 is the U02, U03 and U04 images' growth added up, within a slack of 256 bytes, so it adds nothing they do not;
