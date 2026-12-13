@@ -262,21 +262,52 @@ def case_malformed_rows():
 def case_names():
     dn = ws.display_name
     cases = [
-        (b"plain", "plain"),
-        ("Café ☕".encode(), "Café ☕"),
+        (b"plain ~!", "plain ~!"),
+        (b"caf\xc3\xa9", "caf\\xc3\\xa9"),  # valid UTF-8: the font has no such glyph
+        (b"\xf0\x9f\x98\x80", "\\xf0\\x9f\\x98\\x80"),
         (b"\xff\xfeab", "\\xff\\xfeab"),
         (b"caf\xe9", "caf\\xe9"),
-        (b"a\x00b\n", "a\\x00b\\x0a"),
+        (b"a\x00b\n\x1b", "a\\x00b\\x0a\\x1b"),
         (b"a\\x41", "a\\x5cx41"),
-        ("x\u0085y".encode(), "x\\x85y"),
+        (b"x\xc2\x85y", "x\\xc2\\x85y"),  # C1 control in UTF-8
+        (b"x\x85y", "x\\x85y"),
         (b"\x7f", "\\x7f"),
+        (b"\xc0\xaf", "\\xc0\\xaf"),  # overlong "/"
+        (b"\xe0\x80\xaf", "\\xe0\\x80\\xaf"),  # overlong "/"
+        (b"\xed\xa0\x80", "\\xed\\xa0\\x80"),  # surrogate
+        (b"\xe2\x82", "\\xe2\\x82"),  # cut short
     ]
     for raw, want in cases:
         got = dn(raw)
         check(got == want, "display name %r -> %r (%r)" % (raw, want, got))
-    check(dn(b"a\\x41") != dn(b"aA"), "display names of different SSIDs differ")
-    net = ws.Network(b"\xff", -50, 1, 6)
-    check(net.ssid == b"\xff" and net.name == "\\xff" and net.secured is True, "Network keeps the bytes")
+    # The bytes can be read back from the name, so no two SSIDs share one.
+    # Every byte alone, every pair around the awkward bytes, and the cases.
+    odd = [0, 0x0A, 0x1F, 0x20, 0x2F, 0x34, 0x5C, 0x78, 0x7E, 0x7F, 0x80, 0x85, 0xC0, 0xC2, 0xE9, 0xFF]
+    raws = [bytes([b]) for b in range(256)]
+    raws += [bytes([a, b]) for a in odd for b in odd]
+    raws += [raw for raw, _ in cases]
+    raws += [b"\\x85", b"x\\x85y", b"x\\xc2\\x85y", b"\\\\", b"\\x5c"]
+    ascii_only = back = True
+    names = {}
+    for raw in raws:
+        name = dn(raw)
+        names[name] = raw
+        ascii_only = ascii_only and all(0x20 <= ord(c) < 0x7F for c in name)
+        out = []
+        i = 0
+        while i < len(name):
+            if name[i] == "\\":
+                out.append(int(name[i + 2:i + 4], 16))
+                i += 4
+            else:
+                out.append(ord(name[i]))
+                i += 1
+        back = back and bytes(out) == raw
+    check(ascii_only, "display names hold printable ASCII only")
+    check(back, "display names read back to the exact SSID bytes")
+    check(len(names) == len(set(raws)), "display names of different SSIDs differ (%d)" % len(names))
+    net = ws.Network(b"x\xc2\x85y", -50, 1, 6)
+    check(net.ssid == b"x\xc2\x85y" and net.name == "x\\xc2\\x85y" and net.secured is True, "Network keeps the bytes")
 
 
 def main():

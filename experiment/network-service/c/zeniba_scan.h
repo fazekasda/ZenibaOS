@@ -22,12 +22,13 @@
 // and not stored. When the scan completes, the rows are sorted by signal,
 // strongest first, and stay readable until the next start, cancel or reset.
 //
-// The firmware cannot be told to stop a scan, and the driver hands its
-// events to whatever scan is current. A scan that is cancelled or times out
-// early therefore drains: its results are ignored, and a new start is
-// refused as busy until the old completion arrives or ZN_SCAN_DRAIN_MS have
-// passed since it started. Otherwise that completion would end the new scan
-// with a short list.
+// The driver has no call to stop a scan, and it hands every scan event to
+// whatever scan is current: it drops the firmware's sync ID, so nobody can
+// tell which request an event answers. A scan that is cancelled, times out or
+// is replaced therefore drains. Its results are ignored, and a new start is
+// refused as busy until its completion arrives or ZN_SCAN_DRAIN_MS have
+// passed since it was given up. Otherwise its rows and completion could fill
+// and end the new scan. An event later than that bound would still do so.
 //
 // All functions take the lwIP lock, which suspends PendSV on both cores, so
 // the callback cannot run while they change the table. Call them from system
@@ -43,10 +44,12 @@
 #define ZN_SCAN_TIMEOUT_MAX_MS 30000
 // A foreign scan (vendor WLAN.scan(), another user of the driver) that still
 // looks active this long after it was first seen is taken as stuck. The
-// vendor scan gives up after 10 s.
-#define ZN_SCAN_STUCK_MS 15000
-// How long after its start an abandoned scan of ours may still send events.
-#define ZN_SCAN_DRAIN_MS 5000
+// vendor scan gives up after 10 s, but its completion may come later.
+#define ZN_SCAN_STUCK_MS ZN_SCAN_DRAIN_MS
+// How long a scan may still send events after it was given up. At least as
+// long as the latest completion a scan may wait for, plus two driver stalls
+// of 1 s each: waiting for a free bus credit and for the reply to a request.
+#define ZN_SCAN_DRAIN_MS (ZN_SCAN_TIMEOUT_MAX_MS + 2000)
 
 // zn_scan_poll() results.
 #define ZN_SCAN_RUNNING 0
@@ -91,7 +94,8 @@ typedef struct zn_scan_stats {
 // errno. Any earlier results are forgotten, also on failure.
 int zn_scan_start(uint32_t now_ms, uint32_t timeout_ms, uint32_t *token);
 // ZN_SCAN_RUNNING, ZN_SCAN_DONE or an error. A scan that ends here hands the
-// driver back idle, or leaves it draining if it ended early. Repeating the call after the end repeats the result.
+// driver back idle, or drains if no completion arrived. Repeating the call
+// after the end repeats the result.
 int zn_scan_poll(uint32_t token, uint32_t now_ms);
 // Rows of a completed scan, 0..ZN_SCAN_MAX, or ZN_SCAN_ESTALE.
 int zn_scan_count(uint32_t token);
@@ -103,9 +107,9 @@ int zn_scan_hidden(uint32_t token);
 // Ends a running scan as cancelled and forgets the results of a finished one.
 // A cancelled scan drains (see above).
 // A token that is not current is ignored.
-void zn_scan_cancel(uint32_t token);
+void zn_scan_cancel(uint32_t token, uint32_t now_ms);
 // Cancels whatever scan there is, for a new VM, sleep or USB disk mode.
-void zn_scan_reset(void);
+void zn_scan_reset(uint32_t now_ms);
 // 1 while a scan runs or an abandoned one drains: zn_scan_start() would
 // return ZN_SCAN_EBUSY. It does not look at foreign scans.
 int zn_scan_active(uint32_t now_ms);

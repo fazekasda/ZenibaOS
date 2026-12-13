@@ -2,8 +2,8 @@
 """Runs wifiscan_cases.py (zeniba_wifiscan.Scanner against scripted
 stand-ins) under CPython, and under the MicroPython unix port when a
 `micropython` binary is on PATH; the network-service-tests check provides
-one. The MicroPython run matters for display_name(): its bytes.decode() is
-what rejects SSIDs that are not UTF-8 on the badge."""
+one. The MicroPython run checks the same code on the
+interpreter the badge uses."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ class WifiScanCPython(unittest.TestCase):
         print(log)
         self.assertTrue(ok, log)
         self.assertIn("WIFISCAN RESULT PASS", log)
-        self.assertGreaterEqual(len(wifiscan_cases.passed), 45)
+        self.assertGreaterEqual(len(wifiscan_cases.passed), 57)
 
 
 @unittest.skipIf(MICROPYTHON is None, "no micropython binary on PATH")

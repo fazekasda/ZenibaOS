@@ -118,8 +118,9 @@ static int is(const zn_scan_ap_t *ap, const char *ssid, int rssi, int secured, i
 }
 
 static void fresh(void) {
-    zn_scan_reset();
+    zn_scan_reset(0);
     memset(&cyw43_state, 0, sizeof cyw43_state);
+    assert(!zn_scan_active(0)); // a reset chip ends any drain
     cyw43_state.itf_state = 1; // station interface up
     next_rc = 0;
     fail_after_set = 0;
@@ -250,23 +251,29 @@ static void test_timeout(void) {
     heard("partial", -50, 0, 1);
     assert(zn_scan_poll(t, 5000 + 7999) == ZN_SCAN_RUNNING);
     assert(zn_scan_poll(t, 5000 + 8000) == ZN_SCAN_ETIMEDOUT);
-    // The driver is idle again instead of reporting the scan for ever.
-    assert(cyw43_state.wifi_scan_state == 0 && !zn_scan_active(13000));
+    // The completion may only be late: the scan drains.
+    assert(cyw43_state.wifi_scan_state == 1 && zn_scan_active(13000));
     assert(zn_scan_poll(t, 5000 + 9000) == ZN_SCAN_ETIMEDOUT);
     assert(zn_scan_count(t) == ZN_SCAN_ESTALE);
     zn_scan_stats_t s = st();
-    assert(s.timeouts == before.timeouts + 1 && s.unstuck == before.unstuck + 1);
+    assert(s.timeouts == before.timeouts + 1 && s.unstuck == before.unstuck);
     // A result the driver had queued arrives late and changes nothing.
     late_call((void *)(uintptr_t)t);
     assert(st().late == s.late + 1);
+    // No completion ever: the drain ends and the driver is idle again instead
+    // of reporting the scan for ever.
+    uint32_t idle_at = 5000 + 8000 + ZN_SCAN_DRAIN_MS;
+    assert(zn_scan_active(idle_at - 1));
+    assert(!zn_scan_active(idle_at) && cyw43_state.wifi_scan_state == 0);
+    assert(st().unstuck == before.unstuck + 1);
     // Retry: fresh results only.
-    uint32_t t2 = start_ok(20000);
+    uint32_t t2 = start_ok(idle_at);
     heard("fresh", -45, 4, 6);
     complete();
-    assert(zn_scan_poll(t2, 20100) == ZN_SCAN_DONE && zn_scan_count(t2) == 1);
+    assert(zn_scan_poll(t2, idle_at + 100) == ZN_SCAN_DONE && zn_scan_count(t2) == 1);
     zn_scan_ap_t r = row(t2, 0);
     assert(is(&r, "fresh", -45, 1, 6));
-    printf("ok   timeout: the scan ends, the driver is idle, a retry sees only its own results\n");
+    printf("ok   timeout: the scan ends, the driver is idle after the drain, a retry sees only its own results\n");
 }
 
 static void test_tick_wrap(void) {
@@ -283,11 +290,11 @@ static void test_cancel(void) {
     zn_scan_stats_t before = st();
     uint32_t t = start_ok(0);
     heard("x", -50, 0, 1);
-    zn_scan_cancel(t + 7); // not current: ignored
+    zn_scan_cancel(t + 7, 1); // not current: ignored
     assert(zn_scan_poll(t, 1) == ZN_SCAN_RUNNING);
-    zn_scan_cancel(0);
+    zn_scan_cancel(0, 1);
     assert(zn_scan_poll(t, 1) == ZN_SCAN_RUNNING);
-    zn_scan_cancel(t);
+    zn_scan_cancel(t, 1);
     assert(zn_scan_poll(t, 2) == ZN_SCAN_ECANCELLED);
     assert(zn_scan_count(t) == ZN_SCAN_ESTALE);
     // The firmware still scans: its results are ignored, and a new start
@@ -308,38 +315,124 @@ static void test_cancel(void) {
     heard("y", -50, 0, 1);
     complete();
     assert(zn_scan_poll(t2, 11) == ZN_SCAN_DONE);
-    zn_scan_cancel(t2);
+    zn_scan_cancel(t2, 12);
     assert(zn_scan_count(t2) == ZN_SCAN_ESTALE && zn_scan_poll(t2, 12) == ZN_SCAN_ECANCELLED);
     assert(st().cancelled == before.cancelled + 1); // nothing was running
     printf("ok   cancel: the old scan drains, late results are ignored, finished results are forgotten\n");
 }
 
+// A scan given up at `gone`, and its events `late_ms` later: an old row and
+// the old completion reach nobody, and the next scan sees only its own rows.
+static void old_events_after(uint32_t timeout, uint32_t gone, uint32_t late_ms, int cancel) {
+    fresh();
+    const uint32_t t0 = 0xffffc000u; // the tick counter wraps on the way
+    uint32_t t = 0;
+    assert(zn_scan_start(t0, timeout, &t) == 0);
+    if (cancel) {
+        zn_scan_cancel(t, t0 + gone);
+        assert(zn_scan_poll(t, t0 + gone) == ZN_SCAN_ECANCELLED);
+    } else {
+        assert(gone >= timeout);
+        assert(zn_scan_poll(t, t0 + gone) == ZN_SCAN_ETIMEDOUT);
+    }
+    // Retry all the way: every start is refused and sends nothing.
+    int calls = scan_calls;
+    uint32_t t2 = 0;
+    for (uint32_t ms = 0; ms < late_ms; ms += 500) {
+        assert(zn_scan_start(t0 + gone + ms, 8000, &t2) == ZN_SCAN_EBUSY);
+        assert(zn_scan_active(t0 + gone + ms));
+    }
+    assert(t2 == 0 && scan_calls == calls);
+    uint32_t now = t0 + gone + late_ms;
+    uint32_t late = st().late;
+    heard("old", -20, 0, 1);
+    assert(st().late == late + 1);
+    complete();
+    // The completion ends the drain at once.
+    t2 = start_ok(now);
+    assert(zn_scan_poll(t2, now + 1) == ZN_SCAN_RUNNING);
+    heard("new", -50, 4, 6);
+    complete();
+    assert(zn_scan_poll(t2, now + 2) == ZN_SCAN_DONE && zn_scan_count(t2) == 1);
+    zn_scan_ap_t r = row(t2, 0);
+    assert(is(&r, "new", -50, 1, 6));
+}
+
+static void test_old_events(void) {
+    static const uint32_t late[] = {1, 5000, 6000, 12000, 29999, ZN_SCAN_DRAIN_MS - 1};
+    for (size_t i = 0; i < sizeof late / sizeof late[0]; i++) {
+        old_events_after(8000, 0, late[i], 1);
+        old_events_after(8000, 500, late[i], 1);
+        old_events_after(ZN_SCAN_TIMEOUT_MAX_MS, ZN_SCAN_TIMEOUT_MAX_MS - 1, late[i], 1);
+        old_events_after(ZN_SCAN_TIMEOUT_MIN_MS, ZN_SCAN_TIMEOUT_MIN_MS, late[i], 0);
+        old_events_after(8000, 8000, late[i], 0); // the helper's default
+        old_events_after(ZN_SCAN_TIMEOUT_MAX_MS, ZN_SCAN_TIMEOUT_MAX_MS, late[i], 0);
+        old_events_after(8000, 40000, late[i], 0); // polled late
+    }
+    // Wherever a scan is given up, the drain outlasts the latest completion
+    // that a scan with the maximum timeout would have accepted.
+    assert(ZN_SCAN_DRAIN_MS >= ZN_SCAN_TIMEOUT_MAX_MS);
+    printf("ok   old events: a row and completion up to %d ms after a cancel or timeout reach no new scan\n",
+        ZN_SCAN_DRAIN_MS - 1);
+}
+
 static void test_drain_expires(void) {
     fresh();
     zn_scan_stats_t before = st();
-    // A cancelled scan whose completion never arrives blocks nobody for long.
+    // A cancelled scan whose completion never arrives blocks for a bounded time.
     uint32_t t = start_ok(0xffffff00u);
-    zn_scan_cancel(t);
+    zn_scan_cancel(t, 0xffffff80u);
     uint32_t t1 = 0;
-    uint32_t last = 0xffffff00u + ZN_SCAN_DRAIN_MS - 1; // across the tick wrap
+    uint32_t last = 0xffffff80u + ZN_SCAN_DRAIN_MS - 1; // across the tick wrap
     assert(zn_scan_start(last, 8000, &t1) == ZN_SCAN_EBUSY);
+    // Cancelling or resetting again does not extend it.
+    zn_scan_cancel(t, last);
+    zn_scan_reset(last);
     assert(zn_scan_active(last));
     uint32_t t2 = start_ok(last + 1);
     assert(st().unstuck == before.unstuck + 1);
     complete();
     assert(zn_scan_poll(t2, last + 2) == ZN_SCAN_DONE);
-    // A timeout shorter than the drain time drains as well.
-    uint32_t t3 = 0;
-    assert(zn_scan_start(20000, 1000, &t3) == 0);
-    assert(zn_scan_poll(t3, 21000) == ZN_SCAN_ETIMEDOUT);
-    assert(zn_scan_start(21001, 8000, &t1) == ZN_SCAN_EBUSY);
+    // A completion that nobody polled before the cancel leaves nothing to drain.
+    uint32_t t3 = start_ok(last + 3);
     complete();
-    uint32_t t4 = start_ok(21002);
-    heard("new", -50, 0, 1);
-    assert(zn_scan_poll(t4, 21003) == ZN_SCAN_RUNNING);
-    complete();
-    assert(zn_scan_poll(t4, 21004) == ZN_SCAN_DONE && zn_scan_count(t4) == 1);
-    printf("ok   drain: an abandoned scan refuses a start until it completes or %d ms passed\n", ZN_SCAN_DRAIN_MS);
+    zn_scan_cancel(t3, last + 4);
+    assert(!zn_scan_active(last + 4));
+    printf("ok   drain: ends at the completion, or after %d ms without one\n", ZN_SCAN_DRAIN_MS);
+}
+
+static int foreign_cb(void *env, const cyw43_ev_scan_result_t *res);
+
+static void test_drain_foreign(void) {
+    static int other;
+    // Another user takes the driver over while ours drains. Neither their
+    // completion nor the stuck-scan rule shortens the drain.
+    for (int finished = 0; finished < 2; finished++) {
+        fresh();
+        uint32_t t = start_ok(0);
+        zn_scan_cancel(t, 100);
+        cyw43_state.wifi_scan_cb = foreign_cb;
+        cyw43_state.wifi_scan_env = &other;
+        if (finished) {
+            complete();
+        }
+        uint32_t t2 = 0;
+        for (uint32_t ms = 100; ms < 100 + ZN_SCAN_DRAIN_MS; ms += 100) {
+            assert(zn_scan_start(ms, 8000, &t2) == ZN_SCAN_EBUSY && t2 == 0);
+        }
+        uint32_t end = 100 + ZN_SCAN_DRAIN_MS;
+        if (!finished) {
+            // Still theirs: its own clock starts only now.
+            assert(zn_scan_start(end, 8000, &t2) == ZN_SCAN_EBUSY);
+            assert(zn_scan_start(end + ZN_SCAN_STUCK_MS - 1, 8000, &t2) == ZN_SCAN_EBUSY);
+            assert(cyw43_state.wifi_scan_cb == foreign_cb && cyw43_state.wifi_scan_state == 1);
+            end += ZN_SCAN_STUCK_MS;
+        }
+        t2 = start_ok(end);
+        complete();
+        assert(zn_scan_poll(t2, end + 1) == ZN_SCAN_DONE);
+    }
+    printf("ok   drain with a foreign scan: the full time applies\n");
 }
 
 static void test_driver_reset(void) {
@@ -361,7 +454,7 @@ static void test_reset(void) {
     uint32_t t = start_ok(0);
     heard("before-sleep", -50, 0, 1);
     // Sleep, USB disk mode or a new VM: _zeniba_net.init() resets.
-    zn_scan_reset();
+    zn_scan_reset(0);
     assert(zn_scan_poll(t, 1) == ZN_SCAN_ECANCELLED);
     late_call((void *)(uintptr_t)t);
     // A soft reset keeps C statics and driver state. The scan of the earlier
@@ -427,8 +520,8 @@ static void test_foreign_and_stuck(void) {
     // A foreign scan that finished normally is no obstacle.
     cyw43_state.wifi_scan_state = 2;
     cyw43_state.wifi_scan_cb = foreign_cb;
-    uint32_t t2 = start_ok(50000);
-    zn_scan_cancel(t2);
+    uint32_t t2 = start_ok(100000);
+    zn_scan_cancel(t2, 100001);
     printf("ok   foreign scan: refused while it may be running, taken over once stuck\n");
 }
 
@@ -446,9 +539,18 @@ static void test_lost(void) {
     assert(st().lost == before.lost + 1);
     // Theirs is left alone.
     assert(cyw43_state.wifi_scan_state == 1 && cyw43_state.wifi_scan_cb == foreign_cb);
-    assert(zn_scan_count(t) == ZN_SCAN_ESTALE && !zn_scan_active(10));
-    zn_scan_cancel(t);
+    assert(zn_scan_count(t) == ZN_SCAN_ESTALE && zn_scan_active(10));
+    zn_scan_cancel(t, 11);
     assert(cyw43_state.wifi_scan_state == 1);
+    // Their completion does not prove that ours is over: the firmware may
+    // still send events of both. The full drain time applies.
+    complete();
+    uint32_t t2 = 0;
+    assert(zn_scan_start(12, 8000, &t2) == ZN_SCAN_EBUSY);
+    assert(zn_scan_start(10 + ZN_SCAN_DRAIN_MS - 1, 8000, &t2) == ZN_SCAN_EBUSY && t2 == 0);
+    t2 = start_ok(10 + ZN_SCAN_DRAIN_MS);
+    complete();
+    assert(zn_scan_poll(t2, 10 + ZN_SCAN_DRAIN_MS) == ZN_SCAN_DONE);
     printf("ok   lost: a scan replaced by another driver user ends without touching theirs\n");
 }
 
@@ -512,7 +614,9 @@ int main(void) {
     test_timeout();
     test_tick_wrap();
     test_cancel();
+    test_old_events();
     test_drain_expires();
+    test_drain_foreign();
     test_driver_reset();
     test_reset();
     test_failed_start_leaves_driver_active();

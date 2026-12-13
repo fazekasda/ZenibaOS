@@ -19,11 +19,13 @@ static struct {
     uint16_t hidden;
     uint32_t token;  // current scan, 0 for none
     uint32_t seq;    // last token handed out
-    uint32_t start_ms; // of the last scan, also while it drains
+    uint32_t start_ms;
     uint32_t timeout_ms;
     int result;      // the error of an S_ENDED scan
     // A foreign scan that looked active at a refused start.
     bool foreign_seen;
+    bool draining;   // a scan of ours was given up, see start_drain()
+    uint32_t drain_since;
     void *foreign_env;
     uint32_t foreign_since;
     zn_scan_ap_t rows[ZN_SCAN_MAX];
@@ -37,18 +39,38 @@ static bool driver_ours(uint32_t token) {
     return cyw43_state.wifi_scan_cb == on_result && (uintptr_t)cyw43_state.wifi_scan_env == token;
 }
 
-// Whether a cancelled or timed out scan of ours may still send events. Once
-// ZN_SCAN_DRAIN_MS have passed since its start, its completion was lost and
-// the driver is handed back idle. Call with the lock held, no scan running.
+// Starts the drain of the running scan, which is being given up. Call with
+// the lock held.
+static void start_drain(uint32_t now_ms) {
+    if (cyw43_state.wifi_scan_state == 0 || (driver_ours(s.token) && cyw43_state.wifi_scan_state != 1)) {
+        return; // the chip was reset, or the scan completed unseen
+    }
+    s.draining = true;
+    s.drain_since = now_ms;
+}
+
+// Whether a scan that was given up may still send events. Only its own
+// completion or a chip reset ends the drain early. Once another user has
+// taken over the driver, a completion proves nothing, so the full time runs.
+// Call with the lock held, no scan running.
 static bool draining(uint32_t now_ms) {
-    if (cyw43_state.wifi_scan_state != 1 || cyw43_state.wifi_scan_cb != on_result) {
+    if (!s.draining) {
         return false;
     }
-    if ((uint32_t)(now_ms - s.start_ms) < ZN_SCAN_DRAIN_MS) {
+    bool ours = cyw43_state.wifi_scan_cb == on_result;
+    if (cyw43_state.wifi_scan_state == 0 || (ours && cyw43_state.wifi_scan_state != 1)) {
+        s.draining = false;
+        return false;
+    }
+    if ((uint32_t)(now_ms - s.drain_since) < ZN_SCAN_DRAIN_MS) {
         return true;
     }
-    cyw43_state.wifi_scan_state = 0;
-    stats.unstuck++;
+    s.draining = false;
+    if (ours) {
+        // The completion was lost. Hand the driver back idle.
+        cyw43_state.wifi_scan_state = 0;
+        stats.unstuck++;
+    }
     return false;
 }
 
@@ -243,6 +265,7 @@ int zn_scan_poll(uint32_t token, uint32_t now_ms) {
         // driver was initialized again. Leave its state alone: another
         // user's scan is theirs to finish.
         stats.lost++;
+        start_drain(now_ms);
         end(ZN_SCAN_ELOST);
         rc = ZN_SCAN_ELOST;
     } else if (cyw43_state.wifi_scan_state != 1) {
@@ -252,11 +275,11 @@ int zn_scan_poll(uint32_t token, uint32_t now_ms) {
         rc = ZN_SCAN_DONE;
     } else if ((uint32_t)(now_ms - s.start_ms) >= s.timeout_ms) {
         // No completion: a refused escan or a lost event. Without this the
-        // driver would report the scan active for ever. After a timeout
-        // shorter than ZN_SCAN_DRAIN_MS the scan drains first.
+        // driver would report the scan active for ever. The completion may
+        // also just be late, so the scan drains.
         stats.timeouts++;
+        start_drain(now_ms);
         end(ZN_SCAN_ETIMEDOUT);
-        (void)draining(now_ms);
         rc = ZN_SCAN_ETIMEDOUT;
     } else {
         rc = ZN_SCAN_RUNNING;
@@ -295,28 +318,29 @@ int zn_scan_hidden(uint32_t token) {
     return rc;
 }
 
-static void cancel_locked(void) {
+static void cancel_locked(uint32_t now_ms) {
     if (s.state == S_RUNNING) {
         // The driver stays active until the firmware completes the scan or
         // draining() gives up; on_result() ignores what still arrives.
         stats.cancelled++;
+        start_drain(now_ms);
     }
     if (s.token != 0) {
         end(ZN_SCAN_ECANCELLED);
     }
 }
 
-void zn_scan_cancel(uint32_t token) {
+void zn_scan_cancel(uint32_t token, uint32_t now_ms) {
     zn_scan_lock();
     if (token != 0 && token == s.token) {
-        cancel_locked();
+        cancel_locked(now_ms);
     }
     zn_scan_unlock();
 }
 
-void zn_scan_reset(void) {
+void zn_scan_reset(uint32_t now_ms) {
     zn_scan_lock();
-    cancel_locked();
+    cancel_locked(now_ms);
     s.foreign_seen = false;
     zn_scan_unlock();
 }

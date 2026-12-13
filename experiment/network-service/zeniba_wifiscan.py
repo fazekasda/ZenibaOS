@@ -27,7 +27,7 @@ DONE = "done"
 FAILED = "failed"
 
 # Failure reasons, in Scanner.reason after FAILED.
-R_BUSY = "busy"            # a scan is running or a cancelled one drains; retry
+R_BUSY = "busy"            # a scan runs, or one that was given up drains; retry
 R_JOINING = "joining"      # the station is joining; scanning could break it
 R_RADIO = "radio"          # the station interface could not be used
 R_TIMEOUT = "timeout"      # no completion before the deadline
@@ -40,28 +40,13 @@ _EPERM = 1
 
 
 def display_name(ssid):
-    """A printable str for SSID bytes. Valid UTF-8 is kept; control
-    characters and bytes that are not UTF-8 become \\xNN escapes, so two
-    different names never look alike. Join with the ssid bytes, not this."""
-    try:
-        text = ssid.decode("utf-8")
-    except (UnicodeError, ValueError):
-        text = None
-    out = []
-    if text is not None:
-        for ch in text:
-            o = ord(ch)
-            if o < 0x20 or o == 0x7F or 0x80 <= o < 0xA0 or ch == "\\":
-                out.append("\\x%02x" % o)
-            else:
-                out.append(ch)
-        return "".join(out)
-    for b in ssid:
-        if 0x20 <= b < 0x7F and b != 0x5C:
-            out.append(chr(b))
-        else:
-            out.append("\\x%02x" % b)
-    return "".join(out)
+    """A printable ASCII str for SSID bytes. Printable ASCII is kept, except
+    the backslash. Every other byte, and the backslash, becomes a \\xNN
+    escape of its own, whether or not the bytes are valid UTF-8: the display
+    font has only ASCII. Every backslash in the result starts an escape, so
+    different SSIDs always give different names. Join with the ssid bytes,
+    not with this."""
+    return "".join([chr(b) if 0x20 <= b < 0x7F and b != 0x5C else "\\x%02x" % b for b in ssid])
 
 
 class Network:

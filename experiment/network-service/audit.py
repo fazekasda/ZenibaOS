@@ -408,8 +408,8 @@ def main():
     with open(os.path.join(a.out, "memory.txt"), "w") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines))
-    # Was 512, with 288 used by DNS and the service. SET05 adds 692: 16 rows
-    # of 38 bytes, 36 bytes of state and 48 of counters, measured at 980 in
+    # Was 512, with 288 used by DNS and the service. SET05 adds 696: 16 rows
+    # of 38 bytes, 40 bytes of state and 48 of counters, measured at 984 in
     # all. The table is static so that the callback never allocates.
     expect(0 <= sram_delta <= 1024, "P07 adds at most 1024 bytes of static SRAM (%+d)" % sram_delta)
 

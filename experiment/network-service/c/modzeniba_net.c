@@ -19,7 +19,7 @@
 // callback for one of them that arrives later is counted as late.
 static mp_obj_t zn_init(void) {
     zn_dns_reset();
-    zn_scan_reset();
+    zn_scan_reset(mp_hal_ticks_ms());
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zn_init_obj, zn_init);
@@ -85,8 +85,8 @@ static MP_DEFINE_CONST_FUN_OBJ_0(zn_dns_stats_obj, zn_dns_stats_py);
 
 // scan_start(timeout_ms) -> token. Starts a scan on the active station
 // interface and returns at once. Raises ValueError for a timeout outside
-// 1000..30000 ms, OSError(EBUSY) while a scan runs or a
-// cancelled one drains, and the driver's OSError, EPERM while the interface
+// 1000..30000 ms, OSError(EBUSY) while a scan runs or one
+// given up drains, and the driver's OSError, EPERM while the interface
 // is down.
 static mp_obj_t zn_scan_start_py(mp_obj_t timeout_in) {
     mp_int_t timeout = mp_obj_get_int(timeout_in);
@@ -153,12 +153,12 @@ static mp_obj_t zn_scan_results_py(mp_obj_t token_in) {
 static MP_DEFINE_CONST_FUN_OBJ_1(zn_scan_results_obj, zn_scan_results_py);
 
 static mp_obj_t zn_scan_cancel_py(mp_obj_t token_in) {
-    zn_scan_cancel(mp_obj_get_int_truncated(token_in));
+    zn_scan_cancel(mp_obj_get_int_truncated(token_in), mp_hal_ticks_ms());
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zn_scan_cancel_obj, zn_scan_cancel_py);
 
-// scan_active() -> True while a scan runs or a cancelled one drains.
+// scan_active() -> True while a scan runs or one given up drains.
 static mp_obj_t zn_scan_active_py(void) {
     return mp_obj_new_bool(zn_scan_active(mp_hal_ticks_ms()));
 }
