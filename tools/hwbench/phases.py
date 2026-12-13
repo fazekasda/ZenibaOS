@@ -1407,7 +1407,7 @@ PHASES = {
              gates=("U04 real USB copy", "S05 copy and eject", "U01 disk screen")),
         Step("H5.02", "Boot apps: clock and minutely", "manual",
              instruction="In the launcher open Settings (A), then Boot apps (A). Choose clock as the "
-                         "foreground and minutely as the worker, and save. Go back to the launcher.",
+                         "foreground and minutely as the worker, and save. Leave Boot apps open for the photo.",
              screen="Boot apps with FG clock and WK minutely",
              expect=(("saved pair", _ZEN + r"boot apps saved foreground='clock' worker='minutely'"),),
              timeout=10.0, gates=("U03 boot selectors",), photo=True),
@@ -1461,7 +1461,7 @@ PHASES = {
              instruction="Read the screen.", screen="The clock, advancing every second",
              gates=("U05 integrated workflow",), photo=True),
         Step("H5.14", "HF2: Set clock sets both clocks", "manual",
-             instruction="HOME, then Settings (A) and Set clock (A). Press A three times to reach the "
+             instruction="HOME, then Settings, Date & time, Set manually (A on each). Press A three times to reach the "
                          "hour, press UP once, then press A three more times. The host puts the right time back afterwards.",
              screen="SET CLOCK, then 'Clock set to ...'",
              expect=(("set", _ZEN + r"clock set to \d{4}-"),), after=h5_clock_set,
@@ -1509,7 +1509,7 @@ PHASES = {
                          "after 5 s the app comes back by itself.",
              screen="The launcher for 5 s, then IPCFG weather again",
              after=h6_ipc_result, gates=("S01", "U02 queued IPC", "U05 queued IPC")),
-        Step("H6.13", "Put clock and minutely back as the defaults", action=h5_install,
+        Step("H6.13", "Reinstall clock and minutely and check that clock starts", action=h5_install,
              expect=(("defaults", _ZEN + r"foreground clock launched"),), timeout=30.0),
         Step("H6.14", "Scan time and heap with 5, 30 and 64 packages", action=h6_scan,
              gates=("S04 scan time", "U01 scan time")),

@@ -2,7 +2,7 @@
 
 This guide is for people who write apps for the V1 badge release. It covers what an app package looks like, the callbacks and events your code receives, how imports and package files work, and the board API a foreground app draws with.
 
-V1 has two process slots: one foreground app, dispatched on core 0, and one worker, dispatched on core 1. The V1 image is `tufty2350-v1-candidate` (see [V1 qualification](v1-qualification.md)). No badge has run the candidate, so this guide describes the code and its host tests, not observations on hardware. Where this guide gives a limit or a constant, it names the commit the values were read from.
+V1 has two process slots: one foreground app, dispatched on core 0, and one worker, dispatched on core 1. The V1 image is `tufty2350-v1-candidate` (see [V1 qualification](v1-qualification.md)). This guide describes the code and its host tests. [Session 3](evidence/v1-hw-session-3.md) records the retail badge observations. Where this guide gives a limit or a constant, it names the commit the values were read from.
 
 ## A package
 

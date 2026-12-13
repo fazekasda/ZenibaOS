@@ -8,9 +8,10 @@ No hardware operation was performed for U05 itself. Every result below comes fro
 
 `nix build .#tufty2350-v1-candidate` builds the candidate as `result/zenibaos-v1-candidate.uf2`. Plain `nix build` does not: the default package is the LED bring-up image, `result/zenibaos.uf2`, with no MicroPython, shell or Settings pages. The candidate's board name ends in `(ZenibaOS V1 candidate)`, and its version string is `bw-1.29.0-gc-zenibaos-v1-candidate`.
 
-The UF2 SHA-256 identifies the build, and a change to the frozen sources changes it. Two digests matter:
+The UF2 SHA-256 identifies the build, and a change to the frozen sources changes it. Session 3 used two builds. The 11 December image remains here for comparison.
 
-- **the current build** below, which a host built and audited and no badge has run;
+- **the current build** below, used for the HF15 recheck on the retail badge
+- **the pre-HF15 candidate** `316c8dbd…`, used for the [session 3 P08 runs](evidence/v1-hw-session-3.md)
 - **the bench image of 11 December 2026**, which sessions 1 and 2 ran. Its table further down is historical and its digest no longer comes out of the current sources.
 
 To check a build, run:
@@ -24,25 +25,25 @@ grep 'image sha256' v1-audit/report.txt
 
 The digest `sha256sum` prints and the one the audit records must match each other and the current build's row. A different digest means different sources: name the commit with the digest wherever you record it.
 
-### Current build (host only)
+### Current build
 
-Built and audited on the host on 13 December 2026 from commit `951aaac6bcbe2ded03891efab2403eb92d241514` (`v1/SET10-system`, PR #58). It has all seven Settings pages (Wi-Fi, Display, Power, Date & time, Profile, Boot apps and System). No badge has run it, and nothing below about a bench session applies to it.
+The candidate from `9aabf25` includes the seven Settings pages and HF13 to HF15. [Session 3](evidence/v1-hw-session-3.md) separates the checks on this image from those on the preceding build.
 
 | Item | Value |
 | --- | --- |
 | Package | `tufty2350-v1-candidate` |
-| UF2 sha256 | `2e14f8a54df8f47e339b426473650a365149854e0c91a2ee6174158693134699` |
+| UF2 sha256 | `26ea7b5e77d4c20dcb8dffdab852c3295ed2c8f5e2f370c77fdfe04f9a7e041a` |
 | UF2 size | 3,362,816 bytes |
 | Board name string | `Pimoroni Tufty 2350 (ZenibaOS V1 candidate)` |
 | `zeniba_shell.py` sha256 | `b660f5869ce81324756588be92bf0980acb8322b0585e16399dc069e3fa8fe85` |
-| U01 base image sha256 | `d12965ae645072118c0ce70b77aa255898f86d507db3a3b4d225b1260fb23589` |
+| U01 base image sha256 | `5638e8c0bdb0921a0e1f0a5b96bce15610e04c0169a72b818e4d4e503f3988bf` |
 | Frozen settings modules | `zeniba_prefs`, `zeniba_wifi_page`, `zeniba_display`, `zeniba_power_page`, `zeniba_time_page`, `zeniba_profile`, `zeniba_system`, with `zeniba_device` and `zeniba_keyboard` |
 | Reference app `apps/clock/main.py` sha256 | `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20` |
 | Reference app `apps/minutely/app.json` sha256 | `c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e` |
 | Reference app `apps/minutely/worker.py` sha256 | `bbf000f32a01fb0b568fbba94eff17700c275165da6485914cb186b21341252c` |
-| Image audit | 57 checks, ok |
+| Image audit | 58 checks, ok |
 
-The bench tool still pins the 11 December image (`IMAGES` in `tools/hwbench/phases.py`) and refuses any other. A bench run on the current build first needs that pin moved, in its own change.
+The bench verifies these digests against `IMAGES` in [phases.py](../tools/hwbench/phases.py) before flashing.
 
 ### Bench image, 11 December 2026 (historical)
 
@@ -67,7 +68,7 @@ This is the image sessions [1](evidence/v1-hw-session-1.md) and [2](evidence/v1-
 
 The reference apps are not frozen. Packages are discovered as folders under `/system/apps`, which is the badge's USB drive mounted at `/system`, so a wearer installs the apps over USB the same way the host fixture does. The audit records their digests instead of freezing them, and the fixture's workflow case installs them over USB like the wearer does. The audit also pins the three app digests and fails a check if any of the three files changes.
 
-UI01 redrew the firmware screens and the clock after that build ([console design](console-design.md)). The table above still names the image and the clock the bench session ran. The audit now pins the clock, `apps/clock/main.py` sha256 `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20`, redrawn by UI01 and given local time by SET09B ([date and time](date-time.md)); the two minutely files are unchanged. No badge has run an image with the redrawn screens, so the screen observations below are about the earlier layout.
+UI01 redrew the firmware screens and the clock after that build ([console design](console-design.md)). The table above still names the image and the clock the bench session ran. The audit now pins the clock, `apps/clock/main.py` sha256 `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20`, redrawn by UI01 and given local time by SET09B ([date and time](date-time.md)); the two minutely files are unchanged. Session 3 used the redrawn screens. Observations from sessions 1 and 2 describe the earlier layout.
 
 ## Integrated host evidence
 
@@ -142,7 +143,7 @@ Each of the ten mutants fails its designated check, so all ten `ok   mutant` lin
 
 ## Image audit
 
-`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py). On the current build it runs 57 checks and passes. The 11 December run on the bench image ran 36 checks. The audit inspects the built ELF and UF2 without running them and covers:
+`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py). On the current build it runs 58 checks and passes. The 11 December run on the bench image ran 36 checks. The audit inspects the built ELF and UF2 without running them and covers:
 
 - identity: the board name and version string;
 - layout: the S02 layout tool on the candidate and the U01, U02, U03 and U04 images, firmware growth of at most 96 KiB and at least 384 KiB left free in the firmware partition ([size budget](size-budget.md));
@@ -152,7 +153,7 @@ Each of the ten mutants fails its designated check, so all ten `ok   mutant` lin
 - the reference apps the bench installs: each Python file compiles, the worker's `app.json` names its entry and service, and their sha256 digests are pinned;
 - glyph coverage: every character the shell and the extensions draw, and every package and manifest name the S04 fixture uses, is a letter, a digit or a glyph of the clockface font.
 
-The figures below are the 11 December bench image's. The current build's are in [size budget](size-budget.md) (+88,676 B over U01 and 416,136 B free at `951aaac`).
+The figures below describe the 11 December bench image. At `9aabf25` the candidate uses 1,681,112 B of flash, 88,692 B over U01, leaving 416,040 B free. Static SRAM use is 232,472 B on both images.
 
 | Quantity | U01 | Candidate | Change |
 | --- | --- | --- | --- |
@@ -199,12 +200,12 @@ sensitivity    at 0.2 mAh per update: 120 mAh for updates, baseline budget (850 
 ```text
 estimate, linear regulator     850 mAh / 153 mA = 5.6 h
 estimate, switching regulator  850 mAh x 3.7 V / 0.78 W = 4.0 h
-ten hours need                 85 mA on average, 56% of today's current
+ten hours need                 85 mA on average, 56% of the session 2 current
 ```
 
 Which of the two applies depends on the badge's regulator, which is not documented. The candidate misses the ten-hour target either way. [HF10](v1-hardware-fixes.md#hf10--ten-hours-on-the-battery-need-less-power) breaks the draw down and lists the changes that would help; the maintainer has put the target aside for now. The charge of a single update is too small for the meter to separate from the baseline.
 
-A runtime claim needs the separate timed whole-board run in [the bench procedure](v1-bench.md#timed-power-run). The candidate has no brightness setting for the wearer. The board boots at level 230 of 255, and the shell runs at 128 once the power extension has attached; waking from Screen off or Sleep restores 128 ([HF10](v1-hardware-fixes.md#hf10--ten-hours-on-the-battery-need-less-power), option 1). The run must record the level it used.
+A runtime claim needs the separate timed whole-board run in [the bench procedure](v1-bench.md#timed-power-run). [Display settings](display-settings.md) now offers five brightness levels. The shell defaults to 128 of 255. [Session 3](evidence/v1-hw-session-3.md) measured about 103 mA at that level over 611 s with clock in front. The run must record the level it used.
 
 ## Commands
 
@@ -217,15 +218,15 @@ nix flake check                                             # everything
 
 ## Open hardware gates
 
-Every earlier task left gates open until an authorized run on a retail badge recorded them. Sessions [1](evidence/v1-hw-session-1.md) and [2](evidence/v1-hw-session-2.md) ran most of them on 10 and 11 December 2026. The last column says what session 2 left, on the image named in [the candidate table](#the-candidate).
+Every earlier task left gates open until an authorized run on a retail badge recorded them. Sessions [1](evidence/v1-hw-session-1.md) and [2](evidence/v1-hw-session-2.md) ran most of them on 10 and 11 December 2026. [Session 3](evidence/v1-hw-session-3.md) repeated selected gates. Rows without a new measurement retain the earlier evidence.
 
-| Task | Where | Items | Summary | After session 2 |
+| Task | Where | Items | Summary | Through session 3 |
 | --- | --- | --- | --- | --- |
 | P02 | [board-services](board-services.md#open-hardware-gates) | 10 | Display, buttons, RTC, PSRAM and Wi-Fi behavior on a backed-up badge: correct picture, TE polarity, frame time, button latency during transfers, RTC across battery removal, PSRAM tests, core resources and display with radio together. | Recorded in sessions 1 and 2, all ten. TE polarity is right: every wait ended on an edge. Display and radio together run in every P08 pass |
 | P04 | [threaded-vm](threaded-vm.md#bench-procedure) | 11 | The P04 experiment's eleven phases on a retail badge: core 1 start and stop against forced collections, 40 rapid thread launches, allocation under a 1 ms timer interrupt, raised failures and owner-stopped notices in both slots, a late drain after a 3 s sleep, socket churn with finalisers, and the stack, heap and collection limits. | The experiment's eleven phases were not run. P08 and the candidate cover thread starts and stops, collections across both cores and stops by the owner |
 | P05 | [instance-loader](instance-loader.md#bench-procedure) | 6 | The P05 experiment's six phases on a retail badge: per-instance package files and refused escaping names, tree imports on both cores with rollback, twenty foreground replacements against a growing worker, cancelled and stale operations, a start-failed stop, and cleanup that leaves the badge's files alone. | The experiment's six phases were not run. The candidate covers per-package files, replacements and a failed start |
-| P07 | [network-service](network-service.md#open-hardware-gates) | 5 | What only a badge shows: CYW43 association and rejoin, DNS through `_zeniba_net`, certificate rejection on an unset clock, handshake blocking of core 0, and the heap cost of two TLS sessions. | Association, DNS, HTTPS to a public server and the service's own refusal on an unset clock are recorded. **Rejoin after an outage fails (HF11).** Open: mbedTLS rejecting a certificate on an unset clock, late DNS callbacks after a cancel, how long a handshake step blocks core 0, and the heap of two TLS sessions |
-| P08 | [lifecycle-gate](lifecycle-gate.md#open-hardware-gates) | 5 | P08's whole acceptance is a hardware gate: the `replace` timeline on one monotonic clock, the controls, display with buttons and radio in one image, radio poll gaps, and SRAM and PSRAM under combined load, with two instrument questions left open even after a pass. | Passed on both images, eight runs with `CORRELATE PASS`. To be repeated when HF11 changes the images |
+| P07 | [network-service](network-service.md#open-hardware-gates) | 5 | What only a badge shows: CYW43 association and rejoin, DNS through `_zeniba_net`, certificate rejection on an unset clock, handshake blocking of core 0, and the heap cost of two TLS sessions. | Association, DNS, HTTPS to a public server and the service's own refusal on an unset clock are recorded. H7.06 passed both outages and an offline boot (HF11). Open: mbedTLS rejecting a certificate on an unset clock, late DNS callbacks after a cancel, how long a handshake step blocks core 0, and the heap of two TLS sessions |
+| P08 | [lifecycle-gate](lifecycle-gate.md#open-hardware-gates) | 5 | P08's whole acceptance is a hardware gate: the `replace` timeline on one monotonic clock, the controls, display with buttons and radio in one image, radio poll gaps, and SRAM and PSRAM under combined load, with two instrument questions left open even after a pass. | Session 3 passed 55/55 with `CORRELATE PASS` on all eight runs after HF11 and before HF15 |
 | S01 | [ipc](ipc.md#on-device-steps-deferred) | 5 | The deferred on-device steps: flash the identified candidate, register a worker and foreground pair, record IPC stats and endings, press Home with requests outstanding, and compare memory peaks against P08. | Steps 1 to 4 recorded (H6.12). Step 5, SRAM and PSRAM peaks under this load against P08's, was not measured; only the heap in use was |
 | S02 | [storage](storage.md#derived-budgets-and-open-hardware-questions) | 11 | Bench-side storage questions: the real flash part's erase and program stall times, a collection timeout against a long erase, radio and display gaps during a save, PSRAM integrity across flash operations, and electrical behavior the models do not cover. | Recorded: 58.7 ms longest stall, saves overlapping a transfer, no DMA conflict, longest save 2.7 s. Open: brown-out during an erase |
 | S03 | [volumes](volumes.md#what-still-needs-a-badge) | 8 | Boot path and volume behavior on the RP2350 port, mount and list timings, Ctrl-C during a mount, power loss during a save or a format on real NOR, and the recovery console over USB serial. | Recorded: boot path, module resolution, format from recovery, ten power cuts during saves. Open: power loss during a format, Ctrl-C during a mount, the serial console with both volumes unusable |
@@ -233,19 +234,19 @@ Every earlier task left gates open until an authorized run on a retail badge rec
 | S05 | [usb-disk](usb-disk.md#what-still-needs-a-badge) | 8 | Double-tap RESET into disk mode on retail hardware, the boot ROM path and OTP, the eject's status reaching the host, the radio staying off, desktop OS mount and eject behavior, copy throughput, and power loss during a host write. | Recorded with Linux: double tap, boot ROM, eject, throughput, power loss in a copy, format from the host. Open: macOS and Windows, and the radio's state in disk mode |
 | S06 | [network-config](network-config.md#what-still-needs-a-badge) | 6 | The frozen boot reader and a real `disconnect()` then `connect()`, a save's flash stall during a live TLS transfer, power loss during a save, a host-written `wifi.json`, and the patched close on the RP2350 port. | Recorded: boot reader, a `wifi.json` written by Linux, four malformed files. Open: an immediate switch between two networks, and a power cut during a Wi-Fi save |
 | U01 | [launcher](launcher.md#what-still-needs-a-badge) | 8 | The frozen shell on the rp2 port, GPIO 10 at reset, real frame and start timings, registration after `run()`, screen legibility, scan time with 64 packages, TLS with the badge's trust anchor, and the disk screen through export, copy and eject. | Recorded but for one: the time to the first frame after a reset was not measured. The scan of 64 packages takes 498 ms |
-| U02 | [process-manager](process-manager.md#what-still-needs-a-badge) | 8 | The latch with a long core-1 callback, memory bounded over minutes, IPC endings on the real table, the Home hook against its 20 ms budget, event overflow past 8, Home to drawing delay, Processes legibility, and real stop times. | Recorded but for three. The Home hook takes 139 to 151 ms, over its 20 ms budget (HF13); HOME to the launcher takes 305 ms. A ninth queued event is refused with -5 and the app goes on, in P08's `home-queue-full`. Open: the latch while core 1 runs a long callback (P08 holds core 0), the stop times, and an overflow while the launcher is open |
-| U03 | [settings-files](settings-files.md#what-still-needs-a-badge) | 9 | Legibility on the panel, the real RTC and its survival, real-size package deletes, a core-1 guest stopping within 3 s before a delete, the selection surviving a reset, TLS after setting the clock, non-ASCII names, HOME on the extension screens, and delete and launch serialization with real timing. | Recorded but for three. HOME leaves the extension screens (H8.06, pressed at the pin). `Café` is handled but not readable (HF12). Open: how long a delete takes, a delete while the package's worker runs (it had been stopped before), and a delete and a launch at the same time |
-| U04 | [reference-apps](reference-apps.md#what-still-needs-a-badge) | 14 | The whole reference-app workflow on a badge: a real USB copy, HTTPS with the badge's clock and anchor, an hour of per-minute requests, transfers with the backlight off, current draw and wake latency, Wi-Fi leave and rejoin, core-1 facade calls, TLS heap, button response asleep, `ticks_ms` wrap, and the hand-over guard. | Recorded: copy, HTTPS, 59 requests in an hour, screen off, current, wake, the panel staying dark, the RTC. **Rejoin after an outage fails (HF11).** Rejoin after Sleep took 3.2 s in a trial run. Open: TLS heap use, button response while asleep, how long Wi-Fi takes to leave on Sleep, the hand-over guard refusing a worker, and the wrap of `ticks_ms` |
+| U02 | [process-manager](process-manager.md#what-still-needs-a-badge) | 8 | The latch with a long core-1 callback, memory bounded over minutes, IPC endings on the real table, the Home hook against its 20 ms budget, event overflow past 8, Home to drawing delay, Processes legibility, and real stop times. | Recorded but for three. No slow-hook warning after HF13. HOME to the sent frame took 124.8 ms median. Held heap growth was 32 B over ten minutes. A ninth queued event is refused with -5 and the app goes on, in P08's `home-queue-full`. Open: the latch while core 1 runs a long callback (P08 holds core 0), the stop times, and an overflow while the launcher is open |
+| U03 | [settings-files](settings-files.md#what-still-needs-a-badge) | 9 | Legibility on the panel, the real RTC and its survival, real-size package deletes, a core-1 guest stopping within 3 s before a delete, the selection surviving a reset, TLS after setting the clock, non-ASCII names, HOME on the extension screens, and delete and launch serialization with real timing. | Recorded but for three. HOME leaves the extension screens (H8.06, pressed at the pin). `Café` displayed as `Caf?` and A requested a rename (HF12). Open: how long a delete takes, a delete while the package's worker runs (it had been stopped before), and a delete and a launch at the same time |
+| U04 | [reference-apps](reference-apps.md#what-still-needs-a-badge) | 14 | The whole reference-app workflow on a badge: a real USB copy, HTTPS with the badge's clock and anchor, an hour of per-minute requests, transfers with the backlight off, current draw and wake latency, Wi-Fi leave and rejoin, core-1 facade calls, TLS heap, button response asleep, `ticks_ms` wrap, and the hand-over guard. | Recorded: copy, HTTPS, 59 requests in an hour, screen off, current, wake, the panel staying dark, the RTC. H7.06 passed both outages and an offline boot (HF11). Rejoin after Sleep took 3.2 s in a trial run. Open: TLS heap use, button response while asleep, how long Wi-Fi takes to leave on Sleep, the hand-over guard refusing a worker, and the wrap of `ticks_ms` |
 
 U05's own gates:
 
 | Gate | Status |
 | --- | --- |
-| [The P08 repeat on this candidate](v1-bench.md) | Passed, three soft runs and a cold run. To be repeated when HF11 changes the image |
-| [The integrated workflow on a badge: install, eject, defaults, Home, stop, delete, repair](v1-bench.md) | Passed, every step of H5 |
-| [Button-to-pixel latency](v1-bench.md) | Partly: 22 ms median and 68 ms at most from the pin to the sent frame. Open for the finger and the panel |
-| [Callback duration](v1-bench.md) | Recorded: 1.50 s on core 0, where the gate holds it on purpose, 476 ms on core 1 |
-| [Radio servicing gaps](v1-bench.md) | Recorded on the candidate: 149 ms at most between service polls while a transfer was active |
+| [The P08 repeat on this candidate](v1-bench.md) | Three soft runs and one cold run passed on `316c8dbd…`. The HF15 recheck excluded P08 |
+| [The integrated workflow on a badge: install, eject, defaults, Home, stop, delete, repair](v1-bench.md) | H5 passed in session 2. In session 3 H5.03 failed twice and passed after HF15 |
+| [Button-to-pixel latency](v1-bench.md) | 200/200 DOWN presses counted, 34.4 ms median and 36.1 ms maximum from pin to sent frame. Finger to panel remains open |
+| [Callback duration](v1-bench.md) | Session 3 candidate maxima were 1.501 s on core 0 (deliberately held) and 302.107 ms on core 1 |
+| [Radio servicing gaps](v1-bench.md) | Session 3 candidate maximum was 105.725 ms between active service polls. Driver servicing remains unmeasured |
 | [Flash stalls during a save](v1-bench.md) | Recorded: 58.7 ms |
 | [SRAM and PSRAM peaks under the combined workload](v1-bench.md) | Recorded |
-| [The ten-hour timed run](v1-bench.md) | Open, put off by the maintainer. The estimate from the measured current is 4.0 to 5.6 h |
+| [The ten-hour timed run](v1-bench.md) | Open, deferred by the maintainer. The 4.0 to 5.6 h estimate used the earlier brightness of 230 |
