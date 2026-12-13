@@ -313,7 +313,8 @@ def main():
     expect(walkers == ["zeniba_init", "zeniba_run"], "only init() and run() walk the heap (%s)" % walkers)
     found = callers_of("gc_info")
     sym.append("direct branches to gc_info from %s" % found)
-    expect("heap_walk" in found and "zeniba_stats" not in found, "stats() does not call gc_info (%s)" % found)
+    expect(found == ["gc_dump_info", "gc_mem_alloc", "gc_mem_free", "heap_walk"],
+           "only heap_walk and the gc module call gc_info, so stats() does not (%s)" % found)
     for name in ("park_isr", "zeniba_park_isr_c", "zeniba_core1_entry", "gc_helper_get_regs_and_sp"):
         expect(name in exp, "%s is linked" % name)
     expect("mp_thread_create" not in bodies, "the port's mp_thread_create is not linked")

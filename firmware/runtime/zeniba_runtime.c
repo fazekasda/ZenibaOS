@@ -1174,9 +1174,10 @@ static void own_telemetry(telemetry_t *t, bool measure_stack) {
 }
 
 // One walk of the whole allocation table under the GC lock: about 45 ms on
-// the badge's 8 MB heap. Kept out of line so that the audit can check that
-// only init() and run() walk, never stats().
-static __attribute__((noinline)) void heap_walk(void *ctx, uint32_t *total, uint32_t *used) {
+// the badge's 8 MB heap. Kept out of line and out of GCC's cloning (noipa) so
+// that the audit finds it by name and can check that only init() and run()
+// walk, never stats().
+static __attribute__((noipa)) void heap_walk(void *ctx, uint32_t *total, uint32_t *used) {
     (void)ctx;
     gc_info_t info;
     gc_info(&info);
