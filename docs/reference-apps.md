@@ -414,12 +414,12 @@ minimal edit that a check must catch:
 
 ### Results
 
-From a run on the build host, on the HF10 backlight branch (`v1/HF10-backlight`, commit `78c46fd`):
+From a run on the build host, on the url.txt branch (`v1/minutely-url`, commit `aada283`):
 
 ```
-101 checks
+134 checks
 refapps: ok
-mutants: 26 passed of 26
+mutants: 33 passed of 33
 refapps host tests: ok
 ```
 
