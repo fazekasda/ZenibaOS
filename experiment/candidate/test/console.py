@@ -17,8 +17,10 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HOME, UP, WIFI, WK, board, check,
                       last_shell_text, press, rp2, run, select, shell, stuck, to_recovery, volume, z)
 
 TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power",
-                "zeniba_wifi_page", "zeniba_keyboard", "zeniba_display", "zeniba_device", "zeniba_power_page")
-SETTINGS = ("Wi-Fi", "Display", "Power", "Set clock", "Boot apps")  # rows of the Settings menu (SET01, SET06, SET07)
+                "zeniba_wifi_page", "zeniba_keyboard", "zeniba_display", "zeniba_device", "zeniba_power_page",
+                "zeniba_profile")
+# rows of the Settings menu (SET01, SET06, SET07, SET08)
+SETTINGS = ("Wi-Fi", "Display", "Power", "Set clock", "Profile", "Boot apps")
 shellkit.EXTRA = shellkit.EXTRA + ("zeniba_wifiscan",) + TASK_MODULES
 with open(sys.argv[1] + "/apps/clock/main.py", "rb") as _f:
     CLOCK_APP = _f.read()
@@ -314,11 +316,11 @@ def case_display():
     sh = shell()
     press(sh, HOME)
     check(select(sh, "Settings"), "Settings listed")
-    check("Wi-Fi, Display, Power, Set" in texts() and "clock, Boot apps" in texts(),
+    check("Wi-Fi, Display, Power, Set" in texts() and "clock, Profile, Boot apps" in texts(),
           "the launcher names the pages (%r)" % (texts(),))
     press(sh, A)
     list_screen("settings")
-    check([s[1:] for s in texts() if s[:1] in "> "] == ["Wi-Fi", "Display", "Power", "Set clock", "Boot apps"],
+    check([s[1:] for s in texts() if s[:1] in "> "] == list(SETTINGS),
           "the pages there are and no other (%r)" % (texts(),))
     check(labels() == [("A", "OPEN"), ("C", "BACK")], "keys of the menu (%r)" % (labels(),))
     press(sh, DOWN)
@@ -402,6 +404,28 @@ def case_display():
     press(sh, A)
     list_screen("settings-crowded")
     check(band(DANGER).startswith("A page with a name too"), "a page that raises leaves its name (%r)" % (texts(),))
+    h.down()
+
+
+def case_profile():
+    h.case("profile: the fields, a long name, the sharing question (SET08)")
+    volume(FILES, ("clock", "ticker"))
+    shell()
+    import zeniba_profile as zpr
+
+    zpr.PREFS.save(n="Ada Example", c="ada@" + "x" * 31 + ".inv")
+    sh = shell()
+    open_row(sh, "Profile")
+    list_screen("profile")
+    check(focus() == [">Name", "Ada Example"] and labels() == [("A", "EDIT"), ("B", "CLEAR"), ("C", "BACK")],
+          "the name first; A edits, B clears (%r %r)" % (focus(), labels()))
+    check(" Share with apps" in texts() and "Off" in texts(), "sharing is off (%r)" % (texts(),))
+    for _ in range(4):
+        press(sh, DOWN)
+    press(sh, A)
+    shot("profile-share")
+    check(labels() == [("A", "SHARE"), ("B", "KEEP OFF")] and "trust." in " ".join(texts()),
+          "the question and its keys (%r)" % (labels(),))
     h.down()
 
 
@@ -935,6 +959,7 @@ case_processes()
 case_display()
 case_wifi()
 case_power()
+case_profile()
 case_settings()
 case_files()
 case_recovery()
