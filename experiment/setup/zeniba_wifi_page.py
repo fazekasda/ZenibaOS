@@ -338,6 +338,37 @@ def connect(sh, ssid):
     JOIN.saved(sh, ssid, prev)
 
 
+def secured_saved(sh, ssid):
+    """True or False: how ssid is saved; None when it is not saved."""
+    _names, summ = _saved(sh)
+    for n in summ["networks"] if summ else ():
+        if n["ssid"] == ssid:
+            return bool(n["secured"])
+    return None
+
+
+def resync(scr, rows):
+    """For a key on a list that may have changed since it was drawn: True
+    when the rows are still the ones drawn. Otherwise the selection moves
+    to the row it was on (or stays in range), the screen is redrawn and the
+    key must do nothing."""
+    sig = [(r[0], r[-1]) for r in rows]
+    if sig == scr.drawn:
+        return True
+    old = scr.drawn[scr.sel] if 0 <= scr.sel < len(scr.drawn) else None
+    scr.sel = sig.index(old) if old in sig else min(scr.sel, len(rows) - 1)
+    scr.drawn = sig
+    scr.message, scr.good = "The list changed. Check and press A again.", False
+    return False
+
+
+def watch(scr, sh):
+    """From the step hook: redraw when the rows changed since the last
+    frame, such as a link going down or a file edited over USB."""
+    if [(r[0], r[-1]) for r in scr.rows(sh)] != scr.drawn:
+        sh.dirty = True
+
+
 def confirm_then(sh, title, lead, action, back):
     """Runs action(sh) now when no network or transfer would end;
     otherwise asks first and checks again on A."""
@@ -358,6 +389,7 @@ class Page:
         self.top = 0
         self.message = ""
         self.good = False
+        self.drawn = []  # (kind, arg) of the rows on the panel
 
     def open(self, sh, message="", good=False, sel=None):
         drop_flow()
@@ -413,17 +445,24 @@ class Page:
         if link == "off":
             return "Off: not connected", ""
         verb = {"joining": "Joining ", "lost": "Lost ", "failed": "Failed "}[link]
-        return verb + (show(st["target"]) if st["target"] is not None else ""), ""
+        if st["target"] is None:
+            return verb.strip(), ""
+        return verb + show(st["target"]), ""
 
     def draw(self, sh):
+        if JOIN.unseen:
+            # A join left while it ran has ended: its result, once.
+            JOIN.unseen = False
+            self.message, self.good = JOIN.result
         rows = self.rows(sh)
         n = len(rows)
         self.sel = min(self.sel, n - 1)
+        self.drawn = [(r[0], r[-1]) for r in rows]
         st = _status(sh)
         ui.screen(sh, "WI-FI", ui.position(self.sel, n))
         left, right = self.headline(st)
         ui.status(sh, left, right)
-        nrows = (ui.message(sh, self.message, self.good) - ui.BODY_Y) // ui.ROW
+        nrows = (ui.message(sh, self.message, self.good, 3) - ui.BODY_Y) // ui.ROW
         self.top = ui.window(self.sel, self.top, n, nrows)
         for i in range(self.top, min(n, self.top + nrows)):
             r = rows[i]
@@ -439,6 +478,9 @@ class Page:
         if keys & C:
             return zeniba_prefs.back(sh)
         rows = self.rows(sh)
+        if not resync(self, rows):
+            sh.dirty = True
+            return
         if keys & (UP | DOWN):
             self.sel = (self.sel + (1 if keys & DOWN else -1)) % len(rows)
             self.message = ""
@@ -968,11 +1010,15 @@ class Join:
         self.result = None  # (text, good) once it ended
         self.actions = []  # (label, fn)
         self.sel = 0
+        self.unseen = False  # it ended while the wearer was elsewhere
 
     repeat = UP | DOWN
 
     def awake(self, sh):
         return self.result is None
+
+    def running(self):
+        return self.kind is not None and self.result is None
 
     def trial(self, sh, n, flow):
         self.kind, self.n, self.ssid, self.flow, self.prev = "trial", n, flow.ssid, flow, flow.prev
@@ -986,7 +1032,7 @@ class Join:
 
     def _open(self, sh):
         self.since = _ticks()
-        self.result, self.actions, self.sel, self.secs = None, [], 0, -1
+        self.result, self.actions, self.sel, self.secs, self.unseen = None, [], 0, -1, False
         sh.open_screen(M_JOIN)
         self.step(sh)
 
@@ -1031,7 +1077,9 @@ class Join:
                     text += " Nothing saved."
                 self.end(sh, text, False, True)
             elif ph == w.T_CANCELLED:
-                self.end(sh, "Join cancelled. Wi-Fi is off.", False, True)
+                st = _status(sh)
+                off = st is None or st["link"] == "off"
+                self.end(sh, "Join cancelled." + (" Wi-Fi is off." if off else ""), False, True)
         else:
             st = _status(sh)
             if st is None:
@@ -1046,7 +1094,7 @@ class Join:
             secs = _diff(_ticks(), self.since) // 1000
             if secs != self.secs:
                 self.secs = secs
-                sh.dirty = True
+                sh.dirty = sh.dirty or sh.mode == M_JOIN
 
     def end(self, sh, text, good, failed):
         self.result = (text, good)
@@ -1054,7 +1102,12 @@ class Join:
         self.sel = 0
         sh.log("wifi join ended: %s" % ("ok" if good else "not connected" if failed else "not saved"))
         self.flow = None if not failed else self.flow
-        sh.dirty = True
+        if sh.mode == M_JOIN:
+            sh.dirty = True
+        else:
+            # Shown once on the page, the next time it is drawn.
+            self.unseen = True
+            sh.dirty = sh.dirty or sh.mode == M_PAGE
 
     def draw(self, sh):
         ui.screen(sh, "JOINING" if self.result is None else "JOIN", "" if self.result else "%d s" % max(0, self.secs))
@@ -1104,6 +1157,7 @@ class Prof:
         self.message = ""
         self.good = False
         self.back = M_PAGE
+        self.drawn = []
 
     def open(self, sh, ssid, message="", good=False, back=None):
         drop_flow()
@@ -1117,10 +1171,14 @@ class Prof:
     def rows(self, sh):
         st = _status(sh)
         live = st is not None and st["link"] == "up" and st["ssid"] == self.ssid
-        return ((("again", "Reconnect", "Leaves and joins this network again.") if live else
-                 ("connect", "Connect", "Makes it the saved choice and joins it.")),
-                ("rekey", "Change password", "Type the new one. Used at the next join."),
-                ("forget", "Forget", "Removes it from the badge. Asks first."))
+        out = [("again", "Reconnect", "Leaves and joins this network again.") if live else
+               ("connect", "Connect", "Makes it the saved choice and joins it.")]
+        # An open network has no password to change: typing one would turn
+        # it into a secured network that never joins.
+        if secured_saved(sh, self.ssid):
+            out.append(("rekey", "Change password", "Type the new one. Used at the next join."))
+        out.append(("forget", "Forget", "Removes it from the badge. Asks first."))
+        return out
 
     def draw(self, sh):
         names, summ = _saved(sh)
@@ -1130,6 +1188,8 @@ class Prof:
             ui.keys(sh, (("C", "BACK"),))
             return sh.present()
         rows = self.rows(sh)
+        self.sel = min(self.sel, len(rows) - 1)
+        self.drawn = [(r[0], r[-1]) for r in rows]
         ui.screen(sh, "SAVED NETWORK", ui.position(self.sel, len(rows)))
         y = ui.name(sh, ui.STATUS_Y + 1, show(self.ssid), ui.TEXT, rows=5)
         secured = [n["secured"] for n in summ["networks"] if n["ssid"] == self.ssid][0]
@@ -1160,6 +1220,9 @@ class Prof:
         if self.ssid not in names:
             return
         rows = self.rows(sh)
+        if not resync(self, rows):
+            sh.dirty = True
+            return
         if keys & (UP | DOWN):
             self.sel = (self.sel + (1 if keys & DOWN else -1)) % len(rows)
             self.message = ""
@@ -1182,6 +1245,9 @@ class Prof:
                      check=using, danger=True)
 
     def rekey(self, sh, ssid, text):
+        if not secured_saved(sh, ssid):
+            # Changed under the keyboard: never give an open network a key.
+            return self.open(sh, ssid, "Not changed: it is not saved as a secured network.")
         try:
             sh.wifi.edit(ssid, key=text)
         except Exception as e:  # noqa: BLE001
@@ -1221,6 +1287,9 @@ def cleanup(sh):
 
 def step(sh):
     mode = sh.mode
+    if JOIN.running() and mode != M_JOIN:
+        # A join left with C or HOME goes on; only its result is kept.
+        JOIN.step(sh)
     if mode not in MODES:
         if ACTIVE[0]:
             cleanup(sh)
@@ -1234,10 +1303,17 @@ def step(sh):
         KB.drop()
     if mode == M_JOIN:
         JOIN.step(sh)
+    elif mode == M_PAGE:
+        watch(PAGE, sh)
+    elif mode == M_PROF and PROF.ssid in _saved(sh)[0]:
+        watch(PROF, sh)
 
 
 def _open(sh, keys):
     PAGE.sel = PAGE.top = 0
+    if JOIN.running() and JOIN.kind == "trial":
+        # Back while a join still runs: its screen, where B cancels it.
+        return sh.open_screen(M_JOIN)
     PAGE.open(sh)
 
 

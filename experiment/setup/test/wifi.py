@@ -987,6 +987,152 @@ def case_failures():
     h.down()
 
 
+def case_open_profile():
+    h.case("open saved network: no password to change; never turned into a secured one")
+    sh = boot(wifi=record(LAB, (LAB, LAB_KEY), (CAFE, "")))
+    page(sh)
+    row(sh, CAFE)
+    press(sh, A)
+    shot("wifi-open-network")
+    labels = [r[1] for r in P().PROF.rows(sh)]
+    check(sh.mode == "wifiprof" and labels == ["Connect", "Forget"] and "Change password" not in texts()
+          and "Open" in screen_text(), "an open network offers no password change (%r %r)" % (labels, texts()))
+    press(sh, DOWN)
+    press(sh, A)
+    check(sh.mode == "wifiask" and "FORGET?" in screen_text(), "the second row is Forget (%r)" % (screen_text(),))
+    press(sh, B)
+    check([n["key"] for n in file()["networks"] if n["ssid"] == CAFE] == [""], "still open in the file")
+    press(sh, C)
+    # Secured when the keyboard opened, open when Done is pressed: no key.
+    row(sh, LAB)
+    press(sh, A)
+    press(sh, DOWN)
+    press(sh, A)
+    check(sh.mode == "wifikb", "Change password on the secured lab-net")
+    W_().edit(LAB, key="")
+    type_text(sh, NEWKEY)
+    done(sh)
+    check(sh.mode == "wifiprof" and "Not changed: it is not saved as a secured network." in screen_text(),
+          "refused when the network became open meanwhile (%r)" % (screen_text(),))
+    check([n["key"] for n in file()["networks"] if n["ssid"] == LAB] == [""],
+          "an open network is never given a key (%r)" % (file(),))
+    clean(sh, "open network")
+    h.down()
+
+
+def case_left_join():
+    h.case("left while joining: C keeps following the join; its not-saved result shows once on the page")
+    sh = boot()
+    scan(sh)
+    pick(sh, GUEST)
+    choose(sh, 1)
+    type_text(sh, GUEST_KEY)
+    done(sh)
+    press(sh, A)
+    check(sh.mode == "wifijoin" and P().JOIN.result is None, "joining")
+    press(sh, C)
+    check(sh.mode == "wifi" and link(sh) == "joining", "C: the page, the join goes on (%r)" % (link(sh),))
+    w = W_()
+    real = w._commit
+
+    def broken(rec):
+        raise OSError(5)
+
+    w._commit = broken
+    try:
+        run(sh, 600)
+    finally:
+        w._commit = real
+    shot("wifi-left-not-saved")
+    check(sh.mode == "wifi" and "Connected, but NOT saved" in band(DANGER),
+          "the page shows the result it missed (%r)" % (texts(),))
+    check(link(sh) == "up" and W_().status()["ssid"] == GUEST and JOINS == [LAB, GUEST],
+          "no other network change (%r)" % (JOINS,))
+    press(sh, DOWN)
+    press(sh, UP)
+    redraw(sh)
+    check("NOT saved" not in screen_text() and not P().JOIN.unseen, "shown once (%r)" % (texts(),))
+    clean(sh, "left join")
+    h.down()
+
+    h.case("left while joining: HOME, the join fails away; the page shows the failure once; nothing else joins")
+    sh = boot()
+    scan(sh)
+    pick(sh, GUEST)
+    choose(sh, 0)
+    type_text(sh, WRONG)
+    done(sh)
+    press(sh, A)
+    press(sh, HOME)
+    check(sh.mode == "launcher", "HOME: the launcher")
+    run(sh, 600)
+    check(link(sh) == "failed" and P().JOIN.unseen, "the failure arrived while away (%r)" % (link(sh),))
+    n = len(JOINS)
+    page(sh)
+    check("Not connected." in band(DANGER) and "refused the join" in band(DANGER),
+          "the page shows it on return (%r)" % (texts(),))
+    press(sh, C)
+    page(sh)
+    check("Not connected." not in screen_text(), "and only once (%r)" % (texts(),))
+    run(sh, 5000)
+    check(len(JOINS) == n and link(sh) == "failed", "no fallback join (%r)" % (JOINS,))
+    clean(sh, "left failure")
+    h.down()
+
+    h.case("left while joining: back while it still runs opens the join, where B cancels")
+    sh = boot()
+    scan(sh)
+    pick(sh, SLOW)
+    choose(sh, 0)
+    press(sh, A)
+    press(sh, HOME)
+    run(sh, 2000)
+    page_ok = shellkit.open_setting(sh, "Wi-Fi")
+    check(page_ok and sh.mode == "wifijoin" and P().JOIN.result is None and strip()[0] == ("B", "CANCEL"),
+          "Settings > Wi-Fi returns to the running join (%r)" % (sh.mode,))
+    press(sh, B)
+    check("Join cancelled. Wi-Fi is off." in screen_text() and link(sh) == "off", "cancelled (%r)"
+          % (screen_text(),))
+    press(sh, C)
+    check("Join cancelled" not in screen_text(), "seen on its own screen, so not again on the page")
+    h.down()
+
+
+def case_stale():
+    h.case("stale list: a key on rows that changed since the frame does nothing and redraws")
+    sh = boot(wifi=record(LAB, (LAB, LAB_KEY), (HOMENET, HOME_KEY)))
+    page(sh)
+    row(sh, HOMENET)
+    W_().forget_network(HOMENET)
+    press(sh, A)
+    check(sh.mode == "wifi" and "The list changed. Check and press A again." in screen_text(),
+          "a forgotten network is not opened (%r %r)" % (sh.mode, texts()))
+    check(focus() is not None and focus()[0] == ">Join a network", "the selection stays in the list (%r)" % (focus(),))
+    sh.wifi.save(HOMENET, HOME_KEY, select=False)
+    press(sh, A)
+    check(sh.mode == "wifi" and focus()[0] == ">Join a network",
+          "a row added above: no action, still on Join a network (%r)" % (focus(),))
+    press(sh, A)
+    check(sh.mode == "wifiscan", "the next A acts on what is shown")
+    press(sh, C)
+    # The network screen: its rows change when lab-net becomes open.
+    run(sh, 50)
+    row(sh, LAB)
+    press(sh, A)
+    press(sh, DOWN)
+    press(sh, DOWN)
+    check(focus() == [">Forget"], "on Forget (%r)" % (focus(),))
+    W_().edit(LAB, key="")
+    press(sh, A)
+    check(sh.mode == "wifiprof" and focus() == [">Forget"] and "The list changed." in screen_text(),
+          "no action; the selection follows Forget (%r %r)" % (focus(), texts()))
+    press(sh, A)
+    check(sh.mode == "wifiask" and "FORGET?" in screen_text(), "then A forgets (%r)" % (screen_text(),))
+    press(sh, B)
+    clean(sh, "stale")
+    h.down()
+
+
 def case_interrupt():
     h.case("interruption: the transfers that would end are named and checked again on A")
     sh = boot()
@@ -1057,6 +1203,7 @@ def case_profiles():
           "forgotten and off (%r)" % (file(),))
     # Forget one that is not in use: no interruption text.
     sh.wifi.save(HOMENET, HOME_KEY, select=False)
+    run(sh, 50)  # the page notices the new row and redraws
     row(sh, HOMENET)
     press(sh, A)
     press(sh, DOWN)
@@ -1245,6 +1392,9 @@ case_malformed()
 case_failures()
 case_interrupt()
 case_profiles()
+case_open_profile()
+case_left_join()
+case_stale()
 case_hidden()
 case_keyboard()
 case_repeat()

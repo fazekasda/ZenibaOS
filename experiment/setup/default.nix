@@ -189,6 +189,8 @@ let
     "wifi-cancelled"
     "wifi-network"
     "wifi-forget"
+    "wifi-open-network"
+    "wifi-left-not-saved"
     "kb-key-empty"
     "kb-upper"
     "kb-symbols"

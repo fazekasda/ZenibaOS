@@ -22,9 +22,11 @@ No badge has run this. Every statement comes from the host fixtures and the imag
 | Reconnect | A network is selected | Joins the saved choice again |
 | Wi-Fi off | A network is selected or the link is not off | Asks, then turns Wi-Fi off |
 
-The status line names what the badge is on now and its signal, such as `On lab-net` with `-48 dBm`, or `Off: not connected`, `Joining X`, `Lost X` or `Failed X`. On the Status row the detail lines show the address and the saved choice apart: `IP 192.168.4.20, once only` and `Saved choice: lab-net`. After a failure they show the service's hint instead. UP and DOWN move and hold to repeat, A acts, C goes back to Settings and HOME to the launcher.
+The status line names what the badge is on now and its signal, such as `On lab-net` with `-48 dBm`, or `Off: not connected`, `Joining X`, `Lost X` or `Failed X` (`Failed` alone when the service no longer names a target). On the Status row the detail lines show the address and the saved choice apart: `IP 192.168.4.20, once only` and `Saved choice: lab-net`. After a failure they show the service's hint instead. UP and DOWN move and hold to repeat, A acts, C goes back to Settings and HOME to the launcher.
 
-**A saved network** offers Connect (Reconnect when it is live), Change password and Forget. Forget asks first, in coral. If the network is in use the question says what ends and is checked again on A. Change password types a new key and saves it with `edit()`. The new key is used at the next join and nothing reconnects.
+**A list that changed.** The rows depend on the file and the link, which can change between a frame and the next press: a link drops, a network is forgotten, the file is edited over USB. The page and a saved network's screen remember the rows they drew. A key that finds other rows does nothing, keeps the selection on the row it was on (or the nearest one in range), says `The list changed. Check and press A again.` and redraws. The step hook also redraws as soon as the rows change, so this only catches a change that lands just before the press.
+
+**A saved network** offers Connect (Reconnect when it is live), Change password and Forget. Forget asks first, in coral. If the network is in use the question says what ends and is checked again on A. Change password is offered only for a network saved as secured. It types a new key and saves it with `edit()`. The new key is used at the next join and nothing reconnects. An open network has no password to change, and giving it one would make it a secured network that no longer joins. If the network became open while the keyboard was up (an edit over USB, say), Done changes nothing and says `Not changed: it is not saved as a secured network.`
 
 **Wi-Fi off** is `disable()`. The file then selects no network, the radio is left and the link stays off across restarts until the wearer picks a network. Saved networks and their keys stay: the result says `Wi-Fi off. Saved networks kept.` If the file could not be written the radio is off anyway and the page says `Off now, but not saved:` with the reason. Removing every network at once is SET10's system-wide Forget all.
 
@@ -45,9 +47,11 @@ The status line names what the badge is on now and its signal, such as `On lab-n
 | `saved` | `Connected and saved.` |
 | `connected-not-saved` | `Connected, but NOT saved:` and the reason, in coral |
 | `failed` | `Not connected.` and the hint, plus `Nothing saved.` for Join & save |
-| `cancelled` | `Join cancelled. Wi-Fi is off.` |
+| `cancelled` | `Join cancelled.`, plus `Wi-Fi is off.` when the link is off |
 
 After a failure the page offers `Try again`, which asks for the password again with the same choices (or joins again, for an open network), and `Rejoin <old network>` when another network was live before. Rejoining asks before it ends anything, like a join does. Nothing joins the old network by itself: [no fallback](network-config.md#joining-without-saving-first). An error raised before the join started (`FullError`, `MalformedError`, a save plan that fails) leads to the matching question or to `Not joined:` with the reason, which differs from a join that ran and failed.
+
+**Leaving a join.** C (to the page) and HOME (to the launcher) leave the join screen but not the join: it goes on, and nothing cancels or changes it. The page's step hook keeps following `trial()` wherever the shell is. If the join ends while the wearer is elsewhere, the result is kept and the page shows it once in its band the next time it is drawn, `connected-not-saved` and failures included. Moving or leaving clears it. Coming back through Settings while the join still runs opens its screen, where B cancels. Only the result text is kept. The flow had dropped its key when the join started, so nothing kept holds a password.
 
 ## Names
 
@@ -57,9 +61,9 @@ A scanned SSID is bytes. The page joins with the exact name and shows `zeniba_wi
 
 Every way out ends what the page holds. The scan is cancelled, the keyboard buffer is zeroed and the flow drops its key. The ways out are C, HOME, another screen, a takeover by the shell, an error in a screen, Sleep, USB disk mode and a stopped network service. The page's step hook does this the first time the shell's mode is none of its screens, so it needs no hook in the shell. A scan that ends this way delivers no late result, and the next scan starts clean.
 
-The panel stays lit while a scan runs or waits, while a join runs and while a question that ends a link is shown (`screen.awake`). Otherwise the idle times of the [Display page](display-settings.md#idle) apply. An auto blank keeps everything: the typed text, the cursor and the flow are there after the wake press. Held UP and DOWN repeat on the page and the lists. On the keyboard, A, C, UP and DOWN repeat when held. B types once.
+The panel stays lit (`screen.awake`) while a scan runs or waits, while the join screen waits for a result and while any of the page's questions is shown: Join, Reconnect, Rejoin, Wi-Fi off, Forget and Replace file. A join left with C or HOME no longer holds the panel. Otherwise the idle times of the [Display page](display-settings.md#idle) apply. An auto blank keeps everything: the typed text, the cursor and the flow are there after the wake press. Held UP and DOWN repeat on the page and the lists. On the keyboard, A, C, UP and DOWN repeat when held. B types once.
 
-The page never logs an SSID or a key. Its log lines are `wifi join started (save)` and `wifi join started (once)`. Keys are never prefilled: Change password starts empty.
+The page never logs an SSID or a key. Its log lines name only what happened: `wifi join started (save|once)`, `wifi join ended: ok|not connected|not saved`, `wifi join cancelled`, `wifi rejoin of the saved network`, `wifi connect to a saved network`, `wifi password changed`, `wifi network forgotten (N transfers ended)`, `wifi off (saved=…, N transfers ended)`, `wifi scan done: N networks, N hidden`, `wifi scan failed: <reason>`, `wifi scan cancelled`, and the exception type when status or a scan raises. The fixture checks every flow for keys in the log, the events and the frames, and for SSIDs in the log. Keys are never prefilled: Change password starts empty.
 
 ## Power loss
 
@@ -82,12 +86,15 @@ The page writes nothing itself. Saves are SET03's: `join_network(save=True)`, `e
 | failures | Wrong password, Try again, Rejoin the old network, connected but not saved, B cancels |
 | interrupt | A changed link or new transfers between the question and A |
 | profiles | Connect, change password, forget, Wi-Fi off keeping the networks |
+| open profile | An open saved network offers Connect and Forget only; a network that turns open under the keyboard is never given a key |
+| left join | C during Join & save: the not-saved result shows once on the page. HOME during a failing join: the failure shows once on return, and nothing joins by itself. Back during a running join: its screen, B cancels |
+| stale | A on the page after a network was forgotten or added, and on a saved network after it turned open: no action, the selection follows its row, the next A acts on what is shown |
 | hidden | Typed name, security choice, open and secured joins |
 | keyboard | Wiped on a takeover, an error and HOME; kept over an auto blank; held C repeats, held B types once |
 | repeat | Held DOWN moves through the page |
 | no service | The page with the network service gone |
 
-The 23 mutants each remove one behaviour, and each must make a named check fail:
+The 30 mutants each remove one behaviour, and each must make a named check fail:
 
 - the scan left running after a takeover or on a later screen
 - busy fails instead of waiting
@@ -110,10 +117,16 @@ The 23 mutants each remove one behaviour, and each must make a named check fail:
 - B that does not cancel
 - Wi-Fi off that forgets the networks
 - a log line that names the network
+- Change password offered for an open network
+- a password saved for a network that became open
+- a join result reached while away lost, or shown every time
+- a join left with C or HOME no longer followed
+- back during a join opening the page, where B cannot cancel
+- a key acting on rows that changed since the frame
 
-In the candidate, [`candidate.py`](../experiment/candidate/test/candidate.py) checks the page beside every extension. A slow scan keeps the panel lit through the Display idle times. A join once to an open network is ended by Sleep, and the wake joins the saved network again. A half-typed name is wiped by Sleep, and the page opens fresh. Two candidate mutants cover the last two. [`console.py`](../experiment/candidate/test/console.py) draws the page, a saved network and the name keyboard for `nix build .#ui-preview`. `nix build .#keyboard-preview` draws the Wi-Fi fixture's frames, from the status page to each result.
+In the candidate, [`candidate.py`](../experiment/candidate/test/candidate.py) checks the page beside every extension. A slow scan keeps the panel lit through the Display idle times. A join once to an open network is ended by Sleep, and the wake joins the saved network again. A password half typed for a scanned secured network is drawn masked (`**`, never the characters), and Sleep wipes the keyboard and drops the flow; the page then opens fresh. Two candidate mutants cover the panel staying lit and the wipe. [`console.py`](../experiment/candidate/test/console.py) draws the page, a saved network and the name keyboard for `nix build .#ui-preview`. `nix build .#keyboard-preview` draws the Wi-Fi fixture's frames, from the status page to each result.
 
-The U03 audit freezes `zeniba_wifi_page` and `zeniba_keyboard`, and the U03 image grows by 47,480 bytes of the 65,536 allowed. The candidate audit names the page in `PAGES` and the keyboard in `LIBS`. The candidate grows by 52,436 bytes, which is U02, U03 and U04 added up.
+The U03 audit freezes `zeniba_wifi_page` and `zeniba_keyboard`. Measured at this head, the U03 image grows by 48,472 bytes over U01 of the 65,536 allowed, all of it frozen bytecode (static SRAM unchanged). The candidate audit names the page in `PAGES` and the keyboard in `LIBS`. The candidate grows by 53,436 bytes, which is U02, U03 and U04 added up.
 
 ## What still needs a badge
 

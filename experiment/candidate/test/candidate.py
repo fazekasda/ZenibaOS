@@ -52,7 +52,7 @@ RANGES = {"zeniba_procman": (100, 199), "zeniba_prefs": (200, 299), "zeniba_file
 # ---- SET06: the radio a Wi-Fi scan and a join meet ----
 # The scan stand-in: a scan runs SCAN["ms"] on the virtual clock and hears
 # AIR_ROWS. WLAN reports the current port's link, the way CYW43 does.
-AIR_ROWS = [(b"lab-net", -48, True, 6), (b"cafe-open", -61, False, 1)]
+AIR_ROWS = [(b"lab-net", -48, True, 6), (b"cafe-open", -61, False, 1), (b"home-net", -70, True, 11)]
 SCAN = {"token": 0, "active": False, "at": 0, "ms": 1500, "starts": 0, "cancels": 0}
 PORT = [None]
 _BasePort = dev.Port
@@ -444,17 +444,27 @@ def case_wifi():
     check(st["ssid"] == "lab-net" and st["link"] == "up" and PORT[0].ssid == "lab-net",
           "after Sleep the badge is back on lab-net (%r)" % (st,))
     check(SCAN["cancels"] == 0 and not SCAN["active"], "no scan left behind (%r)" % (SCAN,))
-    # A password half typed, then Sleep: the keyboard and the flow are gone.
+    # A password half typed on the hidden keyboard, then Sleep: the
+    # keyboard and the flow are gone.
+    SCAN["ms"] = 1500
     open_row(sh, "Wi-Fi")
-    wifi_row(sh, "Hidden network")
+    wifi_row(sh, "Join a network")
     press(sh, A)
+    run(sh, 1600)
+    wifi_row(sh, "home-net")
+    press(sh, A)
+    press(sh, A)  # Join once
     k = P.KB.kb
+    check(sh.mode == "wifikb" and k is not None and k.hidden and P.FLOW[0] is not None,
+          "home-net: the password keyboard, hidden, for a join in progress (%r)" % (k,))
     press(sh, B)
     press(sh, B)
-    check(sh.mode == "wifikb" and k._n == 2, "a name half typed (%r)" % (k,))
+    drawn = [o[3] for o in board._state["shown"] if o[0] == "text"]
+    check(k._n == 2 and "**" in drawn and not [t for t in drawn if "aa" in t],
+          "a password half typed, drawn masked (%r)" % (drawn[:4],))
     sleep_and_wake(sh)
     check(k._n == 0 and bytes(k._buf) == bytes(len(k._buf)) and P.KB.kb is None and P.FLOW[0] is None,
-          "Sleep wiped the keyboard and dropped the flow")
+          "Sleep wiped the password keyboard and dropped the flow")
     open_row(sh, "Wi-Fi")
     check(sh.mode == "wifi" and P.KB.kb is None, "Wi-Fi opens fresh on its page (%r)" % (sh.mode,))
     secret = [l for l in sh.logged.lines if "synthetic-key-1" in l or "cafe-open" in l or "lab-net" in l]
