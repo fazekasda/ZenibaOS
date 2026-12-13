@@ -103,4 +103,9 @@ MUTANTS = (
      [("        zeniba_wifi.set_power_save(True)\n", "        pass\n")],
      "saves radio power",
      "zeniba_power_page.py"),
+    ("the local time hand-over ignores the generation",
+     [("    if p is None or not sh.runtime or (HAND[\"gen\"] == p.gen and HAND[\"ver\"] == VER[0]):\n",
+       "    if p is None or not sh.runtime or HAND[\"ver\"] == VER[0]:\n")],
+     "after the wake the new clock shows local time",
+     "zeniba_time_page.py"),
 )

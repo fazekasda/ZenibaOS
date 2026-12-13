@@ -4,7 +4,8 @@
 #            beside zeniba_shell: U02's zeniba_procman, U03's zeniba_prefs
 #            and zeniba_files, U04's zeniba_netapi and zeniba_power, and
 #            SET01's zeniba_display and zeniba_device, which zeniba_prefs
-#            brings in, and SET07's zeniba_power_page, which it attaches. The
+#            brings in, and SET07's zeniba_power_page and SET09B's zeniba_time_page, which
+#            it attaches. The
 #            sources are the ones the per-task images freeze, unchanged.
 #            The reference apps are not frozen: a wearer installs them from
 #            apps/ over USB, so the check records their digests instead.
@@ -46,6 +47,7 @@ let
     ../setup/zeniba_display.py
     ../setup/zeniba_device.py
     ../setup/zeniba_power_page.py
+    ../setup/zeniba_time_page.py
   ];
   # The reference apps the bench installs over USB.
   apps = [
@@ -70,7 +72,7 @@ let
       # The shell is U01's, byte for byte.
       cmp tufty2350/modules/zeniba/zeniba_shell.py ${../launcher/zeniba_shell.py}
       cmp tufty2350/modules/zeniba/zeniba_ui.py ${../launcher/zeniba_ui.py}
-      for m in zeniba_procman zeniba_prefs zeniba_files zeniba_netapi zeniba_power zeniba_display zeniba_device zeniba_power_page; do
+      for m in zeniba_procman zeniba_prefs zeniba_files zeniba_netapi zeniba_power zeniba_display zeniba_device zeniba_power_page zeniba_time_page; do
         test ! -e tufty2350/modules/zeniba/$m.py
       done
       install -m644 ${../procman/zeniba_procman.py} tufty2350/modules/zeniba/zeniba_procman.py
@@ -81,6 +83,7 @@ let
       install -m644 ${../refapps/zeniba_netapi.py} tufty2350/modules/zeniba/zeniba_netapi.py
       install -m644 ${../refapps/zeniba_power.py} tufty2350/modules/zeniba/zeniba_power.py
       install -m644 ${../setup/zeniba_power_page.py} tufty2350/modules/zeniba/zeniba_power_page.py
+      install -m644 ${../setup/zeniba_time_page.py} tufty2350/modules/zeniba/zeniba_time_page.py
     '';
     installPhase =
       builtins.replaceStrings [ "zenibaos-u01-launcher" ] [ "zenibaos-v1-candidate" ]
@@ -127,6 +130,7 @@ let
       ../storage/test/gen_layout.py
       ../../firmware/storage/zeniba_layout.h
       ../setup/zeniba_power_page.py
+      ../setup/zeniba_time_page.py
     ];
   };
   # $src holds the modules the candidate image freezes, $fakes the stand-ins
@@ -143,7 +147,7 @@ let
     cp experiment/procman/zeniba_procman.py experiment/setup/zeniba_prefs.py experiment/setup/zeniba_files.py \
       experiment/setup/zeniba_display.py experiment/setup/zeniba_device.py \
       experiment/refapps/zeniba_netapi.py experiment/refapps/zeniba_power.py "$src/"
-    cp experiment/setup/zeniba_power_page.py "$src/"
+    cp experiment/setup/zeniba_power_page.py experiment/setup/zeniba_time_page.py "$src/"
     # The reference apps, for the fixture to install and for mutants.
     mkdir -p "$src/apps/clock" "$src/apps/minutely"
     cp apps/clock/main.py "$src/apps/clock/"
@@ -251,6 +255,18 @@ let
     "power-usb"
     "power-saved"
     "power-no-wifi"
+    "date-time"
+    "date-time-offset"
+    "date-time-12h"
+    "date-time-auto"
+    "date-time-wait"
+    "time-sync-asking"
+    "time-sync-answer"
+    "time-sync-done"
+    "time-sync-large"
+    "time-sync-failed"
+    "clock-local"
+    "clock-local-12h"
   ];
   board = ../board-services;
   preview = pkgs.stdenv.mkDerivation {

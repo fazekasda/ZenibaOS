@@ -6,7 +6,7 @@ No badge has run this. Every statement comes from the host fixtures and the imag
 
 ## The Power page
 
-Settings lists it at order 30, between Display and Set clock.
+Settings lists it at order 30, between Display and Date & time.
 
 | Row | Shows | A |
 | --- | --- | --- |

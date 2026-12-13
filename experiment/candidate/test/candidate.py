@@ -19,9 +19,9 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, RUNNING, UP, WIFI, WK
 # The boot unmounts the host root, so the shell cannot import a module from
 # <src> later: shellkit.boot() imports the names in EXTRA fresh, before that.
 TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
-# What zeniba_prefs brings in (SET01, SET07).
-LIBS = ("zeniba_display", "zeniba_device", "zeniba_power_page")
-SETTINGS = ("Display", "Boot apps", "Set clock", "Power")  # rows of the Settings menu
+# What zeniba_prefs brings in (SET01, SET07, SET09B).
+LIBS = ("zeniba_display", "zeniba_device", "zeniba_power_page", "zeniba_time_page")
+SETTINGS = ("Display", "Boot apps", "Date & time", "Power")  # rows of the Settings menu
 shellkit.EXTRA = shellkit.EXTRA + TASK_MODULES + LIBS
 
 SRC = sys.argv[1]
@@ -206,16 +206,16 @@ def case_coexist():
         refused = True
     check(refused and len(sh.hooks["home"]) == 1, "a second home claimant is refused")
     owners = sorted((mode, v[1]) for mode, v in sh.screens.items())
-    check(owners == [("autolight", "zeniba_power_page"), ("blank", "zeniba_power"), ("bootapps", "zeniba_prefs"),
+    check(owners == [("autolight", "zeniba_power_page"), ("blank", "zeniba_power"), ("bootapps", "zeniba_prefs"), ("datetime", "zeniba_time_page"),
                      ("display", "zeniba_display"), ("displevel", "zeniba_display"),
                      ("disppick", "zeniba_display"), ("dispreset", "zeniba_display"), ("files", "zeniba_files"),
                      ("filesdel", "zeniba_files"), ("power", "zeniba_power_page"), ("procs", "zeniba_procman"),
                      ("setclock", "zeniba_prefs"),
                      ("settings", "zeniba_prefs"),
-                     ("sleep", "zeniba_power")], "each screen has one owner (%r)" % (owners,))
+                     ("sleep", "zeniba_power"), ("timesync", "zeniba_time_page")], "each screen has one owner (%r)" % (owners,))
     steps = sorted(owner for fn, owner in sh.hooks["step"])
-    check(steps == ["zeniba_display", "zeniba_netapi", "zeniba_power", "zeniba_power_page"],
-          "step hooks: display, netapi, power and the power page (%r)" % (steps,))
+    check(steps == ["zeniba_display", "zeniba_netapi", "zeniba_power", "zeniba_power_page", "zeniba_time_page"],
+          "step hooks: display, netapi, power, the power page and the time page (%r)" % (steps,))
 
 
 # Every call of the supervisor's stop: (slot, gen, expected), expected
@@ -637,7 +637,41 @@ def case_power_states():
     h.down()
 
 
+def case_local_time():
+    h.case("time: the installed clock shows local time, and again after Sleep with a new generation (SET09B)")
+    files = dict(BASE)
+    files["apps/clock/main.py"] = REF["apps/clock/main.py"]
+    volume(files, selection=("clock", "ticker"), wifi=WIFI)
+    shell()
+    import zeniba_time_page as tp
+
+    tp.PREFS.save(off=120, h24=False)
+    sh = shell(base=(2026, 12, 9, 22, 30, 0))
+    import zeniba_power
+
+    zeniba_power._sleep = lambda ms: None
+    run(sh, 1500)
+    gen = sh.procs[FG].gen
+    frames = [f[2] for f in board._state["frames"] if isinstance(f[1], tuple) and f[1][0] == FG]
+    text = " ".join(frames[-1]) if frames else ""
+    check("12:30" in text and "AM" in text and "2026-12-10" in text and "UTC+02:00" in text,
+          "the installed clock shows local time, 12:30 AM the next day (%r)" % (text,))
+    press(sh, HOME)
+    check(select(sh, "Sleep"), "Sleep listed")
+    press(sh, A)
+    check(sh.mode == "sleep" and sh.svc is None, "Sleep")
+    press(sh, A)
+    t0 = z._ticks_ms()
+    run(sh, 1500)
+    frames = [f[2] for f in board._state["frames"] if f[0] >= t0 and isinstance(f[1], tuple) and f[1][0] == FG]
+    text = " ".join(frames[-1]) if frames else ""
+    check(sh.procs[FG] is not None and sh.procs[FG].gen != gen and "UTC+02:00" in text and "AM" in text,
+          "after the wake the new clock shows local time (%r)" % (text,))
+    h.down()
+
+
 case_attach()
+case_local_time()
 case_coexist()
 case_wearer_level()
 case_routing()

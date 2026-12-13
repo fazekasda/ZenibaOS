@@ -60,6 +60,7 @@ The IPC callbacks are covered in [Services between apps](#services-between-apps-
 | --- | --- | --- | --- |
 | `0x4201` | `EV_BUTTONS` | Foreground | Mask of buttons pressed since the last event: A `0x10`, B `0x08`, C `0x04`, UP `0x02`, DOWN `0x01` |
 | `0x4202` | `EV_RESUMED` | Foreground | `0`. Delivered when a Home hold ends, after the events queued during the hold. Redraw here |
+| `0x4210` | `EV_LOCALTIME` | Foreground | `0`. A new `zeniba_time` is in the instance's module cache: the first one, or one after the wearer changed the offset or the clock format. Redraw here |
 | `0x4E10` | `EV_NET` | A worker that uses the network | `0`. The `zeniba_net` facade is in the instance's module cache |
 | `0x4E01` | `EV_READABLE` | A worker that uses the network | Transfer identity; the facade decodes it with `end_id()` |
 | `0x4E02` | `EV_END` | A worker that uses the network | Transfer identity; the facade decodes the result with `end_code()` |
@@ -85,6 +86,28 @@ The built-ins an app uses are `_zeniba` (timers, operations, package files), `_z
 
 `zeniba_net` is not a built-in module. The system puts the network facade into the worker's module cache before the first event, and the worker imports `zeniba_net` inside the `0x4E10` event ([The network (workers)](#the-network-workers) covers the network API).
 
+### Local time (`zeniba_time`)
+
+`zeniba_time` is not a built-in module either. In an image with the Date & time page, the system puts a `LocalTime` object into the foreground's module cache as `zeniba_time` and then posts `EV_LOCALTIME` (`0x4210`). It may arrive after `start()` has run, so import it each time you draw and fall back to UTC while the import raises `ImportError`:
+
+```python
+def zone():
+    try:
+        import zeniba_time
+    except ImportError:
+        return None
+    return zeniba_time
+```
+
+| Call | Result |
+| --- | --- |
+| `offset()` | Minutes ahead of UTC, -720 to 840 in steps of 15 |
+| `h24()` | `True` for a 24-hour clock, `False` for 12-hour |
+| `label()` | `"UTC+05:30"` and the like |
+| `local(t)` | The `rtc()` tuple, which is UTC, moved to local time: `(year, month, day, hour, minute, second, weekday)`, across any change of day, month or year |
+
+The object is a copy for this instance. Changing it changes nothing else, and a new one replaces it after every change of the wearer's settings. It cannot write settings or set the clock. A worker does not get it. [Date and time](date-time.md) describes the page.
+
 ## The board API
 
 `_zeniba_board` is the drawing and clock API. Every call runs on core 0 only and raises `RuntimeError` elsewhere, so the foreground may draw and a worker that calls it gets `RuntimeError`. The framebuffer is 160 × 120 RGB565 in static SRAM and never reaches Python.
@@ -98,13 +121,14 @@ The built-ins an app uses are `_zeniba` (timers, operations, package files), `_z
 | `WIDTH`, `HEIGHT` | The framebuffer size, 160 and 120 |
 ## Example: the clock
 
-The clock is the reference foreground app. It reads the real-time clock with `_zeniba_board.rtc()`, draws the time, and schedules the next redraw with `z.after(1000, tick, 1000)`, one second later. When the RTC status is not 0 it draws "clock not set" instead of a time, and it redraws on `EV_RESUMED` (`0x4202`) after a Home hold ends. It uses no network, so it runs the same with or without Wi-Fi. `text()` draws the 5 x 7 firmware font, all printable ASCII in both cases, in cells of 6 x 8 pixels times `scale`, so `HH:MM` at scale 5 is 145 pixels wide. The colours and the stepped mark are the firmware screens' ([console design](console-design.md)); your app can use any RGB565 value.
+The clock is the reference foreground app. It reads the real-time clock with `_zeniba_board.rtc()`, draws the time, and schedules the next redraw with `z.after(1000, tick, 1000)`, one second later. The RTC holds UTC. If the system has put `zeniba_time` into the app's modules ([local time](#local-time-zeniba_time)), the clock shows local time in the wearer's format; otherwise it shows UTC and says so. When the RTC status is not 0 it draws "clock not set" instead of a time, and it redraws on `EV_RESUMED` (`0x4202`) after a Home hold ends and on `EV_LOCALTIME` (`0x4210`) when a new `zeniba_time` arrives. It uses no network, so it runs the same with or without Wi-Fi. `text()` draws the 5 x 7 firmware font, all printable ASCII in both cases, in cells of 6 x 8 pixels times `scale`, so `HH:MM` at scale 5 is 145 pixels wide. The colours and the stepped mark are the firmware screens' ([console design](console-design.md)); your app can use any RGB565 value.
 
 ```python
 import _zeniba as z
 import _zeniba_board as b
 
 EV_RESUMED = 0x4202
+EV_LOCALTIME = 0x4210
 DAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 NAVY, BLUE, RULE = 0x0064, 0x116C, 0x2AB2
 WHITE, SOFT, CYAN, AMBER = 0xF7BF, 0xA5FC, 0x47BD, 0xFE8B
@@ -114,8 +138,20 @@ MARK = ((0, 0, 9, 2, CYAN), (5, 2, 3, 1, CYAN), (4, 3, 3, 1, CYAN), (2, 4, 3, 1,
 OUT = [0, None]
 
 
+def zone():
+    try:
+        import zeniba_time
+    except ImportError:
+        return None
+    return zeniba_time
+
+
 def draw():
     st, t = b.rtc()
+    zt = zone()
+    label, h24 = "UTC", True
+    if st == 0 and zt is not None:
+        t, label, h24 = zt.local(t), zt.label(), zt.h24()
     b.fill(0, 0, b.WIDTH, b.HEIGHT, NAVY)
     b.fill(0, 0, b.WIDTH, 22, BLUE)
     for x, y, w, h, c in MARK:
@@ -128,7 +164,12 @@ def draw():
         OUT[1] = None
     else:
         b.text(74, 8, "%s %04d-%02d-%02d" % (DAYS[t[6] % 7], t[0], t[1], t[2]), 1, WHITE)
-        b.text(8, 36, "%02d:%02d" % (t[3], t[4]), 5, WHITE)
+        if h24:
+            b.text(8, 36, "%02d:%02d" % (t[3], t[4]), 5, WHITE)
+        else:
+            b.text(8, 36, "%2d:%02d" % (t[3] % 12 or 12, t[4]), 5, WHITE)
+            b.text(124, 96, "PM" if t[3] >= 12 else "AM", 2, AMBER)
+        b.text(4, 100, label, 1, SOFT)
         # One 2-pixel step per second of the minute, the current one amber.
         b.fill(20, 84, 120, 3, BLUE)
         b.fill(20, 84, t[5] * 2, 3, CYAN)
@@ -149,7 +190,7 @@ def start(ctx):
 
 
 def on_event(ctx, kind, arg):
-    if kind == EV_RESUMED:
+    if kind == EV_RESUMED or kind == EV_LOCALTIME:
         draw()
 ```
 

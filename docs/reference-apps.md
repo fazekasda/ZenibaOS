@@ -42,23 +42,30 @@ code for a failure, and `-1` only when `open()` raises or `result()` is
 
 ## The clock
 
-The whole app is `apps/clock/main.py`, 57 lines.
+The whole app is `apps/clock/main.py`, 80 lines.
 
-- `draw()` reads the RTC with `b.rtc()` (line 22). When the status is
-  unset (`st != 0`) it prints `--:--` and "clock not set" (lines 30-31)
-  and records no time.
+- `draw()` reads the RTC with `b.rtc()` (line 36). The RTC holds UTC.
+  When the system has handed the app `zeniba_time` ([date and
+  time](date-time.md#what-apps-see)), `zone()` finds it in the module
+  cache and the time becomes local, in the wearer's 12h or 24h format,
+  with the offset written under the face. Without it the clock shows UTC
+  and writes `UTC` there (lines 27-41). When the status is unset
+  (`st != 0`) it prints `--:--` and "clock not set" (lines 48-49) and
+  records no time.
 - Otherwise it prints `HH:MM` at five times the font size, so it reads
-  from a few steps away, and `:SS` below it, both from the RTC's fields.
-  The date with the weekday name is at the top right (lines 34-40). The
-  bar between them grows by two pixels each second and starts again each
-  minute.
+  from a few steps away, and `:SS` below it. In 12h format the hour has
+  no leading zero and `AM` or `PM` sits beside the seconds. The date with
+  the weekday name is at the top right. The bar between them grows by two
+  pixels each second and starts again each minute.
 - The face uses the colours of the firmware screens
   ([console design](console-design.md)). The app carries its own copy of
   the values and the mark: an app imports nothing from the shell.
 - `start()` draws once and re-arms `tick()` with `z.after(1000, tick,
-  1000)`, so the time is redrawn every second (lines 50-52).
+  1000)`, so the time is redrawn every second (lines 73-75).
 - `on_event()` redraws on `EV_RESUMED`, `0x4202`, the event the shell posts
-  after a Home hold ends and the foreground comes back (lines 11, 55-57).
+  after a Home hold ends and the foreground comes back, and on
+  `EV_LOCALTIME`, `0x4210`, which follows each new `zeniba_time`
+  (lines 16-17, 78-80).
 
 There is no failure path to describe: the app never touches the network,
 and an unset RTC is the only error state and is drawn as text.

@@ -17,8 +17,9 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HOME, UP, WIFI, WK, board, check,
                       last_shell_text, press, rp2, run, select, shell, stuck, to_recovery, volume, z)
 
 TASK_MODULES = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power",
-                "zeniba_display", "zeniba_device", "zeniba_power_page")
-SETTINGS = ("Display", "Boot apps", "Set clock", "Power")  # rows of the Settings menu (SET01, SET07)
+                "zeniba_display", "zeniba_device", "zeniba_power_page", "zeniba_time_page")
+# Rows of the Settings menu (SET01, SET07, SET09B)
+SETTINGS = ("Display", "Boot apps", "Date & time", "Power")
 shellkit.EXTRA = shellkit.EXTRA + TASK_MODULES
 with open(sys.argv[1] + "/apps/clock/main.py", "rb") as _f:
     CLOCK_APP = _f.read()
@@ -314,10 +315,11 @@ def case_display():
     sh = shell()
     press(sh, HOME)
     check(select(sh, "Settings"), "Settings listed")
-    check("Display, Power, Set clock," in texts(), "the launcher names the pages (%r)" % (texts(),))
+    check("Display, Power, Date &" in texts() and "time, Boot apps" in texts(), "the launcher names the pages (%r)"
+          % (texts(),))
     press(sh, A)
     list_screen("settings")
-    check([s[1:] for s in texts() if s[:1] in "> "] == ["Display", "Power", "Set clock", "Boot apps"],
+    check([s[1:] for s in texts() if s[:1] in "> "] == ["Display", "Power", "Date & time", "Boot apps"],
           "the pages there are and no other (%r)" % (texts(),))
     check(labels() == [("A", "OPEN"), ("C", "BACK")], "keys of the menu (%r)" % (labels(),))
     press(sh, A)
@@ -502,7 +504,8 @@ def case_settings():
     check(band(DANGER).startswith("Not saved") and not band(RAIL), "a failed save is an error band (%r)" % (texts(),))
     press(sh, A)
     check(band(RAIL).startswith("Saved;") and not band(DANGER), "and the next one that works is a result")
-    open_row(sh, "Set clock")
+    open_row(sh, "Date & time")
+    press(sh, A)
     scr = sh.screens["setclock"][0]
     names = []
     for i in range(6):
@@ -847,6 +850,111 @@ def case_clock():
         h.down()
 
 
+def case_datetime():
+    h.case("date & time: the page, the offset, Sync now and the local clock (SET09B)")
+    volume(FILES, ("clock", None), wifi=WIFI)
+    sh = shell()
+    run(sh, 100)
+    tp = sys.modules["zeniba_time_page"]
+    open_row(sh, "Date & time")
+    list_screen("date-time")
+    check(focus() == [">Set manually", "12:00"] and "UTC+00:00" in texts() and labels() == [("A", "OPEN"), ("C", "BACK")],
+          "local time and the offset (%r %r)" % (focus(), labels()))
+    press(sh, DOWN)
+    press(sh, A)
+    for _ in range(22):
+        press(sh, UP, 1)
+    list_screen("date-time-offset")
+    check(focus() == [">UTC offset", "+05:30"] and labels() == [("A", "SAVE"), ("B", "CANCEL")],
+          "the offset being chosen (%r %r)" % (focus(), labels()))
+    press(sh, A)
+    press(sh, DOWN)
+    press(sh, A)
+    list_screen("date-time-12h")
+    check(focus() == [">Clock format", "12h"] and band(RAIL) == "Saved." and "5:30 PM" in texts(),
+          "12h saved, the time in 12h (%r)" % (texts(),))
+    press(sh, DOWN)
+    press(sh, DOWN)
+    press(sh, A)
+    list_screen("date-time-auto")
+    check(focus() == [">Auto sync", "On"] and band(RAIL).startswith("On. Set or sync"),
+          "auto on says the clock needs confirming (%r)" % (texts(),))
+    press(sh, UP)
+
+    class Q:
+        rtt_ms = 38
+
+        def __init__(self, skew):
+            self.skew, self.at = skew, z._ticks_ms()
+
+        def result(self):
+            return (0, 0) if z._ticks_ms() - self.at >= 200 else None
+
+        def utc(self):
+            st, t = board.rtc()
+            return sys.modules["zeniba_prefs"].seconds(t) + self.skew + 946684800
+
+        def cancel(self):
+            pass
+
+    asks = []
+
+    def query(host, port=123):
+        asks.append(host)
+        return Q(asks and SKEW[0])
+
+    SKEW = [42]
+    sh.svc.query_time = query
+    sh.svc.time_wait_ms = lambda: 0
+    press(sh, A)
+    shot("time-sync-asking")
+    check("Asking on lab-net..." in texts() and labels() == [("B", "CANCEL")], "asking (%r)" % (texts(),))
+    run(sh, 1000)
+    shot("time-sync-answer")
+    check("Change: +42 s" in texts() and labels() == [("A", "SET"), ("B", "CANCEL")], "the answer (%r)" % (texts(),))
+    press(sh, A)
+    shot("time-sync-done")
+    check(band(RAIL) == "Clock set from the network.", "set (%r)" % (texts(),))
+    press(sh, B)
+    SKEW[0] = -5 * 3600
+    press(sh, A)
+    run(sh, 1000)
+    shot("time-sync-large")
+    check([o for o in shown() if o[0] == "text" and o[3].startswith("Large change") and o[5] == KEY],
+          "a large change is marked (%r)" % (texts(),))
+    press(sh, B)
+    sh.svc.time_wait_ms = lambda: 9000
+    press(sh, A)
+    list_screen("date-time-wait")
+    check(band(DANGER) == "Wait 9 s, then ask again.", "the 15 s between queries (%r)" % (texts(),))
+    sh.svc.time_wait_ms = lambda: 0
+
+    def failed(host, port=123):
+        q = Q(0)
+        q.result = lambda: (3, 0)
+        return q
+
+    sh.svc.query_time = failed
+    press(sh, A)
+    run(sh, 100)
+    shot("time-sync-failed")
+    check(band(DANGER) == "No time: DNS failed." and labels() == [("A", "ASK"), ("B", "BACK")],
+          "a failure, with another try (%r)" % (texts(),))
+    del tp
+    h.down()
+    for h24, name, want in ((True, "clock-local", "17:30"), (False, "clock-local-12h", " 5:30")):
+        volume(FILES, ("clock", None))
+        shell()
+        sys.modules["zeniba_time_page"].PREFS.save(off=330, h24=h24)
+        sh = shell()
+        run(sh, 1100)
+        shot(name)
+        big = [o[3] for o in shown() if o[0] == "text" and o[4] == 5]
+        check(big == [want] and "UTC+05:30" in texts() and ("PM" in texts()) == (not h24),
+              "%s: local time and its offset (%r)" % (name, texts()))
+        h.down()
+
+
 def case_dark():
     h.case("screen off and sleep stay black")
     volume(FILES, ("clock", None))
@@ -910,6 +1018,7 @@ case_recovery()
 case_format()
 case_disk()
 case_clock()
+case_datetime()
 case_dark()
 case_no_display()
 case_parts()

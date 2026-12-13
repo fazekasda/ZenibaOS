@@ -24,6 +24,15 @@ The growth limit is a tripwire for frozen Python. It is not a flash limit. The 6
 
 Against `main`, the Wi-Fi page adds 27,352 B to the candidate and the Power page adds 8,628 B. These two numbers are measured.
 
+SET09B's Date & time page, measured on `v1/SET09B-clock` from `main` at `6237248` (13 December 2026), without the Wi-Fi page:
+
+| Image | Commit | Growth over U01 | Firmware use | Free |
+| --- | --- | --- | --- | --- |
+| U03 | SET09B Date & time | +38,952 B | 1,631,292 B | 465,860 B |
+| Candidate | SET09B Date & time | +43,884 B | 1,636,224 B | 460,928 B |
+
+The page adds 10,188 B to U03 and 10,172 B to the candidate over `main` with the Power page. With the Wi-Fi page's measured 27,352 B on top, the candidate would grow by about 71,236 B, which leaves about 27 KB under 96 KiB for Profile (SET08), System (SET10) and the guest API. That sum is a projection, not a build.
+
 The rest of this section is projection. No image holds both pages yet. Adding the two measured increments to `main` gives about 61,064 B of candidate growth, which leaves about 4.5 KB under the old 64 KiB limit. The remaining settings pages (Date & time, Profile, System) and the guest API are projected to bring the candidate's growth over U01 to about 81 to 94 KB. That is an estimate, not a build. Even read as KiB, 94 is under 96 KiB, so the new limit gives the projection a margin of a few KB, not an open allowance.
 
 ## Why the free-space floor

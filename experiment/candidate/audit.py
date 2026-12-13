@@ -51,13 +51,13 @@ EXT = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zenib
 TASKS = ("zenibaos-u02-procman", "zenibaos-u03-settings", "zenibaos-u04-refapps")
 # Frozen modules that are not in the shell's EXTENSIONS: the settings pages
 # of zeniba_prefs.PAGES that this image has, and what they import.
-PAGES = ("zeniba_display", "zeniba_power_page")
+PAGES = ("zeniba_display", "zeniba_power_page", "zeniba_time_page")
 LIBS = PAGES + ("zeniba_device",)
 APPS = ("apps/clock/main.py", "apps/minutely/app.json", "apps/minutely/worker.py")
 # The digests docs/v1-qualification.md records; a change to apps/ must
 # update both, or the audit fails.
 APP_SHA256 = {
-    "apps/clock/main.py": "8e83016482a8d1eff621177b20e98a4db91e62038adbbde457da202244020842",
+    "apps/clock/main.py": "864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20",
     "apps/minutely/app.json": "c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e",
     "apps/minutely/worker.py": "bbf000f32a01fb0b568fbba94eff17700c275165da6485914cb186b21341252c",
 }

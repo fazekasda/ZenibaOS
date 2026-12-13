@@ -1,8 +1,9 @@
 # Settings and file browser (U03)
 
 Two launcher rows. Row 200 "Settings" opens a menu of settings pages:
-"Display" ([its own notes](display-settings.md)), "Set clock", which sets
-the real-time clock from six fields, and "Boot apps", which chooses the
+"Display" ([its own notes](display-settings.md)), "Date & time"
+([its own notes](date-time.md)), which replaced U03's "Set clock" and opens
+the same six-field editor in local time, and "Boot apps", which chooses the
 foreground and the worker a boot starts, each independently or None. Row
 220 "Files" browses the public volume read-only and deletes app packages
 from `/system/apps`. U03 had Boot apps and Set clock as launcher rows 200
@@ -45,7 +46,7 @@ def attach(sh):
 | 10 | Wi-Fi | `zeniba_wifi_page` (reserved) |
 | 20 | Display | `zeniba_display` |
 | 30 | Power | `zeniba_power_page` ([power settings](power-settings.md)) |
-| 40 | Set clock; Date & time later | `zeniba_prefs`; `zeniba_time_page` (reserved) |
+| 40 | Date & time; Set clock only without that page | `zeniba_time_page` ([date and time](date-time.md)); `zeniba_prefs` |
 | 50 | Profile | `zeniba_profile` (reserved) |
 | 60 | Boot apps | `zeniba_prefs` |
 | 90 | System | `zeniba_system` (reserved) |
@@ -92,6 +93,12 @@ choice applies at the next boot or `start_defaults()`; nothing here
 launches or stops an app.
 
 ## Set clock (in Settings)
+
+Since SET09B this editor opens from "Set manually" on the [Date &
+time](date-time.md#set-manually) page, in local time, and B on the year
+goes back to that page. `zeniba_prefs` adds its own "Set clock" row, in
+UTC, only when the image has no `zeniba_time_page` or that page failed to
+attach. The rest of this section holds for both.
 
 The screen edits six fields: year, month, day, hour, minute and second.
 It opens with the RTC's current time when the board reports one, or a

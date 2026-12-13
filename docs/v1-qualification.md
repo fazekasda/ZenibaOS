@@ -27,7 +27,7 @@ The candidate is identified by its UF2 SHA-256 below. It was rebuilt on 11 Decem
 
 The reference apps are not frozen. Packages are discovered as folders under `/system/apps`, which is the badge's USB drive mounted at `/system`, so a wearer installs the apps over USB the same way the host fixture does. The audit records their digests instead of freezing them, and the fixture's workflow case installs them over USB like the wearer does. The audit also pins the three app digests and fails a check if any of the three files changes.
 
-UI01 redrew the firmware screens and the clock after that build ([console design](console-design.md)). The table above still names the image and the clock the bench session ran. The audit now pins the redrawn clock, `apps/clock/main.py` sha256 `8e83016482a8d1eff621177b20e98a4db91e62038adbbde457da202244020842`; the two minutely files are unchanged. No badge has run an image with the redrawn screens, so the screen observations below are about the earlier layout.
+UI01 redrew the firmware screens and the clock after that build ([console design](console-design.md)). The table above still names the image and the clock the bench session ran. The audit now pins the clock, `apps/clock/main.py` sha256 `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20`, redrawn by UI01 and given local time by SET09B ([date and time](date-time.md)); the two minutely files are unchanged. No badge has run an image with the redrawn screens, so the screen observations below are about the earlier layout.
 
 ## Integrated host evidence
 
