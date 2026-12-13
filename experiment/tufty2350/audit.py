@@ -306,6 +306,15 @@ def main():
     found = callers_of("mp_builtin___import___default")
     sym.append("direct branches to mp_builtin___import___default from %s" % found)
     expect(found == ["zeniba_import"], "only zeniba_import branches to the default importer (%s)" % found)
+    # HF14: a gc_info() walk takes about 45 ms on the 8 MB heap. Only init()
+    # and run() take a heap sample; stats() returns the last one.
+    walkers = callers_of("heap_walk")
+    sym.append("direct branches to heap_walk from %s" % walkers)
+    expect(walkers == ["zeniba_init", "zeniba_run"], "only init() and run() walk the heap (%s)" % walkers)
+    found = callers_of("gc_info")
+    sym.append("direct branches to gc_info from %s" % found)
+    expect(found == ["gc_dump_info", "gc_mem_alloc", "gc_mem_free", "heap_walk"],
+           "only heap_walk and the gc module call gc_info, so stats() does not (%s)" % found)
     for name in ("park_isr", "zeniba_park_isr_c", "zeniba_core1_entry", "gc_helper_get_regs_and_sp"):
         expect(name in exp, "%s is linked" % name)
     expect("mp_thread_create" not in bodies, "the port's mp_thread_create is not linked")
