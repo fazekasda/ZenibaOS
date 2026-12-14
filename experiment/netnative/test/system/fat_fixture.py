@@ -10,9 +10,9 @@ itself in tests/. It then runs the supplied pinned unix port as
 
     <upy> -X heapsize=96M <script> <src> <fakes>    (cwd: the tests dir)
 
-and returns the captured stdout and stderr. The temp tree is always
-removed; a timeout raises subprocess.TimeoutExpired. The exit status stays
-with the script's own output ("name: ok", as the harness prints it).
+and returns the captured stdout and stderr on success. A nonzero exit
+raises subprocess.CalledProcessError and a timeout raises
+subprocess.TimeoutExpired. Both paths clean up the temporary tree.
 
 Run with the pinned netcfg port, built from this checkout:
 
@@ -57,25 +57,23 @@ HARNESS_FILES = (
 
 def run_fixture(upy, script, timeout=1800):
     """Stage one script on the S06 FAT harness, run it, return its output."""
-    work = Path(tempfile.mkdtemp(prefix="n02-fat-"))
-    try:
+    with tempfile.TemporaryDirectory(prefix="n02-fat-") as directory:
+        work = Path(directory)
         src, fakes, tests = work / "src", work / "fakes", work / "tests"
         for d in (src, fakes, tests):
             d.mkdir()
         for rel in SRC_FILES:
             shutil.copy(ROOT / rel, src / Path(rel).name)
-        gen = subprocess.run([sys.executable, "-I", str(ROOT / "experiment/storage/test/gen_layout.py"),
-                              str(ROOT / "firmware/storage/zeniba_layout.h"), str(fakes / "_zeniba_flash.py")],
-                             capture_output=True, text=True)
-        if gen.returncode != 0:
-            raise RuntimeError("gen_layout.py failed: " + gen.stderr)
+        subprocess.run(
+            [sys.executable, "-I", ROOT / "experiment/storage/test/gen_layout.py",
+             ROOT / "firmware/storage/zeniba_layout.h", fakes / "_zeniba_flash.py"],
+            check=True, capture_output=True, text=True, timeout=timeout,
+        )
         for rel in FAKE_FILES:
             shutil.copy(ROOT / rel, fakes / Path(rel).name)
         for rel in HARNESS_FILES:
             shutil.copy(ROOT / rel, tests / Path(rel).name)
         shutil.copy(script, tests / Path(script).name)
         p = subprocess.run([str(upy), "-X", "heapsize=96M", Path(script).name, str(src), str(fakes)],
-                           cwd=str(tests), capture_output=True, text=True, timeout=timeout)
+                           cwd=tests, check=True, capture_output=True, text=True, timeout=timeout)
         return p.stdout + p.stderr
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
