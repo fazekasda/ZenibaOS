@@ -12,6 +12,9 @@ crate-type = ["staticlib"]
 # Export the supervisor's C entry points for the threaded MicroPython runtime
 # instead of the LED bring-up loop.
 vm = []
+# Opt-in skeleton for the native network service (plan task N04). Empty for
+# now: N04b adds the C/Rust ABI records behind it.
+net_native = []
 
 [profile.release]
 panic = "abort"
