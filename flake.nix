@@ -155,6 +155,15 @@
               reference
               ;
           };
+          # Task N03. The V1 candidate renamed for the native networking
+          # experiment: the image, its audit and the ABI registration
+          # point N04 extends. No netnative code is frozen yet.
+          netnative = import ./experiment/netnative {
+            inherit
+              pkgs
+              candidate
+              ;
+          };
         in
         {
           inherit
@@ -177,6 +186,7 @@
             setup
             refapps
             candidate
+            netnative
             ;
           shell = pkgs.mkShellNoCC {
             packages = tools ++ hostTools;
@@ -222,6 +232,9 @@
         tufty2350-u03-settings = project.${system}.setup.image;
         tufty2350-u04-refapps = project.${system}.refapps.image;
         tufty2350-v1-candidate = project.${system}.candidate.image;
+        # Task N03. The V1 candidate under the netnative name; the default
+        # package and the V1 image are unchanged.
+        tufty2350-netnative = project.${system}.netnative.image;
         # Every UI01 screen as a PNG, from the draw calls. Not a check.
         ui-preview = project.${system}.candidate.preview;
         # The SET02 keyboard's frames as PNG files. Not a check.
@@ -267,6 +280,7 @@
             setup
             refapps
             candidate
+            netnative
             ;
           unixPorts = import ./experiment/unix-ports.nix { inherit pkgs reference; };
         in
@@ -298,6 +312,12 @@
           tufty2350-u04-refapps = refapps.check;
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
+          # Task N03. The renamed netnative image audit and the ABI
+          # registration point N04 extends. The image audit is named
+          # tufty2350* so CI routes it with the other image audits; the
+          # ABI check is a host check.
+          tufty2350-netnative = netnative.check;
+          netnative-abi = netnative.abiCheck;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =
