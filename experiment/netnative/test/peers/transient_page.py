@@ -16,9 +16,8 @@ Standalone: nix develop -c python3 experiment/netnative/test/peers/transient_pag
 import socket
 import time
 
-from loopback import TIMEOUT, PeerError, PeerFixture
+from loopback import PEER_COUNT, TIMEOUT, PeerError, PeerFixture
 
-PEER_COUNT = 4
 BODY = b"page-ok"
 REQUEST = b"GET /transient HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n"
 RESPONSE = b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(BODY) + BODY
@@ -27,31 +26,26 @@ RESPONSE = b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(BODY) + BODY
 def transient_exchange(fx):
     """One extra client: exact GET in, exact 200 out, then EOF."""
     started = time.monotonic()
-    client = socket.create_connection(fx.addr, timeout=TIMEOUT)
-    try:
+    with socket.create_connection(fx.addr, timeout=TIMEOUT) as client:
         client.sendall(REQUEST)
         server, _ = fx.listener.accept()
-        try:
+        with server:
             got = fx._recv_exact(server, len(REQUEST))
             if got != REQUEST:
                 raise PeerError("transient request bytes changed in flight")
             server.sendall(RESPONSE)
-        finally:
             server.shutdown(socket.SHUT_WR)
-            server.close()
         back = fx._recv_exact(client, len(RESPONSE))
         if back != RESPONSE:
             raise PeerError("transient response bytes changed in flight")
         if client.recv(16) != b"":
             raise PeerError("no EOF after the 200 response")
-    finally:
-        client.close()
     return time.monotonic() - started
 
 
 def main():
     with PeerFixture() as fx:
-        durable = list(fx.clients)
+        durable = (list(fx.clients), list(fx.servers))
         before = time.monotonic()
         fx.round_trip([b"pre-%d" % i for i in range(PEER_COUNT)])
         pre_ms = (time.monotonic() - before) * 1e3
@@ -59,8 +53,7 @@ def main():
         after = time.monotonic()
         fx.round_trip([b"post-%d" % i for i in range(PEER_COUNT)])
         post_ms = (time.monotonic() - after) * 1e3
-        if fx.clients != durable or len(fx.clients) != PEER_COUNT \
-                or len(fx.servers) != PEER_COUNT:
+        if (fx.clients, fx.servers) != durable or len(fx.clients) != 4:
             raise PeerError("durable peers were replaced during the page request")
         if len(fx.latencies) != 2 * PEER_COUNT or min(fx.latencies) < 0.0:
             raise PeerError("per-peer latency record incomplete")
