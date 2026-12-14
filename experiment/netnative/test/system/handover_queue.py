@@ -24,7 +24,7 @@ import zeniba_netapi as na  # noqa: E402
 
 CASE = "handover_queue"
 WORKER = na.WORKER
-EV_NET = na.EV_NET
+EV_NET = 0x4E10  # frozen V1 event number
 FULL = -5  # V1 refuses a ninth event and drops it (docs/author-guide.md)
 DEPTH = 8  # EVENT_QUEUE_DEPTH, one per instance
 FILLER = 0x100  # events the shell queues before the step hook runs
@@ -39,12 +39,14 @@ class Zone:
         self.occupants, self.phases = {}, {}
 
     def post(self, slot, gen, kind, arg):
+        assert slot == WORKER and gen == self.occupant(slot)
+        assert (kind, arg) == (EV_NET, 0), "expected the V1 handover event"
         q = self.queues.setdefault(gen, [])
         rc = FULL if len(q) >= DEPTH else 0
         if rc == 0:
             q.append((kind, arg))
         self.posts.append({"gen": gen, "rc": rc,
-                           "facade_installed": "zeniba_net" in self.mods.get(slot, {})})
+                           "facade_installed": isinstance(self.mods[slot].get("zeniba_net"), na.Facade)})
         return rc
 
     def fill(self, gen, n):
@@ -68,7 +70,10 @@ class Shell:
         self.svc, self.runtime = object(), True
         self.z, self.logs, self.hooks = Zone(), [], []
 
-    def on(self, event, hook): self.hooks.append(hook)
+    def on(self, event, hook):
+        assert event == "step"
+        self.hooks.append(hook)
+
     def log(self, line): self.logs.append(line)
 
     def step(self):
@@ -88,7 +93,7 @@ def trace():
 
     sh.boot(1)
     sh.z.fill(1, DEPTH)  # the shell's own posts filled the queue
-    events.append({"kind": "queue_full", "gen": 1, "queued": DEPTH})
+    events.append({"kind": "queue_full", "gen": 1, "queued": len(sh.z.queues[1])})
     sh.step()
     p1 = sh.z.posts[-1]
     events.append({"kind": "handover", "gen": 1, "rc": p1["rc"],
@@ -106,15 +111,15 @@ def trace():
     sh.boot(2)  # next generation: fresh process, fresh module dict, room left
     sh.step()
     p2 = sh.z.posts[-1]
+    sh.step()  # A further step must not deliver the event twice.
     events.append({"kind": "handover_next_gen", "gen": 2, "rc": p2["rc"],
-                   "queued": [list(e) for e in sh.z.queues[2]],
-                   "log": sh.logs[-1] if sh.logs else None})
+                   "queued": [list(e) for e in sh.z.queues[2]]})
 
     return {
         "case": CASE,
         "events": events,
         "result": {
-            "facade_before_post": p1["facade_installed"] and "zeniba_net" in sh.z.mods[WORKER],
+            "facade_before_post": p1["facade_installed"] and p2["facade_installed"],
             "refused_with": p1["rc"], "posts_same_generation": posts_same_gen,
             "next_gen_rc": p2["rc"], "next_gen_delivered": sh.z.queues[2] == [(EV_NET, 0)],
             "injected": list(na.INJECTED),
@@ -139,6 +144,7 @@ def main():
     assert e[2]["facade_installed_at_post"] and e[2]["facade_in_modules"], \
         "the facade was installed before the refused post and stays"
     assert e[2]["injected"] == [1], "the refused hand-over is still recorded"
+    assert e[3]["drained"] == DEPTH, "the refused post did not enlarge the queue"
     assert (e[3]["posts"], e[3]["queued"]) == (1, 0), \
         "space opens but the same generation is never retried: known V1 gap"
     assert e[3]["facade_still_installed"], "the worker keeps the facade without EV_NET"
