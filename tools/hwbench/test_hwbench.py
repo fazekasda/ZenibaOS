@@ -323,6 +323,15 @@ class RunnerTest(unittest.TestCase):
                 phases.flash(ctx, "candidate")
         boot.assert_not_called()
 
+    def test_bench_script_requires_exclusive_serial_access(self):
+        ctx = mock.Mock()
+        ctx.mux_running.return_value = True
+        ctx.badge.return_value.status.return_value = {"path": str(self.link)}
+        with mock.patch.object(hwbench, "mux_stop", return_value=1), mock.patch.object(phases.subprocess, "run") as run:
+            with self.assertRaisesRegex(phases.StepError, "serial mux still running"):
+                phases.bench_sh(ctx, "record")
+            run.assert_not_called()
+
     def test_flash_needs_the_mux(self):
         self.assertEqual(_quiet(["mux", "stop"])[0], 0)
         self.assertFalse(hwbench.mux_alive(self.session))

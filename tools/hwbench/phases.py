@@ -698,7 +698,8 @@ def bench_sh(ctx, *args):
         dev = ctx.badge().status().get("path")
         if not dev:
             raise StepError("the mux reports no port path")
-        hwbench.mux_stop(ctx.session)
+        if hwbench.mux_stop(ctx.session) != 0:
+            raise StepError("serial mux still running, cannot give bench.sh exclusive access")
         time.sleep(0.5)
     env = dict(os.environ, BENCH=str(ctx.need_bench()), DEV=dev or os.environ.get("DEV", ""))
     try:
