@@ -17,9 +17,8 @@ Standalone: nix develop -c python3 experiment/netnative/test/peers/fifth_peer.py
 import socket
 import time
 
-from loopback import PeerError, PeerFixture
+from loopback import TIMEOUT, PeerError, PeerFixture
 
-TIMEOUT = 5.0  # seconds; bounds every connect, accept and read
 REQUEST = (b"GET /keep-alive HTTP/1.1\r\nHost: badge\r\n"
            b"Connection: keep-alive\r\n\r\n")
 REFUSAL = b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"
@@ -35,22 +34,24 @@ def assert_refused(conn):
             raise PeerError("no bounded refusal within the read deadline")
         conn.settimeout(left)
         try:
-            chunk = conn.recv(256)
-        except (socket.timeout, TimeoutError):
+            chunk = conn.recv(len(REFUSAL) + 1 - len(got))
+        except TimeoutError:
             raise PeerError("no bounded refusal within the read deadline") from None
         if not chunk:
             break
         got += chunk
-    if len(got) > 128 or not got.startswith(REFUSAL):
-        raise PeerError(f"fifth peer did not get the refusal: {got[:48]!r}")
+        if not REFUSAL.startswith(got):
+            raise PeerError("unexpected fifth-peer response")
+    if got != REFUSAL:
+        raise PeerError("incomplete fifth-peer refusal")
 
 
-def _refuse_one(listener):
+def _refuse_one(fx):
     """Test-side responder: accept the fifth connection, refuse busy, EOF."""
-    conn, _ = listener.accept()
-    with conn:  # the client sees EOF even when a send fails
-        conn.settimeout(TIMEOUT)
-        conn.recv(4096)  # the keep-alive request; content not asserted
+    conn, _ = fx.listener.accept()
+    with conn:
+        if fx._recv_exact(conn, len(REQUEST)) != REQUEST:
+            raise PeerError("unexpected fifth-peer request")
         conn.sendall(REFUSAL)
 
 
@@ -60,7 +61,7 @@ def main():
         fifth = socket.create_connection(fx.addr, timeout=TIMEOUT)
         with fifth:
             fifth.sendall(REQUEST)
-            _refuse_one(fx.listener)
+            _refuse_one(fx)
             assert_refused(fifth)
         print("fifth keep-alive: bounded 503 refusal then EOF verified")
         ok, peer = socket.socketpair()  # negative control for the assertion
