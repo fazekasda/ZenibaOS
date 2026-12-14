@@ -56,7 +56,9 @@ let
       fileset = fs.unions [
         ../../firmware/Cargo.toml
         ../../firmware/Cargo.lock
-        ../../firmware/src
+        # N04 build isolation: this build runs --features vm only, so the
+        # opt-in net_native skeleton stays out of its sources.
+        (fs.difference ../../firmware/src ../../firmware/src/net)
       ];
     };
     nativeBuildInputs = [
