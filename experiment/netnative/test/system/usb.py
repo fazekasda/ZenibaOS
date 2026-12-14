@@ -31,7 +31,7 @@ refused = [errno_of(b.wf.save, *NET_B), errno_of(b.wf.select, NET_A[0]),
            errno_of(b.wf.forget, NET_A[0])]
 unavail = b.wf.load()
 w1 = h.writes()
-check(saved["state"] == "ok" and saved["selected"] == NET_A[0],
+check(stored and saved["state"] == "ok" and saved["selected"] == NET_A[0],
       "the synthetic save returns ok and selects its network before the release")
 check(refused == [ENODEV] * 3, "released: save, select and forget are refused with ENODEV")
 check(unavail["state"] == b.wf.UNAVAILABLE and unavail["selected"] is None,
@@ -44,8 +44,8 @@ summ = b.wf.load()
 w2 = h.writes()
 check(summ["state"] == "ok" and summ["selected"] == NET_A[0] and ssids(summ) == [NET_A[0]],
       "remount: the saved record and its selection load unchanged")
-check(h.digest(h.PUBLIC) == flash and host_read("wifi.json") == stored and w2 == w1,
-      "remount: the remount writes nothing; the saved bytes are the saved bytes")
+unchanged = h.digest(h.PUBLIC) == flash and host_read("wifi.json") == stored
+check(unchanged and w2 == w1, "remount preserves the saved bytes without writing to flash")
 down()
 
 trace = {
@@ -62,21 +62,21 @@ trace = {
     ],
     "result": {
         "save_ok": saved["state"] == "ok",
-        "refused_enODEV": refused == [ENODEV] * 3,
+        "refused_enodev": refused == [ENODEV] * 3,
         "released_state": unavail["state"],
         "remount_state": summ["state"],
         "selection_kept": summ["selected"] == NET_A[0],
-        "bytes_unchanged": h.digest(h.PUBLIC) == flash,
+        "bytes_unchanged": unchanged,
     },
     "counters": {
-        "refused": len(refused),
+        "refused": refused.count(ENODEV),
         "flash_writes_release": w1 - w0,
         "flash_writes_remount": w2 - w1,
         "networks_after_remount": len(summ["networks"]),
     },
 }
-line = "TRACE " + json.dumps(trace)  # dict order is insertion order: stable
+line = "TRACE " + json.dumps(trace)
 no_secret(line, "trace")
-print(line)
 if h.failures:
     sys.exit(1)
+print(line)
