@@ -151,15 +151,13 @@ class ObservedFacade(netapi.Facade):
         super().__init__(svc)
         self._record = record
         self._state = state
-        self.transfer = None
 
-    def open(self, url, deadline_ms=netapi.DEADLINE_MS, idle_ms=netapi.IDLE_MS):
+    def open(self, url, *args, **kwargs):
         try:
-            t = super().open(url, deadline_ms=deadline_ms, idle_ms=idle_ms)
+            t = super().open(url, *args, **kwargs)
         except Exception as e:  # noqa: BLE001 - record it, then re-raise
             self._record("open_error", error=repr(e))
             raise
-        self.transfer = t
         # Keep the worker's own Transfer object reachable for the scenario
         # runner (owner-context operations use it, never the private table).
         self._state["transfer"] = t
@@ -180,6 +178,7 @@ class WorkerApp:
         self._record = record
         self._settled = False
         self._readable_seen = False
+        self.closed = False
         src = WORKER_PATH.read_text()
         self.mod = types.ModuleType("zeniba_minutely_worker")
         self.mod.__file__ = str(WORKER_PATH)
@@ -190,6 +189,9 @@ class WorkerApp:
         self.mod.start(ctx)
 
     def on_event(self, ctx, kind, arg):
+        if self.closed:
+            # Even a repeated READABLE must remain visible after cancellation.
+            self._record("after_close", event_kind=kind)
         if kind == EV_NET:
             self._record("ev_net")
         elif kind == zn.EV_READABLE and not self._readable_seen:
@@ -205,7 +207,7 @@ class WorkerApp:
             # A closed or foreign transfer raising inside the worker would
             # mean an event was delivered it must not see; record it so the
             # "no delivery after cancel" check can fail on it.
-            self._record("event_error", kind=kind, error=str(e))
+            self._record("event_error", event_kind=kind, error=str(e))
 
     def settle(self):
         """Records the collapsed body summary and the published result once
@@ -223,7 +225,7 @@ class WorkerApp:
 # Scenario runner
 
 
-def server_events(fx, request_id):
+def server_events(fx, request_id, params):
     """The fixture log's events for one request ID, in log order, minus
     timing and peer details. Request IDs never collide across scenarios."""
     out = []
@@ -244,7 +246,8 @@ def server_events(fx, request_id):
             entry["bytes"] = e["bytes"]
             entry["sha256"] = e["sha256"]
         elif kind == "aborted":
-            entry["bytes"] = e["bytes"]
+            # Socket buffering can admit an extra write before the reset.
+            entry["partial"] = params["chunk"] <= e["bytes"] < params["size"]
         out.append(entry)
     return out
 
@@ -332,7 +335,7 @@ def run_scenario(rig, spec):
 
     app = state["app"]
     latest = app.mod.LATEST
-    trace["events"].extend(server_events(rig.fixture, spec["request_id"]))
+    trace["events"].extend(server_events(rig.fixture, spec["request_id"], spec["params"]))
 
     result = {"latest_seq": latest["seq"]}
     if latest["seq"]:
@@ -361,7 +364,7 @@ def run_scenario(rig, spec):
             "latest_seq": latest["seq"],
             "latest_status": latest["status"],
             # Byte count is only stable when the worker published a result;
-            # a silently cancelled transfer leaves the owner never reading.
+            # cancellation can interrupt the first read at any byte.
             "body_bytes": app.mod.S["size"] if latest["seq"] else None,
         },
         "service": {

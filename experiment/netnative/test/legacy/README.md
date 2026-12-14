@@ -17,7 +17,7 @@ nix develop -c python3 experiment/netnative/test/legacy/run.py
 Options:
 
 - `--json` prints exactly one JSON document on stdout (body proof, summary,
-  per-scenario traces, global checks, failures, unrelated TLS report).
+  per-scenario traces, global checks and failures).
 - `--trace-dir DIR` additionally writes one JSON file per scenario trace.
 - Exit status is 0 when every check passes, 1 otherwise.
 
@@ -46,20 +46,16 @@ Cancellation details:
   service's silent-cancel contract (`ERR_CANCELLED`, no event, no result),
   which the plan assigns here. The owner-stop path (`ERR_STOPPED`,
   replacement workers) belongs to N02.
-- The server aborts with a partial body: at least the flushed first chunk,
-  less than the full size. A later write can still be buffered by the OS
-  before the reset lands, so the exact byte count is not deterministic; the
-  partial range is what gets asserted.
+- The server must have sent at least the first chunk and less than the full
+  body. Socket buffering can allow another write before the reset, so the
+  trace records the range check as `partial`. Every callback after close
+  fails the test, including repeated READABLE events.
 
-TLS evidence is scoped, not a blanket "no tls_error" check: every worker
-request carries its fixed request ID and must have its own terminal record
-(`complete` for good/chunked, `aborted` for cancelled, nothing for refused),
-which proves handshake success exactly where intended. A `tls_error` event
-is a failed handshake, which happens before any request line, so it carries
-no request ID and cannot belong to a worker transfer; the fixture's
-ephemeral loopback port is reachable by any local process, and a plain-TCP
-probe shows up as exactly that kind of event. Such events are reported in
-the document (`unrelated_tls_errors`) and never fail the run.
+The fixture must log the expected terminal event for each worker request
+ID (`complete` for good and chunked, `aborted` for cancelled). Refusal must
+produce no request. Handshake failures precede HTTP and carry no request
+ID. A local probe can produce one, so the runner reports only the count on
+stderr. The worker's result and fixture events determine success.
 
 ## Trace format
 
@@ -82,7 +78,7 @@ Each scenario trace is one JSON object:
   {"seq": 7, "kind": "result", "status": 0, "latest_seq": 1},
   {"side": "server", "kind": "request", "count": 1, "params": {"...": "..."}},
   {"side": "server", "kind": "first_chunk", "bytes": 1024},
-  {"side": "server", "kind": "pause"},
+  {"side": "server", "kind": "pause", "ms": 200},
   {"side": "server", "kind": "complete", "bytes": 65536, "sha256": "..."}
  ],
  "result": {"latest_seq": 1, "status": 0, "code": "ok",
@@ -108,9 +104,7 @@ deterministic: scenarios run in a fixed order against a fresh service whose
 ID counter starts at 1.
 
 Determinism: consecutive runs produce byte-identical per-scenario trace
-files and byte-identical `--json` documents, except the
-`unrelated_tls_errors` report field, which mirrors external loopback noise
-and never affects pass or fail. Request IDs are fixed (`n01-good`,
+files and byte-identical `--json` documents. Request IDs are fixed (`n01-good`,
 `n01-chunked`, `n01-refused`, `n01-cancelled`) and safe because each run
 starts a fresh fixture with a new state directory, so server counts start
 at zero.
