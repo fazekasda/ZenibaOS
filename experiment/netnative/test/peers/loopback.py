@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """N08a: loopback multi-peer TCP fixture (stdlib only, no threads).
 
 Opens PEER_COUNT independent client/server peer pairs to one listener
@@ -9,7 +10,7 @@ thresholds). Bounded timeouts; cleanup on success or failure. Later N08
 rows (slow reader, transient request, fifth refusal) are separate tasks.
 
 Standalone: nix develop -c python3 experiment/netnative/test/peers/loopback.py
-Reusable:  with PeerFixture() as fx: fx.round_trip(unique_payload)
+Reusable:  with PeerFixture() as fx: fx.round_trip([b"a", b"b", b"c", b"d"])
 """
 
 import socket
@@ -33,6 +34,11 @@ class PeerFixture:
         self.latencies = []  # monotonic round-trip seconds, one per peer/round
 
     def __enter__(self):
+        if self.listener is not None and self.listener.fileno() >= 0:
+            raise RuntimeError("fixture already active")
+        self.clients.clear()
+        self.servers.clear()
+        self.latencies.clear()
         try:
             self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.listener.bind(("127.0.0.1", 0))
@@ -43,8 +49,8 @@ class PeerFixture:
                 self.clients.append(socket.create_connection(self.addr, timeout=TIMEOUT))
             while len(self.servers) < self.peer_count:
                 server, _ = self.listener.accept()
-                server.settimeout(TIMEOUT)
                 self.servers.append(server)
+                server.settimeout(TIMEOUT)
             return self
         except BaseException:
             self.close()
@@ -65,7 +71,10 @@ class PeerFixture:
         got = b""
         deadline = time.monotonic() + TIMEOUT
         while len(got) < size:
-            sock.settimeout(max(0.0, deadline - time.monotonic()))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PeerError("bounded receive timed out")
+            sock.settimeout(remaining)
             try:
                 chunk = sock.recv(size - len(got))
             except (socket.timeout, TimeoutError):
@@ -75,27 +84,33 @@ class PeerFixture:
             got += chunk
         return got
 
-    def round_trip(self, payload):
-        """Send payload to every peer in turn; verify echo; record latency."""
-        for client, server in zip(self.clients, self.servers):
-            started = time.monotonic()
+    def round_trip(self, payloads):
+        """Send one small payload per peer before reading any echoes."""
+        if len(payloads) != self.peer_count:
+            raise ValueError("expected one payload per peer")
+        started = []
+        for client, payload in zip(self.clients, payloads, strict=True):
+            started.append(time.monotonic())
             client.sendall(payload)
+        for server, payload in zip(self.servers, payloads, strict=True):
             echo = self._recv_exact(server, len(payload))
+            if echo != payload:
+                raise PeerError("payload received by the wrong peer or corrupted")
             server.sendall(echo)
+        for client, payload, start in zip(self.clients, payloads, started, strict=True):
             back = self._recv_exact(client, len(payload))
             if back != payload:
-                raise PeerError(f"integrity failed: {back!r} != {payload!r}")
-            self.latencies.append(time.monotonic() - started)
+                raise PeerError("echo integrity failed")
+            self.latencies.append(time.monotonic() - start)
 
 
 def _self_test():
-    payloads = [bytes(f"round{i:02d}-" + "z" * (11 + 37 * i), "ascii")
-                for i in range(PEER_COUNT)]
     with PeerFixture() as fx:
         assert len(fx.servers) == PEER_COUNT, "not every peer stayed connected"
-        for payload in payloads:
-            fx.round_trip(payload)
-        assert len(fx.latencies) == PEER_COUNT * len(payloads)
+        for turn in range(4):
+            fx.round_trip([bytes([peer, turn]) + b"z" * (11 + 37 * turn)
+                           for peer in range(PEER_COUNT)])
+        assert len(fx.latencies) == PEER_COUNT * 4
         for i, seconds in enumerate(fx.latencies[-PEER_COUNT:]):
             print(f"peer {i:02d}: round-trip {seconds * 1e3:.3f} ms (integrity ok)")
     print("N08a loopback fixture: 4 peers connected, integrity ok")
