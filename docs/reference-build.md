@@ -1,6 +1,6 @@
 # Tufty 3.1.1 reference build
 
-ZenibaOS keeps a sandboxed rebuild of the stock Pimoroni Tufty 2350 firmware, version 3.1.1, next to its own image. Later tasks compare against it when a display, radio or memory result looks wrong. The rebuild uses the vendor's board files, MicroPython fork, Pico SDK, drivers and build tools at the exact commits the v3.1.1 release used. The LED bring-up image stays the default package.
+ZenibaOS keeps a sandboxed rebuild of the stock Pimoroni Tufty 2350 firmware, version 3.1.1, next to its own image. Later tasks compare against it when a display, radio or memory result looks wrong. The rebuild uses the vendor's board files, MicroPython fork, Pico SDK, drivers and build tools at the exact commits the v3.1.1 release used. Use `nix build .#tufty2350-led` for the LED comparison image.
 
 This page records how the reference is built, how it was checked, and what the comparison with the LED build found. Hardware behavior of the reference image is still unverified. Task P02 owns that test on a backed-up retail badge.
 

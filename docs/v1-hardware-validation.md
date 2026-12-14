@@ -10,7 +10,7 @@ These are the current H0.01 pins. [Session 3](evidence/v1-hw-session-3.md) lists
 
 | Item | Value |
 | --- | --- |
-| Candidate | `tufty2350-v1-candidate`, UF2 sha256 `26ea7b5e77d4c20dcb8dffdab852c3295ed2c8f5e2f370c77fdfe04f9a7e041a` |
+| Candidate | `tufty2350-v1-candidate`, UF2 sha256 `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb` |
 | P08 image | `tufty2350-p08-lifecycle`, UF2 sha256 `783b05ba89e52ac522cd64e57f051bdb85dcbca99eeaada7dcfb5d322ffecfb4` |
 | Board test image | `tufty2350-boardtest`, UF2 sha256 `caf8a363af134cf0b43e30bf13d8e27f918b111bf93aa0705562adc57fde864f` |
 | Stock firmware for restore | `tufty2350-reference` (`tufty2350-reference.uf2`, sha256 `f122e00d79a3d070e8f0579f63c79684aa02bcd6a87b77583e92bba6af99e6bc`) and its `with-filesystem` variant |
@@ -163,9 +163,7 @@ With clock and minutely running:
 | H8.5 | RTC across a LiPo removal with USB unplugged; the oscillator-stop flag | P02, U03 |
 | H8.6 | Malformed `wifi.json` over USB; offline tools still work | S06 |
 
-### H9 · Timed power run
-
-Full charge, then the LiPo alone: clock and minutely, backlight at the shell's level 128 of 255 (the board boots at 230; the shell sets 128 unless Display in Settings saved another level). The host pings the badge's hotspot address once a minute and keeps the dnsmasq query log, so it records each completed request and the minute the badge stops answering. Fill the measured inputs into the [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate). Gate: U05's timed run.
+H9 is retired. Its identifier remains reserved for historical power measurements.
 
 ### H10 · Restore and report
 
@@ -179,7 +177,7 @@ Flash the stock `with-filesystem` image, copy the H1 drive backup back over USB 
 | 2 | H3 | About 2 hours, mostly waiting on the paced transfers |
 | 3 | H4, H5 | About 2 hours |
 | 4 | H6, H7 | About 4 hours, one of them the per-minute hour |
-| 5 | H8, H9 | About 2 hours, then 10 to 12 unattended hours |
+| 5 | H8 | About 2 hours |
 | 6 | H10 and the evidence PR | About 1 hour |
 
-A failure in H1 to H4 stops the campaign until it is understood: every later phase assumes the board, the image and the volumes work. A failure in H5 to H9 is recorded and the next independent step runs.
+A failure in H1 to H4 stops the campaign until it is understood: every later phase assumes the board, the image and the volumes work. A failure in H5 to H8 is recorded and the next independent step runs.

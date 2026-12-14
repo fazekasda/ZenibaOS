@@ -199,6 +199,8 @@ def on_event(ctx, kind, arg):
 
 To run it, copy `apps/clock` to the badge's `apps/` folder over USB disk mode, eject the drive, then choose it in Settings, Boot apps or press A on it in the launcher. [Reference apps and power states](reference-apps.md) covers installing both reference apps.
 
+After Home, highlight the held foreground app and press **A (RESUME)** to return to the same instance. Its queued events run before `EV_RESUMED`. Selecting a different foreground replaces the held app and stops any worker it owns.
+
 ## Example: the minutely worker
 
 The minutely worker pairs a background fetch with a service other apps can call. Its `app.json` names the worker and the service it registers:
@@ -207,41 +209,13 @@ The minutely worker pairs a background fetch with a service other apps can call.
 {"name": "Minutely", "worker": "worker.py", "service": "minutely"}
 ```
 
-```python
-def on_request(ctx, rid, value):
-    if value == "next" and len(S["waiting"]) < WAITING_MAX:
-        S["waiting"].append(rid)
-    else:
-        ipc.reply(rid, dict(LATEST))
+Install [worker.py](../apps/minutely/worker.py) alongside the manifest. To change the destination without editing Python, save one ASCII HTTPS URL in `apps/minutely/url.txt` on the USB drive, for example:
 
-
-def tick(ctx, h):
-    fetch()
-
-
-def start(ctx):
-    ipc.register("minutely", on_request)
-    z.after(POLL_MS, tick, POLL_MS)
-
-
-def on_event(ctx, kind, arg):
-    if kind == EV_NET:
-        import zeniba_net
-
-        S["net"] = zeniba_net
-        fetch()
-    elif kind == EV_READABLE:
-        read()
-    elif kind == EV_END:
-        t = S["t"]
-        if t is None:
-            return
-        read()
-        code = t.result()
-        t.close()
-        S["t"] = None
-        finish(code[0] if code is not None else -1, S["net"].ticks_ms())
+```text
+https://example.com/updates
 ```
+
+Eject to reboot. The worker reads the file at startup. The limit is 256 bytes plus an optional LF or CRLF. Omit the file to use `https://example.com/`. A malformed file can produce status `-1`. The chosen server must be trusted by the certificate in `/system/ca.der`.
 
 The worker registers `minutely`, then a timer runs `fetch()` every 5,000 ms (`POLL_MS`), and `fetch()` starts a request only if the facade is there, no request is in flight, and at least 60,000 ms (`PERIOD_MS`) have passed since the last start, measured with the facade's `ticks_ms()` and `ticks_diff()`, so missed minutes add nothing. A `"latest"` request is answered at once with a copy of the current `LATEST` dict, and a `"next"` request is parked until the running transfer ends, up to 4 of them (`WAITING_MAX`); a `"next"` beyond the cap is answered at once as well. `LATEST` is the dict `{seq, status, t_mono, body_digest}`: each finished transfer bumps `seq`, records the terminal code from `result()` as `status` (or -1 when `open()` raised), the ticks at the finish as `t_mono`, and a rolling hash of the body as `body_digest`.
 
@@ -267,7 +241,7 @@ def on_event(ctx, kind, arg):
         ipc.request("minutely", "next", cb, 60000)
 ```
 
-Running the worker and this client needs `wifi.json` naming the network, `/system/ca.der` holding a certificate for the URL's server, and a set clock, because a clock before 2025 ends every transfer with code 1; set it in Settings, Date & time, with Set manually or Sync now ([date and time](date-time.md)). The host fixture shows the worker's behavior; no badge has run it. See [reference apps and power states](reference-apps.md) for the full description.
+Running the worker and this client needs `wifi.json` naming the network, `/system/ca.der` holding a certificate for the URL's server, and a set clock, because a clock before 2025 ends every transfer with code 1; set it in Settings, Date & time, with Set manually or Sync now ([date and time](date-time.md)). Both [session 3](evidence/v1-hw-session-3.md) and the [automated resume test](evidence/v1-automated-resume.md) used an earlier installed worker. The automated Linux fixture exercises the USB override. See [reference apps and power states](reference-apps.md) for the full description.
 
 ## Services between apps (zeniba_ipc)
 

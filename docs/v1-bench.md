@@ -11,7 +11,7 @@ The candidate's identity, digests and host evidence are in [V1 qualification](v1
    nix build .#tufty2350-v1-candidate
    sha256sum result/zenibaos-v1-candidate.uf2
    ```
-   Use `.#tufty2350-v1-candidate`. Plain `nix build` makes the LED bring-up image. Compare the candidate with the [current build](v1-qualification.md#current-build). At `9aabf25` its SHA-256 is `26ea7b5e77d4c20dcb8dffdab852c3295ed2c8f5e2f370c77fdfe04f9a7e041a`.
+   Plain `nix build` and `nix build .#tufty2350-v1-candidate` select the same firmware. Compare the candidate with the [current build](v1-qualification.md#current-build). Its SHA-256 is `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
 
    H0.01 checks every digest against `IMAGES` in `tools/hwbench/phases.py`. Record the commit and digest for each image used.
 2. Build the audit and record its `memory.txt` and `apps.txt`:
@@ -72,17 +72,6 @@ Run these with the candidate flashed and the workload above active, so the measu
 | Queued IPC and launcher-open memory | U02's console line `procman: Home gen=%d queued=%d free=%d alloc=%d`, printed when Home holds the foreground | The badge log of a run that presses Home with requests outstanding | Five events queued while held, at least four endings delivered after the resume; 76,000 B in use at the launcher, measured after the `gc.collect()` the hook ran until HF13. Without it `alloc` also counts garbage not yet collected, so the same run can read higher. Since the second HF13 fix both figures are the runtime's last heap sample, up to about 2 s old |
 
 - Flash stalls: the S02 bench samples core 1's loop counter just outside each save call (`l0, c0` before and `l1, c1` after, in `experiment/storage/zeniba_s02.py`), so a core 1 that is blocked for the whole save can still show progress. Only the "a collection ran during a save" rule catches that case. Read the flash-stall result with that in mind. The fix is deferred to the hardware bench phase.
-
-## Timed power run
-
-The planning workload is ten screen-on hours with the clock displayed and one web update per minute.
-
-1. Start on a full charge.
-2. Boot the candidate, choose clock as the foreground and minutely as the worker through Boot apps, and let it run for ten hours with one request a minute.
-3. Log the completed requests, their lateness, the screen-on time and the elapsed time until the badge shuts down or the battery empties.
-4. Brightness. The board starts the backlight at 230 of 255 (`BACKLIGHT_DEFAULT` in `experiment/board-services/src/display.c`). The shell runs at the level saved in Settings, Display, 128 until one is saved ([display settings](display-settings.md)). For this run leave it at 3/5, with Dim after and Screen off at Never. Screen off and Sleep set the backlight to 0, and waking from either restores the saved level. Recovery and the USB disk screen run at 230, and leaving them returns the launcher to 128. There is no wearer brightness setting, so the planning estimate's "50% brightness" has no setting on this image. Record the level actually used for the whole run.
-5. The battery is a 1,000 mAh LiPo per Pimoroni's specification ([hardware](hardware.md)). That is a specification, not a measurement.
-6. Fill the measured inputs, the baseline current, the charge per request, the usable capacity assumption and the brightness level, into the [ten-hour estimate](v1-qualification.md#ten-hour-power-estimate).
 
 ## Restore
 

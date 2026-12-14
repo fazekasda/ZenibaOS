@@ -593,7 +593,9 @@ def workflow_install():
     sh = boot_once()
     check(sh.mode == "launcher" and sh.catalog.get("clock") is None and sh.catalog.get("minutely") is None,
           "a fresh volume: the launcher, no clock and no minutely")
-    usb_copy(sh, REF)
+    install = dict(REF)
+    install["apps/minutely/url.txt"] = b"https://updates.example/clock\r\n"
+    usb_copy(sh, install)
     sh = boot_once()
     clock, mn = sh.catalog.get("clock"), sh.catalog.get("minutely")
     check(clock is not None and clock.can_foreground(), "clock is installed as a foreground app")
@@ -622,6 +624,7 @@ def workflow_install():
     w = worker_mod()
     check(w is not None and w.LATEST["seq"] >= 1 and w.LATEST["status"] == 0 and len(dev.requests) == 1,
           "the worker got the network and its first fetch ended OK (%r)" % (w.LATEST if w else None,))
+    check(("tls", "updates.example") in dev.log, "USB url.txt selects the TLS host after eject and reboot")
     return sh
 
 
@@ -635,6 +638,12 @@ def workflow_home_stop(sh):
     check(sh.mode == "launcher" and z.phase(FG) == HELD, "Home opens the launcher with the clock held (%r)" % sh.mode)
     check(len(zeniba_procman.MEASURE) == n0 + 1 and zeniba_procman.MEASURE[-1]["gen"] == fg,
           "U02's Home hook recorded the held clock")
+    open_row(sh, "clock")
+    check(sh.mode == "app" and z.phase(FG) == RUNNING and z.occupant(FG) == fg,
+          "opening the held clock resumes its original generation")
+    check(z.occupant(WK) == wk and z.phase(WK) == RUNNING and len(dev.requests) == 1,
+          "launcher resume preserves the independent worker and its request count")
+    press(sh, HOME)
     stage("workflow: Processes shows both slots and stops the worker")
     open_row(sh, "Processes")
     text = last_shell_text()
@@ -771,6 +780,12 @@ def case_delete_running():
         check(goto(sh, scr, "apps"), "/system lists apps")
         press(sh, A)
         check(goto(sh, scr, "minutely"), "/system/apps lists minutely")
+        press(sh, B)
+        press(sh, C)
+        check(sh.mode == "files" and z.occupant(WK) == wk and not ROUTE,
+              "cancelling deletion keeps the active worker")
+        with open("/system/apps/minutely/worker.py", "rb") as f:
+            check(f.read() == REF["apps/minutely/worker.py"], "cancel preserves the worker source")
         press(sh, B)
         press(sh, A)
         run(sh, 100)

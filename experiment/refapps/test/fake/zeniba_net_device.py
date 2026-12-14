@@ -95,6 +95,7 @@ class Port:
         return True
 
     def wrap_tls(self, c, host, ca):
+        log.append(("tls", host))
         return c
 
     def send(self, c, data):

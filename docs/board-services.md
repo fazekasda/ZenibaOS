@@ -1,8 +1,8 @@
 # Board services for the Tufty experiment
 
-Task P02 of the [V1 plan](v1-implementation-plan.md). This page covers the display, input, RTC and diagnostics drivers that the lifecycle experiment uses on Tufty 2350, the bench image that exercises them, and the hardware tests that are still open. The code lives in [`experiment/board-services`](../experiment/board-services). The LED bring-up image is still the default package, and the reference build from P01 is unchanged.
+Task P02 of the [V1 plan](v1-implementation-plan.md). This page covers the display, input, RTC and diagnostics drivers that the lifecycle experiment uses on Tufty 2350, the bench image that exercises them, and the hardware tests that are still open. The code lives in [`experiment/board-services`](../experiment/board-services). Build the LED comparison image with `nix build .#tufty2350-led`.
 
-No badge has run this code yet. Everything below about behavior on hardware is a prediction until the bench steps at the end produce evidence.
+The [qualification record](v1-qualification.md#open-hardware-gates) summarizes retail results for P02.
 
 ## Scope and boundary with P04
 

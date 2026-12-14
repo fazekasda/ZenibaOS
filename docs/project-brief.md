@@ -5,7 +5,7 @@ Research snapshot, 4 December 2026. This is input to a planning session. Hardwar
 ## What the owner has requested
 
 - Ship on Tufty 2350 first and preserve a route to the other current-generation Badgeware devices.
-- Use ten screen-on hours at 50% brightness and one web update per minute as the planning workload. A battery estimate is sufficient at this stage.
+- Schedule at most one worker update per minute. V1 has no battery capacity, current, runtime or estimation requirement.
 - Run at least two user-authored programs in parallel. One handles the screen and input. The other handles Wi-Fi in the background for v1. Bluetooth is a later capability. Each can send information to the other.
 - Let authors use a higher-level language and manage executable code and assets from their computer through USB mass storage.
 - Implement the firmware in Rust. Python is the preferred language for user apps and background workers.
@@ -122,7 +122,6 @@ Start the independent worker and begin an HTTPS download. While the response is 
 | Can the foreground start after a worker failure? | Select the clock for boot. Test with a missing default worker and again with one that raises a startup exception. In both cases verify the clock appears and a new worker can claim the slot. |
 | Can the wearer delete an app with a running worker? | Attempt to delete its folder while the worker runs. Cancel and verify both remain intact. Stop the worker, delete the folder and verify that the launcher and USB recovery still work. |
 | Is the USB installation contract recoverable? | Copy, rename and delete files from the intended desktop OS. Eject cleanly, disconnect mid-copy, interrupt flash writes and install a broken script. Verify the configured app starts after a good edit. After a broken edit, check that the error is readable, disk mode remains reachable and a corrected copy boots. |
-| Does the badge last for the intended use? | Start Tufty on a full charge. Run the clock with the display at 50% brightness for ten hours and schedule one Wi-Fi operation per minute. Log completed operations, lateness, screen-on time and elapsed battery runtime. Separately blank the display across a scheduled request and verify that it completes. |
 | Does the porting boundary hold? | Put a small app that uses buttons and text through a redraw-on-demand e-paper model and a sparse LED layout. Verify the app can wait for display readiness while the worker continues. |
 
 ## Deferred compatibility decision

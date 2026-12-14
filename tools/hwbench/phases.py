@@ -47,7 +47,7 @@ CAMERA = os.environ.get("HWBENCH_CAMERA", "/dev/video4")
 # Package, file in the build output, expected sha256 (docs/v1-hardware-validation.md).
 IMAGES = {
     "candidate": ("tufty2350-v1-candidate", "zenibaos-v1-candidate.uf2",
-                  "26ea7b5e77d4c20dcb8dffdab852c3295ed2c8f5e2f370c77fdfe04f9a7e041a"),
+                  "4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb"),
     "p08": ("tufty2350-p08-lifecycle", "zenibaos-p08-lifecycle.uf2",
             "783b05ba89e52ac522cd64e57f051bdb85dcbca99eeaada7dcfb5d322ffecfb4"),
     "boardtest": ("tufty2350-boardtest", "zenibaos-boardtest.uf2",
@@ -698,7 +698,8 @@ def bench_sh(ctx, *args):
         dev = ctx.badge().status().get("path")
         if not dev:
             raise StepError("the mux reports no port path")
-        hwbench.mux_stop(ctx.session)
+        if hwbench.mux_stop(ctx.session) != 0:
+            raise StepError("serial mux still running, cannot give bench.sh exclusive access")
         time.sleep(0.5)
     env = dict(os.environ, BENCH=str(ctx.need_bench()), DEV=dev or os.environ.get("DEV", ""))
     try:
@@ -1275,7 +1276,6 @@ PHASE_TITLES = {
     "H6": "Benches from the candidate's REPL",
     "H7": "Measurements under the combined workload",
     "H8": "Robustness",
-    "H9": "Timed power run",
     "H10": "Restore and report",
 }
 
@@ -1581,12 +1581,6 @@ PHASES = {
         Step("H8.05", "RTC across a battery removal", "manual", instruction=_BY_AGENT,
              gates=("P02 RTC battery",)),
         Step("H8.06", "Malformed wifi.json", "manual", instruction=_BY_AGENT, gates=("S06 malformed",)),
-    ],
-    "H9": [
-        Step("H9.01", "Ten-hour run on the LiPo", "measure",
-             instruction="Charge fully, unplug USB, boot clock and minutely, backlight at the shell's level 128. The "
-                         "host pings the badge and logs DNS queries until it stops answering.",
-             asks=("hours", "requests", "late_requests"), gates=("U05 timed run",)),
     ],
     "H10": [
         Step("H10.01", "Flash stock firmware with its filesystem", action=h10_flash_stock),
