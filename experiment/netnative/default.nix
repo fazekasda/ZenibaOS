@@ -1,0 +1,148 @@
+# ZenibaOS native networking experiment, registration skeleton (task N03).
+#
+# image:     the V1 candidate image under a separate name. N03 freezes no
+#            netnative code: the image renames the board string and the
+#            version string to "netnative" and installs the same artifacts
+#            as zenibaos-netnative.*. The native stack arrives in later
+#            rows (N04 onward) and must stay disabled outside this image,
+#            so nothing here changes the default package, the benchmark
+#            image list or any V1 artifact.
+# check:     audit.py against this image and the V1 candidate it derives
+#            from: distinct identity in the picotool info and the ELF,
+#            the V1 flash layout on both images, and V1 digest stability
+#            (the candidate digests to the value
+#            docs/v1-qualification.md records; the netnative digest
+#            differs and the image is only smaller, by the identity
+#            strings' share).
+# abiCheck:  the ABI registration point for N04. It verifies today that
+#            the Rust library the image carries is the runtime build for
+#            its recorded target, that every exported symbol is defined,
+#            and that the ELF header and attributes match the V1
+#            candidate's. N04 extends this target with the C/Rust size
+#            and offset parity assertions; until then it proves the
+#            baseline the parity work starts from.
+#
+# docs/network-implementation-plan.md row N03 assigns this skeleton.
+{
+  pkgs,
+  candidate,
+}:
+let
+  cand = candidate.image;
+  layoutHeader = ../../firmware/storage/zeniba_layout.h;
+  # The runtime library the images carry: soft-float like the vendor port.
+  runtimeLib = cand.passthru.runtimeLib;
+  rustTarget = cand.passthru.rustTarget;
+
+  image = cand.overrideAttrs (old: {
+    pname = "tufty2350-zeniba-netnative";
+    MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-netnative";
+    MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-netnative";
+    # Start from the candidate's compiled objects; the board and version
+    # headers are the only inputs that differ until later rows add code.
+    objectSeed = cand.objects;
+    passthru = old.passthru // {
+      candidate = cand;
+    };
+    # Runs after every V1 edit.
+    postUnpack = old.postUnpack + ''
+
+      # ZenibaOS N03: rename the image. No netnative module exists yet;
+      # the rename is the whole change until later rows add code, and
+      # audit.py checks the result against the candidate it derives from.
+      sed -i 's|"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"|"Pimoroni Tufty 2350 (ZenibaOS netnative)"|' $board/mpconfigboard.h
+      grep -q 'ZenibaOS netnative' $board/mpconfigboard.h
+      test ! -e tufty2350/modules/zeniba/zeniba_netnative.py
+    '';
+    installPhase =
+      builtins.replaceStrings [ "zenibaos-v1-candidate" ] [ "zenibaos-netnative" ]
+        old.installPhase;
+    meta = old.meta // {
+      description = "The V1 candidate renamed for the native networking experiment (N03); no netnative code frozen yet";
+    };
+  });
+
+  check =
+    pkgs.runCommand "check-tufty2350-netnative"
+      {
+        nativeBuildInputs = [
+          pkgs.picotool
+          pkgs.python3
+        ];
+      }
+      ''
+        python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --out "$out"
+      '';
+
+  # The ABI registration point for N04. Today: the image carries the
+  # runtime library built for its recorded target, every symbol the
+  # runtime exports is defined in that archive, and the ELF header and
+  # attributes match the V1 candidate's. N04 adds the C/Rust size and
+  # offset parity assertions here.
+  abiCheck =
+    pkgs.runCommand "check-netnative-abi"
+      {
+        nativeBuildInputs = [
+          pkgs.gcc-arm-embedded
+          pkgs.python3
+        ];
+      }
+      ''
+        nn=${image}
+        cd=${cand}
+        lib=share/zenibaos/libzenibaos-${rustTarget}.a
+        elf_n=$nn/zenibaos-netnative.elf
+        elf_c=$cd/zenibaos-v1-candidate.elf
+        : > report.txt
+        say() { echo "$@" | tee -a report.txt; }
+
+        say "netnative ABI baseline (N03 registration point for N04)"
+
+        # The archive the image carries is the runtime build for the target.
+        test -f "$nn/$lib"
+        cmp "$nn/$lib" ${runtimeLib}/lib/libzenibaos.a
+        say "ok   image carries $lib, byte-identical to the ${rustTarget} runtime build"
+
+        # Every symbol the runtime exports is defined in the archive.
+        exports=${runtimeLib}/share/zenibaos/exports
+        arm-none-eabi-nm -g --defined-only "$nn/$lib" | awk '{print $3}' | sort -u > defined
+        missing=$(comm -23 <(sort "$exports") defined)
+        test -z "$missing"
+        say "ok   all $(wc -l < "$exports") runtime exports are defined in the archive"
+
+        # The architecture and ABI match the V1 candidate: same ELF class,
+        # encoding, type, machine, entry point and flags, and the same
+        # attributes. File offsets and sizes can differ by the identity
+        # strings, which is the rename, not the ABI. The image must also
+        # name Arm and the soft-float ABI itself, and must not set the
+        # hard-float flag (0x400): that is the vendor calling convention
+        # the runtime library is built for.
+        elf_key() {
+          awk '/^[[:space:]]*(Class|Data|ELF|Type|Machine|Entry point|Flags)/ {print}' "$1"
+        }
+        arm-none-eabi-readelf -h "$elf_n" > nn-header
+        arm-none-eabi-readelf -h "$elf_c" > cd-header
+        elf_key nn-header > nn-key; elf_key cd-header > cd-key
+        diff nn-key cd-key
+        flags=$(awk '/Flags:/{print $2; exit}' nn-header | tr -d ',')
+        if [ $((flags)) -ne $((flags & ~0x400)) ]; then
+          say "FAIL hard-float flag set in ELF header ($flags)"
+          exit 1
+        fi
+        grep -Eq 'Machine:[[:space:]]+ARM' nn-header
+        grep -q 'soft-float ABI' nn-header
+        say "ok   ELF header matches the V1 candidate ($flags), Arm, soft-float ABI"
+        arm-none-eabi-readelf -A "$elf_n" > nn-attrs
+        arm-none-eabi-readelf -A "$elf_c" > cd-attrs
+        diff nn-attrs cd-attrs
+        say "ok   ELF attributes match the V1 candidate"
+
+        mkdir "$out"
+        cp report.txt "$out/"
+      '';
+in
+{
+  inherit image check abiCheck;
+}
