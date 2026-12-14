@@ -13,9 +13,9 @@ to a successful end, with no link loss. Synthetic only:
 
 import json
 import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[4]
 for _p in (ROOT / "experiment/network-service", ROOT / "experiment/network-service/test",
@@ -30,23 +30,22 @@ DATA = body(300)
 
 # zeniba_shell imports the badge's clock and volume modules at import time;
 # stub only those two and keep the real zeniba_ui beside them.
-_real_time = sys.modules["time"]
-sys.modules["time"] = clock = types.ModuleType("time")
-clock.ticks_ms = lambda: 0
-clock.ticks_diff = lambda a, b: a - b
-sys.modules["zeniba_volumes"] = volumes = types.ModuleType("zeniba_volumes")
-volumes.PUBLIC_ROOT = "/public"
-import zeniba_shell as js  # noqa: E402
-sys.modules["time"] = _real_time
+with patch.dict(sys.modules, {
+    "time": SimpleNamespace(ticks_ms=lambda: 0, ticks_diff=lambda a, b: a - b),
+    "zeniba_volumes": SimpleNamespace(PUBLIC_ROOT="/public"),
+}):
+    import zeniba_shell as js
 
 
 class Double:
     """The minimal shell: only what the two real methods touch."""
-    zn, procs = zn, {js.FG: None, js.WORKER: None}
-    hooks, events = dict((e, []) for e in js.EVENTS), []
+    zn = zn
     mode, reason, net_note, dirty = "app", "", "off", False
 
     def __init__(self, svc):
+        self.procs = {js.FG: None, js.WORKER: None}
+        self.hooks = {"home": []}
+        self.events = []
         self.svc = svc
         self.wifi = SimpleNamespace(poll=lambda: None)
 
@@ -60,25 +59,34 @@ class Double:
 
 def trace():
     """Home mid-transfer, then keep pumping through the real poll_network."""
-    port, sv, svc = make([HEAD_OK % len(DATA) + DATA[:150], DATA[150:], b""])
+    # Force a would-block so half the body is still on the wire at Home.
+    port, sv, svc = make([HEAD_OK % len(DATA) + DATA[:150], None, DATA[150:], b""])
     t = sv.as_worker(svc.open, "https://h.test:8443/paced/x")
-    run(port, svc, 3)  # the transfer is running in BODY
+    run(port, svc, 1)
+    assert t.phase == zn.BODY and t.result() is None, "Home must interrupt a live download"
     sh = Double(svc)
     sh.procs[js.FG] = js.Proc(1, "clock", "Clock", "fg")
     js.Shell.home(sh, 1)  # the real home() on the double
     held = sh.procs[js.FG].held
+    steps = [{"kind": "home", "phase": t.phase, "held": held}]
     got, events = bytearray(), []
     for _ in range(60):
         js.Shell.poll_network(sh)
+        assert sh.procs[js.FG].held and svc.link == zn.LINK_UP
         port.now += 10
         events += sv.take()
         buf = bytearray(97)
         while (n := sv.as_worker(t.readinto, buf)):
             got += buf[:n]
+        if t.ended:
+            break
+    steps.append({"kind": "worker_end", "bytes": len(got), "result": t.result()})
+    assert t.result() == (zn.OK, len(DATA)), "worker must finish while held"
     sv.as_worker(t.close)
     run(port, svc, 3)
     return {
         "case": CASE,
+        "events": steps,
         "home": {"held": held, "mode": sh.mode, "reason": sh.reason,
                  "still_held_at_end": sh.procs[js.FG].held},
         "result": {"read": bytes(got) == DATA, "transfer": t.result(),
