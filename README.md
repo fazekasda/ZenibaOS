@@ -51,6 +51,7 @@ Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build o
 - [Per-instance loader and teardown](docs/instance-loader.md)
 - [Service discovery and IPC](docs/ipc.md)
 - [Network service and worker events](docs/network-service.md)
+- [Post-V1 native networking research](docs/network-research.md), [design](docs/network-design.md) and [implementation plan](docs/network-implementation-plan.md)
 - [Wi-Fi scan](docs/wifi-scan.md)
 - [Paced HTTPS transfer fixture](docs/paced-transfer-fixture.md)
 - [Retail lifecycle gate](docs/lifecycle-gate.md)
