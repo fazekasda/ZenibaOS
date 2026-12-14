@@ -4,6 +4,12 @@ on the existing host rig (experiment/network-service/test/host_rig.py), with
 the P06 paced HTTPS fixture serving synthetic bodies, and records one
 deterministic trace per scenario.
 
+The worker sees the real V1 facade: experiment/refapps/zeniba_netapi.py is
+imported before any module replacement, and its Facade (1024-byte ring,
+60 s deadline, 15 s idle defaults, transfer()/end_id()/end_code()/ticks)
+is installed as `zeniba_net` for the scenario's lifetime. A thin subclass
+observes open() and delegates through super(); nothing is re-implemented.
+
 Standalone by design: nothing here registers into a shared test registry.
 N05 (experiment/netnative/test/native, the isolated unix-port entry and
 host runner) later imports run_scenario() and its trace format to register
@@ -13,9 +19,10 @@ Trace determinism: request IDs are fixed per scenario and every run starts
 a fresh fixture (new certificates, new event logs, counters from zero), so
 the recorded traces carry no random values and no timing. Client events are
 harness sequence numbers; server events keep the fixture log's order.
-Timing-dependent values (per-delivery READABLE snapshots, poll counts,
-fixture durations) are excluded; the READABLE deliveries collapse into one
-"body" event carrying the worker's final byte count and rolling digest.
+Timing-dependent values (per-delivery READABLE counts, poll counts, fixture
+durations) are excluded; after the first real READABLE (recorded with its
+transfer ID), READABLE deliveries collapse into one "body" event carrying
+the worker's final byte count and rolling digest.
 """
 
 import hashlib
@@ -29,12 +36,15 @@ LEGACY_DIR = Path(__file__).resolve().parent
 REPO_ROOT = LEGACY_DIR.parents[3]  # experiment/netnative/test/legacy -> root
 SERVICE_DIR = REPO_ROOT / "experiment" / "network-service"
 
-# The real facade module and the host rig are imported read-only from the
-# P07 service; this directory owns nothing they need.
+# The real facade module, the P07 service and the host rig are imported
+# read-only; this directory owns nothing they need. zeniba_netapi must be
+# imported before any sys.modules replacement happens below.
 sys.path.insert(0, str(SERVICE_DIR))
 sys.path.insert(0, str(SERVICE_DIR / "test"))
+sys.path.insert(0, str(REPO_ROOT / "experiment" / "refapps"))
 
 import zeniba_net as zn  # noqa: E402  the real P07 service
+import zeniba_netapi as netapi  # noqa: E402  the real V1 facade module
 from host_rig import FIXTURE_HOST, Fixture, HostRig  # noqa: E402  host rig reuse
 
 WORKER_PATH = REPO_ROOT / "apps" / "minutely" / "worker.py"
@@ -78,11 +88,13 @@ def code_name(code):
     return zn.NAMES[code] if 0 <= code < len(zn.NAMES) else str(code)
 
 
-def closed_port():
-    """A loopback port nothing listens on, for the refused-connection case."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def reserve_port():
+    """A loopback port reserved for the refused-connection case: bound but
+    never listened on, and kept bound for the caller's lifetime so nothing
+    else can take it. Connections to it get ECONNREFUSED."""
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    return s, s.getsockname()[1]
 
 
 def paced_url(port, request_id, **params):
@@ -129,35 +141,30 @@ class FakeIpc:
         self.replies.append((rid, dict(value)))
 
 
-class Facade:
-    """The worker-facing module the badge handover installs as `zeniba_net`:
-    open(), ticks_ms() and ticks_diff() over the real P07 Service plus the
-    two event kinds. join(), leave() and the service stats belong to the
-    system, not the app, so they stay out of this view."""
+class ObservedFacade(netapi.Facade):
+    """The real V1 facade, observed. open() records the transfer ID and the
+    ring/deadline/idle the worker actually got (the V1 contract: 1024-byte
+    ring, 60 s deadline, 15 s idle, from zeniba_netapi's defaults), then
+    delegates through super(). Everything else is the facade's own code."""
 
-    EV_READABLE = zn.EV_READABLE
-    EV_END = zn.EV_END
-
-    def __init__(self, svc, record):
-        self.svc = svc
+    def __init__(self, svc, record, state):
+        super().__init__(svc)
         self._record = record
+        self._state = state
         self.transfer = None
 
-    def ticks_ms(self):
-        return self.svc.port.ticks_ms()
-
-    @staticmethod
-    def ticks_diff(a, b):
-        return a - b
-
-    def open(self, url):
+    def open(self, url, deadline_ms=netapi.DEADLINE_MS, idle_ms=netapi.IDLE_MS):
         try:
-            t = self.svc.open(url)
+            t = super().open(url, deadline_ms=deadline_ms, idle_ms=idle_ms)
         except Exception as e:  # noqa: BLE001 - record it, then re-raise
             self._record("open_error", error=repr(e))
             raise
         self.transfer = t
-        self._record("open", tid=t.id)
+        # Keep the worker's own Transfer object reachable for the scenario
+        # runner (owner-context operations use it, never the private table).
+        self._state["transfer"] = t
+        self._record("open", tid=t.id, buffer=len(t._ring),
+                     deadline_ms=t.deadline_ms, idle_ms=t.idle_ms)
         return t
 
 
@@ -172,6 +179,7 @@ class WorkerApp:
     def __init__(self, record):
         self._record = record
         self._settled = False
+        self._readable_seen = False
         src = WORKER_PATH.read_text()
         self.mod = types.ModuleType("zeniba_minutely_worker")
         self.mod.__file__ = str(WORKER_PATH)
@@ -184,13 +192,20 @@ class WorkerApp:
     def on_event(self, ctx, kind, arg):
         if kind == EV_NET:
             self._record("ev_net")
+        elif kind == zn.EV_READABLE and not self._readable_seen:
+            # The first real READABLE: the service only posts it when the
+            # ring holds bytes, and arg carries the transfer ID.
+            self._readable_seen = True
+            self._record("readable", tid=arg)
+        elif kind == zn.EV_END:
+            self._record("end", code=code_name(zn.end_code(arg)), tid=zn.end_id(arg))
+        try:
             self.mod.on_event(ctx, kind, arg)
-            return
-        if kind == zn.EV_END:
-            self._record("end", code=code_name(zn.end_code(arg)))
-            self.mod.on_event(ctx, kind, arg)
-            return
-        self.mod.on_event(ctx, kind, arg)
+        except zn.NetError as e:
+            # A closed or foreign transfer raising inside the worker would
+            # mean an event was delivered it must not see; record it so the
+            # "no delivery after cancel" check can fail on it.
+            self._record("event_error", kind=kind, error=str(e))
 
     def settle(self):
         """Records the collapsed body summary and the published result once
@@ -242,11 +257,17 @@ def run_scenario(rig, spec):
     act(rig, state) run once after wait returns True, and settle_until /
     settle_ms for extra pumping after act (the cancelled scenario waits
     here for the server's late `aborted` record).
+
+    state carries: record, app, generation, transfer (the Transfer object
+    the facade handed the worker, kept for owner-context operations).
     """
     trace = {"case": spec["name"], "request_id": spec["request_id"],
              "params": spec["params"], "events": [], "result": None,
              "counters": {}, "checks": []}
     seq = [0]
+    zeniba = FakeZeniba(spec["url"])
+    ipc = FakeIpc()
+    state = {"record": None, "app": None, "generation": 0, "transfer": None}
 
     def record(kind, **fields):
         seq[0] += 1
@@ -254,10 +275,8 @@ def run_scenario(rig, spec):
         entry.update(fields)
         trace["events"].append(entry)
 
-    zeniba = FakeZeniba(spec["url"])
-    ipc = FakeIpc()
-    facade = Facade(rig.svc, record)
-    state = {"record": record, "app": None, "generation": 0}
+    state["record"] = record
+    facade = ObservedFacade(rig.svc, record, state)
     svc = rig.svc
     ended_before = list(svc.stats["ended"])
     opened_before = svc.stats["opened"]
@@ -299,7 +318,7 @@ def run_scenario(rig, spec):
             record("pump_timeout")
         if spec.get("act") is not None:
             spec["act"](rig, state)
-        pump(spec.get("settle_ms", spec.get("quiet_ms", 300)), spec.get("settle_until"))
+        pump(spec.get("settle_ms", 300), spec.get("settle_until"))
         # Stop the worker like the launcher would; the service ends and
         # forgets whatever the worker still held.
         rig.sv.stop(WORKER_SLOT, generation)
@@ -361,6 +380,7 @@ def run_scenario(rig, spec):
         },
         "dispatch": {
             "ends_delivered": sum(1 for e in trace["events"] if e["kind"] == "end"),
+            "event_errors": sum(1 for e in trace["events"] if e["kind"] == "event_error"),
         },
     }
     return trace
