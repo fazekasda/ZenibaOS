@@ -2,16 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """N02h: sleep quiescence against the real shell methods and the real service.
 
-A minimal shell double with runtime on and z set to the P07 rig carries the
-unbound zeniba_shell.Shell.quiesce and Shell.stop_guests while one worker
-transfer waits in HEAD. The pump applies the stop notice before stop_guests()
-shuts the service down, so the transfer ends ERR_STOPPED, not ERR_SHUTDOWN,
-the service is dropped and the association left. Synthetic only; run
-standalone: python3 experiment/netnative/test/system/sleep.py
+The launcher runs its normal stop loop against a scripted supervisor while
+a worker waits for response headers. Observe the transfer at shutdown to
+check that the stop notice has already ended it. Run standalone with
+python3 experiment/netnative/test/system/sleep.py
 """
 
 import json
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -29,44 +28,11 @@ CASE = "sleep"
 # zeniba_shell imports the badge's clock and volume modules at import time;
 # stub only those two (home.py does the same).
 with patch.dict(sys.modules, {
-    "time": SimpleNamespace(ticks_ms=lambda: 0, ticks_diff=lambda a, b: a - b),
+    "time": SimpleNamespace(ticks_ms=lambda: time.monotonic_ns() // 1_000_000,
+                            ticks_diff=lambda a, b: a - b, ticks_add=lambda a, b: a + b),
     "zeniba_volumes": SimpleNamespace(PUBLIC_ROOT="/public"),
 }):
     import zeniba_shell as js
-
-
-class Double:
-    """The minimal shell: only what quiesce() and stop_guests() touch."""
-    zn = zn
-    runtime = True
-    collect = js.Shell.collect  # the real notice handling
-    emit = js.Shell.emit
-    ended = js.Shell.ended
-    expect = js.Shell.expect
-    note = js.Shell.note
-    stop_guests = js.Shell.stop_guests
-
-    def __init__(self, sv, svc):
-        self.z, self.svc = sv, svc
-        self.procs = {js.FG: None, js.WORKER: js.Proc(1, "net", "Net", "worker")}
-        self.notices, self.expected, self.events, self.logs = [], [], [], []
-        self.hooks = dict((e, []) for e in js.EVENTS)
-        self.wk_gen, self.wk_label = 1, "Net"
-        self.worker_note, self.net_note = "", "on"
-        self.dirty, self.ops, self.to_clear, self._depth = False, 0, [], 0
-
-    def log(self, line):
-        self.logs.append(line)
-
-    def pump(self, ms, until=None):
-        """Shell.pump's stand-in: run the supervisor, apply its notices, and
-        stop when `until` holds or the ms budget is spent."""
-        for _ in range(ms // js.TICK_MS):
-            self.z.run(js.TICK_MS)
-            self.collect()
-            if until is not None and until():
-                return True
-        return bool(until and until())
 
 
 def trace():
@@ -75,7 +41,12 @@ def trace():
     t = sv.as_worker(svc.open, "https://h.test:8443/paced/x")
     run(port, svc, 3)
     steps = [{"kind": "open", "phase": t.phase, "result": t.result(), "queued": sv.take()}]
-    sh = Double(sv, svc)
+    logs = []
+    with patch.dict(sys.modules, {"_zeniba": sv, "_zeniba_board": SimpleNamespace()}):
+        sh = js.Shell(log=logs.append)
+    sh.runtime, sh.zn, sh.svc, sh.net_note = True, zn, svc, "on"
+    sh.procs[js.WORKER] = js.Proc(1, "net", "Net", "worker")
+    sh.wk_gen, sh.wk_label = 1, "Net"
     orig = svc.shutdown
 
     def shutdown():  # what the stop notice left behind when the service goes down
@@ -83,7 +54,7 @@ def trace():
         return orig()
 
     svc.shutdown = shutdown
-    steps.append({"kind": "quiesce", "ok": js.Shell.quiesce(sh)})
+    steps.append({"kind": "quiesce", "ok": sh.quiesce()})
     return {
         "case": CASE,
         "events": steps,
@@ -95,6 +66,7 @@ def trace():
             "port_up": port.up,
             "slots": [sv.occupant(js.FG), sv.occupant(js.WORKER)],
             "svc_detached": sh.svc is None,
+            "net_note": sh.net_note,
         },
         "counters": {
             "ended_stopped": svc.stats["ended"][zn.ERR_STOPPED],
@@ -106,7 +78,7 @@ def trace():
             "conn_closed": port.conns[0].closed,
             "close_calls": port.conns[0].close_calls,
             "queued_after": sv.take(),
-            "logs": sh.logs,
+            "logs": logs,
         },
     }
 
@@ -124,6 +96,7 @@ def main():
     assert r["terminal"] == [zn.ERR_STOPPED, 0], "the observed terminal code is ERR_STOPPED"
     assert r["active"] == 0 and r["transfer_forgotten"], "the service forgot the transfer"
     assert (r["link"], r["port_up"], r["svc_detached"]) == ("off", False, True)
+    assert r["net_note"] == "off", "the launcher reports the network off"
     assert r["slots"] == [0, 0], "both slots are free"
     c = tr["counters"]
     assert (c["ended_stopped"], c["ended_other"]) == (1, 0), "exactly one ERR_STOPPED"
