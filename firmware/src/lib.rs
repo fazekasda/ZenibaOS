@@ -5,6 +5,11 @@
 pub mod runtime;
 pub mod supervisor;
 
+// The native network service. Opt-in: the `net_native` feature gates the
+// module registry that N04b fills with the C/Rust ABI records.
+#[cfg(feature = "net_native")]
+pub mod net;
+
 // The LED bring-up image. The threaded MicroPython experiment builds with the
 // `vm` feature instead: MicroPython owns `main` and calls the supervisor
 // through the `zeniba_sv_*` functions in `runtime`.
