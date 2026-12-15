@@ -1,12 +1,10 @@
-# Native networking experiment (N03 skeleton)
+# Native networking experiment
 
 This directory holds the ZenibaOS native networking experiment, described in
 the network implementation plan (`docs/network-implementation-plan.md`) and
-the network design (`docs/network-design.md`). Task N03 registers the
-skeleton only: the experiment image, its audit and the ABI check target
-that later rows extend. No netnative code is frozen here yet, so nothing in
-this row changes the V1 default image, the benchmark image list, the V1
-audits or any existing behavior.
+the network design (`docs/network-design.md`). The experiment has a
+separate image and audit. The crate check builds the opt-in Rust code
+without any image.
 
 ## What the image is
 
@@ -24,7 +22,8 @@ experiment stays disabled outside this image.
 | Command | What it proves |
 | --- | --- |
 | `nix build .#checks.x86_64-linux.tufty2350-netnative` | The image audit: distinct identity, the V1 flash layout on both images, V1 digest stability and the size the rename leaves. |
-| `nix build .#checks.x86_64-linux.netnative-abi` | The ABI registration point: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
+| `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
+| `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
 
 The image audit (`audit.py`) compares this image with the V1 candidate it
 derives from, without rewriting either image:
@@ -49,20 +48,36 @@ The ABI check (`netnative-abi` in `default.nix`) verifies the image
 carries the Rust runtime library for its recorded target, byte for byte
 and with every export defined, and that the ELF header and attributes
 match the candidate's: Arm, EABI v5 and the soft-float ABI like the
-vendor port. N04 extends this target with the C/Rust parity assertions.
+vendor port.
+
+The crate check (`netnative-crate`) needs no firmware image, so an edit to
+the network sources does not rebuild one for it. It uses the pinned Rust
+toolchain offline to run host tests with `net_native` and build a release
+archive with `vm,net_native` for `thumbv8m.main-none-eabi`. Both builds must include `src/net/abi.rs` in
+Cargo's dependency files. The archive stays in the build directory.
+The V1 runtime and `supervisor-tests` cover builds with the feature off.
+See `result/report.txt` after running either check.
 
 CI routes the image audit with the other `tufty2350*` image audits and the
-ABI check with the host checks; see [`ci/default.nix`](../../ci/default.nix).
+ABI and crate checks with the host checks; see
+[`ci/default.nix`](../../ci/default.nix).
 The audit stores only short text and digests, never the image.
 
-## What N04 adds
+## ABI layout probes
 
-N04 owns `firmware/Cargo.toml`, the Rust module registry, `C/net_abi.h` and
-`R/abi.rs`. It locks the typed actions, snapshots, limit field types,
-statuses, ABI version and feature flag, and asserts C/Rust size and offset
-parity on host and Arm in both feature states. Those assertions extend the
-`netnative-abi` check in [`default.nix`](default.nix); this row registers
-the target and proves the baseline they start from.
+The crate check also runs `test/abi/check.sh`. The script compiles
+`test/abi/layout.c` as C11 and C++11, and `test/abi/layout.rs` as Rust, for
+the host and for soft-float Arm. Each probe emits the record sizes,
+alignment, field offsets and constant values its compiler computed. The
+check fails unless all six outputs are byte-identical. To run the script
+alone:
+
+```sh
+nix develop -c bash experiment/netnative/test/abi/check.sh
+```
+
+The probes cover only what they list. A new record or constant in
+`net_abi.h` and `abi.rs` must be added to both probes.
 
 ## Hardware gates
 

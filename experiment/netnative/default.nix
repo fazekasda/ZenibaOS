@@ -14,20 +14,22 @@
 #            docs/v1-qualification.md records; the netnative digest
 #            differs and the image is only smaller, by the identity
 #            strings' share).
-# abiCheck:  the ABI registration point for N04. It verifies today that
-#            the Rust library the image carries is the runtime build for
-#            its recorded target, that every exported symbol is defined,
-#            and that the ELF header and attributes match the V1
-#            candidate's. N04 extends this target with the C/Rust size
-#            and offset parity assertions; until then it proves the
-#            baseline the parity work starts from.
+# abiCheck:  the ABI baseline of the image. It verifies that the Rust
+#            library the image carries is the runtime build for its
+#            recorded target, that every exported symbol is defined, and
+#            that the ELF header and attributes match the V1 candidate's.
+# crateCheck: the opt-in net_native crate and the C/Rust ABI layout
+#            (N04c): host tests, an Arm release build and the layout
+#            probes in test/abi. No image links that archive.
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
   pkgs,
+  rust,
   candidate,
 }:
 let
+  fs = pkgs.lib.fileset;
   cand = candidate.image;
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
   # The runtime library the images carry: soft-float like the vendor port.
@@ -76,11 +78,10 @@ let
           --out "$out"
       '';
 
-  # The ABI registration point for N04. Today: the image carries the
-  # runtime library built for its recorded target, every symbol the
-  # runtime exports is defined in that archive, and the ELF header and
-  # attributes match the V1 candidate's. N04 adds the C/Rust size and
-  # offset parity assertions here.
+  # The ABI baseline of the image: it carries the runtime library built
+  # for its recorded target, every symbol the runtime exports is defined
+  # in that archive, and the ELF header and attributes match the V1
+  # candidate's. crateCheck compares the C and Rust layouts.
   abiCheck =
     pkgs.runCommand "check-netnative-abi"
       {
@@ -142,7 +143,95 @@ let
         mkdir "$out"
         cp report.txt "$out/"
       '';
+
+  # The whole crate, net_native sources included. runtimeLib and the
+  # supervisor-tests check cover the builds with the feature off.
+  crateSrc = fs.toSource {
+    root = ../../firmware;
+    fileset = fs.unions [
+      ../../firmware/Cargo.toml
+      ../../firmware/Cargo.lock
+      ../../firmware/src
+    ];
+  };
+
+  # The C header, the Rust module and the layout probes, at their
+  # repository paths because check.sh changes to the repository root.
+  abiSrc = fs.toSource {
+    root = ../..;
+    fileset = fs.unions [
+      ../../firmware/net
+      ../../firmware/src/net
+      ./test/abi
+    ];
+  };
+
+  # Separate from abiCheck because it needs no firmware image. CI does not
+  # store images, so inside abiCheck every edit to these sources would
+  # rebuild two of them. rustTarget is a plain string and adds no
+  # dependency.
+  # runCommandCC: the host tests and probes use the host C compiler.
+  crateCheck =
+    pkgs.runCommandCC "check-netnative-crate"
+      {
+        nativeBuildInputs = [
+          rust
+          pkgs.gcc-arm-embedded
+        ];
+      }
+      ''
+        : > report.txt
+        say() { echo "$@" | tee -a report.txt; }
+
+        say "netnative crate and ABI layout check (N04c)"
+
+        # The crate with net_native on. The sources stay read-only in the
+        # store; Cargo writes only below the temporary directory. The
+        # dep-info greps prove that the feature compiled the net module.
+        export CARGO_HOME="$TMPDIR/cargo-home"
+        target="$TMPDIR/target"
+        manifest=${crateSrc}/Cargo.toml
+        if ! cargo test --offline --locked --features net_native \
+          --manifest-path "$manifest" --target-dir "$target" > test-log 2>&1; then
+          cat test-log
+          exit 1
+        fi
+        cat test-log
+        result=$(grep -Eo '^test result: ok\. [1-9][0-9]* passed; 0 failed' test-log)
+        grep -q 'src/net/abi\.rs' "$target"/debug/deps/zenibaos-*.d || {
+          echo "FAIL the host tests did not compile src/net/abi.rs"
+          exit 1
+        }
+        say "ok   host cargo test --features net_native: $result"
+
+        cargo build --offline --locked --release --features vm,net_native \
+          --target ${rustTarget} --manifest-path "$manifest" --target-dir "$target"
+        test -s "$target/${rustTarget}/release/libzenibaos.a"
+        grep -q 'src/net/abi\.rs' "$target/${rustTarget}"/release/deps/zenibaos-*.d || {
+          echo "FAIL the ${rustTarget} build did not compile src/net/abi.rs"
+          exit 1
+        }
+        say "ok   release build --features vm,net_native for ${rustTarget}"
+
+        # The C11, C++11 and Rust probes give the same layout words for the
+        # host and Arm. The script writes only to its own mktemp directory.
+        if ! bash ${abiSrc}/experiment/netnative/test/abi/check.sh > layout-log 2>&1; then
+          cat layout-log
+          exit 1
+        fi
+        cat layout-log
+        result=$(grep '^abi layout: ok, ' layout-log)
+        say "ok   C and Rust ABI layout: ''${result#abi layout: ok, }"
+
+        mkdir "$out"
+        cp report.txt "$out/"
+      '';
 in
 {
-  inherit image check abiCheck;
+  inherit
+    image
+    check
+    abiCheck
+    crateCheck
+    ;
 }
