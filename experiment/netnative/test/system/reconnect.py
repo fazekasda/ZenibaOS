@@ -43,8 +43,8 @@ def trace(text):
     fg_req, m = one("foreground request on B", r"S06 REQUEST (\S+)-cut-fg B cut")
     run = re.escape(m[1])
     w_req, _ = one("worker request on B", r"S06 REQUEST %s-cut-w B cut" % run)
-    first = r"first-bytes %s-%s gen=\d+ bytes=[1-9]\d*"
-    fg_first, _ = one("foreground first bytes", TL + first % (run, "cut-fg"))
+    first = r"first-bytes %s-%s gen=(\d+) bytes=[1-9]\d*"
+    fg_first, fg = one("foreground first bytes", TL + first % (run, "cut-fg"))
     w_first, _ = one("worker first bytes", TL + first % (run, "cut-w"))
     need(fg_req < fg_first and w_req < w_first, "first bytes before their request")
 
@@ -57,9 +57,10 @@ def trace(text):
     need(max(fg_first, w_first) < cut, "the reconnect came before both first bytes")
     need((state, interrupted) == ("joining", 2), "the reconnect did not interrupt two transfers")
 
-    end = r"end %s-%s gen=\d+ code=(\w+) detail=(\d+) bytes=(\d+)"
+    end = r"end %s-%s gen=(\d+) code=(\w+) detail=(\d+) bytes=(\d+)"
     fg_end, m = one("foreground end", TL + end % (run, "cut-fg"))
-    code, detail = m[1], int(m[2])
+    need(m[1] == fg[1], "the foreground end went to the wrong generation")
+    code, detail = m[2], int(m[3])
     need((code, detail) == ("link", 5), "the foreground end is not link, detail 5")
     worker_ends = len(find(TL + end % (run, "cut-w")))
     need(worker_ends == 0, "the stopped worker received an end")
@@ -68,9 +69,10 @@ def trace(text):
     on_a, _ = one("link on A", r"ok   the badge is on network A")
 
     req, _ = one("new request on A", r"S06 REQUEST %s-after A ok" % run)
-    after_first, _ = one("new transfer first bytes", TL + first % (run, "after"))
+    after_first, after = one("new transfer first bytes", TL + first % (run, "after"))
     after_end, m = one("new transfer end", TL + end % (run, "after"))
-    need(m[1] == "ok" and m[2] == m[3], "the new transfer did not complete")
+    need(m[1] == after[1], "the new transfer ended on the wrong generation")
+    need(m[2] == "ok" and m[3] == m[4] == "65536", "the new transfer did not complete")
     whole, _ = one("new transfer digest", r"ok   a new transfer after the reconnect completes on network A")
     order = [cut, fg_end, stale, on_a, req, after_first, after_end, whole, done]
     need(order == sorted(order), "the events are out of order")
