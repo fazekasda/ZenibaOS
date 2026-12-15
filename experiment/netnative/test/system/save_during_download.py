@@ -41,7 +41,11 @@ def trace(text):
     assert link.split()[2] == "network=A" and i_link < i_req, "network A is up before the request"
     i_first, first = after("first-bytes %s " % rid, i_req)
     i_save, save = after("save from guest ", i_first)
-    _, end = after("end %s " % rid, i_save)
+    i_end, end = after("end %s " % rid, i_save)
+    assert not any(i_link < i < i_end and event.startswith("link up ") for i, event in tl), \
+        "unexpected association during the transfer"
+    assert any(line.startswith("ok   the association stayed on A throughout: no join, no loss")
+               for line in lines[i_end + 1:]), "missing S06 association check"
 
     def val(t, key):
         v = t.split(key + "=")[1].split()[0]
@@ -49,11 +53,13 @@ def trace(text):
 
     gens = {val(first, "gen"), val(save, "gen"), val(end, "gen")}
     assert len(gens) == 1, "one worker generation across first bytes, save and end"
+    assert 0 < val(first, "bytes") < BODY, "the save follows a partial response"
     flash = val(save, "flash_ops")
     assert flash > 0 and save.split("selected-on-flash=")[1] == "B", "the save reached flash and selected B"
-    assert val(end, "code") == "ok" and val(end, "detail") == BODY, "the transfer ends ok 65536"
+    assert val(end, "code") == "ok" and val(end, "detail") == val(end, "bytes") == BODY, \
+        "the transfer completes after all 65536 bytes"
     srv = [l.split() for l in lines if l.startswith("ok   server ") and l.split()[3] == rid]
-    assert len(srv) == 1 and srv[0][2] == "A:", "exactly one server line for the request, on A"
+    assert len(srv) == 1 and srv[0][2:5] == ["A:", rid, "ok"], "one successful server record on A"
     count = {k: int(v) for k, v in (w.split("=", 1) for w in srv[0][5:])}
     assert (count["requests"], count["other"], count["complete"]) == (1, 0, 1), \
         "server A completed the request once, none on the other network"
