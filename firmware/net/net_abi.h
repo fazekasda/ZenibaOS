@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The C side of the native network ABI. firmware/src/net/abi.rs declares the
-// same records in Rust. Both files assert the layout when they compile, so a
-// change to a record must change both and the version. Usable from C11 and
-// C++11. Types only: this header declares no functions.
+// same records and values in Rust. Both files assert the record layout when
+// they compile. A change to a record or value must change both files and the
+// version, which stays 1 while the ABI is first being defined. Usable from C11
+// and C++11. Types and constants only: this header declares no functions.
 
 #ifndef ZENIBA_NET_ABI_H
 #define ZENIBA_NET_ABI_H
@@ -27,6 +28,32 @@ typedef struct {
     uint8_t slot;             // process slot
     uint8_t reserved;         // must be zero
 } zn_identity_t;
+
+// The kind of action a core 0 transition returns. A receiver must reject a
+// value that is not listed here and must not treat it as NONE.
+typedef uint8_t zn_action_kind_t;
+
+#define ZN_ACTION_NONE         0u // No action.
+#define ZN_ACTION_DNS_START    1u // Start a DNS lookup.
+#define ZN_ACTION_TCP_WRITE    2u // Write bytes to a TCP connection.
+#define ZN_ACTION_ARM_DEADLINE 3u // Arm a deadline.
+#define ZN_ACTION_NOTIFY       4u // Signal readiness to the owner.
+
+// The completion status of a native operation. A receiver must reject a value
+// that is not listed here. These values are internal to the native network
+// code. They are not guest errno values, supervisor results or legacy network
+// service errors, and must be mapped explicitly at those boundaries.
+typedef int32_t zn_status_t;
+
+#define ZN_STATUS_OK          0    // The operation succeeded.
+#define ZN_STATUS_WOULD_BLOCK (-1) // No progress is possible now; try again later.
+#define ZN_STATUS_INVALID     (-2) // An argument, tag or state is not valid.
+#define ZN_STATUS_STALE       (-3) // The identity no longer names a live resource.
+#define ZN_STATUS_BUSY        (-4) // Another operation holds the resource.
+#define ZN_STATUS_NO_SPACE    (-5) // A bounded queue, table or buffer is full.
+#define ZN_STATUS_CLOSED      (-6) // The resource or its connection is closed.
+#define ZN_STATUS_IO          (-7) // The driver or transport failed.
+#define ZN_STATUS_CANCELLED   (-8) // The operation was cancelled before it finished.
 
 #ifdef __cplusplus
 #define ZN_ABI_ASSERT(cond, msg) static_assert(cond, msg)
