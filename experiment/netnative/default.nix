@@ -18,16 +18,19 @@
 #            the Rust library the image carries is the runtime build for
 #            its recorded target, that every exported symbol is defined,
 #            and that the ELF header and attributes match the V1
-#            candidate's. N04 extends this target with the C/Rust size
-#            and offset parity assertions; until then it proves the
-#            baseline the parity work starts from.
+#            candidate's. It also runs the host tests and cross-builds
+#            the crate with the opt-in net_native feature (N04c1); no
+#            image links that archive. N04 extends this target with the
+#            C/Rust size and offset parity assertions.
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
   pkgs,
+  rust,
   candidate,
 }:
 let
+  fs = pkgs.lib.fileset;
   cand = candidate.image;
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
   # The runtime library the images carry: soft-float like the vendor port.
@@ -76,15 +79,29 @@ let
           --out "$out"
       '';
 
+  # The whole crate, net_native sources included. runtimeLib and the
+  # supervisor-tests check cover the builds with the feature off.
+  crateSrc = fs.toSource {
+    root = ../../firmware;
+    fileset = fs.unions [
+      ../../firmware/Cargo.toml
+      ../../firmware/Cargo.lock
+      ../../firmware/src
+    ];
+  };
+
   # The ABI registration point for N04. Today: the image carries the
   # runtime library built for its recorded target, every symbol the
   # runtime exports is defined in that archive, and the ELF header and
-  # attributes match the V1 candidate's. N04 adds the C/Rust size and
-  # offset parity assertions here.
+  # attributes match the V1 candidate's. The crate also passes its host
+  # tests and builds for that target with net_native on. N04 adds the
+  # C/Rust size and offset parity assertions here.
+  # runCommandCC: the host tests link with the host C compiler.
   abiCheck =
-    pkgs.runCommand "check-netnative-abi"
+    pkgs.runCommandCC "check-netnative-abi"
       {
         nativeBuildInputs = [
+          rust
           pkgs.gcc-arm-embedded
           pkgs.python3
         ];
@@ -138,6 +155,28 @@ let
         arm-none-eabi-readelf -A "$elf_c" > cd-attrs
         diff nn-attrs cd-attrs
         say "ok   ELF attributes match the V1 candidate"
+
+        # The crate with net_native on. The sources stay read-only in the
+        # store; Cargo writes only below the temporary directory. The
+        # dep-info greps prove that the feature compiled the net module.
+        export CARGO_HOME="$TMPDIR/cargo-home"
+        target="$TMPDIR/target"
+        manifest=${crateSrc}/Cargo.toml
+        if ! cargo test --offline --locked --features net_native \
+          --manifest-path "$manifest" --target-dir "$target" > test-log 2>&1; then
+          cat test-log
+          exit 1
+        fi
+        cat test-log
+        result=$(grep -Eo '^test result: ok\. [1-9][0-9]* passed; 0 failed' test-log)
+        grep -q 'src/net/abi\.rs' "$target"/debug/deps/zenibaos-*.d
+        say "ok   host cargo test --features net_native: $result"
+
+        cargo build --offline --locked --release --features vm,net_native \
+          --target ${rustTarget} --manifest-path "$manifest" --target-dir "$target"
+        test -s "$target/${rustTarget}/release/libzenibaos.a"
+        grep -q 'src/net/abi\.rs' "$target/${rustTarget}"/release/deps/zenibaos-*.d
+        say "ok   release build --features vm,net_native for ${rustTarget}"
 
         mkdir "$out"
         cp report.txt "$out/"

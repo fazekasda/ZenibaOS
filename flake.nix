@@ -161,6 +161,7 @@
           netnative = import ./experiment/netnative {
             inherit
               pkgs
+              rust
               candidate
               ;
           };
