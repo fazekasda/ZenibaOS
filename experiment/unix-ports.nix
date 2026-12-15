@@ -155,7 +155,9 @@ in
       ./launcher/test/unix
       ../firmware/Cargo.toml
       ../firmware/Cargo.lock
-      ../firmware/src
+      # N04 build isolation: this port builds the supervisor with
+      # --features vm only, so the net_native skeleton stays out of it.
+      (fs.difference ../firmware/src ../firmware/src/net)
       ../firmware/runtime/zeniba_supervisor.h
       ../firmware/runtime/zeniba_loader.c
       ../firmware/runtime/zeniba_loader.h
