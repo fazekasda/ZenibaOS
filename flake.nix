@@ -156,11 +156,12 @@
               ;
           };
           # Task N03. The V1 candidate renamed for the native networking
-          # experiment: the image, its audit and the ABI registration
-          # point N04 extends. No netnative code is frozen yet.
+          # experiment: the image, its audit, the image ABI check and the
+          # crate check (N04c). No netnative code is frozen yet.
           netnative = import ./experiment/netnative {
             inherit
               pkgs
+              rust
               candidate
               ;
           };
@@ -312,12 +313,13 @@
           tufty2350-u04-refapps = refapps.check;
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
-          # Task N03. The renamed netnative image audit and the ABI
-          # registration point N04 extends. The image audit is named
-          # tufty2350* so CI routes it with the other image audits; the
-          # ABI check is a host check.
+          # Task N03. The renamed netnative image audit and the image ABI
+          # check. The image audit is named tufty2350* so CI routes it with
+          # the other image audits; the ABI check is a host check.
           tufty2350-netnative = netnative.check;
           netnative-abi = netnative.abiCheck;
+          # Task N04c. The net_native crate and the C/Rust ABI layout.
+          netnative-crate = netnative.crateCheck;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =
