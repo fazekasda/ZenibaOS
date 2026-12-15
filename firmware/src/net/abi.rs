@@ -131,6 +131,8 @@ pub struct Limits {
     pub peer_scratch_bytes: u32,
     /// Payload of one UDP datagram.
     pub datagram_bytes: u32,
+    /// lwIP heap, configured size or measured peak use.
+    pub lwip_heap_bytes: u32,
     /// One complete WebSocket message.
     pub ws_message_bytes: u32,
     /// HTTP request head.
@@ -145,10 +147,14 @@ pub struct Limits {
     pub http_head_ms: u32,
     /// Idle time while receiving a body.
     pub http_idle_ms: u32,
+    /// Longest time a reply may make no write progress.
+    pub http_write_ms: u32,
     /// Total time for one request.
     pub http_request_ms: u32,
     /// Idle time between requests on one connection.
     pub http_keepalive_ms: u32,
+    /// Time allowed for the WebSocket close handshake.
+    pub ws_close_ms: u32,
     /// Active TCP control blocks.
     pub tcp_pcbs: u16,
     /// TCP listeners for apps.
@@ -157,12 +163,16 @@ pub struct Limits {
     pub tcp_pending: u16,
     /// Durable TCP peers, all listeners.
     pub tcp_peers: u16,
+    /// Short-lived HTTP connections beyond the durable peers.
+    pub tcp_transient: u16,
     /// UDP control blocks.
     pub udp_pcbs: u16,
     /// UDP endpoints for apps.
     pub udp_guest: u16,
     /// Datagrams queued per UDP endpoint.
     pub udp_queued: u16,
+    /// Complete WebSocket messages queued for sending, per peer.
+    pub ws_queued: u16,
     /// Outstanding DNS lookups for apps.
     pub dns_lookups: u16,
     /// Header fields in one HTTP request.
@@ -177,7 +187,7 @@ pub type LinkMode = u8;
 
 /// The radio is off.
 pub const LINK_MODE_OFF: LinkMode = 0;
-/// Joined to, or joining, an access point.
+/// The badge is a station.
 pub const LINK_MODE_STATION: LinkMode = 1;
 /// The badge is the access point.
 pub const LINK_MODE_HOTSPOT: LinkMode = 2;
@@ -229,7 +239,7 @@ pub const LINK_CAUSE_SHUTDOWN: LinkCause = 9;
 /// The DHCP state. A receiver must reject a value that is not listed here.
 pub type LinkDhcp = u8;
 
-/// Static address or no address.
+/// Neither a DHCP client nor a server runs.
 pub const LINK_DHCP_OFF: LinkDhcp = 0;
 /// The client is waiting for a lease.
 pub const LINK_DHCP_CLIENT_PENDING: LinkDhcp = 1;
@@ -265,6 +275,9 @@ pub const LINK_HAS_POWER_SAVE: u32 = 256;
 /// It carries no pointer and never a key. A reading whose `valid` bit is clear
 /// is zero and is reported to apps as `None`. `interface_epoch`, `sequence`,
 /// `mode`, `phase`, `cause` and `dhcp` are always present.
+///
+/// While `phase` is STOPPING, `mode` is the mode that is being left. A new mode
+/// appears with the next phase, when nothing of the old one is left.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct LinkSnapshot {
@@ -334,33 +347,38 @@ const _: () = {
     assert!(offset_of!(Action, reserved) == 37);
 };
 
-// The field sizes add up to 72 bytes, so there is no implicit padding.
+// The field sizes add up to 88 bytes, so there is no implicit padding.
 const _: () = {
-    assert!(size_of::<Limits>() == 72);
+    assert!(size_of::<Limits>() == 88);
     assert!(align_of::<Limits>() == 4);
     assert!(offset_of!(Limits, stream_rx_bytes) == 0);
     assert!(offset_of!(Limits, stream_tx_bytes) == 4);
     assert!(offset_of!(Limits, peer_scratch_bytes) == 8);
     assert!(offset_of!(Limits, datagram_bytes) == 12);
-    assert!(offset_of!(Limits, ws_message_bytes) == 16);
-    assert!(offset_of!(Limits, http_head_bytes) == 20);
-    assert!(offset_of!(Limits, http_target_bytes) == 24);
-    assert!(offset_of!(Limits, http_body_bytes) == 28);
-    assert!(offset_of!(Limits, http_reply_bytes) == 32);
-    assert!(offset_of!(Limits, http_head_ms) == 36);
-    assert!(offset_of!(Limits, http_idle_ms) == 40);
-    assert!(offset_of!(Limits, http_request_ms) == 44);
-    assert!(offset_of!(Limits, http_keepalive_ms) == 48);
-    assert!(offset_of!(Limits, tcp_pcbs) == 52);
-    assert!(offset_of!(Limits, tcp_listeners) == 54);
-    assert!(offset_of!(Limits, tcp_pending) == 56);
-    assert!(offset_of!(Limits, tcp_peers) == 58);
-    assert!(offset_of!(Limits, udp_pcbs) == 60);
-    assert!(offset_of!(Limits, udp_guest) == 62);
-    assert!(offset_of!(Limits, udp_queued) == 64);
-    assert!(offset_of!(Limits, dns_lookups) == 66);
-    assert!(offset_of!(Limits, http_fields) == 68);
-    assert!(offset_of!(Limits, http_keepalive_requests) == 70);
+    assert!(offset_of!(Limits, lwip_heap_bytes) == 16);
+    assert!(offset_of!(Limits, ws_message_bytes) == 20);
+    assert!(offset_of!(Limits, http_head_bytes) == 24);
+    assert!(offset_of!(Limits, http_target_bytes) == 28);
+    assert!(offset_of!(Limits, http_body_bytes) == 32);
+    assert!(offset_of!(Limits, http_reply_bytes) == 36);
+    assert!(offset_of!(Limits, http_head_ms) == 40);
+    assert!(offset_of!(Limits, http_idle_ms) == 44);
+    assert!(offset_of!(Limits, http_write_ms) == 48);
+    assert!(offset_of!(Limits, http_request_ms) == 52);
+    assert!(offset_of!(Limits, http_keepalive_ms) == 56);
+    assert!(offset_of!(Limits, ws_close_ms) == 60);
+    assert!(offset_of!(Limits, tcp_pcbs) == 64);
+    assert!(offset_of!(Limits, tcp_listeners) == 66);
+    assert!(offset_of!(Limits, tcp_pending) == 68);
+    assert!(offset_of!(Limits, tcp_peers) == 70);
+    assert!(offset_of!(Limits, tcp_transient) == 72);
+    assert!(offset_of!(Limits, udp_pcbs) == 74);
+    assert!(offset_of!(Limits, udp_guest) == 76);
+    assert!(offset_of!(Limits, udp_queued) == 78);
+    assert!(offset_of!(Limits, ws_queued) == 80);
+    assert!(offset_of!(Limits, dns_lookups) == 82);
+    assert!(offset_of!(Limits, http_fields) == 84);
+    assert!(offset_of!(Limits, http_keepalive_requests) == 86);
 };
 
 // The field sizes add up to 84 bytes, so there is no implicit padding.

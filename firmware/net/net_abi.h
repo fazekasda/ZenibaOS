@@ -92,6 +92,7 @@ typedef struct {
     uint32_t stream_tx_bytes;         // transmit buffer of one stream
     uint32_t peer_scratch_bytes;      // HTTP head or WebSocket reassembly, per peer
     uint32_t datagram_bytes;          // payload of one UDP datagram
+    uint32_t lwip_heap_bytes;         // lwIP heap, configured size or measured peak use
     uint32_t ws_message_bytes;        // one complete WebSocket message
     uint32_t http_head_bytes;         // HTTP request head
     uint32_t http_target_bytes;       // HTTP request target
@@ -99,15 +100,19 @@ typedef struct {
     uint32_t http_reply_bytes;        // one-shot HTTP reply
     uint32_t http_head_ms;            // time to receive a request head
     uint32_t http_idle_ms;            // idle time while receiving a body
+    uint32_t http_write_ms;           // longest time a reply may make no write progress
     uint32_t http_request_ms;         // total time for one request
     uint32_t http_keepalive_ms;       // idle time between requests on one connection
+    uint32_t ws_close_ms;             // time allowed for the WebSocket close handshake
     uint16_t tcp_pcbs;                // active TCP control blocks
     uint16_t tcp_listeners;           // TCP listeners for apps
     uint16_t tcp_pending;             // TCP connections waiting for accept, all listeners
     uint16_t tcp_peers;               // durable TCP peers, all listeners
+    uint16_t tcp_transient;           // short-lived HTTP connections beyond the durable peers
     uint16_t udp_pcbs;                // UDP control blocks
     uint16_t udp_guest;               // UDP endpoints for apps
     uint16_t udp_queued;              // datagrams queued per UDP endpoint
+    uint16_t ws_queued;               // complete WebSocket messages queued for sending, per peer
     uint16_t dns_lookups;             // outstanding DNS lookups for apps
     uint16_t http_fields;             // header fields in one HTTP request
     uint16_t http_keepalive_requests; // sequential requests on one connection
@@ -118,7 +123,7 @@ typedef struct {
 typedef uint8_t zn_link_mode_t;
 
 #define ZN_LINK_MODE_OFF     0u // The radio is off.
-#define ZN_LINK_MODE_STATION 1u // Joined to, or joining, an access point.
+#define ZN_LINK_MODE_STATION 1u // The badge is a station.
 #define ZN_LINK_MODE_HOTSPOT 2u // The badge is the access point.
 
 // The state of the link in its mode. Values 0 to 4 equal LINK_OFF to
@@ -152,7 +157,7 @@ typedef uint8_t zn_link_cause_t;
 // The DHCP state. A receiver must reject a value that is not listed here.
 typedef uint8_t zn_link_dhcp_t;
 
-#define ZN_LINK_DHCP_OFF            0u // Static address or no address.
+#define ZN_LINK_DHCP_OFF            0u // Neither a DHCP client nor a server runs.
 #define ZN_LINK_DHCP_CLIENT_PENDING 1u // The client is waiting for a lease.
 #define ZN_LINK_DHCP_CLIENT_BOUND   2u // The client holds a lease.
 #define ZN_LINK_DHCP_SERVER         3u // The badge serves leases.
@@ -174,6 +179,9 @@ typedef uint8_t zn_link_dhcp_t;
 // key. A reading whose valid bit is clear is zero and is reported to apps as
 // None. The epoch, sequence, mode, phase, cause and dhcp fields are always
 // present.
+//
+// While phase is STOPPING, mode is the mode that is being left. A new mode
+// appears with the next phase, when nothing of the old one is left.
 typedef struct {
     uint32_t interface_epoch; // life of the link and address described here
     uint32_t sequence;        // counts state changes, wrapping; a gap means missed ones
@@ -226,32 +234,37 @@ ZN_ABI_ASSERT(offsetof(zn_action_t, value) == 32, "zn_action_t.value");
 ZN_ABI_ASSERT(offsetof(zn_action_t, kind) == 36, "zn_action_t.kind");
 ZN_ABI_ASSERT(offsetof(zn_action_t, reserved) == 37, "zn_action_t.reserved");
 
-// The field sizes add up to 72 bytes, so there is no implicit padding.
-ZN_ABI_ASSERT(sizeof(zn_limits_t) == 72, "zn_limits_t size");
+// The field sizes add up to 88 bytes, so there is no implicit padding.
+ZN_ABI_ASSERT(sizeof(zn_limits_t) == 88, "zn_limits_t size");
 ZN_ABI_ASSERT(ZN_ABI_ALIGNOF(zn_limits_t) == 4, "zn_limits_t alignment");
 ZN_ABI_ASSERT(offsetof(zn_limits_t, stream_rx_bytes) == 0, "zn_limits_t.stream_rx_bytes");
 ZN_ABI_ASSERT(offsetof(zn_limits_t, stream_tx_bytes) == 4, "zn_limits_t.stream_tx_bytes");
 ZN_ABI_ASSERT(offsetof(zn_limits_t, peer_scratch_bytes) == 8, "zn_limits_t.peer_scratch_bytes");
 ZN_ABI_ASSERT(offsetof(zn_limits_t, datagram_bytes) == 12, "zn_limits_t.datagram_bytes");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, ws_message_bytes) == 16, "zn_limits_t.ws_message_bytes");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, http_head_bytes) == 20, "zn_limits_t.http_head_bytes");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, http_target_bytes) == 24, "zn_limits_t.http_target_bytes");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, http_body_bytes) == 28, "zn_limits_t.http_body_bytes");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, http_reply_bytes) == 32, "zn_limits_t.http_reply_bytes");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, http_head_ms) == 36, "zn_limits_t.http_head_ms");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, http_idle_ms) == 40, "zn_limits_t.http_idle_ms");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, http_request_ms) == 44, "zn_limits_t.http_request_ms");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, http_keepalive_ms) == 48, "zn_limits_t.http_keepalive_ms");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, tcp_pcbs) == 52, "zn_limits_t.tcp_pcbs");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, tcp_listeners) == 54, "zn_limits_t.tcp_listeners");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, tcp_pending) == 56, "zn_limits_t.tcp_pending");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, tcp_peers) == 58, "zn_limits_t.tcp_peers");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, udp_pcbs) == 60, "zn_limits_t.udp_pcbs");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, udp_guest) == 62, "zn_limits_t.udp_guest");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, udp_queued) == 64, "zn_limits_t.udp_queued");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, dns_lookups) == 66, "zn_limits_t.dns_lookups");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, http_fields) == 68, "zn_limits_t.http_fields");
-ZN_ABI_ASSERT(offsetof(zn_limits_t, http_keepalive_requests) == 70, "zn_limits_t.http_keepalive_requests");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, lwip_heap_bytes) == 16, "zn_limits_t.lwip_heap_bytes");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, ws_message_bytes) == 20, "zn_limits_t.ws_message_bytes");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, http_head_bytes) == 24, "zn_limits_t.http_head_bytes");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, http_target_bytes) == 28, "zn_limits_t.http_target_bytes");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, http_body_bytes) == 32, "zn_limits_t.http_body_bytes");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, http_reply_bytes) == 36, "zn_limits_t.http_reply_bytes");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, http_head_ms) == 40, "zn_limits_t.http_head_ms");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, http_idle_ms) == 44, "zn_limits_t.http_idle_ms");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, http_write_ms) == 48, "zn_limits_t.http_write_ms");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, http_request_ms) == 52, "zn_limits_t.http_request_ms");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, http_keepalive_ms) == 56, "zn_limits_t.http_keepalive_ms");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, ws_close_ms) == 60, "zn_limits_t.ws_close_ms");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, tcp_pcbs) == 64, "zn_limits_t.tcp_pcbs");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, tcp_listeners) == 66, "zn_limits_t.tcp_listeners");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, tcp_pending) == 68, "zn_limits_t.tcp_pending");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, tcp_peers) == 70, "zn_limits_t.tcp_peers");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, tcp_transient) == 72, "zn_limits_t.tcp_transient");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, udp_pcbs) == 74, "zn_limits_t.udp_pcbs");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, udp_guest) == 76, "zn_limits_t.udp_guest");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, udp_queued) == 78, "zn_limits_t.udp_queued");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, ws_queued) == 80, "zn_limits_t.ws_queued");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, dns_lookups) == 82, "zn_limits_t.dns_lookups");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, http_fields) == 84, "zn_limits_t.http_fields");
+ZN_ABI_ASSERT(offsetof(zn_limits_t, http_keepalive_requests) == 86, "zn_limits_t.http_keepalive_requests");
 
 // The field sizes add up to 84 bytes, so there is no implicit padding.
 ZN_ABI_ASSERT(sizeof(zn_link_snapshot_t) == 84, "zn_link_snapshot_t size");
