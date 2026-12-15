@@ -6,7 +6,7 @@
 #![no_std]
 
 #[path = "../../../../firmware/src/net/abi.rs"]
-mod abi;
+pub mod abi;
 
 use abi::{ABI_VERSION, Identity};
 use core::mem::{align_of, offset_of, size_of};
