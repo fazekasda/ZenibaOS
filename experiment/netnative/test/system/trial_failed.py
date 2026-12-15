@@ -14,16 +14,17 @@ import time
 SRC, FAKES = sys.argv[1:3]
 sys.path.insert(0, FAKES)
 sys.path.insert(0, SRC)
+WRONG_KEY = "synthetic-wrong-key-9"
 
 # The scripted radio: every association is refused at once, status -3, the
 # CYW43 report of a bad key. No transfer runs: connect() is the whole radio.
 class WLAN:
-    joins = []  # the ssid of every connect(), for the attempt count
+    joins = []  # Record only whether each attempt used the trial credentials.
 
     def __init__(self, interface): pass
     def active(self, on=None): return True
     def config(self, pm=None, **kw): pass
-    def connect(self, ssid, key): WLAN.joins.append(ssid)
+    def connect(self, ssid, key): WLAN.joins.append(ssid == NET_B[0] and key == WRONG_KEY)
     def disconnect(self): pass
     def ipconfig(self, dhcp4=None): pass
     def status(self, what=None): return -55 if what == "rssi" else -3
@@ -55,18 +56,21 @@ b.wf.attach(svc, b"synthetic-ca")
 
 summ = b.wf.save(*NET_A)  # network A is saved and selected
 file_a = host_read("wifi.json")
+check(file_a and summ["state"] == "ok" and summ["selected"] == NET_A[0], "saved and selected A")
 
-r = b.wf.join_network(NET_B[0], "synthetic-wrong-key-9", save=True)
+r = b.wf.join_network(NET_B[0], WRONG_KEY, save=True)
 check(r["phase"] == "joining" and r["mode"] == "saved" and "key" not in r, "returns at once: joining, no key")
-svc.poll(); b.wf.poll()
+svc.poll()
+b.wf.poll()
 t = b.wf.trial()
 check(t["phase"] == "failed" and t["failure"] == "rejected" and "may be wrong" in t["hint"], "failed as rejected")
-check(len(WLAN.joins) == 1 and svc.stats["joins"] == 1, "exactly one join attempt")
+check(WLAN.joins == [True] and svc.stats["joins"] == 1, "one join with the trial credentials")
 check(svc.link == zn.LINK_FAILED and svc.network() is None and b.wf._s["trial"]["key"] is None, "credentials gone")
 
-svc.link_since = time.ticks_add(svc.link_since, -6000)  # past the first retry pause
-for _ in range(150):
-    svc.poll(); b.wf.poll()
+svc.link_since = time.ticks_add(svc.link_since, -zn.RETRY_PAUSES_MS[0] - 1)
+for _ in range(3):
+    svc.poll()
+    b.wf.poll()
 check(len(WLAN.joins) == 1 and svc.stats["joins"] == 1 and svc.stats["retries"] == 0, "nothing retried")
 
 st = b.wf.status()
@@ -91,5 +95,6 @@ def dump(o):
 
 line = "TRACE " + dump(tr)
 no_secret(line, "the trace")
-print(line)
+check(WRONG_KEY not in line, "trace excludes the trial key")
 finish("trial_failed")
+print(line)
