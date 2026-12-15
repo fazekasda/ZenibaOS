@@ -35,7 +35,7 @@ const _: () = {
 
 #[used]
 #[unsafe(link_section = ".zn_layout")]
-static ZN_LAYOUT: [u32; 117] = [
+static ZN_LAYOUT: [u32; 122] = [
     ABI_VERSION,
     size_of::<Identity>() as u32,
     align_of::<Identity>() as u32,
@@ -77,6 +77,7 @@ static ZN_LAYOUT: [u32; 117] = [
     offset_of!(Limits, stream_tx_bytes) as u32,
     offset_of!(Limits, peer_scratch_bytes) as u32,
     offset_of!(Limits, datagram_bytes) as u32,
+    offset_of!(Limits, lwip_heap_bytes) as u32,
     offset_of!(Limits, ws_message_bytes) as u32,
     offset_of!(Limits, http_head_bytes) as u32,
     offset_of!(Limits, http_target_bytes) as u32,
@@ -84,15 +85,19 @@ static ZN_LAYOUT: [u32; 117] = [
     offset_of!(Limits, http_reply_bytes) as u32,
     offset_of!(Limits, http_head_ms) as u32,
     offset_of!(Limits, http_idle_ms) as u32,
+    offset_of!(Limits, http_write_ms) as u32,
     offset_of!(Limits, http_request_ms) as u32,
     offset_of!(Limits, http_keepalive_ms) as u32,
+    offset_of!(Limits, ws_close_ms) as u32,
     offset_of!(Limits, tcp_pcbs) as u32,
     offset_of!(Limits, tcp_listeners) as u32,
     offset_of!(Limits, tcp_pending) as u32,
     offset_of!(Limits, tcp_peers) as u32,
+    offset_of!(Limits, tcp_transient) as u32,
     offset_of!(Limits, udp_pcbs) as u32,
     offset_of!(Limits, udp_guest) as u32,
     offset_of!(Limits, udp_queued) as u32,
+    offset_of!(Limits, ws_queued) as u32,
     offset_of!(Limits, dns_lookups) as u32,
     offset_of!(Limits, http_fields) as u32,
     offset_of!(Limits, http_keepalive_requests) as u32,
