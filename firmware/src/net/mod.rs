@@ -8,6 +8,7 @@ pub mod abi;
 pub mod handles;
 pub mod http;
 pub mod profile;
+pub mod schedule;
 pub mod sntp;
 pub mod station;
 pub mod ws;
