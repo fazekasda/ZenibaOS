@@ -50,6 +50,43 @@ pub const ACTION_ARM_DEADLINE: ActionKind = 3;
 /// Signal readiness to the owner.
 pub const ACTION_NOTIFY: ActionKind = 4;
 
+/// One bounded action for the driver, `zn_action_t` in C.
+///
+/// It carries no pointer: bytes are named by a range in reserved storage that
+/// the resource owns and that stays in place and unchanged until the operation
+/// completes or is retired. It is never guest memory. Before using a range, the
+/// receiver checks it against the storage size without wrapping arithmetic:
+/// `offset <= size` and `length <= size - offset`.
+///
+/// - NONE: every field is zero, `identity` and `operation` included.
+/// - DNS_START: `offset` and `length` name the host name; `length` is not zero.
+/// - TCP_WRITE: `offset` and `length` name the bytes to send; `length` is not
+///   zero.
+/// - ARM_DEADLINE: `value` is an absolute time in wrapping monotonic
+///   milliseconds. Compare it by wrap-safe difference. Zero is a valid time.
+/// - NOTIFY: `value` holds the readiness bits.
+///
+/// Every kind except NONE sets `identity` and `operation`. Fields a kind does
+/// not use are zero.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Action {
+    /// Resource the action is for.
+    pub identity: Identity,
+    /// Nonzero operation sequence, per resource; completions echo it.
+    pub operation: u32,
+    /// Byte offset in the resource's reserved storage.
+    pub offset: u32,
+    /// Length in bytes.
+    pub length: u32,
+    /// Deadline or readiness bits.
+    pub value: u32,
+    /// One of the `ACTION_` values.
+    pub kind: ActionKind,
+    /// Must be zero.
+    pub reserved: [u8; 3],
+}
+
 /// The completion status of a native operation. A receiver must reject a value
 /// that is not listed here. These values are internal to the native network
 /// code. They are not guest errno values, supervisor results or legacy network
@@ -86,4 +123,17 @@ const _: () = {
     assert!(offset_of!(Identity, index) == 16);
     assert!(offset_of!(Identity, slot) == 18);
     assert!(offset_of!(Identity, reserved) == 19);
+};
+
+// The field sizes add up to 40 bytes, so there is no implicit padding.
+const _: () = {
+    assert!(size_of::<Action>() == 40);
+    assert!(align_of::<Action>() == 4);
+    assert!(offset_of!(Action, identity) == 0);
+    assert!(offset_of!(Action, operation) == 20);
+    assert!(offset_of!(Action, offset) == 24);
+    assert!(offset_of!(Action, length) == 28);
+    assert!(offset_of!(Action, value) == 32);
+    assert!(offset_of!(Action, kind) == 36);
+    assert!(offset_of!(Action, reserved) == 37);
 };

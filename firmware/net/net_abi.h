@@ -39,6 +39,31 @@ typedef uint8_t zn_action_kind_t;
 #define ZN_ACTION_ARM_DEADLINE 3u // Arm a deadline.
 #define ZN_ACTION_NOTIFY       4u // Signal readiness to the owner.
 
+// One bounded action for the driver. It carries no pointer: bytes are named by
+// a range in reserved storage that the resource owns and that stays in place
+// and unchanged until the operation completes or is retired. It is never guest
+// memory. Before using a range, the receiver checks it against the storage
+// size without wrapping arithmetic: offset <= size and length <= size - offset.
+//
+//   NONE          Every field is zero, identity and operation included.
+//   DNS_START     offset and length name the host name; length is not zero.
+//   TCP_WRITE     offset and length name the bytes to send; length is not zero.
+//   ARM_DEADLINE  value is an absolute time in wrapping monotonic milliseconds.
+//                 Compare it by wrap-safe difference. Zero is a valid time.
+//   NOTIFY        value holds the readiness bits.
+//
+// Every kind except NONE sets identity and operation. Fields a kind does not
+// use are zero.
+typedef struct {
+    zn_identity_t identity; // resource the action is for
+    uint32_t operation;     // nonzero, per resource; completions echo it
+    uint32_t offset;        // byte offset in the resource's reserved storage
+    uint32_t length;        // length in bytes
+    uint32_t value;         // deadline or readiness bits
+    zn_action_kind_t kind;  // ZN_ACTION_*
+    uint8_t reserved[3];    // must be zero
+} zn_action_t;
+
 // The completion status of a native operation. A receiver must reject a value
 // that is not listed here. These values are internal to the native network
 // code. They are not guest errno values, supervisor results or legacy network
@@ -73,6 +98,17 @@ ZN_ABI_ASSERT(offsetof(zn_identity_t, sequence) == 12, "zn_identity_t.sequence")
 ZN_ABI_ASSERT(offsetof(zn_identity_t, index) == 16, "zn_identity_t.index");
 ZN_ABI_ASSERT(offsetof(zn_identity_t, slot) == 18, "zn_identity_t.slot");
 ZN_ABI_ASSERT(offsetof(zn_identity_t, reserved) == 19, "zn_identity_t.reserved");
+
+// The field sizes add up to 40 bytes, so there is no implicit padding.
+ZN_ABI_ASSERT(sizeof(zn_action_t) == 40, "zn_action_t size");
+ZN_ABI_ASSERT(ZN_ABI_ALIGNOF(zn_action_t) == 4, "zn_action_t alignment");
+ZN_ABI_ASSERT(offsetof(zn_action_t, identity) == 0, "zn_action_t.identity");
+ZN_ABI_ASSERT(offsetof(zn_action_t, operation) == 20, "zn_action_t.operation");
+ZN_ABI_ASSERT(offsetof(zn_action_t, offset) == 24, "zn_action_t.offset");
+ZN_ABI_ASSERT(offsetof(zn_action_t, length) == 28, "zn_action_t.length");
+ZN_ABI_ASSERT(offsetof(zn_action_t, value) == 32, "zn_action_t.value");
+ZN_ABI_ASSERT(offsetof(zn_action_t, kind) == 36, "zn_action_t.kind");
+ZN_ABI_ASSERT(offsetof(zn_action_t, reserved) == 37, "zn_action_t.reserved");
 
 #undef ZN_ABI_ALIGNOF
 #undef ZN_ABI_ASSERT
