@@ -112,6 +112,202 @@ pub const STATUS_IO: Status = -7;
 /// The operation was cancelled before it finished.
 pub const STATUS_CANCELLED: Status = -8;
 
+/// The limits of the native network service, `zn_limits_t` in C.
+///
+/// This fixes field types only: counts are `u16`, byte sizes are `u32` and
+/// durations are `u32` milliseconds. The numeric values stay tunable until
+/// N81, which decides them from measurement.
+///
+/// One record holds either the compiled limits or the measured peaks, never a
+/// mix. The two are reported as separate records.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Limits {
+    /// Receive buffer of one stream.
+    pub stream_rx_bytes: u32,
+    /// Transmit buffer of one stream.
+    pub stream_tx_bytes: u32,
+    /// HTTP head or WebSocket reassembly, per peer.
+    pub peer_scratch_bytes: u32,
+    /// Payload of one UDP datagram.
+    pub datagram_bytes: u32,
+    /// One complete WebSocket message.
+    pub ws_message_bytes: u32,
+    /// HTTP request head.
+    pub http_head_bytes: u32,
+    /// HTTP request target.
+    pub http_target_bytes: u32,
+    /// Streamed HTTP request body.
+    pub http_body_bytes: u32,
+    /// One-shot HTTP reply.
+    pub http_reply_bytes: u32,
+    /// Time to receive a request head.
+    pub http_head_ms: u32,
+    /// Idle time while receiving a body.
+    pub http_idle_ms: u32,
+    /// Total time for one request.
+    pub http_request_ms: u32,
+    /// Idle time between requests on one connection.
+    pub http_keepalive_ms: u32,
+    /// Active TCP control blocks.
+    pub tcp_pcbs: u16,
+    /// TCP listeners for apps.
+    pub tcp_listeners: u16,
+    /// TCP connections waiting for accept, all listeners.
+    pub tcp_pending: u16,
+    /// Durable TCP peers, all listeners.
+    pub tcp_peers: u16,
+    /// UDP control blocks.
+    pub udp_pcbs: u16,
+    /// UDP endpoints for apps.
+    pub udp_guest: u16,
+    /// Datagrams queued per UDP endpoint.
+    pub udp_queued: u16,
+    /// Outstanding DNS lookups for apps.
+    pub dns_lookups: u16,
+    /// Header fields in one HTTP request.
+    pub http_fields: u16,
+    /// Sequential requests on one connection.
+    pub http_keepalive_requests: u16,
+}
+
+/// What the radio is used for. A receiver must reject a value that is not
+/// listed here.
+pub type LinkMode = u8;
+
+/// The radio is off.
+pub const LINK_MODE_OFF: LinkMode = 0;
+/// Joined to, or joining, an access point.
+pub const LINK_MODE_STATION: LinkMode = 1;
+/// The badge is the access point.
+pub const LINK_MODE_HOTSPOT: LinkMode = 2;
+
+/// The state of the link in its mode. Values 0 to 4 equal `LINK_OFF` to
+/// `LINK_FAILED` in `experiment/network-service/zeniba_net.py` (V1). STOPPING
+/// is new: it covers teardown and a mode switch that has fenced new work. A
+/// receiver must reject a value that is not listed here.
+pub type LinkPhase = u8;
+
+/// No link, and none is being started.
+pub const LINK_PHASE_DOWN: LinkPhase = 0;
+/// The link is being joined or started.
+pub const LINK_PHASE_STARTING: LinkPhase = 1;
+/// The link is usable.
+pub const LINK_PHASE_UP: LinkPhase = 2;
+/// The link was up and went down.
+pub const LINK_PHASE_LOST: LinkPhase = 3;
+/// The link did not come up.
+pub const LINK_PHASE_FAILED: LinkPhase = 4;
+/// The link is being torn down.
+pub const LINK_PHASE_STOPPING: LinkPhase = 5;
+
+/// Why the phase last changed. A receiver must reject a value that is not
+/// listed here.
+pub type LinkCause = u8;
+
+/// No cause is recorded.
+pub const LINK_CAUSE_NONE: LinkCause = 0;
+/// System code or an app asked for it.
+pub const LINK_CAUSE_REQUESTED: LinkCause = 1;
+/// The radio is changing mode.
+pub const LINK_CAUSE_MODE_SWITCH: LinkCause = 2;
+/// The association was lost.
+pub const LINK_CAUSE_LINK_LOST: LinkCause = 3;
+/// The IPv4 address was lost.
+pub const LINK_CAUSE_ADDRESS_LOST: LinkCause = 4;
+/// A deadline passed.
+pub const LINK_CAUSE_TIMEOUT: LinkCause = 5;
+/// Authentication failed.
+pub const LINK_CAUSE_AUTH: LinkCause = 6;
+/// The access point was not found.
+pub const LINK_CAUSE_NOT_FOUND: LinkCause = 7;
+/// The radio driver failed.
+pub const LINK_CAUSE_DRIVER: LinkCause = 8;
+/// The network service is shutting down.
+pub const LINK_CAUSE_SHUTDOWN: LinkCause = 9;
+
+/// The DHCP state. A receiver must reject a value that is not listed here.
+pub type LinkDhcp = u8;
+
+/// Static address or no address.
+pub const LINK_DHCP_OFF: LinkDhcp = 0;
+/// The client is waiting for a lease.
+pub const LINK_DHCP_CLIENT_PENDING: LinkDhcp = 1;
+/// The client holds a lease.
+pub const LINK_DHCP_CLIENT_BOUND: LinkDhcp = 2;
+/// The badge serves leases.
+pub const LINK_DHCP_SERVER: LinkDhcp = 3;
+
+// Bits of the `valid` field, one per reading. A receiver must reject a bit
+// that is not listed here.
+
+/// `mac`.
+pub const LINK_HAS_MAC: u32 = 1;
+/// `ssid` and `ssid_length`.
+pub const LINK_HAS_SSID: u32 = 2;
+/// `bssid`.
+pub const LINK_HAS_BSSID: u32 = 4;
+/// `channel`.
+pub const LINK_HAS_CHANNEL: u32 = 8;
+/// `rssi`.
+pub const LINK_HAS_RSSI: u32 = 16;
+/// `address` and `netmask`.
+pub const LINK_HAS_ADDRESS: u32 = 32;
+/// `gateway`.
+pub const LINK_HAS_GATEWAY: u32 = 64;
+/// `dns`.
+pub const LINK_HAS_DNS: u32 = 128;
+/// `power_save`.
+pub const LINK_HAS_POWER_SAVE: u32 = 256;
+
+/// A copy of the link state, passed by value, `zn_link_snapshot_t` in C.
+///
+/// It carries no pointer and never a key. A reading whose `valid` bit is clear
+/// is zero and is reported to apps as `None`. `interface_epoch`, `sequence`,
+/// `mode`, `phase`, `cause` and `dhcp` are always present.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct LinkSnapshot {
+    /// Life of the link and address described here.
+    pub interface_epoch: u32,
+    /// Counts state changes, wrapping; a gap means missed ones.
+    pub sequence: u32,
+    /// `LINK_HAS_` bits of the readings present.
+    pub valid: u32,
+    /// IPv4 address, network byte order.
+    pub address: [u8; 4],
+    /// IPv4 netmask, network byte order.
+    pub netmask: [u8; 4],
+    /// IPv4 gateway, network byte order.
+    pub gateway: [u8; 4],
+    /// IPv4 DNS server, network byte order.
+    pub dns: [u8; 4],
+    /// Raw bytes, not terminated; unused bytes are zero.
+    pub ssid: [u8; 32],
+    /// Local MAC address.
+    pub mac: [u8; 6],
+    /// BSSID of the associated access point.
+    pub bssid: [u8; 6],
+    /// Signal strength in dBm.
+    pub rssi: i16,
+    /// Length of `ssid`, 0 to 32.
+    pub ssid_length: u8,
+    /// Radio channel.
+    pub channel: u8,
+    /// One of the `LINK_MODE_` values.
+    pub mode: LinkMode,
+    /// One of the `LINK_PHASE_` values.
+    pub phase: LinkPhase,
+    /// One of the `LINK_CAUSE_` values, why `phase` last changed.
+    pub cause: LinkCause,
+    /// One of the `LINK_DHCP_` values.
+    pub dhcp: LinkDhcp,
+    /// 1 if radio power saving is on, 0 if off.
+    pub power_save: u8,
+    /// Must be zero.
+    pub reserved: [u8; 3],
+}
+
 // The field sizes add up to 20 bytes, so there is no implicit padding.
 const _: () = {
     assert!(size_of::<Identity>() == 20);
@@ -136,4 +332,58 @@ const _: () = {
     assert!(offset_of!(Action, value) == 32);
     assert!(offset_of!(Action, kind) == 36);
     assert!(offset_of!(Action, reserved) == 37);
+};
+
+// The field sizes add up to 72 bytes, so there is no implicit padding.
+const _: () = {
+    assert!(size_of::<Limits>() == 72);
+    assert!(align_of::<Limits>() == 4);
+    assert!(offset_of!(Limits, stream_rx_bytes) == 0);
+    assert!(offset_of!(Limits, stream_tx_bytes) == 4);
+    assert!(offset_of!(Limits, peer_scratch_bytes) == 8);
+    assert!(offset_of!(Limits, datagram_bytes) == 12);
+    assert!(offset_of!(Limits, ws_message_bytes) == 16);
+    assert!(offset_of!(Limits, http_head_bytes) == 20);
+    assert!(offset_of!(Limits, http_target_bytes) == 24);
+    assert!(offset_of!(Limits, http_body_bytes) == 28);
+    assert!(offset_of!(Limits, http_reply_bytes) == 32);
+    assert!(offset_of!(Limits, http_head_ms) == 36);
+    assert!(offset_of!(Limits, http_idle_ms) == 40);
+    assert!(offset_of!(Limits, http_request_ms) == 44);
+    assert!(offset_of!(Limits, http_keepalive_ms) == 48);
+    assert!(offset_of!(Limits, tcp_pcbs) == 52);
+    assert!(offset_of!(Limits, tcp_listeners) == 54);
+    assert!(offset_of!(Limits, tcp_pending) == 56);
+    assert!(offset_of!(Limits, tcp_peers) == 58);
+    assert!(offset_of!(Limits, udp_pcbs) == 60);
+    assert!(offset_of!(Limits, udp_guest) == 62);
+    assert!(offset_of!(Limits, udp_queued) == 64);
+    assert!(offset_of!(Limits, dns_lookups) == 66);
+    assert!(offset_of!(Limits, http_fields) == 68);
+    assert!(offset_of!(Limits, http_keepalive_requests) == 70);
+};
+
+// The field sizes add up to 84 bytes, so there is no implicit padding.
+const _: () = {
+    assert!(size_of::<LinkSnapshot>() == 84);
+    assert!(align_of::<LinkSnapshot>() == 4);
+    assert!(offset_of!(LinkSnapshot, interface_epoch) == 0);
+    assert!(offset_of!(LinkSnapshot, sequence) == 4);
+    assert!(offset_of!(LinkSnapshot, valid) == 8);
+    assert!(offset_of!(LinkSnapshot, address) == 12);
+    assert!(offset_of!(LinkSnapshot, netmask) == 16);
+    assert!(offset_of!(LinkSnapshot, gateway) == 20);
+    assert!(offset_of!(LinkSnapshot, dns) == 24);
+    assert!(offset_of!(LinkSnapshot, ssid) == 28);
+    assert!(offset_of!(LinkSnapshot, mac) == 60);
+    assert!(offset_of!(LinkSnapshot, bssid) == 66);
+    assert!(offset_of!(LinkSnapshot, rssi) == 72);
+    assert!(offset_of!(LinkSnapshot, ssid_length) == 74);
+    assert!(offset_of!(LinkSnapshot, channel) == 75);
+    assert!(offset_of!(LinkSnapshot, mode) == 76);
+    assert!(offset_of!(LinkSnapshot, phase) == 77);
+    assert!(offset_of!(LinkSnapshot, cause) == 78);
+    assert!(offset_of!(LinkSnapshot, dhcp) == 79);
+    assert!(offset_of!(LinkSnapshot, power_save) == 80);
+    assert!(offset_of!(LinkSnapshot, reserved) == 81);
 };
