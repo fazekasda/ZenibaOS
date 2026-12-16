@@ -56,7 +56,7 @@ pub enum ClaimError {
     /// The grant is not the live one: it was released, replaced or never
     /// issued, or nothing is claimed.
     Stale,
-    /// Every grant sequence was used. Only `reset` makes claims possible again.
+    /// Every grant sequence was used. VM reset preserves this state.
     Exhausted,
 }
 
