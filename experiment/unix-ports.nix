@@ -15,6 +15,8 @@
 #   netcfgControl   netcfg without the patch
 #   shell           packages plus the S06 patch, the S05 _zeniba_disk and the
 #                   Rust supervisor (U01 to U05); the only one that needs rust
+#   netnative       no sockets, TLS or threads, for the native
+#                   networking host tests only (N05)
 {
   pkgs,
   reference,
@@ -145,6 +147,10 @@ in
     variantName = "zeniba-netcfg";
     variant = ./netconfig/test/unix-variant;
     mp = "${reference.buildRoot}/micropython";
+  };
+  netnative = mkPort {
+    name = "netnative";
+    variant = ./netnative/test/native/unix-variant;
   };
   shell = mkPort {
     name = "shell";

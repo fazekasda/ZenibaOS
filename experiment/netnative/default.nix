@@ -21,16 +21,19 @@
 # crateCheck: the opt-in net_native crate and the C/Rust ABI layout
 #            (N04c): host tests, an Arm release build and the layout
 #            probes in test/abi. No image links that archive.
+# hostTests: the fixtures in test/native on their own unix port (N05).
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
   pkgs,
   rust,
   candidate,
+  reference,
 }:
 let
   fs = pkgs.lib.fileset;
   cand = candidate.image;
+  ports = import ../unix-ports.nix { inherit pkgs reference; };
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
   # The runtime library the images carry: soft-float like the vendor port.
   runtimeLib = cand.passthru.runtimeLib;
@@ -226,6 +229,30 @@ let
         mkdir "$out"
         cp report.txt "$out/"
       '';
+
+  # Needs no firmware image, like crateCheck. The greps name what must have
+  # run, so an empty table in run.py cannot pass.
+  hostTests =
+    pkgs.runCommand "check-netnative-host-tests"
+      {
+        nativeBuildInputs = [ pkgs.python3 ];
+        src = fs.toSource {
+          root = ./test/native;
+          fileset = fs.difference ./test/native ./test/native/unix-variant;
+        };
+      }
+      ''
+        status=0
+        python3 -I "$src/run.py" --upy ${ports.netnative}/bin/micropython \
+          --jobs "$NIX_BUILD_CORES" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        grep -qx 'ok   fixture smoke (status 0)' test-log
+        test "$(grep -c '^ok   mutant ' test-log)" -eq 3
+        grep -qx 'netnative host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
 in
 {
   inherit
@@ -233,5 +260,6 @@ in
     check
     abiCheck
     crateCheck
+    hostTests
     ;
 }

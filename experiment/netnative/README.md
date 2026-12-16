@@ -24,6 +24,7 @@ experiment stays disabled outside this image.
 | `nix build .#checks.x86_64-linux.tufty2350-netnative` | The image audit: distinct identity, the V1 flash layout on both images, V1 digest stability and the size the rename leaves. |
 | `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
+| `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, and each mutant fails as expected. |
 
 The image audit (`audit.py`) compares this image with the V1 candidate it
 derives from, without rewriting either image:
@@ -59,7 +60,7 @@ The V1 runtime and `supervisor-tests` cover builds with the feature off.
 See `result/report.txt` after running either check.
 
 CI routes the image audit with the other `tufty2350*` image audits and the
-ABI and crate checks with the host checks; see
+ABI, crate and host test checks with the host checks; see
 [`ci/default.nix`](../../ci/default.nix).
 The audit stores only short text and digests, never the image.
 
@@ -78,6 +79,35 @@ nix develop -c bash experiment/netnative/test/abi/check.sh
 
 The probes cover only what they list. A new record or constant in
 `net_abi.h` and `abi.rs` must be added to both probes.
+
+## Host tests
+
+The `netnative-host-tests` check runs `test/native/run.py` on the
+`netnative` entry of [`experiment/unix-ports.nix`](../unix-ports.nix). No
+other check uses that port, so a change to its variant leaves the V1 checks
+alone. It has no socket, TLS or thread module. To run the suite alone:
+
+```sh
+port=$(nix build --no-link --print-out-paths --impure --expr '
+  let f = builtins.getFlake (toString ./.);
+      pkgs = f.inputs.nixpkgs.legacyPackages.x86_64-linux;
+  in (import ./experiment/unix-ports.nix {
+    inherit pkgs;
+    reference = import ./reference/tufty2350 { inherit pkgs; };
+  }).netnative')
+nix develop -c python3 experiment/netnative/test/native/run.py --upy "$port/bin/micropython"
+```
+
+Each fixture runs in its own directory, which holds only the fixture and
+`harness.py`. It passes if it exits with status 0 and its last line is
+`<name>: ok`. To add one, put its file beside `smoke.py`, call `check()` for
+each assertion and `finish()` last, and add its name to `FIXTURES` and at
+least one row to `MUTANTS` in `run.py`. Then update the expected names and
+mutant count in `hostTests` in `default.nix`.
+
+So far `smoke.py` is the only fixture. It checks the port and its isolation.
+No native networking code runs here yet: the C binding with its fake clock
+and port, and the N01 and N02 fixtures, are the remaining parts of N05.
 
 ## Hardware gates
 
