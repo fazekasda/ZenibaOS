@@ -21,7 +21,8 @@
 # crateCheck: the opt-in net_native crate and the C/Rust ABI layout
 #            (N04c): host tests, an Arm release build and the layout
 #            probes in test/abi. No image links that archive.
-# hostTests: the fixtures in test/native on their own unix port (N05).
+# hostTests: the fixtures in test/native on their own unix port (N05),
+#            built with the fake clock and port and the sanitizers.
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
@@ -238,7 +239,12 @@ let
         nativeBuildInputs = [ pkgs.python3 ];
         src = fs.toSource {
           root = ./test/native;
-          fileset = fs.difference ./test/native ./test/native/unix-variant;
+          fileset = fs.difference ./test/native (
+            fs.unions [
+              ./test/native/unix-variant
+              ./test/native/usermod
+            ]
+          );
         };
       }
       ''
@@ -248,7 +254,8 @@ let
         cat test-log
         [ "$status" -eq 0 ]
         grep -qx 'ok   fixture smoke (status 0)' test-log
-        test "$(grep -c '^ok   mutant ' test-log)" -eq 3
+        grep -qx 'ok   fixture fake (status 0)' test-log
+        test "$(grep -c '^ok   mutant ' test-log)" -eq 8
         grep -qx 'netnative host tests: ok' test-log
         mkdir "$out"
         cp test-log "$out/"

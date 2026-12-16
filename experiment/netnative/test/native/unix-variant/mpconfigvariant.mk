@@ -10,3 +10,11 @@ MICROPY_PY_SSL = 0
 MICROPY_PY_SOCKET = 0
 MICROPY_PY_THREAD = 0
 MICROPY_USE_READLINE = 0
+
+# N05b: the native fakes and bindings run under AddressSanitizer and
+# UndefinedBehaviorSanitizer, as MicroPython's own CI builds them. UBSan
+# does not recover, so the first report ends the run. MP_ASAN and MP_UBSAN
+# tell the port the sanitizers are on, as in tools/ci.sh.
+CFLAGS_EXTRA += -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-sanitize=nonnull-attribute \
+	--param asan-use-after-return=0 -fno-omit-frame-pointer -DMP_ASAN=1 -DMP_UBSAN=1
+LDFLAGS_EXTRA += -fsanitize=address,undefined --param asan-use-after-return=0

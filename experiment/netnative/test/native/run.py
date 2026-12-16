@@ -10,7 +10,7 @@ without the port's default module directories.
 
 A fixture passes if it exits with status 0 and its last line is
 "<name>: ok". Each mutant edits a copy of its fixture and must fail with
-exactly the result its table row names. A mutant that passes, or fails in
+the exit status and an output line its table row names. A mutant that passes, or fails in
 another way, fails the suite. Exit status 0 only if everything passes.
 
 --jobs runs that many fixtures and mutants at once; the results are printed
@@ -27,9 +27,18 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 TIMEOUT_S = 60
 
-FIXTURES = ("smoke",)
+FIXTURES = ("smoke", "fake")
 
-# label, fixture, [(old, new), ...], exit status, a line the output must have
+START = "nf.reset()  # start\n"
+
+
+def plant(defect):
+    """Plants defect `defect` of netfake.h in the fake right after the reset."""
+    return [(START, START + "nf.defect(%d)\n" % defect)]
+
+
+# label, fixture, [(old, new), ...], exit status, text a line of the output
+# must contain
 MUTANTS = (
     ("broken assertion", "smoke",
      [('== "zeniba-netnative"', '== "another-port"')],
@@ -41,7 +50,24 @@ MUTANTS = (
     ("fixture stops early", "smoke",
      [('finish("smoke")\n', "")],
      0, "ok   no V1 module zeniba_wifi"),
+    # A fake that misbehaves must be caught: each row plants one defect of
+    # netfake.h into the C fake itself.
+    ("fake clock saturates", "fake", plant(1), 1, "FAIL advance wraps at 2^32"),
+    ("fake read loses a byte", "fake", plant(2), 1, "FAIL device reads in order"),
+    ("fake write overcounts", "fake", plant(3), 1, "FAIL write into a full ring is partial"),
+    # The sanitizers stop these two before the fixture can look.
+    ("fake ring overrun", "fake", plant(4), 1, "ERROR: AddressSanitizer: global-buffer-overflow"),
+    ("fake undefined shift", "fake", plant(5), 1, "runtime error: shift exponent 32"),
 )
+
+# The port is built with AddressSanitizer and UndefinedBehaviorSanitizer.
+# MicroPython frees nothing at exit, so leak checks stay off. Any report
+# ends the run with status 1.
+ENV = {
+    "MICROPYPATH": "",
+    "ASAN_OPTIONS": "detect_leaks=0:exitcode=1",
+    "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1",
+}
 
 
 def run(upy, fixture, edits=()):
@@ -60,7 +86,7 @@ def run(upy, fixture, edits=()):
         with open(path, "w") as f:
             f.write(text)
         try:
-            p = subprocess.run([upy, path], cwd=work, env={"MICROPYPATH": ""}, stdin=subprocess.DEVNULL,
+            p = subprocess.run([upy, path], cwd=work, env=ENV, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TIMEOUT_S)
         except subprocess.TimeoutExpired as e:
             return False, None, (e.stdout or b"").decode(errors="replace") + "timeout\n"
@@ -77,7 +103,7 @@ def fixture_run(upy, name):
 
 def mutant_run(upy, label, fixture, edits, want_status, want_line):
     passed, status, out = run(upy, fixture, edits)
-    if not passed and status == want_status and want_line in out.splitlines():
+    if not passed and status == want_status and any(want_line in line for line in out.splitlines()):
         return True, "ok   mutant %s: %s fails (status %s, %r)" % (label, fixture, status, want_line)
     return False, "%sFAIL mutant %s: %s %s (status %s), expected status %s and %r" % (
         out, label, fixture, "passed" if passed else "failed differently", status, want_status, want_line)
