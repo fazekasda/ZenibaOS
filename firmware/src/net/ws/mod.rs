@@ -3,3 +3,4 @@
 //! objects.
 
 pub mod frame;
+pub mod output;
