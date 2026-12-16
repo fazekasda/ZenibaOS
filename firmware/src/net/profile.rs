@@ -13,6 +13,12 @@
 //! `Builder::refuse_network`:
 //!
 //! - the size, and whether the bytes are one JSON object;
+//! - whether every string is one MicroPython can hold: after its escapes are
+//!   resolved, each lead byte is followed by its number of continuation bytes
+//!   (see `chars`). If one is not, V1's `json.loads` raises, so the reason is
+//!   `Malformed::NotJson`. This covers the whole of every string in the file:
+//!   field names, unknown fields, values that a later field replaces, and
+//!   strings too long for their field;
 //! - unknown fields, at the top level and in a network;
 //! - whether `networks` is a list and each entry an object. A missing
 //!   `networks` is an empty list, a null one is not a list;
@@ -56,8 +62,9 @@ pub enum NetworkProblem {
     NotObject,
     /// The entry has a field other than `ssid` and `key`. Reported by the codec.
     UnknownField,
-    /// The SSID is missing, null or another JSON type, or its bytes are not a
-    /// MicroPython string.
+    /// The SSID is missing, null or another JSON type. For a string whose bytes
+    /// MicroPython refuses, the codec reports `Malformed::NotJson` instead.
+    /// `Ssid::new` gives this problem for such bytes only as a fallback.
     SsidNotString,
     /// The SSID is not 1 to 32 bytes long.
     SsidLength,
@@ -65,7 +72,9 @@ pub enum NetworkProblem {
     SsidControl,
     /// The key is null or another JSON type.
     KeyNotString,
-    /// The key is neither empty, a passphrase nor a raw PSK.
+    /// The key is neither empty, a passphrase nor a raw PSK. `Key::new` also
+    /// gives this for bytes that MicroPython refuses, as a fallback like the one
+    /// of `SsidNotString`.
     KeyForm,
     /// The SSID is the one of an earlier network.
     Repeated,
@@ -94,7 +103,8 @@ impl fmt::Display for NetworkProblem {
 pub enum Malformed {
     /// More than `MAX_BYTES`. Reported by the codec.
     TooLarge,
-    /// Reported by the codec.
+    /// Not JSON, or a string somewhere in the file has bytes that are not a
+    /// MicroPython string. Reported by the codec.
     NotJson,
     /// Reported by the codec.
     NotObject,
@@ -185,6 +195,9 @@ impl<const N: usize> Drop for Text<N> {
 /// string, and `str` would be too strict here. An overlong form has the value
 /// it encodes, so it neither hides a control character nor counts as more than
 /// one character.
+///
+/// The codec refuses the whole file for a string that gives `None` here, so in
+/// this module `None` is only a fallback for other callers.
 fn chars(bytes: &[u8], mut each: impl FnMut(u32)) -> Option<usize> {
     let mut count = 0;
     let mut rest = bytes.iter();
@@ -353,7 +366,9 @@ pub enum Value<'a> {
     Missing,
     /// Allowed for `selected`.
     Null,
-    /// A string, with its escapes resolved as MicroPython does.
+    /// A string, with its escapes resolved as MicroPython does. The codec has
+    /// checked that MicroPython accepts its bytes, and reported
+    /// `Malformed::NotJson` if not.
     Text(&'a [u8]),
     /// Any other JSON type.
     Other,
@@ -797,8 +812,15 @@ mod tests {
         for ssid in [&b"\xc0\x80"[..], b"\xe0\x80\x80", b"\xc1\xbf"] {
             assert_eq!(Ssid::new(ssid).err(), Some(NetworkProblem::SsidControl));
         }
+    }
+
+    /// V1 rule: `json.loads` raises for a string that MicroPython refuses, in
+    /// any place, and the reason is "not JSON". The codec reports that. It wins
+    /// over what this module finds in the same bytes, reported before or after.
+    #[test]
+    fn strings_micropython_refuses_are_not_json() {
         // Stray, missing and replaced continuation bytes, and bad lead bytes.
-        for ssid in [
+        for bytes in [
             &b"\x80"[..],
             b"a\xc3",
             b"\xe2\x82",
@@ -806,7 +828,32 @@ mod tests {
             b"\xf8\x80\x80\x80\x80",
             b"\xff",
         ] {
-            assert_eq!(Ssid::new(ssid).err(), Some(NetworkProblem::SsidNotString));
+            assert_eq!(chars(bytes, |_| ()), None);
+            for (ssid, key, selected) in [
+                (bytes, KEY_A, Null),
+                (NAME_A, bytes, Null),
+                (NAME_A, KEY_A, text(bytes)),
+            ] {
+                for codec_first in [true, false] {
+                    let mut builder = Builder::new();
+                    if codec_first {
+                        builder.refuse(Malformed::NotJson);
+                    }
+                    builder.network(text(ssid), text(key));
+                    if !codec_first {
+                        builder.refuse(Malformed::NotJson);
+                    }
+                    assert_eq!(
+                        builder.finish(Some(VERSION), selected).err(),
+                        Some(Malformed::NotJson)
+                    );
+                }
+            }
+            // Not V1 reasons: the fallback for a caller that skips the check
+            // still makes no SSID and no key of these bytes.
+            assert_eq!(Ssid::new(bytes).err(), Some(NetworkProblem::SsidNotString));
+            let key = [bytes, b"xxxxxxxx"].concat();
+            assert_eq!(Key::new(&key).err(), Some(NetworkProblem::KeyForm));
         }
     }
 
@@ -837,7 +884,6 @@ mod tests {
             overlong_a.repeat(7),
             overlong_a.repeat(64),
             b"\xc0\x80xxxxxxx".to_vec(),
-            b"\xc3xxxxxxxx".to_vec(),
         ] {
             assert_eq!(Key::new(&key).err(), Some(NetworkProblem::KeyForm));
         }
