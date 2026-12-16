@@ -156,13 +156,15 @@
               ;
           };
           # Task N03. The V1 candidate renamed for the native networking
-          # experiment: the image, its audit, the image ABI check and the
-          # crate check (N04c). No netnative code is frozen yet.
+          # experiment: the image, its audit, the image ABI check, the crate
+          # check (N04c) and the host tests (N05). No netnative code is
+          # frozen yet.
           netnative = import ./experiment/netnative {
             inherit
               pkgs
               rust
               candidate
+              reference
               ;
           };
         in
@@ -320,6 +322,8 @@
           netnative-abi = netnative.abiCheck;
           # Task N04c. The net_native crate and the C/Rust ABI layout.
           netnative-crate = netnative.crateCheck;
+          # Task N05. The native networking fixtures on their own unix port.
+          netnative-host-tests = netnative.hostTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =
