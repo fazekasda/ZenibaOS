@@ -15,7 +15,8 @@
 #   netcfgControl   netcfg without the patch
 #   shell           packages plus the S06 patch, the S05 _zeniba_disk and the
 #                   Rust supervisor (U01 to U05); the only one that needs rust
-#   netnative       no sockets, TLS or threads, for the native
+#   netnative       no sockets, TLS or threads, with the N05b fake clock
+#                   and port and AddressSanitizer and UBSan, for the native
 #                   networking host tests only (N05)
 {
   pkgs,
@@ -151,6 +152,8 @@ in
   netnative = mkPort {
     name = "netnative";
     variant = ./netnative/test/native/unix-variant;
+    modules = ./netnative/test/native/usermod;
+    userModules = "$PWD/experiment/netnative/test/native/usermod";
   };
   shell = mkPort {
     name = "shell";

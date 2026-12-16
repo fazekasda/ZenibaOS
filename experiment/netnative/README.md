@@ -85,7 +85,11 @@ The probes cover only what they list. A new record or constant in
 The `netnative-host-tests` check runs `test/native/run.py` on the
 `netnative` entry of [`experiment/unix-ports.nix`](../unix-ports.nix). No
 other check uses that port, so a change to its variant leaves the V1 checks
-alone. It has no socket, TLS or thread module. To run the suite alone:
+alone. It has no socket, TLS or thread module. It links the `_netfake` C
+module from `test/native/usermod/netfake` and is built with
+AddressSanitizer and UndefinedBehaviorSanitizer, so a memory error or
+undefined behaviour in native code ends the run with status 1. To run the
+suite alone:
 
 ```sh
 port=$(nix build --no-link --print-out-paths --impure --expr '
@@ -105,9 +109,21 @@ each assertion and `finish()` last, and add its name to `FIXTURES` and at
 least one row to `MUTANTS` in `run.py`. Then update the expected names and
 mutant count in `hostTests` in `default.nix`.
 
-So far `smoke.py` is the only fixture. It checks the port and its isolation.
-No native networking code runs here yet: the C binding with its fake clock
-and port, and the N01 and N02 fixtures, are the remaining parts of N05.
+Two fixtures run so far:
+
+- `smoke.py` checks the port and its isolation.
+- `fake.py` checks the fake clock and port in `netfake.c` (N05b). The clock
+  is a u32 millisecond counter that moves only when a test advances or sets
+  it, and wraps at 2^32. The port is two 64-byte rings: the device writes
+  and reads, the test plays the peer. A full ring accepts a partial write,
+  and `fail_next(err)` makes the next device operation raise `OSError(err)`.
+  `netfake.c` has no MicroPython dependency, so later C rows can link it.
+
+Five mutants plant a defect into the C fake itself through
+`_netfake.defect(n)`: a saturating clock, a lost byte and an overcounted
+write fail fixture checks; a write past the ring buffer and an undefined
+shift are stopped by the sanitizers. Registering the N01 and N02 fixtures is
+the remaining part of N05 (N05c).
 
 ## Hardware gates
 
