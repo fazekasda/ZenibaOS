@@ -174,4 +174,8 @@ zn_status_t zn_queue_take(zn_queue_t *q, zn_queue_item_t *item);
 // Frees the bytes of a command item. Outside the lock.
 void zn_queue_done(zn_queue_t *q, zn_queue_item_t *item);
 
+// Descriptors in use, reserved or published. A measurement only: it may be
+// stale as soon as it returns. Takes the lock.
+unsigned zn_queue_used(zn_queue_t *q);
+
 #endif // ZENIBA_NET_QUEUE_H
