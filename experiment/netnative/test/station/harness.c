@@ -1,0 +1,1030 @@
+/* N22: the station adapter (firmware/net/station.c) on the host.
+ *
+ * station.c is compiled unchanged against the pinned cyw43.h and lwIP
+ * headers and linked with the unmodified pinned lwIP core, DHCP client and
+ * DNS included. The harness supplies three fakes:
+ *
+ *   lock     CYW43_THREAD_ENTER and EXIT count a depth. lwIP's
+ *            LWIP_ASSERT_CORE_LOCKED and the fake cyw43_tcpip_link_status
+ *            count a violation when the depth is 0; every fake cyw43_wifi_*
+ *            call counts one when it is not 0, because the real calls take
+ *            the lock themselves.
+ *   driver   the cyw43_wifi_* calls station.c makes. cyw43_wifi_set_up adds
+ *            the station netif and starts DHCP as cyw43_cb_tcpip_init does,
+ *            and resets power management to CYW43_DEFAULT_PM when it powers
+ *            the radio, as the driver does. Each call is logged in order.
+ *            Link events (associate, drop) run under the lock, as PendSV
+ *            does, and call netif_set_link_up or _down.
+ *   network  an IP-layer netif whose output goes to a queue, and a DHCP
+ *            server that answers DISCOVER with OFFER and REQUEST with ACK
+ *            or NAK, so lwIP binds real leases.
+ *
+ * Each case prints "ok   <name>" or "FAIL <name>: <reason>". The run ends
+ * with "station host tests: ok" when all passed. run.sh also builds mutants
+ * of station.c and requires the named case to fail each one.
+ */
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "station.h"
+
+#include "lwip/dhcp.h"
+#include "lwip/dns.h"
+#include "lwip/init.h"
+#include "lwip/ip4.h"
+#include "lwip/netif.h"
+#include "lwip/pbuf.h"
+#include "lwip/prot/dhcp.h"
+#include "lwip/timeouts.h"
+
+static int failures;
+static const char *current;
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            printf("FAIL %s: %s (line %d)\n", current, #cond, __LINE__);     \
+            failures++;                                                      \
+            return;                                                          \
+        }                                                                    \
+    } while (0)
+
+/* ---- clock and random numbers ------------------------------------------- */
+
+static uint32_t now_ms;
+static uint32_t rand_state;
+
+u32_t sys_now(void) {
+    return now_ms;
+}
+
+unsigned int harness_rand(void) {
+    rand_state = rand_state * 1103515245u + 12345u;
+    return rand_state >> 8;
+}
+
+/* ---- fake port lock ------------------------------------------------------ */
+
+static int lock_depth;
+static int lock_max_depth;
+static int violations;
+static const char *last_violation = "";
+
+void harness_lock_enter(void) {
+    lock_depth++;
+    if (lock_depth > lock_max_depth) {
+        lock_max_depth = lock_depth;
+    }
+}
+
+void harness_lock_exit(void) {
+    if (lock_depth == 0) {
+        violations++;
+        last_violation = "exit without enter";
+        return;
+    }
+    lock_depth--;
+}
+
+void harness_core_locked(void) {
+    if (lock_depth == 0) {
+        violations++;
+        last_violation = "lwIP entered without the port lock";
+    }
+}
+
+/* Every station.c call returns with the lock released and no violation. */
+#define CLEAN() CHECK(lock_depth == 0 && violations == 0)
+
+/* ---- fake CYW43 driver --------------------------------------------------- */
+
+cyw43_t cyw43_state;
+
+#define LOG_MAX 32
+static struct {
+    int link;            /* what cyw43_wifi_link_status reports */
+    bool power_fail;     /* set_up cannot power the radio */
+    bool powered;
+    uint32_t pm;         /* the power management value the radio has */
+    uint32_t pm_at_join; /* the value it had when a join started */
+    int pm_ret, join_ret, leave_ret, rssi_ret, bssid_ret;
+    int32_t rssi;
+    uint8_t mac[6], bssid[6];
+    size_t key_length;
+    uint32_t auth;
+    int calls;
+    const char *log[LOG_MAX];
+} drv;
+
+static void driver_entry(const char *name) {
+    if (lock_depth != 0) {
+        violations++;
+        last_violation = "driver called with the port lock held";
+    }
+    if (drv.calls < LOG_MAX) {
+        drv.log[drv.calls] = name;
+    }
+    drv.calls++;
+}
+
+static const char *logged(int i) {
+    return i < drv.calls && i < LOG_MAX ? drv.log[i] : "";
+}
+
+/* ---- the wire ------------------------------------------------------------ */
+
+#define WIRE_MAX 16
+#define FRAME_MAX 600
+static struct {
+    uint8_t data[FRAME_MAX];
+    uint16_t len;
+} wire[WIRE_MAX];
+static int wire_n;
+
+static err_t fake_output(struct netif *n, struct pbuf *p, const ip4_addr_t *dst) {
+    (void)n;
+    (void)dst;
+    if (wire_n < WIRE_MAX && p->tot_len <= FRAME_MAX) {
+        wire[wire_n].len = pbuf_copy_partial(p, wire[wire_n].data, p->tot_len, 0);
+        wire_n++;
+    }
+    return ERR_OK;
+}
+
+static err_t fake_netif_init(struct netif *n) {
+    n->output = fake_output;
+    n->mtu = 1500;
+    n->hwaddr_len = 6;
+    memcpy(n->hwaddr, drv.mac, 6);
+    n->flags = NETIF_FLAG_BROADCAST;
+    return ERR_OK;
+}
+
+void cyw43_wifi_set_up(cyw43_t *self, int itf, bool up, uint32_t country) {
+    (void)country;
+    driver_entry("set_up");
+    harness_lock_enter();
+    if (up && itf == CYW43_ITF_STA) {
+        if (self->itf_state == 0) {
+            if (drv.power_fail) {
+                harness_lock_exit();
+                return;
+            }
+            drv.powered = true;
+            drv.pm = CYW43_DEFAULT_PM;
+        }
+        if ((self->itf_state & (1u << itf)) == 0) {
+            /* cyw43_cb_tcpip_init for the station interface. */
+            struct netif *n = &self->netif[itf];
+            ip4_addr_t addr, mask, gw;
+            ip_addr_t dns;
+            ip4_addr_set_u32(&addr, 0);
+            ip4_addr_set_u32(&mask, PP_HTONL(CYW43_DEFAULT_IP_MASK));
+            ip4_addr_set_u32(&gw, PP_HTONL(CYW43_DEFAULT_IP_STA_GATEWAY));
+            ip_addr_set_ip4_u32(&dns, PP_HTONL(CYW43_DEFAULT_IP_DNS));
+            netif_add(n, &addr, &mask, &gw, self, fake_netif_init, ip4_input);
+            netif_set_default(n);
+            netif_set_up(n);
+            dns_setserver(0, &dns);
+            dhcp_set_struct(n, &self->dhcp_client);
+            dhcp_start(n);
+            self->itf_state |= 1u << itf;
+        }
+    }
+    harness_lock_exit();
+}
+
+int cyw43_wifi_pm(cyw43_t *self, uint32_t pm) {
+    driver_entry("pm");
+    if (self->itf_state == 0) {
+        return -CYW43_EPERM;
+    }
+    if (drv.pm_ret != 0) {
+        return drv.pm_ret;
+    }
+    drv.pm = pm;
+    return 0;
+}
+
+int cyw43_wifi_join(cyw43_t *self, size_t ssid_len, const uint8_t *ssid, size_t key_len,
+    const uint8_t *key, uint32_t auth_type, const uint8_t *bssid, uint32_t channel) {
+    (void)ssid_len;
+    (void)ssid;
+    (void)key;
+    (void)bssid;
+    (void)channel;
+    driver_entry("join");
+    if (((self->itf_state >> CYW43_ITF_STA) & 1u) == 0) {
+        return -CYW43_EPERM;
+    }
+    if (drv.join_ret != 0) {
+        return drv.join_ret;
+    }
+    drv.key_length = key_len;
+    drv.auth = auth_type;
+    drv.pm_at_join = drv.pm;
+    drv.link = CYW43_LINK_JOIN;
+    return 0;
+}
+
+int cyw43_wifi_leave(cyw43_t *self, int itf) {
+    (void)self;
+    (void)itf;
+    driver_entry("leave");
+    drv.link = CYW43_LINK_DOWN;
+    return drv.leave_ret;
+}
+
+int cyw43_wifi_get_rssi(cyw43_t *self, int32_t *rssi) {
+    (void)self;
+    driver_entry("rssi");
+    if (drv.rssi_ret != 0) {
+        return drv.rssi_ret;
+    }
+    *rssi = drv.rssi;
+    return 0;
+}
+
+int cyw43_wifi_get_bssid(cyw43_t *self, uint8_t bssid[6]) {
+    (void)self;
+    driver_entry("bssid");
+    if (drv.bssid_ret != 0) {
+        return drv.bssid_ret;
+    }
+    memcpy(bssid, drv.bssid, 6);
+    return 0;
+}
+
+int cyw43_wifi_get_mac(cyw43_t *self, int itf, uint8_t mac[6]) {
+    (void)self;
+    (void)itf;
+    driver_entry("mac");
+    memcpy(mac, drv.mac, 6);
+    return 0;
+}
+
+/* The pinned cyw43_lwip.c function, line for line for IPv4, with the lock
+ * check: it reads the netif without taking the lock. */
+int cyw43_tcpip_link_status(cyw43_t *self, int itf) {
+    if (lock_depth == 0) {
+        violations++;
+        last_violation = "link status read without the port lock";
+    }
+    struct netif *netif = &self->netif[itf];
+    if ((netif->flags & (NETIF_FLAG_UP | NETIF_FLAG_LINK_UP)) == (NETIF_FLAG_UP | NETIF_FLAG_LINK_UP)) {
+        if (ip_2_ip4(&netif->ip_addr)->addr != 0) {
+            return CYW43_LINK_UP;
+        }
+        return CYW43_LINK_NOIP;
+    }
+    return drv.link;
+}
+
+/* Link events from the driver's event handler, which runs under the lock. */
+static void radio_associate(void) {
+    harness_lock_enter();
+    netif_set_link_up(&cyw43_state.netif[CYW43_ITF_STA]);
+    harness_lock_exit();
+}
+
+static void radio_drop(int link) {
+    harness_lock_enter();
+    netif_set_link_down(&cyw43_state.netif[CYW43_ITF_STA]);
+    drv.link = link;
+    harness_lock_exit();
+}
+
+/* ---- DHCP server --------------------------------------------------------- */
+
+static struct {
+    uint32_t server, mask, gateway, dns; /* host order */
+    uint32_t offer;                      /* address to offer and ack */
+    bool nak;                            /* NAK every REQUEST */
+    int offers, acks, naks;
+} srv;
+
+static void set_network(int which) {
+    uint32_t base = which == 1 ? 0x0a000000u : 0xc0a85800u; /* 10.0.0.0, 192.168.88.0 */
+    srv.server = base | 1u;
+    srv.mask = 0xffffff00u;
+    srv.gateway = base | 1u;
+    srv.dns = base | 53u;
+    srv.offer = base | 100u;
+    srv.nak = false;
+}
+
+static void put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static uint32_t get32(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static uint16_t ip_checksum(const uint8_t *p, int len) {
+    uint32_t sum = 0;
+    for (int i = 0; i < len; i += 2) {
+        sum += (uint32_t)p[i] << 8 | p[i + 1];
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xffffu) + (sum >> 16);
+    }
+    return (uint16_t)~sum;
+}
+
+/* Builds the reply to one client message and delivers it to lwIP. */
+static void reply(const uint8_t *req, int type) {
+    static uint8_t f[20 + 8 + 300];
+    memset(f, 0, sizeof(f));
+    uint8_t *b = f + 28;
+    b[0] = 2; /* BOOTREPLY */
+    b[1] = 1;
+    b[2] = 6;
+    memcpy(b + 4, req + 4, 4);    /* xid */
+    memcpy(b + 10, req + 10, 2);  /* flags */
+    if (type != DHCP_NAK) {
+        put32(b + 16, srv.offer); /* yiaddr */
+    }
+    memcpy(b + 28, req + 28, 16); /* chaddr */
+    uint8_t *o = b + 236;
+    put32(o, 0x63825363u);
+    o += 4;
+    *o++ = DHCP_OPTION_MESSAGE_TYPE;
+    *o++ = 1;
+    *o++ = (uint8_t)type;
+    *o++ = DHCP_OPTION_SERVER_ID;
+    *o++ = 4;
+    put32(o, srv.server);
+    o += 4;
+    if (type != DHCP_NAK) {
+        *o++ = DHCP_OPTION_LEASE_TIME;
+        *o++ = 4;
+        put32(o, 3600);
+        o += 4;
+        *o++ = DHCP_OPTION_SUBNET_MASK;
+        *o++ = 4;
+        put32(o, srv.mask);
+        o += 4;
+        *o++ = DHCP_OPTION_ROUTER;
+        *o++ = 4;
+        put32(o, srv.gateway);
+        o += 4;
+        *o++ = DHCP_OPTION_DNS_SERVER;
+        *o++ = 4;
+        put32(o, srv.dns);
+        o += 4;
+    }
+    *o++ = DHCP_OPTION_END;
+    int len = (int)sizeof(f);
+    f[0] = 0x45;
+    f[2] = (uint8_t)(len >> 8);
+    f[3] = (uint8_t)len;
+    f[8] = 64;
+    f[9] = 17;
+    put32(f + 12, srv.server);
+    put32(f + 16, 0xffffffffu);
+    uint16_t c = ip_checksum(f, 20);
+    f[10] = (uint8_t)(c >> 8);
+    f[11] = (uint8_t)c;
+    f[20] = 0;
+    f[21] = 67;
+    f[22] = 0;
+    f[23] = 68;
+    f[24] = (uint8_t)((len - 20) >> 8);
+    f[25] = (uint8_t)(len - 20); /* UDP checksum 0: none, valid for IPv4 */
+
+    harness_lock_enter();
+    struct netif *n = &cyw43_state.netif[CYW43_ITF_STA];
+    struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_RAM);
+    if (p != NULL) {
+        pbuf_take(p, f, (u16_t)len);
+        if (n->input(p, n) != ERR_OK) {
+            pbuf_free(p);
+        }
+    }
+    harness_lock_exit();
+}
+
+/* Answers every DHCP message on the wire. Replies can make lwIP send the
+ * next message, so it repeats until the wire stays empty. */
+static void serve(void) {
+    static uint8_t frames[WIRE_MAX][FRAME_MAX];
+    static int lens[WIRE_MAX];
+    for (int round = 0; round < 8 && wire_n > 0; round++) {
+        int n = wire_n;
+        for (int i = 0; i < n; i++) {
+            memcpy(frames[i], wire[i].data, wire[i].len);
+            lens[i] = wire[i].len;
+        }
+        wire_n = 0;
+        for (int i = 0; i < n; i++) {
+            const uint8_t *f = frames[i];
+            int len = lens[i];
+            if (len < 28 + 240 || f[9] != 17 || f[23] != 67) {
+                continue;
+            }
+            const uint8_t *req = f + 28;
+            int end = len - 28;
+            int type = 0;
+            for (int at = 240; at + 2 < end;) {
+                uint8_t code = req[at];
+                if (code == DHCP_OPTION_END) {
+                    break;
+                }
+                if (code == DHCP_OPTION_PAD) {
+                    at++;
+                    continue;
+                }
+                if (code == DHCP_OPTION_MESSAGE_TYPE) {
+                    type = req[at + 2];
+                }
+                at += 2 + req[at + 1];
+            }
+            if (type == DHCP_DISCOVER) {
+                srv.offers++;
+                reply(req, DHCP_OFFER);
+            } else if (type == DHCP_REQUEST) {
+                if (srv.nak) {
+                    srv.naks++;
+                    reply(req, DHCP_NAK);
+                } else {
+                    srv.acks++;
+                    reply(req, DHCP_ACK);
+                }
+            }
+        }
+    }
+}
+
+static void renew(void) {
+    harness_lock_enter();
+    dhcp_renew(&cyw43_state.netif[CYW43_ITF_STA]);
+    harness_lock_exit();
+}
+
+/* ---- case setup ---------------------------------------------------------- */
+
+static zn_station_t st;
+static zn_link_snapshot_t snap;
+
+static const uint8_t SSID1[] = "harness-one";
+static const uint8_t SSID2[] = "harness-two";
+static const uint8_t KEY[] = "correct horse battery";
+
+static zn_station_config_t config(int which) {
+    zn_station_config_t c;
+    memset(&c, 0, sizeof(c));
+    c.ssid = which == 1 ? SSID1 : SSID2;
+    c.ssid_length = sizeof(SSID1) - 1;
+    c.key = KEY;
+    c.key_length = sizeof(KEY) - 1;
+    c.country = 0x5858; /* "XX" */
+    return c;
+}
+
+static void reset(const char *name) {
+    current = name;
+    harness_lock_enter();
+    if (cyw43_state.itf_state & (1u << CYW43_ITF_STA)) {
+        struct netif *n = &cyw43_state.netif[CYW43_ITF_STA];
+        dhcp_release_and_stop(n);
+        netif_remove(n);
+    }
+    harness_lock_exit();
+    memset(&cyw43_state, 0, sizeof(cyw43_state));
+    memset(&drv, 0, sizeof(drv));
+    static const uint8_t mac[6] = {0x28, 0xcd, 0xc1, 0x00, 0x00, 0x01};
+    static const uint8_t bssid[6] = {0x02, 0x00, 0x00, 0xaa, 0xbb, 0xcc};
+    memcpy(drv.mac, mac, 6);
+    memcpy(drv.bssid, bssid, 6);
+    drv.rssi = -55;
+    wire_n = 0;
+    memset(&srv, 0, sizeof(srv));
+    set_network(1);
+    lock_depth = 0;
+    lock_max_depth = 0;
+    violations = 0;
+    rand_state = 1;
+    zn_station_init(&st, &cyw43_state);
+    memset(&snap, 0, sizeof(snap));
+}
+
+static zn_station_observation_t observe(void) {
+    return zn_station_observe(&st, &snap);
+}
+
+static uint32_t snap_address(void) {
+    return get32(snap.address);
+}
+
+static void pass(void) {
+    printf("ok   %s\n", current);
+}
+
+/* Joins network `which` and brings it up with the server's lease. */
+static int bring_up(int which) {
+    set_network(which);
+    zn_station_config_t c = config(which);
+    if (zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) != 0) {
+        return 0;
+    }
+    radio_associate();
+    serve();
+    return observe().reading == ZN_STATION_UP;
+}
+
+/* ---- cases ---------------------------------------------------------------- */
+
+static void case_power_before_association(void) {
+    reset("power before association");
+    zn_station_config_t c = config(1);
+
+    /* Default policy: off. set_up resets it to the driver default; the
+     * adapter must apply NONE after set_up and before join. */
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == 0);
+    CLEAN();
+    CHECK(drv.calls == 3);
+    CHECK(strcmp(logged(0), "set_up") == 0);
+    CHECK(strcmp(logged(1), "pm") == 0);
+    CHECK(strcmp(logged(2), "join") == 0);
+    CHECK(drv.pm_at_join == CYW43_NONE_PM);
+    CHECK(drv.auth == CYW43_AUTH_WPA2_MIXED_PSK);
+    observe();
+    CLEAN();
+    CHECK(snap.valid & ZN_LINK_HAS_POWER_SAVE);
+    CHECK(snap.power_save == 0);
+
+    /* Applied at once while the interface is up. */
+    drv.calls = 0;
+    CHECK(zn_station_set_power_save(&st, true) == 0);
+    CLEAN();
+    CHECK(drv.calls == 1 && strcmp(logged(0), "pm") == 0);
+    CHECK(drv.pm == CYW43_AGGRESSIVE_PM);
+    observe();
+    CHECK(snap.power_save == 1 && (snap.valid & ZN_LINK_HAS_POWER_SAVE));
+
+    /* Before the radio is on: no driver call, applied by the join. */
+    reset("power before association");
+    CHECK(zn_station_set_power_save(&st, true) == 0);
+    CLEAN();
+    CHECK(drv.calls == 0);
+    observe();
+    CHECK(snap.power_save == 1 && !(snap.valid & ZN_LINK_HAS_POWER_SAVE));
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == 0);
+    CLEAN();
+    CHECK(drv.pm_at_join == CYW43_AGGRESSIVE_PM);
+
+    /* A refused policy does not stop the join (V1), but is not confirmed. */
+    reset("power before association");
+    drv.pm_ret = -CYW43_EIO;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == 0);
+    CLEAN();
+    CHECK(strcmp(logged(2), "join") == 0);
+    CHECK(drv.pm_at_join == CYW43_DEFAULT_PM);
+    observe();
+    CHECK(!(snap.valid & ZN_LINK_HAS_POWER_SAVE));
+    drv.pm_ret = -CYW43_EIO;
+    CHECK(zn_station_set_power_save(&st, false) == -CYW43_EIO);
+    CLEAN();
+
+    /* Open network: empty key. */
+    reset("power before association");
+    c.key = NULL;
+    c.key_length = 0;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == 0);
+    CHECK(drv.auth == CYW43_AUTH_OPEN && drv.key_length == 0);
+    CLEAN();
+    pass();
+}
+
+static void case_first_lease(void) {
+    reset("first join and lease");
+    zn_station_config_t c = config(1);
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == 0);
+    zn_station_observation_t o = observe();
+    CLEAN();
+    CHECK(o.reading == ZN_STATION_JOINING && !o.refused);
+    CHECK(snap.valid & ZN_LINK_HAS_SSID);
+    CHECK(snap.ssid_length == sizeof(SSID1) - 1);
+    CHECK(memcmp(snap.ssid, SSID1, snap.ssid_length) == 0);
+    CHECK(!(snap.valid & ZN_LINK_HAS_ADDRESS));
+    CHECK(snap.dhcp == ZN_LINK_DHCP_CLIENT_PENDING);
+
+    radio_associate();
+    CHECK(wire_n == 1); /* DISCOVER */
+    o = observe();
+    CLEAN();
+    CHECK(o.reading == ZN_STATION_NO_ADDRESS);
+
+    serve();
+    CHECK(srv.offers == 1 && srv.acks == 1);
+    o = observe();
+    CLEAN();
+    CHECK(o.reading == ZN_STATION_UP);
+    CHECK(snap_address() == srv.offer);
+    CHECK(get32(snap.netmask) == srv.mask);
+    CHECK(get32(snap.gateway) == srv.gateway);
+    CHECK(get32(snap.dns) == srv.dns);
+    CHECK(snap.rssi == -55);
+    CHECK(memcmp(snap.mac, drv.mac, 6) == 0);
+    CHECK(memcmp(snap.bssid, drv.bssid, 6) == 0);
+    CHECK(snap.dhcp == ZN_LINK_DHCP_CLIENT_BOUND);
+    CHECK(snap.valid == (ZN_LINK_HAS_MAC | ZN_LINK_HAS_SSID | ZN_LINK_HAS_BSSID |
+        ZN_LINK_HAS_RSSI | ZN_LINK_HAS_ADDRESS | ZN_LINK_HAS_GATEWAY |
+        ZN_LINK_HAS_DNS | ZN_LINK_HAS_POWER_SAVE));
+    CHECK(snap.channel == 0);
+
+    /* Fields that station.rs owns are left alone. */
+    snap.interface_epoch = 7;
+    snap.sequence = 9;
+    snap.mode = ZN_LINK_MODE_STATION;
+    snap.phase = ZN_LINK_PHASE_UP;
+    snap.cause = ZN_LINK_CAUSE_REQUESTED;
+    o = observe();
+    CHECK(snap.interface_epoch == 7 && snap.sequence == 9);
+    CHECK(snap.mode == ZN_LINK_MODE_STATION && snap.phase == ZN_LINK_PHASE_UP);
+    CHECK(snap.cause == ZN_LINK_CAUSE_REQUESTED);
+    CHECK(snap.reserved[0] == 0 && snap.reserved[1] == 0 && snap.reserved[2] == 0);
+    CHECK(o.reading == ZN_STATION_UP);
+
+    /* A NULL snapshot gives the reading only. */
+    CHECK(zn_station_observe(&st, NULL).reading == ZN_STATION_UP);
+    CLEAN();
+    pass();
+}
+
+static void case_stale_got_ip(void) {
+    reset("stale GOT_IP");
+    CHECK(bring_up(1));
+    uint32_t old = srv.offer;
+
+    /* The driver drops the link and joins again by itself. lwIP keeps the
+     * old address and reboots DHCP, so the driver reads LINK_UP. */
+    radio_drop(CYW43_LINK_JOIN);
+    zn_station_observation_t o = observe();
+    CHECK(o.reading == ZN_STATION_JOINING);
+    radio_associate();
+    harness_lock_enter();
+    int raw = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
+    uint32_t held = ip4_addr_get_u32(netif_ip4_addr(&cyw43_state.netif[CYW43_ITF_STA]));
+    harness_lock_exit();
+    CHECK(raw == CYW43_LINK_UP);
+    CHECK(lwip_ntohl(held) == old);
+    o = observe();
+    CLEAN();
+    CHECK(o.reading == ZN_STATION_NO_ADDRESS);
+    CHECK(!(snap.valid & ZN_LINK_HAS_ADDRESS));
+    CHECK(snap.dhcp == ZN_LINK_DHCP_CLIENT_PENDING);
+
+    /* The server confirms: a fresh lease, up again. */
+    serve();
+    o = observe();
+    CLEAN();
+    CHECK(o.reading == ZN_STATION_UP && snap_address() == old);
+
+    /* The same, but the server refuses the old address and offers a new one. */
+    radio_drop(CYW43_LINK_JOIN);
+    observe();
+    radio_associate();
+    srv.nak = true;
+    srv.offer = old + 1;
+    CHECK(observe().reading == ZN_STATION_NO_ADDRESS);
+    serve(); /* NAK, then lwIP discovers; the server NAKs again */
+    srv.nak = false;
+    CHECK(observe().reading != ZN_STATION_UP);
+    for (int i = 0; i < 20 && wire_n == 0; i++) {
+        now_ms += 500;
+        harness_lock_enter();
+        sys_check_timeouts();
+        harness_lock_exit();
+    }
+    serve();
+    o = observe();
+    CLEAN();
+    CHECK(o.reading == ZN_STATION_UP && snap_address() == old + 1);
+    pass();
+}
+
+static void case_down_edge(void) {
+    reset("down edge");
+    CHECK(bring_up(1));
+    radio_drop(CYW43_LINK_DOWN);
+    zn_station_observation_t o = observe();
+    CLEAN();
+    CHECK(o.reading == ZN_STATION_IDLE);
+    CHECK(!(snap.valid & (ZN_LINK_HAS_ADDRESS | ZN_LINK_HAS_RSSI | ZN_LINK_HAS_BSSID |
+        ZN_LINK_HAS_GATEWAY | ZN_LINK_HAS_DNS)));
+    CHECK(snap_address() == 0 && snap.rssi == 0);
+    CHECK(snap.valid & ZN_LINK_HAS_SSID); /* still joined: the driver retries */
+
+    /* Each failure reading the driver can give. */
+    static const struct {
+        int link;
+        int8_t reading;
+    } map[] = {
+        {CYW43_LINK_DOWN, ZN_STATION_IDLE},
+        {CYW43_LINK_JOIN, ZN_STATION_JOINING},
+        {CYW43_LINK_FAIL, ZN_STATION_FAILED},
+        {CYW43_LINK_NONET, ZN_STATION_NOT_FOUND},
+        {CYW43_LINK_BADAUTH, ZN_STATION_REJECTED},
+        {7, ZN_STATION_FAILED},
+        {-9, ZN_STATION_FAILED},
+    };
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        drv.link = map[i].link;
+        CHECK(observe().reading == map[i].reading);
+        CLEAN();
+    }
+
+    /* After the down edge the same address is up again, with no extra
+     * not-up observation. */
+    drv.link = CYW43_LINK_JOIN;
+    radio_associate();
+    serve();
+    CHECK(observe().reading == ZN_STATION_UP);
+    CHECK(observe().reading == ZN_STATION_UP);
+    CLEAN();
+    pass();
+}
+
+static void case_fresh_lease_after_leave(void) {
+    reset("fresh lease after leave");
+    CHECK(bring_up(1));
+    uint32_t old = srv.offer;
+
+    /* Leave: the driver has not reported the link down yet, but the old
+     * address is gone at once. */
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_LEAVE, NULL) == 0);
+    CLEAN();
+    zn_station_observation_t o = observe();
+    CLEAN();
+    CHECK(o.reading != ZN_STATION_UP);
+    CHECK(!(snap.valid & (ZN_LINK_HAS_ADDRESS | ZN_LINK_HAS_SSID)));
+    harness_lock_enter();
+    uint32_t held = ip4_addr_get_u32(netif_ip4_addr(&cyw43_state.netif[CYW43_ITF_STA]));
+    harness_lock_exit();
+    CHECK(held == 0);
+
+    /* Join the second network before the link drops. */
+    set_network(2);
+    zn_station_config_t c = config(2);
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == 0);
+    for (int i = 0; i < 3; i++) {
+        o = observe();
+        CHECK(o.reading != ZN_STATION_UP);
+        CHECK(!(snap.valid & ZN_LINK_HAS_ADDRESS));
+    }
+    radio_drop(CYW43_LINK_JOIN);
+    radio_associate();
+    o = observe();
+    CHECK(o.reading != ZN_STATION_UP);
+    serve();
+    o = observe();
+    CLEAN();
+    CHECK(o.reading == ZN_STATION_UP);
+    CHECK(snap_address() == srv.offer && snap_address() != old);
+    CHECK(memcmp(snap.ssid, SSID2, snap.ssid_length) == 0);
+
+    /* A rejoin leaves first, so the same applies. */
+    uint32_t second = srv.offer;
+    set_network(1);
+    c = config(1);
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) == 0);
+    CLEAN();
+    CHECK(observe().reading != ZN_STATION_UP);
+    radio_drop(CYW43_LINK_JOIN);
+    radio_associate();
+    serve();
+    o = observe();
+    CHECK(o.reading == ZN_STATION_UP && snap_address() == srv.offer && srv.offer != second);
+    CLEAN();
+    pass();
+}
+
+static void case_changed_address(void) {
+    reset("changed address");
+    CHECK(bring_up(1));
+    uint32_t old = srv.offer;
+
+    /* A renewal with the same address stays up. */
+    renew();
+    serve();
+    CHECK(observe().reading == ZN_STATION_UP);
+    CHECK(snap_address() == old);
+
+    /* A renewal that changes the address while the link stays up: one
+     * observation is not up, then up with the new address. */
+    srv.offer = old + 7;
+    renew();
+    serve();
+    zn_station_observation_t o = observe();
+    CLEAN();
+    CHECK(o.reading == ZN_STATION_NO_ADDRESS);
+    CHECK(!(snap.valid & ZN_LINK_HAS_ADDRESS));
+    o = observe();
+    CLEAN();
+    CHECK(o.reading == ZN_STATION_UP && snap_address() == old + 7);
+    CHECK(observe().reading == ZN_STATION_UP);
+    pass();
+}
+
+static void case_driver_refusal(void) {
+    reset("driver refusal");
+    zn_station_config_t c = config(1);
+
+    drv.join_ret = -CYW43_EIO;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == -CYW43_EIO);
+    CLEAN();
+    zn_station_observation_t o = observe();
+    CHECK(o.refused);
+    CHECK(!(snap.valid & ZN_LINK_HAS_SSID));
+    CHECK(!observe().refused); /* reported once */
+
+    /* A refused rejoin: the leave runs, the join is refused. */
+    drv.join_ret = -CYW43_EPERM;
+    drv.calls = 0;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) == -CYW43_EPERM);
+    CLEAN();
+    CHECK(strcmp(logged(0), "leave") == 0);
+    CHECK(observe().refused);
+
+    /* A positive code is still a refusal. */
+    drv.join_ret = 3;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == -3);
+    CHECK(observe().refused);
+
+    /* A refusal then a join that runs: nothing is reported. */
+    drv.join_ret = -CYW43_EIO;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) != 0);
+    drv.join_ret = 0;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == 0);
+    CHECK(!observe().refused);
+
+    /* The radio does not power up: refused, and join is never called. */
+    reset("driver refusal");
+    drv.power_fail = true;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == -CYW43_EPERM);
+    CLEAN();
+    CHECK(drv.calls == 1 && strcmp(logged(0), "set_up") == 0);
+    o = observe();
+    CHECK(o.refused && !(snap.valid & ZN_LINK_HAS_MAC));
+
+    /* Invalid configurations are refused before any driver call. */
+    reset("driver refusal");
+    static uint8_t long_ssid[33];
+    static uint8_t long_key[65];
+    zn_station_config_t bad[5];
+    for (int i = 0; i < 5; i++) {
+        bad[i] = c;
+    }
+    bad[0].ssid_length = 0;
+    bad[1].ssid = long_ssid;
+    bad[1].ssid_length = 33;
+    bad[2].key = long_key;
+    bad[2].key_length = 65;
+    bad[3].ssid = NULL;
+    bad[4].key = NULL;
+    for (int i = 0; i < 5; i++) {
+        CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &bad[i]) == -CYW43_EINVAL);
+        CHECK(observe().refused);
+    }
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, NULL) == -CYW43_EINVAL);
+    CHECK(drv.calls == 0);
+    CLEAN();
+
+    /* The boundaries are accepted: 32-byte SSID, 64-byte key. */
+    zn_station_config_t edge = c;
+    edge.ssid = long_ssid;
+    edge.ssid_length = 32;
+    edge.key = long_key;
+    edge.key_length = 64;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &edge) == 0);
+    o = observe();
+    CHECK(!o.refused && snap.ssid_length == 32);
+
+    /* A failed leave is not an error (V1 ignores it). */
+    drv.leave_ret = -CYW43_EIO;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_LEAVE, NULL) == 0);
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_NONE, NULL) == 0);
+    CHECK(zn_station_run(&st, 99, NULL) == 0);
+    CLEAN();
+    pass();
+}
+
+static void case_rssi_failure(void) {
+    reset("rssi failure");
+    CHECK(bring_up(1));
+    drv.rssi_ret = -CYW43_EIO;
+    drv.rssi = -40;
+    zn_station_observation_t o = observe();
+    CLEAN();
+    CHECK(o.reading == ZN_STATION_UP);
+    CHECK(!(snap.valid & ZN_LINK_HAS_RSSI) && snap.rssi == 0);
+    CHECK(snap.valid & ZN_LINK_HAS_ADDRESS);
+
+    drv.rssi_ret = 0;
+    drv.rssi = -200000; /* does not fit int16 */
+    observe();
+    CHECK(!(snap.valid & ZN_LINK_HAS_RSSI) && snap.rssi == 0);
+    drv.rssi = INT16_MIN;
+    observe();
+    CHECK((snap.valid & ZN_LINK_HAS_RSSI) && snap.rssi == INT16_MIN);
+    drv.rssi = -71;
+    observe();
+    CHECK((snap.valid & ZN_LINK_HAS_RSSI) && snap.rssi == -71);
+
+    drv.bssid_ret = -CYW43_EIO;
+    observe();
+    CHECK(!(snap.valid & ZN_LINK_HAS_BSSID));
+    CHECK(snap.bssid[0] == 0 && snap.bssid[5] == 0);
+    CLEAN();
+    pass();
+}
+
+static void case_lock_ownership(void) {
+    reset("lock ownership");
+    zn_station_config_t c = config(1);
+    /* Every entry point, on success and failure paths. */
+    CHECK(zn_station_set_power_save(&st, true) == 0);
+    CLEAN();
+    observe();
+    CLEAN();
+    CHECK(bring_up(1));
+    CLEAN();
+    drv.rssi_ret = -1;
+    drv.bssid_ret = -1;
+    observe();
+    CLEAN();
+    CHECK(zn_station_set_power_save(&st, false) == 0);
+    CLEAN();
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) == 0);
+    CLEAN();
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_LEAVE, NULL) == 0);
+    CLEAN();
+    drv.join_ret = -1;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) != 0);
+    CLEAN();
+    c.ssid_length = 0;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) != 0);
+    CLEAN();
+    CHECK(lock_max_depth == 1);
+    reset("lock ownership");
+    c = config(1);
+    drv.power_fail = true;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) != 0);
+    CLEAN();
+    /* The adapter takes the lock one level deep and never nests it. */
+    CHECK(lock_max_depth == 1);
+
+    /* The fakes catch both kinds of misuse. */
+    harness_lock_enter();
+    cyw43_wifi_pm(&cyw43_state, CYW43_NONE_PM);
+    harness_lock_exit();
+    CHECK(violations == 1);
+    cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
+    CHECK(violations == 2);
+    violations = 0;
+    pass();
+}
+
+static void case_no_key_copy(void) {
+    reset("no key copy");
+    CHECK(bring_up(1));
+    const uint8_t *p = (const uint8_t *)&st;
+    for (size_t i = 0; i + 4 <= sizeof(st); i++) {
+        CHECK(memcmp(p + i, KEY, 4) != 0);
+    }
+    const uint8_t *s = (const uint8_t *)&snap;
+    for (size_t i = 0; i + 4 <= sizeof(snap); i++) {
+        CHECK(memcmp(s + i, KEY, 4) != 0);
+    }
+    pass();
+}
+
+int main(void) {
+    harness_lock_enter();
+    lwip_init();
+    harness_lock_exit();
+    case_power_before_association();
+    case_first_lease();
+    case_stale_got_ip();
+    case_down_edge();
+    case_fresh_lease_after_leave();
+    case_changed_address();
+    case_driver_refusal();
+    case_rssi_failure();
+    case_lock_ownership();
+    case_no_key_copy();
+    reset("teardown");
+    if (failures == 0) {
+        printf("station host tests: ok\n");
+        return 0;
+    }
+    printf("%d case(s) failed; last lock violation: %s\n", failures, last_violation);
+    return 1;
+}

@@ -25,6 +25,7 @@ experiment stays disabled outside this image.
 | `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
 | `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, the N01 and N02 replays of V1 traces pass, and each mutant fails as expected. |
+| `nix build .#checks.x86_64-linux.netnative-station-tests` | The station adapter `firmware/net/station.c` (N22) against the pinned CYW43 headers and lwIP DHCP client: power before association, stale and fresh leases, down edge, changed address, driver refusal, RSSI failure and lock ownership, plus an Arm compile and mutants. See [`test/station/README.md`](test/station/README.md). |
 
 The image audit (`audit.py`) compares this image with the V1 candidate it
 derives from, without rewriting either image:

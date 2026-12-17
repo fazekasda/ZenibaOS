@@ -330,6 +330,9 @@
           netnative-lwip-tests = netnative.lwipTests;
           # Task N11. The guest to core 0 command queue.
           netnative-queue-tests = netnative.queueTests;
+          # Task N22. The station adapter over the pinned CYW43 headers and
+          # lwIP DHCP client, with a fake driver, lock and DHCP server.
+          netnative-station-tests = netnative.stationTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =

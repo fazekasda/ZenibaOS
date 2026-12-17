@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Station adapter over the pinned CYW43 driver and lwIP DHCP client. Plan row
+// N22; the interface is in station.h.
+//
+// V1 is the contract: Port.join(), leave(), link_up(), join_failed(),
+// join_status(), rssi(), ip() and set_power_save() in
+// experiment/network-service/zeniba_net_device.py, through MicroPython's
+// network.WLAN (extmod/network_cyw43.c and extmod/network_lwip.c).
+//
+// # Order of a join
+//
+// 1. cyw43_wifi_set_up() powers the radio and adds the station netif. When it
+//    powers the radio it resets power management to CYW43_DEFAULT_PM.
+// 2. cyw43_wifi_pm() applies the policy: CYW43_AGGRESSIVE_PM (V1's
+//    PM_POWERSAVE) or CYW43_NONE_PM (V1's PM_NONE). It runs after step 1, or
+//    the reset would undo it, and before step 3, so the association starts
+//    with the policy. As in V1, a refused policy does not stop the join; the
+//    snapshot then leaves power_save unconfirmed.
+// 3. cyw43_wifi_join(), open when the key is empty and WPA2 mixed otherwise,
+//    as network_cyw43.c chooses. A non-zero return is a refusal.
+//
+// # Leave
+//
+// cyw43_wifi_leave(), then, while the interface exists, the DHCP client is
+// released and started again, as V1 Port.leave() does with
+// ipconfig(dhcp4=False) and ipconfig(dhcp4=True). The release clears the
+// address at once, so the old lease cannot read as the next link's address.
+//
+// # Readings
+//
+// cyw43_tcpip_link_status() gives the CYW43_LINK_* value. Two differences
+// from V1, which reads that value as is:
+//
+// - Stale GOT_IP. The driver reports LINK_UP whenever the netif is up with any
+//   address. After a link comes back, lwIP keeps the old address while DHCP
+//   reboots or rediscovers. LINK_UP counts as UP only while the DHCP client
+//   holds a lease (dhcp_supplied_address: bound, renewing or rebinding);
+//   otherwise it is NO_ADDRESS.
+// - Changed address. station.rs advances the interface epoch only when the
+//   link reads down. If a lease changes the address while the link stays up,
+//   the first observation that sees the new address reads NO_ADDRESS, and the
+//   next one reads UP. So exactly one observation is not up.
+//
+// A value outside CYW43_LINK_* reads FAILED.
+//
+// # Snapshot readings
+//
+// mac while the station interface exists; ssid while joined; address,
+// netmask, gateway, dns, rssi and bssid only with an UP reading; dhcp from
+// the client state; power_save always, with its valid bit only once the
+// driver took the policy. A reading the driver fails to give keeps its valid
+// bit clear and its bytes zero. V1 returned whatever cyw43_wifi_get_rssi left
+// in an uninitialised variable when it failed. channel is not read: the
+// pinned driver has no call for it.
+//
+// # Locks
+//
+// CYW43_THREAD_ENTER and CYW43_THREAD_EXIT are the port lock, the lwIP lock
+// on the RP2 port (MICROPY_PY_LWIP_ENTER). Rules, all tested on the host:
+//
+// - netif, DHCP and DNS state and cyw43_tcpip_link_status() are read or
+//   changed only with the lock held;
+// - the cyw43_wifi_* calls take the lock themselves and are made without it,
+//   so this file never depends on the lock being recursive;
+// - every function returns with the lock released, on every path;
+// - nothing here calls Rust or guest code; the caller steps station.rs after
+//   these functions return.
+
+#include "station.h"
+
+#include <string.h>
+
+#include "lwip/dhcp.h"
+#include "lwip/dns.h"
+#include "lwip/ip4_addr.h"
+#include "lwip/netif.h"
+#include "lwip/prot/dhcp.h"
+
+#define STA_ACTIVE(cyw) ((((cyw)->itf_state) >> CYW43_ITF_STA) & 1u)
+
+void zn_station_init(zn_station_t *st, cyw43_t *cyw) {
+    memset(st, 0, sizeof(*st));
+    st->cyw = cyw;
+}
+
+static uint32_t pm_value(bool power_save) {
+    return power_save ? CYW43_AGGRESSIVE_PM : CYW43_NONE_PM;
+}
+
+static bool config_valid(const zn_station_config_t *cfg) {
+    if (cfg == NULL || cfg->ssid == NULL) {
+        return false;
+    }
+    if (cfg->ssid_length == 0 || cfg->ssid_length > ZN_STATION_SSID_MAX) {
+        return false;
+    }
+    if (cfg->key_length > ZN_STATION_KEY_MAX) {
+        return false;
+    }
+    return cfg->key_length == 0 || cfg->key != NULL;
+}
+
+static int station_leave(zn_station_t *st) {
+    cyw43_t *cyw = st->cyw;
+    // Clear the adapter's view first: from here the old network is gone.
+    st->joined = false;
+    st->ssid_length = 0;
+    memset(st->ssid, 0, sizeof(st->ssid));
+    st->up_address = 0;
+    st->refused = false;
+
+    int ret = cyw43_wifi_leave(cyw, CYW43_ITF_STA);
+
+    CYW43_THREAD_ENTER;
+    if (STA_ACTIVE(cyw)) {
+        struct netif *n = &cyw->netif[CYW43_ITF_STA];
+        dhcp_release_and_stop(n);
+        dhcp_start(n);
+    }
+    CYW43_THREAD_EXIT;
+    return ret;
+}
+
+static int station_join(zn_station_t *st, const zn_station_config_t *cfg) {
+    cyw43_t *cyw = st->cyw;
+    st->up_address = 0;
+    if (!config_valid(cfg)) {
+        st->refused = true;
+        return -CYW43_EINVAL;
+    }
+
+    cyw43_wifi_set_up(cyw, CYW43_ITF_STA, true, cfg->country);
+
+    CYW43_THREAD_ENTER;
+    bool active = STA_ACTIVE(cyw);
+    CYW43_THREAD_EXIT;
+    if (!active) {
+        // The radio did not start; cyw43_wifi_set_up() returns nothing.
+        st->power_applied = false;
+        st->refused = true;
+        return -CYW43_EPERM;
+    }
+
+    st->power_applied = cyw43_wifi_pm(cyw, pm_value(st->power_save)) == 0;
+
+    uint32_t auth = cfg->key_length == 0 ? CYW43_AUTH_OPEN : CYW43_AUTH_WPA2_MIXED_PSK;
+    int ret = cyw43_wifi_join(cyw, cfg->ssid_length, cfg->ssid, cfg->key_length,
+        cfg->key, auth, cfg->bssid, cfg->channel);
+    if (ret != 0) {
+        st->refused = true;
+        return ret < 0 ? ret : -ret;
+    }
+    st->refused = false;
+    st->joined = true;
+    st->ssid_length = (uint8_t)cfg->ssid_length;
+    memset(st->ssid, 0, sizeof(st->ssid));
+    memcpy(st->ssid, cfg->ssid, cfg->ssid_length);
+    return 0;
+}
+
+int zn_station_run(zn_station_t *st, int action, const zn_station_config_t *cfg) {
+    switch (action) {
+        case ZN_STATION_ACTION_LEAVE:
+            (void)station_leave(st);
+            return 0;
+        case ZN_STATION_ACTION_JOIN:
+            return station_join(st, cfg);
+        case ZN_STATION_ACTION_REJOIN:
+            // V1 Service._retry(): leave, then join. A failed leave is
+            // ignored; only the join can be refused.
+            (void)station_leave(st);
+            return station_join(st, cfg);
+        default:
+            return 0;
+    }
+}
+
+int zn_station_set_power_save(zn_station_t *st, bool on) {
+    cyw43_t *cyw = st->cyw;
+    st->power_save = on;
+    CYW43_THREAD_ENTER;
+    bool active = STA_ACTIVE(cyw);
+    CYW43_THREAD_EXIT;
+    if (!active) {
+        // Applied by the next join, as V1 does.
+        st->power_applied = false;
+        return 0;
+    }
+    int ret = cyw43_wifi_pm(cyw, pm_value(on));
+    st->power_applied = ret == 0;
+    return ret;
+}
+
+static int8_t reading_of(int status) {
+    switch (status) {
+        case CYW43_LINK_DOWN:
+            return ZN_STATION_IDLE;
+        case CYW43_LINK_JOIN:
+            return ZN_STATION_JOINING;
+        case CYW43_LINK_NOIP:
+            return ZN_STATION_NO_ADDRESS;
+        case CYW43_LINK_UP:
+            return ZN_STATION_UP;
+        case CYW43_LINK_NONET:
+            return ZN_STATION_NOT_FOUND;
+        case CYW43_LINK_BADAUTH:
+            return ZN_STATION_REJECTED;
+        default:
+            return ZN_STATION_FAILED;
+    }
+}
+
+zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t *snap) {
+    cyw43_t *cyw = st->cyw;
+    uint32_t address = 0;
+    uint32_t netmask = 0;
+    uint32_t gateway = 0;
+    uint32_t dns = 0;
+    bool bound = false;
+    uint8_t dhcp_state = ZN_LINK_DHCP_OFF;
+
+    CYW43_THREAD_ENTER;
+    bool active = STA_ACTIVE(cyw);
+    int status = cyw43_tcpip_link_status(cyw, CYW43_ITF_STA);
+    if (active) {
+        struct netif *n = &cyw->netif[CYW43_ITF_STA];
+        address = ip4_addr_get_u32(netif_ip4_addr(n));
+        netmask = ip4_addr_get_u32(netif_ip4_netmask(n));
+        gateway = ip4_addr_get_u32(netif_ip4_gw(n));
+        bound = dhcp_supplied_address(n) != 0;
+        struct dhcp *d = netif_dhcp_data(n);
+        if (d != NULL && d->state != DHCP_STATE_OFF) {
+            dhcp_state = bound ? ZN_LINK_DHCP_CLIENT_BOUND : ZN_LINK_DHCP_CLIENT_PENDING;
+        }
+        #if LWIP_DNS
+        dns = ip4_addr_get_u32(ip_2_ip4(dns_getserver(0)));
+        #endif
+    }
+    CYW43_THREAD_EXIT;
+
+    zn_station_observation_t obs;
+    obs.reading = reading_of(status);
+    obs.refused = st->refused;
+    st->refused = false;
+
+    if (obs.reading == ZN_STATION_UP) {
+        if (!bound || address == 0) {
+            obs.reading = ZN_STATION_NO_ADDRESS;
+            st->up_address = 0;
+        } else if (st->up_address != 0 && st->up_address != address) {
+            // One observation that is not up, so station.rs ends the old
+            // interface epoch. The next one reads up with the new address.
+            obs.reading = ZN_STATION_NO_ADDRESS;
+            st->up_address = address;
+        } else {
+            st->up_address = address;
+        }
+    } else {
+        st->up_address = 0;
+    }
+
+    if (snap == NULL) {
+        return obs;
+    }
+
+    uint32_t valid = 0;
+    snap->valid = 0;
+    memset(snap->address, 0, sizeof(snap->address));
+    memset(snap->netmask, 0, sizeof(snap->netmask));
+    memset(snap->gateway, 0, sizeof(snap->gateway));
+    memset(snap->dns, 0, sizeof(snap->dns));
+    memset(snap->ssid, 0, sizeof(snap->ssid));
+    memset(snap->mac, 0, sizeof(snap->mac));
+    memset(snap->bssid, 0, sizeof(snap->bssid));
+    snap->rssi = 0;
+    snap->ssid_length = 0;
+    snap->channel = 0;
+    snap->dhcp = dhcp_state;
+    snap->power_save = st->power_save ? 1u : 0u;
+
+    if (active && st->power_applied) {
+        valid |= ZN_LINK_HAS_POWER_SAVE;
+    }
+    if (active && cyw43_wifi_get_mac(cyw, CYW43_ITF_STA, snap->mac) == 0) {
+        valid |= ZN_LINK_HAS_MAC;
+    } else {
+        memset(snap->mac, 0, sizeof(snap->mac));
+    }
+    if (st->joined) {
+        memcpy(snap->ssid, st->ssid, st->ssid_length);
+        snap->ssid_length = st->ssid_length;
+        valid |= ZN_LINK_HAS_SSID;
+    }
+    if (obs.reading == ZN_STATION_UP) {
+        // lwIP keeps addresses in network order: the bytes are the octets.
+        memcpy(snap->address, &address, 4);
+        memcpy(snap->netmask, &netmask, 4);
+        valid |= ZN_LINK_HAS_ADDRESS;
+        if (gateway != 0) {
+            memcpy(snap->gateway, &gateway, 4);
+            valid |= ZN_LINK_HAS_GATEWAY;
+        }
+        if (dns != 0) {
+            memcpy(snap->dns, &dns, 4);
+            valid |= ZN_LINK_HAS_DNS;
+        }
+        int32_t rssi = 0;
+        if (cyw43_wifi_get_rssi(cyw, &rssi) == 0 && rssi >= INT16_MIN && rssi <= INT16_MAX) {
+            snap->rssi = (int16_t)rssi;
+            valid |= ZN_LINK_HAS_RSSI;
+        }
+        if (cyw43_wifi_get_bssid(cyw, snap->bssid) == 0) {
+            valid |= ZN_LINK_HAS_BSSID;
+        } else {
+            memset(snap->bssid, 0, sizeof(snap->bssid));
+        }
+    }
+    snap->valid = valid;
+    return obs;
+}
