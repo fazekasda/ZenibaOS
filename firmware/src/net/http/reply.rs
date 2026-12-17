@@ -35,8 +35,11 @@
 //! - 204 and 304 carry no body and no Content-Length (RFC 9110 8.6, 15.4.5).
 //!   205 carries no body and `Content-Length: 0` (RFC 9110 15.3.6).
 //! - A reply to HEAD declares the length a GET would get, but no body byte
-//!   goes on the wire (RFC 9110 9.3.2). App writes are still counted against
-//!   the declared length, then dropped.
+//!   goes on the wire (RFC 9110 9.3.2). The app writes no body: for HEAD
+//!   [`Output::body_left`] starts at 0, so [`Output::finish`] succeeds right
+//!   after the head, a zero-byte write is accepted and any non-empty write is
+//!   refused with [`OutputError::TooLong`] and counts nothing. A handler that
+//!   shares code with GET must skip its body writes for HEAD.
 //! - The connection closes after the reply unless the caller asks for
 //!   keep-alive and the request did not ask to close. Closing replies carry
 //!   `Connection: close`; kept connections carry no Connection header,
@@ -198,8 +201,12 @@ impl<'a> Reply<'a> {
         let output = Output {
             head_left: w.length,
             head_length: w.length,
-            body_left: self.body.length(),
-            send_body: self.method != Method::Head,
+            // HEAD declares the GET length but carries no body bytes.
+            body_left: if self.method == Method::Head {
+                0
+            } else {
+                self.body.length()
+            },
             close,
         };
         Ok((w.length, output))
@@ -342,8 +349,7 @@ pub enum OutputError {
 pub struct Written {
     /// Bytes consumed from the app, counted against the declared length.
     pub taken: usize,
-    /// Of those, the bytes to copy to the transmit ring: `taken`, or 0 for
-    /// HEAD.
+    /// Of those, the bytes to copy to the transmit ring. Always `taken`.
     pub send: usize,
 }
 
@@ -362,7 +368,6 @@ pub struct Output {
     head_length: usize,
     head_left: usize,
     body_left: u32,
-    send_body: bool,
     close: bool,
 }
 
@@ -377,7 +382,7 @@ impl Output {
         self.head_length - self.head_left
     }
 
-    /// Body bytes the app must still write.
+    /// Body bytes the app must still write. 0 from the start for HEAD.
     pub const fn body_left(&self) -> u32 {
         self.body_left
     }
@@ -398,7 +403,7 @@ impl Output {
     /// `room` bytes free. A write that would pass the declared length is
     /// refused whole. With too little room only part is taken; the app
     /// keeps the rest for the next writable event. A zero-byte write takes
-    /// nothing. HEAD takes the whole write and sends none of it.
+    /// nothing. For HEAD every non-empty write is [`OutputError::TooLong`].
     pub fn write(&mut self, offered: usize, room: usize) -> Result<Written, OutputError> {
         if self.is_finished() {
             return Err(OutputError::Finished);
@@ -409,15 +414,10 @@ impl Output {
         if offered > self.body_left as usize {
             return Err(OutputError::TooLong);
         }
-        let taken = if self.send_body {
-            offered.min(room)
-        } else {
-            offered
-        };
+        let taken = offered.min(room);
         // taken <= body_left, which is a u32.
         self.body_left -= taken as u32;
-        let send = if self.send_body { taken } else { 0 };
-        Ok(Written { taken, send })
+        Ok(Written { taken, send: taken })
     }
 
     /// End the reply. A short head or body gives [`OutputError::Short`] and
@@ -528,48 +528,86 @@ mod tests {
         );
     }
 
-    #[test]
-    fn head_declares_but_sends_nothing() {
-        let r = Reply {
+    fn head_reply(body: Body<'static>, keep: bool) -> Reply<'static> {
+        Reply {
             method: Method::Head,
-            ..reply(200, Body::Bytes(b"abc"))
-        };
-        let (h, mut o) = head(&r).unwrap();
-        assert!(
-            String::from_utf8(h)
-                .unwrap()
-                .contains("Content-Length: 3\r\n")
-        );
-        assert_eq!(r.one_shot(), b"");
-        let r = Reply {
-            method: Method::Head,
-            ..reply(200, Body::Declared(10))
-        };
-        let (h, _) = head(&r).unwrap();
-        assert!(
-            String::from_utf8(h)
-                .unwrap()
-                .contains("Content-Length: 10\r\n")
-        );
-        // Bytes-body accounting for HEAD: still counts 3, sends 0.
-        o.head_sent(o.head_left()).unwrap();
-        assert_eq!(o.write(3, 0), Ok(Written { taken: 3, send: 0 }));
-        assert_eq!(o.finish(), Ok(End::Close));
+            keep_alive: keep,
+            ..reply(200, body)
+        }
     }
 
     #[test]
-    fn head_streams_count_without_sending() {
-        let r = Reply {
-            method: Method::Head,
-            ..reply(200, Body::Declared(5))
-        };
-        let (n, mut o) = head(&r).map(|(h, o)| (h.len(), o)).unwrap();
-        o.head_sent(n).unwrap();
-        assert_eq!(o.write(6, 100), Err(OutputError::TooLong));
-        assert_eq!(o.write(2, 0), Ok(Written { taken: 2, send: 0 }));
-        assert_eq!(o.finish(), Err(OutputError::Short));
-        assert_eq!(o.write(3, 0), Ok(Written { taken: 3, send: 0 }));
-        assert_eq!(o.finish(), Ok(End::Close));
+    fn head_declares_get_length() {
+        for (body, cl) in [
+            (Body::Bytes(b"abc"), "Content-Length: 3\r\n"),
+            (Body::Declared(10), "Content-Length: 10\r\n"),
+            (Body::None, "Content-Length: 0\r\n"),
+        ] {
+            let (h, o) = head(&head_reply(body, false)).unwrap();
+            let get = head(&Reply {
+                method: Method::Get,
+                ..head_reply(body, false)
+            })
+            .unwrap()
+            .0;
+            assert_eq!(h, get);
+            assert!(String::from_utf8(h).unwrap().contains(cl));
+            assert_eq!(o.body_left(), 0);
+            assert_eq!(head_reply(body, false).one_shot(), b"");
+        }
+    }
+
+    /// Review finding on #128: HEAD with a bytes body used to finish Short.
+    #[test]
+    fn head_finishes_after_head_only() {
+        for body in [Body::Bytes(b"abc"), Body::Declared(10), Body::None] {
+            for (keep, end) in [(true, End::KeepAlive), (false, End::Close)] {
+                let r = head_reply(body, keep);
+                // Direct finish after the head.
+                let (n, mut o) = head(&r).map(|(h, o)| (h.len(), o)).unwrap();
+                o.head_sent(n).unwrap();
+                assert_eq!(o.finish(), Ok(end));
+                // The one-shot caller sequence, head in two parts.
+                let (n, mut o) = head(&r).map(|(h, o)| (h.len(), o)).unwrap();
+                o.head_sent(5).unwrap();
+                assert_eq!(o.finish(), Err(OutputError::Short));
+                o.head_sent(n - 5).unwrap();
+                let shot = r.one_shot().len();
+                assert_eq!(o.write(shot, 100), Ok(Written { taken: 0, send: 0 }));
+                assert_eq!(o.finish(), Ok(end));
+            }
+        }
+    }
+
+    #[test]
+    fn head_refuses_body_writes() {
+        for body in [Body::Bytes(b"abc"), Body::Declared(5)] {
+            let r = head_reply(body, true);
+            let (n, mut o) = head(&r).map(|(h, o)| (h.len(), o)).unwrap();
+            o.head_sent(n).unwrap();
+            assert_eq!(o.write(1, 100), Err(OutputError::TooLong));
+            assert_eq!(o.write(3, 0), Err(OutputError::TooLong));
+            assert_eq!(o.write(0, 100), Ok(Written { taken: 0, send: 0 }));
+            assert_eq!(o.finish(), Ok(End::KeepAlive));
+        }
+    }
+
+    #[test]
+    fn get_short_unchanged() {
+        for body in [Body::Bytes(b"abc"), Body::Declared(3)] {
+            let r = Reply {
+                keep_alive: true,
+                ..reply(200, body)
+            };
+            let (n, mut o) = head(&r).map(|(h, o)| (h.len(), o)).unwrap();
+            o.head_sent(n).unwrap();
+            assert_eq!(o.body_left(), 3);
+            assert_eq!(o.finish(), Err(OutputError::Short));
+            assert_eq!(o.write(2, 100), Ok(Written { taken: 2, send: 2 }));
+            assert_eq!(o.finish(), Err(OutputError::Short));
+            assert_eq!(o.write(1, 100), Ok(Written { taken: 1, send: 1 }));
+            assert_eq!(o.finish(), Ok(End::KeepAlive));
+        }
     }
 
     #[test]
