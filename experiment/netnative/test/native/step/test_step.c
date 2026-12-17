@@ -666,6 +666,51 @@ static void case_threads(void) {
     CHECK(clean());
 }
 
+static uint32_t overrun_at; // the turn of this index stalls the clock
+static void turn_overruns(uint16_t i) {
+    if (i == overrun_at) {
+        clock_us += 13081;
+    }
+}
+
+static void case_overrun(void) {
+    setup("a pass that fits begins anew each step; an overrun resumes");
+    ready.active = UINT32_MAX;
+    tick = 1;
+    zn_step_stats_t s;
+    for (int n = 0; n < 10; n++) {
+        CHECK(zn_step_run(&st, 5000) == ZN_STATUS_OK);
+    }
+    zn_step_stats(&st, &s);
+    CHECK(s.passes == 10 && s.steps == 10 && sch.begins == 10);
+    CHECK(s.max_work == ZN_STEP_MAX_WORK);
+    // One turn stalls the clock past the budget: the step stops after it and
+    // the next step finishes the same pass without a begin.
+    log_n = 0;
+    overrun_at = 5;
+    on_turn = turn_overruns;
+    CHECK(zn_step_run(&st, 5000) == ZN_STATUS_OK);
+    zn_step_stats(&st, &s);
+    CHECK(st.pass_open && s.max_us >= 13081 && s.passes == 11);
+    uint32_t resumes = s.resumes;
+    CHECK(count('T', 5) + count('H', 5) == 1);
+    int before = count('T', -1) + count('H', -1);
+    CHECK(before < 32);
+    on_turn = NULL;
+    CHECK(zn_step_run(&st, 5000) == ZN_STATUS_OK);
+    zn_step_stats(&st, &s);
+    // The resumed step finishes the same pass and begins no new one.
+    CHECK(!st.pass_open && sch.begins == 11 && s.passes == 11 && s.resumes == resumes + 1);
+    CHECK(count('B', -1) == 1); // pass 11, begun in the overrun step
+    for (int i = 0; i < 32; i++) {
+        CHECK(count('T', i) + count('H', i) == 1);
+    }
+    // The step after it begins the next pass.
+    CHECK(zn_step_run(&st, 5000) == ZN_STATUS_OK);
+    CHECK(sch.begins == 12 && count('B', -1) == 2);
+    CHECK(clean());
+}
+
 // A measurement on the host clock, printed for the PR. Not a device figure.
 static void case_measure(void) {
     setup("measure per-step time and peaks on the host clock");
@@ -691,8 +736,10 @@ static void case_measure(void) {
            "queue_peak %u items_peak %u pending_peak %u commands %u\n",
            s.steps, s.max_us, s.last_us, s.passes, s.resumes, s.max_work, s.queue_peak,
            s.items_peak, s.pending_peak, s.commands);
-    // Each pass fits one step, so a finished pass gives way to a new one at once.
-    CHECK(s.passes == s.steps);
+    // The host clock can stall a step (preemption, sanitizers), so a pass may
+    // resume. Only invariants that hold for any timing are checked here.
+    CHECK(s.passes >= 1 && s.passes <= s.steps && s.resumes < s.steps);
+    CHECK(s.work >= s.steps && s.commands == 1000u * ZN_QUEUE_DEPTH);
     CHECK(s.queue_peak == ZN_QUEUE_DEPTH && s.pending_peak == ZN_STEP_INDICES);
     CHECK(s.max_work <= ZN_STEP_MAX_WORK);
     CHECK(clean());
@@ -719,6 +766,7 @@ int main(void) {
     RUN(case_stop);
     RUN(case_bounds);
     RUN(case_threads);
+    RUN(case_overrun);
     RUN(case_measure);
     if (failures) {
         printf("%d failures\n", failures);

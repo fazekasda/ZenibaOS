@@ -127,7 +127,7 @@ typedef struct {
     uint32_t last_us;        // duration of the latest step
     uint32_t max_us;         // longest step
     uint32_t passes;         // passes begun
-    uint32_t resumes;        // steps that continued an open pass
+    uint32_t resumes;        // steps that started with a pass open
     uint32_t work;           // schedule work run, all steps
     uint32_t max_work;       // most schedule work in one step
     uint32_t closes;         // closes released

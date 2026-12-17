@@ -393,7 +393,7 @@ let
           "$TMPDIR/step" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 24
+        test "$(grep -c '^ok   ' test-log)" -eq 25
         for b in sanitized thread plain; do
           grep -qx "ok   build $b (status 0)" test-log
         done
