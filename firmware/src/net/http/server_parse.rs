@@ -12,7 +12,11 @@
 //! - a second Host, Content-Length or Transfer-Encoding line, also with the
 //!   same value, and a Content-Length list such as `5, 5`,
 //! - any transfer coding but one `chunked`,
-//! - targets that are not origin-form, such as `*` or `http://host/`.
+//! - targets that are not origin-form, such as `*` or `http://host/`,
+//! - a Host that is not an RFC 3986 reg-name, IPv4 or IPv6 literal (with
+//!   checked `%XX` escapes, no zone identifier and no IPvFuture),
+//! - chunk extensions outside RFC 9112 section 7.1.1 grammar, such as an empty
+//!   name, a missing value after `=`, or whitespace before the CR.
 //!
 //! It accepts empty lines before the request line (RFC 9112 section 2.2).
 //! They count towards [`MAX_HEAD`].
@@ -259,10 +263,25 @@ enum Phase {
     Length,
     /// Hex digits of a chunk size.
     Size,
-    /// Spaces or tabs after the size, before `;` or CR.
+    /// Spaces or tabs after the size or an extension value. Only `;` may
+    /// follow.
     SizeSpace,
-    /// Chunk extension text after `;`.
-    Extension,
+    /// After `;`, spaces or tabs before the extension name.
+    ExtSpace,
+    /// Extension name, a token.
+    ExtName,
+    /// Spaces or tabs after the name. `=` or `;` must follow.
+    NameSpace,
+    /// After `=`, spaces or tabs before the value.
+    ValueSpace,
+    /// Token value.
+    ValueToken,
+    /// Inside a quoted-string value.
+    Quoted,
+    /// After a backslash in a quoted string.
+    QuotedPair,
+    /// After the closing quote.
+    ValueEnd,
     /// The LF that ends a chunk-size line.
     SizeLf,
     /// Chunk data. `left` bytes follow.
@@ -689,7 +708,16 @@ impl RequestParser {
     fn chunk_step(&mut self, byte: u8) -> Result<(), RequestError> {
         use RequestError::*;
         match self.phase {
-            Phase::Size | Phase::SizeSpace | Phase::Extension => {
+            Phase::Size
+            | Phase::SizeSpace
+            | Phase::ExtSpace
+            | Phase::ExtName
+            | Phase::NameSpace
+            | Phase::ValueSpace
+            | Phase::ValueToken
+            | Phase::Quoted
+            | Phase::QuotedPair
+            | Phase::ValueEnd => {
                 self.meta += 1;
                 if byte != b'\r' && self.meta > MAX_CHUNK_LINE {
                     return Err(ChunkLineTooLong);
@@ -730,21 +758,37 @@ impl RequestParser {
     }
 
     /// The next phase of a chunk-size line, or `None` for a bad byte.
+    ///
+    /// RFC 9112 section 7.1.1: `chunk-size *( BWS ";" BWS ext-name
+    /// [ BWS "=" BWS ext-val ] ) CRLF`, where `ext-val` is a token or a
+    /// quoted-string. Whitespace before the CR is refused.
     fn size_byte(&mut self, byte: u8) -> Option<Phase> {
+        use Phase::*;
         let digits = self.meta > 1;
-        match (self.phase, byte) {
-            (Phase::Size, _) if byte.is_ascii_hexdigit() => {
+        let space = is_space(byte);
+        let token = is_token(byte);
+        Some(match (self.phase, byte) {
+            (Size, _) if byte.is_ascii_hexdigit() => {
                 let digit = u64::from(char::from(byte).to_digit(16)?);
                 self.size = (self.size * 16 + digit).min(MAX_BODY + 1);
-                Some(Phase::Size)
+                Size
             }
-            (Phase::Size, b'\r') if digits => Some(Phase::SizeLf),
-            (Phase::Size | Phase::SizeSpace, b' ' | b'\t') if digits => Some(Phase::SizeSpace),
-            (Phase::Size | Phase::SizeSpace, b';') if digits => Some(Phase::Extension),
-            (Phase::SizeSpace | Phase::Extension, b'\r') => Some(Phase::SizeLf),
-            (Phase::Extension, _) if is_line_byte(byte) => Some(Phase::Extension),
-            _ => None,
-        }
+            (Size, _) if !digits => return None,
+            (Size | ExtName | ValueToken | ValueEnd, b'\r') => SizeLf,
+            (Size | SizeSpace | ValueToken | ValueEnd, _) if space => SizeSpace,
+            (Size | SizeSpace | ExtName | NameSpace | ValueToken | ValueEnd, b';') => ExtSpace,
+            (ExtSpace, _) if space => ExtSpace,
+            (ExtSpace | ExtName, _) if token => ExtName,
+            (ExtName | NameSpace, _) if space => NameSpace,
+            (ExtName | NameSpace, b'=') => ValueSpace,
+            (ValueSpace, _) if space => ValueSpace,
+            (ValueSpace, b'"') => Quoted,
+            (ValueSpace | ValueToken, _) if token => ValueToken,
+            (Quoted, b'"') => ValueEnd,
+            (Quoted, b'\\') => QuotedPair,
+            (Quoted | QuotedPair, _) if is_line_byte(byte) => Quoted,
+            _ => return None,
+        })
     }
 
     fn end_size_line(&mut self) -> Result<(), RequestError> {
@@ -850,12 +894,7 @@ fn is_host(value: &[u8]) -> bool {
                 return false;
             };
             let (literal, rest) = value.split_at(close + 1);
-            let inner = literal.get(1..close).unwrap_or_default();
-            if inner.is_empty()
-                || !inner
-                    .iter()
-                    .all(|&b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-            {
+            if !is_ipv6(literal.get(1..close).unwrap_or_default()) {
                 return false;
             }
             match rest {
@@ -872,11 +911,7 @@ fn is_host(value: &[u8]) -> bool {
             None => (value, None),
         },
     };
-    let name_ok = host.first() == Some(&b'[')
-        || (!host.is_empty()
-            && host
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=%".contains(&b)));
+    let name_ok = host.first() == Some(&b'[') || is_reg_name(host);
     let port_ok = port.map_or(true, |port| {
         !port.is_empty()
             && port.len() <= 5
@@ -887,6 +922,96 @@ fn is_host(value: &[u8]) -> bool {
                 <= 65535
     });
     name_ok && port_ok
+}
+
+/// RFC 3986 reg-name, not empty: unreserved, sub-delims and `%` with two
+/// hex digits.
+fn is_reg_name(host: &[u8]) -> bool {
+    let mut index = 0;
+    while let Some(&byte) = host.get(index) {
+        if byte == b'%' {
+            let hex = host.get(index + 1..index + 3).unwrap_or_default();
+            if hex.len() != 2 || !hex.iter().all(u8::is_ascii_hexdigit) {
+                return false;
+            }
+            index += 3;
+        } else if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&byte) {
+            index += 1;
+        } else {
+            return false;
+        }
+    }
+    index > 0
+}
+
+/// RFC 3986 IPv6address: eight groups of one to four hex digits, `::` once
+/// for one or more zero groups, and an optional dotted IPv4 address as the
+/// last two groups. Zone identifiers and IPvFuture are refused.
+fn is_ipv6(text: &[u8]) -> bool {
+    let gap = text.windows(2).position(|pair| pair == b"::");
+    let (head, tail) = match gap {
+        Some(at) => (
+            text.get(..at).unwrap_or_default(),
+            text.get(at + 2..).unwrap_or_default(),
+        ),
+        None => (&[][..], text),
+    };
+    if tail.windows(2).any(|pair| pair == b"::") {
+        return false;
+    }
+    let (Some(before), Some(after)) = (groups(head, false), groups(tail, true)) else {
+        return false;
+    };
+    match gap {
+        Some(_) => before + after <= 7,
+        None => after == 8,
+    }
+}
+
+/// Counts the 16-bit groups of a colon-separated part. Empty counts 0. With
+/// `last`, the final piece may be a dotted IPv4 address, worth two groups.
+fn groups(part: &[u8], last: bool) -> Option<usize> {
+    if part.is_empty() {
+        return Some(0);
+    }
+    let total = part.split(|&b| b == b':').count();
+    let mut count = 0;
+    for (index, piece) in part.split(|&b| b == b':').enumerate() {
+        if last && index + 1 == total && piece.contains(&b'.') {
+            if !is_ipv4(piece) {
+                return None;
+            }
+            count += 2;
+        } else if (1..=4).contains(&piece.len()) && piece.iter().all(u8::is_ascii_hexdigit) {
+            count += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(count)
+}
+
+/// Four dec-octets from 0 to 255 without leading zeros.
+fn is_ipv4(text: &[u8]) -> bool {
+    let mut count = 0;
+    for octet in text.split(|&b| b == b'.') {
+        count += 1;
+        let valid = match octet {
+            [b'0'] => true,
+            [b'1'..=b'9', rest @ ..] if rest.len() <= 2 => {
+                rest.iter().all(u8::is_ascii_digit)
+                    && octet
+                        .iter()
+                        .fold(0u32, |sum, &d| sum * 10 + u32::from(d - b'0'))
+                        <= 255
+            }
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+    }
+    count == 4
 }
 
 #[cfg(test)]
@@ -1212,6 +1337,14 @@ mod tests {
             "[::1]",
             "[fe80::1]:8080",
             "x-y_z~%41",
+            "[1:2:3:4:5:6:7:8]",
+            "[::]",
+            "[1::]",
+            "[::ffff:10.0.0.1]:1",
+            "[1:2:3:4:5:6:1.2.3.4]",
+            "[ABCD::0:1]",
+            "a%2Fb",
+            "%41",
         ] {
             assert_eq!(
                 state_of(&std::format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").into_bytes()),
@@ -1220,8 +1353,41 @@ mod tests {
             );
         }
         for host in [
-            "", "a:", "a:65536", "a:123456", "a:1x", "a b", "a/b", "a@b", "[::1", "[]", "[::1]x",
-            "[g]", "a:1:2",
+            "",
+            "a:",
+            "a:65536",
+            "a:123456",
+            "a:1x",
+            "a b",
+            "a/b",
+            "a@b",
+            "[::1",
+            "[]",
+            "[::1]x",
+            "[g]",
+            "a:1:2",
+            "[abc]",
+            "[:::]",
+            "[1:::2]",
+            "[1::2::3]",
+            "[12345::]",
+            "[1:2:3:4:5:6:7]",
+            "[1:2:3:4:5:6:7:8:9]",
+            "[1::2:3:4:5:6:7:8]",
+            "[:1::]",
+            "[1::2:]",
+            "[::1.2.3]",
+            "[::1.2.3.256]",
+            "[::01.2.3.4]",
+            "[1.2.3.4::]",
+            "[1:2:3:4:5:6:7:1.2.3.4]",
+            "[fe80::1%25eth0]",
+            "[v1.x]",
+            "%",
+            "%4",
+            "%zz",
+            "a%4:1",
+            "a%",
         ] {
             let wire = std::format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
             assert_eq!(state_of(wire.as_bytes()), failed(Host), "{host}");
@@ -1359,7 +1525,26 @@ mod tests {
         let outcome = chunked(b"3\r\nabc\r\n0\r\nX-T: 1\r\nY:\r\n\r\n");
         assert_eq!((outcome.state, &outcome.body[..]), (DONE, &b"abc"[..]));
         assert_eq!(chunked(b"0\r\n\r\n").state, DONE);
-        assert_eq!(chunked(b"0\t \r\n\r\n").state, DONE);
+        for line in [
+            &b"1;a"[..],
+            b"1;a=b",
+            b"1 ;a",
+            b"1\t; \ta \t= \tb",
+            b"1;a;b=c;d=\"x y\\\"z\"",
+            b"1;a=\"\"",
+            b"1;a=b ;c",
+            b"1;a=\"q\" ;c",
+            b"1;!#$%&'*+-.^_`|~=x",
+        ] {
+            let mut body = line.to_vec();
+            body.extend_from_slice(b"\r\nz\r\n0\r\n\r\n");
+            let outcome = chunked(&body);
+            assert_eq!(
+                (outcome.state, &outcome.body[..]),
+                (DONE, &b"z"[..]),
+                "{line:?}"
+            );
+        }
     }
 
     #[test]
@@ -1373,6 +1558,23 @@ mod tests {
             b"5\n",
             b"5\rx",
             b"0x5\r\n",
+            b"0\t \r\n",
+            b"1 \r\n",
+            b"1;\r\n",
+            b"1; \r\n",
+            b"1;;a\r\n",
+            b"1;=b\r\n",
+            b"1;a=\r\n",
+            b"1;a= \r\n",
+            b"1;a \r\n",
+            b"1;a=b \r\n",
+            b"1;a=b c\r\n",
+            b"1;a=\"x\" \r\n",
+            b"1;a=\"x\r\n",
+            b"1;a=\"x\"y\r\n",
+            b"1;a=b\"\r\n",
+            b"1;a(b\r\n",
+            b"1;a=\"\\\x01\"\r\n",
             b"1;a\nb\r\n",
         ] {
             assert_eq!(chunked(body).state, failed(ChunkLine), "{body:?}");
@@ -1519,6 +1721,31 @@ mod tests {
             8,
         );
         assert!(!parser.next_request());
+        // Bad Host and bad chunk extensions also end the connection, and the
+        // bytes behind them are never parsed as a new request.
+        let next = get("");
+        for bad in [
+            std::format!("GET / HTTP/1.1\r\nHost: [abc]\r\n\r\n").into_bytes(),
+            std::format!("GET / HTTP/1.1\r\nHost: a%4\r\n\r\n").into_bytes(),
+            post("Transfer-Encoding: chunked\r\n", b"1;a \r\nz\r\n0\r\n\r\n"),
+            post("Transfer-Encoding: chunked\r\n", b"1 \r\nz\r\n0\r\n\r\n"),
+        ] {
+            let mut wire = bad.clone();
+            wire.extend_from_slice(&next);
+            let mut parser = RequestParser::new();
+            let outcome = run_on(&mut parser, &[&wire], 8);
+            assert!(matches!(outcome.state, State::Failed(_)));
+            assert!(outcome.taken < bad.len());
+            assert_eq!(parser.feed(&wire[outcome.taken..], &mut [0; 8]).consumed, 0);
+            assert!(!parser.next_request());
+            assert_eq!(parser.state(), outcome.state);
+        }
+        let mut parser = RequestParser::new();
+        run_on(
+            &mut parser,
+            &[&post("Transfer-Encoding: chunked\r\n", b"z\r\n")],
+            8,
+        );
         parser.reset();
         assert_eq!(run_on(&mut parser, &[&get("")], 8).state, DONE);
     }
