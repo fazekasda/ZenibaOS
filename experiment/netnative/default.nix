@@ -24,6 +24,10 @@
 # hostTests: the fixtures in test/native on their own unix port (N05),
 #            built with the fake clock and port and the sanitizers, and
 #            the N01 and N02 replays of V1 traces (N05c).
+# lwipTests: the pinned raw lwIP core on the host with a fake netif,
+#            clock and allocator (N07), sanitized and plain, plus
+#            mutants of each fake that must fail. Separate from
+#            hostTests: it needs no unix port.
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
@@ -37,6 +41,9 @@ let
   fs = pkgs.lib.fileset;
   cand = candidate.image;
   ports = import ../unix-ports.nix { inherit pkgs reference; };
+  # The lwIP tree the reference image builds from, by the same pin.
+  lwipSrc =
+    (import ../../reference/tufty2350/sources.nix { inherit (pkgs) fetchFromGitHub fetchurl; }).lwip;
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
   # The runtime library the images carry: soft-float like the vendor port.
   runtimeLib = cand.passthru.runtimeLib;
@@ -304,6 +311,29 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no image and no unix port. The greps name every case and
+  # mutant: 9 cases in the sanitized run, 2 builds and 4 mutants.
+  lwipTests =
+    pkgs.runCommandCC "check-netnative-lwip-tests"
+      {
+        src = fs.toSource {
+          root = ./test/lwip;
+          fileset = ./test/lwip;
+        };
+      }
+      ''
+        status=0
+        bash "$src/run.sh" ${lwipSrc} "$TMPDIR/lwip" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 15
+        grep -qx 'ok   build sanitized (status 0)' test-log
+        grep -qx 'ok   build plain (status 0)' test-log
+        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 4
+        grep -qx 'lwip raw harness: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
 in
 {
   inherit
@@ -312,5 +342,6 @@ in
     abiCheck
     crateCheck
     hostTests
+    lwipTests
     ;
 }

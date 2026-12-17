@@ -325,6 +325,9 @@
           netnative-crate = netnative.crateCheck;
           # Task N05. The native networking fixtures on their own unix port.
           netnative-host-tests = netnative.hostTests;
+          # Task N07. The pinned raw lwIP core with fake netif, clock and
+          # allocator.
+          netnative-lwip-tests = netnative.lwipTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =
