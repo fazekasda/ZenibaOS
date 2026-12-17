@@ -77,6 +77,13 @@
 #            mutants, and patches/n13-runtime-net-life.patch checked
 #            against zeniba_runtime.c for the order of its calls. The
 #            patch is not applied to any image yet.
+# portLockLink: patches/n14a-runtime-port-lock.patch, the port lock of
+#            zeniba_net_ops.h in zeniba_runtime.c (N14a). Applies the N13
+#            and N14a patches to a copy of the runtime, adds
+#            zeniba_net_ops.c and zeniba_net_life.c to its CMake sources and
+#            builds the netnative firmware from them, then checks the ELF
+#            symbols. A check only: the image, the V1 candidate and
+#            `image` above stay unpatched.
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
@@ -759,6 +766,90 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # The runtime directory the link check builds from: the image's runtime
+  # sources with the N13 and N14a patches applied and the two network
+  # tables added to the user C module. zeniba_net_ops.h needs net_abi.h.
+  portLockRuntime =
+    pkgs.runCommand "netnative-n14a-runtime"
+      {
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net/net_abi.h
+            ../../firmware/runtime
+            ./patches/n13-runtime-net-life.patch
+            ./patches/n14a-runtime-port-lock.patch
+          ];
+        };
+        nativeBuildInputs = [ pkgs.patch ];
+      }
+      ''
+        cp -r "$src/firmware/runtime" "$out"
+        chmod -R u+w "$out"
+        cp "$src/firmware/net/net_abi.h" "$out/"
+        (cd "$out" && patch -s -p3 --no-backup-if-mismatch < "$src/experiment/netnative/patches/n13-runtime-net-life.patch")
+        (cd "$out" && patch -s -p3 --no-backup-if-mismatch < "$src/experiment/netnative/patches/n14a-runtime-port-lock.patch")
+        grep -q '^uint32_t zno_port_lock(void) {$' "$out/zeniba_runtime.c"
+        # init() claims the net lock after box_lock and before the tables
+        # reset: zo_reset() and the N13 znl_reset() follow the claim.
+        sed -n '/^static mp_obj_t zeniba_init(/,/^}/p' "$out/zeniba_runtime.c" > init-body
+        claim=$(grep -n 'net_lock = spin_lock_instance' init-body | cut -d: -f1)
+        box=$(grep -n 'box_lock = spin_lock_instance' init-body | cut -d: -f1)
+        zr=$(grep -n '^    zo_reset();' init-body | cut -d: -f1)
+        znl=$(grep -n '^    znl_reset();' init-body | cut -d: -f1)
+        test -n "$claim" && test "$box" -lt "$claim" && test "$claim" -lt "$zr" && test "$zr" -lt "$znl"
+        substituteInPlace "$out/micropython.cmake" --replace-fail \
+          '    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_ops.c' \
+          '    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_ops.c
+            ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_ops.c
+            ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_life.c'
+      '';
+
+  # The netnative firmware built from portLockRuntime. Never installed or
+  # exported: only portLockLink reads it.
+  portLockImage = image.overrideAttrs (old: {
+    pname = "tufty2350-zeniba-netnative-n14a-link";
+    postUnpack = old.postUnpack + ''
+
+      # ZenibaOS N14a link check: point the runtime include at the patched
+      # copy. Exactly one include names the runtime directory.
+      inc=$(grep -o 'include(/nix/store/[^)]*/micropython.cmake)' $board/usermodules.cmake \
+        | while read -r l; do d=''${l#include(}; d=''${d%/micropython.cmake)}; \
+            if [ -e "$d/zeniba_runtime.c" ]; then echo "$l"; fi; done)
+      test "$(printf '%s\n' "$inc" | grep -c .)" -eq 1
+      substituteInPlace $board/usermodules.cmake --replace-fail "$inc" \
+        "include(${portLockRuntime}/micropython.cmake)"
+      grep -qF 'include(${portLockRuntime}/micropython.cmake)' $board/usermodules.cmake
+    '';
+  });
+
+  portLockLink =
+    pkgs.runCommand "check-netnative-port-lock-link"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+      }
+      ''
+        say() { echo "$@" | tee -a test-log; }
+        elf=$(echo ${portLockImage}/*.elf)
+        test -f "$elf"
+        arm-none-eabi-nm "$elf" > syms
+        # Defined in text: the port lock, the tables and every N13 seam the
+        # runtime calls. An undefined symbol would have failed the link.
+        for f in zno_port_lock zno_port_unlock zno_reset \
+                 znl_reset znl_stop_slot znl_held znl_begin; do
+          grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined in $elf"; exit 1; }
+          say "ok   $f defined"
+        done
+        if grep -qE " U zno_| U znl_" syms; then say "FAIL undefined network symbol"; exit 1; fi
+        say "ok   no undefined zno_ or znl_ symbol"
+        # The default netnative image carries none of it.
+        arm-none-eabi-nm ${image}/zenibaos-netnative.elf > base
+        if grep -qE " (zno|znl)_" base; then say "FAIL default image has network symbols"; exit 1; fi
+        say "ok   default netnative image has no zno_ or znl_ symbol"
+        say "netnative port lock link: ok"
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
 in
 {
   inherit
@@ -780,5 +871,6 @@ in
     udpTests
     netOpsTests
     netLifeTests
+    portLockLink
     ;
 }
