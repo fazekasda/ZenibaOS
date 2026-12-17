@@ -109,7 +109,7 @@ LWIPOPTS = """#ifndef X_H
 """
 COMMON = """#include "py/mpconfig.h"
 #define MEM_ALIGNMENT 4 // trailing
-#if MICROPY_UNKNOWN
+#if MICROPY_PY_NETWORK_PPP_LWIP
 #define PPP_SUPPORT 1
 #endif
 #define MEMP_NUM_UDP_PCB (4 + LWIP_MDNS_RESPONDER)
@@ -193,8 +193,64 @@ def main():
           == (8000, 800, 6400, 32, 4), "preprocess takes the #if 1 branch and expands macros (%r)" % lw)
     check(lw["MEMP_NUM_UDP_PCB"] == 5, "a macro defined after its use expands when read")
     check(lw["LWIP_IPV6"] == 1 and lw["LWIP_STATS"] is None, "an undefined name reports None")
-    check(cfg["unresolved"] == ["lwipopts_common.h: #if MICROPY_UNKNOWN"],
-          "an #if on an undefined macro is listed as taken false (%r)" % cfg["unresolved"])
+    defs = m.preprocess(src / "micropython", m.LWIP_HEADERS, {"MICROPY_PY_NETWORK_PPP_LWIP": "1"})
+    check(defs.get("PPP_SUPPORT") == "1", "a target macro from TARGET_MACROS resolves a live #if")
+
+    def pp(body, predefined=None):
+        """The defines of one header, or the Unresolved message."""
+        d = tmp / "pp"
+        d.mkdir(exist_ok=True)
+        (d / "h.h").write_text(body)
+        try:
+            return m.preprocess(d, ("h.h",), predefined)
+        except m.Unresolved as e:
+            return "Unresolved: %s" % e
+
+    r = pp("#if MICROPY_X\n#define A 1\n#endif\n")
+    check(isinstance(r, str) and "#if MICROPY_X" in r, "a live #if on an undefined macro is refused (%r)" % r)
+    r = pp("#if 0\n#define A 1\n#elif MICROPY_X\n#define A 2\n#else\n#define A 3\n#endif\n")
+    check(isinstance(r, str) and "#elif MICROPY_X" in r,
+          "#if 0 / #elif MICROPY_X / #else is refused, not sent to #else (%r)" % r)
+    r = pp("#if 0\n#define A 1\n#elif MICROPY_X\n#define A 2\n#else\n#define A 3\n#endif\n",
+           {"MICROPY_X": "1"})
+    check(not isinstance(r, str) and r.get("A") == "2", "#elif MICROPY_X with MICROPY_X 1 takes #elif (%r)" % r)
+    r = pp("#if 0\n#define A 1\n#elif MICROPY_X\n#define A 2\n#else\n#define A 3\n#endif\n",
+           {"MICROPY_X": "0"})
+    check(not isinstance(r, str) and r.get("A") == "3", "#elif MICROPY_X with MICROPY_X 0 takes #else (%r)" % r)
+    r = pp("#if 1\n#define A 1\n#elif MICROPY_X\n#define A 2\n#else\n#define A 3\n#endif\n")
+    check(not isinstance(r, str) and r.get("A") == "1", "#elif after a taken branch is not evaluated (%r)" % r)
+    r = pp("#if 0\n#if MICROPY_X\n#define A 1\n#elif MICROPY_Y\n#define A 2\n#else\n#define A 3\n#endif\n"
+           "#endif\n#define B 1\n")
+    check(not isinstance(r, str) and "A" not in r and r.get("B") == "1",
+          "conditions inside an inactive group are not evaluated (%r)" % r)
+    r = pp("#ifdef MICROPY_X\n#define A 1\n#else\n#define A 2\n#endif\n")
+    check(not isinstance(r, str) and r.get("A") == "2", "#ifdef on an undefined macro takes #else (%r)" % r)
+
+    # Target macros against source rules and ELF evidence.
+    tgt = tmp / "tgt"
+    for name, (_, rules, _) in m.TARGET_MACROS.items():
+        for rel, _ in rules:
+            (tgt / rel).parent.mkdir(parents=True, exist_ok=True)
+    texts = {
+        "micropython/ports/rp2/mpconfigport.h":
+            "#define MICROPY_PY_NETWORK_PPP_LWIP     (MICROPY_PY_LWIP)\n"
+            "#define MICROPY_SSL_MBEDTLS                     (1)\n"
+            "#define MICROPY_CONFIG_ROM_LEVEL                (MICROPY_CONFIG_ROM_LEVEL_EXTRA_FEATURES)\n",
+        "tufty2350/board/mpconfigboard.cmake": "set(MICROPY_PY_LWIP ON)\n",
+        "micropython/py/mpconfig.h": "#define MICROPY_PY_SSL_DTLS (MICROPY_SSL_MBEDTLS && "
+                                     "MICROPY_CONFIG_ROM_LEVEL_AT_LEAST_EXTRA_FEATURES)\n",
+    }
+    for rel, text in texts.items():
+        (tgt / rel).write_text(text)
+    syms = {"memp_PPP_PCB": (0, 12), "mbedtls_ssl_cookie_check": (0, 4)}
+    check(not failing(m.target_checks("t", tgt, syms)), "target macros pass with their source rules and ELF symbols")
+    bad = failing(m.target_checks("t", tgt, {"mbedtls_ssl_cookie_check": (0, 4)}))
+    check(bad == ["t: MICROPY_PY_NETWORK_PPP_LWIP = 1 agrees with the ELF"], "an ELF without PPP pools fails (%r)" % bad)
+    bad = failing(m.target_checks("t", tgt, {"memp_PPP_PCB": (0, 12)}))
+    check(bad == ["t: MICROPY_PY_SSL_DTLS = 1 agrees with the ELF"], "an ELF without DTLS symbols fails (%r)" % bad)
+    (tgt / "tufty2350/board/mpconfigboard.cmake").write_text("set(MICROPY_PY_LWIP OFF)\n")
+    bad = failing(m.target_checks("t", tgt, syms))
+    check(len(bad) == 1 and "source rule" in bad[0], "a changed source rule fails (%r)" % bad)
     check((tls["MBEDTLS_SSL_IN_CONTENT_LEN"], tls["MBEDTLS_SSL_OUT_CONTENT_LEN"]) == (16384, 4096),
           "TLS content sizes follow the include and skip the #if ! branch")
     check(m._eval("defined(A) && !B", {"A": "1", "B": "0"}) == 1, "_eval handles defined, && and !")

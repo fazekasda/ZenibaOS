@@ -82,8 +82,17 @@ The board enables PSRAM with `MICROPY_GC_SPLIT_HEAP` 0, so on a badge with
 PSRAM the GC heap starts at `__psram_end__` and the SRAM range is the
 fallback. The PSRAM size is read at boot and is not in the ELF. The TLS
 figure is record content only, before handshake, certificate and
-allocator overhead. Header conditionals that name a macro outside the two
-header pairs count as false and are listed at the end of `budget.txt`.
+allocator overhead. The headers test two macros that come from the MicroPython
+configuration: `MICROPY_PY_NETWORK_PPP_LWIP` and `MICROPY_PY_SSL_DTLS`.
+Preprocessing the full configuration needs the generated build headers,
+which the image does not install, so `TARGET_MACROS` in `audit.py` pins
+both to 1. For each one the audit checks the source lines that set it
+(`mpconfigport.h`, `mpconfig.h`, the board's `mpconfigboard.cmake`) and
+that the ELF agrees: `memp_PPP_PCB` for PPP, `mbedtls_ssl_cookie_*` and
+`mbedtls_ssl_dtls_replay_*` for DTLS. A live `#if` or a live, not yet
+taken `#elif` that still names an undefined macro fails the audit; it
+never picks a branch. Conditions inside an inactive group or after a
+taken branch are not evaluated, as in C.
 
 The ABI check (`netnative-abi` in `default.nix`) verifies the image
 carries the Rust runtime library for its recorded target, byte for byte

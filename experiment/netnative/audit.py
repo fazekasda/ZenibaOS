@@ -26,6 +26,10 @@ It also reports the budget of both images and the netnative deltas
     values from the image's source tree, cross-checked against the ELF
     where the ELF holds them (MEM_SIZE, MEMP_NUM_TCP_SEG,
     MEMP_NUM_UDP_PCB);
+    the macros the headers take from the MicroPython configuration
+    (TARGET_MACROS) are pinned with the source lines that set them and
+    checked against ELF symbols, and a live #if or #elif that names an
+    undefined macro fails the audit instead of choosing a branch;
   * TLS: the mbedTLS record content sizes from the source tree and the
     record content two TLS clients need;
   * static SRAM per section, the SRAM GC heap and stack boundaries from
@@ -96,6 +100,28 @@ TLS_CLIENTS = 2
 # these.
 LWIP_HEADERS = ("ports/rp2/lwip_inc/lwipopts.h", "extmod/lwip-include/lwipopts_common.h")
 TLS_HEADERS = ("ports/rp2/mbedtls/mbedtls_config_port.h", "extmod/mbedtls/mbedtls_config_common.h")
+# Macros the lwIP and mbedTLS headers test but take from the MicroPython
+# configuration, which needs the generated build headers to preprocess.
+# Each value is pinned here with the source lines that set it, which must
+# still hold, and a symbol pattern the ELF must contain exactly when the
+# value is 1.
+TARGET_MACROS = {
+    # mpconfigport.h sets it to MICROPY_PY_LWIP; the board turns lwIP on.
+    "MICROPY_PY_NETWORK_PPP_LWIP": (1, (
+        ("micropython/ports/rp2/mpconfigport.h",
+         r"^#define MICROPY_PY_NETWORK_PPP_LWIP\s+\(MICROPY_PY_LWIP\)"),
+        ("tufty2350/board/mpconfigboard.cmake", r"^set\(MICROPY_PY_LWIP ON\)"),
+    ), r"memp_PPP_PCB$"),
+    # mpconfig.h: MICROPY_SSL_MBEDTLS and the extra-features ROM level,
+    # both set by the rp2 port.
+    "MICROPY_PY_SSL_DTLS": (1, (
+        ("micropython/py/mpconfig.h", r"^#define MICROPY_PY_SSL_DTLS \(MICROPY_SSL_MBEDTLS && "
+         r"MICROPY_CONFIG_ROM_LEVEL_AT_LEAST_EXTRA_FEATURES\)"),
+        ("micropython/ports/rp2/mpconfigport.h", r"^#define MICROPY_SSL_MBEDTLS\s+\(1\)"),
+        ("micropython/ports/rp2/mpconfigport.h",
+         r"^#define MICROPY_CONFIG_ROM_LEVEL\s+\(MICROPY_CONFIG_ROM_LEVEL_EXTRA_FEATURES\)"),
+    ), r"mbedtls_ssl_(cookie|dtls_replay)_"),
+}
 LWIP_REPORT = ("MEM_SIZE", "MEM_ALIGNMENT", "TCP_MSS", "TCP_WND", "TCP_SND_BUF",
                "MEMP_NUM_TCP_SEG", "MEMP_NUM_UDP_PCB", "TCP_LISTEN_BACKLOG", "LWIP_IPV4",
                "LWIP_IPV6", "LWIP_DHCP", "LWIP_DNS", "LWIP_MDNS_RESPONDER", "LWIP_IGMP",
@@ -261,44 +287,54 @@ def _eval(expr, defines):
         return None
 
 
+class Unresolved(ValueError):
+    """A live #if or #elif names a macro the headers do not define."""
+
+
 def preprocess(root, headers, predefined=None):
     """Object-like #define values of headers below root, in order.
 
-    Follows #include only to the headers listed. A conditional whose
-    expression names an undefined macro counts as false; the second
-    result lists those expressions so the report can show them.
+    Follows #include only to the headers listed. predefined gives the
+    target macros the headers test but do not define (TARGET_MACROS).
+    A live #if or a live, not yet taken #elif whose expression still
+    names an undefined macro raises Unresolved: the audit never guesses
+    a branch. Conditions inside an inactive group, and #elif after a
+    taken branch, are not evaluated, as in C.
     """
     defines = dict(predefined or {})
-    unresolved = []
     wanted = {h: root / h for h in headers}
 
+    def cond(path, d, rest):
+        v = _eval(rest, defines)
+        if v is None:
+            raise Unresolved(f"{path.name}: #{d} {rest} names an undefined macro")
+        return bool(v)
+
     def walk(path):
-        stack = []  # (active, taken)
+        stack = []  # (outer live, this branch active, a branch taken)
         for line in _strip(path.read_text()).splitlines():
             m = re.match(r"\s*#\s*(\w+)\s*(.*?)\s*$", line)
             if not m:
                 continue
             d, rest = m.groups()
-            live = all(a for a, _ in stack)
+            live = all(a for _, a, _ in stack)
             if d in ("if", "ifdef", "ifndef"):
-                if d == "ifdef":
-                    v = 1 if rest in defines else 0
+                if not live:
+                    v = False
+                elif d == "ifdef":
+                    v = rest in defines
                 elif d == "ifndef":
-                    v = 0 if rest in defines else 1
+                    v = rest not in defines
                 else:
-                    v = _eval(rest, defines)
-                    if v is None:
-                        if live:
-                            unresolved.append(f"{path.name}: #if {rest}")
-                        v = 0
-                stack.append((bool(v), bool(v)))
+                    v = cond(path, d, rest)
+                stack.append((live, v, v))
             elif d == "elif":
-                _, taken = stack.pop()
-                v = 0 if taken else (_eval(rest, defines) or 0)
-                stack.append((bool(v), taken or bool(v)))
+                outer, _, taken = stack.pop()
+                v = False if (taken or not outer) else cond(path, d, rest)
+                stack.append((outer, v, taken or v))
             elif d == "else":
-                _, taken = stack.pop()
-                stack.append((not taken, True))
+                outer, _, taken = stack.pop()
+                stack.append((outer, outer and not taken, True))
             elif d == "endif":
                 stack.pop()
             elif not live:
@@ -318,9 +354,25 @@ def preprocess(root, headers, predefined=None):
         if stack:
             raise ValueError(f"{path}: unterminated conditional")
 
-    for h in headers[:1]:
-        walk(wanted[h])
-    return defines, unresolved
+    walk(wanted[headers[0]])
+    return defines
+
+
+def target_checks(tag, source, elf_symbols):
+    """Each TARGET_MACROS value against its source definition and the
+    ELF, as (ok, label, detail) triples."""
+    out = []
+    for name, (value, rules, evidence) in TARGET_MACROS.items():
+        for rel, pattern in rules:
+            path = source / rel
+            text = path.read_text() if path.is_file() else ""
+            out.append((re.search(pattern, text, re.M) is not None,
+                        f"{tag}: {name} source rule holds in {rel}", pattern))
+        hits = sorted(n for n in elf_symbols if re.match(evidence, n))
+        out.append((bool(hits) == bool(value),
+                    f"{tag}: {name} = {value} agrees with the ELF",
+                    f"{len(hits)} symbols match {evidence} ({', '.join(hits[:3])})"))
+    return out
 
 
 def values(defines, names):
@@ -479,10 +531,10 @@ def budget_lines(nn, cand, nn_cfg, cand_cfg, nn_free, cand_free, nn_use, cand_us
 def config(source):
     """The lwIP and TLS values from one image source tree."""
     root = source / "micropython"
-    lwip_defs, lwip_unres = preprocess(root, LWIP_HEADERS)
-    tls_defs, tls_unres = preprocess(root, TLS_HEADERS)
-    return {"lwip": values(lwip_defs, LWIP_REPORT), "tls": values(tls_defs, TLS_REPORT),
-            "unresolved": lwip_unres + tls_unres}
+    target = {n: str(v) for n, (v, _, _) in TARGET_MACROS.items()}
+    lwip_defs = preprocess(root, LWIP_HEADERS, target)
+    tls_defs = preprocess(root, TLS_HEADERS, target)
+    return {"lwip": values(lwip_defs, LWIP_REPORT), "tls": values(tls_defs, TLS_REPORT)}
 
 
 def finish(out_dir, budget=()):
@@ -585,7 +637,15 @@ def main():
 
     # Budget (N06): both images, then the netnative deltas.
     nn_facts, cand_facts = elf_facts(Elf(nn_blob)), elf_facts(Elf(cand_blob))
-    nn_cfg, cand_cfg = config(args.source), config(args.candidate_source)
+    for ok, label, detail in (target_checks("netnative", args.source, Elf(nn_blob).symbols)
+                              + target_checks("candidate", args.candidate_source,
+                                              Elf(cand_blob).symbols)):
+        check(ok, label, detail)
+    try:
+        nn_cfg, cand_cfg = config(args.source), config(args.candidate_source)
+    except Unresolved as e:
+        check(False, "the configuration headers resolve", str(e))
+        return finish(args.out)
     nn_free, cand_free = (fw[0][1], fw[1][1]) if len(fw) == 2 else (None, None)
     for ok, label, detail in (budget_checks("netnative", nn_facts, nn_cfg["lwip"], nn_cfg["tls"], nn_free)
                               + budget_checks("candidate", cand_facts, cand_cfg["lwip"],
@@ -594,9 +654,8 @@ def main():
         check(ok, label, detail)
     budget = budget_lines(nn_facts, cand_facts, nn_cfg, cand_cfg, nn_free, cand_free,
                           *(uses if len(uses) == 2 else (None, None)))
-    for tag, cfg in (("netnative", nn_cfg), ("candidate", cand_cfg)):
-        for u in cfg["unresolved"]:
-            budget.append(f"{tag}: taken as false, names an undefined macro: {u}")
+    for name, (value, _, _) in TARGET_MACROS.items():
+        budget.append(f"target macro {name} = {value} (source rules and ELF checked)")
 
     report.append("")
     report.append(f"candidate UF2  sha256 {cand_sha}  {cand_uf2.stat().st_size} bytes")
