@@ -328,8 +328,14 @@
           # Task N07. The pinned raw lwIP core with fake netif, clock and
           # allocator.
           netnative-lwip-tests = netnative.lwipTests;
+          # Task N18. The profile storage adapter on the patched FAT driver,
+          # with an unpatched control.
+          netnative-profile-tests = netnative.profileTests;
           # Task N11. The guest to core 0 command queue.
           netnative-queue-tests = netnative.queueTests;
+          # Task N22. The station adapter over the pinned CYW43 headers and
+          # lwIP DHCP client, with a fake driver, lock and DHCP server.
+          netnative-station-tests = netnative.stationTests;
           # Task N15. The core 0 driver step over the command queue.
           netnative-step-tests = netnative.stepTests;
           # The firmware size budget of the U03 and candidate audits at its
