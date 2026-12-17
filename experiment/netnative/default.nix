@@ -34,6 +34,9 @@
 # queueTests: firmware/net/queue.c, the guest to core 0 command queue
 #            (N11), under ASan and UBSan, TSan and plain, plus planted
 #            mutants of the queue that named cases must catch.
+# netOpsTests: firmware/runtime/zeniba_net_ops.c, readiness watches on
+#            operation handles (N12), linked with the real zeniba_ops.c,
+#            under the same three builds, plus planted mutants.
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
@@ -371,6 +374,38 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no unix port or image: the two runtime sources, the ABI header
+  # and the test.
+  netOpsTests =
+    pkgs.runCommandCC "check-netnative-net-ops-tests"
+      {
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net/net_abi.h
+            ../../firmware/runtime/zeniba_ops.c
+            ../../firmware/runtime/zeniba_ops.h
+            ../../firmware/runtime/zeniba_net_ops.c
+            ../../firmware/runtime/zeniba_net_ops.h
+            ./test/native/net_ops
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/net_ops/run.sh" "$src/firmware/runtime" \
+          "$src/firmware/net" "$TMPDIR/net_ops" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 22
+        for b in sanitized thread plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 9
+        grep -qx 'net ops host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
 in
 {
   inherit
@@ -381,5 +416,6 @@ in
     hostTests
     lwipTests
     queueTests
+    netOpsTests
     ;
 }
