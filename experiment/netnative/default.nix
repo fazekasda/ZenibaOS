@@ -50,6 +50,10 @@
 #            lock and DHCP server, sanitized and plain, an Arm compile and
 #            mutants of station.c that must fail. Its own check, so the
 #            registrations of other C rows stay separate.
+# apTests:   firmware/net/ap.c (N49), the access point adapter, against
+#            the pinned CYW43 headers and lwIP core with a fake driver and
+#            lock, sanitized and plain, an Arm compile and mutants of ap.c
+#            that must fail.
 # scanTests: firmware/net/scan.c (N25), the SET05 scan table plus the
 #            BSSID projection: its own harness, the unchanged SET05
 #            host_scan.c, a differential against the SET05 table, an Arm
@@ -523,6 +527,37 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no image and no unix port. 10 cases in the sanitized run, 3
+  # builds and 12 mutants.
+  apTests =
+    pkgs.runCommandCC "check-netnative-ap-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/ap
+            ./test/station/include
+          ];
+        };
+      }
+      ''
+        status=0
+        ARM_CC=arm-none-eabi-gcc bash "$src/experiment/netnative/test/ap/run.sh" \
+          "$src/firmware/net" ${cyw43Src} ${lwipSrc} "$TMPDIR/ap" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 25
+        grep -qx 'ap host tests: ok' test-log
+        grep -qx 'ok   build sanitized (status 0)' test-log
+        grep -qx 'ok   build plain (status 0)' test-log
+        grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 12
+        grep -qx 'ap harness: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   scanTests =
     pkgs.runCommandCC "check-netnative-scan-tests"
       {
@@ -702,6 +737,7 @@ in
     queueTests
     resolverTests
     stationTests
+    apTests
     scanTests
     stepTests
     tcpConnectTests
