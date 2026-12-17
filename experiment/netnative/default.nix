@@ -35,6 +35,8 @@
 #            on its own unix ports (netprofile with the S06 FAT patch and
 #            netprofileControl without it). Separate from hostTests so the
 #            N11 queue tests and this row register independently.
+# trustTests: the N34 trust anchor reader, firmware/net/trust.c, on its
+#            own unix port (nettrust).
 # queueTests: firmware/net/queue.c, the guest to core 0 command queue
 #            (N11), under ASan and UBSan, TSan and plain, plus planted
 #            mutants of the queue that named cases must catch.
@@ -376,6 +378,27 @@ let
         cp test-log control-log "$out/"
       '';
 
+  trustTests =
+    pkgs.runCommand "check-netnative-trust-tests"
+      {
+        env = {
+          MICROPYPATH = "";
+          ASAN_OPTIONS = "detect_leaks=0:exitcode=1";
+          UBSAN_OPTIONS = "halt_on_error=1:print_stacktrace=1";
+        };
+      }
+      ''
+        status=0
+        ${ports.nettrust}/bin/micropython ${./test/trust/trust.py} > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(tail -n 1 test-log)" = "trust: ok"
+        ! grep -q '^FAIL ' test-log
+        test "$(grep -c '^ok   ' test-log)" -eq 96
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
+
   # Needs no unix port or image: only the queue sources and its test.
   queueTests =
     pkgs.runCommandCC "check-netnative-queue-tests"
@@ -414,5 +437,6 @@ in
     lwipTests
     profileTests
     queueTests
+    trustTests
     ;
 }

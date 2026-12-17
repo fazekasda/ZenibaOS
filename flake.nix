@@ -331,6 +331,8 @@
           # Task N18. The profile storage adapter on the patched FAT driver,
           # with an unpatched control.
           netnative-profile-tests = netnative.profileTests;
+          # Task N34. The trust anchor reader on the pinned FAT driver.
+          netnative-trust-tests = netnative.trustTests;
           # Task N11. The guest to core 0 command queue.
           netnative-queue-tests = netnative.queueTests;
           # The firmware size budget of the U03 and candidate audits at its
