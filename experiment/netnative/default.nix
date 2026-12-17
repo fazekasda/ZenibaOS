@@ -61,6 +61,9 @@
 # tcpConnectTests: firmware/net/tcp_connect.c, the raw TCP client connect
 #            (N30), over the pinned lwIP core with the N07 options: ASan and
 #            UBSan and plain, planted mutants and an Arm compile.
+# udpTests: firmware/net/udp.c, raw UDP endpoints (N27), over the pinned
+#            lwIP core with the N07 options: ASan and UBSan and plain, a
+#            model differential, planted mutants and an Arm compile.
 # netOpsTests: firmware/runtime/zeniba_net_ops.c, readiness watches on
 #            operation handles (N12), linked with the real zeniba_ops.c,
 #            under the same three builds, plus planted mutants.
@@ -614,6 +617,39 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no image and no unix port. 14 cases, 2 builds, 12 mutants and
+  # the Arm compile.
+  udpTests =
+    pkgs.runCommandCC "check-netnative-udp-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/lwip/include
+            ./test/native/udp
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/udp/run.sh" "$src/firmware/net" \
+          ${lwipSrc} "$src/experiment/netnative/test/lwip/include" "$TMPDIR/udp" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 29
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 12
+        grep -q '^note sanitized differential: 16 seeds, 32000 operations, 0 differences$' test-log
+        grep -q '^ok   arm compile ' test-log
+        grep -qx 'udp host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   # Needs no unix port or image: the two runtime sources, the ABI header
   # and the test.
   netOpsTests =
@@ -663,6 +699,7 @@ in
     scanTests
     stepTests
     tcpConnectTests
+    udpTests
     netOpsTests
     ;
 }
