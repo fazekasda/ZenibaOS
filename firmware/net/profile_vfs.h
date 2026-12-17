@@ -28,6 +28,14 @@
 // during a VFS call: the owner and the adapter run in thread mode on the
 // same core, which is the exclusion the volume owner already relies on.
 //
+// Names. The adapter passes the VFS object volume-absolute names
+// ("/wifi.json", "/wifi.new"), so the volume's current directory never
+// changes which file a call touches.
+//
+// Soft reset. The attached object is a GC root in MP_STATE_VM. The owner
+// (N45, the quiesce and soft-reset path) must call zpv_detach() before a
+// soft reset; nothing here clears the root on its own.
+//
 // Errors. Every call returns a zpv_result_t. VFS exceptions are caught here
 // and never reach the caller. The OSError number of the last failure, if
 // any, is kept in the transaction for diagnostics; it never carries a path,
@@ -89,14 +97,25 @@ zpv_result_t zpv_begin(zpv_txn_t *t);
 void zpv_end(zpv_txn_t *t);
 
 // Reads at most cap bytes from the start of the file into buf and stores
-// the count in *len. Short reads are repeated until cap bytes are read or
+// the count in *len. V1 _read makes one read(cap) call; a FAT read returns
+// short only at the end of the file, so the loop gives the same bytes. When
+// a read fails and the close fails too, the read error is the result. Short reads are repeated until cap bytes are read or
 // the file ends. A file longer than cap is read to cap bytes: the caller
 // passes one byte more than its limit to see an oversized file.
 zpv_result_t zpv_read(zpv_txn_t *t, zpv_name_t name, uint8_t *buf, size_t cap, size_t *len);
 
 // Creates or truncates the file, writes len bytes, flushes and closes it.
-// A write that reports fewer bytes than len, or no count, is ZPV_EIO.
 // Returns ZPV_OK only after close() returned.
+//
+// Differences from V1 zeniba_wifi._write, which runs the same steps in a
+// `with` block:
+// - A count other than len is ZPV_EIO, as in V1. V1 also accepts None from
+//   write(); here None is ZPV_EIO, since a FAT file never returns it.
+// - When write or flush fails and the close then fails too, V1's `with`
+//   block raises the close error, chained over the first one. Here the
+//   first failure is the result and its errno is kept; the close error is
+//   dropped. Either way the call fails and the file is closed once.
+// - When only the close fails, both report the close error.
 zpv_result_t zpv_write(zpv_txn_t *t, zpv_name_t name, const uint8_t *data, size_t len);
 
 // Renames from over to. The FAT driver removes an existing target first.

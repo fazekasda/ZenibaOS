@@ -246,10 +246,16 @@ a mount generation. A transaction records the generation when it begins,
 and every call fails with `ZPV_ESTALE` once it changed and with
 `ZPV_ENODEV` when `/system` holds another object. Each read or write closes
 its file exactly once and drops it, even when the close fails.
+The adapter names the files from the volume's root (`/wifi.json`), so an
+`os.chdir()` into a subdirectory of `/system` cannot redirect it. The owner
+must detach before a soft reset, because the attached object is a GC root
+(N45). `profile_vfs.h` lists where results differ from V1 `_write`: `None`
+from `write()` is `EIO`, and when a write or flush fails and the close fails
+too, the first error is the result.
 
 The fixture runs on its own unix ports, `netprofile` and
 `netprofileControl` in `experiment/unix-ports.nix`, through a test binding
-`_zpvtest` with a RAM block device in C. It covers ownership, unmount and
+`_zpvtest` with a RAM block device in C. It covers ownership, the volume's current directory, unmount and
 stale generations, short reads and writes on a scripted VFS, failed flush
 and close, and the deferred finaliser: a writer whose close failed, dropped
 by the adapter, does no I/O when the collector finalises it after a

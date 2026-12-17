@@ -26,10 +26,13 @@ static const char *const s_paths[2] = {
     ZPV_ROOT "/wifi.new",
 };
 
-// The same names relative to the VFS object.
+// The same names as the VFS object sees them. They start at the volume's
+// root: FatFs resolves a name without a leading slash against the volume's
+// current directory, which os.chdir() into a subdirectory of /system sets
+// and a later os.chdir() elsewhere leaves in place.
 static const char *const s_names[2] = {
-    "wifi.json",
-    "wifi.new",
+    "/wifi.json",
+    "/wifi.new",
 };
 
 static void advance(void) {

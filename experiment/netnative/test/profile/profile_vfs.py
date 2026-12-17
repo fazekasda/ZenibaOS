@@ -140,6 +140,9 @@ class ScriptVfs:
         pass
 
     def open(self, name, mode):
+        if not name.startswith("/"):
+            # The adapter must name files from the volume's root.
+            raise OSError(EIO)
         if self.script.open_exc:
             raise self.script.open_exc
         if "r" in mode and name not in self.data:
@@ -147,6 +150,8 @@ class ScriptVfs:
         return ScriptFile(self, name, mode)
 
     def rename(self, a, b):
+        if not (a.startswith("/") and b.startswith("/")):
+            raise OSError(EIO)
         if self.script.rename_exc:
             raise self.script.rename_exc
         if a not in self.data:
@@ -288,6 +293,35 @@ check(z.read(z.FILE, 10)[0] == z.EINVAL, "read after end: EINVAL")
 z.end()
 check(z.begin() == z.OK, "end is idempotent and frees the slot")
 
+# ---- the volume's current directory -------------------------------------------
+
+# os.chdir() into a subdirectory sets the FAT's own current directory, and
+# os.chdir() elsewhere leaves it there. The adapter must still use the root.
+os.mkdir(ROOT + "/sub")
+for name in ("wifi.json", "wifi.new"):
+    with open(ROOT + "/sub/" + name, "wb") as f:
+        f.write(b"sub " + name.encode())
+with open(ROOT + "/wifi.json", "wb") as f:
+    f.write(b"root record")
+try:
+    os.remove(ROOT + "/wifi.new")
+except OSError:
+    pass
+os.chdir(ROOT + "/sub")
+os.chdir("/")
+check(z.read(z.FILE, 2049) == (z.OK, 0, b"root record"), "after chdir: read takes the root wifi.json")
+check(z.read(z.TMP, 2049)[0] == z.ENOENT, "after chdir: the root wifi.new is absent")
+check(z.write(z.TMP, b"root next") == (z.OK, 0), "after chdir: write wifi.new")
+check(host_read("wifi.new") == b"root next", "after chdir: the write went to the root")
+check(z.rename(z.TMP, z.FILE) == (z.OK, 0), "after chdir: rename")
+check(host_read("wifi.json") == b"root next" and host_read("wifi.new") is None,
+      "after chdir: the rename replaced the root wifi.json")
+check(host_read("sub/wifi.json") == b"sub wifi.json" and host_read("sub/wifi.new") == b"sub wifi.new",
+      "after chdir: the files in the subdirectory are untouched")
+os.chdir(ROOT + "/sub")
+check(z.read(z.FILE, 2049) == (z.OK, 0, b"root next"), "inside the subdirectory: read takes the root file")
+os.chdir("/")
+
 # ---- ownership -----------------------------------------------------------------
 
 check(z.read(z.FILE, 10)[0] == z.OK, "the owned volume reads")
@@ -300,7 +334,7 @@ vfs.mount(other, ROOT)
 check(z.read(z.FILE, 10)[0] == z.ENODEV, "another FAT object at /system: ENODEV")
 vfs.umount(ROOT)
 ph = ScriptVfs()
-ph.data["wifi.json"] = b"placeholder"
+ph.data["/wifi.json"] = b"placeholder"
 vfs.mount(ph, ROOT)
 check(z.read(z.FILE, 20)[0] == z.ENODEV, "a placeholder at /system: ENODEV")
 vfs.umount(ROOT)
@@ -320,8 +354,10 @@ check(z.begin() == z.OK, "begin under generation g1")
 z.detach()
 check(not z.attached() and z.generation() != g1, "detach advances the generation")
 check(z.read(z.FILE, 10)[0] == z.ESTALE, "read after detach: ESTALE")
+with open(ROOT + "/wifi.new", "wb") as f:
+    f.write(b"keep")
 check(z.write(z.TMP, b"a")[0] == z.ESTALE, "write after detach: ESTALE")
-check(host_read("wifi.new") == b"", "a stale write touched nothing")
+check(host_read("wifi.new") == b"keep", "a stale write touched nothing")
 check(z.begin_other() == z.EBUSY, "the stale transaction still holds the slot")
 check(z.attach(fs) == z.OK, "reattach the same object")
 check(z.rename(z.TMP, z.FILE)[0] == z.ESTALE, "the same object reattached: still ESTALE")
@@ -344,7 +380,7 @@ check(z.attach(sv) == z.OK, "attach a scripted VFS")
 check(z.begin() == z.OK, "begin on the scripted VFS")
 body = bytes(range(256)) * 8 + b"!"  # 2,049 bytes
 
-sv.data["wifi.json"] = body
+sv.data["/wifi.json"] = body
 sv.script = Script(chunk=1)
 check(z.read(z.FILE, 2049) == (z.OK, 0, body), "short reads of one byte are repeated")
 sv.script = Script(chunk=100)
@@ -389,11 +425,11 @@ check(closes(sv)[n:] == [1] * 6, "every write closed its file exactly once")
 drop_and_collect()
 check(closes(sv)[n:] == [1] * 6, "no close is repeated after a collection")
 sv.script = Script()
-check(z.write(z.TMP, b"abcdef") == (z.OK, 0) and sv.data["wifi.new"] == b"abcdef", "a whole write")
+check(z.write(z.TMP, b"abcdef") == (z.OK, 0) and sv.data["/wifi.new"] == b"abcdef", "a whole write")
 sv.script = Script(rename_exc=OSError(EIO))
 check(z.rename(z.TMP, z.FILE) == (z.EIO, EIO), "rename raising: EIO")
 sv.script = Script()
-check(z.rename(z.TMP, z.FILE) == (z.OK, 0) and sv.data["wifi.json"] == b"abcdef", "rename on the scripted VFS")
+check(z.rename(z.TMP, z.FILE) == (z.OK, 0) and sv.data["/wifi.json"] == b"abcdef", "rename on the scripted VFS")
 z.end()
 z.detach()
 vfs.umount(ROOT)

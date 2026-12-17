@@ -363,7 +363,7 @@ let
         [ "$status" -eq 0 ]
         test "$(tail -n 1 test-log)" = "profile_vfs: ok"
         ! grep -q '^FAIL ' test-log
-        test "$(grep -c '^ok   ' test-log)" -eq 95
+        test "$(grep -c '^ok   ' test-log)" -eq 103
         status=0
         ${ports.netprofileControl}/bin/micropython "$fixture" control > control-log 2>&1 || status=$?
         cat control-log
