@@ -10,6 +10,7 @@ pub mod handles;
 pub mod http;
 pub mod profile;
 pub mod profile_codec;
+pub mod profile_store;
 pub mod schedule;
 pub mod sntp;
 pub mod station;
