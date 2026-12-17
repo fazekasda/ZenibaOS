@@ -34,6 +34,9 @@
 # queueTests: firmware/net/queue.c, the guest to core 0 command queue
 #            (N11), under ASan and UBSan, TSan and plain, plus planted
 #            mutants of the queue that named cases must catch.
+# stepTests: firmware/net/net_step.c, the core 0 driver step (N15), over
+#            the real queue: ASan and UBSan, TSan and plain, planted
+#            mutants that named cases must catch, and an Arm compile.
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
@@ -371,6 +374,35 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no unix port or image: only the driver and queue sources.
+  stepTests =
+    pkgs.runCommandCC "check-netnative-step-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/native/step
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/step/run.sh" "$src/firmware/net" \
+          "$TMPDIR/step" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 24
+        for b in sanitized thread plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 9
+        grep -q '^ok   arm compile ' test-log
+        grep -qx 'step host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
 in
 {
   inherit
@@ -381,5 +413,6 @@ in
     hostTests
     lwipTests
     queueTests
+    stepTests
     ;
 }
