@@ -397,9 +397,9 @@ impl RequestParser {
         let mut written = 0;
         if self.state == State::Head {
             consumed = self.feed_head(input);
-            if self.state != State::Body {
-                return self.progress(consumed, 0);
-            }
+            // Stop at the end of the head, also when body bytes follow, so
+            // the caller can dispatch the head first.
+            return self.progress(consumed, 0);
         }
         while self.state == State::Body {
             let rest = input.get(consumed..).unwrap_or_default();
@@ -1768,9 +1768,66 @@ mod tests {
         let wire = post("Transfer-Encoding: chunked\r\n", b"1\r\na\r\n0\r\n\r\n");
         let mut parser = RequestParser::new();
         let mut out = [0u8; 1];
+        let head = wire.len() - 11;
         let first = parser.feed(&wire, &mut out);
-        assert_eq!((first.written, first.state), (1, DONE));
-        assert_eq!(first.consumed, wire.len());
+        assert_eq!(
+            (first.consumed, first.written, first.state),
+            (head, 0, State::Body)
+        );
+        let second = parser.feed(&wire[head..], &mut out);
+        assert_eq!((second.written, second.state), (1, DONE));
+        assert_eq!(second.consumed, 11);
+    }
+
+    /// The head is returned on its own, even when the body and a pipelined
+    /// request arrive in the same buffer and `out` has room.
+    #[test]
+    fn head_boundary() {
+        let next = get("");
+        for (wire, body) in [
+            (post("Content-Length: 3\r\n", b"abc"), 3),
+            (
+                post("Transfer-Encoding: chunked\r\n", b"3\r\nabc\r\n0\r\n\r\n"),
+                13,
+            ),
+        ] {
+            let head = wire.len() - body;
+            let mut input = wire.clone();
+            input.extend_from_slice(&next);
+            let mut parser = RequestParser::new();
+            let mut out = [0u8; 64];
+            let first = parser.feed(&input, &mut out);
+            assert_eq!(
+                (first.consumed, first.written, first.state),
+                (head, 0, State::Body)
+            );
+            assert_eq!(parser.method(), Some(Method::Post));
+            assert_eq!(parser.received(), 0);
+            let second = parser.feed(&input[head..], &mut out);
+            assert_eq!(
+                (second.consumed, second.written, second.state),
+                (body, 3, DONE)
+            );
+            assert_eq!(&out[..3], b"abc");
+            // The pipelined request is untouched until the next one starts.
+            let rest = &input[wire.len()..];
+            assert_eq!(rest, &next[..]);
+            assert_eq!(parser.feed(rest, &mut out).consumed, 0);
+            assert!(parser.next_request());
+            let third = parser.feed(rest, &mut out);
+            assert_eq!(
+                (third.consumed, third.written, third.state),
+                (next.len(), 0, DONE)
+            );
+            assert_eq!(parser.method(), Some(Method::Get));
+        }
+        // The case from the review: the head ends at its blank line.
+        let input = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabcGET";
+        let first = RequestParser::new().feed(input, &mut [0u8; 16]);
+        assert_eq!(
+            (first.consumed, first.written, first.state),
+            (input.len() - 6, 0, State::Body)
+        );
     }
 
     #[test]
