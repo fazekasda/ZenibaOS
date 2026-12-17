@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Changes to the saved Wi-Fi profiles: V1 `zeniba_wifi.save`, `select`,
-//! `forget`, `replace`, `edit`, `rekey`, the file half of `forget_network`
-//! and `forget_all`, and the plan check and post-address save of
+//! `forget`, `replace`, `edit`, `rekey`, the file half of `forget_network`,
+//! `forget_all` and `disable`, and the plan check and post-address save of
 //! `join_network`. The store (N19) reads and commits the file; this module
 //! picks what to commit.
 //!
@@ -571,6 +571,28 @@ impl Profiles {
         plan.clear();
         let summary = self.commit(volume, &plan, base.promote)?;
         Ok(Forgotten { summary, gone })
+    }
+
+    /// The file half of V1 `disable`: select no network. Writes only a record
+    /// that selects a network or that was read from `wifi.new` alone, which
+    /// it promotes. Returns `None` when it wrote nothing: an absent or
+    /// malformed file already boots offline and is left as it is, and so is
+    /// a `wifi.json` that selects none. `Unreadable` and `Unavailable` mean
+    /// the next boot may still join; the caller turns the radio off anyway.
+    pub fn disable(&mut self, volume: &mut impl Volume) -> Result<Option<Summary>, EditError> {
+        let loaded = self.store.load(volume);
+        match loaded.summary.state() {
+            State::Ok => {}
+            State::Absent | State::Malformed => return Ok(None),
+            State::Unavailable => return Err(EditError::Unavailable),
+            State::Unreadable => return Err(EditError::Unreadable),
+        }
+        let mut plan = Plan::of(loaded.record.as_ref());
+        if plan.selected.is_none() && !loaded.promote {
+            return Ok(None);
+        }
+        plan.selected = None;
+        self.commit(volume, &plan, loaded.promote).map(Some)
     }
 
     /// The check V1 `join_network(save=True)` makes before it joins. Writes
@@ -1377,6 +1399,122 @@ mod tests {
         assert_eq!(saved(&v), want(Some(E), &[A, E, C, D]));
         p.save_joined(&mut v, A.0, b"", None, false).unwrap();
         assert_eq!(saved(&v), want(Some((A.0, b"")), &[(A.0, b""), E, C, D]));
+    }
+
+    // ---- disable (SET03 wifi_trial "disable") ----
+
+    #[test]
+    fn disable_clears_the_selection_and_keeps_the_networks() {
+        let mut p = profiles();
+        let mut v = Fake::with(&json(Some(B.0), &[A, B]));
+        let summary = p.disable(&mut v).unwrap().expect("written");
+        assert!(summary.selected().is_none());
+        assert_eq!(saved(&v), want(None, &[A, B]));
+        assert!(p.selected().is_none());
+    }
+
+    #[test]
+    fn disable_leaves_absent_malformed_and_unselected_files_alone() {
+        let unselected = json(None, &[A]);
+        for file in [None, Some(MALFORMED), Some(unselected.as_bytes())] {
+            let mut p = profiles();
+            let mut v = Fake::mount(file, None);
+            assert!(p.disable(&mut v).unwrap().is_none());
+            assert_eq!(v.writes(), 0);
+            assert_eq!(v.files[0].as_deref(), file);
+        }
+    }
+
+    #[test]
+    fn disable_promotes_a_temporary_only_record_even_without_selection() {
+        for selected in [None, Some(A.0)] {
+            let temp = json(selected, &[A, B]);
+            let mut p = profiles();
+            let mut v = Fake::mount(None, Some(temp.as_bytes()));
+            p.disable(&mut v).unwrap().expect("written");
+            assert_eq!(
+                v.calls
+                    .iter()
+                    .filter(|c| matches!(c, Call::Rename(..)))
+                    .count(),
+                2
+            );
+            assert_eq!(saved(&v), want(None, &[A, B]));
+            assert!(v.files[1].is_none());
+        }
+    }
+
+    #[test]
+    fn disable_reports_why_it_could_not_write() {
+        let mut p = profiles();
+        let mut v = Fake::with(&json(Some(A.0), &[A]));
+        v.state = Some("released");
+        assert_eq!(p.disable(&mut v).unwrap_err(), EditError::Unavailable);
+        let mut v =
+            Fake::with(&json(Some(A.0), &[A])).fail(Call::Read(Name::File), VfsError::Io, 3);
+        let e = p.disable(&mut v).unwrap_err();
+        assert_eq!(e, EditError::Unreadable);
+        assert_eq!(format!("{e}"), "saved settings unreadable");
+        assert_eq!(v.writes(), 0);
+        let mut v =
+            Fake::with(&json(Some(A.0), &[A])).fail(Call::Write(Name::Temp), VfsError::Io, 1);
+        assert_eq!(
+            p.disable(&mut v).unwrap_err(),
+            EditError::Commit(CommitError::Vfs(VfsError::Io))
+        );
+        assert_eq!(saved(&v), want(Some(A), &[A]));
+    }
+
+    // ---- temporary-only records under strict and confirmed edits ----
+
+    /// A strict edit of a record that only `wifi.new` holds promotes it like
+    /// an ordinary one: the temporary record is not malformed.
+    #[test]
+    fn strict_edits_promote_a_temporary_only_record() {
+        for i in [4, 5, 6, 7, 11] {
+            let temp = json(Some(A.0), &[A, B]);
+            let mut p = profiles();
+            let mut v = Fake::mount(None, Some(temp.as_bytes()));
+            let (name, result) = run(i, &mut p, &mut v);
+            result.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let first = v
+                .calls
+                .iter()
+                .find(|c| matches!(c, Call::Write(_) | Call::Rename(..)))
+                .copied();
+            assert_eq!(first, Some(Call::Rename(Name::Temp, Name::File)), "{name}");
+            assert!(v.files[1].is_none(), "{name}");
+            assert!(v.files[0].is_some(), "{name}");
+        }
+        // check_join reads the temporary record and writes nothing.
+        let temp = json(Some(A.0), &[A, B, C, D]);
+        let mut p = profiles();
+        let mut v = Fake::mount(None, Some(temp.as_bytes()));
+        assert_eq!(
+            p.check_join(&mut v, E.0, E.1, None, false),
+            Err(EditError::FullNameOne)
+        );
+        assert_eq!(p.check_join(&mut v, E.0, E.1, Some(B.0), false), Ok(()));
+        assert_eq!(v.writes(), 0);
+    }
+
+    #[test]
+    fn forget_all_promotes_a_temporary_only_record() {
+        let temp = json(Some(A.0), &[A, B]);
+        let mut p = profiles();
+        let mut v = Fake::mount(None, Some(temp.as_bytes()));
+        let forgotten = p.forget_all(&mut v, true).unwrap();
+        assert_eq!(forgotten.gone.len(), 2);
+        assert!(forgotten.gone.contains(A.0) && forgotten.gone.contains(B.0));
+        assert_eq!(
+            v.calls
+                .iter()
+                .filter(|c| matches!(c, Call::Rename(..)))
+                .count(),
+            2
+        );
+        assert_eq!(saved(&v), want(None, &[]));
+        assert!(v.files[1].is_none());
     }
 
     // ---- promotion and commit failures (S06 "interrupted save") ----
