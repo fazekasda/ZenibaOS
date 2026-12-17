@@ -291,3 +291,15 @@ void zn_queue_done(zn_queue_t *q, zn_queue_item_t *item) {
     }
     item->bytes = NULL;
 }
+
+unsigned zn_queue_used(zn_queue_t *q) {
+    unsigned used = 0;
+    lock(q);
+    for (unsigned n = 0; n < ZN_QUEUE_DEPTH; n++) {
+        if (q->ring[n].state != ZN_QUEUE_FREE) {
+            used++;
+        }
+    }
+    unlock(q);
+    return used;
+}
