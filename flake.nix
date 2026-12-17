@@ -328,6 +328,8 @@
           # Task N07. The pinned raw lwIP core with fake netif, clock and
           # allocator.
           netnative-lwip-tests = netnative.lwipTests;
+          # Task N11. The guest to core 0 command queue.
+          netnative-queue-tests = netnative.queueTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =
