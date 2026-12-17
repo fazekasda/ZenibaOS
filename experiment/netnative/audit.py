@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Artifact audit for the netnative experiment image (task N03).
+"""Artifact audit for the netnative experiment image (tasks N03, N06).
 
 The netnative image is the V1 candidate with its board and version
 identity strings renamed to "netnative". The audit proves the rename
-against the candidate it derives from, without rewriting either image:
+against the candidate it derives from, without rewriting either image
+(N03):
 
   * identity: picotool names the netnative version string in the UF2
     and no V1 string; the netnative ELF carries the netnative board
@@ -17,15 +18,44 @@ against the candidate it derives from, without rewriting either image:
   * size: the netnative image is no larger than the candidate's and at
     most SIZE_DELTA_MAX bytes smaller, the identity strings' share.
 
-Writes report.txt and picotool.txt to --out. Exits 1 on any failed
-check. The runtime library and the Arm/soft-float ABI belong to the
-abiCheck target, not this audit.
+It also reports the budget of both images and the netnative deltas
+(N06):
+
+  * lwIP: every memp pool's element size and count, read from the pool
+    descriptors in the ELF, and the lwIP heap (ram_heap); the lwipopts
+    values from the image's source tree, cross-checked against the ELF
+    where the ELF holds them (MEM_SIZE, MEMP_NUM_TCP_SEG,
+    MEMP_NUM_UDP_PCB);
+    the macros the headers take from the MicroPython configuration
+    (TARGET_MACROS) are pinned with the source lines that set them and
+    checked against ELF symbols, and a live #if or #elif that names an
+    undefined macro fails the audit instead of choosing a branch;
+  * TLS: the mbedTLS record content sizes from the source tree and the
+    record content two TLS clients need;
+  * static SRAM per section, the SRAM GC heap and stack boundaries from
+    the linker symbols, and where the PSRAM GC heap starts;
+  * firmware partition use and free space, from layout.py;
+  * frozen modules, from mp_frozen_names.
+
+The budget checks fail when static SRAM runs into the GC heap, the GC
+heap into the stacks or the stacks out of SRAM; when an lwIP pool or
+the lwIP heap is not in .bss; when two TLS clients' record content
+does not fit the SRAM GC heap; when the firmware partition keeps less
+than FREE_MIN bytes; when a header value disagrees with the ELF; when
+zeniba_layout.h holds another partition table than V1_LAYOUT; and when
+the netnative frozen modules differ from the candidate's other than by
+FROZEN_ADDED and FROZEN_REMOVED.
+
+Writes report.txt, budget.txt and picotool.txt to --out. Exits 1 on
+any failed check. The runtime library and the Arm/soft-float ABI belong
+to the abiCheck target, not this audit.
 """
 
 import argparse
 import hashlib
 import pathlib
 import re
+import struct
 import subprocess
 import sys
 
@@ -39,6 +69,71 @@ NN_VERSION = "bw-1.29.0-gc-zenibaos-netnative"
 # The rename shrinks the board and version strings. The image may be at
 # most that much smaller, and never larger.
 SIZE_DELTA_MAX = 24
+
+# The V1 partition table (docs/storage-layout.md), as offset and size in
+# bytes. A change to firmware/storage/zeniba_layout.h fails the audit.
+V1_LAYOUT = {
+    "FIRMWARE": (0x000000, 0x200000),
+    "RECOVERY": (0x200000, 0x100000),
+    "PUBLIC": (0x300000, 0xC00000),
+    "PRIVATE": (0xF00000, 0x0FE000),
+    "RESERVED": (0xFFE000, 0x002000),
+}
+# The free floor of the firmware partition (docs/size-budget.md and the
+# Flash row of docs/network-design.md).
+FREE_MIN = 384 * 1024
+# RP2350 SRAM: 512 KiB striped plus the two 4 KiB scratch banks.
+SRAM_START = 0x20000000
+SRAM_END = 0x20082000
+# Sections that hold static SRAM.
+RAM_SECTIONS = (".ram_vector_table", ".uninitialized_data", ".data", ".bss")
+# Frozen modules the netnative image may add to or remove from the
+# candidate's. Rows that freeze or drop a module update these.
+FROZEN_ADDED = ()
+FROZEN_REMOVED = ()
+# Two existing TLS clients must still fit (docs/network-design.md, TLS
+# and VM row).
+TLS_CLIENTS = 2
+
+# The configuration headers below the micropython directory of the image
+# source, in include order. The preprocessor follows only includes among
+# these.
+LWIP_HEADERS = ("ports/rp2/lwip_inc/lwipopts.h", "extmod/lwip-include/lwipopts_common.h")
+TLS_HEADERS = ("ports/rp2/mbedtls/mbedtls_config_port.h", "extmod/mbedtls/mbedtls_config_common.h")
+# Macros the lwIP and mbedTLS headers test but take from the MicroPython
+# configuration, which needs the generated build headers to preprocess.
+# Each value is pinned here with the source lines that set it, which must
+# still hold, and a symbol pattern the ELF must contain exactly when the
+# value is 1.
+TARGET_MACROS = {
+    # mpconfigport.h sets it to MICROPY_PY_LWIP; the board turns lwIP on.
+    "MICROPY_PY_NETWORK_PPP_LWIP": (1, (
+        ("micropython/ports/rp2/mpconfigport.h",
+         r"^#define MICROPY_PY_NETWORK_PPP_LWIP\s+\(MICROPY_PY_LWIP\)"),
+        ("tufty2350/board/mpconfigboard.cmake", r"^set\(MICROPY_PY_LWIP ON\)"),
+    ), r"memp_PPP_PCB$"),
+    # mpconfig.h: MICROPY_SSL_MBEDTLS and the extra-features ROM level,
+    # both set by the rp2 port.
+    "MICROPY_PY_SSL_DTLS": (1, (
+        ("micropython/py/mpconfig.h", r"^#define MICROPY_PY_SSL_DTLS \(MICROPY_SSL_MBEDTLS && "
+         r"MICROPY_CONFIG_ROM_LEVEL_AT_LEAST_EXTRA_FEATURES\)"),
+        ("micropython/ports/rp2/mpconfigport.h", r"^#define MICROPY_SSL_MBEDTLS\s+\(1\)"),
+        ("micropython/ports/rp2/mpconfigport.h",
+         r"^#define MICROPY_CONFIG_ROM_LEVEL\s+\(MICROPY_CONFIG_ROM_LEVEL_EXTRA_FEATURES\)"),
+    ), r"mbedtls_ssl_(cookie|dtls_replay)_"),
+}
+LWIP_REPORT = ("MEM_SIZE", "MEM_ALIGNMENT", "TCP_MSS", "TCP_WND", "TCP_SND_BUF",
+               "MEMP_NUM_TCP_SEG", "MEMP_NUM_UDP_PCB", "TCP_LISTEN_BACKLOG", "LWIP_IPV4",
+               "LWIP_IPV6", "LWIP_DHCP", "LWIP_DNS", "LWIP_MDNS_RESPONDER", "LWIP_IGMP",
+               "LWIP_RAW", "LWIP_STATS", "NO_SYS", "SO_REUSE")
+TLS_REPORT = ("MBEDTLS_SSL_MAX_CONTENT_LEN", "MBEDTLS_SSL_IN_CONTENT_LEN",
+              "MBEDTLS_SSL_OUT_CONTENT_LEN")
+# The header values the ELF holds: MEMP_NUM_* is the pool's count.
+POOL_DEFINES = {"MEMP_NUM_TCP_SEG": "TCP_SEG", "MEMP_NUM_UDP_PCB": "UDP_PCB"}
+# lwIP mem.c: ram_heap is MEM_SIZE_ALIGNED + 2 * SIZEOF_STRUCT_MEM +
+# MEM_ALIGNMENT - 1 bytes. struct mem is two u16 links and a u8 flag,
+# 8 bytes after alignment, while MEM_SIZE stays below 64 KiB.
+SIZEOF_STRUCT_MEM = 8
 
 report = []
 failures = []
@@ -69,9 +164,383 @@ def sha256(path):
     return h.hexdigest()
 
 
-def finish(out_dir):
+# ---- ELF reading ----
+
+class Elf:
+    """The sections and symbols of a little-endian ELF32 file."""
+
+    def __init__(self, blob):
+        if blob[:4] != b"\x7fELF" or blob[4] != 1 or blob[5] != 1:
+            raise ValueError("not a little-endian ELF32 file")
+        self.blob = blob
+        shoff, = struct.unpack_from("<I", blob, 0x20)
+        shentsize, shnum, shstrndx = struct.unpack_from("<HHH", blob, 0x2E)
+        raw = [struct.unpack_from("<10I", blob, shoff + i * shentsize) for i in range(shnum)]
+        names = raw[shstrndx]
+        self.sections = {}
+        for sh in raw:
+            name = self._cstr(names[4] + sh[0])
+            # name -> (type, addr, offset, size, link)
+            self.sections[name] = (sh[1], sh[3], sh[4], sh[5], sh[6])
+        self.symbols = {}
+        for sh in raw:
+            if sh[1] != 2:  # SHT_SYMTAB
+                continue
+            strtab = raw[sh[6]][4]
+            for off in range(sh[4], sh[4] + sh[5], 16):
+                st_name, value, size, info, _, shndx = struct.unpack_from("<IIIBBH", blob, off)
+                if st_name:
+                    self.symbols.setdefault(self._cstr(strtab + st_name), (value, size))
+
+    def _cstr(self, off):
+        return self.blob[off:self.blob.index(b"\0", off)].decode()
+
+    def section(self, name):
+        """(addr, size) of a section, (0, 0) when absent."""
+        s = self.sections.get(name)
+        return (s[1], s[3]) if s else (0, 0)
+
+    def read(self, addr, size):
+        """size bytes at addr from a section with file contents."""
+        for typ, saddr, off, ssize, _ in self.sections.values():
+            if typ == 1 and saddr <= addr and addr + size <= saddr + ssize:
+                return self.blob[off + addr - saddr:off + addr - saddr + size]
+        raise ValueError(f"no file contents at 0x{addr:08x}")
+
+
+def memp_pools(elf):
+    """{pool: (element size, count, base)} from the lwIP memp descriptors.
+
+    With LWIP_STATS and MEMP_OVERFLOW_CHECK off, struct memp_desc is
+    u16 size, u16 num, u8 *base, struct memp **tab: 12 bytes. The base
+    must be the pool's memp_memory_<pool>_base array, which checks the
+    struct layout.
+    """
+    pools = {}
+    for name, (addr, size) in elf.symbols.items():
+        m = re.fullmatch(r"memp_([A-Z0-9_]+)", name)
+        if not m or size != 12:
+            continue
+        esize, num, base, _ = struct.unpack("<HHII", elf.read(addr, 12))
+        pools[m.group(1)] = (esize, num, base)
+    return pools
+
+
+def frozen_modules(elf):
+    """The frozen module paths, from mp_frozen_names."""
+    addr, size = elf.symbols["mp_frozen_names"]
+    return [n.decode() for n in elf.read(addr, size).split(b"\0") if n]
+
+
+def elf_facts(elf):
+    """The budget facts of one image as a plain dict."""
+    sym = {n: v for n, v in elf.symbols.items()}
+    bss = elf.section(".bss")
+    pools = {}
+    for name, (esize, num, base) in memp_pools(elf).items():
+        arr = sym.get(f"memp_memory_{name}_base", (None, 0))
+        pools[name] = {"size": esize, "num": num, "base": base, "array": arr[0],
+                       "bytes": arr[1]}
+    heap = sym.get("ram_heap", (0, 0))
+    return {
+        "sections": {s: elf.section(s)[1] for s in RAM_SECTIONS},
+        "bss": bss,
+        "symbols": {n: sym[n][0] for n in ("__bss_end__", "__HeapLimit", "__GcHeapStart",
+                                           "__GcHeapEnd", "__StackLimit", "__StackBottom",
+                                           "__StackTop", "__psram_end__") if n in sym},
+        "pools": pools,
+        "ram_heap": {"addr": heap[0], "bytes": heap[1]},
+        "frozen": frozen_modules(elf),
+    }
+
+
+# ---- configuration headers ----
+
+def _strip(text):
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text.replace("\\\n", " ")
+
+
+def _eval(expr, defines):
+    """The integer value of a preprocessor expression, or None when it
+    names a macro that is not defined to a number."""
+    expr = re.sub(r"defined\s*\(?\s*(\w+)\s*\)?",
+                  lambda m: "1" if m.group(1) in defines else "0", expr)
+    for _ in range(16):
+        new = re.sub(r"\b([A-Za-z_]\w*)\b",
+                     lambda m: f"({defines[m.group(1)]})" if m.group(1) in defines else m.group(1),
+                     expr)
+        if new == expr:
+            break
+        expr = new
+    expr = re.sub(r"\b(0[xX][0-9a-fA-F]+|\d+)[uUlL]*\b", r"\1", expr)
+    if re.search(r"[A-Za-z_]", re.sub(r"0[xX][0-9a-fA-F]+", "", expr)):
+        return None
+    expr = expr.replace("&&", " and ").replace("||", " or ").replace("/", "//")
+    expr = re.sub(r"!(?!=)", " not ", expr)
+    if not re.fullmatch(r"[\s0-9a-fA-FxX()+\-*/%<>=!&|^~andortn]*", expr):
+        return None
+    try:
+        return int(eval(expr, {"__builtins__": {}}))  # digits and operators only
+    except Exception:
+        return None
+
+
+class Unresolved(ValueError):
+    """A live #if or #elif names a macro the headers do not define."""
+
+
+def preprocess(root, headers, predefined=None):
+    """Object-like #define values of headers below root, in order.
+
+    Follows #include only to the headers listed. predefined gives the
+    target macros the headers test but do not define (TARGET_MACROS).
+    A live #if or a live, not yet taken #elif whose expression still
+    names an undefined macro raises Unresolved: the audit never guesses
+    a branch. Conditions inside an inactive group, and #elif after a
+    taken branch, are not evaluated, as in C.
+    """
+    defines = dict(predefined or {})
+    wanted = {h: root / h for h in headers}
+
+    def cond(path, d, rest):
+        v = _eval(rest, defines)
+        if v is None:
+            raise Unresolved(f"{path.name}: #{d} {rest} names an undefined macro")
+        return bool(v)
+
+    def walk(path):
+        stack = []  # (outer live, this branch active, a branch taken)
+        for line in _strip(path.read_text()).splitlines():
+            m = re.match(r"\s*#\s*(\w+)\s*(.*?)\s*$", line)
+            if not m:
+                continue
+            d, rest = m.groups()
+            live = all(a for _, a, _ in stack)
+            if d in ("if", "ifdef", "ifndef"):
+                if not live:
+                    v = False
+                elif d == "ifdef":
+                    v = rest in defines
+                elif d == "ifndef":
+                    v = rest not in defines
+                else:
+                    v = cond(path, d, rest)
+                stack.append((live, v, v))
+            elif d == "elif":
+                outer, _, taken = stack.pop()
+                v = False if (taken or not outer) else cond(path, d, rest)
+                stack.append((outer, v, taken or v))
+            elif d == "else":
+                outer, _, taken = stack.pop()
+                stack.append((outer, outer and not taken, True))
+            elif d == "endif":
+                stack.pop()
+            elif not live:
+                continue
+            elif d == "define":
+                dm = re.match(r"(\w+)(\(?)\s*(.*)$", rest)
+                if dm and not dm.group(2):
+                    defines[dm.group(1)] = dm.group(3).strip() or "1"
+            elif d == "undef":
+                defines.pop(rest, None)
+            elif d == "include":
+                im = re.match(r'"([^"]+)"', rest)
+                if im:
+                    for h, p in wanted.items():
+                        if h.endswith(im.group(1)):
+                            walk(p)
+        if stack:
+            raise ValueError(f"{path}: unterminated conditional")
+
+    walk(wanted[headers[0]])
+    return defines
+
+
+def target_checks(tag, source, elf_symbols):
+    """Each TARGET_MACROS value against its source definition and the
+    ELF, as (ok, label, detail) triples."""
+    out = []
+    for name, (value, rules, evidence) in TARGET_MACROS.items():
+        for rel, pattern in rules:
+            path = source / rel
+            text = path.read_text() if path.is_file() else ""
+            out.append((re.search(pattern, text, re.M) is not None,
+                        f"{tag}: {name} source rule holds in {rel}", pattern))
+        hits = sorted(n for n in elf_symbols if re.match(evidence, n))
+        out.append((bool(hits) == bool(value),
+                    f"{tag}: {name} = {value} agrees with the ELF",
+                    f"{len(hits)} symbols match {evidence} ({', '.join(hits[:3])})"))
+    return out
+
+
+def values(defines, names):
+    """{name: integer value or None} for the names given."""
+    return {n: (_eval(defines[n], defines) if n in defines else None) for n in names}
+
+
+def layout_table(text):
+    """{partition: (offset, bytes)} from zeniba_layout.h."""
+    parts = {}
+    for name in V1_LAYOUT:
+        off = re.search(rf"#define ZF_{name}_OFFSET (0x[0-9A-Fa-f]+)u", text)
+        size = re.search(rf"#define ZF_{name}_BYTES (0x[0-9A-Fa-f]+)u", text)
+        if off and size:
+            parts[name] = (int(off.group(1), 16), int(size.group(1), 16))
+    return parts
+
+
+# ---- budget checks ----
+
+def budget_checks(tag, facts, lwip, tls, free):
+    """The overflow and consistency checks of one image as (ok, label,
+    detail) triples. facts comes from elf_facts(), lwip and tls from
+    values(), free is the firmware partition's free bytes."""
+    out = []
+    s = facts["symbols"]
+    need = ("__bss_end__", "__HeapLimit", "__GcHeapStart", "__GcHeapEnd", "__StackLimit",
+            "__StackBottom", "__StackTop")
+    missing = [n for n in need if n not in s]
+    out.append((not missing, f"{tag}: the linker boundary symbols exist", f"missing {missing}"))
+    if not missing:
+        out.append((SRAM_START <= s["__bss_end__"] <= s["__HeapLimit"] <= s["__GcHeapStart"],
+                    f"{tag}: static SRAM and the C heap end before the GC heap",
+                    f"bss end 0x{s['__bss_end__']:08x}, heap limit 0x{s['__HeapLimit']:08x}, "
+                    f"GC start 0x{s['__GcHeapStart']:08x}"))
+        out.append((s["__GcHeapStart"] < s["__GcHeapEnd"] <= s["__StackBottom"],
+                    f"{tag}: the SRAM GC heap is not empty and ends before the stack",
+                    f"GC 0x{s['__GcHeapStart']:08x}..0x{s['__GcHeapEnd']:08x}, "
+                    f"stack bottom 0x{s['__StackBottom']:08x}"))
+        out.append((s["__StackTop"] <= SRAM_END,
+                    f"{tag}: the stacks end inside SRAM",
+                    f"0x{s['__StackTop']:08x} <= 0x{SRAM_END:08x}"))
+    bss_lo, bss_size = facts["bss"]
+    bss_hi = bss_lo + bss_size
+    pools = facts["pools"]
+    bad = [n for n, p in pools.items()
+           if p["base"] != p["array"] or not (bss_lo <= p["base"] and p["base"] + p["bytes"] <= bss_hi)]
+    out.append((pools and not bad, f"{tag}: every lwIP pool's memory is its memp_memory array in .bss",
+                f"{len(pools)} pools, bad {bad}"))
+    short = [n for n, p in pools.items() if p["bytes"] < p["size"] * p["num"]]
+    out.append((not short, f"{tag}: every lwIP pool array holds its count of elements",
+                f"short {short}"))
+    h = facts["ram_heap"]
+    out.append((h["bytes"] > 0 and bss_lo <= h["addr"] and h["addr"] + h["bytes"] <= bss_hi,
+                f"{tag}: the lwIP heap is in .bss", f"{h['bytes']} bytes at 0x{h['addr']:08x}"))
+    mem, align = lwip.get("MEM_SIZE"), lwip.get("MEM_ALIGNMENT")
+    if mem is not None and align:
+        want = -(-mem // align) * align + 2 * SIZEOF_STRUCT_MEM + align - 1
+    else:
+        want = None
+    out.append((want == h["bytes"], f"{tag}: lwipopts MEM_SIZE matches ram_heap",
+                f"MEM_SIZE {mem} gives {want} bytes, ELF has {h['bytes']}"))
+    for define, pool in POOL_DEFINES.items():
+        got = pools.get(pool, {}).get("num")
+        out.append((lwip.get(define) is not None and lwip.get(define) == got,
+                    f"{tag}: lwipopts {define} matches the {pool} pool",
+                    f"{lwip.get(define)} vs {got}"))
+    inl, outl = tls.get("MBEDTLS_SSL_IN_CONTENT_LEN"), tls.get("MBEDTLS_SSL_OUT_CONTENT_LEN")
+    gc = s.get("__GcHeapEnd", 0) - s.get("__GcHeapStart", 0)
+    if inl is not None and outl is not None:
+        two = TLS_CLIENTS * (inl + outl)
+        out.append((two <= gc, f"{tag}: {TLS_CLIENTS} TLS clients' record content fits the SRAM GC heap",
+                    f"{TLS_CLIENTS} x ({inl} + {outl}) = {two} <= {gc} bytes"))
+    else:
+        out.append((False, f"{tag}: the mbedTLS record content sizes are defined", f"in {inl}, out {outl}"))
+    out.append((free is not None and free >= FREE_MIN,
+                f"{tag}: the firmware partition keeps at least {FREE_MIN} bytes free", f"{free} bytes"))
+    return out
+
+
+def layout_checks(table):
+    """The V1 partition table check as (ok, label, detail) triples."""
+    diff = {n: table.get(n) for n in V1_LAYOUT if table.get(n) != V1_LAYOUT[n]}
+    return [(not diff, "zeniba_layout.h holds the V1 partition table", f"differs {diff}")]
+
+
+def frozen_checks(nn, cand):
+    """The frozen module delta check as (ok, label, detail) triples."""
+    added = sorted(set(nn) - set(cand))
+    removed = sorted(set(cand) - set(nn))
+    return [(added == sorted(FROZEN_ADDED) and removed == sorted(FROZEN_REMOVED),
+             "netnative frozen modules differ from the candidate's only as FROZEN_ADDED and FROZEN_REMOVED",
+             f"added {added}, removed {removed}")]
+
+
+def static_sram(facts):
+    return sum(facts["sections"].values())
+
+
+def pool_bytes(facts):
+    return sum(p["bytes"] for p in facts["pools"].values()) + facts["ram_heap"]["bytes"]
+
+
+def budget_lines(nn, cand, nn_cfg, cand_cfg, nn_free, cand_free, nn_use, cand_use):
+    """The budget table: netnative, candidate and delta per figure."""
+    rows = []
+
+    def row(label, a, b):
+        if a is None or b is None:
+            rows.append(f"{label:<34} netnative {a}  candidate {b}")
+        else:
+            rows.append(f"{label:<34} netnative {a:>8}  candidate {b:>8}  delta {a - b:+d}")
+
+    rows.append("== lwIP defines (lwipopts headers)")
+    for n in LWIP_REPORT:
+        row(n, nn_cfg["lwip"][n], cand_cfg["lwip"][n])
+    rows.append("== lwIP pools (ELF memp descriptors: element bytes x count = array bytes)")
+    for name in sorted(set(nn["pools"]) | set(cand["pools"])):
+        a, b = nn["pools"].get(name), cand["pools"].get(name)
+        fmt = lambda p: f"{p['size']} x {p['num']} = {p['bytes']}" if p else "absent"
+        rows.append(f"{name:<34} netnative {fmt(a)}  candidate {fmt(b)}"
+                    + (f"  delta {a['bytes'] - b['bytes']:+d}" if a and b else ""))
+    row("lwIP heap ram_heap", nn["ram_heap"]["bytes"], cand["ram_heap"]["bytes"])
+    row("lwIP static total", pool_bytes(nn), pool_bytes(cand))
+    rows.append("== TLS (mbedTLS config headers)")
+    for n in TLS_REPORT:
+        row(n, nn_cfg["tls"][n], cand_cfg["tls"][n])
+
+    def two(cfg):
+        i, o = cfg["tls"]["MBEDTLS_SSL_IN_CONTENT_LEN"], cfg["tls"]["MBEDTLS_SSL_OUT_CONTENT_LEN"]
+        return None if i is None or o is None else TLS_CLIENTS * (i + o)
+    row(f"record content, {TLS_CLIENTS} clients", two(nn_cfg), two(cand_cfg))
+    rows.append("== static SRAM (ELF sections)")
+    for sec in RAM_SECTIONS:
+        row(sec, nn["sections"][sec], cand["sections"][sec])
+    row("static SRAM total", static_sram(nn), static_sram(cand))
+    rows.append("== GC and stack boundaries (linker symbols)")
+    for n in ("__bss_end__", "__HeapLimit", "__GcHeapStart", "__GcHeapEnd", "__StackLimit",
+              "__StackBottom", "__StackTop", "__psram_end__"):
+        a, b = nn["symbols"].get(n), cand["symbols"].get(n)
+        rows.append(f"{n:<34} netnative {a and f'0x{a:08x}'}  candidate {b and f'0x{b:08x}'}"
+                    + (f"  delta {a - b:+d}" if a is not None and b is not None else ""))
+    gc = lambda f: f["symbols"]["__GcHeapEnd"] - f["symbols"]["__GcHeapStart"]
+    row("SRAM GC heap bytes", gc(nn), gc(cand))
+    rows.append("== firmware partition (layout.py)")
+    row("firmware use", nn_use, cand_use)
+    row("firmware free", nn_free, cand_free)
+    rows.append("== frozen modules (mp_frozen_names)")
+    row("frozen module count", len(nn["frozen"]), len(cand["frozen"]))
+    rows.append("netnative added: " + (", ".join(sorted(set(nn["frozen"]) - set(cand["frozen"]))) or "none"))
+    rows.append("netnative removed: " + (", ".join(sorted(set(cand["frozen"]) - set(nn["frozen"]))) or "none"))
+    rows.append("netnative frozen: " + ", ".join(sorted(nn["frozen"])))
+    return rows
+
+
+def config(source):
+    """The lwIP and TLS values from one image source tree."""
+    root = source / "micropython"
+    target = {n: str(v) for n, (v, _, _) in TARGET_MACROS.items()}
+    lwip_defs = preprocess(root, LWIP_HEADERS, target)
+    tls_defs = preprocess(root, TLS_HEADERS, target)
+    return {"lwip": values(lwip_defs, LWIP_REPORT), "tls": values(tls_defs, TLS_REPORT)}
+
+
+def finish(out_dir, budget=()):
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "report.txt").write_text("\n".join(report) + "\n")
+    (out_dir / "budget.txt").write_text("\n".join(budget) + "\n")
     (out_dir / "picotool.txt").write_text("\n".join(picotool_text))
     return 1 if failures else 0
 
@@ -82,6 +551,10 @@ def main():
                    help="the netnative image derivation")
     p.add_argument("--candidate", required=True, type=pathlib.Path,
                    help="the V1 candidate image derivation")
+    p.add_argument("--source", required=True, type=pathlib.Path,
+                   help="the netnative image's source tree")
+    p.add_argument("--candidate-source", required=True, type=pathlib.Path,
+                   help="the V1 candidate image's source tree")
     p.add_argument("--layout", required=True, type=pathlib.Path,
                    help="experiment/storage/layout.py")
     p.add_argument("--layout-header", required=True, type=pathlib.Path,
@@ -133,13 +606,17 @@ def main():
         "--elf", str(cand_elf), "--uf2", str(cand_uf2),
     ])
     check(rc == 0, "both images fit the V1 flash layout")
-    uses = [int(m) for m in re.findall(r"firmware use: (\d+) bytes", layout_out)]
+    fw = [(int(u), int(f)) for u, f in
+          re.findall(r"firmware use: (\d+) bytes \(.*?\), (\d+) bytes \(\d+ KiB\) free", layout_out)]
+    uses = [u for u, _ in fw]
     check(len(uses) == 2, "layout.py reports one firmware use per image",
           str(uses))
     if len(uses) == 2:
         check(uses[0] <= uses[1],
               "netnative firmware use is no larger than the candidate's",
               f"{uses[0]} <= {uses[1]} bytes")
+    for ok, label, detail in layout_checks(layout_table(args.layout_header.read_text())):
+        check(ok, label, detail)
 
     # V1 digest stability: the candidate still builds the qualified
     # image, and the rename produces a different digest.
@@ -158,6 +635,28 @@ def main():
     check(nn_uf2.stat().st_size <= cand_uf2.stat().st_size,
           "netnative UF2 is no larger than the candidate's")
 
+    # Budget (N06): both images, then the netnative deltas.
+    nn_facts, cand_facts = elf_facts(Elf(nn_blob)), elf_facts(Elf(cand_blob))
+    for ok, label, detail in (target_checks("netnative", args.source, Elf(nn_blob).symbols)
+                              + target_checks("candidate", args.candidate_source,
+                                              Elf(cand_blob).symbols)):
+        check(ok, label, detail)
+    try:
+        nn_cfg, cand_cfg = config(args.source), config(args.candidate_source)
+    except Unresolved as e:
+        check(False, "the configuration headers resolve", str(e))
+        return finish(args.out)
+    nn_free, cand_free = (fw[0][1], fw[1][1]) if len(fw) == 2 else (None, None)
+    for ok, label, detail in (budget_checks("netnative", nn_facts, nn_cfg["lwip"], nn_cfg["tls"], nn_free)
+                              + budget_checks("candidate", cand_facts, cand_cfg["lwip"],
+                                              cand_cfg["tls"], cand_free)
+                              + frozen_checks(nn_facts["frozen"], cand_facts["frozen"])):
+        check(ok, label, detail)
+    budget = budget_lines(nn_facts, cand_facts, nn_cfg, cand_cfg, nn_free, cand_free,
+                          *(uses if len(uses) == 2 else (None, None)))
+    for name, (value, _, _) in TARGET_MACROS.items():
+        budget.append(f"target macro {name} = {value} (source rules and ELF checked)")
+
     report.append("")
     report.append(f"candidate UF2  sha256 {cand_sha}  {cand_uf2.stat().st_size} bytes")
     report.append(f"netnative UF2  sha256 {nn_sha}  {nn_uf2.stat().st_size} bytes")
@@ -165,8 +664,11 @@ def main():
     report.append(f"netnative ELF  {nn_elf_size} bytes  ({delta} bytes smaller)")
     if len(uses) == 2:
         report.append(f"firmware use    netnative {uses[0]} bytes, candidate {uses[1]} bytes")
+    report.append("")
+    report.extend(budget)
+    print("\n".join(budget))
 
-    return finish(args.out)
+    return finish(args.out, budget)
 
 
 if __name__ == "__main__":
