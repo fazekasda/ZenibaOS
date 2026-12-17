@@ -8,6 +8,7 @@ pub mod abi;
 pub mod claim;
 pub mod handles;
 pub mod http;
+pub mod join;
 pub mod profile;
 pub mod profile_codec;
 pub mod profile_edit;

@@ -36,7 +36,8 @@
 //!
 //! - a step that returns an action other than [`RadioAction::None`]: a join, a
 //!   leave, a shutdown, a retry, a failed first join and a refused first join;
-//! - a step that sees the link or its address go down while up or stopping.
+//! - a step that sees the link or its address go down while up or stopping,
+//!   and an `Off` or `Fail` input while up or stopping.
 //!
 //! It never advances twice in one step. It is compared only by equality. The
 //! new value is in place when `step` returns, so the caller can retire what
@@ -128,6 +129,17 @@ pub enum Input {
     Leave,
     /// Leave the association, retry nothing and go off at once.
     Shutdown,
+    /// System code turned the link off after it ran a leave: no network is
+    /// selected, a trial was cancelled, or Wi-Fi was disabled or forgotten.
+    /// Retries nothing and goes off at once with cause REQUESTED. No radio
+    /// action, because the caller has already left. V1 `_set_link(LINK_OFF)`
+    /// in `zeniba_wifi`. [`Input::Shutdown`] is the service shutting down.
+    Off,
+    /// System code marks the link failed after a change of network raised
+    /// part way. Retries nothing until the next join. `Some` also sets the
+    /// failure, `None` keeps it. No radio action, because the caller has
+    /// already left. V1 `_set_link(LINK_FAILED)` in `zeniba_wifi`.
+    Fail(Option<Failure>),
     /// What the driver reports now.
     Observe(Observation),
 }
@@ -269,9 +281,13 @@ impl Station {
             Input::Join(request) => self.join(now, request),
             Input::Leave => self.leave(),
             Input::Shutdown => self.shutdown(now),
+            Input::Off => self.halt(now, State::Off, None),
+            Input::Fail(failure) => self.halt(now, State::Failed, failure),
             Input::Observe(observation) => self.observe(now, observation),
         };
-        let lost = was_up && self.state == State::Lost;
+        // Up or stopping to any other state retires the link, also without an
+        // action: `Off` or `Fail` after a leave the driver refused.
+        let lost = was_up && !matches!(self.state, State::Up | State::Stopping);
         if action != RadioAction::None || lost {
             self.interface_epoch = self.interface_epoch.wrapping_add(1);
         }
@@ -381,6 +397,21 @@ impl Station {
         self.set_state(State::Off, now);
         self.cause = LINK_CAUSE_SHUTDOWN;
         RadioAction::Leave
+    }
+
+    fn halt(&mut self, now: u32, state: State, failure: Option<Failure>) -> RadioAction {
+        self.left = true;
+        self.start_pending = false;
+        if failure.is_some() {
+            self.failure = failure;
+        }
+        self.cause = if state == State::Off {
+            LINK_CAUSE_REQUESTED
+        } else {
+            LINK_CAUSE_DRIVER
+        };
+        self.set_state(state, now);
+        RadioAction::None
     }
 
     fn observe(&mut self, now: u32, observation: Observation) -> RadioAction {
@@ -853,6 +884,73 @@ mod tests {
 
     // V1 LinkRecoveryTests.test_retry_that_raises and
     // SingleAttemptTests.test_raising_retry_reports_radio.
+    /// `zeniba_wifi` turns the link off after a leave when no network is
+    /// selected, a trial is cancelled or Wi-Fi is disabled. The cause is
+    /// REQUESTED, not SHUTDOWN, and nothing is retried (#106 note for N24).
+    #[test]
+    fn requested_off_is_not_shutdown() {
+        let mut rig = Rig::new();
+        rig.answer = true;
+        rig.join();
+        rig.run(2);
+        let epoch = rig.st.link().interface_epoch;
+        assert_eq!(rig.leave(), RadioAction::Leave);
+        assert_eq!(rig.phase(), LINK_PHASE_STOPPING);
+        assert_eq!(rig.input(Input::Off), RadioAction::None);
+        let link = rig.st.link();
+        assert_eq!(
+            (link.mode, link.phase, link.cause),
+            (LINK_MODE_OFF, LINK_PHASE_DOWN, LINK_CAUSE_REQUESTED)
+        );
+        assert_eq!(link.interface_epoch, epoch.wrapping_add(2));
+        // Off ignores readings, up or down, and retries nothing.
+        rig.answer = false;
+        rig.calls.clear();
+        rig.run(1000);
+        rig.up = false;
+        rig.run(1000);
+        assert!(rig.calls.is_empty());
+        assert_eq!(rig.phase(), LINK_PHASE_DOWN);
+        // A join starts over as usual.
+        rig.answer = true;
+        rig.join();
+        rig.run(2);
+        assert_eq!(rig.phase(), LINK_PHASE_UP);
+        rig.shutdown();
+        assert_eq!(rig.st.link().cause, LINK_CAUSE_SHUTDOWN);
+    }
+
+    /// `zeniba_wifi` marks the link failed after a change raised part way:
+    /// `failure = FAIL_RADIO` for a trial, unchanged for a reconnect.
+    #[test]
+    fn requested_fail_keeps_or_sets_failure_and_is_not_retried() {
+        let mut rig = Rig::new();
+        rig.status = -2;
+        rig.join_with(1000, true);
+        rig.run(2);
+        assert_eq!(rig.st.failure(), Some(Failure::NotFound));
+        rig.leave();
+        assert_eq!(rig.input(Input::Fail(None)), RadioAction::None);
+        assert_eq!(rig.st.failure(), Some(Failure::NotFound));
+        assert_eq!(rig.st.link().cause, LINK_CAUSE_DRIVER);
+        rig.leave();
+        rig.input(Input::Fail(Some(Failure::Radio)));
+        assert_eq!(rig.st.failure(), Some(Failure::Radio));
+        assert_eq!(rig.phase(), LINK_PHASE_FAILED);
+        rig.calls.clear();
+        rig.run(10000);
+        assert!(rig.calls.is_empty());
+        // From up, after a leave the driver refused, the old link retires.
+        let mut rig = Rig::new();
+        rig.answer = true;
+        rig.join();
+        rig.run(2);
+        let epoch = rig.st.link().interface_epoch;
+        rig.refuse = Some("leave");
+        rig.input(Input::Fail(None));
+        assert_eq!(rig.st.link().interface_epoch, epoch.wrapping_add(1));
+    }
+
     #[test]
     fn refused_retry() {
         for (step, calls) in [("join", 2), ("leave", 1)] {
@@ -1255,6 +1353,9 @@ mod tests {
         }
         inputs.push(Input::Leave);
         inputs.push(Input::Shutdown);
+        inputs.push(Input::Off);
+        inputs.push(Input::Fail(None));
+        inputs.push(Input::Fail(Some(Failure::Radio)));
         for reading in [
             Reading::Idle,
             Reading::Joining,
@@ -1336,7 +1437,7 @@ mod tests {
                     let action = st.step(now, input);
                     let after = st.link();
                     let lost = matches!(before.phase, LINK_PHASE_UP | LINK_PHASE_STOPPING)
-                        && after.phase == LINK_PHASE_LOST;
+                        && !matches!(after.phase, LINK_PHASE_UP | LINK_PHASE_STOPPING);
                     let advanced = action != RadioAction::None || lost;
                     assert_eq!(
                         after.interface_epoch,
@@ -1363,6 +1464,8 @@ mod tests {
                     let allowed: &[(LinkPhase, RadioAction)] = match input {
                         Input::Join(_) => &[(LINK_PHASE_STARTING, RadioAction::Join)],
                         Input::Shutdown => &[(LINK_PHASE_DOWN, RadioAction::Leave)],
+                        Input::Off => &[(LINK_PHASE_DOWN, RadioAction::None)],
+                        Input::Fail(_) => &[(LINK_PHASE_FAILED, RadioAction::None)],
                         Input::Leave => match before.phase {
                             LINK_PHASE_UP | LINK_PHASE_STOPPING => {
                                 &[(LINK_PHASE_STOPPING, RadioAction::Leave)]
