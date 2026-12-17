@@ -44,9 +44,16 @@
 // SEQUENCE are kept and passed on, because the pinned Mbed TLS parses only
 // the first certificate of a DER buffer and ignores the rest. Long length
 // forms of one to four bytes are accepted, minimal or not, as Mbed TLS
-// accepts them. Anything else is ZT_INVALID. A file that passes may still
-// fail in Mbed TLS; V1 reports that at the handshake as ERR_TLS, and so must
-// N36. PEM content is not checked here at all.
+// accepts them. Anything else is ZT_INVALID.
+//
+// ZT_OK is not certificate validation. The shape check looks at four tags
+// and their lengths only; it never decodes names, keys, dates, extensions
+// or the signature, and PEM content is not checked at all. ZT_OK means only
+// that the bytes may be handed to Mbed TLS. The TLS client (N35, N36) must
+// parse the anchor with Mbed TLS and fail closed: a parse failure, an empty
+// chain or any result other than ZT_OK from zt_load() or zt_current() ends
+// the transfer as ERR_TLS with no request sent and never falls back to an
+// unverified connection. V1 reports a parse failure the same way.
 //
 // Errors. Results are a small enum. Nothing returned or kept carries the
 // path, a name, file content or exception text; the only diagnostic is the

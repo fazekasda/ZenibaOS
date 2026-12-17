@@ -25,6 +25,7 @@ experiment stays disabled outside this image.
 | `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
 | `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, the N01 and N02 replays of V1 traces pass, and each mutant fails as expected. |
+| `nix build .#checks.x86_64-linux.netnative-station-tests` | The station adapter `firmware/net/station.c` (N22) against the pinned CYW43 headers and lwIP DHCP client: power before association, stale and fresh leases, down edge, changed address, driver refusal, RSSI failure and lock ownership, plus an Arm compile and mutants. See [`test/station/README.md`](test/station/README.md). |
 | `nix build .#checks.x86_64-linux.netnative-profile-tests` | The N18 profile storage adapter, `firmware/net/profile_vfs.c`: the fixture `test/profile/profile_vfs.py` passes on the `netprofile` unix port, which carries the S06 FAT patch, and its control run on the same port without the patch shows the late close that the patch prevents. |
 | `nix build .#checks.x86_64-linux.netnative-trust-tests` | The N34 trust anchor reader, `firmware/net/trust.c`: the fixture `test/trust/trust.py` passes on the `nettrust` unix port. |
 
@@ -281,6 +282,11 @@ The form follows the pinned `load_verify_locations`: data with
 `-----BEGIN ` before its first NUL byte is PEM and is passed with its NUL;
 anything else is DER and must have the outer shape of a certificate. Bytes
 after the certificate are kept, because the pinned Mbed TLS ignores them.
+The shape check is not certificate validation: it reads four tags and
+their lengths, and PEM is not checked at all. Real parsing and chain, name
+and date checks belong to Mbed TLS in N35 and N36, which must fail closed
+with `ERR_TLS` on any reader failure or parse error and never connect
+without a verified anchor.
 The clock gate is V1's: a year before 2025 means the clock is unset.
 `trust.h` maps each result to the V1 transfer error N36 must report.
 
