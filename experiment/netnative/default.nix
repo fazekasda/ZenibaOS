@@ -28,6 +28,9 @@
 #            clock and allocator (N07), sanitized and plain, plus
 #            mutants of each fake that must fail. Separate from
 #            hostTests: it needs no unix port.
+# queueTests: firmware/net/queue.c, the guest to core 0 command queue
+#            (N11), under ASan and UBSan, TSan and plain, plus planted
+#            mutants of the queue that named cases must catch.
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
@@ -334,6 +337,33 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no unix port or image: only the queue sources and its test.
+  queueTests =
+    pkgs.runCommandCC "check-netnative-queue-tests"
+      {
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/native/queue
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/queue/run.sh" "$src/firmware/net" \
+          "$TMPDIR/queue" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 19
+        for b in sanitized thread plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 6
+        grep -qx 'queue host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
 in
 {
   inherit
@@ -343,5 +373,6 @@ in
     crateCheck
     hostTests
     lwipTests
+    queueTests
     ;
 }
