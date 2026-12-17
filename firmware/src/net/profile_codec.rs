@@ -27,20 +27,23 @@
 //!   MicroPython's `int` and `float` parse them: `01`, `1.`, `-.`, `-e5` and
 //!   `1.e3` are numbers, `1e`, `1-2` and `1.2.3` are not JSON.
 //! - Duplicate field names: the last value wins.
-//! - `v` is 1 for the integer 1, `true` and a float equal to 1, such as `1.0`,
-//!   `10e-1` or `0.1e1`.
+//! - `v` is 1 for the integer 1, `true` and a float that the badge reads as 1,
+//!   such as `1.0`, `10e-1`, `0.1e1`, but also `1.0000004` and `0.99999999`
+//!   (see `float_is_one`).
 //!
 //! Every string in the file must hold bytes that MicroPython accepts as a
 //! string (see `profile::chars`), or the file is not JSON. That includes field
 //! names, unknown fields, values that a later field replaces, and strings too
 //! long for their field.
 //!
-//! One difference from V1, also on purpose: V1 compares `v` with 1 after its
-//! float conversion. A decimal that is not 1 but rounds to 1.0, for example
-//! `1.0000000000000001` on the unix port or `1.00000001` on the badge, whose
-//! floats have single precision, is 1 to V1 and a wrong version here. Digits
-//! past V1's 64-bit mantissa limit are dropped as V1 drops them, so
-//! `1.00000000000000000001` is 1 here as well. Floating point is not used.
+//! A float `v` is compared with 1 as the Tufty firmware compares it, which
+//! differs from the unix port that the host tests of V1 run on. The badge
+//! (rp2 port, `MICROPY_FLOAT_IMPL_FLOAT`, `MICROPY_OBJ_REPR_C`) parses with a
+//! 32-bit mantissa, scales with single-precision `powf` from MicroPython's
+//! `lib/libm`, and stores a float without its two lowest bits. The unix port
+//! uses doubles, a 64-bit mantissa and boxed floats, so it reads `1.0000004`
+//! as not 1 and `1.0000000000000001` as 1. Where the two differ, this module
+//! follows the badge. It uses integers only.
 //!
 //! No heap, no `unsafe`, no floating point. The caller owns the scratch space,
 //! which holds decoded strings, keys among them, and is erased after each
@@ -642,9 +645,10 @@ fn utf8(num: u32) -> Encoded {
     Encoded { bytes, len }
 }
 
-/// Mantissa limit of MicroPython's `mp_parse_float_internal` with 64-bit
-/// mantissas. Digits past it only move the exponent.
-const MANTISSA_MAX: u64 = 0x1999_9999_9999_9998;
+/// Mantissa limit of MicroPython's `mp_parse_float_internal` with the 32-bit
+/// mantissa of single-precision builds (`MICROPY_FLOAT_FORMAT_IMPL_APPROX`).
+/// Digits past it only move the exponent.
+const MANTISSA_MAX: u32 = 0x1999_9998;
 /// Where `mp_parse_float_internal` stops adding exponent digits.
 const EXPONENT_STOP: i64 = (i32::MAX as i64 / 2 - 9) / 10;
 
@@ -675,7 +679,7 @@ fn number(token: &[u8]) -> Option<bool> {
         Exponent,
     }
     let mut part = Part::Whole;
-    let mut mantissa: u64 = 0;
+    let mut mantissa: u32 = 0;
     let mut extra: i64 = 0;
     let mut exponent: i64 = 0;
     let mut exponent_negative = false;
@@ -691,7 +695,7 @@ fn number(token: &[u8]) -> Option<bool> {
                 }
             }
             b'0'..=b'9' => {
-                let digit = u64::from(byte - b'0');
+                let digit = u32::from(byte - b'0');
                 if digit == 0 || mantissa >= MANTISSA_MAX {
                     if part == Part::Whole {
                         zeros_whole += 1;
@@ -737,21 +741,76 @@ fn number(token: &[u8]) -> Option<bool> {
         exponent = -exponent;
     }
     let exponent = exponent + extra + zeros_whole;
-    if negative || mantissa == 0 {
-        return Some(false);
+    Some(!negative && float_is_one(mantissa, exponent))
+}
+
+/// `(float)mantissa`, rounded to nearest even, as `significand * 2^exponent`.
+fn to_single(mantissa: u32) -> (u64, i64) {
+    let bits = 32 - mantissa.leading_zeros();
+    if bits <= 24 {
+        return (u64::from(mantissa), 0);
     }
-    // mantissa * 10^exponent == 1 exactly.
-    let mut power = 1u64;
-    let mut shift = 0i64;
-    while power < mantissa {
-        power = power.saturating_mul(10);
-        shift += 1;
+    let shift = bits - 24;
+    let mut significand = u64::from(mantissa >> shift);
+    let rest = mantissa & ((1 << shift) - 1);
+    let half = 1 << (shift - 1);
+    if rest > half || (rest == half && significand & 1 == 1) {
+        significand += 1;
     }
-    Some(power == mantissa && exponent == -shift)
+    if significand == 1 << 24 {
+        return (1 << 23, i64::from(shift) + 1);
+    }
+    (significand, i64::from(shift))
+}
+
+/// Whether the badge's `mp_decimal_exp(mantissa, exponent)`, boxed as a
+/// `MICROPY_OBJ_REPR_C` float, equals 1.
+///
+/// With `MICROPY_FLOAT_FORMAT_IMPL_APPROX` the badge converts the mantissa to
+/// a float, adds `exponent` to its binary exponent, then divides by
+/// `powf(5, -exponent)` for exponents from -10 to -1, where `powf` is exact,
+/// or multiplies by `powf(5, exponent)` otherwise. Each step rounds to nearest
+/// even. Boxing clears the two lowest bits of the float, so results from 1.0 up
+/// to three units above it all read as 1.
+///
+/// A positive exponent gives at least 10. The mantissa is below 2^32, so an
+/// exponent below -10 gives less than 0.43 whatever `powf` returns there, and
+/// only the exact powers of 5 matter.
+fn float_is_one(mantissa: u32, exponent: i64) -> bool {
+    if mantissa == 0 || !(-10..=0).contains(&exponent) {
+        return false;
+    }
+    if exponent == 0 {
+        return mantissa == 1;
+    }
+    let (significand, scale) = to_single(mantissa);
+    // The quotient significand * 2^(scale + exponent) / 5^-exponent rounds into
+    // [1, 1 + 3 * 2^-23] when it lies in [1 - 2^-25, 1 + 7 * 2^-24). Neither
+    // end is reachable: a quotient equal to either would need an odd
+    // significand of 2^25 - 1 or 2^24 + 7, above 2^24. Scaled by 2^25 and the
+    // divisor, with a shift from -14 to 33:
+    let divisor = 5u64.pow((-exponent) as u32);
+    let low = ((1u64 << 25) - 1) * divisor;
+    let high = ((1u64 << 25) + 14) * divisor;
+    let shift = scale + exponent + 25;
+    let (value, low, high) = if shift >= 0 {
+        (
+            u128::from(significand) << shift,
+            u128::from(low),
+            u128::from(high),
+        )
+    } else {
+        (
+            u128::from(significand),
+            u128::from(low) << -shift,
+            u128::from(high) << -shift,
+        )
+    };
+    low <= value && value < high
 }
 
 /// `accept_digit`.
-fn accept(mantissa: u64, digit: u64, extra: &mut i64, whole: bool) -> u64 {
+fn accept(mantissa: u32, digit: u32, extra: &mut i64, whole: bool) -> u32 {
     if mantissa < MANTISSA_MAX {
         if !whole {
             *extra -= 1;
@@ -935,6 +994,23 @@ mod tests {
             "1.00000000000000000000001",
             "1.e0",
             "1e0000000000000000000000000",
+            // Not 1, but 1 on the badge (pinned MicroPython, single precision,
+            // `lib/libm` powf, two bits dropped by the object representation).
+            "1.0000001",
+            "1.0000003",
+            "1.0000004",
+            "1.00000035",
+            "1.00000036",
+            "1.00000001",
+            "0.99999996",
+            "0.99999997",
+            "0.99999999",
+            "0.99999999999999999999",
+            "1.0000000000000001",
+            "100000004e-8",
+            "999999970e-9",
+            "1000000000000000000000e-21",
+            "0.000000000000000000000000000000000000001e39",
         ] {
             let data = format!("{{\"v\": {v}}}");
             assert!(decode_new(data.as_bytes()).is_ok(), "{v}");
@@ -956,7 +1032,14 @@ mod tests {
             "0",
             "-0",
             "0.0",
-            "1.0000000000000001",
+            "1.0000005",
+            "0.9999999",
+            "0.99999994",
+            "123456789e-8",
+            "5e-1",
+            "0.2e1",
+            "1e-65",
+            "1e-100",
             "-e5",
             "-.",
         ] {
@@ -964,6 +1047,36 @@ mod tests {
             assert_eq!(reason(data.as_bytes()), Some(Malformed::Version), "{v}");
         }
         assert_eq!(reason(b"{}"), Some(Malformed::Version));
+    }
+
+    /// The steps of the badge's conversion, checked against values from the
+    /// badge-precision interpreter.
+    #[test]
+    fn float_matches_badge_conversion() {
+        // `(float)u32` rounds to nearest even.
+        assert_eq!(to_single(1), (1, 0));
+        assert_eq!(to_single((1 << 24) - 1), ((1 << 24) - 1, 0));
+        assert_eq!(to_single((1 << 24) + 1), (1 << 23, 1));
+        assert_eq!(to_single((1 << 24) + 3), ((1 << 23) + 2, 1));
+        assert_eq!(to_single((1 << 25) + 2), (1 << 23, 2));
+        assert_eq!(to_single((1 << 25) + 6), ((1 << 23) + 2, 2));
+        assert_eq!(to_single(u32::MAX), (1 << 23, 9));
+        // Mantissa 10^9, exponent -9: the division path, exactly 1.
+        assert!(float_is_one(1_000_000_000, -9));
+        assert!(float_is_one(100_000_000, -8));
+        // The largest mantissa with an exponent of -10 is below 1.
+        assert!(!float_is_one(u32::MAX, -10));
+        assert!(!float_is_one(u32::MAX, -11));
+        assert!(float_is_one(1, 0));
+        assert!(!float_is_one(2, 0));
+        assert!(!float_is_one(1, 1));
+        assert!(!float_is_one(0, 0));
+        // The edges of the boxing window, from the interpreter.
+        assert!(float_is_one(100_000_036, -8));
+        assert!(!float_is_one(100_000_050, -8));
+        assert!(float_is_one(99_999_996, -8));
+        assert!(!float_is_one(99_999_994, -8));
+        assert!(!float_is_one(1, -65));
     }
 
     #[test]
