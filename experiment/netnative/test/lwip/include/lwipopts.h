@@ -1,12 +1,12 @@
 /* lwIP options for the N07 host harness.
  *
- * The heap, TCP and pool numbers copy the pinned MicroPython
+ * The heap, TCP and UDP pool settings copy the pinned MicroPython
  * configuration (extmod/lwip-include/lwipopts_common.h with
  * MEM_SIZE 8000, and ports/rp2/lwip_inc/lwipopts.h). The harness leaves
  * out what it does not exercise: Ethernet and ARP (the fake netif works
- * at the IP layer), IPv6, DHCP, DNS, IGMP and mDNS. MEMP_NUM_UDP_PCB and
- * MEMP_NUM_SYS_TIMEOUT keep the device counts, mDNS share included, so
- * pool exhaustion happens at the same numbers.
+ * at the IP layer), IPv6, DHCP, DNS, IGMP and mDNS. The UDP PCB count
+ * matches the device. The timeout pool is smaller because fewer internal
+ * timers run and the extra allowance covers IPv4 only.
  */
 #ifndef ZENIBA_LWIP_HOST_LWIPOPTS_H
 #define ZENIBA_LWIP_HOST_LWIPOPTS_H
@@ -43,7 +43,7 @@ typedef uint32_t sys_prot_t;
 #define LWIP_NETIF_STATUS_CALLBACK      1
 #define LWIP_NETIF_EXT_STATUS_CALLBACK  1
 
-/* Device values. */
+/* Device settings except for the IPv4-only timeout budget. */
 #define MEMP_NUM_UDP_PCB                (4 + 1)
 #define MEMP_NUM_SYS_TIMEOUT            (LWIP_NUM_SYS_TIMEOUT_INTERNAL + (2 + 5))
 #define SO_REUSE                        1
