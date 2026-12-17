@@ -31,6 +31,10 @@
 #            clock and allocator (N07), sanitized and plain, plus
 #            mutants of each fake that must fail. Separate from
 #            hostTests: it needs no unix port.
+# profileTests: the N18 profile storage adapter, firmware/net/profile_vfs.c,
+#            on its own unix ports (netprofile with the S06 FAT patch and
+#            netprofileControl without it). Separate from hostTests so the
+#            N11 queue tests and this row register independently.
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
@@ -341,6 +345,33 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+
+  profileTests =
+    pkgs.runCommand "check-netnative-profile-tests"
+      {
+        env = {
+          MICROPYPATH = "";
+          ASAN_OPTIONS = "detect_leaks=0:exitcode=1";
+          UBSAN_OPTIONS = "halt_on_error=1:print_stacktrace=1";
+        };
+      }
+      ''
+        fixture=${./test/profile/profile_vfs.py}
+        status=0
+        ${ports.netprofile}/bin/micropython "$fixture" patched > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(tail -n 1 test-log)" = "profile_vfs: ok"
+        ! grep -q '^FAIL ' test-log
+        test "$(grep -c '^ok   ' test-log)" -eq 95
+        status=0
+        ${ports.netprofileControl}/bin/micropython "$fixture" control > control-log 2>&1 || status=$?
+        cat control-log
+        [ "$status" -eq 0 ]
+        test "$(tail -n 1 control-log)" = "profile_vfs control: hazard shown"
+        mkdir "$out"
+        cp test-log control-log "$out/"
+      '';
 in
 {
   inherit
@@ -350,5 +381,6 @@ in
     crateCheck
     hostTests
     lwipTests
+    profileTests
     ;
 }

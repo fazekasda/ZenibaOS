@@ -328,6 +328,9 @@
           # Task N07. The pinned raw lwIP core with fake netif, clock and
           # allocator.
           netnative-lwip-tests = netnative.lwipTests;
+          # Task N18. The profile storage adapter on the patched FAT driver,
+          # with an unpatched control.
+          netnative-profile-tests = netnative.profileTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =

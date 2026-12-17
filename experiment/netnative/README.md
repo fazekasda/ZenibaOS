@@ -25,6 +25,7 @@ experiment stays disabled outside this image.
 | `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
 | `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, the N01 and N02 replays of V1 traces pass, and each mutant fails as expected. |
+| `nix build .#checks.x86_64-linux.netnative-profile-tests` | The N18 profile storage adapter, `firmware/net/profile_vfs.c`: the fixture `test/profile/profile_vfs.py` passes on the `netprofile` unix port, which carries the S06 FAT patch, and its control run on the same port without the patch shows the late close that the patch prevents. |
 
 The image audit (`audit.py`) compares this image with the V1 candidate it
 derives from, without rewriting either image:
@@ -233,3 +234,24 @@ use are required. Without `--repo` each replay copies the whole checkout
 None yet. This row is host-only: no badge is needed and none was flashed.
 The first netnative behavior that needs a badge arrives with a later row
 and its own explicit request.
+
+## Profile storage adapter (N18)
+
+`firmware/net/profile_vfs.c` reads and writes `/system/wifi.json` and
+`/system/wifi.new` through the mounted MicroPython VFS. Its internal header,
+`profile_vfs.h`, is the contract for N19. Callers name one of the two files,
+never a path. The volume owner attaches the FAT object after mounting it at
+`/system` and detaches it before unmounting; each attach and detach advances
+a mount generation. A transaction records the generation when it begins,
+and every call fails with `ZPV_ESTALE` once it changed and with
+`ZPV_ENODEV` when `/system` holds another object. Each read or write closes
+its file exactly once and drops it, even when the close fails.
+
+The fixture runs on its own unix ports, `netprofile` and
+`netprofileControl` in `experiment/unix-ports.nix`, through a test binding
+`_zpvtest` with a RAM block device in C. It covers ownership, unmount and
+stale generations, short reads and writes on a scripted VFS, failed flush
+and close, and the deferred finaliser: a writer whose close failed, dropped
+by the adapter, does no I/O when the collector finalises it after a
+release, a host edit and a remount. The control run repeats that case
+without the patch and must see the late write.
