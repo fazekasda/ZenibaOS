@@ -113,10 +113,34 @@ pub enum Reading {
 pub struct Observation {
     /// The link now.
     pub reading: Reading,
-    /// The driver refused the join or rejoin of the previous step. The
-    /// caller reports it in the observation that directly follows that step,
-    /// at the same time if it can. Ignored when no start is outstanding.
-    pub refused: bool,
+    /// Whether the driver refused the join or rejoin of the previous step,
+    /// and which call refused it. The caller reports it in the observation
+    /// that directly follows that step, at the same time if it can. Ignored
+    /// when no start is outstanding.
+    pub refused: Refused,
+}
+
+/// Which driver call refused the start of the previous step.
+///
+/// The two differ only for a rejoin, the leave and join of an automatic
+/// retry. V1 `_port_leave()` marks the leave before it calls the port, and
+/// `_start_join()` clears that mark before it calls `port.join()`. So after
+/// a refused leave the mark stays and the next join does not take a link
+/// that still reads up for the old one; after a refused join it is clear.
+///
+/// The badge port cannot refuse a leave: V1 `zeniba_net_device.Port.leave()`
+/// catches `OSError` from `disconnect()` and from the DHCP restart, and the
+/// adapter (`firmware/net/station.c`, REJOIN) ignores the leave result and
+/// runs the join. `Leave` is reached only by a port that can raise there,
+/// such as V1's test ports.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Refused {
+    /// Nothing was refused.
+    None,
+    /// The join was refused, after any leave of the step had run.
+    Join,
+    /// The leave of a rejoin was refused, so its join never ran.
+    Leave,
 }
 
 /// One input of a step.
@@ -416,8 +440,8 @@ impl Station {
 
     fn observe(&mut self, now: u32, observation: Observation) -> RadioAction {
         let pending = core::mem::replace(&mut self.start_pending, false);
-        if observation.refused && pending && self.state == State::Joining {
-            return self.refused(now);
+        if observation.refused != Refused::None && pending && self.state == State::Joining {
+            return self.refused(now, observation.refused);
         }
         let up = observation.reading == Reading::Up;
         match self.state {
@@ -511,7 +535,7 @@ impl Station {
         RadioAction::Rejoin
     }
 
-    fn refused(&mut self, now: u32) -> RadioAction {
+    fn refused(&mut self, now: u32, refused: Refused) -> RadioAction {
         // The join never started, so it does not count.
         self.counters.joins = self.counters.joins.wrapping_sub(1);
         self.failure = Some(Failure::Radio);
@@ -520,7 +544,10 @@ impl Station {
         self.state = State::Failed;
         self.since = now;
         if self.attempt == Attempt::Retry {
-            // The next pause applies.
+            // V1 `_retry`: the leave mark survives a refused leave and was
+            // cleared by `_start_join` before a refused join. The next pause
+            // applies either way.
+            self.after_leave = refused == Refused::Leave;
             return RadioAction::None;
         }
         // A refused join that system code asked for is left and not retried,
@@ -631,19 +658,21 @@ mod tests {
 
         fn input(&mut self, input: Input) -> RadioAction {
             let action = self.st.step(self.now, input);
-            let ok = match action {
-                RadioAction::None => true,
+            let refused = match action {
+                RadioAction::None => Refused::None,
                 RadioAction::Leave => {
                     self.driver_leave();
-                    true
+                    Refused::None
                 }
-                RadioAction::Join => self.driver_join(),
-                RadioAction::Rejoin => self.driver_leave() && self.driver_join(),
+                RadioAction::Join if !self.driver_join() => Refused::Join,
+                RadioAction::Rejoin if !self.driver_leave() => Refused::Leave,
+                RadioAction::Rejoin if !self.driver_join() => Refused::Join,
+                RadioAction::Join | RadioAction::Rejoin => Refused::None,
             };
-            if !ok {
+            if refused != Refused::None {
                 let observation = Observation {
                     reading: self.reading(),
-                    refused: true,
+                    refused,
                 };
                 let next = self.st.step(self.now, Input::Observe(observation));
                 if next == RadioAction::Leave {
@@ -657,7 +686,7 @@ mod tests {
             let reading = self.reading();
             self.input(Input::Observe(Observation {
                 reading,
-                refused: false,
+                refused: Refused::None,
             }))
         }
 
@@ -978,6 +1007,43 @@ mod tests {
         }
     }
 
+    /// V1 `_retry` with a refused leave keeps `_after_leave`, so the next
+    /// join does not take a link that still reads up for the old network.
+    /// A refused join had cleared it in `_start_join`, so the next join takes
+    /// such a link at once. Checked against V1 `Service` with a port whose
+    /// leave or join raises (N24 follow-up of #106, `station.rs:415`).
+    #[test]
+    fn refused_rejoin_leave_keeps_the_leave_mark_for_the_next_join() {
+        for (step, refused, next_phase) in [
+            ("leave", Refused::Leave, LINK_PHASE_STARTING),
+            ("join", Refused::Join, LINK_PHASE_UP),
+        ] {
+            let mut rig = Rig::new();
+            rig.up_and_drop();
+            rig.run(499);
+            rig.refuse = Some(step);
+            rig.poll();
+            assert_eq!(rig.phase(), LINK_PHASE_FAILED, "{step}");
+            assert_eq!(rig.st.after_leave, refused == Refused::Leave, "{step}");
+            assert_eq!(rig.st.failure(), Some(Failure::Radio), "{step}");
+            assert_eq!(rig.st.counters().joins, 1, "{step}");
+            // The driver reads the old link up again; system code joins.
+            rig.up = true;
+            rig.stale = true;
+            assert_eq!(rig.join(), RadioAction::Join, "{step}");
+            rig.poll();
+            assert_eq!(rig.phase(), next_phase, "{step}");
+            if refused == Refused::Leave {
+                // Up only once the driver has read down since the join.
+                rig.up = false;
+                rig.poll();
+                rig.up = true;
+                rig.poll();
+                assert_eq!(rig.phase(), LINK_PHASE_UP, "{step}");
+            }
+        }
+    }
+
     // V1 LinkRecoveryTests.test_success_resets_the_schedule.
     #[test]
     fn success_resets_the_schedule() {
@@ -1149,7 +1215,7 @@ mod tests {
         let mut rig = Rig::new();
         let observe = Input::Observe(Observation {
             reading: Reading::Idle,
-            refused: true,
+            refused: Refused::Join,
         });
         assert_eq!(rig.input(observe), RadioAction::None);
         assert_eq!(rig.phase(), LINK_PHASE_DOWN);
@@ -1365,7 +1431,7 @@ mod tests {
             Reading::NotFound,
             Reading::Rejected,
         ] {
-            for refused in [false, true] {
+            for refused in [Refused::None, Refused::Join, Refused::Leave] {
                 inputs.push(Input::Observe(Observation { reading, refused }));
             }
         }

@@ -967,7 +967,9 @@ mod tests {
     use super::*;
     use crate::net::profile_codec::{Scratch, decode};
     use crate::net::profile_store::{Name, VfsError};
-    use crate::net::station::{Input, JoinRequest, Observation, RadioAction, Reading, Station};
+    use crate::net::station::{
+        Input, JoinRequest, Observation, RadioAction, Reading, Refused, Station,
+    };
     use std::boxed::Box;
     use std::format;
     use std::string::{String, ToString};
@@ -1196,7 +1198,7 @@ mod tests {
             let reading = self.reading();
             self.input(Input::Observe(Observation {
                 reading,
-                refused: false,
+                refused: Refused::None,
             }));
         }
 
@@ -1264,7 +1266,7 @@ mod tests {
             if self.raises("join") {
                 let observation = Observation {
                     reading: self.reading(),
-                    refused: true,
+                    refused: Refused::Join,
                 };
                 let next = self.st.step(self.now, Input::Observe(observation));
                 self.run(next);
