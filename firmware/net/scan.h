@@ -95,7 +95,11 @@ typedef struct zn_scan_ap {
 //   row that sorts last if it sorts before it, and each new BSSID that
 //   cannot stay, or whose arrival evicts one, adds 1 to overflow. So the
 //   table ends with the strongest BSSIDs heard, and overflow > 0 says the
-//   list is not complete.
+//   list is not complete. overflow counts events, not distinct BSSIDs: a
+//   BSSID that is evicted and heard again counts again, and an observation
+//   of a BSSID absent from a full table counts each time it is refused.
+//   An evicted row is gone; if its BSSID returns, it starts a new row whose
+//   seen begins again at 1. overflow saturates at 65535 per scan.
 // - On completion the rows are sorted by signal, strongest first, then by
 //   BSSID bytes, lowest first. The order does not depend on the driver's.
 // - security holds only what the pinned driver reports: the privacy
@@ -117,7 +121,8 @@ typedef struct zn_scan_bss {
     uint8_t hidden;                 // 1 when ssid_len is 0 or every byte is NUL
     uint8_t security;               // ZN_SCAN_SEC_* bits, 0 for open
     uint8_t channel;                // 1..14, 0 when the driver reported another value
-    uint8_t seen;                   // observations merged, saturating at 255
+    uint8_t seen;                   // observations merged, saturating at 255,
+                                    // restarts at 1 if the BSSID was evicted
     uint8_t _pad;
     int16_t rssi;                   // dBm, clamped to -127..0
 } zn_scan_bss_t;
@@ -135,7 +140,7 @@ typedef struct zn_scan_stats {
     uint32_t malformed; // impossible SSID length, not stored
     uint32_t dropped;   // networks lost to a full table, evicted or refused
     uint32_t unstuck;   // stuck driver scans cleared, own or foreign
-    uint32_t bss_overflow; // BSSIDs that did not fit the BSSID projection
+    uint32_t bss_overflow; // overflow events since boot, not distinct BSSIDs
 } zn_scan_stats_t;
 
 // Starts a scan that ends with ZN_SCAN_ETIMEDOUT timeout_ms after now_ms
@@ -167,8 +172,9 @@ void zn_scan_get_stats(zn_scan_stats_t *out);
 
 // BSSID projection of a completed scan. Count: rows 0..ZN_SCAN_BSS_MAX, or
 // ZN_SCAN_ESTALE. Get: copies row index (0 sorts first) and returns 0, or
-// ZN_SCAN_ESTALE or ZN_SCAN_EINVAL. Overflow: new BSSIDs that did not fit
-// (see above), or ZN_SCAN_ESTALE. All take the same token as zn_scan_count().
+// ZN_SCAN_ESTALE or ZN_SCAN_EINVAL. Overflow: events where an observation of
+// a BSSID without a row met a full table (see above; events, not distinct
+// BSSIDs), or ZN_SCAN_ESTALE. All take the same token as zn_scan_count().
 int zn_scan_bss_count(uint32_t token);
 int zn_scan_bss_get(uint32_t token, int index, zn_scan_bss_t *out);
 int zn_scan_bss_overflow(uint32_t token);

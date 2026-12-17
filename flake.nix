@@ -341,6 +341,8 @@
           netnative-station-tests = netnative.stationTests;
           # Task N15. The core 0 driver step over the command queue.
           netnative-step-tests = netnative.stepTests;
+          # Task N12. Readiness watches on operation handles.
+          netnative-net-ops-tests = netnative.netOpsTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =

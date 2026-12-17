@@ -43,14 +43,17 @@
 #            lock and DHCP server, sanitized and plain, an Arm compile and
 #            mutants of station.c that must fail. Its own check, so the
 #            registrations of other C rows stay separate.
-# stepTests: firmware/net/net_step.c, the core 0 driver step (N15), over
-#            the real queue: ASan and UBSan, TSan and plain, planted
-#            mutants that named cases must catch, and an Arm compile.
 # scanTests: firmware/net/scan.c (N25), the SET05 scan table plus the
 #            BSSID projection: its own harness, the unchanged SET05
 #            host_scan.c, a differential against the SET05 table, an Arm
 #            compile against the pinned cyw43.h with a reference check, and
 #            mutants that named cases must catch.
+# stepTests: firmware/net/net_step.c, the core 0 driver step (N15), over
+#            the real queue: ASan and UBSan, TSan and plain, planted
+#            mutants that named cases must catch, and an Arm compile.
+# netOpsTests: firmware/runtime/zeniba_net_ops.c, readiness watches on
+#            operation handles (N12), linked with the real zeniba_ops.c,
+#            under the same three builds, plus planted mutants.
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
@@ -447,35 +450,6 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
-  # Needs no unix port or image: only the driver and queue sources.
-  stepTests =
-    pkgs.runCommandCC "check-netnative-step-tests"
-      {
-        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
-        src = fs.toSource {
-          root = ../..;
-          fileset = fs.unions [
-            ../../firmware/net
-            ./test/native/step
-          ];
-        };
-      }
-      ''
-        status=0
-        bash "$src/experiment/netnative/test/native/step/run.sh" "$src/firmware/net" \
-          "$TMPDIR/step" > test-log 2>&1 || status=$?
-        cat test-log
-        [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 25
-        for b in sanitized thread plain; do
-          grep -qx "ok   build $b (status 0)" test-log
-        done
-        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 9
-        grep -q '^ok   arm compile ' test-log
-        grep -qx 'step host tests: ok' test-log
-        mkdir "$out"
-        cp test-log "$out/"
-      '';
   scanTests =
     pkgs.runCommandCC "check-netnative-scan-tests"
       {
@@ -512,6 +486,67 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no unix port or image: only the driver and queue sources.
+  stepTests =
+    pkgs.runCommandCC "check-netnative-step-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/native/step
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/step/run.sh" "$src/firmware/net" \
+          "$TMPDIR/step" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 25
+        for b in sanitized thread plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 9
+        grep -q '^ok   arm compile ' test-log
+        grep -qx 'step host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
+  # Needs no unix port or image: the two runtime sources, the ABI header
+  # and the test.
+  netOpsTests =
+    pkgs.runCommandCC "check-netnative-net-ops-tests"
+      {
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net/net_abi.h
+            ../../firmware/runtime/zeniba_ops.c
+            ../../firmware/runtime/zeniba_ops.h
+            ../../firmware/runtime/zeniba_net_ops.c
+            ../../firmware/runtime/zeniba_net_ops.h
+            ./test/native/net_ops
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/net_ops/run.sh" "$src/firmware/runtime" \
+          "$src/firmware/net" "$TMPDIR/net_ops" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 33
+        for b in sanitized thread plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 15
+        grep -qx 'net ops host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
 in
 {
   inherit
@@ -523,8 +558,9 @@ in
     lwipTests
     profileTests
     queueTests
-    scanTests
     stationTests
+    scanTests
     stepTests
+    netOpsTests
     ;
 }
