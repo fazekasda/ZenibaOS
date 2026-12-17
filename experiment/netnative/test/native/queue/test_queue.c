@@ -175,9 +175,15 @@ static int clean(void) {
     return 1;
 }
 
+static int open_id(uint16_t index, uint32_t sequence) {
+    zn_identity_t id = ident(index, sequence);
+    return zn_queue_open(&q, &id) == ZN_STATUS_OK;
+}
+
 static void case_order_and_bytes(void) {
-    setup("commands come out in publish order with their bytes");
+    setup("commands come out in reserve order with their bytes");
     for (uint32_t op = 1; op <= 3; op++) {
+        CHECK(open_id((uint16_t)op, 1));
         zn_command_t c = cmd((uint16_t)op, 1, op, op * 100);
         CHECK(zn_queue_submit(&q, &c, pattern + op) == ZN_STATUS_OK);
     }
@@ -197,6 +203,8 @@ static void case_order_and_bytes(void) {
 
 static void case_invalid(void) {
     setup("invalid commands are refused and take nothing");
+    CHECK(open_id(1, 1));
+    CHECK(open_id(ZN_QUEUE_INDICES - 1, 1));
     zn_command_t c = cmd(1, 1, 1, 4);
     c.kind = 0;
     CHECK(zn_queue_submit(&q, &c, pattern) == ZN_STATUS_INVALID);
@@ -211,8 +219,11 @@ static void case_invalid(void) {
     CHECK(zn_queue_submit(&q, &c, pattern) == ZN_STATUS_INVALID);
     c = cmd(1, 1, 1, 4);
     CHECK(zn_queue_submit(&q, &c, NULL) == ZN_STATUS_INVALID);
+    c = cmd(2, 1, 1, 4); // never opened
+    CHECK(zn_queue_submit(&q, &c, pattern) == ZN_STATUS_STALE);
     zn_identity_t bad = ident(ZN_QUEUE_INDICES, 1);
     CHECK(zn_queue_close(&q, &bad) == ZN_STATUS_INVALID);
+    CHECK(zn_queue_open(&q, &bad) == ZN_STATUS_INVALID);
     zn_queue_ticket_t t = {0};
     CHECK(zn_queue_publish(&q, &t) == ZN_STATUS_INVALID);
     zn_queue_ops_t missing = ops;
@@ -227,6 +238,7 @@ static void case_invalid(void) {
 
 static void case_length_limits(void) {
     setup("lengths 0, 511, 512 and 513");
+    CHECK(open_id(1, 1));
     zn_command_t c = cmd(1, 1, 1, 0);
     CHECK(zn_queue_submit(&q, &c, NULL) == ZN_STATUS_OK);
     CHECK(atomic_load(&live) == 0);
@@ -251,10 +263,10 @@ static void case_length_limits(void) {
 
 static void case_alloc_failure(void) {
     setup("allocation failure takes no descriptor");
+    CHECK(open_id(1, 1));
     atomic_store(&fail_alloc, 1);
     zn_command_t c = cmd(1, 1, 1, 8);
     CHECK(zn_queue_submit(&q, &c, pattern) == ZN_STATUS_NO_SPACE);
-    CHECK(q.count == 0);
     for (uint32_t op = 1; op <= ZN_QUEUE_DEPTH; op++) {
         c = cmd(1, 1, op, 8);
         CHECK(zn_queue_submit(&q, &c, pattern) == ZN_STATUS_OK);
@@ -267,6 +279,8 @@ static void case_alloc_failure(void) {
 
 static void case_full(void) {
     setup("a full ring refuses, frees and still takes a close");
+    CHECK(open_id(1, 1));
+    CHECK(open_id(2, 1));
     for (uint32_t op = 1; op <= ZN_QUEUE_DEPTH; op++) {
         zn_command_t c = cmd(1, 1, op, 8);
         CHECK(zn_queue_submit(&q, &c, pattern) == ZN_STATUS_OK);
@@ -286,8 +300,46 @@ static void case_full(void) {
     CHECK(clean());
 }
 
+static void case_abort_capacity(void) {
+    setup("an abort frees its descriptor at once and keeps reserve order");
+    CHECK(open_id(1, 1));
+    zn_queue_ticket_t t[ZN_QUEUE_DEPTH];
+    for (uint32_t n = 0; n < ZN_QUEUE_DEPTH; n++) {
+        zn_command_t c = cmd(1, 1, n + 1, 4);
+        CHECK(zn_queue_reserve(&q, &c, &t[n]) == ZN_STATUS_OK);
+    }
+    zn_command_t extra = cmd(1, 1, 100, 4);
+    zn_queue_ticket_t x;
+    CHECK(zn_queue_reserve(&q, &extra, &x) == ZN_STATUS_NO_SPACE);
+    zn_queue_abort(&q, &t[0]); // the oldest
+    CHECK(zn_queue_reserve(&q, &extra, &x) == ZN_STATUS_OK);
+    zn_queue_abort(&q, &t[3]); // one in the middle
+    zn_command_t extra2 = cmd(1, 1, 101, 4);
+    zn_queue_ticket_t y;
+    CHECK(zn_queue_reserve(&q, &extra2, &y) == ZN_STATUS_OK);
+    // Publish newest first; reserve order still decides.
+    CHECK(zn_queue_publish(&q, &y) == ZN_STATUS_OK);
+    CHECK(zn_queue_publish(&q, &x) == ZN_STATUS_OK);
+    zn_queue_item_t it;
+    CHECK(zn_queue_take(&q, &it) == ZN_STATUS_WOULD_BLOCK); // t[1] holds them
+    for (uint32_t n = ZN_QUEUE_DEPTH - 1; n >= 1; n--) {
+        if (n != 3) {
+            CHECK(zn_queue_publish(&q, &t[n]) == ZN_STATUS_OK);
+        }
+    }
+    uint32_t want[] = {2, 3, 5, 6, 7, 8, 100, 101};
+    for (unsigned n = 0; n < sizeof(want) / sizeof(want[0]); n++) {
+        CHECK(zn_queue_take(&q, &it) == ZN_STATUS_OK);
+        CHECK(it.kind == ZN_QUEUE_ITEM_COMMAND && it.command.operation == want[n]);
+        zn_queue_done(&q, &it);
+    }
+    CHECK(clean());
+}
+
 static void case_close_drops(void) {
     setup("close drops only the closed identity's commands");
+    CHECK(open_id(1, 1));
+    CHECK(open_id(2, 1));
     zn_command_t a1 = cmd(1, 1, 1, 4), b = cmd(2, 1, 2, 4), a2 = cmd(1, 1, 3, 4);
     CHECK(zn_queue_submit(&q, &a1, pattern) == ZN_STATUS_OK);
     CHECK(zn_queue_submit(&q, &b, pattern) == ZN_STATUS_OK);
@@ -306,8 +358,28 @@ static void case_close_drops(void) {
     CHECK(clean());
 }
 
+static void case_close_order(void) {
+    setup("closes come out lowest index first");
+    uint16_t order[] = {9, 2, 31, 0, 5};
+    for (unsigned n = 0; n < 5; n++) {
+        CHECK(open_id(order[n], 1));
+    }
+    for (unsigned n = 0; n < 5; n++) {
+        zn_identity_t id = ident(order[n], 1);
+        CHECK(zn_queue_close(&q, &id) == ZN_STATUS_OK);
+    }
+    uint16_t want[] = {0, 2, 5, 9, 31};
+    for (unsigned n = 0; n < 5; n++) {
+        zn_queue_item_t it;
+        CHECK(zn_queue_take(&q, &it) == ZN_STATUS_OK);
+        CHECK(it.kind == ZN_QUEUE_ITEM_CLOSE && it.command.identity.index == want[n]);
+    }
+    CHECK(clean());
+}
+
 static void case_close_race(void) {
     setup("a close during a copy retires the index only after the copy");
+    CHECK(open_id(1, 1));
     zn_command_t c = cmd(1, 1, 1, 16);
     zn_queue_ticket_t t;
     CHECK(zn_queue_reserve(&q, &c, &t) == ZN_STATUS_OK);
@@ -316,22 +388,83 @@ static void case_close_race(void) {
     zn_queue_item_t it;
     CHECK(zn_queue_take(&q, &it) == ZN_STATUS_WOULD_BLOCK);
     // The index is not retired, so a new identity there is premature.
-    zn_command_t reuse = cmd(1, 2, 1, 4);
-    CHECK(zn_queue_submit(&q, &reuse, pattern) == ZN_STATUS_BUSY);
     zn_identity_t next = ident(1, 2);
-    CHECK(zn_queue_close(&q, &next) == ZN_STATUS_BUSY);
+    CHECK(zn_queue_open(&q, &next) == ZN_STATUS_BUSY);
+    zn_command_t reuse = cmd(1, 2, 1, 4);
+    CHECK(zn_queue_submit(&q, &reuse, pattern) == ZN_STATUS_STALE);
+    CHECK(zn_queue_close(&q, &next) == ZN_STATUS_STALE);
     zn_queue_copy(&t, pattern);
     CHECK(zn_queue_publish(&q, &t) == ZN_STATUS_CLOSED);
     CHECK(atomic_load(&live) == 0);
     CHECK(zn_queue_take(&q, &it) == ZN_STATUS_OK);
     CHECK(it.kind == ZN_QUEUE_ITEM_CLOSE);
     CHECK(zn_queue_take(&q, &it) == ZN_STATUS_WOULD_BLOCK);
+    CHECK(zn_queue_open(&q, &next) == ZN_STATUS_OK);
     CHECK(zn_queue_submit(&q, &reuse, pattern) == ZN_STATUS_OK);
+    CHECK(clean());
+}
+
+// Old identity A (sequence 1) was retired; B (sequence 2) now lives at
+// index 3. A late close of A must change nothing, whether it comes before
+// or after B's own close, with or without B's descriptors outstanding.
+static void stale_round(int outstanding, int stale_last) {
+    zn_identity_t a = ident(3, 1), b = ident(3, 2);
+    CHECK(zn_queue_open(&q, &a) == ZN_STATUS_OK);
+    CHECK(zn_queue_close(&q, &a) == ZN_STATUS_OK);
+    zn_queue_item_t it;
+    CHECK(zn_queue_take(&q, &it) == ZN_STATUS_OK && it.kind == ZN_QUEUE_ITEM_CLOSE);
+    CHECK(zn_queue_close(&q, &a) == ZN_STATUS_STALE); // A at an empty index
+    CHECK(zn_queue_open(&q, &b) == ZN_STATUS_OK);
+    zn_command_t stale_cmd = cmd(3, 1, 1, 4);
+    CHECK(zn_queue_submit(&q, &stale_cmd, pattern) == ZN_STATUS_STALE);
+    zn_queue_ticket_t t;
+    zn_command_t c = cmd(3, 2, 7, 4);
+    if (outstanding) {
+        CHECK(zn_queue_reserve(&q, &c, &t) == ZN_STATUS_OK);
+        CHECK(zn_queue_submit(&q, &c, pattern) == ZN_STATUS_OK);
+    }
+    if (!stale_last) {
+        CHECK(zn_queue_close(&q, &a) == ZN_STATUS_STALE);
+        // A changed nothing: B still takes commands.
+        CHECK(zn_queue_submit(&q, &c, pattern) == ZN_STATUS_OK);
+        CHECK(zn_queue_take(&q, &it) == ZN_STATUS_WOULD_BLOCK || it.kind == ZN_QUEUE_ITEM_COMMAND);
+        zn_queue_done(&q, &it);
+    }
+    CHECK(zn_queue_close(&q, &b) == ZN_STATUS_OK);
+    if (stale_last) {
+        CHECK(zn_queue_close(&q, &a) == ZN_STATUS_STALE);
+    }
+    CHECK(zn_queue_close(&q, &b) == ZN_STATUS_OK);
+    if (outstanding) {
+        CHECK(zn_queue_take(&q, &it) == ZN_STATUS_WOULD_BLOCK); // t holds index 3
+        zn_queue_copy(&t, pattern);
+        CHECK(zn_queue_publish(&q, &t) == ZN_STATUS_CLOSED);
+    }
+    CHECK(zn_queue_take(&q, &it) == ZN_STATUS_OK);
+    CHECK(it.kind == ZN_QUEUE_ITEM_CLOSE && same_identity(&it.command.identity, &b));
+    CHECK(zn_queue_take(&q, &it) == ZN_STATUS_WOULD_BLOCK);
+    CHECK(zn_queue_close(&q, &a) == ZN_STATUS_STALE);
+    CHECK(zn_queue_close(&q, &b) == ZN_STATUS_STALE);
+}
+
+static void case_stale(void) {
+    setup("a stale close at a reused index changes nothing");
+    for (int outstanding = 0; outstanding < 2; outstanding++) {
+        for (int stale_last = 0; stale_last < 2; stale_last++) {
+            int before = failures;
+            stale_round(outstanding, stale_last);
+            CHECK(failures == before);
+            CHECK(clean());
+            setup("a stale close at a reused index changes nothing");
+        }
+    }
     CHECK(clean());
 }
 
 static void case_reserved_head(void) {
     setup("an unpublished head holds back later commands");
+    CHECK(open_id(1, 1));
+    CHECK(open_id(2, 1));
     zn_command_t c1 = cmd(1, 1, 1, 4), c2 = cmd(2, 1, 2, 4);
     zn_queue_ticket_t t;
     CHECK(zn_queue_reserve(&q, &c1, &t) == ZN_STATUS_OK);
@@ -347,7 +480,10 @@ static void case_reserved_head(void) {
 }
 
 static void case_stop(void) {
-    setup("stop refuses, drops and reports STOPPED once");
+    setup("stop refuses, closes, drops and reports STOPPED once");
+    CHECK(open_id(1, 1));
+    CHECK(open_id(3, 1));
+    CHECK(open_id(4, 1));
     zn_command_t c = cmd(1, 1, 1, 4);
     CHECK(zn_queue_submit(&q, &c, pattern) == ZN_STATUS_OK);
     zn_queue_ticket_t t;
@@ -357,40 +493,48 @@ static void case_stop(void) {
     zn_queue_stop(&q);
     zn_queue_stop(&q);
     CHECK(zn_queue_submit(&q, &c, pattern) == ZN_STATUS_CLOSED);
+    zn_identity_t later = ident(5, 1);
+    CHECK(zn_queue_open(&q, &later) == ZN_STATUS_CLOSED);
     int commands = 0, closes = 0, stopped = 0;
     drain(&commands, &closes, &stopped);
-    CHECK(commands == 0 && closes == 1 && stopped == 0);
+    CHECK(commands == 0 && closes == 2 && stopped == 0); // 3 and 4; 1 is held
     CHECK(atomic_load(&live) == 1); // the reservation still copies
     zn_queue_copy(&t, pattern);
     CHECK(zn_queue_publish(&q, &t) == ZN_STATUS_CLOSED);
     drain(&commands, &closes, &stopped);
-    CHECK(commands == 0 && stopped == 1);
+    CHECK(commands == 0 && closes == 3 && stopped == 1);
     drain(&commands, &closes, &stopped);
     CHECK(stopped == 1);
     CHECK(clean());
 }
 
-// Two producers, a closer and the consumer. Each producer owns its index
-// and closes it after a random number of submits, then waits for the
-// consumer to retire it and starts the next sequence. The consumer checks
-// that no command of an identity comes after its CLOSE and that each close
-// comes once. A stop ends the run.
+// Two producers and the consumer. Each producer owns its index. Per round it
+// opens a new sequence, submits a few commands, sends a stale close of the
+// previous sequence, closes its own on the first try, and waits for the
+// consumer to retire it. The consumer checks that no command of an identity
+// comes after its CLOSE and that each close comes once, in order. A stop
+// ends the run. Every wait is bounded.
 #define RACE_PRODUCERS 2
 #define RACE_ROUNDS 400
+#define RACE_SPINS 200000000u
 
 static atomic_uint retired[RACE_PRODUCERS]; // sequence last retired, per index
-static atomic_int race_done;
+static atomic_int race_errors;
 
 static void *producer(void *arg) {
     uint16_t index = (uint16_t)(uintptr_t)arg;
     unsigned seed = index + 1;
     for (uint32_t seq = 1; seq <= RACE_ROUNDS; seq++) {
+        zn_identity_t id = ident(index, seq), old = ident(index, seq - 1);
+        if (zn_queue_open(&q, &id) != ZN_STATUS_OK) {
+            atomic_fetch_add(&race_errors, 1);
+            return NULL;
+        }
         unsigned n = (unsigned)rand_r(&seed) % 6;
         for (unsigned k = 0; k < n; k++) {
             zn_command_t c = cmd(index, seq, k + 1, (unsigned)rand_r(&seed) % 64);
             zn_queue_ticket_t t;
-            zn_status_t s = zn_queue_reserve(&q, &c, &t);
-            if (s != ZN_STATUS_OK) {
+            if (zn_queue_reserve(&q, &c, &t) != ZN_STATUS_OK) {
                 continue;
             }
             zn_queue_copy(&t, pattern);
@@ -399,11 +543,20 @@ static void *producer(void *arg) {
             } else {
                 (void)zn_queue_publish(&q, &t);
             }
+            if (k == 1 && zn_queue_close(&q, &old) != ZN_STATUS_STALE) {
+                atomic_fetch_add(&race_errors, 1);
+            }
         }
-        zn_identity_t id = ident(index, seq);
-        while (zn_queue_close(&q, &id) != ZN_STATUS_OK) {
+        if (zn_queue_close(&q, &id) != ZN_STATUS_OK || zn_queue_close(&q, &old) != ZN_STATUS_STALE) {
+            atomic_fetch_add(&race_errors, 1);
+            return NULL;
         }
+        unsigned spins = 0;
         while (atomic_load(&retired[index]) != seq) {
+            if (++spins == RACE_SPINS) {
+                atomic_fetch_add(&race_errors, 1);
+                return NULL;
+            }
         }
     }
     return NULL;
@@ -411,35 +564,39 @@ static void *producer(void *arg) {
 
 static void *consumer(void *arg) {
     (void)arg;
-    int stopped = 0;
-    while (!stopped) {
+    unsigned idle = 0;
+    for (;;) {
         zn_queue_item_t it;
         if (zn_queue_take(&q, &it) != ZN_STATUS_OK) {
+            if (++idle == RACE_SPINS) {
+                atomic_fetch_add(&race_errors, 1);
+                return NULL;
+            }
             continue;
         }
+        idle = 0;
         if (it.kind == ZN_QUEUE_ITEM_COMMAND) {
             unsigned i = it.command.identity.index;
             if (it.command.identity.sequence <= atomic_load(&retired[i])) {
-                atomic_fetch_add(&race_done, 1000); // command after its close
+                atomic_fetch_add(&race_errors, 1); // command after its close
             }
             zn_queue_done(&q, &it);
         } else if (it.kind == ZN_QUEUE_ITEM_CLOSE) {
             unsigned i = it.command.identity.index;
             if (it.command.identity.sequence != atomic_load(&retired[i]) + 1) {
-                atomic_fetch_add(&race_done, 1000); // close twice or out of order
+                atomic_fetch_add(&race_errors, 1); // close twice or out of order
             }
             atomic_store(&retired[i], it.command.identity.sequence);
         } else {
-            stopped = 1;
+            return NULL;
         }
     }
-    return NULL;
 }
 
 static void case_threads(void) {
     setup("producers, closes and the consumer race");
     atomic_store(&threaded, 1);
-    atomic_store(&race_done, 0);
+    atomic_store(&race_errors, 0);
     pthread_t p[RACE_PRODUCERS], cthread;
     for (unsigned i = 0; i < RACE_PRODUCERS; i++) {
         atomic_store(&retired[i], 0);
@@ -453,7 +610,7 @@ static void case_threads(void) {
     }
     zn_queue_stop(&q);
     pthread_join(cthread, NULL);
-    CHECK(atomic_load(&race_done) == 0);
+    CHECK(atomic_load(&race_errors) == 0);
     for (unsigned i = 0; i < RACE_PRODUCERS; i++) {
         CHECK(atomic_load(&retired[i]) == RACE_ROUNDS);
     }
@@ -463,13 +620,16 @@ static void case_threads(void) {
 }
 
 int main(void) {
+    // Unbuffered, so a run killed by a timeout still shows how far it got.
+    setvbuf(stdout, NULL, _IONBF, 0);
     for (unsigned i = 0; i < sizeof(pattern); i++) {
         pattern[i] = (uint8_t)(i * 31u + 7u);
     }
     void (*cases[])(void) = {
-        case_order_and_bytes, case_invalid, case_length_limits, case_alloc_failure,
-        case_full,            case_close_drops, case_close_race, case_reserved_head,
-        case_stop,            case_threads,
+        case_order_and_bytes, case_invalid,     case_length_limits, case_alloc_failure,
+        case_full,            case_abort_capacity, case_close_drops, case_close_order,
+        case_close_race,      case_stale,       case_reserved_head, case_stop,
+        case_threads,
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         int before = failures;

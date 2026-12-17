@@ -355,11 +355,11 @@ let
           "$TMPDIR/queue" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 19
+        test "$(grep -c '^ok   ' test-log)" -eq 24
         for b in sanitized thread plain; do
           grep -qx "ok   build $b (status 0)" test-log
         done
-        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 6
+        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 8
         grep -qx 'queue host tests: ok' test-log
         mkdir "$out"
         cp test-log "$out/"

@@ -2,7 +2,7 @@
 //
 // The command queue from guest calls to core 0 (task N11). queue.h states
 // the contract. Under the lock this file only reads and writes descriptor
-// states, indices and close records; it allocates, frees and copies bytes
+// states and the per-index records; it allocates, frees and copies bytes
 // with the lock released.
 #include "queue.h"
 
@@ -31,16 +31,10 @@ static int identity_ok(const zn_identity_t *id) {
     return id->reserved == 0 && id->index < ZN_QUEUE_INDICES;
 }
 
-static zn_queue_entry_t *at(zn_queue_t *q, unsigned n) {
-    return &q->ring[(q->head + n) % ZN_QUEUE_DEPTH];
-}
-
-// Moves head past free descriptors. Under the lock.
-static void compact(zn_queue_t *q) {
-    while (q->count > 0 && q->ring[q->head].state == ZN_QUEUE_FREE) {
-        q->head = (uint16_t)((q->head + 1u) % ZN_QUEUE_DEPTH);
-        q->count--;
-    }
+// Whether the identity is the open one at its index. Under the lock.
+static int is_open(const zn_queue_t *q, const zn_identity_t *id) {
+    const zn_queue_index_t *x = &q->indices[id->index];
+    return x->state == ZN_QUEUE_INDEX_OPEN && same_identity(&x->identity, id);
 }
 
 zn_status_t zn_queue_init(zn_queue_t *q, const zn_queue_ops_t *ops) {
@@ -51,6 +45,25 @@ zn_status_t zn_queue_init(zn_queue_t *q, const zn_queue_ops_t *ops) {
     memset(q, 0, sizeof(*q));
     q->ops = *ops;
     return ZN_STATUS_OK;
+}
+
+zn_status_t zn_queue_open(zn_queue_t *q, const zn_identity_t *identity) {
+    if (!identity_ok(identity)) {
+        return ZN_STATUS_INVALID;
+    }
+    zn_status_t status = ZN_STATUS_OK;
+    zn_queue_index_t *x = &q->indices[identity->index];
+    lock(q);
+    if (q->stopping) {
+        status = ZN_STATUS_CLOSED;
+    } else if (x->state == ZN_QUEUE_INDEX_EMPTY) {
+        x->identity = *identity;
+        x->state = ZN_QUEUE_INDEX_OPEN;
+    } else if (!(x->state == ZN_QUEUE_INDEX_OPEN && same_identity(&x->identity, identity))) {
+        status = ZN_STATUS_BUSY;
+    }
+    unlock(q);
+    return status;
 }
 
 zn_status_t zn_queue_reserve(zn_queue_t *q, const zn_command_t *cmd, zn_queue_ticket_t *t) {
@@ -70,23 +83,28 @@ zn_status_t zn_queue_reserve(zn_queue_t *q, const zn_command_t *cmd, zn_queue_ti
             return ZN_STATUS_NO_SPACE;
         }
     }
-    zn_status_t status = ZN_STATUS_OK;
-    const zn_queue_close_t *c = &q->closes[cmd->identity.index];
+    zn_status_t status = ZN_STATUS_NO_SPACE;
+    const zn_queue_index_t *x = &q->indices[cmd->identity.index];
     lock(q);
     if (q->stopping) {
         status = ZN_STATUS_CLOSED;
-    } else if (c->pending) {
-        status = same_identity(&c->identity, &cmd->identity) ? ZN_STATUS_CLOSED : ZN_STATUS_BUSY;
-    } else if (q->count >= ZN_QUEUE_DEPTH) {
-        status = ZN_STATUS_NO_SPACE;
+    } else if (!is_open(q, &cmd->identity)) {
+        status = x->state == ZN_QUEUE_INDEX_CLOSING && same_identity(&x->identity, &cmd->identity)
+                     ? ZN_STATUS_CLOSED
+                     : ZN_STATUS_STALE;
     } else {
-        unsigned slot = (q->head + q->count) % ZN_QUEUE_DEPTH;
-        zn_queue_entry_t *e = &q->ring[slot];
-        e->command = *cmd;
-        e->bytes = bytes;
-        e->state = ZN_QUEUE_RESERVED;
-        q->count++;
-        t->slot = (uint16_t)slot;
+        for (unsigned slot = 0; slot < ZN_QUEUE_DEPTH; slot++) {
+            zn_queue_entry_t *e = &q->ring[slot];
+            if (e->state == ZN_QUEUE_FREE) {
+                e->command = *cmd;
+                e->bytes = bytes;
+                e->order = q->next_order++;
+                e->state = ZN_QUEUE_RESERVED;
+                t->slot = (uint16_t)slot;
+                status = ZN_STATUS_OK;
+                break;
+            }
+        }
     }
     unlock(q);
     if (status != ZN_STATUS_OK) {
@@ -107,8 +125,8 @@ void zn_queue_copy(const zn_queue_ticket_t *t, const void *src) {
     }
 }
 
-// Ends a reservation: publishes it if publish is set and nothing closed it,
-// otherwise frees it. Returns OK only for a publish that took effect.
+// Ends a reservation: publishes it if publish is set and its identity is
+// still open, otherwise frees it. Returns OK only for a publish.
 static zn_status_t finish(zn_queue_t *q, zn_queue_ticket_t *t, int publish) {
     if (!t->live) {
         return ZN_STATUS_INVALID;
@@ -116,15 +134,12 @@ static zn_status_t finish(zn_queue_t *q, zn_queue_ticket_t *t, int publish) {
     zn_queue_entry_t *e = &q->ring[t->slot];
     zn_status_t status = ZN_STATUS_CLOSED;
     lock(q);
-    const zn_queue_close_t *c = &q->closes[e->command.identity.index];
-    if (publish && !q->stopping &&
-        !(c->pending && same_identity(&c->identity, &e->command.identity))) {
+    if (publish && !q->stopping && is_open(q, &e->command.identity)) {
         e->state = ZN_QUEUE_READY;
         status = ZN_STATUS_OK;
     } else {
         e->state = ZN_QUEUE_FREE;
         e->bytes = NULL;
-        compact(q);
     }
     unlock(q);
     if (status != ZN_STATUS_OK && t->bytes != NULL) {
@@ -160,14 +175,12 @@ zn_status_t zn_queue_close(zn_queue_t *q, const zn_identity_t *identity) {
     if (!identity_ok(identity)) {
         return ZN_STATUS_INVALID;
     }
-    zn_status_t status = ZN_STATUS_OK;
-    zn_queue_close_t *c = &q->closes[identity->index];
+    zn_status_t status = ZN_STATUS_STALE;
+    zn_queue_index_t *x = &q->indices[identity->index];
     lock(q);
-    if (!c->pending) {
-        c->identity = *identity;
-        c->pending = 1;
-    } else if (!same_identity(&c->identity, identity)) {
-        status = ZN_STATUS_BUSY;
+    if (x->state != ZN_QUEUE_INDEX_EMPTY && same_identity(&x->identity, identity)) {
+        x->state = ZN_QUEUE_INDEX_CLOSING;
+        status = ZN_STATUS_OK;
     }
     unlock(q);
     return status;
@@ -176,13 +189,17 @@ zn_status_t zn_queue_close(zn_queue_t *q, const zn_identity_t *identity) {
 void zn_queue_stop(zn_queue_t *q) {
     lock(q);
     q->stopping = 1;
+    for (unsigned i = 0; i < ZN_QUEUE_INDICES; i++) {
+        if (q->indices[i].state == ZN_QUEUE_INDEX_OPEN) {
+            q->indices[i].state = ZN_QUEUE_INDEX_CLOSING;
+        }
+    }
     unlock(q);
 }
 
-// Whether a published command must be dropped instead of handed out.
-static int doomed(const zn_queue_t *q, const zn_queue_entry_t *e) {
-    const zn_queue_close_t *c = &q->closes[e->command.identity.index];
-    return q->stopping || (c->pending && same_identity(&c->identity, &e->command.identity));
+// a comes before b in reserve order.
+static int before(uint32_t a, uint32_t b) {
+    return (int32_t)(a - b) < 0;
 }
 
 zn_status_t zn_queue_take(zn_queue_t *q, zn_queue_item_t *item) {
@@ -194,9 +211,11 @@ zn_status_t zn_queue_take(zn_queue_t *q, zn_queue_item_t *item) {
 
     memset(item, 0, sizeof(*item));
     lock(q);
-    for (unsigned n = 0; n < q->count; n++) {
-        zn_queue_entry_t *e = at(q, n);
-        if (e->state == ZN_QUEUE_READY && doomed(q, e)) {
+    // Free published commands whose identity is no longer open. While the
+    // queue runs, only an open identity can publish, so this covers closes.
+    for (unsigned n = 0; n < ZN_QUEUE_DEPTH; n++) {
+        zn_queue_entry_t *e = &q->ring[n];
+        if (e->state == ZN_QUEUE_READY && (q->stopping || !is_open(q, &e->command.identity))) {
             drop[dropped] = e->bytes;
             drop_len[dropped] = e->command.length;
             dropped++;
@@ -204,51 +223,57 @@ zn_status_t zn_queue_take(zn_queue_t *q, zn_queue_item_t *item) {
             e->bytes = NULL;
         }
     }
-    compact(q);
 
     // A close is handed out once no descriptor holds its index.
+    int closing = 0;
     for (unsigned i = 0; i < ZN_QUEUE_INDICES && status != ZN_STATUS_OK; i++) {
-        zn_queue_close_t *c = &q->closes[i];
-        if (!c->pending) {
+        zn_queue_index_t *x = &q->indices[i];
+        if (x->state != ZN_QUEUE_INDEX_CLOSING) {
             continue;
         }
         int held = 0;
-        for (unsigned n = 0; n < q->count; n++) {
-            const zn_queue_entry_t *e = at(q, n);
+        for (unsigned n = 0; n < ZN_QUEUE_DEPTH; n++) {
+            const zn_queue_entry_t *e = &q->ring[n];
             if (e->state != ZN_QUEUE_FREE && e->command.identity.index == i) {
                 held = 1;
                 break;
             }
         }
-        if (!held) {
+        if (held) {
+            closing = 1;
+        } else {
             item->kind = ZN_QUEUE_ITEM_CLOSE;
-            item->command.identity = c->identity;
-            c->pending = 0;
+            item->command.identity = x->identity;
+            x->state = ZN_QUEUE_INDEX_EMPTY;
             status = ZN_STATUS_OK;
         }
     }
 
-    if (status != ZN_STATUS_OK && q->count > 0 && q->ring[q->head].state == ZN_QUEUE_READY) {
-        zn_queue_entry_t *e = &q->ring[q->head];
+    // The oldest descriptor in reserve order, if it is published.
+    zn_queue_entry_t *oldest = NULL;
+    unsigned used = 0;
+    for (unsigned n = 0; n < ZN_QUEUE_DEPTH; n++) {
+        zn_queue_entry_t *e = &q->ring[n];
+        if (e->state != ZN_QUEUE_FREE) {
+            used++;
+            if (oldest == NULL || before(e->order, oldest->order)) {
+                oldest = e;
+            }
+        }
+    }
+    if (status != ZN_STATUS_OK && oldest != NULL && oldest->state == ZN_QUEUE_READY) {
         item->kind = ZN_QUEUE_ITEM_COMMAND;
-        item->command = e->command;
-        item->bytes = e->bytes;
-        e->state = ZN_QUEUE_FREE;
-        e->bytes = NULL;
-        compact(q);
+        item->command = oldest->command;
+        item->bytes = oldest->bytes;
+        oldest->state = ZN_QUEUE_FREE;
+        oldest->bytes = NULL;
         status = ZN_STATUS_OK;
     }
 
-    if (status != ZN_STATUS_OK && q->stopping && !q->stopped && q->count == 0) {
-        int closing = 0;
-        for (unsigned i = 0; i < ZN_QUEUE_INDICES; i++) {
-            closing |= q->closes[i].pending;
-        }
-        if (!closing) {
-            item->kind = ZN_QUEUE_ITEM_STOPPED;
-            q->stopped = 1;
-            status = ZN_STATUS_OK;
-        }
+    if (status != ZN_STATUS_OK && q->stopping && !q->stopped && used == 0 && !closing) {
+        item->kind = ZN_QUEUE_ITEM_STOPPED;
+        q->stopped = 1;
+        status = ZN_STATUS_OK;
     }
     unlock(q);
 
