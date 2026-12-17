@@ -38,6 +38,11 @@
 # queueTests: firmware/net/queue.c, the guest to core 0 command queue
 #            (N11), under ASan and UBSan, TSan and plain, plus planted
 #            mutants of the queue that named cases must catch.
+# resolverTests: firmware/net/resolver.c (N23) over the pinned lwIP core
+#            with experiment/netnative/patches/lwip-dns-flush.patch, a
+#            fake netif, clock, lock and DNS server, sanitized and plain,
+#            a control build on the unpatched lwIP that must show the
+#            stale paths, an Arm compile and mutants that must fail.
 # stationTests: firmware/net/station.c (N22) against the pinned CYW43
 #            headers and lwIP core with its DHCP client, a fake driver,
 #            lock and DHCP server, sanitized and plain, an Arm compile and
@@ -385,6 +390,42 @@ let
         cp test-log control-log "$out/"
       '';
 
+  # Needs no image and no unix port. 13 cases in the sanitized run, 2
+  # control cases, 4 builds and 9 mutants.
+  resolverTests =
+    pkgs.runCommandCC "check-netnative-resolver-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./patches/lwip-dns-flush.patch
+            ./test/resolver
+          ];
+        };
+      }
+      ''
+        status=0
+        ARM_CC=arm-none-eabi-gcc bash "$src/experiment/netnative/test/resolver/run.sh" \
+          "$src/firmware/net" ${lwipSrc} "$src/experiment/netnative/patches/lwip-dns-flush.patch" \
+          "$TMPDIR/resolver" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 28
+        grep -qx 'resolver host tests: ok' test-log
+        grep -qx 'ok   build sanitized (status 0)' test-log
+        grep -qx 'ok   build plain (status 0)' test-log
+        grep -qx 'ok   control: epoch: old cache' test-log
+        grep -qx 'ok   control: epoch: in-flight same name' test-log
+        grep -qx 'ok   build control (unpatched lwIP shows both stale paths)' test-log
+        grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
+        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 9
+        grep -qx 'resolver harness: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
+
   # Needs no unix port or image: only the queue sources and its test.
   queueTests =
     pkgs.runCommandCC "check-netnative-queue-tests"
@@ -482,6 +523,7 @@ in
     lwipTests
     profileTests
     queueTests
+    resolverTests
     stationTests
     stepTests
     ;
