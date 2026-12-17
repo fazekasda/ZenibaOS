@@ -22,7 +22,8 @@
 #            (N04c): host tests, an Arm release build and the layout
 #            probes in test/abi. No image links that archive.
 # hostTests: the fixtures in test/native on their own unix port (N05),
-#            built with the fake clock and port and the sanitizers.
+#            built with the fake clock and port and the sanitizers, and
+#            the N01 and N02 replays of V1 traces (N05c).
 # lwipTests: the pinned raw lwIP core on the host with a fake netif,
 #            clock and allocator (N07), sanitized and plain, plus
 #            mutants of each fake that must fail. Separate from
@@ -34,6 +35,7 @@
   rust,
   candidate,
   reference,
+  netconfig,
 }:
 let
   fs = pkgs.lib.fileset;
@@ -238,31 +240,73 @@ let
         cp report.txt "$out/"
       '';
 
-  # Needs no firmware image, like crateCheck. The greps name what must have
-  # run, so an empty table in run.py cannot pass.
+  # Needs no firmware image, like crateCheck. The replays copy this subset
+  # of the repository: the N01 and N02 fixtures and the V1 sources, fakes
+  # and harnesses they load, all at their repository paths. The log
+  # replays read the S06 log of netconfig-tests, a host check that needs no
+  # image either. The greps name what must have run, so an empty table in
+  # run.py cannot pass.
+  hostSrc = fs.toSource {
+    root = ../..;
+    fileset = fs.unions [
+      (fs.difference ./test/native (
+        fs.unions [
+          ./test/native/unix-variant
+          ./test/native/usermod
+        ]
+      ))
+      ./test/legacy
+      ./test/system
+      (fs.fileFilter (f: f.hasExt "py") ../network-service)
+      ../refapps
+      ../launcher/zeniba_shell.py
+      ../launcher/zeniba_ui.py
+      ../netconfig/main.py
+      ../netconfig/zeniba_wifi.py
+      ../netconfig/test/s06_harness.py
+      ../volumes/_boot_fat.py
+      ../volumes/zeniba_volumes.py
+      ../volumes/zeniba_settings.py
+      ../volumes/zeniba_recovery.py
+      ../volumes/test/s03_harness.py
+      ../volumes/test/fake
+      ../storage/zeniba_storage.py
+      ../storage/test/gen_layout.py
+      ../storage/test/fake/rp2.py
+      ../../apps/minutely
+      ../../tools/paced-fixture/fixture.py
+      ../../firmware/storage/zeniba_layout.h
+    ];
+  };
+
   hostTests =
     pkgs.runCommand "check-netnative-host-tests"
       {
-        nativeBuildInputs = [ pkgs.python3 ];
-        src = fs.toSource {
-          root = ./test/native;
-          fileset = fs.difference ./test/native (
-            fs.unions [
-              ./test/native/unix-variant
-              ./test/native/usermod
-            ]
-          );
-        };
+        # openssl: the P06 fixture of the legacy replay makes throwaway
+        # certificates with it.
+        nativeBuildInputs = [
+          pkgs.python3
+          pkgs.openssl
+        ];
+        src = hostSrc;
       }
       ''
         status=0
-        python3 -I "$src/run.py" --upy ${ports.netnative}/bin/micropython \
-          --jobs "$NIX_BUILD_CORES" > test-log 2>&1 || status=$?
+        python3 -I "$src/experiment/netnative/test/native/run.py" \
+          --upy ${ports.netnative}/bin/micropython \
+          --netcfg-upy ${ports.netcfg}/bin/micropython \
+          --netconfig-log ${netconfig.hostTests}/logs/wifi_network.log \
+          --repo "$src" --jobs "$NIX_BUILD_CORES" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
         grep -qx 'ok   fixture smoke (status 0)' test-log
         grep -qx 'ok   fixture fake (status 0)' test-log
         test "$(grep -c '^ok   mutant ' test-log)" -eq 8
+        for r in legacy clock_sync handover_queue owner_stop home sleep reconnect \
+          save_during_download trial_failed usb; do
+          grep -qx "ok   replay $r (status 0)" test-log
+        done
+        test "$(grep -c '^ok   replay mutant ' test-log)" -eq 10
         grep -qx 'netnative host tests: ok' test-log
         mkdir "$out"
         cp test-log "$out/"

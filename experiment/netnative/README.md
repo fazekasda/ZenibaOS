@@ -24,7 +24,7 @@ experiment stays disabled outside this image.
 | `nix build .#checks.x86_64-linux.tufty2350-netnative` | The image audit: distinct identity, the V1 flash layout on both images, V1 digest stability and the size the rename leaves. |
 | `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
-| `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, and each mutant fails as expected. |
+| `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, the N01 and N02 replays of V1 traces pass, and each mutant fails as expected. |
 
 The image audit (`audit.py`) compares this image with the V1 candidate it
 derives from, without rewriting either image:
@@ -82,25 +82,18 @@ The probes cover only what they list. A new record or constant in
 
 ## Host tests
 
-The `netnative-host-tests` check runs `test/native/run.py` on the
-`netnative` entry of [`experiment/unix-ports.nix`](../unix-ports.nix). No
-other check uses that port, so a change to its variant leaves the V1 checks
-alone. It has no socket, TLS or thread module. It links the `_netfake` C
-module from `test/native/usermod/netfake` and is built with
-AddressSanitizer and UndefinedBehaviorSanitizer, so a memory error or
-undefined behaviour in native code ends the run with status 1. To run the
-suite alone:
+The `netnative-host-tests` check runs `test/native/run.py`. It needs no
+firmware image. The runner has two tables: native fixtures and replays.
 
-```sh
-port=$(nix build --no-link --print-out-paths --impure --expr '
-  let f = builtins.getFlake (toString ./.);
-      pkgs = f.inputs.nixpkgs.legacyPackages.x86_64-linux;
-  in (import ./experiment/unix-ports.nix {
-    inherit pkgs;
-    reference = import ./reference/tufty2350 { inherit pkgs; };
-  }).netnative')
-nix develop -c python3 experiment/netnative/test/native/run.py --upy "$port/bin/micropython"
-```
+### Native fixtures
+
+They run on the `netnative` entry of
+[`experiment/unix-ports.nix`](../unix-ports.nix). No other check uses that
+port, so a change to its variant leaves the V1 checks alone. It has no
+socket, TLS or thread module. It links the `_netfake` C module from
+`test/native/usermod/netfake` and is built with AddressSanitizer and
+UndefinedBehaviorSanitizer, so a memory error or undefined behaviour in
+native code ends the run with status 1.
 
 Each fixture runs in its own directory, which holds only the fixture and
 `harness.py`. It passes if it exits with status 0 and its last line is
@@ -122,8 +115,69 @@ Two fixtures run so far:
 Five mutants plant a defect into the C fake itself through
 `_netfake.defect(n)`: a saturating clock, a lost byte and an overcounted
 write fail fixture checks; a write past the ring buffer and an undefined
-shift are stopped by the sanitizers. Registering the N01 and N02 fixtures is
-the remaining part of N05 (N05c).
+shift are stopped by the sanitizers.
+
+### Replays of V1 traces (N05c)
+
+The N01 suite in `test/legacy` and the N02 traces in `test/system` freeze
+V1 behaviour that the native stack must keep. `REPLAYS` in `run.py`
+registers ten of them. Each replay runs in a fresh, writable copy of a
+repository subset: the fixtures and the V1 sources, fakes and harnesses
+they load, at their repository paths. `hostSrc` in `default.nix` lists
+that subset. The environment holds only `PATH`, `TMPDIR`, `HOME` and
+`PYTHONDONTWRITEBYTECODE`. Each replay uses the interpreter V1 used for it:
+
+| Kind | Interpreter | Replays |
+| --- | --- | --- |
+| `python` | CPython in isolated mode (`-I`), with `openssl` on `PATH` for the P06 fixture's certificates | `legacy` (good, chunked, refused and cancelled HTTPS transfers over loopback), `clock_sync`, `handover_queue`, `owner_stop`, `home`, `sleep` |
+| `log` | the same, reading the S06 `wifi_network.log` that the `netconfig-tests` check keeps | `reconnect`, `save_during_download` |
+| `fat` | the pinned `netcfg` unix port, staged on the S06 FAT harness by `system/fat_fixture.py` | `trial_failed`, `usb` |
+
+A replay passes if it exits with status 0 and its last line matches its
+row: `PASS: <n> checks, 4 scenarios` for `legacy`, and the JSON trace with
+its case name for the others.
+
+Ten replay mutants prove that a broken V1 contract is caught. Each edits
+one file in the copy and must exit with status 1 and print the line its row
+names:
+
+| Mutant | Edit | Line the replay must print |
+| --- | --- | --- |
+| facade ring halved | `zeniba_netapi.BUFFER` 1024 to 512 | `"check": "facade-ring-1024"` |
+| time reply rtt lost | the service sets `rtt_ms` to 0 | `'rtt_ms': 0` |
+| hand-over retried | the facade retries a refused EV_NET post, closing the known gap | `space opens but the same generation is never retried` |
+| owner stop cancels | a stopped owner's transfer ends `ERR_CANCELLED` | `the stop ends it with ERR_STOPPED` |
+| Home does not hold | `Shell.home` no longer holds the foreground | the failing `held` assertion |
+| quiesce reports failure | `Shell.quiesce` reports failure with the network off | `quiesce succeeded` |
+| log without success | the S06 log loses `wifi_network: ok` | `fixture success: expected one line, found 0` |
+| log with a FAIL line | the S06 log gains a `FAIL` line | `the log contains a FAIL line` |
+| failed trial keeps credentials | a failed trial join leaves the key configured | `FAIL credentials gone` |
+| released volume refuses with EIO | the released public volume refuses with errno 5 | `FAIL released: save, select and forget are refused with ENODEV` |
+
+The log replays read a log, not a live run. The `netconfig-tests` check
+produces that log from the real service over loopback sockets, and fails
+itself if the run fails.
+
+### Running the suite alone
+
+```sh
+ports='let f = builtins.getFlake (toString ./.);
+           pkgs = f.inputs.nixpkgs.legacyPackages.x86_64-linux;
+       in import ./experiment/unix-ports.nix {
+         inherit pkgs;
+         reference = import ./reference/tufty2350 { inherit pkgs; };
+       }'
+upy=$(nix build --no-link --print-out-paths --impure --expr "($ports).netnative")
+cfg=$(nix build --no-link --print-out-paths --impure --expr "($ports).netcfg")
+log=$(nix build --no-link --print-out-paths .#checks.x86_64-linux.netconfig-tests)
+nix develop -c python3 experiment/netnative/test/native/run.py \
+  --upy "$upy/bin/micropython" --netcfg-upy "$cfg/bin/micropython" \
+  --netconfig-log "$log/logs/wifi_network.log"
+```
+
+`--only` selects fixtures and replays by name; then only the options they
+use are required. Without `--repo` each replay copies the whole checkout
+(about 7 MB, without `.git` and `result` links); the check passes the subset.
 
 ## Hardware gates
 
