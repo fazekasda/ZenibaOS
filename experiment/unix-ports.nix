@@ -18,6 +18,9 @@
 #   netnative       no sockets, TLS or threads, with the N05b fake clock
 #                   and port and AddressSanitizer and UBSan, for the native
 #                   networking host tests only (N05)
+#   netprofile      FAT with the S06 patch, AddressSanitizer and UBSan, and
+#                   the N18 profile storage adapter with its test binding
+#   netprofileControl  netprofile without the patch
 {
   pkgs,
   reference,
@@ -44,6 +47,11 @@ let
     ../firmware/runtime/tests/unix/zeniba
     ../firmware/runtime/tests/unix/zipc
     ../firmware/runtime/tests/unix/zops
+  ];
+  profileModules = fs.unions [
+    ./netnative/test/profile/usermod
+    ../firmware/net/profile_vfs.c
+    ../firmware/net/profile_vfs.h
   ];
   diskModule = fs.unions [
     ../firmware/storage/zeniba_layout.h
@@ -154,6 +162,22 @@ in
     variant = ./netnative/test/native/unix-variant;
     modules = ./netnative/test/native/usermod;
     userModules = "$PWD/experiment/netnative/test/native/usermod";
+  };
+  # N18: the profile storage adapter on the pinned FAT driver, with and
+  # without the S06 close patch.
+  netprofile = mkPort {
+    name = "netprofile";
+    variant = ./netnative/test/profile/unix-variant;
+    patch = closePatch;
+    modules = profileModules;
+    userModules = "$PWD/experiment/netnative/test/profile/usermod";
+  };
+  netprofileControl = mkPort {
+    name = "netprofile-control";
+    variantName = "zeniba-netprofile";
+    variant = ./netnative/test/profile/unix-variant;
+    modules = profileModules;
+    userModules = "$PWD/experiment/netnative/test/profile/usermod";
   };
   shell = mkPort {
     name = "shell";
