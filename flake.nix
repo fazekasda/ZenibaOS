@@ -165,6 +165,7 @@
               rust
               candidate
               reference
+              netconfig
               ;
           };
         in
