@@ -117,7 +117,7 @@ belongs to later plan rows and needs an explicit flash request.
 
 ## Integration
 
-N05 (`experiment/netnative/test/native`) registers these fixtures into the
-host check by importing `replay.run_scenario`, `replay.build_rig` and the
-`check_<case>(trace, expected)` functions from this directory. This suite
-stays standalone until then.
+The `netnative-host-tests` check runs this suite through
+[`../native/run.py`](../native/run.py). It launches [`run.py`](run.py) in a
+separate CPython process with an isolated working directory. The suite also
+runs on its own using the commands above.
