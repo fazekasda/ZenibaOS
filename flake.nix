@@ -350,6 +350,8 @@
           netnative-step-tests = netnative.stepTests;
           # Task N30. The raw TCP client connect over the pinned lwIP core.
           netnative-tcp-connect-tests = netnative.tcpConnectTests;
+          # Task N27. Raw UDP endpoints over the pinned lwIP core.
+          netnative-udp-tests = netnative.udpTests;
           # Task N12. Readiness watches on operation handles.
           netnative-net-ops-tests = netnative.netOpsTests;
           # Task N13. Stop and soft reset of network resources.
