@@ -198,7 +198,7 @@ impl<const N: usize> Drop for Text<N> {
 ///
 /// The codec refuses the whole file for a string that gives `None` here, so in
 /// this module `None` is only a fallback for other callers.
-fn chars(bytes: &[u8], mut each: impl FnMut(u32)) -> Option<usize> {
+pub(super) fn chars(bytes: &[u8], mut each: impl FnMut(u32)) -> Option<usize> {
     let mut count = 0;
     let mut rest = bytes.iter();
     while let Some(&lead) = rest.next() {
@@ -825,6 +825,7 @@ mod tests {
             b"a\xc3",
             b"\xe2\x82",
             b"\xc3a",
+            b"\xf8\x80\x80\x80",
             b"\xf8\x80\x80\x80\x80",
             b"\xff",
         ] {
