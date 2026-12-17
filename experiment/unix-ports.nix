@@ -21,6 +21,8 @@
 #   netprofile      FAT with the S06 patch, AddressSanitizer and UBSan, and
 #                   the N18 profile storage adapter with its test binding
 #   netprofileControl  netprofile without the patch
+#   nettrust       FAT, AddressSanitizer and UBSan, and the N34 trust anchor
+#                   reader with the profile adapter it shares the volume with
 {
   pkgs,
   reference,
@@ -52,6 +54,13 @@ let
     ./netnative/test/profile/usermod
     ../firmware/net/profile_vfs.c
     ../firmware/net/profile_vfs.h
+  ];
+  trustModules = fs.unions [
+    ./netnative/test/trust/usermod
+    ../firmware/net/profile_vfs.c
+    ../firmware/net/profile_vfs.h
+    ../firmware/net/trust.c
+    ../firmware/net/trust.h
   ];
   diskModule = fs.unions [
     ../firmware/storage/zeniba_layout.h
@@ -178,6 +187,13 @@ in
     variant = ./netnative/test/profile/unix-variant;
     modules = profileModules;
     userModules = "$PWD/experiment/netnative/test/profile/usermod";
+  };
+  # N34: the trust anchor reader on the pinned FAT driver.
+  nettrust = mkPort {
+    name = "nettrust";
+    variant = ./netnative/test/trust/unix-variant;
+    modules = trustModules;
+    userModules = "$PWD/experiment/netnative/test/trust/usermod";
   };
   shell = mkPort {
     name = "shell";

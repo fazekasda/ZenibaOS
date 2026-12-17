@@ -331,6 +331,8 @@
           # Task N18. The profile storage adapter on the patched FAT driver,
           # with an unpatched control.
           netnative-profile-tests = netnative.profileTests;
+          # Task N34. The trust anchor reader on the pinned FAT driver.
+          netnative-trust-tests = netnative.trustTests;
           # Task N11. The guest to core 0 command queue.
           netnative-queue-tests = netnative.queueTests;
           # Task N22. The station adapter over the pinned CYW43 headers and

@@ -27,6 +27,7 @@ experiment stays disabled outside this image.
 | `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, the N01 and N02 replays of V1 traces pass, and each mutant fails as expected. |
 | `nix build .#checks.x86_64-linux.netnative-station-tests` | The station adapter `firmware/net/station.c` (N22) against the pinned CYW43 headers and lwIP DHCP client: power before association, stale and fresh leases, down edge, changed address, driver refusal, RSSI failure and lock ownership, plus an Arm compile and mutants. See [`test/station/README.md`](test/station/README.md). |
 | `nix build .#checks.x86_64-linux.netnative-profile-tests` | The N18 profile storage adapter, `firmware/net/profile_vfs.c`: the fixture `test/profile/profile_vfs.py` passes on the `netprofile` unix port, which carries the S06 FAT patch, and its control run on the same port without the patch shows the late close that the patch prevents. |
+| `nix build .#checks.x86_64-linux.netnative-trust-tests` | The N34 trust anchor reader, `firmware/net/trust.c`: the fixture `test/trust/trust.py` passes on the `nettrust` unix port. |
 
 The image audit (`audit.py`) compares this image with the V1 candidate it
 derives from, without rewriting either image:
@@ -262,3 +263,36 @@ and close, and the deferred finaliser: a writer whose close failed, dropped
 by the adapter, does no I/O when the collector finalises it after a
 release, a host edit and a remount. The control run repeats that case
 without the patch and must see the late write.
+
+## Trust anchor reader (N34)
+
+`firmware/net/trust.c` loads the TLS trust anchor `/system/ca.der` into
+caller storage and gates TLS on the clock. Its internal header, `trust.h`,
+is the contract for N35 and N36. It reads through the volume the profile
+adapter (N18) has attached, inside a profile transaction, so the mount
+generation, the root check and the single transaction slot are shared. As
+in V1 `Shell.read_trust`, a file whose stat size is above 4,096 bytes is
+ignored without being opened. The reader then reads one byte more than the
+limit and fails with `ZT_CHANGED` when the count differs from the stat size;
+V1 would keep what it read. A loaded anchor records the mount generation
+and is stale after a detach. On any failure the storage is zeroed. Results
+carry an OSError number at most, never a path or content.
+
+The form follows the pinned `load_verify_locations`: data with
+`-----BEGIN ` before its first NUL byte is PEM and is passed with its NUL;
+anything else is DER and must have the outer shape of a certificate. Bytes
+after the certificate are kept, because the pinned Mbed TLS ignores them.
+The shape check is not certificate validation: it reads four tags and
+their lengths, and PEM is not checked at all. Real parsing and chain, name
+and date checks belong to Mbed TLS in N35 and N36, which must fail closed
+with `ERR_TLS` on any reader failure or parse error and never connect
+without a verified anchor.
+The clock gate is V1's: a year before 2025 means the clock is unset.
+`trust.h` maps each result to the V1 transfer error N36 must report.
+
+The fixture runs on the `nettrust` unix port with a test binding,
+`_zttest`. It covers the clock gate, the shape and form rules, missing,
+empty, truncated, oversized and 4,096 byte files, PEM, the volume's current
+directory, ownership, detach and reattach, a profile transaction in
+progress, and short reads, a changed size, failed stat, open, read and close
+and a remount during the read on a scripted VFS.
