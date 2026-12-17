@@ -19,6 +19,14 @@
 //    take, or the next events() call does.
 //  - A notification can arrive with nothing to take, when a poll took the
 //    bits after the signal was raised. Callers must accept an empty batch.
+//  - N14: if building the handle int or rooting the callback raises after
+//    zno_reserve_watch(), call zno_unwatch() and zo_close() before the
+//    exception propagates. If it does not, the next reservation for the
+//    owner finds the dead handle and reclaims the record.
+//  - Reset: call zno_reset() whenever zo_reset() runs (VM init) and after
+//    zo_shutdown(), with no guest code running. Watches cancelled through
+//    the hook, or whose handle died, never block a new reservation, and
+//    pending bits of tracked resources survive a reclaimed watch.
 //
 // Core 0 reports readiness per resource with zno_ready(). The bits stay set
 // until the owner takes them with zno_take(), with or without a watch. The
@@ -77,6 +85,7 @@ typedef struct {
     uint32_t stale_released;   // watches released because zo_signal() was STALE
     uint32_t cancelled;        // watches marked cancelled by the hook
     uint32_t stale_reports;    // zno_ready() for an identity not tracked
+    uint32_t reclaimed;        // dead watch records cleared by a new reservation
 } zno_stats_t;
 
 // Forgets every watch and resource and clears the counters. The hooks stay.
@@ -90,7 +99,8 @@ zn_status_t zno_track(const zn_identity_t *id);
 zn_status_t zno_untrack(const zn_identity_t *id);
 
 // Opens a ZO_KIND_NATIVE operation for the owner and reserves it as the
-// owner's watch. BUSY if the owner has a live or reserved watch, NO_SPACE if
+// owner's watch. BUSY if the owner has a live or reserved watch whose handle
+// is still live; a record whose handle died is reclaimed. NO_SPACE if
 // the operation table is full, CLOSED while it is closed. A watch of an
 // older generation, or one cancelled or released, is replaced. Nothing is
 // signalled until zno_watch(). To give up a reservation call zno_unwatch()
@@ -121,7 +131,8 @@ bool zno_hook_add(zo_cancel_fn fn, void *ctx);
 // Registers the multiplexer with zo_set_cancel_hook() and adds the watch
 // hook. Call once at boot before any instance runs.
 void zno_install(void);
-// The watch hook: marks the watch with this handle cancelled.
+// The watch hook: marks the live or reserved watch with this handle
+// cancelled.
 void zno_cancelled(uint32_t handle, uint8_t kind, void *ctx);
 
 // Whether the owner has a live watch, and which.

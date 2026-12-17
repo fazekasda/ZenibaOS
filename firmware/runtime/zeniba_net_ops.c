@@ -126,15 +126,49 @@ zn_status_t zno_untrack(const zn_identity_t *id) {
     return rc;
 }
 
+// With the lock held: whether the record holds the owner's watch, live or
+// reserved.
+static bool holds(const watch_t *w, uint32_t generation) {
+    return w->generation == generation && (w->state == WATCH_LIVE || w->state == WATCH_RESERVED);
+}
+
+// Without the lock. Whether the owner holds a watch whose handle is still
+// live. A record whose handle died without zno_unwatch(), for example
+// closed after a failed rooting or ended by zo_shutdown() without the hook,
+// is cleared, but only if the full record is unchanged after the zo_live()
+// check, so a replacement written meanwhile is never lost. Bounded: after a
+// few changed records it reports busy.
+static bool owner_busy(uint8_t slot, uint32_t generation) {
+    for (int tries = 0; tries < 4; ++tries) {
+        uint32_t s = zno_port_lock();
+        watch_t seen = watches[slot];
+        zno_port_unlock(s);
+        if (!holds(&seen, generation)) {
+            return false;
+        }
+        if (zo_live(seen.handle, slot, generation)) {
+            return true;
+        }
+        s = zno_port_lock();
+        watch_t *w = &watches[slot];
+        bool same = w->generation == seen.generation && w->handle == seen.handle && w->state == seen.state;
+        if (same) {
+            memset(w, 0, sizeof(*w));
+            stats.reclaimed++;
+        }
+        zno_port_unlock(s);
+        if (same) {
+            return false;
+        }
+    }
+    return true;
+}
+
 zn_status_t zno_reserve_watch(uint8_t slot, uint32_t generation, uint32_t *handle) {
     if (slot >= ZO_SLOTS || generation == 0 || handle == NULL) {
         return ZN_STATUS_INVALID;
     }
-    uint32_t s = zno_port_lock();
-    const watch_t *w = &watches[slot];
-    bool busy = w->generation == generation && (w->state == WATCH_LIVE || w->state == WATCH_RESERVED);
-    zno_port_unlock(s);
-    if (busy) {
+    if (owner_busy(slot, generation)) {
         return ZN_STATUS_BUSY;
     }
     // The kind is fixed here: zno_watch() accepts no other handle, so an IPC
@@ -147,9 +181,11 @@ zn_status_t zno_reserve_watch(uint8_t slot, uint32_t generation, uint32_t *handl
     if (rc != ZO_OK) {
         return ZN_STATUS_NO_SPACE;
     }
-    s = zno_port_lock();
+    // A concurrent reservation for the same owner may have landed since
+    // owner_busy(). Its handle was opened just now and is live, so it wins.
+    uint32_t s = zno_port_lock();
     watch_t *x = &watches[slot];
-    busy = x->generation == generation && (x->state == WATCH_LIVE || x->state == WATCH_RESERVED);
+    bool busy = holds(x, generation);
     if (!busy) {
         x->generation = generation;
         x->handle = h;
@@ -158,7 +194,6 @@ zn_status_t zno_reserve_watch(uint8_t slot, uint32_t generation, uint32_t *handl
     }
     zno_port_unlock(s);
     if (busy) {
-        // Another call on the same owner won the race.
         zo_close(h, slot, generation);
         return ZN_STATUS_BUSY;
     }
@@ -298,7 +333,16 @@ static void dispatch(uint32_t handle, uint8_t kind, void *ctx) {
 }
 
 void zno_install(void) {
-    zno_hook_add(zno_cancelled, NULL);
+    // Idempotent: the watch hook is added once.
+    bool present = false;
+    uint32_t s = zno_port_lock();
+    for (uint32_t i = 0; i < ZNO_HOOKS; ++i) {
+        present |= hooks[i] == zno_cancelled;
+    }
+    zno_port_unlock(s);
+    if (!present) {
+        zno_hook_add(zno_cancelled, NULL);
+    }
     zo_set_cancel_hook(dispatch, NULL);
 }
 
@@ -310,7 +354,7 @@ void zno_cancelled(uint32_t handle, uint8_t kind, void *ctx) {
     }
     uint32_t s = zno_port_lock();
     watch_t *w = &watches[slot];
-    if (w->state == WATCH_LIVE && w->handle == handle) {
+    if ((w->state == WATCH_LIVE || w->state == WATCH_RESERVED) && w->handle == handle) {
         w->state = WATCH_CANCELLED;
         w->outstanding = false;
         stats.cancelled++;

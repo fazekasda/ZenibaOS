@@ -429,11 +429,11 @@ let
           "$src/firmware/net" "$TMPDIR/net_ops" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 25
+        test "$(grep -c '^ok   ' test-log)" -eq 32
         for b in sanitized thread plain; do
           grep -qx "ok   build $b (status 0)" test-log
         done
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 11
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 15
         grep -qx 'net ops host tests: ok' test-log
         mkdir "$out"
         cp test-log "$out/"

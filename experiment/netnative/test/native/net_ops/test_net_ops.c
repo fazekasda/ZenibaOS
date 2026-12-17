@@ -67,6 +67,11 @@ static zn_identity_t ident(uint8_t slot, uint32_t gen, uint16_t index, uint32_t 
     return id;
 }
 
+static void other_hook(uint32_t handle, uint8_t kind, void *ctx);
+static void zno_install_again(void) {
+    zno_install(); // re-registers the multiplexer; hooks stay added once
+}
+
 static void fresh(void) {
     zo_reset();
     zno_reset();
@@ -280,6 +285,98 @@ static void case_one_watch(void) {
     CHECK(zo_count(1) == 0 && !zno_watching(1, 2, NULL));
 }
 
+// Review of 0a32b2a: a reservation closed without zno_unwatch(), or ended
+// by zo_shutdown(), made the owner permanently BUSY.
+static void case_reclaim(void) {
+    fresh();
+    zn_identity_t a = ident(0, 5, 0, 1);
+    CHECK(zno_track(&a) == ZN_STATUS_OK && zno_ready(&a, 4) == ZN_STATUS_OK);
+    uint32_t h, h2;
+    CHECK(zno_reserve_watch(0, 5, &h) == ZN_STATUS_OK);
+    CHECK(zo_close(h, 0, 5) == ZO_OK); // rooting failed, no unwatch
+    CHECK(zno_reserve_watch(0, 5, &h2) == ZN_STATUS_OK);
+    CHECK(zno_stats().reclaimed == 1);
+    CHECK(zno_watch(0, 5, h) == ZN_STATUS_INVALID);
+    CHECK(zno_watch(0, 5, h2) == ZN_STATUS_OK);
+    // No pending bits were lost: the new watch is signalled for them.
+    CHECK(dispatch(0) == h2);
+    zno_event_t ev[1];
+    CHECK(zno_take(0, 5, ev, 1) == 1 && ev[0].bits == 4);
+    // A live watch closed without unwatch is reclaimed the same way.
+    CHECK(zo_close(h2, 0, 5) == ZO_OK);
+    uint32_t h3;
+    CHECK(zno_reserve_watch(0, 5, &h3) == ZN_STATUS_OK);
+    CHECK(zno_stats().reclaimed == 2);
+    // A live reservation still blocks.
+    uint32_t h4;
+    CHECK(zno_reserve_watch(0, 5, &h4) == ZN_STATUS_BUSY);
+    CHECK(zo_count(0) == 1);
+    CHECK(nested == 0);
+}
+
+// The hook marks a reservation cancelled, and a shutdown and reset with
+// the hook unregistered still leave the owner free to reserve again.
+static void case_reserved_cancel(void) {
+    fresh();
+    uint32_t h, h2;
+    CHECK(zno_reserve_watch(1, 1, &h) == ZN_STATUS_OK);
+    CHECK(zo_stop_slot(1) == 1);
+    CHECK(zno_stats().cancelled == 1);
+    CHECK(zno_watch(1, 1, h) == ZN_STATUS_INVALID);
+    CHECK(zno_reserve_watch(1, 1, &h2) == ZN_STATUS_OK);
+    CHECK(zno_stats().reclaimed == 0); // freed by the hook, not reclaimed
+    // zo_shutdown() then zo_reset() without the hook: the record is dead.
+    zo_set_cancel_hook(NULL, NULL);
+    zo_shutdown();
+    zo_reset();
+    zno_install_again();
+    CHECK(zno_reserve_watch(1, 1, &h) == ZN_STATUS_OK);
+    CHECK(zno_stats().reclaimed == 1);
+    CHECK(zno_watch(1, 1, h) == ZN_STATUS_OK);
+    // With the hook: shutdown marks the live watch, and a retry works.
+    zo_shutdown();
+    zo_reset();
+    CHECK(zno_stats().cancelled == 2);
+    CHECK(zno_reserve_watch(1, 1, &h2) == ZN_STATUS_OK);
+    CHECK(zno_stats().reclaimed == 1);
+}
+
+// Reservations of one owner race on two threads with closes that skip the
+// unwatch. At most one live watch handle exists at any time, and the
+// owner is never left BUSY with nothing live.
+#define RACE_ROUNDS 5000
+static int holders;
+static void *reserver(void *arg) {
+    (void)arg;
+    for (int i = 0; i < RACE_ROUNDS; ++i) {
+        uint32_t h;
+        if (zno_reserve_watch(0, 9, &h) == ZN_STATUS_OK) {
+            if (__atomic_add_fetch(&holders, 1, __ATOMIC_SEQ_CST) > 1) {
+                __atomic_store_n(&nested, 2, __ATOMIC_SEQ_CST);
+            }
+            __atomic_sub_fetch(&holders, 1, __ATOMIC_SEQ_CST);
+            if (i % 2) {
+                zno_unwatch(0, 9, h);
+            }
+            zo_close(h, 0, 9);
+        }
+    }
+    return NULL;
+}
+
+static void case_reserve_race(void) {
+    fresh();
+    pthread_t t1, t2;
+    pthread_create(&t1, NULL, reserver, NULL);
+    pthread_create(&t2, NULL, reserver, NULL);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    CHECK(nested == 0);
+    CHECK(zo_count(0) == 0);
+    uint32_t h;
+    CHECK(zno_reserve_watch(0, 9, &h) == ZN_STATUS_OK);
+}
+
 // Reviewer reproduction on #122 at 73ceb8f: a live IPC request handle was
 // accepted as a watch, and zno_ready() completed it through zo_next_ready()
 // and zo_deliver() without any reply. Timers and IPC handles are refused,
@@ -387,6 +484,9 @@ int main(void) {
         {"stale identities change nothing", case_identity},
         {"one watch per owner", case_one_watch},
         {"IPC and timer handles are refused as watches", case_foreign_kinds},
+        {"a dead reservation or watch is reclaimed", case_reclaim},
+        {"a cancelled reservation frees the owner, also across reset", case_reserved_cancel},
+        {"racing reservations keep one live watch", case_reserve_race},
         {"polling works without a watch", case_polling},
         {"concurrent reports and takes lose no wakeup", case_threads},
     };
