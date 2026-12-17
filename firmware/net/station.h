@@ -75,11 +75,18 @@ typedef struct {
     bool power_save;     // the policy: 1 power saving on
     bool power_applied;  // the driver took the policy at the last join or change
     bool joined;         // a join ran and no leave since
+    bool renumbered;     // ipconfig.c changed the addressing; see observe
+    // Static IPv4 of ipconfig.c, network order. static_address 0 is DHCP.
+    uint32_t static_address;
+    uint32_t static_netmask;
+    uint32_t static_gateway;
+    uint32_t static_dns;
     uint8_t ssid_length;
     uint8_t ssid[ZN_STATION_SSID_MAX];
 } zn_station_t;
 
-// Starts with power saving off, as V1 does, and nothing joined.
+// Starts with power saving off, as V1 does, DHCP addressing and nothing
+// joined.
 void zn_station_init(zn_station_t *st, cyw43_t *cyw);
 
 // Runs one RadioAction. JOIN and REJOIN need cfg; NONE and LEAVE ignore it.

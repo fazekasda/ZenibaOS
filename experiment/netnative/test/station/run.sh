@@ -30,7 +30,8 @@ common=(-std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter
 
 build() { # name, station.c, extra flags...
   local name=$1 station=$2; shift 2
-  "$cc" "${common[@]}" "$@" -o "$work/$name" "$here/harness.c" "$station" "${srcs[@]}"
+  "$cc" "${common[@]}" "$@" -o "$work/$name" "$here/harness.c" "$station" \
+    "$net/ipconfig.c" "${srcs[@]}"
 }
 
 status=0
@@ -62,8 +63,8 @@ fi
 # replacement. sed -z lets a pattern span lines.
 mutants=(
   "power before association|st->power_applied = cyw43_wifi_pm(cyw, pm_value(st->power_save)) == 0;|st->power_applied = true;"
-  "stale GOT_IP|if (!bound \\|\\| address == 0) {|if (address == 0) {"
-  "changed address|} else if (st->up_address != 0 \\&\\& st->up_address != address) {|} else if (0) {"
+  "stale GOT_IP|if (!fresh \\|\\| address == 0) {|if (address == 0) {"
+  "changed address|} else if (st->up_address != 0 \\&\\& (renumbered \\|\\| st->up_address != address)) {|} else if (st->up_address != 0 \\&\\& renumbered) {"
   "fresh lease after leave|dhcp_release_and_stop(n);|(void)n;"
   "driver refusal|obs.refused = st->refused;|obs.refused = false;"
   "rssi failure|if (cyw43_wifi_get_rssi(cyw, \\&rssi) == 0 \\&\\&|if ((cyw43_wifi_get_rssi(cyw, \\&rssi), 1) \\&\\&"
