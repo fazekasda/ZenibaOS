@@ -137,6 +137,9 @@ void zno_cancelled(uint32_t handle, uint8_t kind, void *ctx);
 
 // Whether the owner has a live watch, and which.
 bool zno_watching(uint8_t slot, uint32_t generation, uint32_t *handle);
+// No resource tracked and no watch record in any state. N13 checks it after
+// a reset.
+bool zno_empty(void);
 zno_stats_t zno_stats(void);
 
 #endif // ZENIBA_NET_OPS_H

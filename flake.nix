@@ -340,6 +340,8 @@
           netnative-step-tests = netnative.stepTests;
           # Task N12. Readiness watches on operation handles.
           netnative-net-ops-tests = netnative.netOpsTests;
+          # Task N13. Stop and soft reset of network resources.
+          netnative-net-life-tests = netnative.netLifeTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =

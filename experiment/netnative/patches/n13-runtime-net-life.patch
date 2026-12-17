@@ -1,0 +1,60 @@
+--- a/firmware/runtime/zeniba_runtime.c
++++ b/firmware/runtime/zeniba_runtime.c
+@@ -48,6 +48,7 @@
+ #include "zeniba_ipc.h"
+ #include "zeniba_ipc_py.h"
+ #include "zeniba_loader.h"
++#include "zeniba_net_life.h"
+ #include "zeniba_ops.h"
+ #include "zeniba_op_open.h"
+ #include "zeniba_relay.h"
+@@ -1042,6 +1043,9 @@
+     // Core 1 has stopped. Operations end here, before the banner reaches any
+     // guest stream; vm_roots_clear() repeats this without effect.
+     zo_shutdown();
++    // Core 0 releases every network resource now: no network poll follows,
++    // and gc_sweep_all() frees the storage they point to (N13).
++    znl_reset();
+ }
+
+ // Roots and core 1 bookkeeping of a VM, cleared when it ends and again before
+@@ -1057,6 +1061,7 @@
+     // cannot open a new operation. The second call, from zeniba_vm_ready(),
+     // finds nothing live, so no handle is cancelled twice.
+     zo_shutdown();
++    znl_reset();
+     MP_STATE_VM(zeniba_retire_exc) = MP_OBJ_NULL;
+     MP_STATE_VM(zeniba_core1_stack) = NULL;
+     MP_STATE_VM(zeniba_core1_arg) = NULL;
+@@ -1245,6 +1250,10 @@
+     // A native service learns of each cancelled handle through its hook
+     // (zo_set_cancel_hook) and releases its own work.
+     uint32_t cancelled = zo_stop_slot(slot);
++    // Network resources have no operation handle each, so the hook above
++    // reaches at most the owner's watch. Every resource of the slot is
++    // cancelled here, watched or not (N13).
++    cancelled += znl_stop_slot(slot);
+     if (s != NULL) {
+         s->ops_cancelled += cancelled;
+     }
+@@ -1336,9 +1345,11 @@
+         }
+         // The previous instance's Stop left nothing behind. Anything still
+         // here is released now and shows up in ops_cancelled.
+-        if (zo_count(cmd->slot) != 0 || zl_context_active(cmd->slot)) {
++        if (zo_count(cmd->slot) != 0 || znl_held(cmd->slot) != 0 || zl_context_active(cmd->slot)) {
+             teardown(cmd->slot, s);
+         }
++        // Network resources may be opened for this generation only (N13).
++        znl_begin(cmd->slot, cmd->generation);
+     } else {
+         s->events++;
+         if (s->generation != cmd->generation || MP_STATE_VM(zeniba_instances)[cmd->slot] == MP_OBJ_NULL) {
+@@ -1513,6 +1524,7 @@
+     // reaches the cancel hook before its callback is unrooted. Then the
+     // table opens.
+     zo_reset();
++    znl_reset();
+     for (size_t i = 0; i < ZO_SLOTS * ZO_PER_SLOT; ++i) {
+         MP_STATE_VM(zeniba_op_callbacks)[i] = MP_OBJ_NULL;
+     }

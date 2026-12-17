@@ -382,3 +382,16 @@ zno_stats_t zno_stats(void) {
     zno_port_unlock(s);
     return copy;
 }
+
+bool zno_empty(void) {
+    bool empty = true;
+    uint32_t s = zno_port_lock();
+    for (uint32_t i = 0; i < ZO_SLOTS; ++i) {
+        empty &= watches[i].state == WATCH_NONE;
+    }
+    for (uint32_t i = 0; i < ZNO_RESOURCES; ++i) {
+        empty &= !resources[i].tracked;
+    }
+    zno_port_unlock(s);
+    return empty;
+}

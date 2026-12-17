@@ -49,6 +49,12 @@
 # netOpsTests: firmware/runtime/zeniba_net_ops.c, readiness watches on
 #            operation handles (N12), linked with the real zeniba_ops.c,
 #            under the same three builds, plus planted mutants.
+# netLifeTests: firmware/runtime/zeniba_net_life.c, stop and soft reset of
+#            network resources (N13), linked with the real zeniba_ops.c and
+#            zeniba_net_ops.c under the same three builds, plus planted
+#            mutants, and patches/n13-runtime-net-life.patch checked
+#            against zeniba_runtime.c for the order of its calls. The
+#            patch is not applied to any image yet.
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
@@ -506,6 +512,42 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+
+  netLifeTests =
+    pkgs.runCommandCC "check-netnative-net-life-tests"
+      {
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net/net_abi.h
+            ../../firmware/runtime/zeniba_ops.c
+            ../../firmware/runtime/zeniba_ops.h
+            ../../firmware/runtime/zeniba_net_ops.c
+            ../../firmware/runtime/zeniba_net_ops.h
+            ../../firmware/runtime/zeniba_net_life.c
+            ../../firmware/runtime/zeniba_net_life.h
+            ../../firmware/runtime/zeniba_runtime.c
+            ./patches/n13-runtime-net-life.patch
+            ./test/native/net_life
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/net_life/run.sh" "$src/firmware/runtime" \
+          "$src/firmware/net" "$src/experiment/netnative/patches/n13-runtime-net-life.patch" \
+          "$TMPDIR/net_life" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 36
+        for b in sanitized thread plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 13
+        grep -qx 'net life host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
 in
 {
   inherit
@@ -520,5 +562,6 @@ in
     stationTests
     stepTests
     netOpsTests
+    netLifeTests
     ;
 }
