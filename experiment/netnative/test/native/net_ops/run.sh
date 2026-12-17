@@ -27,11 +27,11 @@ mutants=(
   "unrelated timer, IPC and native cancels leave the watch|s/if ((w->state == WATCH_LIVE || w->state == WATCH_RESERVED) \&\& w->handle == handle) {/if (w->state == WATCH_LIVE || w->state == WATCH_RESERVED) {/"
   "unrelated timer, IPC and native cancels leave the watch|s/if (kind != ZO_KIND_NATIVE || slot >= ZO_SLOTS) {/if (slot >= ZO_SLOTS) {/"
   "stale identities change nothing|s/if (!r->tracked || !same_identity(\&r->identity, id)) {/if (!r->tracked) {/"
-  "racing reservations keep one live watch|/^zn_status_t zno_reserve_watch/,/^}/s/    if (busy) {/    if (0) {/"
+  "an interleaved reservation keeps the winner|/^zn_status_t zno_reserve_watch/,/^}/s/    if (busy) {/    if (0) {/"
   "a dead reservation or watch is reclaimed|s/        if (zo_live(seen.handle, slot, generation)) {/        if (1) {/"
   "a dead reservation or watch is reclaimed|/^static bool owner_busy/,/^}/s/            memset(w, 0, sizeof(\*w));/            ;/"
   "a cancelled reservation frees the owner, also across reset|s/if ((w->state == WATCH_LIVE || w->state == WATCH_RESERVED) \&\& w->handle == handle) {/if (w->state == WATCH_LIVE \&\& w->handle == handle) {/"
-  "racing reservations keep one live watch|s/    bool busy = holds(x, generation);/    bool busy = false;/"
+  "an interleaved reservation keeps the winner|s/    bool busy = holds(x, generation);/    bool busy = false;/"
   "IPC and timer handles are refused as watches|/^zn_status_t zno_watch/,/^}/s/if (w->generation == generation \&\& w->handle == handle) {/if (1) {/"
   "IPC and timer handles are refused as watches|s/generation == 0 || !zo_live(handle, slot, generation)) {/generation == 0) {/"
 )

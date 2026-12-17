@@ -31,7 +31,17 @@ void zo_port_unlock(uint32_t s) {
     held_zo = 0;
     pthread_mutex_unlock(&zo_mutex);
 }
+// Test-only interleaving: when armed, the given zno lock acquisition of
+// this thread first runs `lock_hook` without any lock held.
+static __thread int lock_countdown;
+static __thread void (*lock_hook)(void);
+
 uint32_t zno_port_lock(void) {
+    if (lock_hook != NULL && --lock_countdown == 0) {
+        void (*fn)(void) = lock_hook;
+        lock_hook = NULL;
+        fn();
+    }
     pthread_mutex_lock(&zno_mutex);
     held_zno = 1;
     if (held_zo) {
@@ -341,6 +351,35 @@ static void case_reserved_cancel(void) {
     CHECK(zno_stats().reclaimed == 1);
 }
 
+// A competing reservation of the same owner completes between the first
+// reservation's zo_open() and its final locked check: the second zno lock
+// acquisition of zno_reserve_watch() on a free owner. The competitor wins,
+// the first call returns BUSY and closes the handle it opened.
+static uint32_t competitor;
+static zn_status_t competitor_rc;
+static void compete(void) {
+    competitor_rc = zno_reserve_watch(0, 9, &competitor);
+}
+
+static void case_reserve_interleaved(void) {
+    fresh();
+    competitor = 0;
+    competitor_rc = ZN_STATUS_INVALID;
+    lock_hook = compete;
+    lock_countdown = 2;
+    uint32_t loser = 0;
+    CHECK(zno_reserve_watch(0, 9, &loser) == ZN_STATUS_BUSY);
+    CHECK(lock_hook == NULL); // the interleaving ran
+    CHECK(competitor_rc == ZN_STATUS_OK);
+    CHECK(loser == 0); // no handle written on BUSY
+    // The winner is retained and is the only live operation of the slot.
+    CHECK(zo_count(0) == 1 && zo_live(competitor, 0, 9));
+    CHECK(zno_watch(0, 9, competitor) == ZN_STATUS_OK);
+    uint32_t w = 0;
+    CHECK(zno_watching(0, 9, &w) && w == competitor);
+    CHECK(nested == 0);
+}
+
 // Reservations of one owner race on two threads with closes that skip the
 // unwatch. At most one live watch handle exists at any time, and the
 // owner is never left BUSY with nothing live.
@@ -486,6 +525,7 @@ int main(void) {
         {"IPC and timer handles are refused as watches", case_foreign_kinds},
         {"a dead reservation or watch is reclaimed", case_reclaim},
         {"a cancelled reservation frees the owner, also across reset", case_reserved_cancel},
+        {"an interleaved reservation keeps the winner", case_reserve_interleaved},
         {"racing reservations keep one live watch", case_reserve_race},
         {"polling works without a watch", case_polling},
         {"concurrent reports and takes lose no wakeup", case_threads},
