@@ -35,6 +35,8 @@
 #            on its own unix ports (netprofile with the S06 FAT patch and
 #            netprofileControl without it). Separate from hostTests so the
 #            N11 queue tests and this row register independently.
+# trustTests: the N34 trust anchor reader, firmware/net/trust.c, on its
+#            own unix port (nettrust).
 # queueTests: firmware/net/queue.c, the guest to core 0 command queue
 #            (N11), under ASan and UBSan, TSan and plain, plus planted
 #            mutants of the queue that named cases must catch.
@@ -48,9 +50,17 @@
 #            lock and DHCP server, sanitized and plain, an Arm compile and
 #            mutants of station.c that must fail. Its own check, so the
 #            registrations of other C rows stay separate.
+# scanTests: firmware/net/scan.c (N25), the SET05 scan table plus the
+#            BSSID projection: its own harness, the unchanged SET05
+#            host_scan.c, a differential against the SET05 table, an Arm
+#            compile against the pinned cyw43.h with a reference check, and
+#            mutants that named cases must catch.
 # stepTests: firmware/net/net_step.c, the core 0 driver step (N15), over
 #            the real queue: ASan and UBSan, TSan and plain, planted
 #            mutants that named cases must catch, and an Arm compile.
+# netOpsTests: firmware/runtime/zeniba_net_ops.c, readiness watches on
+#            operation handles (N12), linked with the real zeniba_ops.c,
+#            under the same three builds, plus planted mutants.
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
@@ -390,6 +400,27 @@ let
         cp test-log control-log "$out/"
       '';
 
+  trustTests =
+    pkgs.runCommand "check-netnative-trust-tests"
+      {
+        env = {
+          MICROPYPATH = "";
+          ASAN_OPTIONS = "detect_leaks=0:exitcode=1";
+          UBSAN_OPTIONS = "halt_on_error=1:print_stacktrace=1";
+        };
+      }
+      ''
+        status=0
+        ${ports.nettrust}/bin/micropython ${./test/trust/trust.py} > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(tail -n 1 test-log)" = "trust: ok"
+        ! grep -q '^FAIL ' test-log
+        test "$(grep -c '^ok   ' test-log)" -eq 96
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
+
   # Needs no image and no unix port. 13 cases in the sanitized run, 2
   # control cases, 4 builds and 9 mutants.
   resolverTests =
@@ -483,6 +514,42 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  scanTests =
+    pkgs.runCommandCC "check-netnative-scan-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/scan
+            ./test/station/include
+            ../network-service/c/zeniba_scan.c
+            ../network-service/c/zeniba_scan.h
+            ../network-service/test/host_scan.c
+            ../network-service/test/scan_stub
+          ];
+        };
+      }
+      ''
+        status=0
+        ARM_CC=arm-none-eabi-gcc bash "$src/experiment/netnative/test/scan/run.sh" "$src" \
+          ${cyw43Src} ${lwipSrc} "$TMPDIR/scan" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 26
+        grep -qx 'scan host tests: ok' test-log
+        grep -qx 'ok   build sanitized (status 0)' test-log
+        grep -qx 'ok   build plain (status 0)' test-log
+        test "$(grep -c '^ok   SET05 host_scan .* (18 cases)' test-log)" -eq 2
+        grep -q '^ok   differential against SET05: 8 seeds' test-log
+        grep -qx 'ok   build arm (cortex-m33, soft-float, pinned cyw43.h)' test-log
+        grep -q '^ok   arm references: ' test-log
+        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 9
+        grep -qx 'scan harness: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   # Needs no unix port or image: only the driver and queue sources.
   stepTests =
     pkgs.runCommandCC "check-netnative-step-tests"
@@ -512,6 +579,38 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no unix port or image: the two runtime sources, the ABI header
+  # and the test.
+  netOpsTests =
+    pkgs.runCommandCC "check-netnative-net-ops-tests"
+      {
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net/net_abi.h
+            ../../firmware/runtime/zeniba_ops.c
+            ../../firmware/runtime/zeniba_ops.h
+            ../../firmware/runtime/zeniba_net_ops.c
+            ../../firmware/runtime/zeniba_net_ops.h
+            ./test/native/net_ops
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/net_ops/run.sh" "$src/firmware/runtime" \
+          "$src/firmware/net" "$TMPDIR/net_ops" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 33
+        for b in sanitized thread plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 15
+        grep -qx 'net ops host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
 in
 {
   inherit
@@ -521,10 +620,13 @@ in
     crateCheck
     hostTests
     lwipTests
+    trustTests
     profileTests
     queueTests
     resolverTests
     stationTests
+    scanTests
     stepTests
+    netOpsTests
     ;
 }
