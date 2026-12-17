@@ -328,6 +328,9 @@
           # Task N07. The pinned raw lwIP core with fake netif, clock and
           # allocator.
           netnative-lwip-tests = netnative.lwipTests;
+          # Task N18. The profile storage adapter on the patched FAT driver,
+          # with an unpatched control.
+          netnative-profile-tests = netnative.profileTests;
           # Task N11. The guest to core 0 command queue.
           netnative-queue-tests = netnative.queueTests;
           # Task N12. Readiness watches on operation handles.
