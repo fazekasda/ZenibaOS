@@ -3,10 +3,22 @@
 // Readiness watches for native network resources (task N12).
 //
 // An owner is one process instance: a slot and its generation. It may hold
-// one watch, which is an existing operation handle of kind ZO_KIND_NATIVE.
-// The binding opens that handle with zr_open_operation(), so the callback is
-// rooted with the other operation callbacks and ends with them, then
-// registers it here with zno_watch(). No new root and no new event kind.
+// one watch, which is an ordinary operation handle of kind ZO_KIND_NATIVE.
+// zno_reserve_watch() opens that handle itself, so its kind is known without
+// asking zeniba_ops: zno_watch() accepts only the handle reserved for that
+// owner and refuses a timer, an IPC request or service handle, or a handle
+// from _zeniba.listen(), as INVALID. The binding roots the callback in the
+// operation callback slot of the handle, as zr_open_operation() does, and
+// then calls zno_watch(). No new root and no new event kind.
+//
+// Caller duties:
+//  - Close order: zno_unwatch() first, then zo_close() and clear the root.
+//    A handle closed first is released at its next signal, as a stale one.
+//  - The take is the acknowledgement. If the guest callback raises before it
+//    takes, no further signal comes until something takes: the binding must
+//    take, or the next events() call does.
+//  - A notification can arrive with nothing to take, when a poll took the
+//    bits after the signal was raised. Callers must accept an empty batch.
 //
 // Core 0 reports readiness per resource with zno_ready(). The bits stay set
 // until the owner takes them with zno_take(), with or without a watch. The
@@ -77,13 +89,21 @@ zn_status_t zno_track(const zn_identity_t *id);
 // Stops tracking and drops its pending bits. STALE for any other identity.
 zn_status_t zno_untrack(const zn_identity_t *id);
 
-// Registers `handle` as the owner's watch. INVALID if it is not a live
-// ZO_KIND_NATIVE handle of that owner, BUSY if the owner has a live watch.
-// A watch of an older generation, or one cancelled or released, is
-// replaced. If bits are already pending the watch is signalled at once.
+// Opens a ZO_KIND_NATIVE operation for the owner and reserves it as the
+// owner's watch. BUSY if the owner has a live or reserved watch, NO_SPACE if
+// the operation table is full, CLOSED while it is closed. A watch of an
+// older generation, or one cancelled or released, is replaced. Nothing is
+// signalled until zno_watch(). To give up a reservation call zno_unwatch()
+// and zo_close().
+zn_status_t zno_reserve_watch(uint8_t slot, uint32_t generation, uint32_t *handle);
+// Makes the reserved handle the owner's live watch, once its callback is
+// rooted. INVALID for any handle that zno_reserve_watch() did not reserve
+// for this owner or that is no longer live; that changes nothing and
+// signals nothing, even with bits pending. BUSY if it is already live. If
+// bits are pending the watch is signalled at once.
 zn_status_t zno_watch(uint8_t slot, uint32_t generation, uint32_t handle);
-// The owner drops its watch. STALE if `handle` is not its watch. The
-// operation handle itself is closed by the caller (zo_close).
+// The owner drops its watch, live or reserved. STALE if `handle` is not its
+// watch. Call it before closing the handle (zo_close).
 zn_status_t zno_unwatch(uint8_t slot, uint32_t generation, uint32_t handle);
 
 // Core 0: sets readiness bits of a tracked resource and signals the owner's

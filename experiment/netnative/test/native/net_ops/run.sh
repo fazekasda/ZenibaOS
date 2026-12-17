@@ -27,7 +27,9 @@ mutants=(
   "unrelated timer, IPC and native cancels leave the watch|s/if (w->state == WATCH_LIVE \&\& w->handle == handle) {/if (w->state == WATCH_LIVE) {/"
   "unrelated timer, IPC and native cancels leave the watch|s/if (kind != ZO_KIND_NATIVE || slot >= ZO_SLOTS) {/if (slot >= ZO_SLOTS) {/"
   "stale identities change nothing|s/if (!r->tracked || !same_identity(\&r->identity, id)) {/if (!r->tracked) {/"
-  "one watch per owner|/^zn_status_t zno_watch/,/^}/s/rc = ZN_STATUS_BUSY;/w->state = WATCH_NONE;/"
+  "one watch per owner|/^zn_status_t zno_reserve_watch/,/^}/s/    if (busy) {/    if (0) {/"
+  "IPC and timer handles are refused as watches|/^zn_status_t zno_watch/,/^}/s/if (w->generation == generation \&\& w->handle == handle) {/if (1) {/"
+  "IPC and timer handles are refused as watches|s/generation == 0 || !zo_live(handle, slot, generation)) {/generation == 0) {/"
 )
 
 mkdir -p "$work"

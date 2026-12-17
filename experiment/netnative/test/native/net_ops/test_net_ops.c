@@ -89,7 +89,7 @@ static uint32_t dispatch(uint8_t slot) {
 
 static uint32_t open_watch(uint8_t slot, uint32_t gen) {
     uint32_t h = 0;
-    CHECK(zo_open(slot, gen, ZO_KIND_NATIVE, &h) == ZO_OK);
+    CHECK(zno_reserve_watch(slot, gen, &h) == ZN_STATUS_OK);
     CHECK(zno_watch(slot, gen, h) == ZN_STATUS_OK);
     return h;
 }
@@ -260,19 +260,65 @@ static void case_identity(void) {
 static void case_one_watch(void) {
     fresh();
     uint32_t h = open_watch(0, 5), h2, t;
-    CHECK(zo_open(0, 5, ZO_KIND_NATIVE, &h2) == ZO_OK);
-    CHECK(zno_watch(0, 5, h2) == ZN_STATUS_BUSY);
-    CHECK(zno_watch(0, 6, h2) == ZN_STATUS_INVALID); // not that owner's
-    CHECK(zno_watch(1, 5, h2) == ZN_STATUS_INVALID);
-    CHECK(zno_unwatch(0, 5, h2) == ZN_STATUS_STALE);
+    CHECK(zno_reserve_watch(0, 5, &h2) == ZN_STATUS_BUSY);
+    CHECK(zno_watch(0, 5, h) == ZN_STATUS_BUSY);
+    CHECK(zno_watch(0, 6, h) == ZN_STATUS_INVALID); // not that owner's
+    CHECK(zno_unwatch(0, 6, h) == ZN_STATUS_STALE);
     CHECK(zno_unwatch(0, 5, h) == ZN_STATUS_OK);
-    CHECK(zno_watch(0, 5, h2) == ZN_STATUS_OK);
+    CHECK(zo_close(h, 0, 5) == ZO_OK);
+    CHECK(zo_count(0) == 0);
+    h2 = open_watch(0, 5);
     // A replacement instance replaces the old generation's watch.
-    CHECK(zo_open(0, 8, ZO_KIND_NATIVE, &t) == ZO_OK);
+    CHECK(zno_reserve_watch(0, 8, &t) == ZN_STATUS_OK);
     CHECK(zno_watch(0, 8, t) == ZN_STATUS_OK);
     CHECK(!zno_watching(0, 5, NULL) && zno_watching(0, 8, NULL));
-    // A late stale signal for the old handle leaves the new watch alone.
     CHECK(zno_unwatch(0, 5, h2) == ZN_STATUS_STALE);
+    // A reservation given up leaves nothing behind.
+    uint32_t r;
+    CHECK(zno_reserve_watch(1, 2, &r) == ZN_STATUS_OK);
+    CHECK(zno_unwatch(1, 2, r) == ZN_STATUS_OK && zo_close(r, 1, 2) == ZO_OK);
+    CHECK(zo_count(1) == 0 && !zno_watching(1, 2, NULL));
+}
+
+// Reviewer reproduction on #122 at 73ceb8f: a live IPC request handle was
+// accepted as a watch, and zno_ready() completed it through zo_next_ready()
+// and zo_deliver() without any reply. Timers and IPC handles are refused,
+// even with bits pending, and nothing becomes ready.
+static void case_foreign_kinds(void) {
+    fresh();
+    zn_identity_t a = ident(0, 5, 0, 1);
+    CHECK(zno_track(&a) == ZN_STATUS_OK);
+    CHECK(zno_ready(&a, 1) == ZN_STATUS_OK);
+    uint32_t hs[4];
+    const uint8_t kinds[4] = {ZO_KIND_IPC_REQUEST, ZO_KIND_IPC_SERVICE, ZO_KIND_TIMER, ZO_KIND_NATIVE};
+    for (int i = 0; i < 4; ++i) {
+        CHECK(zo_open(0, 5, kinds[i], &hs[i]) == ZO_OK);
+        CHECK(zno_watch(0, 5, hs[i]) == ZN_STATUS_INVALID);
+        CHECK(!zno_watching(0, 5, NULL));
+    }
+    // With a reservation in place, a foreign handle is still refused and
+    // does not activate it.
+    uint32_t r;
+    CHECK(zno_reserve_watch(0, 5, &r) == ZN_STATUS_OK);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(zno_watch(0, 5, hs[i]) == ZN_STATUS_INVALID);
+        CHECK(!zno_watching(0, 5, NULL));
+    }
+    // A reserved handle closed before zno_watch() is refused too.
+    CHECK(zo_close(r, 0, 5) == ZO_OK);
+    CHECK(zno_watch(0, 5, r) == ZN_STATUS_INVALID);
+    CHECK(!zno_watching(0, 5, NULL));
+    CHECK(zno_unwatch(0, 5, r) == ZN_STATUS_OK);
+    CHECK(zno_ready(&a, 2) == ZN_STATUS_OK);
+    CHECK(zno_stats().signals == 0);
+    uint32_t gen, got;
+    CHECK(!zo_next_ready(0, 0, &gen, &got));
+    // The slot is not occupied: a real watch can still be reserved and is
+    // signalled for the pending bits.
+    uint32_t h = open_watch(0, 5);
+    CHECK(dispatch(0) == h);
+    zno_event_t ev[1];
+    CHECK(zno_take(0, 5, ev, 1) == 1 && ev[0].bits == 3);
 }
 
 static void case_polling(void) {
@@ -340,6 +386,7 @@ int main(void) {
         {"unrelated timer, IPC and native cancels leave the watch", case_unrelated_cancel},
         {"stale identities change nothing", case_identity},
         {"one watch per owner", case_one_watch},
+        {"IPC and timer handles are refused as watches", case_foreign_kinds},
         {"polling works without a watch", case_polling},
         {"concurrent reports and takes lose no wakeup", case_threads},
     };

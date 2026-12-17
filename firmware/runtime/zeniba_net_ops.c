@@ -9,6 +9,8 @@
 #define WATCH_NONE 0u
 #define WATCH_LIVE 1u
 #define WATCH_CANCELLED 2u
+// Opened by zno_reserve_watch(), not yet registered by zno_watch().
+#define WATCH_RESERVED 3u
 
 typedef struct {
     uint32_t generation;
@@ -124,27 +126,64 @@ zn_status_t zno_untrack(const zn_identity_t *id) {
     return rc;
 }
 
-zn_status_t zno_watch(uint8_t slot, uint32_t generation, uint32_t handle) {
-    if (slot >= ZO_SLOTS || generation == 0 || ZO_HANDLE_SLOT(handle) != slot ||
-        !zo_live(handle, slot, generation)) {
+zn_status_t zno_reserve_watch(uint8_t slot, uint32_t generation, uint32_t *handle) {
+    if (slot >= ZO_SLOTS || generation == 0 || handle == NULL) {
         return ZN_STATUS_INVALID;
     }
-    // zo_live() does not report the kind; a timer would never be signalled,
-    // and zo_signal() of a timer is STALE, which releases the watch.
+    uint32_t s = zno_port_lock();
+    const watch_t *w = &watches[slot];
+    bool busy = w->generation == generation && (w->state == WATCH_LIVE || w->state == WATCH_RESERVED);
+    zno_port_unlock(s);
+    if (busy) {
+        return ZN_STATUS_BUSY;
+    }
+    // The kind is fixed here: zno_watch() accepts no other handle, so an IPC
+    // or timer handle can never be signalled through a watch.
+    uint32_t h = 0;
+    int rc = zo_open(slot, generation, ZO_KIND_NATIVE, &h);
+    if (rc == ZO_CLOSED) {
+        return ZN_STATUS_CLOSED;
+    }
+    if (rc != ZO_OK) {
+        return ZN_STATUS_NO_SPACE;
+    }
+    s = zno_port_lock();
+    watch_t *x = &watches[slot];
+    busy = x->generation == generation && (x->state == WATCH_LIVE || x->state == WATCH_RESERVED);
+    if (!busy) {
+        x->generation = generation;
+        x->handle = h;
+        x->state = WATCH_RESERVED;
+        x->outstanding = false;
+    }
+    zno_port_unlock(s);
+    if (busy) {
+        // Another call on the same owner won the race.
+        zo_close(h, slot, generation);
+        return ZN_STATUS_BUSY;
+    }
+    *handle = h;
+    return ZN_STATUS_OK;
+}
+
+zn_status_t zno_watch(uint8_t slot, uint32_t generation, uint32_t handle) {
+    if (slot >= ZO_SLOTS || generation == 0 || !zo_live(handle, slot, generation)) {
+        return ZN_STATUS_INVALID;
+    }
     bool signal = false;
     uint32_t h = 0;
-    zn_status_t rc = ZN_STATUS_OK;
+    zn_status_t rc = ZN_STATUS_INVALID;
     uint32_t s = zno_port_lock();
     watch_t *w = &watches[slot];
-    if (w->state == WATCH_LIVE && w->generation == generation) {
-        rc = ZN_STATUS_BUSY;
-    } else {
-        w->generation = generation;
-        w->handle = handle;
-        w->state = WATCH_LIVE;
-        w->outstanding = false;
-        if (owner_pending(slot, generation)) {
-            signal = claim_signal(slot, generation, &h);
+    if (w->generation == generation && w->handle == handle) {
+        if (w->state == WATCH_RESERVED) {
+            w->state = WATCH_LIVE;
+            rc = ZN_STATUS_OK;
+            if (owner_pending(slot, generation)) {
+                signal = claim_signal(slot, generation, &h);
+            }
+        } else if (w->state == WATCH_LIVE) {
+            rc = ZN_STATUS_BUSY;
         }
     }
     zno_port_unlock(s);
