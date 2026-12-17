@@ -38,6 +38,11 @@
 # queueTests: firmware/net/queue.c, the guest to core 0 command queue
 #            (N11), under ASan and UBSan, TSan and plain, plus planted
 #            mutants of the queue that named cases must catch.
+# stationTests: firmware/net/station.c (N22) against the pinned CYW43
+#            headers and lwIP core with its DHCP client, a fake driver,
+#            lock and DHCP server, sanitized and plain, an Arm compile and
+#            mutants of station.c that must fail. Its own check, so the
+#            registrations of other C rows stay separate.
 # netOpsTests: firmware/runtime/zeniba_net_ops.c, readiness watches on
 #            operation handles (N12), linked with the real zeniba_ops.c,
 #            under the same three builds, plus planted mutants.
@@ -55,8 +60,9 @@ let
   cand = candidate.image;
   ports = import ../unix-ports.nix { inherit pkgs reference; };
   # The lwIP tree the reference image builds from, by the same pin.
-  lwipSrc =
-    (import ../../reference/tufty2350/sources.nix { inherit (pkgs) fetchFromGitHub fetchurl; }).lwip;
+  pinned = import ../../reference/tufty2350/sources.nix { inherit (pkgs) fetchFromGitHub fetchurl; };
+  lwipSrc = pinned.lwip;
+  cyw43Src = pinned."cyw43-driver";
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
   # The runtime library the images carry: soft-float like the vendor port.
   runtimeLib = cand.passthru.runtimeLib;
@@ -406,6 +412,36 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no image and no unix port. 11 cases in the sanitized run, 3
+  # builds and 8 mutants.
+  stationTests =
+    pkgs.runCommandCC "check-netnative-station-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/station
+          ];
+        };
+      }
+      ''
+        status=0
+        ARM_CC=arm-none-eabi-gcc bash "$src/experiment/netnative/test/station/run.sh" \
+          "$src/firmware/net" ${cyw43Src} ${lwipSrc} "$TMPDIR/station" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 22
+        grep -qx 'station host tests: ok' test-log
+        grep -qx 'ok   build sanitized (status 0)' test-log
+        grep -qx 'ok   build plain (status 0)' test-log
+        grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
+        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 8
+        grep -qx 'station harness: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   # Needs no unix port or image: the two runtime sources, the ABI header
   # and the test.
   netOpsTests =
@@ -449,6 +485,7 @@ in
     lwipTests
     profileTests
     queueTests
+    stationTests
     netOpsTests
     ;
 }
