@@ -344,6 +344,8 @@
           # Task N22. The station adapter over the pinned CYW43 headers and
           # lwIP DHCP client, with a fake driver, lock and DHCP server.
           netnative-station-tests = netnative.stationTests;
+          # Task N49. The access point adapter over the pinned CYW43 headers.
+          netnative-ap-tests = netnative.apTests;
           # Task N15. The core 0 driver step over the command queue.
           netnative-step-tests = netnative.stepTests;
           # Task N30. The raw TCP client connect over the pinned lwIP core.
