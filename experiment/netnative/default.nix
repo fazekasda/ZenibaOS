@@ -45,6 +45,11 @@
 #            lock and DHCP server, sanitized and plain, an Arm compile and
 #            mutants of station.c that must fail. Its own check, so the
 #            registrations of other C rows stay separate.
+# scanTests: firmware/net/scan.c (N25), the SET05 scan table plus the
+#            BSSID projection: its own harness, the unchanged SET05
+#            host_scan.c, a differential against the SET05 table, an Arm
+#            compile against the pinned cyw43.h with a reference check, and
+#            mutants that named cases must catch.
 # stepTests: firmware/net/net_step.c, the core 0 driver step (N15), over
 #            the real queue: ASan and UBSan, TSan and plain, planted
 #            mutants that named cases must catch, and an Arm compile.
@@ -468,6 +473,42 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  scanTests =
+    pkgs.runCommandCC "check-netnative-scan-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/scan
+            ./test/station/include
+            ../network-service/c/zeniba_scan.c
+            ../network-service/c/zeniba_scan.h
+            ../network-service/test/host_scan.c
+            ../network-service/test/scan_stub
+          ];
+        };
+      }
+      ''
+        status=0
+        ARM_CC=arm-none-eabi-gcc bash "$src/experiment/netnative/test/scan/run.sh" "$src" \
+          ${cyw43Src} ${lwipSrc} "$TMPDIR/scan" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 26
+        grep -qx 'scan host tests: ok' test-log
+        grep -qx 'ok   build sanitized (status 0)' test-log
+        grep -qx 'ok   build plain (status 0)' test-log
+        test "$(grep -c '^ok   SET05 host_scan .* (18 cases)' test-log)" -eq 2
+        grep -q '^ok   differential against SET05: 8 seeds' test-log
+        grep -qx 'ok   build arm (cortex-m33, soft-float, pinned cyw43.h)' test-log
+        grep -q '^ok   arm references: ' test-log
+        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 9
+        grep -qx 'scan harness: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   # Needs no unix port or image: only the driver and queue sources.
   stepTests =
     pkgs.runCommandCC "check-netnative-step-tests"
@@ -542,6 +583,7 @@ in
     profileTests
     queueTests
     stationTests
+    scanTests
     stepTests
     netOpsTests
     ;
