@@ -102,14 +102,15 @@ typedef struct {
 } radio_cfg_t;
 
 static struct {
-    bool power_fail;   /* cyw43_wifi_on fails: set_up returns early */
-    bool no_bit;       /* the netif is not added */
+    bool power_fail;   /* ensure_up fails: the chip does not power */
+    bool netif_down;   /* the netif is added but not set up */
+    bool powered;      /* the chip is powered */
+    int power_attempts;
     bool wrong_address;/* the netif comes up at 192.168.4.2 */
     bool stuck;        /* set_up(false) leaves the bit and netif */
     bool max_fail;     /* maxassoc ioctl fails: count 0 */
     bool max_untouched;/* the count is left untouched */
     bool bss_up;
-    int powered_ons;
     int ups, downs, calls;
     radio_cfg_t radio; /* what ap_init gave the radio */
     radio_cfg_t at_up; /* what the radio had when the BSS went up */
@@ -162,6 +163,20 @@ static void fake_ap_init(cyw43_t *self) {
     }
 }
 
+/* cyw43_ensure_up: powers the chip if it is off. Every power attempt is
+ * counted, so a stop that wakes an idle radio shows. */
+static bool fake_ensure_up(void) {
+    if (drv.powered) {
+        return true;
+    }
+    drv.power_attempts++;
+    if (drv.power_fail) {
+        return false;
+    }
+    drv.powered = true;
+    return true;
+}
+
 void cyw43_wifi_set_up(cyw43_t *self, int itf, bool up, uint32_t country) {
     (void)country;
     driver_entry();
@@ -169,33 +184,35 @@ void cyw43_wifi_set_up(cyw43_t *self, int itf, bool up, uint32_t country) {
     struct netif *n = &self->netif[itf];
     if (up) {
         drv.ups++;
-        if (self->itf_state == 0) {
-            if (drv.power_fail) {
-                harness_lock_exit();
-                return;
-            }
-            drv.powered_ons++;
+        /* cyw43_wifi_on runs ensure_up when no interface is up. */
+        if (self->itf_state == 0 && !fake_ensure_up()) {
+            harness_lock_exit();
+            return;
         }
-        if (itf == CYW43_ITF_AP) {
+        if (itf == CYW43_ITF_AP && fake_ensure_up()) {
             fake_ap_init(self);
         }
-        if ((self->itf_state & (1u << itf)) == 0 && !drv.no_bit) {
+        if ((self->itf_state & (1u << itf)) == 0) {
             ip4_addr_t addr, mask, gw;
             uint32_t a = drv.wrong_address ? 0xC0A80402u : CYW43_DEFAULT_IP_AP_ADDRESS;
             ip4_addr_set_u32(&addr, PP_HTONL(a));
             ip4_addr_set_u32(&mask, PP_HTONL(CYW43_DEFAULT_IP_MASK));
             ip4_addr_set_u32(&gw, PP_HTONL(CYW43_DEFAULT_IP_AP_GATEWAY));
             netif_add(n, &addr, &mask, &gw, self, fake_netif_init, ip4_input);
-            netif_set_up(n);
+            if (!drv.netif_down) {
+                netif_set_up(n);
+            }
             self->itf_state |= 1u << itf;
         }
-        if (itf == CYW43_ITF_AP) {
+        if (itf == CYW43_ITF_AP && fake_ensure_up()) {
             drv.bss_up = true;
             drv.at_up = drv.radio;
         }
     } else {
         drv.downs++;
-        if (itf == CYW43_ITF_AP) {
+        /* cyw43_wifi_ap_set_up(false) runs ensure_up first, even with the
+         * radio off (cyw43_ctrl.c:576, 701). */
+        if (itf == CYW43_ITF_AP && fake_ensure_up()) {
             drv.bss_up = false;
         }
         if ((self->itf_state & (1u << itf)) && !drv.stuck) {
@@ -268,8 +285,12 @@ static void reset(const char *name) {
     current = name;
     harness_lock_enter();
     for (int itf = 0; itf < 2; itf++) {
-        if (cyw43_state.itf_state & (1u << itf)) {
-            netif_remove(&cyw43_state.netif[itf]);
+        struct netif *it;
+        NETIF_FOREACH(it) {
+            if (it == &cyw43_state.netif[itf]) {
+                netif_remove(it);
+                break;
+            }
         }
     }
     harness_lock_exit();
@@ -455,12 +476,16 @@ static void case_interface_bits(void) {
     CHECK(zn_ap_start(&ap, &c) == ZN_AP_DRIVER);
     CHECK(!ap.active && !ap_bit());
     CHECK(cyw43_state.ap_key_len == 0 && all_zero(cyw43_state.ap_key, 64));
+    /* Nothing came up, so the failed start makes no down call and no second
+     * power attempt. */
+    CHECK(drv.power_attempts == 1 && drv.downs == 0);
     CLEAN();
 
     reset("interface bits");
-    drv.no_bit = true;
-    CHECK(zn_ap_start(&ap, &c) == ZN_AP_DRIVER);
-    CHECK(!ap.active && drv.downs == 1 && !drv.bss_up);
+    drv.netif_down = true;
+    CHECK(zn_ap_start(&ap, &c) == ZN_AP_ADDRESS);
+    CHECK(!ap.active && drv.downs == 1 && !drv.bss_up && !ap_bit());
+    CHECK(!ap_netif_listed());
     CHECK(cyw43_state.ap_key_len == 0 && all_zero(cyw43_state.ap_key, 64));
     CLEAN();
 
@@ -573,6 +598,56 @@ static void case_station_limit(void) {
  * driver's key. A bit that survives is reported. Stop is idempotent. */
 static void case_teardown(void) {
     zn_ap_config_t c = key_config(KEY, sizeof(KEY) - 1);
+
+    /* Idle and repeated stops never call the driver, so they never power
+     * an idle radio, and still wipe the boot key. */
+    reset("teardown");
+    CHECK(zn_ap_stop(&ap) == ZN_AP_OK);
+    CHECK(zn_ap_stop(&ap) == ZN_AP_OK);
+    CHECK(drv.calls == 0 && drv.power_attempts == 0 && !drv.powered);
+    CHECK(cyw43_state.ap_key_len == 0 && all_zero(cyw43_state.ap_key, 64));
+    CLEAN();
+
+    /* After a failed power-up, stop does not retry it. */
+    reset("teardown");
+    drv.power_fail = true;
+    CHECK(zn_ap_start(&ap, &c) == ZN_AP_DRIVER);
+    CHECK(zn_ap_stop(&ap) == ZN_AP_OK);
+    CHECK(drv.power_attempts == 1 && drv.downs == 0);
+    CLEAN();
+
+    /* After a normal stop, a second stop makes no driver call. */
+    reset("teardown");
+    CHECK(zn_ap_start(&ap, &c) == ZN_AP_OK);
+    CHECK(zn_ap_stop(&ap) == ZN_AP_OK);
+    int calls = drv.calls;
+    CHECK(zn_ap_stop(&ap) == ZN_AP_OK && drv.calls == calls && drv.downs == 1);
+    CLEAN();
+
+    /* Partially active: only the bit, or only the netif. Either one is
+     * taken down, and the key is wiped. */
+    reset("teardown");
+    CHECK(zn_ap_start(&ap, &c) == ZN_AP_OK);
+    harness_lock_enter();
+    netif_remove(&cyw43_state.netif[CYW43_ITF_AP]);
+    harness_lock_exit();
+    CHECK(ap_bit() && !ap_netif_listed());
+    CHECK(zn_ap_stop(&ap) == ZN_AP_OK);
+    CHECK(drv.downs == 1 && !ap_bit() && !drv.bss_up);
+    CHECK(cyw43_state.ap_key_len == 0 && all_zero(cyw43_state.ap_key, 64));
+    CLEAN();
+
+    reset("teardown");
+    CHECK(zn_ap_start(&ap, &c) == ZN_AP_OK);
+    cyw43_state.itf_state &= ~(1u << CYW43_ITF_AP);
+    CHECK(!ap_bit() && ap_netif_listed());
+    CHECK(zn_ap_stop(&ap) == ZN_AP_DRIVER); /* the fake leaves a netif without its bit */
+    CHECK(drv.downs == 1 && !drv.bss_up);
+    CHECK(cyw43_state.ap_key_len == 0 && all_zero(cyw43_state.ap_key, 64));
+    harness_lock_enter();
+    netif_remove(&cyw43_state.netif[CYW43_ITF_AP]);
+    harness_lock_exit();
+    CLEAN();
     reset("teardown");
     CHECK(zn_ap_stop(&ap) == ZN_AP_OK);
     CHECK(cyw43_state.ap_key_len == 0);
@@ -604,7 +679,7 @@ static void case_lock_ownership(void) {
     for (int fault = 0; fault < 5; fault++) {
         reset("lock ownership");
         drv.power_fail = fault == 1;
-        drv.no_bit = fault == 2;
+        drv.netif_down = fault == 2;
         drv.wrong_address = fault == 3;
         drv.max_untouched = fault == 4;
         (void)zn_ap_start(&ap, &c);

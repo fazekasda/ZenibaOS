@@ -528,7 +528,7 @@ let
         cp test-log "$out/"
       '';
   # Needs no image and no unix port. 10 cases in the sanitized run, 3
-  # builds and 12 mutants.
+  # builds and 13 mutants.
   apTests =
     pkgs.runCommandCC "check-netnative-ap-tests"
       {
@@ -548,12 +548,12 @@ let
           "$src/firmware/net" ${cyw43Src} ${lwipSrc} "$TMPDIR/ap" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 25
+        test "$(grep -c '^ok   ' test-log)" -eq 26
         grep -qx 'ap host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
         grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 12
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 13
         grep -qx 'ap harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"

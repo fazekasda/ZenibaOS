@@ -33,6 +33,10 @@
 //   so the adapter reads the netif instead of trusting the defaults. With
 //   CYW43_NETUTILS (on in the RP2 port) the driver also starts the stock
 //   netutils DHCP server; replacing it is N50.
+// - cyw43_wifi_set_up(CYW43_ITF_AP, false) calls cyw43_ensure_up through
+//   cyw43_wifi_ap_set_up (cyw43_ctrl.c:576 and 701), so on a radio that is
+//   off it powers the chip first. zn_ap_stop skips the call when neither the
+//   interface bit nor the netif is present.
 // - cyw43_wifi_set_up(CYW43_ITF_AP, false) lowers the BSS, removes the netif
 //   and clears the interface bit. It leaves the radio powered and the key in
 //   cyw43_t, so zn_ap_stop wipes the key. Powering the radio off is the mode
@@ -128,7 +132,17 @@ static int ap_down(zn_ap_t *ap) {
     ap->active = false;
     ap->max_stations = 0;
 
-    cyw43_wifi_set_up(cyw, CYW43_ITF_AP, false, 0);
+    // cyw43_wifi_set_up(AP, false) runs cyw43_ensure_up first, which powers
+    // the chip if it is off. So the driver is called only when the interface
+    // bit or the netif shows something to take down: an idle stop, a repeated
+    // stop or a stop after a failed power-up leaves the radio alone.
+    CYW43_THREAD_ENTER;
+    bool present = AP_BIT(cyw) || netif_listed(&cyw->netif[CYW43_ITF_AP]);
+    CYW43_THREAD_EXIT;
+
+    if (present) {
+        cyw43_wifi_set_up(cyw, CYW43_ITF_AP, false, 0);
+    }
 
     CYW43_THREAD_ENTER;
     bool left = AP_BIT(cyw) || netif_listed(&cyw->netif[CYW43_ITF_AP]);

@@ -72,6 +72,7 @@ mutants=(
   "station limit|ap->max_stations = max > 0 ? max : 0;|ap->max_stations = max;"
   "interface bits|wipe_driver_key_locked(cyw);\\n    CYW43_THREAD_EXIT;\\n    return left|CYW43_THREAD_EXIT;\\n    return left"
   "teardown|bool left = AP_BIT(cyw) \\|\\| netif_listed(\\&cyw->netif\\[CYW43_ITF_AP\\]);|bool left = false;"
+  "interface bits|    if (present) {\n        cyw43_wifi_set_up|    if (1) {\n        cyw43_wifi_set_up"
   "invalid key no downgrade|bool ready = ap->active \\&\\& ap_ready_locked(cyw);\\n    CYW43_THREAD_EXIT;\\n\\n    if (snap|bool ready = ap->active \\&\\& ap_ready_locked(cyw);\\n\\n    if (snap"
 )
 
