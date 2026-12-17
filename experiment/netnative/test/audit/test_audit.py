@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for the N06 budget checks of experiment/netnative/audit.py.
+
+Builds small ELF32 files and header trees in a temporary directory and
+runs the audit's pure functions on them: the ELF reader, the memp
+descriptor reader, mp_frozen_names, the header preprocessor and every
+budget check, each on a passing case and on a case one step past its
+limit.
+
+  python3 -I test_audit.py --audit PATH
+
+Prints one line per check. Any failed check exits 1.
+"""
+
+import argparse
+import copy
+import importlib.util
+import pathlib
+import struct
+import sys
+import tempfile
+
+failures = []
+
+
+def check(cond, msg):
+    print(("ok   " if cond else "FAIL ") + msg)
+    if not cond:
+        failures.append(msg)
+
+
+def load(path):
+    spec = importlib.util.spec_from_file_location("netnative_audit", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---- a minimal ELF32 writer ----
+
+def elf32(sections, symbols):
+    """sections: [(name, type, addr, data or size)]; symbols:
+    [(name, value, size)]. Returns the file bytes."""
+    shstr = b"\0"
+    names = {}
+    for n in [s[0] for s in sections] + [".symtab", ".strtab", ".shstrtab"]:
+        names[n] = len(shstr)
+        shstr += n.encode() + b"\0"
+    strtab, syms = b"\0", b"\0" * 16
+    for n, v, size in symbols:
+        syms += struct.pack("<IIIBBH", len(strtab), v, size, 0x11, 0, 1)
+        strtab += n.encode() + b"\0"
+    body, headers = b"", []
+    off0 = 52
+    for name, typ, addr, data in sections:
+        off = off0 + len(body)
+        if typ == 8:  # NOBITS
+            headers.append((names[name], typ, 0, addr, off, data, 0, 0, 4, 0))
+        else:
+            headers.append((names[name], typ, 0, addr, off, len(data), 0, 0, 4, 0))
+            body += data
+    nsec = len(sections) + 1
+    for name, typ, data, link, ent in ((".symtab", 2, syms, nsec + 1, 16), (".strtab", 3, strtab, 0, 0),
+                                       (".shstrtab", 3, shstr, 0, 0)):
+        headers.append((names[name], typ, 0, 0, off0 + len(body), len(data), link, 0, 1, ent))
+        body += data
+    shoff = off0 + len(body)
+    head = b"\x7fELF\x01\x01\x01" + b"\0" * 9
+    head += struct.pack("<HHIIIIIHHHHHH", 2, 40, 1, 0, 0, shoff, 0, 52, 0, 0, 40,
+                        len(headers) + 1, len(headers))
+    table = b"\0" * 40 + b"".join(struct.pack("<10I", *h) for h in headers)
+    return head + body + table
+
+
+RODATA, BSS = 0x10001000, 0x20001000
+
+
+def sample_elf(base_ok=True):
+    """An image with two memp pools, ram_heap, frozen names and the
+    linker boundary symbols."""
+    tcp = struct.pack("<HHII", 16, 32, BSS + 0x100 if base_ok else BSS + 0x104, 0)
+    udp = struct.pack("<HHII", 80, 5, BSS + 0x400, 0)
+    frozen = b"main.py\0zeniba_shell.py\0"
+    rodata = tcp + udp + frozen
+    syms = [
+        ("memp_TCP_SEG", RODATA, 12), ("memp_UDP_PCB", RODATA + 12, 12),
+        ("mp_frozen_names", RODATA + 24, len(frozen)),
+        ("memp_memory_TCP_SEG_base", BSS + 0x100, 515), ("memp_memory_UDP_PCB_base", BSS + 0x400, 403),
+        ("memp_pools", RODATA, 8),  # not a 12-byte descriptor: ignored
+        ("ram_heap", BSS + 0x800, 8019),
+        ("__bss_end__", BSS + 0x3000, 0), ("__HeapLimit", BSS + 0x3800, 0),
+        ("__GcHeapStart", BSS + 0x4000, 0), ("__GcHeapEnd", 0x2007F000, 0),
+        ("__StackLimit", BSS + 0x4000, 0), ("__StackBottom", 0x2007F000, 0),
+        ("__StackTop", 0x20082000, 0), ("__psram_end__", 0x11000000, 0),
+    ]
+    return elf32([(".rodata", 1, RODATA, rodata), (".data", 1, 0x20000100, b"\0" * 64),
+                  (".bss", 8, BSS, 0x3000)], syms)
+
+
+LWIPOPTS = """#ifndef X_H
+#define X_H
+#define LWIP_IPV6 1
+/* a comment
+   over lines */
+#include "extmod/lwip-include/lwipopts_common.h"
+#include "pico/rand.h"
+#endif
+"""
+COMMON = """#include "py/mpconfig.h"
+#define MEM_ALIGNMENT 4 // trailing
+#if MICROPY_UNKNOWN
+#define PPP_SUPPORT 1
+#endif
+#define MEMP_NUM_UDP_PCB (4 + LWIP_MDNS_RESPONDER)
+#define LWIP_MDNS_RESPONDER 1
+#ifndef MEM_SIZE
+#if 0
+#define MEM_SIZE (5000)
+#endif
+#if 1
+#define MEM_SIZE (8000)
+#define TCP_MSS (800)
+#define TCP_WND (8 * TCP_MSS)
+#define MEMP_NUM_TCP_SEG (32)
+#elif 1
+#define MEM_SIZE (1)
+#else
+#define MEM_SIZE (2)
+#endif
+#endif
+#define LWIP_RAND() get_rand_32()
+"""
+TLS = """#define MICROPY_MBEDTLS_CONFIG_BARE_METAL (1)
+#include "extmod/mbedtls/mbedtls_config_common.h"
+"""
+TLS_COMMON = """#define MBEDTLS_SSL_MAX_CONTENT_LEN (16384)
+#define MBEDTLS_SSL_IN_CONTENT_LEN  (MBEDTLS_SSL_MAX_CONTENT_LEN)
+#define MBEDTLS_SSL_OUT_CONTENT_LEN (4096)
+#if !MICROPY_MBEDTLS_CONFIG_BARE_METAL
+#define MBEDTLS_SSL_OUT_CONTENT_LEN (1)
+#endif
+"""
+
+
+def source_tree(root, common=COMMON, tls_common=TLS_COMMON):
+    mp = root / "micropython"
+    for rel, text in (("ports/rp2/lwip_inc/lwipopts.h", LWIPOPTS),
+                      ("extmod/lwip-include/lwipopts_common.h", common),
+                      ("ports/rp2/mbedtls/mbedtls_config_port.h", TLS),
+                      ("extmod/mbedtls/mbedtls_config_common.h", tls_common)):
+        (mp / rel).parent.mkdir(parents=True, exist_ok=True)
+        (mp / rel).write_text(text)
+    return root
+
+
+def failing(results):
+    return [label for ok, label, _ in results if not ok]
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--audit", required=True)
+    a = p.parse_args()
+    m = load(a.audit)
+    tmp = pathlib.Path(tempfile.mkdtemp())
+
+    # ELF reader, memp descriptors and frozen names.
+    elf = m.Elf(sample_elf())
+    pools = m.memp_pools(elf)
+    check(pools == {"TCP_SEG": (16, 32, BSS + 0x100), "UDP_PCB": (80, 5, BSS + 0x400)},
+          "memp_pools reads size, count and base, and skips memp_pools (%r)" % pools)
+    check(m.frozen_modules(elf) == ["main.py", "zeniba_shell.py"], "frozen_modules splits mp_frozen_names")
+    try:
+        m.Elf(b"\x7fELF\x02\x01" + b"\0" * 60)
+        check(False, "Elf refuses an ELF64 file")
+    except ValueError:
+        check(True, "Elf refuses an ELF64 file")
+    try:
+        elf.read(BSS, 4)
+        check(False, "Elf.read refuses .bss, which has no file contents")
+    except ValueError:
+        check(True, "Elf.read refuses .bss, which has no file contents")
+    facts = m.elf_facts(elf)
+    check(facts["sections"][".data"] == 64 and facts["sections"][".bss"] == 0x3000
+          and m.static_sram(facts) == 64 + 0x3000, "elf_facts sums static SRAM per section")
+
+    # Header preprocessor.
+    src = source_tree(tmp / "src")
+    cfg = m.config(src)
+    lw, tls = cfg["lwip"], cfg["tls"]
+    check((lw["MEM_SIZE"], lw["TCP_MSS"], lw["TCP_WND"], lw["MEMP_NUM_TCP_SEG"], lw["MEM_ALIGNMENT"])
+          == (8000, 800, 6400, 32, 4), "preprocess takes the #if 1 branch and expands macros (%r)" % lw)
+    check(lw["MEMP_NUM_UDP_PCB"] == 5, "a macro defined after its use expands when read")
+    check(lw["LWIP_IPV6"] == 1 and lw["LWIP_STATS"] is None, "an undefined name reports None")
+    check(cfg["unresolved"] == ["lwipopts_common.h: #if MICROPY_UNKNOWN"],
+          "an #if on an undefined macro is listed as taken false (%r)" % cfg["unresolved"])
+    check((tls["MBEDTLS_SSL_IN_CONTENT_LEN"], tls["MBEDTLS_SSL_OUT_CONTENT_LEN"]) == (16384, 4096),
+          "TLS content sizes follow the include and skip the #if ! branch")
+    check(m._eval("defined(A) && !B", {"A": "1", "B": "0"}) == 1, "_eval handles defined, && and !")
+    check(m._eval("A + 1", {}) is None and m._eval("__import__('os')", {}) is None,
+          "_eval refuses undefined names and code")
+
+    # Budget checks: the sample passes, each mutant fails its own check.
+    def facts_of(blob):
+        return m.elf_facts(m.Elf(blob))
+    base = facts_of(sample_elf())
+    ok = m.budget_checks("t", base, lw, tls, m.FREE_MIN)
+    check(not failing(ok), "the sample image passes every budget check (%r)" % failing(ok))
+
+    def mutant(name, edit, lwip=None, tls_v=None, free=m.FREE_MIN, expect=""):
+        f = copy.deepcopy(base)
+        edit(f)
+        bad = failing(m.budget_checks("t", f, lwip or lw, tls_v or tls, free))
+        check(len(bad) == 1 and expect in bad[0], "mutant %s fails only '%s' (%r)" % (name, expect, bad))
+
+    S = "symbols"
+    mutant("bss past the C heap", lambda f: f[S].update(__bss_end__=f[S]["__HeapLimit"] + 1),
+           expect="static SRAM and the C heap")
+    mutant("C heap into the GC heap", lambda f: f[S].update(__HeapLimit=f[S]["__GcHeapStart"] + 1),
+           expect="static SRAM and the C heap")
+    mutant("empty GC heap", lambda f: f[S].update(__GcHeapEnd=f[S]["__GcHeapStart"]),
+           tls_v=dict(tls, MBEDTLS_SSL_IN_CONTENT_LEN=0, MBEDTLS_SSL_OUT_CONTENT_LEN=0),
+           expect="GC heap is not empty")
+    mutant("GC heap into the stack", lambda f: f[S].update(__GcHeapEnd=f[S]["__StackBottom"] + 1),
+           expect="GC heap is not empty")
+    mutant("stack past SRAM", lambda f: f[S].update(__StackTop=m.SRAM_END + 1), expect="stacks end inside")
+    mutant("missing symbol", lambda f: f[S].pop("__StackTop"), expect="boundary symbols exist")
+    mutant("pool past .bss", lambda f: f["pools"]["UDP_PCB"].update(bytes=0x3000), expect="memp_memory array")
+    mutant("short pool", lambda f: f["pools"]["UDP_PCB"].update(bytes=399), expect="holds its count")
+    mutant("ram_heap outside .bss", lambda f: f["ram_heap"].update(addr=BSS - 1), expect="lwIP heap is in .bss")
+    mutant("ram_heap one byte off", lambda f: f["ram_heap"].update(bytes=8020), expect="MEM_SIZE matches")
+    mutant("TCP_SEG count", lambda f: f["pools"]["TCP_SEG"].update(num=31, bytes=999),
+           expect="MEMP_NUM_TCP_SEG")
+    mutant("lwipopts UDP count", lambda f: None, lwip=dict(lw, MEMP_NUM_UDP_PCB=6), expect="MEMP_NUM_UDP_PCB")
+    mutant("lwipopts MEM_SIZE", lambda f: None, lwip=dict(lw, MEM_SIZE=8004), expect="MEM_SIZE matches")
+    mutant("free one byte short", lambda f: None, free=m.FREE_MIN - 1, expect="keeps at least")
+    gc = base[S]["__GcHeapEnd"] - base[S]["__GcHeapStart"]
+    edge = gc // 2 - 4096
+    good = m.budget_checks("t", base, lw, dict(tls, MBEDTLS_SSL_IN_CONTENT_LEN=edge), m.FREE_MIN)
+    check(not failing(good), "TLS content exactly filling the GC heap passes")
+    mutant("TLS one byte past the GC heap", lambda f: None,
+           tls_v=dict(tls, MBEDTLS_SSL_IN_CONTENT_LEN=edge + 1), expect="TLS clients")
+    mutant("TLS undefined", lambda f: None, tls_v=dict(tls, MBEDTLS_SSL_OUT_CONTENT_LEN=None),
+           expect="record content sizes are defined")
+    bad = failing(m.budget_checks("t", facts_of(sample_elf(base_ok=False)), lw, tls, m.FREE_MIN))
+    check(any("memp_memory array" in b for b in bad), "a descriptor base off its array fails (%r)" % bad)
+
+    # V1 layout and frozen modules.
+    header = pathlib.Path(a.audit).resolve().parents[2] / "firmware/storage/zeniba_layout.h"
+    if header.is_file():
+        check(not failing(m.layout_checks(m.layout_table(header.read_text()))),
+              "the repository's zeniba_layout.h holds the V1 table")
+    table = dict(m.V1_LAYOUT)
+    check(not failing(m.layout_checks(table)), "the V1 table passes")
+    table["PUBLIC"] = (0x300000, 0xC01000)
+    check(failing(m.layout_checks(table)), "a public partition one sector larger fails")
+    check(failing(m.layout_checks({k: v for k, v in m.V1_LAYOUT.items() if k != "RESERVED"})),
+          "a missing partition fails")
+    text = "".join("#define ZF_%s_OFFSET 0x%06Xu\n#define ZF_%s_BYTES 0x%06Xu\n" % (n, o, n, s)
+                   for n, (o, s) in m.V1_LAYOUT.items())
+    check(m.layout_table(text) == m.V1_LAYOUT, "layout_table reads the header defines")
+    check(not failing(m.frozen_checks(["a.py", "b.py"], ["b.py", "a.py"])), "the same frozen modules pass")
+    check(failing(m.frozen_checks(["a.py", "b.py", "c.py"], ["a.py", "b.py"])), "an added frozen module fails")
+    check(failing(m.frozen_checks(["a.py"], ["a.py", "b.py"])), "a removed frozen module fails")
+
+    # The report lines carry the deltas.
+    lines = m.budget_lines(base, base, cfg, cfg, m.FREE_MIN, m.FREE_MIN + 8, 1000, 992)
+    text = "\n".join(lines)
+    check("firmware use" in text and "delta +8" in text and "delta -8" in text,
+          "budget_lines reports the partition deltas")
+    check(any(l.startswith("TCP_SEG") and "16 x 32 = 515" in l for l in lines), "budget_lines lists pools")
+
+    if failures:
+        print("%d check(s) failed" % len(failures), file=sys.stderr)
+        return 1
+    print("netnative audit tests: ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -21,7 +21,7 @@ experiment stays disabled outside this image.
 
 | Command | What it proves |
 | --- | --- |
-| `nix build .#checks.x86_64-linux.tufty2350-netnative` | The image audit: distinct identity, the V1 flash layout on both images, V1 digest stability and the size the rename leaves. |
+| `nix build .#checks.x86_64-linux.tufty2350-netnative` | The image audit: distinct identity, the V1 flash layout on both images, V1 digest stability, the size the rename leaves and the N06 budget report with deltas. |
 | `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
 | `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, and each mutant fails as expected. |
@@ -44,6 +44,46 @@ derives from, without rewriting either image:
   candidate digest and is a V1 change to review here, not a netnative one.
 * **Size**: the netnative ELF is no larger than the candidate's and at
   most 24 bytes smaller, the identity strings' share.
+
+### Budget report (N06)
+
+`audit.py` also writes `budget.txt`: each figure for the netnative image,
+the candidate and the difference. `test/audit/test_audit.py` runs first in
+the same check. It builds small ELF files and header trees and shows that
+each budget check passes at its limit and fails one step past it.
+
+| Figure | Source |
+| --- | --- |
+| lwIP defines (`MEM_SIZE`, `TCP_MSS`, `TCP_WND`, `MEMP_NUM_*` and others) | `lwipopts.h` and `lwipopts_common.h` in the image source tree, through a small preprocessor that follows only those two headers |
+| lwIP pools: element bytes, count, array bytes | the `memp_<pool>` descriptors and `memp_memory_<pool>_base` arrays in the ELF |
+| lwIP heap | the size of `ram_heap` in the ELF |
+| TLS record content (`MBEDTLS_SSL_IN_CONTENT_LEN`, `OUT`) | `mbedtls_config_port.h` and `mbedtls_config_common.h` |
+| static SRAM | `.ram_vector_table`, `.uninitialized_data`, `.data` and `.bss` |
+| GC heap and stack boundaries | `__GcHeapStart`, `__GcHeapEnd`, `__StackBottom`, `__StackTop`, `__psram_end__` and their neighbours |
+| firmware partition use and free bytes | `layout.py` |
+| frozen modules | `mp_frozen_names` in the ELF |
+
+The check fails when:
+
+* static SRAM or the C heap runs into the SRAM GC heap, the GC heap is
+  empty or runs into the stack, or the stacks end past SRAM;
+* an lwIP pool is not its `memp_memory` array in `.bss`, an array is too
+  small for its count, or `ram_heap` is not in `.bss`;
+* `MEM_SIZE`, `MEMP_NUM_TCP_SEG` or `MEMP_NUM_UDP_PCB` in the headers
+  disagrees with the ELF;
+* two TLS clients' record content does not fit the SRAM GC heap;
+* the firmware partition keeps less than 384 KiB free;
+* `zeniba_layout.h` holds another partition table than V1's;
+* the netnative frozen modules differ from the candidate's other than by
+  `FROZEN_ADDED` and `FROZEN_REMOVED`. A row that freezes or drops a
+  module updates those.
+
+The board enables PSRAM with `MICROPY_GC_SPLIT_HEAP` 0, so on a badge with
+PSRAM the GC heap starts at `__psram_end__` and the SRAM range is the
+fallback. The PSRAM size is read at boot and is not in the ELF. The TLS
+figure is record content only, before handshake, certificate and
+allocator overhead. Header conditionals that name a macro outside the two
+header pairs count as false and are listed at the end of `budget.txt`.
 
 The ABI check (`netnative-abi` in `default.nix`) verifies the image
 carries the Rust runtime library for its recorded target, byte for byte

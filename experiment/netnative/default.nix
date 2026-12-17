@@ -7,13 +7,16 @@
 #            rows (N04 onward) and must stay disabled outside this image,
 #            so nothing here changes the default package, the benchmark
 #            image list or any V1 artifact.
-# check:     audit.py against this image and the V1 candidate it derives
-#            from: distinct identity in the picotool info and the ELF,
+# check:     test/audit/test_audit.py, then audit.py against this image
+#            and the V1 candidate it derives from: distinct identity in
+#            the picotool info and the ELF,
 #            the V1 flash layout on both images, and V1 digest stability
 #            (the candidate digests to the value
 #            docs/v1-qualification.md records; the netnative digest
 #            differs and the image is only smaller, by the identity
-#            strings' share).
+#            strings' share). The N06 budget: lwIP defines and pools,
+#            TLS record sizes, static SRAM, GC and stack boundaries,
+#            partition use and frozen modules, with the netnative deltas.
 # abiCheck:  the ABI baseline of the image. It verifies that the Rust
 #            library the image carries is the runtime build for its
 #            recorded target, that every exported symbol is defined, and
@@ -77,9 +80,13 @@ let
         ];
       }
       ''
+        python3 -I ${./test/audit/test_audit.py} --audit ${./audit.py} > audit-tests.txt \
+          || { cat audit-tests.txt; exit 1; }
         python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
           --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
           --out "$out"
+        cp audit-tests.txt "$out/"
       '';
 
   # The ABI baseline of the image: it carries the runtime library built
