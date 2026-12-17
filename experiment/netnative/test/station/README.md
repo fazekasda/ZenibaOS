@@ -13,7 +13,7 @@ nix develop -c bash experiment/netnative/test/station/run.sh \
   "$PWD/firmware/net" <cyw43-driver source> <lwip source> <scratch dir>
 ```
 
-`run.sh` builds the harness with AddressSanitizer and UndefinedBehaviorSanitizer and plain at `-O2`, and runs both. With `ARM_CC` set it compiles `station.c` for the Cortex-M33 with the soft-float ABI. It then plants seven defects in copies of `station.c` and requires the named case to fail each one.
+`run.sh` builds the harness with AddressSanitizer and UndefinedBehaviorSanitizer and plain at `-O2`, and runs both. With `ARM_CC` set it compiles `station.c` for the Cortex-M33 with the soft-float ABI. It then plants eight defects in copies of `station.c` and requires the named case to fail each one.
 
 ## Cases
 
@@ -28,6 +28,7 @@ nix develop -c bash experiment/netnative/test/station/run.sh \
 | driver refusal | A refused join or rejoin returns the driver error and is reported once. A radio that does not power up, a missing configuration, a 0- or 33-byte SSID and a 65-byte key are refused; the invalid ones before any driver call. 32-byte SSIDs and 64-byte keys are accepted. A failed leave is not an error. |
 | rssi failure | A failed or out-of-range RSSI leaves its valid bit clear and the value 0; the address stays valid. A failed BSSID read does the same. |
 | lock ownership | Every entry point returns with the lock released and no violation, on success and failure paths, and never nests it. The fakes detect both kinds of misuse. |
+| channel and bssid | An ordinary join and a join with a BSSID and the default channel pass `CYW43_CHANNEL_NONE`, never 0, which the driver would turn into a chanspec. Explicit channels pass unchanged, with and without a BSSID, by join and by rejoin. The BSSID reaches the driver. |
 | no key copy | Neither the adapter state nor the snapshot holds the key. |
 
 ## Mutants
@@ -41,6 +42,7 @@ nix develop -c bash experiment/netnative/test/station/run.sh \
 | a refusal is not reported | driver refusal |
 | a failed RSSI read is reported as valid | rssi failure |
 | leave keeps the lock | fresh lease after leave |
+| channel 0 is passed to the driver as 0 | channel and bssid |
 
 ## Differences from the device configuration
 

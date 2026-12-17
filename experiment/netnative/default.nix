@@ -409,8 +409,8 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
-  # Needs no image and no unix port. 10 cases in the sanitized run, 3
-  # builds and 7 mutants.
+  # Needs no image and no unix port. 11 cases in the sanitized run, 3
+  # builds and 8 mutants.
   stationTests =
     pkgs.runCommandCC "check-netnative-station-tests"
       {
@@ -429,12 +429,12 @@ let
           "$src/firmware/net" ${cyw43Src} ${lwipSrc} "$TMPDIR/station" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 20
+        test "$(grep -c '^ok   ' test-log)" -eq 22
         grep -qx 'station host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
         grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
-        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 7
+        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 8
         grep -qx 'station harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"

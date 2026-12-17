@@ -18,7 +18,9 @@
 //    with the policy. As in V1, a refused policy does not stop the join; the
 //    snapshot then leaves power_save unconfirmed.
 // 3. cyw43_wifi_join(), open when the key is empty and WPA2 mixed otherwise,
-//    as network_cyw43.c chooses. A non-zero return is a refusal.
+//    as network_cyw43.c chooses. Channel 0 is passed as CYW43_CHANNEL_NONE,
+//    the driver's "any channel"; cyw43_ll_wifi_join() would otherwise build
+//    a chanspec from 0 when a BSSID is given. A non-zero return is a refusal.
 //
 // # Leave
 //
@@ -145,8 +147,11 @@ static int station_join(zn_station_t *st, const zn_station_config_t *cfg) {
     st->power_applied = cyw43_wifi_pm(cyw, pm_value(st->power_save)) == 0;
 
     uint32_t auth = cfg->key_length == 0 ? CYW43_AUTH_OPEN : CYW43_AUTH_WPA2_MIXED_PSK;
+    // The driver takes CYW43_CHANNEL_NONE for "any channel". With a BSSID it
+    // turns any other value, 0 included, into a chanspec.
+    uint32_t channel = cfg->channel == 0 ? CYW43_CHANNEL_NONE : cfg->channel;
     int ret = cyw43_wifi_join(cyw, cfg->ssid_length, cfg->ssid, cfg->key_length,
-        cfg->key, auth, cfg->bssid, cfg->channel);
+        cfg->key, auth, cfg->bssid, channel);
     if (ret != 0) {
         st->refused = true;
         return ret < 0 ? ret : -ret;

@@ -56,7 +56,7 @@ typedef struct {
     const uint8_t *key;   // NULL or key_length bytes; 0 means an open network
     size_t key_length;    // 0 to 64
     const uint8_t *bssid; // NULL for any access point, else 6 bytes
-    uint32_t channel;     // 0 for any channel
+    uint32_t channel;     // 0 for any channel, else the channel to join on
     uint32_t country;     // CYW43 country code, from the existing configuration
 } zn_station_config_t;
 

@@ -114,6 +114,9 @@ static struct {
     uint8_t mac[6], bssid[6];
     size_t key_length;
     uint32_t auth;
+    uint32_t channel;   /* as the last join passed it */
+    bool has_bssid;
+    uint8_t join_bssid[6];
     int calls;
     const char *log[LOG_MAX];
 } drv;
@@ -213,8 +216,6 @@ int cyw43_wifi_join(cyw43_t *self, size_t ssid_len, const uint8_t *ssid, size_t 
     (void)ssid_len;
     (void)ssid;
     (void)key;
-    (void)bssid;
-    (void)channel;
     driver_entry("join");
     if (((self->itf_state >> CYW43_ITF_STA) & 1u) == 0) {
         return -CYW43_EPERM;
@@ -223,6 +224,11 @@ int cyw43_wifi_join(cyw43_t *self, size_t ssid_len, const uint8_t *ssid, size_t 
         return drv.join_ret;
     }
     drv.key_length = key_len;
+    drv.channel = channel;
+    drv.has_bssid = bssid != NULL;
+    if (bssid != NULL) {
+        memcpy(drv.join_bssid, bssid, 6);
+    }
     drv.auth = auth_type;
     drv.pm_at_join = drv.pm;
     drv.link = CYW43_LINK_JOIN;
@@ -992,6 +998,41 @@ static void case_lock_ownership(void) {
     pass();
 }
 
+static void case_channel_and_bssid(void) {
+    reset("channel and bssid");
+    static const uint8_t ap[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    zn_station_config_t c = config(1);
+
+    /* Ordinary join: no BSSID, any channel. */
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == 0);
+    CHECK(!drv.has_bssid && drv.channel == CYW43_CHANNEL_NONE);
+
+    /* BSSID with the default channel: still CYW43_CHANNEL_NONE, never 0. */
+    c.bssid = ap;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == 0);
+    CHECK(drv.has_bssid && memcmp(drv.join_bssid, ap, 6) == 0);
+    CHECK(drv.channel == CYW43_CHANNEL_NONE);
+
+    /* BSSID with an explicit channel, by join and by rejoin. */
+    c.channel = 6;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == 0);
+    CHECK(drv.has_bssid && drv.channel == 6);
+    c.channel = 0;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) == 0);
+    CHECK(drv.has_bssid && drv.channel == CYW43_CHANNEL_NONE);
+    c.channel = 13;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) == 0);
+    CHECK(drv.has_bssid && memcmp(drv.join_bssid, ap, 6) == 0 && drv.channel == 13);
+
+    /* An explicit channel without a BSSID is passed as is. */
+    c.bssid = NULL;
+    c.channel = 1;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == 0);
+    CHECK(!drv.has_bssid && drv.channel == 1);
+    CLEAN();
+    pass();
+}
+
 static void case_no_key_copy(void) {
     reset("no key copy");
     CHECK(bring_up(1));
@@ -1019,6 +1060,7 @@ int main(void) {
     case_driver_refusal();
     case_rssi_failure();
     case_lock_ownership();
+    case_channel_and_bssid();
     case_no_key_copy();
     reset("teardown");
     if (failures == 0) {
