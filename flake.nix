@@ -335,6 +335,9 @@
           netnative-trust-tests = netnative.trustTests;
           # Task N11. The guest to core 0 command queue.
           netnative-queue-tests = netnative.queueTests;
+          # Task N23. The resolver over the pinned lwIP DNS client with the
+          # flush patch, a fake netif and a scripted DNS server.
+          netnative-resolver-tests = netnative.resolverTests;
           # Task N25. The SET05 scan table with the BSSID projection, against
           # the SET05 tests, a differential and the pinned cyw43.h.
           netnative-scan-tests = netnative.scanTests;

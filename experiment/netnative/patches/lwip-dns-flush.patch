@@ -1,0 +1,41 @@
+--- a/src/core/dns.c
++++ b/src/core/dns.c
+@@ -398,6 +398,28 @@
+   dns_check_entries();
+ }
+
++/**
++ * ZenibaOS: end every lookup and forget every cached answer, for a change of
++ * network. Each NEW or ASKING entry ends as on a timeout: every request
++ * waiting on it gets its callback with a NULL address, and its source port
++ * PCB is released. Then every entry is unused, so a later answer matches
++ * nothing and is dropped. Call with the core lock held. A callback must not
++ * start a lookup.
++ */
++void
++dns_flush_all(void)
++{
++  u8_t i;
++  LWIP_ASSERT_CORE_LOCKED();
++  for (i = 0; i < DNS_TABLE_SIZE; i++) {
++    if ((dns_table[i].state == DNS_STATE_NEW) ||
++        (dns_table[i].state == DNS_STATE_ASKING)) {
++      dns_call_found(i, NULL);
++    }
++    dns_table[i].state = DNS_STATE_UNUSED;
++  }
++}
++
+ #if DNS_LOCAL_HOSTLIST
+ static void
+ dns_init_local(void)
+--- a/src/include/lwip/dns.h
++++ b/src/include/lwip/dns.h
+@@ -104,6 +104,7 @@
+
+ void             dns_init(void);
+ void             dns_tmr(void);
++void             dns_flush_all(void);
+ void             dns_setserver(u8_t numdns, const ip_addr_t *dnsserver);
+ const ip_addr_t* dns_getserver(u8_t numdns);
+ err_t            dns_gethostbyname(const char *hostname, ip_addr_t *addr,
