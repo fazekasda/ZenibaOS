@@ -338,6 +338,8 @@
           netnative-station-tests = netnative.stationTests;
           # Task N15. The core 0 driver step over the command queue.
           netnative-step-tests = netnative.stepTests;
+          # Task N30. The raw TCP client connect over the pinned lwIP core.
+          netnative-tcp-connect-tests = netnative.tcpConnectTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =

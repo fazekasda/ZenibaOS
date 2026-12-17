@@ -46,6 +46,9 @@
 # stepTests: firmware/net/net_step.c, the core 0 driver step (N15), over
 #            the real queue: ASan and UBSan, TSan and plain, planted
 #            mutants that named cases must catch, and an Arm compile.
+# tcpConnectTests: firmware/net/tcp_connect.c, the raw TCP client connect
+#            (N30), over the pinned lwIP core with the N07 options: ASan and
+#            UBSan and plain, planted mutants and an Arm compile.
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
@@ -471,6 +474,38 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no image and no unix port. 13 cases, 2 builds, 9 mutants and
+  # the Arm compile.
+  tcpConnectTests =
+    pkgs.runCommandCC "check-netnative-tcp-connect-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/lwip/include
+            ./test/native/tcp_connect
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/tcp_connect/run.sh" "$src/firmware/net" \
+          ${lwipSrc} "$src/experiment/netnative/test/lwip/include" "$TMPDIR/tcp" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 25
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 9
+        grep -q '^ok   arm compile ' test-log
+        grep -qx 'tcp connect host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
 in
 {
   inherit
@@ -484,5 +519,6 @@ in
     queueTests
     stationTests
     stepTests
+    tcpConnectTests
     ;
 }
