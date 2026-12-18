@@ -28,6 +28,8 @@
 // released and started again, as V1 Port.leave() does with
 // ipconfig(dhcp4=False) and ipconfig(dhcp4=True). The release clears the
 // address at once, so the old lease cannot read as the next link's address.
+// With a static configuration (ipconfig.c, N48) DHCP stays stopped and the
+// static address stays: the caller chose it for the session.
 //
 // # Readings
 //
@@ -38,11 +40,14 @@
 //   address. After a link comes back, lwIP keeps the old address while DHCP
 //   reboots or rediscovers. LINK_UP counts as UP only while the DHCP client
 //   holds a lease (dhcp_supplied_address: bound, renewing or rebinding);
-//   otherwise it is NO_ADDRESS.
+//   otherwise it is NO_ADDRESS. With a static configuration LINK_UP counts as
+//   UP only while the netif holds the static address and DHCP is stopped.
 // - Changed address. station.rs advances the interface epoch only when the
 //   link reads down. If a lease changes the address while the link stays up,
 //   the first observation that sees the new address reads NO_ADDRESS, and the
-//   next one reads UP. So exactly one observation is not up.
+//   next one reads UP. So exactly one observation is not up. A change of
+//   addressing through ipconfig.c does the same, even when the address
+//   stays and only the netmask, gateway or DNS server changes.
 //
 // A value outside CYW43_LINK_* reads FAILED.
 //
@@ -72,6 +77,8 @@
 #include "station.h"
 
 #include <string.h>
+
+#include "ipconfig.h"
 
 #include "lwip/dhcp.h"
 #include "lwip/dns.h"
@@ -115,7 +122,7 @@ static int station_leave(zn_station_t *st) {
     int ret = cyw43_wifi_leave(cyw, CYW43_ITF_STA);
 
     CYW43_THREAD_ENTER;
-    if (STA_ACTIVE(cyw)) {
+    if (STA_ACTIVE(cyw) && st->static_address == 0) {
         struct netif *n = &cyw->netif[CYW43_ITF_STA];
         dhcp_release_and_stop(n);
         dhcp_start(n);
@@ -136,6 +143,10 @@ static int station_join(zn_station_t *st, const zn_station_config_t *cfg) {
 
     CYW43_THREAD_ENTER;
     bool active = STA_ACTIVE(cyw);
+    if (active) {
+        // A new netif starts DHCP; a static configuration replaces it.
+        zn_ipconfig_apply_locked(st);
+    }
     CYW43_THREAD_EXIT;
     if (!active) {
         // The radio did not start; cyw43_wifi_set_up() returns nothing.
@@ -223,6 +234,7 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
     uint32_t gateway = 0;
     uint32_t dns = 0;
     bool bound = false;
+    bool dhcp_running = false;
     uint8_t dhcp_state = ZN_LINK_DHCP_OFF;
 
     CYW43_THREAD_ENTER;
@@ -236,6 +248,7 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
         bound = dhcp_supplied_address(n) != 0;
         struct dhcp *d = netif_dhcp_data(n);
         if (d != NULL && d->state != DHCP_STATE_OFF) {
+            dhcp_running = true;
             dhcp_state = bound ? ZN_LINK_DHCP_CLIENT_BOUND : ZN_LINK_DHCP_CLIENT_PENDING;
         }
         #if LWIP_DNS
@@ -249,11 +262,20 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
     obs.refused = st->refused;
     st->refused = false;
 
+    bool fresh;
+    if (st->static_address != 0) {
+        fresh = !dhcp_running && address == st->static_address;
+    } else {
+        fresh = bound;
+    }
+    bool renumbered = st->renumbered;
+    st->renumbered = false;
+
     if (obs.reading == ZN_STATION_UP) {
-        if (!bound || address == 0) {
+        if (!fresh || address == 0) {
             obs.reading = ZN_STATION_NO_ADDRESS;
             st->up_address = 0;
-        } else if (st->up_address != 0 && st->up_address != address) {
+        } else if (st->up_address != 0 && (renumbered || st->up_address != address)) {
             // One observation that is not up, so station.rs ends the old
             // interface epoch. The next one reads up with the new address.
             obs.reading = ZN_STATION_NO_ADDRESS;
