@@ -90,7 +90,10 @@
 // without calling Mbed TLS. A read waiting for input (WANT_READ) holds
 // nothing: the output buffer is empty then.
 //
-// Reads beside a holder. A read still runs while another operation holds
+// Reads beside a holder. Before the handshake is over a read beside a holder
+// returns BUSY without calling Mbed TLS: it would run the handshake, take the
+// peer's flight and build ours, which the holder would then never send. After
+// the handshake a read still runs while another operation holds
 // the context, so a peer that waits for us to read cannot stall the
 // holder, but its send callback refuses every send (WANT_WRITE, counted in
 // quiet_sends) and nothing in the output buffer moves. If the read returns
@@ -109,6 +112,13 @@
 // beside a holder that waits for input sets want to READ while hold_want
 // stays: the caller then waits for both and calls the holder first when
 // hold_want is ready.
+//
+// Caller handling. On BUSY call the holder (bio->hold) next, as soon as
+// bio->hold_want is ready. That readiness may already have been signalled
+// and consumed by the call that got BUSY (N31 READABLE fires once), so a
+// caller that only waits for a new event must instead retry the holder at
+// once after BUSY; the holder then returns WOULD_BLOCK if nothing is ready.
+// While nothing holds, call whatever operation the application needs.
 //
 // Closing. zn_tls_bio_close_notify hands exactly one close_notify alert to
 // N32: a WOULD_BLOCK result is retried with the same call, which flushes

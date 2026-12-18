@@ -266,6 +266,14 @@ zn_status_t zn_tls_bio_read(zn_tls_bio_t *bio, void *buf, size_t len, size_t *n)
     // Another operation holds the context: read anyway, so a peer that waits
     // for us to read cannot deadlock the holder, but refuse every send.
     uint8_t other = bio->hold != ZN_TLS_BIO_OP_NONE && bio->hold != ZN_TLS_BIO_OP_READ;
+    if (other && !mbedtls_ssl_is_handshake_over(bio->ssl)) {
+        // A read would run the handshake: it would consume the peer's flight
+        // and build ours, which the holder then never sends. Leave the input
+        // to the holder.
+        bio->want = bio->hold_want;
+        bio->refused++;
+        return ZN_STATUS_BUSY;
+    }
     bio->in_call = 1;
     bio->want = ZN_TLS_BIO_WANT_NONE;
     bio->quiet = other;

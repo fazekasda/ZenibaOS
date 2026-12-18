@@ -55,6 +55,7 @@ mutants=(
   "same-argument write retry and no duplicate bytes|/^static zn_status_t enter/,/^}/s/^        bio->want = bio->hold_want;/        (void)0;/"
   "same-argument write retry and no duplicate bytes|/^zn_status_t zn_tls_bio_write/,/^}/s/^        bio->want = bio->hold_want;/        (void)0;/"
   "same-argument write retry and no duplicate bytes|s/^        bio->hold_want = bio->hold != ZN_TLS_BIO_OP_NONE ? bio->want : ZN_TLS_BIO_WANT_NONE;/        (void)0;/"
+  "a read beside a holder leaves the handshake to the holder|s/^    if (other \&\& !mbedtls_ssl_is_handshake_over(bio->ssl)) {/    if (0) {/"
 )
 
 mkdir -p "$work"

@@ -503,7 +503,7 @@ let
   # N35: firmware/net/tls_bio.c, the nonblocking Mbed TLS transport, over
   # the pinned Mbed TLS built with MicroPython's rp2 configuration
   # unchanged, and the N30 to N33 stream files over the pinned lwIP core.
-  # Needs no image and no unix port. 11 cases, 2 builds, 26 mutants and the
+  # Needs no image and no unix port. 12 cases, 2 builds, 27 mutants and the
   # Arm compile. No image links tls_bio.c; the TLS client (N36) does.
   tlsBioTests =
     pkgs.runCommandCC "check-netnative-tls-bio-tests"
@@ -526,12 +526,13 @@ let
           > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 40
+        test "$(grep -c '^ok   ' test-log)" -eq 42
         for b in sanitized plain; do
           grep -qx "ok   build $b (status 0)" test-log
           grep -qx "note $b random: 8 seeds, [0-9]* bytes echoed, [0-9]* write blocks, 0 mismatches" test-log
+          grep -qx "note $b event-driven: 6 runs, [0-9]* BUSY answered by the holder, 0 stalls" test-log
         done
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 26
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 27
         grep -q '^ok   arm compile ' test-log
         test "$(tail -n 1 test-log)" = "tls bio host tests: ok"
         mkdir "$out"

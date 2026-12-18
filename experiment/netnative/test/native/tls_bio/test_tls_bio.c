@@ -198,10 +198,16 @@ static void pump(void) {
     }
 }
 
+static uint32_t ev;
+static bool forced_wake;
 static void tick(void) {
     now_ms++;
     sys_check_timeouts();
     pump();
+    if (forced_wake) {
+        forced_wake = false;
+        ev |= 2u;
+    }
 }
 
 /* ---- the port lock and the wrapped transport calls ---------------------- */
@@ -245,6 +251,7 @@ zn_status_t __wrap_zn_tcp_tx_write(zn_tcp_tx_t *tx, struct tcp_pcb *pcb, const v
         transport_unlocked++;
     if (force_tx_block > 0) {
         force_tx_block--;
+        forced_wake = true; /* the test plays N32: wake on the next tick */
         *written = 0;
         return ZN_STATUS_WOULD_BLOCK;
     }
@@ -598,6 +605,21 @@ static void ignore(void *ctx, uint16_t index, uint32_t generation, uint32_t flag
     (void)flags;
 }
 
+/* Readiness events, as the owner of the stream would see them: N31
+ * READABLE (an edge) and LOST, and N32 WRITABLE wakes forwarded through
+ * the rx hooks. A send the test forced to block wakes on the next tick. */
+#define EV_R 1u
+#define EV_W 2u
+static void record_signal(void *ctx, uint16_t index, uint32_t generation, uint32_t flags) {
+    (void)ctx;
+    (void)index;
+    (void)generation;
+    if (flags & (ZN_TCP_RX_SIGNAL_READABLE | ZN_TCP_RX_SIGNAL_LOST))
+        ev |= EV_R;
+    if ((flags >> ZN_TCP_RX_SIGNAL_TX_SHIFT) & ZN_TCP_TX_WAKE_WRITABLE)
+        ev |= EV_W;
+}
+
 static zn_tcp_connect_t table;
 static zn_tcp_rx_t rx;
 static zn_tcp_close_t cl;
@@ -701,7 +723,7 @@ static void start(const char *name) {
         ready = true;
     }
     zn_tcp_connect_init(&table, ignore, NULL);
-    zn_tcp_rx_init(&rx, ignore, NULL, 1024, 12);
+    zn_tcp_rx_init(&rx, record_signal, NULL, 1024, 12);
     zn_tcp_rx_hooks_t hooks = {tx_sent, tx_poll, NULL};
     zn_tcp_rx_hooks(&rx, &hooks);
     zn_tcp_close_init(&cl);
@@ -1480,6 +1502,173 @@ static void case_hello_request(void) {
     finish();
 }
 
+/* An owner that calls the bio only on readiness events, never blindly:
+ * writes msg once and reads its echo. Each activation runs the read side
+ * and the write side until both block. BUSY means "call the holder now"
+ * (its readiness may already have been consumed), so the other side runs
+ * at once. After both block the owner waits for want or hold_want. */
+static uint32_t ev_calls, ev_busy, ev_activations;
+static bool ev_drive(const uint8_t *msg, size_t L, bool write_first) {
+    static uint8_t in[8192];
+    size_t off = 0, got = 0, pend = 0;
+    uint32_t mask = EV_R | EV_W;
+    bool now = true;
+    ev = 0;
+    for (int t = 0; t < 30000 && !(off == L && got == L); t++) {
+        if (now || (ev & mask)) {
+            ev &= ~mask;
+            now = false;
+            ev_activations++;
+            bool rstop = false, wstop = false;
+            uint8_t rdir = 0, wdir = 0;
+            for (int k = 0; k < 64 && !(rstop && wstop); k++) {
+                for (int side = 0; side < 2; side++) {
+                    bool do_write = (side == 0) == write_first;
+                    if (do_write && !wstop) {
+                        if (off == L && bio.hold != ZN_TLS_BIO_OP_WRITE) {
+                            wstop = true;
+                            continue;
+                        }
+                        size_t len = pend ? pend : (L - off < 1200 ? L - off : 1200);
+                        size_t w = 0;
+                        zn_status_t st = c_write(msg + off, len, &w);
+                        ev_calls++;
+                        if (st == ZN_STATUS_OK) {
+                            off += w;
+                            pend = 0;
+                            rstop = false; /* progress: let the read run again */
+                        } else if (st == ZN_STATUS_WOULD_BLOCK) {
+                            pend = len;
+                            wstop = true;
+                            wdir = bio.want;
+                        } else if (st == ZN_STATUS_BUSY) {
+                            ev_busy++;
+                            wstop = true;
+                            rstop = false; /* the holder is the read: now */
+                        } else {
+                            printf("     ev write %d\n", (int)st);
+                            return false;
+                        }
+                    } else if (!do_write && !rstop) {
+                        size_t n = 0;
+                        zn_status_t st = c_read(in, sizeof in, &n);
+                        ev_calls++;
+                        if (st == ZN_STATUS_OK && n > 0) {
+                            if (got + n > L || memcmp(in, msg + got, n) != 0) {
+                                printf("     ev mismatch at %zu\n", got);
+                                return false;
+                            }
+                            got += n;
+                            wstop = false;
+                        } else if (st == ZN_STATUS_WOULD_BLOCK) {
+                            rstop = true;
+                            rdir = bio.want;
+                        } else if (st == ZN_STATUS_BUSY) {
+                            ev_busy++;
+                            rstop = true;
+                            wstop = false; /* the holder is the write: now */
+                        } else {
+                            printf("     ev read %d n %zu\n", (int)st, n);
+                            return false;
+                        }
+                    }
+                }
+            }
+            /* Wait for what each side and the holder last asked for. */
+            mask = 0;
+            if (rdir == ZN_TLS_BIO_WANT_READ || wdir == ZN_TLS_BIO_WANT_READ ||
+                bio.hold_want == ZN_TLS_BIO_WANT_READ)
+                mask |= EV_R;
+            if (rdir == ZN_TLS_BIO_WANT_WRITE || wdir == ZN_TLS_BIO_WANT_WRITE ||
+                bio.hold_want == ZN_TLS_BIO_WANT_WRITE)
+                mask |= EV_W;
+            if (off < L && bio.hold == ZN_TLS_BIO_OP_NONE)
+                mask |= EV_W; /* more to write */
+        }
+        srv_step();
+        tick();
+    }
+    if (off != L || got != L)
+        printf("     ev stalled: off %zu got %zu hold %d want %d hold_want %d\n", off, got,
+               bio.hold, bio.want, bio.hold_want);
+    return off == L && got == L;
+}
+
+static void case_handshake_hold(void) {
+    start("a read beside a holder leaves the handshake to the holder");
+    /* The review's sequence: a write starts the handshake and waits to read. */
+    CHECK(open_tls(12) == 0);
+    srv.echo_on = true;
+    const char hello[] = "hello before the handshake";
+    size_t w = 0;
+    CHECK(c_write(hello, sizeof hello, &w) == ZN_STATUS_WOULD_BLOCK);
+    CHECK(bio.hold == ZN_TLS_BIO_OP_WRITE && bio.hold_want == ZN_TLS_BIO_WANT_READ);
+    tick();
+    srv_step();
+    tick();
+    zn_tcp_rx_info_t info;
+    CHECK(__real_zn_tcp_rx_info(&rx, &cid, &info) == ZN_STATUS_OK && info.queued > 0);
+    uint32_t queued = info.queued, calls = ssl_calls, out = bio.bytes_out;
+    uint8_t rb[64];
+    size_t n = 9;
+    CHECK(c_read(rb, sizeof rb, &n) == ZN_STATUS_BUSY && n == 0);
+    CHECK(bio.want == ZN_TLS_BIO_WANT_READ && ssl_calls == calls && bio.bytes_out == out);
+    CHECK(__real_zn_tcp_rx_info(&rx, &cid, &info) == ZN_STATUS_OK && info.queued == queued);
+    /* The holder, called at once, takes the flight and sends ours. */
+    for (int guard = 0; guard < 8000 && w == 0; guard++) {
+        zn_status_t st = c_write(hello, sizeof hello, &w);
+        CHECK(st == ZN_STATUS_OK || st == ZN_STATUS_WOULD_BLOCK);
+        srv_step();
+        tick();
+    }
+    CHECK(w == sizeof hello && bio.bytes_out > out && mbedtls_ssl_is_handshake_over(&cssl));
+    /* The other direction: a read holds (its ClientHello is blocked). */
+    close_stream();
+    drain();
+    CHECK(no_leak());
+    start("a read beside a holder leaves the handshake to the holder");
+    CHECK(open_tls(12) == 0);
+    force_tx_block = 1;
+    CHECK(c_read(rb, sizeof rb, &n) == ZN_STATUS_WOULD_BLOCK);
+    CHECK(bio.hold == ZN_TLS_BIO_OP_READ && bio.hold_want == ZN_TLS_BIO_WANT_WRITE);
+    calls = ssl_calls;
+    CHECK(c_write(hello, sizeof hello, &w) == ZN_STATUS_BUSY && bio.want == ZN_TLS_BIO_WANT_WRITE);
+    CHECK(c_handshake() == ZN_STATUS_BUSY && c_close_notify() == ZN_STATUS_BUSY);
+    CHECK(ssl_calls == calls);
+    close_stream();
+    drain();
+    CHECK(no_leak());
+
+    /* Event-driven owners: both orders, with no, one and two forced send
+     * blocks across the handshake, and a lossy split network. */
+    static uint8_t msg[3000];
+    for (unsigned i = 0; i < sizeof msg; i++)
+        msg[i] = pattern(i + 5);
+    uint32_t runs = 0, busy = 0;
+    for (int order = 0; order < 2; order++) {
+        for (uint32_t forced = 0; forced < 3; forced++) {
+            start("a read beside a holder leaves the handshake to the holder");
+            CHECK(open_tls(12) == 0);
+            srv.echo_on = true;
+            force_tx_block = forced;
+            ev_calls = ev_busy = ev_activations = 0;
+            CHECK(ev_drive(msg, sizeof msg, order == 0));
+            CHECK(mbedtls_ssl_is_handshake_over(&cssl));
+            /* Only on events: bounded calls per activation. */
+            CHECK(ev_calls <= ev_activations * 8);
+            busy += ev_busy;
+            runs++;
+            CHECK(lock_rules());
+            close_stream();
+            drain();
+            CHECK(no_leak());
+        }
+    }
+    CHECK(busy > 0);
+    printf("note event-driven: %u runs, %u BUSY answered by the holder, 0 stalls\n", runs, busy);
+    finish();
+}
+
 static void case_random(void) {
     start("random splits, blocks and lengths");
     uint32_t total = 0, blocks = 0;
@@ -1523,6 +1712,7 @@ int main(void) {
     case_transport();
     case_close();
     case_hello_request();
+    case_handshake_hold();
     case_random();
     drain();
     if (failures != 0) {
