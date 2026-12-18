@@ -333,6 +333,9 @@
           netnative-profile-tests = netnative.profileTests;
           # Task N34. The trust anchor reader on the pinned FAT driver.
           netnative-trust-tests = netnative.trustTests;
+          # Task N50. The AP-only DHCP server patch on the pinned netutils
+          # server and lwIP core; no image applies it.
+          netnative-dhcp-tests = netnative.dhcpTests;
           # Task N11. The guest to core 0 command queue.
           netnative-queue-tests = netnative.queueTests;
           # Task N23. The resolver over the pinned lwIP DNS client with the
