@@ -574,8 +574,8 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
-  # Needs no image and no unix port. 10 cases in the sanitized run, 3
-  # builds and 13 mutants.
+  # Needs no image and no unix port. 11 cases in the sanitized run, 3
+  # builds and 15 mutants.
   ipconfigTests =
     pkgs.runCommandCC "check-netnative-ipconfig-tests"
       {
@@ -598,13 +598,13 @@ let
           "$TMPDIR/ipconfig" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 26
+        test "$(grep -c '^ok   ' test-log)" -eq 29
         grep -qx 'ipconfig host tests: ok' test-log
         grep -q '^     differential: 400000 configurations, 400000 agree, 0 differ;' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
         grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 13
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 15
         grep -qx 'ipconfig harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"

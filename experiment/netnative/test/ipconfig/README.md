@@ -16,7 +16,7 @@ nix develop -c bash experiment/netnative/test/ipconfig/run.sh \
   "$PWD/experiment/netnative/patches/lwip-dns-flush.patch" <scratch dir>
 ```
 
-`run.sh` builds the harness with AddressSanitizer and UndefinedBehaviorSanitizer and plain at `-O2`, and runs both. With `ARM_CC` set it compiles `ipconfig.c` for the Cortex-M33 with the soft-float ABI. It then plants 13 defects in copies of `ipconfig.c`, `ipconfig.h` and `station.c` and requires the named case to fail each one.
+`run.sh` builds the harness with AddressSanitizer and UndefinedBehaviorSanitizer and plain at `-O2`, and runs both. With `ARM_CC` set it compiles `ipconfig.c` for the Cortex-M33 with the soft-float ABI. It then plants 15 defects in copies of `ipconfig.c`, `ipconfig.h` and `station.c` and requires the named case to fail each one.
 
 ## Cases
 
@@ -31,6 +31,7 @@ nix develop -c bash experiment/netnative/test/ipconfig/run.sh \
 | static before join | Set while the radio is off: no driver call. The join applies it after the driver starts DHCP, before association, so no DISCOVER is ever sent. UP once associated. |
 | leave and rejoin keep static | Leave keeps the static address and does not restart DHCP. Rejoin and a radio power cycle come back UP with it and no lease traffic. After a return to DHCP, leave restarts DHCP as N22 does. |
 | no stale up | In static mode, a running DHCP client or another address on the netif reads not up. In DHCP mode the old static address on the netif reads not up while the server NAKs, until a real lease. |
+| dhcp start fault and retry | With every UDP PCB taken, pinned lwIP's `dhcp_start()` returns ERR_MEM. From DHCP with a bound lease, `zn_ipconfig_dhcp()` returns OK and leaves the lease alone. From static, it returns NO_SPACE, twice in a row: no static fields, address, netmask, gateway or DNS servers remain, DHCP is off, no DISCOVER, the snapshot shows no address and DHCP off, and the epoch ends once. With a PCB free again, a retry starts the client and the lease comes UP. A further call changes nothing. |
 | lock ownership | Every call, with the radio on and off and on refusal, returns with the lock released, no violation and no nesting. |
 
 ## Mutants
@@ -46,6 +47,8 @@ nix develop -c bash experiment/netnative/test/ipconfig/run.sh \
 | a static configuration does not end the epoch | same name stale DNS |
 | the static address stays while DHCP starts | static to dhcp |
 | DHCP does not start | static to dhcp |
+| a `dhcp_start()` failure is ignored | dhcp start fault and retry |
+| DHCP mode always counts as done, so a failed start cannot be retried | dhcp start fault and retry |
 | only missing fields are refused | invalid before disruption |
 | a join does not apply the static configuration | static before join |
 | leave restarts DHCP in static mode | leave and rejoin keep static |

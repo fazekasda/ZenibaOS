@@ -83,10 +83,18 @@ int zn_ipconfig_check(const zn_ipconfig_t *cfg);
 // fails.
 zn_status_t zn_ipconfig_static(zn_station_t *st, const zn_ipconfig_t *cfg);
 
-// Returns to DHCP. If a static configuration was set, clears it, and while
-// the station interface exists sets the address, netmask, gateway and every
-// DNS server to zero and starts the DHCP client. OK, also when DHCP was
-// already the mode; then nothing changes.
+// Returns to DHCP. If a static configuration was set, clears it. While the
+// station interface exists it then sets the address, netmask, gateway and
+// every DNS server to zero and starts the DHCP client.
+//
+// OK when the client started, or when DHCP was already the mode and the
+// client runs or the interface does not exist; then nothing changes, so a
+// healthy lease is never disturbed. NO_SPACE when lwIP had no memory or UDP
+// PCB for the client, IO for any other refusal. After a failure the
+// addressing is DHCP with no client running: address, netmask, gateway and
+// DNS servers stay zero, nothing reads UP and the snapshot shows DHCP off.
+// Calling it again retries the start. A later join that powers the radio up
+// also starts the client.
 zn_status_t zn_ipconfig_dhcp(zn_station_t *st);
 
 // For station.c: applies the stored addressing to the station netif after

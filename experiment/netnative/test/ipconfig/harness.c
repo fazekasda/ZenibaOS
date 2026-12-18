@@ -1343,6 +1343,86 @@ static void case_no_stale_up(void) {
     pass();
 }
 
+/* lwIP refuses dhcp_start() without a free UDP PCB. The failure is
+ * reported, leaves no stale addressing, and a retry starts the client. A
+ * call while a healthy client runs changes nothing. */
+static struct udp_pcb *hog[MEMP_NUM_UDP_PCB + 1];
+
+static int exhaust_pcbs(void) {
+    int n = 0;
+    harness_lock_enter();
+    while (n < (int)(sizeof(hog) / sizeof(hog[0])) && (hog[n] = udp_new()) != NULL) {
+        n++;
+    }
+    harness_lock_exit();
+    return n;
+}
+
+static void free_pcbs(int n) {
+    harness_lock_enter();
+    for (int i = 0; i < n; i++) {
+        udp_remove(hog[i]);
+    }
+    harness_lock_exit();
+}
+
+static void case_dhcp_start_fault(void) {
+    reset("dhcp start fault and retry");
+    CHECK(bring_up());
+    /* A healthy lease is left alone even when lwIP could not restart it. */
+    int hogs = exhaust_pcbs();
+    CHECK(zn_ipconfig_dhcp(&st) == ZN_STATUS_OK);
+    CHECK(lwip_view().dhcp_state == DHCP_STATE_BOUND);
+    CHECK(observe().reading == ZN_STATION_UP && epoch == 1);
+    free_pcbs(hogs);
+
+    zn_ipconfig_t c = make(IP(10, 0, 0, 77), 24, IP(10, 0, 0, 1), IP(10, 0, 0, 54));
+    CHECK(zn_ipconfig_static(&st, &c) == ZN_STATUS_OK);
+    observe();
+    CHECK(observe().reading == ZN_STATION_UP && epoch == 2);
+    serve();
+    int discovers = srv.discovers;
+
+    /* The static change released the DHCP PCB; take every UDP PCB. */
+    hogs = exhaust_pcbs();
+    CHECK(hogs > 0 && hogs <= MEMP_NUM_UDP_PCB);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        CHECK(zn_ipconfig_dhcp(&st) == ZN_STATUS_NO_SPACE);
+        CLEAN();
+        CHECK(st.static_address == 0);
+        struct net_view v = lwip_view();
+        CHECK(v.address == 0 && v.netmask == 0 && v.gateway == 0);
+        CHECK(v.dns0 == 0 && v.dns1 == 0);
+        CHECK(v.dhcp_state == DHCP_STATE_OFF);
+        serve();
+        CHECK(srv.discovers == discovers);
+        CHECK(observe().reading == ZN_STATION_NO_ADDRESS);
+        CHECK(!(snap.valid & (ZN_LINK_HAS_ADDRESS | ZN_LINK_HAS_DNS)));
+        CHECK(snap.dhcp == ZN_LINK_DHCP_OFF);
+    }
+    CHECK(epoch == 3);
+
+    /* Retry once a PCB is free: the client starts and a lease follows. */
+    free_pcbs(hogs);
+    CHECK(zn_ipconfig_dhcp(&st) == ZN_STATUS_OK);
+    CLEAN();
+    CHECK(lwip_view().dhcp_state != DHCP_STATE_OFF);
+    serve();
+    CHECK(srv.discovers == discovers + 1);
+    zn_station_observation_t o = observe();
+    CHECK(o.reading == ZN_STATION_UP && epoch == 3);
+    CHECK(get32(snap.address) == IP(10, 0, 0, 100) && get32(snap.dns) == IP(10, 0, 0, 53));
+    CHECK(snap.dhcp == ZN_LINK_DHCP_CLIENT_BOUND);
+
+    /* And then nothing more: the lease stays. */
+    CHECK(zn_ipconfig_dhcp(&st) == ZN_STATUS_OK);
+    serve();
+    CHECK(srv.discovers == discovers + 1 && srv.releases == 1);
+    CHECK(observe().reading == ZN_STATION_UP && epoch == 3);
+    CLEAN();
+    pass();
+}
+
 static void case_no_key_or_lock_leak(void) {
     reset("lock ownership");
     zn_ipconfig_t c = make(IP(10, 0, 0, 77), 24, IP(10, 0, 0, 1), IP(10, 0, 0, 54));
@@ -1376,6 +1456,7 @@ int main(void) {
     case_static_before_join();
     case_leave_rejoin_keep_static();
     case_no_stale_up();
+    case_dhcp_start_fault();
     case_no_key_or_lock_leak();
     reset("teardown");
     if (failures == 0) {

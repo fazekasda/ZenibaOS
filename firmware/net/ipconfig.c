@@ -32,6 +32,7 @@
 #include "lwip/dns.h"
 #include "lwip/ip4_addr.h"
 #include "lwip/netif.h"
+#include "lwip/prot/dhcp.h"
 
 #define STA_ACTIVE(cyw) ((((cyw)->itf_state) >> CYW43_ITF_STA) & 1u)
 
@@ -124,25 +125,48 @@ zn_status_t zn_ipconfig_static(zn_station_t *st, const zn_ipconfig_t *cfg) {
     return ZN_STATUS_OK;
 }
 
+// True when the station runs a DHCP client that should be left alone.
+static bool dhcp_running_locked(struct netif *n) {
+    struct dhcp *d = netif_dhcp_data(n);
+    return d != NULL && d->state != DHCP_STATE_OFF;
+}
+
 zn_status_t zn_ipconfig_dhcp(zn_station_t *st) {
-    if (st->static_address == 0) {
+    cyw43_t *cyw = st->cyw;
+    struct netif *n = &cyw->netif[CYW43_ITF_STA];
+    zn_status_t status = ZN_STATUS_OK;
+
+    CYW43_THREAD_ENTER;
+    bool active = STA_ACTIVE(cyw);
+    if (st->static_address == 0 && (!active || dhcp_running_locked(n))) {
+        // Already DHCP, and the client runs or the next join starts it:
+        // a healthy lease is not disturbed.
+        CYW43_THREAD_EXIT;
         return ZN_STATUS_OK;
     }
-    st->static_address = 0;
-    st->static_netmask = 0;
-    st->static_gateway = 0;
-    st->static_dns = 0;
-    st->renumbered = true;
-
-    cyw43_t *cyw = st->cyw;
-    CYW43_THREAD_ENTER;
-    if (STA_ACTIVE(cyw)) {
-        struct netif *n = &cyw->netif[CYW43_ITF_STA];
+    if (st->static_address != 0) {
+        st->static_address = 0;
+        st->static_netmask = 0;
+        st->static_gateway = 0;
+        st->static_dns = 0;
+        st->renumbered = true;
+    }
+    if (active) {
+        // Cleared before the start, and again on every retry, so neither the
+        // static addressing nor anything else reads as a lease meanwhile.
         netif_set_addr(n, IP4_ADDR_ANY4, IP4_ADDR_ANY4, IP4_ADDR_ANY4);
         dns_setserver(0, NULL);
         clear_other_dns();
-        dhcp_start(n);
+        // lwIP 2.2.1 returns ERR_MEM when the netif MTU is below 576, when
+        // no UDP PCB is free for the client, or when the first DISCOVER
+        // cannot be sent; it then leaves the client stopped. ERR_ARG when
+        // the netif is down.
+        err_t err = dhcp_start(n);
+        if (err != ERR_OK) {
+            dhcp_release_and_stop(n);
+            status = err == ERR_MEM ? ZN_STATUS_NO_SPACE : ZN_STATUS_IO;
+        }
     }
     CYW43_THREAD_EXIT;
-    return ZN_STATUS_OK;
+    return status;
 }
