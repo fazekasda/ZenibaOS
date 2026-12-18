@@ -142,6 +142,17 @@
 #            bounded event batch (N14b), on its own unix port (netznet in
 #            experiment/unix-ports.nix) with the real zeniba_ops.c and
 #            zeniba_net_ops.c and a test binding that plays the runtime.
+# legacyTests: firmware/runtime/zeniba_net_legacy.c, the native legacy network
+#            facade (N41), on its own unix port (variant zeniba-netlegacy,
+#            AddressSanitizer and UBSan) with the real zeniba_ops.c and a test
+#            binding that plays the runtime. The service behind it is the
+#            real firmware/src/net/transfer.rs (N40) and legacy.rs, built
+#            unchanged as a test static library over a scripted network.
+#            Directed cases (direct events with all eight operation entries
+#            used, the optional callback path, an owner that stops with
+#            nothing to post), a differential against the V1 service and
+#            facade modules, and mutants of the facade that named cases must
+#            catch. No image links the facade; N44 installs it.
 # timeQueryTests: firmware/net/time_query.c, the system time query (N29),
 #            with the real resolver.c and udp.c and the rules of
 #            firmware/src/net/sntp.rs through a test-only Rust shim, over
@@ -1319,9 +1330,75 @@ let
         cp test-log "$out/"
       '';
 
+  # N41: test/native/legacy on its own unix port, built here and not in
+  # unix-ports.nix because the mutants rebuild it with a changed
+  # zeniba_net_legacy.c. run.sh builds the Rust bridge (the real transfer.rs
+  # and legacy.rs, unchanged), the port with zeniba_net_legacy.c, zeniba_ops.c
+  # and the _zlgtest binding, runs test_legacy.py with the V1 service and
+  # facade as the oracle, then plants the mutants. Needs no image. The greps
+  # name every case and the result counts, so an empty run cannot pass.
+  legacyTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-legacy-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/legacy
+        ../../firmware/runtime/zeniba_net_legacy.c
+        ../../firmware/runtime/zeniba_net_legacy.h
+        ../../firmware/runtime/zeniba_ops.c
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/src/net/abi.rs
+        ../../firmware/src/net/schedule.rs
+        ../../firmware/src/net/transfer.rs
+        ../../firmware/src/net/http/body.rs
+        ../../firmware/src/net/http/head.rs
+        ../../firmware/src/net/http/legacy.rs
+        ../network-service/zeniba_net.py
+        ../refapps/zeniba_netapi.py
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.python3
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/legacy/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/legacy" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in shape_and_ticks download_events chunked_and_drain direct_events_with_eight_entries \
+        callback_path callback_open_failures stopped_owner_without_a_post stale_post_ends_silently \
+        full_queue_retries link_loss_and_errors close_semantics owner_rules limits_and_ids \
+        readinto_shapes object_failure_rolls_back properties_are_read_only shutdown_codes \
+        differential_arguments differential_sequences; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   bridge library from transfer.rs' test-log
+      grep -qx 'ok   unix port built' test-log
+      grep -qE '^note differential arguments: [0-9]+ open calls compared with V1, 0 differences$' test-log
+      grep -qE '^note differential sequences: 400 sequences, [0-9]+ calls compared with V1, 0 differences$' test-log
+      grep -qx 'legacy: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 12
+      test "$(tail -n 1 test-log)" = "legacy facade host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # The runtime directory the link check builds from: the image's runtime
   # sources with the N13 and N14a patches applied and the two network
-  # tables and the N14b znet module (modznet.c) added to the user C module.
+  # tables and the N14b znet module (modznet.c) added to the user C module,
+  # and the N41 facade (zeniba_net_legacy.c), which only has to compile and
+  # link with the board's flags: nothing references it before N44, so the
+  # linker drops it from the ELF.
   # zeniba_net_ops.h and modznet.h need net_abi.h.
   portLockRuntime =
     pkgs.runCommand "netnative-n14a-runtime"
@@ -1357,7 +1434,8 @@ let
           '    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_ops.c
             ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_ops.c
             ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_life.c
-            ''${CMAKE_CURRENT_LIST_DIR}/modznet.c'
+            ''${CMAKE_CURRENT_LIST_DIR}/modznet.c
+            ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_legacy.c'
       '';
 
   # The netnative firmware built from portLockRuntime. Never installed or
@@ -1446,6 +1524,7 @@ in
     netOpsTests
     netLifeTests
     modznetTests
+    legacyTests
     multicastTests
     portLockLink
     timeQueryTests
