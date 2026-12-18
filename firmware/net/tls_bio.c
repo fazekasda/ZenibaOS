@@ -168,17 +168,20 @@ static zn_status_t map_error(zn_tls_bio_t *bio, int ret) {
     bio->pending_buf = NULL;
     bio->pending_len = 0;
     bio->hold = ZN_TLS_BIO_OP_NONE;
+    bio->hold_want = ZN_TLS_BIO_WANT_NONE;
     return st;
 }
 
 
 // Starts a call of operation op: the kept fatal status, BUSY while another
-// operation holds the context, else OK. BUSY leaves want unchanged.
+// operation holds the context, else OK. BUSY sets want to the
+// holder's direction.
 static zn_status_t enter(zn_tls_bio_t *bio, uint8_t op) {
     if (bio->failed != ZN_STATUS_OK)
         return bio->failed;
     if (bio->hold != ZN_TLS_BIO_OP_NONE && bio->hold != op) {
         bio->refused++;
+        bio->want = bio->hold_want;
         return ZN_STATUS_BUSY;
     }
     bio->want = ZN_TLS_BIO_WANT_NONE;
@@ -195,6 +198,8 @@ static zn_status_t leave_error(zn_tls_bio_t *bio, uint8_t op, int ret) {
         bio->hold = (op == ZN_TLS_BIO_OP_WRITE || bio->want == ZN_TLS_BIO_WANT_WRITE)
                         ? op
                         : ZN_TLS_BIO_OP_NONE;
+    if (st == ZN_STATUS_WOULD_BLOCK)
+        bio->hold_want = bio->hold != ZN_TLS_BIO_OP_NONE ? bio->want : ZN_TLS_BIO_WANT_NONE;
     return st;
 }
 
@@ -208,6 +213,7 @@ zn_status_t zn_tls_bio_handshake(zn_tls_bio_t *bio) {
     bio->in_call = 0;
     if (ret == 0) {
         bio->hold = ZN_TLS_BIO_OP_NONE;
+        bio->hold_want = ZN_TLS_BIO_WANT_NONE;
         return ZN_STATUS_OK;
     }
     return leave_error(bio, ZN_TLS_BIO_OP_HANDSHAKE, ret);
@@ -224,6 +230,7 @@ zn_status_t zn_tls_bio_write(zn_tls_bio_t *bio, const void *buf, size_t len, siz
         return ZN_STATUS_CLOSED;
     if (bio->pending && (buf != bio->pending_buf || len != bio->pending_len)) {
         bio->refused++;
+        bio->want = bio->hold_want;
         return ZN_STATUS_BUSY;
     }
     zn_status_t st = enter(bio, ZN_TLS_BIO_OP_WRITE);
@@ -236,6 +243,7 @@ zn_status_t zn_tls_bio_write(zn_tls_bio_t *bio, const void *buf, size_t len, siz
         bio->pending_buf = NULL;
         bio->pending_len = 0;
         bio->hold = ZN_TLS_BIO_OP_NONE;
+        bio->hold_want = ZN_TLS_BIO_WANT_NONE;
         *written = (size_t)ret;
         return ZN_STATUS_OK;
     }
@@ -258,7 +266,6 @@ zn_status_t zn_tls_bio_read(zn_tls_bio_t *bio, void *buf, size_t len, size_t *n)
     // Another operation holds the context: read anyway, so a peer that waits
     // for us to read cannot deadlock the holder, but refuse every send.
     uint8_t other = bio->hold != ZN_TLS_BIO_OP_NONE && bio->hold != ZN_TLS_BIO_OP_READ;
-    uint8_t saved_want = bio->want;
     bio->in_call = 1;
     bio->want = ZN_TLS_BIO_WANT_NONE;
     bio->quiet = other;
@@ -266,9 +273,11 @@ zn_status_t zn_tls_bio_read(zn_tls_bio_t *bio, void *buf, size_t len, size_t *n)
     bio->quiet = 0;
     bio->in_call = 0;
     if (ret >= 0 || ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
-        if (!other)
+        if (!other) {
             bio->hold = ZN_TLS_BIO_OP_NONE;
-        bio->want = saved_want;
+            bio->hold_want = ZN_TLS_BIO_WANT_NONE;
+        }
+        bio->want = other ? bio->hold_want : ZN_TLS_BIO_WANT_NONE;
         if (ret >= 0) {
             *n = (size_t)ret;
             return ZN_STATUS_OK;
@@ -283,7 +292,7 @@ zn_status_t zn_tls_bio_read(zn_tls_bio_t *bio, void *buf, size_t len, size_t *n)
             return ZN_STATUS_WOULD_BLOCK; // the holder keeps the context
         }
         // The read needs to send: the holder must finish first.
-        bio->want = saved_want;
+        bio->want = bio->hold_want;
         bio->refused++;
         return ZN_STATUS_BUSY;
     }
@@ -307,6 +316,7 @@ zn_status_t zn_tls_bio_close_notify(zn_tls_bio_t *bio) {
     bio->in_call = 0;
     if (ret == 0) {
         bio->hold = ZN_TLS_BIO_OP_NONE;
+        bio->hold_want = ZN_TLS_BIO_WANT_NONE;
         bio->closing = 2;
         return ZN_STATUS_OK;
     }

@@ -46,8 +46,8 @@
 //                handshake is not over).
 //   BUSY         another operation holds the context (see "One operation
 //                at a time"), or a pending write was called with other
-//                arguments. Nothing is called and bio->want keeps the
-//                direction the holding operation waits for.
+//                arguments. Nothing is called and bio->want is set to
+//                bio->hold_want, the direction the holder waits for.
 //   NO_SPACE     Mbed TLS could not allocate. Fatal. Some allocation
 //                failures the pinned Mbed TLS absorbs inside the
 //                handshake; the handshake then ends on the peer's fatal
@@ -100,8 +100,15 @@
 // output) it returns BUSY with want restored to the holder's direction:
 // call the holder first. Mbed TLS has consumed the HelloRequest by then,
 // so its warning alert is never sent; the pinned Mbed TLS skips it the same
-// way whenever output is pending. While bio->hold names another operation
-// the caller waits for both the holder's direction and the read's.
+// way whenever output is pending.
+//
+// Directions. bio->hold_want keeps the direction the holder waits for from
+// the moment it blocks until it completes or fails; it is NONE when nothing
+// holds. bio->want is the direction of the last call. Every BUSY sets want
+// to hold_want, so a refused call never reports a stale direction. A read
+// beside a holder that waits for input sets want to READ while hold_want
+// stays: the caller then waits for both and calls the holder first when
+// hold_want is ready.
 //
 // Closing. zn_tls_bio_close_notify hands exactly one close_notify alert to
 // N32: a WOULD_BLOCK result is retried with the same call, which flushes
@@ -179,6 +186,7 @@ typedef struct {
     uint8_t pending;        // a write returned WOULD_BLOCK
     uint8_t eof;            // ZN_TLS_BIO_EOF_*
     uint8_t hold;           // ZN_TLS_BIO_OP_* that must finish first
+    uint8_t hold_want;      // ZN_TLS_BIO_WANT_* the holder waits for, else NONE
     uint8_t closing;        // 1: close_notify started, 2: alert handed to N32
     uint8_t quiet;          // a read runs while another operation holds: no send
     uint32_t quiet_sends;   // sends refused inside such a read

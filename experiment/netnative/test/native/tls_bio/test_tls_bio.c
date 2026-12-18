@@ -1067,6 +1067,15 @@ static void case_retry(void) {
     uint8_t rb[16];
     CHECK(c_read(rb, sizeof rb, &n) == ZN_STATUS_WOULD_BLOCK && n == 0);
     CHECK(bio.want == ZN_TLS_BIO_WANT_READ && bio.hold == ZN_TLS_BIO_OP_WRITE);
+    /* The read left want READ; a refused call reports the holder's
+     * direction again, whatever came before it. */
+    CHECK(bio.hold_want == ZN_TLS_BIO_WANT_WRITE);
+    CHECK(c_close_notify() == ZN_STATUS_BUSY && bio.want == ZN_TLS_BIO_WANT_WRITE);
+    CHECK(c_read(rb, sizeof rb, &n) == ZN_STATUS_WOULD_BLOCK && bio.want == ZN_TLS_BIO_WANT_READ);
+    CHECK(c_write(b2, 1500, &w) == ZN_STATUS_BUSY && bio.want == ZN_TLS_BIO_WANT_WRITE);
+    CHECK(c_read(rb, sizeof rb, &n) == ZN_STATUS_WOULD_BLOCK && bio.want == ZN_TLS_BIO_WANT_READ);
+    CHECK(c_handshake() == ZN_STATUS_BUSY && bio.want == ZN_TLS_BIO_WANT_WRITE);
+    CHECK(bio.hold == ZN_TLS_BIO_OP_WRITE && bio.pending == 1);
     /* Peer bytes arrive while the write waits: the read returns them. */
     memcpy(srv.echo, "peer bytes", 10);
     srv.echo_len = 10;
@@ -1075,8 +1084,10 @@ static void case_retry(void) {
     tick();
     CHECK(c_read(rb, sizeof rb, &n) == ZN_STATUS_OK && n == 10 && memcmp(rb, "peer bytes", 10) == 0);
     CHECK(bio.hold == ZN_TLS_BIO_OP_WRITE && bio.pending == 1 && bio.quiet_sends == 0);
+    CHECK(bio.want == ZN_TLS_BIO_WANT_WRITE && bio.hold_want == ZN_TLS_BIO_WANT_WRITE);
     /* The same arguments finish the write. */
     CHECK(c_write(a, 1500, &w) == ZN_STATUS_OK && w == 1500 && bio.pending == 0);
+    CHECK(bio.hold == ZN_TLS_BIO_OP_NONE && bio.hold_want == ZN_TLS_BIO_WANT_NONE);
     /* Real backpressure: the peer stops reading and N32's buffer fills. */
     srv.feed_max = 0;
     uint32_t off = 1500, blocks = 0;
@@ -1201,6 +1212,7 @@ static void case_tls_alloc(void) {
             CHECK(c_read(b, 4, &n) == f);
             CHECK(c_close_notify() == f);
             CHECK(ssl_calls == calls);
+            CHECK(bio.hold == ZN_TLS_BIO_OP_NONE && bio.hold_want == ZN_TLS_BIO_WANT_NONE);
         }
         CHECK(lock_depth == 0 && alloc_locked == 0 && crypto_locked == 0);
         zn_tcp_close_abort(&cl, &rx, &cid);

@@ -51,7 +51,10 @@ mutants=(
   "close_notify is sent once and never consumed by a write|/^zn_status_t zn_tls_bio_write/,/^}/s/^    if (bio->closing)/    if (0)/"
   "close_notify is sent once and never consumed by a write|/^zn_status_t zn_tls_bio_write/,/^}/s/^        bio->hold = ZN_TLS_BIO_OP_NONE;/        (void)0;/"
   "a HelloRequest read while a write waits sends nothing|s/^    bio->quiet = other;/    bio->quiet = 0;/"
-  "a HelloRequest read while a write waits sends nothing|s/^        bio->want = saved_want;\$/        (void)saved_want;/"
+  "a HelloRequest read while a write waits sends nothing|/^zn_status_t zn_tls_bio_read/,/^}/s/^        bio->want = bio->hold_want;/        (void)0;/"
+  "same-argument write retry and no duplicate bytes|/^static zn_status_t enter/,/^}/s/^        bio->want = bio->hold_want;/        (void)0;/"
+  "same-argument write retry and no duplicate bytes|/^zn_status_t zn_tls_bio_write/,/^}/s/^        bio->want = bio->hold_want;/        (void)0;/"
+  "same-argument write retry and no duplicate bytes|s/^        bio->hold_want = bio->hold != ZN_TLS_BIO_OP_NONE ? bio->want : ZN_TLS_BIO_WANT_NONE;/        (void)0;/"
 )
 
 mkdir -p "$work"
