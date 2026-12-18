@@ -336,6 +336,9 @@
           # Task N35. The nonblocking Mbed TLS transport over the pinned
           # Mbed TLS and the raw TCP stream rows.
           netnative-tls-bio-tests = netnative.tlsBioTests;
+          # Task N36. The verified TLS client over N35 with synthetic
+          # certificate fixtures.
+          netnative-tls-client-tests = netnative.tlsClientTests;
           # Task N50. The AP-only DHCP server patch on the pinned netutils
           # server and lwIP core; no image applies it.
           netnative-dhcp-tests = netnative.dhcpTests;

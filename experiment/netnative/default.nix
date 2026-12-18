@@ -42,6 +42,12 @@
 #            the N30 to N33 stream files over the pinned lwIP core: ASan and
 #            UBSan and plain, a random echo check, planted mutants and an
 #            Arm compile.
+# tlsClientTests: firmware/net/tls_client.c, the verified TLS client (N36),
+#            over N35 and the stream files with the pinned Mbed TLS and its
+#            rp2 configuration against a certificate server on the pinned
+#            lwIP core. OpenSSL makes the fixtures at build time: valid,
+#            wrong name, expired, future, wrong CA, bad anchors, unset
+#            clock, no fallback, planted mutants and an Arm compile.
 # dhcpTests: patches/n50-ap-dhcp-server.patch, the AP-only DHCP server
 #            (N50), on a copy of the pinned netutils server over the pinned
 #            lwIP core, IPv4 only and dual stack: bind failure, AP scope,
@@ -535,6 +541,48 @@ let
         test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 27
         grep -q '^ok   arm compile ' test-log
         test "$(tail -n 1 test-log)" = "tls bio host tests: ok"
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
+
+  # N36: firmware/net/tls_client.c, the verified TLS client, over N35 and
+  # the N30 to N33 stream files with the pinned Mbed TLS built with the rp2
+  # configuration unchanged, against a server with a real certificate on
+  # the pinned lwIP core. gen.sh makes synthetic fixtures with OpenSSL at
+  # build time; nothing is committed. Needs no image and no unix port. No
+  # image links tls_client.c; the transfer row (N40) will.
+  tlsClientTests =
+    pkgs.runCommandCC "check-netnative-tls-client-tests"
+      {
+        nativeBuildInputs = [
+          pkgs.gcc-arm-embedded
+          pkgs.openssl
+        ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/lwip/include
+            ./test/native/tls_client
+          ];
+        };
+      }
+      ''
+        status=0
+        JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/tls_client/run.sh" \
+          "$src/firmware/net" ${lwipSrc} "$src/experiment/netnative/test/lwip/include" \
+          ${pinned.mbedtls} ${pinned.micropython} "$TMPDIR/tls" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 39
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+          grep -qx "note $b allocations: [0-9]* client allocations, [0-9]* failed closed, [0-9]* verified anyway" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 18
+        grep -q '^ok   arm compile ' test-log
+        test "$(tail -n 1 test-log)" = "tls client host tests: ok"
         mkdir "$out"
         cp test-log "$out/"
       '';
@@ -1322,6 +1370,7 @@ in
     lwipTests
     trustTests
     tlsBioTests
+    tlsClientTests
     dhcpTests
     profileTests
     queueTests
