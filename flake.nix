@@ -341,6 +341,8 @@
           # Task N25. The SET05 scan table with the BSSID projection, against
           # the SET05 tests, a differential and the pinned cyw43.h.
           netnative-scan-tests = netnative.scanTests;
+          # Task N26. The scan binding with the scan.rs rules, against the V1 Scanner.
+          netnative-scan-service-tests = netnative.scanServiceTests;
           # Task N22. The station adapter over the pinned CYW43 headers and
           # lwIP DHCP client, with a fake driver, lock and DHCP server.
           netnative-station-tests = netnative.stationTests;

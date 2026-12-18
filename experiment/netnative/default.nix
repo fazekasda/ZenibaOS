@@ -65,6 +65,12 @@
 #            host_scan.c, a differential against the SET05 table, an Arm
 #            compile against the pinned cyw43.h with a reference check, and
 #            mutants that named cases must catch.
+# scanServiceTests: firmware/net/scan_service.c, the scan binding (N26),
+#            with the rules of firmware/src/net/scan.rs through a test-only
+#            Rust shim, over the real scan.c and the SET05 driver stub:
+#            ASan and UBSan and plain, a differential against the V1
+#            Scanner of zeniba_wifiscan.py, an Arm compile with a reference
+#            check and mutants of both files that named cases must catch.
 # stepTests: firmware/net/net_step.c, the core 0 driver step (N15), over
 #            the real queue: ASan and UBSan, TSan and plain, planted
 #            mutants that named cases must catch, and an Arm compile.
@@ -664,6 +670,47 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no image and no unix port. 9 cases, 2 builds, the V1
+  # differential, the Arm compile and 10 mutants.
+  scanServiceTests =
+    pkgs.runCommandCC "check-netnative-scan-service-tests"
+      {
+        nativeBuildInputs = [
+          rust
+          pkgs.python3
+          pkgs.gcc-arm-embedded
+        ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ../../firmware/src/net/scan.rs
+            ./test/scan_service
+            ../network-service/zeniba_wifiscan.py
+            ../network-service/c/zeniba_scan.c
+            ../network-service/c/zeniba_scan.h
+            ../network-service/test/scan_stub
+          ];
+        };
+      }
+      ''
+        status=0
+        ARM_CC=arm-none-eabi-gcc bash "$src/experiment/netnative/test/scan_service/run.sh" "$src" \
+          "$TMPDIR/scan_service" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 25
+        grep -qx 'scan service host tests: ok' test-log
+        grep -qx 'ok   build sanitized (status 0)' test-log
+        grep -qx 'ok   build plain (status 0)' test-log
+        test "$(grep -c '^note differential seed [0-9]: 250 scripts, 15000 events, 0 differences' test-log)" -eq 8
+        grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
+        grep -q '^ok   arm references: ' test-log
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 10
+        grep -qx 'scan service harness: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   # Needs no unix port or image: only the driver and queue sources.
   stepTests =
     pkgs.runCommandCC "check-netnative-step-tests"
@@ -1071,6 +1118,7 @@ in
     apTests
     ipconfigTests
     scanTests
+    scanServiceTests
     stepTests
     tcpConnectTests
     tcpTxTests
