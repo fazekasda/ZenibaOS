@@ -54,6 +54,12 @@
 #            the pinned CYW43 headers and lwIP core with a fake driver and
 #            lock, sanitized and plain, an Arm compile and mutants of ap.c
 #            that must fail.
+# ipconfigTests: firmware/net/ipconfig.c (N48) with station.c and
+#            resolver.c over the pinned CYW43 headers and the lwIP core
+#            with the N23 flush patch: DHCP to static and back, checks
+#            before any change, the resolver across the epoch change, a
+#            differential of the checks, an Arm compile and mutants of
+#            ipconfig.c and station.c that must fail.
 # scanTests: firmware/net/scan.c (N25), the SET05 scan table plus the
 #            BSSID projection: its own harness, the unchanged SET05
 #            host_scan.c, a differential against the SET05 table, an Arm
@@ -572,6 +578,41 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no image and no unix port. 11 cases in the sanitized run, 3
+  # builds and 15 mutants.
+  ipconfigTests =
+    pkgs.runCommandCC "check-netnative-ipconfig-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./patches/lwip-dns-flush.patch
+            ./test/ipconfig
+            ./test/station/include
+          ];
+        };
+      }
+      ''
+        status=0
+        ARM_CC=arm-none-eabi-gcc bash "$src/experiment/netnative/test/ipconfig/run.sh" \
+          "$src/firmware/net" ${cyw43Src} ${lwipSrc} \
+          "$src/experiment/netnative/patches/lwip-dns-flush.patch" \
+          "$TMPDIR/ipconfig" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 29
+        grep -qx 'ipconfig host tests: ok' test-log
+        grep -q '^     differential: 400000 configurations, 400000 agree, 0 differ;' test-log
+        grep -qx 'ok   build sanitized (status 0)' test-log
+        grep -qx 'ok   build plain (status 0)' test-log
+        grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 15
+        grep -qx 'ipconfig harness: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   scanTests =
     pkgs.runCommandCC "check-netnative-scan-tests"
       {
@@ -902,6 +943,7 @@ in
     resolverTests
     stationTests
     apTests
+    ipconfigTests
     scanTests
     stepTests
     tcpConnectTests
