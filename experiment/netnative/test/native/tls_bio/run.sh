@@ -44,6 +44,14 @@ mutants=(
   "partial records in both directions|s/^    return (int)written;/    return (int)len;/"
   "transport failures, EOF and close_notify|/^int zn_tls_bio_send/,/^}/s/^        st = zn_tcp_rx_info(bio->rx, \&bio->identity, \&info);/        st = ZN_STATUS_OK; info.status = ZN_STATUS_IO;/"
   "transport failures, EOF and close_notify|s/^        bio->eof = ZN_TLS_BIO_EOF_TRANSPORT;/        (void)0;/"
+  "same-argument write retry and no duplicate bytes|/^static zn_status_t enter/,/^}/s/if (bio->hold != ZN_TLS_BIO_OP_NONE \&\& bio->hold != op) {/if (0) {/"
+  "WANT direction changes during the handshake|s/        bio->hold = (op == ZN_TLS_BIO_OP_WRITE || bio->want == ZN_TLS_BIO_WANT_WRITE)/        bio->hold = (op == ZN_TLS_BIO_OP_WRITE)/"
+  "close_notify is sent once and never consumed by a write|s/^    if (bio->closing == 2)/    if (0)/"
+  "close_notify is sent once and never consumed by a write|s/^    if (bio->hold == ZN_TLS_BIO_OP_NONE \&\& !mbedtls_ssl_is_handshake_over(bio->ssl))/    if (0)/"
+  "close_notify is sent once and never consumed by a write|/^zn_status_t zn_tls_bio_write/,/^}/s/^    if (bio->closing)/    if (0)/"
+  "close_notify is sent once and never consumed by a write|/^zn_status_t zn_tls_bio_write/,/^}/s/^        bio->hold = ZN_TLS_BIO_OP_NONE;/        (void)0;/"
+  "a HelloRequest read while a write waits sends nothing|s/^    bio->quiet = other;/    bio->quiet = 0;/"
+  "a HelloRequest read while a write waits sends nothing|s/^        bio->want = saved_want;\$/        (void)saved_want;/"
 )
 
 mkdir -p "$work"
@@ -92,7 +100,7 @@ wraps+=,--wrap=mbedtls_ssl_write,--wrap=mbedtls_ssl_read
 common=(-std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter
         -Wno-address -Wno-format-truncation
         -DMBEDTLS_CONFIG_FILE='"mbedtls_config_port.h"'
-        -I "$here/shim" -I "$mpy" -I "$mpy/ports/rp2/mbedtls" -I "$mbed/include"
+        -I "$here/shim" -I "$mpy" -I "$mpy/ports/rp2/mbedtls" -I "$mbed/include" -I "$mbed/library"
         -I "$opts" -I "$net" -I "$lwip/src/include")
 
 build() { # name, tls_bio.c, mbedtls library, extra flags...

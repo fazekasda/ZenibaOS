@@ -45,6 +45,8 @@
 #include "lwip/tcp.h"
 #include "lwip/timeouts.h"
 
+#define MBEDTLS_ALLOW_PRIVATE_ACCESS
+#include "ssl_misc.h" /* test only: srv_hello_request */
 #include "mbedtls/cipher.h"
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
@@ -848,7 +850,7 @@ static bool exchange(uint32_t n, uint32_t chunk_seed, uint32_t *blocks_seen) {
             if (r == 0)
                 return false;
             cgot_len += r;
-        } else if (st != ZN_STATUS_WOULD_BLOCK) {
+        } else if (st != ZN_STATUS_WOULD_BLOCK && st != ZN_STATUS_BUSY) {
             printf("     read status %d tls %d\n", (int)st, bio.tls_err);
             return false;
         }
@@ -856,6 +858,7 @@ static bool exchange(uint32_t n, uint32_t chunk_seed, uint32_t *blocks_seen) {
         tick();
     }
     if (cgot_len != n || off != n) {
+        printf("     want %d hold %d pending %d plen %zu wblocks %u rblocks %u refused %u\n", bio.want, bio.hold, bio.pending, bio.pending_len, bio.write_blocks, bio.read_blocks, bio.refused);
         printf("     exchange: off %zu got %zu of %u, srv got %zu broken %d ret %d echo %zu in %zu\n", off, cgot_len, n, srv.got_len, srv.broken, srv.last_ret, srv.echo_len, srv.in_len);
         { struct tcp_pcb *cp = __real_zn_tcp_rx_pcb(&rx, &cid); printf("     client pcb %p state %d sndbuf %u queuelen %u unsent %p unacked %p wire %u srvpcb %p srvstate %d rcvwnd %u\n", (void *)cp, cp ? (int)cp->state : -1, cp ? tcp_sndbuf(cp) : 0, cp ? cp->snd_queuelen : 0, cp ? (void *)cp->unsent : NULL, cp ? (void *)cp->unacked : NULL, wire_count, (void *)srv.pcb, srv.pcb ? (int)srv.pcb->state : -1, srv.pcb ? srv.pcb->rcv_wnd : 0); }
         return false;
@@ -985,9 +988,21 @@ static void case_want(void) {
     size_t n = 7;
     CHECK(c_read(buf, sizeof buf, &n) == ZN_STATUS_WOULD_BLOCK && n == 0);
     CHECK(bio.want == ZN_TLS_BIO_WANT_WRITE);
-    /* Now it leaves; with no answer yet a write waits to read. */
-    const char hello[] = "hello over tls";
+    /* The read holds the context while the ClientHello waits in Mbed TLS:
+     * every other operation is BUSY, calls nothing and keeps want. */
+    uint32_t calls0 = ssl_calls, refused0 = bio.refused;
     size_t w = 9;
+    const char hello[] = "hello over tls";
+    CHECK(c_write(hello, sizeof hello, &w) == ZN_STATUS_BUSY && w == 0);
+    CHECK(c_handshake() == ZN_STATUS_BUSY);
+    CHECK(c_close_notify() == ZN_STATUS_BUSY);
+    CHECK(ssl_calls == calls0 && bio.refused == refused0 + 3);
+    CHECK(bio.want == ZN_TLS_BIO_WANT_WRITE && bio.hold == ZN_TLS_BIO_OP_READ);
+    /* The read again: the ClientHello leaves, then it waits to read and
+     * holds nothing. */
+    CHECK(c_read(buf, sizeof buf, &n) == ZN_STATUS_WOULD_BLOCK && n == 0);
+    CHECK(bio.want == ZN_TLS_BIO_WANT_READ && bio.hold == ZN_TLS_BIO_OP_NONE);
+    /* With no answer yet a write waits to read. */
     CHECK(c_write(hello, sizeof hello, &w) == ZN_STATUS_WOULD_BLOCK && w == 0);
     CHECK(bio.want == ZN_TLS_BIO_WANT_READ);
     CHECK(bio.pending == 1);
@@ -1042,11 +1057,24 @@ static void case_retry(void) {
     CHECK(c_write(a, 2000, &w) == ZN_STATUS_BUSY);
     CHECK(c_write(a + 1, 1500, &w) == ZN_STATUS_BUSY);
     CHECK(ssl_calls == calls && bio.refused == 4);
-    /* Reads are allowed while the write waits. */
+    /* A handshake or close_notify would let Mbed TLS flush the record in
+     * place of its own output: BUSY. A read runs, with sends refused. */
+    CHECK(c_handshake() == ZN_STATUS_BUSY);
+    CHECK(c_close_notify() == ZN_STATUS_BUSY);
+    CHECK(ssl_calls == calls && bio.refused == 6);
+    CHECK(bio.pending == 1 && bio.want == ZN_TLS_BIO_WANT_WRITE);
     size_t n = 1;
-    uint8_t rb[8];
+    uint8_t rb[16];
     CHECK(c_read(rb, sizeof rb, &n) == ZN_STATUS_WOULD_BLOCK && n == 0);
-    CHECK(bio.pending == 1);
+    CHECK(bio.want == ZN_TLS_BIO_WANT_READ && bio.hold == ZN_TLS_BIO_OP_WRITE);
+    /* Peer bytes arrive while the write waits: the read returns them. */
+    memcpy(srv.echo, "peer bytes", 10);
+    srv.echo_len = 10;
+    srv_step();
+    tick();
+    tick();
+    CHECK(c_read(rb, sizeof rb, &n) == ZN_STATUS_OK && n == 10 && memcmp(rb, "peer bytes", 10) == 0);
+    CHECK(bio.hold == ZN_TLS_BIO_OP_WRITE && bio.pending == 1 && bio.quiet_sends == 0);
     /* The same arguments finish the write. */
     CHECK(c_write(a, 1500, &w) == ZN_STATUS_OK && w == 1500 && bio.pending == 0);
     /* Real backpressure: the peer stops reading and N32's buffer fills. */
@@ -1307,6 +1335,139 @@ static void case_transport(void) {
     finish();
 }
 
+static void case_close(void) {
+    start("close_notify is sent once and never consumed by a write");
+    CHECK(open_tls(14) == 0);
+    /* Before the handshake Mbed TLS would send nothing: refused. */
+    uint32_t calls = ssl_calls;
+    CHECK(c_close_notify() == ZN_STATUS_INVALID && ssl_calls == calls);
+    CHECK(handshake() == ZN_STATUS_OK);
+
+    /* A blocked write, then close_notify: BUSY until the write finished,
+     * so the record is not flushed in place of the alert. */
+    static uint8_t a[1500];
+    for (unsigned i = 0; i < sizeof a; i++)
+        a[i] = pattern(i);
+    force_tx_block = 1;
+    size_t w = 0;
+    CHECK(c_write(a, sizeof a, &w) == ZN_STATUS_WOULD_BLOCK);
+    CHECK(c_close_notify() == ZN_STATUS_BUSY && bio.closing == 0);
+    CHECK(c_write(a, sizeof a, &w) == ZN_STATUS_OK && w == sizeof a);
+
+    /* The alert itself blocks: the close holds the context. */
+    force_tx_block = 1;
+    CHECK(c_close_notify() == ZN_STATUS_WOULD_BLOCK);
+    CHECK(bio.want == ZN_TLS_BIO_WANT_WRITE && bio.hold == ZN_TLS_BIO_OP_CLOSE);
+    uint8_t rb[8];
+    size_t n = 0;
+    CHECK(c_read(rb, sizeof rb, &n) == ZN_STATUS_WOULD_BLOCK && bio.hold == ZN_TLS_BIO_OP_CLOSE);
+    calls = ssl_calls;
+    CHECK(c_handshake() == ZN_STATUS_BUSY);
+    CHECK(c_write(a, sizeof a, &w) == ZN_STATUS_CLOSED && w == 0);
+    CHECK(ssl_calls == calls);
+    /* The retry flushes the alert built before; later calls send nothing. */
+    CHECK(c_close_notify() == ZN_STATUS_OK && bio.closing == 2);
+    uint32_t out = bio.bytes_out;
+    calls = ssl_calls;
+    CHECK(c_close_notify() == ZN_STATUS_OK && ssl_calls == calls && bio.bytes_out == out);
+    CHECK(c_write(a, 1, &w) == ZN_STATUS_CLOSED && ssl_calls == calls);
+    for (int guard = 0; guard < 8000 && !srv.closed_notify; guard++) {
+        srv_step();
+        tick();
+    }
+    /* The peer read the 1500 bytes once, then exactly the alert. */
+    CHECK(srv.closed_notify && !srv.broken);
+    CHECK(srv.got_len == sizeof a && memcmp(srv.got, a, sizeof a) == 0);
+    CHECK(srv.in_len == 0);
+    /* The peer answers with its own close_notify; reads still work. */
+    srv.closed_notify = false;
+    srv_close_notify();
+    zn_status_t st = ZN_STATUS_WOULD_BLOCK;
+    for (int guard = 0; guard < 100 && st == ZN_STATUS_WOULD_BLOCK; guard++) {
+        st = c_read(rb, sizeof rb, &n);
+        tick();
+    }
+    CHECK(st == ZN_STATUS_OK && n == 0 && bio.eof == ZN_TLS_BIO_EOF_NOTIFY);
+    CHECK(lock_rules());
+    close_stream();
+    drain();
+    CHECK(no_leak());
+    finish();
+}
+
+/* The peer sends a TLS 1.2 HelloRequest record. The pinned configuration
+ * has no renegotiation, so the test writes the record through Mbed TLS's
+ * internal record layer (test only; tls_bio.c uses no internals). */
+static void srv_hello_request(void) {
+    int old = side;
+    side = SIDE_SERVER;
+    srv.ssl.out_msgtype = MBEDTLS_SSL_MSG_HANDSHAKE;
+    srv.ssl.out_msglen = 4;
+    srv.ssl.out_msg[0] = MBEDTLS_SSL_HS_HELLO_REQUEST;
+    srv.ssl.out_msg[1] = srv.ssl.out_msg[2] = srv.ssl.out_msg[3] = 0;
+    int r = mbedtls_ssl_write_record(&srv.ssl, 1);
+    for (int guard = 0; guard < 100 && r == MBEDTLS_ERR_SSL_WANT_WRITE; guard++) {
+        tick();
+        r = mbedtls_ssl_flush_output(&srv.ssl);
+    }
+    if (r != 0) {
+        srv.broken = true;
+        srv.last_ret = r;
+    }
+    side = old;
+}
+
+static void case_hello_request(void) {
+    start("a HelloRequest read while a write waits sends nothing");
+    CHECK(open_tls(13) == 0);
+    CHECK(handshake() == ZN_STATUS_OK);
+    /* Without a held operation the read answers with the warning alert. */
+    srv_hello_request();
+    CHECK(!srv.broken);
+    tick();
+    uint32_t out = bio.bytes_out;
+    uint8_t rb[16];
+    size_t n = 0;
+    CHECK(c_read(rb, sizeof rb, &n) == ZN_STATUS_WOULD_BLOCK);
+    CHECK(bio.bytes_out > out && bio.quiet_sends == 0);
+    srv_step();
+    tick();
+    /* Now a write waits with its record built. */
+    static uint8_t a[1000];
+    for (unsigned i = 0; i < sizeof a; i++)
+        a[i] = pattern(i);
+    force_tx_block = 1;
+    size_t w = 0;
+    CHECK(c_write(a, sizeof a, &w) == ZN_STATUS_WOULD_BLOCK && bio.hold == ZN_TLS_BIO_OP_WRITE);
+    srv_hello_request();
+    CHECK(!srv.broken);
+    tick();
+    /* The read would flush the record in place of its alert: it sends
+     * nothing and returns BUSY, the write keeps its direction. */
+    out = bio.bytes_out;
+    CHECK(c_read(rb, sizeof rb, &n) == ZN_STATUS_BUSY && n == 0);
+    CHECK(bio.quiet_sends == 1 && bio.bytes_out == out);
+    CHECK(bio.want == ZN_TLS_BIO_WANT_WRITE && bio.hold == ZN_TLS_BIO_OP_WRITE);
+    /* The write finishes with exactly its bytes. */
+    CHECK(c_write(a, sizeof a, &w) == ZN_STATUS_OK && w == sizeof a);
+    CHECK(bio.hold == ZN_TLS_BIO_OP_NONE && bio.pending == 0);
+    for (int guard = 0; guard < 200 && srv.got_len < sizeof a; guard++) {
+        CHECK(c_read(rb, sizeof rb, &n) == ZN_STATUS_WOULD_BLOCK);
+        srv_step();
+        tick();
+    }
+    for (int guard = 0; guard < 50; guard++) {
+        srv_step();
+        tick();
+    }
+    CHECK(!srv.broken && srv.got_len == sizeof a && memcmp(srv.got, a, sizeof a) == 0);
+    CHECK(bio.failed == ZN_STATUS_OK && lock_rules());
+    close_stream();
+    drain();
+    CHECK(no_leak());
+    finish();
+}
+
 static void case_random(void) {
     start("random splits, blocks and lengths");
     uint32_t total = 0, blocks = 0;
@@ -1348,6 +1509,8 @@ int main(void) {
     case_lwip_alloc();
     case_tls_alloc();
     case_transport();
+    case_close();
+    case_hello_request();
     case_random();
     drain();
     if (failures != 0) {

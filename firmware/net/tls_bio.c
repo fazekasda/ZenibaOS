@@ -68,6 +68,11 @@ int zn_tls_bio_send(void *ctx, const unsigned char *buf, size_t len) {
             bio->refused++;
         return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
     }
+    if (bio->quiet) {
+        // A read beside a held operation must not flush or add output.
+        bio->quiet_sends++;
+        return MBEDTLS_ERR_SSL_WANT_WRITE;
+    }
     if (bio->transport != ZN_STATUS_OK)
         return MBEDTLS_ERR_NET_CONN_RESET;
     // N32 takes at most 0xffff bytes per call anyway.
@@ -162,27 +167,50 @@ static zn_status_t map_error(zn_tls_bio_t *bio, int ret) {
     bio->pending = 0;
     bio->pending_buf = NULL;
     bio->pending_len = 0;
+    bio->hold = ZN_TLS_BIO_OP_NONE;
     return st;
 }
 
-// Starts a call: INVALID or the kept fatal status, else OK.
-static zn_status_t enter(zn_tls_bio_t *bio) {
+
+// Starts a call of operation op: the kept fatal status, BUSY while another
+// operation holds the context, else OK. BUSY leaves want unchanged.
+static zn_status_t enter(zn_tls_bio_t *bio, uint8_t op) {
     if (bio->failed != ZN_STATUS_OK)
         return bio->failed;
+    if (bio->hold != ZN_TLS_BIO_OP_NONE && bio->hold != op) {
+        bio->refused++;
+        return ZN_STATUS_BUSY;
+    }
     bio->want = ZN_TLS_BIO_WANT_NONE;
     bio->in_call = 1;
     return ZN_STATUS_OK;
 }
 
+// Ends a call of op with Mbed TLS result ret (below zero). An operation
+// holds the context while Mbed TLS may keep output it has not flushed
+// (WANT_WRITE), and a write holds it on any WANT (its record may be built).
+static zn_status_t leave_error(zn_tls_bio_t *bio, uint8_t op, int ret) {
+    zn_status_t st = map_error(bio, ret);
+    if (st == ZN_STATUS_WOULD_BLOCK)
+        bio->hold = (op == ZN_TLS_BIO_OP_WRITE || bio->want == ZN_TLS_BIO_WANT_WRITE)
+                        ? op
+                        : ZN_TLS_BIO_OP_NONE;
+    return st;
+}
+
 zn_status_t zn_tls_bio_handshake(zn_tls_bio_t *bio) {
     if (bio == NULL)
         return ZN_STATUS_INVALID;
-    zn_status_t st = enter(bio);
+    zn_status_t st = enter(bio, ZN_TLS_BIO_OP_HANDSHAKE);
     if (st != ZN_STATUS_OK)
         return st;
     int ret = mbedtls_ssl_handshake(bio->ssl);
     bio->in_call = 0;
-    return ret == 0 ? ZN_STATUS_OK : map_error(bio, ret);
+    if (ret == 0) {
+        bio->hold = ZN_TLS_BIO_OP_NONE;
+        return ZN_STATUS_OK;
+    }
+    return leave_error(bio, ZN_TLS_BIO_OP_HANDSHAKE, ret);
 }
 
 zn_status_t zn_tls_bio_write(zn_tls_bio_t *bio, const void *buf, size_t len, size_t *written) {
@@ -192,11 +220,13 @@ zn_status_t zn_tls_bio_write(zn_tls_bio_t *bio, const void *buf, size_t len, siz
         return ZN_STATUS_INVALID;
     if (bio->failed != ZN_STATUS_OK)
         return bio->failed;
+    if (bio->closing)
+        return ZN_STATUS_CLOSED;
     if (bio->pending && (buf != bio->pending_buf || len != bio->pending_len)) {
         bio->refused++;
         return ZN_STATUS_BUSY;
     }
-    zn_status_t st = enter(bio);
+    zn_status_t st = enter(bio, ZN_TLS_BIO_OP_WRITE);
     if (st != ZN_STATUS_OK)
         return st;
     int ret = mbedtls_ssl_write(bio->ssl, buf, len);
@@ -205,10 +235,11 @@ zn_status_t zn_tls_bio_write(zn_tls_bio_t *bio, const void *buf, size_t len, siz
         bio->pending = 0;
         bio->pending_buf = NULL;
         bio->pending_len = 0;
+        bio->hold = ZN_TLS_BIO_OP_NONE;
         *written = (size_t)ret;
         return ZN_STATUS_OK;
     }
-    st = map_error(bio, ret);
+    st = leave_error(bio, ZN_TLS_BIO_OP_WRITE, ret);
     if (st == ZN_STATUS_WOULD_BLOCK) {
         bio->pending = 1;
         bio->pending_buf = buf;
@@ -222,30 +253,62 @@ zn_status_t zn_tls_bio_read(zn_tls_bio_t *bio, void *buf, size_t len, size_t *n)
         *n = 0;
     if (bio == NULL || n == NULL || (buf == NULL && len > 0))
         return ZN_STATUS_INVALID;
-    zn_status_t st = enter(bio);
-    if (st != ZN_STATUS_OK)
-        return st;
+    if (bio->failed != ZN_STATUS_OK)
+        return bio->failed;
+    // Another operation holds the context: read anyway, so a peer that waits
+    // for us to read cannot deadlock the holder, but refuse every send.
+    uint8_t other = bio->hold != ZN_TLS_BIO_OP_NONE && bio->hold != ZN_TLS_BIO_OP_READ;
+    uint8_t saved_want = bio->want;
+    bio->in_call = 1;
+    bio->want = ZN_TLS_BIO_WANT_NONE;
+    bio->quiet = other;
     int ret = mbedtls_ssl_read(bio->ssl, buf, len);
+    bio->quiet = 0;
     bio->in_call = 0;
-    if (ret >= 0) {
-        *n = (size_t)ret;
-        return ZN_STATUS_OK;
-    }
-    if (ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+    if (ret >= 0 || ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+        if (!other)
+            bio->hold = ZN_TLS_BIO_OP_NONE;
+        bio->want = saved_want;
+        if (ret >= 0) {
+            *n = (size_t)ret;
+            return ZN_STATUS_OK;
+        }
         if (bio->eof == ZN_TLS_BIO_EOF_NONE)
             bio->eof = ZN_TLS_BIO_EOF_NOTIFY;
         return ZN_STATUS_OK; // EOF, as modtls
     }
-    return map_error(bio, ret);
+    if (other && (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE)) {
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ) {
+            bio->want = ZN_TLS_BIO_WANT_READ;
+            return ZN_STATUS_WOULD_BLOCK; // the holder keeps the context
+        }
+        // The read needs to send: the holder must finish first.
+        bio->want = saved_want;
+        bio->refused++;
+        return ZN_STATUS_BUSY;
+    }
+    return leave_error(bio, ZN_TLS_BIO_OP_READ, ret);
 }
 
 zn_status_t zn_tls_bio_close_notify(zn_tls_bio_t *bio) {
     if (bio == NULL)
         return ZN_STATUS_INVALID;
-    zn_status_t st = enter(bio);
+    if (bio->failed != ZN_STATUS_OK)
+        return bio->failed;
+    if (bio->closing == 2)
+        return ZN_STATUS_OK; // the alert was handed over once already
+    if (bio->hold == ZN_TLS_BIO_OP_NONE && !mbedtls_ssl_is_handshake_over(bio->ssl))
+        return ZN_STATUS_INVALID; // Mbed TLS would send nothing and return 0
+    zn_status_t st = enter(bio, ZN_TLS_BIO_OP_CLOSE);
     if (st != ZN_STATUS_OK)
         return st;
+    bio->closing = 1;
     int ret = mbedtls_ssl_close_notify(bio->ssl);
     bio->in_call = 0;
-    return ret == 0 ? ZN_STATUS_OK : map_error(bio, ret);
+    if (ret == 0) {
+        bio->hold = ZN_TLS_BIO_OP_NONE;
+        bio->closing = 2;
+        return ZN_STATUS_OK;
+    }
+    return leave_error(bio, ZN_TLS_BIO_OP_CLOSE, ret);
 }

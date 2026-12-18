@@ -44,7 +44,10 @@
 //                differ from the call: a read can wait to write (handshake
 //                output not yet flushed), a write can wait to read (the
 //                handshake is not over).
-//   BUSY         a write is pending and this call named other arguments.
+//   BUSY         another operation holds the context (see "One operation
+//                at a time"), or a pending write was called with other
+//                arguments. Nothing is called and bio->want keeps the
+//                direction the holding operation waits for.
 //   NO_SPACE     Mbed TLS could not allocate. Fatal. Some allocation
 //                failures the pinned Mbed TLS absorbs inside the
 //                handshake; the handshake then ends on the peer's fatal
@@ -55,7 +58,8 @@
 //                CONN_EOF) or the identity was released. Fatal.
 //   IO           any other Mbed TLS error (bio->tls_err keeps the code for
 //                N36 to map, for example to ERR_TLS). Fatal.
-//   INVALID      a NULL argument. Changes nothing.
+//   INVALID      a NULL argument, or close_notify before the handshake
+//                finished (Mbed TLS would send nothing). Changes nothing.
 //
 // After a fatal result every later call returns the same status at once and
 // calls no Mbed TLS function, as modtls keeps last_error. The caller frees
@@ -72,6 +76,44 @@
 // configuration); the caller advances by it and writes the rest. A write of
 // length 0 calls Mbed TLS like any other, which may flush or run the
 // handshake.
+//
+// One operation at a time. Mbed TLS has one output buffer per context. A
+// call that returns WANT_WRITE may leave a record in it, and the next call
+// of any kind flushes that record first and then acts as if its own work
+// were done: mbedtls_ssl_write reports its length, and the alert path
+// (close_notify, or the no_renegotiation warning a read sends for a
+// HelloRequest) returns after the flush without sending the alert. So an
+// operation that returns WOULD_BLOCK with ZN_TLS_BIO_WANT_WRITE, and a
+// write that returns WOULD_BLOCK in either direction, holds the context in
+// bio->hold. Until that operation is called again and returns something
+// other than WOULD_BLOCK, every other operation except a read returns BUSY
+// without calling Mbed TLS. A read waiting for input (WANT_READ) holds
+// nothing: the output buffer is empty then.
+//
+// Reads beside a holder. A read still runs while another operation holds
+// the context, so a peer that waits for us to read cannot stall the
+// holder, but its send callback refuses every send (WANT_WRITE, counted in
+// quiet_sends) and nothing in the output buffer moves. If the read returns
+// data or EOF, that is the result. If it waits for input it returns
+// WOULD_BLOCK with want READ and the holder keeps bio->hold. If it needed
+// to send (the no_renegotiation warning for a HelloRequest, or handshake
+// output) it returns BUSY with want restored to the holder's direction:
+// call the holder first. Mbed TLS has consumed the HelloRequest by then,
+// so its warning alert is never sent; the pinned Mbed TLS skips it the same
+// way whenever output is pending. While bio->hold names another operation
+// the caller waits for both the holder's direction and the read's.
+//
+// Closing. zn_tls_bio_close_notify hands exactly one close_notify alert to
+// N32: a WOULD_BLOCK result is retried with the same call, which flushes
+// the alert already built, and once it returned OK further calls return OK
+// without calling Mbed TLS. After the first close_notify call a write
+// returns CLOSED. Reads stay allowed, to see the peer's close_notify.
+//
+// Truncation. A transport EOF after the handshake is read as EOF with
+// bio->eof ZN_TLS_BIO_EOF_TRANSPORT, not as an error, because V1 does the
+// same. A body whose length the reader does not know can be cut short by
+// an attacker that sends a FIN; N36 and N40 decide whether that EOF is
+// acceptable.
 //
 // Partial records. The receive callback returns what N31 holds, up to the
 // length Mbed TLS asks for; Mbed TLS keeps a partial record in its input
@@ -108,6 +150,13 @@
 #define ZN_TLS_BIO_EOF_NOTIFY    1u // the peer's close_notify
 #define ZN_TLS_BIO_EOF_TRANSPORT 2u // N31 reported EOF (FIN) first
 
+// bio->hold: the operation that must be called again first.
+#define ZN_TLS_BIO_OP_NONE      0u
+#define ZN_TLS_BIO_OP_HANDSHAKE 1u
+#define ZN_TLS_BIO_OP_WRITE     2u
+#define ZN_TLS_BIO_OP_READ      3u
+#define ZN_TLS_BIO_OP_CLOSE     4u
+
 // The port lock. lock and unlock must not be NULL.
 typedef struct {
     void (*lock)(void *ctx);
@@ -129,6 +178,10 @@ typedef struct {
     uint8_t locked;         // the port lock is held by a callback
     uint8_t pending;        // a write returned WOULD_BLOCK
     uint8_t eof;            // ZN_TLS_BIO_EOF_*
+    uint8_t hold;           // ZN_TLS_BIO_OP_* that must finish first
+    uint8_t closing;        // 1: close_notify started, 2: alert handed to N32
+    uint8_t quiet;          // a read runs while another operation holds: no send
+    uint32_t quiet_sends;   // sends refused inside such a read
     const void *pending_buf;
     size_t pending_len;
     // Counts.
