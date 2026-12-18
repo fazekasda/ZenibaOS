@@ -195,6 +195,23 @@ in
     modules = trustModules;
     userModules = "$PWD/experiment/netnative/test/trust/usermod";
   };
+  # N14: the znet base module with the runtime tables it calls.
+  netznet = mkPort {
+    name = "netznet";
+    variant = ./netnative/test/native/modznet/unix-variant;
+    modules = fs.unions [
+      ./netnative/test/native/modznet/usermod
+      ../firmware/net/net_abi.h
+      ../firmware/runtime/modznet.c
+      ../firmware/runtime/modznet.h
+      ../firmware/runtime/zeniba_ipc_py.h
+      ../firmware/runtime/zeniba_net_ops.c
+      ../firmware/runtime/zeniba_net_ops.h
+      ../firmware/runtime/zeniba_ops.c
+      ../firmware/runtime/zeniba_ops.h
+    ];
+    userModules = "$PWD/experiment/netnative/test/native/modznet/usermod";
+  };
   shell = mkPort {
     name = "shell";
     variant = ./launcher/test/unix-variant;
