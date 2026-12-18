@@ -28,8 +28,11 @@
 //!    automatic retries are suppressed ([`Mode::retries_suppressed`]). A scan
 //!    that runs or drains is reset ([`Action::ResetScan`]) and the switch
 //!    waits for [`Event::ScanIdle`] up to [`SCAN_DRAIN_MS`]. If the scan does
-//!    not drain, the switch aborts with [`Abort::ScanStalled`] and nothing has
-//!    changed: the old mode resumes. A scan is never started over a drain.
+//!    not drain, an ordinary request aborts with [`Abort::ScanStalled`] and
+//!    nothing has changed: the old mode resumes. A release, owner stop or VM
+//!    reset has already removed the claim, so it does not abort: at the
+//!    deadline it goes on with the teardown, which has its own deadlines and
+//!    reboot. A scan is never started over a drain.
 //! 3. **Commit.** The claim is checked again, with the Settings and write
 //!    state ([`Claims::commit`]). A grant released meanwhile, a new trial or
 //!    a write abort the switch, still untouched. Only after this point is the
@@ -861,7 +864,13 @@ impl Mode {
             return Action::None;
         }
         let action = match sw.step {
-            Step::Pause => self.abort(Abort::ScanStalled),
+            // An ordinary request aborts untouched. A release or a forced
+            // stop already took the claim or has system priority: the link
+            // is torn down anyway, the scan was reset and cannot hold it.
+            Step::Pause => match sw.kind {
+                Kind::Request(_) => self.abort(Abort::ScanStalled),
+                Kind::Release(_) | Kind::Forced => self.advance(now),
+            },
             Step::Retire | Step::Stop | Step::Clear => self.reboot(),
             Step::Start => self.setup_failed(now, LINK_CAUSE_TIMEOUT),
             Step::Reboot => Action::None,
@@ -920,8 +929,9 @@ impl Mode {
                 let mine = matches!(sw.kind, Kind::Request(g) if g.owner == rel.grant.owner);
                 if !mine {
                     Action::None
-                } else if sw.step == Step::Pause {
-                    // Not committed: nothing to restore.
+                } else if sw.step == Step::Pause && !rel.configured {
+                    // Not committed and nothing changed before: nothing to
+                    // restore.
                     self.abort(Abort::Authority(ClaimError::Stale))
                 } else {
                     // Committed: the switch becomes the release.
@@ -931,7 +941,13 @@ impl Mode {
                         s.saved = probe.saved;
                         s.rolling = true;
                     }
-                    self.redirect(now)
+                    // A paused switch keeps waiting for the drain, up to its
+                    // deadline; then the release runs (see `tick`).
+                    if sw.step == Step::Pause {
+                        Action::None
+                    } else {
+                        self.redirect(now)
+                    }
                 }
             }
             None => {
@@ -2348,6 +2364,137 @@ mod tests {
         w.pump(a);
         assert!(w.rebooted);
         assert_eq!(w.report().outcome, Outcome::Reboot);
+    }
+
+    // ---- committed teardown behind a stalled scan ------------------------
+
+    /// A hotspot whose owner is gone, with a scan that never drains.
+    fn stalled_release(entry: u8, saved: bool) -> World {
+        let mut w = World::on_hotspot();
+        w.probe.saved = saved;
+        w.probe.scan_busy = true;
+        w.scan_stalls = true;
+        let a = match entry {
+            0 => w.mode.release(w.now, &w.probe, &mut w.claims, APP).unwrap(),
+            1 => w.mode.owner_stopped(w.now, &w.probe, &mut w.claims, APP),
+            _ => w.mode.reset(w.now, &w.probe, &mut w.claims),
+        };
+        assert_eq!(a, Action::ResetScan, "entry {entry}");
+        w.pump(a);
+        w
+    }
+
+    #[test]
+    fn stalled_scan_does_not_orphan_the_hotspot_of_a_released_claim() {
+        for entry in 0..3 {
+            for saved in [true, false] {
+                let mut w = stalled_release(entry, saved);
+                // The claim is gone and the AP still up: the pause is open.
+                assert!(w.claims.holder().is_none());
+                assert!(w.ap);
+                assert!(!w.mode.admitting());
+                w.advance(SCAN_DRAIN_MS - 1);
+                assert!(w.ap && w.mode.take_report().is_none(), "entry {entry}");
+                w.advance(1);
+                let r = w.report();
+                let mode = if saved {
+                    LINK_MODE_STATION
+                } else {
+                    LINK_MODE_OFF
+                };
+                assert_eq!(r.outcome, Outcome::Ready, "entry {entry} saved {saved}");
+                assert_eq!(r.mode, mode);
+                assert!(!w.ap && w.claims.holder().is_none());
+                assert_eq!(w.sta, saved);
+                assert_eq!(
+                    w.log,
+                    [
+                        "reset_scan",
+                        "retire",
+                        "stop_ap",
+                        "clear",
+                        if saved { "start_station" } else { "clear" },
+                    ][..if saved { 5 } else { 4 }]
+                );
+                assert!(!w.rebooted);
+                w.quiet();
+            }
+        }
+    }
+
+    #[test]
+    fn released_claim_continues_when_the_scan_drains_in_time() {
+        for entry in 0..3 {
+            let mut w = stalled_release(entry, true);
+            w.advance(SCAN_DRAIN_MS - 1);
+            w.probe.scan_busy = false;
+            w.send(Event::ScanIdle);
+            assert_eq!(w.report().mode, LINK_MODE_STATION, "entry {entry}");
+            assert!(!w.ap && w.sta && w.claims.holder().is_none());
+        }
+    }
+
+    #[test]
+    fn a_released_teardown_that_then_fails_reboots_by_its_deadline() {
+        for entry in 0..3 {
+            let mut w = stalled_release(entry, true);
+            w.stop_fails = true;
+            w.advance(SCAN_DRAIN_MS);
+            assert!(w.rebooted, "entry {entry}");
+            assert_eq!(w.report().outcome, Outcome::Reboot);
+        }
+    }
+
+    #[test]
+    fn owner_stop_of_a_paused_request_on_a_changed_radio_still_releases_it() {
+        // The claim changed the radio earlier (a hotspot), then asks for the
+        // station behind a scan that never drains, and its owner stops.
+        for entry in 0..3 {
+            let mut w = World::on_hotspot();
+            w.probe.scan_busy = true;
+            w.scan_stalls = true;
+            w.switch(Target::Station).unwrap();
+            assert_eq!(w.log, ["reset_scan"]);
+            let a = match entry {
+                0 => w.mode.release(w.now, &w.probe, &mut w.claims, APP).unwrap(),
+                1 => w.mode.owner_stopped(w.now, &w.probe, &mut w.claims, APP),
+                _ => w.mode.reset(w.now, &w.probe, &mut w.claims),
+            };
+            assert_eq!(a, Action::None);
+            assert!(w.claims.holder().is_none() && w.ap);
+            w.advance(SCAN_DRAIN_MS);
+            let r = w.report();
+            assert_eq!(
+                (r.outcome, r.mode),
+                (Outcome::Ready, LINK_MODE_STATION),
+                "entry {entry}"
+            );
+            assert!(!w.ap && w.sta, "entry {entry}");
+        }
+    }
+
+    #[test]
+    fn ordinary_request_still_aborts_on_a_stalled_scan_and_keeps_its_claim() {
+        let mut w = World::on_hotspot();
+        w.probe.scan_busy = true;
+        w.scan_stalls = true;
+        w.switch(Target::Station).unwrap();
+        w.advance(SCAN_DRAIN_MS);
+        assert_eq!(w.report().outcome, Outcome::Aborted(Abort::ScanStalled));
+        assert!(w.ap && w.claims.holder().is_some());
+        w.quiet();
+    }
+
+    #[test]
+    fn forced_stop_behind_a_stalled_scan_is_unchanged() {
+        let mut w = World::on_hotspot();
+        w.probe.scan_busy = true;
+        w.scan_stalls = true;
+        let a = w.mode.force_stop(w.now, &w.probe, LINK_CAUSE_SHUTDOWN);
+        assert_eq!(a, Action::Retire, "no pause");
+        w.pump(a);
+        assert_eq!(w.report().outcome, Outcome::Stopped);
+        assert!(!w.ap);
     }
 
     // ---- random walk ------------------------------------------------------
