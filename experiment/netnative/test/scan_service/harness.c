@@ -268,6 +268,51 @@ static void case_reset(void) {
     printf("ok   %s\n", current);
 }
 
+static void case_share_refused(void) {
+    fresh("joining or ap refuses sharing");
+    drv_set_active(1);
+    uint32_t a = ask(), r;
+    int32_t e;
+    int calls = drv_st.driver_calls;
+    drv_st.status = 1;
+    CHECK(zn_scansvc_request(0, now, &r, &e) == ZN_SCANSVC_JOINING && r == 0);
+    drv_st.status = 0;
+    drv_st.ap = 1;
+    CHECK(zn_scansvc_request(0, now, &r, &e) == ZN_SCANSVC_AP && r == 0);
+    drv_st.ap = 0;
+    CHECK(ups == 0 && downs == 0 && drv_st.driver_calls == calls && nnotified == 0);
+    CHECK(st(a, NULL) == ZN_SCANSVC_WAITING);
+    uint32_t b = ask();
+    CHECK(b != a && zn_scansvc_stats().starts == 1);
+    printf("ok   %s\n", current);
+}
+
+static void case_failures_reclaimed(void) {
+    fresh("four failures recover without cancel");
+    uint32_t f[4];
+    for (int i = 0; i < 4; i++) f[i] = ask();
+    zn_scansvc_step(now + ZN_SCANSVC_TIMEOUT_MS + 1);
+    for (int i = 0; i < 4; i++) CHECK(st(f[i], NULL) == -ZN_SCANSVC_TIMEOUT);
+    // The table drains: refused, failures kept, no radio side effect.
+    uint32_t r;
+    int32_t e;
+    int calls = drv_st.driver_calls, u = ups, d = downs;
+    CHECK(zn_scansvc_request(0, now + ZN_SCANSVC_TIMEOUT_MS + 2, &r, &e) == ZN_SCANSVC_BUSY);
+    CHECK(drv_st.driver_calls == calls && ups == u && downs == d);
+    CHECK(st(f[0], NULL) == -ZN_SCANSVC_TIMEOUT);
+    // After the drain, a new scan starts without anybody cancelling.
+    now += ZN_SCAN_DRAIN_MS + ZN_SCANSVC_TIMEOUT_MS + 2;
+    uint32_t n = ask();
+    for (int i = 0; i < 4; i++) {
+        CHECK(st(f[i], NULL) == ZN_SCANSVC_STALE);
+        zn_scansvc_cancel(f[i], now);  // stale: changes nothing
+    }
+    CHECK(zr_scan_running(NULL) != 0);
+    finish();
+    CHECK(st(n, NULL) == ZN_SCANSVC_DONE);
+    printf("ok   %s\n", current);
+}
+
 int main(void) {
     case_activate();
     case_active_kept();
@@ -278,6 +323,8 @@ int main(void) {
     case_ends();
     case_radio();
     case_reset();
+    case_share_refused();
+    case_failures_reclaimed();
     printf("scan service host tests: ok\n");
     return 0;
 }

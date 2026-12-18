@@ -39,7 +39,9 @@
 #define ZN_SCANSVC_AP          3  // the access point is up
 #define ZN_SCANSVC_FULL        4  // every reader slot is taken
 #define ZN_SCANSVC_UNSUPPORTED 5  // passive scan
-#define ZN_SCANSVC_RADIO       6  // station or driver refused; see errno
+#define ZN_SCANSVC_RADIO       6  // station or driver refused a start; a reader
+                                  // state, never a request return; errno via
+                                  // zn_scansvc_state()
 #define ZN_SCANSVC_TIMEOUT     7
 #define ZN_SCANSVC_CANCELLED   8
 #define ZN_SCANSVC_LOST        9
@@ -105,7 +107,11 @@ typedef struct {
 } zn_scansvc_stats_t;
 
 void zn_scansvc_init(const zn_scan_rules_t *rules, const zn_scan_station_port_t *port);
-// 0 and *reader, or a refusal reason (*err holds the errno for RADIO).
+// 0 and *reader, or a refusal reason: BUSY, JOINING, AP, FULL or
+// UNSUPPORTED. A start that fails after acceptance still returns 0; the
+// reader's state then gives -RADIO or -BUSY, and *err stays 0. A failed
+// reader keeps its reason until it cancels or the next physical scan starts,
+// which frees its slot.
 int32_t zn_scansvc_request(int passive, uint32_t now_ms, uint32_t *reader, int32_t *err);
 void zn_scansvc_step(uint32_t now_ms);
 int32_t zn_scansvc_state(uint32_t reader, uint32_t *table, int32_t *err);

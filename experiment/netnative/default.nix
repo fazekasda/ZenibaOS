@@ -670,8 +670,8 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
-  # Needs no image and no unix port. 9 cases, 2 builds, the V1
-  # differential, the Arm compile and 10 mutants.
+  # Needs no image and no unix port. 11 cases, 2 builds, the V1
+  # differential, the Arm compile and 12 mutants.
   scanServiceTests =
     pkgs.runCommandCC "check-netnative-scan-service-tests"
       {
@@ -699,14 +699,14 @@ let
           "$TMPDIR/scan_service" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 25
+        test "$(grep -c '^ok   ' test-log)" -eq 29
         grep -qx 'scan service host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
         test "$(grep -c '^note differential seed [0-9]: 250 scripts, 15000 events, 0 differences' test-log)" -eq 8
         grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
         grep -q '^ok   arm references: ' test-log
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 10
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 12
         grep -qx 'scan service harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"

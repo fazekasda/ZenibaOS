@@ -62,12 +62,17 @@ fi
 "$cc" -shared -fPIC -O1 -std=c11 "${inc[@]}" -o "$work/n26.so" \
   "$here/drv.c" "$here/glue.c" "$net/scan_service.c" "$net/scan.c" \
   "$work/rules/librules.a" -lpthread -ldl
+diffs=0
 for seed in 1 2 3 4 5 6 7 8; do
-  if ! python3 -I "$here/diff.py" "$work/v1.so" "$work/n26.so" "$set05" "$seed" 250; then
-    status=1
+  if python3 -I "$here/diff.py" "$work/v1.so" "$work/n26.so" "$set05" "$seed" 250; then
+    diffs=$((diffs + 1))
   fi
 done
-echo "ok   differential against V1 Scanner: 8 seeds"
+if [ "$diffs" -eq 8 ]; then
+  echo "ok   differential against V1 Scanner: 8 seeds"
+else
+  echo "FAIL differential against V1 Scanner: $diffs of 8 seeds passed"; status=1
+fi
 
 if [ -n "${ARM_CC:-}" ]; then
   if "$ARM_CC" -std=gnu11 -Wall -Wextra -Werror -Os -mcpu=cortex-m33 -mthumb -mfloat-abi=soft \
@@ -96,6 +101,8 @@ mutants=(
   "rules|join or epoch change keeps station|st.status == 0 \\&\\& st.epoch == epoch|st.status == 0"
   "rules|refusals touch no radio|        if st.joining() {|        if false {"
   "rules|compatible readers share one scan|Phys::Running { table, .. } if !others =>|Phys::Running { table, .. } =>"
+  "rules|four failures recover without cancel|Slot::Failed(..)) {\\n                \\*s = Slot::Free;|Slot::Free) {\\n                *s = Slot::Free;"
+  "rules|joining or ap refuses sharing|        // The design rejects every request|        if let Phys::Running { kind: k, .. } = self.phys { if k == kind { if let Some(i) = self.free_slot() { return Ok(Accepted::Joined(self.issue(i))); } } }\n        // The design rejects every request"
   "rules|reset ends readers and restores|                fx.notify(t);\\n            }\\n            \\*s = Slot::Free;|            }\\n            *s = Slot::Free;"
 )
 m=0

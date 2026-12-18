@@ -19,8 +19,8 @@
 //!   gets [`Refused::Busy`].
 //! - A request is refused, in this order and before the radio is touched:
 //!   while the station joins (link status 1 or 2, V1 `R_JOINING`), while the
-//!   access point is up, and while the table runs or drains an abandoned
-//!   scan (V1 `R_BUSY`). A retry loop after a cancel therefore never switches
+//!   access point is up (also when a compatible scan already runs), and
+//!   while the table runs or drains an abandoned scan (V1 `R_BUSY`). A retry loop after a cancel therefore never switches
 //!   the radio on and off.
 //! - If the station interface is down the request asks the caller to bring
 //!   it up. The interface epoch read right after that is remembered. When
@@ -30,6 +30,9 @@
 //!   it is switched off even if something already took it down. A join,
 //!   a leave or a mode change in between leaves the interface to its new
 //!   owner.
+//! - A failed reader keeps its reason until it cancels or the next
+//!   physical scan starts; that start frees its slot and its token goes
+//!   stale.
 //! - The end of a physical scan reaches every waiting reader at once. Its
 //!   rows stay readable through each reader's token until that reader
 //!   cancels, every reader of it is gone, or a new physical scan starts.
@@ -274,6 +277,14 @@ impl Scan {
         st: &Station,
         table_busy: bool,
     ) -> Result<Accepted, Refused> {
+        // The design rejects every request while the station joins or the
+        // access point is up, also one that could share a running scan.
+        if st.joining() {
+            return Err(Refused::Joining);
+        }
+        if st.ap {
+            return Err(Refused::Ap);
+        }
         if let Phys::Running { kind: k, .. } = self.phys {
             if k != kind {
                 return Err(Refused::Busy);
@@ -284,25 +295,19 @@ impl Scan {
         if matches!(self.phys, Phys::Starting { .. }) {
             return Err(Refused::Busy);
         }
-        if st.joining() {
-            return Err(Refused::Joining);
-        }
-        if st.ap {
-            return Err(Refused::Ap);
-        }
         if table_busy {
             return Err(Refused::Busy);
         }
         // A new physical scan forgets the held rows (zn_scan_start does), so
-        // their readers go stale. Free their slots before looking for one.
-        if let Phys::Held { .. } = self.phys {
-            for s in self.slots.iter_mut() {
-                if matches!(s, Slot::Done(..)) {
-                    *s = Slot::Free;
-                }
+        // their readers go stale. Failed readers end here too: a failure
+        // stays readable until the next physical scan starts, never longer,
+        // so readers that never cancel cannot fill every slot for good.
+        for s in self.slots.iter_mut() {
+            if matches!(s, Slot::Done(..) | Slot::Failed(..)) {
+                *s = Slot::Free;
             }
-            self.phys = Phys::Idle;
         }
+        self.phys = Phys::Idle;
         let i = self.free_slot().ok_or(Refused::Full)?;
         let reader = self.issue(i);
         let activate = !st.active;
@@ -428,8 +433,7 @@ impl Scan {
         }
     }
 
-    /// Waiting readers; a running scan without one is cancelled by the
-    /// caller's last `cancel`.
+    /// Readers holding a slot: waiting, done or failed.
     pub fn readers(&self) -> usize {
         self.slots.iter().filter(|s| **s != Slot::Free).count()
     }
@@ -695,10 +699,11 @@ mod tests {
         let (b, _) = start(&mut s, &UP);
         assert_eq!(s.state(a), State::Stale);
         assert_eq!(s.state(b), State::Waiting);
-        // A failed reader keeps its slot until it cancels.
+        // A failed reader keeps its reason until the next start.
         s.started(b, Err(Reason::Busy), &UP);
-        let (c, _) = start(&mut s, &UP);
         assert_eq!(s.state(b), State::Failed(Reason::Busy));
+        let (c, _) = start(&mut s, &UP);
+        assert_eq!(s.state(b), State::Stale);
         assert_ne!(b, c);
     }
 
@@ -714,17 +719,59 @@ mod tests {
         assert_eq!(s.state(a | 3), State::Stale);
     }
 
+    // Design: joining or AP refuses even a reader that could share.
     #[test]
-    fn full_slots_of_failed_readers() {
+    fn joining_or_ap_refuses_sharing() {
         let mut s = Scan::new();
-        let mut held = [0; READERS];
-        for h in held.iter_mut() {
-            let (r, _) = start(&mut s, &UP);
-            s.started(r, Err(Reason::Busy), &UP);
-            *h = r;
+        let (a, _) = start(&mut s, &UP);
+        s.started(a, Ok(9), &UP);
+        for st in [Station { status: 1, ..UP }, Station { status: 2, ..UP }] {
+            assert_eq!(s.request(Kind::Active, &st, true), Err(Refused::Joining));
         }
-        assert_eq!(s.request(Kind::Active, &UP, false), Err(Refused::Full));
-        s.cancel(held[2], &UP);
-        assert!(s.request(Kind::Active, &UP, false).is_ok());
+        assert_eq!(
+            s.request(Kind::Active, &Station { ap: true, ..UP }, true),
+            Err(Refused::Ap)
+        );
+        assert_eq!(s.readers(), 1);
+        assert_eq!(s.running(), Some(9));
+        assert!(matches!(
+            s.request(Kind::Active, &UP, true),
+            Ok(Accepted::Joined(_))
+        ));
+    }
+
+    // Four failures nobody cancels do not block the next scan.
+    #[test]
+    fn failures_are_reclaimed_by_the_next_start() {
+        let mut s = Scan::new();
+        let (a, _) = start(&mut s, &DOWN);
+        s.started(a, Ok(9), &UP);
+        let mut failed = [a; READERS];
+        for f in failed.iter_mut().skip(1) {
+            let Ok(Accepted::Joined(r)) = s.request(Kind::Active, &UP, true) else {
+                panic!()
+            };
+            *f = r;
+        }
+        assert!(s.ended(9, Outcome::Timeout, &UP).deactivate);
+        assert_eq!(s.readers(), READERS);
+        for f in failed {
+            assert_eq!(s.state(f), State::Failed(Reason::Timeout));
+        }
+        // Refusals keep the failures and touch nothing.
+        assert_eq!(s.request(Kind::Active, &UP, true), Err(Refused::Busy));
+        assert_eq!(
+            s.request(Kind::Active, &Station { status: 2, ..UP }, false),
+            Err(Refused::Joining)
+        );
+        assert_eq!(s.state(failed[0]), State::Failed(Reason::Timeout));
+        let (r, act) = start(&mut s, &DOWN);
+        assert!(act);
+        for f in failed {
+            assert_eq!(s.state(f), State::Stale);
+            assert_eq!(s.cancel(f, &UP), Effects::default());
+        }
+        s.started(r, Ok(9), &UP);
+        assert_eq!(s.readers(), 1);
     }
 }
