@@ -52,6 +52,9 @@
 #            library over tls_client.c, tls_bio.c and the stream files with
 #            the pinned Mbed TLS and lwIP: verified paced transfers, refused
 #            certificates, backpressure, drain, cancel and mutants.
+# poolsTests: lwIP pool figures (N55): stock and proposed pools, plus a
+#            16 kB heap, under synthetic raw TCP peers and two N40 verified
+#            transfers, with peaks, the eviction rule and mutants.
 # dhcpTests: patches/n50-ap-dhcp-server.patch, the AP-only DHCP server
 #            (N50), on a copy of the pinned netutils server over the pinned
 #            lwIP core, IPv4 only and dual stack: bind failure, AP scope,
@@ -638,6 +641,56 @@ let
         done
         test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 6
         test "$(tail -n 1 test-log)" = "transfer integration tests: ok"
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
+
+  # N55: stock, proposed and 16 kB heap lwIP pool figures under synthetic
+  # raw TCP peers and two actual N40 transfers (pools/test_pools.c includes
+  # the N40 cases). Peaks of PCBs, pbufs, segments and heap, the eviction
+  # rule, the stalled reader limits and 8 mutants. Needs no image and no
+  # unix port; changes no build output.
+  poolsTests =
+    pkgs.runCommandCC "check-netnative-pools-tests"
+      {
+        nativeBuildInputs = [
+          rust
+          pkgs.openssl
+        ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ../../firmware/src/net/abi.rs
+            ../../firmware/src/net/schedule.rs
+            ../../firmware/src/net/transfer.rs
+            ../../firmware/src/net/http/body.rs
+            ../../firmware/src/net/http/head.rs
+            ../../firmware/src/net/http/legacy.rs
+            ./test/lwip/include
+            ./test/native/tls_client
+            ./test/native/transfer
+            ./pools
+          ];
+        };
+      }
+      ''
+        status=0
+        JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/pools/run.sh" \
+          "$src" ${lwipSrc} "$src/experiment/netnative/test/lwip/include" \
+          ${pinned.mbedtls} ${pinned.micropython} "$TMPDIR/pools" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        ! grep -q '^FAIL ' test-log
+        test "$(grep -c '^ok   ' test-log)" -eq 65
+        for c in stock proposed heap16; do
+          for b in sanitized plain; do
+            grep -qx "ok   build $c-$b (status 0)" test-log
+          done
+        done
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 8
+        test "$(tail -n 1 test-log)" = "pools host tests: ok"
         mkdir "$out"
         cp test-log "$out/"
       '';
@@ -1427,6 +1480,7 @@ in
     tlsBioTests
     tlsClientTests
     transferTests
+    poolsTests
     dhcpTests
     profileTests
     queueTests
