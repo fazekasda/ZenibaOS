@@ -102,8 +102,9 @@ zn_status_t zn_tls_client_handshake(zn_tls_client_t *c) {
         return st;
     if (st == ZN_STATUS_OK) {
         uint32_t flags = mbedtls_ssl_get_verify_result(&c->ssl);
-        // 0 only after Mbed TLS verified a chain: a new session starts at
-        // 0xFFFFFFFF, so a handshake without a certificate cannot pass.
+        // A backstop, not the proof: a suite without a server certificate
+        // (PSK) also leaves 0. No PSK is configured, so no such suite can
+        // be negotiated; see "Verification" in tls_client.h.
         if (flags != 0) {
             c->verify_flags = flags;
             return fail(c, ZN_STATUS_IO, cert_code(flags), MBEDTLS_ERR_X509_CERT_VERIFY_FAILED);

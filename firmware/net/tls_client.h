@@ -37,10 +37,17 @@
 //   versions       TLS 1.2 minimum. The pinned configuration has no 1.3.
 //
 // After the handshake reports success the client checks again that
-// mbedtls_ssl_get_verify_result() is 0. A new session starts at 0xFFFFFFFF
-// and only a verified chain clears it, so a suite without certificates can
-// never pass. (The pinned configuration does not keep the peer certificate,
-// so mbedtls_ssl_get_peer_cert() is NULL and cannot serve as the check.)
+// mbedtls_ssl_get_verify_result() is 0. That check alone does not prove a
+// verified chain: a new session starts at 0xFFFFFFFF, but the pinned Mbed
+// TLS sets 0 without any certificate when the suite uses none (the PSK key
+// exchanges, which the shared configuration enables). What keeps those
+// suites out is that the client configures no PSK: Mbed TLS then leaves PSK
+// suites out of the ClientHello (mbedtls_ssl_validate_ciphersuite) and
+// refuses a ServerHello that picks a suite it did not offer. So every
+// negotiable suite has a server certificate, and with VERIFY_REQUIRED a 0
+// means that chain was verified. Never add mbedtls_ssl_conf_psk here. (The
+// pinned configuration does not keep the peer certificate, so
+// mbedtls_ssl_get_peer_cert() is NULL and cannot serve as the check.)
 //
 // Fail closed, no fallback. Write, read and close_notify return INVALID
 // and call nothing until the verified handshake finished, so no request
