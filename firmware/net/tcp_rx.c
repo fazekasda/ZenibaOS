@@ -272,6 +272,39 @@ zn_status_t zn_tcp_rx_adopt(zn_tcp_rx_t *rx, zn_tcp_connect_t *connect, const zn
     return ZN_STATUS_OK;
 }
 
+zn_status_t zn_tcp_rx_adopt_pcb(zn_tcp_rx_t *rx, const zn_identity_t *id, struct tcp_pcb *pcb,
+                                int peer_fin) {
+    if (rx == NULL || id == NULL || pcb == NULL || id->reserved != 0 ||
+        id->index >= ZN_TCP_RX_INDICES)
+        return ZN_STATUS_INVALID;
+    zn_tcp_rx_entry_t *e = &rx->entries[id->index];
+    if (e->info.state != ZN_TCP_RX_FREE)
+        return ZN_STATUS_BUSY;
+
+    registered = rx;
+    rx->counter = (rx->counter + 1u) & TOKEN_TAG_MASK;
+    if (rx->counter == 0)
+        rx->counter = 1;
+    memset(e, 0, sizeof(*e));
+    e->identity = *id;
+    e->pcb = pcb;
+    e->token = rx->counter << 8 | id->index;
+    e->info.state = ZN_TCP_RX_OPEN;
+    e->info.fin = peer_fin ? 1 : 0;
+    // The caller holds the port lock: no lwIP callback runs until return.
+    tcp_arg(pcb, (void *)(uintptr_t)e->token);
+    tcp_recv(pcb, on_recv);
+    tcp_err(pcb, on_err);
+    tcp_sent(pcb, on_sent);
+    tcp_poll(pcb, on_poll, ZN_TCP_RX_POLL_INTERVAL);
+    rx->adopted++;
+    if (e->info.fin)
+        notify(rx, e, ZN_TCP_RX_SIGNAL_READABLE);
+    if (pcb->refused_data != NULL)
+        (void)tcp_process_refused_data(pcb); // our recv never aborts
+    return ZN_STATUS_OK;
+}
+
 static void give_credit(struct tcp_pcb *pcb, size_t n) {
     while (n > 0) {
         u16_t step = n > 0xffffu ? 0xffffu : (u16_t)n;

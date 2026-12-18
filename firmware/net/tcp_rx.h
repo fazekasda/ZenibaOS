@@ -161,6 +161,15 @@ void zn_tcp_rx_hooks(zn_tcp_rx_t *rx, const zn_tcp_rx_hooks_t *hooks);
 // for the taker are offered at once, which may signal READABLE.
 zn_status_t zn_tcp_rx_adopt(zn_tcp_rx_t *rx, zn_tcp_connect_t *connect, const zn_identity_t *id);
 
+// Owns an established PCB a listener accepted (N54, tcp_listen.h) like
+// adopt does a connected one: installs every stream handler in the same
+// call, then offers the data and FIN lwIP held as refused at once. peer_fin
+// is a FIN the listener saw with nothing refused. INVALID for a bad identity
+// or a NULL pcb, BUSY when this index holds an entry; on any error the PCB
+// is not touched and stays the caller's.
+zn_status_t zn_tcp_rx_adopt_pcb(zn_tcp_rx_t *rx, const zn_identity_t *id, struct tcp_pcb *pcb,
+                                int peer_fin);
+
 // Copies up to len queued bytes into buf and returns credit for them.
 // OK with *n > 0: bytes. OK with *n == 0: EOF (or len 0). WOULD_BLOCK:
 // nothing yet. Once drained, a lost or ended entry returns its status
