@@ -68,6 +68,10 @@
 # udpTests: firmware/net/udp.c, raw UDP endpoints (N27), over the pinned
 #            lwIP core with the N07 options: ASan and UBSan and plain, a
 #            model differential, planted mutants and an Arm compile.
+# tcpTxTests: firmware/net/tcp_tx.c, the raw TCP stream send (N32), over
+#            the pinned lwIP core with the N07 options and a real N30
+#            connect: ASan and UBSan and plain, a differential against V1
+#            modlwip with P07, planted mutants and an Arm compile.
 # netOpsTests: firmware/runtime/zeniba_net_ops.c, readiness watches on
 #            operation handles (N12), linked with the real zeniba_ops.c,
 #            under the same three builds, plus planted mutants.
@@ -746,6 +750,39 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no image and no unix port. 7 cases, 2 builds, 9 mutants and the
+  # Arm compile. Its own check, so tcpConnectTests stays unchanged.
+  tcpTxTests =
+    pkgs.runCommandCC "check-netnative-tcp-tx-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/lwip/include
+            ./test/native/tcp_tx
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/tcp_tx/run.sh" "$src/firmware/net" \
+          ${lwipSrc} "$src/experiment/netnative/test/lwip/include" "$TMPDIR/tcp" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 19
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 9
+        grep -q '^note sanitized differential .* differ 0$' test-log
+        grep -q '^ok   arm compile ' test-log
+        grep -qx 'tcp tx host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   # Needs no unix port or image: the two runtime sources, the ABI header
   # and the test.
   netOpsTests =
@@ -916,6 +953,7 @@ in
     scanTests
     stepTests
     tcpConnectTests
+    tcpTxTests
     udpTests
     netOpsTests
     netLifeTests
