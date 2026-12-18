@@ -84,6 +84,14 @@
 #            builds the netnative firmware from them, then checks the ELF
 #            symbols. A check only: the image, the V1 candidate and
 #            `image` above stay unpatched.
+# timeQueryTests: firmware/net/time_query.c, the system time query (N29),
+#            with the real resolver.c and udp.c and the rules of
+#            firmware/src/net/sntp.rs through a test-only Rust shim, over
+#            the pinned lwIP core with the N23 DNS flush patch: ASan and
+#            UBSan and plain, the V1 time fixture beside a simulated
+#            download, a differential against a V1 model, a symbol check
+#            that time_query.o writes no clock, planted mutants and an Arm
+#            compile.
 #
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
@@ -698,6 +706,46 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no image and no unix port. 23 cases, 2 builds, the symbol
+  # check, 10 mutants and the Arm compile.
+  timeQueryTests =
+    pkgs.runCommandCC "check-netnative-time-query-tests"
+      {
+        nativeBuildInputs = [
+          rust
+          pkgs.gcc-arm-embedded
+        ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ../../firmware/src/net/sntp.rs
+            ./patches/lwip-dns-flush.patch
+            ./test/time_query
+          ];
+        };
+      }
+      ''
+        status=0
+        ARM_CC=arm-none-eabi-gcc bash "$src/experiment/netnative/test/time_query/run.sh" \
+          "$src/firmware/net" "$src/firmware/src/net/sntp.rs" ${lwipSrc} \
+          "$src/experiment/netnative/patches/lwip-dns-flush.patch" "$TMPDIR/time" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 38
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+          grep -qx "note $b differential: 16 seeds, 24000 events, 0 differences" test-log
+        done
+        grep -q '^ok   time_query.o calls only ' test-log
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 10
+        grep -q '^ok   build arm ' test-log
+        grep -qx 'time query host tests: ok' test-log
+        grep -qx 'time query harness: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   # Needs no unix port or image: the two runtime sources, the ABI header
   # and the test.
   netOpsTests =
@@ -872,5 +920,6 @@ in
     netOpsTests
     netLifeTests
     portLockLink
+    timeQueryTests
     ;
 }

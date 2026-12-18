@@ -352,6 +352,8 @@
           netnative-tcp-connect-tests = netnative.tcpConnectTests;
           # Task N27. Raw UDP endpoints over the pinned lwIP core.
           netnative-udp-tests = netnative.udpTests;
+          # Task N29. The system time query over the resolver, UDP and SNTP rows.
+          netnative-time-query-tests = netnative.timeQueryTests;
           # Task N12. Readiness watches on operation handles.
           netnative-net-ops-tests = netnative.netOpsTests;
           # Task N13. Stop and soft reset of network resources.
