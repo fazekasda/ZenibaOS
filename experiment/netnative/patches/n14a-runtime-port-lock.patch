@@ -1,0 +1,63 @@
+--- a/firmware/runtime/zeniba_runtime.c
++++ b/firmware/runtime/zeniba_runtime.c
+@@ -54,6 +54,7 @@
+ #include "zeniba_heapsample.h"
+ #include "zeniba_safepoint.h"
+ #include "zeniba_supervisor.h"
++#include "zeniba_net_ops.h"
+
+ #if !MICROPY_PY_THREAD || MICROPY_PY_THREAD_GIL
+ #error "the ZenibaOS runtime needs RP2 threading without a GIL"
+@@ -220,6 +221,9 @@
+ static core_state_t cores[2];
+ static telemetry_t worker_telemetry;
+ static spin_lock_t *box_lock;
++// Guards the tables of zeniba_net_ops.c and zeniba_net_life.c (N14a).
++// Claimed once per boot beside box_lock and kept across soft resets.
++static spin_lock_t *net_lock;
+
+ // Core 0 only.
+ static bool initialized;
+@@ -342,6 +346,32 @@
+     zo_port_unlock(state);
+ }
+
++// The network tables (zeniba_net_ops.c, zeniba_net_life.c) are shared by
++// both cores: a guest watches, takes and closes on its own core, and core 0
++// reports readiness and stops slots. They take their own spin lock, not
++// box_lock. zeniba_net_ops.h forbids holding one while taking the other, so
++// the two never nest; with one shared lock a broken rule would deadlock a
++// core on itself. Before the first init() claims the lock, core 1 has never
++// run, so masking core 0's interrupts is enough, as in zo_port_lock(). No
++// caller allocates, runs Python or calls zeniba_ops while holding it.
++uint32_t zno_port_lock(void) {
++    if (net_lock == NULL) {
++        return save_and_disable_interrupts();
++    }
++    uint32_t irq = spin_lock_blocking(net_lock);
++    cores[core()].locks_held++;
++    return irq;
++}
++
++void zno_port_unlock(uint32_t state) {
++    if (net_lock == NULL) {
++        restore_interrupts(state);
++        return;
++    }
++    cores[core()].locks_held--;
++    spin_unlock(net_lock, state);
++}
++
+ bool zi_port_signal(uint32_t handle) {
+     return zo_signal(handle) == ZO_OK;
+ }
+@@ -1491,6 +1521,9 @@
+     if (box_lock == NULL) {
+         box_lock = spin_lock_instance((uint)spin_lock_claim_unused(true));
+     }
++    if (net_lock == NULL) {
++        net_lock = spin_lock_instance((uint)spin_lock_claim_unused(true));
++    }
+     park_setup();
+     gc_lock_mutex();
+     memset(gc_stats, 0, sizeof(gc_stats));

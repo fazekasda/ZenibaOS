@@ -344,6 +344,8 @@
           # Task N22. The station adapter over the pinned CYW43 headers and
           # lwIP DHCP client, with a fake driver, lock and DHCP server.
           netnative-station-tests = netnative.stationTests;
+          # Task N49. The access point adapter over the pinned CYW43 headers.
+          netnative-ap-tests = netnative.apTests;
           # Task N48. Station IPv4 addressing, DHCP or static, with the
           # station adapter and the resolver over the pinned lwIP.
           netnative-ipconfig-tests = netnative.ipconfigTests;
@@ -351,10 +353,15 @@
           netnative-step-tests = netnative.stepTests;
           # Task N30. The raw TCP client connect over the pinned lwIP core.
           netnative-tcp-connect-tests = netnative.tcpConnectTests;
+          # Task N27. Raw UDP endpoints over the pinned lwIP core.
+          netnative-udp-tests = netnative.udpTests;
           # Task N12. Readiness watches on operation handles.
           netnative-net-ops-tests = netnative.netOpsTests;
           # Task N13. Stop and soft reset of network resources.
           netnative-net-life-tests = netnative.netLifeTests;
+          # Task N14a. The port lock in a patched runtime, linked into an
+          # isolated netnative firmware build; no image changes.
+          tufty2350-netnative-port-lock-link = netnative.portLockLink;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =
