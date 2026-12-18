@@ -90,6 +90,11 @@
 #            mutants, and patches/n13-runtime-net-life.patch checked
 #            against zeniba_runtime.c for the order of its calls. The
 #            patch is not applied to any image yet.
+# multicastTests: firmware/net/multicast.c, IPv4 group membership (N53),
+#            with the multicast opt-in of udp.c, over the pinned lwIP core
+#            with IGMP and its mDNS responder added to the N07 options:
+#            ASan and UBSan and plain, a model differential, planted
+#            mutants and an Arm compile.
 # portLockLink: patches/n14a-runtime-port-lock.patch, the port lock of
 #            zeniba_net_ops.h in zeniba_runtime.c (N14a). Applies the N13
 #            and N14a patches to a copy of the runtime, adds
@@ -932,6 +937,40 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no image and no unix port. 12 cases, 2 builds, 19 mutants and
+  # the Arm compile.
+  multicastTests =
+    pkgs.runCommandCC "check-netnative-multicast-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/lwip/include
+            ./test/native/multicast
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/multicast/run.sh" "$src/firmware/net" \
+          ${lwipSrc} "$src/experiment/netnative/test/lwip/include" "$TMPDIR/multicast" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 34
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 19
+        grep -q '^note sanitized differential: 16 seeds, 32000 operations, 0 differences$' test-log
+        grep -qx 'ok   guest groups live beside the lwIP mDNS responder' test-log
+        grep -qx 'ok   arm compile' test-log
+        grep -qx 'multicast host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   # N14b: test/native/modznet/test_modznet.py on the netznet unix port, the
   # znet module with the real operation and watch tables. The greps name
   # every case, so an empty run cannot pass.
@@ -1079,6 +1118,7 @@ in
     netOpsTests
     netLifeTests
     modznetTests
+    multicastTests
     portLockLink
     timeQueryTests
     ;

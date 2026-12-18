@@ -80,7 +80,7 @@ static int is_multicast(uint32_t address) {
 
 // A destination the entry may send to or connect to.
 static int destination_ok(const zn_udp_entry_t *e, uint32_t address, uint16_t port) {
-    if (address == 0 || port == 0 || is_multicast(address))
+    if (address == 0 || port == 0 || (is_multicast(address) && !(e->flags & ZN_UDP_MULTICAST)))
         return 0;
     if (is_broadcast(address) && !(e->flags & ZN_UDP_BROADCAST))
         return 0;
@@ -108,7 +108,7 @@ static void recv_cb(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_add
     if (port == 0 || source == 0 || source == IPADDR_BROADCAST || is_multicast(source) ||
         (e->remote_port != 0 && (source != e->remote_address || port != e->remote_port))) {
         e->stats.dropped_source++;
-    } else if (is_multicast(dest) ||
+    } else if ((is_multicast(dest) && !(e->flags & ZN_UDP_MULTICAST)) ||
                (ip4_addr_isbroadcast(ip4_current_dest_addr(), ip_current_netif()) &&
                 !(e->flags & ZN_UDP_BROADCAST))) {
         e->stats.dropped_dest++;
@@ -221,7 +221,7 @@ zn_status_t zn_udp_connect(zn_udp_t *t, const zn_identity_t *id, uint32_t addres
     zn_status_t st = open_entry(t, id, &e);
     if (st != ZN_STATUS_OK)
         return st;
-    if (!destination_ok(e, address, port))
+    if (!destination_ok(e, address, port) || is_multicast(address))
         return ZN_STATUS_INVALID;
     ip_addr_t a;
     ip_addr_set_ip4_u32(&a, address);
@@ -292,6 +292,27 @@ zn_status_t zn_udp_recv(zn_udp_t *t, const zn_identity_t *id, void *buf, size_t 
     e->count--;
     e->stats.taken++;
     return ZN_STATUS_OK;
+}
+
+zn_status_t zn_udp_multicast(zn_udp_t *t, const zn_identity_t *id, uint32_t ttl,
+                             uint32_t netif_index) {
+    zn_udp_entry_t *e = NULL;
+    zn_status_t st = open_entry(t, id, &e);
+    if (st != ZN_STATUS_OK)
+        return st;
+#if LWIP_MULTICAST_TX_OPTIONS
+    if (ttl > 0xffu || netif_index > 0xffu ||
+        (netif_index != NETIF_NO_INDEX && netif_get_by_index((u8_t)netif_index) == NULL))
+        return ZN_STATUS_INVALID;
+    udp_set_multicast_ttl(e->pcb, (u8_t)ttl);
+    udp_set_multicast_netif_index(e->pcb, (u8_t)netif_index);
+    e->flags |= ZN_UDP_MULTICAST;
+    return ZN_STATUS_OK;
+#else
+    (void)ttl;
+    (void)netif_index;
+    return ZN_STATUS_INVALID;
+#endif
 }
 
 uint32_t zn_udp_pending(const zn_udp_t *t, const zn_identity_t *id) {

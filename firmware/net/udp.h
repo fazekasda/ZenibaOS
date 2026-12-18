@@ -30,8 +30,9 @@
 // is 0, its source address is 0, broadcast or multicast, or, on a connected
 // endpoint, its source is not the connected peer. A datagram sent to a
 // broadcast address is dropped unless the endpoint opted in with
-// ZN_UDP_BROADCAST; multicast destinations are dropped (N53 adds groups).
-// Sending to a broadcast address without the opt-in is INVALID.
+// ZN_UDP_BROADCAST, and one sent to a multicast group is dropped unless
+// zn_udp_multicast() opted it in (groups: multicast.h, N53). Sending to a
+// broadcast or multicast address without the opt-in is INVALID.
 //
 // Identity. The lwIP callback argument is a token (entry number and a
 // table-wide counter), not a pointer. A callback whose token is not the live
@@ -64,6 +65,8 @@
 
 // zn_udp_open flags.
 #define ZN_UDP_BROADCAST 1u // send to and receive from broadcast addresses
+// Entry flag set by zn_udp_multicast(), never accepted by zn_udp_open.
+#define ZN_UDP_MULTICAST 2u
 
 // Entry states.
 #define ZN_UDP_FREE  0
@@ -91,7 +94,7 @@ typedef struct {
     uint32_t sent;          // datagrams lwIP accepted
     uint32_t dropped_full;  // ring full
     uint32_t dropped_source; // failed source validation
-    uint32_t dropped_dest;  // broadcast without opt-in, or multicast
+    uint32_t dropped_dest;  // broadcast or multicast without its opt-in
     uint32_t truncated;     // longer than ZN_UDP_DATAGRAM_MAX on arrival
     uint32_t send_refused;  // sends lwIP or pbuf allocation refused
 } zn_udp_stats_t;
@@ -113,7 +116,7 @@ typedef struct {
     uint32_t remote_address; // network order; 0 when not connected
     uint16_t remote_port;
     uint8_t state;       // ZN_UDP_*
-    uint8_t flags;       // ZN_UDP_BROADCAST
+    uint8_t flags;       // ZN_UDP_BROADCAST, ZN_UDP_MULTICAST
     uint8_t head, count; // ring
     zn_udp_stats_t stats;
     zn_udp_slot_t ring[ZN_UDP_QUEUED];
@@ -145,8 +148,9 @@ zn_status_t zn_udp_open(zn_udp_t *t, const zn_identity_t *id, uint32_t interface
 // The bound local port (host order), or 0 for a STALE or ended identity.
 uint16_t zn_udp_local_port(const zn_udp_t *t, const zn_identity_t *id);
 
-// Fixes the remote peer. INVALID for address 0, port 0, multicast, or
-// broadcast without the opt-in. Queued datagrams stay.
+// Fixes the remote peer. INVALID for address 0, port 0, multicast (also
+// after zn_udp_multicast), or broadcast without the opt-in. Queued
+// datagrams stay.
 zn_status_t zn_udp_connect(zn_udp_t *t, const zn_identity_t *id, uint32_t address,
                            uint16_t port);
 
@@ -162,6 +166,17 @@ zn_status_t zn_udp_send(zn_udp_t *t, const zn_identity_t *id, uint32_t address, 
 // when none is queued. buf may be NULL when capacity is 0.
 zn_status_t zn_udp_recv(zn_udp_t *t, const zn_identity_t *id, void *buf, size_t capacity,
                         zn_udp_meta_t *meta);
+
+// Opts the endpoint in to multicast (N53): it may send to a group, and it
+// takes datagrams sent to any group joined on the receiving netif (see
+// multicast.h). ttl (0 to 255) is the IP TTL of its multicast sends;
+// unicast and broadcast keep the PCB TTL. netif_index picks the netif for
+// multicast sends, 0 for lwIP's route. Calling it again replaces both.
+// STALE or CANCELLED as for send; INVALID for ttl or netif_index above 255,
+// a netif_index with no netif, or an lwIP build without
+// LWIP_MULTICAST_TX_OPTIONS.
+zn_status_t zn_udp_multicast(zn_udp_t *t, const zn_identity_t *id, uint32_t ttl,
+                             uint32_t netif_index);
 
 // Queued datagrams, or 0 for a STALE or ended identity.
 uint32_t zn_udp_pending(const zn_udp_t *t, const zn_identity_t *id);
