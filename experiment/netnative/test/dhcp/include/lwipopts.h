@@ -27,7 +27,14 @@ typedef uint32_t sys_prot_t;
 #define LWIP_ACD                        0
 #define LWIP_DHCP_DOES_ACD_CHECK        0
 #define LWIP_IPV4                       1
-#define LWIP_IPV6                       0
+/* run.sh builds once IPv4 only and once dual stack, as the RP2 port
+ * (LWIP_IPV6 1). */
+#ifndef HARNESS_IPV6
+#define HARNESS_IPV6                    0
+#endif
+#define LWIP_IPV6                       HARNESS_IPV6
+/* 64-bit host pointers do not fit the IPv6 fragment header. */
+#define IPV6_FRAG_COPYHEADER            1
 #define LWIP_RAW                        0
 #define LWIP_UDP                        1
 #define LWIP_TCP                        0

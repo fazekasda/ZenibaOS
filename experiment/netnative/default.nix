@@ -39,10 +39,11 @@
 #            own unix port (nettrust).
 # dhcpTests: patches/n50-ap-dhcp-server.patch, the AP-only DHCP server
 #            (N50), on a copy of the pinned netutils server over the pinned
-#            lwIP core: bind failure, AP scope, options, lease reuse,
-#            saturation, redaction, deinit, malformed input, the lwIP DHCP
-#            client, a differential against the stock server, an Arm
-#            compile and mutants. No image applies the patch.
+#            lwIP core, IPv4 only and dual stack: bind failure, AP scope,
+#            options, lease reuse, saturation, redaction, deinit, malformed
+#            input, long idle expiry, the lwIP DHCP client, a differential
+#            against the stock server, Arm compiles against the pico-sdk
+#            clock and mutants. No image applies the patch.
 # queueTests: firmware/net/queue.c, the guest to core 0 command queue
 #            (N11), under ASan and UBSan, TSan and plain, plus planted
 #            mutants of the queue that named cases must catch.
@@ -452,9 +453,10 @@ let
 
   # N50: patches/n50-ap-dhcp-server.patch, the AP-only DHCP server, applied
   # to a copy of the pinned shared/netutils/dhcpserver.c and run over the
-  # pinned lwIP core. Needs no image and no unix port. 3 source checks, 11
-  # cases in the sanitized run, 2 builds, the differential against the
-  # stock server, the Arm compile and 23 mutants. No image applies the
+  # pinned lwIP core. Needs no image and no unix port. 3 source checks, 13
+  # cases in the sanitized run, 3 builds (IPv4 sanitized and plain, dual
+  # stack sanitized), the differential against the stock server, 2 Arm
+  # compiles against the pico-sdk clock and 26 mutants. No image applies the
   # patch; enabling it is the mode switch's and the image rows' job.
   dhcpTests =
     pkgs.runCommandCC "check-netnative-dhcp-tests"
@@ -477,17 +479,19 @@ let
         status=0
         ARM_CC=arm-none-eabi-gcc bash "$src/experiment/netnative/test/dhcp/run.sh" \
           ${pinned.micropython} ${lwipSrc} "$src/experiment/netnative/patches/n50-ap-dhcp-server.patch" \
-          "$TMPDIR/dhcp" > test-log 2>&1 || status=$?
+          "$TMPDIR/dhcp" ${pinned."pico-sdk"} > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
         ! grep -q '^FAIL ' test-log
-        test "$(grep -c '^ok   ' test-log)" -eq 41
+        test "$(grep -c '^ok   ' test-log)" -eq 48
         grep -qx 'dhcp host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
         grep -q '^ok   differential: 200 seeds, ' test-log
-        grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 23
+        grep -qx 'ok   build dual stack sanitized (status 0)' test-log
+        grep -qx 'ok   build arm (cortex-m33, soft-float, LWIP_IPV6 0, pico-sdk clock)' test-log
+        grep -qx 'ok   build arm (cortex-m33, soft-float, LWIP_IPV6 1, pico-sdk clock)' test-log
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 26
         grep -qx 'dhcp harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"

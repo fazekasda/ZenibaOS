@@ -10,20 +10,29 @@
 
  #include <stdio.h>
  #include <string.h>
-@@ -36,8 +39,12 @@
+@@ -36,8 +39,21 @@
  #if MICROPY_PY_LWIP
 
  #include "shared/netutils/dhcpserver.h"
 +#include "lwip/netif.h"
  #include "lwip/udp.h"
 
++// A monotonic 64-bit millisecond clock. A 32-bit tick compared by wrapping
++// difference reads an expiry more than 2^31 ms old as in the future, so a
++// server idle for 25 days would keep a full pool of expired leases. The
++// pico-sdk boot timer counts microseconds in 64 bits and does not wrap.
++#ifndef DHCPS_TICKS_MS64
++#include "pico/time.h"
++#define DHCPS_TICKS_MS64() (to_us_since_boot(get_absolute_time()) / 1000u)
++#endif
++
 +#define BOOTREQUEST     (1)
 +#define BOOTREPLY       (2)
 +
  #define DHCPDISCOVER    (1)
  #define DHCPOFFER       (2)
  #define DHCPREQUEST     (3)
-@@ -65,10 +72,14 @@
+@@ -65,10 +81,14 @@
  #define PORT_DHCP_SERVER (67)
  #define PORT_DHCP_CLIENT (68)
 
@@ -40,7 +49,7 @@
  typedef struct {
      uint8_t op; // message opcode
      uint8_t htype; // hardware address type
-@@ -87,67 +98,20 @@
+@@ -87,67 +107,20 @@
      uint8_t options[312]; // optional parameters, variable, starts with magic
  } dhcp_msg_t;
 
@@ -84,8 +93,7 @@
 -    }
 -
 -    memcpy(p->payload, buf, len);
-+static const uint8_t magic_cookie[4] = {99, 130, 83, 99};
-
+-
 -    ip_addr_t dest;
 -    IP_ADDR4(&dest, ip >> 24 & 0xff, ip >> 16 & 0xff, ip >> 8 & 0xff, ip & 0xff);
 -    err_t err;
@@ -100,7 +108,8 @@
 -    if (err != ERR_OK) {
 -        return err;
 -    }
--
++static const uint8_t magic_cookie[4] = {99, 130, 83, 99};
+
 -    return len;
 -}
 -
@@ -121,7 +130,7 @@
          if (opt[i] == cmd) {
              return &opt[i];
          }
-@@ -183,6 +147,89 @@
+@@ -183,6 +156,89 @@
      *opt = o;
  }
 
@@ -156,13 +165,13 @@
 +    return off < DHCPS_MAX_IP ? (int)off : DHCPS_MAX_IP;
 +}
 +
-+static bool lease_live(const dhcp_server_lease_t *l, uint32_t now) {
-+    return l->state != DHCPS_LEASE_FREE && (int32_t)(l->expiry - now) > 0;
++static bool lease_live(const dhcp_server_lease_t *l, uint64_t now) {
++    return l->state != DHCPS_LEASE_FREE && l->expiry > now;
 +}
 +
 +// Frees every lease whose time ran out. The client address is kept so the
 +// same client gets the same address back while nobody else takes it.
-+static void sweep(dhcp_server_t *d, uint32_t now) {
++static void sweep(dhcp_server_t *d, uint64_t now) {
 +    for (int i = 0; i < DHCPS_MAX_IP; ++i) {
 +        if (d->lease[i].state != DHCPS_LEASE_FREE && !lease_live(&d->lease[i], now)) {
 +            d->lease[i].state = DHCPS_LEASE_FREE;
@@ -211,7 +220,7 @@
  static void dhcp_server_process(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_addr_t *src_addr, u16_t src_port) {
      dhcp_server_t *d = arg;
      (void)upcb;
-@@ -192,120 +239,211 @@
+@@ -192,120 +248,214 @@
      // This is around 548 bytes
      dhcp_msg_t dhcp_msg;
 
@@ -283,7 +292,7 @@
 +        return;
 +    }
 +
-+    uint32_t now = mp_hal_ticks_ms();
++    uint64_t now = DHCPS_TICKS_MS64();
 +    sweep(d, now);
 +
 +    uint8_t reply_type;
@@ -429,8 +438,13 @@
  }
 
  void dhcp_server_init(dhcp_server_t *d, ip_addr_t *ip, ip_addr_t *nm) {
-     ip_addr_copy(d->ip, *ip);
-     ip_addr_copy(d->nm, *nm);
+-    ip_addr_copy(d->ip, *ip);
+-    ip_addr_copy(d->nm, *nm);
++    // cyw43_cb_tcpip_init fills only the IPv4 part of its ip_addr_t values;
++    // with LWIP_IPV6 (on in the RP2 port) their type byte is never set. Read
++    // the IPv4 part alone and build typed IPv4 addresses from it.
++    ip_addr_copy_from_ip4(d->ip, *ip_2_ip4(ip));
++    ip_addr_copy_from_ip4(d->nm, *ip_2_ip4(nm));
      memset(d->lease, 0, sizeof(d->lease));
 -    d->send_router = true;
 -    if (dhcp_socket_new_dgram(&d->udp, d, dhcp_server_process) != 0) {
@@ -445,7 +459,7 @@
 +    uint32_t mask = server_mask(d);
 +    uint32_t base = pool_base(d);
 +    uint32_t last = base + DHCPS_MAX_IP - 1;
-+    if (!IP_IS_V4(ip) || mask == 0 || (last & mask) != (sip & mask)
++    if (mask == 0 || (last & mask) != (sip & mask)
 +        || (sip - base) < DHCPS_MAX_IP) {
 +        d->status = -MP_EINVAL;
          return;
@@ -456,7 +470,7 @@
 +    struct netif *netif = NULL;
 +    struct netif *n;
 +    NETIF_FOREACH(n) {
-+        if (ip4_addr_eq(netif_ip4_addr(n), ip_2_ip4(ip))) {
++        if (ip4_addr_eq(netif_ip4_addr(n), ip_2_ip4(&d->ip))) {
 +            netif = n;
 +            break;
 +        }
@@ -501,7 +515,7 @@
  #endif // MICROPY_PY_LWIP
 --- a/shared/netutils/dhcpserver.h
 +++ b/shared/netutils/dhcpserver.h
-@@ -26,14 +26,46 @@
+@@ -26,14 +26,52 @@
  #ifndef MICROPY_INCLUDED_LIB_NETUTILS_DHCPSERVER_H
  #define MICROPY_INCLUDED_LIB_NETUTILS_DHCPSERVER_H
 
@@ -519,6 +533,8 @@
 +//   only, so requests arriving on any other interface are not answered.
 +//   dhcp_server_status() reports whether init succeeded: 0 when serving,
 +//   otherwise a negative MP_E* value. A failed init holds no PCB.
++// - Only the IPv4 part of ip and nm is read, as cyw43_cb_tcpip_init sets
++//   no type byte when LWIP_IPV6 is on. The PCB is IPv4.
 +// - Router and DNS options are off by default. Set send_router or send_dns
 +//   under the lwIP core lock to advertise the server address for them; the
 +//   next reply uses the new value.
@@ -529,6 +545,10 @@
 +//   its own address, even after the lease ran out, unless another client
 +//   took it. REQUEST with a bad or taken address gets a NAK. RELEASE frees
 +//   the lease. The renewing form, ciaddr without option 50, is accepted.
++// - Offers and leases end by a 64-bit monotonic millisecond clock,
++//   DHCPS_TICKS_MS64(), the pico-sdk boot timer by default. It does not wrap,
++//   so a server idle for any time frees every expired lease on the next
++//   request. A port without pico-sdk defines DHCPS_TICKS_MS64.
 +// - Nothing is printed. Client hardware addresses stay in the lease table
 +//   only, and deinit wipes the table.
 +
@@ -545,11 +565,11 @@
      uint8_t mac[6];
 -    uint16_t expiry;
 +    uint8_t state; // DHCPS_LEASE_*
-+    uint32_t expiry; // mp_hal_ticks_ms() value; compared by wrapping difference
++    uint64_t expiry; // DHCPS_TICKS_MS64() value at which the offer or lease ends
  } dhcp_server_lease_t;
 
  typedef struct _dhcp_server_t {
-@@ -41,10 +73,13 @@
+@@ -41,10 +79,13 @@
      ip_addr_t nm;
      dhcp_server_lease_t lease[DHCPS_MAX_IP];
      struct udp_pcb *udp;

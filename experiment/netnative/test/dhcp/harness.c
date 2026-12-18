@@ -75,8 +75,14 @@ static void mac_of(uint8_t mac[6], int n) {
     mac[5] = (uint8_t)n;
 }
 
+/* As cyw43_cb_tcpip_init does: only the IPv4 part is written. With
+ * LWIP_IPV6 the rest of ip_addr_t, the type byte included, holds whatever
+ * the stack had; here a poison value. */
+static uint8_t poison = 0xa5;
+
 static void addr(ip_addr_t *a, uint32_t v) {
-    ip_addr_set_ip4_u32(a, lwip_htonl(v));
+    memset(a, poison, sizeof(*a));
+    ip4_addr_set_u32(ip_2_ip4(a), lwip_htonl(v));
 }
 
 static void start(void) {
@@ -782,6 +788,78 @@ static void case_fuzz(void) {
     pass();
 }
 
+#define DAY_MS (24ull * 3600ull * 1000ull)
+
+static void case_long_idle(void) {
+    reset("long idle");
+    start();
+    /* A full pool of leases, then 30 days without a request. A 32-bit tick
+     * compared by wrapping difference reads them as live after 24.8 days. */
+    for (int c = 0; c < DHCPS_MAX_IP; ++c) {
+        CHECK(bind(100 + c) == POOL_IP(c));
+    }
+    CHECK(discover(120).valid == false && replies == 0);
+    now_ms += 30 * DAY_MS;
+    reply_t r = discover(120);
+    CHECK(replies == 1 && r.type == MSG_OFFER);
+    CHECK(request(120, r.yiaddr, true).type == MSG_ACK);
+    /* Fill it again, then 50 days: past 2^32 ms since boot. */
+    for (int c = 1; c < DHCPS_MAX_IP; ++c) {
+        CHECK(bind(130 + c) != 0);
+    }
+    CHECK(discover(140).valid == false && replies == 0);
+    now_ms += 50 * DAY_MS;
+    CHECK(now_ms > 0xffffffffull);
+    r = discover(140);
+    CHECK(replies == 1 && r.type == MSG_OFFER);
+    /* A pool of outstanding offers, then 30 days. */
+    dhcp_server_deinit(&server);
+    start();
+    for (int c = 0; c < DHCPS_MAX_IP; ++c) {
+        CHECK(discover(150 + c).type == MSG_OFFER);
+    }
+    CHECK(discover(160).valid == false && replies == 0);
+    now_ms += 30 * DAY_MS;
+    r = discover(160);
+    CHECK(replies == 1 && r.type == MSG_OFFER);
+    /* Short intervals still end on time across the 32-bit boundary. */
+    now_ms = 0xffffffffull - 2000;
+    r = discover(161);
+    uint32_t held = r.yiaddr;
+    now_ms += DHCPS_OFFER_MS - 1;
+    CHECK(request(162, held, true).type == MSG_NAK);
+    now_ms += 2;
+    CHECK(request(162, held, true).type == MSG_ACK);
+    dhcp_server_deinit(&server);
+    pass();
+}
+
+static void case_dual_stack(void) {
+    reset("dual stack");
+    /* Type bytes the driver never sets: each must still give an IPv4 server
+     * that binds, answers and names itself. */
+    static const uint8_t types[] = {0x00, 0x06, 0x2e, 0xa5, 0xff};
+    for (size_t i = 0; i < sizeof(types); ++i) {
+        poison = types[i];
+        start();
+        CHECK(dhcp_server_status(&server) == 0);
+#if LWIP_IPV6
+        CHECK(IP_IS_V4_VAL(server.ip) && IP_IS_V4_VAL(server.nm));
+        CHECK(IP_IS_V4_VAL(server.udp->local_ip));
+#endif
+        reply_t r = discover(170 + (int)i);
+        CHECK(replies == 1 && r.type == MSG_OFFER && r.yiaddr == POOL_IP(0));
+        CHECK(r.server == SERVER_IP && r.mask == 0xffffff00u);
+        CHECK(wire_get(0)->src == SERVER_IP && wire_get(0)->dst == 0xffffffffu);
+        r = request(170 + (int)i, POOL_IP(0), true);
+        CHECK(r.type == MSG_ACK && r.yiaddr == POOL_IP(0));
+        dhcp_server_deinit(&server);
+    }
+    poison = 0xa5;
+    printf("     ip stack: %s\n", LWIP_IPV6 ? "dual (LWIP_IPV6 1)" : "IPv4 only");
+    pass();
+}
+
 static void case_lwip_client(void) {
     reset("lwip client");
     start();
@@ -820,7 +898,7 @@ static void case_lwip_client(void) {
         CHECK(lwip_ntohl(ip4_addr_get_u32(netif_ip4_addr(n))) == got[c]);
         int slot = (int)(got[c] - POOL_IP(0));
         CHECK(server.lease[slot].state == DHCPS_LEASE_BOUND);
-        CHECK((int32_t)(server.lease[slot].expiry - now_ms) > (int32_t)(DHCPS_LEASE_MS / 2));
+        CHECK(server.lease[slot].expiry > now_ms + DHCPS_LEASE_MS / 2);
     }
     /* A client that releases frees its lease. */
     int slot0 = (int)(got[0] - POOL_IP(0));
@@ -851,6 +929,8 @@ int main(void) {
     case_malformed();
     case_fuzz();
     case_lwip_client();
+    case_long_idle();
+    case_dual_stack();
     if (failures == 0) {
         printf("dhcp host tests: ok\n");
         return 0;

@@ -18,7 +18,9 @@
 #define WIRE_CLIENTS 4
 extern struct netif wire_ap, wire_sta, wire_client[WIRE_CLIENTS];
 
-extern uint32_t now_ms;
+/* The 64-bit millisecond clock of the server (DHCPS_TICKS_MS64). lwIP and
+ * mp_hal_ticks_ms see its low 32 bits, as on the device. */
+extern uint64_t now_ms;
 
 /* lwIP init and netif setup. Call once. */
 void wire_init(void);

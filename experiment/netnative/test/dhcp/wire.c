@@ -13,14 +13,18 @@
 
 struct netif wire_ap, wire_sta, wire_client[WIRE_CLIENTS];
 
-uint32_t now_ms;
+uint64_t now_ms;
 static uint32_t rand_state = 1;
 
 u32_t sys_now(void) {
-    return now_ms;
+    return (u32_t)now_ms;
 }
 
 uint32_t mp_hal_ticks_ms(void) {
+    return (uint32_t)now_ms;
+}
+
+uint64_t harness_ticks_ms64(void) {
     return now_ms;
 }
 

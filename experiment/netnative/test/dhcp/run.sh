@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # N50: build and run the AP-only DHCP server host harness.
 #
-# usage: run.sh <pinned micropython> <pinned lwIP> <n50 patch> <work directory>
+# usage: run.sh <pinned micropython> <pinned lwIP> <n50 patch> <work directory> [pinned pico-sdk]
 #
 # Copies shared/netutils/dhcpserver.c and .h out of the pinned MicroPython
 # twice: once unchanged (stock) and once with the N50 patch applied. Checks
@@ -9,10 +9,11 @@
 # CMakeLists.txt builds, and that it prints nothing. Builds harness.c with
 # the patched server and the unmodified lwIP core, once with AddressSanitizer
 # and UndefinedBehaviorSanitizer and once optimised without them, and runs
-# both. Builds diff.c with each server and compares the transcripts. Then
+# both, then once more with IPv6 on (dual stack, as in the RP2 port). Builds diff.c with each server and compares the transcripts. Then
 # plants one defect per mutant in the patched server and requires the named
-# case to fail each one. With ARM_CC set, also compiles the patched server
-# for the Cortex-M33 with the soft-float ABI. Writes only below the work
+# case to fail each one, on the dual stack build. With ARM_CC and the pico-sdk
+# set, also compiles the patched server for the Cortex-M33 with the soft-float
+# ABI against the pico-sdk boot timer, IPv4 only and dual stack. Writes only below the work
 # directory.
 set -euo pipefail
 
@@ -20,6 +21,7 @@ mpy=$1
 lwip=$2
 patchfile=$3
 work=$4
+pico=${5:-}
 here=$(cd "$(dirname "$0")" && pwd)
 cc=${CC:-cc}
 
@@ -59,6 +61,8 @@ fi
 mapfile -t srcs < <(find "$lwip/src/core" -maxdepth 1 -name '*.c' | sort;
                     find "$lwip/src/core/ipv4" -maxdepth 1 -name '*.c' | sort)
 test "${#srcs[@]}" -gt 15
+mapfile -t srcs6 < <(find "$lwip/src/core/ipv6" -maxdepth 1 -name '*.c' | sort)
+test "${#srcs6[@]}" -gt 5
 
 includes=(-I "$here/include" -I "$here" -I "$lwip/src/include")
 common=(-std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter
@@ -66,16 +70,21 @@ common=(-std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter
 # The server's output calls are renamed so the harness counts them. The stock
 # header takes bool from the MicroPython headers, which the harness leaves out.
 # _FORTIFY_SOURCE would turn printf into an inline wrapper and undo the rename.
+# The server clock is the harness clock.
 server_flags=(-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -include stdbool.h -DMICROPY_PY_LWIP=1 -Dprintf=harness_printf -Dputs=harness_puts
-              -Dfprintf=harness_fprintf)
+              -Dfprintf=harness_fprintf "-DDHCPS_TICKS_MS64()=harness_ticks_ms64()")
 
 build() { # name, main, tree, extra flags...
   local name=$1 main=$2 tree=$3; shift 3
+  local lwip_srcs=("${srcs[@]}")
+  if [[ " $* " == *" -DHARNESS_IPV6=1 "* ]]; then
+    lwip_srcs+=("${srcs6[@]}")
+  fi
   mkdir -p "$work/obj-$name"
   "$cc" "${common[@]}" -I "$tree" "${server_flags[@]}" "$@" \
     -c -o "$work/obj-$name/server.o" "$tree/shared/netutils/dhcpserver.c"
   "$cc" "${common[@]}" -I "$tree" "$@" -o "$work/$name" "$here/$main" "$here/wire.c" \
-    "$work/obj-$name/server.o" "${srcs[@]}"
+    "$work/obj-$name/server.o" "${lwip_srcs[@]}"
 }
 
 build sanitized harness.c "$work/patched" -O1 -g -fno-omit-frame-pointer \
@@ -93,6 +102,15 @@ else
   cat "$work/plain.log"; echo "FAIL build plain"; status=1
 fi
 
+build dual harness.c "$work/patched" -DHARNESS_IPV6=1 -O1 -g -fno-omit-frame-pointer \
+  -fsanitize=address,undefined -fno-sanitize-recover=all
+if ASAN_OPTIONS=detect_leaks=1 "$work/dual" > "$work/dual.log" 2>&1 \
+   && grep -qx 'dhcp host tests: ok' "$work/dual.log" && grep -q 'ip stack: dual' "$work/dual.log"; then
+  echo "ok   build dual stack sanitized (status 0)"
+else
+  cat "$work/dual.log"; echo "FAIL build dual stack"; status=1
+fi
+
 # Differential against the stock server.
 build diff-stock diff.c "$work/stock" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 build diff-patched diff.c "$work/patched" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -108,13 +126,27 @@ else
   echo "FAIL differential ($steps steps, $acks ACKs)"; status=1
 fi
 
+# The Arm compile takes DHCPS_TICKS_MS64 from the pinned pico-sdk boot timer,
+# the default on the device. include-pico stands in for its generated headers.
 if [ -n "${ARM_CC:-}" ]; then
-  if "$ARM_CC" -std=gnu11 -Wall -Wextra -Werror -Os -mcpu=cortex-m33 -mthumb \
-       -mfloat-abi=soft -DMICROPY_PY_LWIP=1 -I "$here/include" -I "$work/patched" \
-       -I "$lwip/src/include" -c -o "$work/dhcpserver-arm.o" "$server"; then
-    echo "ok   build arm (cortex-m33, soft-float)"
+  if [ -z "$pico" ]; then
+    echo "FAIL build arm: no pico-sdk given"; status=1
   else
-    echo "FAIL build arm"; status=1
+    pico_inc=()
+    while read -r d; do pico_inc+=(-I "$d"); done < <(find "$pico/src/common" "$pico/src/rp2_common" \
+      "$pico/src/rp2350" -type d -name include -not -path '*host*' -not -path '*riscv*' | sort)
+    for stack in 0 1; do
+      if "$ARM_CC" -std=gnu11 -Wall -Wextra -Werror -Os -mcpu=cortex-m33 -mthumb \
+           -mfloat-abi=soft -DMICROPY_PY_LWIP=1 -DHARNESS_IPV6=$stack -DPICO_RP2350=1 \
+           -DPICO_ON_DEVICE=1 -DPICO_CONFIG_HEADER=empty_config.h -I "$here/include" \
+           -I "$work/patched" -I "$lwip/src/include" -I "$here/include-pico" "${pico_inc[@]}" \
+           -c -o "$work/dhcpserver-arm$stack.o" "$server" \
+         && "${ARM_CC%gcc}nm" "$work/dhcpserver-arm$stack.o" | grep -q ' U time_us_64$'; then
+        echo "ok   build arm (cortex-m33, soft-float, LWIP_IPV6 $stack, pico-sdk clock)"
+      else
+        echo "FAIL build arm (LWIP_IPV6 $stack)"; status=1
+      fi
+    done
   fi
 fi
 
@@ -133,7 +165,10 @@ mutants=(
   "option selection@@                want = get_be32(dhcp_msg.ciaddr);@@                want = 0;"
   "option selection@@                reply_type = DHCPNACK;@@                return;"
   "lease reuse@@            if (never == DHCPS_MAX_IP && mac_is_zero(l->mac)) {@@            if (never == DHCPS_MAX_IP) {"
-  "lease reuse@@    return l->state != DHCPS_LEASE_FREE && (int32_t)(l->expiry - now) > 0;@@    return l->state != DHCPS_LEASE_FREE \&\& l->expiry > now;"
+  "long idle@@    return l->state != DHCPS_LEASE_FREE && l->expiry > now;@@    return l->state != DHCPS_LEASE_FREE \&\& (int32_t)(uint32_t)(l->expiry - now) > 0;"
+  "long idle@@    uint64_t now = DHCPS_TICKS_MS64();@@    uint64_t now = (uint32_t)DHCPS_TICKS_MS64();"
+  "dual stack@@    ip_addr_copy_from_ip4(d->ip, \*ip_2_ip4(ip));@@    ip_addr_copy(d->ip, *ip);"
+  "bind@@    if (mask == 0 @@    if (!IP_IS_V4(ip) || mask == 0 "
   "lease reuse@@                l->expiry = now + DHCPS_OFFER_MS;@@                l->expiry = now + DHCPS_LEASE_MS;"
   "lease reuse@@            if (l->state != DHCPS_LEASE_BOUND) {@@            if (l->state == DHCPS_LEASE_FREE) {"
   "lease reuse@@                    if (i != yi && memcmp@@                    if (0 \&\& memcmp"
@@ -161,7 +196,7 @@ for row in "${mutants[@]}"; do
   if cmp -s "$server" "$work/mutant$m/shared/netutils/dhcpserver.c"; then
     echo "FAIL mutant $m did not apply"; status=1; continue
   fi
-  build "mutant$m/run" harness.c "$work/mutant$m" -O1 -g -fsanitize=address,undefined \
+  build "mutant$m/run" harness.c "$work/mutant$m" -DHARNESS_IPV6=1 -O1 -g -fsanitize=address,undefined \
     -fno-sanitize-recover=all -Wno-unused-variable -Wno-unused-but-set-variable \
     -Wno-unused-value -Wno-unused-function
   if ASAN_OPTIONS=detect_leaks=1 "$work/mutant$m/run" > "$work/mutant$m.log" 2>&1; then
