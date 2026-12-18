@@ -361,6 +361,9 @@
           netnative-net-ops-tests = netnative.netOpsTests;
           # Task N13. Stop and soft reset of network resources.
           netnative-net-life-tests = netnative.netLifeTests;
+          # Task N53. Multicast groups and the UDP multicast opt-in over the
+          # pinned lwIP core with IGMP and mDNS.
+          netnative-multicast-tests = netnative.multicastTests;
           # Task N14a. The port lock in a patched runtime, linked into an
           # isolated netnative firmware build; no image changes.
           tufty2350-netnative-port-lock-link = netnative.portLockLink;
