@@ -17,4 +17,5 @@ pub mod scan;
 pub mod schedule;
 pub mod sntp;
 pub mod station;
+pub mod transfer;
 pub mod ws;
