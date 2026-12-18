@@ -389,3 +389,20 @@ zn_status_t zn_tcp_rx_release(zn_tcp_rx_t *rx, const zn_identity_t *id) {
     memset(e, 0, sizeof(*e));
     return ZN_STATUS_OK;
 }
+
+zn_status_t zn_tcp_rx_detach(zn_tcp_rx_t *rx, const zn_identity_t *id, struct tcp_pcb **out) {
+    if (out != NULL)
+        *out = NULL;
+    zn_tcp_rx_entry_t *e = find(rx, id);
+    if (e == NULL)
+        return ZN_STATUS_STALE;
+    if (out == NULL)
+        return ZN_STATUS_INVALID;
+    drop_chain(rx, e);
+    struct tcp_pcb *pcb = e->pcb;
+    if (pcb != NULL)
+        detach(pcb);
+    memset(e, 0, sizeof(*e));
+    *out = pcb;
+    return ZN_STATUS_OK;
+}

@@ -87,6 +87,10 @@
 # tcpRxTests: firmware/net/tcp_rx.c, raw TCP stream receive (N31), with
 #            tcp_connect.c and tcp_tx.c over the pinned lwIP core: ASan
 #            and UBSan and plain, planted mutants and an Arm compile.
+# tcpCloseTests: firmware/net/tcp_close.c, raw TCP stream close (N33),
+#            with tcp_rx.c, tcp_connect.c and tcp_tx.c over the pinned lwIP
+#            core: ASan and UBSan and plain, a random model check, planted
+#            mutants and an Arm compile.
 # udpTests: firmware/net/udp.c, raw UDP endpoints (N27), over the pinned
 #            lwIP core with the N07 options: ASan and UBSan and plain, a
 #            model differential, planted mutants and an Arm compile.
@@ -863,6 +867,39 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no image and no unix port. 13 cases, 2 builds, 14 mutants and
+  # two Arm compiles.
+  tcpCloseTests =
+    pkgs.runCommandCC "check-netnative-tcp-close-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/lwip/include
+            ./test/native/tcp_close
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/tcp_close/run.sh" "$src/firmware/net" \
+          ${lwipSrc} "$src/experiment/netnative/test/lwip/include" "$TMPDIR/tcp" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 31
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+          grep -qx "note $b random: 8 seeds, 1200 steps, [0-9]* streams, 0 mismatches" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 14
+        test "$(grep -c '^ok   arm compile ' test-log)" -eq 2
+        grep -qx 'tcp close host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   # Needs no image and no unix port. 14 cases, 2 builds, 12 mutants and
   # the Arm compile.
   udpTests =
@@ -1217,6 +1254,7 @@ in
     tcpTxTests
     udpTests
     tcpRxTests
+    tcpCloseTests
     netOpsTests
     netLifeTests
     modznetTests
