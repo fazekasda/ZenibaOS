@@ -392,6 +392,9 @@
           # Task N14b. The znet base module and its event batch on an
           # isolated unix port.
           netnative-modznet-tests = netnative.modznetTests;
+          # Task N41. The legacy network facade over the real N40 transfer,
+          # on an isolated unix port with the V1 modules as the oracle.
+          netnative-legacy-tests = netnative.legacyTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =
