@@ -356,6 +356,8 @@
           netnative-step-tests = netnative.stepTests;
           # Task N30. The raw TCP client connect over the pinned lwIP core.
           netnative-tcp-connect-tests = netnative.tcpConnectTests;
+          # Task N31. Raw TCP stream receive over the pinned lwIP core.
+          netnative-tcp-rx-tests = netnative.tcpRxTests;
           # Task N32. The raw TCP stream send over the pinned lwIP core.
           netnative-tcp-tx-tests = netnative.tcpTxTests;
           # Task N27. Raw UDP endpoints over the pinned lwIP core.
