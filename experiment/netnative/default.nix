@@ -48,6 +48,10 @@
 #            lwIP core. OpenSSL makes the fixtures at build time: valid,
 #            wrong name, expired, future, wrong CA, bad anchors, unset
 #            clock, no fallback, planted mutants and an Arm compile.
+# transferTests: firmware/src/net/transfer.rs (N40) as a test static
+#            library over tls_client.c, tls_bio.c and the stream files with
+#            the pinned Mbed TLS and lwIP: verified paced transfers, refused
+#            certificates, backpressure, drain, cancel and mutants.
 # dhcpTests: patches/n50-ap-dhcp-server.patch, the AP-only DHCP server
 #            (N50), on a copy of the pinned netutils server over the pinned
 #            lwIP core, IPv4 only and dual stack: bind failure, AP scope,
@@ -550,7 +554,9 @@ let
   # configuration unchanged, against a server with a real certificate on
   # the pinned lwIP core. gen.sh makes synthetic fixtures with OpenSSL at
   # build time; nothing is committed. Needs no image and no unix port. No
-  # image links tls_client.c; the transfer row (N40) will.
+  # image links tls_client.c; transferTests drives it from the N40 Rust
+  # transfer on the host only, and linking it into an image belongs to the
+  # image rows.
   tlsClientTests =
     pkgs.runCommandCC "check-netnative-tls-client-tests"
       {
@@ -583,6 +589,55 @@ let
         test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 18
         grep -q '^ok   arm compile ' test-log
         test "$(tail -n 1 test-log)" = "tls client host tests: ok"
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
+
+  # N40: firmware/src/net/transfer.rs, unchanged, as a test static library
+  # (transfer_bridge.rs) driving the N36 client, N35 and the N30 to N33
+  # stream files on the pinned lwIP core against HTTPS servers on the same
+  # stack, with the N36 harness and fixtures. One and two paced transfers
+  # with request counts and digests, refused certificates with no request,
+  # the clock rule, backpressure, drain and cancel, sanitized and plain,
+  # and 6 mutants of transfer.rs. Needs no image and no unix port.
+  transferTests =
+    pkgs.runCommandCC "check-netnative-transfer-tests"
+      {
+        nativeBuildInputs = [
+          rust
+          pkgs.openssl
+        ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ../../firmware/src/net/abi.rs
+            ../../firmware/src/net/schedule.rs
+            ../../firmware/src/net/transfer.rs
+            ../../firmware/src/net/http/body.rs
+            ../../firmware/src/net/http/head.rs
+            ../../firmware/src/net/http/legacy.rs
+            ./test/lwip/include
+            ./test/native/tls_client
+            ./test/native/transfer
+          ];
+        };
+      }
+      ''
+        status=0
+        JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/transfer/run.sh" \
+          "$src" ${lwipSrc} "$src/experiment/netnative/test/lwip/include" \
+          ${pinned.mbedtls} ${pinned.micropython} "$TMPDIR/transfer" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 18
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+          grep -qx "note $b two concurrent verified paced transfers: 2 transfers, [0-9]* handshake calls, [0-9]* busy, [0-9]* passes with all in body" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 6
+        test "$(tail -n 1 test-log)" = "transfer integration tests: ok"
         mkdir "$out"
         cp test-log "$out/"
       '';
@@ -1371,6 +1426,7 @@ in
     trustTests
     tlsBioTests
     tlsClientTests
+    transferTests
     dhcpTests
     profileTests
     queueTests
