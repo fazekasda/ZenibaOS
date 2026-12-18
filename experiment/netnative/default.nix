@@ -90,10 +90,14 @@
 # portLockLink: patches/n14a-runtime-port-lock.patch, the port lock of
 #            zeniba_net_ops.h in zeniba_runtime.c (N14a). Applies the N13
 #            and N14a patches to a copy of the runtime, adds
-#            zeniba_net_ops.c and zeniba_net_life.c to its CMake sources and
-#            builds the netnative firmware from them, then checks the ELF
-#            symbols. A check only: the image, the V1 candidate and
-#            `image` above stay unpatched.
+#            zeniba_net_ops.c, zeniba_net_life.c and the N14b modznet.c to
+#            its CMake sources and builds the netnative firmware from them,
+#            then checks the ELF symbols. A check only: the image, the V1
+#            candidate and `image` above stay unpatched.
+# modznetTests: firmware/runtime/modznet.c, the znet base module and its
+#            bounded event batch (N14b), on its own unix port (netznet in
+#            experiment/unix-ports.nix) with the real zeniba_ops.c and
+#            zeniba_net_ops.c and a test binding that plays the runtime.
 # timeQueryTests: firmware/net/time_query.c, the system time query (N29),
 #            with the real resolver.c and udp.c and the rules of
 #            firmware/src/net/sntp.rs through a test-only Rust shim, over
@@ -892,9 +896,37 @@ let
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # N14b: test/native/modznet/test_modznet.py on the netznet unix port, the
+  # znet module with the real operation and watch tables. The greps name
+  # every case, so an empty run cannot pass.
+  modznetTests =
+    pkgs.runCommand "check-netnative-modznet-tests"
+      {
+        src = fs.toSource {
+          root = ../..;
+          fileset = ./test/native/modznet/test_modznet.py;
+        };
+      }
+      ''
+        status=0
+        ${ports.netznet}/bin/micropython "$src/experiment/netnative/test/native/modznet/test_modznet.py" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        for c in register_before_service error_snapshot watch_after_service publish_races_watch coalescing \
+          bounded_batch no_retained_buffer failed_rooting failed_take_restores \
+          cancel_and_unwatch generation_isolation reset; do
+          grep -qx "case_$c: ok" test-log
+        done
+        grep -qx 'modznet: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
+
   # The runtime directory the link check builds from: the image's runtime
   # sources with the N13 and N14a patches applied and the two network
-  # tables added to the user C module. zeniba_net_ops.h needs net_abi.h.
+  # tables and the N14b znet module (modznet.c) added to the user C module.
+  # zeniba_net_ops.h and modznet.h need net_abi.h.
   portLockRuntime =
     pkgs.runCommand "netnative-n14a-runtime"
       {
@@ -928,7 +960,8 @@ let
           '    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_ops.c' \
           '    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_ops.c
             ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_ops.c
-            ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_life.c'
+            ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_life.c
+            ''${CMAKE_CURRENT_LIST_DIR}/modznet.c'
       '';
 
   # The netnative firmware built from portLockRuntime. Never installed or
@@ -966,12 +999,21 @@ let
           grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined in $elf"; exit 1; }
           say "ok   $f defined"
         done
-        if grep -qE " U zno_| U znl_" syms; then say "FAIL undefined network symbol"; exit 1; fi
-        say "ok   no undefined zno_ or znl_ symbol"
+        # N14b: the znet module and its three functions are linked; the
+        # module table keeps them. znb_publish and znb_reset have no caller
+        # before N45, so the linker drops them.
+        grep -qE " R znet_module\$" syms || { say "FAIL znet_module not in $elf"; exit 1; }
+        say "ok   znet_module defined"
+        for f in znet_watch znet_events znet_unwatch; do
+          grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined in $elf"; exit 1; }
+          say "ok   $f defined"
+        done
+        if grep -qE " U (zno|znl|znb|znet)_" syms; then say "FAIL undefined network symbol"; exit 1; fi
+        say "ok   no undefined zno_, znl_, znb_ or znet_ symbol"
         # The default netnative image carries none of it.
         arm-none-eabi-nm ${image}/zenibaos-netnative.elf > base
-        if grep -qE " (zno|znl)_" base; then say "FAIL default image has network symbols"; exit 1; fi
-        say "ok   default netnative image has no zno_ or znl_ symbol"
+        if grep -qE " (zno|znl|znb|znet)_" base; then say "FAIL default image has network symbols"; exit 1; fi
+        say "ok   default netnative image has no zno_, znl_, znb_ or znet_ symbol"
         say "netnative port lock link: ok"
         mkdir "$out"
         cp test-log "$out/"
@@ -999,6 +1041,7 @@ in
     udpTests
     netOpsTests
     netLifeTests
+    modznetTests
     portLockLink
     timeQueryTests
     ;
