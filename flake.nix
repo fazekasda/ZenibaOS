@@ -357,6 +357,8 @@
           netnative-tcp-tx-tests = netnative.tcpTxTests;
           # Task N27. Raw UDP endpoints over the pinned lwIP core.
           netnative-udp-tests = netnative.udpTests;
+          # Task N29. The system time query over the resolver, UDP and SNTP rows.
+          netnative-time-query-tests = netnative.timeQueryTests;
           # Task N12. Readiness watches on operation handles.
           netnative-net-ops-tests = netnative.netOpsTests;
           # Task N13. Stop and soft reset of network resources.
@@ -367,6 +369,9 @@
           # Task N14a. The port lock in a patched runtime, linked into an
           # isolated netnative firmware build; no image changes.
           tufty2350-netnative-port-lock-link = netnative.portLockLink;
+          # Task N14b. The znet base module and its event batch on an
+          # isolated unix port.
+          netnative-modznet-tests = netnative.modznetTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =
