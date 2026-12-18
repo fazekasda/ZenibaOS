@@ -787,7 +787,7 @@ let
           > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        for c in register_before_service error_snapshot watch_after_service coalescing \
+        for c in register_before_service error_snapshot watch_after_service publish_races_watch coalescing \
           bounded_batch no_retained_buffer failed_rooting failed_take_restores \
           cancel_and_unwatch generation_isolation reset; do
           grep -qx "case_$c: ok" test-log

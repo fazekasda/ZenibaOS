@@ -26,6 +26,10 @@ static bool installed;
 static uint32_t fail_in;
 static uint32_t lock_depth; // nonzero while a port lock is held
 static uint32_t lock_calls_with_guest; // guest code ran under a port lock
+static bool race_armed;          // publish_before_watch() pending
+static zn_link_snapshot_t race_state;
+static zn_status_t race_error;
+static uint32_t race_lock_depth; // lock depth when the hook ran
 
 MP_REGISTER_ROOT_POINTER(mp_obj_t zntest_roots[ZO_SLOTS * ZO_PER_SLOT]);
 MP_REGISTER_ROOT_POINTER(mp_obj_t zntest_ctx[ZO_SLOTS]);
@@ -55,6 +59,16 @@ mp_obj_t zntest_handle_obj(uint32_t handle) {
         mp_raise_type(&mp_type_MemoryError);
     }
     return mp_obj_new_int_from_uint(handle);
+}
+
+// Called by modznet.c just before zno_watch(). Runs the armed publish there,
+// as core 0 would in the race window, and records that no lock was held.
+void zntest_before_watch(void) {
+    if (race_armed) {
+        race_armed = false;
+        race_lock_depth = lock_depth;
+        znb_publish(&race_state, race_error);
+    }
 }
 
 void zi_port_bound(uint8_t *slot, uint32_t *generation) {
@@ -105,6 +119,8 @@ static mp_obj_t zt_reset(void) {
     bound = false;
     fail_in = 0;
     lock_calls_with_guest = 0;
+    race_armed = false;
+    race_lock_depth = 0;
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zt_reset_obj, zt_reset);
@@ -249,6 +265,29 @@ static mp_obj_t zt_ready(size_t n_args, const mp_obj_t *args) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zt_ready_obj, 5, 5, zt_ready);
 
+// publish_before_watch(mode, phase, cause, interface_epoch, sequence, error):
+// the next watch() publishes this just before zno_watch(). Returns None.
+static mp_obj_t zt_race(size_t n_args, const mp_obj_t *args) {
+    (void)n_args;
+    memset(&race_state, 0, sizeof(race_state));
+    race_state.mode = (zn_link_mode_t)mp_obj_get_int(args[0]);
+    race_state.phase = (zn_link_phase_t)mp_obj_get_int(args[1]);
+    race_state.cause = (zn_link_cause_t)mp_obj_get_int(args[2]);
+    race_state.interface_epoch = u32(args[3]);
+    race_state.sequence = u32(args[4]);
+    race_error = (zn_status_t)mp_obj_get_int(args[5]);
+    race_armed = true;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zt_race_obj, 6, 6, zt_race);
+
+// race() -> (still armed, lock depth when the hook ran)
+static mp_obj_t zt_race_state(void) {
+    mp_obj_t items[2] = {mp_obj_new_bool(race_armed), mp_obj_new_int_from_uint(race_lock_depth)};
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zt_race_state_obj, zt_race_state);
+
 static mp_obj_t zt_fail(mp_obj_t n) {
     fail_in = u32(n);
     return mp_const_none;
@@ -295,6 +334,8 @@ static const mp_rom_map_elem_t zt_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_untrack), MP_ROM_PTR(&zt_untrack_obj) },
     { MP_ROM_QSTR(MP_QSTR_ready), MP_ROM_PTR(&zt_ready_obj) },
     { MP_ROM_QSTR(MP_QSTR_fail), MP_ROM_PTR(&zt_fail_obj) },
+    { MP_ROM_QSTR(MP_QSTR_publish_before_watch), MP_ROM_PTR(&zt_race_obj) },
+    { MP_ROM_QSTR(MP_QSTR_race), MP_ROM_PTR(&zt_race_state_obj) },
     { MP_ROM_QSTR(MP_QSTR_state), MP_ROM_PTR(&zt_state_obj) },
     { MP_ROM_QSTR(MP_QSTR_stats), MP_ROM_PTR(&zt_stats_obj) },
 };

@@ -31,6 +31,11 @@
 #define ZNB_HANDLE_OBJ(handle) mp_obj_new_int_from_uint(handle)
 #endif
 
+// The unix test build runs a publish here to force the race with watch().
+#ifndef ZNB_BEFORE_WATCH
+#define ZNB_BEFORE_WATCH() ((void)0)
+#endif
+
 typedef struct {
     uint32_t generation; // owner of the record; 0 if none
     uint32_t seen;       // publish count of the last snapshot taken; 0 if none
@@ -135,8 +140,8 @@ static mp_obj_t znet_watch(mp_obj_t callback) {
     uint32_t s = zno_port_lock();
     owners[slot].generation = generation;
     owners[slot].seen = 0;
-    bool available = published != 0;
     zno_port_unlock(s);
+    ZNB_BEFORE_WATCH();
     rc = zno_watch(slot, generation, handle);
     if (rc != ZN_STATUS_OK) {
         // The handle died between the reservation and here, for example a
@@ -144,6 +149,12 @@ static mp_obj_t znet_watch(mp_obj_t callback) {
         drop_watch(slot, generation, handle);
         raise_status(rc);
     }
+    // Read only now that the watch is live. A publish before this point
+    // found no live watch and did not signal; one after it signals itself.
+    // Either way one of the two signals, and a duplicate merges.
+    s = zno_port_lock();
+    bool available = published != 0;
+    zno_port_unlock(s);
     if (available) {
         (void)zo_signal(handle);
         count_signal();

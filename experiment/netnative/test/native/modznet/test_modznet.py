@@ -117,6 +117,35 @@ def case_watch_after_service():
     check(fg.flush() == (0, []), "only once")
 
 
+def case_publish_races_watch():
+    # The first publish lands after the owner record is set and before
+    # zno_watch(): the publisher finds no live watch, so watch() itself must
+    # signal. The callback alone delivers INITIAL; no manual take, no later
+    # publish.
+    for slot in (FG, WK):
+        clean()
+        zt.publish_before_watch(STATION, UP, 0, 5, 1, 0)
+        o = Owner(slot, 2).start()
+        check(zt.race() == (False, 0), "hook ran once, no port lock held")
+        check(o.flush() == (1, [[snap(INITIAL, UP, 5, 1)]]), "slot %d: callback delivers INITIAL" % slot)
+        check(o.flush() == (0, []), "only once")
+    # The same with a service already up: the racing publish is a change,
+    # still one callback and one record.
+    clean()
+    zt.publish(STATION, DOWN, 0, 0, 1, 0)
+    zt.publish_before_watch(STATION, UP, 0, 6, 2, 0)
+    fg = Owner(FG, 1).start()
+    check(fg.flush() == (1, [[snap(INITIAL, UP, 6, 2)]]), "latest state, one record")
+    # A watch that fails before the hook leaves it armed and nothing behind.
+    clean()
+    zt.publish_before_watch(STATION, UP, 0, 1, 1, 0)
+    zt.fail(1)
+    raises(MemoryError, Owner(FG, 1).start)
+    check(zt.race()[0] is True and zt.state(FG, 1) == (0, 0, None), "failed watch: hook not run")
+    fg = Owner(FG, 1).start()
+    check(fg.flush() == (1, [[snap(INITIAL, UP, 1, 1)]]), "next watch races and delivers")
+
+
 def case_coalescing():
     clean()
     fg = Owner(FG, 1).start()
@@ -265,6 +294,7 @@ CASES = [
     case_register_before_service,
     case_error_snapshot,
     case_watch_after_service,
+    case_publish_races_watch,
     case_coalescing,
     case_bounded_batch,
     case_no_retained_buffer,
