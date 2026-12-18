@@ -61,8 +61,8 @@
 // callback whose token or PCB is not the entry's is late and forwards
 // nothing. zn_tcp_rx_resolve maps an argument to its index for any other
 // code that receives it. Ending an entry detaches every handler before the
-// PCB is aborted or closed. N33 (close) builds on zn_tcp_rx_release and reads
-// zn_tcp_tx_drained in its sent hook.
+// PCB is aborted or closed. N33 (close, tcp_close.h) takes the PCB with
+// zn_tcp_rx_detach and closes or aborts it itself.
 //
 // Locks. Every function runs on core 0 with the port (lwIP) lock held, the
 // same context as the lwIP callbacks. signal is called from inside lwIP
@@ -196,5 +196,11 @@ zn_status_t zn_tcp_rx_cancel(zn_tcp_rx_t *rx, const zn_identity_t *id);
 // closes, falling back to abort if lwIP refuses the close. STALE for another
 // identity.
 zn_status_t zn_tcp_rx_release(zn_tcp_rx_t *rx, const zn_identity_t *id);
+
+// Frees an entry and its bytes like release, but hands the PCB of an OPEN
+// entry to the caller (N33) with every handler cleared instead of closing
+// it; *out is NULL for a lost or ended entry. Unread bytes are dropped
+// without credit. STALE for another identity, INVALID for a NULL out.
+zn_status_t zn_tcp_rx_detach(zn_tcp_rx_t *rx, const zn_identity_t *id, struct tcp_pcb **out);
 
 #endif // ZENIBA_NET_TCP_RX_H
