@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # N68: the HTTP server binding (firmware/runtime/znet_http_server.c) on the
 # zeniba-nethttp unix port, over the real N65 to N67 Rust modules through
-# firmware/src/net/ffi/http.rs and a scripted transport model (_zhtest).
+# firmware/src/net/ffi/http_server.rs and a scripted transport model (_zhtest).
 # Prints "case_<name>: ok" for each case and "http server: ok" last.
 import gc
 import sys
@@ -106,12 +106,15 @@ class Owner:
         self.ctx = zt.launch(slot, gen)
         self.handle = None
 
-    def start(self, handler):
+    def start(self, handler, wake=None):
         self.handler = handler
+        self.wake = wake
 
         def cb(ctx, handle):
             for event in znet.events(handle):
                 self.handler(event)
+            if self.wake is not None:
+                self.wake()
 
         def starter(ctx):
             self.handle = znet.watch(cb)
@@ -159,6 +162,54 @@ def request_list(owner, store, reply=None):
     return owner.start(on)
 
 
+class BodyHarness:
+    """Streams bodies with readinto() and replies once readinto() returns 0."""
+
+    def __init__(self, buffer_size=7):
+        self.buffer_size = buffer_size
+        self.records = []
+        self.pending = []
+        self.buf = bytearray(buffer_size)
+
+    def _pump(self, rec):
+        req = rec["req"]
+        while True:
+            n = req.readinto(self.buf)
+            if n is None:
+                rec["none_seen"] = True
+                return False
+            if n == 0:
+                rec["done"] = True
+                rec["empty"] = req.readinto(bytearray(4))
+                req.reply(200, b"ok")
+                return True
+            rec["body"] += bytes(self.buf[:n])
+
+    def on(self, e):
+        if e.kind != znet.REQUEST:
+            return
+        r = e.value
+        rec = {
+            "req": r,
+            "method": r.method,
+            "path": r.path,
+            "body": bytearray(),
+            "done": False,
+            "none_seen": False,
+        }
+        self.records.append(rec)
+        if r.path in ("/upload", "/len", "/large"):
+            self.pending.append(rec)
+            self._pump(rec)
+        else:
+            r.reply(200, b"ok")
+
+    def wake(self):
+        for rec in list(self.pending):
+            if self._pump(rec):
+                self.pending.remove(rec)
+
+
 # ---- cases ---------------------------------------------------------------
 
 
@@ -201,8 +252,8 @@ def case_design_example():
 
 def case_method_path_headers_and_body():
     fresh()
-    store = []
     values = []
+    body = BodyHarness()
 
     def on(e):
         if e.kind != znet.REQUEST:
@@ -217,20 +268,16 @@ def case_method_path_headers_and_body():
             "default": r.header("Nope", "fallback"),
             "req": r,
         }
-        if r.path in ("/upload", "/len"):
-            pieces = []
-            buf = bytearray(3)
-            while True:
-                n = r.readinto(buf)
-                if n == 0:
-                    break
-                pieces.append(bytes(buf[:n]))
-            rec["body"] = b"".join(pieces)
-            rec["empty"] = r.readinto(bytearray(4))
         values.append(rec)
-        r.reply(200, b"ok")
+        if r.path in ("/upload", "/len"):
+            rec.update({"body": bytearray(), "done": False, "none_seen": False})
+            body.records.append(rec)
+            body.pending.append(rec)
+            body._pump(rec)
+        else:
+            r.reply(200, b"ok")
 
-    owner = Owner().start(on)
+    owner = Owner().start(on, body.wake)
     srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
     check(srv is not None, "listen")
 
@@ -243,32 +290,54 @@ def case_method_path_headers_and_body():
     eq((v["host"], v["x"], v["missing"], v["default"]),
        ("example", "Value", None, "fallback"), "bounded header access")
 
-    # Chunked body split across scripted arrivals and read in pieces.
+    # Chunked body: REQUEST is delivered after the head, body bytes are
+    # streamed through readinto(), and readiness wakes the owner.
     p2 = zt.connect(8080)
-    first = b"POST /upload HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nab"
-    zt.send(p2, first)
-    advance(owner, 3)
-    eq(len(values), 1, "no REQUEST before the body completes")
-    zt.send(p2, b"cd\r\n3\r\nxyz\r\n0\r\n\r\n")
-    advance(owner, 4)
-    eq(len(values), 2, "chunked request delivered")
-    eq(values[1]["method"], "POST", "POST method")
-    eq(values[1]["body"], b"abcdxyz", "chunked body decoded and read in pieces")
-    eq(values[1]["empty"], 0, "readinto returns 0 at the end")
+    zt.send(p2, b"POST /upload HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n")
+    advance(owner, 2)
+    eq(len(values), 2, "REQUEST delivered after the head")
+    uv = values[1]
+    eq(uv["method"], "POST", "POST method available at head")
+    eq(uv["req"].readinto(bytearray(4)), None, "readinto returns None when no body byte is ready")
+    uv["none_seen"] = True
+    zt.send(p2, b"4\r\nabcd\r\n3\r\nxyz\r\n0\r\n\r\n")
+    for _ in range(30):
+        advance(owner, 1)
+        if uv["done"]:
+            break
+    check(uv["done"], "chunked body completed after streaming")
+    eq(uv["body"], b"abcdxyz", "chunked body decoded and read in pieces")
+    eq(uv["empty"], 0, "readinto returns 0 at the end")
 
     # Content-Length body fed in pieces.
     p3 = zt.connect(8080)
-    zt.send(p3, b"POST /len HTTP/1.1\r\nHost: t\r\nContent-Length: 9\r\n\r\n1234")
-    advance(owner, 3)
-    eq(len(values), 2, "no REQUEST before Content-Length body completes")
+    zt.send(p3, b"POST /len HTTP/1.1\r\nHost: t\r\nContent-Length: 9\r\n\r\n")
+    advance(owner, 2)
+    eq(len(values), 3, "Content-Length REQUEST delivered after head")
+    lv = values[2]
+    eq(lv["req"].readinto(bytearray(4)), None, "readinto None before Content-Length bytes")
+    zt.send(p3, b"1234")
+    for _ in range(10):
+        advance(owner, 1)
+        if len(lv["body"]) >= 4:
+            break
+    eq(bytes(lv["body"]), b"1234", "partial Content-Length body read")
     zt.send(p3, b"56789")
-    advance(owner, 4)
-    eq(len(values), 3, "Content-Length request delivered")
-    eq(values[2]["body"], b"123456789", "Content-Length body read in pieces")
+    for _ in range(30):
+        advance(owner, 1)
+        if lv["done"]:
+            break
+    check(lv["done"], "Content-Length body completed")
+    eq(bytes(lv["body"]), b"123456789", "Content-Length body read in pieces")
 
     for p in (p1, p2, p3):
-        advance(owner, 1)
-        check(b"HTTP/1.1 200 OK" in output_of(p), "reply sent")
+        out = b""
+        for _ in range(20):
+            advance(owner, 1)
+            out += output_of(p)
+            if b"HTTP/1.1 200 OK" in out:
+                break
+        check(b"HTTP/1.1 200 OK" in out, "reply sent")
 
     eq(stats()[H_REQUESTS], 3, "three requests counted")
     eq(stats()[H_BAD], 0, "no service defects")
@@ -341,6 +410,8 @@ def case_replies_head_and_bodyless():
     advance(owner, 2)
     req = held[-1]
     raises(ValueError, owner.run, lambda: req.reply(204, b"x"))
+    raises(ValueError, owner.run, lambda: req.reply(200, b"x", content_type=""))
+    raises(ValueError, owner.run, lambda: req.reply(200, b"x", content_type=b""))
     owner.run(lambda: req.reply(200, b"ok"))
     advance(owner, 2)
     check(output_of(p).startswith(b"HTTP/1.1 200 OK"), "request still usable after invalid reply")
@@ -600,6 +671,382 @@ def case_arguments_and_lifecycle():
     eq(stats()[H_BAD], 0, "no service defects")
 
 
+def case_keep_alive_and_pipelining():
+    fresh()
+    seen = []
+
+    def on(e):
+        if e.kind != znet.REQUEST:
+            return
+        r = e.value
+        seen.append(r.path)
+        r.reply(200, r.path.encode(), keep_alive=True)
+
+    owner = Owner().start(on)
+    owner.run(lambda: znet.http_listen(port=8080, clients=4))
+
+    # Sequential keep-alive on one peer.
+    p = zt.connect(8080)
+    for path in (b"/one", b"/two"):
+        zt.send(p, request_raw("GET", path.decode()))
+        out = b""
+        for _ in range(10):
+            advance(owner, 1)
+            out += output_of(p)
+            if out:
+                break
+        eq(out,
+           b"HTTP/1.1 200 OK\r\nContent-Length: " + b"%d" % len(path) +
+           b"\r\n\r\n" + path,
+           "keep-alive reply " + path.decode())
+        eq(zt.state(p), 2, "peer stays open after keep-alive")
+
+    # Pipelined requests: both are answered in order on the same peer.
+    p2 = zt.connect(8080)
+    zt.send(p2, request_raw("GET", "/a") + request_raw("GET", "/b"))
+    got = b""
+    for _ in range(20):
+        advance(owner, 1)
+        got += output_of(p2)
+        if got.count(b"HTTP/1.1 200 OK") == 2:
+            break
+    eq(got,
+       b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n/a"
+       b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n/b",
+       "two pipelined replies in order")
+    eq(zt.state(p2), 2, "pipelined peer stays open")
+
+    # Eighth request is forced to close even with keep_alive=True.
+    p3 = zt.connect(8080)
+    for i in range(1, 9):
+        zt.send(p3, request_raw("GET", "/%d" % i))
+        out = b""
+        for _ in range(20):
+            advance(owner, 1)
+            out += output_of(p3)
+            if out:
+                break
+        if i < 8:
+            check(b"Connection: close\r\n" not in out, "request %d kept alive" % i)
+            eq(zt.state(p3), 2, "peer open after request %d" % i)
+        else:
+            check(b"Connection: close\r\n" in out, "eighth reply closes")
+            for _ in range(20):
+                zt.step()
+                if zt.state(p3) == 3:
+                    break
+            eq(zt.state(p3), 3, "peer closed after eighth reply")
+    eq(stats()[H_BAD], 0, "no service defects")
+
+
+def case_streamed_close_and_finalisers():
+    fresh()
+    seen = {}
+    closed = []
+
+    def on(e):
+        if e.kind == znet.REQUEST:
+            r = e.value
+            seen[r.path] = r
+            if r.path == "/stream":
+                r.reply(200, length=100)
+        elif e.kind == znet.CLOSED:
+            closed.append(e)
+
+    owner = Owner().start(on)
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
+
+    # reply(length=N) then close aborts the failed stream instead of EBADF.
+    p = zt.connect(8080)
+    zt.send(p, request_raw("GET", "/stream"))
+    advance(owner, 2)
+    req = seen["/stream"]
+    owner.run(lambda: req.close())
+    eq(zt.state(p), 3, "streamed request.close aborted the peer")
+    raises_errno(EBADF, owner.run, lambda: req.write(b"x"))
+    raises_errno(EBADF, owner.run, lambda: req.close())
+    eq(stats()[H_BAD], 0, "no service defects")
+
+    # Server finaliser closes listener and peers without a CLOSED event.
+    srv2 = owner.run(lambda: znet.http_listen(port=8081, clients=1))
+    p2 = zt.connect(8081)
+    zt.send(p2, request_raw("GET", "/wait"))
+    advance(owner, 2)
+    owner.run(lambda: srv2.__del__())
+    check(srv2.closed, "__del__ closed server")
+    eq(zt.state(p2), 3, "__del__ closed peer")
+    eq(stats()[H_SRV_CLOSED], 1, "finaliser counted server close")
+    zt.dispatch(0)
+    eq(len(closed), 0, "__del__ queues no CLOSED event")
+
+    # Dropping an unreplied Request finalises it and frees the peer slot.
+    drops = []
+
+    def drop_on(e):
+        if e.kind == znet.REQUEST:
+            drops.append(1)
+
+    owner2 = Owner(1, 1).start(drop_on)
+    owner2.run(lambda: znet.http_listen(port=8082, clients=1))
+    p3 = zt.connect(8082)
+    zt.send(p3, request_raw("GET", "/drop"))
+    advance(owner2, 2)
+    eq(len(drops), 1, "request delivered before drop")
+    gc.collect()
+    gc.collect()
+    eq(zt.state(p3), 3, "dropped Request finaliser closed its peer")
+    eq(stats()[H_PEERS_CLOSED], stats()[H_PEERS_OPEN], "finaliser freed every peer slot")
+    eq(stats()[H_BAD], 0, "no service defects")
+    srv.close()
+
+
+def case_body_size_and_413():
+    fresh()
+    body = BodyHarness(buffer_size=11)
+    owner = Owner().start(body.on, body.wake)
+    owner.run(lambda: znet.http_listen(port=8080, clients=4))
+
+    # Over the 64 KiB limit is refused with 413 before any REQUEST event.
+    p = zt.connect(8080)
+    zt.send(p, b"POST /large HTTP/1.1\r\nHost: t\r\nContent-Length: 65537\r\n\r\n")
+    advance(owner, 3)
+    out = output_of(p)
+    check(out.startswith(b"HTTP/1.1 413 "), "413 status for oversized Content-Length")
+    check(b"Connection: close\r\n" in out, "413 closes the peer")
+    eq(len(body.records), 0, "oversized request emits no REQUEST")
+    eq(stats()[H_REJECTED], 1, "oversized request rejected")
+    for _ in range(10):
+        zt.step()
+        if zt.state(p) == 3:
+            break
+    eq(zt.state(p), 3, "oversized peer closed")
+
+    # Exactly 64 KiB streams through the bounded per-peer buffer.
+    data = bytes((i * 13 + 7) & 0xff for i in range(65536))
+    p2 = zt.connect(8080)
+    zt.send(p2, b"POST /large HTTP/1.1\r\nHost: t\r\nContent-Length: 65536\r\n\r\n")
+    advance(owner, 2)
+    eq(len(body.records), 1, "64 KiB request delivered after head")
+    rec = body.records[0]
+    off = 0
+    while off < len(data):
+        chunk = data[off:off + 4096]
+        zt.send(p2, chunk)
+        off += len(chunk)
+        for _ in range(12):
+            advance(owner, 1)
+            if rec["done"]:
+                break
+    for _ in range(40):
+        advance(owner, 1)
+        if rec["done"]:
+            break
+    check(rec["done"], "64 KiB body finished streaming")
+    eq(len(rec["body"]), 65536, "64 KiB body length")
+    eq(bytes(rec["body"][:16]), data[:16], "64 KiB body first bytes")
+    eq(bytes(rec["body"][-16:]), data[-16:], "64 KiB body last bytes")
+    out = b""
+    for _ in range(20):
+        advance(owner, 1)
+        out += output_of(p2)
+        if b"HTTP/1.1 200 OK" in out:
+            break
+    check(out.startswith(b"HTTP/1.1 200 OK"), "64 KiB reply sent")
+    eq(stats()[H_BAD], 0, "no service defects")
+
+
+def case_events_overflow_and_resignal():
+    fresh()
+    owner = Owner(0, 1)
+    calls = []
+    seen = []
+
+    def cb(ctx, handle):
+        evs = znet.events(handle, 1)
+        calls.append([e.kind for e in evs])
+        for e in evs:
+            if e.kind == znet.REQUEST:
+                seen.append(e.value)
+
+    def starter(ctx):
+        owner.handle = znet.watch(cb)
+
+    zt.call(0, 1, starter)
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
+    zt.publish(1, znet.PHASE_UP, 0, 1, 1, 0)
+    p = zt.connect(8080)
+    zt.send(p, request_raw("GET", "/later"))
+    zt.step()
+    # limit=1 takes the link snapshot first; znht_append_events(...,0) must
+    # re-signal so the queued REQUEST arrives on the next callback with no new
+    # external signal.
+    zt.dispatch(0)
+    eq(len(calls), 2, "two callbacks without a new external signal")
+    eq(calls[0], [znet.LINK_UP], "first callback took the link record")
+    eq(calls[1], [znet.REQUEST], "second callback delivered the pending REQUEST")
+    eq(len(seen), 1, "one request delivered")
+    owner.run(lambda: seen[0].reply(200, b"ok"))
+    advance(owner, 3)
+    check(output_of(p).startswith(b"HTTP/1.1 200 OK"), "resignalled request replied")
+    srv.close()
+    zt.dispatch(0)
+
+    # Event queue overflow is bounded, counts drops, and drains cleanly.
+    fresh()
+    owner = Owner().start(lambda e: None)
+    eq(zt.fill_events(0, 1, 17), 16, "queue holds 16 events")
+    eq(stats()[H_DROPPED], 1, "17th event dropped and counted")
+    eq(owner.run(lambda: len(znet.events(owner.handle))), 0, "invalid fill events drain")
+    eq(zt.fill_events(0, 1, 16), 16, "queue accepts again after drain")
+    eq(owner.run(lambda: len(znet.events(owner.handle))), 0, "drained again")
+    eq(stats()[H_BAD], 0, "no service defects")
+
+
+def case_cross_core_interleave():
+    fresh()
+    seen = {}
+    got = []
+
+    def on(e):
+        if e.kind == znet.REQUEST:
+            seen[e.value.path] = e.value
+
+    # Worker slot 1 owns the server; core 0 runs step and close.
+    owner = Owner(1, 2).start(on)
+    owner.run(lambda: znet.http_listen(port=8080, clients=4))
+    p1 = zt.connect(8080)
+    zt.send(p1, request_raw("GET", "/worker"))
+    advance(owner, 2)
+    eq(len(seen), 1, "worker request delivered")
+    req = seen["/worker"]
+
+    # Interleave a worker-slot reply inside a core-0 transport recv callback.
+    def worker_reply(ctx):
+        got.append(("reply", zt.lock_depth()))
+        req.reply(200, b"from worker")
+
+    p2 = zt.connect(8080)
+    zt.send(p2, request_raw("GET", "/other"))
+    zt.hook(1, 1, 2, worker_reply)
+    zt.step()
+    ran, depth = zt.hook_state()
+    check(ran, "worker reply hook ran during core0 step")
+    eq(depth, 0, "no port lock held across transport recv callback")
+    out = b""
+    for _ in range(10):
+        zt.step()
+        out += output_of(p1)
+        if zt.state(p1) == 3:
+            break
+    eq(out,
+       b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nfrom worker",
+       "interleaved worker reply completed")
+
+    # Interleave a worker call inside a core-0 transport close callback: the
+    # peer is already detached, so close/reply fail cleanly with EBADF and the
+    # synchronous znht_conn_closed() from t_close is idempotent.
+    p3 = zt.connect(8080)
+    zt.send(p3, request_raw("GET", "/closing"))
+    advance(owner, 2)
+    req3 = seen["/closing"]
+    errors = []
+
+    def worker_close(ctx):
+        got.append(("close", zt.lock_depth()))
+        try:
+            req3.close()
+        except OSError as e:
+            errors.append(e.args[0])
+
+    zt.hook(3, 1, 2, worker_close)
+    zt.owner_stopped(1, 2)
+    ran, depth = zt.hook_state()
+    check(ran, "worker close hook ran during core0 close")
+    eq(depth, 0, "no port lock held across transport close callback")
+    eq(errors, [EBADF], "worker call during close sees stale peer")
+    eq(stats()[H_BAD], 0, "no service defects")
+    eq(zt.state(p3), 3, "peer closed")
+
+
+def case_teardown_lifecycle():
+    # znht_owner_stopped closes only the stopped owner's server and peers.
+    fresh()
+    seen = []
+    closed = []
+
+    def on(e):
+        if e.kind == znet.REQUEST:
+            seen.append(e.value)
+        elif e.kind == znet.CLOSED:
+            closed.append(e)
+
+    owner = Owner(1, 1).start(on)
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
+    p = zt.connect(8080)
+    zt.send(p, request_raw("GET", "/stop"))
+    advance(owner, 2)
+    eq(len(seen), 1, "owner request delivered")
+    zt.owner_stopped(1, 1)
+    check(srv.closed, "owner_stopped closed the server")
+    eq(zt.state(p), 3, "owner_stopped closed the peer")
+    raises_errno(EBADF, owner.run, lambda: seen[0].reply(200, b"late"))
+    eq(stats()[H_SRV_CLOSED], 1, "owner_stopped counted server close")
+    eq(stats()[H_PEERS_CLOSED], stats()[H_PEERS_OPEN], "owner_stopped freed peers")
+    eq(len(closed), 0, "owner_stopped clears the event queue")
+
+    # znht_shutdown closes everything, clears queues, then a new service works.
+    fresh()
+    seen = []
+    closed = []
+    owner = Owner().start(on)
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
+    p = zt.connect(8080)
+    zt.send(p, request_raw("GET", "/shutdown"))
+    advance(owner, 2)
+    eq(len(seen), 1, "shutdown request delivered")
+    zt.shutdown()
+    check(srv.closed, "shutdown closed the server")
+    eq(zt.state(p), 3, "shutdown closed the peer")
+    raises_errno(EBADF, owner.run, lambda: seen[0].reply(200, b"late"))
+    eq(len(closed), 0, "shutdown clears the event queue")
+    srv2 = owner.run(lambda: znet.http_listen(port=8081, clients=2))
+    p2 = zt.connect(8081)
+    zt.send(p2, request_raw("GET", "/after"))
+    advance(owner, 2)
+    eq(len(seen), 2, "request delivered after shutdown")
+    owner.run(lambda: seen[1].reply(200, b"after"))
+    advance(owner, 2)
+    out = output_of(p2)
+    check(out.endswith(b"after"), "reply after shutdown")
+    srv2.close()
+    zt.dispatch(0)
+
+    # znht_reset closes everything and clears statistics.
+    fresh()
+    seen = []
+    owner = Owner().start(on)
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
+    p = zt.connect(8080)
+    zt.send(p, request_raw("GET", "/reset"))
+    advance(owner, 2)
+    eq(len(seen), 1, "reset request delivered")
+    zt.restart()
+    check(srv.closed, "reset closed the server")
+    eq(zt.state(p), 3, "reset closed the peer")
+    raises_errno(EBADF, owner.run, lambda: seen[0].reply(200, b"late"))
+    eq(stats(), (0,) * 11, "reset cleared every statistic")
+    srv2 = owner.run(lambda: znet.http_listen(port=8080, clients=2))
+    p2 = zt.connect(8080)
+    zt.send(p2, request_raw("GET", "/fresh"))
+    advance(owner, 2)
+    eq(len(seen), 2, "request delivered after reset")
+    owner.run(lambda: seen[1].reply(200, b"fresh"))
+    advance(owner, 2)
+    check(output_of(p2).endswith(b"fresh"), "reply after reset")
+    srv2.close()
+    zt.dispatch(0)
+
+
 CASES = [
     case_design_example,
     case_method_path_headers_and_body,
@@ -609,6 +1056,12 @@ CASES = [
     case_stale_generations_and_peer_close,
     case_server_close_frees_peers,
     case_arguments_and_lifecycle,
+    case_keep_alive_and_pipelining,
+    case_streamed_close_and_finalisers,
+    case_body_size_and_413,
+    case_events_overflow_and_resignal,
+    case_cross_core_interleave,
+    case_teardown_lifecycle,
 ]
 
 for case in CASES:
@@ -618,6 +1071,8 @@ for case in CASES:
     except Exception as e:  # noqa: BLE001
         print("FAIL %s" % CASE[0][5:])
         print("  %r" % (e,))
+        if hasattr(sys, "print_exception"):
+            sys.print_exception(e)
         sys.exit(1)
     print("case_%s: ok" % CASE[0][5:])
 print("http server: ok")

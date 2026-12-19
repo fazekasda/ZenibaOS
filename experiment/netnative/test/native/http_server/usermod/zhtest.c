@@ -65,17 +65,25 @@ static bool installed;
 MP_REGISTER_ROOT_POINTER(mp_obj_t zhtest_roots[ZO_SLOTS * ZO_PER_SLOT]);
 MP_REGISTER_ROOT_POINTER(mp_obj_t zhtest_ctx[ZO_SLOTS]);
 
+static uint32_t lock_depth; // nonzero while a port lock is held
+static uint32_t hook_depth; // lock depth observed at the armed transport hook
+static bool hook_ran;
+
 uint32_t zo_port_lock(void) {
+    lock_depth++;
     return 0;
 }
 void zo_port_unlock(uint32_t state) {
     (void)state;
+    lock_depth--;
 }
 uint32_t zno_port_lock(void) {
+    lock_depth++;
     return 0;
 }
 void zno_port_unlock(uint32_t state) {
     (void)state;
+    lock_depth--;
 }
 
 void zi_port_bound(uint8_t *slot, uint32_t *generation) {
@@ -88,6 +96,43 @@ void zi_port_bound(uint8_t *slot, uint32_t *generation) {
 
 mp_obj_t *zi_port_roots(uint8_t slot) {
     return &MP_STATE_VM(zhtest_roots)[slot * ZO_PER_SLOT];
+}
+
+static uint8_t hook_op;      // 0 none, 1 recv, 2 send, 3 close, 4 accept
+static uint8_t hook_slot;
+static uint32_t hook_generation;
+static mp_obj_t hook_fn;
+
+// Runs an armed guest hook from inside a transport callback, with the worker
+// slot bound, to interleave a guest call with core 0. Never called with a
+// port lock held by the binding; captures the depth so the test can assert 0.
+static void maybe_hook(uint8_t op) {
+    if (hook_op != op) {
+        return;
+    }
+    hook_op = 0;
+    hook_ran = true;
+    hook_depth = lock_depth;
+    if (hook_fn == MP_OBJ_NULL || !mp_obj_is_callable(hook_fn)) {
+        return;
+    }
+    bool saved_bound = bound;
+    uint8_t saved_slot = bound_slot;
+    uint32_t saved_gen = bound_generation;
+    bound = true;
+    bound_slot = hook_slot;
+    bound_generation = hook_generation;
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        mp_call_function_1(hook_fn, MP_STATE_VM(zhtest_ctx)[hook_slot]);
+        nlr_pop();
+        bound = saved_bound;
+        bound_slot = saved_slot;
+        bound_generation = saved_gen;
+    } else {
+        bound = false;
+        nlr_jump(nlr.ret_val);
+    }
 }
 
 static uint32_t u32(mp_obj_t o) {
@@ -172,6 +217,7 @@ static void t_listen_close(void *ctx, uint32_t listener) {
 static int32_t t_accept(void *ctx, uint32_t listener, uint32_t *conn) {
     (void)ctx;
     tstat[2]++;
+    maybe_hook(4);
     for (uint8_t p = 0; p < MP_MAX; ++p) {
         if (mpeers[p].used && mpeers[p].state == 1 && mpeers[p].listener == listener) {
             mpeers[p].state = 2;
@@ -185,6 +231,7 @@ static int32_t t_accept(void *ctx, uint32_t listener, uint32_t *conn) {
 static int32_t t_recv(void *ctx, uint32_t conn, void *buf, uint32_t cap) {
     (void)ctx;
     tstat[3]++;
+    maybe_hook(1);
     model_peer_t *p = peer_token(conn);
     if (p == NULL || p->state != 2) {
         return ZNHT_T_IO;
@@ -207,6 +254,7 @@ static int32_t t_recv(void *ctx, uint32_t conn, void *buf, uint32_t cap) {
 static int32_t t_send(void *ctx, uint32_t conn, const void *buf, uint32_t len) {
     (void)ctx;
     tstat[4]++;
+    maybe_hook(2);
     model_peer_t *p = peer_token(conn);
     if (p == NULL || p->state != 2) {
         return ZNHT_T_IO;
@@ -229,11 +277,15 @@ static int32_t t_send(void *ctx, uint32_t conn, const void *buf, uint32_t len) {
 static void t_close(void *ctx, uint32_t conn) {
     (void)ctx;
     tstat[5]++;
+    maybe_hook(3);
     model_peer_t *p = peer_token(conn);
     if (p != NULL && p->state == 2) {
         p->state = 3;
         p->rx_len = 0;
     }
+    // The real transport may synchronously call znht_conn_closed() from its
+    // close callback; the binding must treat it as idempotent.
+    znht_conn_closed(conn);
 }
 
 static const znht_transport_t transport = {
@@ -256,6 +308,10 @@ static mp_obj_t zh_reset(size_t n_args, const mp_obj_t *args) {
         MP_STATE_VM(zhtest_ctx)[s] = MP_OBJ_NULL;
     }
     bound = false;
+    hook_op = 0;
+    hook_fn = MP_OBJ_NULL;
+    hook_ran = false;
+    hook_depth = 0xffffffffu;
     znht_reset();
     model_reset();
     clock_ms = 1000;
@@ -499,6 +555,49 @@ static mp_obj_t zh_hstats(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zh_hstats_obj, zh_hstats);
 
+static mp_obj_t zh_shutdown(void) {
+    znht_shutdown();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zh_shutdown_obj, zh_shutdown);
+
+// hook(op, slot, generation, fn): op 1 recv, 2 send, 3 close, 4 accept.
+static mp_obj_t zh_hook(size_t n_args, const mp_obj_t *args) {
+    (void)n_args;
+    mp_int_t op = mp_obj_get_int(args[0]);
+    if (op < 1 || op > 4) {
+        mp_raise_ValueError(MP_ERROR_TEXT("op 1..4"));
+    }
+    hook_op = (uint8_t)op;
+    hook_slot = slot_arg(args[1]);
+    hook_generation = u32(args[2]);
+    hook_fn = args[3];
+    hook_ran = false;
+    hook_depth = 0xffffffffu;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zh_hook_obj, 4, 4, zh_hook);
+
+static mp_obj_t zh_hook_state(void) {
+    mp_obj_t items[2] = { mp_obj_new_bool(hook_ran), mp_obj_new_int_from_uint(hook_depth) };
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zh_hook_state_obj, zh_hook_state);
+
+static mp_obj_t zh_lock_depth(void) {
+    return mp_obj_new_int_from_uint(lock_depth);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zh_lock_depth_obj, zh_lock_depth);
+
+#ifdef ZNHT_TEST
+extern uint32_t znht_test_fill_events(uint8_t slot, uint32_t generation, uint32_t count);
+static mp_obj_t zh_fill_events(mp_obj_t slot_in, mp_obj_t gen_in, mp_obj_t count_in) {
+    uint32_t pushed = znht_test_fill_events(slot_arg(slot_in), u32(gen_in), u32(count_in));
+    return mp_obj_new_int_from_uint(pushed);
+}
+static MP_DEFINE_CONST_FUN_OBJ_3(zh_fill_events_obj, zh_fill_events);
+#endif
+
 static const mp_rom_map_elem_t zh_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__zhtest) },
     { MP_ROM_QSTR(MP_QSTR_reset), MP_ROM_PTR(&zh_reset_obj) },
@@ -507,6 +606,13 @@ static const mp_rom_map_elem_t zh_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_call), MP_ROM_PTR(&zh_call_obj) },
     { MP_ROM_QSTR(MP_QSTR_dispatch), MP_ROM_PTR(&zh_dispatch_obj) },
     { MP_ROM_QSTR(MP_QSTR_stop), MP_ROM_PTR(&zh_stop_obj) },
+    { MP_ROM_QSTR(MP_QSTR_shutdown), MP_ROM_PTR(&zh_shutdown_obj) },
+    { MP_ROM_QSTR(MP_QSTR_hook), MP_ROM_PTR(&zh_hook_obj) },
+    { MP_ROM_QSTR(MP_QSTR_hook_state), MP_ROM_PTR(&zh_hook_state_obj) },
+    { MP_ROM_QSTR(MP_QSTR_lock_depth), MP_ROM_PTR(&zh_lock_depth_obj) },
+#ifdef ZNHT_TEST
+    { MP_ROM_QSTR(MP_QSTR_fill_events), MP_ROM_PTR(&zh_fill_events_obj) },
+#endif
     { MP_ROM_QSTR(MP_QSTR_owner_stopped), MP_ROM_PTR(&zh_owner_stopped_obj) },
     { MP_ROM_QSTR(MP_QSTR_publish), MP_ROM_PTR(&zh_publish_obj) },
     { MP_ROM_QSTR(MP_QSTR_clock), MP_ROM_PTR(&zh_clock_obj) },

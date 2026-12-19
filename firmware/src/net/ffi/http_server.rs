@@ -192,7 +192,7 @@ fn slice_mut<'a>(ptr: *mut u8, len: u32) -> &'a mut [u8] {
 /// A fresh session table and a service generation that never repeats. The
 /// first reset gives generation 1.
 #[unsafe(no_mangle)]
-pub extern "C" fn znx_http_reset() -> u32 {
+pub extern "C" fn znx_http_server_reset() -> u32 {
     HTTP.with(|h| {
         h.sessions = Sessions::new();
         h.service = h.service.wrapping_add(1).max(1);
@@ -205,7 +205,7 @@ pub extern "C" fn znx_http_reset() -> u32 {
 /// # Safety
 /// The out pointers are writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn znx_http_open(
+pub unsafe extern "C" fn znx_http_server_open(
     service: u32,
     class: u32,
     now: u32,
@@ -234,7 +234,7 @@ pub unsafe extern "C" fn znx_http_open(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn znx_http_closed(service: u32, slot: u32, generation: u32) -> i32 {
+pub extern "C" fn znx_http_server_closed(service: u32, slot: u32, generation: u32) -> i32 {
     let Ok(peer) = peer_of(slot, generation) else {
         return E_INVAL;
     };
@@ -250,7 +250,7 @@ pub extern "C" fn znx_http_closed(service: u32, slot: u32, generation: u32) -> i
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn znx_http_count(service: u32, class: u32) -> i32 {
+pub extern "C" fn znx_http_server_count(service: u32, class: u32) -> i32 {
     let Ok(class) = class_of(class) else {
         return E_INVAL;
     };
@@ -263,7 +263,7 @@ pub extern "C" fn znx_http_count(service: u32, class: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn znx_http_state(service: u32, slot: u32, generation: u32) -> i32 {
+pub extern "C" fn znx_http_server_state(service: u32, slot: u32, generation: u32) -> i32 {
     let Ok(peer) = peer_of(slot, generation) else {
         return E_INVAL;
     };
@@ -288,7 +288,7 @@ pub extern "C" fn znx_http_state(service: u32, slot: u32, generation: u32) -> i3
 /// # Safety
 /// The out pointers are writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn znx_http_next_turn(
+pub unsafe extern "C" fn znx_http_server_next_turn(
     service: u32,
     out_slot: *mut u32,
     out_generation: *mut u32,
@@ -317,7 +317,7 @@ pub unsafe extern "C" fn znx_http_next_turn(
 /// The input and body_out buffers are valid for their lengths, and out is
 /// writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn znx_http_receive(
+pub unsafe extern "C" fn znx_http_server_receive(
     service: u32,
     slot: u32,
     generation: u32,
@@ -357,7 +357,7 @@ pub unsafe extern "C" fn znx_http_receive(
 /// # Safety
 /// `out` is writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn znx_http_eof(
+pub unsafe extern "C" fn znx_http_server_eof(
     service: u32,
     slot: u32,
     generation: u32,
@@ -387,7 +387,7 @@ pub unsafe extern "C" fn znx_http_eof(
 /// # Safety
 /// `out` points to `cap` writable ZEvent records.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn znx_http_expire(
+pub unsafe extern "C" fn znx_http_server_expire(
     service: u32,
     now: u32,
     out: *mut ZEvent,
@@ -428,7 +428,7 @@ fn copy_out(src: &[u8], out: *mut u8, cap: u32) -> i32 {
 /// # Safety
 /// `out` points to `cap` writable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn znx_http_method(
+pub unsafe extern "C" fn znx_http_server_method(
     service: u32,
     slot: u32,
     generation: u32,
@@ -465,7 +465,7 @@ pub unsafe extern "C" fn znx_http_method(
 /// # Safety
 /// `out` points to `cap` writable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn znx_http_path(
+pub unsafe extern "C" fn znx_http_server_path(
     service: u32,
     slot: u32,
     generation: u32,
@@ -495,7 +495,7 @@ pub unsafe extern "C" fn znx_http_path(
 /// # Safety
 /// `name` is valid for name_len bytes and `out` for cap bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn znx_http_header(
+pub unsafe extern "C" fn znx_http_server_header(
     service: u32,
     slot: u32,
     generation: u32,
@@ -529,7 +529,7 @@ pub unsafe extern "C" fn znx_http_header(
 /// # Safety
 /// The content type and body buffers are valid for their lengths.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn znx_http_reply(
+pub unsafe extern "C" fn znx_http_server_reply(
     service: u32,
     slot: u32,
     generation: u32,
@@ -588,7 +588,7 @@ pub unsafe extern "C" fn znx_http_reply(
 /// # Safety
 /// `data` is valid for len bytes, `out` for out_cap bytes and res writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn znx_http_write_body(
+pub unsafe extern "C" fn znx_http_server_write_body(
     service: u32,
     slot: u32,
     generation: u32,
@@ -631,7 +631,7 @@ pub unsafe extern "C" fn znx_http_write_body(
 /// # Safety
 /// `out` points to `cap` writable bytes and res writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn znx_http_send(
+pub unsafe extern "C" fn znx_http_server_send(
     service: u32,
     slot: u32,
     generation: u32,

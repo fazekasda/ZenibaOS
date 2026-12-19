@@ -27,11 +27,13 @@
 
 // The HTTP server FFI (task N68) stays out of both images until a row enables
 // it: the native image's library keeps znx_ symbols, so this module is only
-// compiled with --cfg zeniba_http_server (the host test includes http.rs
-// directly).
+// compiled with --cfg zeniba_http_server (the host test includes
+// http_server.rs directly). Its file and znx_http_server_* symbols are
+// distinct from the N64 HTTP client (ffi/http.rs, znx_http_*), so both can
+// be enabled together.
 #[allow(unexpected_cfgs)]
 #[cfg(zeniba_http_server)]
-pub mod http;
+pub mod http_server;
 pub mod scan;
 pub mod station;
 pub mod sync;

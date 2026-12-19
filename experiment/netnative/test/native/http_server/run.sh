@@ -5,7 +5,7 @@
 #
 # Needs rustc, make, perl and a C compiler on PATH. Builds one static library
 # from http_bridge.rs and the unchanged N65 parser, N66 reply writer, N67
-# session scheduler and ffi/http.rs, builds the pinned MicroPython unix port
+# session scheduler and ffi/http_server.rs, builds the pinned MicroPython unix port
 # (variant zeniba-nethttp, AddressSanitizer and UBSan) with znet_http_server.c,
 # modznet.c (ZNET_WITH_HTTP_SERVER), zeniba_ops.c, zeniba_net_ops.c and the
 # _zhtest runtime/transport model, runs test_http_server.py, then plants each
@@ -27,16 +27,18 @@ jobs=${JOBS:-4}
 mutants=(
   # The watch is not signalled when an HTTP event is queued.
   'znet_http_server.c|design_example|s/    if \(zno_watching\(slot, generation, &handle\)\) \{\n        \(void\)zo_signal\(handle\);\n    \}/    (void)handle;/'
-  # A completed request is never marked so its event is dropped.
-  'znet_http_server.c|design_example|s/            p->request_sequence = ev->sequence;\n            p->has_request = true;/            p->request_sequence = ev->sequence;\n            p->has_request = false;/'
-  # readinto copies the first body bytes over and over.
-  'znet_http_server.c|method_path_headers_and_body|s/&body_store\[self->peer_slot\]\[p->body_read\]/&body_store[self->peer_slot][0]/'
+  # A request head is marked so its REQUEST event is dropped.
+  'znet_http_server.c|method_path_headers_and_body|s/            p->request_sequence = ev->sequence;\n            p->has_request = true;/            p->request_sequence = ev->sequence;\n            p->has_request = false;/'
+  # readinto copies the same first body bytes over and over.
+  'znet_http_server.c|method_path_headers_and_body|s/        if \(p->body_read >= p->body_len\) \{\n            p->body_len = 0;\n            p->body_read = 0;\n        \} else if \(p->body_read > 0\) \{\n            memmove\(p->body, p->body \+ p->body_read, p->body_len - p->body_read\);\n            p->body_len -= p->body_read;\n            p->body_read = 0;\n        \}/        p->body_read = 0;/'
+  # readinto returns 0 instead of None before any body byte is ready.
+  'znet_http_server.c|method_path_headers_and_body|s/    \} else \{\n        p->read_waiting = true;\n        none = true;\n    \}/    } else {\n        value = 0;\n    }/'
   # A body split across receives overwrites the earlier decoded bytes.
   'znet_http_server.c|method_path_headers_and_body|s/p->body_len \+= got\.body_written;/p->body_len = got.body_written;/'
   # The path includes the query string.
-  'http.rs|method_path_headers_and_body|s/let Some\(path\) = parser\.path\(\) else/let Some(path) = parser.target() else/'
+  'http_server.rs|method_path_headers_and_body|s/let Some\(path\) = parser\.path\(\) else/let Some(path) = parser.target() else/'
   # Header lookup ignores the requested name and always returns Host.
-  'http.rs|method_path_headers_and_body|s/match parser\.header\(name\)/match parser.header(b"Host")/'
+  'http_server.rs|method_path_headers_and_body|s/match parser\.header\(name\)/match parser.header(b"Host")/'
   # A length-declared reply is not marked streamed, so write() is refused.
   'znet_http_server.c|replies_head_and_bodyless|s/p->request_declared = declared;/p->request_declared = false;/'
   # A short transport write discards the rest of the pending head or body.
@@ -45,22 +47,24 @@ mutants=(
   'reply.rs|replies_head_and_bodyless|s/if self\.bodyless\(\) && self\.body\.length\(\) != 0 \{/if false && self.bodyless() \&\& self.body.length() != 0 \{/'
   # A replied request is still treated as live for metadata calls.
   'znet_http_server.c|replies_head_and_bodyless|s/\} else if \(p->request_replied \|\| p->request_finished\) \{/} else if (p->request_finished) {/'
+  # An explicit empty content_type is silently accepted.
+  'znet_http_server.c|replies_head_and_bodyless|s/        if \(ctype_len == 0\) \{\n            mp_raise_ValueError\(MP_ERROR_TEXT\("empty content type"\)\);\n        \}/        (void)ctype_len;/'
   # A malformed request emits REQUEST instead of Rejected.
-  'http.rs|malformed_request|s/Some\(Event::Rejected \{ request, status \}\) => ZEvent \{\n            kind: 3,/Some(Event::Rejected { request, status }) => ZEvent {\n            kind: 2,/'
+  'http_server.rs|malformed_request|s/Some\(Event::Rejected \{ request, status \}\) => ZEvent \{\n            kind: 3,/Some(Event::Rejected { request, status }) => ZEvent {\n            kind: 2,/'
   # Rejected requests are not counted.
   'znet_http_server.c|malformed_request|s/stats\.rejected\+\+;/stats.rejected += 0;/'
   # Every accepted connection tries the transient class, so four peers fail.
-  'znet_http_server.c|concurrency_and_transient|s/if \(server_count_durable\(server_index, s->generation\) < \(int32_t\)s->clients\) \{/if (server_count_durable(server_index, s->generation) < 0) {/'
+  'znet_http_server.c|method_path_headers_and_body|s/if \(server_count_durable_locked\(server_index, srv->generation\) < \(int32_t\)srv->clients\) \{/if (server_count_durable_locked(server_index, srv->generation) < 0) {/'
   # The transient slot beyond the durable peers is never used.
-  'znet_http_server.c|concurrency_and_transient|s/    if \(class == 0\) \{\n        opened = znx_http_open\(service_gen, 2, now, &ps, &pg\);/    if (0) {\n        opened = znx_http_open(service_gen, 2, now, \&ps, \&pg);/'
+  'znet_http_server.c|concurrency_and_transient|s/    if \(class == 0\) \{\n        opened = znx_http_server_open\(service_gen, 2, now, &ps, &pg\);/    if (0) {\n        opened = znx_http_server_open(service_gen, 2, now, \&ps, \&pg);/'
   # The TCP close callback does not retire the peer.
-  'znet_http_server.c|stale_generations_and_peer_close|s/        peer_detach\(p, false\);\n    \}\n\}\n\nstatic bool tx_flush_once/        (void)p;\n    }\n}\n\nstatic bool tx_flush_once/'
+  'znet_http_server.c|stale_generations_and_peer_close|s/    if \(p != NULL\) \{\n        peer_detach_locked\(p, false, &ops\);\n    \}\n    unlock_state\(s\);\n    ops_finish\(&ops\);\n\}\n\ntypedef enum/    if (p != NULL) {\n        (void)p;\n    }\n    unlock_state(s);\n    ops_finish(\&ops);\n}\n\ntypedef enum/'
   # Request.close() leaves the peer live.
-  'znet_http_server.c|stale_generations_and_peer_close|s/static mp_obj_t request_close\(mp_obj_t self_in\) \{\n    http_request_t \*self = MP_OBJ_TO_PTR\(self_in\);\n    peer_t \*p = need_live\(self\);\n    peer_detach\(p, true\);/static mp_obj_t request_close(mp_obj_t self_in) {\n    http_request_t *self = MP_OBJ_TO_PTR(self_in);\n    (void)need_live(self);/'
+  'znet_http_server.c|stale_generations_and_peer_close|s/    peer_t \*p = request_peer_locked\(self, REQ_CLOSE\);\n    if \(p == NULL\) \{\n        unlock_state\(s\);\n        mp_raise_OSError\(MP_EBADF\);\n    \}\n    peer_detach_locked\(p, true, &ops\);/    peer_t *p = request_peer_locked(self, REQ_CLOSE);\n    if (p == NULL) {\n        unlock_state(s);\n        mp_raise_OSError(MP_EBADF);\n    }\n    (void)p;/'
   # Server close leaves its peers of the service open.
   'znet_http_server.c|server_close_frees_peers|s/if \(p->used && p->server_slot == \(int8_t\)self->server_slot &&/if (0 \&\& p->used \&\& p->server_slot == (int8_t)self->server_slot \&\&/'
   # Server close never queues CLOSED.
-  'znet_http_server.c|design_example|s/            if \(queue_push\(&ev\)\) \{\n                servers\[index\]\.close_pending = true;\n                return;\n            \}/            if (0) {\n                servers[index].close_pending = true;\n                return;\n            }/'
+  'znet_http_server.c|design_example|s/            if \(queue_push_locked\(&ev\)\) \{\n                servers\[index\]\.close_pending = true;\n                wake_add\(wake, self->slot, self->owner_generation\);\n                return;\n            \}/            if (0) {\n                servers[index].close_pending = true;\n                wake_add(wake, self->slot, self->owner_generation);\n                return;\n            }/'
   # CLOSED event carries the wrong value.
   'znet_http_server.c|server_close_frees_peers|s/make_record\(source, ZNHT_EVENT_CLOSED, mp_const_none\)/make_record(source, ZNHT_EVENT_CLOSED, mp_const_true)/'
   # clients=0 is accepted.
@@ -69,6 +73,17 @@ mutants=(
   'znet_http_server.c|arguments_and_lifecycle|s/        if \(rc == ZNHT_T_BUSY\) \{\n            mp_raise_OSError\(MP_EADDRINUSE\);\n        \}/        if (rc == ZNHT_T_BUSY) {\n            mp_raise_OSError(MP_EIO);\n        }/'
   # A foreign instance may close the server.
   'znet_http_server.c|arguments_and_lifecycle|s/static mp_obj_t server_close\(mp_obj_t self_in\) \{\n    http_server_t \*self = server_ptr\(self_in\);\n    if \(!owner_ok\(self->slot, self->owner_generation\)\) \{\n        mp_raise_OSError\(MP_EBADF\);\n    \}/static mp_obj_t server_close(mp_obj_t self_in) {\n    http_server_t *self = server_ptr(self_in);/'
+  # znet.events skips the zero-room HTTP append, so a full batch does not
+  # re-signal a pending REQUEST.
+  'modznet.c|events_overflow_and_resignal|s/    \(void\)znht_append_events\(slot, generation, list, used < \(uint32_t\)limit \? \(uint32_t\)limit - used : 0u\);/    if (used < (uint32_t)limit) {\n        (void)znht_append_events(slot, generation, list, (uint32_t)limit - used);\n    }/'
+  # A dropped unreplied Request finaliser leaves its peer live.
+  'znet_http_server.c|streamed_close_and_finalisers|s/    peer_t \*p = request_peer_locked\(self, REQ_CLOSE\);\n    if \(p != NULL\) \{\n        peer_detach_locked\(p, true, &ops\);\n    \}/    peer_t *p = request_peer_locked(self, REQ_CLOSE);\n    if (p != NULL) {\n        (void)p;\n    }/'
+  # Request.close() refuses a live length-declared reply.
+  'znet_http_server.c|streamed_close_and_finalisers|s/        if \(p->request_replied && !p->request_declared\) \{\n            return NULL;\n        \}/        if (p->request_replied) {\n            return NULL;\n        }/'
+  # The port lock stays held across the transport recv callback.
+  'znet_http_server.c|cross_core_interleave|s/            uint8_t tmp\[ZNHT_READ_STEP\];\n            unlock_state\(s\);\n            int32_t got = tr->recv\(ctx, conn, tmp, ZNHT_READ_STEP\);/            uint8_t tmp[ZNHT_READ_STEP];\n            int32_t got = tr->recv(ctx, conn, tmp, ZNHT_READ_STEP);/'
+  # The event queue is unbounded: overflow is not counted or refused.
+  'znet_http_server.c|events_overflow_and_resignal|s/    if \(q->count >= ZNHT_EVENTS_MAX\) \{\n        stats.events_dropped\+\+;\n        return false;\n    \}/    if (0) {\n        stats.events_dropped++;\n        return false;\n    }/'
 )
 
 mkdir -p "$work"
@@ -79,7 +94,7 @@ rules() { # output dir, directory with the Rust sources
   cp "$here/http_bridge.rs" "$1/http_bridge.rs"
   for f in abi admission handles schedule; do cp "$2/$f.rs" "$1/net/"; done
   for f in server_parse reply session; do cp "$2/http/$f.rs" "$1/net/http/"; done
-  cp "$2/ffi/sync.rs" "$2/ffi/http.rs" "$1/net/ffi/"
+  cp "$2/ffi/sync.rs" "$2/ffi/http_server.rs" "$1/net/ffi/"
   chmod -R u+w "$1"
   rustc --edition 2024 --crate-type staticlib -C panic=abort -O \
     -o "$1/libhttp.a" "$1/http_bridge.rs"
@@ -129,13 +144,13 @@ for entry in "${mutants[@]}"; do
   IFS='|' read -r file expect edit <<< "$entry"
   lib=$work/rules/libhttp.a
   runtime_copy "$work/mutant$n"
-  if [ "$file" = http.rs ] || [ "$file" = session.rs ] || [ "$file" = server_parse.rs ] || [ "$file" = reply.rs ]; then
+  if [ "$file" = http_server.rs ] || [ "$file" = session.rs ] || [ "$file" = server_parse.rs ] || [ "$file" = reply.rs ]; then
     mkdir -p "$work/rs$n"
     cp -R "$rs"/*.rs "$rs"/http "$rs"/ffi "$work/rs$n/"
     chmod -R u+w "$work/rs$n"
-    if [ "$file" = http.rs ]; then
-      perl -0pi -e "$edit" "$work/rs$n/ffi/http.rs"
-      if cmp -s "$rs/ffi/http.rs" "$work/rs$n/ffi/http.rs"; then echo "FAIL mutant $n did not apply"; status=1; continue; fi
+    if [ "$file" = http_server.rs ]; then
+      perl -0pi -e "$edit" "$work/rs$n/ffi/http_server.rs"
+      if cmp -s "$rs/ffi/http_server.rs" "$work/rs$n/ffi/http_server.rs"; then echo "FAIL mutant $n did not apply"; status=1; continue; fi
     else
       perl -0pi -e "$edit" "$work/rs$n/http/$file"
       if cmp -s "$rs/http/$file" "$work/rs$n/http/$file"; then echo "FAIL mutant $n did not apply"; status=1; continue; fi

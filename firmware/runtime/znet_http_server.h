@@ -2,9 +2,10 @@
 //
 // The HTTP server binding of `znet` (plan row N68). This file describes the
 // guest API, the transport it needs, the Rust FFI records and the caller
-// duties. `znet_http_server.c` is the binding; `firmware/src/net/ffi/http.rs`
+// duties. `znet_http_server.c` is the binding; `firmware/src/net/ffi/http_server.rs`
 // forwards to the N67 `Sessions` table, the N65 parser and the N66 reply
-// writer.
+// writer. Every exported Rust symbol uses the `znx_http_server_*` prefix, so
+// the binding can coexist with the N64 HTTP client (`znx_http_*`).
 //
 // Guest API, added to `znet` when modznet.c is built with
 // `-DZNET_WITH_HTTP_SERVER`:
@@ -38,12 +39,18 @@
 //   Request.header(name, default=None) -> str or default
 //       The first header with that name, case-insensitively, with surrounding
 //       spaces removed. Headers are bounded by the N65 parser limits.
-//   Request.readinto(buf[, n]) -> int
+//   Request.readinto(buf[, n]) -> int or None
 //       Copies decoded body bytes into a writable buffer, up to its length
-//       (or `n`), returning the count; 0 after the end of the body. The body
-//       is fully decoded (Content-Length or chunked) before the REQUEST event
-//       and retained in a bounded per-peer buffer, so a caller reads it in
-//       pieces without blocking.
+//       (or `n`), returning the count, 0 after the end of the body, or None
+//       when no body byte is buffered yet and more are still coming. Request
+//       bodies are streamed through a bounded per-peer buffer of
+//       ZNHT_BODY_BUF bytes (at most 2 KiB): the REQUEST event is delivered as
+//       soon as the head is valid (N67 Event::Head), and the handler pulls the
+//       body with readinto() while the core 0 step feeds it. When bytes arrive
+//       after a readinto() returned None, the binding signals the owner watch
+//       again; the callback may run with an empty znet.events() batch and call
+//       readinto() on the request it kept. reply() is accepted only once the
+//       body is complete (readinto() returned 0).
 //   Request.reply(status, body=b"", content_type=None, length=None,
 //                 keep_alive=False)
 //       Queues a reply through the N66 rules. Without `length`, `body` is
@@ -52,8 +59,8 @@
 //       caller then offers the body with write() until that many bytes were
 //       taken. `keep_alive` asks for persistence, which N67 still refuses on
 //       the eighth request or when the peer asked to close. HEAD and bodyless
-//       statuses follow N66. Reply errors raise ValueError; stale requests
-//       raise OSError(EBADF).
+//       statuses follow N66. An explicit empty content_type raises ValueError.
+//       Reply errors raise ValueError; stale requests raise OSError(EBADF).
 //   Request.write(data) -> int
 //       Accepts up to the next part of a length-declared reply and returns
 //       how many bytes were taken (possibly 0 while the head is still being
@@ -64,7 +71,13 @@
 //       to the transport per call and keeps any short write for the next step.
 //   Request.close()
 //       Aborts this peer, frees its N67 slot and marks every object of that
-//       peer stale; a later call raises OSError(EBADF).
+//       peer stale; a later call raises OSError(EBADF). It is allowed on an
+//       unreplied request and on a live length-declared (streamed) reply, so
+//       a handler that fails after reply(length=N) can abort the peer.
+//
+// A dropped Request object runs a finaliser that aborts its peer if the
+// request was not finished, so a forgotten Request cannot hold a durable
+// peer slot until the client disconnects.
 //
 // A Request carries the owner, the server generation, the service generation,
 // the N67 peer token and the request sequence. Any operation after a service
@@ -100,6 +113,18 @@
 //       callback later; the binding marks the peer closed before calling
 //       close(), so both orders are safe and idempotent.
 //
+// Threading contract. Guest calls can run on either core or slot while
+// znht_step() and close callbacks run on core 0 (and znht_conn_closed() may
+// run from either core's TCP close callback). All binding state (servers,
+// peers, queues, body buffers, service generation, statistics and transport
+// token use) is guarded by zno_port_lock(), the short port lock of
+// zeniba_net_ops. The lock is never held across MicroPython allocation or an
+// exception, across zno_watching()/zo_signal(), or across a transport
+// callback that can re-enter znht_conn_closed(); operations that leave the
+// lock revalidate their peer/server token afterwards. znht_step() is the
+// only caller of the transport stream operations; znht_conn_closed() and the
+// object finalisers take the same lock.
+//
 // Caller duties of the runtime (N45 wires them when the flag is enabled):
 //  - znht_bind() once at boot. NULL unbinds and raises ENODEV from
 //    http_listen().
@@ -132,9 +157,12 @@
 #define ZNHT_MAX_SERVERS 4u
 // One N67 read or send step in bytes. Equal to schedule::READ_STEP.
 #define ZNHT_READ_STEP 512u
-// Largest decoded request body retained for one peer, equal to
-// server_parse::MAX_BODY.
+// Largest decoded request body accepted per request, equal to
+// server_parse::MAX_BODY. Bodies are streamed, never stored whole.
 #define ZNHT_BODY_MAX 65536u
+// Bounded decoded-body buffer retained per peer. At most 2 KiB, so five
+// peers add 10 KiB, not the 320 KiB a full-body buffer per peer would need.
+#define ZNHT_BODY_BUF 2048u
 // Largest one-shot reply body, equal to reply::MAX_ONE_SHOT.
 #define ZNHT_REPLY_MAX 1024u
 // Events retained per owner slot waiting for znet.events().
@@ -151,7 +179,7 @@
 #define ZNHT_T_WOULD_BLOCK (-3)
 #define ZNHT_T_IO (-4)
 
-// Session FFI errors, matching firmware/src/net/ffi/http.rs.
+// Session FFI errors, matching firmware/src/net/ffi/http_server.rs.
 #define ZNHT_E_INVAL (-1)
 #define ZNHT_E_FULL (-2)
 #define ZNHT_E_STALE (-3)
@@ -192,15 +220,16 @@ void znht_owner_stopped(uint8_t slot, uint32_t generation);
 void znht_conn_closed(uint32_t conn);
 znht_stats_t znht_stats(void);
 
-// Appends up to `max` HTTP events of the owner to the znet.events() list.
-// Returns how many were appended. Declared in modznet.c's build path under
+// Appends up to `max` HTTP events of the owner to the znet.events() list and
+// returns that list. Call it even with `max == 0`: it re-signals the owner
+// watch when events remain queued. Declared in modznet.c's build path under
 // ZNET_WITH_HTTP_SERVER.
 mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max);
 
 extern const mp_obj_fun_builtin_var_t znht_http_listen_obj;
 
 // Entries for the znet module table (modznet.c, with ZNET_WITH_HTTP_SERVER).
-#define ZNET_HTTP_ENTRIES \
+#define ZNET_HTTP_SERVER_ENTRIES \
     { MP_ROM_QSTR(MP_QSTR_http_listen), MP_ROM_PTR(&znht_http_listen_obj) }, \
     { MP_ROM_QSTR(MP_QSTR_REQUEST), MP_ROM_INT(ZNHT_EVENT_REQUEST) }, \
     { MP_ROM_QSTR(MP_QSTR_CLOSED), MP_ROM_INT(ZNHT_EVENT_CLOSED) }, \
