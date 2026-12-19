@@ -191,15 +191,35 @@ python3 -I "$root/experiment/storage/test/gen_layout.py" \
   "$root/firmware/storage/zeniba_layout.h" "$fakes/_zeniba_flash.py"
 cp "$root/experiment/storage/test/fake/rp2.py" "$fakes/rp2_s02.py"
 cp "$root/experiment/usbdisk/test/fake/rp2.py" "$fakes/rp2.py"
-cp "$root/experiment/launcher/test/fake/_zeniba.py" \
-  "$root/experiment/launcher/test/fake/_zeniba_board.py" \
+cp "$root/experiment/launcher/test/fake/_zeniba_board.py" \
   "$root/experiment/launcher/test/fake/_thread.py" \
   "$root/experiment/launcher/test/fake/zeniba_ipc.py" "$fakes/"
+
+# The V1 fake dispatcher and shellkit are shared with the V1 host checks and
+# stay unchanged there. Stage derived copies with the N45 native hooks: the
+# `_nsvctest` bridge and the native-only shell mode that skips the V1 network
+# modules.
+overlay="$work/v1-overlay"
+rm -rf "$overlay"
+mkdir -p "$overlay/experiment/launcher/test/fake" "$work/pylib"
+cp "$root/experiment/launcher/test/fake/_zeniba.py" \
+  "$overlay/experiment/launcher/test/fake/_zeniba.py"
+cp "$root/experiment/launcher/test/shellkit.py" \
+  "$overlay/experiment/launcher/test/shellkit.py"
+patch -s -p1 -d "$overlay" \
+  < "$here/patches/n45-zeniba-native-hooks.patch"
+patch -s -p1 -d "$overlay" \
+  < "$here/patches/n45-shellkit-native-mode.patch"
+grep -q 'def _native():' "$overlay/experiment/launcher/test/fake/_zeniba.py"
+grep -q '^NATIVE = ' "$overlay/experiment/launcher/test/shellkit.py"
+cp "$overlay/experiment/launcher/test/fake/_zeniba.py" "$fakes/"
+cp "$overlay/experiment/launcher/test/shellkit.py" "$work/pylib/shellkit.py"
 
 else
 
 test -d "$src"
 test -d "$fakes"
+test -s "$work/pylib/shellkit.py"
 
 fi
 
@@ -208,7 +228,7 @@ if [ "$mode" != normal ]; then
   log="$work/test-$mode.log"
 fi
 rc=0
-MICROPYPATH="$root/experiment/launcher/test" \
+MICROPYPATH="$work/pylib:$root/experiment/launcher/test" \
 ASAN_OPTIONS=detect_leaks=0:exitcode=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
   timeout -k 5 300 "$exe" -X heapsize=96M "$here/test_service_workflow.py" \
   "$src" "$fakes" "$root/experiment/volumes/test" "$work/fixtures" "$root" native \

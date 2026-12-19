@@ -29,31 +29,18 @@ import sys
 
 sys.path.insert(0, sys.argv[3])
 
-# The native-service workflow fixture runs the same shell with the production
-# network service. Its port replaces the V1 Python modules, so the V1
-# stand-ins are not imported at all there; existing fixtures keep them. The
-# optional sixth argument marks that fixture; the older ones pass three.
-NATIVE = len(sys.argv) > 6 and sys.argv[6] == "native"
-
 import s03_harness as h  # noqa: E402
 from s03_harness import check  # noqa: E402
 import _zeniba as z  # noqa: E402
 import _zeniba_board as board  # noqa: E402
 import _zeniba_disk as zdc  # noqa: E402
+import _zeniba_net  # noqa: E402
 import rp2  # noqa: E402
+import zeniba_net_device as dev  # noqa: E402
 import zeniba_ipc  # noqa: E402,F401 - before any boot mounts the volumes; _zeniba hands it to guests
-
-if NATIVE:
-    _zeniba_net = None
-    dev = None
-else:
-    import _zeniba_net  # noqa: E402
-    import zeniba_net_device as dev  # noqa: E402
 
 h.MODULES = h.MODULES + ("zeniba_disk",)
 EXTRA = ("zeniba_packages", "zeniba_wifi", "zeniba_net", "zeniba_ui", "zeniba_shell")
-if NATIVE:
-    EXTRA = ("zeniba_packages", "zeniba_wifi", "zeniba_ui", "zeniba_shell", "_thread")
 FG, WK = 0, 1
 A, B, C, UP, DOWN, HOME = board.A, board.B, board.C, board.UP, board.DOWN, board.HOME
 RUNNING, HELD = 2, 3
@@ -259,12 +246,8 @@ def shell(held=0, disk=False, **board_state):
     boot(disk)
     z._clear()
     board._reset(**board_state)
-    if NATIVE:
-        import _nsvctest
-        _nsvctest.set_ticks(0)
-    else:
-        dev.log[:] = []
-        _zeniba_net._inits[0] = 0
+    dev.log[:] = []
+    _zeniba_net._inits[0] = 0
     import zeniba_shell
 
     zeniba_shell._ticks = z._ticks_ms
@@ -425,8 +408,7 @@ def live_format(sh):
     def spy(confirm, log=print):
         if seen[0] is None:
             seen[0] = {"fg": z.occupant(FG), "wk": z.occupant(WK), "writes": h.writes() - w0,
-                       "leave": bool(dev is not None and any(e[0] == "leave" for e in dev.log)),
-                       "svc": sh.svc is not None}
+                       "leave": any(e[0] == "leave" for e in dev.log), "svc": sh.svc is not None}
         return real(confirm, log)
 
     zv.format_public = spy
