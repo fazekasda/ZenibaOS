@@ -342,6 +342,9 @@
           # Task N40. The Rust transfer over the verified TLS client and the
           # raw TCP stream rows, host only.
           netnative-transfer-tests = netnative.transferTests;
+          # Task N55. lwIP pool figures under synthetic raw TCP peers and two
+          # N40 transfers, host only.
+          netnative-pools-tests = netnative.poolsTests;
           # Task N50. The AP-only DHCP server patch on the pinned netutils
           # server and lwIP core; no image applies it.
           netnative-dhcp-tests = netnative.dhcpTests;
@@ -395,6 +398,9 @@
           # Task N41. The legacy network facade over the real N40 transfer,
           # on an isolated unix port with the V1 modules as the oracle.
           netnative-legacy-tests = netnative.legacyTests;
+          # Task N44. The worker handover of the facade, with the V1 hand_over()
+          # as the oracle, on an isolated unix port.
+          netnative-handover-tests = netnative.handoverTests;
           # Task N52. The radio control binding over the real N47 claims, N51
           # mode machine and N26 scan rules, on an isolated unix port.
           netnative-radio-tests = netnative.radioTests;
