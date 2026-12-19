@@ -28,6 +28,7 @@
 
 // ---- inert binding stubs -------------------------------------------------
 
+#ifndef ZNGTEST_EXTERNAL_RUNTIME
 uint32_t zno_port_lock(void) {
     return 0;
 }
@@ -38,6 +39,7 @@ void zi_port_bound(uint8_t *slot, uint32_t *generation) {
     *slot = 0;
     *generation = 1;
 }
+#endif
 const znr_service_t *znr_service(void **ctx) {
     if (ctx != NULL) {
         *ctx = NULL;
@@ -249,6 +251,13 @@ static mp_obj_t zz_reset(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zz_reset_obj, zz_reset);
 
+// bind(True): install the binding saved by reset(); bind(False): unbind.
+static mp_obj_t zz_bind(mp_obj_t on) {
+    zng_guest_bind(mp_obj_is_true(on) ? &binding : NULL);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zz_bind_obj, zz_bind);
+
 // complete(a, b, c, d): answer every pending query with this IPv4 address and
 // cache it for the fake client's next lookup.
 static mp_obj_t zz_complete(size_t n_args, const mp_obj_t *args) {
@@ -408,6 +417,7 @@ MP_REGISTER_EXTENSIBLE_MODULE(MP_QSTR_select, stock_select_module);
 static const mp_rom_map_elem_t zngtest_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__zngtest) },
     { MP_ROM_QSTR(MP_QSTR_reset), MP_ROM_PTR(&zz_reset_obj) },
+    { MP_ROM_QSTR(MP_QSTR_bind), MP_ROM_PTR(&zz_bind_obj) },
     { MP_ROM_QSTR(MP_QSTR_complete), MP_ROM_PTR(&zz_complete_obj) },
     { MP_ROM_QSTR(MP_QSTR_queries), MP_ROM_PTR(&zz_queries_obj) },
     { MP_ROM_QSTR(MP_QSTR_pending), MP_ROM_PTR(&zz_pending_obj) },

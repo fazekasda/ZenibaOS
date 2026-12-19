@@ -245,6 +245,15 @@
 #            guests in both slots, package shadowing where the pin allows it,
 #            unbound stock imports, per-instance caches, and numeric or pending
 #            named getaddrinfo over the real N23 resolver, plus mutants.
+# examplesTests: the N61 TCP echo and UDP multicast echo apps in
+#            examples/, on a unix port (variant zeniba-netexamples, ASan and
+#            UBSan) through the staged N60 seam and the real N14 znet module:
+#            nonblocking listener and poll(0) callbacks, short writes with kept
+#            tails, several peers, EOF and reset, a stalled peer closed at its
+#            idle deadline while another keeps echoing, setup failure cleanup,
+#            UDP unicast/multicast echo with join and leave counts, bounded
+#            service calls on idle callbacks and no calls without a
+#            notification, plus mutants.
 # timeQueryTests: firmware/net/time_query.c, the system time query (N29),
 #            with the real resolver.c and udp.c and the rules of
 #            firmware/src/net/sntp.rs through a test-only Rust shim, over
@@ -2799,14 +2808,90 @@ PYDUP
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
       for c in standard_imports package_shadowing unbound_system_imports cache_isolation \
-        numeric_lookup named_lookup teardown_cancels lookup_errors; do
+        numeric_lookup named_lookup teardown_cancels reset_cancels worker_lookup rebind_cancels \
+        lookup_errors; do
         grep -qx "case_$c: ok" test-log
       done
       grep -qx 'ok   loader staged with the guest resolver patch' test-log
       grep -qx 'ok   unix port built' test-log
       grep -qx 'guest resolver: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 12
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 15
       test "$(tail -n 1 test-log)" = "guest resolver host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
+  # N61: test/native/examples on its own unix port. The example apps in
+  # examples/tcp and examples/udp through the staged N60 guest resolver seam
+  # and the real N14 znet base module, over the N57/N58 socket and poll
+  # bindings, the N57 service model (zstest.c), the N60 DNS fixture (zngtest.c)
+  # and the N14 runtime fixture (zntest.c). Callback echo with forced short
+  # writes, several peers, EOF/reset, stalled-peer deadline, setup failure
+  # cleanup, UDP multicast join/leave, no busy loop, and mutants.
+  examplesTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-examples-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./examples
+        ./test/native/examples
+        ./test/native/socket/usermod
+        ./test/native/guest_resolver/usermod
+        ./test/native/guest_resolver/include
+        ./test/native/modznet/usermod
+        ./patches/n60-guest-resolver.patch
+        ../../firmware/runtime/zeniba_loader.c
+        ../../firmware/runtime/zeniba_loader.h
+        ../../firmware/runtime/znet_socket.c
+        ../../firmware/runtime/znet_socket.h
+        ../../firmware/runtime/znet_poll.c
+        ../../firmware/runtime/znet_poll.h
+        ../../firmware/runtime/znet_wlan.c
+        ../../firmware/runtime/znet_wlan.h
+        ../../firmware/runtime/znet_radio.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_net_ops.c
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_ops.c
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/runtime/modznet.c
+        ../../firmware/runtime/modznet.h
+        ../../firmware/runtime/tests/unix/zeniba/zltest.c
+        ../../firmware/net/net_abi.h
+        ../../firmware/net/resolver.c
+        ../../firmware/net/resolver.h
+        ../../firmware/net/scan.h
+        ../../firmware/net/scan_service.h
+      ];
+    };
+    nativeBuildInputs = [
+      pkgs.python3
+      pkgs.patch
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/examples/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/examples" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in seam_imports tcp_echo_short_writes tcp_several_peers tcp_eof_and_reset \
+        tcp_eagain_bound tcp_idle_deadline setup_failure_cleanup \
+        udp_unicast_and_multicast no_busy_loop; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   loader staged with the guest resolver patch' test-log
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'examples: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 4
+      test "$(tail -n 1 test-log)" = "examples host tests: ok"
     '';
     installPhase = ''
       mkdir "$out"
@@ -3342,6 +3427,7 @@ in
     socketTests
     pollTests
     guestResolverTests
+    examplesTests
     httpClientTests
     multicastTests
     portLockLink
