@@ -1,0 +1,4 @@
+#ifndef ZENIBA_SERVICE_HOST_PICO_MULTICORE_H
+#define ZENIBA_SERVICE_HOST_PICO_MULTICORE_H
+int get_core_num(void);
+#endif

@@ -402,6 +402,9 @@
           # Task N45. The native service keeps its epoch and sequence across a
           # stop and start in the same VM.
           netnative-service-restart-tests = netnative.serviceRestartTests;
+          # Task N45. The production service on the host with the real station
+          # rules, resolver, lwIP and Mbed TLS; only board I/O is substituted.
+          netnative-service-host-tests = netnative.serviceHostTests;
           # Task N41. The legacy network facade over the real N40 transfer,
           # on an isolated unix port with the V1 modules as the oracle.
           netnative-legacy-tests = netnative.legacyTests;

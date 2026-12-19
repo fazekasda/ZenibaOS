@@ -150,6 +150,14 @@
 #            stubbed leaves: stop a started service, start it again in the
 #            same VM, and require the published interface epoch and sequence
 #            to be strictly newer; a mutant seeded at 1, 1 must fail.
+# serviceHostTests: the production zeniba_netsvc service on the pinned unix
+#            port with the real station rules, Settings binding, resolver,
+#            lwIP core and Mbed TLS; only the board I/O is substituted by the
+#            `_nsvctest` usermod (dummy network.WLAN, fake cyw43 driver, wire
+#            with DHCP/DNS peers, deterministic clock and entropy). A saved
+#            test network and the test CA on a RAM FAT volume; start, join,
+#            DHCP, DNS for tls.test, published up link and clean shutdown with
+#            one start, one shutdown and no live TLS/TCP. ASan and UBSan.
 # legacyTests: firmware/runtime/zeniba_net_legacy.c, the native legacy network
 #            facade (N41), on its own unix port (variant zeniba-netlegacy,
 #            AddressSanitizer and UBSan) with the real zeniba_ops.c and a test
@@ -1677,6 +1685,51 @@ CMAKE
     '';
   };
 
+  # N45: the production service on the pinned MicroPython unix port with
+  # the real Rust rules, network leaves, lwIP core and Mbed TLS, and only
+  # the board I/O faked by `_nsvctest`.
+  serviceHostTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-service-host-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/service_host
+        ./test/native/tls_client
+        ./test/profile/usermod/zpvtest/modzpvtest.c
+        ./patches/lwip-dns-flush.patch
+        ../../firmware/net
+        ../../firmware/runtime
+        ../../firmware/Cargo.toml
+        ../../firmware/Cargo.lock
+        ../../firmware/src
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.openssl
+      pkgs.python3
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/service_host/run.sh" \
+        "$src" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$TMPDIR/service-host" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      grep -qx 'ok   rust rules library built' test-log
+      grep -qE '^ok   lwIP library built \([0-9]+ files\)$' test-log
+      grep -qx 'ok   Mbed TLS library built' test-log
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'service host workflow: ok (53 checks)' test-log
+      grep -qx 'ok   test run (status 0)' test-log
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # N41: test/native/legacy on its own unix port, built here and not in
   # unix-ports.nix because the mutants rebuild it with a changed
   # zeniba_net_legacy.c. run.sh builds the Rust bridge (the real transfer.rs
@@ -2472,6 +2525,7 @@ in
     netLifeTests
     modznetTests
     serviceRestartTests
+    serviceHostTests
     legacyTests
     handoverTests
     radioTests

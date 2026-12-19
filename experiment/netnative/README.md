@@ -31,8 +31,13 @@ shell side only and does not run the native service.
 `netnative-service-restart-tests` runs the production service, modznet and
 Rust station code on the host with stubbed leaves and proves the published
 interface epoch and sequence continue across a restart in one VM; its
-mutant seeds 1, 1 and must fail. Radio, DNS, TLS and clock behaviour on the
-badge still need hardware evidence.
+mutant seeds 1, 1 and must fail. `netnative-service-host-tests` runs the
+production service on the pinned unix port with the real station rules,
+Settings binding, resolver, lwIP core and Mbed TLS, substituting only board
+I/O: a saved test network and the test CA on a RAM FAT volume, association,
+DHCP, a DNS answer for `tls.test`, the published up link and a clean
+shutdown. Radio behavior and TLS transfers on the badge still need hardware
+evidence.
 
 ## Checks
 
@@ -42,6 +47,7 @@ badge still need hardware evidence.
 | `nix build .#checks.x86_64-linux.tufty2350-netnative-service-link` | The wired image ELF: the production service, facade, handover and `znx_*` symbols are defined, no network symbol is undefined, the gated N52, N59, N57 and N58 bindings stay out, and V1 `_zeniba_net` is absent. |
 | `nix build .#checks.x86_64-linux.netnative-shell-workflow` | The candidate and console fixtures against the patched shell and volume owner, with their mutants. The `zeniba_netsvc` there is a Python adapter backed by the V1 service, so this proves the shell side only. |
 | `nix build .#checks.x86_64-linux.netnative-service-restart-tests` | The production service, modznet and Rust station machine on the host with stubbed leaves: a stop and start in one VM publishes a strictly newer interface epoch and sequence, and a mutant seeded at 1, 1 fails. |
+| `nix build .#checks.x86_64-linux.netnative-service-host-tests` | The production `zeniba_netsvc` service on the pinned unix port with the real station rules, Settings binding, resolver, lwIP core and Mbed TLS; only board I/O is faked. Attaches a RAM FAT test volume with `/system/wifi.json` and the test CA, joins the saved network, gets a DHCP lease, resolves `tls.test` through the production resolver, polls the published link to up and shuts down cleanly: one start, one shutdown, no live TLS/TCP, ASan and UBSan. |
 | `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
 | `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, the N01 and N02 replays of V1 traces pass, and each mutant fails as expected. |
@@ -402,8 +408,12 @@ the candidate and console fixtures and their mutants on the patched shell
 and volume owner with an adapter behind `zeniba_netsvc`. It proves the
 shell side only. `netnative-service-restart-tests` runs the production
 service, modznet and Rust station code on the host with stubbed leaves,
-covering the restart epoch and sequence. Radio, DNS, TLS and clock
-behaviour on the badge need hardware evidence.
+covering the restart epoch and sequence. `netnative-service-host-tests`
+runs the production service on the host over the real station rules,
+resolver, lwIP and Mbed TLS with only board I/O substituted, covering the
+saved network, association, DHCP, DNS for `tls.test`, the published up link
+and shutdown. Radio, TLS transfers and clock behaviour on the badge need
+hardware evidence.
 
 **Evidence by kind (N45).** Adapter-only host evidence:
 `netnative-shell-workflow` passes both fixtures (`candidate`, `console`) with
@@ -417,5 +427,9 @@ handover and `znx_*` symbol is defined and no network symbol is undefined,
 while the N52, N59, N57 and N58 bindings stay out. The unix test ports cover
 the Settings and time surface (`netnative-wifi-native-tests`, 192 checks)
 over the production `ffi/wifi.rs`, and `netnative-service-restart-tests`
-covers the service restart transition with its mutant. Nothing yet runs the
-native service against a radio; that is hardware evidence.
+covers the service restart transition with its mutant.
+`netnative-service-host-tests` runs the production service on the pinned
+unix port against DHCP and DNS test peers and a RAM FAT volume, proving the
+service's station, resolver, lwIP and Mbed TLS path up to the published up
+link and clean shutdown. Nothing yet runs the native service against a
+radio; that is hardware evidence.
