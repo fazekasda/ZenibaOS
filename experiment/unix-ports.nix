@@ -276,6 +276,10 @@ in
     reset = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail 'zn_scansvc_reset(mp_hal_ticks_ms());' '(void)0;'";
     # A new service is not given the power saving choice.
     power = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail 'if (service != NULL && power_save) {' 'if (service != NULL && !power_save) {'";
+    # A reset clears the power saving choice.
+    psave = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail '    // power_save stays: it is a wearer choice that Sleep and USB resets keep' '    power_save = false;'";
+    # A cancel with no service raises.
+    cancel = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail '        // query it still holds must not raise. Nothing is left to cancel.' '        net_error(\"system code only\");'";
   };
   shell = mkPort {
     name = "shell";

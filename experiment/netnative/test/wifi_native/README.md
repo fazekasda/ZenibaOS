@@ -52,6 +52,22 @@ The profile files go through the real adapter, `firmware/net/profile_vfs.c`
 - Nothing in the binding writes a clock. The time page sets the clock only
   when the wearer accepts an answer. The Nix check searches the binding's
   source for a clock setter and for a key reader.
+- `power_save` survives `zwn_reset` (Sleep and USB) and is cleared by `zwn_init`,
+  the boot. The next `zwn_attach` applies it to the new service.
+- `TimeQuery.cancel()` after a reset, or with no service, returns `None`: the
+  reset already ended the query. With a service, a guest still gets
+  `NetError("system code only")`.
+- `NetError` is this module's own class, not N41's static one, so an `except`
+  on one does not catch the other. The pages catch `Exception`. N45 unifies
+  them when it wires both modules.
+- `boot_read` turns a failed load, a `MemoryError` included, into an
+  unreadable summary as V1 does. It does not clear the rules' cache of the
+  last load, because the rules table has no such call. The allocation
+  failure paths of `boot_read` and `query_time` (the query object is
+  allocated before the service starts one) are not injected by the fixture.
+- Authority is V1's: profile calls and the Scanner are open to guests, the
+  network-changing calls are refused by the rules, `query_time` and
+  `TimeQuery.cancel` check `system()` in C.
 
 ## What it does not prove
 

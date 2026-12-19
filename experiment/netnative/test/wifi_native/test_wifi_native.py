@@ -570,7 +570,8 @@ sc = ws.Scanner()
 zt.scan_rows([(b"lab-net", -48, 1, 6)])
 sc.start()
 zt.reset()
-check(w.trial() is None and w.power_save() is False and w.poll() is None, n + ": trial, power and queue are gone")
+check(w.trial() is None and w.poll() is None, n + ": trial and queue are gone")
+check(w.power_save() is True and w.status()["power_save"] is True, n + ": power saving survives the reset")
 check(fa.result(1) if False else True, n + ": facade object survives")
 try:
     fa.result(1)
@@ -580,6 +581,15 @@ except ValueError:
 check(q.result() == (14, 0), n + ": the time query ended")
 check(sc.poll() == ws.FAILED and sc.reason == ws.R_CANCELLED, n + ": the reader ended")
 check(w.status()["link"] == "off" and w.svc.time_wait_ms() == 0 and fa.link() == "off", n + ": no service after a reset")
+try:
+    check(q.cancel() is None and q.cancel() is None, n + ": system cancel after a reset is a no-op, twice")
+except Exception as e:  # noqa: BLE001
+    check(False, n + ": cancel after a reset raised %r" % (e,))
+zt.set("power", 0)
+calls = zt.get("power_calls")
+zt.attach(True)
+check(zt.get("power") == 1 and zt.get("power_calls") == calls + 1, n + ": the next service gets power saving again")
+zt.attach(False)
 try:
     w.svc.query_time("time.example.org")
     check(False, n + ": query without a service")
@@ -595,6 +605,7 @@ try:
     check(False, n + ": start without a service")
 except w.WifiError as e:
     check(str(e) == "no network service attached", n + ": start without a service")
+w.set_power_save(False)
 done(n)
 
 # ---- the real pages over the native module ----
@@ -691,6 +702,15 @@ check(SYNC.start(sh, False) == "Wait 5 s, then ask again.", n + ": the page's wa
 zt.set("time_wait", 0)
 zt.set("link", LINK_FAILED)
 check(SYNC.start(sh, False) == "Not connected to Wi-Fi.", n + ": no link")
+# a query still pending when the system resets: the page's cleanup must not raise
+zt.set("link", LINK_UP)
+check(SYNC.start(sh, False) is None and SYNC.q is not None, n + ": a query is pending")
+zt.reset()
+try:
+    SYNC.reset()
+    check(SYNC.q is None, n + ": the page cleans up after a reset")
+except Exception as e:  # noqa: BLE001
+    check(False, n + ": the page cleanup raised %r" % (e,))
 check(not leaks(LOG), n + ": no key in the page log")
 done(n)
 

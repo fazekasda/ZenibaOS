@@ -24,9 +24,18 @@
 // - join_network(timeout_ms) treats a negative value as the default, and a
 //   value over 2^31 - 1 as 2^31 - 1, because the rules take a u32 that
 //   stays below half the wrapping clock.
-// - A guest cannot reach anything but the Facade: the module's other calls
-//   ask the service whether the caller is system code, and the rules refuse
-//   as V1 does.
+// - Authority is V1's. A guest can call the module's profile functions and
+//   the Scanner, as in V1. The network-changing calls (start, reconnect,
+//   join_network, cancel_join, trial, disable, forget_network, forget_all)
+//   are refused by the rules through zwn_service_t.system(). Service.query_time
+//   and TimeQuery.cancel check it here and raise NetError. zwn_attach and
+//   zwn_reset are C calls that no script can reach.
+// - power_save survives zwn_reset (Sleep and USB) and is cleared by zwn_init.
+// - NetError is this module's own class. N41 keeps its own static type, so
+//   an except clause on one does not catch the other. The pages catch
+//   Exception. N45 unifies them when it wires both modules.
+// - boot_read does not clear the rules' cache of the last load when the load
+//   fails, because the rules table has no such call.
 
 #include <string.h>
 
@@ -340,8 +349,26 @@ static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zw_describe_obj, 0, 1, zw_describe);
 
 static mp_obj_t zw_boot_read(size_t n_args, const mp_obj_t *args) {
     must_be_ready();
-    mp_obj_t summ = zw_load();
+    mp_obj_t summ = MP_OBJ_NULL;
     nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        summ = zw_load();
+        nlr_pop();
+    } else {
+        // V1: any Exception (a MemoryError of the summary too) gives an
+        // unreadable summary and the boot goes on offline.
+        mp_obj_t exc = MP_OBJ_FROM_PTR(nlr.ret_val);
+        vstr_t v;
+        vstr_init(&v, 48);
+        vstr_printf(&v, "boot read failed (%s)", qstr_str(mp_obj_get_type(exc)->name));
+        mp_obj_t d = mp_obj_new_dict(5);
+        put(d, "state", str_obj("unreadable"));
+        put(d, "reason", mp_obj_new_str_from_vstr(&v));
+        put(d, "source", mp_const_none);
+        put(d, "selected", mp_const_none);
+        put(d, "networks", mp_obj_new_list(0, NULL));
+        summ = d;
+    }
     if (nlr_push(&nlr) == 0) {
         mp_obj_t line = zw_describe(1, &summ);
         if (n_args > 0 && args[0] != mp_const_none) {
@@ -769,7 +796,12 @@ static MP_DEFINE_CONST_FUN_OBJ_1(tq_utc_obj, tq_utc);
 
 static mp_obj_t tq_cancel(mp_obj_t self) {
     time_query_t *q = MP_OBJ_TO_PTR(self);
-    if (S == NULL || !S->system()) {
+    if (S == NULL) {
+        // Detached: zwn_reset ended every query, and the page's cleanup of a
+        // query it still holds must not raise. Nothing is left to cancel.
+        return mp_const_none;
+    }
+    if (!S->system()) {
         net_error("system code only");
     }
     query_settle(q);
@@ -849,6 +881,15 @@ static mp_obj_t sv_query_time(size_t n_args, const mp_obj_t *args) {
     if (port <= 0 || port > 65535) {
         mp_raise_ValueError(MP_ERROR_TEXT("port"));
     }
+    // Allocate first: if it fails nothing was started, so no query is left
+    // running that no object can settle.
+    time_query_t *q = mp_obj_malloc(time_query_t, &zwn_time_query_type);
+    q->ended = false;
+    q->expired = false;
+    q->rtt = -1;
+    q->code = 0;
+    q->detail = 0;
+    q->ignored = 0;
     uint32_t id = 0, wait = 0;
     switch (S->time_query(lower, n, (uint16_t)port, &id, &wait)) {
         case 0:
@@ -860,11 +901,7 @@ static mp_obj_t sv_query_time(size_t n_args, const mp_obj_t *args) {
         default:
             net_error("too soon after the last time query");
     }
-    time_query_t *q = mp_obj_malloc(time_query_t, &zwn_time_query_type);
     q->id = id;
-    q->ended = false;
-    q->expired = false;
-    q->rtt = -1;
     if (current_query != NULL) {
         current_query->expired = true;
     }
@@ -1209,7 +1246,9 @@ void zwn_reset(void) {
     }
     MP_STATE_VM(zwn_current_query) = MP_OBJ_NULL;
     S = NULL;
-    power_save = false;
+    // power_save stays: it is a wearer choice that Sleep and USB resets keep
+    // (V1 `_s["psave"]`). zwn_init, the boot, clears it. The next zwn_attach
+    // applies it to the new service.
     if (R != NULL) {
         R->reset();
     }

@@ -1613,6 +1613,8 @@ let
               reader = "scan";
               reset = "system_reset";
               power = "disable_forget_power";
+              psave = "system_reset";
+              cancel = "system_reset";
             }
         )}
         src_c=$src/firmware/runtime/zeniba_wifi_native.c
