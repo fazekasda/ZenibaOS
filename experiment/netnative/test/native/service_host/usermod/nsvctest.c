@@ -71,6 +71,7 @@
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/pk.h"
+#include "mbedtls/sha256.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
 
@@ -88,7 +89,8 @@ uint32_t znx_xfer_live_count(void);
 
 // ---- deterministic clock and random numbers ---------------------------------
 
-#define FIXED_UTC 1767225600LL // 2026-01-01T00:00:00Z, synthetic
+#define DEFAULT_UTC 1767225600LL // 2026-01-01T00:00:00Z, synthetic
+static int64_t fixed_utc = DEFAULT_UTC;
 static uint32_t ticks_ms = 1000;
 static uint32_t rand_state = 1;
 
@@ -102,7 +104,7 @@ uint32_t znsvctest_ticks_ms(void) {
 }
 
 uint64_t znsvctest_time_ns(void) {
-    return (uint64_t)FIXED_UTC * 1000000000ULL + (uint64_t)ticks_ms * 1000000ULL;
+    return (uint64_t)fixed_utc * 1000000000ULL + (uint64_t)ticks_ms * 1000000ULL;
 }
 
 u32_t sys_now(void) {
@@ -110,7 +112,7 @@ u32_t sys_now(void) {
 }
 
 time_t rp2_rtctime_seconds(time_t *timer) {
-    time_t now = (time_t)(FIXED_UTC + ticks_ms / 1000u);
+    time_t now = (time_t)(fixed_utc + ticks_ms / 1000u);
     if (timer != NULL) {
         *timer = now;
     }
@@ -118,7 +120,7 @@ time_t rp2_rtctime_seconds(time_t *timer) {
 }
 
 mbedtls_ms_time_t mbedtls_ms_time(void) {
-    return (mbedtls_ms_time_t)FIXED_UTC * 1000 + (mbedtls_ms_time_t)ticks_ms;
+    return (mbedtls_ms_time_t)fixed_utc * 1000 + (mbedtls_ms_time_t)ticks_ms;
 }
 
 // ---- Mbed TLS platform hooks ------------------------------------------------
@@ -295,6 +297,8 @@ static struct {
     uint32_t joins;
     uint32_t leaves;
     uint32_t pms;
+    int fail_status; // if nonzero, the next joins report this link status
+    bool just_left;  // one observation reads down after a leave
 } drv;
 
 static struct {
@@ -382,6 +386,13 @@ int cyw43_wifi_join(cyw43_t *self, size_t ssid_len, const uint8_t *ssid, size_t 
     drv.auth = auth_type;
     drv.key_len = key_len;
     drv.channel = channel;
+    if (drv.fail_status != 0) {
+        // A refused association: the driver accepted the call and reports
+        // the refusal status on the next link_status() reading.
+        drv.link = drv.fail_status;
+        drv.associated = false;
+        return 0;
+    }
     drv.link = CYW43_LINK_JOIN;
     drv.associated = true;
     // Association: the driver's event handler brings the netif link up.
@@ -396,6 +407,7 @@ int cyw43_wifi_join(cyw43_t *self, size_t ssid_len, const uint8_t *ssid, size_t 
 int cyw43_wifi_leave(cyw43_t *self, int itf) {
     (void)itf;
     drv.leaves++;
+    drv.just_left = true;
     drv.link = CYW43_LINK_DOWN;
     drv.associated = false;
     znsvc_lock_enter();
@@ -445,6 +457,12 @@ int cyw43_tcpip_link_status(cyw43_t *self, int itf) {
         lock_violations++;
         lock_where = "link status read without the port lock";
     }
+    if (drv.just_left) {
+        // The driver events deliver the down state after a leave; a join
+        // that follows at once still sees the link down for one observation.
+        drv.just_left = false;
+        return CYW43_LINK_DOWN;
+    }
     struct netif *netif = &self->netif[itf];
     if ((netif->flags & (NETIF_FLAG_UP | NETIF_FLAG_LINK_UP)) ==
         (NETIF_FLAG_UP | NETIF_FLAG_LINK_UP)) {
@@ -463,6 +481,14 @@ static struct {
     uint32_t discovers, offers, acks, naks, releases;
     uint32_t dns_queries, dns_answers;
     char last_dns[64];
+    uint32_t ntp_queries, ntp_answers, ntp_utc, ntp_due;
+    bool ntp_pending;
+    uint8_t ntp_request[48];
+    size_t ntp_request_len;
+    uint8_t ntp_client[4];
+    uint16_t ntp_client_port;
+    uint8_t ntp_dst[4];
+    uint16_t ntp_dst_port;
 } srv;
 
 static void put32(uint8_t *p, uint32_t v) {
@@ -637,8 +663,38 @@ static void dns_reply(const uint8_t *q, int qlen) {
     srv.dns_answers++;
 }
 
-// Answers DHCP requests and DNS queries on the wire. Replies can make lwIP
-// send the next message, so it repeats until the wire stays empty.
+static void ntp_reply_pending(void) {
+    if (!srv.ntp_pending || (int32_t)(ticks_ms - srv.ntp_due) < 0) {
+        return;
+    }
+    static uint8_t f[28 + 48];
+    memset(f, 0, sizeof(f));
+    unsigned total = 28 + 48;
+    f[0] = 0x45;
+    put16(f + 2, (uint16_t)total);
+    f[8] = 64;
+    f[9] = 17;
+    put32(f + 12, srv.answer);
+    memcpy(f + 16, srv.ntp_client, 4);
+    put16(f + 10, ip_checksum(f, 20));
+    put16(f + 20, 123);
+    put16(f + 22, srv.ntp_client_port);
+    put16(f + 24, 8 + 48);
+    uint8_t *d = f + 28;
+    d[0] = 0x24; // LI 0, VN 4, mode 4 (server)
+    d[1] = 2;    // stratum 2
+    if (srv.ntp_request_len >= 48) {
+        memcpy(d + 24, srv.ntp_request + 40, 8); // origin: the request's cookie
+    }
+    put32(d + 40, srv.ntp_utc + 2208988800u); // transmit seconds
+    put32(d + 44, 0x80000000u);               // transmit fraction .5 s
+    srv.ntp_pending = false;
+    srv.ntp_answers++;
+    wire_input(f, (uint16_t)total);
+}
+
+// Answers DHCP requests, DNS queries and NTP queries on the wire. Replies can
+// make lwIP send the next message, so it repeats until the wire stays empty.
 static void serve(void) {
     static uint8_t frames[WIRE_MAX][FRAME_MAX];
     static int lens[WIRE_MAX];
@@ -646,6 +702,7 @@ static void serve(void) {
 #ifdef ZSVC_WORKFLOW
     rounds = 64;
 #endif
+    ntp_reply_pending();
     for (int round = 0; round < rounds && wire_n > 0; round++) {
         int n = wire_n;
         for (int i = 0; i < n; i++) {
@@ -656,6 +713,19 @@ static void serve(void) {
         for (int i = 0; i < n; i++) {
             const uint8_t *f = frames[i];
             int len = lens[i];
+            if (len >= 28 + 8 && f[9] == 17 && be16(f + 22) == 123) {
+                size_t plen = (size_t)len - 28u;
+                srv.ntp_queries++;
+                srv.ntp_request_len = plen < sizeof(srv.ntp_request) ? plen : sizeof(srv.ntp_request);
+                memcpy(srv.ntp_request, f + 28, srv.ntp_request_len);
+                memcpy(srv.ntp_client, f + 12, 4);
+                srv.ntp_client_port = be16(f + 20);
+                memcpy(srv.ntp_dst, f + 16, 4);
+                srv.ntp_dst_port = be16(f + 22);
+                srv.ntp_pending = true;
+                srv.ntp_due = ticks_ms + 35; // 40 ms RTT on the 5 ms service step
+                continue;
+            }
             if (len >= 28 + 12 && f[9] == 17 && be16(f + 22) == 53) {
                 char name[256];
                 if (dns_query_name(f, len, name, sizeof(name))) {
@@ -666,7 +736,7 @@ static void serve(void) {
                     }
                     memcpy(srv.last_dns, name, nl);
                     srv.last_dns[nl] = 0;
-                    if (strcmp(name, "tls.test") == 0) {
+                    if (name[0] != 0) {
                         dns_reply(f, len);
                     }
                 }
@@ -732,6 +802,7 @@ static void radio_defaults(void) {
     srv.dns = 0x0a000035u;     // 10.0.0.53
     srv.offer = 0x0a000064u;   // 10.0.0.100
     srv.answer = 0x0a000002u;  // tls.test -> 10.0.0.2 by default
+    srv.ntp_utc = 1797120000u; // 2026-12-13T00:00:00Z, matches V1 time fixture
 }
 
 static void ensure_lwip(void) {
@@ -770,6 +841,7 @@ MP_REGISTER_MODULE(MP_QSTR_network, nsvctest_network_module);
 static mp_obj_t t_init(void) {
     ensure_lwip();
     ticks_ms = 1000;
+    fixed_utc = DEFAULT_UTC;
     rand_state = 1;
     lock_depth = 0;
     lock_violations = 0;
@@ -1105,11 +1177,35 @@ static mp_obj_t t_set_dns_ip(mp_obj_t addr_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(t_set_dns_ip_obj, t_set_dns_ip);
 
+static mp_obj_t t_set_utc(mp_obj_t sec_in) {
+    fixed_utc = (int64_t)mp_obj_get_int_truncated(sec_in);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_set_utc_obj, t_set_utc);
+
+static mp_obj_t t_set_join_failure(mp_obj_t status_in) {
+    drv.fail_status = (int)mp_obj_get_int(status_in);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_set_join_failure_obj, t_set_join_failure);
+
+static mp_obj_t t_ntp_state(void) {
+    mp_obj_t items[6] = {
+        int_u(srv.ntp_queries), int_u(srv.ntp_answers),
+        mp_obj_new_bytes(srv.ntp_request, srv.ntp_request_len),
+        int_u((uint32_t)srv.ntp_request_len),
+        mp_obj_new_bytes(srv.ntp_dst, 4),
+        int_u((uint32_t)srv.ntp_dst_port),
+    };
+    return mp_obj_new_tuple(6, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_ntp_state_obj, t_ntp_state);
+
 // ---- paced verified-TLS HTTPS peer (N40 fixture) ----------------------------
 
 #define WF_BODY_MAX 65536
 #define WF_REQ_MAX 1024
-#define WF_SERVERS 2
+#define WF_SERVERS 4
 #define WF_SRV_IN 8192
 #define WF_SRV_INFLIGHT (2 * TCP_MSS)
 #define WF_PORT_HTTPS 8443
@@ -1131,6 +1227,8 @@ typedef struct {
 static wf_hsrv_t wf_srv[WF_SERVERS];
 static unsigned wf_accepted;
 static size_t wf_pace = 128;
+static bool wf_chunked;
+static size_t wf_chunk = 1024;
 static uint8_t wf_body[WF_BODY_MAX];
 static size_t wf_body_len;
 static struct tcp_pcb *wf_listener;
@@ -1157,14 +1255,52 @@ static bool wf_load_file(const char *path, uint8_t *buf, size_t cap, size_t *out
 }
 
 static void wf_make_response(wf_hsrv_t *s) {
+    if (!wf_chunked) {
+        int h = snprintf((char *)s->resp, 128,
+                         "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n", wf_body_len);
+        if (h <= 0 || (size_t)h + wf_body_len > sizeof(s->resp)) {
+            s->broken = true;
+            return;
+        }
+        memcpy(s->resp + h, wf_body, wf_body_len);
+        s->resp_len = (size_t)h + wf_body_len;
+        return;
+    }
     int h = snprintf((char *)s->resp, 128,
-                     "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n", wf_body_len);
-    if (h <= 0 || (size_t)h + wf_body_len > sizeof(s->resp)) {
+                     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+    if (h <= 0) {
         s->broken = true;
         return;
     }
-    memcpy(s->resp + h, wf_body, wf_body_len);
-    s->resp_len = (size_t)h + wf_body_len;
+    size_t out = (size_t)h;
+    size_t off = 0;
+    size_t chunk = wf_chunk > 0 ? wf_chunk : 1024;
+    while (off < wf_body_len) {
+        size_t n = wf_body_len - off;
+        if (n > chunk) {
+            n = chunk;
+        }
+        char line[32];
+        int l = snprintf(line, sizeof(line), "%zx\r\n", n);
+        if (l <= 0 || out + (size_t)l + n + 2 > sizeof(s->resp)) {
+            s->broken = true;
+            return;
+        }
+        memcpy(s->resp + out, line, (size_t)l);
+        out += (size_t)l;
+        memcpy(s->resp + out, wf_body + off, n);
+        out += n;
+        s->resp[out++] = '\r';
+        s->resp[out++] = '\n';
+        off += n;
+    }
+    if (out + 5 > sizeof(s->resp)) {
+        s->broken = true;
+        return;
+    }
+    memcpy(s->resp + out, "0\r\n\r\n", 5);
+    out += 5;
+    s->resp_len = out;
 }
 
 static unsigned wf_count_gets(const wf_hsrv_t *s) {
@@ -1289,7 +1425,7 @@ static void wf_hs_step(wf_hsrv_t *s) {
             memcmp(s->req + s->req_len - 4, "\r\n\r\n", 4) == 0) {
             s->responded = true;
         }
-        if (s->responded && s->resp_off < s->resp_len) {
+        if (s->responded && wf_pace > 0 && s->resp_off < s->resp_len) {
             size_t n = s->pending;
             if (n == 0) {
                 n = s->resp_len - s->resp_off;
@@ -1321,7 +1457,7 @@ static void workflow_peer_step(void) {
 
 static mp_obj_t t_peer_start(size_t n_args, const mp_obj_t *args) {
     if (n_args < 3) {
-        mp_raise_TypeError(MP_ERROR_TEXT("peer_start(cert, key, body[, pace])"));
+        mp_raise_TypeError(MP_ERROR_TEXT("peer_start(cert, key, body[, pace[, framing[, chunk]]])"));
     }
     if (wf_listener != NULL) {
         mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("peer already started"));
@@ -1330,10 +1466,27 @@ static mp_obj_t t_peer_start(size_t n_args, const mp_obj_t *args) {
     const char *key_path = mp_obj_str_get_str(args[1]);
     const char *body_path = mp_obj_str_get_str(args[2]);
     mp_int_t pace = n_args > 3 ? mp_obj_get_int(args[3]) : 128;
-    if (pace <= 0 || pace > 4096) {
+    if (pace < 0 || pace > 4096) {
         mp_raise_ValueError(MP_ERROR_TEXT("pace"));
     }
     wf_pace = (size_t)pace;
+    wf_chunked = false;
+    wf_chunk = 1024;
+    if (n_args > 4) {
+        const char *framing = mp_obj_str_get_str(args[4]);
+        if (strcmp(framing, "chunked") == 0) {
+            wf_chunked = true;
+        } else if (strcmp(framing, "length") != 0) {
+            mp_raise_ValueError(MP_ERROR_TEXT("framing"));
+        }
+    }
+    if (n_args > 5) {
+        mp_int_t chunk = mp_obj_get_int(args[5]);
+        if (chunk <= 0 || chunk > 4096) {
+            mp_raise_ValueError(MP_ERROR_TEXT("chunk"));
+        }
+        wf_chunk = (size_t)chunk;
+    }
     static uint8_t cert_buf[8192];
     static uint8_t key_buf[4096];
     size_t cert_len = 0, key_len = 0;
@@ -1378,19 +1531,23 @@ static mp_obj_t t_peer_start(size_t n_args, const mp_obj_t *args) {
     }
     return mp_const_none;
 }
-static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(t_peer_start_obj, 3, 4, t_peer_start);
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(t_peer_start_obj, 3, 6, t_peer_start);
 
 static mp_obj_t t_peer_state(void) {
     wf_hsrv_t *a = &wf_srv[0];
     wf_hsrv_t *b = &wf_srv[1];
-    mp_obj_t items[13] = {
+    unsigned total_gets = 0;
+    for (unsigned k = 0; k < WF_SERVERS; k++) {
+        total_gets += wf_count_gets(&wf_srv[k]);
+    }
+    mp_obj_t items[14] = {
         int_u(wf_accepted), mp_obj_new_bool(a->active), mp_obj_new_bool(a->ready),
         mp_obj_new_bool(a->responded), int_u((uint32_t)a->resp_off), int_u((uint32_t)a->resp_len),
         int_u(wf_count_gets(a)), int_u((uint32_t)a->req_len), mp_obj_new_bool(a->broken),
         MP_OBJ_NEW_SMALL_INT(a->last_ret), int_u(wf_count_gets(b)), int_u((uint32_t)b->req_len),
-        mp_obj_new_bool(b->active),
+        mp_obj_new_bool(b->active), int_u(total_gets),
     };
-    return mp_obj_new_tuple(13, items);
+    return mp_obj_new_tuple(14, items);
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_peer_state_obj, t_peer_state);
 
@@ -1421,6 +1578,8 @@ static mp_obj_t t_peer_stop(void) {
         wf_listener = NULL;
         tcp_close(l);
     }
+    memset(wf_srv, 0, sizeof(wf_srv));
+    wf_accepted = 0;
     wire_n = 0;
     znsvc_lock_exit();
     if (wf_tls_live) {
@@ -1434,6 +1593,88 @@ static mp_obj_t t_peer_stop(void) {
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_peer_stop_obj, t_peer_stop);
+
+static mp_obj_t t_peer_sha256(void) {
+    static const char hex[] = "0123456789abcdef";
+    unsigned char d[32];
+    memset(d, 0, sizeof(d));
+    if (wf_body_len > 0) {
+        (void)mbedtls_sha256(wf_body, wf_body_len, d, 0);
+    }
+    char out[65];
+    for (int i = 0; i < 32; i++) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 15];
+    }
+    out[64] = 0;
+    return mp_obj_new_str(out, 64);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_peer_sha256_obj, t_peer_sha256);
+
+static bool peer_tcp_pcb(const struct tcp_pcb *p) {
+    if (p == wf_listener) {
+        return true;
+    }
+    for (unsigned k = 0; k < WF_SERVERS; k++) {
+        if (wf_srv[k].pcb == p) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int client_tcp_open(void) {
+    int n = 0;
+    for (struct tcp_pcb *p = tcp_active_pcbs; p != NULL; p = p->next) {
+        // A pcb whose owner called close lives on only while the FIN handshake
+        // finishes (states after ESTABLISHED, or CLOSE_WAIT/CLOSING). Count
+        // still-open connections only; time-wait is not an open socket.
+        if (!peer_tcp_pcb(p) &&
+            (p->state <= ESTABLISHED || p->state == CLOSE_WAIT)) {
+            n++;
+        }
+    }
+    for (struct tcp_pcb *p = tcp_bound_pcbs; p != NULL; p = p->next) {
+        if (!peer_tcp_pcb(p)) {
+            n++;
+        }
+    }
+    for (struct tcp_pcb_listen *p = tcp_listen_pcbs.listen_pcbs; p != NULL; p = p->next) {
+        if (!peer_tcp_pcb((struct tcp_pcb *)p)) {
+            n++;
+        }
+    }
+    return n;
+}
+
+// Observed resource counts at the end of a scenario: open operation handles
+// on both slots, open client TCP sockets (time-wait sockets are already
+// released, and the in-stack HTTPS peer's listener and accepted sockets are
+// excluded), live transfers, and pending service DNS operations
+// (zns_dns_poll answers 0 pending, 1 immediate answer, -1 none).
+static mp_obj_t t_cleanup(void) {
+    znsvc_lock_enter();
+    int tcp = client_tcp_open();
+    znsvc_lock_exit();
+    int handles = (int)zo_count(0) + (int)zo_count(1);
+    int xfer = (int)znx_xfer_live_count();
+    int dns = 0;
+    for (uint32_t slot = 0; slot < 2; slot++) {
+        uint32_t addr = 0;
+        int32_t rc = zns_dns_poll(slot, &addr);
+        if (rc >= 0) {
+            dns++;
+        }
+    }
+    mp_obj_t items[4] = {
+        MP_OBJ_NEW_SMALL_INT(handles),
+        MP_OBJ_NEW_SMALL_INT(tcp),
+        MP_OBJ_NEW_SMALL_INT(xfer),
+        MP_OBJ_NEW_SMALL_INT(dns),
+    };
+    return mp_obj_new_tuple(4, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_cleanup_obj, t_cleanup);
 #endif // ZSVC_WORKFLOW
 
 static const mp_rom_map_elem_t t_globals_table[] = {
@@ -1465,10 +1706,15 @@ static const mp_rom_map_elem_t t_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_handover), MP_ROM_PTR(&t_handover_obj)},
     {MP_ROM_QSTR(MP_QSTR_legacy), MP_ROM_PTR(&t_legacy_obj)},
     {MP_ROM_QSTR(MP_QSTR_set_dns_ip), MP_ROM_PTR(&t_set_dns_ip_obj)},
+    {MP_ROM_QSTR(MP_QSTR_set_utc), MP_ROM_PTR(&t_set_utc_obj)},
+    {MP_ROM_QSTR(MP_QSTR_set_join_failure), MP_ROM_PTR(&t_set_join_failure_obj)},
+    {MP_ROM_QSTR(MP_QSTR_ntp_state), MP_ROM_PTR(&t_ntp_state_obj)},
     {MP_ROM_QSTR(MP_QSTR_peer_start), MP_ROM_PTR(&t_peer_start_obj)},
     {MP_ROM_QSTR(MP_QSTR_peer_state), MP_ROM_PTR(&t_peer_state_obj)},
     {MP_ROM_QSTR(MP_QSTR_peer_request), MP_ROM_PTR(&t_peer_request_obj)},
     {MP_ROM_QSTR(MP_QSTR_peer_stop), MP_ROM_PTR(&t_peer_stop_obj)},
+    {MP_ROM_QSTR(MP_QSTR_peer_sha256), MP_ROM_PTR(&t_peer_sha256_obj)},
+    {MP_ROM_QSTR(MP_QSTR_cleanup), MP_ROM_PTR(&t_cleanup_obj)},
 #endif
 };
 static MP_DEFINE_CONST_DICT(t_globals, t_globals_table);

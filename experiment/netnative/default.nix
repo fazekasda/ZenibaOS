@@ -260,6 +260,8 @@ let
   fs = pkgs.lib.fileset;
   cand = candidate.image;
   ports = import ../unix-ports.nix { inherit pkgs reference; };
+  # V1 unix ports used to run the V1 traces inside the parity check.
+  v1Ports = import ../unix-ports.nix { inherit pkgs reference rust; };
   # The lwIP tree the reference image builds from, by the same pin.
   pinned = import ../../reference/tufty2350/sources.nix { inherit (pkgs) fetchFromGitHub fetchurl; };
   lwipSrc = pinned.lwip;
@@ -2174,10 +2176,9 @@ PYDUP
         ../launcher/zeniba_shell.py
         ../launcher/zeniba_ui.py
         ../launcher/test/shellkit.py
-        ../launcher/test/fake/_zeniba.py
-        ../launcher/test/fake/_zeniba_board.py
-        ../launcher/test/fake/_thread.py
-        ../launcher/test/fake/zeniba_ipc.py
+        ../launcher/test/fake
+        ../volumes/test/fake
+        ../usbdisk/test/fake/rp2.py
         ../launcher/test/unix/zsv
         ../packages/zeniba_packages.py
         ../volumes/_boot_fat.py
@@ -2185,6 +2186,7 @@ PYDUP
         ../volumes/zeniba_settings.py
         ../volumes/zeniba_recovery.py
         ../volumes/test/s03_harness.py
+        ../volumes/test/fake
         ../storage/zeniba_storage.py
         ../storage/test/fake/rp2.py
         ../storage/test/gen_layout.py
@@ -2265,6 +2267,125 @@ PYDUP
       echo 'ok   mutants polling and handover caught'
       mkdir "$out"
       cp test-log mutant-polling.log mutant-handover.log "$out/"
+    '';
+  };
+
+  # N46: the N45 production-service workflow port drives the same scenarios
+  # as the N01 legacy replay and the N02 system traces, plus the Settings,
+  # two-transfer, time-beside-transfer and TLS fail-closed cases. Each trace
+  # is compared field by field with the freshly regenerated V1 traces; every
+  # difference must be listed with its exact values in test/parity/compare.py
+  # and in the expected-differences table in experiment/netnative/README.md.
+  # One port build serves every scenario; five planted mutants (V1 trace edit,
+  # duplicate EV_END, double handover retry, stale EV_READABLE after close and
+  # a double service start at wake) must fail for their intended reason.
+  # Needs no image; V1 host checks are untouched.
+  parityTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-parity";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/parity
+        ./test/legacy
+        ./test/system
+        ./test/native/service_workflow
+        ./test/native/service_host
+        ./test/native/tls_client
+        ../network-service/zeniba_net.py
+        ../network-service/zeniba_net_device.py
+        ../network-service/zeniba_net_cases.py
+        ../network-service/test
+        ../refapps/zeniba_netapi.py
+        ../netconfig/main.py
+        ../netconfig/zeniba_wifi.py
+        ../netconfig/test
+        ../../tools/paced-fixture/fixture.py
+        ./test/profile/usermod/zpvtest/modzpvtest.c
+        ./patches/lwip-dns-flush.patch
+        ./patches/n45-shell-native-service.patch
+        ./patches/n45-volumes-attach.patch
+        ../netconfig/c/vfs-fat-close-invalidates.patch
+        ../launcher/main.py
+        ../launcher/zeniba_shell.py
+        ../launcher/zeniba_ui.py
+        ../launcher/test/shellkit.py
+        ../launcher/test/fake
+        ../launcher/test/unix/zsv
+        ../packages/zeniba_packages.py
+        ../volumes/_boot_fat.py
+        ../volumes/zeniba_volumes.py
+        ../volumes/zeniba_settings.py
+        ../volumes/zeniba_recovery.py
+        ../volumes/test/s03_harness.py
+        ../volumes/test/fake
+        ../storage/zeniba_storage.py
+        ../storage/test/fake/rp2.py
+        ../storage/test/gen_layout.py
+        ../usbdisk/zeniba_disk.py
+        ../usbdisk/test/fake/rp2.py
+        ../../apps/clock/main.py
+        ../../apps/minutely/app.json
+        ../../apps/minutely/worker.py
+        ../../firmware/net
+        ../../firmware/runtime
+        ../../firmware/usbdisk
+        ../../firmware/storage
+        ../../firmware/Cargo.toml
+        ../../firmware/Cargo.lock
+        ../../firmware/src
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.openssl
+      pkgs.python3
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      work="$TMPDIR/parity"
+      repo="$work/repo"
+      mkdir -p "$work"
+      cp -RL --no-preserve=mode "$src" "$repo"
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$repo/experiment/netnative/test/parity/run.sh" \
+        "$repo" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$work" ${v1Ports.netcfg}/bin/micropython \
+        ${v1Ports.shell}/bin/micropython > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      # Each expected difference is pinned to its exact (V1, native) values.
+      grep -qx "note expected difference clock_sync /events/1/peer/0 (fixture-dns): V1='10.0.0.2' native='10.0.0.100'" test-log
+      grep -qx 'note expected difference handover_queue /events/2/posts (handover-retry): V1=1 native=2' test-log
+      grep -qx 'note expected difference handover_queue /result/posts_same_generation (handover-retry): V1=1 native=2' test-log
+      grep -qx 'note expected difference handover_queue /counters/posts (handover-retry): V1=2 native=3' test-log
+      grep -qx 'note expected difference handover_queue /counters/accepted (handover-retry): V1=1 native=2' test-log
+      test "$(grep -c '^note expected difference ' test-log)" -eq 5
+      # Every planted mutant must fail for its intended reason.
+      grep -q '^FAIL compare legacy_good: undocumented difference at /result/status' test-log
+      grep -q '^FAIL compare legacy_good: undocumented difference at /after_close/' test-log
+      grep -q "^FAIL compare handover_queue: expected-difference values changed at /counters/accepted (handover-retry): expected V1=1 native=2, got V1=1 native=3" test-log
+      grep -q '^FAIL compare legacy_cancelled: undocumented difference at /after_close/' test-log
+      grep -q '^FAIL compare wake: undocumented difference at /counters/start_sequence/len: V1=2 native=3' test-log
+      grep -qx 'parity compare: ok' test-log
+      test "$(grep -c '^ok parity scenario ' test-log)" -eq 20
+      test "$(grep -c '^ok compare ' test-log)" -eq 20
+      test "$(grep -c '^ok parity mutant caught by: ' test-log)" -eq 5
+      grep -qx 'ok parity mutant caught by: v1 trace edit' test-log
+      grep -qx 'ok parity mutant caught by: legacy_good' test-log
+      grep -qx 'ok parity mutant caught by: handover retry twice' test-log
+      grep -qx 'ok parity mutant caught by: stale EV_READABLE after close' test-log
+      grep -qx 'ok parity mutant caught by: wake starts twice' test-log
+      grep -qx 'parity: ok' test-log
+      mkdir "$out"
+      cp test-log "$out/"
+      cp "$work/v1-build.log" "$out/v1-build.log"
+      cp "$work/compare.log" "$out/compare.log"
+      cp "$work/mutant-v1-compare.log" "$out/mutant-v1-compare.log"
+      cp "$work/mutant-compare.log" "$out/mutant-compare.log"
+      cp "$work/mutant-handover-compare.log" "$out/mutant-handover-compare.log"
+      cp "$work/mutant-stale-compare.log" "$out/mutant-stale-compare.log"
+      cp "$work/mutant-wake-compare.log" "$out/mutant-wake-compare.log"
     '';
   };
 
@@ -3065,6 +3186,7 @@ in
     serviceRestartTests
     serviceHostTests
     serviceWorkflowTests
+    parityTests
     legacyTests
     handoverTests
     radioTests
