@@ -6,10 +6,10 @@ Builds small ELF32 files and header trees in a temporary directory and
 runs the audit's pure functions on them: the ELF reader, the memp
 descriptor reader, mp_frozen_names, the header preprocessor, every
 budget check and the N46 frozen-module, native-builtin, dependency input
-pin extraction, patch/source-edit allow-list, layout and V1-digest
-checks, each on a passing case and on a case one step past its limit,
-including the real ELF + input-manifest pin extraction path and the
-script patch/source-edit parser.
+set and pin extraction, script-diff exact-line allow-list, layout and
+V1-digest checks, each on a passing case and on a case one step past its
+limit, including the real ELF + input-manifest pin extraction path and
+the string-attribute script diff.
 
   python3 -I test_audit.py --audit PATH
 
@@ -165,27 +165,36 @@ def source_tree(root, common=COMMON, tls_common=TLS_COMMON):
                       ("extmod/mbedtls/mbedtls_config_common.h", tls_common)):
         (mp / rel).parent.mkdir(parents=True, exist_ok=True)
         (mp / rel).write_text(text)
+    for dep in ("lwip", "mbedtls", "pico-sdk", "cyw43-driver"):
+        (mp / "lib" / dep).mkdir(parents=True, exist_ok=True)
     return root
 
 
-def pin_inputs(root, missing=(), changed=None):
-    """A Nix-derived input pin manifest for the unit tests. missing names
-    have no matching pinned input in the image derivation; changed maps a
-    name to a replacement (drv, out)."""
+def input_manifest(root, missing=(), extra_drvs=(), extra_srcs=()):
+    """A Nix-derived input manifest for the unit tests: reference pin
+    lines plus a full sorted set of input .drv and source paths. missing
+    names omit their pinned drv from the input set; extra_drvs and
+    extra_srcs add netnative-only inputs."""
     root.mkdir(parents=True, exist_ok=True)
-    changed = changed or {}
-    lines = ["# image-src-drv /nix/store/test-buildroot.drv"]
-    for n in ("micropython", "pico-sdk", "lwip", "mbedtls", "cyw43-driver"):
-        drv = f"/nix/store/aaa{n.replace('-', '')}1111111111111111111111111-{n}.drv"
-        out = f"/nix/store/bbb{n.replace('-', '')}2222222222222222222222222-{n}-source"
-        if n in missing:
-            lines.append(f"{n} rev-{n} missing -")
-        elif n in changed:
-            d, o = changed[n]
-            lines.append(f"{n} rev-{n} {d} {o}")
-        else:
-            lines.append(f"{n} rev-{n} {drv} {out}")
-    p = root / "input-pins.txt"
+    lines = ["# image drvAttrs context + buildRoot drvAttrs context",
+             "# image-src-drv /nix/store/" + "0" * 32 + "-test-buildroot.drv"]
+    drvs, sources = set(), set()
+    for idx, n in enumerate(("micropython", "pico-sdk", "lwip", "mbedtls", "cyw43-driver")):
+        h = f"{idx + 1:032x}"
+        drv = f"/nix/store/{h}-{n}.drv"
+        out = f"/nix/store/{h[:-1]}f-{n}-source"
+        lines.append(f"pin {n} rev-{n} {drv} {out}")
+        if n not in missing:
+            drvs.add(drv)
+    for path in extra_drvs:
+        drvs.add(path)
+    for path in extra_srcs:
+        sources.add(path)
+    for path in sorted(drvs):
+        lines.append(f"drv {path}")
+    for path in sorted(sources):
+        lines.append(f"src {path}")
+    p = root / "input-manifest.txt"
     p.write_text("\n".join(lines) + "\n")
     return p
 
@@ -459,10 +468,11 @@ def main():
     check(len(bad) == 1 and "netnative UF2 digest" in bad[0],
           "equal candidate and netnative UF2 digests fail (%r)" % bad)
 
-    # N46: pins come from the image derivation input manifest plus the
-    # built ELF evidence; patches and source edits come from the scripts.
+    # N46: input sets and pins come from the image derivation's whole
+    # input manifest plus the built ELF evidence; script diffs compare
+    # every differing string drvAttr and check added dependency lines.
     pin_elf_path = pin_elf(tmp / "pin-elf")
-    pin_file = pin_inputs(tmp / "pin-inputs")
+    pin_file = input_manifest(tmp / "pin-inputs")
     extracted = m.extract_pins(pin_elf_path, pin_file)
     check(set(extracted) == set(m.PIN_NAMES)
           and extracted["micropython"][0] == "rev-micropython"
@@ -484,17 +494,78 @@ def main():
     bad = failing(m.pin_checks(extracted, mutant))
     check(bad == ["pin mbedtls: native and V1 match"],
           "a changed ELF version string changes the extracted manifest and fails that pin (%r)" % bad)
-    missing_pins = pin_inputs(tmp / "pin-inputs-missing", missing=("lwip",))
+    missing_pins = input_manifest(tmp / "pin-inputs-missing", missing=("lwip",))
     mutant = m.extract_pins(pin_elf_path, missing_pins)
     bad = failing(m.pin_checks(extracted, mutant))
     check(bad == ["pin lwip: native and V1 match"],
-          "a netnative-only overridden input derivation fails only that pin (%r)" % bad)
-    changed_pins = pin_inputs(tmp / "pin-inputs-changed",
-                              changed={"mbedtls": ("/nix/store/other-mbedtls.drv", "/nix/store/other-mbedtls")})
-    mutant = m.extract_pins(pin_elf_path, changed_pins)
-    bad = failing(m.pin_checks(extracted, mutant))
-    check(bad == ["pin mbedtls: native and V1 match"],
-          "a different mbedTLS input derivation fails only that pin (%r)" % bad)
+          "a netnative input set missing a pinned input fails only that pin (%r)" % bad)
+
+    good_manifest = m.parse_input_manifest(pin_file.read_text())
+    check(good_manifest["pins"]["lwip"][0] == "rev-lwip"
+          and good_manifest["pins"]["lwip"][1].endswith("-lwip.drv")
+          and good_manifest["pins"]["lwip"][2].endswith("-lwip-source")
+          and any(p.endswith("-lwip.drv") for p in good_manifest["drvs"]),
+          "parse_input_manifest reads reference pins and the full drv set")
+    try:
+        m.parse_input_manifest("pin lwip rev drv out\n")
+        check(False, "parse_input_manifest refuses a manifest without every pin")
+    except ValueError:
+        check(True, "parse_input_manifest refuses a manifest without every pin")
+    try:
+        m.parse_input_manifest(pin_file.read_text() + "bogus line\n")
+        check(False, "parse_input_manifest refuses an unknown line")
+    except ValueError:
+        check(True, "parse_input_manifest refuses an unknown line")
+
+    check(not failing(m.input_checks(good_manifest, good_manifest)),
+          "equal input sets and reference pins pass rule A")
+    h32 = "a" * 32
+    allowed_drv = f"/nix/store/{h32}-netnative-n45-runtime.drv"
+    allowed_src = f"/nix/store/{h32}-lwip-dns-flush.patch"
+    allow_file = input_manifest(tmp / "pin-inputs-allow",
+                                extra_drvs=(allowed_drv,), extra_srcs=(allowed_src,))
+    allow_manifest = m.parse_input_manifest(allow_file.read_text())
+    check(not failing(m.input_checks(allow_manifest, good_manifest)),
+          "allow-listed netnative-only inputs pass rule A")
+    other_drv = f"/nix/store/{'b' * 32}-lwip-alt-source.drv"
+    extra_file = input_manifest(tmp / "pin-inputs-extra", extra_drvs=(other_drv,))
+    extra_manifest = m.parse_input_manifest(extra_file.read_text())
+    bad = failing(m.input_checks(extra_manifest, good_manifest))
+    check(bad == ["input lwip-alt-source.drv: netnative-only input is allow-listed"],
+          "a netnative-only different lwIP input fails only the input allow-list (%r)" % bad)
+    patch_path = f"/nix/store/{'c' * 32}-evil-extra.patch"
+    extra_patch = m.parse_input_manifest(
+        input_manifest(tmp / "pin-inputs-extra-patch", extra_srcs=(patch_path,)).read_text())
+    bad = failing(m.input_checks(extra_patch, good_manifest))
+    check(bad == ["input evil-extra.patch: netnative-only input is allow-listed"],
+          "a netnative-only patch input fails only the input allow-list (%r)" % bad)
+    missing_file = input_manifest(tmp / "pin-inputs-net-missing", missing=("lwip",))
+    missing_manifest = m.parse_input_manifest(missing_file.read_text())
+    bad = failing(m.input_checks(missing_manifest, good_manifest))
+    check(bad == ["input pin lwip: exact reference drvPath/outPath is present in both images",
+                  "inputs present only in V1 are not pinned dependencies"],
+          "a reference pin missing from netnative fails its input pin and V1-only rules (%r)" % bad)
+    lwip_drv = good_manifest["pins"]["lwip"][1]
+    cand_only = m.parse_input_manifest(
+        input_manifest(tmp / "pin-inputs-cand-only", missing=("lwip",)).read_text())
+    # Swap sides: cand_only lacks the lwip pin input, so its input is
+    # V1-only and must fail the candidate-only pinned-dependency rule.
+    bad = failing(m.input_checks(cand_only, good_manifest))
+    check(len(bad) == 2 and "input pin lwip" in bad[0]
+          and bad[1] == "inputs present only in V1 are not pinned dependencies",
+          "a pinned dependency missing from netnative also fails the V1-only input rule (%r)" % bad)
+    benign_cand_only = f"/nix/store/{'d' * 32}-benign-launcher.drv"
+    cand_extra = m.parse_input_manifest(
+        input_manifest(tmp / "pin-inputs-cand-extra", extra_drvs=(benign_cand_only,)).read_text())
+    check(not failing(m.input_checks(good_manifest, cand_extra)),
+          "a V1-only non-pinned input is reported but does not fail")
+    ilines = "\n".join(m.input_lines(allow_manifest, good_manifest))
+    check("derivation input sets" in ilines and "drv " in ilines and "src " in ilines
+          and allowed_drv in ilines and "netnative-only inputs" in ilines
+          and "N45: native runtime source directory" in ilines,
+          "input_lines records full sorted input sets and allow-list reasons")
+    check("NOT ALLOW-LISTED" in "\n".join(m.input_lines(extra_manifest, good_manifest)),
+          "input_lines marks a netnative-only input without an allow-list reason")
 
     pins = {n: ("rev-" + n, "/nix/store/" + n + ".drv", "/nix/store/" + n, "elf-" + n)
             for n in m.PIN_NAMES}
@@ -526,64 +597,62 @@ def main():
         check(False, "parse_pins refuses a duplicate pin")
     except ValueError:
         check(True, "parse_pins refuses a duplicate pin")
-    try:
-        m.parse_input_pins("micropython rev drv out\n")
-        check(False, "parse_input_pins refuses a manifest without every pin")
-    except ValueError:
-        check(True, "parse_input_pins refuses a manifest without every pin")
     lines = "\n".join(m.pin_lines(pins))
     check(all(n in lines and all(v in lines for v in pins[n]) for n in m.PIN_NAMES),
           "pin_lines reports every pin revision, input derivation, input path and ELF evidence")
 
-    # Patches and source edits: listed per image; only allow-listed ones pass.
-    h32 = "a" * 32
-    good_script = (
-        "mp=micropython\n"
-        "lwip=$(dirname $(dirname $(dirname $dns)))\n"
-        "patch -d $out/micropython/lib/pico-sdk -p1 < $out/tufty2350/ci/pico-sdk-crt0-startup-rosc.patch\n"
-        "patch -d $out/micropython -p1 < /nix/store/" + h32 + "-micropython-manifest-sorted-walk.patch\n"
-        "patch -d $mp/lib/tinyusb -p1 < /nix/store/" + h32 + "-tinyusb-msc-sense.patch\n"
-        "patch -d \"$lwip\" -p1 < /nix/store/" + h32 + "-lwip-dns-flush.patch\n"
-        "patch -s tufty2350/modules/zeniba/zeniba_shell.py < /nix/store/" + h32 + "-n45-shell-native-service.patch\n"
-        "sed -i 's|a|b|' $mp/ports/rp2/main.c\n"
-        "sed -i 's|a|b|' $board/mpconfigboard.h\n"
-        "mh=$mp/lib/pico-sdk/src/rp2_common/pico_multicore/include/pico/multicore.h\n"
-        "sed -i 's|a|b|' $mh\n"
-        "install -m644 /nix/store/src/msc_disk.c $mp/ports/rp2/msc_disk.c\n"
-    )
-    edits = m.parse_edit_script(good_script)
-    names = {e["name"]: e for e in edits}
-    check("pico-sdk-crt0-startup-rosc.patch" in names
-          and names["pico-sdk-crt0-startup-rosc.patch"]["dep"] == "pico-sdk"
-          and "lwip-dns-flush.patch" in names
-          and names["lwip-dns-flush.patch"]["dep"] == "lwip"
-          and names["n45-shell-native-service.patch"]["dep"] is None
-          and names["micropython:ports/rp2/main.c"]["allowed"]
-          and names["pico-sdk:src/rp2_common/pico_multicore/include/pico/multicore.h"]["allowed"]
-          and names["micropython:ports/rp2/msc_disk.c"]["allowed"]
-          and "micropython:ports/rp2/main.c" in names,
-          "parse_edit_script finds patches, source edits and dependency targets (%r)" % sorted(names))
-    check(not failing(m.edit_checks("netnative", edits)),
-          "the allow-listed dependencies patches and source edits pass")
-    bad_patch = m.parse_edit_script(
-        "mp=micropython\n"
-        "patch -d $mp -p1 < /nix/store/" + h32 + "-evil-dependency.patch\n"
-    )
-    bad = failing(m.edit_checks("netnative", bad_patch))
-    check(bad == ["netnative: dependency patch evil-dependency.patch is allow-listed"],
-          "an un-allow-listed dependency patch fails only that patch (%r)" % bad)
-    bad_edit = m.parse_edit_script(
-        "mp=micropython\n"
-        "sed -i 's|a|b|' $mp/extmod/new_edit.c\n"
-    )
-    bad = failing(m.edit_checks("netnative", bad_edit))
-    check(bad == ["netnative: dependency source edit micropython:extmod/new_edit.c is allow-listed"],
-          "an un-allow-listed dependency source edit fails only that edit (%r)" % bad)
-    edit_text = "\n".join(m.edit_lines(edits, edits[:2]))
-    check("netnative:" in edit_text and "candidate:" in edit_text
-          and "lwip-dns-flush.patch" in edit_text and "tinyusb-msc-sense.patch" in edit_text
-          and "S02" in edit_text,
-          "edit_lines reports dependency patches and source edits per image")
+    # Script diff: every differing string attr emits its added lines;
+    # an added line touching a dependency needs an exact allow-list entry.
+    markers = m.dependency_markers(source_tree(tmp / "script-source"))
+    check({"micropython", "lwip", "lib/lwip", "micropython/lib/lwip",
+           "mbedtls", "pico-sdk", "cyw43-driver"} <= markers,
+          "dependency_markers derives real tree paths from the build root layout (%r)" % sorted(markers))
+    cand_attrs = {"postUnpack": "mp=micropython\necho base\n",
+                  "buildPhase": "make\n", "makeFlags": "-j2"}
+    allowed_line = next(iter(m.SCRIPT_LINE_ALLOW))
+    good_nn = dict(cand_attrs)
+    good_nn["postUnpack"] = cand_attrs["postUnpack"] + "\n" + allowed_line + "\n"
+    good_nn["postExtra"] = "echo ordinary line"
+    entries = m.script_diff_entries(good_nn, cand_attrs, markers, set())
+    check(not failing(m.script_checks(entries)),
+          "an added line on the exact allow-list passes the script diff")
+    check(any(e["attr"] == "postUnpack" and e["allowed"] and e["reason"] for e in entries)
+          and any(e["line"] == "echo ordinary line" and not e["touches"] for e in entries),
+          "script_diff_entries marks allow-listed and ordinary added lines")
+    diff_text = "\n".join(m.script_diff_lines(entries))
+    check("attr postUnpack:" in diff_text and "attr postExtra:" in diff_text
+          and allowed_line in diff_text and "[allowed:" in diff_text,
+          "script_diff_lines emits every added line with allow-list reasons")
+    for label, line in (
+        ("sed", "sed -i 's|a|b|' micropython/lib/lwip/src/core/dns.c"),
+        ("git apply", "git apply --directory=micropython/lib/mbedtls evil.patch"),
+        ("variable path", "sed -i 's|a|b|' $mp/lib/pico-sdk/src/foo.c"),
+        ("store path", f"sed -i 's|a|b|' {lwip_drv}/include/lwip/dns.h"),
+    ):
+        bad_nn = dict(cand_attrs)
+        bad_nn["postPatch"] = line
+        bad_entries = m.script_diff_entries(bad_nn, cand_attrs, markers, {lwip_drv})
+        bad = failing(m.script_checks(bad_entries))
+        check(bad == ["netnative: added script line in postPatch touching a dependency is allow-listed"],
+              "an added %s dependency line fails only the script allow-list rule (%r)" % (label, bad))
+        check("NOT ALLOW-LISTED" in "\n".join(m.script_diff_lines(bad_entries)),
+              "script_diff_lines marks the unallow-listed %s line" % label)
+    modified_allow = dict(cand_attrs)
+    modified_allow["postUnpack"] = cand_attrs["postUnpack"] + "\n" + allowed_line + " --extra\n"
+    bad = failing(m.script_checks(m.script_diff_entries(modified_allow, cand_attrs, markers, set())))
+    check(len(bad) == 1 and "allow-listed" in bad[0],
+          "a changed allow-listed line is no longer exact and fails (%r)" % bad)
+    bad = failing(m.script_checks(m.script_diff_entries(
+        {"postPatch": f"echo {lwip_drv}"}, {}, markers, {lwip_drv})))
+    check(bad == ["netnative: added script line in postPatch touching a dependency is allow-listed"],
+          "an added line naming a pinned dependency store path fails (%r)" % bad)
+    check(m.parse_script_attrs('{"a": "b"}') == {"a": "b"},
+          "parse_script_attrs reads the image string attrs JSON")
+    try:
+        m.parse_script_attrs('["not", "an", "object"]')
+        check(False, "parse_script_attrs refuses a non-object")
+    except ValueError:
+        check(True, "parse_script_attrs refuses a non-object")
 
     # The report lines carry the deltas, native floor margin and net summary.
     lines = m.budget_lines(base, base, cfg, cfg, m.FREE_MIN, m.FREE_MIN + 8, 1000, 992)
