@@ -48,9 +48,11 @@
 // name is letters, digits and '-', not starting or ending with '-'. Service
 // type: '_' and 1 to 14 lower case letters, digits or '-'. TXT: DNS-SD wire
 // form (length-prefixed strings) of at most ZN_MDNS_TXT_ITEMS items and
-// ZN_MDNS_TXT_BYTES bytes in all; each item is "key" or "key=value", key 1
-// to 9 characters from 0x20 to 0x7e without '=', no duplicate key (any
-// case), value bytes 0x20 to 0x7e or 0x80 to 0xff. An empty TXT is allowed.
+// ZN_MDNS_TXT_BYTES bytes in all; each item content is 1 to
+// ZN_MDNS_TXT_ITEM_MAX bytes (lwIP stores one item per 63-byte label), "key"
+// or "key=value", key 1 to 9 characters from 0x20 to 0x7e without '=', no
+// duplicate key (any case), value bytes 0x20 to 0x7e or 0x80 to 0xff. An empty
+// TXT is allowed.
 //
 // Netif lifetime. A record keeps the netif index. When the netif is gone at
 // withdrawal time nothing is called into lwIP. Caller duty, as for N53:
@@ -82,6 +84,7 @@
 #define ZN_MDNS_RENAMES 8u
 #define ZN_MDNS_TXT_ITEMS 4u
 #define ZN_MDNS_TXT_BYTES 128u
+#define ZN_MDNS_TXT_ITEM_MAX 63u
 #define ZN_MDNS_KEY_MAX 9u
 
 // State of the host name and of the service.

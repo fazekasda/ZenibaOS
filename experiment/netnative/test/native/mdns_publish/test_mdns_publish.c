@@ -252,6 +252,7 @@ static void deliver_on(struct netif *n, uint32_t src, uint16_t sport, uint32_t d
     struct pbuf *p = pbuf_alloc(PBUF_RAW, len, PBUF_POOL);
     if (p == NULL)
         return;
+    p->if_idx = netif_get_index(n);
     pbuf_take(p, pkt, len);
     if (n->input(p, n) != ERR_OK)
         pbuf_free(p);
@@ -393,6 +394,19 @@ static bool host_answers(const char *label) {
 static bool service_listed(const char *instance) {
     ask("_http._tcp.local", 12);
     return has_label(instance);
+}
+
+/* A peer sends a truncated question; lwIP holds it for a 400-500 ms timer. */
+static void inject_tc_question(const char *dotted) {
+    memset(qbuf, 0, 12);
+    put16(qbuf + 2, 0x0200);
+    put16(qbuf + 4, 1);
+    uint16_t n = (uint16_t)(12 + put_name(qbuf + 12, dotted));
+    put16(qbuf + n, 1);
+    put16(qbuf + n + 2, 1);
+    n = (uint16_t)(n + 4);
+    wire_clear();
+    deliver(PEER, 5353, MDNS_GROUP, 5353, qbuf, n);
 }
 
 /* A peer answers with a record under dotted: a conflict while we probe. */
@@ -635,6 +649,39 @@ static const char *const BAD_INSTANCE[] = {"", ".", "a.b", " a", "a ", "a\x01z",
     "caf\xc3\xa9", "0123456789012345678901234567890123456789012345678901234567890"};
 static const char *const BAD_TYPE[] = {"", "http", "_", "_-a", "_a-", "_Http", "_a.b", "_a b",
     "_0123456789abcde"};
+
+static void case_txt_boundary(void) {
+    start("a 63-byte TXT item is published intact and 64 is rejected", true);
+    zn_identity_t a = ident(1, 7);
+    uint8_t item63[64], item64[65];
+    item63[0] = 63;
+    memcpy(item63 + 1, "123456789=", 10);
+    memset(item63 + 11, 'v', 53);
+    item64[0] = 64;
+    memcpy(item64 + 1, "123456789=", 10);
+    memset(item64 + 11, 'v', 54);
+    CHECK(advertise(&a, 7, "demo", "_http", item63, sizeof item63) == ZN_STATUS_OK);
+    CHECK(service_listed("demo"));
+    CHECK(has_bytes(item63, sizeof item63));
+    CHECK(zn_mdns_withdraw(&md, &a) == ZN_STATUS_OK);
+    CHECK(advertise(&a, 7, "demo", "_http", item64, sizeof item64) == ZN_STATUS_INVALID);
+    CHECK(md_empty());
+    CHECK(done());
+}
+
+static void case_pending_timer(void) {
+    start("a pending question timer is removed on release", false);
+    zn_identity_t a = ident(1, 7);
+    CHECK(advertise(&a, 7, "demo", "_http", NULL, 0) == ZN_STATUS_OK);
+    advance(4000);
+    CHECK(service_listed("demo"));
+    inject_tc_question("demo._http._tcp.local");
+    CHECK(zn_mdns_release(&md, &a) == 1);
+    advance(1000);
+    CHECK(md_empty() && !mdns_resp_netif_active(&nif));
+    CHECK(balanced());
+    CHECK(done());
+}
 
 static void case_validation(void) {
     start("names, types and TXT are validated and bounded", true);
@@ -1124,6 +1171,8 @@ int main(void) {
     case_advertise();
     case_empty_txt();
     case_adds_netif();
+    case_txt_boundary();
+    case_pending_timer();
     case_validation();
     case_arguments();
     case_hostname();

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # N74: build and run the mDNS publication host tests.
 #
-# usage: run.sh <firmware/net> <pinned lwIP source tree> <lwipopts directory> <work directory>
+# usage: run.sh <firmware/net> <pinned lwIP source tree> <lwipopts directory>
+#               <lwip-mdns-pending.patch> <work directory>
 #
-# Builds test_mdns_publish.c with firmware/net/mdns_publish.c and the
-# unmodified lwIP core with IGMP and the lwIP mDNS responder twice, with
+# Copies the pinned lwIP tree and applies the N74 pending-question timer
+# patch. Builds test_mdns_publish.c with firmware/net/mdns_publish.c and the
+# patched lwIP core with IGMP and the lwIP mDNS responder twice, with
 # AddressSanitizer and UndefinedBehaviorSanitizer and optimised without
 # them, and runs both. The lwIP options are this directory's include/, which
 # adds IGMP and mDNS to the N07 options (the lwipopts directory argument).
@@ -17,9 +19,19 @@ set -euo pipefail
 net=$1
 lwip=$2
 opts=$3
-work=$4
+patchfile=$4
+work=$5
 here=$(cd "$(dirname "$0")" && pwd)
 cc=${CC:-cc}
+
+mkdir -p "$work"
+rm -rf "$work/lwip"
+cp -R --no-preserve=mode "$lwip" "$work/lwip"
+chmod -R u+w "$work/lwip"
+patch -s -d "$work/lwip" -p1 < "$patchfile"
+grep -q '^mdns_resp_cancel_pending_questions(struct netif \*netif)$' \
+  "$work/lwip/src/apps/mdns/mdns.c"
+lwip=$work/lwip
 
 # Each mutant: the case that must catch it, then a sed expression.
 mutants=(
@@ -29,7 +41,9 @@ mutants=(
   "names, types and TXT are validated and bounded|s/        if (n == ZN_MDNS_NAME_MAX || c < 0x20 || c > 0x7e || c == '.')/        if (n == ZN_MDNS_NAME_MAX || c < 0x20 || c > 0x7e)/"
   "names, types and TXT are validated and bounded|s/    if (n < 2 || s\[1\] == '-' || s\[n - 1\] == '-')/    if (n < 2)/"
   "names, types and TXT are validated and bounded|s/            if (key_equal(txt + key_at\[i\], key_len\[i\], txt + pos, k))/            if (0)/"
-  "names, types and TXT are validated and bounded|s/        if (n == 0 || pos + n > len || items == ZN_MDNS_TXT_ITEMS)/        if (n == 0 || pos + n > len)/"
+  "names, types and TXT are validated and bounded|s/        if (n == 0 || n > ZN_MDNS_TXT_ITEM_MAX || pos + n > len ||/        if (n == 0 || pos + n > len ||/"
+  "a 63-byte TXT item is published intact and 64 is rejected|s/n > ZN_MDNS_TXT_ITEM_MAX || //"
+  "a pending question timer is removed on release|s/        mdns_resp_cancel_pending_questions(n);/        (void)n;/"
   "names, types and TXT are validated and bounded|s/    if (len > ZN_MDNS_TXT_BYTES)/    if (len > 255)/"
   "nothing is published until a caller asks|s/        if (!is_alnum(s\[n\]) \&\& s\[n\] != '-')/        if (!is_alnum(s[n]))/"
   "names, types and TXT are validated and bounded|s/    if (n == 0 || s\[0\] == '-' || s\[n - 1\] == '-')/    if (n == 0)/"
@@ -39,7 +53,7 @@ mutants=(
   "bad arguments, stale identities and dead listeners are refused|s/    if (id->interface_epoch != interface_epoch)\$/    if (0)/"
   "a host name is held by one owner and restored on release|s/    if (t->host.owned \&\& !identity_equal(\&t->host.owner, id))\$/    if (0)/"
   "a host name is held by one owner and restored on release|s/        mdns_resp_rename_netif(n, h->name);/        (void)n;/"
-  "a host name is held by one owner and restored on release|s/    if (n != NULL \&\& mdns_resp_netif_active(n) \&\& !(h->added \&\& !t->service.used))/    if (0)/"
+  "a host name is held by one owner and restored on release|s/        if (!(h->added \&\& !t->service.used))/        if (0)/"
   "a host name conflict renames the name and probes again|s/name\[n++\] = (char)('1' + renames);/name[n++] = (char)('0' + renames);/"
   "a host name conflict renames the name and probes again|s/        mdns_resp_rename_netif(netif, h->name);/        (void)netif;/"
   "a host name that keeps conflicting fails after the renames|s/        if (h->renames >= ZN_MDNS_RENAMES) {/        if (h->renames > ZN_MDNS_RENAMES) {/"
@@ -63,7 +77,6 @@ mutants=(
   "nothing is published until a caller asks|s/    registered = t;/    registered = t; mdns_resp_add_service(netif_get_by_index(1), \"demo\", \"_http\", DNSSD_PROTO_TCP, 80, NULL, NULL);/"
 )
 
-mkdir -p "$work"
 mapfile -t srcs < <(find "$lwip/src/core" -maxdepth 1 -name '*.c' | sort;
                     find "$lwip/src/core/ipv4" -maxdepth 1 -name '*.c' | sort;
                     find "$lwip/src/apps/mdns" -maxdepth 1 -name '*.c' | sort)

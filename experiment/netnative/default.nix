@@ -2043,7 +2043,7 @@ PYDUP
         mkdir "$out"
         cp test-log "$out/"
       '';
-  # Needs no image and no unix port. 18 cases, 2 builds, the mutants and the
+  # Needs no image and no unix port. 20 cases, 2 builds, the mutants and the
   # Arm compile. The greps check the source for what the module must not
   # contain: a second responder, UDP PCB or group join, and any read of
   # profile, IPC, settings or wearer data.
@@ -2055,6 +2055,7 @@ PYDUP
           root = ../..;
           fileset = fs.unions [
             ../../firmware/net
+            ./patches/lwip-mdns-pending.patch
             ./test/lwip/include
             ./test/native/mdns_publish
           ];
@@ -2063,19 +2064,22 @@ PYDUP
       ''
         status=0
         bash "$src/experiment/netnative/test/native/mdns_publish/run.sh" "$src/firmware/net" \
-          ${lwipSrc} "$src/experiment/netnative/test/lwip/include" "$TMPDIR/mdns" \
+          ${lwipSrc} "$src/experiment/netnative/test/lwip/include" \
+          "$src/experiment/netnative/patches/lwip-mdns-pending.patch" "$TMPDIR/mdns" \
           > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
         for b in sanitized plain; do
           grep -qx "ok   build $b (status 0)" test-log
         done
-        test "$(grep -c '^ok   mutant [0-9]* ' test-log)" -eq 38
-        test "$(grep -c '^ok   [a-z]' test-log | tr -d ' ')" -eq 59
+        test "$(grep -c '^ok   mutant [0-9]* ' test-log)" -eq 40
+        test "$(grep -c '^ok   [a-z]' test-log | tr -d ' ')" -eq 63
         grep -q '^note sanitized differential: 16 seeds, 4800 operations, 0 differences$' test-log
         grep -qx 'ok   nothing is published until a caller asks' test-log
         grep -qx 'ok   a service for a live listener is announced and withdrawn' test-log
         grep -qx 'ok   a netif the port did not add is added and removed again' test-log
+        grep -qx 'ok   a 63-byte TXT item is published intact and 64 is rejected' test-log
+        grep -qx 'ok   a pending question timer is removed on release' test-log
         grep -qx 'ok   arm compile' test-log
         grep -qx 'mdns publish host tests: ok' test-log
         if grep -Eiq '\b(mdns_resp_init|udp_new|udp_bind|udp_recv|igmp_[a-z]+|dns_[a-z]+|profile|ipc|settings|wearer|netcfg)\b' \

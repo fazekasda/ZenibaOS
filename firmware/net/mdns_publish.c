@@ -19,6 +19,7 @@
 _Static_assert(ZN_MDNS_NAME_MAX + 2u <= MDNS_LABEL_MAXLEN, "room for the rename suffix");
 _Static_assert(ZN_MDNS_RENAMES <= 8u, "suffixes -2 to -9 are one digit");
 _Static_assert(ZN_MDNS_TXT_BYTES <= 255u, "txt_len fits u8");
+_Static_assert(ZN_MDNS_TXT_ITEM_MAX == MDNS_LABEL_MAXLEN, "TXT items fit one label");
 
 // The table lwIP's name result callback resolves; one per stack.
 static zn_mdns_t *registered;
@@ -103,7 +104,8 @@ static int txt_valid(const uint8_t *txt, uint32_t len) {
     uint32_t key_at[ZN_MDNS_TXT_ITEMS], key_len[ZN_MDNS_TXT_ITEMS];
     while (pos < len) {
         uint32_t n = txt[pos++];
-        if (n == 0 || pos + n > len || items == ZN_MDNS_TXT_ITEMS)
+        if (n == 0 || n > ZN_MDNS_TXT_ITEM_MAX || pos + n > len ||
+            items == ZN_MDNS_TXT_ITEMS)
             return 0;
         uint32_t k = 0;
         while (k < n && txt[pos + k] != '=') {
@@ -160,12 +162,22 @@ static struct netif *tracked_netif(const zn_mdns_t *t, uint8_t index) {
     return netif_get_by_index(index);
 }
 
+// Cancel the responder's pending truncated-question timer and free its stored
+// packet before the netif state can go away. Also safe to call while the netif
+// stays active (service withdrawal, host name release) and on a second call
+// after the list entry is gone.
+static void stop_pending_questions(struct netif *n) {
+    if (n != NULL && mdns_resp_netif_active(n))
+        mdns_resp_cancel_pending_questions(n);
+}
+
 // mdns_resp_remove_netif frees the responder state but leaves the netif's reply
 // timers armed (the multicast hold-offs, the longest 30 s, and the delayed
 // sends). They fire later and dereference the freed state.
-// Cancel them first. Only for a netif this module added: the port removes
-// its own.
+// Cancel them and any pending question timer first. Only for a netif this
+// module added: the port removes its own.
 static err_t remove_responder(struct netif *n) {
+    stop_pending_questions(n);
     sys_untimeout(mdns_multicast_timeout_reset_ipv4, n);
     sys_untimeout(mdns_multicast_probe_timeout_reset_ipv4, n);
     sys_untimeout(mdns_multicast_timeout_25ttl_reset_ipv4, n);
@@ -201,8 +213,10 @@ static void drop_service(zn_mdns_t *t) {
     zn_mdns_service_t *s = &t->service;
     if (s->lwip_slot >= 0) {
         struct netif *n = tracked_netif(t, s->netif_index);
-        if (n != NULL && mdns_resp_netif_active(n))
+        if (n != NULL && mdns_resp_netif_active(n)) {
+            stop_pending_questions(n);
             mdns_resp_del_service(n, (u8_t)s->lwip_slot);
+        }
     }
     memset(s, 0, sizeof(*s));
     s->lwip_slot = -1;
@@ -222,8 +236,11 @@ static int drop_host(zn_mdns_t *t) {
     h->renames = 0;
     strcpy(h->base, t->default_host);
     strcpy(h->name, t->default_host);
-    if (n != NULL && mdns_resp_netif_active(n) && !(h->added && !t->service.used))
-        mdns_resp_rename_netif(n, h->name);
+    if (n != NULL && mdns_resp_netif_active(n)) {
+        stop_pending_questions(n);
+        if (!(h->added && !t->service.used))
+            mdns_resp_rename_netif(n, h->name);
+    }
     idle_netif(t);
     return 1;
 }

@@ -1,0 +1,52 @@
+--- a/src/apps/mdns/mdns.c
++++ b/src/apps/mdns/mdns.c
+@@ -2421,6 +2421,38 @@
+
+ /**
+  * @ingroup mdns
++ * Cancel pending truncated-question timers for a netif and free the stored
++ * packets, including any known-answer packets linked to them.
++ * @param netif The network interface whose pending questions to cancel.
++ */
++void
++mdns_resp_cancel_pending_questions(struct netif *netif)
++{
++  struct mdns_packet **link;
++  LWIP_ASSERT_CORE_LOCKED();
++  LWIP_ASSERT("mdns_resp_cancel_pending_questions: Null pointer", netif);
++  link = &pending_tc_questions;
++  while (*link != NULL) {
++    struct mdns_packet *pkt = *link;
++    if (pkt->pbuf->if_idx == netif_get_index(netif)) {
++      *link = pkt->next_tc_question;
++      sys_untimeout(mdns_handle_tc_question, pkt);
++      while (pkt->next_answer) {
++        struct mdns_packet *ans = pkt->next_answer;
++        pkt->next_answer = ans->next_answer;
++        pbuf_free(ans->pbuf);
++        LWIP_MEMPOOL_FREE(MDNS_PKTS, ans);
++      }
++      pbuf_free(pkt->pbuf);
++      LWIP_MEMPOOL_FREE(MDNS_PKTS, pkt);
++    } else {
++      link = &pkt->next_tc_question;
++    }
++  }
++}
++
++/**
++ * @ingroup mdns
+  * Stop responding to MDNS queries on this interface, leave multicast groups,
+  * and free the helper structure and any of its services.
+  * @param netif The network interface to remove.
+--- a/src/include/lwip/apps/mdns.h
++++ b/src/include/lwip/apps/mdns.h
+@@ -109,5 +109,8 @@
+
+ err_t mdns_resp_add_netif(struct netif *netif, const char *hostname);
+ err_t mdns_resp_remove_netif(struct netif *netif);
++/** Cancel pending truncated-question timers for a netif and free their
++ * packets. Call before removing the responder state of the netif. */
++void mdns_resp_cancel_pending_questions(struct netif *netif);
+ err_t mdns_resp_rename_netif(struct netif *netif, const char *hostname);
+ int mdns_resp_netif_active(struct netif *netif);
