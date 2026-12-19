@@ -255,13 +255,12 @@ static void ops_finish(ops_t *ops) {
     ops->nn = 0;
 }
 
-static void queue_listener_close_locked(const znht_transport_t *tr, void *ctx, uint32_t listener) {
+static bool queue_listener_close_locked(const znht_transport_t *tr, void *ctx, uint32_t listener) {
     if (tr == NULL) {
-        return;
+        return true;
     }
     if (pending_listener_count >= ZNHT_PENDING_LISTENERS) {
-        stats.bad_result++;
-        return;
+        return false;
     }
     uint8_t at = (uint8_t)((pending_listener_head + pending_listener_count) %
         ZNHT_PENDING_LISTENERS);
@@ -269,6 +268,7 @@ static void queue_listener_close_locked(const znht_transport_t *tr, void *ctx, u
     pending_listeners[at].ctx = ctx;
     pending_listeners[at].listener = listener;
     pending_listener_count++;
+    return true;
 }
 
 static void raise_ffi(int32_t rc) {
@@ -586,11 +586,26 @@ static void release_server_entry_locked(uint8_t index) {
     if (index >= ZNHT_MAX_SERVERS) {
         return;
     }
-    servers[index].used = false;
-    servers[index].close_pending = false;
-    servers[index].listener_open = false;
-    servers[index].listener = 0;
-    servers[index].obj = NULL;
+    server_entry_t *entry = &servers[index];
+    if (entry->listener_open) {
+        if (!queue_listener_close_locked(transport, transport_ctx, entry->listener)) {
+            // The deferred close table is full: retain the listener token in
+            // the entry (with no wrapper or pending event) until a step can
+            // queue it, instead of dropping the close and leaking it.
+            entry->obj = NULL;
+            entry->close_pending = false;
+            MP_STATE_VM(znht_roots)[index] = MP_OBJ_NULL;
+            step_pending = true;
+            return;
+        }
+        entry->listener_open = false;
+        entry->listener = 0;
+    }
+    entry->used = false;
+    entry->close_pending = false;
+    entry->listener_open = false;
+    entry->listener = 0;
+    entry->obj = NULL;
     MP_STATE_VM(znht_roots)[index] = MP_OBJ_NULL;
 }
 
@@ -638,9 +653,10 @@ static void server_close_locked(http_server_t *self, bool emit_closed, wake_t *w
     server_entry_t *entry = index < ZNHT_MAX_SERVERS ? &servers[index] : NULL;
     if (entry != NULL && entry->used && entry->generation == self->generation &&
         entry->listener_open) {
-        queue_listener_close_locked(transport, transport_ctx, entry->listener);
-        entry->listener_open = false;
-        entry->listener = 0;
+        if (queue_listener_close_locked(transport, transport_ctx, entry->listener)) {
+            entry->listener_open = false;
+            entry->listener = 0;
+        }
     }
     for (uint8_t i = 0; i < ZNHT_MAX_PEERS; ++i) {
         peer_t *p = &peers[i];
@@ -772,6 +788,7 @@ static mp_obj_t server_close(mp_obj_t self_in) {
     wake_t wake;
     memset(&wake, 0, sizeof(wake));
     uint32_t s = lock_state();
+    ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_SERVER_CLOSE);
     server_close_locked(self, true, &wake);
     unlock_state(s);
     if (wake.on) {
@@ -784,6 +801,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(server_close_obj, server_close);
 static mp_obj_t server_del(mp_obj_t self_in) {
     http_server_t *self = server_ptr(self_in);
     uint32_t s = lock_state();
+    ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_SERVER_FINALISER);
     server_close_locked(self, false, NULL);
     unlock_state(s);
     return mp_const_none;
@@ -959,32 +977,37 @@ static mp_obj_t request_readinto(size_t n_args, const mp_obj_t *args) {
     uint32_t value = 0;
     bool none = false;
     s = lock_state();
+    ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_READINTO);
     p = request_peer_locked(self, REQ_NORMAL);
     if (p == NULL) {
         unlock_state(s);
         mp_raise_OSError(MP_EBADF);
     }
-    if (cap == 0) {
-        value = 0;
-    } else if (p->body_len > 0) {
-        uint32_t take = p->body_len < (uint32_t)cap ? p->body_len : (uint32_t)cap;
-        memcpy(buf.buf, p->body, take);
-        p->body_read += take;
-        if (p->body_read >= p->body_len) {
-            p->body_len = 0;
-            p->body_read = 0;
-        } else if (p->body_read > 0) {
-            memmove(p->body, p->body + p->body_read, p->body_len - p->body_read);
-            p->body_len -= p->body_read;
-            p->body_read = 0;
+    if (p->body_len > 0) {
+        if (cap == 0) {
+            none = true;
+            step_pending = true;
+        } else {
+            uint32_t take = p->body_len < (uint32_t)cap ? p->body_len : (uint32_t)cap;
+            memcpy(buf.buf, p->body, take);
+            p->body_read += take;
+            if (p->body_read >= p->body_len) {
+                p->body_len = 0;
+                p->body_read = 0;
+            } else if (p->body_read > 0) {
+                memmove(p->body, p->body + p->body_read, p->body_len - p->body_read);
+                p->body_len -= p->body_read;
+                p->body_read = 0;
+            }
+            value = take;
+            step_pending = true;
         }
-        value = take;
-        step_pending = true;
     } else if (p->body_done) {
         value = 0;
     } else {
         p->read_waiting = true;
         none = true;
+        step_pending = true;
     }
     unlock_state(s);
     if (none) {
@@ -1045,6 +1068,7 @@ static mp_obj_t request_reply(size_t n_args, const mp_obj_t *pos_args, mp_map_t 
         mp_raise_ValueError(MP_ERROR_TEXT("status out of range"));
     }
     s = lock_state();
+    ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_REPLY);
     p = request_peer_locked(self, REQ_NORMAL);
     if (p == NULL) {
         unlock_state(s);
@@ -1083,6 +1107,7 @@ static mp_obj_t request_write(mp_obj_t self_in, mp_obj_t data) {
     mp_buffer_info_t buf;
     mp_get_buffer_raise(data, &buf, MP_BUFFER_READ);
     uint32_t s = lock_state();
+    ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_WRITE);
     peer_t *p = request_peer_locked(self, REQ_WRITE);
     if (p == NULL) {
         unlock_state(s);
@@ -1142,6 +1167,7 @@ static mp_obj_t request_close(mp_obj_t self_in) {
         mp_raise_OSError(MP_EBADF);
     }
     uint32_t s = lock_state();
+    ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_CLOSE);
     peer_t *p = request_peer_locked(self, REQ_CLOSE);
     if (p == NULL) {
         unlock_state(s);
@@ -1158,6 +1184,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(request_close_obj, request_close);
 static mp_obj_t request_del(mp_obj_t self_in) {
     http_request_t *self = MP_OBJ_TO_PTR(self_in);
     uint32_t s = lock_state();
+    ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_REQUEST_FINALISER);
     peer_t *p = request_peer_locked(self, REQ_CLOSE);
     if (p != NULL) {
         peer_request_abort_locked(p);
@@ -1260,7 +1287,9 @@ static mp_obj_t znht_http_listen(size_t n_args, const mp_obj_t *pos_args, mp_map
     bool still_ours = index < ZNHT_MAX_SERVERS && servers[index].used && servers[index].obj == self &&
         servers[index].generation == server_gen;
     if (!still_ours) {
-        queue_listener_close_locked(svc, ctx, listener);
+        if (!queue_listener_close_locked(svc, ctx, listener)) {
+            stats.bad_result++;
+        }
         unlock_state(s);
         mp_raise_OSError(MP_EBADF);
     }
@@ -1342,9 +1371,24 @@ static bool pop_deliverable_locked(uint8_t slot, uint32_t generation, http_event
     return false;
 }
 
+#ifdef ZNHT_TEST
+static uint32_t test_append_fail_at = 0xffffffffu;
+void znht_test_fail_append_after(uint32_t count) {
+    test_append_fail_at = count;
+}
+#endif
+
+typedef struct {
+    http_event_t ev;
+    bool release_closed;
+    uint8_t release_slot;
+    mp_obj_t req;
+} appended_event_t;
+
 mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max) {
-    uint32_t appended = 0;
-    while (appended < max) {
+    appended_event_t done[ZNHT_EVENTS_MAX];
+    uint32_t done_n = 0;
+    while (done_n < max && done_n < ZNHT_EVENTS_MAX) {
         http_event_t ev;
         mp_obj_t source = MP_OBJ_NULL;
         bool release_closed = false;
@@ -1355,45 +1399,79 @@ mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
         if (!have) {
             break;
         }
+        mp_obj_t req_obj = MP_OBJ_NULL;
         nlr_buf_t nlr;
         if (nlr_push(&nlr) == 0) {
+#ifdef ZNHT_TEST
+            if (done_n == test_append_fail_at) {
+                test_append_fail_at = 0xffffffffu;
+                mp_raise_type(&mp_type_MemoryError);
+            }
+#endif
             if (ev.kind == ZNHT_EVENT_REQUEST) {
-                mp_obj_t req = make_request_obj(&ev);
-                mp_obj_list_append(list, make_record(source, ZNHT_EVENT_REQUEST, req));
+                req_obj = make_request_obj(&ev);
+                mp_obj_list_append(list, make_record(source, ZNHT_EVENT_REQUEST, req_obj));
             } else {
                 mp_obj_list_append(list, make_record(source, ZNHT_EVENT_CLOSED, mp_const_none));
             }
             nlr_pop();
-            appended++;
         } else {
-            // Building the record raised after the pop. Put a REQUEST event
-            // back at the head, or release the server entry of a popped
-            // CLOSED event so its close_pending cannot root it forever.
+            // Building a record raised after the pop. Requeue the popped
+            // event (a REQUEST at the head, or release a popped CLOSED entry),
+            // then requeue every event already appended in this call so none
+            // is lost. Discarded Request objects are made stale so their
+            // finalisers cannot abort a peer whose event is requeued.
             s = lock_state();
+            if (req_obj != MP_OBJ_NULL) {
+                ((http_request_t *)MP_OBJ_TO_PTR(req_obj))->open = false;
+            }
+            for (uint32_t i = done_n; i > 0; --i) {
+                if (done[i - 1].req != MP_OBJ_NULL) {
+                    ((http_request_t *)MP_OBJ_TO_PTR(done[i - 1].req))->open = false;
+                }
+            }
             if (ev.kind == ZNHT_EVENT_REQUEST) {
                 (void)queue_push_front_locked(slot, &ev);
-                server_root_refresh_locked(ev.server_slot);
             } else if (ev.kind == ZNHT_EVENT_CLOSED && release_closed &&
                 release_slot < ZNHT_MAX_SERVERS && servers[release_slot].used &&
                 servers[release_slot].generation == ev.server_generation) {
                 release_server_entry_locked(release_slot);
             }
+            for (uint32_t i = done_n; i > 0; --i) {
+                (void)queue_push_front_locked(slot, &done[i - 1].ev);
+            }
+            if (ev.kind == ZNHT_EVENT_REQUEST && ev.server_slot < ZNHT_MAX_SERVERS) {
+                server_root_refresh_locked(ev.server_slot);
+            }
+            for (uint32_t i = done_n; i > 0; --i) {
+                if (done[i - 1].ev.server_slot < ZNHT_MAX_SERVERS) {
+                    server_root_refresh_locked(done[i - 1].ev.server_slot);
+                }
+            }
             unlock_state(s);
+            signal_owner(slot, generation);
             nlr_jump(nlr.ret_val);
         }
-        s = lock_state();
-        if (ev.kind == ZNHT_EVENT_CLOSED && release_closed) {
-            if (release_slot < ZNHT_MAX_SERVERS && servers[release_slot].used &&
-                servers[release_slot].generation == ev.server_generation &&
-                servers[release_slot].close_pending) {
-                release_server_entry_locked(release_slot);
-            }
-        } else if (ev.server_slot < ZNHT_MAX_SERVERS) {
-            server_root_refresh_locked(ev.server_slot);
-        }
-        unlock_state(s);
+        done[done_n].ev = ev;
+        done[done_n].release_closed = release_closed;
+        done[done_n].release_slot = release_slot;
+        done[done_n].req = req_obj;
+        done_n++;
     }
     uint32_t s = lock_state();
+    for (uint32_t i = 0; i < done_n; ++i) {
+        http_event_t *ev = &done[i].ev;
+        if (ev->kind == ZNHT_EVENT_CLOSED && done[i].release_closed) {
+            if (done[i].release_slot < ZNHT_MAX_SERVERS &&
+                servers[done[i].release_slot].used &&
+                servers[done[i].release_slot].generation == ev->server_generation &&
+                servers[done[i].release_slot].close_pending) {
+                release_server_entry_locked(done[i].release_slot);
+            }
+        } else if (ev->server_slot < ZNHT_MAX_SERVERS) {
+            server_root_refresh_locked(ev->server_slot);
+        }
+    }
     bool pending = queue_has_locked(slot);
     unlock_state(s);
     if (pending) {
@@ -1899,20 +1977,48 @@ static void step_drain_peer_closes(void) {
 static void step_drain_listener_closes(void) {
     for (;;) {
         pending_listener_op_t item;
+        bool have = false;
         uint32_t s = lock_state();
-        if (pending_listener_count == 0) {
-            unlock_state(s);
-            break;
+        // Move a listener whose close could not be queued (full table) from
+        // its server entry into the table now that there is room.
+        if (pending_listener_count < ZNHT_PENDING_LISTENERS) {
+            for (uint8_t i = 0; i < ZNHT_MAX_SERVERS; ++i) {
+                server_entry_t *entry = &servers[i];
+                if (!entry->used || !entry->listener_open) {
+                    continue;
+                }
+                if (entry->obj != NULL && entry->obj->open) {
+                    continue;
+                }
+                if (listener_inflight && entry->listener == listener_inflight_token) {
+                    continue;
+                }
+                if (!queue_listener_close_locked(transport, transport_ctx, entry->listener)) {
+                    break;
+                }
+                entry->listener_open = false;
+                entry->listener = 0;
+                if (entry->obj == NULL) {
+                    release_server_entry_locked(i);
+                }
+                break;
+            }
         }
-        if (listener_inflight && pending_listeners[pending_listener_head].listener ==
-            listener_inflight_token) {
-            unlock_state(s);
-            break;
+        if (pending_listener_count > 0) {
+            if (listener_inflight && pending_listeners[pending_listener_head].listener ==
+                listener_inflight_token) {
+                unlock_state(s);
+                break;
+            }
+            item = pending_listeners[pending_listener_head];
+            pending_listener_head = (uint8_t)((pending_listener_head + 1u) % ZNHT_PENDING_LISTENERS);
+            pending_listener_count--;
+            have = true;
         }
-        item = pending_listeners[pending_listener_head];
-        pending_listener_head = (uint8_t)((pending_listener_head + 1u) % ZNHT_PENDING_LISTENERS);
-        pending_listener_count--;
         unlock_state(s);
+        if (!have) {
+            break;
+        }
         if (item.tr != NULL) {
             item.tr->listen_close(item.ctx, item.listener);
         }
@@ -1921,6 +2027,7 @@ static void step_drain_listener_closes(void) {
 
 void znht_step(uint32_t now) {
     uint32_t s = lock_state();
+    ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_STEP);
     last_now = now;
     step_pending = false;
     if (transport == NULL || service_gen == 0) {
@@ -2015,11 +2122,6 @@ static void close_all_locked(bool silent) {
             server_close_locked(servers[i].obj, false, NULL);
         }
         if (servers[i].used) {
-            if (servers[i].listener_open) {
-                queue_listener_close_locked(transport, transport_ctx, servers[i].listener);
-                servers[i].listener_open = false;
-                servers[i].listener = 0;
-            }
             release_server_entry_locked(i);
         }
     }
@@ -2042,6 +2144,9 @@ void znht_shutdown(void) {
 }
 
 void znht_reset(void) {
+#ifdef ZNHT_TEST
+    test_append_fail_at = 0xffffffffu;
+#endif
     uint32_t s = lock_state();
     close_all_locked(true);
     for (uint8_t i = 0; i < ZO_SLOTS; ++i) {

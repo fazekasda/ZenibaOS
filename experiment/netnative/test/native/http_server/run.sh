@@ -30,9 +30,9 @@ mutants=(
   # A request head is marked so its REQUEST event is dropped.
   'znet_http_server.c|method_path_headers_and_body|s/            p->request_sequence = ev->sequence;\n            p->has_request = true;/            p->request_sequence = ev->sequence;\n            p->has_request = false;/'
   # readinto copies the same first body bytes over and over.
-  'znet_http_server.c|method_path_headers_and_body|s/        if \(p->body_read >= p->body_len\) \{\n            p->body_len = 0;\n            p->body_read = 0;\n        \} else if \(p->body_read > 0\) \{\n            memmove\(p->body, p->body \+ p->body_read, p->body_len - p->body_read\);\n            p->body_len -= p->body_read;\n            p->body_read = 0;\n        \}/        p->body_read = 0;/'
+  'znet_http_server.c|method_path_headers_and_body|s/            if \(p->body_read >= p->body_len\) \{\n                p->body_len = 0;\n                p->body_read = 0;\n            \} else if \(p->body_read > 0\) \{\n                memmove\(p->body, p->body \+ p->body_read, p->body_len - p->body_read\);\n                p->body_len -= p->body_read;\n                p->body_read = 0;\n            \}/            p->body_read = 0;/'
   # readinto returns 0 instead of None before any body byte is ready.
-  'znet_http_server.c|method_path_headers_and_body|s/    \} else \{\n        p->read_waiting = true;\n        none = true;\n    \}/    } else {\n        value = 0;\n    }/'
+  'znet_http_server.c|method_path_headers_and_body|s/    \} else \{\n        p->read_waiting = true;\n        none = true;\n        step_pending = true;\n    \}/    } else {\n        value = 0;\n        p->read_waiting = true;\n        step_pending = true;\n    }/'
   # A body split across receives overwrites the earlier decoded bytes.
   'znet_http_server.c|method_path_headers_and_body|s/p->body_len \+= got\.body_written;/p->body_len = got.body_written;/'
   # The path includes the query string.
@@ -94,6 +94,12 @@ mutants=(
   'znet_http_server.c|body_backpressure_and_chunked|s/            if \(state == 1 && room == 0\) \{\n                break;\n            \}/            if (state == 1 && room == 0) {\n                p->body_len = 0;\n                p->body_read = 0;\n                break;\n            }/'
   # readinto ignores its explicit short-read n limit.
   'znet_http_server.c|body_backpressure_and_chunked|s/        if \(\(size_t\)n < cap\) \{\n            cap = \(size_t\)n;\n        \}/        if (0) {\n            cap = (size_t)n;\n        }/'
+  # The port lock calls are no-ops, so binding mutations run unlocked.
+  'znet_http_server.c|lock_coverage|s/static uint32_t lock_state\(void\) \{\n    return zno_port_lock\(\);\n\}\n\nstatic void unlock_state\(uint32_t state\) \{\n    zno_port_unlock\(state\);\n\}/static uint32_t lock_state(void) {\n    return 0;\n}\n\nstatic void unlock_state(uint32_t state) {\n    (void)state;\n}/'
+  # A full deferred listener-close table drops the close and leaks the listener.
+  'znet_http_server.c|listener_close_overflow|s/    if \(pending_listener_count >= ZNHT_PENDING_LISTENERS\) \{\n        return false;\n    \}/    if (pending_listener_count >= ZNHT_PENDING_LISTENERS) {\n        return true;\n    }/'
+  # A failed record build drops events already appended earlier in the batch.
+  'znet_http_server.c|events_requeue_on_raise|s/            for \(uint32_t i = done_n; i > 0; --i\) \{\n                \(void\)queue_push_front_locked\(slot, \&done\[i - 1\]\.ev\);\n            \}/            for (uint32_t i = done_n; i > done_n; --i) {\n                (void)queue_push_front_locked(slot, \&done[i - 1].ev);\n            }/'
 )
 
 mkdir -p "$work"

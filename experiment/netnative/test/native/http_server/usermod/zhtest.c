@@ -6,7 +6,7 @@
 // way the runtime does, publishes link snapshots, and models the TCP
 // transport of znet_http_server.h with scripted peers:
 //
-//  - listen_open/listen_close keep up to four listeners by port.
+//  - listen_open/listen_close keep bounded listeners by port (ML_MAX).
 //  - connect(port) queues a scripted peer; accept() hands it to the binding.
 //  - the script pushes request bytes, sends EOF, limits transport writes so
 //    they arrive short, reads the server's output, or closes the peer and
@@ -27,7 +27,7 @@
 #define MP_MAX 12u
 #define MP_RX 8192u
 #define MP_TX 32768u
-#define ML_MAX 4u
+#define ML_MAX 64u
 
 typedef struct {
     bool used;
@@ -66,11 +66,26 @@ MP_REGISTER_ROOT_POINTER(mp_obj_t zhtest_roots[ZO_SLOTS * ZO_PER_SLOT]);
 MP_REGISTER_ROOT_POINTER(mp_obj_t zhtest_ctx[ZO_SLOTS]);
 
 static uint32_t lock_depth; // nonzero while a port lock is held
+static uint32_t lock_acquires;
+static uint32_t lock_releases;
+// Lock depth observed at each ZNHT_TEST mutation point (op 1..8), and how many
+// of those observations had no port lock held.
+static uint32_t mut_seen[8];
+static uint32_t mut_bad[8];
 // The dual-flag modznet.c compile in run.sh needs the HTTP client entry's request
 // qstr in this variant's generated table.
 static const qstr zhtest_http_client_qstr __attribute__((unused)) = MP_QSTR_request;
 static uint32_t hook_depth; // lock depth observed at the armed transport hook
 static bool hook_ran;
+
+void znht_test_note_mutation(uint8_t op) {
+    if (op >= 1 && op <= 8) {
+        mut_seen[op - 1]++;
+        if (lock_depth == 0) {
+            mut_bad[op - 1]++;
+        }
+    }
+}
 
 uint32_t zo_port_lock(void) {
     lock_depth++;
@@ -82,11 +97,13 @@ void zo_port_unlock(uint32_t state) {
 }
 uint32_t zno_port_lock(void) {
     lock_depth++;
+    lock_acquires++;
     return 0;
 }
 void zno_port_unlock(uint32_t state) {
     (void)state;
     lock_depth--;
+    lock_releases++;
 }
 
 void zi_port_bound(uint8_t *slot, uint32_t *generation) {
@@ -322,6 +339,10 @@ static mp_obj_t zh_reset(size_t n_args, const mp_obj_t *args) {
     model_reset();
     clock_ms = 1000;
     znht_bind((n_args == 0 || mp_obj_is_true(args[0])) ? &transport : NULL, NULL);
+    lock_acquires = 0;
+    lock_releases = 0;
+    memset(mut_seen, 0, sizeof(mut_seen));
+    memset(mut_bad, 0, sizeof(mut_bad));
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zh_reset_obj, 0, 1, zh_reset);
@@ -596,6 +617,24 @@ static mp_obj_t zh_lock_depth(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zh_lock_depth_obj, zh_lock_depth);
 
+// (acquires, releases, mutation-seen tuple[8], mutation-unlocked tuple[8])
+static mp_obj_t zh_lock_stats(void) {
+    mp_obj_t seen[8];
+    mp_obj_t bad[8];
+    for (size_t i = 0; i < 8; ++i) {
+        seen[i] = mp_obj_new_int_from_uint(mut_seen[i]);
+        bad[i] = mp_obj_new_int_from_uint(mut_bad[i]);
+    }
+    mp_obj_t items[4] = {
+        mp_obj_new_int_from_uint(lock_acquires),
+        mp_obj_new_int_from_uint(lock_releases),
+        mp_obj_new_tuple(8, seen),
+        mp_obj_new_tuple(8, bad),
+    };
+    return mp_obj_new_tuple(4, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zh_lock_stats_obj, zh_lock_stats);
+
 static mp_obj_t zh_pending(void) {
     return mp_obj_new_bool(znht_step_pending());
 }
@@ -608,6 +647,12 @@ static mp_obj_t zh_fill_events(mp_obj_t slot_in, mp_obj_t gen_in, mp_obj_t count
     return mp_obj_new_int_from_uint(pushed);
 }
 static MP_DEFINE_CONST_FUN_OBJ_3(zh_fill_events_obj, zh_fill_events);
+
+static mp_obj_t zh_append_fail(mp_obj_t count_in) {
+    znht_test_fail_append_after(u32(count_in));
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zh_append_fail_obj, zh_append_fail);
 #endif
 
 static const mp_rom_map_elem_t zh_globals_table[] = {
@@ -622,9 +667,11 @@ static const mp_rom_map_elem_t zh_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_hook), MP_ROM_PTR(&zh_hook_obj) },
     { MP_ROM_QSTR(MP_QSTR_hook_state), MP_ROM_PTR(&zh_hook_state_obj) },
     { MP_ROM_QSTR(MP_QSTR_lock_depth), MP_ROM_PTR(&zh_lock_depth_obj) },
+    { MP_ROM_QSTR(MP_QSTR_lock_stats), MP_ROM_PTR(&zh_lock_stats_obj) },
     { MP_ROM_QSTR(MP_QSTR_pending), MP_ROM_PTR(&zh_pending_obj) },
 #ifdef ZNHT_TEST
     { MP_ROM_QSTR(MP_QSTR_fill_events), MP_ROM_PTR(&zh_fill_events_obj) },
+    { MP_ROM_QSTR(MP_QSTR_append_fail), MP_ROM_PTR(&zh_append_fail_obj) },
 #endif
     { MP_ROM_QSTR(MP_QSTR_owner_stopped), MP_ROM_PTR(&zh_owner_stopped_obj) },
     { MP_ROM_QSTR(MP_QSTR_publish), MP_ROM_PTR(&zh_publish_obj) },

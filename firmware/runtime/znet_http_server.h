@@ -51,10 +51,13 @@
 //       body with readinto() while the core 0 step feeds it. When bytes arrive
 //       after a readinto() returned None, the binding signals the owner watch
 //       again; the callback may run with an empty znet.events() batch and call
-//       readinto() on the request it kept. When the 2 KiB buffer is full the
-//       step stops receiving (room == 0); readinto() frees space and marks
-//       the step pending again. reply() is accepted only once the body is
-//       complete (readinto() returned 0); replying earlier raises
+//       readinto() on the request it kept. When the 2 KiB buffer is full
+//       (room == 0) the step stops decoding further input into it; one
+//       received chunk of at most ZNHT_READ_STEP stays in the peer's read
+//       buffer until readinto() frees space and marks the step pending
+//       again. A zero-length buffer before the body is complete returns None,
+//       not 0 (which means end-of-body). reply() is accepted only once the
+//       body is complete (readinto() returned 0); replying earlier raises
 //       RuntimeError, not OSError(EBADF).
 //   Request.reply(status, body=b"", content_type=None, length=None,
 //                 keep_alive=False)
@@ -255,6 +258,25 @@ znht_stats_t znht_stats(void);
 // watch when events remain queued. Declared in modznet.c's build path under
 // ZNET_WITH_HTTP_SERVER.
 mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max);
+
+#ifdef ZNHT_TEST
+// Test-only lock-coverage hooks, never compiled into an image build.
+enum {
+    ZNHT_TEST_MUT_REPLY = 1,
+    ZNHT_TEST_MUT_WRITE,
+    ZNHT_TEST_MUT_CLOSE,
+    ZNHT_TEST_MUT_SERVER_CLOSE,
+    ZNHT_TEST_MUT_REQUEST_FINALISER,
+    ZNHT_TEST_MUT_SERVER_FINALISER,
+    ZNHT_TEST_MUT_READINTO,
+    ZNHT_TEST_MUT_STEP,
+};
+void znht_test_note_mutation(uint8_t op);
+void znht_test_fail_append_after(uint32_t count);
+#define ZNHT_TEST_MUTATION(op) znht_test_note_mutation(op)
+#else
+#define ZNHT_TEST_MUTATION(op) ((void)0)
+#endif
 
 extern const mp_obj_fun_builtin_var_t znht_http_listen_obj;
 
