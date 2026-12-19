@@ -28,7 +28,7 @@ mkdir -p "$work"
 rm -rf "$work/lwip"
 cp -R --no-preserve=mode "$lwip" "$work/lwip"
 chmod -R u+w "$work/lwip"
-patch -s -d "$work/lwip" -p1 < "$patchfile"
+patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$work/lwip" < "$patchfile"
 grep -q '^mdns_resp_cancel_pending_questions(struct netif \*netif)$' \
   "$work/lwip/src/apps/mdns/mdns.c"
 lwip=$work/lwip

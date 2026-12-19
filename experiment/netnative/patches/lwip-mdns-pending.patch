@@ -1,7 +1,7 @@
 --- a/src/apps/mdns/mdns.c
 +++ b/src/apps/mdns/mdns.c
 @@ -2421,6 +2421,38 @@
-
+ 
  /**
   * @ingroup mdns
 + * Cancel pending truncated-question timers for a netif and free the stored
@@ -41,8 +41,8 @@
   * @param netif The network interface to remove.
 --- a/src/include/lwip/apps/mdns.h
 +++ b/src/include/lwip/apps/mdns.h
-@@ -109,5 +109,8 @@
-
+@@ -109,6 +109,9 @@
+ 
  err_t mdns_resp_add_netif(struct netif *netif, const char *hostname);
  err_t mdns_resp_remove_netif(struct netif *netif);
 +/** Cancel pending truncated-question timers for a netif and free their
@@ -50,3 +50,4 @@
 +void mdns_resp_cancel_pending_questions(struct netif *netif);
  err_t mdns_resp_rename_netif(struct netif *netif, const char *hostname);
  int mdns_resp_netif_active(struct netif *netif);
+ 

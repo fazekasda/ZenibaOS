@@ -409,6 +409,42 @@ static void inject_tc_question(const char *dotted) {
     deliver(PEER, 5353, MDNS_GROUP, 5353, qbuf, n);
 }
 
+struct pending_timer {
+    struct sys_timeo *entry;
+    sys_timeout_handler handler;
+    void *arg;
+};
+
+/* Injects a truncated question and returns the lwIP timeout entry it armed. */
+static struct pending_timer inject_pending_question(const char *dotted) {
+    struct sys_timeo *before[64];
+    unsigned n = 0;
+    for (struct sys_timeo *t = *sys_timeouts_get_next_timeout(); t != NULL; t = t->next) {
+        if (n == sizeof before / sizeof *before)
+            break;
+        before[n++] = t;
+    }
+    inject_tc_question(dotted);
+    for (struct sys_timeo *t = *sys_timeouts_get_next_timeout(); t != NULL; t = t->next) {
+        bool old = false;
+        for (unsigned i = 0; i < n; i++)
+            if (before[i] == t)
+                old = true;
+        if (!old)
+            return (struct pending_timer){t, t->h, t->arg};
+    }
+    return (struct pending_timer){0};
+}
+
+/* A canceled timer is unlinked from the lwIP timeout list. */
+static bool timer_gone(struct pending_timer timer) {
+    if (timer.entry == NULL)
+        return false;
+    for (struct sys_timeo *t = *sys_timeouts_get_next_timeout(); t != NULL; t = t->next)
+        if (t->h == timer.handler && t->arg == timer.arg)
+            return false;
+    return true;
+}
 /* A peer answers with a record under dotted: a conflict while we probe. */
 static void inject_conflict(const char *dotted) {
     static const uint8_t addr[4] = {10, 0, 0, 9};
@@ -675,10 +711,66 @@ static void case_pending_timer(void) {
     CHECK(advertise(&a, 7, "demo", "_http", NULL, 0) == ZN_STATUS_OK);
     advance(4000);
     CHECK(service_listed("demo"));
-    inject_tc_question("demo._http._tcp.local");
+    struct pending_timer t = inject_pending_question("demo._http._tcp.local");
+    CHECK(t.entry != NULL);
+    CHECK(zn_mdns_release(&md, &a) == 1);
+    CHECK(timer_gone(t));
+    advance(1000);
+    CHECK(md_empty() && !mdns_resp_netif_active(&nif));
+    CHECK(balanced());
+
+    /* Service withdrawal leaves the host name, but drops the pending timer. */
+    CHECK(zn_mdns_hostname(&md, &a, 7, NIF, "badge") == ZN_STATUS_OK);
+    CHECK(advertise(&a, 7, "demo", "_http", NULL, 0) == ZN_STATUS_OK);
+    advance(4000);
+    t = inject_pending_question("demo._http._tcp.local");
+    CHECK(t.entry != NULL);
+    CHECK(zn_mdns_withdraw(&md, &a) == ZN_STATUS_OK);
+    CHECK(timer_gone(t));
+    advance(1000);
+    CHECK(mdns_resp_netif_active(&nif));
+    CHECK(timer_gone(t));
     CHECK(zn_mdns_release(&md, &a) == 1);
     advance(1000);
     CHECK(md_empty() && !mdns_resp_netif_active(&nif));
+    CHECK(balanced());
+
+    /* An interface epoch change drops both registrations and the timer. */
+    CHECK(zn_mdns_hostname(&md, &a, 7, NIF, "badge") == ZN_STATUS_OK);
+    CHECK(advertise(&a, 7, "demo", "_http", NULL, 0) == ZN_STATUS_OK);
+    advance(4000);
+    t = inject_pending_question("badge.local");
+    CHECK(t.entry != NULL);
+    CHECK(zn_mdns_interface(&md, 8) == 2);
+    CHECK(timer_gone(t));
+    advance(1000);
+    CHECK(md_empty() && !mdns_resp_netif_active(&nif));
+    CHECK(timer_gone(t));
+    CHECK(balanced());
+
+    /* Releasing the host name alone drops the timer too. */
+    CHECK(zn_mdns_hostname(&md, &a, 7, NIF, "badge") == ZN_STATUS_OK);
+    advance(4000);
+    t = inject_pending_question("badge.local");
+    CHECK(t.entry != NULL);
+    CHECK(zn_mdns_hostname(&md, &a, 7, NIF, NULL) == ZN_STATUS_OK);
+    CHECK(timer_gone(t));
+    advance(1000);
+    CHECK(md_empty() && !mdns_resp_netif_active(&nif));
+    CHECK(timer_gone(t));
+    CHECK(balanced());
+
+    /* A VM reset drops both registrations and the timer. */
+    CHECK(zn_mdns_hostname(&md, &a, 7, NIF, "badge") == ZN_STATUS_OK);
+    CHECK(advertise(&a, 7, "demo", "_http", NULL, 0) == ZN_STATUS_OK);
+    advance(4000);
+    t = inject_pending_question("demo._http._tcp.local");
+    CHECK(t.entry != NULL);
+    CHECK(zn_mdns_reset(&md, 2) == 2);
+    CHECK(timer_gone(t));
+    advance(1000);
+    CHECK(md_empty() && !mdns_resp_netif_active(&nif));
+    CHECK(timer_gone(t));
     CHECK(balanced());
     CHECK(done());
 }
