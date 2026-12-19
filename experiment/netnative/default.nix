@@ -2791,6 +2791,10 @@ PYDUP
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
       for c in plain_get verified_tls non_200_body head_response partial_upload_writer \
+        upload_writer_errors upload_read_writer headers_mutation_gc \
+        head_then_bad_body_same_packet head_then_truncated_eof \
+        owner_stop_releases_parsers http_reset_releases_parsers \
+        http_shutdown_releases_parsers lifetime_close_cancel \
         partial_download chunked_download close_delimited cancel_mid_download \
         cancel_mid_upload timeout headers_validation methods_and_framing \
         one_request_per_call wrong_name_fail_closed untrusted_chain_fail_closed \
@@ -2799,7 +2803,7 @@ PYDUP
       done
       grep -qx 'ok   unix port built' test-log
       grep -qx 'http client: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 6
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 10
       test "$(tail -n 1 test-log)" = "http client host tests: ok"
     '';
     installPhase = ''

@@ -1287,6 +1287,44 @@ static mp_obj_t zt_bind(mp_obj_t slot_in, mp_obj_t gen_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(zt_bind_obj, zt_bind);
 
+static mp_obj_t zt_raw(size_t n_args, const mp_obj_t *args) {
+    mp_buffer_info_t rb;
+    mp_get_buffer_raise(args[0], &rb, MP_BUFFER_READ);
+    if (rb.len > sizeof(cfg_resp)) {
+        mp_raise_ValueError(MP_ERROR_TEXT("raw response too long"));
+    }
+    size_t pace = n_args > 1 ? (size_t)mp_obj_get_int(args[1]) : 0;
+    cfg_body_len = 0;
+    cfg_chunked = false;
+    cfg_close = false;
+    cfg_omit_body = false;
+    cfg_stall = false;
+    cfg_pace = pace;
+    memcpy(cfg_resp, rb.buf, rb.len);
+    cfg_resp_len = rb.len;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zt_raw_obj, 1, 2, zt_raw);
+
+static mp_obj_t zt_owner_stopped(mp_obj_t slot_in, mp_obj_t gen_in) {
+    znh_owner_stopped((uint8_t)mp_obj_get_int(slot_in),
+                      (uint32_t)mp_obj_get_int_truncated(gen_in));
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(zt_owner_stopped_obj, zt_owner_stopped);
+
+static mp_obj_t zt_http_shutdown(void) {
+    znh_shutdown();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zt_http_shutdown_obj, zt_http_shutdown);
+
+static mp_obj_t zt_http_reset(void) {
+    znh_reset();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zt_http_reset_obj, zt_http_reset);
+
 static const mp_rom_map_elem_t zhtest_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__zhtest) },
     { MP_ROM_QSTR(MP_QSTR_init), MP_ROM_PTR(&zt_init_obj) },
@@ -1303,6 +1341,10 @@ static const mp_rom_map_elem_t zhtest_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_request_bytes), MP_ROM_PTR(&zt_request_bytes_obj) },
     { MP_ROM_QSTR(MP_QSTR_sni), MP_ROM_PTR(&zt_sni_obj) },
     { MP_ROM_QSTR(MP_QSTR_bind), MP_ROM_PTR(&zt_bind_obj) },
+    { MP_ROM_QSTR(MP_QSTR_raw), MP_ROM_PTR(&zt_raw_obj) },
+    { MP_ROM_QSTR(MP_QSTR_owner_stopped), MP_ROM_PTR(&zt_owner_stopped_obj) },
+    { MP_ROM_QSTR(MP_QSTR_http_shutdown), MP_ROM_PTR(&zt_http_shutdown_obj) },
+    { MP_ROM_QSTR(MP_QSTR_http_reset), MP_ROM_PTR(&zt_http_reset_obj) },
     { MP_ROM_QSTR(MP_QSTR_LEAF_GOOD), MP_ROM_INT(LEAF_GOOD) },
     { MP_ROM_QSTR(MP_QSTR_LEAF_EXPIRED), MP_ROM_INT(LEAF_EXPIRED) },
     { MP_ROM_QSTR(MP_QSTR_LEAF_FUTURE), MP_ROM_INT(LEAF_FUTURE) },

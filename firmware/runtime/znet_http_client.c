@@ -116,6 +116,11 @@ typedef struct znh_request_t {
     mp_obj_t result_obj;
 } znh_request_t;
 
+// The Rust parser table has ZNH_RESPONSE_SLOTS entries. This table remembers
+// which live Request owns each slot so close, cancel, owner stop, shutdown
+// and soft reset release the slot exactly once.
+static znh_request_t *parser_owners[ZNH_RESPONSE_SLOTS];
+
 extern const mp_obj_type_t znh_request_type;
 extern const mp_obj_type_t znh_response_type;
 
@@ -155,19 +160,44 @@ void znh_bind(const znh_service_t *svc, void *ctx) {
     service_ctx = ctx;
 }
 
+static void release_request(znh_request_t *r);
+
 void znh_owner_stopped(uint8_t slot, uint32_t generation) {
+    for (uint32_t i = 0; i < ZNH_RESPONSE_SLOTS; ++i) {
+        znh_request_t *r = parser_owners[i];
+        if (r != NULL && r->slot == slot && r->generation == generation) {
+            release_request(r);
+        }
+    }
     if (service != NULL) {
         service->owner_stopped(service_ctx, slot, generation);
     }
 }
 
+static void release_all_requests(void) {
+    for (uint32_t i = 0; i < ZNH_RESPONSE_SLOTS; ++i) {
+        znh_request_t *r = parser_owners[i];
+        if (r != NULL) {
+            release_request(r);
+        }
+    }
+    // Explicitly clear every Rust parser slot even if tracking and the Rust
+    // table ever disagree (for example a VM that died without finalisers).
+    for (uint32_t i = 0; i < ZNH_RESPONSE_SLOTS; ++i) {
+        parser_owners[i] = NULL;
+        znx_http_parser_free(i);
+    }
+}
+
 void znh_shutdown(void) {
+    release_all_requests();
     if (service != NULL) {
         service->shutdown(service_ctx);
     }
 }
 
 void znh_reset(void) {
+    release_all_requests();
 }
 
 static bool current_instance(uint8_t *slot, uint32_t *generation) {
@@ -191,7 +221,15 @@ static bool owner_ok(const znh_request_t *self) {
 
 static void free_parser(znh_request_t *r) {
     if (r->parser >= 0) {
-        znx_http_parser_free((uint32_t)r->parser);
+        uint32_t slot = (uint32_t)r->parser;
+        if (slot < ZNH_RESPONSE_SLOTS) {
+            if (parser_owners[slot] == r) {
+                parser_owners[slot] = NULL;
+                znx_http_parser_free(slot);
+            }
+        } else {
+            znx_http_parser_free(slot);
+        }
         r->parser = -1;
     }
 }
@@ -208,6 +246,11 @@ static void fail_request(znh_request_t *r, int32_t code) {
     if (r->failed || r->cancelled) {
         return;
     }
+    // A complete head stays readable after a body failure. Set head_ready
+    // before the terminal handling and keep the parser until close/cancel.
+    if (r->parser >= 0 && znx_http_parser_status((uint32_t)r->parser) >= 0) {
+        r->head_ready = true;
+    }
     r->failed = true;
     r->error = code < 0 ? -code : code;
     if (r->error == 0) {
@@ -215,7 +258,9 @@ static void fail_request(znh_request_t *r, int32_t code) {
     }
     r->phase = PH_END;
     close_transport(r);
-    free_parser(r);
+    if (!r->head_ready) {
+        free_parser(r);
+    }
 }
 
 static void release_request(znh_request_t *r) {
@@ -239,12 +284,12 @@ static void note_parser(znh_request_t *r) {
         fail_request(r, ZNH_E_BADF);
         return;
     }
+    if (!r->head_ready && znx_http_parser_status((uint32_t)r->parser) >= 0) {
+        r->head_ready = true;
+    }
     if (state == 2) {
         fail_request(r, ZNH_E_IO);
         return;
-    }
-    if (!r->head_ready && znx_http_parser_status((uint32_t)r->parser) >= 0) {
-        r->head_ready = true;
     }
     if (state == 1) {
         // The whole body is in the parser ring (or the response is
@@ -810,43 +855,28 @@ MP_DEFINE_CONST_OBJ_TYPE(
 
 // ---- argument preparation --------------------------------------------------
 
-static mp_obj_t prepare_body(mp_obj_t body, uint32_t *body_len, uint32_t *body_kind) {
-    *body_len = 0;
-    *body_kind = 0;
-    if (body == mp_const_none) {
-        return MP_OBJ_NULL;
+static void raise_head_error(int32_t head_len) {
+    const char *msg = "request";
+    switch (head_len) {
+        case -1: msg = "port"; break;
+        case -2: msg = "host"; break;
+        case -3: msg = "target"; break;
+        case -4: msg = "body not allowed"; break;
+        case -5: msg = "too many headers"; break;
+        case -6: msg = "header name"; break;
+        case -7: msg = "reserved header"; break;
+        case -8: msg = "header value"; break;
+        case -9: msg = "headers too long"; break;
+        case -10: msg = "header text"; break;
+        default: break;
     }
-    if (mp_obj_is_str(body)) {
-        mp_raise_TypeError(MP_ERROR_TEXT("body must be bytes or a writer"));
-    }
-    mp_buffer_info_t buf;
-    if (mp_get_buffer(body, &buf, MP_BUFFER_READ)) {
-        if (buf.len > ZNH_BODY_MAX) {
-            mp_raise_ValueError(MP_ERROR_TEXT("body too long"));
-        }
-        *body_len = (uint32_t)buf.len;
-        *body_kind = 1;
-        return mp_obj_new_bytes(buf.buf, buf.len);
-    }
-    // A declared-length upload writer: .length plus .readinto(buf) or .read(n).
-    mp_obj_t ld[2];
-    mp_load_method_maybe(body, MP_QSTR_length, ld);
-    if (ld[0] == MP_OBJ_NULL || ld[1] != MP_OBJ_NULL) {
-        mp_raise_TypeError(MP_ERROR_TEXT("body must be bytes or a writer with length"));
-    }
-    mp_int_t length = mp_obj_get_int(ld[0]);
-    if (length < 0 || length > (mp_int_t)ZNH_BODY_MAX) {
-        mp_raise_ValueError(MP_ERROR_TEXT("body length"));
-    }
-    mp_obj_t readinto[2];
-    mp_obj_t read[2];
-    mp_load_method_maybe(body, MP_QSTR_readinto, readinto);
-    mp_load_method_maybe(body, MP_QSTR_read, read);
-    bool has_readinto = readinto[0] != MP_OBJ_NULL;
-    bool has_read = read[0] != MP_OBJ_NULL;
-    if (!has_readinto && !has_read) {
-        mp_raise_TypeError(MP_ERROR_TEXT("writer needs readinto or read"));
-    }
+    mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("%s"), msg);
+}
+
+// Drains a declared-length upload writer into one C-owned bytes object. Runs
+// only after the request head is validated and serialized.
+static mp_obj_t drain_upload_writer(const mp_obj_t *readinto, const mp_obj_t *read,
+                                    uint32_t length) {
     vstr_t vstr;
     vstr_init(&vstr, (size_t)length > 0 ? (size_t)length : 1u);
     size_t got = 0;
@@ -855,7 +885,7 @@ static mp_obj_t prepare_body(mp_obj_t body, uint32_t *body_len, uint32_t *body_k
         while (got < (size_t)length) {
             size_t remaining = (size_t)length - got;
             size_t chunk = remaining > 512u ? 512u : remaining;
-            if (has_readinto) {
+            if (readinto[0] != MP_OBJ_NULL) {
                 static const uint8_t zeros[512];
                 mp_obj_t buf_obj = mp_obj_new_bytearray(chunk, zeros);
                 mp_obj_t call[3] = { readinto[0], readinto[1], buf_obj };
@@ -866,10 +896,14 @@ static mp_obj_t prepare_body(mp_obj_t body, uint32_t *body_len, uint32_t *body_k
                 }
                 mp_buffer_info_t cb;
                 mp_get_buffer_raise(buf_obj, &cb, MP_BUFFER_WRITE);
+                if (cb.len < (size_t)n) {
+                    mp_raise_ValueError(MP_ERROR_TEXT("short upload"));
+                }
                 vstr_add_strn(&vstr, (const char *)cb.buf, (size_t)n);
                 got += (size_t)n;
             } else {
-                mp_obj_t call[2] = { read[0], read[1] };
+                mp_obj_t n_obj = mp_obj_new_int_from_uint(chunk);
+                mp_obj_t call[3] = { read[0], read[1], n_obj };
                 mp_obj_t res = mp_call_method_n_kw(1, 0, call);
                 if (!mp_obj_is_str_or_bytes(res)) {
                     mp_raise_TypeError(MP_ERROR_TEXT("read must return bytes"));
@@ -888,8 +922,6 @@ static mp_obj_t prepare_body(mp_obj_t body, uint32_t *body_len, uint32_t *body_k
         vstr_clear(&vstr);
         nlr_jump(nlr.ret_val);
     }
-    *body_len = (uint32_t)length;
-    *body_kind = 2;
     return mp_obj_new_bytes_from_vstr(&vstr);
 }
 
@@ -989,27 +1021,96 @@ static mp_obj_t znh_request(size_t n_args, const mp_obj_t *pos_args, mp_map_t *k
 
     uint32_t body_len = 0;
     uint32_t body_kind = 0;
-    mp_obj_t body_obj = prepare_body(args[ARG_body].u_obj, &body_len, &body_kind);
+    mp_obj_t body_obj = MP_OBJ_NULL;
+    bool is_writer = false;
+    mp_obj_t body_arg = args[ARG_body].u_obj;
+    if (body_arg != mp_const_none) {
+        if (mp_obj_is_str(body_arg)) {
+            mp_raise_TypeError(MP_ERROR_TEXT("body must be bytes or a writer"));
+        }
+        mp_buffer_info_t bb;
+        if (mp_get_buffer(body_arg, &bb, MP_BUFFER_READ)) {
+            if (bb.len > ZNH_BODY_MAX) {
+                mp_raise_ValueError(MP_ERROR_TEXT("body too long"));
+            }
+            body_kind = 1;
+            body_len = (uint32_t)bb.len;
+            body_obj = mp_obj_new_bytes(bb.buf, bb.len);
+        } else {
+            // A declared-length upload writer. Its length is not read yet:
+            // validate the head before invoking any guest writer code.
+            is_writer = true;
+            body_kind = 2;
+            body_len = 0;
+        }
+    }
 
+    // Prevalidate with the raw header pointers before any Python callback
+    // (writer .length/readinto/read) can mutate the dict or collect garbage.
     uint8_t head[ZNH_HEAD_MAX];
     int32_t head_len = znx_http_request_head((uint32_t)method_num, scheme, host, host_len, port,
         target, target_len, hdrs, hcount, body_kind, body_len, head, sizeof(head));
     if (head_len < 0) {
-        const char *msg = "request";
-        switch (head_len) {
-            case -1: msg = "port"; break;
-            case -2: msg = "host"; break;
-            case -3: msg = "target"; break;
-            case -4: msg = "body not allowed"; break;
-            case -5: msg = "too many headers"; break;
-            case -6: msg = "header name"; break;
-            case -7: msg = "reserved header"; break;
-            case -8: msg = "header value"; break;
-            case -9: msg = "headers too long"; break;
-            case -10: msg = "header text"; break;
-            default: break;
+        raise_head_error(head_len);
+    }
+
+    // Copy the validated header names and values into bounded C-owned storage.
+    // The serialized head fits ZNH_HEAD_MAX, so their total fits it too.
+    znh_header_t chdrs[ZNH_HEADERS_MAX];
+    memset(chdrs, 0, sizeof(chdrs));
+    uint8_t hcopy[ZNH_HEAD_MAX];
+    size_t hoff = 0;
+    for (uint32_t i = 0; i < hcount; ++i) {
+        size_t nl = hdrs[i].name_len;
+        size_t vl = hdrs[i].value_len;
+        if (nl + vl > sizeof(hcopy) - hoff) {
+            raise_head_error(-9);
         }
-        mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("%s"), msg);
+        if (nl > 0) {
+            memcpy(hcopy + hoff, hdrs[i].name, nl);
+        }
+        chdrs[i].name = hcopy + hoff;
+        chdrs[i].name_len = (uint32_t)nl;
+        hoff += nl;
+        if (vl > 0) {
+            memcpy(hcopy + hoff, hdrs[i].value, vl);
+        }
+        chdrs[i].value = hcopy + hoff;
+        chdrs[i].value_len = (uint32_t)vl;
+        hoff += vl;
+    }
+
+    mp_obj_t readinto[2] = { MP_OBJ_NULL, MP_OBJ_NULL };
+    mp_obj_t read[2] = { MP_OBJ_NULL, MP_OBJ_NULL };
+    if (is_writer) {
+        mp_obj_t ld[2] = { MP_OBJ_NULL, MP_OBJ_NULL };
+        mp_load_method_maybe(body_arg, MP_QSTR_length, ld);
+        if (ld[0] == MP_OBJ_NULL || ld[1] != MP_OBJ_NULL) {
+            mp_raise_TypeError(MP_ERROR_TEXT("body must be bytes or a writer with length"));
+        }
+        mp_int_t length = mp_obj_get_int(ld[0]);
+        if (length < 0 || length > (mp_int_t)ZNH_BODY_MAX) {
+            mp_raise_ValueError(MP_ERROR_TEXT("body length"));
+        }
+        body_kind = 2;
+        body_len = (uint32_t)length;
+    }
+
+    // Serialize with the C-owned header copy. No Python callback runs between
+    // the copy and this call, and the actual body length is known now.
+    head_len = znx_http_request_head((uint32_t)method_num, scheme, host, host_len, port,
+        target, target_len, chdrs, hcount, body_kind, body_len, head, sizeof(head));
+    if (head_len < 0) {
+        raise_head_error(head_len);
+    }
+
+    if (is_writer) {
+        mp_load_method_maybe(body_arg, MP_QSTR_readinto, readinto);
+        mp_load_method_maybe(body_arg, MP_QSTR_read, read);
+        if (readinto[0] == MP_OBJ_NULL && read[0] == MP_OBJ_NULL) {
+            mp_raise_TypeError(MP_ERROR_TEXT("writer needs readinto or read"));
+        }
+        body_obj = drain_upload_writer(readinto, read, body_len);
     }
 
     znh_request_t *r = mp_obj_malloc_with_finaliser(znh_request_t, &znh_request_type);
@@ -1032,12 +1133,16 @@ static mp_obj_t znh_request(size_t n_args, const mp_obj_t *pos_args, mp_map_t *k
     r->phase = PH_CONNECT;
 
     int32_t parser = znx_http_parser_new((uint32_t)method_num);
-    if (parser < 0) {
+    if (parser < 0 || (uint32_t)parser >= ZNH_RESPONSE_SLOTS) {
+        if (parser >= 0) {
+            znx_http_parser_free((uint32_t)parser);
+        }
         r->closed = true;
         release_request(r);
         raise_errno(MP_ENOMEM);
     }
     r->parser = (int16_t)parser;
+    parser_owners[(uint32_t)parser] = r;
 
     zn_identity_t id;
     memset(&id, 0, sizeof(id));

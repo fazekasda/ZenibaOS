@@ -61,7 +61,9 @@
 // Caller duties of the runtime:
 //  - znh_bind() once at boot. NULL unbinds; request() then raises ENODEV.
 //  - znh_owner_stopped() beside zo_stop_slot() and znh_shutdown() before a
-//    soft reset forward to the service as for znet_socket.h.
+//    soft reset forward to the service as for znet_socket.h. Owner stop,
+//    shutdown and znh_reset() also release the stopped owner's (or every)
+//    Rust parser slot and invalidate the Request objects that held it.
 //  - ZNET_WITH_HTTP adds ZNH_MODULE_ENTRIES to the znet module table. No
 //    image defines it yet; the host test does. The default image and V1
 //    candidate carry neither this file nor its Rust FFI.

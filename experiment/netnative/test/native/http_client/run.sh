@@ -40,6 +40,10 @@ mutants=(
   "znet_http_client.c|close_delimited|s/znx_http_parser_eof((uint32_t)r->parser, clean)/znx_http_parser_eof((uint32_t)r->parser, 0)/"
   "znet_http_client.c|partial_upload_writer|s/^    r->body_len = body_len;$/    r->body_len = 0;/"
   "request.rs|headers_validation|s/^            check_name(name)?;$/            let _ = name;/"
+  "znet_http_client.c|upload_writer_errors|s/if (cb.len < (size_t)n)/if (0)/"
+  "znet_http_client.c|plain_get|s/chdrs\[i\].value_len = (uint32_t)vl;/chdrs[i].value_len = 0;/"
+  "znet_http_client.c|head_then_bad_body_same_packet|s/^    if (!r->head_ready) {$/    if (1) {/"
+  "znet_http_client.c|http_reset_releases_parsers|s/^static void release_all_requests(void) {$/static void release_all_requests(void) { return;/"
 )
 
 mkdir -p "$work"
