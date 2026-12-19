@@ -464,9 +464,9 @@ static MP_DEFINE_CONST_FUN_OBJ_1(radio_release_obj, radio_release);
 
 static mp_obj_t radio_clients(mp_obj_t self_in) {
     const znr_service_t *svc;
-    (void)holder_self(self_in, &svc);
+    radio_t *self = holder_self(self_in, &svc);
     uint8_t macs[ZNR_CLIENTS_MAX][6];
-    int n = svc->clients(service_ctx, macs, ZNR_CLIENTS_MAX);
+    int n = svc->clients(service_ctx, &self->grant, macs, ZNR_CLIENTS_MAX);
     if (n < 0) {
         raise_rc(n);
     }

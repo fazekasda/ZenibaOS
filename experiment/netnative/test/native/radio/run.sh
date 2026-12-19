@@ -43,15 +43,17 @@ mutants=(
   'mode.rs|never_open_on_failure|s/&& report\.protected == protected\n//'
   'mode.rs|failed_cleanup_reboots|s/\(Step::Stop, Event::Stopped\(ok\)\) => \{\n                if !ok \{/(Step::Stop, Event::Stopped(ok)) => {\n                if false \&\& !ok {/'
   'mode.rs|owner_stop_behind_stalled_scan|s/Kind::Release\(_\) \| Kind::Forced => self\.advance\(now\),/Kind::Release(_) | Kind::Forced => self.abort(Abort::ScanStalled),/'
+  'radio_bridge.rs|stale_clients_authorization|s/        if !w.live\(g\) \{\n            return E_PERM;\n        \}\n        let l = w.mode.link\(\);/        let l = w.mode.link();/'
+  'mode.rs|never_open_on_failure|s/\n                    && report.dhcp_ap_only//'
   'claim.rs|takeover_rules|s/if disruptive && !held\.grant\.takeover \{/if false {/'
 )
 
 mkdir -p "$work"
 
-rules() { # output dir, directory with the Rust sources
+rules() { # output dir, directory with the Rust sources, bridge file
   rm -rf "$1"
   mkdir -p "$1/net"
-  cp "$here/radio_bridge.rs" "$1/"
+  cp "${3:-$here/radio_bridge.rs}" "$1/radio_bridge.rs"
   for f in abi claim handles mode scan station; do cp "$2/$f.rs" "$1/net/"; done
   chmod -R u+w "$1"
   rustc --edition 2024 --crate-type staticlib -C panic=abort -O \
@@ -96,7 +98,14 @@ for m in $(seq 1 "${#mutants[@]}"); do
   IFS='|' read -r file expect edit <<< "${mutants[m-1]}"
   lib=$work/rules/libradio.a
   runtime_copy "$work/mutant$m"
-  if [ "$file" = mode.rs ] || [ "$file" = claim.rs ]; then
+  if [ "$file" = radio_bridge.rs ]; then
+    cp "$here/radio_bridge.rs" "$work/bridge$m.rs"
+    chmod u+w "$work/bridge$m.rs"
+    perl -0pi -e "$edit" "$work/bridge$m.rs"
+    if cmp -s "$here/radio_bridge.rs" "$work/bridge$m.rs"; then echo "FAIL mutant $m did not apply"; status=1; continue; fi
+    rules "$work/rules$m" "$rs" "$work/bridge$m.rs"
+    lib=$work/rules$m/libradio.a
+  elif [ "$file" = mode.rs ] || [ "$file" = claim.rs ]; then
     mkdir -p "$work/rs$m"
     cp "$rs"/*.rs "$work/rs$m/"
     chmod -R u+w "$work/rs$m"

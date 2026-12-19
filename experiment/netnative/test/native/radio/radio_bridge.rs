@@ -100,6 +100,7 @@ pub struct ZCaps {
 enum ApFault {
     None,
     DhcpBind,
+    DhcpNotApOnly,
     OpenInstead,
     KeyedInstead,
     BothBits,
@@ -421,6 +422,7 @@ impl World {
                 match self.ap_fault {
                     ApFault::None => {}
                     ApFault::DhcpBind => report.dhcp_status = -98,
+                    ApFault::DhcpNotApOnly => report.dhcp_ap_only = false,
                     ApFault::OpenInstead => report.protected = false,
                     ApFault::KeyedInstead => report.protected = true,
                     ApFault::BothBits => report.interfaces.station = true,
@@ -618,8 +620,14 @@ pub unsafe extern "C" fn zrb_configure(g: *const ZGrant, c: *const ZConfig) -> i
 /// # Safety
 /// `macs` holds `cap` entries.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn zrb_clients(macs: *mut [u8; 6], cap: u32) -> i32 {
+pub unsafe extern "C" fn zrb_clients(g: *const ZGrant, macs: *mut [u8; 6], cap: u32) -> i32 {
+    let g = unsafe { &*g };
     with(|w| {
+        // The grant is checked against the live claim in the same step that
+        // reads the clients.
+        if !w.live(g) {
+            return E_PERM;
+        }
         let l = w.mode.link();
         if l.mode != LINK_MODE_HOTSPOT || l.phase != LINK_PHASE_UP {
             return 0;
@@ -772,6 +780,7 @@ pub extern "C" fn zrb_set(knob: u32, value: u32) {
                 3 => ApFault::KeyedInstead,
                 4 => ApFault::BothBits,
                 5 => ApFault::Driver,
+                6 => ApFault::DhcpNotApOnly,
                 _ => ApFault::Pending,
             }
         }

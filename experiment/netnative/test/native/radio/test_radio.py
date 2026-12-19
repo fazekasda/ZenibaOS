@@ -20,7 +20,7 @@ IO, BUSY_ERR = -7, -4
 # zt.set() knobs
 TRAFFIC, TRIAL, WRITING, SAVED, STALL, STOPFAIL, RESERVE, CLIENTS, JOIN, APFAULT, SCANBUSY = range(11)
 J_UP, J_PENDING, J_AUTH, J_NOTFOUND = range(4)
-A_NONE, A_DHCP, A_OPEN, A_KEYED, A_BOTH, A_DRIVER, A_PENDING = range(7)
+A_NONE, A_DHCP, A_OPEN, A_KEYED, A_BOTH, A_DRIVER, A_NOTAPONLY, A_PENDING = range(8)
 SECRET = "zn-secret-pass-77"
 AP = b"zn-test-ap"
 
@@ -193,8 +193,10 @@ def case_claim_rules():
     oserr(EBUSY, lambda: fg2.run(lambda: znet.claim_radio()))
     wk.r("release")
     r4 = fg.claim()
-    oserr(EPERM, lambda: fg.run(r.release))
-    oserr(EPERM, lambda: fg.run(r.off))
+    # The old object of the same slot and generation refuses every call.
+    for name, args in (("release", ()), ("off", ()), ("hotspot", (b"zn-x",)), ("connect", ()),
+                       ("configure", (None, "YY"))):
+        oserr(EPERM, lambda: fg.run(lambda: getattr(r, name)(*args)))
     eq(zt.holder()[2], r4 and zt.holder()[2], "new grant intact")
     # A new generation of the slot is another owner.
     g2 = Owner(FG, 2)
@@ -237,6 +239,40 @@ def case_argument_rules():
     eq(info()["ssid"], b"zn-str", "str ssid")
 
 
+def case_stale_clients_authorization():
+    clean()
+    zt.set(CLIENTS, 3)
+    old, new = Owner(FG), Owner(WK)
+    old.claim()
+    stale = old.radio
+    old.r("release")
+    new.claim(True)
+    new.r("hotspot", AP)
+    eq(len(new.r("clients")), 3, "the holder sees its clients")
+    # The former owner keeps the object while another instance runs an AP.
+    oserr(EPERM, old.run, stale.clients)
+    # The same instance claims again: the old object is stale, the new one not.
+    new.r("release")
+    again = Owner(WK)
+    again.claim(True)
+    again.r("hotspot", AP)
+    oserr(EPERM, new.run, stale.clients)
+    fresh_old = Owner(FG)
+    oserr(EBUSY, fresh_old.run, lambda: znet.claim_radio())
+    again.r("release")
+    old.claim()
+    old.r("hotspot", AP)
+    oserr(EPERM, old.run, stale.clients)
+    eq(len(old.r("clients")), 3, "the new grant works")
+    # The same slot and generation after release: the object of the released grant.
+    keep = old.radio
+    old.r("release")
+    oserr(EPERM, old.run, keep.clients)
+    old.claim()
+    oserr(EPERM, old.run, keep.clients)
+    eq(old.r("clients"), [], "no clients without an access point")
+
+
 def case_hotspot_open_and_protected():
     clean()
     o = Owner(FG)
@@ -262,7 +298,7 @@ def case_hotspot_open_and_protected():
 
 
 def case_never_open_on_failure():
-    for fault in (A_DHCP, A_OPEN, A_BOTH, A_DRIVER, A_PENDING):
+    for fault in (A_DHCP, A_NOTAPONLY, A_OPEN, A_BOTH, A_DRIVER, A_PENDING):
         clean()
         zt.set(APFAULT, fault)
         o = Owner(FG)
@@ -712,6 +748,7 @@ CASES = [
     case_no_service,
     case_claim_rules,
     case_argument_rules,
+    case_stale_clients_authorization,
     case_hotspot_open_and_protected,
     case_never_open_on_failure,
     case_takeover_rules,

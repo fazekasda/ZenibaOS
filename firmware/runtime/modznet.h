@@ -32,6 +32,9 @@
 //   No allocation, no guest code, only the zno_port_lock() critical section
 //   and zo_signal(). Either core may call it.
 //
+// With the radio binding built in (ZNET_WITH_RADIO), znr_publish_link() in
+// znet_radio.h is the only caller of znb_publish(); see there.
+//
 // Caller duties of the runtime: call znb_reset() wherever zno_reset() runs.
 // Before that, a published state of an earlier VM would be delivered again.
 //

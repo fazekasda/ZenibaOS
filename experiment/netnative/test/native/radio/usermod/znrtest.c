@@ -21,7 +21,7 @@ int zrb_claim(uint8_t slot, uint32_t generation, int takeover, znr_grant_t *out,
 int zrb_release(const znr_grant_t *g);
 int zrb_switch(const znr_grant_t *g, const znr_target_t *t);
 int zrb_configure(const znr_grant_t *g, const znr_config_t *c);
-int zrb_clients(uint8_t (*macs)[6], uint32_t cap);
+int zrb_clients(const znr_grant_t *g, uint8_t (*macs)[6], uint32_t cap);
 void zrb_capabilities(znr_caps_t *out);
 int zrb_holder(znr_grant_t *out);
 void zrb_owner_stopped(uint8_t slot, uint32_t generation);
@@ -51,9 +51,9 @@ static int s_configure(void *c, const znr_grant_t *g, const znr_config_t *cfg) {
     (void)c;
     return zrb_configure(g, cfg);
 }
-static int s_clients(void *c, uint8_t macs[][6], uint32_t cap) {
+static int s_clients(void *c, const znr_grant_t *g, uint8_t macs[][6], uint32_t cap) {
     (void)c;
-    return zrb_clients(macs, cap);
+    return zrb_clients(g, macs, cap);
 }
 static void s_caps(void *c, znr_caps_t *out) {
     (void)c;

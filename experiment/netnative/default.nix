@@ -1202,7 +1202,7 @@ let
           > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 19
+        test "$(grep -c '^ok   ' test-log)" -eq 21
         for b in sanitized plain; do
           grep -qx "ok   build $b (status 0)" test-log
         done
@@ -1452,7 +1452,7 @@ let
       cat test-log
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
-      for c in info_and_capabilities no_service claim_rules argument_rules hotspot_open_and_protected \
+      for c in info_and_capabilities no_service claim_rules argument_rules stale_clients_authorization hotspot_open_and_protected \
         never_open_on_failure takeover_rules station_connect_and_fresh_address \
         ordered_transitions_and_events stalled_scan owner_stop_behind_stalled_scan \
         clean_release_rejoins_saved owner_stop_and_crash failed_cleanup_reboots system_priority \
@@ -1567,6 +1567,11 @@ let
         arm-none-eabi-nm ${image}/zenibaos-netnative.elf > base
         if grep -qE " (zno|znl|znb|znet)_" base; then say "FAIL default image has network symbols"; exit 1; fi
         say "ok   default netnative image has no zno_, znl_, znb_ or znet_ symbol"
+        # N52: znet_radio.c is compiled and linked with the board flags, but
+        # nothing references it before N45, so the linker drops it and the ELF
+        # holds no znr_ symbol. This proves it compiles, not that it is in the image.
+        if grep -qE " [TtRrDdBb] znr_" syms; then say "FAIL znr_ symbol linked before N45"; exit 1; fi
+        say "ok   znr_ binding compiled and dropped by the linker"
         say "netnative port lock link: ok"
         mkdir "$out"
         cp test-log "$out/"

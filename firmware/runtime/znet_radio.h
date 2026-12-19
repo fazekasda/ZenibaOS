@@ -36,8 +36,11 @@
 //
 // Caller duties:
 //  - znr_bind() once at boot. NULL unbinds.
-//  - The service publishes every link change through znr_publish_link(),
-//    never znb_publish() directly, so info() and the events agree.
+//  - znr_publish_link() is the only publisher of link snapshots while this
+//    binding is built in (ZNET_WITH_RADIO). The service never calls
+//    znb_publish() itself: a direct call would update the watches but not
+//    info(), and they would disagree.
+
 //  - znr_owner_stopped() for every Stop of an instance beside zo_stop_slot(),
 //    znr_force_stop() for shutdown, Sleep, USB handoff and recovery,
 //    znr_reset() where znb_reset() runs.
@@ -136,8 +139,10 @@ typedef struct {
     // Accepts or refuses one switch. Completion is published.
     int (*switch_to)(void *ctx, const znr_grant_t *grant, const znr_target_t *target);
     int (*configure)(void *ctx, const znr_grant_t *grant, const znr_config_t *config);
-    // Associated MACs, at most cap; the count.
-    int (*clients)(void *ctx, uint8_t macs[][6], uint32_t cap);
+    // Associated MACs, at most cap; the count. The service validates the whole
+    // grant against its live claim, in the same step that reads the clients:
+    // a released or replaced grant gets ZNR_E_PERM and no MAC.
+    int (*clients)(void *ctx, const znr_grant_t *grant, uint8_t macs[][6], uint32_t cap);
     void (*capabilities)(void *ctx, znr_caps_t *out);
     // The live grant, or 0 if none, for Settings to show and stop its owner.
     int (*holder)(void *ctx, znr_grant_t *out);
