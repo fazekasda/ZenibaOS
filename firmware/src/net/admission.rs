@@ -57,14 +57,42 @@
 //! priority. FIN_WAIT_1 and FIN_WAIT_2 are never recycled. TIME_WAIT leaves
 //! on its own after 2 * `TCP_MSL`.
 //!
-//! So only closing PCBs that lwIP does not recycle (`Census::held`) may
-//! consume reserved capacity. Core 0 counts them and calls `reconcile` before
+//! So only closing PCBs that lwIP does not recycle may consume reserved
+//! capacity. Core 0 counts them per pot and calls `reconcile` before
 //! admissions, from the same timer that drives the lwIP slow timer, and in
-//! the two lifecycle paths below. A recyclable PCB (`Census::recyclable`) is
-//! reported by `recyclable` only: a new allocation reclaims it. The census
-//! sets the count in both directions, so a PCB lwIP holds that this table did
-//! not see is counted too. When it lowers the count it drops legacy closing
-//! PCBs before other ones, which keeps normal admission cautious.
+//! the lifecycle paths below.
+//!
+//! - **Pots.** A closing legacy PCB holds a legacy place and any other closing
+//!   PCB a system place, so the census is per pot (`Census::legacy`,
+//!   `Census::other`). A single total cannot tell which reserve a surviving
+//!   PCB belongs to: with two live legacy transfers, one closing legacy PCB
+//!   and one closing durable PCB, the durable one may retire to TIME_WAIT
+//!   first, and a total of one would charge it to the wrong reserve. The
+//!   binding keeps a small table of its closing PCBs on core 0, each with its
+//!   pot and its four-tuple, written when it calls `begin_close`. The census
+//!   scans lwIP's lists and counts a PCB only if a table row matches it, so a
+//!   reused PCB address is not mistaken for the old one. A closing PCB with no
+//!   row counts as other.
+//! - **Held.** A PCB counts as held if it is in FIN_WAIT_1 or FIN_WAIT_2, or if
+//!   `tcp_close` could not send its FIN and set `TF_CLOSEPEND`: such a PCB is
+//!   still ESTABLISHED or CLOSE_WAIT in the active list, owned by no entry,
+//!   and `tcp_alloc` only retries its FIN (`tcp_handle_closepend`), it does
+//!   not free it. It becomes recyclable only once the FIN went out (LAST_ACK
+//!   or FIN_WAIT).
+//! - **Recyclable.** TIME_WAIT, LAST_ACK and CLOSING PCBs. They are reported
+//!   by `recyclable` only: a new allocation reclaims them.
+//! - **Both directions.** The census sets each pot exactly, so a PCB lwIP
+//!   holds that this table did not see is counted too, and a PCB lwIP freed
+//!   silently stops counting.
+//! - **Ordering.** The census and every `closed` call run on core 0 under the
+//!   lwIP lock, so they never interleave. Process every callback that shows a
+//!   PCB gone, and remove its row, before the pass that takes the census, and
+//!   take the census and call `reconcile` in the same critical section. After
+//!   a census, do not call `closed` for a PCB that census already left out:
+//!   the count would drop twice. A callback that frees a counted PCB after
+//!   the census may call `closed` once. The census is the authority, `closed`
+//!   only keeps the count current between censuses. TIME_WAIT frees give no
+//!   callback at all, which is why the census exists.
 //!
 //! # Memory held per peer
 //!
@@ -171,7 +199,9 @@
 //! 6. One of the pending admission routes, with a fifth durable client, four
 //!    stalled readers and a SYN burst.
 //! 7. `reconcile` fed by a census of `tcp_tw_pcbs` and the active list through
-//!    100 close cycles, and the interface and VM reset paths.
+//!    100 close cycles with per-pot rows (legacy and other, four-tuple
+//!    checked), TF_CLOSEPEND PCBs counted as held, and the interface and VM
+//!    reset paths.
 //! 8. The measured heap and segment peaks, replacing the host figures here.
 //!
 //! # Slow peers
@@ -311,14 +341,18 @@ impl Refusal {
 }
 
 /// The closing PCBs lwIP holds, counted by the caller on core 0 from
-/// `tcp_active_pcbs` and `tcp_tw_pcbs`, for PCBs no entry owns.
+/// `tcp_active_pcbs` and `tcp_tw_pcbs`, for PCBs no entry owns. See "Closing
+/// PCBs and recycling" for what counts as held and the ordering rules.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Census {
-    /// Closing PCBs lwIP does not recycle for a new allocation: FIN_WAIT_1
-    /// and FIN_WAIT_2.
-    pub held: u16,
-    /// Closing PCBs a new allocation reclaims: TIME_WAIT, LAST_ACK and
-    /// CLOSING.
+    /// Held closing PCBs that were legacy transfers: they keep a place in the
+    /// legacy reserve.
+    pub legacy: u16,
+    /// Held closing PCBs of any other class, and closing PCBs with no row in
+    /// the binding's table: counted with system use.
+    pub other: u16,
+    /// Closing PCBs a new allocation reclaims (TIME_WAIT, LAST_ACK,
+    /// CLOSING), of any pot.
     pub recyclable: u16,
 }
 
@@ -376,6 +410,11 @@ pub struct Config {
     pub ooseq_legacy: u16,
     /// `TCP_OOSEQ_PBUFS_LIMIT` of every other PCB.
     pub ooseq_guest: u16,
+    /// Pbufs one system PCB may hold. Zero while no system user receives
+    /// data on TCP: DHCP, DNS, mDNS and SNTP use UDP, the legacy TLS
+    /// clients are legacy PCBs, and a closing PCB frees its queued data in
+    /// `tcp_pcb_purge`.
+    pub system_pbufs: u16,
     /// Unacknowledged transmit bytes per durable or transient peer.
     pub tx_unacked_peer: u32,
     /// Unacknowledged transmit bytes over all durable and transient peers.
@@ -428,6 +467,7 @@ impl Config {
         transient_table_pbufs: 2,
         ooseq_legacy: 2,
         ooseq_guest: 0,
+        system_pbufs: 0,
         tx_unacked_peer: 1024,
         tx_unacked_total: 4096,
         pending_ms: 5_000,
@@ -446,7 +486,7 @@ impl Config {
             Class::Legacy => of(self.legacy_table_pbufs, self.ooseq_legacy),
             Class::Durable => of(self.durable_table_pbufs, self.ooseq_guest),
             Class::Transient => of(self.transient_table_pbufs, self.ooseq_guest),
-            Class::System => 0,
+            Class::System => u32::from(self.system_pbufs),
         }
     }
 
@@ -460,6 +500,7 @@ impl Config {
         u32::from(self.legacy_reserve) * self.charge(Class::Legacy)
             + u32::from(self.durable_max) * self.charge(Class::Durable)
             + u32::from(self.transient_max) * self.charge(Class::Transient)
+            + u32::from(self.system_reserve) * self.charge(Class::System)
             + u32::from(self.pending_max) * self.pending_charge()
     }
 
@@ -699,7 +740,7 @@ impl<const N: usize> Admission<N> {
 
     /// PCBs shutting down that still hold lwIP storage.
     pub fn closing(&self) -> u16 {
-        self.closing_legacy + self.closing_other
+        self.closing_legacy.saturating_add(self.closing_other)
     }
 
     /// Closing PCBs the last census found that a new allocation reclaims.
@@ -708,20 +749,12 @@ impl<const N: usize> Admission<N> {
         self.recyclable
     }
 
-    /// Set the closing count from a census of what lwIP holds. A PCB lwIP
+    /// Set both closing pots from a census of what lwIP holds. A PCB lwIP
     /// freed without a callback stops counting, and a PCB this table did not
-    /// see counts as other. When the count falls, legacy PCBs are dropped
-    /// before other ones.
+    /// see counts as other.
     pub fn reconcile(&mut self, census: Census) {
-        let total = self.closing();
-        if census.held >= total {
-            self.closing_other += census.held - total;
-        } else {
-            let drop = total - census.held;
-            let legacy = drop.min(self.closing_legacy);
-            self.closing_legacy -= legacy;
-            self.closing_other -= drop - legacy;
-        }
+        self.closing_legacy = census.legacy;
+        self.closing_other = census.other;
         self.recyclable = census.recyclable;
     }
 
@@ -742,7 +775,8 @@ impl<const N: usize> Admission<N> {
 
     /// Unacknowledged transmit bytes over all entries.
     pub fn unacked_total(&self) -> u32 {
-        self.live().map(|slot| slot.unacked).sum()
+        self.live()
+            .fold(0u32, |sum, slot| sum.saturating_add(slot.unacked))
     }
 
     /// Entries of `owner` that count toward the owner caps.
@@ -815,15 +849,18 @@ impl<const N: usize> Admission<N> {
         let cfg = &self.config;
         let count = |c| self.count_class(c);
         let add = |c| u16::from(phase == Some(Phase::Live(c)));
-        let legacy = (count(Class::Legacy) + add(Class::Legacy) + self.closing_legacy)
-            .max(cfg.legacy_reserve);
-        let system = (count(Class::System) + self.closing_other + add(Class::System))
-            .max(cfg.system_reserve);
+        let sum = |class, extra: u16, closing: u16| {
+            (u32::from(count(class)) + u32::from(extra) + u32::from(closing))
+        };
+        let legacy = sum(Class::Legacy, add(Class::Legacy), self.closing_legacy)
+            .max(u32::from(cfg.legacy_reserve));
+        let system = sum(Class::System, add(Class::System), self.closing_other)
+            .max(u32::from(cfg.system_reserve));
         u32::from(self.count_pending() + u16::from(phase == Some(Phase::Pending)))
             + u32::from(count(Class::Durable) + add(Class::Durable))
             + u32::from(count(Class::Transient) + add(Class::Transient))
-            + u32::from(legacy)
-            + u32::from(system)
+            + legacy
+            + system
     }
 
     /// Admit a connection that lwIP is about to allocate for an incoming SYN.
@@ -1016,12 +1053,12 @@ impl<const N: usize> Admission<N> {
 
     /// Start a new VM epoch with an empty table. The caller has aborted or
     /// closed every PCB, takes `census` after that and passes an epoch no
-    /// identity still carries. PCBs still closing stay counted, as other.
+    /// identity still carries. PCBs still closing stay counted, in their pots.
     pub fn reset(&mut self, vm_epoch: u32, census: Census) -> Result<(), Refusal> {
         self.handles.reset(vm_epoch).map_err(refusal)?;
         self.slots = [None; N];
-        self.closing_legacy = 0;
-        self.closing_other = census.held;
+        self.closing_legacy = census.legacy;
+        self.closing_other = census.other;
         self.recyclable = census.recyclable;
         Ok(())
     }
@@ -1665,8 +1702,12 @@ mod tests {
 
     // ---- closing counts against what lwIP holds ----
 
-    fn census(held: u16, recyclable: u16) -> Census {
-        Census { held, recyclable }
+    fn census(legacy: u16, other: u16, recyclable: u16) -> Census {
+        Census {
+            legacy,
+            other,
+            recyclable,
+        }
     }
 
     /// A close that lwIP finishes in TIME_WAIT and later recycles silently.
@@ -1685,7 +1726,7 @@ mod tests {
         assert_eq!(adm.closing(), 3);
         assert_eq!(adm.committed(), 2 + 3);
         // lwIP holds those PCBs in TIME_WAIT: a new allocation reclaims them.
-        adm.reconcile(census(0, 3));
+        adm.reconcile(census(0, 0, 3));
         assert_eq!(adm.closing(), 0);
         assert_eq!(adm.recyclable(), 3);
         assert_eq!(adm.committed(), 3);
@@ -1709,7 +1750,7 @@ mod tests {
             }
             // Every 11th cycle lwIP has recycled what it held.
             if cycle % 11 == 10 {
-                adm.reconcile(census(0, adm.closing()));
+                adm.reconcile(census(0, 0, adm.closing()));
             }
             invariants(&adm);
             // The reserves are intact whatever the closing count.
@@ -1721,7 +1762,7 @@ mod tests {
         }
         // The count is bounded by the pool, and each census frees it.
         assert!(adm.closing() <= 10);
-        adm.reconcile(census(0, 0));
+        adm.reconcile(census(0, 0, 0));
         assert_eq!(adm.closing(), 0);
         peer(&mut adm, A, Class::Durable).unwrap();
         // Some cycles hit the full pool between censuses: that is the
@@ -1732,31 +1773,194 @@ mod tests {
     #[test]
     fn a_census_also_counts_pcbs_the_table_never_saw() {
         let mut adm = table();
-        adm.reconcile(census(2, 0));
+        adm.reconcile(census(0, 2, 0));
         assert_eq!(adm.closing(), 2);
         assert_eq!(adm.committed(), 2 + 2);
         // The same census again changes nothing.
-        adm.reconcile(census(2, 0));
+        adm.reconcile(census(0, 2, 0));
         assert_eq!(adm.closing(), 2);
     }
 
     #[test]
-    fn a_census_that_lowers_the_count_drops_legacy_closing_first() {
+    fn a_census_sets_each_pot_and_never_underflows_a_closed_call() {
         let mut adm = table();
         let legacy = adm.admit(Class::Legacy, WORKER, EPOCH, T).unwrap();
         assert_eq!(adm.begin_close(legacy.identity), Ok(Closing::Legacy));
         close_one(&mut adm, A);
         close_one(&mut adm, A);
         assert_eq!((adm.closing_legacy, adm.closing_other), (1, 2));
-        adm.reconcile(census(2, 0));
+        adm.reconcile(census(0, 2, 1));
         assert_eq!((adm.closing_legacy, adm.closing_other), (0, 2));
-        adm.reconcile(census(1, 1));
-        assert_eq!((adm.closing_legacy, adm.closing_other), (0, 1));
+        adm.reconcile(census(1, 0, 1));
+        assert_eq!((adm.closing_legacy, adm.closing_other), (1, 0));
         assert_eq!(adm.recyclable(), 1);
-        // A pot already at zero is not underflowed.
-        assert_eq!(adm.closed(Closing::Legacy), Err(Refusal::Invalid));
-        assert_eq!(adm.closed(Closing::Other), Ok(()));
         assert_eq!(adm.closed(Closing::Other), Err(Refusal::Invalid));
+        assert_eq!(adm.closed(Closing::Legacy), Ok(()));
+        assert_eq!(adm.closed(Closing::Legacy), Err(Refusal::Invalid));
+    }
+
+    /// Two live legacy transfers, one closing legacy PCB and one closing
+    /// durable PCB. The system reserve must stay available whichever PCB
+    /// retires to TIME_WAIT first.
+    fn two_legacy_one_closing_each(adm: &mut Admission<10>) -> (Identity, Identity) {
+        let live = adm.admit(Class::Legacy, WORKER, EPOCH, T).unwrap();
+        let ending = adm.admit(Class::Legacy, WORKER, EPOCH, T).unwrap();
+        assert_eq!(adm.begin_close(ending.identity), Ok(Closing::Legacy));
+        // The second legacy place: a new transfer replaces the closing one.
+        let second = adm.admit(Class::Legacy, WORKER, EPOCH, T).unwrap();
+        close_one(adm, A);
+        (live.identity, second.identity)
+    }
+
+    #[test]
+    fn durable_retiring_first_keeps_the_system_reserve_available() {
+        let mut adm = table();
+        two_legacy_one_closing_each(&mut adm);
+        assert_eq!((adm.closing_legacy, adm.closing_other), (1, 1));
+        // 2 live legacy + 1 closing legacy = 3, system pot 1: 4 committed.
+        assert_eq!(adm.committed(), 4);
+        // The closing durable PCB goes to TIME_WAIT and is recycled; the
+        // legacy one is still in FIN_WAIT_2.
+        adm.reconcile(census(1, 0, 1));
+        assert_eq!((adm.closing_legacy, adm.closing_other), (1, 0));
+        assert_eq!(adm.committed(), 4);
+        // The system reserve is whole: admit it, and fill the rest.
+        let system = adm.admit(Class::System, WORKER, EPOCH, T).unwrap();
+        assert_eq!(adm.committed(), 4);
+        for owner in [A, A, B, B] {
+            peer(&mut adm, owner, Class::Durable).unwrap();
+        }
+        peer(&mut adm, WORKER, Class::Transient).unwrap();
+        adm.admit_pending(A, EPOCH, T).unwrap();
+        assert_eq!(adm.committed(), 10);
+        assert!(adm.handles.check(system.identity).is_ok());
+        invariants(&adm);
+    }
+
+    #[test]
+    fn legacy_retiring_first_keeps_the_legacy_place_of_the_live_transfers() {
+        let mut adm = table();
+        two_legacy_one_closing_each(&mut adm);
+        // Opposite order: the legacy PCB retires, the durable one is still
+        // in FIN_WAIT_1.
+        adm.reconcile(census(0, 1, 1));
+        assert_eq!((adm.closing_legacy, adm.closing_other), (0, 1));
+        assert_eq!(adm.committed(), 3);
+        // The system reserve holds the closing durable PCB's place, so a
+        // system entry still fits within the same commitment.
+        adm.admit(Class::System, WORKER, EPOCH, T).unwrap();
+        assert_eq!(adm.committed(), 4);
+        // Then the durable PCB retires too: both pots are empty.
+        adm.reconcile(census(0, 0, 2));
+        assert_eq!(adm.closing(), 0);
+        assert_eq!(adm.committed(), 3);
+        invariants(&adm);
+    }
+
+    #[test]
+    fn a_total_of_one_would_have_charged_the_wrong_reserve() {
+        // The review case in numbers: held total 1 is the legacy PCB. Charged
+        // as other it would also fill the system place and leave one fewer
+        // place for normal clients once two other PCBs close later.
+        let mut adm = table();
+        two_legacy_one_closing_each(&mut adm);
+        close_one(&mut adm, B);
+        assert_eq!((adm.closing_legacy, adm.closing_other), (1, 2));
+        adm.reconcile(census(1, 0, 2));
+        assert_eq!((adm.closing_legacy, adm.closing_other), (1, 0));
+        // 3 legacy places, 1 system place.
+        assert_eq!(adm.committed(), 4);
+    }
+
+    #[test]
+    fn a_held_pcb_with_a_pending_fin_counts_until_the_fin_goes_out() {
+        // tcp_close could not send the FIN (TF_CLOSEPEND): the PCB is still
+        // ESTABLISHED or CLOSE_WAIT in the active list, owned by no entry.
+        let mut adm = table();
+        let first = peer(&mut adm, A, Class::Durable).unwrap();
+        let second = adm.admit(Class::Legacy, WORKER, EPOCH, T).unwrap();
+        assert_eq!(adm.begin_close(first.identity), Ok(Closing::Other));
+        assert_eq!(adm.begin_close(second.identity), Ok(Closing::Legacy));
+        // Both are held, nothing is recyclable.
+        adm.reconcile(census(1, 1, 0));
+        assert_eq!(adm.closing(), 2);
+        assert_eq!(adm.recyclable(), 0);
+        // The reserves already hold these places: 1 legacy and 1 system.
+        assert_eq!(adm.committed(), 3);
+        // The FINs go out (FIN_WAIT_1): still held.
+        adm.reconcile(census(1, 1, 0));
+        assert_eq!((adm.closing_legacy, adm.closing_other), (1, 1));
+        // The other PCB reaches LAST_ACK and is recyclable, the legacy one is
+        // FIN_WAIT_2 and stays held.
+        adm.reconcile(census(1, 0, 1));
+        assert_eq!((adm.closing_legacy, adm.closing_other), (1, 0));
+        assert_eq!(adm.recyclable(), 1);
+        // A held PCB beyond the reserve is what takes capacity from clients.
+        adm.reconcile(census(1, 3, 0));
+        assert_eq!(adm.committed(), 2 + 3);
+    }
+
+    #[test]
+    fn a_vm_reset_keeps_each_pot_that_lwip_still_holds() {
+        let mut adm = table();
+        two_legacy_one_closing_each(&mut adm);
+        // After the reset the legacy PCB is still in FIN_WAIT_2 and the
+        // durable one was recycled.
+        adm.reset(8, census(1, 0, 1)).unwrap();
+        assert_eq!((adm.closing_legacy, adm.closing_other), (1, 0));
+        assert_eq!(adm.recyclable(), 1);
+        // Legacy: max(0 + 1, 2) = 2, system: 1.
+        assert_eq!(adm.committed(), 3);
+        let fresh = Owner {
+            vm_epoch: 8,
+            ..WORKER
+        };
+        adm.admit(Class::Legacy, fresh, EPOCH, T).unwrap();
+        adm.admit(Class::Legacy, fresh, EPOCH, T).unwrap();
+        // The second live legacy entry plus the closing one use 3 places.
+        assert_eq!(adm.committed(), 4);
+        adm.reconcile(census(0, 0, 1));
+        assert_eq!(adm.committed(), 3);
+    }
+
+    #[test]
+    fn pot_counts_cannot_overflow_the_sums() {
+        let mut adm = table();
+        adm.reconcile(census(u16::MAX, u16::MAX, u16::MAX));
+        assert_eq!(adm.closing(), u16::MAX);
+        assert_eq!(adm.committed(), 2 * u32::from(u16::MAX));
+        assert_eq!(adm.admit_pending(A, EPOCH, T), Err(Refusal::PoolFull));
+        // Reported transmit bytes of every entry at the maximum.
+        let mut adm = table();
+        let ids: Vec<_> = (0..4)
+            .map(|_| adm.admit(Class::Legacy, WORKER, EPOCH, T))
+            .filter_map(Result::ok)
+            .collect();
+        for grant in &ids {
+            adm.set_unacked(grant.identity, u32::MAX).unwrap();
+        }
+        assert_eq!(adm.unacked_total(), u32::MAX);
+    }
+
+    #[test]
+    fn a_system_pcb_holds_no_pbufs_unless_the_configuration_says_so() {
+        let mut adm = table();
+        adm.admit(Class::System, WORKER, EPOCH, T).unwrap();
+        assert_eq!(adm.pbufs_charged(), 0);
+        let cfg = Config {
+            system_pbufs: 1,
+            ..proven()
+        };
+        assert_eq!(cfg.pbuf_demand(), proven().pbuf_demand() + 1);
+        let mut adm = Admission::<10>::new(cfg, 7).unwrap();
+        adm.admit(Class::System, WORKER, EPOCH, T).unwrap();
+        assert_eq!(adm.pbufs_charged(), 1);
+        // The demand at full caps still has to fit.
+        let big = Config {
+            system_pbufs: 2,
+            ..proven()
+        };
+        assert_eq!(big.check(), Err(ConfigError::PbufCeiling));
     }
 
     #[test]
@@ -1785,7 +1989,7 @@ mod tests {
             Err(Refusal::ClassFull(Class::Durable))
         );
         // lwIP recycled the legacy PCB in TIME_WAIT: its place is free again.
-        adm.reconcile(census(0, 1));
+        adm.reconcile(census(0, 0, 1));
         assert_eq!(adm.committed(), 9);
         adm.admit_pending(B, EPOCH, T).unwrap();
         assert_eq!(adm.committed(), 10);
@@ -1809,28 +2013,11 @@ mod tests {
         // The caller aborted both visited PCBs, which frees them at once. The
         // closing PCB from before is still there until the census says so.
         assert_eq!(adm.closing(), 1);
-        adm.reconcile(census(0, 0));
+        adm.reconcile(census(0, 0, 0));
         assert_eq!(adm.closing(), 0);
         // New admissions use the new epoch only.
         let fresh = adm.admit_pending(A, EPOCH + 1, T).unwrap();
         assert_eq!(fresh.interface_epoch, EPOCH + 1);
-    }
-
-    #[test]
-    fn vm_reset_keeps_the_pcbs_lwip_still_holds() {
-        let mut adm = table();
-        peer(&mut adm, A, Class::Durable).unwrap();
-        let closing = peer(&mut adm, B, Class::Durable).unwrap();
-        adm.begin_close(closing.identity).unwrap();
-        // After the reset two PCBs are still closing in lwIP: one held and
-        // one recyclable. Only the held one counts against the reserves.
-        adm.reset(8, census(1, 1)).unwrap();
-        assert_eq!(adm.closing(), 1);
-        assert_eq!(adm.recyclable(), 1);
-        assert_eq!(adm.committed(), 2 + 0 + 1 - 1 + 1);
-        // Freed by lwIP later: the next census clears it.
-        adm.reconcile(census(0, 0));
-        assert_eq!(adm.closing(), 0);
     }
 
     // ---- rollback and release ----
@@ -2182,9 +2369,12 @@ mod tests {
                 }
                 13 if next() % 3 == 0 => {
                     // lwIP recycled some closing PCBs without telling us.
-                    let held = (next() % (u32::from(adm.closing()) + 1)) as u16;
-                    adm.reconcile(census(held, 0));
-                    closing.truncate(usize::from(held));
+                    let legacy = (next() % (u32::from(adm.closing_legacy) + 1)) as u16;
+                    let other = (next() % (u32::from(adm.closing_other) + 1)) as u16;
+                    adm.reconcile(census(legacy, other, 0));
+                    closing.clear();
+                    closing.extend((0..legacy).map(|_| Closing::Legacy));
+                    closing.extend((0..other).map(|_| Closing::Other));
                     Ok(())
                 }
                 12 if next() % 50 == 0 => {
