@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Artifact audit for the netnative experiment image (tasks N03, N06).
+"""Artifact audit for the netnative experiment image (tasks N03, N06, N46).
 
 The netnative image is the V1 candidate with its board and version
 identity strings renamed to "netnative". The audit proves the rename
@@ -14,9 +14,7 @@ against the candidate it derives from, without rewriting either image
     UF2 pairs against the V1 flash layout;
   * V1 digest stability: the candidate UF2 digests to the value the
     current-build table of docs/v1-qualification.md records, and the
-    netnative UF2 digest differs from it;
-  * size: the netnative image is no larger than the candidate's and at
-    most SIZE_DELTA_MAX bytes smaller, the identity strings' share.
+    netnative UF2 digest differs from it.
 
 It also reports the budget of both images and the netnative deltas
 (N06):
@@ -37,14 +35,54 @@ It also reports the budget of both images and the netnative deltas
   * firmware partition use and free space, from layout.py;
   * frozen modules, from mp_frozen_names.
 
+The final module audit (N46) adds:
+
+  * frozen modules read from the built ELF: every replaced V1 Python
+    module is absent, the candidate still freezes each of them, and the
+    native built-ins zeniba_netsvc, zeniba_wifi, zeniba_wifiscan and the
+    zeniba_net facade the worker imports are present as ELF symbols and
+    strings;
+  * the full sorted input set of each image, from the Nix string context
+    of all its derivation attributes (`drvAttrs`: every phase, postUnpack,
+    patches, flags, env vars, build inputs, ...) plus the buildRoot
+    derivation attributes: each of the five pins must be present in both
+    images by the exact reference drvPath/outPath, every netnative-only
+    input must be on an explicit allow-list with a one-line reason, and
+    V1-only inputs are reported (failing if one is a pinned dependency);
+  * SDK and dependency pins (MicroPython, pico-sdk, lwIP, Mbed TLS and
+    cyw43-driver) matched to the reference pins, recording each revision,
+    input derivation and source store path; the version identifiers each
+    built ELF embeds (MicroPython banner/upstream version, Pico SDK
+    binary info, Mbed TLS version, cyw43 firmware ID) are kept as
+    additional evidence, compared and reported;
+  * every attribute of the two images' `drvAttrs` (all strings, lists,
+    numbers, booleans and nested sets) is serialized and diffed per
+    attribute, reporting the lines added in netnative and removed from V1;
+    every added or removed line must match an exact (attribute, line)
+    allow-list entry in `audit_allow.json` with a reason. Store-path hashes
+    are normalized only by replacing `/nix/store/<hash>-` with
+    `/nix/store/HASH-`; any unlisted change fails whatever it touches, so
+    list-valued hooks/flags, `$mp`-style aliases, removals and any other
+    edit are caught regardless of shell form;
+  * the V1 384 KiB floor and the netnative-only 320 KiB reserve at their
+    exact boundaries, the flash layout and volume offsets unchanged, and
+    the margin above the netnative reserve;
+  * the V1 candidate UF2 digest pinned to docs/v1-qualification.md;
+  * the net flash cost or savings, GC heap delta and frozen module delta
+    against V1.
+
 The budget checks fail when static SRAM runs into the GC heap, the GC
 heap into the stacks or the stacks out of SRAM; when an lwIP pool or
-the lwIP heap is not in .bss; when two TLS clients' record content
-does not fit the SRAM GC heap; when the firmware partition keeps less
-than FREE_MIN bytes; when a header value disagrees with the ELF; when
-zeniba_layout.h holds another partition table than V1_LAYOUT; and when
-the netnative frozen modules differ from the candidate's other than by
-FROZEN_ADDED and FROZEN_REMOVED.
+the lwIP heap is not in .bss; when two TLS clients' record content does
+not fit the SRAM GC heap; when the firmware partition keeps less
+than FREE_MIN (or FREE_MIN_NETNATIVE for the netnative image) bytes;
+when a header value disagrees with the ELF; when zeniba_layout.h holds
+another partition table than V1_LAYOUT; when the netnative frozen
+modules differ from the candidate's other than by FROZEN_ADDED and
+FROZEN_REMOVED; when a native built-in or facade is missing; when an
+SDK or dependency input pin differs from V1; when a netnative-only input
+is not on the explicit input allow-list; or when an added or removed
+drvAttrs line is not on the exact attribute-line allow-list.
 
 Writes report.txt, budget.txt and picotool.txt to --out. Exits 1 on
 any failed check. The runtime library and the Arm/soft-float ABI belong
@@ -52,7 +90,9 @@ to the abiCheck target, not this audit.
 """
 
 import argparse
+import difflib
 import hashlib
+import json
 import pathlib
 import re
 import struct
@@ -85,11 +125,11 @@ FREE_MIN = 384 * 1024
 # The reserve of the netnative image alone (N45). The Flash row of
 # docs/network-design.md asks to try the 384 KiB floor first and, if the
 # measured image cannot keep it, to set a separately justified reserve for
-# this image only. The wired image keeps 338,452 bytes free after the V1
-# Python service, its lab drivers and its C module are gone, 77,324 bytes less
+# this image only. The wired image keeps 338,316 bytes free after the V1
+# Python service, its lab drivers and its C module are gone, 77,460 bytes less
 # than the candidate (free 415,776). 320 KiB is 64 KiB under the V1 floor. It
 # is not the tightest round figure: 330 KiB would still pass but leave 532
-# bytes, no room for any later row. 320 KiB leaves 10,772 bytes (3.2%), so
+# bytes, no room for any later row. 320 KiB leaves 10,636 bytes (3.2%), so
 # each later row that adds code must free what it adds or ask for a new
 # decision. The partition table and volume offsets stay the V1 ones (the
 # layout check) and the V1 candidate and every other image keep FREE_MIN.
@@ -106,6 +146,42 @@ FROZEN_REMOVED = (
     "zeniba_net.py", "zeniba_net_device.py", "zeniba_netapi.py", "zeniba_wifi.py", "zeniba_wifiscan.py",
     "zeniba_p08.py", "zeniba_s02.py", "zeniba_net_cases.py", "zeniba_net_experiment.py",
 )
+# Native replacements the built ELF must carry. Each name is a module the
+# image's frozen Python imports or injects: the module object symbols and
+# the NUL-terminated name in .rodata must be present. zeniba_net is the
+# facade the worker imports; the handover installs znlg_facade() under it.
+NATIVE_MODULES = {
+    "zeniba_netsvc": ("zeniba_netsvc_module",),
+    "zeniba_wifi": ("zeniba_wifi_module",),
+    "zeniba_wifiscan": ("zeniba_wifiscan_module",),
+    "zeniba_net": ("znlg_facade", "znh_service_started"),
+}
+# SDK and dependency pins reported and compared between the native image
+# and V1. The pin values come from each image derivation's own input
+# graph (the Nix manifest written at eval time), never from a shared
+# passthru or from the shared image source tree. The built ELF identifiers
+# are kept as additional evidence.
+PIN_NAMES = ("micropython", "pico-sdk", "lwip", "mbedtls", "cyw43-driver")
+
+# Explicit allow-list of inputs that may appear in the netnative input
+# set but not the V1 input set. The pattern matches the Nix store name
+# (the hash prefix stripped), with a one-line reason. Any other new input
+# fails: a second lwIP or mbedTLS source, a fetcher, or a patch file.
+INPUT_ALLOW = {
+    r"^netnative-n45-runtime\.drv$":
+        "N45: native runtime source directory (production service and net leaves)",
+    r"^zenibaos-runtime-net-thumbv8m\.main-none-eabi-[0-9A-Za-z._-]+\.drv$":
+        "N45: Rust runtime library with net_native and the native service exports",
+    r"^lwip-dns-flush\.patch$":
+        "N23: lwIP DNS table flush patch (netnative only)",
+    r"^n45-shell-native-service\.patch$":
+        "N45: frozen zeniba_shell.py adaptation, not a dependency tree",
+    r"^n45-volumes-attach\.patch$":
+        "N45: frozen zeniba_volumes.py adaptation, not a dependency tree",
+    r"^tufty2350-zeniba-v1-candidate-[0-9]+(?:\.[0-9]+)*\.drv$":
+        "N03/N45: V1 candidate image derivation providing the netnative objects seed",
+}
+
 # Two existing TLS clients must still fit (docs/network-design.md, TLS
 # and VM row).
 TLS_CLIENTS = 2
@@ -209,6 +285,16 @@ class Elf:
 
     def _cstr(self, off):
         return self.blob[off:self.blob.index(b"\0", off)].decode()
+
+    def cstring(self, addr, max_len=256):
+        """The NUL-terminated string at addr, limited to max_len bytes."""
+        out = bytearray()
+        for i in range(max_len):
+            b = self.read(addr + i, 1)
+            if b == b"\0":
+                return out.decode()
+            out += b
+        raise ValueError(f"unterminated string at 0x{addr:08x}")
 
     def section(self, name):
         """(addr, size) of a section, (0, 0) when absent."""
@@ -406,6 +492,466 @@ def layout_table(text):
     return parts
 
 
+# ---- final module audit (N46) ----
+
+def frozen_contains(frozen, module):
+    """Whether a frozen module table contains module (basename or path)."""
+    return any(n == module or n.endswith("/" + module) for n in frozen)
+
+
+def elf_has_string(elf, value):
+    """Whether the exact NUL-terminated value is a string in the ELF's
+    .rodata (not a suffix of a longer string)."""
+    addr, size = elf.section(".rodata")
+    if not size:
+        return False
+    needle = value.encode() + b"\0"
+    data = elf.read(addr, size)
+    start = 0
+    while True:
+        i = data.find(needle, start)
+        if i < 0:
+            return False
+        if i == 0 or data[i - 1] == 0:
+            return True
+        start = i + 1
+
+
+def module_checks(tag, elf, nn_frozen, cand_frozen):
+    """The frozen replacement and native module checks as (ok, label,
+    detail) triples. The frozen names and the native module evidence are
+    read from the built ELF."""
+    out = []
+    still = [m for m in FROZEN_REMOVED if frozen_contains(nn_frozen, m)]
+    out.append((not still,
+                f"{tag}: every replaced V1 Python module is absent from mp_frozen_names",
+                f"still frozen {still}"))
+    missing_v1 = [m for m in FROZEN_REMOVED if not frozen_contains(cand_frozen, m)]
+    out.append((not missing_v1,
+                f"{tag}: the V1 candidate freezes every module the native image replaces",
+                f"candidate lacks {missing_v1}"))
+    for name, symbols in NATIVE_MODULES.items():
+        missing = [s for s in symbols if s not in elf.symbols]
+        named = elf_has_string(elf, name)
+        out.append((not missing and named,
+                    f"{tag}: native module {name} is present in the ELF",
+                    f"missing symbols {missing}, name string {'present' if named else 'absent'}"))
+    return out
+
+
+def digest_checks(cand_sha, nn_sha):
+    """The V1 rollback digest and distinct native digest as triples."""
+    return [
+        (cand_sha == V1_UF2_SHA256,
+         "candidate UF2 digest matches docs/v1-qualification.md", cand_sha),
+        (nn_sha != cand_sha,
+         "netnative UF2 digest differs from the V1 digest", nn_sha),
+    ]
+
+
+def binary_info_string(elf, wanted_id):
+    """The binary_info ID_AND_STRING value for wanted_id in the ELF."""
+    addr, size = elf.section(".binary_info")
+    if not size:
+        raise ValueError("ELF has no .binary_info")
+    data = elf.read(addr, size)
+    found = []
+    for off in range(0, size, 4):
+        ptr, = struct.unpack_from("<I", data, off)
+        try:
+            core = elf.read(ptr, 4)
+        except ValueError:
+            continue
+        typ, tag = struct.unpack("<HH", core)
+        if typ != 6 or tag != 0x5052:
+            continue
+        id_, val = struct.unpack("<II", elf.read(ptr + 4, 8))
+        if id_ == wanted_id:
+            found.append(elf.cstring(val))
+    if len(found) != 1:
+        raise ValueError(f"binary info id 0x{wanted_id:08x}: found {found}")
+    return found[0]
+
+
+def pin_elf_evidence(elf):
+    """The pin identifiers each built ELF actually embeds."""
+    blob = elf.blob
+    mp = re.search(rb"\d+\.\d+\.\d+; MicroPython ([^\x00 ]+) on [^\x00]+", blob)
+    up = re.search(rb"MicroPython-([0-9]+\.[0-9]+\.[0-9]+)-arm", blob)
+    if not mp or not up:
+        raise ValueError("MicroPython version strings not found in ELF")
+    tag = re.sub(r"-zenibaos-(?:v1-candidate|netnative)$", "", mp.group(1).decode())
+    mp_ev = f"banner={tag}/upstream={up.group(1).decode()}"
+    pico_ev = f"binary_info={binary_info_string(elf, 0x5360b3ab)}"
+    mbed = sorted(set(x.decode() for x in
+                      re.findall(rb"Mbed TLS ([0-9]+\.[0-9]+\.[0-9]+)\x00", blob)))
+    if len(mbed) != 1:
+        raise ValueError(f"Mbed TLS version strings in ELF: {mbed}")
+    fw = sorted(set(x.decode() for x in re.findall(rb"JCYW[0-9A-Za-z_.-]+", blob)))
+    if len(fw) != 1:
+        raise ValueError(f"cyw43 firmware identifiers in ELF: {fw}")
+    return {"micropython": mp_ev, "pico-sdk": pico_ev,
+            "lwip": "no-embedded-version", "mbedtls": f"banner={mbed[0]}",
+            "cyw43-driver": f"firmware={fw[0]}"}
+
+
+def parse_input_manifest(text):
+    """Parse the Nix input manifest for one image: the reference pin lines
+    (name rev reference drvPath outPath) plus the full sorted set of input
+    derivations and source paths from all drvAttrs and the buildRoot."""
+    pins, drvs, sources = {}, set(), set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        kind = parts[0]
+        if kind == "pin":
+            if len(parts) != 5 or not all(parts):
+                raise ValueError(f"malformed input pin line: {line!r}")
+            name, rev, drv, out = parts[1:]
+            if name in pins:
+                raise ValueError(f"duplicate input pin line: {line!r}")
+            pins[name] = (rev, drv, out)
+        elif kind in ("drv", "src"):
+            if len(parts) != 2 or not parts[1]:
+                raise ValueError(f"malformed input set line: {line!r}")
+            (drvs if kind == "drv" else sources).add(parts[1])
+        else:
+            raise ValueError(f"unknown input manifest line: {line!r}")
+    missing = [n for n in PIN_NAMES if n not in pins]
+    if missing:
+        raise ValueError(f"input manifest lacks pins {missing}")
+    return {"pins": pins, "drvs": drvs, "sources": sources}
+
+
+def store_name(path):
+    """The Nix store name without the 32-character hash prefix."""
+    base = path.rstrip("/").rsplit("/", 1)[-1]
+    return re.sub(r"^[0-9a-z]{32}-", "", base)
+
+
+def input_allow_reason(path):
+    """The allow-list reason for a netnative-only input, or None."""
+    name = store_name(path)
+    for pat, reason in INPUT_ALLOW.items():
+        if re.search(pat, name):
+            return reason
+    return None
+
+
+def extract_pins(elf_path, inputs):
+    """The actual pin manifest of one built image: {name: (rev, input drv,
+    input store path, embedded ELF identifier)}. The input fields come
+    from the image derivation's whole input manifest; the ELF evidence is
+    read from the built image."""
+    elf = Elf(pathlib.Path(elf_path).read_bytes())
+    evidence = pin_elf_evidence(elf)
+    manifest = parse_input_manifest(pathlib.Path(inputs).read_text())
+    out = {}
+    for name in PIN_NAMES:
+        rev, drv, store_path = manifest["pins"][name]
+        if drv in manifest["drvs"]:
+            out[name] = (rev, drv, store_path, evidence[name])
+        else:
+            out[name] = (rev, "missing", "-", evidence[name])
+    return out
+
+
+def input_checks(nn_inputs, cand_inputs):
+    """Rule A: dependency pins present in both input sets, netnative-only
+    inputs allow-listed, and V1-only inputs reported (failing only for a
+    pinned dependency)."""
+    out = []
+    nn_all = nn_inputs["drvs"] | nn_inputs["sources"]
+    cand_all = cand_inputs["drvs"] | cand_inputs["sources"]
+    for name in PIN_NAMES:
+        a = nn_inputs["pins"].get(name)
+        b = cand_inputs["pins"].get(name)
+        same_ref = a is not None and b is not None and a == b and bool(a[1]) and bool(a[2])
+        in_nn = a is not None and a[1] in nn_inputs["drvs"] and bool(a[2]) and a[2] != "-"
+        in_cand = b is not None and b[1] in cand_inputs["drvs"] and bool(b[2]) and b[2] != "-"
+        out.append((same_ref and in_nn and in_cand,
+                    f"input pin {name}: exact reference drvPath/outPath is present in both images",
+                    f"netnative {a} present {in_nn}, candidate {b} present {in_cand}"))
+    for path in sorted(nn_all - cand_all):
+        if input_allow_reason(path) is not None:
+            continue
+        out.append((False,
+                    f"input {store_name(path)}: netnative-only input is allow-listed",
+                    path))
+    pinned = set()
+    for manifest in (nn_inputs, cand_inputs):
+        for _, drv, store_path in manifest["pins"].values():
+            if drv and drv != "missing":
+                pinned.add(drv)
+            if store_path and store_path != "-":
+                pinned.add(store_path)
+    bad_cand = sorted((cand_all - nn_all) & pinned)
+    out.append((not bad_cand,
+                "inputs present only in V1 are not pinned dependencies",
+                f"candidate-only pinned dependencies {bad_cand}"))
+    return out
+
+
+def input_lines(nn_inputs, cand_inputs):
+    """Record the full sorted input sets, the netnative-only inputs with
+    allow-list status, and the V1-only inputs."""
+    rows = ["== derivation input sets (all drvAttrs context + buildRoot drvAttrs context, sorted)"]
+    for tag, manifest in (("netnative", nn_inputs), ("candidate", cand_inputs)):
+        paths = sorted(manifest["drvs"] | manifest["sources"])
+        rows.append(f"{tag}: {len(paths)} inputs "
+                    f"({len(manifest['drvs'])} drv, {len(manifest['sources'])} source)")
+        for path in paths:
+            kind = "drv" if path in manifest["drvs"] else "src"
+            rows.append(f"  {kind} {path}")
+    nn_all = nn_inputs["drvs"] | nn_inputs["sources"]
+    cand_all = cand_inputs["drvs"] | cand_inputs["sources"]
+    rows.append("== netnative-only inputs (not in V1 input set)")
+    only_nn = sorted(nn_all - cand_all)
+    if not only_nn:
+        rows.append("  none")
+    for path in only_nn:
+        reason = input_allow_reason(path)
+        rows.append(f"  {path}  [{reason if reason else 'NOT ALLOW-LISTED'}]")
+    rows.append("== V1-only inputs (missing from netnative input set)")
+    only_cand = sorted(cand_all - nn_all)
+    if not only_cand:
+        rows.append("  none")
+    pinned = set()
+    for manifest in (nn_inputs, cand_inputs):
+        for _, drv, store_path in manifest["pins"].values():
+            pinned.add(drv)
+            pinned.add(store_path)
+    for path in only_cand:
+        note = "  [pinned dependency]" if path in pinned else ""
+        rows.append(f"  {path}{note}")
+    return rows
+
+
+def format_pins(pins):
+    """A 'name rev input-drv input-out elf-evidence' pin manifest."""
+    return "".join(
+        f"{name} {pins[name][0]} {pins[name][1]} {pins[name][2]} {pins[name][3]}\n"
+        for name in PIN_NAMES)
+
+
+def parse_pins(text):
+    """{name: (rev, input drv, input store path, elf evidence)} from a
+    combined pin manifest."""
+    pins = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 5 or not all(parts):
+            raise ValueError(f"malformed pin line: {line!r}")
+        if parts[0] in pins:
+            raise ValueError(f"duplicate pin line: {line!r}")
+        pins[parts[0]] = (parts[1], parts[2], parts[3], parts[4])
+    return pins
+
+
+def pin_checks(nn_pins, cand_pins):
+    """SDK and dependency pin equality between the native and V1 images."""
+    out = []
+    for name in PIN_NAMES:
+        a, b = nn_pins.get(name), cand_pins.get(name)
+        present_a = a is not None and all(a) and a[1] != "missing" and a[2] != "-"
+        present_b = b is not None and all(b) and b[1] != "missing" and b[2] != "-"
+        same = present_a and present_b and a == b
+        out.append((same, f"pin {name}: native and V1 match",
+                    f"native {a}, candidate {b}"))
+    return out
+
+
+def pin_lines(pins):
+    """The actual built SDK and dependency pins as report rows."""
+    rows = ["== SDK and dependency pins (image derivation inputs matched to reference pins, plus built ELF)"]
+    for name in PIN_NAMES:
+        rev, drv, out, elf = pins.get(name, ("missing", "missing", "-", "no-elf"))
+        if drv == "missing":
+            rows.append(f"{name:<16} rev {rev}  input missing (pinned input not in image derivation)  elf {elf}")
+        else:
+            rows.append(f"{name:<16} rev {rev}  drv {drv}  out {out}  elf {elf}")
+    return rows
+
+
+def parse_drv_attrs(text):
+    """Parse the Nix JSON object of every drvAttrs attribute for one image."""
+    data = json.loads(text)
+    if not isinstance(data, dict) or not all(isinstance(k, str) for k in data):
+        raise ValueError("drvAttrs manifest is not a JSON object")
+    return data
+
+
+# Rule B: every differing attribute line is reviewed against an exact
+# (attribute name, normalized line text) allow-list. The only normalization
+# applied is the documented store-path hash replacement, so generated paths
+# from the two derivations share stable lines without hiding path names.
+STORE_HASH_RE = re.compile(r"/nix/store/[0-9a-z]{32}-")
+
+
+def normalize_store_hashes(line):
+    """Replace only the 32-character store-path hash segment with HASH."""
+    return STORE_HASH_RE.sub("/nix/store/HASH-", line)
+
+
+def attr_lines(value):
+    """Serialize one drvAttrs value into the lines diffed by rule B.
+
+    Strings are split into lines; list items are one compact JSON line each;
+    numbers, booleans, null and nested sets are one compact JSON line. Both
+    images use the same serializer, so exact line comparison is stable.
+    """
+    if isinstance(value, str):
+        return value.splitlines()
+    if isinstance(value, list):
+        return [json.dumps(item, sort_keys=True, separators=(",", ":"))
+                for item in value]
+    return [json.dumps(value, sort_keys=True, separators=(",", ":"))]
+
+
+def parse_allow_list(text):
+    """Load the reviewed exact (attr, line) -> reason entries from JSON.
+
+    The file is a JSON object with an `entries` list. Each entry has an
+    exact attribute name, a non-empty one-line reason and a non-empty list
+    of exact normalized line texts. No regex or substring matching is used.
+    """
+    data = json.loads(text)
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        raise ValueError("allow-list is not a JSON object with an entries list")
+    allowed = {}
+    for entry in data["entries"]:
+        if not isinstance(entry, dict):
+            raise ValueError("allow-list entry is not an object")
+        attr = entry.get("attr")
+        reason = entry.get("reason")
+        lines = entry.get("lines")
+        if not isinstance(attr, str) or not attr:
+            raise ValueError("allow-list entry has no attribute name")
+        if not isinstance(reason, str) or not reason.strip() or "\n" in reason:
+            raise ValueError(f"allow-list entry for {attr!r} has no one-line reason")
+        if (not isinstance(lines, list) or not lines
+                or not all(isinstance(line, str) and "\n" not in line for line in lines)):
+            raise ValueError(f"allow-list entry for {attr!r} has no exact lines")
+        for line in lines:
+            key = (attr, line)
+            if key in allowed:
+                raise ValueError(
+                    f"duplicate allow-list entry for {attr!r}: {line!r}")
+            allowed[key] = reason
+    return allowed
+
+
+_MISSING = object()
+
+
+def attr_diff_entries(nn_attrs, cand_attrs, allow):
+    """Every line added in netnative and every line removed from V1, across
+    every drvAttrs attribute, with exact allow-list lookup. Returns
+    (entries, summaries); each differing attr gets a summary count."""
+    entries = []
+    summaries = []
+    for attr in sorted(set(nn_attrs) | set(cand_attrs)):
+        old_raw = cand_attrs.get(attr, _MISSING)
+        new_raw = nn_attrs.get(attr, _MISSING)
+        if old_raw == new_raw:
+            continue
+        old_lines = ([] if old_raw is _MISSING else
+                     [normalize_store_hashes(line) for line in attr_lines(old_raw)])
+        new_lines = ([] if new_raw is _MISSING else
+                     [normalize_store_hashes(line) for line in attr_lines(new_raw)])
+        matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+        added, removed = [], []
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag in ("insert", "replace"):
+                added.extend(new_lines[j1:j2])
+            if tag in ("delete", "replace"):
+                removed.extend(old_lines[i1:i2])
+        allowed_added = allowed_removed = 0
+        for side, lines in (("added", added), ("removed", removed)):
+            for line in lines:
+                reason = allow.get((attr, line))
+                if reason is not None:
+                    if side == "added":
+                        allowed_added += 1
+                    else:
+                        allowed_removed += 1
+                entries.append({
+                    "attr": attr, "side": side, "line": line,
+                    "allowed": reason is not None, "reason": reason,
+                })
+        summaries.append({
+            "attr": attr,
+            "added": len(added), "removed": len(removed),
+            "allowed_added": allowed_added,
+            "allowed_removed": allowed_removed,
+        })
+    return entries, summaries
+
+
+def attr_checks(entries):
+    """Fail every attribute/side that has any line not on the exact
+    allow-list. One failure per attr and side keeps wiring mutants at one
+    intended FAIL line while the report lists every offending line."""
+    bad = {}
+    for entry in entries:
+        if not entry["allowed"]:
+            bad.setdefault((entry["attr"], entry["side"]), []).append(entry["line"])
+    out = []
+    for (attr, side), lines in sorted(bad.items()):
+        where = "added line" if side == "added" else "removed V1 line"
+        detail = lines[0] if len(lines) == 1 else f"{len(lines)} lines, first: {lines[0]}"
+        out.append((False,
+                    f"netnative: {where} in {attr} is allow-listed",
+                    detail))
+    return out
+
+
+def attr_diff_lines(entries, summaries):
+    """Report every differing drvAttrs attribute, its allowed added/removed
+    counts, and every added/removed line with its exact allow-list reason."""
+    rows = ["== derivation attribute differences (every drvAttrs attribute; V1 candidate -> netnative)",
+            "store paths normalized: /nix/store/<32-char hash>- replaced by /nix/store/HASH- only"]
+    if not entries and not summaries:
+        rows.append("  none")
+        return rows
+    by_attr = {}
+    for entry in entries:
+        by_attr.setdefault(entry["attr"], []).append(entry)
+    summary_by_attr = {summary["attr"]: summary for summary in summaries}
+    for attr in sorted(set(summary_by_attr) | set(by_attr)):
+        summary = summary_by_attr.get(attr, {
+            "added": 0, "removed": 0,
+            "allowed_added": 0, "allowed_removed": 0,
+        })
+        rows.append(
+            f"attr {attr}: added {summary['added']} "
+            f"(allowed {summary['allowed_added']}), removed {summary['removed']} "
+            f"(allowed {summary['allowed_removed']})")
+        for entry in by_attr.get(attr, []):
+            sign = "+" if entry["side"] == "added" else "-"
+            note = (f"  [allowed: {entry['reason']}]" if entry["allowed"]
+                    else "  [NOT ALLOW-LISTED]")
+            rows.append(f"  {sign} {entry['line']}{note}")
+    return rows
+
+
+def layout_lines(table):
+    """The V1 flash layout and volume offsets as report rows."""
+    rows = ["== flash layout and volume offsets (zeniba_layout.h, V1 unchanged)"]
+    for name in V1_LAYOUT:
+        v = table.get(name)
+        if v is None:
+            rows.append(f"{name:<10} missing")
+        else:
+            rows.append(f"{name:<10} offset 0x{v[0]:06x}  bytes 0x{v[1]:06x} ({v[1]})")
+    return rows
+
+
 # ---- budget checks ----
 
 def budget_checks(tag, facts, lwip, tls, free, free_min=FREE_MIN):
@@ -535,11 +1081,24 @@ def budget_lines(nn, cand, nn_cfg, cand_cfg, nn_free, cand_free, nn_use, cand_us
     rows.append("== firmware partition (layout.py)")
     row("firmware use", nn_use, cand_use)
     row("firmware free", nn_free, cand_free)
+    if nn_free is not None:
+        rows.append(f"{'native floor margin':<34} {nn_free - FREE_MIN_NETNATIVE:>8} bytes above "
+                    f"{FREE_MIN_NETNATIVE} (320 KiB)")
     rows.append("== frozen modules (mp_frozen_names)")
     row("frozen module count", len(nn["frozen"]), len(cand["frozen"]))
     rows.append("netnative added: " + (", ".join(sorted(set(nn["frozen"]) - set(cand["frozen"]))) or "none"))
     rows.append("netnative removed: " + (", ".join(sorted(set(cand["frozen"]) - set(nn["frozen"]))) or "none"))
     rows.append("netnative frozen: " + ", ".join(sorted(nn["frozen"])))
+    rows.append("== netnative versus V1")
+    if nn_use is not None and cand_use is not None:
+        d = nn_use - cand_use
+        words = "cost" if d > 0 else "savings" if d < 0 else "change"
+        rows.append(f"net flash {words}: {abs(d)} bytes {'more' if d > 0 else 'less' if d < 0 else 'equal'}"
+                    f" used ({d:+d})")
+    gc_delta = gc(nn) - gc(cand)
+    frozen_delta = len(nn["frozen"]) - len(cand["frozen"])
+    rows.append(f"SRAM GC heap delta: {gc_delta:+d} bytes")
+    rows.append(f"frozen module delta: {frozen_delta:+d} modules")
     return rows
 
 
@@ -562,20 +1121,71 @@ def finish(out_dir, budget=()):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--image", required=True, type=pathlib.Path,
+    p.add_argument("--image", type=pathlib.Path,
                    help="the netnative image derivation")
-    p.add_argument("--candidate", required=True, type=pathlib.Path,
+    p.add_argument("--candidate", type=pathlib.Path,
                    help="the V1 candidate image derivation")
-    p.add_argument("--source", required=True, type=pathlib.Path,
+    p.add_argument("--source", type=pathlib.Path,
                    help="the netnative image's source tree")
-    p.add_argument("--candidate-source", required=True, type=pathlib.Path,
+    p.add_argument("--candidate-source", type=pathlib.Path,
                    help="the V1 candidate image's source tree")
-    p.add_argument("--layout", required=True, type=pathlib.Path,
+    p.add_argument("--layout", type=pathlib.Path,
                    help="experiment/storage/layout.py")
-    p.add_argument("--layout-header", required=True, type=pathlib.Path,
+    p.add_argument("--layout-header", type=pathlib.Path,
                    help="firmware/storage/zeniba_layout.h")
-    p.add_argument("--out", required=True, type=pathlib.Path)
+    p.add_argument("--inputs", type=pathlib.Path,
+                   help="the image's Nix-derived input manifest (for --extract-pins)")
+    p.add_argument("--netnative-inputs", type=pathlib.Path,
+                   help="the netnative image's Nix input manifest (pins + full input set)")
+    p.add_argument("--candidate-inputs", type=pathlib.Path,
+                   help="the V1 candidate image's Nix input manifest (pins + full input set)")
+    p.add_argument("--netnative-attrs", type=pathlib.Path,
+                   help="the netnative image's full drvAttrs JSON")
+    p.add_argument("--candidate-attrs", type=pathlib.Path,
+                   help="the V1 candidate image's full drvAttrs JSON")
+    p.add_argument("--allow-list", type=pathlib.Path,
+                   help="the exact attribute-line allow-list JSON")
+    p.add_argument("--pins", type=pathlib.Path,
+                   help="the netnative image's extracted pin manifest")
+    p.add_argument("--candidate-pins", type=pathlib.Path,
+                   help="the V1 candidate image's extracted pin manifest")
+    p.add_argument("--out", type=pathlib.Path)
+    p.add_argument("--extract-pins", action="store_true",
+                   help="write one image's pin manifest from --elf and --inputs")
+    p.add_argument("--elf", type=pathlib.Path,
+                   help="the built ELF for --extract-pins")
+    p.add_argument("--check-pins", action="store_true",
+                   help="compare two pin manifests from --pins and --candidate-pins")
     args = p.parse_args()
+
+    if args.extract_pins:
+        if args.elf is None or args.inputs is None:
+            p.error("--extract-pins needs --elf and --inputs")
+        try:
+            sys.stdout.write(format_pins(extract_pins(args.elf, args.inputs)))
+        except (OSError, ValueError) as e:
+            print(f"pin extraction failed: {e}", file=sys.stderr)
+            return 1
+        return 0
+    if args.check_pins:
+        if args.pins is None or args.candidate_pins is None:
+            p.error("--check-pins needs --pins and --candidate-pins")
+        try:
+            nn_pins = parse_pins(args.pins.read_text())
+            cand_pins = parse_pins(args.candidate_pins.read_text())
+        except (OSError, ValueError) as e:
+            print(f"FAIL  the pin manifests are readable  {e}")
+            return 1
+        results = pin_checks(nn_pins, cand_pins)
+        for ok, label, detail in results:
+            print(f"{'ok  ' if ok else 'FAIL'}  {label}  {detail}")
+        return 0 if all(ok for ok, _, _ in results) else 1
+    for name in ("image", "candidate", "source", "candidate_source", "layout",
+                 "layout_header", "pins", "candidate_pins",
+                 "netnative_inputs", "candidate_inputs",
+                 "netnative_attrs", "candidate_attrs", "allow_list", "out"):
+        if getattr(args, name) is None:
+            p.error(f"--{name.replace('_', '-')} is required")
 
     nn_uf2 = args.image / "zenibaos-netnative.uf2"
     nn_elf = args.image / "zenibaos-netnative.elf"
@@ -628,16 +1238,60 @@ def main():
           str(uses))
     if len(uses) == 2:
         check(uses[0] > 0, "netnative firmware use is reported", f"{uses[0]} bytes, candidate {uses[1]} bytes")
-    for ok, label, detail in layout_checks(layout_table(args.layout_header.read_text())):
+    layout = layout_table(args.layout_header.read_text())
+    for ok, label, detail in layout_checks(layout):
         check(ok, label, detail)
 
     # V1 digest stability: the candidate still builds the qualified
     # image, and the rename produces a different digest.
     nn_sha, cand_sha = sha256(nn_uf2), sha256(cand_uf2)
-    check(cand_sha == V1_UF2_SHA256,
-          "candidate UF2 digest matches docs/v1-qualification.md", cand_sha)
-    check(nn_sha != cand_sha,
-          "netnative UF2 digest differs from the V1 digest", nn_sha)
+    for ok, label, detail in digest_checks(cand_sha, nn_sha):
+        check(ok, label, detail)
+
+    # Input sets: each image's full derivation input graph, pins present
+    # in both images by exact reference drvPath/outPath, netnative-only
+    # inputs on the explicit allow-list, and V1-only inputs reported.
+    try:
+        nn_inputs = parse_input_manifest(args.netnative_inputs.read_text())
+        cand_inputs = parse_input_manifest(args.candidate_inputs.read_text())
+    except (OSError, ValueError) as e:
+        check(False, "the image input manifests are readable", str(e))
+        nn_inputs = cand_inputs = {"pins": {}, "drvs": set(), "sources": set()}
+    if nn_inputs["pins"] and cand_inputs["pins"]:
+        for ok, label, detail in input_checks(nn_inputs, cand_inputs):
+            check(ok, label, detail)
+
+    # Pins: the SDK and dependency pins are extracted from each built ELF
+    # and each image's input manifest, compared and reported below.
+    try:
+        nn_pins = parse_pins(args.pins.read_text())
+        cand_pins = parse_pins(args.candidate_pins.read_text())
+    except (OSError, ValueError) as e:
+        check(False, "the pinned-source manifests are readable", str(e))
+        nn_pins, cand_pins = {}, {}
+    for ok, label, detail in pin_checks(nn_pins, cand_pins):
+        check(ok, label, detail)
+
+    # Rule B: every added or removed line in every differing drvAttrs
+    # attribute is reported and must match an exact (attribute, line)
+    # allow-list entry with a reason. Store-path hashes are normalized
+    # narrowly before both diffing and allow-list lookup.
+    try:
+        nn_attrs = parse_drv_attrs(args.netnative_attrs.read_text())
+        cand_attrs = parse_drv_attrs(args.candidate_attrs.read_text())
+    except (OSError, ValueError) as e:
+        check(False, "the image drvAttrs manifests are readable", str(e))
+        nn_attrs, cand_attrs = {}, {}
+    try:
+        allow = parse_allow_list(args.allow_list.read_text())
+    except (OSError, ValueError) as e:
+        check(False, "the derivation attribute allow-list is readable", str(e))
+        allow = None
+    attr_entries, attr_summaries = ([], [])
+    if nn_attrs and cand_attrs and allow is not None:
+        attr_entries, attr_summaries = attr_diff_entries(nn_attrs, cand_attrs, allow)
+        for ok, label, detail in attr_checks(attr_entries):
+            check(ok, label, detail)
 
     # Size: the rename only shrinks identity strings.
     nn_elf_size, cand_elf_size = nn_elf.stat().st_size, cand_elf.stat().st_size
@@ -648,11 +1302,15 @@ def main():
     # (N46) owns the comparison. The sizes are reported.
     check(nn_elf_size > 0 and nn_uf2.stat().st_size > 0, "netnative ELF and UF2 are not empty")
 
-    # Budget (N06): both images, then the netnative deltas.
-    nn_facts, cand_facts = elf_facts(Elf(nn_blob)), elf_facts(Elf(cand_blob))
-    for ok, label, detail in (target_checks("netnative", args.source, Elf(nn_blob).symbols)
+    # Budget (N06) and final module audit (N46): both images, then the
+    # netnative deltas.
+    nn_elf, cand_elf = Elf(nn_blob), Elf(cand_blob)
+    nn_facts, cand_facts = elf_facts(nn_elf), elf_facts(cand_elf)
+    for ok, label, detail in (target_checks("netnative", args.source, nn_elf.symbols)
                               + target_checks("candidate", args.candidate_source,
-                                              Elf(cand_blob).symbols)):
+                                              cand_elf.symbols)
+                              + module_checks("netnative", nn_elf, nn_facts["frozen"],
+                                              cand_facts["frozen"])):
         check(ok, label, detail)
     try:
         nn_cfg, cand_cfg = config(args.source), config(args.candidate_source)
@@ -663,11 +1321,15 @@ def main():
     for ok, label, detail in (budget_checks("netnative", nn_facts, nn_cfg["lwip"], nn_cfg["tls"], nn_free,
                                              FREE_MIN_NETNATIVE)
                               + budget_checks("candidate", cand_facts, cand_cfg["lwip"],
-                                              cand_cfg["tls"], cand_free)
+                                              cand_cfg["tls"], cand_free, FREE_MIN)
                               + frozen_checks(nn_facts["frozen"], cand_facts["frozen"])):
         check(ok, label, detail)
     budget = budget_lines(nn_facts, cand_facts, nn_cfg, cand_cfg, nn_free, cand_free,
                           *(uses if len(uses) == 2 else (None, None)))
+    budget.extend(input_lines(nn_inputs, cand_inputs))
+    budget.extend(pin_lines(nn_pins))
+    budget.extend(attr_diff_lines(attr_entries, attr_summaries))
+    budget.extend(layout_lines(layout))
     for name, (value, _, _) in TARGET_MACROS.items():
         budget.append(f"target macro {name} = {value} (source rules and ELF checked)")
 
