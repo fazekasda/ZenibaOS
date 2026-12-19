@@ -173,6 +173,11 @@ void znr_publish_link(const zn_link_snapshot_t *snapshot, zn_status_t error);
 // Cleanup failed: reboot through the recovery path.
 void znr_request_reboot(void);
 int znr_holder(znr_grant_t *out);
+// For the WLAN aliases (znet_wlan.h): the bound service and its context, or
+// NULL; and a copy of the latest published snapshot (all zero before the
+// first), the one info() reads.
+const znr_service_t *znr_service(void **ctx);
+void znr_link(zn_link_snapshot_t *out);
 void znr_owner_stopped(uint8_t slot, uint32_t generation);
 void znr_force_stop(uint8_t cause);
 void znr_reset(void);
