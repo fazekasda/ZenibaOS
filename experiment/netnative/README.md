@@ -34,6 +34,7 @@ experiment stays disabled outside this image.
 | `nix build .#checks.x86_64-linux.netnative-profile-tests` | The N18 profile storage adapter, `firmware/net/profile_vfs.c`: the fixture `test/profile/profile_vfs.py` passes on the `netprofile` unix port, which carries the S06 FAT patch, and its control run on the same port without the patch shows the late close that the patch prevents. |
 | `nix build .#checks.x86_64-linux.netnative-trust-tests` | The N34 trust anchor reader, `firmware/net/trust.c`: the fixture `test/trust/trust.py` passes on the `nettrust` unix port. |
 | `nix build .#checks.x86_64-linux.netnative-dhcp-tests` | The N50 AP-only DHCP server, [`patches/n50-ap-dhcp-server.patch`](patches/n50-ap-dhcp-server.patch) on the pinned netutils server and lwIP core: bind failure, AP scope, option selection, lease reuse, saturation, identifier redaction, deinit, malformed input and four lwIP DHCP clients, plus a differential against the stock server, an Arm compile and mutants. No image applies the patch. See [`test/dhcp/README.md`](test/dhcp/README.md). |
+| `nix build .#checks.x86_64-linux.netnative-socket-tests` | The N57 socket objects `firmware/runtime/znet_socket.c`: nonblocking stream and datagram sockets, address methods, partial I/O, EOF, multicast, accepted ownership and the error table, over a model of the service on a unix port with ASan and UBSan, plus 22 mutants. The model is checked against the service headers, not the transport code. Target admission stays gated. See [`test/native/socket`](test/native/socket). |
 
 The image audit (`audit.py`) compares this image with the V1 candidate it
 derives from, without rewriting either image:
@@ -347,8 +348,17 @@ the first TLS start.
 
 **Cost.** Firmware use 1,758,700 B (+77,324 B over the candidate), free
 338,452 B, SRAM GC heap 221,284 B (candidate 279,252 B). The audit uses a
-reserve of 320 KiB for this image only, as the flash row of
-`docs/network-design.md` allows. Later rows have about 10 KB of room.
+reserve of 320 KiB (327,680 B) for this image only, as the flash row of
+`docs/network-design.md` allows after the 384 KiB floor failed at 338,452 B
+free. Exact headroom is 10,772 B. 320 KiB is not the tightest round figure
+(330 KiB would leave 532 B); it is a 64 KiB step under the V1 floor that
+leaves room for one small row. The same audit proves that the partition
+table and every volume offset equal the V1 ones, that both images fit the V1
+layout and that the V1 candidate UF2 digest is unchanged. The audit tests
+cover both floors at their boundary: the V1 floor passes at 393,216 B and
+fails one byte below, the netnative reserve passes at 327,680 B and fails one
+byte below, and an image that does not ask for the reserve is still held to
+the V1 floor.
 
 **Not in this image.** The N52 radio claim binding and
 `ZNET_WITH_RADIO`, the access point, listeners, multicast (N57) and the
@@ -361,3 +371,17 @@ the candidate and console fixtures and their mutants on the patched shell
 and volume owner with an adapter behind `zeniba_netsvc`. It proves the
 shell side only. Radio, DNS, TLS and clock behaviour on the badge need
 hardware evidence.
+
+**Evidence by kind (N45).** Adapter-only host evidence:
+`netnative-shell-workflow` passes both fixtures (`candidate`, `console`) with
+28 and 29 mutants, and records that `zeniba_netsvc.start`, `attach_volume`
+and `detach_volume` were called. The service behind it there is the V1
+Python service; no native service code runs in that check. Real service
+evidence: `tufty2350-netnative` builds the Arm image from
+`zeniba_net_service.c` and the `znx_*` Rust layer, and
+`tufty2350-netnative-service-link` reads its ELF: every service, facade,
+handover and `znx_*` symbol is defined and no network symbol is undefined,
+while the N52, N59 and N57 bindings stay out. The unix test ports cover the
+Settings and time surface (`netnative-wifi-native-tests`, 184 checks) over
+the production `ffi/wifi.rs`. Nothing yet runs the native service against a
+radio; that is hardware evidence.

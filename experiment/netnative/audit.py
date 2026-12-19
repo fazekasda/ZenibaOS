@@ -87,10 +87,12 @@ FREE_MIN = 384 * 1024
 # measured image cannot keep it, to set a separately justified reserve for
 # this image only. The wired image keeps 338,452 bytes free after the V1
 # Python service, its lab drivers and its C module are gone, 77,324 bytes less
-# than the candidate. 320 KiB is the largest round floor under that
-# measurement: it leaves 10,772 bytes of room, so every later row that adds
-# code must free what it adds or ask for a new decision. The V1 candidate and
-# every other image keep FREE_MIN.
+# than the candidate (free 415,776). 320 KiB is 64 KiB under the V1 floor. It
+# is not the tightest round figure: 330 KiB would still pass but leave 532
+# bytes, no room for any later row. 320 KiB leaves 10,772 bytes (3.2%), so
+# each later row that adds code must free what it adds or ask for a new
+# decision. The partition table and volume offsets stay the V1 ones (the
+# layout check) and the V1 candidate and every other image keep FREE_MIN.
 FREE_MIN_NETNATIVE = 320 * 1024
 # RP2350 SRAM: 512 KiB striped plus the two 4 KiB scratch banks.
 SRAM_START = 0x20000000
