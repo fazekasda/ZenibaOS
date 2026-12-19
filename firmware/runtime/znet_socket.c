@@ -12,8 +12,8 @@
 // (socket(), accept()), so a failed allocation consumes nothing, and a
 // failure after the service created it closes it at once. A socket that is
 // collected unclosed is closed by its finaliser through the same path. The
-// stream protocol serves readinto and write, and its ioctl serves close
-// only: N58 adds the poll request there.
+// stream protocol serves readinto and write, and its ioctl serves close and
+// the poll request, which znet_poll.c answers.
 //
 // Locking. This file holds no lock. Its counters are atomic, the service
 // pointer is set at boot, and a call into the service never happens inside
@@ -28,6 +28,7 @@
 
 #include "net_abi.h"
 #include "zeniba_ipc_py.h"
+#include "znet_poll.h"
 #include "znet_socket.h"
 
 // Python-visible numbers. The socket options keep the vendor's values where
@@ -376,10 +377,40 @@ static mp_uint_t znsk_stream_write(mp_obj_t self_in, const void *buf, mp_uint_t 
     return (mp_uint_t)rc;
 }
 
-// Close only. N58 adds MP_STREAM_POLL here.
+// The readiness of one socket for znet_poll.c: one question to the service,
+// no raise. A socket that is closed, or that the service no longer knows
+// (its owner stopped, shutdown, a reused index), is POLLNVAL, so a pass over
+// many sockets still answers for the others. The wrong instance is EBADF.
+int znsk_ready(mp_obj_t obj, uint32_t *ready) {
+    znsk_socket_t *self = socket_ptr(obj);
+    *ready = ZNSK_READY_NVAL;
+    if (!self->open) {
+        return 0;
+    }
+    if (!owner_ok(self)) {
+        return MP_EBADF;
+    }
+    if (service == NULL) {
+        return 0;
+    }
+    uint32_t bits = 0;
+    int32_t rc = service->poll(service_ctx, &self->id, &bits);
+    if (rc == -ZNSK_E_BADF) {
+        return 0;
+    }
+    if (rc != 0 || (bits & ~ZNSK_READY_MASK) != 0) {
+        COUNT(bad_result);
+        return MP_EIO;
+    }
+    *ready = bits;
+    return 0;
+}
+
+// Close and poll. The poll request is answered by znet_poll.c.
 static mp_uint_t znsk_stream_ioctl(mp_obj_t self_in, mp_uint_t request, uintptr_t arg, int *errcode) {
-    (void)arg;
     switch (request) {
+        case MP_STREAM_POLL:
+            return znpl_socket_poll(self_in, arg, errcode);
         case MP_STREAM_CLOSE: {
             znsk_socket_t *self = socket_ptr(self_in);
             if (self->open && !owner_ok(self)) {

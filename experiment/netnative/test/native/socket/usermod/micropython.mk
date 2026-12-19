@@ -6,6 +6,7 @@ ZENIBA_RUNTIME_DIR := $(USERMOD_DIR)/../../../../../../firmware/runtime
 ZENIBA_NET_DIR := $(USERMOD_DIR)/../../../../../../firmware/net
 
 SRC_USERMOD += $(ZENIBA_RUNTIME_DIR)/znet_socket.c
+SRC_USERMOD += $(ZENIBA_RUNTIME_DIR)/znet_poll.c
 SRC_USERMOD += $(USERMOD_DIR)/zstest.c
 # ZNSK_ALLOC_HOOK runs where accept() builds its result, to inject a failed
 # allocation after the service created the child.
