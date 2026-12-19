@@ -5,6 +5,7 @@
 //! separate test target.
 
 pub mod abi;
+pub mod admission;
 pub mod claim;
 pub mod handles;
 pub mod http;
