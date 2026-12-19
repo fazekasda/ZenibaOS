@@ -229,6 +229,12 @@
 #            the readiness contract of znet_socket.h. Directed cases, the
 #            vendor select.poll over the same sockets, and planted mutants.
 #            The model is checked against the header, not the transport rows.
+# guestResolverTests: patches/n60-guest-resolver.patch, the guest resolver seam
+#            of zeniba_loader.c (N60) staged with --fuzz=0 and kept out of
+#            every image: managed network, socket and select imports for bound
+#            guests in both slots, package shadowing where the pin allows it,
+#            unbound stock imports, per-instance caches, and numeric or pending
+#            named getaddrinfo over the real N23 resolver, plus mutants.
 # timeQueryTests: firmware/net/time_query.c, the system time query (N29),
 #            with the real resolver.c and udp.c and the rules of
 #            firmware/src/net/sntp.rs through a test-only Rust shim, over
@@ -2734,6 +2740,70 @@ PYDUP
     '';
   };
 
+  # N60: test/native/guest_resolver on its own unix port. A staged copy of
+  # zeniba_loader.c with patches/n60-guest-resolver.patch and its znet_guest.c
+  # seam, the real N23 resolver over a scripted DNS client, and the real
+  # N59/N57/N58 module globals; forward and worker slots, package shadowing,
+  # unbound stock imports, cache isolation, numeric and pending named lookup,
+  # and mutants. The patch is not applied to V1 or any image.
+  guestResolverTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-guest-resolver-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/guest_resolver
+        ./patches/n60-guest-resolver.patch
+        ../../firmware/runtime/zeniba_loader.c
+        ../../firmware/runtime/zeniba_loader.h
+        ../../firmware/runtime/znet_socket.c
+        ../../firmware/runtime/znet_socket.h
+        ../../firmware/runtime/znet_poll.c
+        ../../firmware/runtime/znet_poll.h
+        ../../firmware/runtime/znet_wlan.c
+        ../../firmware/runtime/znet_wlan.h
+        ../../firmware/runtime/znet_radio.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/runtime/tests/unix/zeniba/zltest.c
+        ../../firmware/net/net_abi.h
+        ../../firmware/net/resolver.c
+        ../../firmware/net/resolver.h
+        ../../firmware/net/scan.h
+        ../../firmware/net/scan_service.h
+      ];
+    };
+    nativeBuildInputs = [
+      pkgs.python3
+      pkgs.patch
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/guest_resolver/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/guest_resolver" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in standard_imports package_shadowing unbound_system_imports cache_isolation \
+        numeric_lookup named_lookup teardown_cancels lookup_errors; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   loader staged with the guest resolver patch' test-log
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'guest resolver: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 12
+      test "$(tail -n 1 test-log)" = "guest resolver host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # The runtime directory the link check builds from: the image's runtime
   # sources with the N13 and N14a patches applied and the two network
   # tables and the N14b znet module (modznet.c) added to the user C module,
@@ -3193,6 +3263,7 @@ in
     wlanTests
     socketTests
     pollTests
+    guestResolverTests
     multicastTests
     portLockLink
     timeQueryTests
