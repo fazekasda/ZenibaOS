@@ -6,9 +6,11 @@
 # bounded batch when the listener is readable, reads a bounded batch per
 # client and keeps unsent bytes in the client's tail until a writable
 # notification. A partial send or EAGAIN leaves the tail and the poll mask for
-# the next callback; nothing spins.
+# the next callback; nothing spins. A client that makes no send progress for
+# IDLE_MS is closed from the normal callback check.
 import select
 import socket
+import time
 import znet
 
 PORT = 7000
@@ -16,6 +18,7 @@ MAX_CLIENTS = 4
 READ_SIZE = 256
 MAX_READS = 2
 MAX_ACCEPTS = 4
+IDLE_MS = 15000
 EAGAIN = 11
 ENOMEM = 12
 
@@ -44,11 +47,18 @@ def setup():
     if S["listener"] is not None:
         return
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.setblocking(False)
-    listener.bind(("0.0.0.0", PORT))
-    listener.listen(MAX_CLIENTS)
-    poller = select.poll()
-    poller.register(listener, select.POLLIN)
+    try:
+        listener.setblocking(False)
+        listener.bind(("0.0.0.0", PORT))
+        listener.listen(MAX_CLIENTS)
+        poller = select.poll()
+        poller.register(listener, select.POLLIN)
+    except Exception:  # noqa: BLE001 - close what setup created, then report
+        try:
+            listener.close()
+        except OSError:
+            pass
+        raise
     S["listener"] = listener
     S["poller"] = poller
 
@@ -125,17 +135,25 @@ def accept():
             except OSError:
                 pass
             continue
-        sock.setblocking(False)
-        client = {"sock": sock, "addr": addr, "out": bytearray(), "eof": False}
-        S["clients"].append(client)
+        client = {"sock": sock, "addr": addr, "out": bytearray(), "eof": False,
+                  "seen": time.ticks_ms()}
         try:
+            sock.setblocking(False)
+            S["clients"].append(client)
             S["poller"].register(sock, select.POLLIN)
-        except OSError:
-            S["clients"].remove(client)
+        except Exception:  # noqa: BLE001 - close what accept created, then report
+            if S["poller"] is not None:
+                try:
+                    S["poller"].unregister(sock)
+                except OSError:
+                    pass
+            if client in S["clients"]:
+                S["clients"].remove(client)
             try:
                 sock.close()
             except OSError:
                 pass
+            raise
 
 
 def send_once(client):
@@ -149,6 +167,7 @@ def send_once(client):
         return
     if n:
         client["out"] = out[n:]
+        client["seen"] = time.ticks_ms()
     if not client["out"] and client["eof"]:
         drop(client)
 
@@ -207,4 +226,8 @@ def serve():
             if client in S["clients"]:
                 interested(client)
         if client in S["clients"] and flags & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+            drop(client)
+    now = time.ticks_ms()
+    for client in list(S["clients"]):
+        if time.ticks_diff(now, client["seen"]) >= IDLE_MS:
             drop(client)

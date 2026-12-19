@@ -6,6 +6,7 @@
 # the N14 runtime fixture; the service is the N57 model in zstest.c. Prints
 # "case_<name>: ok" for each case and "examples: ok" last.
 import sys
+import time
 
 import _zltest as zl
 import _zngtest as zz
@@ -19,7 +20,9 @@ FG, GEN = 0, 1
 BASE = sys.argv[1]
 CASE = ["start"]
 
-# Service error code for a reset, znet_socket.h.
+# Service error codes, znet_socket.h.
+E_ADDRINUSE = 8
+E_NOMEM = 9
 E_CONNRESET = 10
 
 PEER1 = b"\x0a\x00\x00\x11"
@@ -242,6 +245,63 @@ def case_tcp_eagain_bound():
     eq(bytes(client["out"]), b"", "tail drained")
 
 
+def case_tcp_idle_deadline():
+    m, rig = tcp_up()
+    m.IDLE_MS = 50
+    check(zs.peer_connect(TCP_PORT, PEER1, 4001), "stalled peer queued")
+    check(zs.peer_connect(TCP_PORT, PEER2, 4002), "active peer queued")
+    eq(rig.turn(m), 1, "accept callback")
+    stalled = client_at(m, (PEER1_NAME, 4001))
+    active = client_at(m, (PEER2_NAME, 4002))
+    check(stalled is not None and active is not None, "both clients")
+    stalled_idx = stalled["sock"].resource[0]
+    active_idx = active["sock"].resource[0]
+    # The stalled peer never reads: its window stays empty and the tail waits.
+    zs.set_window(stalled_idx, 0)
+    eq(zs.peer_send(stalled_idx, b"stalled"), len(b"stalled"), "stalled payload queued")
+    eq(rig.turn(m), 1, "stalled read callback")
+    eq(bytes(stalled["out"]), b"stalled", "stalled tail waiting")
+    # The active peer echoes before the deadline.
+    eq(zs.peer_send(active_idx, b"before"), len(b"before"), "active payload queued")
+    eq(rig.turn(m), 1, "active callback")
+    eq(zs.peer_read(active_idx), b"before", "active echoed before deadline")
+    time.sleep_ms(100)
+    # The active peer makes progress in the same callback that expires the stalled one.
+    eq(zs.peer_send(active_idx, b"after"), len(b"after"), "second active payload queued")
+    eq(rig.turn(m), 1, "deadline callback")
+    check(client_at(m, (PEER1_NAME, 4001)) is None, "stalled peer closed after deadline")
+    check(client_at(m, (PEER2_NAME, 4002)) is not None, "active peer kept")
+    eq(zs.peer_read(active_idx), b"after", "active echoed after deadline")
+    eq(bytes(active["out"]), b"", "active tail drained")
+    eq(zs.live(), 2, "listener and active client remain")
+    rig.sync(m)
+    eq(sorted(rig.tracked.keys()), sorted([m.S["listener"].resource[0], active_idx]),
+       "only the listener and active peer tracked")
+
+
+def setup_fails(root, op, code, what):
+    clean()
+    m = launch(root)
+    zs.force(op, -code)
+    try:
+        link_up(m)
+    except OSError:
+        pass
+    else:
+        raise Fail("%s: %s not reported" % (CASE[0], what))
+    check(m.S.get("listener") is None and m.S.get("sock") is None, what + ": no socket kept")
+    check(m.S.get("poller") is None and m.S.get("clients", []) == [], what + ": no poller kept")
+    eq(zs.live(), 0, what + ": no leaked socket")
+    eq(zs.mcast(), (0, 0, 0, 0), what + ": no membership left")
+
+
+def case_setup_failure_cleanup():
+    setup_fails("tcp", "bind", E_ADDRINUSE, "TCP bind failure")
+    setup_fails("tcp", "listen", E_NOMEM, "TCP listen failure")
+    setup_fails("udp", "bind", E_ADDRINUSE, "UDP bind failure")
+    setup_fails("udp", "option", E_NOMEM, "UDP join failure")
+
+
 def case_udp_unicast_and_multicast():
     clean()
     m = launch("udp")
@@ -320,6 +380,8 @@ CASES = (
     ("tcp_several_peers", case_tcp_several_peers),
     ("tcp_eof_and_reset", case_tcp_eof_and_reset),
     ("tcp_eagain_bound", case_tcp_eagain_bound),
+    ("tcp_idle_deadline", case_tcp_idle_deadline),
+    ("setup_failure_cleanup", case_setup_failure_cleanup),
     ("udp_unicast_and_multicast", case_udp_unicast_and_multicast),
     ("no_busy_loop", case_no_busy_loop),
 )

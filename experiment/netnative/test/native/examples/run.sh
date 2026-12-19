@@ -28,7 +28,8 @@ jobs=${JOBS:-4}
 mutants=(
   'tcp_echo_short_writes|examples/tcp/main.py|s/        client\["out"\] = out\[n:\]/        client["out"] = bytearray()/'
   'tcp_eagain_bound|examples/tcp/main.py|s/        if err\.args and err\.args\[0\] == EAGAIN:\n            return/        if err.args and err.args[0] == EAGAIN:\n            for _ in range(8):\n                try:\n                    client["sock"].send(out)\n                except OSError:\n                    pass\n            return/'
-  'udp_unicast_and_multicast|examples/udp/main.py|s/                sock\.setsockopt\(socket\.IPPROTO_IP, socket\.IP_DROP_MEMBERSHIP, MREQ\)/                pass/'
+  'udp_unicast_and_multicast|examples/udp/main.py|s/        sock\.setsockopt\(socket\.IPPROTO_IP, socket\.IP_DROP_MEMBERSHIP, MREQ\)/        pass/'
+  'tcp_idle_deadline|examples/tcp/main.py|s/        if time\.ticks_diff\(now, client\["seen"\]\) >= IDLE_MS:/        if False:/'
 )
 
 mkdir -p "$work"

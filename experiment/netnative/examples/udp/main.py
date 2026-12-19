@@ -37,15 +37,33 @@ def ready(ctx, handle):
         serve()
 
 
+def leave(sock):
+    try:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, MREQ)
+    except OSError:
+        pass
+
+
 def setup():
     if S["sock"] is not None:
         return
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setblocking(False)
-    sock.bind(("0.0.0.0", PORT))
-    sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, MREQ)
-    poller = select.poll()
-    poller.register(sock, select.POLLIN)
+    joined = False
+    try:
+        sock.setblocking(False)
+        sock.bind(("0.0.0.0", PORT))
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, MREQ)
+        joined = True
+        poller = select.poll()
+        poller.register(sock, select.POLLIN)
+    except Exception:  # noqa: BLE001 - leave, close what setup created, then report
+        if joined:
+            leave(sock)
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
     S["sock"] = sock
     S["poller"] = poller
     S["joined"] = True
@@ -60,10 +78,7 @@ def close():
             except OSError:
                 pass
         if S["joined"]:
-            try:
-                sock.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, MREQ)
-            except OSError:
-                pass
+            leave(sock)
             S["joined"] = False
         try:
             sock.close()

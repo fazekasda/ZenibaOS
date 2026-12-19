@@ -239,9 +239,11 @@
 #            examples/, on a unix port (variant zeniba-netexamples, ASan and
 #            UBSan) through the staged N60 seam and the real N14 znet module:
 #            nonblocking listener and poll(0) callbacks, short writes with kept
-#            tails, several peers, EOF and reset, UDP unicast/multicast echo
-#            with join and leave counts, bounded service calls on idle
-#            callbacks and no calls without a notification, plus mutants.
+#            tails, several peers, EOF and reset, a stalled peer closed at its
+#            idle deadline while another keeps echoing, setup failure cleanup,
+#            UDP unicast/multicast echo with join and leave counts, bounded
+#            service calls on idle callbacks and no calls without a
+#            notification, plus mutants.
 # timeQueryTests: firmware/net/time_query.c, the system time query (N29),
 #            with the real resolver.c and udp.c and the rules of
 #            firmware/src/net/sntp.rs through a test-only Rust shim, over
@@ -2817,8 +2819,8 @@ PYDUP
   # and the real N14 znet base module, over the N57/N58 socket and poll
   # bindings, the N57 service model (zstest.c), the N60 DNS fixture (zngtest.c)
   # and the N14 runtime fixture (zntest.c). Callback echo with forced short
-  # writes, several peers, EOF/reset, UDP multicast join/leave, no busy loop,
-  # and mutants.
+  # writes, several peers, EOF/reset, stalled-peer deadline, setup failure
+  # cleanup, UDP multicast join/leave, no busy loop, and mutants.
   examplesTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-examples-tests";
     src = fs.toSource {
@@ -2871,13 +2873,14 @@ PYDUP
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
       for c in seam_imports tcp_echo_short_writes tcp_several_peers tcp_eof_and_reset \
-        tcp_eagain_bound udp_unicast_and_multicast no_busy_loop; do
+        tcp_eagain_bound tcp_idle_deadline setup_failure_cleanup \
+        udp_unicast_and_multicast no_busy_loop; do
         grep -qx "case_$c: ok" test-log
       done
       grep -qx 'ok   loader staged with the guest resolver patch' test-log
       grep -qx 'ok   unix port built' test-log
       grep -qx 'examples: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 3
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 4
       test "$(tail -n 1 test-log)" = "examples host tests: ok"
     '';
     installPhase = ''

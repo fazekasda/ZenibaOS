@@ -15,5 +15,8 @@ multicast echo loop that this example ports.
 
 `start(ctx)` registers the watch once. The socket is registered with the
 poller once; every callback polls once, handles at most four datagrams and
-returns promptly. The socket state is in `S` so the host check can script
-datagrams and count joins and leaves.
+returns promptly. Setup leaves the group (if already joined), closes the
+socket it created and re-raises when `setblocking`, `bind`, the join or
+poller registration fails. The datagram echo keeps no per-peer state. The
+socket state is in `S` so the host check can script datagrams and count joins
+and leaves.
