@@ -43,8 +43,11 @@ The final module audit (N46) adds:
     zeniba_net facade the worker imports are present as ELF symbols and
     strings;
   * SDK and dependency pins (MicroPython, pico-sdk, lwIP, Mbed TLS and
-    cyw43-driver) from the two image derivations' pinned sources, with
-    the same revisions and hashes and the values reported;
+    cyw43-driver) extracted independently from each built ELF and each
+    image's own source tree: version headers and a content digest of the
+    source tree, plus the version identifiers each ELF embeds
+    (MicroPython banner/upstream version, Pico SDK binary info, Mbed TLS
+    version, cyw43 firmware ID), compared between the images and reported;
   * the V1 384 KiB floor and the netnative-only 320 KiB reserve at their
     exact boundaries, the flash layout and volume offsets unchanged, and
     the margin above the netnative reserve;
@@ -69,6 +72,7 @@ to the abiCheck target, not this audit.
 
 import argparse
 import hashlib
+import os
 import pathlib
 import re
 import struct
@@ -133,8 +137,17 @@ NATIVE_MODULES = {
     "zeniba_net": ("znlg_facade", "znh_service_started"),
 }
 # SDK and dependency pins reported and compared between the native image
-# and V1. The manifests come from each image's pinned sources.
+# and V1. Each image gets its own manifest from its built ELF and its own
+# source tree, never from a shared passthru. PIN_TREES maps a pin to its
+# source directory and top-level directory names to exclude.
 PIN_NAMES = ("micropython", "pico-sdk", "lwip", "mbedtls", "cyw43-driver")
+PIN_TREES = {
+    "micropython": ("micropython", ("lib",)),
+    "pico-sdk": ("micropython/lib/pico-sdk", ()),
+    "lwip": ("micropython/lib/lwip", ()),
+    "mbedtls": ("micropython/lib/mbedtls", ()),
+    "cyw43-driver": ("micropython/lib/cyw43-driver", ()),
+}
 # Two existing TLS clients must still fit (docs/network-design.md, TLS
 # and VM row).
 TLS_CLIENTS = 2
@@ -238,6 +251,16 @@ class Elf:
 
     def _cstr(self, off):
         return self.blob[off:self.blob.index(b"\0", off)].decode()
+
+    def cstring(self, addr, max_len=256):
+        """The NUL-terminated string at addr, limited to max_len bytes."""
+        out = bytearray()
+        for i in range(max_len):
+            b = self.read(addr + i, 1)
+            if b == b"\0":
+                return out.decode()
+            out += b
+        raise ValueError(f"unterminated string at 0x{addr:08x}")
 
     def section(self, name):
         """(addr, size) of a section, (0, 0) when absent."""
@@ -443,11 +466,21 @@ def frozen_contains(frozen, module):
 
 
 def elf_has_string(elf, value):
-    """Whether the NUL-terminated value is in the ELF's .rodata."""
+    """Whether the exact NUL-terminated value is a string in the ELF's
+    .rodata (not a suffix of a longer string)."""
     addr, size = elf.section(".rodata")
     if not size:
         return False
-    return value.encode() + b"\0" in elf.read(addr, size)
+    needle = value.encode() + b"\0"
+    data = elf.read(addr, size)
+    start = 0
+    while True:
+        i = data.find(needle, start)
+        if i < 0:
+            return False
+        if i == 0 or data[i - 1] == 0:
+            return True
+        start = i + 1
 
 
 def module_checks(tag, elf, nn_frozen, cand_frozen):
@@ -482,17 +515,155 @@ def digest_checks(cand_sha, nn_sha):
     ]
 
 
+def tree_digest(source, rel, exclude=()):
+    """A deterministic content digest of a source tree directory.
+
+    Paths, symlinks and file bytes are hashed in sorted order. Top-level
+    directory names in exclude are skipped."""
+    base = pathlib.Path(source) / rel
+    if not base.is_dir():
+        raise ValueError(f"missing source tree {base}")
+    h = hashlib.sha256()
+    for cur, dirs, files in os.walk(base):
+        curp = pathlib.Path(cur)
+        relcur = curp.relative_to(base).as_posix()
+        dirs[:] = sorted(d for d in dirs if not (relcur == "." and d in exclude))
+        h.update(b"D\0" + relcur.encode() + b"\0")
+        for name in sorted(files):
+            p = curp / name
+            r = name if relcur == "." else relcur + "/" + name
+            if p.is_symlink():
+                h.update(b"L\0" + r.encode() + b"\0" + os.readlink(p).encode() + b"\0")
+            elif p.is_file():
+                h.update(b"F\0" + r.encode() + b"\0")
+                with p.open("rb") as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        h.update(chunk)
+                h.update(b"\0")
+    return "sha256:" + h.hexdigest()
+
+
+def _match_version(text, pattern, what):
+    m = re.search(pattern, text, re.M)
+    if not m:
+        raise ValueError(f"cannot read {what}")
+    return m.group(1)
+
+
+def source_pin_versions(source):
+    """Versions read from the image's own dependency source trees."""
+    source = pathlib.Path(source)
+
+    def read(rel):
+        return (source / rel).read_text()
+
+    mp = read("micropython/py/mpconfig.h")
+    mp_v = ".".join(_match_version(
+        mp, rf"^\s*#define\s+MICROPY_VERSION_{part}\s+(\d+)", f"MICROPY_VERSION_{part}")
+        for part in ("MAJOR", "MINOR", "MICRO"))
+    pico = read("micropython/lib/pico-sdk/pico_sdk_version.cmake")
+    pv = {part: _match_version(
+        pico, rf"^\s*set\(PICO_SDK_VERSION_{part}\s+([^)\s]+)\)", f"PICO_SDK_VERSION_{part}")
+        for part in ("MAJOR", "MINOR", "REVISION")}
+    pico_v = f"{pv['MAJOR']}.{pv['MINOR']}.{pv['REVISION']}"
+    pre = re.search(r"^\s*set\(PICO_SDK_VERSION_PRE_RELEASE_ID\s+([^)\s]+)\)", pico, re.M)
+    if pre:
+        pico_v += "-" + pre.group(1)
+    lw = read("micropython/lib/lwip/src/include/lwip/init.h")
+    lw_v = ".".join(_match_version(
+        lw, rf"^\s*#define\s+LWIP_VERSION_{part}\s+(\d+)", f"LWIP_VERSION_{part}")
+        for part in ("MAJOR", "MINOR", "REVISION"))
+    rc = re.search(r"^\s*#define\s+LWIP_VERSION_RC\s+(\w+)", lw, re.M)
+    if rc and rc.group(1) != "LWIP_RC_RELEASE":
+        lw_v += "-" + rc.group(1)
+    mb = read("micropython/lib/mbedtls/include/mbedtls/build_info.h")
+    mb_v = _match_version(
+        mb, r'^\s*#define\s+MBEDTLS_VERSION_STRING\s+"([^"]+)"', "MBEDTLS_VERSION_STRING")
+    cy = read("micropython/lib/cyw43-driver/src/cyw43.h")
+    cy_v = ".".join(_match_version(
+        cy, rf"^\s*#define\s+CYW43_VERSION_{part}\s+(\d+)", f"CYW43_VERSION_{part}")
+        for part in ("MAJOR", "MINOR", "MICRO"))
+    return {"micropython": mp_v, "pico-sdk": pico_v, "lwip": lw_v,
+            "mbedtls": mb_v, "cyw43-driver": cy_v}
+
+
+def binary_info_string(elf, wanted_id):
+    """The binary_info ID_AND_STRING value for wanted_id in the ELF."""
+    addr, size = elf.section(".binary_info")
+    if not size:
+        raise ValueError("ELF has no .binary_info")
+    data = elf.read(addr, size)
+    found = []
+    for off in range(0, size, 4):
+        ptr, = struct.unpack_from("<I", data, off)
+        try:
+            core = elf.read(ptr, 4)
+        except ValueError:
+            continue
+        typ, tag = struct.unpack("<HH", core)
+        if typ != 6 or tag != 0x5052:
+            continue
+        id_, val = struct.unpack("<II", elf.read(ptr + 4, 8))
+        if id_ == wanted_id:
+            found.append(elf.cstring(val))
+    if len(found) != 1:
+        raise ValueError(f"binary info id 0x{wanted_id:08x}: found {found}")
+    return found[0]
+
+
+def pin_elf_evidence(elf):
+    """The pin identifiers each built ELF actually embeds."""
+    blob = elf.blob
+    mp = re.search(rb"\d+\.\d+\.\d+; MicroPython ([^\x00 ]+) on [^\x00]+", blob)
+    up = re.search(rb"MicroPython-([0-9]+\.[0-9]+\.[0-9]+)-arm", blob)
+    if not mp or not up:
+        raise ValueError("MicroPython version strings not found in ELF")
+    tag = re.sub(r"-zenibaos-(?:v1-candidate|netnative)$", "", mp.group(1).decode())
+    mp_ev = f"banner={tag}/upstream={up.group(1).decode()}"
+    pico_ev = f"binary_info={binary_info_string(elf, 0x5360b3ab)}"
+    mbed = sorted(set(x.decode() for x in
+                      re.findall(rb"Mbed TLS ([0-9]+\.[0-9]+\.[0-9]+)\x00", blob)))
+    if len(mbed) != 1:
+        raise ValueError(f"Mbed TLS version strings in ELF: {mbed}")
+    fw = sorted(set(x.decode() for x in re.findall(rb"JCYW[0-9A-Za-z_.-]+", blob)))
+    if len(fw) != 1:
+        raise ValueError(f"cyw43 firmware identifiers in ELF: {fw}")
+    return {"micropython": mp_ev, "pico-sdk": pico_ev,
+            "lwip": "no-embedded-version", "mbedtls": f"banner={mbed[0]}",
+            "cyw43-driver": f"firmware={fw[0]}"}
+
+
+def extract_pins(elf_path, source):
+    """The actual pin manifest of one built image: {name: (version,
+    source digest, embedded ELF identifier)}. Reads the image's built ELF
+    and its own source tree, never a shared passthru."""
+    elf = Elf(pathlib.Path(elf_path).read_bytes())
+    versions = source_pin_versions(source)
+    evidence = pin_elf_evidence(elf)
+    digests = {name: tree_digest(source, rel, ex)
+               for name, (rel, ex) in PIN_TREES.items()}
+    return {name: (versions[name], digests[name], evidence[name]) for name in PIN_NAMES}
+
+
+def format_pins(pins):
+    """A 'name version source-digest elf-evidence' pin manifest."""
+    return "".join(f"{name} {pins[name][0]} {pins[name][1]} {pins[name][2]}\n"
+                   for name in PIN_NAMES)
+
+
 def parse_pins(text):
-    """{name: (rev, hash)} from a pin manifest of 'name rev hash' lines."""
+    """{name: (version, source digest, elf evidence)} from a pin manifest."""
     pins = {}
     for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
         parts = line.split()
-        if len(parts) != 3 or not all(parts):
+        if len(parts) != 4 or not all(parts):
             raise ValueError(f"malformed pin line: {line!r}")
-        pins[parts[0]] = (parts[1], parts[2])
+        if parts[0] in pins:
+            raise ValueError(f"duplicate pin line: {line!r}")
+        pins[parts[0]] = (parts[1], parts[2], parts[3])
     return pins
 
 
@@ -501,18 +672,19 @@ def pin_checks(nn_pins, cand_pins):
     out = []
     for name in PIN_NAMES:
         a, b = nn_pins.get(name), cand_pins.get(name)
-        same = a is not None and b is not None and a == b and all(a) and all(b)
+        same = (a is not None and b is not None and a == b
+                and all(a) and all(b))
         out.append((same, f"pin {name}: native and V1 match",
                     f"native {a}, candidate {b}"))
     return out
 
 
 def pin_lines(pins):
-    """The pinned SDK and dependency revisions and hashes as report rows."""
-    rows = ["== SDK and dependency pins (reference/tufty2350/sources.nix)"]
+    """The actual built SDK and dependency pins as report rows."""
+    rows = ["== SDK and dependency pins (actual built ELF and image source tree)"]
     for name in PIN_NAMES:
-        rev, h = pins.get(name, (None, None))
-        rows.append(f"{name:<34} rev {rev}  hash {h}")
+        ver, digest, elf = pins.get(name, (None, None, None))
+        rows.append(f"{name:<34} rev {ver}  source {digest}  elf {elf}")
     return rows
 
 
@@ -675,8 +847,6 @@ def budget_lines(nn, cand, nn_cfg, cand_cfg, nn_free, cand_free, nn_use, cand_us
     frozen_delta = len(nn["frozen"]) - len(cand["frozen"])
     rows.append(f"SRAM GC heap delta: {gc_delta:+d} bytes")
     rows.append(f"frozen module delta: {frozen_delta:+d} modules")
-    if nn_free is not None:
-        rows.append(f"native floor margin: {nn_free - FREE_MIN_NETNATIVE} bytes above {FREE_MIN_NETNATIVE}")
     return rows
 
 
@@ -699,24 +869,57 @@ def finish(out_dir, budget=()):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--image", required=True, type=pathlib.Path,
+    p.add_argument("--image", type=pathlib.Path,
                    help="the netnative image derivation")
-    p.add_argument("--candidate", required=True, type=pathlib.Path,
+    p.add_argument("--candidate", type=pathlib.Path,
                    help="the V1 candidate image derivation")
-    p.add_argument("--source", required=True, type=pathlib.Path,
-                   help="the netnative image's source tree")
-    p.add_argument("--candidate-source", required=True, type=pathlib.Path,
+    p.add_argument("--source", type=pathlib.Path,
+                   help="the netnative image's source tree (or --extract-pins source)")
+    p.add_argument("--candidate-source", type=pathlib.Path,
                    help="the V1 candidate image's source tree")
-    p.add_argument("--layout", required=True, type=pathlib.Path,
+    p.add_argument("--layout", type=pathlib.Path,
                    help="experiment/storage/layout.py")
-    p.add_argument("--layout-header", required=True, type=pathlib.Path,
+    p.add_argument("--layout-header", type=pathlib.Path,
                    help="firmware/storage/zeniba_layout.h")
-    p.add_argument("--pins", required=True, type=pathlib.Path,
-                   help="the netnative image's pinned-source manifest")
-    p.add_argument("--candidate-pins", required=True, type=pathlib.Path,
-                   help="the V1 candidate image's pinned-source manifest")
-    p.add_argument("--out", required=True, type=pathlib.Path)
+    p.add_argument("--pins", type=pathlib.Path,
+                   help="the netnative image's extracted pin manifest")
+    p.add_argument("--candidate-pins", type=pathlib.Path,
+                   help="the V1 candidate image's extracted pin manifest")
+    p.add_argument("--out", type=pathlib.Path)
+    p.add_argument("--extract-pins", action="store_true",
+                   help="write one image's pin manifest from --elf and --source")
+    p.add_argument("--elf", type=pathlib.Path,
+                   help="the built ELF for --extract-pins")
+    p.add_argument("--check-pins", action="store_true",
+                   help="compare two pin manifests from --pins and --candidate-pins")
     args = p.parse_args()
+
+    if args.extract_pins:
+        if args.elf is None or args.source is None:
+            p.error("--extract-pins needs --elf and --source")
+        try:
+            sys.stdout.write(format_pins(extract_pins(args.elf, args.source)))
+        except (OSError, ValueError) as e:
+            print(f"pin extraction failed: {e}", file=sys.stderr)
+            return 1
+        return 0
+    if args.check_pins:
+        if args.pins is None or args.candidate_pins is None:
+            p.error("--check-pins needs --pins and --candidate-pins")
+        try:
+            nn_pins = parse_pins(args.pins.read_text())
+            cand_pins = parse_pins(args.candidate_pins.read_text())
+        except (OSError, ValueError) as e:
+            print(f"FAIL  the pin manifests are readable  {e}")
+            return 1
+        results = pin_checks(nn_pins, cand_pins)
+        for ok, label, detail in results:
+            print(f"{'ok  ' if ok else 'FAIL'}  {label}  {detail}")
+        return 0 if all(ok for ok, _, _ in results) else 1
+    for name in ("image", "candidate", "source", "candidate_source", "layout",
+                 "layout_header", "pins", "candidate_pins", "out"):
+        if getattr(args, name) is None:
+            p.error(f"--{name.replace('_', '-')} is required")
 
     nn_uf2 = args.image / "zenibaos-netnative.uf2"
     nn_elf = args.image / "zenibaos-netnative.elf"
@@ -779,8 +982,8 @@ def main():
     for ok, label, detail in digest_checks(cand_sha, nn_sha):
         check(ok, label, detail)
 
-    # Pins: the SDK and dependency pins are the same for both images and
-    # reported below.
+    # Pins: the SDK and dependency pins are extracted from each built ELF
+    # and each image's own source tree, compared and reported below.
     try:
         nn_pins = parse_pins(args.pins.read_text())
         cand_pins = parse_pins(args.candidate_pins.read_text())

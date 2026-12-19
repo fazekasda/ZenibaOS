@@ -106,8 +106,12 @@ derives from, without rewriting either image:
   and names `zeniba_netsvc`, `zeniba_wifi`, `zeniba_wifiscan` and the
   `zeniba_net` facade (`znlg_facade` and the handover); the SDK and
   dependency pins (MicroPython, pico-sdk, lwIP, Mbed TLS, cyw43-driver)
-  match between the two image derivations and are reported with their
-  revisions and hashes; the 384 KiB V1 floor and the 320 KiB native reserve
+  are extracted independently from each built ELF and each image's own
+  source tree and match between the images: the version headers and a
+  content digest of each source tree, plus the version identifiers each
+  ELF embeds (MicroPython banner and upstream version, Pico SDK binary
+  info, Mbed TLS version, cyw43 firmware ID), are reported; the 384 KiB V1
+  floor and the 320 KiB native reserve
   pass exactly at their boundaries and fail one byte below; and the report
   states the net flash cost or savings, GC heap delta, frozen module delta
   and margin above the native floor.
@@ -441,9 +445,16 @@ audits the built ELF and UF2 directly. It reads `mp_frozen_names` from the
 ELF and requires the nine replaced Python modules to be absent and the
 candidate to keep them, while the native module symbols and names
 `zeniba_netsvc`, `zeniba_wifi`, `zeniba_wifiscan` and the `zeniba_net`
-facade (with `znlg_facade` and the handover) are present. It compares the
-pinned MicroPython, pico-sdk, lwIP, Mbed TLS and cyw43-driver revisions and
-hashes of the native image and V1, reporting each pin in `budget.txt`. It
+facade (with `znlg_facade` and the handover) are present. It extracts
+MicroPython, pico-sdk, lwIP, Mbed TLS and cyw43-driver pins independently
+for the native image and V1 from each built ELF and each image's own source
+tree (never from a shared `passthru.sources`): the source version headers
+and tree content digest, plus the identifiers embedded in each ELF
+(MicroPython banner/upstream version, Pico SDK binary info, Mbed TLS
+version, cyw43 firmware ID), are compared and reported in `budget.txt`.
+The check also mutates one real ELF's Mbed TLS version string, re-extracts
+its manifest with the same command and requires the manifest to differ and
+the pin audit to fail, so a shared-passthru manifest could not pass. It
 keeps the V1 384 KiB floor and the native 320 KiB reserve, tests each at
 exactly the boundary and one byte below, and reports the net flash cost
 (1,758,836 B used, +77,460 B over V1), GC heap delta (-57,968 B), frozen
@@ -453,8 +464,9 @@ candidate UF2 digest must still equal
 mismatch fails. Negative tests in `test/audit/test_audit.py` cover a fake
 frozen table that still contains `zeniba_netapi`, a missing native symbol
 or name, a moved volume offset, a 2 MiB firmware partition mutation, both
-floors one byte below the boundary, a changed or missing pin and a V1
-digest mismatch. The parity comparison is the separate N46 branch and
+floors one byte below the boundary, a changed or missing pin, a changed
+ELF version string, a changed source pin and a V1 digest mismatch. The
+parity comparison is the separate N46 branch and
 check.
 
 **Not in this image.** The N52 radio claim binding and

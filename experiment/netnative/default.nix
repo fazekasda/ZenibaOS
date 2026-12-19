@@ -265,14 +265,10 @@ let
   lwipSrc = pinned.lwip;
   cyw43Src = pinned."cyw43-driver";
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
-  # N46: the pinned-source manifest of each image for audit.py. Both
-  # images derive their pins from reference/tufty2350/sources.nix; the
-  # audit compares the two manifests and reports the revisions and hashes.
-  pinNames = [ "micropython" "pico-sdk" "lwip" "mbedtls" "cyw43-driver" ];
-  pinManifest = label: img: pkgs.writeText "netnative-${label}-pins.txt" (
-    pkgs.lib.concatStringsSep "" (map (n:
-      let s = img.passthru.sources.${n}; in
-      "${n} ${s.rev} ${s.hash}\n") pinNames));
+  # N46: each image's pin manifest is extracted from its own built ELF and
+  # its own source tree in the check below. Do not read a shared passthru:
+  # both images inherit the same sources and that would make the two
+  # manifests equal by construction.
   # The runtime library the images carry: soft-float like the vendor port.
   runtimeLib = cand.passthru.runtimeLib;
   rustTarget = cand.passthru.rustTarget;
@@ -507,13 +503,60 @@ CMAKE
       ''
         python3 -I ${./test/audit/test_audit.py} --audit ${./audit.py} > audit-tests.txt \
           || { cat audit-tests.txt; exit 1; }
+        python3 -I ${./audit.py} --extract-pins \
+          --elf ${image}/zenibaos-netnative.elf --source ${image.src} > netnative-pins.txt \
+          || { cat netnative-pins.txt; exit 1; }
+        python3 -I ${./audit.py} --extract-pins \
+          --elf ${cand}/zenibaos-v1-candidate.elf --source ${cand.src} > candidate-pins.txt \
+          || { cat candidate-pins.txt; exit 1; }
         python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
           --source ${image.src} --candidate-source ${cand.src} \
           --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
-          --pins ${pinManifest "netnative" image} \
-          --candidate-pins ${pinManifest "candidate" cand} \
+          --pins netnative-pins.txt \
+          --candidate-pins candidate-pins.txt \
           --out "$out"
-        cp audit-tests.txt "$out/"
+        cp audit-tests.txt netnative-pins.txt candidate-pins.txt "$out/"
+
+        # N46 wiring negative test: change one version identifier in a real
+        # built ELF, extract its manifest with the same command, and prove
+        # the extracted manifest differs and the pin audit fails. This
+        # would not catch a manifest read from a shared passthru.
+        cp ${cand}/zenibaos-v1-candidate.elf mutant.elf
+        chmod u+w mutant.elf
+        python3 -I - <<'PY'
+import pathlib
+p = pathlib.Path("mutant.elf")
+b = p.read_bytes()
+old = b"Mbed TLS 3.6.6\0"
+new = b"Mbed TLS 3.6.7\0"
+if b.count(old) != 1:
+    raise SystemExit("expected one Mbed TLS version string in the candidate ELF")
+p.write_bytes(b.replace(old, new, 1))
+PY
+        python3 -I ${./audit.py} --extract-pins \
+          --elf mutant.elf --source ${cand.src} > mutant-pins.txt \
+          || { cat mutant-pins.txt; exit 1; }
+        if cmp -s candidate-pins.txt mutant-pins.txt; then
+          echo "mutant ELF produced the same pin manifest"; exit 1
+        fi
+        grep -q '^mbedtls .* banner=3\.6\.7$' mutant-pins.txt \
+          || { echo "mutant pin manifest lacks the changed Mbed TLS version"; cat mutant-pins.txt; exit 1; }
+        mkdir mutant-candidate
+        cp ${cand}/zenibaos-v1-candidate.uf2 mutant-candidate/
+        cp mutant.elf mutant-candidate/zenibaos-v1-candidate.elf
+        if python3 -I ${./audit.py} --image ${image} --candidate mutant-candidate \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --pins netnative-pins.txt --candidate-pins mutant-pins.txt \
+          --out mutant-out; then
+          echo "mutant candidate ELF did not fail the pin audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' mutant-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  pin mbedtls: native and V1 match' mutant-out/report.txt; then
+          cat mutant-out/report.txt; exit 1
+        fi
+        cp mutant-pins.txt "$out/"
+        cp mutant-out/report.txt "$out/pin-mutant-report.txt"
       '';
 
   # The ABI baseline of the image: it carries the runtime library built
