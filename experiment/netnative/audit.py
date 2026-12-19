@@ -55,13 +55,15 @@ The final module audit (N46) adds:
     built ELF embeds (MicroPython banner/upstream version, Pico SDK
     binary info, Mbed TLS version, cyw43 firmware ID) are kept as
     additional evidence, compared and reported;
-  * the string attributes of the two images' `drvAttrs` (postUnpack,
-    postPatch, buildPhase, makeFlags, cmakeFlags, env vars, ...) are
-    diffed; every added line is emitted in the report, and any added line
-    that mentions a dependency tree path derived from the build root
-    layout or the store path of a pinned dependency must be on an explicit
-    exact-line allow-list with a reason, so a patch, `git apply`, `sed -i`
-    or any other edit is caught regardless of shell form;
+  * every attribute of the two images' `drvAttrs` (all strings, lists,
+    numbers, booleans and nested sets) is serialized and diffed per
+    attribute, reporting the lines added in netnative and removed from V1;
+    every added or removed line must match an exact (attribute, line)
+    allow-list entry in `audit_allow.json` with a reason. Store-path hashes
+    are normalized only by replacing `/nix/store/<hash>-` with
+    `/nix/store/HASH-`; any unlisted change fails whatever it touches, so
+    list-valued hooks/flags, `$mp`-style aliases, removals and any other
+    edit are caught regardless of shell form;
   * the V1 384 KiB floor and the netnative-only 320 KiB reserve at their
     exact boundaries, the flash layout and volume offsets unchanged, and
     the margin above the netnative reserve;
@@ -79,9 +81,8 @@ another partition table than V1_LAYOUT; when the netnative frozen
 modules differ from the candidate's other than by FROZEN_ADDED and
 FROZEN_REMOVED; when a native built-in or facade is missing; when an
 SDK or dependency input pin differs from V1; when a netnative-only input
-is not on the explicit allow-list; or when an added script line touches a
-dependency tree or a pinned dependency store path without an exact-line
-allow-list reason.
+is not on the explicit input allow-list; or when an added or removed
+drvAttrs line is not on the exact attribute-line allow-list.
 
 Writes report.txt, budget.txt and picotool.txt to --out. Exits 1 on
 any failed check. The runtime library and the Arm/soft-float ABI belong
@@ -179,19 +180,6 @@ INPUT_ALLOW = {
         "N45: frozen zeniba_volumes.py adaptation, not a dependency tree",
     r"^tufty2350-zeniba-v1-candidate-[0-9]+(?:\.[0-9]+)*\.drv$":
         "N03/N45: V1 candidate image derivation providing the netnative objects seed",
-}
-
-# Explicit exact-line allow-list for added lines in differing string
-# attributes of drvAttrs that name a dependency tree path or a pinned
-# dependency store path, with the reason. The line text is the exact
-# script line; any other dependency edit in an added line fails.
-SCRIPT_LINE_ALLOW = {
-    "dns=$(find . -path '*lwip/src/core/dns.c' | head -1)":
-        "N23: locate the pinned lwIP dns.c for the DNS flush patch",
-    "lwip=$(dirname $(dirname $(dirname \"$dns\")))":
-        "N23: derive the pinned lwIP tree from the dns.c path",
-    'patch -s -p1 -d "$lwip" < /nix/store/1and5lwaqrpkq5s45n6mkpybnr9nbxw2-lwip-dns-flush.patch':
-        "N23: apply lwip-dns-flush.patch to the pinned lwIP tree",
 }
 
 # Two existing TLS clients must still fit (docs/network-design.md, TLS
@@ -790,107 +778,165 @@ def pin_lines(pins):
     return rows
 
 
-def parse_script_attrs(text):
-    """Parse the Nix JSON object of all string drvAttrs for one image."""
+def parse_drv_attrs(text):
+    """Parse the Nix JSON object of every drvAttrs attribute for one image."""
     data = json.loads(text)
-    if not isinstance(data, dict) or not all(
-            isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
-        raise ValueError("script attrs manifest is not a JSON object of strings")
+    if not isinstance(data, dict) or not all(isinstance(k, str) for k in data):
+        raise ValueError("drvAttrs manifest is not a JSON object")
     return data
 
 
-def dependency_markers(source):
-    """Dependency tree path tokens derived from the build root layout at
-    `source`: the MicroPython tree and every directory under its lib/."""
-    source = pathlib.Path(source)
-    markers = set()
-    mp = source / "micropython"
-    if not mp.is_dir():
-        return markers
-    markers.add("micropython")
-    lib = mp / "lib"
-    if lib.is_dir():
-        for entry in sorted(lib.iterdir()):
-            if entry.is_dir():
-                name = entry.name
-                markers.update((name, f"lib/{name}", f"micropython/lib/{name}"))
-    return markers
+# Rule B: every differing attribute line is reviewed against an exact
+# (attribute name, normalized line text) allow-list. The only normalization
+# applied is the documented store-path hash replacement, so generated paths
+# from the two derivations share stable lines without hiding path names.
+STORE_HASH_RE = re.compile(r"/nix/store/[0-9a-z]{32}-")
 
 
-def _marker_regex(marker):
-    return re.compile(
-        r"(?<![A-Za-z0-9_.-])" + re.escape(marker) + r"(?=/|[\s\"\'`:;,)]|$)")
+def normalize_store_hashes(line):
+    """Replace only the 32-character store-path hash segment with HASH."""
+    return STORE_HASH_RE.sub("/nix/store/HASH-", line)
 
 
-def line_mentions_dependency(line, markers, pinned_paths):
-    """True if an added line names a dependency tree path or the store
-    path of a pinned dependency."""
-    if any(path and path in line for path in pinned_paths):
-        return True
-    return any(_marker_regex(m).search(line) for m in markers)
+def attr_lines(value):
+    """Serialize one drvAttrs value into the lines diffed by rule B.
+
+    Strings are split into lines; list items are one compact JSON line each;
+    numbers, booleans, null and nested sets are one compact JSON line. Both
+    images use the same serializer, so exact line comparison is stable.
+    """
+    if isinstance(value, str):
+        return value.splitlines()
+    if isinstance(value, list):
+        return [json.dumps(item, sort_keys=True, separators=(",", ":"))
+                for item in value]
+    return [json.dumps(value, sort_keys=True, separators=(",", ":"))]
 
 
-def _added_lines(old, new):
-    old_lines, new_lines = old.splitlines(), new.splitlines()
-    matcher = difflib.SequenceMatcher(None, old_lines, new_lines)
-    added = []
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag in ("insert", "replace"):
-            added.extend(new_lines[j1:j2])
-    return added
+def parse_allow_list(text):
+    """Load the reviewed exact (attr, line) -> reason entries from JSON.
+
+    The file is a JSON object with an `entries` list. Each entry has an
+    exact attribute name, a non-empty one-line reason and a non-empty list
+    of exact normalized line texts. No regex or substring matching is used.
+    """
+    data = json.loads(text)
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        raise ValueError("allow-list is not a JSON object with an entries list")
+    allowed = {}
+    for entry in data["entries"]:
+        if not isinstance(entry, dict):
+            raise ValueError("allow-list entry is not an object")
+        attr = entry.get("attr")
+        reason = entry.get("reason")
+        lines = entry.get("lines")
+        if not isinstance(attr, str) or not attr:
+            raise ValueError("allow-list entry has no attribute name")
+        if not isinstance(reason, str) or not reason.strip() or "\n" in reason:
+            raise ValueError(f"allow-list entry for {attr!r} has no one-line reason")
+        if (not isinstance(lines, list) or not lines
+                or not all(isinstance(line, str) and "\n" not in line for line in lines)):
+            raise ValueError(f"allow-list entry for {attr!r} has no exact lines")
+        for line in lines:
+            key = (attr, line)
+            if key in allowed:
+                raise ValueError(
+                    f"duplicate allow-list entry for {attr!r}: {line!r}")
+            allowed[key] = reason
+    return allowed
 
 
-def script_diff_entries(nn_attrs, cand_attrs, markers, pinned_paths):
-    """Every added line in every differing string attribute, with whether
-    it touches a dependency and whether an exact-line allow-list entry
-    gives its reason."""
+_MISSING = object()
+
+
+def attr_diff_entries(nn_attrs, cand_attrs, allow):
+    """Every line added in netnative and every line removed from V1, across
+    every drvAttrs attribute, with exact allow-list lookup. Returns
+    (entries, summaries); each differing attr gets a summary count."""
     entries = []
+    summaries = []
     for attr in sorted(set(nn_attrs) | set(cand_attrs)):
-        old, new = cand_attrs.get(attr, ""), nn_attrs.get(attr, "")
-        if old == new:
+        old_raw = cand_attrs.get(attr, _MISSING)
+        new_raw = nn_attrs.get(attr, _MISSING)
+        if old_raw == new_raw:
             continue
-        for line in _added_lines(old, new):
-            touches = line_mentions_dependency(line, markers, pinned_paths)
-            reason = SCRIPT_LINE_ALLOW.get(line)
-            entries.append({
-                "attr": attr, "line": line, "touches": touches,
-                "allowed": (not touches) or reason is not None,
-                "reason": reason,
-            })
-    return entries
+        old_lines = ([] if old_raw is _MISSING else
+                     [normalize_store_hashes(line) for line in attr_lines(old_raw)])
+        new_lines = ([] if new_raw is _MISSING else
+                     [normalize_store_hashes(line) for line in attr_lines(new_raw)])
+        matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+        added, removed = [], []
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag in ("insert", "replace"):
+                added.extend(new_lines[j1:j2])
+            if tag in ("delete", "replace"):
+                removed.extend(old_lines[i1:i2])
+        allowed_added = allowed_removed = 0
+        for side, lines in (("added", added), ("removed", removed)):
+            for line in lines:
+                reason = allow.get((attr, line))
+                if reason is not None:
+                    if side == "added":
+                        allowed_added += 1
+                    else:
+                        allowed_removed += 1
+                entries.append({
+                    "attr": attr, "side": side, "line": line,
+                    "allowed": reason is not None, "reason": reason,
+                })
+        summaries.append({
+            "attr": attr,
+            "added": len(added), "removed": len(removed),
+            "allowed_added": allowed_added,
+            "allowed_removed": allowed_removed,
+        })
+    return entries, summaries
 
 
-def script_checks(entries):
-    """Fail any added script line that mentions a dependency tree path or
-    pinned dependency store path without an exact-line allow-list entry."""
-    out = []
+def attr_checks(entries):
+    """Fail every attribute/side that has any line not on the exact
+    allow-list. One failure per attr and side keeps wiring mutants at one
+    intended FAIL line while the report lists every offending line."""
+    bad = {}
     for entry in entries:
-        if entry["touches"] and entry["reason"] is None:
-            out.append((False,
-                        f"netnative: added script line in {entry['attr']} touching a dependency is allow-listed",
-                        entry["line"]))
+        if not entry["allowed"]:
+            bad.setdefault((entry["attr"], entry["side"]), []).append(entry["line"])
+    out = []
+    for (attr, side), lines in sorted(bad.items()):
+        where = "added line" if side == "added" else "removed V1 line"
+        detail = lines[0] if len(lines) == 1 else f"{len(lines)} lines, first: {lines[0]}"
+        out.append((False,
+                    f"netnative: {where} in {attr} is allow-listed",
+                    detail))
     return out
 
 
-def script_diff_lines(entries):
-    """Emit every added line of the differing string attributes, with the
-    allow-list reason when the line touches a dependency."""
-    rows = ["== build script differences (string attrs of drvAttrs; added lines in netnative)"]
-    if not entries:
+def attr_diff_lines(entries, summaries):
+    """Report every differing drvAttrs attribute, its allowed added/removed
+    counts, and every added/removed line with its exact allow-list reason."""
+    rows = ["== derivation attribute differences (every drvAttrs attribute; V1 candidate -> netnative)",
+            "store paths normalized: /nix/store/<32-char hash>- replaced by /nix/store/HASH- only"]
+    if not entries and not summaries:
         rows.append("  none")
         return rows
-    current = None
+    by_attr = {}
     for entry in entries:
-        if entry["attr"] != current:
-            current = entry["attr"]
-            rows.append(f"attr {current}:")
-        note = ""
-        if entry["touches"]:
-            if entry["reason"] is not None:
-                note = f"  [allowed: {entry['reason']}]"
-            else:
-                note = "  [NOT ALLOW-LISTED dependency edit]"
-        rows.append(f"  + {entry['line']}{note}")
+        by_attr.setdefault(entry["attr"], []).append(entry)
+    summary_by_attr = {summary["attr"]: summary for summary in summaries}
+    for attr in sorted(set(summary_by_attr) | set(by_attr)):
+        summary = summary_by_attr.get(attr, {
+            "added": 0, "removed": 0,
+            "allowed_added": 0, "allowed_removed": 0,
+        })
+        rows.append(
+            f"attr {attr}: added {summary['added']} "
+            f"(allowed {summary['allowed_added']}), removed {summary['removed']} "
+            f"(allowed {summary['allowed_removed']})")
+        for entry in by_attr.get(attr, []):
+            sign = "+" if entry["side"] == "added" else "-"
+            note = (f"  [allowed: {entry['reason']}]" if entry["allowed"]
+                    else "  [NOT ALLOW-LISTED]")
+            rows.append(f"  {sign} {entry['line']}{note}")
     return rows
 
 
@@ -1094,9 +1140,11 @@ def main():
     p.add_argument("--candidate-inputs", type=pathlib.Path,
                    help="the V1 candidate image's Nix input manifest (pins + full input set)")
     p.add_argument("--netnative-attrs", type=pathlib.Path,
-                   help="the netnative image's string drvAttrs JSON")
+                   help="the netnative image's full drvAttrs JSON")
     p.add_argument("--candidate-attrs", type=pathlib.Path,
-                   help="the V1 candidate image's string drvAttrs JSON")
+                   help="the V1 candidate image's full drvAttrs JSON")
+    p.add_argument("--allow-list", type=pathlib.Path,
+                   help="the exact attribute-line allow-list JSON")
     p.add_argument("--pins", type=pathlib.Path,
                    help="the netnative image's extracted pin manifest")
     p.add_argument("--candidate-pins", type=pathlib.Path,
@@ -1135,7 +1183,7 @@ def main():
     for name in ("image", "candidate", "source", "candidate_source", "layout",
                  "layout_header", "pins", "candidate_pins",
                  "netnative_inputs", "candidate_inputs",
-                 "netnative_attrs", "candidate_attrs", "out"):
+                 "netnative_attrs", "candidate_attrs", "allow_list", "out"):
         if getattr(args, name) is None:
             p.error(f"--{name.replace('_', '-')} is required")
 
@@ -1224,26 +1272,26 @@ def main():
     for ok, label, detail in pin_checks(nn_pins, cand_pins):
         check(ok, label, detail)
 
-    # Script diff: every added line of every differing string drvAttr is
-    # reported; one naming a dependency tree path or a pinned dependency
-    # store path must have an exact-line allow-list reason.
+    # Rule B: every added or removed line in every differing drvAttrs
+    # attribute is reported and must match an exact (attribute, line)
+    # allow-list entry with a reason. Store-path hashes are normalized
+    # narrowly before both diffing and allow-list lookup.
     try:
-        nn_attrs = parse_script_attrs(args.netnative_attrs.read_text())
-        cand_attrs = parse_script_attrs(args.candidate_attrs.read_text())
+        nn_attrs = parse_drv_attrs(args.netnative_attrs.read_text())
+        cand_attrs = parse_drv_attrs(args.candidate_attrs.read_text())
     except (OSError, ValueError) as e:
-        check(False, "the image script attr manifests are readable", str(e))
+        check(False, "the image drvAttrs manifests are readable", str(e))
         nn_attrs, cand_attrs = {}, {}
-    markers = dependency_markers(args.source)
-    pinned_paths = set()
-    for manifest in (nn_inputs, cand_inputs):
-        for _, drv, store_path in manifest["pins"].values():
-            if drv and drv != "missing":
-                pinned_paths.add(drv)
-            if store_path and store_path != "-":
-                pinned_paths.add(store_path)
-    script_entries = script_diff_entries(nn_attrs, cand_attrs, markers, pinned_paths)
-    for ok, label, detail in script_checks(script_entries):
-        check(ok, label, detail)
+    try:
+        allow = parse_allow_list(args.allow_list.read_text())
+    except (OSError, ValueError) as e:
+        check(False, "the derivation attribute allow-list is readable", str(e))
+        allow = None
+    attr_entries, attr_summaries = ([], [])
+    if nn_attrs and cand_attrs and allow is not None:
+        attr_entries, attr_summaries = attr_diff_entries(nn_attrs, cand_attrs, allow)
+        for ok, label, detail in attr_checks(attr_entries):
+            check(ok, label, detail)
 
     # Size: the rename only shrinks identity strings.
     nn_elf_size, cand_elf_size = nn_elf.stat().st_size, cand_elf.stat().st_size
@@ -1280,7 +1328,7 @@ def main():
                           *(uses if len(uses) == 2 else (None, None)))
     budget.extend(input_lines(nn_inputs, cand_inputs))
     budget.extend(pin_lines(nn_pins))
-    budget.extend(script_diff_lines(script_entries))
+    budget.extend(attr_diff_lines(attr_entries, attr_summaries))
     budget.extend(layout_lines(layout))
     for name, (value, _, _) in TARGET_MACROS.items():
         budget.append(f"target macro {name} = {value} (source rules and ELF checked)")

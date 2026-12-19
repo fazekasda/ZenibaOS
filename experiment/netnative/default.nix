@@ -304,18 +304,14 @@ let
         ++ map (path: "drv ${path}") drvs
         ++ map (path: "src ${path}") sources
       ) + "\n");
-  # Every string attribute of drvAttrs, as JSON, so audit.py diffs all
-  # script strings between the two images and checks the added lines.
-  imageStringAttrs = img:
-    builtins.listToAttrs (map (name: {
-      inherit name;
-      value = img.drvAttrs.${name};
-    }) (builtins.filter (name: builtins.typeOf img.drvAttrs.${name} == "string")
-      (builtins.attrNames img.drvAttrs)));
-  scriptAttrsForImage = name: img:
-    pkgs.writeText "netnative-scripts-${name}.json"
-      (builtins.unsafeDiscardStringContext
-        (builtins.toJSON (imageStringAttrs img)));
+  # Every attribute of drvAttrs, as JSON with string context discarded
+  # (strings, lists, numbers, booleans and nested sets). audit.py serializes
+  # strings to lines and lists to one element per line, diffs all
+  # attributes in both directions, and checks every added or removed line
+  # against the reviewed exact allow-list in audit_allow.json.
+  drvAttrsForImage = name: img:
+    pkgs.writeText "netnative-drvattrs-${name}.json"
+      (builtins.unsafeDiscardStringContext (builtins.toJSON img.drvAttrs));
   # The runtime library the images carry: soft-float like the vendor port.
   runtimeLib = cand.passthru.runtimeLib;
   rustTarget = cand.passthru.rustTarget;
@@ -570,18 +566,36 @@ CMAKE
     (imageInputSet patchesAttrMutantImage);
 
   # N46 wiring negative test (c): an added postPatch line touching a
-  # dependency tree. It is caught by the string-attribute script diff and
-  # must fail only the added-line allow-list rule.
+  # dependency tree. It is caught by the all-attribute exact diff and must
+  # fail only the added-line allow-list rule.
   postPatchMutantImage = image.overrideAttrs (old: {
     postPatch = (old.postPatch or "") + ''
       sed -i 's|dns_flush_all|dns_flush_all|' micropython/lib/lwip/src/core/dns.c
     '';
   });
-  postPatchMutantAttrs = scriptAttrsForImage "postpatch-mutant" postPatchMutantImage;
+  postPatchMutantAttrs = drvAttrsForImage "postpatch-mutant" postPatchMutantImage;
+
+  # N46 wiring negative test (e): a list-valued flags attribute adds one
+  # line. The all-attribute diff must see list elements too and fail only
+  # the added-line allow-list rule.
+  listAttrMutantImage = image.overrideAttrs (old: {
+    cmakeFlags = (old.cmakeFlags or [ ]) ++ [ "-DZENIBA_N46_UNLISTED=ON" ];
+  });
+  listAttrMutantAttrs = drvAttrsForImage "list-attr-mutant" listAttrMutantImage;
+
+  # N46 wiring negative test (f): an added $mp/... shell alias edit line.
+  # It has no dependency-path marker resolution in rule B any more, so it
+  # must fail only the exact added-line allow-list rule.
+  aliasMutantImage = image.overrideAttrs (old: {
+    postPatch = (old.postPatch or "") + ''
+      sed -i 's|foo|bar|' $mp/ports/rp2/main.c
+    '';
+  });
+  aliasMutantAttrs = drvAttrsForImage "alias-mutant" aliasMutantImage;
   netnativeInputSet = pkgs.writeText "netnative-input-set.txt" (imageInputSet image);
   candidateInputSet = pkgs.writeText "candidate-input-set.txt" (imageInputSet cand);
-  netnativeAttrs = scriptAttrsForImage "netnative" image;
-  candidateAttrs = scriptAttrsForImage "candidate" cand;
+  netnativeAttrs = drvAttrsForImage "netnative" image;
+  candidateAttrs = drvAttrsForImage "candidate" cand;
 
   check =
     pkgs.runCommand "check-tufty2350-netnative"
@@ -607,6 +621,7 @@ CMAKE
           --candidate-inputs ${candidateInputSet} \
           --netnative-attrs ${netnativeAttrs} \
           --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
           --pins netnative-pins.txt \
           --candidate-pins candidate-pins.txt \
           --out "$out"
@@ -648,6 +663,7 @@ PY
           --candidate-inputs ${candidateInputSet} \
           --netnative-attrs ${netnativeAttrs} \
           --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
           --pins netnative-pins.txt --candidate-pins mutant-pins.txt \
           --out mutant-out; then
           echo "mutant candidate ELF did not fail the pin audit"; exit 1
@@ -669,6 +685,7 @@ PY
           --candidate-inputs ${candidateInputSet} \
           --netnative-attrs ${netnativeAttrs} \
           --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
           --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
           --out lwip-mutant-out; then
           echo "lwIP-overridden image did not fail the input audit"; exit 1
@@ -688,6 +705,7 @@ PY
           --candidate-inputs ${candidateInputSet} \
           --netnative-attrs ${netnativeAttrs} \
           --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
           --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
           --out patches-attr-out; then
           echo "patches-attribute mutant did not fail the input audit"; exit 1
@@ -699,8 +717,8 @@ PY
         cp patches-attr-out/report.txt "$out/patches-attr-mutant-report.txt"
 
         # N46 wiring negative test (c): a postPatch line touching a
-        # dependency tree. The script diff sees the added line and must
-        # fail only the added-line allow-list rule.
+        # dependency tree. The all-attribute exact diff sees the added
+        # line and must fail only the added-line allow-list rule.
         if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
           --source ${image.src} --candidate-source ${cand.src} \
           --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
@@ -708,15 +726,96 @@ PY
           --candidate-inputs ${candidateInputSet} \
           --netnative-attrs ${postPatchMutantAttrs} \
           --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
           --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
           --out postpatch-mutant-out; then
           echo "postPatch dependency-line mutant did not fail the script audit"; exit 1
         fi
         if [ "$(grep -c '^FAIL  ' postpatch-mutant-out/report.txt)" -ne 1 ] \
-          || ! grep -q '^FAIL  netnative: added script line in postPatch touching a dependency is allow-listed' postpatch-mutant-out/report.txt; then
+          || ! grep -q '^FAIL  netnative: added line in postPatch is allow-listed' postpatch-mutant-out/report.txt; then
           cat postpatch-mutant-out/report.txt; exit 1
         fi
         cp postpatch-mutant-out/report.txt "$out/postpatch-mutant-report.txt"
+
+        # N46 wiring negative test (e): a list-valued flags attribute adds
+        # one line. Rule B must diff list elements and fail exactly one
+        # unlisted added line.
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs ${netnativeInputSet} \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs ${listAttrMutantAttrs} \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
+          --out list-attr-mutant-out; then
+          echo "list-attribute mutant did not fail the attribute diff audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' list-attr-mutant-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  netnative: added line in cmakeFlags is allow-listed' list-attr-mutant-out/report.txt; then
+          cat list-attr-mutant-out/report.txt; exit 1
+        fi
+        cp list-attr-mutant-out/report.txt "$out/list-attr-mutant-report.txt"
+
+        # N46 wiring negative test (f): an added $mp/... edit line. With the
+        # exact diff it fails only the added-line allow-list rule.
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs ${netnativeInputSet} \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs ${aliasMutantAttrs} \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
+          --out alias-mutant-out; then
+          echo "alias edit mutant did not fail the attribute diff audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' alias-mutant-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  netnative: added line in postPatch is allow-listed' alias-mutant-out/report.txt \
+          || ! grep -q '\$mp/ports/rp2/main.c' alias-mutant-out/report.txt; then
+          cat alias-mutant-out/report.txt; exit 1
+        fi
+        cp alias-mutant-out/report.txt "$out/alias-mutant-report.txt"
+
+        # N46 wiring negative test (g): remove the inherited
+        # modlwip-nonblocking-send.patch block from the real netnative
+        # drvAttrs manifest. Rule B must report removed lines and fail
+        # exactly one removed-line allow-list check.
+        cp ${netnativeAttrs} removed-block-attrs.json
+        chmod u+w removed-block-attrs.json
+        python3 -I - <<'PYMUT'
+import json
+import pathlib
+p = pathlib.Path("removed-block-attrs.json")
+data = json.loads(p.read_text())
+text = data["postUnpack"]
+lines = text.splitlines()
+start = next(i for i, line in enumerate(lines)
+             if "non-blocking TCP send under lwIP queue pressure" in line)
+end = next(i for i in range(start + 1, len(lines)) if lines[i] == "fi")
+del lines[start:end + 1]
+data["postUnpack"] = "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+p.write_text(json.dumps(data, sort_keys=True))
+PYMUT
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs ${netnativeInputSet} \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs removed-block-attrs.json \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
+          --out modlwip-removed-out; then
+          echo "removed modlwip block mutant did not fail the attribute diff audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' modlwip-removed-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  netnative: removed V1 line in postUnpack is allow-listed' modlwip-removed-out/report.txt; then
+          cat modlwip-removed-out/report.txt; exit 1
+        fi
+        cp modlwip-removed-out/report.txt "$out/modlwip-removed-report.txt"
       '';
 
   # The ABI baseline of the image: it carries the runtime library built

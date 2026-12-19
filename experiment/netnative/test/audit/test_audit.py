@@ -6,10 +6,10 @@ Builds small ELF32 files and header trees in a temporary directory and
 runs the audit's pure functions on them: the ELF reader, the memp
 descriptor reader, mp_frozen_names, the header preprocessor, every
 budget check and the N46 frozen-module, native-builtin, dependency input
-set and pin extraction, script-diff exact-line allow-list, layout and
+set and pin extraction, all-attribute diff exact allow-list, layout and
 V1-digest checks, each on a passing case and on a case one step past its
 limit, including the real ELF + input-manifest pin extraction path and
-the string-attribute script diff.
+the every-attribute exact diff with store-path hash normalization.
 
   python3 -I test_audit.py --audit PATH
 
@@ -469,8 +469,8 @@ def main():
           "equal candidate and netnative UF2 digests fail (%r)" % bad)
 
     # N46: input sets and pins come from the image derivation's whole
-    # input manifest plus the built ELF evidence; script diffs compare
-    # every differing string drvAttr and check added dependency lines.
+    # input manifest plus the built ELF evidence; rule B diffs every
+    # drvAttrs attribute and checks exact attr-line allow-list entries.
     pin_elf_path = pin_elf(tmp / "pin-elf")
     pin_file = input_manifest(tmp / "pin-inputs")
     extracted = m.extract_pins(pin_elf_path, pin_file)
@@ -601,58 +601,173 @@ def main():
     check(all(n in lines and all(v in lines for v in pins[n]) for n in m.PIN_NAMES),
           "pin_lines reports every pin revision, input derivation, input path and ELF evidence")
 
-    # Script diff: every differing string attr emits its added lines;
-    # an added line touching a dependency needs an exact allow-list entry.
-    markers = m.dependency_markers(source_tree(tmp / "script-source"))
-    check({"micropython", "lwip", "lib/lwip", "micropython/lib/lwip",
-           "mbedtls", "pico-sdk", "cyw43-driver"} <= markers,
-          "dependency_markers derives real tree paths from the build root layout (%r)" % sorted(markers))
-    cand_attrs = {"postUnpack": "mp=micropython\necho base\n",
-                  "buildPhase": "make\n", "makeFlags": "-j2"}
-    allowed_line = next(iter(m.SCRIPT_LINE_ALLOW))
-    good_nn = dict(cand_attrs)
-    good_nn["postUnpack"] = cand_attrs["postUnpack"] + "\n" + allowed_line + "\n"
-    good_nn["postExtra"] = "echo ordinary line"
-    entries = m.script_diff_entries(good_nn, cand_attrs, markers, set())
-    check(not failing(m.script_checks(entries)),
-          "an added line on the exact allow-list passes the script diff")
-    check(any(e["attr"] == "postUnpack" and e["allowed"] and e["reason"] for e in entries)
-          and any(e["line"] == "echo ordinary line" and not e["touches"] for e in entries),
-          "script_diff_entries marks allow-listed and ordinary added lines")
-    diff_text = "\n".join(m.script_diff_lines(entries))
-    check("attr postUnpack:" in diff_text and "attr postExtra:" in diff_text
-          and allowed_line in diff_text and "[allowed:" in diff_text,
-          "script_diff_lines emits every added line with allow-list reasons")
-    for label, line in (
-        ("sed", "sed -i 's|a|b|' micropython/lib/lwip/src/core/dns.c"),
-        ("git apply", "git apply --directory=micropython/lib/mbedtls evil.patch"),
-        ("variable path", "sed -i 's|a|b|' $mp/lib/pico-sdk/src/foo.c"),
-        ("store path", f"sed -i 's|a|b|' {lwip_drv}/include/lwip/dns.h"),
-    ):
-        bad_nn = dict(cand_attrs)
-        bad_nn["postPatch"] = line
-        bad_entries = m.script_diff_entries(bad_nn, cand_attrs, markers, {lwip_drv})
-        bad = failing(m.script_checks(bad_entries))
-        check(bad == ["netnative: added script line in postPatch touching a dependency is allow-listed"],
-              "an added %s dependency line fails only the script allow-list rule (%r)" % (label, bad))
-        check("NOT ALLOW-LISTED" in "\n".join(m.script_diff_lines(bad_entries)),
-              "script_diff_lines marks the unallow-listed %s line" % label)
-    modified_allow = dict(cand_attrs)
-    modified_allow["postUnpack"] = cand_attrs["postUnpack"] + "\n" + allowed_line + " --extra\n"
-    bad = failing(m.script_checks(m.script_diff_entries(modified_allow, cand_attrs, markers, set())))
-    check(len(bad) == 1 and "allow-listed" in bad[0],
-          "a changed allow-listed line is no longer exact and fails (%r)" % bad)
-    bad = failing(m.script_checks(m.script_diff_entries(
-        {"postPatch": f"echo {lwip_drv}"}, {}, markers, {lwip_drv})))
-    check(bad == ["netnative: added script line in postPatch touching a dependency is allow-listed"],
-          "an added line naming a pinned dependency store path fails (%r)" % bad)
-    check(m.parse_script_attrs('{"a": "b"}') == {"a": "b"},
-          "parse_script_attrs reads the image string attrs JSON")
+    # Rule B: every drvAttrs attribute (strings, lists, numbers, booleans,
+    # nested sets) is diffed in both directions; every added or removed
+    # line must match an exact (attr, line) allow-list entry. Store-path
+    # hashes are normalized narrowly before diffing and lookup.
+    check(m.normalize_store_hashes(
+        "x /nix/store/" + "a" * 32 + "-foo/y z") == "x /nix/store/HASH-foo/y z",
+        "normalize_store_hashes replaces only the 32-character hash segment")
+    check(m.attr_lines("a\nb\n") == ["a", "b"],
+          "attr_lines splits string attributes into lines")
+    check(m.attr_lines(["x", {"b": 1, "a": True}, 3])
+          == ['"x"', '{"a":true,"b":1}', "3"],
+          "attr_lines serializes list elements one per line and nested values as JSON")
+    check(m.attr_lines(False) == ["false"] and m.attr_lines(None) == ["null"],
+          "attr_lines serializes booleans and null as JSON lines")
+    all_types = ('{"s":"a","l":["x",2],"i":3,"b":true,"n":null,'
+                 '"d":{"k":"v"}}')
+    check(m.parse_drv_attrs(all_types)["d"] == {"k": "v"}
+          and m.parse_drv_attrs(all_types)["l"] == ["x", 2],
+          "parse_drv_attrs reads strings, lists, numbers, booleans, null and sets")
     try:
-        m.parse_script_attrs('["not", "an", "object"]')
-        check(False, "parse_script_attrs refuses a non-object")
+        m.parse_drv_attrs('["not", "an", "object"]')
+        check(False, "parse_drv_attrs refuses a non-object")
     except ValueError:
-        check(True, "parse_script_attrs refuses a non-object")
+        check(True, "parse_drv_attrs refuses a non-object")
+
+    allow_text = '{"entries":[{"attr":"postUnpack","reason":"test block","lines":["one","two"]}]}'
+    parsed_allow = m.parse_allow_list(allow_text)
+    check(parsed_allow == {("postUnpack", "one"): "test block",
+                           ("postUnpack", "two"): "test block"},
+          "parse_allow_list reads exact grouped attr-line entries with reasons")
+    for label, bad_json in (
+        ("no entries list", '{"other":[]}'),
+        ("empty reason", '{"entries":[{"attr":"a","reason":" ","lines":["x"]}]}'),
+        ("multiline reason", '{"entries":[{"attr":"a","reason":"x\ny","lines":["x"]}]}'),
+        ("no lines", '{"entries":[{"attr":"a","reason":"r","lines":[]}]}'),
+        ("multiline line", '{"entries":[{"attr":"a","reason":"r","lines":["x\ny"]}]}'),
+        ("duplicate key", '{"entries":[{"attr":"a","reason":"r","lines":["x"]},'
+                          '{"attr":"a","reason":"r2","lines":["x"]}]}'),
+    ):
+        try:
+            m.parse_allow_list(bad_json)
+            check(False, "parse_allow_list refuses %s" % label)
+        except ValueError:
+            check(True, "parse_allow_list refuses %s" % label)
+
+    # A passing all-attribute diff: added and removed lines, a list-valued
+    # attribute change, booleans, a missing attribute and a path difference
+    # that normalization makes equal.
+    cand_attrs = {
+        "name": "cand",
+        "disable": True,
+        "cmakeFlags": ["-DONE=1"],
+        "postUnpack": "mp=micropython\necho base\npatch modlwip\n",
+        "installPhase": "install /nix/store/" + "a" * 32 + "-runtime/lib.a $out/lib.a\n",
+    }
+    good_nn = {
+        "name": "nn",
+        "disable": False,
+        "cmakeFlags": ["-DONE=1", "-DTWO=2"],
+        "postUnpack": "mp=micropython\necho base\nadded line\n",
+        "installPhase": "install /nix/store/" + "b" * 32 + "-runtime/lib.a $out/lib.a\n",
+        "postPatch": ["echo list added"],
+    }
+    allowed_lines = {
+        ("name", "cand"), ("name", "nn"),
+        ("disable", "true"), ("disable", "false"),
+        ("cmakeFlags", '"-DTWO=2"'),
+        ("postUnpack", "added line"), ("postUnpack", "patch modlwip"),
+        ("postPatch", '"echo list added"'),
+    }
+    allow = {(attr, line): "reviewed:%s" % attr for attr, line in allowed_lines}
+    entries, summaries = m.attr_diff_entries(good_nn, cand_attrs, allow)
+    check(not failing(m.attr_checks(entries)),
+          "all allow-listed added/removed lines pass rule B")
+    check(any(e["attr"] == "postUnpack" and e["side"] == "added"
+              and e["line"] == "added line" and e["allowed"] for e in entries)
+          and any(e["attr"] == "postUnpack" and e["side"] == "removed"
+                  and e["line"] == "patch modlwip" and e["allowed"] for e in entries)
+          and any(e["attr"] == "cmakeFlags" and e["side"] == "added"
+                  and e["line"] == '"-DTWO=2"' and e["allowed"] for e in entries)
+          and any(e["attr"] == "postPatch" and e["side"] == "added"
+                  and e["line"] == '"echo list added"' and e["allowed"] for e in entries),
+          "attr_diff_entries sees added and removed lines in string and list attrs")
+    check(any(s["attr"] == "installPhase" and s["added"] == 0 and s["removed"] == 0
+              for s in summaries),
+          "store-path hash normalization makes a hash-only path difference equal")
+    diff_text = "\n".join(m.attr_diff_lines(entries, summaries))
+    check("every drvAttrs attribute" in diff_text
+          and "/nix/store/HASH- only" in diff_text
+          and "attr postUnpack: added 1 (allowed 1), removed 1 (allowed 1)" in diff_text
+          and "attr cmakeFlags: added 1 (allowed 1), removed 0 (allowed 0)" in diff_text
+          and "+ added line  [allowed: reviewed:postUnpack]" in diff_text
+          and "- patch modlwip  [allowed: reviewed:postUnpack]" in diff_text,
+          "attr_diff_lines reports normalization, per-attribute allowed counts and lines")
+
+    # Exact matching, not regex or substring, and attribute name is part of
+    # the key.
+    regex_allow = m.parse_allow_list(
+        '{"entries":[{"attr":"postPatch","reason":"literal only","lines":[".*"]}]}')
+    regex_entries, _ = m.attr_diff_entries(
+        {"postPatch": "sed -i 's|a|b|' $mp/ports/rp2/main.c"}, {}, regex_allow)
+    bad = failing(m.attr_checks(regex_entries))
+    check(bad == ["netnative: added line in postPatch is allow-listed"],
+          "the allow-list is exact, not regex or substring (%r)" % bad)
+    same_attr_entries, _ = m.attr_diff_entries(
+        {"postPatch": "added line"}, {},
+        {("postPatch", "added line"): "reason"})
+    check(not failing(m.attr_checks(same_attr_entries)),
+          "an allow-list entry matches its exact attribute and line")
+    wrong_attr_entries, _ = m.attr_diff_entries(
+        {"postUnpack": "added line"}, {},
+        {("postPatch", "added line"): "reason"})
+    check(failing(m.attr_checks(wrong_attr_entries))
+          == ["netnative: added line in postUnpack is allow-listed"],
+          "an allow-list entry does not match the same line in another attribute")
+
+    # List-valued flags attr adds one line and fails only the added-line rule.
+    list_entries, _ = m.attr_diff_entries(
+        {"cmakeFlags": ["-DONE=1", "-DZENIBA_N46_UNLISTED=ON"]},
+        {"cmakeFlags": ["-DONE=1"]}, {})
+    check([e["line"] for e in list_entries] == ['"-DZENIBA_N46_UNLISTED=ON"']
+          and failing(m.attr_checks(list_entries))
+          == ["netnative: added line in cmakeFlags is allow-listed"],
+          "a list-valued flags attr added line fails only rule B (%r)"
+          % failing(m.attr_checks(list_entries)))
+
+    # An added $mp/... alias line is not resolved or excused; it must be on
+    # the exact allow-list like every other added line.
+    alias_entries, _ = m.attr_diff_entries(
+        {"postPatch": "sed -i 's|foo|bar|' $mp/ports/rp2/main.c"}, {}, {})
+    check(failing(m.attr_checks(alias_entries))
+          == ["netnative: added line in postPatch is allow-listed"],
+          "an added $mp/... edit line fails the exact added-line rule")
+    check(any(e["line"] == "sed -i 's|foo|bar|' $mp/ports/rp2/main.c"
+              and not e["allowed"] for e in alias_entries),
+          "the alias line is present in the diff entries")
+
+    # Removed lines (including an inherited patch block) are diffed and
+    # reported; multiple unlisted removed lines in one attr/side aggregate
+    # to one failure while the report lists every removed line.
+    rem_cand = {
+        "postUnpack": "keep\n# block\npatch -d $mp -p1 modlwip-nonblocking-send.patch\nfi\nkeep2\n"}
+    rem_nn = {"postUnpack": "keep\nkeep2\n"}
+    rem_entries, rem_summaries = m.attr_diff_entries(rem_nn, rem_cand, {})
+    check([e["line"] for e in rem_entries]
+          == ["# block", "patch -d $mp -p1 modlwip-nonblocking-send.patch", "fi"]
+          and all(e["side"] == "removed" for e in rem_entries),
+          "attr_diff_entries sees removed V1 lines")
+    bad = failing(m.attr_checks(rem_entries))
+    check(bad == ["netnative: removed V1 line in postUnpack is allow-listed"],
+          "unlisted removed lines fail one removed-line rule (%r)" % bad)
+    rem_text = "\n".join(m.attr_diff_lines(rem_entries, rem_summaries))
+    check("- # block  [NOT ALLOW-LISTED]" in rem_text
+          and "attr postUnpack: added 0 (allowed 0), removed 3 (allowed 0)" in rem_text,
+          "attr_diff_lines emits every removed line and allowed-removed count")
+    allowed_rem = {("postUnpack", line): "reviewed removal" for line in
+                   ("# block", "patch -d $mp -p1 modlwip-nonblocking-send.patch", "fi")}
+    rem_ok_entries, _ = m.attr_diff_entries(rem_nn, rem_cand, allowed_rem)
+    check(not failing(m.attr_checks(rem_ok_entries)),
+          "a reviewed removed-line allow-list entry passes rule B")
+    modified_allow = {("postUnpack", "added line"): "reason"}
+    mod_entries, _ = m.attr_diff_entries(
+        {"postUnpack": "added line --extra"}, {}, modified_allow)
+    check(failing(m.attr_checks(mod_entries))
+          == ["netnative: added line in postUnpack is allow-listed"],
+          "a changed allow-listed line is no longer exact (%r)"
+          % failing(m.attr_checks(mod_entries)))
 
     # The report lines carry the deltas, native floor margin and net summary.
     lines = m.budget_lines(base, base, cfg, cfg, m.FREE_MIN, m.FREE_MIN + 8, 1000, 992)

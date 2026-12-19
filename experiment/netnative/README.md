@@ -117,15 +117,19 @@ derives from, without rewriting either image:
   pinned dependency. Each pin revision, input derivation and source store
   path is reported, with the identifiers each ELF embeds (MicroPython
   banner and upstream version, Pico SDK binary info, Mbed TLS version,
-  cyw43 firmware ID) as additional evidence. Every string attribute of
-  `drvAttrs` that differs between the images is diffed, every added line
-  is emitted in the report, and any added line naming a dependency tree
-  path (derived from the build-root layout) or a pinned dependency store
-  path must be on an explicit exact-line allow-list with a reason; the
-  384 KiB V1 floor and the 320 KiB native reserve pass exactly at their
-  boundaries and fail one byte below; and the report states the net flash
-  cost or savings, GC heap delta, frozen module delta and margin above the
-  native floor.
+  cyw43 firmware ID) as additional evidence. Every attribute of
+  `drvAttrs` (strings, lists, numbers, booleans and nested sets) is
+  serialized and diffed per attribute; the report counts allowed added
+  and removed lines per attribute and emits every added/removed line.
+  Every changed line must match an exact `(attribute, line)` entry in the
+  reviewed allow-list `experiment/netnative/audit_allow.json` with a
+  one-line reason; there is no regex or substring matching. Store-path
+  hashes are normalized narrowly before diffing and lookup (only
+  `/nix/store/<32-char hash>-` becomes `/nix/store/HASH-`, path names are
+  unchanged), and the report says so. The 384 KiB V1 floor and the 320 KiB
+  native reserve pass exactly at their boundaries and fail one byte below;
+  and the report states the net flash cost or savings, GC heap delta,
+  frozen module delta and margin above the native floor.
 
 ### Budget report (N06)
 
@@ -168,9 +172,9 @@ The check fails when:
 * a netnative-only derivation input is not on the explicit input
   allow-list with its reason, or a pinned dependency is missing from
   either image's input set;
-* an added line in a differing string `drvAttrs` attribute names a
-  dependency tree path or a pinned dependency store path and is not on the
-  exact-line allow-list with its reason;
+* an added or removed line in any differing `drvAttrs` attribute (string,
+  list element, number, boolean or nested set) is not on the exact
+  attribute-line allow-list with its reason;
 * the V1 candidate UF2 digest differs from the rollback digest in
   `docs/v1-qualification.md`. A row that freezes or drops a module updates
   `FROZEN_ADDED` and `FROZEN_REMOVED`.
@@ -473,34 +477,46 @@ every other new input fails. V1-only inputs are reported and fail only if
 one is a pinned dependency. The pins also carry each revision, input
 derivation and source store path, with the ELF identifiers (MicroPython
 banner/upstream version, Pico SDK binary info, Mbed TLS version, cyw43
-firmware ID) as additional evidence. Every string attribute of `drvAttrs`
-that differs is diffed and each added line is emitted in the report; an
-added line that names a dependency tree path derived from the build-root
-layout or a pinned dependency store path must be on the exact-line
-allow-list with a reason, so any patch, `git apply`, `sed -i` or other
-edit fails regardless of shell form unless listed.
+firmware ID) as additional evidence. Every attribute of `drvAttrs`
+(strings, lists, numbers, booleans and nested sets) is serialized and
+diffed per attribute between V1 and netnative. The report prints the
+count of allowed added/removed lines per attribute and emits every added
+and removed line; every changed line must match an exact `(attribute,
+line)` entry in `experiment/netnative/audit_allow.json` with a one-line
+reason. There is no regex or substring matching and no alias or
+dependency-path heuristic: list-valued hooks/flags, `$mp/...` edits,
+removed inherited blocks and any other changed line fail unless the exact
+line is reviewed. Store-path hashes are normalized narrowly before both
+diffing and allow-list lookup: only `/nix/store/<32-char hash>-` becomes
+`/nix/store/HASH-`, with path names unchanged; the report states this.
 The check also mutates one real ELF's Mbed TLS version string, re-extracts
 its manifest with the same command and requires the manifest to differ and
 the pin audit to fail; creates a netnative image copy with a different
 lwIP input injected through an env attribute (not `src`) and requires only
 the input allow-list rule to fail; creates a copy with a new patch file
 added through `patches = [ ... ]` and requires only the input allow-list
-rule to fail; and creates a copy with a `sed -i` line in `postPatch`
+rule to fail; creates a copy with a `sed -i` line in `postPatch`
 touching `micropython/lib/lwip` and requires only the added-line
-allow-list rule to fail. It keeps the V1 384 KiB floor and the native
-320 KiB reserve, tests each at exactly the boundary and one byte below,
-and reports the net flash cost (1,758,836 B used, +77,460 B over V1), GC
-heap delta (-57,968 B), frozen module delta (-9) and margin above the
-native floor (10,636 B). The V1 candidate UF2 digest must still equal
+allow-list rule to fail; adds a line through the list-valued `cmakeFlags`
+attribute and requires only the added-line rule to fail; adds a `$mp/...`
+edit line and requires only the added-line rule to fail; and removes the
+inherited `modlwip-nonblocking-send.patch` block from the real netnative
+attrs and requires only the removed-line rule to fail. It keeps the V1
+384 KiB floor and the native 320 KiB reserve, tests each at exactly the
+boundary and one byte below, and reports the net flash cost (1,758,836 B
+used, +77,460 B over V1), GC heap delta (-57,968 B), frozen module delta
+(-9) and margin above the native floor (10,636 B). The V1 candidate UF2
+digest must still equal
 `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`; a
 mismatch fails. Negative tests in `test/audit/test_audit.py` cover a fake
 frozen table that still contains `zeniba_netapi`, a missing native symbol
 or name, a moved volume offset, a 2 MiB firmware partition mutation, both
 floors one byte below the boundary, a changed or missing pin, a changed
-ELF version string, extra or missing input paths, an added dependency line
-from `sed`, `git apply`, a variable path or a pinned store path, a changed
-allow-listed line and a V1 digest mismatch. The parity comparison is the
-separate N46 branch and check.
+ELF version string, extra or missing input paths, added and removed lines
+in string and list attributes, `$mp/...` alias edits, exact versus regex
+allow-list matching, store-path hash normalization, a changed allow-listed
+line, grouped removed-line failures and a V1 digest mismatch. The parity
+comparison is the separate N46 branch and check.
 
 **Not in this image.** The N52 radio claim binding and
 `ZNET_WITH_RADIO`, the access point, listeners, multicast (N57) and the
