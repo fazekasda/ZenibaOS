@@ -158,6 +158,16 @@
 #            test network and the test CA on a RAM FAT volume; start, join,
 #            DHCP, DNS for tls.test, published up link and clean shutdown with
 #            one start, one shutdown and no live TLS/TCP. ASan and UBSan.
+# serviceWorkflowTests: the N45 patched shell and the production zeniba_netsvc
+#            service on the pinned unix port: a RAM FAT test volume with the
+#            real apps/clock and apps/minutely (url.txt on tls.test), a saved
+#            network and the test CA; the worker starts before networking,
+#            handover delivers EV_NET once before any IP address, station,
+#            DHCP and DNS complete, and a paced verified-TLS HTTPS peer serves
+#            the 65,536-byte fixture body while the foreground changes through
+#            Home and the launcher. Requires one GET, the expected request
+#            bytes and Minutely digest, one status-0 result, no repeat in the
+#            60 s period and a clean shutdown, with V1 modules absent.
 # legacyTests: firmware/runtime/zeniba_net_legacy.c, the native legacy network
 #            facade (N41), on its own unix port (variant zeniba-netlegacy,
 #            AddressSanitizer and UBSan) with the real zeniba_ops.c and a test
@@ -1730,6 +1740,79 @@ CMAKE
     '';
   };
 
+  # N45: the patched shell and the production service together, with the
+  # real Rust rules and supervisor, the station, resolver, lwIP and Mbed TLS.
+  serviceWorkflowTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-service-workflow";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/service_workflow
+        ./test/native/service_host
+        ./test/native/tls_client
+        ./test/profile/usermod/zpvtest/modzpvtest.c
+        ./patches/lwip-dns-flush.patch
+        ./patches/n45-shell-native-service.patch
+        ./patches/n45-volumes-attach.patch
+        ../netconfig/c/vfs-fat-close-invalidates.patch
+        ../launcher/main.py
+        ../launcher/zeniba_shell.py
+        ../launcher/zeniba_ui.py
+        ../launcher/test/shellkit.py
+        ../launcher/test/fake/_zeniba.py
+        ../launcher/test/fake/_zeniba_board.py
+        ../launcher/test/fake/_thread.py
+        ../launcher/test/fake/zeniba_ipc.py
+        ../launcher/test/unix/zsv
+        ../packages/zeniba_packages.py
+        ../volumes/_boot_fat.py
+        ../volumes/zeniba_volumes.py
+        ../volumes/zeniba_settings.py
+        ../volumes/zeniba_recovery.py
+        ../volumes/test/s03_harness.py
+        ../storage/zeniba_storage.py
+        ../storage/test/fake/rp2.py
+        ../storage/test/gen_layout.py
+        ../usbdisk/zeniba_disk.py
+        ../usbdisk/test/fake/rp2.py
+        ../../apps/clock/main.py
+        ../../apps/minutely/app.json
+        ../../apps/minutely/worker.py
+        ../../firmware/net
+        ../../firmware/runtime
+        ../../firmware/usbdisk
+        ../../firmware/storage
+        ../../firmware/Cargo.toml
+        ../../firmware/Cargo.lock
+        ../../firmware/src
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.openssl
+      pkgs.python3
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/service_workflow/run.sh" \
+        "$src" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$TMPDIR/service-workflow" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      grep -qx 'ok   rust rules and supervisor library built' test-log
+      grep -qE '^ok   lwIP library built \([0-9]+ files\)$' test-log
+      grep -qx 'ok   Mbed TLS library built' test-log
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'service workflow: ok' test-log
+      grep -qx 'ok   test run (status 0)' test-log
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # N41: test/native/legacy on its own unix port, built here and not in
   # unix-ports.nix because the mutants rebuild it with a changed
   # zeniba_net_legacy.c. run.sh builds the Rust bridge (the real transfer.rs
@@ -2526,6 +2609,7 @@ in
     modznetTests
     serviceRestartTests
     serviceHostTests
+    serviceWorkflowTests
     legacyTests
     handoverTests
     radioTests

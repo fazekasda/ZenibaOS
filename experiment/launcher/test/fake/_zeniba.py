@@ -87,6 +87,18 @@ def _advance(ms):
     _s["now"] += ms
 
 
+def _native():
+    # The native-service workflow port provides `_nsvctest`, which bridges the
+    # runtime's C operation table and instance binding; other ports do not.
+    m = _sys.modules.get("_nsvctest")
+    if m is None:
+        try:
+            m = __import__("_nsvctest")
+        except ImportError:
+            return None
+    return m if hasattr(m, "runtime_init") else None
+
+
 # ---- system calls ----
 
 
@@ -101,6 +113,9 @@ def init():
     m = _ipc()
     if m is not None:
         m._reset()
+    n = _native()
+    if n is not None:
+        n.runtime_init()
 
 
 def _absent(what):
@@ -400,6 +415,9 @@ def _teardown(slot):
     m = _ipc()
     if m is not None:
         m._stop_slot(slot)
+    n = _native()
+    if n is not None:
+        n.teardown(slot)
     for h in [h for h, t in _s["timers"].items() if t[0] == slot]:
         del _s["timers"][h]
     _zl.teardown(slot)
@@ -411,9 +429,15 @@ def _dispatch(cmd):
     status, detail = _CONTINUE, 0
     if kind == _STOP:
         _teardown(slot)
+        n = _native()
+        if n is not None:
+            n.owner_stopped(slot, gen)
     else:
         _s["cur"] = (slot, gen)
         _zl.bind(slot)
+        n = _native()
+        if n is not None:
+            n.bind(slot, gen)
         try:
             if kind == _LAUNCH:
                 if _zl.modules(slot) is not None or any(t[0] == slot for t in _s["timers"].values()):
@@ -427,6 +451,8 @@ def _dispatch(cmd):
                     if t[3] is None and not t[6]:
                         del _s["timers"][arg]
                     r = t[4]((slot, gen), arg)
+                elif n is not None and n.is_native_op(slot, gen, arg):
+                    r = n.deliver(slot, gen, arg)
             else:
                 # on_event is optional, as in zl_call_event().
                 on_event = getattr(_s["instances"][slot], "on_event", None)
@@ -440,6 +466,8 @@ def _dispatch(cmd):
         except Exception as e:  # noqa: BLE001 - every guest error becomes a status
             status, detail = _RAISED_STATUS, _detail(e)
         finally:
+            if n is not None:
+                n.bind(-1, 0)
             _s["cur"] = None
             _zl.bind(None)
     rc = _sv.acknowledge(kind, slot, status, gen, seq, detail)
@@ -465,9 +493,12 @@ def _service():
     m = _ipc()
     if m is not None:
         m._poll()
+    n = _native()
     moved = True
     while moved:
         moved = _fire()
+        if n is not None and n.post_ready():
+            moved = True
         for slot in range(_SLOTS):
             cmd = _sv.next_command(slot)
             if cmd is not None:

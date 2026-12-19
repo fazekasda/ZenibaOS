@@ -36,8 +36,15 @@ production service on the pinned unix port with the real station rules,
 Settings binding, resolver, lwIP core and Mbed TLS, substituting only board
 I/O: a saved test network and the test CA on a RAM FAT volume, association,
 DHCP, a DNS answer for `tls.test`, the published up link and a clean
-shutdown. Radio behavior and TLS transfers on the badge still need hardware
-evidence.
+shutdown. `netnative-service-workflow` drives the N45 patched shell and that
+production service together: the real Clock and Minutely apps on a RAM FAT
+volume, Minutely's single HTTPS GET to a paced verified-TLS peer on
+`tls.test` with the 65,536-byte fixture body, the production handover
+delivering `EV_NET` once before any IP address exists, a foreground change
+during the paced response, one GET and one status-0 result with the expected
+digest, no repeat within the 60 s period, clean shutdown and the V1 Python
+modules absent. Radio behavior and TLS transfers on the badge still need
+hardware evidence.
 
 ## Checks
 
@@ -48,6 +55,7 @@ evidence.
 | `nix build .#checks.x86_64-linux.netnative-shell-workflow` | The candidate and console fixtures against the patched shell and volume owner, with their mutants. The `zeniba_netsvc` there is a Python adapter backed by the V1 service, so this proves the shell side only. |
 | `nix build .#checks.x86_64-linux.netnative-service-restart-tests` | The production service, modznet and Rust station machine on the host with stubbed leaves: a stop and start in one VM publishes a strictly newer interface epoch and sequence, and a mutant seeded at 1, 1 fails. |
 | `nix build .#checks.x86_64-linux.netnative-service-host-tests` | The production `zeniba_netsvc` service on the pinned unix port with the real station rules, Settings binding, resolver, lwIP core and Mbed TLS; only board I/O is faked. Attaches a RAM FAT test volume with `/system/wifi.json` and the test CA, joins the saved network, gets a DHCP lease, resolves `tls.test` through the production resolver, polls the published link to up and shuts down cleanly: one start, one shutdown, no live TLS/TCP, ASan and UBSan. |
+| `nix build .#checks.x86_64-linux.netnative-service-workflow` | The N45 patched shell drives the production `zeniba_netsvc` service end to end: real Clock and Minutely on a RAM FAT volume with `/system/wifi.json` and the test CA, Minutely started before networking, `EV_NET` delivered once via the production handover before any IP address, association, DHCP and DNS, a paced verified-TLS peer serving the 65,536-byte fixture body while the foreground changes through Home and the launcher, one GET with the exact request bytes, one status-0 terminal result with digest `f98e28a6`, no second GET within the 60 s period, unchanged worker generation, clean shutdown with no live TLS/TCP/transfer, and the V1 Python modules absent. ASan and UBSan. |
 | `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
 | `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, the N01 and N02 replays of V1 traces pass, and each mutant fails as expected. |
