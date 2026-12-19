@@ -400,6 +400,9 @@
           netnative-legacy-tests = netnative.legacyTests;
           # N43: the native Settings and time surface under the real pages.
           netnative-wifi-native-tests = netnative.wifiNativeTests;
+          # Task N44. The worker handover of the facade, with the V1 hand_over()
+          # as the oracle, on an isolated unix port.
+          netnative-handover-tests = netnative.handoverTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =
