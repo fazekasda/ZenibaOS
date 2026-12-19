@@ -165,6 +165,16 @@
 #            that time_query.o writes no clock, planted mutants and an Arm
 #            compile.
 #
+# wifiNativeTests: firmware/runtime/zeniba_wifi_native.c, the native Settings
+#            and time surface (N43): the modules zeniba_wifi and
+#            zeniba_wifiscan and the system time query, on their own unix
+#            port (netwifi in experiment/unix-ports.nix) with the rules of
+#            join.rs and profile_edit.rs as a Rust library, the real profile
+#            adapter on a FAT volume, a scripted network service and a
+#            scripted scan C API, under AddressSanitizer and UBSan. The real
+#            Wi-Fi, Date & time, Power and System pages call it. Nothing
+#            links the binding into an image yet; N45 wires it.
+#
 # docs/network-implementation-plan.md row N03 assigns this skeleton.
 {
   pkgs,
@@ -1629,6 +1639,77 @@ CMAKE
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # N43: test/wifi_native/test_wifi_native.py on the netwifi unix port, with
+  # the real pages of experiment/setup. The source checks cover what a host
+  # test cannot: no module of the binding writes a clock, and the binding
+  # holds no key reader.
+  wifiNativeTests =
+    let
+      wifiPorts = import ../unix-ports.nix { inherit pkgs reference rust; };
+    in
+    pkgs.runCommand "check-netnative-wifi-native-tests"
+      {
+        env = {
+          MICROPYPATH = "";
+          ASAN_OPTIONS = "detect_leaks=0:exitcode=1";
+          UBSAN_OPTIONS = "halt_on_error=1:print_stacktrace=1";
+        };
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ./test/wifi_native/test_wifi_native.py
+            ../setup/zeniba_wifi_page.py
+            ../setup/zeniba_time_page.py
+            ../setup/zeniba_power_page.py
+            ../setup/zeniba_system.py
+            ../setup/zeniba_keyboard.py
+            ../launcher/zeniba_ui.py
+            ../../firmware/runtime/zeniba_wifi_native.c
+            ../../firmware/runtime/zeniba_wifi_native.h
+          ];
+        };
+      }
+      ''
+        status=0
+        ${wifiPorts.netwifi}/bin/micropython "$src/experiment/netnative/test/wifi_native/test_wifi_native.py" \
+          "$src/experiment/setup" "$src/experiment/launcher" > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        ! grep -q '^FAIL ' test-log
+        for c in boot_and_profiles start_status_reconnect trial_joins disable_forget_power scan network_time \
+          system_reset pages; do
+          grep -qx "case_$c: ok" test-log
+        done
+        tail -n 1 test-log | grep -q '^wifi_native: ok ('
+        # Planted defects, each in a port of its own: the named case must fail.
+        ${pkgs.lib.concatStrings (
+          pkgs.lib.mapAttrsToList
+            (m: c: ''
+              status=0
+              ${wifiPorts.netwifiMutants.${m}}/bin/micropython "$src/experiment/netnative/test/wifi_native/test_wifi_native.py" \
+                "$src/experiment/setup" "$src/experiment/launcher" > mutant-${m}.log 2>&1 || status=$?
+              [ "$status" -ne 0 ]
+              grep -q "^FAIL ${c}: \|^case_${c}: FAIL ${c}: " mutant-${m}.log
+              echo "mutant ${m}: caught by ${c}"
+            '')
+            {
+              refusal = "start_status_reconnect";
+              reader = "scan";
+              reset = "system_reset";
+              power = "disable_forget_power";
+              psave = "system_reset";
+              cancel = "system_reset";
+            }
+        )}
+        src_c=$src/firmware/runtime/zeniba_wifi_native.c
+        # No automatic clock write: the binding names no clock setter.
+        ! grep -Eiq 'rtc|settimeofday|set_time|clock_settime|mp_hal_set' "$src_c"
+        # No key reader: nothing in the binding calls a rule that returns a key.
+        ! grep -Eq 'selected_config|key_of|secret' "$src_c"
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
+
 in
 {
   inherit
@@ -1667,5 +1748,6 @@ in
     multicastTests
     portLockLink
     timeQueryTests
+    wifiNativeTests
     ;
 }

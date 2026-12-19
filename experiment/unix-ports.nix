@@ -23,6 +23,8 @@
 #   netprofileControl  netprofile without the patch
 #   nettrust       FAT, AddressSanitizer and UBSan, and the N34 trust anchor
 #                   reader with the profile adapter it shares the volume with
+#   netwifi        netprofile plus the N43 native Settings surface and the
+#                   Rust profile and trial rules it calls; needs rust
 {
   pkgs,
   reference,
@@ -110,6 +112,54 @@ let
       installPhase = ''
         install -Dm755 mp/ports/unix/build-${variantName}/micropython "$out/bin/micropython"
       '';
+    };
+  # N43: the native Settings and time surface over the profile adapter, the
+  # Rust rules of firmware/src/net built as a static library, a scripted
+  # service and the scan C API as a script.
+  mkNetwifi =
+    {
+      name ? "netwifi",
+      mutate ? "",
+    }:
+    mkPort {
+      inherit name;
+      variantName = "zeniba-netwifi";
+      variant = ./netnative/test/wifi_native/unix-variant;
+      patch = closePatch;
+      modules = fs.unions [
+        ./netnative/test/wifi_native/usermod
+        ./netnative/test/wifi_native/wifi_rules.rs
+        ./netnative/test/profile/usermod
+        ../firmware/net/profile_vfs.c
+        ../firmware/net/profile_vfs.h
+        ../firmware/net/scan.h
+        ../firmware/net/scan_service.h
+        ../firmware/runtime/zeniba_wifi_native.c
+        ../firmware/runtime/zeniba_wifi_native.h
+        ../firmware/src/net/abi.rs
+        ../firmware/src/net/join.rs
+        ../firmware/src/net/profile.rs
+        ../firmware/src/net/profile_codec.rs
+        ../firmware/src/net/profile_edit.rs
+        ../firmware/src/net/profile_store.rs
+        ../firmware/src/net/station.rs
+      ];
+      nativeBuildInputs = [ rust ];
+      preMake = mutate + "\n" + ''
+        rw="$TMPDIR/rules"
+        mkdir -p "$rw/net"
+        cp experiment/netnative/test/wifi_native/wifi_rules.rs "$rw/"
+        for f in abi join profile profile_codec profile_edit profile_store station; do
+          cp "firmware/src/net/$f.rs" "$rw/net/"
+        done
+        rustc --edition 2024 --crate-type staticlib -C panic=abort -O \
+          -o "$rw/libwifirules.a" "$rw/wifi_rules.rs" > "$rw/rustc.log" 2>&1 || { cat "$rw/rustc.log"; exit 1; }
+        mods=$(mktemp -d "$TMPDIR/mods.XXXXXX")
+        ln -s "$PWD/experiment/netnative/test/wifi_native/usermod/zwtest" "$mods/zwtest"
+        ln -s "$PWD/experiment/netnative/test/profile/usermod/zpvtest" "$mods/zpvtest"
+      '';
+      userModules = "$mods";
+      makeFlags = ''ZW_RULES_LIB="$TMPDIR/rules/libwifirules.a"'';
     };
 in
 {
@@ -211,6 +261,25 @@ in
       ../firmware/runtime/zeniba_ops.h
     ];
     userModules = "$PWD/experiment/netnative/test/native/modznet/usermod";
+  };
+  netwifi = mkNetwifi { };
+  # N43: the same port with one planted defect each, which the fixture must
+  # catch: see netwifiMutants in netnative/default.nix.
+  netwifiMutants = lib.mapAttrs (
+    name: mutate: mkNetwifi { name = "netwifi-${name}"; inherit mutate; }
+  ) {
+    # A refused reconnect no longer raises.
+    refusal = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail 'o.state == ZWN_REFUSED || o.state == ZWN_FAILED' 'o.state == ZWN_FAILED'";
+    # A finished scanner keeps its reader.
+    reader = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail 'scan_collect(s, table);\n        zn_scansvc_cancel(s->reader, mp_hal_ticks_ms());' 'scan_collect(s, table);'";
+    # A reset leaves the scan readers alone.
+    reset = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail 'zn_scansvc_reset(mp_hal_ticks_ms());' '(void)0;'";
+    # A new service is not given the power saving choice.
+    power = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail 'if (service != NULL && power_save) {' 'if (service != NULL && !power_save) {'";
+    # A reset clears the power saving choice.
+    psave = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail '    // power_save stays: it is a wearer choice that Sleep and USB resets keep' '    power_save = false;'";
+    # A cancel with no service raises.
+    cancel = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail '        // query it still holds must not raise. Nothing is left to cancel.' '        net_error(\"system code only\");'";
   };
   shell = mkPort {
     name = "shell";

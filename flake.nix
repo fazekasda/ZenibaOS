@@ -398,6 +398,8 @@
           # Task N41. The legacy network facade over the real N40 transfer,
           # on an isolated unix port with the V1 modules as the oracle.
           netnative-legacy-tests = netnative.legacyTests;
+          # N43: the native Settings and time surface under the real pages.
+          netnative-wifi-native-tests = netnative.wifiNativeTests;
           # Task N44. The worker handover of the facade, with the V1 hand_over()
           # as the oracle, on an isolated unix port.
           netnative-handover-tests = netnative.handoverTests;
