@@ -295,12 +295,21 @@ let
       pinLine = name:
         let pin = pinSources.${name};
         in "pin ${name} ${pin.rev} ${pin.drvPath} ${pin.outPath}";
+      # Exact repo-built drvPaths for the three allow-listed netnative-only
+      # input derivations. audit.py matches a derivation entry by store name
+      # and also requires its path to equal the reference recorded here.
+      refLines = [
+        "ref netnative-n45-runtime ${netRuntime.drvPath}"
+        "ref zenibaos-runtime-net ${netRuntimeLib.drvPath}"
+        "ref v1-candidate ${cand.drvPath}"
+      ];
     in
     builtins.unsafeDiscardStringContext (
       builtins.concatStringsSep "\n" (
         [ "# image drvAttrs context + buildRoot drvAttrs context"
           "# image-src-drv ${img.src.drvPath}" ]
         ++ map pinLine pinNames
+        ++ refLines
         ++ map (path: "drv ${path}") drvs
         ++ map (path: "src ${path}") sources
       ) + "\n");
@@ -549,6 +558,13 @@ CMAKE
   lwipPinMutantInputs = pkgs.writeText "mutant-lwip-inputs.txt"
     (imageInputSet lwipPinMutantImage);
 
+  # N46 wiring negative test (h): a same-named lwip-dns-flush.patch with
+  # different content. The input allow-list matches its store name but pins
+  # its plain SHA-256, so only the content-hash rule may fail.
+  lwipContentMutantPatch = pkgs.writeText "lwip-dns-flush.patch"
+    (builtins.readFile ./patches/lwip-dns-flush.patch
+      + "\n# N46 wiring test: extra hunk changes the patch content\n");
+
   # N46 wiring negative test (b): an un-allow-listed patch file added via
   # the derivation's patches list. It shows up as a netnative-only input
   # source and must fail only the input-set allow-list rule.
@@ -608,6 +624,12 @@ CMAKE
       ''
         python3 -I ${./test/audit/test_audit.py} --audit ${./audit.py} > audit-tests.txt \
           || { cat audit-tests.txt; exit 1; }
+        # Keep the repo patch store paths that audit.py hashes by content in
+        # this derivation's inputs, plus the content-mutant test input.
+        test -f ${./patches/lwip-dns-flush.patch}
+        test -f ${./patches/n45-shell-native-service.patch}
+        test -f ${./patches/n45-volumes-attach.patch}
+        test -f ${lwipContentMutantPatch}
         python3 -I ${./audit.py} --extract-pins \
           --elf ${image}/zenibaos-netnative.elf --inputs ${netnativeInputSet} > netnative-pins.txt \
           || { cat netnative-pins.txt; exit 1; }
@@ -628,6 +650,30 @@ CMAKE
         cp audit-tests.txt netnative-pins.txt candidate-pins.txt "$out/"
         cp ${netnativeInputSet} "$out/netnative-input-set.txt"
         cp ${candidateInputSet} "$out/candidate-input-set.txt"
+
+        # N46 wiring negative test (h): same-named lwip-dns-flush.patch with
+        # different content must fail exactly the source content-hash rule.
+        sed 's|^src .*-lwip-dns-flush\.patch$|src ${lwipContentMutantPatch}|' \
+          ${netnativeInputSet} > lwip-content-mutant-inputs.txt
+        grep -qF "src ${lwipContentMutantPatch}" lwip-content-mutant-inputs.txt \
+          || { echo "lwip content mutant manifest did not replace the patch path"; exit 1; }
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs lwip-content-mutant-inputs.txt \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs ${netnativeAttrs} \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
+          --out lwip-content-mutant-out; then
+          echo "changed lwip-dns-flush.patch content did not fail the input audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' lwip-content-mutant-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  input lwip-dns-flush\.patch: allow-listed source content SHA-256 matches' lwip-content-mutant-out/report.txt; then
+          cat lwip-content-mutant-out/report.txt; exit 1
+        fi
+        cp lwip-content-mutant-out/report.txt "$out/lwip-content-mutant-report.txt"
 
         # N46 wiring negative test: change one version identifier in a real
         # built ELF, extract its manifest with the same command, and prove
@@ -816,6 +862,53 @@ PYMUT
           cat modlwip-removed-out/report.txt; exit 1
         fi
         cp modlwip-removed-out/report.txt "$out/modlwip-removed-report.txt"
+
+        # N46 wiring negative test (i): duplicate an allow-listed postUnpack
+        # line. Rule B is count-aware (multiset), so the extra occurrence must
+        # fail exactly the added-line rule.
+        cp ${netnativeAttrs} duplicate-attrs.json
+        chmod u+w duplicate-attrs.json
+        python3 -I - ${./audit_allow.json} <<'PYDUP'
+import json, pathlib, sys
+allow = json.loads(pathlib.Path(sys.argv[1]).read_text())
+p = pathlib.Path("duplicate-attrs.json")
+data = json.loads(p.read_text())
+text = data["postUnpack"]
+lines = text.splitlines()
+chosen = None
+for entry in allow["entries"]:
+    if entry["attr"] != "postUnpack":
+        continue
+    for item in entry["lines"]:
+        line = item if isinstance(item, str) else item["line"]
+        count = 1 if isinstance(item, str) else item.get("count", 1)
+        if count == 1 and line and lines.count(line) == 1:
+            chosen = line
+            break
+    if chosen is not None:
+        break
+if chosen is None:
+    raise SystemExit("no unique allow-listed postUnpack line to duplicate")
+data["postUnpack"] = text + ("" if text.endswith("\n") else "\n") + chosen + "\n"
+p.write_text(json.dumps(data, sort_keys=True))
+PYDUP
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs ${netnativeInputSet} \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs duplicate-attrs.json \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
+          --out duplicate-line-mutant-out; then
+          echo "duplicated allowed line did not fail the attribute diff audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' duplicate-line-mutant-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  netnative: added line in postUnpack is allow-listed' duplicate-line-mutant-out/report.txt; then
+          cat duplicate-line-mutant-out/report.txt; exit 1
+        fi
+        cp duplicate-line-mutant-out/report.txt "$out/duplicate-line-mutant-report.txt"
       '';
 
   # The ABI baseline of the image: it carries the runtime library built

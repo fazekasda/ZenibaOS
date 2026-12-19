@@ -8,8 +8,9 @@ descriptor reader, mp_frozen_names, the header preprocessor, every
 budget check and the N46 frozen-module, native-builtin, dependency input
 set and pin extraction, all-attribute diff exact allow-list, layout and
 V1-digest checks, each on a passing case and on a case one step past its
-limit, including the real ELF + input-manifest pin extraction path and
-the every-attribute exact diff with store-path hash normalization.
+limit, including the real ELF + input-manifest pin extraction path, the
+content-pinned source and exact-reference derivation allow-list, and the
+every-attribute exact multiset diff with store-path hash normalization.
 
   python3 -I test_audit.py --audit PATH
 
@@ -19,6 +20,7 @@ Prints one line per check. Any failed check exits 1.
 import argparse
 import copy
 import importlib.util
+import json
 import pathlib
 import struct
 import sys
@@ -170,11 +172,12 @@ def source_tree(root, common=COMMON, tls_common=TLS_COMMON):
     return root
 
 
-def input_manifest(root, missing=(), extra_drvs=(), extra_srcs=()):
+def input_manifest(root, missing=(), extra_drvs=(), extra_srcs=(), extra_refs=()):
     """A Nix-derived input manifest for the unit tests: reference pin
     lines plus a full sorted set of input .drv and source paths. missing
     names omit their pinned drv from the input set; extra_drvs and
-    extra_srcs add netnative-only inputs."""
+    extra_srcs add netnative-only inputs; extra_refs add ref name drvPath
+    lines."""
     root.mkdir(parents=True, exist_ok=True)
     lines = ["# image drvAttrs context + buildRoot drvAttrs context",
              "# image-src-drv /nix/store/" + "0" * 32 + "-test-buildroot.drv"]
@@ -186,6 +189,8 @@ def input_manifest(root, missing=(), extra_drvs=(), extra_srcs=()):
         lines.append(f"pin {n} rev-{n} {drv} {out}")
         if n not in missing:
             drvs.add(drv)
+    for name, path in extra_refs:
+        lines.append(f"ref {name} {path}")
     for path in extra_drvs:
         drvs.add(path)
     for path in extra_srcs:
@@ -517,31 +522,65 @@ def main():
     except ValueError:
         check(True, "parse_input_manifest refuses an unknown line")
 
-    check(not failing(m.input_checks(good_manifest, good_manifest)),
+    check(not failing(m.input_checks(good_manifest, good_manifest, {})),
           "equal input sets and reference pins pass rule A")
     h32 = "a" * 32
     allowed_drv = f"/nix/store/{h32}-netnative-n45-runtime.drv"
-    allowed_src = f"/nix/store/{h32}-lwip-dns-flush.patch"
+    allowed_dir = tmp / "pin-inputs-allow"
+    allowed_dir.mkdir(parents=True, exist_ok=True)
+    allowed_src = allowed_dir / ("a" * 32 + "-lwip-dns-flush.patch")
+    allowed_src.write_bytes(b"diff --git a/x b/x\n")
+    allowed_src_sha = m.hash_file_sha256(allowed_src)
+    input_allow_text = json.dumps({"inputs": [
+        {"kind": "derivation", "name": "netnative-n45-runtime.drv",
+         "ref": "runtime",
+         "reason": "N45: native runtime source directory (production service and net leaves)"},
+        {"kind": "source", "name": "lwip-dns-flush.patch",
+         "sha256": allowed_src_sha,
+         "repo_file": "experiment/netnative/patches/lwip-dns-flush.patch",
+         "reason": "N23: byte-identical copy of experiment/netnative/patches/lwip-dns-flush.patch"},
+    ]})
+    input_allow = m.parse_input_allow(input_allow_text)
     allow_file = input_manifest(tmp / "pin-inputs-allow",
-                                extra_drvs=(allowed_drv,), extra_srcs=(allowed_src,))
+                                extra_drvs=(allowed_drv,), extra_srcs=(allowed_src,),
+                                extra_refs=(("runtime", allowed_drv),))
     allow_manifest = m.parse_input_manifest(allow_file.read_text())
-    check(not failing(m.input_checks(allow_manifest, good_manifest)),
-          "allow-listed netnative-only inputs pass rule A")
+    check(not failing(m.input_checks(allow_manifest, good_manifest, input_allow)),
+          "content-pinned source and exact-reference derivation pass rule A")
+    bad_src_dir = tmp / "pin-inputs-bad-content"
+    bad_src_dir.mkdir(parents=True, exist_ok=True)
+    bad_src = bad_src_dir / ("b" * 32 + "-lwip-dns-flush.patch")
+    bad_src.write_bytes(b"different patch bytes\n")
+    bad_src_manifest = m.parse_input_manifest(
+        input_manifest(tmp / "pin-inputs-bad-content", extra_srcs=(bad_src,)).read_text())
+    bad = failing(m.input_checks(bad_src_manifest, good_manifest, input_allow))
+    check(bad == ["input lwip-dns-flush.patch: allow-listed source content SHA-256 matches"],
+          "a same-named source with different content fails only the content-hash rule (%r)" % bad)
+    bad_ref = f"/nix/store/{'e' * 32}-netnative-n45-runtime.drv"
+    bad_ref_manifest = m.parse_input_manifest(
+        input_manifest(tmp / "pin-inputs-bad-ref", extra_drvs=(bad_ref,),
+                       extra_refs=(("runtime", allowed_drv),)).read_text())
+    bad = failing(m.input_checks(bad_ref_manifest, good_manifest, input_allow))
+    check(bad == ["input netnative-n45-runtime.drv: allow-listed derivation is the repo-built reference drvPath"],
+          "a same-named derivation not at the reference drvPath fails only the derived-ref rule (%r)" % bad)
+    check(all(k in input_allow_text for k in
+              ("repo_file", "sha256", "experiment/netnative/patches/lwip-dns-flush.patch")),
+          "source allow entries record the repo file and SHA-256")
     other_drv = f"/nix/store/{'b' * 32}-lwip-alt-source.drv"
     extra_file = input_manifest(tmp / "pin-inputs-extra", extra_drvs=(other_drv,))
     extra_manifest = m.parse_input_manifest(extra_file.read_text())
-    bad = failing(m.input_checks(extra_manifest, good_manifest))
+    bad = failing(m.input_checks(extra_manifest, good_manifest, input_allow))
     check(bad == ["input lwip-alt-source.drv: netnative-only input is allow-listed"],
           "a netnative-only different lwIP input fails only the input allow-list (%r)" % bad)
     patch_path = f"/nix/store/{'c' * 32}-evil-extra.patch"
     extra_patch = m.parse_input_manifest(
         input_manifest(tmp / "pin-inputs-extra-patch", extra_srcs=(patch_path,)).read_text())
-    bad = failing(m.input_checks(extra_patch, good_manifest))
+    bad = failing(m.input_checks(extra_patch, good_manifest, input_allow))
     check(bad == ["input evil-extra.patch: netnative-only input is allow-listed"],
           "a netnative-only patch input fails only the input allow-list (%r)" % bad)
     missing_file = input_manifest(tmp / "pin-inputs-net-missing", missing=("lwip",))
     missing_manifest = m.parse_input_manifest(missing_file.read_text())
-    bad = failing(m.input_checks(missing_manifest, good_manifest))
+    bad = failing(m.input_checks(missing_manifest, good_manifest, input_allow))
     check(bad == ["input pin lwip: exact reference drvPath/outPath is present in both images",
                   "inputs present only in V1 are not pinned dependencies"],
           "a reference pin missing from netnative fails its input pin and V1-only rules (%r)" % bad)
@@ -550,22 +589,44 @@ def main():
         input_manifest(tmp / "pin-inputs-cand-only", missing=("lwip",)).read_text())
     # Swap sides: cand_only lacks the lwip pin input, so its input is
     # V1-only and must fail the candidate-only pinned-dependency rule.
-    bad = failing(m.input_checks(cand_only, good_manifest))
+    bad = failing(m.input_checks(cand_only, good_manifest, input_allow))
     check(len(bad) == 2 and "input pin lwip" in bad[0]
           and bad[1] == "inputs present only in V1 are not pinned dependencies",
           "a pinned dependency missing from netnative also fails the V1-only input rule (%r)" % bad)
     benign_cand_only = f"/nix/store/{'d' * 32}-benign-launcher.drv"
     cand_extra = m.parse_input_manifest(
         input_manifest(tmp / "pin-inputs-cand-extra", extra_drvs=(benign_cand_only,)).read_text())
-    check(not failing(m.input_checks(good_manifest, cand_extra)),
+    check(not failing(m.input_checks(good_manifest, cand_extra, input_allow)),
           "a V1-only non-pinned input is reported but does not fail")
-    ilines = "\n".join(m.input_lines(allow_manifest, good_manifest))
+    ilines = "\n".join(m.input_lines(allow_manifest, good_manifest, input_allow))
     check("derivation input sets" in ilines and "drv " in ilines and "src " in ilines
           and allowed_drv in ilines and "netnative-only inputs" in ilines
-          and "N45: native runtime source directory" in ilines,
-          "input_lines records full sorted input sets and allow-list reasons")
-    check("NOT ALLOW-LISTED" in "\n".join(m.input_lines(extra_manifest, good_manifest)),
+          and "N45: native runtime source directory" in ilines
+          and allowed_src_sha in ilines,
+          "input_lines records full sorted input sets, content hashes and allow-list reasons")
+    check("NOT ALLOW-LISTED" in "\n".join(m.input_lines(extra_manifest, good_manifest, input_allow)),
           "input_lines marks a netnative-only input without an allow-list reason")
+    for label, bad_input_allow in (
+        ("source without sha256", {"inputs": [{"kind": "source", "name": "p.patch",
+         "repo_file": "r.patch", "reason": "copy of r.patch"}]}),
+        ("source reason without repo file", {"inputs": [{"kind": "source", "name": "p.patch",
+         "sha256": "0" * 64, "repo_file": "r.patch", "reason": "no path here"}]}),
+        ("derivation without ref", {"inputs": [{"kind": "derivation", "name": "x.drv",
+         "reason": "r"}]}),
+        ("duplicate input allow name", {"inputs": [
+            {"kind": "derivation", "name": "x.drv", "ref": "a", "reason": "r"},
+            {"kind": "derivation", "name": "x.drv", "ref": "b", "reason": "r"}]}),
+    ):
+        try:
+            m.parse_input_allow(json.dumps(bad_input_allow))
+            check(False, "parse_input_allow refuses %s" % label)
+        except ValueError:
+            check(True, "parse_input_allow refuses %s" % label)
+    try:
+        m.parse_input_manifest(pin_file.read_text() + "ref onlytwo\n")
+        check(False, "parse_input_manifest refuses a malformed ref line")
+    except ValueError:
+        check(True, "parse_input_manifest refuses a malformed ref line")
 
     pins = {n: ("rev-" + n, "/nix/store/" + n + ".drv", "/nix/store/" + n, "elf-" + n)
             for n in m.PIN_NAMES}
@@ -626,17 +687,22 @@ def main():
     except ValueError:
         check(True, "parse_drv_attrs refuses a non-object")
 
-    allow_text = '{"entries":[{"attr":"postUnpack","reason":"test block","lines":["one","two"]}]}'
+    allow_text = ('{"entries":[{"attr":"postUnpack","reason":"test block",'
+                  '"lines":["one",{"line":"two","count":2}]}]}')
     parsed_allow = m.parse_allow_list(allow_text)
-    check(parsed_allow == {("postUnpack", "one"): "test block",
-                           ("postUnpack", "two"): "test block"},
-          "parse_allow_list reads exact grouped attr-line entries with reasons")
+    check(parsed_allow == {("postUnpack", "one"): ("test block", 1),
+                           ("postUnpack", "two"): ("test block", 2)},
+          "parse_allow_list reads exact grouped attr-line entries with reasons and counts")
     for label, bad_json in (
         ("no entries list", '{"other":[]}'),
         ("empty reason", '{"entries":[{"attr":"a","reason":" ","lines":["x"]}]}'),
         ("multiline reason", '{"entries":[{"attr":"a","reason":"x\ny","lines":["x"]}]}'),
         ("no lines", '{"entries":[{"attr":"a","reason":"r","lines":[]}]}'),
         ("multiline line", '{"entries":[{"attr":"a","reason":"r","lines":["x\ny"]}]}'),
+        ("zero count", '{"entries":[{"attr":"a","reason":"r",'
+                       '"lines":[{"line":"x","count":0}]}]}'),
+        ("boolean count", '{"entries":[{"attr":"a","reason":"r",'
+                           '"lines":[{"line":"x","count":true}]}]}'),
         ("duplicate key", '{"entries":[{"attr":"a","reason":"r","lines":["x"]},'
                           '{"attr":"a","reason":"r2","lines":["x"]}]}'),
     ):
@@ -768,6 +834,27 @@ def main():
           == ["netnative: added line in postUnpack is allow-listed"],
           "a changed allow-listed line is no longer exact (%r)"
           % failing(m.attr_checks(mod_entries)))
+
+    # Rule B is count-aware (multiset): one allowed occurrence accepts one
+    # copy, a second copy fails, and an explicit count of two accepts two.
+    dup_entries, _ = m.attr_diff_entries(
+        {"postUnpack": "one\none\n"}, {}, {("postUnpack", "one"): ("reason", 1)})
+    check([e["allowed"] for e in dup_entries] == [True, False]
+          and dup_entries[1]["over_count"]
+          and failing(m.attr_checks(dup_entries))
+          == ["netnative: added line in postUnpack is allow-listed"],
+          "a duplicated allowed line fails rule B as a multiset")
+    dup_text = "\n".join(m.attr_diff_lines(dup_entries, []))
+    check("NOT ALLOW-LISTED: exceeds allow-list count" in dup_text,
+          "attr_diff_lines marks a duplicated allowed line as over count")
+    two_entries, _ = m.attr_diff_entries(
+        {"postUnpack": "one\none\n"}, {}, {("postUnpack", "one"): ("reason", 2)})
+    check(not failing(m.attr_checks(two_entries)),
+          "an explicit allow-list count of two accepts two occurrences")
+    _, _, empty_results = m.drv_attr_checks({}, {"postUnpack": "x"}, {})
+    check(failing(empty_results)
+          == ["the image drvAttrs manifests are non-empty"],
+          "an empty drvAttrs manifest fails instead of skipping rule B")
 
     # The report lines carry the deltas, native floor margin and net summary.
     lines = m.budget_lines(base, base, cfg, cfg, m.FREE_MIN, m.FREE_MIN + 8, 1000, 992)

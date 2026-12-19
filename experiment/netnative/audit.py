@@ -46,9 +46,12 @@ The final module audit (N46) adds:
     of all its derivation attributes (`drvAttrs`: every phase, postUnpack,
     patches, flags, env vars, build inputs, ...) plus the buildRoot
     derivation attributes: each of the five pins must be present in both
-    images by the exact reference drvPath/outPath, every netnative-only
-    input must be on an explicit allow-list with a one-line reason, and
-    V1-only inputs are reported (failing if one is a pinned dependency);
+    images by the exact reference drvPath/outPath; an allow-listed
+    netnative-only source is pinned by the plain SHA-256 of its regular
+    file bytes and names its repo file, and an allow-listed input
+    derivation must equal its repo-built reference drvPath; any other
+    netnative-only input fails, and V1-only inputs are reported (failing
+    if one is a pinned dependency);
   * SDK and dependency pins (MicroPython, pico-sdk, lwIP, Mbed TLS and
     cyw43-driver) matched to the reference pins, recording each revision,
     input derivation and source store path; the version identifiers each
@@ -59,11 +62,12 @@ The final module audit (N46) adds:
     numbers, booleans and nested sets) is serialized and diffed per
     attribute, reporting the lines added in netnative and removed from V1;
     every added or removed line must match an exact (attribute, line)
-    allow-list entry in `audit_allow.json` with a reason. Store-path hashes
-    are normalized only by replacing `/nix/store/<hash>-` with
-    `/nix/store/HASH-`; any unlisted change fails whatever it touches, so
-    list-valued hooks/flags, `$mp`-style aliases, removals and any other
-    edit are caught regardless of shell form;
+    allow-list entry in `audit_allow.json` with a reason and a count; the
+    lookup is a multiset, so a line may appear only as many times as the
+    allow-list says. Store-path hashes are normalized only by replacing
+    `/nix/store/<hash>-` with `/nix/store/HASH-`; any unlisted change fails
+    whatever it touches, so list-valued hooks/flags, `$mp`-style aliases,
+    removals and any other edit are caught regardless of shell form;
   * the V1 384 KiB floor and the netnative-only 320 KiB reserve at their
     exact boundaries, the flash layout and volume offsets unchanged, and
     the margin above the netnative reserve;
@@ -81,8 +85,10 @@ another partition table than V1_LAYOUT; when the netnative frozen
 modules differ from the candidate's other than by FROZEN_ADDED and
 FROZEN_REMOVED; when a native built-in or facade is missing; when an
 SDK or dependency input pin differs from V1; when a netnative-only input
-is not on the explicit input allow-list; or when an added or removed
-drvAttrs line is not on the exact attribute-line allow-list.
+is not allow-listed, or an allow-listed source content hash or reference
+derivation drvPath mismatches; when an empty drvAttrs manifest is given;
+when an added or removed drvAttrs line is not on the exact attribute-line
+allow-list or exceeds its allowed count.
 
 Writes report.txt, budget.txt and picotool.txt to --out. Exits 1 on
 any failed check. The runtime library and the Arm/soft-float ABI belong
@@ -163,24 +169,12 @@ NATIVE_MODULES = {
 # are kept as additional evidence.
 PIN_NAMES = ("micropython", "pico-sdk", "lwip", "mbedtls", "cyw43-driver")
 
-# Explicit allow-list of inputs that may appear in the netnative input
-# set but not the V1 input set. The pattern matches the Nix store name
-# (the hash prefix stripped), with a one-line reason. Any other new input
-# fails: a second lwIP or mbedTLS source, a fetcher, or a patch file.
-INPUT_ALLOW = {
-    r"^netnative-n45-runtime\.drv$":
-        "N45: native runtime source directory (production service and net leaves)",
-    r"^zenibaos-runtime-net-thumbv8m\.main-none-eabi-[0-9A-Za-z._-]+\.drv$":
-        "N45: Rust runtime library with net_native and the native service exports",
-    r"^lwip-dns-flush\.patch$":
-        "N23: lwIP DNS table flush patch (netnative only)",
-    r"^n45-shell-native-service\.patch$":
-        "N45: frozen zeniba_shell.py adaptation, not a dependency tree",
-    r"^n45-volumes-attach\.patch$":
-        "N45: frozen zeniba_volumes.py adaptation, not a dependency tree",
-    r"^tufty2350-zeniba-v1-candidate-[0-9]+(?:\.[0-9]+)*\.drv$":
-        "N03/N45: V1 candidate image derivation providing the netnative objects seed",
-}
+# The input allow-list lives in audit_allow.json under "inputs": sources
+# that may appear only in the netnative input set are pinned by their
+# regular-file SHA-256 and record their repo file; allow-listed input
+# derivations are matched by store name and must equal the repo-built
+# reference drvPath recorded in the image input manifest. Any other new
+# input fails: a second lwIP or mbedTLS source, a fetcher, or a patch file.
 
 # Two existing TLS clients must still fit (docs/network-design.md, TLS
 # and VM row).
@@ -597,9 +591,10 @@ def pin_elf_evidence(elf):
 
 def parse_input_manifest(text):
     """Parse the Nix input manifest for one image: the reference pin lines
-    (name rev reference drvPath outPath) plus the full sorted set of input
-    derivations and source paths from all drvAttrs and the buildRoot."""
-    pins, drvs, sources = {}, set(), set()
+    (name rev reference drvPath outPath), the repo-built reference drvPath
+    lines (ref name drvPath) and the full sorted set of input derivations
+    and source paths from all drvAttrs and the buildRoot."""
+    pins, drvs, sources, refs = {}, set(), set(), {}
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -613,6 +608,13 @@ def parse_input_manifest(text):
             if name in pins:
                 raise ValueError(f"duplicate input pin line: {line!r}")
             pins[name] = (rev, drv, out)
+        elif kind == "ref":
+            if len(parts) != 3 or not all(parts):
+                raise ValueError(f"malformed input reference line: {line!r}")
+            name, path = parts[1:]
+            if name in refs:
+                raise ValueError(f"duplicate input reference line: {line!r}")
+            refs[name] = path
         elif kind in ("drv", "src"):
             if len(parts) != 2 or not parts[1]:
                 raise ValueError(f"malformed input set line: {line!r}")
@@ -622,7 +624,7 @@ def parse_input_manifest(text):
     missing = [n for n in PIN_NAMES if n not in pins]
     if missing:
         raise ValueError(f"input manifest lacks pins {missing}")
-    return {"pins": pins, "drvs": drvs, "sources": sources}
+    return {"pins": pins, "drvs": drvs, "sources": sources, "refs": refs}
 
 
 def store_name(path):
@@ -631,13 +633,77 @@ def store_name(path):
     return re.sub(r"^[0-9a-z]{32}-", "", base)
 
 
-def input_allow_reason(path):
-    """The allow-list reason for a netnative-only input, or None."""
-    name = store_name(path)
-    for pat, reason in INPUT_ALLOW.items():
-        if re.search(pat, name):
-            return reason
-    return None
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def hash_file_sha256(path):
+    """The plain SHA-256 of a regular file's bytes, in lowercase hex."""
+    p = pathlib.Path(path)
+    if not p.is_file():
+        raise OSError(f"not a regular file: {path}")
+    digest = hashlib.sha256()
+    with p.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def parse_input_allow(text):
+    """Load the input allow-list from audit_allow.json's `inputs` list.
+
+    A source entry is exact-name matched and pinned by the plain SHA-256
+    of the regular file's bytes; its reason must name the repo file it
+    comes from. A derivation entry is exact-name matched and carries the
+    reference name whose repo-built drvPath must equal the input path.
+    """
+    data = json.loads(text)
+    if not isinstance(data, dict) or not isinstance(data.get("inputs"), list):
+        raise ValueError("allow-list is not a JSON object with an inputs list")
+    allow = {}
+    for item in data["inputs"]:
+        if not isinstance(item, dict):
+            raise ValueError("input allow-list entry is not an object")
+        kind = item.get("kind")
+        name = item.get("name")
+        reason = item.get("reason")
+        if kind not in ("source", "derivation"):
+            raise ValueError(f"input allow-list entry has unknown kind {kind!r}")
+        if not isinstance(name, str) or not name or "/" in name or "\n" in name:
+            raise ValueError("input allow-list entry has no exact store name")
+        if not isinstance(reason, str) or not reason.strip() or "\n" in reason:
+            raise ValueError(f"input allow-list entry for {name!r} has no one-line reason")
+        if name in allow:
+            raise ValueError(f"duplicate input allow-list entry: {name!r}")
+        if kind == "source":
+            sha = item.get("sha256")
+            repo_file = item.get("repo_file")
+            if not isinstance(sha, str) or not SHA256_RE.fullmatch(sha):
+                raise ValueError(f"source allow-list entry {name!r} has no lowercase SHA-256")
+            if (not isinstance(repo_file, str) or not repo_file
+                    or "\n" in repo_file):
+                raise ValueError(f"source allow-list entry {name!r} has no repo file")
+            if repo_file not in reason:
+                raise ValueError(
+                    f"source allow-list reason for {name!r} must name repo file {repo_file!r}")
+            allow[name] = {"kind": "source", "sha256": sha,
+                           "repo_file": repo_file, "reason": reason}
+        else:
+            ref = item.get("ref")
+            if not isinstance(ref, str) or not ref or "\n" in ref:
+                raise ValueError(f"derivation allow-list entry {name!r} has no reference name")
+            allow[name] = {"kind": "derivation", "ref": ref, "reason": reason}
+    return allow
+
+
+def input_allow_note(path, kind, input_allow):
+    """The report note for an allow-listed netnative-only input, or None."""
+    entry = input_allow.get(store_name(path))
+    if entry is None or entry["kind"] != kind:
+        return None
+    if kind == "source":
+        return (f"allow-listed source sha256 {entry['sha256']} from "
+                f"{entry['repo_file']}; {entry['reason']}")
+    return f"allow-listed derivation ref {entry['ref']}; {entry['reason']}"
 
 
 def extract_pins(elf_path, inputs):
@@ -658,10 +724,11 @@ def extract_pins(elf_path, inputs):
     return out
 
 
-def input_checks(nn_inputs, cand_inputs):
+def input_checks(nn_inputs, cand_inputs, input_allow):
     """Rule A: dependency pins present in both input sets, netnative-only
-    inputs allow-listed, and V1-only inputs reported (failing only for a
-    pinned dependency)."""
+    inputs allow-listed (sources content-pinned, derivations matched to
+    their repo-built reference drvPath), and V1-only inputs reported
+    (failing only for a pinned dependency)."""
     out = []
     nn_all = nn_inputs["drvs"] | nn_inputs["sources"]
     cand_all = cand_inputs["drvs"] | cand_inputs["sources"]
@@ -675,11 +742,34 @@ def input_checks(nn_inputs, cand_inputs):
                     f"input pin {name}: exact reference drvPath/outPath is present in both images",
                     f"netnative {a} present {in_nn}, candidate {b} present {in_cand}"))
     for path in sorted(nn_all - cand_all):
-        if input_allow_reason(path) is not None:
+        name = store_name(path)
+        manifest_kind = "drv" if path in nn_inputs["drvs"] else "src"
+        kind = "derivation" if manifest_kind == "drv" else "source"
+        entry = input_allow.get(name)
+        if entry is None or entry["kind"] != kind:
+            out.append((False,
+                        f"input {name}: netnative-only input is allow-listed",
+                        f"{path} ({manifest_kind})"))
             continue
-        out.append((False,
-                    f"input {store_name(path)}: netnative-only input is allow-listed",
-                    path))
+        if kind == "source":
+            try:
+                actual = hash_file_sha256(path)
+            except OSError as e:
+                out.append((False,
+                            f"input {name}: allow-listed source content SHA-256 matches",
+                            f"cannot hash {path}: {e}; expected {entry['sha256']} "
+                            f"from {entry['repo_file']}"))
+                continue
+            out.append((actual == entry["sha256"],
+                        f"input {name}: allow-listed source content SHA-256 matches",
+                        f"actual {actual}, expected {entry['sha256']} "
+                        f"from {entry['repo_file']}"))
+        else:
+            expected = nn_inputs["refs"].get(entry["ref"])
+            ok = expected is not None and path == expected
+            out.append((ok,
+                        f"input {name}: allow-listed derivation is the repo-built reference drvPath",
+                        f"{path}, expected {expected} (ref {entry['ref']})"))
     pinned = set()
     for manifest in (nn_inputs, cand_inputs):
         for _, drv, store_path in manifest["pins"].values():
@@ -694,7 +784,7 @@ def input_checks(nn_inputs, cand_inputs):
     return out
 
 
-def input_lines(nn_inputs, cand_inputs):
+def input_lines(nn_inputs, cand_inputs, input_allow):
     """Record the full sorted input sets, the netnative-only inputs with
     allow-list status, and the V1-only inputs."""
     rows = ["== derivation input sets (all drvAttrs context + buildRoot drvAttrs context, sorted)"]
@@ -712,8 +802,10 @@ def input_lines(nn_inputs, cand_inputs):
     if not only_nn:
         rows.append("  none")
     for path in only_nn:
-        reason = input_allow_reason(path)
-        rows.append(f"  {path}  [{reason if reason else 'NOT ALLOW-LISTED'}]")
+        manifest_kind = "drv" if path in nn_inputs["drvs"] else "src"
+        kind = "derivation" if manifest_kind == "drv" else "source"
+        note = input_allow_note(path, kind, input_allow)
+        rows.append(f"  {path}  [{note if note else 'NOT ALLOW-LISTED'}]")
     rows.append("== V1-only inputs (missing from netnative input set)")
     only_cand = sorted(cand_all - nn_all)
     if not only_cand:
@@ -813,12 +905,32 @@ def attr_lines(value):
     return [json.dumps(value, sort_keys=True, separators=(",", ":"))]
 
 
+def _allow_line_spec(item, attr):
+    """One `lines` item: an exact string (count 1) or {line, count}."""
+    if isinstance(item, str):
+        if "\n" in item:
+            raise ValueError(f"allow-list entry for {attr!r} has a multiline line")
+        return item, 1
+    if isinstance(item, dict) and set(item) <= {"line", "count"}:
+        line = item.get("line")
+        count = item.get("count", 1)
+        if not isinstance(line, str) or "\n" in line:
+            raise ValueError(f"allow-list entry for {attr!r} has no exact line")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            raise ValueError(f"allow-list entry for {attr!r} has invalid count")
+        return line, count
+    raise ValueError(f"allow-list entry for {attr!r} has no exact lines")
+
+
 def parse_allow_list(text):
-    """Load the reviewed exact (attr, line) -> reason entries from JSON.
+    """Load the reviewed exact (attr, line) -> (reason, count) entries.
 
     The file is a JSON object with an `entries` list. Each entry has an
     exact attribute name, a non-empty one-line reason and a non-empty list
-    of exact normalized line texts. No regex or substring matching is used.
+    of exact normalized line texts. A line item is a string (one allowed
+    occurrence) or {"line": text, "count": N} (N allowed occurrences).
+    No regex or substring matching is used; replicate occurrences beyond
+    the allowed count fail rule B.
     """
     data = json.loads(text)
     if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
@@ -834,16 +946,27 @@ def parse_allow_list(text):
             raise ValueError("allow-list entry has no attribute name")
         if not isinstance(reason, str) or not reason.strip() or "\n" in reason:
             raise ValueError(f"allow-list entry for {attr!r} has no one-line reason")
-        if (not isinstance(lines, list) or not lines
-                or not all(isinstance(line, str) and "\n" not in line for line in lines)):
+        if not isinstance(lines, list) or not lines:
             raise ValueError(f"allow-list entry for {attr!r} has no exact lines")
-        for line in lines:
+        for item in lines:
+            line, count = _allow_line_spec(item, attr)
             key = (attr, line)
             if key in allowed:
                 raise ValueError(
                     f"duplicate allow-list entry for {attr!r}: {line!r}")
-            allowed[key] = reason
+            allowed[key] = (reason, count)
     return allowed
+
+
+def _allow_spec(value):
+    """Normalize an allow entry value to (reason, count)."""
+    if isinstance(value, str):
+        return value, 1
+    if (isinstance(value, tuple) and len(value) == 2
+            and isinstance(value[0], str) and isinstance(value[1], int)
+            and not isinstance(value[1], bool) and value[1] >= 1):
+        return value
+    raise ValueError(f"invalid allow-list value: {value!r}")
 
 
 _MISSING = object()
@@ -851,10 +974,13 @@ _MISSING = object()
 
 def attr_diff_entries(nn_attrs, cand_attrs, allow):
     """Every line added in netnative and every line removed from V1, across
-    every drvAttrs attribute, with exact allow-list lookup. Returns
-    (entries, summaries); each differing attr gets a summary count."""
+    every drvAttrs attribute, with exact count-aware allow-list lookup.
+    Returns (entries, summaries); each differing attr gets a summary
+    count. A line allowed N times is accepted at most N times across the
+    diff, so a duplicated allowed line fails."""
     entries = []
     summaries = []
+    used = {}
     for attr in sorted(set(nn_attrs) | set(cand_attrs)):
         old_raw = cand_attrs.get(attr, _MISSING)
         new_raw = nn_attrs.get(attr, _MISSING)
@@ -874,15 +1000,27 @@ def attr_diff_entries(nn_attrs, cand_attrs, allow):
         allowed_added = allowed_removed = 0
         for side, lines in (("added", added), ("removed", removed)):
             for line in lines:
-                reason = allow.get((attr, line))
-                if reason is not None:
+                key = (attr, line)
+                spec = allow.get(key)
+                reason = None
+                allowed = False
+                over_count = False
+                if spec is not None:
+                    reason, count = _allow_spec(spec)
+                    if used.get(key, 0) < count:
+                        used[key] = used.get(key, 0) + 1
+                        allowed = True
+                    else:
+                        over_count = True
+                if allowed:
                     if side == "added":
                         allowed_added += 1
                     else:
                         allowed_removed += 1
                 entries.append({
                     "attr": attr, "side": side, "line": line,
-                    "allowed": reason is not None, "reason": reason,
+                    "allowed": allowed, "reason": reason,
+                    "over_count": over_count,
                 })
         summaries.append({
             "attr": attr,
@@ -911,6 +1049,17 @@ def attr_checks(entries):
     return out
 
 
+def drv_attr_checks(nn_attrs, cand_attrs, allow):
+    """Rule B for one pair of attribute manifests. An empty manifest is
+    a failure, never a skipped diff."""
+    if not nn_attrs or not cand_attrs:
+        return [], [], [(False,
+                         "the image drvAttrs manifests are non-empty",
+                         f"netnative {len(nn_attrs)} attrs, candidate {len(cand_attrs)} attrs")]
+    entries, summaries = attr_diff_entries(nn_attrs, cand_attrs, allow)
+    return entries, summaries, attr_checks(entries)
+
+
 def attr_diff_lines(entries, summaries):
     """Report every differing drvAttrs attribute, its allowed added/removed
     counts, and every added/removed line with its exact allow-list reason."""
@@ -934,8 +1083,12 @@ def attr_diff_lines(entries, summaries):
             f"(allowed {summary['allowed_removed']})")
         for entry in by_attr.get(attr, []):
             sign = "+" if entry["side"] == "added" else "-"
-            note = (f"  [allowed: {entry['reason']}]" if entry["allowed"]
-                    else "  [NOT ALLOW-LISTED]")
+            if entry["allowed"]:
+                note = f"  [allowed: {entry['reason']}]"
+            elif entry.get("over_count"):
+                note = "  [NOT ALLOW-LISTED: exceeds allow-list count]"
+            else:
+                note = "  [NOT ALLOW-LISTED]"
             rows.append(f"  {sign} {entry['line']}{note}")
     return rows
 
@@ -1248,17 +1401,41 @@ def main():
     for ok, label, detail in digest_checks(cand_sha, nn_sha):
         check(ok, label, detail)
 
+    # The reviewed allow file holds both the rule B line entries and the
+    # input allow-list (content-pinned sources and exact reference
+    # derivations).
+    allow = None
+    input_allow = None
+    try:
+        allow_text = args.allow_list.read_text()
+    except OSError as e:
+        check(False, "the allow-list is readable", str(e))
+        allow_text = None
+    if allow_text is not None:
+        try:
+            allow = parse_allow_list(allow_text)
+        except ValueError as e:
+            check(False, "the derivation attribute allow-list is readable", str(e))
+        try:
+            input_allow = parse_input_allow(allow_text)
+        except ValueError as e:
+            check(False, "the input allow-list is readable", str(e))
+
     # Input sets: each image's full derivation input graph, pins present
     # in both images by exact reference drvPath/outPath, netnative-only
-    # inputs on the explicit allow-list, and V1-only inputs reported.
+    # inputs on the explicit allow-list (sources by content SHA-256,
+    # derivations by exact repo-built reference drvPath), and V1-only
+    # inputs reported.
     try:
         nn_inputs = parse_input_manifest(args.netnative_inputs.read_text())
         cand_inputs = parse_input_manifest(args.candidate_inputs.read_text())
+        inputs_parsed = True
     except (OSError, ValueError) as e:
         check(False, "the image input manifests are readable", str(e))
-        nn_inputs = cand_inputs = {"pins": {}, "drvs": set(), "sources": set()}
-    if nn_inputs["pins"] and cand_inputs["pins"]:
-        for ok, label, detail in input_checks(nn_inputs, cand_inputs):
+        nn_inputs = cand_inputs = {"pins": {}, "drvs": set(), "sources": set(), "refs": {}}
+        inputs_parsed = False
+    if inputs_parsed and nn_inputs["pins"] and cand_inputs["pins"] and input_allow is not None:
+        for ok, label, detail in input_checks(nn_inputs, cand_inputs, input_allow):
             check(ok, label, detail)
 
     # Pins: the SDK and dependency pins are extracted from each built ELF
@@ -1274,24 +1451,26 @@ def main():
 
     # Rule B: every added or removed line in every differing drvAttrs
     # attribute is reported and must match an exact (attribute, line)
-    # allow-list entry with a reason. Store-path hashes are normalized
-    # narrowly before both diffing and allow-list lookup.
+    # allow-list entry with a reason and count. Store-path hashes are
+    # normalized narrowly before both diffing and allow-list lookup. An
+    # empty manifest is a failure, not a skipped diff.
     try:
         nn_attrs = parse_drv_attrs(args.netnative_attrs.read_text())
         cand_attrs = parse_drv_attrs(args.candidate_attrs.read_text())
+        attrs_parsed = True
     except (OSError, ValueError) as e:
         check(False, "the image drvAttrs manifests are readable", str(e))
         nn_attrs, cand_attrs = {}, {}
-    try:
-        allow = parse_allow_list(args.allow_list.read_text())
-    except (OSError, ValueError) as e:
-        check(False, "the derivation attribute allow-list is readable", str(e))
-        allow = None
+        attrs_parsed = False
     attr_entries, attr_summaries = ([], [])
-    if nn_attrs and cand_attrs and allow is not None:
-        attr_entries, attr_summaries = attr_diff_entries(nn_attrs, cand_attrs, allow)
-        for ok, label, detail in attr_checks(attr_entries):
+    if attrs_parsed and allow is not None:
+        attr_entries, attr_summaries, b_results = drv_attr_checks(
+            nn_attrs, cand_attrs, allow)
+        for ok, label, detail in b_results:
             check(ok, label, detail)
+    elif attrs_parsed and (not nn_attrs or not cand_attrs):
+        check(False, "the image drvAttrs manifests are non-empty",
+              f"netnative {len(nn_attrs)} attrs, candidate {len(cand_attrs)} attrs")
 
     # Size: the rename only shrinks identity strings.
     nn_elf_size, cand_elf_size = nn_elf.stat().st_size, cand_elf.stat().st_size
@@ -1326,7 +1505,7 @@ def main():
         check(ok, label, detail)
     budget = budget_lines(nn_facts, cand_facts, nn_cfg, cand_cfg, nn_free, cand_free,
                           *(uses if len(uses) == 2 else (None, None)))
-    budget.extend(input_lines(nn_inputs, cand_inputs))
+    budget.extend(input_lines(nn_inputs, cand_inputs, input_allow or {}))
     budget.extend(pin_lines(nn_pins))
     budget.extend(attr_diff_lines(attr_entries, attr_summaries))
     budget.extend(layout_lines(layout))

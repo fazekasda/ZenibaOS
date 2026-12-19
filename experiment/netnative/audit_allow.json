@@ -1,195 +1,479 @@
 {
-  "version": 1,
-  "comment": "Exact rule B allow-list for N46: every added or removed drvAttrs line must match an exact (attr, line) entry with a one-line reason. Store-path hashes are normalized as /nix/store/<32-char hash>- -> /nix/store/HASH- before diffing and lookup.",
+  "version": 2,
+  "comment": "Reviewed N46 allow-list. entries is the exact rule B multiset: each line item is {\"line\": exact normalized text, \"count\": maximum allowed occurrences} and store-path hashes are normalized as /nix/store/<32-char hash>- -> /nix/store/HASH- before diffing/lookup. inputs is the netnative-only input allow-list: source entries are exact-name matched and pinned by the plain SHA-256 of the regular file bytes (repo_file names the repo copy), and derivation entries are matched by exact store name plus the repo-built reference drvPath named by ref.",
   "entries": [
     {
       "attr": "postUnpack",
       "reason": "N03: rename the board identity to netnative and assert no netnative Python module exists",
       "lines": [
-        "# ZenibaOS N03: rename the image. No netnative module exists yet;",
-        "# the rename is the whole change until later rows add code, and",
-        "# audit.py checks the result against the candidate it derives from.",
-        "sed -i 's|\"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)\"|\"Pimoroni Tufty 2350 (ZenibaOS netnative)\"|' $board/mpconfigboard.h",
-        "grep -q 'ZenibaOS netnative' $board/mpconfigboard.h",
-        "test ! -e tufty2350/modules/zeniba/zeniba_netnative.py"
+        {
+          "line": "# ZenibaOS N03: rename the image. No netnative module exists yet;",
+          "count": 1
+        },
+        {
+          "line": "# the rename is the whole change until later rows add code, and",
+          "count": 1
+        },
+        {
+          "line": "# audit.py checks the result against the candidate it derives from.",
+          "count": 1
+        },
+        {
+          "line": "sed -i 's|\"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)\"|\"Pimoroni Tufty 2350 (ZenibaOS netnative)\"|' $board/mpconfigboard.h",
+          "count": 1
+        },
+        {
+          "line": "grep -q 'ZenibaOS netnative' $board/mpconfigboard.h",
+          "count": 1
+        },
+        {
+          "line": "test ! -e tufty2350/modules/zeniba/zeniba_netnative.py",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "postUnpack",
       "reason": "N45: select the netnative runtime include and the Rust net/network runtime library",
       "lines": [
-        "# ZenibaOS N45: the native network service replaces the V1 Python",
-        "# service in this image only.",
-        "#",
-        "# The runtime include and the Rust library name the wired copies.",
-        "inc=$(grep -o 'include(/nix/store/[^)]*/micropython.cmake)' $board/usermodules.cmake \\",
-        "      if [ -e \"$d/zeniba_runtime.c\" ]; then echo \"$l\"; fi; done)",
-        "test \"$(printf '%s\\n' \"$inc\" | grep -c .)\" -eq 1",
-        "substituteInPlace $board/usermodules.cmake --replace-fail \"$inc\" \\",
-        "  \"include(/nix/store/HASH-netnative-n45-runtime/runtime/micropython.cmake)\"",
-        "substituteInPlace $board/usermodules.cmake --replace-fail \\",
-        "  'set(ZENIBA_RUST_LIB /nix/store/HASH-zenibaos-runtime-thumbv8m.main-none-eabi-0.1.0-dev/lib/libzenibaos.a)' \\",
-        "  'set(ZENIBA_RUST_LIB /nix/store/HASH-zenibaos-runtime-net-thumbv8m.main-none-eabi-0.1.0-dev/lib/libzenibaos.a)'",
-        "grep -qF 'set(ZENIBA_RUST_LIB /nix/store/HASH-zenibaos-runtime-net-thumbv8m.main-none-eabi-0.1.0-dev/lib/libzenibaos.a)' $board/usermodules.cmake",
-        "! grep -qF '/nix/store/HASH-zenibaos-runtime-thumbv8m.main-none-eabi-0.1.0-dev' $board/usermodules.cmake"
+        {
+          "line": "# ZenibaOS N45: the native network service replaces the V1 Python",
+          "count": 1
+        },
+        {
+          "line": "# service in this image only.",
+          "count": 1
+        },
+        {
+          "line": "#",
+          "count": 1
+        },
+        {
+          "line": "# The runtime include and the Rust library name the wired copies.",
+          "count": 1
+        },
+        {
+          "line": "inc=$(grep -o 'include(/nix/store/[^)]*/micropython.cmake)' $board/usermodules.cmake \\",
+          "count": 1
+        },
+        {
+          "line": "      if [ -e \"$d/zeniba_runtime.c\" ]; then echo \"$l\"; fi; done)",
+          "count": 1
+        },
+        {
+          "line": "test \"$(printf '%s\\n' \"$inc\" | grep -c .)\" -eq 1",
+          "count": 1
+        },
+        {
+          "line": "substituteInPlace $board/usermodules.cmake --replace-fail \"$inc\" \\",
+          "count": 1
+        },
+        {
+          "line": "  \"include(/nix/store/HASH-netnative-n45-runtime/runtime/micropython.cmake)\"",
+          "count": 1
+        },
+        {
+          "line": "substituteInPlace $board/usermodules.cmake --replace-fail \\",
+          "count": 1
+        },
+        {
+          "line": "  'set(ZENIBA_RUST_LIB /nix/store/HASH-zenibaos-runtime-thumbv8m.main-none-eabi-0.1.0-dev/lib/libzenibaos.a)' \\",
+          "count": 1
+        },
+        {
+          "line": "  'set(ZENIBA_RUST_LIB /nix/store/HASH-zenibaos-runtime-net-thumbv8m.main-none-eabi-0.1.0-dev/lib/libzenibaos.a)'",
+          "count": 1
+        },
+        {
+          "line": "grep -qF 'set(ZENIBA_RUST_LIB /nix/store/HASH-zenibaos-runtime-net-thumbv8m.main-none-eabi-0.1.0-dev/lib/libzenibaos.a)' $board/usermodules.cmake",
+          "count": 1
+        },
+        {
+          "line": "! grep -qF '/nix/store/HASH-zenibaos-runtime-thumbv8m.main-none-eabi-0.1.0-dev' $board/usermodules.cmake",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "postUnpack",
       "reason": "N45: remove the V1 _zeniba_net C module from the usermodules include list",
       "lines": [
-        "# The V1 C module _zeniba_net (DNS and scan) goes: the native scan.c",
-        "# defines the same zn_scan_ symbols, and nothing else imports it.",
-        "v1=$(grep -o 'include(/nix/store/[^)]*/micropython.cmake)' $board/usermodules.cmake \\",
-        "      if [ -e \"$d/modzeniba_net.c\" ]; then echo \"$l\"; fi; done)",
-        "test \"$(printf '%s\\n' \"$v1\" | grep -c .)\" -eq 1",
-        "grep -vF \"$v1\" $board/usermodules.cmake > usermodules.new",
-        "cat usermodules.new > $board/usermodules.cmake",
-        "! grep -q 'modzeniba_net' $board/usermodules.cmake",
-        "rm usermodules.new"
+        {
+          "line": "# The V1 C module _zeniba_net (DNS and scan) goes: the native scan.c",
+          "count": 1
+        },
+        {
+          "line": "# defines the same zn_scan_ symbols, and nothing else imports it.",
+          "count": 1
+        },
+        {
+          "line": "v1=$(grep -o 'include(/nix/store/[^)]*/micropython.cmake)' $board/usermodules.cmake \\",
+          "count": 1
+        },
+        {
+          "line": "      if [ -e \"$d/modzeniba_net.c\" ]; then echo \"$l\"; fi; done)",
+          "count": 1
+        },
+        {
+          "line": "test \"$(printf '%s\\n' \"$v1\" | grep -c .)\" -eq 1",
+          "count": 1
+        },
+        {
+          "line": "grep -vF \"$v1\" $board/usermodules.cmake > usermodules.new",
+          "count": 1
+        },
+        {
+          "line": "cat usermodules.new > $board/usermodules.cmake",
+          "count": 1
+        },
+        {
+          "line": "! grep -q 'modzeniba_net' $board/usermodules.cmake",
+          "count": 1
+        },
+        {
+          "line": "rm usermodules.new",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "postUnpack",
       "reason": "N23: locate the pinned lwIP tree and apply the intentional lwIP DNS flush patch",
       "lines": [
-        "# lwIP learns to flush its DNS table for a change of interface epoch",
-        "# (N23); resolver.c calls it.",
-        "dns=$(find . -path '*lwip/src/core/dns.c' | head -1)",
-        "test -n \"$dns\"",
-        "lwip=$(dirname $(dirname $(dirname \"$dns\")))",
-        "patch -s -p1 -d \"$lwip\" < /nix/store/HASH-lwip-dns-flush.patch",
-        "grep -q 'dns_flush_all' \"$dns\""
+        {
+          "line": "# lwIP learns to flush its DNS table for a change of interface epoch",
+          "count": 1
+        },
+        {
+          "line": "# (N23); resolver.c calls it.",
+          "count": 1
+        },
+        {
+          "line": "dns=$(find . -path '*lwip/src/core/dns.c' | head -1)",
+          "count": 1
+        },
+        {
+          "line": "test -n \"$dns\"",
+          "count": 1
+        },
+        {
+          "line": "lwip=$(dirname $(dirname $(dirname \"$dns\")))",
+          "count": 1
+        },
+        {
+          "line": "patch -s -p1 -d \"$lwip\" < /nix/store/HASH-lwip-dns-flush.patch",
+          "count": 1
+        },
+        {
+          "line": "grep -q 'dns_flush_all' \"$dns\"",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "postUnpack",
       "reason": "N45: remove the nine replaced V1 Python frozen modules from the image",
       "lines": [
-        "# The Python orchestration the native service replaces.",
-        "for m in zeniba_net.py zeniba_net_device.py zeniba_netapi.py zeniba_wifi.py zeniba_wifiscan.py zeniba_p08.py zeniba_s02.py zeniba_net_cases.py zeniba_net_experiment.py; do",
-        "  if [ \"$m\" = zeniba_net_device.py ]; then rm -f tufty2350/modules/zeniba/$m; continue; fi",
-        "  test -f tufty2350/modules/zeniba/$m",
-        "  rm tufty2350/modules/zeniba/$m"
+        {
+          "line": "# The Python orchestration the native service replaces.",
+          "count": 1
+        },
+        {
+          "line": "for m in zeniba_net.py zeniba_net_device.py zeniba_netapi.py zeniba_wifi.py zeniba_wifiscan.py zeniba_p08.py zeniba_s02.py zeniba_net_cases.py zeniba_net_experiment.py; do",
+          "count": 1
+        },
+        {
+          "line": "  if [ \"$m\" = zeniba_net_device.py ]; then rm -f tufty2350/modules/zeniba/$m; continue; fi",
+          "count": 1
+        },
+        {
+          "line": "  test -f tufty2350/modules/zeniba/$m",
+          "count": 1
+        },
+        {
+          "line": "  rm tufty2350/modules/zeniba/$m",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "postUnpack",
       "reason": "N45: apply the reviewed shell and volume-owner patches for the native service",
       "lines": [
-        "# What stays: the shell starts the service by name and the volume",
-        "# owner tells it when /system comes and goes.",
-        "patch -s tufty2350/modules/zeniba/zeniba_shell.py < /nix/store/HASH-n45-shell-native-service.patch",
-        "patch -s tufty2350/modules/zeniba/zeniba_volumes.py < /nix/store/HASH-n45-volumes-attach.patch"
+        {
+          "line": "# What stays: the shell starts the service by name and the volume",
+          "count": 1
+        },
+        {
+          "line": "# owner tells it when /system comes and goes.",
+          "count": 1
+        },
+        {
+          "line": "patch -s tufty2350/modules/zeniba/zeniba_shell.py < /nix/store/HASH-n45-shell-native-service.patch",
+          "count": 1
+        },
+        {
+          "line": "patch -s tufty2350/modules/zeniba/zeniba_volumes.py < /nix/store/HASH-n45-volumes-attach.patch",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "postUnpack",
       "reason": "N45: assert remaining frozen modules do not import or reach the removed V1 service",
       "lines": [
-        "# Nothing that stays imports what went. Apps import zeniba_net, which",
-        "# the worker handover (N44) gives them; the module imports above are",
-        "# the ones that reach the V1 service. zeniba_wifi and zeniba_wifiscan are",
-        "# native modules of the same name now.",
-        "for m in zeniba_net_device.py zeniba_netapi.py zeniba_p08.py zeniba_s02.py zeniba_net_cases.py zeniba_net_experiment.py; do",
-        "  if grep -rqE \"^[[:space:]]*(import|from) ${m%.py}( |$)\" tufty2350/modules; then",
-        "    echo \"$m is still imported:\"; grep -rnE \"^[[:space:]]*(import|from) ${m%.py}( |$)\" tufty2350/modules; false",
-        "  fi",
-        "grep -q 'import zeniba_netsvc as zn' tufty2350/modules/zeniba/zeniba_shell.py",
-        "grep -q 'def _znet(' tufty2350/modules/zeniba/zeniba_volumes.py",
-        "if grep -rn '_zeniba_net\\|zeniba_net_device\\|import zeniba_net as' tufty2350/modules/zeniba; then echo 'a frozen module still reaches the V1 service'; false; fi"
+        {
+          "line": "# Nothing that stays imports what went. Apps import zeniba_net, which",
+          "count": 1
+        },
+        {
+          "line": "# the worker handover (N44) gives them; the module imports above are",
+          "count": 1
+        },
+        {
+          "line": "# the ones that reach the V1 service. zeniba_wifi and zeniba_wifiscan are",
+          "count": 1
+        },
+        {
+          "line": "# native modules of the same name now.",
+          "count": 1
+        },
+        {
+          "line": "for m in zeniba_net_device.py zeniba_netapi.py zeniba_p08.py zeniba_s02.py zeniba_net_cases.py zeniba_net_experiment.py; do",
+          "count": 1
+        },
+        {
+          "line": "  if grep -rqE \"^[[:space:]]*(import|from) ${m%.py}( |$)\" tufty2350/modules; then",
+          "count": 1
+        },
+        {
+          "line": "    echo \"$m is still imported:\"; grep -rnE \"^[[:space:]]*(import|from) ${m%.py}( |$)\" tufty2350/modules; false",
+          "count": 1
+        },
+        {
+          "line": "  fi",
+          "count": 1
+        },
+        {
+          "line": "grep -q 'import zeniba_netsvc as zn' tufty2350/modules/zeniba/zeniba_shell.py",
+          "count": 1
+        },
+        {
+          "line": "grep -q 'def _znet(' tufty2350/modules/zeniba/zeniba_volumes.py",
+          "count": 1
+        },
+        {
+          "line": "if grep -rn '_zeniba_net\\|zeniba_net_device\\|import zeniba_net as' tufty2350/modules/zeniba; then echo 'a frozen module still reaches the V1 service'; false; fi",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "MICROPY_GIT_HASH",
       "reason": "N03: MicroPython git hash identity string differs between netnative and V1",
       "lines": [
-        "bw-1.29.0-gc-zenibaos-netnative",
-        "bw-1.29.0-gc-zenibaos-v1-candidate"
+        {
+          "line": "bw-1.29.0-gc-zenibaos-netnative",
+          "count": 1
+        },
+        {
+          "line": "bw-1.29.0-gc-zenibaos-v1-candidate",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "MICROPY_GIT_TAG",
       "reason": "N03: MicroPython git tag identity string differs between netnative and V1",
       "lines": [
-        "bw-1.29.0-gc-zenibaos-netnative",
-        "bw-1.29.0-gc-zenibaos-v1-candidate"
+        {
+          "line": "bw-1.29.0-gc-zenibaos-netnative",
+          "count": 1
+        },
+        {
+          "line": "bw-1.29.0-gc-zenibaos-v1-candidate",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "disallowedReferences",
       "reason": "N45: object-seed reference follows the netnative candidate objects instead of the u01 launcher objects",
       "lines": [
-        "\"/nix/store/HASH-tufty2350-zeniba-v1-candidate-3.1.1-objects\"",
-        "\"/nix/store/HASH-tufty2350-zeniba-u01-launcher-3.1.1-objects\""
+        {
+          "line": "\"/nix/store/HASH-tufty2350-zeniba-v1-candidate-3.1.1-objects\"",
+          "count": 1
+        },
+        {
+          "line": "\"/nix/store/HASH-tufty2350-zeniba-u01-launcher-3.1.1-objects\"",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "name",
       "reason": "N03/N45: package name follows the netnative pname and version",
       "lines": [
-        "tufty2350-zeniba-netnative-3.1.1",
-        "tufty2350-zeniba-v1-candidate-3.1.1"
+        {
+          "line": "tufty2350-zeniba-netnative-3.1.1",
+          "count": 1
+        },
+        {
+          "line": "tufty2350-zeniba-v1-candidate-3.1.1",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "objectSeed",
       "reason": "N45: start from the V1 candidate objects instead of the u01 launcher objects",
       "lines": [
-        "/nix/store/HASH-tufty2350-zeniba-v1-candidate-3.1.1-objects",
-        "/nix/store/HASH-tufty2350-zeniba-u01-launcher-3.1.1-objects"
+        {
+          "line": "/nix/store/HASH-tufty2350-zeniba-v1-candidate-3.1.1-objects",
+          "count": 1
+        },
+        {
+          "line": "/nix/store/HASH-tufty2350-zeniba-u01-launcher-3.1.1-objects",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "pname",
       "reason": "N03: package name is tufty2350-zeniba-netnative",
       "lines": [
-        "tufty2350-zeniba-netnative",
-        "tufty2350-zeniba-v1-candidate"
+        {
+          "line": "tufty2350-zeniba-netnative",
+          "count": 1
+        },
+        {
+          "line": "tufty2350-zeniba-v1-candidate",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "installPhase",
       "reason": "N03: install the netnative output artifact names instead of the V1 candidate names",
       "lines": [
-        "install -Dm444 $b/firmware.elf $out/zenibaos-netnative.elf",
-        "install -Dm444 $b/firmware.elf.map $out/zenibaos-netnative.elf.map",
-        "install -Dm444 $b/firmware.dis $out/zenibaos-netnative.dis",
-        "install -Dm444 $b/firmware.uf2 $out/zenibaos-netnative.uf2",
-        "install -Dm444 $b/firmware.elf $out/zenibaos-v1-candidate.elf",
-        "install -Dm444 $b/firmware.elf.map $out/zenibaos-v1-candidate.elf.map",
-        "install -Dm444 $b/firmware.dis $out/zenibaos-v1-candidate.dis",
-        "install -Dm444 $b/firmware.uf2 $out/zenibaos-v1-candidate.uf2"
+        {
+          "line": "install -Dm444 $b/firmware.elf $out/zenibaos-netnative.elf",
+          "count": 1
+        },
+        {
+          "line": "install -Dm444 $b/firmware.elf.map $out/zenibaos-netnative.elf.map",
+          "count": 1
+        },
+        {
+          "line": "install -Dm444 $b/firmware.dis $out/zenibaos-netnative.dis",
+          "count": 1
+        },
+        {
+          "line": "install -Dm444 $b/firmware.uf2 $out/zenibaos-netnative.uf2",
+          "count": 1
+        },
+        {
+          "line": "install -Dm444 $b/firmware.elf $out/zenibaos-v1-candidate.elf",
+          "count": 1
+        },
+        {
+          "line": "install -Dm444 $b/firmware.elf.map $out/zenibaos-v1-candidate.elf.map",
+          "count": 1
+        },
+        {
+          "line": "install -Dm444 $b/firmware.dis $out/zenibaos-v1-candidate.dis",
+          "count": 1
+        },
+        {
+          "line": "install -Dm444 $b/firmware.uf2 $out/zenibaos-v1-candidate.uf2",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "installPhase",
       "reason": "N45: install the Rust network runtime library instead of the V1 runtime library",
       "lines": [
-        "install -Dm444 /nix/store/HASH-zenibaos-runtime-net-thumbv8m.main-none-eabi-0.1.0-dev/lib/libzenibaos.a $out/share/zenibaos/libzenibaos-thumbv8m.main-none-eabi.a",
-        "install -Dm444 /nix/store/HASH-zenibaos-runtime-thumbv8m.main-none-eabi-0.1.0-dev/lib/libzenibaos.a $out/share/zenibaos/libzenibaos-thumbv8m.main-none-eabi.a"
+        {
+          "line": "install -Dm444 /nix/store/HASH-zenibaos-runtime-net-thumbv8m.main-none-eabi-0.1.0-dev/lib/libzenibaos.a $out/share/zenibaos/libzenibaos-thumbv8m.main-none-eabi.a",
+          "count": 1
+        },
+        {
+          "line": "install -Dm444 /nix/store/HASH-zenibaos-runtime-thumbv8m.main-none-eabi-0.1.0-dev/lib/libzenibaos.a $out/share/zenibaos/libzenibaos-thumbv8m.main-none-eabi.a",
+          "count": 1
+        }
       ]
     },
     {
       "attr": "postUnpack",
       "reason": "N03/N45: blank separator line in the netnative postUnpack additions",
       "lines": [
-        ""
+        {
+          "line": "",
+          "count": 5
+        }
       ]
     },
     {
       "attr": "postUnpack",
       "reason": "N45: shared usermodules lookup loop line used by both the runtime-include and V1 _zeniba_net removal blocks",
       "lines": [
-        "  | while read -r l; do d=${l#include(}; d=${d%/micropython.cmake)}; \\"
+        {
+          "line": "  | while read -r l; do d=${l#include(}; d=${d%/micropython.cmake)}; \\",
+          "count": 2
+        }
       ]
     },
     {
       "attr": "postUnpack",
       "reason": "N45: closes the frozen-module removal and import-guard loops",
       "lines": [
-        "done"
+        {
+          "line": "done",
+          "count": 2
+        }
       ]
+    }
+  ],
+  "inputs": [
+    {
+      "kind": "source",
+      "name": "lwip-dns-flush.patch",
+      "sha256": "5f1c5cf1a536218e2bbd2ebfafefc1695014996b0a2e3926a55f61c3e1ee8825",
+      "repo_file": "experiment/netnative/patches/lwip-dns-flush.patch",
+      "reason": "N23: lwIP DNS table flush patch; byte-identical copy of experiment/netnative/patches/lwip-dns-flush.patch"
+    },
+    {
+      "kind": "source",
+      "name": "n45-shell-native-service.patch",
+      "sha256": "74dd540cc4bbf61b0126a1752b62ceeb918ad8300336c5777e1523d52f1f404d",
+      "repo_file": "experiment/netnative/patches/n45-shell-native-service.patch",
+      "reason": "N45: frozen zeniba_shell.py adaptation, not a dependency tree; byte-identical copy of experiment/netnative/patches/n45-shell-native-service.patch"
+    },
+    {
+      "kind": "source",
+      "name": "n45-volumes-attach.patch",
+      "sha256": "5366f93190773b64b9a35ae4424f954ee6fbdc03eeccadaebb15a36825342b37",
+      "repo_file": "experiment/netnative/patches/n45-volumes-attach.patch",
+      "reason": "N45: frozen zeniba_volumes.py adaptation, not a dependency tree; byte-identical copy of experiment/netnative/patches/n45-volumes-attach.patch"
+    },
+    {
+      "kind": "derivation",
+      "name": "netnative-n45-runtime.drv",
+      "ref": "netnative-n45-runtime",
+      "reason": "N45: native runtime source directory built from firmware/runtime and firmware/net (not patch-bearing); exact repo-built derivation ref netnative-n45-runtime"
+    },
+    {
+      "kind": "derivation",
+      "name": "zenibaos-runtime-net-thumbv8m.main-none-eabi-0.1.0-dev.drv",
+      "ref": "zenibaos-runtime-net",
+      "reason": "N45: Rust network runtime archive built from the firmware crate (not patch-bearing); exact repo-built derivation ref zenibaos-runtime-net"
+    },
+    {
+      "kind": "derivation",
+      "name": "tufty2350-zeniba-v1-candidate-3.1.1.drv",
+      "ref": "v1-candidate",
+      "reason": "N03/N45: V1 candidate image derivation providing the objectSeed objects (patch-bearing candidate derivation pinned by exact repo-built drvPath ref v1-candidate)"
     }
   ]
 }
