@@ -342,6 +342,9 @@
           # Task N40. The Rust transfer over the verified TLS client and the
           # raw TCP stream rows, host only.
           netnative-transfer-tests = netnative.transferTests;
+          # Task N55. lwIP pool figures under synthetic raw TCP peers and two
+          # N40 transfers, host only.
+          netnative-pools-tests = netnative.poolsTests;
           # Task N50. The AP-only DHCP server patch on the pinned netutils
           # server and lwIP core; no image applies it.
           netnative-dhcp-tests = netnative.dhcpTests;
