@@ -206,9 +206,9 @@ cp "$root/experiment/launcher/test/fake/_zeniba.py" \
   "$overlay/experiment/launcher/test/fake/_zeniba.py"
 cp "$root/experiment/launcher/test/shellkit.py" \
   "$overlay/experiment/launcher/test/shellkit.py"
-patch -s -p1 -d "$overlay" \
+patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$overlay" \
   < "$here/patches/n45-zeniba-native-hooks.patch"
-patch -s -p1 -d "$overlay" \
+patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$overlay" \
   < "$here/patches/n45-shellkit-native-mode.patch"
 grep -q 'def _native():' "$overlay/experiment/launcher/test/fake/_zeniba.py"
 grep -q '^NATIVE = ' "$overlay/experiment/launcher/test/shellkit.py"
