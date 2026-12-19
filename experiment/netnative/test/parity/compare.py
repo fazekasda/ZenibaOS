@@ -15,7 +15,7 @@ from pathlib import Path
 # case -> JSON pointer -> reason (the table row in experiment/netnative/README.md).
 EXPECTED_DIFFS = {
     "handover_queue": {
-        "/events/2/delivered": "handover-retry",
+        "/events/2/posts": "handover-retry",
         "/result/posts_same_generation": "handover-retry",
         "/counters/posts": "handover-retry",
         "/counters/accepted": "handover-retry",

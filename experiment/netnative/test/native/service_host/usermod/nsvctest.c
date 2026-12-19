@@ -71,6 +71,7 @@
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/pk.h"
+#include "mbedtls/sha256.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
 
@@ -486,6 +487,8 @@ static struct {
     size_t ntp_request_len;
     uint8_t ntp_client[4];
     uint16_t ntp_client_port;
+    uint8_t ntp_dst[4];
+    uint16_t ntp_dst_port;
 } srv;
 
 static void put32(uint8_t *p, uint32_t v) {
@@ -717,6 +720,8 @@ static void serve(void) {
                 memcpy(srv.ntp_request, f + 28, srv.ntp_request_len);
                 memcpy(srv.ntp_client, f + 12, 4);
                 srv.ntp_client_port = be16(f + 20);
+                memcpy(srv.ntp_dst, f + 16, 4);
+                srv.ntp_dst_port = be16(f + 22);
                 srv.ntp_pending = true;
                 srv.ntp_due = ticks_ms + 35; // 40 ms RTT on the 5 ms service step
                 continue;
@@ -1185,12 +1190,14 @@ static mp_obj_t t_set_join_failure(mp_obj_t status_in) {
 static MP_DEFINE_CONST_FUN_OBJ_1(t_set_join_failure_obj, t_set_join_failure);
 
 static mp_obj_t t_ntp_state(void) {
-    mp_obj_t items[4] = {
+    mp_obj_t items[6] = {
         int_u(srv.ntp_queries), int_u(srv.ntp_answers),
         mp_obj_new_bytes(srv.ntp_request, srv.ntp_request_len),
         int_u((uint32_t)srv.ntp_request_len),
+        mp_obj_new_bytes(srv.ntp_dst, 4),
+        int_u((uint32_t)srv.ntp_dst_port),
     };
-    return mp_obj_new_tuple(4, items);
+    return mp_obj_new_tuple(6, items);
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_ntp_state_obj, t_ntp_state);
 
@@ -1586,6 +1593,23 @@ static mp_obj_t t_peer_stop(void) {
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_peer_stop_obj, t_peer_stop);
+
+static mp_obj_t t_peer_sha256(void) {
+    static const char hex[] = "0123456789abcdef";
+    unsigned char d[32];
+    memset(d, 0, sizeof(d));
+    if (wf_body_len > 0) {
+        (void)mbedtls_sha256(wf_body, wf_body_len, d, 0);
+    }
+    char out[65];
+    for (int i = 0; i < 32; i++) {
+        out[i * 2] = hex[d[i] >> 4];
+        out[i * 2 + 1] = hex[d[i] & 15];
+    }
+    out[64] = 0;
+    return mp_obj_new_str(out, 64);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_peer_sha256_obj, t_peer_sha256);
 #endif // ZSVC_WORKFLOW
 
 static const mp_rom_map_elem_t t_globals_table[] = {
@@ -1624,6 +1648,7 @@ static const mp_rom_map_elem_t t_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_peer_state), MP_ROM_PTR(&t_peer_state_obj)},
     {MP_ROM_QSTR(MP_QSTR_peer_request), MP_ROM_PTR(&t_peer_request_obj)},
     {MP_ROM_QSTR(MP_QSTR_peer_stop), MP_ROM_PTR(&t_peer_stop_obj)},
+    {MP_ROM_QSTR(MP_QSTR_peer_sha256), MP_ROM_PTR(&t_peer_sha256_obj)},
 #endif
 };
 static MP_DEFINE_CONST_DICT(t_globals, t_globals_table);

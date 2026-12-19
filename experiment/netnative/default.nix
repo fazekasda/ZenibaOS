@@ -256,6 +256,8 @@ let
   fs = pkgs.lib.fileset;
   cand = candidate.image;
   ports = import ../unix-ports.nix { inherit pkgs reference; };
+  # V1 unix ports used to run the V1 traces inside the parity check.
+  v1Ports = import ../unix-ports.nix { inherit pkgs reference rust; };
   # The lwIP tree the reference image builds from, by the same pin.
   pinned = import ../../reference/tufty2350/sources.nix { inherit (pkgs) fetchFromGitHub fetchurl; };
   lwipSrc = pinned.lwip;
@@ -1765,10 +1767,9 @@ CMAKE
         ../launcher/zeniba_shell.py
         ../launcher/zeniba_ui.py
         ../launcher/test/shellkit.py
-        ../launcher/test/fake/_zeniba.py
-        ../launcher/test/fake/_zeniba_board.py
-        ../launcher/test/fake/_thread.py
-        ../launcher/test/fake/zeniba_ipc.py
+        ../launcher/test/fake
+        ../volumes/test/fake
+        ../usbdisk/test/fake/rp2.py
         ../launcher/test/unix/zsv
         ../packages/zeniba_packages.py
         ../volumes/_boot_fat.py
@@ -1776,6 +1777,7 @@ CMAKE
         ../volumes/zeniba_settings.py
         ../volumes/zeniba_recovery.py
         ../volumes/test/s03_harness.py
+        ../volumes/test/fake
         ../storage/zeniba_storage.py
         ../storage/test/fake/rp2.py
         ../storage/test/gen_layout.py
@@ -1874,9 +1876,20 @@ CMAKE
       root = ../..;
       fileset = fs.unions [
         ./test/parity
+        ./test/legacy
+        ./test/system
         ./test/native/service_workflow
         ./test/native/service_host
         ./test/native/tls_client
+        ../network-service/zeniba_net.py
+        ../network-service/zeniba_net_device.py
+        ../network-service/zeniba_net_cases.py
+        ../network-service/test
+        ../refapps/zeniba_netapi.py
+        ../netconfig/main.py
+        ../netconfig/zeniba_wifi.py
+        ../netconfig/test
+        ../../tools/paced-fixture/fixture.py
         ./test/profile/usermod/zpvtest/modzpvtest.c
         ./patches/lwip-dns-flush.patch
         ./patches/n45-shell-native-service.patch
@@ -1886,10 +1899,7 @@ CMAKE
         ../launcher/zeniba_shell.py
         ../launcher/zeniba_ui.py
         ../launcher/test/shellkit.py
-        ../launcher/test/fake/_zeniba.py
-        ../launcher/test/fake/_zeniba_board.py
-        ../launcher/test/fake/_thread.py
-        ../launcher/test/fake/zeniba_ipc.py
+        ../launcher/test/fake
         ../launcher/test/unix/zsv
         ../packages/zeniba_packages.py
         ../volumes/_boot_fat.py
@@ -1897,6 +1907,7 @@ CMAKE
         ../volumes/zeniba_settings.py
         ../volumes/zeniba_recovery.py
         ../volumes/test/s03_harness.py
+        ../volumes/test/fake
         ../storage/zeniba_storage.py
         ../storage/test/fake/rp2.py
         ../storage/test/gen_layout.py
@@ -1929,23 +1940,29 @@ CMAKE
       status=0
       JOBS=$NIX_BUILD_CORES bash "$repo/experiment/netnative/test/parity/run.sh" \
         "$repo" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
-        ${pinned.mbedtls} "$work" > test-log 2>&1 || status=$?
+        ${pinned.mbedtls} "$work" ${v1Ports.netcfg}/bin/micropython \
+        ${v1Ports.shell}/bin/micropython > test-log 2>&1 || status=$?
       cat test-log
       [ "$status" -eq 0 ]
-      # The planted mutant is the only failure the log may carry.
-      test "$(grep -c '^FAIL ' test-log)" -eq 2
+      # The two planted mutants (one V1 trace edit, one duplicate EV_END)
+      # are the only failures the log may carry.
+      test "$(grep -c '^FAIL ' test-log)" -eq 4
+      grep -q '^FAIL compare legacy_good: undocumented difference at /result/status' test-log
       grep -q '^FAIL compare legacy_good: undocumented difference at /events/' test-log
-      grep -qx 'FAIL compare: 1 undocumented or stale differences' test-log
+      test "$(grep -c '^FAIL compare: 1 undocumented or stale differences' test-log)" -eq 2
       grep -qx 'parity compare: ok' test-log
       test "$(grep -c '^ok parity scenario ' test-log)" -eq 20
       test "$(grep -c '^ok compare ' test-log)" -eq 20
       grep -q '^note expected difference handover_queue /counters/accepted (handover-retry):' test-log
-      grep -q '^note expected difference handover_queue /events/2/delivered (handover-retry):' test-log
+      grep -q '^note expected difference handover_queue /events/2/posts (handover-retry):' test-log
+      grep -qx 'ok parity mutant caught by: v1 trace edit' test-log
       grep -qx 'ok parity mutant caught by: legacy_good' test-log
       grep -qx 'parity: ok' test-log
       mkdir "$out"
       cp test-log "$out/"
+      cp "$work/v1-build.log" "$out/v1-build.log"
       cp "$work/compare.log" "$out/compare.log"
+      cp "$work/mutant-v1-compare.log" "$out/mutant-v1-compare.log"
       cp "$work/mutant-compare.log" "$out/mutant-compare.log"
     '';
   };

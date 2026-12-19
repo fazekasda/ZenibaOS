@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
-# N46: build the N45 production-service port once and compare the native
-# service with the V1 traces through the parity scenarios.
+# N46: build the N45 production-service port once, regenerate the V1 traces
+# by actually running V1, run the native scenarios and compare the two.
 #
 # usage: run.sh <repository root> <pinned MicroPython source tree>
 #               <pinned lwIP source tree> <pinned cyw43-driver source tree>
-#               <pinned Mbed TLS source tree> <work directory> [mode]
+#               <pinned Mbed TLS source tree> <work directory>
+#               <V1 netcfg unix port binary> <V1 shell unix port binary> [mode]
 #
 # Reuses the N45 service_workflow build, usermod and staged shell fixtures.
-# The production service and its bindings, leaves, lwIP and Mbed TLS are
-# unchanged. Each scenario runs on the same unix port build in a fresh
-# process; compare.py checks its trace against test/parity/v1 and the
-# documented expected differences. mode=rebuild skips the comparison for a
-# caller that has changed the source. Nothing is written outside <work>.
+# The V1 traces are regenerated every run by v1_run.py:
+#   * N01 legacy replay (experiment/netnative/test/legacy/run.py --json)
+#   * N02 system traces (experiment/netnative/test/system/*.py)
+#   * the S06 wifi_network fixture on the V1 netcfg unix port
+#   * V1 scenarios for time/two transfers, TLS fail-closed, Settings and wake
+# No checked-in V1 fixture is used. compare.py compares the regenerated V1
+# traces with the native traces, allowing only the documented expected
+# differences. Two mutants are then proved:
+#   * an edited V1 trace value must fail the comparison;
+#   * a duplicate-EV_END mutant of zeniba_net_service.c must fail it.
 set -euo pipefail
 
 root=$1
@@ -20,15 +26,16 @@ lwip=$3
 cyw43=$4
 mbed=$5
 work=$6
-mode=${7:-normal}
+netcfg_upy=$7
+shell_upy=$8
+mode=${9:-normal}
 here=$(cd "$(dirname "$0")" && pwd)
 jobs=${JOBS:-4}
 workflow="$root/experiment/netnative/test/native/service_workflow"
 
 mkdir -p "$work"
 
-# One port build shared by every scenario: the N45 service_workflow build and
-# staged shell, usermod, fakes and fixtures.
+# One native port build shared by every native scenario.
 JOBS="$jobs" bash "$workflow/run.sh" "$root" "$mpy" "$lwip" "$cyw43" "$mbed" \
   "$work" stage > "$work/parity-build.log" 2>&1 || { cat "$work/parity-build.log"; exit 1; }
 cat "$work/parity-build.log"
@@ -39,6 +46,16 @@ head -c 300 "$fixtures/body.bin" > "$fixtures/body-300.bin"
 head -c 4096 "$fixtures/body.bin" > "$fixtures/body-4096.bin"
 exe="$work/mp/ports/unix/build-zeniba-netsvcwf/micropython"
 test -x "$exe"
+
+# Regenerate every V1 trace by running V1.
+v1="$work/v1-traces"
+rm -rf "$v1" "$work/v1-work"
+python3 -I "$here/v1_run.py" --root "$root" --netcfg-upy "$netcfg_upy" \
+  --shell-upy "$shell_upy" --work "$work/v1-work" --out "$v1" \
+  > "$work/v1-build.log" 2>&1 || { cat "$work/v1-build.log"; echo "FAIL parity v1 traces"; exit 1; }
+cat "$work/v1-build.log"
+test "$(grep -c '^wrote ' "$work/v1-build.log")" -eq 20
+echo "ok parity v1 traces: 20"
 
 traces="$work/traces"
 rm -rf "$traces"
@@ -76,7 +93,7 @@ for case in $SCENARIOS; do
   run_case "$case" "$traces" "$traces/$case.log"
 done
 
-python3 -I "$here/compare.py" --v1 "$here/v1" --native "$traces" > "$work/compare.log"
+python3 -I "$here/compare.py" --v1 "$v1" --native "$traces" > "$work/compare.log"
 cat "$work/compare.log"
 grep -qx 'parity compare: ok' "$work/compare.log"
 
@@ -85,9 +102,32 @@ if [ "$mode" != normal ] || [ "${PARITY_SKIP_MUTANT:-0}" = 1 ]; then
   exit 0
 fi
 
-# Plant one real divergence in the production service: duplicate every
-# EV_END notification. The comparison must catch the extra terminal event
-# as an undocumented difference, without a sanitizer or build error.
+# Mutant 1 (V1 side / comparator path): edit one regenerated V1 value. The
+# comparison must fail at that path, proving a hand-edited fixture or a
+# dropped/changed field cannot pass.
+mv1="$work/mutant-v1"
+rm -rf "$mv1"
+cp -R "$v1" "$mv1"
+python3 - "$mv1/legacy_good.json" <<'PYEOF'
+import json
+import sys
+p = sys.argv[1]
+doc = json.load(open(p))
+doc["result"]["status"] = 7
+with open(p, "w") as f:
+    json.dump(doc, f)
+PYEOF
+v1_rc=0
+python3 -I "$here/compare.py" --v1 "$mv1" --native "$traces" --only legacy_good \
+  > "$work/mutant-v1-compare.log" 2>&1 || v1_rc=$?
+cat "$work/mutant-v1-compare.log"
+[ "$v1_rc" -ne 0 ]
+grep -q '^FAIL compare legacy_good: undocumented difference at /result/status' "$work/mutant-v1-compare.log"
+echo "ok parity mutant caught by: v1 trace edit"
+
+# Mutant 2 (native side): duplicate every EV_END notification in the
+# production service. The comparison must catch the extra terminal event as
+# an undocumented difference, without a sanitizer or build error.
 service="$root/firmware/runtime/zeniba_net_service.c"
 cp "$service" "$work/zeniba_net_service.c.orig"
 restore() {
@@ -116,7 +156,7 @@ rm -rf "$mutant"
 mkdir -p "$mutant"
 run_case legacy_good "$mutant" "$mutant/legacy_good.log" >/dev/null
 cmp_rc=0
-python3 -I "$here/compare.py" --v1 "$here/v1" --native "$mutant" --only legacy_good \
+python3 -I "$here/compare.py" --v1 "$v1" --native "$mutant" --only legacy_good \
   > "$work/mutant-compare.log" 2>&1 || cmp_rc=$?
 restore
 cat "$work/mutant-compare.log"
