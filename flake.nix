@@ -389,6 +389,9 @@
           # Task N53. Multicast groups and the UDP multicast opt-in over the
           # pinned lwIP core with IGMP and mDNS.
           netnative-multicast-tests = netnative.multicastTests;
+          # Task N74. mDNS host name and service publication on the port's
+          # responder over the pinned lwIP core.
+          netnative-mdns-publish-tests = netnative.mdnsPublishTests;
           # Task N14a. The port lock in a patched runtime, linked into an
           # isolated netnative firmware build; no image changes.
           tufty2350-netnative-port-lock-link = netnative.portLockLink;
