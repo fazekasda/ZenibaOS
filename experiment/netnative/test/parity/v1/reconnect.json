@@ -1,0 +1,55 @@
+{
+ "case": "reconnect",
+ "counters": {
+  "after_completed": 1,
+  "driver_joins": 2,
+  "ends_link": 2,
+  "interrupted": 2,
+  "peer_gets": 3
+ },
+ "errors": [],
+ "events": [
+  {
+   "count": 2,
+   "kind": "first_bytes",
+   "network": "B"
+  },
+  {
+   "interrupted": 2,
+   "kind": "reconnect",
+   "state": "joining"
+  },
+  {
+   "code": "link",
+   "count": 2,
+   "detail": 5,
+   "kind": "end"
+  },
+  {
+   "kind": "link_up",
+   "network": "A"
+  },
+  {
+   "code": "ok",
+   "count": 1,
+   "kind": "end"
+  }
+ ],
+ "persisted": {
+  "file_present": true,
+  "networks": [
+   "zeniba-synthetic-a",
+   "zeniba-synthetic-b"
+  ],
+  "selected": "zeniba-synthetic-a",
+  "state": "ok"
+ },
+ "result": {
+  "after": "ok",
+  "after_bytes": 65536,
+  "interrupted": 2,
+  "network": "A",
+  "stale_delivery": false,
+  "state": "joining"
+ }
+}

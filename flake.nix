@@ -409,6 +409,10 @@
           # Minutely's verified TLS download while the foreground changes;
           # mutants disabling polling or handover in step() must fail.
           netnative-service-workflow = netnative.serviceWorkflowTests;
+          # Task N46. The native path compared with the V1 legacy and system
+          # traces, Settings mutants, time beside a transfer, two transfers
+          # and TLS fail-closed cases; undocumented differences fail.
+          netnative-parity = netnative.parityTests;
           # Task N41. The legacy network facade over the real N40 transfer,
           # on an isolated unix port with the V1 modules as the oracle.
           netnative-legacy-tests = netnative.legacyTests;

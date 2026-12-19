@@ -1,0 +1,61 @@
+{
+ "case": "usb",
+ "counters": {
+  "flash_writes_release": 0,
+  "flash_writes_remount": 0,
+  "networks_after_remount": 1,
+  "refused": 3
+ },
+ "errors": [],
+ "events": [
+  {
+   "kind": "save",
+   "state": "ok"
+  },
+  {
+   "kind": "release"
+  },
+  {
+   "call": "save",
+   "errno": 19,
+   "kind": "refused"
+  },
+  {
+   "call": "select",
+   "errno": 19,
+   "kind": "refused"
+  },
+  {
+   "call": "forget",
+   "errno": 19,
+   "kind": "refused"
+  },
+  {
+   "kind": "load",
+   "state": "unavailable"
+  },
+  {
+   "kind": "remount"
+  },
+  {
+   "kind": "load",
+   "state": "ok"
+  }
+ ],
+ "persisted": {
+  "file_present": true,
+  "networks": [
+   "zeniba-synthetic-a"
+  ],
+  "selected": "zeniba-synthetic-a",
+  "state": "ok"
+ },
+ "result": {
+  "bytes_unchanged": true,
+  "refused_enodev": true,
+  "released_state": "unavailable",
+  "remount_state": "ok",
+  "save_ok": true,
+  "selection_kept": true
+ }
+}

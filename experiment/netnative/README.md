@@ -60,6 +60,7 @@ and TLS transfers on the badge still need hardware evidence.
 | `nix build .#checks.x86_64-linux.netnative-service-restart-tests` | The production service, modznet and Rust station machine on the host with stubbed leaves: a stop and start in one VM publishes a strictly newer interface epoch and sequence, and a mutant seeded at 1, 1 fails. |
 | `nix build .#checks.x86_64-linux.netnative-service-host-tests` | The production `zeniba_netsvc` service on the pinned unix port with the real station rules, Settings binding, resolver, lwIP core and Mbed TLS; only board I/O is faked. Attaches a RAM FAT test volume with `/system/wifi.json` and the test CA, joins the saved network, gets a DHCP lease, resolves `tls.test` through the production resolver, polls the published link to up and shuts down cleanly: one start, one shutdown, no live TLS/TCP, ASan and UBSan. |
 | `nix build .#checks.x86_64-linux.netnative-service-workflow` | The N45 patched shell drives the production `zeniba_netsvc` service end to end: real Clock and Minutely on a RAM FAT volume with `/system/wifi.json` and the test CA, Minutely started before networking, `EV_NET` delivered once via the production handover before any IP address, association, DHCP and DNS, a paced verified-TLS peer serving the 65,536-byte fixture body while the foreground changes through Home and the launcher, one GET with the exact request bytes, one status-0 terminal result with digest `f98e28a6`, no second GET within the 60 s period, unchanged worker generation, clean shutdown with no live TLS/TCP/transfer, and the V1 Python modules absent. Mutants disabling native transfer polling or worker handover in `step()` rebuild the port and must fail at the paced response/GET and handover `EV_NET` checks respectively. ASan and UBSan. |
+| `nix build .#checks.x86_64-linux.netnative-parity` | The same N45 production-service path and port, one build, through 20 parity scenarios compared field by field with the V1 traces: N01 good/chunked/refused/cancelled; N02 clock sync, owner stop, Home, Sleep, full handover queue, failed trial, USB release/remount, explicit reconnect under two live transfers and save during download; plus Settings mutants, wake, a time query beside a real 64 KiB transfer, two concurrent transfers and fail-closed TLS on unset clock, wrong name and untrusted certificate. Every difference fails unless it is in the expected-differences table below. A duplicate-`EV_END` mutant of `zeniba_net_service.c` must fail the comparison. ASan and UBSan. |
 | `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
 | `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, the N01 and N02 replays of V1 traces pass, and each mutant fails as expected. |
@@ -445,3 +446,53 @@ unix port against DHCP and DNS test peers and a RAM FAT volume, proving the
 service's station, resolver, lwIP and Mbed TLS path up to the published up
 link and clean shutdown. Nothing yet runs the native service against a
 radio; that is hardware evidence.
+
+
+## N46 parity and expected differences
+
+`nix build .#checks.x86_64-linux.netnative-parity` reuses the N45
+`service_workflow` port build, usermod and staged shell fixture: one unix
+port build serves every scenario, each in its own process. It never uses a
+V1 Python network module on the native side. The N01/N02 trace scripts are
+still the V1 source of truth; `test/parity/gen_v1.py` runs them and writes
+the normalized expected traces in `test/parity/v1/`, and
+`test/parity/compare.py` compares each native trace with the V1 one.
+Transfer IDs are normalized to the first ID of a fresh service instance, and
+V1-only test-double fields (for example the fake port's close counters) are
+not part of the normalized schema: the compared fields are ordered events,
+results, errors, request counts and persisted settings state. Scenarios that
+the N01/N02 scripts do not capture alone are derived from their checks and
+from the V1 rules: a time query beside a real transfer, two concurrent
+transfers, the Settings mutants' invariants (validation redaction, malformed
+file left byte-identical, explicit save replaces it, boot line carries counts
+only), Sleep/wake through the next worker generation, and the three TLS
+fail-closed cases.
+
+Scenarios: `legacy_good`, `legacy_chunked`, `legacy_refused`,
+`legacy_cancelled`, `clock_sync`, `time_beside_transfer`, `owner_stop`,
+`home`, `sleep`, `handover_queue`, `trial_failed`, `usb`, `wake`,
+`reconnect`, `save_during_download` (a save during a transfer does not
+reconnect; the transfer finishes on the old association), `two_transfer`,
+`tls_unset_clock`, `tls_wrong_name`, `tls_untrusted` and
+`settings_mutants`.
+
+### Expected differences from V1
+
+Every other difference fails the check. The paths are the JSON pointers
+reported by `test/parity/compare.py`; its `EXPECTED_DIFFS` table must match
+this table, and a listed difference that disappears also fails so the table
+cannot go stale.
+
+| Scenario / path | V1 trace | Native trace | Reason |
+| --- | --- | --- | --- |
+| `handover_queue` `/events/2/delivered` | `false` | `true` | N44 intentional fix over the V1 known gap: the native handover installs the facade, keeps it in the `INSTALLED` stage when the worker's queue is full, and retries `EV_NET` on the next step; V1 marked the generation handed over and never retried, so the drained generation stayed without `EV_NET`. |
+| `handover_queue` `/result/posts_same_generation` | `1` | `2` | Same fix: V1 made one refused post attempt for generation 1; the native handover makes the refused attempt and then one accepted retry. |
+| `handover_queue` `/counters/posts` | `2` | `3` | Same fix: total `EV_NET` attempts (one refused and one accepted for generation 1, one accepted for generation 2). |
+| `handover_queue` `/counters/accepted` | `1` | `2` | Same fix: accepted `EV_NET` posts (generation 1 after the retry and generation 2). |
+
+The check also plants one mutant of `zeniba_net_service.c` in a writable
+copy: `zns_notify()` duplicates every `EV_END` notification. The
+`legacy_good` comparison must then fail with an undocumented difference at
+`/events/`, proving a changed event count is caught; the comparison of every
+scenario also catches a changed result, an extra request or a changed
+persisted record.

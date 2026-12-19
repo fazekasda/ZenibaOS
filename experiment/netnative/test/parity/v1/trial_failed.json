@@ -1,0 +1,42 @@
+{
+ "case": "trial_failed",
+ "counters": {
+  "interrupted": 0,
+  "joins": 1,
+  "retries": 0,
+  "transfers": 0
+ },
+ "errors": [],
+ "events": [
+  {
+   "kind": "save",
+   "result": "ok"
+  },
+  {
+   "interrupted": 0,
+   "kind": "join",
+   "mode": "saved",
+   "result": "joining"
+  },
+  {
+   "failure": "rejected",
+   "kind": "poll",
+   "result": "failed"
+  }
+ ],
+ "persisted": {
+  "file_present": true,
+  "networks": [
+   "zeniba-synthetic-a"
+  ],
+  "selected": "zeniba-synthetic-a",
+  "state": "ok"
+ },
+ "result": {
+  "failure": "rejected",
+  "file_unchanged": true,
+  "link": "failed",
+  "phase": "failed",
+  "selection_kept": true
+ }
+}

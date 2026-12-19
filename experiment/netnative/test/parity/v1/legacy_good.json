@@ -1,0 +1,60 @@
+{
+ "case": "legacy_good",
+ "counters": {
+  "peer_accepted": 1,
+  "peer_gets": 1,
+  "peer_p0_gets": 1,
+  "peer_p0_reqlen": 122,
+  "peer_p1_gets": 0,
+  "worker_starts": 1
+ },
+ "errors": [],
+ "events": [
+  {
+   "kind": "start"
+  },
+  {
+   "kind": "ev_net"
+  },
+  {
+   "deadline_ms": 60000,
+   "idle_ms": 15000,
+   "kind": "open",
+   "tid": 1
+  },
+  {
+   "kind": "readable",
+   "tid": 1
+  },
+  {
+   "code": "ok",
+   "kind": "end",
+   "tid": 1
+  },
+  {
+   "bytes": 65536,
+   "digest": "f98e28a6",
+   "kind": "body"
+  },
+  {
+   "kind": "result",
+   "latest_seq": 1,
+   "status": 0
+  }
+ ],
+ "persisted": {
+  "file_present": true,
+  "networks": [
+   "lab-net"
+  ],
+  "selected": "lab-net",
+  "state": "ok"
+ },
+ "result": {
+  "body_bytes": 65536,
+  "body_digest": "f98e28a6",
+  "code": "ok",
+  "latest_seq": 1,
+  "status": 0
+ }
+}

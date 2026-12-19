@@ -1,0 +1,60 @@
+{
+ "case": "time_beside_transfer",
+ "counters": {
+  "ntp_answers": 1,
+  "ntp_queries": 1,
+  "peer_accepted": 1,
+  "peer_gets": 1
+ },
+ "errors": [],
+ "events": [
+  {
+   "kind": "start"
+  },
+  {
+   "kind": "query_while_transfer",
+   "pending": true
+  },
+  {
+   "kind": "readable",
+   "tid": 1
+  },
+  {
+   "code": "ok",
+   "kind": "end",
+   "tid": 1
+  },
+  {
+   "bytes": 65536,
+   "digest": "f98e28a6",
+   "kind": "body"
+  },
+  {
+   "kind": "result",
+   "latest_seq": 1,
+   "status": 0
+  },
+  {
+   "kind": "transfer_and_time_done",
+   "time_status": 0,
+   "worker_status": 0
+  }
+ ],
+ "persisted": {
+  "file_present": true,
+  "networks": [
+   "lab-net"
+  ],
+  "selected": "lab-net",
+  "state": "ok"
+ },
+ "result": {
+  "rtt_ms": 40,
+  "time_detail": 0,
+  "time_status": 0,
+  "transfer_bytes": 65536,
+  "transfer_digest": "f98e28a6",
+  "transfer_status": 0,
+  "utc": 1797120000
+ }
+}
