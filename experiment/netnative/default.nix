@@ -175,7 +175,14 @@
 #            model of the service behind the sockets: the udp.h endpoints, the
 #            tcp_listen.h queue, the N53 group records and the N56 admission
 #            caps, from their headers. Directed cases and planted mutants. No
-#            image carries the module; N45 wires it, N58 adds the poll ioctl.
+#            image carries the module; N45 wires it, and the model also answers
+#            the readiness of N58.
+# pollTests: firmware/runtime/znet_poll.c, the poll ioctl of those sockets and
+#            the `_znet_poll` poller (N58), on its own unix port (variant
+#            zeniba-netpoll) over the same model, whose poll() is written from
+#            the readiness contract of znet_socket.h. Directed cases, the
+#            vendor select.poll over the same sockets, and planted mutants.
+#            The model is checked against the header, not the transport rows.
 # timeQueryTests: firmware/net/time_query.c, the system time query (N29),
 #            with the real resolver.c and udp.c and the rules of
 #            firmware/src/net/sntp.rs through a test-only Rust shim, over
@@ -1606,6 +1613,8 @@ let
         ./test/native/socket
         ../../firmware/runtime/znet_socket.c
         ../../firmware/runtime/znet_socket.h
+        ../../firmware/runtime/znet_poll.c
+        ../../firmware/runtime/znet_poll.h
         ../../firmware/runtime/zeniba_ipc_py.h
         ../../firmware/net/net_abi.h
       ];
@@ -1630,6 +1639,51 @@ let
       grep -qx 'socket: ok' test-log
       test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 22
       test "$(tail -n 1 test-log)" = "socket host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
+  # N58: test/native/poll on its own unix port. The poll ioctl and the poller
+  # (znet_poll.c) over the socket objects (znet_socket.c) and the model of the
+  # service of test/native/socket/usermod/zstest.c, which answers poll() from
+  # the readiness contract in znet_socket.h. The run also compares the vendor
+  # select.poll on the same sockets and plants mutants.
+  pollTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-poll-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/poll
+        ./test/native/socket/usermod
+        ../../firmware/runtime/znet_socket.c
+        ../../firmware/runtime/znet_socket.h
+        ../../firmware/runtime/znet_poll.c
+        ../../firmware/runtime/znet_poll.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/net/net_abi.h
+      ];
+    };
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/poll/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/poll" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in module object_results zero_time blocking_waits masks states error_and_hangup no_idle_spin \
+        stale_handles service_defects lifecycle; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'poll: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 18
+      test "$(tail -n 1 test-log)" = "poll host tests: ok"
     '';
     installPhase = ''
       mkdir "$out"
@@ -1717,6 +1771,19 @@ target_link_options(usermod_zeniba INTERFACE
     "LINKER:--undefined=znsk_identity"
 )
 CMAKE
+        # N58: the poll ioctl and the poller (znet_poll.c). znet_socket.c calls
+        # znpl_socket_poll and znet_poll.c calls znsk_ready, so each side is
+        # linked against the other.
+        cat >> "$out/micropython.cmake" <<'CMAKE'
+target_sources(usermod_zeniba INTERFACE
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_poll.c
+)
+target_link_options(usermod_zeniba INTERFACE
+    "LINKER:--undefined=znpl_stats"
+    "LINKER:--undefined=znpl_reset"
+    "LINKER:--undefined=znsk_ready"
+)
+CMAKE
       '';
 
   # The netnative firmware built from portLockRuntime. Never installed or
@@ -1775,12 +1842,12 @@ CMAKE
           grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined in $elf"; exit 1; }
           say "ok   $f defined"
         done
-        if grep -qE " U (zno|znl|znlg|znh|znb|znet|znr|znsk)_" syms; then say "FAIL undefined network symbol"; exit 1; fi
-        say "ok   no undefined zno_, znl_, znlg_, znh_, znb_, znet_, znr_ or znsk_ symbol"
+        if grep -qE " U (zno|znl|znlg|znh|znb|znet|znr|znsk|znpl)_" syms; then say "FAIL undefined network symbol"; exit 1; fi
+        say "ok   no undefined zno_, znl_, znlg_, znh_, znb_, znet_, znr_, znsk_ or znpl_ symbol"
         # The default netnative image carries none of it.
         arm-none-eabi-nm ${image}/zenibaos-netnative.elf > base
-        if grep -qE " (zno|znl|znlg|znh|znb|znet|znr|znsk)_" base; then say "FAIL default image has network symbols"; exit 1; fi
-        say "ok   default netnative image has no zno_, znl_, znlg_, znh_, znb_, znet_, znr_ or znsk_ symbol"
+        if grep -qE " (zno|znl|znlg|znh|znb|znet|znr|znsk|znpl)_" base; then say "FAIL default image has network symbols"; exit 1; fi
+        say "ok   default netnative image has no zno_, znl_, znlg_, znh_, znb_, znet_, znr_, znsk_ or znpl_ symbol"
         # N52: znet_radio.c is compiled with the board flags, but nothing
         # references it before N45 and it is not kept with --undefined (its
         # port function znr_port_reboot has no definition yet), so the linker
@@ -1793,7 +1860,15 @@ CMAKE
         grep -qE " R znsk_module\$" syms || { say "FAIL znsk_module not in $elf"; exit 1; }
         say "ok   znsk_module defined"
         for f in znsk_bind znsk_owner_stopped znsk_shutdown znsk_reset znsk_stats znsk_error_from_status \
-                 znsk_identity; do
+                 znsk_identity znsk_ready; do
+          grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined in $elf"; exit 1; }
+          say "ok   $f defined"
+        done
+        # N58: the poller module and the poll ioctl, with the socket objects
+        # calling it and it calling them.
+        grep -qE " R znpl_module\$" syms || { say "FAIL znpl_module not in $elf"; exit 1; }
+        say "ok   znpl_module defined"
+        for f in znpl_socket_poll znpl_stats znpl_reset; do
           grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined in $elf"; exit 1; }
           say "ok   $f defined"
         done
@@ -1909,6 +1984,7 @@ in
     handoverTests
     radioTests
     socketTests
+    pollTests
     multicastTests
     portLockLink
     timeQueryTests

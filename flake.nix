@@ -409,6 +409,9 @@
           # Task N57. The nonblocking stream and datagram socket objects, with a
           # model of the service behind them, on an isolated unix port.
           netnative-socket-tests = netnative.socketTests;
+          # Task N58. The poll ioctl and the poller over those sockets and the same
+          # model, on its own isolated unix port.
+          netnative-poll-tests = netnative.pollTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =

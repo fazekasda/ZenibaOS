@@ -1,3 +1,4 @@
+| `nix build .#checks.x86_64-linux.netnative-poll-tests` | The N58 poll ioctl and poller `firmware/runtime/znet_poll.c` over those sockets: object-valued results, masks, zero-time passes, error and hangup, no writable spin, refusal of every blocking wait, stale handles and lifecycle, on a unix port with ASan and UBSan, the vendor `select.poll` run over the same sockets for the same answers, and 18 mutants. The service model answers `poll()` from the readiness contract in `znet_socket.h`; the transport rows are not run. See [`test/native/poll`](test/native/poll). |
 # Native networking experiment
 
 This directory holds the ZenibaOS native networking experiment, described in
