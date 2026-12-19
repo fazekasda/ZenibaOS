@@ -73,12 +73,18 @@
 //! - Feed received bytes with [`Sessions::receive`], at most [`READ_STEP`]
 //!   bytes per turn. Keep the unconsumed tail for the next call. Decoded
 //!   body bytes go to `body_out`; pass them to the app or discard them.
+//! - When the peer reports end of input, call [`Sessions::eof`]. A partial
+//!   head or body queues a 400 error reply and emits [`Event::Rejected`];
+//!   EOF with no request bytes or between requests emits [`Event::Close`]
+//!   with [`CloseReason::PeerClosed`]. EOF while a reply is awaited or
+//!   written changes nothing: finish the reply or let the socket write
+//!   fail.
 //! - Give each peer a fair turn with [`Sessions::next_turn`], which rotates
 //!   through all occupied peers, one turn each. [`Sessions::receive`] and
 //!   [`Sessions::send`] also bound one call to [`READ_STEP`] bytes so a
 //!   bursting or pipelining peer cannot hold the worker.
 //! - Check all peers with [`Sessions::expire`] on every pass. [`Sessions::receive`]
-//!   and [`Sessions::send`] also check the peer they touch.
+//!   also checks the peer it touches.
 //! - Answer an [`Event::Request`] with [`Sessions::reply`] using its request
 //!   token, then drain with [`Sessions::send`]. A streamed `Body::Declared`
 //!   reply is written with [`Sessions::write_body`].
@@ -175,6 +181,8 @@ pub enum CloseReason {
     Rejected(u16),
     /// A normal reply ended with `End::Close`.
     ReplyClose,
+    /// The peer closed its side cleanly between requests.
+    PeerClosed,
 }
 
 /// What the binding acts on.
@@ -310,6 +318,7 @@ struct Peer {
     body_off: usize,
     output: Option<Output>,
     reply_was_valid: bool,
+    reply_streamed: bool,
     waiting_for_consumer: bool,
     pending_close_reason: Option<CloseReason>,
 }
@@ -330,6 +339,7 @@ impl Peer {
             body_off: 0,
             output: None,
             reply_was_valid: false,
+            reply_streamed: false,
             waiting_for_consumer: false,
             pending_close_reason: None,
         }
@@ -470,6 +480,47 @@ impl Sessions {
         None
     }
 
+    /// Feed end of input for a live peer. During [`State::ReadingHead`] or
+    /// [`State::ReadingBody`], a partial request becomes a 400 error reply
+    /// and [`Event::Rejected`]; EOF before any request bytes or in
+    /// [`State::KeepAliveIdle`] emits [`Event::Close`] with
+    /// [`CloseReason::PeerClosed`]. While a reply is awaited or written, or
+    /// the peer is already closing, this changes nothing and returns `None`.
+    pub fn eof(&mut self, peer_id: PeerId) -> Result<Option<Event>, Error> {
+        let (_, peer) = self.peer_mut(peer_id).ok_or(Error::StalePeer)?;
+        let request = RequestId {
+            peer: peer_id,
+            sequence: peer.request_seq,
+        };
+        match peer.state {
+            State::ReadingHead | State::ReadingBody => match peer.parser.eof() {
+                ParseState::Closed => {
+                    peer.state = State::Closing;
+                    peer.output = None;
+                    Ok(Some(Event::Close {
+                        peer: peer_id,
+                        reason: CloseReason::PeerClosed,
+                    }))
+                }
+                ParseState::Failed(error) => {
+                    let status = error.status();
+                    queue_error_reply(peer, status);
+                    Ok(Some(Event::Rejected { request, status }))
+                }
+                _ => Ok(None),
+            },
+            State::KeepAliveIdle => {
+                peer.state = State::Closing;
+                peer.output = None;
+                Ok(Some(Event::Close {
+                    peer: peer_id,
+                    reason: CloseReason::PeerClosed,
+                }))
+            }
+            State::AwaitingReply | State::WritingReply | State::Closing => Ok(None),
+        }
+    }
+
     /// Check every peer's deadlines and collect the peers that must close.
     /// Expired slots move to [`State::Closing`] and stay counted until
     /// [`Sessions::closed`].
@@ -528,6 +579,7 @@ impl Sessions {
                 peer.body_len = 0;
                 peer.body_off = 0;
                 peer.reply_was_valid = false;
+                peer.reply_streamed = false;
                 peer.waiting_for_consumer = false;
                 peer.pending_close_reason = None;
                 peer.state = State::ReadingHead;
@@ -570,15 +622,23 @@ impl Sessions {
             }
             State::ReadingBody => {
                 let progress = peer.parser.feed(slice, body_out);
-                if progress.consumed > 0 || progress.written > 0 {
-                    peer.body_progress = now;
-                    peer.waiting_for_consumer = false;
-                } else if !slice.is_empty() && progress.state == ParseState::Body {
-                    // Only a full consumer buffer stops the parser without
-                    // taking a byte. Like a paused resource in schedule.rs,
-                    // that wait does not charge the body idle deadline.
-                    peer.body_progress = now;
+                // The parser stays in Body when it is waiting for more input
+                // or when the consumer buffer is full: either a data byte is
+                // still left in the input, or every byte of `body_out` was
+                // filled. A full buffer does not charge the body idle
+                // deadline, even when the same call made partial progress or
+                // only consumed chunk metadata. Passing room with no input
+                // clears the wait and starts a fresh idle interval.
+                let waiting = progress.state == ParseState::Body
+                    && (progress.consumed < slice.len() || progress.written == body_out.len());
+                if waiting {
                     peer.waiting_for_consumer = true;
+                    peer.body_progress = now;
+                } else {
+                    if peer.waiting_for_consumer || progress.consumed > 0 || progress.written > 0 {
+                        peer.body_progress = now;
+                    }
+                    peer.waiting_for_consumer = false;
                 }
                 let event = match progress.state {
                     ParseState::Body => None,
@@ -646,15 +706,17 @@ impl Sessions {
         peer.body_off = 0;
         peer.output = Some(output);
         peer.reply_was_valid = true;
+        peer.reply_streamed = matches!(adjusted.body, Body::Declared(_));
         peer.pending_close_reason = Some(CloseReason::ReplyClose);
         peer.state = State::WritingReply;
         Ok(())
     }
 
-    /// Write one streamed body chunk for the current reply. Only valid after
-    /// the head was sent. A write past the declared length is refused whole
-    /// by [`Output::write`]; the app keeps any bytes not taken. Finishing the
-    /// declared length ends the reply.
+    /// Write one streamed body chunk for the current reply. Only valid for
+    /// a `Body::Declared` reply after the head was sent; `Body::None` and
+    /// `Body::Bytes` replies return [`Error::State`]. A write past the
+    /// declared length is refused whole by [`Output::write`]; the app keeps
+    /// any bytes not taken. Finishing the declared length ends the reply.
     pub fn write_body(
         &mut self,
         request: RequestId,
@@ -666,7 +728,7 @@ impl Sessions {
         if peer.request_seq != request.sequence {
             return Err(Error::StaleRequest);
         }
-        if peer.state != State::WritingReply || !peer.reply_was_valid {
+        if peer.state != State::WritingReply || !peer.reply_was_valid || !peer.reply_streamed {
             return Err(Error::State);
         }
         let room = out.len().min(READ_STEP);
@@ -804,6 +866,7 @@ fn queue_error_reply(peer: &mut Peer, status: u16) {
             peer.body_len = 0;
             peer.body_off = 0;
             peer.reply_was_valid = false;
+            peer.reply_streamed = false;
             peer.pending_close_reason = Some(CloseReason::Rejected(status));
             peer.state = State::WritingReply;
         }
@@ -843,6 +906,7 @@ fn finish_transition(
             peer.body_len = 0;
             peer.body_off = 0;
             peer.reply_was_valid = false;
+            peer.reply_streamed = false;
             peer.waiting_for_consumer = false;
             peer.pending_close_reason = None;
             (Some(End::KeepAlive), None)
@@ -1116,6 +1180,94 @@ mod tests {
     }
 
     #[test]
+    fn partial_body_fill_with_input_left_waits_for_consumer() {
+        let mut sessions = Sessions::new();
+        let peer = sessions.open(Class::Durable, START).unwrap();
+        let head = request("/post", "Content-Length: 5\r\n", b"");
+        let (got, _) = feed(&mut sessions, peer, START, &head);
+        assert!(matches!(got.event, Some(Event::Head(_))));
+
+        // One byte fills the consumer, so `b` stays pending in the input.
+        let now = START + 1_000;
+        let mut one = [0u8; 1];
+        let got = sessions.receive(peer, now, b"ab", &mut one).unwrap();
+        assert_eq!(got.consumed, 1);
+        assert_eq!(got.body_written, 1);
+        assert_eq!(one, [b'a']);
+        assert_eq!(got.event, None);
+
+        // A full consumer buffer is not a stalled peer.
+        assert!(sessions.expire(now + BODY_IDLE_MS).is_empty());
+        assert_eq!(sessions.state(peer), Some(State::ReadingBody));
+    }
+
+    #[test]
+    fn consumer_room_with_empty_input_starts_body_idle() {
+        let mut sessions = Sessions::new();
+        let peer = sessions.open(Class::Durable, START).unwrap();
+        let head = request("/post", "Content-Length: 5\r\n", b"");
+        let (got, _) = feed(&mut sessions, peer, START, &head);
+        assert!(matches!(got.event, Some(Event::Head(_))));
+
+        let full = START + 14_000;
+        let mut none = [];
+        let got = sessions.receive(peer, full, b"a", &mut none).unwrap();
+        assert_eq!(got.consumed, 0);
+        assert_eq!(got.body_written, 0);
+
+        // Empty input with output room clears the consumer wait; the peer
+        // is stalled from this call onward, not from before it.
+        let room_at = START + 29_000;
+        let mut room = [0u8; 4];
+        let got = sessions.receive(peer, room_at, b"", &mut room).unwrap();
+        assert_eq!(got.consumed, 0);
+        assert_eq!(got.body_written, 0);
+        assert!(sessions.expire(room_at + BODY_IDLE_MS - 1).is_empty());
+        let events = sessions.expire(room_at + BODY_IDLE_MS);
+        assert_eq!(
+            events.get(0),
+            Some(Event::Close {
+                peer,
+                reason: CloseReason::BodyIdle,
+            })
+        );
+        assert_eq!(sessions.state(peer), Some(State::Closing));
+    }
+
+    #[test]
+    fn chunk_metadata_with_full_consumer_does_not_charge_body_idle() {
+        let mut sessions = Sessions::new();
+        let peer = sessions.open(Class::Durable, START).unwrap();
+        let head = request("/post", "Transfer-Encoding: chunked\r\n", b"");
+        let (got, _) = feed(&mut sessions, peer, START, &head);
+        assert!(matches!(got.event, Some(Event::Head(_))));
+
+        // The two metadata bytes are consumed even with no output room; the
+        // parser is then held in Body for the data chunk.
+        let metadata_at = START + 1_000;
+        let mut none = [];
+        let got = sessions
+            .receive(peer, metadata_at, b"2\r\n", &mut none)
+            .unwrap();
+        assert_eq!(got.consumed, 3);
+        assert_eq!(got.body_written, 0);
+        assert!(sessions.expire(metadata_at + BODY_IDLE_MS).is_empty());
+
+        let room_at = metadata_at + BODY_IDLE_MS;
+        let mut room = [0u8; 4];
+        let got = sessions.receive(peer, room_at, b"", &mut room).unwrap();
+        assert_eq!(got.consumed, 0);
+        let events = sessions.expire(room_at + BODY_IDLE_MS);
+        assert_eq!(
+            events.get(0),
+            Some(Event::Close {
+                peer,
+                reason: CloseReason::BodyIdle,
+            })
+        );
+    }
+
+    #[test]
     fn absolute_request_deadline_bounds_a_trickling_body() {
         let mut sessions = Sessions::new();
         let slow = sessions.open(Class::Durable, START).unwrap();
@@ -1354,6 +1506,127 @@ mod tests {
     }
 
     #[test]
+    fn stale_request_token_on_a_live_keep_alive_peer_is_refused() {
+        let mut sessions = Sessions::new();
+        let (peer, first) = open_request(&mut sessions, Class::Durable, START);
+        sessions.reply(first, &reply(true)).unwrap();
+        let (_, end, _) = drain(&mut sessions, peer, START + 1);
+        assert_eq!(end, Some(End::KeepAlive));
+
+        let (got, _) = feed(&mut sessions, peer, START + 2, &get_request());
+        let Some(Event::Request(second)) = got.event else {
+            panic!("no second request");
+        };
+        assert_eq!(second.sequence(), 2);
+        // The peer is live and awaiting the second reply; only the request
+        // sequence makes the old token stale.
+        assert_eq!(
+            sessions.reply(first, &reply(true)),
+            Err(Error::StaleRequest)
+        );
+        assert_eq!(sessions.reply(second, &reply(false)), Ok(()));
+    }
+
+    #[test]
+    fn peer_eof_rejects_partial_requests_and_closes_idle_peers() {
+        let mut sessions = Sessions::new();
+
+        // EOF before any request bytes is a clean close.
+        let idle = sessions.open(Class::Durable, START).unwrap();
+        assert_eq!(
+            sessions.eof(idle),
+            Ok(Some(Event::Close {
+                peer: idle,
+                reason: CloseReason::PeerClosed,
+            }))
+        );
+        assert_eq!(sessions.state(idle), Some(State::Closing));
+        assert_eq!(sessions.eof(idle), Ok(None));
+
+        // EOF in a partial head becomes a 400 error reply.
+        let partial_head = sessions.open(Class::Durable, START).unwrap();
+        let (got, _) = feed(
+            &mut sessions,
+            partial_head,
+            START,
+            b"GET / HTTP/1.1\r\nHost: b",
+        );
+        assert_eq!(got.event, None);
+        let Some(Event::Rejected {
+            request: rejected,
+            status,
+        }) = sessions.eof(partial_head).unwrap()
+        else {
+            panic!("partial head EOF not rejected");
+        };
+        assert_eq!(status, 400);
+        assert_eq!(rejected.sequence(), 1);
+        assert_eq!(sessions.state(partial_head), Some(State::WritingReply));
+        let (bytes, end, event) = drain(&mut sessions, partial_head, START + 1);
+        let text = std::string::String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        assert!(text.contains("Connection: close\r\n"));
+        assert_eq!(end, Some(End::Close));
+        assert_eq!(
+            event,
+            Some(Event::Close {
+                peer: partial_head,
+                reason: CloseReason::Rejected(400),
+            })
+        );
+
+        // EOF in a partial body also becomes a 400 error reply.
+        let partial_body = sessions.open(Class::Durable, START).unwrap();
+        let head = request("/post", "Content-Length: 5\r\n", b"");
+        let (got, _) = feed(&mut sessions, partial_body, START, &head);
+        assert!(matches!(got.event, Some(Event::Head(_))));
+        let (got, body) = feed(&mut sessions, partial_body, START + 1, b"ab");
+        assert_eq!(got.body_written, 2);
+        assert_eq!(body, b"ab");
+        let Some(Event::Rejected {
+            request: rejected,
+            status,
+        }) = sessions.eof(partial_body).unwrap()
+        else {
+            panic!("partial body EOF not rejected");
+        };
+        assert_eq!(status, 400);
+        assert_eq!(rejected.sequence(), 1);
+        let (bytes, end, event) = drain(&mut sessions, partial_body, START + 2);
+        let text = std::string::String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        assert_eq!(end, Some(End::Close));
+        assert_eq!(
+            event,
+            Some(Event::Close {
+                peer: partial_body,
+                reason: CloseReason::Rejected(400),
+            })
+        );
+
+        // EOF between keep-alive requests is a clean close, not a rejection.
+        let (keep, req) = open_request(&mut sessions, Class::Durable, START);
+        sessions.reply(req, &reply(true)).unwrap();
+        let (_, end, _) = drain(&mut sessions, keep, START + 3);
+        assert_eq!(end, Some(End::KeepAlive));
+        assert_eq!(
+            sessions.eof(keep),
+            Ok(Some(Event::Close {
+                peer: keep,
+                reason: CloseReason::PeerClosed,
+            }))
+        );
+        assert_eq!(sessions.state(keep), Some(State::Closing));
+
+        // A complete request awaiting its reply is not cancelled by EOF.
+        let waiting = sessions.open(Class::Transient, START).unwrap();
+        let (got, _) = feed(&mut sessions, waiting, START, &get_request());
+        assert!(matches!(got.event, Some(Event::Request(_))));
+        assert_eq!(sessions.eof(waiting), Ok(None));
+        assert_eq!(sessions.state(waiting), Some(State::AwaitingReply));
+    }
+
+    #[test]
     fn malformed_request_queues_error_reply_and_never_starts_another() {
         let mut sessions = Sessions::new();
         let peer = sessions.open(Class::Durable, START).unwrap();
@@ -1476,15 +1749,50 @@ mod tests {
         let transient = other.open(Class::Transient, START).unwrap();
         assert_eq!(other.count_class(Class::Transient), 1);
 
-        // A closing slot stays counted until the PCB is closed.
-        let (got, _) = feed(&mut sessions, durable[0], START, &get_request());
-        assert!(matches!(got.event, Some(Event::Request(_))));
-        let _ = sessions.expire(START + HEAD_DEADLINE_MS);
-        // durable[0] still holds a request, so close it explicitly.
         sessions.closed(durable[0]).unwrap();
         let _ = transient;
         assert_eq!(sessions.count_class(Class::Durable), PERSISTENT - 1);
         sessions.open(Class::Durable, START).unwrap();
+    }
+
+    #[test]
+    fn closing_slots_stay_counted_until_closed() {
+        let mut sessions = Sessions::new();
+        let mut durable = Vec::new();
+        for _ in 0..PERSISTENT {
+            durable.push(sessions.open(Class::Durable, START).unwrap());
+        }
+        let transient = sessions.open(Class::Transient, START).unwrap();
+
+        let events = sessions.expire(START + HEAD_DEADLINE_MS);
+        assert_eq!(events.len(), PERSISTENT + 1);
+        for &peer in &durable {
+            assert_eq!(sessions.state(peer), Some(State::Closing));
+        }
+        assert_eq!(sessions.state(transient), Some(State::Closing));
+        assert_eq!(sessions.count_class(Class::Durable), PERSISTENT);
+        assert_eq!(sessions.count_class(Class::Transient), 1);
+        assert_eq!(
+            sessions.open(Class::Durable, START),
+            Err(Error::Full(Class::Durable))
+        );
+        assert_eq!(
+            sessions.open(Class::Transient, START),
+            Err(Error::Full(Class::Transient))
+        );
+
+        sessions.closed(durable[0]).unwrap();
+        assert_eq!(sessions.count_class(Class::Durable), PERSISTENT - 1);
+        let reopened = sessions.open(Class::Durable, START).unwrap();
+        assert_ne!(reopened, durable[0]);
+        assert_eq!(sessions.count_class(Class::Durable), PERSISTENT);
+        assert_eq!(
+            sessions.open(Class::Transient, START),
+            Err(Error::Full(Class::Transient))
+        );
+        sessions.closed(transient).unwrap();
+        assert_eq!(sessions.count_class(Class::Transient), 0);
+        sessions.open(Class::Transient, START).unwrap();
     }
 
     #[test]
@@ -1645,6 +1953,72 @@ mod tests {
         assert_eq!(rest.taken, 2);
         assert_eq!(&out[..2], b"45");
         assert_eq!(rest.end, Some(End::KeepAlive));
+    }
+
+    #[test]
+    fn write_body_is_refused_for_one_shot_and_bodyless_replies() {
+        let mut sessions = Sessions::new();
+        let peer = sessions.open(Class::Durable, START).unwrap();
+        let (got, _) = feed(&mut sessions, peer, START, &get_request());
+        let Some(Event::Request(req)) = got.event else {
+            panic!("no request");
+        };
+        let bytes = Reply {
+            status: 200,
+            method: Method::Get,
+            content_type: None,
+            headers: &[],
+            body: Body::Bytes(b"hello"),
+            keep_alive: true,
+            request_close: false,
+        };
+        sessions.reply(req, &bytes).unwrap();
+        let mut out = [0u8; 8];
+        let partial = sessions.send(peer, START + 1, &mut out).unwrap();
+        assert_eq!(partial.sent, 8);
+        assert_eq!(partial.end, None);
+        let mut body_out = [0u8; 8];
+        assert_eq!(
+            sessions.write_body(req, START + 2, b"hello", &mut body_out),
+            Err(Error::State)
+        );
+        assert_eq!(sessions.state(peer), Some(State::WritingReply));
+        let (rest, end, _) = drain(&mut sessions, peer, START + 3);
+        assert_eq!(end, Some(End::KeepAlive));
+        let mut all = out[..partial.sent].to_vec();
+        all.extend_from_slice(&rest);
+        let text = std::string::String::from_utf8(all).unwrap();
+        assert!(text.contains("Content-Length: 5\r\n"));
+        assert!(text.ends_with("\r\n\r\nhello"));
+
+        let (got, _) = feed(&mut sessions, peer, START + 4, &get_request());
+        let Some(Event::Request(req2)) = got.event else {
+            panic!("no second request");
+        };
+        let none = Reply {
+            status: 204,
+            method: Method::Get,
+            content_type: None,
+            headers: &[],
+            body: Body::None,
+            keep_alive: true,
+            request_close: false,
+        };
+        sessions.reply(req2, &none).unwrap();
+        let mut head = [0u8; 8];
+        let partial = sessions.send(peer, START + 5, &mut head).unwrap();
+        assert_eq!(partial.sent, 8);
+        assert_eq!(
+            sessions.write_body(req2, START + 6, b"x", &mut body_out),
+            Err(Error::State)
+        );
+        let (rest, end, _) = drain(&mut sessions, peer, START + 7);
+        assert_eq!(end, Some(End::KeepAlive));
+        let mut all = head[..partial.sent].to_vec();
+        all.extend_from_slice(&rest);
+        let text = std::string::String::from_utf8(all).unwrap();
+        assert!(text.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(!text.contains("Content-Length"));
     }
 
     #[test]
