@@ -36,6 +36,9 @@
 pub mod http_server;
 pub mod scan;
 pub mod station;
+#[allow(unexpected_cfgs)]
+#[cfg(zeniba_net_http)]
+pub mod http;
 pub mod sync;
 pub mod time;
 pub mod wifi;

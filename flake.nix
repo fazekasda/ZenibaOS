@@ -380,6 +380,9 @@
           netnative-tcp-listen-tests = netnative.tcpListenTests;
           # Task N27. Raw UDP endpoints over the pinned lwIP core.
           netnative-udp-tests = netnative.udpTests;
+          # Task N77. The optional AP-only portal DNS responder over the N27
+          # UDP endpoints and the pinned lwIP core; no image includes it.
+          netnative-portal-dns-tests = netnative.portalDnsTests;
           # Task N29. The system time query over the resolver, UDP and SNTP rows.
           netnative-time-query-tests = netnative.timeQueryTests;
           # Task N12. Readiness watches on operation handles.
@@ -441,6 +444,11 @@
           # netnative-owned patch, with its managed module imports and N23
           # address lookup, on an isolated unix port.
           netnative-guest-resolver-tests = netnative.guestResolverTests;
+          # Task N61. The TCP echo and UDP multicast echo example apps through
+          # the staged N60 seam and the N57/N58 socket service model, on an
+          # isolated unix port.
+          netnative-examples-tests = netnative.examplesTests;
+          netnative-http-client-tests = netnative.httpClientTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =

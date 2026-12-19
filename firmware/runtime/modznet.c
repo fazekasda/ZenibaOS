@@ -51,6 +51,15 @@
 #define ZNET_WLAN_ENTRIES
 #endif
 
+// The HTTP client entries (task N64) are part of the module only when the
+// image builds with -DZNET_WITH_HTTP; znet_http_client.h has the list.
+#ifdef ZNET_WITH_HTTP
+#include "znet_http_client.h"
+#define ZNET_HTTP_ENTRIES ZNH_MODULE_ENTRIES
+#else
+#define ZNET_HTTP_ENTRIES
+#endif
+
 // The HTTP server entries (task N68) are part of the module only when the
 // image builds with -DZNET_WITH_HTTP_SERVER; znet_http_server.h has the list.
 #ifdef ZNET_WITH_HTTP_SERVER
@@ -368,6 +377,7 @@ static const mp_rom_map_elem_t znet_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_PHASE_STOPPING), MP_ROM_INT(ZN_LINK_PHASE_STOPPING) },
     ZNET_RADIO_ENTRIES
     ZNET_WLAN_ENTRIES
+    ZNET_HTTP_ENTRIES
     ZNET_HTTP_SERVER_MODULE_ENTRIES
 };
 static MP_DEFINE_CONST_DICT(znet_globals, znet_globals_table);

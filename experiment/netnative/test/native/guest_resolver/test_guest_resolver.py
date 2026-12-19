@@ -333,6 +333,69 @@ def case_teardown_cancels():
     eq(zz.resolver_stats()["late"], 1, "the cancelled answer is late")
 
 
+def case_reset_cancels():
+    clean()
+    context(FG, "names")
+    m = entry(FG)
+    raises_errno(EAGAIN, call, FG, m.gai, "reset.test", 80)
+    r0 = zz.resolver_stats()
+    eq(r0["started"], 1, "one lookup pending before reset")
+    zl.reset()
+    check(zz.resolver_stats()["cancelled"] == r0["cancelled"] + 1,
+          "VM reset cancels the pending lookup")
+    context(FG, "names")
+    m2 = entry(FG)
+    raises_errno(EAGAIN, call, FG, m2.gai, "reset.test", 80)
+    eq(zz.queries(), 2, "a new VM starts a fresh lookup")
+
+
+def case_worker_lookup():
+    clean()
+    context(WORKER, "names")
+    m = entry(WORKER)
+    q0 = zz.queries()
+    r0 = zz.resolver_stats()
+    s0 = zz.stats()
+    raises_errno(EAGAIN, call, WORKER, m.gai, "worker.test", 80)
+    eq(zz.queries(), q0 + 1, "the worker sends one DNS query")
+    eq(zz.resolver_stats()["started"], r0["started"] + 1, "one worker resolver start")
+    raises_errno(EAGAIN, call, WORKER, m.gai, "worker.test", 80)
+    eq(zz.queries(), q0 + 1, "the worker retry reuses the pending query")
+    eq(zz.resolver_stats()["started"], r0["started"] + 1, "the worker retry starts no resolver operation")
+    eq(zz.stats()["retried"], s0["retried"] + 1, "the worker retry takes the pending operation")
+    zz.complete(10, 0, 0, 77)
+    got = call(WORKER, m.gai, "worker.test", 80)
+    eq(got, [(2, 1, 0, "", ("10.0.0.77", 80))], "the worker takes its answer")
+
+
+def case_rebind_cancels():
+    clean()
+    context(FG, "names")
+    m = entry(FG)
+    raises_errno(EAGAIN, call, FG, m.gai, "rebind.test", 80)
+    r0 = zz.resolver_stats()
+    s0 = zz.stats()
+    zz.bind(False)
+    check(zz.resolver_stats()["cancelled"] == r0["cancelled"] + 1,
+          "unbind cancels the pending lookup against the old resolver")
+    check(zz.stats()["cancelled"] == s0["cancelled"] + 1, "seam counted the unbind cancel")
+    raises_errno(ENODEV, call, FG, m.gai, "rebind.test", 80)
+    zz.bind(True)
+    q1 = zz.queries()
+    raises_errno(EAGAIN, call, FG, m.gai, "rebind.test", 80)
+    eq(zz.queries(), q1 + 1, "a new binding starts a fresh query")
+    r1 = zz.resolver_stats()
+    zz.bind(True)
+    check(zz.resolver_stats()["cancelled"] == r1["cancelled"] + 1,
+          "rebind cancels the pending lookup against the old resolver")
+    q2 = zz.queries()
+    raises_errno(EAGAIN, call, FG, m.gai, "rebind.test", 80)
+    eq(zz.queries(), q2 + 1, "the rebound seam starts a fresh query")
+    zz.complete(10, 0, 0, 88)
+    got = call(FG, m.gai, "rebind.test", 80)
+    eq(got, [(2, 1, 0, "", ("10.0.0.88", 80))], "the rebound lookup takes its answer")
+
+
 def case_lookup_errors():
     clean()
     context(FG, "names")
@@ -356,6 +419,9 @@ CASES = (
     ("numeric_lookup", case_numeric_lookup),
     ("named_lookup", case_named_lookup),
     ("teardown_cancels", case_teardown_cancels),
+    ("reset_cancels", case_reset_cancels),
+    ("worker_lookup", case_worker_lookup),
+    ("rebind_cancels", case_rebind_cancels),
     ("lookup_errors", case_lookup_errors),
 )
 

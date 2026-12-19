@@ -71,7 +71,7 @@
      }
 --- /dev/null
 +++ b/firmware/runtime/znet_guest.c
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,421 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//
 +// Guest resolver seam (task N60). znet_guest.h describes the interface and
@@ -123,10 +123,11 @@
 +static mp_obj_t getaddrinfo(size_t n_args, const mp_obj_t *args);
 +static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zng_getaddrinfo_obj, 2, 6, getaddrinfo);
 +
-+enum { ZNG_NETWORK, ZNG_SOCKET, ZNG_SELECT, ZNG_MODULES };
++enum { ZNG_NETWORK, ZNG_SOCKET, ZNG_SELECT };
++#define ZNG_MODULES 3
 +#define ZNG_PENDING_MAX 4u
 +
-+MP_REGISTER_ROOT_POINTER(mp_obj_t zng_modules[6]); // ZL_SLOTS (2) * ZNG_MODULES (3)
++MP_REGISTER_ROOT_POINTER(mp_obj_t zng_modules[ZL_SLOTS * ZNG_MODULES]);
 +
 +typedef struct {
 +    bool used;
@@ -436,16 +437,6 @@
 +}
 +// ---- lifecycle -----------------------------------------------------------
 +
-+void zng_guest_bind(const zng_binding_t *b) {
-+    if (b == NULL) {
-+        memset(&binding, 0, sizeof(binding));
-+        binding_set = false;
-+    } else {
-+        binding = *b;
-+        binding_set = true;
-+    }
-+}
-+
 +static void cancel_slot(uint8_t slot) {
 +    for (unsigned i = 0; i < ZNG_PENDING_MAX; ++i) {
 +        zng_pending_t *p = &pending[i];
@@ -457,6 +448,21 @@
 +        }
 +        p->used = false;
 +        stats.cancelled++;
++    }
++}
++
++void zng_guest_bind(const zng_binding_t *b) {
++    // Cancel pending lookups against the old resolver before rebinding or
++    // unbinding. A stale operation must not survive a new binding.
++    for (uint8_t slot = 0; slot < ZL_SLOTS; ++slot) {
++        cancel_slot(slot);
++    }
++    if (b == NULL) {
++        memset(&binding, 0, sizeof(binding));
++        binding_set = false;
++    } else {
++        binding = *b;
++        binding_set = true;
 +    }
 +}
 +
