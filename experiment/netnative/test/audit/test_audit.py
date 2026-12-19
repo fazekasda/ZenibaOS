@@ -5,9 +5,11 @@
 Builds small ELF32 files and header trees in a temporary directory and
 runs the audit's pure functions on them: the ELF reader, the memp
 descriptor reader, mp_frozen_names, the header preprocessor, every
-budget check and the N46 frozen-module, native-builtin, pin extraction,
-layout and V1-digest checks, each on a passing case and on a case one
-step past its limit, including the real ELF + source pin extraction path.
+budget check and the N46 frozen-module, native-builtin, dependency input
+pin extraction, patch/source-edit allow-list, layout and V1-digest
+checks, each on a passing case and on a case one step past its limit,
+including the real ELF + input-manifest pin extraction path and the
+script patch/source-edit parser.
 
   python3 -I test_audit.py --audit PATH
 
@@ -166,36 +168,26 @@ def source_tree(root, common=COMMON, tls_common=TLS_COMMON):
     return root
 
 
-def pin_source(root, mp="1.29.0", pico="2.3.0", lwip="2.2.1",
-               mbed="3.6.6", cyw="1.1.0"):
-    def put(rel, text):
-        p = root / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text)
-    mj, mn, mu = mp.split(".")
-    put("micropython/py/mpconfig.h",
-        f"#define MICROPY_VERSION_MAJOR {mj}\n"
-        f"#define MICROPY_VERSION_MINOR {mn}\n"
-        f"#define MICROPY_VERSION_MICRO {mu}\n")
-    pj, pn, pr = pico.split(".")
-    put("micropython/lib/pico-sdk/pico_sdk_version.cmake",
-        f"set(PICO_SDK_VERSION_MAJOR {pj})\n"
-        f"set(PICO_SDK_VERSION_MINOR {pn})\n"
-        f"set(PICO_SDK_VERSION_REVISION {pr})\n")
-    lj, ln, lr = lwip.split(".")
-    put("micropython/lib/lwip/src/include/lwip/init.h",
-        f"#define LWIP_VERSION_MAJOR {lj}\n"
-        f"#define LWIP_VERSION_MINOR {ln}\n"
-        f"#define LWIP_VERSION_REVISION {lr}\n"
-        "#define LWIP_VERSION_RC LWIP_RC_RELEASE\n")
-    put("micropython/lib/mbedtls/include/mbedtls/build_info.h",
-        f'#define MBEDTLS_VERSION_STRING "{mbed}"\n')
-    cj, cn, cu = cyw.split(".")
-    put("micropython/lib/cyw43-driver/src/cyw43.h",
-        f"#define CYW43_VERSION_MAJOR {cj}\n"
-        f"#define CYW43_VERSION_MINOR {cn}\n"
-        f"#define CYW43_VERSION_MICRO {cu}\n")
-    return root
+def pin_inputs(root, missing=(), changed=None):
+    """A Nix-derived input pin manifest for the unit tests. missing names
+    have no matching pinned input in the image derivation; changed maps a
+    name to a replacement (drv, out)."""
+    root.mkdir(parents=True, exist_ok=True)
+    changed = changed or {}
+    lines = ["# image-src-drv /nix/store/test-buildroot.drv"]
+    for n in ("micropython", "pico-sdk", "lwip", "mbedtls", "cyw43-driver"):
+        drv = f"/nix/store/aaa{n.replace('-', '')}1111111111111111111111111-{n}.drv"
+        out = f"/nix/store/bbb{n.replace('-', '')}2222222222222222222222222-{n}-source"
+        if n in missing:
+            lines.append(f"{n} rev-{n} missing -")
+        elif n in changed:
+            d, o = changed[n]
+            lines.append(f"{n} rev-{n} {d} {o}")
+        else:
+            lines.append(f"{n} rev-{n} {drv} {out}")
+    p = root / "input-pins.txt"
+    p.write_text("\n".join(lines) + "\n")
+    return p
 
 
 def pin_elf(root, mbed="3.6.6", sdk="2.3.0",
@@ -467,45 +459,63 @@ def main():
     check(len(bad) == 1 and "netnative UF2 digest" in bad[0],
           "equal candidate and netnative UF2 digests fail (%r)" % bad)
 
-    # N46: the real extraction path reads an ELF and its own source tree.
-    pin_src = pin_source(tmp / "pin-src")
+    # N46: pins come from the image derivation input manifest plus the
+    # built ELF evidence; patches and source edits come from the scripts.
     pin_elf_path = pin_elf(tmp / "pin-elf")
-    extracted = m.extract_pins(pin_elf_path, pin_src)
+    pin_file = pin_inputs(tmp / "pin-inputs")
+    extracted = m.extract_pins(pin_elf_path, pin_file)
     check(set(extracted) == set(m.PIN_NAMES)
-          and extracted["micropython"][0] == "1.29.0"
-          and extracted["pico-sdk"][2] == "binary_info=2.3.0"
-          and extracted["mbedtls"][2] == "banner=3.6.6"
-          and extracted["cyw43-driver"][2] == "firmware=JCYW_TEST_FW",
-          "extract_pins reads versions, source digests and ELF evidence (%r)" % extracted)
+          and extracted["micropython"][0] == "rev-micropython"
+          and extracted["micropython"][1].endswith("-micropython.drv")
+          and extracted["micropython"][2].endswith("-micropython-source")
+          and extracted["pico-sdk"][3] == "binary_info=2.3.0"
+          and extracted["lwip"][3] == "no-embedded-version"
+          and extracted["mbedtls"][3] == "banner=3.6.6"
+          and extracted["cyw43-driver"][3] == "firmware=JCYW_TEST_FW",
+          "extract_pins reads derivation input paths and ELF evidence (%r)" % extracted)
     text = m.format_pins(extracted)
     check(m.parse_pins(text) == extracted,
           "extract_pins -> format_pins -> parse_pins round-trips")
     cand_pin_elf = pin_elf(tmp / "pin-cand",
                            mp_tag="bw-1.29.0-gc-zenibaos-v1-candidate")
-    check(m.extract_pins(cand_pin_elf, pin_src) == extracted,
+    check(m.extract_pins(cand_pin_elf, pin_file) == extracted,
           "the image-specific banner suffix is normalized out of the MicroPython pin")
-    mutant = m.extract_pins(pin_elf(tmp / "pin-mut-elf", mbed="3.6.7"), pin_src)
+    mutant = m.extract_pins(pin_elf(tmp / "pin-mut-elf", mbed="3.6.7"), pin_file)
     bad = failing(m.pin_checks(extracted, mutant))
     check(bad == ["pin mbedtls: native and V1 match"],
           "a changed ELF version string changes the extracted manifest and fails that pin (%r)" % bad)
-    mutant = m.extract_pins(pin_elf_path, pin_source(tmp / "pin-src-mut", cyw="1.1.1"))
+    missing_pins = pin_inputs(tmp / "pin-inputs-missing", missing=("lwip",))
+    mutant = m.extract_pins(pin_elf_path, missing_pins)
     bad = failing(m.pin_checks(extracted, mutant))
-    check(bad == ["pin cyw43-driver: native and V1 match"],
-          "a changed source pin changes the extracted manifest and fails that pin (%r)" % bad)
+    check(bad == ["pin lwip: native and V1 match"],
+          "a netnative-only overridden input derivation fails only that pin (%r)" % bad)
+    changed_pins = pin_inputs(tmp / "pin-inputs-changed",
+                              changed={"mbedtls": ("/nix/store/other-mbedtls.drv", "/nix/store/other-mbedtls")})
+    mutant = m.extract_pins(pin_elf_path, changed_pins)
+    bad = failing(m.pin_checks(extracted, mutant))
+    check(bad == ["pin mbedtls: native and V1 match"],
+          "a different mbedTLS input derivation fails only that pin (%r)" % bad)
 
-    pins = {n: ("rev-" + n, "sha256:" + n, "elf-" + n) for n in m.PIN_NAMES}
+    pins = {n: ("rev-" + n, "/nix/store/" + n + ".drv", "/nix/store/" + n, "elf-" + n)
+            for n in m.PIN_NAMES}
     check(not failing(m.pin_checks(pins, dict(pins))),
           "the SDK and dependency pins pass when both images match")
     badpins = dict(pins)
-    badpins["lwip"] = ("other-rev", pins["lwip"][1], pins["lwip"][2])
+    badpins["lwip"] = ("other-rev", pins["lwip"][1], pins["lwip"][2], pins["lwip"][3])
     bad = failing(m.pin_checks(pins, badpins))
     check(len(bad) == 1 and "pin lwip" in bad[0], "a changed lwIP pin fails (%r)" % bad)
     badpins = dict(pins)
     badpins.pop("cyw43-driver")
     bad = failing(m.pin_checks(pins, badpins))
     check(len(bad) == 1 and "pin cyw43-driver" in bad[0], "a missing pin fails (%r)" % bad)
-    text = "".join("%s %s %s %s\n" % ((n,) + pins[n]) for n in m.PIN_NAMES)
+    badpins = dict(pins)
+    badpins["lwip"] = (pins["lwip"][0], "missing", "-", pins["lwip"][3])
+    bad = failing(m.pin_checks(pins, badpins))
+    check(len(bad) == 1 and "pin lwip" in bad[0], "a missing input derivation fails that pin (%r)" % bad)
+    text = "".join("%s %s %s %s %s\n" % ((n,) + pins[n]) for n in m.PIN_NAMES)
     check(m.parse_pins(text) == pins, "parse_pins reads the pin manifest")
+    check("input-pins" not in m.pin_lines(pins)[0],
+          "the pin report names derivation inputs, not the shared source tree")
     try:
         m.parse_pins("lwip onlytwo\n")
         check(False, "parse_pins refuses a malformed line")
@@ -516,9 +526,64 @@ def main():
         check(False, "parse_pins refuses a duplicate pin")
     except ValueError:
         check(True, "parse_pins refuses a duplicate pin")
+    try:
+        m.parse_input_pins("micropython rev drv out\n")
+        check(False, "parse_input_pins refuses a manifest without every pin")
+    except ValueError:
+        check(True, "parse_input_pins refuses a manifest without every pin")
     lines = "\n".join(m.pin_lines(pins))
     check(all(n in lines and all(v in lines for v in pins[n]) for n in m.PIN_NAMES),
-          "pin_lines reports every pin version, source digest and ELF evidence")
+          "pin_lines reports every pin revision, input derivation, input path and ELF evidence")
+
+    # Patches and source edits: listed per image; only allow-listed ones pass.
+    h32 = "a" * 32
+    good_script = (
+        "mp=micropython\n"
+        "lwip=$(dirname $(dirname $(dirname $dns)))\n"
+        "patch -d $out/micropython/lib/pico-sdk -p1 < $out/tufty2350/ci/pico-sdk-crt0-startup-rosc.patch\n"
+        "patch -d $out/micropython -p1 < /nix/store/" + h32 + "-micropython-manifest-sorted-walk.patch\n"
+        "patch -d $mp/lib/tinyusb -p1 < /nix/store/" + h32 + "-tinyusb-msc-sense.patch\n"
+        "patch -d \"$lwip\" -p1 < /nix/store/" + h32 + "-lwip-dns-flush.patch\n"
+        "patch -s tufty2350/modules/zeniba/zeniba_shell.py < /nix/store/" + h32 + "-n45-shell-native-service.patch\n"
+        "sed -i 's|a|b|' $mp/ports/rp2/main.c\n"
+        "sed -i 's|a|b|' $board/mpconfigboard.h\n"
+        "mh=$mp/lib/pico-sdk/src/rp2_common/pico_multicore/include/pico/multicore.h\n"
+        "sed -i 's|a|b|' $mh\n"
+        "install -m644 /nix/store/src/msc_disk.c $mp/ports/rp2/msc_disk.c\n"
+    )
+    edits = m.parse_edit_script(good_script)
+    names = {e["name"]: e for e in edits}
+    check("pico-sdk-crt0-startup-rosc.patch" in names
+          and names["pico-sdk-crt0-startup-rosc.patch"]["dep"] == "pico-sdk"
+          and "lwip-dns-flush.patch" in names
+          and names["lwip-dns-flush.patch"]["dep"] == "lwip"
+          and names["n45-shell-native-service.patch"]["dep"] is None
+          and names["micropython:ports/rp2/main.c"]["allowed"]
+          and names["pico-sdk:src/rp2_common/pico_multicore/include/pico/multicore.h"]["allowed"]
+          and names["micropython:ports/rp2/msc_disk.c"]["allowed"]
+          and "micropython:ports/rp2/main.c" in names,
+          "parse_edit_script finds patches, source edits and dependency targets (%r)" % sorted(names))
+    check(not failing(m.edit_checks("netnative", edits)),
+          "the allow-listed dependencies patches and source edits pass")
+    bad_patch = m.parse_edit_script(
+        "mp=micropython\n"
+        "patch -d $mp -p1 < /nix/store/" + h32 + "-evil-dependency.patch\n"
+    )
+    bad = failing(m.edit_checks("netnative", bad_patch))
+    check(bad == ["netnative: dependency patch evil-dependency.patch is allow-listed"],
+          "an un-allow-listed dependency patch fails only that patch (%r)" % bad)
+    bad_edit = m.parse_edit_script(
+        "mp=micropython\n"
+        "sed -i 's|a|b|' $mp/extmod/new_edit.c\n"
+    )
+    bad = failing(m.edit_checks("netnative", bad_edit))
+    check(bad == ["netnative: dependency source edit micropython:extmod/new_edit.c is allow-listed"],
+          "an un-allow-listed dependency source edit fails only that edit (%r)" % bad)
+    edit_text = "\n".join(m.edit_lines(edits, edits[:2]))
+    check("netnative:" in edit_text and "candidate:" in edit_text
+          and "lwip-dns-flush.patch" in edit_text and "tinyusb-msc-sense.patch" in edit_text
+          and "S02" in edit_text,
+          "edit_lines reports dependency patches and source edits per image")
 
     # The report lines carry the deltas, native floor margin and net summary.
     lines = m.budget_lines(base, base, cfg, cfg, m.FREE_MIN, m.FREE_MIN + 8, 1000, 992)

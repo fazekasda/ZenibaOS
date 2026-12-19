@@ -43,11 +43,16 @@ The final module audit (N46) adds:
     zeniba_net facade the worker imports are present as ELF symbols and
     strings;
   * SDK and dependency pins (MicroPython, pico-sdk, lwIP, Mbed TLS and
-    cyw43-driver) extracted independently from each built ELF and each
-    image's own source tree: version headers and a content digest of the
-    source tree, plus the version identifiers each ELF embeds
-    (MicroPython banner/upstream version, Pico SDK binary info, Mbed TLS
-    version, cyw43 firmware ID), compared between the images and reported;
+    cyw43-driver) derived independently for each image from that image
+    derivation's own input graph, matched to the reference pins, recording
+    each revision, input derivation and source store path; the version
+    identifiers each built ELF embeds (MicroPython banner/upstream
+    version, Pico SDK binary info, Mbed TLS version, cyw43 firmware ID)
+    are kept as additional evidence, compared and reported;
+  * dependency patches and non-patch source edits applied on top of the
+    pinned inputs, listed per image from its build scripts with a reason,
+    and checked against an explicit allow-list so any unlisted patch or
+    edit fails;
   * the V1 384 KiB floor and the netnative-only 320 KiB reserve at their
     exact boundaries, the flash layout and volume offsets unchanged, and
     the margin above the netnative reserve;
@@ -61,9 +66,11 @@ the lwIP heap is not in .bss; when two TLS clients' record content does
 not fit the SRAM GC heap; when the firmware partition keeps less
 than FREE_MIN (or FREE_MIN_NETNATIVE for the netnative image) bytes;
 when a header value disagrees with the ELF; when zeniba_layout.h holds
-another partition table than V1_LAYOUT; and when the netnative frozen
+another partition table than V1_LAYOUT; when the netnative frozen
 modules differ from the candidate's other than by FROZEN_ADDED and
-FROZEN_REMOVED, or the native built-ins and facade are missing.
+FROZEN_REMOVED; when a native built-in or facade is missing; when an
+SDK or dependency input pin differs from V1; or when a dependency patch
+or source edit is not in the explicit allow-list.
 
 Writes report.txt, budget.txt and picotool.txt to --out. Exits 1 on
 any failed check. The runtime library and the Arm/soft-float ABI belong
@@ -72,7 +79,6 @@ to the abiCheck target, not this audit.
 
 import argparse
 import hashlib
-import os
 import pathlib
 import re
 import struct
@@ -137,16 +143,53 @@ NATIVE_MODULES = {
     "zeniba_net": ("znlg_facade", "znh_service_started"),
 }
 # SDK and dependency pins reported and compared between the native image
-# and V1. Each image gets its own manifest from its built ELF and its own
-# source tree, never from a shared passthru. PIN_TREES maps a pin to its
-# source directory and top-level directory names to exclude.
+# and V1. The pin values come from each image derivation's own input
+# graph (the Nix manifest written at eval time), never from a shared
+# passthru or from the shared image source tree. The built ELF identifiers
+# are kept as additional evidence.
 PIN_NAMES = ("micropython", "pico-sdk", "lwip", "mbedtls", "cyw43-driver")
-PIN_TREES = {
-    "micropython": ("micropython", ("lib",)),
-    "pico-sdk": ("micropython/lib/pico-sdk", ()),
-    "lwip": ("micropython/lib/lwip", ()),
-    "mbedtls": ("micropython/lib/mbedtls", ()),
-    "cyw43-driver": ("micropython/lib/cyw43-driver", ()),
+
+# Explicit allow-list of patches applied to dependency trees by either
+# image's build scripts, with the reason each one is intentional. A patch
+# not named here fails the audit. Non-dependency patches are listed too so
+# that an unknown patch cannot hide in the scripts.
+PATCH_ALLOW = {
+    "pico-sdk-crt0-startup-rosc.patch": (
+        "pico-sdk", "vendor reference build: Pico SDK crt0 startup/ROSC fix (both images)"),
+    "cyw43-driver-bounded-auth-retry.patch": (
+        "cyw43-driver", "vendor reference build: cyw43-driver bounded auth retry (both images)"),
+    "micropython-manifest-sorted-walk.patch": (
+        "micropython", "reference build: frozen module manifest sorted walk (both images)"),
+    "modlwip-nonblocking-send.patch": (
+        "micropython", "P07: non-blocking TCP send under lwIP queue pressure returns EAGAIN"),
+    "rp2-flash-service.patch": (
+        "micropython", "S02: route rp2 flash erase/program through the storage service"),
+    "tinyusb-msc-sense.patch": (
+        "tinyusb", "S02: USB MSC keeps its sense and per-command state"),
+    "rp2-usb-disk.patch": (
+        "micropython", "S05: gate rp2.Flash and expose USB disk mode"),
+    "tinyusb-msc-range.patch": (
+        "tinyusb", "S05: bounds-check READ10/WRITE10 ranges before data moves"),
+    "vfs-fat-close-invalidates.patch": (
+        "micropython", "S06: close a FAT file even when f_close fails"),
+    "lwip-dns-flush.patch": (
+        "lwip", "N23: flush the lwIP DNS table on an interface epoch change (netnative only)"),
+    "n45-shell-native-service.patch": (
+        None, "N45: frozen zeniba_shell.py adaptation, not a dependency"),
+    "n45-volumes-attach.patch": (
+        None, "N45: frozen zeniba_volumes.py adaptation, not a dependency"),
+}
+
+# Explicit allow-list of non-patch source edits applied to a dependency
+# tree, keyed by (dependency, path relative to that dependency's tree),
+# with the reason. A source edit not named here fails the audit.
+SOURCE_EDIT_ALLOW = {
+    ("micropython", "ports/rp2/main.c"): (
+        "P04: call zeniba_soft_reset_begin at soft_reset_exit and zeniba_vm_ready after mp_init"),
+    ("micropython", "ports/rp2/msc_disk.c"): (
+        "S05: replace msc_disk.c with the USB disk mode source"),
+    ("pico-sdk", "src/rp2_common/pico_multicore/include/pico/multicore.h"): (
+        "S02: force multicore_fifo_push_blocking_inline inline so the lockout victim stays in RAM"),
 }
 # Two existing TLS clients must still fit (docs/network-design.md, TLS
 # and VM row).
@@ -515,78 +558,6 @@ def digest_checks(cand_sha, nn_sha):
     ]
 
 
-def tree_digest(source, rel, exclude=()):
-    """A deterministic content digest of a source tree directory.
-
-    Paths, symlinks and file bytes are hashed in sorted order. Top-level
-    directory names in exclude are skipped."""
-    base = pathlib.Path(source) / rel
-    if not base.is_dir():
-        raise ValueError(f"missing source tree {base}")
-    h = hashlib.sha256()
-    for cur, dirs, files in os.walk(base):
-        curp = pathlib.Path(cur)
-        relcur = curp.relative_to(base).as_posix()
-        dirs[:] = sorted(d for d in dirs if not (relcur == "." and d in exclude))
-        h.update(b"D\0" + relcur.encode() + b"\0")
-        for name in sorted(files):
-            p = curp / name
-            r = name if relcur == "." else relcur + "/" + name
-            if p.is_symlink():
-                h.update(b"L\0" + r.encode() + b"\0" + os.readlink(p).encode() + b"\0")
-            elif p.is_file():
-                h.update(b"F\0" + r.encode() + b"\0")
-                with p.open("rb") as f:
-                    for chunk in iter(lambda: f.read(1 << 20), b""):
-                        h.update(chunk)
-                h.update(b"\0")
-    return "sha256:" + h.hexdigest()
-
-
-def _match_version(text, pattern, what):
-    m = re.search(pattern, text, re.M)
-    if not m:
-        raise ValueError(f"cannot read {what}")
-    return m.group(1)
-
-
-def source_pin_versions(source):
-    """Versions read from the image's own dependency source trees."""
-    source = pathlib.Path(source)
-
-    def read(rel):
-        return (source / rel).read_text()
-
-    mp = read("micropython/py/mpconfig.h")
-    mp_v = ".".join(_match_version(
-        mp, rf"^\s*#define\s+MICROPY_VERSION_{part}\s+(\d+)", f"MICROPY_VERSION_{part}")
-        for part in ("MAJOR", "MINOR", "MICRO"))
-    pico = read("micropython/lib/pico-sdk/pico_sdk_version.cmake")
-    pv = {part: _match_version(
-        pico, rf"^\s*set\(PICO_SDK_VERSION_{part}\s+([^)\s]+)\)", f"PICO_SDK_VERSION_{part}")
-        for part in ("MAJOR", "MINOR", "REVISION")}
-    pico_v = f"{pv['MAJOR']}.{pv['MINOR']}.{pv['REVISION']}"
-    pre = re.search(r"^\s*set\(PICO_SDK_VERSION_PRE_RELEASE_ID\s+([^)\s]+)\)", pico, re.M)
-    if pre:
-        pico_v += "-" + pre.group(1)
-    lw = read("micropython/lib/lwip/src/include/lwip/init.h")
-    lw_v = ".".join(_match_version(
-        lw, rf"^\s*#define\s+LWIP_VERSION_{part}\s+(\d+)", f"LWIP_VERSION_{part}")
-        for part in ("MAJOR", "MINOR", "REVISION"))
-    rc = re.search(r"^\s*#define\s+LWIP_VERSION_RC\s+(\w+)", lw, re.M)
-    if rc and rc.group(1) != "LWIP_RC_RELEASE":
-        lw_v += "-" + rc.group(1)
-    mb = read("micropython/lib/mbedtls/include/mbedtls/build_info.h")
-    mb_v = _match_version(
-        mb, r'^\s*#define\s+MBEDTLS_VERSION_STRING\s+"([^"]+)"', "MBEDTLS_VERSION_STRING")
-    cy = read("micropython/lib/cyw43-driver/src/cyw43.h")
-    cy_v = ".".join(_match_version(
-        cy, rf"^\s*#define\s+CYW43_VERSION_{part}\s+(\d+)", f"CYW43_VERSION_{part}")
-        for part in ("MAJOR", "MINOR", "MICRO"))
-    return {"micropython": mp_v, "pico-sdk": pico_v, "lwip": lw_v,
-            "mbedtls": mb_v, "cyw43-driver": cy_v}
-
-
 def binary_info_string(elf, wanted_id):
     """The binary_info ID_AND_STRING value for wanted_id in the ELF."""
     addr, size = elf.section(".binary_info")
@@ -633,37 +604,59 @@ def pin_elf_evidence(elf):
             "cyw43-driver": f"firmware={fw[0]}"}
 
 
-def extract_pins(elf_path, source):
-    """The actual pin manifest of one built image: {name: (version,
-    source digest, embedded ELF identifier)}. Reads the image's built ELF
-    and its own source tree, never a shared passthru."""
+def parse_input_pins(text):
+    """{name: (rev, input drv, input store path)} from the Nix manifest
+    derived from the image derivation's own input graph."""
+    pins = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) != 4 or not all(parts):
+            raise ValueError(f"malformed input pin line: {line!r}")
+        if parts[0] in pins:
+            raise ValueError(f"duplicate input pin line: {line!r}")
+        pins[parts[0]] = (parts[1], parts[2], parts[3])
+    missing = [n for n in PIN_NAMES if n not in pins]
+    if missing:
+        raise ValueError(f"input pin manifest lacks {missing}")
+    return pins
+
+
+def extract_pins(elf_path, inputs):
+    """The actual pin manifest of one built image: {name: (rev, input drv,
+    input store path, embedded ELF identifier)}. The input fields come
+    from the image derivation's own input graph; the ELF evidence is read
+    from the built image."""
     elf = Elf(pathlib.Path(elf_path).read_bytes())
-    versions = source_pin_versions(source)
     evidence = pin_elf_evidence(elf)
-    digests = {name: tree_digest(source, rel, ex)
-               for name, (rel, ex) in PIN_TREES.items()}
-    return {name: (versions[name], digests[name], evidence[name]) for name in PIN_NAMES}
+    pins = parse_input_pins(pathlib.Path(inputs).read_text())
+    return {name: (pins[name][0], pins[name][1], pins[name][2], evidence[name])
+            for name in PIN_NAMES}
 
 
 def format_pins(pins):
-    """A 'name version source-digest elf-evidence' pin manifest."""
-    return "".join(f"{name} {pins[name][0]} {pins[name][1]} {pins[name][2]}\n"
-                   for name in PIN_NAMES)
+    """A 'name rev input-drv input-out elf-evidence' pin manifest."""
+    return "".join(
+        f"{name} {pins[name][0]} {pins[name][1]} {pins[name][2]} {pins[name][3]}\n"
+        for name in PIN_NAMES)
 
 
 def parse_pins(text):
-    """{name: (version, source digest, elf evidence)} from a pin manifest."""
+    """{name: (rev, input drv, input store path, elf evidence)} from a
+    combined pin manifest."""
     pins = {}
     for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
         parts = line.split()
-        if len(parts) != 4 or not all(parts):
+        if len(parts) != 5 or not all(parts):
             raise ValueError(f"malformed pin line: {line!r}")
         if parts[0] in pins:
             raise ValueError(f"duplicate pin line: {line!r}")
-        pins[parts[0]] = (parts[1], parts[2], parts[3])
+        pins[parts[0]] = (parts[1], parts[2], parts[3], parts[4])
     return pins
 
 
@@ -672,8 +665,9 @@ def pin_checks(nn_pins, cand_pins):
     out = []
     for name in PIN_NAMES:
         a, b = nn_pins.get(name), cand_pins.get(name)
-        same = (a is not None and b is not None and a == b
-                and all(a) and all(b))
+        present_a = a is not None and all(a) and a[1] != "missing" and a[2] != "-"
+        present_b = b is not None and all(b) and b[1] != "missing" and b[2] != "-"
+        same = present_a and present_b and a == b
         out.append((same, f"pin {name}: native and V1 match",
                     f"native {a}, candidate {b}"))
     return out
@@ -681,10 +675,184 @@ def pin_checks(nn_pins, cand_pins):
 
 def pin_lines(pins):
     """The actual built SDK and dependency pins as report rows."""
-    rows = ["== SDK and dependency pins (actual built ELF and image source tree)"]
+    rows = ["== SDK and dependency pins (image derivation inputs matched to reference pins, plus built ELF)"]
     for name in PIN_NAMES:
-        ver, digest, elf = pins.get(name, (None, None, None))
-        rows.append(f"{name:<34} rev {ver}  source {digest}  elf {elf}")
+        rev, drv, out, elf = pins.get(name, ("missing", "missing", "-", "no-elf"))
+        if drv == "missing":
+            rows.append(f"{name:<16} rev {rev}  input missing (pinned input not in image derivation)  elf {elf}")
+        else:
+            rows.append(f"{name:<16} rev {rev}  drv {drv}  out {out}  elf {elf}")
+    return rows
+
+
+def _strip_nix_hash(base):
+    return re.sub(r"^[0-9a-z]{32}-", "", base)
+
+
+def _resolve_vars(text, variables):
+    out = text
+    for _ in range(6):
+        new = re.sub(
+            r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+            lambda m: variables.get(m.group(1) or m.group(2), m.group(0)), out)
+        if new == out:
+            break
+        out = new
+    return out
+
+
+def _script_lines(text):
+    """Join shell backslash continuations and drop blank lines."""
+    lines, buf = [], ""
+    for raw in text.splitlines():
+        if raw.rstrip().endswith("\\"):
+            buf += raw.rstrip()[:-1] + " "
+            continue
+        line = (buf + raw).strip()
+        buf = ""
+        if line:
+            lines.append(line)
+    if buf.strip():
+        lines.append(buf.strip())
+    return lines
+
+
+def dep_of_path(path):
+    p = path.strip("'\"")
+    if "lib/pico-sdk" in p or p.startswith("pico-sdk/") or p == "pico-sdk":
+        return "pico-sdk"
+    if "lib/cyw43-driver" in p or p.startswith("cyw43-driver/") or "cyw43-driver" in p:
+        return "cyw43-driver"
+    if "lib/lwip" in p or p.startswith("lwip/") or p == "lwip" or "lwip" in p:
+        return "lwip"
+    if "lib/mbedtls" in p or p.startswith("mbedtls/") or "mbedtls" in p:
+        return "mbedtls"
+    if "lib/tinyusb" in p or p.startswith("tinyusb/") or "tinyusb" in p:
+        return "tinyusb"
+    if p.startswith("micropython/") or p == "micropython" or p.startswith("$mp/") or p == "$mp":
+        return "micropython"
+    return None
+
+
+def dep_rel(dep, path):
+    p = path.strip("'\"")
+    if dep == "micropython":
+        m = re.search(r"(?:^|/)micropython/(.*)$", p)
+        return m.group(1) if m else p
+    marker = f"micropython/lib/{dep}/"
+    if marker in p:
+        return p.split(marker, 1)[1]
+    marker = f"lib/{dep}/"
+    if marker in p:
+        return p.split(marker, 1)[1]
+    return p
+
+
+def parse_edit_script(text):
+    """The patches and non-patch source edits applied by one image's build
+    script, with allow-list status. Returns a list of entry dicts."""
+    lines = _script_lines(text)
+    variables = {}
+    for line in lines:
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+        if m and not line.startswith(("if ", "then ", "for ", "while ")):
+            variables[m.group(1)] = _resolve_vars(m.group(2), variables)
+    patches, edits = [], []
+    for line in lines:
+        if line.startswith("#"):
+            continue
+        if re.search(r"(^|[;&|]\s*)patch(\s|$)", line):
+            m = re.search(r"<\s*(\S+)", line)
+            if not m:
+                continue
+            raw_patch = m.group(1).strip("'\"")
+            name = _strip_nix_hash(raw_patch.rstrip("/").split("/")[-1])
+            tm = re.search(r"-d\s+(\"[^\"]+\"|'[^']+'|\S+)", line)
+            if tm:
+                target = tm.group(1).strip("'\"")
+            else:
+                rest = line.split("patch", 1)[1]
+                toks = [t for t in rest.split() if not t.startswith("-") and t != "<"]
+                target = toks[0] if toks else ""
+            target_res = _resolve_vars(target, variables)
+            dep = dep_of_path(target_res)
+            if dep is None:
+                dep = dep_of_path(_resolve_vars(line, variables))
+            allow = PATCH_ALLOW.get(name)
+            if allow is not None:
+                adep, reason = allow
+                dep = adep
+                allowed = True
+            else:
+                allowed = False
+                reason = "not in PATCH_ALLOW"
+            patches.append({"type": "patch", "name": name, "dep": dep,
+                            "reason": reason, "allowed": allowed})
+            continue
+        is_sed = re.search(r"(^|[;&|]\s*|&&\s*)sed\b[^\n]*\s-i(\s|$)", line)
+        is_install = re.search(r"(^|[;&|]\s*|&&\s*)install\b", line)
+        is_sub = re.search(r"(^|[;&|]\s*|&&\s*)substituteInPlace\b", line)
+        is_cp = re.search(r"(^|[;&|]\s*|&&\s*)cp\b", line)
+        if not (is_sed or is_install or is_sub or is_cp):
+            continue
+        if is_sub:
+            rest = line.split("substituteInPlace", 1)[1].strip()
+            toks = [t for t in rest.split() if not t.startswith("--")]
+            target = toks[0] if toks else ""
+        elif is_sed:
+            target = line.split()[-1]
+        elif is_install:
+            toks = [t for t in line.split() if not t.startswith("-")]
+            target = toks[-1] if toks else ""
+        else:
+            target = line.split()[-1]
+        target_res = _resolve_vars(target, variables)
+        dep = dep_of_path(target_res)
+        if dep is None:
+            continue
+        rel = dep_rel(dep, target_res)
+        reason = SOURCE_EDIT_ALLOW.get((dep, rel))
+        edits.append({"type": "source-edit", "name": f"{dep}:{rel}", "dep": dep,
+                      "target": rel, "reason": reason or "not in SOURCE_EDIT_ALLOW",
+                      "allowed": reason is not None})
+    seen, unique_edits = set(), []
+    for e in edits:
+        if e["name"] in seen:
+            continue
+        seen.add(e["name"])
+        unique_edits.append(e)
+    return patches + unique_edits
+
+
+def edit_checks(tag, edits):
+    """Fail any dependency patch or source edit not in the explicit
+    allow-list."""
+    out = []
+    for e in edits:
+        if e["allowed"]:
+            continue
+        if e["type"] == "patch":
+            if e["dep"] is not None:
+                label = f"{tag}: dependency patch {e['name']} is allow-listed"
+            else:
+                label = f"{tag}: patch {e['name']} is allow-listed"
+        else:
+            label = f"{tag}: dependency source edit {e['name']} is allow-listed"
+        out.append((False, label, e["reason"]))
+    return out
+
+
+def edit_lines(nn_edits, cand_edits):
+    """Per-image dependency patches and source edits as report rows."""
+    rows = ["== dependency patches and source edits (from each image's build scripts)"]
+    for tag, edits in (("netnative", nn_edits), ("candidate", cand_edits)):
+        rows.append(f"{tag}:")
+        if not edits:
+            rows.append("  none")
+        for e in edits:
+            dep = e["dep"] if e["dep"] is not None else "non-dependency"
+            status = e["reason"] if e["allowed"] else "NOT ALLOW-LISTED"
+            rows.append(f"  {e['type']:<11} {e['name']}  [{dep}]  {status}")
     return rows
 
 
@@ -874,20 +1042,26 @@ def main():
     p.add_argument("--candidate", type=pathlib.Path,
                    help="the V1 candidate image derivation")
     p.add_argument("--source", type=pathlib.Path,
-                   help="the netnative image's source tree (or --extract-pins source)")
+                   help="the netnative image's source tree")
     p.add_argument("--candidate-source", type=pathlib.Path,
                    help="the V1 candidate image's source tree")
     p.add_argument("--layout", type=pathlib.Path,
                    help="experiment/storage/layout.py")
     p.add_argument("--layout-header", type=pathlib.Path,
                    help="firmware/storage/zeniba_layout.h")
+    p.add_argument("--inputs", type=pathlib.Path,
+                   help="the image's Nix-derived dependency input manifest (for --extract-pins)")
+    p.add_argument("--netnative-script", type=pathlib.Path,
+                   help="the netnative build scripts (reference build root + postUnpack)")
+    p.add_argument("--candidate-script", type=pathlib.Path,
+                   help="the candidate build scripts (reference build root + postUnpack)")
     p.add_argument("--pins", type=pathlib.Path,
                    help="the netnative image's extracted pin manifest")
     p.add_argument("--candidate-pins", type=pathlib.Path,
                    help="the V1 candidate image's extracted pin manifest")
     p.add_argument("--out", type=pathlib.Path)
     p.add_argument("--extract-pins", action="store_true",
-                   help="write one image's pin manifest from --elf and --source")
+                   help="write one image's pin manifest from --elf and --inputs")
     p.add_argument("--elf", type=pathlib.Path,
                    help="the built ELF for --extract-pins")
     p.add_argument("--check-pins", action="store_true",
@@ -895,10 +1069,10 @@ def main():
     args = p.parse_args()
 
     if args.extract_pins:
-        if args.elf is None or args.source is None:
-            p.error("--extract-pins needs --elf and --source")
+        if args.elf is None or args.inputs is None:
+            p.error("--extract-pins needs --elf and --inputs")
         try:
-            sys.stdout.write(format_pins(extract_pins(args.elf, args.source)))
+            sys.stdout.write(format_pins(extract_pins(args.elf, args.inputs)))
         except (OSError, ValueError) as e:
             print(f"pin extraction failed: {e}", file=sys.stderr)
             return 1
@@ -917,7 +1091,8 @@ def main():
             print(f"{'ok  ' if ok else 'FAIL'}  {label}  {detail}")
         return 0 if all(ok for ok, _, _ in results) else 1
     for name in ("image", "candidate", "source", "candidate_source", "layout",
-                 "layout_header", "pins", "candidate_pins", "out"):
+                 "layout_header", "pins", "candidate_pins",
+                 "netnative_script", "candidate_script", "out"):
         if getattr(args, name) is None:
             p.error(f"--{name.replace('_', '-')} is required")
 
@@ -993,6 +1168,18 @@ def main():
     for ok, label, detail in pin_checks(nn_pins, cand_pins):
         check(ok, label, detail)
 
+    # Dependency patches and source edits: listed per image and checked
+    # against the explicit allow-list.
+    try:
+        nn_edits = parse_edit_script(args.netnative_script.read_text())
+        cand_edits = parse_edit_script(args.candidate_script.read_text())
+    except OSError as e:
+        check(False, "the image build scripts are readable", str(e))
+        nn_edits, cand_edits = [], []
+    for ok, label, detail in (edit_checks("netnative", nn_edits)
+                              + edit_checks("candidate", cand_edits)):
+        check(ok, label, detail)
+
     # Size: the rename only shrinks identity strings.
     nn_elf_size, cand_elf_size = nn_elf.stat().st_size, cand_elf.stat().st_size
     delta = cand_elf_size - nn_elf_size
@@ -1027,6 +1214,7 @@ def main():
     budget = budget_lines(nn_facts, cand_facts, nn_cfg, cand_cfg, nn_free, cand_free,
                           *(uses if len(uses) == 2 else (None, None)))
     budget.extend(pin_lines(nn_pins))
+    budget.extend(edit_lines(nn_edits, cand_edits))
     budget.extend(layout_lines(layout))
     for name, (value, _, _) in TARGET_MACROS.items():
         budget.append(f"target macro {name} = {value} (source rules and ELF checked)")

@@ -265,10 +265,57 @@ let
   lwipSrc = pinned.lwip;
   cyw43Src = pinned."cyw43-driver";
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
-  # N46: each image's pin manifest is extracted from its own built ELF and
-  # its own source tree in the check below. Do not read a shared passthru:
-  # both images inherit the same sources and that would make the two
-  # manifests equal by construction.
+  # N46: each image's dependency pin manifest is derived from that image
+  # derivation's own input graph. The image's `src` is the buildRoot
+  # derivation; reading its .drv shows the pinned source fetchers it places
+  # into the tree. Matching those input derivations against the reference
+  # pins identifies each dependency. Nothing is taken from a shared
+  # passthru or from the shared image source filesystem: a netnative-only
+  # input override shows as missing here. The built ELF identifiers are
+  # kept as additional evidence in audit.py.
+  pinNames = [ "micropython" "pico-sdk" "lwip" "mbedtls" "cyw43-driver" ];
+  pinSources = {
+    micropython = pinned.micropython;
+    pico-sdk = pinned."pico-sdk";
+    lwip = pinned.lwip;
+    mbedtls = pinned.mbedtls;
+    cyw43-driver = pinned."cyw43-driver";
+  };
+  contextDrvPaths = s:
+    builtins.filter
+      (path: builtins.match ''.*/[^/]+\.drv'' path != null)
+      (builtins.attrNames (builtins.getContext s));
+  pinManifestForImage = img:
+    let
+      srcDrv = img.src.drvPath;
+      imageInputs = builtins.attrNames (builtins.getContext img.unpackPhase);
+      srcInputs = contextDrvPaths img.src.buildCommand;
+      present = builtins.elem srcDrv imageInputs;
+      line = name:
+        let
+          pin = pinSources.${name};
+          found = builtins.elem pin.drvPath srcInputs;
+        in
+        "${name} ${pin.rev} "
+        + (if found then "${pin.drvPath} ${pin.outPath}" else "missing -");
+    in
+    builtins.unsafeDiscardStringContext (
+      assert present;
+      builtins.concatStringsSep "\n"
+        ([ "# image-src-drv ${srcDrv}" ] ++ map line pinNames) + "\n");
+  # The build scripts that carry the patches and source edits applied on
+  # top of the pinned inputs. The reference build root script applies the
+  # vendor patches; the image postUnpack script applies the experiment
+  # patches and edits. audit.py parses both per image and enforces the
+  # explicit allow-list.
+  editScriptForImage = name: img:
+    pkgs.writeText "netnative-edits-${name}.txt" (builtins.unsafeDiscardStringContext ''
+      # image source build script
+      ${img.src.buildCommand}
+
+      # image postUnpack script
+      ${img.postUnpack}
+    '');
   # The runtime library the images carry: soft-float like the vendor port.
   runtimeLib = cand.passthru.runtimeLib;
   rustTarget = cand.passthru.rustTarget;
@@ -492,6 +539,58 @@ CMAKE
     };
   });
 
+  # N46 wiring negative test (a): a netnative-only override of the lwIP
+  # input derivation. The image copy keeps the other four pinned inputs and
+  # swaps lwIP; its own .drv input graph is what audit.py reads, so the
+  # extraction shows lwip missing without building this image. Only the
+  # lwip pin failure may follow.
+  lwipPinMutantSrc = pkgs.runCommand "lwip-pin-override-source" { } ''
+    mkdir -p "$out"
+    echo "netnative-only lwIP input override for the N46 wiring test" > "$out/README"
+  '';
+  lwipPinMutantBuildRoot = image.src.overrideAttrs (old: {
+    buildCommand =
+      builtins.replaceStrings [ "${pinned.lwip}" ] [ "${lwipPinMutantSrc}" ]
+        (builtins.unsafeDiscardStringContext old.buildCommand)
+      + ''
+        # Other pinned inputs kept so only lwIP differs in the N46 wiring test:
+        # ${pinned.micropython} ${pinned."pico-sdk"} ${pinned.mbedtls} ${pinned."cyw43-driver"}
+      '';
+  });
+  lwipPinMutantImage = image.overrideAttrs (old: {
+    src = lwipPinMutantBuildRoot;
+    unpackPhase = ''
+      runHook preUnpack
+      cp -R --no-preserve=mode ${lwipPinMutantBuildRoot} root
+      export CI_BUILD_ROOT=$PWD/root
+      cd "$CI_BUILD_ROOT"
+      runHook postUnpack
+    '';
+  });
+  lwipPinMutantInputs = pkgs.writeText "mutant-lwip-input-pins.txt"
+    (pinManifestForImage lwipPinMutantImage);
+
+  # N46 wiring negative test (b): an un-allow-listed patch to a dependency
+  # tree appended to a test copy of the netnative image postUnpack script.
+  # The real script parser sees it and must fail only that patch check.
+  unlistedPatch = pkgs.writeText "evil-dependency.patch" ''
+    --- a/src/core/dns.c
+    +++ b/src/core/dns.c
+    @@ -1 +1 @@
+    -/* placeholder */
+    +/* N46 wiring test: un-allow-listed dependency patch */
+  '';
+  unlistedPatchMutantImage = image.overrideAttrs (old: {
+    postUnpack = old.postUnpack + ''
+      patch -d $mp -p1 < ${unlistedPatch}
+    '';
+  });
+  unlistedPatchScript = editScriptForImage "unlisted-patch" unlistedPatchMutantImage;
+  netnativeInputPins = pkgs.writeText "netnative-input-pins.txt" (pinManifestForImage image);
+  candidateInputPins = pkgs.writeText "candidate-input-pins.txt" (pinManifestForImage cand);
+  netnativeEditScript = editScriptForImage "netnative" image;
+  candidateEditScript = editScriptForImage "candidate" cand;
+
   check =
     pkgs.runCommand "check-tufty2350-netnative"
       {
@@ -504,18 +603,22 @@ CMAKE
         python3 -I ${./test/audit/test_audit.py} --audit ${./audit.py} > audit-tests.txt \
           || { cat audit-tests.txt; exit 1; }
         python3 -I ${./audit.py} --extract-pins \
-          --elf ${image}/zenibaos-netnative.elf --source ${image.src} > netnative-pins.txt \
+          --elf ${image}/zenibaos-netnative.elf --inputs ${netnativeInputPins} > netnative-pins.txt \
           || { cat netnative-pins.txt; exit 1; }
         python3 -I ${./audit.py} --extract-pins \
-          --elf ${cand}/zenibaos-v1-candidate.elf --source ${cand.src} > candidate-pins.txt \
+          --elf ${cand}/zenibaos-v1-candidate.elf --inputs ${candidateInputPins} > candidate-pins.txt \
           || { cat candidate-pins.txt; exit 1; }
         python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
           --source ${image.src} --candidate-source ${cand.src} \
           --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-script ${netnativeEditScript} \
+          --candidate-script ${candidateEditScript} \
           --pins netnative-pins.txt \
           --candidate-pins candidate-pins.txt \
           --out "$out"
         cp audit-tests.txt netnative-pins.txt candidate-pins.txt "$out/"
+        cp ${netnativeInputPins} "$out/netnative-input-pins.txt"
+        cp ${candidateInputPins} "$out/candidate-input-pins.txt"
 
         # N46 wiring negative test: change one version identifier in a real
         # built ELF, extract its manifest with the same command, and prove
@@ -534,7 +637,7 @@ if b.count(old) != 1:
 p.write_bytes(b.replace(old, new, 1))
 PY
         python3 -I ${./audit.py} --extract-pins \
-          --elf mutant.elf --source ${cand.src} > mutant-pins.txt \
+          --elf mutant.elf --inputs ${candidateInputPins} > mutant-pins.txt \
           || { cat mutant-pins.txt; exit 1; }
         if cmp -s candidate-pins.txt mutant-pins.txt; then
           echo "mutant ELF produced the same pin manifest"; exit 1
@@ -547,6 +650,8 @@ PY
         if python3 -I ${./audit.py} --image ${image} --candidate mutant-candidate \
           --source ${image.src} --candidate-source ${cand.src} \
           --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-script ${netnativeEditScript} \
+          --candidate-script ${candidateEditScript} \
           --pins netnative-pins.txt --candidate-pins mutant-pins.txt \
           --out mutant-out; then
           echo "mutant candidate ELF did not fail the pin audit"; exit 1
@@ -557,6 +662,47 @@ PY
         fi
         cp mutant-pins.txt "$out/"
         cp mutant-out/report.txt "$out/pin-mutant-report.txt"
+
+        # N46 wiring negative test (a): the lwIP-overridden input manifest.
+        python3 -I ${./audit.py} --extract-pins \
+          --elf ${image}/zenibaos-netnative.elf --inputs ${lwipPinMutantInputs} > netnative-lwip-mutant-pins.txt \
+          || { cat netnative-lwip-mutant-pins.txt; exit 1; }
+        if cmp -s netnative-pins.txt netnative-lwip-mutant-pins.txt; then
+          echo "lwIP-overridden image produced the same pin manifest"; exit 1
+        fi
+        grep -q '^lwip .* missing - ' netnative-lwip-mutant-pins.txt \
+          || { echo "lwIP-overridden manifest does not show missing lwip"; cat netnative-lwip-mutant-pins.txt; exit 1; }
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-script ${netnativeEditScript} \
+          --candidate-script ${candidateEditScript} \
+          --pins netnative-lwip-mutant-pins.txt --candidate-pins candidate-pins.txt \
+          --out lwip-mutant-out; then
+          echo "lwIP-overridden image did not fail the pin audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' lwip-mutant-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  pin lwip: native and V1 match' lwip-mutant-out/report.txt; then
+          cat lwip-mutant-out/report.txt; exit 1
+        fi
+        cp netnative-lwip-mutant-pins.txt "$out/"
+        cp lwip-mutant-out/report.txt "$out/lwip-pin-mutant-report.txt"
+
+        # N46 wiring negative test (b): the un-allow-listed dependency patch.
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-script ${unlistedPatchScript} \
+          --candidate-script ${candidateEditScript} \
+          --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
+          --out unlisted-patch-out; then
+          echo "un-allow-listed dependency patch did not fail the audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' unlisted-patch-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  netnative: dependency patch evil-dependency\.patch is allow-listed' unlisted-patch-out/report.txt; then
+          cat unlisted-patch-out/report.txt; exit 1
+        fi
+        cp unlisted-patch-out/report.txt "$out/unlisted-patch-report.txt"
       '';
 
   # The ABI baseline of the image: it carries the runtime library built
