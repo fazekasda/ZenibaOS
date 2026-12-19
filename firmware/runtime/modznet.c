@@ -40,6 +40,17 @@
 #define ZNET_RADIO_ENTRIES
 #endif
 
+// The WLAN aliases (task N59) need the radio binding; znet_wlan.h has the list.
+#ifdef ZNET_WITH_WLAN
+#ifndef ZNET_WITH_RADIO
+#error "ZNET_WITH_WLAN needs ZNET_WITH_RADIO"
+#endif
+#include "znet_wlan.h"
+#define ZNET_WLAN_ENTRIES ZNW_MODULE_ENTRIES
+#else
+#define ZNET_WLAN_ENTRIES
+#endif
+
 // The unix test build runs a publish here to force the race with watch().
 #ifndef ZNB_BEFORE_WATCH
 #define ZNB_BEFORE_WATCH() ((void)0)
@@ -64,6 +75,16 @@ void znb_reset(void) {
     link_error = ZN_STATUS_OK;
     memset(&stats, 0, sizeof(stats));
     zno_port_unlock(s);
+}
+
+bool znb_last(zn_link_snapshot_t *out) {
+    uint32_t s = zno_port_lock();
+    bool have = published != 0;
+    if (have) {
+        *out = link_state;
+    }
+    zno_port_unlock(s);
+    return have;
 }
 
 znb_stats_t znb_stats(void) {
@@ -327,6 +348,7 @@ static const mp_rom_map_elem_t znet_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_PHASE_FAILED), MP_ROM_INT(ZN_LINK_PHASE_FAILED) },
     { MP_ROM_QSTR(MP_QSTR_PHASE_STOPPING), MP_ROM_INT(ZN_LINK_PHASE_STOPPING) },
     ZNET_RADIO_ENTRIES
+    ZNET_WLAN_ENTRIES
 };
 static MP_DEFINE_CONST_DICT(znet_globals, znet_globals_table);
 

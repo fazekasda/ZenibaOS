@@ -1,22 +1,26 @@
-# ZenibaOS native networking experiment, registration skeleton (task N03).
+# ZenibaOS native networking experiment (started in N03, wired in N45).
 #
-# image:     the V1 candidate image under a separate name. N03 freezes no
-#            netnative code: the image renames the board string and the
-#            version string to "netnative" and installs the same artifacts
-#            as zenibaos-netnative.*. The native stack arrives in later
-#            rows (N04 onward) and must stay disabled outside this image,
-#            so nothing here changes the default package, the benchmark
-#            image list or any V1 artifact.
+# image:     the experimental native-networking image. It links the
+#            production native service, the firmware/src/net/ffi layer, the
+#            network leaves, the legacy facade, the handover and the native
+#            Settings and time modules; it is not a rename-only V1 build.
+#            `renamed` is the rename-only V1 image kept for the port lock
+#            and isolation checks. Nothing here changes the default V1
+#            package, the benchmark image list or any V1 artifact.
 # check:     test/audit/test_audit.py, then audit.py against this image
 #            and the V1 candidate it derives from: distinct identity in
 #            the picotool info and the ELF,
 #            the V1 flash layout on both images, and V1 digest stability
 #            (the candidate digests to the value
 #            docs/v1-qualification.md records; the netnative digest
-#            differs and the image is only smaller, by the identity
-#            strings' share). The N06 budget: lwIP defines and pools,
-#            TLS record sizes, static SRAM, GC and stack boundaries,
-#            partition use and frozen modules, with the netnative deltas.
+#            differs). The N06 budget: lwIP defines and pools, TLS
+#            record sizes, static SRAM, GC and stack boundaries, partition
+#            use and frozen modules, with the netnative deltas. The N46
+#            final module audit: replaced Python modules absent from the
+#            ELF frozen table, native built-ins and facade present, SDK
+#            and dependency pins equal and reported, both floors at their
+#            boundaries, the V1 digest and the net flash/frozen/GC delta
+#            and native floor margin reported.
 # abiCheck:  the ABI baseline of the image. It verifies that the Rust
 #            library the image carries is the runtime build for its
 #            recorded target, that every exported symbol is defined, and
@@ -151,6 +155,35 @@
 #            bounded event batch (N14b), on its own unix port (netznet in
 #            experiment/unix-ports.nix) with the real zeniba_ops.c and
 #            zeniba_net_ops.c and a test binding that plays the runtime.
+# serviceRestartTests: firmware/runtime/zeniba_net_service.c with modznet.c
+#            and the Rust station machine and C ABI layer, on the host with
+#            stubbed leaves: stop a started service, start it again in the
+#            same VM, and require the published interface epoch and sequence
+#            to be strictly newer; a mutant seeded at 1, 1 must fail.
+# serviceHostTests: the production zeniba_netsvc service on the pinned unix
+#            port with the real station rules, Settings binding, resolver,
+#            lwIP core and Mbed TLS; only the board I/O is substituted by the
+#            `_nsvctest` usermod (dummy network.WLAN, fake cyw43 driver, wire
+#            with DHCP/DNS peers, deterministic clock and entropy). A saved
+#            test network and the test CA on a RAM FAT volume; start, join,
+#            DHCP, DNS for tls.test, published up link and clean shutdown with
+#            one start, one shutdown and no live TLS/TCP. ASan and UBSan.
+# serviceWorkflowTests: the N45 patched shell and the production zeniba_netsvc
+#            service on the pinned unix port: a RAM FAT test volume with the
+#            real apps/clock and apps/minutely (url.txt on tls.test), a saved
+#            network and the test CA; the worker starts before networking,
+#            handover delivers EV_NET once before any IP address, station,
+#            DHCP and DNS complete, and a paced verified-TLS HTTPS peer serves
+#            the 65,536-byte fixture body while the foreground changes through
+#            Home and the launcher. Requires one GET, the expected request
+#            bytes and Minutely digest, one status-0 result, no repeat in the
+#            60 s period and a clean shutdown, with V1 modules absent. Then
+#            plants two mutants of firmware/runtime/zeniba_net_service.c in a
+#            writable copy and rebuilds the port incrementally: disabling
+#            znx_xfer_poll() in step() must fail the workflow at the paced
+#            response/GET check, and disabling znh_step() in step() must fail
+#            it at the handover EV_NET check. Both mutant runs must exit
+#            nonzero with that first FAIL line, not a build error.
 # legacyTests: firmware/runtime/zeniba_net_legacy.c, the native legacy network
 #            facade (N41), on its own unix port (variant zeniba-netlegacy,
 #            AddressSanitizer and UBSan) with the real zeniba_ops.c and a test
@@ -174,6 +207,34 @@
 #            clean release and rejoin, failed cleanup and reboot, and mutants
 #            of the binding and the machines that named cases must catch. No
 #            image links the binding; N45 enables it with ZNET_WITH_RADIO.
+# wlanTests: firmware/runtime/znet_wlan.c, the familiar WLAN aliases of znet
+#            (WLAN objects, status, config, ifconfig, ipconfig, connect,
+#            scan tuples, pending results and the authority check of every
+#            setter) (N59), on its own unix port (variant zeniba-netwlan,
+#            AddressSanitizer and UBSan) beside the N52 radio binding and
+#            modznet.c, with the real claim.rs, mode.rs and scan.rs behind
+#            the radio service and the real scan.c and scan_service.c over
+#            the N26 scripted driver. Cases for stale and foreign grants,
+#            a new generation of a slot, scan ownership and cancellation,
+#            owner stop, VM reset and redaction of synthetic keys, and
+#            mutants of the binding and of scan.rs that named cases must
+#            catch. No image links the binding; N45 enables it with
+#            ZNET_WITH_WLAN.
+# socketTests: firmware/runtime/znet_socket.c, the nonblocking stream and
+#            datagram socket objects of the `_znet_socket` module (N57), on
+#            its own unix port (variant zeniba-netsocket, AddressSanitizer and
+#            UBSan) with a test binding that plays the bound instance and a
+#            model of the service behind the sockets: the udp.h endpoints, the
+#            tcp_listen.h queue, the N53 group records and the N56 admission
+#            caps, from their headers. Directed cases and planted mutants. No
+#            image carries the module; N45 wires it, and the model also answers
+#            the readiness of N58.
+# pollTests: firmware/runtime/znet_poll.c, the poll ioctl of those sockets and
+#            the `_znet_poll` poller (N58), on its own unix port (variant
+#            zeniba-netpoll) over the same model, whose poll() is written from
+#            the readiness contract of znet_socket.h. Directed cases, the
+#            vendor select.poll over the same sockets, and planted mutants.
+#            The model is checked against the header, not the transport rows.
 # timeQueryTests: firmware/net/time_query.c, the system time query (N29),
 #            with the real resolver.c and udp.c and the rules of
 #            firmware/src/net/sntp.rs through a test-only Rust shim, over
@@ -205,16 +266,77 @@ let
   fs = pkgs.lib.fileset;
   cand = candidate.image;
   ports = import ../unix-ports.nix { inherit pkgs reference; };
+  # V1 unix ports used to run the V1 traces inside the parity check.
+  v1Ports = import ../unix-ports.nix { inherit pkgs reference rust; };
   # The lwIP tree the reference image builds from, by the same pin.
   pinned = import ../../reference/tufty2350/sources.nix { inherit (pkgs) fetchFromGitHub fetchurl; };
   lwipSrc = pinned.lwip;
   cyw43Src = pinned."cyw43-driver";
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
+  # N46: input-set audit over each image derivation as a whole. Take the
+  # string context of every derivation attribute (src, every phase,
+  # postUnpack, patches, flags, env vars, build inputs, ...) and of the
+  # buildRoot source derivation, so the manifest records the full sorted
+  # set of input .drv and source paths each image actually passes to Nix.
+  # The five reference pin lines carry the exact upstream drvPath/outPath
+  # required in both images. Any netnative-only input is checked against
+  # audit.py's explicit allow-list; a different lwIP injected through an
+  # env var or flag appears as a new input even though the shared src is
+  # unchanged.
+  pinNames = [ "micropython" "pico-sdk" "lwip" "mbedtls" "cyw43-driver" ];
+  pinSources = {
+    micropython = pinned.micropython;
+    pico-sdk = pinned."pico-sdk";
+    lwip = pinned.lwip;
+    mbedtls = pinned.mbedtls;
+    cyw43-driver = pinned."cyw43-driver";
+  };
+  imageInputSet = img:
+    let
+      imageCtx = builtins.getContext (builtins.toJSON img.drvAttrs);
+      srcCtx = builtins.getContext (builtins.toJSON img.src.drvAttrs);
+      paths = builtins.sort builtins.lessThan
+        (builtins.attrNames (imageCtx // srcCtx));
+      isDrv = path: builtins.match ''.*/[^/]+\.drv'' path != null;
+      drvs = builtins.filter isDrv paths;
+      sources = builtins.filter (path: !(isDrv path)) paths;
+      pinLine = name:
+        let pin = pinSources.${name};
+        in "pin ${name} ${pin.rev} ${pin.drvPath} ${pin.outPath}";
+      # Exact repo-built drvPaths for the three allow-listed netnative-only
+      # input derivations. audit.py matches a derivation entry by store name
+      # and also requires its path to equal the reference recorded here.
+      refLines = [
+        "ref netnative-n45-runtime ${netRuntime.drvPath}"
+        "ref zenibaos-runtime-net ${netRuntimeLib.drvPath}"
+        "ref v1-candidate ${cand.drvPath}"
+      ];
+    in
+    builtins.unsafeDiscardStringContext (
+      builtins.concatStringsSep "\n" (
+        [ "# image drvAttrs context + buildRoot drvAttrs context"
+          "# image-src-drv ${img.src.drvPath}" ]
+        ++ map pinLine pinNames
+        ++ refLines
+        ++ map (path: "drv ${path}") drvs
+        ++ map (path: "src ${path}") sources
+      ) + "\n");
+  # Every attribute of drvAttrs, as JSON with string context discarded
+  # (strings, lists, numbers, booleans and nested sets). audit.py serializes
+  # strings to lines and lists to one element per line, diffs all
+  # attributes in both directions, and checks every added or removed line
+  # against the reviewed exact allow-list in audit_allow.json.
+  drvAttrsForImage = name: img:
+    pkgs.writeText "netnative-drvattrs-${name}.json"
+      (builtins.unsafeDiscardStringContext (builtins.toJSON img.drvAttrs));
   # The runtime library the images carry: soft-float like the vendor port.
   runtimeLib = cand.passthru.runtimeLib;
   rustTarget = cand.passthru.rustTarget;
 
-  image = cand.overrideAttrs (old: {
+  # The V1 candidate under the netnative name (N03). The port lock link check
+  # (N14a) and the isolation checks start from it; `image` below is the image
+  # N45 wires.
+  renamed = cand.overrideAttrs (old: {
     pname = "tufty2350-zeniba-netnative";
     MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-netnative";
     MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-netnative";
@@ -242,6 +364,263 @@ let
     };
   });
 
+  # ---- N45: the wired image -------------------------------------------------
+
+  # The runtime library with the production exports of the native rules
+  # (firmware/src/net/ffi): the same crate and target, built with the opt-in
+  # net_native feature and --cfg zeniba_net_service, and with the znx_ symbols
+  # kept next to the zeniba_sv_ ones. The V1 library is untouched, so the
+  # default image and its derivation do not move. `cargo rustc` passes the cfg
+  # to the crate only and leaves the profile alone.
+  netRuntimeLib = runtimeLib.overrideAttrs (old: {
+    pname = "zenibaos-runtime-net-${rustTarget}";
+    src = fs.toSource {
+      root = ../../firmware;
+      fileset = fs.unions [
+        ../../firmware/Cargo.toml
+        ../../firmware/Cargo.lock
+        ../../firmware/src
+      ];
+    };
+    buildPhase =
+      assert pkgs.lib.hasInfix "cargo build --frozen --release --features vm --target ${rustTarget} --target-dir \"$TMPDIR/target\"\n" old.buildPhase;
+      assert pkgs.lib.hasInfix "$3 ~ /^zeniba_sv_/" old.buildPhase;
+      builtins.replaceStrings
+        [
+          "cargo build --frozen --release --features vm --target ${rustTarget} --target-dir \"$TMPDIR/target\"\n"
+          "$3 ~ /^zeniba_sv_/"
+        ]
+        [
+          "cargo rustc --frozen --release --lib --features vm,net_native --target ${rustTarget} --target-dir \"$TMPDIR/target\" -- --cfg zeniba_net_service\n"
+          "$3 ~ /^(zeniba_sv_|znx_)/"
+        ]
+        old.buildPhase;
+  });
+
+  # The runtime directory of the wired image and the leaves it links, side by
+  # side because the runtime sources reach the leaves as ../net/. The N13,
+  # N14a and N45 patches apply to the runtime copy; the C modules of the
+  # service join the user module. The N52 binding (znet_radio.c) is not in
+  # it: N45 enables no radio claim, and ZNET_WITH_RADIO stays off.
+  netRuntime =
+    pkgs.runCommand "netnative-n45-runtime"
+      {
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ../../firmware/runtime
+            ./patches/n13-runtime-net-life.patch
+            ./patches/n14a-runtime-port-lock.patch
+            ./patches/n45-runtime-service.patch
+          ];
+        };
+        nativeBuildInputs = [ pkgs.patch ];
+      }
+      ''
+        mkdir -p "$out/runtime" "$out/net"
+        cp -r "$src/firmware/runtime/." "$out/runtime/"
+        cp -r "$src/firmware/net/." "$out/net/"
+        chmod -R u+w "$out"
+        rm -rf "$out/runtime/tests"
+        cp "$src/firmware/net/net_abi.h" "$out/runtime/"
+        for p in n13-runtime-net-life n14a-runtime-port-lock n45-runtime-service; do
+          (cd "$out/runtime" && patch -s -p3 --no-backup-if-mismatch < "$src/experiment/netnative/patches/$p.patch")
+        done
+        grep -q 'zns_vm_start();' "$out/runtime/zeniba_runtime.c"
+        grep -q 'zns_vm_end();' "$out/runtime/zeniba_runtime.c"
+        test "$(grep -c 'znlg_owner_stopped(' "$out/runtime/zeniba_runtime.c")" -eq 2
+        test "$(grep -c '^    znb_reset();' "$out/runtime/zeniba_runtime.c")" -ge 2
+        cat >> "$out/runtime/micropython.cmake" <<'CMAKE'
+
+# ZenibaOS N45: the native network service.
+target_sources(usermod_zeniba INTERFACE
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_ops.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_life.c
+    ''${CMAKE_CURRENT_LIST_DIR}/modznet.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_legacy.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_handover.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_wifi_native.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_service.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/station.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/ipconfig.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/resolver.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/udp.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/time_query.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/scan.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/scan_service.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/tcp_connect.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/tcp_rx.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/tcp_tx.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/tcp_close.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/tls_bio.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/tls_client.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/trust.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/profile_vfs.c
+)
+target_include_directories(usermod_zeniba INTERFACE
+    ''${CMAKE_CURRENT_LIST_DIR}/../net
+    ''${MICROPY_DIR}/lib/cyw43-driver/src)
+# zeniba_wifi and the facade of the apps raise one NetError.
+target_compile_definitions(usermod_zeniba INTERFACE ZWN_NETERROR_FROM_LEGACY)
+CMAKE
+      '';
+
+  # The frozen modules the native service replaces. The shell patch and the
+  # volume patch are the only edits to the ones that stay.
+  replacedFrozen = [
+    "zeniba_net.py"
+    "zeniba_net_device.py"
+    "zeniba_netapi.py"
+    "zeniba_wifi.py"
+    "zeniba_wifiscan.py"
+    # Lab drivers of the V1 service that the candidate also freezes. Nothing
+    # imports them; they cannot run without the service they drive.
+    "zeniba_p08.py"
+    "zeniba_s02.py"
+    "zeniba_net_cases.py"
+    "zeniba_net_experiment.py"
+  ];
+
+  image = renamed.overrideAttrs (old: {
+    passthru = old.passthru // {
+      inherit netRuntime netRuntimeLib renamed;
+    };
+    postUnpack = old.postUnpack + ''
+
+      # ZenibaOS N45: the native network service replaces the V1 Python
+      # service in this image only.
+      #
+      # The runtime include and the Rust library name the wired copies.
+      inc=$(grep -o 'include(/nix/store/[^)]*/micropython.cmake)' $board/usermodules.cmake \
+        | while read -r l; do d=''${l#include(}; d=''${d%/micropython.cmake)}; \
+            if [ -e "$d/zeniba_runtime.c" ]; then echo "$l"; fi; done)
+      test "$(printf '%s\n' "$inc" | grep -c .)" -eq 1
+      substituteInPlace $board/usermodules.cmake --replace-fail "$inc" \
+        "include(${netRuntime}/runtime/micropython.cmake)"
+      substituteInPlace $board/usermodules.cmake --replace-fail \
+        'set(ZENIBA_RUST_LIB ${runtimeLib}/lib/libzenibaos.a)' \
+        'set(ZENIBA_RUST_LIB ${netRuntimeLib}/lib/libzenibaos.a)'
+      grep -qF 'set(ZENIBA_RUST_LIB ${netRuntimeLib}/lib/libzenibaos.a)' $board/usermodules.cmake
+      ! grep -qF '${runtimeLib}' $board/usermodules.cmake
+
+      # The V1 C module _zeniba_net (DNS and scan) goes: the native scan.c
+      # defines the same zn_scan_ symbols, and nothing else imports it.
+      v1=$(grep -o 'include(/nix/store/[^)]*/micropython.cmake)' $board/usermodules.cmake \
+        | while read -r l; do d=''${l#include(}; d=''${d%/micropython.cmake)}; \
+            if [ -e "$d/modzeniba_net.c" ]; then echo "$l"; fi; done)
+      test "$(printf '%s\n' "$v1" | grep -c .)" -eq 1
+      grep -vF "$v1" $board/usermodules.cmake > usermodules.new
+      cat usermodules.new > $board/usermodules.cmake
+      ! grep -q 'modzeniba_net' $board/usermodules.cmake
+      rm usermodules.new
+
+      # lwIP learns to flush its DNS table for a change of interface epoch
+      # (N23); resolver.c calls it.
+      dns=$(find . -path '*lwip/src/core/dns.c' | head -1)
+      test -n "$dns"
+      lwip=$(dirname $(dirname $(dirname "$dns")))
+      patch -s -p1 -d "$lwip" < ${./patches/lwip-dns-flush.patch}
+      grep -q 'dns_flush_all' "$dns"
+
+      # The Python orchestration the native service replaces.
+      for m in ${pkgs.lib.concatStringsSep " " replacedFrozen}; do
+        if [ "$m" = zeniba_net_device.py ]; then rm -f tufty2350/modules/zeniba/$m; continue; fi
+        test -f tufty2350/modules/zeniba/$m
+        rm tufty2350/modules/zeniba/$m
+      done
+      # What stays: the shell starts the service by name and the volume
+      # owner tells it when /system comes and goes.
+      patch -s tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/n45-shell-native-service.patch}
+      patch -s tufty2350/modules/zeniba/zeniba_volumes.py < ${./patches/n45-volumes-attach.patch}
+      # Nothing that stays imports what went. Apps import zeniba_net, which
+      # the worker handover (N44) gives them; the module imports above are
+      # the ones that reach the V1 service. zeniba_wifi and zeniba_wifiscan are
+      # native modules of the same name now.
+      for m in ${pkgs.lib.concatStringsSep " " (builtins.filter (m: !(builtins.elem m [ "zeniba_net.py" "zeniba_wifi.py" "zeniba_wifiscan.py" ])) replacedFrozen)}; do
+        if grep -rqE "^[[:space:]]*(import|from) ''${m%.py}( |$)" tufty2350/modules; then
+          echo "$m is still imported:"; grep -rnE "^[[:space:]]*(import|from) ''${m%.py}( |$)" tufty2350/modules; false
+        fi
+      done
+      grep -q 'import zeniba_netsvc as zn' tufty2350/modules/zeniba/zeniba_shell.py
+      grep -q 'def _znet(' tufty2350/modules/zeniba/zeniba_volumes.py
+      if grep -rn '_zeniba_net\|zeniba_net_device\|import zeniba_net as' tufty2350/modules/zeniba; then echo 'a frozen module still reaches the V1 service'; false; fi
+    '';
+    installPhase = builtins.replaceStrings [ "${runtimeLib}" ] [ "${netRuntimeLib}" ] old.installPhase;
+    meta = old.meta // {
+      description = "The V1 candidate with the native network service wired in (N45); an experimental image, never the default";
+    };
+  });
+
+  # N46 wiring negative test (a): a netnative-only different lwIP input
+  # injected through an env attribute on the image derivation, not through
+  # src. The shared src still carries the pinned lwIP, so the pin itself is
+  # present; the extra input must fail the input-set allow-list rule only.
+  lwipPinMutantSrc = pkgs.runCommand "lwip-pin-override-source" { } ''
+    mkdir -p "$out"
+    echo "netnative-only lwIP input override for the N46 wiring test" > "$out/README"
+  '';
+  lwipPinMutantImage = image.overrideAttrs (old: {
+    ZENIBA_LWIP_OVERRIDE = "${lwipPinMutantSrc}";
+  });
+  lwipPinMutantInputs = pkgs.writeText "mutant-lwip-inputs.txt"
+    (imageInputSet lwipPinMutantImage);
+
+  # N46 wiring negative test (h): a same-named lwip-dns-flush.patch with
+  # different content. The input allow-list matches its store name but pins
+  # its plain SHA-256, so only the content-hash rule may fail.
+  lwipContentMutantPatch = pkgs.writeText "lwip-dns-flush.patch"
+    (builtins.readFile ./patches/lwip-dns-flush.patch
+      + "\n# N46 wiring test: extra hunk changes the patch content\n");
+
+  # N46 wiring negative test (b): an un-allow-listed patch file added via
+  # the derivation's patches list. It shows up as a netnative-only input
+  # source and must fail only the input-set allow-list rule.
+  patchesAttrMutantPatch = pkgs.writeText "evil-patches-attr.patch" ''
+    --- a/src/core/dns.c
+    +++ b/src/core/dns.c
+    @@ -1 +1 @@
+    -/* placeholder */
+    +/* N46 wiring test: un-allow-listed patches attribute file */
+  '';
+  patchesAttrMutantImage = image.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ patchesAttrMutantPatch ];
+  });
+  patchesAttrMutantInputs = pkgs.writeText "mutant-patches-attr-inputs.txt"
+    (imageInputSet patchesAttrMutantImage);
+
+  # N46 wiring negative test (c): an added postPatch line touching a
+  # dependency tree. It is caught by the all-attribute exact diff and must
+  # fail only the added-line allow-list rule.
+  postPatchMutantImage = image.overrideAttrs (old: {
+    postPatch = (old.postPatch or "") + ''
+      sed -i 's|dns_flush_all|dns_flush_all|' micropython/lib/lwip/src/core/dns.c
+    '';
+  });
+  postPatchMutantAttrs = drvAttrsForImage "postpatch-mutant" postPatchMutantImage;
+
+  # N46 wiring negative test (e): a list-valued flags attribute adds one
+  # line. The all-attribute diff must see list elements too and fail only
+  # the added-line allow-list rule.
+  listAttrMutantImage = image.overrideAttrs (old: {
+    cmakeFlags = (old.cmakeFlags or [ ]) ++ [ "-DZENIBA_N46_UNLISTED=ON" ];
+  });
+  listAttrMutantAttrs = drvAttrsForImage "list-attr-mutant" listAttrMutantImage;
+
+  # N46 wiring negative test (f): an added $mp/... shell alias edit line.
+  # It has no dependency-path marker resolution in rule B any more, so it
+  # must fail only the exact added-line allow-list rule.
+  aliasMutantImage = image.overrideAttrs (old: {
+    postPatch = (old.postPatch or "") + ''
+      sed -i 's|foo|bar|' $mp/ports/rp2/main.c
+    '';
+  });
+  aliasMutantAttrs = drvAttrsForImage "alias-mutant" aliasMutantImage;
+  netnativeInputSet = pkgs.writeText "netnative-input-set.txt" (imageInputSet image);
+  candidateInputSet = pkgs.writeText "candidate-input-set.txt" (imageInputSet cand);
+  netnativeAttrs = drvAttrsForImage "netnative" image;
+  candidateAttrs = drvAttrsForImage "candidate" cand;
+
   check =
     pkgs.runCommand "check-tufty2350-netnative"
       {
@@ -253,11 +632,291 @@ let
       ''
         python3 -I ${./test/audit/test_audit.py} --audit ${./audit.py} > audit-tests.txt \
           || { cat audit-tests.txt; exit 1; }
+        # Keep the repo patch store paths that audit.py hashes by content in
+        # this derivation's inputs, plus the content-mutant test input.
+        test -f ${./patches/lwip-dns-flush.patch}
+        test -f ${./patches/n45-shell-native-service.patch}
+        test -f ${./patches/n45-volumes-attach.patch}
+        test -f ${lwipContentMutantPatch}
+        python3 -I ${./audit.py} --extract-pins \
+          --elf ${image}/zenibaos-netnative.elf --inputs ${netnativeInputSet} > netnative-pins.txt \
+          || { cat netnative-pins.txt; exit 1; }
+        python3 -I ${./audit.py} --extract-pins \
+          --elf ${cand}/zenibaos-v1-candidate.elf --inputs ${candidateInputSet} > candidate-pins.txt \
+          || { cat candidate-pins.txt; exit 1; }
         python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
           --source ${image.src} --candidate-source ${cand.src} \
           --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs ${netnativeInputSet} \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs ${netnativeAttrs} \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt \
+          --candidate-pins candidate-pins.txt \
           --out "$out"
-        cp audit-tests.txt "$out/"
+        cp audit-tests.txt netnative-pins.txt candidate-pins.txt "$out/"
+        cp ${netnativeInputSet} "$out/netnative-input-set.txt"
+        cp ${candidateInputSet} "$out/candidate-input-set.txt"
+
+        # N46 wiring negative test (h): same-named lwip-dns-flush.patch with
+        # different content must fail exactly the source content-hash rule.
+        sed 's|^src .*-lwip-dns-flush\.patch$|src ${lwipContentMutantPatch}|' \
+          ${netnativeInputSet} > lwip-content-mutant-inputs.txt
+        grep -qF "src ${lwipContentMutantPatch}" lwip-content-mutant-inputs.txt \
+          || { echo "lwip content mutant manifest did not replace the patch path"; exit 1; }
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs lwip-content-mutant-inputs.txt \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs ${netnativeAttrs} \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
+          --out lwip-content-mutant-out; then
+          echo "changed lwip-dns-flush.patch content did not fail the input audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' lwip-content-mutant-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  input lwip-dns-flush\.patch: allow-listed source content SHA-256 matches' lwip-content-mutant-out/report.txt; then
+          cat lwip-content-mutant-out/report.txt; exit 1
+        fi
+        cp lwip-content-mutant-out/report.txt "$out/lwip-content-mutant-report.txt"
+
+        # N46 wiring negative test: change one version identifier in a real
+        # built ELF, extract its manifest with the same command, and prove
+        # the extracted manifest differs and the pin audit fails. This
+        # would not catch a manifest read from a shared passthru.
+        cp ${cand}/zenibaos-v1-candidate.elf mutant.elf
+        chmod u+w mutant.elf
+        python3 -I - <<'PY'
+import pathlib
+p = pathlib.Path("mutant.elf")
+b = p.read_bytes()
+old = b"Mbed TLS 3.6.6\0"
+new = b"Mbed TLS 3.6.7\0"
+if b.count(old) != 1:
+    raise SystemExit("expected one Mbed TLS version string in the candidate ELF")
+p.write_bytes(b.replace(old, new, 1))
+PY
+        python3 -I ${./audit.py} --extract-pins \
+          --elf mutant.elf --inputs ${candidateInputSet} > mutant-pins.txt \
+          || { cat mutant-pins.txt; exit 1; }
+        if cmp -s candidate-pins.txt mutant-pins.txt; then
+          echo "mutant ELF produced the same pin manifest"; exit 1
+        fi
+        grep -q '^mbedtls .* banner=3\.6\.7$' mutant-pins.txt \
+          || { echo "mutant pin manifest lacks the changed Mbed TLS version"; cat mutant-pins.txt; exit 1; }
+        mkdir mutant-candidate
+        cp ${cand}/zenibaos-v1-candidate.uf2 mutant-candidate/
+        cp mutant.elf mutant-candidate/zenibaos-v1-candidate.elf
+        if python3 -I ${./audit.py} --image ${image} --candidate mutant-candidate \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs ${netnativeInputSet} \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs ${netnativeAttrs} \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt --candidate-pins mutant-pins.txt \
+          --out mutant-out; then
+          echo "mutant candidate ELF did not fail the pin audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' mutant-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  pin mbedtls: native and V1 match' mutant-out/report.txt; then
+          cat mutant-out/report.txt; exit 1
+        fi
+        cp mutant-pins.txt "$out/"
+        cp mutant-out/report.txt "$out/pin-mutant-report.txt"
+
+        # N46 wiring negative test (a): a different lwIP injected through
+        # an env attribute. The input-set diff sees the extra input and
+        # must fail only the input-set allow-list rule.
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs ${lwipPinMutantInputs} \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs ${netnativeAttrs} \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
+          --out lwip-mutant-out; then
+          echo "lwIP-overridden image did not fail the input audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' lwip-mutant-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  input .*lwip-pin-override-source.* is allow-listed' lwip-mutant-out/report.txt; then
+          cat lwip-mutant-out/report.txt; exit 1
+        fi
+        cp lwip-mutant-out/report.txt "$out/lwip-input-mutant-report.txt"
+
+        # N46 wiring negative test (b): a new patch file added through the
+        # patches attribute. It must fail only the input-set allow-list rule.
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs ${patchesAttrMutantInputs} \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs ${netnativeAttrs} \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
+          --out patches-attr-out; then
+          echo "patches-attribute mutant did not fail the input audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' patches-attr-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  input .*evil-patches-attr\.patch.* is allow-listed' patches-attr-out/report.txt; then
+          cat patches-attr-out/report.txt; exit 1
+        fi
+        cp patches-attr-out/report.txt "$out/patches-attr-mutant-report.txt"
+
+        # N46 wiring negative test (c): a postPatch line touching a
+        # dependency tree. The all-attribute exact diff sees the added
+        # line and must fail only the added-line allow-list rule.
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs ${netnativeInputSet} \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs ${postPatchMutantAttrs} \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
+          --out postpatch-mutant-out; then
+          echo "postPatch dependency-line mutant did not fail the script audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' postpatch-mutant-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  netnative: added line in postPatch is allow-listed' postpatch-mutant-out/report.txt; then
+          cat postpatch-mutant-out/report.txt; exit 1
+        fi
+        cp postpatch-mutant-out/report.txt "$out/postpatch-mutant-report.txt"
+
+        # N46 wiring negative test (e): a list-valued flags attribute adds
+        # one line. Rule B must diff list elements and fail exactly one
+        # unlisted added line.
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs ${netnativeInputSet} \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs ${listAttrMutantAttrs} \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
+          --out list-attr-mutant-out; then
+          echo "list-attribute mutant did not fail the attribute diff audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' list-attr-mutant-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  netnative: added line in cmakeFlags is allow-listed' list-attr-mutant-out/report.txt; then
+          cat list-attr-mutant-out/report.txt; exit 1
+        fi
+        cp list-attr-mutant-out/report.txt "$out/list-attr-mutant-report.txt"
+
+        # N46 wiring negative test (f): an added $mp/... edit line. With the
+        # exact diff it fails only the added-line allow-list rule.
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs ${netnativeInputSet} \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs ${aliasMutantAttrs} \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
+          --out alias-mutant-out; then
+          echo "alias edit mutant did not fail the attribute diff audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' alias-mutant-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  netnative: added line in postPatch is allow-listed' alias-mutant-out/report.txt \
+          || ! grep -q '\$mp/ports/rp2/main.c' alias-mutant-out/report.txt; then
+          cat alias-mutant-out/report.txt; exit 1
+        fi
+        cp alias-mutant-out/report.txt "$out/alias-mutant-report.txt"
+
+        # N46 wiring negative test (g): remove the inherited
+        # modlwip-nonblocking-send.patch block from the real netnative
+        # drvAttrs manifest. Rule B must report removed lines and fail
+        # exactly one removed-line allow-list check.
+        cp ${netnativeAttrs} removed-block-attrs.json
+        chmod u+w removed-block-attrs.json
+        python3 -I - <<'PYMUT'
+import json
+import pathlib
+p = pathlib.Path("removed-block-attrs.json")
+data = json.loads(p.read_text())
+text = data["postUnpack"]
+lines = text.splitlines()
+start = next(i for i, line in enumerate(lines)
+             if "non-blocking TCP send under lwIP queue pressure" in line)
+end = next(i for i in range(start + 1, len(lines)) if lines[i] == "fi")
+del lines[start:end + 1]
+data["postUnpack"] = "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+p.write_text(json.dumps(data, sort_keys=True))
+PYMUT
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs ${netnativeInputSet} \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs removed-block-attrs.json \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
+          --out modlwip-removed-out; then
+          echo "removed modlwip block mutant did not fail the attribute diff audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' modlwip-removed-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  netnative: removed V1 line in postUnpack is allow-listed' modlwip-removed-out/report.txt; then
+          cat modlwip-removed-out/report.txt; exit 1
+        fi
+        cp modlwip-removed-out/report.txt "$out/modlwip-removed-report.txt"
+
+        # N46 wiring negative test (i): duplicate an allow-listed postUnpack
+        # line. Rule B is count-aware (multiset), so the extra occurrence must
+        # fail exactly the added-line rule.
+        cp ${netnativeAttrs} duplicate-attrs.json
+        chmod u+w duplicate-attrs.json
+        python3 -I - ${./audit_allow.json} <<'PYDUP'
+import json, pathlib, sys
+allow = json.loads(pathlib.Path(sys.argv[1]).read_text())
+p = pathlib.Path("duplicate-attrs.json")
+data = json.loads(p.read_text())
+text = data["postUnpack"]
+lines = text.splitlines()
+chosen = None
+for entry in allow["entries"]:
+    if entry["attr"] != "postUnpack":
+        continue
+    for item in entry["lines"]:
+        line = item if isinstance(item, str) else item["line"]
+        count = 1 if isinstance(item, str) else item.get("count", 1)
+        if count == 1 and line and lines.count(line) == 1:
+            chosen = line
+            break
+    if chosen is not None:
+        break
+if chosen is None:
+    raise SystemExit("no unique allow-listed postUnpack line to duplicate")
+data["postUnpack"] = text + ("" if text.endswith("\n") else "\n") + chosen + "\n"
+p.write_text(json.dumps(data, sort_keys=True))
+PYDUP
+        if python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
+          --source ${image.src} --candidate-source ${cand.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --netnative-inputs ${netnativeInputSet} \
+          --candidate-inputs ${candidateInputSet} \
+          --netnative-attrs duplicate-attrs.json \
+          --candidate-attrs ${candidateAttrs} \
+          --allow-list ${./audit_allow.json} \
+          --pins netnative-pins.txt --candidate-pins candidate-pins.txt \
+          --out duplicate-line-mutant-out; then
+          echo "duplicated allowed line did not fail the attribute diff audit"; exit 1
+        fi
+        if [ "$(grep -c '^FAIL  ' duplicate-line-mutant-out/report.txt)" -ne 1 ] \
+          || ! grep -q '^FAIL  netnative: added line in postUnpack is allow-listed' duplicate-line-mutant-out/report.txt; then
+          cat duplicate-line-mutant-out/report.txt; exit 1
+        fi
+        cp duplicate-line-mutant-out/report.txt "$out/duplicate-line-mutant-report.txt"
       '';
 
   # The ABI baseline of the image: it carries the runtime library built
@@ -285,11 +944,11 @@ let
 
         # The archive the image carries is the runtime build for the target.
         test -f "$nn/$lib"
-        cmp "$nn/$lib" ${runtimeLib}/lib/libzenibaos.a
+        cmp "$nn/$lib" ${netRuntimeLib}/lib/libzenibaos.a
         say "ok   image carries $lib, byte-identical to the ${rustTarget} runtime build"
 
         # Every symbol the runtime exports is defined in the archive.
-        exports=${runtimeLib}/share/zenibaos/exports
+        exports=${netRuntimeLib}/share/zenibaos/exports
         arm-none-eabi-nm -g --defined-only "$nn/$lib" | awk '{print $3}' | sort -u > defined
         missing=$(comm -23 <(sort "$exports") defined)
         test -z "$missing"
@@ -1447,13 +2106,338 @@ let
         [ "$status" -eq 0 ]
         for c in register_before_service error_snapshot watch_after_service publish_races_watch coalescing \
           bounded_batch no_retained_buffer failed_rooting failed_take_restores \
-          cancel_and_unwatch generation_isolation reset; do
+          cancel_and_unwatch generation_isolation reset last_published; do
           grep -qx "case_$c: ok" test-log
         done
         grep -qx 'modznet: ok' test-log
         mkdir "$out"
         cp test-log "$out/"
       '';
+
+  # N45: the production service stopped and started again in one VM. The
+  # harness includes zeniba_net_service.c unchanged, links the real modznet.c
+  # and the Rust station machine and C ABI layer, and stubs the hardware and
+  # network leaves. The mutant seeds start_service() at 1, 1.
+  serviceRestartTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-service-restart-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/service
+        ../../firmware/net
+        ../../firmware/runtime/modznet.c
+        ../../firmware/runtime/modznet.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_net_handover.h
+        ../../firmware/runtime/zeniba_net_legacy.h
+        ../../firmware/runtime/zeniba_net_life.h
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_net_service.c
+        ../../firmware/runtime/zeniba_net_service.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_supervisor.h
+        ../../firmware/runtime/zeniba_wifi_native.h
+        ../../firmware/src/net/abi.rs
+        ../../firmware/src/net/station.rs
+        ../../firmware/src/net/ffi/sync.rs
+        ../../firmware/src/net/ffi/station.rs
+      ];
+    };
+    nativeBuildInputs = [ rust ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      bash "$src/experiment/netnative/test/native/service/run.sh" "$src" "$TMPDIR/service" \
+        > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      grep -qx 'ok   service restart test (status 0)' test-log
+      grep -qx 'ok   mutant seeding 1, 1 caught by: service_restart' test-log
+      grep -qx 'service restart host tests: ok' test-log
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
+  # N45: the production service on the pinned MicroPython unix port with
+  # the real Rust rules, network leaves, lwIP core and Mbed TLS, and only
+  # the board I/O faked by `_nsvctest`.
+  serviceHostTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-service-host-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/service_host
+        ./test/native/tls_client
+        ./test/profile/usermod/zpvtest/modzpvtest.c
+        ./patches/lwip-dns-flush.patch
+        ../../firmware/net
+        ../../firmware/runtime
+        ../../firmware/Cargo.toml
+        ../../firmware/Cargo.lock
+        ../../firmware/src
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.openssl
+      pkgs.python3
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/service_host/run.sh" \
+        "$src" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$TMPDIR/service-host" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      grep -qx 'ok   rust rules library built' test-log
+      grep -qE '^ok   lwIP library built \([0-9]+ files\)$' test-log
+      grep -qx 'ok   Mbed TLS library built' test-log
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'service host workflow: ok (53 checks)' test-log
+      grep -qx 'ok   test run (status 0)' test-log
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
+  # N45: the patched shell and the production service together, with the
+  # real Rust rules and supervisor, the station, resolver, lwIP and Mbed TLS.
+  serviceWorkflowTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-service-workflow";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/service_workflow
+        ./test/native/service_host
+        ./test/native/tls_client
+        ./test/profile/usermod/zpvtest/modzpvtest.c
+        ./patches/lwip-dns-flush.patch
+        ./patches/n45-shell-native-service.patch
+        ./patches/n45-volumes-attach.patch
+        ../netconfig/c/vfs-fat-close-invalidates.patch
+        ../launcher/main.py
+        ../launcher/zeniba_shell.py
+        ../launcher/zeniba_ui.py
+        ../launcher/test/shellkit.py
+        ../launcher/test/fake
+        ../volumes/test/fake
+        ../usbdisk/test/fake/rp2.py
+        ../launcher/test/unix/zsv
+        ../packages/zeniba_packages.py
+        ../volumes/_boot_fat.py
+        ../volumes/zeniba_volumes.py
+        ../volumes/zeniba_settings.py
+        ../volumes/zeniba_recovery.py
+        ../volumes/test/s03_harness.py
+        ../volumes/test/fake
+        ../storage/zeniba_storage.py
+        ../storage/test/fake/rp2.py
+        ../storage/test/gen_layout.py
+        ../usbdisk/zeniba_disk.py
+        ../usbdisk/test/fake/rp2.py
+        ../../apps/clock/main.py
+        ../../apps/minutely/app.json
+        ../../apps/minutely/worker.py
+        ../../firmware/net
+        ../../firmware/runtime
+        ../../firmware/usbdisk
+        ../../firmware/storage
+        ../../firmware/Cargo.toml
+        ../../firmware/Cargo.lock
+        ../../firmware/src
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.openssl
+      pkgs.python3
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      work="$TMPDIR/service-workflow"
+      repo="$work/repo"
+      mkdir -p "$work"
+      cp -RL --no-preserve=mode "$src" "$repo"
+
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$repo/experiment/netnative/test/native/service_workflow/run.sh" \
+        "$repo" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$work" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      grep -qx 'ok   rust rules and supervisor library built' test-log
+      grep -qE '^ok   lwIP library built \([0-9]+ files\)$' test-log
+      grep -qx 'ok   Mbed TLS library built' test-log
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'service workflow: ok' test-log
+      grep -qx 'ok   test run (status 0)' test-log
+
+      service="$repo/firmware/runtime/zeniba_net_service.c"
+      cp "$service" "$work/zeniba_net_service.c.orig"
+
+      # Mutant 1: step() no longer polls the native transfer machine.
+      substituteInPlace "$service" \
+        --replace-fail '    znx_xfer_poll(link, now);' '    (void)0;'
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$repo/experiment/netnative/test/native/service_workflow/run.sh" \
+        "$repo" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$work" polling > mutant-polling.log 2>&1 || status=$?
+      cat mutant-polling.log
+      [ "$status" -ne 0 ]
+      grep -qx 'ok   unix port rebuilt for mutant polling' mutant-polling.log
+      test "$(grep -m1 '^FAIL ' mutant-polling.log)" = \
+        'FAIL the paced HTTPS response is in progress after association, DHCP and DNS'
+      ! grep -qE 'AddressSanitizer|runtime error:' mutant-polling.log
+
+      # Mutant 2: step() no longer advances the worker handover.
+      cp "$work/zeniba_net_service.c.orig" "$service"
+      touch "$service"
+      substituteInPlace "$service" \
+        --replace-fail '    znh_step();' '    (void)0;'
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$repo/experiment/netnative/test/native/service_workflow/run.sh" \
+        "$repo" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$work" handover > mutant-handover.log 2>&1 || status=$?
+      cat mutant-handover.log
+      [ "$status" -ne 0 ]
+      grep -qx 'ok   unix port rebuilt for mutant handover' mutant-handover.log
+      test "$(grep -m1 '^FAIL ' mutant-handover.log)" = \
+        'FAIL the production handover delivered EV_NET to the worker'
+      ! grep -qE 'AddressSanitizer|runtime error:' mutant-handover.log
+
+      echo 'ok   mutants polling and handover caught'
+      mkdir "$out"
+      cp test-log mutant-polling.log mutant-handover.log "$out/"
+    '';
+  };
+
+  # N46: the N45 production-service workflow port drives the same scenarios
+  # as the N01 legacy replay and the N02 system traces, plus the Settings,
+  # two-transfer, time-beside-transfer and TLS fail-closed cases. Each trace
+  # is compared field by field with the freshly regenerated V1 traces; every
+  # difference must be listed with its exact values in test/parity/compare.py
+  # and in the expected-differences table in experiment/netnative/README.md.
+  # One port build serves every scenario; five planted mutants (V1 trace edit,
+  # duplicate EV_END, double handover retry, stale EV_READABLE after close and
+  # a double service start at wake) must fail for their intended reason.
+  # Needs no image; V1 host checks are untouched.
+  parityTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-parity";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/parity
+        ./test/legacy
+        ./test/system
+        ./test/native/service_workflow
+        ./test/native/service_host
+        ./test/native/tls_client
+        ../network-service/zeniba_net.py
+        ../network-service/zeniba_net_device.py
+        ../network-service/zeniba_net_cases.py
+        ../network-service/test
+        ../refapps/zeniba_netapi.py
+        ../netconfig/main.py
+        ../netconfig/zeniba_wifi.py
+        ../netconfig/test
+        ../../tools/paced-fixture/fixture.py
+        ./test/profile/usermod/zpvtest/modzpvtest.c
+        ./patches/lwip-dns-flush.patch
+        ./patches/n45-shell-native-service.patch
+        ./patches/n45-volumes-attach.patch
+        ../netconfig/c/vfs-fat-close-invalidates.patch
+        ../launcher/main.py
+        ../launcher/zeniba_shell.py
+        ../launcher/zeniba_ui.py
+        ../launcher/test/shellkit.py
+        ../launcher/test/fake
+        ../launcher/test/unix/zsv
+        ../packages/zeniba_packages.py
+        ../volumes/_boot_fat.py
+        ../volumes/zeniba_volumes.py
+        ../volumes/zeniba_settings.py
+        ../volumes/zeniba_recovery.py
+        ../volumes/test/s03_harness.py
+        ../volumes/test/fake
+        ../storage/zeniba_storage.py
+        ../storage/test/fake/rp2.py
+        ../storage/test/gen_layout.py
+        ../usbdisk/zeniba_disk.py
+        ../usbdisk/test/fake/rp2.py
+        ../../apps/clock/main.py
+        ../../apps/minutely/app.json
+        ../../apps/minutely/worker.py
+        ../../firmware/net
+        ../../firmware/runtime
+        ../../firmware/usbdisk
+        ../../firmware/storage
+        ../../firmware/Cargo.toml
+        ../../firmware/Cargo.lock
+        ../../firmware/src
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.openssl
+      pkgs.python3
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      work="$TMPDIR/parity"
+      repo="$work/repo"
+      mkdir -p "$work"
+      cp -RL --no-preserve=mode "$src" "$repo"
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$repo/experiment/netnative/test/parity/run.sh" \
+        "$repo" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$work" ${v1Ports.netcfg}/bin/micropython \
+        ${v1Ports.shell}/bin/micropython > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      # Each expected difference is pinned to its exact (V1, native) values.
+      grep -qx "note expected difference clock_sync /events/1/peer/0 (fixture-dns): V1='10.0.0.2' native='10.0.0.100'" test-log
+      grep -qx 'note expected difference handover_queue /events/2/posts (handover-retry): V1=1 native=2' test-log
+      grep -qx 'note expected difference handover_queue /result/posts_same_generation (handover-retry): V1=1 native=2' test-log
+      grep -qx 'note expected difference handover_queue /counters/posts (handover-retry): V1=2 native=3' test-log
+      grep -qx 'note expected difference handover_queue /counters/accepted (handover-retry): V1=1 native=2' test-log
+      test "$(grep -c '^note expected difference ' test-log)" -eq 5
+      # Every planted mutant must fail for its intended reason.
+      grep -q '^FAIL compare legacy_good: undocumented difference at /result/status' test-log
+      grep -q '^FAIL compare legacy_good: undocumented difference at /after_close/' test-log
+      grep -q "^FAIL compare handover_queue: expected-difference values changed at /counters/accepted (handover-retry): expected V1=1 native=2, got V1=1 native=3" test-log
+      grep -q '^FAIL compare legacy_cancelled: undocumented difference at /after_close/' test-log
+      grep -q '^FAIL compare wake: undocumented difference at /counters/start_sequence/len: V1=2 native=3' test-log
+      grep -qx 'parity compare: ok' test-log
+      test "$(grep -c '^ok parity scenario ' test-log)" -eq 20
+      test "$(grep -c '^ok compare ' test-log)" -eq 20
+      test "$(grep -c '^ok parity mutant caught by: ' test-log)" -eq 5
+      grep -qx 'ok parity mutant caught by: v1 trace edit' test-log
+      grep -qx 'ok parity mutant caught by: legacy_good' test-log
+      grep -qx 'ok parity mutant caught by: handover retry twice' test-log
+      grep -qx 'ok parity mutant caught by: stale EV_READABLE after close' test-log
+      grep -qx 'ok parity mutant caught by: wake starts twice' test-log
+      grep -qx 'parity: ok' test-log
+      mkdir "$out"
+      cp test-log "$out/"
+      cp "$work/v1-build.log" "$out/v1-build.log"
+      cp "$work/compare.log" "$out/compare.log"
+      cp "$work/mutant-v1-compare.log" "$out/mutant-v1-compare.log"
+      cp "$work/mutant-compare.log" "$out/mutant-compare.log"
+      cp "$work/mutant-handover-compare.log" "$out/mutant-handover-compare.log"
+      cp "$work/mutant-stale-compare.log" "$out/mutant-stale-compare.log"
+      cp "$work/mutant-wake-compare.log" "$out/mutant-wake-compare.log"
+    '';
+  };
 
   # N41: test/native/legacy on its own unix port, built here and not in
   # unix-ports.nix because the mutants rebuild it with a changed
@@ -1636,6 +2620,170 @@ let
     '';
   };
 
+  # N59: test/native/wlan on its own unix port, built here for the same reason
+  # as radioTests: the mutants rebuild it with a changed znet_wlan.c or scan.rs.
+  # run.sh builds one Rust library (radio_bridge.rs of the N52 test, which
+  # includes the real claim.rs, mode.rs and scan.rs, and scan_rules.rs of the
+  # N26 test over an unchanged scan.rs), the port with znet_wlan.c,
+  # znet_radio.c, modznet.c (with ZNET_WITH_RADIO and ZNET_WITH_WLAN), the
+  # real scan.c and scan_service.c and the _znrtest and _znwtest bindings,
+  # and runs test_wlan.py. The greps name every case and the result counts.
+  wlanTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-wlan-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/wlan
+        ./test/native/radio
+        ./test/scan_service
+        ../network-service/test/scan_stub
+        ../../firmware/net/net_abi.h
+        ../../firmware/net/scan.c
+        ../../firmware/net/scan.h
+        ../../firmware/net/scan_service.c
+        ../../firmware/net/scan_service.h
+        ../../firmware/runtime/znet_radio.c
+        ../../firmware/runtime/znet_radio.h
+        ../../firmware/runtime/znet_wlan.c
+        ../../firmware/runtime/znet_wlan.h
+        ../../firmware/runtime/modznet.c
+        ../../firmware/runtime/modznet.h
+        ../../firmware/runtime/zeniba_ops.c
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_net_ops.c
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/src/net/abi.rs
+        ../../firmware/src/net/claim.rs
+        ../../firmware/src/net/handles.rs
+        ../../firmware/src/net/mode.rs
+        ../../firmware/src/net/scan.rs
+        ../../firmware/src/net/station.rs
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.python3
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/wlan/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/wlan" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in constants_and_aliases queries_need_no_claim authority_each_setter stale_and_foreign_grants key_rules \
+        sta_active_connect_disconnect ap_staging staged_claim_isolation config_rules ifconfig_ipconfig \
+        stations_authority status_values scan_pending_and_results scan_filters_and_arguments scan_ownership \
+        scan_cancel_and_errors owner_stop_and_reset redaction; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   bridge library from claim.rs, mode.rs and scan.rs' test-log
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'wlan: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 25
+      test "$(tail -n 1 test-log)" = "wlan binding host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
+  # N57: test/native/socket on its own unix port, built here for the same
+  # reason as handoverTests (the mutants rebuild it). The socket objects
+  # (znet_socket.c) with a binding that plays the bound instance and a model of
+  # the service; see test/native/socket/usermod/zstest.c for what it models.
+  socketTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-socket-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/socket
+        ../../firmware/runtime/znet_socket.c
+        ../../firmware/runtime/znet_socket.h
+        ../../firmware/runtime/znet_poll.c
+        ../../firmware/runtime/znet_poll.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/net/net_abi.h
+      ];
+    };
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/socket/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/socket" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in constructor nonblocking_modes addresses listen_accept foreign_instance admission_fifth_peer \
+        partial_write recv_and_eof connect_flow error_table service_defects datagram_boundaries \
+        datagram_empty_and_large datagram_truncation options multicast multicast_lifetime close finaliser \
+        owner_stop_and_shutdown interface_epoch service_failures attributes bad_arguments; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'socket: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 22
+      test "$(tail -n 1 test-log)" = "socket host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
+  # N58: test/native/poll on its own unix port. The poll ioctl and the poller
+  # (znet_poll.c) over the socket objects (znet_socket.c) and the model of the
+  # service of test/native/socket/usermod/zstest.c, which answers poll() from
+  # the readiness contract in znet_socket.h. The run also compares the vendor
+  # select.poll on the same sockets and plants mutants.
+  pollTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-poll-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/poll
+        ./test/native/socket/usermod
+        ../../firmware/runtime/znet_socket.c
+        ../../firmware/runtime/znet_socket.h
+        ../../firmware/runtime/znet_poll.c
+        ../../firmware/runtime/znet_poll.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/net/net_abi.h
+      ];
+    };
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/poll/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/poll" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in module object_results zero_time blocking_waits masks states error_and_hangup no_idle_spin \
+        stale_handles service_defects lifecycle reentrancy; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'poll: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 21
+      test "$(tail -n 1 test-log)" = "poll host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # The runtime directory the link check builds from: the image's runtime
   # sources with the N13 and N14a patches applied and the two network
   # tables and the N14b znet module (modznet.c) added to the user C module,
@@ -1650,6 +2798,8 @@ let
         src = fs.toSource {
           root = ../..;
           fileset = fs.unions [
+            ../../firmware/net/scan.h
+            ../../firmware/net/scan_service.h
             ../../firmware/net/net_abi.h
             ../../firmware/runtime
             ./patches/n13-runtime-net-life.patch
@@ -1662,6 +2812,7 @@ let
         cp -r "$src/firmware/runtime" "$out"
         chmod -R u+w "$out"
         cp "$src/firmware/net/net_abi.h" "$out/"
+        cp "$src/firmware/net/scan.h" "$src/firmware/net/scan_service.h" "$out/"
         (cd "$out" && patch -s -p3 --no-backup-if-mismatch < "$src/experiment/netnative/patches/n13-runtime-net-life.patch")
         (cd "$out" && patch -s -p3 --no-backup-if-mismatch < "$src/experiment/netnative/patches/n14a-runtime-port-lock.patch")
         grep -q '^uint32_t zno_port_lock(void) {$' "$out/zeniba_runtime.c"
@@ -1681,7 +2832,8 @@ let
             ''${CMAKE_CURRENT_LIST_DIR}/modznet.c
             ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_legacy.c
             ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_handover.c
-            ''${CMAKE_CURRENT_LIST_DIR}/znet_radio.c'
+            ''${CMAKE_CURRENT_LIST_DIR}/znet_radio.c
+            ''${CMAKE_CURRENT_LIST_DIR}/znet_wlan.c'
         # Keep them with --undefined: the linker would otherwise drop what
         # nothing references, and an unresolved symbol in it would pass.
         cat >> "$out/micropython.cmake" <<'CMAKE'
@@ -1700,11 +2852,40 @@ target_link_options(usermod_zeniba INTERFACE
     "LINKER:--undefined=znlg_facade"
 )
 CMAKE
+        # N57: the socket objects (znet_socket.c). The module table keeps the
+        # module; --undefined keeps the functions the runtime calls from N45.
+        cat >> "$out/micropython.cmake" <<'CMAKE'
+target_sources(usermod_zeniba INTERFACE
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_socket.c
+)
+target_link_options(usermod_zeniba INTERFACE
+    "LINKER:--undefined=znsk_bind"
+    "LINKER:--undefined=znsk_owner_stopped"
+    "LINKER:--undefined=znsk_shutdown"
+    "LINKER:--undefined=znsk_reset"
+    "LINKER:--undefined=znsk_stats"
+    "LINKER:--undefined=znsk_error_from_status"
+    "LINKER:--undefined=znsk_identity"
+)
+CMAKE
+        # N58: the poll ioctl and the poller (znet_poll.c). znet_socket.c calls
+        # znpl_socket_poll and znet_poll.c calls znsk_ready, so each side is
+        # linked against the other.
+        cat >> "$out/micropython.cmake" <<'CMAKE'
+target_sources(usermod_zeniba INTERFACE
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_poll.c
+)
+target_link_options(usermod_zeniba INTERFACE
+    "LINKER:--undefined=znpl_stats"
+    "LINKER:--undefined=znpl_reset"
+    "LINKER:--undefined=znsk_ready"
+)
+CMAKE
       '';
 
   # The netnative firmware built from portLockRuntime. Never installed or
   # exported: only portLockLink reads it.
-  portLockImage = image.overrideAttrs (old: {
+  portLockImage = renamed.overrideAttrs (old: {
     pname = "tufty2350-zeniba-netnative-n14a-link";
     postUnpack = old.postUnpack + ''
 
@@ -1758,12 +2939,12 @@ CMAKE
           grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined in $elf"; exit 1; }
           say "ok   $f defined"
         done
-        if grep -qE " U (zno|znl|znlg|znh|znb|znet|znr)_" syms; then say "FAIL undefined network symbol"; exit 1; fi
-        say "ok   no undefined zno_, znl_, znlg_, znh_, znb_, znet_ or znr_ symbol"
+        if grep -qE " U (zno|znl|znlg|znh|znb|znet|znr|znsk|znpl|znw)_" syms; then say "FAIL undefined network symbol"; exit 1; fi
+        say "ok   no undefined zno_, znl_, znlg_, znh_, znb_, znet_, znr_, znsk_, znpl_ or znw_ symbol"
         # The default netnative image carries none of it.
-        arm-none-eabi-nm ${image}/zenibaos-netnative.elf > base
-        if grep -qE " (zno|znl|znlg|znh|znb|znet|znr)_" base; then say "FAIL default image has network symbols"; exit 1; fi
-        say "ok   default netnative image has no zno_, znl_, znlg_, znh_, znb_, znet_ or znr_ symbol"
+        arm-none-eabi-nm ${renamed}/zenibaos-netnative.elf > base
+        if grep -qE " (zno|znl|znlg|znh|znb|znet|znr|znsk|znpl|znw)_" base; then say "FAIL default image has network symbols"; exit 1; fi
+        say "ok   default netnative image has no zno_, znl_, znlg_, znh_, znb_, znet_, znr_, znsk_, znpl_ or znw_ symbol"
         # N52: znet_radio.c is compiled with the board flags, but nothing
         # references it before N45 and it is not kept with --undefined (its
         # port function znr_port_reboot has no definition yet), so the linker
@@ -1771,6 +2952,27 @@ CMAKE
         # that it is in the image.
         if grep -qE " [TtRrDdBb] znr_" syms; then say "FAIL znr_ symbol linked before N45"; exit 1; fi
         say "ok   znr_ binding compiled and dropped by the linker"
+        # N59: the same for znet_wlan.c. Its port function znw_port_now_ms and
+        # the scan service it calls have no definition before N45.
+        if grep -qE " [TtRrDdBb] znw_" syms; then say "FAIL znw_ symbol linked before N45"; exit 1; fi
+        say "ok   znw_ binding compiled and dropped by the linker"
+        # N57: the socket objects and their module, with every port symbol
+        # they use (zi_port_bound) resolved.
+        grep -qE " R znsk_module\$" syms || { say "FAIL znsk_module not in $elf"; exit 1; }
+        say "ok   znsk_module defined"
+        for f in znsk_bind znsk_owner_stopped znsk_shutdown znsk_reset znsk_stats znsk_error_from_status \
+                 znsk_identity znsk_ready; do
+          grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined in $elf"; exit 1; }
+          say "ok   $f defined"
+        done
+        # N58: the poller module and the poll ioctl, with the socket objects
+        # calling it and it calling them.
+        grep -qE " R znpl_module\$" syms || { say "FAIL znpl_module not in $elf"; exit 1; }
+        say "ok   znpl_module defined"
+        for f in znpl_socket_poll znpl_stats znpl_reset; do
+          grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined in $elf"; exit 1; }
+          say "ok   $f defined"
+        done
         say "netnative port lock link: ok"
         mkdir "$out"
         cp test-log "$out/"
@@ -1779,6 +2981,151 @@ CMAKE
   # the real pages of experiment/setup. The source checks cover what a host
   # test cannot: no module of the binding writes a clock, and the binding
   # holds no key reader.
+  # N45: the wired image links the real service. Every symbol below is a
+  # definition in the ELF, so the link resolved the production bindings and
+  # not a test double; no network symbol is undefined; what other rows own
+  # (the radio claim binding N52, the access point and listeners N50 and N57,
+  # the bounded step runner) is not in; and the V1 candidate, from which the
+  # image derives, has none of it.
+  serviceLink =
+    pkgs.runCommand "check-netnative-service-link"
+      {
+        nativeBuildInputs = [
+          pkgs.gcc-arm-embedded
+          pkgs.binutils
+        ];
+      }
+      ''
+        say() { echo "$@" | tee -a test-log; }
+        elf=${image}/zenibaos-netnative.elf
+        test -f "$elf"
+        arm-none-eabi-nm "$elf" > syms
+        arm-none-eabi-nm ${cand}/zenibaos-v1-candidate.elf > v1syms
+        # The production rules (Rust, firmware/src/net/ffi).
+        for f in znx_station_resume znx_station_step znx_station_link znx_station_fill \
+                 znx_xfer_open znx_xfer_poll znx_xfer_interrupt znx_xfer_reset znx_xfer_shutdown \
+                 znx_xfer_owner_stopped znx_time_query znx_time_poll znx_scan_request \
+                 znx_wifi_attach znx_wifi_save znx_wifi_start znx_wifi_join_network znx_wifi_reconnect; do
+          grep -qE " [Tt] $f\$" syms || { say "FAIL $f (production rules) not defined"; exit 1; }
+        done
+        say "ok   production rules defined: znx_station_, znx_xfer_, znx_time_, znx_scan_, znx_wifi_"
+        # The service and the bindings it calls.
+        for f in zns_vm_start zns_vm_end zns_dns_start zns_connect zns_tls_start zns_handshake \
+                 zns_alive zns_notify zns_utc_year zwn_init zwn_attach zwn_reset zwn_port_lock \
+                 znlg_bind znlg_notify znlg_owner_stopped znlg_shutdown znh_step znh_service_started \
+                 znh_service_stopped znb_last znb_publish znb_reset znl_stop_slot zno_port_lock \
+                 zn_station_run zn_station_observe zn_resolver_start zn_resolver_epoch zn_time_step \
+                 zn_scansvc_step zn_tcp_connect_start zn_tcp_rx_adopt zn_tcp_close_stream \
+                 zn_tls_client_start zt_load zpv_attach zpv_detach dns_flush_all; do
+          grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined"; exit 1; }
+        done
+        say "ok   service, bindings, leaves and the lwIP DNS flush defined"
+        grep -qE " R zeniba_netsvc_module\$" syms || { say "FAIL zeniba_netsvc_module missing"; exit 1; }
+        grep -qE " R (zeniba_wifi_module|znet_module)\$" syms || { say "FAIL native modules missing"; exit 1; }
+        say "ok   zeniba_netsvc, zeniba_wifi and znet modules linked"
+        if grep -qE " U (zn|zno|znl|znlg|znh|znb|znx|zns|zwn|zt|zpv)_" syms; then
+          say "FAIL undefined network symbol"; exit 1
+        fi
+        say "ok   no undefined network symbol"
+        # Other rows' scope stays out.
+        if grep -qE " [TtRrDdBb] (znr_|zn_ap_|zn_multicast_|zn_tcp_listen_|zn_queue_|zn_step_)" syms; then
+          say "FAIL a symbol of another row is linked"; exit 1
+        fi
+        say "ok   no radio claim (N52), access point, listener, multicast or step runner symbol"
+        # The V1 Python service is gone: its module and its scan.
+        if arm-none-eabi-strings -n 6 "$elf" | grep -qx '_zeniba_net'; then
+          say "FAIL the V1 _zeniba_net module is registered"; exit 1
+        fi
+        say "ok   V1 _zeniba_net module not registered"
+        # One definition of each scan function.
+        test "$(grep -cE " [Tt] zn_scan_start\$" syms)" -eq 1
+        say "ok   one zn_scan_start"
+        # V1 isolation.
+        if grep -qE " (znx|zns|zwn|znlg|znh|znb|znl|zno)_" v1syms; then
+          say "FAIL the V1 candidate has native network symbols"; exit 1
+        fi
+        say "ok   the V1 candidate has no native network symbol"
+        say "netnative service link: ok"
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
+
+  # N45: the candidate's host fixtures run against the shell and the volume
+  # owner the wired image freezes, that is the real files with the N45
+  # patches applied. What they drive is the `zeniba_netsvc` interface the
+  # shell now starts. Here it is an adapter over the V1 Python service, so
+  # these runs prove the shell side of the wiring: the boot order, the UI
+  # hooks (link names, joining notes), the offline recovery when the service
+  # fails to start, Stop and Sleep, and the volume attach and detach calls.
+  # The native service itself is the Arm link check and the unit and
+  # integration tests of its leaves; its behaviour on the radio is hardware
+  # evidence.
+  workflowTests = candidate.hostTests.overrideAttrs (old: {
+    name = "check-netnative-shell-workflow";
+    buildPhase =
+      assert pkgs.lib.hasInfix ": > test-log\n" old.buildPhase;
+      assert pkgs.lib.hasInfix "# CI stores this output" old.buildPhase;
+      builtins.replaceStrings
+        [ ": > test-log\n" "# CI stores this output" ]
+        [
+          ''
+            patch -s "$src/zeniba_shell.py" < ${./patches/n45-shell-native-service.patch}
+            patch -s "$src/zeniba_volumes.py" < ${./patches/n45-volumes-attach.patch}
+            ! grep -q 'import _zeniba_net\|zeniba_net_device\|read_trust' "$src/zeniba_shell.py"
+            # The fixtures re-import the shell's modules at each boot from the
+            # frozen set, so the adapter is one of them.
+            sed -i 's/"zeniba_shell")$/"zeniba_shell", "zeniba_netsvc")/' experiment/launcher/test/shellkit.py
+            grep -q '"zeniba_shell", "zeniba_netsvc")' experiment/launcher/test/shellkit.py
+            cat > "$src/zeniba_netsvc.py" <<PY
+            # Adapter: the V1 Python service behind the interface of the
+            # native module zeniba_netsvc. It binds the V1 Settings module
+            # itself, as the native service does with zeniba_wifi.
+            LINK_NAMES = ("off", "joining", "up", "lost", "failed")
+
+
+            def _log(line):
+                # Printed, not written: the fixtures mount their own root.
+                print("netsvc: " + line)
+
+
+            def start(z):
+                _log("start")
+                import _zeniba_net
+                import zeniba_net as zn
+                import zeniba_wifi
+                import zeniba_volumes as zv
+                from zeniba_net_device import Port
+
+                _zeniba_net.init()
+                svc = zn.Service(Port(), z)
+                try:
+                    with open(zv.PUBLIC_ROOT + "/ca.der", "rb") as f:
+                        ca = f.read(4096)
+                except OSError:
+                    ca = None
+                zeniba_wifi.attach(svc, ca)
+                return svc
+
+
+            def attach_volume(fs):
+                _log("attach_volume")
+
+
+            def detach_volume():
+                _log("detach_volume")
+            PY
+            : > test-log
+          ''
+          ''
+            for want in start attach_volume detach_volume; do
+              grep -qx "netsvc: $want" test-log || { echo "FAIL the shell side never called $want"; exit 1; }
+            done
+            echo "ok   zeniba_netsvc start, attach_volume and detach_volume were called" | tee -a test-log
+            # CI stores this output''
+        ]
+        old.buildPhase;
+  });
+
   wifiNativeTests =
     let
       wifiPorts = import ../unix-ports.nix { inherit pkgs reference rust; };
@@ -1813,7 +3160,7 @@ CMAKE
         [ "$status" -eq 0 ]
         ! grep -q '^FAIL ' test-log
         for c in boot_and_profiles start_status_reconnect trial_joins disable_forget_power scan network_time \
-          system_reset pages; do
+          system_reset pages stale_ids stale_scanner stale_scanner_cancel serialization; do
           grep -qx "case_$c: ok" test-log
         done
         tail -n 1 test-log | grep -q '^wifi_native: ok ('
@@ -1831,10 +3178,14 @@ CMAKE
             {
               refusal = "start_status_reconnect";
               reader = "scan";
-              reset = "system_reset";
+              reset = "scan";
               power = "disable_forget_power";
               psave = "system_reset";
               cancel = "system_reset";
+              unlocked = "serialization";
+              stale = "stale_ids";
+              stale_poll = "stale_scanner";
+              stale_cancel = "stale_scanner_cancel";
             }
         )}
         src_c=$src/firmware/runtime/zeniba_wifi_native.c
@@ -1850,6 +3201,9 @@ in
 {
   inherit
     image
+    renamed
+    serviceLink
+    workflowTests
     check
     abiCheck
     crateCheck
@@ -1879,9 +3233,16 @@ in
     netOpsTests
     netLifeTests
     modznetTests
+    serviceRestartTests
+    serviceHostTests
+    serviceWorkflowTests
+    parityTests
     legacyTests
     handoverTests
     radioTests
+    wlanTests
+    socketTests
+    pollTests
     multicastTests
     mdnsPublishTests
     portLockLink

@@ -62,7 +62,7 @@ static znlg_stats_t stats;
 static bool shut_down;
 
 // V1's NetError.
-static MP_DEFINE_CONST_OBJ_TYPE(
+MP_DEFINE_CONST_OBJ_TYPE(
     znlg_type_NetError,
     MP_QSTR_NetError,
     MP_TYPE_FLAG_NONE,

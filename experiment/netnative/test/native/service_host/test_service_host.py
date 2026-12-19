@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: Apache-2.0
+"""N45 production service smoke test on the host.
+
+  micropython test_service_host.py <fixture directory>
+
+Runs on the zeniba-netsvc unix port: the production zeniba_netsvc service
+and its Settings binding (zeniba_wifi), handover and facade, the Rust rules,
+the real network leaves, the pinned lwIP core and the pinned Mbed TLS. Only
+board I/O is replaced by `_nsvctest`: the fake cyw43 driver, the recursive
+port lock, the wire with a DHCP server and DNS responder, the deterministic
+clock and Mbed TLS entropy. The test volume is a RAM FAT holding the saved
+test network in /system/wifi.json and the N36/N40 test CA in /system/ca.der.
+"""
+import sys
+import vfs
+
+import _nsvctest as n
+import _zpvtest as zp
+
+FIXTURES = sys.argv[1]
+ROOT = "/system"
+SSID = "lab-net"
+KEY = "synthetic-key-1"
+WIFI_JSON = b'{"v":1,"selected":"lab-net","networks":[{"ssid":"lab-net","key":"synthetic-key-1"}]}'
+
+LINK_OFF, LINK_JOINING, LINK_UP, LINK_LOST, LINK_FAILED = 0, 1, 2, 3, 4
+PHASE_DOWN, PHASE_STARTING, PHASE_UP = 0, 1, 2
+MODE_STATION = 1
+DHCP_BOUND = 2
+HAS_MAC = 1
+HAS_SSID = 2
+HAS_BSSID = 4
+HAS_RSSI = 16
+HAS_ADDRESS = 32
+HAS_GATEWAY = 64
+HAS_DNS = 128
+HAS_POWER_SAVE = 256
+
+_failed = []
+_count = 0
+
+
+def check(cond, name):
+    global _count
+    _count += 1
+    if not cond:
+        _failed.append(name)
+        print("FAIL " + name)
+
+
+def finish():
+    if _failed or not _count:
+        print("service host workflow: FAILED %d of %d checks" % (len(_failed), _count))
+        sys.exit(1)
+    print("service host workflow: ok (%d checks)" % _count)
+
+
+check(sys.implementation._build == "zeniba-netsvc", "runs on the zeniba-netsvc port")
+
+with open(FIXTURES + "/ca.der", "rb") as f:
+    CA = f.read()
+assert len(CA) > 0
+
+n.init()
+zp.erase()
+vfs.VfsFat.mkfs(zp.dev())
+fs = vfs.VfsFat(zp.dev())
+vfs.mount(fs, ROOT)
+with open(ROOT + "/wifi.json", "wb") as f:
+    f.write(WIFI_JSON)
+with open(ROOT + "/ca.der", "wb") as f:
+    f.write(CA)
+with open(ROOT + "/ca.der", "rb") as f:
+    check(f.read() == CA, "volume holds /system/ca.der from the test CA")
+with open(ROOT + "/wifi.json", "rb") as f:
+    check(f.read() == WIFI_JSON, "volume holds /system/wifi.json")
+
+import zeniba_netsvc as zn  # noqa: E402
+import zeniba_wifi as w  # noqa: E402
+
+# The production service binds its tables for the VM on boot.
+n.vm_start()
+zn.attach_volume(fs)
+check(zp.attached() is True, "attach_volume attached the production profile volume")
+check(n.trust_load() == (0, len(CA)), "production trust reader loads /system/ca.der")
+check(n.running() is False, "service is stopped before start")
+check(zn.LINK_NAMES == ("off", "joining", "up", "lost", "failed"), "published link names")
+
+# The shell's boot read loads /system/wifi.json into the Settings rules before
+# the service starts.
+boot = w.boot_read()
+check(boot["state"] == "ok" and boot["selected"] == SSID, "Settings boot read loaded the saved network")
+
+svc = zn.start(object())
+check(n.running() is True, "zeniba_netsvc.start returned a running service")
+stats = n.stats()
+check(stats[1] == 1 and stats[2] == 0, "start counted once, no shutdown yet")
+check(svc.link == LINK_OFF, "link starts off")
+
+# Production Settings rules load the saved network and configure/join through
+# the service's station adapter.
+check(w.start() is True, "zeniba_wifi.start joins the saved test network")
+drv = n.driver()
+check(drv[0] == 1 and drv[2] == SSID.encode(), "fake radio joined the saved SSID")
+check(drv[3] == 0x00400006, "radio joined with WPA2 mixed PSK")
+check(len(drv) == 8 and drv[4] == len(KEY), "radio received the saved key length")
+check(w.status()["link"] == "joining", "Settings status reports joining before polling")
+
+# Poll the service and advance the fake clock/wire until the DHCP lease is
+# bound, the station machine sees Up and the published snapshot carries it.
+snap = None
+for _ in range(100):
+    n.advance(100)
+    svc.poll()
+    snap = n.published()
+    if svc.link == LINK_UP and snap is not None and snap[13] == PHASE_UP and (snap[2] & HAS_ADDRESS):
+        break
+check(svc.link == LINK_UP, "polled service link reached up")
+check(zn.LINK_NAMES[svc.link] == "up", "Service.link names the connected state")
+check(snap is not None, "service published a link snapshot")
+check(snap[12] == MODE_STATION and snap[13] == PHASE_UP and snap[14] == 0,
+      "published snapshot is station up with no cause")
+check(snap[1] > 1 and snap[0] >= 1, "published epoch and sequence advanced")
+valid = snap[2]
+check((valid & HAS_ADDRESS) and snap[3] == bytes([10, 0, 0, 100]), "published DHCP address is 10.0.0.100")
+check(snap[4] == bytes([255, 255, 255, 0]), "published netmask is /24")
+check((valid & HAS_GATEWAY) and snap[5] == bytes([10, 0, 0, 1]), "published gateway is 10.0.0.1")
+check((valid & HAS_DNS) and snap[6] == bytes([10, 0, 0, 53]), "published DNS server is 10.0.0.53")
+check((valid & HAS_SSID) and snap[7] == SSID.encode(), "published SSID is the saved network")
+check((valid & HAS_MAC) and snap[8] == bytes([0x28, 0xcd, 0xc1, 0, 0, 1]), "published radio MAC")
+check((valid & HAS_BSSID) and snap[9] == bytes([2, 0, 0, 0xaa, 0xbb, 0xcc]), "published AP BSSID")
+check((valid & HAS_RSSI) and snap[10] == -55, "published RSSI")
+check(snap[15] == DHCP_BOUND, "published DHCP state is bound")
+check((valid & HAS_POWER_SAVE) and snap[16] == 0, "published power-save reading")
+
+status = w.status()
+check(status["link"] == "up" and status["ssid"] == SSID and status["ip"] == "10.0.0.100",
+      "zeniba_wifi.status reports the connected address")
+check(status["source"] == "saved" and status["selected"] == SSID and status["target"] is None,
+      "zeniba_wifi.status reports the saved source")
+check(status["settings"] == "ok" and status["rssi"] == -55 and status["transfers"] == 0,
+      "zeniba_wifi.status reports settings, signal and no transfers")
+
+dhcp = n.dhcp()
+check(dhcp[0] >= 1 and dhcp[1] >= 1 and dhcp[2] == 1, "DHCP server saw discover, offer and one ACK")
+
+# Production resolver over lwIP DNS: ask for tls.test, answer from the fake
+# peer and take the service's result.
+check(n.dns_start("tls.test") == 0, "zns_dns_start started the tls.test lookup")
+dns_result = (0, None)
+for _ in range(50):
+    n.advance(100)
+    svc.poll()
+    dns_result = n.dns_poll()
+    if dns_result[0] == 1:
+        break
+check(dns_result == (1, bytes([10, 0, 0, 2])), "resolver returned the tls.test A answer")
+dns = n.dns()
+check(dns[0] >= 1 and dns[1] >= 1 and dns[2] == "tls.test", "DNS responder saw the tls.test query")
+
+rt = n.runtime()
+check(rt[0] > 0, "Mbed TLS entropy hardware poll ran")
+check(rt[2] == 0 and rt[5] == 0, "no live TCP or transfer before shutdown")
+check(rt[3] == 0, "no lwIP lock violation")
+check(rt[4] == 0, "no dropped wire frame")
+
+# Clean shutdown through the production service.
+svc.shutdown()
+check(n.running() is False, "Service.shutdown stopped the service")
+stats = n.stats()
+check(stats[1] == 1 and stats[2] == 1, "zns_stats: starts 1, shutdowns 1")
+check(w.status()["link"] == "off", "Settings status reports off after shutdown")
+down = n.published()
+check(down is not None and down[13] == PHASE_DOWN, "shutdown published the down link")
+check((down[2] & HAS_ADDRESS) == 0 and down[3] == b"\x00\x00\x00\x00", "down snapshot has no address")
+
+rt = n.runtime()
+check(rt[0] > 0, "Mbed TLS entropy poll count retained after shutdown")
+check(rt[1] == 0, "no live Mbed TLS allocation after shutdown")
+check(rt[2] == 0 and rt[5] == 0, "no live TCP or transfer after shutdown")
+check(rt[3] == 0, "no lock violation after shutdown")
+
+zn.detach_volume()
+check(zp.attached() is False, "detach_volume released the profile volume")
+n.vm_end()
+stats = n.stats()
+check(stats[1] == 1 and stats[2] == 1, "vm end does not start or shut down twice")
+
+finish()

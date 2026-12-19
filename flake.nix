@@ -395,9 +395,27 @@
           # Task N14a. The port lock in a patched runtime, linked into an
           # isolated netnative firmware build; no image changes.
           tufty2350-netnative-port-lock-link = netnative.portLockLink;
+          # Task N45. The wired image links the real service, no test double.
+          tufty2350-netnative-service-link = netnative.serviceLink;
+          # Task N45. The candidate fixtures against the patched shell and volume owner.
+          netnative-shell-workflow = netnative.workflowTests;
           # Task N14b. The znet base module and its event batch on an
           # isolated unix port.
           netnative-modznet-tests = netnative.modznetTests;
+          # Task N45. The native service keeps its epoch and sequence across a
+          # stop and start in the same VM.
+          netnative-service-restart-tests = netnative.serviceRestartTests;
+          # Task N45. The production service on the host with the real station
+          # rules, resolver, lwIP and Mbed TLS; only board I/O is substituted.
+          netnative-service-host-tests = netnative.serviceHostTests;
+          # Task N45. The patched shell drives the production service through
+          # Minutely's verified TLS download while the foreground changes;
+          # mutants disabling polling or handover in step() must fail.
+          netnative-service-workflow = netnative.serviceWorkflowTests;
+          # Task N46. The native path compared with the V1 legacy and system
+          # traces, Settings mutants, time beside a transfer, two transfers
+          # and TLS fail-closed cases; undocumented differences fail.
+          netnative-parity = netnative.parityTests;
           # Task N41. The legacy network facade over the real N40 transfer,
           # on an isolated unix port with the V1 modules as the oracle.
           netnative-legacy-tests = netnative.legacyTests;
@@ -409,6 +427,16 @@
           # Task N52. The radio control binding over the real N47 claims, N51
           # mode machine and N26 scan rules, on an isolated unix port.
           netnative-radio-tests = netnative.radioTests;
+          # Task N59. The WLAN aliases of znet over the radio binding, the real
+          # claims and mode machine and the real scan service, on an isolated
+          # unix port.
+          netnative-wlan-tests = netnative.wlanTests;
+          # Task N57. The nonblocking stream and datagram socket objects, with a
+          # model of the service behind them, on an isolated unix port.
+          netnative-socket-tests = netnative.socketTests;
+          # Task N58. The poll ioctl and the poller over those sockets and the same
+          # model, on its own isolated unix port.
+          netnative-poll-tests = netnative.pollTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =

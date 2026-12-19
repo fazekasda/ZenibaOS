@@ -1,0 +1,46 @@
+--- a/zeniba_volumes.py
++++ b/zeniba_volumes.py
+@@ -156,11 +156,23 @@
+     return rp2.Flash(start=PUBLIC_OFFSET - STORAGE_OFFSET, len=PUBLIC_BYTES)
+
+
++def _znet(name, *args):
++    """N45: tells the native network service when the volume under
++    PUBLIC_ROOT comes and goes, so it never reads a volume that is not
++    mounted. Absent in the images without the service."""
++    try:
++        import zeniba_netsvc
++    except ImportError:
++        return
++    getattr(zeniba_netsvc, name)(*args)
++
++
+ def _unmount():
+     """Unmounts whatever is at PUBLIC_ROOT. Only the guarded calls below use
+     it; their finally clause puts the placeholder back."""
+     _s["fs"] = None
+     if _at(PUBLIC_ROOT) is not None:
++        _znet("detach_volume")
+         vfs.umount(PUBLIC_ROOT)
+
+
+@@ -173,6 +185,7 @@
+     if fs is not None:
+         # Not ours: a half-finished mount of a FAT that was never recorded.
+         try:
++            _znet("detach_volume")
+             vfs.umount(PUBLIC_ROOT)
+         except Exception:
+             pass
+@@ -365,9 +378,11 @@
+             kinds[name] = (stored, mode)
+     except BaseException:
+         try:
++            _znet("detach_volume")
+             vfs.umount(PUBLIC_ROOT)
+         except Exception:
+             pass
+         raise
+     _s["fs"] = fs
++    _znet("attach_volume", fs)
+     return kinds

@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The production C entry points of the native network rules. Plan row N45.
+//!
+//! The rules of the other modules in this crate are pure Rust. The native
+//! image reaches them through the `znx_*` functions here, which the C service
+//! (`firmware/runtime/zeniba_net_service.c`) and the Settings binding
+//! (`zeniba_wifi_native.c`) call. Each file forwards and decides nothing.
+//!
+//! Build. The module is behind `--cfg zeniba_net_service`, which only the
+//! native image's runtime library sets (RUSTFLAGS, with `--features vm,net_native`;
+//! the crate manifest and the V1 build stay as they were). Host unit tests of the crate
+//! (`--features net_native`) never see it: its `extern "C"` declarations need
+//! the C side to link. The host checks build the files they use as part of a
+//! small static library instead, next to a test binding (see
+//! `experiment/netnative/test/wifi_native`).
+//!
+//! Locking. Every table lives in a [`sync::Cell`], a spin lock around one
+//! rule object. The binding's own serialization comes first: the Settings
+//! module takes its mutex before it calls a `znx_wifi_*` function, and the
+//! service calls everything else on core 0. The cell is the last line: a
+//! second core that gets in meanwhile waits instead of corrupting a table.
+//! A rules call must never call back into the same cell. The order that
+//! holds is wifi, then station and transfers, then nothing.
+//!
+//! Nothing here allocates, formats an SSID or a key into a log, or panics on
+//! input.
+
+pub mod scan;
+pub mod station;
+pub mod sync;
+pub mod time;
+pub mod wifi;
+pub mod xfer;

@@ -1,0 +1,39 @@
+--- a/zeniba_shell.py
++++ b/zeniba_shell.py
+@@ -785,17 +785,6 @@
+
+     # ---- network (S06) ----
+
+-    def read_trust(self):
+-        try:
+-            st = __import__("os").stat(TRUST_FILE)
+-            if st[6] > TRUST_MAX:
+-                self.log("%s larger than %d bytes; ignored" % (TRUST_FILE, TRUST_MAX))
+-                return None
+-            with open(TRUST_FILE, "rb") as f:
+-                return f.read(TRUST_MAX)
+-        except OSError:
+-            return None
+-
+     def start_network(self):
+         """S06's U01 wiring, after the foreground has started: create the
+         service, attach it with the trust anchor, start the join. Returns
+@@ -809,14 +798,12 @@
+             return
+         self.note("net_start")
+         try:
+-            import _zeniba_net
+-            import zeniba_net as zn
+-            from zeniba_net_device import Port
++            # N45: the native service. It binds itself to zeniba_wifi and
++            # reads the trust anchor itself, on the first verified TLS start.
++            import zeniba_netsvc as zn
+
+-            _zeniba_net.init()
+             self.zn = zn
+-            self.svc = zn.Service(Port(), self.z)
+-            self.wifi.attach(self.svc, self.read_trust())
++            self.svc = zn.start(self.z)
+             joining = self.wifi.start()
+         except Exception as e:  # noqa: BLE001 - offline is a usable state
+             self.svc = None

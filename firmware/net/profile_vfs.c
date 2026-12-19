@@ -213,7 +213,7 @@ static zpv_result_t call(zpv_txn_t *t, mp_obj_t target, qstr method, const char 
 }
 
 // A count returned by readinto or write, or -1 for anything else (None).
-static mp_int_t count_of(mp_obj_t ret) {
+static mp_int_t ret_count(mp_obj_t ret) {
     return mp_obj_is_small_int(ret) ? MP_OBJ_SMALL_INT_VALUE(ret) : -1;
 }
 
@@ -257,7 +257,7 @@ zpv_result_t zpv_read(zpv_txn_t *t, zpv_name_t name, uint8_t *buf, size_t cap, s
         }
         // None (no data without blocking), a negative count or more than
         // was asked for is an I/O failure.
-        mp_int_t n = count_of(ret);
+        mp_int_t n = ret_count(ret);
         if (n < 0 || (size_t)n > want) {
             t->last_errno = MP_EIO;
             return close_after(t, &file, ZPV_EIO);
@@ -298,7 +298,7 @@ zpv_result_t zpv_write(zpv_txn_t *t, zpv_name_t name, const uint8_t *data, size_
     }
     // V1 _write: a count other than len is EIO. V1 also accepts None; here
     // None is EIO, since a FAT file never returns it.
-    mp_int_t n = count_of(ret);
+    mp_int_t n = ret_count(ret);
     if (n < 0 || (size_t)n != len) {
         t->last_errno = MP_EIO;
         return close_after(t, &file, ZPV_EIO);
