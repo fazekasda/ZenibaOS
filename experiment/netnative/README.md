@@ -8,20 +8,40 @@ without any image.
 
 ## What the image is
 
-`nix build .#tufty2350-netnative` builds the V1 candidate image under a
-separate name. The build renames the board string to
-`Pimoroni Tufty 2350 (ZenibaOS netnative)` and the version string to
-`bw-1.29.0-gc-zenibaos-netnative`, and installs the artifacts as
-`zenibaos-netnative.*`. The frozen sources are the candidate's, byte for
-byte: the image is the rename and nothing else until N04 and later rows add
-the native stack. The default package stays the V1 candidate, and the
-experiment stays disabled outside this image.
+`nix build .#tufty2350-netnative` builds the experimental native-networking
+image, not a rename-only V1 build. The Arm image links the production
+native network service: `firmware/runtime/zeniba_net_service.c`, the Rust
+`firmware/src/net/ffi` exports (`znx_*`), the station, resolver, UDP, TCP,
+verified TLS and scan leaves, the legacy network facade, the worker
+handover and the native Settings and time modules. It freezes nine fewer
+Python modules than V1 (82 to 73), keeps the patched shell and volume
+owner, and leaves the default V1 image unchanged. `renamed` is the
+rename-only V1 image, kept for the port lock and isolation checks.
+
+The checks prove separate things. `tufty2350-netnative` and its audit
+check the image identity, the V1 flash layout, V1 digest stability and the
+N06 budget with the native-only reserve. `tufty2350-netnative-service-link`
+reads the ELF to prove every service, facade, handover and `znx_*` symbol
+is defined, no network symbol is undefined, the gated N52, N59, N57 and N58
+bindings stay out and V1 `_zeniba_net` is absent.
+`netnative-shell-workflow` runs the candidate and console fixtures and
+their mutants against the patched shell and volume owner; at this stage its
+`zeniba_netsvc` is a Python adapter backed by the V1 service. It proves the
+shell side only and does not run the native service.
+`netnative-service-restart-tests` runs the production service, modznet and
+Rust station code on the host with stubbed leaves and proves the published
+interface epoch and sequence continue across a restart in one VM; its
+mutant seeds 1, 1 and must fail. Radio, DNS, TLS and clock behaviour on the
+badge still need hardware evidence.
 
 ## Checks
 
 | Command | What it proves |
 | --- | --- |
-| `nix build .#checks.x86_64-linux.tufty2350-netnative` | The image audit: distinct identity, the V1 flash layout on both images, V1 digest stability, the size the rename leaves and the N06 budget report with deltas. |
+| `nix build .#checks.x86_64-linux.tufty2350-netnative` | The image audit: distinct identity, the V1 flash layout on both images, V1 digest stability, the N06 budget report with deltas and the native-only 320 KiB reserve. |
+| `nix build .#checks.x86_64-linux.tufty2350-netnative-service-link` | The wired image ELF: the production service, facade, handover and `znx_*` symbols are defined, no network symbol is undefined, the gated N52, N59, N57 and N58 bindings stay out, and V1 `_zeniba_net` is absent. |
+| `nix build .#checks.x86_64-linux.netnative-shell-workflow` | The candidate and console fixtures against the patched shell and volume owner, with their mutants. The `zeniba_netsvc` there is a Python adapter backed by the V1 service, so this proves the shell side only. |
+| `nix build .#checks.x86_64-linux.netnative-service-restart-tests` | The production service, modznet and Rust station machine on the host with stubbed leaves: a stop and start in one VM publishes a strictly newer interface epoch and sequence, and a mutant seeded at 1, 1 fails. |
 | `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
 | `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, the N01 and N02 replays of V1 traces pass, and each mutant fails as expected. |
@@ -35,6 +55,7 @@ experiment stays disabled outside this image.
 | `nix build .#checks.x86_64-linux.netnative-trust-tests` | The N34 trust anchor reader, `firmware/net/trust.c`: the fixture `test/trust/trust.py` passes on the `nettrust` unix port. |
 | `nix build .#checks.x86_64-linux.netnative-dhcp-tests` | The N50 AP-only DHCP server, [`patches/n50-ap-dhcp-server.patch`](patches/n50-ap-dhcp-server.patch) on the pinned netutils server and lwIP core: bind failure, AP scope, option selection, lease reuse, saturation, identifier redaction, deinit, malformed input and four lwIP DHCP clients, plus a differential against the stock server, an Arm compile and mutants. No image applies the patch. See [`test/dhcp/README.md`](test/dhcp/README.md). |
 | `nix build .#checks.x86_64-linux.netnative-socket-tests` | The N57 socket objects `firmware/runtime/znet_socket.c`: nonblocking stream and datagram sockets, address methods, partial I/O, EOF, multicast, accepted ownership and the error table, over a model of the service on a unix port with ASan and UBSan, plus 22 mutants. The model is checked against the service headers, not the transport code. Target admission stays gated. See [`test/native/socket`](test/native/socket). |
+| `nix build .#checks.x86_64-linux.netnative-poll-tests` | The N58 poll ioctl and poller `firmware/runtime/znet_poll.c` over those sockets: object-valued results, masks, zero-time passes, error and hangup, no writable spin, refusal of every blocking wait, stale handles and lifecycle, on a unix port with ASan and UBSan, the vendor `select.poll` run over the same sockets for the same answers, and 21 mutants. The service model answers `poll()` from the readiness contract in `znet_socket.h`; the transport rows are not run. See [`test/native/poll`](test/native/poll). |
 
 The image audit (`audit.py`) compares this image with the V1 candidate it
 derives from, without rewriting either image:

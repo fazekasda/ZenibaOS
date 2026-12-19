@@ -57,7 +57,7 @@ exe=$work/mp/ports/unix/build-$variant/micropython
 runtime_copy() { # directory
   rm -rf "$1"
   mkdir -p "$1"
-  cp "$runtime"/znet_socket.[ch] "$runtime"/zeniba_ipc_py.h "$root/firmware/net/net_abi.h" "$1/"
+  cp "$runtime"/znet_socket.[ch] "$runtime"/znet_poll.[ch] "$runtime"/zeniba_ipc_py.h "$root/firmware/net/net_abi.h" "$1/"
   chmod -R u+w "$1"
 }
 

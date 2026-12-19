@@ -4,8 +4,8 @@
 // `_znet_socket` module: the object layer of the managed `socket` module of
 // docs/network-design.md "MicroPython compatibility". This file binds no
 // resolver seam and installs nothing in a guest's module cache; N60 resolves
-// `socket` to this module, N58 adds the poll ioctl and N52 owns the radio
-// bindings. Nothing here is in the default image.
+// `socket` to this module, N58 (znet_poll.c) adds the poll ioctl and the
+// poller, and N52 owns the radio bindings. Nothing here is in the default image.
 //
 // Guest API (AF_INET only; IPv6 is outside the first public socket API):
 //
@@ -108,6 +108,27 @@
 //    is released (zn_mcast_release). STALE is not an error. After
 //    owner_stopped() and shutdown() every resource of the owner, or of
 //    all, is gone the same way and no guest object is touched.
+//  - poll() answers what a call would do now, as a level and without a
+//    side effect: it moves no data, clears no error and starts no work, and
+//    it never blocks. It sets, over ZNSK_READY_*:
+//      IN   a read would not raise EAGAIN because something can be taken:
+//           stream bytes, EOF, a queued connection (listener), a datagram
+//           (empty ones included), or a terminal error or an ended
+//           resource that the read would report. Nothing else: a new,
+//           connecting or failed-to-connect stream is not readable.
+//      OUT  a send would take at least one byte, or one datagram, now.
+//           Never for a listener, a stream that is new, connecting, failed
+//           or ended, a stream whose window or buffer is full, or a
+//           datagram socket without a link. Set again only when capacity
+//           returns or the connect completes.
+//      ERR  an error is pending (what SO_ERROR would read: a failed
+//           connect, a reset, a timeout) or the resource ended with its
+//           interface epoch. The read of SO_ERROR clears the pending part.
+//      HUP  the stream is finished by an error or by its interface epoch.
+//           The peer's FIN alone is IN (EOF), not HUP.
+//    A resource that does not exist (stale identity) is -ZNSK_E_BADF; no
+//    other error is allowed. The object layer maps BADF to POLLNVAL, and a
+//    value with any other bit, or any other error, is a service defect.
 //  - An address change or a link down ends the resources of the old
 //    interface epoch (zn_udp_interface, zn_tcp_listen_interface,
 //    zn_mcast_interface, N56 release_old_interface). Their calls then fail
@@ -153,6 +174,16 @@
 // Kinds of socket.
 #define ZNSK_STREAM 1u
 #define ZNSK_DGRAM  2u
+
+// Readiness bits of the service's poll(). They are the values of
+// MP_STREAM_POLL_RD, _WR, _ERR, _HUP and _NVAL, which znet_poll.c checks.
+// NVAL is made by the object layer and a service never returns it.
+#define ZNSK_READY_IN   0x01u
+#define ZNSK_READY_OUT  0x04u
+#define ZNSK_READY_ERR  0x08u
+#define ZNSK_READY_HUP  0x10u
+#define ZNSK_READY_NVAL 0x20u
+#define ZNSK_READY_MASK (ZNSK_READY_IN | ZNSK_READY_OUT | ZNSK_READY_ERR | ZNSK_READY_HUP)
 
 // Options of the service's option(). Addresses are 32-bit numbers with the
 // first octet most significant.
@@ -231,6 +262,10 @@ typedef struct {
     int32_t (*name)(void *ctx, const zn_identity_t *id, bool peer, znsk_addr_t *out);
     // ZNSK_OPT_*. -ZNSK_E_OPNOTSUPP for an option the kind does not have.
     int32_t (*option)(void *ctx, const zn_identity_t *id, uint8_t option, uint32_t a, uint32_t b);
+    // Readiness, see the duties above: 0 with ZNSK_READY_* bits in *ready,
+    // or -ZNSK_E_BADF for an identity that names no live resource. One
+    // short, nonblocking call per question, never a wait or a retry.
+    int32_t (*poll)(void *ctx, const zn_identity_t *id, uint32_t *ready);
     // Reads and clears the pending error: 0 or -ZNSK_E_*.
     int32_t (*take_error)(void *ctx, const zn_identity_t *id);
     // The instance stopped: free every resource it owns, silently.
@@ -274,10 +309,18 @@ typedef struct {
 
 znsk_stats_t znsk_stats(void);
 
-// For N58: the identity of a socket object, false for any other object or a
-// closed socket. Include py/obj.h first.
+// The identity of a socket object, false for any other object or a closed
+// socket. Include py/obj.h first.
 #ifdef MP_OBJ_NULL
 bool znsk_identity(mp_obj_t obj, zn_identity_t *out);
+
+// The readiness of a socket object, for N58's poll ioctl: 0 with
+// ZNSK_READY_* bits in *ready, or the port's errno number. A closed socket,
+// a resource the service no longer knows and an unbound service are 0 with
+// ZNSK_READY_NVAL alone. A call from another instance than the owner is
+// EBADF, as for every other call, and a service defect is EIO (counted in
+// bad_result). Asks the service once and never raises.
+int znsk_ready(mp_obj_t obj, uint32_t *ready);
 #endif
 
 #endif // ZENIBA_ZNET_SOCKET_H

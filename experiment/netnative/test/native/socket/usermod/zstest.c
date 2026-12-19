@@ -38,6 +38,7 @@
 
 #include "net_abi.h"
 #include "zeniba_ipc_py.h"
+#include "znet_poll.h"
 #include "znet_socket.h"
 
 #define MAX_RES 8u
@@ -54,11 +55,11 @@
 enum { ST_NEW, ST_LISTEN, ST_CONNECTING, ST_CONNECTED, ST_ENDED };
 enum {
     OP_OPEN, OP_CLOSE, OP_BIND, OP_LISTEN, OP_ACCEPT, OP_CONNECT, OP_SEND, OP_RECV, OP_SENDTO, OP_RECVFROM,
-    OP_NAME, OP_OPTION, OP_TAKE_ERROR, OP_OWNER_STOPPED, OP_SHUTDOWN, OP_COUNT
+    OP_NAME, OP_OPTION, OP_TAKE_ERROR, OP_OWNER_STOPPED, OP_SHUTDOWN, OP_POLL, OP_COUNT
 };
 static const char *const op_names[OP_COUNT] = {
     "open", "close", "bind", "listen", "accept", "connect", "send", "recv", "sendto", "recvfrom",
-    "name", "option", "take_error", "owner_stopped", "shutdown",
+    "name", "option", "take_error", "owner_stopped", "shutdown", "poll",
 };
 
 typedef struct {
@@ -140,6 +141,8 @@ static struct {
     int32_t value;
 } force_state;
 static bool alloc_armed;
+static bool force_ready_armed;
+static uint32_t force_ready_bits;
 static bool open_owner_set;
 static uint8_t open_owner_slot;
 static uint32_t open_owner_gen;
@@ -810,6 +813,61 @@ static int32_t svc_option(void *ctx, const zn_identity_t *id, uint8_t option, ui
     }
 }
 
+// Readiness by the contract of znet_socket.h: what a call would do now,
+// without a side effect. Written from that text, not from any transport row.
+static int32_t svc_poll(void *ctx, const zn_identity_t *id, uint32_t *ready) {
+    (void)ctx;
+    FORCE(OP_POLL);
+    res_t *r = find(id);
+    if (r == NULL) {
+        return -ZNSK_E_BADF;
+    }
+    if (force_ready_armed) {
+        force_ready_armed = false;
+        *ready = force_ready_bits;
+        return 0;
+    }
+    uint32_t f = 0;
+    if (r->kind == ZNSK_DGRAM) {
+        if (r->state == ST_ENDED) {
+            f = ZNSK_READY_IN | ZNSK_READY_ERR;
+        } else {
+            f |= r->count > 0 ? ZNSK_READY_IN : 0;
+            f |= link_up ? ZNSK_READY_OUT : 0;
+        }
+        *ready = f;
+        return 0;
+    }
+    switch (r->state) {
+        case ST_ENDED:
+            f = ZNSK_READY_IN | ZNSK_READY_ERR | ZNSK_READY_HUP;
+            break;
+        case ST_NEW:
+            f = r->pending_err != 0 ? ZNSK_READY_ERR | ZNSK_READY_HUP : 0;
+            break;
+        case ST_LISTEN:
+            f = r->npending > 0 ? ZNSK_READY_IN : 0;
+            break;
+        case ST_CONNECTING:
+            break;
+        default: // ST_CONNECTED
+            if (r->rx_len > 0 || r->fin) {
+                f |= ZNSK_READY_IN;
+            }
+            if (r->err != 0) {
+                f |= ZNSK_READY_IN | ZNSK_READY_HUP;
+            } else if (r->window > 0 && r->tx_len < TX_CAP) {
+                f |= ZNSK_READY_OUT;
+            }
+            if (r->pending_err != 0) {
+                f |= ZNSK_READY_ERR;
+            }
+            break;
+    }
+    *ready = f;
+    return 0;
+}
+
 static int32_t svc_take_error(void *ctx, const zn_identity_t *id) {
     (void)ctx;
     FORCE(OP_TAKE_ERROR);
@@ -853,6 +911,7 @@ static const znsk_service_t fake_service = {
     .recvfrom = svc_recvfrom,
     .name = svc_name,
     .option = svc_option,
+    .poll = svc_poll,
     .take_error = svc_take_error,
     .owner_stopped = svc_owner_stopped,
     .shutdown = svc_shutdown,
@@ -895,10 +954,12 @@ static mp_obj_t zs_reset(void) {
     memset(calls, 0, sizeof(calls));
     force_state.armed = false;
     alloc_armed = false;
+    force_ready_armed = false;
     child_owner_set = false;
     open_owner_set = false;
     inst_set = false;
     znsk_reset();
+    znpl_reset();
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zs_reset_obj, zs_reset);
@@ -1186,6 +1247,22 @@ static mp_obj_t zs_force(mp_obj_t op, mp_obj_t value) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(zs_force_obj, zs_force);
 
+// The next poll() returns 0 with these bits, whatever the resource is.
+static mp_obj_t zs_force_ready(mp_obj_t bits) {
+    force_ready_armed = true;
+    force_ready_bits = (uint32_t)mp_obj_get_int(bits);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zs_force_ready_obj, zs_force_ready);
+
+// (poll passes, waits rejected) of znet_poll.c.
+static mp_obj_t zs_poll_stats(void) {
+    znpl_stats_t s = znpl_stats();
+    mp_obj_t items[2] = { mp_obj_new_int_from_uint(s.polls), mp_obj_new_int_from_uint(s.rejected) };
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zs_poll_stats_obj, zs_poll_stats);
+
 static mp_obj_t zs_alloc_fail(void) {
     alloc_armed = true;
     return mp_const_none;
@@ -1258,6 +1335,8 @@ static const mp_rom_map_elem_t zs_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_has_members), MP_ROM_PTR(&zs_has_members_obj) },
     { MP_ROM_QSTR(MP_QSTR_force), MP_ROM_PTR(&zs_force_obj) },
     { MP_ROM_QSTR(MP_QSTR_alloc_fail), MP_ROM_PTR(&zs_alloc_fail_obj) },
+    { MP_ROM_QSTR(MP_QSTR_force_ready), MP_ROM_PTR(&zs_force_ready_obj) },
+    { MP_ROM_QSTR(MP_QSTR_poll_stats), MP_ROM_PTR(&zs_poll_stats_obj) },
     { MP_ROM_QSTR(MP_QSTR_child_owner), MP_ROM_PTR(&zs_child_owner_obj) },
     { MP_ROM_QSTR(MP_QSTR_open_owner), MP_ROM_PTR(&zs_open_owner_obj) },
     { MP_ROM_QSTR(MP_QSTR_info), MP_ROM_PTR(&zs_info_obj) },
