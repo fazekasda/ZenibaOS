@@ -392,6 +392,10 @@
           # Task N14a. The port lock in a patched runtime, linked into an
           # isolated netnative firmware build; no image changes.
           tufty2350-netnative-port-lock-link = netnative.portLockLink;
+          # Task N45. The wired image links the real service, no test double.
+          tufty2350-netnative-service-link = netnative.serviceLink;
+          # Task N45. The candidate fixtures against the patched shell and volume owner.
+          netnative-shell-workflow = netnative.workflowTests;
           # Task N14b. The znet base module and its event batch on an
           # isolated unix port.
           netnative-modznet-tests = netnative.modznetTests;

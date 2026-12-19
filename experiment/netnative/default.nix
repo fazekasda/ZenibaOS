@@ -208,7 +208,10 @@ let
   runtimeLib = cand.passthru.runtimeLib;
   rustTarget = cand.passthru.rustTarget;
 
-  image = cand.overrideAttrs (old: {
+  # The V1 candidate under the netnative name (N03). The port lock link check
+  # (N14a) and the isolation checks start from it; `image` below is the image
+  # N45 wires.
+  renamed = cand.overrideAttrs (old: {
     pname = "tufty2350-zeniba-netnative";
     MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-netnative";
     MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-netnative";
@@ -233,6 +236,194 @@ let
         old.installPhase;
     meta = old.meta // {
       description = "The V1 candidate renamed for the native networking experiment (N03); no netnative code frozen yet";
+    };
+  });
+
+  # ---- N45: the wired image -------------------------------------------------
+
+  # The runtime library with the production exports of the native rules
+  # (firmware/src/net/ffi): the same crate and target, built with the opt-in
+  # net_native feature and --cfg zeniba_net_service, and with the znx_ symbols
+  # kept next to the zeniba_sv_ ones. The V1 library is untouched, so the
+  # default image and its derivation do not move. `cargo rustc` passes the cfg
+  # to the crate only and leaves the profile alone.
+  netRuntimeLib = runtimeLib.overrideAttrs (old: {
+    pname = "zenibaos-runtime-net-${rustTarget}";
+    src = fs.toSource {
+      root = ../../firmware;
+      fileset = fs.unions [
+        ../../firmware/Cargo.toml
+        ../../firmware/Cargo.lock
+        ../../firmware/src
+      ];
+    };
+    buildPhase =
+      assert pkgs.lib.hasInfix "cargo build --frozen --release --features vm --target ${rustTarget} --target-dir \"$TMPDIR/target\"\n" old.buildPhase;
+      assert pkgs.lib.hasInfix "$3 ~ /^zeniba_sv_/" old.buildPhase;
+      builtins.replaceStrings
+        [
+          "cargo build --frozen --release --features vm --target ${rustTarget} --target-dir \"$TMPDIR/target\"\n"
+          "$3 ~ /^zeniba_sv_/"
+        ]
+        [
+          "cargo rustc --frozen --release --lib --features vm,net_native --target ${rustTarget} --target-dir \"$TMPDIR/target\" -- --cfg zeniba_net_service\n"
+          "$3 ~ /^(zeniba_sv_|znx_)/"
+        ]
+        old.buildPhase;
+  });
+
+  # The runtime directory of the wired image and the leaves it links, side by
+  # side because the runtime sources reach the leaves as ../net/. The N13,
+  # N14a and N45 patches apply to the runtime copy; the C modules of the
+  # service join the user module. The N52 binding (znet_radio.c) is not in
+  # it: N45 enables no radio claim, and ZNET_WITH_RADIO stays off.
+  netRuntime =
+    pkgs.runCommand "netnative-n45-runtime"
+      {
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ../../firmware/runtime
+            ./patches/n13-runtime-net-life.patch
+            ./patches/n14a-runtime-port-lock.patch
+            ./patches/n45-runtime-service.patch
+          ];
+        };
+        nativeBuildInputs = [ pkgs.patch ];
+      }
+      ''
+        mkdir -p "$out/runtime" "$out/net"
+        cp -r "$src/firmware/runtime/." "$out/runtime/"
+        cp -r "$src/firmware/net/." "$out/net/"
+        chmod -R u+w "$out"
+        rm -rf "$out/runtime/tests"
+        cp "$src/firmware/net/net_abi.h" "$out/runtime/"
+        for p in n13-runtime-net-life n14a-runtime-port-lock n45-runtime-service; do
+          (cd "$out/runtime" && patch -s -p3 --no-backup-if-mismatch < "$src/experiment/netnative/patches/$p.patch")
+        done
+        grep -q 'zns_vm_start();' "$out/runtime/zeniba_runtime.c"
+        grep -q 'zns_vm_end();' "$out/runtime/zeniba_runtime.c"
+        test "$(grep -c 'znlg_owner_stopped(' "$out/runtime/zeniba_runtime.c")" -eq 2
+        test "$(grep -c '^    znb_reset();' "$out/runtime/zeniba_runtime.c")" -ge 2
+        cat >> "$out/runtime/micropython.cmake" <<'CMAKE'
+
+# ZenibaOS N45: the native network service.
+target_sources(usermod_zeniba INTERFACE
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_ops.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_life.c
+    ''${CMAKE_CURRENT_LIST_DIR}/modznet.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_legacy.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_handover.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_wifi_native.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_service.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/station.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/ipconfig.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/resolver.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/udp.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/time_query.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/scan.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/scan_service.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/tcp_connect.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/tcp_rx.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/tcp_tx.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/tcp_close.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/tls_bio.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/tls_client.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/trust.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/profile_vfs.c
+)
+target_include_directories(usermod_zeniba INTERFACE
+    ''${CMAKE_CURRENT_LIST_DIR}/../net
+    ''${MICROPY_DIR}/lib/cyw43-driver/src)
+# zeniba_wifi and the facade of the apps raise one NetError.
+target_compile_definitions(usermod_zeniba INTERFACE ZWN_NETERROR_FROM_LEGACY)
+CMAKE
+      '';
+
+  # The frozen modules the native service replaces. The shell patch and the
+  # volume patch are the only edits to the ones that stay.
+  replacedFrozen = [
+    "zeniba_net.py"
+    "zeniba_net_device.py"
+    "zeniba_netapi.py"
+    "zeniba_wifi.py"
+    "zeniba_wifiscan.py"
+    # Lab drivers of the V1 service that the candidate also freezes. Nothing
+    # imports them; they cannot run without the service they drive.
+    "zeniba_p08.py"
+    "zeniba_s02.py"
+    "zeniba_net_cases.py"
+    "zeniba_net_experiment.py"
+  ];
+
+  image = renamed.overrideAttrs (old: {
+    passthru = old.passthru // {
+      inherit netRuntime netRuntimeLib renamed;
+    };
+    postUnpack = old.postUnpack + ''
+
+      # ZenibaOS N45: the native network service replaces the V1 Python
+      # service in this image only.
+      #
+      # The runtime include and the Rust library name the wired copies.
+      inc=$(grep -o 'include(/nix/store/[^)]*/micropython.cmake)' $board/usermodules.cmake \
+        | while read -r l; do d=''${l#include(}; d=''${d%/micropython.cmake)}; \
+            if [ -e "$d/zeniba_runtime.c" ]; then echo "$l"; fi; done)
+      test "$(printf '%s\n' "$inc" | grep -c .)" -eq 1
+      substituteInPlace $board/usermodules.cmake --replace-fail "$inc" \
+        "include(${netRuntime}/runtime/micropython.cmake)"
+      substituteInPlace $board/usermodules.cmake --replace-fail \
+        'set(ZENIBA_RUST_LIB ${runtimeLib}/lib/libzenibaos.a)' \
+        'set(ZENIBA_RUST_LIB ${netRuntimeLib}/lib/libzenibaos.a)'
+      grep -qF 'set(ZENIBA_RUST_LIB ${netRuntimeLib}/lib/libzenibaos.a)' $board/usermodules.cmake
+      ! grep -qF '${runtimeLib}' $board/usermodules.cmake
+
+      # The V1 C module _zeniba_net (DNS and scan) goes: the native scan.c
+      # defines the same zn_scan_ symbols, and nothing else imports it.
+      v1=$(grep -o 'include(/nix/store/[^)]*/micropython.cmake)' $board/usermodules.cmake \
+        | while read -r l; do d=''${l#include(}; d=''${d%/micropython.cmake)}; \
+            if [ -e "$d/modzeniba_net.c" ]; then echo "$l"; fi; done)
+      test "$(printf '%s\n' "$v1" | grep -c .)" -eq 1
+      grep -vF "$v1" $board/usermodules.cmake > usermodules.new
+      cat usermodules.new > $board/usermodules.cmake
+      ! grep -q 'modzeniba_net' $board/usermodules.cmake
+      rm usermodules.new
+
+      # lwIP learns to flush its DNS table for a change of interface epoch
+      # (N23); resolver.c calls it.
+      dns=$(find . -path '*lwip/src/core/dns.c' | head -1)
+      test -n "$dns"
+      lwip=$(dirname $(dirname $(dirname "$dns")))
+      patch -s -p1 -d "$lwip" < ${./patches/lwip-dns-flush.patch}
+      grep -q 'dns_flush_all' "$dns"
+
+      # The Python orchestration the native service replaces.
+      for m in ${pkgs.lib.concatStringsSep " " replacedFrozen}; do
+        if [ "$m" = zeniba_net_device.py ]; then rm -f tufty2350/modules/zeniba/$m; continue; fi
+        test -f tufty2350/modules/zeniba/$m
+        rm tufty2350/modules/zeniba/$m
+      done
+      # What stays: the shell starts the service by name and the volume
+      # owner tells it when /system comes and goes.
+      patch -s tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/n45-shell-native-service.patch}
+      patch -s tufty2350/modules/zeniba/zeniba_volumes.py < ${./patches/n45-volumes-attach.patch}
+      # Nothing that stays imports what went. Apps import zeniba_net, which
+      # the worker handover (N44) gives them; the module imports above are
+      # the ones that reach the V1 service. zeniba_wifi and zeniba_wifiscan are
+      # native modules of the same name now.
+      for m in ${pkgs.lib.concatStringsSep " " (builtins.filter (m: !(builtins.elem m [ "zeniba_net.py" "zeniba_wifi.py" "zeniba_wifiscan.py" ])) replacedFrozen)}; do
+        if grep -rqE "^[[:space:]]*(import|from) ''${m%.py}( |$)" tufty2350/modules; then
+          echo "$m is still imported:"; grep -rnE "^[[:space:]]*(import|from) ''${m%.py}( |$)" tufty2350/modules; false
+        fi
+      done
+      grep -q 'import zeniba_netsvc as zn' tufty2350/modules/zeniba/zeniba_shell.py
+      grep -q 'def _znet(' tufty2350/modules/zeniba/zeniba_volumes.py
+      if grep -rn '_zeniba_net\|zeniba_net_device\|import zeniba_net as' tufty2350/modules/zeniba; then echo 'a frozen module still reaches the V1 service'; false; fi
+    '';
+    installPhase = builtins.replaceStrings [ "${runtimeLib}" ] [ "${netRuntimeLib}" ] old.installPhase;
+    meta = old.meta // {
+      description = "The V1 candidate with the native network service wired in (N45); an experimental image, never the default";
     };
   });
 
@@ -279,11 +470,11 @@ let
 
         # The archive the image carries is the runtime build for the target.
         test -f "$nn/$lib"
-        cmp "$nn/$lib" ${runtimeLib}/lib/libzenibaos.a
+        cmp "$nn/$lib" ${netRuntimeLib}/lib/libzenibaos.a
         say "ok   image carries $lib, byte-identical to the ${rustTarget} runtime build"
 
         # Every symbol the runtime exports is defined in the archive.
-        exports=${runtimeLib}/share/zenibaos/exports
+        exports=${netRuntimeLib}/share/zenibaos/exports
         arm-none-eabi-nm -g --defined-only "$nn/$lib" | awk '{print $3}' | sort -u > defined
         missing=$(comm -23 <(sort "$exports") defined)
         test -z "$missing"
@@ -1654,7 +1845,7 @@ CMAKE
 
   # The netnative firmware built from portLockRuntime. Never installed or
   # exported: only portLockLink reads it.
-  portLockImage = image.overrideAttrs (old: {
+  portLockImage = renamed.overrideAttrs (old: {
     pname = "tufty2350-zeniba-netnative-n14a-link";
     postUnpack = old.postUnpack + ''
 
@@ -1711,7 +1902,7 @@ CMAKE
         if grep -qE " U (zno|znl|znlg|znh|znb|znet|znr)_" syms; then say "FAIL undefined network symbol"; exit 1; fi
         say "ok   no undefined zno_, znl_, znlg_, znh_, znb_, znet_ or znr_ symbol"
         # The default netnative image carries none of it.
-        arm-none-eabi-nm ${image}/zenibaos-netnative.elf > base
+        arm-none-eabi-nm ${renamed}/zenibaos-netnative.elf > base
         if grep -qE " (zno|znl|znlg|znh|znb|znet|znr)_" base; then say "FAIL default image has network symbols"; exit 1; fi
         say "ok   default netnative image has no zno_, znl_, znlg_, znh_, znb_, znet_ or znr_ symbol"
         # N52: znet_radio.c is compiled with the board flags, but nothing
@@ -1729,6 +1920,151 @@ CMAKE
   # the real pages of experiment/setup. The source checks cover what a host
   # test cannot: no module of the binding writes a clock, and the binding
   # holds no key reader.
+  # N45: the wired image links the real service. Every symbol below is a
+  # definition in the ELF, so the link resolved the production bindings and
+  # not a test double; no network symbol is undefined; what other rows own
+  # (the radio claim binding N52, the access point and listeners N50 and N57,
+  # the bounded step runner) is not in; and the V1 candidate, from which the
+  # image derives, has none of it.
+  serviceLink =
+    pkgs.runCommand "check-netnative-service-link"
+      {
+        nativeBuildInputs = [
+          pkgs.gcc-arm-embedded
+          pkgs.binutils
+        ];
+      }
+      ''
+        say() { echo "$@" | tee -a test-log; }
+        elf=${image}/zenibaos-netnative.elf
+        test -f "$elf"
+        arm-none-eabi-nm "$elf" > syms
+        arm-none-eabi-nm ${cand}/zenibaos-v1-candidate.elf > v1syms
+        # The production rules (Rust, firmware/src/net/ffi).
+        for f in znx_station_reset znx_station_step znx_station_link znx_station_fill \
+                 znx_xfer_open znx_xfer_poll znx_xfer_interrupt znx_xfer_reset znx_xfer_shutdown \
+                 znx_xfer_owner_stopped znx_time_query znx_time_poll znx_scan_request \
+                 znx_wifi_attach znx_wifi_save znx_wifi_start znx_wifi_join_network znx_wifi_reconnect; do
+          grep -qE " [Tt] $f\$" syms || { say "FAIL $f (production rules) not defined"; exit 1; }
+        done
+        say "ok   production rules defined: znx_station_, znx_xfer_, znx_time_, znx_scan_, znx_wifi_"
+        # The service and the bindings it calls.
+        for f in zns_vm_start zns_vm_end zns_dns_start zns_connect zns_tls_start zns_handshake \
+                 zns_alive zns_notify zns_utc_year zwn_init zwn_attach zwn_reset zwn_port_lock \
+                 znlg_bind znlg_notify znlg_owner_stopped znlg_shutdown znh_step znh_service_started \
+                 znh_service_stopped znb_publish znb_reset znl_stop_slot zno_port_lock \
+                 zn_station_run zn_station_observe zn_resolver_start zn_resolver_epoch zn_time_step \
+                 zn_scansvc_step zn_tcp_connect_start zn_tcp_rx_adopt zn_tcp_close_stream \
+                 zn_tls_client_start zt_load zpv_attach zpv_detach dns_flush_all; do
+          grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined"; exit 1; }
+        done
+        say "ok   service, bindings, leaves and the lwIP DNS flush defined"
+        grep -qE " R zeniba_netsvc_module\$" syms || { say "FAIL zeniba_netsvc_module missing"; exit 1; }
+        grep -qE " R (zeniba_wifi_module|znet_module)\$" syms || { say "FAIL native modules missing"; exit 1; }
+        say "ok   zeniba_netsvc, zeniba_wifi and znet modules linked"
+        if grep -qE " U (zn|zno|znl|znlg|znh|znb|znx|zns|zwn|zt|zpv)_" syms; then
+          say "FAIL undefined network symbol"; exit 1
+        fi
+        say "ok   no undefined network symbol"
+        # Other rows' scope stays out.
+        if grep -qE " [TtRrDdBb] (znr_|zn_ap_|zn_multicast_|zn_tcp_listen_|zn_queue_|zn_step_)" syms; then
+          say "FAIL a symbol of another row is linked"; exit 1
+        fi
+        say "ok   no radio claim (N52), access point, listener, multicast or step runner symbol"
+        # The V1 Python service is gone: its module and its scan.
+        if arm-none-eabi-strings -n 6 "$elf" | grep -qx '_zeniba_net'; then
+          say "FAIL the V1 _zeniba_net module is registered"; exit 1
+        fi
+        say "ok   V1 _zeniba_net module not registered"
+        # One definition of each scan function.
+        test "$(grep -cE " [Tt] zn_scan_start\$" syms)" -eq 1
+        say "ok   one zn_scan_start"
+        # V1 isolation.
+        if grep -qE " (znx|zns|zwn|znlg|znh|znb|znl|zno)_" v1syms; then
+          say "FAIL the V1 candidate has native network symbols"; exit 1
+        fi
+        say "ok   the V1 candidate has no native network symbol"
+        say "netnative service link: ok"
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
+
+  # N45: the candidate's host fixtures run against the shell and the volume
+  # owner the wired image freezes, that is the real files with the N45
+  # patches applied. What they drive is the `zeniba_netsvc` interface the
+  # shell now starts. Here it is an adapter over the V1 Python service, so
+  # these runs prove the shell side of the wiring: the boot order, the UI
+  # hooks (link names, joining notes), the offline recovery when the service
+  # fails to start, Stop and Sleep, and the volume attach and detach calls.
+  # The native service itself is the Arm link check and the unit and
+  # integration tests of its leaves; its behaviour on the radio is hardware
+  # evidence.
+  workflowTests = candidate.hostTests.overrideAttrs (old: {
+    name = "check-netnative-shell-workflow";
+    buildPhase =
+      assert pkgs.lib.hasInfix ": > test-log\n" old.buildPhase;
+      assert pkgs.lib.hasInfix "# CI stores this output" old.buildPhase;
+      builtins.replaceStrings
+        [ ": > test-log\n" "# CI stores this output" ]
+        [
+          ''
+            patch -s "$src/zeniba_shell.py" < ${./patches/n45-shell-native-service.patch}
+            patch -s "$src/zeniba_volumes.py" < ${./patches/n45-volumes-attach.patch}
+            ! grep -q 'import _zeniba_net\|zeniba_net_device\|read_trust' "$src/zeniba_shell.py"
+            # The fixtures re-import the shell's modules at each boot from the
+            # frozen set, so the adapter is one of them.
+            sed -i 's/"zeniba_shell")$/"zeniba_shell", "zeniba_netsvc")/' experiment/launcher/test/shellkit.py
+            grep -q '"zeniba_shell", "zeniba_netsvc")' experiment/launcher/test/shellkit.py
+            cat > "$src/zeniba_netsvc.py" <<PY
+            # Adapter: the V1 Python service behind the interface of the
+            # native module zeniba_netsvc. It binds the V1 Settings module
+            # itself, as the native service does with zeniba_wifi.
+            LINK_NAMES = ("off", "joining", "up", "lost", "failed")
+
+
+            def _log(line):
+                # Printed, not written: the fixtures mount their own root.
+                print("netsvc: " + line)
+
+
+            def start(z):
+                _log("start")
+                import _zeniba_net
+                import zeniba_net as zn
+                import zeniba_wifi
+                import zeniba_volumes as zv
+                from zeniba_net_device import Port
+
+                _zeniba_net.init()
+                svc = zn.Service(Port(), z)
+                try:
+                    with open(zv.PUBLIC_ROOT + "/ca.der", "rb") as f:
+                        ca = f.read(4096)
+                except OSError:
+                    ca = None
+                zeniba_wifi.attach(svc, ca)
+                return svc
+
+
+            def attach_volume(fs):
+                _log("attach_volume")
+
+
+            def detach_volume():
+                _log("detach_volume")
+            PY
+            : > test-log
+          ''
+          ''
+            for want in start attach_volume detach_volume; do
+              grep -qx "netsvc: $want" test-log || { echo "FAIL the shell side never called $want"; exit 1; }
+            done
+            echo "ok   zeniba_netsvc start, attach_volume and detach_volume were called" | tee -a test-log
+            # CI stores this output''
+        ]
+        old.buildPhase;
+  });
+
   wifiNativeTests =
     let
       wifiPorts = import ../unix-ports.nix { inherit pkgs reference rust; };
@@ -1763,7 +2099,7 @@ CMAKE
         [ "$status" -eq 0 ]
         ! grep -q '^FAIL ' test-log
         for c in boot_and_profiles start_status_reconnect trial_joins disable_forget_power scan network_time \
-          system_reset pages; do
+          system_reset pages stale_ids serialization; do
           grep -qx "case_$c: ok" test-log
         done
         tail -n 1 test-log | grep -q '^wifi_native: ok ('
@@ -1781,10 +2117,12 @@ CMAKE
             {
               refusal = "start_status_reconnect";
               reader = "scan";
-              reset = "system_reset";
+              reset = "scan";
               power = "disable_forget_power";
               psave = "system_reset";
               cancel = "system_reset";
+              unlocked = "serialization";
+              stale = "stale_ids";
             }
         )}
         src_c=$src/firmware/runtime/zeniba_wifi_native.c
@@ -1800,6 +2138,9 @@ in
 {
   inherit
     image
+    renamed
+    serviceLink
+    workflowTests
     check
     abiCheck
     crateCheck

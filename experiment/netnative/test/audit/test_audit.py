@@ -291,6 +291,14 @@ def main():
     mutant("lwipopts UDP count", lambda f: None, lwip=dict(lw, MEMP_NUM_UDP_PCB=6), expect="MEMP_NUM_UDP_PCB")
     mutant("lwipopts MEM_SIZE", lambda f: None, lwip=dict(lw, MEM_SIZE=8004), expect="MEM_SIZE matches")
     mutant("free one byte short", lambda f: None, free=m.FREE_MIN - 1, expect="keeps at least")
+    # The netnative reserve is its own enforced floor (N45), below the V1 one.
+    check(m.FREE_MIN_NETNATIVE < m.FREE_MIN, "the netnative reserve is below the V1 floor")
+    check(not failing(m.budget_checks("t", base, lw, tls, m.FREE_MIN_NETNATIVE, m.FREE_MIN_NETNATIVE)),
+          "the netnative reserve passes at its floor")
+    check(failing(m.budget_checks("t", base, lw, tls, m.FREE_MIN_NETNATIVE - 1, m.FREE_MIN_NETNATIVE)),
+          "one byte under the netnative reserve fails")
+    check(failing(m.budget_checks("t", base, lw, tls, m.FREE_MIN_NETNATIVE)),
+          "the V1 floor still binds an image that does not ask for the reserve")
     gc = base[S]["__GcHeapEnd"] - base[S]["__GcHeapStart"]
     edge = gc // 2 - 4096
     good = m.budget_checks("t", base, lw, dict(tls, MBEDTLS_SSL_IN_CONTENT_LEN=edge), m.FREE_MIN)
@@ -316,9 +324,19 @@ def main():
     text = "".join("#define ZF_%s_OFFSET 0x%06Xu\n#define ZF_%s_BYTES 0x%06Xu\n" % (n, o, n, s)
                    for n, (o, s) in m.V1_LAYOUT.items())
     check(m.layout_table(text) == m.V1_LAYOUT, "layout_table reads the header defines")
+    # The lists of the real image are N45's; these cases run on empty ones.
+    real_lists = (m.FROZEN_ADDED, m.FROZEN_REMOVED)
+    m.FROZEN_ADDED = m.FROZEN_REMOVED = ()
     check(not failing(m.frozen_checks(["a.py", "b.py"], ["b.py", "a.py"])), "the same frozen modules pass")
     check(failing(m.frozen_checks(["a.py", "b.py", "c.py"], ["a.py", "b.py"])), "an added frozen module fails")
     check(failing(m.frozen_checks(["a.py"], ["a.py", "b.py"])), "a removed frozen module fails")
+    m.FROZEN_ADDED, m.FROZEN_REMOVED = real_lists
+    # N45: exactly the modules the native service replaces may be gone.
+    gone = list(real_lists[1])
+    check(len(gone) >= 5, "the replaced modules are listed")
+    check(not failing(m.frozen_checks(["a.py"], ["a.py"] + gone)), "the listed removals pass")
+    check(failing(m.frozen_checks(["a.py"], ["a.py"] + gone[:-1] + ["other.py"])), "an unlisted removal fails")
+    check(failing(m.frozen_checks(["a.py"], ["a.py"])), "a listed module still frozen fails")
 
     # The report lines carry the deltas.
     lines = m.budget_lines(base, base, cfg, cfg, m.FREE_MIN, m.FREE_MIN + 8, 1000, 992)

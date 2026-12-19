@@ -302,3 +302,62 @@ empty, truncated, oversized and 4,096 byte files, PEM, the volume's current
 directory, ownership, detach and reattach, a profile transaction in
 progress, and short reads, a changed size, failed stat, open, read and close
 and a remount during the read on a scripted VFS.
+
+## Native service wiring (N45)
+
+`nix build .#tufty2350-netnative` now builds the experimental image with
+the native network service. The V1 default image and its derivation are
+unchanged. `renamed` (the rename-only image) is kept for the port lock
+check and for isolation.
+
+**What the image contains.** The runtime library is built with
+`--cfg zeniba_net_service`, which enables the production C ABI layer
+`firmware/src/net/ffi` (`znx_wifi_*`, `znx_scan_*`, `znx_time_*`,
+`znx_station_*`, `znx_xfer_*`). The C service
+`firmware/runtime/zeniba_net_service.c` binds it to the leaves (station,
+resolver, UDP, TCP, N36 verified TLS), to the legacy facade (N41), to the
+handover (N44) and to the Settings and time module (N43), and registers
+the module `zeniba_netsvc`: `start(z)`, `attach_volume(fs)`,
+`detach_volume()` and `LINK_NAMES`. The runtime patches
+`patches/n45-*.patch` start the service after `vm_ready`, stop it in
+`soft_reset_begin` and tell the facade when an owner stops.
+
+**Replaced Python.** `zeniba_net`, `zeniba_net_device`, `zeniba_netapi`,
+`zeniba_wifi`, `zeniba_wifiscan` and the lab drivers `zeniba_p08`,
+`zeniba_s02`, `zeniba_net_cases` and `zeniba_net_experiment` are not
+frozen in this image (82 to 73 frozen modules). The names `zeniba_net`,
+`zeniba_wifi` and `zeniba_wifiscan` are native modules. The shell keeps its
+order and its offline recovery: a service that fails to start leaves the
+badge offline, as before. The shell and volume owner differ from V1 only by
+`patches/n45-shell-native-service.patch` and `n45-volumes-attach.patch`.
+
+**Settings serialization.** Every call into the Settings rules takes a
+recursive cross-core lock (`zwn_port_lock`). The order is the lock, then
+the transfer table, then CYW43. The test case `serialization` and the
+mutant `unlocked` cover it.
+
+**Stale queries.** `zwn_attach` and `zwn_reset` advance a service epoch.
+A time query or scanner remembers its epoch and never calls a service of
+another epoch, so a repeated ID from a new service cannot be read or
+cancelled through an old wrapper. Test case `stale_ids`, mutant `stale`.
+
+**Clock and TLS.** Nothing writes the RTC. The TLS client is the N36
+verified client with the earliest clock check; the trust anchor is read on
+the first TLS start.
+
+**Cost.** Firmware use 1,758,700 B (+77,324 B over the candidate), free
+338,452 B, SRAM GC heap 221,284 B (candidate 279,252 B). The audit uses a
+reserve of 320 KiB for this image only, as the flash row of
+`docs/network-design.md` allows. Later rows have about 10 KB of room.
+
+**Not in this image.** The N52 radio claim binding and
+`ZNET_WITH_RADIO`, the access point, listeners, multicast (N57) and the
+N56 target limits. N46 owns the final parity audit.
+
+**Checks.** `tufty2350-netnative-service-link` proves the image defines
+every service symbol, leaves no network symbol undefined, carries none of
+the gated symbols and no V1 `_zeniba_net`. `netnative-shell-workflow` runs
+the candidate and console fixtures and their mutants on the patched shell
+and volume owner with an adapter behind `zeniba_netsvc`. It proves the
+shell side only. Radio, DNS, TLS and clock behaviour on the badge need
+hardware evidence.

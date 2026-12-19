@@ -235,6 +235,13 @@ typedef struct {
 } zwn_service_t;
 
 // Installs the rules and resets the module. Boot, once, before any import.
+// Serialization. Every call into the rules runs between these two. The
+// runtime supplies them (zeniba_net_service.c): a recursive lock that spans
+// both cores. A host test supplies its own. Calls are balanced; the lock may
+// be taken again by the holder.
+void zwn_port_lock(void);
+void zwn_port_unlock(void);
+
 void zwn_init(const zwn_rules_t *rules);
 // Binds the network service, or NULL when it is gone (Sleep, USB disk
 // mode): V1 zeniba_wifi.attach(). Applies a stored power saving choice.

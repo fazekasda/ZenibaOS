@@ -224,8 +224,11 @@ zn_status_t zn_udp_connect(zn_udp_t *t, const zn_identity_t *id, uint32_t addres
     if (!destination_ok(e, address, port) || is_multicast(address))
         return ZN_STATUS_INVALID;
     ip_addr_t a;
-    ip_addr_set_ip4_u32(&a, address);
-    err_t err = udp_connect(e->pcb, &a, port);
+    // Through a pointer: the lwIP macro tests its argument, and -Werror=address
+    // refuses that test on the address of a local.
+    ip_addr_t *pa = &a;
+    ip_addr_set_ip4_u32(pa, address);
+    err_t err = udp_connect(e->pcb, pa, port);
     if (err != ERR_OK)
         return lwip_status(err);
     e->remote_address = address;
@@ -257,8 +260,11 @@ zn_status_t zn_udp_send(zn_udp_t *t, const zn_identity_t *id, uint32_t address, 
     if (length != 0)
         pbuf_take(p, data, (u16_t)length);
     ip_addr_t a;
-    ip_addr_set_ip4_u32(&a, address);
-    err_t err = udp_sendto(e->pcb, p, &a, port);
+    // Through a pointer: the lwIP macro tests its argument, and -Werror=address
+    // refuses that test on the address of a local.
+    ip_addr_t *pa = &a;
+    ip_addr_set_ip4_u32(pa, address);
+    err_t err = udp_sendto(e->pcb, p, pa, port);
     pbuf_free(p);
     if (err != ERR_OK) {
         e->stats.send_refused++;

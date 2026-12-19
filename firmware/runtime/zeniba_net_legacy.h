@@ -218,6 +218,9 @@ void znlg_reset(void);
 // The facade object for the worker's module cache. Include py/obj.h first.
 #ifdef MP_OBJ_NULL
 mp_obj_t znlg_facade(void);
+// V1's NetError. zeniba_wifi uses it too when built with
+// ZWN_NETERROR_FROM_LEGACY.
+extern const mp_obj_type_t znlg_type_NetError;
 #endif
 
 typedef struct {

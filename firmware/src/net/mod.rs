@@ -7,6 +7,9 @@
 pub mod abi;
 pub mod admission;
 pub mod claim;
+#[allow(unexpected_cfgs)]
+#[cfg(zeniba_net_service)]
+pub mod ffi;
 pub mod handles;
 pub mod http;
 pub mod interrupt;

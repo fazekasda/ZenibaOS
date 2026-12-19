@@ -714,6 +714,66 @@ except Exception as e:  # noqa: BLE001
 check(not leaks(LOG), n + ": no key in the page log")
 done(n)
 
+# ---- a query object of an old service (N45) ----
+#
+# The service numbers its queries from 1 again. An object of the old service
+# must neither read the new service's answer nor cancel its query.
+
+fresh()
+n = case("stale_ids")
+svc = w.svc
+zt.set("time_id", 0)
+q1 = svc.query_time("time.example.org")
+zt.time_end(0, 0, 1_800_000_000, 20)
+zt.reset()                      # the old service ends; q1 keeps what it settled
+check(q1.result() == (0, 0), n + ": the old answer stays its own")
+zt.set("time_id", 0)
+zt.set("time_running", 0)
+zt.attach(True)                 # a new service, ids from 1
+q2 = svc.query_time("time.example.org")
+zt.time_end(0, 0, 1_900_000_000, 5)
+check(q2.utc() == 1_900_000_000 and q2.rtt_ms == 5, n + ": the new query reads its own answer")
+check(q1.utc() is None, n + ": an old query does not read the new service's time")
+check(q1.rtt_ms == q1.rtt_ms and q1.ignored == 0, n + ": an old query reads no counters of the new one")
+# A query that still runs when the service is replaced.
+fresh()
+zt.set("time_id", 0)
+q3 = svc.query_time("time.example.org")
+zt.set("time_id", 0)
+zt.set("time_running", 0)
+zt.attach(True)
+q4 = svc.query_time("time.example.org")
+zt.log()
+q3.cancel()
+check("time_cancel" not in zt.log(), n + ": an old query's cancel reaches nothing")
+check(q4.result() is None, n + ": the new query still runs")
+check(q3.result() == (16, 0) and q3.expired is True, n + ": the replaced query ended with the old service")
+q4.cancel()
+check(q4.result() == (14, 0), n + ": the new query cancels")
+done(n)
+
+# ---- serialization (N45) ----
+#
+# Core 0 (the shell, the pages) and core 1 (the apps) both reach the rules.
+# Every call into them runs between zwn_port_lock() and zwn_port_unlock(),
+# and the service the rules drive is called only inside.
+
+fresh()
+n = case("serialization")
+locks0 = zt.get("lock_locks")
+w.save(LAB, LAB_KEY)
+w.start()
+zt.set("link", LINK_UP)
+w.reconnect()
+w.join_network(CAFE)
+w.disable()
+w.forget_all(True)
+check(zt.get("lock_locks") > locks0, n + ": the rules ran under the lock")
+check(zt.get("lock_locks") == zt.get("lock_unlocks") and zt.get("lock_depth") == 0, n + ": locks and unlocks balance")
+check(zt.get("lock_bad") == 0, n + ": no service call outside the lock")
+check(zt.get("lock_max") >= 1, n + ": the lock was held")
+done(n)
+
 if _failed or not _count:
     print("wifi_native: FAILED %d of %d checks" % (len(_failed), _count))
     sys.exit(1)

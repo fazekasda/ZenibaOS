@@ -4,7 +4,7 @@
 // zeniba_wifi_native.c) on the unix port. It plays the three things the
 // binding stands on:
 //
-//   the rules      zr_* of wifi_rules.rs, the rules of join.rs and
+//   the rules      znx_wifi_* of wifi_rules.rs, the rules of join.rs and
 //                  profile_edit.rs as built by the Nix check, wired into
 //                  zwn_rules_t. The profile files are the real adapter,
 //                  firmware/net/profile_vfs.c, on the FAT of the port.
@@ -27,35 +27,35 @@
 #include "net/scan_service.h"
 #include "zeniba_wifi_native.h"
 
-// ---- the rules, from wifi_rules.rs ----
+// ---- the rules: the production file firmware/src/net/ffi/wifi.rs ----
 
-void zr_reset(void);
-void zr_attach(const void *service);
-void zr_load(int current, zwn_summary_t *out);
-int zr_valid(int which, const uint8_t *t, size_t n);
-int zr_save(const uint8_t *, size_t, const uint8_t *, size_t, int, zwn_summary_t *, zwn_err_t *);
-int zr_select(const uint8_t *, size_t, zwn_summary_t *, zwn_err_t *);
-int zr_forget(const uint8_t *, size_t, zwn_summary_t *, zwn_err_t *);
-int zr_replace(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, int, zwn_summary_t *, zwn_err_t *);
-int zr_edit(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, zwn_summary_t *, zwn_err_t *);
-int zr_start(zwn_err_t *);
-void zr_reconnect(zwn_outcome_t *);
-uint32_t zr_request(void);
-int zr_result(uint32_t, zwn_outcome_t *);
-int zr_poll(zwn_op_t *);
-int zr_join_network(const uint8_t *, size_t, const uint8_t *, size_t, int, const uint8_t *, size_t, int, uint32_t,
+void znx_wifi_reset(void);
+void znx_wifi_attach(const void *service);
+void znx_wifi_load(int current, zwn_summary_t *out);
+int znx_wifi_valid(int which, const uint8_t *t, size_t n);
+int znx_wifi_save(const uint8_t *, size_t, const uint8_t *, size_t, int, zwn_summary_t *, zwn_err_t *);
+int znx_wifi_select(const uint8_t *, size_t, zwn_summary_t *, zwn_err_t *);
+int znx_wifi_forget(const uint8_t *, size_t, zwn_summary_t *, zwn_err_t *);
+int znx_wifi_replace(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, int, zwn_summary_t *, zwn_err_t *);
+int znx_wifi_edit(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, zwn_summary_t *, zwn_err_t *);
+int znx_wifi_start(zwn_err_t *);
+void znx_wifi_reconnect(zwn_outcome_t *);
+uint32_t znx_wifi_request(void);
+int znx_wifi_result(uint32_t, zwn_outcome_t *);
+int znx_wifi_poll(zwn_op_t *);
+int znx_wifi_join_network(const uint8_t *, size_t, const uint8_t *, size_t, int, const uint8_t *, size_t, int, uint32_t,
     zwn_trial_t *, zwn_err_t *);
-int zr_cancel_join(zwn_trial_t *, zwn_err_t *);
-int zr_trial(zwn_trial_t *);
-int zr_disable(zwn_disabled_t *, zwn_err_t *);
-int zr_forget_network(const uint8_t *, size_t, zwn_forgot_t *, zwn_err_t *);
-int zr_forget_all(int, zwn_forgot_t *, zwn_err_t *);
-int zr_source(void);
+int znx_wifi_cancel_join(zwn_trial_t *, zwn_err_t *);
+int znx_wifi_trial(zwn_trial_t *);
+int znx_wifi_disable(zwn_disabled_t *, zwn_err_t *);
+int znx_wifi_forget_network(const uint8_t *, size_t, zwn_forgot_t *, zwn_err_t *);
+int znx_wifi_forget_all(int, zwn_forgot_t *, zwn_err_t *);
+int znx_wifi_source(void);
 
 static const zwn_rules_t rules = {
-    zr_reset, zr_attach, zr_load, zr_valid, zr_save, zr_select, zr_forget, zr_replace, zr_edit, zr_start,
-    zr_reconnect, zr_request, zr_result, zr_poll, zr_join_network, zr_cancel_join, zr_trial, zr_disable,
-    zr_forget_network, zr_forget_all, zr_source,
+    znx_wifi_reset, znx_wifi_attach, znx_wifi_load, znx_wifi_valid, znx_wifi_save, znx_wifi_select, znx_wifi_forget, znx_wifi_replace, znx_wifi_edit, znx_wifi_start,
+    znx_wifi_reconnect, znx_wifi_request, znx_wifi_result, znx_wifi_poll, znx_wifi_join_network, znx_wifi_cancel_join, znx_wifi_trial, znx_wifi_disable,
+    znx_wifi_forget_network, znx_wifi_forget_all, znx_wifi_source,
 };
 
 // ---- the scripted service ----
@@ -122,7 +122,30 @@ static int s_system(void) {
     return sv.system;
 }
 
+// ---- the serialization of the binding (zwn_port_lock) ----
+//
+// Every call into the rules runs between these. The scripted service is
+// called only by rules, so a service call with the lock not held means the
+// binding reached the rules unlocked: lk_bad counts those.
+static uint32_t lk_depth, lk_locks, lk_unlocks, lk_max, lk_bad;
+void zwn_port_lock(void) {
+    lk_locks++;
+    if (++lk_depth > lk_max) {
+        lk_max = lk_depth;
+    }
+}
+void zwn_port_unlock(void) {
+    lk_unlocks++;
+    if (lk_depth == 0) {
+        lk_bad++;
+    } else {
+        lk_depth--;
+    }
+}
+#define LOCKED() do { if (lk_depth == 0) lk_bad++; } while (0)
+
 static int s_interrupt(uint32_t *ended, int32_t *err) {
+    LOCKED();
     note("interrupt:%u", (unsigned)sv.transfers);
     if (sv.raise_kind[OP_INTERRUPT]) {
         uint32_t n = sv.interrupt_partial < (int)sv.transfers ? (uint32_t)sv.interrupt_partial : sv.transfers;
@@ -138,12 +161,14 @@ static int s_interrupt(uint32_t *ended, int32_t *err) {
 }
 
 static int s_leave(int32_t *err) {
+    LOCKED();
     note("leave");
     sv.link = 0;
     return raised(OP_LEAVE, err);
 }
 
 static int s_configure(const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int32_t *err) {
+    LOCKED();
     (void)key;
     (void)kl;
     note(ssid ? "configure:set" : "configure:none");
@@ -156,6 +181,7 @@ static int s_configure(const uint8_t *ssid, size_t sl, const uint8_t *key, size_
 }
 
 static int s_join(uint32_t timeout_ms, int once, int32_t *err) {
+    LOCKED();
     note("join:%s:%u", once ? "once" : "saved", (unsigned)timeout_ms);
     int k = raised(OP_JOIN, err);
     if (k == 0) {
@@ -167,11 +193,13 @@ static int s_join(uint32_t timeout_ms, int once, int32_t *err) {
 }
 
 static void s_off(void) {
+    LOCKED();
     note("off");
     sv.link = 0;
 }
 
 static void s_fail(int radio) {
+    LOCKED();
     note(radio ? "fail:radio" : "fail");
     sv.link = 4;
     if (radio) {
@@ -386,6 +414,8 @@ static mp_obj_t z_set(mp_obj_t name, mp_obj_t value) {
     else if (!strcmp(n, "transfers")) sv.transfers = (uint32_t)v;
     else if (!strcmp(n, "power")) sv.power = (int)v;
     else if (!strcmp(n, "time_wait")) sv.time_wait = (uint32_t)v;
+    else if (!strcmp(n, "time_id")) sv.time_id = (uint32_t)v; // a new service numbers again
+    else if (!strcmp(n, "time_running")) sv.time_running = (int)v;
     else if (!strcmp(n, "scan_refuse")) sc.refuse = (int)v;
     else if (!strcmp(n, "scan_end")) sc.end = (int32_t)v;
     else if (!strcmp(n, "scan_err")) sc.end_err = (int32_t)v;
@@ -405,6 +435,11 @@ static mp_obj_t z_get(mp_obj_t name) {
     if (!strcmp(n, "power")) return mp_obj_new_int(sv.power);
     if (!strcmp(n, "power_calls")) return mp_obj_new_int(sv.power_calls);
     if (!strcmp(n, "time_queries")) return mp_obj_new_int(sv.time_queries);
+    if (!strcmp(n, "lock_locks")) return mp_obj_new_int_from_uint(lk_locks);
+    if (!strcmp(n, "lock_unlocks")) return mp_obj_new_int_from_uint(lk_unlocks);
+    if (!strcmp(n, "lock_depth")) return mp_obj_new_int_from_uint(lk_depth);
+    if (!strcmp(n, "lock_max")) return mp_obj_new_int_from_uint(lk_max);
+    if (!strcmp(n, "lock_bad")) return mp_obj_new_int_from_uint(lk_bad);
     if (!strcmp(n, "scan_requests")) return mp_obj_new_int(sc.requests);
     if (!strcmp(n, "scan_cancels")) return mp_obj_new_int(sc.cancels);
     if (!strcmp(n, "scan_resets")) return mp_obj_new_int(sc.resets);

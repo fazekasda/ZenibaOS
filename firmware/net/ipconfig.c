@@ -93,14 +93,15 @@ void zn_ipconfig_apply_locked(zn_station_t *st) {
     struct netif *n = &st->cyw->netif[CYW43_ITF_STA];
     ip4_addr_t address, netmask, gateway;
     ip_addr_t dns;
+    ip_addr_t *pdns = &dns; // the lwIP macro tests its argument; see udp.c
     ip4_addr_set_u32(&address, st->static_address);
     ip4_addr_set_u32(&netmask, st->static_netmask);
     ip4_addr_set_u32(&gateway, st->static_gateway);
-    ip_addr_set_ip4_u32(&dns, st->static_dns);
+    ip_addr_set_ip4_u32(pdns, st->static_dns);
     // Stop DHCP first: a running client would overwrite the static address.
     dhcp_release_and_stop(n);
     netif_set_addr(n, &address, &netmask, &gateway);
-    dns_setserver(0, &dns);
+    dns_setserver(0, pdns);
     clear_other_dns();
 }
 

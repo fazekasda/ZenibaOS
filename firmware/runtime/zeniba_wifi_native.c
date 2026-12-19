@@ -50,18 +50,83 @@
 
 // ---- state ----
 
+// R is the table the binding calls: the rules behind a lock (see
+// "Serialization" in zeniba_wifi_native.h). real_rules is what the caller of
+// zwn_init() gave.
 static const zwn_rules_t *R;
+static const zwn_rules_t *real_rules;
+static zwn_rules_t locked_rules;
 static const zwn_service_t *S;
 static bool power_save;
+// Counts the services the binding has had: zwn_attach() and zwn_reset() each
+// start a new one. An object that holds a number of the service (a time
+// query, a scanner reader) belongs to one count. After the count moved on the
+// number may name something else, so such an object never calls the service
+// again: it settles as ended, from what it stored.
+static uint32_t service_epoch;
+
+static void zwn_expire_current(void);
+
+// ---- serialization ----
+//
+// Every call into the rules runs under zwn_port_lock(). Core 0 (the shell
+// and the Settings pages) and core 1 (apps, through zeniba_wifi) both reach
+// the rules, and a profile edit is a read, a change and a write. The lock is
+// recursive: a rule calls the service, and the service never calls back into
+// the binding, but a Python call made from a rule's service call would.
+// zwn_port_lock() may wait for the other core, so it is never taken with
+// interrupts off and never held while guest code runs.
+#define LK_R(ret, name, params, args)                                                          \
+    static ret lk_##name params {                                                              \
+        zwn_port_lock();                                                                       \
+        ret r = real_rules->name args;                                                         \
+        zwn_port_unlock();                                                                     \
+        return r;                                                                              \
+    }
+#define LK_V(name, params, args)                                                               \
+    static void lk_##name params {                                                             \
+        zwn_port_lock();                                                                       \
+        real_rules->name args;                                                                 \
+        zwn_port_unlock();                                                                     \
+    }
+LK_V(reset, (void), ())
+LK_V(attach, (const void *service), (service))
+LK_V(load, (int current, zwn_summary_t *out), (current, out))
+LK_R(int, valid, (int which, const uint8_t *text, size_t len), (which, text, len))
+LK_R(int, save, (const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int select, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, key, kl, select, out, err))
+LK_R(int, select, (const uint8_t *ssid, size_t sl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, out, err))
+LK_R(int, forget, (const uint8_t *ssid, size_t sl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, out, err))
+LK_R(int, replace, (const uint8_t *old, size_t ol, const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int select, zwn_summary_t *out, zwn_err_t *err), (old, ol, ssid, sl, key, kl, select, out, err))
+LK_R(int, edit, (const uint8_t *ssid, size_t sl, const uint8_t *new_ssid, size_t nl, const uint8_t *key, size_t kl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, new_ssid, nl, key, kl, out, err))
+LK_R(int, start, (zwn_err_t *err), (err))
+LK_V(reconnect, (zwn_outcome_t *out), (out))
+LK_R(uint32_t, request, (void), ())
+LK_R(int, result, (uint32_t n, zwn_outcome_t *out), (n, out))
+LK_R(int, poll, (zwn_op_t *op), (op))
+LK_R(int, join_network, (const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int save, const uint8_t *replace, size_t rl, int discard, uint32_t timeout_ms, zwn_trial_t *out, zwn_err_t *err), (ssid, sl, key, kl, save, replace, rl, discard, timeout_ms, out, err))
+LK_R(int, cancel_join, (zwn_trial_t *out, zwn_err_t *err), (out, err))
+LK_R(int, trial, (zwn_trial_t *out), (out))
+LK_R(int, disable, (zwn_disabled_t *out, zwn_err_t *err), (out, err))
+LK_R(int, forget_network, (const uint8_t *ssid, size_t sl, zwn_forgot_t *out, zwn_err_t *err), (ssid, sl, out, err))
+LK_R(int, forget_all, (int confirm, zwn_forgot_t *out, zwn_err_t *err), (confirm, out, err))
+LK_R(int, source, (void), ())
 
 void zwn_init(const zwn_rules_t *rules) {
-    R = rules;
+    real_rules = rules;
+    locked_rules = (zwn_rules_t){
+        lk_reset, lk_attach, lk_load, lk_valid, lk_save, lk_select, lk_forget, lk_replace, lk_edit,
+        lk_start, lk_reconnect, lk_request, lk_result, lk_poll, lk_join_network, lk_cancel_join,
+        lk_trial, lk_disable, lk_forget_network, lk_forget_all, lk_source,
+    };
+    R = &locked_rules;
     S = NULL;
     power_save = false;
     R->reset();
 }
 
 void zwn_attach(const zwn_service_t *service) {
+    zwn_expire_current();
+    service_epoch++;
     S = service;
     R->attach(service);
     if (service != NULL && power_save) {
@@ -122,7 +187,14 @@ static void must_be_ready(void) {
 
 MP_DEFINE_EXCEPTION(MalformedError, ValueError)
 MP_DEFINE_EXCEPTION(FullError, ValueError)
+#ifdef ZWN_NETERROR_FROM_LEGACY
+// One NetError for the facade of the apps and this module (N45). The type is
+// the one of zeniba_net_legacy.c.
+#include "zeniba_net_legacy.h"
+#define mp_type_NetError znlg_type_NetError
+#else
 MP_DEFINE_EXCEPTION(NetError, Exception)
+#endif
 
 // WifiError(message, state, interrupted): str() gives the message only.
 static void wifi_error_print(const mp_print_t *print, mp_obj_t self, mp_print_kind_t kind) {
@@ -750,6 +822,7 @@ typedef struct {
     uint32_t detail;
     int32_t rtt;
     uint32_t ignored;
+    uint32_t epoch; // service_epoch at the start of the query
 } time_query_t;
 
 // The last query, a GC root so that a new query can mark it expired.
@@ -758,7 +831,17 @@ MP_REGISTER_ROOT_POINTER(mp_obj_t zwn_current_query);
 extern const mp_obj_type_t zwn_time_query_type;
 
 static void query_settle(time_query_t *q) {
-    if (q->ended || S == NULL) {
+    if (q->ended) {
+        return;
+    }
+    if (S == NULL || q->epoch != service_epoch) {
+        // Another service (or none) holds the number now. The query ended
+        // with the one it ran on, as V1's ERR_SHUTDOWN, and is expired.
+        q->ended = true;
+        q->expired = true;
+        q->code = 16;
+        q->detail = 0;
+        q->rtt = -1;
         return;
     }
     if (S->time_result(q->id, &q->code, &q->detail)) {
@@ -787,7 +870,7 @@ static mp_obj_t tq_utc(mp_obj_t self) {
     time_query_t *q = MP_OBJ_TO_PTR(self);
     query_settle(q);
     uint32_t secs;
-    if (!q->ended || q->code != 0 || q->expired || S == NULL || !S->time_utc(q->id, &secs)) {
+    if (!q->ended || q->code != 0 || q->expired || S == NULL || q->epoch != service_epoch || !S->time_utc(q->id, &secs)) {
         return mp_const_none;
     }
     return mp_obj_new_int_from_uint(secs);
@@ -796,7 +879,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(tq_utc_obj, tq_utc);
 
 static mp_obj_t tq_cancel(mp_obj_t self) {
     time_query_t *q = MP_OBJ_TO_PTR(self);
-    if (S == NULL) {
+    if (S == NULL || q->epoch != service_epoch) {
         // Detached: zwn_reset ended every query, and the page's cleanup of a
         // query it still holds must not raise. Nothing is left to cancel.
         return mp_const_none;
@@ -830,7 +913,7 @@ static void tq_attr(mp_obj_t self, qstr attr, mp_obj_t *dest) {
         dest[0] = mp_obj_new_int(q->ended ? q->rtt : -1);
     } else if (attr == MP_QSTR_ignored) {
         uint32_t n = 0;
-        if (S != NULL) {
+        if (S != NULL && q->epoch == service_epoch) {
             S->time_ignored(q->id, &n);
         }
         dest[0] = mp_obj_new_int_from_uint(n);
@@ -890,6 +973,7 @@ static mp_obj_t sv_query_time(size_t n_args, const mp_obj_t *args) {
     q->code = 0;
     q->detail = 0;
     q->ignored = 0;
+    q->epoch = service_epoch;
     uint32_t id = 0, wait = 0;
     switch (S->time_query(lower, n, (uint16_t)port, &id, &wait)) {
         case 0:
@@ -917,6 +1001,20 @@ static const mp_rom_map_elem_t service_locals_table[] = {
 static MP_DEFINE_CONST_DICT(service_locals, service_locals_table);
 MP_DEFINE_CONST_OBJ_TYPE(zwn_service_type, MP_QSTR_Service, MP_TYPE_FLAG_NONE, locals_dict, &service_locals);
 static const mp_obj_base_t service_obj = {&zwn_service_type};
+
+static void zwn_expire_current(void) {
+    if (current_query == NULL) {
+        return;
+    }
+    query_settle(current_query);
+    if (!current_query->ended) {
+        current_query->ended = true;
+        current_query->code = 16;
+        current_query->detail = 0;
+        current_query->rtt = -1;
+    }
+    current_query->expired = true;
+}
 
 // ---- the module zeniba_wifi ----
 
@@ -965,6 +1063,7 @@ enum { RS_BUSY, RS_JOINING, RS_RADIO, RS_TIMEOUT, RS_CANCELLED, RS_LOST, RS_ERRO
 typedef struct {
     mp_obj_base_t base;
     uint32_t reader;
+    uint32_t epoch; // service_epoch when the reader was handed out
     uint8_t state;
     uint8_t reason;
     int32_t err;
@@ -1075,6 +1174,7 @@ static mp_obj_t sc_start(size_t n_args, const mp_obj_t *args) {
         }
     }
     s->reader = reader;
+    s->epoch = service_epoch;
     s->state = SC_SCANNING;
     return mp_const_true;
 }
@@ -1126,6 +1226,14 @@ static mp_obj_t sc_poll(mp_obj_t self) {
     if (s->state != SC_SCANNING) {
         return str_obj(SCAN_STATES[s->state]);
     }
+    if (s->epoch != service_epoch) {
+        // The scan service was reset under this reader, which ended it as
+        // cancelled. Its number may name another reader now: never ask for
+        // it or cancel it.
+        s->reader = 0;
+        scan_fail(s, RS_CANCELLED);
+        return str_obj("failed");
+    }
     uint32_t table = 0;
     int32_t err = 0;
     int32_t st = zn_scansvc_state(s->reader, &table, &err);
@@ -1149,7 +1257,9 @@ static MP_DEFINE_CONST_FUN_OBJ_1(sc_poll_obj, sc_poll);
 static mp_obj_t sc_cancel(mp_obj_t self) {
     scanner_t *s = MP_OBJ_TO_PTR(self);
     if (s->reader != 0) {
-        zn_scansvc_cancel(s->reader, mp_hal_ticks_ms());
+        if (s->epoch == service_epoch) {
+            zn_scansvc_cancel(s->reader, mp_hal_ticks_ms());
+        }
         s->reader = 0;
     }
     if (s->state == SC_SCANNING) {
@@ -1245,6 +1355,7 @@ void zwn_reset(void) {
         }
     }
     MP_STATE_VM(zwn_current_query) = MP_OBJ_NULL;
+    service_epoch++;
     S = NULL;
     // power_save stays: it is a wearer choice that Sleep and USB resets keep
     // (V1 `_s["psave"]`). zwn_init, the boot, clears it. The next zwn_attach
