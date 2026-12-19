@@ -156,6 +156,7 @@ static uint32_t inst_gen;
 
 // ---- the runtime ---------------------------------------------------------
 
+#ifndef ZSTEST_EXTERNAL_RUNTIME
 void zi_port_bound(uint8_t *slot, uint32_t *generation) {
     if (!inst_set) {
         mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("no instance"));
@@ -163,6 +164,7 @@ void zi_port_bound(uint8_t *slot, uint32_t *generation) {
     *slot = inst_slot;
     *generation = inst_gen;
 }
+#endif
 
 void zstest_alloc_hook(void) {
     if (alloc_armed) {
