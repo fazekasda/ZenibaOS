@@ -683,7 +683,7 @@ let
         cat test-log
         [ "$status" -eq 0 ]
         ! grep -q '^FAIL ' test-log
-        test "$(grep -c '^ok   ' test-log)" -eq 65
+        test "$(grep -c '^ok   ' test-log)" -eq 77
         for c in stock proposed heap16; do
           for b in sanitized plain; do
             grep -qx "ok   build $c-$b (status 0)" test-log

@@ -703,9 +703,15 @@ static void sc_pair(void) {
  * connection, 2 pending and 1 closing. The 2 transfers connect last, after
  * every other peer holds its PCB, as when SYNs arrive before the legacy
  * request. Fits the proposed pools exactly; stock cannot hold it. */
-static void sc_model(void) {
+static void model_variant(uint32_t cap, bool xfers) {
     const bool fits = POOLS_FIT;
-    world_start("full model: 4 durable, 2 transfers, page, 2 pending, 1 closing", 0, 0, 2);
+    char nm[128];
+    if (cap == 0 && xfers)
+        snprintf(nm, sizeof nm, "full model: 4 durable, 2 transfers, page, 2 pending, 1 closing");
+    else
+        snprintf(nm, sizeof nm, "full model%s with %u B unacknowledged per durable peer",
+                 xfers ? "" : " without the transfers", (unsigned)cap);
+    world_start(nm, 0, 0, xfers ? 2 : 0);
     struct owner o[2];
     open_pair(o, 25);
     g_o = o;
@@ -716,6 +722,7 @@ static void sc_model(void) {
         if (join(k, 0, k, 2500)) {
             joined++;
             dur[k].echo = true;
+            dur[k].cap = cap;
             wp[k].tx_total = 3000;
         }
     }
@@ -730,16 +737,19 @@ static void sc_model(void) {
     bool page2 = join(5, 1, 5, 2500); /* the transient connection that stays */
     if (page2) {
         dur[5].echo = true;
+        dur[5].cap = cap;
         wp[5].tx_total = 200;
     }
     wp_connect(6, PORT_A); /* pending: queued, never taken in this run */
     wp_connect(7, PORT_B);
     idle_ms(1500);
     unsigned pending = queued_on(0) + queued_on(1);
-    for (unsigned k = 0; k < 2; k++)
+    uint32_t setup_peak = lwip_stats.mem.max, setup_err = lwip_stats.mem.err;
+    lwip_stats.mem.max = lwip_stats.mem.used; /* the data phase alone from here */
+    for (unsigned k = 0; xfers && k < 2; k++)
         CHECK(open_slot(k, "https://TLS.test:8443/paced/n", k == 0 ? 1024 : 512, 1) == 0);
-    g_n = 2;
-    for (int ms = 0; ms < 30000 && !all_ended(2); ms++) {
+    g_n = xfers ? 2 : 0;
+    for (int ms = 0; ms < (xfers ? 30000 : 4000) && !(xfers && all_ended(2)); ms++) {
         if (ms == 0 || ms == 600)
             for (unsigned k = 0; k < 4; k++)
                 if (dur[k].used)
@@ -751,17 +761,27 @@ static void sc_model(void) {
     for (unsigned k = 0; k < 4; k++)
         if (dur[k].used && echoed(k) && !dur[k].lost)
             echoed_n++;
-    bool xfer = all_ended(2) && pair_ok(o);
+    bool xfer = !xfers || (all_ended(2) && pair_ok(o));
     printf("note %s model outcome: durable %u/4 (%u echoed whole), page %d+%d, pending %u/2, "
            "transfers ok %d\n",
            POOLS_NAME, joined, echoed_n, page1, page2, pending, xfer);
-    report("full model");
+    report(nm);
+    printf("note %s %s: heap of %d (host layout): setup peak %u, %u allocation failures; \n"
+           "     data phase peak %u, %u allocation failures (harness servers included)\n",
+           POOLS_NAME, nm, POOLS_DEV_MEM_SIZE, (unsigned)setup_peak, (unsigned)setup_err,
+           (unsigned)lwip_stats.mem.max, (unsigned)lwip_stats.mem.err);
     bool all_up = joined == 4 && page1 && page2 && pending == 2;
     if (fits) {
         CHECK(all_up && echoed_n == 4 && xfer);
-        CHECK(pk.dev == 10);
+        CHECK(pk.dev == (xfers ? 10u : 8u));
         CHECK(MP(MEMP_TCP_PCB)->err == 0 && MP(MEMP_PBUF_POOL)->err == 0);
         CHECK(MP(MEMP_TCP_SEG)->err == 0);
+        /* A 16 kB heap, or no transfers on 8000, never fails an allocation. On 8000
+         * the two transfers on top of the model do, after setup. */
+        if (POOLS_DEV_MEM_SIZE >= 16000 || !xfers)
+            CHECK(lwip_stats.mem.err == 0);
+        else
+            CHECK(setup_err == 0 && lwip_stats.mem.err > 0);
         CHECK(pk.dev <= POOLS_DEV_TCP_PCB);
     } else {
         CHECK(!(all_up && echoed_n == 4 && xfer));
@@ -774,6 +794,12 @@ static void sc_model(void) {
     CHECK(leak_free());
     finish();
 }
+
+static void sc_model(void) { model_variant(0, true); }
+static void sc_model_1k(void) { model_variant(1024, true); }
+static void sc_model_512(void) { model_variant(512, true); }
+static void sc_model_bare(void) { model_variant(0, false); }
+static void sc_model_bare_512(void) { model_variant(512, false); }
 
 /* The pool full of live peers: a new SYN kills the TIME_WAIT connection and
  * nothing else; further SYNs find no PCB and are dropped for the peer to
@@ -1182,6 +1208,10 @@ int main(int argc, char **argv) {
 #define RUN(tag, fn) do { if (only == NULL || strstr(only, tag) != NULL) fn(); } while (0)
     RUN("pair", sc_pair);
     RUN("model", sc_model);
+    RUN("model", sc_model_1k);
+    RUN("model", sc_model_512);
+    RUN("model", sc_model_bare);
+    RUN("model", sc_model_bare_512);
     RUN("full", sc_full);
     RUN("legacy", sc_legacy_one);
     RUN("legacy", sc_legacy_none);
