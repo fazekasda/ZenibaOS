@@ -403,6 +403,9 @@
           # Task N44. The worker handover of the facade, with the V1 hand_over()
           # as the oracle, on an isolated unix port.
           netnative-handover-tests = netnative.handoverTests;
+          # Task N52. The radio control binding over the real N47 claims, N51
+          # mode machine and N26 scan rules, on an isolated unix port.
+          netnative-radio-tests = netnative.radioTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =
