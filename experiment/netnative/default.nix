@@ -13,10 +13,14 @@
 #            the V1 flash layout on both images, and V1 digest stability
 #            (the candidate digests to the value
 #            docs/v1-qualification.md records; the netnative digest
-#            differs and the image is only smaller, by the identity
-#            strings' share). The N06 budget: lwIP defines and pools,
-#            TLS record sizes, static SRAM, GC and stack boundaries,
-#            partition use and frozen modules, with the netnative deltas.
+#            differs). The N06 budget: lwIP defines and pools, TLS
+#            record sizes, static SRAM, GC and stack boundaries, partition
+#            use and frozen modules, with the netnative deltas. The N46
+#            final module audit: replaced Python modules absent from the
+#            ELF frozen table, native built-ins and facade present, SDK
+#            and dependency pins equal and reported, both floors at their
+#            boundaries, the V1 digest and the net flash/frozen/GC delta
+#            and native floor margin reported.
 # abiCheck:  the ABI baseline of the image. It verifies that the Rust
 #            library the image carries is the runtime build for its
 #            recorded target, that every exported symbol is defined, and
@@ -261,6 +265,14 @@ let
   lwipSrc = pinned.lwip;
   cyw43Src = pinned."cyw43-driver";
   layoutHeader = ../../firmware/storage/zeniba_layout.h;
+  # N46: the pinned-source manifest of each image for audit.py. Both
+  # images derive their pins from reference/tufty2350/sources.nix; the
+  # audit compares the two manifests and reports the revisions and hashes.
+  pinNames = [ "micropython" "pico-sdk" "lwip" "mbedtls" "cyw43-driver" ];
+  pinManifest = label: img: pkgs.writeText "netnative-${label}-pins.txt" (
+    pkgs.lib.concatStringsSep "" (map (n:
+      let s = img.passthru.sources.${n}; in
+      "${n} ${s.rev} ${s.hash}\n") pinNames));
   # The runtime library the images carry: soft-float like the vendor port.
   runtimeLib = cand.passthru.runtimeLib;
   rustTarget = cand.passthru.rustTarget;
@@ -498,6 +510,8 @@ CMAKE
         python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
           --source ${image.src} --candidate-source ${cand.src} \
           --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --pins ${pinManifest "netnative" image} \
+          --candidate-pins ${pinManifest "candidate" cand} \
           --out "$out"
         cp audit-tests.txt "$out/"
       '';

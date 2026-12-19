@@ -19,8 +19,14 @@ owner, and leaves the default V1 image unchanged. `renamed` is the
 rename-only V1 image, kept for the port lock and isolation checks.
 
 The checks prove separate things. `tufty2350-netnative` and its audit
-check the image identity, the V1 flash layout, V1 digest stability and the
-N06 budget with the native-only reserve. `tufty2350-netnative-service-link`
+check the image identity, the V1 flash layout and volume offsets, V1 digest
+stability, the N06 budget with the native-only reserve, and the N46 final
+module audit: the replaced Python modules are absent from the built ELF's
+frozen table, the native `zeniba_netsvc`, `zeniba_wifi`, `zeniba_wifiscan`
+and `zeniba_net` facade are present, the SDK and dependency pins match V1,
+both reserve floors hold at their exact boundaries, and the net flash cost,
+GC heap delta, frozen module delta and floor margin are reported.
+`tufty2350-netnative-service-link`
 reads the ELF to prove every service, facade, handover and `znx_*` symbol
 is defined, no network symbol is undefined, the gated N52, N59, N57 and N58
 bindings stay out and V1 `_zeniba_net` is absent.
@@ -54,7 +60,7 @@ and TLS transfers on the badge still need hardware evidence.
 
 | Command | What it proves |
 | --- | --- |
-| `nix build .#checks.x86_64-linux.tufty2350-netnative` | The image audit: distinct identity, the V1 flash layout on both images, V1 digest stability, the N06 budget report with deltas and the native-only 320 KiB reserve. |
+| `nix build .#checks.x86_64-linux.tufty2350-netnative` | The image audit: distinct identity, the V1 flash layout and volume offsets on both images, V1 digest stability, the N06 budget report with deltas and the native-only 320 KiB reserve, and the N46 final module audit: replaced Python modules absent from the ELF frozen table, native built-ins and facade present, SDK and dependency pins equal and reported, both floors tested at their boundaries, and the net flash cost, GC heap/frozen deltas and floor margin reported. |
 | `nix build .#checks.x86_64-linux.tufty2350-netnative-service-link` | The wired image ELF: the production service, facade, handover and `znx_*` symbols are defined, no network symbol is undefined, the gated N52, N59, N57 and N58 bindings stay out, and V1 `_zeniba_net` is absent. |
 | `nix build .#checks.x86_64-linux.netnative-shell-workflow` | The candidate and console fixtures against the patched shell and volume owner, with their mutants. The `zeniba_netsvc` there is still a Python adapter backed by the V1 service, so this proves the shell side only; the production service runs in `netnative-service-workflow`. |
 | `nix build .#checks.x86_64-linux.netnative-service-restart-tests` | The production service, modznet and Rust station machine on the host with stubbed leaves: a stop and start in one VM publishes a strictly newer interface epoch and sequence, and a mutant seeded at 1, 1 fails. |
@@ -82,17 +88,29 @@ derives from, without rewriting either image:
   no V1 string; the netnative ELF carries the netnative board name and not
   the candidate's, and the candidate keeps its own.
 * **Layout**: `layout.py` accepts both images' ELF and UF2 pairs against
-  the V1 flash layout, and the netnative firmware use is no larger than
-  the candidate's.
+  the V1 flash layout, `zeniba_layout.h` still holds the exact 2 MiB
+  firmware partition and the V1 volume offsets, and the audit reports the
+  table.
 * **V1 digest stability**: the candidate UF2 still digests to the value
   the current-build table of `docs/v1-qualification.md` records, so the
-  frozen sources keep building the qualified image. The netnative digest
-  differs, and the netnative image is only smaller: the rename shrinks
-  identity strings, and the audit bounds the shrink. Both digests and
-  sizes are recorded. A change to the frozen sources changes the
+  frozen sources keep building the qualified image. A mismatch fails the
+  audit. The netnative digest differs from the candidate's. Both digests
+  and sizes are recorded. A change to the frozen sources changes the
   candidate digest and is a V1 change to review here, not a netnative one.
-* **Size**: the netnative ELF is no larger than the candidate's and at
-  most 24 bytes smaller, the identity strings' share.
+* **Size**: the netnative image is bounded by the V1 flash layout and the
+  native-only 320 KiB reserve, not by the rename size; both ELF and UF2
+  sizes are reported.
+* **Final module audit (N46)**: the built ELF's `mp_frozen_names` table
+  has none of the nine replaced V1 Python modules, while the candidate
+  still freezes each of them; the ELF defines the native module symbols
+  and names `zeniba_netsvc`, `zeniba_wifi`, `zeniba_wifiscan` and the
+  `zeniba_net` facade (`znlg_facade` and the handover); the SDK and
+  dependency pins (MicroPython, pico-sdk, lwIP, Mbed TLS, cyw43-driver)
+  match between the two image derivations and are reported with their
+  revisions and hashes; the 384 KiB V1 floor and the 320 KiB native reserve
+  pass exactly at their boundaries and fail one byte below; and the report
+  states the net flash cost or savings, GC heap delta, frozen module delta
+  and margin above the native floor.
 
 ### Budget report (N06)
 
@@ -121,11 +139,20 @@ The check fails when:
 * `MEM_SIZE`, `MEMP_NUM_TCP_SEG` or `MEMP_NUM_UDP_PCB` in the headers
   disagrees with the ELF;
 * two TLS clients' record content does not fit the SRAM GC heap;
-* the firmware partition keeps less than 384 KiB free;
-* `zeniba_layout.h` holds another partition table than V1's;
+* the V1 candidate keeps less than 384 KiB free, or the netnative image
+  keeps less than its 320 KiB reserve (327,680 bytes);
+* `zeniba_layout.h` moves the 2 MiB firmware partition or any volume
+  offset from the V1 table;
 * the netnative frozen modules differ from the candidate's other than by
-  `FROZEN_ADDED` and `FROZEN_REMOVED`. A row that freezes or drops a
-  module updates those.
+  `FROZEN_ADDED` and `FROZEN_REMOVED`; a replaced V1 Python module is
+  still frozen in the ELF, or the candidate no longer freezes one of them;
+* a native built-in (`zeniba_netsvc`, `zeniba_wifi`, `zeniba_wifiscan`)
+  or the `zeniba_net` facade is missing from the ELF symbols or names;
+* an SDK or dependency pin (MicroPython, pico-sdk, lwIP, Mbed TLS,
+  cyw43-driver) differs between the native image and V1;
+* the V1 candidate UF2 digest differs from the rollback digest in
+  `docs/v1-qualification.md`. A row that freezes or drops a module updates
+  `FROZEN_ADDED` and `FROZEN_REMOVED`.
 
 The board enables PSRAM with `MICROPY_GC_SPLIT_HEAP` 0, so on a badge with
 PSRAM the GC heap starts at `__psram_end__` and the SRAM range is the
@@ -409,9 +436,30 @@ fails one byte below, the netnative reserve passes at 327,680 B and fails one
 byte below, and an image that does not ask for the reserve is still held to
 the V1 floor.
 
+**Final module audit (N46).** The same `tufty2350-netnative` check now
+audits the built ELF and UF2 directly. It reads `mp_frozen_names` from the
+ELF and requires the nine replaced Python modules to be absent and the
+candidate to keep them, while the native module symbols and names
+`zeniba_netsvc`, `zeniba_wifi`, `zeniba_wifiscan` and the `zeniba_net`
+facade (with `znlg_facade` and the handover) are present. It compares the
+pinned MicroPython, pico-sdk, lwIP, Mbed TLS and cyw43-driver revisions and
+hashes of the native image and V1, reporting each pin in `budget.txt`. It
+keeps the V1 384 KiB floor and the native 320 KiB reserve, tests each at
+exactly the boundary and one byte below, and reports the net flash cost
+(1,758,836 B used, +77,460 B over V1), GC heap delta (-57,968 B), frozen
+module delta (-9) and margin above the native floor (10,636 B). The V1
+candidate UF2 digest must still equal
+`4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`; a
+mismatch fails. Negative tests in `test/audit/test_audit.py` cover a fake
+frozen table that still contains `zeniba_netapi`, a missing native symbol
+or name, a moved volume offset, a 2 MiB firmware partition mutation, both
+floors one byte below the boundary, a changed or missing pin and a V1
+digest mismatch. The parity comparison is the separate N46 branch and
+check.
+
 **Not in this image.** The N52 radio claim binding and
 `ZNET_WITH_RADIO`, the access point, listeners, multicast (N57) and the
-N56 target limits. N46 owns the final parity audit.
+N56 target limits.
 
 **Checks.** `tufty2350-netnative-service-link` proves the image defines
 every service symbol, leaves no network symbol undefined, carries none of

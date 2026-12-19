@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for the N06 budget checks of experiment/netnative/audit.py.
+"""Tests for the N06 budget and N46 final audit checks of audit.py.
 
 Builds small ELF32 files and header trees in a temporary directory and
 runs the audit's pure functions on them: the ELF reader, the memp
-descriptor reader, mp_frozen_names, the header preprocessor and every
-budget check, each on a passing case and on a case one step past its
+descriptor reader, mp_frozen_names, the header preprocessor, every
+budget check and the N46 frozen-module, native-builtin, pin, layout and
+V1-digest checks, each on a passing case and on a case one step past its
 limit.
 
   python3 -I test_audit.py --audit PATH
@@ -76,13 +77,15 @@ def elf32(sections, symbols):
 RODATA, BSS = 0x10001000, 0x20001000
 
 
-def sample_elf(base_ok=True):
-    """An image with two memp pools, ram_heap, frozen names and the
-    linker boundary symbols."""
+def sample_elf(base_ok=True, native=True):
+    """An image with two memp pools, ram_heap, frozen names, the native
+    module symbols and strings, and the linker boundary symbols."""
     tcp = struct.pack("<HHII", 16, 32, BSS + 0x100 if base_ok else BSS + 0x104, 0)
     udp = struct.pack("<HHII", 80, 5, BSS + 0x400, 0)
     frozen = b"main.py\0zeniba_shell.py\0"
-    rodata = tcp + udp + frozen
+    native_names = (b"zeniba_netsvc\0zeniba_wifi\0zeniba_wifiscan\0zeniba_net\0"
+                    if native else b"")
+    rodata = tcp + udp + frozen + native_names
     syms = [
         ("memp_TCP_SEG", RODATA, 12), ("memp_UDP_PCB", RODATA + 12, 12),
         ("mp_frozen_names", RODATA + 24, len(frozen)),
@@ -94,6 +97,15 @@ def sample_elf(base_ok=True):
         ("__StackLimit", BSS + 0x4000, 0), ("__StackBottom", 0x2007F000, 0),
         ("__StackTop", 0x20082000, 0), ("__psram_end__", 0x11000000, 0),
     ]
+    if native:
+        off = RODATA + 24 + len(frozen)
+        for name, size in (("zeniba_netsvc_module", len(b"zeniba_netsvc\0")),
+                           ("zeniba_wifi_module", len(b"zeniba_wifi\0")),
+                           ("zeniba_wifiscan_module", len(b"zeniba_wifiscan\0")),
+                           ("znlg_facade", len(b"zeniba_net\0")),
+                           ("znh_service_started", len(b"zeniba_net\0"))):
+            syms.append((name, off, size))
+            off += size
     return elf32([(".rodata", 1, RODATA, rodata), (".data", 1, 0x20000100, b"\0" * 64),
                   (".bss", 8, BSS, 0x3000)], syms)
 
@@ -291,10 +303,16 @@ def main():
     mutant("lwipopts UDP count", lambda f: None, lwip=dict(lw, MEMP_NUM_UDP_PCB=6), expect="MEMP_NUM_UDP_PCB")
     mutant("lwipopts MEM_SIZE", lambda f: None, lwip=dict(lw, MEM_SIZE=8004), expect="MEM_SIZE matches")
     mutant("free one byte short", lambda f: None, free=m.FREE_MIN - 1, expect="keeps at least")
-    # The netnative reserve is its own enforced floor (N45), below the V1 one.
+    # The V1 floor and the netnative-only reserve, exactly at the boundary.
+    check(m.FREE_MIN == 384 * 1024 == 393216, "the V1 384 KiB floor is unchanged")
+    check(m.FREE_MIN_NETNATIVE == 320 * 1024 == 327680, "the native-only reserve is 320 KiB")
     check(m.FREE_MIN_NETNATIVE < m.FREE_MIN, "the netnative reserve is below the V1 floor")
+    check(not failing(m.budget_checks("t", base, lw, tls, m.FREE_MIN, m.FREE_MIN)),
+          "the V1 floor passes at exactly 384 KiB")
+    check(failing(m.budget_checks("t", base, lw, tls, m.FREE_MIN - 1, m.FREE_MIN)),
+          "one byte under the V1 floor fails")
     check(not failing(m.budget_checks("t", base, lw, tls, m.FREE_MIN_NETNATIVE, m.FREE_MIN_NETNATIVE)),
-          "the netnative reserve passes at its floor")
+          "the netnative reserve passes at exactly 320 KiB")
     check(failing(m.budget_checks("t", base, lw, tls, m.FREE_MIN_NETNATIVE - 1, m.FREE_MIN_NETNATIVE)),
           "one byte under the netnative reserve fails")
     check(failing(m.budget_checks("t", base, lw, tls, m.FREE_MIN_NETNATIVE)),
@@ -315,15 +333,26 @@ def main():
     if header.is_file():
         check(not failing(m.layout_checks(m.layout_table(header.read_text()))),
               "the repository's zeniba_layout.h holds the V1 table")
+    check(m.V1_LAYOUT["FIRMWARE"] == (0, 2 * 1024 * 1024),
+          "the V1 firmware partition is still 2 MiB")
     table = dict(m.V1_LAYOUT)
     check(not failing(m.layout_checks(table)), "the V1 table passes")
     table["PUBLIC"] = (0x300000, 0xC01000)
     check(failing(m.layout_checks(table)), "a public partition one sector larger fails")
+    moved = dict(m.V1_LAYOUT)
+    moved["PUBLIC"] = (0x301000, 0xC00000)
+    check(failing(m.layout_checks(moved)), "a moved volume offset fails")
+    short = dict(m.V1_LAYOUT)
+    short["FIRMWARE"] = (0, 0x1FF000)
+    check(failing(m.layout_checks(short)), "a firmware partition smaller than 2 MiB fails")
     check(failing(m.layout_checks({k: v for k, v in m.V1_LAYOUT.items() if k != "RESERVED"})),
           "a missing partition fails")
     text = "".join("#define ZF_%s_OFFSET 0x%06Xu\n#define ZF_%s_BYTES 0x%06Xu\n" % (n, o, n, s)
                    for n, (o, s) in m.V1_LAYOUT.items())
     check(m.layout_table(text) == m.V1_LAYOUT, "layout_table reads the header defines")
+    lines = "\n".join(m.layout_lines(m.V1_LAYOUT))
+    check("FIRMWARE" in lines and "0x200000" in lines and "PUBLIC" in lines and "0x300000" in lines,
+          "layout_lines reports the 2 MiB firmware partition and the volume offsets")
     # The lists of the real image are N45's; these cases run on empty ones.
     real_lists = (m.FROZEN_ADDED, m.FROZEN_REMOVED)
     m.FROZEN_ADDED = m.FROZEN_REMOVED = ()
@@ -338,12 +367,72 @@ def main():
     check(failing(m.frozen_checks(["a.py"], ["a.py"] + gone[:-1] + ["other.py"])), "an unlisted removal fails")
     check(failing(m.frozen_checks(["a.py"], ["a.py"])), "a listed module still frozen fails")
 
-    # The report lines carry the deltas.
+    # N46: each rule's helper passes and a mutant fails its own check.
+    nn_names = ["main.py", "zeniba_shell.py"]
+    cand_names = nn_names + list(m.FROZEN_REMOVED)
+    nn_elf = m.Elf(sample_elf())
+    check(not failing(m.module_checks("t", nn_elf, nn_names, cand_names)),
+          "the frozen replacement and native builtin checks pass on the sample ELF")
+    bad = failing(m.module_checks("t", nn_elf, nn_names + ["zeniba_netapi.py"], cand_names))
+    check(len(bad) == 1 and "replaced V1 Python module" in bad[0],
+          "a fake frozen table that still contains zeniba_netapi fails (%r)" % bad)
+    bad = failing(m.module_checks("t", nn_elf, nn_names, nn_names + list(m.FROZEN_REMOVED[:-1])))
+    check(len(bad) == 1 and "candidate freezes every module" in bad[0],
+          "a candidate missing a replaced module fails (%r)" % bad)
+    e = m.Elf(sample_elf())
+    e.symbols.pop("zeniba_wifi_module")
+    bad = failing(m.module_checks("t", e, nn_names, cand_names))
+    check(len(bad) == 1 and "native module zeniba_wifi" in bad[0],
+          "a missing native builtin symbol fails (%r)" % bad)
+    e = m.Elf(sample_elf())
+    e.symbols.pop("znlg_facade")
+    bad = failing(m.module_checks("t", e, nn_names, cand_names))
+    check(len(bad) == 1 and "native module zeniba_net" in bad[0],
+          "a missing zeniba_net facade symbol fails (%r)" % bad)
+    bad = failing(m.module_checks("t", m.Elf(sample_elf(native=False)), nn_names, cand_names))
+    check(len(bad) == 4 and all("native module" in b for b in bad),
+          "missing native module symbols and strings fail (%r)" % bad)
+
+    check(not failing(m.digest_checks(m.V1_UF2_SHA256, "0" * 64)),
+          "the V1 digest matches and the native digest differs")
+    bad = failing(m.digest_checks("0" * 64, "1" * 64))
+    check(len(bad) == 1 and "candidate UF2 digest" in bad[0],
+          "a V1 candidate UF2 digest mismatch fails (%r)" % bad)
+
+    pins = {n: ("rev-" + n, "hash-" + n) for n in m.PIN_NAMES}
+    check(not failing(m.pin_checks(pins, dict(pins))),
+          "the SDK and dependency pins pass when both images match")
+    badpins = dict(pins)
+    badpins["lwip"] = ("other-rev", pins["lwip"][1])
+    bad = failing(m.pin_checks(pins, badpins))
+    check(len(bad) == 1 and "pin lwip" in bad[0], "a changed lwIP pin fails (%r)" % bad)
+    badpins = dict(pins)
+    badpins.pop("cyw43-driver")
+    bad = failing(m.pin_checks(pins, badpins))
+    check(len(bad) == 1 and "pin cyw43-driver" in bad[0], "a missing pin fails (%r)" % bad)
+    text = "".join("%s %s %s\n" % (n, r, h) for n, (r, h) in pins.items())
+    check(m.parse_pins(text) == pins, "parse_pins reads the pin manifest")
+    try:
+        m.parse_pins("lwip onlytwo\n")
+        check(False, "parse_pins refuses a malformed line")
+    except ValueError:
+        check(True, "parse_pins refuses a malformed line")
+    lines = "\n".join(m.pin_lines(pins))
+    check(all(n in lines and pins[n][0] in lines and pins[n][1] in lines for n in m.PIN_NAMES),
+          "pin_lines reports every pinned revision and hash")
+
+    # The report lines carry the deltas, native floor margin and net summary.
     lines = m.budget_lines(base, base, cfg, cfg, m.FREE_MIN, m.FREE_MIN + 8, 1000, 992)
     text = "\n".join(lines)
     check("firmware use" in text and "delta +8" in text and "delta -8" in text,
           "budget_lines reports the partition deltas")
     check(any(l.startswith("TCP_SEG") and "16 x 32 = 515" in l for l in lines), "budget_lines lists pools")
+    check("native floor margin" in text and str(m.FREE_MIN - m.FREE_MIN_NETNATIVE) in text,
+          "budget_lines reports the margin above the native floor")
+    check("net flash cost: 8 bytes more used (+8)" in text,
+          "budget_lines states the net flash cost versus V1")
+    check("SRAM GC heap delta: +0 bytes" in text and "frozen module delta: +0 modules" in text,
+          "budget_lines states the GC heap and frozen module deltas")
 
     if failures:
         print("%d check(s) failed" % len(failures), file=sys.stderr)

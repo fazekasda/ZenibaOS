@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Artifact audit for the netnative experiment image (tasks N03, N06).
+"""Artifact audit for the netnative experiment image (tasks N03, N06, N46).
 
 The netnative image is the V1 candidate with its board and version
 identity strings renamed to "netnative". The audit proves the rename
@@ -14,9 +14,7 @@ against the candidate it derives from, without rewriting either image
     UF2 pairs against the V1 flash layout;
   * V1 digest stability: the candidate UF2 digests to the value the
     current-build table of docs/v1-qualification.md records, and the
-    netnative UF2 digest differs from it;
-  * size: the netnative image is no larger than the candidate's and at
-    most SIZE_DELTA_MAX bytes smaller, the identity strings' share.
+    netnative UF2 digest differs from it.
 
 It also reports the budget of both images and the netnative deltas
 (N06):
@@ -37,14 +35,32 @@ It also reports the budget of both images and the netnative deltas
   * firmware partition use and free space, from layout.py;
   * frozen modules, from mp_frozen_names.
 
+The final module audit (N46) adds:
+
+  * frozen modules read from the built ELF: every replaced V1 Python
+    module is absent, the candidate still freezes each of them, and the
+    native built-ins zeniba_netsvc, zeniba_wifi, zeniba_wifiscan and the
+    zeniba_net facade the worker imports are present as ELF symbols and
+    strings;
+  * SDK and dependency pins (MicroPython, pico-sdk, lwIP, Mbed TLS and
+    cyw43-driver) from the two image derivations' pinned sources, with
+    the same revisions and hashes and the values reported;
+  * the V1 384 KiB floor and the netnative-only 320 KiB reserve at their
+    exact boundaries, the flash layout and volume offsets unchanged, and
+    the margin above the netnative reserve;
+  * the V1 candidate UF2 digest pinned to docs/v1-qualification.md;
+  * the net flash cost or savings, GC heap delta and frozen module delta
+    against V1.
+
 The budget checks fail when static SRAM runs into the GC heap, the GC
 heap into the stacks or the stacks out of SRAM; when an lwIP pool or
-the lwIP heap is not in .bss; when two TLS clients' record content
-does not fit the SRAM GC heap; when the firmware partition keeps less
-than FREE_MIN bytes; when a header value disagrees with the ELF; when
-zeniba_layout.h holds another partition table than V1_LAYOUT; and when
-the netnative frozen modules differ from the candidate's other than by
-FROZEN_ADDED and FROZEN_REMOVED.
+the lwIP heap is not in .bss; when two TLS clients' record content does
+not fit the SRAM GC heap; when the firmware partition keeps less
+than FREE_MIN (or FREE_MIN_NETNATIVE for the netnative image) bytes;
+when a header value disagrees with the ELF; when zeniba_layout.h holds
+another partition table than V1_LAYOUT; and when the netnative frozen
+modules differ from the candidate's other than by FROZEN_ADDED and
+FROZEN_REMOVED, or the native built-ins and facade are missing.
 
 Writes report.txt, budget.txt and picotool.txt to --out. Exits 1 on
 any failed check. The runtime library and the Arm/soft-float ABI belong
@@ -85,11 +101,11 @@ FREE_MIN = 384 * 1024
 # The reserve of the netnative image alone (N45). The Flash row of
 # docs/network-design.md asks to try the 384 KiB floor first and, if the
 # measured image cannot keep it, to set a separately justified reserve for
-# this image only. The wired image keeps 338,452 bytes free after the V1
-# Python service, its lab drivers and its C module are gone, 77,324 bytes less
+# this image only. The wired image keeps 338,316 bytes free after the V1
+# Python service, its lab drivers and its C module are gone, 77,460 bytes less
 # than the candidate (free 415,776). 320 KiB is 64 KiB under the V1 floor. It
 # is not the tightest round figure: 330 KiB would still pass but leave 532
-# bytes, no room for any later row. 320 KiB leaves 10,772 bytes (3.2%), so
+# bytes, no room for any later row. 320 KiB leaves 10,636 bytes (3.2%), so
 # each later row that adds code must free what it adds or ask for a new
 # decision. The partition table and volume offsets stay the V1 ones (the
 # layout check) and the V1 candidate and every other image keep FREE_MIN.
@@ -106,6 +122,19 @@ FROZEN_REMOVED = (
     "zeniba_net.py", "zeniba_net_device.py", "zeniba_netapi.py", "zeniba_wifi.py", "zeniba_wifiscan.py",
     "zeniba_p08.py", "zeniba_s02.py", "zeniba_net_cases.py", "zeniba_net_experiment.py",
 )
+# Native replacements the built ELF must carry. Each name is a module the
+# image's frozen Python imports or injects: the module object symbols and
+# the NUL-terminated name in .rodata must be present. zeniba_net is the
+# facade the worker imports; the handover installs znlg_facade() under it.
+NATIVE_MODULES = {
+    "zeniba_netsvc": ("zeniba_netsvc_module",),
+    "zeniba_wifi": ("zeniba_wifi_module",),
+    "zeniba_wifiscan": ("zeniba_wifiscan_module",),
+    "zeniba_net": ("znlg_facade", "znh_service_started"),
+}
+# SDK and dependency pins reported and compared between the native image
+# and V1. The manifests come from each image's pinned sources.
+PIN_NAMES = ("micropython", "pico-sdk", "lwip", "mbedtls", "cyw43-driver")
 # Two existing TLS clients must still fit (docs/network-design.md, TLS
 # and VM row).
 TLS_CLIENTS = 2
@@ -406,6 +435,99 @@ def layout_table(text):
     return parts
 
 
+# ---- final module audit (N46) ----
+
+def frozen_contains(frozen, module):
+    """Whether a frozen module table contains module (basename or path)."""
+    return any(n == module or n.endswith("/" + module) for n in frozen)
+
+
+def elf_has_string(elf, value):
+    """Whether the NUL-terminated value is in the ELF's .rodata."""
+    addr, size = elf.section(".rodata")
+    if not size:
+        return False
+    return value.encode() + b"\0" in elf.read(addr, size)
+
+
+def module_checks(tag, elf, nn_frozen, cand_frozen):
+    """The frozen replacement and native module checks as (ok, label,
+    detail) triples. The frozen names and the native module evidence are
+    read from the built ELF."""
+    out = []
+    still = [m for m in FROZEN_REMOVED if frozen_contains(nn_frozen, m)]
+    out.append((not still,
+                f"{tag}: every replaced V1 Python module is absent from mp_frozen_names",
+                f"still frozen {still}"))
+    missing_v1 = [m for m in FROZEN_REMOVED if not frozen_contains(cand_frozen, m)]
+    out.append((not missing_v1,
+                f"{tag}: the V1 candidate freezes every module the native image replaces",
+                f"candidate lacks {missing_v1}"))
+    for name, symbols in NATIVE_MODULES.items():
+        missing = [s for s in symbols if s not in elf.symbols]
+        named = elf_has_string(elf, name)
+        out.append((not missing and named,
+                    f"{tag}: native module {name} is present in the ELF",
+                    f"missing symbols {missing}, name string {'present' if named else 'absent'}"))
+    return out
+
+
+def digest_checks(cand_sha, nn_sha):
+    """The V1 rollback digest and distinct native digest as triples."""
+    return [
+        (cand_sha == V1_UF2_SHA256,
+         "candidate UF2 digest matches docs/v1-qualification.md", cand_sha),
+        (nn_sha != cand_sha,
+         "netnative UF2 digest differs from the V1 digest", nn_sha),
+    ]
+
+
+def parse_pins(text):
+    """{name: (rev, hash)} from a pin manifest of 'name rev hash' lines."""
+    pins = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 3 or not all(parts):
+            raise ValueError(f"malformed pin line: {line!r}")
+        pins[parts[0]] = (parts[1], parts[2])
+    return pins
+
+
+def pin_checks(nn_pins, cand_pins):
+    """SDK and dependency pin equality between the native and V1 images."""
+    out = []
+    for name in PIN_NAMES:
+        a, b = nn_pins.get(name), cand_pins.get(name)
+        same = a is not None and b is not None and a == b and all(a) and all(b)
+        out.append((same, f"pin {name}: native and V1 match",
+                    f"native {a}, candidate {b}"))
+    return out
+
+
+def pin_lines(pins):
+    """The pinned SDK and dependency revisions and hashes as report rows."""
+    rows = ["== SDK and dependency pins (reference/tufty2350/sources.nix)"]
+    for name in PIN_NAMES:
+        rev, h = pins.get(name, (None, None))
+        rows.append(f"{name:<34} rev {rev}  hash {h}")
+    return rows
+
+
+def layout_lines(table):
+    """The V1 flash layout and volume offsets as report rows."""
+    rows = ["== flash layout and volume offsets (zeniba_layout.h, V1 unchanged)"]
+    for name in V1_LAYOUT:
+        v = table.get(name)
+        if v is None:
+            rows.append(f"{name:<10} missing")
+        else:
+            rows.append(f"{name:<10} offset 0x{v[0]:06x}  bytes 0x{v[1]:06x} ({v[1]})")
+    return rows
+
+
 # ---- budget checks ----
 
 def budget_checks(tag, facts, lwip, tls, free, free_min=FREE_MIN):
@@ -535,11 +657,26 @@ def budget_lines(nn, cand, nn_cfg, cand_cfg, nn_free, cand_free, nn_use, cand_us
     rows.append("== firmware partition (layout.py)")
     row("firmware use", nn_use, cand_use)
     row("firmware free", nn_free, cand_free)
+    if nn_free is not None:
+        rows.append(f"{'native floor margin':<34} {nn_free - FREE_MIN_NETNATIVE:>8} bytes above "
+                    f"{FREE_MIN_NETNATIVE} (320 KiB)")
     rows.append("== frozen modules (mp_frozen_names)")
     row("frozen module count", len(nn["frozen"]), len(cand["frozen"]))
     rows.append("netnative added: " + (", ".join(sorted(set(nn["frozen"]) - set(cand["frozen"]))) or "none"))
     rows.append("netnative removed: " + (", ".join(sorted(set(cand["frozen"]) - set(nn["frozen"]))) or "none"))
     rows.append("netnative frozen: " + ", ".join(sorted(nn["frozen"])))
+    rows.append("== netnative versus V1")
+    if nn_use is not None and cand_use is not None:
+        d = nn_use - cand_use
+        words = "cost" if d > 0 else "savings" if d < 0 else "change"
+        rows.append(f"net flash {words}: {abs(d)} bytes {'more' if d > 0 else 'less' if d < 0 else 'equal'}"
+                    f" used ({d:+d})")
+    gc_delta = gc(nn) - gc(cand)
+    frozen_delta = len(nn["frozen"]) - len(cand["frozen"])
+    rows.append(f"SRAM GC heap delta: {gc_delta:+d} bytes")
+    rows.append(f"frozen module delta: {frozen_delta:+d} modules")
+    if nn_free is not None:
+        rows.append(f"native floor margin: {nn_free - FREE_MIN_NETNATIVE} bytes above {FREE_MIN_NETNATIVE}")
     return rows
 
 
@@ -574,6 +711,10 @@ def main():
                    help="experiment/storage/layout.py")
     p.add_argument("--layout-header", required=True, type=pathlib.Path,
                    help="firmware/storage/zeniba_layout.h")
+    p.add_argument("--pins", required=True, type=pathlib.Path,
+                   help="the netnative image's pinned-source manifest")
+    p.add_argument("--candidate-pins", required=True, type=pathlib.Path,
+                   help="the V1 candidate image's pinned-source manifest")
     p.add_argument("--out", required=True, type=pathlib.Path)
     args = p.parse_args()
 
@@ -628,16 +769,26 @@ def main():
           str(uses))
     if len(uses) == 2:
         check(uses[0] > 0, "netnative firmware use is reported", f"{uses[0]} bytes, candidate {uses[1]} bytes")
-    for ok, label, detail in layout_checks(layout_table(args.layout_header.read_text())):
+    layout = layout_table(args.layout_header.read_text())
+    for ok, label, detail in layout_checks(layout):
         check(ok, label, detail)
 
     # V1 digest stability: the candidate still builds the qualified
     # image, and the rename produces a different digest.
     nn_sha, cand_sha = sha256(nn_uf2), sha256(cand_uf2)
-    check(cand_sha == V1_UF2_SHA256,
-          "candidate UF2 digest matches docs/v1-qualification.md", cand_sha)
-    check(nn_sha != cand_sha,
-          "netnative UF2 digest differs from the V1 digest", nn_sha)
+    for ok, label, detail in digest_checks(cand_sha, nn_sha):
+        check(ok, label, detail)
+
+    # Pins: the SDK and dependency pins are the same for both images and
+    # reported below.
+    try:
+        nn_pins = parse_pins(args.pins.read_text())
+        cand_pins = parse_pins(args.candidate_pins.read_text())
+    except (OSError, ValueError) as e:
+        check(False, "the pinned-source manifests are readable", str(e))
+        nn_pins, cand_pins = {}, {}
+    for ok, label, detail in pin_checks(nn_pins, cand_pins):
+        check(ok, label, detail)
 
     # Size: the rename only shrinks identity strings.
     nn_elf_size, cand_elf_size = nn_elf.stat().st_size, cand_elf.stat().st_size
@@ -648,11 +799,15 @@ def main():
     # (N46) owns the comparison. The sizes are reported.
     check(nn_elf_size > 0 and nn_uf2.stat().st_size > 0, "netnative ELF and UF2 are not empty")
 
-    # Budget (N06): both images, then the netnative deltas.
-    nn_facts, cand_facts = elf_facts(Elf(nn_blob)), elf_facts(Elf(cand_blob))
-    for ok, label, detail in (target_checks("netnative", args.source, Elf(nn_blob).symbols)
+    # Budget (N06) and final module audit (N46): both images, then the
+    # netnative deltas.
+    nn_elf, cand_elf = Elf(nn_blob), Elf(cand_blob)
+    nn_facts, cand_facts = elf_facts(nn_elf), elf_facts(cand_elf)
+    for ok, label, detail in (target_checks("netnative", args.source, nn_elf.symbols)
                               + target_checks("candidate", args.candidate_source,
-                                              Elf(cand_blob).symbols)):
+                                              cand_elf.symbols)
+                              + module_checks("netnative", nn_elf, nn_facts["frozen"],
+                                              cand_facts["frozen"])):
         check(ok, label, detail)
     try:
         nn_cfg, cand_cfg = config(args.source), config(args.candidate_source)
@@ -663,11 +818,13 @@ def main():
     for ok, label, detail in (budget_checks("netnative", nn_facts, nn_cfg["lwip"], nn_cfg["tls"], nn_free,
                                              FREE_MIN_NETNATIVE)
                               + budget_checks("candidate", cand_facts, cand_cfg["lwip"],
-                                              cand_cfg["tls"], cand_free)
+                                              cand_cfg["tls"], cand_free, FREE_MIN)
                               + frozen_checks(nn_facts["frozen"], cand_facts["frozen"])):
         check(ok, label, detail)
     budget = budget_lines(nn_facts, cand_facts, nn_cfg, cand_cfg, nn_free, cand_free,
                           *(uses if len(uses) == 2 else (None, None)))
+    budget.extend(pin_lines(nn_pins))
+    budget.extend(layout_lines(layout))
     for name, (value, _, _) in TARGET_MACROS.items():
         budget.append(f"target macro {name} = {value} (source rules and ELF checked)")
 
