@@ -267,6 +267,14 @@ pub struct Station {
     sequence: u32,
 }
 
+/// The epoch and sequence a restarted machine starts from, given those of the
+/// last snapshot published: both move on, and neither is 0 (N45).
+pub const fn resume(epoch: u32, sequence: u32) -> (u32, u32) {
+    let next_epoch = if epoch == u32::MAX { 1 } else { epoch + 1 };
+    let next_sequence = if sequence == u32::MAX { 1 } else { sequence + 1 };
+    (next_epoch, next_sequence)
+}
+
 impl Station {
     /// An off station. `interface_epoch` and `sequence` continue the values of
     /// the snapshot published before, so that a restarted machine or a mode
@@ -583,6 +591,21 @@ fn failure_cause(failure: Failure) -> LinkCause {
 mod tests {
     use super::*;
     use std::vec::Vec;
+
+    // N45: a service restart in one VM continues the published values.
+    #[test]
+    fn restart_continues_epoch_and_sequence() {
+        let mut first = Station::new(0, 1, 1);
+        first.step(10, Input::Join(JoinRequest { timeout_ms: 1000, once: false, reads_up: false }));
+        first.step(20, Input::Shutdown);
+        let last = first.link();
+        let (e, s) = resume(last.interface_epoch, last.sequence);
+        let again = Station::new(30, e, s).link();
+        assert!(again.interface_epoch > last.interface_epoch);
+        assert!(again.sequence > last.sequence);
+        assert_eq!(resume(u32::MAX, u32::MAX), (1, 1));
+        assert_ne!(resume(u32::MAX - 1, 0).0, 0);
+    }
 
     /// A driver like V1's `StatusPort` in `test_service.py`: a join brings the
     /// link up only while `answer` is set, `stale` keeps it up after a leave,

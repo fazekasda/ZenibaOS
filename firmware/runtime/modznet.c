@@ -77,6 +77,16 @@ void znb_reset(void) {
     zno_port_unlock(s);
 }
 
+bool znb_last(zn_link_snapshot_t *out) {
+    uint32_t s = zno_port_lock();
+    bool have = published != 0;
+    if (have) {
+        *out = link_state;
+    }
+    zno_port_unlock(s);
+    return have;
+}
+
 znb_stats_t znb_stats(void) {
     uint32_t s = zno_port_lock();
     znb_stats_t copy = stats;

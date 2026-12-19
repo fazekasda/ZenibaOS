@@ -308,6 +308,17 @@ static mp_obj_t zt_state(mp_obj_t slot_in, mp_obj_t gen_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(zt_state_obj, zt_state);
 
+// last() -> (interface_epoch, sequence), or None while nothing is published.
+static mp_obj_t zt_last(void) {
+    zn_link_snapshot_t s;
+    if (!znb_last(&s)) {
+        return mp_const_none;
+    }
+    mp_obj_t items[2] = {mp_obj_new_int_from_uint(s.interface_epoch), mp_obj_new_int_from_uint(s.sequence)};
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zt_last_obj, zt_last);
+
 // stats() -> (publishes, signals, snapshots, restored, guest under lock,
 // lock depth)
 static mp_obj_t zt_stats(void) {
@@ -338,6 +349,7 @@ static const mp_rom_map_elem_t zt_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_race), MP_ROM_PTR(&zt_race_state_obj) },
     { MP_ROM_QSTR(MP_QSTR_state), MP_ROM_PTR(&zt_state_obj) },
     { MP_ROM_QSTR(MP_QSTR_stats), MP_ROM_PTR(&zt_stats_obj) },
+    { MP_ROM_QSTR(MP_QSTR_last), MP_ROM_PTR(&zt_last_obj) },
 };
 static MP_DEFINE_CONST_DICT(zt_globals, zt_globals_table);
 

@@ -752,6 +752,45 @@ q4.cancel()
 check(q4.result() == (14, 0), n + ": the new query cancels")
 done(n)
 
+# ---- a scanner of an old service (N45) ----
+#
+# The scan service numbers its readers from 1 again after a reset, so a new
+# reader can hold the number an old Scanner holds. The old Scanner must
+# neither poll nor cancel it.
+
+fresh()
+n = case("stale_scanner")
+zt.scan_rows([(b"lab-net", -48, 1, 6)])
+zt.set("scan_end", 0)
+old = ws.Scanner()
+check(old.start() is True, n + ": the old scanner starts")
+zt.reset()
+zt.attach(True)
+new = ws.Scanner()
+check(new.start() is True, n + ": the new scanner starts, with the old number")
+cancels = zt.get("scan_cancels")
+check(old.poll() == ws.FAILED and old.reason == ws.R_CANCELLED, n + ": the old scanner is cancelled, not scanning the new reader")
+check(zt.get("scan_cancels") == cancels, n + ": polling the old scanner released nothing")
+check(new.poll() == ws.SCANNING, n + ": the new reader still scans")
+done(n)
+
+fresh()
+n = case("stale_scanner_cancel")
+zt.set("scan_end", 0)
+old = ws.Scanner()
+old.start()
+zt.reset()
+zt.attach(True)
+new = ws.Scanner()
+new.start()
+cancels = zt.get("scan_cancels")
+old.cancel()
+check(zt.get("scan_cancels") == cancels, n + ": cancelling the old scanner reaches no reader")
+check(new.poll() == ws.SCANNING, n + ": the new reader with the same number still scans")
+new.cancel()
+check(zt.get("scan_cancels") == cancels + 1, n + ": the new scanner cancels its own reader")
+done(n)
+
 # ---- serialization (N45) ----
 #
 # Core 0 (the shell, the pages) and core 1 (the apps) both reach the rules.

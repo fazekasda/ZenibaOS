@@ -115,6 +115,7 @@ typedef struct {
 } zns_io_t;
 
 void znx_station_reset(uint32_t now, uint32_t epoch, uint32_t sequence);
+void znx_station_resume(uint32_t now, int32_t have, uint32_t epoch, uint32_t sequence);
 int32_t znx_station_step(uint32_t now, int32_t kind, int32_t a, int32_t b, int32_t c);
 void znx_station_link(znx_link_t *out);
 void znx_station_fill(zn_link_snapshot_t *out);
@@ -948,7 +949,12 @@ static bool start_service(void) {
     S.rng_ok = mbedtls_ctr_drbg_seed(&S.drbg, mbedtls_entropy_func, &S.entropy, (const unsigned char *)"zns", 3) == 0;
     zn_station_init(&S.st, &cyw43_state);
     znx_link_t l;
-    znx_station_reset(mp_hal_ticks_ms(), 1, 1);
+    // A restart in this VM continues the last published epoch and sequence:
+    // the watchers of the old service never see them repeat.
+    zn_link_snapshot_t last_pub = {0};
+    bool have_pub = znb_last(&last_pub);
+    znx_station_resume(mp_hal_ticks_ms(), have_pub ? 1 : 0, last_pub.interface_epoch,
+        last_pub.sequence);
     znx_station_link(&l);
     S.link = l;
     S.epoch = l.interface_epoch;
@@ -989,6 +995,8 @@ static void stop_service(void) {
     zn_time_shutdown(&S.tm);
     zn_scansvc_reset(mp_hal_ticks_ms());
     run_action(znx_station_step(mp_hal_ticks_ms(), 2, 0, 0, 0));
+    // The link is offline now: publish it, so a restart continues from it.
+    observe(mp_hal_ticks_ms());
     CYW43_THREAD_ENTER
     zn_tcp_close_reset(&S.cl, znl_epoch() + 1u);
     zn_tcp_rx_reset(&S.rx, znl_epoch() + 1u);

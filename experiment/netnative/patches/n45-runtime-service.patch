@@ -17,8 +17,8 @@
 +    // The znet module forgets its published state with them (N14b), and the
 +    // native network service ends: transfers, queries, the radio, the
 +    // bindings (N45). Core 1 has stopped, so nothing can call it.
-+    znb_reset();
 +    zns_vm_end();
++    znb_reset();
  }
 
  // Roots and core 1 bookkeeping of a VM, cleared when it ends and again before

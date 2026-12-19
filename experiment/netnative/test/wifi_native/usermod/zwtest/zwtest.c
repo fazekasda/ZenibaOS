@@ -361,6 +361,7 @@ void zn_scansvc_reset(uint32_t now_ms) {
     sc.resets++;
     sc.epoch++;
     sc.reader = 0;
+    sc.next_reader = 0; // a new service numbers its readers from 1 again
 }
 
 int zn_scan_count(uint32_t token) {

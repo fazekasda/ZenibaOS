@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# N45: build and run the native service restart host test.
+#
+# usage: run.sh <repository root> <work directory>
+#
+# Builds the production zeniba_net_service.c (included by the harness),
+# modznet.c and the Rust station machine and C ABI layer, with fake headers
+# and stubs for the hardware and network leaves. Stops a started service,
+# starts the next one in the same VM and requires the published interface
+# epoch and sequence to be strictly newer. Then reverts start_service() to
+# seeding 1, 1 in a copy of the production file and requires the test to
+# fail. Writes only below the work directory.
+set -euo pipefail
+
+root=$1
+work=$2
+here=$(cd "$(dirname "$0")" && pwd)
+cc=${CC:-cc}
+
+mkdir -p "$work"
+rs="$work/rules"
+mkdir -p "$rs/net/ffi"
+cp "$here/station_bridge.rs" "$rs/"
+cp "$root/firmware/src/net/abi.rs" "$root/firmware/src/net/station.rs" "$rs/net/"
+cp "$root/firmware/src/net/ffi/sync.rs" "$root/firmware/src/net/ffi/station.rs" "$rs/net/ffi/"
+rustc --edition 2024 --crate-type staticlib -C panic=abort -O \
+  -o "$rs/libstation.a" "$rs/station_bridge.rs" > "$work/rustc.log" 2>&1 || { cat "$work/rustc.log"; exit 1; }
+
+common=(-std=gnu11 -O1 -g -ffunction-sections -fdata-sections
+        -fsanitize=address,undefined -fno-sanitize-recover=all
+        -I "$here/include" -I "$root/firmware" -I "$root/firmware/runtime" -I "$root/firmware/net")
+
+# modznet.c and the leaf stubs do not depend on the service source.
+"$cc" "${common[@]}" -c "$root/firmware/runtime/modznet.c" -o "$work/modznet.o"
+"$cc" "${common[@]}" -c "$here/stubs.c" -o "$work/stubs.o"
+
+build() { # output binary, directory holding runtime/zeniba_net_service.c
+  local out=$1 dir=$2
+  "$cc" "${common[@]}" -DZNS_SERVICE_SOURCE="\"$dir/runtime/zeniba_net_service.c\"" \
+    -c "$here/test_service.c" -o "$dir/test_service.o"
+  "$cc" -fsanitize=address,undefined -Wl,--gc-sections -o "$out" \
+    "$dir/test_service.o" "$work/modznet.o" "$work/stubs.o" "$rs/libstation.a" \
+    -lpthread -ldl -lm
+}
+
+prepare() { # directory, service source
+  local dir=$1 svc=$2
+  mkdir -p "$dir/runtime"
+  cp "$svc" "$dir/runtime/zeniba_net_service.c"
+  ln -s "$root/firmware/net" "$dir/net"
+}
+
+status=0
+prepare "$work/normal" "$root/firmware/runtime/zeniba_net_service.c"
+build "$work/normal/test_service" "$work/normal"
+if ASAN_OPTIONS=detect_leaks=0 "$work/normal/test_service" > "$work/normal.log" 2>&1; then
+  cat "$work/normal.log"
+  grep -qx 'case_service_restart: ok (9 checks)' "$work/normal.log"
+  echo "ok   service restart test (status 0)"
+else
+  cat "$work/normal.log"
+  echo "FAIL service restart test"
+  exit 1
+fi
+
+# Mutant: start_service no longer resumes the last published values and
+# seeds 1, 1 as the held N45 head did. The same test must fail.
+prepare "$work/mutant" "$root/firmware/runtime/zeniba_net_service.c"
+sed -z -i 's|    zn_link_snapshot_t last_pub = {0};\n    bool have_pub = znb_last(&last_pub);\n    znx_station_resume(mp_hal_ticks_ms(), have_pub ? 1 : 0, last_pub.interface_epoch,\n        last_pub.sequence);|    znx_station_reset(mp_hal_ticks_ms(), 1, 1);|' \
+  "$work/mutant/runtime/zeniba_net_service.c"
+if cmp -s "$work/normal/runtime/zeniba_net_service.c" "$work/mutant/runtime/zeniba_net_service.c"; then
+  echo "FAIL mutant did not apply"
+  status=1
+else
+  build "$work/mutant/test_service" "$work/mutant"
+  rc=0
+  ASAN_OPTIONS=detect_leaks=0 "$work/mutant/test_service" > "$work/mutant.log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    cat "$work/mutant.log"
+    echo "FAIL mutant seeding 1, 1 was not caught"
+    status=1
+  elif grep -qE '^FAIL (epoch|sequence) strictly newer after restart$' "$work/mutant.log"; then
+    echo "ok   mutant seeding 1, 1 caught by: service_restart"
+  else
+    cat "$work/mutant.log"
+    echo "FAIL mutant failed elsewhere (exit $rc)"
+    status=1
+  fi
+fi
+
+if [ "$status" -eq 0 ]; then
+  echo "service restart host tests: ok"
+fi
+exit "$status"

@@ -54,6 +54,20 @@ pub extern "C" fn znx_station_reset(now: u32, epoch: u32, sequence: u32) {
     STATION.with(|s| *s = Station::new(now, epoch, sequence));
 }
 
+/// A new machine after a service restart in the same VM. `have` is nonzero
+/// when a snapshot was published: the machine continues it (`resume`), so
+/// the new service repeats neither the epoch nor the sequence. With none
+/// published it starts at 1 and 1.
+#[unsafe(no_mangle)]
+pub extern "C" fn znx_station_resume(now: u32, have: i32, epoch: u32, sequence: u32) {
+    let (e, s) = if have != 0 {
+        crate::net::station::resume(epoch, sequence)
+    } else {
+        (1, 1)
+    };
+    znx_station_reset(now, e, s);
+}
+
 fn reading(r: i32) -> Reading {
     match r {
         1 => Reading::Joining,

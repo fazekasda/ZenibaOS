@@ -145,6 +145,11 @@
 #            bounded event batch (N14b), on its own unix port (netznet in
 #            experiment/unix-ports.nix) with the real zeniba_ops.c and
 #            zeniba_net_ops.c and a test binding that plays the runtime.
+# serviceRestartTests: firmware/runtime/zeniba_net_service.c with modznet.c
+#            and the Rust station machine and C ABI layer, on the host with
+#            stubbed leaves: stop a started service, start it again in the
+#            same VM, and require the published interface epoch and sequence
+#            to be strictly newer; a mutant seeded at 1, 1 must fail.
 # legacyTests: firmware/runtime/zeniba_net_legacy.c, the native legacy network
 #            facade (N41), on its own unix port (variant zeniba-netlegacy,
 #            AddressSanitizer and UBSan) with the real zeniba_ops.c and a test
@@ -1609,13 +1614,61 @@ CMAKE
         [ "$status" -eq 0 ]
         for c in register_before_service error_snapshot watch_after_service publish_races_watch coalescing \
           bounded_batch no_retained_buffer failed_rooting failed_take_restores \
-          cancel_and_unwatch generation_isolation reset; do
+          cancel_and_unwatch generation_isolation reset last_published; do
           grep -qx "case_$c: ok" test-log
         done
         grep -qx 'modznet: ok' test-log
         mkdir "$out"
         cp test-log "$out/"
       '';
+
+  # N45: the production service stopped and started again in one VM. The
+  # harness includes zeniba_net_service.c unchanged, links the real modznet.c
+  # and the Rust station machine and C ABI layer, and stubs the hardware and
+  # network leaves. The mutant seeds start_service() at 1, 1.
+  serviceRestartTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-service-restart-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/service
+        ../../firmware/net
+        ../../firmware/runtime/modznet.c
+        ../../firmware/runtime/modznet.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_net_handover.h
+        ../../firmware/runtime/zeniba_net_legacy.h
+        ../../firmware/runtime/zeniba_net_life.h
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_net_service.c
+        ../../firmware/runtime/zeniba_net_service.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_supervisor.h
+        ../../firmware/runtime/zeniba_wifi_native.h
+        ../../firmware/src/net/abi.rs
+        ../../firmware/src/net/station.rs
+        ../../firmware/src/net/ffi/sync.rs
+        ../../firmware/src/net/ffi/station.rs
+      ];
+    };
+    nativeBuildInputs = [ rust ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      bash "$src/experiment/netnative/test/native/service/run.sh" "$src" "$TMPDIR/service" \
+        > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      grep -qx 'ok   service restart test (status 0)' test-log
+      grep -qx 'ok   mutant seeding 1, 1 caught by: service_restart' test-log
+      grep -qx 'service restart host tests: ok' test-log
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
 
   # N41: test/native/legacy on its own unix port, built here and not in
   # unix-ports.nix because the mutants rebuild it with a changed
@@ -2270,7 +2323,7 @@ CMAKE
         [ "$status" -eq 0 ]
         ! grep -q '^FAIL ' test-log
         for c in boot_and_profiles start_status_reconnect trial_joins disable_forget_power scan network_time \
-          system_reset pages stale_ids serialization; do
+          system_reset pages stale_ids stale_scanner stale_scanner_cancel serialization; do
           grep -qx "case_$c: ok" test-log
         done
         tail -n 1 test-log | grep -q '^wifi_native: ok ('
@@ -2294,6 +2347,8 @@ CMAKE
               cancel = "system_reset";
               unlocked = "serialization";
               stale = "stale_ids";
+              stale_poll = "stale_scanner";
+              stale_cancel = "stale_scanner_cancel";
             }
         )}
         src_c=$src/firmware/runtime/zeniba_wifi_native.c
@@ -2341,6 +2396,7 @@ in
     netOpsTests
     netLifeTests
     modznetTests
+    serviceRestartTests
     legacyTests
     handoverTests
     radioTests

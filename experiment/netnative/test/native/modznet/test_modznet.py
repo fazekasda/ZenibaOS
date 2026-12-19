@@ -290,6 +290,17 @@ def case_reset():
     check(fg.flush() == (1, [[snap(INITIAL, DOWN, 0, 1)]]), "initial again after reset")
 
 
+def case_last_published():
+    # What a restarted service continues from (N45).
+    clean()
+    check(zt.last() is None, "nothing published, nothing to continue")
+    zt.publish(STATION, UP, 0, 3, 5, 0)
+    zt.publish(STATION, DOWN, 0, 4, 6, 0)
+    check(zt.last() == (4, 6), "the last snapshot, not the first (%r)" % (zt.last(),))
+    zt.reset()
+    check(zt.last() is None, "a new VM starts again")
+
+
 CASES = [
     case_register_before_service,
     case_error_snapshot,
@@ -303,6 +314,7 @@ CASES = [
     case_cancel_and_unwatch,
     case_generation_isolation,
     case_reset,
+    case_last_published,
 ]
 
 for case in CASES:
