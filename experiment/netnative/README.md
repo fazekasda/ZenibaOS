@@ -358,21 +358,31 @@ recursive cross-core lock (`zwn_port_lock`). The order is the lock, then
 the transfer table, then CYW43. The test case `serialization` and the
 mutant `unlocked` cover it.
 
-**Stale queries.** `zwn_attach` and `zwn_reset` advance a service epoch.
-A time query or scanner remembers its epoch and never calls a service of
-another epoch, so a repeated ID from a new service cannot be read or
-cancelled through an old wrapper. Test case `stale_ids`, mutant `stale`.
+**Stale queries and scanners.** `zwn_attach` and `zwn_reset` advance a
+service epoch. A time query or scanner remembers its epoch and never calls a
+service of another epoch, so a repeated ID from a new service cannot be read
+or cancelled through an old wrapper. Test cases `stale_ids`, `stale_scanner`
+and `stale_scanner_cancel`, and mutants `stale`, `stale_poll` and
+`stale_cancel`.
+
+**Service restart.** `stop_service()` publishes the offline snapshot before
+it ends the service. `start_service()` continues the last published
+interface epoch and sequence through `znb_last()` and `znx_station_resume()`
+instead of seeding 1, 1, so watchers of the old service never see them
+repeat. On a VM reset `znb_reset()` runs after `zns_vm_end()`. Test
+`netnative-service-restart-tests` stops and restarts the production service
+in one VM with stubbed leaves; its mutant seeded at 1, 1 must fail.
 
 **Clock and TLS.** Nothing writes the RTC. The TLS client is the N36
 verified client with the earliest clock check; the trust anchor is read on
 the first TLS start.
 
-**Cost.** Firmware use 1,758,700 B (+77,324 B over the candidate), free
-338,452 B, SRAM GC heap 221,284 B (candidate 279,252 B). The audit uses a
+**Cost.** Firmware use 1,758,836 B (+77,460 B over the candidate), free
+338,316 B, SRAM GC heap 221,284 B (candidate 279,252 B). The audit uses a
 reserve of 320 KiB (327,680 B) for this image only, as the flash row of
-`docs/network-design.md` allows after the 384 KiB floor failed at 338,452 B
-free. Exact headroom is 10,772 B. 320 KiB is not the tightest round figure
-(330 KiB would leave 532 B); it is a 64 KiB step under the V1 floor that
+`docs/network-design.md` allows after the 384 KiB floor failed at 338,316 B
+free. Exact headroom is 10,636 B. 320 KiB is not the tightest round figure
+(330 KiB would leave 396 B); it is a 64 KiB step under the V1 floor that
 leaves room for one small row. The same audit proves that the partition
 table and every volume offset equal the V1 ones, that both images fit the V1
 layout and that the V1 candidate UF2 digest is unchanged. The audit tests
@@ -390,8 +400,10 @@ every service symbol, leaves no network symbol undefined, carries none of
 the gated symbols and no V1 `_zeniba_net`. `netnative-shell-workflow` runs
 the candidate and console fixtures and their mutants on the patched shell
 and volume owner with an adapter behind `zeniba_netsvc`. It proves the
-shell side only. Radio, DNS, TLS and clock behaviour on the badge need
-hardware evidence.
+shell side only. `netnative-service-restart-tests` runs the production
+service, modznet and Rust station code on the host with stubbed leaves,
+covering the restart epoch and sequence. Radio, DNS, TLS and clock
+behaviour on the badge need hardware evidence.
 
 **Evidence by kind (N45).** Adapter-only host evidence:
 `netnative-shell-workflow` passes both fixtures (`candidate`, `console`) with
@@ -402,7 +414,8 @@ evidence: `tufty2350-netnative` builds the Arm image from
 `zeniba_net_service.c` and the `znx_*` Rust layer, and
 `tufty2350-netnative-service-link` reads its ELF: every service, facade,
 handover and `znx_*` symbol is defined and no network symbol is undefined,
-while the N52, N59 and N57 bindings stay out. The unix test ports cover the
-Settings and time surface (`netnative-wifi-native-tests`, 184 checks) over
-the production `ffi/wifi.rs`. Nothing yet runs the native service against a
-radio; that is hardware evidence.
+while the N52, N59, N57 and N58 bindings stay out. The unix test ports cover
+the Settings and time surface (`netnative-wifi-native-tests`, 192 checks)
+over the production `ffi/wifi.rs`, and `netnative-service-restart-tests`
+covers the service restart transition with its mutant. Nothing yet runs the
+native service against a radio; that is hardware evidence.

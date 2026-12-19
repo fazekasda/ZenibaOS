@@ -1,12 +1,12 @@
-# ZenibaOS native networking experiment, registration skeleton (task N03).
+# ZenibaOS native networking experiment (started in N03, wired in N45).
 #
-# image:     the V1 candidate image under a separate name. N03 freezes no
-#            netnative code: the image renames the board string and the
-#            version string to "netnative" and installs the same artifacts
-#            as zenibaos-netnative.*. The native stack arrives in later
-#            rows (N04 onward) and must stay disabled outside this image,
-#            so nothing here changes the default package, the benchmark
-#            image list or any V1 artifact.
+# image:     the experimental native-networking image. It links the
+#            production native service, the firmware/src/net/ffi layer, the
+#            network leaves, the legacy facade, the handover and the native
+#            Settings and time modules; it is not a rename-only V1 build.
+#            `renamed` is the rename-only V1 image kept for the port lock
+#            and isolation checks. Nothing here changes the default V1
+#            package, the benchmark image list or any V1 artifact.
 # check:     test/audit/test_audit.py, then audit.py against this image
 #            and the V1 candidate it derives from: distinct identity in
 #            the picotool info and the ELF,
@@ -2240,7 +2240,7 @@ CMAKE
         arm-none-eabi-nm "$elf" > syms
         arm-none-eabi-nm ${cand}/zenibaos-v1-candidate.elf > v1syms
         # The production rules (Rust, firmware/src/net/ffi).
-        for f in znx_station_reset znx_station_step znx_station_link znx_station_fill \
+        for f in znx_station_resume znx_station_step znx_station_link znx_station_fill \
                  znx_xfer_open znx_xfer_poll znx_xfer_interrupt znx_xfer_reset znx_xfer_shutdown \
                  znx_xfer_owner_stopped znx_time_query znx_time_poll znx_scan_request \
                  znx_wifi_attach znx_wifi_save znx_wifi_start znx_wifi_join_network znx_wifi_reconnect; do
@@ -2251,7 +2251,7 @@ CMAKE
         for f in zns_vm_start zns_vm_end zns_dns_start zns_connect zns_tls_start zns_handshake \
                  zns_alive zns_notify zns_utc_year zwn_init zwn_attach zwn_reset zwn_port_lock \
                  znlg_bind znlg_notify znlg_owner_stopped znlg_shutdown znh_step znh_service_started \
-                 znh_service_stopped znb_publish znb_reset znl_stop_slot zno_port_lock \
+                 znh_service_stopped znb_last znb_publish znb_reset znl_stop_slot zno_port_lock \
                  zn_station_run zn_station_observe zn_resolver_start zn_resolver_epoch zn_time_step \
                  zn_scansvc_step zn_tcp_connect_start zn_tcp_rx_adopt zn_tcp_close_stream \
                  zn_tls_client_start zt_load zpv_attach zpv_detach dns_flush_all; do
