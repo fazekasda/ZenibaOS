@@ -167,7 +167,13 @@
 #            the 65,536-byte fixture body while the foreground changes through
 #            Home and the launcher. Requires one GET, the expected request
 #            bytes and Minutely digest, one status-0 result, no repeat in the
-#            60 s period and a clean shutdown, with V1 modules absent.
+#            60 s period and a clean shutdown, with V1 modules absent. Then
+#            plants two mutants of firmware/runtime/zeniba_net_service.c in a
+#            writable copy and rebuilds the port incrementally: disabling
+#            znx_xfer_poll() in step() must fail the workflow at the paced
+#            response/GET check, and disabling znh_step() in step() must fail
+#            it at the handover EV_NET check. Both mutant runs must exit
+#            nonzero with that first FAIL line, not a build error.
 # legacyTests: firmware/runtime/zeniba_net_legacy.c, the native legacy network
 #            facade (N41), on its own unix port (variant zeniba-netlegacy,
 #            AddressSanitizer and UBSan) with the real zeniba_ops.c and a test
@@ -1795,10 +1801,15 @@ CMAKE
     dontConfigure = true;
     dontStrip = true;
     buildPhase = ''
+      work="$TMPDIR/service-workflow"
+      repo="$work/repo"
+      mkdir -p "$work"
+      cp -RL --no-preserve=mode "$src" "$repo"
+
       status=0
-      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/service_workflow/run.sh" \
-        "$src" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
-        ${pinned.mbedtls} "$TMPDIR/service-workflow" > test-log 2>&1 || status=$?
+      JOBS=$NIX_BUILD_CORES bash "$repo/experiment/netnative/test/native/service_workflow/run.sh" \
+        "$repo" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$work" > test-log 2>&1 || status=$?
       cat test-log
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
@@ -1808,8 +1819,43 @@ CMAKE
       grep -qx 'ok   unix port built' test-log
       grep -qx 'service workflow: ok' test-log
       grep -qx 'ok   test run (status 0)' test-log
+
+      service="$repo/firmware/runtime/zeniba_net_service.c"
+      cp "$service" "$work/zeniba_net_service.c.orig"
+
+      # Mutant 1: step() no longer polls the native transfer machine.
+      substituteInPlace "$service" \
+        --replace-fail '    znx_xfer_poll(link, now);' '    (void)0;'
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$repo/experiment/netnative/test/native/service_workflow/run.sh" \
+        "$repo" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$work" polling > mutant-polling.log 2>&1 || status=$?
+      cat mutant-polling.log
+      [ "$status" -ne 0 ]
+      grep -qx 'ok   unix port rebuilt for mutant polling' mutant-polling.log
+      test "$(grep -m1 '^FAIL ' mutant-polling.log)" = \
+        'FAIL the paced HTTPS response is in progress after association, DHCP and DNS'
+      ! grep -qE 'AddressSanitizer|runtime error:' mutant-polling.log
+
+      # Mutant 2: step() no longer advances the worker handover.
+      cp "$work/zeniba_net_service.c.orig" "$service"
+      touch "$service"
+      substituteInPlace "$service" \
+        --replace-fail '    znh_step();' '    (void)0;'
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$repo/experiment/netnative/test/native/service_workflow/run.sh" \
+        "$repo" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$work" handover > mutant-handover.log 2>&1 || status=$?
+      cat mutant-handover.log
+      [ "$status" -ne 0 ]
+      grep -qx 'ok   unix port rebuilt for mutant handover' mutant-handover.log
+      test "$(grep -m1 '^FAIL ' mutant-handover.log)" = \
+        'FAIL the production handover delivered EV_NET to the worker'
+      ! grep -qE 'AddressSanitizer|runtime error:' mutant-handover.log
+
+      echo 'ok   mutants polling and handover caught'
       mkdir "$out"
-      cp test-log "$out/"
+      cp test-log mutant-polling.log mutant-handover.log "$out/"
     '';
   };
 

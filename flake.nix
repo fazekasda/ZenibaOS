@@ -406,7 +406,8 @@
           # rules, resolver, lwIP and Mbed TLS; only board I/O is substituted.
           netnative-service-host-tests = netnative.serviceHostTests;
           # Task N45. The patched shell drives the production service through
-          # Minutely's verified TLS download while the foreground changes.
+          # Minutely's verified TLS download while the foreground changes;
+          # mutants disabling polling or handover in step() must fail.
           netnative-service-workflow = netnative.serviceWorkflowTests;
           # Task N41. The legacy network facade over the real N40 transfer,
           # on an isolated unix port with the V1 modules as the oracle.
