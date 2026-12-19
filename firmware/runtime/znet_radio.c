@@ -87,6 +87,19 @@ int znr_holder(znr_grant_t *out) {
     return service != NULL ? service->holder(service_ctx, out) : 0;
 }
 
+const znr_service_t *znr_service(void **ctx) {
+    if (ctx != NULL) {
+        *ctx = service_ctx;
+    }
+    return service;
+}
+
+void znr_link(zn_link_snapshot_t *out) {
+    uint32_t s = zno_port_lock();
+    *out = latest;
+    zno_port_unlock(s);
+}
+
 void znr_owner_stopped(uint8_t slot, uint32_t generation) {
     count(&stats.owner_stops);
     if (service != NULL) {

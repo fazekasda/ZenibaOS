@@ -168,6 +168,19 @@
 #            clean release and rejoin, failed cleanup and reboot, and mutants
 #            of the binding and the machines that named cases must catch. No
 #            image links the binding; N45 enables it with ZNET_WITH_RADIO.
+# wlanTests: firmware/runtime/znet_wlan.c, the familiar WLAN aliases of znet
+#            (WLAN objects, status, config, ifconfig, ipconfig, connect,
+#            scan tuples, pending results and the authority check of every
+#            setter) (N59), on its own unix port (variant zeniba-netwlan,
+#            AddressSanitizer and UBSan) beside the N52 radio binding and
+#            modznet.c, with the real claim.rs, mode.rs and scan.rs behind
+#            the radio service and the real scan.c and scan_service.c over
+#            the N26 scripted driver. Cases for stale and foreign grants,
+#            a new generation of a slot, scan ownership and cancellation,
+#            owner stop, VM reset and redaction of synthetic keys, and
+#            mutants of the binding and of scan.rs that named cases must
+#            catch. No image links the binding; N45 enables it with
+#            ZNET_WITH_WLAN.
 # timeQueryTests: firmware/net/time_query.c, the system time query (N29),
 #            with the real resolver.c and udp.c and the rules of
 #            firmware/src/net/sntp.rs through a test-only Rust shim, over
@@ -1586,6 +1599,80 @@ let
     '';
   };
 
+  # N59: test/native/wlan on its own unix port, built here for the same reason
+  # as radioTests: the mutants rebuild it with a changed znet_wlan.c or scan.rs.
+  # run.sh builds one Rust library (radio_bridge.rs of the N52 test, which
+  # includes the real claim.rs, mode.rs and scan.rs, and scan_rules.rs of the
+  # N26 test over an unchanged scan.rs), the port with znet_wlan.c,
+  # znet_radio.c, modznet.c (with ZNET_WITH_RADIO and ZNET_WITH_WLAN), the
+  # real scan.c and scan_service.c and the _znrtest and _znwtest bindings,
+  # and runs test_wlan.py. The greps name every case and the result counts.
+  wlanTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-wlan-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/wlan
+        ./test/native/radio
+        ./test/scan_service
+        ../network-service/test/scan_stub
+        ../../firmware/net/net_abi.h
+        ../../firmware/net/scan.c
+        ../../firmware/net/scan.h
+        ../../firmware/net/scan_service.c
+        ../../firmware/net/scan_service.h
+        ../../firmware/runtime/znet_radio.c
+        ../../firmware/runtime/znet_radio.h
+        ../../firmware/runtime/znet_wlan.c
+        ../../firmware/runtime/znet_wlan.h
+        ../../firmware/runtime/modznet.c
+        ../../firmware/runtime/modznet.h
+        ../../firmware/runtime/zeniba_ops.c
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_net_ops.c
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/src/net/abi.rs
+        ../../firmware/src/net/claim.rs
+        ../../firmware/src/net/handles.rs
+        ../../firmware/src/net/mode.rs
+        ../../firmware/src/net/scan.rs
+        ../../firmware/src/net/station.rs
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.python3
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/wlan/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/wlan" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in constants_and_aliases queries_need_no_claim authority_each_setter stale_and_foreign_grants key_rules \
+        sta_active_connect_disconnect ap_staging staged_claim_isolation config_rules ifconfig_ipconfig \
+        stations_authority status_values scan_pending_and_results scan_filters_and_arguments scan_ownership \
+        scan_cancel_and_errors owner_stop_and_reset redaction; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   bridge library from claim.rs, mode.rs and scan.rs' test-log
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'wlan: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 25
+      test "$(tail -n 1 test-log)" = "wlan binding host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # The runtime directory the link check builds from: the image's runtime
   # sources with the N13 and N14a patches applied and the two network
   # tables and the N14b znet module (modznet.c) added to the user C module,
@@ -1600,6 +1687,8 @@ let
         src = fs.toSource {
           root = ../..;
           fileset = fs.unions [
+            ../../firmware/net/scan.h
+            ../../firmware/net/scan_service.h
             ../../firmware/net/net_abi.h
             ../../firmware/runtime
             ./patches/n13-runtime-net-life.patch
@@ -1612,6 +1701,7 @@ let
         cp -r "$src/firmware/runtime" "$out"
         chmod -R u+w "$out"
         cp "$src/firmware/net/net_abi.h" "$out/"
+        cp "$src/firmware/net/scan.h" "$src/firmware/net/scan_service.h" "$out/"
         (cd "$out" && patch -s -p3 --no-backup-if-mismatch < "$src/experiment/netnative/patches/n13-runtime-net-life.patch")
         (cd "$out" && patch -s -p3 --no-backup-if-mismatch < "$src/experiment/netnative/patches/n14a-runtime-port-lock.patch")
         grep -q '^uint32_t zno_port_lock(void) {$' "$out/zeniba_runtime.c"
@@ -1631,7 +1721,8 @@ let
             ''${CMAKE_CURRENT_LIST_DIR}/modznet.c
             ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_legacy.c
             ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_handover.c
-            ''${CMAKE_CURRENT_LIST_DIR}/znet_radio.c'
+            ''${CMAKE_CURRENT_LIST_DIR}/znet_radio.c
+            ''${CMAKE_CURRENT_LIST_DIR}/znet_wlan.c'
         # Keep them with --undefined: the linker would otherwise drop what
         # nothing references, and an unresolved symbol in it would pass.
         cat >> "$out/micropython.cmake" <<'CMAKE'
@@ -1708,12 +1799,12 @@ CMAKE
           grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined in $elf"; exit 1; }
           say "ok   $f defined"
         done
-        if grep -qE " U (zno|znl|znlg|znh|znb|znet|znr)_" syms; then say "FAIL undefined network symbol"; exit 1; fi
-        say "ok   no undefined zno_, znl_, znlg_, znh_, znb_, znet_ or znr_ symbol"
+        if grep -qE " U (zno|znl|znlg|znh|znb|znet|znr|znw)_" syms; then say "FAIL undefined network symbol"; exit 1; fi
+        say "ok   no undefined zno_, znl_, znlg_, znh_, znb_, znet_, znr_ or znw_ symbol"
         # The default netnative image carries none of it.
         arm-none-eabi-nm ${image}/zenibaos-netnative.elf > base
-        if grep -qE " (zno|znl|znlg|znh|znb|znet|znr)_" base; then say "FAIL default image has network symbols"; exit 1; fi
-        say "ok   default netnative image has no zno_, znl_, znlg_, znh_, znb_, znet_ or znr_ symbol"
+        if grep -qE " (zno|znl|znlg|znh|znb|znet|znr|znw)_" base; then say "FAIL default image has network symbols"; exit 1; fi
+        say "ok   default netnative image has no zno_, znl_, znlg_, znh_, znb_, znet_, znr_ or znw_ symbol"
         # N52: znet_radio.c is compiled with the board flags, but nothing
         # references it before N45 and it is not kept with --undefined (its
         # port function znr_port_reboot has no definition yet), so the linker
@@ -1721,6 +1812,10 @@ CMAKE
         # that it is in the image.
         if grep -qE " [TtRrDdBb] znr_" syms; then say "FAIL znr_ symbol linked before N45"; exit 1; fi
         say "ok   znr_ binding compiled and dropped by the linker"
+        # N59: the same for znet_wlan.c. Its port function znw_port_now_ms and
+        # the scan service it calls have no definition before N45.
+        if grep -qE " [TtRrDdBb] znw_" syms; then say "FAIL znw_ symbol linked before N45"; exit 1; fi
+        say "ok   znw_ binding compiled and dropped by the linker"
         say "netnative port lock link: ok"
         mkdir "$out"
         cp test-log "$out/"
@@ -1832,6 +1927,7 @@ in
     legacyTests
     handoverTests
     radioTests
+    wlanTests
     multicastTests
     portLockLink
     timeQueryTests

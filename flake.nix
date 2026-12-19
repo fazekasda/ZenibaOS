@@ -406,6 +406,10 @@
           # Task N52. The radio control binding over the real N47 claims, N51
           # mode machine and N26 scan rules, on an isolated unix port.
           netnative-radio-tests = netnative.radioTests;
+          # Task N59. The WLAN aliases of znet over the radio binding, the real
+          # claims and mode machine and the real scan service, on an isolated
+          # unix port.
+          netnative-wlan-tests = netnative.wlanTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =
