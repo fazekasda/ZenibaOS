@@ -120,6 +120,10 @@
 # udpTests: firmware/net/udp.c, raw UDP endpoints (N27), over the pinned
 #            lwIP core with the N07 options: ASan and UBSan and plain, a
 #            model differential, planted mutants and an Arm compile.
+# portalDnsTests: firmware/net/portal_dns.c, the AP-only portal DNS
+#            responder (N77), with the N27 UDP endpoints over the pinned
+#            lwIP core: ASan and UBSan and plain, planted mutants and an
+#            Arm compile.
 # tcpTxTests: firmware/net/tcp_tx.c, the raw TCP stream send (N32), over
 #            the pinned lwIP core with the N07 options and a real N30
 #            connect: ASan and UBSan and plain, a differential against V1
@@ -229,6 +233,16 @@
 #            caps, from their headers. Directed cases and planted mutants. No
 #            image carries the module; N45 wires it, and the model also answers
 #            the readiness of N58.
+# httpClientTests: firmware/runtime/znet_http_client.c, the `znet.request`
+#            HTTP/HTTPS client binding (N64), on its own unix port (variant
+#            zeniba-nethttp) with a real plain HTTP and verified-TLS server
+#            on the pinned lwIP core and Mbed TLS, the production N30 to N36
+#            transport leaves and the N62 serializer / N63 parser through
+#            firmware/src/net/ffi/http.rs. Cases for plain and TLS requests,
+#            headers, non-200, HEAD, partial upload writer and download,
+#            chunked and close-delimited bodies, cancel, timeout, methods and
+#            framing, one request per call and fail-closed TLS/clock/anchor
+#            cases, plus planted mutants of the binding and FFI.
 # pollTests: firmware/runtime/znet_poll.c, the poll ioctl of those sockets and
 #            the `_znet_poll` poller (N58), on its own unix port (variant
 #            zeniba-netpoll) over the same model, whose poll() is written from
@@ -1883,6 +1897,38 @@ PYDUP
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no image and no unix port. 16 cases, 2 builds, 22 mutants and the
+  # Arm compile.
+  portalDnsTests =
+    pkgs.runCommandCC "check-netnative-portal-dns-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/lwip/include
+            ./test/native/portal_dns
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/portal_dns/run.sh" "$src/firmware/net" \
+          ${lwipSrc} "$src/experiment/netnative/test/lwip/include" "$TMPDIR/portal_dns" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 41
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 22
+        grep -q '^ok   arm compile ' test-log
+        grep -qx 'portal dns host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   # Needs no image and no unix port. 23 cases, 2 builds, the symbol
   # check, 10 mutants and the Arm compile.
   timeQueryTests =
@@ -2943,6 +2989,74 @@ PYDUP
     '';
   };
 
+  # N64: the znet.request HTTP/HTTPS client binding, firmware/runtime/
+  # znet_http_client.c with modznet.c (ZNET_WITH_HTTP), the N62 request
+  # serializer and N63 response parser through firmware/src/net/ffi/http.rs,
+  # and the real lwIP/TLS fixture on a unix port with ASan and UBSan. No image
+  # links it.
+  httpClientTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-http-client-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/http_client
+        ./test/native/tls_client
+        ./test/lwip/include
+        ../../firmware/net
+        ../../firmware/runtime/znet_http_client.c
+        ../../firmware/runtime/znet_http_client.h
+        ../../firmware/runtime/modznet.c
+        ../../firmware/runtime/modznet.h
+        ../../firmware/runtime/zeniba_ops.c
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_net_ops.c
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/src/net/http/body.rs
+        ../../firmware/src/net/http/head.rs
+        ../../firmware/src/net/http/request.rs
+        ../../firmware/src/net/http/response.rs
+        ../../firmware/src/net/ffi/sync.rs
+        ../../firmware/src/net/ffi/http.rs
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.openssl
+      pkgs.python3
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/http_client/run.sh" \
+        "$src" ${reference.sources.micropython} ${lwipSrc} ${pinned.mbedtls} "$TMPDIR/http" \
+        > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in plain_get verified_tls non_200_body head_response partial_upload_writer \
+        upload_writer_errors upload_read_writer headers_mutation_gc \
+        head_then_bad_body_same_packet head_then_truncated_eof \
+        owner_stop_releases_parsers http_reset_releases_parsers \
+        http_shutdown_releases_parsers lifetime_close_cancel \
+        partial_download chunked_download close_delimited cancel_mid_download \
+        cancel_mid_upload timeout headers_validation methods_and_framing \
+        one_request_per_call wrong_name_fail_closed untrusted_chain_fail_closed \
+        expired_cert_fail_closed unset_clock_fail_closed bad_anchor_fail_closed; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'http client: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 10
+      test "$(tail -n 1 test-log)" = "http client host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # The runtime directory the link check builds from: the image's runtime
   # sources with the N13 and N14a patches applied and the two network
   # tables and the N14b znet module (modznet.c) added to the user C module,
@@ -3386,6 +3500,7 @@ in
     tcpConnectTests
     tcpTxTests
     udpTests
+    portalDnsTests
     tcpRxTests
     tcpCloseTests
     tcpListenTests
@@ -3404,6 +3519,7 @@ in
     pollTests
     guestResolverTests
     examplesTests
+    httpClientTests
     multicastTests
     mdnsPublishTests
     portLockLink
