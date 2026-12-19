@@ -2789,13 +2789,14 @@ PYDUP
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
       for c in standard_imports package_shadowing unbound_system_imports cache_isolation \
-        numeric_lookup named_lookup teardown_cancels lookup_errors; do
+        numeric_lookup named_lookup teardown_cancels reset_cancels worker_lookup rebind_cancels \
+        lookup_errors; do
         grep -qx "case_$c: ok" test-log
       done
       grep -qx 'ok   loader staged with the guest resolver patch' test-log
       grep -qx 'ok   unix port built' test-log
       grep -qx 'guest resolver: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 12
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 15
       test "$(tail -n 1 test-log)" = "guest resolver host tests: ok"
     '';
     installPhase = ''
