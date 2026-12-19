@@ -434,6 +434,10 @@
           # Task N58. The poll ioctl and the poller over those sockets and the same
           # model, on its own isolated unix port.
           netnative-poll-tests = netnative.pollTests;
+          # Task N60. The guest resolver seam of zeniba_loader.c, staged from a
+          # netnative-owned patch, with its managed module imports and N23
+          # address lookup, on an isolated unix port.
+          netnative-guest-resolver-tests = netnative.guestResolverTests;
           netnative-http-client-tests = netnative.httpClientTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
