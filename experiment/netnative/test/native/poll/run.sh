@@ -55,6 +55,12 @@ mutants=(
   "service_defects|znet_socket.c|s/if (rc != 0 || (bits \& ~ZNSK_READY_MASK) != 0) {/if (rc != 0) {/"
   # a service error other than BADF is passed on as no readiness
   "service_defects|znet_socket.c|s/if (rc != 0 || (bits \& ~ZNSK_READY_MASK) != 0) {/if (rc < -ZNSK_E_IO || (bits \& ~ZNSK_READY_MASK) != 0) {/"
+  # a call from inside a pass is let through
+  "reentrancy|znet_poll.c|s/^    if (self->busy) {\$/    if (0) {/"
+  # the poller stays busy after an exception
+  "stale_handles|znet_poll.c|/^static mp_obj_t znpl_poll(/,/^}/ s/^    self->busy = false;\$/    (void)0;/"
+  # the poller stays busy after a pass
+  "object_results|znet_poll.c|/^static mp_obj_t znpl_poll(/,/^}/ s/^        self->busy = false;\$/        (void)0;/"
   # a socket is always writable
   "masks|znet_socket.c|s/^    \*ready = bits;\$/    *ready = bits | ZNSK_READY_OUT;/"
 )

@@ -1677,12 +1677,12 @@ let
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
       for c in module object_results zero_time blocking_waits masks states error_and_hangup no_idle_spin \
-        stale_handles service_defects lifecycle; do
+        stale_handles service_defects lifecycle reentrancy; do
         grep -qx "case_$c: ok" test-log
       done
       grep -qx 'ok   unix port built' test-log
       grep -qx 'poll: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 18
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 21
       test "$(tail -n 1 test-log)" = "poll host tests: ok"
     '';
     installPhase = ''

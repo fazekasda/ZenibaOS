@@ -65,6 +65,7 @@ mp_uint_t znpl_socket_poll(mp_obj_t sock, uintptr_t requested, int *errcode) {
 typedef struct {
     mp_obj_base_t base;
     uint8_t count;
+    bool busy; // a pass is running: its objects may call back into the poller
     uint8_t events[ZNPL_WATCH_MAX];
     mp_obj_t obj[ZNPL_WATCH_MAX];
 } znpl_poll_t;
@@ -83,9 +84,20 @@ static int find(const znpl_poll_t *self, mp_obj_t obj) {
     return -1;
 }
 
+// A pass asks Python-level objects (io.IOBase subclasses) whose ioctl is guest
+// code, which can call back into this poller. While a pass runs, every call on
+// the same poller raises OSError(EBUSY) and changes nothing, so the pass reads
+// arrays no one else writes.
+static void check_idle(const znpl_poll_t *self) {
+    if (self->busy) {
+        mp_raise_OSError(MP_EBUSY);
+    }
+}
+
 // register(obj[, eventmask])
 static mp_obj_t znpl_register(size_t n_args, const mp_obj_t *args) {
     znpl_poll_t *self = poll_ptr(args[0]);
+    check_idle(self);
     mp_obj_t obj = args[1];
     uint8_t events = (uint8_t)(n_args > 2 ? (mp_obj_get_int(args[2]) & ASKABLE) : (MP_STREAM_POLL_RD | MP_STREAM_POLL_WR));
     (void)mp_get_stream_raise(obj, MP_STREAM_OP_IOCTL);
@@ -107,6 +119,7 @@ static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(znpl_register_obj, 2, 3, znpl_registe
 // unregister(obj): nothing for an object that is not registered.
 static mp_obj_t znpl_unregister(mp_obj_t self_in, mp_obj_t obj) {
     znpl_poll_t *self = poll_ptr(self_in);
+    check_idle(self);
     int at = find(self, obj);
     if (at >= 0) {
         for (unsigned i = (unsigned)at; i + 1u < self->count; ++i) {
@@ -124,6 +137,7 @@ static MP_DEFINE_CONST_FUN_OBJ_2(znpl_unregister_obj, znpl_unregister);
 // modify(obj, eventmask)
 static mp_obj_t znpl_modify(mp_obj_t self_in, mp_obj_t obj, mp_obj_t mask) {
     znpl_poll_t *self = poll_ptr(self_in);
+    check_idle(self);
     int at = find(self, obj);
     if (at < 0) {
         mp_raise_OSError(MP_ENOENT);
@@ -133,16 +147,8 @@ static mp_obj_t znpl_modify(mp_obj_t self_in, mp_obj_t obj, mp_obj_t mask) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_3(znpl_modify_obj, znpl_modify);
 
-// poll(0) -> [(obj, flags), ...]
-static mp_obj_t znpl_poll(size_t n_args, const mp_obj_t *args) {
-    znpl_poll_t *self = poll_ptr(args[0]);
-    // Only the timeout 0 is allowed: nothing here waits. A value that is no
-    // integer is a TypeError and is not counted.
-    if (n_args < 2 || args[1] == mp_const_none || mp_obj_get_int(args[1]) != 0) {
-        COUNT(rejected);
-        mp_raise_OSError(MP_EOPNOTSUPP);
-    }
-    COUNT(polls);
+// One pass, with the poller marked busy by the caller.
+static mp_obj_t pass(znpl_poll_t *self) {
     uint32_t flags[ZNPL_WATCH_MAX];
     size_t ready = 0;
     for (unsigned i = 0; i < self->count; ++i) {
@@ -166,6 +172,32 @@ static mp_obj_t znpl_poll(size_t n_args, const mp_obj_t *args) {
     }
     return list;
 }
+
+// poll(0) -> [(obj, flags), ...]
+static mp_obj_t znpl_poll(size_t n_args, const mp_obj_t *args) {
+    znpl_poll_t *self = poll_ptr(args[0]);
+    // Only the timeout 0 is allowed: nothing here waits. A value that is no
+    // integer is a TypeError and is not counted.
+    if (n_args < 2 || args[1] == mp_const_none || mp_obj_get_int(args[1]) != 0) {
+        COUNT(rejected);
+        mp_raise_OSError(MP_EOPNOTSUPP);
+    }
+    // A pass started from inside a pass is refused, not nested.
+    check_idle(self);
+    COUNT(polls);
+    self->busy = true;
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        mp_obj_t list = pass(self);
+        nlr_pop();
+        self->busy = false;
+        return list;
+    }
+    // An exception from an object, or an allocation failure: the poller is
+    // usable again.
+    self->busy = false;
+    nlr_jump(nlr.ret_val);
+}
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(znpl_poll_obj, 1, 2, znpl_poll);
 
 static const mp_rom_map_elem_t znpl_poll_locals_table[] = {
@@ -186,6 +218,7 @@ static MP_DEFINE_CONST_OBJ_TYPE(
 static mp_obj_t znpl_new_poll(void) {
     znpl_poll_t *self = mp_obj_malloc(znpl_poll_t, &znpl_poll_type);
     self->count = 0;
+    self->busy = false;
     memset(self->events, 0, sizeof(self->events));
     for (unsigned i = 0; i < ZNPL_WATCH_MAX; ++i) {
         self->obj[i] = MP_OBJ_NULL;

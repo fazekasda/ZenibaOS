@@ -22,6 +22,13 @@
 //   poller does, and a poller holds at most ZNPL_WATCH_MAX objects (ENOMEM
 //   beyond).
 //
+//   A pass can call guest code: an io.IOBase subclass answers the poll request
+//   in Python. While a pass runs, every call on the same poller (register,
+//   unregister, modify, poll) raises OSError(EBUSY) and changes nothing, so
+//   the pass reads arrays no one else writes, and the busy mark is cleared
+//   when the pass ends by a result or by any exception. Another poller is a
+//   separate pass.
+//
 //   poll(0) asks every registered object once, in registration order, and
 //   returns the objects that have a flag, as (obj, flags) with obj the
 //   registered object itself, so `item[0] is listener` holds. It makes one

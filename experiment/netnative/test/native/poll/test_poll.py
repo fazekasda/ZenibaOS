@@ -132,6 +132,18 @@ def balanced():
     eq(zs.live(), 0, "no resource left")
 
 
+class Hook(io.IOBase):
+    """A stream whose poll answer is guest code, as an io.IOBase subclass has."""
+
+    def __init__(self, fn):
+        self.fn = fn
+
+    def ioctl(self, req, arg):
+        if req == 3:  # MP_STREAM_POLL
+            return self.fn(self, arg)
+        return 0
+
+
 def ours(items):
     """The answer of a new poller for [(obj, mask), ...], as [(obj, flags)].
     The vendor poller over the same objects must answer the same."""
@@ -705,6 +717,84 @@ def case_lifecycle():
     balanced()
 
 
+def case_reentrancy():
+    fresh()
+    EBUSY = 16
+    c, ci = connected()
+    zs.peer_send(ci, b"x")
+    d = dgram(7010)
+    p = pl.poll()
+    seen = []
+    armed = [True]
+
+    def probe(h, arg):
+        # The object's own ioctl calls back into the poller that asks it.
+        if armed[0]:
+            armed[0] = False
+            for name, call in (
+                ("register", lambda: p.register(d, IN)),
+                ("unregister", lambda: p.unregister(c)),
+                ("modify", lambda: p.modify(c, 0)),
+                ("poll", lambda: p.poll(0)),
+            ):
+                try:
+                    call()
+                except OSError as e:
+                    seen.append((name, e.args[0]))
+                else:
+                    seen.append((name, 0))
+        return IN
+
+    h = Hook(probe)
+    p.register(c, IN)
+    p.register(h, IN)
+    before = zs.poll_stats()[0]
+    same(pairs(p), [(c, IN), (h, IN)], "the pass answers for what it started with")
+    eq(seen, [("register", EBUSY), ("unregister", EBUSY), ("modify", EBUSY), ("poll", EBUSY)], "every call refused")
+    eq(zs.poll_stats()[0], before + 1, "only the outer pass counted")
+    # Nothing changed, and nothing stays busy: the poller takes calls again.
+    same(pairs(p), [(c, IN), (h, IN)], "unchanged")
+    p.modify(c, 0)
+    p.register(d, IN)
+    same(pairs(p), [(h, IN)], "a modify made after the pass holds")
+    p.unregister(c)
+    p.unregister(d)
+    # An exception from the object leaves the poller usable.
+    def boom(h, arg):
+        raise ValueError("guest")
+
+    b = Hook(boom)
+    p.register(b, IN)
+    raises(ValueError, p.poll, 0)
+    p.unregister(b)
+    same(pairs(p), [(h, IN)], "usable after an exception")
+    # An error code from a Python ioctl is an exception too.
+    def bad_errno(h, arg):
+        raise OSError(EIO)
+
+    e = Hook(bad_errno)
+    p.register(e, IN)
+    raises_errno(EIO, p.poll, 0)
+    p.unregister(e)
+    p.register(d, IN)
+    same(pairs(p), [(h, IN)], "usable after an OSError")
+    # Another poller from inside a pass is a separate pass.
+    q = pl.poll()
+    q.register(c, IN)
+    inner = []
+
+    def other(h, arg):
+        inner.append(pairs(q))
+        return IN
+
+    o = Hook(other)
+    p.register(o, IN)
+    same(pairs(p), [(h, IN), (o, IN)], "outer pass")
+    same(inner[0], [(c, IN)], "inner pass of another poller")
+    c.close()
+    d.close()
+
+
 CASES = [
     ("module", case_module),
     ("object_results", case_object_results),
@@ -717,6 +807,7 @@ CASES = [
     ("stale_handles", case_stale_handles),
     ("service_defects", case_service_defects),
     ("lifecycle", case_lifecycle),
+    ("reentrancy", case_reentrancy),
 ]
 
 for name, fn in CASES:
