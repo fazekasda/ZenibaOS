@@ -410,6 +410,9 @@
           # claims and mode machine and the real scan service, on an isolated
           # unix port.
           netnative-wlan-tests = netnative.wlanTests;
+          # Task N57. The nonblocking stream and datagram socket objects, with a
+          # model of the service behind them, on an isolated unix port.
+          netnative-socket-tests = netnative.socketTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =

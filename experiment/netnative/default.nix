@@ -181,6 +181,14 @@
 #            mutants of the binding and of scan.rs that named cases must
 #            catch. No image links the binding; N45 enables it with
 #            ZNET_WITH_WLAN.
+# socketTests: firmware/runtime/znet_socket.c, the nonblocking stream and
+#            datagram socket objects of the `_znet_socket` module (N57), on
+#            its own unix port (variant zeniba-netsocket, AddressSanitizer and
+#            UBSan) with a test binding that plays the bound instance and a
+#            model of the service behind the sockets: the udp.h endpoints, the
+#            tcp_listen.h queue, the N53 group records and the N56 admission
+#            caps, from their headers. Directed cases and planted mutants. No
+#            image carries the module; N45 wires it, N58 adds the poll ioctl.
 # timeQueryTests: firmware/net/time_query.c, the system time query (N29),
 #            with the real resolver.c and udp.c and the rules of
 #            firmware/src/net/sntp.rs through a test-only Rust shim, over
@@ -1673,6 +1681,49 @@ let
     '';
   };
 
+  # N57: test/native/socket on its own unix port, built here for the same
+  # reason as handoverTests (the mutants rebuild it). The socket objects
+  # (znet_socket.c) with a binding that plays the bound instance and a model of
+  # the service; see test/native/socket/usermod/zstest.c for what it models.
+  socketTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-socket-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/socket
+        ../../firmware/runtime/znet_socket.c
+        ../../firmware/runtime/znet_socket.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/net/net_abi.h
+      ];
+    };
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/socket/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/socket" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in constructor nonblocking_modes addresses listen_accept foreign_instance admission_fifth_peer \
+        partial_write recv_and_eof connect_flow error_table service_defects datagram_boundaries \
+        datagram_empty_and_large datagram_truncation options multicast multicast_lifetime close finaliser \
+        owner_stop_and_shutdown interface_epoch service_failures attributes bad_arguments; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'socket: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 22
+      test "$(tail -n 1 test-log)" = "socket host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # The runtime directory the link check builds from: the image's runtime
   # sources with the N13 and N14a patches applied and the two network
   # tables and the N14b znet module (modznet.c) added to the user C module,
@@ -1741,6 +1792,22 @@ target_link_options(usermod_zeniba INTERFACE
     "LINKER:--undefined=znlg_facade"
 )
 CMAKE
+        # N57: the socket objects (znet_socket.c). The module table keeps the
+        # module; --undefined keeps the functions the runtime calls from N45.
+        cat >> "$out/micropython.cmake" <<'CMAKE'
+target_sources(usermod_zeniba INTERFACE
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_socket.c
+)
+target_link_options(usermod_zeniba INTERFACE
+    "LINKER:--undefined=znsk_bind"
+    "LINKER:--undefined=znsk_owner_stopped"
+    "LINKER:--undefined=znsk_shutdown"
+    "LINKER:--undefined=znsk_reset"
+    "LINKER:--undefined=znsk_stats"
+    "LINKER:--undefined=znsk_error_from_status"
+    "LINKER:--undefined=znsk_identity"
+)
+CMAKE
       '';
 
   # The netnative firmware built from portLockRuntime. Never installed or
@@ -1799,12 +1866,12 @@ CMAKE
           grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined in $elf"; exit 1; }
           say "ok   $f defined"
         done
-        if grep -qE " U (zno|znl|znlg|znh|znb|znet|znr|znw)_" syms; then say "FAIL undefined network symbol"; exit 1; fi
-        say "ok   no undefined zno_, znl_, znlg_, znh_, znb_, znet_, znr_ or znw_ symbol"
+        if grep -qE " U (zno|znl|znlg|znh|znb|znet|znr|znsk|znw)_" syms; then say "FAIL undefined network symbol"; exit 1; fi
+        say "ok   no undefined zno_, znl_, znlg_, znh_, znb_, znet_, znr_, znsk_ or znw_ symbol"
         # The default netnative image carries none of it.
         arm-none-eabi-nm ${image}/zenibaos-netnative.elf > base
-        if grep -qE " (zno|znl|znlg|znh|znb|znet|znr|znw)_" base; then say "FAIL default image has network symbols"; exit 1; fi
-        say "ok   default netnative image has no zno_, znl_, znlg_, znh_, znb_, znet_, znr_ or znw_ symbol"
+        if grep -qE " (zno|znl|znlg|znh|znb|znet|znr|znsk|znw)_" base; then say "FAIL default image has network symbols"; exit 1; fi
+        say "ok   default netnative image has no zno_, znl_, znlg_, znh_, znb_, znet_, znr_, znsk_ or znw_ symbol"
         # N52: znet_radio.c is compiled with the board flags, but nothing
         # references it before N45 and it is not kept with --undefined (its
         # port function znr_port_reboot has no definition yet), so the linker
@@ -1816,6 +1883,15 @@ CMAKE
         # the scan service it calls have no definition before N45.
         if grep -qE " [TtRrDdBb] znw_" syms; then say "FAIL znw_ symbol linked before N45"; exit 1; fi
         say "ok   znw_ binding compiled and dropped by the linker"
+        # N57: the socket objects and their module, with every port symbol
+        # they use (zi_port_bound) resolved.
+        grep -qE " R znsk_module\$" syms || { say "FAIL znsk_module not in $elf"; exit 1; }
+        say "ok   znsk_module defined"
+        for f in znsk_bind znsk_owner_stopped znsk_shutdown znsk_reset znsk_stats znsk_error_from_status \
+                 znsk_identity; do
+          grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined in $elf"; exit 1; }
+          say "ok   $f defined"
+        done
         say "netnative port lock link: ok"
         mkdir "$out"
         cp test-log "$out/"
@@ -1928,6 +2004,7 @@ in
     handoverTests
     radioTests
     wlanTests
+    socketTests
     multicastTests
     portLockLink
     timeQueryTests
