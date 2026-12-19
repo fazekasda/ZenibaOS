@@ -8,20 +8,58 @@ without any image.
 
 ## What the image is
 
-`nix build .#tufty2350-netnative` builds the V1 candidate image under a
-separate name. The build renames the board string to
-`Pimoroni Tufty 2350 (ZenibaOS netnative)` and the version string to
-`bw-1.29.0-gc-zenibaos-netnative`, and installs the artifacts as
-`zenibaos-netnative.*`. The frozen sources are the candidate's, byte for
-byte: the image is the rename and nothing else until N04 and later rows add
-the native stack. The default package stays the V1 candidate, and the
-experiment stays disabled outside this image.
+`nix build .#tufty2350-netnative` builds the experimental native-networking
+image, not a rename-only V1 build. The Arm image links the production
+native network service: `firmware/runtime/zeniba_net_service.c`, the Rust
+`firmware/src/net/ffi` exports (`znx_*`), the station, resolver, UDP, TCP,
+verified TLS and scan leaves, the legacy network facade, the worker
+handover and the native Settings and time modules. It freezes nine fewer
+Python modules than V1 (82 to 73), keeps the patched shell and volume
+owner, and leaves the default V1 image unchanged. `renamed` is the
+rename-only V1 image, kept for the port lock and isolation checks.
+
+The checks prove separate things. `tufty2350-netnative` and its audit
+check the image identity, the V1 flash layout, V1 digest stability and the
+N06 budget with the native-only reserve. `tufty2350-netnative-service-link`
+reads the ELF to prove every service, facade, handover and `znx_*` symbol
+is defined, no network symbol is undefined, the gated N52, N59, N57 and N58
+bindings stay out and V1 `_zeniba_net` is absent.
+`netnative-shell-workflow` runs the candidate and console fixtures and
+their mutants against the patched shell and volume owner; it still uses a
+`zeniba_netsvc` Python adapter backed by the V1 service, so it proves the
+shell side only. The production service runs in
+`netnative-service-workflow`.
+`netnative-service-restart-tests` runs the production service, modznet and
+Rust station code on the host with stubbed leaves and proves the published
+interface epoch and sequence continue across a restart in one VM; its
+mutant seeds 1, 1 and must fail. `netnative-service-host-tests` runs the
+production service on the pinned unix port with the real station rules,
+Settings binding, resolver, lwIP core and Mbed TLS, substituting only board
+I/O: a saved test network and the test CA on a RAM FAT volume, association,
+DHCP, a DNS answer for `tls.test`, the published up link and a clean
+shutdown. `netnative-service-workflow` drives the N45 patched shell and that
+production service together: the real Clock and Minutely apps on a RAM FAT
+volume, Minutely's single HTTPS GET to a paced verified-TLS peer on
+`tls.test` with the 65,536-byte fixture body, the production handover
+delivering `EV_NET` once before any IP address exists, a foreground change
+during the paced response, one GET and one status-0 result with the expected
+digest, no repeat within the 60 s period, clean shutdown and the V1 Python
+modules absent. It also builds and runs two mutants of
+`zeniba_net_service.c` that must fail: disabling native transfer polling in
+`step()` fails at the paced response/GET check, and disabling worker
+handover in `step()` fails at the handover `EV_NET` check. Radio behavior
+and TLS transfers on the badge still need hardware evidence.
 
 ## Checks
 
 | Command | What it proves |
 | --- | --- |
-| `nix build .#checks.x86_64-linux.tufty2350-netnative` | The image audit: distinct identity, the V1 flash layout on both images, V1 digest stability, the size the rename leaves and the N06 budget report with deltas. |
+| `nix build .#checks.x86_64-linux.tufty2350-netnative` | The image audit: distinct identity, the V1 flash layout on both images, V1 digest stability, the N06 budget report with deltas and the native-only 320 KiB reserve. |
+| `nix build .#checks.x86_64-linux.tufty2350-netnative-service-link` | The wired image ELF: the production service, facade, handover and `znx_*` symbols are defined, no network symbol is undefined, the gated N52, N59, N57 and N58 bindings stay out, and V1 `_zeniba_net` is absent. |
+| `nix build .#checks.x86_64-linux.netnative-shell-workflow` | The candidate and console fixtures against the patched shell and volume owner, with their mutants. The `zeniba_netsvc` there is still a Python adapter backed by the V1 service, so this proves the shell side only; the production service runs in `netnative-service-workflow`. |
+| `nix build .#checks.x86_64-linux.netnative-service-restart-tests` | The production service, modznet and Rust station machine on the host with stubbed leaves: a stop and start in one VM publishes a strictly newer interface epoch and sequence, and a mutant seeded at 1, 1 fails. |
+| `nix build .#checks.x86_64-linux.netnative-service-host-tests` | The production `zeniba_netsvc` service on the pinned unix port with the real station rules, Settings binding, resolver, lwIP core and Mbed TLS; only board I/O is faked. Attaches a RAM FAT test volume with `/system/wifi.json` and the test CA, joins the saved network, gets a DHCP lease, resolves `tls.test` through the production resolver, polls the published link to up and shuts down cleanly: one start, one shutdown, no live TLS/TCP, ASan and UBSan. |
+| `nix build .#checks.x86_64-linux.netnative-service-workflow` | The N45 patched shell drives the production `zeniba_netsvc` service end to end: real Clock and Minutely on a RAM FAT volume with `/system/wifi.json` and the test CA, Minutely started before networking, `EV_NET` delivered once via the production handover before any IP address, association, DHCP and DNS, a paced verified-TLS peer serving the 65,536-byte fixture body while the foreground changes through Home and the launcher, one GET with the exact request bytes, one status-0 terminal result with digest `f98e28a6`, no second GET within the 60 s period, unchanged worker generation, clean shutdown with no live TLS/TCP/transfer, and the V1 Python modules absent. Mutants disabling native transfer polling or worker handover in `step()` rebuild the port and must fail at the paced response/GET and handover `EV_NET` checks respectively. ASan and UBSan. |
 | `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
 | `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, the N01 and N02 replays of V1 traces pass, and each mutant fails as expected. |
@@ -304,3 +342,106 @@ empty, truncated, oversized and 4,096 byte files, PEM, the volume's current
 directory, ownership, detach and reattach, a profile transaction in
 progress, and short reads, a changed size, failed stat, open, read and close
 and a remount during the read on a scripted VFS.
+
+## Native service wiring (N45)
+
+`nix build .#tufty2350-netnative` now builds the experimental image with
+the native network service. The V1 default image and its derivation are
+unchanged. `renamed` (the rename-only image) is kept for the port lock
+check and for isolation.
+
+**What the image contains.** The runtime library is built with
+`--cfg zeniba_net_service`, which enables the production C ABI layer
+`firmware/src/net/ffi` (`znx_wifi_*`, `znx_scan_*`, `znx_time_*`,
+`znx_station_*`, `znx_xfer_*`). The C service
+`firmware/runtime/zeniba_net_service.c` binds it to the leaves (station,
+resolver, UDP, TCP, N36 verified TLS), to the legacy facade (N41), to the
+handover (N44) and to the Settings and time module (N43), and registers
+the module `zeniba_netsvc`: `start(z)`, `attach_volume(fs)`,
+`detach_volume()` and `LINK_NAMES`. The runtime patches
+`patches/n45-*.patch` start the service after `vm_ready`, stop it in
+`soft_reset_begin` and tell the facade when an owner stops.
+
+**Replaced Python.** `zeniba_net`, `zeniba_net_device`, `zeniba_netapi`,
+`zeniba_wifi`, `zeniba_wifiscan` and the lab drivers `zeniba_p08`,
+`zeniba_s02`, `zeniba_net_cases` and `zeniba_net_experiment` are not
+frozen in this image (82 to 73 frozen modules). The names `zeniba_net`,
+`zeniba_wifi` and `zeniba_wifiscan` are native modules. The shell keeps its
+order and its offline recovery: a service that fails to start leaves the
+badge offline, as before. The shell and volume owner differ from V1 only by
+`patches/n45-shell-native-service.patch` and `n45-volumes-attach.patch`.
+
+**Settings serialization.** Every call into the Settings rules takes a
+recursive cross-core lock (`zwn_port_lock`). The order is the lock, then
+the transfer table, then CYW43. The test case `serialization` and the
+mutant `unlocked` cover it.
+
+**Stale queries and scanners.** `zwn_attach` and `zwn_reset` advance a
+service epoch. A time query or scanner remembers its epoch and never calls a
+service of another epoch, so a repeated ID from a new service cannot be read
+or cancelled through an old wrapper. Test cases `stale_ids`, `stale_scanner`
+and `stale_scanner_cancel`, and mutants `stale`, `stale_poll` and
+`stale_cancel`.
+
+**Service restart.** `stop_service()` publishes the offline snapshot before
+it ends the service. `start_service()` continues the last published
+interface epoch and sequence through `znb_last()` and `znx_station_resume()`
+instead of seeding 1, 1, so watchers of the old service never see them
+repeat. On a VM reset `znb_reset()` runs after `zns_vm_end()`. Test
+`netnative-service-restart-tests` stops and restarts the production service
+in one VM with stubbed leaves; its mutant seeded at 1, 1 must fail.
+
+**Clock and TLS.** Nothing writes the RTC. The TLS client is the N36
+verified client with the earliest clock check; the trust anchor is read on
+the first TLS start.
+
+**Cost.** Firmware use 1,758,836 B (+77,460 B over the candidate), free
+338,316 B, SRAM GC heap 221,284 B (candidate 279,252 B). The audit uses a
+reserve of 320 KiB (327,680 B) for this image only, as the flash row of
+`docs/network-design.md` allows after the 384 KiB floor failed at 338,316 B
+free. Exact headroom is 10,636 B. 320 KiB is not the tightest round figure
+(330 KiB would leave 396 B); it is a 64 KiB step under the V1 floor that
+leaves room for one small row. The same audit proves that the partition
+table and every volume offset equal the V1 ones, that both images fit the V1
+layout and that the V1 candidate UF2 digest is unchanged. The audit tests
+cover both floors at their boundary: the V1 floor passes at 393,216 B and
+fails one byte below, the netnative reserve passes at 327,680 B and fails one
+byte below, and an image that does not ask for the reserve is still held to
+the V1 floor.
+
+**Not in this image.** The N52 radio claim binding and
+`ZNET_WITH_RADIO`, the access point, listeners, multicast (N57) and the
+N56 target limits. N46 owns the final parity audit.
+
+**Checks.** `tufty2350-netnative-service-link` proves the image defines
+every service symbol, leaves no network symbol undefined, carries none of
+the gated symbols and no V1 `_zeniba_net`. `netnative-shell-workflow` runs
+the candidate and console fixtures and their mutants on the patched shell
+and volume owner with an adapter behind `zeniba_netsvc`. It proves the
+shell side only. `netnative-service-restart-tests` runs the production
+service, modznet and Rust station code on the host with stubbed leaves,
+covering the restart epoch and sequence. `netnative-service-host-tests`
+runs the production service on the host over the real station rules,
+resolver, lwIP and Mbed TLS with only board I/O substituted, covering the
+saved network, association, DHCP, DNS for `tls.test`, the published up link
+and shutdown. Radio, TLS transfers and clock behaviour on the badge need
+hardware evidence.
+
+**Evidence by kind (N45).** Adapter-only host evidence:
+`netnative-shell-workflow` passes both fixtures (`candidate`, `console`) with
+28 and 29 mutants, and records that `zeniba_netsvc.start`, `attach_volume`
+and `detach_volume` were called. The service behind it there is the V1
+Python service; no native service code runs in that check. Real service
+evidence: `tufty2350-netnative` builds the Arm image from
+`zeniba_net_service.c` and the `znx_*` Rust layer, and
+`tufty2350-netnative-service-link` reads its ELF: every service, facade,
+handover and `znx_*` symbol is defined and no network symbol is undefined,
+while the N52, N59, N57 and N58 bindings stay out. The unix test ports cover
+the Settings and time surface (`netnative-wifi-native-tests`, 192 checks)
+over the production `ffi/wifi.rs`, and `netnative-service-restart-tests`
+covers the service restart transition with its mutant.
+`netnative-service-host-tests` runs the production service on the pinned
+unix port against DHCP and DNS test peers and a RAM FAT volume, proving the
+service's station, resolver, lwIP and Mbed TLS path up to the published up
+link and clean shutdown. Nothing yet runs the native service against a
+radio; that is hardware evidence.

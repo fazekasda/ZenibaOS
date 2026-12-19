@@ -48,6 +48,7 @@
 #ifndef ZENIBA_MODZNET_H
 #define ZENIBA_MODZNET_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "net_abi.h"
@@ -74,6 +75,10 @@ void znb_reset(void);
 
 // Publishes the link state; `error` is ZN_STATUS_OK or a failure.
 void znb_publish(const zn_link_snapshot_t *snapshot, zn_status_t error);
+
+// Copies the last published snapshot; false while nothing is published. A
+// restarted service continues its epoch and sequence from it (N45).
+bool znb_last(zn_link_snapshot_t *out);
 
 znb_stats_t znb_stats(void);
 

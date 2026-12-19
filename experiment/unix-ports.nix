@@ -143,6 +143,8 @@ let
         ../firmware/src/net/profile_edit.rs
         ../firmware/src/net/profile_store.rs
         ../firmware/src/net/station.rs
+        ../firmware/src/net/ffi/sync.rs
+        ../firmware/src/net/ffi/wifi.rs
       ];
       nativeBuildInputs = [ rust ];
       preMake = mutate + "\n" + ''
@@ -152,6 +154,9 @@ let
         for f in abi join profile profile_codec profile_edit profile_store station; do
           cp "firmware/src/net/$f.rs" "$rw/net/"
         done
+        # The production rules (N45), compiled unchanged under the test root.
+        mkdir -p "$rw/net/ffi"
+        cp firmware/src/net/ffi/sync.rs firmware/src/net/ffi/wifi.rs "$rw/net/ffi/"
         rustc --edition 2024 --crate-type staticlib -C panic=abort -O \
           -o "$rw/libwifirules.a" "$rw/wifi_rules.rs" > "$rw/rustc.log" 2>&1 || { cat "$rw/rustc.log"; exit 1; }
         mods=$(mktemp -d "$TMPDIR/mods.XXXXXX")
@@ -278,6 +283,14 @@ in
     power = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail 'if (service != NULL && power_save) {' 'if (service != NULL && !power_save) {'";
     # A reset clears the power saving choice.
     psave = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail '    // power_save stays: it is a wearer choice that Sleep and USB resets keep' '    power_save = false;'";
+    # The binding calls the rules without the lock.
+    unlocked = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail '    R = &locked_rules;' '    R = real_rules;'";
+    # A service no longer starts a new count: an old query object reaches the new one.
+    stale = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail '    zwn_expire_current();\n    service_epoch++;\n    S = service;' '    (void)zwn_expire_current;\n    S = service;' && substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail '    service_epoch++;\n    S = NULL;' '    S = NULL;'";
+    # A scanner of an old service polls the reader that holds its number now.
+    stale_poll = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail '    if (s->epoch != service_epoch) {\n        // The scan service was reset' '    if (false) {\n        // The scan service was reset'";
+    # A scanner of an old service cancels the reader that holds its number now.
+    stale_cancel = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail '        if (s->epoch == service_epoch) {\n            zn_scansvc_cancel' '        if (true) {\n            zn_scansvc_cancel'";
     # A cancel with no service raises.
     cancel = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail '        // query it still holds must not raise. Nothing is left to cancel.' '        net_error(\"system code only\");'";
   };

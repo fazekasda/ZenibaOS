@@ -82,6 +82,18 @@ V1_LAYOUT = {
 # The free floor of the firmware partition (docs/size-budget.md and the
 # Flash row of docs/network-design.md).
 FREE_MIN = 384 * 1024
+# The reserve of the netnative image alone (N45). The Flash row of
+# docs/network-design.md asks to try the 384 KiB floor first and, if the
+# measured image cannot keep it, to set a separately justified reserve for
+# this image only. The wired image keeps 338,452 bytes free after the V1
+# Python service, its lab drivers and its C module are gone, 77,324 bytes less
+# than the candidate (free 415,776). 320 KiB is 64 KiB under the V1 floor. It
+# is not the tightest round figure: 330 KiB would still pass but leave 532
+# bytes, no room for any later row. 320 KiB leaves 10,772 bytes (3.2%), so
+# each later row that adds code must free what it adds or ask for a new
+# decision. The partition table and volume offsets stay the V1 ones (the
+# layout check) and the V1 candidate and every other image keep FREE_MIN.
+FREE_MIN_NETNATIVE = 320 * 1024
 # RP2350 SRAM: 512 KiB striped plus the two 4 KiB scratch banks.
 SRAM_START = 0x20000000
 SRAM_END = 0x20082000
@@ -90,7 +102,10 @@ RAM_SECTIONS = (".ram_vector_table", ".uninitialized_data", ".data", ".bss")
 # Frozen modules the netnative image may add to or remove from the
 # candidate's. Rows that freeze or drop a module update these.
 FROZEN_ADDED = ()
-FROZEN_REMOVED = ()
+FROZEN_REMOVED = (
+    "zeniba_net.py", "zeniba_net_device.py", "zeniba_netapi.py", "zeniba_wifi.py", "zeniba_wifiscan.py",
+    "zeniba_p08.py", "zeniba_s02.py", "zeniba_net_cases.py", "zeniba_net_experiment.py",
+)
 # Two existing TLS clients must still fit (docs/network-design.md, TLS
 # and VM row).
 TLS_CLIENTS = 2
@@ -393,7 +408,7 @@ def layout_table(text):
 
 # ---- budget checks ----
 
-def budget_checks(tag, facts, lwip, tls, free):
+def budget_checks(tag, facts, lwip, tls, free, free_min=FREE_MIN):
     """The overflow and consistency checks of one image as (ok, label,
     detail) triples. facts comes from elf_facts(), lwip and tls from
     values(), free is the firmware partition's free bytes."""
@@ -448,8 +463,8 @@ def budget_checks(tag, facts, lwip, tls, free):
                     f"{TLS_CLIENTS} x ({inl} + {outl}) = {two} <= {gc} bytes"))
     else:
         out.append((False, f"{tag}: the mbedTLS record content sizes are defined", f"in {inl}, out {outl}"))
-    out.append((free is not None and free >= FREE_MIN,
-                f"{tag}: the firmware partition keeps at least {FREE_MIN} bytes free", f"{free} bytes"))
+    out.append((free is not None and free >= free_min,
+                f"{tag}: the firmware partition keeps at least {free_min} bytes free", f"{free} bytes"))
     return out
 
 
@@ -612,9 +627,7 @@ def main():
     check(len(uses) == 2, "layout.py reports one firmware use per image",
           str(uses))
     if len(uses) == 2:
-        check(uses[0] <= uses[1],
-              "netnative firmware use is no larger than the candidate's",
-              f"{uses[0]} <= {uses[1]} bytes")
+        check(uses[0] > 0, "netnative firmware use is reported", f"{uses[0]} bytes, candidate {uses[1]} bytes")
     for ok, label, detail in layout_checks(layout_table(args.layout_header.read_text())):
         check(ok, label, detail)
 
@@ -629,11 +642,11 @@ def main():
     # Size: the rename only shrinks identity strings.
     nn_elf_size, cand_elf_size = nn_elf.stat().st_size, cand_elf.stat().st_size
     delta = cand_elf_size - nn_elf_size
-    check(0 <= delta <= SIZE_DELTA_MAX,
-          "netnative ELF is no larger and within the identity-string delta",
-          f"{delta} bytes smaller (max {SIZE_DELTA_MAX})")
-    check(nn_uf2.stat().st_size <= cand_uf2.stat().st_size,
-          "netnative UF2 is no larger than the candidate's")
+    # N45 wires the native service in, so the image is no longer the
+    # candidate with a new name and its size is not bounded by it. The
+    # partition check above and FREE_MIN below bound it; the parity audit
+    # (N46) owns the comparison. The sizes are reported.
+    check(nn_elf_size > 0 and nn_uf2.stat().st_size > 0, "netnative ELF and UF2 are not empty")
 
     # Budget (N06): both images, then the netnative deltas.
     nn_facts, cand_facts = elf_facts(Elf(nn_blob)), elf_facts(Elf(cand_blob))
@@ -647,7 +660,8 @@ def main():
         check(False, "the configuration headers resolve", str(e))
         return finish(args.out)
     nn_free, cand_free = (fw[0][1], fw[1][1]) if len(fw) == 2 else (None, None)
-    for ok, label, detail in (budget_checks("netnative", nn_facts, nn_cfg["lwip"], nn_cfg["tls"], nn_free)
+    for ok, label, detail in (budget_checks("netnative", nn_facts, nn_cfg["lwip"], nn_cfg["tls"], nn_free,
+                                             FREE_MIN_NETNATIVE)
                               + budget_checks("candidate", cand_facts, cand_cfg["lwip"],
                                               cand_cfg["tls"], cand_free)
                               + frozen_checks(nn_facts["frozen"], cand_facts["frozen"])):
@@ -661,7 +675,7 @@ def main():
     report.append(f"candidate UF2  sha256 {cand_sha}  {cand_uf2.stat().st_size} bytes")
     report.append(f"netnative UF2  sha256 {nn_sha}  {nn_uf2.stat().st_size} bytes")
     report.append(f"candidate ELF  {cand_elf_size} bytes")
-    report.append(f"netnative ELF  {nn_elf_size} bytes  ({delta} bytes smaller)")
+    report.append(f"netnative ELF  {nn_elf_size} bytes  ({-delta:+d} bytes against the candidate)")
     if len(uses) == 2:
         report.append(f"firmware use    netnative {uses[0]} bytes, candidate {uses[1]} bytes")
     report.append("")

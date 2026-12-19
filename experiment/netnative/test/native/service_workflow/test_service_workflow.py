@@ -1,0 +1,328 @@
+# SPDX-License-Identifier: Apache-2.0
+"""N45 production-service workflow test on the host.
+
+  micropython test_service_workflow.py <src> <fakes> <harness> <fixtures> <root>
+
+Runs on the zeniba-netsvcwf unix port: the N45 patched shell and the
+production zeniba_netsvc service, with the real station rules, Settings
+binding, resolver, lwIP core, Mbed TLS, transfer table and worker handover.
+Only board I/O is replaced by `_nsvctest`. A test volume holds the real
+apps/clock and apps/minutely (with url.txt pointing at tls.test), a saved
+network and the N36 test CA. Minutely runs as the independent worker before
+networking; Clock is the foreground. The production handover gives the
+worker EV_NET once before any IP address exists. Station association, DHCP
+and DNS then complete against the test peers and a paced verified-TLS HTTPS
+peer serves the N40 65,536-byte body while the foreground changes through
+the shell's real Home and launcher paths. The test requires one GET, the
+expected request bytes, the expected Minutely digest, one successful
+terminal result, no second GET in the rest of the 60 s period, unchanged
+worker generation and a clean shutdown.
+"""
+import sys
+
+from shellkit import (A, DOWN, FG, HOME, RUNNING, WK, board, check, h, shell, volume, z)
+import _nsvctest as n
+sys.modules["_nsvctest"] = n
+
+SRC, FAKES, HARNESS, FIXTURES, ROOT = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+
+LINK_UP = 2
+HAS_ADDRESS = 32
+URL = "https://tls.test:8443/paced/native-001"
+EXPECT_REQ = (b"GET /paced/native-001 HTTP/1.1\r\nHost: tls.test\r\n"
+              b"User-Agent: ZenibaOS-P07\r\nAccept-Encoding: identity\r\n"
+              b"Connection: close\r\n\r\n")
+SSID = "lab-net"
+KEY = "synthetic-key-1"
+WIFI_JSON = b'{"v":1,"selected":"lab-net","networks":[{"ssid":"lab-net","key":"synthetic-key-1"}]}'
+OTHER = b'''import _zeniba_board as b
+OUT = [0]
+
+
+def start(ctx):
+    b.fill(0, 0, b.WIDTH, b.HEIGHT, 0)
+    b.text(4, 50, "OTHER", 2, 0xFFFF)
+    b.present()
+    OUT[0] += 1
+
+
+def on_event(ctx, kind, arg):
+    pass
+'''
+
+# _nsvctest.peer_state() indices.
+(P_ACCEPTED, P0_ACTIVE, P0_READY, P0_RESPONDED, P0_OFF, P0_LEN, P0_GETS, P0_REQLEN,
+ P0_BROKEN, P0_RET, P1_GETS, P1_REQLEN, P1_ACTIVE) = range(13)
+# _nsvctest.handover() indices.
+(H_STEPS, H_OPENED, H_OPEN_REFUSED, H_OPEN_FAILED, H_INSTALLED, H_INSTALL_FAILED,
+ H_INSTALL_STALE, H_POSTS, H_POST_FULL, H_POST_STALE, H_DROPPED) = range(11)
+# _nsvctest.legacy() indices.
+(L_OPENED, L_REFUSED, L_OP_REFUSED, L_OP_RELEASED, L_ROLLED_BACK, L_NOTIFIED,
+ L_DIRECT, L_SIGNALS, L_STALE) = range(9)
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def try_import(name):
+    try:
+        __import__(name)
+        return True
+    except ImportError:
+        return False
+
+
+def wire_step(sh):
+    """One shell loop tick with the service clock, the wire and the peer
+    advanced by the same 5 ms."""
+    n.set_ticks(z._ticks_ms())
+    sh.step()
+    n.advance(5)
+
+
+def press_step(sh, mask, steps=2):
+    board._press(mask)
+    for _ in range(steps):
+        wire_step(sh)
+
+
+def select_step(sh, label):
+    labels = [i.label for i in sh.items]
+    if label not in labels:
+        return False
+    for _ in range((labels.index(label) - sh.sel) % len(labels)):
+        press_step(sh, DOWN, 1)
+    return sh.items[sh.sel].label == label
+
+
+# ---- the native port and the excluded V1 modules ----------------------------
+
+check(sys.implementation._build == "zeniba-netsvcwf", "runs on the zeniba-netsvcwf port")
+for name in ("zeniba_net", "zeniba_netapi", "zeniba_net_device", "zeniba_p08", "zeniba_s02",
+             "zeniba_net_cases", "zeniba_net_experiment", "_zeniba_net"):
+    check(not try_import(name), "V1 module %s is absent and cannot be imported" % name)
+import zeniba_wifi as native_wifi
+import zeniba_wifiscan as native_wifiscan
+import zeniba_netsvc as native_svc
+check(getattr(native_wifi, "__file__", None) is None, "zeniba_wifi is the native module, not a Python file")
+check(getattr(native_wifiscan, "__file__", None) is None,
+      "zeniba_wifiscan is the native module, not a Python file")
+check(getattr(native_svc, "__file__", None) is None, "zeniba_netsvc is the production native module")
+check(native_svc.LINK_NAMES == ("off", "joining", "up", "lost", "failed"),
+      "production link names")
+
+# ---- fixtures, volume and peer ----------------------------------------------
+
+CA = read(FIXTURES + "/ca.der")
+body_expected = read(FIXTURES + "/expected.txt").split()
+check(len(body_expected) == 2 and int(body_expected[0]) == 65536,
+      "fixture expectation holds the 65,536-byte body")
+EXPECT_DIGEST = body_expected[1].decode()
+
+n.init()
+n.vm_start()
+n.set_dns_ip(b"\x0a\x00\x00\x64")  # tls.test -> the client's own netif address
+n.peer_start(FIXTURES + "/good.der", FIXTURES + "/good.key", FIXTURES + "/body.bin", 128)
+
+files = {
+    "apps/clock/main.py": read(ROOT + "/apps/clock/main.py"),
+    "apps/minutely/app.json": read(ROOT + "/apps/minutely/app.json"),
+    "apps/minutely/worker.py": read(ROOT + "/apps/minutely/worker.py"),
+    "apps/minutely/url.txt": (URL + "\n").encode(),
+    "apps/other/main.py": OTHER,
+    "wifi.json": WIFI_JSON,
+    "ca.der": CA,
+}
+volume(files, selection=("clock", "minutely"))
+
+# ---- boot: worker before networking, then the foreground --------------------
+
+sh = shell()
+check(read("/system/ca.der") == CA, "volume holds /system/ca.der")
+check(read("/system/wifi.json") == WIFI_JSON, "volume holds /system/wifi.json")
+check(read("/system/apps/minutely/url.txt") == (URL + "\n").encode(),
+      "Minutely url.txt points at the tls.test peer")
+check(read("/system/apps/clock/main.py") == files["apps/clock/main.py"],
+      "volume holds the real apps/clock")
+check(read("/system/apps/minutely/worker.py") == files["apps/minutely/worker.py"],
+      "volume holds the real apps/minutely")
+check(sh.mode == "app" and sh.fg_label == "clock" and sh.wk_label == "Minutely",
+      "boot launched Minutely as the worker and clock as the foreground")
+check(z.phase(WK) == RUNNING and z.phase(FG) == RUNNING, "both slots are running")
+wk_gen = z.occupant(WK)
+check(wk_gen != 0 and z.occupant(FG) != 0, "worker and foreground generations")
+check(sh.svc is not None and sh.zn is native_svc, "the shell started the production zeniba_netsvc")
+check(n.running() is True and n.stats()[1] == 1 and n.stats()[2] == 0,
+      "the production service is running after one start")
+cache = z.modules(WK)
+wmod = cache.get("worker") if cache is not None else None
+check(wmod is not None and wmod.S["net"] is None, "no network facade before the handover")
+check(wmod is not None and len(wmod.STARTS) == 0, "Minutely has not started a fetch yet")
+hs = n.handover()
+check(hs[H_OPENED] == 0 and hs[H_INSTALLED] == 0 and hs[H_POSTS] == 0,
+      "handover has not run before a service poll")
+
+# Poll the shell without pumping the wire: the service is up, but association
+# and DHCP are still in flight, so no IP address exists yet. The handover must
+# deliver EV_NET once to the worker generation regardless.
+delivered = False
+for _ in range(20):
+    n.set_ticks(z._ticks_ms())
+    sh.step()
+    cache = z.modules(WK)
+    wmod = cache.get("worker") if cache is not None else None
+    if wmod is not None and wmod.S["net"] is not None:
+        delivered = True
+        break
+check(delivered, "the production handover delivered EV_NET to the worker")
+hs = n.handover()
+check(hs[H_INSTALLED] == 1, "the facade was installed once on the worker dispatcher")
+check(hs[H_POSTS] == 1 and hs[H_POST_FULL] == 0 and hs[H_POST_STALE] == 0,
+      "EV_NET was posted exactly once")
+check(hs[H_OPEN_REFUSED] == 0 and hs[H_OPEN_FAILED] == 0 and hs[H_INSTALL_STALE] == 0,
+      "the install operation was clean")
+check(cache is not None and cache.get("zeniba_net") is not None
+      and cache.get("zeniba_net") is wmod.S["net"],
+      "the worker imports the installed native facade")
+check(len(wmod.STARTS) == 1 and wmod.S["t"] is not None,
+      "Minutely starts its single fetch on EV_NET")
+snap = n.published()
+check(snap is None or (snap[2] & HAS_ADDRESS) == 0,
+      "EV_NET was delivered before any IP address was published")
+check(n.dhcp()[2] == 0, "no DHCP ACK existed when EV_NET was delivered")
+check(z.occupant(WK) == wk_gen and z.phase(WK) == RUNNING,
+      "the worker generation is unchanged after the handover")
+
+# ---- station association, DHCP, DNS and the paced HTTPS response -----------
+
+in_flight = False
+for _ in range(3000):
+    wire_step(sh)
+    st = n.peer_state()
+    snap = n.published()
+    if (st[P0_RESPONDED] and 0 < st[P0_OFF] < st[P0_LEN] and snap is not None
+            and (snap[2] & HAS_ADDRESS)):
+        in_flight = True
+        break
+check(in_flight, "the paced HTTPS response is in progress after association, DHCP and DNS")
+drv = n.driver()
+check(drv[0] == 1 and drv[2] == SSID.encode() and drv[3] == 0x00400006,
+      "the fake radio joined the saved WPA2 network once")
+dhcp = n.dhcp()
+check(dhcp[0] >= 1 and dhcp[1] >= 1 and dhcp[2] == 1, "DHCP completed with one ACK")
+dns = n.dns()
+check(dns[0] >= 1 and dns[1] >= 1 and dns[2] == "tls.test",
+      "the test DNS peer answered tls.test")
+snap = n.published()
+check(sh.svc.link == LINK_UP and snap[13] == 2 and (snap[2] & HAS_ADDRESS),
+      "the production service reached a published up link")
+check(snap[3] == bytes([10, 0, 0, 100]), "published DHCP address is 10.0.0.100")
+st = n.peer_state()
+check(st[P_ACCEPTED] == 1, "the test peer accepted one connection")
+check(st[P0_READY] and st[P0_RESPONDED] and not st[P0_BROKEN],
+      "the verified TLS handshake completed and the peer saw the request")
+check(st[P0_GETS] == 1 and st[P1_GETS] == 0, "the peer counted one GET so far")
+check(st[P0_REQLEN] == len(EXPECT_REQ) and n.peer_request() == EXPECT_REQ,
+      "the request bytes are the expected GET on tls.test")
+check(sh.mode == "app" and sh.fg_label == "clock", "Clock was the foreground during the handshake")
+clock_gen = z.occupant(FG)
+
+# ---- foreground change during the paced response ----------------------------
+
+off_before = st[P0_OFF]
+press_step(sh, HOME, 2)
+check(sh.mode == "launcher", "Home opened the launcher")
+check(z.phase(FG) == 3 and z.occupant(FG) == clock_gen, "Home held the Clock foreground")
+check(select_step(sh, "other"), "the other foreground app is listed")
+press_step(sh, A, 2)
+check(sh.mode == "app" and sh.fg_label == "other", "the launcher launched the other foreground app")
+check(z.phase(FG) == RUNNING and z.occupant(FG) != clock_gen,
+      "the foreground is a new generation")
+check(z.occupant(WK) == wk_gen and z.phase(WK) == RUNNING,
+      "the independent worker generation is unchanged across the foreground change")
+st = n.peer_state()
+check(off_before < st[P0_OFF] < st[P0_LEN] and not st[P0_BROKEN],
+      "the foreground changed while the paced response was still in flight")
+
+# ---- drain, one terminal result and no repeat inside the period -------------
+
+done = False
+for _ in range(4000):
+    wire_step(sh)
+    cache = z.modules(WK)
+    wmod = cache.get("worker") if cache is not None else None
+    if wmod is not None and wmod.S["t"] is None and wmod.LATEST["seq"] >= 1:
+        done = True
+        break
+check(done, "Minutely finished the transfer and drained it")
+latest = wmod.LATEST
+check(latest["seq"] == 1 and latest["status"] == 0,
+      "one successful terminal result (status 0)")
+check(latest["body_digest"] == EXPECT_DIGEST,
+      "the Minutely rolling digest matches the 65,536-byte fixture body (%s)" % EXPECT_DIGEST)
+check(wmod.S["size"] == 65536 and len(wmod.STARTS) == 1,
+      "all 65,536 bytes were read from one request")
+st = n.peer_state()
+check(st[P_ACCEPTED] == 1 and st[P0_GETS] == 1 and st[P1_GETS] == 0,
+      "exactly one GET reached the peer")
+check(st[P0_REQLEN] == len(EXPECT_REQ) and n.peer_request() == EXPECT_REQ,
+      "the peer saw the exact expected request bytes")
+check(st[P0_RESPONDED] and st[P0_OFF] == st[P0_LEN] and not st[P0_BROKEN],
+      "the peer sent the whole response")
+check(st[P0_RET] == 0, "no TLS failure on the test peer")
+check(z.occupant(WK) == wk_gen and z.occupant(FG) != clock_gen and sh.fg_label == "other",
+      "worker and new foreground are the same generations after the transfer")
+leg = n.legacy()
+check(leg[L_OPENED] == 1 and leg[L_REFUSED] == 0, "the production transfer table opened one transfer")
+hs = n.handover()
+check(hs[H_POSTS] == 1 and hs[H_INSTALLED] == 1 and hs[H_DROPPED] == 0,
+      "the handover delivered EV_NET once for the whole run")
+check(n.runtime()[5] == 0, "no live transfer remains after drain")
+
+# Keep polling the shell through the rest of the 60 s period: Minutely's
+# periodic tick must not open a second request.
+start_ms = wmod.STARTS[0] if wmod.STARTS else 0
+target = start_ms + 55000
+for _ in range(12000):
+    if z._ticks_ms() >= target:
+        break
+    wire_step(sh)
+check(z._ticks_ms() >= target, "polled past 55 s of the 60 s period")
+st = n.peer_state()
+check(st[P_ACCEPTED] == 1 and st[P0_GETS] == 1 and st[P1_GETS] == 0,
+      "no second GET was made after further polls within the period")
+check(len(wmod.STARTS) == 1 and wmod.LATEST["seq"] == 1,
+      "Minutely started no second fetch")
+check(z.occupant(WK) == wk_gen, "the worker generation stayed the same throughout")
+
+# ---- clean shutdown ---------------------------------------------------------
+
+check(sh.stop_guests() is True, "sh.stop_guests stopped both slots and shut the service down")
+check(z.occupant(FG) == 0 and z.occupant(WK) == 0, "both slots are free")
+check(sh.svc is None and n.running() is False, "the production service is stopped")
+stats = n.stats()
+check(stats[1] == 1 and stats[2] == 1, "zns_stats: one start and one shutdown")
+hs = n.handover()
+check(hs[H_POSTS] == 1, "no further EV_NET after shutdown")
+rt = n.runtime()
+check(rt[5] == 0, "no live transfer after shutdown")
+
+# Close the test peer and let lwIP drop any TIME_WAIT state, then require
+# nothing left of either side.
+n.peer_stop()
+n.advance(130000)
+rt = n.runtime()
+check(rt[0] > 0, "Mbed TLS entropy hardware poll ran")
+check(rt[1] == 0, "no live Mbed TLS allocation after shutdown")
+check(rt[2] == 0, "no live TCP PCB after shutdown and peer close")
+check(rt[3] == 0, "no lwIP lock violation")
+check(rt[4] == 0, "no dropped wire frame")
+check(rt[5] == 0, "no live transfer after shutdown")
+
+h.down()
+n.vm_end()
+stats = n.stats()
+check(stats[1] == 1 and stats[2] == 1, "vm end does not start or shut down twice")
+h.finish("service workflow")

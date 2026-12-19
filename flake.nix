@@ -392,9 +392,23 @@
           # Task N14a. The port lock in a patched runtime, linked into an
           # isolated netnative firmware build; no image changes.
           tufty2350-netnative-port-lock-link = netnative.portLockLink;
+          # Task N45. The wired image links the real service, no test double.
+          tufty2350-netnative-service-link = netnative.serviceLink;
+          # Task N45. The candidate fixtures against the patched shell and volume owner.
+          netnative-shell-workflow = netnative.workflowTests;
           # Task N14b. The znet base module and its event batch on an
           # isolated unix port.
           netnative-modznet-tests = netnative.modznetTests;
+          # Task N45. The native service keeps its epoch and sequence across a
+          # stop and start in the same VM.
+          netnative-service-restart-tests = netnative.serviceRestartTests;
+          # Task N45. The production service on the host with the real station
+          # rules, resolver, lwIP and Mbed TLS; only board I/O is substituted.
+          netnative-service-host-tests = netnative.serviceHostTests;
+          # Task N45. The patched shell drives the production service through
+          # Minutely's verified TLS download while the foreground changes;
+          # mutants disabling polling or handover in step() must fail.
+          netnative-service-workflow = netnative.serviceWorkflowTests;
           # Task N41. The legacy network facade over the real N40 transfer,
           # on an isolated unix port with the V1 modules as the oracle.
           netnative-legacy-tests = netnative.legacyTests;

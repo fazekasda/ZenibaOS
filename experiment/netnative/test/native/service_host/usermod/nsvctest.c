@@ -1,0 +1,1480 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// `_nsvctest`: the host board side of the production `zeniba_netsvc` service
+// (N45). The production service, Settings binding, handover, facade,
+// operation tables, Rust rules, network leaves, lwIP core and Mbed TLS are
+// compiled unchanged. This module supplies only what the badge supplies:
+//
+//   network.WLAN(0)   a dummy module, so ensure_radio_driver() passes; it
+//                     initialises the pinned lwIP core.
+//   radio driver      the pinned cyw43.h types with a fake driver that joins
+//                     immediately, brings the netif link up, and reports the
+//                     netif's address as CYW43_LINK_UP, as cyw43_lwip.c does.
+//   port lock         CYW43_THREAD_ENTER/EXIT as a recursive depth, like
+//                     pendsv_suspend() on the badge; lwIP core entry checks
+//                     it, as LWIP_ASSERT_CORE_LOCKED does on the device.
+//   wire              an IP-layer netif whose output goes to a queue; a DHCP
+//                     server leases 10.0.0.100/24 and a DNS responder answers
+//                     tls.test with 10.0.0.2.
+//   clock             deterministic ticks and a fixed 2026-01-01 UTC date,
+//                     so the N36 test certificates are inside their window.
+//   Mbed TLS          deterministic mbedtls_hardware_poll and the platform
+//                     calloc/free/time hooks the pinned rp2 configuration
+//                     names. Live blocks are counted for the shutdown check.
+//   runtime ports     zi_port_*, zl_modules, supervisor stubs, zo/zno port
+//                     locks and the unused LED entry points of the Rust lib.
+//
+// The test controls and observations are `_nsvctest` functions below. No
+// SSID key is returned or printed.
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "py/obj.h"
+#include "py/runtime.h"
+#include "py/mperrno.h"
+#include "py/mphal.h"
+
+#include "lwip/dhcp.h"
+#include "lwip/dns.h"
+#include "lwip/init.h"
+#include "lwip/ip4.h"
+#include "lwip/ip4_addr.h"
+#include "lwip/netif.h"
+#include "lwip/pbuf.h"
+#include "lwip/priv/tcp_priv.h"
+#include "lwip/prot/dhcp.h"
+#include "lwip/tcp.h"
+#include "lwip/timeouts.h"
+#include "lwip/udp.h"
+
+#include "mbedtls/platform_time.h"
+
+#include "cyw43.h"
+#include "pico/multicore.h"
+
+#include "net_abi.h"
+#include "modznet.h"
+#include "trust.h"
+#include "zeniba_ipc_py.h"
+#include "zeniba_loader.h"
+#include "zeniba_net_life.h"
+#include "zeniba_net_service.h"
+#include "zeniba_ops.h"
+#include "zeniba_supervisor.h"
+
+#ifdef ZSVC_WORKFLOW
+#include "mbedtls/ctr_drbg.h"
+#include "mbedtls/entropy.h"
+#include "mbedtls/pk.h"
+#include "mbedtls/ssl.h"
+#include "mbedtls/x509_crt.h"
+
+#include "zeniba_net_handover.h"
+#include "zeniba_net_legacy.h"
+static void workflow_peer_step(void);
+#endif
+
+// The production service exports these to the Rust transfer table and the
+// tests; they are not in zeniba_net_service.h.
+int32_t zns_dns_start(uint32_t slot, const uint8_t *host, uint32_t len);
+int32_t zns_dns_poll(uint32_t slot, uint32_t *addr);
+void zns_dns_cancel(uint32_t slot);
+uint32_t znx_xfer_live_count(void);
+
+// ---- deterministic clock and random numbers ---------------------------------
+
+#define FIXED_UTC 1767225600LL // 2026-01-01T00:00:00Z, synthetic
+static uint32_t ticks_ms = 1000;
+static uint32_t rand_state = 1;
+
+unsigned int znsvc_rand(void) {
+    rand_state = rand_state * 1103515245u + 12345u;
+    return rand_state >> 8;
+}
+
+uint32_t znsvctest_ticks_ms(void) {
+    return ticks_ms;
+}
+
+uint64_t znsvctest_time_ns(void) {
+    return (uint64_t)FIXED_UTC * 1000000000ULL + (uint64_t)ticks_ms * 1000000ULL;
+}
+
+u32_t sys_now(void) {
+    return ticks_ms;
+}
+
+time_t rp2_rtctime_seconds(time_t *timer) {
+    time_t now = (time_t)(FIXED_UTC + ticks_ms / 1000u);
+    if (timer != NULL) {
+        *timer = now;
+    }
+    return now;
+}
+
+mbedtls_ms_time_t mbedtls_ms_time(void) {
+    return (mbedtls_ms_time_t)FIXED_UTC * 1000 + (mbedtls_ms_time_t)ticks_ms;
+}
+
+// ---- Mbed TLS platform hooks ------------------------------------------------
+
+static uint32_t entropy_calls;
+static size_t mbed_live;
+static uint32_t entropy_state = 0x5eedu;
+
+int mbedtls_hardware_poll(void *data, unsigned char *output, size_t len, size_t *olen) {
+    (void)data;
+    entropy_calls++;
+    for (size_t i = 0; i < len; i++) {
+        entropy_state = entropy_state * 1664525u + 1013904223u;
+        output[i] = (unsigned char)(entropy_state >> 24);
+    }
+    if (olen != NULL) {
+        *olen = len;
+    }
+    return 0;
+}
+
+void *m_tracked_calloc(size_t nmemb, size_t size) {
+    void *p = calloc(nmemb, size);
+    if (p != NULL) {
+        mbed_live++;
+    }
+    return p;
+}
+
+void m_tracked_free(void *ptr) {
+    if (ptr != NULL) {
+        mbed_live--;
+        free(ptr);
+    }
+}
+
+// ---- recursive port lock ----------------------------------------------------
+
+static int lock_depth;
+static uint32_t lock_violations;
+static const char *lock_where = "";
+
+void znsvc_lock_enter(void) {
+    lock_depth++;
+}
+
+void znsvc_lock_exit(void) {
+    if (lock_depth <= 0) {
+        lock_violations++;
+        lock_where = "exit without enter";
+        return;
+    }
+    lock_depth--;
+}
+
+void znsvc_core_locked(void) {
+    if (lock_depth <= 0) {
+        lock_violations++;
+        lock_where = "lwIP entered without the port lock";
+    }
+}
+
+int get_core_num(void) {
+    return 0;
+}
+
+// ---- runtime port functions ------------------------------------------------
+
+MP_REGISTER_ROOT_POINTER(mp_obj_t nsvctest_roots[ZO_SLOTS * ZO_PER_SLOT]);
+
+#ifdef ZSVC_WORKFLOW
+static bool wf_bound;
+static uint8_t wf_bound_slot;
+static uint32_t wf_bound_generation;
+#endif
+
+uint32_t zo_port_lock(void) {
+    return 0;
+}
+
+void zo_port_unlock(uint32_t state) {
+    (void)state;
+}
+
+uint32_t zno_port_lock(void) {
+    return 0;
+}
+
+void zno_port_unlock(uint32_t state) {
+    (void)state;
+}
+
+void zi_port_bound(uint8_t *slot, uint32_t *generation) {
+#ifdef ZSVC_WORKFLOW
+    if (!wf_bound) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("no instance on this thread"));
+    }
+    *slot = wf_bound_slot;
+    *generation = wf_bound_generation;
+#else
+    (void)slot;
+    (void)generation;
+    mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("no instance on this thread"));
+#endif
+}
+
+mp_obj_t *zi_port_roots(uint8_t slot) {
+    return &MP_STATE_VM(nsvctest_roots)[slot * ZO_PER_SLOT];
+}
+
+#ifndef ZSVC_WORKFLOW
+mp_obj_t zl_modules(uint8_t slot) {
+    (void)slot;
+    return mp_const_none;
+}
+
+// No worker is launched by this commit's smoke test, so the supervisor has no
+// occupant and refuses posts as stale. Commit 2 links the real supervisor.
+uint32_t zeniba_sv_occupant(uint8_t slot) {
+    (void)slot;
+    return 0;
+}
+
+int32_t zeniba_sv_phase(uint8_t slot) {
+    return slot < ZO_SLOTS ? ZENIBA_PHASE_FREE : ZENIBA_ERR_ARGUMENT;
+}
+
+int32_t zeniba_sv_post_event(uint8_t slot, uint32_t generation, uint16_t kind, uint32_t arg) {
+    (void)generation;
+    (void)kind;
+    (void)arg;
+    return slot < ZO_SLOTS ? ZENIBA_ERR_STALE : ZENIBA_ERR_ARGUMENT;
+}
+#endif
+
+// The Rust staticlib carries the LED bring-up entry point in the same object
+// as the scan exports; these satisfy it and are never called.
+void zeniba_set_led(bool enabled) {
+    (void)enabled;
+}
+
+void zeniba_wait_ms(uint32_t duration) {
+    (void)duration;
+}
+
+#ifndef ZSVC_WORKFLOW
+// The no_std Rust staticlib names the personality routine of its core
+// unwind tables; the crate never unwinds, so an empty definition satisfies
+// the linker. The workflow port compiles zsvtest.c, which provides it.
+void rust_eh_personality(void) {
+}
+#endif
+
+// ---- fake CYW43 driver and netif wire ---------------------------------------
+
+cyw43_t cyw43_state;
+
+#define WIRE_MAX 32
+#define FRAME_MAX 1600
+
+static struct {
+    int link;
+    bool powered;
+    bool associated;
+    uint32_t pm;
+    int32_t rssi;
+    uint8_t mac[6];
+    uint8_t bssid[6];
+    uint8_t ssid[32];
+    uint8_t ssid_len;
+    uint32_t auth;
+    size_t key_len;
+    uint32_t channel;
+    uint32_t joins;
+    uint32_t leaves;
+    uint32_t pms;
+} drv;
+
+static struct {
+    uint8_t data[FRAME_MAX];
+    uint16_t len;
+} wire[WIRE_MAX];
+static int wire_n;
+static uint32_t wire_dropped;
+
+static bool lwip_ready;
+
+static err_t fake_output(struct netif *n, struct pbuf *p, const ip4_addr_t *dst) {
+    (void)n;
+    (void)dst;
+    if (wire_n < WIRE_MAX && p->tot_len <= FRAME_MAX) {
+        wire[wire_n].len = pbuf_copy_partial(p, wire[wire_n].data, p->tot_len, 0);
+        wire_n++;
+    } else {
+        wire_dropped++;
+    }
+    return ERR_OK;
+}
+
+static err_t fake_netif_init(struct netif *n) {
+    n->name[0] = 'w';
+    n->name[1] = '0';
+    n->output = fake_output;
+    n->mtu = 1500;
+    n->hwaddr_len = 6;
+    memcpy(n->hwaddr, drv.mac, 6);
+    n->flags = NETIF_FLAG_BROADCAST;
+    return ERR_OK;
+}
+
+void cyw43_wifi_set_up(cyw43_t *self, int itf, bool up, uint32_t country) {
+    (void)country;
+    znsvc_lock_enter();
+    if (up && itf == CYW43_ITF_STA) {
+        if (self->itf_state == 0) {
+            drv.powered = true;
+            drv.pm = CYW43_DEFAULT_PM;
+        }
+        if ((self->itf_state & (1u << itf)) == 0) {
+            struct netif *n = &self->netif[itf];
+            ip4_addr_t addr, mask, gw;
+            ip_addr_t dns;
+            ip4_addr_set_u32(&addr, 0);
+            ip4_addr_set_u32(&mask, PP_HTONL(CYW43_DEFAULT_IP_MASK));
+            ip4_addr_set_u32(&gw, PP_HTONL(CYW43_DEFAULT_IP_STA_GATEWAY));
+            ip_addr_set_ip4_u32(&dns, PP_HTONL(CYW43_DEFAULT_IP_DNS));
+            netif_add(n, &addr, &mask, &gw, self, fake_netif_init, ip4_input);
+            netif_set_default(n);
+            netif_set_up(n);
+            dns_setserver(0, &dns);
+            dhcp_set_struct(n, &self->dhcp_client);
+            dhcp_start(n);
+            self->itf_state |= 1u << itf;
+        }
+    }
+    znsvc_lock_exit();
+}
+
+int cyw43_wifi_pm(cyw43_t *self, uint32_t pm) {
+    if (self->itf_state == 0) {
+        return -CYW43_EPERM;
+    }
+    drv.pm = pm;
+    drv.pms++;
+    return 0;
+}
+
+int cyw43_wifi_join(cyw43_t *self, size_t ssid_len, const uint8_t *ssid, size_t key_len,
+    const uint8_t *key, uint32_t auth_type, const uint8_t *bssid, uint32_t channel) {
+    (void)key;
+    (void)bssid;
+    if (((self->itf_state >> CYW43_ITF_STA) & 1u) == 0) {
+        return -CYW43_EPERM;
+    }
+    drv.joins++;
+    if (ssid_len <= sizeof(drv.ssid)) {
+        memset(drv.ssid, 0, sizeof(drv.ssid));
+        memcpy(drv.ssid, ssid, ssid_len);
+        drv.ssid_len = (uint8_t)ssid_len;
+    }
+    drv.auth = auth_type;
+    drv.key_len = key_len;
+    drv.channel = channel;
+    drv.link = CYW43_LINK_JOIN;
+    drv.associated = true;
+    // Association: the driver's event handler brings the netif link up.
+    znsvc_lock_enter();
+    if ((self->itf_state & (1u << CYW43_ITF_STA)) != 0) {
+        netif_set_link_up(&self->netif[CYW43_ITF_STA]);
+    }
+    znsvc_lock_exit();
+    return 0;
+}
+
+int cyw43_wifi_leave(cyw43_t *self, int itf) {
+    (void)itf;
+    drv.leaves++;
+    drv.link = CYW43_LINK_DOWN;
+    drv.associated = false;
+    znsvc_lock_enter();
+    if ((self->itf_state & (1u << CYW43_ITF_STA)) != 0) {
+        netif_set_link_down(&self->netif[CYW43_ITF_STA]);
+    }
+    znsvc_lock_exit();
+    return 0;
+}
+
+int cyw43_wifi_get_rssi(cyw43_t *self, int32_t *rssi) {
+    (void)self;
+    *rssi = drv.rssi;
+    return 0;
+}
+
+int cyw43_wifi_get_bssid(cyw43_t *self, uint8_t bssid[6]) {
+    (void)self;
+    memcpy(bssid, drv.bssid, 6);
+    return 0;
+}
+
+int cyw43_wifi_get_mac(cyw43_t *self, int itf, uint8_t mac[6]) {
+    (void)self;
+    (void)itf;
+    memcpy(mac, drv.mac, 6);
+    return 0;
+}
+
+int cyw43_wifi_link_status(cyw43_t *self, int itf) {
+    (void)self;
+    (void)itf;
+    return drv.link;
+}
+
+int cyw43_wifi_scan(cyw43_t *self, cyw43_wifi_scan_options_t *opts, void *env,
+    int (*result_cb)(void *, const cyw43_ev_scan_result_t *)) {
+    (void)opts;
+    self->wifi_scan_env = env;
+    self->wifi_scan_cb = result_cb;
+    self->wifi_scan_state = 1;
+    return 0;
+}
+
+int cyw43_tcpip_link_status(cyw43_t *self, int itf) {
+    if (lock_depth <= 0) {
+        lock_violations++;
+        lock_where = "link status read without the port lock";
+    }
+    struct netif *netif = &self->netif[itf];
+    if ((netif->flags & (NETIF_FLAG_UP | NETIF_FLAG_LINK_UP)) ==
+        (NETIF_FLAG_UP | NETIF_FLAG_LINK_UP)) {
+        if (ip_2_ip4(&netif->ip_addr)->addr != 0) {
+            return CYW43_LINK_UP;
+        }
+        return CYW43_LINK_NOIP;
+    }
+    return drv.link;
+}
+
+// ---- DHCP server and DNS responder on the wire ------------------------------
+
+static struct {
+    uint32_t server, mask, gateway, dns, offer, answer; // big-endian octets as host u32
+    uint32_t discovers, offers, acks, naks, releases;
+    uint32_t dns_queries, dns_answers;
+    char last_dns[64];
+} srv;
+
+static void put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static uint16_t be16(const uint8_t *p) {
+    return (uint16_t)(p[0] << 8 | p[1]);
+}
+
+static void put16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+static uint16_t ip_checksum(const uint8_t *p, int len) {
+    uint32_t sum = 0;
+    for (int i = 0; i < len; i += 2) {
+        sum += (uint32_t)p[i] << 8 | p[i + 1];
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xffffu) + (sum >> 16);
+    }
+    return (uint16_t)~sum;
+}
+
+static void wire_input(const uint8_t *frame, uint16_t len) {
+    znsvc_lock_enter();
+    struct netif *n = &cyw43_state.netif[CYW43_ITF_STA];
+    struct pbuf *p = pbuf_alloc(PBUF_RAW, len, PBUF_RAM);
+    if (p != NULL) {
+        pbuf_take(p, frame, len);
+        if (n->input(p, n) != ERR_OK) {
+            pbuf_free(p);
+        }
+    }
+    znsvc_lock_exit();
+}
+
+static void dhcp_reply(const uint8_t *req, int type) {
+    static uint8_t f[20 + 8 + 300];
+    memset(f, 0, sizeof(f));
+    uint8_t *b = f + 28;
+    b[0] = 2; // BOOTREPLY
+    b[1] = 1;
+    b[2] = 6;
+    memcpy(b + 4, req + 4, 4);    // xid
+    memcpy(b + 10, req + 10, 2);  // flags
+    if (type != DHCP_NAK) {
+        put32(b + 16, srv.offer); // yiaddr
+    }
+    memcpy(b + 28, req + 28, 16); // chaddr
+    uint8_t *o = b + 236;
+    put32(o, 0x63825363u);
+    o += 4;
+    *o++ = DHCP_OPTION_MESSAGE_TYPE;
+    *o++ = 1;
+    *o++ = (uint8_t)type;
+    *o++ = DHCP_OPTION_SERVER_ID;
+    *o++ = 4;
+    put32(o, srv.server);
+    o += 4;
+    if (type != DHCP_NAK) {
+        *o++ = DHCP_OPTION_LEASE_TIME;
+        *o++ = 4;
+        put32(o, 3600);
+        o += 4;
+        *o++ = DHCP_OPTION_SUBNET_MASK;
+        *o++ = 4;
+        put32(o, srv.mask);
+        o += 4;
+        *o++ = DHCP_OPTION_ROUTER;
+        *o++ = 4;
+        put32(o, srv.gateway);
+        o += 4;
+        *o++ = DHCP_OPTION_DNS_SERVER;
+        *o++ = 4;
+        put32(o, srv.dns);
+        o += 4;
+    }
+    *o++ = DHCP_OPTION_END;
+    int len = (int)sizeof(f);
+    f[0] = 0x45;
+    f[2] = (uint8_t)(len >> 8);
+    f[3] = (uint8_t)len;
+    f[8] = 64;
+    f[9] = 17;
+    put32(f + 12, srv.server);
+    put32(f + 16, 0xffffffffu);
+    uint16_t c = ip_checksum(f, 20);
+    f[10] = (uint8_t)(c >> 8);
+    f[11] = (uint8_t)c;
+    f[20] = 0;
+    f[21] = 67;
+    f[22] = 0;
+    f[23] = 68;
+    f[24] = (uint8_t)((len - 20) >> 8);
+    f[25] = (uint8_t)(len - 20); // UDP checksum 0: none, valid for IPv4
+    wire_input(f, (uint16_t)len);
+}
+
+static bool dns_query_name(const uint8_t *q, int qlen, char *name, size_t cap) {
+    const uint8_t *f = q + 28;
+    const uint8_t *end = q + qlen;
+    if (qlen < 28 + 12) {
+        return false;
+    }
+    const uint8_t *p = f + 12;
+    size_t n = 0;
+    while (p < end && *p != 0) {
+        unsigned l = *p++;
+        if (l > 63 || p + l > end || n + l + 2 > cap) {
+            return false;
+        }
+        if (n != 0) {
+            name[n++] = '.';
+        }
+        memcpy(name + n, p, l);
+        n += l;
+        p += l;
+    }
+    if (p >= end) {
+        return false;
+    }
+    name[n] = 0;
+    return p + 5 <= end;
+}
+
+static void dns_reply(const uint8_t *q, int qlen) {
+    static uint8_t f[FRAME_MAX];
+    const uint8_t *qd = q + 28;
+    const uint8_t *s = qd + 12;
+    const uint8_t *end = q + qlen;
+    const uint8_t *p = s;
+    while (p < end && *p != 0) {
+        p += 1 + *p;
+    }
+    if (p + 5 > end) {
+        return;
+    }
+    unsigned qname_len = (unsigned)(p + 5 - s);
+    memset(f, 0, sizeof(f));
+    uint8_t *d = f + 28;
+    memcpy(d, qd, 2); // transaction ID
+    put16(d + 2, 0x8180);
+    put16(d + 4, 1);
+    put16(d + 6, 1);
+    memcpy(d + 12, s, qname_len);
+    uint8_t *a = d + 12 + qname_len;
+    put16(a, 0xc00c);
+    put16(a + 2, 1); // A
+    put16(a + 4, 1); // IN
+    put32(a + 6, 300);
+    put16(a + 10, 4);
+    put32(a + 12, srv.answer); // tls.test peer address
+    unsigned dns_len = 12 + qname_len + 16;
+    unsigned total = 28 + dns_len;
+    f[0] = 0x45;
+    put16(f + 2, (uint16_t)total);
+    f[8] = 64;
+    f[9] = 17;
+    put32(f + 12, srv.dns);
+    memcpy(f + 16, q + 12, 4); // back to the query's source address
+    put16(f + 10, ip_checksum(f, 20));
+    put16(f + 20, 53);
+    memcpy(f + 22, q + 20, 2); // to the query's source port
+    put16(f + 24, (uint16_t)(8 + dns_len));
+    wire_input(f, (uint16_t)total);
+    srv.dns_answers++;
+}
+
+// Answers DHCP requests and DNS queries on the wire. Replies can make lwIP
+// send the next message, so it repeats until the wire stays empty.
+static void serve(void) {
+    static uint8_t frames[WIRE_MAX][FRAME_MAX];
+    static int lens[WIRE_MAX];
+    int rounds = 8;
+#ifdef ZSVC_WORKFLOW
+    rounds = 64;
+#endif
+    for (int round = 0; round < rounds && wire_n > 0; round++) {
+        int n = wire_n;
+        for (int i = 0; i < n; i++) {
+            memcpy(frames[i], wire[i].data, wire[i].len);
+            lens[i] = wire[i].len;
+        }
+        wire_n = 0;
+        for (int i = 0; i < n; i++) {
+            const uint8_t *f = frames[i];
+            int len = lens[i];
+            if (len >= 28 + 12 && f[9] == 17 && be16(f + 22) == 53) {
+                char name[256];
+                if (dns_query_name(f, len, name, sizeof(name))) {
+                    srv.dns_queries++;
+                    size_t nl = strlen(name);
+                    if (nl >= sizeof(srv.last_dns)) {
+                        nl = sizeof(srv.last_dns) - 1;
+                    }
+                    memcpy(srv.last_dns, name, nl);
+                    srv.last_dns[nl] = 0;
+                    if (strcmp(name, "tls.test") == 0) {
+                        dns_reply(f, len);
+                    }
+                }
+                continue;
+            }
+            if (len < 28 + 240 || f[9] != 17 || f[23] != 67) {
+#ifdef ZSVC_WORKFLOW
+                // The HTTPS peer shares this lwIP stack: feed the client's
+                // TCP frame back into the netif, where the listener accepts it
+                // and the client receives its replies the same way.
+                if (len >= 20 && f[9] == 6) {
+                    wire_input(f, (uint16_t)len);
+                }
+#endif
+                continue;
+            }
+            const uint8_t *req = f + 28;
+            int end = len - 28;
+            int type = 0;
+            for (int at = 240; at + 2 < end;) {
+                uint8_t code = req[at];
+                if (code == DHCP_OPTION_END) {
+                    break;
+                }
+                if (code == DHCP_OPTION_PAD) {
+                    at++;
+                    continue;
+                }
+                if (code == DHCP_OPTION_MESSAGE_TYPE) {
+                    type = req[at + 2];
+                }
+                at += 2 + req[at + 1];
+            }
+            if (type == DHCP_DISCOVER) {
+                srv.discovers++;
+                srv.offers++;
+                dhcp_reply(req, DHCP_OFFER);
+            } else if (type == DHCP_REQUEST) {
+                srv.acks++;
+                dhcp_reply(req, DHCP_ACK);
+            } else if (type == DHCP_RELEASE) {
+                srv.releases++;
+            }
+        }
+    }
+}
+
+static void radio_defaults(void) {
+    static const uint8_t mac[6] = {0x28, 0xcd, 0xc1, 0x00, 0x00, 0x01};
+    static const uint8_t bssid[6] = {0x02, 0x00, 0x00, 0xaa, 0xbb, 0xcc};
+    memset(&cyw43_state, 0, sizeof(cyw43_state));
+    memset(&drv, 0, sizeof(drv));
+    memcpy(drv.mac, mac, 6);
+    memcpy(drv.bssid, bssid, 6);
+    drv.rssi = -55;
+    drv.link = CYW43_LINK_DOWN;
+    wire_n = 0;
+    wire_dropped = 0;
+    memset(&srv, 0, sizeof(srv));
+    srv.server = 0x0a000001u;  // 10.0.0.1
+    srv.mask = 0xffffff00u;    // 255.255.255.0
+    srv.gateway = 0x0a000001u; // 10.0.0.1
+    srv.dns = 0x0a000035u;     // 10.0.0.53
+    srv.offer = 0x0a000064u;   // 10.0.0.100
+    srv.answer = 0x0a000002u;  // tls.test -> 10.0.0.2 by default
+}
+
+static void ensure_lwip(void) {
+    if (!lwip_ready) {
+        lwip_init();
+        lwip_ready = true;
+        radio_defaults();
+    }
+}
+
+// ---- the dummy network module -----------------------------------------------
+
+static mp_obj_t nw_wlan(mp_obj_t iface) {
+    if (mp_obj_get_int(iface) != 0) {
+        mp_raise_ValueError(MP_ERROR_TEXT("WLAN interface"));
+    }
+    ensure_lwip();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(nw_wlan_obj, nw_wlan);
+
+static const mp_rom_map_elem_t nw_globals_table[] = {
+    {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_network)},
+    {MP_ROM_QSTR(MP_QSTR_WLAN), MP_ROM_PTR(&nw_wlan_obj)},
+};
+static MP_DEFINE_CONST_DICT(nw_globals, nw_globals_table);
+
+const mp_obj_module_t nsvctest_network_module = {
+    .base = {&mp_type_module},
+    .globals = (mp_obj_dict_t *)&nw_globals,
+};
+MP_REGISTER_MODULE(MP_QSTR_network, nsvctest_network_module);
+
+// ---- test controls and observations -----------------------------------------
+
+static mp_obj_t t_init(void) {
+    ensure_lwip();
+    ticks_ms = 1000;
+    rand_state = 1;
+    lock_depth = 0;
+    lock_violations = 0;
+    lock_where = "";
+    entropy_calls = 0;
+    mbed_live = 0;
+    entropy_state = 0x5eedu;
+    radio_defaults();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_init_obj, t_init);
+
+static mp_obj_t t_vm_start(void) {
+    znb_reset();
+    znl_reset();
+    zns_vm_start();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_vm_start_obj, t_vm_start);
+
+static mp_obj_t t_vm_end(void) {
+    zo_shutdown();
+    znl_reset();
+    zns_vm_end();
+    znb_reset();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_vm_end_obj, t_vm_end);
+
+static mp_obj_t t_advance(mp_obj_t ms_in) {
+    mp_int_t ms = mp_obj_get_int(ms_in);
+    if (ms < 0 || ms > 600000) {
+        mp_raise_ValueError(MP_ERROR_TEXT("ms"));
+    }
+    while (ms > 0) {
+        uint32_t step = ms > 100 ? 100u : (uint32_t)ms;
+        ticks_ms += step;
+        serve();
+        znsvc_lock_enter();
+        sys_check_timeouts();
+        znsvc_lock_exit();
+        serve();
+#ifdef ZSVC_WORKFLOW
+        workflow_peer_step();
+        serve();
+#endif
+        ms -= step;
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_advance_obj, t_advance);
+
+static mp_obj_t int_u(uint32_t v) {
+    return mp_obj_new_int_from_uint(v);
+}
+
+static mp_obj_t t_stats(void) {
+    zns_stats_t s = zns_stats();
+    mp_obj_t items[6] = {int_u(s.steps), int_u(s.starts), int_u(s.shutdowns),
+        int_u(s.reconfigs), int_u(s.epoch_changes), int_u(s.publishes)};
+    return mp_obj_new_tuple(6, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_stats_obj, t_stats);
+
+static mp_obj_t t_running(void) {
+    return mp_obj_new_bool(zns_running());
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_running_obj, t_running);
+
+static mp_obj_t t_published(void) {
+    zn_link_snapshot_t snap;
+    if (!znb_last(&snap)) {
+        return mp_const_none;
+    }
+    mp_obj_t items[17] = {
+        int_u(snap.interface_epoch),
+        int_u(snap.sequence),
+        int_u(snap.valid),
+        mp_obj_new_bytes(snap.address, 4),
+        mp_obj_new_bytes(snap.netmask, 4),
+        mp_obj_new_bytes(snap.gateway, 4),
+        mp_obj_new_bytes(snap.dns, 4),
+        mp_obj_new_bytes(snap.ssid, snap.ssid_length),
+        mp_obj_new_bytes(snap.mac, 6),
+        mp_obj_new_bytes(snap.bssid, 6),
+        MP_OBJ_NEW_SMALL_INT(snap.rssi),
+        int_u(snap.channel),
+        int_u(snap.mode),
+        int_u(snap.phase),
+        int_u(snap.cause),
+        int_u(snap.dhcp),
+        int_u(snap.power_save),
+    };
+    return mp_obj_new_tuple(17, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_published_obj, t_published);
+
+static mp_obj_t t_driver(void) {
+    mp_obj_t items[8] = {int_u(drv.joins), int_u(drv.leaves),
+        mp_obj_new_bytes(drv.ssid, drv.ssid_len), int_u(drv.auth),
+        int_u((uint32_t)drv.key_len), int_u(drv.pm), mp_obj_new_bool(drv.associated),
+        MP_OBJ_NEW_SMALL_INT(drv.link)};
+    return mp_obj_new_tuple(8, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_driver_obj, t_driver);
+
+static mp_obj_t t_dhcp(void) {
+    mp_obj_t items[5] = {int_u(srv.discovers), int_u(srv.offers), int_u(srv.acks),
+        int_u(srv.naks), int_u(srv.releases)};
+    return mp_obj_new_tuple(5, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_dhcp_obj, t_dhcp);
+
+static mp_obj_t t_dns(void) {
+    mp_obj_t items[3] = {int_u(srv.dns_queries), int_u(srv.dns_answers),
+        mp_obj_new_str(srv.last_dns, strlen(srv.last_dns))};
+    return mp_obj_new_tuple(3, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_dns_obj, t_dns);
+
+static int tcp_live(void) {
+    int n = 0;
+    for (struct tcp_pcb *p = tcp_active_pcbs; p != NULL; p = p->next) {
+        n++;
+    }
+    for (struct tcp_pcb *p = tcp_tw_pcbs; p != NULL; p = p->next) {
+        n++;
+    }
+    for (struct tcp_pcb *p = tcp_bound_pcbs; p != NULL; p = p->next) {
+        n++;
+    }
+    for (struct tcp_pcb_listen *p = tcp_listen_pcbs.listen_pcbs; p != NULL; p = p->next) {
+        n++;
+    }
+    return n;
+}
+
+static mp_obj_t t_runtime(void) {
+    znsvc_lock_enter();
+    int tcp = tcp_live();
+    znsvc_lock_exit();
+    mp_obj_t items[6] = {
+        int_u(entropy_calls),
+        int_u((uint32_t)mbed_live),
+        MP_OBJ_NEW_SMALL_INT(tcp),
+        int_u(lock_violations),
+        int_u(wire_dropped),
+        int_u(znx_xfer_live_count()),
+    };
+    return mp_obj_new_tuple(6, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_runtime_obj, t_runtime);
+
+static mp_obj_t t_dns_start(mp_obj_t host) {
+    size_t len = 0;
+    const char *name = mp_obj_str_get_data(host, &len);
+    int32_t rc = zns_dns_start(0, (const uint8_t *)name, (uint32_t)len);
+    return MP_OBJ_NEW_SMALL_INT(rc);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_dns_start_obj, t_dns_start);
+
+static mp_obj_t t_dns_poll(void) {
+    uint32_t addr = 0;
+    int32_t rc = zns_dns_poll(0, &addr);
+    if (rc == 1) {
+        mp_obj_t items[2] = {MP_OBJ_NEW_SMALL_INT(rc), mp_obj_new_bytes((const uint8_t *)&addr, 4)};
+        return mp_obj_new_tuple(2, items);
+    }
+    mp_obj_t items[2] = {MP_OBJ_NEW_SMALL_INT(rc), mp_const_none};
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_dns_poll_obj, t_dns_poll);
+
+static mp_obj_t t_dns_cancel(void) {
+    zns_dns_cancel(0);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_dns_cancel_obj, t_dns_cancel);
+
+static mp_obj_t t_trust_load(void) {
+    static zt_anchor_t anchor;
+    zt_result_t r = zt_load(&anchor);
+    mp_obj_t items[2] = {MP_OBJ_NEW_SMALL_INT(r), int_u(anchor.len)};
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_trust_load_obj, t_trust_load);
+
+
+#ifdef ZSVC_WORKFLOW
+// ---- workflow bridge --------------------------------------------------------
+
+static mp_obj_t t_set_ticks(mp_obj_t ms_in) {
+    mp_int_t ms = mp_obj_get_int(ms_in);
+    if (ms < 0) {
+        mp_raise_ValueError(MP_ERROR_TEXT("ms"));
+    }
+    ticks_ms = (uint32_t)ms;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_set_ticks_obj, t_set_ticks);
+
+static mp_obj_t t_bind(mp_obj_t slot_in, mp_obj_t gen_in) {
+    mp_int_t slot = mp_obj_get_int(slot_in);
+    if (slot < 0) {
+        wf_bound = false;
+        wf_bound_slot = 0;
+        wf_bound_generation = 0;
+    } else {
+        wf_bound = true;
+        wf_bound_slot = (uint8_t)slot;
+        wf_bound_generation = (uint32_t)mp_obj_get_int_truncated(gen_in);
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(t_bind_obj, t_bind);
+
+static mp_obj_t t_runtime_init(void) {
+    zo_reset();
+    for (uint8_t slot = 0; slot < ZO_SLOTS; ++slot) {
+        for (size_t i = 0; i < ZO_PER_SLOT; ++i) {
+            zi_port_roots(slot)[i] = MP_OBJ_NULL;
+        }
+    }
+    wf_bound = false;
+    wf_bound_slot = 0;
+    wf_bound_generation = 0;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_runtime_init_obj, t_runtime_init);
+
+static mp_obj_t t_teardown(mp_obj_t slot_in) {
+    uint8_t slot = (uint8_t)mp_obj_get_int(slot_in);
+    if (slot >= ZO_SLOTS) {
+        mp_raise_ValueError(MP_ERROR_TEXT("slot"));
+    }
+    (void)zo_stop_slot(slot);
+    (void)znl_stop_slot(slot);
+    for (size_t i = 0; i < ZO_PER_SLOT; ++i) {
+        zi_port_roots(slot)[i] = MP_OBJ_NULL;
+    }
+    if (wf_bound && wf_bound_slot == slot) {
+        wf_bound = false;
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_teardown_obj, t_teardown);
+
+static mp_obj_t t_owner_stopped(mp_obj_t slot_in, mp_obj_t gen_in) {
+    znlg_owner_stopped((uint8_t)mp_obj_get_int(slot_in), (uint32_t)mp_obj_get_int_truncated(gen_in));
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(t_owner_stopped_obj, t_owner_stopped);
+
+static mp_obj_t t_post_ready(void) {
+    bool posted = false;
+    uint32_t now_us = ticks_ms * 1000u;
+    for (uint8_t slot = 0; slot < ZO_SLOTS; ++slot) {
+        uint32_t generation, handle;
+        while (zo_next_ready(slot, now_us, &generation, &handle)) {
+            if (zeniba_sv_post_event(slot, generation, ZENIBA_EVENT_OPERATION, handle) != ZENIBA_OK) {
+                zo_unpost(handle);
+                break;
+            }
+            posted = true;
+        }
+    }
+    return mp_obj_new_bool(posted);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_post_ready_obj, t_post_ready);
+
+static mp_obj_t t_is_native_op(mp_obj_t slot_in, mp_obj_t gen_in, mp_obj_t handle_in) {
+    uint8_t slot = (uint8_t)mp_obj_get_int(slot_in);
+    uint32_t gen = (uint32_t)mp_obj_get_int_truncated(gen_in);
+    uint32_t handle = (uint32_t)mp_obj_get_int_truncated(handle_in);
+    return mp_obj_new_bool(zo_live(handle, slot, gen));
+}
+static MP_DEFINE_CONST_FUN_OBJ_3(t_is_native_op_obj, t_is_native_op);
+
+static mp_obj_t t_deliver(mp_obj_t slot_in, mp_obj_t gen_in, mp_obj_t handle_in) {
+    uint8_t slot = (uint8_t)mp_obj_get_int(slot_in);
+    uint32_t gen = (uint32_t)mp_obj_get_int_truncated(gen_in);
+    uint32_t handle = (uint32_t)mp_obj_get_int_truncated(handle_in);
+    uint8_t kind = 0;
+    if (zo_deliver(handle, slot, gen, ticks_ms * 1000u, &kind) != ZO_OK) {
+        return mp_const_none;
+    }
+    mp_obj_t callback = zi_port_roots(slot)[ZO_HANDLE_INDEX(handle)];
+    if (callback == MP_OBJ_NULL) {
+        return mp_const_none;
+    }
+    mp_obj_t ctx_items[2] = {MP_OBJ_NEW_SMALL_INT(slot), mp_obj_new_int_from_uint(gen)};
+    mp_obj_t ctx = mp_obj_new_tuple(2, ctx_items);
+    mp_obj_t args[2] = {ctx, mp_obj_new_int_from_uint(handle)};
+    mp_obj_t result = mp_call_function_n_kw(callback, 2, 0, args);
+    if (!zo_live(handle, slot, gen)) {
+        zi_port_roots(slot)[ZO_HANDLE_INDEX(handle)] = MP_OBJ_NULL;
+    }
+    return result;
+}
+static MP_DEFINE_CONST_FUN_OBJ_3(t_deliver_obj, t_deliver);
+
+static mp_obj_t t_handover(void) {
+    znh_stats_t s = znh_stats();
+    mp_obj_t items[11] = {
+        int_u(s.steps), int_u(s.opened), int_u(s.open_refused), int_u(s.open_failed),
+        int_u(s.installed), int_u(s.install_failed), int_u(s.install_stale), int_u(s.posts),
+        int_u(s.post_full), int_u(s.post_stale), int_u(s.dropped),
+    };
+    return mp_obj_new_tuple(11, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_handover_obj, t_handover);
+
+static mp_obj_t t_legacy(void) {
+    znlg_stats_t s = znlg_stats();
+    mp_obj_t items[9] = {
+        int_u(s.opened), int_u(s.refused), int_u(s.op_refused), int_u(s.op_released),
+        int_u(s.rolled_back), int_u(s.notified), int_u(s.direct_posts), int_u(s.signals),
+        int_u(s.stale),
+    };
+    return mp_obj_new_tuple(9, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_legacy_obj, t_legacy);
+
+static mp_obj_t t_set_dns_ip(mp_obj_t addr_in) {
+    mp_buffer_info_t b;
+    mp_get_buffer_raise(addr_in, &b, MP_BUFFER_READ);
+    if (b.len != 4) {
+        mp_raise_ValueError(MP_ERROR_TEXT("four bytes"));
+    }
+    const uint8_t *p = (const uint8_t *)b.buf;
+    srv.answer = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_set_dns_ip_obj, t_set_dns_ip);
+
+// ---- paced verified-TLS HTTPS peer (N40 fixture) ----------------------------
+
+#define WF_BODY_MAX 65536
+#define WF_REQ_MAX 1024
+#define WF_SERVERS 2
+#define WF_SRV_IN 8192
+#define WF_SRV_INFLIGHT (2 * TCP_MSS)
+#define WF_PORT_HTTPS 8443
+
+typedef struct {
+    struct tcp_pcb *pcb;
+    bool active, ready, broken, fin, responded;
+    mbedtls_ssl_context ssl;
+    uint8_t in[WF_SRV_IN];
+    size_t in_len;
+    uint8_t req[WF_REQ_MAX];
+    size_t req_len;
+    uint8_t resp[WF_BODY_MAX + 4096];
+    size_t resp_len, resp_off, pending;
+    uint16_t peer_port;
+    int last_ret;
+} wf_hsrv_t;
+
+static wf_hsrv_t wf_srv[WF_SERVERS];
+static unsigned wf_accepted;
+static size_t wf_pace = 128;
+static uint8_t wf_body[WF_BODY_MAX];
+static size_t wf_body_len;
+static struct tcp_pcb *wf_listener;
+static mbedtls_entropy_context wf_entropy;
+static mbedtls_ctr_drbg_context wf_drbg;
+static mbedtls_ssl_config wf_sconf;
+static mbedtls_x509_crt wf_crt;
+static mbedtls_pk_context wf_key;
+static bool wf_tls_live;
+
+static bool wf_load_file(const char *path, uint8_t *buf, size_t cap, size_t *out) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return false;
+    }
+    size_t n = fread(buf, 1, cap, f);
+    int extra = fgetc(f);
+    fclose(f);
+    if (n == 0 || extra != EOF) {
+        return false;
+    }
+    *out = n;
+    return true;
+}
+
+static void wf_make_response(wf_hsrv_t *s) {
+    int h = snprintf((char *)s->resp, 128,
+                     "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n", wf_body_len);
+    if (h <= 0 || (size_t)h + wf_body_len > sizeof(s->resp)) {
+        s->broken = true;
+        return;
+    }
+    memcpy(s->resp + h, wf_body, wf_body_len);
+    s->resp_len = (size_t)h + wf_body_len;
+}
+
+static unsigned wf_count_gets(const wf_hsrv_t *s) {
+    unsigned n = 0;
+    for (size_t i = 0; i + 4 <= s->req_len; i++) {
+        if (memcmp(s->req + i, "GET ", 4) == 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static wf_hsrv_t *wf_hs_of(void *arg) {
+    return (wf_hsrv_t *)arg;
+}
+
+static void wf_hs_err(void *arg, err_t err) {
+    (void)err;
+    wf_hs_of(arg)->pcb = NULL;
+}
+
+static err_t wf_hs_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) {
+    (void)pcb;
+    (void)err;
+    wf_hsrv_t *s = wf_hs_of(arg);
+    if (p == NULL) {
+        s->fin = true;
+        return ERR_OK;
+    }
+    if (s->in_len + p->tot_len > WF_SRV_IN) {
+        return ERR_MEM;
+    }
+    pbuf_copy_partial(p, s->in + s->in_len, p->tot_len, 0);
+    s->in_len += p->tot_len;
+    pbuf_free(p);
+    return ERR_OK;
+}
+
+static int wf_hs_send(void *ctx, const unsigned char *buf, size_t len) {
+    wf_hsrv_t *s = ctx;
+    if (s->pcb == NULL) {
+        return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+    }
+    size_t queued = TCP_SND_BUF - tcp_sndbuf(s->pcb);
+    size_t n = queued >= WF_SRV_INFLIGHT ? 0 : WF_SRV_INFLIGHT - queued;
+    if (n > tcp_sndbuf(s->pcb)) {
+        n = tcp_sndbuf(s->pcb);
+    }
+    if (n > len) {
+        n = len;
+    }
+    if (n == 0 || tcp_write(s->pcb, buf, (u16_t)n, TCP_WRITE_FLAG_COPY) != ERR_OK) {
+        return MBEDTLS_ERR_SSL_WANT_WRITE;
+    }
+    tcp_output(s->pcb);
+    return (int)n;
+}
+
+static int wf_hs_recv_bio(void *ctx, unsigned char *buf, size_t len) {
+    wf_hsrv_t *s = ctx;
+    size_t n = s->in_len < len ? s->in_len : len;
+    if (n == 0) {
+        return s->fin ? 0 : MBEDTLS_ERR_SSL_WANT_READ;
+    }
+    memcpy(buf, s->in, n);
+    memmove(s->in, s->in + n, s->in_len - n);
+    s->in_len -= n;
+    if (s->pcb != NULL) {
+        tcp_recved(s->pcb, (u16_t)n);
+    }
+    return (int)n;
+}
+
+static err_t wf_hs_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
+    (void)arg;
+    if (err != ERR_OK || pcb == NULL || wf_accepted >= WF_SERVERS) {
+        if (pcb != NULL) {
+            tcp_abort(pcb);
+        }
+        return ERR_ABRT;
+    }
+    wf_hsrv_t *s = &wf_srv[wf_accepted];
+    memset(s, 0, sizeof(*s));
+    wf_make_response(s);
+    wf_accepted++;
+    s->active = true;
+    s->pcb = pcb;
+    s->peer_port = pcb->remote_port;
+    tcp_arg(pcb, s);
+    tcp_err(pcb, wf_hs_err);
+    tcp_recv(pcb, wf_hs_recv);
+    tcp_nagle_disable(pcb);
+    mbedtls_ssl_init(&s->ssl);
+    if (mbedtls_ssl_setup(&s->ssl, &wf_sconf) != 0) {
+        s->broken = true;
+    }
+    mbedtls_ssl_set_bio(&s->ssl, s, wf_hs_send, wf_hs_recv_bio, NULL);
+    return ERR_OK;
+}
+
+static void wf_hs_step(wf_hsrv_t *s) {
+    if (!s->active || s->broken) {
+        return;
+    }
+    if (!s->ready) {
+        int r = mbedtls_ssl_handshake(&s->ssl);
+        if (r == 0) {
+            s->ready = true;
+        } else if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) {
+            s->broken = true;
+            s->last_ret = r;
+        }
+    }
+    if (s->ready) {
+        unsigned char buf[512];
+        int r = mbedtls_ssl_read(&s->ssl, buf, sizeof buf);
+        if (r > 0 && s->req_len + (size_t)r <= WF_REQ_MAX) {
+            memcpy(s->req + s->req_len, buf, (size_t)r);
+            s->req_len += (size_t)r;
+        }
+        if (!s->responded && s->req_len >= 4 &&
+            memcmp(s->req + s->req_len - 4, "\r\n\r\n", 4) == 0) {
+            s->responded = true;
+        }
+        if (s->responded && s->resp_off < s->resp_len) {
+            size_t n = s->pending;
+            if (n == 0) {
+                n = s->resp_len - s->resp_off;
+                if (n > wf_pace) {
+                    n = wf_pace;
+                }
+            }
+            int w = mbedtls_ssl_write(&s->ssl, s->resp + s->resp_off, n);
+            if (w > 0) {
+                s->resp_off += (size_t)w;
+                s->pending = 0;
+            } else if (w == MBEDTLS_ERR_SSL_WANT_WRITE || w == MBEDTLS_ERR_SSL_WANT_READ) {
+                s->pending = n;
+            } else {
+                s->broken = true;
+                s->last_ret = w;
+            }
+        }
+    }
+}
+
+static void workflow_peer_step(void) {
+    znsvc_lock_enter();
+    for (unsigned k = 0; k < WF_SERVERS; k++) {
+        wf_hs_step(&wf_srv[k]);
+    }
+    znsvc_lock_exit();
+}
+
+static mp_obj_t t_peer_start(size_t n_args, const mp_obj_t *args) {
+    if (n_args < 3) {
+        mp_raise_TypeError(MP_ERROR_TEXT("peer_start(cert, key, body[, pace])"));
+    }
+    if (wf_listener != NULL) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("peer already started"));
+    }
+    const char *cert_path = mp_obj_str_get_str(args[0]);
+    const char *key_path = mp_obj_str_get_str(args[1]);
+    const char *body_path = mp_obj_str_get_str(args[2]);
+    mp_int_t pace = n_args > 3 ? mp_obj_get_int(args[3]) : 128;
+    if (pace <= 0 || pace > 4096) {
+        mp_raise_ValueError(MP_ERROR_TEXT("pace"));
+    }
+    wf_pace = (size_t)pace;
+    static uint8_t cert_buf[8192];
+    static uint8_t key_buf[4096];
+    size_t cert_len = 0, key_len = 0;
+    if (!wf_load_file(cert_path, cert_buf, sizeof(cert_buf), &cert_len) ||
+        !wf_load_file(key_path, key_buf, sizeof(key_buf), &key_len) ||
+        !wf_load_file(body_path, wf_body, sizeof(wf_body), &wf_body_len)) {
+        mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("fixture file"));
+    }
+    mbedtls_entropy_init(&wf_entropy);
+    mbedtls_ctr_drbg_init(&wf_drbg);
+    mbedtls_ssl_config_init(&wf_sconf);
+    mbedtls_x509_crt_init(&wf_crt);
+    mbedtls_pk_init(&wf_key);
+    wf_tls_live = true;
+    if (mbedtls_ctr_drbg_seed(&wf_drbg, mbedtls_entropy_func, &wf_entropy,
+                              (const unsigned char *)"zn-n40", 6) != 0 ||
+        mbedtls_ssl_config_defaults(&wf_sconf, MBEDTLS_SSL_IS_SERVER,
+                                    MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("peer TLS setup"));
+    }
+    mbedtls_ssl_conf_rng(&wf_sconf, mbedtls_ctr_drbg_random, &wf_drbg);
+    if (mbedtls_x509_crt_parse_der(&wf_crt, cert_buf, cert_len) != 0 ||
+        mbedtls_pk_parse_key(&wf_key, key_buf, key_len, NULL, 0, mbedtls_ctr_drbg_random, &wf_drbg) != 0 ||
+        mbedtls_ssl_conf_own_cert(&wf_sconf, &wf_crt, &wf_key) != 0) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("peer certificate"));
+    }
+    znsvc_lock_enter();
+    struct tcp_pcb *l = tcp_new_ip_type(IPADDR_TYPE_V4);
+    bool ok = l != NULL && tcp_bind(l, IP4_ADDR_ANY, WF_PORT_HTTPS) == ERR_OK;
+    if (ok) {
+        wf_listener = tcp_listen_with_backlog(l, 4);
+        ok = wf_listener != NULL;
+        if (ok) {
+            tcp_accept(wf_listener, wf_hs_accept);
+        }
+    } else if (l != NULL) {
+        tcp_close(l);
+    }
+    znsvc_lock_exit();
+    if (!ok) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("peer listener"));
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(t_peer_start_obj, 3, 4, t_peer_start);
+
+static mp_obj_t t_peer_state(void) {
+    wf_hsrv_t *a = &wf_srv[0];
+    wf_hsrv_t *b = &wf_srv[1];
+    mp_obj_t items[13] = {
+        int_u(wf_accepted), mp_obj_new_bool(a->active), mp_obj_new_bool(a->ready),
+        mp_obj_new_bool(a->responded), int_u((uint32_t)a->resp_off), int_u((uint32_t)a->resp_len),
+        int_u(wf_count_gets(a)), int_u((uint32_t)a->req_len), mp_obj_new_bool(a->broken),
+        MP_OBJ_NEW_SMALL_INT(a->last_ret), int_u(wf_count_gets(b)), int_u((uint32_t)b->req_len),
+        mp_obj_new_bool(b->active),
+    };
+    return mp_obj_new_tuple(13, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_peer_state_obj, t_peer_state);
+
+static mp_obj_t t_peer_request(void) {
+    return mp_obj_new_bytes(wf_srv[0].req, wf_srv[0].req_len);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_peer_request_obj, t_peer_request);
+
+static mp_obj_t t_peer_stop(void) {
+    znsvc_lock_enter();
+    for (unsigned k = 0; k < WF_SERVERS; k++) {
+        wf_hsrv_t *s = &wf_srv[k];
+        if (s->pcb != NULL) {
+            struct tcp_pcb *p = s->pcb;
+            s->pcb = NULL;
+            tcp_arg(p, NULL);
+            tcp_err(p, NULL);
+            tcp_recv(p, NULL);
+            tcp_abort(p);
+        }
+        if (s->active) {
+            mbedtls_ssl_free(&s->ssl);
+            s->active = false;
+        }
+    }
+    if (wf_listener != NULL) {
+        struct tcp_pcb *l = wf_listener;
+        wf_listener = NULL;
+        tcp_close(l);
+    }
+    wire_n = 0;
+    znsvc_lock_exit();
+    if (wf_tls_live) {
+        mbedtls_ssl_config_free(&wf_sconf);
+        mbedtls_x509_crt_free(&wf_crt);
+        mbedtls_pk_free(&wf_key);
+        mbedtls_ctr_drbg_free(&wf_drbg);
+        mbedtls_entropy_free(&wf_entropy);
+        wf_tls_live = false;
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_peer_stop_obj, t_peer_stop);
+#endif // ZSVC_WORKFLOW
+
+static const mp_rom_map_elem_t t_globals_table[] = {
+    {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__nsvctest)},
+    {MP_ROM_QSTR(MP_QSTR_init), MP_ROM_PTR(&t_init_obj)},
+    {MP_ROM_QSTR(MP_QSTR_vm_start), MP_ROM_PTR(&t_vm_start_obj)},
+    {MP_ROM_QSTR(MP_QSTR_vm_end), MP_ROM_PTR(&t_vm_end_obj)},
+    {MP_ROM_QSTR(MP_QSTR_advance), MP_ROM_PTR(&t_advance_obj)},
+    {MP_ROM_QSTR(MP_QSTR_stats), MP_ROM_PTR(&t_stats_obj)},
+    {MP_ROM_QSTR(MP_QSTR_running), MP_ROM_PTR(&t_running_obj)},
+    {MP_ROM_QSTR(MP_QSTR_published), MP_ROM_PTR(&t_published_obj)},
+    {MP_ROM_QSTR(MP_QSTR_driver), MP_ROM_PTR(&t_driver_obj)},
+    {MP_ROM_QSTR(MP_QSTR_dhcp), MP_ROM_PTR(&t_dhcp_obj)},
+    {MP_ROM_QSTR(MP_QSTR_dns), MP_ROM_PTR(&t_dns_obj)},
+    {MP_ROM_QSTR(MP_QSTR_runtime), MP_ROM_PTR(&t_runtime_obj)},
+    {MP_ROM_QSTR(MP_QSTR_dns_start), MP_ROM_PTR(&t_dns_start_obj)},
+    {MP_ROM_QSTR(MP_QSTR_dns_poll), MP_ROM_PTR(&t_dns_poll_obj)},
+    {MP_ROM_QSTR(MP_QSTR_dns_cancel), MP_ROM_PTR(&t_dns_cancel_obj)},
+    {MP_ROM_QSTR(MP_QSTR_trust_load), MP_ROM_PTR(&t_trust_load_obj)},
+#ifdef ZSVC_WORKFLOW
+    {MP_ROM_QSTR(MP_QSTR_set_ticks), MP_ROM_PTR(&t_set_ticks_obj)},
+    {MP_ROM_QSTR(MP_QSTR_bind), MP_ROM_PTR(&t_bind_obj)},
+    {MP_ROM_QSTR(MP_QSTR_runtime_init), MP_ROM_PTR(&t_runtime_init_obj)},
+    {MP_ROM_QSTR(MP_QSTR_teardown), MP_ROM_PTR(&t_teardown_obj)},
+    {MP_ROM_QSTR(MP_QSTR_owner_stopped), MP_ROM_PTR(&t_owner_stopped_obj)},
+    {MP_ROM_QSTR(MP_QSTR_post_ready), MP_ROM_PTR(&t_post_ready_obj)},
+    {MP_ROM_QSTR(MP_QSTR_is_native_op), MP_ROM_PTR(&t_is_native_op_obj)},
+    {MP_ROM_QSTR(MP_QSTR_deliver), MP_ROM_PTR(&t_deliver_obj)},
+    {MP_ROM_QSTR(MP_QSTR_handover), MP_ROM_PTR(&t_handover_obj)},
+    {MP_ROM_QSTR(MP_QSTR_legacy), MP_ROM_PTR(&t_legacy_obj)},
+    {MP_ROM_QSTR(MP_QSTR_set_dns_ip), MP_ROM_PTR(&t_set_dns_ip_obj)},
+    {MP_ROM_QSTR(MP_QSTR_peer_start), MP_ROM_PTR(&t_peer_start_obj)},
+    {MP_ROM_QSTR(MP_QSTR_peer_state), MP_ROM_PTR(&t_peer_state_obj)},
+    {MP_ROM_QSTR(MP_QSTR_peer_request), MP_ROM_PTR(&t_peer_request_obj)},
+    {MP_ROM_QSTR(MP_QSTR_peer_stop), MP_ROM_PTR(&t_peer_stop_obj)},
+#endif
+};
+static MP_DEFINE_CONST_DICT(t_globals, t_globals_table);
+
+const mp_obj_module_t nsvctest_module = {
+    .base = {&mp_type_module},
+    .globals = (mp_obj_dict_t *)&t_globals,
+};
+MP_REGISTER_MODULE(MP_QSTR__nsvctest, nsvctest_module);
