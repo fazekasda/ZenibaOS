@@ -66,6 +66,9 @@ MP_REGISTER_ROOT_POINTER(mp_obj_t zhtest_roots[ZO_SLOTS * ZO_PER_SLOT]);
 MP_REGISTER_ROOT_POINTER(mp_obj_t zhtest_ctx[ZO_SLOTS]);
 
 static uint32_t lock_depth; // nonzero while a port lock is held
+// The dual-flag modznet.c compile in run.sh needs the HTTP client entry's request
+// qstr in this variant's generated table.
+static const qstr zhtest_http_client_qstr __attribute__((unused)) = MP_QSTR_request;
 static uint32_t hook_depth; // lock depth observed at the armed transport hook
 static bool hook_ran;
 
@@ -313,6 +316,9 @@ static mp_obj_t zh_reset(size_t n_args, const mp_obj_t *args) {
     hook_ran = false;
     hook_depth = 0xffffffffu;
     znht_reset();
+    // znht_reset queues transport closes for core 0; run one step while the
+    // model still exists so a fresh model never inherits stale tokens.
+    znht_step(clock_ms);
     model_reset();
     clock_ms = 1000;
     znht_bind((n_args == 0 || mp_obj_is_true(args[0])) ? &transport : NULL, NULL);
@@ -322,6 +328,7 @@ static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zh_reset_obj, 0, 1, zh_reset);
 
 static mp_obj_t zh_restart(void) {
     znht_reset();
+    znht_step(clock_ms);
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zh_restart_obj, zh_restart);
@@ -589,6 +596,11 @@ static mp_obj_t zh_lock_depth(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zh_lock_depth_obj, zh_lock_depth);
 
+static mp_obj_t zh_pending(void) {
+    return mp_obj_new_bool(znht_step_pending());
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zh_pending_obj, zh_pending);
+
 #ifdef ZNHT_TEST
 extern uint32_t znht_test_fill_events(uint8_t slot, uint32_t generation, uint32_t count);
 static mp_obj_t zh_fill_events(mp_obj_t slot_in, mp_obj_t gen_in, mp_obj_t count_in) {
@@ -610,6 +622,7 @@ static const mp_rom_map_elem_t zh_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_hook), MP_ROM_PTR(&zh_hook_obj) },
     { MP_ROM_QSTR(MP_QSTR_hook_state), MP_ROM_PTR(&zh_hook_state_obj) },
     { MP_ROM_QSTR(MP_QSTR_lock_depth), MP_ROM_PTR(&zh_lock_depth_obj) },
+    { MP_ROM_QSTR(MP_QSTR_pending), MP_ROM_PTR(&zh_pending_obj) },
 #ifdef ZNHT_TEST
     { MP_ROM_QSTR(MP_QSTR_fill_events), MP_ROM_PTR(&zh_fill_events_obj) },
 #endif

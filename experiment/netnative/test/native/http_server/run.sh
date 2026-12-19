@@ -58,13 +58,13 @@ mutants=(
   # The transient slot beyond the durable peers is never used.
   'znet_http_server.c|concurrency_and_transient|s/    if \(class == 0\) \{\n        opened = znx_http_server_open\(service_gen, 2, now, &ps, &pg\);/    if (0) {\n        opened = znx_http_server_open(service_gen, 2, now, \&ps, \&pg);/'
   # The TCP close callback does not retire the peer.
-  'znet_http_server.c|stale_generations_and_peer_close|s/    if \(p != NULL\) \{\n        peer_detach_locked\(p, false, &ops\);\n    \}\n    unlock_state\(s\);\n    ops_finish\(&ops\);\n\}\n\ntypedef enum/    if (p != NULL) {\n        (void)p;\n    }\n    unlock_state(s);\n    ops_finish(\&ops);\n}\n\ntypedef enum/'
+  'znet_http_server.c|stale_generations_and_peer_close|s/    if \(p != NULL\) \{\n        peer_finalize_locked\(p, &ops\);\n    \}\n    unlock_state\(s\);\n    ops_finish\(&ops\);\n\}/    if (p != NULL) {\n        (void)p;\n    }\n    unlock_state(s);\n    ops_finish(\&ops);\n}/'
   # Request.close() leaves the peer live.
-  'znet_http_server.c|stale_generations_and_peer_close|s/    peer_t \*p = request_peer_locked\(self, REQ_CLOSE\);\n    if \(p == NULL\) \{\n        unlock_state\(s\);\n        mp_raise_OSError\(MP_EBADF\);\n    \}\n    peer_detach_locked\(p, true, &ops\);/    peer_t *p = request_peer_locked(self, REQ_CLOSE);\n    if (p == NULL) {\n        unlock_state(s);\n        mp_raise_OSError(MP_EBADF);\n    }\n    (void)p;/'
+  'znet_http_server.c|stale_generations_and_peer_close|s/    peer_t \*p = request_peer_locked\(self, REQ_CLOSE\);\n    if \(p == NULL\) \{\n        unlock_state\(s\);\n        mp_raise_OSError\(MP_EBADF\);\n    \}\n    peer_request_abort_locked\(p\);/    peer_t *p = request_peer_locked(self, REQ_CLOSE);\n    if (p == NULL) {\n        unlock_state(s);\n        mp_raise_OSError(MP_EBADF);\n    }\n    (void)p;/'
   # Server close leaves its peers of the service open.
   'znet_http_server.c|server_close_frees_peers|s/if \(p->used && p->server_slot == \(int8_t\)self->server_slot &&/if (0 \&\& p->used \&\& p->server_slot == (int8_t)self->server_slot \&\&/'
   # Server close never queues CLOSED.
-  'znet_http_server.c|design_example|s/            if \(queue_push_locked\(&ev\)\) \{\n                servers\[index\]\.close_pending = true;\n                wake_add\(wake, self->slot, self->owner_generation\);\n                return;\n            \}/            if (0) {\n                servers[index].close_pending = true;\n                wake_add(wake, self->slot, self->owner_generation);\n                return;\n            }/'
+  'znet_http_server.c|design_example|s/            if \(queue_push_locked\(&ev\)\) \{\n                entry->close_pending = true;\n                server_root_refresh_locked\(index\);\n                wake_add\(wake, self->slot, self->owner_generation\);\n                return;\n            \}/            if (0) {\n                entry->close_pending = true;\n                server_root_refresh_locked(index);\n                wake_add(wake, self->slot, self->owner_generation);\n                return;\n            }/'
   # CLOSED event carries the wrong value.
   'znet_http_server.c|server_close_frees_peers|s/make_record\(source, ZNHT_EVENT_CLOSED, mp_const_none\)/make_record(source, ZNHT_EVENT_CLOSED, mp_const_true)/'
   # clients=0 is accepted.
@@ -75,15 +75,25 @@ mutants=(
   'znet_http_server.c|arguments_and_lifecycle|s/static mp_obj_t server_close\(mp_obj_t self_in\) \{\n    http_server_t \*self = server_ptr\(self_in\);\n    if \(!owner_ok\(self->slot, self->owner_generation\)\) \{\n        mp_raise_OSError\(MP_EBADF\);\n    \}/static mp_obj_t server_close(mp_obj_t self_in) {\n    http_server_t *self = server_ptr(self_in);/'
   # znet.events skips the zero-room HTTP append, so a full batch does not
   # re-signal a pending REQUEST.
-  'modznet.c|events_overflow_and_resignal|s/    \(void\)znht_append_events\(slot, generation, list, used < \(uint32_t\)limit \? \(uint32_t\)limit - used : 0u\);/    if (used < (uint32_t)limit) {\n        (void)znht_append_events(slot, generation, list, (uint32_t)limit - used);\n    }/'
+  'modznet.c|events_overflow_and_resignal|s/        \(void\)znht_append_events\(slot, generation, list, used < \(uint32_t\)limit \? \(uint32_t\)limit - used : 0u\);/        if (used < (uint32_t)limit) {\n            (void)znht_append_events(slot, generation, list, (uint32_t)limit - used);\n        }/'
   # A dropped unreplied Request finaliser leaves its peer live.
-  'znet_http_server.c|streamed_close_and_finalisers|s/    peer_t \*p = request_peer_locked\(self, REQ_CLOSE\);\n    if \(p != NULL\) \{\n        peer_detach_locked\(p, true, &ops\);\n    \}/    peer_t *p = request_peer_locked(self, REQ_CLOSE);\n    if (p != NULL) {\n        (void)p;\n    }/'
+  'znet_http_server.c|streamed_close_and_finalisers|s/    peer_t \*p = request_peer_locked\(self, REQ_CLOSE\);\n    if \(p != NULL\) \{\n        peer_request_abort_locked\(p\);\n    \}/    peer_t *p = request_peer_locked(self, REQ_CLOSE);\n    if (p != NULL) {\n        (void)p;\n    }/'
   # Request.close() refuses a live length-declared reply.
   'znet_http_server.c|streamed_close_and_finalisers|s/        if \(p->request_replied && !p->request_declared\) \{\n            return NULL;\n        \}/        if (p->request_replied) {\n            return NULL;\n        }/'
   # The port lock stays held across the transport recv callback.
-  'znet_http_server.c|cross_core_interleave|s/            uint8_t tmp\[ZNHT_READ_STEP\];\n            unlock_state\(s\);\n            int32_t got = tr->recv\(ctx, conn, tmp, ZNHT_READ_STEP\);/            uint8_t tmp[ZNHT_READ_STEP];\n            int32_t got = tr->recv(ctx, conn, tmp, ZNHT_READ_STEP);/'
+  'znet_http_server.c|cross_core_interleave|s/            uint8_t tmp\[ZNHT_READ_STEP\];\n            p->io_inflight = true;\n            unlock_state\(s\);\n            int32_t got = tr->recv\(ctx, conn, tmp, ZNHT_READ_STEP\);/            uint8_t tmp[ZNHT_READ_STEP];\n            p->io_inflight = true;\n            int32_t got = tr->recv(ctx, conn, tmp, ZNHT_READ_STEP);/'
   # The event queue is unbounded: overflow is not counted or refused.
   'znet_http_server.c|events_overflow_and_resignal|s/    if \(q->count >= ZNHT_EVENTS_MAX\) \{\n        stats.events_dropped\+\+;\n        return false;\n    \}/    if (0) {\n        stats.events_dropped++;\n        return false;\n    }/'
+  # A dropped open Server finaliser does not close its listener or peers.
+  'znet_http_server.c|streamed_close_and_finalisers|s/    server_close_locked\(self, false, NULL\);/    (void)self;/'
+  # The stale peer generation check is removed, so an old Request matches a reused slot.
+  'znet_http_server.c|peer_slot_reuse|s/    if \(!p->used \|\| p->peer_generation != generation\) \{/    if (!p->used) {/'
+  # The transmit epoch check is skipped on a requested close, so a send result is applied after an abort.
+  'znet_http_server.c|transport_reentry|s/    if \(p->tx_epoch != epoch\) \{/    if (p->tx_epoch != epoch \&\& !p->close_requested) {/'
+  # A full body buffer discards its bytes instead of pausing receive.
+  'znet_http_server.c|body_backpressure_and_chunked|s/            if \(state == 1 && room == 0\) \{\n                break;\n            \}/            if (state == 1 && room == 0) {\n                p->body_len = 0;\n                p->body_read = 0;\n                break;\n            }/'
+  # readinto ignores its explicit short-read n limit.
+  'znet_http_server.c|body_backpressure_and_chunked|s/        if \(\(size_t\)n < cap\) \{\n            cap = \(size_t\)n;\n        \}/        if (0) {\n            cap = (size_t)n;\n        }/'
 )
 
 mkdir -p "$work"
@@ -124,6 +134,18 @@ status=0
 runtime_copy "$work/runtime"
 build "$work/runtime" "$work/rules/libhttp.a"
 echo "ok   unix port built"
+
+# The znet module entries of the HTTP client and server compile together.
+if ! cc -fsyntax-only -std=gnu11 -DZNET_WITH_HTTP -DZNET_WITH_HTTP_SERVER \
+  -I"$work/mp" -I"$work/mp/ports/unix" -I"$work/mp/ports/unix/variants/$variant" \
+  -I"$work/mp/py" -I"$work/mp/extmod" -I"$work/mp/shared" \
+  -I"$work/mp/ports/unix/build-$variant" -I"$runtime" -I"$root/firmware/net" \
+  "$runtime/modznet.c" > "$work/dual-compile.log" 2>&1; then
+  cat "$work/dual-compile.log"
+  echo "FAIL modznet.c compile with both HTTP flags"
+  exit 1
+fi
+echo "ok   modznet.c compiles with ZNET_WITH_HTTP and ZNET_WITH_HTTP_SERVER"
 
 run_test() { # output file
   ASAN_OPTIONS=detect_leaks=0 timeout -k 5 600 "$exe" "$here/test_http_server.py" > "$1" 2>&1

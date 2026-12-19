@@ -299,6 +299,7 @@ def case_method_path_headers_and_body():
     uv = values[1]
     eq(uv["method"], "POST", "POST method available at head")
     eq(uv["req"].readinto(bytearray(4)), None, "readinto returns None when no body byte is ready")
+    raises(RuntimeError, owner.run, lambda: uv["req"].reply(200, b"early"))
     uv["none_seen"] = True
     zt.send(p2, b"4\r\nabcd\r\n3\r\nxyz\r\n0\r\n\r\n")
     for _ in range(30):
@@ -588,6 +589,8 @@ def case_stale_generations_and_peer_close():
     eq(len(seen), 4, "fourth request delivered")
     req4 = seen[3]
     owner.run(lambda: req4.close())
+    raises_errno(EBADF, owner.run, lambda: req4.reply(200))
+    zt.step()
     eq(zt.state(p4), 3, "request close closed the transport")
     raises_errno(EBADF, owner.run, lambda: req4.reply(200))
     raises_errno(EBADF, owner.run, lambda: req4.close())
@@ -618,6 +621,7 @@ def case_server_close_frees_peers():
     srv.close()
     check(srv.closed, "server closed")
     eq(stats()[H_SRV_CLOSED], 1, "server close counted")
+    zt.step()
     eq(stats()[H_PEERS_CLOSED], stats()[H_PEERS_OPEN], "all peers freed")
     eq(zt.state(p1), 3, "first peer closed")
     eq(zt.state(p2), 3, "second peer closed")
@@ -762,22 +766,33 @@ def case_streamed_close_and_finalisers():
     advance(owner, 2)
     req = seen["/stream"]
     owner.run(lambda: req.close())
-    eq(zt.state(p), 3, "streamed request.close aborted the peer")
+    check(zt.pending(), "guest close marked the step pending")
     raises_errno(EBADF, owner.run, lambda: req.write(b"x"))
     raises_errno(EBADF, owner.run, lambda: req.close())
+    zt.step()
+    check(not zt.pending(), "step cleared the pending flag")
+    eq(zt.state(p), 3, "streamed request.close aborted the peer")
     eq(stats()[H_BAD], 0, "no service defects")
 
-    # Server finaliser closes listener and peers without a CLOSED event.
-    srv2 = owner.run(lambda: znet.http_listen(port=8081, clients=1))
+    # A dropped open Server wrapper is collected and its finaliser requests
+    # listener and peer closes, performed by the next core 0 step.
+    def make_second():
+        return owner.run(lambda: znet.http_listen(port=8081, clients=1))
+
+    srv2 = make_second()
     p2 = zt.connect(8081)
     zt.send(p2, request_raw("GET", "/wait"))
     advance(owner, 2)
-    owner.run(lambda: srv2.__del__())
-    check(srv2.closed, "__del__ closed server")
-    eq(zt.state(p2), 3, "__del__ closed peer")
+    srv2 = None
+    gc.collect()
+    gc.collect()
+    eq(stats()[H_SRV_CLOSED], 1, "dropped Server finaliser ran")
+    zt.step()
+    eq(zt.state(p2), 3, "dropped Server finaliser closed its peer")
+    eq(zt.connect(8081), 0, "dropped Server finaliser closed its listener")
     eq(stats()[H_SRV_CLOSED], 1, "finaliser counted server close")
     zt.dispatch(0)
-    eq(len(closed), 0, "__del__ queues no CLOSED event")
+    eq(len(closed), 0, "finaliser queues no CLOSED event")
 
     # Dropping an unreplied Request finalises it and frees the peer slot.
     drops = []
@@ -787,16 +802,18 @@ def case_streamed_close_and_finalisers():
             drops.append(1)
 
     owner2 = Owner(1, 1).start(drop_on)
-    owner2.run(lambda: znet.http_listen(port=8082, clients=1))
+    srv_drop = owner2.run(lambda: znet.http_listen(port=8082, clients=1))
     p3 = zt.connect(8082)
     zt.send(p3, request_raw("GET", "/drop"))
     advance(owner2, 2)
     eq(len(drops), 1, "request delivered before drop")
     gc.collect()
     gc.collect()
+    zt.step()
     eq(zt.state(p3), 3, "dropped Request finaliser closed its peer")
     eq(stats()[H_PEERS_CLOSED], stats()[H_PEERS_OPEN], "finaliser freed every peer slot")
     eq(stats()[H_BAD], 0, "no service defects")
+    srv_drop.close()
     srv.close()
 
 
@@ -960,6 +977,7 @@ def case_cross_core_interleave():
 
     zt.hook(3, 1, 2, worker_close)
     zt.owner_stopped(1, 2)
+    zt.step()
     ran, depth = zt.hook_state()
     check(ran, "worker close hook ran during core0 close")
     eq(depth, 0, "no port lock held across transport close callback")
@@ -988,8 +1006,9 @@ def case_teardown_lifecycle():
     eq(len(seen), 1, "owner request delivered")
     zt.owner_stopped(1, 1)
     check(srv.closed, "owner_stopped closed the server")
-    eq(zt.state(p), 3, "owner_stopped closed the peer")
     raises_errno(EBADF, owner.run, lambda: seen[0].reply(200, b"late"))
+    zt.step()
+    eq(zt.state(p), 3, "owner_stopped closed the peer")
     eq(stats()[H_SRV_CLOSED], 1, "owner_stopped counted server close")
     eq(stats()[H_PEERS_CLOSED], stats()[H_PEERS_OPEN], "owner_stopped freed peers")
     eq(len(closed), 0, "owner_stopped clears the event queue")
@@ -1006,8 +1025,9 @@ def case_teardown_lifecycle():
     eq(len(seen), 1, "shutdown request delivered")
     zt.shutdown()
     check(srv.closed, "shutdown closed the server")
-    eq(zt.state(p), 3, "shutdown closed the peer")
     raises_errno(EBADF, owner.run, lambda: seen[0].reply(200, b"late"))
+    zt.step()
+    eq(zt.state(p), 3, "shutdown closed the peer")
     eq(len(closed), 0, "shutdown clears the event queue")
     srv2 = owner.run(lambda: znet.http_listen(port=8081, clients=2))
     p2 = zt.connect(8081)
@@ -1047,6 +1067,326 @@ def case_teardown_lifecycle():
     zt.dispatch(0)
 
 
+def case_peer_slot_reuse():
+    fresh()
+    seen = []
+    closed = []
+
+    def on(e):
+        if e.kind == znet.REQUEST:
+            seen.append(e.value)
+        elif e.kind == znet.CLOSED:
+            closed.append(e)
+
+    owner = Owner().start(on)
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=2))
+
+    p1 = zt.connect(8080)
+    zt.send(p1, request_raw("GET", "/one"))
+    advance(owner, 2)
+    eq(len(seen), 1, "first request delivered")
+    req1 = seen[0]
+    owner.run(lambda: req1.close())
+    zt.step()
+    eq(zt.state(p1), 3, "first peer closed")
+
+    # The next peer reuses the same N67 slot and server with a new generation.
+    p2 = zt.connect(8080)
+    zt.send(p2, request_raw("GET", "/two"))
+    advance(owner, 2)
+    eq(len(seen), 2, "second request delivered")
+    req2 = seen[1]
+    raises_errno(EBADF, owner.run, lambda: req1.reply(200, b"old"))
+    raises_errno(EBADF, owner.run, lambda: req1.close())
+    raises_errno(EBADF, owner.run, lambda: req1.header("Host"))
+    eq(output_of(p2), b"", "old request wrote nothing to reused peer")
+    eq(zt.state(p2), 2, "new peer stays open after old calls")
+
+    # Dropping the old Request and collecting must not abort the new peer.
+    seen[0] = None
+    req1 = None
+    gc.collect()
+    gc.collect()
+    zt.step()
+    eq(zt.state(p2), 2, "old Request finaliser left reused peer open")
+
+    owner.run(lambda: req2.reply(200, b"new"))
+    advance(owner, 3)
+    eq(output_of(p2),
+       b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nnew",
+       "reused peer gets only its own reply")
+    eq(output_of(p1), b"", "old peer got nothing")
+
+    # A Request dropped after reply(length=N) before completion aborts its peer.
+    p3 = zt.connect(8080)
+    zt.send(p3, request_raw("GET", "/stream"))
+    advance(owner, 2)
+    eq(len(seen), 3, "third request delivered")
+    req3 = seen[2]
+    owner.run(lambda: req3.reply(200, length=40))
+    seen[2] = None
+    req3 = None
+    gc.collect()
+    gc.collect()
+    zt.step()
+    eq(zt.state(p3), 3, "dropped streamed Request closed its peer")
+    eq(stats()[H_BAD], 0, "no service defects")
+    srv.close()
+    zt.step()
+    zt.dispatch(0)
+
+
+def case_transport_reentry():
+    fresh()
+    seen = {}
+    closed = []
+
+    def on(e):
+        if e.kind == znet.REQUEST:
+            seen[e.value.path] = e.value
+        elif e.kind == znet.CLOSED:
+            closed.append(e)
+
+    owner = Owner(1, 2).start(on)
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
+    eq(zt.lock_depth(), 0, "lock depth starts zero")
+
+    # A worker write() appended to the peer tx buffer while core 0 is inside
+    # tr->send. The tx epoch changes; the sent prefix is still consumed once.
+    p1 = zt.connect(8080)
+    zt.send(p1, request_raw("GET", "/w"))
+    advance(owner, 2)
+    req = seen["/w"]
+    payload = bytes((i * 3 + 1) & 0x7f for i in range(20))
+    owner.run(lambda: req.reply(200, b"", length=len(payload)))
+    out = b""
+    first = 0
+    for _ in range(12):
+        zt.step()
+        out += output_of(p1)
+        first = owner.run(lambda: req.write(payload[:10]))
+        if first:
+            break
+    eq(first, 10, "first streamed chunk queued after the head")
+
+    calls = []
+
+    def reenter_write(ctx):
+        try:
+            n = req.write(payload[10:])
+            calls.append(("w", n, zt.lock_depth()))
+        except Exception as e:  # noqa: BLE001
+            calls.append(("err", repr(e), zt.lock_depth()))
+
+    zt.hook(2, 1, 2, reenter_write)
+    zt.step()
+    ran, depth = zt.hook_state()
+    check(ran, "worker write hook ran inside tr->send")
+    eq(depth, 0, "no port lock held across transport send callback")
+    eq(zt.lock_depth(), 0, "lock depth zero after reentrant write")
+    eq(calls, [("w", 10, 0)], "worker write accepted during send")
+    for _ in range(40):
+        zt.step()
+        out += output_of(p1)
+        if zt.state(p1) == 3:
+            break
+    eq(out,
+       b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n" + payload,
+       "exact streamed bytes after reentrant write")
+    eq(zt.state(p1), 3, "streamed peer closed after drain")
+    eq(stats()[H_BAD], 0, "no underflow or bad result")
+    eq(zt.lock_depth(), 0, "lock depth zero")
+
+    # A worker close() and Server.close() during tr->send on the same peer and
+    # server. The already-sent chunk is exact; the appended chunk is dropped.
+    p2 = zt.connect(8080)
+    zt.send(p2, request_raw("GET", "/c"))
+    advance(owner, 2)
+    req2 = seen["/c"]
+    payload2 = bytes([0x55]) * 30
+    owner.run(lambda: req2.reply(200, b"", length=len(payload2)))
+    out2 = b""
+    first2 = 0
+    for _ in range(12):
+        zt.step()
+        out2 += output_of(p2)
+        first2 = owner.run(lambda: req2.write(payload2[:12]))
+        if first2:
+            break
+    eq(first2, 12, "first chunk queued before close reentry")
+
+    calls2 = []
+
+    def reenter_close(ctx):
+        try:
+            n = req2.write(payload2[12:22])
+            calls2.append(("write", n, zt.lock_depth()))
+        except Exception as e:  # noqa: BLE001
+            calls2.append(("write_err", repr(e), zt.lock_depth()))
+        try:
+            req2.close()
+            calls2.append(("close", 0, zt.lock_depth()))
+        except Exception as e:  # noqa: BLE001
+            calls2.append(("close_err", repr(e), zt.lock_depth()))
+        try:
+            srv.close()
+            calls2.append(("srv", 0, zt.lock_depth()))
+        except Exception as e:  # noqa: BLE001
+            calls2.append(("srv_err", repr(e), zt.lock_depth()))
+
+    closed_before = len(closed)
+    zt.hook(2, 1, 2, reenter_close)
+    zt.step()
+    ran, depth = zt.hook_state()
+    check(ran, "worker close hook ran inside tr->send")
+    eq(depth, 0, "no port lock held across close reentry send")
+    eq(zt.lock_depth(), 0, "lock depth zero after reentrant close")
+    out2 += output_of(p2)
+    eq(calls2[0], ("write", 10, 0), "worker write ran")
+    eq(calls2[1], ("close", 0, 0), "worker close ran")
+    eq(calls2[2], ("srv", 0, 0), "worker server close ran")
+    eq([c[0] for c in calls2], ["write", "close", "srv"], "write, close and server close ran on worker")
+    eq(calls2, [("write", 10, 0), ("close", 0, 0), ("srv", 0, 0)], "worker results")
+    eq(zt.state(p2), 3, "reentrant close closed the peer")
+    check(srv.closed, "reentrant Server.close closed the server")
+    eq(closed_before, len(closed), "CLOSED event waits for delivery")
+    eq(zt.connect(8080), 0, "listener closed by the step")
+    eq(out2,
+       b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\nConnection: close\r\n\r\n" + payload2[:12],
+       "exact bytes sent before reentrant close")
+    eq(stats()[H_BAD], 0, "no underflow or bad result")
+    zt.dispatch(1)
+    eq(len(closed), closed_before + 1, "CLOSED delivered after reentry")
+    check(closed[-1].source is srv, "CLOSED source is the server")
+
+    # A fresh server on the same port succeeds after the deferred close.
+    srv3 = owner.run(lambda: znet.http_listen(port=8080, clients=2))
+    check(not srv3.closed, "port reusable after deferred listener close")
+
+    # Re-enter during tr->recv with an incomplete body: reply raises
+    # RuntimeError, then close() and Server.close() are accepted.
+    p3 = zt.connect(8080)
+    zt.send(p3, b"POST /rb HTTP/1.1\r\nHost: t\r\nContent-Length: 50\r\n\r\n")
+    advance(owner, 2)
+    req3 = seen["/rb"]
+    raises(RuntimeError, owner.run, lambda: req3.reply(200))
+
+    calls3 = []
+
+    def reenter_recv(ctx):
+        try:
+            req3.close()
+            srv3.close()
+            calls3.append(("ok", zt.lock_depth()))
+        except Exception as e:  # noqa: BLE001
+            calls3.append(("err", repr(e), zt.lock_depth()))
+
+    zt.hook(1, 1, 2, reenter_recv)
+    zt.step()
+    ran, depth = zt.hook_state()
+    check(ran, "worker close hook ran inside tr->recv")
+    eq(depth, 0, "no port lock held across transport recv callback")
+    eq(zt.lock_depth(), 0, "lock depth zero after reentrant recv close")
+    eq(calls3, [("ok", 0)], "close and server close ran during recv")
+    eq(zt.state(p3), 3, "recv reentry closed the peer")
+    check(srv3.closed, "recv reentry closed the server")
+    eq(zt.lock_depth(), 0, "lock depth zero at end")
+    eq(stats()[H_BAD], 0, "no service defects")
+
+
+def case_body_backpressure_and_chunked():
+    fresh()
+    seen = {}
+
+    def on(e):
+        if e.kind == znet.REQUEST:
+            seen[e.value.path] = e.value
+
+    owner = Owner().start(on)
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
+
+    # More than the 2 KiB per-peer body buffer arrives before any readinto().
+    size = 5000
+    data = bytes((i * 31 + 5) & 0xff for i in range(size))
+    p = zt.connect(8080)
+    zt.send(p, b"POST /cl HTTP/1.1\r\nHost: t\r\nContent-Length: %d\r\n\r\n" % size)
+    advance(owner, 2)
+    req = seen["/cl"]
+    zt.send(p, data)
+    for _ in range(12):
+        zt.step()
+    # Drain in small pieces; the step resumes after each read frees room.
+    buf = bytearray(37)
+    got = bytearray()
+    guard = 0
+    done = False
+    while not done and guard < 20000:
+        guard += 1
+        n = owner.run(lambda: req.readinto(buf))
+        if n is None:
+            zt.step()
+        elif n == 0:
+            done = True
+        else:
+            check(n <= len(buf), "readinto bounded by buffer")
+            got += bytes(buf[:n])
+            zt.step()
+        owner.dispatch()
+    check(done, "Content-Length body reached readinto() 0")
+    eq(bytes(got), data, "every byte survives full-buffer backpressure")
+    owner.run(lambda: req.reply(200, b"ok"))
+    out = b""
+    for _ in range(20):
+        advance(owner, 1)
+        out += output_of(p)
+        if out.endswith(b"ok"):
+            break
+    check(b"HTTP/1.1 200 OK" in out, "Content-Length reply after backpressure")
+
+    # Chunked body larger than 2 KiB read through readinto(buf, n) in short
+    # pieces, with every byte compared.
+    payload = bytes((i * 17 + 9) & 0xff for i in range(3000))
+    wire = bytearray()
+    off = 0
+    step_sizes = [1, 13, 250, 700, 1024, 512, 500]
+    si = 0
+    while off < len(payload):
+        take = min(step_sizes[si % len(step_sizes)], len(payload) - off)
+        si += 1
+        wire += b"%x\r\n" % take
+        wire += payload[off:off + take]
+        wire += b"\r\n"
+        off += take
+    wire += b"0\r\n\r\n"
+    p2 = zt.connect(8080)
+    zt.send(p2, b"POST /ch HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n")
+    advance(owner, 2)
+    req2 = seen["/ch"]
+    zt.send(p2, bytes(wire))
+    buf2 = bytearray(64)
+    got2 = bytearray()
+    done2 = False
+    guard = 0
+    while not done2 and guard < 30000:
+        guard += 1
+        n = owner.run(lambda: req2.readinto(buf2, 23))
+        if n is None:
+            zt.step()
+        elif n == 0:
+            done2 = True
+        else:
+            check(n <= 23, "readinto respects the explicit n limit")
+            got2 += bytes(buf2[:n])
+            zt.step()
+        owner.dispatch()
+    check(done2, "chunked body reached readinto() 0")
+    eq(bytes(got2), payload, "chunked body larger than 2 KiB read exactly")
+    eq(stats()[H_BAD], 0, "no service defects")
+    srv.close()
+    zt.step()
+    zt.dispatch(0)
+
+
 CASES = [
     case_design_example,
     case_method_path_headers_and_body,
@@ -1062,6 +1402,9 @@ CASES = [
     case_events_overflow_and_resignal,
     case_cross_core_interleave,
     case_teardown_lifecycle,
+    case_peer_slot_reuse,
+    case_transport_reentry,
+    case_body_backpressure_and_chunked,
 ]
 
 for case in CASES:

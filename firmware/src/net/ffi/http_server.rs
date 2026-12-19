@@ -6,9 +6,11 @@
 //! The C binding (`firmware/runtime/znet_http_server.c`) owns the guest
 //! objects, the transport callbacks and the event queue. This file decides
 //! nothing: every call forwards to `Sessions` or to the parser and reply
-//! modules. It adds one thing the rules do not have: a service generation that
-//! never repeats, so a request token from before a service restart cannot name
-//! a peer of the new table even though the slots and generations start over.
+//! modules. It adds one thing the rules do not have: a nonzero service
+//! generation that changes on every reset, so a request token from before a
+//! service restart cannot name a peer of the new table even though the slots
+//! and generations start over. The 32-bit counter wraps only after 2^32
+//! resets (then repeats from 1), a limit documented rather than reachable.
 //!
 //! Tokens cross as flat fields: peer = (slot, generation), request = peer plus
 //! request sequence. Errors are negative `ZNH_E_*` values defined in
@@ -189,8 +191,8 @@ fn slice_mut<'a>(ptr: *mut u8, len: u32) -> &'a mut [u8] {
     }
 }
 
-/// A fresh session table and a service generation that never repeats. The
-/// first reset gives generation 1.
+/// A fresh session table and a nonzero service generation. The first reset
+/// gives generation 1; the 32-bit counter wraps and repeats after 2^32 resets.
 #[unsafe(no_mangle)]
 pub extern "C" fn znx_http_server_reset() -> u32 {
     HTTP.with(|h| {

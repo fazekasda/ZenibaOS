@@ -345,15 +345,15 @@ static mp_obj_t znet_events(size_t n_args, const mp_obj_t *args) {
     nlr_buf_t nlr;
     if (nlr_push(&nlr) == 0) {
         list = build(&b);
+#ifdef ZNET_WITH_HTTP_SERVER
+        uint32_t used = (b.link ? 1u : 0u) + b.n;
+        (void)znht_append_events(slot, generation, list, used < (uint32_t)limit ? (uint32_t)limit - used : 0u);
+#endif
         nlr_pop();
     } else {
         restore(slot, generation, &b);
         nlr_jump(nlr.ret_val);
     }
-#ifdef ZNET_WITH_HTTP_SERVER
-    uint32_t used = (b.link ? 1u : 0u) + b.n;
-    (void)znht_append_events(slot, generation, list, used < (uint32_t)limit ? (uint32_t)limit - used : 0u);
-#endif
     return list;
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(znet_events_obj, 1, 2, znet_events);

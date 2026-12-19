@@ -21,9 +21,11 @@
 //   Server.port, Server.clients, Server.closed
 //       Read-only attributes.
 //   Server.close()
-//       Closes the listener and every peer of the server, frees their N67
-//       slots and queues one CLOSED event for the owner. A second close is a
-//       no-op. The context manager and finaliser close the server too.
+//       Marks the listener and every peer of the server closed and queues one
+//       CLOSED event for the owner. Their transport closes are deferred to
+//       core 0 in the next znht_step(); a later http_listen() on the same port
+//       succeeds once that step has run. A second close is a no-op. The
+//       context manager and finaliser close the server too.
 //   znet.LINK_UP
 //       The initial link record kind (`ZNB_KIND_INITIAL` of modznet.h) for the
 //       design example's `event.kind == znet.LINK_UP` test. The modznet
@@ -49,8 +51,11 @@
 //       body with readinto() while the core 0 step feeds it. When bytes arrive
 //       after a readinto() returned None, the binding signals the owner watch
 //       again; the callback may run with an empty znet.events() batch and call
-//       readinto() on the request it kept. reply() is accepted only once the
-//       body is complete (readinto() returned 0).
+//       readinto() on the request it kept. When the 2 KiB buffer is full the
+//       step stops receiving (room == 0); readinto() frees space and marks
+//       the step pending again. reply() is accepted only once the body is
+//       complete (readinto() returned 0); replying earlier raises
+//       RuntimeError, not OSError(EBADF).
 //   Request.reply(status, body=b"", content_type=None, length=None,
 //                 keep_alive=False)
 //       Queues a reply through the N66 rules. Without `length`, `body` is
@@ -62,18 +67,21 @@
 //       statuses follow N66. An explicit empty content_type raises ValueError.
 //       Reply errors raise ValueError; stale requests raise OSError(EBADF).
 //   Request.write(data) -> int
-//       Accepts up to the next part of a length-declared reply and returns
-//       how many bytes were taken (possibly 0 while the head is still being
-//       sent or the transport is blocked). It is only valid after a
-//       reply(..., length=N) that has not finished; the total taken never
-//       passes N. A write that would pass N is refused whole with
-//       OSError(EINVAL). The binding flushes at most one N67 step (512 bytes)
-//       to the transport per call and keeps any short write for the next step.
+//       Accepts up to the next part of a length-declared reply into the
+//       peer's bounded transmit buffer and returns how many bytes were taken
+//       (possibly 0 while the head is still being sent or the transmit
+//       buffer is full). It is only valid after a reply(..., length=N) that
+//       has not finished; the total taken never passes N. A write that would
+//       pass N is refused whole with OSError(EINVAL). Guest code never calls
+//       the transport: znht_step() flushes at most one N67 step (512 bytes)
+//       per transport send and keeps any short write for the next step.
 //   Request.close()
-//       Aborts this peer, frees its N67 slot and marks every object of that
-//       peer stale; a later call raises OSError(EBADF). It is allowed on an
-//       unreplied request and on a live length-declared (streamed) reply, so
-//       a handler that fails after reply(length=N) can abort the peer.
+//       Marks the peer stale at once and sets its close/abort flag; a later
+//       call raises OSError(EBADF). The transport close is deferred to core 0
+//       and runs in znht_step() after any transport call for that token has
+//       returned. It is allowed on an unreplied request and on a live
+//       length-declared (streamed) reply, so a handler that fails after
+//       reply(length=N) can abort the peer.
 //
 // A dropped Request object runs a finaliser that aborts its peer if the
 // request was not finished, so a forgotten Request cannot hold a durable
@@ -111,19 +119,37 @@
 //       Closes the connection and frees its token. It may synchronously call
 //       znht_conn_closed(conn), or the runtime calls that from its TCP close
 //       callback later; the binding marks the peer closed before calling
-//       close(), so both orders are safe and idempotent.
+//       close(), so both orders are safe and idempotent. Tokens supplied by
+//       accept() are non-zero; a listener is tracked by an explicit open flag
+//       so a zero listener token is not confused with no listener.
 //
 // Threading contract. Guest calls can run on either core or slot while
-// znht_step() and close callbacks run on core 0 (and znht_conn_closed() may
-// run from either core's TCP close callback). All binding state (servers,
-// peers, queues, body buffers, service generation, statistics and transport
-// token use) is guarded by zno_port_lock(), the short port lock of
-// zeniba_net_ops. The lock is never held across MicroPython allocation or an
-// exception, across zno_watching()/zo_signal(), or across a transport
-// callback that can re-enter znht_conn_closed(); operations that leave the
-// lock revalidate their peer/server token afterwards. znht_step() is the
-// only caller of the transport stream operations; znht_conn_closed() and the
-// object finalisers take the same lock.
+// znht_step() runs on core 0 (and znht_conn_closed() may run from either
+// core's TCP close callback). All binding state (servers, the listener table,
+// peers, queues, bounded tx/body buffers, service generation, statistics and
+// transport request flags) is guarded by zno_port_lock(), the short port lock
+// of zeniba_net_ops. The lock is never held across MicroPython allocation or
+// an exception, across zno_watching()/zo_signal(), or across a transport
+// callback that can re-enter guest code or znht_conn_closed().
+//
+// Every transport operation (send, recv, accept, close, listen_close) runs on
+// core 0 inside znht_step(). listen_open() is the one synchronous bind on the
+// guest call so http_listen() can report EADDRINUSE. Guest calls from any core
+// (Request.write/reply/close, Server.close, finalisers, readinto) only mutate
+// binding state under the port lock: append to the peer's bounded transmit
+// buffer, set close/abort/listener-close request flags, and set the step
+// pending flag. They never call a transport callback. Deferred closes run in
+// znht_step() only after any transport call for that token has returned.
+// peer_tx_flush() runs only from znht_step(); it drops the lock around
+// tr->send with a per-peer tx epoch/in-flight marker, applies the result only
+// after revalidating the peer token and epoch, and guards took <= tx_len so
+// the buffer length can never underflow.
+//
+// Server lifetime. The C server table owns the listener and its open flag.
+// An open Server wrapper is not rooted, so dropping it runs its finaliser,
+// which requests the listener and peer closes; those transport closes run on
+// core 0 in the next znht_step(). Only Server objects still referenced by a
+// queued REQUEST or CLOSED event remain rooted in znht_roots.
 //
 // Caller duties of the runtime (N45 wires them when the flag is enabled):
 //  - znht_bind() once at boot. NULL unbinds and raises ENODEV from
@@ -135,7 +161,10 @@
 //  - znht_owner_stopped() beside zo_stop_slot() and znht_shutdown() before a
 //    soft reset; znht_reset() when the VM starts or the service restarts
 //    (this gives a new service generation, so earlier request objects are
-//    stale).
+//    stale). These request deferred closes; the next znht_step() performs
+//    them on core 0.
+//  - Observe znht_step_pending() after guest calls set it, so the core 0 loop
+//    can run znht_step() soon; it is cleared at the start of each step.
 //
 // Nothing in this file is linked into either image while ZNET_WITH_HTTP_SERVER
 // is off.
@@ -218,6 +247,7 @@ void znht_reset(void);
 void znht_shutdown(void);
 void znht_owner_stopped(uint8_t slot, uint32_t generation);
 void znht_conn_closed(uint32_t conn);
+bool znht_step_pending(void);
 znht_stats_t znht_stats(void);
 
 // Appends up to `max` HTTP events of the owner to the znet.events() list and
