@@ -6,13 +6,19 @@
 //! See "Capacity and release criteria" in `docs/network-design.md` and the
 //! N55 results in `experiment/netnative/pools/README.md`.
 //!
+//! **Status: not enabled.** This module is the accounting. Nothing here
+//! changes lwIP. `Config::TARGET` is refused by `Config::check` until the
+//! integration evidence listed under "Before enabling TARGET" exists and the
+//! flag `integration` is set by the change that provides it.
+//!
 //! # Classes and the PCB pool
 //!
 //! Every TCP control block (PCB) the service may use is counted here, by
 //! class:
 //!
-//! - **Pending**: a SYN was admitted and lwIP allocated a PCB, but no app has
-//!   accepted it. One total for all listeners.
+//! - **Pending**: a PCB lwIP allocated for a SYN that no app has accepted,
+//!   half-open or established and queued by N54. One total for all
+//!   listeners.
 //! - **Durable**: an accepted or outbound app peer that may live long. At most
 //!   `durable_max` in total (four), also across listeners, and
 //!   `owner_durable_max` per owner.
@@ -20,7 +26,8 @@
 //!   it still fits when four durable peers exist. A durable peer never uses
 //!   it, and a transient peer never uses a durable slot. `promote` turns a
 //!   transient peer into a durable one only if a durable slot is free.
-//! - **Legacy**: a V1 HTTPS transfer. `legacy_reserve` PCBs are kept for it.
+//! - **Legacy**: a V1 HTTPS transfer, an outbound PCB. `legacy_reserve` PCBs
+//!   are kept for it.
 //! - **System**: the service's own use. `system_reserve` PCBs are kept for it.
 //! - **Closing**: a PCB that is shutting down but still holds lwIP storage.
 //!   It is not an entry. A closing legacy PCB keeps its place in the legacy
@@ -30,33 +37,142 @@
 //! A new entry is admitted only if the PCBs it commits fit: the pending,
 //! durable and transient entries, plus the larger of the legacy entries (with
 //! their closing PCBs) and the legacy reserve, plus the larger of the system
-//! entries (with the other closing PCBs) and the system reserve, stay within `pcbs`. So normal clients
-//! cannot reach reserved PCBs, even when SYNs arrive before accept.
+//! entries (with the other closing PCBs) and the system reserve, stay within
+//! `pcbs`. So normal clients cannot reach reserved PCBs.
 //!
-//! Refusal never evicts a live peer. A refused SYN is not allocated at all.
-//! A refused accept leaves the pending entry untouched; the caller aborts that
-//! PCB and calls `release`. The refusal order is fixed and listed on
-//! [`Refusal`], so the same load gives the same answer.
+//! Refusal never evicts a live peer. A refused accept leaves the pending entry
+//! untouched; the caller aborts that PCB and calls `release`. The refusal
+//! order is fixed and listed on [`Refusal`], so the same load gives the same
+//! answer.
+//!
+//! # Closing PCBs and recycling
+//!
+//! `begin_close` counts the PCB as closing until `closed`. lwIP does not tell
+//! the service when it frees a PCB in TIME_WAIT, so a count kept only by
+//! `begin_close` and `closed` drifts upward. In the pinned lwIP (2.2.1)
+//! `tcp_alloc`, when `memp_malloc` fails, first sends pending FINs, then calls
+//! `tcp_kill_timewait` (the oldest TIME_WAIT PCB, `tcp_abort`, no callback),
+//! then `tcp_kill_state` for LAST_ACK and then CLOSING (`tcp_abandon` without
+//! RST), and only then `tcp_kill_prio`, which kills a PCB of strictly lower
+//! priority. FIN_WAIT_1 and FIN_WAIT_2 are never recycled. TIME_WAIT leaves
+//! on its own after 2 * `TCP_MSL`.
+//!
+//! So only closing PCBs that lwIP does not recycle (`Census::held`) may
+//! consume reserved capacity. Core 0 counts them and calls `reconcile` before
+//! admissions, from the same timer that drives the lwIP slow timer, and in
+//! the two lifecycle paths below. A recyclable PCB (`Census::recyclable`) is
+//! reported by `recyclable` only: a new allocation reclaims it. The census
+//! sets the count in both directions, so a PCB lwIP holds that this table did
+//! not see is counted too. When it lowers the count it drops legacy closing
+//! PCBs before other ones, which keeps normal admission cautious.
 //!
 //! # Memory held per peer
 //!
-//! A class has a receive limit (the bytes a stream may queue for the reader)
-//! and a window (the largest chain lwIP may hand over before the callback
-//! sees it). The first chain offered to an empty stream is always kept, so a
-//! stream holds up to `max(limit, window)` bytes, and one retained
-//! `refused_data` chain stays outside the receive table's own pbuf count
-//! (N55). `Config::pbuf_demand` charges every class the pbufs for that ceiling
-//! (`ceil(bytes / mss) + 1`) at full caps and `Config::check` requires it to
-//! fit the pool minus `pbuf_spare`. The class caps then keep the charge inside
-//! the pool, so no admission needs a pbuf refusal of its own;
-//! `pbufs_charged` reports the current charge.
+//! lwIP gives each received segment its own `PBUF_POOL` pbuf. In the pinned
+//! tree `PBUF_POOL_BUFSIZE` holds one full segment, so a segment of one byte
+//! pins a whole pbuf. A byte or window figure cannot bound pbufs. The bound
+//! is a count of pbufs, which this module charges per class:
 //!
-//! Legacy streams keep a limit of at least `tcp_wnd`: a smaller one made a
-//! stalled transfer end with code 9 in N55.
+//! - **Receive table**: `*_table_pbufs`, the pbuf limit of the stream in the
+//!   N31 table. The table has one limit for all streams today, so the binding
+//!   needs a per-stream limit (integration item 4). It must be at least
+//!   `ceil(rx_limit / mss)`, or the byte limit cannot be reached.
+//! - **First chain**: a chain offered to an empty entry is always kept, so a
+//!   stream holds `max(table limit, longest chain)` pbufs.
+//! - **Refused and out-of-order data**: lwIP keeps one `refused_data` chain
+//!   per PCB outside the table's count (`tcp_input` drops further data while
+//!   it is held). That chain is the in-order segment (one pbuf) plus out-of-order
+//!   segments that became contiguous. With `TCP_OOSEQ_PBUFS_LIMIT(pcb)` set
+//!   to `L`, the chain and the rest of the out-of-order queue together stay at
+//!   `1 + L` pbufs. The limit is a per-PCB macro in the pinned `opt.h`, so
+//!   legacy PCBs and guest PCBs can differ (`ooseq_legacy`, `ooseq_guest`).
+//!   Without the macro the out-of-order queue is unbounded and tiny segments
+//!   can take the whole pool.
+//! - **Pending PCBs** hold only a refused chain, `1 + ooseq_guest`, until
+//!   accepted.
+//!
+//! `charge` = `max(table limit, 1 + L) + 1 + L` for an accepted class and
+//! `Config::pbuf_demand` adds all classes at their caps. `Config::check`
+//! requires the demand to fit the pool minus `pbuf_spare`. Nothing is charged
+//! for bytes in flight inside the `TCP_SND_BUF` or the segment pool; those are
+//! the segment and heap figures below. N55 held 6,400 B in 9 pbufs, which this
+//! formula gives for one legacy stream with `L = 0` (8 in the table, 1
+//! refused). That is one host result, not a ceiling check: the N55 peers were
+//! well behaved.
+//!
+//! Legacy streams keep a receive limit of at least `tcp_wnd`. A smaller one
+//! made a stalled transfer end with code 9 in N55.
 //!
 //! Unacknowledged transmit bytes are capped per peer and in total
 //! (`tx_allow`). A peer that never ACKs otherwise holds heap blocks until a
 //! healthy peer starves.
+//!
+//! # The pinned lwIP contract
+//!
+//! These are properties of the lwIP in `reference/tufty2350/sources.nix`
+//! (2.2.1, `src/core`), read from the source, not measured.
+//!
+//! - **Window before accept.** `tcp_alloc` gives every PCB `rcv_wnd` and
+//!   `rcv_ann_wnd` of `TCP_WND`. `tcp_listen_input` allocates, then sends the
+//!   SYN|ACK with that window. There is no per-listener or per-PCB window
+//!   before the SYN|ACK without a patch. A peer may therefore send up to
+//!   `TCP_WND` bytes in its first flight.
+//! - **First flight.** The accept callback runs in `tcp_process` when the
+//!   handshake ACK arrives, before `tcp_receive` handles any data in that
+//!   segment. A handler may lower `rcv_wnd` there. `tcp_receive` then trims or
+//!   drops what lies beyond it and the peer retransmits. Later segments
+//!   already arrive under the lowered window. N54's accept callback is that
+//!   point, so a PCB leaves it at `pending_window` without a patch. An
+//!   accept as durable or transient lowers `rcv_wnd` by `Config::window_cut`
+//!   once more; it never raises it.
+//! - **Announced edge.** `tcp_update_rcv_ann_wnd` never moves the announced
+//!   right edge back, so a lowered `rcv_wnd` does not shrink what the peer may
+//!   still send. The excess is dropped, not queued. A patch that sets
+//!   `rcv_wnd` and `rcv_ann_wnd` in `tcp_listen_input` before the SYN|ACK
+//!   would make the advertised window honest. It is optional here.
+//! - **Credit.** `tcp_recved` adds the consumed bytes to `rcv_wnd`, up to
+//!   `TCP_WND_MAX`. Return credit only for bytes read, as N31 does, and the
+//!   window stays at the lowered figure. A zero-length FIN adjusts `rcv_wnd`
+//!   by one.
+//! - **Graceful close or reset.** `tcp_close` sends a RST, not a FIN, when
+//!   `refused_data` is held or `rcv_wnd != TCP_WND_MAX(pcb)`. A lowered window
+//!   therefore turns every close into a RST. Before a graceful close, with
+//!   all received bytes read, the binding sets `rcv_wnd` back to `TCP_WND`
+//!   (the field is public). With unread bytes the RST is the right answer.
+//! - **Pending admission.** Before `tcp_alloc`, `tcp_listen_input` checks only
+//!   the listener's backlog. There is no hook. Three ways, strongest last:
+//!   (1) set each listener's backlog so the sum is at most `pending_max`: the
+//!   pending cap holds before allocation, with no patch, but owner and
+//!   reserve checks run only at the accept callback, where a refusal aborts
+//!   the PCB with a RST; (2) enable `LWIP_TCP_PCB_NUM_EXT_ARGS` and refuse in
+//!   the passive-open callback, which runs after allocation and before the
+//!   SYN|ACK and abandons the PCB without a RST (the peer retransmits); (3) a
+//!   narrow experiment-only patch that calls `admit_pending` before
+//!   `tcp_alloc`, so a refused SYN allocates nothing and cannot recycle a
+//!   TIME_WAIT PCB.
+//! - **Eviction.** `tcp_kill_prio` kills only PCBs of strictly lower
+//!   priority. All service PCBs and listeners use the default priority.
+//!
+//! # Before enabling TARGET
+//!
+//! `Config::TARGET` stays refused (`ConfigError::NoIntegrationEvidence`) until
+//! one change provides all of the following, on the pinned lwIP, with the
+//! N55 full model, and records the figures:
+//!
+//! 1. A window of `pending_window` set in the N54 accept callback, and the
+//!    first flight of `TCP_WND` bytes against it, with the pool peak.
+//! 2. The accept-time cut to the durable and transient windows.
+//! 3. Graceful close after a drained stream gives a FIN, and a close with
+//!    unread bytes gives a RST.
+//! 4. A per-stream limit of bytes and pbufs in the N31 table.
+//! 5. `TCP_OOSEQ_PBUFS_LIMIT(pcb)` per PCB, tested with one-byte in-order and
+//!    out-of-order segments against each class: pool peak at most the
+//!    demand.
+//! 6. One of the pending admission routes, with a fifth durable client, four
+//!    stalled readers and a SYN burst.
+//! 7. `reconcile` fed by a census of `tcp_tw_pcbs` and the active list through
+//!    100 close cycles, and the interface and VM reset paths.
+//! 8. The measured heap and segment peaks, replacing the host figures here.
 //!
 //! # Slow peers
 //!
@@ -71,16 +187,11 @@
 //! # Host evidence and target budgets
 //!
 //! The `EVIDENCE_*` constants are results of the N55 host experiment: a
-//! synthetic stack on the pinned lwIP core, no hardware, host heap layout. They
-//! are tested sufficient points, not minima. [`Config::TARGET`] holds target
-//! budgets. Its PCB, pool, segment and heap figures are the tested ones. Its
-//! durable window of 3,200 bytes is not a host result: lwIP announces
-//! `TCP_WND` unless the binding lowers the window of a durable PCB, and N55
-//! measured four stalled durable peers holding 20,000 bytes at the full window.
-//! Until the binding limits the window, the host configuration fails
-//! `Config::check` with `ConfigError::PbufCeiling`. The 48-pbuf pool then
-//! relies on peers not all stalling at once (peak 42 in the full model), which
-//! is not a guarantee. Nothing here has run on hardware.
+//! synthetic stack on the pinned lwIP core, no hardware, host heap layout.
+//! They are tested sufficient points, not minima. [`Config::TARGET`] holds
+//! target budgets. Its PCB, pool, segment and heap figures are the tested
+//! ones. The windows, the pbuf limits, the out-of-order limits, the transmit
+//! caps and the deadlines are not host results.
 //!
 //! # Caller duties
 //!
@@ -89,15 +200,19 @@
 //! - **Owner.** `Owner` comes from the runtime, never from a guest argument.
 //!   Classes `Legacy` and `System` come from the binding, never from a guest.
 //! - **Before allocating.** Call `admit_pending` or `admit` before lwIP
-//!   allocates a PCB, and `release` the entry if the allocation then fails.
-//!   The entry is the reservation: nothing else is rolled back.
-//! - **Lifecycle.** At an interface epoch change call `release_old_interface`
-//!   first, then `begin_close` or abort each visited PCB. When an instance
-//!   stops call `release_owner`. After a VM reset call `reset` once every PCB
-//!   was aborted or closed, with an epoch no identity still carries.
+//!   allocates a PCB where the route above allows it, and `release` the entry
+//!   if the allocation then fails. The entry is the reservation: nothing else
+//!   is rolled back.
+//! - **Owner stop and interface change.** `release_owner` and
+//!   `release_old_interface` free entries and visit them. The caller aborts
+//!   each visited PCB (no closing PCB remains) and calls `reconcile`. To close
+//!   one gracefully, call `begin_close` before.
+//! - **VM reset.** `reset` takes the census taken after every PCB was aborted
+//!   or closed, with an epoch no identity still carries. PCBs that are still
+//!   closing stay counted.
 //! - **Closing.** `begin_close` frees the entry and counts the PCB as closing,
-//!   and returns the pot to pass to `closed` when lwIP frees that PCB. `release` is for a PCB that is
-//!   already gone or was aborted.
+//!   and returns the pot to pass to `closed` when the err or close callback
+//!   shows the PCB gone. `reconcile` covers the PCBs lwIP frees silently.
 
 use super::abi::{Identity, STATUS_INVALID, STATUS_NO_SPACE, STATUS_STALE, Status};
 use super::handles::{Handles, Owner};
@@ -134,6 +249,8 @@ pub enum Class {
 /// Why a configuration is not accepted. Nothing was built.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ConfigError {
+    /// The integration evidence for this configuration is not recorded.
+    NoIntegrationEvidence,
     /// A count, size or interval that must not be zero is zero, or an
     /// interval is 2^31 ms or more.
     Zero,
@@ -141,8 +258,12 @@ pub enum ConfigError {
     TableSmall,
     /// The reserves and class caps together need more than `pcbs`.
     Overcommit,
-    /// A window is larger than `tcp_wnd`, or the legacy limit is below it.
+    /// A window is out of order (`durable` or `transient` above `pending`,
+    /// `pending` above `tcp_wnd`), is below one segment, or the legacy limit
+    /// is below `tcp_wnd`.
     Window,
+    /// A table pbuf limit is below the pbufs its byte limit needs.
+    TablePbufs,
     /// A transmit cap is zero, or the total is below one peer.
     Transmit,
     /// The pbufs for all classes at full caps pass the pool minus the spare.
@@ -155,8 +276,9 @@ pub enum ConfigError {
 
 /// Why an admission was refused. Nothing changed and nothing was evicted.
 ///
-/// For one request the first matching cause is reported, in the order the
-/// variants are listed.
+/// For one request the first matching cause is reported, in the order
+/// `Stale`, `Invalid`, then the class cap (`ClassFull`, or `PendingFull` for a
+/// SYN), `OwnerFull`, `PoolFull`, `NoIndex`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Refusal {
     /// The owner is from another VM epoch, or the identity is not live.
@@ -164,8 +286,8 @@ pub enum Refusal {
     /// The identity is invalid, or the entry is not in the phase the call
     /// needs.
     Invalid,
-    /// The class cap is reached: pending, durable, transient, legacy or
-    /// system. For a fifth durable peer this is the answer.
+    /// The class cap is reached: durable, transient, legacy or system. For a
+    /// fifth durable peer this is the answer.
     ClassFull(Class),
     /// The pending cap is reached.
     PendingFull,
@@ -186,6 +308,18 @@ impl Refusal {
             _ => STATUS_NO_SPACE,
         }
     }
+}
+
+/// The closing PCBs lwIP holds, counted by the caller on core 0 from
+/// `tcp_active_pcbs` and `tcp_tw_pcbs`, for PCBs no entry owns.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct Census {
+    /// Closing PCBs lwIP does not recycle for a new allocation: FIN_WAIT_1
+    /// and FIN_WAIT_2.
+    pub held: u16,
+    /// Closing PCBs a new allocation reclaims: TIME_WAIT, LAST_ACK and
+    /// CLOSING.
+    pub recyclable: u16,
 }
 
 /// Limits of one admission table. Counts are `u16`, bytes `u32`, times `u32`
@@ -210,7 +344,7 @@ pub struct Config {
     pub owner_total_max: u16,
     /// TCP maximum segment size.
     pub mss: u32,
-    /// `TCP_WND`: what a PCB announces unless the binding lowers it.
+    /// `TCP_WND`: what a PCB has until a handler lowers it.
     pub tcp_wnd: u32,
     /// `PBUF_POOL_SIZE`.
     pub pool_pbufs: u16,
@@ -224,12 +358,24 @@ pub struct Config {
     pub legacy_rx_limit: u32,
     /// Receive limit of a durable stream.
     pub durable_rx_limit: u32,
-    /// Window of a durable PCB.
-    pub durable_window: u32,
     /// Receive limit of a transient stream.
     pub transient_rx_limit: u32,
-    /// Window of a transient PCB.
+    /// Window of a PCB from the N54 accept callback until it is accepted.
+    pub pending_window: u32,
+    /// Window of a durable PCB. At most `pending_window`.
+    pub durable_window: u32,
+    /// Window of a transient PCB. At most `pending_window`.
     pub transient_window: u32,
+    /// Receive table pbuf limit of a legacy stream.
+    pub legacy_table_pbufs: u16,
+    /// Receive table pbuf limit of a durable stream.
+    pub durable_table_pbufs: u16,
+    /// Receive table pbuf limit of a transient stream.
+    pub transient_table_pbufs: u16,
+    /// `TCP_OOSEQ_PBUFS_LIMIT` of a legacy PCB.
+    pub ooseq_legacy: u16,
+    /// `TCP_OOSEQ_PBUFS_LIMIT` of every other PCB.
+    pub ooseq_guest: u16,
     /// Unacknowledged transmit bytes per durable or transient peer.
     pub tx_unacked_peer: u32,
     /// Unacknowledged transmit bytes over all durable and transient peers.
@@ -240,17 +386,22 @@ pub struct Config {
     pub transient_ms: u32,
     /// Deadline of a durable peer that is waiting without progress.
     pub durable_stall_ms: u32,
+    /// The integration evidence for this configuration is recorded.
+    pub integration: bool,
 }
 
 impl Config {
-    /// Target budget, to be confirmed on the badge.
+    /// Target budget. Not enabled: `integration` is false, so `check` refuses
+    /// it until the items under "Before enabling TARGET" are met.
     ///
     /// PCBs, pool, segments and heap are the N55 figures that passed on the
     /// host. The model is 4 durable, 2 legacy, 1 transient, 2 pending and 1
-    /// closing, which is exactly 10. The 3,200 B durable window and 1,600 B
-    /// transient window are not host results (see the module comment). The
-    /// 1 KiB transmit cap per peer and the 5 s and 15 s deadlines follow the
-    /// design's starting budgets.
+    /// closing, which is exactly 10. Everything else is a target, not a host
+    /// result: 1,600 B windows (two segments), a 1 KiB receive limit for
+    /// guest streams, per-stream table limits of 8 (legacy), 3 and 2 pbufs,
+    /// an out-of-order limit of 2 pbufs for legacy PCBs and none for guest
+    /// PCBs, a 1 KiB transmit cap per peer and the 5 s and 15 s deadlines of
+    /// the design's starting budgets. Demand is 43 pbufs of the 44 usable.
     pub const TARGET: Self = Self {
         pcbs: 10,
         legacy_reserve: 2,
@@ -263,34 +414,45 @@ impl Config {
         mss: 800,
         tcp_wnd: 6400,
         pool_pbufs: EVIDENCE_POOL_PBUFS,
-        pbuf_spare: 6,
+        pbuf_spare: 4,
         tcp_segs: EVIDENCE_TCP_SEGS,
         lwip_heap_bytes: EVIDENCE_HEAP_BYTES,
         legacy_rx_limit: 6400,
         durable_rx_limit: 1024,
-        durable_window: 3200,
         transient_rx_limit: 1024,
+        pending_window: 1600,
+        durable_window: 1600,
         transient_window: 1600,
+        legacy_table_pbufs: 8,
+        durable_table_pbufs: 3,
+        transient_table_pbufs: 2,
+        ooseq_legacy: 2,
+        ooseq_guest: 0,
         tx_unacked_peer: 1024,
         tx_unacked_total: 4096,
         pending_ms: 5_000,
         transient_ms: 5_000,
         durable_stall_ms: 15_000,
+        integration: false,
     };
 
-    /// Pbufs a stream may hold at its ceiling: the bytes in whole segments
-    /// plus one for a partly filled pbuf. N55 held 6,400 B in 9 pbufs.
-    const fn pbufs(&self, bytes: u32) -> u32 {
-        bytes.div_ceil(self.mss) + 1
-    }
-
+    /// Pbufs a class may hold at its ceiling (see "Memory held per peer").
     fn charge(&self, class: Class) -> u32 {
+        let of = |table: u16, ooseq: u16| {
+            let chain = 1 + u32::from(ooseq);
+            u32::from(table).max(chain) + chain
+        };
         match class {
-            Class::Legacy => self.pbufs(self.legacy_rx_limit.max(self.tcp_wnd)),
-            Class::Durable => self.pbufs(self.durable_rx_limit.max(self.durable_window)),
-            Class::Transient => self.pbufs(self.transient_rx_limit.max(self.transient_window)),
+            Class::Legacy => of(self.legacy_table_pbufs, self.ooseq_legacy),
+            Class::Durable => of(self.durable_table_pbufs, self.ooseq_guest),
+            Class::Transient => of(self.transient_table_pbufs, self.ooseq_guest),
             Class::System => 0,
         }
+    }
+
+    /// Pbufs a pending PCB may hold: its refused chain.
+    fn pending_charge(&self) -> u32 {
+        1 + u32::from(self.ooseq_guest)
     }
 
     /// Pool pbufs charged when every class is at its cap.
@@ -298,6 +460,7 @@ impl Config {
         u32::from(self.legacy_reserve) * self.charge(Class::Legacy)
             + u32::from(self.durable_max) * self.charge(Class::Durable)
             + u32::from(self.transient_max) * self.charge(Class::Transient)
+            + u32::from(self.pending_max) * self.pending_charge()
     }
 
     /// Receive limit of a class, in bytes.
@@ -310,12 +473,41 @@ impl Config {
         }
     }
 
-    /// Window a PCB of the class must announce, in bytes.
+    /// Window a PCB of the class has once admitted, in bytes.
     pub fn window(&self, class: Class) -> u32 {
         match class {
             Class::Legacy | Class::System => self.tcp_wnd,
             Class::Durable => self.durable_window,
             Class::Transient => self.transient_window,
+        }
+    }
+
+    /// Bytes by which accepting a pending PCB as `class` lowers `rcv_wnd`.
+    /// Zero for the classes that are not accepted.
+    pub fn window_cut(&self, class: Class) -> u32 {
+        match class {
+            Class::Durable | Class::Transient => {
+                self.pending_window.saturating_sub(self.window(class))
+            }
+            _ => 0,
+        }
+    }
+
+    /// Receive table pbuf limit of a class.
+    pub fn table_pbufs(&self, class: Class) -> u16 {
+        match class {
+            Class::Legacy => self.legacy_table_pbufs,
+            Class::Durable => self.durable_table_pbufs,
+            Class::Transient => self.transient_table_pbufs,
+            Class::System => 0,
+        }
+    }
+
+    /// `TCP_OOSEQ_PBUFS_LIMIT` of a class.
+    pub fn ooseq_pbufs(&self, class: Class) -> u16 {
+        match class {
+            Class::Legacy => self.ooseq_legacy,
+            _ => self.ooseq_guest,
         }
     }
 
@@ -330,6 +522,9 @@ impl Config {
 
     /// Check the configuration, in the order of [`ConfigError`].
     pub fn check(&self) -> Result<(), ConfigError> {
+        if !self.integration {
+            return Err(ConfigError::NoIntegrationEvidence);
+        }
         let interval_ok = |ms: u32| ms != 0 && ms <= i32::MAX as u32;
         if self.pcbs == 0
             || self.mss == 0
@@ -341,8 +536,12 @@ impl Config {
             || self.owner_total_max == 0
             || self.durable_rx_limit == 0
             || self.transient_rx_limit == 0
+            || self.pending_window == 0
             || self.durable_window == 0
             || self.transient_window == 0
+            || self.legacy_table_pbufs == 0
+            || self.durable_table_pbufs == 0
+            || self.transient_table_pbufs == 0
             || !interval_ok(self.pending_ms)
             || !interval_ok(self.transient_ms)
             || !interval_ok(self.durable_stall_ms)
@@ -358,10 +557,19 @@ impl Config {
             return Err(ConfigError::Overcommit);
         }
         if self.legacy_rx_limit < self.tcp_wnd
-            || self.durable_window > self.tcp_wnd
-            || self.transient_window > self.tcp_wnd
+            || self.pending_window > self.tcp_wnd
+            || self.durable_window > self.pending_window
+            || self.transient_window > self.pending_window
+            || self.durable_window < self.mss
+            || self.transient_window < self.mss
         {
             return Err(ConfigError::Window);
+        }
+        for class in [Class::Legacy, Class::Durable, Class::Transient] {
+            let needed = self.rx_limit(class).div_ceil(self.mss);
+            if u32::from(self.table_pbufs(class)) < needed {
+                return Err(ConfigError::TablePbufs);
+            }
         }
         if self.tx_unacked_peer == 0 || self.tx_unacked_total < self.tx_unacked_peer {
             return Err(ConfigError::Transmit);
@@ -391,8 +599,13 @@ pub struct Grant {
     pub class: Class,
     /// Bytes the receive table may queue for the reader.
     pub rx_limit: u32,
-    /// Window the PCB must announce.
+    /// Window the PCB has once admitted. The binding lowers `rcv_wnd` by
+    /// `Config::window_cut` when it accepts a pending PCB.
     pub window: u32,
+    /// Receive table pbuf limit of this stream.
+    pub table_pbufs: u16,
+    /// `TCP_OOSEQ_PBUFS_LIMIT` of this PCB.
+    pub ooseq_pbufs: u16,
     /// Unacknowledged transmit bytes allowed for this peer.
     pub tx_unacked: u32,
 }
@@ -441,6 +654,7 @@ pub struct Admission<const N: usize> {
     slots: [Option<Slot>; N],
     closing_legacy: u16,
     closing_other: u16,
+    recyclable: u16,
 }
 
 impl<const N: usize> Admission<N> {
@@ -456,6 +670,7 @@ impl<const N: usize> Admission<N> {
             slots: [None; N],
             closing_legacy: 0,
             closing_other: 0,
+            recyclable: 0,
         })
     }
 
@@ -487,6 +702,29 @@ impl<const N: usize> Admission<N> {
         self.closing_legacy + self.closing_other
     }
 
+    /// Closing PCBs the last census found that a new allocation reclaims.
+    /// They are not counted against any reserve.
+    pub fn recyclable(&self) -> u16 {
+        self.recyclable
+    }
+
+    /// Set the closing count from a census of what lwIP holds. A PCB lwIP
+    /// freed without a callback stops counting, and a PCB this table did not
+    /// see counts as other. When the count falls, legacy PCBs are dropped
+    /// before other ones.
+    pub fn reconcile(&mut self, census: Census) {
+        let total = self.closing();
+        if census.held >= total {
+            self.closing_other += census.held - total;
+        } else {
+            let drop = total - census.held;
+            let legacy = drop.min(self.closing_legacy);
+            self.closing_legacy -= legacy;
+            self.closing_other -= drop - legacy;
+        }
+        self.recyclable = census.recyclable;
+    }
+
     /// PCBs the table has committed, with reserves counted in full.
     pub fn committed(&self) -> u32 {
         self.committed_with(None)
@@ -496,7 +734,7 @@ impl<const N: usize> Admission<N> {
     pub fn pbufs_charged(&self) -> u32 {
         self.live()
             .map(|slot| match slot.phase {
-                Phase::Pending => 0,
+                Phase::Pending => self.config.pending_charge(),
                 Phase::Live(class) => self.config.charge(class),
             })
             .sum()
@@ -707,6 +945,8 @@ impl<const N: usize> Admission<N> {
             class,
             rx_limit: self.config.rx_limit(class),
             window: self.config.window(class),
+            table_pbufs: self.config.table_pbufs(class),
+            ooseq_pbufs: self.config.ooseq_pbufs(class),
             tx_unacked: match class {
                 Class::Durable | Class::Transient => self.config.tx_unacked_peer,
                 _ => 0,
@@ -775,12 +1015,14 @@ impl<const N: usize> Admission<N> {
     }
 
     /// Start a new VM epoch with an empty table. The caller has aborted or
-    /// closed every PCB and passes an epoch no identity still carries.
-    pub fn reset(&mut self, vm_epoch: u32) -> Result<(), Refusal> {
+    /// closed every PCB, takes `census` after that and passes an epoch no
+    /// identity still carries. PCBs still closing stay counted, as other.
+    pub fn reset(&mut self, vm_epoch: u32, census: Census) -> Result<(), Refusal> {
         self.handles.reset(vm_epoch).map_err(refusal)?;
         self.slots = [None; N];
         self.closing_legacy = 0;
-        self.closing_other = 0;
+        self.closing_other = census.held;
+        self.recyclable = census.recyclable;
         Ok(())
     }
 
@@ -887,8 +1129,15 @@ mod tests {
     };
     const T: u32 = 1_000;
 
+    fn proven() -> Config {
+        Config {
+            integration: true,
+            ..Config::TARGET
+        }
+    }
+
     fn table() -> Admission<10> {
-        Admission::new(Config::TARGET, 7).unwrap()
+        Admission::new(proven(), 7).unwrap()
     }
 
     /// Admit a pending connection and accept it as `class`.
@@ -936,33 +1185,107 @@ mod tests {
     // ---- configuration: host evidence against target budgets ----
 
     #[test]
-    fn target_config_is_accepted_and_fills_the_pool_exactly() {
-        let cfg = Config::TARGET;
-        assert_eq!(cfg.check(), Ok(()));
-        // 2 legacy x 9, 4 durable x 5, 1 transient x 3.
-        assert_eq!(cfg.pbuf_demand(), 18 + 20 + 3);
-        assert!(cfg.pbuf_demand() <= u32::from(cfg.pool_pbufs - cfg.pbuf_spare));
-        // N55: 6,400 B was held in 9 pbufs.
-        assert_eq!(cfg.pbufs(6400), 9);
-        // 4 durable + 2 legacy + 1 transient + 2 pending + 1 closing.
-        assert_eq!(4 + 2 + 1 + 2 + 1, u32::from(cfg.pcbs));
+    fn target_is_refused_until_the_integration_evidence_is_recorded() {
+        assert!(!Config::TARGET.integration);
+        assert_eq!(
+            Config::TARGET.check(),
+            Err(ConfigError::NoIntegrationEvidence)
+        );
+        assert!(matches!(
+            Admission::<10>::new(Config::TARGET, 7),
+            Err(ConfigError::NoIntegrationEvidence)
+        ));
+        assert_eq!(proven().check(), Ok(()));
     }
 
     #[test]
-    fn host_window_for_durable_peers_fails_the_pbuf_ceiling() {
-        // N55 held 20,000 B for four stalled peers at the full window.
-        let cfg = Config {
-            durable_window: 6400,
-            ..Config::TARGET
+    fn target_config_fits_the_pool_with_one_pbuf_to_spare() {
+        let cfg = proven();
+        // legacy: max(8, 3) + 3 = 11 each; durable: max(3, 1) + 1 = 4 each;
+        // transient: max(2, 1) + 1 = 3; pending: one refused chain each.
+        assert_eq!(cfg.charge(Class::Legacy), 11);
+        assert_eq!(cfg.charge(Class::Durable), 4);
+        assert_eq!(cfg.charge(Class::Transient), 3);
+        assert_eq!(cfg.pending_charge(), 1);
+        assert_eq!(cfg.pbuf_demand(), 22 + 16 + 3 + 2);
+        assert_eq!(cfg.pool_pbufs - cfg.pbuf_spare, 44);
+        // N55 held 6,400 B of one legacy stream in 9 pbufs: 8 in the table
+        // and 1 refused chain, which is this formula for out-of-order limit 0.
+        let quiet = Config {
+            ooseq_legacy: 0,
+            ..cfg
         };
-        assert_eq!(cfg.pbuf_demand(), 18 + 36 + 3);
+        assert_eq!(quiet.charge(Class::Legacy), 9);
+        // 4 durable + 2 legacy + 1 transient + 2 pending + 1 closing.
+        assert_eq!(4 + 2 + 1 + 2 + 1, u32::from(cfg.pcbs));
+        assert!(u32::from(EVIDENCE_PEAK_POOL_PBUFS) < u32::from(cfg.pool_pbufs));
+    }
+
+    #[test]
+    fn tiny_and_out_of_order_segments_are_bounded_by_pbuf_counts_not_bytes() {
+        // A byte window cannot bound pbufs: each segment pins a whole pbuf.
+        // Only the table limit and the out-of-order limit do.
+        let cfg = proven();
+        let wider = Config {
+            durable_window: 1600,
+            ..cfg
+        };
+        assert_eq!(wider.charge(Class::Durable), cfg.charge(Class::Durable));
+        // Allowing 6 out-of-order pbufs on guest PCBs raises the ceiling...
+        let loose = Config {
+            ooseq_guest: 6,
+            ..cfg
+        };
+        assert_eq!(loose.charge(Class::Durable), 7 + 7);
+        assert_eq!(loose.pending_charge(), 7);
+        // ...which the pool cannot carry, so the configuration is refused.
+        assert_eq!(loose.check(), Err(ConfigError::PbufCeiling));
+        // The pending chains count even though a pending PCB has no table.
+        let more = Config {
+            ooseq_guest: 1,
+            ..cfg
+        };
+        assert_eq!(more.pending_charge(), 2);
+        assert_eq!(
+            more.pbuf_demand(),
+            22 + 4 * more.charge(Class::Durable) + more.charge(Class::Transient) + 4
+        );
+        // A table limit below what its byte limit needs can never be reached.
+        let low = Config {
+            durable_table_pbufs: 1,
+            ..cfg
+        };
+        assert_eq!(low.check(), Err(ConfigError::TablePbufs));
+    }
+
+    #[test]
+    fn pbufs_charged_follows_entries_including_pending_chains() {
+        let mut adm = table();
+        assert_eq!(adm.pbufs_charged(), 0);
+        let pending = adm.admit_pending(A, EPOCH, T).unwrap();
+        assert_eq!(adm.pbufs_charged(), 1);
+        adm.accept(pending, Class::Durable, T).unwrap();
+        assert_eq!(adm.pbufs_charged(), 4);
+        adm.admit(Class::Legacy, WORKER, EPOCH, T).unwrap();
+        assert_eq!(adm.pbufs_charged(), 15);
+    }
+
+    #[test]
+    fn host_windows_for_guest_peers_do_not_fit_the_pool_ceiling() {
+        // At the stock window and a stock table, four stalled durable peers
+        // held 20,000 B in 25 pbufs in N55. Charge each a table of 9 pbufs
+        // and an unbounded-by-macro queue of 8 and the pool cannot carry it.
+        let cfg = Config {
+            durable_table_pbufs: 9,
+            ooseq_guest: 8,
+            ..proven()
+        };
         assert_eq!(cfg.check(), Err(ConfigError::PbufCeiling));
-        assert!(EVIDENCE_PEAK_POOL_PBUFS < cfg.pool_pbufs);
     }
 
     #[test]
     fn full_model_needs_the_tested_pool_segments_and_heap() {
-        let cfg = Config::TARGET;
+        let cfg = proven();
         let heap = |bytes| Config {
             lwip_heap_bytes: bytes,
             ..cfg
@@ -998,22 +1321,42 @@ mod tests {
     }
 
     #[test]
-    fn legacy_receive_limit_is_at_least_the_window() {
-        let cfg = Config {
+    fn windows_are_ordered_and_legacy_keeps_the_whole_window() {
+        let cfg = proven();
+        let legacy = Config {
             legacy_rx_limit: 1024,
-            ..Config::TARGET
+            ..cfg
         };
-        assert_eq!(cfg.check(), Err(ConfigError::Window));
-        let cfg = Config {
-            transient_window: 6401,
-            ..Config::TARGET
+        assert_eq!(legacy.check(), Err(ConfigError::Window));
+        let wide = Config {
+            pending_window: 6401,
+            ..cfg
         };
-        assert_eq!(cfg.check(), Err(ConfigError::Window));
+        assert_eq!(wide.check(), Err(ConfigError::Window));
+        // Accepting lowers the window, never raises it.
+        let raise = Config {
+            durable_window: 3200,
+            ..cfg
+        };
+        assert_eq!(raise.check(), Err(ConfigError::Window));
+        let small = Config {
+            transient_window: 799,
+            ..cfg
+        };
+        assert_eq!(small.check(), Err(ConfigError::Window));
+        assert_eq!(cfg.window_cut(Class::Durable), 0);
+        let cut = Config {
+            pending_window: 3200,
+            ..cfg
+        };
+        assert_eq!(cut.check(), Ok(()));
+        assert_eq!(cut.window_cut(Class::Durable), 1600);
+        assert_eq!(cut.window_cut(Class::Legacy), 0);
     }
 
     #[test]
     fn bad_configurations_are_refused() {
-        let t = Config::TARGET;
+        let t = proven();
         assert_eq!(Config { pcbs: 0, ..t }.check(), Err(ConfigError::Zero));
         assert_eq!(Config { mss: 0, ..t }.check(), Err(ConfigError::Zero));
         assert_eq!(
@@ -1228,7 +1571,7 @@ mod tests {
         let cfg = Config {
             owner_durable_max: 2,
             owner_total_max: 3,
-            ..Config::TARGET
+            ..proven()
         };
         let mut adm = Admission::<10>::new(cfg, 7).unwrap();
         peer(&mut adm, A, Class::Durable).unwrap();
@@ -1317,6 +1660,176 @@ mod tests {
         adm.closed(pot).unwrap();
         assert_eq!(adm.closed(pot), Err(Refusal::Invalid));
         assert_eq!(adm.closed(Closing::Legacy), Err(Refusal::Invalid));
+        assert_eq!(adm.closing(), 0);
+    }
+
+    // ---- closing counts against what lwIP holds ----
+
+    fn census(held: u16, recyclable: u16) -> Census {
+        Census { held, recyclable }
+    }
+
+    /// A close that lwIP finishes in TIME_WAIT and later recycles silently.
+    fn close_one(adm: &mut Admission<10>, owner: Owner) -> Closing {
+        let grant = peer(adm, owner, Class::Durable).unwrap();
+        adm.begin_close(grant.identity).unwrap()
+    }
+
+    #[test]
+    fn recycled_time_wait_pcbs_stop_consuming_capacity_at_reconcile() {
+        let mut adm = table();
+        // Without a census every close stays counted: capacity leaks away.
+        for _ in 0..3 {
+            close_one(&mut adm, A);
+        }
+        assert_eq!(adm.closing(), 3);
+        assert_eq!(adm.committed(), 2 + 3);
+        // lwIP holds those PCBs in TIME_WAIT: a new allocation reclaims them.
+        adm.reconcile(census(0, 3));
+        assert_eq!(adm.closing(), 0);
+        assert_eq!(adm.recyclable(), 3);
+        assert_eq!(adm.committed(), 3);
+        for owner in [A, A, B, B] {
+            peer(&mut adm, owner, Class::Durable).unwrap();
+        }
+        invariants(&adm);
+    }
+
+    #[test]
+    fn repeated_close_and_recycle_never_exhausts_the_pool() {
+        let mut adm = table();
+        let mut refused_without_census = 0;
+        for cycle in 0..1_000u32 {
+            let owner = if cycle % 2 == 0 { A } else { B };
+            match peer(&mut adm, owner, Class::Durable) {
+                Ok(grant) => {
+                    adm.begin_close(grant.identity).unwrap();
+                }
+                Err(_) => refused_without_census += 1,
+            }
+            // Every 11th cycle lwIP has recycled what it held.
+            if cycle % 11 == 10 {
+                adm.reconcile(census(0, adm.closing()));
+            }
+            invariants(&adm);
+            // The reserves are intact whatever the closing count.
+            assert!(
+                adm.admit(Class::Legacy, WORKER, EPOCH, T)
+                    .map(|g| adm.release(g.identity))
+                    .is_ok()
+            );
+        }
+        // The count is bounded by the pool, and each census frees it.
+        assert!(adm.closing() <= 10);
+        adm.reconcile(census(0, 0));
+        assert_eq!(adm.closing(), 0);
+        peer(&mut adm, A, Class::Durable).unwrap();
+        // Some cycles hit the full pool between censuses: that is the
+        // conservative side, and the census is what ends it.
+        assert!(refused_without_census > 0);
+    }
+
+    #[test]
+    fn a_census_also_counts_pcbs_the_table_never_saw() {
+        let mut adm = table();
+        adm.reconcile(census(2, 0));
+        assert_eq!(adm.closing(), 2);
+        assert_eq!(adm.committed(), 2 + 2);
+        // The same census again changes nothing.
+        adm.reconcile(census(2, 0));
+        assert_eq!(adm.closing(), 2);
+    }
+
+    #[test]
+    fn a_census_that_lowers_the_count_drops_legacy_closing_first() {
+        let mut adm = table();
+        let legacy = adm.admit(Class::Legacy, WORKER, EPOCH, T).unwrap();
+        assert_eq!(adm.begin_close(legacy.identity), Ok(Closing::Legacy));
+        close_one(&mut adm, A);
+        close_one(&mut adm, A);
+        assert_eq!((adm.closing_legacy, adm.closing_other), (1, 2));
+        adm.reconcile(census(2, 0));
+        assert_eq!((adm.closing_legacy, adm.closing_other), (0, 2));
+        adm.reconcile(census(1, 1));
+        assert_eq!((adm.closing_legacy, adm.closing_other), (0, 1));
+        assert_eq!(adm.recyclable(), 1);
+        // A pot already at zero is not underflowed.
+        assert_eq!(adm.closed(Closing::Legacy), Err(Refusal::Invalid));
+        assert_eq!(adm.closed(Closing::Other), Ok(()));
+        assert_eq!(adm.closed(Closing::Other), Err(Refusal::Invalid));
+    }
+
+    #[test]
+    fn mixed_class_reserves_hold_through_closing_and_recycling() {
+        let mut adm = table();
+        // Legacy 2 (one closing), system 1, durable 4, transient 1, pending 1.
+        let first = adm.admit(Class::Legacy, WORKER, EPOCH, T).unwrap();
+        adm.admit(Class::Legacy, WORKER, EPOCH, T).unwrap();
+        assert_eq!(adm.begin_close(first.identity), Ok(Closing::Legacy));
+        adm.admit(Class::System, WORKER, EPOCH, T).unwrap();
+        for owner in [A, A, B, B] {
+            peer(&mut adm, owner, Class::Durable).unwrap();
+        }
+        peer(&mut adm, WORKER, Class::Transient).unwrap();
+        // 1 legacy + 1 closing legacy + 1 system + 5 = 8, plus 1 pending = 9.
+        adm.admit_pending(A, EPOCH, T).unwrap();
+        assert_eq!(adm.committed(), 9);
+        // A third legacy transfer needs a place beyond the reserve: the
+        // closing PCB still holds one, and one room is left.
+        let third = adm.admit(Class::Legacy, WORKER, EPOCH, T).unwrap();
+        assert_eq!(adm.committed(), 10);
+        // Now nothing normal fits.
+        assert_eq!(adm.admit_pending(B, EPOCH, T), Err(Refusal::PoolFull));
+        assert_eq!(
+            adm.admit(Class::Durable, WORKER, EPOCH, T),
+            Err(Refusal::ClassFull(Class::Durable))
+        );
+        // lwIP recycled the legacy PCB in TIME_WAIT: its place is free again.
+        adm.reconcile(census(0, 1));
+        assert_eq!(adm.committed(), 9);
+        adm.admit_pending(B, EPOCH, T).unwrap();
+        assert_eq!(adm.committed(), 10);
+        // Closing a durable peer uses the system reserve first.
+        let durable = adm.admit(Class::Durable, WORKER, EPOCH, T);
+        assert_eq!(durable, Err(Refusal::ClassFull(Class::Durable)));
+        assert!(adm.handles.check(third.identity).is_ok());
+        invariants(&adm);
+    }
+
+    #[test]
+    fn interface_change_then_census_agrees_with_what_lwip_holds() {
+        let mut adm = table();
+        let durable = peer(&mut adm, A, Class::Durable).unwrap();
+        let closing = peer(&mut adm, B, Class::Durable).unwrap();
+        adm.begin_close(closing.identity).unwrap();
+        let legacy = adm.admit(Class::Legacy, WORKER, EPOCH, T).unwrap();
+        let mut visited = Vec::new();
+        adm.release_old_interface(EPOCH + 1, |identity| visited.push(identity));
+        assert_eq!(visited, vec![durable.identity, legacy.identity]);
+        // The caller aborted both visited PCBs, which frees them at once. The
+        // closing PCB from before is still there until the census says so.
+        assert_eq!(adm.closing(), 1);
+        adm.reconcile(census(0, 0));
+        assert_eq!(adm.closing(), 0);
+        // New admissions use the new epoch only.
+        let fresh = adm.admit_pending(A, EPOCH + 1, T).unwrap();
+        assert_eq!(fresh.interface_epoch, EPOCH + 1);
+    }
+
+    #[test]
+    fn vm_reset_keeps_the_pcbs_lwip_still_holds() {
+        let mut adm = table();
+        peer(&mut adm, A, Class::Durable).unwrap();
+        let closing = peer(&mut adm, B, Class::Durable).unwrap();
+        adm.begin_close(closing.identity).unwrap();
+        // After the reset two PCBs are still closing in lwIP: one held and
+        // one recyclable. Only the held one counts against the reserves.
+        adm.reset(8, census(1, 1)).unwrap();
+        assert_eq!(adm.closing(), 1);
+        assert_eq!(adm.recyclable(), 1);
+        assert_eq!(adm.committed(), 2 + 0 + 1 - 1 + 1);
+        // Freed by lwIP later: the next census clears it.
+        adm.reconcile(census(0, 0));
         assert_eq!(adm.closing(), 0);
     }
 
@@ -1462,9 +1975,9 @@ mod tests {
         let old = peer(&mut adm, A, Class::Durable).unwrap();
         let closing = peer(&mut adm, B, Class::Durable).unwrap();
         adm.begin_close(closing.identity).unwrap();
-        assert_eq!(adm.reset(7), Err(Refusal::Invalid));
+        assert_eq!(adm.reset(7, Census::default()), Err(Refusal::Invalid));
         assert_eq!(adm.count_class(Class::Durable), 1);
-        adm.reset(8).unwrap();
+        adm.reset(8, Census::default()).unwrap();
         assert_eq!(snapshot(&adm).0, 0);
         assert_eq!(adm.count_class(Class::Durable), 0);
         assert_eq!(adm.closing(), 0);
@@ -1597,8 +2110,11 @@ mod tests {
         // Legacy streams keep the whole window: 1,024 B ended N55 transfers
         // with code 9 when the reader stalled.
         assert_eq!((legacy.rx_limit, legacy.window), (6400, 6400));
-        assert_eq!((durable.rx_limit, durable.window), (1024, 3200));
+        assert_eq!((legacy.table_pbufs, legacy.ooseq_pbufs), (8, 2));
+        assert_eq!((durable.rx_limit, durable.window), (1024, 1600));
+        assert_eq!((durable.table_pbufs, durable.ooseq_pbufs), (3, 0));
         assert_eq!((transient.rx_limit, transient.window), (1024, 1600));
+        assert_eq!(transient.table_pbufs, 2);
     }
 
     // ---- a long deterministic walk ----
@@ -1620,7 +2136,7 @@ mod tests {
         for step in 0..30_000u32 {
             let owner = owners[(next() % 3) as usize];
             let now = T.wrapping_add(step * 37);
-            let pick = (next() % 14) as usize;
+            let pick = (next() % 16) as usize;
             let result = match pick {
                 0 | 1 | 2 => adm.admit_pending(owner, EPOCH, now).map(|id| live.push(id)),
                 3 | 4 => match live.last().copied() {
@@ -1663,6 +2179,13 @@ mod tests {
                 11 if !live.is_empty() => {
                     let id = live[next() as usize % live.len()];
                     adm.set_unacked(id, next() % 2048)
+                }
+                13 if next() % 3 == 0 => {
+                    // lwIP recycled some closing PCBs without telling us.
+                    let held = (next() % (u32::from(adm.closing()) + 1)) as u16;
+                    adm.reconcile(census(held, 0));
+                    closing.truncate(usize::from(held));
+                    Ok(())
                 }
                 12 if next() % 50 == 0 => {
                     adm.release_owner(owner, |_| {});
