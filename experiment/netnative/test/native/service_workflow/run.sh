@@ -137,6 +137,14 @@ test -f "$work/fixtures/good.der"
 
 fi
 
+# Rebuilds after a mutant source edit otherwise leave a partial qstr scan
+# that only covers the changed file, which trips MicroPython's compressed
+# string splitter; regenerate the qstr outputs from all sources.
+rm -f "$work/mp/ports/unix/build-$variant/genhdr/qstr.i.last" \
+  "$work/mp/ports/unix/build-$variant/genhdr/qstr.split" \
+  "$work/mp/ports/unix/build-$variant/genhdr/moduledefs.split" \
+  "$work/mp/ports/unix/build-$variant/genhdr/root_pointers.split" \
+  "$work/mp/ports/unix/build-$variant/genhdr/compressed.split"
 make -C "$work/mp/ports/unix" -j"$jobs" VARIANT=$variant \
   USER_C_MODULES="$here/usermod" \
   ZSVC_ROOT="$root" \

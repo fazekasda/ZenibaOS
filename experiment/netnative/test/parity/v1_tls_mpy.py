@@ -144,6 +144,7 @@ class Sup:
 
 EV_NET = 0x4E10
 EVENTS = []
+AFTER_CLOSE = []
 STATE = {"t": None, "digest": 0, "size": 0, "status": None, "closed": False, "read": False,
          "seq": 0}
 
@@ -156,6 +157,8 @@ class Worker:
         EVENTS.append({"kind": "start"})
 
     def on_event(self, ctx, kind, arg):
+        if STATE["closed"]:
+            AFTER_CLOSE.append({"kind": "after_close", "event_kind": kind})
         if kind == EV_NET:
             EVENTS.append({"kind": "ev_net"})
             t = SVC[0].open(self.url, buffer=1024, deadline_ms=60000, idle_ms=15000)
@@ -266,6 +269,12 @@ def dump(o):
     return dump(str(o))
 
 
+cleanup = {
+    "open_handles": svc.active(),
+    "open_sockets": svc.stats["sockets_open"],
+    "active_transfers": svc.active(),
+    "dns_pending": svc.stats["dns_open"],
+}
 tr = {
     "case": CASE,
     "events": EVENTS,
@@ -276,9 +285,10 @@ tr = {
         "body_bytes": STATE["size"],
     },
     "errors": [zn.NAMES[STATE["status"]]],
+    "after_close": AFTER_CLOSE,
+    "cleanup": cleanup,
     "counters": {
         "peer_accepted": port.connects,
-        "peer_gets": 0,
         "dns_queries": port.dns_starts,
     },
 }

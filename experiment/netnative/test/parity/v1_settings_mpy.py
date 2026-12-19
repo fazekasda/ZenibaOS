@@ -60,16 +60,17 @@ persisted = {
     "selected": final["selected"],
     "networks": ssids(final),
 }
+events = [
+    {"kind": "boot_line", "line": boot_line},
+    {"kind": "validation", "rejected": rejected, "key_echoed": key_echoed,
+     "unchanged": unchanged, "rules": rules},
+    {"kind": "load", "state": loaded["state"], "selected": selected, "networks": nets},
+    {"kind": "malformed", "state": mal_state, "unchanged": mal_unchanged},
+    {"kind": "replace", "state": rep["state"], "selected": rep_selected},
+]
 tr = {
     "case": CASE,
-    "events": [
-        {"kind": "boot_line", "line": boot_line},
-        {"kind": "validation", "rejected": rejected, "key_echoed": key_echoed,
-         "unchanged": unchanged, "rules": rules},
-        {"kind": "load", "state": loaded["state"], "selected": selected, "networks": nets},
-        {"kind": "malformed", "state": mal_state, "unchanged": mal_unchanged},
-        {"kind": "replace", "state": rep["state"], "selected": rep_selected},
-    ],
+    "events": events,
     "result": {
         "invalid_rejected": rejected,
         "key_not_echoed": not key_echoed,
@@ -80,7 +81,9 @@ tr = {
         "replace_state": rep["state"],
         "replace_selected": rep_selected,
     },
-    "errors": [],
+    "errors": list(h.failures),
+    "after_close": [e for e in events if e.get("kind") == "after_close"],
+    "cleanup": {"harness_failures": len(h.failures)},
     "counters": {"networks_after_replace": len(rep["networks"])},
     "persisted": persisted,
 }

@@ -16,6 +16,7 @@ import sys
 sys.path.insert(0, sys.argv[5] + "/experiment/netnative/test/parity")
 from normalize import normalize_trace
 
+import shellkit as sk
 from shellkit import (A, DOWN, FG, HOME, RUNNING, WK, board, check, h, shell, volume, z)
 import _nsvctest as n
 sys.modules["_nsvctest"] = n
@@ -47,6 +48,13 @@ URL = "https://tls.test:8443/paced/native-001"
 EXPECT_REQ = (b"GET /paced/native-001 HTTP/1.1\r\nHost: tls.test\r\n"
               b"User-Agent: ZenibaOS-P07\r\nAccept-Encoding: identity\r\n"
               b"Connection: close\r\n\r\n")
+
+# Harness-observed start events (wake) and cleanup additions. The start
+# wrapper is installed on the production module before the shell boots; it
+# counts every call of zeniba_netsvc.start in the whole scenario.
+START_SEQUENCE = []
+START_PHASE = ["boot"]
+_START_ORIG = None
 
 (P_ACCEPTED, P0_ACTIVE, P0_READY, P0_RESPONDED, P0_OFF, P0_LEN, P0_GETS, P0_REQLEN,
  P0_BROKEN, P0_RET, P1_GETS, P1_REQLEN, P1_ACTIVE) = range(13)
@@ -166,7 +174,8 @@ NAMES = ("ok", "clock", "link", "dns", "connect", "cert-chain", "cert-name", "ce
          "tls", "timeout", "protocol", "http", "truncated", "io", "cancelled", "stopped",
          "shutdown")
 EVENTS = []
-S = {"net": None, "t": None, "closed": False, "seq": 0, "status": None, "starts": 0}
+S = {"net": None, "t": None, "closed": False, "seq": 0, "status": None, "starts": 0,
+     "after_close": [], "errors": [], "end_ids": [], "double_end": 0}
 
 
 def start(ctx):
@@ -175,6 +184,15 @@ def start(ctx):
 
 
 def on_event(ctx, kind, arg):
+    if S["closed"]:
+        S["after_close"].append({"kind": "after_close", "event_kind": kind})
+        if kind == EV_READABLE:
+            try:
+                S["t"].readinto(bytearray(8))
+            except Exception as e:
+                S["errors"].append({"kind": "event_error", "event_kind": kind,
+                                    "error": str(e)})
+        return
     if kind == EV_NET:
         import zeniba_net
         EVENTS.append({"kind": "ev_net"})
@@ -186,12 +204,15 @@ def on_event(ctx, kind, arg):
     elif kind == EV_READABLE:
         if not S["closed"] and S["t"] is not None:
             EVENTS.append({"kind": "readable", "tid": arg})
-            S["closed"] = True
             S["t"].close()
+            S["closed"] = True
             EVENTS.append({"kind": "close", "tid": arg})
     elif kind == EV_END:
         code = (arg >> 16) & 0xFF
         tid = arg & 0xFFFF
+        if tid in S["end_ids"]:
+            S["double_end"] += 1
+        S["end_ids"].append(tid)
         EVENTS.append({"kind": "end", "code": NAMES[code], "tid": tid})
         S["seq"] += 1
         S["status"] = code
@@ -542,7 +563,46 @@ def summary_norm(summ):
     }
 
 
-def start_env(files, selection=("clock", "minutely"), peer=None, utc=None):
+def shell_observed_starts():
+    """Boot the shell like shellkit.shell(), wrapping Shell.start_network to
+    record every observed transition from no service to a started service in
+    the whole scenario."""
+    sk.boot(False)
+    z._clear()
+    board._reset()
+    import _nsvctest as ns
+    ns.set_ticks(0)
+    import zeniba_shell
+    zeniba_shell._ticks = z._ticks_ms
+    zeniba_shell._boot_buttons = lambda: 0
+    original = zeniba_shell.Shell.start_network
+
+    def observed_start_network(self):
+        before = self.svc
+        result = original(self)
+        if before is None and self.svc is not None:
+            START_SEQUENCE.append(START_PHASE[0])
+        return result
+
+    zeniba_shell.Shell.start_network = observed_start_network
+    log = sk.Log()
+    sh = zeniba_shell.Shell(log=log, console=log)
+    sh.boot()
+    sh.logged = log
+    return sh
+
+
+def native_cleanup():
+    c = n.cleanup()
+    return {
+        "open_handles": c[0],
+        "open_sockets": c[1],
+        "active_transfers": c[2],
+        "dns_pending": c[3],
+    }
+
+
+def start_env(files, selection=("clock", "minutely"), peer=None, utc=None, observe_starts=False):
     n.init()
     n.vm_start()
     if utc is not None:
@@ -550,7 +610,11 @@ def start_env(files, selection=("clock", "minutely"), peer=None, utc=None):
     n.set_dns_ip(b"\x0a\x00\x00\x64")
     if peer is not None:
         n.peer_start(*peer)
+    del START_SEQUENCE[:]
+    START_PHASE[0] = "boot"
     volume(files, selection=selection)
+    if observe_starts:
+        return shell_observed_starts()
     return shell()
 
 
@@ -601,9 +665,18 @@ def wait_link(sh, limit=3000, ssid=None):
 
 def observe_minutely(wmod, events):
     orig = wmod.on_event
-    st = {"done": False, "readable": False}
+    st = {"done": False, "readable": False, "closed": False}
+    aux = {"errors": [], "after_close": [], "double_end": 0, "end_ids": []}
 
     def wrapped(ctx, kind, arg):
+        if st["closed"]:
+            aux["after_close"].append({"kind": "after_close", "event_kind": kind})
+            try:
+                return orig(ctx, kind, arg)
+            except Exception as e:  # noqa: BLE001 - observed event error
+                aux["errors"].append({"kind": "event_error", "event_kind": kind,
+                                      "error": str(e)})
+                return None
         if kind == EV_NET:
             events.append({"kind": "ev_net"})
         elif kind == EV_READABLE:
@@ -613,9 +686,17 @@ def observe_minutely(wmod, events):
         elif kind == EV_END:
             code = (arg >> 16) & 0xFF
             tid = arg & 0xFFFF
+            if tid in aux["end_ids"]:
+                aux["double_end"] += 1
+            aux["end_ids"].append(tid)
             events.append({"kind": "end", "code": CODE_NAMES[code] if code < len(CODE_NAMES) else code,
                            "tid": tid})
-        r = orig(ctx, kind, arg)
+        try:
+            r = orig(ctx, kind, arg)
+        except Exception as e:  # noqa: BLE001 - observed event error
+            aux["errors"].append({"kind": "event_error", "event_kind": kind,
+                                  "error": str(e)})
+            r = None
         if kind == EV_NET and wmod.S.get("t") is not None:
             t = wmod.S["t"]
             events.append({"kind": "open", "tid": t.id, "deadline_ms": t.deadline_ms,
@@ -626,8 +707,11 @@ def observe_minutely(wmod, events):
                            "digest": wmod.LATEST["body_digest"]})
             events.append({"kind": "result", "status": wmod.LATEST["status"],
                            "latest_seq": wmod.LATEST["seq"]})
+        if kind == EV_END:
+            st["closed"] = True
         return r
     wmod.on_event = wrapped
+    return aux
 
 
 def watch_ends(wmod, ends):
@@ -681,7 +765,7 @@ def scenario_legacy(case, framing="length", chunk=100, pace=128):
     events = []
     if worker_started(sh):
         events.append({"kind": "start"})
-    observe_minutely(wmod, events)
+    aux = observe_minutely(wmod, events)
     done = run_until(sh, lambda: wmod.LATEST["seq"] >= 1, 12000)
     check(done, "transfer finished")
     st = peer_counts()
@@ -699,11 +783,16 @@ def scenario_legacy(case, framing="length", chunk=100, pace=128):
         result["server_terminal"] = term
     if st["p0_complete"]:
         result["server_sha256"] = n.peer_sha256()
+    cleanup = native_cleanup()
+    cleanup["double_end"] = aux["double_end"]
+    cleanup["event_errors"] = len(aux["errors"])
     trace = {
         "case": case,
         "events": events,
         "result": result,
-        "errors": [],
+        "errors": aux["errors"],
+        "after_close": aux["after_close"],
+        "cleanup": cleanup,
         "counters": {
             "worker_starts": len(wmod.STARTS),
             "peer_gets": st["gets"],
@@ -721,11 +810,14 @@ def scenario_legacy_refused():
     events = []
     if worker_started(sh):
         events.append({"kind": "start"})
-    observe_minutely(wmod, events)
+    aux = observe_minutely(wmod, events)
     done = run_until(sh, lambda: wmod.LATEST["seq"] >= 1, 8000)
     check(done, "refused transfer finished")
     st = peer_counts()
     status = wmod.LATEST["status"]
+    cleanup = native_cleanup()
+    cleanup["double_end"] = aux["double_end"]
+    cleanup["event_errors"] = len(aux["errors"])
     return {
         "case": "legacy_refused",
         "events": events,
@@ -736,7 +828,9 @@ def scenario_legacy_refused():
             "body_bytes": wmod.S["size"] if wmod.LATEST["seq"] else 0,
             "body_digest": wmod.LATEST["body_digest"],
         },
-        "errors": [],
+        "errors": aux["errors"],
+        "after_close": aux["after_close"],
+        "cleanup": cleanup,
         "counters": {
             "worker_starts": len(wmod.STARTS),
             "peer_gets": st["gets"],
@@ -771,11 +865,16 @@ def scenario_legacy_cancelled():
     }
     if st["p0_partial"]:
         counters["peer_partial"] = True
+    cleanup = native_cleanup()
+    cleanup["double_end"] = wmod.S["double_end"]
+    cleanup["event_errors"] = len(wmod.S["errors"])
     return {
         "case": "legacy_cancelled",
         "events": events,
         "result": result,
-        "errors": [],
+        "errors": list(wmod.S["errors"]),
+        "after_close": list(wmod.S["after_close"]),
+        "cleanup": cleanup,
         "counters": counters,
     }
 
@@ -819,7 +918,9 @@ def scenario_clock_sync():
         "events": events,
         "result": {"status": res[0] if res else None, "detail": res[1] if res else None,
                    "utc": q.utc(), "rtt_ms": q.rtt_ms},
-        "errors": [],
+        "errors": [e for e in events if e.get("kind") == "error"],
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": native_cleanup(),
         "counters": {"requests_sent": nt[0],
                      "time_ended_ok": 1 if res == (0, 0) else 0},
     }
@@ -872,7 +973,9 @@ def scenario_time_beside_transfer():
             "utc": time_utc,
             "rtt_ms": time_rtt,
         },
-        "errors": [],
+        "errors": [e for e in events if e.get("kind") == "error"],
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": native_cleanup(),
         "counters": {
             "peer_accepted": st["accepted"],
             "peer_gets": st["gets"],
@@ -931,7 +1034,9 @@ def scenario_owner_stop():
             "stale_posts": n.legacy()[L_STALE],
             "transfer_forgotten": forgotten,
         },
-        "errors": [],
+        "errors": [e for e in events if e.get("kind") == "error"],
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": native_cleanup(),
         "counters": {
             "ended_stopped": ended_stopped,
             "ended_other": ended_other,
@@ -985,7 +1090,9 @@ def scenario_home():
             "port_up": port_up,
             "active": n.runtime()[5],
         },
-        "errors": [],
+        "errors": [e for e in events if e.get("kind") == "error"],
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": native_cleanup(),
         "counters": {
             "ended_ok": ended_ok,
             "ended_other": ended_other,
@@ -1044,7 +1151,9 @@ def scenario_sleep():
             "net_note": sh.net_note,
             "transfer_forgotten": forgotten,
         },
-        "errors": [],
+        "errors": [e for e in events if e.get("kind") == "error"],
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": native_cleanup(),
         "counters": {
             "ended_stopped": ended_stopped,
             "ended_other": ended_other,
@@ -1122,7 +1231,9 @@ def scenario_handover_queue():
             "next_gen_delivered": got2,
             "injected": installed_final,
         },
-        "errors": [],
+        "errors": [e for e in events if e.get("kind") == "error"],
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": {"installed_facades": hs_end[H_INSTALLED]},
         "counters": {
             "posts": attempts,
             "refused": hs_end[H_POST_FULL],
@@ -1171,7 +1282,10 @@ def scenario_trial_failed():
             "selection_kept": st["selected"] == SSID_A,
             "file_unchanged": file_after == file_before,
         },
-        "errors": [],
+        "errors": [e for e in events if e.get("kind") == "error"],
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": {"active_transfers": st["transfers"],
+                    "harness_failures": len(h.failures)},
         "counters": {"joins": joins, "retries": max(0, joins - 1),
                      "interrupted": r["interrupted"], "transfers": st["transfers"]},
     }
@@ -1221,7 +1335,9 @@ def scenario_usb():
             "selection_kept": summ["selected"] == SSID_A,
             "bytes_unchanged": after == stored,
         },
-        "errors": [],
+        "errors": [e for e in events if e.get("kind") == "error"],
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": {"harness_failures": len(h.failures)},
         "counters": {
             "refused": refused.count(19),
             "flash_writes_release": w1 - w0,
@@ -1233,7 +1349,7 @@ def scenario_usb():
 
 def scenario_wake():
     files = make_files(extra=net_app(url=None, name="Net"), minutely=False, wifi=WIFI_A)
-    sh = start_env(files, ("clock", "net"), None)
+    sh = start_env(files, ("clock", "net"), None, observe_starts=True)
     ok = wait_link(sh)
     check(ok, "network up")
     for _ in range(100):
@@ -1246,12 +1362,13 @@ def scenario_wake():
     boot_link = sh.zn.LINK_NAMES[sh.svc.link] if sh.svc is not None else "none"
     old_svc = sh.svc
     events = [{"kind": "boot", "link": boot_link}]
+    START_PHASE[0] = "quiesce"
     quiet_ok = sh.quiesce()
     stats_q = n.stats()
     active_after_quiesce = sh.svc is not None
     events.append({"kind": "quiesce", "ok": quiet_ok})
+    START_PHASE[0] = "wake"
     started = sh.start_defaults()
-    stats_w = n.stats()
     events.append({"kind": "wake", "started": started})
     ok = wait_link(sh)
     check(ok, "link returned after wake")
@@ -1265,9 +1382,10 @@ def scenario_wake():
     check(got_net, "new worker got EV_NET after wake")
     link_name = sh.zn.LINK_NAMES[sh.svc.link] if sh.svc is not None else "none"
     new_svc = sh.svc
+    events = events + [{"kind": "link_up", "link": link_name}]
     return {
         "case": "wake",
-        "events": events + [{"kind": "link_up", "link": link_name}],
+        "events": events,
         "result": {
             "quiesce_ok": quiet_ok,
             "started": started,
@@ -1275,11 +1393,16 @@ def scenario_wake():
             "worker_running": z.phase(WK) == RUNNING,
             "link": bool(sh.svc is not None and sh.svc.link == LINK_UP),
         },
-        "errors": [],
+        "errors": [line for line in sh.logged.lines
+                   if "error" in line.lower() or "fail" in line.lower()],
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": native_cleanup(),
         "counters": {
-            "starts_after_quiesce": stats_q[1],
+            "start_sequence": list(START_SEQUENCE),
+            "starts_total": len(START_SEQUENCE),
+            "starts_before_quiesce": sum(1 for p in START_SEQUENCE if p == "boot"),
+            "starts_at_wake": sum(1 for p in START_SEQUENCE if p == "wake"),
             "shutdowns_after_quiesce": stats_q[2],
-            "starts_after_wake": stats_w[1],
             "driver_joins": n.driver()[0],
             "boot_ev_net": boot_ev_net,
             "active_after_quiesce": active_after_quiesce,
@@ -1378,6 +1501,10 @@ def scenario_reconnect():
     after_res = worker2.S["after_res"] if worker2 is not None else None
     after_code = CODE_NAMES[after_res[0]] if after_res and after_res[0] < len(CODE_NAMES) else None
     stale = worker2.S["foreign"] if worker2 is not None else 0
+    dup_ends = max(0, len(fg_ends) - 1) + max(0, len(worker_ends) - 1)
+    cc = native_cleanup()
+    released = (cc["open_handles"] == 0 and cc["open_sockets"] == 0
+                and cc["dns_pending"] == 0 and cc["active_transfers"] == 0)
     return {
         "case": "reconnect",
         "events": events,
@@ -1387,7 +1514,13 @@ def scenario_reconnect():
             "after": after_code,
             "network": current_network(),
         },
-        "errors": [],
+        "errors": [e for e in events if e.get("kind") == "error"],
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": {
+            "no_socket_open": cc["open_sockets"] == 0,
+            "no_double_end": dup_ends == 0,
+            "every_handle_socket_dns_released": released,
+        },
         "counters": {
             "interrupted": applied[1],
             "foreground_ends": len(fg_ends),
@@ -1475,6 +1608,10 @@ def scenario_save_during_download():
     end_idx = next(i for i, e in enumerate(events) if e.get("kind") == "end")
     link_ok = (end is not None and end.get("code") == "ok"
                and worker is not None and end.get("detail") == worker.S["size"])
+    cc = native_cleanup()
+    released = (cc["open_handles"] == 0 and cc["open_sockets"] == 0
+                and cc["dns_pending"] == 0 and cc["active_transfers"] == 0)
+    dup_ends = max(0, len(end_events) - 1)
     return {
         "case": "save_during_download",
         "events": events,
@@ -1488,7 +1625,13 @@ def scenario_save_during_download():
             "transfer_ok": link_ok,
             "server_a_single_complete": requests == 1 and other == 0 and st["p0_complete"],
         },
-        "errors": [],
+        "errors": [e for e in events if e.get("kind") == "error"],
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": {
+            "no_socket_open": cc["open_sockets"] == 0,
+            "no_double_end": dup_ends == 0,
+            "every_handle_socket_dns_released": released,
+        },
         "counters": {
             "flash_ops": save_info["flash_ops"],
             "requests": requests,
@@ -1508,16 +1651,19 @@ def scenario_two_transfer():
     check(done, "both transfers ended")
     st = peer_counts()
     ends = wmod.S["ends"]
+    events = [{"kind": "open", "count": wmod.S["opens"]},
+              {"kind": "end", "count": len(ends)}]
     return {
         "case": "two_transfer",
-        "events": [{"kind": "open", "count": wmod.S["opens"]},
-                   {"kind": "end", "count": len(ends)}],
+        "events": events,
         "result": {
             "both_ok": all(e[1] == 0 and e[2][0] == 0 for e in ends),
             "digests": ["%08x" % wmod.S["dig"][0], "%08x" % wmod.S["dig"][1]],
             "sizes": [wmod.S["size"][0], wmod.S["size"][1]],
         },
-        "errors": [],
+        "errors": [e for e in events if e.get("kind") == "error"],
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": native_cleanup(),
         "counters": {
             "peer_accepted": st["accepted"],
             "peer_gets": st["gets"],
@@ -1547,7 +1693,7 @@ def scenario_tls(case):
     events = []
     if worker_started(sh):
         events.append({"kind": "start"})
-    observe_minutely(wmod, events)
+    aux = observe_minutely(wmod, events)
     done = run_until(sh, lambda: wmod.LATEST["seq"] >= 1, 10000)
     check(done, "transfer ended fail-closed")
     st = peer_counts()
@@ -1562,7 +1708,9 @@ def scenario_tls(case):
             "latest_seq": wmod.LATEST["seq"],
             "body_bytes": wmod.S["size"] if wmod.LATEST["seq"] else 0,
         },
-        "errors": [code],
+        "errors": [code] + list(aux["errors"]),
+        "after_close": list(aux["after_close"]),
+        "cleanup": native_cleanup(),
         "counters": {
             "peer_accepted": st["accepted"],
             "peer_gets": st["gets"],
@@ -1620,7 +1768,9 @@ def scenario_settings_mutants():
             "replace_state": rep["state"],
             "replace_selected": rep["selected"],
         },
-        "errors": [],
+        "errors": list(h.failures),
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": {"harness_failures": len(h.failures)},
         "counters": {"networks_after_replace": len(rep["networks"])},
         "persisted": persisted(sh),
     }

@@ -61,6 +61,28 @@ def trace_line(text):
     raise ValueError("no TRACE line in output: " + text[-1000:])
 
 
+ERROR_KINDS = ("open_error", "event_error", "pump_timeout", "error")
+
+
+def scan_aux(raw):
+    """Return the observed error and after-close events of a V1 trace.
+
+    N01 and the parity V1 scripts record these explicitly; the N02 scripts
+    that do not produce them still return an observed empty list from their
+    own event stream rather than writing an error field by hand.
+    """
+    events = raw.get("events", [])
+    errors = list(raw["errors"]) if raw.get("errors") else \
+        [e for e in events if e.get("kind") in ERROR_KINDS]
+    after_close = list(raw["after_close"]) if "after_close" in raw else \
+        [e for e in events if e.get("kind") == "after_close"]
+    return errors, after_close
+
+
+def harness_failures(output):
+    return sum(1 for line in output.splitlines() if line.startswith("FAIL "))
+
+
 # ---- N01 legacy replay -----------------------------------------------------
 
 def trace_legacy():
@@ -69,8 +91,12 @@ def trace_legacy():
     for tr in doc["scenarios"]:
         case = "legacy_" + tr["case"]
         events = []
+        errors = []
+        after_close = []
         for e in tr["events"]:
             if e.get("side") == "server":
+                if e.get("kind") in ("error", "tls_error", "failed"):
+                    errors.append(dict(e))
                 continue
             kind = e["kind"]
             if kind in ("start", "ev_net"):
@@ -87,6 +113,12 @@ def trace_legacy():
             elif kind == "result":
                 events.append({"kind": "result", "status": e["status"],
                                "latest_seq": e["latest_seq"]})
+            elif kind in ERROR_KINDS:
+                errors.append(dict(e))
+            elif kind == "after_close":
+                after_close.append(dict(e))
+            else:
+                raise SystemExit("unmapped N01 event kind: %r" % (kind,))
         counters = {
             "worker_starts": tr["counters"]["worker"]["starts"],
             "peer_gets": tr["counters"]["server"]["request_count"],
@@ -95,25 +127,42 @@ def trace_legacy():
                        and e["kind"] in ("complete", "aborted")]
         if server_term and "partial" in server_term[-1]:
             counters["peer_partial"] = server_term[-1]["partial"]
+        svc = tr["counters"]["service"]
+        dispatch = tr["counters"]["dispatch"]
+        cleanup = {
+            "open_handles": svc["opened"] - sum(svc["ended"].values()),
+            "open_sockets": svc["sockets_open_final"],
+            "active_transfers": svc["active_final"],
+            "dns_pending": svc["dns_pending_final"],
+            "double_end": svc["double_end"],
+            "event_errors": dispatch["event_errors"],
+        }
         out[case] = {
             "case": case,
             "events": events,
             "result": dict(tr["result"]),
-            "errors": [],
+            "errors": errors,
+            "after_close": after_close,
+            "cleanup": cleanup,
             "counters": counters,
         }
     return out
 
-
 # ---- N02 scripted traces ---------------------------------------------------
 
+def observed_script(scenario, script, *args):
+    return last_json(run_py(HERE / "v1_observe.py", scenario, script, *args))
+
+
 def trace_clock_sync():
-    raw = last_json(run_py(SYSTEM / "clock_sync.py"))
+    raw = observed_script("clock_sync", SYSTEM / "clock_sync.py")
     return {
         "case": "clock_sync",
         "events": raw["events"],
         "result": raw["result"],
-        "errors": [],
+        "errors": raw["errors"],
+        "after_close": raw["after_close"],
+        "cleanup": raw["cleanup"],
         "counters": {
             "requests_sent": raw["counters"]["requests_sent"],
             "time_ended_ok": raw["counters"]["time_ended_ok"],
@@ -122,35 +171,34 @@ def trace_clock_sync():
 
 
 def trace_handover_queue():
-    raw = last_json(run_py(SYSTEM / "handover_queue.py"))
-    # The attach event is the V1 fixture's own step-hook setup, not a
-    # handover action; both sides start their normalized events at queue_full.
-    events = [e for e in raw["events"] if e["kind"] != "attach"]
+    raw = observed_script("handover_queue", SYSTEM / "handover_queue.py")
     return {
         "case": "handover_queue",
-        "events": events,
+        "events": raw["events"],
         "result": raw["result"],
-        "errors": [],
+        "errors": raw["errors"],
+        "after_close": raw["after_close"],
+        "cleanup": raw["cleanup"],
         "counters": raw["counters"],
     }
 
 
 def trace_owner_stop():
-    raw = last_json(run_py(SYSTEM / "owner_stop.py"))
+    raw = observed_script("owner_stop", SYSTEM / "owner_stop.py")
     return {
         "case": "owner_stop",
         "events": raw["events"],
         "result": raw["result"],
-        "errors": [],
+        "errors": raw["errors"],
+        "after_close": raw["after_close"],
+        "cleanup": raw["cleanup"],
         "counters": {k: raw["counters"][k] for k in
                      ("ended_stopped", "ended_other", "double_end")},
     }
 
 
 def trace_home():
-    raw = last_json(run_py(SYSTEM / "home.py"))
-    # Parse the link notes the V1 shell double observed; keep only its
-    # deterministic fields (the raw fixture has no timestamp).
+    raw = observed_script("home", SYSTEM / "home.py")
     counters = {k: raw["counters"][k] for k in
                 ("ended_ok", "ended_other", "double_end", "link_notes")}
     return {
@@ -158,18 +206,22 @@ def trace_home():
         "events": raw["events"],
         "home": raw["home"],
         "result": raw["result"],
-        "errors": [],
+        "errors": raw["errors"],
+        "after_close": raw["after_close"],
+        "cleanup": raw["cleanup"],
         "counters": counters,
     }
 
 
 def trace_sleep():
-    raw = last_json(run_py(SYSTEM / "sleep.py"))
+    raw = observed_script("sleep", SYSTEM / "sleep.py")
     return {
         "case": "sleep",
         "events": raw["events"],
         "result": raw["result"],
-        "errors": [],
+        "errors": raw["errors"],
+        "after_close": raw["after_close"],
+        "cleanup": raw["cleanup"],
         "counters": {
             "ended_stopped": raw["counters"]["ended_stopped"],
             "ended_other": raw["counters"]["ended_other"],
@@ -185,14 +237,19 @@ def trace_trial_failed(netcfg_up):
     from fat_fixture import run_fixture
     out = run_fixture(netcfg_up, str(SYSTEM / "trial_failed.py"), timeout=600)
     raw = trace_line(out)
-    tr = {
+    errors, after_close = scan_aux(raw)
+    return {
         "case": "trial_failed",
         "events": raw["events"],
         "result": raw["result"],
-        "errors": [],
+        "errors": errors,
+        "after_close": after_close,
+        "cleanup": {
+            "active_transfers": raw["counters"]["transfers"],
+            "harness_failures": harness_failures(out),
+        },
         "counters": raw["counters"],
     }
-    return tr
 
 
 def trace_usb(netcfg_up):
@@ -200,36 +257,40 @@ def trace_usb(netcfg_up):
     from fat_fixture import run_fixture
     out = run_fixture(netcfg_up, str(SYSTEM / "usb.py"), timeout=600)
     raw = trace_line(out)
+    errors, after_close = scan_aux(raw)
     return {
         "case": "usb",
         "events": raw["events"],
         "result": raw["result"],
-        "errors": [],
+        "errors": errors,
+        "after_close": after_close,
+        "cleanup": {"harness_failures": harness_failures(out)},
         "counters": raw["counters"],
     }
 
 
 def trace_log_scripts(log):
-    raw_r = last_json(run_py(SYSTEM / "reconnect.py", log))
+    raw_r = observed_script("reconnect", SYSTEM / "reconnect.py", log)
     reconnect = {
         "case": "reconnect",
         "events": raw_r["events"],
         "result": raw_r["result"],
-        "errors": [],
+        "errors": raw_r["errors"],
+        "after_close": raw_r["after_close"],
+        "cleanup": raw_r["cleanup"],
         "counters": raw_r["counters"],
     }
-    raw_s = last_json(run_py(SYSTEM / "save_during_download.py", log))
+    raw_s = observed_script("save_during_download", SYSTEM / "save_during_download.py", log)
     save = {
         "case": "save_during_download",
         "events": raw_s["events"],
         "result": raw_s["result"],
-        "errors": [],
+        "errors": raw_s["errors"],
+        "after_close": raw_s["after_close"],
+        "cleanup": raw_s["cleanup"],
         "counters": raw_s["counters"],
     }
     return reconnect, save
-
-
-# ---- V1 extra scenarios ----------------------------------------------------
 
 def stage_netcfg(work):
     src = work / "netcfg-src"

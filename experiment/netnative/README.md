@@ -66,7 +66,7 @@ and TLS transfers on the badge still need hardware evidence.
 | `nix build .#checks.x86_64-linux.netnative-service-restart-tests` | The production service, modznet and Rust station machine on the host with stubbed leaves: a stop and start in one VM publishes a strictly newer interface epoch and sequence, and a mutant seeded at 1, 1 fails. |
 | `nix build .#checks.x86_64-linux.netnative-service-host-tests` | The production `zeniba_netsvc` service on the pinned unix port with the real station rules, Settings binding, resolver, lwIP core and Mbed TLS; only board I/O is faked. Attaches a RAM FAT test volume with `/system/wifi.json` and the test CA, joins the saved network, gets a DHCP lease, resolves `tls.test` through the production resolver, polls the published link to up and shuts down cleanly: one start, one shutdown, no live TLS/TCP, ASan and UBSan. |
 | `nix build .#checks.x86_64-linux.netnative-service-workflow` | The N45 patched shell drives the production `zeniba_netsvc` service end to end: real Clock and Minutely on a RAM FAT volume with `/system/wifi.json` and the test CA, Minutely started before networking, `EV_NET` delivered once via the production handover before any IP address, association, DHCP and DNS, a paced verified-TLS peer serving the 65,536-byte fixture body while the foreground changes through Home and the launcher, one GET with the exact request bytes, one status-0 terminal result with digest `f98e28a6`, no second GET within the 60 s period, unchanged worker generation, clean shutdown with no live TLS/TCP/transfer, and the V1 Python modules absent. Mutants disabling native transfer polling or worker handover in `step()` rebuild the port and must fail at the paced response/GET and handover `EV_NET` checks respectively. ASan and UBSan. |
-| `nix build .#checks.x86_64-linux.netnative-parity` | The same N45 production-service path and port, one build, through 20 parity scenarios compared field by field with V1 traces regenerated in the check by actually running V1: N01 good/chunked/refused/cancelled; N02 clock sync, owner stop, Home, Sleep, full handover queue, failed trial, USB release/remount, explicit reconnect under two live transfers and save during download; plus V1 runs for Settings mutants, wake, a time query beside a real 64 KiB transfer, two concurrent transfers and fail-closed TLS on unset clock, wrong name and untrusted certificate. Every difference fails unless it is in the expected-differences table below. One mutant edits a regenerated V1 trace value and must fail the comparison; another duplicates `EV_END` in `zeniba_net_service.c` and must fail as `/events/`. ASan and UBSan. |
+| `nix build .#checks.x86_64-linux.netnative-parity` | The same N45 production-service path and port, one build, through 20 parity scenarios compared field by field with V1 traces regenerated in the check by actually running V1: N01 good/chunked/refused/cancelled; N02 clock sync, owner stop, Home, Sleep, full handover queue, failed trial, USB release/remount, explicit reconnect under two live transfers and save during download; plus V1 runs for Settings mutants, wake, a time query beside a real 64 KiB transfer, two concurrent transfers and fail-closed TLS on unset clock, wrong name and untrusted certificate. Every difference fails unless it is in the expected-differences table below with those exact values. Five mutants must fail for their intended reason: an edited V1 trace value, duplicate `EV_END`, a handover that retries twice, a stale `EV_READABLE` after close and a double service start at wake. ASan and UBSan. |
 | `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
 | `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, the N01 and N02 replays of V1 traces pass, and each mutant fails as expected. |
@@ -601,7 +601,10 @@ written by hand and no V1 fixture is committed:
   service, facade, Minutely worker and P06 fixture).
 * N02 system traces: `experiment/netnative/test/system/*.py` (real V1
   modules, the scripted V1 network-service and shell harnesses, and the S06
-  FAT harness on the netcfg unix port for the trial and USB traces).
+  FAT harness on the netcfg unix port for the trial and USB traces). The
+  CPython N02 scripts run unchanged through `test/parity/v1_observe.py`,
+  which calls their own `main()` (assertions included) and appends the
+  observations of the live V1 `Service` instances they created.
 * Reconnect and save during download read the log of the real S06
   `wifi_network.py` fixture, run by the existing
   `experiment/netconfig/test/run.py` harness on the V1 netcfg unix port.
@@ -622,14 +625,44 @@ The native trace reads only what the native run observed: worker event
 listeners, `_nsvctest` counters, peer state and server SHA, persisted files,
 shell logs and link snapshots. V1 harness-only fake-port internals (for
 example `close_calls` and `sockets_open`) are not part of the normalized
-schema; the schema records ordered events, results, errors, request counts
-and persisted state.
+schema; the schema records ordered events, results, errors, events delivered
+after close, resource cleanup, request counts and persisted state.
+
+### Error, post-close and cleanup observations
+
+Every trace records the events observed after close/cancel and the resource
+cleanup observed at the end of the scenario:
+
+* `errors`: on V1, the N01 raw `open_error`/`event_error`/`pump_timeout`
+  events (unknown N01 events fail instead of being dropped) and the N02/extra
+  error list or worker failures; on native, exceptions/errors observed by the
+  worker observers (including an event delivered to the closed cancel worker)
+  or the TLS fail-closed code.
+* `after_close`: on V1, the N01 `after_close` raw events (and the tracking
+  hooks in the extra V1 scripts); on native, the events the workers actually
+  received after closing or cancelling, including any stale `EV_READABLE` or
+  `EV_END`.
+* `cleanup`: on V1, the live `Service`/port observations from the raw trace
+  or the tracked `Service` instances (`open_handles`, `open_sockets`,
+  `active_transfers`, `dns_pending`; N01 also `double_end` and
+  `event_errors`). The log-derived reconnect and save traces report the V1
+  fixture's own cleanup assertion lines (`no_socket_open`, `no_double_end`,
+  `every_handle_socket_dns_released`); the native side evaluates the same
+  predicates from its observed counters and duplicate-end count. On native,
+  `_nsvctest.cleanup()` observes open operation handles from
+  `zo_count(0)+zo_count(1)`, open client TCP sockets (peer listener/accepted
+  sockets and time-wait excluded), live transfers from
+  `znx_xfer_live_count()`, and pending service DNS operations by probing both
+  service slots' `zns_dns_poll()` state. Trial, USB and Settings report the
+  observed harness failure count (and trial's observed transfer count), as
+  those S06 fixtures have no V1 network Service to clean up.
 
 ### Normalized fields
 
-These are the only normalized fields, applied identically to both sides:
+These are the only normalized things, applied identically to both sides:
 `normalize.py` is imported and called by both `test_parity.py` and
-`v1_run.py` before traces are written.
+`v1_run.py` before traces are written. No error, after-close event, cleanup
+counter, resolved address or cookie value is rewritten.
 
 * Transfer ids (`tid`, and the first element of `result.ends` entries):
   remapped in first-seen order to 1..n within each scenario trace, because
@@ -637,15 +670,16 @@ These are the only normalized fields, applied identically to both sides:
   fresh service per scenario.
 * The two concurrent reconnect `first_bytes` events: sorted by `peer`
   label, because either transfer may observe its first bytes first.
-* SNTP request peer IPv4 (`events[1].peer[0]`): recorded as
-  `"resolved-ip"`; the V1 scripted DNS answers 10.0.0.2 while the native
-  single-stack wire uses its leased address 10.0.0.100. The port is kept
-  (123). Both sides validate the 48-byte SNTP request, its first 40 bytes
-  and a nonzero 8-byte cookie; the random cookie value is not compared.
+* The N02 `handover_queue` script emits an initial `attach` event for its own
+  test step hook; it is fixture setup, not a handover action, so both
+  normalized traces start at `queue_full`.
 
-The N02 `handover_queue` script emits an initial `attach` event for its own
-test step hook; it is fixture setup, not a handover action, so both
-normalized traces start at `queue_full`.
+The SNTP cookie is random and is not written into either trace: both sides
+validate the full 48-byte request, its first 40 bytes and a nonzero 8-byte
+cookie in `well_formed`. The resolved peer IPv4 IS compared: V1 sends to
+10.0.0.2 from the scripted DNS and the native single-stack wire sends to
+10.0.0.100 from its DHCP/DNS fixture, which is the exact expected difference
+below, not a normalization.
 
 Scenarios: `legacy_good`, `legacy_chunked`, `legacy_refused`,
 `legacy_cancelled`, `clock_sync`, `time_beside_transfer`, `owner_stop`,
@@ -657,23 +691,36 @@ reconnect; the transfer finishes on the old association), `two_transfer`,
 
 ### Expected differences from V1
 
-Every other difference fails the check. The paths are the JSON pointers
-reported by `test/parity/compare.py`; its `EXPECTED_DIFFS` table must match
-this table, and a listed difference that disappears also fails so the table
-cannot go stale.
+Every other difference fails the check. Each row is an exact
+`(scenario, path, V1 value, native value)` tuple in `EXPECTED_DIFFS` of
+`test/parity/compare.py`; a different value at a listed path fails too, and
+a listed difference that disappears fails as stale. The Nix check greps the
+exact `(V1=..., native=...)` note lines, not just the paths.
 
 | Scenario / path | V1 trace | Native trace | Reason |
 | --- | --- | --- | --- |
+| `clock_sync` `/events/1/peer/0` | `"10.0.0.2"` | `"10.0.0.100"` | Fixture DNS topology: the V1 scripted `QueryTests` DNS answers its fixed 10.0.0.2, while the native single-stack wire resolves through its DHCP/DNS fixture to its leased 10.0.0.100. Port 123 and the full request bytes are compared; a wrong resolver answer is a failure. |
 | `handover_queue` `/events/2/posts` | `1` | `2` | N44 intentional fix over the V1 known gap: the native handover installs the facade, keeps it in the `INSTALLED` stage when the worker's queue is full, and retries `EV_NET` on the next step; V1 marked the generation handed over and never retried, so the drained generation stayed without `EV_NET`. The drain step therefore observes the refused attempt plus the retry on the native side. |
 | `handover_queue` `/result/posts_same_generation` | `1` | `2` | Same fix: V1 made one refused post attempt for generation 1; the native handover makes the refused attempt and then one accepted retry. |
 | `handover_queue` `/counters/posts` | `2` | `3` | Same fix: total `EV_NET` attempts (one refused and one accepted for generation 1, one accepted for generation 2). |
 | `handover_queue` `/counters/accepted` | `1` | `2` | Same fix: accepted `EV_NET` posts (generation 1 after the retry and generation 2). |
 
-The check also proves the comparison itself. First it edits one regenerated
-V1 value (`legacy_good.result.status` from 0 to 7) and requires the
-comparison to fail at `/result/status`, so a hand-edited fixture or a
-changed field cannot pass. Then it plants a mutant of
-`zeniba_net_service.c` in a writable copy: `zns_notify()` duplicates every
-`EV_END` notification, and the `legacy_good` comparison must fail with an
-undocumented difference at `/events/`. Every scenario is compared, so a
-changed result, an extra request or a changed persisted record also fails.
+The check proves the comparison and the observations with five mutants:
+
+1. Edit one regenerated V1 value (`legacy_good.result.status` 0 to 7):
+   fails at `/result/status`.
+2. `zns_notify()` in `zeniba_net_service.c` duplicates every `EV_END`:
+   `legacy_good` fails because the extra delivery arrives after close, in
+   `/after_close/`.
+3. The handover retries `EV_NET` a second time after the queue drains:
+   `handover_queue` fails on the pinned expected-difference values at
+   `/counters/accepted` (`expected V1=1 native=2, got V1=1 native=3`),
+   proving paths alone would not pass.
+4. `transfer_close()` in `zeniba_net_legacy.c` delivers one stale
+   `EV_READABLE` after close: `legacy_cancelled` fails in `/after_close/`.
+5. The staged native shell starts the service twice at wake: the cumulative
+   observed `start_sequence` (`boot`, `wake`, `wake`) fails at
+   `/counters/start_sequence/len` (V1 2, native 3).
+
+Every scenario is compared, so a changed result, an extra request, a leaked
+resource or a changed persisted record also fails.

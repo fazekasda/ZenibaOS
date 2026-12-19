@@ -12,13 +12,19 @@ import json
 import sys
 from pathlib import Path
 
-# case -> JSON pointer -> reason (the table row in experiment/netnative/README.md).
+# case -> JSON pointer -> (expected V1 value, expected native value, reason).
+# The reason names the row in the expected-differences table of
+# experiment/netnative/README.md. A different value at a listed path is a
+# failure; only these exact values are expected.
 EXPECTED_DIFFS = {
     "handover_queue": {
-        "/events/2/posts": "handover-retry",
-        "/result/posts_same_generation": "handover-retry",
-        "/counters/posts": "handover-retry",
-        "/counters/accepted": "handover-retry",
+        "/events/2/posts": (1, 2, "handover-retry"),
+        "/result/posts_same_generation": (1, 2, "handover-retry"),
+        "/counters/posts": (2, 3, "handover-retry"),
+        "/counters/accepted": (1, 2, "handover-retry"),
+    },
+    "clock_sync": {
+        "/events/1/peer/0": ("10.0.0.2", "10.0.0.100", "fixture-dns"),
     },
 }
 
@@ -99,9 +105,18 @@ def main():
                 failures += 1
                 bad = True
             else:
-                print("note expected difference %s %s (%s): V1=%r native=%r"
-                      % (case, path, expect[path], a, b))
-        for path, reason in sorted(expect.items()):
+                ev1, enat, reason = expect[path]
+                if (type(a) is not type(ev1) or a != ev1 or
+                        type(b) is not type(enat) or b != enat):
+                    print("FAIL compare %s: expected-difference values changed at %s (%s): "
+                          "expected V1=%r native=%r, got V1=%r native=%r"
+                          % (case, path, reason, ev1, enat, a, b))
+                    failures += 1
+                    bad = True
+                else:
+                    print("note expected difference %s %s (%s): V1=%r native=%r"
+                          % (case, path, reason, a, b))
+        for path, (_ev1, _enat, reason) in sorted(expect.items()):
             if path not in by_path:
                 # An expected difference that is gone makes the table stale.
                 print("FAIL compare %s: documented difference at %s (%s) no longer occurs"

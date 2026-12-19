@@ -126,12 +126,22 @@ grep -q '^FAIL compare legacy_good: undocumented difference at /result/status' "
 echo "ok parity mutant caught by: v1 trace edit"
 
 # Mutant 2 (native side): duplicate every EV_END notification in the
-# production service. The comparison must catch the extra terminal event as
-# an undocumented difference, without a sanitizer or build error.
+# production service. The comparison must catch the extra terminal delivery
+# (it arrives after close, so it is recorded in after_close) without a
+# sanitizer or build error.
 service="$root/firmware/runtime/zeniba_net_service.c"
 cp "$service" "$work/zeniba_net_service.c.orig"
+handover="$root/firmware/runtime/zeniba_net_handover.c"
+cp "$handover" "$work/zeniba_net_handover.c.orig"
+legacy="$root/firmware/runtime/zeniba_net_legacy.c"
+cp "$legacy" "$work/zeniba_net_legacy.c.orig"
+staged_shell="$work/src/zeniba_shell.py"
+cp "$staged_shell" "$work/zeniba_shell.py.orig"
 restore() {
   cp "$work/zeniba_net_service.c.orig" "$service"
+  cp "$work/zeniba_net_handover.c.orig" "$handover"
+  cp "$work/zeniba_net_legacy.c.orig" "$legacy"
+  cp "$work/zeniba_shell.py.orig" "$staged_shell"
 }
 trap restore EXIT
 python3 - "$service" <<'PYEOF'
@@ -158,10 +168,124 @@ run_case legacy_good "$mutant" "$mutant/legacy_good.log" >/dev/null
 cmp_rc=0
 python3 -I "$here/compare.py" --v1 "$v1" --native "$mutant" --only legacy_good \
   > "$work/mutant-compare.log" 2>&1 || cmp_rc=$?
-restore
+cp "$work/zeniba_net_service.c.orig" "$service"
 cat "$work/mutant-compare.log"
 [ "$cmp_rc" -ne 0 ]
-grep -q '^FAIL compare legacy_good: undocumented difference at /events/' "$work/mutant-compare.log"
+grep -q '^FAIL compare legacy_good: undocumented difference at /after_close/' "$work/mutant-compare.log"
 ! grep -qE 'AddressSanitizer|runtime error:' "$work/mutant-traces/legacy_good.log"
 echo "ok parity mutant caught by: legacy_good"
+
+# Mutant 3 (native side): after the queue drains, the handover succeeds
+# but retries EV_NET a second time (a double retry). The exact (V1, native)
+# expected-difference values must reject the changed accepted/post counts.
+python3 - "$handover" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = """        if (rc == ZNLG_POST_OK) {
+            st.stage = STAGE_DONE;
+            stats.posts++;
+        } else if (rc == ZNLG_POST_FULL) {"""
+new = """        if (rc == ZNLG_POST_OK) {
+            st.stage = STAGE_DONE;
+            stats.posts++;
+            if (gen == 1 && znlg_port_post(ZNH_SLOT, gen, ZNLG_EV_NET, 0) == ZNLG_POST_OK) {
+                stats.posts++;
+            }
+        } else if (rc == ZNLG_POST_FULL) {"""
+if s.count(old) != 1:
+    raise SystemExit("handover mutant pattern found %d times" % s.count(old))
+open(p, "w").write(s.replace(old, new))
+PYEOF
+JOBS="$jobs" bash "$workflow/run.sh" "$root" "$mpy" "$lwip" "$cyw43" "$mbed" \
+  "$work" rebuild > "$work/mutant-handover-build.log" 2>&1 || { cat "$work/mutant-handover-build.log"; exit 1; }
+grep -qx 'ok   unix port rebuilt' "$work/mutant-handover-build.log"
+mutant="$work/mutant-handover-traces"
+rm -rf "$mutant"
+mkdir -p "$mutant"
+run_case handover_queue "$mutant" "$mutant/handover_queue.log" >/dev/null
+cmp_rc=0
+python3 -I "$here/compare.py" --v1 "$v1" --native "$mutant" --only handover_queue \
+  > "$work/mutant-handover-compare.log" 2>&1 || cmp_rc=$?
+cp "$work/zeniba_net_handover.c.orig" "$handover"
+cat "$work/mutant-handover-compare.log"
+[ "$cmp_rc" -ne 0 ]
+grep -q '^FAIL compare handover_queue: expected-difference values changed at /counters/accepted (handover-retry): expected V1=1 native=2, got V1=1 native=3' "$work/mutant-handover-compare.log"
+! grep -qE 'AddressSanitizer|runtime error:' "$work/mutant-handover-traces/handover_queue.log"
+echo "ok parity mutant caught by: handover retry twice"
+
+# Mutant 4 (native side): close() delivers one stale EV_READABLE after the
+# owner cancelled. The worker must observe it in after_close and the
+# comparison must reject it.
+python3 - "$legacy" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = """    if (svc != NULL) {
+        (void)svc->close(service_ctx, &self->ref);
+    }
+    // The owner also gives back its operation handle, which drops a"""
+new = """    if (svc != NULL) {
+        (void)svc->close(service_ctx, &self->ref);
+    }
+    (void)znlg_notify(self->slot, self->generation, 0, 0x4E01, self->id);
+    // The owner also gives back its operation handle, which drops a"""
+if s.count(old) != 1:
+    raise SystemExit("legacy mutant pattern found %d times" % s.count(old))
+open(p, "w").write(s.replace(old, new))
+PYEOF
+JOBS="$jobs" bash "$workflow/run.sh" "$root" "$mpy" "$lwip" "$cyw43" "$mbed" \
+  "$work" rebuild > "$work/mutant-stale-build.log" 2>&1 || { cat "$work/mutant-stale-build.log"; exit 1; }
+grep -qx 'ok   unix port rebuilt' "$work/mutant-stale-build.log"
+mutant="$work/mutant-stale-traces"
+rm -rf "$mutant"
+mkdir -p "$mutant"
+run_case legacy_cancelled "$mutant" "$mutant/legacy_cancelled.log" >/dev/null
+cmp_rc=0
+python3 -I "$here/compare.py" --v1 "$v1" --native "$mutant" --only legacy_cancelled \
+  > "$work/mutant-stale-compare.log" 2>&1 || cmp_rc=$?
+cp "$work/zeniba_net_legacy.c.orig" "$legacy"
+# Restore the clean binary before the Python-only wake mutant runs.
+JOBS="$jobs" bash "$workflow/run.sh" "$root" "$mpy" "$lwip" "$cyw43" "$mbed" \
+  "$work" rebuild > "$work/mutant-restore-build.log" 2>&1 || { cat "$work/mutant-restore-build.log"; exit 1; }
+grep -qx 'ok   unix port rebuilt' "$work/mutant-restore-build.log"
+cat "$work/mutant-stale-compare.log"
+[ "$cmp_rc" -ne 0 ]
+grep -q '^FAIL compare legacy_cancelled: undocumented difference at /after_close/' "$work/mutant-stale-compare.log"
+! grep -qE 'AddressSanitizer|runtime error:' "$work/mutant-stale-traces/legacy_cancelled.log"
+echo "ok parity mutant caught by: stale EV_READABLE after close"
+
+# Mutant 5 (native side): wake starts the service twice. The cumulative
+# observed start sequence must differ from V1 ["boot", "wake"].
+python3 - "$staged_shell" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = """        self.start_saved(sel["worker"], sel["foreground"])
+        self.start_network()
+        return True"""
+new = """        self.start_saved(sel["worker"], sel["foreground"])
+        self.start_network()
+        if self.svc is not None:
+            self.svc.shutdown()
+            self.svc = None
+            self.start_network()
+        return True"""
+if s.count(old) != 1:
+    raise SystemExit("staged shell mutant pattern found %d times" % s.count(old))
+open(p, "w").write(s.replace(old, new))
+PYEOF
+mutant="$work/mutant-wake-traces"
+rm -rf "$mutant"
+mkdir -p "$mutant"
+run_case wake "$mutant" "$mutant/wake.log" >/dev/null
+cmp_rc=0
+python3 -I "$here/compare.py" --v1 "$v1" --native "$mutant" --only wake \
+  > "$work/mutant-wake-compare.log" 2>&1 || cmp_rc=$?
+cp "$work/zeniba_shell.py.orig" "$staged_shell"
+cat "$work/mutant-wake-compare.log"
+[ "$cmp_rc" -ne 0 ]
+grep -q '^FAIL compare wake: undocumented difference at /counters/start_sequence/len: V1=2 native=3' "$work/mutant-wake-compare.log"
+! grep -qE 'AddressSanitizer|runtime error:' "$work/mutant-wake-traces/wake.log"
+echo "ok parity mutant caught by: wake starts twice"
 echo "parity: ok"

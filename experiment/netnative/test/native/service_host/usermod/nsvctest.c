@@ -1610,6 +1610,71 @@ static mp_obj_t t_peer_sha256(void) {
     return mp_obj_new_str(out, 64);
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_peer_sha256_obj, t_peer_sha256);
+
+static bool peer_tcp_pcb(const struct tcp_pcb *p) {
+    if (p == wf_listener) {
+        return true;
+    }
+    for (unsigned k = 0; k < WF_SERVERS; k++) {
+        if (wf_srv[k].pcb == p) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int client_tcp_open(void) {
+    int n = 0;
+    for (struct tcp_pcb *p = tcp_active_pcbs; p != NULL; p = p->next) {
+        // A pcb whose owner called close lives on only while the FIN handshake
+        // finishes (states after ESTABLISHED, or CLOSE_WAIT/CLOSING). Count
+        // still-open connections only; time-wait is not an open socket.
+        if (!peer_tcp_pcb(p) &&
+            (p->state <= ESTABLISHED || p->state == CLOSE_WAIT)) {
+            n++;
+        }
+    }
+    for (struct tcp_pcb *p = tcp_bound_pcbs; p != NULL; p = p->next) {
+        if (!peer_tcp_pcb(p)) {
+            n++;
+        }
+    }
+    for (struct tcp_pcb_listen *p = tcp_listen_pcbs.listen_pcbs; p != NULL; p = p->next) {
+        if (!peer_tcp_pcb((struct tcp_pcb *)p)) {
+            n++;
+        }
+    }
+    return n;
+}
+
+// Observed resource counts at the end of a scenario: open operation handles
+// on both slots, open client TCP sockets (time-wait sockets are already
+// released, and the in-stack HTTPS peer's listener and accepted sockets are
+// excluded), live transfers, and pending service DNS operations
+// (zns_dns_poll answers 0 pending, 1 immediate answer, -1 none).
+static mp_obj_t t_cleanup(void) {
+    znsvc_lock_enter();
+    int tcp = client_tcp_open();
+    znsvc_lock_exit();
+    int handles = (int)zo_count(0) + (int)zo_count(1);
+    int xfer = (int)znx_xfer_live_count();
+    int dns = 0;
+    for (uint32_t slot = 0; slot < 2; slot++) {
+        uint32_t addr = 0;
+        int32_t rc = zns_dns_poll(slot, &addr);
+        if (rc >= 0) {
+            dns++;
+        }
+    }
+    mp_obj_t items[4] = {
+        MP_OBJ_NEW_SMALL_INT(handles),
+        MP_OBJ_NEW_SMALL_INT(tcp),
+        MP_OBJ_NEW_SMALL_INT(xfer),
+        MP_OBJ_NEW_SMALL_INT(dns),
+    };
+    return mp_obj_new_tuple(4, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_cleanup_obj, t_cleanup);
 #endif // ZSVC_WORKFLOW
 
 static const mp_rom_map_elem_t t_globals_table[] = {
@@ -1649,6 +1714,7 @@ static const mp_rom_map_elem_t t_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_peer_request), MP_ROM_PTR(&t_peer_request_obj)},
     {MP_ROM_QSTR(MP_QSTR_peer_stop), MP_ROM_PTR(&t_peer_stop_obj)},
     {MP_ROM_QSTR(MP_QSTR_peer_sha256), MP_ROM_PTR(&t_peer_sha256_obj)},
+    {MP_ROM_QSTR(MP_QSTR_cleanup), MP_ROM_PTR(&t_cleanup_obj)},
 #endif
 };
 static MP_DEFINE_CONST_DICT(t_globals, t_globals_table);

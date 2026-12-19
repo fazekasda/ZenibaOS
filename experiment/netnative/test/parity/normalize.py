@@ -37,9 +37,7 @@ def normalize_trace(tr):
     walk(tr)
     evs = tr.get("events")
     if isinstance(evs, list):
-        for e in evs:
-            if isinstance(e, dict) and e.get("kind") == "request" and isinstance(e.get("peer"), list):
-                e["peer"] = ["resolved-ip"] + list(e["peer"][1:])
+        evs[:] = [e for e in evs if not (isinstance(e, dict) and e.get("kind") == "attach")]
         i = 0
         while i < len(evs):
             if isinstance(evs[i], dict) and evs[i].get("kind") == "first_bytes":

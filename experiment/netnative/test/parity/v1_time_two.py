@@ -106,6 +106,18 @@ def time_beside_transfer():
     accepted = len(port.conns)
     gets = sum(1 for c in port.conns if b"GET " in c.sent)
     udp = port.udp[0]
+    # The worker closes its transfer after EV_END in the real app; do the
+    # same V1 close + poll so cleanup observes the released handle.
+    sv.as_worker(tr.close)
+    for _ in range(3):
+        svc.poll()
+        port.now += 10
+    cleanup = {
+        "open_handles": svc.active(),
+        "open_sockets": svc.stats["sockets_open"],
+        "active_transfers": svc.active(),
+        "dns_pending": svc.stats["dns_open"],
+    }
     return {
         "case": "time_beside_transfer",
         "events": events,
@@ -118,7 +130,9 @@ def time_beside_transfer():
             "utc": time_utc,
             "rtt_ms": time_rtt,
         },
-        "errors": [],
+        "errors": [e for e in events if e.get("kind") == "error"],
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": cleanup,
         "counters": {
             "peer_accepted": accepted,
             "peer_gets": gets,
@@ -135,12 +149,11 @@ def two_transfer():
     url_a = "https://tls.test:8443/paced/two-a"
     url_b = "https://tls.test:8443/paced/two-b"
     ta = sv.as_worker(svc.open, url_a, buffer=1024, deadline_ms=60000, idle_ms=15000)
-    opened = 1
     tb = sv.as_worker(svc.open, url_b, buffer=1024, deadline_ms=60000, idle_ms=15000)
-    opened += 1
+    ts_list = [ta, tb]
+    opened = sum(1 for t in ts_list if t is not None)
     bufs = [bytearray(1024), bytearray(1024)]
     got = [bytearray(), bytearray()]
-    ts_list = [ta, tb]
     ended = [False, False]
     ends = 0
     for _ in range(400):
@@ -166,15 +179,30 @@ def two_transfer():
     conns = port.conns
     gets = [c.sent.count(b"GET ") for c in conns]
     reqlen = [len(c.sent) for c in conns]
+    for t in ts_list:
+        if t is not None:
+            sv.as_worker(t.close)
+    for _ in range(3):
+        svc.poll()
+        port.now += 10
+    cleanup = {
+        "open_handles": svc.active(),
+        "open_sockets": svc.stats["sockets_open"],
+        "active_transfers": svc.active(),
+        "dns_pending": svc.stats["dns_open"],
+    }
+    events = [{"kind": "open", "count": opened}, {"kind": "end", "count": ends}]
     return {
         "case": "two_transfer",
-        "events": [{"kind": "open", "count": opened}, {"kind": "end", "count": ends}],
+        "events": events,
         "result": {
             "both_ok": all(r == (zn.OK, len(data)) for r in results),
             "digests": digests,
             "sizes": sizes,
         },
-        "errors": [],
+        "errors": [e for e in events if e.get("kind") == "error"],
+        "after_close": [e for e in events if e.get("kind") == "after_close"],
+        "cleanup": cleanup,
         "counters": {
             "peer_accepted": len(conns),
             "peer_gets": sum(gets),

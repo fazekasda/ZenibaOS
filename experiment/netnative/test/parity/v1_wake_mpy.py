@@ -7,7 +7,8 @@
 #   micropython v1_wake_mpy.py <src> <fakes> <harness>
 import sys
 
-from shellkit import A, BASE, DOWN, FG, HOME, RUNNING, WK, board, check, h, shell, volume, z
+import shellkit as sk
+from shellkit import A, BASE, DOWN, FG, HOME, RUNNING, WK, board, check, h, volume, z
 import zeniba_netapi  # noqa: F401 - pre-boot import so the extension is frozen/reachable
 
 SSID_A = "zeniba-synthetic-a"
@@ -70,7 +71,36 @@ files["apps/net/app.json"] = b'{"worker": "worker.py", "name": "Net"}'
 files["apps/net/worker.py"] = NET_WORKER
 files["ca.der"] = b""
 volume(files, selection=("clock", "net"), wifi=WIFI_A)
-sh = shell()
+
+# Boot like shellkit.shell(), but wrap zeniba_net.Service first so every
+# service start in the whole scenario is observed. The V1 shell creates its
+# Service inside Shell.start_network(); the wrapper records which phase it
+# started in, without changing the class behaviour.
+sk.boot(False)
+z._clear()
+board._reset()
+sk.dev.log[:] = []
+sk._zeniba_net._inits[0] = 0
+import zeniba_shell
+import zeniba_net as v1_net
+START_LOG = []
+PHASE = ["boot"]
+_RealService = v1_net.Service
+
+
+class ObservedService(_RealService):
+    def __init__(self, *args, **kwargs):
+        START_LOG.append(PHASE[0])
+        super().__init__(*args, **kwargs)
+
+
+v1_net.Service = ObservedService
+zeniba_shell._ticks = z._ticks_ms
+zeniba_shell._boot_buttons = lambda: 0
+_log = sk.Log()
+sh = zeniba_shell.Shell(log=_log, console=_log)
+sh.boot()
+sh.logged = _log
 for _ in range(400):
     sh.loop(1)
     if sh.svc is not None and sh.svc.link == 2:
@@ -87,6 +117,7 @@ if old_worker is not None:
 wmod = z.modules(WK)
 worker_before = wmod.get("worker") if wmod else None
 boot_ev_net = bool(worker_before is not None and "ev_net" in worker_before.EVENTS)
+PHASE[0] = "quiesce"
 shutdown_calls = [0]
 if old_svc is not None:
     orig_shutdown = old_svc.shutdown
@@ -97,6 +128,7 @@ if old_svc is not None:
 quiet_ok = sh.quiesce()
 active_after_quiesce = sh.svc is not None
 shutdowns = shutdown_calls[0]
+PHASE[0] = "wake"
 started = sh.start_defaults()
 new_svc = sh.svc
 for _ in range(400):
@@ -117,14 +149,27 @@ link_name = sh.zn.LINK_NAMES[sh.svc.link] if sh.svc is not None else "none"
 worker_running = z.phase(WK) == RUNNING
 import zeniba_net_device as dev
 driver_joins = len([x for x in dev.log if x[0] == "join"])
+events = [
+    {"kind": "boot", "link": boot_link},
+    {"kind": "quiesce", "ok": quiet_ok},
+    {"kind": "wake", "started": started},
+    {"kind": "link_up", "link": link_name},
+]
+if new_svc is None:
+    cleanup = {"open_handles": 0, "open_sockets": 0, "active_transfers": 0,
+               "dns_pending": 0}
+else:
+    cleanup = {
+        "open_handles": new_svc.active(),
+        "open_sockets": new_svc.stats["sockets_open"],
+        "active_transfers": new_svc.active(),
+        "dns_pending": new_svc.stats["dns_open"],
+    }
+errors = [line for line in sh.logged.lines
+          if "error" in line.lower() or "fail" in line.lower()]
 tr = {
     "case": "wake",
-    "events": [
-        {"kind": "boot", "link": boot_link},
-        {"kind": "quiesce", "ok": quiet_ok},
-        {"kind": "wake", "started": started},
-        {"kind": "link_up", "link": link_name},
-    ],
+    "events": events,
     "result": {
         "quiesce_ok": quiet_ok,
         "started": started,
@@ -132,11 +177,15 @@ tr = {
         "worker_running": worker_running,
         "link": link_up,
     },
-    "errors": [],
+    "errors": errors,
+    "after_close": [e for e in events if e.get("kind") == "after_close"],
+    "cleanup": cleanup,
     "counters": {
-        "starts_after_quiesce": 1 if old_svc is not None else 0,
+        "start_sequence": START_LOG,
+        "starts_total": len(START_LOG),
+        "starts_before_quiesce": sum(1 for p in START_LOG if p == "boot"),
+        "starts_at_wake": sum(1 for p in START_LOG if p == "wake"),
         "shutdowns_after_quiesce": shutdowns,
-        "starts_after_wake": 1 if new_svc is not None and new_svc is not old_svc else 0,
         "driver_joins": driver_joins,
         "boot_ev_net": boot_ev_net,
         "active_after_quiesce": active_after_quiesce,

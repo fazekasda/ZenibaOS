@@ -2273,12 +2273,13 @@ PYDUP
   # N46: the N45 production-service workflow port drives the same scenarios
   # as the N01 legacy replay and the N02 system traces, plus the Settings,
   # two-transfer, time-beside-transfer and TLS fail-closed cases. Each trace
-  # is compared field by field with test/parity/v1; every difference must be
-  # listed in test/parity/compare.py and in the expected-differences table in
-  # experiment/netnative/README.md. One port build serves every scenario, and
-  # a planted duplicate-EV_END mutant of zeniba_net_service.c must fail the
-  # comparison as an undocumented difference. Needs no image; V1 host checks
-  # are untouched.
+  # is compared field by field with the freshly regenerated V1 traces; every
+  # difference must be listed with its exact values in test/parity/compare.py
+  # and in the expected-differences table in experiment/netnative/README.md.
+  # One port build serves every scenario; five planted mutants (V1 trace edit,
+  # duplicate EV_END, double handover retry, stale EV_READABLE after close and
+  # a double service start at wake) must fail for their intended reason.
+  # Needs no image; V1 host checks are untouched.
   parityTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-parity";
     src = fs.toSource {
@@ -2353,19 +2354,28 @@ PYDUP
         ${v1Ports.shell}/bin/micropython > test-log 2>&1 || status=$?
       cat test-log
       [ "$status" -eq 0 ]
-      # The two planted mutants (one V1 trace edit, one duplicate EV_END)
-      # are the only failures the log may carry.
-      test "$(grep -c '^FAIL ' test-log)" -eq 4
+      # Each expected difference is pinned to its exact (V1, native) values.
+      grep -qx "note expected difference clock_sync /events/1/peer/0 (fixture-dns): V1='10.0.0.2' native='10.0.0.100'" test-log
+      grep -qx 'note expected difference handover_queue /events/2/posts (handover-retry): V1=1 native=2' test-log
+      grep -qx 'note expected difference handover_queue /result/posts_same_generation (handover-retry): V1=1 native=2' test-log
+      grep -qx 'note expected difference handover_queue /counters/posts (handover-retry): V1=2 native=3' test-log
+      grep -qx 'note expected difference handover_queue /counters/accepted (handover-retry): V1=1 native=2' test-log
+      test "$(grep -c '^note expected difference ' test-log)" -eq 5
+      # Every planted mutant must fail for its intended reason.
       grep -q '^FAIL compare legacy_good: undocumented difference at /result/status' test-log
-      grep -q '^FAIL compare legacy_good: undocumented difference at /events/' test-log
-      test "$(grep -c '^FAIL compare: 1 undocumented or stale differences' test-log)" -eq 2
+      grep -q '^FAIL compare legacy_good: undocumented difference at /after_close/' test-log
+      grep -q "^FAIL compare handover_queue: expected-difference values changed at /counters/accepted (handover-retry): expected V1=1 native=2, got V1=1 native=3" test-log
+      grep -q '^FAIL compare legacy_cancelled: undocumented difference at /after_close/' test-log
+      grep -q '^FAIL compare wake: undocumented difference at /counters/start_sequence/len: V1=2 native=3' test-log
       grep -qx 'parity compare: ok' test-log
       test "$(grep -c '^ok parity scenario ' test-log)" -eq 20
       test "$(grep -c '^ok compare ' test-log)" -eq 20
-      grep -q '^note expected difference handover_queue /counters/accepted (handover-retry):' test-log
-      grep -q '^note expected difference handover_queue /events/2/posts (handover-retry):' test-log
+      test "$(grep -c '^ok parity mutant caught by: ' test-log)" -eq 5
       grep -qx 'ok parity mutant caught by: v1 trace edit' test-log
       grep -qx 'ok parity mutant caught by: legacy_good' test-log
+      grep -qx 'ok parity mutant caught by: handover retry twice' test-log
+      grep -qx 'ok parity mutant caught by: stale EV_READABLE after close' test-log
+      grep -qx 'ok parity mutant caught by: wake starts twice' test-log
       grep -qx 'parity: ok' test-log
       mkdir "$out"
       cp test-log "$out/"
@@ -2373,6 +2383,9 @@ PYDUP
       cp "$work/compare.log" "$out/compare.log"
       cp "$work/mutant-v1-compare.log" "$out/mutant-v1-compare.log"
       cp "$work/mutant-compare.log" "$out/mutant-compare.log"
+      cp "$work/mutant-handover-compare.log" "$out/mutant-handover-compare.log"
+      cp "$work/mutant-stale-compare.log" "$out/mutant-stale-compare.log"
+      cp "$work/mutant-wake-compare.log" "$out/mutant-wake-compare.log"
     '';
   };
 
