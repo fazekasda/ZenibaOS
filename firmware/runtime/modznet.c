@@ -51,6 +51,16 @@
 #define ZNET_WLAN_ENTRIES
 #endif
 
+// The HTTP server entries (task N68) are part of the module only when the
+// image builds with -DZNET_WITH_HTTP_SERVER; znet_http_server.h has the list.
+#ifdef ZNET_WITH_HTTP_SERVER
+#include "py/objtuple.h"
+#include "znet_http_server.h"
+#define ZNET_HTTP_MODULE_ENTRIES ZNET_HTTP_ENTRIES
+#else
+#define ZNET_HTTP_MODULE_ENTRIES
+#endif
+
 // The unix test build runs a publish here to force the race with watch().
 #ifndef ZNB_BEFORE_WATCH
 #define ZNB_BEFORE_WATCH() ((void)0)
@@ -231,7 +241,12 @@ static mp_obj_t tuple3(mp_obj_t a, mp_obj_t b, mp_obj_t c) {
 static mp_obj_t record(mp_int_t source, mp_int_t kind, mp_obj_t value, mp_int_t error) {
     mp_obj_t items[4] = {MP_OBJ_NEW_SMALL_INT(source), MP_OBJ_NEW_SMALL_INT(kind), value,
                          MP_OBJ_NEW_SMALL_INT(error)};
+#ifdef ZNET_WITH_HTTP_SERVER
+    static const qstr fields[4] = {MP_QSTR_source, MP_QSTR_kind, MP_QSTR_value, MP_QSTR_error};
+    return mp_obj_new_attrtuple(fields, 4, items);
+#else
     return mp_obj_new_tuple(4, items);
+#endif
 }
 
 static mp_obj_t build(const batch_t *b) {
@@ -326,6 +341,12 @@ static mp_obj_t znet_events(size_t n_args, const mp_obj_t *args) {
         restore(slot, generation, &b);
         nlr_jump(nlr.ret_val);
     }
+#ifdef ZNET_WITH_HTTP_SERVER
+    uint32_t used = (b.link ? 1u : 0u) + b.n;
+    if (used < (uint32_t)limit) {
+        (void)znht_append_events(slot, generation, list, (uint32_t)limit - used);
+    }
+#endif
     return list;
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(znet_events_obj, 1, 2, znet_events);
@@ -349,6 +370,7 @@ static const mp_rom_map_elem_t znet_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_PHASE_STOPPING), MP_ROM_INT(ZN_LINK_PHASE_STOPPING) },
     ZNET_RADIO_ENTRIES
     ZNET_WLAN_ENTRIES
+    ZNET_HTTP_MODULE_ENTRIES
 };
 static MP_DEFINE_CONST_DICT(znet_globals, znet_globals_table);
 

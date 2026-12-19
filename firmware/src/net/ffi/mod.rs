@@ -25,6 +25,13 @@
 //! Nothing here allocates, formats an SSID or a key into a log, or panics on
 //! input.
 
+// The HTTP server FFI (task N68) stays out of both images until a row enables
+// it: the native image's library keeps znx_ symbols, so this module is only
+// compiled with --cfg zeniba_http_server (the host test includes http.rs
+// directly).
+#[allow(unexpected_cfgs)]
+#[cfg(zeniba_http_server)]
+pub mod http;
 pub mod scan;
 pub mod station;
 pub mod sync;

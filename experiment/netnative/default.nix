@@ -229,6 +229,20 @@
 #            the readiness contract of znet_socket.h. Directed cases, the
 #            vendor select.poll over the same sockets, and planted mutants.
 #            The model is checked against the header, not the transport rows.
+# httpServerTests: firmware/runtime/znet_http_server.c, the HTTP server binding
+#            of znet (N68), on its own unix port (variant zeniba-nethttp,
+#            AddressSanitizer and UBSan) with modznet.c and a test binding
+#            that plays the runtime and a scripted TCP transport, over the
+#            real N65 parser, N66 reply writer, N67 session scheduler and
+#            ffi/http.rs built as a test static library. Cases for the
+#            design web-service example, method/path/header/body access
+#            (chunked and Content-Length read in pieces), small, HEAD,
+#            bodyless and length-declared streamed replies with short
+#            writes, malformed requests, four concurrent peers plus
+#            transient slot refusal, stale replies across a service restart
+#            and after peer close, and server close with CLOSED events, plus
+#            mutants. No image links the binding while ZNET_WITH_HTTP_SERVER
+#            is off.
 # guestResolverTests: patches/n60-guest-resolver.patch, the guest resolver seam
 #            of zeniba_loader.c (N60) staged with --fuzz=0 and kept out of
 #            every image: managed network, socket and select imports for bound
@@ -2740,6 +2754,68 @@ PYDUP
     '';
   };
 
+  # N68: test/native/http_server on its own unix port. The HTTP server
+  # binding (znet_http_server.c) with modznet.c (ZNET_WITH_HTTP_SERVER), the
+  # real N65 to N67 Rust modules and the thin ffi/http.rs compiled as a test
+  # static library, and a scripted TCP transport in _zhtest.
+  httpServerTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-http-server-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/http_server
+        ../../firmware/runtime/znet_http_server.c
+        ../../firmware/runtime/znet_http_server.h
+        ../../firmware/runtime/modznet.c
+        ../../firmware/runtime/modznet.h
+        ../../firmware/runtime/zeniba_ops.c
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_net_ops.c
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/net/net_abi.h
+        ../../firmware/src/net/abi.rs
+        ../../firmware/src/net/admission.rs
+        ../../firmware/src/net/handles.rs
+        ../../firmware/src/net/schedule.rs
+        ../../firmware/src/net/http/server_parse.rs
+        ../../firmware/src/net/http/reply.rs
+        ../../firmware/src/net/http/session.rs
+        ../../firmware/src/net/ffi/sync.rs
+        ../../firmware/src/net/ffi/http.rs
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.python3
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/http_server/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/http_server" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in design_example method_path_headers_and_body replies_head_and_bodyless \
+        malformed_request concurrency_and_transient stale_generations_and_peer_close \
+        server_close_frees_peers arguments_and_lifecycle; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'http server: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 22
+      test "$(tail -n 1 test-log)" = "http server host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # N60: test/native/guest_resolver on its own unix port. A staged copy of
   # zeniba_loader.c with patches/n60-guest-resolver.patch and its znet_guest.c
   # seam, the real N23 resolver over a scripted DNS client, and the real
@@ -3263,6 +3339,7 @@ in
     wlanTests
     socketTests
     pollTests
+    httpServerTests
     guestResolverTests
     multicastTests
     portLockLink
