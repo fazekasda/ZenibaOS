@@ -31,6 +31,15 @@
 #define ZNB_HANDLE_OBJ(handle) mp_obj_new_int_from_uint(handle)
 #endif
 
+// The radio control entries (task N52) are part of the module only when the
+// image builds with -DZNET_WITH_RADIO; znet_radio.h has the list.
+#ifdef ZNET_WITH_RADIO
+#include "znet_radio.h"
+#define ZNET_RADIO_ENTRIES ZNR_MODULE_ENTRIES
+#else
+#define ZNET_RADIO_ENTRIES
+#endif
+
 // The unix test build runs a publish here to force the race with watch().
 #ifndef ZNB_BEFORE_WATCH
 #define ZNB_BEFORE_WATCH() ((void)0)
@@ -317,6 +326,7 @@ static const mp_rom_map_elem_t znet_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_PHASE_LOST), MP_ROM_INT(ZN_LINK_PHASE_LOST) },
     { MP_ROM_QSTR(MP_QSTR_PHASE_FAILED), MP_ROM_INT(ZN_LINK_PHASE_FAILED) },
     { MP_ROM_QSTR(MP_QSTR_PHASE_STOPPING), MP_ROM_INT(ZN_LINK_PHASE_STOPPING) },
+    ZNET_RADIO_ENTRIES
 };
 static MP_DEFINE_CONST_DICT(znet_globals, znet_globals_table);
 

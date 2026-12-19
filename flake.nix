@@ -395,6 +395,9 @@
           # Task N41. The legacy network facade over the real N40 transfer,
           # on an isolated unix port with the V1 modules as the oracle.
           netnative-legacy-tests = netnative.legacyTests;
+          # Task N52. The radio control binding over the real N47 claims, N51
+          # mode machine and N26 scan rules, on an isolated unix port.
+          netnative-radio-tests = netnative.radioTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =

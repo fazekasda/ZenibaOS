@@ -153,6 +153,18 @@
 #            nothing to post), a differential against the V1 service and
 #            facade modules, and mutants of the facade that named cases must
 #            catch. No image links the facade; N44 installs it.
+# radioTests: firmware/runtime/znet_radio.c, the radio control binding of znet
+#            (info, capabilities, claims, hotspot, connect, off, release,
+#            clients, configure and the published link snapshot) (N52), on its
+#            own unix port (variant zeniba-netradio, AddressSanitizer and
+#            UBSan) with modznet.c, the real zeniba_ops.c and a test binding
+#            that plays the runtime. The service behind it is the real
+#            claim.rs (N47), mode.rs (N51) and scan.rs (N26), built unchanged
+#            as a test static library over a scripted driver. Cases for
+#            claims, takeover, ordered transitions, a stalled scan, owner stop,
+#            clean release and rejoin, failed cleanup and reboot, and mutants
+#            of the binding and the machines that named cases must catch. No
+#            image links the binding; N45 enables it with ZNET_WITH_RADIO.
 # timeQueryTests: firmware/net/time_query.c, the system time query (N29),
 #            with the real resolver.c and udp.c and the rules of
 #            firmware/src/net/sntp.rs through a test-only Rust shim, over
@@ -1393,6 +1405,72 @@ let
     '';
   };
 
+  # N52: test/native/radio on its own unix port, built here and not in
+  # unix-ports.nix because the mutants rebuild it with a changed
+  # znet_radio.c, mode.rs or claim.rs. run.sh builds the Rust bridge (the
+  # real claim.rs, mode.rs and scan.rs, unchanged), the port with
+  # znet_radio.c, modznet.c (with ZNET_WITH_RADIO), zeniba_ops.c and the
+  # _znrtest binding, runs test_radio.py, then plants the mutants. Needs no
+  # image. The greps name every case and the result counts, so an empty run
+  # cannot pass.
+  radioTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-radio-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/radio
+        ../../firmware/net/net_abi.h
+        ../../firmware/runtime/znet_radio.c
+        ../../firmware/runtime/znet_radio.h
+        ../../firmware/runtime/modznet.c
+        ../../firmware/runtime/modznet.h
+        ../../firmware/runtime/zeniba_ops.c
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_net_ops.c
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/src/net/abi.rs
+        ../../firmware/src/net/claim.rs
+        ../../firmware/src/net/handles.rs
+        ../../firmware/src/net/mode.rs
+        ../../firmware/src/net/scan.rs
+        ../../firmware/src/net/station.rs
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.python3
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/radio/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/radio" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in info_and_capabilities no_service claim_rules argument_rules hotspot_open_and_protected \
+        never_open_on_failure takeover_rules station_connect_and_fresh_address \
+        ordered_transitions_and_events stalled_scan owner_stop_behind_stalled_scan \
+        clean_release_rejoins_saved owner_stop_and_crash failed_cleanup_reboots system_priority \
+        vm_reset configure clients object_failure_rolls_back no_secret_leaks; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   bridge library from claim.rs, mode.rs and scan.rs' test-log
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'radio: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 19
+      test "$(tail -n 1 test-log)" = "radio binding host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # The runtime directory the link check builds from: the image's runtime
   # sources with the N13 and N14a patches applied and the two network
   # tables and the N14b znet module (modznet.c) added to the user C module,
@@ -1435,7 +1513,8 @@ let
             ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_ops.c
             ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_life.c
             ''${CMAKE_CURRENT_LIST_DIR}/modznet.c
-            ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_legacy.c'
+            ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_legacy.c
+            ''${CMAKE_CURRENT_LIST_DIR}/znet_radio.c'
       '';
 
   # The netnative firmware built from portLockRuntime. Never installed or
@@ -1525,6 +1604,7 @@ in
     netLifeTests
     modznetTests
     legacyTests
+    radioTests
     multicastTests
     portLockLink
     timeQueryTests
