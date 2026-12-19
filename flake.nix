@@ -380,6 +380,9 @@
           netnative-tcp-listen-tests = netnative.tcpListenTests;
           # Task N27. Raw UDP endpoints over the pinned lwIP core.
           netnative-udp-tests = netnative.udpTests;
+          # Task N77. The optional AP-only portal DNS responder over the N27
+          # UDP endpoints and the pinned lwIP core; no image includes it.
+          netnative-portal-dns-tests = netnative.portalDnsTests;
           # Task N29. The system time query over the resolver, UDP and SNTP rows.
           netnative-time-query-tests = netnative.timeQueryTests;
           # Task N12. Readiness watches on operation handles.

@@ -120,6 +120,10 @@
 # udpTests: firmware/net/udp.c, raw UDP endpoints (N27), over the pinned
 #            lwIP core with the N07 options: ASan and UBSan and plain, a
 #            model differential, planted mutants and an Arm compile.
+# portalDnsTests: firmware/net/portal_dns.c, the AP-only portal DNS
+#            responder (N77), with the N27 UDP endpoints over the pinned
+#            lwIP core: ASan and UBSan and plain, planted mutants and an
+#            Arm compile.
 # tcpTxTests: firmware/net/tcp_tx.c, the raw TCP stream send (N32), over
 #            the pinned lwIP core with the N07 options and a real N30
 #            connect: ASan and UBSan and plain, a differential against V1
@@ -1862,6 +1866,38 @@ PYDUP
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no image and no unix port. 16 cases, 2 builds, 22 mutants and the
+  # Arm compile.
+  portalDnsTests =
+    pkgs.runCommandCC "check-netnative-portal-dns-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/lwip/include
+            ./test/native/portal_dns
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/portal_dns/run.sh" "$src/firmware/net" \
+          ${lwipSrc} "$src/experiment/netnative/test/lwip/include" "$TMPDIR/portal_dns" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 41
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 22
+        grep -q '^ok   arm compile ' test-log
+        grep -qx 'portal dns host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   # Needs no image and no unix port. 23 cases, 2 builds, the symbol
   # check, 10 mutants and the Arm compile.
   timeQueryTests =
@@ -3177,6 +3213,7 @@ in
     tcpConnectTests
     tcpTxTests
     udpTests
+    portalDnsTests
     tcpRxTests
     tcpCloseTests
     tcpListenTests
