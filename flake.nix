@@ -395,6 +395,9 @@
           # Task N41. The legacy network facade over the real N40 transfer,
           # on an isolated unix port with the V1 modules as the oracle.
           netnative-legacy-tests = netnative.legacyTests;
+          # Task N44. The worker handover of the facade, with the V1 hand_over()
+          # as the oracle, on an isolated unix port.
+          netnative-handover-tests = netnative.handoverTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =

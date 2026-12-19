@@ -1393,12 +1393,65 @@ let
     '';
   };
 
+  # N44: test/native/handover on its own unix port, built here for the same
+  # reason as legacyTests (the mutants rebuild it). The worker handover
+  # (zeniba_net_handover.c) with the real facade object, zeniba_ops.c and a
+  # binding that plays the supervisor, the worker's dispatcher and the module
+  # cache; the V1 hand_over() of zeniba_netapi.py is the oracle.
+  handoverTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-handover-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/handover
+        ../../firmware/runtime/zeniba_net_handover.c
+        ../../firmware/runtime/zeniba_net_handover.h
+        ../../firmware/runtime/zeniba_net_legacy.c
+        ../../firmware/runtime/zeniba_net_legacy.h
+        ../../firmware/runtime/zeniba_ops.c
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/runtime/zeniba_loader.h
+        ../../firmware/runtime/zeniba_supervisor.h
+        ../network-service/zeniba_net.py
+        ../refapps/zeniba_netapi.py
+      ];
+    };
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/handover/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/handover" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in install_then_post other_slot_and_modules_untouched early_worker full_queue_retries \
+        full_queue_blocks_install_event replacement service_epoch wake operation_entries open_failure \
+        install_failure lost_entry post_recheck system_calls_do_not_raise differential_sequences; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   unix port built' test-log
+      grep -qE '^note differential sequences: 300 sequences, [0-9]+ observations compared with V1, 0 differences$' test-log
+      grep -qx 'handover: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 12
+      test "$(tail -n 1 test-log)" = "handover host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # The runtime directory the link check builds from: the image's runtime
   # sources with the N13 and N14a patches applied and the two network
   # tables and the N14b znet module (modznet.c) added to the user C module,
-  # and the N41 facade (zeniba_net_legacy.c), which only has to compile and
-  # link with the board's flags: nothing references it before N44, so the
-  # linker drops it from the ELF.
+  # and the N41 facade (zeniba_net_legacy.c) and the N44 worker handover
+  # (zeniba_net_handover.c). Nothing in the image calls them before N45, so
+  # the link keeps them with --undefined and every port symbol they use must
+  # resolve.
   # zeniba_net_ops.h and modznet.h need net_abi.h.
   portLockRuntime =
     pkgs.runCommand "netnative-n14a-runtime"
@@ -1435,7 +1488,26 @@ let
             ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_ops.c
             ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_life.c
             ''${CMAKE_CURRENT_LIST_DIR}/modznet.c
-            ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_legacy.c'
+            ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_legacy.c
+            ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_handover.c'
+        # Keep them with --undefined: the linker would otherwise drop what
+        # nothing references, and an unresolved symbol in it would pass.
+        cat >> "$out/micropython.cmake" <<'CMAKE'
+target_link_options(usermod_zeniba INTERFACE
+    "LINKER:--undefined=znh_step"
+    "LINKER:--undefined=znh_reset"
+    "LINKER:--undefined=znh_service_started"
+    "LINKER:--undefined=znh_service_stopped"
+    "LINKER:--undefined=znh_stats"
+    "LINKER:--undefined=znlg_bind"
+    "LINKER:--undefined=znlg_notify"
+    "LINKER:--undefined=znlg_owner_stopped"
+    "LINKER:--undefined=znlg_shutdown"
+    "LINKER:--undefined=znlg_reset"
+    "LINKER:--undefined=znlg_stats"
+    "LINKER:--undefined=znlg_facade"
+)
+CMAKE
       '';
 
   # The netnative firmware built from portLockRuntime. Never installed or
@@ -1482,12 +1554,24 @@ let
           grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined in $elf"; exit 1; }
           say "ok   $f defined"
         done
-        if grep -qE " U (zno|znl|znb|znet)_" syms; then say "FAIL undefined network symbol"; exit 1; fi
-        say "ok   no undefined zno_, znl_, znb_ or znet_ symbol"
+        # N41 and N44: --undefined kept the facade and the worker handover,
+        # so the link resolved every port symbol they use: the supervisor,
+        # the loader's module cache, the bound instance and the operation
+        # table. znlg_port_post is supplied by the handover.
+        for f in znh_step znh_reset znh_service_started znh_service_stopped znh_stats \
+                 znlg_bind znlg_notify znlg_owner_stopped znlg_shutdown znlg_reset znlg_stats \
+                 znlg_facade znlg_port_post \
+                 zeniba_sv_post_event zeniba_sv_occupant zeniba_sv_phase zl_modules \
+                 zi_port_bound zi_port_roots zo_open zo_close zo_signal zo_live; do
+          grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined in $elf"; exit 1; }
+          say "ok   $f defined"
+        done
+        if grep -qE " U (zno|znl|znlg|znh|znb|znet)_" syms; then say "FAIL undefined network symbol"; exit 1; fi
+        say "ok   no undefined zno_, znl_, znlg_, znh_, znb_ or znet_ symbol"
         # The default netnative image carries none of it.
         arm-none-eabi-nm ${image}/zenibaos-netnative.elf > base
-        if grep -qE " (zno|znl|znb|znet)_" base; then say "FAIL default image has network symbols"; exit 1; fi
-        say "ok   default netnative image has no zno_, znl_, znb_ or znet_ symbol"
+        if grep -qE " (zno|znl|znlg|znh|znb|znet)_" base; then say "FAIL default image has network symbols"; exit 1; fi
+        say "ok   default netnative image has no zno_, znl_, znlg_, znh_, znb_ or znet_ symbol"
         say "netnative port lock link: ok"
         mkdir "$out"
         cp test-log "$out/"
@@ -1525,6 +1609,7 @@ in
     netLifeTests
     modznetTests
     legacyTests
+    handoverTests
     multicastTests
     portLockLink
     timeQueryTests
