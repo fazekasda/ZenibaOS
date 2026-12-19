@@ -445,6 +445,7 @@
           # the staged N60 seam and the N57/N58 socket service model, on an
           # isolated unix port.
           netnative-examples-tests = netnative.examplesTests;
+          netnative-http-client-tests = netnative.httpClientTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =
