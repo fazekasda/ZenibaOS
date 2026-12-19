@@ -39,6 +39,9 @@ mutants=(
   'named_lookup|znet_guest.c|s/        stats\.started\+\+;\n        mp_raise_OSError\(MP_EAGAIN\);/        stats.started++;\n        mp_raise_OSError(MP_EIO);/'
   'named_lookup|znet_guest.c|s/p->used = false;\n        stats\.resolved\+\+;/p->used = true;\n        stats.resolved++;/'
   'teardown_cancels|znet_guest.c|s/    if \(slot >= ZL_SLOTS\) \{\n        return;\n    \}\n    cancel_slot\(slot\);/    if (slot >= ZL_SLOTS) {\n        return;\n    }\n    (void)slot;/'
+  'reset_cancels|znet_guest.c|s/for \(uint8_t slot = 0; slot < ZL_SLOTS; \+\+slot\) \{\n        cancel_slot\(slot\);\n        for \(unsigned kind/for (uint8_t slot = 0; slot < ZL_SLOTS; ++slot) {\n        (void)slot;\n        for (unsigned kind/'
+  'worker_lookup|znet_guest.c|s/find_pending\(\(uint8_t\)slot, host/find_pending((uint8_t)0, host/'
+  'rebind_cancels|znet_guest.c|s/    for \(uint8_t slot = 0; slot < ZL_SLOTS; \+\+slot\) \{\n        cancel_slot\(slot\);\n    \}\n    if \(b == NULL\)/    if (0) {\n    }\n    if (b == NULL)/'
   'lookup_errors|znet_guest.c|s/if \(family == af_inet6\) \{\n        mp_raise_OSError\(MP_EAFNOSUPPORT\);/if (family == af_inet6) {\n        mp_raise_OSError(MP_EINVAL);/'
 )
 

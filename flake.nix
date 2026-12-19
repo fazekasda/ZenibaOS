@@ -438,6 +438,10 @@
           # netnative-owned patch, with its managed module imports and N23
           # address lookup, on an isolated unix port.
           netnative-guest-resolver-tests = netnative.guestResolverTests;
+          # Task N61. The TCP echo and UDP multicast echo example apps through
+          # the staged N60 seam and the N57/N58 socket service model, on an
+          # isolated unix port.
+          netnative-examples-tests = netnative.examplesTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =
