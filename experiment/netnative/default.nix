@@ -1859,6 +1859,97 @@ CMAKE
     '';
   };
 
+  # N46: the N45 production-service workflow port drives the same scenarios
+  # as the N01 legacy replay and the N02 system traces, plus the Settings,
+  # two-transfer, time-beside-transfer and TLS fail-closed cases. Each trace
+  # is compared field by field with test/parity/v1; every difference must be
+  # listed in test/parity/compare.py and in the expected-differences table in
+  # experiment/netnative/README.md. One port build serves every scenario, and
+  # a planted duplicate-EV_END mutant of zeniba_net_service.c must fail the
+  # comparison as an undocumented difference. Needs no image; V1 host checks
+  # are untouched.
+  parityTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-parity";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/parity
+        ./test/native/service_workflow
+        ./test/native/service_host
+        ./test/native/tls_client
+        ./test/profile/usermod/zpvtest/modzpvtest.c
+        ./patches/lwip-dns-flush.patch
+        ./patches/n45-shell-native-service.patch
+        ./patches/n45-volumes-attach.patch
+        ../netconfig/c/vfs-fat-close-invalidates.patch
+        ../launcher/main.py
+        ../launcher/zeniba_shell.py
+        ../launcher/zeniba_ui.py
+        ../launcher/test/shellkit.py
+        ../launcher/test/fake/_zeniba.py
+        ../launcher/test/fake/_zeniba_board.py
+        ../launcher/test/fake/_thread.py
+        ../launcher/test/fake/zeniba_ipc.py
+        ../launcher/test/unix/zsv
+        ../packages/zeniba_packages.py
+        ../volumes/_boot_fat.py
+        ../volumes/zeniba_volumes.py
+        ../volumes/zeniba_settings.py
+        ../volumes/zeniba_recovery.py
+        ../volumes/test/s03_harness.py
+        ../storage/zeniba_storage.py
+        ../storage/test/fake/rp2.py
+        ../storage/test/gen_layout.py
+        ../usbdisk/zeniba_disk.py
+        ../usbdisk/test/fake/rp2.py
+        ../../apps/clock/main.py
+        ../../apps/minutely/app.json
+        ../../apps/minutely/worker.py
+        ../../firmware/net
+        ../../firmware/runtime
+        ../../firmware/usbdisk
+        ../../firmware/storage
+        ../../firmware/Cargo.toml
+        ../../firmware/Cargo.lock
+        ../../firmware/src
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.openssl
+      pkgs.python3
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      work="$TMPDIR/parity"
+      repo="$work/repo"
+      mkdir -p "$work"
+      cp -RL --no-preserve=mode "$src" "$repo"
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$repo/experiment/netnative/test/parity/run.sh" \
+        "$repo" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$work" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      # The planted mutant is the only failure the log may carry.
+      test "$(grep -c '^FAIL ' test-log)" -eq 2
+      grep -q '^FAIL compare legacy_good: undocumented difference at /events/' test-log
+      grep -qx 'FAIL compare: 1 undocumented or stale differences' test-log
+      grep -qx 'parity compare: ok' test-log
+      test "$(grep -c '^ok parity scenario ' test-log)" -eq 20
+      test "$(grep -c '^ok compare ' test-log)" -eq 20
+      grep -q '^note expected difference handover_queue /counters/accepted (handover-retry):' test-log
+      grep -q '^note expected difference handover_queue /events/2/delivered (handover-retry):' test-log
+      grep -qx 'ok parity mutant caught by: legacy_good' test-log
+      grep -qx 'parity: ok' test-log
+      mkdir "$out"
+      cp test-log "$out/"
+      cp "$work/compare.log" "$out/compare.log"
+      cp "$work/mutant-compare.log" "$out/mutant-compare.log"
+    '';
+  };
+
   # N41: test/native/legacy on its own unix port, built here and not in
   # unix-ports.nix because the mutants rebuild it with a changed
   # zeniba_net_legacy.c. run.sh builds the Rust bridge (the real transfer.rs
@@ -2656,6 +2747,7 @@ in
     serviceRestartTests
     serviceHostTests
     serviceWorkflowTests
+    parityTests
     legacyTests
     handoverTests
     radioTests

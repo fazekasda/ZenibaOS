@@ -1,0 +1,51 @@
+{
+ "case": "legacy_cancelled",
+ "counters": {
+  "peer_accepted": 1,
+  "peer_gets": 1,
+  "peer_partial": true,
+  "worker_starts": 1
+ },
+ "errors": [],
+ "events": [
+  {
+   "kind": "start"
+  },
+  {
+   "kind": "ev_net"
+  },
+  {
+   "deadline_ms": 60000,
+   "idle_ms": 15000,
+   "kind": "open",
+   "tid": 1
+  },
+  {
+   "kind": "readable",
+   "tid": 1
+  },
+  {
+   "kind": "close",
+   "tid": 1
+  }
+ ],
+ "persisted": {
+  "file_present": true,
+  "networks": [
+   "lab-net"
+  ],
+  "selected": "lab-net",
+  "state": "ok"
+ },
+ "result": {
+  "code": null,
+  "latest_seq": 0,
+  "peer_terminal": "aborted",
+  "status": null,
+  "worker_events": [
+   "ev_net",
+   "readable",
+   "close"
+  ]
+ }
+}

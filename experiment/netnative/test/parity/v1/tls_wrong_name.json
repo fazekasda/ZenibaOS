@@ -1,0 +1,54 @@
+{
+ "case": "tls_wrong_name",
+ "counters": {
+  "dns_queries": 1,
+  "peer_accepted": 1,
+  "peer_gets": 0
+ },
+ "errors": [
+  "cert-name"
+ ],
+ "events": [
+  {
+   "kind": "start"
+  },
+  {
+   "kind": "ev_net"
+  },
+  {
+   "deadline_ms": 60000,
+   "idle_ms": 15000,
+   "kind": "open",
+   "tid": 1
+  },
+  {
+   "code": "cert-name",
+   "kind": "end",
+   "tid": 1
+  },
+  {
+   "bytes": 0,
+   "digest": "00000000",
+   "kind": "body"
+  },
+  {
+   "kind": "result",
+   "latest_seq": 1,
+   "status": 6
+  }
+ ],
+ "persisted": {
+  "file_present": true,
+  "networks": [
+   "lab-net"
+  ],
+  "selected": "lab-net",
+  "state": "ok"
+ },
+ "result": {
+  "body_bytes": 0,
+  "code": "cert-name",
+  "latest_seq": 1,
+  "status": 6
+ }
+}
