@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for the N06 budget checks of experiment/netnative/audit.py.
+"""Tests for the N06 budget and N46 final audit checks of audit.py.
 
 Builds small ELF32 files and header trees in a temporary directory and
 runs the audit's pure functions on them: the ELF reader, the memp
-descriptor reader, mp_frozen_names, the header preprocessor and every
-budget check, each on a passing case and on a case one step past its
-limit.
+descriptor reader, mp_frozen_names, the header preprocessor, every
+budget check and the N46 frozen-module, native-builtin, dependency input
+set and pin extraction, all-attribute diff exact allow-list, layout and
+V1-digest checks, each on a passing case and on a case one step past its
+limit, including the real ELF + input-manifest pin extraction path, the
+content-pinned source and exact-reference derivation allow-list, and the
+every-attribute exact multiset diff with store-path hash normalization.
 
   python3 -I test_audit.py --audit PATH
 
@@ -16,6 +20,7 @@ Prints one line per check. Any failed check exits 1.
 import argparse
 import copy
 import importlib.util
+import json
 import pathlib
 import struct
 import sys
@@ -76,13 +81,15 @@ def elf32(sections, symbols):
 RODATA, BSS = 0x10001000, 0x20001000
 
 
-def sample_elf(base_ok=True):
-    """An image with two memp pools, ram_heap, frozen names and the
-    linker boundary symbols."""
+def sample_elf(base_ok=True, native=True):
+    """An image with two memp pools, ram_heap, frozen names, the native
+    module symbols and strings, and the linker boundary symbols."""
     tcp = struct.pack("<HHII", 16, 32, BSS + 0x100 if base_ok else BSS + 0x104, 0)
     udp = struct.pack("<HHII", 80, 5, BSS + 0x400, 0)
     frozen = b"main.py\0zeniba_shell.py\0"
-    rodata = tcp + udp + frozen
+    native_names = (b"zeniba_netsvc\0zeniba_wifi\0zeniba_wifiscan\0zeniba_net\0"
+                    if native else b"")
+    rodata = tcp + udp + frozen + native_names
     syms = [
         ("memp_TCP_SEG", RODATA, 12), ("memp_UDP_PCB", RODATA + 12, 12),
         ("mp_frozen_names", RODATA + 24, len(frozen)),
@@ -94,6 +101,15 @@ def sample_elf(base_ok=True):
         ("__StackLimit", BSS + 0x4000, 0), ("__StackBottom", 0x2007F000, 0),
         ("__StackTop", 0x20082000, 0), ("__psram_end__", 0x11000000, 0),
     ]
+    if native:
+        off = RODATA + 24 + len(frozen)
+        for name, size in (("zeniba_netsvc_module", len(b"zeniba_netsvc\0")),
+                           ("zeniba_wifi_module", len(b"zeniba_wifi\0")),
+                           ("zeniba_wifiscan_module", len(b"zeniba_wifiscan\0")),
+                           ("znlg_facade", len(b"zeniba_net\0")),
+                           ("znh_service_started", len(b"zeniba_net\0"))):
+            syms.append((name, off, size))
+            off += size
     return elf32([(".rodata", 1, RODATA, rodata), (".data", 1, 0x20000100, b"\0" * 64),
                   (".bss", 8, BSS, 0x3000)], syms)
 
@@ -151,7 +167,69 @@ def source_tree(root, common=COMMON, tls_common=TLS_COMMON):
                       ("extmod/mbedtls/mbedtls_config_common.h", tls_common)):
         (mp / rel).parent.mkdir(parents=True, exist_ok=True)
         (mp / rel).write_text(text)
+    for dep in ("lwip", "mbedtls", "pico-sdk", "cyw43-driver"):
+        (mp / "lib" / dep).mkdir(parents=True, exist_ok=True)
     return root
+
+
+def input_manifest(root, missing=(), extra_drvs=(), extra_srcs=(), extra_refs=()):
+    """A Nix-derived input manifest for the unit tests: reference pin
+    lines plus a full sorted set of input .drv and source paths. missing
+    names omit their pinned drv from the input set; extra_drvs and
+    extra_srcs add netnative-only inputs; extra_refs add ref name drvPath
+    lines."""
+    root.mkdir(parents=True, exist_ok=True)
+    lines = ["# image drvAttrs context + buildRoot drvAttrs context",
+             "# image-src-drv /nix/store/" + "0" * 32 + "-test-buildroot.drv"]
+    drvs, sources = set(), set()
+    for idx, n in enumerate(("micropython", "pico-sdk", "lwip", "mbedtls", "cyw43-driver")):
+        h = f"{idx + 1:032x}"
+        drv = f"/nix/store/{h}-{n}.drv"
+        out = f"/nix/store/{h[:-1]}f-{n}-source"
+        lines.append(f"pin {n} rev-{n} {drv} {out}")
+        if n not in missing:
+            drvs.add(drv)
+    for name, path in extra_refs:
+        lines.append(f"ref {name} {path}")
+    for path in extra_drvs:
+        drvs.add(path)
+    for path in extra_srcs:
+        sources.add(path)
+    for path in sorted(drvs):
+        lines.append(f"drv {path}")
+    for path in sorted(sources):
+        lines.append(f"src {path}")
+    p = root / "input-manifest.txt"
+    p.write_text("\n".join(lines) + "\n")
+    return p
+
+
+def pin_elf(root, mbed="3.6.6", sdk="2.3.0",
+            mp_tag="bw-1.29.0-gc-zenibaos-netnative", fw="JCYW_TEST_FW"):
+    root.mkdir(parents=True, exist_ok=True)
+    ro = bytearray()
+
+    def put(data):
+        off = len(ro)
+        ro.extend(data + b"\0")
+        return RODATA + off
+
+    put(f"3.4.0; MicroPython {mp_tag} on 2026-09-23".encode())
+    put(b"MicroPython-1.29.0-arm--with-newlib4.4.0")
+    put(f"Mbed TLS {mbed}".encode())
+    put(fw.encode())
+    sdk_addr = put(sdk.encode())
+    entry_addr = RODATA + len(ro)
+    ro.extend(struct.pack("<HHII", 6, 0x5052, 0x5360B3AB, sdk_addr))
+    binary_info_addr = 0x10002000
+    p = root / "pin.elf"
+    p.write_bytes(elf32([
+        (".rodata", 1, RODATA, bytes(ro)),
+        (".binary_info", 1, binary_info_addr, struct.pack("<I", entry_addr)),
+        (".data", 1, 0x20000100, b"\0" * 64),
+        (".bss", 8, BSS, 0x3000),
+    ], []))
+    return p
 
 
 def failing(results):
@@ -291,10 +369,16 @@ def main():
     mutant("lwipopts UDP count", lambda f: None, lwip=dict(lw, MEMP_NUM_UDP_PCB=6), expect="MEMP_NUM_UDP_PCB")
     mutant("lwipopts MEM_SIZE", lambda f: None, lwip=dict(lw, MEM_SIZE=8004), expect="MEM_SIZE matches")
     mutant("free one byte short", lambda f: None, free=m.FREE_MIN - 1, expect="keeps at least")
-    # The netnative reserve is its own enforced floor (N45), below the V1 one.
+    # The V1 floor and the netnative-only reserve, exactly at the boundary.
+    check(m.FREE_MIN == 384 * 1024 == 393216, "the V1 384 KiB floor is unchanged")
+    check(m.FREE_MIN_NETNATIVE == 320 * 1024 == 327680, "the native-only reserve is 320 KiB")
     check(m.FREE_MIN_NETNATIVE < m.FREE_MIN, "the netnative reserve is below the V1 floor")
+    check(not failing(m.budget_checks("t", base, lw, tls, m.FREE_MIN, m.FREE_MIN)),
+          "the V1 floor passes at exactly 384 KiB")
+    check(failing(m.budget_checks("t", base, lw, tls, m.FREE_MIN - 1, m.FREE_MIN)),
+          "one byte under the V1 floor fails")
     check(not failing(m.budget_checks("t", base, lw, tls, m.FREE_MIN_NETNATIVE, m.FREE_MIN_NETNATIVE)),
-          "the netnative reserve passes at its floor")
+          "the netnative reserve passes at exactly 320 KiB")
     check(failing(m.budget_checks("t", base, lw, tls, m.FREE_MIN_NETNATIVE - 1, m.FREE_MIN_NETNATIVE)),
           "one byte under the netnative reserve fails")
     check(failing(m.budget_checks("t", base, lw, tls, m.FREE_MIN_NETNATIVE)),
@@ -315,15 +399,26 @@ def main():
     if header.is_file():
         check(not failing(m.layout_checks(m.layout_table(header.read_text()))),
               "the repository's zeniba_layout.h holds the V1 table")
+    check(m.V1_LAYOUT["FIRMWARE"] == (0, 2 * 1024 * 1024),
+          "the V1 firmware partition is still 2 MiB")
     table = dict(m.V1_LAYOUT)
     check(not failing(m.layout_checks(table)), "the V1 table passes")
     table["PUBLIC"] = (0x300000, 0xC01000)
     check(failing(m.layout_checks(table)), "a public partition one sector larger fails")
+    moved = dict(m.V1_LAYOUT)
+    moved["PUBLIC"] = (0x301000, 0xC00000)
+    check(failing(m.layout_checks(moved)), "a moved volume offset fails")
+    short = dict(m.V1_LAYOUT)
+    short["FIRMWARE"] = (0, 0x1FF000)
+    check(failing(m.layout_checks(short)), "a firmware partition smaller than 2 MiB fails")
     check(failing(m.layout_checks({k: v for k, v in m.V1_LAYOUT.items() if k != "RESERVED"})),
           "a missing partition fails")
     text = "".join("#define ZF_%s_OFFSET 0x%06Xu\n#define ZF_%s_BYTES 0x%06Xu\n" % (n, o, n, s)
                    for n, (o, s) in m.V1_LAYOUT.items())
     check(m.layout_table(text) == m.V1_LAYOUT, "layout_table reads the header defines")
+    lines = "\n".join(m.layout_lines(m.V1_LAYOUT))
+    check("FIRMWARE" in lines and "0x200000" in lines and "PUBLIC" in lines and "0x300000" in lines,
+          "layout_lines reports the 2 MiB firmware partition and the volume offsets")
     # The lists of the real image are N45's; these cases run on empty ones.
     real_lists = (m.FROZEN_ADDED, m.FROZEN_REMOVED)
     m.FROZEN_ADDED = m.FROZEN_REMOVED = ()
@@ -338,12 +433,443 @@ def main():
     check(failing(m.frozen_checks(["a.py"], ["a.py"] + gone[:-1] + ["other.py"])), "an unlisted removal fails")
     check(failing(m.frozen_checks(["a.py"], ["a.py"])), "a listed module still frozen fails")
 
-    # The report lines carry the deltas.
+    # N46: each rule's helper passes and a mutant fails its own check.
+    nn_names = ["main.py", "zeniba_shell.py"]
+    cand_names = nn_names + list(m.FROZEN_REMOVED)
+    nn_elf = m.Elf(sample_elf())
+    check(not failing(m.module_checks("t", nn_elf, nn_names, cand_names)),
+          "the frozen replacement and native builtin checks pass on the sample ELF")
+    bad = failing(m.module_checks("t", nn_elf, nn_names + ["zeniba_netapi.py"], cand_names))
+    check(len(bad) == 1 and "replaced V1 Python module" in bad[0],
+          "a fake frozen table that still contains zeniba_netapi fails (%r)" % bad)
+    bad = failing(m.module_checks("t", nn_elf, nn_names, nn_names + list(m.FROZEN_REMOVED[:-1])))
+    check(len(bad) == 1 and "candidate freezes every module" in bad[0],
+          "a candidate missing a replaced module fails (%r)" % bad)
+    e = m.Elf(sample_elf())
+    e.symbols.pop("zeniba_wifi_module")
+    bad = failing(m.module_checks("t", e, nn_names, cand_names))
+    check(len(bad) == 1 and "native module zeniba_wifi" in bad[0],
+          "a missing native builtin symbol fails (%r)" % bad)
+    e = m.Elf(sample_elf())
+    e.symbols.pop("znlg_facade")
+    bad = failing(m.module_checks("t", e, nn_names, cand_names))
+    check(len(bad) == 1 and "native module zeniba_net" in bad[0],
+          "a missing zeniba_net facade symbol fails (%r)" % bad)
+    bad = failing(m.module_checks("t", m.Elf(sample_elf(native=False)), nn_names, cand_names))
+    check(len(bad) == 4 and all("native module" in b for b in bad),
+          "missing native module symbols and strings fail (%r)" % bad)
+    suffix = m.Elf(elf32([(".rodata", 1, RODATA, b"xzeniba_net\0")], []))
+    check(not m.elf_has_string(suffix, "zeniba_net"),
+          "elf_has_string rejects a module name that is only a string suffix")
+    check(m.elf_has_string(nn_elf, "zeniba_net"),
+          "elf_has_string accepts an exact NUL-terminated module name")
+
+    check(not failing(m.digest_checks(m.V1_UF2_SHA256, "0" * 64)),
+          "the V1 digest matches and the native digest differs")
+    bad = failing(m.digest_checks("0" * 64, "1" * 64))
+    check(len(bad) == 1 and "candidate UF2 digest" in bad[0],
+          "a V1 candidate UF2 digest mismatch fails (%r)" % bad)
+    bad = failing(m.digest_checks(m.V1_UF2_SHA256, m.V1_UF2_SHA256))
+    check(len(bad) == 1 and "netnative UF2 digest" in bad[0],
+          "equal candidate and netnative UF2 digests fail (%r)" % bad)
+
+    # N46: input sets and pins come from the image derivation's whole
+    # input manifest plus the built ELF evidence; rule B diffs every
+    # drvAttrs attribute and checks exact attr-line allow-list entries.
+    pin_elf_path = pin_elf(tmp / "pin-elf")
+    pin_file = input_manifest(tmp / "pin-inputs")
+    extracted = m.extract_pins(pin_elf_path, pin_file)
+    check(set(extracted) == set(m.PIN_NAMES)
+          and extracted["micropython"][0] == "rev-micropython"
+          and extracted["micropython"][1].endswith("-micropython.drv")
+          and extracted["micropython"][2].endswith("-micropython-source")
+          and extracted["pico-sdk"][3] == "binary_info=2.3.0"
+          and extracted["lwip"][3] == "no-embedded-version"
+          and extracted["mbedtls"][3] == "banner=3.6.6"
+          and extracted["cyw43-driver"][3] == "firmware=JCYW_TEST_FW",
+          "extract_pins reads derivation input paths and ELF evidence (%r)" % extracted)
+    text = m.format_pins(extracted)
+    check(m.parse_pins(text) == extracted,
+          "extract_pins -> format_pins -> parse_pins round-trips")
+    cand_pin_elf = pin_elf(tmp / "pin-cand",
+                           mp_tag="bw-1.29.0-gc-zenibaos-v1-candidate")
+    check(m.extract_pins(cand_pin_elf, pin_file) == extracted,
+          "the image-specific banner suffix is normalized out of the MicroPython pin")
+    mutant = m.extract_pins(pin_elf(tmp / "pin-mut-elf", mbed="3.6.7"), pin_file)
+    bad = failing(m.pin_checks(extracted, mutant))
+    check(bad == ["pin mbedtls: native and V1 match"],
+          "a changed ELF version string changes the extracted manifest and fails that pin (%r)" % bad)
+    missing_pins = input_manifest(tmp / "pin-inputs-missing", missing=("lwip",))
+    mutant = m.extract_pins(pin_elf_path, missing_pins)
+    bad = failing(m.pin_checks(extracted, mutant))
+    check(bad == ["pin lwip: native and V1 match"],
+          "a netnative input set missing a pinned input fails only that pin (%r)" % bad)
+
+    good_manifest = m.parse_input_manifest(pin_file.read_text())
+    check(good_manifest["pins"]["lwip"][0] == "rev-lwip"
+          and good_manifest["pins"]["lwip"][1].endswith("-lwip.drv")
+          and good_manifest["pins"]["lwip"][2].endswith("-lwip-source")
+          and any(p.endswith("-lwip.drv") for p in good_manifest["drvs"]),
+          "parse_input_manifest reads reference pins and the full drv set")
+    try:
+        m.parse_input_manifest("pin lwip rev drv out\n")
+        check(False, "parse_input_manifest refuses a manifest without every pin")
+    except ValueError:
+        check(True, "parse_input_manifest refuses a manifest without every pin")
+    try:
+        m.parse_input_manifest(pin_file.read_text() + "bogus line\n")
+        check(False, "parse_input_manifest refuses an unknown line")
+    except ValueError:
+        check(True, "parse_input_manifest refuses an unknown line")
+
+    check(not failing(m.input_checks(good_manifest, good_manifest, {})),
+          "equal input sets and reference pins pass rule A")
+    h32 = "a" * 32
+    allowed_drv = f"/nix/store/{h32}-netnative-n45-runtime.drv"
+    allowed_dir = tmp / "pin-inputs-allow"
+    allowed_dir.mkdir(parents=True, exist_ok=True)
+    allowed_src = allowed_dir / ("a" * 32 + "-lwip-dns-flush.patch")
+    allowed_src.write_bytes(b"diff --git a/x b/x\n")
+    allowed_src_sha = m.hash_file_sha256(allowed_src)
+    input_allow_text = json.dumps({"inputs": [
+        {"kind": "derivation", "name": "netnative-n45-runtime.drv",
+         "ref": "runtime",
+         "reason": "N45: native runtime source directory (production service and net leaves)"},
+        {"kind": "source", "name": "lwip-dns-flush.patch",
+         "sha256": allowed_src_sha,
+         "repo_file": "experiment/netnative/patches/lwip-dns-flush.patch",
+         "reason": "N23: byte-identical copy of experiment/netnative/patches/lwip-dns-flush.patch"},
+    ]})
+    input_allow = m.parse_input_allow(input_allow_text)
+    allow_file = input_manifest(tmp / "pin-inputs-allow",
+                                extra_drvs=(allowed_drv,), extra_srcs=(allowed_src,),
+                                extra_refs=(("runtime", allowed_drv),))
+    allow_manifest = m.parse_input_manifest(allow_file.read_text())
+    check(not failing(m.input_checks(allow_manifest, good_manifest, input_allow)),
+          "content-pinned source and exact-reference derivation pass rule A")
+    bad_src_dir = tmp / "pin-inputs-bad-content"
+    bad_src_dir.mkdir(parents=True, exist_ok=True)
+    bad_src = bad_src_dir / ("b" * 32 + "-lwip-dns-flush.patch")
+    bad_src.write_bytes(b"different patch bytes\n")
+    bad_src_manifest = m.parse_input_manifest(
+        input_manifest(tmp / "pin-inputs-bad-content", extra_srcs=(bad_src,)).read_text())
+    bad = failing(m.input_checks(bad_src_manifest, good_manifest, input_allow))
+    check(bad == ["input lwip-dns-flush.patch: allow-listed source content SHA-256 matches"],
+          "a same-named source with different content fails only the content-hash rule (%r)" % bad)
+    bad_ref = f"/nix/store/{'e' * 32}-netnative-n45-runtime.drv"
+    bad_ref_manifest = m.parse_input_manifest(
+        input_manifest(tmp / "pin-inputs-bad-ref", extra_drvs=(bad_ref,),
+                       extra_refs=(("runtime", allowed_drv),)).read_text())
+    bad = failing(m.input_checks(bad_ref_manifest, good_manifest, input_allow))
+    check(bad == ["input netnative-n45-runtime.drv: allow-listed derivation is the repo-built reference drvPath"],
+          "a same-named derivation not at the reference drvPath fails only the derived-ref rule (%r)" % bad)
+    check(all(k in input_allow_text for k in
+              ("repo_file", "sha256", "experiment/netnative/patches/lwip-dns-flush.patch")),
+          "source allow entries record the repo file and SHA-256")
+    other_drv = f"/nix/store/{'b' * 32}-lwip-alt-source.drv"
+    extra_file = input_manifest(tmp / "pin-inputs-extra", extra_drvs=(other_drv,))
+    extra_manifest = m.parse_input_manifest(extra_file.read_text())
+    bad = failing(m.input_checks(extra_manifest, good_manifest, input_allow))
+    check(bad == ["input lwip-alt-source.drv: netnative-only input is allow-listed"],
+          "a netnative-only different lwIP input fails only the input allow-list (%r)" % bad)
+    patch_path = f"/nix/store/{'c' * 32}-evil-extra.patch"
+    extra_patch = m.parse_input_manifest(
+        input_manifest(tmp / "pin-inputs-extra-patch", extra_srcs=(patch_path,)).read_text())
+    bad = failing(m.input_checks(extra_patch, good_manifest, input_allow))
+    check(bad == ["input evil-extra.patch: netnative-only input is allow-listed"],
+          "a netnative-only patch input fails only the input allow-list (%r)" % bad)
+    missing_file = input_manifest(tmp / "pin-inputs-net-missing", missing=("lwip",))
+    missing_manifest = m.parse_input_manifest(missing_file.read_text())
+    bad = failing(m.input_checks(missing_manifest, good_manifest, input_allow))
+    check(bad == ["input pin lwip: exact reference drvPath/outPath is present in both images",
+                  "inputs present only in V1 are not pinned dependencies"],
+          "a reference pin missing from netnative fails its input pin and V1-only rules (%r)" % bad)
+    lwip_drv = good_manifest["pins"]["lwip"][1]
+    cand_only = m.parse_input_manifest(
+        input_manifest(tmp / "pin-inputs-cand-only", missing=("lwip",)).read_text())
+    # Swap sides: cand_only lacks the lwip pin input, so its input is
+    # V1-only and must fail the candidate-only pinned-dependency rule.
+    bad = failing(m.input_checks(cand_only, good_manifest, input_allow))
+    check(len(bad) == 2 and "input pin lwip" in bad[0]
+          and bad[1] == "inputs present only in V1 are not pinned dependencies",
+          "a pinned dependency missing from netnative also fails the V1-only input rule (%r)" % bad)
+    benign_cand_only = f"/nix/store/{'d' * 32}-benign-launcher.drv"
+    cand_extra = m.parse_input_manifest(
+        input_manifest(tmp / "pin-inputs-cand-extra", extra_drvs=(benign_cand_only,)).read_text())
+    check(not failing(m.input_checks(good_manifest, cand_extra, input_allow)),
+          "a V1-only non-pinned input is reported but does not fail")
+    ilines = "\n".join(m.input_lines(allow_manifest, good_manifest, input_allow))
+    check("derivation input sets" in ilines and "drv " in ilines and "src " in ilines
+          and allowed_drv in ilines and "netnative-only inputs" in ilines
+          and "N45: native runtime source directory" in ilines
+          and allowed_src_sha in ilines,
+          "input_lines records full sorted input sets, content hashes and allow-list reasons")
+    check("NOT ALLOW-LISTED" in "\n".join(m.input_lines(extra_manifest, good_manifest, input_allow)),
+          "input_lines marks a netnative-only input without an allow-list reason")
+    for label, bad_input_allow in (
+        ("source without sha256", {"inputs": [{"kind": "source", "name": "p.patch",
+         "repo_file": "r.patch", "reason": "copy of r.patch"}]}),
+        ("source reason without repo file", {"inputs": [{"kind": "source", "name": "p.patch",
+         "sha256": "0" * 64, "repo_file": "r.patch", "reason": "no path here"}]}),
+        ("derivation without ref", {"inputs": [{"kind": "derivation", "name": "x.drv",
+         "reason": "r"}]}),
+        ("duplicate input allow name", {"inputs": [
+            {"kind": "derivation", "name": "x.drv", "ref": "a", "reason": "r"},
+            {"kind": "derivation", "name": "x.drv", "ref": "b", "reason": "r"}]}),
+    ):
+        try:
+            m.parse_input_allow(json.dumps(bad_input_allow))
+            check(False, "parse_input_allow refuses %s" % label)
+        except ValueError:
+            check(True, "parse_input_allow refuses %s" % label)
+    try:
+        m.parse_input_manifest(pin_file.read_text() + "ref onlytwo\n")
+        check(False, "parse_input_manifest refuses a malformed ref line")
+    except ValueError:
+        check(True, "parse_input_manifest refuses a malformed ref line")
+
+    pins = {n: ("rev-" + n, "/nix/store/" + n + ".drv", "/nix/store/" + n, "elf-" + n)
+            for n in m.PIN_NAMES}
+    check(not failing(m.pin_checks(pins, dict(pins))),
+          "the SDK and dependency pins pass when both images match")
+    badpins = dict(pins)
+    badpins["lwip"] = ("other-rev", pins["lwip"][1], pins["lwip"][2], pins["lwip"][3])
+    bad = failing(m.pin_checks(pins, badpins))
+    check(len(bad) == 1 and "pin lwip" in bad[0], "a changed lwIP pin fails (%r)" % bad)
+    badpins = dict(pins)
+    badpins.pop("cyw43-driver")
+    bad = failing(m.pin_checks(pins, badpins))
+    check(len(bad) == 1 and "pin cyw43-driver" in bad[0], "a missing pin fails (%r)" % bad)
+    badpins = dict(pins)
+    badpins["lwip"] = (pins["lwip"][0], "missing", "-", pins["lwip"][3])
+    bad = failing(m.pin_checks(pins, badpins))
+    check(len(bad) == 1 and "pin lwip" in bad[0], "a missing input derivation fails that pin (%r)" % bad)
+    text = "".join("%s %s %s %s %s\n" % ((n,) + pins[n]) for n in m.PIN_NAMES)
+    check(m.parse_pins(text) == pins, "parse_pins reads the pin manifest")
+    check("input-pins" not in m.pin_lines(pins)[0],
+          "the pin report names derivation inputs, not the shared source tree")
+    try:
+        m.parse_pins("lwip onlytwo\n")
+        check(False, "parse_pins refuses a malformed line")
+    except ValueError:
+        check(True, "parse_pins refuses a malformed line")
+    try:
+        m.parse_pins(text + text)
+        check(False, "parse_pins refuses a duplicate pin")
+    except ValueError:
+        check(True, "parse_pins refuses a duplicate pin")
+    lines = "\n".join(m.pin_lines(pins))
+    check(all(n in lines and all(v in lines for v in pins[n]) for n in m.PIN_NAMES),
+          "pin_lines reports every pin revision, input derivation, input path and ELF evidence")
+
+    # Rule B: every drvAttrs attribute (strings, lists, numbers, booleans,
+    # nested sets) is diffed in both directions; every added or removed
+    # line must match an exact (attr, line) allow-list entry. Store-path
+    # hashes are normalized narrowly before diffing and lookup.
+    check(m.normalize_store_hashes(
+        "x /nix/store/" + "a" * 32 + "-foo/y z") == "x /nix/store/HASH-foo/y z",
+        "normalize_store_hashes replaces only the 32-character hash segment")
+    check(m.attr_lines("a\nb\n") == ["a", "b"],
+          "attr_lines splits string attributes into lines")
+    check(m.attr_lines(["x", {"b": 1, "a": True}, 3])
+          == ['"x"', '{"a":true,"b":1}', "3"],
+          "attr_lines serializes list elements one per line and nested values as JSON")
+    check(m.attr_lines(False) == ["false"] and m.attr_lines(None) == ["null"],
+          "attr_lines serializes booleans and null as JSON lines")
+    all_types = ('{"s":"a","l":["x",2],"i":3,"b":true,"n":null,'
+                 '"d":{"k":"v"}}')
+    check(m.parse_drv_attrs(all_types)["d"] == {"k": "v"}
+          and m.parse_drv_attrs(all_types)["l"] == ["x", 2],
+          "parse_drv_attrs reads strings, lists, numbers, booleans, null and sets")
+    try:
+        m.parse_drv_attrs('["not", "an", "object"]')
+        check(False, "parse_drv_attrs refuses a non-object")
+    except ValueError:
+        check(True, "parse_drv_attrs refuses a non-object")
+
+    allow_text = ('{"entries":[{"attr":"postUnpack","reason":"test block",'
+                  '"lines":["one",{"line":"two","count":2}]}]}')
+    parsed_allow = m.parse_allow_list(allow_text)
+    check(parsed_allow == {("postUnpack", "one"): ("test block", 1),
+                           ("postUnpack", "two"): ("test block", 2)},
+          "parse_allow_list reads exact grouped attr-line entries with reasons and counts")
+    for label, bad_json in (
+        ("no entries list", '{"other":[]}'),
+        ("empty reason", '{"entries":[{"attr":"a","reason":" ","lines":["x"]}]}'),
+        ("multiline reason", '{"entries":[{"attr":"a","reason":"x\ny","lines":["x"]}]}'),
+        ("no lines", '{"entries":[{"attr":"a","reason":"r","lines":[]}]}'),
+        ("multiline line", '{"entries":[{"attr":"a","reason":"r","lines":["x\ny"]}]}'),
+        ("zero count", '{"entries":[{"attr":"a","reason":"r",'
+                       '"lines":[{"line":"x","count":0}]}]}'),
+        ("boolean count", '{"entries":[{"attr":"a","reason":"r",'
+                           '"lines":[{"line":"x","count":true}]}]}'),
+        ("duplicate key", '{"entries":[{"attr":"a","reason":"r","lines":["x"]},'
+                          '{"attr":"a","reason":"r2","lines":["x"]}]}'),
+    ):
+        try:
+            m.parse_allow_list(bad_json)
+            check(False, "parse_allow_list refuses %s" % label)
+        except ValueError:
+            check(True, "parse_allow_list refuses %s" % label)
+
+    # A passing all-attribute diff: added and removed lines, a list-valued
+    # attribute change, booleans, a missing attribute and a path difference
+    # that normalization makes equal.
+    cand_attrs = {
+        "name": "cand",
+        "disable": True,
+        "cmakeFlags": ["-DONE=1"],
+        "postUnpack": "mp=micropython\necho base\npatch modlwip\n",
+        "installPhase": "install /nix/store/" + "a" * 32 + "-runtime/lib.a $out/lib.a\n",
+    }
+    good_nn = {
+        "name": "nn",
+        "disable": False,
+        "cmakeFlags": ["-DONE=1", "-DTWO=2"],
+        "postUnpack": "mp=micropython\necho base\nadded line\n",
+        "installPhase": "install /nix/store/" + "b" * 32 + "-runtime/lib.a $out/lib.a\n",
+        "postPatch": ["echo list added"],
+    }
+    allowed_lines = {
+        ("name", "cand"), ("name", "nn"),
+        ("disable", "true"), ("disable", "false"),
+        ("cmakeFlags", '"-DTWO=2"'),
+        ("postUnpack", "added line"), ("postUnpack", "patch modlwip"),
+        ("postPatch", '"echo list added"'),
+    }
+    allow = {(attr, line): "reviewed:%s" % attr for attr, line in allowed_lines}
+    entries, summaries = m.attr_diff_entries(good_nn, cand_attrs, allow)
+    check(not failing(m.attr_checks(entries)),
+          "all allow-listed added/removed lines pass rule B")
+    check(any(e["attr"] == "postUnpack" and e["side"] == "added"
+              and e["line"] == "added line" and e["allowed"] for e in entries)
+          and any(e["attr"] == "postUnpack" and e["side"] == "removed"
+                  and e["line"] == "patch modlwip" and e["allowed"] for e in entries)
+          and any(e["attr"] == "cmakeFlags" and e["side"] == "added"
+                  and e["line"] == '"-DTWO=2"' and e["allowed"] for e in entries)
+          and any(e["attr"] == "postPatch" and e["side"] == "added"
+                  and e["line"] == '"echo list added"' and e["allowed"] for e in entries),
+          "attr_diff_entries sees added and removed lines in string and list attrs")
+    check(any(s["attr"] == "installPhase" and s["added"] == 0 and s["removed"] == 0
+              for s in summaries),
+          "store-path hash normalization makes a hash-only path difference equal")
+    diff_text = "\n".join(m.attr_diff_lines(entries, summaries))
+    check("every drvAttrs attribute" in diff_text
+          and "/nix/store/HASH- only" in diff_text
+          and "attr postUnpack: added 1 (allowed 1), removed 1 (allowed 1)" in diff_text
+          and "attr cmakeFlags: added 1 (allowed 1), removed 0 (allowed 0)" in diff_text
+          and "+ added line  [allowed: reviewed:postUnpack]" in diff_text
+          and "- patch modlwip  [allowed: reviewed:postUnpack]" in diff_text,
+          "attr_diff_lines reports normalization, per-attribute allowed counts and lines")
+
+    # Exact matching, not regex or substring, and attribute name is part of
+    # the key.
+    regex_allow = m.parse_allow_list(
+        '{"entries":[{"attr":"postPatch","reason":"literal only","lines":[".*"]}]}')
+    regex_entries, _ = m.attr_diff_entries(
+        {"postPatch": "sed -i 's|a|b|' $mp/ports/rp2/main.c"}, {}, regex_allow)
+    bad = failing(m.attr_checks(regex_entries))
+    check(bad == ["netnative: added line in postPatch is allow-listed"],
+          "the allow-list is exact, not regex or substring (%r)" % bad)
+    same_attr_entries, _ = m.attr_diff_entries(
+        {"postPatch": "added line"}, {},
+        {("postPatch", "added line"): "reason"})
+    check(not failing(m.attr_checks(same_attr_entries)),
+          "an allow-list entry matches its exact attribute and line")
+    wrong_attr_entries, _ = m.attr_diff_entries(
+        {"postUnpack": "added line"}, {},
+        {("postPatch", "added line"): "reason"})
+    check(failing(m.attr_checks(wrong_attr_entries))
+          == ["netnative: added line in postUnpack is allow-listed"],
+          "an allow-list entry does not match the same line in another attribute")
+
+    # List-valued flags attr adds one line and fails only the added-line rule.
+    list_entries, _ = m.attr_diff_entries(
+        {"cmakeFlags": ["-DONE=1", "-DZENIBA_N46_UNLISTED=ON"]},
+        {"cmakeFlags": ["-DONE=1"]}, {})
+    check([e["line"] for e in list_entries] == ['"-DZENIBA_N46_UNLISTED=ON"']
+          and failing(m.attr_checks(list_entries))
+          == ["netnative: added line in cmakeFlags is allow-listed"],
+          "a list-valued flags attr added line fails only rule B (%r)"
+          % failing(m.attr_checks(list_entries)))
+
+    # An added $mp/... alias line is not resolved or excused; it must be on
+    # the exact allow-list like every other added line.
+    alias_entries, _ = m.attr_diff_entries(
+        {"postPatch": "sed -i 's|foo|bar|' $mp/ports/rp2/main.c"}, {}, {})
+    check(failing(m.attr_checks(alias_entries))
+          == ["netnative: added line in postPatch is allow-listed"],
+          "an added $mp/... edit line fails the exact added-line rule")
+    check(any(e["line"] == "sed -i 's|foo|bar|' $mp/ports/rp2/main.c"
+              and not e["allowed"] for e in alias_entries),
+          "the alias line is present in the diff entries")
+
+    # Removed lines (including an inherited patch block) are diffed and
+    # reported; multiple unlisted removed lines in one attr/side aggregate
+    # to one failure while the report lists every removed line.
+    rem_cand = {
+        "postUnpack": "keep\n# block\npatch -d $mp -p1 modlwip-nonblocking-send.patch\nfi\nkeep2\n"}
+    rem_nn = {"postUnpack": "keep\nkeep2\n"}
+    rem_entries, rem_summaries = m.attr_diff_entries(rem_nn, rem_cand, {})
+    check([e["line"] for e in rem_entries]
+          == ["# block", "patch -d $mp -p1 modlwip-nonblocking-send.patch", "fi"]
+          and all(e["side"] == "removed" for e in rem_entries),
+          "attr_diff_entries sees removed V1 lines")
+    bad = failing(m.attr_checks(rem_entries))
+    check(bad == ["netnative: removed V1 line in postUnpack is allow-listed"],
+          "unlisted removed lines fail one removed-line rule (%r)" % bad)
+    rem_text = "\n".join(m.attr_diff_lines(rem_entries, rem_summaries))
+    check("- # block  [NOT ALLOW-LISTED]" in rem_text
+          and "attr postUnpack: added 0 (allowed 0), removed 3 (allowed 0)" in rem_text,
+          "attr_diff_lines emits every removed line and allowed-removed count")
+    allowed_rem = {("postUnpack", line): "reviewed removal" for line in
+                   ("# block", "patch -d $mp -p1 modlwip-nonblocking-send.patch", "fi")}
+    rem_ok_entries, _ = m.attr_diff_entries(rem_nn, rem_cand, allowed_rem)
+    check(not failing(m.attr_checks(rem_ok_entries)),
+          "a reviewed removed-line allow-list entry passes rule B")
+    modified_allow = {("postUnpack", "added line"): "reason"}
+    mod_entries, _ = m.attr_diff_entries(
+        {"postUnpack": "added line --extra"}, {}, modified_allow)
+    check(failing(m.attr_checks(mod_entries))
+          == ["netnative: added line in postUnpack is allow-listed"],
+          "a changed allow-listed line is no longer exact (%r)"
+          % failing(m.attr_checks(mod_entries)))
+
+    # Rule B is count-aware (multiset): one allowed occurrence accepts one
+    # copy, a second copy fails, and an explicit count of two accepts two.
+    dup_entries, _ = m.attr_diff_entries(
+        {"postUnpack": "one\none\n"}, {}, {("postUnpack", "one"): ("reason", 1)})
+    check([e["allowed"] for e in dup_entries] == [True, False]
+          and dup_entries[1]["over_count"]
+          and failing(m.attr_checks(dup_entries))
+          == ["netnative: added line in postUnpack is allow-listed"],
+          "a duplicated allowed line fails rule B as a multiset")
+    dup_text = "\n".join(m.attr_diff_lines(dup_entries, []))
+    check("NOT ALLOW-LISTED: exceeds allow-list count" in dup_text,
+          "attr_diff_lines marks a duplicated allowed line as over count")
+    two_entries, _ = m.attr_diff_entries(
+        {"postUnpack": "one\none\n"}, {}, {("postUnpack", "one"): ("reason", 2)})
+    check(not failing(m.attr_checks(two_entries)),
+          "an explicit allow-list count of two accepts two occurrences")
+    _, _, empty_results = m.drv_attr_checks({}, {"postUnpack": "x"}, {})
+    check(failing(empty_results)
+          == ["the image drvAttrs manifests are non-empty"],
+          "an empty drvAttrs manifest fails instead of skipping rule B")
+
+    # The report lines carry the deltas, native floor margin and net summary.
     lines = m.budget_lines(base, base, cfg, cfg, m.FREE_MIN, m.FREE_MIN + 8, 1000, 992)
     text = "\n".join(lines)
     check("firmware use" in text and "delta +8" in text and "delta -8" in text,
           "budget_lines reports the partition deltas")
     check(any(l.startswith("TCP_SEG") and "16 x 32 = 515" in l for l in lines), "budget_lines lists pools")
+    check("native floor margin" in text and str(m.FREE_MIN - m.FREE_MIN_NETNATIVE) in text,
+          "budget_lines reports the margin above the native floor")
+    check(text.count("native floor margin") == 1,
+          "budget_lines reports the native floor margin once")
+    check("net flash cost: 8 bytes more used (+8)" in text,
+          "budget_lines states the net flash cost versus V1")
+    check("SRAM GC heap delta: +0 bytes" in text and "frozen module delta: +0 modules" in text,
+          "budget_lines states the GC heap and frozen module deltas")
 
     if failures:
         print("%d check(s) failed" % len(failures), file=sys.stderr)
