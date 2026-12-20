@@ -148,6 +148,15 @@
 #            responder: ASan and UBSan and plain, injected name conflicts,
 #            allocation failures, a model differential, planted mutants,
 #            an Arm compile and source greps for a second stack.
+# mdnsBrowseTests: firmware/net/mdns_browse.c, bounded DNS-SD browsing and
+#            resolution (N75), over the pinned lwIP core with IGMP and the
+#            real mDNS responder/search code and two small search patches
+#            applied to a copy: PTR/SRV/TXT/A in one packet and split,
+#            duplicate updates, expiry and goodbye, table overflow,
+#            malformed records, cancel with pending timers, epoch/address
+#            invalidation, owner reset and concurrent browses, with ASan
+#            and UBSan and plain, planted mutants, an Arm compile and source
+#            greps for a second stack.
 # portLockLink: patches/n14a-runtime-port-lock.patch, the port lock of
 #            zeniba_net_ops.h in zeniba_runtime.c (N14a). Applies the N13
 #            and N14a patches to a copy of the runtime, adds
@@ -2213,6 +2222,72 @@ PYDUP
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # Needs no image and no unix port. 12 cases, 2 builds, 40 mutants and the
+  # Arm compile. The greps check the source for what the module must not
+  # contain: a second responder, UDP PCB or group join, and any read of
+  # profile, IPC, settings or wearer data; it drives lwIP search only.
+  mdnsBrowseTests =
+    pkgs.runCommandCC "check-netnative-mdns-browse-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./patches/lwip-mdns-pending.patch
+            ./patches/lwip-mdns-search.patch
+            ./test/lwip/include
+            ./test/native/mdns_browse
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/mdns_browse/run.sh" "$src/firmware/net" \
+          ${lwipSrc} "$src/experiment/netnative/test/lwip/include" \
+          "$src/experiment/netnative/patches/lwip-mdns-pending.patch" \
+          "$src/experiment/netnative/patches/lwip-mdns-search.patch" "$TMPDIR/mdns-browse" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* ' test-log)" -eq 50
+        test "$(grep -c '^ok   [a-z]' test-log | tr -d ' ')" -eq 71
+        grep -qx 'ok   a browse collects PTR, SRV, TXT and A from one packet' test-log
+        grep -qx 'ok   repeated answers update in place and only changed data bumps the sequence' test-log
+        grep -qx 'ok   a 63-byte TXT item is accepted and 64 is rejected' test-log
+        grep -qx 'ok   TTL expiry and goodbye remove entries' test-log
+        grep -qx 'ok   a full instance table refuses new instances without overwriting' test-log
+        grep -qx 'ok   malformed and oversized records are ignored' test-log
+        grep -qx 'ok   cancel stops searches and leaves no timer' test-log
+        grep -qx 'ok   interface epoch and address changes invalidate every result' test-log
+        grep -qx 'ok   owner cancel, VM reset and re-registration clean up' test-log
+        grep -qx 'ok   concurrent browses keep separate results and respect the limit' test-log
+        grep -qx 'ok   DNS-SD names match without regard to case' test-log
+        grep -qx 'ok   a compression loop in a PTR rdata name is ignored' test-log
+        grep -qx 'ok   a compression pointer outside the packet is ignored' test-log
+        grep -qx 'ok   a DNS-SD label longer than 63 bytes is ignored' test-log
+        grep -qx 'ok   a DNS-SD name longer than 255 bytes is ignored' test-log
+        grep -qx 'ok   a truncated mDNS header is ignored' test-log
+        grep -qx 'ok   header counts larger than the packet are ignored' test-log
+        grep -qx 'ok   PTR and SRV records whose rd_length runs past the packet end are rejected' test-log
+        grep -qx 'ok   A and TXT records whose rd_length runs past the packet end are rejected' test-log
+        grep -qx 'ok   an SRV record shorter than 6 bytes with a bad name is ignored' test-log
+        grep -qx 'ok   arm compile' test-log
+        grep -qx 'mdns browse host tests: ok' test-log
+        if grep -Eiq '\b(mdns_resp_init|udp_new|udp_bind|udp_recv|igmp_[a-z]+|profile|ipc|settings|wearer|netcfg)\b' \
+            "$src/firmware/net/mdns_browse.c"; then
+          echo "FAIL mdns_browse.c uses a second stack or reads automatic data"
+          exit 1
+        fi
+        test "$(grep -c 'mdns_search_service(' "$src/firmware/net/mdns_browse.c")" -eq 3
+        test "$(grep -c 'mdns_search_host(' "$src/firmware/net/mdns_browse.c")" -eq 1
+        test "$(grep -c 'mdns_search_stop(' "$src/firmware/net/mdns_browse.c")" -eq 1
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   # N14b: test/native/modznet/test_modznet.py on the netznet unix port, the
   # znet module with the real operation and watch tables. The greps name
   # every case, so an empty run cannot pass.
@@ -3652,6 +3727,7 @@ in
     httpClientTests
     multicastTests
     mdnsPublishTests
+    mdnsBrowseTests
     portLockLink
     timeQueryTests
     wifiNativeTests

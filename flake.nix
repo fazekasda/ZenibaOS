@@ -395,6 +395,9 @@
           # Task N74. mDNS host name and service publication on the port's
           # responder over the pinned lwIP core.
           netnative-mdns-publish-tests = netnative.mdnsPublishTests;
+          # Task N75. Bounded mDNS / DNS-SD browsing and resolution over the
+          # pinned lwIP search with the N75 host patch.
+          netnative-mdns-browse-tests = netnative.mdnsBrowseTests;
           # Task N14a. The port lock in a patched runtime, linked into an
           # isolated netnative firmware build; no image changes.
           tufty2350-netnative-port-lock-link = netnative.portLockLink;

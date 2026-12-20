@@ -1,1 +1,2 @@
 experiment/netnative/patches/lwip-mdns-pending.patch -whitespace
+experiment/netnative/patches/lwip-mdns-search.patch -whitespace
