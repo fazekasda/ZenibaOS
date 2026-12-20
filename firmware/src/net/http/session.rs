@@ -126,6 +126,23 @@ pub struct PeerId {
     generation: u32,
 }
 
+impl PeerId {
+    /// Rebuild a token from its wire fields, for a C binding that stores it.
+    pub const fn new(slot: u8, generation: u32) -> Self {
+        Self { slot, generation }
+    }
+
+    /// Slot index of the peer.
+    pub const fn slot(self) -> u8 {
+        self.slot
+    }
+
+    /// Generation that tells a reused slot apart.
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
 /// Opaque request token: peer token and request sequence. Stale after the
 /// request finishes or the peer closes.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -135,6 +152,11 @@ pub struct RequestId {
 }
 
 impl RequestId {
+    /// Rebuild a request token from its wire fields.
+    pub const fn new(peer: PeerId, sequence: u32) -> Self {
+        Self { peer, sequence }
+    }
+
     /// The peer token this request belongs to.
     pub const fn peer(self) -> PeerId {
         self.peer

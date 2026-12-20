@@ -258,6 +258,22 @@
 #            the readiness contract of znet_socket.h. Directed cases, the
 #            vendor select.poll over the same sockets, and planted mutants.
 #            The model is checked against the header, not the transport rows.
+# httpServerTests: firmware/runtime/znet_http_server.c, the HTTP server binding
+#            of znet (N68), on its own unix port (variant zeniba-nethttp,
+#            AddressSanitizer and UBSan) with modznet.c and a test binding
+#            that plays the runtime and a scripted TCP transport, over the
+#            real N65 parser, N66 reply writer, N67 session scheduler and
+#            ffi/http_server.rs built as a test static library. Cases for the
+#            design web-service example, method/path/header/body access
+#            (chunked and Content-Length streamed through readinto with a
+#            2 KiB per-peer buffer, None readiness and watch re-signal), small, HEAD,
+#            bodyless and length-declared streamed replies with short
+#            writes, malformed requests, four concurrent peers plus
+#            transient slot refusal, stale replies across a service restart
+#            and after peer close, keep-alive and pipelining, finalisers,
+#            teardown, bounded events and cross-core interleaving under the
+#            port lock, plus mutants. No image links the binding while
+#            ZNET_WITH_HTTP_SERVER is off.
 # guestResolverTests: patches/n60-guest-resolver.patch, the guest resolver seam
 #            of zeniba_loader.c (N60) staged with --fuzz=0 and kept out of
 #            every image: managed network, socket and select imports for bound
@@ -1082,6 +1098,51 @@ PYDUP
           exit 1
         }
         say "ok   host cargo test --features net_native: $result"
+
+        # N68/N64 FFI coexistence: the HTTP server (ffi/http_server.rs) and,
+        # when it is on the base, the HTTP client (ffi/http.rs) build together
+        # with their distinct cfgs and symbol prefixes. cargo build (not check)
+        # runs codegen and links the staticlib, so duplicate #[no_mangle]
+        # exports would fail here. The release profile keeps panic=abort, which
+        # the staticlib target needs.
+        http_target="$TMPDIR/target-http"
+        if [ -f "${crateSrc}/src/net/ffi/http.rs" ]; then
+          if ! RUSTFLAGS="--cfg zeniba_net_service --cfg zeniba_http_server --cfg zeniba_net_http" \
+            cargo build --release --offline --locked --features net_native \
+            --manifest-path "$manifest" --target-dir "$http_target" > http-log 2>&1; then
+            cat http-log
+            exit 1
+          fi
+          test -s "$http_target/release/libzenibaos.a" || {
+            echo "FAIL the dual HTTP FFI build did not produce libzenibaos.a"
+            exit 1
+          }
+          cat "$http_target"/release/deps/zenibaos-*.d | grep -q 'src/net/ffi/http_server\.rs' || {
+            echo "FAIL the dual HTTP FFI build did not compile src/net/ffi/http_server.rs"
+            exit 1
+          }
+          cat "$http_target"/release/deps/zenibaos-*.d | grep -q 'src/net/ffi/http\.rs' || {
+            echo "FAIL the dual HTTP FFI build did not compile src/net/ffi/http.rs"
+            exit 1
+          }
+          say "ok   HTTP client and server FFI cfgs build and link together"
+        else
+          if ! RUSTFLAGS="--cfg zeniba_net_service --cfg zeniba_http_server" \
+            cargo build --release --offline --locked --features net_native \
+            --manifest-path "$manifest" --target-dir "$http_target" > http-log 2>&1; then
+            cat http-log
+            exit 1
+          fi
+          test -s "$http_target/release/libzenibaos.a" || {
+            echo "FAIL the HTTP server FFI build did not produce libzenibaos.a"
+            exit 1
+          }
+          cat "$http_target"/release/deps/zenibaos-*.d | grep -q 'src/net/ffi/http_server\.rs' || {
+            echo "FAIL the HTTP server FFI build did not compile src/net/ffi/http_server.rs"
+            exit 1
+          }
+          say "ok   N68 HTTP server FFI builds and links; N64 ffi/http.rs not on this base so dual cfg build is skipped"
+        fi
 
         cargo build --offline --locked --release --features vm,net_native \
           --target ${rustTarget} --manifest-path "$manifest" --target-dir "$target"
@@ -2924,6 +2985,74 @@ PYDUP
     '';
   };
 
+  # N68: test/native/http_server on its own unix port. The HTTP server
+  # binding (znet_http_server.c) with modznet.c (ZNET_WITH_HTTP_SERVER), the
+  # real N65 to N67 Rust modules and the thin ffi/http_server.rs compiled as a test
+  # static library, and a scripted TCP transport in _zhtest.
+  httpServerTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-http-server-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/http_server
+        ../../firmware/runtime/znet_http_server.c
+        ../../firmware/runtime/znet_http_server.h
+        ../../firmware/runtime/znet_http_client.h
+        ../../firmware/runtime/modznet.c
+        ../../firmware/runtime/modznet.h
+        ../../firmware/runtime/zeniba_ops.c
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_net_ops.c
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/net/net_abi.h
+        ../../firmware/src/net/abi.rs
+        ../../firmware/src/net/admission.rs
+        ../../firmware/src/net/handles.rs
+        ../../firmware/src/net/schedule.rs
+        ../../firmware/src/net/http/server_parse.rs
+        ../../firmware/src/net/http/reply.rs
+        ../../firmware/src/net/http/session.rs
+        ../../firmware/src/net/ffi/sync.rs
+        ../../firmware/src/net/ffi/http_server.rs
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.python3
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/http_server/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/http_server" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in design_example method_path_headers_and_body replies_head_and_bodyless \
+        malformed_request concurrency_and_transient stale_generations_and_peer_close \
+        server_close_frees_peers arguments_and_lifecycle keep_alive_and_pipelining \
+        streamed_close_and_finalisers body_size_and_413 events_overflow_and_resignal \
+        cross_core_interleave teardown_lifecycle peer_slot_reuse transport_reentry \
+        body_backpressure_and_chunked lock_coverage listener_close_overflow \
+        events_requeue_on_raise; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'ok   modznet.c compiles with ZNET_WITH_HTTP and ZNET_WITH_HTTP_SERVER' test-log
+      grep -qx 'http server: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 37
+      test "$(tail -n 1 test-log)" = "http server host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # N60: test/native/guest_resolver on its own unix port. A staged copy of
   # zeniba_loader.c with patches/n60-guest-resolver.patch and its znet_guest.c
   # seam, the real N23 resolver over a scripted DNS client, and the real
@@ -3592,6 +3721,7 @@ in
     wlanTests
     socketTests
     pollTests
+    httpServerTests
     guestResolverTests
     examplesTests
     httpClientTests

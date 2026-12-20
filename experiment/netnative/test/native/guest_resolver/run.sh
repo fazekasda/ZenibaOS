@@ -11,8 +11,8 @@
 # znet_guest.c, the real N23 resolver over the scripted DNS client of
 # zngtest.c, and znet_socket.c, znet_poll.c and znet_wlan.c for their real
 # module globals. Runs test_guest_resolver.py, then plants each mutant below
-# into a copy of the staged C source, rebuilds, and requires the named case
-# to fail it. Writes only below the work directory.
+# into the stable runtime copy in place, rebuilds, restores the original and
+# requires the named case to fail it. Writes only below the work directory.
 set -euo pipefail
 
 root=$1
@@ -62,24 +62,45 @@ test -s "$overlay/firmware/runtime/znet_guest.c"
 test -s "$overlay/firmware/runtime/znet_guest.h"
 echo "ok   loader staged with the guest resolver patch"
 
-cp -R --no-preserve=mode "$mpy" "$work/mp"
-cp -R "$here/unix-variant" "$work/mp/ports/unix/variants/$variant"
+if [ ! -d "$work/mp" ]; then
+  cp -R --no-preserve=mode "$mpy" "$work/mp"
+fi
+mkdir -p "$work/mp/ports/unix/variants/$variant"
+cp -R "$here/unix-variant/." "$work/mp/ports/unix/variants/$variant/"
 mkdir -p "$work/fs"
 
 build() { # runtime directory
+  # Delete qstr.i.last so make preprocesses all sources; the incremental
+  # one-source path trips makeqstrdefs.py when a header comes first.
+  rm -f "$work/mp/ports/unix/build-$variant/genhdr/qstr.i.last"
   make -C "$work/mp/ports/unix" -j"$jobs" VARIANT=$variant \
     USER_C_MODULES="$here/usermod" ZENIBA_RUNTIME_DIR="$1" >> "$work/build-log" 2>&1 || { cat "$work/build-log"; return 1; }
 }
 exe=$work/mp/ports/unix/build-$variant/micropython
-runtime_copy() { # directory
-  rm -rf "$1"
+runtime_copy() { # stable directory; other files stay for incremental builds
   mkdir -p "$1"
-  cp "$overlay/firmware/runtime"/zeniba_loader.[ch] "$overlay/firmware/runtime"/znet_guest.[ch] "$1/"
-  cp "$runtime"/znet_socket.[ch] "$runtime"/znet_poll.[ch] "$runtime"/znet_wlan.[ch] \
+  cp -f "$overlay/firmware/runtime"/zeniba_loader.[ch] "$overlay/firmware/runtime"/znet_guest.[ch] "$1/"
+  cp -f "$runtime"/znet_socket.[ch] "$runtime"/znet_poll.[ch] "$runtime"/znet_wlan.[ch] \
     "$runtime"/znet_radio.h "$runtime"/zeniba_ipc_py.h "$runtime"/zeniba_net_ops.h \
     "$runtime"/zeniba_ops.h "$runtime"/zeniba_op_open.h "$1/"
-  cp "$net"/resolver.[ch] "$net"/net_abi.h "$net"/scan.h "$net"/scan_service.h "$1/"
+  cp -f "$net"/resolver.[ch] "$net"/net_abi.h "$net"/scan.h "$net"/scan_service.h "$1/"
   chmod -R u+w "$1"
+}
+restore_runtime() { # file name (mutants only touch the staged znet_guest.c)
+  cp -f "$overlay/firmware/runtime/$1" "$work/runtime/$1"
+}
+verify_runtime() {
+  local f
+  for f in zeniba_loader.c zeniba_loader.h znet_guest.c znet_guest.h; do
+    cmp -s "$overlay/firmware/runtime/$f" "$work/runtime/$f" || { echo "FAIL runtime $f differs from the original"; status=1; }
+  done
+  for f in znet_socket.c znet_socket.h znet_poll.c znet_poll.h znet_wlan.c znet_wlan.h \
+    znet_radio.h zeniba_ipc_py.h zeniba_net_ops.h zeniba_ops.h zeniba_op_open.h; do
+    cmp -s "$runtime/$f" "$work/runtime/$f" || { echo "FAIL runtime $f differs from the original"; status=1; }
+  done
+  for f in resolver.c resolver.h net_abi.h scan.h scan_service.h; do
+    cmp -s "$net/$f" "$work/runtime/$f" || { echo "FAIL runtime $f differs from the original"; status=1; }
+  done
 }
 
 status=0
@@ -102,14 +123,25 @@ fi
 
 for m in $(seq 1 "${#mutants[@]}"); do
   IFS='|' read -r expect file edit <<< "${mutants[m-1]}"
-  runtime_copy "$work/mutant$m"
-  perl -0pi -e "$edit" "$work/mutant$m/$file"
-  if cmp -s "$work/runtime/$file" "$work/mutant$m/$file"; then
-    echo "FAIL mutant $m did not apply"; status=1; continue
+  # Mutants are planted in the ONE stable runtime directory in place,
+  # rebuilt, run, and the original file is always restored afterwards.
+  cp -f "$overlay/firmware/runtime/$file" "$work/runtime/$file"
+  perl -0pi -e "$edit" "$work/runtime/$file"
+  if cmp -s "$overlay/firmware/runtime/$file" "$work/runtime/$file"; then
+    restore_runtime "$file"
+    echo "FAIL mutant $m did not apply"
+    status=1
+    continue
   fi
-  if ! build "$work/mutant$m"; then echo "FAIL mutant $m does not build"; status=1; continue; fi
+  if ! build "$work/runtime"; then
+    restore_runtime "$file"
+    echo "FAIL mutant $m does not build"
+    status=1
+    continue
+  fi
   rc=0
   run_test "$work/mutant$m.log" || rc=$?
+  restore_runtime "$file"
   if [ "$rc" -eq 0 ]; then
     echo "FAIL mutant $m was not caught"; status=1
   elif grep -q "^FAIL $expect:" "$work/mutant$m.log"; then
@@ -119,6 +151,7 @@ for m in $(seq 1 "${#mutants[@]}"); do
     echo "FAIL mutant $m failed elsewhere (exit $rc)"; status=1
   fi
 done
+verify_runtime
 
 if [ "$status" -eq 0 ]; then
   echo "guest resolver host tests: ok"
