@@ -42,6 +42,9 @@ mutants=(
   "the listener is bound to the AP netif only|s/udp_bind_netif(pcb, ap);/(void)pcb;/"
   "disable drops queued queries and releases the endpoint|s/zn_status_t rc = zn_udp_close(d->udp, \&d->identity);/zn_status_t rc = ZN_STATUS_OK;/"
   "disable is idempotent and the DHCP hook follows the listener|s/if (d == NULL || !d->enabled)/if (d == NULL || d->address == 0)/"
+  "enable needs an active AP and the current interface epoch|s/if (!ap_active) {/if (0) {/"
+  "enable needs an active AP and the current interface epoch|s/if (identity->interface_epoch != interface_epoch) {/if (0) {/"
+  "EDNS ARCOUNT is accepted and ignored, response ARCOUNT is zero|s/if (get16(msg + 4) != 1u || get16(msg + 6) != 0u || get16(msg + 8) != 0u) {/if (get16(msg + 4) != 1u || get16(msg + 6) != 0u || get16(msg + 8) != 0u || get16(msg + 10) != 0u) {/"
   "an interface epoch change stops the responder and frees its entry|s/if (rc == ZN_STATUS_CANCELLED || rc == ZN_STATUS_STALE) {/if (0) {/"
   "a refused reply allocation is counted and leaks nothing|s/d->stats.send_failed++;/;/"
 )

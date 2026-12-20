@@ -24,6 +24,17 @@
 #include "zeniba_net_ops.h"
 #include "zeniba_ops.h"
 #include "znet_http_server.h"
+#ifdef ZNET_WITH_WS
+#include "znet_ws.h"
+#endif
+
+#ifdef ZNET_WITH_PORTAL
+#include "znet_portal.h"
+#endif
+
+#if defined(ZNET_WITH_PORTAL) && !defined(ZNET_WITH_HTTP_SERVER)
+#error "ZNET_WITH_PORTAL needs ZNET_WITH_HTTP_SERVER"
+#endif
 
 #ifdef ZNET_WITH_DISCOVERY
 #include "znet_discovery.h"
@@ -60,6 +71,9 @@ int32_t znx_http_server_expire(uint32_t service, uint32_t now, znh_zevent_t *out
 int32_t znx_http_server_reply(uint32_t service, uint32_t slot, uint32_t generation, uint32_t sequence,
     uint32_t status, const uint8_t *ctype, uint32_t ctype_len, const uint8_t *body, uint32_t body_len,
     uint32_t declared, uint32_t declared_length, uint32_t keep_alive);
+int32_t znx_http_server_reply_location(uint32_t service, uint32_t slot, uint32_t generation, uint32_t sequence,
+    uint32_t status, const uint8_t *location, uint32_t location_len, const uint8_t *ctype, uint32_t ctype_len,
+    const uint8_t *body, uint32_t body_len, uint32_t keep_alive);
 int32_t znx_http_server_write_body(uint32_t service, uint32_t slot, uint32_t generation, uint32_t sequence,
     uint32_t now, const uint8_t *data, uint32_t len, uint8_t *out, uint32_t out_cap, znh_zwritten_t *res);
 int32_t znx_http_server_send(uint32_t service, uint32_t slot, uint32_t generation, uint32_t now,
@@ -153,6 +167,14 @@ typedef struct {
     uint32_t body_read;
     bool body_done;
     bool read_waiting;
+#ifdef ZNET_WITH_WS
+    bool ws;
+#endif
+#ifdef ZNET_WITH_PORTAL
+    bool portal_redirect;
+    uint16_t portal_loc_len;
+    uint8_t portal_loc[300];
+#endif
 } peer_t;
 
 typedef struct {
@@ -171,6 +193,10 @@ typedef struct {
     http_event_t items[ZNHT_EVENTS_MAX];
     uint8_t head;
     uint8_t count;
+    // Slots reserved for events popped by znht_append_events() and not yet
+    // delivered or requeued. A concurrent push cannot take these slots, so a
+    // failed record build can always requeue every popped event.
+    uint8_t reserved;
 } event_queue_t;
 
 // Notifications collected under the port lock and delivered after unlock. They
@@ -211,6 +237,11 @@ static znht_stats_t stats;
 static pending_listener_op_t pending_listeners[ZNHT_PENDING_LISTENERS];
 static uint8_t pending_listener_head;
 static uint8_t pending_listener_count;
+// Listeners whose opening server entry was released while listen_open() ran
+// and whose deferred close could not enter the full pending table. Retained
+// until a step has room or a free server entry can hold them.
+static pending_listener_op_t orphan_listeners[ZNHT_PENDING_LISTENERS];
+static uint8_t orphan_listener_count;
 static bool step_pending;
 static bool listener_inflight;
 static uint32_t listener_inflight_token;
@@ -256,6 +287,31 @@ static void ops_finish(ops_t *ops) {
         (void)znx_http_server_closed(op->service, op->slot, op->generation);
     }
     ops->nn = 0;
+}
+
+// Retains a listener whose entry is no longer ours when the deferred-close
+// table is full: first in the orphan table, then in a free server entry.
+static bool retain_orphan_listener_locked(const znht_transport_t *tr, void *ctx, uint32_t listener) {
+    if (orphan_listener_count < ZNHT_PENDING_LISTENERS) {
+        orphan_listeners[orphan_listener_count].tr = tr;
+        orphan_listeners[orphan_listener_count].ctx = ctx;
+        orphan_listeners[orphan_listener_count].listener = listener;
+        orphan_listener_count++;
+        return true;
+    }
+    for (uint8_t i = 0; i < ZNHT_MAX_SERVERS; ++i) {
+        if (!servers[i].used) {
+            servers[i].used = true;
+            servers[i].generation = next_server_gen;
+            servers[i].close_pending = false;
+            servers[i].listener = listener;
+            servers[i].listener_open = true;
+            servers[i].obj = NULL;
+            MP_STATE_VM(znht_roots)[i] = MP_OBJ_NULL;
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool queue_listener_close_locked(const znht_transport_t *tr, void *ctx, uint32_t listener) {
@@ -321,7 +377,7 @@ static bool queue_push_locked(const http_event_t *event) {
         return false;
     }
     event_queue_t *q = &queues[event->owner_slot];
-    if (q->count >= ZNHT_EVENTS_MAX) {
+    if (q->count + q->reserved >= ZNHT_EVENTS_MAX) {
         stats.events_dropped++;
         return false;
     }
@@ -345,19 +401,25 @@ static bool queue_pop_locked(uint8_t slot, http_event_t *out) {
     return true;
 }
 
-static bool queue_push_front_locked(uint8_t slot, const http_event_t *event) {
+static bool queue_requeue_front_locked(uint8_t slot, const http_event_t *event) {
     if (slot >= ZO_SLOTS) {
         return false;
     }
     event_queue_t *q = &queues[slot];
-    if (q->count >= ZNHT_EVENTS_MAX) {
-        stats.events_dropped++;
+    if (q->reserved == 0 || q->count >= ZNHT_EVENTS_MAX) {
         return false;
     }
     q->head = (uint8_t)((q->head + ZNHT_EVENTS_MAX - 1u) % ZNHT_EVENTS_MAX);
     q->items[q->head] = *event;
     q->count++;
+    q->reserved--;
     return true;
+}
+
+static void queue_release_reserved_locked(uint8_t slot) {
+    if (slot < ZO_SLOTS && queues[slot].reserved > 0) {
+        queues[slot].reserved--;
+    }
 }
 
 static bool queue_has_locked(uint8_t slot) {
@@ -397,11 +459,20 @@ static peer_t *peer_by_conn_locked(uint32_t conn) {
 // runs on core 0 in znht_step() (step_drain_peer_closes) after any transport
 // call for this token has returned. Guest objects of the peer are stale at
 // once.
-static void peer_request_abort_locked(peer_t *p) {
+static void peer_request_abort_mode_locked(peer_t *p, bool ws_event) {
     if (!p->used || p->close_requested) {
         return;
     }
     p->close_requested = true;
+#ifdef ZNET_WITH_WS
+    if (p->ws) {
+        (void)znws_peer_abort_locked(p->service, p->peer_slot, p->peer_generation,
+            ws_event && !p->close_silent);
+        p->ws = false;
+    }
+#else
+    (void)ws_event;
+#endif
     p->tx_len = 0;
     p->tx_epoch++;
     p->in_len = 0;
@@ -418,7 +489,15 @@ static void peer_request_abort_locked(peer_t *p) {
     p->eof_sent = false;
     p->declared_left = 0;
     p->head_sent = false;
+#ifdef ZNET_WITH_PORTAL
+    p->portal_redirect = false;
+    p->portal_loc_len = 0;
+#endif
     step_pending = true;
+}
+
+static void peer_request_abort_locked(peer_t *p) {
+    peer_request_abort_mode_locked(p, true);
 }
 
 // Frees the peer slot after the PCB is gone (transport close callback or the
@@ -428,6 +507,12 @@ static void peer_finalize_locked(peer_t *p, ops_t *ops) {
         return;
     }
     bool silent = p->close_silent;
+#ifdef ZNET_WITH_WS
+    if (p->ws) {
+        (void)znws_peer_abort_locked(p->service, p->peer_slot, p->peer_generation, !silent);
+        p->ws = false;
+    }
+#endif
     uint32_t svc = p->service;
     uint8_t slot = p->peer_slot;
     uint32_t gen = p->peer_generation;
@@ -453,6 +538,10 @@ static void peer_finalize_locked(peer_t *p, ops_t *ops) {
     p->tx_inflight = false;
     p->close_requested = false;
     p->close_silent = false;
+#ifdef ZNET_WITH_PORTAL
+    p->portal_redirect = false;
+    p->portal_loc_len = 0;
+#endif
     if (!silent) {
         stats.peers_closed++;
         if (svc != 0 && svc == service_gen) {
@@ -471,6 +560,9 @@ void znht_conn_closed(uint32_t conn) {
     }
     unlock_state(s);
     ops_finish(&ops);
+#ifdef ZNET_WITH_WS
+    znws_deliver_signals();
+#endif
 }
 
 typedef enum {
@@ -482,14 +574,18 @@ typedef enum {
 // Sends one retained chunk of p->tx. Called only from znht_step(); the port
 // lock is dropped around tr->send so a transport callback can re-enter guest
 // code safely. The per-peer tx_epoch/in-flight marker detects a concurrent
-// append or abort, and took is never subtracted past tx_len.
-static tx_result_t peer_tx_flush(uint8_t pslot, uint32_t pgen) {
+// append or abort, and took is never subtracted past tx_len. Sets *blocked
+// when the transport accepted nothing (WOULD_BLOCK or 0).
+static tx_result_t peer_tx_flush(uint8_t pslot, uint32_t pgen, bool *blocked) {
     uint8_t buf[ZNHT_READ_STEP];
     uint32_t snapshot_len;
     uint32_t epoch;
     uint32_t conn;
     const znht_transport_t *tr;
     void *ctx;
+    if (blocked != NULL) {
+        *blocked = false;
+    }
     uint32_t s = lock_state();
     peer_t *p = peer_by_token_locked(pslot, pgen);
     if (p == NULL || !p->used) {
@@ -534,6 +630,9 @@ static tx_result_t peer_tx_flush(uint8_t pslot, uint32_t pgen) {
     p->tx_inflight = false;
     p->io_inflight = false;
     if (n == ZNHT_T_WOULD_BLOCK || n == 0) {
+        if (blocked != NULL) {
+            *blocked = true;
+        }
         unlock_state(s);
         return p->close_requested ? TX_GONE : TX_PENDING;
     }
@@ -655,6 +754,9 @@ static void server_close_locked(http_server_t *self, bool emit_closed, wake_t *w
 #ifdef ZNET_WITH_DISCOVERY
     znd_server_closed_locked(self->server_slot, self->generation);
 #endif
+#ifdef ZNET_WITH_PORTAL
+    znpt_server_closed(self->server_slot, self->generation);
+#endif
     uint8_t index = self->server_slot;
     server_entry_t *entry = index < ZNHT_MAX_SERVERS ? &servers[index] : NULL;
     if (entry != NULL && entry->used && entry->generation == self->generation &&
@@ -668,7 +770,7 @@ static void server_close_locked(http_server_t *self, bool emit_closed, wake_t *w
         peer_t *p = &peers[i];
         if (p->used && p->server_slot == (int8_t)self->server_slot &&
             p->server_generation == self->generation) {
-            peer_request_abort_locked(p);
+            peer_request_abort_mode_locked(p, emit_closed);
         }
     }
     stats.servers_closed++;
@@ -715,6 +817,9 @@ static const mp_rom_map_elem_t server_locals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_advertise), MP_ROM_PTR(&znd_server_advertise_obj) },
     { MP_ROM_QSTR(MP_QSTR_withdraw), MP_ROM_PTR(&znd_server_withdraw_obj) },
 #endif
+#ifdef ZNET_WITH_PORTAL
+    { MP_ROM_QSTR(MP_QSTR_portal), MP_ROM_PTR(&znpt_server_portal_obj) },
+#endif
 };
 static MP_DEFINE_CONST_DICT(server_locals, server_locals_table);
 
@@ -747,6 +852,9 @@ static const mp_rom_map_elem_t request_locals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_reply), MP_ROM_PTR(&request_reply_obj) },
     { MP_ROM_QSTR(MP_QSTR_write), MP_ROM_PTR(&request_write_obj) },
     { MP_ROM_QSTR(MP_QSTR_close), MP_ROM_PTR(&request_close_obj) },
+#ifdef ZNET_WITH_WS
+    { MP_ROM_QSTR(MP_QSTR_upgrade_websocket), MP_ROM_PTR(&znws_request_upgrade_obj) },
+#endif
 };
 static MP_DEFINE_CONST_DICT(request_locals, request_locals_table);
 
@@ -790,6 +898,57 @@ bool znd_server_ref_locked(mp_obj_t obj, znd_server_ref_t *out) {
     return true;
 }
 #endif
+
+bool znht_server_query_locked(mp_obj_t obj, znht_server_info_t *out, bool *owned) {
+    if (out == NULL) {
+        return false;
+    }
+    http_server_t *self = server_ptr(obj);
+    out->open = self->open;
+    out->slot = self->slot;
+    out->owner_generation = self->owner_generation;
+    out->port = self->port;
+    out->server_slot = self->server_slot;
+    out->server_generation = self->generation;
+    if (owned != NULL) {
+        uint8_t cur_slot = 0;
+        uint32_t cur_gen = 0;
+        *owned = current_instance(&cur_slot, &cur_gen) && cur_slot == self->slot &&
+                 cur_gen == self->owner_generation;
+    }
+    return true;
+}
+
+bool znht_server_info(mp_obj_t obj, znht_server_info_t *out) {
+    uint32_t s = lock_state();
+    bool ok = znht_server_query_locked(obj, out, NULL);
+    unlock_state(s);
+    return ok;
+}
+
+bool znht_server_caller_owns(mp_obj_t obj) {
+    znht_server_info_t info;
+    bool owned = false;
+    uint32_t s = lock_state();
+    bool ok = znht_server_query_locked(obj, &info, &owned);
+    unlock_state(s);
+    return ok && owned;
+}
+
+bool znht_server_live_locked(uint8_t server_slot, uint32_t server_generation,
+                             uint8_t owner_slot, uint32_t owner_generation) {
+    if (server_slot >= ZNHT_MAX_SERVERS) {
+        return false;
+    }
+    server_entry_t *entry = &servers[server_slot];
+    if (!entry->used || entry->generation != server_generation || entry->obj == NULL) {
+        return false;
+    }
+    http_server_t *self = entry->obj;
+    return self->open && self->service == service_gen && self->server_slot == server_slot &&
+           self->generation == server_generation && self->slot == owner_slot &&
+           self->owner_generation == owner_generation;
+}
 
 // ---- server methods ------------------------------------------------------
 
@@ -836,6 +995,12 @@ static mp_obj_t server_close(mp_obj_t self_in) {
 #ifdef ZNET_WITH_DISCOVERY
     znd_step();
 #endif
+#ifdef ZNET_WITH_WS
+    znws_deliver_signals();
+#endif
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(server_close_obj, server_close);
@@ -848,6 +1013,9 @@ static mp_obj_t server_del(mp_obj_t self_in) {
     unlock_state(s);
 #ifdef ZNET_WITH_DISCOVERY
     znd_step();
+#endif
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
 #endif
     return mp_const_none;
 }
@@ -911,6 +1079,77 @@ static peer_t *request_peer_locked(http_request_t *self, int mode) {
 static bool request_owner_ok(http_request_t *self) {
     return owner_ok(self->slot, self->owner_generation);
 }
+
+#ifdef ZNET_WITH_WS
+// ---- WebSocket upgrade hooks (znet_ws.c, plan row N72) -------------------
+
+bool znht_ws_request_owner_ok(mp_obj_t request) {
+    return request_owner_ok(MP_OBJ_TO_PTR(request));
+}
+
+// Called with the port lock held: validates a live unreplied request and
+// returns the tokens of its HTTP peer slot.
+bool znht_ws_request_key_locked(mp_obj_t request, znht_request_key_t *out) {
+    http_request_t *self = MP_OBJ_TO_PTR(request);
+    peer_t *p = request_peer_locked(self, REQ_NORMAL);
+    if (p == NULL) {
+        return false;
+    }
+    out->service = service_gen;
+    out->sequence = self->sequence;
+    out->owner_slot = self->slot;
+    out->owner_generation = self->owner_generation;
+    out->server_slot = self->server_slot;
+    out->server_generation = self->server_generation;
+    out->peer_slot = self->peer_slot;
+    out->peer_generation = self->peer_generation;
+    return true;
+}
+
+// Called with the port lock held: moves the SAME HTTP peer into WebSocket mode
+// on accept, or queues the refusal reply and closes after it. The Request
+// becomes stale either way; p->in keeps any bytes already read after the head.
+bool znht_ws_request_commit_locked(mp_obj_t request, const uint8_t *reply, uint32_t reply_len,
+    bool accepted) {
+    http_request_t *self = MP_OBJ_TO_PTR(request);
+    peer_t *p = request_peer_locked(self, REQ_NORMAL);
+    if (p == NULL || reply_len > ZNHT_TX_BUF) {
+        return false;
+    }
+    memcpy(p->tx, reply, reply_len);
+    p->tx_len = reply_len;
+    p->tx_epoch++;
+    p->has_request = false;
+    p->request_replied = true;
+    p->request_finished = true;
+    p->request_declared = false;
+    p->declared_left = 0;
+    p->finish_after_tx = !accepted;
+    p->head_sent = false;
+    p->read_waiting = false;
+    p->body_len = 0;
+    p->body_read = 0;
+    p->body_done = false;
+    p->ws = accepted;
+    step_pending = true;
+    return true;
+}
+
+uint32_t znht_ws_now_locked(void) {
+    return last_now;
+}
+
+// Called with the port lock held from a guest finaliser or teardown helper.
+bool znht_ws_peer_abort_request_locked(uint32_t service, uint8_t peer_slot,
+    uint32_t peer_generation, bool emit_closed) {
+    peer_t *p = peer_by_token_locked(peer_slot, peer_generation);
+    if (p == NULL || p->service != service || p->close_requested || !p->ws) {
+        return false;
+    }
+    peer_request_abort_mode_locked(p, emit_closed);
+    return true;
+}
+#endif
 
 static mp_obj_t request_str_field(http_request_t *self, bool path) {
     if (!request_owner_ok(self)) {
@@ -1333,7 +1572,12 @@ static mp_obj_t znht_http_listen(size_t n_args, const mp_obj_t *pos_args, mp_map
         servers[index].generation == server_gen;
     if (!still_ours) {
         if (!queue_listener_close_locked(svc, ctx, listener)) {
-            stats.bad_result++;
+            bool retained = retain_orphan_listener_locked(svc, ctx, listener);
+            if (retained) {
+                step_pending = true;
+            } else {
+                stats.bad_result++;
+            }
         }
         unlock_state(s);
         mp_raise_OSError(MP_EBADF);
@@ -1406,6 +1650,7 @@ static bool pop_deliverable_locked(uint8_t slot, uint32_t generation, http_event
             server_root_refresh_locked(ev->server_slot);
             continue;
         }
+        queues[slot].reserved++;
         *source_out = MP_OBJ_FROM_PTR(entry->obj);
         if (ev->kind == ZNHT_EVENT_CLOSED && entry->close_pending) {
             *release_closed = true;
@@ -1418,8 +1663,13 @@ static bool pop_deliverable_locked(uint8_t slot, uint32_t generation, http_event
 
 #ifdef ZNHT_TEST
 static uint32_t test_append_fail_at = 0xffffffffu;
+static uint32_t test_fill_on_raise = 0;
+uint32_t znht_test_fill_events(uint8_t slot, uint32_t generation, uint32_t count);
 void znht_test_fail_append_after(uint32_t count) {
     test_append_fail_at = count;
+}
+void znht_test_fill_on_raise(uint32_t count) {
+    test_fill_on_raise = count;
 }
 #endif
 
@@ -1430,8 +1680,20 @@ typedef struct {
     mp_obj_t req;
 } appended_event_t;
 
-mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max) {
-    appended_event_t done[ZNHT_EVENTS_MAX];
+static appended_event_t ht_done[ZO_SLOTS][ZNHT_EVENTS_MAX];
+static uint32_t ht_done_n[ZO_SLOTS];
+static bool ht_staged[ZO_SLOTS];
+
+// Pops HTTP events and appends their records to `list`, holding reservations
+// and closed server entries until commit. A raise requeues every event popped
+// in this call (and frees a popped CLOSED reservation) before propagating.
+void znht_append_events_stage(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max) {
+    if (slot >= ZO_SLOTS) {
+        return;
+    }
+    ht_staged[slot] = false;
+    ht_done_n[slot] = 0;
+    appended_event_t *done = ht_done[slot];
     uint32_t done_n = 0;
     while (done_n < max && done_n < ZNHT_EVENTS_MAX) {
         http_event_t ev;
@@ -1450,6 +1712,11 @@ mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
 #ifdef ZNHT_TEST
             if (done_n == test_append_fail_at) {
                 test_append_fail_at = 0xffffffffu;
+                if (test_fill_on_raise != 0) {
+                    uint32_t fill = test_fill_on_raise;
+                    test_fill_on_raise = 0;
+                    (void)znht_test_fill_events(slot, generation, fill);
+                }
                 mp_raise_type(&mp_type_MemoryError);
             }
 #endif
@@ -1476,14 +1743,22 @@ mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
                 }
             }
             if (ev.kind == ZNHT_EVENT_REQUEST) {
-                (void)queue_push_front_locked(slot, &ev);
-            } else if (ev.kind == ZNHT_EVENT_CLOSED && release_closed &&
-                release_slot < ZNHT_MAX_SERVERS && servers[release_slot].used &&
-                servers[release_slot].generation == ev.server_generation) {
-                release_server_entry_locked(release_slot);
+                if (!queue_requeue_front_locked(slot, &ev)) {
+                    stats.bad_result++;
+                }
+            } else {
+                // Not requeued: free the reservation held by the popped event.
+                queue_release_reserved_locked(slot);
+                if (ev.kind == ZNHT_EVENT_CLOSED && release_closed &&
+                    release_slot < ZNHT_MAX_SERVERS && servers[release_slot].used &&
+                    servers[release_slot].generation == ev.server_generation) {
+                    release_server_entry_locked(release_slot);
+                }
             }
             for (uint32_t i = done_n; i > 0; --i) {
-                (void)queue_push_front_locked(slot, &done[i - 1].ev);
+                if (!queue_requeue_front_locked(slot, &done[i - 1].ev)) {
+                    stats.bad_result++;
+                }
             }
             if (ev.kind == ZNHT_EVENT_REQUEST && ev.server_slot < ZNHT_MAX_SERVERS) {
                 server_root_refresh_locked(ev.server_slot);
@@ -1493,6 +1768,8 @@ mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
                     server_root_refresh_locked(done[i - 1].ev.server_slot);
                 }
             }
+            ht_staged[slot] = false;
+            ht_done_n[slot] = 0;
             unlock_state(s);
             signal_owner(slot, generation);
             nlr_jump(nlr.ret_val);
@@ -1504,7 +1781,20 @@ mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
         done_n++;
     }
     uint32_t s = lock_state();
+    ht_done_n[slot] = done_n;
+    ht_staged[slot] = true;
+    unlock_state(s);
+}
+
+void znht_append_events_commit(uint8_t slot, uint32_t generation) {
+    if (slot >= ZO_SLOTS || !ht_staged[slot]) {
+        return;
+    }
+    appended_event_t *done = ht_done[slot];
+    uint32_t done_n = ht_done_n[slot];
+    uint32_t s = lock_state();
     for (uint32_t i = 0; i < done_n; ++i) {
+        queue_release_reserved_locked(slot);
         http_event_t *ev = &done[i].ev;
         if (ev->kind == ZNHT_EVENT_CLOSED && done[i].release_closed) {
             if (done[i].release_slot < ZNHT_MAX_SERVERS &&
@@ -1518,14 +1808,101 @@ mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
         }
     }
     bool pending = queue_has_locked(slot);
+    ht_staged[slot] = false;
+    ht_done_n[slot] = 0;
     unlock_state(s);
     if (pending) {
         signal_owner(slot, generation);
     }
+}
+
+void znht_append_events_rollback(uint8_t slot, uint32_t generation) {
+    if (slot >= ZO_SLOTS || !ht_staged[slot]) {
+        return;
+    }
+    appended_event_t *done = ht_done[slot];
+    uint32_t done_n = ht_done_n[slot];
+    uint32_t s = lock_state();
+    for (uint32_t i = done_n; i > 0; --i) {
+        if (done[i - 1].req != MP_OBJ_NULL) {
+            ((http_request_t *)MP_OBJ_TO_PTR(done[i - 1].req))->open = false;
+        }
+    }
+    for (uint32_t i = done_n; i > 0; --i) {
+        if (!queue_requeue_front_locked(slot, &done[i - 1].ev)) {
+            stats.bad_result++;
+        }
+    }
+    for (uint32_t i = 0; i < done_n; ++i) {
+        if (done[i].ev.server_slot < ZNHT_MAX_SERVERS) {
+            server_root_refresh_locked(done[i].ev.server_slot);
+        }
+    }
+    ht_staged[slot] = false;
+    ht_done_n[slot] = 0;
+    unlock_state(s);
+    signal_owner(slot, generation);
+}
+
+mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max) {
+    znht_append_events_stage(slot, generation, list, max);
+    znht_append_events_commit(slot, generation);
     return list;
 }
 
 // ---- transport stepping --------------------------------------------------
+
+#ifdef ZNET_WITH_PORTAL
+// Runs the portal decision for one parsed request while the port lock is
+// held. Returns the fixed Location length to redirect to, or 0 to pass the
+// request to the app. A body-bearing request arrives as kind 1 (Head), so
+// this must run before either kind delivers a REQUEST.
+static int32_t portal_location_locked(peer_t *p, uint32_t sequence, uint8_t *out, uint32_t cap) {
+    uint8_t np_method[8];
+    uint8_t np_path[260];
+    uint8_t np_host[260];
+    int32_t mlen = znx_http_server_method(service_gen, p->peer_slot,
+        p->peer_generation, sequence, np_method, (uint32_t)sizeof(np_method));
+    int32_t plen = znx_http_server_path(service_gen, p->peer_slot,
+        p->peer_generation, sequence, np_path, (uint32_t)sizeof(np_path));
+    int32_t hlen = znx_http_server_header(service_gen, p->peer_slot,
+        p->peer_generation, sequence, (const uint8_t *)"Host", 4, np_host,
+        (uint32_t)sizeof(np_host));
+    if (mlen < 0) {
+        mlen = 0;
+    }
+    if (plen < 0) {
+        plen = 0;
+    }
+    if (hlen < 0) {
+        hlen = 0;
+    }
+    int32_t redir = znpt_request_hook((uint8_t)p->server_slot, p->server_generation,
+        np_method, (uint32_t)mlen, np_path, (uint32_t)plen, np_host, (uint32_t)hlen,
+        out, cap);
+    return redir > 0 ? redir : 0;
+}
+
+// Queues the fixed local 302 and closes the peer after it drains. Returns
+// false if the session refused the reply, in which case the caller must
+// abort the peer rather than deliver the request to the app.
+static bool portal_reply_redirect_locked(peer_t *p, uint32_t sequence, const uint8_t *loc,
+                                         uint32_t loc_len) {
+    int32_t rrc = znx_http_server_reply_location(service_gen, p->peer_slot,
+        p->peer_generation, sequence, 302, loc, loc_len, NULL, 0, NULL, 0, 0);
+    if (rrc != 0) {
+        stats.bad_result++;
+        return false;
+    }
+    p->portal_redirect = false;
+    p->request_replied = true;
+    p->request_declared = false;
+    p->declared_left = 0;
+    p->request_finished = false;
+    step_pending = true;
+    return true;
+}
+#endif
 
 static void handle_event_locked(peer_t *p, const znh_zevent_t *ev, ops_t *ops, wake_t *wake) {
     switch (ev->kind) {
@@ -1542,6 +1919,23 @@ static void handle_event_locked(peer_t *p, const znh_zevent_t *ev, ops_t *ops, w
             p->body_done = false;
             p->read_waiting = false;
             p->head_sent = false;
+#ifdef ZNET_WITH_PORTAL
+            p->portal_redirect = false;
+            p->portal_loc_len = 0;
+            uint8_t np_loc[300];
+            int32_t redir = portal_location_locked(p, ev->sequence, np_loc, (uint32_t)sizeof(np_loc));
+            if (redir > 0) {
+                // The body still follows and the session only accepts a
+                // reply once it is complete. Keep the fixed Location, discard
+                // body bytes as they arrive, and answer 302 at kind 2 without
+                // ever queueing a REQUEST event for the app.
+                p->portal_redirect = true;
+                p->portal_loc_len = (uint16_t)redir;
+                memcpy(p->portal_loc, np_loc, (size_t)redir);
+                stats.requests++;
+                break;
+            }
+#endif
             stats.requests++;
             http_event_t out;
             memset(&out, 0, sizeof(out));
@@ -1565,6 +1959,15 @@ static void handle_event_locked(peer_t *p, const znh_zevent_t *ev, ops_t *ops, w
         case 2: { // Request complete: after Head, or a bodyless request.
             if (ev->sequence == p->event_seq && p->has_request) {
                 p->body_done = true;
+#ifdef ZNET_WITH_PORTAL
+                if (p->portal_redirect) {
+                    if (!portal_reply_redirect_locked(p, ev->sequence, p->portal_loc,
+                                                      p->portal_loc_len)) {
+                        peer_request_abort_locked(p);
+                    }
+                    break;
+                }
+#endif
                 if (p->read_waiting) {
                     p->read_waiting = false;
                     wake_add(wake, p->owner_slot, p->owner_generation);
@@ -1582,6 +1985,20 @@ static void handle_event_locked(peer_t *p, const znh_zevent_t *ev, ops_t *ops, w
                 p->body_done = true;
                 p->read_waiting = false;
                 p->head_sent = false;
+#ifdef ZNET_WITH_PORTAL
+                p->portal_redirect = false;
+                p->portal_loc_len = 0;
+                uint8_t np_loc[300];
+                int32_t redir = portal_location_locked(p, ev->sequence, np_loc,
+                                                       (uint32_t)sizeof(np_loc));
+                if (redir > 0) {
+                    stats.requests++;
+                    if (!portal_reply_redirect_locked(p, ev->sequence, np_loc, (uint32_t)redir)) {
+                        peer_request_abort_locked(p);
+                    }
+                    break;
+                }
+#endif
                 stats.requests++;
                 http_event_t out;
                 memset(&out, 0, sizeof(out));
@@ -1739,6 +2156,190 @@ static bool accept_one(uint8_t server_index, uint32_t now) {
     return true;
 }
 
+#ifdef ZNET_WITH_WS
+// One fair turn of a WebSocket peer on core 0. The HTTP peer slot, its conn and
+// the transport stay owned by this file; znet_ws.c holds the protocol state
+// through the ws.rs FFI. Transport calls drop the port lock as in N68.
+static void ws_peer_turn(uint8_t pslot, uint32_t pgen, uint32_t now) {
+    uint32_t s = lock_state();
+    peer_t *p = peer_by_token_locked(pslot, pgen);
+    if (p == NULL || p->close_requested || !p->ws || p->tx_len != 0) {
+        unlock_state(s);
+        return;
+    }
+    uint32_t service = p->service;
+    int32_t chk = znws_check_locked(service, pslot, pgen, now);
+    if (chk != 0) {
+        peer_request_abort_locked(p);
+        unlock_state(s);
+        return;
+    }
+    uint8_t buf[ZNHT_READ_STEP];
+    uint32_t len = 0;
+    int32_t rc = znws_take_chunk_locked(service, pslot, pgen, buf, (uint32_t)sizeof(buf), &len);
+    if (rc < 0) {
+        peer_request_abort_locked(p);
+        unlock_state(s);
+        return;
+    }
+    if (len > 0) {
+        if (p->io_inflight) {
+            unlock_state(s);
+            return;
+        }
+        const znht_transport_t *tr = transport;
+        void *ctx = transport_ctx;
+        uint32_t conn = p->conn;
+        uint32_t epoch = p->tx_epoch;
+        if (tr == NULL) {
+            peer_request_abort_locked(p);
+            unlock_state(s);
+            return;
+        }
+        p->io_inflight = true;
+        p->tx_inflight = true;
+        unlock_state(s);
+        int32_t n = tr->send(ctx, conn, buf, len);
+        s = lock_state();
+        p = peer_by_token_locked(pslot, pgen);
+        if (p == NULL) {
+            unlock_state(s);
+            return;
+        }
+        p->io_inflight = false;
+        p->tx_inflight = false;
+        if (p->close_requested) {
+            unlock_state(s);
+            return;
+        }
+        if (n == ZNHT_T_WOULD_BLOCK || n == 0) {
+            znws_note_blocked_locked(service, pslot, pgen, now);
+            unlock_state(s);
+            return;
+        }
+        if (n < 0 || (uint32_t)n > len) {
+            stats.bad_result++;
+            peer_request_abort_locked(p);
+            unlock_state(s);
+            return;
+        }
+        if (p->tx_epoch != epoch) {
+            unlock_state(s);
+            return;
+        }
+        int32_t ar = znws_send_result_locked(service, pslot, pgen, (uint32_t)n, now);
+        if (ar < 0) {
+            peer_request_abort_locked(p);
+            unlock_state(s);
+            return;
+        }
+    }
+    if (p->in_len == 0 && !p->eof_pending && !p->eof_sent) {
+        const znht_transport_t *tr = transport;
+        void *ctx = transport_ctx;
+        uint32_t conn = p->conn;
+        if (tr == NULL) {
+            peer_request_abort_locked(p);
+            unlock_state(s);
+            return;
+        }
+        uint8_t tmp[ZNHT_READ_STEP];
+        p->io_inflight = true;
+        unlock_state(s);
+        int32_t got = tr->recv(ctx, conn, tmp, ZNHT_READ_STEP);
+        s = lock_state();
+        p = peer_by_token_locked(pslot, pgen);
+        if (p == NULL) {
+            unlock_state(s);
+            return;
+        }
+        p->io_inflight = false;
+        if (p->close_requested) {
+            unlock_state(s);
+            return;
+        }
+        if (got > (int32_t)ZNHT_READ_STEP) {
+            stats.bad_result++;
+            peer_request_abort_locked(p);
+            unlock_state(s);
+            return;
+        }
+        if (got > 0) {
+            memcpy(p->in, tmp, (size_t)got);
+            p->in_len = (uint32_t)got;
+        } else if (got == 0) {
+            p->eof_pending = true;
+        } else if (got != ZNHT_T_WOULD_BLOCK) {
+            peer_request_abort_locked(p);
+            unlock_state(s);
+            return;
+        }
+    }
+    for (int guard = 0; guard < 4 && p->used && !p->close_requested && p->in_len > 0; ++guard) {
+        uint32_t consumed = 0;
+        int32_t rr = znws_read_locked(service, pslot, pgen, now, p->in, p->in_len, &consumed);
+        if (rr < 0) {
+            peer_request_abort_locked(p);
+            break;
+        }
+        if (consumed > p->in_len) {
+            stats.bad_result++;
+            peer_request_abort_locked(p);
+            break;
+        }
+        if (consumed > 0) {
+            uint32_t left = p->in_len - consumed;
+            if (left > 0) {
+                memmove(p->in, p->in + consumed, left);
+            }
+            p->in_len = left;
+        }
+        if (consumed == 0) {
+            break;
+        }
+    }
+    if (!p->used || p->close_requested) {
+        unlock_state(s);
+        return;
+    }
+    if (p->in_len == 0 && p->eof_pending && !p->eof_sent) {
+        p->eof_sent = true;
+        peer_request_abort_locked(p);
+        unlock_state(s);
+        return;
+    }
+    chk = znws_check_locked(service, pslot, pgen, now);
+    if (chk != 0) {
+        peer_request_abort_locked(p);
+    }
+    unlock_state(s);
+}
+
+// Runs the WS deadline check while the 101 response is still in p->tx, and
+// records a blocked flush as a stalled send (or clears the stall clock when
+// some bytes moved). Without this, a peer that stops reading before the 101
+// drains would never hit ZNWS_STALL_MS or its close deadline.
+static void ws_peer_flush_turn(uint8_t pslot, uint32_t pgen, uint32_t now, uint32_t service,
+    uint32_t before, bool blocked) {
+    uint32_t s = lock_state();
+    peer_t *p = peer_by_token_locked(pslot, pgen);
+    if (p == NULL || !p->used || p->close_requested || !p->ws) {
+        unlock_state(s);
+        return;
+    }
+    if (p->tx_len < before) {
+        znws_note_progress_locked(service, pslot, pgen);
+    } else if (blocked) {
+        znws_note_blocked_locked(service, pslot, pgen, now);
+    }
+    int32_t deadline = znws_check_locked(service, pslot, pgen, now);
+    if (deadline != 0) {
+        peer_request_abort_locked(p);
+    }
+    unlock_state(s);
+}
+#endif
+
 static void process_peer(uint8_t pslot, uint32_t pgen, uint32_t now) {
     wake_t wake;
     memset(&wake, 0, sizeof(wake));
@@ -1751,9 +2352,27 @@ static void process_peer(uint8_t pslot, uint32_t pgen, uint32_t now) {
         return;
     }
     if (p->tx_len > 0) {
+        bool ws_pending = false;
+        uint32_t service = 0;
+        uint32_t before = p->tx_len;
+#ifdef ZNET_WITH_WS
+        ws_pending = p->ws;
+        service = p->service;
+#endif
         unlock_state(s);
-        tx_result_t tr = peer_tx_flush(pslot, pgen);
+        bool blocked = false;
+        tx_result_t tr = peer_tx_flush(pslot, pgen, &blocked);
         if (tr != TX_EMPTY) {
+#ifdef ZNET_WITH_WS
+            if (ws_pending) {
+                ws_peer_flush_turn(pslot, pgen, now, service, before, blocked);
+            }
+#else
+            (void)ws_pending;
+            (void)service;
+            (void)before;
+            (void)blocked;
+#endif
             return;
         }
         s = lock_state();
@@ -1762,12 +2381,25 @@ static void process_peer(uint8_t pslot, uint32_t pgen, uint32_t now) {
             unlock_state(s);
             return;
         }
+#ifdef ZNET_WITH_WS
+        if (p->ws) {
+            // The 101 drained: bytes were accepted, so clear the stall clock.
+            znws_note_progress_locked(service, pslot, pgen);
+        }
+#endif
     }
     if (p->finish_after_tx && p->tx_len == 0) {
         peer_request_abort_locked(p);
         unlock_state(s);
         return;
     }
+#ifdef ZNET_WITH_WS
+    if (p->ws) {
+        unlock_state(s);
+        ws_peer_turn(pslot, pgen, now);
+        return;
+    }
+#endif
     int32_t state = znx_http_server_state(service_gen, pslot, pgen);
     if (state < 0) {
         if (state != ZNHT_E_STALE) {
@@ -1880,6 +2512,15 @@ static void process_peer(uint8_t pslot, uint32_t pgen, uint32_t now) {
                 p->in_len = left;
             }
             p->body_len += got.body_written;
+#ifdef ZNET_WITH_PORTAL
+            if (p->portal_redirect) {
+                // The request is already answered with a redirect at body
+                // completion; discard the streamed body so the run stays
+                // bounded and the parser can finish it.
+                p->body_len = 0;
+                p->body_read = 0;
+            }
+#endif
             if (got.body_written > 0 && p->read_waiting) {
                 p->read_waiting = false;
                 wake_add(&wake, p->owner_slot, p->owner_generation);
@@ -1967,7 +2608,7 @@ done_locked:
         signal_owner(wake.slot, wake.generation);
     }
     if (try_flush) {
-        (void)peer_tx_flush(pslot, pgen);
+        (void)peer_tx_flush(pslot, pgen, NULL);
     }
 }
 
@@ -2027,6 +2668,16 @@ static void step_drain_listener_closes(void) {
         // Move a listener whose close could not be queued (full table) from
         // its server entry into the table now that there is room.
         if (pending_listener_count < ZNHT_PENDING_LISTENERS) {
+            while (orphan_listener_count > 0 && pending_listener_count < ZNHT_PENDING_LISTENERS) {
+                pending_listener_op_t *orphan = &orphan_listeners[0];
+                if (!queue_listener_close_locked(orphan->tr, orphan->ctx, orphan->listener)) {
+                    break;
+                }
+                for (uint8_t o = 1; o < orphan_listener_count; ++o) {
+                    orphan_listeners[o - 1] = orphan_listeners[o];
+                }
+                orphan_listener_count--;
+            }
             for (uint8_t i = 0; i < ZNHT_MAX_SERVERS; ++i) {
                 server_entry_t *entry = &servers[i];
                 if (!entry->used || !entry->listener_open) {
@@ -2071,6 +2722,9 @@ static void step_drain_listener_closes(void) {
 }
 
 void znht_step(uint32_t now) {
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
     uint32_t s = lock_state();
     ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_STEP);
     last_now = now;
@@ -2140,6 +2794,9 @@ void znht_step(uint32_t now) {
     s = lock_state();
     peer_cursor = (uint8_t)((start + ZNHT_MAX_PEERS - 1u) % ZNHT_MAX_PEERS);
     unlock_state(s);
+#ifdef ZNET_WITH_WS
+    znws_deliver_signals();
+#endif
 }
 
 // ---- binding lifecycle ---------------------------------------------------
@@ -2183,11 +2840,17 @@ void znht_shutdown(void) {
     for (uint8_t i = 0; i < ZO_SLOTS; ++i) {
         queue_clear_locked(i);
     }
+#ifdef ZNET_WITH_WS
+    znws_clear_all();
+#endif
     service_gen = znx_http_server_reset();
     step_pending = true;
     unlock_state(s);
 #ifdef ZNET_WITH_DISCOVERY
     znd_shutdown();
+#endif
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
 #endif
 }
 
@@ -2206,15 +2869,24 @@ void znht_reset(void) {
     memset(&stats, 0, sizeof(stats));
     peer_cursor = 0;
     last_now = 0;
+#ifdef ZNET_WITH_WS
+    znws_clear_all();
+#endif
     service_gen = znx_http_server_reset();
     step_pending = true;
     unlock_state(s);
 #ifdef ZNET_WITH_DISCOVERY
     znd_reset();
 #endif
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
 }
 
 void znht_owner_stopped(uint8_t slot, uint32_t generation) {
+#ifdef ZNET_WITH_PORTAL
+    znpt_owner_stopped(slot, generation);
+#endif
     uint32_t s = lock_state();
     for (uint8_t i = 0; i < ZNHT_MAX_SERVERS; ++i) {
         if (servers[i].used && servers[i].obj != NULL && servers[i].obj->slot == slot &&
@@ -2233,10 +2905,16 @@ void znht_owner_stopped(uint8_t slot, uint32_t generation) {
     if (slot < ZO_SLOTS) {
         queue_clear_locked(slot);
     }
+#ifdef ZNET_WITH_WS
+    znws_owner_stopped(slot, generation);
+#endif
     step_pending = true;
     unlock_state(s);
 #ifdef ZNET_WITH_DISCOVERY
     znd_owner_stopped(slot, generation);
+#endif
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
 #endif
 }
 

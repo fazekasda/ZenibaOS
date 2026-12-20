@@ -241,6 +241,34 @@ typedef struct {
 
 bool znd_server_ref_locked(mp_obj_t server, znd_server_ref_t *out);
 
+// Identity of one server wrapper, for the N78 portal binding. A server is a
+// private object of this module; znet_portal.c uses these helpers instead of
+// reaching into its fields. znht_server_info() and znht_server_caller_owns()
+// take the port lock themselves; the *_locked helpers require the caller to
+// hold it (zno_port_lock()) so validation and later publication can share one
+// lock section.
+typedef struct {
+    bool open;
+    uint8_t slot;             // owner process slot
+    uint32_t owner_generation;
+    uint16_t port;
+    uint8_t server_slot;
+    uint32_t server_generation;
+} znht_server_info_t;
+
+bool znht_server_info(mp_obj_t server, znht_server_info_t *out);
+// True only when `server` belongs to the instance bound to the calling thread.
+bool znht_server_caller_owns(mp_obj_t server);
+// Locked variants: the caller holds the port lock across the query and the
+// following state checks and request publication. `owned` reports caller
+// ownership like znht_server_caller_owns() when non-NULL.
+bool znht_server_query_locked(mp_obj_t server, znht_server_info_t *out, bool *owned);
+// True only when the server entry is still used and open with exactly this
+// slot, server generation, owner slot and owner generation. The caller holds
+// the port lock.
+bool znht_server_live_locked(uint8_t server_slot, uint32_t server_generation,
+                             uint8_t owner_slot, uint32_t owner_generation);
+
 typedef struct {
     int32_t (*listen_open)(void *ctx, uint8_t slot, uint32_t generation, uint16_t port, uint32_t *listener);
     void (*listen_close)(void *ctx, uint32_t listener);
@@ -276,8 +304,37 @@ znht_stats_t znht_stats(void);
 // Appends up to `max` HTTP events of the owner to the znet.events() list and
 // returns that list. Call it even with `max == 0`: it re-signals the owner
 // watch when events remain queued. Declared in modznet.c's build path under
-// ZNET_WITH_HTTP_SERVER.
+// ZNET_WITH_HTTP_SERVER. When WebSocket events share the same znet.events()
+// batch, modznet.c uses stage, then commit after the WS append succeeds, or
+// rollback if it raises, so both event sources keep their popped events.
 mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max);
+void znht_append_events_stage(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max);
+void znht_append_events_commit(uint8_t slot, uint32_t generation);
+void znht_append_events_rollback(uint8_t slot, uint32_t generation);
+
+#ifdef ZNET_WITH_WS
+// Internal hooks for znet_ws.c (plan row N72). The request helpers assume the
+// caller holds no port lock unless their name ends in _locked.
+typedef struct {
+    uint32_t service;
+    uint32_t sequence;
+    uint8_t owner_slot;
+    uint32_t owner_generation;
+    uint8_t server_slot;
+    uint32_t server_generation;
+    uint8_t peer_slot;
+    uint32_t peer_generation;
+} znht_request_key_t;
+
+bool znht_ws_request_owner_ok(mp_obj_t request);
+// Called with the port lock held.
+bool znht_ws_request_key_locked(mp_obj_t request, znht_request_key_t *out);
+bool znht_ws_request_commit_locked(mp_obj_t request, const uint8_t *reply, uint32_t reply_len,
+    bool accepted);
+uint32_t znht_ws_now_locked(void);
+bool znht_ws_peer_abort_request_locked(uint32_t service, uint8_t peer_slot,
+    uint32_t peer_generation, bool emit_closed);
+#endif
 
 #ifdef ZNHT_TEST
 // Test-only lock-coverage hooks, never compiled into an image build.

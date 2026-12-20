@@ -1908,6 +1908,15 @@ mp_obj_t *zi_port_roots(uint8_t slot) {
     return &MP_STATE_VM(zeniba_op_callbacks)[slot * ZO_PER_SLOT];
 }
 
+#ifdef ZNET_WITH_PORTAL
+// The portal binding runs its service calls (N77 lwIP endpoints, DHCP DNS
+// advertisement and endpoint reservations) on core 0 only. It enforces this
+// instead of marshalling a synchronous guest call across cores.
+bool zi_port_core0(void) {
+    return core() == 0;
+}
+#endif
+
 // Also read with the IPC table's spin lock held: one load of the timer
 // register, no lock and no allocation.
 uint32_t zi_port_now_us(void) {

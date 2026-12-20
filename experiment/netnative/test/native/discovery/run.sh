@@ -187,6 +187,22 @@ if ! "$cc" -fsyntax-only -std=gnu11 -DZNET_WITH_HTTP_SERVER -DZNET_WITH_DISCOVER
 fi
 echo "ok   modznet.c compiles with ZNET_WITH_DISCOVERY"
 
+# The znet module and HTTP server compile with every HTTP server feature on.
+for src in modznet.c znet_http_server.c; do
+  if ! "$cc" -fsyntax-only -std=gnu11 -DZNET_WITH_HTTP_SERVER -DZNET_WITH_DISCOVERY \
+    -DZNET_WITH_WS -DZNET_WITH_PORTAL \
+    -I"$work/mp" -I"$work/mp/ports/unix" -I"$work/mp/ports/unix/variants/$variant" \
+    -I"$work/mp/py" -I"$work/mp/extmod" -I"$work/mp/shared" \
+    -I"$work/mp/ports/unix/build-$variant" -I"$work/runtime" -I"$root/firmware/net" \
+    -I"$work/lwip/src/include" -I"$here/include" -I"$opts" \
+    "$work/runtime/$src" > "$work/all-flags-compile.log" 2>&1; then
+    cat "$work/all-flags-compile.log"
+    echo "FAIL $src compile with all HTTP server feature flags"
+    exit 1
+  fi
+done
+echo "ok   modznet.c and znet_http_server.c compile with all feature flags"
+
 run_test() { # output file
   ASAN_OPTIONS=detect_leaks=0 timeout -k 5 "$RUN_TIMEOUT_S" "$exe" "$here/test_discovery.py" > "$1" 2>&1
 }

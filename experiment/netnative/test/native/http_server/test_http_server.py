@@ -1496,7 +1496,7 @@ def case_lock_coverage():
     eq(zt.lock_depth(), 0, "port lock depth zero after guest mutations")
     for i in range(8):
         check(seen_mut[i] > 0, "mutation category %d exercised" % i)
-        eq(bad_mut[i], 0, "mutation category %d ran with the port lock held" % i)
+        eq(bad_mut[i], 0, "mutation category %d ran with the port lock unlocked" % i)
     eq(stats()[H_BAD], 0, "no service defects")
 
 
@@ -1531,6 +1531,31 @@ def case_listener_close_overflow():
     eq(stats()[H_BAD], 0, "no service defects after drain")
 
 
+def case_listener_close_orphan():
+    fresh()
+    owner = Owner().start(lambda e: None)
+    # Fill the 32-entry deferred-close table and free every server entry.
+    for i in range(32):
+        port = 8000 + i
+        s = owner.run(lambda p=port: znet.http_listen(port=p, clients=1))
+        s.close()
+        owner.dispatch()
+    eq(zt.tstats()[0], 32, "32 listeners opened")
+    eq(zt.tstats()[1], 0, "32 listener closes deferred")
+    # The 33rd listen opens while another core shuts the binding down, so the
+    # freshly opened listener is not ours when listen_open returns. The deferred
+    # table is full: the token must still be retained and closed by the step.
+    zt.hook(5, 0, 1, lambda ctx: zt.shutdown())
+    raises_errno(EBADF, owner.run, lambda: znet.http_listen(port=9000, clients=1))
+    check(zt.hook_state()[0], "listen_open hook ran")
+    eq(zt.tstats()[0], 33, "the orphan listener was opened")
+    eq(zt.tstats()[1], 0, "closes still wait for the step")
+    eq(stats()[H_BAD], 0, "no service defects")
+    zt.step()
+    eq(zt.tstats()[1], 33, "every listener closed without a leak")
+    eq(stats()[H_BAD], 0, "no service defects after drain")
+
+
 def case_events_requeue_on_raise():
     fresh()
     signals = []
@@ -1555,10 +1580,15 @@ def case_events_requeue_on_raise():
     eq(zt.dispatch(0), 1, "initial watch callback ran")
     eq(len(signals), 1, "one initial watch signal")
 
-    # Forced allocation failure while building the second record of the batch.
+    # Forced allocation failure while building the second record of the batch,
+    # with a concurrent fill trying to take all 16 queue slots while the two
+    # popped events wait to be requeued.
     zt.append_fail(1)
+    zt.fill_on_raise(16)
     raises(MemoryError, owner.run, lambda: znet.events(owner.handle, 8))
-    eq(stats()[H_DROPPED], 0, "no event dropped on failed batch")
+    # The filler could only take 14 of 16 slots: the two reserved slots kept
+    # the popped events safe, so only the filler's own two drops are counted.
+    eq(stats()[H_DROPPED], 2, "filler drops counted, popped events kept")
     eq(zt.dispatch(0), 1, "requeued events re-signal the owner watch")
     eq(len(signals), 2, "watch signal re-armed after requeue")
     events = owner.run(lambda: znet.events(owner.handle, 8))
@@ -1604,6 +1634,7 @@ CASES = [
     case_body_backpressure_and_chunked,
     case_lock_coverage,
     case_listener_close_overflow,
+    case_listener_close_orphan,
     case_events_requeue_on_raise,
 ]
 

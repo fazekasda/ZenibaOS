@@ -9,20 +9,27 @@
 // endpoint on port 53 and answers there only, never forwarding a query:
 //
 //   zn_portal_dns_init()      binds the responder to a UDP table and a lock.
-//   zn_portal_dns_enable()    opens the endpoint on the AP netif only.
+//   zn_portal_dns_enable()    opens the endpoint on the AP netif only,
+//                             while the caller confirms the AP is active.
 //   zn_portal_dns_step()      takes and answers at most a bounded batch.
 //   zn_portal_dns_disable()   closes the endpoint and drops queued queries.
 //   zn_portal_dns_enabled()   whether the responder is listening.
 //   zn_portal_dns_advertise() the DHCP hook: the AP address as DNS only
 //                             while the responder is listening.
 //
-// Enable. The access point interface must already be up with the address
-// the caller names: an up lwIP netif that carries ap_address. In ordinary
-// station mode no such netif exists, so enable is refused and no lwIP PCB
-// is allocated: nothing listens on port 53 unless the AP is up and the
-// caller asks. The endpoint is one N27 entry under the given identity; its
-// PCB is bound to that netif with udp_bind_netif(), so lwIP hands it
-// datagrams received on that interface only and sends its replies there.
+// Enable. The caller confirms its access point is active (ap_active) and
+// passes the current interface epoch separately from the identity, so the
+// epoch check in N27 is not tautological: an identity from an older epoch
+// is refused as STALE. The access point interface must already be up with
+// the address the caller names: an up lwIP netif that carries ap_address.
+// An address alone is not proof of an access point: a station can hold
+// 192.168.4.1 too, so with ap_active false enable is refused with
+// WOULD_BLOCK even when that netif exists. In ordinary station mode enable
+// is refused and no lwIP PCB is allocated: nothing listens on port 53 unless
+// the AP is up and the caller asks. The endpoint is one N27 entry under the
+// given identity; its PCB is bound to that netif with udp_bind_netif(), so
+// lwIP hands it datagrams received on that interface only and sends its
+// replies there.
 //
 // Answering. Offsets are RFC 1035. One query is read from each datagram:
 //
@@ -126,18 +133,22 @@ zn_status_t zn_portal_dns_init(zn_portal_dns_t *d, zn_udp_t *udp,
 
 // Starts listening on port 53 of the up netif that has ap_address (network
 // byte order, as zn_udp_send and zn_udp_meta_t.address use). identity names
-// the N27 endpoint the responder owns; its interface epoch must be the
-// current one.
+// the N27 endpoint the responder owns; its interface epoch must equal
+// interface_epoch, the current one, and ap_active must confirm the caller's
+// access point is active.
 //
 // OK        endpoint open, bound to the AP netif and listening.
 // INVALID   missing or zero-reserved identity, or an address that is 0,
 //           broadcast or multicast.
+// STALE     the identity belongs to another interface epoch.
 // BUSY      already listening, or the identity's index or port is in use.
-// WOULD_BLOCK no up netif carries ap_address (station mode, or the access
-//           point is not up yet); no PCB stays allocated.
+// WOULD_BLOCK ap_active is false, or no up netif carries ap_address
+//           (station mode, or the access point is not up yet); no PCB
+//           stays allocated.
 // other     the udp.c status of the failed open.
 zn_status_t zn_portal_dns_enable(zn_portal_dns_t *d, const zn_identity_t *identity,
-                                 uint32_t ap_address);
+                                 uint32_t interface_epoch, uint32_t ap_address,
+                                 bool ap_active);
 
 // Closes the endpoint and drops queued queries unanswered. OK when already
 // disabled. If the close reports an error the responder is still disabled

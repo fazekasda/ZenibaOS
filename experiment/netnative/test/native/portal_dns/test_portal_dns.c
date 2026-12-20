@@ -539,7 +539,7 @@ static void finish(void) {
 static void case_a_answer(void) {
     start("A queries for any name get one answer with the AP address");
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     CHECK(zn_portal_dns_enabled(&portal));
     CHECK(live_udp == base_udp + 1);
 
@@ -583,7 +583,7 @@ static void case_a_answer(void) {
 static void case_other_types(void) {
     start("AAAA, MX, ANY and a non-IN class get NOERROR with no answer");
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     const uint16_t types[] = {T_AAAA, T_MX, T_ANY, T_A};
     const uint16_t classes[] = {C_IN, C_IN, C_IN, C_CH};
     uint16_t portno = 5300;
@@ -609,7 +609,7 @@ static void case_other_types(void) {
 static void case_other_opcode(void) {
     start("a non-QUERY opcode gets NOTIMP and no question");
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     uint8_t q[64];
     /* Opcode 2 (STATUS) with a well-formed question: only the opcode is bad. */
     size_t qn = simple_query(q, 0x4101, (uint16_t)(2u << 11 | F_RD), "example.com", T_A, C_IN);
@@ -634,7 +634,7 @@ static void case_other_opcode(void) {
 static void case_response_bit(void) {
     start("a datagram with QR set is dropped, not answered");
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     uint8_t q[64];
     size_t qn = simple_query(q, 0x5001, (uint16_t)(F_QR | F_RD), "example.com", T_A, C_IN);
     deliver_on(&ap_nif, AP_PEER, 5353, AP_HOST, 53, q, (uint16_t)qn);
@@ -658,7 +658,7 @@ static void case_response_bit(void) {
 static void case_malformed_headers(void) {
     start("malformed headers and truncated questions get FORMERR");
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     uint8_t q[512];
     struct dns_frame r[4];
     uint16_t flags = F_RD;
@@ -741,7 +741,7 @@ static void case_malformed_headers(void) {
 static void case_compression(void) {
     start("compression pointers and reserved label types are refused unfollowed");
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     uint8_t q[512];
     struct dns_frame r[4];
     uint16_t flags = F_RD;
@@ -799,7 +799,7 @@ static void case_compression(void) {
 static void case_oversize(void) {
     start("queries over 512 bytes are dropped and 512 is the boundary");
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     uint8_t q[700];
     struct dns_frame r[4];
 
@@ -837,7 +837,7 @@ static size_t long_name_query(uint8_t *q, uint16_t id, const uint8_t *lens, unsi
 static void case_name_limit(void) {
     start("a 255-octet name is answered in 287 bytes; a longer one is FORMERR");
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     uint8_t q[512];
     struct dns_frame r[4];
 
@@ -865,26 +865,88 @@ static void case_name_limit(void) {
     finish();
 }
 
+static void put32_local(uint8_t *b, uint32_t v) {
+    b[0] = (uint8_t)(v >> 24);
+    b[1] = (uint8_t)(v >> 16);
+    b[2] = (uint8_t)(v >> 8);
+    b[3] = (uint8_t)v;
+}
+
+static void case_ap_active_and_epoch(void) {
+    start("enable needs an active AP and the current interface epoch");
+    zn_identity_t id = ident(3, 7);
+    /* The station netif holds the AP address: the address alone is not proof of an AP. */
+    ip4_addr_t old = *netif_ip4_addr(&sta_nif);
+    ip4_addr_t ap;
+    ip4_addr_set_u32(&ap, AP_HOST);
+    netif_set_addr(&sta_nif, &ap, netif_ip4_netmask(&sta_nif), netif_ip4_gw(&sta_nif));
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, false) == ZN_STATUS_WOULD_BLOCK);
+    CHECK(!zn_portal_dns_enabled(&portal));
+    CHECK(live_udp == base_udp);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_disable(&portal) == ZN_STATUS_OK);
+    netif_set_addr(&sta_nif, &old, netif_ip4_netmask(&sta_nif), netif_ip4_gw(&sta_nif));
+    /* An identity from another epoch is STALE and never allocates. */
+    zn_identity_t old_epoch = id;
+    old_epoch.interface_epoch = 6;
+    CHECK(zn_portal_dns_enable(&portal, &old_epoch, 7, AP_HOST, true) == ZN_STATUS_STALE);
+    CHECK(!zn_portal_dns_enabled(&portal));
+    CHECK(live_udp == base_udp);
+    CHECK(table_empty());
+    CHECK(balanced());
+    finish();
+}
+
+static void case_edns_arcount(void) {
+    start("EDNS ARCOUNT is accepted and ignored, response ARCOUNT is zero");
+    zn_identity_t id = ident(3, 7);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
+    uint8_t q[128];
+    size_t qn = simple_query(q, 0x6201, F_RD, "edns.test", T_A, C_IN);
+    size_t qlen = qn - 12u;
+    /* OPT RR: root name, type 41, UDP size 1232, ext rcode/version/flags, rdlen 0. */
+    q[qn++] = 0;
+    put16(q + qn, 41);
+    qn += 2;
+    put16(q + qn, 1232);
+    qn += 2;
+    put32_local(q + qn, 0);
+    qn += 4;
+    put16(q + qn, 0);
+    qn += 2;
+    put16(q + 4, 1);
+    put16(q + 10, 1);
+    deliver_on(&ap_nif, AP_PEER, 5353, AP_HOST, 53, q, (uint16_t)qn);
+    zn_portal_dns_step(&portal);
+    struct dns_frame r[4];
+    CHECK(collect_dns(r, 4) == 1);
+    CHECK(is_a_answer(&r[0], &ap_nif, 0x6201, F_RD, q, 12u + qlen, AP_PEER, 5353));
+    CHECK(r[0].m.ar == 0 && r[0].m.ns == 0);
+    CHECK(zn_portal_dns_disable(&portal) == ZN_STATUS_OK);
+    CHECK(balanced());
+    finish();
+}
+
 static void case_station_mode(void) {
     start("enable refuses without an up AP netif and leaves no listener");
     netif_set_down(&ap_nif);
     netif_set_link_down(&ap_nif);
     netif_set_default(&sta_nif);
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_WOULD_BLOCK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_WOULD_BLOCK);
     CHECK(!zn_portal_dns_enabled(&portal));
     CHECK(zn_portal_dns_advertise(&portal, NULL) == false);
     CHECK(live_udp == base_udp);
     CHECK(portal.stats.refused == 1);
 
     /* Bad identity and bad addresses are refused before any allocation. */
-    CHECK(zn_portal_dns_enable(&portal, NULL, AP_HOST) == ZN_STATUS_INVALID);
+    CHECK(zn_portal_dns_enable(&portal, NULL, 7, AP_HOST, true) == ZN_STATUS_INVALID);
     zn_identity_t bad = id;
     bad.reserved = 1;
-    CHECK(zn_portal_dns_enable(&portal, &bad, AP_HOST) == ZN_STATUS_INVALID);
-    CHECK(zn_portal_dns_enable(&portal, &id, 0) == ZN_STATUS_INVALID);
-    CHECK(zn_portal_dns_enable(&portal, &id, 0xffffffffu) == ZN_STATUS_INVALID);
-    CHECK(zn_portal_dns_enable(&portal, &id, A(224, 0, 0, 251)) == ZN_STATUS_INVALID);
+    CHECK(zn_portal_dns_enable(&portal, &bad, 7, AP_HOST, true) == ZN_STATUS_INVALID);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, 0, true) == ZN_STATUS_INVALID);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, 0xffffffffu, true) == ZN_STATUS_INVALID);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, A(224, 0, 0, 251), true) == ZN_STATUS_INVALID);
     CHECK(live_udp == base_udp);
 
     /* Nothing listens on the station netif's port 53. */
@@ -901,11 +963,11 @@ static void case_station_mode(void) {
     netif_set_up(&ap_nif);
     netif_set_link_up(&ap_nif);
     netif_set_default(&ap_nif);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     CHECK(zn_portal_dns_enabled(&portal));
     CHECK(live_udp == base_udp + 1);
     zn_identity_t other = ident(4, 7);
-    CHECK(zn_portal_dns_enable(&portal, &other, AP_HOST) == ZN_STATUS_BUSY);
+    CHECK(zn_portal_dns_enable(&portal, &other, 7, AP_HOST, true) == ZN_STATUS_BUSY);
     CHECK(live_udp == base_udp + 1);
     deliver_on(&ap_nif, AP_PEER, 5353, AP_HOST, 53, q, (uint16_t)qn);
     zn_portal_dns_step(&portal);
@@ -920,7 +982,7 @@ static void case_station_mode(void) {
 static void case_ap_only(void) {
     start("the listener is bound to the AP netif only");
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     uint8_t q[128];
     size_t qn = simple_query(q, 0x9201, F_RD, "via.station", T_A, C_IN);
     /* Addressed to the AP address but received on the station interface. */
@@ -945,7 +1007,7 @@ static void case_ap_only(void) {
 static void case_queue_full(void) {
     start("a full endpoint queue drops the newest query");
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     uint8_t q[128];
     size_t qn[3];
     for (unsigned i = 0; i < 3; i++) {
@@ -972,7 +1034,7 @@ static void case_queue_full(void) {
 static void case_disable_queued(void) {
     start("disable drops queued queries and releases the endpoint");
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     uint8_t q[128];
     size_t qn = simple_query(q, 0xa101, F_RD, "queued.test", T_A, C_IN);
     deliver_on(&ap_nif, AP_PEER, 5501, AP_HOST, 53, q, (uint16_t)qn);
@@ -989,7 +1051,7 @@ static void case_disable_queued(void) {
 
     /* Enable again: the old queued queries are gone, new ones answer. */
     zn_identity_t id2 = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id2, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id2, 7, AP_HOST, true) == ZN_STATUS_OK);
     CHECK(live_udp == base_udp + 1);
     zn_portal_dns_step(&portal);
     CHECK(collect_dns(r, 4) == 0);
@@ -1016,11 +1078,11 @@ static void case_idempotent_disable(void) {
     CHECK(collect_dns(r, 4) == 0);
 
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     CHECK(zn_portal_dns_enabled(&portal));
     address = 0;
     CHECK(zn_portal_dns_advertise(&portal, &address) == true && address == AP_HOST);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_BUSY);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_BUSY);
     CHECK(zn_portal_dns_disable(&portal) == ZN_STATUS_OK);
     CHECK(!zn_portal_dns_enabled(&portal));
     address = 0xdeadbeefu;
@@ -1031,7 +1093,7 @@ static void case_idempotent_disable(void) {
     /* Two full enable/disable cycles reuse the identity and stay balanced. */
     for (unsigned i = 0; i < 2; i++) {
         zn_identity_t again = ident(3, 7);
-        CHECK(zn_portal_dns_enable(&portal, &again, AP_HOST) == ZN_STATUS_OK);
+        CHECK(zn_portal_dns_enable(&portal, &again, 7, AP_HOST, true) == ZN_STATUS_OK);
         CHECK(live_udp == base_udp + 1);
         CHECK(zn_portal_dns_disable(&portal) == ZN_STATUS_OK);
         CHECK(live_udp == base_udp);
@@ -1044,7 +1106,7 @@ static void case_idempotent_disable(void) {
 static void case_interface_epoch(void) {
     start("an interface epoch change stops the responder and frees its entry");
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     uint8_t q[128];
     size_t qn = simple_query(q, 0xb001, F_RD, "epoch.test", T_A, C_IN);
     deliver_on(&ap_nif, AP_PEER, 5601, AP_HOST, 53, q, (uint16_t)qn);
@@ -1064,7 +1126,7 @@ static void case_interface_epoch(void) {
 
     /* Enable again in the new epoch. */
     zn_identity_t id2 = ident(3, 8);
-    CHECK(zn_portal_dns_enable(&portal, &id2, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id2, 8, AP_HOST, true) == ZN_STATUS_OK);
     CHECK(live_udp == base_udp + 1);
     deliver_on(&ap_nif, AP_PEER, 5602, AP_HOST, 53, q, (uint16_t)qn);
     zn_portal_dns_step(&portal);
@@ -1078,7 +1140,7 @@ static void case_interface_epoch(void) {
 static void case_send_failure(void) {
     start("a refused reply allocation is counted and leaks nothing");
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     uint8_t q[128];
     size_t qn = simple_query(q, 0xc001, F_RD, "fail.test", T_A, C_IN);
     deliver_on(&ap_nif, AP_PEER, 5701, AP_HOST, 53, q, (uint16_t)qn);
@@ -1110,7 +1172,7 @@ static void case_send_failure(void) {
 static void case_random(void) {
     start("random queries never produce an oversized or forwarded response");
     zn_identity_t id = ident(3, 7);
-    CHECK(zn_portal_dns_enable(&portal, &id, AP_HOST) == ZN_STATUS_OK);
+    CHECK(zn_portal_dns_enable(&portal, &id, 7, AP_HOST, true) == ZN_STATUS_OK);
     uint8_t q[700];
     struct dns_frame r[8];
     uint32_t responses = 0;
@@ -1173,9 +1235,11 @@ int main(void) {
     case_other_opcode();
     case_response_bit();
     case_malformed_headers();
+    case_edns_arcount();
     case_compression();
     case_oversize();
     case_name_limit();
+    case_ap_active_and_epoch();
     case_station_mode();
     case_ap_only();
     case_queue_full();

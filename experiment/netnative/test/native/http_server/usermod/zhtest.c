@@ -118,7 +118,7 @@ mp_obj_t *zi_port_roots(uint8_t slot) {
     return &MP_STATE_VM(zhtest_roots)[slot * ZO_PER_SLOT];
 }
 
-static uint8_t hook_op;      // 0 none, 1 recv, 2 send, 3 close, 4 accept
+static uint8_t hook_op;      // 0 none, 1 recv, 2 send, 3 close, 4 accept, 5 listen_open
 static uint8_t hook_slot;
 static uint32_t hook_generation;
 static mp_obj_t hook_fn;
@@ -195,6 +195,7 @@ static void model_reset(void) {
 static int32_t t_listen_open(void *ctx, uint8_t slot, uint32_t generation, uint16_t port, uint32_t *listener) {
     (void)ctx;
     tstat[0]++;
+    maybe_hook(5);
     for (uint8_t i = 0; i < ML_MAX; ++i) {
         if (mlisteners[i].used && mlisteners[i].port == port) {
             return ZNHT_T_BUSY;
@@ -593,8 +594,8 @@ static MP_DEFINE_CONST_FUN_OBJ_0(zh_shutdown_obj, zh_shutdown);
 static mp_obj_t zh_hook(size_t n_args, const mp_obj_t *args) {
     (void)n_args;
     mp_int_t op = mp_obj_get_int(args[0]);
-    if (op < 1 || op > 4) {
-        mp_raise_ValueError(MP_ERROR_TEXT("op 1..4"));
+    if (op < 1 || op > 5) {
+        mp_raise_ValueError(MP_ERROR_TEXT("op 1..5"));
     }
     hook_op = (uint8_t)op;
     hook_slot = slot_arg(args[1]);
@@ -648,11 +649,18 @@ static mp_obj_t zh_fill_events(mp_obj_t slot_in, mp_obj_t gen_in, mp_obj_t count
 }
 static MP_DEFINE_CONST_FUN_OBJ_3(zh_fill_events_obj, zh_fill_events);
 
+extern void znht_test_fill_on_raise(uint32_t count);
 static mp_obj_t zh_append_fail(mp_obj_t count_in) {
     znht_test_fail_append_after(u32(count_in));
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zh_append_fail_obj, zh_append_fail);
+
+static mp_obj_t zh_fill_on_raise(mp_obj_t count_in) {
+    znht_test_fill_on_raise(u32(count_in));
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zh_fill_on_raise_obj, zh_fill_on_raise);
 #endif
 
 static const mp_rom_map_elem_t zh_globals_table[] = {
@@ -672,6 +680,7 @@ static const mp_rom_map_elem_t zh_globals_table[] = {
 #ifdef ZNHT_TEST
     { MP_ROM_QSTR(MP_QSTR_fill_events), MP_ROM_PTR(&zh_fill_events_obj) },
     { MP_ROM_QSTR(MP_QSTR_append_fail), MP_ROM_PTR(&zh_append_fail_obj) },
+    { MP_ROM_QSTR(MP_QSTR_fill_on_raise), MP_ROM_PTR(&zh_fill_on_raise_obj) },
 #endif
     { MP_ROM_QSTR(MP_QSTR_owner_stopped), MP_ROM_PTR(&zh_owner_stopped_obj) },
     { MP_ROM_QSTR(MP_QSTR_publish), MP_ROM_PTR(&zh_publish_obj) },
