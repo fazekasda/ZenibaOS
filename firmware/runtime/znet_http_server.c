@@ -25,6 +25,14 @@
 #include "zeniba_ops.h"
 #include "znet_http_server.h"
 
+#ifdef ZNET_WITH_PORTAL
+#include "znet_portal.h"
+#endif
+
+#if defined(ZNET_WITH_PORTAL) && !defined(ZNET_WITH_HTTP_SERVER)
+#error "ZNET_WITH_PORTAL needs ZNET_WITH_HTTP_SERVER"
+#endif
+
 // The Rust FFI records and functions, firmware/src/net/ffi/http_server.rs.
 typedef struct {
     uint32_t kind, slot, generation, sequence, status, reason;
@@ -57,6 +65,9 @@ int32_t znx_http_server_expire(uint32_t service, uint32_t now, znh_zevent_t *out
 int32_t znx_http_server_reply(uint32_t service, uint32_t slot, uint32_t generation, uint32_t sequence,
     uint32_t status, const uint8_t *ctype, uint32_t ctype_len, const uint8_t *body, uint32_t body_len,
     uint32_t declared, uint32_t declared_length, uint32_t keep_alive);
+int32_t znx_http_server_reply_location(uint32_t service, uint32_t slot, uint32_t generation, uint32_t sequence,
+    uint32_t status, const uint8_t *location, uint32_t location_len, const uint8_t *ctype, uint32_t ctype_len,
+    const uint8_t *body, uint32_t body_len, uint32_t keep_alive);
 int32_t znx_http_server_write_body(uint32_t service, uint32_t slot, uint32_t generation, uint32_t sequence,
     uint32_t now, const uint8_t *data, uint32_t len, uint8_t *out, uint32_t out_cap, znh_zwritten_t *res);
 int32_t znx_http_server_send(uint32_t service, uint32_t slot, uint32_t generation, uint32_t now,
@@ -649,6 +660,9 @@ static void server_close_locked(http_server_t *self, bool emit_closed, wake_t *w
         return;
     }
     self->open = false;
+#ifdef ZNET_WITH_PORTAL
+    znpt_server_closed(self->server_slot, self->generation);
+#endif
     uint8_t index = self->server_slot;
     server_entry_t *entry = index < ZNHT_MAX_SERVERS ? &servers[index] : NULL;
     if (entry != NULL && entry->used && entry->generation == self->generation &&
@@ -705,6 +719,9 @@ static const mp_rom_map_elem_t server_locals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___enter__), MP_ROM_PTR(&server_enter_obj) },
     { MP_ROM_QSTR(MP_QSTR___exit__), MP_ROM_PTR(&server_exit_obj) },
     { MP_ROM_QSTR(MP_QSTR_close), MP_ROM_PTR(&server_close_obj) },
+#ifdef ZNET_WITH_PORTAL
+    { MP_ROM_QSTR(MP_QSTR_portal), MP_ROM_PTR(&znpt_server_portal_obj) },
+#endif
 };
 static MP_DEFINE_CONST_DICT(server_locals, server_locals_table);
 
@@ -752,6 +769,35 @@ static http_server_t *server_ptr(mp_obj_t obj) {
     return MP_OBJ_TO_PTR(obj);
 }
 
+bool znht_server_info(mp_obj_t obj, znht_server_info_t *out) {
+    if (out == NULL) {
+        return false;
+    }
+    http_server_t *self = server_ptr(obj);
+    uint32_t s = lock_state();
+    out->open = self->open;
+    out->slot = self->slot;
+    out->owner_generation = self->owner_generation;
+    out->port = self->port;
+    out->server_slot = self->server_slot;
+    out->server_generation = self->generation;
+    unlock_state(s);
+    return true;
+}
+
+bool znht_server_caller_owns(mp_obj_t obj) {
+    uint8_t cur_slot;
+    uint32_t cur_gen;
+    if (!current_instance(&cur_slot, &cur_gen)) {
+        return false;
+    }
+    znht_server_info_t info;
+    if (!znht_server_info(obj, &info)) {
+        return false;
+    }
+    return cur_slot == info.slot && cur_gen == info.owner_generation;
+}
+
 // ---- server methods ------------------------------------------------------
 
 static void server_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
@@ -794,6 +840,9 @@ static mp_obj_t server_close(mp_obj_t self_in) {
     if (wake.on) {
         signal_owner(wake.slot, wake.generation);
     }
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(server_close_obj, server_close);
@@ -804,6 +853,9 @@ static mp_obj_t server_del(mp_obj_t self_in) {
     ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_SERVER_FINALISER);
     server_close_locked(self, false, NULL);
     unlock_state(s);
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(server_del_obj, server_del);
@@ -1537,6 +1589,46 @@ static void handle_event_locked(peer_t *p, const znh_zevent_t *ev, ops_t *ops, w
                 p->body_done = true;
                 p->read_waiting = false;
                 p->head_sent = false;
+#ifdef ZNET_WITH_PORTAL
+                uint8_t np_method[8];
+                uint8_t np_path[260];
+                uint8_t np_host[260];
+                uint8_t np_loc[300];
+                int32_t mlen = znx_http_server_method(service_gen, p->peer_slot,
+                    p->peer_generation, ev->sequence, np_method, (uint32_t)sizeof(np_method));
+                int32_t plen = znx_http_server_path(service_gen, p->peer_slot,
+                    p->peer_generation, ev->sequence, np_path, (uint32_t)sizeof(np_path));
+                int32_t hlen = znx_http_server_header(service_gen, p->peer_slot,
+                    p->peer_generation, ev->sequence, (const uint8_t *)"Host", 4, np_host,
+                    (uint32_t)sizeof(np_host));
+                if (mlen < 0) {
+                    mlen = 0;
+                }
+                if (plen < 0) {
+                    plen = 0;
+                }
+                if (hlen < 0) {
+                    hlen = 0;
+                }
+                int32_t redir = znpt_request_hook((uint8_t)p->server_slot, p->server_generation,
+                    np_method, (uint32_t)mlen, np_path, (uint32_t)plen, np_host, (uint32_t)hlen,
+                    np_loc, (uint32_t)sizeof(np_loc));
+                if (redir > 0) {
+                    int32_t rrc = znx_http_server_reply_location(service_gen, p->peer_slot,
+                        p->peer_generation, ev->sequence, 302, np_loc, (uint32_t)redir, NULL, 0,
+                        NULL, 0, 0);
+                    if (rrc == 0) {
+                        stats.requests++;
+                        p->request_replied = true;
+                        p->request_declared = false;
+                        p->declared_left = 0;
+                        p->request_finished = false;
+                        step_pending = true;
+                        break;
+                    }
+                    stats.bad_result++;
+                }
+#endif
                 stats.requests++;
                 http_event_t out;
                 memset(&out, 0, sizeof(out));
@@ -2026,6 +2118,9 @@ static void step_drain_listener_closes(void) {
 }
 
 void znht_step(uint32_t now) {
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
     uint32_t s = lock_state();
     ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_STEP);
     last_now = now;
@@ -2141,6 +2236,9 @@ void znht_shutdown(void) {
     service_gen = znx_http_server_reset();
     step_pending = true;
     unlock_state(s);
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
 }
 
 void znht_reset(void) {
@@ -2161,9 +2259,15 @@ void znht_reset(void) {
     service_gen = znx_http_server_reset();
     step_pending = true;
     unlock_state(s);
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
 }
 
 void znht_owner_stopped(uint8_t slot, uint32_t generation) {
+#ifdef ZNET_WITH_PORTAL
+    znpt_owner_stopped(slot, generation);
+#endif
     uint32_t s = lock_state();
     for (uint8_t i = 0; i < ZNHT_MAX_SERVERS; ++i) {
         if (servers[i].used && servers[i].obj != NULL && servers[i].obj->slot == slot &&
@@ -2184,6 +2288,9 @@ void znht_owner_stopped(uint8_t slot, uint32_t generation) {
     }
     step_pending = true;
     unlock_state(s);
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
 }
 
 bool znht_step_pending(void) {

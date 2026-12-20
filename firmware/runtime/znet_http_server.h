@@ -221,6 +221,22 @@
 #define ZNHT_E_IO (-7)
 #define ZNHT_E_NOTFOUND (-8)
 
+// Identity of one server wrapper, for the N78 portal binding. A server is a
+// private object of this module; znet_portal.c uses these helpers instead of
+// reaching into its fields. Both take the port lock themselves.
+typedef struct {
+    bool open;
+    uint8_t slot;             // owner process slot
+    uint32_t owner_generation;
+    uint16_t port;
+    uint8_t server_slot;
+    uint32_t server_generation;
+} znht_server_info_t;
+
+bool znht_server_info(mp_obj_t server, znht_server_info_t *out);
+// True only when `server` belongs to the instance bound to the calling thread.
+bool znht_server_caller_owns(mp_obj_t server);
+
 typedef struct {
     int32_t (*listen_open)(void *ctx, uint8_t slot, uint32_t generation, uint16_t port, uint32_t *listener);
     void (*listen_close)(void *ctx, uint32_t listener);

@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// The optional captive-style portal binding of `znet` (plan row N78). This
+// file describes the guest API, the core 0 service it needs and the caller
+// duties. `znet_portal.c` owns the portal transaction; the pure probe,
+// Host-header, path, rollback and teardown decisions live in
+// `firmware/src/net/portal.rs` through `znx_portal_*` in
+// `firmware/src/net/ffi/portal.rs`.
+//
+// Guest API, added to Server when modznet/znet_http_server are built with
+// `-DZNET_WITH_PORTAL` (which requires `-DZNET_WITH_HTTP_SERVER`):
+//
+//   Server.portal(path="/") -> None
+//       Enables local app serving and HTTP probe handling on this server.
+//       The server must be live, owned by the calling instance and bound to
+//       plain HTTP port 80 (already listening; another listener on 80 is
+//       refused by http_listen with EADDRINUSE). The caller must own the
+//       active access point claim. The binding atomically:
+//         1. reserves port 80 and the system DNS port 53 (N77
+//            zn_portal_dns, through the service),
+//         2. starts the AP-only DNS responder with a fresh identity for the
+//            current interface epoch,
+//         3. switches DHCP to advertise the AP address as DNS, and
+//         4. arms probe interception with `path` as the fixed local page.
+//       Any failure releases every earlier step in reverse order and raises
+//       OSError: EADDRINUSE (port conflict), EPERM (no active AP claim),
+//       ENODEV (no service), EBADF (closed server or another instance), EBUSY
+//       (a portal transition is running), EIO (driver failure) or ValueError
+//       (bad path). It never binds or intercepts TLS port 443.
+//   Server.portal(None) -> None
+//       Stops probe handling, DHCP DNS advertisement and the DNS responder
+//       and releases both reservations. Idempotent. Teardown also happens on
+//       server close/finaliser, owner stop, reset/shutdown, an interface epoch
+//       change and any link change away from an up hotspot.
+//   The direct address is http://192.168.4.1/ (or the chosen path). Common
+//       connectivity probes and foreign Host headers get 302 Found with that
+//       fixed local Location built from the AP address, never from the
+//       request Host. Local Host requests to the portal path and the app's
+//       other routes still reach the app. A plain `GET /` on the local Host
+//       redirects to a non-root portal path.
+//
+// Probe interception runs inside znet_http_server.c, before a REQUEST event
+// is queued, through znpt_request_hook() under the port lock. It uses the
+// Rust rules only and never calls the service.
+//
+// Service table (implemented by the core 0 network service or the host
+// fixture). All calls run on core 0, never with the port lock held:
+//
+//   ap_query(ctx, slot, generation, out)
+//       Returns 0 with out->active true and the live AP claim's address
+//       (network byte order in memory), interface epoch, VM epoch, process
+//       generation, resource index and slot when `slot`/`generation` hold an
+//       active hotspot claim. active false (or a nonzero return) when not.
+//   port_acquire(ctx, port) / port_release(ctx, port)
+//       Reserves the local HTTP endpoint (must detect a conflicting system
+//       endpoint; returns 0 or ZNP_E_CONFLICT) and releases it. Only port 80
+//       is ever passed; port 443 is never acquired.
+//   dns_open(ctx, identity, interface_epoch, address, ap_active)
+//       Starts the N77 responder (`zn_portal_dns_enable` with the identity,
+//       the explicit current epoch, the AP address and ap_active) and returns
+//       ZN_STATUS_OK or a negative status.
+//   dns_close(ctx)
+//       Stops the N77 responder and drops queued queries.
+//   dhcp_dns(ctx, on, address)
+//       Sets the N50 DHCP server's `send_dns` advertisement for the next
+//       offer, acknowledgement and renewal; off when `on` is false. Returns
+//       0 or a negative error.
+//
+// Caller duties of the runtime (N45/N79 wire them when the flag is enabled):
+//  - znpt_bind() once at boot after the service table exists.
+//  - znht_bind/znht_step/znht_reset/znht_shutdown/znht_owner_stopped call the
+//    hooks in znet_http_server.c and znpt_step() when no port lock is held.
+//  - znb_publish() calls znpt_link_published() for every new snapshot.
+//  - znpt_reset() where znb_reset() runs; znpt_owner_stopped() beside the
+//    runtime owner stop if the server teardown hook is not already reached.
+//
+// Nothing in this file is linked into either image while ZNET_WITH_PORTAL is
+// off.
+
+#ifndef ZENIBA_ZNET_PORTAL_H
+#define ZENIBA_ZNET_PORTAL_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "py/obj.h"
+
+#include "net_abi.h"
+#include "znet_http_server.h"
+
+// Enable transaction result codes. They match firmware/src/net/portal.rs.
+#define ZNP_E_INVAL     (-1)
+#define ZNP_E_STATE     (-2)
+#define ZNP_E_CLOSED    (-3)
+#define ZNP_E_OWNER     (-4)
+#define ZNP_E_NO_SERVICE (-5)
+#define ZNP_E_NO_AP     (-6)
+#define ZNP_E_CONFLICT  (-7)
+#define ZNP_E_IO        (-8)
+
+// Completed enable steps, as the Rust rollback plan uses them.
+#define ZNP_STEP_PORT80 1u
+#define ZNP_STEP_DNS    2u
+#define ZNP_STEP_DHCP   4u
+#define ZNP_STEP_PROBES 8u
+
+// Teardown triggers.
+#define ZNP_TRIGGER_SERVER_CLOSE 1u
+#define ZNP_TRIGGER_OWNER_STOP   2u
+#define ZNP_TRIGGER_LINK_CHANGE  3u
+#define ZNP_TRIGGER_RESET        4u
+
+typedef struct {
+    bool active;
+    uint32_t address;         // AP IPv4, network byte order in memory
+    uint32_t interface_epoch; // current interface epoch
+    uint32_t vm_epoch;
+    uint32_t generation;      // process generation
+    uint16_t index;           // DNS resource index
+    uint8_t slot;             // owner process slot
+    uint8_t reserved;
+} znp_ap_t;
+
+typedef struct {
+    int (*ap_query)(void *ctx, uint8_t slot, uint32_t generation, znp_ap_t *out);
+    int (*port_acquire)(void *ctx, uint16_t port);
+    void (*port_release)(void *ctx, uint16_t port);
+    int (*dns_open)(void *ctx, const zn_identity_t *identity, uint32_t interface_epoch,
+                    uint32_t address, bool ap_active);
+    int (*dns_close)(void *ctx);
+    int (*dhcp_dns)(void *ctx, bool on, uint32_t address);
+} znp_service_t;
+
+// Counters, from reset.
+typedef struct {
+    uint32_t enables;      // successful enable transactions
+    uint32_t rollbacks;    // failed enable transactions that rolled back
+    uint32_t teardowns;    // completed active teardowns
+    uint32_t redirects;    // probe/foreign requests answered with 302
+    uint32_t server_closes;
+    uint32_t owner_stops;
+    uint32_t link_teardowns;
+    uint32_t resets;
+    uint32_t errors;       // service failures during teardown
+} znp_stats_t;
+
+// Binds the core 0 service. NULL unbinds.
+void znpt_bind(const znp_service_t *service, void *ctx);
+znp_stats_t znpt_stats(void);
+
+// Server lifecycle hooks, called by znet_http_server.c. The *_closed hook is
+// called with the port lock held and only marks the teardown; znpt_step()
+// performs the service calls after the lock is released.
+void znpt_server_closed(uint8_t server_slot, uint32_t server_generation);
+// Request hook, called with the port lock held. Returns 0 to pass the request
+// to the app, or the length of the fixed local Location written to out.
+int32_t znpt_request_hook(uint8_t server_slot, uint32_t server_generation, const uint8_t *method,
+                          uint32_t method_len, const uint8_t *path, uint32_t path_len,
+                          const uint8_t *host, uint32_t host_len, uint8_t *out, uint32_t cap);
+
+// Core 0 triggers, called without the port lock held. znpt_step() runs the
+// deferred teardown; the trigger functions call it before returning.
+void znpt_owner_stopped(uint8_t slot, uint32_t generation);
+void znpt_link_published(const zn_link_snapshot_t *snapshot);
+void znpt_reset(void);
+void znpt_shutdown(void);
+void znpt_step(void);
+
+// Guest method object for Server.portal().
+extern const mp_obj_fun_builtin_var_t znpt_server_portal_obj;
+
+#endif // ZENIBA_ZNET_PORTAL_H
