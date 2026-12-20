@@ -113,8 +113,16 @@ def start(ctx):
         finish("failed", "Timer refused")
 
 
+def torn_down():
+    # Once unwind() has run, nothing may open a listener or change the phase.
+    # The batch of events may still hold events queued before the teardown.
+    return S["phase"] in ("released", "failed", "reboot")
+
+
 def ready(ctx, handle):
     for source, kind, value, error in znet.events(handle):
+        if torn_down():
+            break
         if source == znet.SOURCE_LINK:
             if value[1] == znet.PHASE_UP:
                 on_ap_up()
@@ -127,7 +135,7 @@ def ready(ctx, handle):
 
 
 def on_ap_up():
-    if S["server"] is not None or S["phase"] == "released":
+    if S["server"] is not None or torn_down():
         return
     try:
         srv = znet.http_listen(port=PORT, clients=CLIENTS)
@@ -147,7 +155,7 @@ def on_ap_up():
 
 
 def on_ap_down():
-    if S["phase"] == "released":
+    if torn_down():
         return
     close_server()
     S["phase"] = "down"

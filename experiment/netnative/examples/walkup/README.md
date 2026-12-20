@@ -31,6 +31,10 @@ up after the app has given up on it.
   not, so the reboot is requested only by the native service's own failed
   cleanup (`znr_request_reboot`, see `firmware/runtime/znet_radio.h`). That is
   a gap: an app cannot request the reboot itself yet.
+- After `unwind()` (phase `released`, `failed` or `reboot`) no event can open a
+  listener or change the phase: `torn_down()` is checked for each event in the
+  batch and again in the link handlers, so a LINK UP or DOWN queued before the
+  teardown is dropped.
 - `stop()` is idempotent: after a clean release a second call does nothing.
 - An unexpected listener close (`CLOSED`) leaves phase `up`, drops the URL and
   the pending portal request, and waits for the next link up.
@@ -43,6 +47,11 @@ up after the app has given up on it.
   listener and enables the portal again if it was on.
 
 ## Gap: Processes stop is not wired (deferred to N80)
+
+A follow-up is required before this row is fully met: a shell call site that
+calls `stop()` on Processes stop, or the native `znr_owner_stopped()` hook it
+belongs beside. The row stays open until that call site is tested on the real
+Processes path.
 
 Nothing in the built image calls `stop()` when the user stops this app from
 Processes. Apps have no teardown callback: they leave only by returning
@@ -73,7 +82,7 @@ stubs of `znet`, `_zeniba` and the display. It proves the app's own state
 machine: claim with takeover, open and protected hotspot, listener, portal
 enable and disable, link loss, listener close, the unwind on each refusal,
 stop and its idempotence, the retry and reboot-needed path of release, and
-fifteen mutants that must each fail their named case. It does not run the
+sixteen mutants that must each fail their named case. It does not run the
 radio, the HTTP or portal bindings, a phone, the captive probes or the
 Processes path. Those bindings are covered by `netnative-portal-tests`,
 `netnative-http-server-tests` and `netnative-discovery-tests`; the hardware

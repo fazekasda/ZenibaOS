@@ -134,6 +134,9 @@ def http_listen(port, clients):
     calls.append(("listen", port, clients))
     if FAIL.get("listen"):
         raise OSError(FAIL["listen"])
+    if FAIL.get("listen_once"):
+        FAIL["listen_once"] = 0
+        raise OSError(EADDRINUSE)
     srv = Server(port, clients)
     znet.servers.append(srv)
     return srv
@@ -506,6 +509,55 @@ def case_link_down_drops_op():
     check(app.S["op"] is None, "no op kept after link loss")
 
 
+def batch(*phases):
+    for phase in phases:
+        events.append((znet.SOURCE_LINK, None, ("ap", phase), 0))
+    znet.watched[-1](None, None)
+
+
+def case_stale_link_up_after_port_busy():
+    # The port-busy unwind releases the claim; a LINK UP later in the same batch
+    # must not open a listener or set phase up.
+    reset()
+    FAIL["listen_once"] = 1
+    app.start(None)
+    batch(znet.PHASE_UP, znet.PHASE_UP)
+    check(count("listen") == 1, "second link up in the batch opens no listener")
+    check(app.S["server"] is None, "no listener after the unwind")
+    check(app.S["phase"] == "failed", "phase stays failed")
+    check(app.S["radio"] is None, "claim stays released")
+    check(count("release") == 1, "one release only")
+
+
+def case_stale_link_down_after_reboot():
+    # The reboot phase must survive a LINK DOWN that was queued before the
+    # release failed.
+    up()
+    FAIL["release_fail"] = 2
+    app.stop()
+    check(app.S["phase"] == "reboot", "reboot phase after failed release")
+    batch(znet.PHASE_DOWN)
+    check(app.S["phase"] == "reboot", "LINK DOWN keeps the reboot phase")
+    check(app.S["note"] == app.RECOVERY_NOTE, "reboot note kept")
+    check(app.S["radio"] is not None, "claim still held")
+    check(count("close") == 1, "no second close")
+
+
+def case_stale_link_up_after_reboot():
+    # Release failure and a busy port in one batch: the LINK UP that follows
+    # must not open a listener while the claim is still held.
+    reset()
+    FAIL["listen_once"] = 1
+    FAIL["release_fail"] = 2
+    app.start(None)
+    radio = claims["last"]
+    batch(znet.PHASE_UP, znet.PHASE_UP)
+    check(count("listen") == 1, "no listener opened after the reboot phase")
+    check(app.S["server"] is None, "no listener kept")
+    check(app.S["phase"] == "reboot", "reboot phase kept")
+    check(app.S["radio"] is radio, "claim still held and recorded")
+
+
 def case_portal_refused():
     reset()
     FAIL["portal_refused"] = 1
@@ -554,6 +606,9 @@ CASES = [
     ("link_loss_restores", case_link_loss_restores),
     ("listener_closed", case_listener_closed),
     ("link_down_drops_op", case_link_down_drops_op),
+    ("stale_link_up_after_port_busy", case_stale_link_up_after_port_busy),
+    ("stale_link_down_after_reboot", case_stale_link_down_after_reboot),
+    ("stale_link_up_after_reboot", case_stale_link_up_after_reboot),
     ("portal_refused", case_portal_refused),
     ("portal_result_failure", case_portal_result_failure),
     ("render_without_shell", case_render_without_shell),

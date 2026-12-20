@@ -22,36 +22,39 @@ jobs=${JOBS:-4}
 # Each mutant: the case that must catch it, then a perl substitution on the
 # stable copy of examples/walkup/main.py. Every mutant must apply.
 mutants=(
+  # Label | case that must catch it | perl substitution on the stable copy.
   # The portal is enabled on every listener, ignoring the portal setting.
-  'portal_disabled|s/    set_portal\(S\["want"\]\)/    set_portal(True)/'
+  'portal_enabled_when_disabled|portal_disabled|s/    set_portal\(S\["want"\]\)/    set_portal(True)/'
   # The portal is never armed after the listener comes up.
-  'link_loss_restores|s/    set_portal\(S\["want"\]\)\n/    pass\n/'
+  'portal_not_rearmed|link_loss_restores|s/    set_portal\(S\["want"\]\)\n/    pass\n/'
   # Stop does not release the claim, so the saved network is never restored.
-  'stop_processes|s/    finish\("released", ""\)/    S["phase"] = "released"/'
+  'stop_skips_release|stop_processes|s/    finish\("released", ""\)/    S["phase"] = "released"/'
   # The protected key is put on the page.
-  'protected_key|s/\(PAGE_HEAD % \(mode, S\["owner"\]\)\)/(PAGE_HEAD % (mode + " " + str(KEY), S["owner"]))/'
+  'key_on_page|protected_key|s/\(PAGE_HEAD % \(mode, S\["owner"\]\)\)/(PAGE_HEAD % (mode + " " + str(KEY), S["owner"]))/'
   # An explicit empty key becomes an open hotspot.
-  'refused_empty_key|s/radio\.hotspot\(SSID, key=KEY\)/radio.hotspot(SSID, key=KEY or None)/'
+  'empty_key_opens|refused_empty_key|s/radio\.hotspot\(SSID, key=KEY\)/radio.hotspot(SSID, key=KEY or None)/'
   # A busy radio shows as a generic failure.
-  'busy_claim|s/S\["phase"\] = "busy" if errno_of\(err\) == EBUSY else "failed"/S["phase"] = "failed"/'
+  'busy_as_failed|busy_claim|s/S\["phase"\] = "busy" if errno_of\(err\) == EBUSY else "failed"/S["phase"] = "failed"/'
   # A refused listener on port 80 leaves the AP up: no unwind, no release.
-  'port_busy|s/        finish\("failed", "Port 80 is busy"\)/        S["phase"] = "failed"\n        S["note"] = "Port 80 is busy"/'
+  'port_busy_no_unwind|port_busy|s/        finish\("failed", "Port 80 is busy"\)/        S["phase"] = "failed"\n        S["note"] = "Port 80 is busy"/'
   # A failed portal enable is reported as on.
-  'portal_result_failure|s/        S\["portal"\] = "failed"\n        S\["note"\] = "Portal failed"/        S["portal"] = "on"\n        S["note"] = "Portal failed"/'
+  'failed_portal_shown_on|portal_result_failure|s/        S\["portal"\] = "failed"\n        S\["note"\] = "Portal failed"/        S["portal"] = "on"\n        S["note"] = "Portal failed"/'
   # A second press replaces the pending request instead of being refused.
-  'toggle_portal|s/    if S\["op"\] is not None:\n        S\["note"\] = "Portal busy"\n        return\n//'
+  'second_press_replaces|toggle_portal|s/    if S\["op"\] is not None:\n        S\["note"\] = "Portal busy"\n        return\n//'
   # The CLOSED event is ignored: the listener stays recorded and the URL stays up.
-  'listener_closed|s/        elif kind == znet\.CLOSED and source is S\["server"\]:/        elif False:/'
+  'closed_event_ignored|listener_closed|s/        elif kind == znet\.CLOSED and source is S\["server"\]:/        elif False:/'
   # A failed release is not retried.
-  'release_retry|s/    for attempt in \(1, 2\):/    for attempt in (1,):/'
-  # The claim is dropped before the release, as before the N79 fix, so a failed release is never retried.
-  'release_failure|s/    if radio is None:\n        return True\n    for attempt/    if radio is None:\n        return True\n    S["radio"] = None\n    for attempt/'
+  'no_release_retry|release_retry|s/    for attempt in \(1, 2\):/    for attempt in (1,):/'
+  # The claim is cleared before the release, so a failed release leaves nothing to retry.
+  'claim_cleared_before_release|release_failure|s/    if radio is None:\n        return True\n    for attempt/    if radio is None:\n        return True\n    S["radio"] = None\n    for attempt/'
   # Stop unwinds twice: the watch flag is ignored, so a second stop unwatches again.
-  'stop_processes|s/    if S\["watching"\]:/    if True:/; s/    if S\["phase"\] == "released":\n        return\n    finish/    finish/'
+  'double_unwatch_on_stop|stop_processes|s/    if S\["watching"\]:/    if True:/; s/    if S\["phase"\] == "released":\n        return\n    finish/    finish/'
   # A refused watch leaves the hotspot up instead of unwinding it.
-  'watch_refused|s/        finish\("failed", "Watch refused"\)/        S["phase"] = "failed"\n        S["note"] = "Watch refused"/'
+  'watch_refusal_no_unwind|watch_refused|s/        finish\("failed", "Watch refused"\)/        S["phase"] = "failed"\n        S["note"] = "Watch refused"/'
   # A refused timer leaves the watch and the hotspot up instead of unwinding them.
-  'timer_refused|s/        finish\("failed", "Timer refused"\)/        S["phase"] = "failed"/'
+  'timer_refusal_no_unwind|timer_refused|s/        finish\("failed", "Timer refused"\)/        S["phase"] = "failed"/'
+  # The torn-down guard is removed everywhere, so events after unwind() open a listener or change the phase.
+  'torn_down_guard_removed|stale_link_up_after_port_busy|s/    return S\["phase"\] in \("released", "failed", "reboot"\)/    return False/'
 )
 
 mkdir -p "$work"
@@ -91,7 +94,7 @@ echo "ok   test run (status 0)"
 n=0
 for entry in "${mutants[@]}"; do
   n=$((n+1))
-  IFS='|' read -r expect edit <<< "$entry"
+  IFS='|' read -r label expect edit <<< "$entry"
   cp -f "$example" "$work/walkup/main.py"
   perl -0pi -e "$edit" "$work/walkup/main.py"
   if cmp -s "$example" "$work/walkup/main.py"; then
@@ -108,7 +111,7 @@ for entry in "${mutants[@]}"; do
     cat "$work/mutant$n.log"
     status=1
   elif grep -q "^FAIL $expect:" "$work/mutant$n.log"; then
-    echo "ok   mutant $n caught by: $expect"
+    echo "ok   mutant $n caught by: $expect ($label)"
   else
     grep -A3 '^FAIL' "$work/mutant$n.log" || tail -n 20 "$work/mutant$n.log"
     echo "FAIL mutant $n failed elsewhere (exit $rc)"

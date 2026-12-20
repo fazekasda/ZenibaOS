@@ -3504,8 +3504,10 @@ PYDUP
   # N79: the walk-up example app on a plain unix port (variant zeniba-walkup,
   # ASan and UBSan). examples/walkup/main.py runs against stub znet, _zeniba
   # and display seams; the cases cover claim, hotspot, listener, portal enable
-  # and disable, link loss, Processes stop, clean release and refusals, and
-  # each mutant of the app must fail its case.
+  # and disable, link loss, listener close, stop() called directly (the Processes
+  # call site is not wired; see examples/walkup/README.md), release retry and
+  # reboot-needed, refusals with unwind, and stale events after a teardown.
+  # Each mutant of the app must fail its named case.
   walkupTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-walkup-tests";
     src = fs.toSource {
@@ -3531,11 +3533,13 @@ PYDUP
       for c in open_portal_on portal_disabled toggle_portal protected_key \
         refused_empty_key stop_processes release_failure release_retry busy_claim \
         port_busy watch_refused timer_refused link_loss_restores listener_closed \
-        link_down_drops_op portal_refused portal_result_failure render_without_shell; do
+        link_down_drops_op stale_link_up_after_port_busy stale_link_down_after_reboot \
+        stale_link_up_after_reboot portal_refused portal_result_failure \
+        render_without_shell; do
         grep -qx "case_$c: ok" test-log
       done
       grep -qx 'ok   unix port built' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 15
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 16
       test "$(tail -n 1 test-log)" = "walkup host tests: ok"
     '';
     installPhase = ''
