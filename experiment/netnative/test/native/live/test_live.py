@@ -6,7 +6,6 @@
 # "live: ok" last.
 import gc
 import sys
-import time
 
 import _zhtest as zt
 import znet
@@ -236,8 +235,12 @@ def case_page_fetch():
     check(split > 0, "page head terminator")
     body = out[split + 4:]
     check(b"ws://" in body and b"/ws" in body, "page has the ws URL path")
-    check(b"http://" not in body and b"https://" not in body,
+    low = body.lower()
+    check(b"http://" not in low and b"https://" not in low,
           "page has no external http(s) reference")
+    check(b"<script src" not in low, "page has no external script source")
+    check(b"<link" not in low, "page has no link element")
+    check(b"@import" not in low, "page has no CSS import")
     check(b"WebSocket" in body, "page opens WebSocket")
     check(b"binary" in body and b"onclick" in body, "page echoes text and binary")
     eq(stats()[H_BAD], 0, "no service defects")
@@ -313,10 +316,25 @@ def case_eagain_backpressure():
     burst = (client_frame(1, b"first") + client_frame(1, b"second")
              + client_frame(1, b"third"))
     zt.send(token, burst)
-    started = time.ticks_ms()
-    advance(owner, 1)
-    elapsed = time.ticks_diff(time.ticks_ms(), started)
-    check(elapsed < 100, "EAGAIN returns promptly (%d ms)" % elapsed)
+    # The base step makes three attempts: the first echo leaves, the next two
+    # hit EAGAIN. More than four attempts means a retry loop on EAGAIN.
+    attempts = [0]
+    real_send = app.send_frame
+
+    def counted_send(peer, kind, data):
+        attempts[0] += 1
+        if attempts[0] > 4:
+            raise Fail("eagain_backpressure: paused step send attempts exceeded 4")
+        return real_send(peer, kind, data)
+
+    app.send_frame = counted_send
+    try:
+        advance(owner, 1)
+    finally:
+        app.send_frame = real_send
+    check(attempts[0] >= 1, "paused step attempted the first echo send")
+    check(attempts[0] <= 4,
+          "paused step send attempts bounded (%d)" % attempts[0])
     st = app.S["peers"][0]
     eq(len(st["pending"]), 2, "refused echoes kept pending")
     eq(st["pending"][0][1], "second", "first kept message is the second")

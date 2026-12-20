@@ -324,11 +324,12 @@
 #            unix port (variant zeniba-netlive, ASan and UBSan) over the real
 #            znet HTTP server and WebSocket bindings, the N65 to N71 Rust rules
 #            and the shared N72 scripted TCP transport: the self-contained page
-#            with no external http(s) reference, text and binary echoes, an
-#            ordered slow-drain burst, EAGAIN backpressure with a pending tail,
+#            with no external http(s), script, link or import reference, text
+#            and binary echoes, an ordered slow-drain burst, EAGAIN
+#            backpressure with a pending tail and bounded send attempts,
 #            reconnect, four peers plus a bounded fifth refusal, slow-reader
 #            isolation with ticks at the stall deadline, Origin and route
-#            refusals, clean stop teardown, and five example mutants.
+#            refusals, clean stop teardown, and eight example mutants.
 # timeQueryTests: firmware/net/time_query.c, the system time query (N29),
 #            with the real resolver.c and udp.c and the rules of
 #            firmware/src/net/sntp.rs through a test-only Rust shim, over
@@ -3454,7 +3455,7 @@ PYDUP
       done
       grep -qx 'ok   unix port built' test-log
       grep -qx 'live: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 5
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 8
       test "$(tail -n 1 test-log)" = "live example host tests: ok"
     '';
     installPhase = ''

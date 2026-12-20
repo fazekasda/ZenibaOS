@@ -216,6 +216,13 @@ def pump(peer):
         pump_state(st)
 
 
+def send_frame(peer, kind, data):
+    if kind == "text":
+        peer.send_text(data)
+    else:
+        peer.send_bytes(data)
+
+
 def pump_state(st):
     q = st["pending"]
     if not q:
@@ -223,10 +230,7 @@ def pump_state(st):
     kind, data = q[0]
     peer = st["peer"]
     try:
-        if kind == "text":
-            peer.send_text(data)
-        else:
-            peer.send_bytes(data)
+        send_frame(peer, kind, data)
     except OSError as err:
         code = err.args[0] if err.args else 0
         if code == EAGAIN:

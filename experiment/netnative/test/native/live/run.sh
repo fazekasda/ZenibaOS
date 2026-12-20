@@ -31,14 +31,21 @@ mutants=(
   # Unsent tail is dropped on EAGAIN instead of kept for WRITABLE.
   'burst_ordered_echo|s/        if code == EAGAIN:\n            return/        if code == EAGAIN:\n            del q[:]\n            st["bytes"] = 0\n            return/'
   # EAGAIN spins in a bounded retry loop before returning; the pending tail is
-  # kept, so only the prompt-return bound in the backpressure case catches it.
-  'eagain_backpressure|s/        if code == EAGAIN:\n            return/        if code == EAGAIN:\n            for _ in range(150000):\n                try:\n                    if kind == "text":\n                        peer.send_text(data)\n                    else:\n                        peer.send_bytes(data)\n                except OSError:\n                    pass\n            return/'
+  # kept, so only the deterministic send-attempt bound in the backpressure case
+  # catches it.
+  'eagain_backpressure|s/        if code == EAGAIN:\n            return/        if code == EAGAIN:\n            for _ in range(150000):\n                try:\n                    send_frame(peer, kind, data)\n                except OSError:\n                    pass\n            return/'
   # Fifth peer evicts the oldest instead of getting the bounded 503 refusal.
   'fifth_peer_refused|s/    if len\(S\["peers"\]\) >= MAX_CLIENTS:\n        try:\n            req\.reply\(503, b"", content_type=None\)\n        except OSError:\n            pass\n        return/    if len(S["peers"]) >= MAX_CLIENTS:\n        close_peer(S["peers"].pop(0))/'
   # Origin policy skipped: bad and missing Origin still reach the upgrade.
   'origin_route_refused|s/    if origin is None or origin not in allowed:/    if False:/; s/origin=allowed/origin=None/'
   # Periodic tick is never broadcast.
   'slow_reader_isolation|s/    for st in list\(S\["peers"\]\):/    for st in []:/'
+  # Text and binary echo kinds are swapped.
+  'text_binary_echo|s/    if kind == "text":\n        peer.send_text\(data\)\n    else:\n        peer.send_bytes\(data\)/    if kind == "text":\n        peer.send_bytes(data)\n    else:\n        peer.send_text(data)/'
+  # A closed peer is not removed from the peer list on reconnect.
+  'reconnect_after_close|s/def remove_peer\(peer\):\n    for i, st in enumerate\(S\["peers"\]\):\n        if st\["peer"\] is peer:\n            del S\["peers"\]\[i\]\n            return/def remove_peer(peer):\n    return/'
+  # Teardown leaves the server and its peers open on stop.
+  'clean_teardown_on_stop|s/    if srv is not None:\n        try:\n            srv.close\(\)\n        except OSError:\n            pass/    if False:\n        pass/'
 )
 
 mkdir -p "$work"
