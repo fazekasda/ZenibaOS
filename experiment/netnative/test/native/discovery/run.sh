@@ -74,6 +74,10 @@ mutants=(
   'znet_discovery.c|reset_withdraws|s/    if \(adverts\[0\]\.started\) \{\n        \(void\)zn_mdns_release\(&znd_mdns, &adverts\[0\]\.id\);\n    \}/    if (0) {\n        (void)adverts;\n    }/'
   # Browse close does not request the cancel.
   'znet_discovery.c|browse_close_cancels|s/    if \(r != NULL\) \{\n        r->end_pending = 1;\n        r->end_silent = 0;\n        r->end_invalidated = 0;\n        r->start_pending = 0;\n        step_hint = true;\n    \}\n    unlock_state\(s\);\n    if \(on_core0\(\)\) \{/    if (r != NULL) {\n        r->start_pending = 0;\n    }\n    unlock_state(s);\n    if (on_core0()) {/'
+  # A worker close requested before drop+gc loses the promised CLOSED.
+  'znet_discovery.c|browse_close_worker_gc|s/    if \(r != NULL \&\& self->browse_slot < ZND_BROWSE_MAX\) \{\n        MP_STATE_VM\(znd_browse_sources\)\[self->browse_slot\] = MP_OBJ_FROM_PTR\(self\);\n    \}\n//; s/    unlock_state\(s\);\n    return mp_const_none;\n\}\n\nstatic mp_obj_t browse_enter/    if (r != NULL \&\& r->obj == self_in) {\n        r->obj = MP_OBJ_NULL;\n    }\n    unlock_state(s);\n    return mp_const_none;\n}\n\nstatic mp_obj_t browse_enter/'
+  # A discovery MemoryError leaves already appended HTTP events un-requeued.
+  'modznet.c|http_and_discovery_requeue_on_raise|s/        znht_append_events_rollback\(slot, generation\);/        (void)slot;/'
   # The browse mirror is never updated from the snapshot.
   'znet_discovery.c|browse_basics|s/    r->snap = \*ns;/    (void)ns;/'
   # A visible change is never detected (result_equal always true).
@@ -85,7 +89,7 @@ mutants=(
   # A failed batch build requeues only the events after the first.
   'znet_discovery.c|events_requeue_on_raise|s/            for \(uint32_t k = done_n; k > 0; k--\) \{\n                \(void\)queue_requeue_front_locked\(slot, &done\[k - 1\]\.ev, done\[k - 1\]\.source\);\n                stats\.requeued\+\+;\n            \}/            for (uint32_t k = done_n; k > 1; k--) {\n                (void)queue_requeue_front_locked(slot, \&done[k - 1].ev, done[k - 1].source);\n                stats.requeued++;\n            }/'
   # The re-signal when a full batch leaves events queued is skipped.
-  'znet_discovery.c|design_example_watch|s/    if \(max == 0\) \{\n        uint32_t s = lock_state\(\);\n        bool pending = queue_has_locked\(slot, generation\);\n        unlock_state\(s\);\n        if \(pending\) \{\n            signal_owner\(slot, generation\);\n        \}\n        return list;\n    \}/    if (max == 0) {\n        return list;\n    }/'
+  'znet_discovery.c|design_example_watch|s/    if \(max == 0\) \{\n        uint32_t s = lock_state\(\);\n        bool pending = queue_has_locked\(slot, generation\);\n        unlock_state\(s\);\n        if \(pending\) \{\n            signal_owner\(slot, generation\);\n        \}\n        return;\n    \}/    if (max == 0) {\n        return;\n    }/'
   # An invalidated browse is reported as a plain CLOSED event.
   'znet_discovery.c|browse_invalidation|s/        disc_event_t ev = make_event\(invalidated \? ZND_EVENT_BROWSE_INVALIDATED : ZNHT_EVENT_CLOSED,/        disc_event_t ev = make_event(ZNHT_EVENT_CLOSED,/'
 )
@@ -153,6 +157,7 @@ runtime_copy() { # directory
   rm -rf "$1"
   mkdir -p "$1"
   cp "$runtime"/znet_discovery.[ch] "$runtime"/znet_http_server.[ch] \
+    "$runtime"/znet_ws.[ch] "$runtime"/znet_portal.[ch] \
     "$runtime"/modznet.[ch] "$runtime"/zeniba_ops.[ch] \
     "$runtime"/zeniba_net_ops.[ch] "$runtime"/zeniba_ipc_py.h "$runtime"/zeniba_op_open.h "$1/"
   cp "$root/firmware/net/net_abi.h" "$1/"

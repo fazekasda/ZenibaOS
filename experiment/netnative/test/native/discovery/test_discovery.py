@@ -442,6 +442,7 @@ def case_advertise_arguments():
     raises_value(owner.run, lambda: server.advertise("Tufty", "_a" * 9))
     raises_type(owner.run, lambda: server.advertise("Tufty", 5))
     raises_value(owner.run, lambda: server.advertise("Tufty", "_http._tcp", txt={"k": "v", "K": "x"}))
+    raises_value(owner.run, lambda: server.advertise("Tufty", "_http._tcp", txt={"a=b": "c"}))
     raises_value(owner.run, lambda: server.advertise("Tufty", "_http._tcp", txt={"toolongkey": "v"}))
     raises_value(owner.run, lambda: server.advertise("Tufty", "_http._tcp", txt=("a=1", "b=2", "c=3", "d=4", "e=5")))
     raises_value(owner.run, lambda: server.advertise("Tufty", "_http._tcp", txt=("x" * 64,)))
@@ -695,6 +696,11 @@ def case_foreign_owner():
     b = o0.run(lambda: znet.browse("_http._tcp"))
     raises_errno(EBADF, o1.run, lambda: b.close())
     raises_errno(EBADF, o1.run, lambda: b.results())
+    raises_errno(EBADF, o1.run, lambda: b.service_type)
+    raises_errno(EBADF, o1.run, lambda: b.sequence)
+    raises_errno(EBADF, o1.run, lambda: b.overflow)
+    raises_errno(EBADF, o1.run, lambda: b.count)
+    raises_errno(EBADF, o1.run, lambda: b.closed)
     o0.run(lambda: b.close())
     o0.run(lambda: s0.withdraw())
     zt.advance(10)
@@ -820,6 +826,33 @@ def case_browse_close_cancels():
     zt.step()
     check(len(events_of(owner.drain(), znet.BROWSE_ADDED)) == 1, "new browse works")
     b3.close()
+
+
+def case_browse_close_worker_gc():
+    fresh()
+    ow = Owner(1, 1)
+    ow.watch()
+    b = ow.run(lambda: znet.browse("_http"))
+    zt.step()
+    eq(stats()[S_BROWSES], 1, "browse started on core 0")
+    ow.run(lambda: b.close())
+    eq(stats()[S_CANCELLED], 0, "worker close deferred")
+    del b
+    gc.collect()
+    gc.collect()
+    # The close was already requested, so the object stays rooted until the
+    # core 0 step emits CLOSED; dropping and collecting it cannot silence it.
+    zt.step()
+    eq(stats()[S_CANCELLED], 1, "worker close cancelled on core 0")
+    evs = ow.drain()
+    closed = events_of(evs, znet.CLOSED)
+    eq(len(closed), 1, "one CLOSED after worker close and gc: %r" % (evs,))
+    eq(closed[0].value, None, "CLOSED value None")
+    eq(closed[0].source.closed, True, "CLOSED source is the closed Browse")
+    eq(closed[0].source.service_type, "_http", "CLOSED source type")
+    gc.collect()
+    zt.step()
+    eq(events_of(ow.drain(), znet.CLOSED), [], "no second CLOSED")
 
 
 def case_browse_capacity():
@@ -971,6 +1004,43 @@ def case_queue_full_ending():
     eq(b.results(), [], "mirror empty after the invalidation")
 
 
+def case_http_and_discovery_requeue_on_raise():
+    fresh()
+    owner = Owner(0, 1)
+    owner.watch()
+    srv_a = owner.listen(8080, 4)
+    peer = zt.http_connect(8080)
+    check(peer != 0, "HTTP peer connected")
+    zt.http_send(peer, b"GET /x HTTP/1.1\r\nHost: badge\r\n\r\n")
+    zt.step()
+    srv_b = owner.listen(8081, 4)
+    srv_b.close()
+    b = owner.run(lambda: znet.browse("_http"))
+    zt.inject(seed_records(port=8080))
+    zt.advance(10)
+    zt.inject(seed_records(port=9090))
+    zt.advance(10)
+    # Fail while building the second discovery record, after the HTTP REQUEST
+    # and server CLOSED were staged (the CLOSED still holds its server entry).
+    zt.fail_append_after(1)
+    try:
+        owner.events(8)
+        raise Fail("%s: no MemoryError from the injected failure" % CASE[0])
+    except MemoryError:
+        pass
+    check(stats()[S_REQUEUED] >= 2, "discovery events requeued after the raise")
+    evs = owner.drain(8)
+    kinds = [e.kind for e in evs]
+    eq(kinds, [znet.REQUEST, znet.CLOSED, znet.BROWSE_ADDED, znet.BROWSE_CHANGED],
+       "HTTP and discovery events redelivered in order")
+    eq(evs[0].value.path, "/x", "HTTP REQUEST rebuilt after rollback")
+    eq(evs[0].source is srv_a, True, "REQUEST source server A")
+    eq(evs[1].source is srv_b, True, "CLOSED source server B")
+    eq(evs[2].value[2], 8080, "BROWSE_ADDED first")
+    eq(evs[3].value[2], 9090, "BROWSE_CHANGED second")
+    b.close()
+
+
 def case_events_requeue_on_raise():
     fresh()
     owner = Owner(0, 1)
@@ -1003,6 +1073,40 @@ def case_events_requeue_on_raise():
     two = owner.drain(8)
     check(len(two) >= 1, "remaining events delivered")
     b.close()
+
+
+def case_advertisement_getter():
+    fresh()
+    owner = Owner(0, 1)
+    owner.watch()
+    server = owner.listen(DESIGN_PORT, 4)
+    eq(server.advertisement, None, "no advertisement before advertise()")
+    owner.run(lambda: server.advertise("Tufty", "_http._tcp"))
+    eq(server.advertisement, ("Tufty", "probing"), "probing after advertise")
+    # Fill the discovery queue with browse data events while the advertisement
+    # is probing, so the following RENAMED and ADVERTISED data events drop.
+    b = owner.run(lambda: znet.browse("_http"))
+    zt.inject(seed_records(port=8000))
+    zt.advance(10)
+    for p in range(8010, 8090):
+        zt.inject(seed_records(port=p))
+        zt.step()
+    check(stats()[S_DATA_DROPPED] > 0, "queue full of browse data events")
+    zt.advance(300)
+    zt.conflict("Tufty._http._tcp.local")
+    zt.step()
+    ad = server.advertisement
+    check(ad is not None and ad[0] == "Tufty-2", "rename readable: %r" % (ad,))
+    eq(ad[1], "probing", "probing after conflict rename")
+    zt.advance(4000)
+    eq(server.advertisement, ("Tufty-2", "announced"), "getter recovers dropped rename")
+    evs = owner.drain(8)
+    check(not any(e.kind in (znet.RENAMED, znet.ADVERTISED) and e.value == "Tufty-2"
+                  for e in evs), "RENAMED and ADVERTISED for Tufty-2 were dropped")
+    owner.run(lambda: b.close())
+    owner.drain()
+    owner.run(lambda: server.withdraw())
+    eq(server.advertisement, None, "withdraw clears the getter")
 
 
 def case_sync_failures_and_revalidation():
@@ -1163,11 +1267,14 @@ CASES = [
     ("browse_basics", case_browse_basics),
     ("browse_updates_and_expiry", case_browse_updates_and_expiry),
     ("browse_close_cancels", case_browse_close_cancels),
+    ("browse_close_worker_gc", case_browse_close_worker_gc),
     ("browse_capacity", case_browse_capacity),
     ("browse_invalidation", case_browse_invalidation),
     ("worker_and_core0", case_worker_and_core0),
     ("queue_full_ending", case_queue_full_ending),
     ("events_requeue_on_raise", case_events_requeue_on_raise),
+    ("http_and_discovery_requeue_on_raise", case_http_and_discovery_requeue_on_raise),
+    ("advertisement_getter", case_advertisement_getter),
     ("sync_failures_and_revalidation", case_sync_failures_and_revalidation),
     ("design_example_watch", case_design_example_watch),
     ("no_automatic_publication", case_no_automatic_publication),

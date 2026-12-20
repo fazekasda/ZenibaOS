@@ -2355,6 +2355,10 @@ PYDUP
         ../../firmware/runtime/znet_http_server.c
         ../../firmware/runtime/znet_http_server.h
         ../../firmware/runtime/znet_http_client.h
+        ../../firmware/runtime/znet_ws.c
+        ../../firmware/runtime/znet_ws.h
+        ../../firmware/runtime/znet_portal.c
+        ../../firmware/runtime/znet_portal.h
         ../../firmware/runtime/modznet.c
         ../../firmware/runtime/modznet.h
         ../../firmware/runtime/zeniba_ops.c
@@ -2397,8 +2401,10 @@ PYDUP
         no_live_listener listener_lost_withdraws server_close_withdraws \
         owner_stop_withdraws reset_withdraws epoch_change_withdraws \
         address_change_withdraws capacity_refusals withdraw_explicit foreign_owner \
-        browse_basics browse_updates_and_expiry browse_close_cancels browse_capacity \
+        browse_basics browse_updates_and_expiry browse_close_cancels \
+        browse_close_worker_gc browse_capacity \
         browse_invalidation worker_and_core0 queue_full_ending events_requeue_on_raise \
+        http_and_discovery_requeue_on_raise advertisement_getter \
         sync_failures_and_revalidation design_example_watch no_automatic_publication; do
         grep -qx "case_$c: ok" test-log
       done
@@ -2406,8 +2412,9 @@ PYDUP
       grep -qE '^ok   lwIP library built \([0-9]+ files\)$' test-log
       grep -qx 'ok   unix port built' test-log
       grep -qx 'ok   modznet.c compiles with ZNET_WITH_DISCOVERY' test-log
+      grep -qx 'ok   modznet.c and znet_http_server.c compile with all feature flags' test-log
       grep -qx 'discovery: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 25
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 27
       test "$(tail -n 1 test-log)" = "discovery host tests: ok"
       test "$(grep -c '^patch -s -p1 --fuzz=0' \
         "$src/experiment/netnative/test/native/discovery/run.sh")" -eq 2

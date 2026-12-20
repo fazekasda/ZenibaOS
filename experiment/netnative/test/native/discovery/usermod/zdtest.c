@@ -76,6 +76,14 @@ static uint32_t offcore_calls;
 MP_REGISTER_ROOT_POINTER(mp_obj_t zdtest_roots[ZO_SLOTS * ZO_PER_SLOT]);
 MP_REGISTER_ROOT_POINTER(mp_obj_t zdtest_ctx[ZO_SLOTS]);
 
+// The all-feature modznet.c/znet_http_server.c compile in run.sh needs the
+// WebSocket entry and portal attribute qstrs in this variant's table.
+static const qstr zdtest_ws_text_qstr __attribute__((unused)) = MP_QSTR_TEXT;
+static const qstr zdtest_ws_binary_qstr __attribute__((unused)) = MP_QSTR_BINARY;
+static const qstr zdtest_ws_writable_qstr __attribute__((unused)) = MP_QSTR_WRITABLE;
+static const qstr zdtest_ws_upgrade_qstr __attribute__((unused)) = MP_QSTR_upgrade_websocket;
+static const qstr zdtest_portal_qstr __attribute__((unused)) = MP_QSTR_portal;
+
 uint32_t zo_port_lock(void) {
     bind_lock_depth++;
     return 0;
@@ -386,8 +394,20 @@ typedef struct {
     zn_tcp_listen_info_t info;
 } model_listener_t;
 
+#define ZD_PEERS 4u
+typedef struct {
+    bool used;
+    uint32_t token;
+    uint8_t state; // 1 queued, 2 open, 3 closed
+    uint32_t listener;
+    uint8_t rx[512];
+    uint32_t rx_len;
+} model_peer_t;
+
 static model_listener_t mlisteners[ZD_LISTENERS];
 static uint32_t next_listener = 1;
+static model_peer_t mpeers[ZD_PEERS];
+static uint32_t next_peer_token = 1;
 
 static int32_t t_listen_open(void *ctx, uint8_t slot, uint32_t generation, uint16_t port,
                              uint32_t *listener) {
@@ -427,32 +447,63 @@ static void t_listen_close(void *ctx, uint32_t listener) {
     }
 }
 
+static model_peer_t *peer_token(uint32_t token) {
+    for (uint8_t i = 0; i < ZD_PEERS; i++) {
+        if (mpeers[i].used && mpeers[i].token == token) {
+            return &mpeers[i];
+        }
+    }
+    return NULL;
+}
+
 static int32_t t_accept(void *ctx, uint32_t listener, uint32_t *conn) {
     (void)ctx;
-    (void)listener;
-    (void)conn;
+    for (uint8_t i = 0; i < ZD_PEERS; i++) {
+        if (mpeers[i].used && mpeers[i].state == 1 && mpeers[i].listener == listener) {
+            mpeers[i].state = 2;
+            *conn = mpeers[i].token;
+            return 0;
+        }
+    }
     return 1;
 }
 
 static int32_t t_recv(void *ctx, uint32_t conn, void *buf, uint32_t cap) {
     (void)ctx;
-    (void)conn;
-    (void)buf;
-    (void)cap;
+    model_peer_t *p = peer_token(conn);
+    if (p == NULL || p->state != 2) {
+        return ZNHT_T_IO;
+    }
+    if (p->rx_len > 0) {
+        uint32_t n = p->rx_len < cap ? p->rx_len : cap;
+        memcpy(buf, p->rx, n);
+        if (n < p->rx_len) {
+            memmove(p->rx, p->rx + n, p->rx_len - n);
+        }
+        p->rx_len -= n;
+        return (int32_t)n;
+    }
     return ZNHT_T_WOULD_BLOCK;
 }
 
 static int32_t t_send(void *ctx, uint32_t conn, const void *buf, uint32_t len) {
     (void)ctx;
-    (void)conn;
     (void)buf;
-    (void)len;
-    return ZNHT_T_WOULD_BLOCK;
+    model_peer_t *p = peer_token(conn);
+    if (p == NULL || p->state != 2) {
+        return ZNHT_T_IO;
+    }
+    return (int32_t)len;
 }
 
 static void t_close(void *ctx, uint32_t conn) {
     (void)ctx;
-    (void)conn;
+    model_peer_t *p = peer_token(conn);
+    if (p != NULL && p->state == 2) {
+        p->state = 3;
+        p->rx_len = 0;
+    }
+    znht_conn_closed(conn);
 }
 
 static const znht_transport_t transport = {
@@ -518,6 +569,8 @@ static const znd_port_t port_hooks = {
 static void model_reset(void) {
     memset(mlisteners, 0, sizeof(mlisteners));
     next_listener = 1;
+    memset(mpeers, 0, sizeof(mpeers));
+    next_peer_token = 1;
     wire_clear();
     memset(mut_seen, 0, sizeof(mut_seen));
     memset(mut_bad, 0, sizeof(mut_bad));
@@ -791,6 +844,54 @@ static mp_obj_t zd_fail_append_after(mp_obj_t n_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zd_fail_append_after_obj, zd_fail_append_after);
 
+static mp_obj_t zd_http_connect(mp_obj_t port_in) {
+    mp_int_t port = mp_obj_get_int(port_in);
+    uint32_t listener = 0;
+    for (uint8_t i = 0; i < ZD_LISTENERS; i++) {
+        if (mlisteners[i].used && mlisteners[i].info.port == port) {
+            listener = mlisteners[i].token;
+            break;
+        }
+    }
+    if (listener == 0) {
+        return MP_OBJ_NEW_SMALL_INT(0);
+    }
+    for (uint8_t i = 0; i < ZD_PEERS; i++) {
+        if (!mpeers[i].used) {
+            memset(&mpeers[i], 0, sizeof(mpeers[i]));
+            mpeers[i].used = true;
+            mpeers[i].token = next_peer_token++;
+            if (next_peer_token == 0) {
+                next_peer_token = 1;
+            }
+            mpeers[i].state = 1;
+            mpeers[i].listener = listener;
+            return mp_obj_new_int_from_uint(mpeers[i].token);
+        }
+    }
+    mp_raise_OSError(12);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zd_http_connect_obj, zd_http_connect);
+
+static mp_obj_t zd_http_send(mp_obj_t token_in, mp_obj_t data) {
+    model_peer_t *p = peer_token(u32(token_in));
+    if (p == NULL || (p->state != 1 && p->state != 2)) {
+        return MP_OBJ_NEW_SMALL_INT(0);
+    }
+    mp_buffer_info_t buf;
+    mp_get_buffer_raise(data, &buf, MP_BUFFER_READ);
+    if (buf.len > sizeof(p->rx) - p->rx_len) {
+        mp_raise_ValueError(MP_ERROR_TEXT("script rx full"));
+    }
+    if (buf.len > 0) {
+        memcpy(p->rx + p->rx_len, buf.buf, buf.len);
+        p->rx_len += (uint32_t)buf.len;
+    }
+    return MP_OBJ_NEW_SMALL_INT(buf.len);
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(zd_http_send_obj, zd_http_send);
+
 // ---- wire and responder helpers --------------------------------------------
 
 static mp_obj_t zd_wire_clear(void) {
@@ -922,6 +1023,8 @@ static const mp_rom_map_elem_t zdtest_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_locks), MP_ROM_PTR(&zd_locks_obj) },
     { MP_ROM_QSTR(MP_QSTR_stats), MP_ROM_PTR(&zd_stats_obj) },
     { MP_ROM_QSTR(MP_QSTR_fail_append_after), MP_ROM_PTR(&zd_fail_append_after_obj) },
+    { MP_ROM_QSTR(MP_QSTR_http_connect), MP_ROM_PTR(&zd_http_connect_obj) },
+    { MP_ROM_QSTR(MP_QSTR_http_send), MP_ROM_PTR(&zd_http_send_obj) },
     { MP_ROM_QSTR(MP_QSTR_wire_clear), MP_ROM_PTR(&zd_wire_clear_obj) },
     { MP_ROM_QSTR(MP_QSTR_mdns_payloads), MP_ROM_PTR(&zd_mdns_payloads_obj) },
     { MP_ROM_QSTR(MP_QSTR_query), MP_ROM_PTR(&zd_query_obj) },

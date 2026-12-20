@@ -134,6 +134,9 @@ typedef struct {
 
 MP_REGISTER_ROOT_POINTER(mp_obj_t znd_roots[ZO_SLOTS * ZND_EVENTS_MAX]);
 MP_REGISTER_ROOT_POINTER(mp_obj_t znd_batch_roots[ZO_SLOTS * ZND_EVENTS_MAX]);
+// A Browse whose close was requested is rooted until the step moves it into
+// its CLOSED event, so dropping and collecting it first cannot lose the event.
+MP_REGISTER_ROOT_POINTER(mp_obj_t znd_browse_sources[ZND_BROWSE_MAX]);
 
 static const znd_port_t *znd_port;
 static void *znd_ctx;
@@ -410,6 +413,11 @@ static void build_txt(mp_obj_t txt, uint8_t *out, uint8_t *out_len) {
             uint8_t item[ZND_TXT_ITEM_MAX];
             if (kn == 0 || kn > ZND_TXT_KEY_MAX || kn > sizeof(item)) {
                 mp_raise_ValueError(MP_ERROR_TEXT("txt key 1..9"));
+            }
+            for (size_t c = 0; c < kn; c++) {
+                if (kp[c] == '=') {
+                    mp_raise_ValueError(MP_ERROR_TEXT("invalid txt"));
+                }
             }
             memcpy(item, kp, kn);
             size_t item_len = kn;
@@ -1093,6 +1101,7 @@ static void apply_browse_snapshot_locked(browse_rec_t *r, const zn_mdns_browse_s
 
 static void browse_end_record_locked(browse_rec_t *r, bool invalidated, bool silent,
                                      wake_t *wake) {
+    uint8_t index = (uint8_t)(r - browses);
     uint8_t slot = r->owner_slot;
     uint32_t ogen = r->owner_generation;
     mp_obj_t source = r->obj;
@@ -1116,6 +1125,9 @@ static void browse_end_record_locked(browse_rec_t *r, bool invalidated, bool sil
                                      0, slot, ogen, 0);
         queue_push_ending_locked(slot, &ev, source);
         wake_add(wake, slot, ogen);
+    }
+    if (index < ZND_BROWSE_MAX) {
+        MP_STATE_VM(znd_browse_sources)[index] = MP_OBJ_NULL;
     }
     if (invalidated) {
         stats.invalidated++;
@@ -1182,9 +1194,15 @@ static void apply_browse(const browse_work_t *w, wake_t *wake) {
                 r->used = 0;
                 r->obj = MP_OBJ_NULL;
                 queue_push_ending_locked(slot, &ev, source);
+                if (w->slot < ZND_BROWSE_MAX) {
+                    MP_STATE_VM(znd_browse_sources)[w->slot] = MP_OBJ_NULL;
+                }
                 wake_add(wake, slot, ogen);
             } else {
                 r->used = 0;
+                if (w->slot < ZND_BROWSE_MAX) {
+                    MP_STATE_VM(znd_browse_sources)[w->slot] = MP_OBJ_NULL;
+                }
                 queue_unreserve_locked(slot, 1);
             }
         }
@@ -1544,6 +1562,43 @@ void znd_server_closed_locked(uint8_t server_slot, uint32_t server_generation) {
     step_hint = true;
 }
 
+mp_obj_t znd_server_advertisement(uint8_t server_slot, uint32_t server_generation) {
+    char name[ZND_STORED_NAME_MAX + 1];
+    uint8_t state = 0;
+    bool have = false;
+    uint32_t s = lock_state();
+    advert_rec_t *r = &adverts[0];
+    if (r->used && !r->end_pending && r->server_slot == server_slot &&
+        r->server_generation == server_generation && (r->started || r->start_pending)) {
+        have = true;
+        if (r->started) {
+            size_t n = strlen(r->shown);
+            if (n > ZND_STORED_NAME_MAX) {
+                n = ZND_STORED_NAME_MAX;
+            }
+            memcpy(name, r->shown, n);
+            name[n] = '\0';
+            state = r->state_seen == ZN_MDNS_ACTIVE ? 2 : 1;
+        } else {
+            size_t n = strlen(r->instance);
+            if (n > ZND_STORED_NAME_MAX) {
+                n = ZND_STORED_NAME_MAX;
+            }
+            memcpy(name, r->instance, n);
+            name[n] = '\0';
+            state = 0;
+        }
+    }
+    unlock_state(s);
+    if (!have) {
+        return mp_const_none;
+    }
+    const char *label = state == 2 ? "announced" : (state == 1 ? "probing" : "pending");
+    mp_obj_t items[2] = {mp_obj_new_str(name, strlen(name)),
+                         mp_obj_new_str(label, strlen(label))};
+    return mp_obj_new_tuple(2, items);
+}
+
 // ---- guest: znet.browse ----------------------------------------------------
 
 static mp_obj_t build_result_tuple(const zn_mdns_browse_result_t *e);
@@ -1583,6 +1638,9 @@ static void browse_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
         return;
     }
     browse_obj_t *self = browse_obj_of(self_in);
+    if (!owner_ok(self->owner_slot, self->owner_generation)) {
+        mp_raise_OSError(MP_EBADF);
+    }
     uint32_t s = lock_state();
     browse_rec_t *r = browse_rec_by_obj_locked(self);
     bool live = r != NULL && r->started;
@@ -1646,6 +1704,9 @@ static mp_obj_t browse_close(mp_obj_t self_in) {
     self->open = 0;
     self->closed = 1;
     browse_rec_t *r = browse_rec_by_obj_locked(self);
+    if (r != NULL && self->browse_slot < ZND_BROWSE_MAX) {
+        MP_STATE_VM(znd_browse_sources)[self->browse_slot] = MP_OBJ_FROM_PTR(self);
+    }
     if (r != NULL) {
         r->end_pending = 1;
         r->end_silent = 0;
@@ -1672,11 +1733,11 @@ static mp_obj_t browse_del(mp_obj_t self_in) {
             r->end_silent = 1;
             r->end_invalidated = 0;
             r->start_pending = 0;
+            if (r->obj == self_in) {
+                r->obj = MP_OBJ_NULL;
+            }
             step_hint = true;
         }
-    }
-    if (r != NULL && r->obj == self_in) {
-        r->obj = MP_OBJ_NULL;
     }
     unlock_state(s);
     return mp_const_none;
@@ -1818,6 +1879,9 @@ static void withdraw_all(void) {
 static void clear_state_locked(bool reset_stats) {
     memset(adverts, 0, sizeof(adverts));
     memset(browses, 0, sizeof(browses));
+    for (uint8_t i = 0; i < ZND_BROWSE_MAX; i++) {
+        MP_STATE_VM(znd_browse_sources)[i] = MP_OBJ_NULL;
+    }
     for (uint8_t slot = 0; slot < ZO_SLOTS; slot++) {
         queue_clear_locked(slot);
     }
@@ -1849,7 +1913,9 @@ void znd_reset(void) {
                 browses[i].end_silent = 1;
                 browses[i].start_pending = 0;
                 browses[i].sync_waiter = 0;
+                browses[i].obj = MP_OBJ_NULL;
             }
+            MP_STATE_VM(znd_browse_sources)[i] = MP_OBJ_NULL;
         }
         for (uint8_t slot = 0; slot < ZO_SLOTS; slot++) {
             queue_clear_events_locked(slot);
@@ -1899,6 +1965,7 @@ void znd_owner_stopped(uint8_t slot, uint32_t generation) {
             r->start_pending = 0;
             r->sync_waiter = 0;
             r->obj = MP_OBJ_NULL;
+            MP_STATE_VM(znd_browse_sources)[i] = MP_OBJ_NULL;
         }
     }
     queue_clear_events_locked(slot);
@@ -2017,10 +2084,22 @@ typedef struct {
     mp_obj_t source;
 } done_t;
 
-mp_obj_t znd_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max) {
+// Staged batch state in BSS instead of a ~9.5 KiB core-0 stack frame. The
+// MP_STATE_VM(znd_batch_roots) entries root every popped event's source until
+// commit or rollback.
+static done_t znd_done[ZO_SLOTS][ZND_EVENTS_MAX];
+static uint32_t znd_done_n[ZO_SLOTS];
+static bool znd_staged[ZO_SLOTS];
+
+// Pops discovery events and appends their records to `list`, holding the
+// popped queue reservations until commit. A raise requeues every event popped
+// in this call before propagating.
+void znd_append_events_stage(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max) {
     if (slot >= ZO_SLOTS) {
-        return list;
+        return;
     }
+    znd_staged[slot] = false;
+    znd_done_n[slot] = 0;
     if (max == 0) {
         uint32_t s = lock_state();
         bool pending = queue_has_locked(slot, generation);
@@ -2028,9 +2107,9 @@ mp_obj_t znd_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uin
         if (pending) {
             signal_owner(slot, generation);
         }
-        return list;
+        return;
     }
-    done_t done[ZND_EVENTS_MAX];
+    done_t *done = znd_done[slot];
     uint32_t done_n = 0;
     for (uint32_t i = 0; i < max && done_n < ZND_EVENTS_MAX; i++) {
         disc_event_t ev;
@@ -2072,15 +2151,25 @@ mp_obj_t znd_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uin
             for (uint32_t k = 0; k <= done_n; k++) {
                 MP_STATE_VM(znd_batch_roots)[slot * ZND_EVENTS_MAX + k] = MP_OBJ_NULL;
             }
-            bool pending = queue_has_locked(slot, generation);
+            znd_staged[slot] = false;
+            znd_done_n[slot] = 0;
             unlock_state(s);
-            if (pending) {
-                signal_owner(slot, generation);
-            }
+            signal_owner(slot, generation);
             nlr_jump(nlr.ret_val);
         }
         done_n++;
     }
+    uint32_t s = lock_state();
+    znd_done_n[slot] = done_n;
+    znd_staged[slot] = true;
+    unlock_state(s);
+}
+
+void znd_append_events_commit(uint8_t slot, uint32_t generation) {
+    if (slot >= ZO_SLOTS || !znd_staged[slot]) {
+        return;
+    }
+    uint32_t done_n = znd_done_n[slot];
     uint32_t s = lock_state();
     if (queues[slot].reserved >= done_n) {
         queues[slot].reserved = (uint8_t)(queues[slot].reserved - done_n);
@@ -2091,9 +2180,36 @@ mp_obj_t znd_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uin
         MP_STATE_VM(znd_batch_roots)[slot * ZND_EVENTS_MAX + k] = MP_OBJ_NULL;
     }
     bool pending = queue_has_locked(slot, generation);
+    znd_staged[slot] = false;
+    znd_done_n[slot] = 0;
     unlock_state(s);
     if (pending) {
         signal_owner(slot, generation);
     }
+}
+
+void znd_append_events_rollback(uint8_t slot, uint32_t generation) {
+    if (slot >= ZO_SLOTS || !znd_staged[slot]) {
+        return;
+    }
+    done_t *done = znd_done[slot];
+    uint32_t done_n = znd_done_n[slot];
+    uint32_t s = lock_state();
+    for (uint32_t k = done_n; k > 0; k--) {
+        (void)queue_requeue_front_locked(slot, &done[k - 1].ev, done[k - 1].source);
+        stats.requeued++;
+    }
+    for (uint32_t k = 0; k < done_n; k++) {
+        MP_STATE_VM(znd_batch_roots)[slot * ZND_EVENTS_MAX + k] = MP_OBJ_NULL;
+    }
+    znd_staged[slot] = false;
+    znd_done_n[slot] = 0;
+    unlock_state(s);
+    signal_owner(slot, generation);
+}
+
+mp_obj_t znd_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max) {
+    znd_append_events_stage(slot, generation, list, max);
+    znd_append_events_commit(slot, generation);
     return list;
 }

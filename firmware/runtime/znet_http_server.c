@@ -960,6 +960,10 @@ static void server_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
     uint32_t s = lock_state();
     uint16_t port = self->port;
     uint8_t clients = self->clients;
+#ifdef ZNET_WITH_DISCOVERY
+    uint8_t server_slot = self->server_slot;
+    uint32_t server_generation = self->generation;
+#endif
     bool open = self->open;
     unlock_state(s);
     switch (attr) {
@@ -972,6 +976,11 @@ static void server_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
         case MP_QSTR_closed:
             dest[0] = mp_obj_new_bool(!open);
             return;
+#ifdef ZNET_WITH_DISCOVERY
+        case MP_QSTR_advertisement:
+            dest[0] = znd_server_advertisement(server_slot, server_generation);
+            return;
+#endif
         default:
             dest[1] = MP_OBJ_SENTINEL;
             return;

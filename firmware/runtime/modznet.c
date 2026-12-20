@@ -385,11 +385,13 @@ static mp_obj_t znet_events(size_t n_args, const mp_obj_t *args) {
         list = build(&b);
 #ifdef ZNET_WITH_HTTP_SERVER
         uint32_t used = (b.link ? 1u : 0u) + b.n;
-#ifdef ZNET_WITH_WS
+#if defined(ZNET_WITH_WS)
         uint32_t room = used < (uint32_t)limit ? (uint32_t)limit - used : 0u;
         znht_append_events_stage(slot, generation, list, room);
-        (void)znws_append_events(slot, generation, list, (uint32_t)limit);
-        znht_append_events_commit(slot, generation);
+        (void)znws_append_events_stage(slot, generation, list, (uint32_t)limit);
+#elif defined(ZNET_WITH_DISCOVERY)
+        znht_append_events_stage(slot, generation, list,
+            used < (uint32_t)limit ? (uint32_t)limit - used : 0u);
 #else
         (void)znht_append_events(slot, generation, list, used < (uint32_t)limit ? (uint32_t)limit - used : 0u);
 #endif
@@ -397,13 +399,28 @@ static mp_obj_t znet_events(size_t n_args, const mp_obj_t *args) {
         size_t have = 0;
         mp_obj_t *list_items = NULL;
         mp_obj_list_get(list, &have, &list_items);
-        (void)znd_append_events(slot, generation, list,
+        znd_append_events_stage(slot, generation, list,
             have < (size_t)limit ? (uint32_t)((size_t)limit - have) : 0u);
+#endif
+#if defined(ZNET_WITH_WS)
+        znht_append_events_commit(slot, generation);
+        znws_append_events_commit(slot, generation);
+#elif defined(ZNET_WITH_DISCOVERY)
+        znht_append_events_commit(slot, generation);
+#endif
+#ifdef ZNET_WITH_DISCOVERY
+        znd_append_events_commit(slot, generation);
 #endif
 #endif
         nlr_pop();
     } else {
 #ifdef ZNET_WITH_HTTP_SERVER
+#ifdef ZNET_WITH_DISCOVERY
+        znd_append_events_rollback(slot, generation);
+#endif
+#ifdef ZNET_WITH_WS
+        znws_append_events_rollback(slot, generation);
+#endif
         znht_append_events_rollback(slot, generation);
 #endif
         restore(slot, generation, &b);

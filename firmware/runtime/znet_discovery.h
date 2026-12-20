@@ -32,14 +32,23 @@
 //   Server.withdraw() -> None
 //       Withdraws this server's advertisement. Idempotent: no-op when this
 //       server has none. Another instance raises OSError(EBADF).
+//   Server.advertisement -> (name, state) or None
+//       Current advertisement of this server, or None when it has none (never
+//       advertised, withdrawn, failed or closed). `name` is the instance name
+//       lwIP uses (after any collision rename) and `state` is "pending" while
+//       the core 0 start is queued, "probing" while lwIP probes and
+//       "announced" once probing succeeded. Reading it recovers a dropped
+//       ADVERTISED or RENAMED data event.
 //   znet.browse(service_type) -> Browse
 //       Starts one browse for `service_type` (`_http` or `_http._tcp`, TCP
 //       only) owned by the calling instance. The service marker is validated
 //       like N74: '_' and 1 to 14 lower-case letters, digits or '-'. At most
 //       ZND_BROWSE_MAX (2, the N75 table) browses exist at once, one per
 //       owner; a second browse for the same owner raises OSError(EBUSY), a
-//       third table entry OSError(ENOMEM). No image or host check raises the
-//       N75 MDNS_MAX_REQUESTS limit; the stack that enables browsing must.
+//       third table entry OSError(ENOMEM). The discovery host check raises
+//       the N75 MDNS_MAX_REQUESTS limit to 40 in its lwipopts.h (one PTR plus
+//       instance and host queries for the bounded entries); an image that
+//       enables browsing must size MDNS_MAX_REQUESTS the same way.
 //   Browse.service_type, Browse.sequence, Browse.overflow, Browse.count,
 //   Browse.closed
 //       Read-only attributes. `service_type` is the normalised base type
@@ -201,8 +210,10 @@
 // ZNET_WITH_DISCOVERY): one ZND_EVENTS_MAX event slot is ~310 bytes, two
 // owner queues are ~20 KiB, two browse mirrors are ~4.4 KiB, the N74 table
 // and the N75 table are owned here (~6 KiB with both browse slots), and the
-// root tabs add ~2.3 KiB. znd_append_events() holds one event on the stack
-// and a result tuple build adds no retained storage.
+// root tabs add ~2.3 KiB. Event batching uses a staged table per owner slot
+// in static storage (~18 KiB for two slots) instead of a ~9.5 KiB stack
+// frame, so znd_append_events_stage() adds no large core-0 stack use; a
+// result tuple build adds no retained storage.
 //
 // Nothing in this file is linked into either image while ZNET_WITH_DISCOVERY
 // is off.
@@ -308,13 +319,19 @@ void znd_link_published(const zn_link_snapshot_t *snapshot);
 // Appends up to `max` discovery events of the owner to the znet.events()
 // list and returns that list. Call it even with `max == 0`: it re-signals
 // the owner watch when events remain queued. Declared in modznet.c's build
-// path under ZNET_WITH_DISCOVERY.
+// path under ZNET_WITH_DISCOVERY. When other event sources share the batch,
+// modznet.c uses stage, then commit after every append succeeds, or rollback
+// when any append raises, so no source loses its popped events.
 mp_obj_t znd_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max);
+void znd_append_events_stage(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max);
+void znd_append_events_commit(uint8_t slot, uint32_t generation);
+void znd_append_events_rollback(uint8_t slot, uint32_t generation);
 
 // Server hooks, called by znet_http_server.c. The *_locked hook is called
 // with zno_port_lock() held and only marks the withdrawal; znd_step()
 // performs the mDNS call. The method objects sit in the Server locals table.
 void znd_server_closed_locked(uint8_t server_slot, uint32_t server_generation);
+mp_obj_t znd_server_advertisement(uint8_t server_slot, uint32_t server_generation);
 extern const mp_obj_fun_builtin_var_t znd_server_advertise_obj;
 extern const mp_obj_fun_builtin_fixed_t znd_server_withdraw_obj;
 
