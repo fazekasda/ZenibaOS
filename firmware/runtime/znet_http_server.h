@@ -259,6 +259,30 @@ znht_stats_t znht_stats(void);
 // ZNET_WITH_HTTP_SERVER.
 mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max);
 
+#ifdef ZNET_WITH_WS
+// Internal hooks for znet_ws.c (plan row N72). The request helpers assume the
+// caller holds no port lock unless their name ends in _locked.
+typedef struct {
+    uint32_t service;
+    uint32_t sequence;
+    uint8_t owner_slot;
+    uint32_t owner_generation;
+    uint8_t server_slot;
+    uint32_t server_generation;
+    uint8_t peer_slot;
+    uint32_t peer_generation;
+} znht_request_key_t;
+
+bool znht_ws_request_owner_ok(mp_obj_t request);
+// Called with the port lock held.
+bool znht_ws_request_key_locked(mp_obj_t request, znht_request_key_t *out);
+bool znht_ws_request_commit_locked(mp_obj_t request, const uint8_t *reply, uint32_t reply_len,
+    bool accepted);
+uint32_t znht_ws_now_locked(void);
+bool znht_ws_peer_abort_request_locked(uint32_t service, uint8_t peer_slot,
+    uint32_t peer_generation, bool emit_closed);
+#endif
+
 #ifdef ZNHT_TEST
 // Test-only lock-coverage hooks, never compiled into an image build.
 enum {

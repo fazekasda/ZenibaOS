@@ -443,6 +443,9 @@
           # Task N68. The znet HTTP server binding over the real N67 session
           # scheduler, with a scripted TCP transport, on a unix port.
           netnative-http-server-tests = netnative.httpServerTests;
+          # Task N72. The inbound WebSocket server binding and HTTP upgrade hook
+          # over the real N69 to N71 rules, with scripted TCP peers.
+          netnative-ws-tests = netnative.wsTests;
           # Task N60. The guest resolver seam of zeniba_loader.c, staged from a
           # netnative-owned patch, with its managed module imports and N23
           # address lookup, on an isolated unix port.

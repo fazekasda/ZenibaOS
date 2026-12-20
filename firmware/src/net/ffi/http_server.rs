@@ -19,6 +19,7 @@
 use super::sync::Cell;
 use crate::net::admission::Class;
 use crate::net::http::reply::{Body, End, Reply};
+use crate::net::http::server_parse::RequestParser;
 use crate::net::http::session::{CloseReason, Event, PeerId, RequestId, Sent, Sessions, State};
 
 const OK: i32 = 0;
@@ -152,6 +153,29 @@ fn request_of(slot: u32, generation: u32, sequence: u32) -> Result<RequestId, i3
         return Err(E_INVAL);
     }
     Ok(RequestId::new(peer_of(slot, generation)?, sequence))
+}
+
+/// Runs `f` with the parser of a live request token (plan row N72). The
+/// WebSocket handshake check reads the request head through this; it never
+/// changes the session state.
+#[allow(dead_code)]
+pub(crate) fn with_parser<R>(
+    service: u32,
+    slot: u32,
+    generation: u32,
+    sequence: u32,
+    f: impl FnOnce(&RequestParser) -> R,
+) -> Result<R, i32> {
+    let req = request_of(slot, generation, sequence)?;
+    HTTP.with(|h| {
+        if let Err(e) = check(h, service) {
+            return Err(e);
+        }
+        match h.sessions.parser(req) {
+            Some(parser) => Ok(f(parser)),
+            None => Err(E_STALE),
+        }
+    })
 }
 
 fn map_session(e: crate::net::http::session::Error) -> i32 {

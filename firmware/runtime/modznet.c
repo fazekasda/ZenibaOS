@@ -70,6 +70,18 @@
 #define ZNET_HTTP_SERVER_MODULE_ENTRIES
 #endif
 
+// The WebSocket server entries (task N72) need the HTTP server binding, since
+// an upgrade moves its live peer slot into WebSocket mode.
+#ifdef ZNET_WITH_WS
+#ifndef ZNET_WITH_HTTP_SERVER
+#error "ZNET_WITH_WS needs ZNET_WITH_HTTP_SERVER"
+#endif
+#include "znet_ws.h"
+#define ZNET_WS_MODULE_ENTRIES ZNET_WS_ENTRIES
+#else
+#define ZNET_WS_MODULE_ENTRIES
+#endif
+
 // The unix test build runs a publish here to force the race with watch().
 #ifndef ZNB_BEFORE_WATCH
 #define ZNB_BEFORE_WATCH() ((void)0)
@@ -348,6 +360,9 @@ static mp_obj_t znet_events(size_t n_args, const mp_obj_t *args) {
 #ifdef ZNET_WITH_HTTP_SERVER
         uint32_t used = (b.link ? 1u : 0u) + b.n;
         (void)znht_append_events(slot, generation, list, used < (uint32_t)limit ? (uint32_t)limit - used : 0u);
+#ifdef ZNET_WITH_WS
+        (void)znws_append_events(slot, generation, list, (uint32_t)limit);
+#endif
 #endif
         nlr_pop();
     } else {
@@ -379,6 +394,7 @@ static const mp_rom_map_elem_t znet_globals_table[] = {
     ZNET_WLAN_ENTRIES
     ZNET_HTTP_ENTRIES
     ZNET_HTTP_SERVER_MODULE_ENTRIES
+    ZNET_WS_MODULE_ENTRIES
 };
 static MP_DEFINE_CONST_DICT(znet_globals, znet_globals_table);
 
