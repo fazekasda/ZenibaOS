@@ -98,7 +98,7 @@ strings, that each feature's entry symbol is linked, that no radio, AP or
 portal DNS entry point is linked, that no strong symbol is undefined, that the
 frozen set is the N45 set (so no replacement Python glue is frozen), and the
 static SRAM per feature from the link map. Its measurements are pinned in
-FULL_PINS and the pinned static budget gaps in FULL_OVER_BUDGET. Any change
+FULL_PINS, each feature's static SRAM included. Any change
 fails until the table is updated. The reserve verdict of the full image
 against FREE_MIN_NETNATIVE is pinned too: the full image is below it, a known
 gap that a separate budget change must settle. The 320 KiB reserve itself is
@@ -1308,10 +1308,6 @@ FULL_ABSENT_SYMBOLS = ("znr_bind", "znw_bind", "zn_ap_start", "zn_portal_dns_ini
 # freeze. None may be frozen: the features are native.
 FULL_GLUE_RE = re.compile(
     r"(^|/)zeniba_(http|ws|websocket|mdns|discovery|portal|walkup|radio|wlan|socket|poll)[a-z_]*\.py$")
-# The starting budget of 16 KiB per feature (docs/network-design.md,
-# "Capacity and release criteria"; runtime/znet_ws.h) against which the
-# static SRAM of the WebSocket and discovery state is compared.
-FULL_STATIC_BUDGET = 16 * 1024
 # Object files and symbol prefixes that make up each feature's static SRAM.
 # The WebSocket and HTTP server state is Rust (.data) plus C (.bss/.data);
 # discovery is C only.
@@ -1331,9 +1327,12 @@ FULL_PINS = {
     "http_static": 45368,
     "discovery_static": 46324,
 }
-# The features whose static SRAM is over FULL_STATIC_BUDGET today. Pinned so
-# that a feature falling under budget, or a new one going over, fails.
-FULL_OVER_BUDGET = ("discovery_static", "ws_static")
+# No per-feature static SRAM verdict is drawn here. The 16 KiB figure in
+# docs/network-design.md ("Capacity and release criteria") and in
+# runtime/znet_ws.h is the application-byte budget for four peers (1 KiB
+# receive, 1 KiB transmit, 2 KiB scratch each, before descriptors), not a
+# static SRAM budget per feature. The static figures above are pinned as
+# measured and reported beside that design for the next budget decision.
 # Where the free space of the full image stands against FREE_MIN_NETNATIVE.
 FULL_RESERVE_VERDICT = "below"
 
@@ -1420,18 +1419,13 @@ def full_feature_checks(elf, frozen_full, frozen_n45):
 
 
 def full_pin_checks(measured):
-    """The pinned measurements, the static budget gaps and the reserve
-    verdict of the full image as (ok, label, detail) triples."""
+    """The pinned measurements and the reserve verdict of the full image
+    as (ok, label, detail) triples."""
     out = []
     for name, value in FULL_PINS.items():
         got = measured[name]
         out.append((got == value, f"full: {name} is the pinned measurement",
                     f"measured {got}, pinned {value}"))
-    over = sorted(n for n in ("ws_static", "discovery_static")
-                  if measured[n] > FULL_STATIC_BUDGET)
-    out.append((over == sorted(FULL_OVER_BUDGET),
-                "full: the static budget gaps are the pinned ones (16 KiB per feature)",
-                f"over {over}, pinned {sorted(FULL_OVER_BUDGET)}"))
     verdict = reserve_verdict(measured["free"], FREE_MIN_NETNATIVE)
     out.append((verdict == FULL_RESERVE_VERDICT,
                 "full: the free space against the 320 KiB reserve is the pinned verdict "
@@ -1455,7 +1449,7 @@ def full_budget_lines(full, n45, statics, n45_statics, use, n45_use, free, n45_f
     row("SRAM GC heap bytes", gc(full), gc(n45))
     row("frozen module count", len(full["frozen"]), len(n45["frozen"]))
     for name in ("ws_static", "http_static", "discovery_static"):
-        row(f"{name} (budget 16 KiB)" if name != "http_static" else name,
+        row(name,
             statics[name], n45_statics.get(name, 0))
     gap = FREE_MIN_NETNATIVE - free
     rows.append(f"reserve verdict: {reserve_verdict(free, FREE_MIN_NETNATIVE)} the 320 KiB reserve"
@@ -1488,7 +1482,6 @@ def full_main(args):
     check(NN_BOARD in full_blob and V1_BOARD not in full_blob,
           "full ELF carries the netnative board name and no V1 board name")
 
-    # Flash layout: the full image against the V1 table, and its firmware use.
     # Flash layout: the full image and the N45 image against the V1 table.
     rc, layout_out = run([sys.executable, str(args.layout), "--layout", str(args.layout_header),
                           "--elf", str(full_elf_path), "--uf2", str(full_uf2),

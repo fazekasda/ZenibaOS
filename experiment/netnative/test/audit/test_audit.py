@@ -272,11 +272,14 @@ def full_tests(m, tmp):
 
     # Feature symbols read from the ELF: data by address, code not counted.
     base = sample_elf()
-    lenient = m.Elf(elf32([(".data", 1, 0x20000100, b"\0" * 64), (".bss", 8, BSS, 0x3000)],
+    # A .text section with a FUNC symbol of the same prefix (info 0x12, GLOBAL
+    # FUNC, section 1) and a data symbol in .bss: only the data counts.
+    lenient = m.Elf(elf32([(".text", 1, 0x10001000, b"\0" * 0x100),
+                           (".data", 1, 0x20000100, b"\0" * 64), (".bss", 8, BSS, 0x3000)],
                           [("_ZN8zenibaos3net3ffi2ws2WSxx", BSS + 0x20, 100),
-                           ("_ZN8zenibaos3net3ffi2ws4codeE", 0x10001000, 50)]))
+                           ("_ZN8zenibaos3net3ffi2ws4codeE", 0x10001000, 50, 1, 0x12)]))
     check(m.symbol_static(lenient, "_ZN8zenibaos3net3ffi2ws") == 100,
-          "symbol_static counts data symbols in .data/.bss and not code (mutant: code counted)")
+          "symbol_static counts the .bss data symbol (100) and not the .text function (50)")
     check(m.symbol_static(m.Elf(base), "memp_memory_TCP") == 515 and m.symbol_static(m.Elf(base), "nothere_") == 0,
           "symbol_static counts a pool array in .bss (515 bytes) and is 0 for an absent prefix")
 
@@ -319,7 +322,7 @@ def full_tests(m, tmp):
     check(not any(m.FULL_GLUE_RE.search(x) for x in ["zeniba_shell.py", "zeniba_netsvc.py", "zeniba_wifi_page.py"]),
           "a frozen module outside the feature names does not count as glue (negative control)")
 
-    # Pinned measurements, the static budget gaps and the reserve verdict.
+    # Pinned measurements and the reserve verdict.
     pins = dict(m.FULL_PINS)
     check(not failing(m.full_pin_checks(pins)), "full_pin_checks passes the pinned measurements")
     for name in m.FULL_PINS:
@@ -327,10 +330,6 @@ def full_tests(m, tmp):
         check(failing(m.full_pin_checks(bad)) and failing(m.full_pin_checks(bad))[0].startswith(
               "full: %s is the pinned" % name),
               "full_pin_checks fails when %s grows by one byte (mutant)" % name)
-    under = dict(pins, ws_static=m.FULL_STATIC_BUDGET)
-    check("full: the static budget gaps are the pinned ones (16 KiB per feature)"
-          in failing(m.full_pin_checks(under)),
-          "full_pin_checks fails when WebSocket static SRAM falls to the 16 KiB budget (mutant)")
     at_floor = dict(pins, free=fl)
     check("full: the free space against the 320 KiB reserve is the pinned verdict "
           "(a known gap: the image is not promotable at this reserve)" in failing(m.full_pin_checks(at_floor)),
