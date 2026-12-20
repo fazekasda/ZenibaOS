@@ -95,8 +95,8 @@ to a badge. No example runs on the netnative candidate image.
 | --- | --- | --- | --- |
 | Walk-up hotspot | [`experiment/netnative/examples/walkup`](../experiment/netnative/examples/walkup/README.md) | `netnative-walkup-tests`, `netnative-walkup-preview` | Passed: 16 mutants caught, 10 preview states |
 | Live WebSocket | [`experiment/netnative/examples/live`](../experiment/netnative/examples/live/README.md) | `netnative-live-example-tests` | Passed: 8 mutants caught |
-| TCP echo | [`experiment/netnative/examples/tcp`](../experiment/netnative/examples/tcp/README.md) | `netnative-examples-tests` | Passed (shared check with UDP): 4 mutants caught |
-| UDP multicast echo | [`experiment/netnative/examples/udp`](../experiment/netnative/examples/udp/README.md) | `netnative-examples-tests` | Passed (shared check with TCP) |
+| TCP echo | [`experiment/netnative/examples/tcp`](../experiment/netnative/examples/tcp/README.md) | `netnative-examples-tests` | Passed: 4 mutants caught across TCP and UDP (`tcp_echo_short_writes`, `tcp_eagain_bound`, `udp_unicast_and_multicast`, `tcp_idle_deadline`) |
+| UDP multicast echo | [`experiment/netnative/examples/udp`](../experiment/netnative/examples/udp/README.md) | `netnative-examples-tests` | Passed (its mutant is counted in the TCP row) |
 
 Which seams are real and which are stubbed, per example:
 
@@ -113,6 +113,7 @@ Which seams are real and which are stubbed, per example:
   `zeniba_ops.c`. The transport under them is stubbed: the shared N72
   scripted TCP model (`_zhtest`) replaces lwIP TCP. The HTTP/1.1 and RFC 6455
   peers are scripted in the test.
+  The `_zeniba` timers are a test-only stand-in: `test/native/live/fixture/_zeniba.py` fires due callbacks on the scripted runtime. The badge uses the real built-in `_zeniba`, so this timer path is not tested on the badge.
 - **TCP echo and UDP multicast echo** (`netnative-examples-tests`): run
   `main.py` on the unix port (variant `zeniba-netexamples`) with real
   `modznet.c`, the real `znet_socket.c` and `znet_poll.c` bindings, and the
@@ -229,7 +230,7 @@ rollback paragraph).
    ```
 
    The digest must be `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
-   Also check the UF2 address ranges with `nix develop -c picotool info -a` on the file. Every range must lie inside the firmware partition (`0x10000000` to `0x10200000`), as the layout check requires. `docs/board-services.md` (section 3, step 2) follows the same range check before it flashes its image. The build and the digest check ran for this change. The address-range check and the flash did not.
+   Check the UF2 address ranges before you flash. `docs/board-services.md` (section 3, step 2) states the rule for its board-test image: "The audit fails unless the file holds exactly one RP2350 ARM Secure range starting at `0x10000000` and ending at or below the ROMFS partition at `0x10200000`, plus the 256-byte RP2350-E10 block at `0x10ffff00` that the stock image also carries." The E10 block is the one exception. It lies outside that window and is expected. Its end is read as `binary end` from `nix develop -c picotool info -a` on the file. That rule is for the board-test image, not this one. The netnative audit runs `layout.py` on the V1 and netnative UF2s against the V1 table, and this page does not restate that rule. The address-range check of the rebuilt V1 UF2 was not run. The build and the digest check ran for this change. The flash did not.
 2. Keep the user files. The native image uses the V1 partition table and the
    V1 volume offsets (the layout check), and it writes the saved network
    profile in the V1 format through the profile adapter. The parity check

@@ -17,7 +17,7 @@ Real and stubbed seams for each host check are listed in
 [the native reference](../../../docs/network-native-reference.md#examples).
 In short: walk-up and its preview use stub `znet`, `_zeniba` and display; the
 live example uses the real HTTP and WebSocket bindings over a scripted TCP
-model; TCP and UDP use the real socket, poll and `modznet` bindings over the
+model and a test-only `_zeniba` timer stand-in; TCP and UDP use the real socket, poll and `modznet` bindings over the
 N57 service model and the N60 DNS fixture. None of the examples runs on the
 netnative candidate image (`tufty2350-netnative`). No device has run them.
 
