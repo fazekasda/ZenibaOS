@@ -58,7 +58,7 @@ mutants=(
   # The transient slot beyond the durable peers is never used.
   'znet_http_server.c|concurrency_and_transient|s/    if \(class == 0\) \{\n        opened = znx_http_server_open\(service_gen, 2, now, &ps, &pg\);/    if (0) {\n        opened = znx_http_server_open(service_gen, 2, now, \&ps, \&pg);/'
   # The TCP close callback does not retire the peer.
-  'znet_http_server.c|stale_generations_and_peer_close|s/    if \(p != NULL\) \{\n        peer_finalize_locked\(p, &ops\);\n    \}\n    unlock_state\(s\);\n    ops_finish\(&ops\);\n\}/    if (p != NULL) {\n        (void)p;\n    }\n    unlock_state(s);\n    ops_finish(\&ops);\n}/'
+  'znet_http_server.c|stale_generations_and_peer_close|s/        peer_finalize_locked\(p, &ops\);/        (void)p;/'
   # Request.close() leaves the peer live.
   'znet_http_server.c|stale_generations_and_peer_close|s/    peer_t \*p = request_peer_locked\(self, REQ_CLOSE\);\n    if \(p == NULL\) \{\n        unlock_state\(s\);\n        mp_raise_OSError\(MP_EBADF\);\n    \}\n    peer_request_abort_locked\(p\);/    peer_t *p = request_peer_locked(self, REQ_CLOSE);\n    if (p == NULL) {\n        unlock_state(s);\n        mp_raise_OSError(MP_EBADF);\n    }\n    (void)p;/'
   # Server close leaves its peers of the service open.
@@ -83,7 +83,7 @@ mutants=(
   # The port lock stays held across the transport recv callback.
   'znet_http_server.c|cross_core_interleave|s/            uint8_t tmp\[ZNHT_READ_STEP\];\n            p->io_inflight = true;\n            unlock_state\(s\);\n            int32_t got = tr->recv\(ctx, conn, tmp, ZNHT_READ_STEP\);/            uint8_t tmp[ZNHT_READ_STEP];\n            p->io_inflight = true;\n            int32_t got = tr->recv(ctx, conn, tmp, ZNHT_READ_STEP);/'
   # The event queue is unbounded: overflow is not counted or refused.
-  'znet_http_server.c|events_overflow_and_resignal|s/    if \(q->count >= ZNHT_EVENTS_MAX\) \{\n        stats.events_dropped\+\+;\n        return false;\n    \}/    if (0) {\n        stats.events_dropped++;\n        return false;\n    }/'
+  'znet_http_server.c|events_overflow_and_resignal|s/    if \(q->count \+ q->reserved >= ZNHT_EVENTS_MAX\) \{\n        stats.events_dropped\+\+;\n        return false;\n    \}/    if (0) {\n        stats.events_dropped++;\n        return false;\n    }/'
   # A dropped open Server finaliser does not close its listener or peers.
   'znet_http_server.c|streamed_close_and_finalisers|s/    server_close_locked\(self, false, NULL\);/    (void)self;/'
   # The stale peer generation check is removed, so an old Request matches a reused slot.
@@ -99,7 +99,11 @@ mutants=(
   # A full deferred listener-close table drops the close and leaks the listener.
   'znet_http_server.c|listener_close_overflow|s/    if \(pending_listener_count >= ZNHT_PENDING_LISTENERS\) \{\n        return false;\n    \}/    if (pending_listener_count >= ZNHT_PENDING_LISTENERS) {\n        return true;\n    }/'
   # A failed record build drops events already appended earlier in the batch.
-  'znet_http_server.c|events_requeue_on_raise|s/            for \(uint32_t i = done_n; i > 0; --i\) \{\n                \(void\)queue_push_front_locked\(slot, \&done\[i - 1\]\.ev\);\n            \}/            for (uint32_t i = done_n; i > done_n; --i) {\n                (void)queue_push_front_locked(slot, \&done[i - 1].ev);\n            }/'
+  'znet_http_server.c|events_requeue_on_raise|s/            for \(uint32_t i = done_n; i > 0; --i\) \{\n                if \(!queue_requeue_front_locked\(slot, &done\[i - 1\]\.ev\)\) \{\n                    stats\.bad_result\+\+;\n                \}\n            \}/            for (uint32_t i = done_n; i > done_n; --i) {\n                if (!queue_requeue_front_locked(slot, \&done[i - 1].ev)) {\n                    stats.bad_result++;\n                }\n            }/'
+  # A concurrent fill can take a reserved event slot, so requeue drops events.
+  'znet_http_server.c|events_requeue_on_raise|s/    if \(q->count \+ q->reserved >= ZNHT_EVENTS_MAX\) \{/    if (q->count >= ZNHT_EVENTS_MAX) {/'
+  # The still_ours failure path drops the freshly opened listener token.
+  'znet_http_server.c|listener_close_orphan|s/            bool retained = retain_orphan_listener_locked\(svc, ctx, listener\);/            bool retained = retain_orphan_listener_locked(svc, ctx, listener) \&\& false;/'
 )
 
 mkdir -p "$work"

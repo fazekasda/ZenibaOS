@@ -2963,13 +2963,13 @@ PYDUP
         streamed_close_and_finalisers body_size_and_413 events_overflow_and_resignal \
         cross_core_interleave teardown_lifecycle peer_slot_reuse transport_reentry \
         body_backpressure_and_chunked lock_coverage listener_close_overflow \
-        events_requeue_on_raise; do
+        listener_close_orphan events_requeue_on_raise; do
         grep -qx "case_$c: ok" test-log
       done
       grep -qx 'ok   unix port built' test-log
       grep -qx 'ok   modznet.c compiles with ZNET_WITH_HTTP and ZNET_WITH_HTTP_SERVER' test-log
       grep -qx 'http server: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 37
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 39
       test "$(tail -n 1 test-log)" = "http server host tests: ok"
     '';
     installPhase = ''

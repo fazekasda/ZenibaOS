@@ -168,6 +168,10 @@ typedef struct {
     http_event_t items[ZNHT_EVENTS_MAX];
     uint8_t head;
     uint8_t count;
+    // Slots reserved for events popped by znht_append_events() and not yet
+    // delivered or requeued. A concurrent push cannot take these slots, so a
+    // failed record build can always requeue every popped event.
+    uint8_t reserved;
 } event_queue_t;
 
 // Notifications collected under the port lock and delivered after unlock. They
@@ -208,6 +212,11 @@ static znht_stats_t stats;
 static pending_listener_op_t pending_listeners[ZNHT_PENDING_LISTENERS];
 static uint8_t pending_listener_head;
 static uint8_t pending_listener_count;
+// Listeners whose opening server entry was released while listen_open() ran
+// and whose deferred close could not enter the full pending table. Retained
+// until a step has room or a free server entry can hold them.
+static pending_listener_op_t orphan_listeners[ZNHT_PENDING_LISTENERS];
+static uint8_t orphan_listener_count;
 static bool step_pending;
 static bool listener_inflight;
 static uint32_t listener_inflight_token;
@@ -253,6 +262,31 @@ static void ops_finish(ops_t *ops) {
         (void)znx_http_server_closed(op->service, op->slot, op->generation);
     }
     ops->nn = 0;
+}
+
+// Retains a listener whose entry is no longer ours when the deferred-close
+// table is full: first in the orphan table, then in a free server entry.
+static bool retain_orphan_listener_locked(const znht_transport_t *tr, void *ctx, uint32_t listener) {
+    if (orphan_listener_count < ZNHT_PENDING_LISTENERS) {
+        orphan_listeners[orphan_listener_count].tr = tr;
+        orphan_listeners[orphan_listener_count].ctx = ctx;
+        orphan_listeners[orphan_listener_count].listener = listener;
+        orphan_listener_count++;
+        return true;
+    }
+    for (uint8_t i = 0; i < ZNHT_MAX_SERVERS; ++i) {
+        if (!servers[i].used) {
+            servers[i].used = true;
+            servers[i].generation = next_server_gen;
+            servers[i].close_pending = false;
+            servers[i].listener = listener;
+            servers[i].listener_open = true;
+            servers[i].obj = NULL;
+            MP_STATE_VM(znht_roots)[i] = MP_OBJ_NULL;
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool queue_listener_close_locked(const znht_transport_t *tr, void *ctx, uint32_t listener) {
@@ -318,7 +352,7 @@ static bool queue_push_locked(const http_event_t *event) {
         return false;
     }
     event_queue_t *q = &queues[event->owner_slot];
-    if (q->count >= ZNHT_EVENTS_MAX) {
+    if (q->count + q->reserved >= ZNHT_EVENTS_MAX) {
         stats.events_dropped++;
         return false;
     }
@@ -342,19 +376,25 @@ static bool queue_pop_locked(uint8_t slot, http_event_t *out) {
     return true;
 }
 
-static bool queue_push_front_locked(uint8_t slot, const http_event_t *event) {
+static bool queue_requeue_front_locked(uint8_t slot, const http_event_t *event) {
     if (slot >= ZO_SLOTS) {
         return false;
     }
     event_queue_t *q = &queues[slot];
-    if (q->count >= ZNHT_EVENTS_MAX) {
-        stats.events_dropped++;
+    if (q->reserved == 0 || q->count >= ZNHT_EVENTS_MAX) {
         return false;
     }
     q->head = (uint8_t)((q->head + ZNHT_EVENTS_MAX - 1u) % ZNHT_EVENTS_MAX);
     q->items[q->head] = *event;
     q->count++;
+    q->reserved--;
     return true;
+}
+
+static void queue_release_reserved_locked(uint8_t slot) {
+    if (slot < ZO_SLOTS && queues[slot].reserved > 0) {
+        queues[slot].reserved--;
+    }
 }
 
 static bool queue_has_locked(uint8_t slot) {
@@ -1288,7 +1328,12 @@ static mp_obj_t znht_http_listen(size_t n_args, const mp_obj_t *pos_args, mp_map
         servers[index].generation == server_gen;
     if (!still_ours) {
         if (!queue_listener_close_locked(svc, ctx, listener)) {
-            stats.bad_result++;
+            bool retained = retain_orphan_listener_locked(svc, ctx, listener);
+            if (retained) {
+                step_pending = true;
+            } else {
+                stats.bad_result++;
+            }
         }
         unlock_state(s);
         mp_raise_OSError(MP_EBADF);
@@ -1361,6 +1406,7 @@ static bool pop_deliverable_locked(uint8_t slot, uint32_t generation, http_event
             server_root_refresh_locked(ev->server_slot);
             continue;
         }
+        queues[slot].reserved++;
         *source_out = MP_OBJ_FROM_PTR(entry->obj);
         if (ev->kind == ZNHT_EVENT_CLOSED && entry->close_pending) {
             *release_closed = true;
@@ -1373,8 +1419,13 @@ static bool pop_deliverable_locked(uint8_t slot, uint32_t generation, http_event
 
 #ifdef ZNHT_TEST
 static uint32_t test_append_fail_at = 0xffffffffu;
+static uint32_t test_fill_on_raise = 0;
+uint32_t znht_test_fill_events(uint8_t slot, uint32_t generation, uint32_t count);
 void znht_test_fail_append_after(uint32_t count) {
     test_append_fail_at = count;
+}
+void znht_test_fill_on_raise(uint32_t count) {
+    test_fill_on_raise = count;
 }
 #endif
 
@@ -1405,6 +1456,11 @@ mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
 #ifdef ZNHT_TEST
             if (done_n == test_append_fail_at) {
                 test_append_fail_at = 0xffffffffu;
+                if (test_fill_on_raise != 0) {
+                    uint32_t fill = test_fill_on_raise;
+                    test_fill_on_raise = 0;
+                    (void)znht_test_fill_events(slot, generation, fill);
+                }
                 mp_raise_type(&mp_type_MemoryError);
             }
 #endif
@@ -1431,14 +1487,22 @@ mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
                 }
             }
             if (ev.kind == ZNHT_EVENT_REQUEST) {
-                (void)queue_push_front_locked(slot, &ev);
-            } else if (ev.kind == ZNHT_EVENT_CLOSED && release_closed &&
-                release_slot < ZNHT_MAX_SERVERS && servers[release_slot].used &&
-                servers[release_slot].generation == ev.server_generation) {
-                release_server_entry_locked(release_slot);
+                if (!queue_requeue_front_locked(slot, &ev)) {
+                    stats.bad_result++;
+                }
+            } else {
+                // Not requeued: free the reservation held by the popped event.
+                queue_release_reserved_locked(slot);
+                if (ev.kind == ZNHT_EVENT_CLOSED && release_closed &&
+                    release_slot < ZNHT_MAX_SERVERS && servers[release_slot].used &&
+                    servers[release_slot].generation == ev.server_generation) {
+                    release_server_entry_locked(release_slot);
+                }
             }
             for (uint32_t i = done_n; i > 0; --i) {
-                (void)queue_push_front_locked(slot, &done[i - 1].ev);
+                if (!queue_requeue_front_locked(slot, &done[i - 1].ev)) {
+                    stats.bad_result++;
+                }
             }
             if (ev.kind == ZNHT_EVENT_REQUEST && ev.server_slot < ZNHT_MAX_SERVERS) {
                 server_root_refresh_locked(ev.server_slot);
@@ -1460,6 +1524,7 @@ mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
     }
     uint32_t s = lock_state();
     for (uint32_t i = 0; i < done_n; ++i) {
+        queue_release_reserved_locked(slot);
         http_event_t *ev = &done[i].ev;
         if (ev->kind == ZNHT_EVENT_CLOSED && done[i].release_closed) {
             if (done[i].release_slot < ZNHT_MAX_SERVERS &&
@@ -1982,6 +2047,16 @@ static void step_drain_listener_closes(void) {
         // Move a listener whose close could not be queued (full table) from
         // its server entry into the table now that there is room.
         if (pending_listener_count < ZNHT_PENDING_LISTENERS) {
+            while (orphan_listener_count > 0 && pending_listener_count < ZNHT_PENDING_LISTENERS) {
+                pending_listener_op_t *orphan = &orphan_listeners[0];
+                if (!queue_listener_close_locked(orphan->tr, orphan->ctx, orphan->listener)) {
+                    break;
+                }
+                for (uint8_t o = 1; o < orphan_listener_count; ++o) {
+                    orphan_listeners[o - 1] = orphan_listeners[o];
+                }
+                orphan_listener_count--;
+            }
             for (uint8_t i = 0; i < ZNHT_MAX_SERVERS; ++i) {
                 server_entry_t *entry = &servers[i];
                 if (!entry->used || !entry->listener_open) {
