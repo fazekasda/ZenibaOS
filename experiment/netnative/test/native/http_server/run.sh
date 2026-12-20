@@ -9,8 +9,9 @@
 # (variant zeniba-nethttp, AddressSanitizer and UBSan) with znet_http_server.c,
 # modznet.c (ZNET_WITH_HTTP_SERVER), zeniba_ops.c, zeniba_net_ops.c and the
 # _zhtest runtime/transport model, runs test_http_server.py, then plants each
-# mutant below into a copy of the named source, rebuilds only what changed and
-# requires the named case to fail it. Writes only below the work directory.
+# mutant below in place in the stable runtime copy, rebuilds only what changed,
+# restores the original and requires the named case to fail it. Writes only
+# below the work directory.
 set -euo pipefail
 
 root=$1
@@ -122,8 +123,11 @@ rules() { # output dir, directory with the Rust sources
 rules "$work/rules" "$rs"
 echo "ok   bridge library from session.rs, server_parse.rs and reply.rs"
 
-cp -R --no-preserve=mode "$mpy" "$work/mp"
-cp -R "$here/unix-variant" "$work/mp/ports/unix/variants/$variant"
+if [ ! -d "$work/mp" ]; then
+  cp -R --no-preserve=mode "$mpy" "$work/mp"
+fi
+mkdir -p "$work/mp/ports/unix/variants/$variant"
+cp -R "$here/unix-variant/." "$work/mp/ports/unix/variants/$variant/"
 
 build() { # runtime directory, bridge library
   make -C "$work/mp/ports/unix" -j"$jobs" VARIANT=$variant \
@@ -131,13 +135,15 @@ build() { # runtime directory, bridge library
     ZENIBA_RUNTIME_DIR="$1" >> "$work/build-log" 2>&1 || { cat "$work/build-log"; return 1; }
 }
 exe=$work/mp/ports/unix/build-$variant/micropython
-runtime_copy() { # directory
-  rm -rf "$1"
+runtime_copy() { # stable directory; other files stay for incremental builds
   mkdir -p "$1"
-  cp "$runtime"/znet_http_server.[ch] "$runtime"/modznet.[ch] "$runtime"/zeniba_ops.[ch] \
+  cp -f "$runtime"/znet_http_server.[ch] "$runtime"/modznet.[ch] "$runtime"/zeniba_ops.[ch] \
     "$runtime"/zeniba_net_ops.[ch] "$runtime"/zeniba_ipc_py.h "$runtime"/zeniba_op_open.h "$1/"
-  cp "$root/firmware/net/net_abi.h" "$1/"
+  cp -f "$root/firmware/net/net_abi.h" "$1/"
   chmod -R u+w "$1"
+}
+restore_runtime() { # file name
+  cp -f "$runtime/$1" "$work/runtime/$1"
 }
 
 status=0
@@ -175,7 +181,6 @@ for entry in "${mutants[@]}"; do
   n=$((n+1))
   IFS='|' read -r file expect edit <<< "$entry"
   lib=$work/rules/libhttp.a
-  runtime_copy "$work/mutant$n"
   if [ "$file" = http_server.rs ] || [ "$file" = session.rs ] || [ "$file" = server_parse.rs ] || [ "$file" = reply.rs ]; then
     mkdir -p "$work/rs$n"
     cp -R "$rs"/*.rs "$rs"/http "$rs"/ffi "$work/rs$n/"
@@ -189,13 +194,26 @@ for entry in "${mutants[@]}"; do
     fi
     rules "$work/rules$n" "$work/rs$n"
     lib=$work/rules$n/libhttp.a
+    rm -f "$exe"
+    if ! build "$work/runtime" "$lib"; then echo "FAIL mutant $n does not build"; status=1; continue; fi
   else
-    perl -0pi -e "$edit" "$work/mutant$n/$file"
-    if cmp -s "$runtime/$file" "$work/mutant$n/$file"; then echo "FAIL mutant $n did not apply"; status=1; continue; fi
+    # C mutants are planted in the ONE stable runtime directory in place,
+    # rebuilt, run, and the original file is always restored afterwards.
+    cp -f "$runtime/$file" "$work/runtime/$file"
+    perl -0pi -e "$edit" "$work/runtime/$file"
+    if cmp -s "$runtime/$file" "$work/runtime/$file"; then echo "FAIL mutant $n did not apply"; status=1; continue; fi
+    if ! build "$work/runtime" "$lib"; then
+      restore_runtime "$file"
+      echo "FAIL mutant $n does not build"
+      status=1
+      continue
+    fi
   fi
-  if ! build "$work/mutant$n" "$lib"; then echo "FAIL mutant $n does not build"; status=1; continue; fi
   rc=0
   run_test "$work/mutant$n.log" || rc=$?
+  if [ "$file" != http_server.rs ] && [ "$file" != session.rs ] && [ "$file" != server_parse.rs ] && [ "$file" != reply.rs ]; then
+    restore_runtime "$file"
+  fi
   if [ "$rc" -eq 0 ]; then
     echo "FAIL mutant $n was not caught"; status=1
   elif grep -q "^FAIL $expect\$" "$work/mutant$n.log"; then
