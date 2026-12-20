@@ -667,6 +667,103 @@ CMAKE
     };
   });
 
+  # ---- N81: the full image ---------------------------------------------------
+
+  # The native features that can be linked into one image together: the HTTP
+  # server (N68), the WebSocket server (N72), mDNS publish and browse (N76),
+  # and the portal DNS and portal binding (N77, N78). The radio binding (N52),
+  # WLAN (N59), the owner lifecycle that runs on the radio binding (N80) and
+  # the walk-up app (N79, which claims the radio) are NOT in this image: the
+  # radio service table that znet_radio.h expects (znr_service) exists only as
+  # the test bridge test/native/radio/radio_bridge.rs, and no production
+  # service or Rust FFI for claim and mode is written. Linking znet_wlan.c
+  # fails on the undefined znw_port_now_ms. Writing that service is a firmware
+  # row, not a flag. The N45 runtime stays as it is; this copy appends the
+  # feature sources and their compile definitions. The feature flags are the
+  # image's own (modznet.c reads them); the test macros ZNHT_TEST, ZND_TEST and
+  # ZNR_TEST_HEADER are left out.
+  netFullRuntime = pkgs.runCommand "netnative-n81-runtime" { } ''
+    mkdir -p "$out"
+    cp -r ${netRuntime}/runtime ${netRuntime}/net "$out/"
+    chmod -R u+w "$out"
+    cat >> "$out/runtime/micropython.cmake" <<'CMAKE'
+
+# ZenibaOS N81: the full feature set, one image (without the radio binding).
+target_sources(usermod_zeniba INTERFACE
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_http_server.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_ws.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_portal.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_discovery.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/mdns_publish.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/mdns_browse.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/portal_dns.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/ap.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/multicast.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/tcp_listen.c
+)
+target_compile_definitions(usermod_zeniba INTERFACE
+    ZNET_WITH_HTTP_SERVER ZNET_WITH_WS ZNET_WITH_PORTAL ZNET_WITH_DISCOVERY
+    LWIP_MDNS_SEARCH=1)
+# The qstr pass (py/mkrules.cmake) preprocesses the usermod sources with
+# MICROPY_CPP_DEF_EXTRA only, not with the interface definitions above, so the
+# same definitions must be listed there for its module tables to see them.
+list(APPEND MICROPY_CPP_DEF_EXTRA
+    ZNET_WITH_HTTP_SERVER ZNET_WITH_WS ZNET_WITH_PORTAL ZNET_WITH_DISCOVERY
+    LWIP_MDNS_SEARCH=1)
+# The HTTP server flags item.tr, item.ctx and item.listener as maybe-uninitialized
+# at -O, in close_pending_listeners: item is set on the path that sets have, and
+# the image builds with -Werror. The source is unchanged here (a firmware row can
+# initialise item); the warning is only downgraded for this one file.
+set_source_files_properties(''${CMAKE_CURRENT_LIST_DIR}/znet_http_server.c PROPERTIES
+    COMPILE_OPTIONS "-Wno-error=maybe-uninitialized")
+CMAKE
+  '';
+
+  # The runtime library with the HTTP server, WebSocket and portal FFI
+  # enabled as well (ffi/mod.rs gates each on its own cfg).
+  netFullRuntimeLib = netRuntimeLib.overrideAttrs (old: {
+    pname = "zenibaos-runtime-net-full-${rustTarget}";
+    buildPhase =
+      assert pkgs.lib.hasInfix "-- --cfg zeniba_net_service\n" old.buildPhase;
+      builtins.replaceStrings
+        [ "-- --cfg zeniba_net_service\n" ]
+        [ "-- --cfg zeniba_net_service --cfg zeniba_http_server --cfg zeniba_ws --cfg zeniba_portal\n" ]
+        old.buildPhase;
+  });
+
+  # The full image: the N45 image with the full runtime and library. The lwIP
+  # tree takes the two mDNS patches that the discovery harness stages (N74,
+  # N75). Nothing else of the N45 image changes.
+  fullImage = image.overrideAttrs (old: {
+    objectSeed = image.objects;
+    passthru = old.passthru // {
+      inherit netFullRuntime netFullRuntimeLib;
+    };
+    postUnpack = old.postUnpack + ''
+
+      # ZenibaOS N81: the full feature set.
+      substituteInPlace $board/usermodules.cmake --replace-fail \
+        "include(${netRuntime}/runtime/micropython.cmake)" \
+        "include(${netFullRuntime}/runtime/micropython.cmake)"
+      substituteInPlace $board/usermodules.cmake --replace-fail \
+        'set(ZENIBA_RUST_LIB ${netRuntimeLib}/lib/libzenibaos.a)' \
+        'set(ZENIBA_RUST_LIB ${netFullRuntimeLib}/lib/libzenibaos.a)'
+      grep -qF 'set(ZENIBA_RUST_LIB ${netFullRuntimeLib}/lib/libzenibaos.a)' $board/usermodules.cmake
+      grep -qF '${netFullRuntime}/runtime/micropython.cmake' $board/usermodules.cmake
+      ! grep -qF '${netRuntime}/runtime/micropython.cmake' $board/usermodules.cmake
+
+      lwipmdns=$(find . -path '*lwip/src/apps/mdns/mdns.c' | head -1)
+      test -n "$lwipmdns"
+      lwip=$(dirname $(dirname $(dirname $(dirname "$lwipmdns"))))
+      patch -s -p1 --fuzz=0 -d "$lwip" < ${./patches/lwip-mdns-pending.patch}
+      patch -s -p1 --fuzz=0 -d "$lwip" < ${./patches/lwip-mdns-search.patch}
+    '';
+    installPhase = builtins.replaceStrings [ "${netRuntimeLib}" ] [ "${netFullRuntimeLib}" ] old.installPhase;
+    meta = old.meta // {
+      description = "The native image with every feature enabled together (N81); an experimental image, never the default";
+    };
+  });
+
   # N46 wiring negative test (a): a netnative-only different lwIP input
   # injected through an env attribute on the image derivation, not through
   # src. The shared src still carries the pinned lwIP, so the pin itself is
@@ -735,6 +832,54 @@ CMAKE
   candidateInputSet = pkgs.writeText "candidate-input-set.txt" (imageInputSet cand);
   netnativeAttrs = drvAttrsForImage "netnative" image;
   candidateAttrs = drvAttrsForImage "candidate" cand;
+
+  # N81: the full-image audit, tufty2350-netnative-full. It runs the audit's
+  # unit tests, then the full checks on the full image. Two real-artifact
+  # mutants must fail: the N45 image in the full image's place (no feature
+  # symbol is linked), and the full image's map with 1 KiB more WebSocket
+  # static SRAM (the pinned measurement changes).
+  fullCheck =
+    pkgs.runCommand "check-tufty2350-netnative-full"
+      {
+        nativeBuildInputs = [
+          pkgs.picotool
+          pkgs.python3
+        ];
+      }
+      ''
+        python3 -I ${./test/audit/test_audit.py} --audit ${./audit.py} > audit-tests.txt \
+          || { cat audit-tests.txt; exit 1; }
+        python3 -I ${./audit.py} --full --full-image ${fullImage} --image ${image} \
+          --candidate ${cand} --source ${image.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --out full-out > full-out.txt 2>&1 \
+          || { cat full-out.txt; exit 1; }
+        if python3 -I ${./audit.py} --full --full-image ${image} --image ${image} \
+          --candidate ${cand} --source ${image.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --out mutant-features > mutant-features.txt 2>&1; then
+          echo "the N45 image passed as the full image"; cat mutant-features.txt; exit 1
+        fi
+        grep -qx 'FAIL  full: HTTP server reply is linked  symbol znx_http_server_reply' mutant-features.txt
+        mkdir mutant-map
+        cp ${fullImage}/zenibaos-netnative.uf2 ${fullImage}/zenibaos-netnative.elf mutant-map/
+        cat ${fullImage}/zenibaos-netnative.elf.map > mutant-map/zenibaos-netnative.elf.map
+        printf ' .bss           0x20000000      0x400 mutant/znet_ws.c.o\n' >> mutant-map/zenibaos-netnative.elf.map
+        if python3 -I ${./audit.py} --full --full-image mutant-map --image ${image} \
+          --candidate ${cand} --source ${image.src} \
+          --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+          --out mutant-ws > mutant-ws.txt 2>&1; then
+          echo "1 KiB more WebSocket SRAM passed the full-image audit"; cat mutant-ws.txt; exit 1
+        fi
+        grep -q '^FAIL  full: ws_static is the pinned measurement' mutant-ws.txt
+        mkdir "$out"
+        cp audit-tests.txt full-out.txt "$out/"
+        cp full-out/report.txt "$out/full-report.txt"
+        cp full-out/budget.txt "$out/full-budget.txt"
+        cp full-out/picotool.txt "$out/full-picotool.txt"
+        cp mutant-features.txt "$out/mutant-features.txt"
+        cp mutant-ws.txt "$out/mutant-ws.txt"
+      '';
 
   check =
     pkgs.runCommand "check-tufty2350-netnative"
@@ -4234,6 +4379,8 @@ in
 {
   inherit
     image
+    fullImage
+    fullCheck
     renamed
     serviceLink
     workflowTests

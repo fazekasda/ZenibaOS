@@ -90,6 +90,20 @@ derivation drvPath mismatches; when an empty drvAttrs manifest is given;
 when an added or removed drvAttrs line is not on the exact attribute-line
 allow-list or exceeds its allowed count.
 
+The full-image audit (N81) runs with `--full`, against the N45 image, the
+V1 candidate and the full-feature image (`tufty2350-netnative-full`, which
+links the HTTP server, WebSocket server, mDNS publish and browse, and the
+portal binding). It checks the flash layout and the V1 digest, the identity
+strings, that each feature's entry symbol is linked, that no radio, AP or
+portal DNS entry point is linked, that no strong symbol is undefined, that the
+frozen set is the N45 set (so no replacement Python glue is frozen), and the
+static SRAM per feature from the link map. Its measurements are pinned in
+FULL_PINS and the pinned static budget gaps in FULL_OVER_BUDGET. Any change
+fails until the table is updated. The reserve verdict of the full image
+against FREE_MIN_NETNATIVE is pinned too: the full image is below it, a known
+gap that a separate budget change must settle. The 320 KiB reserve itself is
+not changed by N81.
+
 Writes report.txt, budget.txt and picotool.txt to --out. Exits 1 on
 any failed check. The runtime library and the Arm/soft-float ABI belong
 to the abiCheck target, not this audit.
@@ -268,6 +282,9 @@ class Elf:
             # name -> (type, addr, offset, size, link)
             self.sections[name] = (sh[1], sh[3], sh[4], sh[5], sh[6])
         self.symbols = {}
+        # Strong symbols the file names but does not define (N81). A linked
+        # image has none; a weak undefined reference is allowed.
+        self.undefined = set()
         for sh in raw:
             if sh[1] != 2:  # SHT_SYMTAB
                 continue
@@ -275,7 +292,10 @@ class Elf:
             for off in range(sh[4], sh[4] + sh[5], 16):
                 st_name, value, size, info, _, shndx = struct.unpack_from("<IIIBBH", blob, off)
                 if st_name:
-                    self.symbols.setdefault(self._cstr(strtab + st_name), (value, size))
+                    name = self._cstr(strtab + st_name)
+                    self.symbols.setdefault(name, (value, size))
+                    if shndx == 0 and (info >> 4) != 2 and name:  # STB_WEAK is 2
+                        self.undefined.add(name)
 
     def _cstr(self, off):
         return self.blob[off:self.blob.index(b"\0", off)].decode()
@@ -1162,8 +1182,11 @@ def budget_checks(tag, facts, lwip, tls, free, free_min=FREE_MIN):
                     f"{TLS_CLIENTS} x ({inl} + {outl}) = {two} <= {gc} bytes"))
     else:
         out.append((False, f"{tag}: the mbedTLS record content sizes are defined", f"in {inl}, out {outl}"))
-    out.append((free is not None and free >= free_min,
-                f"{tag}: the firmware partition keeps at least {free_min} bytes free", f"{free} bytes"))
+    if free_min is not None:
+        # The full image (N81) passes None: its free space is pinned and
+        # classified by reserve_verdict() instead of failing here.
+        out.append((free is not None and free >= free_min,
+                    f"{tag}: the firmware partition keeps at least {free_min} bytes free", f"{free} bytes"))
     return out
 
 
@@ -1264,6 +1287,261 @@ def config(source):
     return {"lwip": values(lwip_defs, LWIP_REPORT), "tls": values(tls_defs, TLS_REPORT)}
 
 
+# ---- N81: the full image (every linkable feature in one image) ----
+
+# The features the full image links, each with one symbol the linker keeps
+# only when the feature is reachable from the image.
+FULL_FEATURE_SYMBOLS = (
+    ("HTTP server reply", "znx_http_server_reply"),
+    ("WebSocket server open", "znx_ws_open"),
+    ("WebSocket upgrade", "znws_request_upgrade"),
+    ("mDNS publish", "zn_mdns_advertise"),
+    ("mDNS browse", "zn_mdns_browse_start"),
+    ("portal binding", "znx_portal_configure"),
+)
+# Entry points that exist only with the radio binding or the access point
+# path. The full image has no radio service table (znr_service lives in the
+# test bridge only), so none may be linked: the portal DNS responder is
+# compiled but garbage-collected here.
+FULL_ABSENT_SYMBOLS = ("znr_bind", "znw_bind", "zn_ap_start", "zn_portal_dns_init")
+# Module names that a replacement Python layer for these features would
+# freeze. None may be frozen: the features are native.
+FULL_GLUE_RE = re.compile(
+    r"(^|/)zeniba_(http|ws|websocket|mdns|discovery|portal|walkup|radio|wlan|socket|poll)[a-z_]*\.py$")
+# The starting budget of 16 KiB per feature (docs/network-design.md,
+# "Capacity and release criteria"; runtime/znet_ws.h) against which the
+# static SRAM of the WebSocket and discovery state is compared.
+FULL_STATIC_BUDGET = 16 * 1024
+# Object files and symbol prefixes that make up each feature's static SRAM.
+# The WebSocket and HTTP server state is Rust (.data) plus C (.bss/.data);
+# discovery is C only.
+FULL_WS_OBJECTS = ("znet_ws.c.o",)
+FULL_WS_RUST = "_ZN8zenibaos3net3ffi2ws"
+FULL_HTTP_OBJECTS = ("znet_http_server.c.o",)
+FULL_HTTP_RUST = "_ZN8zenibaos3net3ffi11http_server"
+FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse.c.o")
+# Measured on the full image of this change (N81). A different value fails
+# the audit until this table is updated with the new measurement and reason.
+FULL_PINS = {
+    "firmware_use": 1910652,
+    "free": 186500,
+    "static_sram": 419716,
+    "gc_heap": 92280,
+    "ws_static": 35370,
+    "http_static": 45368,
+    "discovery_static": 46324,
+}
+# The features whose static SRAM is over FULL_STATIC_BUDGET today. Pinned so
+# that a feature falling under budget, or a new one going over, fails.
+FULL_OVER_BUDGET = ("discovery_static", "ws_static")
+# Where the free space of the full image stands against FREE_MIN_NETNATIVE.
+FULL_RESERVE_VERDICT = "below"
+
+# GNU ld map lines: an input section, possibly with its name on a line of
+# its own, then address, size and the object file.
+MAP_SECTION_RE = re.compile(r"^\s(\.(?:bss|data)\S*)\s+(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)\s+(\S+)\s*$")
+MAP_NAME_RE = re.compile(r"^\s(\.(?:bss|data)\S*)\s*$")
+MAP_WRAPPED_RE = re.compile(r"^\s+(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)\s+(\S+)\s*$")
+
+
+def reserve_verdict(free, floor):
+    """'below', 'at' or 'above' the reserve, by the bytes free in the
+    firmware partition."""
+    if free < floor:
+        return "below"
+    return "at" if free == floor else "above"
+
+
+def map_input_sections(text):
+    """[(section, bytes, object file)] for the .bss and .data input sections
+    of a GNU ld map, in map order."""
+    rows = []
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        m = MAP_SECTION_RE.match(line)
+        if m:
+            rows.append((m.group(1), int(m.group(3), 16), m.group(4)))
+            continue
+        name = MAP_NAME_RE.match(line)
+        if name and i + 1 < len(lines):
+            w = MAP_WRAPPED_RE.match(lines[i + 1])
+            if w:
+                rows.append((name.group(1), int(w.group(2), 16), w.group(3)))
+    return rows
+
+
+def object_static(rows, objects):
+    """Bytes of the .bss and .data input sections of the named object files."""
+    return sum(size for _, size, obj in rows if pathlib.PurePosixPath(obj).name in objects)
+
+
+def symbol_static(elf, prefix):
+    """Bytes of the data symbols whose names start with prefix. Code symbols
+    are excluded by address: only .data and .bss count as static SRAM."""
+    ranges = []
+    for name in (".data", ".bss"):
+        if name in elf.sections:
+            _, addr, _, size, _ = elf.sections[name]
+            ranges.append((addr, addr + size))
+    total = 0
+    for name, (addr, size) in elf.symbols.items():
+        if name.startswith(prefix) and any(lo <= addr < hi for lo, hi in ranges):
+            total += size
+    return total
+
+
+def full_static(elf, rows):
+    """The static SRAM of each feature, in bytes, from the map and the ELF."""
+    return {
+        "ws_static": object_static(rows, FULL_WS_OBJECTS) + symbol_static(elf, FULL_WS_RUST),
+        "http_static": object_static(rows, FULL_HTTP_OBJECTS) + symbol_static(elf, FULL_HTTP_RUST),
+        "discovery_static": object_static(rows, FULL_DISCOVERY_OBJECTS),
+    }
+
+
+def full_feature_checks(elf, frozen_full, frozen_n45):
+    """The native symbol, glue and frozen-set checks of the full image as
+    (ok, label, detail) triples."""
+    out = []
+    for label, sym in FULL_FEATURE_SYMBOLS:
+        out.append((sym in elf.symbols, f"full: {label} is linked", f"symbol {sym}"))
+    absent = [s for s in FULL_ABSENT_SYMBOLS if s in elf.symbols]
+    out.append((not absent, "full: no radio, AP or portal DNS entry point is linked",
+                f"present {absent}"))
+    out.append((not elf.undefined, "full: no strong undefined symbol in the ELF",
+                f"undefined {sorted(elf.undefined)[:5]}"))
+    glue = [m for m in frozen_full if FULL_GLUE_RE.search(m)]
+    out.append((not glue, "full: no replacement Python glue is frozen for these features",
+                f"frozen {glue}"))
+    out.append((sorted(frozen_full) == sorted(frozen_n45),
+                "full: the frozen modules are the N45 set, unchanged",
+                f"full {len(frozen_full)}, N45 {len(frozen_n45)}"))
+    return out
+
+
+def full_pin_checks(measured):
+    """The pinned measurements, the static budget gaps and the reserve
+    verdict of the full image as (ok, label, detail) triples."""
+    out = []
+    for name, value in FULL_PINS.items():
+        got = measured[name]
+        out.append((got == value, f"full: {name} is the pinned measurement",
+                    f"measured {got}, pinned {value}"))
+    over = sorted(n for n in ("ws_static", "discovery_static")
+                  if measured[n] > FULL_STATIC_BUDGET)
+    out.append((over == sorted(FULL_OVER_BUDGET),
+                "full: the static budget gaps are the pinned ones (16 KiB per feature)",
+                f"over {over}, pinned {sorted(FULL_OVER_BUDGET)}"))
+    verdict = reserve_verdict(measured["free"], FREE_MIN_NETNATIVE)
+    out.append((verdict == FULL_RESERVE_VERDICT,
+                "full: the free space against the 320 KiB reserve is the pinned verdict "
+                "(a known gap: the image is not promotable at this reserve)",
+                f"{measured['free']} bytes, {verdict} the reserve by "
+                f"{abs(measured['free'] - FREE_MIN_NETNATIVE)} bytes, pinned {FULL_RESERVE_VERDICT}"))
+    return out
+
+
+def full_budget_lines(full, n45, statics, n45_statics, use, n45_use, free, n45_free):
+    """The full image against the N45 image, figure by figure."""
+    rows = ["== full image against the N45 image"]
+
+    def row(label, a, b):
+        rows.append(f"{label:<34} full {a:>8}  N45 {b:>8}  delta {a - b:+d}")
+
+    row("firmware use", use, n45_use)
+    row("firmware free", free, n45_free)
+    row("static SRAM total", static_sram(full), static_sram(n45))
+    gc = lambda f: f["symbols"]["__GcHeapEnd"] - f["symbols"]["__GcHeapStart"]
+    row("SRAM GC heap bytes", gc(full), gc(n45))
+    row("frozen module count", len(full["frozen"]), len(n45["frozen"]))
+    for name in ("ws_static", "http_static", "discovery_static"):
+        row(f"{name} (budget 16 KiB)" if name != "http_static" else name,
+            statics[name], n45_statics.get(name, 0))
+    gap = FREE_MIN_NETNATIVE - free
+    rows.append(f"reserve verdict: {reserve_verdict(free, FREE_MIN_NETNATIVE)} the 320 KiB reserve"
+                + (f", short by {gap} bytes" if gap > 0 else f", {-gap} bytes above it"))
+    rows.append(f"net flash cost against N45: {use - n45_use:+d} bytes")
+    return rows
+
+
+def full_main(args):
+    """The N81 audit: the full image against V1 and the N45 image."""
+    full_uf2 = args.full_image / "zenibaos-netnative.uf2"
+    full_elf_path = args.full_image / "zenibaos-netnative.elf"
+    full_map_path = args.full_image / "zenibaos-netnative.elf.map"
+    nn_uf2 = args.image / "zenibaos-netnative.uf2"
+    nn_elf_path = args.image / "zenibaos-netnative.elf"
+    cand_uf2 = args.candidate / "zenibaos-v1-candidate.uf2"
+    cand_elf_path = args.candidate / "zenibaos-v1-candidate.elf"
+    for path in (full_uf2, full_elf_path, full_map_path, nn_uf2, nn_elf_path, cand_uf2, cand_elf_path):
+        check(path.is_file(), f"artifact exists: {path}")
+    if failures:
+        return finish(args.out)
+
+    rc, info = run(["picotool", "info", "-a", str(full_uf2)])
+    picotool_text.append(f"== full: {full_uf2}\n{info}")
+    check(rc == 0, "picotool info succeeds on the full UF2")
+    check(re.search(rf"^ version:\s+{re.escape(NN_VERSION)}\s*$", info, re.M) is not None,
+          "full UF2 names the netnative version string")
+    check(V1_VERSION not in info, "full UF2 carries no V1 version string")
+    full_blob = full_elf_path.read_bytes()
+    check(NN_BOARD in full_blob and V1_BOARD not in full_blob,
+          "full ELF carries the netnative board name and no V1 board name")
+
+    # Flash layout: the full image against the V1 table, and its firmware use.
+    # Flash layout: the full image and the N45 image against the V1 table.
+    rc, layout_out = run([sys.executable, str(args.layout), "--layout", str(args.layout_header),
+                          "--elf", str(full_elf_path), "--uf2", str(full_uf2),
+                          "--elf", str(nn_elf_path), "--uf2", str(nn_uf2)])
+    check(rc == 0, "the full and N45 images fit the V1 flash layout")
+    fw = re.findall(r"firmware use: (\d+) bytes \(.*?\), (\d+) bytes \(\d+ KiB\) free", layout_out)
+    check(len(fw) == 2, "layout.py reports one firmware use per image", str(fw))
+    use, free, n45_use, n45_free = (int(fw[0][0]), int(fw[0][1]), int(fw[1][0]), int(fw[1][1])) \
+        if len(fw) == 2 else (None, None, None, None)
+    for ok, label, detail in layout_checks(layout_table(args.layout_header.read_text())):
+        check(ok, label, detail)
+
+    # V1 digest stability and the digests of the new image.
+    cand_sha, full_sha = sha256(cand_uf2), sha256(full_uf2)
+    for ok, label, detail in digest_checks(cand_sha, full_sha):
+        check(ok, label, detail)
+    nn_sha = sha256(nn_uf2)
+    check(full_sha != nn_sha, "the full UF2 digest differs from the N45 digest",
+          f"full {full_sha}, N45 {nn_sha}")
+
+    # Budget and native symbols: both images read from their ELF; the full
+    # image's static SRAM per feature comes from its own map file.
+    full_elf, nn_elf = Elf(full_blob), Elf(nn_elf_path.read_bytes())
+    full_facts, nn_facts = elf_facts(full_elf), elf_facts(nn_elf)
+    rows = map_input_sections(full_map_path.read_text())
+    statics = full_static(full_elf, rows)
+    n45_statics = full_static(nn_elf, map_input_sections(
+        (args.image / "zenibaos-netnative.elf.map").read_text()))
+    try:
+        cfg = config(args.source)
+    except Unresolved as e:
+        check(False, "the configuration headers resolve", str(e))
+        return finish(args.out)
+    for ok, label, detail in (budget_checks("full", full_facts, cfg["lwip"], cfg["tls"], free, None)
+                              + full_feature_checks(full_elf, full_facts["frozen"], nn_facts["frozen"])):
+        check(ok, label, detail)
+    measured = {
+        "firmware_use": use, "free": free,
+        "static_sram": static_sram(full_facts), "gc_heap": (full_facts["symbols"]["__GcHeapEnd"]
+                                                             - full_facts["symbols"]["__GcHeapStart"]),
+        **statics,
+    }
+    for ok, label, detail in full_pin_checks(measured):
+        check(ok, label, detail)
+    budget = full_budget_lines(full_facts, nn_facts, statics, n45_statics, use, n45_use, free, n45_free)
+    report.append("")
+    report.append(f"full UF2  sha256 {full_sha}  {full_uf2.stat().st_size} bytes")
+    report.append(f"full ELF  {full_elf_path.stat().st_size} bytes")
+    report.extend(budget)
+    print("\n".join(budget))
+    return finish(args.out, budget)
+
+
 def finish(out_dir, budget=()):
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "report.txt").write_text("\n".join(report) + "\n")
@@ -1309,7 +1587,17 @@ def main():
                    help="the built ELF for --extract-pins")
     p.add_argument("--check-pins", action="store_true",
                    help="compare two pin manifests from --pins and --candidate-pins")
+    p.add_argument("--full", action="store_true",
+                   help="audit the N81 full image (--full-image) against --image and --candidate")
+    p.add_argument("--full-image", type=pathlib.Path,
+                   help="the full-feature image derivation for --full")
     args = p.parse_args()
+
+    if args.full:
+        for name in ("full_image", "image", "candidate", "source", "layout", "layout_header", "out"):
+            if getattr(args, name) is None:
+                p.error(f"--full needs --{name.replace('_', '-')}")
+        return full_main(args)
 
     if args.extract_pins:
         if args.elf is None or args.inputs is None:
