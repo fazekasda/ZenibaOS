@@ -2222,7 +2222,7 @@ PYDUP
         mkdir "$out"
         cp test-log "$out/"
       '';
-  # Needs no image and no unix port. 12 cases, 2 builds, 40 mutants and the
+  # Needs no image and no unix port. 22 cases, 2 builds, 50 mutants and the
   # Arm compile. The greps check the source for what the module must not
   # contain: a second responder, UDP PCB or group join, and any read of
   # profile, IPC, settings or wearer data; it drives lwIP search only.
