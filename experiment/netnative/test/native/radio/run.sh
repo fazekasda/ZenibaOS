@@ -8,9 +8,10 @@
 # radio_bridge.rs and builds them as one static library, builds the pinned
 # MicroPython unix port with znet_radio.c, modznet.c, zeniba_ops.c and the
 # _znrtest binding (variant zeniba-netradio, AddressSanitizer and UBSan), and
-# runs test_radio.py on it. Then plants each mutant below into a copy of the
-# C or Rust source, rebuilds only what changed and requires the named case to
-# fail it. Writes only below the work directory.
+# runs test_radio.py on it. Then plants each mutant below in place in the
+# stable runtime copy or its own Rust rules directory, rebuilds only what
+# changed, restores the original and requires the named case to fail it.
+# Writes only below the work directory.
 set -euo pipefail
 
 root=$1
@@ -62,22 +63,38 @@ rules() { # output dir, directory with the Rust sources, bridge file
 rules "$work/rules" "$rs"
 echo "ok   bridge library from claim.rs, mode.rs and scan.rs"
 
-cp -R --no-preserve=mode "$mpy" "$work/mp"
-cp -R "$here/unix-variant" "$work/mp/ports/unix/variants/$variant"
+if [ ! -d "$work/mp" ]; then
+  cp -R --no-preserve=mode "$mpy" "$work/mp"
+fi
+mkdir -p "$work/mp/ports/unix/variants/$variant"
+cp -R "$here/unix-variant/." "$work/mp/ports/unix/variants/$variant/"
 
 build() { # runtime directory, bridge library
+  # Delete qstr.i.last so make preprocesses all sources; the incremental
+  # one-source path trips makeqstrdefs.py when a header comes first.
+  rm -f "$work/mp/ports/unix/build-$variant/genhdr/qstr.i.last"
   make -C "$work/mp/ports/unix" -j"$jobs" VARIANT=$variant \
     USER_C_MODULES="$here/usermod" ZENIBA_RADIO_LIB="$2" \
     ZENIBA_RUNTIME_DIR="$1" >> "$work/build-log" 2>&1 || { cat "$work/build-log"; return 1; }
 }
 exe=$work/mp/ports/unix/build-$variant/micropython
-runtime_copy() { # directory
-  rm -rf "$1"
+runtime_copy() { # stable directory; other files stay for incremental builds
   mkdir -p "$1"
-  cp "$runtime"/znet_radio.[ch] "$runtime"/modznet.[ch] "$runtime"/zeniba_ops.[ch] "$runtime"/zeniba_net_ops.[ch] \
+  cp -f "$runtime"/znet_radio.[ch] "$runtime"/modznet.[ch] "$runtime"/zeniba_ops.[ch] "$runtime"/zeniba_net_ops.[ch] \
     "$runtime"/zeniba_ipc_py.h "$runtime"/zeniba_op_open.h "$1/"
-  cp "$root/firmware/net/net_abi.h" "$1/"
+  cp -f "$root/firmware/net/net_abi.h" "$1/"
   chmod -R u+w "$1"
+}
+restore_runtime() { # file name
+  cp -f "$runtime/$1" "$work/runtime/$1"
+}
+verify_runtime() {
+  local f
+  for f in znet_radio.c znet_radio.h modznet.c modznet.h zeniba_ops.c zeniba_ops.h \
+    zeniba_net_ops.c zeniba_net_ops.h zeniba_ipc_py.h zeniba_op_open.h; do
+    cmp -s "$runtime/$f" "$work/runtime/$f" || { echo "FAIL runtime $f differs from the original"; status=1; }
+  done
+  cmp -s "$root/firmware/net/net_abi.h" "$work/runtime/net_abi.h" || { echo "FAIL runtime net_abi.h differs from the original"; status=1; }
 }
 
 status=0
@@ -97,7 +114,6 @@ echo "ok   test run (status 0)"
 for m in $(seq 1 "${#mutants[@]}"); do
   IFS='|' read -r file expect edit <<< "${mutants[m-1]}"
   lib=$work/rules/libradio.a
-  runtime_copy "$work/mutant$m"
   if [ "$file" = radio_bridge.rs ]; then
     cp "$here/radio_bridge.rs" "$work/bridge$m.rs"
     chmod u+w "$work/bridge$m.rs"
@@ -105,6 +121,8 @@ for m in $(seq 1 "${#mutants[@]}"); do
     if cmp -s "$here/radio_bridge.rs" "$work/bridge$m.rs"; then echo "FAIL mutant $m did not apply"; status=1; continue; fi
     rules "$work/rules$m" "$rs" "$work/bridge$m.rs"
     lib=$work/rules$m/libradio.a
+    rm -f "$exe"
+    if ! build "$work/runtime" "$lib"; then echo "FAIL mutant $m does not build"; status=1; continue; fi
   elif [ "$file" = mode.rs ] || [ "$file" = claim.rs ]; then
     mkdir -p "$work/rs$m"
     cp "$rs"/*.rs "$work/rs$m/"
@@ -113,13 +131,29 @@ for m in $(seq 1 "${#mutants[@]}"); do
     if cmp -s "$rs/$file" "$work/rs$m/$file"; then echo "FAIL mutant $m did not apply"; status=1; continue; fi
     rules "$work/rules$m" "$work/rs$m"
     lib=$work/rules$m/libradio.a
+    rm -f "$exe"
+    if ! build "$work/runtime" "$lib"; then echo "FAIL mutant $m does not build"; status=1; continue; fi
   else
-    perl -0pi -e "$edit" "$work/mutant$m/$file"
-    if cmp -s "$runtime/$file" "$work/mutant$m/$file"; then echo "FAIL mutant $m did not apply"; status=1; continue; fi
+    # C mutants are planted in the ONE stable runtime directory in place,
+    # rebuilt, run, and the original file is always restored afterwards.
+    cp -f "$runtime/$file" "$work/runtime/$file"
+    perl -0pi -e "$edit" "$work/runtime/$file"
+    if cmp -s "$runtime/$file" "$work/runtime/$file"; then
+      restore_runtime "$file"
+      echo "FAIL mutant $m did not apply"
+      status=1
+      continue
+    fi
+    if ! build "$work/runtime" "$lib"; then
+      restore_runtime "$file"
+      echo "FAIL mutant $m does not build"
+      status=1
+      continue
+    fi
   fi
-  if ! build "$work/mutant$m" "$lib"; then echo "FAIL mutant $m does not build"; status=1; continue; fi
   rc=0
   run_test "$work/mutant$m.log" || rc=$?
+  if [ "$file" = znet_radio.c ]; then restore_runtime "$file"; fi
   if [ "$rc" -eq 0 ]; then
     echo "FAIL mutant $m was not caught"; status=1
   elif grep -q "^FAIL $expect\$" "$work/mutant$m.log"; then
@@ -129,6 +163,7 @@ for m in $(seq 1 "${#mutants[@]}"); do
     echo "FAIL mutant $m failed elsewhere (exit $rc)"; status=1
   fi
 done
+verify_runtime
 
 if [ "$status" -eq 0 ]; then
   echo "radio binding host tests: ok"

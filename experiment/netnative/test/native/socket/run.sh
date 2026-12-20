@@ -5,9 +5,9 @@
 #
 # Builds the pinned MicroPython unix port (variant zeniba-netsocket,
 # AddressSanitizer and UBSan) with znet_socket.c and the _zstest binding, runs
-# test_socket.py, then plants each mutant below into a copy of znet_socket.c,
-# rebuilds, and requires the named case to fail it. Writes only below the work
-# directory.
+# test_socket.py, then plants each mutant below in place in the stable runtime
+# copy, rebuilds, restores the original and requires the named case to fail it.
+# Writes only below the work directory.
 set -euo pipefail
 
 root=$1
@@ -46,19 +46,34 @@ mutants=(
 )
 
 mkdir -p "$work"
-cp -R --no-preserve=mode "$mpy" "$work/mp"
-cp -R "$here/unix-variant" "$work/mp/ports/unix/variants/$variant"
+if [ ! -d "$work/mp" ]; then
+  cp -R --no-preserve=mode "$mpy" "$work/mp"
+fi
+mkdir -p "$work/mp/ports/unix/variants/$variant"
+cp -R "$here/unix-variant/." "$work/mp/ports/unix/variants/$variant/"
 
 build() { # runtime directory
+  # Delete qstr.i.last so make preprocesses all sources; the incremental
+  # one-source path trips makeqstrdefs.py when a header comes first.
+  rm -f "$work/mp/ports/unix/build-$variant/genhdr/qstr.i.last"
   make -C "$work/mp/ports/unix" -j"$jobs" VARIANT=$variant \
     USER_C_MODULES="$here/usermod" ZENIBA_RUNTIME_DIR="$1" ZENIBA_NET_DIR="$1" >> "$work/build-log" 2>&1 || { cat "$work/build-log"; return 1; }
 }
 exe=$work/mp/ports/unix/build-$variant/micropython
-runtime_copy() { # directory
-  rm -rf "$1"
+runtime_copy() { # stable directory; other files stay for incremental builds
   mkdir -p "$1"
-  cp "$runtime"/znet_socket.[ch] "$runtime"/znet_poll.[ch] "$runtime"/zeniba_ipc_py.h "$root/firmware/net/net_abi.h" "$1/"
+  cp -f "$runtime"/znet_socket.[ch] "$runtime"/znet_poll.[ch] "$runtime"/zeniba_ipc_py.h "$root/firmware/net/net_abi.h" "$1/"
   chmod -R u+w "$1"
+}
+restore_runtime() { # file name
+  cp -f "$runtime/$1" "$work/runtime/$1"
+}
+verify_runtime() {
+  local f
+  for f in znet_socket.c znet_socket.h znet_poll.c znet_poll.h zeniba_ipc_py.h; do
+    cmp -s "$runtime/$f" "$work/runtime/$f" || { echo "FAIL runtime $f differs from the original"; status=1; }
+  done
+  cmp -s "$root/firmware/net/net_abi.h" "$work/runtime/net_abi.h" || { echo "FAIL runtime net_abi.h differs from the original"; status=1; }
 }
 
 status=0
@@ -79,14 +94,25 @@ for m in $(seq 1 "${#mutants[@]}"); do
   entry=${mutants[m-1]}
   expect=${entry%%|*}
   edit=${entry#*|}
-  runtime_copy "$work/mutant$m"
-  sed -i "$edit" "$work/mutant$m/znet_socket.c"
-  if cmp -s "$runtime/znet_socket.c" "$work/mutant$m/znet_socket.c"; then
-    echo "FAIL mutant $m did not apply"; status=1; continue
+  # Mutants are planted in the ONE stable runtime directory in place,
+  # rebuilt, run, and the original file is always restored afterwards.
+  cp -f "$runtime/znet_socket.c" "$work/runtime/znet_socket.c"
+  sed -i "$edit" "$work/runtime/znet_socket.c"
+  if cmp -s "$runtime/znet_socket.c" "$work/runtime/znet_socket.c"; then
+    restore_runtime znet_socket.c
+    echo "FAIL mutant $m did not apply"
+    status=1
+    continue
   fi
-  if ! build "$work/mutant$m"; then echo "FAIL mutant $m does not build"; status=1; continue; fi
+  if ! build "$work/runtime"; then
+    restore_runtime znet_socket.c
+    echo "FAIL mutant $m does not build"
+    status=1
+    continue
+  fi
   rc=0
   run_test "$work/mutant$m.log" || rc=$?
+  restore_runtime znet_socket.c
   if [ "$rc" -eq 0 ]; then
     echo "FAIL mutant $m was not caught"; status=1
   elif grep -q "^FAIL $expect\$" "$work/mutant$m.log"; then
@@ -96,6 +122,7 @@ for m in $(seq 1 "${#mutants[@]}"); do
     echo "FAIL mutant $m failed elsewhere (exit $rc)"; status=1
   fi
 done
+verify_runtime
 
 if [ "$status" -eq 0 ]; then
   echo "socket host tests: ok"
