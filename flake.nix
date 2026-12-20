@@ -460,6 +460,9 @@
           # the staged N60 seam and the N57/N58 socket service model, on an
           # isolated unix port.
           netnative-examples-tests = netnative.examplesTests;
+          # Task N73. The live WebSocket example app over the real HTTP server and
+          # WebSocket bindings with scripted wire peers.
+          netnative-live-example-tests = netnative.liveExampleTests;
           netnative-http-client-tests = netnative.httpClientTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).

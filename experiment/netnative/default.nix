@@ -320,6 +320,15 @@
 #            UDP unicast/multicast echo with join and leave counts, bounded
 #            service calls on idle callbacks and no calls without a
 #            notification, plus mutants.
+# liveExampleTests: the N73 live WebSocket example app in examples/live on a
+#            unix port (variant zeniba-netlive, ASan and UBSan) over the real
+#            znet HTTP server and WebSocket bindings, the N65 to N71 Rust rules
+#            and the shared N72 scripted TCP transport: the self-contained page
+#            with no external http(s) reference, text and binary echoes, an
+#            ordered slow-drain burst, EAGAIN backpressure with a pending tail,
+#            reconnect, four peers plus a bounded fifth refusal, slow-reader
+#            isolation with ticks at the stall deadline, Origin and route
+#            refusals, clean stop teardown, and five example mutants.
 # timeQueryTests: firmware/net/time_query.c, the system time query (N29),
 #            with the real resolver.c and udp.c and the rules of
 #            firmware/src/net/sntp.rs through a test-only Rust shim, over
@@ -3382,6 +3391,78 @@ PYDUP
     '';
   };
 
+  # N73: test/native/live on its own unix port. The live WebSocket example
+  # app in examples/live over the real N68 HTTP server and N72 WebSocket
+  # bindings, the N65 to N71 Rust rules and the shared N72 scripted TCP
+  # transport (_zhtest), with scripted HTTP/1.1 and RFC 6455 wire peers and
+  # example mutants built in place in one stable copy.
+  liveExampleTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-live-example-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./examples/live
+        ./test/native/live
+        ./test/native/ws
+        ../../firmware/runtime/znet_http_server.c
+        ../../firmware/runtime/znet_http_server.h
+        ../../firmware/runtime/znet_ws.c
+        ../../firmware/runtime/znet_ws.h
+        ../../firmware/runtime/modznet.c
+        ../../firmware/runtime/modznet.h
+        ../../firmware/runtime/zeniba_ops.c
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_net_ops.c
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/net/net_abi.h
+        ../../firmware/src/net/abi.rs
+        ../../firmware/src/net/admission.rs
+        ../../firmware/src/net/handles.rs
+        ../../firmware/src/net/schedule.rs
+        ../../firmware/src/net/http/server_parse.rs
+        ../../firmware/src/net/http/reply.rs
+        ../../firmware/src/net/http/session.rs
+        ../../firmware/src/net/ws/digest.rs
+        ../../firmware/src/net/ws/frame.rs
+        ../../firmware/src/net/ws/output.rs
+        ../../firmware/src/net/ws/upgrade.rs
+        ../../firmware/src/net/ffi/sync.rs
+        ../../firmware/src/net/ffi/http_server.rs
+        ../../firmware/src/net/ffi/ws.rs
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.python3
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/live/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/live" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in page_fetch text_binary_echo burst_ordered_echo eagain_backpressure \
+        reconnect_after_close fifth_peer_refused slow_reader_isolation \
+        origin_route_refused clean_teardown_on_stop; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'live: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 5
+      test "$(tail -n 1 test-log)" = "live example host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # N64: the znet.request HTTP/HTTPS client binding, firmware/runtime/
   # znet_http_client.c with modznet.c (ZNET_WITH_HTTP), the N62 request
   # serializer and N63 response parser through firmware/src/net/ffi/http.rs,
@@ -3915,6 +3996,7 @@ in
     wsTests
     guestResolverTests
     examplesTests
+    liveExampleTests
     httpClientTests
     multicastTests
     mdnsPublishTests
