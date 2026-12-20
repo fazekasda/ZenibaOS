@@ -1,5 +1,8 @@
 # UDP multicast echo example (N61)
 
+Image support: none. The managed `socket` and `select` seam (N60) is in no
+built image. See [the native reference](../../../../docs/network-native-reference.md#compatibility-matrix).
+
 `main.py` is a ZenibaOS app on the managed `socket` and `select` modules
 resolved by the N60 guest seam. `blocking.py` keeps the original blocking
 multicast echo loop that this example ports.

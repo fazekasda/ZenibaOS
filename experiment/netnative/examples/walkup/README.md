@@ -1,5 +1,8 @@
 # Walk-up service (N79)
 
+Image support: none. `znet.claim_radio` is in no built image. See
+[the native reference](../../../../docs/network-native-reference.md#compatibility-matrix).
+
 `main.py` runs a walk-up hotspot for visitors. It claims the radio with
 takeover, starts an open hotspot (or a protected one when `KEY` is set), binds
 plain HTTP port 80 once the access point is up, enables the local portal when
@@ -46,26 +49,25 @@ up after the app has given up on it.
 - Link loss closes the listener and the portal. The next link up rebuilds the
   listener and enables the portal again if it was on.
 
-## Gap: Processes stop is not wired (deferred to N80)
+## Gap: Processes stop does not reach the radio
 
-A follow-up is required before this row is fully met: a shell call site that
-calls `stop()` on Processes stop, or the native `znr_owner_stopped()` hook it
-belongs beside. The row stays open until that call site is tested on the real
+Processes stop does not release this app's claim. Nothing in the built image
+calls `stop()` when the user stops the app. Apps have no teardown callback:
+they leave only by returning `_zeniba.EXIT` or raising `SystemExit`, and the
+shell's teardown (`firmware/runtime/zeniba_runtime.c`, `teardown()`) does not
+reach the radio. The radio's owner-stop hook, `znr_owner_stopped()`, has no
+production caller, and no image contains the radio.
+
+N80 (merged) listed the chain link by link, with file references, in
+[`experiment/netnative/test/native/lifecycle/README.md`](../test/native/lifecycle/README.md#gap-the-processes-stop-and-the-radio-hooks).
+The lifecycle tests prove the native side only: the stop releases the claim
+and rejoins the saved network when the hook is called. They do not prove the
 Processes path.
 
-Nothing in the built image calls `stop()` when the user stops this app from
-Processes. Apps have no teardown callback: they leave only by returning
-`_zeniba.EXIT` or raising `SystemExit`, and the shell's teardown
-(`firmware/runtime/zeniba_runtime.c`, `teardown()`) does not reach the radio.
-The native radio exposes the hook the shell would call, `znr_owner_stopped()`,
-which the header says belongs beside `zo_stop_slot()`. A grep of `firmware/`
-finds no caller of it, so today a Processes stop does not release this app's
-claim, and the access point stays up until the next owner change.
-
-The shell call-site wiring is outside this row (the shell files are not in
-scope here). It is deferred to N80, which exercises Processes stop. Until then
-the stop path is tested only by calling `stop()` directly, and the real
-Processes path is not tested.
+The shell call-site wiring is still a required follow-up and is not done. It
+needs a call site that stops this app on Processes stop, and the radio in an
+image. Until both exist, the row stays open, and the stop path is tested only
+by calling `stop()` directly.
 
 ## Run
 
