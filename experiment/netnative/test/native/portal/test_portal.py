@@ -28,6 +28,9 @@ S_LAST_SEQ, S_AP_QUERIES = 10, 11
 AP_ADDRESS = 0x0104a8c0
 DNS_BYTES = b"\xc0\xa8\x04\x01"
 
+# ZN_STATUS_* values returned by the portal DNS service.
+ZN_WOULD_BLOCK, ZN_INVALID, ZN_STALE, ZN_BUSY, ZN_IO = -1, -2, -3, -4, -7
+
 CASE = ["start"]
 LOCATION = b"http://192.168.4.1/portal"
 REDIRECT = (b"HTTP/1.1 302 Found\r\nLocation: " + LOCATION +
@@ -174,6 +177,31 @@ def make_portal(path="/portal"):
     srv = owner.run(lambda: znet.http_listen(port=80, clients=4))
     owner.run(lambda: srv.portal(path))
     return owner, srv, seen
+
+
+def make_server():
+    fresh()
+    seen = []
+
+    def on(e):
+        if e.kind == znet.REQUEST:
+            req = e.value
+            seen.append((req.method, req.path))
+            req.reply(200, b"APP:" + req.path.encode(), content_type="text/plain")
+
+    owner = Owner().start(on)
+    zt.ap(True, 0, 1)
+    srv = owner.run(lambda: znet.http_listen(port=80, clients=4))
+    return owner, srv, seen
+
+
+def assert_probes_disarmed(owner, seen, what):
+    before = pstats()[P_REDIRECTS]
+    out = exchange(owner, "GET", "/generate_204", "connectivitycheck.gstatic.com")
+    check(out.startswith(b"HTTP/1.1 200 OK\r\n") and out.endswith(b"APP:/generate_204"),
+          what + ": probe reaches the app, not a redirect")
+    eq(pstats()[P_REDIRECTS], before, what + ": no probe redirect")
+    eq(seen[-1], ("GET", "/generate_204"), what + ": app saw the probe")
 
 
 # ---- cases ---------------------------------------------------------------
@@ -376,6 +404,7 @@ def case_teardown_on_each_trigger():
     owner.run(lambda: srv.portal(None))
     assert_released("portal(None)")
     check(pstats()[P_TEARDOWNS] >= 1, "teardown counted")
+    eq(pstats()[P_SERVER_CLOSE], 0, "explicit disable is not a server close")
     srv.close()
     zt.step()
 
@@ -462,11 +491,122 @@ def case_arguments_and_ownership():
     raises_errno(EBADF, owner.run, lambda: srv.portal("/portal"))
 
 
+def case_rollback_every_step():
+    # Port 80 conflict: no earlier step to release.
+    owner, srv, seen = make_server()
+    zt.fault(1, True)
+    raises_errno(EADDRINUSE, owner.run, lambda: srv.portal("/portal"))
+    zt.fault(1, False)
+    assert_released("port conflict")
+    assert_probes_disarmed(owner, seen, "port conflict")
+    t = svc()
+    eq((t[S_PORT_ACQ], t[S_DNS_OPEN], t[S_DHCP_CALLS]), (1, 0, 0), "port conflict made no later call")
+    eq(pstats()[P_ROLLBACKS], 1, "port conflict rollback counted")
+    eq(pstats()[P_ENABLES], 0, "port conflict did not enable")
+    srv.close()
+    zt.step()
+
+    # Every DNS open failure class releases port 80 before DHCP is touched.
+    dns_failures = [
+        (ZN_BUSY, EADDRINUSE, "DNS BUSY"),
+        (ZN_WOULD_BLOCK, EADDRINUSE, "DNS WOULD_BLOCK"),
+        (ZN_INVALID, EINVAL, "DNS INVALID"),
+        (ZN_STALE, EIO, "DNS STALE"),
+        (ZN_IO, EIO, "DNS IO"),
+    ]
+    for status, errno_code, label in dns_failures:
+        owner, srv, seen = make_server()
+        zt.dns_fault(status)
+        raises_errno(errno_code, owner.run, lambda: srv.portal("/portal"))
+        zt.dns_fault(0)
+        t = svc()
+        check(t[S_PORT_ACQ] == 1 and t[S_PORT_REL] == 1, label + ": port acquired then released")
+        check(t[S_DNS_OPEN] == 1, label + ": DNS open attempted")
+        eq(t[S_DHCP_CALLS], 0, label + ": DHCP not reached")
+        assert_released(label)
+        assert_probes_disarmed(owner, seen, label)
+        eq(pstats()[P_ROLLBACKS], 1, label + ": rollback counted")
+        eq(pstats()[P_ENABLES], 0, label + ": did not enable")
+        srv.close()
+        zt.step()
+
+    # DHCP failure releases DNS and port 80.
+    owner, srv, seen = make_server()
+    zt.fault(3, True)
+    raises_errno(EIO, owner.run, lambda: srv.portal("/portal"))
+    zt.fault(3, False)
+    t = svc()
+    check(t[S_PORT_ACQ] == 1 and t[S_PORT_REL] == 1, "DHCP failure released port")
+    check(t[S_DNS_OPEN] == 1 and t[S_DNS_CLOSE] == 1, "DHCP failure closed DNS")
+    eq(t[S_DHCP_CALLS], 1, "DHCP on attempted once")
+    assert_released("DHCP failure")
+    assert_probes_disarmed(owner, seen, "DHCP failure")
+    eq(pstats()[P_ROLLBACKS], 1, "DHCP failure rollback counted")
+    srv.close()
+    zt.step()
+
+    # Probe configure failure releases DHCP DNS, DNS and port 80.
+    owner, srv, seen = make_server()
+    zt.fail_configure(-1)
+    raises_errno(EINVAL, owner.run, lambda: srv.portal("/portal"))
+    t = svc()
+    check(t[S_PORT_ACQ] == 1 and t[S_PORT_REL] == 1, "configure failure released port")
+    check(t[S_DNS_OPEN] == 1 and t[S_DNS_CLOSE] == 1, "configure failure closed DNS")
+    eq(t[S_DHCP_CALLS], 2, "configure failure turned DHCP DNS on then off")
+    assert_released("probe configure failure")
+    assert_probes_disarmed(owner, seen, "probe configure failure")
+    eq(pstats()[P_ROLLBACKS], 1, "configure failure rollback counted")
+    eq(pstats()[P_ENABLES], 0, "configure failure did not enable")
+    srv.close()
+    zt.step()
+
+
+def case_epoch_change_before_dns_open():
+    owner, srv, seen = make_server()
+    zt.epoch_on_port(8)
+    raises_errno(EIO, owner.run, lambda: srv.portal("/portal"))
+    assert_released("epoch change before DNS open")
+    assert_probes_disarmed(owner, seen, "epoch change before DNS open")
+    t = svc()
+    check(t[S_PORT_ACQ] == 1 and t[S_PORT_REL] == 1, "epoch change released port")
+    eq(t[S_DNS_EN], False, "stale DNS identity was refused")
+    eq(t[S_DHCP_CALLS], 0, "epoch change never reached DHCP")
+    eq(pstats()[P_ROLLBACKS], 1, "epoch change rollback counted")
+    eq(pstats()[P_ENABLES], 0, "epoch change did not enable")
+
+    # The rolled-back port is free and enable succeeds in the current epoch.
+    owner.run(lambda: srv.portal("/portal"))
+    check(svc()[S_PORT_HELD] and svc()[S_DNS_EN], "enable succeeds in the current epoch")
+    owner.run(lambda: srv.portal(None))
+    assert_released("disable after epoch re-enable")
+    srv.close()
+    zt.step()
+
+
+def case_finaliser_teardown():
+    owner, srv, seen = make_server()
+    owner.run(lambda: srv.portal("/portal"))
+    t = svc()
+    check(t[S_PORT_HELD] and t[S_DNS_EN] and t[S_DHCP_DNS], "portal active before drop")
+
+    # Drop the wrapper only: Server.__del__ must run the finaliser teardown
+    # (including its own znpt_step) without a close() or a later core step.
+    srv = None
+    gc.collect()
+    gc.collect()
+    assert_released("server finaliser")
+    eq(pstats()[P_SERVER_CLOSE], 1, "server finaliser trigger counted")
+    eq(pstats()[P_TEARDOWNS], 1, "server finaliser teardown counted")
+
+
 CASES = [
     case_enable_and_rollback,
+    case_rollback_every_step,
+    case_epoch_change_before_dns_open,
     case_probes_fixed_local_url,
     case_dhcp_dns_lifecycle,
     case_teardown_on_each_trigger,
+    case_finaliser_teardown,
     case_arguments_and_ownership,
 ]
 

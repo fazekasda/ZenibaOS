@@ -31,7 +31,7 @@ uint32_t znx_portal_active(void);
 int32_t znx_portal_classify(const uint8_t *method, uint32_t method_len, const uint8_t *path,
                             uint32_t path_len, const uint8_t *host, uint32_t host_len,
                             uint8_t *out, uint32_t cap);
-uint32_t znx_portal_rollback(uint32_t done, uint32_t failed);
+znp_steps_t znx_portal_rollback(znp_steps_t done, znp_steps_t failed_step);
 uint32_t znx_portal_should_teardown(uint32_t trigger, uint32_t mode, uint32_t phase,
                                     uint32_t current_epoch, uint32_t portal_epoch);
 void znx_portal_reset(void);
@@ -49,7 +49,7 @@ typedef struct {
     uint8_t owner_slot;
     uint32_t owner_generation;
     uint32_t portal_epoch;
-    uint32_t applied;
+    znp_steps_t applied;
     znp_ap_t ap;
     zn_identity_t identity;
 } portal_t;
@@ -59,10 +59,18 @@ static void *service_ctx;
 static portal_t P;
 static uint32_t next_identity_sequence;
 static znp_stats_t stats;
+#ifdef ZNHT_TEST
+static znp_error_t test_configure_failure;
+void znpt_test_fail_configure(znp_error_t code) {
+    uint32_t s = zno_port_lock();
+    test_configure_failure = code;
+    zno_port_unlock(s);
+}
+#endif
 
 // Teardown payload handed from the port-lock section to znpt_step().
 typedef struct {
-    uint32_t applied;
+    znp_steps_t applied;
     uint32_t address;
 } teardown_t;
 
@@ -74,7 +82,7 @@ static uint32_t new_sequence(void) {
     return next_identity_sequence;
 }
 
-static void release_steps(uint32_t steps) {
+static void release_steps(znp_steps_t steps) {
     if (service == NULL) {
         return;
     }
@@ -194,7 +202,7 @@ static mp_obj_t znpt_server_portal(size_t n_args, const mp_obj_t *pos_args, mp_m
         uint32_t s = zno_port_lock();
         if (P.active && P.server_slot == info.server_slot &&
             P.server_generation == info.server_generation) {
-            pending_teardown_locked(ZNP_TRIGGER_SERVER_CLOSE);
+            pending_teardown_locked(ZNP_TRIGGER_DISABLE);
         }
         zno_port_unlock(s);
         znpt_step();
@@ -272,48 +280,78 @@ static mp_obj_t znpt_server_portal(size_t n_args, const mp_obj_t *pos_args, mp_m
     P.identity = identity;
     zno_port_unlock(s);
 
-    uint32_t done = 0;
-    int32_t failure = 0;
+    znp_steps_t done = ZNP_STEP_NONE;
+    znp_error_t failure = 0;
+    znp_steps_t failed_step = ZNP_STEP_NONE;
 
     // 1. Reserve the local HTTP endpoint (system conflict check).
     int port_rc = svc->port_acquire(svc_ctx, 80);
     if (port_rc != 0) {
         failure = ZNP_E_CONFLICT;
+        failed_step = ZNP_STEP_PORT80;
     } else {
         done |= ZNP_STEP_PORT80;
-        // 2. Reserve UDP 53 and start the AP-only portal DNS responder.
-        int dns_rc = svc->dns_open(svc_ctx, &identity, ap.interface_epoch, ap.address, ap.active);
-        int32_t mapped = map_dns_status(dns_rc);
-        if (mapped != 0) {
-            failure = mapped;
+        // 2. Re-query the live AP state: the identity keeps the epoch captured
+        // at enable time, while DNS open checks it against the current epoch.
+        znp_ap_t current;
+        memset(&current, 0, sizeof(current));
+        int current_rc = svc->ap_query(svc_ctx, info.slot, info.owner_generation, &current);
+        if (current_rc != 0) {
+            failure = current_rc < 0 ? (znp_error_t)current_rc : ZNP_E_IO;
+            failed_step = ZNP_STEP_DNS;
+        } else if (!current.active) {
+            failure = ZNP_E_NO_AP;
+            failed_step = ZNP_STEP_DNS;
         } else {
-            done |= ZNP_STEP_DNS;
-            // 3. Switch DHCP to advertise the AP address as DNS.
-            int dhcp_rc = svc->dhcp_dns(svc_ctx, true, ap.address);
-            if (dhcp_rc != 0) {
-                failure = ZNP_E_IO;
+            // 3. Reserve UDP 53 and start the AP-only portal DNS responder.
+            int dns_rc = svc->dns_open(svc_ctx, &identity, current.interface_epoch, ap.address,
+                                       current.active);
+            int32_t mapped = map_dns_status(dns_rc);
+            if (mapped != 0) {
+                failure = (znp_error_t)mapped;
+                failed_step = ZNP_STEP_DNS;
             } else {
-                done |= ZNP_STEP_DHCP;
-                // 4. Arm probe interception for this server.
-                int32_t cfg = znx_portal_configure(path, (uint32_t)path_len);
-                if (cfg != 0) {
-                    failure = cfg;
+                done |= ZNP_STEP_DNS;
+                // 4. Switch DHCP to advertise the AP address as DNS.
+                int dhcp_rc = svc->dhcp_dns(svc_ctx, true, ap.address);
+                if (dhcp_rc != 0) {
+                    failure = ZNP_E_IO;
+                    failed_step = ZNP_STEP_DHCP;
                 } else {
-                    done |= ZNP_STEP_PROBES;
+                    done |= ZNP_STEP_DHCP;
+                    // 5. Arm probe interception for this server.
+                    int32_t cfg;
+#ifdef ZNHT_TEST
+                    s = zno_port_lock();
+                    cfg = test_configure_failure;
+                    test_configure_failure = 0;
+                    zno_port_unlock(s);
+                    if (cfg == 0) {
+                        cfg = znx_portal_configure(path, (uint32_t)path_len);
+                    }
+#else
+                    cfg = znx_portal_configure(path, (uint32_t)path_len);
+#endif
+                    if (cfg != 0) {
+                        failure = (znp_error_t)cfg;
+                        failed_step = ZNP_STEP_PROBES;
+                    } else {
+                        done |= ZNP_STEP_PROBES;
+                    }
                 }
             }
         }
     }
 
     if (failure != 0) {
-        uint32_t undo = znx_portal_rollback(done, (uint32_t)failure);
+        znp_steps_t undo = znx_portal_rollback(done, failed_step);
         if (done & ZNP_STEP_PROBES) {
             znx_portal_disable();
         }
         release_steps(undo);
         s = zno_port_lock();
         P.enabling = false;
-        P.applied = 0;
+        P.applied = ZNP_STEP_NONE;
         stats.rollbacks++;
         zno_port_unlock(s);
         raise_portal(failure);
@@ -363,7 +401,7 @@ void znpt_step(void) {
         td.applied = P.applied;
         td.address = P.ap.address;
         P.pending = false;
-        P.applied = 0;
+        P.applied = ZNP_STEP_NONE;
         have = true;
     }
     zno_port_unlock(s);
@@ -431,7 +469,10 @@ void znpt_reset(void) {
     P.tearing = false;
     P.enabling = false;
     P.pending = false;
-    P.applied = 0;
+    P.applied = ZNP_STEP_NONE;
+#ifdef ZNHT_TEST
+    test_configure_failure = 0;
+#endif
     memset(&stats, 0, sizeof(stats));
     zno_port_unlock(s);
     znx_portal_reset();

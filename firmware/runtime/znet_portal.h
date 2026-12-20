@@ -56,8 +56,9 @@
 //       endpoint; returns 0 or ZNP_E_CONFLICT) and releases it. Only port 80
 //       is ever passed; port 443 is never acquired.
 //   dns_open(ctx, identity, interface_epoch, address, ap_active)
-//       Starts the N77 responder (`zn_portal_dns_enable` with the identity,
-//       the explicit current epoch, the AP address and ap_active) and returns
+//       Starts the N77 responder (`zn_portal_dns_enable` with the identity
+//       captured at enable time, the live current interface epoch queried
+//       from the service, the AP address and ap_active) and returns
 //       ZN_STATUS_OK or a negative status.
 //   dns_close(ctx)
 //       Stops the N77 responder and drops queued queries.
@@ -89,26 +90,33 @@
 #include "znet_http_server.h"
 
 // Enable transaction result codes. They match firmware/src/net/portal.rs.
-#define ZNP_E_INVAL     (-1)
-#define ZNP_E_STATE     (-2)
-#define ZNP_E_CLOSED    (-3)
-#define ZNP_E_OWNER     (-4)
-#define ZNP_E_NO_SERVICE (-5)
-#define ZNP_E_NO_AP     (-6)
-#define ZNP_E_CONFLICT  (-7)
-#define ZNP_E_IO        (-8)
+// Errors and step masks are distinct types: an error code is negative and
+// must never be passed to the rollback plan as a step bit.
+typedef int32_t znp_error_t;
+#define ZNP_E_INVAL      ((znp_error_t)-1)
+#define ZNP_E_STATE      ((znp_error_t)-2)
+#define ZNP_E_CLOSED     ((znp_error_t)-3)
+#define ZNP_E_OWNER      ((znp_error_t)-4)
+#define ZNP_E_NO_SERVICE ((znp_error_t)-5)
+#define ZNP_E_NO_AP      ((znp_error_t)-6)
+#define ZNP_E_CONFLICT   ((znp_error_t)-7)
+#define ZNP_E_IO         ((znp_error_t)-8)
 
-// Completed enable steps, as the Rust rollback plan uses them.
-#define ZNP_STEP_PORT80 1u
-#define ZNP_STEP_DNS    2u
-#define ZNP_STEP_DHCP   4u
-#define ZNP_STEP_PROBES 8u
+// Completed enable steps, as the Rust rollback plan uses them. The failed
+// step bit is passed separately from `done`; ZNP_STEP_NONE is 0.
+typedef uint32_t znp_steps_t;
+#define ZNP_STEP_NONE   ((znp_steps_t)0u)
+#define ZNP_STEP_PORT80 ((znp_steps_t)1u)
+#define ZNP_STEP_DNS    ((znp_steps_t)2u)
+#define ZNP_STEP_DHCP   ((znp_steps_t)4u)
+#define ZNP_STEP_PROBES ((znp_steps_t)8u)
 
 // Teardown triggers.
 #define ZNP_TRIGGER_SERVER_CLOSE 1u
 #define ZNP_TRIGGER_OWNER_STOP   2u
 #define ZNP_TRIGGER_LINK_CHANGE  3u
 #define ZNP_TRIGGER_RESET        4u
+#define ZNP_TRIGGER_DISABLE      5u
 
 typedef struct {
     bool active;
@@ -168,5 +176,11 @@ void znpt_step(void);
 
 // Guest method object for Server.portal().
 extern const mp_obj_fun_builtin_var_t znpt_server_portal_obj;
+
+#ifdef ZNHT_TEST
+// Test-only fault injection: makes the next enable transaction's probe
+// configure step return `code` (0 clears the fault).
+void znpt_test_fail_configure(znp_error_t code);
+#endif
 
 #endif // ZENIBA_ZNET_PORTAL_H

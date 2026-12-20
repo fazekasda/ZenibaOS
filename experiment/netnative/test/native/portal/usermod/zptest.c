@@ -323,7 +323,9 @@ typedef struct {
     uint32_t epoch, vm_epoch, pgen;
     uint16_t index;
     uint8_t pslot;
-    bool port_fail, dns_fail, dhcp_fail, dns_close_fail, dhcp_off_fail;
+    bool port_fail, dhcp_fail, dns_close_fail, dhcp_off_fail;
+    int32_t dns_fail_code;
+    uint32_t epoch_after_port;
     bool port_held;
     uint16_t held_port;
     bool dns_enabled;
@@ -388,6 +390,10 @@ static int s_port_acquire(void *ctx, uint16_t port) {
     }
     svc.port_held = true;
     svc.held_port = port;
+    if (svc.epoch_after_port != 0) {
+        svc.epoch = svc.epoch_after_port;
+        svc.epoch_after_port = 0;
+    }
     return 0;
 }
 
@@ -405,14 +411,13 @@ static int s_dns_open(void *ctx, const zn_identity_t *id, uint32_t interface_epo
                       bool ap_active) {
     (void)ctx;
     svc.dns_opens++;
-    if (svc.dns_fail) {
-        return ZN_STATUS_IO;
+    if (svc.dns_fail_code != 0) {
+        return svc.dns_fail_code;
     }
     if (!svc.ap_active || !ap_active) {
         return ZN_STATUS_WOULD_BLOCK;
     }
-    if (id == NULL || id->reserved != 0 || id->interface_epoch != interface_epoch ||
-        interface_epoch != svc.epoch) {
+    if (id == NULL || id->reserved != 0 || id->interface_epoch != interface_epoch) {
         return ZN_STATUS_STALE;
     }
     if (svc.dns_enabled) {
@@ -481,7 +486,7 @@ static mp_obj_t zhp_fault(mp_obj_t kind_in, mp_obj_t on_in) {
     bool on = mp_obj_is_true(on_in);
     switch (kind) {
         case 1: svc.port_fail = on; break;
-        case 2: svc.dns_fail = on; break;
+        case 2: svc.dns_fail_code = on ? ZN_STATUS_IO : 0; break;
         case 3: svc.dhcp_fail = on; break;
         case 4: svc.dns_close_fail = on; break;
         case 5: svc.dhcp_off_fail = on; break;
@@ -490,6 +495,31 @@ static mp_obj_t zhp_fault(mp_obj_t kind_in, mp_obj_t on_in) {
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(zhp_fault_obj, zhp_fault);
+
+// Inject an exact negative ZN_STATUS_* code from dns_open (0 clears it).
+static mp_obj_t zhp_dns_fault(mp_obj_t code_in) {
+    svc.dns_fail_code = (int32_t)mp_obj_get_int(code_in);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zhp_dns_fault_obj, zhp_dns_fault);
+
+// Change the service interface epoch on the next successful port_acquire.
+static mp_obj_t zhp_epoch_on_port(mp_obj_t epoch_in) {
+    svc.epoch_after_port = u32(epoch_in);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zhp_epoch_on_port_obj, zhp_epoch_on_port);
+
+// Test-only: make the next enable transaction's configure step fail.
+static mp_obj_t zhp_fail_configure(mp_obj_t code_in) {
+#ifdef ZNHT_TEST
+    znpt_test_fail_configure((znp_error_t)mp_obj_get_int(code_in));
+#else
+    (void)code_in;
+#endif
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zhp_fail_configure_obj, zhp_fail_configure);
 
 // DNS query from netif 1 (AP) or 2 (station): the AP address only while the
 // real portal DNS state is enabled on the AP netif in the current epoch.
@@ -952,6 +982,9 @@ static const mp_rom_map_elem_t zh_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_ap), MP_ROM_PTR(&zhp_ap_obj) },
     { MP_ROM_QSTR(MP_QSTR_epoch), MP_ROM_PTR(&zhp_epoch_obj) },
     { MP_ROM_QSTR(MP_QSTR_fault), MP_ROM_PTR(&zhp_fault_obj) },
+    { MP_ROM_QSTR(MP_QSTR_dns_fault), MP_ROM_PTR(&zhp_dns_fault_obj) },
+    { MP_ROM_QSTR(MP_QSTR_epoch_on_port), MP_ROM_PTR(&zhp_epoch_on_port_obj) },
+    { MP_ROM_QSTR(MP_QSTR_fail_configure), MP_ROM_PTR(&zhp_fail_configure_obj) },
     { MP_ROM_QSTR(MP_QSTR_dns_query), MP_ROM_PTR(&zhp_dns_query_obj) },
     { MP_ROM_QSTR(MP_QSTR_dhcp_offer), MP_ROM_PTR(&zhp_dhcp_offer_obj) },
     { MP_ROM_QSTR(MP_QSTR_dhcp_request), MP_ROM_PTR(&zhp_dhcp_request_obj) },

@@ -172,12 +172,21 @@ pub fn check_enable(
     Ok(())
 }
 
-/// The steps completed before `failed` that the enable transaction must undo.
-/// The failed step itself was not applied. The C binding releases the bits in
+/// The steps completed before `failed_step` that the enable transaction must
+/// undo. `failed_step` is one `STEP_*` bit (or 0), never an `E_*` error code;
+/// the failed step itself was not applied. The C binding releases the bits in
 /// reverse order (DHCP, DNS, port 80).
-pub fn rollback_plan(done: u32, failed: u32) -> u32 {
+pub fn rollback_plan(done: u32, failed_step: u32) -> u32 {
+    debug_assert!(
+        failed_step == 0
+            || failed_step == STEP_PORT80
+            || failed_step == STEP_DNS
+            || failed_step == STEP_DHCP
+            || failed_step == STEP_PROBES,
+        "rollback failed_step must be a step bit or 0"
+    );
     let committed = STEP_PORT80 | STEP_DNS | STEP_DHCP;
-    done & committed & !failed
+    done & committed & !failed_step
 }
 
 /// Whether an active portal must tear down for a trigger. `mode` and `phase`
@@ -386,6 +395,7 @@ mod tests {
     fn rollback_plan_covers_completed_steps_only() {
         assert_eq!(rollback_plan(0, STEP_PORT80), 0);
         assert_eq!(rollback_plan(STEP_PORT80, STEP_DNS), STEP_PORT80);
+        assert_eq!(rollback_plan(STEP_PORT80, 0), STEP_PORT80);
         assert_eq!(
             rollback_plan(STEP_PORT80 | STEP_DNS, STEP_DHCP),
             STEP_PORT80 | STEP_DNS

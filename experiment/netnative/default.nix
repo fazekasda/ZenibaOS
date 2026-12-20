@@ -3048,8 +3048,9 @@ PYDUP
       cat test-log
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
-      for c in enable_and_rollback probes_fixed_local_url dhcp_dns_lifecycle \
-        teardown_on_each_trigger arguments_and_ownership; do
+      for c in enable_and_rollback rollback_every_step epoch_change_before_dns_open \
+        probes_fixed_local_url dhcp_dns_lifecycle teardown_on_each_trigger \
+        finaliser_teardown arguments_and_ownership; do
         grep -qx "case_$c: ok" test-log
       done
       grep -qx 'ok   unix port built' test-log
@@ -3059,7 +3060,7 @@ PYDUP
       grep -qx 'portal net host tests: ok' test-log
       grep -qx 'ok   native portal net build sanitized (status 0)' test-log
       grep -qx 'ok   native portal net build plain (status 0)' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 17
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 20
     '';
     installPhase = ''
       mkdir "$out"

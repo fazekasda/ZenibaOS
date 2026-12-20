@@ -123,11 +123,12 @@ pub unsafe extern "C" fn znx_portal_classify(
     })
 }
 
-/// The steps to undo after `failed` failed given `done` completed. Returns a
-/// bit mask of `ZNP_STEP_*` values.
+/// The steps to undo after `failed_step` failed given `done` completed. Both
+/// arguments are bit masks of `ZNP_STEP_*` values (never an error code).
+/// Returns a bit mask of `ZNP_STEP_*` values.
 #[unsafe(no_mangle)]
-pub extern "C" fn znx_portal_rollback(done: u32, failed: u32) -> u32 {
-    portal::rollback_plan(done, failed)
+pub extern "C" fn znx_portal_rollback(done: u32, failed_step: u32) -> u32 {
+    portal::rollback_plan(done, failed_step)
 }
 
 /// Whether an active portal must tear down for a trigger. Returns 1 or 0.

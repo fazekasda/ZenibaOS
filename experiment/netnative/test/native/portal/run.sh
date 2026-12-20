@@ -35,7 +35,14 @@ mutants=(
   # Failed enable does not roll back the completed steps.
   'znet_portal.c|enable_and_rollback|s/        release_steps\(undo\);/        (void)undo;/'
   # The rollback plan is ignored, so a failed DNS open leaks port 80.
-  'znet_portal.c|enable_and_rollback|s/        uint32_t undo = znx_portal_rollback\(done, \(uint32_t\)failure\);/        uint32_t undo = 0;/'
+  'znet_portal.c|enable_and_rollback|s/        znp_steps_t undo = znx_portal_rollback\(done, failed_step\);/        znp_steps_t undo = 0;\n        (void)failed_step;/'
+  # The error code is passed as the failed step mask; only IO happens to
+  # leave all completed bits set, so BUSY/INVALID leak port 80.
+  'znet_portal.c|rollback_every_step|s/znx_portal_rollback\(done, failed_step\);/znx_portal_rollback(done, (znp_steps_t)failure);\n        (void)failed_step;/'
+  # DNS open receives the captured epoch instead of the live current epoch.
+  'znet_portal.c|epoch_change_before_dns_open|s/current\.interface_epoch, ap\.address/ap.interface_epoch, ap.address/'
+  # The server finaliser drops its own portal teardown step.
+  'znet_http_server.c|finaliser_teardown|s/    server_close_locked\(self, false, NULL\);\n    unlock_state\(s\);\n#ifdef ZNET_WITH_PORTAL\n    znpt_step\(\);\n#endif/    server_close_locked(self, false, NULL);\n    unlock_state(s);/'
   # The portal acquires TLS port 443 instead of plain HTTP port 80.
   'znet_portal.c|enable_and_rollback|s/    int port_rc = svc->port_acquire\(svc_ctx, 80\);/    int port_rc = svc->port_acquire(svc_ctx, 443);/'
   # A conflicting port 80 is ignored and the transaction continues.
