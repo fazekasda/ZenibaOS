@@ -78,6 +78,17 @@ static size_t host_len(const char *s) {
 
 static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 
+// DNS-SD labels and names compare ASCII case-insensitively.
+static int str_ieq(const char *a, const char *b) {
+    while (*a != '\0' && *b != '\0') {
+        if (lower((unsigned char)*a) != lower((unsigned char)*b))
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
 static int key_equal(const uint8_t *a, size_t al, const uint8_t *b, size_t bl) {
     if (al != bl)
         return 0;
@@ -187,7 +198,7 @@ static int find_entry(const zn_mdns_browse_slot_t *b, const char *instance) {
     for (uint8_t i = 0; i < ZN_MDNS_BROWSE_ENTRIES; i++) {
         if (!b->entries[i].used)
             return -1;
-        if (strcmp(b->entries[i].instance, instance) == 0)
+        if (str_ieq(b->entries[i].instance, instance))
             return (int)i;
     }
     return -1;
@@ -350,6 +361,7 @@ static void invalidate_slot(zn_mdns_browse_t *t, zn_mdns_browse_slot_t *b, uint3
     zn_identity_t owner = b->owner;
     clear_slot_requests(b);
     clear_slot(b);
+    b->table = t;
     t->stats.invalidated++;
     signal_id(t, &owner, flags);
 }
@@ -452,12 +464,12 @@ static int domain_from_answer(const struct mdns_answer *answer,
 
 static int domain_is_service(char labels[DOMAIN_LABELS_MAX][DOMAIN_LABEL_MAX], int n,
                              const zn_mdns_browse_slot_t *b) {
-    return n == 4 && strcmp(labels[1], b->type) == 0 && strcmp(labels[2], "_tcp") == 0 &&
-           strcmp(labels[3], "local") == 0;
+    return n == 4 && str_ieq(labels[1], b->type) && str_ieq(labels[2], "_tcp") &&
+           str_ieq(labels[3], "local");
 }
 
 static int domain_is_host(char labels[DOMAIN_LABELS_MAX][DOMAIN_LABEL_MAX], int n) {
-    return n == 2 && strcmp(labels[1], "local") == 0;
+    return n == 2 && str_ieq(labels[1], "local");
 }
 
 // ---- answer handlers -----------------------------------------------------
@@ -468,6 +480,10 @@ static void handle_ptr(zn_mdns_browse_t *t, zn_mdns_browse_slot_t *b,
     char labels[DOMAIN_LABELS_MAX][DOMAIN_LABEL_MAX];
     if (varlen <= 0 || varpart == NULL)
         return;
+    if (varlen > 256) {
+        t->stats.malformed++;
+        return;
+    }
     int n = domain_labels((const uint8_t *)varpart, (size_t)varlen, labels);
     if (n < 0 || !domain_is_service(labels, n, b) ||
         instance_len(labels[0], ZN_MDNS_BROWSE_NAME_MAX) == 0) {
@@ -526,7 +542,7 @@ static void handle_srv(zn_mdns_browse_t *t, zn_mdns_browse_slot_t *b,
         drop_srv(t, b, e, 1);
         return;
     }
-    if (varpart == NULL || varlen < 6) {
+    if (varpart == NULL || varlen < 6 || varlen > 6 + 256) {
         t->stats.malformed++;
         return;
     }
@@ -541,7 +557,7 @@ static void handle_srv(zn_mdns_browse_t *t, zn_mdns_browse_slot_t *b,
         t->stats.malformed++;
         return;
     }
-    int host_changed = !e->has_srv || strcmp(e->host, hlabels[0]) != 0;
+    int host_changed = !e->has_srv || !str_ieq(e->host, hlabels[0]);
     int changed = host_changed || e->port != port;
     if (host_changed) {
         stop_req(&e->a_req);
@@ -618,7 +634,7 @@ static void handle_a(zn_mdns_browse_t *t, zn_mdns_browse_slot_t *b,
         zn_mdns_browse_entry_t *e = &b->entries[i];
         if (!e->used)
             break;
-        if (!e->has_srv || strcmp(e->host, labels[0]) != 0)
+        if (!e->has_srv || !str_ieq(e->host, labels[0]))
             continue;
         any = 1;
         if (answer->ttl == 0) {

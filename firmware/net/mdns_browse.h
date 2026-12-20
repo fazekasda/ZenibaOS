@@ -45,8 +45,9 @@
 //                interface epoch, zn_mdns_browse_reset() those of an older VM
 //                epoch. A changed or removed netif IPv4 address invalidates
 //                every browse on that netif (checked on each entry point and
-//                by the timer). Invalidation stops searches, clears results
-//                and signals INVALIDATED.
+//                by the timer). Interface and address invalidation stops
+//                searches, clears results and signals INVALIDATED; VM reset
+//                stops searches and clears results without a signal.
 //   results      zn_mdns_browse_snapshot() copies the bounded table and its
 //                sequence number; zn_mdns_browse_info() and
 //                zn_mdns_browse_get() are the count/index iteration form.
@@ -208,7 +209,8 @@ zn_status_t zn_mdns_browse_cancel(zn_mdns_browse_t *t, const zn_identity_t *id);
 // netif address changed or disappeared. Returns how many it removed.
 uint32_t zn_mdns_browse_interface(zn_mdns_browse_t *t, uint32_t interface_epoch);
 
-// Invalidates every browse of an older VM epoch. Returns how many.
+// Invalidates every browse of an older VM epoch, stopping its searches and
+// clearing its results without signalling. Returns how many.
 uint32_t zn_mdns_browse_reset(zn_mdns_browse_t *t, uint32_t vm_epoch);
 
 // Copies the bounded result table of id. STALE when id has no browse.

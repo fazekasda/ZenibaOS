@@ -2192,8 +2192,8 @@ PYDUP
         for b in sanitized plain; do
           grep -qx "ok   build $b (status 0)" test-log
         done
-        test "$(grep -c '^ok   mutant [0-9]* ' test-log)" -eq 40
-        test "$(grep -c '^ok   [a-z]' test-log | tr -d ' ')" -eq 54
+        test "$(grep -c '^ok   mutant [0-9]* ' test-log)" -eq 50
+        test "$(grep -c '^ok   [a-z]' test-log | tr -d ' ')" -eq 71
         grep -qx 'ok   a browse collects PTR, SRV, TXT and A from one packet' test-log
         grep -qx 'ok   repeated answers update in place and only changed data bumps the sequence' test-log
         grep -qx 'ok   a 63-byte TXT item is accepted and 64 is rejected' test-log
@@ -2204,6 +2204,16 @@ PYDUP
         grep -qx 'ok   interface epoch and address changes invalidate every result' test-log
         grep -qx 'ok   owner cancel, VM reset and re-registration clean up' test-log
         grep -qx 'ok   concurrent browses keep separate results and respect the limit' test-log
+        grep -qx 'ok   DNS-SD names match without regard to case' test-log
+        grep -qx 'ok   a compression loop in a PTR rdata name is ignored' test-log
+        grep -qx 'ok   a compression pointer outside the packet is ignored' test-log
+        grep -qx 'ok   a DNS-SD label longer than 63 bytes is ignored' test-log
+        grep -qx 'ok   a DNS-SD name longer than 255 bytes is ignored' test-log
+        grep -qx 'ok   a truncated mDNS header is ignored' test-log
+        grep -qx 'ok   header counts larger than the packet are ignored' test-log
+        grep -qx 'ok   PTR and SRV records whose rd_length runs past the packet end are rejected' test-log
+        grep -qx 'ok   A and TXT records whose rd_length runs past the packet end are rejected' test-log
+        grep -qx 'ok   an SRV record shorter than 6 bytes with a bad name is ignored' test-log
         grep -qx 'ok   arm compile' test-log
         grep -qx 'mdns browse host tests: ok' test-log
         if grep -Eiq '\b(mdns_resp_init|udp_new|udp_bind|udp_recv|igmp_[a-z]+|profile|ipc|settings|wearer|netcfg)\b' \

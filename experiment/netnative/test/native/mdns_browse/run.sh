@@ -11,9 +11,11 @@
 # AddressSanitizer and UndefinedBehaviorSanitizer and optimised without them,
 # and runs both. The lwIP options are this directory's include/, which adds
 # IGMP, mDNS and the raised search request table to the N07 options. Then
-# plants each mutant below into a copy of mdns_browse.c and requires the
-# named case to fail it, or a sanitizer or lwIP assertion to stop it. Last,
-# compiles the file for the Cortex-M33 if arm-none-eabi-gcc is on PATH.
+# plants each mutant below into a copy of mdns_browse.c or the patched lwIP
+# source and requires the named case to fail it, or a sanitizer or lwIP
+# assertion to stop it. A mutant entry can name an optional case filter so
+# a malformed-packet mutant is observed by its own named case. Last, compiles
+# the file for the Cortex-M33 if arm-none-eabi-gcc is on PATH.
 # Writes only below the work directory.
 set -euo pipefail
 
@@ -50,7 +52,7 @@ mutants=(
   "repeated answers update in place and only changed data bumps the sequence|s/    int changed = !e->has_a || e->address != address;/    int changed = 1;/"
   "repeated answers update in place and only changed data bumps the sequence|s/    int changed = host_changed || e->port != port;/    int changed = 1;/"
   "repeated answers update in place and only changed data bumps the sequence|s/    int idx = find_entry(b, labels\[0\]);/    int idx = -1;/"
-  "repeated answers update in place and only changed data bumps the sequence|s/        if (strcmp(b->entries\[i\].instance, instance) == 0)/        if (0)/"
+  "repeated answers update in place and only changed data bumps the sequence|s/        if (str_ieq(b->entries\[i\].instance, instance))/        if (0)/"
   "a 63-byte TXT item is accepted and 64 is rejected|s/n > ZN_MDNS_BROWSE_TXT_ITEM_MAX || //"
   "a 63-byte TXT item is accepted and 64 is rejected|s/    if (len > ZN_MDNS_BROWSE_TXT_BYTES)/    if (len > 255)/"
   "TTL expiry and goodbye remove entries|s/    if (expired(now, e->ptr_deadline)) {/    if (0) {/"
@@ -63,10 +65,10 @@ mutants=(
   "malformed and oversized records are ignored|s/    if (port == 0) {/    if (0) {/"
   "malformed and oversized records are ignored|s/        if (varpart == NULL || varlen != 4) {/        if (varpart == NULL) {/"
   "malformed and oversized records are ignored|s/    if (hn < 0 || !domain_is_host(hlabels, hn) || host_len(hlabels\[0\]) == 0) {/    if (hn < 0) {/"
-  "cancel stops searches and leaves no timer|s/    clear_slot_requests(b);/    (void)b;/"
-  "cancel stops searches and leaves no timer|s/    sync_timer(t);/    (void)t;/"
-  "cancel stops searches and leaves no timer|s/    t->timer_armed = 0;/    (void)t;/"
-  "cancel stops searches and leaves no timer|s/    clear_slot(b);/    (void)b;/"
+  "cancel stops searches and leaves no timer@@mdns@@s/    clear_slot_requests(b);/    (void)b;/@@cancel stops searches and leaves no timer"
+  "cancel stops searches and leaves no timer@@mdns@@s/    sync_timer(t);/    (void)t;/@@cancel stops searches and leaves no timer"
+  "cancel stops searches and leaves no timer@@mdns@@s/    t->timer_armed = 0;/    (void)t;/@@cancel stops searches and leaves no timer"
+  "cancel stops searches and leaves no timer@@mdns@@s/    clear_slot(b);/    (void)b;/@@cancel stops searches and leaves no timer"
   "interface epoch and address changes invalidate every result|s/        if (!slot_address_valid(b)) {/        if (0) {/"
   "interface epoch and address changes invalidate every result|s/        if (b->used && b->interface_epoch != interface_epoch) {/        if (b->used) {/"
   "interface epoch and address changes invalidate every result|s/           ip4_addr_get_u32(netif_ip4_addr(n)) == b->address;/           1;/"
@@ -77,6 +79,16 @@ mutants=(
   "concurrent browses keep separate results and respect the limit|s/        if (t->browses\[i\].used && identity_equal(&t->browses\[i\].owner, id))/        if (0)/"
   "a browse collects PTR, SRV, TXT and A from one packet|s/    if (index >= entry_count(b))/    if (index > entry_count(b))/"
   "nothing is browsed until a caller asks|s/    t->signal = signal;/    t->signal = signal; mdns_search_service(NULL, \"_http\", DNSSD_PROTO_TCP, netif_get_by_index(1), browse_result, \&t->browses[0], \&t->reserved[0]);/"
+  "DNS-SD names match without regard to case|s/        if (str_ieq(b->entries\[i\].instance, instance))/        if (strcmp(b->entries[i].instance, instance) == 0)/"
+  "a compression loop in a PTR rdata name is ignored@@lwip:src/apps/mdns/mdns.c@@s/        if (len == MDNS_READNAME_ERROR) {/        if (0) {/@@a compression loop in a PTR rdata name is ignored"
+  "a compression pointer outside the packet is ignored@@lwip:src/apps/mdns/mdns_domain.c@@s/jumpaddr >= SIZEOF_DNS_HDR && jumpaddr < p->tot_len/jumpaddr >= SIZEOF_DNS_HDR/@@a compression pointer outside the packet is ignored"
+  "a DNS-SD label longer than 63 bytes is ignored@@lwip:src/apps/mdns/mdns_domain.c@@s/  if (len > MDNS_LABEL_MAXLEN) {/  if (len > 64) {/; s/    if (c <= MDNS_LABEL_MAXLEN) {/    if (c <= 64) {/@@a DNS-SD label longer than 63 bytes is ignored"
+  "a DNS-SD name longer than 255 bytes is ignored@@lwip:src/include/lwip/apps/mdns.h@@s/#define MDNS_DOMAIN_MAXLEN 256/#define MDNS_DOMAIN_MAXLEN 512/@@a DNS-SD name longer than 255 bytes is ignored"
+  "a truncated mDNS header is ignored@@lwip:src/apps/mdns/mdns.c@@s/  struct dns_hdr hdr;/  struct dns_hdr hdr = {0};/; s/pbuf_copy_partial(p, \&hdr, SIZEOF_DNS_HDR, offset) < SIZEOF_DNS_HDR/pbuf_copy_partial(p, \&hdr, SIZEOF_DNS_HDR, offset) < 4/@@a truncated mDNS header is ignored"
+  "header counts larger than the packet are ignored@@lwip:src/apps/mdns/mdns.c@@s/  while (total_answers_left) {/  while (total_answers_left \&\& pkt->parse_offset < pkt->pbuf->tot_len) {/@@header counts larger than the packet are ignored"
+  "PTR and SRV records whose rd_length runs past the packet end are rejected@@lwip:src/apps/mdns/mdns.c@@s/    if ((u32_t)pkt->parse_offset + answer->rd_length > pkt->pbuf->tot_len) {/    if (0) {/@@PTR and SRV records whose rd_length runs past the packet end are rejected"
+  "A and TXT records whose rd_length runs past the packet end are rejected@@lwip:src/apps/mdns/mdns.c@@s/    if ((u32_t)pkt->parse_offset + answer->rd_length > pkt->pbuf->tot_len) {/    if (0) {/@@A and TXT records whose rd_length runs past the packet end are rejected"
+  "an SRV record shorter than 6 bytes with a bad name is ignored@@lwip:src/apps/mdns/mdns.c@@s/        if (ans.rd_length < off) {/        if (0) {/@@an SRV record shorter than 6 bytes with a bad name is ignored"
 )
 
 mapfile -t srcs < <(find "$lwip/src/core" -maxdepth 1 -name '*.c' | sort;
@@ -117,29 +129,57 @@ run plain
 
 for m in $(seq 1 "${#mutants[@]}"); do
   entry=${mutants[m-1]}
-  expect=${entry%%|*}
-  edit=${entry#*|}
-  dir="$work/mutant$m-src"
-  mkdir -p "$dir"
-  cp --no-preserve=mode "$net/mdns_browse.c" "$dir/"
-  sed "$edit" "$net/mdns_browse.c" > "$dir/mdns_browse.c"
-  if cmp -s "$net/mdns_browse.c" "$dir/mdns_browse.c"; then
-    echo "FAIL mutant $m did not apply"; status=1; continue
+  if [[ "$entry" == *"@@"* ]]; then
+    IFS=$'\t' read -r expect target edit filter <<< "${entry//@@/$'\t'}"
+  else
+    expect=${entry%%|*}
+    edit=${entry#*|}
+    target=mdns
+    filter=""
   fi
-  if ! build "mutant$m" "$dir/mdns_browse.c" -Wno-unused-variable -Wno-unused-function \
-    -Wno-unused-but-set-variable -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all; then
-    echo "FAIL mutant $m does not compile"; status=1; continue
+  if [ "$target" = mdns ]; then
+    dir="$work/mutant$m-src"
+    mkdir -p "$dir"
+    cp --no-preserve=mode "$net/mdns_browse.c" "$dir/"
+    sed "$edit" "$net/mdns_browse.c" > "$dir/mdns_browse.c"
+    if cmp -s "$net/mdns_browse.c" "$dir/mdns_browse.c"; then
+      echo "FAIL mutant $m did not apply"; status=1; continue
+    fi
+    if ! build "mutant$m" "$dir/mdns_browse.c" -Wno-unused-variable -Wno-unused-function \
+      -Wno-unused-but-set-variable -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all; then
+      echo "FAIL mutant $m does not compile"; status=1; continue
+    fi
+  else
+    lwip_target=${target#lwip:}
+    backup="$work/mutant$m-target.orig"
+    cp "$lwip/$lwip_target" "$backup"
+    sed "$edit" "$backup" > "$lwip/$lwip_target"
+    if cmp -s "$backup" "$lwip/$lwip_target"; then
+      cp "$backup" "$lwip/$lwip_target"
+      echo "FAIL mutant $m did not apply"; status=1; continue
+    fi
+    if ! build "mutant$m" "$net/mdns_browse.c" -Wno-unused-variable -Wno-unused-function \
+      -Wno-unused-but-set-variable -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all; then
+      cp "$backup" "$lwip/$lwip_target"
+      echo "FAIL mutant $m does not compile"; status=1; continue
+    fi
+    cp "$backup" "$lwip/$lwip_target"
   fi
   rc=0
-  ASAN_OPTIONS=detect_leaks=0 timeout -k 5 "$RUN_TIMEOUT_S" "$work/mutant$m" \
-    > "$work/mutant$m.log" 2>&1 || rc=$?
+  if [ -n "$filter" ]; then
+    ASAN_OPTIONS=detect_leaks=0 timeout -k 5 "$RUN_TIMEOUT_S" "$work/mutant$m" "$filter" \
+      > "$work/mutant$m.log" 2>&1 || rc=$?
+  else
+    ASAN_OPTIONS=detect_leaks=0 timeout -k 5 "$RUN_TIMEOUT_S" "$work/mutant$m" \
+      > "$work/mutant$m.log" 2>&1 || rc=$?
+  fi
   if [ "$rc" -eq 0 ]; then
     cat "$work/mutant$m.log"
     echo "FAIL mutant $m was not caught"; status=1
   elif grep -q "^FAIL $expect" "$work/mutant$m.log"; then
     echo "ok   mutant $m caught by: $expect"
   elif grep -q "runtime error\|AddressSanitizer\|lwIP assertion" "$work/mutant$m.log" \
-       && grep -q "^ok   " "$work/mutant$m.log"; then
+       && { grep -q "^ok   " "$work/mutant$m.log" || [ -n "$filter" ]; }; then
     echo "ok   mutant $m stopped by a sanitizer or lwIP assertion in or after: $expect"
   else
     cat "$work/mutant$m.log"

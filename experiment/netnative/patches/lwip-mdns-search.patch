@@ -1,6 +1,14 @@
 --- a/src/apps/mdns/mdns.c
 +++ b/src/apps/mdns/mdns.c
-@@ -368,11 +368,22 @@
+@@ -103,6 +103,7 @@
+ 
+ #if LWIP_MDNS_SEARCH
+ static struct mdns_request mdns_requests[MDNS_MAX_REQUESTS];
++static u32_t mdns_search_malformed;
+ #endif
+ 
+ static u8_t mdns_netif_client_id;
+@@ -368,11 +369,22 @@
      return 0;
    }
  
@@ -28,7 +36,27 @@
    }
    res = mdns_build_request_domain(&mydomain, request, 1);
    if (res == ERR_OK && mdns_domain_eq(&rr->domain, &mydomain)) {
-@@ -1871,16 +1882,15 @@
+@@ -510,6 +522,9 @@
+     answer->rd_length = lwip_ntohs(field16);
+ 
+     answer->rd_offset = pkt->parse_offset;
++    if ((u32_t)pkt->parse_offset + answer->rd_length > pkt->pbuf->tot_len) {
++      return ERR_VAL;
++    }
+     pkt->parse_offset += answer->rd_length;
+ 
+     return ERR_OK;
+@@ -1858,6 +1873,9 @@
+     res = mdns_read_answer(pkt, &ans, &total_answers_left);
+     if (res != ERR_OK) {
+       LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: Failed to parse answer, skipping response packet\n"));
++#if LWIP_MDNS_SEARCH
++      mdns_search_malformed++;
++#endif
+       return;
+     }
+ 
+@@ -1871,16 +1889,16 @@
      }
  
  #if LWIP_MDNS_SEARCH
@@ -46,6 +74,7 @@
 +     * same packet, and a packet can carry records for several requests. */
 +    {
 +      int ri;
++      int bad_rdata = 0;
 +      for (ri = 0; ri < MDNS_MAX_REQUESTS; ri++) {
 +        req = &mdns_requests[ri];
 +        if (req->result_fn == NULL || check_request(req, &ans.info) == 0)
@@ -54,16 +83,95 @@
        u16_t offset;
        struct pbuf *p;
        int flags = (first ? MDNS_SEARCH_RESULT_FIRST : 0) |
-@@ -1924,6 +1934,8 @@
+@@ -1893,6 +1911,7 @@
+       p = pbuf_skip(pkt->pbuf, ans.rd_offset, &offset);
+       if (p == NULL) {
+         LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: Malformed response packet, aborting\n"));
++        mdns_search_malformed++;
+         return;
+       }
+       if (ans.info.type == DNS_RRTYPE_PTR || ans.info.type == DNS_RRTYPE_SRV) {
+@@ -1903,11 +1922,17 @@
+           struct mdns_domain dom; /* PTR & SRV: Domain (uncompressed) */
+         } data;
+         u16_t off = (ans.info.type == DNS_RRTYPE_SRV ? 6 : 0);
+-        u16_t len = mdns_readname(pkt->pbuf, ans.rd_offset + off, &data.dom);
++        u16_t len;
++        if (ans.rd_length < off) {
++          bad_rdata = 1;
++          break;
++        }
++        len = mdns_readname(pkt->pbuf, ans.rd_offset + off, &data.dom);
+         if (len == MDNS_READNAME_ERROR) {
+-          /* Ensure result_fn is called anyway, just copy failed domain as is */
+-          data.dom.length = ans.rd_length - off;
+-          memcpy(&data.dom, (const char *)p->payload + offset + off, data.dom.length);
++          /* Malformed or truncated rdata name: skip this record instead of
++             copying attacker-controlled bytes into the fixed domain buffer. */
++          bad_rdata = 1;
++          break;
+         }
+         /* Adjust len/off according RR type */
+         if (ans.info.type == DNS_RRTYPE_SRV) {
+@@ -1924,6 +1949,12 @@
          req->result_fn(&ans, (const char *)p->payload + offset, ans.rd_length, flags, req->arg);
        }
        first = 0;
 +        }
 +      }
++      if (bad_rdata) {
++        mdns_search_malformed++;
++        continue;
++      }
      }
  #endif
  
-@@ -2723,7 +2735,8 @@
+@@ -2095,6 +2126,9 @@
+ 
+   if (pbuf_copy_partial(p, &hdr, SIZEOF_DNS_HDR, offset) < SIZEOF_DNS_HDR) {
+     /* Too small */
++#if LWIP_MDNS_SEARCH
++    mdns_search_malformed++;
++#endif
+     goto dealloc;
+   }
+   offset += SIZEOF_DNS_HDR;
+@@ -2683,6 +2717,34 @@
+ 
+ /**
+  * @ingroup mdns
++ * Count the active search requests.
++ * @return number of request slots with a result callback set
++ */
++u8_t
++mdns_search_active_count(void)
++{
++  u8_t slot, count = 0;
++  for (slot = 0; slot < MDNS_MAX_REQUESTS; slot++) {
++    if (mdns_requests[slot].result_fn != NULL) {
++      count++;
++    }
++  }
++  return count;
++}
++
++/**
++ * @ingroup mdns
++ * Count malformed search answers dropped by the parser.
++ * @return number of rejected malformed answers
++ */
++u32_t
++mdns_search_malformed_count(void)
++{
++  return mdns_search_malformed;
++}
++
++/**
++ * @ingroup mdns
+  * Search a specific service on the network.
+  * @param name The name of the service
+  * @param service The service type, like "_http"
+@@ -2723,7 +2785,8 @@
    req->result_fn = result_fn;
    req->arg = arg;
    req->proto = (u16_t)proto;
@@ -73,7 +181,7 @@
    if (proto == DNSSD_PROTO_UDP && strcmp(service, "_services._dns-sd") == 0) {
        req->only_ptr = 1; /* don't check other answers */
    }
-@@ -2742,6 +2755,51 @@
+@@ -2742,6 +2805,51 @@
  #endif
    return ERR_OK;
  }
@@ -125,17 +233,6 @@
  #endif
  
  /**
---- a/src/include/lwip/apps/mdns.h
-+++ b/src/include/lwip/apps/mdns.h
-@@ -144,6 +144,8 @@
- err_t mdns_search_service(const char *name, const char *service, enum mdns_sd_proto proto,
-                           struct netif *netif, search_result_fn_t result_fn, void *arg,
-                           u8_t *request_id);
-+err_t mdns_search_host(const char *name, struct netif *netif, search_result_fn_t result_fn,
-+                       void *arg, u8_t *request_id);
- void mdns_search_stop(u8_t request_id);
- 
- #endif /* LWIP_MDNS_SEARCH */
 --- a/src/apps/mdns/mdns_domain.c
 +++ b/src/apps/mdns/mdns_domain.c
 @@ -508,6 +508,11 @@
@@ -150,3 +247,18 @@
    if (include_name) {
      res = mdns_domain_add_label(domain, request->name, (u8_t)strlen(request->name));
      LWIP_ERROR("mdns_build_request_domain: Failed to add label", (res == ERR_OK), return res);
+--- a/src/include/lwip/apps/mdns.h
++++ b/src/include/lwip/apps/mdns.h
+@@ -144,7 +144,12 @@
+ err_t mdns_search_service(const char *name, const char *service, enum mdns_sd_proto proto,
+                           struct netif *netif, search_result_fn_t result_fn, void *arg,
+                           u8_t *request_id);
++err_t mdns_search_host(const char *name, struct netif *netif, search_result_fn_t result_fn,
++                       void *arg, u8_t *request_id);
+ void mdns_search_stop(u8_t request_id);
++/* Test and diagnostic counters for the search request table and parser. */
++u8_t mdns_search_active_count(void);
++u32_t mdns_search_malformed_count(void);
+ 
+ #endif /* LWIP_MDNS_SEARCH */
+ 

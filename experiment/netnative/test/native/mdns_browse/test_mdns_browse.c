@@ -389,6 +389,60 @@ static uint16_t bad_domain_rdata(uint8_t *o, const char *dotted) { return put_na
 static uint8_t rd[512];
 static uint8_t rd2[512], rd3[512];
 
+static const uint8_t GOOD_TXT[] = {3, 'v', '=', '1'};
+
+static uint16_t begin_response(uint8_t *out, uint16_t answers) {
+    memset(out, 0, 12);
+    put16(out + 2, 0x8400);
+    put16(out + 6, answers);
+    return 12;
+}
+
+/* Append one RR header and avail rdata bytes; rdlen may exceed avail. */
+static uint16_t put_rr(uint8_t *out, uint16_t n, const char *name, uint16_t type,
+                       uint32_t ttl, uint16_t rdlen, const uint8_t *rdata, uint16_t avail) {
+    n = (uint16_t)(n + put_name(out + n, name));
+    put16(out + n, type);
+    put16(out + n + 2, 0x8001);
+    put32(out + n + 4, ttl);
+    put16(out + n + 8, rdlen);
+    if (avail != 0)
+        memcpy(out + n + 10, rdata, avail);
+    return (uint16_t)(n + 10 + avail);
+}
+
+static void deliver_raw(const uint8_t *payload, uint16_t len) {
+    wire_clear();
+    deliver(PEER, 5353, MDNS_GROUP, 5353, payload, len);
+}
+
+static void seed_demo(void) {
+    uint16_t pn = ptr_rdata(rd, "demo", "_http");
+    uint16_t sn = srv_rdata(rd2, 8080, "badge");
+    static const uint8_t addr[4] = {10, 0, 0, 1};
+    struct rec recs[4] = {
+        {"_http._tcp.local", 12, 120, rd, pn},
+        {"demo._http._tcp.local", 33, 120, rd2, sn},
+        {"demo._http._tcp.local", 16, 120, GOOD_TXT, sizeof GOOD_TXT},
+        {"badge.local", 1, 120, addr, 4},
+    };
+    deliver_records(recs, 4);
+}
+
+static int demo_intact(const zn_mdns_browse_snapshot_t *snap, uint32_t seq) {
+    return snap->sequence == seq && snap->count == 1 && snap->overflow == 0 &&
+           strcmp(snap->entries[0].instance, "demo") == 0 &&
+           strcmp(snap->entries[0].host, "badge") == 0 &&
+           snap->entries[0].port == 8080 && snap->entries[0].has_srv &&
+           snap->entries[0].has_txt &&
+           snap->entries[0].txt_len == sizeof GOOD_TXT &&
+           memcmp(snap->entries[0].txt, GOOD_TXT, sizeof GOOD_TXT) == 0 &&
+           snap->entries[0].has_a && snap->entries[0].address == HOST;
+}
+
+static uint32_t malformed_count(void) { return mdns_search_malformed_count(); }
+static unsigned active_searches(void) { return mdns_search_active_count(); }
+
 /* ---- setup --------------------------------------------------------------- */
 
 static zn_mdns_browse_t mb;
@@ -505,9 +559,9 @@ static bool browse_empty(void) {
 }
 
 static bool done(void) {
-    if (!browse_empty() || mb.timer_armed || timeout_has_arg(&mb)) {
-        printf("     module still holds state (timer %u, timeout %d)\n", mb.timer_armed,
-               timeout_has_arg(&mb));
+    if (!browse_empty() || mb.timer_armed || timeout_has_arg(&mb) || active_searches() != 0) {
+        printf("     module still holds state (timer %u, timeout %d, searches %u)\n",
+               mb.timer_armed, timeout_has_arg(&mb), active_searches());
         return false;
     }
     sys_untimeout(mdns_multicast_timeout_reset_ipv4, &nif);
@@ -566,10 +620,12 @@ static void case_validation(void) {
     CHECK(!mb.timer_armed && browse_empty());
     CHECK(begin(&a, 7, "_http") == ZN_STATUS_OK);
     CHECK(mb.timer_armed && timeout_has_arg(&mb));
+    CHECK(active_searches() == 1);
     CHECK(zn_mdns_browse_cancel(&mb, NULL) == ZN_STATUS_INVALID);
     zn_identity_t other = ident(3, 7);
     CHECK(zn_mdns_browse_cancel(&mb, &other) == ZN_STATUS_STALE);
     CHECK(zn_mdns_browse_cancel(&mb, &a) == ZN_STATUS_OK);
+    CHECK(active_searches() == 0);
     CHECK(zn_mdns_browse_cancel(&mb, &a) == ZN_STATUS_STALE);
     zn_identity_t stale = ident(4, 6);
     CHECK(zn_mdns_browse_start(&mb, &stale, 7, NIF, "_http") == ZN_STATUS_STALE);
@@ -949,6 +1005,7 @@ static void case_cancel_timer(void) {
     };
     deliver_records(recs, 4);
     CHECK(mb.timer_armed && timeout_has_arg(&mb));
+    CHECK(active_searches() == 3);
     uint32_t added_seq = 0;
     zn_mdns_browse_snapshot_t snap;
     CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
@@ -956,6 +1013,7 @@ static void case_cancel_timer(void) {
     clear_sig();
     CHECK(zn_mdns_browse_cancel(&mb, &a) == ZN_STATUS_OK);
     CHECK(!mb.timer_armed && !timeout_has_arg(&mb));
+    CHECK(active_searches() == 0);
     CHECK((sig_flags & ZN_MDNS_BROWSE_SIGNAL_CANCELLED) != 0);
     CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_STALE);
     zn_mdns_browse_info_t info;
@@ -970,7 +1028,7 @@ static void case_cancel_timer(void) {
     deliver_records(recs, 4);
     advance(2000);
     CHECK(nsig == n0 && mb.stats.malformed == mal0 && mb.stats.added == added0);
-    CHECK(!mb.timer_armed && !timeout_has_arg(&mb));
+    CHECK(!mb.timer_armed && !timeout_has_arg(&mb) && active_searches() == 0);
     capture();
     CHECK(cap_len == 0);
     /* The same owner can register again after cancel. */
@@ -1050,17 +1108,20 @@ static void case_owner_reset(void) {
     zn_identity_t keep = ident(4, 7);
     CHECK(begin(&old, 7, "_http") == ZN_STATUS_OK);
     CHECK(begin(&keep, 7, "_http") == ZN_STATUS_OK);
+    CHECK(active_searches() == 2);
     uint16_t pn = ptr_rdata(rd, "demo", "_http");
     struct rec p = {"_http._tcp.local", 12, 120, rd, pn};
     deliver_records(&p, 1);
+    CHECK(active_searches() == 4);
     zn_mdns_browse_snapshot_t snap;
     CHECK(zn_mdns_browse_snapshot(&mb, &old, &snap) == ZN_STATUS_OK && snap.count == 1);
     CHECK(zn_mdns_browse_snapshot(&mb, &keep, &snap) == ZN_STATUS_OK && snap.count == 1);
     CHECK(zn_mdns_browse_reset(&mb, 2) == 1);
+    CHECK(active_searches() == 2);
     CHECK(zn_mdns_browse_snapshot(&mb, &old, &snap) == ZN_STATUS_STALE);
     CHECK(zn_mdns_browse_snapshot(&mb, &keep, &snap) == ZN_STATUS_OK && snap.count == 1);
     CHECK(zn_mdns_browse_cancel(&mb, &keep) == ZN_STATUS_OK);
-    CHECK(!mb.timer_armed && !timeout_has_arg(&mb));
+    CHECK(!mb.timer_armed && !timeout_has_arg(&mb) && active_searches() == 0);
     CHECK(zn_mdns_browse_reset(&mb, 3) == 0);
     /* Re-registration after release uses the same identity fields. */
     CHECK(begin(&b, 7, "_http") == ZN_STATUS_OK);
@@ -1123,21 +1184,332 @@ static void case_concurrent(void) {
     CHECK(done());
 }
 
-int main(void) {
+static void case_case_insensitive(void) {
+    start("DNS-SD names match without regard to case");
+    zn_identity_t a = ident(1, 7);
+    CHECK(begin(&a, 7, "_http") == ZN_STATUS_OK);
+    uint16_t pn = ptr_rdata(rd, "Demo", "_http");
+    struct rec p1 = {"_http._tcp.local", 12, 120, rd, pn};
+    deliver_records(&p1, 1);
+    uint16_t pn2 = ptr_rdata(rd, "demo", "_http");
+    struct rec p2 = {"_http._tcp.local", 12, 120, rd, pn2};
+    deliver_records(&p2, 1);
+    zn_mdns_browse_snapshot_t snap;
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(snap.count == 1 && strcmp(snap.entries[0].instance, "Demo") == 0);
+    uint32_t seq = snap.sequence;
+    uint16_t sn = srv_rdata(rd2, 8080, "Badge");
+    struct rec s = {"demo._http._tcp.local", 33, 120, rd2, sn};
+    deliver_records(&s, 1);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(snap.count == 1 && snap.sequence > seq);
+    seq = snap.sequence;
+    struct rec t = {"DEMO._HTTP._TCP.LOCAL", 16, 120, GOOD_TXT, sizeof GOOD_TXT};
+    deliver_records(&t, 1);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(snap.count == 1 && snap.sequence > seq && snap.entries[0].has_txt);
+    static const uint8_t addr[4] = {10, 0, 0, 1};
+    struct rec ar = {"BADGE.LOCAL", 1, 120, addr, 4};
+    deliver_records(&ar, 1);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(strcmp(snap.entries[0].instance, "Demo") == 0);
+    CHECK(strcmp(snap.entries[0].host, "Badge") == 0);
+    CHECK(snap.entries[0].port == 8080 && snap.entries[0].has_srv &&
+          snap.entries[0].has_txt && snap.entries[0].has_a &&
+          snap.entries[0].address == HOST);
+    CHECK(mb.stats.added == 1);
+    CHECK(zn_mdns_browse_cancel(&mb, &a) == ZN_STATUS_OK);
+    CHECK(done());
+}
+
+static void case_compression_loop(void) {
+    start("a compression loop in a PTR rdata name is ignored");
+    zn_identity_t a = ident(1, 7);
+    CHECK(begin(&a, 7, "_http") == ZN_STATUS_OK);
+    seed_demo();
+    zn_mdns_browse_snapshot_t snap;
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, snap.sequence));
+    uint32_t seq = snap.sequence, mal0 = mb.stats.malformed, lm0 = malformed_count();
+    uint8_t raw[512];
+    static const uint8_t looprd[2] = {0xc0, 0x28};
+    uint16_t n = begin_response(raw, 1);
+    n = put_rr(raw, n, "_http._tcp.local", 12, 120, 300, looprd, sizeof looprd);
+    deliver_raw(raw, n);
+    CHECK(malformed_count() == lm0 + 1);
+    CHECK(mb.stats.malformed == mal0);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, seq));
+    n = begin_response(raw, 1);
+    n = put_rr(raw, n, "_http._tcp.local", 12, 120, 2, looprd, sizeof looprd);
+    deliver_raw(raw, n);
+    CHECK(malformed_count() == lm0 + 2);
+    CHECK(mb.stats.malformed == mal0);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, seq));
+    CHECK(zn_mdns_browse_cancel(&mb, &a) == ZN_STATUS_OK);
+    CHECK(done());
+}
+
+static void case_ptr_out_of_range(void) {
+    start("a compression pointer outside the packet is ignored");
+    zn_identity_t a = ident(1, 7);
+    CHECK(begin(&a, 7, "_http") == ZN_STATUS_OK);
+    seed_demo();
+    zn_mdns_browse_snapshot_t snap;
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, snap.sequence));
+    uint32_t seq = snap.sequence, mal0 = mb.stats.malformed, lm0 = malformed_count();
+    uint8_t raw[512];
+    static const uint8_t bad[2] = {0xc0, 0xff};
+    uint16_t n = begin_response(raw, 1);
+    n = put_rr(raw, n, "_http._tcp.local", 12, 120, 2, bad, sizeof bad);
+    deliver_raw(raw, n);
+    CHECK(malformed_count() == lm0 + 1);
+    CHECK(mb.stats.malformed == mal0);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, seq));
+    CHECK(zn_mdns_browse_cancel(&mb, &a) == ZN_STATUS_OK);
+    CHECK(done());
+}
+
+static void case_label_too_long(void) {
+    start("a DNS-SD label longer than 63 bytes is ignored");
+    zn_identity_t a = ident(1, 7);
+    CHECK(begin(&a, 7, "_http") == ZN_STATUS_OK);
+    seed_demo();
+    zn_mdns_browse_snapshot_t snap;
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, snap.sequence));
+    uint32_t seq = snap.sequence, mal0 = mb.stats.malformed, lm0 = malformed_count();
+    uint8_t raw[512], badlabel[66];
+    badlabel[0] = 64;
+    memset(badlabel + 1, 'a', 64);
+    badlabel[65] = 0;
+    uint16_t n = begin_response(raw, 1);
+    n = put_rr(raw, n, "_http._tcp.local", 12, 120, sizeof badlabel, badlabel,
+               sizeof badlabel);
+    deliver_raw(raw, n);
+    CHECK(malformed_count() == lm0 + 1);
+    CHECK(mb.stats.malformed == mal0);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, seq));
+    CHECK(zn_mdns_browse_cancel(&mb, &a) == ZN_STATUS_OK);
+    CHECK(done());
+}
+
+static void case_name_too_long(void) {
+    start("a DNS-SD name longer than 255 bytes is ignored");
+    zn_identity_t a = ident(1, 7);
+    CHECK(begin(&a, 7, "_http") == ZN_STATUS_OK);
+    seed_demo();
+    zn_mdns_browse_snapshot_t snap;
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, snap.sequence));
+    uint32_t seq = snap.sequence, mal0 = mb.stats.malformed, lm0 = malformed_count();
+    uint8_t raw[512], bigname[257];
+    uint16_t pos = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        bigname[pos++] = 63;
+        memset(bigname + pos, (uint8_t)('a' + i), 63);
+        pos = (uint16_t)(pos + 63);
+    }
+    bigname[pos++] = 0;
+    uint16_t n = begin_response(raw, 1);
+    n = put_rr(raw, n, "_http._tcp.local", 12, 120, sizeof bigname, bigname,
+               sizeof bigname);
+    deliver_raw(raw, n);
+    CHECK(malformed_count() == lm0 + 1);
+    CHECK(mb.stats.malformed == mal0);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, seq));
+    CHECK(zn_mdns_browse_cancel(&mb, &a) == ZN_STATUS_OK);
+    CHECK(done());
+}
+
+static void case_truncated_header(void) {
+    start("a truncated mDNS header is ignored");
+    zn_identity_t a = ident(1, 7);
+    CHECK(begin(&a, 7, "_http") == ZN_STATUS_OK);
+    seed_demo();
+    zn_mdns_browse_snapshot_t snap;
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, snap.sequence));
+    uint32_t seq = snap.sequence, mal0 = mb.stats.malformed, lm0 = malformed_count();
+    static const uint8_t shortpkt[8] = {0, 0, 0x84, 0, 0, 0, 0, 0};
+    deliver_raw(shortpkt, sizeof shortpkt);
+    CHECK(malformed_count() == lm0 + 1);
+    CHECK(mb.stats.malformed == mal0);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, seq));
+    CHECK(zn_mdns_browse_cancel(&mb, &a) == ZN_STATUS_OK);
+    CHECK(done());
+}
+
+static void case_header_counts(void) {
+    start("header counts larger than the packet are ignored");
+    zn_identity_t a = ident(1, 7);
+    CHECK(begin(&a, 7, "_http") == ZN_STATUS_OK);
+    seed_demo();
+    zn_mdns_browse_snapshot_t snap;
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, snap.sequence));
+    uint32_t seq = snap.sequence, mal0 = mb.stats.malformed, lm0 = malformed_count();
+    uint8_t raw[64];
+    uint16_t n = begin_response(raw, 2);
+    deliver_raw(raw, n);
+    CHECK(malformed_count() == lm0 + 1);
+    CHECK(mb.stats.malformed == mal0);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, seq));
+    CHECK(zn_mdns_browse_cancel(&mb, &a) == ZN_STATUS_OK);
+    CHECK(done());
+}
+
+static void case_ptr_srv_past_end(void) {
+    start("PTR and SRV records whose rd_length runs past the packet end are rejected");
+    zn_identity_t a = ident(1, 7);
+    CHECK(begin(&a, 7, "_http") == ZN_STATUS_OK);
+    seed_demo();
+    zn_mdns_browse_snapshot_t snap;
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, snap.sequence));
+    uint32_t seq = snap.sequence, mal0 = mb.stats.malformed, lm0 = malformed_count();
+    uint8_t raw[512];
+    static const uint8_t shortptr[3] = {1, 'a', 0};
+    uint16_t n = begin_response(raw, 1);
+    n = put_rr(raw, n, "_http._tcp.local", 12, 120, 20, shortptr, sizeof shortptr);
+    deliver_raw(raw, n);
+    CHECK(malformed_count() == lm0 + 1);
+    CHECK(mb.stats.malformed == mal0);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, seq));
+    static const uint8_t shortsrv[4] = {0, 0, 0x1f, 0x90};
+    n = begin_response(raw, 1);
+    n = put_rr(raw, n, "demo._http._tcp.local", 33, 120, 20, shortsrv, sizeof shortsrv);
+    deliver_raw(raw, n);
+    CHECK(malformed_count() == lm0 + 2);
+    CHECK(mb.stats.malformed == mal0);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, seq));
+    CHECK(zn_mdns_browse_cancel(&mb, &a) == ZN_STATUS_OK);
+    CHECK(done());
+}
+
+static void case_a_txt_past_end(void) {
+    start("A and TXT records whose rd_length runs past the packet end are rejected");
+    zn_identity_t a = ident(1, 7);
+    CHECK(begin(&a, 7, "_http") == ZN_STATUS_OK);
+    seed_demo();
+    zn_mdns_browse_snapshot_t snap;
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, snap.sequence));
+    uint32_t seq = snap.sequence, mal0 = mb.stats.malformed, lm0 = malformed_count();
+    uint8_t raw[512];
+    /* A claims 4 rdata bytes; only 2 bytes are in the packet. */
+    static const uint8_t shorta[2] = {11, 0};
+    uint16_t n = begin_response(raw, 1);
+    n = put_rr(raw, n, "badge.local", 1, 120, 4, shorta, sizeof shorta);
+    deliver_raw(raw, n);
+    CHECK(malformed_count() == lm0 + 1);
+    CHECK(mb.stats.malformed == mal0);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, seq));
+    /* TXT claims 10 rdata bytes; only 4 are in the packet. */
+    n = begin_response(raw, 1);
+    n = put_rr(raw, n, "demo._http._tcp.local", 16, 120, 10, GOOD_TXT, sizeof GOOD_TXT);
+    deliver_raw(raw, n);
+    CHECK(malformed_count() == lm0 + 2);
+    CHECK(mb.stats.malformed == mal0);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, seq));
+    CHECK(zn_mdns_browse_cancel(&mb, &a) == ZN_STATUS_OK);
+    CHECK(done());
+}
+
+static void case_srv_short_bad_name(void) {
+    start("an SRV record shorter than 6 bytes with a bad name is ignored");
+    zn_identity_t a = ident(1, 7);
+    CHECK(begin(&a, 7, "_http") == ZN_STATUS_OK);
+    seed_demo();
+    zn_mdns_browse_snapshot_t snap;
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, snap.sequence));
+    uint32_t seq = snap.sequence, mal0 = mb.stats.malformed, lm0 = malformed_count();
+    uint8_t raw[512];
+    /* rd_length 2; bytes at rd_offset + 6 point out of range. */
+    uint8_t short_bad[8] = {0, 0, 0, 0, 0, 0, 0xc0, 0xff};
+    uint16_t n = begin_response(raw, 1);
+    n = put_rr(raw, n, "demo._http._tcp.local", 33, 120, 2, short_bad, sizeof short_bad);
+    deliver_raw(raw, n);
+    CHECK(malformed_count() == lm0 + 1);
+    CHECK(mb.stats.malformed == mal0);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, seq));
+    /* rd_length 2; bytes at rd_offset + 6 are a valid trailing name. */
+    uint8_t short_valid[19];
+    memset(short_valid, 0, 6);
+    uint16_t hn = put_name(short_valid + 6, "badge.local");
+    CHECK(hn == 13);
+    n = begin_response(raw, 1);
+    n = put_rr(raw, n, "demo._http._tcp.local", 33, 120, 2, short_valid,
+               (uint16_t)(6 + hn));
+    deliver_raw(raw, n);
+    CHECK(malformed_count() == lm0 + 2);
+    CHECK(mb.stats.malformed == mal0);
+    CHECK(zn_mdns_browse_snapshot(&mb, &a, &snap) == ZN_STATUS_OK);
+    CHECK(demo_intact(&snap, seq));
+    CHECK(zn_mdns_browse_cancel(&mb, &a) == ZN_STATUS_OK);
+    CHECK(done());
+}
+
+struct test_case {
+    const char *name;
+    void (*fn)(void);
+};
+
+static const struct test_case CASES[] = {
+    {"nothing is browsed until a caller asks", case_silent},
+    {"types, arguments and stale identities are refused", case_validation},
+    {"a browse collects PTR, SRV, TXT and A from one packet", case_one_packet},
+    {"repeated answers update in place and only changed data bumps the sequence",
+     case_split_duplicates},
+    {"a 63-byte TXT item is accepted and 64 is rejected", case_txt_boundary},
+    {"TTL expiry and goodbye remove entries", case_expiry},
+    {"a full instance table refuses new instances without overwriting", case_table_full},
+    {"malformed and oversized records are ignored", case_malformed},
+    {"cancel stops searches and leaves no timer", case_cancel_timer},
+    {"interface epoch and address changes invalidate every result", case_epoch_address},
+    {"owner cancel, VM reset and re-registration clean up", case_owner_reset},
+    {"concurrent browses keep separate results and respect the limit", case_concurrent},
+    {"DNS-SD names match without regard to case", case_case_insensitive},
+    {"a compression loop in a PTR rdata name is ignored", case_compression_loop},
+    {"a compression pointer outside the packet is ignored", case_ptr_out_of_range},
+    {"a DNS-SD label longer than 63 bytes is ignored", case_label_too_long},
+    {"a DNS-SD name longer than 255 bytes is ignored", case_name_too_long},
+    {"a truncated mDNS header is ignored", case_truncated_header},
+    {"header counts larger than the packet are ignored", case_header_counts},
+    {"PTR and SRV records whose rd_length runs past the packet end are rejected",
+     case_ptr_srv_past_end},
+    {"A and TXT records whose rd_length runs past the packet end are rejected",
+     case_a_txt_past_end},
+    {"an SRV record shorter than 6 bytes with a bad name is ignored", case_srv_short_bad_name},
+};
+
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("mdns browse host tests: lwIP %s\n", LWIP_VERSION_STRING);
-    case_silent();
-    case_validation();
-    case_one_packet();
-    case_split_duplicates();
-    case_txt_boundary();
-    case_expiry();
-    case_table_full();
-    case_malformed();
-    case_cancel_timer();
-    case_epoch_address();
-    case_owner_reset();
-    case_concurrent();
+    unsigned ran = 0;
+    for (unsigned i = 0; i < sizeof CASES / sizeof *CASES; i++) {
+        if (argc < 2 || strcmp(argv[1], CASES[i].name) == 0) {
+            CASES[i].fn();
+            ran++;
+        }
+    }
+    if (argc > 1 && ran == 0) {
+        printf("FAIL unknown case: %s\n", argv[1]);
+        return 1;
+    }
     if (failures != 0) {
         printf("mdns browse host tests: %d failed\n", failures);
         return 1;
