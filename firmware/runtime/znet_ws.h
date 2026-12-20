@@ -45,7 +45,9 @@
 //       and the message (str/bytes) as `value`; WRITABLE and CLOSED have the
 //       Peer as `source` and None as `value`. WRITABLE is queued when the
 //       peer is ready and after each message drains. CLOSED is queued once
-//       when the connection ends, including server close and teardown.
+//       when the connection ends, including server close and teardown. When
+//       the 16-entry event queue overflows, queued data events are evicted
+//       before a WRITABLE or CLOSED event is refused.
 //   Peer finaliser
 //       Dropping the last reference to a live Peer requests its transport
 //       close; the CLOSED event of a finalised peer is not queued.
@@ -67,6 +69,16 @@
 // remain in znet_http_server.c's core 0 step; guest calls only mutate state
 // and queue native events. No call allocates or runs guest code under the
 // lock. Nothing in this file links into either image while ZNET_WITH_WS is off.
+//
+// Memory budget (measure on the badge before any image enables ZNET_WITH_WS):
+// the per-owner 16-entry queue holds only descriptors (~24 B each, ~0.8 KiB for
+// both owners); TEXT/BINARY payloads live in one shared 4 * ZNWS_MESSAGE_MAX
+// payload pool (8 KiB plus a 128 B block map). Inline 2048-byte payloads per
+// queue entry used ~32 KiB per owner slot before this pool. The ws_peers table
+// is ~0.25 KiB; znws_read_locked has a ~2.1 KiB stack frame (payload plus
+// step) and znws_append_events copies one ~2 KiB payload on its stack (the
+// inline ws_event_t made the read path ~4 KiB). The Rust slot table behind
+// ffi/ws.rs adds its own five-slot output and reassembly buffers.
 
 #ifndef ZENIBA_ZNET_WS_H
 #define ZENIBA_ZNET_WS_H
@@ -115,7 +127,6 @@ int32_t znws_open_locked(uint32_t service, uint8_t slot, uint32_t generation,
     uint8_t owner_slot, uint32_t owner_generation, uint8_t server_slot,
     uint32_t server_generation, const uint8_t *protocol, uint32_t protocol_len,
     mp_obj_t obj);
-void znws_open_undo_locked(uint32_t service, uint8_t slot, uint32_t generation);
 bool znws_peer_abort_locked(uint32_t service, uint8_t slot, uint32_t generation, bool emit_closed);
 int32_t znws_check_locked(uint32_t service, uint8_t slot, uint32_t generation, uint32_t now);
 int32_t znws_take_chunk_locked(uint32_t service, uint8_t slot, uint32_t generation,

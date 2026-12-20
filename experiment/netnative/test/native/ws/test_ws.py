@@ -44,6 +44,8 @@ PLAIN_101 = (b"HTTP/1.1 101 Switching Protocols\r\n"
 # Hardcoded constants of znet_ws.h.
 STALL_MS = 10000
 CLOSE_MS = 5000
+# tstats() indices.
+T_LISTEN, T_LISTEN_CLOSE, T_ACCEPT, T_RECV, T_SEND, T_CLOSE = range(6)
 
 
 class Fail(Exception):
@@ -311,6 +313,66 @@ def case_rfc6455_handshake():
     eq(writable[0].value, None, "WRITABLE value is None")
     eq(writable[0].error, 0, "WRITABLE error 0")
     eq(zt.state(peer), 2, "transport still open")
+    # The Request is stale as soon as the upgrade commits.
+    req = st["requests"][0]
+    raises_errno(EBADF, st["owner"].run, lambda: req.path)
+    raises_errno(EBADF, st["owner"].run, lambda: req.method)
+    raises_errno(EBADF, st["owner"].run, lambda: req.reply(200))
+    raises_errno(EBADF, st["owner"].run, lambda: req.close())
+    raises_errno(EBADF, st["owner"].run, lambda: req.readinto(bytearray(1)))
+    raises_errno(EBADF, st["owner"].run, lambda: req.upgrade_websocket())
+    eq(stats()[H_BAD], 0, "no service defects")
+    st["srv"].close()
+    advance(st["owner"], 2)
+
+
+def case_upgrade_reuses_slot():
+    fresh()
+    captures = {}
+
+    def upgrade(req, st):
+        captures["pre_ts"] = zt.tstats()
+        captures["pre_hs"] = stats()
+        p = req.upgrade_websocket()
+        captures["post_ts"] = zt.tstats()
+        captures["post_hs"] = stats()
+        return p
+
+    st = make_owner(upgrade=upgrade, on_text=echo_text, on_binary=echo_binary)
+    start_server(st, clients=4)
+    ts = zt.tstats()
+    eq((ts[T_LISTEN], ts[T_ACCEPT], ts[T_CLOSE]), (1, 0, 0),
+       "one listener before the upgrade")
+    token = zt.connect(8080)
+    check(token != 0, "connect queued")
+    zt.send(token, standard_head())
+    out = pump(st["owner"], token, 4)
+    rest = split_101(out)
+    eq(rest, b"", "no frame before sending")
+    # The upgrade itself reuses the accepted peer slot and transport.
+    eq(captures["pre_ts"][T_LISTEN], 1, "listener opened once before upgrade")
+    eq(captures["pre_ts"][T_ACCEPT], 1, "connection accepted once before upgrade")
+    eq(captures["post_ts"], captures["pre_ts"], "upgrade calls no transport")
+    eq(captures["pre_hs"][H_ACCEPTED], 1, "one accepted peer before upgrade")
+    eq(captures["pre_hs"][H_PEERS_OPEN], 1, "one peer slot before upgrade")
+    eq(captures["post_hs"], captures["pre_hs"], "upgrade adds no PCB or slot")
+    ts = zt.tstats()
+    hs = stats()
+    eq(ts[T_LISTEN], 1, "no new listener")
+    eq(ts[T_ACCEPT], 1, "no extra accept")
+    eq(ts[T_CLOSE], 0, "no transport close")
+    eq(hs[H_ACCEPTED], 1, "no extra accepted peer")
+    eq(hs[H_PEERS_OPEN], 1, "no extra peer slot")
+    eq(zt.state(token), 2, "original transport token still open")
+    guest = st["upgrades"][-1]
+    check(guest is not None, "upgrade returned a peer")
+    zt.send(token, client_frame(1, b"own-token"))
+    out = pump(st["owner"], token, 6)
+    eq(decode_frames(out), [(1, b"own-token")],
+       "Peer echoes on its original token")
+    zt.close_peer(token)
+    advance(st["owner"], 2)
+    check(guest.closed, "closing the original token staled its Peer")
     eq(stats()[H_BAD], 0, "no service defects")
     st["srv"].close()
     advance(st["owner"], 2)
@@ -330,6 +392,149 @@ def case_leftover_frame_bytes():
     eq(stats()[H_BAD], 0, "no service defects")
     st["srv"].close()
     advance(st["owner"], 2)
+
+
+def case_message_limit_2048():
+    fresh()
+    st = make_owner(on_text=echo_text, on_binary=echo_binary)
+    start_server(st)
+    token, guest, rest = upgrade_peer(st)
+    eq(rest, b"", "first peer clean")
+    text = "A" * 2048
+    binary = bytes(range(256)) * 8
+    eq(len(text), 2048, "text payload is 2048 bytes")
+    eq(len(binary), 2048, "binary payload is 2048 bytes")
+    # Outbound 2048-byte text and binary sends succeed and reach the wire.
+    eq(st["owner"].run(lambda: guest.send_text(text)), None, "2048-byte text send")
+    out = pump(st["owner"], token, 20)
+    eq(decode_frames(out), [(1, text.encode())], "2048-byte text frame")
+    eq(st["owner"].run(lambda: guest.send_bytes(binary)), None, "2048-byte binary send")
+    out = pump(st["owner"], token, 20)
+    eq(decode_frames(out), [(2, binary)], "2048-byte binary frame")
+    # Inbound 2048-byte text and binary echo, and the event payload is exact.
+    zt.send(token, client_frame(1, text.encode()))
+    out = pump(st["owner"], token, 20)
+    eq(decode_frames(out), [(1, text.encode())], "2048-byte text echoed")
+    eq(len(st["text"]), 1, "one text event")
+    eq(st["text"][-1].value, text, "text event payload exact")
+    zt.send(token, client_frame(2, binary))
+    out = pump(st["owner"], token, 20)
+    eq(decode_frames(out), [(2, binary)], "2048-byte binary echoed")
+    eq(len(st["binary"]), 1, "one binary event")
+    eq(st["binary"][-1].value, binary, "binary event payload exact")
+    # 2049-byte sends raise the documented ValueError.
+    raises(ValueError, st["owner"].run, lambda: guest.send_text("A" * 2049))
+    raises(ValueError, st["owner"].run, lambda: guest.send_bytes(b"A" * 2049))
+    eq(zt.state(token), 2, "peer still open after rejected sends")
+    eq(stats()[H_BAD], 0, "no service defects")
+    # Inbound 2049-byte text and binary close with 1009.
+    for opcode in (1, 2):
+        p2, g2, rest = upgrade_peer(st)
+        eq(rest, b"", "oversize peer clean")
+        zt.send(p2, client_frame(opcode, b"B" * 2049))
+        out = pump(st["owner"], p2, 12)
+        frames = decode_frames(out)
+        check(frames, "oversize message got a close frame")
+        eq(frames[0], (8, b"\x03\xf1"), "oversize close code 1009")
+        eq(zt.state(p2), 3, "oversize peer closed")
+        check(g2.closed, "oversize peer object closed")
+        check(any(e.source is g2 for e in st["closed"]),
+              "CLOSED event for oversize peer")
+    eq(stats()[H_BAD], 0, "no service defects after oversize messages")
+    st["srv"].close()
+    advance(st["owner"], 2)
+
+
+def case_event_overflow_closed():
+    fresh()
+    st = make_owner()
+    start_server(st)
+    peer, guest, rest = upgrade_peer(st)
+    eq(rest, b"", "first peer clean")
+    handle = st["owner"].handle
+    # Fill all 16 queue entries with small inbound binary events, draining none.
+    for i in range(16):
+        zt.send(peer, client_frame(2, bytes([i])))
+    for _ in range(6):
+        zt.step()
+    eq(stats()[H_BAD], 0, "full queue has no service defects")
+    # A WRITABLE event on a full queue evicts data, never gets lost.
+    st["owner"].run(lambda: guest.send_text("writable-on-full"))
+    zt.step()
+    events = st["owner"].run(lambda: znet.events(handle, 8))
+    events += st["owner"].run(lambda: znet.events(handle, 8))
+    eq(len(events), 16, "overflow batch full")
+    eq(sum(1 for e in events if e.kind == znet.WRITABLE and e.source is guest), 1,
+       "WRITABLE kept under overflow")
+    eq(sum(1 for e in events if e.kind == znet.BINARY), 15,
+       "one data event evicted for WRITABLE")
+    # Fill the queue again, then close the peer through the transport callback.
+    for i in range(16):
+        zt.send(peer, client_frame(2, bytes([i])))
+    for _ in range(6):
+        zt.step()
+    zt.close_peer(peer)
+    check(guest.closed, "closed peer object stale")
+    events = st["owner"].run(lambda: znet.events(handle, 8))
+    events += st["owner"].run(lambda: znet.events(handle, 8))
+    eq(len(events), 16, "closed overflow batch full")
+    closed = [e for e in events if e.kind == znet.CLOSED and e.source is guest]
+    eq(len(closed), 1, "CLOSED kept under overflow")
+    eq(closed[0].value, None, "CLOSED value None")
+    eq(sum(1 for e in events if e.kind == znet.BINARY), 15,
+       "one data event evicted for CLOSED")
+    eq(stats()[H_BAD], 0, "no service defects")
+    st["srv"].close()
+    zt.step()
+
+
+def case_stale_event_resignal():
+    fresh()
+    calls1 = []
+    owner = Owner(0, 1)
+    owner.handle = owner.run(lambda: znet.watch(lambda ctx, h: calls1.append(1)))
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
+    peer = zt.connect(8080)
+    zt.send(peer, standard_head())
+    for _ in range(4):
+        zt.step()
+    evs = owner.run(lambda: znet.events(owner.handle, 8))
+    req = [e.value for e in evs if e.kind == znet.REQUEST][0]
+    zt.dispatch(0)
+    calls1.clear()
+    guest = owner.run(lambda: req.upgrade_websocket())
+    check(guest is not None, "upgrade returned a peer")
+    for _ in range(4):
+        zt.step()
+    evs = owner.run(lambda: znet.events(owner.handle, 8))
+    found = False
+    for ev in evs:
+        if ev.kind == znet.WRITABLE and ev.source is guest:
+            found = True
+    check(found, "initial WRITABLE drained")
+    # Queue a WRITABLE event for owner generation 1, then move the slot to a
+    # new owner generation while the event stays queued and becomes stale.
+    owner.run(lambda: guest.send_text("stale-writable"))
+    zt.step()
+    zt.dispatch(0)
+    calls1.clear()
+    calls2 = []
+    owner2 = Owner(0, 2)
+    handle2 = owner2.run(lambda: znet.watch(lambda ctx, h: calls2.append(1)))
+    # The link record fills list(limit=1), so znws_append_events takes the
+    # fast path; only a deliverable event may re-signal the watch.
+    zt.publish(1, znet.PHASE_UP, 0, 1, 1, 0)
+    zt.dispatch(0)
+    calls2.clear()
+    evs = owner2.run(lambda: znet.events(handle2, 1))
+    eq([e.kind for e in evs], [znet.LINK_UP], "link record delivered")
+    eq(zt.dispatch(0), 0, "stale queued event does not re-signal")
+    eq(calls2, [], "no callback for stale event")
+    eq(owner2.run(lambda: znet.events(handle2, 8)), [],
+       "stale event discarded")
+    eq(stats()[H_BAD], 0, "no service defects")
+    owner.run(lambda: srv.close())
+    zt.step()
 
 
 def case_four_peers_echo():
@@ -548,6 +753,7 @@ def case_failed_upgrades():
 
     def upgrade(req, st):
         return req.upgrade_websocket(path="/chat", origin="http://example.com",
+                                     protocols=["chat", "superchat"],
                                      hosts=["server.example.com"])
 
     st = make_owner(upgrade=upgrade)
@@ -571,6 +777,12 @@ def case_failed_upgrades():
          b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
         ("missing Connection", standard_head(connection=False),
          b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        ("request body",
+         standard_head(extra="Content-Length: 4\r\n") + b"body",
+         b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        ("no common subprotocol",
+         standard_head(host="server.example.com", protocols="other"),
+         b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
     ]
     peer_events_before = (len(st["text"]), len(st["binary"]), len(st["writable"]),
                           len(st["closed"]))
@@ -587,6 +799,14 @@ def case_failed_upgrades():
         eq(len(st["requests"]), n_before + 1, name + ": request recorded")
         eq((len(st["text"]), len(st["binary"]), len(st["writable"]), len(st["closed"])),
            peer_events_before, name + ": no WebSocket events")
+        # The refused Request is stale as well.
+        req = st["requests"][-1]
+        raises_errno(EBADF, st["owner"].run, lambda req=req: req.path)
+        raises_errno(EBADF, st["owner"].run, lambda req=req: req.method)
+        raises_errno(EBADF, st["owner"].run, lambda req=req: req.reply(200))
+        raises_errno(EBADF, st["owner"].run, lambda req=req: req.close())
+        raises_errno(EBADF, st["owner"].run, lambda req=req: req.readinto(bytearray(1)))
+        raises_errno(EBADF, st["owner"].run, lambda req=req: req.upgrade_websocket())
     eq(stats()[H_BAD], 0, "no service defects")
     st["srv"].close()
     advance(st["owner"], 2)
@@ -664,11 +884,89 @@ def case_server_close_closed_events():
     eq(stats()[H_BAD], 0, "no service defects")
 
 
+def case_peer_finaliser():
+    fresh()
+    st = make_owner(on_text=echo_text)
+    start_server(st, clients=4)
+    opened = []
+    for _ in range(5):
+        token, guest, rest = upgrade_peer(st)
+        eq(rest, b"", "five peers clean")
+        opened.append((token, guest))
+    eq(stats()[H_ACCEPTED], 5, "four durable plus transient accepted")
+    eq(stats()[H_REFUSED], 0, "no peer refused")
+    token, guest = opened[0]
+    st["events"].clear()
+    st["writable"].clear()
+    st["text"].clear()
+    st["binary"].clear()
+    st["closed"].clear()
+    st["peers"].clear()
+    st["upgrades"].clear()
+    st["requests"].clear()
+    opened[0] = None
+    guest = None
+    ts_before = zt.tstats()
+    gc.collect()
+    gc.collect()
+    zt.step()
+    eq(zt.state(token), 3, "finaliser closed the transport")
+    eq(zt.tstats()[T_CLOSE], ts_before[T_CLOSE] + 1, "one transport close sent")
+    eq(stats()[H_PEERS_CLOSED], 1, "finaliser freed the peer slot")
+    eq(st["owner"].run(lambda: znet.events(st["owner"].handle, 8)), [],
+       "finaliser queues no CLOSED event")
+    # All five slots were full; a sixth peer proves the slot was freed.
+    p6, g6, rest = upgrade_peer(st)
+    eq(rest, b"", "replacement peer clean")
+    eq(stats()[H_ACCEPTED], 6, "new peer accepted after finaliser")
+    eq(stats()[H_REFUSED], 0, "no refusal after finaliser")
+    zt.send(p6, client_frame(1, b"alive"))
+    out = pump(st["owner"], p6, 6)
+    eq(decode_frames(out), [(1, b"alive")], "replacement peer works")
+    eq(stats()[H_BAD], 0, "no service defects")
+    st["srv"].close()
+    advance(st["owner"], 2)
+
+
+def case_orphan_listener_fallback():
+    fresh()
+    owner = Owner().start(lambda e: None)
+    # Fill the 32-entry deferred-close table and free every server entry.
+    for i in range(32):
+        port = 8000 + i
+        s = owner.run(lambda p=port: znet.http_listen(port=p, clients=1))
+        s.close()
+        owner.dispatch()
+    eq(zt.tstats()[T_LISTEN], 32, "32 listeners opened")
+    eq(zt.tstats()[T_LISTEN_CLOSE], 0, "32 listener closes deferred")
+    # Fill the 32-entry orphan table with listen_open shutdown orphans.
+    for i in range(32):
+        zt.hook(5, 0, 1, lambda ctx: zt.shutdown())
+        raises_errno(EBADF, owner.run,
+                     lambda p=9000 + i: znet.http_listen(port=p, clients=1))
+        check(zt.hook_state()[0], "listen_open hook ran")
+    eq(zt.tstats()[T_LISTEN], 64, "64 listeners opened")
+    eq(zt.tstats()[T_LISTEN_CLOSE], 0, "closes still wait for the step")
+    eq(stats()[H_BAD], 0, "no service defects while retaining orphans")
+    # The 33rd orphan fills a free server entry (fallback branch).
+    zt.hook(5, 0, 1, lambda ctx: zt.shutdown())
+    raises_errno(EBADF, owner.run, lambda: znet.http_listen(port=9100, clients=1))
+    eq(zt.tstats()[T_LISTEN], 65, "fallback listener opened")
+    eq(stats()[H_BAD], 0, "fallback retain counted no defect")
+    zt.step()
+    eq(zt.tstats()[T_LISTEN_CLOSE], 65, "every listener closed without a leak")
+    eq(stats()[H_BAD], 0, "no service defects after drain")
+
+
 CASES = [
     case_rfc6455_handshake,
+    case_upgrade_reuses_slot,
     case_leftover_frame_bytes,
+    case_stale_event_resignal,
     case_four_peers_echo,
     case_slow_reader_isolation,
+    case_message_limit_2048,
+    case_event_overflow_closed,
     case_fragmented_utf8_and_invalid,
     case_unmasked_frame_closes_1002,
     case_ping_pong_native,
@@ -676,6 +974,8 @@ CASES = [
     case_failed_upgrades,
     case_stale_sends,
     case_server_close_closed_events,
+    case_peer_finaliser,
+    case_orphan_listener_fallback,
 ]
 
 for case in CASES:

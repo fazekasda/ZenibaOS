@@ -85,6 +85,14 @@ typedef struct {
     bool writable_queued;
 } ws_peer_state_t;
 
+// One shared payload pool for queued TEXT/BINARY events, four full messages
+// (8 KiB) instead of 16 inline payloads per owner slot (~32 KiB per slot).
+#define ZNWS_PAYLOAD_BLOCK 64u
+#define ZNWS_PAYLOAD_BLOCKS 128u
+#define ZNWS_PAYLOAD_BYTES (ZNWS_PAYLOAD_BLOCKS * ZNWS_PAYLOAD_BLOCK)
+#define ZNWS_PAYLOAD_NONE 0xffffu
+_Static_assert(ZNWS_PAYLOAD_BYTES >= 4u * ZNWS_MESSAGE_MAX, "payload pool too small");
+
 typedef struct {
     uint8_t kind;
     uint8_t owner_slot;
@@ -93,15 +101,19 @@ typedef struct {
     uint32_t peer_generation;
     uint32_t service;
     uint16_t len;
-    uint8_t payload[ZNWS_MESSAGE_MAX];
+    uint16_t payload_off;
 } ws_event_t;
 
 typedef struct {
     ws_event_t items[ZNWS_EVENTS_MAX];
     uint8_t head;
     uint8_t count;
+    uint8_t pinned;
+    bool has_pinned;
 } ws_queue_t;
 
+static uint8_t ws_payload_pool[ZNWS_PAYLOAD_BYTES];
+static uint8_t ws_payload_used[ZNWS_PAYLOAD_BLOCKS];
 static ws_peer_state_t ws_peers[ZNHT_MAX_PEERS];
 static ws_queue_t ws_queues[ZO_SLOTS];
 MP_REGISTER_ROOT_POINTER(mp_obj_t znws_roots[ZO_SLOTS * ZNWS_EVENTS_MAX]);
@@ -165,19 +177,142 @@ void znws_deliver_signals(void) {
     }
 }
 
-static bool queue_push_locked(const ws_event_t *event, mp_obj_t source) {
+static bool payload_alloc_locked(uint32_t len, uint16_t *off) {
+    if (len == 0) {
+        *off = ZNWS_PAYLOAD_NONE;
+        return true;
+    }
+    if (len > ZNWS_MESSAGE_MAX) {
+        return false;
+    }
+    uint32_t blocks = (len + ZNWS_PAYLOAD_BLOCK - 1u) / ZNWS_PAYLOAD_BLOCK;
+    uint32_t run = 0;
+    for (uint32_t i = 0; i < ZNWS_PAYLOAD_BLOCKS; ++i) {
+        if (ws_payload_used[i]) {
+            run = 0;
+            continue;
+        }
+        if (++run == blocks) {
+            uint32_t start = i + 1u - blocks;
+            for (uint32_t j = start; j <= i; ++j) {
+                ws_payload_used[j] = 1;
+            }
+            *off = (uint16_t)(start * ZNWS_PAYLOAD_BLOCK);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void payload_free_locked(const ws_event_t *ev) {
+    if (ev->kind != ZNWS_EVENT_TEXT && ev->kind != ZNWS_EVENT_BINARY) {
+        return;
+    }
+    if (ev->payload_off == ZNWS_PAYLOAD_NONE || ev->len == 0) {
+        return;
+    }
+    uint32_t start = ev->payload_off / ZNWS_PAYLOAD_BLOCK;
+    uint32_t blocks = ((uint32_t)ev->len + ZNWS_PAYLOAD_BLOCK - 1u) / ZNWS_PAYLOAD_BLOCK;
+    for (uint32_t j = start; j < start + blocks && j < ZNWS_PAYLOAD_BLOCKS; ++j) {
+        ws_payload_used[j] = 0;
+    }
+}
+
+// Removes the entry at offset from head, freeing its payload and root.
+static void queue_drop_at_locked(uint8_t slot, uint8_t offset) {
+    ws_queue_t *q = &ws_queues[slot];
+    uint8_t at = (uint8_t)((q->head + offset) % ZNWS_EVENTS_MAX);
+    payload_free_locked(&q->items[at]);
+    MP_STATE_VM(znws_roots)[slot * ZNWS_EVENTS_MAX + at] = MP_OBJ_NULL;
+    for (uint8_t j = offset; j + 1u < q->count; ++j) {
+        uint8_t from = (uint8_t)((q->head + j + 1u) % ZNWS_EVENTS_MAX);
+        uint8_t to = (uint8_t)((q->head + j) % ZNWS_EVENTS_MAX);
+        q->items[to] = q->items[from];
+        MP_STATE_VM(znws_roots)[slot * ZNWS_EVENTS_MAX + to] =
+            MP_STATE_VM(znws_roots)[slot * ZNWS_EVENTS_MAX + from];
+    }
+    uint8_t tail = (uint8_t)((q->head + q->count - 1u) % ZNWS_EVENTS_MAX);
+    MP_STATE_VM(znws_roots)[slot * ZNWS_EVENTS_MAX + tail] = MP_OBJ_NULL;
+    q->count--;
+    if (q->has_pinned) {
+        if (offset == q->pinned) {
+            q->has_pinned = false;
+        } else if (offset < q->pinned) {
+            q->pinned--;
+        }
+    }
+}
+
+static bool queue_push_locked(const ws_event_t *event, mp_obj_t source, bool control) {
     uint8_t slot = event->owner_slot;
     if (slot >= ZO_SLOTS || source == MP_OBJ_NULL) {
         return false;
     }
     ws_queue_t *q = &ws_queues[slot];
     if (q->count >= ZNWS_EVENTS_MAX) {
-        return false;
+        if (!control) {
+            return false;
+        }
+        // A control event must never be lost under data overflow: drop the
+        // oldest queued data event to make room.
+        uint8_t victim = ZNWS_EVENTS_MAX;
+        for (uint8_t i = 0; i < q->count; ++i) {
+            if (q->has_pinned && i == q->pinned) {
+                continue;
+            }
+            uint8_t at = (uint8_t)((q->head + i) % ZNWS_EVENTS_MAX);
+            uint8_t kind = q->items[at].kind;
+            if (kind == ZNWS_EVENT_TEXT || kind == ZNWS_EVENT_BINARY) {
+                victim = i;
+                break;
+            }
+        }
+        if (victim == ZNWS_EVENTS_MAX) {
+            return false;
+        }
+        queue_drop_at_locked(slot, victim);
     }
     uint8_t at = (uint8_t)((q->head + q->count) % ZNWS_EVENTS_MAX);
     q->items[at] = *event;
     MP_STATE_VM(znws_roots)[slot * ZNWS_EVENTS_MAX + at] = source;
     q->count++;
+    return true;
+}
+
+static bool queue_push_control_locked(const ws_event_t *event, mp_obj_t source) {
+    return queue_push_locked(event, source, true);
+}
+
+static void queue_clear_slot_locked(uint8_t slot) {
+    if (slot >= ZO_SLOTS) {
+        return;
+    }
+    ws_queue_t *q = &ws_queues[slot];
+    for (uint8_t i = 0; i < q->count; ++i) {
+        uint8_t at = (uint8_t)((q->head + i) % ZNWS_EVENTS_MAX);
+        payload_free_locked(&q->items[at]);
+    }
+    memset(q, 0, sizeof(*q));
+    for (uint8_t i = 0; i < ZNWS_EVENTS_MAX; ++i) {
+        MP_STATE_VM(znws_roots)[slot * ZNWS_EVENTS_MAX + i] = MP_OBJ_NULL;
+    }
+}
+
+static bool queue_push_payload_locked(ws_event_t *event, mp_obj_t source, const uint8_t *data,
+    uint32_t len) {
+    uint16_t off = ZNWS_PAYLOAD_NONE;
+    if (!payload_alloc_locked(len, &off)) {
+        return false;
+    }
+    event->len = (uint16_t)len;
+    event->payload_off = off;
+    if (len > 0) {
+        memcpy(&ws_payload_pool[off], data, len);
+    }
+    if (!queue_push_locked(event, source, false)) {
+        payload_free_locked(event);
+        return false;
+    }
     return true;
 }
 
@@ -204,7 +339,7 @@ static bool queue_writable_locked(ws_peer_state_t *st) {
     ev.peer_slot = st->peer_slot;
     ev.peer_generation = st->peer_generation;
     ev.service = st->service;
-    if (!queue_push_locked(&ev, st->obj)) {
+    if (!queue_push_control_locked(&ev, st->obj)) {
         return false;
     }
     st->writable_queued = true;
@@ -244,22 +379,6 @@ int32_t znws_open_locked(uint32_t service, uint8_t slot, uint32_t generation,
     return 0;
 }
 
-void znws_open_undo_locked(uint32_t service, uint8_t slot, uint32_t generation) {
-    if (slot >= ZNHT_MAX_PEERS) {
-        return;
-    }
-    ws_peer_state_t *st = &ws_peers[slot];
-    if (st->active && st->service == service && st->peer_generation == generation) {
-        (void)znx_ws_invalidate(service, slot, generation);
-        if (st->obj != MP_OBJ_NULL) {
-            ((znws_peer_obj_t *)MP_OBJ_TO_PTR(st->obj))->open = false;
-        }
-        st->active = false;
-        st->obj = MP_OBJ_NULL;
-        st->writable_queued = false;
-    }
-}
-
 bool znws_peer_abort_locked(uint32_t service, uint8_t slot, uint32_t generation, bool emit_closed) {
     ws_peer_state_t *st = peer_state_locked(service, slot, generation);
     if (st == NULL) {
@@ -278,7 +397,7 @@ bool znws_peer_abort_locked(uint32_t service, uint8_t slot, uint32_t generation,
             ev.peer_slot = st->peer_slot;
             ev.peer_generation = st->peer_generation;
             ev.service = st->service;
-            if (queue_push_locked(&ev, source)) {
+            if (queue_push_control_locked(&ev, source)) {
                 note_wake_locked(st->owner_slot, st->owner_generation);
             }
         }
@@ -355,11 +474,7 @@ int32_t znws_read_locked(uint32_t service, uint8_t slot, uint32_t generation, ui
         ev.peer_slot = st->peer_slot;
         ev.peer_generation = st->peer_generation;
         ev.service = st->service;
-        ev.len = (uint16_t)step.len;
-        if (step.len > 0) {
-            memcpy(ev.payload, payload, step.len);
-        }
-        if (!queue_push_locked(&ev, st->obj)) {
+        if (!queue_push_payload_locked(&ev, st->obj, payload, step.len)) {
             return ZNWS_E_FULL;
         }
         note_wake_locked(st->owner_slot, st->owner_generation);
@@ -369,10 +484,7 @@ int32_t znws_read_locked(uint32_t service, uint8_t slot, uint32_t generation, ui
 
 void znws_owner_stopped(uint8_t slot, uint32_t generation) {
     if (slot < ZO_SLOTS) {
-        for (uint8_t i = 0; i < ZNWS_EVENTS_MAX; ++i) {
-            MP_STATE_VM(znws_roots)[slot * ZNWS_EVENTS_MAX + i] = MP_OBJ_NULL;
-        }
-        memset(&ws_queues[slot], 0, sizeof(ws_queues[slot]));
+        queue_clear_slot_locked(slot);
         ws_pending_signal[slot].on = false;
     }
     for (uint8_t i = 0; i < ZNHT_MAX_PEERS; ++i) {
@@ -402,12 +514,10 @@ void znws_clear_all(void) {
         st->obj = MP_OBJ_NULL;
     }
     for (uint8_t i = 0; i < ZO_SLOTS; ++i) {
-        memset(&ws_queues[i], 0, sizeof(ws_queues[i]));
+        queue_clear_slot_locked(i);
         ws_pending_signal[i].on = false;
-        for (uint8_t j = 0; j < ZNWS_EVENTS_MAX; ++j) {
-            MP_STATE_VM(znws_roots)[i * ZNWS_EVENTS_MAX + j] = MP_OBJ_NULL;
-        }
     }
+    memset(ws_payload_used, 0, sizeof(ws_payload_used));
 }
 
 // ---- event delivery ------------------------------------------------------
@@ -421,7 +531,7 @@ typedef struct {
 // Peeks the head deliverable event without removing it, discarding stale
 // WRITABLE events and events for another owner generation. Called with the
 // port lock held.
-static bool queue_peek_locked(uint8_t slot, uint32_t generation, ws_peek_t *out) {
+static bool queue_peek_locked(uint8_t slot, uint32_t generation, ws_peek_t *out, bool pin) {
     if (slot >= ZO_SLOTS) {
         return false;
     }
@@ -432,6 +542,7 @@ static bool queue_peek_locked(uint8_t slot, uint32_t generation, ws_peek_t *out)
         mp_obj_t source = MP_STATE_VM(znws_roots)[slot * ZNWS_EVENTS_MAX + at];
         if (ev->owner_slot != slot || ev->owner_generation != generation ||
             source == MP_OBJ_NULL) {
+            payload_free_locked(ev);
             MP_STATE_VM(znws_roots)[slot * ZNWS_EVENTS_MAX + at] = MP_OBJ_NULL;
             q->head = (uint8_t)((q->head + 1) % ZNWS_EVENTS_MAX);
             q->count--;
@@ -441,11 +552,16 @@ static bool queue_peek_locked(uint8_t slot, uint32_t generation, ws_peek_t *out)
             ws_peer_state_t *st = peer_state_locked(ev->service, ev->peer_slot,
                 ev->peer_generation);
             if (st == NULL) {
+                payload_free_locked(ev);
                 MP_STATE_VM(znws_roots)[slot * ZNWS_EVENTS_MAX + at] = MP_OBJ_NULL;
                 q->head = (uint8_t)((q->head + 1) % ZNWS_EVENTS_MAX);
                 q->count--;
                 continue;
             }
+        }
+        if (pin) {
+            q->pinned = 0;
+            q->has_pinned = true;
         }
         out->ev = *ev;
         out->source = source;
@@ -457,9 +573,11 @@ static bool queue_peek_locked(uint8_t slot, uint32_t generation, ws_peek_t *out)
 
 static void queue_pop_peek_locked(uint8_t slot, const ws_peek_t *peek) {
     ws_queue_t *q = &ws_queues[slot];
+    payload_free_locked(&q->items[peek->index]);
     MP_STATE_VM(znws_roots)[slot * ZNWS_EVENTS_MAX + peek->index] = MP_OBJ_NULL;
     q->head = (uint8_t)((q->head + 1) % ZNWS_EVENTS_MAX);
     q->count--;
+    q->has_pinned = false;
     if (peek->ev.kind == ZNWS_EVENT_WRITABLE) {
         ws_peer_state_t *st = peer_state_locked(peek->ev.service, peek->ev.peer_slot,
             peek->ev.peer_generation);
@@ -483,9 +601,11 @@ mp_obj_t znws_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
     mp_obj_t *items = NULL;
     mp_obj_list_get(list, &used, &items);
     if (used >= limit) {
-        // Still re-signal if events remain, as znet.events() expects.
+        // Still re-signal only if a deliverable event remains; stale queued
+        // events are discarded here and do not keep the watch awake.
+        ws_peek_t peek;
         uint32_t s = lock_state();
-        bool pending = slot < ZO_SLOTS && ws_queues[slot].count > 0;
+        bool pending = slot < ZO_SLOTS && queue_peek_locked(slot, generation, &peek, false);
         unlock_state(s);
         if (pending) {
             signal_owner(slot, generation);
@@ -493,10 +613,15 @@ mp_obj_t znws_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
         return list;
     }
     uint32_t room = limit - (uint32_t)used;
+    uint8_t payload[ZNWS_MESSAGE_MAX];
     for (uint32_t done = 0; done < room; ++done) {
         ws_peek_t peek;
         uint32_t s = lock_state();
-        bool have = queue_peek_locked(slot, generation, &peek);
+        bool have = queue_peek_locked(slot, generation, &peek, true);
+        if (have && (peek.ev.kind == ZNWS_EVENT_TEXT || peek.ev.kind == ZNWS_EVENT_BINARY) &&
+            peek.ev.len > 0) {
+            memcpy(payload, &ws_payload_pool[peek.ev.payload_off], peek.ev.len);
+        }
         unlock_state(s);
         if (!have) {
             break;
@@ -506,23 +631,29 @@ mp_obj_t znws_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
         nlr_buf_t nlr;
         if (nlr_push(&nlr) == 0) {
             if (peek.ev.kind == ZNWS_EVENT_TEXT) {
-                value = mp_obj_new_str((const char *)peek.ev.payload, peek.ev.len);
+                value = mp_obj_new_str((const char *)payload, peek.ev.len);
             } else if (peek.ev.kind == ZNWS_EVENT_BINARY) {
-                value = mp_obj_new_bytes(peek.ev.payload, peek.ev.len);
+                value = mp_obj_new_bytes(payload, peek.ev.len);
             }
             record = znws_make_record(peek.source, peek.ev.kind, value);
             mp_obj_list_append(list, record);
             nlr_pop();
         } else {
-            // Leave the event queued and rooted; nothing was taken.
+            // Leave the event queued and rooted; release the pin only.
+            s = lock_state();
+            if (slot < ZO_SLOTS && ws_queues[slot].has_pinned) {
+                ws_queues[slot].has_pinned = false;
+            }
+            unlock_state(s);
             nlr_jump(nlr.ret_val);
         }
         s = lock_state();
         queue_pop_peek_locked(slot, &peek);
         unlock_state(s);
     }
+    ws_peek_t peek;
     uint32_t s = lock_state();
-    bool pending = slot < ZO_SLOTS && ws_queues[slot].count > 0;
+    bool pending = slot < ZO_SLOTS && queue_peek_locked(slot, generation, &peek, false);
     unlock_state(s);
     if (pending) {
         signal_owner(slot, generation);

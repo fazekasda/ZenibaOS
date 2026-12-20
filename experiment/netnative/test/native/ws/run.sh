@@ -53,6 +53,20 @@ mutants=(
   'ws.rs|close_handshake_and_deadline|s/                        let _ = output\.peer_close\(close_code, now\);/                        let _ = close_code;/'
   # No peer CLOSED event is queued when the peer is aborted.
   'znet_ws.c|slow_reader_isolation|s/        if \(emit_closed\) \{/        if (false \&\& emit_closed) {/'
+  # A 2048-byte binary send is refused by an off-by-one C limit check.
+  'znet_ws.c|message_limit_2048|s/    if \(buf\.len > ZNWS_MESSAGE_MAX\) \{/    if (buf.len >= ZNWS_MESSAGE_MAX) {/'
+  # The C payload copy truncates an exact 2048-byte message.
+  'znet_ws.c|message_limit_2048|s/    event->len = \(uint16_t\)len;/    event->len = (uint16_t)(len == ZNWS_MESSAGE_MAX ? len - 1 : len);/'
+  # The upgrade commit counts an extra accepted peer/PCB for the upgrade.
+  'znet_http_server.c|upgrade_reuses_slot|s/    p->ws = accepted;/    p->ws = accepted;\n    if (accepted) {\n        stats.accepted++;\n        stats.peers_open++;\n    }/'
+  # A full queue drops control events instead of evicting queued data.
+  'znet_ws.c|event_overflow_closed|s/        if \(!control\) \{/        if (true || !control) {/'
+  # The fast path re-signals on stale queued events without a deliverable one.
+  'znet_ws.c|stale_event_resignal|s/        bool pending = slot < ZO_SLOTS && queue_peek_locked\(slot, generation, &peek, false\);/        bool pending = slot < ZO_SLOTS \&\& ws_queues[slot].count > 0; (void)peek;/'
+  # Dropping a live Peer finaliser does not abort its transport.
+  'znet_ws.c|peer_finaliser|s/            if \(!znht_ws_peer_abort_request_locked\(service, slot, gen, false\)\) \{\n                \(void\)znws_peer_abort_locked\(service, slot, gen, false\);\n            \}/            (void)service;\n            (void)slot;\n            (void)gen;/'
+  # The orphan listener fallback does not retain the token in a free entry.
+  'znet_http_server.c|orphan_listener_fallback|s/        orphan_listener_count\+\+;\n        return true;\n    \}\n    for \(uint8_t i = 0; i < ZNHT_MAX_SERVERS; \+\+i\) \{\n        if \(!servers\[i\]\.used\) \{/        orphan_listener_count++;\n        return true;\n    }\n    for (uint8_t i = 0; i < ZNHT_MAX_SERVERS; ++i) {\n        if (false \&\& !servers[i].used) {/'
 )
 
 mkdir -p "$work"

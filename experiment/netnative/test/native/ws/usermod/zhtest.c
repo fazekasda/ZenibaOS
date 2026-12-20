@@ -27,7 +27,7 @@
 #define MP_MAX 12u
 #define MP_RX 8192u
 #define MP_TX 32768u
-#define ML_MAX 64u
+#define ML_MAX 128u
 
 typedef struct {
     bool used;
@@ -238,12 +238,12 @@ static void t_listen_close(void *ctx, uint32_t listener) {
 
 static int32_t t_accept(void *ctx, uint32_t listener, uint32_t *conn) {
     (void)ctx;
-    tstat[2]++;
     maybe_hook(4);
     for (uint8_t p = 0; p < MP_MAX; ++p) {
         if (mpeers[p].used && mpeers[p].state == 1 && mpeers[p].listener == listener) {
             mpeers[p].state = 2;
             *conn = mpeers[p].token;
+            tstat[2]++;
             return 0;
         }
     }
