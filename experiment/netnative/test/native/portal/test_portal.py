@@ -318,7 +318,19 @@ def case_probes_fixed_local_url():
     eq(len(seen), 0, "probes never reach the app")
     eq(pstats()[P_REDIRECTS], len(probes), "redirects counted")
 
-    # The portal page and other local routes reach the app.
+    # Body-bearing foreign Host requests arrive as Head first; they must
+    # redirect before the app sees a REQUEST, for both body framings.
+    body_probes = [
+        ("Content-Length: 3\r\n", b"xyz", "Content-Length"),
+        ("Transfer-Encoding: chunked\r\n", b"3\r\nxyz\r\n0\r\n\r\n", "chunked"),
+    ]
+    for extra, body, label in body_probes:
+        out = exchange(owner, "POST", "/data", "evil.example", extra, body)
+        eq(out, REDIRECT, "foreign-Host POST body (%s) redirects" % label)
+    eq(seen, [], "body-bearing foreign requests never reach the app")
+    eq(pstats()[P_REDIRECTS], len(probes) + len(body_probes), "body redirects counted")
+
+    # The portal page and other local routes reach the app, including bodies.
     out = exchange(owner, "GET", "/portal", "192.168.4.1")
     check(out.startswith(b"HTTP/1.1 200 OK\r\n") and out.endswith(b"APP:/portal"),
           "portal route reaches app")
@@ -328,7 +340,12 @@ def case_probes_fixed_local_url():
     out = exchange(owner, "POST", "/data", "192.168.4.1", "Content-Length: 3\r\n", b"xyz")
     check(out.startswith(b"HTTP/1.1 200 OK\r\n") and out.endswith(b"APP:/data"),
           "POST app route reaches app")
-    eq(seen, [("GET", "/portal"), ("GET", "/data"), ("POST", "/data")], "app requests delivered")
+    out = exchange(owner, "POST", "/data", "192.168.4.1",
+                   "Transfer-Encoding: chunked\r\n", b"3\r\nxyz\r\n0\r\n\r\n")
+    check(out.startswith(b"HTTP/1.1 200 OK\r\n") and out.endswith(b"APP:/data"),
+          "chunked POST app route reaches app")
+    eq(seen, [("GET", "/portal"), ("GET", "/data"), ("POST", "/data"),
+              ("POST", "/data")], "app requests delivered")
 
     # Leaving portal mode stops probe interception; the app sees the request.
     owner.run(lambda: srv.portal(None))
@@ -599,6 +616,55 @@ def case_finaliser_teardown():
     eq(pstats()[P_TEARDOWNS], 1, "server finaliser teardown counted")
 
 
+def case_service_runs_on_core0():
+    fresh()
+    owner = Owner().start(lambda e: None)
+    zt.ap(True, 0, 1)
+    srv = owner.run(lambda: znet.http_listen(port=80, clients=2))
+    eq(zt.offcore(), 0, "no service callbacks before enable")
+
+    # Enable and disable from the core 0 foreground dispatcher.
+    owner.run(lambda: srv.portal("/portal"))
+    check(svc()[S_PORT_HELD] and svc()[S_DNS_EN], "enable on core 0")
+    eq(zt.offcore(), 0, "enable service calls ran on core 0")
+    owner.run(lambda: srv.portal(None))
+    assert_released("core 0 disable")
+    eq(zt.offcore(), 0, "disable service calls ran on core 0")
+
+    # An off-core portal call is refused before touching the service.
+    raises(RuntimeError, zt.call_core, 0, 1, 1, lambda ctx: srv.portal("/portal"))
+    eq(pstats()[P_ENABLES], 1, "off-core enable did not run")
+    eq(zt.offcore(), 0, "off-core enable made no service call")
+    assert_released("off-core enable refusal")
+
+    # Close from core 1 defers its teardown to the next core 0 step.
+    owner.run(lambda: srv.portal("/portal"))
+    eq(zt.offcore(), 0, "re-enable service calls ran on core 0")
+    zt.call_core(0, 1, 1, lambda ctx: srv.close())
+    eq(zt.offcore(), 0, "off-core close ran no service callback")
+    check(svc()[S_PORT_HELD] and svc()[S_DNS_EN], "off-core close deferred teardown")
+    check(zt.pending(), "off-core close marks a step pending")
+    zt.step()
+    assert_released("close deferred to core 0 step")
+    eq(zt.offcore(), 0, "close teardown ran on core 0")
+
+    # A finaliser that runs on core 1 likewise defers to the next core 0 step.
+    srv = owner.run(lambda: znet.http_listen(port=80, clients=2))
+    owner.run(lambda: srv.portal("/portal"))
+    check(svc()[S_PORT_HELD] and svc()[S_DNS_EN], "second server portal active")
+    zt.core(1)
+    srv = None
+    gc.collect()
+    gc.collect()
+    zt.core(0)
+    eq(zt.offcore(), 0, "off-core finaliser ran no service callback")
+    check(svc()[S_PORT_HELD] and svc()[S_DNS_EN], "off-core finaliser deferred teardown")
+    check(zt.pending(), "off-core finaliser marks a step pending")
+    zt.step()
+    assert_released("finaliser deferred to core 0 step")
+    eq(zt.offcore(), 0, "finaliser teardown ran on core 0")
+
+
 CASES = [
     case_enable_and_rollback,
     case_rollback_every_step,
@@ -607,6 +673,7 @@ CASES = [
     case_dhcp_dns_lifecycle,
     case_teardown_on_each_trigger,
     case_finaliser_teardown,
+    case_service_runs_on_core0,
     case_arguments_and_ownership,
 ]
 

@@ -78,6 +78,17 @@ static uint32_t mut_bad[8];
 static const qstr zhtest_http_client_qstr __attribute__((unused)) = MP_QSTR_request;
 static uint32_t hook_depth; // lock depth observed at the armed transport hook
 static bool hook_ran;
+// Simulated core of the current execution and of the top-level script (which
+// runs finalisers when GC collects there). Service callbacks record any run
+// outside core 0 so the test can flag a core contract violation.
+static uint32_t cur_core;
+static uint32_t ambient_core;
+static uint32_t svc_offcore;
+static void svc_note_core(void) {
+    if (cur_core != 0) {
+        svc_offcore++;
+    }
+}
 
 void znht_test_note_mutation(uint8_t op) {
     if (op >= 1 && op <= 8) {
@@ -117,6 +128,10 @@ void zi_port_bound(uint8_t *slot, uint32_t *generation) {
 
 mp_obj_t *zi_port_roots(uint8_t slot) {
     return &MP_STATE_VM(zhtest_roots)[slot * ZO_PER_SLOT];
+}
+
+bool zi_port_core0(void) {
+    return cur_core == 0;
 }
 
 static uint8_t hook_op;      // 0 none, 1 recv, 2 send, 3 close, 4 accept
@@ -348,6 +363,7 @@ static svc_model_t svc;
 
 static void svc_model_reset(void) {
     memset(&svc, 0, sizeof(svc));
+    svc_offcore = 0;
     svc.ap_address = 0x0104a8c0u; // 192.168.4.1 in network byte order in memory
     svc.epoch = 7;
     svc.vm_epoch = 1;
@@ -364,6 +380,7 @@ static void port_log_add(uint16_t *log, uint32_t *n, uint16_t port) {
 
 static int s_ap_query(void *ctx, uint8_t slot, uint32_t generation, znp_ap_t *out) {
     (void)ctx;
+    svc_note_core();
     svc.ap_queries++;
     memset(out, 0, sizeof(*out));
     if (svc.ap_active && slot == svc.ap_slot && generation == svc.ap_gen) {
@@ -380,6 +397,7 @@ static int s_ap_query(void *ctx, uint8_t slot, uint32_t generation, znp_ap_t *ou
 
 static int s_port_acquire(void *ctx, uint16_t port) {
     (void)ctx;
+    svc_note_core();
     svc.port_acquires++;
     port_log_add(svc.acquired_ports, &svc.acquired_n, port);
     if (svc.port_fail) {
@@ -399,6 +417,7 @@ static int s_port_acquire(void *ctx, uint16_t port) {
 
 static void s_port_release(void *ctx, uint16_t port) {
     (void)ctx;
+    svc_note_core();
     svc.port_releases++;
     port_log_add(svc.released_ports, &svc.released_n, port);
     if (svc.port_held && svc.held_port == port) {
@@ -410,6 +429,7 @@ static void s_port_release(void *ctx, uint16_t port) {
 static int s_dns_open(void *ctx, const zn_identity_t *id, uint32_t interface_epoch, uint32_t address,
                       bool ap_active) {
     (void)ctx;
+    svc_note_core();
     svc.dns_opens++;
     if (svc.dns_fail_code != 0) {
         return svc.dns_fail_code;
@@ -437,6 +457,7 @@ static int s_dns_open(void *ctx, const zn_identity_t *id, uint32_t interface_epo
 
 static int s_dns_close(void *ctx) {
     (void)ctx;
+    svc_note_core();
     svc.dns_closes++;
     svc.dns_enabled = false;
     return svc.dns_close_fail ? ZN_STATUS_IO : ZN_STATUS_OK;
@@ -444,6 +465,7 @@ static int s_dns_close(void *ctx) {
 
 static int s_dhcp_dns(void *ctx, bool on, uint32_t address) {
     (void)ctx;
+    svc_note_core();
     svc.dhcp_calls++;
     if (on && svc.dhcp_fail) {
         return -1;
@@ -625,14 +647,39 @@ static mp_obj_t zhp_stats(void) {
 static MP_DEFINE_CONST_FUN_OBJ_0(zhp_stats_obj, zhp_stats);
 
 static mp_obj_t zhp_portal_reset(void) {
+    uint32_t saved = cur_core;
+    cur_core = 0;
     znpt_reset();
+    cur_core = saved;
     return mp_const_none;
 }
+
+static mp_obj_t zhp_offcore(void) {
+    return mp_obj_new_int_from_uint(svc_offcore);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zhp_offcore_obj, zhp_offcore);
+
+// Set the simulated core used by top-level script calls (and by finalisers
+// run during gc.collect() there). Guest dispatcher calls use their slot's
+// core; call_core() overrides that for one call.
+static mp_obj_t zh_core(mp_obj_t core_in) {
+    mp_int_t c = mp_obj_get_int(core_in);
+    if (c != 0 && c != 1) {
+        mp_raise_ValueError(MP_ERROR_TEXT("core 0 or 1"));
+    }
+    ambient_core = (uint32_t)c;
+    cur_core = (uint32_t)c;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zh_core_obj, zh_core);
 static MP_DEFINE_CONST_FUN_OBJ_0(zhp_portal_reset_obj, zhp_portal_reset);
 
 // ---- model API -----------------------------------------------------------
 
 static mp_obj_t zh_reset(size_t n_args, const mp_obj_t *args) {
+    uint32_t saved = cur_core;
+    cur_core = 0;
+    ambient_core = 0;
     if (!installed) {
         zno_install();
         installed = true;
@@ -665,13 +712,17 @@ static mp_obj_t zh_reset(size_t n_args, const mp_obj_t *args) {
     lock_releases = 0;
     memset(mut_seen, 0, sizeof(mut_seen));
     memset(mut_bad, 0, sizeof(mut_bad));
+    cur_core = saved;
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zh_reset_obj, 0, 1, zh_reset);
 
 static mp_obj_t zh_restart(void) {
+    uint32_t saved = cur_core;
+    cur_core = 0;
     znht_reset();
     znht_step(clock_ms);
+    cur_core = saved;
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zh_restart_obj, zh_restart);
@@ -684,11 +735,12 @@ static mp_obj_t zh_launch(mp_obj_t slot_in, mp_obj_t gen_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(zh_launch_obj, zh_launch);
 
-static mp_obj_t zh_call(mp_obj_t slot_in, mp_obj_t gen_in, mp_obj_t fn) {
-    uint8_t slot = slot_arg(slot_in);
+static mp_obj_t call_on_core(uint8_t slot, uint32_t gen, uint32_t core, mp_obj_t fn) {
+    uint32_t saved_core = cur_core;
+    cur_core = core;
     bound = true;
     bound_slot = slot;
-    bound_generation = u32(gen_in);
+    bound_generation = gen;
     mp_obj_t r = MP_OBJ_NULL;
     nlr_buf_t nlr;
     if (nlr_push(&nlr) == 0) {
@@ -696,15 +748,37 @@ static mp_obj_t zh_call(mp_obj_t slot_in, mp_obj_t gen_in, mp_obj_t fn) {
         nlr_pop();
     } else {
         bound = false;
+        cur_core = saved_core;
         nlr_jump(nlr.ret_val);
     }
     bound = false;
+    cur_core = saved_core;
     return r;
+}
+
+// Call with the slot's core: slot 0 foreground on core 0, slot 1 worker on
+// core 1.
+static mp_obj_t zh_call(mp_obj_t slot_in, mp_obj_t gen_in, mp_obj_t fn) {
+    uint8_t slot = slot_arg(slot_in);
+    return call_on_core(slot, u32(gen_in), slot == 0 ? 0u : 1u, fn);
 }
 static MP_DEFINE_CONST_FUN_OBJ_3(zh_call_obj, zh_call);
 
+// call_core(slot, generation, core, fn): guest call on an explicit core.
+static mp_obj_t zh_call_core(size_t n_args, const mp_obj_t *args) {
+    (void)n_args;
+    mp_int_t c = mp_obj_get_int(args[2]);
+    if (c != 0 && c != 1) {
+        mp_raise_ValueError(MP_ERROR_TEXT("core 0 or 1"));
+    }
+    return call_on_core(slot_arg(args[0]), u32(args[1]), (uint32_t)c, args[3]);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zh_call_core_obj, 4, 4, zh_call_core);
+
 static mp_obj_t zh_dispatch(mp_obj_t slot_in) {
     uint8_t slot = slot_arg(slot_in);
+    uint32_t saved_core = cur_core;
+    cur_core = slot == 0 ? 0u : 1u;
     mp_int_t ran = 0;
     uint32_t generation, handle;
     while (zo_next_ready(slot, 0, &generation, &handle)) {
@@ -726,11 +800,13 @@ static mp_obj_t zh_dispatch(mp_obj_t slot_in) {
             nlr_pop();
         } else {
             bound = false;
+            cur_core = saved_core;
             nlr_jump(nlr.ret_val);
         }
         bound = false;
         ran++;
     }
+    cur_core = saved_core;
     return MP_OBJ_NEW_SMALL_INT(ran);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zh_dispatch_obj, zh_dispatch);
@@ -745,7 +821,10 @@ static mp_obj_t zh_stop(mp_obj_t slot_in) {
 static MP_DEFINE_CONST_FUN_OBJ_1(zh_stop_obj, zh_stop);
 
 static mp_obj_t zh_owner_stopped(mp_obj_t slot_in, mp_obj_t gen_in) {
+    uint32_t saved = cur_core;
+    cur_core = ambient_core;
     znht_owner_stopped(slot_arg(slot_in), u32(gen_in));
+    cur_core = saved;
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(zh_owner_stopped_obj, zh_owner_stopped);
@@ -760,7 +839,10 @@ static mp_obj_t zh_publish(size_t n_args, const mp_obj_t *args) {
     s.cause = (zn_link_cause_t)mp_obj_get_int(args[2]);
     s.interface_epoch = u32(args[3]);
     s.sequence = u32(args[4]);
+    uint32_t saved = cur_core;
+    cur_core = 0;
     znb_publish(&s, (zn_status_t)mp_obj_get_int(args[5]));
+    cur_core = saved;
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zh_publish_obj, 6, 6, zh_publish);
@@ -776,7 +858,10 @@ static mp_obj_t zh_step(size_t n_args, const mp_obj_t *args) {
     if (n_args > 0) {
         clock_ms += u32(args[0]);
     }
+    uint32_t saved = cur_core;
+    cur_core = 0;
     znht_step(clock_ms);
+    cur_core = saved;
     return mp_obj_new_int_from_uint(clock_ms);
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zh_step_obj, 0, 1, zh_step);
@@ -906,7 +991,10 @@ static mp_obj_t zh_hstats(void) {
 static MP_DEFINE_CONST_FUN_OBJ_0(zh_hstats_obj, zh_hstats);
 
 static mp_obj_t zh_shutdown(void) {
+    uint32_t saved = cur_core;
+    cur_core = 0;
     znht_shutdown();
+    cur_core = saved;
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zh_shutdown_obj, zh_shutdown);
@@ -993,11 +1081,14 @@ static const mp_rom_map_elem_t zh_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_svc), MP_ROM_PTR(&zhp_svc_obj) },
     { MP_ROM_QSTR(MP_QSTR_ports), MP_ROM_PTR(&zhp_ports_obj) },
     { MP_ROM_QSTR(MP_QSTR_pstats), MP_ROM_PTR(&zhp_stats_obj) },
+    { MP_ROM_QSTR(MP_QSTR_offcore), MP_ROM_PTR(&zhp_offcore_obj) },
     { MP_ROM_QSTR(MP_QSTR_portal_reset), MP_ROM_PTR(&zhp_portal_reset_obj) },
+    { MP_ROM_QSTR(MP_QSTR_core), MP_ROM_PTR(&zh_core_obj) },
     { MP_ROM_QSTR(MP_QSTR_reset), MP_ROM_PTR(&zh_reset_obj) },
     { MP_ROM_QSTR(MP_QSTR_restart), MP_ROM_PTR(&zh_restart_obj) },
     { MP_ROM_QSTR(MP_QSTR_launch), MP_ROM_PTR(&zh_launch_obj) },
     { MP_ROM_QSTR(MP_QSTR_call), MP_ROM_PTR(&zh_call_obj) },
+    { MP_ROM_QSTR(MP_QSTR_call_core), MP_ROM_PTR(&zh_call_core_obj) },
     { MP_ROM_QSTR(MP_QSTR_dispatch), MP_ROM_PTR(&zh_dispatch_obj) },
     { MP_ROM_QSTR(MP_QSTR_stop), MP_ROM_PTR(&zh_stop_obj) },
     { MP_ROM_QSTR(MP_QSTR_shutdown), MP_ROM_PTR(&zh_shutdown_obj) },

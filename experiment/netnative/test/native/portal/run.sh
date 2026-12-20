@@ -35,10 +35,10 @@ mutants=(
   # Failed enable does not roll back the completed steps.
   'znet_portal.c|enable_and_rollback|s/        release_steps\(undo\);/        (void)undo;/'
   # The rollback plan is ignored, so a failed DNS open leaks port 80.
-  'znet_portal.c|enable_and_rollback|s/        znp_steps_t undo = znx_portal_rollback\(done, failed_step\);/        znp_steps_t undo = 0;\n        (void)failed_step;/'
+  'znet_portal.c|enable_and_rollback|s/        znp_steps_t undo = znx_portal_rollback\(done, failed_step\);/        znp_steps_t undo = ZNP_STEP_NONE;\n        (void)failed_step;/'
   # The error code is passed as the failed step mask; only IO happens to
   # leave all completed bits set, so BUSY/INVALID leak port 80.
-  'znet_portal.c|rollback_every_step|s/znx_portal_rollback\(done, failed_step\);/znx_portal_rollback(done, (znp_steps_t)failure);\n        (void)failed_step;/'
+  'znet_portal.c|rollback_every_step|s/znx_portal_rollback\(done, failed_step\);/znx_portal_rollback(done, (znp_steps_t){(uint32_t)failure});\n        (void)failed_step;/'
   # DNS open receives the captured epoch instead of the live current epoch.
   'znet_portal.c|epoch_change_before_dns_open|s/current\.interface_epoch, ap\.address/ap.interface_epoch, ap.address/'
   # The server finaliser drops its own portal teardown step.
@@ -50,11 +50,11 @@ mutants=(
   # The AP-active check is skipped, so enable tries DNS without a claim.
   'znet_portal.c|enable_and_rollback|s/                                            ap\.active \? 1u : 0u, path, \(uint32_t\)path_len\);/                                            1u, path, (uint32_t)path_len);/'
   # A failed enable does not release DHCP DNS (disable path leaves it on).
-  'znet_portal.c|enable_and_rollback|s/    if \(steps & ZNP_STEP_DHCP\) \{/    if (0 \&\& (steps \& ZNP_STEP_DHCP)) {/'
+  'znet_portal.c|enable_and_rollback|s/    if \(znp_steps_has\(steps, ZNP_STEP_DHCP\)\) \{/    if (false \&\& znp_steps_has(steps, ZNP_STEP_DHCP)) {/'
   # A failed enable does not close DNS, leaving UDP 53 open.
-  'znet_portal.c|enable_and_rollback|s/    if \(steps & ZNP_STEP_DNS\) \{/    if (0 \&\& (steps \& ZNP_STEP_DNS)) {/'
+  'znet_portal.c|enable_and_rollback|s/    if \(znp_steps_has\(steps, ZNP_STEP_DNS\)\) \{/    if (false \&\& znp_steps_has(steps, ZNP_STEP_DNS)) {/'
   # Port 80 is not released after a failed enable.
-  'znet_portal.c|enable_and_rollback|s/    if \(steps & ZNP_STEP_PORT80\) \{/    if (0 \&\& (steps \& ZNP_STEP_PORT80)) {/'
+  'znet_portal.c|enable_and_rollback|s/    if \(znp_steps_has\(steps, ZNP_STEP_PORT80\)\) \{/    if (false \&\& znp_steps_has(steps, ZNP_STEP_PORT80)) {/'
   # Every enable reuses identity sequence 1 instead of a fresh one.
   'znet_portal.c|enable_and_rollback|s/    identity\.sequence = new_sequence\(\);/    identity.sequence = new_sequence() * 0u + 1u;/'
   # The caller ownership check is skipped.
@@ -72,6 +72,14 @@ mutants=(
   # The server port must be 80; removing the check allows other ports.
   'portal.rs|enable_and_rollback|s/    if port != HTTP_PORT \{/    if false \&\& port != HTTP_PORT {/'
   'ffi/portal.rs|probes_fixed_local_url|s/        match portal::fixed_location\(p\.path\(\), out\) \{/        match portal::fixed_location(host, out) {/'
+  # The Head-with-body path skips the portal decision, so a body-bearing
+  # foreign-Host request reaches the app.
+  'znet_http_server.c|probes_fixed_local_url|s/            if \(redir > 0\) \{/            if (false \&\& redir > 0) {/'
+  # Off-core Server.portal() no longer refuses before calling the service.
+  'znet_portal.c|service_runs_on_core0|s/    if \(!zi_port_core0\(\)\) \{\n        mp_raise_msg\(\&mp_type_RuntimeError, MP_ERROR_TEXT\("core 0 only"\)\);\n    \}/    (void)0;/'
+  # Teardown from core 1 runs its service calls on the calling core instead
+  # of deferring to core 0.
+  'znet_portal.c|service_runs_on_core0|s/    if \(!zi_port_core0\(\)\) \{\n        return;\n    \}/    (void)0;/'
 )
 
 mkdir -p "$work"

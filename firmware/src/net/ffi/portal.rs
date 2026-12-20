@@ -123,12 +123,22 @@ pub unsafe extern "C" fn znx_portal_classify(
     })
 }
 
+/// One-member wrapper matching the C `znp_steps_t`. In C it is a distinct
+/// type, so a `znp_error_t` cannot be passed as a step bit.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ZnpSteps {
+    pub bits: u32,
+}
+
 /// The steps to undo after `failed_step` failed given `done` completed. Both
 /// arguments are bit masks of `ZNP_STEP_*` values (never an error code).
 /// Returns a bit mask of `ZNP_STEP_*` values.
 #[unsafe(no_mangle)]
-pub extern "C" fn znx_portal_rollback(done: u32, failed_step: u32) -> u32 {
-    portal::rollback_plan(done, failed_step)
+pub extern "C" fn znx_portal_rollback(done: ZnpSteps, failed_step: ZnpSteps) -> ZnpSteps {
+    ZnpSteps {
+        bits: portal::rollback_plan(done.bits, failed_step.bits),
+    }
 }
 
 /// Whether an active portal must tear down for a trigger. Returns 1 or 0.

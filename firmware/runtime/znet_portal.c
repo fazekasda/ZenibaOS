@@ -86,18 +86,18 @@ static void release_steps(znp_steps_t steps) {
     if (service == NULL) {
         return;
     }
-    if (steps & ZNP_STEP_DHCP) {
+    if (znp_steps_has(steps, ZNP_STEP_DHCP)) {
         if (service->dhcp_dns != NULL &&
             service->dhcp_dns(service_ctx, false, 0) != 0) {
             stats.errors++;
         }
     }
-    if (steps & ZNP_STEP_DNS) {
+    if (znp_steps_has(steps, ZNP_STEP_DNS)) {
         if (service->dns_close != NULL && service->dns_close(service_ctx) != 0) {
             stats.errors++;
         }
     }
-    if (steps & ZNP_STEP_PORT80) {
+    if (znp_steps_has(steps, ZNP_STEP_PORT80)) {
         if (service->port_release != NULL) {
             service->port_release(service_ctx, 80);
         }
@@ -112,7 +112,8 @@ static bool pending_teardown_locked(uint32_t trigger) {
     P.active = false;
     P.pending = true;
     P.tearing = true;
-    P.applied &= (ZNP_STEP_PORT80 | ZNP_STEP_DNS | ZNP_STEP_DHCP | ZNP_STEP_PROBES);
+    P.applied.bits &= (ZNP_STEP_PORT80.bits | ZNP_STEP_DNS.bits | ZNP_STEP_DHCP.bits |
+                       ZNP_STEP_PROBES.bits);
     switch (trigger) {
         case ZNP_TRIGGER_SERVER_CLOSE:
             stats.server_closes++;
@@ -196,6 +197,9 @@ static mp_obj_t znpt_server_portal(size_t n_args, const mp_obj_t *pos_args, mp_m
     if (!znht_server_info(self, &info) || !znht_server_caller_owns(self) || !info.open) {
         raise_portal(ZNP_E_CLOSED);
     }
+    if (!zi_port_core0()) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("core 0 only"));
+    }
 
     bool disable = a[ARG_path].u_obj != MP_OBJ_NULL && a[ARG_path].u_obj == mp_const_none;
     if (disable) {
@@ -245,7 +249,7 @@ static mp_obj_t znpt_server_portal(size_t n_args, const mp_obj_t *pos_args, mp_m
     memset(&ap, 0, sizeof(ap));
     int ap_rc = svc->ap_query(svc_ctx, info.slot, info.owner_generation, &ap);
     if (ap_rc != 0) {
-        raise_portal(ap_rc < 0 ? ap_rc : (int32_t)ZNP_E_IO);
+        raise_portal(ZNP_E_IO);
     }
     int32_t check = znx_portal_check_enable(port < 0 || port > 65535 ? 0u : (uint32_t)port, 1, 1,
                                             ap.active ? 1u : 0u, path, (uint32_t)path_len);
@@ -274,7 +278,7 @@ static mp_obj_t znpt_server_portal(size_t n_args, const mp_obj_t *pos_args, mp_m
     P.owner_slot = info.slot;
     P.owner_generation = info.owner_generation;
     P.portal_epoch = ap.interface_epoch;
-    P.applied = 0;
+    P.applied = ZNP_STEP_NONE;
     P.ap = ap;
     identity.sequence = new_sequence();
     P.identity = identity;
@@ -290,14 +294,14 @@ static mp_obj_t znpt_server_portal(size_t n_args, const mp_obj_t *pos_args, mp_m
         failure = ZNP_E_CONFLICT;
         failed_step = ZNP_STEP_PORT80;
     } else {
-        done |= ZNP_STEP_PORT80;
+        done = znp_steps_add(done, ZNP_STEP_PORT80);
         // 2. Re-query the live AP state: the identity keeps the epoch captured
         // at enable time, while DNS open checks it against the current epoch.
         znp_ap_t current;
         memset(&current, 0, sizeof(current));
         int current_rc = svc->ap_query(svc_ctx, info.slot, info.owner_generation, &current);
         if (current_rc != 0) {
-            failure = current_rc < 0 ? (znp_error_t)current_rc : ZNP_E_IO;
+            failure = ZNP_E_IO;
             failed_step = ZNP_STEP_DNS;
         } else if (!current.active) {
             failure = ZNP_E_NO_AP;
@@ -311,14 +315,14 @@ static mp_obj_t znpt_server_portal(size_t n_args, const mp_obj_t *pos_args, mp_m
                 failure = (znp_error_t)mapped;
                 failed_step = ZNP_STEP_DNS;
             } else {
-                done |= ZNP_STEP_DNS;
+                done = znp_steps_add(done, ZNP_STEP_DNS);
                 // 4. Switch DHCP to advertise the AP address as DNS.
                 int dhcp_rc = svc->dhcp_dns(svc_ctx, true, ap.address);
                 if (dhcp_rc != 0) {
                     failure = ZNP_E_IO;
                     failed_step = ZNP_STEP_DHCP;
                 } else {
-                    done |= ZNP_STEP_DHCP;
+                    done = znp_steps_add(done, ZNP_STEP_DHCP);
                     // 5. Arm probe interception for this server.
                     int32_t cfg;
 #ifdef ZNHT_TEST
@@ -336,7 +340,7 @@ static mp_obj_t znpt_server_portal(size_t n_args, const mp_obj_t *pos_args, mp_m
                         failure = (znp_error_t)cfg;
                         failed_step = ZNP_STEP_PROBES;
                     } else {
-                        done |= ZNP_STEP_PROBES;
+                        done = znp_steps_add(done, ZNP_STEP_PROBES);
                     }
                 }
             }
@@ -345,9 +349,6 @@ static mp_obj_t znpt_server_portal(size_t n_args, const mp_obj_t *pos_args, mp_m
 
     if (failure != 0) {
         znp_steps_t undo = znx_portal_rollback(done, failed_step);
-        if (done & ZNP_STEP_PROBES) {
-            znx_portal_disable();
-        }
         release_steps(undo);
         s = zno_port_lock();
         P.enabling = false;
@@ -394,6 +395,12 @@ void znpt_server_closed(uint8_t server_slot, uint32_t server_generation) {
 }
 
 void znpt_step(void) {
+    // Service callbacks may only run on core 0. A teardown marked from core 1
+    // (server close, finaliser, owner stop) stays pending for the next
+    // core 0 znht_step().
+    if (!zi_port_core0()) {
+        return;
+    }
     teardown_t td;
     bool have = false;
     uint32_t s = zno_port_lock();

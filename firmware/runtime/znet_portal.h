@@ -26,12 +26,17 @@
 //       OSError: EADDRINUSE (port conflict), EPERM (no active AP claim),
 //       ENODEV (no service), EBADF (closed server or another instance), EBUSY
 //       (a portal transition is running), EIO (driver failure) or ValueError
-//       (bad path). It never binds or intercepts TLS port 443.
+//       (bad path); RuntimeError when called off core 0. It never binds or
+//       intercepts TLS port 443. Enable and disable run the service calls on
+//       core 0 and must therefore be called from the core 0 dispatcher (the
+//       foreground app).
 //   Server.portal(None) -> None
 //       Stops probe handling, DHCP DNS advertisement and the DNS responder
 //       and releases both reservations. Idempotent. Teardown also happens on
 //       server close/finaliser, owner stop, reset/shutdown, an interface epoch
-//       change and any link change away from an up hotspot.
+//       change and any link change away from an up hotspot. Close, finaliser,
+//       owner stop and link teardown may be called from either core; their
+//       service calls are deferred to the next core 0 znht_step()/znpt_step().
 //   The direct address is http://192.168.4.1/ (or the chosen path). Common
 //       connectivity probes and foreign Host headers get 302 Found with that
 //       fixed local Location built from the AP address, never from the
@@ -44,13 +49,18 @@
 // Rust rules only and never calls the service.
 //
 // Service table (implemented by the core 0 network service or the host
-// fixture). All calls run on core 0, never with the port lock held:
+// fixture). All calls run on core 0, never with the port lock held. The
+// binding proves this instead of relying on the caller: Server.portal()
+// refuses off core 0 through zi_port_core0() before touching the service,
+// and znpt_step() (the only path that runs teardown service calls) returns
+// while off core 0 so znht_step() performs them on core 0.
 //
 //   ap_query(ctx, slot, generation, out)
 //       Returns 0 with out->active true and the live AP claim's address
 //       (network byte order in memory), interface epoch, VM epoch, process
 //       generation, resource index and slot when `slot`/`generation` hold an
-//       active hotspot claim. active false (or a nonzero return) when not.
+//       active hotspot claim. active false (or a nonzero return, treated as
+//       an I/O failure) when not.
 //   port_acquire(ctx, port) / port_release(ctx, port)
 //       Reserves the local HTTP endpoint (must detect a conflicting system
 //       endpoint; returns 0 or ZNP_E_CONFLICT) and releases it. Only port 80
@@ -102,14 +112,27 @@ typedef int32_t znp_error_t;
 #define ZNP_E_CONFLICT   ((znp_error_t)-7)
 #define ZNP_E_IO         ((znp_error_t)-8)
 
-// Completed enable steps, as the Rust rollback plan uses them. The failed
-// step bit is passed separately from `done`; ZNP_STEP_NONE is 0.
-typedef uint32_t znp_steps_t;
-#define ZNP_STEP_NONE   ((znp_steps_t)0u)
-#define ZNP_STEP_PORT80 ((znp_steps_t)1u)
-#define ZNP_STEP_DNS    ((znp_steps_t)2u)
-#define ZNP_STEP_DHCP   ((znp_steps_t)4u)
-#define ZNP_STEP_PROBES ((znp_steps_t)8u)
+// Completed enable steps, as the Rust rollback plan uses them. A one-member
+// struct is a distinct C type, so an error code cannot be passed as a step
+// bit. The failed step is passed separately from `done`; ZNP_STEP_NONE has
+// bits 0.
+typedef struct {
+    uint32_t bits;
+} znp_steps_t;
+#define ZNP_STEP_NONE   ((znp_steps_t){0u})
+#define ZNP_STEP_PORT80 ((znp_steps_t){1u})
+#define ZNP_STEP_DNS    ((znp_steps_t){2u})
+#define ZNP_STEP_DHCP   ((znp_steps_t){4u})
+#define ZNP_STEP_PROBES ((znp_steps_t){8u})
+
+static inline znp_steps_t znp_steps_add(znp_steps_t a, znp_steps_t b) {
+    znp_steps_t out = { a.bits | b.bits };
+    return out;
+}
+
+static inline bool znp_steps_has(znp_steps_t steps, znp_steps_t step) {
+    return (steps.bits & step.bits) != 0u;
+}
 
 // Teardown triggers.
 #define ZNP_TRIGGER_SERVER_CLOSE 1u
