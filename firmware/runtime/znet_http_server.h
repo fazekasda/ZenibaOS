@@ -221,6 +221,26 @@
 #define ZNHT_E_IO (-7)
 #define ZNHT_E_NOTFOUND (-8)
 
+// Snapshot of one Server wrapper for the N76 discovery binding
+// (znet_discovery.c). A server is private to this module; the binding uses
+// this helper instead of reaching into its fields. znd_server_ref_locked()
+// requires zno_port_lock() held, so validation and the following reservation
+// share one lock section. `owned` follows owner_ok(): true for the owning
+// instance and for system code with no bound instance.
+typedef struct {
+    bool open;
+    bool listener_open;
+    bool owned;
+    uint8_t slot;             // owner process slot
+    uint32_t owner_generation;
+    uint16_t port;
+    uint8_t server_slot;
+    uint32_t server_generation;
+    uint32_t listener;        // transport listener token
+} znd_server_ref_t;
+
+bool znd_server_ref_locked(mp_obj_t server, znd_server_ref_t *out);
+
 // Identity of one server wrapper, for the N78 portal binding. A server is a
 // private object of this module; znet_portal.c uses these helpers instead of
 // reaching into its fields. znht_server_info() and znht_server_caller_owns()
@@ -284,9 +304,10 @@ znht_stats_t znht_stats(void);
 // Appends up to `max` HTTP events of the owner to the znet.events() list and
 // returns that list. Call it even with `max == 0`: it re-signals the owner
 // watch when events remain queued. Declared in modznet.c's build path under
-// ZNET_WITH_HTTP_SERVER. When WebSocket events share the same znet.events()
-// batch, modznet.c uses stage, then commit after the WS append succeeds, or
-// rollback if it raises, so both event sources keep their popped events.
+// ZNET_WITH_HTTP_SERVER. When WebSocket or discovery events share the same
+// znet.events() batch, modznet.c stages every source, commits after all
+// appends succeed, or rolls back every source if one raises, so all event
+// sources keep their popped events.
 mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max);
 void znht_append_events_stage(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max);
 void znht_append_events_commit(uint8_t slot, uint32_t generation);

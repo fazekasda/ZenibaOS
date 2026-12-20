@@ -70,6 +70,19 @@
 #define ZNET_HTTP_SERVER_MODULE_ENTRIES
 #endif
 
+// The discovery entries (task N76) need the HTTP server binding.
+#ifdef ZNET_WITH_DISCOVERY
+#ifndef ZNET_WITH_HTTP_SERVER
+#error "ZNET_WITH_DISCOVERY needs ZNET_WITH_HTTP_SERVER"
+#endif
+#include "znet_discovery.h"
+#define ZNET_DISCOVERY_MODULE_ENTRIES ZNET_DISCOVERY_ENTRIES
+#define ZNET_DISCOVERY_HOOK(snapshot) znd_link_published(snapshot)
+#else
+#define ZNET_DISCOVERY_MODULE_ENTRIES
+#define ZNET_DISCOVERY_HOOK(snapshot) ((void)0)
+#endif
+
 // The WebSocket server entries (task N72) need the HTTP server binding, since
 // an upgrade moves its live peer slot into WebSocket mode.
 #ifdef ZNET_WITH_WS
@@ -156,6 +169,7 @@ void znb_publish(const zn_link_snapshot_t *snapshot, zn_status_t error) {
     zno_port_unlock(s);
     // Outside the lock: zno_watching() and zo_signal() take their own. A
     // signal that races a take only produces an empty batch.
+    ZNET_DISCOVERY_HOOK(snapshot);
     ZNET_PORTAL_HOOK(snapshot);
     for (uint8_t i = 0; i < ZO_SLOTS; ++i) {
         uint32_t h;
@@ -371,18 +385,42 @@ static mp_obj_t znet_events(size_t n_args, const mp_obj_t *args) {
         list = build(&b);
 #ifdef ZNET_WITH_HTTP_SERVER
         uint32_t used = (b.link ? 1u : 0u) + b.n;
-#ifdef ZNET_WITH_WS
+#if defined(ZNET_WITH_WS)
         uint32_t room = used < (uint32_t)limit ? (uint32_t)limit - used : 0u;
         znht_append_events_stage(slot, generation, list, room);
-        (void)znws_append_events(slot, generation, list, (uint32_t)limit);
-        znht_append_events_commit(slot, generation);
+        (void)znws_append_events_stage(slot, generation, list, (uint32_t)limit);
+#elif defined(ZNET_WITH_DISCOVERY)
+        znht_append_events_stage(slot, generation, list,
+            used < (uint32_t)limit ? (uint32_t)limit - used : 0u);
 #else
         (void)znht_append_events(slot, generation, list, used < (uint32_t)limit ? (uint32_t)limit - used : 0u);
+#endif
+#ifdef ZNET_WITH_DISCOVERY
+        size_t have = 0;
+        mp_obj_t *list_items = NULL;
+        mp_obj_list_get(list, &have, &list_items);
+        znd_append_events_stage(slot, generation, list,
+            have < (size_t)limit ? (uint32_t)((size_t)limit - have) : 0u);
+#endif
+#if defined(ZNET_WITH_WS)
+        znht_append_events_commit(slot, generation);
+        znws_append_events_commit(slot, generation);
+#elif defined(ZNET_WITH_DISCOVERY)
+        znht_append_events_commit(slot, generation);
+#endif
+#ifdef ZNET_WITH_DISCOVERY
+        znd_append_events_commit(slot, generation);
 #endif
 #endif
         nlr_pop();
     } else {
 #ifdef ZNET_WITH_HTTP_SERVER
+#ifdef ZNET_WITH_DISCOVERY
+        znd_append_events_rollback(slot, generation);
+#endif
+#ifdef ZNET_WITH_WS
+        znws_append_events_rollback(slot, generation);
+#endif
         znht_append_events_rollback(slot, generation);
 #endif
         restore(slot, generation, &b);
@@ -413,6 +451,7 @@ static const mp_rom_map_elem_t znet_globals_table[] = {
     ZNET_WLAN_ENTRIES
     ZNET_HTTP_ENTRIES
     ZNET_HTTP_SERVER_MODULE_ENTRIES
+    ZNET_DISCOVERY_MODULE_ENTRIES
     ZNET_WS_MODULE_ENTRIES
 };
 static MP_DEFINE_CONST_DICT(znet_globals, znet_globals_table);

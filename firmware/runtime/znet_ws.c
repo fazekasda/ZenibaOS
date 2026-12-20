@@ -638,6 +638,13 @@ typedef struct {
     uint8_t origin; // 0 data queue, 1 closed ring, 2 peer writable flag
 } ws_done_t;
 
+// Popped WS events stay here, with their payloads reserved and sources in
+// znws_batch_roots, until modznet.c commits the whole znet.events() batch.
+static ws_done_t ws_stage_done[ZO_SLOTS][ZNWS_EVENTS_MAX];
+static uint32_t ws_stage_done_n[ZO_SLOTS];
+static uint32_t ws_stage_epoch[ZO_SLOTS];
+static bool ws_staged[ZO_SLOTS];
+
 // Drops stale entries at the head of the data queue and the closed ring, for
 // another owner generation or with a cleared root. Called under the lock.
 static void ws_clean_heads_locked(uint8_t slot, uint32_t generation) {
@@ -785,28 +792,30 @@ void znws_test_fail_append_after(uint32_t count) {
 }
 #endif
 
-mp_obj_t znws_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t limit) {
+mp_obj_t znws_append_events_stage(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t limit) {
     size_t used = 0;
     mp_obj_t *items = NULL;
     mp_obj_list_get(list, &used, &items);
+    if (slot >= ZO_SLOTS) {
+        return list;
+    }
+    uint32_t s = lock_state();
+    ws_staged[slot] = false;
+    ws_stage_done_n[slot] = 0;
+    bool pending_only = used >= limit && ws_peek_deliverable_locked(slot, generation);
+    unlock_state(s);
     if (used >= limit) {
         // Still re-signal only if a deliverable event remains; stale queued
         // events are discarded here and do not keep the watch awake.
-        uint32_t s = lock_state();
-        bool pending = slot < ZO_SLOTS && ws_peek_deliverable_locked(slot, generation);
-        unlock_state(s);
-        if (pending) {
+        if (pending_only) {
             signal_owner(slot, generation);
         }
-        return list;
-    }
-    if (slot >= ZO_SLOTS) {
         return list;
     }
     uint32_t room = limit - (uint32_t)used;
     ws_done_t done[ZNWS_EVENTS_MAX];
     uint32_t done_n = 0;
-    uint32_t s = lock_state();
+    s = lock_state();
     uint32_t epoch = ws_slot_epoch[slot];
     unlock_state(s);
     for (uint32_t i = 0; i < room && done_n < ZNWS_EVENTS_MAX; ++i) {
@@ -940,6 +949,40 @@ mp_obj_t znws_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
     }
     s = lock_state();
     bool same = ws_slot_epoch[slot] == epoch;
+    if (same) {
+        for (uint32_t i = 0; i < done_n; ++i) {
+            ws_stage_done[slot][i] = done[i];
+        }
+        ws_stage_done_n[slot] = done_n;
+        ws_stage_epoch[slot] = epoch;
+        ws_staged[slot] = done_n > 0;
+    } else {
+        for (uint32_t i = 0; i < done_n; ++i) {
+            ws_done_t *d = &done[i];
+            MP_STATE_VM(znws_batch_roots)[slot * ZNWS_EVENTS_MAX + i] = MP_OBJ_NULL;
+            if (d->origin == 0) {
+                payload_free_locked(&d->ev);
+            }
+        }
+        ws_staged[slot] = false;
+        ws_stage_done_n[slot] = 0;
+    }
+    bool pending = ws_peek_deliverable_locked(slot, generation);
+    unlock_state(s);
+    if (pending) {
+        signal_owner(slot, generation);
+    }
+    return list;
+}
+
+void znws_append_events_commit(uint8_t slot, uint32_t generation) {
+    if (slot >= ZO_SLOTS || !ws_staged[slot]) {
+        return;
+    }
+    ws_done_t *done = ws_stage_done[slot];
+    uint32_t done_n = ws_stage_done_n[slot];
+    uint32_t s = lock_state();
+    bool same = ws_slot_epoch[slot] == ws_stage_epoch[slot];
     for (uint32_t i = 0; i < done_n; ++i) {
         ws_done_t *d = &done[i];
         MP_STATE_VM(znws_batch_roots)[slot * ZNWS_EVENTS_MAX + i] = MP_OBJ_NULL;
@@ -962,11 +1005,66 @@ mp_obj_t znws_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
             }
         }
     }
+    ws_staged[slot] = false;
+    ws_stage_done_n[slot] = 0;
     bool pending = ws_peek_deliverable_locked(slot, generation);
     unlock_state(s);
     if (pending) {
         signal_owner(slot, generation);
     }
+}
+
+void znws_append_events_rollback(uint8_t slot, uint32_t generation) {
+    if (slot >= ZO_SLOTS || !ws_staged[slot]) {
+        return;
+    }
+    ws_done_t *done = ws_stage_done[slot];
+    uint32_t done_n = ws_stage_done_n[slot];
+    uint32_t s = lock_state();
+    bool same = ws_slot_epoch[slot] == ws_stage_epoch[slot];
+    for (uint32_t k = done_n; k > 0; --k) {
+        ws_done_t *d = &done[k - 1];
+        mp_obj_t root = MP_STATE_VM(znws_batch_roots)[slot * ZNWS_EVENTS_MAX + k - 1];
+        if (!same) {
+            if (d->origin == 0) {
+                payload_free_locked(&d->ev);
+            }
+            MP_STATE_VM(znws_batch_roots)[slot * ZNWS_EVENTS_MAX + k - 1] = MP_OBJ_NULL;
+            continue;
+        }
+        if (d->origin == 0) {
+            if (!queue_requeue_front_locked(slot, &d->ev, root)) {
+                payload_free_locked(&d->ev);
+            }
+        } else if (d->origin == 1) {
+            (void)closed_requeue_front_locked(slot, &d->ev, root);
+        } else {
+            ws_peer_state_t *st = peer_state_locked(d->ev.service, d->ev.peer_slot,
+                d->ev.peer_generation);
+            if (st != NULL && st->active && st->owner_slot == slot &&
+                st->owner_generation == generation) {
+                if (!st->writable_pending) {
+                    st->writable_pending = true;
+                    st->writable_seq = d->ev.seq;
+                } else if (ws_seq_before_locked(d->ev.seq, st->writable_seq)) {
+                    st->writable_seq = d->ev.seq;
+                }
+                if (root != MP_OBJ_NULL) {
+                    MP_STATE_VM(znws_peer_roots)[st->peer_slot] = root;
+                }
+            }
+        }
+        MP_STATE_VM(znws_batch_roots)[slot * ZNWS_EVENTS_MAX + k - 1] = MP_OBJ_NULL;
+    }
+    ws_staged[slot] = false;
+    ws_stage_done_n[slot] = 0;
+    unlock_state(s);
+    signal_owner(slot, generation);
+}
+
+mp_obj_t znws_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t limit) {
+    znws_append_events_stage(slot, generation, list, limit);
+    znws_append_events_commit(slot, generation);
     return list;
 }
 

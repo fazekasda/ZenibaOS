@@ -7,11 +7,11 @@
 // This module drives the lwIP mDNS search API (LWIP_MDNS_SEARCH) of the
 // responder the port already started. It starts no second responder, opens no
 // UDP PCB, joins no group and sends no packet of its own; lwIP sends the
-// queries and receives the responses. The N75 host check applies two small
-// lwIP search patches to a copy of the pin: a named service search asks ANY
-// at the instance name, a host search asks A, and an answer is matched per
-// record so a query started from a callback can match a later record in the
-// same packet. No image applies them yet.
+// queries and receives the responses. The N75 host check applies the N74
+// pending-question patch and the N75 search patch to a copy of the pin: a
+// named service search asks ANY at the instance name, a host search asks A,
+// and an answer is matched per record so a query started from a callback can
+// match a later record in the same packet. No image applies them yet.
 //
 // What it adds to discovery:
 //

@@ -146,8 +146,14 @@ extern const mp_obj_fun_builtin_var_t znws_request_upgrade_obj;
 
 // Appends up to `limit - len(list)` queued WebSocket events of this owner to
 // the znet.events() list and returns that list. Call after znht_append_events
-// from modznet.c; never called for another owner's list.
+// from modznet.c; never called for another owner's list. When discovery or
+// another source shares the batch, modznet.c stages HTTP, WebSocket and
+// discovery records and commits only after every append succeeds; a raise
+// rolls back every staged source and re-signals the owner.
 mp_obj_t znws_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t limit);
+mp_obj_t znws_append_events_stage(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t limit);
+void znws_append_events_commit(uint8_t slot, uint32_t generation);
+void znws_append_events_rollback(uint8_t slot, uint32_t generation);
 
 // HTTP server hooks. All except znws_deliver_signals assume zno_port_lock() is
 // held by the caller; znws_deliver_signals must be called without the lock and

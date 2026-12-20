@@ -158,6 +158,20 @@
 #            invalidation, owner reset and concurrent browses, with ASan
 #            and UBSan and plain, planted mutants, an Arm compile and source
 #            greps for a second stack.
+# discoveryTests: firmware/runtime/znet_discovery.c, the mDNS / DNS-SD
+#            discovery binding of znet (N76): Server.advertise/withdraw and
+#            znet.browse on its own unix port with the real N74 mdns_publish.c
+#            and N75 mdns_browse.c over the pinned lwIP core with IGMP, the
+#            mDNS responder and search and both staged mDNS patches applied
+#            to a staged copy with --fuzz=0; advertise from the design
+#            example (PTR/SRV/TXT/A on the wire), collision renames and
+#            exhaustion, capacity refusals, refused advertise without a live
+#            listener or on a closed server, withdrawal on server close, owner
+#            stop, reset, epoch and address change, browse results, updates,
+#            expiry and invalidation, worker/core 0 deferral, full-queue
+#            ending events, batch requeue on a raise, the design example
+#            watch callback, lock coverage, mutants and source greps for
+#            automatic publication data. The patches stay out of every image.
 # portLockLink: patches/n14a-runtime-port-lock.patch, the port lock of
 #            zeniba_net_ops.h in zeniba_runtime.c (N14a). Applies the N13
 #            and N14a patches to a copy of the runtime, adds
@@ -2263,7 +2277,7 @@ PYDUP
         mkdir "$out"
         cp test-log "$out/"
       '';
-  # Needs no image and no unix port. 12 cases, 2 builds, 40 mutants and the
+  # Needs no image and no unix port. 22 cases, 2 builds, 50 mutants and the
   # Arm compile. The greps check the source for what the module must not
   # contain: a second responder, UDP PCB or group join, and any read of
   # profile, IPC, settings or wearer data; it drives lwIP search only.
@@ -2329,6 +2343,101 @@ PYDUP
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # N76: test/native/discovery on its own unix port with the real lwIP
+  # responder. The discovery binding and the HTTP server binding with
+  # modznet.c (ZNET_WITH_HTTP_SERVER, ZNET_WITH_DISCOVERY), the real N74
+  # mdns_publish.c and N75 mdns_browse.c, the N65 to N68 HTTP server Rust
+  # library, the pinned lwIP core with IGMP, responder and search and the two
+  # staged mDNS patches applied to a staged copy with --fuzz=0 (neither image
+  # applies them).
+  discoveryTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-discovery-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/discovery
+        ./patches/lwip-mdns-pending.patch
+        ./patches/lwip-mdns-search.patch
+        ./test/lwip/include
+        ../../firmware/net
+        ../../firmware/runtime/znet_discovery.c
+        ../../firmware/runtime/znet_discovery.h
+        ../../firmware/runtime/znet_http_server.c
+        ../../firmware/runtime/znet_http_server.h
+        ../../firmware/runtime/znet_http_client.h
+        ../../firmware/runtime/znet_ws.c
+        ../../firmware/runtime/znet_ws.h
+        ../../firmware/runtime/znet_portal.c
+        ../../firmware/runtime/znet_portal.h
+        ../../firmware/runtime/modznet.c
+        ../../firmware/runtime/modznet.h
+        ../../firmware/runtime/zeniba_ops.c
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_net_ops.c
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/src/net/abi.rs
+        ../../firmware/src/net/admission.rs
+        ../../firmware/src/net/handles.rs
+        ../../firmware/src/net/schedule.rs
+        ../../firmware/src/net/http/server_parse.rs
+        ../../firmware/src/net/http/reply.rs
+        ../../firmware/src/net/http/session.rs
+        ../../firmware/src/net/ffi/sync.rs
+        ../../firmware/src/net/ffi/http_server.rs
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.python3
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/discovery/run.sh" \
+        "$src" ${reference.sources.micropython} ${lwipSrc} \
+        "$src/experiment/netnative/test/lwip/include" \
+        "$src/experiment/netnative/patches/lwip-mdns-pending.patch" \
+        "$src/experiment/netnative/patches/lwip-mdns-search.patch" \
+        "$TMPDIR/discovery" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in silent_until_asked advertise_example collision_rename_surfaced \
+        collision_exhaust_and_reregister advertise_arguments closed_server \
+        no_live_listener listener_lost_withdraws server_close_withdraws \
+        owner_stop_withdraws reset_withdraws epoch_change_withdraws \
+        address_change_withdraws capacity_refusals withdraw_explicit foreign_owner \
+        browse_basics browse_updates_and_expiry browse_close_cancels \
+        browse_close_worker_gc browse_capacity \
+        browse_invalidation worker_and_core0 queue_full_ending events_requeue_on_raise \
+        http_and_discovery_requeue_on_raise advertisement_getter \
+        sync_failures_and_revalidation design_example_watch no_automatic_publication; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   lwIP staged with the pending and search patches' test-log
+      grep -qE '^ok   lwIP library built \([0-9]+ files\)$' test-log
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'ok   modznet.c compiles with ZNET_WITH_DISCOVERY' test-log
+      grep -qx 'ok   modznet.c and znet_http_server.c compile with all feature flags' test-log
+      grep -qx 'discovery: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 27
+      test "$(tail -n 1 test-log)" = "discovery host tests: ok"
+      test "$(grep -c '^patch -s -p1 --fuzz=0' \
+        "$src/experiment/netnative/test/native/discovery/run.sh")" -eq 2
+      if grep -v '^#include' "$src/firmware/runtime/znet_discovery.c" | \
+          grep -Eiq '\b(profile|ipc|settings|wearer|netcfg|ssid|secret)\b'; then
+        echo "FAIL znet_discovery.c reads automatic data or publishes it"
+        exit 1
+      fi
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # N14b: test/native/modznet/test_modznet.py on the netznet unix port, the
   # znet module with the real operation and watch tables. The greps name
   # every case, so an empty run cannot pass.
@@ -4002,6 +4111,7 @@ in
     multicastTests
     mdnsPublishTests
     mdnsBrowseTests
+    discoveryTests
     portLockLink
     timeQueryTests
     wifiNativeTests
