@@ -544,7 +544,11 @@ unsafe fn fill_slices<'a>(
     // SAFETY: the caller passes n readable ZSlice records.
     let list = unsafe { core::slice::from_raw_parts(ptr, n) };
     for (i, item) in list.iter().enumerate() {
-        if item.len > 0 && item.ptr.is_null() {
+        if item.len == 0 {
+            out[i] = &[];
+            continue;
+        }
+        if item.ptr.is_null() {
             return Err(E_INVAL);
         }
         // SAFETY: each slice points to a readable buffer of len bytes.
@@ -672,3 +676,26 @@ fn accept_len() -> usize {
 
 #[allow(dead_code)]
 fn accepted_is_used(_: &Accepted<'_>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_slices_guards_empty_null() {
+        let empty = ZSlice {
+            ptr: core::ptr::null(),
+            len: 0,
+        };
+        let mut out: [&[u8]; MAX_LIST] = [&[]; MAX_LIST];
+        // SAFETY: valid local array of one zero-length slice.
+        assert_eq!(unsafe { fill_slices(&empty, 1, &mut out) }, Ok(1));
+        assert!(out[0].is_empty());
+        let bad = ZSlice {
+            ptr: core::ptr::null(),
+            len: 1,
+        };
+        // SAFETY: fill_slices must reject a null pointer with non-zero length.
+        assert_eq!(unsafe { fill_slices(&bad, 1, &mut out) }, Err(E_INVAL));
+    }
+}

@@ -445,6 +445,17 @@ def case_message_limit_2048():
     advance(st["owner"], 2)
 
 
+def drain_events(owner, handle, limit=8):
+    events = []
+    while True:
+        batch = owner.run(lambda: znet.events(handle, limit))
+        if not batch:
+            return events
+        events += batch
+        if len(events) > 64:
+            raise Fail("%s: event drain did not terminate" % CASE[0])
+
+
 def case_event_overflow_closed():
     fresh()
     st = make_owner()
@@ -452,38 +463,262 @@ def case_event_overflow_closed():
     peer, guest, rest = upgrade_peer(st)
     eq(rest, b"", "first peer clean")
     handle = st["owner"].handle
-    # Fill all 16 queue entries with small inbound binary events, draining none.
+    # Fill all 16 data entries with small inbound binary events, draining none.
     for i in range(16):
         zt.send(peer, client_frame(2, bytes([i])))
     for _ in range(6):
         zt.step()
     eq(stats()[H_BAD], 0, "full queue has no service defects")
-    # A WRITABLE event on a full queue evicts data, never gets lost.
+    # A WRITABLE control event is not a queue entry: it is emitted after the
+    # 16 data events and never evicts or gets lost under overflow.
     st["owner"].run(lambda: guest.send_text("writable-on-full"))
     zt.step()
-    events = st["owner"].run(lambda: znet.events(handle, 8))
-    events += st["owner"].run(lambda: znet.events(handle, 8))
-    eq(len(events), 16, "overflow batch full")
+    events = drain_events(st["owner"], handle)
+    eq(len(events), 17, "overflow batch keeps all 16 data plus WRITABLE")
     eq(sum(1 for e in events if e.kind == znet.WRITABLE and e.source is guest), 1,
        "WRITABLE kept under overflow")
-    eq(sum(1 for e in events if e.kind == znet.BINARY), 15,
-       "one data event evicted for WRITABLE")
-    # Fill the queue again, then close the peer through the transport callback.
+    eq(sum(1 for e in events if e.kind == znet.BINARY), 16,
+       "all data events kept under WRITABLE")
+    # Fill the data queue again, then close the peer through the transport
+    # callback. CLOSED follows that peer's queued data and is kept.
     for i in range(16):
         zt.send(peer, client_frame(2, bytes([i])))
     for _ in range(6):
         zt.step()
     zt.close_peer(peer)
     check(guest.closed, "closed peer object stale")
-    events = st["owner"].run(lambda: znet.events(handle, 8))
-    events += st["owner"].run(lambda: znet.events(handle, 8))
-    eq(len(events), 16, "closed overflow batch full")
+    events = drain_events(st["owner"], handle)
+    eq(len(events), 17, "closed overflow batch full")
     closed = [e for e in events if e.kind == znet.CLOSED and e.source is guest]
     eq(len(closed), 1, "CLOSED kept under overflow")
     eq(closed[0].value, None, "CLOSED value None")
-    eq(sum(1 for e in events if e.kind == znet.BINARY), 15,
-       "one data event evicted for CLOSED")
+    eq(len(events) - 1, 16, "all data events precede CLOSED")
+    eq(events[-1].kind, znet.CLOSED, "CLOSED is last after queued data")
     eq(stats()[H_BAD], 0, "no service defects")
+    st["srv"].close()
+    zt.step()
+
+
+def case_control_full_closed():
+    # Reproducer: the 16-entry WS queue used to fill with stale WRITABLE and
+    # CLOSED controls; after eight cycles CLOSED events were silently lost.
+    fresh()
+    owner = Owner(0, 1)
+    calls = []
+    handle = owner.run(lambda: znet.watch(lambda ctx, h: calls.append(1)))
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
+    guests = []
+    for cycle in range(12):
+        token = zt.connect(8080)
+        check(token != 0, "cycle %d connect" % cycle)
+        zt.send(token, standard_head())
+        for _ in range(3):
+            zt.step()
+        evs = owner.run(lambda: znet.events(handle, 1))
+        reqs = [e.value for e in evs if e.kind == znet.REQUEST]
+        check(len(reqs) == 1, "cycle %d REQUEST delivered with limit 1" % cycle)
+        guest = owner.run(lambda req=reqs[0]: req.upgrade_websocket())
+        check(guest is not None, "cycle %d upgraded" % cycle)
+        guests.append(guest)
+        zt.close_peer(token)
+        eq(zt.state(token), 4, "cycle %d transport closed" % cycle)
+    eq(stats()[H_BAD], 0, "no service defects during control cycles")
+    events = drain_events(owner, handle)
+    closed = [e for e in events if e.kind == znet.CLOSED]
+    writable = [e for e in events if e.kind == znet.WRITABLE]
+    eq(len(closed), 12, "all 12 CLOSED events delivered")
+    eq(writable, [], "stale WRITABLE controls never delivered")
+    eq(len({id(e.source) for e in closed}), 12, "12 distinct peer sources")
+    for g in guests:
+        eq(sum(1 for e in closed if e.source is g), 1, "one CLOSED per peer")
+    check(all(e.kind == znet.CLOSED for e in events), "only CLOSED events")
+    eq(stats()[H_BAD], 0, "no service defects after drain")
+    owner.run(lambda: srv.close())
+    zt.step()
+
+
+def case_append_fail_mixed():
+    fresh()
+    owner = Owner(0, 1)
+    calls = []
+    handle = owner.run(lambda: znet.watch(lambda ctx, h: calls.append(1)))
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
+    # One upgraded peer with two queued data events.
+    p1 = zt.connect(8080)
+    zt.send(p1, standard_head())
+    for _ in range(3):
+        zt.step()
+    evs = owner.run(lambda: znet.events(handle, 8))
+    req = [e.value for e in evs if e.kind == znet.REQUEST][0]
+    guest = owner.run(lambda: req.upgrade_websocket())
+    check(guest is not None, "upgrade returned a peer")
+    for _ in range(2):
+        zt.step()
+    owner.run(lambda: znet.events(handle, 8))
+    zt.send(p1, client_frame(1, b"alpha"))
+    zt.send(p1, client_frame(2, b"beta"))
+    for _ in range(8):
+        zt.step()
+    # One queued HTTP REQUEST in the same batch.
+    p2 = zt.connect(8080)
+    zt.send(p2, standard_head())
+    for _ in range(4):
+        zt.step()
+    while zt.dispatch(0):
+        pass
+    calls.clear()
+    # Forced MemoryError on the second WS record after the HTTP record and
+    # the first WS record were already appended to the batch list.
+    zt.append_fail(1)
+    raises(MemoryError, owner.run, lambda: znet.events(handle, 8))
+    eq(zt.dispatch(0), 1, "requeued batch re-signals the owner")
+    eq(len(calls), 1, "one watch signal after rollback")
+    events = owner.run(lambda: znet.events(handle, 8))
+    kinds = [e.kind for e in events]
+    eq(kinds, [znet.REQUEST, znet.TEXT, znet.BINARY],
+       "HTTP and both WS events requeued in order")
+    eq(events[0].value.path, "/chat", "HTTP Request rebuildable after rollback")
+    eq(events[1].value, "alpha", "first WS payload retained")
+    eq(events[2].value, b"beta", "second WS payload retained")
+    eq(stats()[H_BAD], 0, "no service defects")
+    owner.run(lambda: srv.close())
+    zt.step()
+
+
+def case_append_reentry():
+    fresh()
+    owner = Owner(0, 1)
+    calls = []
+    handle = owner.run(lambda: znet.watch(lambda ctx, h: calls.append(1)))
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
+    # Two upgraded peers: close the second while the first's record allocation
+    # has the port lock dropped, queueing a control event in that gap.
+    tokens = []
+    guests = []
+    for _ in range(2):
+        token = zt.connect(8080)
+        zt.send(token, standard_head())
+        for _ in range(3):
+            zt.step()
+        evs = owner.run(lambda: znet.events(handle, 8))
+        req = [e.value for e in evs if e.kind == znet.REQUEST][0]
+        g = owner.run(lambda req=req: req.upgrade_websocket())
+        check(g is not None, "peer upgraded")
+        tokens.append(token)
+        guests.append(g)
+    for _ in range(2):
+        zt.step()
+    owner.run(lambda: znet.events(handle, 8))
+    zt.send(tokens[0], client_frame(1, b"one"))
+    zt.send(tokens[0], client_frame(2, b"two"))
+    for _ in range(8):
+        zt.step()
+    while zt.dispatch(0):
+        pass
+    calls.clear()
+    zt.alloc_hook(lambda ctx: zt.close_peer(tokens[1]))
+    events = owner.run(lambda: znet.events(handle, 8))
+    eq(zt.alloc_hook_state()[0], True, "unlocked allocation hook ran")
+    eq(zt.alloc_hook_state()[1], 0, "hook ran without the port lock")
+    eq([e.kind for e in events], [znet.TEXT, znet.BINARY, znet.CLOSED],
+       "queued control in allocation gap delivered in order")
+    eq(events[0].value, "one", "first event intact")
+    eq(events[1].value, b"two", "second event intact")
+    check(events[2].source is guests[1], "CLOSED source is the closed peer")
+    eq(stats()[H_BAD], 0, "no service defects")
+    owner.run(lambda: srv.close())
+    zt.step()
+
+    # A cross-core owner stop in the allocation gap clears the queue: the
+    # popped event must be discarded without wrapping the queue count.
+    fresh()
+    owner = Owner(0, 1)
+    calls = []
+    handle = owner.run(lambda: znet.watch(lambda ctx, h: calls.append(1)))
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
+    token = zt.connect(8080)
+    zt.send(token, standard_head())
+    for _ in range(3):
+        zt.step()
+    evs = owner.run(lambda: znet.events(handle, 8))
+    req = [e.value for e in evs if e.kind == znet.REQUEST][0]
+    guest = owner.run(lambda: req.upgrade_websocket())
+    check(guest is not None, "peer upgraded before stop")
+    for _ in range(2):
+        zt.step()
+    owner.run(lambda: znet.events(handle, 8))
+    zt.send(token, client_frame(1, b"stopped"))
+    for _ in range(8):
+        zt.step()
+    zt.alloc_hook(lambda ctx: zt.owner_stopped(0, 1))
+    events = owner.run(lambda: znet.events(handle, 8))
+    eq(zt.alloc_hook_state()[0], True, "stop hook ran")
+    eq(zt.alloc_hook_state()[1], 0, "stop hook ran without the port lock")
+    eq([e for e in events if e.kind in (znet.TEXT, znet.BINARY)], [],
+       "owner stop discards the in-flight event")
+    check(guest.closed, "owner stop staled the peer")
+    eq(owner.run(lambda: znet.events(handle, 8)), [], "queue empty, no wrapped count")
+    eq(stats()[H_BAD], 0, "no service defects after stop in gap")
+    zt.step()
+
+
+def case_read_backpressure():
+    fresh()
+    st = make_owner()
+    start_server(st)
+    peer, guest, rest = upgrade_peer(st)
+    eq(rest, b"", "first peer clean")
+    handle = st["owner"].handle
+    # A full 16-entry data queue stops reading from that peer without closing
+    # it; bytes stay in the transport buffer and are delivered after draining.
+    for i in range(16):
+        zt.send(peer, client_frame(1, ("q%02d" % i).encode()))
+    for _ in range(8):
+        zt.step()
+    zt.send(peer, client_frame(1, b"q16"))
+    for _ in range(6):
+        zt.step()
+    eq(zt.state(peer), 2, "full queue backpressures without closing peer")
+    eq(guest.closed, False, "peer object stays open under backpressure")
+    eq(stats()[H_BAD], 0, "no service defects under queue backpressure")
+    got = []
+    for _ in range(6):
+        got += drain_events(st["owner"], handle)
+        zt.step()
+    eq(len(got), 17, "all 17 messages eventually delivered")
+    eq([e.value for e in got], ["q%02d" % i for i in range(16)] + ["q16"],
+       "messages delivered in order after backpressure")
+    zt.step()
+    eq(zt.state(peer), 2, "peer still open after drain")
+    zt.close_peer(peer)
+    zt.step()
+    # A full 8 KiB payload pool also backpressures instead of aborting.
+    fresh()
+    st = make_owner()
+    start_server(st, clients=4)
+    token, guest, rest = upgrade_peer(st)
+    eq(rest, b"", "payload peer clean")
+    handle = st["owner"].handle
+    msgs = [bytes([0x40 + i]) * 2048 for i in range(5)]
+    for msg in msgs[:4]:
+        zt.send(token, client_frame(2, msg))
+        for _ in range(10):
+            zt.step()
+    zt.send(token, client_frame(2, msgs[4]))
+    for _ in range(8):
+        zt.step()
+    eq(zt.state(token), 2, "full payload pool backpressures without closing")
+    eq(guest.closed, False, "payload backpressure keeps peer open")
+    eq(stats()[H_BAD], 0, "no service defects under payload backpressure")
+    got = []
+    for _ in range(10):
+        got += drain_events(st["owner"], handle)
+        zt.step()
+    eq(len(got), 5, "all five large messages delivered")
+    eq([e.value for e in got], msgs, "large payloads exact after backpressure")
+    eq(zt.state(token), 2, "peer open after payload drain")
+    eq(stats()[H_BAD], 0, "no service defects after payload drain")
+    zt.close_peer(token)
     st["srv"].close()
     zt.step()
 
@@ -967,6 +1202,10 @@ CASES = [
     case_slow_reader_isolation,
     case_message_limit_2048,
     case_event_overflow_closed,
+    case_control_full_closed,
+    case_append_fail_mixed,
+    case_append_reentry,
+    case_read_backpressure,
     case_fragmented_utf8_and_invalid,
     case_unmasked_frame_closes_1002,
     case_ping_pong_native,

@@ -43,16 +43,23 @@
 //   znet.TEXT, znet.BINARY, znet.WRITABLE, znet.CLOSED
 //       Event kinds of znet.events(). TEXT/BINARY have the Peer as `source`
 //       and the message (str/bytes) as `value`; WRITABLE and CLOSED have the
-//       Peer as `source` and None as `value`. WRITABLE is queued when the
-//       peer is ready and after each message drains. CLOSED is queued once
-//       when the connection ends, including server close and teardown. When
-//       the 16-entry event queue overflows, queued data events are evicted
-//       before a WRITABLE or CLOSED event is refused.
+//       Peer as `source` and None as `value`. WRITABLE is a per-peer pending
+//       flag set when the peer is ready and after each message drains, and
+//       is cleared if the peer closes first. CLOSED is queued once per peer
+//       when its connection ends, including server close and teardown, from a
+//       per-owner closed ring whose capacity reserves one entry per active
+//       peer. Controls are not event-queue entries: they cannot be dropped
+//       or displaced by data or by stale controls for closed/reused peers,
+//       and a CLOSED event is delivered only after that peer's queued
+//       TEXT/BINARY events. TEXT/BINARY use a 16-entry data queue; when it or
+//       the 8 KiB payload pool is full, znws_read_locked consumes no input
+//       (TCP backpressure) until the owner drains space.
 //   Peer finaliser
 //       Dropping the last reference to a live Peer requests its transport
 //       close; the CLOSED event of a finalised peer is not queued.
 //
-// HTTP server hooks (called with the port lock held):
+// HTTP server hooks (all except znws_deliver_signals are called with the port
+// lock held; znws_deliver_signals is called without it and takes it itself):
 //   znws_open_locked()        after a successful upgrade, tie the WS state to
 //                             the peer object and queue the initial WRITABLE.
 //   znws_peer_abort_locked()  invalidate the token and queue CLOSED unless
@@ -62,8 +69,9 @@
 //   znws_note_blocked_locked / znws_read_locked
 //                             the core 0 step's protocol operations; the HTTP
 //                             server still owns every transport call.
-//   znws_clear_all / znws_owner_stopped / znws_deliver_signals
-//                             teardown and notification outside the lock.
+//   znws_clear_all / znws_owner_stopped
+//                             teardown under the port lock.
+//   znws_deliver_signals()    deliver pending owner signals without the lock.
 //
 // Threading. State is guarded by zno_port_lock(), as in N68. Transport calls
 // remain in znet_http_server.c's core 0 step; guest calls only mutate state
@@ -71,14 +79,17 @@
 // lock. Nothing in this file links into either image while ZNET_WITH_WS is off.
 //
 // Memory budget (measure on the badge before any image enables ZNET_WITH_WS):
-// the per-owner 16-entry queue holds only descriptors (~24 B each, ~0.8 KiB for
-// both owners); TEXT/BINARY payloads live in one shared 4 * ZNWS_MESSAGE_MAX
-// payload pool (8 KiB plus a 128 B block map). Inline 2048-byte payloads per
-// queue entry used ~32 KiB per owner slot before this pool. The ws_peers table
-// is ~0.25 KiB; znws_read_locked has a ~2.1 KiB stack frame (payload plus
-// step) and znws_append_events copies one ~2 KiB payload on its stack (the
-// inline ws_event_t made the read path ~4 KiB). The Rust slot table behind
-// ffi/ws.rs adds its own five-slot output and reassembly buffers.
+// the per-owner 16-entry data queue holds only descriptors (~28 B each, ~0.9 KiB
+// for both owners); TEXT/BINARY payloads live in one shared 4 * ZNWS_MESSAGE_MAX
+// payload pool (8 KiB plus a 128 B block map). Controls use no queue entries:
+// the five-peer table has a pending WRITABLE flag and a 32-entry per-owner
+// closed ring (~28 B + 8 B root each, ~2.3 KiB for both owners, plus ~0.3 KiB
+// batch roots). Inline 2048-byte payloads per queue entry used ~32 KiB per owner
+// slot before this pool. The ws_peers table is ~0.25 KiB; znws_read_locked has
+// a ~2.1 KiB stack frame (payload plus step) and znws_append_events keeps up to
+// 16 popped descriptors and copies one ~2 KiB payload on its stack. The Rust
+// slot table behind ffi/ws.rs adds its own five-slot output and reassembly
+// buffers.
 
 #ifndef ZENIBA_ZNET_WS_H
 #define ZENIBA_ZNET_WS_H
@@ -121,8 +132,9 @@ extern const mp_obj_fun_builtin_var_t znws_request_upgrade_obj;
 // from modznet.c; never called for another owner's list.
 mp_obj_t znws_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t limit);
 
-// HTTP server hooks. All except clear/owner_stopped/deliver_signals assume the
-// port lock is held.
+// HTTP server hooks. All except znws_deliver_signals assume zno_port_lock() is
+// held by the caller; znws_deliver_signals must be called without the lock and
+// takes it itself.
 int32_t znws_open_locked(uint32_t service, uint8_t slot, uint32_t generation,
     uint8_t owner_slot, uint32_t owner_generation, uint8_t server_slot,
     uint32_t server_generation, const uint8_t *protocol, uint32_t protocol_len,
@@ -139,6 +151,11 @@ int32_t znws_read_locked(uint32_t service, uint8_t slot, uint32_t generation, ui
 void znws_clear_all(void);
 void znws_owner_stopped(uint8_t slot, uint32_t generation);
 void znws_deliver_signals(void);
+
+#ifdef ZNHT_TEST
+void znht_test_alloc_hook(void);
+void znws_test_fail_append_after(uint32_t count);
+#endif
 
 // Entries for the znet module table (modznet.c, with ZNET_WITH_WS).
 #define ZNET_WS_ENTRIES \

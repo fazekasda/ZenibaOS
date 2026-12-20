@@ -3052,7 +3052,8 @@ PYDUP
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
       for c in rfc6455_handshake upgrade_reuses_slot leftover_frame_bytes \
-        message_limit_2048 event_overflow_closed stale_event_resignal \
+        message_limit_2048 event_overflow_closed control_full_closed \
+        append_fail_mixed append_reentry read_backpressure stale_event_resignal \
         four_peers_echo slow_reader_isolation fragmented_utf8_and_invalid \
         unmasked_frame_closes_1002 ping_pong_native close_handshake_and_deadline \
         failed_upgrades stale_sends server_close_closed_events peer_finaliser \
@@ -3063,7 +3064,7 @@ PYDUP
       grep -qx 'ok   modznet.c compiles with ZNET_WITH_HTTP, ZNET_WITH_HTTP_SERVER and ZNET_WITH_WS' test-log
       grep -qx 'ok   no outbound WebSocket client' test-log
       grep -qx 'ws: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 20
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 24
       test "$(tail -n 1 test-log)" = "ws server host tests: ok"
     '';
     installPhase = ''

@@ -1541,8 +1541,20 @@ typedef struct {
     mp_obj_t req;
 } appended_event_t;
 
-mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max) {
-    appended_event_t done[ZNHT_EVENTS_MAX];
+static appended_event_t ht_done[ZO_SLOTS][ZNHT_EVENTS_MAX];
+static uint32_t ht_done_n[ZO_SLOTS];
+static bool ht_staged[ZO_SLOTS];
+
+// Pops HTTP events and appends their records to `list`, holding reservations
+// and closed server entries until commit. A raise requeues every event popped
+// in this call (and frees a popped CLOSED reservation) before propagating.
+void znht_append_events_stage(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max) {
+    if (slot >= ZO_SLOTS) {
+        return;
+    }
+    ht_staged[slot] = false;
+    ht_done_n[slot] = 0;
+    appended_event_t *done = ht_done[slot];
     uint32_t done_n = 0;
     while (done_n < max && done_n < ZNHT_EVENTS_MAX) {
         http_event_t ev;
@@ -1617,6 +1629,8 @@ mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
                     server_root_refresh_locked(done[i - 1].ev.server_slot);
                 }
             }
+            ht_staged[slot] = false;
+            ht_done_n[slot] = 0;
             unlock_state(s);
             signal_owner(slot, generation);
             nlr_jump(nlr.ret_val);
@@ -1627,6 +1641,18 @@ mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
         done[done_n].req = req_obj;
         done_n++;
     }
+    uint32_t s = lock_state();
+    ht_done_n[slot] = done_n;
+    ht_staged[slot] = true;
+    unlock_state(s);
+}
+
+void znht_append_events_commit(uint8_t slot, uint32_t generation) {
+    if (slot >= ZO_SLOTS || !ht_staged[slot]) {
+        return;
+    }
+    appended_event_t *done = ht_done[slot];
+    uint32_t done_n = ht_done_n[slot];
     uint32_t s = lock_state();
     for (uint32_t i = 0; i < done_n; ++i) {
         queue_release_reserved_locked(slot);
@@ -1643,10 +1669,45 @@ mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
         }
     }
     bool pending = queue_has_locked(slot);
+    ht_staged[slot] = false;
+    ht_done_n[slot] = 0;
     unlock_state(s);
     if (pending) {
         signal_owner(slot, generation);
     }
+}
+
+void znht_append_events_rollback(uint8_t slot, uint32_t generation) {
+    if (slot >= ZO_SLOTS || !ht_staged[slot]) {
+        return;
+    }
+    appended_event_t *done = ht_done[slot];
+    uint32_t done_n = ht_done_n[slot];
+    uint32_t s = lock_state();
+    for (uint32_t i = done_n; i > 0; --i) {
+        if (done[i - 1].req != MP_OBJ_NULL) {
+            ((http_request_t *)MP_OBJ_TO_PTR(done[i - 1].req))->open = false;
+        }
+    }
+    for (uint32_t i = done_n; i > 0; --i) {
+        if (!queue_requeue_front_locked(slot, &done[i - 1].ev)) {
+            stats.bad_result++;
+        }
+    }
+    for (uint32_t i = 0; i < done_n; ++i) {
+        if (done[i].ev.server_slot < ZNHT_MAX_SERVERS) {
+            server_root_refresh_locked(done[i].ev.server_slot);
+        }
+    }
+    ht_staged[slot] = false;
+    ht_done_n[slot] = 0;
+    unlock_state(s);
+    signal_owner(slot, generation);
+}
+
+mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max) {
+    znht_append_events_stage(slot, generation, list, max);
+    znht_append_events_commit(slot, generation);
     return list;
 }
 

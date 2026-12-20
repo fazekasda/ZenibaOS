@@ -59,14 +59,23 @@ mutants=(
   'znet_ws.c|message_limit_2048|s/    event->len = \(uint16_t\)len;/    event->len = (uint16_t)(len == ZNWS_MESSAGE_MAX ? len - 1 : len);/'
   # The upgrade commit counts an extra accepted peer/PCB for the upgrade.
   'znet_http_server.c|upgrade_reuses_slot|s/    p->ws = accepted;/    p->ws = accepted;\n    if (accepted) {\n        stats.accepted++;\n        stats.peers_open++;\n    }/'
-  # A full queue drops control events instead of evicting queued data.
-  'znet_ws.c|event_overflow_closed|s/        if \(!control\) \{/        if (true || !control) {/'
-  # The fast path re-signals on stale queued events without a deliverable one.
-  'znet_ws.c|stale_event_resignal|s/        bool pending = slot < ZO_SLOTS && queue_peek_locked\(slot, generation, &peek, false\);/        bool pending = slot < ZO_SLOTS \&\& ws_queues[slot].count > 0; (void)peek;/'
+  # CLOSED control is dropped after eight pending closed events even with an
+  # empty data queue (no data victim).
+  'znet_ws.c|control_full_closed|s/            if \(closed_push_locked\(st->owner_slot, &ev, source\)\) \{/            if (ws_closed_q[st->owner_slot].count < 8 \&\& closed_push_locked(st->owner_slot, \&ev, source)) {/'
+  # The fast path re-signals on a stale peer's pending WRITABLE.
+  'znet_ws.c|stale_event_resignal|s/        if \(st->active && st->owner_slot == slot && st->owner_generation == generation &&\n            st->writable_pending && st->obj != MP_OBJ_NULL\) \{\n            return true;/        if (st->active \&\& st->owner_slot == slot \&\& true \&\&\n            st->writable_pending \&\& st->obj != MP_OBJ_NULL) {\n            return true;/'
   # Dropping a live Peer finaliser does not abort its transport.
   'znet_ws.c|peer_finaliser|s/            if \(!znht_ws_peer_abort_request_locked\(service, slot, gen, false\)\) \{\n                \(void\)znws_peer_abort_locked\(service, slot, gen, false\);\n            \}/            (void)service;\n            (void)slot;\n            (void)gen;/'
   # The orphan listener fallback does not retain the token in a free entry.
   'znet_http_server.c|orphan_listener_fallback|s/        orphan_listener_count\+\+;\n        return true;\n    \}\n    for \(uint8_t i = 0; i < ZNHT_MAX_SERVERS; \+\+i\) \{\n        if \(!servers\[i\]\.used\) \{/        orphan_listener_count++;\n        return true;\n    }\n    for (uint8_t i = 0; i < ZNHT_MAX_SERVERS; ++i) {\n        if (false \&\& !servers[i].used) {/'
+  # Rollback drops the oldest WS event requeued after a MemoryError.
+  'znet_ws.c|append_fail_mixed|s/            for \(uint32_t k = done_n; k > 0; --k\) \{/            for (uint32_t k = done_n; k > 1; --k) {/'
+  # A WS MemoryError leaves already appended HTTP events un-requeued.
+  'modznet.c|append_fail_mixed|s/        znht_append_events_rollback\(slot, generation\);/        (void)slot;/'
+  # A cross-core owner stop in the allocation gap still appends the popped event.
+  'znet_ws.c|append_reentry|s/            valid = same_epoch;/            valid = true;/'
+  # A full queue or payload pool aborts the peer instead of backpressuring.
+  'znet_ws.c|read_backpressure|s/    if \(\(uint32_t\)q->count \+ q->reserved >= ZNWS_EVENTS_MAX \|\|\n        !payload_can_alloc_locked\(ZNWS_MESSAGE_MAX\)\) \{/    if (false \&\& ((uint32_t)q->count + q->reserved >= ZNWS_EVENTS_MAX ||\n        !payload_can_alloc_locked(ZNWS_MESSAGE_MAX))) {/'
 )
 
 mkdir -p "$work"
@@ -156,7 +165,7 @@ for entry in "${mutants[@]}"; do
   IFS='|' read -r file expect edit <<< "$entry"
   lib=$work/rules/libws.a
   is_c=0
-  if [ "$file" = znet_http_server.c ] || [ "$file" = znet_ws.c ]; then
+  if [ "$file" = znet_http_server.c ] || [ "$file" = znet_ws.c ] || [ "$file" = modznet.c ]; then
     # C mutants are planted in the ONE stable runtime directory in place,
     # rebuilt, run, and the original file is always restored afterwards.
     is_c=1

@@ -123,6 +123,32 @@ static uint8_t hook_op;      // 0 none, 1 recv, 2 send, 3 close, 4 accept, 5 lis
 static uint8_t hook_slot;
 static uint32_t hook_generation;
 static mp_obj_t hook_fn;
+static mp_obj_t alloc_hook_fn;
+static bool alloc_hook_ran;
+static uint32_t alloc_hook_depth;
+
+// Called by znet_ws.c after popping an event and unlocking, before building
+// its Python record. Lets a case re-enter the binding in that gap.
+void znht_test_alloc_hook(void) {
+    if (alloc_hook_fn == MP_OBJ_NULL) {
+        return;
+    }
+    mp_obj_t fn = alloc_hook_fn;
+    alloc_hook_fn = MP_OBJ_NULL;
+    alloc_hook_ran = true;
+    alloc_hook_depth = lock_depth;
+    if (!mp_obj_is_callable(fn)) {
+        return;
+    }
+    mp_obj_t ctx = bound ? MP_STATE_VM(zhtest_ctx)[bound_slot] : MP_OBJ_NULL;
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        mp_call_function_1(fn, ctx);
+        nlr_pop();
+    } else {
+        nlr_jump(nlr.ret_val);
+    }
+}
 
 // Runs an armed guest hook from inside a transport callback, with the worker
 // slot bound, to interleave a guest call with core 0. Never called with a
@@ -337,6 +363,9 @@ static mp_obj_t zh_reset(size_t n_args, const mp_obj_t *args) {
     hook_fn = MP_OBJ_NULL;
     hook_ran = false;
     hook_depth = 0xffffffffu;
+    alloc_hook_fn = MP_OBJ_NULL;
+    alloc_hook_ran = false;
+    alloc_hook_depth = 0xffffffffu;
     znht_reset();
     // znht_reset queues transport closes for core 0; run one step while the
     // model still exists so a fresh model never inherits stale tokens.
@@ -654,8 +683,26 @@ static mp_obj_t zh_pending(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zh_pending_obj, zh_pending);
 
+static mp_obj_t zh_alloc_hook(mp_obj_t fn_in) {
+    alloc_hook_fn = fn_in;
+    alloc_hook_ran = false;
+    alloc_hook_depth = 0xffffffffu;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zh_alloc_hook_obj, zh_alloc_hook);
+
+static mp_obj_t zh_alloc_hook_state(void) {
+    mp_obj_t items[2] = {
+        mp_obj_new_bool(alloc_hook_ran),
+        mp_obj_new_int_from_uint(alloc_hook_depth),
+    };
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zh_alloc_hook_state_obj, zh_alloc_hook_state);
+
 #ifdef ZNHT_TEST
 extern uint32_t znht_test_fill_events(uint8_t slot, uint32_t generation, uint32_t count);
+extern void znws_test_fail_append_after(uint32_t count);
 static mp_obj_t zh_fill_events(mp_obj_t slot_in, mp_obj_t gen_in, mp_obj_t count_in) {
     uint32_t pushed = znht_test_fill_events(slot_arg(slot_in), u32(gen_in), u32(count_in));
     return mp_obj_new_int_from_uint(pushed);
@@ -674,6 +721,12 @@ static mp_obj_t zh_fill_on_raise(mp_obj_t count_in) {
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zh_fill_on_raise_obj, zh_fill_on_raise);
+
+static mp_obj_t zh_ws_append_fail(mp_obj_t count_in) {
+    znws_test_fail_append_after(u32(count_in));
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(zh_ws_append_fail_obj, zh_ws_append_fail);
 #endif
 
 static const mp_rom_map_elem_t zh_globals_table[] = {
@@ -690,10 +743,13 @@ static const mp_rom_map_elem_t zh_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_lock_depth), MP_ROM_PTR(&zh_lock_depth_obj) },
     { MP_ROM_QSTR(MP_QSTR_lock_stats), MP_ROM_PTR(&zh_lock_stats_obj) },
     { MP_ROM_QSTR(MP_QSTR_pending), MP_ROM_PTR(&zh_pending_obj) },
+    { MP_ROM_QSTR(MP_QSTR_alloc_hook), MP_ROM_PTR(&zh_alloc_hook_obj) },
+    { MP_ROM_QSTR(MP_QSTR_alloc_hook_state), MP_ROM_PTR(&zh_alloc_hook_state_obj) },
 #ifdef ZNHT_TEST
     { MP_ROM_QSTR(MP_QSTR_fill_events), MP_ROM_PTR(&zh_fill_events_obj) },
-    { MP_ROM_QSTR(MP_QSTR_append_fail), MP_ROM_PTR(&zh_append_fail_obj) },
+    { MP_ROM_QSTR(MP_QSTR_http_append_fail), MP_ROM_PTR(&zh_append_fail_obj) },
     { MP_ROM_QSTR(MP_QSTR_fill_on_raise), MP_ROM_PTR(&zh_fill_on_raise_obj) },
+    { MP_ROM_QSTR(MP_QSTR_append_fail), MP_ROM_PTR(&zh_ws_append_fail_obj) },
 #endif
     { MP_ROM_QSTR(MP_QSTR_owner_stopped), MP_ROM_PTR(&zh_owner_stopped_obj) },
     { MP_ROM_QSTR(MP_QSTR_publish), MP_ROM_PTR(&zh_publish_obj) },

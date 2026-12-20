@@ -359,13 +359,20 @@ static mp_obj_t znet_events(size_t n_args, const mp_obj_t *args) {
         list = build(&b);
 #ifdef ZNET_WITH_HTTP_SERVER
         uint32_t used = (b.link ? 1u : 0u) + b.n;
-        (void)znht_append_events(slot, generation, list, used < (uint32_t)limit ? (uint32_t)limit - used : 0u);
 #ifdef ZNET_WITH_WS
+        uint32_t room = used < (uint32_t)limit ? (uint32_t)limit - used : 0u;
+        znht_append_events_stage(slot, generation, list, room);
         (void)znws_append_events(slot, generation, list, (uint32_t)limit);
+        znht_append_events_commit(slot, generation);
+#else
+        (void)znht_append_events(slot, generation, list, used < (uint32_t)limit ? (uint32_t)limit - used : 0u);
 #endif
 #endif
         nlr_pop();
     } else {
+#ifdef ZNET_WITH_HTTP_SERVER
+        znht_append_events_rollback(slot, generation);
+#endif
         restore(slot, generation, &b);
         nlr_jump(nlr.ret_val);
     }

@@ -256,8 +256,13 @@ znht_stats_t znht_stats(void);
 // Appends up to `max` HTTP events of the owner to the znet.events() list and
 // returns that list. Call it even with `max == 0`: it re-signals the owner
 // watch when events remain queued. Declared in modznet.c's build path under
-// ZNET_WITH_HTTP_SERVER.
+// ZNET_WITH_HTTP_SERVER. When WebSocket events share the same znet.events()
+// batch, modznet.c uses stage, then commit after the WS append succeeds, or
+// rollback if it raises, so both event sources keep their popped events.
 mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max);
+void znht_append_events_stage(uint8_t slot, uint32_t generation, mp_obj_t list, uint32_t max);
+void znht_append_events_commit(uint8_t slot, uint32_t generation);
+void znht_append_events_rollback(uint8_t slot, uint32_t generation);
 
 #ifdef ZNET_WITH_WS
 // Internal hooks for znet_ws.c (plan row N72). The request helpers assume the
