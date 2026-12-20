@@ -1020,11 +1020,11 @@ static mp_obj_t server_del(mp_obj_t self_in) {
     ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_SERVER_FINALISER);
     server_close_locked(self, false, NULL);
     unlock_state(s);
-#ifdef ZNET_WITH_DISCOVERY
-    znd_step();
-#endif
 #ifdef ZNET_WITH_PORTAL
     znpt_step();
+#endif
+#ifdef ZNET_WITH_DISCOVERY
+    znd_step();
 #endif
     return mp_const_none;
 }
