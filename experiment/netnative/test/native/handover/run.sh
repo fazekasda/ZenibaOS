@@ -7,8 +7,8 @@
 # AddressSanitizer and UBSan) with zeniba_net_handover.c, zeniba_net_legacy.c,
 # zeniba_ops.c and the _zhtest binding, runs test_handover.py with the V1
 # zeniba_netapi.py hand_over() as the oracle, then plants each mutant below
-# into a copy of zeniba_net_handover.c, rebuilds, and requires the named case
-# to fail it. Writes only below the work directory.
+# in place in the stable runtime copy, rebuilds, restores the original and
+# requires the named case to fail it. Writes only below the work directory.
 set -euo pipefail
 
 root=$1
@@ -37,25 +37,40 @@ mutants=(
 )
 
 mkdir -p "$work"
-cp -R --no-preserve=mode "$mpy" "$work/mp"
-cp -R "$here/unix-variant" "$work/mp/ports/unix/variants/$variant"
+if [ ! -d "$work/mp" ]; then
+  cp -R --no-preserve=mode "$mpy" "$work/mp"
+fi
+mkdir -p "$work/mp/ports/unix/variants/$variant"
+cp -R "$here/unix-variant/." "$work/mp/ports/unix/variants/$variant/"
 
 # The V1 oracle, unchanged.
 mkdir -p "$work/oracle"
 cp "$root/experiment/network-service/zeniba_net.py" "$root/experiment/refapps/zeniba_netapi.py" "$work/oracle/"
 
 build() { # runtime directory
+  # Delete qstr.i.last so make preprocesses all sources; the incremental
+  # one-source path trips makeqstrdefs.py when a header comes first.
+  rm -f "$work/mp/ports/unix/build-$variant/genhdr/qstr.i.last"
   make -C "$work/mp/ports/unix" -j"$jobs" VARIANT=$variant \
     USER_C_MODULES="$here/usermod" ZENIBA_RUNTIME_DIR="$1" >> "$work/build-log" 2>&1 || { cat "$work/build-log"; return 1; }
 }
 exe=$work/mp/ports/unix/build-$variant/micropython
-runtime_copy() { # directory
-  rm -rf "$1"
+runtime_copy() { # stable directory; other files stay for incremental builds
   mkdir -p "$1"
-  cp "$runtime"/zeniba_net_handover.[ch] "$runtime"/zeniba_net_legacy.[ch] "$runtime"/zeniba_ops.[ch] \
+  cp -f "$runtime"/zeniba_net_handover.[ch] "$runtime"/zeniba_net_legacy.[ch] "$runtime"/zeniba_ops.[ch] \
     "$runtime"/zeniba_ipc_py.h "$runtime"/zeniba_op_open.h "$runtime"/zeniba_loader.h \
     "$runtime"/zeniba_supervisor.h "$1/"
   chmod -R u+w "$1"
+}
+restore_runtime() { # file name
+  cp -f "$runtime/$1" "$work/runtime/$1"
+}
+verify_runtime() {
+  local f
+  for f in zeniba_net_handover.c zeniba_net_handover.h zeniba_net_legacy.c zeniba_net_legacy.h \
+    zeniba_ops.c zeniba_ops.h zeniba_ipc_py.h zeniba_op_open.h zeniba_loader.h zeniba_supervisor.h; do
+    cmp -s "$runtime/$f" "$work/runtime/$f" || { echo "FAIL runtime $f differs from the original"; status=1; }
+  done
 }
 
 status=0
@@ -76,14 +91,25 @@ for m in $(seq 1 "${#mutants[@]}"); do
   entry=${mutants[m-1]}
   expect=${entry%%|*}
   edit=${entry#*|}
-  runtime_copy "$work/mutant$m"
-  sed -i "$edit" "$work/mutant$m/zeniba_net_handover.c"
-  if cmp -s "$runtime/zeniba_net_handover.c" "$work/mutant$m/zeniba_net_handover.c"; then
-    echo "FAIL mutant $m did not apply"; status=1; continue
+  # Mutants are planted in the ONE stable runtime directory in place,
+  # rebuilt, run, and the original file is always restored afterwards.
+  cp -f "$runtime/zeniba_net_handover.c" "$work/runtime/zeniba_net_handover.c"
+  sed -i "$edit" "$work/runtime/zeniba_net_handover.c"
+  if cmp -s "$runtime/zeniba_net_handover.c" "$work/runtime/zeniba_net_handover.c"; then
+    restore_runtime zeniba_net_handover.c
+    echo "FAIL mutant $m did not apply"
+    status=1
+    continue
   fi
-  if ! build "$work/mutant$m"; then echo "FAIL mutant $m does not build"; status=1; continue; fi
+  if ! build "$work/runtime"; then
+    restore_runtime zeniba_net_handover.c
+    echo "FAIL mutant $m does not build"
+    status=1
+    continue
+  fi
   rc=0
   run_test "$work/mutant$m.log" || rc=$?
+  restore_runtime zeniba_net_handover.c
   if [ "$rc" -eq 0 ]; then
     echo "FAIL mutant $m was not caught"; status=1
   elif grep -q "^FAIL $expect\$" "$work/mutant$m.log"; then
@@ -93,6 +119,7 @@ for m in $(seq 1 "${#mutants[@]}"); do
     echo "FAIL mutant $m failed elsewhere (exit $rc)"; status=1
   fi
 done
+verify_runtime
 
 if [ "$status" -eq 0 ]; then
   echo "handover host tests: ok"
