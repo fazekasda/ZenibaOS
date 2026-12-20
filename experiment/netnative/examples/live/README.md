@@ -1,6 +1,6 @@
 # Live WebSocket example (N73)
 
-Image support: the H01 candidate has no HTTP server or WebSocket. The full
+Image support: the netnative candidate image has no HTTP server or WebSocket. The full
 feature image links both, but it is not promotable and the example was not run
 on it. See [the native reference](../../../../docs/network-native-reference.md#compatibility-matrix).
 

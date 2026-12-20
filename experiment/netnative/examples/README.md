@@ -9,13 +9,17 @@ calls and the build commands are in
 | Example | Needs | Host check | Image |
 | --- | --- | --- | --- |
 | [`walkup`](walkup/README.md) | `znet.claim_radio`, `znet.http_listen`, portal | `netnative-walkup-tests`, `netnative-walkup-preview` | None. The radio is in no image. |
-| [`live`](live/README.md) | `znet.http_listen`, WebSocket | `netnative-live-example-tests` | Full feature image only (non-promotable). |
+| [`live`](live/README.md) | `znet.http_listen`, WebSocket | `netnative-live-example-tests` | Linked in the full image, not run there. |
 | [`tcp`](tcp/README.md) | managed `socket` and `select` (N60) | `netnative-examples-tests` | None. The seam is in no image. |
 | [`udp`](udp/README.md) | managed `socket` and `select` (N60) | `netnative-examples-tests` | None. The seam is in no image. |
 
-None of the examples runs on the H01 candidate (`tufty2350-netnative`). The
-host checks run each example on its own pinned unix port with scripted peers
-and stubs, and no device has run them.
+Real and stubbed seams for each host check are listed in
+[the native reference](../../../docs/network-native-reference.md#examples).
+In short: walk-up and its preview use stub `znet`, `_zeniba` and display; the
+live example uses the real HTTP and WebSocket bindings over a scripted TCP
+model; TCP and UDP use the real socket, poll and `modznet` bindings over the
+N57 service model and the N60 DNS fixture. None of the examples runs on the
+netnative candidate image (`tufty2350-netnative`). No device has run them.
 
 ## Build and run the host checks
 
