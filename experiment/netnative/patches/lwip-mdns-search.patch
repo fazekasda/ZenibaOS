@@ -1,0 +1,152 @@
+--- a/src/apps/mdns/mdns.c
++++ b/src/apps/mdns/mdns.c
+@@ -368,11 +368,22 @@
+     return 0;
+   }
+ 
+-  res = mdns_build_request_domain(&mydomain, request, 0);
+-  if (res == ERR_OK && mdns_domain_eq(&rr->domain, &mydomain) &&
+-      (rr->type == DNS_RRTYPE_PTR || rr->type == DNS_RRTYPE_ANY)) {
+-    /* Request for the instance of my service */
+-    replies |= REPLY_SERVICE_TYPE_PTR;
++  if (request->qtype == DNS_RRTYPE_A) {
++    res = mdns_build_request_domain(&mydomain, request, 1);
++    if (res == ERR_OK && mdns_domain_eq(&rr->domain, &mydomain) &&
++        (rr->type == DNS_RRTYPE_A || rr->type == DNS_RRTYPE_ANY)) {
++      replies |= 1;
++    }
++    return replies;
++  }
++
++  if (request->name[0] == 0) {
++    res = mdns_build_request_domain(&mydomain, request, 0);
++    if (res == ERR_OK && mdns_domain_eq(&rr->domain, &mydomain) &&
++        (rr->type == DNS_RRTYPE_PTR || rr->type == DNS_RRTYPE_ANY)) {
++      /* Request for the instance of my service */
++      replies |= REPLY_SERVICE_TYPE_PTR;
++    }
+   }
+   res = mdns_build_request_domain(&mydomain, request, 1);
+   if (res == ERR_OK && mdns_domain_eq(&rr->domain, &mydomain)) {
+@@ -1871,16 +1882,15 @@
+     }
+ 
+ #if LWIP_MDNS_SEARCH
+-    if (req && req->only_ptr) {
+-      /* Need to recheck that this answer match request that match previous answer */
+-      if (memcmp (req->service.name, ans.info.domain.name, req->service.length) != 0)
+-        req = NULL;
+-    }
+-    if (!req) {
+-      /* Try hard to search matching request */
+-      req = mdns_lookup_request(&ans.info);
+-    }
+-    if (req && req->result_fn) {
++    /* A request started from a callback can match a later answer in this
++     * same packet, and a packet can carry records for several requests. */
++    {
++      int ri;
++      for (ri = 0; ri < MDNS_MAX_REQUESTS; ri++) {
++        req = &mdns_requests[ri];
++        if (req->result_fn == NULL || check_request(req, &ans.info) == 0)
++          continue;
++        {
+       u16_t offset;
+       struct pbuf *p;
+       int flags = (first ? MDNS_SEARCH_RESULT_FIRST : 0) |
+@@ -1924,6 +1934,8 @@
+         req->result_fn(&ans, (const char *)p->payload + offset, ans.rd_length, flags, req->arg);
+       }
+       first = 0;
++        }
++      }
+     }
+ #endif
+ 
+@@ -2723,7 +2735,8 @@
+   req->result_fn = result_fn;
+   req->arg = arg;
+   req->proto = (u16_t)proto;
+-  req->qtype = DNS_RRTYPE_PTR;
++  /* A named service search asks for SRV and TXT at the instance name. */
++  req->qtype = name ? DNS_RRTYPE_ANY : DNS_RRTYPE_PTR;
+   if (proto == DNSSD_PROTO_UDP && strcmp(service, "_services._dns-sd") == 0) {
+       req->only_ptr = 1; /* don't check other answers */
+   }
+@@ -2742,6 +2755,51 @@
+ #endif
+   return ERR_OK;
+ }
++
++/**
++ * @ingroup mdns
++ * Search for the IPv4 address of a host on the network.
++ * @param name The host label (without .local)
++ * @param netif The network interface where to send the search request
++ * @param result_fn Callback for each matching A answer
++ * @param arg Userdata pointer for result_fn
++ * @param request_id Returned request identifier to allow stop it
++ * @return ERR_OK if the request was created and sent, an err_t otherwise
++ */
++err_t
++mdns_search_host(const char *name, struct netif *netif, search_result_fn_t result_fn,
++                 void *arg, u8_t *request_id)
++{
++  u8_t slot;
++  struct mdns_request *req;
++  LWIP_ERROR("mdns_search_host: Bad name", (name != NULL && strlen(name) > 0 &&
++              strlen(name) <= MDNS_LABEL_MAXLEN), return ERR_VAL);
++  LWIP_ERROR("mdns_search_host: Bad reqid pointer", request_id, return ERR_VAL);
++  LWIP_ERROR("mdns_search_host: Bad result function", result_fn, return ERR_VAL);
++  for (slot = 0; slot < MDNS_MAX_REQUESTS; slot++) {
++    if (mdns_requests[slot].result_fn == NULL) {
++      break;
++    }
++  }
++  if (slot >= MDNS_MAX_REQUESTS) {
++    return ERR_MEM;
++  }
++  req = &mdns_requests[slot];
++  memset(req, 0, sizeof(struct mdns_request));
++  req->result_fn = result_fn;
++  req->arg = arg;
++  req->qtype = DNS_RRTYPE_A;
++  MEMCPY(&req->name, name, strlen(name));
++  req->name[strlen(name)] = 0;
++  *request_id = slot;
++#if LWIP_IPV4
++  mdns_send_request(req, netif, &v4group);
++#else
++  LWIP_UNUSED_ARG(netif);
++  return ERR_VAL;
++#endif
++  return ERR_OK;
++}
+ #endif
+ 
+ /**
+--- a/src/include/lwip/apps/mdns.h
++++ b/src/include/lwip/apps/mdns.h
+@@ -144,6 +144,8 @@
+ err_t mdns_search_service(const char *name, const char *service, enum mdns_sd_proto proto,
+                           struct netif *netif, search_result_fn_t result_fn, void *arg,
+                           u8_t *request_id);
++err_t mdns_search_host(const char *name, struct netif *netif, search_result_fn_t result_fn,
++                       void *arg, u8_t *request_id);
+ void mdns_search_stop(u8_t request_id);
+ 
+ #endif /* LWIP_MDNS_SEARCH */
+--- a/src/apps/mdns/mdns_domain.c
++++ b/src/apps/mdns/mdns_domain.c
+@@ -508,6 +508,11 @@
+ {
+   err_t res;
+   memset(domain, 0, sizeof(struct mdns_domain));
++  if (request->qtype == DNS_RRTYPE_A) {
++    res = mdns_domain_add_label(domain, request->name, (u8_t)strlen(request->name));
++    LWIP_ERROR("mdns_build_request_domain: Failed to add label", (res == ERR_OK), return res);
++    return mdns_add_dotlocal(domain);
++  }
+   if (include_name) {
+     res = mdns_domain_add_label(domain, request->name, (u8_t)strlen(request->name));
+     LWIP_ERROR("mdns_build_request_domain: Failed to add label", (res == ERR_OK), return res);
