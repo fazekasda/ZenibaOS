@@ -25,6 +25,9 @@
 #include "zeniba_ops.h"
 #include "znet_http_server.h"
 
+#ifdef ZNET_WITH_DISCOVERY
+#include "znet_discovery.h"
+#endif
 // The Rust FFI records and functions, firmware/src/net/ffi/http_server.rs.
 typedef struct {
     uint32_t kind, slot, generation, sequence, status, reason;
@@ -649,6 +652,9 @@ static void server_close_locked(http_server_t *self, bool emit_closed, wake_t *w
         return;
     }
     self->open = false;
+#ifdef ZNET_WITH_DISCOVERY
+    znd_server_closed_locked(self->server_slot, self->generation);
+#endif
     uint8_t index = self->server_slot;
     server_entry_t *entry = index < ZNHT_MAX_SERVERS ? &servers[index] : NULL;
     if (entry != NULL && entry->used && entry->generation == self->generation &&
@@ -705,6 +711,10 @@ static const mp_rom_map_elem_t server_locals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___enter__), MP_ROM_PTR(&server_enter_obj) },
     { MP_ROM_QSTR(MP_QSTR___exit__), MP_ROM_PTR(&server_exit_obj) },
     { MP_ROM_QSTR(MP_QSTR_close), MP_ROM_PTR(&server_close_obj) },
+#ifdef ZNET_WITH_DISCOVERY
+    { MP_ROM_QSTR(MP_QSTR_advertise), MP_ROM_PTR(&znd_server_advertise_obj) },
+    { MP_ROM_QSTR(MP_QSTR_withdraw), MP_ROM_PTR(&znd_server_withdraw_obj) },
+#endif
 };
 static MP_DEFINE_CONST_DICT(server_locals, server_locals_table);
 
@@ -752,6 +762,35 @@ static http_server_t *server_ptr(mp_obj_t obj) {
     return MP_OBJ_TO_PTR(obj);
 }
 
+#ifdef ZNET_WITH_DISCOVERY
+// N76: snapshot of a Server wrapper for znet_discovery.c. The caller holds
+// zno_port_lock(), so validation and the following reservation share one
+// section.
+bool znd_server_ref_locked(mp_obj_t obj, znd_server_ref_t *out) {
+    if (out == NULL || !mp_obj_is_type(obj, &znht_server_type)) {
+        return false;
+    }
+    http_server_t *self = server_ptr(obj);
+    out->open = self->open;
+    out->slot = self->slot;
+    out->owner_generation = self->owner_generation;
+    out->port = self->port;
+    out->server_slot = self->server_slot;
+    out->server_generation = self->generation;
+    out->owned = owner_ok(self->slot, self->owner_generation);
+    out->listener_open = false;
+    out->listener = 0;
+    if (self->server_slot < ZNHT_MAX_SERVERS) {
+        server_entry_t *entry = &servers[self->server_slot];
+        if (entry->used && entry->generation == self->generation) {
+            out->listener_open = entry->listener_open;
+            out->listener = entry->listener;
+        }
+    }
+    return true;
+}
+#endif
+
 // ---- server methods ------------------------------------------------------
 
 static void server_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
@@ -794,6 +833,9 @@ static mp_obj_t server_close(mp_obj_t self_in) {
     if (wake.on) {
         signal_owner(wake.slot, wake.generation);
     }
+#ifdef ZNET_WITH_DISCOVERY
+    znd_step();
+#endif
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(server_close_obj, server_close);
@@ -804,6 +846,9 @@ static mp_obj_t server_del(mp_obj_t self_in) {
     ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_SERVER_FINALISER);
     server_close_locked(self, false, NULL);
     unlock_state(s);
+#ifdef ZNET_WITH_DISCOVERY
+    znd_step();
+#endif
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(server_del_obj, server_del);
@@ -2141,6 +2186,9 @@ void znht_shutdown(void) {
     service_gen = znx_http_server_reset();
     step_pending = true;
     unlock_state(s);
+#ifdef ZNET_WITH_DISCOVERY
+    znd_shutdown();
+#endif
 }
 
 void znht_reset(void) {
@@ -2161,6 +2209,9 @@ void znht_reset(void) {
     service_gen = znx_http_server_reset();
     step_pending = true;
     unlock_state(s);
+#ifdef ZNET_WITH_DISCOVERY
+    znd_reset();
+#endif
 }
 
 void znht_owner_stopped(uint8_t slot, uint32_t generation) {
@@ -2184,6 +2235,9 @@ void znht_owner_stopped(uint8_t slot, uint32_t generation) {
     }
     step_pending = true;
     unlock_state(s);
+#ifdef ZNET_WITH_DISCOVERY
+    znd_owner_stopped(slot, generation);
+#endif
 }
 
 bool znht_step_pending(void) {

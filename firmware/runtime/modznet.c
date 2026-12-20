@@ -70,6 +70,19 @@
 #define ZNET_HTTP_SERVER_MODULE_ENTRIES
 #endif
 
+// The discovery entries (task N76) need the HTTP server binding.
+#ifdef ZNET_WITH_DISCOVERY
+#ifndef ZNET_WITH_HTTP_SERVER
+#error "ZNET_WITH_DISCOVERY needs ZNET_WITH_HTTP_SERVER"
+#endif
+#include "znet_discovery.h"
+#define ZNET_DISCOVERY_MODULE_ENTRIES ZNET_DISCOVERY_ENTRIES
+#define ZNET_DISCOVERY_HOOK(snapshot) znd_link_published(snapshot)
+#else
+#define ZNET_DISCOVERY_MODULE_ENTRIES
+#define ZNET_DISCOVERY_HOOK(snapshot) ((void)0)
+#endif
+
 // The unix test build runs a publish here to force the race with watch().
 #ifndef ZNB_BEFORE_WATCH
 #define ZNB_BEFORE_WATCH() ((void)0)
@@ -133,6 +146,7 @@ void znb_publish(const zn_link_snapshot_t *snapshot, zn_status_t error) {
     zno_port_unlock(s);
     // Outside the lock: zno_watching() and zo_signal() take their own. A
     // signal that races a take only produces an empty batch.
+    ZNET_DISCOVERY_HOOK(snapshot);
     for (uint8_t i = 0; i < ZO_SLOTS; ++i) {
         uint32_t h;
         if (gens[i] != 0 && zno_watching(i, gens[i], &h)) {
@@ -349,6 +363,13 @@ static mp_obj_t znet_events(size_t n_args, const mp_obj_t *args) {
         uint32_t used = (b.link ? 1u : 0u) + b.n;
         (void)znht_append_events(slot, generation, list, used < (uint32_t)limit ? (uint32_t)limit - used : 0u);
 #endif
+#ifdef ZNET_WITH_DISCOVERY
+        size_t have = 0;
+        mp_obj_t *list_items = NULL;
+        mp_obj_list_get(list, &have, &list_items);
+        (void)znd_append_events(slot, generation, list,
+            have < (size_t)limit ? (uint32_t)((size_t)limit - have) : 0u);
+#endif
         nlr_pop();
     } else {
         restore(slot, generation, &b);
@@ -379,6 +400,7 @@ static const mp_rom_map_elem_t znet_globals_table[] = {
     ZNET_WLAN_ENTRIES
     ZNET_HTTP_ENTRIES
     ZNET_HTTP_SERVER_MODULE_ENTRIES
+    ZNET_DISCOVERY_MODULE_ENTRIES
 };
 static MP_DEFINE_CONST_DICT(znet_globals, znet_globals_table);
 

@@ -221,6 +221,26 @@
 #define ZNHT_E_IO (-7)
 #define ZNHT_E_NOTFOUND (-8)
 
+// Snapshot of one Server wrapper for the N76 discovery binding
+// (znet_discovery.c). A server is private to this module; the binding uses
+// this helper instead of reaching into its fields. znd_server_ref_locked()
+// requires zno_port_lock() held, so validation and the following reservation
+// share one lock section. `owned` follows owner_ok(): true for the owning
+// instance and for system code with no bound instance.
+typedef struct {
+    bool open;
+    bool listener_open;
+    bool owned;
+    uint8_t slot;             // owner process slot
+    uint32_t owner_generation;
+    uint16_t port;
+    uint8_t server_slot;
+    uint32_t server_generation;
+    uint32_t listener;        // transport listener token
+} znd_server_ref_t;
+
+bool znd_server_ref_locked(mp_obj_t server, znd_server_ref_t *out);
+
 typedef struct {
     int32_t (*listen_open)(void *ctx, uint8_t slot, uint32_t generation, uint16_t port, uint32_t *listener);
     void (*listen_close)(void *ctx, uint32_t listener);

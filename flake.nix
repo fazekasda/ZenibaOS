@@ -398,6 +398,10 @@
           # Task N75. Bounded mDNS / DNS-SD browsing and resolution over the
           # pinned lwIP search with the N75 host patch.
           netnative-mdns-browse-tests = netnative.mdnsBrowseTests;
+          # Task N76. The mDNS / DNS-SD discovery binding of znet: advertise,
+          # browse and withdraw on a unix port over the pinned lwIP responder
+          # with both staged mDNS patches; no image enables it.
+          netnative-discovery-tests = netnative.discoveryTests;
           # Task N14a. The port lock in a patched runtime, linked into an
           # isolated netnative firmware build; no image changes.
           tufty2350-netnative-port-lock-link = netnative.portLockLink;
