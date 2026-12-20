@@ -395,6 +395,9 @@
           # Task N74. mDNS host name and service publication on the port's
           # responder over the pinned lwIP core.
           netnative-mdns-publish-tests = netnative.mdnsPublishTests;
+          # Task N75. Bounded mDNS / DNS-SD browsing and resolution over the
+          # pinned lwIP search with the N75 host patch.
+          netnative-mdns-browse-tests = netnative.mdnsBrowseTests;
           # Task N14a. The port lock in a patched runtime, linked into an
           # isolated netnative firmware build; no image changes.
           tufty2350-netnative-port-lock-link = netnative.portLockLink;
@@ -443,6 +446,9 @@
           # Task N68. The znet HTTP server binding over the real N67 session
           # scheduler, with a scripted TCP transport, on a unix port.
           netnative-http-server-tests = netnative.httpServerTests;
+          # Task N78. The optional captive-style portal binding and HTTP
+          # probe handling over the N68 server; no image includes it.
+          netnative-portal-tests = netnative.portalTests;
           # Task N72. The inbound WebSocket server binding and HTTP upgrade hook
           # over the real N69 to N71 rules, with scripted TCP peers.
           netnative-ws-tests = netnative.wsTests;

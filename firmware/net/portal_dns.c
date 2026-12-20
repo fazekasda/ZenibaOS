@@ -107,12 +107,21 @@ zn_status_t zn_portal_dns_init(zn_portal_dns_t *d, zn_udp_t *udp,
 }
 
 zn_status_t zn_portal_dns_enable(zn_portal_dns_t *d, const zn_identity_t *identity,
-                                 uint32_t ap_address) {
+                                 uint32_t interface_epoch, uint32_t ap_address,
+                                 bool ap_active) {
     if (d == NULL || d->udp == NULL || d->port.lock == NULL || identity == NULL ||
         identity->reserved != 0 || !usable_address(ap_address))
         return ZN_STATUS_INVALID;
+    if (identity->interface_epoch != interface_epoch) {
+        d->stats.refused++;
+        return ZN_STATUS_STALE;
+    }
     if (d->enabled)
         return ZN_STATUS_BUSY;
+    if (!ap_active) {
+        d->stats.refused++;
+        return ZN_STATUS_WOULD_BLOCK;
+    }
     lock(d);
     struct netif *ap = address_netif(ap_address);
     if (ap == NULL) {

@@ -122,7 +122,8 @@
 #            model differential, planted mutants and an Arm compile.
 # portalDnsTests: firmware/net/portal_dns.c, the AP-only portal DNS
 #            responder (N77), with the N27 UDP endpoints over the pinned
-#            lwIP core: ASan and UBSan and plain, planted mutants and an
+#            lwIP core: ASan and UBSan and plain, active-AP and interface-
+#            epoch checks, EDNS ARCOUNT handling, planted mutants and an
 #            Arm compile.
 # tcpTxTests: firmware/net/tcp_tx.c, the raw TCP stream send (N32), over
 #            the pinned lwIP core with the N07 options and a real N30
@@ -148,6 +149,15 @@
 #            responder: ASan and UBSan and plain, injected name conflicts,
 #            allocation failures, a model differential, planted mutants,
 #            an Arm compile and source greps for a second stack.
+# mdnsBrowseTests: firmware/net/mdns_browse.c, bounded DNS-SD browsing and
+#            resolution (N75), over the pinned lwIP core with IGMP and the
+#            real mDNS responder/search code and two small search patches
+#            applied to a copy: PTR/SRV/TXT/A in one packet and split,
+#            duplicate updates, expiry and goodbye, table overflow,
+#            malformed records, cancel with pending timers, epoch/address
+#            invalidation, owner reset and concurrent browses, with ASan
+#            and UBSan and plain, planted mutants, an Arm compile and source
+#            greps for a second stack.
 # portLockLink: patches/n14a-runtime-port-lock.patch, the port lock of
 #            zeniba_net_ops.h in zeniba_runtime.c (N14a). Applies the N13
 #            and N14a patches to a copy of the runtime, adds
@@ -249,6 +259,18 @@
 #            the readiness contract of znet_socket.h. Directed cases, the
 #            vendor select.poll over the same sockets, and planted mutants.
 #            The model is checked against the header, not the transport rows.
+# portalTests: firmware/runtime/znet_portal.c and the portal method of
+#            znet_http_server.c (N78), on its own unix port (variant
+#            zeniba-netportal, AddressSanitizer and UBSan) with modznet.c
+#            (ZNET_WITH_HTTP_SERVER, ZNET_WITH_PORTAL), the real N65 to N67
+#            HTTP server rules, portal.rs and ffi/portal.rs, and a
+#            scripted service/transport model. Cases for the atomic enable
+#            transaction with port 80/DNS/DHCP rollback, probe and Host
+#            handling with the fixed local destination, app routes, DHCP
+#            offer/ACK/renewal DNS advertisement, AP-only DNS state, no TLS
+#            port 443 and teardown on every trigger, plus mutants, and a
+#            native real-lwIP check of portal_dns with the N50 DHCP patch.
+#            No image links the binding while ZNET_WITH_PORTAL is off.
 # httpServerTests: firmware/runtime/znet_http_server.c, the HTTP server binding
 #            of znet (N68), on its own unix port (variant zeniba-nethttp,
 #            AddressSanitizer and UBSan) with modznet.c and a test binding
@@ -1976,7 +1998,7 @@ PYDUP
         mkdir "$out"
         cp test-log "$out/"
       '';
-  # Needs no image and no unix port. 16 cases, 2 builds, 22 mutants and the
+  # Needs no image and no unix port. 18 cases, 2 builds, 25 mutants and the
   # Arm compile.
   portalDnsTests =
     pkgs.runCommandCC "check-netnative-portal-dns-tests"
@@ -1998,11 +2020,11 @@ PYDUP
           > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 41
+        test "$(grep -c '^ok   ' test-log)" -eq 46
         for b in sanitized plain; do
           grep -qx "ok   build $b (status 0)" test-log
         done
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 22
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 25
         grep -q '^ok   arm compile ' test-log
         grep -qx 'portal dns host tests: ok' test-log
         mkdir "$out"
@@ -2228,6 +2250,72 @@ PYDUP
           exit 1
         fi
         test "$(grep -c 'mdns_resp_add_service(' "$src/firmware/net/mdns_publish.c")" -eq 1
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
+  # Needs no image and no unix port. 12 cases, 2 builds, 40 mutants and the
+  # Arm compile. The greps check the source for what the module must not
+  # contain: a second responder, UDP PCB or group join, and any read of
+  # profile, IPC, settings or wearer data; it drives lwIP search only.
+  mdnsBrowseTests =
+    pkgs.runCommandCC "check-netnative-mdns-browse-tests"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./patches/lwip-mdns-pending.patch
+            ./patches/lwip-mdns-search.patch
+            ./test/lwip/include
+            ./test/native/mdns_browse
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/mdns_browse/run.sh" "$src/firmware/net" \
+          ${lwipSrc} "$src/experiment/netnative/test/lwip/include" \
+          "$src/experiment/netnative/patches/lwip-mdns-pending.patch" \
+          "$src/experiment/netnative/patches/lwip-mdns-search.patch" "$TMPDIR/mdns-browse" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* ' test-log)" -eq 50
+        test "$(grep -c '^ok   [a-z]' test-log | tr -d ' ')" -eq 71
+        grep -qx 'ok   a browse collects PTR, SRV, TXT and A from one packet' test-log
+        grep -qx 'ok   repeated answers update in place and only changed data bumps the sequence' test-log
+        grep -qx 'ok   a 63-byte TXT item is accepted and 64 is rejected' test-log
+        grep -qx 'ok   TTL expiry and goodbye remove entries' test-log
+        grep -qx 'ok   a full instance table refuses new instances without overwriting' test-log
+        grep -qx 'ok   malformed and oversized records are ignored' test-log
+        grep -qx 'ok   cancel stops searches and leaves no timer' test-log
+        grep -qx 'ok   interface epoch and address changes invalidate every result' test-log
+        grep -qx 'ok   owner cancel, VM reset and re-registration clean up' test-log
+        grep -qx 'ok   concurrent browses keep separate results and respect the limit' test-log
+        grep -qx 'ok   DNS-SD names match without regard to case' test-log
+        grep -qx 'ok   a compression loop in a PTR rdata name is ignored' test-log
+        grep -qx 'ok   a compression pointer outside the packet is ignored' test-log
+        grep -qx 'ok   a DNS-SD label longer than 63 bytes is ignored' test-log
+        grep -qx 'ok   a DNS-SD name longer than 255 bytes is ignored' test-log
+        grep -qx 'ok   a truncated mDNS header is ignored' test-log
+        grep -qx 'ok   header counts larger than the packet are ignored' test-log
+        grep -qx 'ok   PTR and SRV records whose rd_length runs past the packet end are rejected' test-log
+        grep -qx 'ok   A and TXT records whose rd_length runs past the packet end are rejected' test-log
+        grep -qx 'ok   an SRV record shorter than 6 bytes with a bad name is ignored' test-log
+        grep -qx 'ok   arm compile' test-log
+        grep -qx 'mdns browse host tests: ok' test-log
+        if grep -Eiq '\b(mdns_resp_init|udp_new|udp_bind|udp_recv|igmp_[a-z]+|profile|ipc|settings|wearer|netcfg)\b' \
+            "$src/firmware/net/mdns_browse.c"; then
+          echo "FAIL mdns_browse.c uses a second stack or reads automatic data"
+          exit 1
+        fi
+        test "$(grep -c 'mdns_search_service(' "$src/firmware/net/mdns_browse.c")" -eq 3
+        test "$(grep -c 'mdns_search_host(' "$src/firmware/net/mdns_browse.c")" -eq 1
+        test "$(grep -c 'mdns_search_stop(' "$src/firmware/net/mdns_browse.c")" -eq 1
         mkdir "$out"
         cp test-log "$out/"
       '';
@@ -2996,6 +3084,86 @@ PYDUP
     '';
   };
 
+  # N78: test/native/portal on its own unix port. The portal binding
+  # (znet_portal.c) and the portal hook of znet_http_server.c with modznet.c
+  # (ZNET_WITH_HTTP_SERVER, ZNET_WITH_PORTAL), the real N65 to N68 HTTP
+  # server Rust rules, portal.rs and ffi/portal.rs compiled as a test static
+  # library, and a scripted TCP transport and portal service in _zptest.
+  portalTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-portal-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/portal
+        ./test/dhcp
+        ./patches/n50-ap-dhcp-server.patch
+        ../../firmware/runtime/znet_portal.c
+        ../../firmware/net
+        ../../firmware/runtime/znet_portal.h
+        ../../firmware/runtime/znet_http_server.c
+        ../../firmware/runtime/znet_http_server.h
+        ../../firmware/runtime/znet_http_client.h
+        ../../firmware/runtime/modznet.c
+        ../../firmware/runtime/modznet.h
+        ../../firmware/runtime/zeniba_ops.c
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_net_ops.c
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/net/net_abi.h
+        ../../firmware/src/net/abi.rs
+        ../../firmware/src/net/admission.rs
+        ../../firmware/src/net/handles.rs
+        ../../firmware/src/net/portal.rs
+        ../../firmware/src/net/schedule.rs
+        ../../firmware/src/net/http/server_parse.rs
+        ../../firmware/src/net/http/reply.rs
+        ../../firmware/src/net/http/session.rs
+        ../../firmware/src/net/ffi/sync.rs
+        ../../firmware/src/net/ffi/http_server.rs
+        ../../firmware/src/net/ffi/portal.rs
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.python3
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/portal/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/portal" \
+        ${lwipSrc} "$src/experiment/netnative/patches/n50-ap-dhcp-server.patch" \
+        "$src/experiment/netnative/test/dhcp" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in enable_and_rollback rollback_every_step epoch_change_before_dns_open \
+        probes_fixed_local_url dhcp_dns_lifecycle teardown_on_each_trigger \
+        op_finaliser_pending op_finaliser_reuse publication_race_revalidation \
+        queued_enable_link_race finaliser_teardown worker_portal_on_core0 \
+        pending_then_close stale_portal_result redirected_slow_body_deadline \
+        redirected_pipelined_bytes arguments_and_ownership; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'portal: ok' test-log
+      grep -qx 'portal host tests: ok' test-log
+      grep -qx 'ok   native N50 patch applies' test-log
+      grep -qx 'portal net host tests: ok' test-log
+      grep -qx 'ok   native portal net build sanitized (status 0)' test-log
+      grep -qx 'ok   native portal net build plain (status 0)' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 26
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # N72: test/native/ws on its own unix port. The WebSocket server binding
   # (znet_ws.c) and the Request.upgrade_websocket hook of znet_http_server.c
   # with modznet.c (ZNET_WITH_WS and ZNET_WITH_HTTP_SERVER), the real N65 to
@@ -3743,12 +3911,14 @@ in
     socketTests
     pollTests
     httpServerTests
+    portalTests
     wsTests
     guestResolverTests
     examplesTests
     httpClientTests
     multicastTests
     mdnsPublishTests
+    mdnsBrowseTests
     portLockLink
     timeQueryTests
     wifiNativeTests

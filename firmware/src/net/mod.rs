@@ -15,6 +15,7 @@ pub mod http;
 pub mod interrupt;
 pub mod join;
 pub mod mode;
+pub mod portal;
 pub mod profile;
 pub mod profile_codec;
 pub mod profile_edit;

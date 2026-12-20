@@ -82,6 +82,17 @@
 #define ZNET_WS_MODULE_ENTRIES
 #endif
 
+// The optional portal entries (task N78) need both flags.
+#ifdef ZNET_WITH_PORTAL
+#ifndef ZNET_WITH_HTTP_SERVER
+#error "ZNET_WITH_PORTAL needs ZNET_WITH_HTTP_SERVER"
+#endif
+#include "znet_portal.h"
+#define ZNET_PORTAL_HOOK(snapshot) znpt_link_published(snapshot)
+#else
+#define ZNET_PORTAL_HOOK(snapshot) ((void)0)
+#endif
+
 // The unix test build runs a publish here to force the race with watch().
 #ifndef ZNB_BEFORE_WATCH
 #define ZNB_BEFORE_WATCH() ((void)0)
@@ -145,6 +156,7 @@ void znb_publish(const zn_link_snapshot_t *snapshot, zn_status_t error) {
     zno_port_unlock(s);
     // Outside the lock: zno_watching() and zo_signal() take their own. A
     // signal that races a take only produces an empty batch.
+    ZNET_PORTAL_HOOK(snapshot);
     for (uint8_t i = 0; i < ZO_SLOTS; ++i) {
         uint32_t h;
         if (gens[i] != 0 && zno_watching(i, gens[i], &h)) {
