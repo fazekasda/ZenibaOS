@@ -15,6 +15,7 @@ if sys.implementation._build != "zeniba-netportal":
 
 # Host errno numbers (Linux).
 EIO, EBADF, EAGAIN, ENOMEM, ENODEV, EINVAL, EADDRINUSE, EBUSY, EPERM = 5, 9, 11, 12, 19, 22, 98, 16, 1
+ECANCELED = 125
 
 # zt.pstats() (znp_stats_t) indices.
 P_ENABLES, P_ROLLBACKS, P_TEARDOWNS, P_REDIRECTS = 0, 1, 2, 3
@@ -153,6 +154,10 @@ def pstats():
     return zt.pstats()
 
 
+def portal(srv, *args, **kw):
+    return srv.portal(*args, **kw).result()
+
+
 def assert_released(what):
     t = svc()
     eq(t[S_PORT_HELD], False, what + ": port released")
@@ -175,7 +180,7 @@ def make_portal(path="/portal"):
     owner = Owner().start(on)
     zt.ap(True, 0, 1)
     srv = owner.run(lambda: znet.http_listen(port=80, clients=4))
-    owner.run(lambda: srv.portal(path))
+    owner.run(lambda: portal(srv, path))
     return owner, srv, seen
 
 
@@ -213,7 +218,7 @@ def case_enable_and_rollback():
     srv = owner.run(lambda: znet.http_listen(port=80, clients=2))
 
     # An active AP claim is required; nothing was reserved or opened.
-    raises_errno(EPERM, owner.run, lambda: srv.portal("/portal"))
+    raises_errno(EPERM, owner.run, lambda: portal(srv, "/portal"))
     t = svc()
     check(t[S_PORT_ACQ] == 0 and t[S_DNS_OPEN] == 0 and t[S_DHCP_CALLS] == 0,
           "no service call without an AP claim")
@@ -222,12 +227,12 @@ def case_enable_and_rollback():
 
     zt.ap(True, 0, 1)
     for bad in ["", "portal", "/a b", "/x?y", "/x#y", "/\n"]:
-        raises(ValueError, owner.run, lambda b=bad: srv.portal(b))
+        raises(ValueError, owner.run, lambda b=bad: portal(srv, b))
     check(svc()[S_PORT_ACQ] == 0, "bad path refused before service")
 
     # Only plain HTTP port 80 can be a portal.
     srv81 = owner.run(lambda: znet.http_listen(port=81, clients=1))
-    raises_errno(EINVAL, owner.run, lambda: srv81.portal("/portal"))
+    raises_errno(EINVAL, owner.run, lambda: portal(srv81, "/portal"))
     srv81.close()
     owner.dispatch()
     zt.step()
@@ -238,7 +243,7 @@ def case_enable_and_rollback():
 
     # A conflicting system endpoint on port 80 fails before DNS/DHCP.
     zt.fault(1, True)
-    raises_errno(EADDRINUSE, owner.run, lambda: srv.portal("/portal"))
+    raises_errno(EADDRINUSE, owner.run, lambda: portal(srv, "/portal"))
     zt.fault(1, False)
     t = svc()
     eq((t[S_PORT_ACQ], t[S_DNS_OPEN], t[S_DHCP_CALLS]), (1, 0, 0),
@@ -248,7 +253,7 @@ def case_enable_and_rollback():
 
     # DNS open failure releases port 80.
     zt.fault(2, True)
-    raises_errno(EIO, owner.run, lambda: srv.portal("/portal"))
+    raises_errno(EIO, owner.run, lambda: portal(srv, "/portal"))
     zt.fault(2, False)
     t = svc()
     check(t[S_PORT_ACQ] == 2 and t[S_PORT_REL] == 1, "port released after DNS failure")
@@ -257,7 +262,7 @@ def case_enable_and_rollback():
 
     # DHCP failure releases DNS and port 80.
     zt.fault(3, True)
-    raises_errno(EIO, owner.run, lambda: srv.portal("/portal"))
+    raises_errno(EIO, owner.run, lambda: portal(srv, "/portal"))
     zt.fault(3, False)
     t = svc()
     check(t[S_PORT_ACQ] == 3 and t[S_PORT_REL] == 2, "port released after DHCP failure")
@@ -267,7 +272,7 @@ def case_enable_and_rollback():
 
     # Success reserves port 80 and UDP 53 only; TLS 443 is never touched.
     rel_before = len(zt.ports()[1])
-    owner.run(lambda: srv.portal("/portal"))
+    owner.run(lambda: portal(srv, "/portal"))
     t = svc()
     check(t[S_PORT_HELD] and t[S_HELD_PORT] == 80, "port 80 reserved")
     check(t[S_DNS_EN] and t[S_DHCP_DNS], "DNS open and DHCP on")
@@ -281,11 +286,11 @@ def case_enable_and_rollback():
     eq(pstats()[P_ERRORS], 0, "no service errors")
 
     # A second enable while active is refused without disturbing state.
-    raises_errno(EBUSY, owner.run, lambda: srv.portal("/portal"))
+    raises_errno(EBUSY, owner.run, lambda: portal(srv, "/portal"))
     t = svc()
     check(t[S_PORT_HELD] and t[S_DNS_EN], "active portal unchanged")
 
-    owner.run(lambda: srv.portal(None))
+    owner.run(lambda: portal(srv, None))
     assert_released("explicit disable")
     check(not srv.closed, "server stays open after leaving portal mode")
     srv.close()
@@ -348,14 +353,14 @@ def case_probes_fixed_local_url():
               ("POST", "/data")], "app requests delivered")
 
     # Leaving portal mode stops probe interception; the app sees the request.
-    owner.run(lambda: srv.portal(None))
+    owner.run(lambda: portal(srv, None))
     out = exchange(owner, "GET", "/generate_204", "connectivitycheck.gstatic.com")
     check(out.startswith(b"HTTP/1.1 200 OK\r\n") and out.endswith(b"APP:/generate_204"),
           "probe passes to app after disable")
     eq(seen[-1], ("GET", "/generate_204"), "app got probe after disable")
 
     # With path "/", the direct local landing is the app page.
-    owner.run(lambda: srv.portal("/"))
+    owner.run(lambda: portal(srv, "/"))
     out = exchange(owner, "GET", "/", "192.168.4.1")
     check(out.startswith(b"HTTP/1.1 200 OK\r\n") and out.endswith(b"APP:/"),
           "root portal path serves app at direct address")
@@ -363,7 +368,7 @@ def case_probes_fixed_local_url():
     eq(out, b"HTTP/1.1 302 Found\r\nLocation: http://192.168.4.1/\r\n"
             b"Content-Length: 0\r\nConnection: close\r\n\r\n",
        "root portal redirect")
-    owner.run(lambda: srv.portal(None))
+    owner.run(lambda: portal(srv, None))
     srv.close()
     zt.step()
 
@@ -384,7 +389,7 @@ def case_dhcp_dns_lifecycle():
     eq(zt.dns_query(1), b"", "no AP DNS answer before enable")
     eq(zt.dns_query(2), b"", "no station DNS answer before enable")
 
-    owner.run(lambda: srv.portal("/portal"))
+    owner.run(lambda: portal(srv, "/portal"))
     first_seq = svc()[S_LAST_SEQ]
     check(first_seq != 0, "fresh identity sequence")
     check(has_dns(zt.dhcp_offer()), "offer includes DNS after enable")
@@ -395,7 +400,7 @@ def case_dhcp_dns_lifecycle():
     eq(zt.dns_query(2), b"", "station netif gets no DNS answer")
 
     # Disable: renewal and new offers omit the option and DNS stops.
-    owner.run(lambda: srv.portal(None))
+    owner.run(lambda: portal(srv, None))
     check(not has_dns(zt.dhcp_renew()), "renewal omits DNS after disable")
     check(not has_dns(zt.dhcp_request()), "ACK omits DNS after disable")
     check(not has_dns(zt.dhcp_offer()), "offer omits DNS after disable")
@@ -405,12 +410,12 @@ def case_dhcp_dns_lifecycle():
 
     # Re-enable uses a newer identity sequence and works again.
     zt.dhcp_release()
-    owner.run(lambda: srv.portal("/portal"))
+    owner.run(lambda: portal(srv, "/portal"))
     check(svc()[S_LAST_SEQ] != first_seq and svc()[S_LAST_SEQ] != 0,
           "identity sequence fresh on re-enable")
     check(has_dns(zt.dhcp_offer()), "offer includes DNS after re-enable")
     eq(zt.dns_query(1), DNS_BYTES, "AP DNS answer after re-enable")
-    owner.run(lambda: srv.portal(None))
+    owner.run(lambda: portal(srv, None))
     srv.close()
     zt.step()
 
@@ -418,7 +423,7 @@ def case_dhcp_dns_lifecycle():
 def case_teardown_on_each_trigger():
     # Explicit Server.portal(None).
     owner, srv, _ = make_portal("/portal")
-    owner.run(lambda: srv.portal(None))
+    owner.run(lambda: portal(srv, None))
     assert_released("portal(None)")
     check(pstats()[P_TEARDOWNS] >= 1, "teardown counted")
     eq(pstats()[P_SERVER_CLOSE], 0, "explicit disable is not a server close")
@@ -446,7 +451,7 @@ def case_teardown_on_each_trigger():
     assert_released("station mode switch")
     eq(pstats()[P_LINK_TEAR], 1, "link teardown counted")
 
-    owner.run(lambda: srv.portal("/portal"))
+    owner.run(lambda: portal(srv, "/portal"))
     zt.publish(2, 5, 2, 7, 3, 0)  # hotspot stopping
     assert_released("hotspot stopping")
     srv.close()
@@ -482,37 +487,37 @@ def case_arguments_and_ownership():
 
     # A foreign instance cannot portal the server.
     def foreign_enable():
-        return srv.portal("/portal")
+        return portal(srv, "/portal")
 
     raises_errno(EBADF, other.run, foreign_enable)
-    raises_errno(EBADF, other.run, lambda: srv.portal(None))
+    raises_errno(EBADF, other.run, lambda: portal(srv, None))
     check(svc()[S_PORT_ACQ] == 0, "foreign call touched no service")
 
     # Argument types and defaults.
-    raises(TypeError, owner.run, lambda: srv.portal(42))
-    raises(TypeError, owner.run, lambda: srv.portal(["x"]))
-    owner.run(lambda: srv.portal(path="/portal"))
+    raises(TypeError, owner.run, lambda: portal(srv, 42))
+    raises(TypeError, owner.run, lambda: portal(srv, ["x"]))
+    owner.run(lambda: portal(srv, path="/portal"))
     check(svc()[S_DNS_EN], "keyword path accepted and enabled")
-    owner.run(lambda: srv.portal(None))
+    owner.run(lambda: portal(srv, None))
     assert_released("keyword disable")
-    owner.run(lambda: srv.portal())
+    owner.run(lambda: portal(srv))
     check(svc()[S_DNS_EN], "default path is /")
-    owner.run(lambda: srv.portal(path=None))
+    owner.run(lambda: portal(srv, path=None))
     assert_released("keyword disable None")
-    owner.run(lambda: srv.portal(None))  # idempotent
+    owner.run(lambda: portal(srv, None))  # idempotent
     assert_released("idempotent disable")
 
     # Closed server is refused.
     srv.close()
     zt.step()
-    raises_errno(EBADF, owner.run, lambda: srv.portal("/portal"))
+    raises_errno(EBADF, owner.run, lambda: portal(srv, "/portal"))
 
 
 def case_rollback_every_step():
     # Port 80 conflict: no earlier step to release.
     owner, srv, seen = make_server()
     zt.fault(1, True)
-    raises_errno(EADDRINUSE, owner.run, lambda: srv.portal("/portal"))
+    raises_errno(EADDRINUSE, owner.run, lambda: portal(srv, "/portal"))
     zt.fault(1, False)
     assert_released("port conflict")
     assert_probes_disarmed(owner, seen, "port conflict")
@@ -534,7 +539,7 @@ def case_rollback_every_step():
     for status, errno_code, label in dns_failures:
         owner, srv, seen = make_server()
         zt.dns_fault(status)
-        raises_errno(errno_code, owner.run, lambda: srv.portal("/portal"))
+        raises_errno(errno_code, owner.run, lambda: portal(srv, "/portal"))
         zt.dns_fault(0)
         t = svc()
         check(t[S_PORT_ACQ] == 1 and t[S_PORT_REL] == 1, label + ": port acquired then released")
@@ -550,7 +555,7 @@ def case_rollback_every_step():
     # DHCP failure releases DNS and port 80.
     owner, srv, seen = make_server()
     zt.fault(3, True)
-    raises_errno(EIO, owner.run, lambda: srv.portal("/portal"))
+    raises_errno(EIO, owner.run, lambda: portal(srv, "/portal"))
     zt.fault(3, False)
     t = svc()
     check(t[S_PORT_ACQ] == 1 and t[S_PORT_REL] == 1, "DHCP failure released port")
@@ -565,7 +570,7 @@ def case_rollback_every_step():
     # Probe configure failure releases DHCP DNS, DNS and port 80.
     owner, srv, seen = make_server()
     zt.fail_configure(-1)
-    raises_errno(EINVAL, owner.run, lambda: srv.portal("/portal"))
+    raises_errno(EINVAL, owner.run, lambda: portal(srv, "/portal"))
     t = svc()
     check(t[S_PORT_ACQ] == 1 and t[S_PORT_REL] == 1, "configure failure released port")
     check(t[S_DNS_OPEN] == 1 and t[S_DNS_CLOSE] == 1, "configure failure closed DNS")
@@ -581,7 +586,7 @@ def case_rollback_every_step():
 def case_epoch_change_before_dns_open():
     owner, srv, seen = make_server()
     zt.epoch_on_port(8)
-    raises_errno(EIO, owner.run, lambda: srv.portal("/portal"))
+    raises_errno(EIO, owner.run, lambda: portal(srv, "/portal"))
     assert_released("epoch change before DNS open")
     assert_probes_disarmed(owner, seen, "epoch change before DNS open")
     t = svc()
@@ -592,9 +597,9 @@ def case_epoch_change_before_dns_open():
     eq(pstats()[P_ENABLES], 0, "epoch change did not enable")
 
     # The rolled-back port is free and enable succeeds in the current epoch.
-    owner.run(lambda: srv.portal("/portal"))
+    owner.run(lambda: portal(srv, "/portal"))
     check(svc()[S_PORT_HELD] and svc()[S_DNS_EN], "enable succeeds in the current epoch")
-    owner.run(lambda: srv.portal(None))
+    owner.run(lambda: portal(srv, None))
     assert_released("disable after epoch re-enable")
     srv.close()
     zt.step()
@@ -602,7 +607,7 @@ def case_epoch_change_before_dns_open():
 
 def case_finaliser_teardown():
     owner, srv, seen = make_server()
-    owner.run(lambda: srv.portal("/portal"))
+    owner.run(lambda: portal(srv, "/portal"))
     t = svc()
     check(t[S_PORT_HELD] and t[S_DNS_EN] and t[S_DHCP_DNS], "portal active before drop")
 
@@ -616,53 +621,226 @@ def case_finaliser_teardown():
     eq(pstats()[P_TEARDOWNS], 1, "server finaliser teardown counted")
 
 
-def case_service_runs_on_core0():
+def case_worker_portal_on_core0():
     fresh()
-    owner = Owner().start(lambda e: None)
-    zt.ap(True, 0, 1)
+    seen = []
+
+    def on(e):
+        if e.kind == znet.REQUEST:
+            req = e.value
+            seen.append((req.method, req.path))
+            req.reply(200, b"APP:" + req.path.encode(), content_type="text/plain")
+
+    owner = Owner(1, 1).start(on)
+    zt.ap(True, 1, 1)
     srv = owner.run(lambda: znet.http_listen(port=80, clients=2))
     eq(zt.offcore(), 0, "no service callbacks before enable")
 
-    # Enable and disable from the core 0 foreground dispatcher.
-    owner.run(lambda: srv.portal("/portal"))
-    check(svc()[S_PORT_HELD] and svc()[S_DNS_EN], "enable on core 0")
+    # A slot-1/core-1 app queues enable; core 0 runs the service callbacks.
+    op = owner.run(lambda: srv.portal("/portal"))
+    check(not op.done(), "slot-1 enable pending until core 0 step")
+    raises_errno(EAGAIN, owner.run, op.result)
+    t = svc()
+    check(t[S_PORT_ACQ] == 0 and t[S_DNS_OPEN] == 0 and not t[S_PORT_HELD],
+          "pending enable made no service call off core 0")
+    zt.step()
+    check(op.done(), "enable completes on core 0 step")
+    check(op.result() is None, "enable result is None")
+    check(svc()[S_PORT_HELD] and svc()[S_DNS_EN], "slot-1 enable active")
     eq(zt.offcore(), 0, "enable service calls ran on core 0")
-    owner.run(lambda: srv.portal(None))
-    assert_released("core 0 disable")
+
+    out = exchange(owner, "GET", "/portal", "192.168.4.1")
+    check(out.startswith(b"HTTP/1.1 200 OK\r\n") and out.endswith(b"APP:/portal"),
+          "slot-1 app serves local route")
+    out = exchange(owner, "GET", "/generate_204", "connectivitycheck.gstatic.com")
+    eq(out, REDIRECT, "slot-1 probe redirected")
+    eq(pstats()[P_REDIRECTS], 1, "probe redirect counted")
+    eq(seen, [("GET", "/portal")], "app saw the local route only")
+    eq(zt.offcore(), 0, "serving and redirects made no service call")
+
+    # Disable from slot 1 is queued and completes on core 0.
+    op2 = owner.run(lambda: srv.portal(None))
+    check(not op2.done(), "slot-1 disable pending until core 0 step")
+    raises_errno(EAGAIN, owner.run, op2.result)
+    check(svc()[S_PORT_HELD] and svc()[S_DNS_EN], "pending disable keeps portal active")
+    zt.step()
+    check(op2.done() and op2.result() is None, "disable completes on core 0")
+    assert_released("slot-1 disable")
     eq(zt.offcore(), 0, "disable service calls ran on core 0")
 
-    # An off-core portal call is refused before touching the service.
-    raises(RuntimeError, zt.call_core, 0, 1, 1, lambda ctx: srv.portal("/portal"))
-    eq(pstats()[P_ENABLES], 1, "off-core enable did not run")
-    eq(zt.offcore(), 0, "off-core enable made no service call")
-    assert_released("off-core enable refusal")
-
-    # Close from core 1 defers its teardown to the next core 0 step.
-    owner.run(lambda: srv.portal("/portal"))
-    eq(zt.offcore(), 0, "re-enable service calls ran on core 0")
-    zt.call_core(0, 1, 1, lambda ctx: srv.close())
-    eq(zt.offcore(), 0, "off-core close ran no service callback")
-    check(svc()[S_PORT_HELD] and svc()[S_DNS_EN], "off-core close deferred teardown")
-    check(zt.pending(), "off-core close marks a step pending")
+    # Close and finaliser from core 1 defer their service calls to core 0.
+    op3 = owner.run(lambda: srv.portal("/portal"))
     zt.step()
-    assert_released("close deferred to core 0 step")
+    check(op3.done() and op3.result() is None, "worker re-enable")
+    owner.run(lambda: srv.close())
+    check(svc()[S_PORT_HELD] and svc()[S_DNS_EN], "core-1 close deferred teardown")
+    check(zt.pending(), "core-1 close marks a step pending")
+    eq(zt.offcore(), 0, "core-1 close made no service call")
+    zt.step()
+    assert_released("worker close deferred to core 0")
     eq(zt.offcore(), 0, "close teardown ran on core 0")
 
-    # A finaliser that runs on core 1 likewise defers to the next core 0 step.
     srv = owner.run(lambda: znet.http_listen(port=80, clients=2))
-    owner.run(lambda: srv.portal("/portal"))
-    check(svc()[S_PORT_HELD] and svc()[S_DNS_EN], "second server portal active")
+    op4 = owner.run(lambda: srv.portal("/portal"))
+    zt.step()
+    check(op4.done() and op4.result() is None, "second worker enable")
     zt.core(1)
     srv = None
     gc.collect()
     gc.collect()
     zt.core(0)
-    eq(zt.offcore(), 0, "off-core finaliser ran no service callback")
-    check(svc()[S_PORT_HELD] and svc()[S_DNS_EN], "off-core finaliser deferred teardown")
-    check(zt.pending(), "off-core finaliser marks a step pending")
+    check(svc()[S_PORT_HELD] and svc()[S_DNS_EN], "core-1 finaliser deferred teardown")
+    eq(zt.offcore(), 0, "core-1 finaliser made no service call")
     zt.step()
-    assert_released("finaliser deferred to core 0 step")
+    assert_released("worker finaliser deferred to core 0")
     eq(zt.offcore(), 0, "finaliser teardown ran on core 0")
+
+
+def case_pending_then_close():
+    fresh()
+    owner = Owner(1, 1).start(lambda e: None)
+    zt.ap(True, 1, 1)
+    srv = owner.run(lambda: znet.http_listen(port=80, clients=2))
+
+    # Cancelling a queued enable drops it before core 0 can touch the service.
+    op = owner.run(lambda: srv.portal("/portal"))
+    check(not op.done(), "request queued before cancel")
+    owner.run(op.cancel)
+    check(op.done(), "cancelled op is done")
+    raises_errno(ECANCELED, owner.run, op.result)
+    zt.step()
+    t = svc()
+    check((t[S_PORT_ACQ], t[S_DNS_OPEN], t[S_DHCP_CALLS]) == (0, 0, 0),
+          "cancelled pending request made no service call")
+    check(pstats()[P_ENABLES] == 0 and pstats()[P_ROLLBACKS] == 0,
+          "cancelled pending request was not an enable or rollback")
+    assert_released("cancelled pending")
+
+    # Closing the server while enable is queued completes it as EBADF and
+    # leaves nothing half-enabled when core 0 next steps.
+    op2 = owner.run(lambda: srv.portal("/portal"))
+    check(not op2.done(), "request queued before server close")
+    owner.run(lambda: srv.close())
+    check(op2.done(), "server close completes pending request")
+    raises_errno(EBADF, owner.run, op2.result)
+    t = svc()
+    check((t[S_PORT_ACQ], t[S_DNS_OPEN], t[S_DHCP_CALLS]) == (0, 0, 0),
+          "close pending request made no service call")
+    zt.step()
+    assert_released("close pending")
+    eq(pstats()[P_ENABLES], 0, "closed pending request did not enable")
+
+    # Closing the PortalOp while pending drops the request too.
+    srv2 = owner.run(lambda: znet.http_listen(port=80, clients=2))
+    op3 = owner.run(lambda: srv2.portal("/portal"))
+    op3.close()
+    check(op3.closed, "op closed")
+    raises_errno(EBADF, owner.run, op3.done)
+    zt.step()
+    eq(svc()[S_PORT_ACQ], 0, "closed op pending made no service call")
+    assert_released("closed op pending")
+    srv2.close()
+    zt.step()
+
+
+def case_stale_portal_result():
+    # A queued enable for a closed/restarted server is discarded.
+    fresh()
+    owner = Owner(1, 1).start(lambda e: None)
+    zt.ap(True, 1, 1)
+    srv1 = owner.run(lambda: znet.http_listen(port=80, clients=2))
+    old = owner.run(lambda: srv1.portal("/portal"))
+    check(not old.done(), "request pending before server restart")
+    owner.run(lambda: srv1.close())
+    zt.step()
+    t = svc()
+    check(t[S_PORT_ACQ] == 0 and t[S_DNS_OPEN] == 0, "stale server request made no service call")
+    assert_released("stale server request")
+    srv2 = owner.run(lambda: znet.http_listen(port=80, clients=2))
+    zt.step()
+    check(svc()[S_PORT_ACQ] == 0 and not svc()[S_PORT_HELD],
+          "restarted server did not inherit stale enable")
+    raises_errno(EBADF, owner.run, old.result)
+
+    # Slot generation reuse discards the queued request and refuses the old op.
+    fresh()
+    owner = Owner(1, 1).start(lambda e: None)
+    zt.ap(True, 1, 1)
+    srv = owner.run(lambda: znet.http_listen(port=80, clients=2))
+    old_op = owner.run(lambda: srv.portal("/portal"))
+    check(not old_op.done(), "request pending before slot reuse")
+    zt.core(1)
+    zt.owner_stopped(1, 1)
+    zt.core(0)
+    new_owner = Owner(1, 2).start(lambda e: None)
+    zt.step()
+    assert_released("slot reuse discards pending")
+    eq(svc()[S_PORT_ACQ], 0, "slot reuse made no service call")
+    raises_errno(EBADF, new_owner.run, old_op.done)
+    raises_errno(EBADF, new_owner.run, old_op.result)
+    raises_errno(EBADF, lambda: zt.call_core(1, 1, 1, lambda ctx: old_op.result()))
+
+    # An old owner's completed result is never readable by the new generation.
+    fresh()
+    owner0 = Owner(0, 1).start(lambda e: None)
+    zt.ap(True, 0, 1)
+    srv0 = owner0.run(lambda: znet.http_listen(port=80, clients=2))
+    done_op = owner0.run(lambda: srv0.portal("/portal"))
+    check(done_op.done() and done_op.result() is None, "core 0 call completes synchronously")
+    zt.core(0)
+    zt.owner_stopped(0, 1)
+    new0 = Owner(0, 2).start(lambda e: None)
+    raises_errno(EBADF, new0.run, done_op.done)
+    raises_errno(EBADF, new0.run, done_op.result)
+
+
+def case_redirected_slow_body_deadline():
+    owner, srv, seen = make_portal("/portal")
+
+    # A redirected body that stops progressing hits the N67 body idle deadline.
+    p = zt.connect(80)
+    zt.send(p, raw_request("POST", "/data", "evil.example", "Content-Length: 5\r\n", b"ab"))
+    advance(owner, 3)
+    eq(zt.output(p), b"", "redirect waits for the body to complete")
+    eq(zt.state(p), 2, "redirected peer open while body is incomplete")
+    zt.step(15001)
+    eq(zt.state(p), 3, "slow redirected body hits the body idle deadline")
+    eq(zt.output(p), b"", "expired redirected body gets no response")
+    eq(seen, [], "expired redirected body never reached the app")
+
+    # One byte every 10 s keeps the body active but hits the absolute request
+    # deadline at 60 s.
+    p2 = zt.connect(80)
+    zt.send(p2, raw_request("POST", "/data", "evil.example", "Content-Length: 20\r\n", b"a"))
+    advance(owner, 1)
+    for _ in range(6):
+        zt.send(p2, b"a")
+        zt.step(10000)
+    eq(zt.state(p2), 3, "slow progressing redirected body hits the request deadline")
+    eq(zt.output(p2), b"", "deadline-expired redirected body gets no response")
+    eq(seen, [], "deadline-expired redirected body never reached the app")
+    srv.close()
+    zt.step()
+
+
+def case_redirected_pipelined_bytes():
+    owner, srv, seen = make_portal("/portal")
+    p = zt.connect(80)
+    req = raw_request("POST", "/data", "evil.example", "Content-Length: 3\r\n", b"xyz")
+    after = raw_request("GET", "/after", "192.168.4.1")
+    zt.send(p, req + after)
+    out = b""
+    for _ in range(20):
+        advance(owner, 1)
+        out += zt.output(p)
+        if zt.state(p) == 3:
+            break
+    eq(out, REDIRECT, "pipelined bytes after a redirected body get no reply")
+    eq(zt.state(p), 3, "redirected peer closed after the 302")
+    eq(seen, [], "pipelined request after a redirected body never reached the app")
+    eq(pstats()[P_REDIRECTS], 1, "only the redirected request was counted")
+    srv.close()
+    zt.step()
 
 
 CASES = [
@@ -673,7 +851,11 @@ CASES = [
     case_dhcp_dns_lifecycle,
     case_teardown_on_each_trigger,
     case_finaliser_teardown,
-    case_service_runs_on_core0,
+    case_worker_portal_on_core0,
+    case_pending_then_close,
+    case_stale_portal_result,
+    case_redirected_slow_body_deadline,
+    case_redirected_pipelined_bytes,
     case_arguments_and_ownership,
 ]
 

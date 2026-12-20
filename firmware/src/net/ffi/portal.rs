@@ -131,6 +131,12 @@ pub struct ZnpSteps {
     pub bits: u32,
 }
 
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<ZnpSteps>() == 4);
+    assert!(offset_of!(ZnpSteps, bits) == 0);
+};
+
 /// The steps to undo after `failed_step` failed given `done` completed. Both
 /// arguments are bit masks of `ZNP_STEP_*` values (never an error code).
 /// Returns a bit mask of `ZNP_STEP_*` values.

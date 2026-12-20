@@ -8,35 +8,68 @@
 // `firmware/src/net/ffi/portal.rs`.
 //
 // Guest API, added to Server when modznet/znet_http_server are built with
-// `-DZNET_WITH_PORTAL` (which requires `-DZNET_WITH_HTTP_SERVER`):
+// `-DZNET_WITH_PORTAL` (which requires `-DZNET_WITH_HTTP_SERVER`). Both slots
+// and either core may call it; the service callbacks always run on core 0.
 //
-//   Server.portal(path="/") -> None
-//       Enables local app serving and HTTP probe handling on this server.
-//       The server must be live, owned by the calling instance and bound to
-//       plain HTTP port 80 (already listening; another listener on 80 is
-//       refused by http_listen with EADDRINUSE). The caller must own the
-//       active access point claim. The binding atomically:
+//   Server.portal(path="/") -> PortalOp
+//   Server.portal(None) -> PortalOp
+//       Enables or disables local app serving and HTTP probe handling on this
+//       server. The guest call validates its arguments and the preconditions
+//       it can check from snapshots: the server must be live, owned by the
+//       calling instance and bound to plain HTTP port 80 (already listening;
+//       another listener on 80 is refused by http_listen with EADDRINUSE).
+//       It then records one pending request under the port lock and returns a
+//       PortalOp. Core 0 runs the request inside znht_step()/znpt_step().
+//       A call made on core 0 also runs it before returning, so done() is
+//       already true, but the object and its result behave the same as on
+//       core 1. The AP claim is checked from the service snapshot on core 0
+//       when the request runs.
+//
+//       The enable transaction atomically:
 //         1. reserves port 80 and the system DNS port 53 (N77
 //            zn_portal_dns, through the service),
 //         2. starts the AP-only DNS responder with a fresh identity for the
 //            current interface epoch,
 //         3. switches DHCP to advertise the AP address as DNS, and
 //         4. arms probe interception with `path` as the fixed local page.
-//       Any failure releases every earlier step in reverse order and raises
-//       OSError: EADDRINUSE (port conflict), EPERM (no active AP claim),
-//       ENODEV (no service), EBADF (closed server or another instance), EBUSY
-//       (a portal transition is running), EIO (driver failure) or ValueError
-//       (bad path); RuntimeError when called off core 0. It never binds or
-//       intercepts TLS port 443. Enable and disable run the service calls on
-//       core 0 and must therefore be called from the core 0 dispatcher (the
-//       foreground app).
-//   Server.portal(None) -> None
-//       Stops probe handling, DHCP DNS advertisement and the DNS responder
-//       and releases both reservations. Idempotent. Teardown also happens on
-//       server close/finaliser, owner stop, reset/shutdown, an interface epoch
-//       change and any link change away from an up hotspot. Close, finaliser,
-//       owner stop and link teardown may be called from either core; their
-//       service calls are deferred to the next core 0 znht_step()/znpt_step().
+//       Any failure releases every earlier step in reverse order. Enable or
+//       disable failures are raised by PortalOp.result() as OSError:
+//       EADDRINUSE (port conflict), EPERM (no active AP claim), ENODEV (no
+//       service), EBADF (closed server or another instance), EBUSY (a portal
+//       transition is running), EIO (driver failure) or ValueError (bad
+//       path, raised by Server.portal() before queueing). It never binds or
+//       intercepts TLS port 443. Disable is idempotent.
+//
+//   PortalOp async operation object:
+//       done() -> bool         True once result() may be called, or after
+//                              cancel()/stale close. For a request queued off
+//                              core 0 it stays False until the core 0 step.
+//       result() -> None       Raises OSError(EAGAIN) while pending,
+//                              OSError(ECANCELED) after cancel(), the mapped
+//                              enable/disable OSError after failure, or
+//                              returns None after success. A completed result
+//                              is cached by the object.
+//       cancel() -> None       While pending, drops the request before core 0
+//                              can touch the service. While running, marks it
+//                              to roll back and leave nothing enabled. After
+//                              completion cancel() is a no-op.
+//       close() -> None        Idempotent; releases the operation. Closing a
+//                              pending operation cancels its request; a
+//                              running one rolls back. The finaliser closes
+//                              too.
+//       closed                 Read-only bool.
+//       A PortalOp answers only the owning instance generation. After a slot
+//       generation is reused, an old object raises OSError(EBADF) and a
+//       queued request is discarded rather than delivered to the new owner.
+//       Closing the server, owner stop, reset/shutdown while a request is
+//       pending complete it as EBADF/close and prevent any service call, so
+//       nothing is left half-enabled.
+//
+//   Teardown also happens on server close/finaliser, owner stop, reset/
+//   shutdown, an interface epoch change and any link change away from an up
+//   hotspot. Close, finaliser, owner stop and link teardown may be called
+//   from either core; their service calls are deferred to the next core 0
+//   znht_step()/znpt_step().
 //   The direct address is http://192.168.4.1/ (or the chosen path). Common
 //       connectivity probes and foreign Host headers get 302 Found with that
 //       fixed local Location built from the AP address, never from the
@@ -49,11 +82,11 @@
 // Rust rules only and never calls the service.
 //
 // Service table (implemented by the core 0 network service or the host
-// fixture). All calls run on core 0, never with the port lock held. The
-// binding proves this instead of relying on the caller: Server.portal()
-// refuses off core 0 through zi_port_core0() before touching the service,
-// and znpt_step() (the only path that runs teardown service calls) returns
-// while off core 0 so znht_step() performs them on core 0.
+// fixture). All calls run on core 0, never with the port lock held. Guest
+// calls from either core only validate and queue requests; znpt_step() is
+// the only path that calls the service for enable, disable and teardown and
+// it returns while off core 0 (zi_port_core0()) so only znht_step()/core 0
+// guest calls perform them.
 //
 //   ap_query(ctx, slot, generation, out)
 //       Returns 0 with out->active true and the live AP claim's address
@@ -92,6 +125,7 @@
 #define ZENIBA_ZNET_PORTAL_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "py/obj.h"
@@ -119,6 +153,8 @@ typedef int32_t znp_error_t;
 typedef struct {
     uint32_t bits;
 } znp_steps_t;
+_Static_assert(sizeof(znp_steps_t) == 4 && offsetof(znp_steps_t, bits) == 0,
+               "znp_steps_t layout");
 #define ZNP_STEP_NONE   ((znp_steps_t){0u})
 #define ZNP_STEP_PORT80 ((znp_steps_t){1u})
 #define ZNP_STEP_DNS    ((znp_steps_t){2u})
@@ -189,8 +225,10 @@ int32_t znpt_request_hook(uint8_t server_slot, uint32_t server_generation, const
                           uint32_t method_len, const uint8_t *path, uint32_t path_len,
                           const uint8_t *host, uint32_t host_len, uint8_t *out, uint32_t cap);
 
-// Core 0 triggers, called without the port lock held. znpt_step() runs the
-// deferred teardown; the trigger functions call it before returning.
+// Core 0 triggers, called without the port lock held. znpt_step() runs one
+// batch of pending requests and deferred teardown; the trigger functions call
+// it before returning. It is a no-op off core 0, leaving queued requests and
+// teardown for the next core 0 znht_step().
 void znpt_owner_stopped(uint8_t slot, uint32_t generation);
 void znpt_link_published(const zn_link_snapshot_t *snapshot);
 void znpt_reset(void);

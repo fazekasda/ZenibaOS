@@ -48,7 +48,7 @@ mutants=(
   # A conflicting port 80 is ignored and the transaction continues.
   'znet_portal.c|enable_and_rollback|s/    if \(port_rc != 0\) \{\n        failure = ZNP_E_CONFLICT;/    if (port_rc == 12345) \{\n        failure = ZNP_E_CONFLICT;/'
   # The AP-active check is skipped, so enable tries DNS without a claim.
-  'znet_portal.c|enable_and_rollback|s/                                            ap\.active \? 1u : 0u, path, \(uint32_t\)path_len\);/                                            1u, path, (uint32_t)path_len);/'
+  'znet_portal.c|enable_and_rollback|s/    int32_t check = znx_portal_check_enable\(port, 1, 1, ap\.active \? 1u : 0u, path,\n                                            \(uint32_t\)path_len\);/    int32_t check = znx_portal_check_enable(port, 1, 1, 1u, path,\n                                            (uint32_t)path_len);/'
   # A failed enable does not release DHCP DNS (disable path leaves it on).
   'znet_portal.c|enable_and_rollback|s/    if \(znp_steps_has\(steps, ZNP_STEP_DHCP\)\) \{/    if (false \&\& znp_steps_has(steps, ZNP_STEP_DHCP)) {/'
   # A failed enable does not close DNS, leaving UDP 53 open.
@@ -62,7 +62,7 @@ mutants=(
   # Server close does not request portal teardown.
   'znet_portal.c|teardown_on_each_trigger|s/    if \(P\.active && P\.server_slot == server_slot && P\.server_generation == server_generation\) \{\n        \(void\)pending_teardown_locked\(ZNP_TRIGGER_SERVER_CLOSE\);\n    \}/    (void)server_slot;\n    (void)server_generation;/'
   # Owner stop does not request portal teardown.
-  'znet_portal.c|teardown_on_each_trigger|s/    bool match = P\.active && P\.owner_slot == slot && P\.owner_generation == generation;/    bool match = false;/'
+  'znet_portal.c|teardown_on_each_trigger|s/    if \(P\.active && P\.owner_slot == slot && P\.owner_generation == generation\) \{\n        touched = pending_teardown_locked\(ZNP_TRIGGER_OWNER_STOP\);\n    \}/    if (false \&\& P.active \&\& P.owner_slot == slot \&\& P.owner_generation == generation) {\n        touched = pending_teardown_locked(ZNP_TRIGGER_OWNER_STOP);\n    }/'
   # A link change away from the hotspot does not tear down the portal.
   'znet_portal.c|teardown_on_each_trigger|s/        doomed = znx_portal_should_teardown\(ZNP_TRIGGER_LINK_CHANGE, snapshot->mode,\n                                             snapshot->phase, snapshot->interface_epoch,\n                                             P\.portal_epoch\) != 0;/        doomed = false;/'
   # Probe path classification is removed; a local-Host probe reaches the app.
@@ -75,11 +75,15 @@ mutants=(
   # The Head-with-body path skips the portal decision, so a body-bearing
   # foreign-Host request reaches the app.
   'znet_http_server.c|probes_fixed_local_url|s/            if \(redir > 0\) \{/            if (false \&\& redir > 0) {/'
-  # Off-core Server.portal() no longer refuses before calling the service.
-  'znet_portal.c|service_runs_on_core0|s/    if \(!zi_port_core0\(\)\) \{\n        mp_raise_msg\(\&mp_type_RuntimeError, MP_ERROR_TEXT\("core 0 only"\)\);\n    \}/    (void)0;/'
-  # Teardown from core 1 runs its service calls on the calling core instead
-  # of deferring to core 0.
-  'znet_portal.c|service_runs_on_core0|s/    if \(!zi_port_core0\(\)\) \{\n        return;\n    \}/    (void)0;/'
+  # znpt_step() ignores the core 0 guard, so a slot-1/core-1 app runs the
+  # enable service callbacks on core 1 instead of deferring to core 0.
+  'znet_portal.c|worker_portal_on_core0|s/    if \(!zi_port_core0\(\)\) \{\n        return;\n    \}/    (void)0;/'
+  # Closing the server does not cancel pending portal requests, so a queued
+  # enable still runs and leaks service state after the close.
+  'znet_portal.c|pending_then_close|s/    cancel_pending_for_server_locked\(server_slot, server_generation, ZNP_E_CLOSED\);/    if (server_slot == 255u) cancel_pending_for_server_locked(server_slot, server_generation, ZNP_E_CLOSED);/'
+  # PortalOp ownership ignores the owner generation, so an old result is
+  # delivered to a new owner that reused the slot.
+  'znet_portal.c|stale_portal_result|s/    return !current_instance\(&slot, &generation\) \|\|\n           \(slot == op->owner_slot && generation == op->owner_generation\);/    return !current_instance(\&slot, \&generation) || (slot == op->owner_slot);/'
 )
 
 mkdir -p "$work"
