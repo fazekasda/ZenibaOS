@@ -1,5 +1,8 @@
 # Walk-up service (N79)
 
+Image support: none. `znet.claim_radio` is in no built image. See
+[the native reference](../../../../docs/network-native-reference.md#compatibility-matrix).
+
 `main.py` runs a walk-up hotspot for visitors. It claims the radio with
 takeover, starts an open hotspot (or a protected one when `KEY` is set), binds
 plain HTTP port 80 once the access point is up, enables the local portal when

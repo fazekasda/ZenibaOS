@@ -1,0 +1,234 @@
+# Native networking reference (N82)
+
+This page is the author and contributor reference for the native networking
+experiment. It says which images carry which calls, which calls are not in any
+image, how to build and test each image and example, the measured memory
+figures, and how to roll back. The design is in
+[network-design.md](network-design.md), the plan in
+[network-implementation-plan.md](network-implementation-plan.md), and the
+per-directory notes in [`experiment/netnative/README.md`](../experiment/netnative/README.md).
+
+## Status
+
+- Nothing on this page was measured on a badge. Hardware gates H01 (retail V1
+  parity), H02 (retail AP) and H03 (retail capacity and interoperability) are
+  open. Every "works" statement below is host evidence, unless a row says the
+  image audit or the binary inspection proved it.
+- The default firmware is still V1. `nix build` and `nix build .#tufty2350-v1-candidate`
+  build the V1 candidate, UF2 sha256 `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
+- The native image is not promoted. Promotion is a later row (N83) and a
+  maintainer decision.
+
+## Images
+
+| Image | Build | UF2 sha256 | Status |
+| --- | --- | --- | --- |
+| V1 candidate (rollback) | `nix build .#tufty2350-v1-candidate` | `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb` | Default V1 image. Keeps 415,776 bytes free. |
+| H01 candidate (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `3600d23f6b31f69fdffe60cc087321aa92e443d360aafc64914e513c150da644` | Experimental native service image (N45). Hardware gate H01 open. Keeps 338,316 bytes free, 10,636 above the 320 KiB reserve. |
+| Full feature (`tufty2350-netnative-full`) | `nix build .#tufty2350-netnative-full` | `2a83dd600b388cffc42703f2696d744b85a426ec246d4aaa3c6b27e28e8a5260` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 186,500 bytes free, 141,180 bytes short of the reserve. |
+
+The H01 candidate does not contain the HTTP server, WebSocket, mDNS, portal or
+walk-up features. Only the full-feature image links them, and it is not
+promotable at its current free space.
+
+The partition table and every volume offset are the V1 ones in all three images
+(the layout check in the audit).
+
+## Compatibility matrix
+
+"H01" is `tufty2350-netnative`. "Full" is `tufty2350-netnative-full`. "Yes"
+means the image links the entry point, as proved by the image audit or the
+ELF inspection. It does not mean the call was run on a device.
+
+The Host column names the check that exercises the call on a unix port. A
+check marked with an asterisk was run for this change (N82). Other checks are
+cited from their own rows and were not rerun here.
+
+| Surface | H01 | Full | Host evidence | Notes |
+| --- | --- | --- | --- | --- |
+| `znet.watch`, `unwatch`, `events` and constants (`SOURCE_*`, `KIND_*`, `PHASE_*`, `EVENTS_MAX`) | Yes | Yes | `netnative-live-example-tests`*, `netnative-examples-tests`* (real `modznet.c`) | Base `znet` module. |
+| Native Settings and time: `zeniba_wifi`, `zeniba_wifiscan`, time query | Yes | Yes | `netnative-wifi-native-tests` (cited) | Real Wi-Fi, Date & time, Power and System pages as callers. |
+| Native service: `zeniba_netsvc` (`start`, `attach_volume`, `detach_volume`, `LINK_NAMES`, `Service`) | Yes | Yes | `netnative-service-host-tests`, `netnative-service-workflow` (cited) | Board I/O is faked on the host. Association and TLS on a radio are H01. |
+| Legacy transfer facade `zeniba_net` (`open(url)`, `Transfer`, `NetError`, `EV_*`) | Yes | Yes | `netnative-parity`, `netnative-host-tests` (cited) | Same surface as V1. Contract limits are in [network-service.md](network-service.md#known-limits): HTTPS GET only, one trust anchor, no redirects. |
+| Station join, DHCP, DNS and verified TLS | Yes | Yes | `netnative-service-host-tests` (cited), `netnative-station-tests` (cited) | Host only. Radio behavior is H01. |
+| `znet.http_listen`, Server, Request, `reply`, `readinto` | No | Yes | `netnative-http-server-tests` (cited), `netnative-live-example-tests`* | Full image only. The live example was run on the unix port, not on the full image. |
+| WebSocket: `req.upgrade_websocket`, Peer, text and binary | No | Yes | `netnative-ws-tests` (cited), `netnative-live-example-tests`* | Full image only. 2,048-byte message limit. |
+| mDNS publish (`Server.advertise`, `withdraw`) and browse (`znet.browse`) | No | Yes | `netnative-discovery-tests` (cited) | Full image links `zn_mdns_advertise`. Retail discovery is H03. |
+| Portal binding (`server.portal`) | No | Yes | `netnative-portal-tests` (cited) | Full image links `znx_portal_configure` and no portal DNS entry point. |
+| Portal DNS responder and AP (`zn_portal_dns_init`, `zn_ap_start`) | No | No | `netnative-portal-dns-tests`, `netnative-ap-tests` (cited) | Linker-dropped in the full image (audit: absent-symbol check). |
+| Radio claim: `znet.claim_radio`, hotspot, station claim, release, scan | No | No | `netnative-radio-tests` (cited), `netnative-lifecycle-tests`* | `ZNET_WITH_RADIO` is defined by no image. |
+| Walk-up example (`examples/walkup`) | No | No | `netnative-walkup-tests`*, `netnative-walkup-preview`* | Needs `claim_radio`, which no image has. The host test uses stub `znet`, `_zeniba` and display, not the radio binding. |
+| Live WebSocket example (`examples/live`) | No | Symbols linked | `netnative-live-example-tests`* | Needs `znet.http_listen`. Not run on any image. |
+| TCP echo and UDP multicast examples | No | No | `netnative-examples-tests`* | Need the managed `socket` and `select` seam (N60), which no image carries. |
+| `znet.request` HTTP client (N64) | No | No | `netnative-http-client-tests` (cited) | `ZNET_WITH_HTTP` is defined by no image. |
+| `network.WLAN` native aliases (N59) | No | No | `netnative-wlan-tests` (cited) | `ZNET_WITH_WLAN` is defined by no image. |
+| Managed `socket`, `select` and `network` resolution (N57, N58, N60) | No | No | `netnative-socket-tests`, `netnative-poll-tests`, `netnative-guest-resolver-tests` (cited) | The image still has the vendor modules. Their behavior on the native image was not tested. |
+| Multicast, TCP listen, UDP options (N57, N54) | No | No | `netnative-socket-tests` (cited) | Not in the image. |
+
+### Unsupported calls and gaps
+
+These calls are absent from the image or have no production caller. Do not
+rely on them in an app.
+
+- `znet.claim_radio`, `znet.request_reboot`, and every radio entry point are
+  absent from H01 and from the full image. `ZNET_WITH_RADIO` is defined by no
+  image, patch or CMake file.
+- The radio hooks `znr_owner_stopped()`, `znr_force_stop()`, `znr_reset()` and
+  `znr_request_reboot()` are defined in `firmware/runtime/znet_radio.c` and
+  have no production caller. The radio is absent from the images, so these
+  hooks cannot run in them.
+- A Processes stop does not release a walk-up hotspot. Apps have no teardown
+  callback, and the walk-up example's `stop()` is not called by the shell. The
+  claim stays held until the next owner change. See
+  [`experiment/netnative/test/native/lifecycle/README.md`](../experiment/netnative/test/native/lifecycle/README.md#gap-the-processes-stop-and-the-radio-hooks).
+- Sleep, USB handoff and a new VM do not reach the radio in production.
+- The shell does not call the walk-up example's `press_a()`.
+- Outbound WebSocket, incoming HTTPS and WSS, IPv6 transfers, redirects,
+  compression and client certificates are outside this design. The design
+  lists them in [network-design.md](network-design.md#transport-and-protocols).
+
+## Examples
+
+Each example has its own README. Read the image status above before copying one
+to a badge. No example runs on the H01 candidate.
+
+| Example | Files | Host check | Run for N82 |
+| --- | --- | --- | --- |
+| Walk-up hotspot | [`experiment/netnative/examples/walkup`](../experiment/netnative/examples/walkup/README.md) | `netnative-walkup-tests`, `netnative-walkup-preview` | Passed: 16 mutants caught, 10 preview states |
+| Live WebSocket | [`experiment/netnative/examples/live`](../experiment/netnative/examples/live/README.md) | `netnative-live-example-tests` | Passed: 8 mutants caught |
+| TCP echo | [`experiment/netnative/examples/tcp`](../experiment/netnative/examples/tcp/README.md) | `netnative-examples-tests` | Passed (shared check with UDP): 4 mutants caught |
+| UDP multicast echo | [`experiment/netnative/examples/udp`](../experiment/netnative/examples/udp/README.md) | `netnative-examples-tests` | Passed (shared check with TCP) |
+
+The four examples run on the pinned unix port, not on the images. The
+index is [`experiment/netnative/examples/README.md`](../experiment/netnative/examples/README.md).
+
+## Build and test commands
+
+Run from the repository root. Use Nix with `nix-command` and `flakes` enabled.
+The commands below are the ones this change ran. `nix flake check` was not run
+locally, as the task required. CI runs it.
+
+| Command | Result for N82 |
+| --- | --- |
+| `nix build --no-link --print-out-paths .#tufty2350-netnative .#tufty2350-netnative-full .#tufty2350-v1-candidate` | Built. Digests match the table above. |
+| `nix develop -c picotool info -a "$(nix build --no-link --print-out-paths .#tufty2350-netnative)/zenibaos-netnative.uf2"` | Ran. Version `bw-1.29.0-gc-zenibaos-netnative`. |
+| `nix build --no-link --print-out-paths .#checks.x86_64-linux.tufty2350-netnative` | Passed. Writes `budget.txt` and `report.txt`. |
+| `nix build --no-link --print-out-paths .#checks.x86_64-linux.tufty2350-netnative-full` | Passed. Writes `full-report.txt` and `full-budget.txt`. |
+| `nix build --no-link --print-out-paths .#checks.x86_64-linux.netnative-examples-tests` | Passed. |
+| `nix build --no-link --print-out-paths .#checks.x86_64-linux.netnative-live-example-tests` | Passed. |
+| `nix build --no-link --print-out-paths .#checks.x86_64-linux.netnative-walkup-tests` | Passed. |
+| `nix build --no-link --print-out-paths .#checks.x86_64-linux.netnative-walkup-preview` | Passed. |
+| `nix build --no-link --print-out-paths .#checks.x86_64-linux.netnative-lifecycle-tests` | Passed. |
+
+The remaining N-series host checks are listed in
+[`experiment/netnative/README.md`](../experiment/netnative/README.md#checks).
+They were not rerun for this change.
+
+To read the full-image audit numbers, open the report of the full check:
+
+```sh
+cat "$(nix build --no-link --print-out-paths .#checks.x86_64-linux.tufty2350-netnative-full)/full-report.txt"
+```
+
+The pinned values are in `experiment/netnative/audit.py`: `FULL_PINS`,
+`FREE_MIN_NETNATIVE = 320 * 1024` (327,680 bytes) and `FULL_RESERVE_VERDICT`.
+Changing a pin needs a measured value and a reason in the same change.
+
+## Memory profile
+
+All figures are from the image audit on the host, read from the ELF, the link
+map and the layout tool. They are static. They are not runtime measurements.
+
+| Figure | H01 | Full | V1 candidate |
+| --- | --- | --- | --- |
+| Firmware partition use (of 2,097,152) | 1,758,836 | 1,910,652 | 1,681,376 |
+| Firmware free | 338,316 | 186,500 | 415,776 |
+| Free against the 320 KiB native reserve (327,680) | +10,636 | -141,180 | n/a (V1 floor 384 KiB) |
+| Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 290,712 | 419,716 | 232,744 |
+| SRAM GC heap (linker symbols) | 221,284 | 92,280 | 279,252 |
+| lwIP static total (pools, heap) | 27,595 | not in the full report (pool and heap checks pass) | 27,595 |
+| lwIP heap `ram_heap` | 8,019 (`MEM_SIZE` 8000) | 8,019 | 8,019 |
+| WebSocket static SRAM | not linked | 35,370 | not linked |
+| HTTP server static SRAM | not linked | 45,368 | not linked |
+| Discovery static SRAM (publish, browse, binding) | not linked | 46,324 | not linked |
+| Frozen Python modules | 73 | 73 | 82 |
+| TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 92,280) | 40,960 |
+
+Full against H01: firmware use +151,816, static SRAM +129,004, GC heap
+-129,004, frozen modules unchanged.
+
+The full image's pins in `experiment/netnative/audit.py` are `FULL_PINS`:
+`firmware_use` 1910652, `free` 186500, `static_sram` 419716, `gc_heap` 92280,
+`ws_static` 35370, `http_static` 45368 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`
+(327,680 bytes). The full image is below it by 141,180 bytes, and the audit pins
+that verdict as `below` (`FULL_RESERVE_VERDICT`). The N81 audit reran these
+values on this change and every pin matched.
+
+Constants: `MEM_SIZE` 8000, `TCP_MSS` 800, `TCP_WND` 6400,
+`MEMP_NUM_TCP_SEG` 32, `MEMP_NUM_UDP_PCB` 5, `TCP_LISTEN_BACKLOG` 1,
+`MBEDTLS_SSL_IN_CONTENT_LEN` 16384 and `OUT` 4096.
+
+PSRAM is not in the ELF. On a badge with PSRAM the GC heap starts at
+`__psram_end__`, and the SRAM range above is only the fallback
+(`experiment/netnative/README.md`, budget section). Its size on the badge was
+not measured.
+
+The design budgets (1 KiB receive and 1 KiB transmit per durable peer, 2 KiB
+scratch, 16 KiB for four peers before descriptors) in
+[network-design.md](network-design.md#capacity-and-release-criteria) are
+targets, not measurements.
+
+### Unmeasured
+
+These are not measured on any image. Treat each as unknown until a device run
+or a measured host run says otherwise:
+
+- Heap and stack high-water marks under load, per-pool peaks, and
+  allocation failures.
+- Per-peer and per-transfer memory at runtime.
+- Handshake time and TLS throughput on the badge, and the time one `poll()`
+  blocks core 0.
+- Latency, input-to-display time, and any stall in the radio service or the
+  foreground.
+- Power draw, GC pause times and PSRAM behavior.
+- Association limits, DHCP behavior and the station and client counts on a
+  radio (H02, H03).
+
+## Rollback procedure
+
+This procedure is documented, not run on a badge. Reflashing requires a
+separate maintainer request ([AGENTS.md](../AGENTS.md) and
+[network-implementation-plan.md](network-implementation-plan.md), the
+rollback paragraph).
+
+1. Build the retained V1 package and check its digest before you flash it:
+
+   ```sh
+   sha256sum "$(nix build --no-link --print-out-paths .#tufty2350-v1-candidate)/zenibaos-v1-candidate.uf2"
+   ```
+
+   The digest must be `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
+   The build and the digest were run for this change. The flash was not.
+2. Keep the user files. The native image uses the V1 partition table and the
+   V1 volume offsets (the layout check), and it writes the saved network
+   profile in the V1 format through the profile adapter. The parity check
+   compares persisted state with V1 on the host. Do not reformat the public,
+   private or recovery volume during a rollback.
+3. Flash the V1 candidate UF2 only when asked. Afterwards run the rollback
+   drill: ordinary boot, profile loading, the original Minutely app, Settings,
+   and USB recovery.
+
+Neither the drill nor the reflash has been run on a badge.
+
+## Hardware gates
+
+- H01: retail V1 parity (same board, peers, paced foreground swap, two TLS
+  transfers, retry, trial, time, scan, flash save, Sleep, USB and GC). Open.
+- H02: retail AP evidence (four physical clients, protected and open modes,
+  DHCP renewal, takeover of a transfer, clean release, crash and offline boot).
+  Open.
+- H03: retail capacity and interoperability (four physical clients in AP and
+  LAN modes, mDNS, DNS-SD, portal fallback, slow peer, multicast, power,
+  recovery and GC). Open. Promotion (N83) needs it.
+
+Until these gates pass, no row above is hardware-verified.
