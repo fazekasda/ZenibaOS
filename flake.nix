@@ -449,6 +449,9 @@
           # Task N78. The optional captive-style portal binding and HTTP
           # probe handling over the N68 server; no image includes it.
           netnative-portal-tests = netnative.portalTests;
+          # Task N72. The inbound WebSocket server binding and HTTP upgrade hook
+          # over the real N69 to N71 rules, with scripted TCP peers.
+          netnative-ws-tests = netnative.wsTests;
           # Task N60. The guest resolver seam of zeniba_loader.c, staged from a
           # netnative-owned patch, with its managed module imports and N23
           # address lookup, on an isolated unix port.

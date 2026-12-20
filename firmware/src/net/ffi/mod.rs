@@ -34,6 +34,12 @@
 #[allow(unexpected_cfgs)]
 #[cfg(zeniba_http_server)]
 pub mod http_server;
+// The inbound WebSocket server FFI (task N72), off in both images until a row
+// enables it. Its symbols are znx_ws_* and it reads the request through
+// http_server's parser helper, so zeniba_ws also compiles http_server.rs.
+#[allow(unexpected_cfgs)]
+#[cfg(zeniba_ws)]
+pub mod ws;
 #[allow(unexpected_cfgs)]
 #[cfg(zeniba_portal)]
 pub mod portal;

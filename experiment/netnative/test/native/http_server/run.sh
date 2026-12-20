@@ -9,8 +9,9 @@
 # (variant zeniba-nethttp, AddressSanitizer and UBSan) with znet_http_server.c,
 # modznet.c (ZNET_WITH_HTTP_SERVER), zeniba_ops.c, zeniba_net_ops.c and the
 # _zhtest runtime/transport model, runs test_http_server.py, then plants each
-# mutant below into a copy of the named source, rebuilds only what changed and
-# requires the named case to fail it. Writes only below the work directory.
+# mutant below in place in the stable runtime copy, rebuilds only what changed,
+# restores the original and requires the named case to fail it. Writes only
+# below the work directory.
 set -euo pipefail
 
 root=$1
@@ -58,7 +59,7 @@ mutants=(
   # The transient slot beyond the durable peers is never used.
   'znet_http_server.c|concurrency_and_transient|s/    if \(class == 0\) \{\n        opened = znx_http_server_open\(service_gen, 2, now, &ps, &pg\);/    if (0) {\n        opened = znx_http_server_open(service_gen, 2, now, \&ps, \&pg);/'
   # The TCP close callback does not retire the peer.
-  'znet_http_server.c|stale_generations_and_peer_close|s/    if \(p != NULL\) \{\n        peer_finalize_locked\(p, &ops\);\n    \}\n    unlock_state\(s\);\n    ops_finish\(&ops\);\n\}/    if (p != NULL) {\n        (void)p;\n    }\n    unlock_state(s);\n    ops_finish(\&ops);\n}/'
+  'znet_http_server.c|stale_generations_and_peer_close|s/        peer_finalize_locked\(p, &ops\);/        (void)p;/'
   # Request.close() leaves the peer live.
   'znet_http_server.c|stale_generations_and_peer_close|s/    peer_t \*p = request_peer_locked\(self, REQ_CLOSE\);\n    if \(p == NULL\) \{\n        unlock_state\(s\);\n        mp_raise_OSError\(MP_EBADF\);\n    \}\n    peer_request_abort_locked\(p\);/    peer_t *p = request_peer_locked(self, REQ_CLOSE);\n    if (p == NULL) {\n        unlock_state(s);\n        mp_raise_OSError(MP_EBADF);\n    }\n    (void)p;/'
   # Server close leaves its peers of the service open.
@@ -83,7 +84,7 @@ mutants=(
   # The port lock stays held across the transport recv callback.
   'znet_http_server.c|cross_core_interleave|s/            uint8_t tmp\[ZNHT_READ_STEP\];\n            p->io_inflight = true;\n            unlock_state\(s\);\n            int32_t got = tr->recv\(ctx, conn, tmp, ZNHT_READ_STEP\);/            uint8_t tmp[ZNHT_READ_STEP];\n            p->io_inflight = true;\n            int32_t got = tr->recv(ctx, conn, tmp, ZNHT_READ_STEP);/'
   # The event queue is unbounded: overflow is not counted or refused.
-  'znet_http_server.c|events_overflow_and_resignal|s/    if \(q->count >= ZNHT_EVENTS_MAX\) \{\n        stats.events_dropped\+\+;\n        return false;\n    \}/    if (0) {\n        stats.events_dropped++;\n        return false;\n    }/'
+  'znet_http_server.c|events_overflow_and_resignal|s/    if \(q->count \+ q->reserved >= ZNHT_EVENTS_MAX\) \{\n        stats.events_dropped\+\+;\n        return false;\n    \}/    if (0) {\n        stats.events_dropped++;\n        return false;\n    }/'
   # A dropped open Server finaliser does not close its listener or peers.
   'znet_http_server.c|streamed_close_and_finalisers|s/    server_close_locked\(self, false, NULL\);/    (void)self;/'
   # The stale peer generation check is removed, so an old Request matches a reused slot.
@@ -99,7 +100,11 @@ mutants=(
   # A full deferred listener-close table drops the close and leaks the listener.
   'znet_http_server.c|listener_close_overflow|s/    if \(pending_listener_count >= ZNHT_PENDING_LISTENERS\) \{\n        return false;\n    \}/    if (pending_listener_count >= ZNHT_PENDING_LISTENERS) {\n        return true;\n    }/'
   # A failed record build drops events already appended earlier in the batch.
-  'znet_http_server.c|events_requeue_on_raise|s/            for \(uint32_t i = done_n; i > 0; --i\) \{\n                \(void\)queue_push_front_locked\(slot, \&done\[i - 1\]\.ev\);\n            \}/            for (uint32_t i = done_n; i > done_n; --i) {\n                (void)queue_push_front_locked(slot, \&done[i - 1].ev);\n            }/'
+  'znet_http_server.c|events_requeue_on_raise|s/            for \(uint32_t i = done_n; i > 0; --i\) \{\n                if \(!queue_requeue_front_locked\(slot, &done\[i - 1\]\.ev\)\) \{\n                    stats\.bad_result\+\+;\n                \}\n            \}/            for (uint32_t i = done_n; i > done_n; --i) {\n                if (!queue_requeue_front_locked(slot, \&done[i - 1].ev)) {\n                    stats.bad_result++;\n                }\n            }/'
+  # A concurrent fill can take a reserved event slot, so requeue drops events.
+  'znet_http_server.c|events_requeue_on_raise|s/    if \(q->count \+ q->reserved >= ZNHT_EVENTS_MAX\) \{/    if (q->count >= ZNHT_EVENTS_MAX) {/'
+  # The still_ours failure path drops the freshly opened listener token.
+  'znet_http_server.c|listener_close_orphan|s/            bool retained = retain_orphan_listener_locked\(svc, ctx, listener\);/            bool retained = retain_orphan_listener_locked(svc, ctx, listener) \&\& false;/'
 )
 
 mkdir -p "$work"
@@ -118,8 +123,11 @@ rules() { # output dir, directory with the Rust sources
 rules "$work/rules" "$rs"
 echo "ok   bridge library from session.rs, server_parse.rs and reply.rs"
 
-cp -R --no-preserve=mode "$mpy" "$work/mp"
-cp -R "$here/unix-variant" "$work/mp/ports/unix/variants/$variant"
+if [ ! -d "$work/mp" ]; then
+  cp -R --no-preserve=mode "$mpy" "$work/mp"
+fi
+mkdir -p "$work/mp/ports/unix/variants/$variant"
+cp -R "$here/unix-variant/." "$work/mp/ports/unix/variants/$variant/"
 
 build() { # runtime directory, bridge library
   make -C "$work/mp/ports/unix" -j"$jobs" VARIANT=$variant \
@@ -127,13 +135,15 @@ build() { # runtime directory, bridge library
     ZENIBA_RUNTIME_DIR="$1" >> "$work/build-log" 2>&1 || { cat "$work/build-log"; return 1; }
 }
 exe=$work/mp/ports/unix/build-$variant/micropython
-runtime_copy() { # directory
-  rm -rf "$1"
+runtime_copy() { # stable directory; other files stay for incremental builds
   mkdir -p "$1"
-  cp "$runtime"/znet_http_server.[ch] "$runtime"/modznet.[ch] "$runtime"/zeniba_ops.[ch] \
+  cp -f "$runtime"/znet_http_server.[ch] "$runtime"/modznet.[ch] "$runtime"/zeniba_ops.[ch] \
     "$runtime"/zeniba_net_ops.[ch] "$runtime"/zeniba_ipc_py.h "$runtime"/zeniba_op_open.h "$1/"
-  cp "$root/firmware/net/net_abi.h" "$1/"
+  cp -f "$root/firmware/net/net_abi.h" "$1/"
   chmod -R u+w "$1"
+}
+restore_runtime() { # file name
+  cp -f "$runtime/$1" "$work/runtime/$1"
 }
 
 status=0
@@ -171,7 +181,6 @@ for entry in "${mutants[@]}"; do
   n=$((n+1))
   IFS='|' read -r file expect edit <<< "$entry"
   lib=$work/rules/libhttp.a
-  runtime_copy "$work/mutant$n"
   if [ "$file" = http_server.rs ] || [ "$file" = session.rs ] || [ "$file" = server_parse.rs ] || [ "$file" = reply.rs ]; then
     mkdir -p "$work/rs$n"
     cp -R "$rs"/*.rs "$rs"/http "$rs"/ffi "$work/rs$n/"
@@ -185,13 +194,26 @@ for entry in "${mutants[@]}"; do
     fi
     rules "$work/rules$n" "$work/rs$n"
     lib=$work/rules$n/libhttp.a
+    rm -f "$exe"
+    if ! build "$work/runtime" "$lib"; then echo "FAIL mutant $n does not build"; status=1; continue; fi
   else
-    perl -0pi -e "$edit" "$work/mutant$n/$file"
-    if cmp -s "$runtime/$file" "$work/mutant$n/$file"; then echo "FAIL mutant $n did not apply"; status=1; continue; fi
+    # C mutants are planted in the ONE stable runtime directory in place,
+    # rebuilt, run, and the original file is always restored afterwards.
+    cp -f "$runtime/$file" "$work/runtime/$file"
+    perl -0pi -e "$edit" "$work/runtime/$file"
+    if cmp -s "$runtime/$file" "$work/runtime/$file"; then echo "FAIL mutant $n did not apply"; status=1; continue; fi
+    if ! build "$work/runtime" "$lib"; then
+      restore_runtime "$file"
+      echo "FAIL mutant $n does not build"
+      status=1
+      continue
+    fi
   fi
-  if ! build "$work/mutant$n" "$lib"; then echo "FAIL mutant $n does not build"; status=1; continue; fi
   rc=0
   run_test "$work/mutant$n.log" || rc=$?
+  if [ "$file" != http_server.rs ] && [ "$file" != session.rs ] && [ "$file" != server_parse.rs ] && [ "$file" != reply.rs ]; then
+    restore_runtime "$file"
+  fi
   if [ "$rc" -eq 0 ]; then
     echo "FAIL mutant $n was not caught"; status=1
   elif grep -q "^FAIL $expect\$" "$work/mutant$n.log"; then

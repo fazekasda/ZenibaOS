@@ -287,6 +287,24 @@
 #            teardown, bounded events and cross-core interleaving under the
 #            port lock, plus mutants. No image links the binding while
 #            ZNET_WITH_HTTP_SERVER is off.
+# wsTests:    firmware/runtime/znet_ws.c and the Request.upgrade_websocket hook
+#            of znet_http_server.c (N72), on its own unix port (variant
+#            zeniba-netws, ASan and UBSan) with modznet.c
+#            (ZNET_WITH_HTTP_SERVER and ZNET_WITH_WS), the real N65 to N71
+#            Rust rules and ffi/http_server.rs and ffi/ws.rs, plus the scripted
+#            peers. Cases for the RFC 6455 vector, leftover frame bytes, the
+#            same PCB/slot reused across upgrades (tstats and hstats counts), the
+#            2048/2049 message limit and exact payload copy, queue overflow
+#            keeping CLOSED/WRITABLE events, stale-event re-signal, four
+#            independent peers echoing text and binary, a slow reader's EAGAIN
+#            and stall deadline without delaying the others, fragmented UTF-8
+#            and invalid UTF-8 (1007), unmasked frames (1002), native ping/pong,
+#            close handshake and deadline, every failed upgrade refusal
+#            (including body/no-common-protocol and Request staleness), stale
+#            sends across close, service restart and slot reuse, Server.close
+#            CLOSED events, live Peer finaliser, orphan listener fallback, plus
+#            mutants and a no-outbound-client grep. No image links any of it
+#            while ZNET_WITH_WS is off.
 # guestResolverTests: patches/n60-guest-resolver.patch, the guest resolver seam
 #            of zeniba_loader.c (N60) staged with --fuzz=0 and kept out of
 #            every image: managed network, socket and select imports for bound
@@ -3051,13 +3069,13 @@ PYDUP
         streamed_close_and_finalisers body_size_and_413 events_overflow_and_resignal \
         cross_core_interleave teardown_lifecycle peer_slot_reuse transport_reentry \
         body_backpressure_and_chunked lock_coverage listener_close_overflow \
-        events_requeue_on_raise; do
+        listener_close_orphan events_requeue_on_raise; do
         grep -qx "case_$c: ok" test-log
       done
       grep -qx 'ok   unix port built' test-log
       grep -qx 'ok   modznet.c compiles with ZNET_WITH_HTTP and ZNET_WITH_HTTP_SERVER' test-log
       grep -qx 'http server: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 37
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 39
       test "$(tail -n 1 test-log)" = "http server host tests: ok"
     '';
     installPhase = ''
@@ -3139,6 +3157,84 @@ PYDUP
       grep -qx 'ok   native portal net build sanitized (status 0)' test-log
       grep -qx 'ok   native portal net build plain (status 0)' test-log
       test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 26
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
+  # N72: test/native/ws on its own unix port. The WebSocket server binding
+  # (znet_ws.c) and the Request.upgrade_websocket hook of znet_http_server.c
+  # with modznet.c (ZNET_WITH_WS and ZNET_WITH_HTTP_SERVER), the real N65 to
+  # N71 Rust modules and the thin ffi/http_server.rs and ffi/ws.rs compiled as
+  # a test static library, and the scripted TCP transport in _zhtest.
+  wsTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-ws-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/ws
+        ../../firmware/runtime/znet_http_server.c
+        ../../firmware/runtime/znet_http_server.h
+        ../../firmware/runtime/znet_ws.c
+        ../../firmware/runtime/znet_ws.h
+        ../../firmware/runtime/znet_http_client.h
+        ../../firmware/runtime/modznet.c
+        ../../firmware/runtime/modznet.h
+        ../../firmware/runtime/zeniba_ops.c
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_net_ops.c
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/net/net_abi.h
+        ../../firmware/src/net/abi.rs
+        ../../firmware/src/net/admission.rs
+        ../../firmware/src/net/handles.rs
+        ../../firmware/src/net/schedule.rs
+        ../../firmware/src/net/http/server_parse.rs
+        ../../firmware/src/net/http/reply.rs
+        ../../firmware/src/net/http/session.rs
+        ../../firmware/src/net/ws/digest.rs
+        ../../firmware/src/net/ws/frame.rs
+        ../../firmware/src/net/ws/output.rs
+        ../../firmware/src/net/ws/upgrade.rs
+        ../../firmware/src/net/ffi/sync.rs
+        ../../firmware/src/net/ffi/http_server.rs
+        ../../firmware/src/net/ffi/ws.rs
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.python3
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/ws/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/ws" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in rfc6455_handshake upgrade_reuses_slot leftover_frame_bytes \
+        message_limit_2048 event_overflow_closed control_full_closed \
+        append_fail_mixed append_reentry read_backpressure stale_event_resignal \
+        four_peers_echo slow_reader_isolation fragmented_utf8_and_invalid \
+        unmasked_frame_closes_1002 ping_pong_native close_handshake_and_deadline \
+        failed_upgrades stale_sends server_close_closed_events peer_finaliser \
+        blocked_101_stall_and_close upgrade_capacity_refusal close_both_orders \
+        orphan_listener_fallback; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'ok   modznet.c compiles with ZNET_WITH_HTTP, ZNET_WITH_HTTP_SERVER and ZNET_WITH_WS' test-log
+      grep -qx 'ok   no outbound WebSocket client' test-log
+      grep -qx 'ws: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 27
+      test "$(tail -n 1 test-log)" = "ws server host tests: ok"
     '';
     installPhase = ''
       mkdir "$out"
@@ -3816,6 +3912,7 @@ in
     pollTests
     httpServerTests
     portalTests
+    wsTests
     guestResolverTests
     examplesTests
     httpClientTests
