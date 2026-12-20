@@ -58,7 +58,7 @@ mutants=(
   # Every enable reuses identity sequence 1 instead of a fresh one.
   'znet_portal.c|enable_and_rollback|s/    identity\.sequence = new_sequence\(\);/    identity.sequence = new_sequence() * 0u + 1u;/'
   # The caller ownership check is skipped.
-  'znet_portal.c|arguments_and_ownership|s/    if \(!znht_server_info\(self, &info\) \|\| !znht_server_caller_owns\(self\) \|\| !info\.open\) \{/    if (!znht_server_info(self, \&info) || !info.open) {/'
+  'znet_portal.c|arguments_and_ownership|s/    if \(!znht_server_query_locked\(self, &info, &owned\) \|\| !owned \|\| !info\.open\) \{/    if (!znht_server_query_locked(self, \&info, \&owned) || !info.open) {/'
   # Server close does not request portal teardown.
   'znet_portal.c|teardown_on_each_trigger|s/    if \(P\.active && P\.server_slot == server_slot && P\.server_generation == server_generation\) \{\n        \(void\)pending_teardown_locked\(ZNP_TRIGGER_SERVER_CLOSE\);\n    \}/    (void)server_slot;\n    (void)server_generation;/'
   # Owner stop does not request portal teardown.
@@ -84,6 +84,12 @@ mutants=(
   # PortalOp ownership ignores the owner generation, so an old result is
   # delivered to a new owner that reused the slot.
   'znet_portal.c|stale_portal_result|s/    return !current_instance\(&slot, &generation\) \|\|\n           \(slot == op->owner_slot && generation == op->owner_generation\);/    return !current_instance(\&slot, \&generation) || (slot == op->owner_slot);/'
+  # PortalOp.__del__ no longer releases its request record, leaking pending
+  # and completed slots when an op is dropped without observing it.
+  'znet_portal.c|op_finaliser_pending|s/    release_op\(MP_OBJ_TO_PTR\(self_in\)\);\n    return mp_const_none;/    (void)self_in;\n    return mp_const_none;/'
+  # run_enable() does not revalidate the owning server entry before touching
+  # the service, so a request published across an owner stop still enables.
+  'znet_portal.c|publication_race_revalidation|s/    if \(!znht_server_live_locked\(server_slot, server_generation, owner_slot, owner_generation\)\) \{/    if (false \&\& !znht_server_live_locked(server_slot, server_generation, owner_slot, owner_generation)) {/'
 )
 
 mkdir -p "$work"

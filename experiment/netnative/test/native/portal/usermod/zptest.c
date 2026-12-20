@@ -189,6 +189,22 @@ static void clear_roots(uint8_t slot) {
     }
 }
 
+static bool portal_stop_armed;
+static uint8_t portal_stop_slot;
+static uint32_t portal_stop_gen;
+
+// Runs inside Server.portal() between validation and publication, with the
+// port lock held. Stops the armed owner from C without allocating, which
+// closes its servers and exercises the publication race deterministically.
+static void zhtest_portal_publication_hook(void *ctx) {
+    (void)ctx;
+    if (!portal_stop_armed) {
+        return;
+    }
+    portal_stop_armed = false;
+    znht_owner_stopped(portal_stop_slot, portal_stop_gen);
+}
+
 // ---- model ---------------------------------------------------------------
 
 static model_peer_t *peer_token(uint32_t token) {
@@ -700,6 +716,8 @@ static mp_obj_t zh_reset(size_t n_args, const mp_obj_t *args) {
     hook_fn = MP_OBJ_NULL;
     hook_ran = false;
     hook_depth = 0xffffffffu;
+    portal_stop_armed = false;
+    znpt_test_set_publication_hook(NULL, NULL);
     znht_reset();
     // znht_reset queues transport closes for core 0; run one step while the
     // model still exists so a fresh model never inherits stale tokens.
@@ -830,6 +848,26 @@ static mp_obj_t zh_owner_stopped(mp_obj_t slot_in, mp_obj_t gen_in) {
 static MP_DEFINE_CONST_FUN_OBJ_2(zh_owner_stopped_obj, zh_owner_stopped);
 
 // publish(mode, phase, cause, interface_epoch, sequence, error)
+// portal_publication_stop(slot, generation) stops that owner at the next
+// Server.portal() validation-to-publication boundary; no args disarms it.
+static mp_obj_t zh_portal_publication_hook(size_t n_args, const mp_obj_t *args) {
+    if (n_args == 0 || args[0] == mp_const_none) {
+        portal_stop_armed = false;
+        znpt_test_set_publication_hook(NULL, NULL);
+    } else {
+        if (n_args != 2) {
+            mp_raise_ValueError(MP_ERROR_TEXT("slot, generation expected"));
+        }
+        portal_stop_armed = true;
+        portal_stop_slot = slot_arg(args[0]);
+        portal_stop_gen = u32(args[1]);
+        znpt_test_set_publication_hook(zhtest_portal_publication_hook, NULL);
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(zh_portal_publication_hook_obj, 0, 2,
+                                           zh_portal_publication_hook);
+
 static mp_obj_t zh_publish(size_t n_args, const mp_obj_t *args) {
     (void)n_args;
     zn_link_snapshot_t s;
@@ -839,6 +877,16 @@ static mp_obj_t zh_publish(size_t n_args, const mp_obj_t *args) {
     s.cause = (zn_link_cause_t)mp_obj_get_int(args[2]);
     s.interface_epoch = u32(args[3]);
     s.sequence = u32(args[4]);
+    // Model the N79 ap_query() contract for the new published link state:
+    // a mode switch away from an up hotspot or an interface epoch change
+    // invalidates the live claim (active false), and the epoch reflects the
+    // snapshot.
+    bool hotspot_up = s.mode == 2 && s.phase == 2;
+    bool same_epoch = s.interface_epoch == svc.epoch;
+    if (!hotspot_up || !same_epoch) {
+        svc.ap_active = false;
+    }
+    svc.epoch = s.interface_epoch;
     uint32_t saved = cur_core;
     cur_core = 0;
     znb_publish(&s, (zn_status_t)mp_obj_get_int(args[5]));
@@ -1103,6 +1151,7 @@ static const mp_rom_map_elem_t zh_globals_table[] = {
 #endif
     { MP_ROM_QSTR(MP_QSTR_owner_stopped), MP_ROM_PTR(&zh_owner_stopped_obj) },
     { MP_ROM_QSTR(MP_QSTR_publish), MP_ROM_PTR(&zh_publish_obj) },
+    { MP_ROM_QSTR(MP_QSTR_portal_publication_stop), MP_ROM_PTR(&zh_portal_publication_hook_obj) },
     { MP_ROM_QSTR(MP_QSTR_clock), MP_ROM_PTR(&zh_clock_obj) },
     { MP_ROM_QSTR(MP_QSTR_step), MP_ROM_PTR(&zh_step_obj) },
     { MP_ROM_QSTR(MP_QSTR_connect), MP_ROM_PTR(&zh_connect_obj) },

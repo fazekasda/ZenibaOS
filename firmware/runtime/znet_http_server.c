@@ -782,33 +782,55 @@ static http_server_t *server_ptr(mp_obj_t obj) {
     return MP_OBJ_TO_PTR(obj);
 }
 
-bool znht_server_info(mp_obj_t obj, znht_server_info_t *out) {
+bool znht_server_query_locked(mp_obj_t obj, znht_server_info_t *out, bool *owned) {
     if (out == NULL) {
         return false;
     }
     http_server_t *self = server_ptr(obj);
-    uint32_t s = lock_state();
     out->open = self->open;
     out->slot = self->slot;
     out->owner_generation = self->owner_generation;
     out->port = self->port;
     out->server_slot = self->server_slot;
     out->server_generation = self->generation;
-    unlock_state(s);
+    if (owned != NULL) {
+        uint8_t cur_slot = 0;
+        uint32_t cur_gen = 0;
+        *owned = current_instance(&cur_slot, &cur_gen) && cur_slot == self->slot &&
+                 cur_gen == self->owner_generation;
+    }
     return true;
 }
 
+bool znht_server_info(mp_obj_t obj, znht_server_info_t *out) {
+    uint32_t s = lock_state();
+    bool ok = znht_server_query_locked(obj, out, NULL);
+    unlock_state(s);
+    return ok;
+}
+
 bool znht_server_caller_owns(mp_obj_t obj) {
-    uint8_t cur_slot;
-    uint32_t cur_gen;
-    if (!current_instance(&cur_slot, &cur_gen)) {
-        return false;
-    }
     znht_server_info_t info;
-    if (!znht_server_info(obj, &info)) {
+    bool owned = false;
+    uint32_t s = lock_state();
+    bool ok = znht_server_query_locked(obj, &info, &owned);
+    unlock_state(s);
+    return ok && owned;
+}
+
+bool znht_server_live_locked(uint8_t server_slot, uint32_t server_generation,
+                             uint8_t owner_slot, uint32_t owner_generation) {
+    if (server_slot >= ZNHT_MAX_SERVERS) {
         return false;
     }
-    return cur_slot == info.slot && cur_gen == info.owner_generation;
+    server_entry_t *entry = &servers[server_slot];
+    if (!entry->used || entry->generation != server_generation || entry->obj == NULL) {
+        return false;
+    }
+    http_server_t *self = entry->obj;
+    return self->open && self->service == service_gen && self->server_slot == server_slot &&
+           self->generation == server_generation && self->slot == owner_slot &&
+           self->owner_generation == owner_generation;
 }
 
 // ---- server methods ------------------------------------------------------

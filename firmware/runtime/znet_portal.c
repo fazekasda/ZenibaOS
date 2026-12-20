@@ -110,11 +110,24 @@ static uint32_t next_request_id;
 static znp_stats_t stats;
 #ifdef ZNHT_TEST
 static znp_error_t test_configure_failure;
+static void (*test_publication_hook)(void *);
+static void *test_publication_hook_ctx;
 void znpt_test_fail_configure(znp_error_t code) {
     uint32_t s = zno_port_lock();
     test_configure_failure = code;
     zno_port_unlock(s);
 }
+void znpt_test_set_publication_hook(void (*hook)(void *), void *ctx) {
+    test_publication_hook = hook;
+    test_publication_hook_ctx = ctx;
+}
+static void run_publication_hook(void) {
+    if (test_publication_hook != NULL) {
+        test_publication_hook(test_publication_hook_ctx);
+    }
+}
+#else
+#define run_publication_hook() ((void)0)
 #endif
 
 // Teardown payload handed from the port-lock section to znpt_step().
@@ -325,15 +338,6 @@ static int32_t map_dns_status(int rc) {
     return ZNP_E_IO;
 }
 
-static const uint8_t *text_arg(mp_obj_t o, size_t *len) {
-    if (!mp_obj_is_str_or_bytes(o)) {
-        mp_raise_TypeError(MP_ERROR_TEXT("str or bytes expected"));
-    }
-    GET_STR_DATA_LEN(o, data, n);
-    *len = n;
-    return data;
-}
-
 // ---- PortalOp async operation object --------------------------------------
 
 extern const mp_obj_type_t znp_op_type;
@@ -534,6 +538,15 @@ static void run_enable(uint32_t id, uint8_t owner_slot, uint32_t owner_generatio
         return;
     }
     if (req->cancelled) {
+        complete_req_locked(req, ZNP_E_CLOSED);
+        P.enabling = false;
+        zno_port_unlock(s);
+        return;
+    }
+    // Revalidate under the port lock before any service call: a request
+    // published just before its server closed or its owner stopped must not
+    // enable a portal for a dead server generation.
+    if (!znht_server_live_locked(server_slot, server_generation, owner_slot, owner_generation)) {
         complete_req_locked(req, ZNP_E_CLOSED);
         P.enabling = false;
         zno_port_unlock(s);
@@ -825,7 +838,9 @@ static bool process_teardown_once(void) {
 
 // Server.portal(path="/") enables; Server.portal(None) disables. Both queue a
 // core 0 request and return a PortalOp; on core 0 znpt_step() runs it before
-// returning, so done() is already true.
+// returning, so done() is already true. Validation, the state checks and
+// publication all share one port-lock section; the op is allocated first and
+// abandoned on refusal.
 static mp_obj_t znpt_server_portal(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     enum { ARG_path };
     static const mp_arg_t allowed[] = {
@@ -835,119 +850,132 @@ static mp_obj_t znpt_server_portal(size_t n_args, const mp_obj_t *pos_args, mp_m
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args, MP_ARRAY_SIZE(allowed), allowed, a);
     mp_obj_t self = pos_args[0];
 
-    znht_server_info_t info;
-    if (!znht_server_info(self, &info) || !znht_server_caller_owns(self) || !info.open) {
-        raise_portal(ZNP_E_CLOSED);
-    }
-
     bool disable = a[ARG_path].u_obj != MP_OBJ_NULL && a[ARG_path].u_obj == mp_const_none;
-    if (disable) {
-        znp_op_t *op = mp_obj_malloc(znp_op_t, &znp_op_type);
-        op->id = 0;
-        op->owner_slot = info.slot;
-        op->owner_generation = info.owner_generation;
-        op->result = 0;
-        op->closed = false;
-        op->cancelled = false;
-        op->has_result = false;
-        op->stale = false;
-
-        bool queued = false;
-        uint32_t s = zno_port_lock();
-        if (any_live_request_locked() || P.enabling) {
-            zno_port_unlock(s);
-            raise_portal(ZNP_E_STATE);
-        }
-        if (P.active && P.server_slot == info.server_slot &&
-            P.server_generation == info.server_generation) {
-            znp_req_t *r = alloc_req_locked();
-            if (r == NULL) {
-                zno_port_unlock(s);
-                mp_raise_OSError(MP_ENOMEM);
-            }
-            r->state = ZNP_REQ_PENDING;
-            r->kind = ZNP_KIND_DISABLE;
-            r->owner_slot = info.slot;
-            r->owner_generation = info.owner_generation;
-            r->server_slot = info.server_slot;
-            r->server_generation = info.server_generation;
-            r->port = 0;
-            r->id = new_request_id();
-            op->id = r->id;
-            queued = true;
-        } else {
-            op->has_result = true;
-        }
-        zno_port_unlock(s);
-        if (queued) {
-            znpt_step();
-        }
-        return MP_OBJ_FROM_PTR(op);
-    }
-
     const uint8_t *path = (const uint8_t *)"/";
     size_t path_len = 1;
-    if (a[ARG_path].u_obj != MP_OBJ_NULL) {
-        path = text_arg(a[ARG_path].u_obj, &path_len);
-    }
-    if (path_len > ZNP_PATH_MAX) {
-        mp_raise_ValueError(MP_ERROR_TEXT("invalid portal path"));
-    }
-
-    // Validate the path before asking for state or the service.
-    int32_t pre = znx_portal_check_enable(80, 1, 1, 1, path, (uint32_t)path_len);
-    if (pre != 0) {
-        mp_raise_ValueError(MP_ERROR_TEXT("invalid portal path"));
-    }
-    int32_t check = znx_portal_check_enable((uint32_t)info.port, 1, 1, 1, path,
-                                            (uint32_t)path_len);
-    if (check != 0) {
-        raise_portal(check);
+    bool type_invalid = false;
+    if (!disable && a[ARG_path].u_obj != MP_OBJ_NULL) {
+        if (!mp_obj_is_str_or_bytes(a[ARG_path].u_obj)) {
+            type_invalid = true;
+        } else {
+            GET_STR_DATA_LEN(a[ARG_path].u_obj, data, n);
+            path = data;
+            path_len = n;
+        }
     }
 
-    znp_op_t *op = mp_obj_malloc(znp_op_t, &znp_op_type);
+    znp_op_t *op = mp_obj_malloc_with_finaliser(znp_op_t, &znp_op_type);
     op->id = 0;
-    op->owner_slot = info.slot;
-    op->owner_generation = info.owner_generation;
+    op->owner_slot = 0;
+    op->owner_generation = 0;
     op->result = 0;
     op->closed = false;
     op->cancelled = false;
     op->has_result = false;
     op->stale = false;
 
+    bool queued = false;
+    bool path_invalid = false;
+    bool enomem = false;
+    int32_t refusal = 0;
+
     uint32_t s = zno_port_lock();
-    if (P.active || P.enabling || P.tearing || any_live_request_locked()) {
-        zno_port_unlock(s);
-        raise_portal(ZNP_E_STATE);
+    znht_server_info_t info;
+    bool owned = false;
+    if (!znht_server_query_locked(self, &info, &owned) || !owned || !info.open) {
+        refusal = ZNP_E_CLOSED;
+    } else if (type_invalid) {
+        // Raised as TypeError below, after releasing the lock.
+    } else {
+        op->owner_slot = info.slot;
+        op->owner_generation = info.owner_generation;
+        if (disable) {
+            if (any_live_request_locked() || P.enabling) {
+                refusal = ZNP_E_STATE;
+            } else if (P.active && P.server_slot == info.server_slot &&
+                       P.server_generation == info.server_generation) {
+                run_publication_hook();
+                znp_req_t *r = alloc_req_locked();
+                if (r == NULL) {
+                    enomem = true;
+                } else {
+                    r->state = ZNP_REQ_PENDING;
+                    r->kind = ZNP_KIND_DISABLE;
+                    r->owner_slot = info.slot;
+                    r->owner_generation = info.owner_generation;
+                    r->server_slot = info.server_slot;
+                    r->server_generation = info.server_generation;
+                    r->port = 0;
+                    r->id = new_request_id();
+                    op->id = r->id;
+                    queued = true;
+                }
+            } else {
+                op->has_result = true;
+            }
+        } else if (path_len > ZNP_PATH_MAX ||
+                   znx_portal_check_enable(80, 1, 1, 1, path, (uint32_t)path_len) != 0) {
+            path_invalid = true;
+        } else {
+            int32_t check = znx_portal_check_enable((uint32_t)info.port, 1, 1, 1, path,
+                                                    (uint32_t)path_len);
+            if (check != 0) {
+                refusal = check;
+            } else if (P.active || P.enabling || P.tearing || any_live_request_locked()) {
+                refusal = ZNP_E_STATE;
+            } else {
+                const znp_service_t *svc = service;
+                if (svc == NULL || svc->ap_query == NULL || svc->port_acquire == NULL ||
+                    svc->port_release == NULL || svc->dns_open == NULL || svc->dns_close == NULL ||
+                    svc->dhcp_dns == NULL) {
+                    refusal = ZNP_E_NO_SERVICE;
+                } else {
+                    run_publication_hook();
+                    znp_req_t *r = alloc_req_locked();
+                    if (r == NULL) {
+                        enomem = true;
+                    } else {
+                        memcpy(P.req_path, path, path_len);
+                        P.req_path_len = (uint16_t)path_len;
+                        r->state = ZNP_REQ_PENDING;
+                        r->kind = ZNP_KIND_ENABLE;
+                        r->owner_slot = info.slot;
+                        r->owner_generation = info.owner_generation;
+                        r->server_slot = info.server_slot;
+                        r->server_generation = info.server_generation;
+                        r->port = (uint16_t)info.port;
+                        r->id = new_request_id();
+                        op->id = r->id;
+                        queued = true;
+                    }
+                }
+            }
+        }
     }
-    const znp_service_t *svc = service;
-    if (svc == NULL || svc->ap_query == NULL || svc->port_acquire == NULL ||
-        svc->port_release == NULL || svc->dns_open == NULL || svc->dns_close == NULL ||
-        svc->dhcp_dns == NULL) {
-        zno_port_unlock(s);
-        raise_portal(ZNP_E_NO_SERVICE);
-    }
-    znp_req_t *r = alloc_req_locked();
-    if (r == NULL) {
-        zno_port_unlock(s);
+    zno_port_unlock(s);
+
+    if (refusal != 0 || path_invalid || type_invalid || enomem) {
+        // Never returned to the app: mark the operation inert so a later
+        // finaliser cannot touch a request record.
+        op->closed = true;
+        op->id = 0;
+        if (refusal != 0) {
+            raise_portal(refusal);
+        }
+        if (path_invalid) {
+            mp_raise_ValueError(MP_ERROR_TEXT("invalid portal path"));
+        }
+        if (type_invalid) {
+            mp_raise_TypeError(MP_ERROR_TEXT("str or bytes expected"));
+        }
         mp_raise_OSError(MP_ENOMEM);
     }
-    memcpy(P.req_path, path, path_len);
-    P.req_path_len = (uint16_t)path_len;
-    r->state = ZNP_REQ_PENDING;
-    r->kind = ZNP_KIND_ENABLE;
-    r->owner_slot = info.slot;
-    r->owner_generation = info.owner_generation;
-    r->server_slot = info.server_slot;
-    r->server_generation = info.server_generation;
-    r->port = (uint16_t)info.port;
-    r->id = new_request_id();
-    op->id = r->id;
-    zno_port_unlock(s);
 
     // On core 0 this runs the request before returning; on core 1 znpt_step()
     // returns without touching the service and the next core 0 step runs it.
-    znpt_step();
+    if (queued) {
+        znpt_step();
+    }
     return MP_OBJ_FROM_PTR(op);
 }
 MP_DEFINE_CONST_FUN_OBJ_KW(znpt_server_portal_obj, 1, znpt_server_portal);

@@ -32,13 +32,32 @@
 //            current interface epoch,
 //         3. switches DHCP to advertise the AP address as DNS, and
 //         4. arms probe interception with `path` as the fixed local page.
-//       Any failure releases every earlier step in reverse order. Enable or
-//       disable failures are raised by PortalOp.result() as OSError:
-//       EADDRINUSE (port conflict), EPERM (no active AP claim), ENODEV (no
-//       service), EBADF (closed server or another instance), EBUSY (a portal
-//       transition is running), EIO (driver failure) or ValueError (bad
-//       path, raised by Server.portal() before queueing). It never binds or
-//       intercepts TLS port 443. Disable is idempotent.
+//       Any failure releases every earlier step in reverse order. It never
+//       binds or intercepts TLS port 443. Disable is idempotent.
+//
+//       Server.portal() rejects its arguments and preconditions synchronously
+//       before returning an operation (or queueing a request):
+//         ValueError        bad path: empty, no leading slash, query or
+//                           fragment, whitespace/control, or > 255 bytes
+//         TypeError         path is neither str nor bytes
+//         OSError(EBADF)    server closed, belongs to another instance, or
+//                           its slot generation was reused
+//         OSError(EINVAL)   server is not listening on plain HTTP port 80
+//         OSError(EBUSY)    a portal transition or request is already active
+//         OSError(ENODEV)   no core 0 service is bound (enable only)
+//         OSError(ENOMEM)   the bounded request table is full
+//       The outcome of a queued request is raised by PortalOp.result():
+//         OSError(EAGAIN)    still pending; poll done()
+//         OSError(ECANCELED) cancel() or a cancelled operation
+//         OSError(EADDRINUSE) port 80 or the DNS endpoint is busy
+//         OSError(EPERM)     no active AP hotspot claim
+//         OSError(EINVAL)    the DNS service rejected the request
+//         OSError(EIO)       driver, DNS or DHCP service failure
+//         OSError(EBADF)     server closed or owner stopped before it ran,
+//                            or the owning slot generation was reused
+//         OSError(ENODEV)    no service bound when the request ran
+//       A bad path is never queued; the AP claim is checked from the service
+//       snapshot on core 0 when the request runs.
 //
 //   PortalOp async operation object:
 //       done() -> bool         True once result() may be called, or after
@@ -93,7 +112,13 @@
 //       (network byte order in memory), interface epoch, VM epoch, process
 //       generation, resource index and slot when `slot`/`generation` hold an
 //       active hotspot claim. active false (or a nonzero return, treated as
-//       an I/O failure) when not.
+//       an I/O failure) when not. It must reflect the current published link
+//       state: after a mode switch away from an up hotspot or after an
+//       interface epoch change it must report active false (or the new
+//       interface epoch) for the new link state. A queued enable runs after
+//       such a published change without an active portal to trigger
+//       znpt_link_published() teardown, so the binding relies on this query
+//       to refuse the request or re-anchor it in the current epoch.
 //   port_acquire(ctx, port) / port_release(ctx, port)
 //       Reserves the local HTTP endpoint (must detect a conflicting system
 //       endpoint; returns 0 or ZNP_E_CONFLICT) and releases it. Only port 80
@@ -242,6 +267,10 @@ extern const mp_obj_fun_builtin_var_t znpt_server_portal_obj;
 // Test-only fault injection: makes the next enable transaction's probe
 // configure step return `code` (0 clears the fault).
 void znpt_test_fail_configure(znp_error_t code);
+// Test-only interleaving hook: called with the port lock held after a
+// Server.portal() request has been validated and before it is published.
+// NULL clears it.
+void znpt_test_set_publication_hook(void (*hook)(void *), void *ctx);
 #endif
 
 #endif // ZENIBA_ZNET_PORTAL_H

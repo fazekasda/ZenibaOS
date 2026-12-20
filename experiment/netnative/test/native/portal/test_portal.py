@@ -451,6 +451,7 @@ def case_teardown_on_each_trigger():
     assert_released("station mode switch")
     eq(pstats()[P_LINK_TEAR], 1, "link teardown counted")
 
+    zt.ap(True, 0, 1)  # a hotspot claim again after leaving station mode
     owner.run(lambda: portal(srv, "/portal"))
     zt.publish(2, 5, 2, 7, 3, 0)  # hotspot stopping
     assert_released("hotspot stopping")
@@ -603,6 +604,132 @@ def case_epoch_change_before_dns_open():
     assert_released("disable after epoch re-enable")
     srv.close()
     zt.step()
+
+
+def case_op_finaliser_pending():
+    fresh()
+    owner = Owner(1, 1).start(lambda e: None)
+    zt.ap(True, 1, 1)
+    srv = owner.run(lambda: znet.http_listen(port=80, clients=2))
+    op = owner.run(lambda: srv.portal("/portal"))
+    check(not op.done(), "slot-1 enable pending before drop")
+
+    # Dropping the pending op lets its finaliser cancel the queued request:
+    # no core 0 step may touch the service.
+    op = None
+    zt.core(1)
+    gc.collect()
+    gc.collect()
+    zt.core(0)
+    zt.step()
+    t = svc()
+    eq((t[S_AP_QUERIES], t[S_PORT_ACQ], t[S_DNS_OPEN], t[S_DHCP_CALLS]), (0, 0, 0, 0),
+       "dropped pending op made no service call")
+    eq(pstats()[P_ENABLES], 0, "dropped pending op did not enable")
+    assert_released("dropped pending op")
+    srv.close()
+    zt.step()
+
+
+def case_op_finaliser_reuse():
+    fresh()
+    owner = Owner(1, 1).start(lambda e: None)
+    zt.ap(True, 1, 1)
+    srv = owner.run(lambda: znet.http_listen(port=80, clients=2))
+
+    # Ten completed ops (five enable/disable pairs) dropped without observing
+    # them; each finaliser must free its request record.
+    for _ in range(5):
+        op = owner.run(lambda: srv.portal("/portal"))
+        zt.step()
+        op = None
+        gc.collect()
+        gc.collect()
+        op = owner.run(lambda: srv.portal(None))
+        zt.step()
+        op = None
+        gc.collect()
+        gc.collect()
+    t = svc()
+    eq((t[S_PORT_ACQ], t[S_DNS_OPEN]), (5, 5), "five enable pairs completed")
+    check(not t[S_PORT_HELD] and not t[S_DNS_EN], "completed ops left portal disabled")
+
+    # Ten pending ops dropped unobserved also free their records.
+    for _ in range(10):
+        op = owner.run(lambda: srv.portal("/portal"))
+        check(not op.done(), "pending op queued before drop")
+        op = None
+        gc.collect()
+        gc.collect()
+    before = svc()
+    zt.step()
+    eq(svc(), before, "dropped pending ops made no service call")
+    assert_released("dropped pending ops")
+
+    # The record table is not exhausted: a further portal() still succeeds.
+    op = owner.run(lambda: srv.portal("/portal"))
+    zt.step()
+    check(op.done() and op.result() is None, "further portal succeeds after dropped ops")
+    t = svc()
+    check(t[S_PORT_HELD] and t[S_DNS_EN], "further portal enabled after dropped ops")
+    op = owner.run(lambda: srv.portal(None))
+    zt.step()
+    check(op.done() and op.result() is None, "final portal disable completes")
+    assert_released("final portal disable")
+    srv.close()
+    zt.step()
+
+
+def case_publication_race_revalidation():
+    fresh()
+    owner = Owner(1, 1).start(lambda e: None)
+    zt.ap(True, 1, 1)
+    srv = owner.run(lambda: znet.http_listen(port=80, clients=2))
+
+    # Stop the owner between server validation and request publication. The
+    # queued enable must revalidate the server entry on core 0 before any
+    # service call and fail as EBADF.
+    zt.portal_publication_stop(1, 1)
+    op = owner.run(lambda: srv.portal("/portal"))
+    zt.portal_publication_stop(None)
+    check(not op.done(), "stale publication still pending until core 0 step")
+    zt.step()
+    t = svc()
+    eq((t[S_AP_QUERIES], t[S_PORT_ACQ], t[S_DNS_OPEN], t[S_DHCP_CALLS]), (0, 0, 0, 0),
+       "stopped owner publication race made no service call")
+    eq(pstats()[P_ENABLES], 0, "stopped owner publication race did not enable")
+    assert_released("stopped owner publication race")
+    raises_errno(EBADF, owner.run, op.result)
+
+
+def case_queued_enable_link_race():
+    # A queued enable runs after the link snapshot was published. The N79
+    # ap_query contract requires no active claim (or the new epoch) after a
+    # mode switch or epoch change; the request is refused with nothing on.
+    races = [
+        ("mode switch", (1, 2, 0, 7, 2, 0)),
+        ("epoch change", (2, 2, 0, 8, 3, 0)),
+    ]
+    for label, snapshot in races:
+        fresh()
+        owner = Owner(1, 1).start(lambda e: None)
+        zt.ap(True, 1, 1)
+        srv = owner.run(lambda: znet.http_listen(port=80, clients=2))
+        op = owner.run(lambda: srv.portal("/portal"))
+        check(not op.done(), label + ": enable queued off core 0")
+        zt.publish(*snapshot)
+        check(not op.done(), label + ": publish did not run queued enable")
+        zt.step()
+        check(op.done(), label + ": queued enable completed")
+        raises_errno(EPERM, owner.run, op.result)
+        t = svc()
+        check(t[S_AP_QUERIES] >= 1, label + ": ap_query checked the new link")
+        check((t[S_PORT_ACQ], t[S_DNS_OPEN], t[S_DHCP_CALLS]) == (0, 0, 0),
+              label + ": refused queued enable made no service call")
+        eq(pstats()[P_ENABLES], 0, label + ": did not enable")
+        assert_released(label)
+        srv.close()
+        zt.step()
 
 
 def case_finaliser_teardown():
@@ -857,6 +984,10 @@ CASES = [
     case_redirected_slow_body_deadline,
     case_redirected_pipelined_bytes,
     case_arguments_and_ownership,
+    case_op_finaliser_pending,
+    case_op_finaliser_reuse,
+    case_publication_race_revalidation,
+    case_queued_enable_link_race,
 ]
 
 for case in CASES:

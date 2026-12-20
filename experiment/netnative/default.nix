@@ -3050,8 +3050,9 @@ PYDUP
       ! grep -q '^FAIL ' test-log
       for c in enable_and_rollback rollback_every_step epoch_change_before_dns_open \
         probes_fixed_local_url dhcp_dns_lifecycle teardown_on_each_trigger \
-        finaliser_teardown worker_portal_on_core0 pending_then_close \
-        stale_portal_result redirected_slow_body_deadline \
+        op_finaliser_pending op_finaliser_reuse publication_race_revalidation \
+        queued_enable_link_race finaliser_teardown worker_portal_on_core0 \
+        pending_then_close stale_portal_result redirected_slow_body_deadline \
         redirected_pipelined_bytes arguments_and_ownership; do
         grep -qx "case_$c: ok" test-log
       done
@@ -3062,7 +3063,7 @@ PYDUP
       grep -qx 'portal net host tests: ok' test-log
       grep -qx 'ok   native portal net build sanitized (status 0)' test-log
       grep -qx 'ok   native portal net build plain (status 0)' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 24
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 26
     '';
     installPhase = ''
       mkdir "$out"
