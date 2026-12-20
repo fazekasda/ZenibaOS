@@ -122,7 +122,8 @@
 #            model differential, planted mutants and an Arm compile.
 # portalDnsTests: firmware/net/portal_dns.c, the AP-only portal DNS
 #            responder (N77), with the N27 UDP endpoints over the pinned
-#            lwIP core: ASan and UBSan and plain, planted mutants and an
+#            lwIP core: ASan and UBSan and plain, active-AP and interface-
+#            epoch checks, EDNS ARCOUNT handling, planted mutants and an
 #            Arm compile.
 # tcpTxTests: firmware/net/tcp_tx.c, the raw TCP stream send (N32), over
 #            the pinned lwIP core with the N07 options and a real N30
@@ -258,6 +259,18 @@
 #            the readiness contract of znet_socket.h. Directed cases, the
 #            vendor select.poll over the same sockets, and planted mutants.
 #            The model is checked against the header, not the transport rows.
+# portalTests: firmware/runtime/znet_portal.c and the portal method of
+#            znet_http_server.c (N78), on its own unix port (variant
+#            zeniba-netportal, AddressSanitizer and UBSan) with modznet.c
+#            (ZNET_WITH_HTTP_SERVER, ZNET_WITH_PORTAL), the real N65 to N67
+#            HTTP server rules, portal.rs and ffi/portal.rs, and a
+#            scripted service/transport model. Cases for the atomic enable
+#            transaction with port 80/DNS/DHCP rollback, probe and Host
+#            handling with the fixed local destination, app routes, DHCP
+#            offer/ACK/renewal DNS advertisement, AP-only DNS state, no TLS
+#            port 443 and teardown on every trigger, plus mutants, and a
+#            native real-lwIP check of portal_dns with the N50 DHCP patch.
+#            No image links the binding while ZNET_WITH_PORTAL is off.
 # httpServerTests: firmware/runtime/znet_http_server.c, the HTTP server binding
 #            of znet (N68), on its own unix port (variant zeniba-nethttp,
 #            AddressSanitizer and UBSan) with modznet.c and a test binding
@@ -1967,7 +1980,7 @@ PYDUP
         mkdir "$out"
         cp test-log "$out/"
       '';
-  # Needs no image and no unix port. 16 cases, 2 builds, 22 mutants and the
+  # Needs no image and no unix port. 18 cases, 2 builds, 25 mutants and the
   # Arm compile.
   portalDnsTests =
     pkgs.runCommandCC "check-netnative-portal-dns-tests"
@@ -1989,11 +2002,11 @@ PYDUP
           > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 41
+        test "$(grep -c '^ok   ' test-log)" -eq 46
         for b in sanitized plain; do
           grep -qx "ok   build $b (status 0)" test-log
         done
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 22
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 25
         grep -q '^ok   arm compile ' test-log
         grep -qx 'portal dns host tests: ok' test-log
         mkdir "$out"
@@ -3053,6 +3066,86 @@ PYDUP
     '';
   };
 
+  # N78: test/native/portal on its own unix port. The portal binding
+  # (znet_portal.c) and the portal hook of znet_http_server.c with modznet.c
+  # (ZNET_WITH_HTTP_SERVER, ZNET_WITH_PORTAL), the real N65 to N68 HTTP
+  # server Rust rules, portal.rs and ffi/portal.rs compiled as a test static
+  # library, and a scripted TCP transport and portal service in _zptest.
+  portalTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-portal-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/portal
+        ./test/dhcp
+        ./patches/n50-ap-dhcp-server.patch
+        ../../firmware/runtime/znet_portal.c
+        ../../firmware/net
+        ../../firmware/runtime/znet_portal.h
+        ../../firmware/runtime/znet_http_server.c
+        ../../firmware/runtime/znet_http_server.h
+        ../../firmware/runtime/znet_http_client.h
+        ../../firmware/runtime/modznet.c
+        ../../firmware/runtime/modznet.h
+        ../../firmware/runtime/zeniba_ops.c
+        ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_net_ops.c
+        ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_op_open.h
+        ../../firmware/net/net_abi.h
+        ../../firmware/src/net/abi.rs
+        ../../firmware/src/net/admission.rs
+        ../../firmware/src/net/handles.rs
+        ../../firmware/src/net/portal.rs
+        ../../firmware/src/net/schedule.rs
+        ../../firmware/src/net/http/server_parse.rs
+        ../../firmware/src/net/http/reply.rs
+        ../../firmware/src/net/http/session.rs
+        ../../firmware/src/net/ffi/sync.rs
+        ../../firmware/src/net/ffi/http_server.rs
+        ../../firmware/src/net/ffi/portal.rs
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.python3
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/portal/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/portal" \
+        ${lwipSrc} "$src/experiment/netnative/patches/n50-ap-dhcp-server.patch" \
+        "$src/experiment/netnative/test/dhcp" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in enable_and_rollback rollback_every_step epoch_change_before_dns_open \
+        probes_fixed_local_url dhcp_dns_lifecycle teardown_on_each_trigger \
+        op_finaliser_pending op_finaliser_reuse publication_race_revalidation \
+        queued_enable_link_race finaliser_teardown worker_portal_on_core0 \
+        pending_then_close stale_portal_result redirected_slow_body_deadline \
+        redirected_pipelined_bytes arguments_and_ownership; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   unix port built' test-log
+      grep -qx 'portal: ok' test-log
+      grep -qx 'portal host tests: ok' test-log
+      grep -qx 'ok   native N50 patch applies' test-log
+      grep -qx 'portal net host tests: ok' test-log
+      grep -qx 'ok   native portal net build sanitized (status 0)' test-log
+      grep -qx 'ok   native portal net build plain (status 0)' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 26
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # N60: test/native/guest_resolver on its own unix port. A staged copy of
   # zeniba_loader.c with patches/n60-guest-resolver.patch and its znet_guest.c
   # seam, the real N23 resolver over a scripted DNS client, and the real
@@ -3722,6 +3815,7 @@ in
     socketTests
     pollTests
     httpServerTests
+    portalTests
     guestResolverTests
     examplesTests
     httpClientTests

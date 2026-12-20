@@ -446,6 +446,9 @@
           # Task N68. The znet HTTP server binding over the real N67 session
           # scheduler, with a scripted TCP transport, on a unix port.
           netnative-http-server-tests = netnative.httpServerTests;
+          # Task N78. The optional captive-style portal binding and HTTP
+          # probe handling over the N68 server; no image includes it.
+          netnative-portal-tests = netnative.portalTests;
           # Task N60. The guest resolver seam of zeniba_loader.c, staged from a
           # netnative-owned patch, with its managed module imports and N23
           # address lookup, on an isolated unix port.

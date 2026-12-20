@@ -25,6 +25,14 @@
 #include "zeniba_ops.h"
 #include "znet_http_server.h"
 
+#ifdef ZNET_WITH_PORTAL
+#include "znet_portal.h"
+#endif
+
+#if defined(ZNET_WITH_PORTAL) && !defined(ZNET_WITH_HTTP_SERVER)
+#error "ZNET_WITH_PORTAL needs ZNET_WITH_HTTP_SERVER"
+#endif
+
 // The Rust FFI records and functions, firmware/src/net/ffi/http_server.rs.
 typedef struct {
     uint32_t kind, slot, generation, sequence, status, reason;
@@ -57,6 +65,9 @@ int32_t znx_http_server_expire(uint32_t service, uint32_t now, znh_zevent_t *out
 int32_t znx_http_server_reply(uint32_t service, uint32_t slot, uint32_t generation, uint32_t sequence,
     uint32_t status, const uint8_t *ctype, uint32_t ctype_len, const uint8_t *body, uint32_t body_len,
     uint32_t declared, uint32_t declared_length, uint32_t keep_alive);
+int32_t znx_http_server_reply_location(uint32_t service, uint32_t slot, uint32_t generation, uint32_t sequence,
+    uint32_t status, const uint8_t *location, uint32_t location_len, const uint8_t *ctype, uint32_t ctype_len,
+    const uint8_t *body, uint32_t body_len, uint32_t keep_alive);
 int32_t znx_http_server_write_body(uint32_t service, uint32_t slot, uint32_t generation, uint32_t sequence,
     uint32_t now, const uint8_t *data, uint32_t len, uint8_t *out, uint32_t out_cap, znh_zwritten_t *res);
 int32_t znx_http_server_send(uint32_t service, uint32_t slot, uint32_t generation, uint32_t now,
@@ -150,6 +161,11 @@ typedef struct {
     uint32_t body_read;
     bool body_done;
     bool read_waiting;
+#ifdef ZNET_WITH_PORTAL
+    bool portal_redirect;
+    uint16_t portal_loc_len;
+    uint8_t portal_loc[300];
+#endif
 } peer_t;
 
 typedef struct {
@@ -415,6 +431,10 @@ static void peer_request_abort_locked(peer_t *p) {
     p->eof_sent = false;
     p->declared_left = 0;
     p->head_sent = false;
+#ifdef ZNET_WITH_PORTAL
+    p->portal_redirect = false;
+    p->portal_loc_len = 0;
+#endif
     step_pending = true;
 }
 
@@ -450,6 +470,10 @@ static void peer_finalize_locked(peer_t *p, ops_t *ops) {
     p->tx_inflight = false;
     p->close_requested = false;
     p->close_silent = false;
+#ifdef ZNET_WITH_PORTAL
+    p->portal_redirect = false;
+    p->portal_loc_len = 0;
+#endif
     if (!silent) {
         stats.peers_closed++;
         if (svc != 0 && svc == service_gen) {
@@ -649,6 +673,9 @@ static void server_close_locked(http_server_t *self, bool emit_closed, wake_t *w
         return;
     }
     self->open = false;
+#ifdef ZNET_WITH_PORTAL
+    znpt_server_closed(self->server_slot, self->generation);
+#endif
     uint8_t index = self->server_slot;
     server_entry_t *entry = index < ZNHT_MAX_SERVERS ? &servers[index] : NULL;
     if (entry != NULL && entry->used && entry->generation == self->generation &&
@@ -705,6 +732,9 @@ static const mp_rom_map_elem_t server_locals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___enter__), MP_ROM_PTR(&server_enter_obj) },
     { MP_ROM_QSTR(MP_QSTR___exit__), MP_ROM_PTR(&server_exit_obj) },
     { MP_ROM_QSTR(MP_QSTR_close), MP_ROM_PTR(&server_close_obj) },
+#ifdef ZNET_WITH_PORTAL
+    { MP_ROM_QSTR(MP_QSTR_portal), MP_ROM_PTR(&znpt_server_portal_obj) },
+#endif
 };
 static MP_DEFINE_CONST_DICT(server_locals, server_locals_table);
 
@@ -752,6 +782,57 @@ static http_server_t *server_ptr(mp_obj_t obj) {
     return MP_OBJ_TO_PTR(obj);
 }
 
+bool znht_server_query_locked(mp_obj_t obj, znht_server_info_t *out, bool *owned) {
+    if (out == NULL) {
+        return false;
+    }
+    http_server_t *self = server_ptr(obj);
+    out->open = self->open;
+    out->slot = self->slot;
+    out->owner_generation = self->owner_generation;
+    out->port = self->port;
+    out->server_slot = self->server_slot;
+    out->server_generation = self->generation;
+    if (owned != NULL) {
+        uint8_t cur_slot = 0;
+        uint32_t cur_gen = 0;
+        *owned = current_instance(&cur_slot, &cur_gen) && cur_slot == self->slot &&
+                 cur_gen == self->owner_generation;
+    }
+    return true;
+}
+
+bool znht_server_info(mp_obj_t obj, znht_server_info_t *out) {
+    uint32_t s = lock_state();
+    bool ok = znht_server_query_locked(obj, out, NULL);
+    unlock_state(s);
+    return ok;
+}
+
+bool znht_server_caller_owns(mp_obj_t obj) {
+    znht_server_info_t info;
+    bool owned = false;
+    uint32_t s = lock_state();
+    bool ok = znht_server_query_locked(obj, &info, &owned);
+    unlock_state(s);
+    return ok && owned;
+}
+
+bool znht_server_live_locked(uint8_t server_slot, uint32_t server_generation,
+                             uint8_t owner_slot, uint32_t owner_generation) {
+    if (server_slot >= ZNHT_MAX_SERVERS) {
+        return false;
+    }
+    server_entry_t *entry = &servers[server_slot];
+    if (!entry->used || entry->generation != server_generation || entry->obj == NULL) {
+        return false;
+    }
+    http_server_t *self = entry->obj;
+    return self->open && self->service == service_gen && self->server_slot == server_slot &&
+           self->generation == server_generation && self->slot == owner_slot &&
+           self->owner_generation == owner_generation;
+}
+
 // ---- server methods ------------------------------------------------------
 
 static void server_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
@@ -794,6 +875,9 @@ static mp_obj_t server_close(mp_obj_t self_in) {
     if (wake.on) {
         signal_owner(wake.slot, wake.generation);
     }
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(server_close_obj, server_close);
@@ -804,6 +888,9 @@ static mp_obj_t server_del(mp_obj_t self_in) {
     ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_SERVER_FINALISER);
     server_close_locked(self, false, NULL);
     unlock_state(s);
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(server_del_obj, server_del);
@@ -1482,6 +1569,58 @@ mp_obj_t znht_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
 
 // ---- transport stepping --------------------------------------------------
 
+#ifdef ZNET_WITH_PORTAL
+// Runs the portal decision for one parsed request while the port lock is
+// held. Returns the fixed Location length to redirect to, or 0 to pass the
+// request to the app. A body-bearing request arrives as kind 1 (Head), so
+// this must run before either kind delivers a REQUEST.
+static int32_t portal_location_locked(peer_t *p, uint32_t sequence, uint8_t *out, uint32_t cap) {
+    uint8_t np_method[8];
+    uint8_t np_path[260];
+    uint8_t np_host[260];
+    int32_t mlen = znx_http_server_method(service_gen, p->peer_slot,
+        p->peer_generation, sequence, np_method, (uint32_t)sizeof(np_method));
+    int32_t plen = znx_http_server_path(service_gen, p->peer_slot,
+        p->peer_generation, sequence, np_path, (uint32_t)sizeof(np_path));
+    int32_t hlen = znx_http_server_header(service_gen, p->peer_slot,
+        p->peer_generation, sequence, (const uint8_t *)"Host", 4, np_host,
+        (uint32_t)sizeof(np_host));
+    if (mlen < 0) {
+        mlen = 0;
+    }
+    if (plen < 0) {
+        plen = 0;
+    }
+    if (hlen < 0) {
+        hlen = 0;
+    }
+    int32_t redir = znpt_request_hook((uint8_t)p->server_slot, p->server_generation,
+        np_method, (uint32_t)mlen, np_path, (uint32_t)plen, np_host, (uint32_t)hlen,
+        out, cap);
+    return redir > 0 ? redir : 0;
+}
+
+// Queues the fixed local 302 and closes the peer after it drains. Returns
+// false if the session refused the reply, in which case the caller must
+// abort the peer rather than deliver the request to the app.
+static bool portal_reply_redirect_locked(peer_t *p, uint32_t sequence, const uint8_t *loc,
+                                         uint32_t loc_len) {
+    int32_t rrc = znx_http_server_reply_location(service_gen, p->peer_slot,
+        p->peer_generation, sequence, 302, loc, loc_len, NULL, 0, NULL, 0, 0);
+    if (rrc != 0) {
+        stats.bad_result++;
+        return false;
+    }
+    p->portal_redirect = false;
+    p->request_replied = true;
+    p->request_declared = false;
+    p->declared_left = 0;
+    p->request_finished = false;
+    step_pending = true;
+    return true;
+}
+#endif
+
 static void handle_event_locked(peer_t *p, const znh_zevent_t *ev, ops_t *ops, wake_t *wake) {
     switch (ev->kind) {
         case 1: { // Head: a body follows; deliver the request now and stream the body.
@@ -1497,6 +1636,23 @@ static void handle_event_locked(peer_t *p, const znh_zevent_t *ev, ops_t *ops, w
             p->body_done = false;
             p->read_waiting = false;
             p->head_sent = false;
+#ifdef ZNET_WITH_PORTAL
+            p->portal_redirect = false;
+            p->portal_loc_len = 0;
+            uint8_t np_loc[300];
+            int32_t redir = portal_location_locked(p, ev->sequence, np_loc, (uint32_t)sizeof(np_loc));
+            if (redir > 0) {
+                // The body still follows and the session only accepts a
+                // reply once it is complete. Keep the fixed Location, discard
+                // body bytes as they arrive, and answer 302 at kind 2 without
+                // ever queueing a REQUEST event for the app.
+                p->portal_redirect = true;
+                p->portal_loc_len = (uint16_t)redir;
+                memcpy(p->portal_loc, np_loc, (size_t)redir);
+                stats.requests++;
+                break;
+            }
+#endif
             stats.requests++;
             http_event_t out;
             memset(&out, 0, sizeof(out));
@@ -1520,6 +1676,15 @@ static void handle_event_locked(peer_t *p, const znh_zevent_t *ev, ops_t *ops, w
         case 2: { // Request complete: after Head, or a bodyless request.
             if (ev->sequence == p->event_seq && p->has_request) {
                 p->body_done = true;
+#ifdef ZNET_WITH_PORTAL
+                if (p->portal_redirect) {
+                    if (!portal_reply_redirect_locked(p, ev->sequence, p->portal_loc,
+                                                      p->portal_loc_len)) {
+                        peer_request_abort_locked(p);
+                    }
+                    break;
+                }
+#endif
                 if (p->read_waiting) {
                     p->read_waiting = false;
                     wake_add(wake, p->owner_slot, p->owner_generation);
@@ -1537,6 +1702,20 @@ static void handle_event_locked(peer_t *p, const znh_zevent_t *ev, ops_t *ops, w
                 p->body_done = true;
                 p->read_waiting = false;
                 p->head_sent = false;
+#ifdef ZNET_WITH_PORTAL
+                p->portal_redirect = false;
+                p->portal_loc_len = 0;
+                uint8_t np_loc[300];
+                int32_t redir = portal_location_locked(p, ev->sequence, np_loc,
+                                                       (uint32_t)sizeof(np_loc));
+                if (redir > 0) {
+                    stats.requests++;
+                    if (!portal_reply_redirect_locked(p, ev->sequence, np_loc, (uint32_t)redir)) {
+                        peer_request_abort_locked(p);
+                    }
+                    break;
+                }
+#endif
                 stats.requests++;
                 http_event_t out;
                 memset(&out, 0, sizeof(out));
@@ -1835,6 +2014,15 @@ static void process_peer(uint8_t pslot, uint32_t pgen, uint32_t now) {
                 p->in_len = left;
             }
             p->body_len += got.body_written;
+#ifdef ZNET_WITH_PORTAL
+            if (p->portal_redirect) {
+                // The request is already answered with a redirect at body
+                // completion; discard the streamed body so the run stays
+                // bounded and the parser can finish it.
+                p->body_len = 0;
+                p->body_read = 0;
+            }
+#endif
             if (got.body_written > 0 && p->read_waiting) {
                 p->read_waiting = false;
                 wake_add(&wake, p->owner_slot, p->owner_generation);
@@ -2026,6 +2214,9 @@ static void step_drain_listener_closes(void) {
 }
 
 void znht_step(uint32_t now) {
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
     uint32_t s = lock_state();
     ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_STEP);
     last_now = now;
@@ -2141,6 +2332,9 @@ void znht_shutdown(void) {
     service_gen = znx_http_server_reset();
     step_pending = true;
     unlock_state(s);
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
 }
 
 void znht_reset(void) {
@@ -2161,9 +2355,15 @@ void znht_reset(void) {
     service_gen = znx_http_server_reset();
     step_pending = true;
     unlock_state(s);
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
 }
 
 void znht_owner_stopped(uint8_t slot, uint32_t generation) {
+#ifdef ZNET_WITH_PORTAL
+    znpt_owner_stopped(slot, generation);
+#endif
     uint32_t s = lock_state();
     for (uint8_t i = 0; i < ZNHT_MAX_SERVERS; ++i) {
         if (servers[i].used && servers[i].obj != NULL && servers[i].obj->slot == slot &&
@@ -2184,6 +2384,9 @@ void znht_owner_stopped(uint8_t slot, uint32_t generation) {
     }
     step_pending = true;
     unlock_state(s);
+#ifdef ZNET_WITH_PORTAL
+    znpt_step();
+#endif
 }
 
 bool znht_step_pending(void) {

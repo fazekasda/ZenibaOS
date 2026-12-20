@@ -587,6 +587,72 @@ pub unsafe extern "C" fn znx_http_server_reply(
     })
 }
 
+/// Queue a reply with one caller header (`Location`), for the N78 portal
+/// redirect. The same N66 checks apply; a non-UTF-8 or empty location is
+/// refused as ZNH_E_REPLY and changes nothing.
+///
+/// # Safety
+/// Every input pointer is valid for its length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn znx_http_server_reply_location(
+    service: u32,
+    slot: u32,
+    generation: u32,
+    sequence: u32,
+    status: u32,
+    location: *const u8,
+    location_len: u32,
+    content_type: *const u8,
+    content_type_len: u32,
+    body: *const u8,
+    body_len: u32,
+    keep_alive: u32,
+) -> i32 {
+    let Ok(req) = request_of(slot, generation, sequence) else {
+        return E_INVAL;
+    };
+    if status > u16::MAX as u32 || location_len == 0 || location.is_null() {
+        return E_REPLY;
+    }
+    let loc = match core::str::from_utf8(slices(location, location_len)) {
+        Ok(s) => s,
+        Err(_) => return E_REPLY,
+    };
+    let ctype = if content_type_len == 0 || content_type.is_null() {
+        None
+    } else {
+        let bytes = slices(content_type, content_type_len);
+        match core::str::from_utf8(bytes) {
+            Ok(s) => Some(s),
+            Err(_) => return E_REPLY,
+        }
+    };
+    let body = if body_len > 0 {
+        Body::Bytes(slices(body, body_len))
+    } else {
+        Body::None
+    };
+    let headers = [("Location", loc)];
+    let reply = Reply {
+        status: status as u16,
+        method: crate::net::http::server_parse::Method::Get,
+        content_type: ctype,
+        headers: &headers,
+        body,
+        keep_alive: keep_alive != 0,
+        request_close: false,
+    };
+    HTTP.with(|h| {
+        if let Err(e) = check(h, service) {
+            return e;
+        }
+        match h.sessions.reply(req, &reply) {
+            Ok(()) => OK,
+            Err(e) => map_session(e),
+        }
+    })
+}
+
 /// # Safety
 /// `data` is valid for len bytes, `out` for out_cap bytes and res writable.
 #[unsafe(no_mangle)]

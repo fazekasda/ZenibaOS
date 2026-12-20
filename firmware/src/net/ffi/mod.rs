@@ -34,6 +34,9 @@
 #[allow(unexpected_cfgs)]
 #[cfg(zeniba_http_server)]
 pub mod http_server;
+#[allow(unexpected_cfgs)]
+#[cfg(zeniba_portal)]
+pub mod portal;
 pub mod scan;
 pub mod station;
 #[allow(unexpected_cfgs)]

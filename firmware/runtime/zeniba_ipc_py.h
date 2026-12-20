@@ -7,6 +7,7 @@
 #ifndef ZENIBA_IPC_PY_H
 #define ZENIBA_IPC_PY_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 // Port functions.
@@ -15,6 +16,8 @@
 void zi_port_bound(uint8_t *slot, uint32_t *generation);
 // The slot's ZO_PER_SLOT operation callback roots.
 mp_obj_t *zi_port_roots(uint8_t slot);
+// True while the calling thread runs on core 0 (the foreground dispatcher).
+bool zi_port_core0(void);
 // zi_port_now_us() is declared in zeniba_ipc.h.
 
 // Encodes `value` into `buf` (ZI_MSG_MAX bytes) and returns its length.
