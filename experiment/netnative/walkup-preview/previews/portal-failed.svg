@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480" viewBox="0 0 160 120">
+  <title>portal-failed</title>
+  <rect x="0" y="0" width="160" height="120" fill="#000c20"/>
+  <rect x="0" y="0" width="160" height="11" fill="#102c62"/>
+  <text x="2" y="9" font-family="monospace" font-size="9" textLength="41" lengthAdjust="spacingAndGlyphs" fill="#f6f6ff" xml:space="preserve">WALK-UP</text>
+  <text x="146" y="9" font-family="monospace" font-size="9" textLength="11" lengthAdjust="spacingAndGlyphs" fill="#a4bee6" xml:space="preserve">up</text>
+  <rect x="0" y="11" width="160" height="1" fill="#295594"/>
+  <text x="2" y="22" font-family="monospace" font-size="9" textLength="41" lengthAdjust="spacingAndGlyphs" fill="#a4bee6" xml:space="preserve">NETWORK</text>
+  <text x="2" y="31" font-family="monospace" font-size="9" textLength="71" lengthAdjust="spacingAndGlyphs" fill="#ffd25a" xml:space="preserve">Open network</text>
+  <text x="2" y="44" font-family="monospace" font-size="9" textLength="41" lengthAdjust="spacingAndGlyphs" fill="#a4bee6" xml:space="preserve">ADDRESS</text>
+  <text x="2" y="53" font-family="monospace" font-size="9" textLength="113" lengthAdjust="spacingAndGlyphs" fill="#f6f6ff" xml:space="preserve">http://192.168.4.1/</text>
+  <text x="2" y="66" font-family="monospace" font-size="9" textLength="35" lengthAdjust="spacingAndGlyphs" fill="#a4bee6" xml:space="preserve">PORTAL</text>
+  <text x="2" y="75" font-family="monospace" font-size="9" textLength="35" lengthAdjust="spacingAndGlyphs" fill="#f6f6ff" xml:space="preserve">failed</text>
+  <text x="2" y="88" font-family="monospace" font-size="9" textLength="41" lengthAdjust="spacingAndGlyphs" fill="#a4bee6" xml:space="preserve">CONTROL</text>
+  <text x="2" y="97" font-family="monospace" font-size="9" textLength="65" lengthAdjust="spacingAndGlyphs" fill="#f6f6ff" xml:space="preserve">walk-up app</text>
+  <text x="2" y="107" font-family="monospace" font-size="9" textLength="77" lengthAdjust="spacingAndGlyphs" fill="#ff756a" xml:space="preserve">Portal failed</text>
+  <rect x="0" y="109" width="160" height="11" fill="#102c62"/>
+  <text x="2" y="118" font-family="monospace" font-size="9" textLength="47" lengthAdjust="spacingAndGlyphs" fill="#ffd25a" xml:space="preserve">A PORTAL</text>
+</svg>
