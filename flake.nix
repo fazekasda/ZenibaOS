@@ -471,6 +471,11 @@
           # walk-up status screens rendered from it with their committed previews.
           netnative-walkup-tests = netnative.walkupTests;
           netnative-walkup-preview = netnative.walkupPreview;
+          # Task N80. The native owner lifecycle (Home hold, owners, workers, forced
+          # switch, failed cleanup, USB and wake, stale callbacks) on the radio
+          # binding, and the N01 and N02 replays run on their own.
+          netnative-lifecycle-tests = netnative.lifecycleTests;
+          netnative-lifecycle-replays = netnative.lifecycleReplays;
           netnative-http-client-tests = netnative.httpClientTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
