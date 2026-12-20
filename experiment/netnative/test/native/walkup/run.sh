@@ -27,19 +27,31 @@ mutants=(
   # The portal is never armed after the listener comes up.
   'link_loss_restores|s/    set_portal\(S\["want"\]\)\n/    pass\n/'
   # Stop does not release the claim, so the saved network is never restored.
-  'stop_processes|s/    ok = release_claim\(\)/    ok = True/'
+  'stop_processes|s/    finish\("released", ""\)/    S["phase"] = "released"/'
   # The protected key is put on the page.
   'protected_key|s/\(PAGE_HEAD % \(mode, S\["owner"\]\)\)/(PAGE_HEAD % (mode + " " + str(KEY), S["owner"]))/'
   # An explicit empty key becomes an open hotspot.
   'refused_empty_key|s/radio\.hotspot\(SSID, key=KEY\)/radio.hotspot(SSID, key=KEY or None)/'
   # A busy radio shows as a generic failure.
   'busy_claim|s/S\["phase"\] = "busy" if errno_of\(err\) == EBUSY else "failed"/S["phase"] = "failed"/'
-  # A refused listener on port 80 is not reported.
-  'port_busy|s/        S\["note"\] = "Port 80 is busy"/        S["note"] = ""/'
+  # A refused listener on port 80 leaves the AP up: no unwind, no release.
+  'port_busy|s/        finish\("failed", "Port 80 is busy"\)/        S["phase"] = "failed"\n        S["note"] = "Port 80 is busy"/'
   # A failed portal enable is reported as on.
   'portal_result_failure|s/        S\["portal"\] = "failed"\n        S\["note"\] = "Portal failed"/        S["portal"] = "on"\n        S["note"] = "Portal failed"/'
   # A second press replaces the pending request instead of being refused.
   'toggle_portal|s/    if S\["op"\] is not None:\n        S\["note"\] = "Portal busy"\n        return\n//'
+  # The CLOSED event is ignored: the listener stays recorded and the URL stays up.
+  'listener_closed|s/        elif kind == znet\.CLOSED and source is S\["server"\]:/        elif False:/'
+  # A failed release is not retried.
+  'release_retry|s/    for attempt in \(1, 2\):/    for attempt in (1,):/'
+  # The claim is dropped before the release, as before the N79 fix, so a failed release is never retried.
+  'release_failure|s/    if radio is None:\n        return True\n    for attempt/    if radio is None:\n        return True\n    S["radio"] = None\n    for attempt/'
+  # Stop unwinds twice: the watch flag is ignored, so a second stop unwatches again.
+  'stop_processes|s/    if S\["watching"\]:/    if True:/; s/    if S\["phase"\] == "released":\n        return\n    finish/    finish/'
+  # A refused watch leaves the hotspot up instead of unwinding it.
+  'watch_refused|s/        finish\("failed", "Watch refused"\)/        S["phase"] = "failed"\n        S["note"] = "Watch refused"/'
+  # A refused timer leaves the watch and the hotspot up instead of unwinding them.
+  'timer_refused|s/        finish\("failed", "Timer refused"\)/        S["phase"] = "failed"/'
 )
 
 mkdir -p "$work"

@@ -52,8 +52,8 @@ STATES = [
     ("radio-busy", {"phase": "busy", "owner": "", "portal": "off",
                     "note": "Radio claim refused"}),
     ("released", {"phase": "released", "owner": "saved network", "portal": "off"}),
-    ("release-failed", {"phase": "released", "owner": "release failed",
-                        "portal": "off", "note": "Cleanup failed"}),
+    ("reboot-needed", {"phase": "reboot", "owner": "walk-up app", "portal": "off",
+                       "note": "Reboot needed: release failed"}),
 ]
 
 

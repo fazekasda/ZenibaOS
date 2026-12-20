@@ -3,9 +3,10 @@
 # on the zeniba-walkup unix port. The app's znet, _zeniba and display seams
 # are replaced by recording stubs installed in sys.modules before the import,
 # so the cases exercise the app's own state machine: claim, hotspot, listener,
-# portal enable and disable, link loss, Processes stop, clean release and the
-# refusals. Prints "case_<name>: ok" for each passing case and
-# "walkup: ok" last; a failing case prints "FAIL <name>: <reason>".
+# portal enable and disable, link loss, listener close, stop, release retry
+# and recovery, and the refusals with their unwind. Prints "case_<name>: ok"
+# for each passing case and "walkup: ok" last; a failing case prints
+# "FAIL <name>: <reason>".
 import sys
 
 BASE = sys.argv[1]
@@ -29,7 +30,7 @@ class Module:
 calls = []
 events = []
 FAIL = {}
-claims = {"count": 0}
+claims = {"last": None}
 
 
 class Radio:
@@ -45,9 +46,11 @@ class Radio:
 
     def release(self):
         calls.append(("release",))
-        self.released = True
-        if FAIL.get("release"):
+        n = FAIL.get("release_fail", 0)
+        if n > 0:
+            FAIL["release_fail"] = n - 1
             raise OSError(EPERM)
+        self.released = True
 
 
 class PortalOp:
@@ -64,13 +67,13 @@ class PortalOp:
 
     def close(self):
         self.closed = True
+        calls.append(("op_close",))
 
 
 class Server:
     def __init__(self, port, clients):
         self.port = port
         self.clients = clients
-        self.open = True
 
     def advertise(self, name, service_type):
         calls.append(("advertise", name, service_type))
@@ -85,7 +88,6 @@ class Server:
 
     def close(self):
         calls.append(("close",))
-        self.open = False
 
 
 znet = Module()
@@ -102,17 +104,24 @@ def claim_radio(takeover=False):
     calls.append(("claim", takeover))
     if FAIL.get("claim"):
         raise OSError(FAIL["claim"])
-    claims["count"] += 1
-    return Radio()
+    radio = Radio()
+    claims["last"] = radio
+    return radio
 
 
 def watch(cb):
     calls.append(("watch",))
+    if FAIL.get("watch"):
+        raise OSError(ENODEV)
     znet.watched.append(cb)
 
 
 def unwatch():
     calls.append(("unwatch",))
+
+
+def request_reboot():
+    calls.append(("reboot",))
 
 
 def events_of(handle):
@@ -133,6 +142,7 @@ def http_listen(port, clients):
 znet.claim_radio = claim_radio
 znet.watch = watch
 znet.unwatch = unwatch
+znet.request_reboot = request_reboot
 znet.events = events_of
 znet.http_listen = http_listen
 sys.modules["znet"] = znet
@@ -144,6 +154,9 @@ zeniba = Module()
 
 
 def after(ms, fn, period):
+    calls.append(("after",))
+    if FAIL.get("after"):
+        raise OSError(ENODEV)
     tid = timers["next"]
     timers["next"] += 1
     timers["live"][tid] = (fn, period)
@@ -195,9 +208,9 @@ class Recorder:
 
 
 FRESH = {
-    "radio": None, "server": None, "timer": None, "op": None, "sh": None,
-    "want": True, "keymode": "open", "portal": "off", "phase": "idle",
-    "owner": "", "note": "", "ticks": 0,
+    "radio": None, "watching": False, "server": None, "timer": None,
+    "op": None, "sh": None, "want": True, "keymode": "open", "portal": "off",
+    "phase": "idle", "owner": "", "note": "", "ticks": 0,
 }
 
 
@@ -208,10 +221,9 @@ def reset(portal=True, key=None):
     timers["live"].clear()
     del znet.watched[:]
     del znet.servers[:]
-    claims["count"] = 0
-    fresh = dict(FRESH)
+    claims["last"] = None
     app.S.clear()
-    app.S.update(fresh)
+    app.S.update(dict(FRESH))
     app.PORTAL = portal
     app.KEY = key
 
@@ -227,6 +239,11 @@ def count(name):
 
 def link(phase):
     events.append((znet.SOURCE_LINK, None, ("ap", phase), 0))
+    znet.watched[-1](None, None)
+
+
+def closed_event():
+    events.append((znet.servers[-1], znet.CLOSED, None, 0))
     znet.watched[-1](None, None)
 
 
@@ -327,20 +344,23 @@ def case_refused_empty_key():
     reset(key="")
     app.start(None)
     check(app.S["phase"] == "failed", "empty key fails")
-    check(not znet.watched, "no watch after a refused hotspot")
     check(app.S["note"] == "Hotspot refused", "refusal shown")
     check(("hotspot", "Tufty", "") in calls, "hotspot asked with empty key")
     check(count("release") == 1, "claim released after refusal")
     check(app.S["radio"] is None, "no radio kept")
+    check(not znet.watched, "no watch after a refused hotspot")
     check(not znet.servers, "no listener after refusal")
 
 
 def case_stop_processes():
     up()
     tick()
+    radio = claims["last"]
     app.stop()
     check(("close",) in calls, "listener closed on stop")
     check(count("release") == 1, "claim released once")
+    check(radio is not None and radio.released, "stub radio saw the release")
+    check(app.S["radio"] is None, "claim cleared after a clean release")
     check(("unwatch",) in calls, "unwatched")
     check(("cancel",) in calls, "timer cancelled")
     check(not timers["live"], "no live timer")
@@ -348,20 +368,50 @@ def case_stop_processes():
     check(app.S["portal"] == "off", "portal off after stop")
     check(app.S["phase"] == "released", "released phase")
     check(app.S["note"] == "", "clean release has no note")
-    app.stop()
-    check(count("release") == 1, "second stop releases nothing")
-    check(count("cancel") == 1, "second stop cancels nothing")
     strings, _ = render_strings()
     check("saved network" in strings, "screen shows saved network")
+    before = len(calls)
+    app.stop()
+    check(len(calls) == before, "second stop makes no calls")
+    check(count("release") == 1, "second stop releases nothing")
+    check(count("unwatch") == 1, "second stop unwatches nothing")
+    check(app.S["phase"] == "released", "second stop keeps released")
 
 
 def case_release_failure():
     up()
-    FAIL["release"] = EPERM
+    FAIL["release_fail"] = 2
+    radio = claims["last"]
     app.stop()
-    check(app.S["owner"] == "release failed", "release failure shown as owner")
-    check(app.S["note"] == "Cleanup failed", "cleanup failure noted")
-    check(app.S["phase"] == "released", "stop still ends the service")
+    check(count("release") == 2, "release retried once, then given up")
+    check(app.S["radio"] is radio, "claim kept until a release succeeds")
+    check(not radio.released, "stub radio not released")
+    check(count("reboot") == 1, "recovery reboot requested")
+    check(app.S["phase"] == "reboot", "reboot phase, not released")
+    check(app.S["note"] == app.RECOVERY_NOTE, "reboot note")
+    check(app.S["owner"] == "walk-up app", "claim still shown as held")
+    check(("close",) in calls, "listener still closed")
+    check(not timers["live"], "timer still cancelled")
+    strings, _ = render_strings()
+    check("reboot" in strings, "screen shows reboot phase")
+    app.stop()
+    check(count("release") == 3, "a second stop retries the release once")
+    check(radio.released, "the retry that works releases the claim")
+    check(app.S["phase"] == "released", "second stop ends released")
+    check(app.S["radio"] is None, "claim cleared once released")
+    check(count("reboot") == 1, "no second recovery request after a clean release")
+
+
+def case_release_retry():
+    up()
+    FAIL["release_fail"] = 1
+    radio = claims["last"]
+    app.stop()
+    check(count("release") == 2, "one failed attempt, one retry")
+    check(radio.released, "retry released the claim")
+    check(count("reboot") == 0, "no recovery when the retry works")
+    check(app.S["phase"] == "released", "released after retry")
+    check(app.S["radio"] is None, "claim cleared after retry")
 
 
 def case_busy_claim():
@@ -383,9 +433,34 @@ def case_port_busy():
     check(app.S["phase"] == "failed", "failed phase")
     check(app.S["note"] == "Port 80 is busy", "port busy note")
     check(count("portal") == 0, "no portal without a listener")
-    check(app.S["owner"] == "walk-up app", "claim kept for the failed listener")
+    check(count("release") == 1, "design unwind: the claim is released")
+    check(app.S["radio"] is None, "no claim kept after the unwind")
+    check(app.S["owner"] == "saved network", "saved network after the unwind")
+    check(count("unwatch") == 1, "watch removed by the unwind")
+    before = len(calls)
     app.stop()
-    check(count("release") == 1, "stop releases the claim after a failed listener")
+    check(len(calls) == before, "stop after the unwind makes no calls")
+
+
+def case_watch_refused():
+    reset()
+    FAIL["watch"] = 1
+    app.start(None)
+    check(app.S["phase"] == "failed", "failed phase on watch refusal")
+    check(app.S["note"] == "Watch refused", "watch refusal note")
+    check(count("release") == 1, "hotspot unwound after watch refusal")
+    check(app.S["radio"] is None, "no claim kept")
+    check(not timers["live"], "no timer started")
+
+
+def case_timer_refused():
+    reset()
+    FAIL["after"] = 1
+    app.start(None)
+    check(app.S["phase"] == "failed", "failed phase on timer refusal")
+    check(app.S["note"] == "Timer refused", "timer refusal note")
+    check(count("unwatch") == 1, "watch removed after timer refusal")
+    check(count("release") == 1, "hotspot unwound after timer refusal")
 
 
 def case_link_loss_restores():
@@ -401,6 +476,34 @@ def case_link_loss_restores():
     check(count("portal") == 2, "portal re-enabled after rebuild")
     tick()
     check(app.S["portal"] == "on", "portal on again")
+
+
+def case_listener_closed():
+    up()
+    tick()
+    app.press_a()
+    op = app.S["op"]
+    check(op is not None, "a portal request is pending")
+    closed_event()
+    check(app.S["server"] is None, "listener forgotten")
+    check(app.S["phase"] == "down", "phase leaves up")
+    check(app.S["note"] == "Listener closed", "closed note")
+    check(app.S["portal"] == "off", "portal off")
+    check(app.S["op"] is None, "pending op dropped")
+    check(op.closed, "pending op closed")
+    strings, _ = render_strings()
+    check(app.LOCAL_URL not in strings, "URL not shown after close")
+    app.press_a()
+    check(count("portal") == 2, "no portal request without a listener")
+
+
+def case_link_down_drops_op():
+    up()
+    app.press_a()
+    op = app.S["op"]
+    link(znet.PHASE_DOWN)
+    check(op.closed, "link loss closes the pending op")
+    check(app.S["op"] is None, "no op kept after link loss")
 
 
 def case_portal_refused():
@@ -443,9 +546,14 @@ CASES = [
     ("refused_empty_key", case_refused_empty_key),
     ("stop_processes", case_stop_processes),
     ("release_failure", case_release_failure),
+    ("release_retry", case_release_retry),
     ("busy_claim", case_busy_claim),
     ("port_busy", case_port_busy),
+    ("watch_refused", case_watch_refused),
+    ("timer_refused", case_timer_refused),
     ("link_loss_restores", case_link_loss_restores),
+    ("listener_closed", case_listener_closed),
+    ("link_down_drops_op", case_link_down_drops_op),
     ("portal_refused", case_portal_refused),
     ("portal_result_failure", case_portal_result_failure),
     ("render_without_shell", case_render_without_shell),

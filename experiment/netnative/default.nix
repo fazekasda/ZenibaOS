@@ -3529,12 +3529,13 @@ PYDUP
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
       for c in open_portal_on portal_disabled toggle_portal protected_key \
-        refused_empty_key stop_processes release_failure busy_claim port_busy \
-        link_loss_restores portal_refused portal_result_failure render_without_shell; do
+        refused_empty_key stop_processes release_failure release_retry busy_claim \
+        port_busy watch_refused timer_refused link_loss_restores listener_closed \
+        link_down_drops_op portal_refused portal_result_failure render_without_shell; do
         grep -qx "case_$c: ok" test-log
       done
       grep -qx 'ok   unix port built' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 9
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 15
       test "$(tail -n 1 test-log)" = "walkup host tests: ok"
     '';
     installPhase = ''

@@ -4,9 +4,18 @@
 # (open unless KEY is a string), and once the access point is up binds plain
 # HTTP port 80, enables the local portal when PORTAL is true and advertises
 # the page. The status screen shows the open or protected state, the direct
-# URL, the portal state and the control owner. Stop, from Processes, closes
-# the listener, cancels the timer, releases the claim so the saved network is
-# restored, and unwatches. Link loss closes the listener and the portal.
+# URL, the portal state and the control owner.
+#
+# Every teardown runs through unwind(): cancel the timer, close the listener
+# (which tears down the portal and the advertisement), unwatch, and release
+# the claim, which stops the hotspot and restores the saved network. A failed
+# release is retried once; a second failure keeps the claim recorded and asks
+# for the recovery reboot instead of reporting "released".
+#
+# Processes stop is not visible to apps: the shell's teardown does not call
+# stop() today. Wiring that call (or the native znr_owner_stopped() hook it
+# belongs beside) is the N80 gap recorded in examples/walkup/README.md. The
+# stop() function is the single cleanup path for when it is wired.
 #
 # The screen is drawn through an sh object the shell hands over with attach(sh)
 # (fill and text, as zeniba_shell.py provides them). Without attach nothing is
@@ -27,6 +36,7 @@ TICK_MS = 1000
 PATH = "/"
 SERVICE_NAME = "Tufty"
 LOCAL_URL = "http://192.168.4.1/"
+RECOVERY_NOTE = "Reboot needed: release failed"
 
 # Host errno numbers (Linux, as MicroPython reports them).
 EPERM = 1
@@ -49,6 +59,7 @@ DANGER = 0xFBAD
 
 S = {
     "radio": None,
+    "watching": False,
     "server": None,
     "timer": None,
     "op": None,
@@ -88,12 +99,18 @@ def start(ctx):
     try:
         radio.hotspot(SSID, key=KEY)
     except (OSError, ValueError):
-        release_claim()
-        S["phase"] = "failed"
-        S["note"] = "Hotspot refused"
+        finish("failed", "Hotspot refused")
         return
-    znet.watch(ready)
-    S["timer"] = z.after(TICK_MS, tick, TICK_MS)
+    try:
+        znet.watch(ready)
+    except OSError:
+        finish("failed", "Watch refused")
+        return
+    S["watching"] = True
+    try:
+        S["timer"] = z.after(TICK_MS, tick, TICK_MS)
+    except OSError:
+        finish("failed", "Timer refused")
 
 
 def ready(ctx, handle):
@@ -106,9 +123,7 @@ def ready(ctx, handle):
         elif kind == znet.REQUEST:
             handle_request(value)
         elif kind == znet.CLOSED and source is S["server"]:
-            S["server"] = None
-            S["op"] = None
-            S["portal"] = "off"
+            listener_lost("Listener closed")
 
 
 def on_ap_up():
@@ -117,8 +132,9 @@ def on_ap_up():
     try:
         srv = znet.http_listen(port=PORT, clients=CLIENTS)
     except OSError:
-        S["phase"] = "failed"
-        S["note"] = "Port 80 is busy"
+        # Design unwind rule: a failed setup releases the claim, which stops
+        # the access point, instead of leaving it up.
+        finish("failed", "Port 80 is busy")
         return
     S["server"] = srv
     S["phase"] = "up"
@@ -138,10 +154,30 @@ def on_ap_down():
     S["note"] = "Link lost"
 
 
+def listener_lost(note):
+    # The listener went away without a request from the app. The URL and the
+    # portal are no longer served, so the screen leaves "up".
+    drop_op()
+    S["server"] = None
+    S["portal"] = "off"
+    S["phase"] = "down"
+    S["note"] = note
+
+
+def drop_op():
+    op = S["op"]
+    S["op"] = None
+    if op is not None:
+        try:
+            op.close()
+        except OSError:
+            pass
+
+
 def close_server():
     srv = S["server"]
     S["server"] = None
-    S["op"] = None
+    drop_op()
     S["portal"] = "off"
     if srv is not None:
         try:
@@ -201,23 +237,36 @@ def poll_portal():
 
 
 def release_claim():
+    # The claim stays recorded until a release succeeds. One retry; a second
+    # failure is not reported as released: the app asks for the recovery
+    # reboot and keeps the claim recorded.
     radio = S["radio"]
-    S["radio"] = None
     if radio is None:
         return True
-    try:
-        radio.release()
-    except OSError:
-        S["owner"] = "release failed"
-        return False
-    S["owner"] = "saved network"
-    return True
+    for attempt in (1, 2):
+        try:
+            radio.release()
+        except OSError:
+            continue
+        S["radio"] = None
+        S["owner"] = "saved network"
+        return True
+    request_recovery()
+    return False
 
 
-def stop():
-    # Processes stop. Idempotent: a second stop finds nothing to do.
-    if S["phase"] == "released":
-        return
+def request_recovery():
+    # The binding exposes no reboot request to apps yet. The native service
+    # requests the reboot itself after a failed cleanup; where a request hook
+    # exists it is called here. See examples/walkup/README.md.
+    hook = getattr(znet, "request_reboot", None)
+    if hook is not None:
+        hook()
+
+
+def unwind():
+    # Every teardown path. Idempotent: a step that is already done does
+    # nothing. Returns False when the claim could not be released.
     if S["timer"] is not None:
         try:
             z.cancel(S["timer"])
@@ -225,14 +274,30 @@ def stop():
             pass
         S["timer"] = None
     close_server()
-    try:
-        znet.unwatch()
-    except OSError:
-        pass
-    ok = release_claim()
-    S["phase"] = "released"
-    S["note"] = "" if ok else "Cleanup failed"
+    if S["watching"]:
+        S["watching"] = False
+        try:
+            znet.unwatch()
+        except OSError:
+            pass
+    return release_claim()
+
+
+def finish(phase, note):
+    ok = unwind()
+    if not ok:
+        phase, note = "reboot", RECOVERY_NOTE
+    S["phase"] = phase
+    S["note"] = note
     draw()
+
+
+def stop():
+    # Processes stop (see the module comment on the wiring gap). A second
+    # stop after a clean release does nothing.
+    if S["phase"] == "released":
+        return
+    finish("released", "")
 
 
 def handle_request(req):
