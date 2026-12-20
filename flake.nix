@@ -467,6 +467,10 @@
           # Task N73. The live WebSocket example app over the real HTTP server and
           # WebSocket bindings with scripted wire peers.
           netnative-live-example-tests = netnative.liveExampleTests;
+          # Task N79. The walk-up example app on a plain unix port, and the
+          # walk-up status screens rendered from it with their committed previews.
+          netnative-walkup-tests = netnative.walkupTests;
+          netnative-walkup-preview = netnative.walkupPreview;
           netnative-http-client-tests = netnative.httpClientTests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).

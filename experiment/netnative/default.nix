@@ -3501,6 +3501,82 @@ PYDUP
     '';
   };
 
+  # N79: the walk-up example app on a plain unix port (variant zeniba-walkup,
+  # ASan and UBSan). examples/walkup/main.py runs against stub znet, _zeniba
+  # and display seams; the cases cover claim, hotspot, listener, portal enable
+  # and disable, link loss, listener close, stop() called directly (the Processes
+  # call site is not wired; see examples/walkup/README.md), release retry and
+  # reboot-needed, refusals with unwind, and stale events after a teardown.
+  # Each mutant of the app must fail its named case.
+  walkupTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-walkup-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./examples/walkup
+        ./test/native/walkup
+      ];
+    };
+    nativeBuildInputs = [
+      pkgs.python3
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/walkup/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/walkup" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in open_portal_on portal_disabled toggle_portal protected_key \
+        refused_empty_key stop_processes release_failure release_retry busy_claim \
+        port_busy watch_refused timer_refused link_loss_restores listener_closed \
+        link_down_drops_op stale_link_up_after_port_busy stale_link_down_after_reboot \
+        stale_link_up_after_reboot portal_refused portal_result_failure \
+        render_without_shell; do
+        grep -qx "case_$c: ok" test-log
+      done
+      grep -qx 'ok   unix port built' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 16
+      test "$(tail -n 1 test-log)" = "walkup host tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
+  # N79: the walk-up status screens, rendered from examples/walkup/main.py
+  # through the recording sh of walkup-preview/render.py. Every state must fit
+  # the 160 by 120 panel, and the committed previews must match byte for byte.
+  walkupPreview = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-walkup-preview";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./examples/walkup
+        ./walkup-preview
+      ];
+    };
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    dontBuild = true;
+    dontStrip = true;
+    doCheck = true;
+    checkPhase = ''
+      python3 -I "$src/experiment/netnative/walkup-preview/render.py" "$src" "$TMPDIR/previews" \
+        | tee render-log
+      grep -qx 'walkup previews: 10 states' render-log
+      diff -r "$src/experiment/netnative/walkup-preview/previews" "$TMPDIR/previews"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp -r "$TMPDIR/previews" "$out/"
+    '';
+  };
+
   # N73: test/native/live on its own unix port. The live WebSocket example
   # app in examples/live over the real N68 HTTP server and N72 WebSocket
   # bindings, the N65 to N71 Rust rules and the shared N72 scripted TCP
@@ -4107,6 +4183,8 @@ in
     guestResolverTests
     examplesTests
     liveExampleTests
+    walkupTests
+    walkupPreview
     httpClientTests
     multicastTests
     mdnsPublishTests
