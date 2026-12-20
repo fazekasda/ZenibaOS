@@ -71,9 +71,10 @@ listed with its file, so the gap can be closed one link at a time.
    [`firmware/runtime/zeniba_runtime.c`](../../../../../firmware/runtime/zeniba_runtime.c)
    calls `zo_stop_slot()` and no binding's owner-stop hook. The N45 patch
    ([`patches/n45-runtime-service.patch`](../../../patches/n45-runtime-service.patch))
-   adds `znlg_owner_stopped()` after `teardown()` for every Stop. That reaches
-   only the legacy facade (N41), not the radio. No production code calls the
-   radio's `znr_owner_stopped()`.
+   adds `znlg_owner_stopped()` after `teardown()` for every Stop, and on the Launch
+   path when a launch tears down an earlier generation of the slot
+   (`previous_generation != 0`). Both calls reach only the legacy facade (N41),
+   not the radio. No production code calls the radio's `znr_owner_stopped()`.
 3. The shell does call an owner-stop hook when an instance ends:
    `ended()` in [`experiment/launcher/zeniba_shell.py`](../../../../launcher/zeniba_shell.py)
    calls `svc.instance_stopped(slot, gen)`. That is

@@ -170,16 +170,20 @@ def case_crash_takes_the_stop_path():
 
 
 def case_protected_stop_rejoins():
-    # A protected hotspot stopped by its owner rejoins like an open one. No key
-    # check: the link snapshot has no key field, so a key leak cannot show there.
-    # The release-without-rejoin mutant of run.sh is also caught here, after the
-    # walk-up case; this case has no mutant of its own.
+    # A protected hotspot stopped by its owner rejoins like an open one. The key
+    # must not reach any snapshot: info(), zt.published() and capabilities() are
+    # checked for it, so a key field added later would fail here. Today the link
+    # snapshot has no key field, so this assertion passes by construction. The
+    # release-without-rejoin mutant of run.sh would also be caught here, but the
+    # runner stops at the first failing case, so the walk-up case catches it.
     clean()
     zt.set(CLIENTS, 1)
     o = Owner(FG)
     up_hotspot(o, True, SECRET)
     zt.stop(FG, 1)
     eq(acts()[-1], "start_station", "protected stop rejoins")
+    blob = repr(info()) + repr(zt.published()) + repr(znet.capabilities())
+    check(SECRET not in blob, "key in snapshots after the stop")
 
 
 def case_stale_generation_stop_ignored():
@@ -271,7 +275,8 @@ def case_failed_cleanup_on_stop_reboots():
 def case_usb_handoff_offline():
     # MODEL: the N52 documented sequence for USB handoff (owner stop, then forced
     # stop with the shutdown cause). No production path calls znr_force_stop(),
-    # so this checks the binding, not a device handoff. A rejoin that the release would start is redirected to offline.
+    # so this checks the binding, not a device handoff. A rejoin that the release
+    # would start is redirected to offline.
     clean()
     zt.set(CLIENTS, 2)
     o = Owner(FG)
