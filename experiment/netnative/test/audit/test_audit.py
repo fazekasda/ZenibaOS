@@ -9,8 +9,10 @@ budget check and the N46 frozen-module, native-builtin, dependency input
 set and pin extraction, all-attribute diff exact allow-list, layout and
 V1-digest checks, each on a passing case and on a case one step past its
 limit, including the real ELF + input-manifest pin extraction path, the
-content-pinned source and exact-reference derivation allow-list, and the
-every-attribute exact multiset diff with store-path hash normalization.
+content-pinned source and exact-reference derivation allow-list, the
+every-attribute exact multiset diff with store-path hash normalization, and
+the N81 full-image checks: the 320 KiB reserve boundary, map-based static SRAM,
+undefined and linked feature symbols, replacement glue, and the pinned values.
 
   python3 -I test_audit.py --audit PATH
 
@@ -53,8 +55,13 @@ def elf32(sections, symbols):
         names[n] = len(shstr)
         shstr += n.encode() + b"\0"
     strtab, syms = b"\0", b"\0" * 16
-    for n, v, size in symbols:
-        syms += struct.pack("<IIIBBH", len(strtab), v, size, 0x11, 0, 1)
+    for item in symbols:
+        # (name, value, size) defines a global object in section 1; a fourth
+        # and fifth item give the section index and the st_info byte.
+        n, v, size = item[:3]
+        shndx = item[3] if len(item) > 3 else 1
+        info = item[4] if len(item) > 4 else 0x11
+        syms += struct.pack("<IIIBBH", len(strtab), v, size, info, 0, shndx)
         strtab += n.encode() + b"\0"
     body, headers = b"", []
     off0 = 52
@@ -231,6 +238,112 @@ def pin_elf(root, mbed="3.6.6", sdk="2.3.0",
     ], []))
     return p
 
+
+def full_tests(m, tmp):
+    """N81: the full-image checks on their pure inputs, each on a passing
+    case and on a mutant that must fail. The real images are audited by the
+    tufty2350-netnative-full check."""
+    import types
+
+    # Reserve boundary: one byte below, exactly at, and one byte above.
+    fl = m.FREE_MIN_NETNATIVE
+    check(m.reserve_verdict(fl - 1, fl) == "below" and m.reserve_verdict(fl, fl) == "at"
+          and m.reserve_verdict(fl + 1, fl) == "above",
+          "reserve_verdict puts 320 KiB - 1, 320 KiB and 320 KiB + 1 below, at and above")
+    check(m.reserve_verdict(338316, fl) == "above" and m.reserve_verdict(186500, fl) == "below",
+          "the N45 image (338316) is above the reserve and the full image (186500) below it")
+
+    # Map parsing: inline and name-on-its-own-line entries, other sections ignored.
+    map_text = (
+        " .text          0x10000000      0x40 a.c.o\n"
+        " .bss           0x20000100      0x100 build/znet_ws.c.o\n"
+        " .data\n"
+        "                0x20000400       0x40 build/znet_discovery.c.o\n"
+        " .bss\n"
+        "                0x20000500        0x8 build/mdns_browse.c.o\n"
+        " .rodata        0x10000100       0x99 z.c.o\n")
+    rows = m.map_input_sections(map_text)
+    check(rows == [(".bss", 0x100, "build/znet_ws.c.o"), (".data", 0x40, "build/znet_discovery.c.o"),
+                   (".bss", 8, "build/mdns_browse.c.o")],
+          "map_input_sections reads inline and wrapped .bss/.data rows and skips other sections (%r)" % rows)
+    check(m.object_static(rows, ("znet_ws.c.o",)) == 0x100
+          and m.object_static(rows, m.FULL_DISCOVERY_OBJECTS) == 0x48,
+          "object_static sums the named objects by file name")
+
+    # Feature symbols read from the ELF: data by address, code not counted.
+    base = sample_elf()
+    # A .text section with a FUNC symbol of the same prefix (info 0x12, GLOBAL
+    # FUNC, section 1) and a data symbol in .bss: only the data counts.
+    lenient = m.Elf(elf32([(".text", 1, 0x10001000, b"\0" * 0x100),
+                           (".data", 1, 0x20000100, b"\0" * 64), (".bss", 8, BSS, 0x3000)],
+                          [("_ZN8zenibaos3net3ffi2ws2WSxx", BSS + 0x20, 100),
+                           ("_ZN8zenibaos3net3ffi2ws4codeE", 0x10001000, 50, 1, 0x12)]))
+    check(m.symbol_static(lenient, "_ZN8zenibaos3net3ffi2ws") == 100,
+          "symbol_static counts the .bss data symbol (100) and not the .text function (50)")
+    check(m.symbol_static(m.Elf(base), "memp_memory_TCP") == 515 and m.symbol_static(m.Elf(base), "nothere_") == 0,
+          "symbol_static counts a pool array in .bss (515 bytes) and is 0 for an absent prefix")
+
+    # Undefined symbols: a strong undefined name fails, a weak one does not.
+    undef = m.Elf(elf32([(".rodata", 1, RODATA, b"\0" * 8)],
+                        [("zn_missing", 0, 0, 0, 0x12), ("zn_weak", 0, 0, 0, 0x22)]))
+    check(undef.undefined == {"zn_missing"}, "Elf names strong undefined symbols and skips weak ones (%r)"
+          % undef.undefined)
+    check(not m.Elf(base).undefined, "a linked sample ELF has no undefined symbol")
+
+    # Feature symbols, absent entry points, undefined names, glue and frozen set.
+    def fake(names, undefined=()):
+        return types.SimpleNamespace(symbols={n: (0x20000000, 0) for n in names}, undefined=set(undefined))
+
+    feats = [s for _, s in m.FULL_FEATURE_SYMBOLS]
+    frozen = ["main.py", "zeniba_shell.py", "zeniba_netsvc.py"]
+    good = m.full_feature_checks(fake(feats), frozen, list(frozen))
+    check(not failing(good), "full_feature_checks passes the linked features (%r)" % failing(good))
+    check(failing(m.full_feature_checks(fake(feats[1:]), frozen, list(frozen))) == [
+          "full: HTTP server reply is linked"],
+          "full_feature_checks fails when a feature symbol is not linked")
+    check(failing(m.full_feature_checks(fake(feats + ["znr_bind"]), frozen, list(frozen))) == [
+          "full: no radio, AP or portal DNS entry point is linked"],
+          "full_feature_checks fails when the radio binding entry point is linked")
+    check(failing(m.full_feature_checks(fake(feats + ["zn_portal_dns_init"]), frozen, list(frozen))) == [
+          "full: no radio, AP or portal DNS entry point is linked"],
+          "full_feature_checks fails when the portal DNS responder is linked")
+    check(failing(m.full_feature_checks(fake(feats, ["zn_missing"]), frozen, list(frozen))) == [
+          "full: no strong undefined symbol in the ELF"],
+          "full_feature_checks fails on a strong undefined symbol")
+    glue = frozen + ["zeniba_ws.py"]
+    check(failing(m.full_feature_checks(fake(feats), glue, list(frozen))) == [
+          "full: no replacement Python glue is frozen for these features",
+          "full: the frozen modules are the N45 set, unchanged"],
+          "full_feature_checks fails on a frozen WebSocket glue module (mutant)")
+    check(failing(m.full_feature_checks(fake(feats), frozen + ["zeniba_mdns_shim.py"], list(frozen))) == [
+          "full: no replacement Python glue is frozen for these features",
+          "full: the frozen modules are the N45 set, unchanged"],
+          "full_feature_checks fails on a frozen mDNS glue module (mutant)")
+    check(not any(m.FULL_GLUE_RE.search(x) for x in ["zeniba_shell.py", "zeniba_netsvc.py", "zeniba_wifi_page.py"]),
+          "a frozen module outside the feature names does not count as glue (negative control)")
+
+    # Pinned measurements and the reserve verdict.
+    pins = dict(m.FULL_PINS)
+    check(not failing(m.full_pin_checks(pins)), "full_pin_checks passes the pinned measurements")
+    for name in m.FULL_PINS:
+        bad = dict(pins, **{name: pins[name] + 1})
+        check(failing(m.full_pin_checks(bad)) and failing(m.full_pin_checks(bad))[0].startswith(
+              "full: %s is the pinned" % name),
+              "full_pin_checks fails when %s grows by one byte (mutant)" % name)
+    at_floor = dict(pins, free=fl)
+    check("full: the free space against the 320 KiB reserve is the pinned verdict "
+          "(a known gap: the image is not promotable at this reserve)" in failing(m.full_pin_checks(at_floor)),
+          "full_pin_checks fails when the free space sits exactly at the reserve (mutant)")
+    above = dict(pins, free=fl + 1)
+    check(len(failing(m.full_pin_checks(above))) >= 2,
+          "full_pin_checks fails one byte above the reserve, with the pin and the verdict (mutant)")
+
+    # Free space is not checked by budget_checks when the floor is None (full image).
+    lw, tls = {"MEM_SIZE": 8000, "MEM_ALIGNMENT": 4, "MEMP_NUM_TCP_SEG": 32, "MEMP_NUM_UDP_PCB": 5}, \
+        {"MBEDTLS_SSL_IN_CONTENT_LEN": 16384, "MBEDTLS_SSL_OUT_CONTENT_LEN": 4096}
+    labels = [l for _, l, _ in m.budget_checks("t", m.elf_facts(m.Elf(base)), lw, tls, 1, None)]
+    check(not any("keeps at least" in l for l in labels),
+          "budget_checks skips the floor check when given no floor (full image)")
 
 def failing(results):
     return [label for ok, label, _ in results if not ok]
@@ -870,6 +983,8 @@ def main():
           "budget_lines states the net flash cost versus V1")
     check("SRAM GC heap delta: +0 bytes" in text and "frozen module delta: +0 modules" in text,
           "budget_lines states the GC heap and frozen module deltas")
+
+    full_tests(m, tmp)
 
     if failures:
         print("%d check(s) failed" % len(failures), file=sys.stderr)

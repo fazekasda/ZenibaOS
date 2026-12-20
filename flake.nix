@@ -239,6 +239,9 @@
         # Task N03. The V1 candidate under the netnative name; the default
         # package and the V1 image are unchanged.
         tufty2350-netnative = project.${system}.netnative.image;
+        # Task N81. The native image with every feature enabled together; the
+        # N45 image above and the V1 candidate are unchanged.
+        tufty2350-netnative-full = project.${system}.netnative.fullImage;
         # Every UI01 screen as a PNG, from the draw calls. Not a check.
         ui-preview = project.${system}.candidate.preview;
         # The SET02 keyboard's frames as PNG files. Not a check.
@@ -320,6 +323,9 @@
           # check. The image audit is named tufty2350* so CI routes it with
           # the other image audits; the ABI check is a host check.
           tufty2350-netnative = netnative.check;
+          # Task N81. The full-feature image audit: its unit tests, the full checks
+          # and two real-artifact mutants (N45 in its place, 1 KiB more WS SRAM).
+          tufty2350-netnative-full = netnative.fullCheck;
           netnative-abi = netnative.abiCheck;
           # Task N04c. The net_native crate and the C/Rust ABI layout.
           netnative-crate = netnative.crateCheck;
