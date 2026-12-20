@@ -24,7 +24,7 @@
 #include "zeniba_ops.h"
 #include "znet_http_server.h"
 
-#define MP_MAX 12u
+#define MP_MAX 36u
 #define MP_RX 8192u
 #define MP_TX 32768u
 #define ML_MAX 128u

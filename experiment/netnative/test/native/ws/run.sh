@@ -76,6 +76,12 @@ mutants=(
   'znet_ws.c|append_reentry|s/            valid = same_epoch;/            valid = true;/'
   # A full queue or payload pool aborts the peer instead of backpressuring.
   'znet_ws.c|read_backpressure|s/    if \(\(uint32_t\)q->count \+ q->reserved >= ZNWS_EVENTS_MAX \|\|\n        !payload_can_alloc_locked\(ZNWS_MESSAGE_MAX\)\) \{/    if (false \&\& ((uint32_t)q->count + q->reserved >= ZNWS_EVENTS_MAX ||\n        !payload_can_alloc_locked(ZNWS_MESSAGE_MAX))) {/'
+  # A blocked 101 flush never reaches the WS deadline check.
+  'znet_http_server.c|blocked_101_stall_and_close|s/    int32_t deadline = znws_check_locked\(service, pslot, pgen, now\);\n    if \(deadline != 0\) \{/    int32_t deadline = znws_check_locked(service, pslot, pgen, now);\n    if (false \&\& deadline != 0) {/'
+  # WS capacity is not checked before the 101 commits.
+  'znet_ws.c|upgrade_capacity_refusal|s/    int32_t cap = open_capacity_locked\(key\.peer_slot, key\.server_slot, key\.owner_slot\);\n    if \(cap != 0\) \{/    int32_t cap = open_capacity_locked(key.peer_slot, key.server_slot, key.owner_slot);\n    if (false \&\& cap != 0) {/'
+  # Upgrade admission ignores a full payload pool.
+  'znet_ws.c|upgrade_capacity_refusal|s/    if \(!payload_can_alloc_locked\(ZNWS_MESSAGE_MAX\)\) \{\n        return ZNWS_E_FULL;\n    \}/    if (false \&\& !payload_can_alloc_locked(ZNWS_MESSAGE_MAX)) {\n        return ZNWS_E_FULL;\n    }/'
 )
 
 mkdir -p "$work"

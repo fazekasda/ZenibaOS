@@ -3057,6 +3057,7 @@ PYDUP
         four_peers_echo slow_reader_isolation fragmented_utf8_and_invalid \
         unmasked_frame_closes_1002 ping_pong_native close_handshake_and_deadline \
         failed_upgrades stale_sends server_close_closed_events peer_finaliser \
+        blocked_101_stall_and_close upgrade_capacity_refusal close_both_orders \
         orphan_listener_fallback; do
         grep -qx "case_$c: ok" test-log
       done
@@ -3064,7 +3065,7 @@ PYDUP
       grep -qx 'ok   modznet.c compiles with ZNET_WITH_HTTP, ZNET_WITH_HTTP_SERVER and ZNET_WITH_WS' test-log
       grep -qx 'ok   no outbound WebSocket client' test-log
       grep -qx 'ws: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 24
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 27
       test "$(tail -n 1 test-log)" = "ws server host tests: ok"
     '';
     installPhase = ''

@@ -547,14 +547,18 @@ typedef enum {
 // Sends one retained chunk of p->tx. Called only from znht_step(); the port
 // lock is dropped around tr->send so a transport callback can re-enter guest
 // code safely. The per-peer tx_epoch/in-flight marker detects a concurrent
-// append or abort, and took is never subtracted past tx_len.
-static tx_result_t peer_tx_flush(uint8_t pslot, uint32_t pgen) {
+// append or abort, and took is never subtracted past tx_len. Sets *blocked
+// when the transport accepted nothing (WOULD_BLOCK or 0).
+static tx_result_t peer_tx_flush(uint8_t pslot, uint32_t pgen, bool *blocked) {
     uint8_t buf[ZNHT_READ_STEP];
     uint32_t snapshot_len;
     uint32_t epoch;
     uint32_t conn;
     const znht_transport_t *tr;
     void *ctx;
+    if (blocked != NULL) {
+        *blocked = false;
+    }
     uint32_t s = lock_state();
     peer_t *p = peer_by_token_locked(pslot, pgen);
     if (p == NULL || !p->used) {
@@ -599,6 +603,9 @@ static tx_result_t peer_tx_flush(uint8_t pslot, uint32_t pgen) {
     p->tx_inflight = false;
     p->io_inflight = false;
     if (n == ZNHT_T_WOULD_BLOCK || n == 0) {
+        if (blocked != NULL) {
+            *blocked = true;
+        }
         unlock_state(s);
         return p->close_requested ? TX_GONE : TX_PENDING;
     }
@@ -2083,6 +2090,30 @@ static void ws_peer_turn(uint8_t pslot, uint32_t pgen, uint32_t now) {
     }
     unlock_state(s);
 }
+
+// Runs the WS deadline check while the 101 response is still in p->tx, and
+// records a blocked flush as a stalled send (or clears the stall clock when
+// some bytes moved). Without this, a peer that stops reading before the 101
+// drains would never hit ZNWS_STALL_MS or its close deadline.
+static void ws_peer_flush_turn(uint8_t pslot, uint32_t pgen, uint32_t now, uint32_t service,
+    uint32_t before, bool blocked) {
+    uint32_t s = lock_state();
+    peer_t *p = peer_by_token_locked(pslot, pgen);
+    if (p == NULL || !p->used || p->close_requested || !p->ws) {
+        unlock_state(s);
+        return;
+    }
+    if (p->tx_len < before) {
+        znws_note_progress_locked(service, pslot, pgen);
+    } else if (blocked) {
+        znws_note_blocked_locked(service, pslot, pgen, now);
+    }
+    int32_t deadline = znws_check_locked(service, pslot, pgen, now);
+    if (deadline != 0) {
+        peer_request_abort_locked(p);
+    }
+    unlock_state(s);
+}
 #endif
 
 static void process_peer(uint8_t pslot, uint32_t pgen, uint32_t now) {
@@ -2097,9 +2128,27 @@ static void process_peer(uint8_t pslot, uint32_t pgen, uint32_t now) {
         return;
     }
     if (p->tx_len > 0) {
+        bool ws_pending = false;
+        uint32_t service = 0;
+        uint32_t before = p->tx_len;
+#ifdef ZNET_WITH_WS
+        ws_pending = p->ws;
+        service = p->service;
+#endif
         unlock_state(s);
-        tx_result_t tr = peer_tx_flush(pslot, pgen);
+        bool blocked = false;
+        tx_result_t tr = peer_tx_flush(pslot, pgen, &blocked);
         if (tr != TX_EMPTY) {
+#ifdef ZNET_WITH_WS
+            if (ws_pending) {
+                ws_peer_flush_turn(pslot, pgen, now, service, before, blocked);
+            }
+#else
+            (void)ws_pending;
+            (void)service;
+            (void)before;
+            (void)blocked;
+#endif
             return;
         }
         s = lock_state();
@@ -2108,6 +2157,12 @@ static void process_peer(uint8_t pslot, uint32_t pgen, uint32_t now) {
             unlock_state(s);
             return;
         }
+#ifdef ZNET_WITH_WS
+        if (p->ws) {
+            // The 101 drained: bytes were accepted, so clear the stall clock.
+            znws_note_progress_locked(service, pslot, pgen);
+        }
+#endif
     }
     if (p->finish_after_tx && p->tx_len == 0) {
         peer_request_abort_locked(p);
@@ -2320,7 +2375,7 @@ done_locked:
         signal_owner(wake.slot, wake.generation);
     }
     if (try_flush) {
-        (void)peer_tx_flush(pslot, pgen);
+        (void)peer_tx_flush(pslot, pgen, NULL);
     }
 }
 

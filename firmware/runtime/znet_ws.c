@@ -34,6 +34,7 @@ typedef struct {
     uint32_t consumed, event, len, flags;
 } znws_zstep_t;
 
+int32_t znx_ws_slot_free(uint32_t slot);
 int32_t znx_ws_open(uint32_t service, uint32_t slot, uint32_t generation, uint32_t close_ms,
     uint32_t stall_ms);
 int32_t znx_ws_invalidate(uint32_t service, uint32_t slot, uint32_t generation);
@@ -49,6 +50,7 @@ int32_t znx_ws_chunk(uint32_t service, uint32_t slot, uint32_t generation, uint8
     uint32_t *out_len);
 int32_t znx_ws_advance(uint32_t service, uint32_t slot, uint32_t generation, uint32_t took,
     uint32_t now, uint32_t *flags);
+int32_t znx_ws_progress(uint32_t service, uint32_t slot, uint32_t generation);
 int32_t znx_ws_blocked(uint32_t service, uint32_t slot, uint32_t generation, uint32_t now);
 int32_t znx_ws_check(uint32_t service, uint32_t slot, uint32_t generation, uint32_t now);
 int32_t znx_ws_upgrade_check(uint32_t service, uint32_t slot, uint32_t generation, uint32_t sequence,
@@ -189,6 +191,12 @@ static uint32_t next_seq_locked(void) {
         ws_seq = 1;
     }
     return ws_seq;
+}
+
+// Wrap-safe ordering of uint32 event sequence numbers: a precedes b when the
+// signed difference is negative. Used by both delivery and requeue.
+static bool ws_seq_before_locked(uint32_t a, uint32_t b) {
+    return (int32_t)(a - b) < 0;
 }
 
 void znws_deliver_signals(void) {
@@ -398,15 +406,14 @@ static bool queue_writable_locked(ws_peer_state_t *st) {
     return true;
 }
 
-int32_t znws_open_locked(uint32_t service, uint8_t slot, uint32_t generation,
-    uint8_t owner_slot, uint32_t owner_generation, uint8_t server_slot,
-    uint32_t server_generation, const uint8_t *protocol, uint32_t protocol_len,
-    mp_obj_t obj) {
+// One open needs a free peer slot, one reserved closed-ring entry for its
+// future CLOSED event and room in the shared payload pool for a full message.
+// Checked before the 101 commits so capacity refusal can still send HTTP 503.
+static int32_t open_capacity_locked(uint8_t slot, uint8_t server_slot, uint8_t owner_slot) {
     if (slot >= ZNHT_MAX_PEERS || server_slot >= ZNHT_MAX_SERVERS || owner_slot >= ZO_SLOTS) {
         return ZNWS_E_INVAL;
     }
-    ws_peer_state_t *st = &ws_peers[slot];
-    if (st->active) {
+    if (ws_peers[slot].active) {
         return ZNWS_E_STATE;
     }
     ws_closed_queue_t *cq = &ws_closed_q[owner_slot];
@@ -416,6 +423,25 @@ int32_t znws_open_locked(uint32_t service, uint8_t slot, uint32_t generation,
         ZNWS_CLOSED_MAX) {
         return ZNWS_E_FULL;
     }
+    if (!payload_can_alloc_locked(ZNWS_MESSAGE_MAX)) {
+        return ZNWS_E_FULL;
+    }
+    int32_t frc = znx_ws_slot_free(slot);
+    if (frc != 0) {
+        return frc;
+    }
+    return 0;
+}
+
+int32_t znws_open_locked(uint32_t service, uint8_t slot, uint32_t generation,
+    uint8_t owner_slot, uint32_t owner_generation, uint8_t server_slot,
+    uint32_t server_generation, const uint8_t *protocol, uint32_t protocol_len,
+    mp_obj_t obj) {
+    int32_t cap = open_capacity_locked(slot, server_slot, owner_slot);
+    if (cap != 0) {
+        return cap;
+    }
+    ws_peer_state_t *st = &ws_peers[slot];
     int32_t rc = znx_ws_open(service, slot, generation, ZNWS_CLOSE_MS, ZNWS_STALL_MS);
     if (rc != 0) {
         return rc;
@@ -507,15 +533,25 @@ void znws_note_blocked_locked(uint32_t service, uint8_t slot, uint32_t generatio
     (void)znx_ws_blocked(service, slot, generation, now);
 }
 
+void znws_note_progress_locked(uint32_t service, uint8_t slot, uint32_t generation) {
+    if (peer_state_locked(service, slot, generation) == NULL) {
+        return;
+    }
+    (void)znx_ws_progress(service, slot, generation);
+}
+
 int32_t znws_read_locked(uint32_t service, uint8_t slot, uint32_t generation, uint32_t now,
     const uint8_t *input, uint32_t in_len, uint32_t *consumed) {
     ws_peer_state_t *st = peer_state_locked(service, slot, generation);
     if (st == NULL) {
         return ZNWS_E_STALE;
     }
-    // Backpressure: while no queue slot or no payload run for a full message
-    // is free, consume nothing and leave the bytes for a later turn. The
-    // transport keeps reading only once this peer's inbound bytes drain.
+    // Backpressure: consume no input unless one data queue slot is free and
+    // the payload pool can allocate a full ZNWS_MESSAGE_MAX run (32 contiguous
+    // 64-byte blocks). This is conservative: a small text event, ping or
+    // close frame is also backpressured while fragmented free space leaves up
+    // to 2047 bytes free but no full-message run. The transport keeps reading
+    // only once this peer's inbound bytes drain.
     ws_queue_t *q = &ws_queues[st->owner_slot];
     if ((uint32_t)q->count + q->reserved >= ZNWS_EVENTS_MAX ||
         !payload_can_alloc_locked(ZNWS_MESSAGE_MAX)) {
@@ -674,7 +710,7 @@ static bool ws_pop_event_locked(uint8_t slot, uint32_t generation, ws_event_t *o
         ws_peer_state_t *st = &ws_peers[i];
         if (st->active && st->owner_slot == slot && st->owner_generation == generation &&
             st->writable_pending && st->obj != MP_OBJ_NULL) {
-            if (wst == NULL || st->writable_seq < wseq) {
+            if (wst == NULL || ws_seq_before_locked(st->writable_seq, wseq)) {
                 wst = st;
                 wseq = st->writable_seq;
             }
@@ -686,11 +722,12 @@ static bool ws_pop_event_locked(uint8_t slot, uint32_t generation, ws_event_t *o
         pick = 0;
         min_seq = q->items[q->head].seq;
     }
-    if (cq->count > 0 && (pick < 0 || cq->items[cq->head].seq < min_seq)) {
+    if (cq->count > 0 &&
+        (pick < 0 || ws_seq_before_locked(cq->items[cq->head].seq, min_seq))) {
         pick = 1;
         min_seq = cq->items[cq->head].seq;
     }
-    if (wst != NULL && (pick < 0 || wseq < min_seq)) {
+    if (wst != NULL && (pick < 0 || ws_seq_before_locked(wseq, min_seq))) {
         pick = 2;
     }
     if (pick == 0) {
@@ -886,7 +923,7 @@ mp_obj_t znws_append_events(uint8_t slot, uint32_t generation, mp_obj_t list, ui
                         if (!st->writable_pending) {
                             st->writable_pending = true;
                             st->writable_seq = d->ev.seq;
-                        } else if ((int32_t)(d->ev.seq - st->writable_seq) < 0) {
+                        } else if (ws_seq_before_locked(d->ev.seq, st->writable_seq)) {
                             st->writable_seq = d->ev.seq;
                         }
                         if (root != MP_OBJ_NULL) {
@@ -1191,6 +1228,10 @@ static MP_DEFINE_CONST_FUN_OBJ_1(peer_del_obj, peer_del);
 
 // ---- Request.upgrade_websocket -------------------------------------------
 
+// Bodyless capacity refusal queued before any WebSocket state or 101 exists.
+static const char znws_busy_reply[] =
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 static mp_obj_t znws_request_upgrade(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     enum { ARG_path, ARG_origin, ARG_protocols, ARG_hosts };
     static const mp_arg_t allowed[] = {
@@ -1271,6 +1312,18 @@ static mp_obj_t znws_request_upgrade(size_t n_args, const mp_obj_t *pos_args, mp
     if (plen > sizeof(peer->protocol) || plen > 255) {
         unlock_state(s);
         mp_raise_OSError(MP_EIO);
+    }
+    int32_t cap = open_capacity_locked(key.peer_slot, key.server_slot, key.owner_slot);
+    if (cap != 0) {
+        // Capacity refusal before the 101 commits: queue 503 with a close, make
+        // the Request stale and raise the documented errno.
+        bool committed = znht_ws_request_commit_locked(request,
+            (const uint8_t *)znws_busy_reply, (uint32_t)(sizeof(znws_busy_reply) - 1), false);
+        unlock_state(s);
+        if (!committed) {
+            mp_raise_OSError(MP_EBADF);
+        }
+        mp_raise_OSError(MP_EAGAIN);
     }
     peer->service = key.service;
     peer->owner_generation = key.owner_generation;

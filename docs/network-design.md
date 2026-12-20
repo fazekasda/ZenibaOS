@@ -144,7 +144,7 @@ def ready(ctx, handle):
             server = None
 ```
 
-For a walk-up service, claim with `takeover=True`, start `radio.hotspot("Tufty")`, wait for AP ready, then bind port 80. Call `server.portal(path="/")` and optionally `server.advertise("Tufty", "_http._tcp")`. A portal exposes only the app's chosen local routes. For a live browser, call `req.upgrade_websocket()` on a dedicated route after checking the route and allowed origin. The returned peer produces text, binary, writable and closed events. Call `peer.send_text(text)` or `peer.send_bytes(data)` and handle backpressure per peer. The examples describe the happy path. Shipped examples must also handle rejection, partial progress, deadlines and teardown.
+For a walk-up service, claim with `takeover=True`, start `radio.hotspot("Tufty")`, wait for AP ready, then bind port 80. Call `server.portal(path="/")` and optionally `server.advertise("Tufty", "_http._tcp")`. A portal exposes only the app's chosen local routes. For a live browser, call `req.upgrade_websocket()` on a dedicated route after checking the route and allowed origin. The returned peer produces text, binary, writable and closed events. Call `peer.send_text(text)` or `peer.send_bytes(data)` and handle backpressure per peer; a capacity refusal queues HTTP 503 with Connection: close and raises OSError(EAGAIN), and `peer.close()` is idempotent while a close handshake is already in progress. The examples describe the happy path. Shipped examples must also handle rejection, partial progress, deadlines and teardown.
 
 ### Standard MicroPython calls
 

@@ -1163,6 +1163,185 @@ def case_peer_finaliser():
     advance(st["owner"], 2)
 
 
+def case_blocked_101_stall_and_close():
+    # A peer that stops reading before the 101 drains must still hit the stall
+    # deadline and the close deadline, with exactly one CLOSED event.
+    fresh()
+    st = make_owner()
+    start_server(st)
+    token = zt.connect(8080)
+    check(token != 0, "connect queued")
+    zt.pause(token, True)
+    zt.send(token, standard_head())
+    pump(st["owner"], token, 4)
+    guest = st["upgrades"][-1]
+    check(guest is not None, "upgrade returned a peer while 101 is blocked")
+    eq(zt.output(token), b"", "101 remains blocked in the peer buffer")
+    eq(zt.state(token), 2, "peer open before the stall deadline")
+    eq(guest.closed, False, "peer object live before the stall deadline")
+    closed_before = len(st["closed"])
+    advance(st["owner"], 1, STALL_MS - 1)
+    eq(zt.state(token), 2, "blocked 101 peer open just before STALL_MS")
+    advance(st["owner"], 1, 1)
+    eq(zt.state(token), 3, "blocked 101 peer disconnected at STALL_MS")
+    check(guest.closed, "blocked 101 peer object closed at STALL_MS")
+    closed = [e for e in st["closed"][closed_before:] if e.source is guest]
+    eq(len(closed), 1, "exactly one CLOSED event at STALL_MS")
+    eq(stats()[H_BAD], 0, "no service defects on blocked 101 stall")
+
+    fresh()
+    st = make_owner()
+    start_server(st)
+    token = zt.connect(8080)
+    check(token != 0, "second connect queued")
+    zt.pause(token, True)
+    zt.send(token, standard_head())
+    pump(st["owner"], token, 4)
+    guest = st["upgrades"][-1]
+    check(guest is not None, "second peer upgraded while 101 is blocked")
+    eq(zt.output(token), b"", "second 101 remains blocked")
+    st["owner"].run(lambda: guest.close())
+    closed_before = len(st["closed"])
+    advance(st["owner"], 1, CLOSE_MS - 1)
+    eq(zt.state(token), 2, "blocked 101 peer open just before close deadline")
+    advance(st["owner"], 1, 1)
+    eq(zt.state(token), 3, "blocked 101 peer disconnected at close deadline")
+    check(guest.closed, "blocked 101 peer object closed at close deadline")
+    closed = [e for e in st["closed"][closed_before:] if e.source is guest]
+    eq(len(closed), 1, "exactly one CLOSED event at close deadline")
+    eq(stats()[H_BAD], 0, "no service defects on blocked 101 close")
+    st["srv"].close()
+    advance(st["owner"], 2)
+
+
+def case_upgrade_capacity_refusal():
+    # Closed-ring saturation is refused before the 101 commits: HTTP 503 with
+    # Connection: close, Request stale, OSError(EAGAIN), no 101.
+    fresh()
+    owner = Owner(0, 1)
+    handle = owner.run(lambda: znet.watch(lambda ctx, h: None))
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
+    for cycle in range(32):
+        token = zt.connect(8080)
+        check(token != 0, "cycle %d connect" % cycle)
+        zt.send(token, standard_head())
+        for _ in range(3):
+            zt.step()
+        evs = owner.run(lambda: znet.events(handle, 1))
+        reqs = [e.value for e in evs if e.kind == znet.REQUEST]
+        check(len(reqs) == 1, "cycle %d REQUEST delivered alone" % cycle)
+        guest = owner.run(lambda req=reqs[0]: req.upgrade_websocket())
+        check(guest is not None, "cycle %d upgraded" % cycle)
+        zt.close_peer(token)
+        eq(zt.state(token), 4, "cycle %d transport closed by peer" % cycle)
+    token = zt.connect(8080)
+    check(token != 0, "refused connect queued")
+    zt.send(token, standard_head())
+    for _ in range(3):
+        zt.step()
+    evs = owner.run(lambda: znet.events(handle, 1))
+    reqs = [e.value for e in evs if e.kind == znet.REQUEST]
+    check(len(reqs) == 1, "33rd REQUEST delivered alone")
+    req = reqs[0]
+    raises_errno(EAGAIN, owner.run, lambda: req.upgrade_websocket())
+    out = b""
+    for _ in range(6):
+        zt.step()
+        out += zt.output(token)
+    eq(out, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"
+            b"Connection: close\r\n\r\n", "capacity refusal 503 reply")
+    eq(zt.state(token), 3, "connection closed after capacity refusal")
+    raises_errno(EBADF, owner.run, lambda: req.path)
+    events = drain_events(owner, handle, 8)
+    closed = [e for e in events if e.kind == znet.CLOSED]
+    eq(len(closed), 32, "all 32 CLOSED events retained")
+    eq(stats()[H_BAD], 0, "no service defects on closed-ring refusal")
+    owner.run(lambda: srv.close())
+    zt.step()
+
+    # A full payload pool also refuses an upgrade before committing.
+    fresh()
+    owner = Owner(0, 1)
+    handle = owner.run(lambda: znet.watch(lambda ctx, h: None))
+    srv = owner.run(lambda: znet.http_listen(port=8080, clients=4))
+    token = zt.connect(8080)
+    zt.send(token, standard_head())
+    for _ in range(3):
+        zt.step()
+    evs = owner.run(lambda: znet.events(handle, 8))
+    req = [e.value for e in evs if e.kind == znet.REQUEST][0]
+    guest = owner.run(lambda: req.upgrade_websocket())
+    check(guest is not None, "payload-fill peer upgraded")
+    for _ in range(4):
+        zt.step()
+    for i in range(4):
+        zt.send(token, client_frame(2, bytes([0x20 + i]) * 2048))
+        for _ in range(10):
+            zt.step()
+    eq(zt.state(token), 2, "payload-fill peer open")
+    token2 = zt.connect(8080)
+    zt.send(token2, standard_head())
+    for _ in range(3):
+        zt.step()
+    evs = owner.run(lambda: znet.events(handle, 1))
+    req2s = [e.value for e in evs if e.kind == znet.REQUEST]
+    check(len(req2s) == 1, "payload refusal REQUEST delivered alone")
+    req2 = req2s[0]
+    raises_errno(EAGAIN, owner.run, lambda: req2.upgrade_websocket())
+    out = b""
+    for _ in range(6):
+        zt.step()
+        out += zt.output(token2)
+    eq(out, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"
+            b"Connection: close\r\n\r\n", "payload pool refusal 503 reply")
+    eq(zt.state(token2), 3, "connection closed after payload refusal")
+    raises_errno(EBADF, owner.run, lambda: req2.path)
+    eq(stats()[H_BAD], 0, "no service defects on payload refusal")
+    owner.run(lambda: srv.close())
+    zt.step()
+
+
+def case_close_both_orders():
+    fresh()
+    st = make_owner()
+    start_server(st)
+    # Explicit close first, then a repeated close while closing, then remote.
+    p1, g1, rest = upgrade_peer(st)
+    eq(rest, b"", "first peer clean")
+    eq(st["owner"].run(lambda: g1.close()), None, "explicit close starts handshake")
+    eq(st["owner"].run(lambda: g1.close()), None, "repeated close is a no-op")
+    out = pump(st["owner"], p1, 1)
+    eq(decode_frames(out), [(8, (1000).to_bytes(2, "big"))], "server close frame")
+    eq(zt.state(p1), 2, "open while awaiting the remote close")
+    zt.send(p1, client_frame(8, (1000).to_bytes(2, "big")))
+    out = pump(st["owner"], p1, 8)
+    eq(out, b"", "no frame after the remote close reply")
+    eq(zt.state(p1), 3, "closed after explicit then remote close")
+    check(g1.closed, "first peer object closed")
+    closed1 = [e for e in st["closed"] if e.source is g1]
+    eq(len(closed1), 1, "one CLOSED event for explicit then remote close")
+    raises_errno(EBADF, st["owner"].run, lambda: g1.close())
+    # Remote close first (server answering), then explicit close while closing.
+    p2, g2, rest = upgrade_peer(st)
+    eq(rest, b"", "second peer clean")
+    zt.send(p2, client_frame(8, (1000).to_bytes(2, "big")))
+    out = pump(st["owner"], p2, 1)
+    eq(out, b"", "no close reply before the next turn")
+    eq(zt.state(p2), 2, "open while the remote close reply is pending")
+    eq(st["owner"].run(lambda: g2.close()), None,
+       "explicit close while remote close is in progress")
+    out = pump(st["owner"], p2, 8)
+    eq(decode_frames(out), [(8, (1000).to_bytes(2, "big"))],
+       "server echoed the remote close once")
+    eq(zt.state(p2), 3, "closed after remote then explicit close")
+    check(g2.closed, "second peer object closed")
+    closed2 = [e for e in st["closed"] if e.source is g2]
+    eq(len(closed2), 1, "one CLOSED event for remote then explicit close")
+    eq(stats()[H_BAD], 0, "no service defects")
+    st["srv"].close()
+    advance(st["owner"], 2)
+
+
 def case_orphan_listener_fallback():
     fresh()
     owner = Owner().start(lambda e: None)
@@ -1214,6 +1393,9 @@ CASES = [
     case_stale_sends,
     case_server_close_closed_events,
     case_peer_finaliser,
+    case_blocked_101_stall_and_close,
+    case_upgrade_capacity_refusal,
+    case_close_both_orders,
     case_orphan_listener_fallback,
 ]
 

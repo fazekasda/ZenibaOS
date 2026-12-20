@@ -145,6 +145,16 @@ fn slot_of(ws: &mut Ws, service: u32, slot: u32, generation: u32) -> Result<&mut
     Ok(s)
 }
 
+/// Returns 0 if one WebSocket slot is free for a new peer, negative otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn znx_ws_slot_free(slot: u32) -> i32 {
+    WS.with(|ws| match ws.slots.get(slot as usize) {
+        Some(s) if !s.active => OK,
+        Some(_) => E_STATE,
+        None => E_INVAL,
+    })
+}
+
 /// Opens or resets one WebSocket peer slot after a successful handshake.
 #[unsafe(no_mangle)]
 pub extern "C" fn znx_ws_open(
@@ -274,7 +284,7 @@ pub unsafe extern "C" fn znx_ws_close(
             return E_STATE;
         };
         match out.close(code as u16, reason, now) {
-            Ok(()) => OK,
+            Ok(()) | Err(Refused::Closing) => OK,
             Err(e) => map_refused(e),
         }
     })
@@ -480,6 +490,18 @@ pub unsafe extern "C" fn znx_ws_advance(
         }
         // SAFETY: valid out pointer.
         unsafe { *flags = flags_out };
+        OK
+    })
+}
+
+/// Clears the stall clock after the transport accepted bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn znx_ws_progress(service: u32, slot: u32, generation: u32) -> i32 {
+    WS.with(|ws| {
+        let Ok(s) = slot_of(ws, service, slot, generation) else {
+            return E_STALE;
+        };
+        s.stall_since = None;
         OK
     })
 }
