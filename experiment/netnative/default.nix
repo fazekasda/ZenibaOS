@@ -363,7 +363,7 @@
 #            Wi-Fi, Date & time, Power and System pages call it. Nothing
 #            links the binding into an image yet; N45 wires it.
 # lifecycleTests: test/native/lifecycle, the native owner lifecycle on the
-#            radio binding (N80) with its ten mutants, on its own unix port
+#            radio binding (N80) with its eleven mutants, on its own unix port
 #            (variant zeniba-netlifecycle, AddressSanitizer and UBSan). The
 #            Processes stop gap is recorded in its README, not tested here.
 # lifecycleReplays: the N01 legacy and N02 system replays of test/native/run.py,
@@ -3587,7 +3587,7 @@ PYDUP
   # UBSan): the N52 radio binding with the real claim, mode and scan rules
   # through the radio bridge, and the lifecycle cases of the walk-up owner,
   # a worker beside a held foreground, a forced takeover switch, failed cleanup,
-  # USB handoff and wake, and a callback from an ended VM. Each of the ten
+  # USB handoff and wake, and a callback from an ended VM. Each of the eleven
   # mutants of the binding, the rules and the test binding must fail its case.
   lifecycleTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-lifecycle-tests";
@@ -3630,14 +3630,14 @@ PYDUP
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
       for c in walkup_stop_releases_and_rejoins crash_takes_the_stop_path \
-        protected_stop_keeps_key_off_snapshots stale_generation_stop_ignored \
+        protected_stop_rejoins stale_generation_stop_ignored \
         home_hold_keeps_claim owned_worker_stop forced_switch_by_takeover \
         failed_cleanup_on_stop_reboots usb_handoff_offline \
         wake_rejoins_saved_selection stale_callback_after_reset; do
         grep -qx "case_$c: ok" test-log
       done
       grep -qx 'ok   unix port built' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 10
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 11
       test "$(tail -n 1 test-log)" = "lifecycle host tests: ok"
     '';
     installPhase = ''

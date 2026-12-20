@@ -39,6 +39,8 @@ mutants=(
   'znet_radio.c|failed_cleanup_on_stop_reboots|s/    znr_port_reboot\(\);/    ;/'
   # Any stop of a slot releases the grant of another generation of that slot.
   'claim.rs|stale_generation_stop_ignored|s/    pub fn release_owner\(&mut self, owner: Owner\) -> Option<Released> \{\n        self\.release\(owner\)\.ok\(\)/    pub fn release_owner(&mut self, owner: Owner) -> Option<Released> {\n        let owner = match self.held { Some(h) => Owner { generation: h.grant.owner.generation, ..owner }, None => owner };\n        self.release(owner).ok()/'
+  # A worker never releases the radio when its stop arrives: only the foreground slot does.
+  'claim.rs|owned_worker_stop|s/    pub fn release_owner\(&mut self, owner: Owner\) -> Option<Released> \{\n        self\.release\(owner\)\.ok\(\)/    pub fn release_owner(&mut self, owner: Owner) -> Option<Released> {\n        if owner.slot != 0 {\n            return None;\n        }\n        self.release(owner).ok()/'
   # Another slot's instance stopping releases the radio, though it holds nothing.
   'claim.rs|home_hold_keeps_claim|s/    pub fn release_owner\(&mut self, owner: Owner\) -> Option<Released> \{\n        self\.release\(owner\)\.ok\(\)/    pub fn release_owner(&mut self, owner: Owner) -> Option<Released> {\n        match self.held {\n            Some(h) if h.grant.owner.slot != owner.slot => self.release(h.grant.owner).ok(),\n            _ => self.release(owner).ok(),\n        }/'
   # A forced stop of a settled station does not start its switch, so the

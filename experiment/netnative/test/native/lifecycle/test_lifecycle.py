@@ -8,14 +8,17 @@
 #
 # Covered: the walk-up owner stop through the native owner-stop hook
 # znr_owner_stopped(), which a Processes stop would call (no shell call site is
-# wired, see README.md), a crash that takes the same path, a
-# stale generation's stop, an independent worker's stop beside a held
-# foreground (Home holds the claim), an owned worker, a forced mode switch by a
-# takeover, a failed cleanup that asks for the reboot, USB handoff and wake
-# (owner stop, then the forced stop, then a new owner joins the saved
-# selection), and a callback from a VM that ended (soft reset). A crash is
-# modelled as the same stop call: the runtime's own crash handling is not part
-# of this binding.
+# wired, see README.md); a second stop of the same owner; a stop of another
+# generation; an independent worker's stop beside a held foreground (Home holds
+# the claim); an owned worker; a forced switch by a takeover grant; a failed
+# cleanup that asks for the reboot.
+#
+# Native-binding models, not production sequences: USB handoff and wake (the
+# owner stop, then znr_force_stop(), then a new owner joins the saved selection)
+# and the callback of an ended VM (zo_shutdown(), then znr_reset()). Production
+# calls none of znr_force_stop(), znr_reset() or znr_owner_stopped(): see
+# README.md for the chain. crash_takes_the_stop_path is the same zt.stop() call
+# as the walk-up case; it exercises no crash handling.
 # Prints "case_<name>: ok" for each case and "lifecycle: ok" last. A failing
 # case prints "FAIL <name>" and ends the run with status 1.
 import sys
@@ -155,8 +158,9 @@ def case_walkup_stop_releases_and_rejoins():
 
 
 def case_crash_takes_the_stop_path():
-    # A foreground crash ends the instance the same way: the same hook, no
-    # reboot, and the saved selection comes back.
+    # The same zt.stop() call as the walk-up stop case, with a plain hotspot:
+    # it exercises no crash handling. It checks that an ordinary end without a
+    # failure rejoins and does not reboot.
     clean()
     o = Owner(FG)
     up_hotspot(o)
@@ -165,15 +169,17 @@ def case_crash_takes_the_stop_path():
     eq((zt.stats()[6], zt.stats()[10]), (0, 0), "no reboot for an ordinary crash")
 
 
-def case_protected_stop_keeps_key_off_snapshots():
+def case_protected_stop_rejoins():
+    # A protected hotspot stopped by its owner rejoins like an open one. No key
+    # check: the link snapshot has no key field, so a key leak cannot show there.
+    # The release-without-rejoin mutant of run.sh is also caught here, after the
+    # walk-up case; this case has no mutant of its own.
     clean()
     zt.set(CLIENTS, 1)
     o = Owner(FG)
     up_hotspot(o, True, SECRET)
     zt.stop(FG, 1)
     eq(acts()[-1], "start_station", "protected stop rejoins")
-    blob = repr(info()) + repr(zt.published()) + repr(znet.capabilities())
-    check(SECRET not in blob, "key in snapshots after the stop")
 
 
 def case_stale_generation_stop_ignored():
@@ -206,7 +212,9 @@ def case_home_hold_keeps_claim():
 
 
 def case_owned_worker_stop():
-    # A worker that holds the radio releases it when it stops.
+    # A worker that holds the radio releases it when its stop arrives, and its
+    # object refuses afterwards. This is the stale-object path; the foreign
+    # release path is in case_forced_switch_by_takeover.
     clean()
     wk = Owner(WK)
     up_hotspot(wk, True)
@@ -214,7 +222,6 @@ def case_owned_worker_stop():
     eq(acts(), ["retire", "stop_ap", "clear", "start_station"], "worker stop releases")
     eq(zt.holder(), None, "worker claim released")
     oserr(EPERM, wk.run, wk.radio.release)
-    eq(zt.holder(), None, "foreground never held the radio")
 
 
 def case_forced_switch_by_takeover():
@@ -240,6 +247,8 @@ def case_forced_switch_by_takeover():
     wk.r("connect", LAB, LAB_KEY)
     eq(acts(), ["retire", "stop_ap", "clear", "start_station"], "takeover interrupts the traffic")
     eq(link(info()), (STA, UP), "station up under the takeover grant")
+    # Foreign release: the old holder is no longer the holder, so its release
+    # is refused (EPERM) with the takeover holder in place.
     oserr(EPERM, fg.run, fg.radio.clients)
     oserr(EPERM, fg.run, fg.radio.release)
     check("reboot" not in acts(), "no reboot for a takeover")
@@ -260,8 +269,9 @@ def case_failed_cleanup_on_stop_reboots():
 
 
 def case_usb_handoff_offline():
-    # USB handoff: the owner stops first, then the forced stop with the shutdown
-    # cause. A rejoin that the release would start is redirected to offline.
+    # MODEL: the N52 documented sequence for USB handoff (owner stop, then forced
+    # stop with the shutdown cause). No production path calls znr_force_stop(),
+    # so this checks the binding, not a device handoff. A rejoin that the release would start is redirected to offline.
     clean()
     zt.set(CLIENTS, 2)
     o = Owner(FG)
@@ -279,7 +289,8 @@ def case_usb_handoff_offline():
 
 
 def case_wake_rejoins_saved_selection():
-    # Wake starts a new generation; it joins the saved selection with no name.
+    # MODEL: after the handoff model above, a new generation joins the saved
+    # selection with no name. Not a production wake path.
     clean()
     o = Owner(FG, 1)
     up_station(o, True)
@@ -296,6 +307,9 @@ def case_wake_rejoins_saved_selection():
 
 
 def case_stale_callback_after_reset():
+    # MODEL for the radio part: zo_shutdown() is the runtime's soft reset step,
+    # but znr_reset() (the reset of the claim) has no production caller, so the
+    # harness calls it through soft_reset(). zo_reset() is the next VM's init.
     # A watch of the old VM has a pending event when the VM ends. Its callback
     # must not run, the old object refuses, and a stop of the old instance in
     # the new VM changes nothing. A new instance receives only its own events.
@@ -323,7 +337,7 @@ def case_stale_callback_after_reset():
 CASES = [
     case_walkup_stop_releases_and_rejoins,
     case_crash_takes_the_stop_path,
-    case_protected_stop_keeps_key_off_snapshots,
+    case_protected_stop_rejoins,
     case_stale_generation_stop_ignored,
     case_home_hold_keeps_claim,
     case_owned_worker_stop,

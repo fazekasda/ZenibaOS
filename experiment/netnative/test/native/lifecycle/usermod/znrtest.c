@@ -283,16 +283,19 @@ static mp_obj_t zt_stop(mp_obj_t slot_in, mp_obj_t gen_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(zt_stop_obj, zt_stop);
 
-// vm_reset(): the end of a VM, as the runtime does it before the next one.
+// vm_reset(): znr_reset() alone, as the N52 test model had it. Not used by the
+// lifecycle cases, and no production path calls it either.
 static mp_obj_t zt_vm_reset(void) {
     znr_reset();
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zt_vm_reset_obj, zt_vm_reset);
 
-// soft_reset(): the end of a VM as the runtime ends it. zeniba_soft_reset_begin()
-// calls zo_shutdown() before the banner, so every operation handle of the old
-// VM goes stale and its completions are dropped; then the radio is reset.
+// soft_reset(): a model of the intended end of a VM, not a production sequence.
+// The runtime's zeniba_soft_reset_begin() calls zo_shutdown() only, so the
+// operation handles of the old VM go stale there. No production path calls
+// znr_reset(): the N45 patch calls znb_reset(), which does not reach the radio.
+// The znr_reset() below is the harness standing in for the radio hook.
 static mp_obj_t zt_soft_reset(void) {
     (void)zo_shutdown();
     znr_reset();
