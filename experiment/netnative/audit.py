@@ -1319,8 +1319,8 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # Measured on the full image of this change (N81). A different value fails
 # the audit until this table is updated with the new measurement and reason.
 FULL_PINS = {
-    "firmware_use": 1910652,
-    "free": 186500,
+    "firmware_use": 1910732,
+    "free": 186420,
     "static_sram": 419716,
     "gc_heap": 92280,
     "ws_static": 35370,

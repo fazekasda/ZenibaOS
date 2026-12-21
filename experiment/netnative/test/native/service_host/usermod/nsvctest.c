@@ -1677,8 +1677,54 @@ static mp_obj_t t_cleanup(void) {
 static MP_DEFINE_CONST_FUN_OBJ_0(t_cleanup_obj, t_cleanup);
 #endif // ZSVC_WORKFLOW
 
+// Link faults for the scan adapter, as the driver and lwIP leave them after a
+// link event. Nothing advances the clock here, so the service does not react
+// until the test polls it. Modes:
+//   0  link up again and DHCP started if stopped (restore)
+//   1  driver link down: CYW43_LINK_JOIN, netif link down
+//   2  netif link up with the old address, DHCP stopped: up but not bound
+//   3  netif link up, no address, DHCP stopped
+static mp_obj_t t_link_fault(mp_obj_t mode_in) {
+    int mode = (int)mp_obj_get_int(mode_in);
+    struct netif *n = &cyw43_state.netif[CYW43_ITF_STA];
+    if (mode < 0 || mode > 3) {
+        mp_raise_ValueError(MP_ERROR_TEXT("link fault mode"));
+    }
+    znsvc_lock_enter();
+    if (mode == 0) {
+        netif_set_link_up(n);
+        struct dhcp *d = netif_dhcp_data(n);
+        if (d == NULL || d->state == DHCP_STATE_OFF) {
+            dhcp_start(n);
+        }
+        drv.link = CYW43_LINK_JOIN;
+    } else if (mode == 1) {
+        drv.link = CYW43_LINK_JOIN;
+        netif_set_link_down(n);
+    } else {
+        ip4_addr_t a = *netif_ip4_addr(n);
+        ip4_addr_t m = *netif_ip4_netmask(n);
+        ip4_addr_t g = *netif_ip4_gw(n);
+        struct dhcp *d = netif_dhcp_data(n);
+        if (d != NULL && d->state != DHCP_STATE_OFF) {
+            dhcp_stop(n);
+        }
+        if (mode == 2) {
+            netif_set_addr(n, &a, &m, &g);
+        } else {
+            netif_set_addr(n, IP4_ADDR_ANY4, IP4_ADDR_ANY4, IP4_ADDR_ANY4);
+        }
+        netif_set_link_up(n);
+        drv.link = CYW43_LINK_JOIN;
+    }
+    znsvc_lock_exit();
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_link_fault_obj, t_link_fault);
+
 static const mp_rom_map_elem_t t_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__nsvctest)},
+    {MP_ROM_QSTR(MP_QSTR_link_fault), MP_ROM_PTR(&t_link_fault_obj)},
     {MP_ROM_QSTR(MP_QSTR_init), MP_ROM_PTR(&t_init_obj)},
     {MP_ROM_QSTR(MP_QSTR_vm_start), MP_ROM_PTR(&t_vm_start_obj)},
     {MP_ROM_QSTR(MP_QSTR_vm_end), MP_ROM_PTR(&t_vm_end_obj)},

@@ -208,6 +208,17 @@ int zn_station_set_power_save(zn_station_t *st, bool on) {
     return ret;
 }
 
+// The address rule of zn_station_observe(), shared with the scan adapter. A
+// static configuration is fresh while DHCP is stopped and the netif holds the
+// static address. Otherwise the address is fresh only while the DHCP client
+// holds a lease, so a netif that kept its old address through a rejoin is not.
+static bool address_fresh(const zn_station_t *st, uint32_t address, bool bound, bool dhcp_running) {
+    if (st->static_address != 0) {
+        return !dhcp_running && address == st->static_address;
+    }
+    return bound;
+}
+
 static int8_t reading_of(int status) {
     switch (status) {
         case CYW43_LINK_DOWN:
@@ -262,12 +273,7 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
     obs.refused = st->refused;
     st->refused = false;
 
-    bool fresh;
-    if (st->static_address != 0) {
-        fresh = !dhcp_running && address == st->static_address;
-    } else {
-        fresh = bound;
-    }
+    bool fresh = address_fresh(st, address, bound, dhcp_running);
     bool renumbered = st->renumbered;
     st->renumbered = false;
 
@@ -354,4 +360,21 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
 void zn_station_snapshot(zn_station_t *st, zn_link_snapshot_t *snap) {
     zn_station_t copy = *st;
     (void)zn_station_observe(&copy, snap);
+}
+
+int zn_station_scan_link_locked(const zn_station_t *st) {
+    cyw43_t *cyw = st->cyw;
+    int status = cyw43_tcpip_link_status(cyw, CYW43_ITF_STA);
+    if (status != CYW43_LINK_UP) {
+        return status;
+    }
+    struct netif *n = &cyw->netif[CYW43_ITF_STA];
+    uint32_t address = ip4_addr_get_u32(netif_ip4_addr(n));
+    bool bound = dhcp_supplied_address(n) != 0;
+    struct dhcp *d = netif_dhcp_data(n);
+    bool dhcp_running = d != NULL && d->state != DHCP_STATE_OFF;
+    if (address == 0 || !address_fresh(st, address, bound, dhcp_running)) {
+        return CYW43_LINK_NOIP;
+    }
+    return status;
 }

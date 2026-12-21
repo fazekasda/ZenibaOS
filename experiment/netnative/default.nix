@@ -2703,7 +2703,7 @@ PYDUP
       grep -qE '^ok   lwIP library built \([0-9]+ files\)$' test-log
       grep -qx 'ok   Mbed TLS library built' test-log
       grep -qx 'ok   unix port built' test-log
-      grep -qx 'service host workflow: ok (55 checks)' test-log
+      grep -qx 'service host workflow: ok (60 checks)' test-log
       grep -qx 'ok   test run (status 0)' test-log
       mkdir "$out"
       cp test-log "$out/"

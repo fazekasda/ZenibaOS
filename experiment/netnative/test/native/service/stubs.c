@@ -85,6 +85,7 @@ void zn_station_init(zn_station_t *st, cyw43_t *cyw) { memset(st, 0, sizeof *st)
 int zn_station_run(zn_station_t *st, int action, const zn_station_config_t *cfg) { (void)st;(void)action;(void)cfg; return 0; }
 int zn_station_set_power_save(zn_station_t *st, bool on) { (void)st;(void)on; return 0; }
 zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t *snap) { (void)st;(void)snap; return fake_obs; }
+int zn_station_scan_link_locked(const zn_station_t *st) { (void)st; return 0; }
 
 /* network leaves */
 zn_status_t zn_resolver_init(zn_resolver_t *r, const zn_resolver_port_t *port, uint32_t e) { memset(r, 0, sizeof *r); (void)port; r->epoch = e; return ZN_STATUS_OK; }
