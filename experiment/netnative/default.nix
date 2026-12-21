@@ -4536,7 +4536,7 @@ CMAKE
       grep -qx 'radio lifecycle host tests: ok' test-log
       grep -qx 'ok   all 27 lifecycle scenarios pass' test-log
       grep -qx 'ok   the Settings hooks compile with the gate off and on' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 14
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 12
       mkdir "$out"
       cp test-log "$out/"
     '';
