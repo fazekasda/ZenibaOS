@@ -10,6 +10,7 @@
  * Synthetic data only. */
 
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -214,11 +215,18 @@ static atomic_int violations;
 static atomic_int radio_ok;
 static atomic_int settings_ok;
 
+/* A worker preempted while it holds admission must not starve the other side's
+ * fixed loop: on one CPU the Settings workers could spend all ROUNDS refused in
+ * one time slice. So a refused worker yields, and each side keeps trying past
+ * ROUNDS until it has been admitted once, up to a hard cap. */
+#define KEEP_TRYING(i, ok) ((i) < ROUNDS || (atomic_load(&(ok)) == 0 && (i) < 100 * ROUNDS))
+
 static void *radio_worker(void *arg) {
     (void)arg;
-    for (int i = 0; i < ROUNDS; ++i) {
+    for (int i = 0; KEEP_TRYING(i, radio_ok); ++i) {
         pthread_mutex_lock(&radio_mu);
-        if (znr_adm_radio_begin()) {
+        bool admitted = znr_adm_radio_begin();
+        if (admitted) {
             atomic_store(&radio_in, 1);
             if (atomic_load(&settings_in) != 0) {
                 atomic_fetch_add(&violations, 1);
@@ -228,13 +236,16 @@ static void *radio_worker(void *arg) {
             znr_adm_radio_end();
         }
         pthread_mutex_unlock(&radio_mu);
+        if (!admitted) {
+            sched_yield();
+        }
     }
     return NULL;
 }
 
 static void *settings_worker(void *arg) {
     (void)arg;
-    for (int i = 0; i < ROUNDS; ++i) {
+    for (int i = 0; KEEP_TRYING(i, settings_ok); ++i) {
         if (znr_adm_settings_enter()) {
             atomic_fetch_add(&settings_in, 1);
             if (atomic_load(&radio_in) != 0) {
@@ -243,6 +254,8 @@ static void *settings_worker(void *arg) {
             atomic_fetch_add(&settings_ok, 1);
             atomic_fetch_sub(&settings_in, 1);
             znr_adm_settings_leave();
+        } else {
+            sched_yield();
         }
     }
     return NULL;
