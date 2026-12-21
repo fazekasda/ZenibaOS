@@ -4433,6 +4433,9 @@ CMAKE
         ../../firmware/runtime/znet_radio_service.c
         ../../firmware/runtime/znet_radio_service.h
         ../../firmware/runtime/znet_radio_board.c
+        ../../firmware/runtime/znet_radio_admission.c
+        ../../firmware/runtime/znet_radio_admission.h
+        ../../firmware/runtime/zeniba_wifi_native.h
         ../../firmware/runtime/znet_radio_board.h
         ../../firmware/src/net
       ];
