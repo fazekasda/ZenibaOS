@@ -55,6 +55,8 @@ typedef struct {
     unsigned key_len_seen;
     uint32_t reboots;
     bool saved_join;     /* the last station start joined the saved selection */
+    uint8_t ssid_seen[ZNR_SSID_MAX];  /* the SSID the last start action received */
+    unsigned ssid_len_seen;
     int config_calls;
     int config_fault;
     /* the adapter's publishes */
@@ -127,6 +129,11 @@ static int p_reserve(void *ctx, const znr_target_t *t) {
     return 1;
 }
 
+static void record_ssid(const znr_target_t *t) {
+    F.ssid_len_seen = (t != NULL && t->has_ssid) ? t->ssid_len : 0;
+    if (F.ssid_len_seen != 0) memcpy(F.ssid_seen, t->ssid, F.ssid_len_seen);
+}
+
 static void p_run(void *ctx, uint8_t kind, uint32_t epoch, uint8_t protected_ap,
     const znr_target_t *t) {
     (void)ctx;
@@ -171,6 +178,7 @@ static void p_run(void *ctx, uint8_t kind, uint32_t epoch, uint8_t protected_ap,
         F.epoch_seen = epoch;
         F.target_seen = t;
         F.saved_join = (t != NULL && t->kind == ZNR_TARGET_STATION && !t->has_ssid);
+        record_ssid(t);
         if (F.wrong_answer) {
             F.pend.kind = ZNX_RADIO_EV_SCAN_IDLE;
         } else if (F.station_fault) {
@@ -188,6 +196,7 @@ static void p_run(void *ctx, uint8_t kind, uint32_t epoch, uint8_t protected_ap,
         F.target_seen = t;
         F.key_len_seen = t->has_key ? t->key_len : 0;
         if (t->has_key) memcpy(F.key_seen, t->key, t->key_len);
+        record_ssid(t);
         if (F.ap_fault == 1) {
             F.pend.kind = ZNX_RADIO_EV_AP_FAILED;
             F.pend.cause = ZN_LINK_CAUSE_DRIVER;
@@ -789,6 +798,79 @@ static int s_async_key_wiped(void) {
     return finish("async_key_wiped");
 }
 
+/* A station switch whose stop waits while the loop goes idle: the requested
+ * station must survive to its start, not be replaced by the saved selection. */
+static int s_async_stop_station_target(void) {
+    start();
+    znr_grant_t g;
+    claim_ok(1, 7, 0, &g);
+    znr_target_t st;
+    target_station(&st, "zn-saved");
+    switch_ok(&g, &st);
+    CHECK(F.station);
+    F.hold[ZNX_RADIO_ACT_STOP_STATION] = true;
+    znr_target_t next;
+    target_station(&next, "zn-new");
+    switch_ok(&g, &next);
+    step_n(2, 10); /* idle while the stop waits */
+    F.hold[ZNX_RADIO_ACT_STOP_STATION] = false;
+    step_n(1, 10);
+    CHECK(!F.saved_join);
+    CHECK(F.ssid_len_seen == 6 && memcmp(F.ssid_seen, "zn-new", 6) == 0);
+    expect_mode(ZN_LINK_MODE_STATION, ZN_LINK_PHASE_UP);
+    CHECK(F.station);
+    return finish("async_stop_station_target");
+}
+
+/* A protected AP switch whose stop waits while the loop goes idle: the staged
+ * SSID and exact key must reach the start action. */
+static int s_async_stop_protected_key(void) {
+    start();
+    znr_grant_t g;
+    claim_ok(1, 7, 0, &g);
+    znr_target_t st;
+    target_station(&st, "zn-saved");
+    switch_ok(&g, &st);
+    F.hold[ZNX_RADIO_ACT_STOP_STATION] = true;
+    znr_target_t ho;
+    target_hotspot(&ho, "zn-secure", "correct-horse-1");
+    switch_ok(&g, &ho);
+    step_n(2, 10);
+    F.hold[ZNX_RADIO_ACT_STOP_STATION] = false;
+    step_n(1, 10);
+    CHECK(F.ssid_len_seen == 9 && memcmp(F.ssid_seen, "zn-secure", 9) == 0);
+    CHECK(F.key_len_seen == 15 && memcmp(F.key_seen, "correct-horse-1", 15) == 0);
+    expect_mode(ZN_LINK_MODE_HOTSPOT, ZN_LINK_PHASE_UP);
+    CHECK(F.protected_ap);
+    return finish("async_stop_protected_key");
+}
+
+/* A second switch refused as BUSY must leave the first switch's staged target
+ * untouched: the AP start that follows gets the first SSID and key. */
+static int s_second_switch_keeps_target(void) {
+    start();
+    znr_grant_t g;
+    claim_ok(1, 7, 0, &g);
+    znr_target_t st;
+    target_station(&st, "zn-saved");
+    switch_ok(&g, &st);
+    F.hold[ZNX_RADIO_ACT_STOP_STATION] = true;
+    znr_target_t first;
+    target_hotspot(&first, "zn-first", "first-key-1234");
+    switch_ok(&g, &first);
+    znr_target_t second;
+    target_station(&second, "zn-second");
+    CHECK(svc()->switch_to(NULL, &g, &second) == ZNR_E_BUSY);
+    step_n(2, 10);
+    F.hold[ZNX_RADIO_ACT_STOP_STATION] = false;
+    step_n(1, 10);
+    CHECK(F.ssid_len_seen == 8 && memcmp(F.ssid_seen, "zn-first", 8) == 0);
+    CHECK(F.key_len_seen == 14 && memcmp(F.key_seen, "first-key-1234", 14) == 0);
+    expect_mode(ZN_LINK_MODE_HOTSPOT, ZN_LINK_PHASE_UP);
+    CHECK(F.protected_ap);
+    return finish("second_switch_keeps_target");
+}
+
 typedef int (*scenario_fn)(void);
 static const struct {
     const char *name;
@@ -812,6 +894,9 @@ static const struct {
     {"driver_answer_mismatch", s_driver_answer_mismatch},
     {"configure_disruptive", s_configure_disruptive},
     {"async_key_wiped", s_async_key_wiped},
+    {"async_stop_station_target", s_async_stop_station_target},
+    {"async_stop_protected_key", s_async_stop_protected_key},
+    {"second_switch_keeps_target", s_second_switch_keeps_target},
     {"publish_dedupe", s_publish_dedupe},
 };
 

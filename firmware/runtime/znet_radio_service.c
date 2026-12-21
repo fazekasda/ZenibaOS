@@ -109,12 +109,15 @@ static void publish_now(zn_status_t error, bool force) {
 // The settled snapshot of a finished switch, once. Nothing is published for a
 // step that did not finish a switch.
 static void finish_switch(void) {
-    wipe_target();
     znx_radio_report_t rep;
     if (znx_radio_take_report(&rep) != 1) {
+        // Still switching (an asynchronous stop or start waits): the staged
+        // target stays until its start action or the report.
         publish_now(ZN_STATUS_OK, false);
         return;
     }
+    // A report exists only once the rules have finished the switch.
+    wipe_target();
     R.stats.reports++;
     zn_status_t st = ZN_STATUS_OK;
     switch (rep.outcome) {
@@ -294,18 +297,18 @@ static int svc_switch(void *ctx, const znr_grant_t *grant, const znr_target_t *t
     uint8_t protected_hotspot = (target->kind == ZNR_TARGET_HOTSPOT && target->has_key) ? 1 : 0;
     znx_radio_grant_t g;
     to_rules(grant, &g);
-    // The copy is taken before the rules run, so a start action sees it; it is
-    // wiped on refusal here and after the start action in carry().
-    memcpy(&R.target, target, sizeof R.target);
     znx_radio_action_t act = {ZNX_RADIO_ACT_NONE, 0, 0};
     rc = znx_radio_switch(&g, target->kind, protected_hotspot, checked, reserved, now(), probe(),
         &act);
     if (rc != ZNX_RADIO_OK) {
-        wipe_target();
+        // Refused: nothing changed, and the target of a running switch is kept.
         R.stats.refused++;
         leave();
         return rc;
     }
+    // Only an accepted switch stages its target. Its start action reads it;
+    // carry() wipes it at the start boundary, and finish_switch at the report.
+    memcpy(&R.target, target, sizeof R.target);
     carry(act);
     leave();
     return ZNR_OK;
@@ -405,6 +408,8 @@ static void svc_reset(void *ctx) {
     }
     znx_radio_action_t act = {ZNX_RADIO_ACT_NONE, 0, 0};
     if (znx_radio_vm_reset(R.ports.vm_epoch(R.ports.ctx), now(), probe(), &act) == ZNX_RADIO_OK) {
+        // The VM and its switch are gone: no staged secret survives the reset.
+        wipe_target();
         carry(act);
     }
     leave();

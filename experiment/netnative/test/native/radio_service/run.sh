@@ -21,7 +21,9 @@ scenarios=(
   takeover_live_station failed_setup_rollback failed_setup_offline
   release_quiescence owner_stop_quiescence vm_reset busy_perm_pins
   reentry_busy async_start scan_drain_abort failed_cleanup_reboots
-  driver_answer_mismatch configure_disruptive async_key_wiped publish_dedupe
+  driver_answer_mismatch configure_disruptive async_key_wiped
+  async_stop_station_target async_stop_protected_key second_switch_keeps_target
+  publish_dedupe
 )
 
 # Each mutant: a label, and a perl substitution on the adapter copy. Each must
@@ -33,6 +35,8 @@ mutant_label=(
   'failed_setup_published_ok'
   'start_mismatch_becomes_up'
   'country_change_not_disruptive'
+  'finish_wipes_while_switching'
+  'refused_switch_wipes_staged_target'
 )
 mutant_edit=(
   's/if \(R\.in_call && R\.owner == me\) \{/if (0) {/'
@@ -41,6 +45,8 @@ mutant_edit=(
   's/st = ZN_STATUS_IO;/st = ZN_STATUS_OK;/'
   's/ev->kind = ZNX_RADIO_EV_STATION_FAILED;/ev->kind = ZNX_RADIO_EV_STATION_UP;/'
   's/uint8_t disruptive = \(config->fields & ZNR_CONFIG_COUNTRY\) != 0 \? 1 : 0;/uint8_t disruptive = 0;/'
+  's/static void finish_switch\(void\) \{\n/static void finish_switch(void) {\n    wipe_target();\n/'
+  's/    rc = znx_radio_switch\(/    memcpy(\&R.target, target, sizeof R.target);\n    rc = znx_radio_switch(/; s/        R\.stats\.refused\+\+;/        wipe_target();\n        R.stats.refused++;/'
 )
 
 # The adapter's includes are relative to firmware/runtime, so the tree is a
@@ -48,7 +54,7 @@ mutant_edit=(
 tree=$work/tree
 rm -rf "$tree"
 mkdir -p "$tree/firmware/net" "$tree/firmware/runtime" "$tree/firmware/src"
-cp -R --no-preserve=mode "$root/firmware/net/." "$tree/firmware/net/"
+cp --no-preserve=mode "$root/firmware/net/net_abi.h" "$root/firmware/net/radio_rules.h" "$tree/firmware/net/"
 cp -R --no-preserve=mode "$root/firmware/src/net" "$tree/firmware/src/net"
 cp --no-preserve=mode "$root/firmware/runtime/znet_radio.h" "$root/firmware/runtime/znet_radio_service.h" \
   "$root/firmware/runtime/znet_radio_service.c" "$tree/firmware/runtime/"

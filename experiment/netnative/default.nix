@@ -4375,6 +4375,42 @@ CMAKE
         cp test-log "$out/"
       '';
 
+  # N86: the production radio service adapter (firmware/runtime/znet_radio_service.c)
+  # over the N84 radio rules, with 22 fake-port scenarios and eight planted
+  # mutants of the adapter. Host only; needs no unix port or image.
+  radioServiceTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-radio-service-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/radio_service
+        ./test/native/radio_ffi/harness.rs.in
+        ../../firmware/net/net_abi.h
+        ../../firmware/net/radio_rules.h
+        ../../firmware/runtime/znet_radio.h
+        ../../firmware/runtime/znet_radio_service.c
+        ../../firmware/runtime/znet_radio_service.h
+        ../../firmware/src/net
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      bash "$src/experiment/netnative/test/native/radio_service/run.sh" "$src" "$TMPDIR/radio-service" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      grep -qx 'radio service adapter host tests: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9] caught: ' test-log)" -eq 8
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # N84: the production radio FFI (firmware/src/net/ffi/radio.rs over radio.rs,
   # the C contract firmware/net/radio_rules.h) as one Rust staticlib with a
   # layout and constant harness, and smoke.c run against it. Then five planted
@@ -4414,6 +4450,7 @@ in
     fullImage
     fullCheck
     radioFfiTests
+    radioServiceTests
     renamed
     serviceLink
     workflowTests
