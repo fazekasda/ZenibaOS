@@ -32,6 +32,7 @@ Every module is a flat file in this directory. Tests are `test_<module>.py` next
 | `runlog.py` | Logs pings to the badge and its DNS queries through a long run and summarises them (H7.02) |
 | `cutloop.py` | Saves the boot selection in a loop while the operator cuts the power, and judges what came back (H8.01) |
 | `cue.py` | Plays a sound when the P08 run asks the operator for a press, and repeats it until the badge has logged the press (H3, H6) |
+| `wsbench.py` | Host-only WebSocket soak for N85: four paced peers, bursts, a stalled reader, a fifth connection and connect cycles against a `ws://` endpoint, with a redacted JSON report |
 | `packages/probe/` | A foreground app that shows the minutely worker's latest result, installed on the badge for the bench |
 | `packages/ipcsrv/` | A worker serving "weather" over IPC, answering parked requests every 2 s, for the S01 bench |
 | `packages/ipcfg/` | A foreground keeping 4 "weather" requests outstanding and printing every ending, for the S01 bench |
@@ -113,6 +114,22 @@ sudo iptables -I nixos-fw 1 -i wlp0s20f3 -j nixos-fw-accept
 The badge's DNS queries then appear in `journalctl` as `dnsmasq[...]: query[A] ... from 10.42.0.x`.
 
 H7.06 switches the hotspot off and on with `nmcli connection down|up zeniba-bench` and logs the host time of each switch, in its output and as a mark in the serial log. If anything fails or interrupts the step after it tried to switch the hotspot off, it switches the hotspot back on before the error goes up. The three sub-runs take about 450 s, 570 s and 320 s, about 22 minutes plus the resets.
+
+## Live WebSocket soak (`wsbench.py`, N85)
+
+`wsbench.py` is host-only. It opens plain `ws://` connections to the endpoint it is given and reads the answers. It never touches the badge's radio, flash, firmware or Wi-Fi settings, and it does not flash or reconfigure anything. Run it from the repository root with the standard library only:
+
+```sh
+python3 tools/hwbench/wsbench.py ws://HOST:PORT/ws --out ~/.local/state/zeniba-bench/ws-soak.json
+```
+
+The defaults are the N85 workload: 100 connect, echo and close cycles on their own connections, then a 600 s soak. In the soak, four logical peers send 64-byte messages at 256 payload bytes per second each, alternating text and binary. Five bursts of 2048 bytes leave all healthy peers at the same scheduled instant. Peer 4 is a stalled reader: it reads nothing for 60 s (`--stall-hold`), and the badge should close it. A fifth connection opened one second into the stall must get HTTP 503.
+
+Checks: every healthy echo is exact and in order, nothing is missing, healthy peers' echo gaps stay under `--progress-gap` (2 s) overall and during the stall, healthy peers are not closed before the bench stops, the stalled peer is closed before then, the fifth connection gets 503 and every cycle completes. Messages the server starts itself (the N73 app's `tick N`) are counted as foreign and do not fail a run. The process exits 0 when every check passes, 1 when one fails and 2 for bad arguments.
+
+Labels in the report: `logical_connections` holds the WebSocket peers this bench opened (soak peers, the fifth probe, cycles). `physical_associations` is marked `observed: false`. One laptop cannot show four Wi-Fi associations, so the report counts only the distinct local addresses. The endpoint host is always `[redacted]`. `--redact-file` removes more strings, one per line, and the output file is created with mode 600.
+
+Short runs for testing use the same flags with smaller values, for example `--soak-seconds 3 --stall-at 0.6 --stall-hold 1.2 --fifth-offset 0.2 --cycles 4`. `--rate-bps` changes the paced rate, which must stay 256 for the N85 run. `--stall-hold 0` turns the stalled reader off. Host tests use an in-process endpoint on loopback (`test_wsbench.py`) and never reach a badge.
 
 ### Things the first session learned
 
