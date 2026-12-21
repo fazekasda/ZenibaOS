@@ -752,6 +752,8 @@ def _peer_report(peer, cfg, soak):
         "echo_spacing_ms": summarize(spacing),
         "send_lag_ms": summarize(peer.send_lag),
         "investigate_send_to_echo_over": len(over),
+        # Counted before the examples are capped, so the aggregate never depends on REPORT_LIMIT.
+        "investigate_burst_send_to_echo_over": sum(1 for _s, _m, _t, burst in over if burst),
         "investigate_examples": [
             {"seq": seq, "ms": ms, "sent_at_s": round(t_sent - t0, 3), "burst": burst}
             for seq, ms, t_sent, burst in over[:REPORT_LIMIT]],
@@ -859,7 +861,7 @@ def _investigation(peers, cfg):
         "note": ("Flags for follow-up only. They do not change the verdict. No baseline is "
                  "compared: the threshold is absolute, and no V1 or earlier run is measured."),
         "healthy_send_to_echo_over": sum(p["investigate_send_to_echo_over"] for p in healthy),
-        "burst_send_to_echo_over": sum(1 for ex in examples if ex["burst"]),
+        "burst_send_to_echo_over": sum(p["investigate_burst_send_to_echo_over"] for p in healthy),
         "host_send_late_peers_over": lag_over,
         "examples": examples[:REPORT_LIMIT],
     }

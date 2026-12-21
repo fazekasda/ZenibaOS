@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 
 import wsbench
 
@@ -409,6 +410,52 @@ class InvestigationTests(unittest.TestCase):
             fake.close()
         self.assertFalse(report["contract"]["n85_settings"])
         self.assertTrue(any("frame_bytes" in item for item in report["contract"]["off_contract"]))
+
+
+class LateCountTests(unittest.TestCase):
+    """Counts must come from every late echo, not from the capped example list."""
+
+    def _peer(self, pid, late_paced, late_bursts, t0=100.0):
+        peer = wsbench.Logical(pid, "healthy")
+        seq = 0
+        for burst, count in ((False, late_paced), (True, late_bursts)):
+            for _ in range(count):
+                t_sent = t0 + seq
+                peer.sent[seq] = (wsbench.OP_TEXT, 256, t_sent, burst)
+                peer.echo_log.append((seq, t_sent, t_sent + 0.15, burst))  # 150 ms
+                peer.echoed += 1
+                peer.burst_echoed += 1 if burst else 0
+                seq += 1
+        peer.next_expected = seq
+        return peer
+
+    def test_all_late_bursts_are_counted_beyond_the_example_cap(self):
+        self.assertLess(wsbench.REPORT_LIMIT, 8)
+        t0 = 100.0
+        soak = {"t0": t0, "stall_window": None, "stop_at": t0 + 20}
+        cfg = SimpleNamespace(investigate_ms=100.0, soak=10.0)
+        peer = self._peer(0, late_paced=0, late_bursts=8, t0=t0)
+        rep = wsbench._peer_report(peer, cfg, soak)
+        self.assertEqual(rep["investigate_send_to_echo_over"], 8)
+        self.assertEqual(rep["investigate_burst_send_to_echo_over"], 8)
+        self.assertEqual(len(rep["investigate_examples"]), wsbench.REPORT_LIMIT)
+        flags = wsbench._investigation([rep], cfg)
+        self.assertEqual(flags["healthy_send_to_echo_over"], 8)
+        self.assertEqual(flags["burst_send_to_echo_over"], 8)
+        self.assertEqual(flags["verdict_effect"], "none")
+
+    def test_mixed_late_echoes_split_correctly_across_peers(self):
+        t0 = 100.0
+        soak = {"t0": t0, "stall_window": None, "stop_at": t0 + 20}
+        cfg = SimpleNamespace(investigate_ms=100.0, soak=10.0)
+        reports = [
+            wsbench._peer_report(self._peer(0, late_paced=7, late_bursts=6, t0=t0), cfg, soak),
+            wsbench._peer_report(self._peer(1, late_paced=0, late_bursts=2, t0=t0), cfg, soak),
+        ]
+        flags = wsbench._investigation(reports, cfg)
+        self.assertEqual(flags["healthy_send_to_echo_over"], 7 + 6 + 0 + 2)
+        self.assertEqual(flags["burst_send_to_echo_over"], 6 + 2)
+        self.assertLessEqual(len(flags["examples"]), wsbench.REPORT_LIMIT)
 
 
 class CommandLineTests(unittest.TestCase):
