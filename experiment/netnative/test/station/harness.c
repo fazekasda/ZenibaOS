@@ -839,6 +839,28 @@ static void case_changed_address(void) {
     pass();
 }
 
+/* N88: a publish reads the snapshot and consumes nothing, so the NO_ADDRESS
+ * step of a changed address is still there for the next observation. */
+static void case_snapshot_keeps_step(void) {
+    reset("snapshot keeps the address step");
+    CHECK(bring_up(1));
+    uint32_t old = srv.offer;
+    srv.offer = old + 7;
+    renew();
+    serve();
+    memset(&snap, 0, sizeof snap);
+    zn_station_snapshot(&st, &snap);
+    CLEAN();
+    CHECK(!(snap.valid & ZN_LINK_HAS_ADDRESS));
+    zn_station_observation_t o = observe();
+    CLEAN();
+    CHECK(o.reading == ZN_STATION_NO_ADDRESS);
+    o = observe();
+    CLEAN();
+    CHECK(o.reading == ZN_STATION_UP && snap_address() == old + 7);
+    pass();
+}
+
 static void case_driver_refusal(void) {
     reset("driver refusal");
     zn_station_config_t c = config(1);
@@ -1057,6 +1079,7 @@ int main(void) {
     case_down_edge();
     case_fresh_lease_after_leave();
     case_changed_address();
+    case_snapshot_keeps_step();
     case_driver_refusal();
     case_rssi_failure();
     case_lock_ownership();

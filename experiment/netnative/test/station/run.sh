@@ -70,6 +70,7 @@ mutants=(
   "rssi failure|if (cyw43_wifi_get_rssi(cyw, \\&rssi) == 0 \\&\\&|if ((cyw43_wifi_get_rssi(cyw, \\&rssi), 1) \\&\\&"
   "channel and bssid|uint32_t channel = cfg->channel == 0 ? CYW43_CHANNEL_NONE : cfg->channel;|uint32_t channel = cfg->channel;"
   "fresh lease after leave|dhcp_start(n);\\n    }\\n    CYW43_THREAD_EXIT;|dhcp_start(n);\\n    }"
+  "snapshot keeps the address step|zn_station_observe(&copy, snap)|zn_station_observe(st, snap)"
 )
 
 m=0

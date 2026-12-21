@@ -1827,12 +1827,12 @@ PYDUP
           "$src/firmware/net" ${cyw43Src} ${lwipSrc} "$TMPDIR/station" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 22
+        test "$(grep -c '^ok   ' test-log)" -eq 24
         grep -qx 'station host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
         grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
-        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 8
+        test "$(grep -c '^ok   mutant [0-9] caught by: ' test-log)" -eq 9
         grep -qx 'station harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"
@@ -4412,8 +4412,8 @@ CMAKE
   };
 
   # N87: the production board ports (firmware/runtime/znet_radio_board.c) under
-  # the N86 adapter and the N84 rules, with fake driver seams: 15 scenarios and
-  # five planted mutants of the board port. Host only; the port is not linked
+  # the N86 adapter and the N84 rules, with fake driver seams: 17 scenarios and
+  # seven planted mutants of the board port. Host only; the port is not linked
   # into any image yet.
   radioBoardTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-radio-board-tests";
@@ -4444,8 +4444,49 @@ CMAKE
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'radio board port host tests: ok' test-log
-      grep -qx 'ok   all 15 scenarios pass against the production board port' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 5
+      grep -qx 'ok   all 17 scenarios pass against the production board port' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 7
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
+  # N88: the runtime binding of the zrb_* seams (firmware/runtime/znet_radio_runtime.c)
+  # and the core 0 dispatch of the radio service (znet_radio_dispatch.c). Host
+  # only, with pico-sdk, CYW43, DHCP and FFI stubs, and a real core 1 thread
+  # against core 0: 14 runtime and 14 dispatch scenarios, a compile check of the
+  # CYW43_NETUTILS guard, and ten planted mutants. Not linked into any image yet.
+  radioRuntimeTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-radio-runtime-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/radio_runtime
+        ./test/native/radio_board/stub
+        ./test/native/radio_service/stub
+        ../../firmware/net
+        ../../firmware/runtime/znet_radio.h
+        ../../firmware/runtime/znet_radio_board.h
+        ../../firmware/runtime/znet_radio_dispatch.c
+        ../../firmware/runtime/znet_radio_dispatch.h
+        ../../firmware/runtime/znet_radio_runtime.c
+        ../../firmware/runtime/znet_radio_runtime.h
+        ../../firmware/runtime/znet_radio_service.h
+      ];
+    };
+    nativeBuildInputs = [ pkgs.perl ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      bash "$src/experiment/netnative/test/native/radio_runtime/run.sh" "$src" "$TMPDIR/radio-runtime" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      grep -qx 'radio runtime host tests: ok' test-log
+      grep -qx 'ok   all 14 runtime scenarios pass' test-log
+      grep -qx 'ok   CYW43_NETUTILS=1 without ZRB_STOCK_AP_DHCP_OFF is refused at compile time' test-log
+      grep -qx 'ok   all 14 dispatch scenarios pass (core 1 threads, core 0 polling)' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 10
       mkdir "$out"
       cp test-log "$out/"
     '';
@@ -4492,6 +4533,7 @@ in
     radioFfiTests
     radioServiceTests
     radioBoardTests
+    radioRuntimeTests
     renamed
     serviceLink
     workflowTests

@@ -346,3 +346,12 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
     snap->valid = valid;
     return obs;
 }
+
+// The publish read: the observation runs on a copy, so the one-shot signals (the
+// refusal, the renumber signal and the address last reported up) stay in st for
+// the next zn_station_observe(). The copy is discarded. zn_station_observe() is
+// unchanged, so the image code that calls it is byte-for-byte the same.
+void zn_station_snapshot(zn_station_t *st, zn_link_snapshot_t *snap) {
+    zn_station_t copy = *st;
+    (void)zn_station_observe(&copy, snap);
+}

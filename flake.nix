@@ -363,9 +363,14 @@
           # fake board ports: 27 scenarios and ten planted mutants, host only.
           netnative-radio-service-tests = netnative.radioServiceTests;
           # Task N87. The production radio board ports under the N86 adapter and the
-          # N84 rules, with fake driver seams: 14 scenarios and four planted mutants,
+          # N84 rules, with fake driver seams: 17 scenarios and seven planted mutants,
           # host only. The port is not linked into any image yet.
           netnative-radio-board-tests = netnative.radioBoardTests;
+          # Task N88. The runtime binding of the zrb_* seams and the core 0 dispatch
+          # of the radio service: 28 scenarios, with a real core 1 thread, a compile check
+          # of the CYW43_NETUTILS guard, and ten planted mutants, host only. The image
+          # does not link them yet.
+          netnative-radio-runtime-tests = netnative.radioRuntimeTests;
           # Task N23. The resolver over the pinned lwIP DNS client with the
           # flush patch, a fake netif and a scripted DNS server.
           netnative-resolver-tests = netnative.resolverTests;

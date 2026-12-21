@@ -400,7 +400,10 @@ static void p_fill(void *ctx, zn_link_snapshot_t *snapshot) {
     if (!hardware_here()) {
         return;
     }
-    (void)zn_station_observe(&B.station, snapshot);
+    // Publishing reads the link without consuming it: a refusal, the renumber
+    // signal or the NO_ADDRESS step of a changed address must reach the next
+    // observation (zn_station_snapshot).
+    zn_station_snapshot(&B.station, snapshot);
     if (zn_ap_observe(&B.ap, NULL)) {
         (void)zn_ap_observe(&B.ap, snapshot);
     }
@@ -462,6 +465,9 @@ static void p_capabilities(void *ctx, znr_caps_t *out) {
 // ---- public ---------------------------------------------------------------------
 
 int znr_radio_board_start(void) {
+    if (!zrb_ready()) {
+        return ZNR_E_INVAL;
+    }
     if (B.init) {
         return ZNR_E_INVAL;
     }

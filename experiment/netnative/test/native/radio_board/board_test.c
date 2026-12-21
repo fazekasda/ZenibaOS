@@ -34,9 +34,12 @@ static struct {
     int join_polls;        // observations before a join finishes
     int final_reading;     // the reading a finished join settles on
     bool leftover_address; // the station shows an address after a stop
+    bool renumber_pending; // an address changed: the next observation reads NO_ADDRESS once
     int station_runs, join_calls, last_action;
     char joined_ssid[40], joined_key[80];
     bool power_on, power_fail;
+    bool ready;            // zrb_ready: the runtime is initialised
+    int station_inits, ap_inits; // calls to the adapter inits, for the start refusal
     // access point
     int ap_starts, open_starts, ap_stops, dhcp_starts, dhcp_stops;
     bool ap_driver_fail, ap_lie_open, ap_stop_sticks;
@@ -63,6 +66,7 @@ static void check(bool ok, const char *what) {
 // Station adapter (firmware/net/station.h).
 void zn_station_init(zn_station_t *st, cyw43_t *cyw) {
     (void)cyw;
+    F.station_inits++;
     memset(st, 0, sizeof *st);
 }
 
@@ -103,6 +107,11 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
         }
     }
     o.reading = (int8_t)F.reading;
+    if (F.renumber_pending && F.reading == ZN_STATION_UP) {
+        // station.c: a renumbering is one observation that is not up.
+        o.reading = ZN_STATION_NO_ADDRESS;
+        F.renumber_pending = false;
+    }
     if (snap != NULL) {
         if (F.reading == ZN_STATION_UP || F.leftover_address) {
             snap->valid |= ZN_LINK_HAS_ADDRESS;
@@ -117,6 +126,22 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
     return o;
 }
 
+// Publishing reads the snapshot fields and consumes nothing: the renumber signal
+// and the refusal stay for the next observation (station.c zn_station_snapshot).
+void zn_station_snapshot(zn_station_t *st, zn_link_snapshot_t *snap) {
+    (void)st;
+    bool up = F.reading == ZN_STATION_UP && !F.renumber_pending;
+    if (up || F.leftover_address) {
+        snap->valid |= ZN_LINK_HAS_ADDRESS;
+    }
+    if (up) {
+        snap->address[0] = 192;
+        snap->address[1] = 168;
+        snap->address[2] = 1;
+        snap->address[3] = 20;
+    }
+}
+
 int zn_station_set_power_save(zn_station_t *st, bool on) {
     (void)st;
     F.power_on = on;
@@ -126,6 +151,7 @@ int zn_station_set_power_save(zn_station_t *st, bool on) {
 // Access point adapter (firmware/net/ap.h).
 void zn_ap_init(zn_ap_t *ap, cyw43_t *cyw) {
     (void)cyw;
+    F.ap_inits++;
     memset(ap, 0, sizeof *ap);
 }
 
@@ -204,6 +230,9 @@ void znx_xfer_interrupt(uint32_t *ended) {
 // Runtime seams.
 void zrb_serial_lock(void) {}
 void zrb_serial_unlock(void) {}
+bool zrb_ready(void) {
+    return F.ready;
+}
 uint32_t zrb_core(void) {
     return F.core;
 }
@@ -255,6 +284,7 @@ static znr_grant_t grant;
 
 static void setup(void) {
     memset(&F, 0, sizeof F);
+    F.ready = true;
     F.now = 1000;
     F.probe = ZNX_RADIO_PROBE_SAVED;
     F.has_saved = true;
@@ -546,10 +576,39 @@ static void configure_caps_clients(void) {
     puts("ok configure_caps_clients");
 }
 
+// N88: a publish reads the link without consuming it. The renumber signal waits
+// for the next observation, which reads NO_ADDRESS once.
+static void publish_keeps_renumber_signal(void) {
+    setup();
+    F.reading = ZN_STATION_UP;
+    F.renumber_pending = true;
+    steps(1); // the board publishes: the fill reads the snapshot
+    check(F.renumber_pending, "a publish left the renumber signal for the next observation");
+    zn_station_observation_t o = zn_station_observe(NULL, NULL);
+    check(o.reading == ZN_STATION_NO_ADDRESS, "the next observation reads NO_ADDRESS once");
+    check(!F.renumber_pending, "the observation consumed the signal");
+    puts("ok publish_keeps_renumber_signal");
+}
+
+static void board_start_refused_before_init(void) {
+    memset(&F, 0, sizeof F);
+    F.now = 1000;
+    F.ready = false; // the runtime is not initialised
+    check(znr_radio_board_start() == ZNR_E_INVAL, "start refused before init");
+    check(F.station_inits == 0 && F.ap_inits == 0, "no station or AP adapter is initialised");
+    check(znr_radio_service_table() == NULL, "no service table is registered");
+    F.ready = true;
+    check(znr_radio_board_start() == ZNR_OK, "start succeeds once the runtime is ready");
+    check(F.station_inits == 1 && F.ap_inits == 1, "the adapters initialise once, on the ready start");
+    check(znr_radio_service_table() != NULL, "the service table is registered after the ready start");
+    puts("ok board_start_refused_before_init");
+}
+
 static const struct {
     const char *name;
     void (*fn)(void);
 } scenarios[] = {
+    {"board_start_refused_before_init", board_start_refused_before_init},
     {"open_hotspot", open_hotspot},
     {"protected_hotspot", protected_hotspot},
     {"protected_fail_closed", protected_fail_closed},
@@ -565,6 +624,7 @@ static const struct {
     {"stop_ap_clean_no_reboot", stop_ap_clean_no_reboot},
     {"wrong_core_no_hardware", wrong_core_no_hardware},
     {"configure_caps_clients", configure_caps_clients},
+    {"publish_keeps_renumber_signal", publish_keeps_renumber_signal},
 };
 
 int main(int argc, char **argv) {

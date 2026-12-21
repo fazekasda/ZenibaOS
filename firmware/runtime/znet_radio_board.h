@@ -95,9 +95,10 @@ znr_board_stats_t znr_radio_board_stats(void);
 //     key_len 0..64 into the declared buffers and nothing beyond them. The board
 //     rejects other lengths as NOT_FOUND.
 //  5. Refusal consumption. The board drains a join refusal by calling
-//     zn_station_observe, which consumes the one-shot refusal flag (station.h).
-//     A non-consuming station read would break that drain and must come with
-//     its own drain.
+//     zn_station_observe, which consumes the one-shot refusal flag, the renumber
+//     signal and the address last reported up (station.h). Publishing reads the
+//     link with zn_station_snapshot, which consumes none of them, so a publish
+//     never swallows the observation that a join or a renumbering depends on.
 //  6. Presence. STOP_AP and CLEAR take the AP hardware presence from the return
 //     of zn_ap_stop (ap.c ap_down: the interface bit or the netif survives). No
 //     ap.c change is needed; zn_ap_observe is not used for presence.
@@ -109,6 +110,9 @@ znr_board_stats_t znr_radio_board_stats(void);
 // The serial lock of the adapter. Not recursive. Called only by the adapter.
 void zrb_serial_lock(void);
 void zrb_serial_unlock(void);
+// True once the runtime is initialised. Adapter entries (the board start and the
+// core 0 dispatch) refuse before it: nothing reaches the serial lock early.
+bool zrb_ready(void);
 // The calling core, 0 or 1.
 uint32_t zrb_core(void);
 // Monotonic milliseconds.
