@@ -90,6 +90,10 @@ bool znr_radio_runtime_save_selection(const uint8_t *ssid, size_t ssid_len, cons
 // Wipes and removes the saved selection. Safe when there is none.
 void znr_radio_runtime_forget_selection(void);
 
+// True when the saved selection names this SSID. Reads the name only: no key leaves
+// the record. False when there is no selection or the lengths differ.
+bool znr_radio_runtime_selection_names(const uint8_t *ssid, size_t ssid_len);
+
 // Binds the Settings busy source: returns the ZNX_RADIO_PROBE_TRIAL and
 // ZNX_RADIO_PROBE_WRITING bits that apply now. NULL unbinds (fail closed).
 void znr_radio_runtime_bind_settings(uint32_t (*busy)(void));

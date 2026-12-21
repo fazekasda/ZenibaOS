@@ -19,7 +19,7 @@ cc=${CC:-gcc}
 cflags=(-std=c11 -Wall -Wextra -Werror -pedantic -D_POSIX_C_SOURCE=200809L)
 runtime_scenarios=(
   init_once init_claim_fails core_clock_epoch lock_order saved_refused saved_bounds
-  saved_replace_wipes saved_forget_wipes busy_probe dhcp_success dhcp_failure_atomic
+  saved_replace_wipes saved_names saved_forget_wipes busy_probe dhcp_success dhcp_failure_atomic
   dhcp_start_idempotent preinit_guards serial_pairing
 )
 dispatch_scenarios=(

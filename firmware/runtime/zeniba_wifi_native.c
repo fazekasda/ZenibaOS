@@ -163,18 +163,20 @@ static void lk_reset(void) {
     zwn_port_lock();
     real_rules->reset();
     ZNR_SAVED_CHANGED();
+    ZNR_SAVED_JOIN_DROP();
     zwn_port_unlock();
 }
 static void lk_attach(const void *service) {
     zwn_port_lock();
     real_rules->attach(service);
     ZNR_SAVED_CHANGED();
+    ZNR_SAVED_JOIN_DROP();
     zwn_port_unlock();
 }
 LK_V(load, (int current, zwn_summary_t *out), (current, out))
 LK_R(int, valid, (int which, const uint8_t *text, size_t len), (which, text, len))
 LK_PROFILE_R(int, save, (const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int select, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, key, kl, select, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_EDIT(r, select, ssid, sl, key, kl))
-LK_PROFILE_R(int, select, (const uint8_t *ssid, size_t sl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_CHANGED())
+LK_PROFILE_R(int, select, (const uint8_t *ssid, size_t sl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_SELECT(r, ssid, sl))
 LK_PROFILE_R(int, forget, (const uint8_t *ssid, size_t sl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_CHANGED())
 LK_PROFILE_R(int, replace, (const uint8_t *old, size_t ol, const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int select, zwn_summary_t *out, zwn_err_t *err), (old, ol, ssid, sl, key, kl, select, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_EDIT(r, select, ssid, sl, key, kl))
 LK_PROFILE_R(int, edit, (const uint8_t *ssid, size_t sl, const uint8_t *new_ssid, size_t nl, const uint8_t *key, size_t kl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, new_ssid, nl, key, kl, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_CHANGED())
@@ -182,19 +184,44 @@ LK_STATION_R(int, start, (zwn_err_t *err), (err), (znr_adm_settings_refuse(err),
 LK_STATION_V(reconnect, (zwn_outcome_t *out), (out), znr_adm_settings_refuse_outcome(out))
 LK_R(uint32_t, request, (void), ())
 LK_R(int, result, (uint32_t n, zwn_outcome_t *out), (n, out))
-LK_STATION_R(int, poll, (zwn_op_t *op), (op), 0)
 #if ZNR_RADIO_LIFECYCLE
-// N91: a join that saves may change the selection before its outcome is known, so the
-// record is forgotten after the call (the hook sits inside the admitted path). A join
-// refused by admission never ran: it changes nothing, and the saved record stays.
+// N92: the core 0 poll may finish a join that saves, and its profile write then runs
+// under this lock and admission. The pending copy is settled from the trial the poll
+// left (znet_saved_join.h). A poll refused by admission never ran: nothing settles.
+static int lk_poll(zwn_op_t *op) {
+    zwn_port_lock();
+    int r = 0;
+    if (znr_adm_settings_enter()) {
+        r = real_rules->poll(op);
+        zwn_trial_t t;
+        memset(&t, 0, sizeof t);
+        bool have = real_rules->trial(&t) != 0;
+        znr_lifecycle_saved_join_settle(have, t.n, t.phase);
+        znr_adm_settings_leave();
+    }
+    zwn_port_unlock();
+    return r;
+}
+// N92: a join that saves keeps the committed record while it runs (its profile write is
+// in the poll). When the join starts a trial, the caller's SSID and key become the pending
+// copy; a join refused by admission or by the rules starts no trial and changes nothing,
+// and a join that replaces a trial drops the earlier copy. A join without save drops it.
 static int lk_join_network(const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int save,
     const uint8_t *replace, size_t rl, int discard, uint32_t timeout_ms, zwn_trial_t *out,
     zwn_err_t *err) {
     zwn_port_lock();
     int r;
     if (znr_adm_settings_enter()) {
+        zwn_trial_t before;
+        memset(&before, 0, sizeof before);
+        bool had = real_rules->trial(&before) != 0;
         r = real_rules->join_network(ssid, sl, key, kl, save, replace, rl, discard, timeout_ms, out, err);
-        ZNR_SAVED_CHANGED_IF(save);
+        zwn_trial_t after;
+        memset(&after, 0, sizeof after);
+        if (real_rules->trial(&after) != 0 && (!had || after.n != before.n)) {
+            znr_lifecycle_saved_join_start(save != 0 && r == 0 && after.phase == ZWN_T_JOINING,
+                after.n, ssid, sl, key, kl);
+        }
         znr_adm_settings_leave();
     } else {
         znr_adm_settings_refuse(err);
@@ -204,6 +231,7 @@ static int lk_join_network(const uint8_t *ssid, size_t sl, const uint8_t *key, s
     return r;
 }
 #else
+LK_STATION_R(int, poll, (zwn_op_t *op), (op), 0)
 LK_R(int, join_network, (const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int save, const uint8_t *replace, size_t rl, int discard, uint32_t timeout_ms, zwn_trial_t *out, zwn_err_t *err), (ssid, sl, key, kl, save, replace, rl, discard, timeout_ms, out, err))
 #endif
 LK_STATION_R(int, cancel_join, (zwn_trial_t *out, zwn_err_t *err), (out, err), (znr_adm_settings_refuse(err), -1))

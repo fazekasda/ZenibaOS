@@ -17,7 +17,8 @@ int hook_user(const uint8_t *s, size_t sl, const uint8_t *k, size_t kl, int sele
     (void)rc;
     (void)select;
     ZNR_SAVED_EDIT(rc, select, s, sl, k, kl);
-    ZNR_SAVED_CHANGED_IF(select);
+    ZNR_SAVED_SELECT(rc, s, sl);
     ZNR_SAVED_CHANGED();
+    ZNR_SAVED_JOIN_DROP();
     return 0;
 }
