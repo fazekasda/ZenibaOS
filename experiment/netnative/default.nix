@@ -4390,6 +4390,9 @@ CMAKE
         ../../firmware/net/net_abi.h
         ../../firmware/net/radio_rules.h
         ../../firmware/runtime/znet_radio.h
+        ../../firmware/runtime/znet_radio_admission.c
+        ../../firmware/runtime/znet_radio_admission.h
+        ../../firmware/runtime/zeniba_wifi_native.h
         ../../firmware/runtime/znet_radio_service.c
         ../../firmware/runtime/znet_radio_service.h
         ../../firmware/src/net
@@ -4407,7 +4410,7 @@ CMAKE
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'radio service adapter host tests: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 10
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 14
       mkdir "$out"
       cp test-log "$out/"
     '';
@@ -4539,6 +4542,43 @@ CMAKE
     '';
   };
 
+  # N91: station admission (firmware/runtime/znet_radio_admission.c). The radio
+  # transition and the Settings station calls exclude each other in both
+  # directions, under one atomic word. Host only, with a race seam that orders the
+  # two sides inside the compare-and-swap window, real threads on both sides, and
+  # the Settings station wrappers of zeniba_wifi_native.c compiled from their real
+  # source with the gate off and on: 11 scenarios, 2 wrapper scenarios each gate,
+  # and twelve planted mutants. Gated: no image links it.
+  radioAdmissionTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-radio-admission-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/radio_admission
+        ../../firmware/runtime/zeniba_wifi_native.c
+        ../../firmware/runtime/zeniba_wifi_native.h
+        ../../firmware/runtime/znet_radio_admission.c
+        ../../firmware/runtime/znet_radio_admission.h
+      ];
+    };
+    nativeBuildInputs = [ pkgs.perl ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      bash "$src/experiment/netnative/test/native/radio_admission/run.sh" "$src" "$TMPDIR/radio-admission" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      grep -qx 'radio admission host tests: ok' test-log
+      grep -qx 'ok   all 11 admission scenarios pass' test-log
+      grep -qx 'ok   Settings station wrappers, gate 0 (3 scenarios)' test-log
+      grep -qx 'ok   Settings station wrappers, gate 1 (3 scenarios)' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 12
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # N84: the production radio FFI (firmware/src/net/ffi/radio.rs over radio.rs,
   # the C contract firmware/net/radio_rules.h) as one Rust staticlib with a
   # layout and constant harness, and smoke.c run against it. Then five planted
@@ -4582,6 +4622,7 @@ in
     radioBoardTests
     radioRuntimeTests
     radioLifecycleTests
+    radioAdmissionTests
     renamed
     serviceLink
     workflowTests

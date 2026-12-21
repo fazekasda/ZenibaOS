@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# N91: station admission (firmware/runtime/znet_radio_admission.c) on its own:
+# the radio transition and the Settings station calls exclude each other in both
+# directions, the refusals change nothing, and the race windows are ordered by a
+# seam, not timed. Each scenario runs in its own process. A last scenario runs
+# real threads on both sides. Then each mutant below is planted in a copy of the
+# admission source and must make at least one scenario fail.
+#
+# usage: run.sh <repository root> <work directory>
+#
+# Needs a C compiler (CC, default gcc) and POSIX threads. Writes only below the
+# work directory. NO_MUTANTS=1 runs the scenarios only.
+set -euo pipefail
+
+root=$1
+work=$2
+here=$(cd "$(dirname "$0")" && pwd)
+cc=${CC:-gcc}
+cflags=(-std=c11 -Wall -Wextra -Werror -pedantic -D_POSIX_C_SOURCE=200809L)
+scenarios=(
+  radio_then_settings_refused settings_then_radio_refused settings_nests
+  leave_without_enter_is_noop radio_admission_idempotent refusal_changes_nothing
+  refusal_contract stats_count race_settings_in_radio_window race_radio_in_settings_window
+  concurrent_exclusion
+)
+
+# Each mutant: a label and a perl substitution on the admission source.
+mutant_label=(
+  'settings_ignores_radio'
+  'radio_ignores_settings'
+  'radio_store_not_cas'
+  'settings_store_not_cas'
+  'radio_end_keeps_admission'
+  'radio_not_idempotent'
+  'leave_underflows'
+  'refusal_text_empty'
+  'outcome_not_refused'
+  'refusal_not_counted'
+)
+mutant_edit=(
+  's/if \(\(w & ADM_RADIO\) != 0 \|\| \(w \/ ADM_ONE_SETTINGS\) >= ADM_SETTINGS_MAX\) \{/if ((w \/ ADM_ONE_SETTINGS) >= ADM_SETTINGS_MAX) {/'
+  's/        if \(\(w \/ ADM_ONE_SETTINGS\) != 0\) \{\n            bump\(&n_radio_refused\);/        if (0) {\n            bump(&n_radio_refused);/'
+  's/        if \(atomic_compare_exchange_weak\(&word, &w, w \| ADM_RADIO\)\) \{/        atomic_store(&word, w | ADM_RADIO);\n        if (1) {/'
+  's/        if \(atomic_compare_exchange_weak\(&word, &w, w \+ ADM_ONE_SETTINGS\)\) \{/        atomic_store(&word, w + ADM_ONE_SETTINGS);\n        if (1) {/'
+  's/    atomic_fetch_and\(&word, ~ADM_RADIO\);/    (void)0;/'
+  's/        if \(\(w & ADM_RADIO\) != 0\) \{\n            return true;/        if (0) {\n            return true;/'
+  's/        if \(\(w \/ ADM_ONE_SETTINGS\) == 0\) \{\n            return; \/\/ no count held: nothing to give back/        if (0) {\n            return;/'
+  's/    err->len = \(uint16_t\)\(sizeof REFUSED_TEXT - 1\);\n    memcpy\(err->text/    err->len = 0;\n    memcpy(err->text/'
+  's/    out->state = ZWN_REFUSED;/    out->state = ZWN_FAILED;/'
+  's/            bump\(&n_radio_refused\);\n            return false;/            return false;/'
+)
+
+# The tree is the files the test reads, laid out as in the repository.
+tree=$work/tree
+rm -rf "$tree"
+mkdir -p "$tree/firmware/runtime"
+cp --no-preserve=mode "$root/firmware/runtime/znet_radio_admission.c" \
+  "$root/firmware/runtime/znet_radio_admission.h" "$root/firmware/runtime/zeniba_wifi_native.h" \
+  "$tree/firmware/runtime/"
+chmod -R u+w "$tree"
+src=$tree/firmware/runtime
+inc=(-I "$src" -I "$here")
+
+# The admission source is built with the race seam; the production build has
+# none, so it is checked separately with no seam header.
+build() {
+  local exe=$1 admission_src=$2
+  local obj=$work/obj.$$
+  mkdir -p "$obj"
+  "$cc" "${cflags[@]}" -include "$here/hook_seam.h" "${inc[@]}" -c "$admission_src" -o "$obj/admission.o"
+  "$cc" "${cflags[@]}" "${inc[@]}" -c "$here/admission_test.c" -o "$obj/test.o"
+  "$cc" -o "$exe" "$obj/admission.o" "$obj/test.o" -lpthread
+  rm -rf "$obj"
+}
+
+# Runs every scenario of the program $1, logging to $work. Returns 1 on the first
+# failing scenario, after printing its log.
+run_all() {
+  local exe=$1 tag=$2 s
+  for s in "${scenarios[@]}"; do
+    if ! timeout 120 "$exe" "$s" > "$work/log-$tag-$s" 2>&1; then
+      cat "$work/log-$tag-$s"
+      return 1
+    fi
+    cat "$work/log-$tag-$s"
+  done
+}
+
+status=0
+build "$work/admission" "$src/znet_radio_admission.c"
+echo "ok   admission and test built with -Wall -Wextra -Werror -pedantic"
+
+# The production source compiles with no seam: the race point is then empty.
+if "$cc" "${cflags[@]}" "${inc[@]}" -fsyntax-only "$src/znet_radio_admission.c"; then
+  echo "ok   the admission source compiles without the race seam"
+else
+  echo "FAIL the admission source does not compile without the race seam"
+  status=1
+fi
+
+if run_all "$work/admission" clean; then
+  echo "ok   all ${#scenarios[@]} admission scenarios pass"
+else
+  echo "FAIL admission scenarios"
+  status=1
+fi
+
+# The Settings station wrappers. The region of the real binding between the first
+# LK_R definition and the last station wrapper is copied out and compiled with
+# fake rules, with the gate off and on. The MicroPython shapes stay out.
+src_c=$root/firmware/runtime/zeniba_wifi_native.c
+start=$(grep -n '^#define LK_R(' "$src_c" | cut -d: -f1)
+end=$(grep -n '^LK_STATION_R(int, forget_all' "$src_c" | cut -d: -f1)
+if [ -z "$start" ] || [ -z "$end" ]; then
+  echo "FAIL the wrapper region of zeniba_wifi_native.c was not found"
+  status=1
+else
+  sed -n "${start},${end}p" "$src_c" > "$work/lk_region.inc"
+  "$cc" "${cflags[@]}" -c "$src/znet_radio_admission.c" -o "$work/admission-plain.o"
+  for gate in 0 1; do
+    if "$cc" "${cflags[@]}" -Wno-unused-function -DZNR_RADIO_LIFECYCLE=$gate -I "$work" "${inc[@]}" \
+      -o "$work/settings-gate-$gate" "$here/settings_gate.c" "$work/admission-plain.o" \
+      && "$work/settings-gate-$gate" > "$work/settings-gate-$gate.log" 2>&1; then
+      cat "$work/settings-gate-$gate.log"
+    else
+      cat "$work/settings-gate-$gate.log" 2>/dev/null || true
+      echo "FAIL Settings station wrappers, gate $gate"
+      status=1
+    fi
+  done
+fi
+
+if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ]; then
+  original=$work/original-admission.c
+  cp "$src/znet_radio_admission.c" "$original"
+  for m in "${!mutant_edit[@]}"; do
+    perl -0pi -e "${mutant_edit[m]}" "$src/znet_radio_admission.c"
+    if cmp -s "$src/znet_radio_admission.c" "$original"; then
+      echo "FAIL mutant ${mutant_label[m]} did not apply"
+      status=1
+      cp "$original" "$src/znet_radio_admission.c"
+      continue
+    fi
+    if ! build "$work/mutant$m" "$src/znet_radio_admission.c" > "$work/mutant$m.build" 2>&1; then
+      echo "FAIL mutant ${mutant_label[m]} does not build"
+      cat "$work/mutant$m.build"
+      status=1
+    elif run_all "$work/mutant$m" "m$m" > "$work/mutant$m.log" 2>&1; then
+      echo "FAIL mutant ${mutant_label[m]} was not caught"
+      status=1
+    else
+      echo "ok   mutant $((m + 1)) caught: ${mutant_label[m]}"
+    fi
+    cp "$original" "$src/znet_radio_admission.c"
+  done
+fi
+
+# Planted defects in the wrapper region itself. Each must make the gated build fail.
+if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ] && [ -f "$work/lk_region.inc" ]; then
+  region_labels=('settings_call_skips_admission' 'settings_count_not_released')
+  region_edits=(
+    's/if \(znr_adm_settings_enter\(\)\) \{/if (1) {/g'
+    's/znr_adm_settings_leave\(\);/(void)0;/g'
+  )
+  cp "$work/lk_region.inc" "$work/lk_region.orig"
+  for m in "${!region_edits[@]}"; do
+    n=$((${#mutant_label[@]} + m + 1))
+    perl -0pi -e "${region_edits[m]}" "$work/lk_region.inc"
+    if cmp -s "$work/lk_region.inc" "$work/lk_region.orig"; then
+      echo "FAIL mutant ${region_labels[m]} did not apply"
+      status=1
+    elif "$cc" "${cflags[@]}" -Wno-unused-function -DZNR_RADIO_LIFECYCLE=1 -I "$work" "${inc[@]}" \
+        -o "$work/region-mutant$m" "$here/settings_gate.c" "$work/admission-plain.o" \
+      && "$work/region-mutant$m" > "$work/region-mutant$m.log" 2>&1; then
+      echo "FAIL mutant ${region_labels[m]} was not caught"
+      status=1
+    else
+      echo "ok   mutant $n caught: ${region_labels[m]}"
+    fi
+    cp "$work/lk_region.orig" "$work/lk_region.inc"
+  done
+fi
+
+if [ "$status" -eq 0 ]; then
+  echo "radio admission host tests: ok"
+fi
+exit "$status"

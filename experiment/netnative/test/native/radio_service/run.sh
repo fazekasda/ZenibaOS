@@ -25,7 +25,8 @@ scenarios=(
   async_stop_station_target async_stop_protected_key second_switch_keeps_target
   stop_wait_control owner_stop_keeps_wait release_keeps_wait force_stop_keeps_wait
   reset_replaces_wait
-  publish_dedupe
+  publish_dedupe settings_holds_entries radio_transition_refuses_settings sync_switch_releases
+  drain_wait_holds_admission
 )
 
 # Each mutant: a label, and a perl substitution on the adapter copy. Each must
@@ -41,6 +42,10 @@ mutant_label=(
   'refused_switch_wipes_staged_target'
   'settle_clears_wait_on_none'
   'report_leaves_wait_open'
+  'transition_ignores_admission'
+  'step_not_admitted'
+  'leave_ends_admission_early'
+  'report_keeps_admission'
 )
 mutant_edit=(
   's/if \(R\.in_call && R\.owner == me\) \{/if (0) {/'
@@ -52,7 +57,11 @@ mutant_edit=(
   's/static void finish_switch\(void\) \{\n/static void finish_switch(void) {\n    wipe_target();\n/'
   's/    rc = znx_radio_switch\(/    memcpy(\&R.target, target, sizeof R.target);\n    rc = znx_radio_switch(/; s/        R\.stats\.refused\+\+;/        wipe_target();\n        R.stats.refused++;/'
   's/static void carry\(znx_radio_action_t act\) \{\n/static void carry(znx_radio_action_t act) {\n    R.waiting = false;\n/'
-  's/    R\.waiting = false;\n    wipe_target\(\);\n    R\.stats\.reports\+\+;/    wipe_target();\n    R.stats.reports++;/'
+  's/    R\.waiting = false;\n    R\.switch_open = false;/    R.switch_open = false;/'
+  's/    if \(transition && !znr_adm_radio_begin\(\)\) \{/    if (transition \&\& 0 \&\& !znr_adm_radio_begin()) {/'
+  's/    if \(!R\.init \|\| enter\(true\) != ZNR_OK\) \{/    if (!R.init || enter(false) != ZNR_OK) {/'
+  's/    if \(!transition_active\(\)\) \{\n        znr_adm_radio_end\(\);/    if (!transition_active() || 1) {\n        znr_adm_radio_end();/'
+  's/    R\.switch_open = false;\n    wipe_target\(\);/    wipe_target();/'
 )
 
 # The adapter's includes are relative to firmware/runtime, so the tree is a
@@ -64,6 +73,10 @@ cp --no-preserve=mode "$root/firmware/net/net_abi.h" "$root/firmware/net/radio_r
 cp -R --no-preserve=mode "$root/firmware/src/net" "$tree/firmware/src/net"
 cp --no-preserve=mode "$root/firmware/runtime/znet_radio.h" "$root/firmware/runtime/znet_radio_service.h" \
   "$root/firmware/runtime/znet_radio_service.c" "$tree/firmware/runtime/"
+# N91: the station admission the adapter takes, and the Settings refusal types it names.
+cp --no-preserve=mode "$root/firmware/runtime/znet_radio_admission.h" \
+  "$root/firmware/runtime/znet_radio_admission.c" "$root/firmware/runtime/zeniba_wifi_native.h" \
+  "$tree/firmware/runtime/"
 chmod -R u+w "$tree"
 
 # Builds the radio rules staticlib from the Rust sources under $1 into $2.
@@ -80,7 +93,8 @@ build_rules() {
 build_test() {
   local adapter=$1 lib=$2 exe=$3
   "$cc" "${cflags[@]}" -I "$here/stub" -I "$tree/firmware/net" -I "$tree/firmware/runtime" \
-    -o "$exe" "$here/service.c" "$adapter" "$lib" -lpthread -ldl -lm
+    -o "$exe" "$here/service.c" "$adapter" "$tree/firmware/runtime/znet_radio_admission.c" "$lib" \
+    -lpthread -ldl -lm
 }
 
 # Runs every scenario with the test program $1, logging to $work. Returns 1 on

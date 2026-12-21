@@ -12,6 +12,7 @@
 
 #include "../net/radio_rules.h"
 #include "znet_radio.h"
+#include "znet_radio_admission.h"
 #include "znet_radio_service.h"
 
 // A switch runs a few actions in a row (at most nine kinds, once each in a
@@ -25,6 +26,9 @@ static struct {
     volatile bool in_call;
     uint32_t owner;      // the core inside the current entry
     bool waiting;        // an asynchronous action waits for poll
+    // A switch the rules accepted and have not yet reported. With waiting, it
+    // is the radio transition that holds station admission (N91).
+    bool switch_open;
     uint8_t pending;     // ZNX_RADIO_ACT_* of the waiting action
     uint32_t pending_epoch;
     znr_radio_ports_t ports;
@@ -36,21 +40,37 @@ static struct {
 
 // ---- entry, serialization and secrets -----------------------------------------
 
-static int enter(void) {
+// transition: the entry can start driver work, so it takes station admission
+// (N91) under the lock. A refused entry changes nothing and returns BUSY.
+static int enter(bool transition) {
     uint32_t me = R.ports.caller(R.ports.ctx);
     if (R.in_call && R.owner == me) {
         R.stats.busy++;
         return ZNR_E_BUSY;
     }
     R.ports.lock(R.ports.ctx);
+    if (transition && !znr_adm_radio_begin()) {
+        R.stats.settings_refused++;
+        R.ports.unlock(R.ports.ctx);
+        return ZNR_E_BUSY;
+    }
     R.in_call = true;
     R.owner = me;
     R.stats.entries++;
     return ZNR_OK;
 }
 
+// Admission ends with the transition: no driver action waits and no switch is
+// open. Until then it stays with the radio, so a Settings station call is refused.
+static bool transition_active(void) {
+    return R.waiting || R.switch_open;
+}
+
 static void leave(void) {
     R.in_call = false;
+    if (!transition_active()) {
+        znr_adm_radio_end();
+    }
     R.ports.unlock(R.ports.ctx);
 }
 
@@ -119,6 +139,7 @@ static void finish_switch(void) {
     // A report exists only once the rules have finished the switch: nothing
     // is awaited any more, and nothing of it needs keeping.
     R.waiting = false;
+    R.switch_open = false;
     wipe_target();
     R.stats.reports++;
     zn_status_t st = ZN_STATUS_OK;
@@ -266,7 +287,7 @@ static void carry(znx_radio_action_t act) {
 static int svc_claim(void *ctx, uint8_t slot, uint32_t generation, int takeover, znr_grant_t *out,
     int *fresh) {
     (void)ctx;
-    int rc = enter();
+    int rc = enter(true);
     if (rc != ZNR_OK) {
         return rc;
     }
@@ -283,7 +304,7 @@ static int svc_claim(void *ctx, uint8_t slot, uint32_t generation, int takeover,
 
 static int svc_release(void *ctx, const znr_grant_t *grant) {
     (void)ctx;
-    int rc = enter();
+    int rc = enter(true);
     if (rc != ZNR_OK) {
         return rc;
     }
@@ -300,7 +321,7 @@ static int svc_release(void *ctx, const znr_grant_t *grant) {
 
 static int svc_switch(void *ctx, const znr_grant_t *grant, const znr_target_t *target) {
     (void)ctx;
-    int rc = enter();
+    int rc = enter(true);
     if (rc != ZNR_OK) {
         return rc;
     }
@@ -322,6 +343,7 @@ static int svc_switch(void *ctx, const znr_grant_t *grant, const znr_target_t *t
     // Only an accepted switch stages its target. Its start action reads it;
     // carry() wipes it at the start boundary, and finish_switch at the report.
     memcpy(&R.target, target, sizeof R.target);
+    R.switch_open = true;
     carry(act);
     leave();
     return ZNR_OK;
@@ -329,7 +351,7 @@ static int svc_switch(void *ctx, const znr_grant_t *grant, const znr_target_t *t
 
 static int svc_configure(void *ctx, const znr_grant_t *grant, const znr_config_t *config) {
     (void)ctx;
-    int rc = enter();
+    int rc = enter(true);
     if (rc != ZNR_OK) {
         return rc;
     }
@@ -350,7 +372,7 @@ static int svc_configure(void *ctx, const znr_grant_t *grant, const znr_config_t
 
 static int svc_clients(void *ctx, const znr_grant_t *grant, uint8_t macs[][6], uint32_t cap) {
     (void)ctx;
-    int rc = enter();
+    int rc = enter(false);
     if (rc != ZNR_OK) {
         return rc;
     }
@@ -366,7 +388,7 @@ static int svc_clients(void *ctx, const znr_grant_t *grant, uint8_t macs[][6], u
 
 static void svc_capabilities(void *ctx, znr_caps_t *out) {
     (void)ctx;
-    if (enter() != ZNR_OK) {
+    if (enter(false) != ZNR_OK) {
         memset(out, 0, sizeof *out);
         return;
     }
@@ -376,7 +398,7 @@ static void svc_capabilities(void *ctx, znr_caps_t *out) {
 
 static int svc_holder(void *ctx, znr_grant_t *out) {
     (void)ctx;
-    if (enter() != ZNR_OK) {
+    if (enter(false) != ZNR_OK) {
         return 0;
     }
     znx_radio_grant_t g;
@@ -390,7 +412,7 @@ static int svc_holder(void *ctx, znr_grant_t *out) {
 
 static void svc_owner_stopped(void *ctx, uint8_t slot, uint32_t generation) {
     (void)ctx;
-    if (enter() != ZNR_OK) {
+    if (enter(true) != ZNR_OK) {
         return;
     }
     znx_radio_action_t act = {ZNX_RADIO_ACT_NONE, 0, 0};
@@ -402,7 +424,7 @@ static void svc_owner_stopped(void *ctx, uint8_t slot, uint32_t generation) {
 
 static void svc_force_stop(void *ctx, uint8_t cause) {
     (void)ctx;
-    if (enter() != ZNR_OK) {
+    if (enter(true) != ZNR_OK) {
         return;
     }
     znx_radio_action_t act = {ZNX_RADIO_ACT_NONE, 0, 0};
@@ -416,7 +438,7 @@ static void svc_force_stop(void *ctx, uint8_t cause) {
 // and the waiting action, if any, goes on.
 static void svc_reset(void *ctx) {
     (void)ctx;
-    if (enter() != ZNR_OK) {
+    if (enter(true) != ZNR_OK) {
         return;
     }
     znx_radio_action_t act = {ZNX_RADIO_ACT_NONE, 0, 0};
@@ -469,7 +491,7 @@ const znr_service_t *znr_radio_service_table(void) {
 }
 
 void znr_radio_service_step(void) {
-    if (!R.init || enter() != ZNR_OK) {
+    if (!R.init || enter(true) != ZNR_OK) {
         return;
     }
     if (R.waiting) {

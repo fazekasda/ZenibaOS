@@ -48,6 +48,9 @@
 #include "../net/scan_service.h"
 #include "zeniba_wifi_native.h"
 #include "znet_radio_lifecycle.h"
+#if ZNR_RADIO_LIFECYCLE
+#include "znet_radio_admission.h"
+#endif
 
 // ---- state ----
 
@@ -90,6 +93,40 @@ static void zwn_expire_current(void);
         real_rules->name args;                                                                 \
         zwn_port_unlock();                                                                     \
     }
+// N91: the station-changing calls also take station admission
+// (znet_radio_admission.h). While a radio transition holds the station, such a
+// call is refused at once and changes nothing: the rules are not reached, and
+// the refusal is the call's own error (WifiError REFUSED) or outcome. Each call
+// that runs holds one count for its duration. Gate 0 expands to the plain wrapper.
+#if ZNR_RADIO_LIFECYCLE
+#define LK_STATION_R(ret, name, params, args, refused)                                         \
+    static ret lk_##name params {                                                              \
+        zwn_port_lock();                                                                       \
+        ret r;                                                                                 \
+        if (znr_adm_settings_enter()) {                                                        \
+            r = real_rules->name args;                                                         \
+            znr_adm_settings_leave();                                                          \
+        } else {                                                                               \
+            r = refused;                                                                       \
+        }                                                                                      \
+        zwn_port_unlock();                                                                     \
+        return r;                                                                              \
+    }
+#define LK_STATION_V(name, params, args, refused)                                              \
+    static void lk_##name params {                                                             \
+        zwn_port_lock();                                                                       \
+        if (znr_adm_settings_enter()) {                                                        \
+            real_rules->name args;                                                             \
+            znr_adm_settings_leave();                                                          \
+        } else {                                                                               \
+            refused;                                                                           \
+        }                                                                                      \
+        zwn_port_unlock();                                                                     \
+    }
+#else
+#define LK_STATION_R(ret, name, params, args, refused) LK_R(ret, name, params, args)
+#define LK_STATION_V(name, params, args, refused) LK_V(name, params, args)
+#endif
 LK_V(reset, (void), ())
 LK_V(attach, (const void *service), (service))
 LK_V(load, (int current, zwn_summary_t *out), (current, out))
@@ -99,17 +136,17 @@ LK_R(int, select, (const uint8_t *ssid, size_t sl, zwn_summary_t *out, zwn_err_t
 LK_R(int, forget, (const uint8_t *ssid, size_t sl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, out, err))
 LK_R(int, replace, (const uint8_t *old, size_t ol, const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int select, zwn_summary_t *out, zwn_err_t *err), (old, ol, ssid, sl, key, kl, select, out, err))
 LK_R(int, edit, (const uint8_t *ssid, size_t sl, const uint8_t *new_ssid, size_t nl, const uint8_t *key, size_t kl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, new_ssid, nl, key, kl, out, err))
-LK_R(int, start, (zwn_err_t *err), (err))
-LK_V(reconnect, (zwn_outcome_t *out), (out))
+LK_STATION_R(int, start, (zwn_err_t *err), (err), (znr_adm_settings_refuse(err), ZWN_E_WIFI))
+LK_STATION_V(reconnect, (zwn_outcome_t *out), (out), znr_adm_settings_refuse_outcome(out))
 LK_R(uint32_t, request, (void), ())
 LK_R(int, result, (uint32_t n, zwn_outcome_t *out), (n, out))
 LK_R(int, poll, (zwn_op_t *op), (op))
-LK_R(int, join_network, (const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int save, const uint8_t *replace, size_t rl, int discard, uint32_t timeout_ms, zwn_trial_t *out, zwn_err_t *err), (ssid, sl, key, kl, save, replace, rl, discard, timeout_ms, out, err))
-LK_R(int, cancel_join, (zwn_trial_t *out, zwn_err_t *err), (out, err))
+LK_STATION_R(int, join_network, (const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int save, const uint8_t *replace, size_t rl, int discard, uint32_t timeout_ms, zwn_trial_t *out, zwn_err_t *err), (ssid, sl, key, kl, save, replace, rl, discard, timeout_ms, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI))
+LK_STATION_R(int, cancel_join, (zwn_trial_t *out, zwn_err_t *err), (out, err), (znr_adm_settings_refuse(err), -1))
 LK_R(int, trial, (zwn_trial_t *out), (out))
-LK_R(int, disable, (zwn_disabled_t *out, zwn_err_t *err), (out, err))
-LK_R(int, forget_network, (const uint8_t *ssid, size_t sl, zwn_forgot_t *out, zwn_err_t *err), (ssid, sl, out, err))
-LK_R(int, forget_all, (int confirm, zwn_forgot_t *out, zwn_err_t *err), (confirm, out, err))
+LK_STATION_R(int, disable, (zwn_disabled_t *out, zwn_err_t *err), (out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI))
+LK_STATION_R(int, forget_network, (const uint8_t *ssid, size_t sl, zwn_forgot_t *out, zwn_err_t *err), (ssid, sl, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI))
+LK_STATION_R(int, forget_all, (int confirm, zwn_forgot_t *out, zwn_err_t *err), (confirm, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI))
 LK_R(int, source, (void), ())
 
 void zwn_init(const zwn_rules_t *rules) {

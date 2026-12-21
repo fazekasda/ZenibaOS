@@ -26,6 +26,14 @@
 // action and ports->poll reports whether it has finished; both run only inside
 // an entry, so the rules see one action at a time.
 //
+// Station admission (N91). Every entry that can start driver work (claim,
+// release, switch, configure, owner stop, force stop, VM reset and the step) first
+// takes station admission from znet_radio_admission.h. It is refused with BUSY
+// while a Settings station call holds the station, and then changes nothing. It
+// is held from the first accepted action until the transition has ended (no
+// action waits and no switch is open), and released then. The read-only entries
+// (holder, clients, capabilities) take none.
+//
 // Epochs. The interface epoch is the one the rules put in CLEAR and START
 // actions, passed to the board unchanged. VM epochs come from ports->vm_epoch
 // and are used once per VM through the reset entry; a repeat is refused by the
@@ -113,6 +121,7 @@ typedef struct {
     uint32_t switches;    // switch requests that reached the rules
     uint32_t refused;     // of them refused by the rules (nothing changed)
     uint32_t reports;     // finished switch reports taken
+    uint32_t settings_refused; // entries refused BUSY: a Settings station call had the station
 } znr_radio_stats_t;
 
 // Starts the adapter for the first VM: initializes the rules once, with
