@@ -67,7 +67,7 @@ uint64_t mp_hal_time_ns(void) { return (uint64_t)fake_now_ms * 1000000ull; }
 
 /* radio */
 cyw43_t cyw43_state;
-int cyw43_wifi_link_status(cyw43_t *self, int itf) { (void)self;(void)itf; return 0; }
+int cyw43_tcpip_link_status(cyw43_t *self, int itf) { (void)self;(void)itf; return 0; }
 void cyw43_wifi_set_up(cyw43_t *self, int itf, bool up, uint32_t country) { (void)self;(void)itf;(void)up;(void)country; }
 
 /* mbedtls */

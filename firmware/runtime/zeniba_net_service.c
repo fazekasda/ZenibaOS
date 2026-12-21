@@ -892,7 +892,10 @@ static void scan_read(void *ctx, zn_scan_station_t *out) {
     CYW43_THREAD_ENTER
     out->active = (cyw43_state.itf_state & (1u << CYW43_ITF_STA)) != 0;
     out->ap = (cyw43_state.itf_state & (1u << CYW43_ITF_AP)) != 0;
-    out->status = cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA);
+    // The TCP/IP status, not the join-only one: it reads CYW43_LINK_UP once
+    // the station holds an address, as station.c does, so a connected
+    // station is no longer refused as joining after DHCP.
+    out->status = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
     CYW43_THREAD_EXIT
     out->epoch = S.epoch;
 }
