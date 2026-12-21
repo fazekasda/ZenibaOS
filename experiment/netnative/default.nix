@@ -4411,6 +4411,46 @@ CMAKE
     '';
   };
 
+  # N87: the production board ports (firmware/runtime/znet_radio_board.c) under
+  # the N86 adapter and the N84 rules, with fake driver seams: 15 scenarios and
+  # five planted mutants of the board port. Host only; the port is not linked
+  # into any image yet.
+  radioBoardTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-radio-board-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/radio_board
+        ./test/native/radio_ffi/harness.rs.in
+        ./test/native/radio_service/stub
+        ../../firmware/net
+        ../../firmware/runtime/znet_radio.h
+        ../../firmware/runtime/znet_radio_service.c
+        ../../firmware/runtime/znet_radio_service.h
+        ../../firmware/runtime/znet_radio_board.c
+        ../../firmware/runtime/znet_radio_board.h
+        ../../firmware/src/net
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      bash "$src/experiment/netnative/test/native/radio_board/run.sh" "$src" "$TMPDIR/radio-board" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      grep -qx 'radio board port host tests: ok' test-log
+      grep -qx 'ok   all 15 scenarios pass against the production board port' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 5
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # N84: the production radio FFI (firmware/src/net/ffi/radio.rs over radio.rs,
   # the C contract firmware/net/radio_rules.h) as one Rust staticlib with a
   # layout and constant harness, and smoke.c run against it. Then five planted
@@ -4451,6 +4491,7 @@ in
     fullCheck
     radioFfiTests
     radioServiceTests
+    radioBoardTests
     renamed
     serviceLink
     workflowTests
