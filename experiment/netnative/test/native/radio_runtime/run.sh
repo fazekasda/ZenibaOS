@@ -20,11 +20,12 @@ cflags=(-std=c11 -Wall -Wextra -Werror -pedantic -D_POSIX_C_SOURCE=200809L)
 runtime_scenarios=(
   init_once init_claim_fails core_clock_epoch lock_order saved_refused saved_bounds
   saved_replace_wipes saved_forget_wipes busy_probe dhcp_success dhcp_failure_atomic
+  dhcp_start_idempotent preinit_guards
 )
 dispatch_scenarios=(
   direct_on_core0 core1_served_on_core0 switch_target_wiped clients_capped caps_and_holder
   void_ops many_in_order timeout_never_runs replacement_after_timeout drop_pending
-  unbound_refused
+  unbound_refused poll_off_core0 void_timeout_counted
 )
 
 # Each mutant: a label, the target that must catch it (runtime or dispatch), the
@@ -38,11 +39,12 @@ mutant_label=(
   'epoch_zero_handed_out'
   'clients_not_capped'
   'core1_runs_adapter_directly'
+  'dhcp_start_not_idempotent'
 )
-mutant_target=(runtime runtime runtime runtime runtime dispatch dispatch)
+mutant_target=(runtime runtime runtime runtime runtime dispatch dispatch runtime)
 mutant_file=(
   znet_radio_runtime.c znet_radio_runtime.c znet_radio_runtime.c znet_radio_runtime.c
-  znet_radio_runtime.c znet_radio_dispatch.c znet_radio_dispatch.c
+  znet_radio_runtime.c znet_radio_dispatch.c znet_radio_dispatch.c znet_radio_runtime.c
 )
 mutant_edit=(
   's/ssid_len > ZRB_SAVED_SSID_MAX \|\|/ssid_len > ZRB_SAVED_SSID_MAX + 1u ||/'
@@ -52,6 +54,7 @@ mutant_edit=(
   's/    if \(\+\+R\.epoch == 0\) \{\n        \+\+R\.epoch;\n    \}\n/    ++R.epoch;\n/'
   's/    if \(cap > ZNR_CLIENTS_MAX\) \{\n        cap = ZNR_CLIENTS_MAX;\n    \}\n//'
   's/static bool on_hw_core\(void\) \{\n    return zrb_core\(\) == ZRB_HW_CORE;/static bool on_hw_core(void) {\n    return 1;/'
+  's/    if \(R\.dhcp_up\) \{/    if (0) {/'
 )
 
 # The tree is a copy of the directories the tests read, laid out as in the
@@ -104,6 +107,30 @@ build_runtime "$work/runtime"
 echo "ok   runtime binding and its test built with -Wall -Wextra -Werror -pedantic"
 build_dispatch "$work/dispatch"
 echo "ok   core 0 dispatch and its test built with -Wall -Wextra -Werror -pedantic"
+
+# The DHCP owner guard (znet_radio_runtime.c): the pinned driver's stock netutils
+# server (CYW43_NETUTILS=1) collides with this server on port 67, so the runtime
+# refuses to compile with it unless the image has disabled it. Compile-only checks.
+runtime_src=$tree/firmware/runtime/znet_radio_runtime.c
+syntax_runtime() {
+  "$cc" "${cflags[@]}" -fsyntax-only -I "$test_dir/stub" -I "$tree/firmware/net" "$@" "$runtime_src"
+}
+if syntax_runtime -DCYW43_NETUTILS=1 > "$work/netutils.log" 2>&1; then
+  echo "FAIL CYW43_NETUTILS=1 without ZRB_STOCK_AP_DHCP_OFF compiled"
+  status=1
+elif ! grep -q "second AP DHCP server" "$work/netutils.log"; then
+  echo "FAIL the refusal does not name the port 67 collision"
+  cat "$work/netutils.log"
+  status=1
+else
+  echo "ok   CYW43_NETUTILS=1 without ZRB_STOCK_AP_DHCP_OFF is refused at compile time"
+fi
+if syntax_runtime -DCYW43_NETUTILS=1 -DZRB_STOCK_AP_DHCP_OFF=1 && syntax_runtime -DCYW43_NETUTILS=0; then
+  echo "ok   the runtime compiles with ZRB_STOCK_AP_DHCP_OFF set, and with CYW43_NETUTILS=0"
+else
+  echo "FAIL the runtime does not compile with the DHCP owner guard satisfied"
+  status=1
+fi
 
 if run_all "$work/runtime" clean "${runtime_scenarios[@]}"; then
   echo "ok   all ${#runtime_scenarios[@]} runtime scenarios pass"

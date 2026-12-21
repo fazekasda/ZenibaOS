@@ -30,6 +30,16 @@
 #include "znet_radio_board.h"
 #include "znet_radio_runtime.h"
 
+// DHCP owner (hard prerequisite, see znet_radio_runtime.h). With the stock
+// netutils server enabled in the pinned driver, the driver starts its own
+// server on port 67 when the AP comes up, and zrb_dhcp_start would collide with
+// it. An image that builds with CYW43_NETUTILS=1 must define
+// ZRB_STOCK_AP_DHCP_OFF, which it may only do once that stock start is removed
+// from the driver's AP path.
+#if defined(CYW43_NETUTILS) && CYW43_NETUTILS && !defined(ZRB_STOCK_AP_DHCP_OFF)
+#error "CYW43_NETUTILS=1 starts a second AP DHCP server on port 67; disable the stock start (define ZRB_STOCK_AP_DHCP_OFF) first"
+#endif
+
 // The transfer table (N42, xfer.rs) and the scan table (N25) report their live
 // state through these FFI calls. They take no lock of this file.
 uint32_t znx_xfer_live_count(void);
@@ -52,6 +62,7 @@ static struct {
     uint32_t epoch;          // the last VM epoch handed out
     uint32_t (*settings_busy)(void);
     dhcp_server_t dhcp;      // the access point's DHCP server, AP-only
+    bool dhcp_up;            // dhcp is initialised and owned by zrb_dhcp_start
     // The saved selection. Present only with a usable SSID; the key is wiped
     // on replacement and on forget.
     bool saved_present;
@@ -97,6 +108,10 @@ bool znr_radio_runtime_init(void) {
 
 bool znr_radio_runtime_save_selection(const uint8_t *ssid, size_t ssid_len, const uint8_t *key,
     size_t key_len) {
+    // Before init there is no lock: refuse, so nothing is stored unguarded.
+    if (!R.init) {
+        return false;
+    }
     // A refused replacement leaves the record as it was.
     if (ssid == NULL || ssid_len == 0 || ssid_len > ZRB_SAVED_SSID_MAX ||
         key_len > ZRB_SAVED_KEY_MAX || (key == NULL && key_len != 0)) {
@@ -116,6 +131,10 @@ bool znr_radio_runtime_save_selection(const uint8_t *ssid, size_t ssid_len, cons
 }
 
 void znr_radio_runtime_forget_selection(void) {
+    if (!R.init) {
+        wipe_saved(); // no lock before init; nothing can be reading the record
+        return;
+    }
     uint32_t irq = spin_lock_blocking(R.saved_lock);
     wipe_saved();
     spin_unlock(R.saved_lock, irq);
@@ -163,6 +182,12 @@ uint32_t zrb_country(void) {
 // The probe bits the rules need, read now. TRAFFIC covers live transfers and
 // held transfer slots; sockets are not yet in the probe (see the N88 notes).
 uint32_t zrb_busy_probe(void) {
+    // Before init the saved record and the Settings state are unknown: report
+    // every blocking state, so no switch runs.
+    if (!R.init) {
+        return ZNX_RADIO_PROBE_TRAFFIC | ZNX_RADIO_PROBE_SCAN_BUSY | ZNX_RADIO_PROBE_TRIAL |
+            ZNX_RADIO_PROBE_WRITING;
+    }
     uint32_t bits = 0;
     if (znx_xfer_live_count() != 0 || znx_xfer_held() != 0) {
         bits |= ZNX_RADIO_PROBE_TRAFFIC;
@@ -188,6 +213,9 @@ uint32_t zrb_busy_probe(void) {
 // writes nothing and returns false, with out zeroed.
 bool zrb_saved_selection(zrb_saved_t *out) {
     memset(out, 0, sizeof *out);
+    if (!R.init) {
+        return false; // no lock before init: no selection is reported
+    }
     bool ok = false;
     uint32_t irq = spin_lock_blocking(R.saved_lock);
     if (R.saved_present && R.saved_ssid_len >= 1 && R.saved_ssid_len <= ZRB_SAVED_SSID_MAX &&
@@ -207,23 +235,33 @@ bool zrb_saved_selection(zrb_saved_t *out) {
 // The access point's DHCP server, AP-only: bound to port 67 on the netif that
 // holds 192.168.4.1/24 and nowhere else (N50). Atomic: on failure the server
 // is deinitialised here, so no state or UDP PCB is left for the caller to undo.
+// Idempotent: a start while the server is up returns 0 without a second init,
+// so a second init can never leave the first server's PCB orphaned on port 67.
 int zrb_dhcp_start(void) {
     ip_addr_t ip;
     ip_addr_t nm;
-    IP_ADDR4(&ip, 192, 168, 4, 1);
-    IP_ADDR4(&nm, 255, 255, 255, 0);
+    IP_ADDR4(&ip, 192, 168, 4, 1);  // ZN_AP_ADDRESS_HOST
+    IP_ADDR4(&nm, 255, 255, 255, 0); // ZN_AP_NETMASK_HOST
     CYW43_THREAD_ENTER;
+    if (R.dhcp_up) {
+        CYW43_THREAD_EXIT;
+        return 0;
+    }
     dhcp_server_init(&R.dhcp, &ip, &nm);
     int status = dhcp_server_status(&R.dhcp);
     if (status != 0) {
         dhcp_server_deinit(&R.dhcp);
+    } else {
+        R.dhcp_up = true;
     }
     CYW43_THREAD_EXIT;
     return status;
 }
 
+// Idempotent: stopping a server that is not up does nothing harmful.
 void zrb_dhcp_stop(void) {
     CYW43_THREAD_ENTER;
     dhcp_server_deinit(&R.dhcp);
+    R.dhcp_up = false;
     CYW43_THREAD_EXIT;
 }

@@ -4454,8 +4454,8 @@ CMAKE
   # N88: the runtime binding of the zrb_* seams (firmware/runtime/znet_radio_runtime.c)
   # and the core 0 dispatch of the radio service (znet_radio_dispatch.c). Host
   # only, with pico-sdk, CYW43, DHCP and FFI stubs, and a real core 1 thread
-  # against core 0: 11 runtime and 11 dispatch scenarios, and seven planted
-  # mutants. Not linked into any image yet.
+  # against core 0: 13 runtime and 13 dispatch scenarios, a compile check of the
+  # CYW43_NETUTILS guard, and eight planted mutants. Not linked into any image yet.
   radioRuntimeTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-radio-runtime-tests";
     src = fs.toSource {
@@ -4483,9 +4483,10 @@ CMAKE
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'radio runtime host tests: ok' test-log
-      grep -qx 'ok   all 11 runtime scenarios pass' test-log
-      grep -qx 'ok   all 11 dispatch scenarios pass (core 1 threads, core 0 polling)' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 7
+      grep -qx 'ok   all 13 runtime scenarios pass' test-log
+      grep -qx 'ok   CYW43_NETUTILS=1 without ZRB_STOCK_AP_DHCP_OFF is refused at compile time' test-log
+      grep -qx 'ok   all 13 dispatch scenarios pass (core 1 threads, core 0 polling)' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 8
       mkdir "$out"
       cp test-log "$out/"
     '';

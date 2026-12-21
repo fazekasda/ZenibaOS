@@ -22,10 +22,28 @@
 // deadlines.
 //
 // Bounds. Core 1 waits at most ZRD_WAIT_MS for a POSTED call to be taken. A
-// wait that ends unanswered returns ZNR_E_BUSY (or nothing, for the void
-// calls), and the adapter never sees that call. Clients are capped at
-// ZNR_CLIENTS_MAX. Each answer carries the sequence number of the call it
-// answers, and core 1 discards an answer with another number as stale.
+// wait that ends unanswered returns ZNR_E_BUSY, and the adapter never sees that
+// call. Clients are capped at ZNR_CLIENTS_MAX. Each answer carries the sequence
+// number of the call it answers, and core 1 discards an answer with another
+// number as stale.
+//
+// After TAKEN. Once core 0 has taken a call, core 1 waits for its answer with no
+// deadline of its own. This is bounded only by the adapter entry that core 0
+// runs, which is itself bounded by the adapter's deadlines and the driver's
+// calls. That bound must be shown on hardware before the dispatch is wired
+// (acceptance item in znet_radio_runtime.h); the host test cannot show it.
+//
+// Void calls (reset, owner stop, force stop). These return nothing. When core 0
+// does not take one in time it never runs, and the caller learns nothing: the
+// call is counted in void_timeouts. A lifecycle that depends on the call, such
+// as shutdown, Sleep or USB handoff, must run the adapter's own call from core 0
+// (not through the dispatch) or must check the counter and treat the teardown
+// as not done. The image must not rely on a silent void timeout to end a
+// session.
+//
+// Core 0 only. znr_radio_dispatch_poll() and znr_radio_dispatch_drop() must run
+// on ZRB_HW_CORE. A poll on any other core changes nothing and counts as
+// wrong_core.
 //
 // Secrets. The switch target is copied into the mailbox and wiped by the core
 // that used it, both after the call and when it is dropped.
@@ -57,6 +75,9 @@ typedef struct {
     uint32_t dropped;   // posted calls core 0 dropped
     uint32_t busy;      // core 1 calls refused because the mailbox was taken
     uint32_t stale;     // answers with another sequence number, discarded
+    uint32_t void_timeouts; // reset, owner stop or force stop that core 1 gave up on:
+                            // the call never ran, and the caller got no answer
+    uint32_t wrong_core;    // znr_radio_dispatch_poll() called off core 0: ignored
 } znr_dispatch_stats_t;
 
 // The service table to bind. Its functions run the adapter on core 0 and

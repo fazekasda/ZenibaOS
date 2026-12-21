@@ -451,6 +451,51 @@ static void s_unbound_refused(void) {
     puts("ok   an unbound adapter refuses a posted call without running it");
 }
 
+// A poll from core 1 is ignored: the posted call stays posted, nothing runs, and
+// the refusal is counted. Only core 0 may serve.
+static void s_poll_off_core0(void) {
+    fresh_fake(0);
+    tls_core = 0;
+    c1_body = body_timeout_claim;
+    pthread_t t;
+    check(pthread_create(&t, NULL, core1_main, NULL) == 0, "thread created");
+    while (__atomic_load_n(&M.state, __ATOMIC_ACQUIRE) != ST_POSTED) {
+        ZRD_RELAX();
+    }
+    tls_core = 1; // this thread now plays core 1 and polls
+    for (int i = 0; i < 5; i++) {
+        znr_radio_dispatch_poll();
+    }
+    tls_core = 0;
+    check(A.calls == 0, "a poll off core 0 ran nothing");
+    check(__atomic_load_n(&M.state, __ATOMIC_ACQUIRE) == ST_POSTED, "the call is still posted");
+    check(znr_radio_dispatch_stats().wrong_core == 5, "each refused poll is counted");
+    check(pthread_join(t, NULL) == 0, "thread joined");
+    check(c1_timeout_rc == ZNR_E_BUSY, "the unserved call times out BUSY");
+    check(znr_radio_dispatch_stats().served == 0, "nothing served");
+    puts("ok   a poll from core 1 serves nothing and is counted");
+}
+
+// A reset that core 0 never takes ends BUSY on core 1, and the abandonment is
+// counted, so a lifecycle caller can check it instead of assuming the reset ran.
+static void body_void_timeout(void) {
+    table()->reset(NULL);
+}
+
+static void s_void_timeout_counted(void) {
+    fresh_fake(0);
+    tls_core = 0;
+    c1_body = body_void_timeout;
+    pthread_t t;
+    check(pthread_create(&t, NULL, core1_main, NULL) == 0, "thread created");
+    check(pthread_join(t, NULL) == 0, "thread joined");
+    znr_radio_dispatch_poll();
+    check(A.resets == 0, "an abandoned reset never ran");
+    check(znr_radio_dispatch_stats().void_timeouts == 1, "the abandoned void call is counted");
+    check(znr_radio_dispatch_stats().timeouts == 1, "and is also a timeout");
+    puts("ok   an abandoned reset is counted as a void timeout and never runs late");
+}
+
 typedef void (*scenario_t)(void);
 static const struct {
     const char *name;
@@ -467,6 +512,8 @@ static const struct {
     {"replacement_after_timeout", s_replacement_after_timeout},
     {"drop_pending", s_drop_pending},
     {"unbound_refused", s_unbound_refused},
+    {"poll_off_core0", s_poll_off_core0},
+    {"void_timeout_counted", s_void_timeout_counted},
 };
 
 int main(int argc, char **argv) {

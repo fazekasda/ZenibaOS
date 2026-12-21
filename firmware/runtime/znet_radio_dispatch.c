@@ -106,6 +106,9 @@ static int post(zrd_call_t *c) {
             if (__atomic_compare_exchange_n(&M.state, &expected, ST_IDLE, false, __ATOMIC_ACQ_REL,
                     __ATOMIC_ACQUIRE)) {
                 M.stats.timeouts++; // core 0 will not take it now
+                if (c->op == OP_OWNER_STOPPED || c->op == OP_FORCE_STOP || c->op == OP_RESET) {
+                    M.stats.void_timeouts++; // the lifecycle call did not happen
+                }
                 break;
             }
             continue; // core 0 took it just now: wait for the answer
@@ -383,6 +386,12 @@ static void serve(zrd_call_t *c) {
 }
 
 void znr_radio_dispatch_poll(void) {
+    // Only core 0 runs posted calls. Off core 0 the poll changes nothing: the
+    // adapter must never run on core 1, and a posted call stays for core 0.
+    if (!on_hw_core()) {
+        M.stats.wrong_core++;
+        return;
+    }
     uint32_t expected = ST_POSTED;
     if (!__atomic_compare_exchange_n(&M.state, &expected, ST_TAKEN, false, __ATOMIC_ACQ_REL,
             __ATOMIC_ACQUIRE)) {

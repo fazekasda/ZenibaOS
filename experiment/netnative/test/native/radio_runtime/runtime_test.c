@@ -23,6 +23,7 @@ static struct {
     int claims_fail;
     int cyw_enter, cyw_exit;
     int dhcp_init_err;   // 0: the init succeeds
+    int dhcp_inits;      // calls to dhcp_server_init
     int dhcp_deinits;
     uint32_t xfer_live, xfer_held, scan_running;
     // Lock trace: 2*id for a take and 2*id+1 for a release; a held lock is a bug.
@@ -90,6 +91,7 @@ void cyw43_stub_exit(void) {
 cyw43_t cyw43_state;
 
 void dhcp_server_init(dhcp_server_t *d, ip_addr_t *ip, ip_addr_t *nm) {
+    F.dhcp_inits++;
     d->ip = ip->addr;
     d->nm = nm->addr;
     d->pcbs = 0;
@@ -323,6 +325,40 @@ static void s_dhcp_failure_atomic(void) {
     puts("ok   a failed AP DHCP start leaves no state and reports its own status");
 }
 
+// A second start while the server is up does not init it again: the first
+// server's UDP PCB on port 67 would be orphaned otherwise.
+static void s_dhcp_start_idempotent(void) {
+    start();
+    check(zrb_dhcp_start() == 0, "first start");
+    check(zrb_dhcp_start() == 0, "second start while up returns success");
+    check(F.dhcp_inits == 1, "the server is initialised once");
+    check(F.dhcp_deinits == 0 && R.dhcp.pcbs == 1, "the first server is still the one bound");
+    zrb_dhcp_stop();
+    check(zrb_dhcp_start() == 0 && F.dhcp_inits == 2, "a start after stop initialises again");
+    zrb_dhcp_stop();
+    zrb_dhcp_stop(); // a second stop is safe
+    check(F.dhcp_deinits == 3 && R.dhcp.pcbs == 0, "each stop deinitialises what is up");
+    puts("ok   a second AP DHCP start does not orphan the first server's port 67 PCB");
+}
+
+// Before init nothing is locked, nothing is stored, and every blocking state is
+// reported. The process takes no lock and no record.
+static void s_preinit_guards(void) {
+    memset(&F, 0, sizeof F);
+    check(!R.init, "fresh process is not initialised");
+    check(!znr_radio_runtime_save_selection(ssid_a, 8, key_a, 8), "save before init refused");
+    check(!R.saved_present, "a refused save stores nothing");
+    znr_radio_runtime_forget_selection(); // safe with no lock
+    check(!R.saved_present && R.saved_ssid_len == 0, "forget before init leaves no record");
+    zrb_saved_t out;
+    memset(&out, 0xA5, sizeof out);
+    check(!zrb_saved_selection(&out) && all_zero(&out, sizeof out), "no selection before init");
+    check(zrb_busy_probe() == (ZNX_RADIO_PROBE_TRAFFIC | ZNX_RADIO_PROBE_SCAN_BUSY |
+        ZNX_RADIO_PROBE_TRIAL | ZNX_RADIO_PROBE_WRITING), "pre-init probe reports every blocking bit");
+    check(F.trace_len == 0 && locks_claimed == 0, "no lock is taken before init");
+    puts("ok   before init, save refuses, forget and reads are safe, the probe fails closed");
+}
+
 typedef void (*scenario_t)(void);
 static const struct {
     const char *name;
@@ -339,6 +375,8 @@ static const struct {
     {"busy_probe", s_busy_probe},
     {"dhcp_success", s_dhcp_success},
     {"dhcp_failure_atomic", s_dhcp_failure_atomic},
+    {"dhcp_start_idempotent", s_dhcp_start_idempotent},
+    {"preinit_guards", s_preinit_guards},
 };
 
 int main(int argc, char **argv) {

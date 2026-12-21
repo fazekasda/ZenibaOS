@@ -23,6 +23,42 @@
 // need) come from the Settings binding through
 // znr_radio_runtime_bind_settings(). Until it is bound they are reported as
 // set, so a switch is refused rather than run under an unknown Settings state.
+//
+// Settings lock contract. The busy callback runs inside an adapter entry, with
+// the serial lock held and the saved-selection lock not held. It must take no
+// lock of this binding and must not call back into the radio. Settings calls
+// that change the saved record (znr_radio_runtime_save_selection and
+// _forget_selection) take only the saved-selection lock, never the serial lock,
+// so they may run on core 1 and wait at most one short critical section.
+//
+// Before init. znr_radio_runtime_init() is the first call. Until it has run,
+// save_selection refuses, forget_selection wipes the record without a lock,
+// zrb_saved_selection reports none, and zrb_busy_probe reports every blocking
+// bit, so nothing runs. zrb_serial_lock() is not guarded: the board must not
+// be started before init (the image's boot order, below).
+//
+// DHCP owner (hard prerequisite). Exactly one AP DHCP server may bind port 67.
+// zrb_dhcp_start() is that server (the N50 server, AP-only). The pinned CYW43
+// driver starts its own stock netutils server during AP bring-up when
+// CYW43_NETUTILS is 1; that server would collide with this one on port 67. The
+// image must build with CYW43_NETUTILS=0 or with the stock start removed from
+// the driver, and then define ZRB_STOCK_AP_DHCP_OFF. This file refuses to
+// compile with CYW43_NETUTILS=1 unless ZRB_STOCK_AP_DHCP_OFF is also defined
+// (run.sh checks that refusal).
+//
+// Integration acceptance (required before the dependent row links this file):
+//  1. Image audit: the driver's AP path starts no DHCP server of its own, shown
+//     on a hotspot start (one listener on port 67, the N50 instance).
+//  2. Core 0 loop calls znr_radio_dispatch_poll() at least every service step,
+//     and no core 1 call is answered only by the timeout.
+//  3. The post-TAKEN wait (znet_radio_dispatch.h) is shown bounded on hardware.
+//  4. Void lifecycle calls (reset, owner stop, force stop) on shutdown, Sleep
+//     and USB handoff either run from core 0 directly or check void_timeouts.
+//  5. Settings binding attaches its busy callback under the contract above.
+//  6. Image budgets (RAM and flash) and the image audit are updated by the
+//     dependent row; none of that is in this slice.
+// Boot order: znr_radio_runtime_init(), then znr_radio_board_start(), then
+// znr_bind(znr_radio_dispatch_table(), NULL), then the core 0 poll.
 
 #ifndef ZENIBA_NET_RADIO_RUNTIME_H
 #define ZENIBA_NET_RADIO_RUNTIME_H
