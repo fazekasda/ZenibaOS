@@ -143,9 +143,11 @@ static bool drive_to_quiet(void) {
     }
 }
 
-// N92 follow-up: a teardown or reset leaves no pending join copy behind, whatever it
-// proved. The copy is taken under the port lock, as its settle is. The lock is not held
-// by these callers (the service steps above take it in the poll).
+// N92 follow-up: a teardown or reset that passes the core check leaves no pending join
+// copy behind, whatever it proved. A call refused off the hardware core changes nothing,
+// the copy included: the radio keeps running and the trial still settles. The copy is
+// taken under the port lock, as its settle is. The lock is not held by these callers
+// (the service steps above take it in the poll).
 static void wipe_pending_join(void) {
     zwn_port_lock();
     znr_saved_join_drop(&pending_join);
@@ -153,10 +155,6 @@ static void wipe_pending_join(void) {
 }
 
 static bool quiesce_steps(const znr_lifecycle_owner_t *owners, size_t n, uint8_t cause) {
-    if (zrb_core() != ZRB_HW_CORE) {
-        L.stats.quiesce_refused++;
-        return false;
-    }
     // Admission closes first. A post racing this call is either refused or was
     // admitted before it and is dropped here. Nothing posted later is taken.
     if (!znr_radio_dispatch_close()) {
@@ -192,16 +190,17 @@ static bool quiesce_steps(const znr_lifecycle_owner_t *owners, size_t n, uint8_t
 }
 
 bool znr_lifecycle_quiesce(const znr_lifecycle_owner_t *owners, size_t n, uint8_t cause) {
+    // A call off the hardware core is refused before anything changes.
+    if (zrb_core() != ZRB_HW_CORE) {
+        L.stats.quiesce_refused++;
+        return false;
+    }
     bool ok = quiesce_steps(owners, n, cause);
     wipe_pending_join();
     return ok;
 }
 
 static bool vm_reset_steps(void) {
-    if (zrb_core() != ZRB_HW_CORE) {
-        L.stats.vm_reset_refused++;
-        return false;
-    }
     // Close, then wait for core 1 callers to leave, then reset, then reopen. A
     // caller that cannot leave in time, or a reopen that cannot be shown, fails the
     // reset closed: the result is false and nothing reports success with admission
@@ -244,6 +243,11 @@ static bool vm_reset_steps(void) {
 }
 
 bool znr_lifecycle_vm_reset(void) {
+    // A call off the hardware core is refused before anything changes.
+    if (zrb_core() != ZRB_HW_CORE) {
+        L.stats.vm_reset_refused++;
+        return false;
+    }
     bool ok = vm_reset_steps();
     wipe_pending_join();
     return ok;

@@ -4507,7 +4507,9 @@ CMAKE
   # clock: 25 scenarios with a real core 1 thread, the Settings hook compile check
   # with the gate off and on, and sixteen planted mutants (N90: 27 scenarios, the two
   # stuck-caller teardown contracts included; N92 follow-up: the pending join copy is
-  # wiped by quiesce and VM reset, 3 scenarios and 4 mutants). Gated: no image links it.
+  # wiped by quiesce and VM reset, 3 scenarios and 4 mutants; N93 review: a quiesce or
+  # VM reset refused off core 0 keeps the copy, 2 scenarios and 2 mutants, 32 scenarios
+  # and 18 mutants in all). Gated: no image links it.
   radioLifecycleTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-radio-lifecycle-tests";
     src = fs.toSource {
@@ -4540,9 +4542,9 @@ CMAKE
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'radio lifecycle host tests: ok' test-log
-      grep -qx 'ok   all 30 lifecycle scenarios pass' test-log
+      grep -qx 'ok   all 32 lifecycle scenarios pass' test-log
       grep -qx 'ok   the Settings hooks compile with the gate off and on' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 16
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 18
       mkdir "$out"
       cp test-log "$out/"
     '';

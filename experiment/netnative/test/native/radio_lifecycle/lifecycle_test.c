@@ -684,6 +684,52 @@ static void pending_copy_wiped_by_vm_reset(void) {
     puts("ok   a VM reset wipes the pending join copy under the port lock");
 }
 
+// A teardown or reset refused off core 0 changes nothing: the copy stays, and the
+// trial's later saved settle stores the network it named.
+static void settle_saved_stores_copy(void) {
+    znr_lifecycle_stats_t before = znr_lifecycle_stats();
+    znr_lifecycle_saved_join_settle(true, 5, ZWN_T_SAVED);
+    znr_lifecycle_stats_t after = znr_lifecycle_stats();
+    CHECK(after.saved_selected == before.saved_selected + 1);
+    CHECK(after.saved_refused == before.saved_refused);
+    CHECK(after.saved_changed == before.saved_changed);
+    zrb_saved_t out;
+    CHECK(zrb_saved_selection(&out));
+    CHECK(out.ssid_len == 4 && memcmp(out.ssid, "home", 4) == 0);
+    CHECK(out.key_len == 9 && memcmp(out.key, "password8", 9) == 0);
+}
+
+static void pending_copy_kept_by_refused_quiesce(void) {
+    fk_reset();
+    boot_ok();
+    arm_pending_copy();
+    const znr_lifecycle_owner_t owners[] = {{1, 5}};
+    int locks = fk_port_locks;
+    fk_set_core(1);
+    CHECK(znr_lifecycle_quiesce(owners, 1, 3) == false);
+    fk_set_core(0);
+    CHECK(fk_port_locks == locks); // no wipe ran
+    CHECK(znr_lifecycle_bound());
+    CHECK(znr_lifecycle_stats().quiesce_refused == 1);
+    settle_saved_stores_copy();
+    puts("ok   a quiesce refused off core 0 keeps the pending join copy: a later saved settle stores it");
+}
+
+static void pending_copy_kept_by_refused_vm_reset(void) {
+    fk_reset();
+    boot_ok();
+    arm_pending_copy();
+    int locks = fk_port_locks;
+    fk_set_core(1);
+    CHECK(znr_lifecycle_vm_reset() == false);
+    fk_set_core(0);
+    CHECK(fk_port_locks == locks);
+    CHECK(znr_lifecycle_bound());
+    CHECK(znr_lifecycle_stats().vm_reset_refused == 1);
+    settle_saved_stores_copy();
+    puts("ok   a VM reset refused off core 0 keeps the pending join copy: a later saved settle stores it");
+}
+
 struct scenario {
     const char *name;
     void (*run)(void);
@@ -720,6 +766,8 @@ static const struct scenario scenarios[] = {
     {"pending_copy_wiped_by_quiesce", pending_copy_wiped_by_quiesce},
     {"pending_copy_wiped_by_failed_quiesce", pending_copy_wiped_by_failed_quiesce},
     {"pending_copy_wiped_by_vm_reset", pending_copy_wiped_by_vm_reset},
+    {"pending_copy_kept_by_refused_quiesce", pending_copy_kept_by_refused_quiesce},
+    {"pending_copy_kept_by_refused_vm_reset", pending_copy_kept_by_refused_vm_reset},
 };
 
 int main(int argc, char **argv) {
