@@ -227,11 +227,7 @@ static int8_t reading_of(int status) {
     }
 }
 
-// The read behind zn_station_observe() (consume) and zn_station_snapshot()
-// (not consume). Only a consuming read changes st: the refusal, the renumber
-// signal and the address last reported up. A snapshot reports the reading the
-// next observation would give, without taking the one-shot signals.
-static zn_station_observation_t observe_core(zn_station_t *st, zn_link_snapshot_t *snap, bool consume) {
+zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t *snap) {
     cyw43_t *cyw = st->cyw;
     uint32_t address = 0;
     uint32_t netmask = 0;
@@ -264,9 +260,7 @@ static zn_station_observation_t observe_core(zn_station_t *st, zn_link_snapshot_
     zn_station_observation_t obs;
     obs.reading = reading_of(status);
     obs.refused = st->refused;
-    if (consume) {
-        st->refused = false;
-    }
+    st->refused = false;
 
     bool fresh;
     if (st->static_address != 0) {
@@ -275,27 +269,21 @@ static zn_station_observation_t observe_core(zn_station_t *st, zn_link_snapshot_
         fresh = bound;
     }
     bool renumbered = st->renumbered;
-    if (consume) {
-        st->renumbered = false;
-    }
+    st->renumbered = false;
 
     if (obs.reading == ZN_STATION_UP) {
         if (!fresh || address == 0) {
             obs.reading = ZN_STATION_NO_ADDRESS;
-            if (consume) {
-                st->up_address = 0;
-            }
+            st->up_address = 0;
         } else if (st->up_address != 0 && (renumbered || st->up_address != address)) {
             // One observation that is not up, so station.rs ends the old
             // interface epoch. The next one reads up with the new address.
             obs.reading = ZN_STATION_NO_ADDRESS;
-            if (consume) {
-                st->up_address = address;
-            }
-        } else if (consume) {
+            st->up_address = address;
+        } else {
             st->up_address = address;
         }
-    } else if (consume) {
+    } else {
         st->up_address = 0;
     }
 
@@ -359,10 +347,11 @@ static zn_station_observation_t observe_core(zn_station_t *st, zn_link_snapshot_
     return obs;
 }
 
-zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t *snap) {
-    return observe_core(st, snap, true);
-}
-
+// The publish read: the observation runs on a copy, so the one-shot signals (the
+// refusal, the renumber signal and the address last reported up) stay in st for
+// the next zn_station_observe(). The copy is discarded. zn_station_observe() is
+// unchanged, so the image code that calls it is byte-for-byte the same.
 void zn_station_snapshot(zn_station_t *st, zn_link_snapshot_t *snap) {
-    (void)observe_core(st, snap, false);
+    zn_station_t copy = *st;
+    (void)zn_station_observe(&copy, snap);
 }
