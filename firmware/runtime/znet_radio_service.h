@@ -42,6 +42,7 @@
 #include <stdint.h>
 
 #include "net_abi.h"
+#include "radio_rules.h"
 #include "znet_radio.h"
 
 typedef struct {

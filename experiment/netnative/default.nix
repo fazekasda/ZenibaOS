@@ -2640,6 +2640,7 @@ PYDUP
         ../../firmware/runtime/zeniba_ops.h
         ../../firmware/runtime/zeniba_supervisor.h
         ../../firmware/runtime/zeniba_wifi_native.h
+        ../../firmware/runtime/znet_radio_lifecycle.h
         ../../firmware/src/net/abi.rs
         ../../firmware/src/net/station.rs
         ../../firmware/src/net/ffi/sync.rs
@@ -4327,6 +4328,7 @@ CMAKE
             ../launcher/zeniba_ui.py
             ../../firmware/runtime/zeniba_wifi_native.c
             ../../firmware/runtime/zeniba_wifi_native.h
+            ../../firmware/runtime/znet_radio_lifecycle.h
           ];
         };
       }
@@ -4492,6 +4494,48 @@ CMAKE
     '';
   };
 
+  # N89: the production radio lifecycle (firmware/runtime/znet_radio_lifecycle.c)
+  # over the N88 runtime and dispatch, with fake board, service, Settings and
+  # clock: 17 scenarios with a real core 1 thread, the Settings hook compile check
+  # with the gate off and on, and eight planted mutants. Gated: no image links it.
+  radioLifecycleTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-radio-lifecycle-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/radio_lifecycle
+        ./test/native/radio_runtime/stub
+        ./test/native/radio_service/stub
+        ../../firmware/net
+        ../../firmware/runtime/zeniba_wifi_native.h
+        ../../firmware/runtime/znet_radio.h
+        ../../firmware/runtime/znet_radio_board.h
+        ../../firmware/runtime/znet_radio_dispatch.c
+        ../../firmware/runtime/znet_radio_dispatch.h
+        ../../firmware/runtime/znet_radio_lifecycle.c
+        ../../firmware/runtime/znet_radio_lifecycle.h
+        ../../firmware/runtime/znet_radio_runtime.c
+        ../../firmware/runtime/znet_radio_runtime.h
+        ../../firmware/runtime/znet_radio_service.h
+      ];
+    };
+    nativeBuildInputs = [ pkgs.perl ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      bash "$src/experiment/netnative/test/native/radio_lifecycle/run.sh" "$src" "$TMPDIR/radio-lifecycle" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      grep -qx 'radio lifecycle host tests: ok' test-log
+      grep -qx 'ok   all 17 lifecycle scenarios pass' test-log
+      grep -qx 'ok   the Settings hooks compile with the gate off and on' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 8
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   # N84: the production radio FFI (firmware/src/net/ffi/radio.rs over radio.rs,
   # the C contract firmware/net/radio_rules.h) as one Rust staticlib with a
   # layout and constant harness, and smoke.c run against it. Then five planted
@@ -4534,6 +4578,7 @@ in
     radioServiceTests
     radioBoardTests
     radioRuntimeTests
+    radioLifecycleTests
     renamed
     serviceLink
     workflowTests

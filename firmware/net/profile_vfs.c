@@ -160,6 +160,10 @@ void zpv_end(zpv_txn_t *t) {
     }
 }
 
+int zpv_writing(void) {
+    return s_busy != 0;
+}
+
 // One guarded method call. Only this frame calls nlr_push, and after a
 // longjmp it reads nothing but the buffer, so no caller variable can be
 // clobbered. Arguments are built inside the guard because building them
