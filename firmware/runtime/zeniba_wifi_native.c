@@ -130,15 +130,54 @@ static void zwn_expire_current(void);
 #define LK_STATION_R(ret, name, params, args, refused) LK_R(ret, name, params, args)
 #define LK_STATION_V(name, params, args, refused) LK_V(name, params, args)
 #endif
-LK_V(reset, (void), ())
-LK_V(attach, (const void *service), (service))
+// N92: a committed profile write. The rules change the saved profile, so the radio's
+// saved record is updated inside the same admitted call: `after` runs with the call's
+// own result r, while the Settings count is held and the port lock is taken, before any
+// radio transition can start. A call refused by admission never reaches the rules, so
+// the profile and the record both stay as they were. Gate 0 expands to the plain
+// wrapper and `after` is not compiled.
+#if ZNR_RADIO_LIFECYCLE
+#define LK_PROFILE_R(ret, name, params, args, refused, after)                                  \
+    static ret lk_##name params {                                                              \
+        zwn_port_lock();                                                                       \
+        ret r;                                                                                 \
+        if (znr_adm_settings_enter()) {                                                        \
+            r = real_rules->name args;                                                         \
+            after;                                                                             \
+            znr_adm_settings_leave();                                                          \
+        } else {                                                                               \
+            r = refused;                                                                       \
+        }                                                                                      \
+        zwn_port_unlock();                                                                     \
+        return r;                                                                              \
+    }
+#else
+#define LK_PROFILE_R(ret, name, params, args, refused, after) LK_R(ret, name, params, args)
+#endif
+// N92: the saved record ends with the service it was used with. A new service (attach,
+// including the detach at USB handoff) or a reset may follow a USB edit of the profile,
+// so the record is dropped and the next join of a saved selection refuses until the
+// committed selection is saved again. With the gate at 0 the hook expands to nothing,
+// so these are the plain wrappers.
+static void lk_reset(void) {
+    zwn_port_lock();
+    real_rules->reset();
+    ZNR_SAVED_CHANGED();
+    zwn_port_unlock();
+}
+static void lk_attach(const void *service) {
+    zwn_port_lock();
+    real_rules->attach(service);
+    ZNR_SAVED_CHANGED();
+    zwn_port_unlock();
+}
 LK_V(load, (int current, zwn_summary_t *out), (current, out))
 LK_R(int, valid, (int which, const uint8_t *text, size_t len), (which, text, len))
-LK_R(int, save, (const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int select, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, key, kl, select, out, err))
-LK_R(int, select, (const uint8_t *ssid, size_t sl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, out, err))
-LK_R(int, forget, (const uint8_t *ssid, size_t sl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, out, err))
-LK_R(int, replace, (const uint8_t *old, size_t ol, const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int select, zwn_summary_t *out, zwn_err_t *err), (old, ol, ssid, sl, key, kl, select, out, err))
-LK_R(int, edit, (const uint8_t *ssid, size_t sl, const uint8_t *new_ssid, size_t nl, const uint8_t *key, size_t kl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, new_ssid, nl, key, kl, out, err))
+LK_PROFILE_R(int, save, (const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int select, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, key, kl, select, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_EDIT(r, select, ssid, sl, key, kl))
+LK_PROFILE_R(int, select, (const uint8_t *ssid, size_t sl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_CHANGED())
+LK_PROFILE_R(int, forget, (const uint8_t *ssid, size_t sl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_CHANGED())
+LK_PROFILE_R(int, replace, (const uint8_t *old, size_t ol, const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int select, zwn_summary_t *out, zwn_err_t *err), (old, ol, ssid, sl, key, kl, select, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_EDIT(r, select, ssid, sl, key, kl))
+LK_PROFILE_R(int, edit, (const uint8_t *ssid, size_t sl, const uint8_t *new_ssid, size_t nl, const uint8_t *key, size_t kl, zwn_summary_t *out, zwn_err_t *err), (ssid, sl, new_ssid, nl, key, kl, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_CHANGED())
 LK_STATION_R(int, start, (zwn_err_t *err), (err), (znr_adm_settings_refuse(err), ZWN_E_WIFI))
 LK_STATION_V(reconnect, (zwn_outcome_t *out), (out), znr_adm_settings_refuse_outcome(out))
 LK_R(uint32_t, request, (void), ())
@@ -169,9 +208,9 @@ LK_R(int, join_network, (const uint8_t *ssid, size_t sl, const uint8_t *key, siz
 #endif
 LK_STATION_R(int, cancel_join, (zwn_trial_t *out, zwn_err_t *err), (out, err), (znr_adm_settings_refuse(err), -1))
 LK_R(int, trial, (zwn_trial_t *out), (out))
-LK_STATION_R(int, disable, (zwn_disabled_t *out, zwn_err_t *err), (out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI))
-LK_STATION_R(int, forget_network, (const uint8_t *ssid, size_t sl, zwn_forgot_t *out, zwn_err_t *err), (ssid, sl, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI))
-LK_STATION_R(int, forget_all, (int confirm, zwn_forgot_t *out, zwn_err_t *err), (confirm, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI))
+LK_PROFILE_R(int, disable, (zwn_disabled_t *out, zwn_err_t *err), (out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_CHANGED())
+LK_PROFILE_R(int, forget_network, (const uint8_t *ssid, size_t sl, zwn_forgot_t *out, zwn_err_t *err), (ssid, sl, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_CHANGED())
+LK_PROFILE_R(int, forget_all, (int confirm, zwn_forgot_t *out, zwn_err_t *err), (confirm, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_CHANGED())
 LK_R(int, source, (void), ())
 
 void zwn_init(const zwn_rules_t *rules) {
@@ -535,7 +574,6 @@ static mp_obj_t zw_save(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_ar
     zwn_summary_t sum;
     zwn_err_t e;
     int rc = R->save(s, sl, k, kl, mp_obj_is_true(a[2].u_obj), &sum, &e);
-    ZNR_SAVED_EDIT(rc, mp_obj_is_true(a[2].u_obj), s, sl, k, kl);
     return finish_edit(rc, &sum, &e);
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(zw_save_obj, 1, zw_save);
@@ -550,8 +588,8 @@ static mp_obj_t zw_select(mp_obj_t ssid) {
     zwn_summary_t sum;
     zwn_err_t e;
     // N89: a selection carries no key here, so it leaves no radio record (fail closed).
+    // The record is updated inside the admitted call (lk_select).
     int rc = R->select(s, sl, &sum, &e);
-    ZNR_SAVED_CHANGED_ON_OK(rc);
     return finish_edit(rc, &sum, &e);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zw_select_obj, zw_select);
@@ -563,7 +601,6 @@ static mp_obj_t zw_forget(mp_obj_t ssid) {
     zwn_summary_t sum;
     zwn_err_t e;
     int rc = R->forget(s, sl, &sum, &e);
-    ZNR_SAVED_CHANGED_ON_OK(rc);
     return finish_edit(rc, &sum, &e);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zw_forget_obj, zw_forget);
@@ -578,7 +615,6 @@ static mp_obj_t zw_replace(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw
     zwn_summary_t sum;
     zwn_err_t e;
     int rc = R->replace(o, ol, s, sl, k, kl, mp_obj_is_true(a[3].u_obj), &sum, &e);
-    ZNR_SAVED_EDIT(rc, mp_obj_is_true(a[3].u_obj), s, sl, k, kl);
     return finish_edit(rc, &sum, &e);
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(zw_replace_obj, 2, zw_replace);
@@ -599,7 +635,6 @@ static mp_obj_t zw_edit(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_ar
     zwn_summary_t sum;
     zwn_err_t e;
     int rc = R->edit(s, sl, n, nl, k, kl, &sum, &e);
-    ZNR_SAVED_CHANGED_ON_OK(rc);
     return finish_edit(rc, &sum, &e);
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(zw_edit_obj, 1, zw_edit);
@@ -734,7 +769,6 @@ static mp_obj_t zw_forget_network(mp_obj_t ssid) {
     if (R->forget_network(s, sl, &f, &e) != 0) {
         raise_err(&e);
     }
-    ZNR_SAVED_CHANGED();
     return forgot_obj(&f);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zw_forget_network_obj, zw_forget_network);
@@ -748,7 +782,6 @@ static mp_obj_t zw_forget_all(size_t n_args, const mp_obj_t *pos_args, mp_map_t 
     if (R->forget_all(a[0].u_obj == mp_const_true, &f, &e) != 0) {
         raise_err(&e);
     }
-    ZNR_SAVED_CHANGED();
     return forgot_obj(&f);
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(zw_forget_all_obj, 0, zw_forget_all);
