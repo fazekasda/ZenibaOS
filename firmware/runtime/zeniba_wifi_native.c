@@ -473,7 +473,7 @@ static mp_obj_t zw_save(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_ar
     zwn_summary_t sum;
     zwn_err_t e;
     int rc = R->save(s, sl, k, kl, mp_obj_is_true(a[2].u_obj), &sum, &e);
-      ZNR_SAVED_EDIT(rc, mp_obj_is_true(a[2].u_obj), s, sl, k, kl);
+    ZNR_SAVED_EDIT(rc, mp_obj_is_true(a[2].u_obj), s, sl, k, kl);
     return finish_edit(rc, &sum, &e);
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(zw_save_obj, 1, zw_save);

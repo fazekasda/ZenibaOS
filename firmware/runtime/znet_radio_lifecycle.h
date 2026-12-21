@@ -86,8 +86,9 @@
 //     znr_lifecycle_poll() every service step; Sleep, USB handoff and shutdown
 //     must call znr_lifecycle_quiesce() from core 0 with each stopped owner, and a
 //     false result must not be treated as done; the soft reset calls
-//     znr_lifecycle_vm_reset(). The image also needs ZNR_RADIO_LIFECYCLE=1, the
-//     link of znet_radio_lifecycle.c and the zeniba_wifi_native.c hooks active.
+//     znr_lifecycle_vm_reset(). The image also needs ZNR_RADIO_LIFECYCLE=1 (for profile_vfs.c too, which
+//     compiles zpv_writing only with the flag), the link of znet_radio_lifecycle.c
+//     and the zeniba_wifi_native.c hooks active.
 //  6. Board start failure. A failed board start unbinds the table, but the
 //     hardware may be partly up. Needed: the image's recovery policy (a reboot
 //     when the cleanup cannot be shown, as znet_radio.h describes).
