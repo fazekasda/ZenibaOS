@@ -4375,12 +4375,45 @@ CMAKE
         cp test-log "$out/"
       '';
 
+  # N84: the production radio FFI (firmware/src/net/ffi/radio.rs over radio.rs,
+  # the C contract firmware/net/radio_rules.h) as one Rust staticlib with a
+  # layout and constant harness, and smoke.c run against it. Then five planted
+  # mutants must each fail it. Needs no unix port or image.
+  radioFfiTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-radio-ffi-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/radio_ffi
+        ../../firmware/net/net_abi.h
+        ../../firmware/net/radio_rules.h
+        ../../firmware/src/net
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.perl
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      bash "$src/experiment/netnative/test/native/radio_ffi/run.sh" "$src" "$TMPDIR/radio-ffi" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      grep -qx 'ok   smoke test against the production sources' test-log
+      test "$(grep -c '^ok   mutant [0-9] caught: ' test-log)" -eq 5
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
 in
 {
   inherit
     image
     fullImage
     fullCheck
+    radioFfiTests
     renamed
     serviceLink
     workflowTests

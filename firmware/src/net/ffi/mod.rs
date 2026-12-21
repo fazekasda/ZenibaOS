@@ -43,6 +43,13 @@ pub mod ws;
 #[allow(unexpected_cfgs)]
 #[cfg(zeniba_portal)]
 pub mod portal;
+// The radio rules' C entry points (N84) are an opt-in: only a build with
+// `--cfg zeniba_radio_ffi` exports them. The native image does not set it, so
+// its linked symbols and size stay as audited until a row enables the radio
+// service.
+#[allow(unexpected_cfgs)]
+#[cfg(zeniba_radio_ffi)]
+pub mod radio;
 pub mod scan;
 pub mod station;
 #[allow(unexpected_cfgs)]

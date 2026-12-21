@@ -356,6 +356,9 @@
           netnative-dhcp-tests = netnative.dhcpTests;
           # Task N11. The guest to core 0 command queue.
           netnative-queue-tests = netnative.queueTests;
+          # Task N84. The production radio FFI: layout, constants, the single init
+          # and the ABI smoke test, with five planted mutants.
+          netnative-radio-ffi-tests = netnative.radioFfiTests;
           # Task N23. The resolver over the pinned lwIP DNS client with the
           # flush patch, a fake netif and a scripted DNS server.
           netnative-resolver-tests = netnative.resolverTests;
