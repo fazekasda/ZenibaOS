@@ -4575,9 +4575,9 @@ CMAKE
       [ "$status" -eq 0 ]
       grep -qx 'radio admission host tests: ok' test-log
       grep -qx 'ok   all 11 admission scenarios pass' test-log
-      grep -qx 'ok   Settings station wrappers, gate 0 (5 scenarios)' test-log
-      grep -qx 'ok   Settings station wrappers, gate 1 (5 scenarios)' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 14
+      grep -qx 'ok   Settings station wrappers, gate 0 (8 scenarios)' test-log
+      grep -qx 'ok   Settings station wrappers, gate 1 (8 scenarios)' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 19
       mkdir "$out"
       cp test-log "$out/"
     '';

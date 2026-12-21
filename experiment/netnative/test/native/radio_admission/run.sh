@@ -111,7 +111,7 @@ fi
 # fake rules, with the gate off and on. The MicroPython shapes stay out.
 src_c=$root/firmware/runtime/zeniba_wifi_native.c
 start=$(grep -n '^#define LK_R(' "$src_c" | cut -d: -f1)
-end=$(grep -n '^LK_STATION_R(int, forget_all' "$src_c" | cut -d: -f1)
+end=$(grep -n '^LK_PROFILE_R(int, forget_all' "$src_c" | cut -d: -f1)
 if [ -z "$start" ] || [ -z "$end" ]; then
   echo "FAIL the wrapper region of zeniba_wifi_native.c was not found"
   status=1
@@ -159,12 +159,19 @@ fi
 # Planted defects in the wrapper region itself. Each must make the gated build fail.
 if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ] && [ -f "$work/lk_region.inc" ]; then
   region_labels=('settings_call_skips_admission' 'settings_count_not_released'
-    'poll_skips_admission' 'join_hook_unconditional')
+    'poll_skips_admission' 'join_hook_unconditional'
+    'profile_hook_after_leave' 'failed_save_keeps_record' 'attach_keeps_record'
+    'reset_keeps_record' 'disable_keeps_record')
   region_edits=(
     's/if \(znr_adm_settings_enter\(\)\) \{/if (1) {/g'
     's/znr_adm_settings_leave\(\);/(void)0;/g'
     's/LK_STATION_R\(int, poll, \(zwn_op_t \*op\), \(op\), 0\)/LK_R(int, poll, (zwn_op_t *op), (op))/'
     's/ZNR_SAVED_CHANGED_IF\(save\);/znr_lifecycle_saved_changed();/'
+    's/after;( +)\\\n( +)znr_adm_settings_leave\(\);( +)\\\n/znr_adm_settings_leave();$1\\\n$2after;$3\\\n/'
+    's/ZNR_SAVED_EDIT\(r, select, ssid, sl, key, kl\)\)/if (r == 0) { ZNR_SAVED_EDIT(r, select, ssid, sl, key, kl); })/g'
+    's/(real_rules->attach\(service\);\n    )ZNR_SAVED_CHANGED\(\);/$1(void)0;/'
+    's/(real_rules->reset\(\);\n    )ZNR_SAVED_CHANGED\(\);/$1(void)0;/'
+    's/LK_PROFILE_R\(int, disable, (.*), ZNR_SAVED_CHANGED\(\)\)/LK_PROFILE_R(int, disable, $1, (void)0)/'
   )
   cp "$work/lk_region.inc" "$work/lk_region.orig"
   for m in "${!region_edits[@]}"; do

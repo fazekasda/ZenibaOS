@@ -42,11 +42,13 @@
 // (hook seam) to run the other side in that window, so the race is ordered, not
 // timed. It defaults to nothing.
 //
-// Not in this slice. Admission only serializes the station. The saved-selection
-// transaction (a Settings select or join that saves, with the record it leaves for
-// the radio), attach and reset of the Settings service, and the outcome of a join
-// that is refused after its record changed are separate. They are listed in
-// znet_radio_lifecycle.h, requirement 3. No image links this file yet.
+// Profile writes (N92 slice 1). Save, replace, edit, select, forget, disable and the
+// network forgets run admitted, and the saved record is updated inside the same count
+// (zeniba_wifi_native.c, LK_PROFILE_R). Attach and reset are not admitted: they forget
+// the record and run as before. Still open, and listed in znet_radio_lifecycle.h,
+// requirement 3: the join-with-save outcome (its profile write runs in the poll), the
+// admission of the service swap, and a record that is reverted rather than forgotten.
+// No image links this file yet.
 
 #ifndef ZENIBA_NET_RADIO_ADMISSION_H
 #define ZENIBA_NET_RADIO_ADMISSION_H
