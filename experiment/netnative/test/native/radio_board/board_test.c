@@ -34,6 +34,7 @@ static struct {
     int join_polls;        // observations before a join finishes
     int final_reading;     // the reading a finished join settles on
     bool leftover_address; // the station shows an address after a stop
+    bool renumber_pending; // an address changed: the next observation reads NO_ADDRESS once
     int station_runs, join_calls, last_action;
     char joined_ssid[40], joined_key[80];
     bool power_on, power_fail;
@@ -103,6 +104,11 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
         }
     }
     o.reading = (int8_t)F.reading;
+    if (F.renumber_pending && F.reading == ZN_STATION_UP) {
+        // station.c: a renumbering is one observation that is not up.
+        o.reading = ZN_STATION_NO_ADDRESS;
+        F.renumber_pending = false;
+    }
     if (snap != NULL) {
         if (F.reading == ZN_STATION_UP || F.leftover_address) {
             snap->valid |= ZN_LINK_HAS_ADDRESS;
@@ -115,6 +121,22 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
         }
     }
     return o;
+}
+
+// Publishing reads the snapshot fields and consumes nothing: the renumber signal
+// and the refusal stay for the next observation (station.c zn_station_snapshot).
+void zn_station_snapshot(zn_station_t *st, zn_link_snapshot_t *snap) {
+    (void)st;
+    bool up = F.reading == ZN_STATION_UP && !F.renumber_pending;
+    if (up || F.leftover_address) {
+        snap->valid |= ZN_LINK_HAS_ADDRESS;
+    }
+    if (up) {
+        snap->address[0] = 192;
+        snap->address[1] = 168;
+        snap->address[2] = 1;
+        snap->address[3] = 20;
+    }
 }
 
 int zn_station_set_power_save(zn_station_t *st, bool on) {
@@ -546,6 +568,20 @@ static void configure_caps_clients(void) {
     puts("ok configure_caps_clients");
 }
 
+// N88: a publish reads the link without consuming it. The renumber signal waits
+// for the next observation, which reads NO_ADDRESS once.
+static void publish_keeps_renumber_signal(void) {
+    setup();
+    F.reading = ZN_STATION_UP;
+    F.renumber_pending = true;
+    steps(1); // the board publishes: the fill reads the snapshot
+    check(F.renumber_pending, "a publish left the renumber signal for the next observation");
+    zn_station_observation_t o = zn_station_observe(NULL, NULL);
+    check(o.reading == ZN_STATION_NO_ADDRESS, "the next observation reads NO_ADDRESS once");
+    check(!F.renumber_pending, "the observation consumed the signal");
+    puts("ok publish_keeps_renumber_signal");
+}
+
 static const struct {
     const char *name;
     void (*fn)(void);
@@ -565,6 +601,7 @@ static const struct {
     {"stop_ap_clean_no_reboot", stop_ap_clean_no_reboot},
     {"wrong_core_no_hardware", wrong_core_no_hardware},
     {"configure_caps_clients", configure_caps_clients},
+    {"publish_keeps_renumber_signal", publish_keeps_renumber_signal},
 };
 
 int main(int argc, char **argv) {

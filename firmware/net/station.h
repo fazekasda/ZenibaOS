@@ -104,4 +104,11 @@ int zn_station_set_power_save(zn_station_t *st, bool on);
 // power_save, and leaves the fields station.rs owns alone.
 zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t *snap);
 
+// Fills the snapshot fields of zn_station_observe() without consuming
+// anything: the refusal, the renumber signal and the address last reported up
+// stay as they are, so the next zn_station_observe() reports them. The reading
+// behind the address fields is the one that observation would give. The board
+// publishes through this; only the observation consumes.
+void zn_station_snapshot(zn_station_t *st, zn_link_snapshot_t *snap);
+
 #endif // ZENIBA_NET_STATION_H

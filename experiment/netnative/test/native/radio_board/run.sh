@@ -21,7 +21,7 @@ scenarios=(
   dhcp_failure_closed station_join_async station_not_found saved_selection_restore
   saved_selection_missing refused_join_drained late_join_answer_discarded
   stop_ap_sticky_reboots stop_ap_clean_no_reboot wrong_core_no_hardware
-  configure_caps_clients
+  configure_caps_clients publish_keeps_renumber_signal
 )
 
 # Each mutant: a label, and a perl substitution on the board port copy. Each
@@ -32,6 +32,7 @@ mutant_label=(
   'saved_selection_uses_target'
   'dhcp_failure_ignored'
   'presence_from_logical_active'
+  'publish_consumes_station'
 )
 mutant_edit=(
   's/if \(B\.ap\.protected_mode != want_protected\) \{/if (0) {/'
@@ -39,6 +40,7 @@ mutant_edit=(
   's/        cfg\.ssid = saved\.ssid;/        cfg.ssid = t->ssid;/'
   's/    if \(dhcp != 0\) \{/    if (0) {/'
   's/ev\.flag = stop_rc == ZN_AP_OK \? 1 : 0;/ev.flag = ((void)stop_rc, zn_ap_observe(\&B.ap, NULL) ? 0 : 1);/; s/        ev\.ap = zn_ap_stop\(&B\.ap\) != ZN_AP_OK \? 1 : 0;/        (void)zn_ap_stop(\&B.ap);\n        ev.ap = zn_ap_observe(\&B.ap, NULL) ? 1 : 0;/'
+  's/zn_station_snapshot\(&B\.station, snapshot\);/(void)zn_station_observe(\&B.station, snapshot);/'
 )
 
 # The board port's includes are relative to firmware/runtime and firmware/net,

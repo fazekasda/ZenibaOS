@@ -227,7 +227,11 @@ static int8_t reading_of(int status) {
     }
 }
 
-zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t *snap) {
+// The read behind zn_station_observe() (consume) and zn_station_snapshot()
+// (not consume). Only a consuming read changes st: the refusal, the renumber
+// signal and the address last reported up. A snapshot reports the reading the
+// next observation would give, without taking the one-shot signals.
+static zn_station_observation_t observe_core(zn_station_t *st, zn_link_snapshot_t *snap, bool consume) {
     cyw43_t *cyw = st->cyw;
     uint32_t address = 0;
     uint32_t netmask = 0;
@@ -260,7 +264,9 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
     zn_station_observation_t obs;
     obs.reading = reading_of(status);
     obs.refused = st->refused;
-    st->refused = false;
+    if (consume) {
+        st->refused = false;
+    }
 
     bool fresh;
     if (st->static_address != 0) {
@@ -269,21 +275,27 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
         fresh = bound;
     }
     bool renumbered = st->renumbered;
-    st->renumbered = false;
+    if (consume) {
+        st->renumbered = false;
+    }
 
     if (obs.reading == ZN_STATION_UP) {
         if (!fresh || address == 0) {
             obs.reading = ZN_STATION_NO_ADDRESS;
-            st->up_address = 0;
+            if (consume) {
+                st->up_address = 0;
+            }
         } else if (st->up_address != 0 && (renumbered || st->up_address != address)) {
             // One observation that is not up, so station.rs ends the old
             // interface epoch. The next one reads up with the new address.
             obs.reading = ZN_STATION_NO_ADDRESS;
-            st->up_address = address;
-        } else {
+            if (consume) {
+                st->up_address = address;
+            }
+        } else if (consume) {
             st->up_address = address;
         }
-    } else {
+    } else if (consume) {
         st->up_address = 0;
     }
 
@@ -345,4 +357,12 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
     }
     snap->valid = valid;
     return obs;
+}
+
+zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t *snap) {
+    return observe_core(st, snap, true);
+}
+
+void zn_station_snapshot(zn_station_t *st, zn_link_snapshot_t *snap) {
+    (void)observe_core(st, snap, false);
 }
