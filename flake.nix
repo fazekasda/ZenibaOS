@@ -371,6 +371,12 @@
           # of the CYW43_NETUTILS guard, and ten planted mutants, host only. The image
           # does not link them yet.
           netnative-radio-runtime-tests = netnative.radioRuntimeTests;
+          # Task N89. The production radio lifecycle over the N88 runtime and dispatch:
+          # 25 scenarios with real core 1 threads (posts racing the close, asynchronous
+          # quiet, partial boot), the Settings hook compile check with
+          # the gate off and on, and nine planted mutants, host only. Gated: not linked
+          # into any image.
+          netnative-radio-lifecycle-tests = netnative.radioLifecycleTests;
           # Task N23. The resolver over the pinned lwIP DNS client with the
           # flush patch, a fake netif and a scripted DNS server.
           netnative-resolver-tests = netnative.resolverTests;

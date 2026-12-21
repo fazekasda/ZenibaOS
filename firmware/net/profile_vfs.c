@@ -160,6 +160,15 @@ void zpv_end(zpv_txn_t *t) {
     }
 }
 
+// Only the gated radio lifecycle (N89, -DZNR_RADIO_LIFECYCLE=1) reads this. Compiled
+// out otherwise, so the gate-off image links no new code. The gate is a compile
+// flag, so this file does not include the lifecycle header.
+#if defined(ZNR_RADIO_LIFECYCLE) && ZNR_RADIO_LIFECYCLE
+int zpv_writing(void) {
+    return s_busy != 0;
+}
+#endif
+
 // One guarded method call. Only this frame calls nlr_push, and after a
 // longjmp it reads nothing but the buffer, so no caller variable can be
 // clobbered. Arguments are built inside the guard because building them

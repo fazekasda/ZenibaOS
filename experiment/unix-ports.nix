@@ -136,6 +136,7 @@ let
         ../firmware/net/scan_service.h
         ../firmware/runtime/zeniba_wifi_native.c
         ../firmware/runtime/zeniba_wifi_native.h
+        ../firmware/runtime/znet_radio_lifecycle.h
         ../firmware/src/net/abi.rs
         ../firmware/src/net/join.rs
         ../firmware/src/net/profile.rs

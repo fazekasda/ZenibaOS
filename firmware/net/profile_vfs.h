@@ -96,6 +96,11 @@ int zpv_attached(void);
 zpv_result_t zpv_begin(zpv_txn_t *t);
 void zpv_end(zpv_txn_t *t);
 
+// Nonzero while a transaction is open (between a successful zpv_begin and its
+// zpv_end). A read for the radio's busy probe (N89): it takes no lock and
+// changes nothing, and a caller must not treat it as a reservation.
+int zpv_writing(void);
+
 // Reads at most cap bytes from the start of the file into buf and stores
 // the count in *len. V1 _read makes one read(cap) call; a FAT read returns
 // short only at the end of the file, so the loop gives the same bytes. When

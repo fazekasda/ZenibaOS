@@ -88,9 +88,26 @@ const znr_service_t *znr_radio_dispatch_table(void);
 void znr_radio_dispatch_poll(void);
 
 // Core 0 only: drops a posted call that core 0 has not taken, so it is never
-// run. Used at the end of a VM, before the table is reset. Returns whether a
-// call was dropped.
+// run. Returns whether a call was dropped. Admission stays open: a lifecycle that
+// must stop the mailbox uses znr_radio_dispatch_close instead.
 bool znr_radio_dispatch_drop(void);
+
+// Admission (N89). znr_radio_dispatch_close() is core 0 only. It moves the mailbox
+// to CLOSED with a compare-and-swap, so every later post is refused with BUSY
+// and no post can publish a call after it. A call posted before the close and not
+// yet taken is dropped (stats.dropped). Taken is impossible here, because core 0
+// is not inside serve(); the function returns false if it sees TAKEN anyway.
+// Close is not undone, except by reopen.
+bool znr_radio_dispatch_close(void);
+
+// Core 0 only. Waits at most wait_ms (on zrb_now_ms) until no core 1 caller is
+// inside post. It never waits for an answer. Returns false on timeout.
+bool znr_radio_dispatch_wait_idle(uint32_t wait_ms);
+
+// Core 0 only. Reopens a closed mailbox to IDLE. Refused (false, nothing changes)
+// while a core 1 caller is inside post or the mailbox is not CLOSED. A reset uses
+// it: close, wait idle, reset the table, reopen.
+bool znr_radio_dispatch_reopen(void);
 
 znr_dispatch_stats_t znr_radio_dispatch_stats(void);
 
