@@ -63,10 +63,23 @@
 
 #include "net_abi.h"
 
-// Service results. Zero is success.
+// Service results. Zero is success. The numbers equal ZNX_RADIO_E_* of
+// firmware/net/radio_rules.h. Which result a call gives is fixed per call
+// (N84; the production adapter firmware/runtime/znet_radio_service.c passes
+// them on unchanged):
+//   claim:               another instance holds the claim: BUSY;
+//                        sequence space exhausted: NOMEM
+//   release, clients:    the grant is not the live one (released, replaced,
+//                        another owner, another takeover flag, no claim): PERM
+//   switch, configure:   a switch runs, or a trial or write is active: BUSY;
+//                        another owner's grant, or a disruptive change without
+//                        takeover: BUSY; a stale or released grant of the
+//                        holder, or no claim: PERM; an invalid target: INVAL;
+//                        resources not reserved: NOMEM
+//   owner stop, VM reset, force stop: no status; nothing is returned to a guest
 #define ZNR_OK 0
-#define ZNR_E_BUSY (-1)  // EBUSY
-#define ZNR_E_PERM (-2)  // EPERM: not the holder, or the grant is stale
+#define ZNR_E_BUSY (-1)  // EBUSY: another owner, a takeover needed, or a switch running
+#define ZNR_E_PERM (-2)  // EPERM: not the live grant (stale, released, or no claim)
 #define ZNR_E_INVAL (-3) // EINVAL
 #define ZNR_E_NOMEM (-4) // ENOMEM: a resource could not be reserved
 #define ZNR_E_NOTSUP (-5)
