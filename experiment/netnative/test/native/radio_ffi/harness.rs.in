@@ -27,6 +27,9 @@ pub mod net {
     pub mod ffi {
         #[path = "@NET@/ffi/sync.rs"]
         pub mod sync;
+        // The same opt-in gate as firmware/src/net/ffi/mod.rs: run.sh passes
+        // --cfg zeniba_radio_ffi, and the harness does not build without it.
+        #[cfg(zeniba_radio_ffi)]
         #[path = "@NET@/ffi/radio.rs"]
         pub mod radio;
     }

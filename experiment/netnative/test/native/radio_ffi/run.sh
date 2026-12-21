@@ -46,8 +46,10 @@ build_lib() {
   local src=$1 out=$2
   mkdir -p "$out"
   sed "s|@NET@|$src|g" "$here/harness.rs.in" > "$out/lib.rs"
+  # --cfg zeniba_radio_ffi is the opt-in that exports the radio FFI; the native
+  # image does not set it (see firmware/src/net/ffi/mod.rs).
   rustc --edition 2024 --crate-type staticlib -C panic=abort -O \
-    -o "$out/libradio_ffi.a" "$out/lib.rs"
+    --cfg zeniba_radio_ffi -o "$out/libradio_ffi.a" "$out/lib.rs"
 }
 
 # Builds smoke.c against the library $1 into $2.

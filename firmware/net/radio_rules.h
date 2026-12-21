@@ -5,6 +5,11 @@
 // and the mode machine (mode.rs, N51). Internal to firmware/net; nothing here
 // is part of net_abi.h.
 //
+// Build. The entry points exist only in a build with --cfg zeniba_radio_ffi
+// (firmware/src/net/ffi/mod.rs). The native image does not set it, so its
+// linked size stays as audited until a row enables the radio service. The
+// ABI test (experiment/netnative/test/native/radio_ffi) sets it.
+//
 // The production service adapter (the znr_service_t table of
 // firmware/runtime/znet_radio.h) calls these functions and carries out the
 // returned action. The adapter decides nothing about claims or transitions;

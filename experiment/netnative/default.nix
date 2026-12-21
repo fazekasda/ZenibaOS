@@ -4390,7 +4390,10 @@ CMAKE
         ../../firmware/src/net
       ];
     };
-    nativeBuildInputs = [ rust ];
+    nativeBuildInputs = [
+      rust
+      pkgs.perl
+    ];
     dontConfigure = true;
     dontStrip = true;
     buildPhase = ''
