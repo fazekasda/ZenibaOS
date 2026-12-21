@@ -20,12 +20,12 @@ cflags=(-std=c11 -Wall -Wextra -Werror -pedantic -D_POSIX_C_SOURCE=200809L)
 runtime_scenarios=(
   init_once init_claim_fails core_clock_epoch lock_order saved_refused saved_bounds
   saved_replace_wipes saved_forget_wipes busy_probe dhcp_success dhcp_failure_atomic
-  dhcp_start_idempotent preinit_guards
+  dhcp_start_idempotent preinit_guards serial_pairing
 )
 dispatch_scenarios=(
   direct_on_core0 core1_served_on_core0 switch_target_wiped clients_capped caps_and_holder
   void_ops many_in_order timeout_never_runs replacement_after_timeout drop_pending
-  unbound_refused poll_off_core0 void_timeout_counted
+  unbound_refused poll_off_core0 void_timeout_counted preinit_refused
 )
 
 # Each mutant: a label, the target that must catch it (runtime or dispatch), the
@@ -40,11 +40,13 @@ mutant_label=(
   'clients_not_capped'
   'core1_runs_adapter_directly'
   'dhcp_start_not_idempotent'
+  'live_table_skips_init_check'
+  'unpaired_unlock_releases'
 )
-mutant_target=(runtime runtime runtime runtime runtime dispatch dispatch runtime)
+mutant_target=(runtime runtime runtime runtime runtime dispatch dispatch runtime dispatch runtime)
 mutant_file=(
   znet_radio_runtime.c znet_radio_runtime.c znet_radio_runtime.c znet_radio_runtime.c
-  znet_radio_runtime.c znet_radio_dispatch.c znet_radio_dispatch.c znet_radio_runtime.c
+  znet_radio_runtime.c znet_radio_dispatch.c znet_radio_dispatch.c znet_radio_runtime.c znet_radio_dispatch.c znet_radio_runtime.c
 )
 mutant_edit=(
   's/ssid_len > ZRB_SAVED_SSID_MAX \|\|/ssid_len > ZRB_SAVED_SSID_MAX + 1u ||/'
@@ -55,6 +57,8 @@ mutant_edit=(
   's/    if \(cap > ZNR_CLIENTS_MAX\) \{\n        cap = ZNR_CLIENTS_MAX;\n    \}\n//'
   's/static bool on_hw_core\(void\) \{\n    return zrb_core\(\) == ZRB_HW_CORE;/static bool on_hw_core(void) {\n    return 1;/'
   's/    if \(R\.dhcp_up\) \{/    if (0) {/'
+  's/return zrb_ready\(\) \? znr_radio_service_table\(\) : NULL;/return znr_radio_service_table();/'
+  's/    if \(!R\.serial_held\) \{/    if (0) {/'
 )
 
 # The tree is a copy of the directories the tests read, laid out as in the

@@ -30,10 +30,11 @@
 #include "znet_radio_board.h"
 #include "znet_radio_runtime.h"
 
-// DHCP owner (hard prerequisite, see znet_radio_runtime.h). With the stock
-// netutils server enabled in the pinned driver, the driver starts its own
-// server on port 67 when the AP comes up, and zrb_dhcp_start would collide with
-// it. An image that builds with CYW43_NETUTILS=1 must define
+// DHCP owner (see znet_radio_runtime.h). The N50 baseline is the driver-owned
+// AP server; zrb_dhcp_start is the N88 runtime-owned experimental start of that
+// server API. With the stock netutils start enabled in the pinned driver
+// (CYW43_NETUTILS=1), the driver starts its own server on port 67 when the AP
+// comes up, and zrb_dhcp_start would collide with it. Such a build must define
 // ZRB_STOCK_AP_DHCP_OFF, which it may only do once that stock start is removed
 // from the driver's AP path.
 #if defined(CYW43_NETUTILS) && CYW43_NETUTILS && !defined(ZRB_STOCK_AP_DHCP_OFF)
@@ -59,6 +60,7 @@ static struct {
     spin_lock_t *serial;
     spin_lock_t *saved_lock;
     uint32_t serial_irq;     // held while the serial lock is held (not recursive)
+    bool serial_held;        // a lock call took the serial lock; its unlock releases it
     uint32_t epoch;          // the last VM epoch handed out
     uint32_t (*settings_busy)(void);
     dhcp_server_t dhcp;      // the access point's DHCP server, AP-only
@@ -146,12 +148,31 @@ void znr_radio_runtime_bind_settings(uint32_t (*busy)(void)) {
 
 // ---- the zrb_* seams -----------------------------------------------------------------
 
+// Paired by serial_held. A lock taken before init takes nothing, so no lock
+// pointer is dereferenced, and its unlock releases nothing. Adapter entries
+// refuse before init (zrb_ready), so this path is not reached in use; it is
+// kept safe if one is. After init the lock is real and not recursive.
 void zrb_serial_lock(void) {
+    if (!R.init) {
+        R.serial_held = false;
+        return;
+    }
     R.serial_irq = spin_lock_blocking(R.serial);
+    R.serial_held = true;
 }
 
 void zrb_serial_unlock(void) {
+    if (!R.serial_held) {
+        return;
+    }
+    R.serial_held = false;
     spin_unlock(R.serial, R.serial_irq);
+}
+
+// The runtime is initialised: the adapter may run. Every adapter entry checks
+// this first (dispatch and board start), so none reaches the serial lock early.
+bool zrb_ready(void) {
+    return R.init;
 }
 
 uint32_t zrb_core(void) {

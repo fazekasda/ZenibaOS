@@ -77,6 +77,13 @@ static bool time_reached(uint32_t now, uint32_t deadline) {
 
 // Posts the call and waits for core 0's answer. ZNR_OK when the answer belongs
 // to this call and c holds it; ZNR_E_BUSY otherwise, with c's results unset.
+// The adapter table, or NULL before the runtime is initialised. Every table use
+// goes through here, so a call before init is refused (INVAL) and reaches no
+// adapter entry, and so no serial lock.
+static const znr_service_t *live_table(void) {
+    return zrb_ready() ? znr_radio_service_table() : NULL;
+}
+
 static int post(zrd_call_t *c) {
     if (__atomic_load_n(&M.state, __ATOMIC_ACQUIRE) != ST_IDLE) {
         M.stats.busy++;
@@ -136,7 +143,7 @@ static int svc_claim(void *ctx, uint8_t slot, uint32_t generation, int takeover,
     int *fresh) {
     if (on_hw_core()) {
         M.stats.direct++;
-        const znr_service_t *s = znr_radio_service_table();
+        const znr_service_t *s = live_table();
         return s != NULL ? s->claim(ctx, slot, generation, takeover, out, fresh) : ZNR_E_INVAL;
     }
     zrd_call_t c;
@@ -158,7 +165,7 @@ static int svc_claim(void *ctx, uint8_t slot, uint32_t generation, int takeover,
 static int svc_release(void *ctx, const znr_grant_t *grant) {
     if (on_hw_core()) {
         M.stats.direct++;
-        const znr_service_t *s = znr_radio_service_table();
+        const znr_service_t *s = live_table();
         return s != NULL ? s->release(ctx, grant) : ZNR_E_INVAL;
     }
     zrd_call_t c;
@@ -174,7 +181,7 @@ static int svc_release(void *ctx, const znr_grant_t *grant) {
 static int svc_switch(void *ctx, const znr_grant_t *grant, const znr_target_t *target) {
     if (on_hw_core()) {
         M.stats.direct++;
-        const znr_service_t *s = znr_radio_service_table();
+        const znr_service_t *s = live_table();
         return s != NULL ? s->switch_to(ctx, grant, target) : ZNR_E_INVAL;
     }
     zrd_call_t c;
@@ -190,7 +197,7 @@ static int svc_switch(void *ctx, const znr_grant_t *grant, const znr_target_t *t
 static int svc_configure(void *ctx, const znr_grant_t *grant, const znr_config_t *config) {
     if (on_hw_core()) {
         M.stats.direct++;
-        const znr_service_t *s = znr_radio_service_table();
+        const znr_service_t *s = live_table();
         return s != NULL ? s->configure(ctx, grant, config) : ZNR_E_INVAL;
     }
     zrd_call_t c;
@@ -207,7 +214,7 @@ static int svc_configure(void *ctx, const znr_grant_t *grant, const znr_config_t
 static int svc_clients(void *ctx, const znr_grant_t *grant, uint8_t macs[][6], uint32_t cap) {
     if (on_hw_core()) {
         M.stats.direct++;
-        const znr_service_t *s = znr_radio_service_table();
+        const znr_service_t *s = live_table();
         return s != NULL ? s->clients(ctx, grant, macs, cap) : ZNR_E_INVAL;
     }
     if (cap > ZNR_CLIENTS_MAX) {
@@ -232,7 +239,7 @@ static int svc_clients(void *ctx, const znr_grant_t *grant, uint8_t macs[][6], u
 static void svc_capabilities(void *ctx, znr_caps_t *out) {
     if (on_hw_core()) {
         M.stats.direct++;
-        const znr_service_t *s = znr_radio_service_table();
+        const znr_service_t *s = live_table();
         if (s != NULL) {
             s->capabilities(ctx, out);
         } else {
@@ -253,7 +260,7 @@ static void svc_capabilities(void *ctx, znr_caps_t *out) {
 static int svc_holder(void *ctx, znr_grant_t *out) {
     if (on_hw_core()) {
         M.stats.direct++;
-        const znr_service_t *s = znr_radio_service_table();
+        const znr_service_t *s = live_table();
         return s != NULL ? s->holder(ctx, out) : 0;
     }
     zrd_call_t c;
@@ -269,7 +276,7 @@ static int svc_holder(void *ctx, znr_grant_t *out) {
 static void svc_owner_stopped(void *ctx, uint8_t slot, uint32_t generation) {
     if (on_hw_core()) {
         M.stats.direct++;
-        const znr_service_t *s = znr_radio_service_table();
+        const znr_service_t *s = live_table();
         if (s != NULL) {
             s->owner_stopped(ctx, slot, generation);
         }
@@ -286,7 +293,7 @@ static void svc_owner_stopped(void *ctx, uint8_t slot, uint32_t generation) {
 static void svc_force_stop(void *ctx, uint8_t cause) {
     if (on_hw_core()) {
         M.stats.direct++;
-        const znr_service_t *s = znr_radio_service_table();
+        const znr_service_t *s = live_table();
         if (s != NULL) {
             s->force_stop(ctx, cause);
         }
@@ -302,7 +309,7 @@ static void svc_force_stop(void *ctx, uint8_t cause) {
 static void svc_reset(void *ctx) {
     if (on_hw_core()) {
         M.stats.direct++;
-        const znr_service_t *s = znr_radio_service_table();
+        const znr_service_t *s = live_table();
         if (s != NULL) {
             s->reset(ctx);
         }
@@ -336,7 +343,7 @@ const znr_service_t *znr_radio_dispatch_table(void) {
 // Carries out one call on the adapter's table. A table that is not bound
 // yet refuses with ZNR_E_INVAL, and the core 1 caller sees that refusal.
 static void serve(zrd_call_t *c) {
-    const znr_service_t *s = znr_radio_service_table();
+    const znr_service_t *s = live_table();
     if (s == NULL) {
         c->rc = ZNR_E_INVAL;
         return;

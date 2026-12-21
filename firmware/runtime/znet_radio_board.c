@@ -465,6 +465,9 @@ static void p_capabilities(void *ctx, znr_caps_t *out) {
 // ---- public ---------------------------------------------------------------------
 
 int znr_radio_board_start(void) {
+    if (!zrb_ready()) {
+        return ZNR_E_INVAL;
+    }
     if (B.init) {
         return ZNR_E_INVAL;
     }

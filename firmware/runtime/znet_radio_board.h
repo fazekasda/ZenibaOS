@@ -110,6 +110,9 @@ znr_board_stats_t znr_radio_board_stats(void);
 // The serial lock of the adapter. Not recursive. Called only by the adapter.
 void zrb_serial_lock(void);
 void zrb_serial_unlock(void);
+// True once the runtime is initialised. Adapter entries (the board start and the
+// core 0 dispatch) refuse before it: nothing reaches the serial lock early.
+bool zrb_ready(void);
 // The calling core, 0 or 1.
 uint32_t zrb_core(void);
 // Monotonic milliseconds.

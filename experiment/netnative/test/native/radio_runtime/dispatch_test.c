@@ -32,6 +32,13 @@ uint32_t zrb_now_ms(void) {
     return (uint32_t)(ts.tv_sec * 1000u + (uint32_t)ts.tv_nsec / 1000000u);
 }
 
+// The runtime is initialised unless a scenario says otherwise.
+static bool ready_flag = true;
+
+bool zrb_ready(void) {
+    return ready_flag;
+}
+
 // ---- fake adapter table ------------------------------------------------------------
 
 static struct {
@@ -303,6 +310,12 @@ static void body_drop_wait(void) {
 }
 
 static int c1_unbound_rc;
+static int c1_release_rc;
+static void body_release_served(void) {
+    znr_grant_t g = {1, 0, 1, 1};
+    c1_release_rc = table()->release(NULL, &g);
+}
+
 static void body_unbound(void) {
     int fresh = 0;
     znr_grant_t g;
@@ -496,11 +509,33 @@ static void s_void_timeout_counted(void) {
     puts("ok   an abandoned reset is counted as a void timeout and never runs late");
 }
 
+// Before init, a claim and a release are refused from both cores, and no adapter
+// entry (so no serial lock) is reached. After init the same calls are served.
+static void s_preinit_refused(void) {
+    fresh_fake(0);
+    ready_flag = false;
+    tls_core = 0;
+    int fresh = 0;
+    znr_grant_t g;
+    check(table()->claim(NULL, 5, 9, 0, &g, &fresh) == ZNR_E_INVAL, "pre-init claim refused on core 0");
+    check(table()->release(NULL, &g) == ZNR_E_INVAL, "pre-init release refused on core 0");
+    run_on_core1(body_claim_served);
+    check(c1_claim_rc == ZNR_E_INVAL, "pre-init claim refused from core 1");
+    run_on_core1(body_release_served);
+    check(c1_release_rc == ZNR_E_INVAL, "pre-init release refused from core 1");
+    check(A.calls == 0, "nothing reached the adapter before init");
+    ready_flag = true;
+    check(table()->claim(NULL, 5, 9, 0, &g, &fresh) == 0, "after init the claim is served");
+    check(A.calls == 1, "after init the adapter runs");
+    puts("ok   before init, claim and release are refused from both cores and reach nothing");
+}
+
 typedef void (*scenario_t)(void);
 static const struct {
     const char *name;
     scenario_t run;
 } scenarios[] = {
+    {"preinit_refused", s_preinit_refused},
     {"direct_on_core0", s_direct_on_core0},
     {"core1_served_on_core0", s_core1_served_on_core0},
     {"switch_target_wiped", s_switch_target_wiped},

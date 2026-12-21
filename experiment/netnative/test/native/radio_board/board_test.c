@@ -226,6 +226,9 @@ void znx_xfer_interrupt(uint32_t *ended) {
 // Runtime seams.
 void zrb_serial_lock(void) {}
 void zrb_serial_unlock(void) {}
+bool zrb_ready(void) {
+    return true;
+}
 uint32_t zrb_core(void) {
     return F.core;
 }

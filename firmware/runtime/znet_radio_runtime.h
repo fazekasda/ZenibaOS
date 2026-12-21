@@ -32,19 +32,28 @@
 // so they may run on core 1 and wait at most one short critical section.
 //
 // Before init. znr_radio_runtime_init() is the first call. Until it has run,
-// save_selection refuses, forget_selection wipes the record without a lock,
-// zrb_saved_selection reports none, and zrb_busy_probe reports every blocking
-// bit, so nothing runs. zrb_serial_lock() is not guarded: the board must not
-// be started before init (the image's boot order, below).
+// zrb_ready() reports false, and every adapter entry refuses: the board start
+// (znr_radio_board_start) returns INVAL, and the core 0 dispatch serves a call
+// as INVAL without reaching the adapter table. So no adapter entry reaches the
+// serial lock early. The save, forget, probe and saved-selection calls are
+// guarded as described above. zrb_serial_lock() and zrb_serial_unlock() are
+// paired by a record of whether the lock was taken: before init a pair takes
+// and releases nothing, and an unpaired unlock releases nothing.
 //
-// DHCP owner (hard prerequisite). Exactly one AP DHCP server may bind port 67.
-// zrb_dhcp_start() is that server (the N50 server, AP-only). The pinned CYW43
-// driver starts its own stock netutils server during AP bring-up when
-// CYW43_NETUTILS is 1; that server would collide with this one on port 67. The
-// image must build with CYW43_NETUTILS=0 or with the stock start removed from
-// the driver, and then define ZRB_STOCK_AP_DHCP_OFF. This file refuses to
-// compile with CYW43_NETUTILS=1 unless ZRB_STOCK_AP_DHCP_OFF is also defined
-// (run.sh checks that refusal).
+// DHCP ownership. Two AP DHCP servers must never bind port 67 together. Two
+// separate things are involved, and they are not the same:
+//  - The N50 baseline is the driver-owned AP-only server: the patch
+//    experiment/netnative/patches/n50-ap-dhcp-server.patch on the pinned netutils
+//    server. No image applies it. The pinned CYW43 driver's own AP bring-up
+//    starts the stock netutils server when CYW43_NETUTILS is 1. That stock start
+//    is the baseline an image has today.
+//  - N88 is the runtime-owned experimental integration: zrb_dhcp_start() and
+//    zrb_dhcp_stop() call the N50 server API from the runtime. It is not linked
+//    into any image. An image that uses it must turn the driver's stock start off
+//    first. The runtime refuses to compile with CYW43_NETUTILS=1 unless
+//    ZRB_STOCK_AP_DHCP_OFF is also defined (run.sh checks the refusal). Defining
+//    that macro is a claim that the stock start is removed, and the image audit
+//    (item 1 below) is what checks it.
 //
 // Integration acceptance (required before the dependent row links this file):
 //  1. Image audit: the driver's AP path starts no DHCP server of its own, shown

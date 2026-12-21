@@ -176,6 +176,7 @@ static void s_init_claim_fails(void) {
 
 static void s_core_clock_epoch(void) {
     start();
+    check(zrb_ready(), "ready after init");
     F.core = 1;
     check(zrb_core() == 1, "zrb_core reports the calling core");
     F.core = 0;
@@ -346,6 +347,7 @@ static void s_dhcp_start_idempotent(void) {
 static void s_preinit_guards(void) {
     memset(&F, 0, sizeof F);
     check(!R.init, "fresh process is not initialised");
+    check(!zrb_ready(), "not ready before init");
     check(!znr_radio_runtime_save_selection(ssid_a, 8, key_a, 8), "save before init refused");
     check(!R.saved_present, "a refused save stores nothing");
     znr_radio_runtime_forget_selection(); // safe with no lock
@@ -359,11 +361,32 @@ static void s_preinit_guards(void) {
     puts("ok   before init, save refuses, forget and reads are safe, the probe fails closed");
 }
 
+// The serial lock is paired by its own record. Before init a lock/unlock pair
+// touches no lock at all; an unpaired unlock releases nothing; after init the
+// lock is taken and released once, in order.
+static void s_serial_pairing(void) {
+    memset(&F, 0, sizeof F);
+    zrb_serial_lock();
+    zrb_serial_unlock();
+    check(F.trace_len == 0 && locks_claimed == 0, "a pre-init lock pair touches no lock");
+    zrb_serial_unlock();
+    check(F.trace_len == 0, "an unpaired pre-init unlock releases nothing");
+    start();
+    zrb_serial_unlock();
+    check(F.trace_len == 0, "an unpaired unlock after init releases nothing");
+    zrb_serial_lock();
+    check(F.trace_len == 1 && F.trace[0] == 2 * 0, "the lock takes the serial lock");
+    zrb_serial_unlock();
+    check(F.trace_len == 2 && F.trace[1] == 2 * 0 + 1, "the unlock releases it once");
+    puts("ok   the serial lock pairs its unlock: nothing is touched before init");
+}
+
 typedef void (*scenario_t)(void);
 static const struct {
     const char *name;
     scenario_t run;
 } scenarios[] = {
+    {"serial_pairing", s_serial_pairing},
     {"init_once", s_init_once},
     {"init_claim_fails", s_init_claim_fails},
     {"core_clock_epoch", s_core_clock_epoch},
