@@ -177,12 +177,12 @@ map and the layout tool. They are static. They are not runtime measurements.
 | Frozen Python modules | 73 | 73 | 82 |
 | TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 92,280) | 40,960 |
 
-Full against the candidate: firmware use +151,816, static SRAM +129,004, GC heap
+Full against the candidate: firmware use +151,896, static SRAM +129,004, GC heap
 -129,004, frozen modules unchanged.
 
 The full image's pins in `experiment/netnative/audit.py` are `FULL_PINS`:
-`firmware_use` 1910652, `free` 186500, `static_sram` 419716, `gc_heap` 92280,
-`ws_static` 35370, `http_static` 45368 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 141,180 bytes, and the audit pins
+`firmware_use` 1910732, `free` 186420, `static_sram` 419716, `gc_heap` 92280,
+`ws_static` 35370, `http_static` 45368 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 141,260 bytes, and the audit pins
 that verdict as `below` (`FULL_RESERVE_VERDICT`). On this change,
 `nix build .#checks.x86_64-linux.tufty2350-netnative-full` reran the N81 audit, and every pinned value above matched its measurement.
 

@@ -86,7 +86,7 @@ mutants=(
   "ipconfig.c|invalid before disruption|if (zn_ipconfig_check(cfg) != ZN_IPCONFIG_OK) {|if (zn_ipconfig_check(cfg) == ZN_IPCONFIG_MISSING) {"
   "station.c|static before join|        zn_ipconfig_apply_locked(st);|"
   "station.c|leave and rejoin keep static|if (STA_ACTIVE(cyw) \\&\\& st->static_address == 0) {|if (STA_ACTIVE(cyw)) {"
-  "station.c|no stale up|fresh = !dhcp_running \\&\\& address == st->static_address;|fresh = true;"
+  "station.c|no stale up|return !dhcp_running \\&\\& address == st->static_address;|return true;"
 )
 
 m=0

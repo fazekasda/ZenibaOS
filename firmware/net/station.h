@@ -104,6 +104,12 @@ int zn_station_set_power_save(zn_station_t *st, bool on);
 // power_save, and leaves the fields station.rs owns alone.
 zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t *snap);
 
+// The CYW43_LINK_* status for the scan adapter. Read-only: it does not move
+// the observe state. CYW43_LINK_UP only with a fresh address, the same rule as
+// zn_station_observe(); an up link without one reads CYW43_LINK_NOIP. Other
+// readings pass through. The caller holds the port lock.
+int zn_station_scan_link_locked(const zn_station_t *st);
+
 // Fills the snapshot fields of zn_station_observe() without consuming
 // anything: the refusal, the renumber signal and the address last reported up
 // stay as they are, so the next zn_station_observe() reports them. The reading
