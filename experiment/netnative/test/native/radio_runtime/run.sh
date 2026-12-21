@@ -26,6 +26,8 @@ dispatch_scenarios=(
   direct_on_core0 core1_served_on_core0 switch_target_wiped clients_capped caps_and_holder
   void_ops many_in_order timeout_never_runs replacement_after_timeout drop_pending
   unbound_refused poll_off_core0 void_timeout_counted preinit_refused
+  close_drops_posted close_keeps_done publish_after_close reopen_refused_in_flight
+  taken_abandoned
 )
 
 # Each mutant: a label, the target that must catch it (runtime or dispatch), the
@@ -42,11 +44,20 @@ mutant_label=(
   'dhcp_start_not_idempotent'
   'live_table_skips_init_check'
   'unpaired_unlock_releases'
+  'close_clobbers_done'
+  'close_no_drop'
+  'publish_no_recheck'
+  'poll_ignores_admission'
+  'inflight_not_counted'
+  'abandon_writes_done'
+  'taken_wait_unbounded'
 )
-mutant_target=(runtime runtime runtime runtime runtime dispatch dispatch runtime dispatch runtime)
+mutant_target=(runtime runtime runtime runtime runtime dispatch dispatch runtime dispatch runtime
+  dispatch dispatch dispatch dispatch dispatch dispatch dispatch)
 mutant_file=(
   znet_radio_runtime.c znet_radio_runtime.c znet_radio_runtime.c znet_radio_runtime.c
   znet_radio_runtime.c znet_radio_dispatch.c znet_radio_dispatch.c znet_radio_runtime.c znet_radio_dispatch.c znet_radio_runtime.c
+  znet_radio_dispatch.c znet_radio_dispatch.c znet_radio_dispatch.c znet_radio_dispatch.c znet_radio_dispatch.c znet_radio_dispatch.c znet_radio_dispatch.c
 )
 mutant_edit=(
   's/ssid_len > ZRB_SAVED_SSID_MAX \|\|/ssid_len > ZRB_SAVED_SSID_MAX + 1u ||/'
@@ -59,6 +70,13 @@ mutant_edit=(
   's/    if \(R\.dhcp_up\) \{/    if (0) {/'
   's/return zrb_ready\(\) \? znr_radio_service_table\(\) : NULL;/return znr_radio_service_table();/'
   's/    if \(!R\.serial_held\) \{/    if (0) {/'
+  's/    if \(st == ST_POSTED && state_cas\(ST_POSTED, ST_IDLE\)\) \{/    if ((st == ST_POSTED || st == ST_DONE) && (state_cas(ST_POSTED, ST_IDLE) || state_cas(ST_DONE, ST_IDLE))) {/'
+  's/    if \(st == ST_POSTED && state_cas\(ST_POSTED, ST_IDLE\)\) \{/    if (0) {/'
+  's/    if \(!atomic_load_explicit\(&M\.admit, memory_order_seq_cst\)\) \{\n        \/\/ Retract\./    if (0) {\n        \/\/ Retract./'
+  's/    if \(!atomic_load_explicit\(&M\.admit, memory_order_seq_cst\)\) \{\n        return;/    if (0) {\n        return;/'
+  's/    atomic_fetch_add_explicit\(&M\.inflight, 1, memory_order_seq_cst\);/    (void)0;/; s/    atomic_fetch_sub_explicit\(&M\.inflight, 1, memory_order_seq_cst\);/    (void)0;/'
+  's/        atomic_store_explicit\(&M\.state, ST_IDLE, memory_order_seq_cst\);/        atomic_store_explicit(&M.state, ST_DONE, memory_order_seq_cst);/'
+  's/\} else if \(time_reached\(now, taken_deadline\)\) \{/} else if (time_reached(now, taken_deadline) \&\& taken_seen \&\& 0) {/'
 )
 
 # The tree is a copy of the directories the tests read, laid out as in the
@@ -87,7 +105,7 @@ build_runtime() {
 # headers, and a 50 ms core 0 wait so a timeout scenario stays quick.
 build_dispatch() {
   local exe=$1
-  "$cc" "${cflags[@]}" -DZRD_WAIT_MS=50 -I "$here/../radio_board/stub" -I "$here/../radio_service/stub" \
+  "$cc" "${cflags[@]}" -DZRD_WAIT_MS=50 -DZRD_TAKEN_WAIT_MS=50 -I "$here/../radio_board/stub" -I "$here/../radio_service/stub" \
     -I "$tree/firmware/net" -I "$tree/firmware/runtime" \
     -o "$exe" "$test_dir/dispatch_test.c" -lpthread
 }
@@ -98,7 +116,7 @@ run_all() {
   local exe=$1 tag=$2 s
   shift 2
   for s in "$@"; do
-    if ! "$exe" "$s" > "$work/log-$tag-$s" 2>&1; then
+    if ! timeout 60 "$exe" "$s" > "$work/log-$tag-$s" 2>&1; then
       cat "$work/log-$tag-$s"
       return 1
     fi

@@ -25,7 +25,8 @@ scenarios=(
   saved_changed_forgets settings_busy_bits unbound_settings_fail_closed
   partial_boot_no_service partial_boot_service_up_drives async_completion
   async_timeout_fails_closed quiesce_retry_after_incomplete racing_posts_after_close
-  vm_reset_racing_post vm_reset_partial_boot
+  vm_reset_racing_post vm_reset_partial_boot vm_reset_stuck_caller_fails_closed
+  quiesce_stuck_caller_before_boot_fails_closed
 )
 
 # Each mutant: a label and a perl substitution on znet_radio_lifecycle.c.
@@ -39,6 +40,9 @@ mutant_label=(
   'quiesce_stays_bound'
   'quiet_not_driven'
   'partial_boot_trusts_unbound'
+  'preboot_reopen_ignored'
+  'reset_wait_ignored'
+  'fail_teardown_not_stopped'
 )
 mutant_edit=(
   's/(    znr_radio_runtime_bind_settings\(znr_lifecycle_settings_busy\);\n    L\.board_called = true;\n)(    int rc = znr_radio_board_start\(\);\n)/$1    znr_bind(znr_radio_dispatch_table(), NULL);\n$2/'
@@ -50,6 +54,9 @@ mutant_edit=(
   's/    znr_bind\(NULL, NULL\);\n    L\.bound = false;\n    L\.stopped = true;/    L.bound = false;\n    L.stopped = true;/'
   's/    if \(!drive_to_quiet\(\)\) \{/    if (!true) {/'
   's/        return fail_teardown\(\);\n    \}\n    for \(size_t i = 0; i < n; i\+\+\) \{/        znr_bind(NULL, NULL);\n        L.bound = false;\n        return true;\n    }\n    for (size_t i = 0; i < n; i++) {/'
+  's/        if \(!znr_radio_dispatch_reopen\(ZNR_LIFECYCLE_IDLE_MS\)\) \{\n            return fail_teardown\(\);\n        \}\n        return true;/        (void)znr_radio_dispatch_reopen(ZNR_LIFECYCLE_IDLE_MS);\n        return true;/'
+  's/    if \(!znr_radio_dispatch_wait_idle\(ZNR_LIFECYCLE_IDLE_MS\)\) \{\n        L\.stats\.vm_reset_incomplete\+\+;\n        return fail_teardown\(\);\n    \}/    (void)0;/'
+  's/    L\.stopped = true;\n    L\.stats\.quiesce_incomplete\+\+;/    L.stats.quiesce_incomplete++;/'
 )
 
 # The tree is the directories the test reads, laid out as in the repository.
@@ -74,7 +81,8 @@ build() {
   local obj=$work/obj.$$
   mkdir -p "$obj"
   "$cc" "${cflags[@]}" -DZRD_WAIT_MS=50 "${inc[@]}" -c "$src/znet_radio_runtime.c" -o "$obj/runtime.o"
-  "$cc" "${cflags[@]}" -DZRD_WAIT_MS=50 "${inc[@]}" -c "$src/znet_radio_dispatch.c" -o "$obj/dispatch.o"
+  "$cc" "${cflags[@]}" -DZRD_WAIT_MS=50 -DZRD_TAKEN_WAIT_MS=50 -include "$here/hook_seam.h" "${inc[@]}" \
+    -c "$src/znet_radio_dispatch.c" -o "$obj/dispatch.o"
   "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -c "$lifecycle_src" -o "$obj/lifecycle.o"
   "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -c "$here/fakes.c" -o "$obj/fakes.o"
   "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -I "$here" -c "$here/lifecycle_test.c" -o "$obj/test.o"

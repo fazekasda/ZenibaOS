@@ -4456,8 +4456,10 @@ CMAKE
   # N88: the runtime binding of the zrb_* seams (firmware/runtime/znet_radio_runtime.c)
   # and the core 0 dispatch of the radio service (znet_radio_dispatch.c). Host
   # only, with pico-sdk, CYW43, DHCP and FFI stubs, and a real core 1 thread
-  # against core 0: 14 runtime and 14 dispatch scenarios, a compile check of the
-  # CYW43_NETUTILS guard, and ten planted mutants. Not linked into any image yet.
+  # against core 0: 14 runtime and 19 dispatch scenarios (N90: close, publish,
+  # reopen and abandonment interleaved deterministically by the ZRD_HOOK seam), a
+  # compile check of the CYW43_NETUTILS guard, and seventeen planted mutants. Not
+  # linked into any image yet.
   radioRuntimeTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-radio-runtime-tests";
     src = fs.toSource {
@@ -4487,8 +4489,8 @@ CMAKE
       grep -qx 'radio runtime host tests: ok' test-log
       grep -qx 'ok   all 14 runtime scenarios pass' test-log
       grep -qx 'ok   CYW43_NETUTILS=1 without ZRB_STOCK_AP_DHCP_OFF is refused at compile time' test-log
-      grep -qx 'ok   all 14 dispatch scenarios pass (core 1 threads, core 0 polling)' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 10
+      grep -qx 'ok   all 19 dispatch scenarios pass (core 1 threads, core 0 polling)' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 17
       mkdir "$out"
       cp test-log "$out/"
     '';
@@ -4497,7 +4499,8 @@ CMAKE
   # N89: the production radio lifecycle (firmware/runtime/znet_radio_lifecycle.c)
   # over the N88 runtime and dispatch, with fake board, service, Settings and
   # clock: 25 scenarios with a real core 1 thread, the Settings hook compile check
-  # with the gate off and on, and nine planted mutants. Gated: no image links it.
+  # with the gate off and on, and twelve planted mutants (N90: 27 scenarios, the two
+  # stuck-caller teardown contracts included). Gated: no image links it.
   radioLifecycleTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-radio-lifecycle-tests";
     src = fs.toSource {
@@ -4528,9 +4531,9 @@ CMAKE
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'radio lifecycle host tests: ok' test-log
-      grep -qx 'ok   all 25 lifecycle scenarios pass' test-log
+      grep -qx 'ok   all 27 lifecycle scenarios pass' test-log
       grep -qx 'ok   the Settings hooks compile with the gate off and on' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 9
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 12
       mkdir "$out"
       cp test-log "$out/"
     '';

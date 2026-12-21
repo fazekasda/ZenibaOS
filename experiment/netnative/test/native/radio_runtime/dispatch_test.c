@@ -5,22 +5,53 @@
 // fake that records which core ran each call. The dispatch source is included
 // so the scenarios can read its mailbox.
 //
-// usage: dispatch_test <scenario>   (built with ZRD_WAIT_MS=50, see run.sh)
+// usage: dispatch_test <scenario>   (built with ZRD_WAIT_MS=50 and
+// ZRD_TAKEN_WAIT_MS=50, see run.sh)
+//
+// N90: the cross-core scenarios pause a core 1 caller at a named point (the
+// ZRD_HOOK seam of znet_radio_dispatch.h) and let core 0 run its steps in between,
+// so every interleaving is chosen by the test, not by timing.
 
 #include <pthread.h>
+#include <semaphore.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
+// ---- the interleaving seam ------------------------------------------------------
+// A core 1 caller reaching the armed point pauses until the test releases it. The
+// point is armed from core 0 (the test thread) while the caller is paused or not
+// yet started. Only core 1 pauses, so core 0 never blocks in the seam.
+
+static _Thread_local uint32_t tls_core; // the core of the calling thread
+
+static sem_t hk_reached; // posted when a caller pauses
+static sem_t hk_go;      // posted by core 0 to release it
+static const char *hk_point;
+static int hk_skip;
+static atomic_bool hk_armed;
+
+static void hook_at(const char *point) {
+    if (!atomic_load(&hk_armed) || tls_core != 1 || strcmp(point, hk_point) != 0) {
+        return;
+    }
+    if (hk_skip-- > 0) {
+        return;
+    }
+    atomic_store(&hk_armed, false);
+    sem_post(&hk_reached);
+    sem_wait(&hk_go);
+}
+
+#define ZRD_HOOK(point) hook_at(point)
 #include "radio_rules.h" // the adapter header names its event type
 #include "../../../../../firmware/runtime/znet_radio_dispatch.c"
 
 // ---- seams ---------------------------------------------------------------------
-
-static _Thread_local uint32_t tls_core; // the core of the calling thread
 
 uint32_t zrb_core(void) {
     return tls_core;
@@ -62,10 +93,19 @@ static void note(void) {
     A.ran_on[tls_core ? 1 : 0]++;
 }
 
+// A claim can be held inside the adapter until the test posts the gate: core 0 is
+// then "in the adapter" while core 1 gives up waiting for its answer.
+static sem_t gate;
+static bool gate_armed;
+
 static int f_claim(void *ctx, uint8_t slot, uint32_t generation, int takeover, znr_grant_t *out,
     int *fresh) {
     (void)ctx;
     note();
+    if (gate_armed) {
+        gate_armed = false;
+        sem_wait(&gate);
+    }
     A.claims++;
     A.slot = slot;
     A.generation = generation;
@@ -441,7 +481,7 @@ static void s_drop_pending(void) {
     pthread_t t;
     check(pthread_create(&t, NULL, core1_main, NULL) == 0, "thread created");
     // Spin until core 1 has posted, then drop well inside its 50 ms wait.
-    while (__atomic_load_n(&M.state, __ATOMIC_ACQUIRE) != ST_POSTED) {
+    while (atomic_load_explicit(&M.state, memory_order_acquire) != ST_POSTED) {
         ZRD_RELAX();
     }
     check(znr_radio_dispatch_drop(), "posted call dropped");
@@ -472,7 +512,7 @@ static void s_poll_off_core0(void) {
     c1_body = body_timeout_claim;
     pthread_t t;
     check(pthread_create(&t, NULL, core1_main, NULL) == 0, "thread created");
-    while (__atomic_load_n(&M.state, __ATOMIC_ACQUIRE) != ST_POSTED) {
+    while (atomic_load_explicit(&M.state, memory_order_acquire) != ST_POSTED) {
         ZRD_RELAX();
     }
     tls_core = 1; // this thread now plays core 1 and polls
@@ -481,7 +521,7 @@ static void s_poll_off_core0(void) {
     }
     tls_core = 0;
     check(A.calls == 0, "a poll off core 0 ran nothing");
-    check(__atomic_load_n(&M.state, __ATOMIC_ACQUIRE) == ST_POSTED, "the call is still posted");
+    check(atomic_load_explicit(&M.state, memory_order_acquire) == ST_POSTED, "the call is still posted");
     check(znr_radio_dispatch_stats().wrong_core == 5, "each refused poll is counted");
     check(pthread_join(t, NULL) == 0, "thread joined");
     check(c1_timeout_rc == ZNR_E_BUSY, "the unserved call times out BUSY");
@@ -530,6 +570,207 @@ static void s_preinit_refused(void) {
     puts("ok   before init, claim and release are refused from both cores and reach nothing");
 }
 
+// ---- N90: cross-core scenarios, interleaved by the seam --------------------------
+
+static uint32_t mailbox_state(void) {
+    return atomic_load_explicit(&M.state, memory_order_seq_cst);
+}
+
+static void *core1_thread(void *arg) {
+    (void)arg;
+    tls_core = 1;
+    c1_body();
+    return NULL;
+}
+
+// Starts the body on a core 1 thread and returns at once: core 0 is this thread.
+static pthread_t start_core1(c1_body_t body) {
+    c1_body = body;
+    pthread_t t;
+    check(pthread_create(&t, NULL, core1_thread, NULL) == 0, "core 1 thread created");
+    return t;
+}
+
+static void join_core1(pthread_t t) {
+    check(pthread_join(t, NULL) == 0, "core 1 thread joined");
+}
+
+static void seam_init(void) {
+    check(sem_init(&hk_reached, 0, 0) == 0 && sem_init(&hk_go, 0, 0) == 0, "seam semaphores");
+}
+
+static void seam_arm(const char *point, int skip) {
+    hk_point = point;
+    hk_skip = skip;
+    atomic_store(&hk_armed, true);
+}
+
+// Core 0 waits until the armed caller has paused.
+static void seam_wait_paused(void) {
+    check(sem_wait(&hk_reached) == 0, "caller paused at the armed point");
+}
+
+static void seam_release(void) {
+    check(sem_post(&hk_go) == 0, "caller released");
+}
+
+// Close moves the posted call out, then the caller leaves: the answer ends BUSY and
+// the adapter never runs.
+static void s_close_drops_posted(void) {
+    fresh_fake(0);
+    tls_core = 0;
+    seam_init();
+    c1_claim_rc = -99;
+    seam_arm("wait", 0);
+    pthread_t t = start_core1(body_claim_served);
+    seam_wait_paused(); // the call is POSTED and the caller is inside its wait loop
+    check(mailbox_state() == ST_POSTED, "call posted before the close");
+    check(znr_radio_dispatch_close(), "close");
+    check(mailbox_state() == ST_IDLE, "close dropped the unanswered call");
+    check(znr_radio_dispatch_stats().dropped == 1, "one drop counted");
+    seam_release();
+    join_core1(t);
+    check(c1_claim_rc == ZNR_E_BUSY, "dropped call answers BUSY");
+    check(znr_radio_dispatch_stats().timeouts == 0, "the caller left at once, not at its bound");
+    znr_radio_dispatch_poll();
+    check(A.calls == 0, "a dropped call never runs");
+    check(znr_radio_dispatch_wait_idle(1000), "idle after the caller left");
+    check(znr_radio_dispatch_reopen(1000), "reopen after the caller left");
+    puts("ok   close drops an unanswered call from core 1: BUSY at once, the adapter never runs");
+}
+
+// A DONE answer survives close: the caller reads it, and nothing reopens early.
+static void s_close_keeps_done(void) {
+    fresh_fake(0);
+    tls_core = 0;
+    seam_init();
+    c1_claim_rc = -99;
+    seam_arm("wait", 0);
+    pthread_t t = start_core1(body_claim_served);
+    seam_wait_paused(); // POSTED; the caller has not read an answer yet
+    znr_radio_dispatch_poll(); // core 0 runs the call and writes DONE
+    check(mailbox_state() == ST_DONE, "answer written");
+    check(A.calls == 1, "the call ran on core 0");
+    check(znr_radio_dispatch_close(), "close");
+    check(mailbox_state() == ST_DONE, "close keeps the answer");
+    check(!znr_radio_dispatch_wait_idle(20), "idle wait times out while the caller reads its answer");
+    check(!znr_radio_dispatch_reopen(0), "reopen refused while the caller is inside");
+    seam_release();
+    join_core1(t);
+    check(c1_claim_rc == ZNR_OK && c1_claim_fresh == 1, "the caller reads the answer given before close");
+    check(c1_grant.generation == 41, "the answer belongs to the call");
+    check(mailbox_state() == ST_IDLE, "the caller frees the mailbox");
+    check(znr_radio_dispatch_wait_idle(1000), "idle once the caller left");
+    check(znr_radio_dispatch_reopen(1000), "reopen once idle");
+    run_on_core1(body_claim_served);
+    check(c1_claim_rc == ZNR_OK, "the reopened mailbox serves again");
+    puts("ok   close keeps a DONE answer: the caller reads it, and reopen waits for the reader");
+}
+
+// A call published after the close is never taken by core 0, and the caller retracts
+// it at once. The publish is paused between the publish and its re-check.
+static void s_publish_after_close(void) {
+    fresh_fake(0);
+    tls_core = 0;
+    seam_init();
+    c1_claim_rc = -99;
+    seam_arm("admitted", 0);
+    pthread_t t = start_core1(body_claim_served);
+    seam_wait_paused(); // the caller passed the admission check, nothing published yet
+    check(mailbox_state() == ST_IDLE, "nothing published before the close");
+    check(znr_radio_dispatch_close(), "close");
+    seam_arm("published", 0);
+    seam_release();
+    seam_wait_paused(); // the caller published after the close
+    check(mailbox_state() == ST_POSTED, "the late publish is in the mailbox");
+    znr_radio_dispatch_poll(); // core 0 refuses to take it while admission is closed
+    check(A.calls == 0 && znr_radio_dispatch_stats().served == 0,
+        "a call published after close is not taken");
+    check(mailbox_state() == ST_POSTED, "the late publish is still there, for its caller to retract");
+    seam_release();
+    join_core1(t);
+    check(c1_claim_rc == ZNR_E_BUSY, "the late publish answers BUSY");
+    check(mailbox_state() == ST_IDLE, "the late publish is retracted");
+    check(znr_radio_dispatch_stats().timeouts == 0, "retracted at once, not at its bound");
+    check(A.calls == 0, "the adapter never ran");
+    check(znr_radio_dispatch_wait_idle(1000) && znr_radio_dispatch_reopen(1000),
+        "reopen after the caller left");
+    puts("ok   a call published after close is refused by poll and retracted by its caller");
+}
+
+// Reopen is refused while a caller is still inside post, even after the close dropped
+// its call; it succeeds once the caller has left.
+static void s_reopen_refused_in_flight(void) {
+    fresh_fake(0);
+    tls_core = 0;
+    seam_init();
+    c1_claim_rc = -99;
+    seam_arm("wait", 0);
+    pthread_t t = start_core1(body_claim_served);
+    seam_wait_paused();
+    check(znr_radio_dispatch_close(), "close");
+    check(!znr_radio_dispatch_reopen(20), "reopen refused while a caller is inside post");
+    check(mailbox_state() == ST_IDLE, "the close left the mailbox idle");
+    seam_release();
+    join_core1(t);
+    check(c1_claim_rc == ZNR_E_BUSY, "the caller answers BUSY");
+    check(znr_radio_dispatch_reopen(1000), "reopen once the caller has left");
+    puts("ok   reopen is refused while a caller is inside post, and succeeds once it leaves");
+}
+
+// Core 0 holds the call inside the adapter past the bound. Core 1 gives up and
+// answers BUSY; core 0 finishes the call, discards the answer, and the next call is
+// served. A watchdog releases the gate, so a bound that never fires fails the
+// scenario rather than hanging it.
+static atomic_bool c0_stop;
+
+static void *core0_poller(void *arg) {
+    (void)arg;
+    tls_core = 0;
+    while (!atomic_load(&c0_stop)) {
+        znr_radio_dispatch_poll();
+        ZRD_RELAX();
+    }
+    return NULL;
+}
+
+static void *gate_watchdog(void *arg) {
+    (void)arg;
+    struct timespec ts = {1, 0};
+    nanosleep(&ts, NULL);
+    sem_post(&gate);
+    return NULL;
+}
+
+static void s_taken_abandoned(void) {
+    fresh_fake(0);
+    check(sem_init(&gate, 0, 0) == 0, "gate semaphore");
+    gate_armed = true;
+    atomic_store(&c0_stop, false);
+    tls_core = 1; // this thread is the core 1 caller
+    pthread_t p, w;
+    check(pthread_create(&p, NULL, core0_poller, NULL) == 0, "core 0 poller created");
+    check(pthread_create(&w, NULL, gate_watchdog, NULL) == 0, "watchdog created");
+    pthread_detach(w);
+    znr_grant_t g;
+    int fresh = 0;
+    int rc = table()->claim(NULL, 1, 1, 0, &g, &fresh);
+    check(rc == ZNR_E_BUSY, "a call taken but not answered in time ends BUSY");
+    check(znr_radio_dispatch_stats().abandoned == 1, "the abandonment is counted");
+    check(znr_radio_dispatch_stats().served == 1, "core 0 took the call");
+    sem_post(&gate); // the adapter finishes the abandoned call
+    uint32_t t0 = zrb_now_ms();
+    while (mailbox_state() != ST_IDLE) {
+        check((int32_t)(zrb_now_ms() - t0) < 2000, "the abandoned call frees the mailbox");
+    }
+    check(znr_radio_dispatch_stats().stale == 0, "no answer was delivered to a later call");
+    rc = table()->claim(NULL, 2, 5, 0, &g, &fresh);
+    check(rc == ZNR_OK && g.generation == 6, "the next call is served with its own answer");
+    atomic_store(&c0_stop, true);
+    check(pthread_join(p, NULL) == 0, "core 0 poller joined");
+    puts("ok   a call core 0 takes but cannot answer in time is abandoned, and frees the mailbox");
+}
+
 typedef void (*scenario_t)(void);
 static const struct {
     const char *name;
@@ -549,6 +790,11 @@ static const struct {
     {"unbound_refused", s_unbound_refused},
     {"poll_off_core0", s_poll_off_core0},
     {"void_timeout_counted", s_void_timeout_counted},
+    {"close_drops_posted", s_close_drops_posted},
+    {"close_keeps_done", s_close_keeps_done},
+    {"publish_after_close", s_publish_after_close},
+    {"reopen_refused_in_flight", s_reopen_refused_in_flight},
+    {"taken_abandoned", s_taken_abandoned},
 };
 
 int main(int argc, char **argv) {
