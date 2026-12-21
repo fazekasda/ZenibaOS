@@ -18,6 +18,7 @@
 #include "znet_radio_dispatch.h"
 #include "znet_radio_runtime.h"
 #include "znet_radio_service.h"
+#include "znet_saved_join.h"
 #include "zeniba_wifi_native.h"
 
 // Bounds, on core 0's clock. A teardown that cannot show quiet within
@@ -238,6 +239,37 @@ bool znr_lifecycle_saved_selected(const uint8_t *ssid, size_t sl, const uint8_t 
 void znr_lifecycle_saved_changed(void) {
     znr_radio_runtime_forget_selection();
     L.stats.saved_changed++;
+}
+
+bool znr_lifecycle_saved_names(const uint8_t *ssid, size_t sl) {
+    return znr_radio_runtime_selection_names(ssid, sl);
+}
+
+// The pending copy of a join that saves (N92). Only the port lock touches it: the
+// facade calls these inside its locked wrappers, on either core.
+static znr_saved_join_t pending_join;
+
+static void store_joined(const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl) {
+    (void)znr_lifecycle_saved_selected(ssid, sl, key, kl);
+}
+
+static void forget_joined(void) {
+    znr_lifecycle_saved_changed();
+}
+
+static const znr_saved_join_ops_t joined_ops = {store_joined, forget_joined};
+
+void znr_lifecycle_saved_join_start(bool arm, uint32_t n, const uint8_t *ssid, size_t sl,
+    const uint8_t *key, size_t kl) {
+    znr_saved_join_start(&pending_join, arm, n, ssid, sl, key, kl);
+}
+
+void znr_lifecycle_saved_join_settle(bool have, uint32_t n, uint8_t phase) {
+    znr_saved_join_settle(&pending_join, &joined_ops, have, n, phase);
+}
+
+void znr_lifecycle_saved_join_drop(void) {
+    znr_saved_join_drop(&pending_join);
 }
 
 uint32_t znr_lifecycle_settings_busy(void) {

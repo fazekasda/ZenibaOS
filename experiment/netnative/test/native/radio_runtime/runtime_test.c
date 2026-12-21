@@ -254,6 +254,26 @@ static void s_saved_replace_wipes(void) {
     puts("ok   replacing the saved selection wipes the old bytes");
 }
 
+/* N92: the name check reads the SSID only, and only when the record holds that name. */
+static void s_saved_names(void) {
+    start();
+    check(!znr_radio_runtime_selection_names(ssid_a, 8), "no selection names nothing");
+    check(znr_radio_runtime_save_selection(ssid_a, 8, key_a, 8), "A is saved");
+    check(znr_radio_runtime_selection_names(ssid_a, 8), "the saved name is named");
+    check(!znr_radio_runtime_selection_names(ssid_a, 7), "a shorter name is not the record's");
+    check(!znr_radio_runtime_selection_names(ssid_a, 9), "a longer name is not the record's");
+    check(!znr_radio_runtime_selection_names(NULL, 8), "a NULL name names nothing");
+    check(!znr_radio_runtime_selection_names(ssid_a, 0), "an empty name names nothing");
+    uint8_t other[8];
+    memcpy(other, ssid_a, sizeof other);
+    other[7] ^= 0x01;
+    check(!znr_radio_runtime_selection_names(other, 8), "a different name of the same length");
+    check(R.saved_present && memcmp(R.saved_key, key_a, 8) == 0, "the key is kept by a name check");
+    znr_radio_runtime_forget_selection();
+    check(!znr_radio_runtime_selection_names(ssid_a, 8), "a forgotten name names nothing");
+    puts("ok   the name check matches the saved SSID only and reads no key");
+}
+
 static void s_saved_forget_wipes(void) {
     start();
     check(znr_radio_runtime_save_selection(ssid_a, 8, key_a, 27), "A is saved");
@@ -394,6 +414,7 @@ static const struct {
     {"saved_refused", s_saved_refused},
     {"saved_bounds", s_saved_bounds},
     {"saved_replace_wipes", s_saved_replace_wipes},
+    {"saved_names", s_saved_names},
     {"saved_forget_wipes", s_saved_forget_wipes},
     {"busy_probe", s_busy_probe},
     {"dhcp_success", s_dhcp_success},

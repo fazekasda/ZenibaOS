@@ -66,7 +66,7 @@ mkdir -p "$tree/firmware/net" "$tree/firmware/runtime" "$tree/experiment/netnati
 cp --no-preserve=mode "$root"/firmware/net/*.h "$tree/firmware/net/"
 for f in znet_radio_lifecycle.c znet_radio_lifecycle.h znet_radio_runtime.c znet_radio_runtime.h \
   znet_radio_dispatch.c znet_radio_dispatch.h znet_radio.h znet_radio_board.h znet_radio_service.h \
-  zeniba_wifi_native.h; do
+  zeniba_wifi_native.h znet_saved_join.c znet_saved_join.h; do
   cp --no-preserve=mode "$root/firmware/runtime/$f" "$tree/firmware/runtime/"
 done
 chmod -R u+w "$tree"
@@ -83,10 +83,11 @@ build() {
   "$cc" "${cflags[@]}" -DZRD_WAIT_MS=50 "${inc[@]}" -c "$src/znet_radio_runtime.c" -o "$obj/runtime.o"
   "$cc" "${cflags[@]}" -DZRD_WAIT_MS=50 -DZRD_TAKEN_WAIT_MS=50 -include "$here/hook_seam.h" "${inc[@]}" \
     -c "$src/znet_radio_dispatch.c" -o "$obj/dispatch.o"
+  "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -c "$src/znet_saved_join.c" -o "$obj/saved_join.o"
   "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -c "$lifecycle_src" -o "$obj/lifecycle.o"
   "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -c "$here/fakes.c" -o "$obj/fakes.o"
   "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -I "$here" -c "$here/lifecycle_test.c" -o "$obj/test.o"
-  "$cc" -o "$exe" "$obj/runtime.o" "$obj/dispatch.o" "$obj/lifecycle.o" "$obj/fakes.o" "$obj/test.o" -lpthread
+  "$cc" -o "$exe" "$obj/runtime.o" "$obj/dispatch.o" "$obj/saved_join.o" "$obj/lifecycle.o" "$obj/fakes.o" "$obj/test.o" -lpthread
   rm -rf "$obj"
 }
 

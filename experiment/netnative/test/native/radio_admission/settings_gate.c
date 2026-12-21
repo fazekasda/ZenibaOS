@@ -87,6 +87,65 @@ void znr_lifecycle_saved_changed(void) {
     note_hook();
 }
 
+/* N92: the name check and the pending join copy. Recorded, not run: the copy's own
+ * rules are tested in saved_join_test.c. */
+static bool fake_names;          /* what znr_lifecycle_saved_names answers */
+static int names_calls;
+static int join_start_calls;
+static bool join_arm;
+static uint32_t join_n;
+static uint8_t join_ssid[ZWN_SSID_MAX];
+static size_t join_sl;
+static uint8_t join_key[64];
+static size_t join_kl;
+static int join_settle_calls;
+static bool settle_have;
+static uint32_t settle_n;
+static uint8_t settle_phase;
+static int join_drop_calls;
+
+bool znr_lifecycle_saved_names(const uint8_t *ssid, size_t sl) {
+    (void)ssid;
+    (void)sl;
+    names_calls++;
+    return fake_names;
+}
+
+void znr_lifecycle_saved_join_start(bool arm, uint32_t n, const uint8_t *ssid, size_t sl,
+    const uint8_t *key, size_t kl) {
+    join_start_calls++;
+    join_arm = arm;
+    join_n = n;
+    join_sl = sl;
+    join_kl = kl;
+    if (sl <= sizeof join_ssid) {
+        memcpy(join_ssid, ssid, sl);
+    }
+    if (kl > 0 && kl <= sizeof join_key) {
+        memcpy(join_key, key, kl);
+    }
+}
+
+void znr_lifecycle_saved_join_settle(bool have, uint32_t n, uint8_t phase) {
+    join_settle_calls++;
+    settle_have = have;
+    settle_n = n;
+    settle_phase = phase;
+}
+
+void znr_lifecycle_saved_join_drop(void) {
+    join_drop_calls++;
+}
+
+/* The trial the fake join and trial rules keep, and how the fake poll moves it. */
+static zwn_trial_t fake_trial;
+static bool fake_trial_on;
+static uint32_t fake_trial_seq;
+static int fake_join_rc;         /* what the fake join returns: 0 starts a trial */
+static uint8_t fake_join_phase = ZWN_T_JOINING;
+static bool fake_poll_sets;      /* the fake poll moves the trial to fake_poll_phase */
+static uint8_t fake_poll_phase;
+
 static void note(void) {
     calls++;
     seen_count = znr_adm_settings_count();
@@ -120,15 +179,32 @@ static int f_result(uint32_t n, zwn_outcome_t *o) { (void)n; (void)o; return 0; 
 static int f_poll(zwn_op_t *op) {
     note();
     memset(op, 0x5a, sizeof *op); /* the rule wrote the op: a call that ran is visible */
+    if (fake_poll_sets && fake_trial_on) {
+        fake_trial.phase = fake_poll_phase;
+    }
     return 0;
 }
+/* A join that starts a trial takes the next trial number, in the phase fake_join_phase. */
 static int f_join_network(const uint8_t *a, size_t b, const uint8_t *c, size_t d, int e, const uint8_t *f, size_t g, int h, uint32_t i, zwn_trial_t *j, zwn_err_t *k) {
     (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)j; (void)k;
     note();
-    return 0;
+    if (fake_join_rc == 0) {
+        fake_trial_seq++;
+        memset(&fake_trial, 0, sizeof fake_trial);
+        fake_trial.n = fake_trial_seq;
+        fake_trial.phase = fake_join_phase;
+        fake_trial_on = true;
+    }
+    return fake_join_rc;
 }
 static int f_cancel_join(zwn_trial_t *out, zwn_err_t *err) { note(); (void)out; (void)err; return 0; }
-static int f_trial(zwn_trial_t *out) { (void)out; return 0; }
+static int f_trial(zwn_trial_t *out) {
+    if (!fake_trial_on) {
+        return 0;
+    }
+    *out = fake_trial;
+    return 1;
+}
 static int f_disable(zwn_disabled_t *out, zwn_err_t *err) { note(); (void)out; (void)err; return rule_rc; }
 static int f_forget_network(const uint8_t *a, size_t b, zwn_forgot_t *c, zwn_err_t *d) { note(); (void)a; (void)b; (void)c; (void)d; return rule_rc; }
 static int f_forget_all(int c, zwn_forgot_t *o, zwn_err_t *e) { note(); (void)c; (void)o; (void)e; return rule_rc; }
@@ -156,6 +232,16 @@ static void reset_fake(void) {
     hook_seen_count = 0;
     hook_seen_depth = 0;
     hook_seen_radio = false;
+    fake_names = false;
+    names_calls = 0;
+    join_start_calls = 0;
+    join_settle_calls = 0;
+    join_drop_calls = 0;
+    fake_trial_on = false;
+    fake_trial_seq = 0;
+    fake_join_rc = 0;
+    fake_join_phase = ZWN_T_JOINING;
+    fake_poll_sets = false;
 }
 
 /* ---- scenarios ------------------------------------------------------------------------ */
@@ -291,12 +377,17 @@ static void check_poll_refusal(void) {
     CHECK(znr_adm_settings_count() == 0);
 }
 
-/* A join that saves changes the saved record only when it runs. Refused by admission it
- * never ran, so the saved-changed hook is not called and the record stays. Admitted,
- * save=1 forgets the record once (the save itself happens later, in the poll); save=0
- * never does. */
+static void check_ran(int want_store, int want_forget, int rc, int want_rc);
+
+/* A join that saves keeps the committed record while it runs (N92): it is forgotten or
+ * stored only when the poll settles the join. Refused by admission the join never ran:
+ * no hook, no pending copy. Admitted and started, save=1 arms the copy with the caller's
+ * SSID and key and forgets nothing; save=0 arms nothing. A join the rules refuse starts
+ * no trial, so it arms nothing and disturbs no copy. A trial that is already failed on
+ * start arms nothing either: its profile write never runs. */
 static void check_join_saved_record(void) {
     static const uint8_t ssid[] = "zn";
+    static const uint8_t key[] = "pw";
     zwn_err_t e;
     zwn_trial_t t;
     int rc;
@@ -305,11 +396,12 @@ static void check_join_saved_record(void) {
     memset(&e, 0, sizeof e);
 
     CHECK(znr_adm_radio_begin());
-    rc = lk_join_network(ssid, 2, NULL, 0, 1, NULL, 0, 0, 1000, &t, &e);
+    rc = lk_join_network(ssid, 2, key, 2, 1, NULL, 0, 0, 1000, &t, &e);
     if (GATED) {
         CHECK(rc == ZWN_E_WIFI);
         CHECK(e.kind == ZWN_E_WIFI);
         CHECK(calls == 0);
+        CHECK(join_start_calls == 0);
     } else {
         CHECK(rc == 0);
         CHECK(calls == 1);
@@ -318,17 +410,167 @@ static void check_join_saved_record(void) {
     znr_adm_radio_end();
 
     reset_fake();
-    rc = lk_join_network(ssid, 2, NULL, 0, 1, NULL, 0, 0, 1000, &t, &e);
+    rc = lk_join_network(ssid, 2, key, 2, 1, NULL, 0, 0, 1000, &t, &e);
     CHECK(rc == 0);
     CHECK(calls == 1);
-    CHECK(hook_forget == (GATED ? 1 : 0) && hook_store == 0);
+    if (GATED) {
+        CHECK(join_start_calls == 1);
+        CHECK(join_arm && join_n == 1);
+        CHECK(join_sl == 2 && memcmp(join_ssid, ssid, 2) == 0);
+        CHECK(join_kl == 2 && memcmp(join_key, key, 2) == 0);
+        CHECK(hook_forget == 0 && hook_store == 0); /* the committed record is kept */
+    }
+    CHECK(hook_calls == 0);
+    CHECK(znr_adm_settings_count() == 0);
 
     reset_fake();
     rc = lk_join_network(ssid, 2, NULL, 0, 0, NULL, 0, 0, 1000, &t, &e);
     CHECK(rc == 0);
     CHECK(calls == 1);
-    CHECK(hook_calls == 0); /* save=0 leaves the record alone */
+    if (GATED) {
+        CHECK(join_start_calls == 1 && !join_arm); /* save=0 arms nothing: any copy goes */
+    }
+    CHECK(hook_calls == 0);
+
+    /* The rules refuse the join: no trial starts, the earlier trial and its copy stand. */
+    reset_fake();
+    fake_trial_on = true;
+    fake_trial_seq = 1;
+    fake_trial.n = 1;
+    fake_trial.phase = ZWN_T_JOINING;
+    fake_join_rc = ZWN_E_WIFI;
+    rc = lk_join_network(ssid, 2, key, 2, 1, NULL, 0, 0, 1000, &t, &e);
+    CHECK(rc == ZWN_E_WIFI);
+    CHECK(calls == 1);
+    if (GATED) {
+        CHECK(join_start_calls == 0);
+    }
+    CHECK(hook_calls == 0);
+
+    /* A trial that is already failed when the join starts: no write, nothing armed. */
+    reset_fake();
+    fake_join_phase = ZWN_T_FAILED;
+    rc = lk_join_network(ssid, 2, key, 2, 1, NULL, 0, 0, 1000, &t, &e);
+    CHECK(rc == 0);
+    if (GATED) {
+        CHECK(join_start_calls == 1 && !join_arm);
+        CHECK(hook_forget == 0 && hook_store == 0);
+    }
+}
+
+/* The core 0 poll settles the pending copy from the trial it leaves, under the same
+ * admission as the poll itself. Refused by admission the poll runs nothing and settles
+ * nothing. */
+static void check_saved_join_poll(void) {
+    zwn_op_t op;
+    real_rules = &fake_rules;
+
+    reset_fake();
+    fake_trial_on = true;
+    fake_trial.n = 7;
+    fake_trial.phase = ZWN_T_JOINING;
+    CHECK(znr_adm_radio_begin());
+    CHECK(lk_poll(&op) == 0);
+    znr_adm_radio_end();
+    if (GATED) {
+        CHECK(calls == 0);
+        CHECK(join_settle_calls == 0);
+    }
     CHECK(znr_adm_settings_count() == 0);
+
+    /* The poll saves the joined network: the trial the poll leaves is Saved. */
+    reset_fake();
+    fake_trial_on = true;
+    fake_trial.n = 7;
+    fake_trial.phase = ZWN_T_JOINING;
+    fake_poll_sets = true;
+    fake_poll_phase = ZWN_T_SAVED;
+    CHECK(lk_poll(&op) == 0);
+    CHECK(calls == 1);
+    if (GATED) {
+        CHECK(join_settle_calls == 1);
+        CHECK(settle_have && settle_n == 7 && settle_phase == ZWN_T_SAVED);
+    }
+    CHECK(port_depth == 0);
+    CHECK(znr_adm_settings_count() == 0);
+
+    /* No trial at all: the settle is told so, and drops any copy. */
+    reset_fake();
+    CHECK(lk_poll(&op) == 0);
+    if (GATED) {
+        CHECK(join_settle_calls == 1 && !settle_have);
+    }
+}
+
+/* A select keeps the saved record when it succeeds on the network the record names. Any
+ * other outcome forgets it: another network, or a rule failure, whose write may have run.
+ * A select the admission refuses never reaches the hooks. */
+static void check_select_record(void) {
+    static const uint8_t ssid[] = "zn";
+    zwn_summary_t sum;
+    zwn_err_t e;
+    int rc;
+    real_rules = &fake_rules;
+
+    reset_fake();
+    fake_names = true;
+    rc = lk_select(ssid, 2, &sum, &e);
+    CHECK(rc == 0 && calls == 1);
+    if (GATED) {
+        CHECK(names_calls == 1);
+        CHECK(hook_forget == 0 && hook_store == 0);
+    }
+    CHECK(hook_calls == 0);
+
+    reset_fake();
+    fake_names = false;
+    rc = lk_select(ssid, 2, &sum, &e);
+    check_ran(0, 1, rc, 0);
+
+    reset_fake();
+    fake_names = true;
+    rule_rc = 4;
+    rc = lk_select(ssid, 2, &sum, &e);
+    check_ran(0, 1, rc, 4);
+
+    /* Refused by admission: the rule is not reached, and no hook runs. */
+    reset_fake();
+    CHECK(znr_adm_radio_begin());
+    memset(&e, 0, sizeof e);
+    rc = lk_select(ssid, 2, &sum, &e);
+    if (GATED) {
+        CHECK(rc == ZWN_E_WIFI);
+        CHECK(e.kind == ZWN_E_WIFI && e.len > 0);
+        CHECK(calls == 0);
+        CHECK(names_calls == 0);
+    } else {
+        CHECK(calls == 1);
+    }
+    CHECK(hook_calls == 0);
+    CHECK(port_depth == 0);
+    CHECK(znr_adm_settings_count() == 0);
+    znr_adm_radio_end();
+}
+
+/* Attach and reset end any pending join, so its copy is wiped with the trial it belonged
+ * to. Each also runs under the port lock, and each leaves the committed record forgotten. */
+static void check_pending_drop(void) {
+    static int service;
+    real_rules = &fake_rules;
+
+    reset_fake();
+    lk_attach(&service);
+    if (GATED) {
+        CHECK(join_drop_calls == 1);
+    }
+    CHECK(port_depth == 0);
+
+    reset_fake();
+    lk_reset();
+    if (GATED) {
+        CHECK(join_drop_calls == 1);
+    }
+    CHECK(port_depth == 0);
 }
 
 /* Each profile write, refused while a radio transition holds the station: the rule is
@@ -507,10 +749,13 @@ int main(int argc, char **argv) {
     check_nests();
     check_poll_refusal();
     check_join_saved_record();
+    check_saved_join_poll();
+    check_select_record();
     check_refused_writes();
     check_profile_writes_sync();
     check_attach_reset();
-    scenario_count = 8;
+    check_pending_drop();
+    scenario_count = 11;
     if (failed == 0) {
         printf("ok   Settings station wrappers, gate %d (%d scenarios)\n", GATED, scenario_count);
         return 0;

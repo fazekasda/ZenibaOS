@@ -142,6 +142,20 @@ void znr_radio_runtime_forget_selection(void) {
     spin_unlock(R.saved_lock, irq);
 }
 
+bool znr_radio_runtime_selection_names(const uint8_t *ssid, size_t ssid_len) {
+    if (!R.init || ssid == NULL || ssid_len == 0 || ssid_len > ZRB_SAVED_SSID_MAX) {
+        return false;
+    }
+    bool names = false;
+    uint32_t irq = spin_lock_blocking(R.saved_lock);
+    if (R.saved_present && R.saved_ssid_len == ssid_len &&
+        memcmp(R.saved_ssid, ssid, ssid_len) == 0) {
+        names = true;
+    }
+    spin_unlock(R.saved_lock, irq);
+    return names;
+}
+
 void znr_radio_runtime_bind_settings(uint32_t (*busy)(void)) {
     R.settings_busy = busy;
 }

@@ -60,38 +60,46 @@
 // forget, disable, forget_network, forget_all) and of attach and reset. A write that
 // admission refuses never runs and keeps the record. A write that runs forgets the
 // record, except a successful save or replace with select, which stores the network
-// the caller named with its key. Attach and reset forget it too: a USB remount may
-// have edited the profile. The radio then refuses a join of the saved selection
-// rather than joining a stale one. The hooks take only the saved-selection lock, so
-// they may run on core 1.
+// the caller named with its key, and a successful select of the network the record
+// already names, which keeps it. Attach and reset forget the record and drop any
+// pending join: a USB remount may have edited the profile. The radio then refuses a
+// join of the saved selection rather than joining a stale one. The hooks take only the
+// saved-selection lock, so they may run on core 1.
 //
-// Not yet synced (the record is forgotten, so the radio refuses rather than joins a
-// stale network): a select, which carries no key the facade can read, and a join that
-// saves, whose profile write happens later in the core 0 poll (join.rs poll_trial).
-// Both are requirements 1 and 2 below.
+// A join that saves (znet_saved_join.h) keeps the committed record while it runs: its
+// profile write happens later, in the core 0 poll, once the link is up. When the join
+// starts a trial, the caller's SSID and key are copied into a pending copy. Each poll
+// settles that copy: a saved join stores it, a failed save (uncertain) forgets the
+// record, and a failed, cancelled or replaced join wipes the copy and keeps the
+// committed record.
+//
+// Still not synced: a select to a network the record does not name. The facade has
+// no key for it (requirement 1), so the record is forgotten and the radio refuses
+// rather than joins a stale key.
 
 // Remaining requirements (not in this slice; each belongs to a gated row):
-//  1. Saved key for Settings select. The Settings select, replace and join paths
-//     carry no key that the facade can read back, so a select forgets the radio
-//     record (fail closed). Needed: a rule accessor that returns the selected
-//     network's SSID and key to C for the sync (firmware/src/net/ffi/wifi.rs),
-//     then select can store the record. Until then, connect() with no name
-//     refuses after a selection change, until the network is saved again.
-//  2. Join with save. The record is forgotten before the outcome is known. Needed:
-//     store the record only when the trial reports the network as saved.
+//  1. Saved key for a Settings select to another network. A select of the network
+//     the record already names keeps the record (N92). A select of any other network
+//     forgets it, fail closed, because the facade holds no key for that network.
+//     Needed: a rule accessor that returns the selected network's SSID and key to C.
+//     firmware/src/net/ffi/wifi.rs says no function returns a key, so this changes a
+//     documented boundary and needs the maintainer's decision. Until then, connect()
+//     with no name refuses after such a selection, until the network is saved again.
+//  2. Join with save: done in N92 (znet_saved_join.h). The pending copy is settled in
+//     the core 0 poll (lk_poll), so the record stores the joined network only when the
+//     save succeeded. Its timing on the badge is requirement 7.
 //  3. Settings double drive and transaction. Station coordination is done in N91
 //     (znet_radio_admission.h): a radio transition and a Settings station call
 //     each refuse while the other holds the station, in both directions. N92 slice 1
 //     (this file, zeniba_wifi_native.c) puts every committed profile write under the
 //     same admission, with the record update inside the admitted call, and forgets the
-//     record on attach and reset. Still open, needed before the gate opens: (a) a
-//     join-with-save whose profile write happens in the core 0 poll outside this
-//     wrapper: its record is forgotten at the join and stored only with item 2;
-//     (b) attach and reset are not admitted, so a service swap can overlap a radio
-//     transition; the lifecycle quiesce must run first (item 5), and an admission
-//     rule for the swap itself is still needed; (c) a select or a join outcome
-//     refused after its record changed: the record is forgotten, never reverted.
-//     This gate must stay at 0 in every image.
+//     record on attach and reset. N92 slice 2 settles a join-with-save in the poll,
+//     under the same port lock. Still open, needed before the gate opens: (a) attach
+//     and reset are not admitted, so a service swap can overlap a radio transition;
+//     the lifecycle quiesce must run first (item 5), and an admission rule for the
+//     swap itself is still needed; the pending join is dropped there, but the swap
+//     itself is not yet ordered against a transition; (b) a select to another network
+//     (item 1). This gate must stay at 0 in every image.
 //  4. Probe timing. zpv_writing() and znx_wifi_trial() are read once per adapter
 //     entry. A Settings write that starts just after the read is not seen by that
 //     entry. The radio refuses only what it sees at entry.
@@ -193,6 +201,16 @@ bool znr_lifecycle_vm_reset(void);
 // counted, and the record is left empty.
 bool znr_lifecycle_saved_selected(const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl);
 void znr_lifecycle_saved_changed(void);
+// True when the saved record names this SSID (no key is read out).
+bool znr_lifecycle_saved_names(const uint8_t *ssid, size_t sl);
+
+// The pending copy of a join that saves (N92, znet_saved_join.h). Start: a join
+// started a trial (arm) or did not. Settle: after each poll, with the trial it left.
+// Drop: attach and reset. All run under the port lock.
+void znr_lifecycle_saved_join_start(bool arm, uint32_t n, const uint8_t *ssid, size_t sl,
+    const uint8_t *key, size_t kl);
+void znr_lifecycle_saved_join_settle(bool have, uint32_t n, uint8_t phase);
+void znr_lifecycle_saved_join_drop(void);
 
 // The Settings busy source (ZNX_RADIO_PROBE_TRIAL | ZNX_RADIO_PROBE_WRITING bits).
 uint32_t znr_lifecycle_settings_busy(void);
@@ -211,12 +229,18 @@ znr_lifecycle_stats_t znr_lifecycle_stats(void);
 //                                                    ssid and key. Any other result
 //                                                    forgets it: a write that ran may
 //                                                    have changed the profile.
-//   ZNR_SAVED_CHANGED()                              a profile write that ran (select,
-//                                                    edit, forget, disable, the network
-//                                                    forgets), attach and reset: forgets
-//                                                    the record, whatever the result.
-//   ZNR_SAVED_CHANGED_IF(cond)                       a join that saves, before its outcome
-//                                                    is known.
+//   ZNR_SAVED_SELECT(rc, ssid, sl)                   a select. A success (rc == 0) of
+//                                                    the network the record names keeps
+//                                                    it. Any other result forgets it.
+//   ZNR_SAVED_CHANGED()                              a profile write that ran (edit,
+//                                                    forget, disable, the network
+//                                                    forgets): forgets the record,
+//                                                    whatever the result.
+//   ZNR_SAVED_JOIN_DROP()                            attach and reset: wipes any pending
+//                                                    join copy. The record is forgotten
+//                                                    by ZNR_SAVED_CHANGED() beside it.
+// A join that saves is not a macro: the facade calls znr_lifecycle_saved_join_start
+// when its join starts a trial, and znr_lifecycle_saved_join_settle after each poll.
 // A call that admission refuses never runs and never reaches these hooks, so its record
 // is kept, and so is the profile it did not change.
 #if ZNR_RADIO_LIFECYCLE
@@ -228,12 +252,19 @@ znr_lifecycle_stats_t znr_lifecycle_stats(void);
             znr_lifecycle_saved_changed(); \
         } \
     } while (0)
-#define ZNR_SAVED_CHANGED_IF(cond) do { if (cond) { znr_lifecycle_saved_changed(); } } while (0)
+#define ZNR_SAVED_SELECT(rc, ssid, sl) \
+    do { \
+        if ((rc) != 0 || !znr_lifecycle_saved_names((ssid), (sl))) { \
+            znr_lifecycle_saved_changed(); \
+        } \
+    } while (0)
 #define ZNR_SAVED_CHANGED() znr_lifecycle_saved_changed()
+#define ZNR_SAVED_JOIN_DROP() znr_lifecycle_saved_join_drop()
 #else
 #define ZNR_SAVED_EDIT(rc, selected, ssid, sl, key, kl) ((void)0)
-#define ZNR_SAVED_CHANGED_IF(cond) ((void)0)
+#define ZNR_SAVED_SELECT(rc, ssid, sl) ((void)0)
 #define ZNR_SAVED_CHANGED() ((void)0)
+#define ZNR_SAVED_JOIN_DROP() ((void)0)
 #endif
 
 #endif // ZENIBA_NET_RADIO_LIFECYCLE_H

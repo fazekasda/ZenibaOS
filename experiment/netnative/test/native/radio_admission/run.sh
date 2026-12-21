@@ -57,6 +57,7 @@ mkdir -p "$tree/firmware/runtime"
 cp --no-preserve=mode "$root/firmware/runtime/znet_radio_admission.c" \
   "$root/firmware/runtime/znet_radio_admission.h" "$root/firmware/runtime/zeniba_wifi_native.h" \
   "$root/firmware/runtime/znet_radio_lifecycle.h" \
+  "$root/firmware/runtime/znet_saved_join.c" "$root/firmware/runtime/znet_saved_join.h" \
   "$tree/firmware/runtime/"
 chmod -R u+w "$tree"
 src=$tree/firmware/runtime
@@ -159,19 +160,25 @@ fi
 # Planted defects in the wrapper region itself. Each must make the gated build fail.
 if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ] && [ -f "$work/lk_region.inc" ]; then
   region_labels=('settings_call_skips_admission' 'settings_count_not_released'
-    'poll_skips_admission' 'join_hook_unconditional'
-    'profile_hook_after_leave' 'failed_save_keeps_record' 'attach_keeps_record'
-    'reset_keeps_record' 'disable_keeps_record')
+    'poll_skips_admission' 'join_arms_refused' 'join_arms_without_save'
+    'settle_skipped_in_poll' 'profile_hook_after_leave' 'failed_save_keeps_record'
+    'attach_keeps_record' 'reset_keeps_record' 'disable_keeps_record'
+    'select_always_forgets' 'attach_keeps_pending' 'reset_keeps_pending')
   region_edits=(
     's/if \(znr_adm_settings_enter\(\)\) \{/if (1) {/g'
     's/znr_adm_settings_leave\(\);/(void)0;/g'
-    's/LK_STATION_R\(int, poll, \(zwn_op_t \*op\), \(op\), 0\)/LK_R(int, poll, (zwn_op_t *op), (op))/'
-    's/ZNR_SAVED_CHANGED_IF\(save\);/znr_lifecycle_saved_changed();/'
+    's/(static int lk_poll\(zwn_op_t \*op\) \{\n    zwn_port_lock\(\);\n    int r = 0;\n    if \()znr_adm_settings_enter\(\)\)/$1 1)/'
+    's/ && \(!had \|\| after\.n != before\.n\)\) \{/) { (void)had;/'
+    's/save != 0 && r == 0 && after\.phase/r == 0 \&\& after.phase/'
+    's/znr_lifecycle_saved_join_settle\(have, t\.n, t\.phase\);/(void)have;/'
     's/after;( +)\\\n( +)znr_adm_settings_leave\(\);( +)\\\n/znr_adm_settings_leave();$1\\\n$2after;$3\\\n/'
     's/ZNR_SAVED_EDIT\(r, select, ssid, sl, key, kl\)\)/if (r == 0) { ZNR_SAVED_EDIT(r, select, ssid, sl, key, kl); })/g'
     's/(real_rules->attach\(service\);\n    )ZNR_SAVED_CHANGED\(\);/$1(void)0;/'
     's/(real_rules->reset\(\);\n    )ZNR_SAVED_CHANGED\(\);/$1(void)0;/'
     's/LK_PROFILE_R\(int, disable, (.*), ZNR_SAVED_CHANGED\(\)\)/LK_PROFILE_R(int, disable, $1, (void)0)/'
+    's/ZNR_SAVED_SELECT\(r, ssid, sl\)/ZNR_SAVED_CHANGED()/'
+    's/(real_rules->attach\(service\);\n    ZNR_SAVED_CHANGED\(\);\n    )ZNR_SAVED_JOIN_DROP\(\);/$1(void)0;/'
+    's/(real_rules->reset\(\);\n    ZNR_SAVED_CHANGED\(\);\n    )ZNR_SAVED_JOIN_DROP\(\);/$1(void)0;/'
   )
   cp "$work/lk_region.inc" "$work/lk_region.orig"
   for m in "${!region_edits[@]}"; do
@@ -180,15 +187,71 @@ if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ] && [ -f "$work/lk_region.i
     if cmp -s "$work/lk_region.inc" "$work/lk_region.orig"; then
       echo "FAIL mutant ${region_labels[m]} did not apply"
       status=1
-    elif "$cc" "${cflags[@]}" -Wno-unused-function -DZNR_RADIO_LIFECYCLE=1 -I "$work" "${inc[@]}" \
+    elif ! "$cc" "${cflags[@]}" -Wno-unused-function -DZNR_RADIO_LIFECYCLE=1 -I "$work" "${inc[@]}" \
         -o "$work/region-mutant$m" "$here/settings_gate.c" "$work/admission-plain.o" \
-      && "$work/region-mutant$m" > "$work/region-mutant$m.log" 2>&1; then
+        > "$work/region-mutant$m.build" 2>&1; then
+      # A mutant that does not compile proves nothing: report it, do not count it caught.
+      echo "FAIL mutant ${region_labels[m]} does not build"
+      cat "$work/region-mutant$m.build"
+      status=1
+    elif "$work/region-mutant$m" > "$work/region-mutant$m.log" 2>&1; then
       echo "FAIL mutant ${region_labels[m]} was not caught"
       status=1
     else
       echo "ok   mutant $n caught: ${region_labels[m]}"
     fi
     cp "$work/lk_region.orig" "$work/lk_region.inc"
+  done
+fi
+
+# N92 requirement 2: the pending copy of a join that saves (znet_saved_join.c), run as
+# it is with recording fakes for the saved record. Then seven planted defects in a copy
+# of it must each make the test fail.
+sj_src=$src/znet_saved_join.c
+if "$cc" "${cflags[@]}" "${inc[@]}" -c "$sj_src" -o "$work/saved-join.o" \
+  && "$cc" "${cflags[@]}" "${inc[@]}" -c "$here/saved_join_test.c" -o "$work/saved-join-test.o" \
+  && "$cc" -o "$work/saved-join-test" "$work/saved-join.o" "$work/saved-join-test.o" \
+  && "$work/saved-join-test" > "$work/saved-join.log" 2>&1; then
+  cat "$work/saved-join.log"
+else
+  cat "$work/saved-join.log" 2>/dev/null || true
+  echo "FAIL saved join state machine"
+  status=1
+fi
+
+if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ]; then
+  sj_labels=('join_start_arms_without_arm' 'joining_settle_drops_copy'
+    'uncertain_save_keeps_record' 'failed_join_stores' 'settle_ignores_trial'
+    'drop_keeps_key' 'start_keeps_earlier_copy')
+  sj_edits=(
+    's/if \(!arm \|\| n == 0/if (!(arm || 1) || n == 0/'
+    's|case ZWN_T_JOINING:\n        return; // still pending|case ZWN_T_JOINING:\n        break; // still pending|'
+    's|ops->forget\(\);|(void)0;|'
+    's|    case ZWN_T_SAVED:\n|    case ZWN_T_FAILED:\n    case ZWN_T_SAVED:\n|'
+    's#if \(!have \|\| n != p->n\) \{#if (!have || (n != p->n \&\& 0)) {#'
+    's|wipe\(p, sizeof \*p\);|wipe(p, sizeof p->armed);|'
+    's|    znr_saved_join_drop\(p\);\n    if \(!arm|    if (!arm|'
+  )
+  sj_original=$work/original-saved-join.c
+  cp "$sj_src" "$sj_original"
+  for m in "${!sj_edits[@]}"; do
+    n=$((${#mutant_label[@]} + ${#region_labels[@]} + m + 1))
+    perl -0pi -e "${sj_edits[m]}" "$sj_src"
+    if cmp -s "$sj_src" "$sj_original"; then
+      echo "FAIL mutant ${sj_labels[m]} did not apply"
+      status=1
+    elif ! "$cc" "${cflags[@]}" "${inc[@]}" -c "$sj_src" -o "$work/sj-mutant.o" > "$work/sj-mutant.build" 2>&1 \
+      || ! "$cc" -o "$work/sj-mutant" "$work/sj-mutant.o" "$work/saved-join-test.o" > "$work/sj-mutant.build" 2>&1; then
+      echo "FAIL mutant ${sj_labels[m]} does not build"
+      cat "$work/sj-mutant.build"
+      status=1
+    elif "$work/sj-mutant" > "$work/sj-mutant.log" 2>&1; then
+      echo "FAIL mutant ${sj_labels[m]} was not caught"
+      status=1
+    else
+      echo "ok   mutant $n caught: ${sj_labels[m]}"
+    fi
+    cp "$sj_original" "$sj_src"
   done
 fi
 
