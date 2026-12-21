@@ -24,9 +24,18 @@
 //      Settings lock (zwn_port_lock);
 //   2. admission. It is one atomic word with no lock of its own, and it takes no
 //      lock while it holds the word, so it never waits and cannot deadlock.
-// Settings never takes the serial lock. The radio side may read Settings state
-// inside the serial lock (the busy probe), which takes the Settings lock; that
-// is the only nesting between the two, and it runs in one direction.
+// Settings never takes the serial lock, and the busy probe takes no Settings
+// lock: it reads the trial bit through znx_wifi_trial (a read of a Cell in the Rust
+// shim, no lock) and the writing bit through zpv_writing (a plain flag). So no
+// lock is ever nested inside the other side's lock. Those probe reads are not
+// synchronized with core 1 Settings writes. That is pre-existing, admission does
+// not cover it, and it is a pre-enable requirement (znet_radio_lifecycle.h, item 10).
+//
+// Exceptions. A counted call must not leave by a MicroPython exception. An nlr
+// longjmp skips the leave and leaks the count, which refuses Settings until the
+// power cycle. Rules and service callbacks return codes and run no Python, as
+// zwn_port_lock() already requires. A change that adds a raising path must add the
+// leave on that path first.
 //
 // Deterministic tests. ZNR_ADM_RACE_POINT() runs inside the compare-and-swap loop
 // of each admission call, after its check and before its swap. A test defines it

@@ -4536,7 +4536,7 @@ CMAKE
       grep -qx 'radio lifecycle host tests: ok' test-log
       grep -qx 'ok   all 27 lifecycle scenarios pass' test-log
       grep -qx 'ok   the Settings hooks compile with the gate off and on' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 12
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 14
       mkdir "$out"
       cp test-log "$out/"
     '';
@@ -4559,6 +4559,7 @@ CMAKE
         ../../firmware/runtime/zeniba_wifi_native.h
         ../../firmware/runtime/znet_radio_admission.c
         ../../firmware/runtime/znet_radio_admission.h
+        ../../firmware/runtime/znet_radio_lifecycle.h
       ];
     };
     nativeBuildInputs = [ pkgs.perl ];
@@ -4571,9 +4572,9 @@ CMAKE
       [ "$status" -eq 0 ]
       grep -qx 'radio admission host tests: ok' test-log
       grep -qx 'ok   all 11 admission scenarios pass' test-log
-      grep -qx 'ok   Settings station wrappers, gate 0 (3 scenarios)' test-log
-      grep -qx 'ok   Settings station wrappers, gate 1 (3 scenarios)' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 12
+      grep -qx 'ok   Settings station wrappers, gate 0 (5 scenarios)' test-log
+      grep -qx 'ok   Settings station wrappers, gate 1 (5 scenarios)' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 14
       mkdir "$out"
       cp test-log "$out/"
     '';

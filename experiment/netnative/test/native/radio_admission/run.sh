@@ -56,6 +56,7 @@ rm -rf "$tree"
 mkdir -p "$tree/firmware/runtime"
 cp --no-preserve=mode "$root/firmware/runtime/znet_radio_admission.c" \
   "$root/firmware/runtime/znet_radio_admission.h" "$root/firmware/runtime/zeniba_wifi_native.h" \
+  "$root/firmware/runtime/znet_radio_lifecycle.h" \
   "$tree/firmware/runtime/"
 chmod -R u+w "$tree"
 src=$tree/firmware/runtime
@@ -157,10 +158,13 @@ fi
 
 # Planted defects in the wrapper region itself. Each must make the gated build fail.
 if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ] && [ -f "$work/lk_region.inc" ]; then
-  region_labels=('settings_call_skips_admission' 'settings_count_not_released')
+  region_labels=('settings_call_skips_admission' 'settings_count_not_released'
+    'poll_skips_admission' 'join_hook_unconditional')
   region_edits=(
     's/if \(znr_adm_settings_enter\(\)\) \{/if (1) {/g'
     's/znr_adm_settings_leave\(\);/(void)0;/g'
+    's/LK_STATION_R\(int, poll, \(zwn_op_t \*op\), \(op\), 0\)/LK_R(int, poll, (zwn_op_t *op), (op))/'
+    's/ZNR_SAVED_CHANGED_IF\(save\);/znr_lifecycle_saved_changed();/'
   )
   cp "$work/lk_region.inc" "$work/lk_region.orig"
   for m in "${!region_edits[@]}"; do

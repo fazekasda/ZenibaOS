@@ -112,6 +112,16 @@
 //     znet_radio_runtime.h is host-tested only. Until the audit passes on the
 //     image, DHCP ownership is not established and the gate stays at 0.
 //  9. The budgets (item 6), the managed socket and the portal are separate rows.
+// 10. Admission contention (N91, pre-enable). Every core 0 step takes radio admission
+//     (znr_radio_service_step) even when the radio is idle, and a step is refused while
+//     a Settings station call counts. Effects: (a) a core 1 Settings call can be refused
+//     BUSY for the brief window of an idle step, a false contention; (b) while a long
+//     Settings call runs, idle deadlines are deferred until it ends. Neither can
+//     overlap a radio transition, so safety holds. A fix needs a read-only rules query
+//     that says whether a tick would act (so an idle step takes no admission). Without
+//     it the step stays as it is, and the gate must stay at 0. Remaining saved-selection
+//     dependencies (item 3 (a) to (c)) are still open, and the Settings busy probe reads
+//     the trial and writing bits unlocked (znet_radio_admission.h, exceptions and lock order).
 //
 // Not changed here. The station snapshot (zn_station_snapshot) and the board's
 // refusal and renumber handling are the N88 board's; this file does not observe

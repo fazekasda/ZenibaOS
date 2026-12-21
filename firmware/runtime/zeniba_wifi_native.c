@@ -98,6 +98,9 @@ static void zwn_expire_current(void);
 // call is refused at once and changes nothing: the rules are not reached, and
 // the refusal is the call's own error (WifiError REFUSED) or outcome. Each call
 // that runs holds one count for its duration. Gate 0 expands to the plain wrapper.
+// A counted call must not leave by a MicroPython exception: an nlr longjmp would skip
+// the leave and leak the count, refusing Settings until the power cycle. The rules
+// and service callbacks return codes and run no Python (zwn_port_lock's rule).
 #if ZNR_RADIO_LIFECYCLE
 #define LK_STATION_R(ret, name, params, args, refused)                                         \
     static ret lk_##name params {                                                              \
@@ -140,8 +143,30 @@ LK_STATION_R(int, start, (zwn_err_t *err), (err), (znr_adm_settings_refuse(err),
 LK_STATION_V(reconnect, (zwn_outcome_t *out), (out), znr_adm_settings_refuse_outcome(out))
 LK_R(uint32_t, request, (void), ())
 LK_R(int, result, (uint32_t n, zwn_outcome_t *out), (n, out))
-LK_R(int, poll, (zwn_op_t *op), (op))
-LK_STATION_R(int, join_network, (const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int save, const uint8_t *replace, size_t rl, int discard, uint32_t timeout_ms, zwn_trial_t *out, zwn_err_t *err), (ssid, sl, key, kl, save, replace, rl, discard, timeout_ms, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI))
+LK_STATION_R(int, poll, (zwn_op_t *op), (op), 0)
+#if ZNR_RADIO_LIFECYCLE
+// N91: a join that saves may change the selection before its outcome is known, so the
+// record is forgotten after the call (the hook sits inside the admitted path). A join
+// refused by admission never ran: it changes nothing, and the saved record stays.
+static int lk_join_network(const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int save,
+    const uint8_t *replace, size_t rl, int discard, uint32_t timeout_ms, zwn_trial_t *out,
+    zwn_err_t *err) {
+    zwn_port_lock();
+    int r;
+    if (znr_adm_settings_enter()) {
+        r = real_rules->join_network(ssid, sl, key, kl, save, replace, rl, discard, timeout_ms, out, err);
+        ZNR_SAVED_CHANGED_IF(save);
+        znr_adm_settings_leave();
+    } else {
+        znr_adm_settings_refuse(err);
+        r = ZWN_E_WIFI;
+    }
+    zwn_port_unlock();
+    return r;
+}
+#else
+LK_R(int, join_network, (const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int save, const uint8_t *replace, size_t rl, int discard, uint32_t timeout_ms, zwn_trial_t *out, zwn_err_t *err), (ssid, sl, key, kl, save, replace, rl, discard, timeout_ms, out, err))
+#endif
 LK_STATION_R(int, cancel_join, (zwn_trial_t *out, zwn_err_t *err), (out, err), (znr_adm_settings_refuse(err), -1))
 LK_R(int, trial, (zwn_trial_t *out), (out))
 LK_STATION_R(int, disable, (zwn_disabled_t *out, zwn_err_t *err), (out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI))
@@ -659,8 +684,6 @@ static mp_obj_t zw_join_network(size_t n_args, const mp_obj_t *pos_args, mp_map_
     zwn_trial_t t;
     zwn_err_t e;
     int rc = R->join_network(s, sl, k, kl, mp_obj_is_true(a[2].u_obj), r, rl, mp_obj_is_true(a[4].u_obj), timeout, &t, &e);
-    // N89: a join that saves may change the selection before its outcome is known.
-    ZNR_SAVED_CHANGED_IF(mp_obj_is_true(a[2].u_obj));
     if (rc != 0) {
         raise_err(&e);
     }

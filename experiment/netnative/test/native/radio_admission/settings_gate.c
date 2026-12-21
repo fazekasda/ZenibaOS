@@ -17,6 +17,7 @@
 
 #include "zeniba_wifi_native.h"
 #include "znet_radio_admission.h"
+#include "znet_radio_lifecycle.h"
 
 static int failed;
 #define CHECK(x)                                                                 \
@@ -40,6 +41,8 @@ void zwn_port_unlock(void) {
 static const zwn_rules_t *real_rules;
 
 static int calls;            /* rule calls that ran */
+static int hook_calls;       /* saved-changed hook calls */
+void znr_lifecycle_saved_changed(void) { hook_calls++; }
 static uint32_t seen_count;  /* the Settings count inside the call */
 static bool seen_radio;      /* the radio's admission inside the call */
 static int seen_depth;       /* the port lock depth inside the call */
@@ -70,7 +73,11 @@ static int f_start(zwn_err_t *err) { note(); (void)err; return 1; }
 static void f_reconnect(zwn_outcome_t *out) { note(); memset(out, 0, sizeof *out); out->state = ZWN_OFF; }
 static uint32_t f_request(void) { return 0; }
 static int f_result(uint32_t n, zwn_outcome_t *o) { (void)n; (void)o; return 0; }
-static int f_poll(zwn_op_t *op) { (void)op; return 0; }
+static int f_poll(zwn_op_t *op) {
+    note();
+    memset(op, 0x5a, sizeof *op); /* the rule wrote the op: a call that ran is visible */
+    return 0;
+}
 static int f_join_network(const uint8_t *a, size_t b, const uint8_t *c, size_t d, int e, const uint8_t *f, size_t g, int h, uint32_t i, zwn_trial_t *j, zwn_err_t *k) {
     (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)j; (void)k;
     note();
@@ -98,6 +105,7 @@ static void reset_fake(void) {
     seen_radio = false;
     seen_depth = 0;
     port_depth = 0;
+    hook_calls = 0;
 }
 
 /* ---- scenarios ------------------------------------------------------------------------ */
@@ -205,13 +213,82 @@ static void check_nests(void) {
     CHECK(znr_adm_settings_count() == 0);
 }
 
+/* A poll refused by admission runs nothing: the queued operation is left as it was
+ * and the call returns nothing queued (0). Admitted, the rule runs and writes the op. */
+static void check_poll_refusal(void) {
+    zwn_op_t op;
+    unsigned char before[sizeof op];
+    reset_fake();
+    real_rules = &fake_rules;
+    memset(&op, 0xAA, sizeof op);
+    memcpy(before, &op, sizeof op);
+    CHECK(znr_adm_radio_begin());
+    CHECK(lk_poll(&op) == 0);
+    if (GATED) {
+        CHECK(calls == 0);
+        CHECK(memcmp(&op, before, sizeof op) == 0);
+    } else {
+        CHECK(calls == 1);
+    }
+    CHECK(znr_adm_settings_count() == 0);
+    znr_adm_radio_end();
+
+    reset_fake();
+    memset(&op, 0xAA, sizeof op);
+    CHECK(lk_poll(&op) == 0);
+    CHECK(calls == 1);
+    CHECK(((unsigned char *)&op)[0] == 0x5a); /* the rule ran and wrote the op */
+    CHECK(znr_adm_settings_count() == 0);
+}
+
+/* A join that saves changes the saved record only when it runs. Refused by admission it
+ * never ran, so the saved-changed hook is not called and the record stays. Admitted,
+ * save=1 calls the hook once; save=0 never does. */
+static void check_join_saved_record(void) {
+    static const uint8_t ssid[] = "zn";
+    zwn_err_t e;
+    zwn_trial_t t;
+    int rc;
+    reset_fake();
+    real_rules = &fake_rules;
+    memset(&e, 0, sizeof e);
+
+    CHECK(znr_adm_radio_begin());
+    rc = lk_join_network(ssid, 2, NULL, 0, 1, NULL, 0, 0, 1000, &t, &e);
+    if (GATED) {
+        CHECK(rc == ZWN_E_WIFI);
+        CHECK(e.kind == ZWN_E_WIFI);
+        CHECK(calls == 0);
+    } else {
+        CHECK(rc == 0);
+        CHECK(calls == 1);
+    }
+    CHECK(hook_calls == 0); /* refused or not, a refused join never reaches the hook */
+    znr_adm_radio_end();
+
+    reset_fake();
+    rc = lk_join_network(ssid, 2, NULL, 0, 1, NULL, 0, 0, 1000, &t, &e);
+    CHECK(rc == 0);
+    CHECK(calls == 1);
+    CHECK(hook_calls == (GATED ? 1 : 0)); /* save=1 forgets the record once */
+
+    reset_fake();
+    rc = lk_join_network(ssid, 2, NULL, 0, 0, NULL, 0, 0, 1000, &t, &e);
+    CHECK(rc == 0);
+    CHECK(calls == 1);
+    CHECK(hook_calls == 0); /* save=0 leaves the record alone */
+    CHECK(znr_adm_settings_count() == 0);
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
     check_refused_while_radio();
     check_admitted_and_held();
     check_nests();
-    scenario_count = 3;
+    check_poll_refusal();
+    check_join_saved_record();
+    scenario_count = 5;
     if (failed == 0) {
         printf("ok   Settings station wrappers, gate %d (%d scenarios)\n", GATED, scenario_count);
         return 0;
