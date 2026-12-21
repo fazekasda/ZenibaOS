@@ -8,12 +8,15 @@
 // usage: lifecycle_test <scenario>
 
 #include <pthread.h>
+#include <semaphore.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #include "fakes.h"
+#include "hook_seam.h"
 #include "radio_rules.h"
 #include "znet_radio.h"
 #include "znet_radio_board.h"
@@ -473,17 +476,17 @@ static void racing_posts_after_close(void) {
         struct timespec before = {0, 20000L * (round % 5)};
         nanosleep(&before, NULL);
         CHECK(znr_radio_dispatch_close());
-        uint32_t posted_at_close = znr_radio_dispatch_stats().posted;
         struct timespec after = {0, 2000000L};
         nanosleep(&after, NULL);
         __atomic_store_n(&l.stop, 1, __ATOMIC_RELEASE);
         pthread_join(t, NULL);
-        CHECK(znr_radio_dispatch_stats().posted == posted_at_close);
+        // A publish that passed the admission check before the close may still be
+        // counted after it, so the invariant is what is served, not what is posted.
         CHECK(znr_radio_dispatch_stats().served == 0);
         CHECK(l.ok == 0);
         CHECK(l.busy > 0);
         CHECK(znr_radio_dispatch_wait_idle(1000));
-        CHECK(znr_radio_dispatch_reopen());
+        CHECK(znr_radio_dispatch_reopen(1000));
     }
     CHECK(fk_log_count() == 0);
     puts("ok   fifty racing rounds: a post racing the close is dropped or refused, never admitted");
@@ -522,6 +525,98 @@ static void vm_reset_partial_boot(void) {
     puts("ok   a soft reset after a partial boot fails closed: unbound is not quiet");
 }
 
+// ---- N90: a caller held inside the dispatch, to fail a teardown closed ----------------
+
+// The seam of hook_seam.h: a core 1 caller that reaches the armed point pauses until
+// the test releases it. Armed from core 0, the test thread.
+static sem_t lc_reached;
+static sem_t lc_go;
+static const char *lc_point;
+static atomic_bool lc_armed;
+
+void lc_hook(const char *point) {
+    if (!atomic_load(&lc_armed) || zrb_core() != 1 || strcmp(point, lc_point) != 0) {
+        return;
+    }
+    atomic_store(&lc_armed, false);
+    sem_post(&lc_reached);
+    sem_wait(&lc_go);
+}
+
+static void lc_pause_at(const char *point) {
+    CHECK(sem_init(&lc_reached, 0, 0) == 0 && sem_init(&lc_go, 0, 0) == 0);
+    lc_point = point;
+    atomic_store(&lc_armed, true);
+}
+
+// Starts a core 1 claim that pauses at the armed point, and waits until it has.
+static pthread_t start_paused_claim(struct caller *c) {
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, claim_from_core1, c) == 0);
+    CHECK(sem_wait(&lc_reached) == 0);
+    return t;
+}
+
+// Advances the fake clock while a teardown waits for a caller that never leaves, so
+// the bounded wait ends. The caller stays inside until the test releases it.
+static void *drive_clock(void *arg) {
+    atomic_bool *stop = arg;
+    uint64_t t = 0;
+    while (!atomic_load(stop)) {
+        t += 10;
+        fk_now(t);
+        struct timespec ts = {0, 200000L};
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+// A teardown that cannot show the mailbox idle fails closed: the service is not
+// reset, the table is unbound, the result is false, and boot is refused.
+static void vm_reset_stuck_caller_fails_closed(void) {
+    fk_reset();
+    boot_ok();
+    struct caller c = {0};
+    lc_pause_at("admitted"); // the caller is inside post, before its publish
+    pthread_t t = start_paused_claim(&c);
+    atomic_bool stop = false;
+    pthread_t clk;
+    CHECK(pthread_create(&clk, NULL, drive_clock, &stop) == 0);
+    CHECK(znr_lifecycle_vm_reset() == false);
+    atomic_store(&stop, true);
+    pthread_join(clk, NULL);
+    CHECK(!fk_log_has("reset"));
+    CHECK(fk_bound_table() == NULL && !znr_lifecycle_bound());
+    CHECK(znr_lifecycle_stats().vm_reset_incomplete == 1);
+    CHECK(znr_lifecycle_boot() == ZNR_E_INVAL);
+    sem_post(&lc_go);
+    pthread_join(t, NULL);
+    CHECK(c.rc == ZNR_E_BUSY); // the caller published after the close and retracted
+    puts("ok   a reset that cannot show the mailbox idle fails closed: no reset, unbound, boot refused");
+}
+
+// Before any boot, a quiesce whose admission cannot reopen reports false, never true
+// with the mailbox closed, and the failed teardown refuses the first boot.
+static void quiesce_stuck_caller_before_boot_fails_closed(void) {
+    fk_reset();
+    struct caller c = {0};
+    lc_pause_at("admitted");
+    pthread_t t = start_paused_claim(&c);
+    atomic_bool stop = false;
+    pthread_t clk;
+    CHECK(pthread_create(&clk, NULL, drive_clock, &stop) == 0);
+    CHECK(znr_lifecycle_quiesce(NULL, 0, 1) == false);
+    atomic_store(&stop, true);
+    pthread_join(clk, NULL);
+    EXPECT_LOG("bind:null"); // only the unbind: the service was never entered
+    CHECK(znr_lifecycle_stats().quiesce_incomplete == 1);
+    CHECK(znr_lifecycle_boot() == ZNR_E_INVAL);
+    sem_post(&lc_go);
+    pthread_join(t, NULL);
+    CHECK(c.rc == ZNR_E_BUSY);
+    puts("ok   a quiesce before boot that cannot reopen admission reports false, and boot is refused");
+}
+
 struct scenario {
     const char *name;
     void (*run)(void);
@@ -553,6 +648,8 @@ static const struct scenario scenarios[] = {
     {"racing_posts_after_close", racing_posts_after_close},
     {"vm_reset_racing_post", vm_reset_racing_post},
     {"vm_reset_partial_boot", vm_reset_partial_boot},
+    {"vm_reset_stuck_caller_fails_closed", vm_reset_stuck_caller_fails_closed},
+    {"quiesce_stuck_caller_before_boot_fails_closed", quiesce_stuck_caller_before_boot_fails_closed},
 };
 
 int main(int argc, char **argv) {

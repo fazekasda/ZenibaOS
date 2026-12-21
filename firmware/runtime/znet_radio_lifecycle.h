@@ -34,15 +34,21 @@
 //     It closes admission, runs the owner stops and the force stop, then runs
 //     znr_radio_service_step() until znr_radio_service_quiet() holds, for at most
 //     ZNR_LIFECYCLE_QUIET_MS on core 0's clock. True only when quiet was shown; then
-//     the table is unbound for the power cycle. False when it was not shown (the
-//     service never initialised, the wait ran out, or it was called off core 0):
-//     the table is unbound, admission stays closed, and the caller must reboot
-//     rather than power down on that result. Before any board start, quiesce
-//     reopens admission and returns true: no hardware was touched.
+//     the table is unbound and admission stays closed for the power cycle, and boot
+//     is refused. Closed admission is deliberate here: with the table unbound no
+//     guest call reaches the mailbox. False when quiet was not shown (the service
+//     never initialised, the wait ran out, or the mailbox could not be closed) or
+//     when it was called off core 0 (nothing ran). A false result unbinds the table,
+//     leaves admission closed and refuses boot: the caller must reboot rather than
+//     power down on it. Before any board start, quiesce reopens admission and
+//     returns true; if admission cannot reopen within ZNR_LIFECYCLE_IDLE_MS it
+//     returns false (the fail-closed path above), never true with admission closed.
 //   - znr_lifecycle_vm_reset() is a soft reset. It closes admission, waits at most
 //     ZNR_LIFECYCLE_IDLE_MS for core 1 callers to leave the mailbox, resets the
-//     service, then reopens admission. A caller that does not leave fails the reset
-//     closed. After a partial boot it fails closed too: unbound is not quiet.
+//     service, then reopens admission. True only when admission is shown open again.
+//     A caller that does not leave, a reopen that times out, or a missing service
+//     fails the reset closed with the same fail-closed result as quiesce. After a
+//     partial boot it fails closed too: unbound is not quiet.
 //
 // Settings busy source. znr_lifecycle_settings_busy() is what the runtime calls
 // inside an adapter entry (zrb_busy_probe). It reads the Settings trial

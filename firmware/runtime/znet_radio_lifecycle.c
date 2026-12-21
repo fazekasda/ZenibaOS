@@ -106,11 +106,14 @@ void znr_lifecycle_poll(void) {
 
 // ---- void lifecycle calls, core 0 directly ------------------------------------------
 
-// A teardown that cannot prove quiet: the table is unbound for good and the
-// result is false. The image must then reboot rather than power down on it.
+// A teardown or reset that cannot prove its result: the table is unbound, admission
+// stays closed, boots are refused for the rest of the power cycle, and the result is
+// false. The image must then reboot. A false result never leaves admission open
+// behind an unbound table, and no success is reported with admission closed.
 static bool fail_teardown(void) {
     znr_bind(NULL, NULL);
     L.bound = false;
+    L.stopped = true;
     L.stats.quiesce_incomplete++;
     return false;
 }
@@ -146,8 +149,12 @@ bool znr_lifecycle_quiesce(const znr_lifecycle_owner_t *owners, size_t n, uint8_
     }
     if (!L.board_called) {
         // The board was never entered: no hardware was touched, so there is
-        // nothing to stop. Admission reopens, so the first boot stays allowed.
-        return znr_radio_dispatch_reopen();
+        // nothing to stop. Admission reopens, so the first boot stays allowed. If it
+        // cannot reopen in time, the result is a failure, not success.
+        if (!znr_radio_dispatch_reopen(ZNR_LIFECYCLE_IDLE_MS)) {
+            return fail_teardown();
+        }
+        return true;
     }
     const znr_service_t *s = znr_radio_service_table();
     if (s == NULL) {
@@ -175,7 +182,9 @@ bool znr_lifecycle_vm_reset(void) {
         return false;
     }
     // Close, then wait for core 1 callers to leave, then reset, then reopen. A
-    // caller that cannot leave in time keeps admission closed and fails the reset.
+    // caller that cannot leave in time, or a reopen that cannot be shown, fails the
+    // reset closed: the result is false and nothing reports success with admission
+    // closed.
     if (!znr_radio_dispatch_close()) {
         L.stats.vm_reset_incomplete++;
         return fail_teardown();
@@ -186,8 +195,11 @@ bool znr_lifecycle_vm_reset(void) {
             L.stats.vm_reset_incomplete++;
             return fail_teardown();
         }
-        // Never booted: nothing to reset, and the mailbox is open for the first boot.
-        (void)znr_radio_dispatch_reopen();
+        // Never booted: nothing to reset. Admission must reopen for the first boot.
+        if (!znr_radio_dispatch_reopen(ZNR_LIFECYCLE_IDLE_MS)) {
+            L.stats.vm_reset_incomplete++;
+            return fail_teardown();
+        }
         L.stats.vm_resets++;
         return true;
     }
@@ -195,8 +207,14 @@ bool znr_lifecycle_vm_reset(void) {
         L.stats.vm_reset_incomplete++;
         return fail_teardown();
     }
-    znr_radio_service_table()->reset(NULL);
-    if (!znr_radio_dispatch_reopen()) {
+    const znr_service_t *s = znr_radio_service_table();
+    if (s == NULL) {
+        // Bound, but the service is not there: its state cannot be reset. Fail closed.
+        L.stats.vm_reset_incomplete++;
+        return fail_teardown();
+    }
+    s->reset(NULL);
+    if (!znr_radio_dispatch_reopen(ZNR_LIFECYCLE_IDLE_MS)) {
         L.stats.vm_reset_incomplete++;
         return fail_teardown();
     }
