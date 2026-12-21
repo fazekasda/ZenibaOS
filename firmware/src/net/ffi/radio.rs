@@ -4,17 +4,32 @@
 //! forwards one call and writes the result. The contract is
 //! `firmware/net/radio_rules.h`, which declares the same records and values.
 //!
-//! Locking and ownership follow `ffi/mod.rs`: the table is a [`sync::Cell`],
-//! the owner's slot and generation come from the caller's runtime, and the
-//! VM epoch is the one the radio was initialized or reset with. Nothing here
-//! takes an SSID, a key or an address, so nothing here can log one.
+//! Lifetime. The radio starts uninitialized. `znx_radio_init` succeeds once,
+//! and every other call before that returns `ZNX_RADIO_E_INVAL` (or 0 for
+//! the report and holder reads) and writes no output. After `init` the state
+//! lives for the process. A second `init` is refused and changes nothing, so a
+//! released claim sequence is never handed out again. A new VM goes through
+//! `znx_radio_vm_reset` with an epoch different from the current one.
 //!
-//! Status results: `ZNX_RADIO_OK` is 0 and the refusals are the `ZNR_E_*`
-//! values of `firmware/runtime/znet_radio.h`, so the service adapter passes
-//! them on unchanged.
+//! Locking. The table is one [`sync::Cell`]. Each call is atomic on it, but
+//! a sequence of calls is not: `configure_check` then the applied change then
+//! `configure_commit`, or `check_live` then a read, must run under the
+//! caller's exclusive access (core 0), or the caller must check again.
+//!
+//! Ownership. The owner's slot and generation come from the caller's runtime,
+//! and the VM epoch is the one the radio was initialized or reset with.
+//! Nothing here takes an SSID, a key or an address, so nothing here logs one.
+//!
+//! Status results. `ZNX_RADIO_OK` is 0. The refusals are the `ZNR_E_*` values
+//! of `firmware/runtime/znet_radio.h`, so the service adapter passes them on.
+//! Which refusal a grant gets is decided in `radio.rs`; `radio_rules.h` lists
+//! it per call.
 
 use super::sync::Cell;
-use crate::net::abi::{LinkCause, LinkSnapshot};
+use crate::net::abi::{
+    LINK_CAUSE_REQUESTED, LINK_CAUSE_SHUTDOWN, LINK_MODE_HOTSPOT, LINK_MODE_OFF, LINK_MODE_STATION,
+    LINK_PHASE_STOPPING, LinkCause, LinkSnapshot,
+};
 use crate::net::claim::{ClaimError, Grant};
 use crate::net::mode::{
     Abort, Action, ApReport, Event, Interfaces, Outcome, Probe, Refused, Report, Request, Target,
@@ -23,61 +38,62 @@ use crate::net::mode::{
 use crate::net::radio::Radio;
 use crate::net::station::Link;
 
-static RADIO: Cell<Radio> = Cell::new(Radio::new(0));
+static RADIO: Cell<Radio> = Cell::new(Radio::uninit());
 
-fn with<R>(f: impl FnOnce(&mut Radio) -> R) -> R {
-    RADIO.with(f)
+/// Run `f` on the initialized radio, or return `unready` before `init`.
+fn with<R>(unready: R, f: impl FnOnce(&mut Radio) -> R) -> R {
+    RADIO.with(|r| if r.is_ready() { f(r) } else { unready })
 }
 
 // Status results. These equal ZNR_OK and ZNR_E_* of znet_radio.h.
-const OK: i32 = 0;
-const E_BUSY: i32 = -1;
-const E_PERM: i32 = -2;
-const E_INVAL: i32 = -3;
-const E_NOMEM: i32 = -4;
+pub const OK: i32 = 0;
+pub const E_BUSY: i32 = -1;
+pub const E_PERM: i32 = -2;
+pub const E_INVAL: i32 = -3;
+pub const E_NOMEM: i32 = -4;
 
 // Probe bits, the caller's reading right before a call.
-const PROBE_TRAFFIC: u32 = 1;
-const PROBE_TRIAL: u32 = 2;
-const PROBE_WRITING: u32 = 4;
-const PROBE_SCAN_BUSY: u32 = 8;
-const PROBE_SAVED: u32 = 16;
+pub const PROBE_TRAFFIC: u32 = 1;
+pub const PROBE_TRIAL: u32 = 2;
+pub const PROBE_WRITING: u32 = 4;
+pub const PROBE_SCAN_BUSY: u32 = 8;
+pub const PROBE_SAVED: u32 = 16;
 
 // Target kinds, as ZNR_TARGET_* of znet_radio.h.
-const TARGET_OFF: u8 = 0;
-const TARGET_STATION: u8 = 1;
-const TARGET_HOTSPOT: u8 = 2;
+pub const TARGET_OFF: u8 = 0;
+pub const TARGET_STATION: u8 = 1;
+pub const TARGET_HOTSPOT: u8 = 2;
 
 // Action kinds.
-const ACT_NONE: u8 = 0;
-const ACT_RESET_SCAN: u8 = 1;
-const ACT_RETIRE: u8 = 2;
-const ACT_STOP_STATION: u8 = 3;
-const ACT_STOP_AP: u8 = 4;
-const ACT_CLEAR: u8 = 5;
-const ACT_START_STATION: u8 = 6;
-const ACT_START_AP: u8 = 7;
-const ACT_REBOOT: u8 = 8;
+pub const ACT_NONE: u8 = 0;
+pub const ACT_RESET_SCAN: u8 = 1;
+pub const ACT_RETIRE: u8 = 2;
+pub const ACT_STOP_STATION: u8 = 3;
+pub const ACT_STOP_AP: u8 = 4;
+pub const ACT_CLEAR: u8 = 5;
+pub const ACT_START_STATION: u8 = 6;
+pub const ACT_START_AP: u8 = 7;
+pub const ACT_REBOOT: u8 = 8;
 
 // Event kinds.
-const EV_SCAN_IDLE: u8 = 1;
-const EV_RETIRED: u8 = 2;
-const EV_STOPPED: u8 = 3;
-const EV_CLEARED: u8 = 4;
-const EV_STATION_UP: u8 = 5;
-const EV_STATION_FAILED: u8 = 6;
-const EV_AP_UP: u8 = 7;
-const EV_AP_FAILED: u8 = 8;
+pub const EV_SCAN_IDLE: u8 = 1;
+pub const EV_RETIRED: u8 = 2;
+pub const EV_STOPPED: u8 = 3;
+pub const EV_CLEARED: u8 = 4;
+pub const EV_STATION_UP: u8 = 5;
+pub const EV_STATION_FAILED: u8 = 6;
+pub const EV_AP_UP: u8 = 7;
+pub const EV_AP_FAILED: u8 = 8;
 
 // Outcomes and abort details of a report.
-const OUT_READY: u8 = 0;
-const OUT_ABORTED: u8 = 1;
-const OUT_FAILED: u8 = 2;
-const OUT_STOPPED: u8 = 3;
-const OUT_REBOOT: u8 = 4;
-const ABORT_SCAN_STALLED: u8 = 0;
-const ABORT_AUTHORITY: u8 = 1;
-const ABORT_BUSY: u8 = 2;
+pub const OUT_READY: u8 = 0;
+pub const OUT_ABORTED: u8 = 1;
+pub const OUT_FAILED: u8 = 2;
+pub const OUT_STOPPED: u8 = 3;
+pub const OUT_REBOOT: u8 = 4;
+pub const ABORT_SCAN_STALLED: u8 = 0;
+pub const ABORT_AUTHORITY: u8 = 1;
+pub const ABORT_BUSY: u8 = 2;
 
 /// `znx_radio_grant_t`: the same layout as `znr_grant_t`.
 #[repr(C)]
@@ -111,7 +127,7 @@ pub struct CEvent {
     pub protected: u8,
     /// `ApUp`: the DHCP server is bound to the access point only.
     pub dhcp_ap_only: u8,
-    /// `StationFailed` and `ApFailed`: the cause.
+    /// `StationFailed` and `ApFailed`: a `ZN_LINK_CAUSE_*` in 1..=9.
     pub cause: u8,
     /// `Cleared`: what the clear still found.
     pub torn_address: u8,
@@ -138,12 +154,17 @@ pub struct CReport {
     pub grant: CGrant,
 }
 
-// The records are shared with the C header. A change to a size must change
-// `radio_rules.h` too.
+// The records are shared with the C header. A change to a size or an offset
+// must change `radio_rules.h` too; the C ABI test checks both.
 const _: () = assert!(core::mem::size_of::<CGrant>() == 12);
 const _: () = assert!(core::mem::size_of::<CAction>() == 8);
 const _: () = assert!(core::mem::size_of::<CEvent>() == 20);
 const _: () = assert!(core::mem::size_of::<CReport>() == 20);
+
+/// A failure cause a driver may report: any `ZN_LINK_CAUSE_*` but NONE.
+fn failure_cause(c: u8) -> Option<LinkCause> {
+    (c >= 1 && c <= LINK_CAUSE_SHUTDOWN).then_some(c)
+}
 
 fn probe_of(bits: u32) -> Probe {
     Probe {
@@ -215,6 +236,7 @@ fn c_action(a: Action) -> CAction {
     }
 }
 
+/// `None` for an unknown kind or a failure cause outside 1..=9.
 fn event_of(e: &CEvent) -> Option<Event> {
     let interfaces = Interfaces {
         station: e.station != 0,
@@ -236,7 +258,7 @@ fn event_of(e: &CEvent) -> Option<Event> {
         },
         EV_STATION_FAILED => Event::StationFailed {
             epoch: e.epoch,
-            cause: e.cause as LinkCause,
+            cause: failure_cause(e.cause)?,
         },
         EV_AP_UP => Event::ApUp {
             epoch: e.epoch,
@@ -249,7 +271,7 @@ fn event_of(e: &CEvent) -> Option<Event> {
         },
         EV_AP_FAILED => Event::ApFailed {
             epoch: e.epoch,
-            cause: e.cause as LinkCause,
+            cause: failure_cause(e.cause)?,
         },
         _ => return None,
     })
@@ -286,10 +308,11 @@ fn c_report(r: Report) -> CReport {
     }
 }
 
-/// Start the radio of a VM with `vm_epoch`: no claim, mode off.
+/// Initialize the radio for the first VM. Succeeds once. A second call
+/// returns `ZNX_RADIO_E_INVAL` and changes nothing.
 #[unsafe(no_mangle)]
-pub extern "C" fn znx_radio_init(vm_epoch: u32) {
-    with(|r| *r = Radio::new(vm_epoch));
+pub extern "C" fn znx_radio_init(vm_epoch: u32) -> i32 {
+    RADIO.with(|r| if r.init(vm_epoch) { OK } else { E_INVAL })
 }
 
 /// Claim the radio for `slot`/`generation`. `fresh` is 1 if this call created
@@ -305,19 +328,22 @@ pub unsafe extern "C" fn znx_radio_claim(
     out: *mut CGrant,
     fresh: *mut u8,
 ) -> i32 {
-    with(|r| match r.claim(slot, generation, takeover != 0) {
-        Ok(claimed) => {
-            unsafe {
-                *out = c_grant(claimed.grant);
-                *fresh = claimed.fresh as u8;
+    with(E_INVAL, |r| {
+        match r.claim(slot, generation, takeover != 0) {
+            Ok(claimed) => {
+                unsafe {
+                    *out = c_grant(claimed.grant);
+                    *fresh = claimed.fresh as u8;
+                }
+                OK
             }
-            OK
+            Err(e) => status_claim(e),
         }
-        Err(e) => status_claim(e),
     })
 }
 
-/// Release the claim. `g` must be the live grant.
+/// Release the claim. `g` must be the live grant: otherwise `ZNX_RADIO_E_PERM`
+/// and nothing changes.
 ///
 /// # Safety
 /// `g` and `out` are valid.
@@ -329,7 +355,7 @@ pub unsafe extern "C" fn znx_radio_release(
     out: *mut CAction,
 ) -> i32 {
     let g = unsafe { *g };
-    with(|r| {
+    with(E_INVAL, |r| {
         let grant = grant_of(r, &g);
         match r.release(now, &probe_of(probe), grant) {
             Ok(a) => {
@@ -341,9 +367,10 @@ pub unsafe extern "C" fn znx_radio_release(
     })
 }
 
-/// Ask for a switch. `kind` is `ZNX_RADIO_TARGET_*`; `checked` and `reserved`
-/// are the caller's results of the target checks and the reservations. On
-/// success `out` holds the first action. On refusal nothing changed.
+/// Ask for a switch. `kind` is `ZNX_RADIO_TARGET_*`, and `protected` is set for
+/// a protected hotspot. `checked` and `reserved` are the caller's results of
+/// the target checks and the reservations. On success `out` holds the first
+/// action. On refusal nothing changed.
 ///
 /// # Safety
 /// `g` and `out` are valid.
@@ -362,7 +389,7 @@ pub unsafe extern "C" fn znx_radio_switch(
     let Some(target) = target_of(kind, protected) else {
         return E_INVAL;
     };
-    with(|r| {
+    with(E_INVAL, |r| {
         let request = Request {
             target,
             grant: grant_of(r, &g),
@@ -380,7 +407,8 @@ pub unsafe extern "C" fn znx_radio_switch(
 }
 
 /// Check that a configuration change may be applied, before anything is
-/// disrupted. Changes nothing.
+/// disrupted. Changes nothing. `disruptive` is nonzero when the change would
+/// interrupt ordinary users.
 ///
 /// # Safety
 /// `g` is valid.
@@ -391,7 +419,7 @@ pub unsafe extern "C" fn znx_radio_configure_check(
     probe: u32,
 ) -> i32 {
     let g = unsafe { *g };
-    with(|r| {
+    with(E_INVAL, |r| {
         let grant = grant_of(r, &g);
         match r.authorize_configure(&probe_of(probe), grant, disruptive != 0) {
             Ok(()) => OK,
@@ -412,7 +440,7 @@ pub unsafe extern "C" fn znx_radio_configure_commit(
     probe: u32,
 ) -> i32 {
     let g = unsafe { *g };
-    with(|r| {
+    with(E_INVAL, |r| {
         let grant = grant_of(r, &g);
         match r.commit_configure(&probe_of(probe), grant, disruptive != 0) {
             Ok(()) => OK,
@@ -421,15 +449,15 @@ pub unsafe extern "C" fn znx_radio_configure_commit(
     })
 }
 
-/// Check that `g` is the live grant in every field. `ZNX_RADIO_E_PERM` if not.
-/// The caller reads clients or settings on the same core after this.
+/// Check that `g` is the live grant in every field. Otherwise `ZNX_RADIO_E_PERM`.
+/// A grant of another owner is also `ZNX_RADIO_E_PERM`.
 ///
 /// # Safety
 /// `g` is valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn znx_radio_check_live(g: *const CGrant) -> i32 {
     let g = unsafe { *g };
-    with(|r| {
+    with(E_INVAL, |r| {
         let grant = grant_of(r, &g);
         match r.check_live(grant) {
             Ok(()) => OK,
@@ -438,13 +466,14 @@ pub unsafe extern "C" fn znx_radio_check_live(g: *const CGrant) -> i32 {
     })
 }
 
-/// Write the live grant to `out`. Returns 1 if there is one, 0 if none.
+/// Write the live grant to `out`. Returns 1 if there is one, 0 if none or if
+/// the radio is not initialized.
 ///
 /// # Safety
 /// `out` is valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn znx_radio_holder(out: *mut CGrant) -> i32 {
-    with(|r| match r.holder() {
+    with(0, |r| match r.holder() {
         Some(g) => {
             unsafe { *out = c_grant(g) };
             1
@@ -454,7 +483,8 @@ pub unsafe extern "C" fn znx_radio_holder(out: *mut CGrant) -> i32 {
 }
 
 /// Feed one driver result. Writes the next action to `out`. Returns
-/// `ZNX_RADIO_E_INVAL` for an unknown kind, and changes nothing then.
+/// `ZNX_RADIO_E_INVAL` for an unknown kind, or a failure cause outside 1..=9,
+/// and changes nothing then.
 ///
 /// # Safety
 /// `ev` and `out` are valid.
@@ -469,7 +499,7 @@ pub unsafe extern "C" fn znx_radio_event(
     let Some(event) = event_of(&ev) else {
         return E_INVAL;
     };
-    with(|r| {
+    with(E_INVAL, |r| {
         let a = r.event(now, &probe_of(probe), event);
         unsafe { *out = c_action(a) };
         OK
@@ -481,15 +511,16 @@ pub unsafe extern "C" fn znx_radio_event(
 /// # Safety
 /// `out` is valid for writes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn znx_radio_tick(now: u32, probe: u32, out: *mut CAction) {
-    with(|r| {
+pub unsafe extern "C" fn znx_radio_tick(now: u32, probe: u32, out: *mut CAction) -> i32 {
+    with(E_INVAL, |r| {
         let a = r.tick(now, &probe_of(probe));
         unsafe { *out = c_action(a) };
-    });
+        OK
+    })
 }
 
-/// An instance stopped. Releases its claim if it holds one, and writes the
-/// next action to `out`.
+/// An instance stopped, for any reason. Releases its claim if it holds one,
+/// and writes the next action to `out`.
 ///
 /// # Safety
 /// `out` is valid for writes.
@@ -500,15 +531,17 @@ pub unsafe extern "C" fn znx_radio_owner_stopped(
     now: u32,
     probe: u32,
     out: *mut CAction,
-) {
-    with(|r| {
+) -> i32 {
+    with(E_INVAL, |r| {
         let a = r.owner_stopped(now, &probe_of(probe), slot, generation);
         unsafe { *out = c_action(a) };
-    });
+        OK
+    })
 }
 
-/// A new VM starts with `vm_epoch`. Drops the claim and writes the next
-/// action to `out`.
+/// A new VM starts with `vm_epoch`. Drops the claim and writes the next action
+/// to `out`. `vm_epoch` must differ from the current epoch, and the radio must
+/// be initialized. Otherwise `ZNX_RADIO_E_INVAL`, and nothing changes.
 ///
 /// # Safety
 /// `out` is valid for writes.
@@ -518,33 +551,50 @@ pub unsafe extern "C" fn znx_radio_vm_reset(
     now: u32,
     probe: u32,
     out: *mut CAction,
-) {
-    with(|r| {
-        let a = r.vm_reset(now, &probe_of(probe), vm_epoch);
-        unsafe { *out = c_action(a) };
-    });
+) -> i32 {
+    with(E_INVAL, |r| {
+        match r.vm_reset(now, &probe_of(probe), vm_epoch) {
+            Some(a) => {
+                unsafe { *out = c_action(a) };
+                OK
+            }
+            None => E_INVAL,
+        }
+    })
 }
 
-/// System priority: stop offline from any step. `cause` is a `ZN_LINK_CAUSE_*`.
+/// System priority: stop offline from any step. `cause` must be a
+/// `ZN_LINK_CAUSE_*` in 1..=9, otherwise `ZNX_RADIO_E_INVAL`. The rules keep
+/// `ZN_LINK_CAUSE_REQUESTED` and report every other cause as
+/// `ZN_LINK_CAUSE_SHUTDOWN`.
 ///
 /// # Safety
 /// `out` is valid for writes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn znx_radio_force_stop(cause: u8, now: u32, probe: u32, out: *mut CAction) {
-    with(|r| {
-        let a = r.force_stop(now, &probe_of(probe), cause as LinkCause);
+pub unsafe extern "C" fn znx_radio_force_stop(
+    cause: u8,
+    now: u32,
+    probe: u32,
+    out: *mut CAction,
+) -> i32 {
+    if !(LINK_CAUSE_REQUESTED..=LINK_CAUSE_SHUTDOWN).contains(&cause) {
+        return E_INVAL;
+    }
+    with(E_INVAL, |r| {
+        let a = r.force_stop(now, &probe_of(probe), cause);
         unsafe { *out = c_action(a) };
-    });
+        OK
+    })
 }
 
 /// Write the finished switch's report to `out`, once. Returns 1 if there was
-/// one, 0 if not.
+/// one, 0 if not or if the radio is not initialized.
 ///
 /// # Safety
 /// `out` is valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn znx_radio_take_report(out: *mut CReport) -> i32 {
-    with(|r| match r.take_report() {
+    with(0, |r| match r.take_report() {
         Some(report) => {
             unsafe { *out = c_report(report) };
             1
@@ -559,12 +609,17 @@ pub unsafe extern "C" fn znx_radio_take_report(out: *mut CReport) -> i32 {
 /// # Safety
 /// `snapshot` is valid for writes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn znx_radio_fill_link(snapshot: *mut LinkSnapshot) {
-    with(|r| r.fill(unsafe { &mut *snapshot }));
+pub unsafe extern "C" fn znx_radio_fill_link(snapshot: *mut LinkSnapshot) -> i32 {
+    with(E_INVAL, |r| {
+        r.fill(unsafe { &mut *snapshot });
+        OK
+    })
 }
 
-/// Take the link the station machine published (`interface_epoch`,
-/// `sequence`, `mode`, `phase`, `cause`), after one of its steps.
+/// Take the link the station machine published, after one of its steps.
+/// `mode` must be `ZN_LINK_MODE_*`, `phase` a `ZN_LINK_PHASE_*` up to
+/// STOPPING, and `cause` a `ZN_LINK_CAUSE_*` up to SHUTDOWN. Otherwise
+/// `ZNX_RADIO_E_INVAL`, and nothing changes.
 #[unsafe(no_mangle)]
 pub extern "C" fn znx_radio_sync(
     interface_epoch: u32,
@@ -572,20 +627,36 @@ pub extern "C" fn znx_radio_sync(
     mode: u8,
     phase: u8,
     cause: u8,
-) {
-    with(|r| {
+) -> i32 {
+    let valid = matches!(mode, LINK_MODE_OFF | LINK_MODE_STATION | LINK_MODE_HOTSPOT)
+        && phase <= LINK_PHASE_STOPPING
+        && cause <= LINK_CAUSE_SHUTDOWN;
+    if !valid {
+        return E_INVAL;
+    }
+    with(E_INVAL, |r| {
         r.sync(Link {
             interface_epoch,
             sequence,
             mode,
             phase,
             cause,
-        })
-    });
+        });
+        OK
+    })
 }
 
-/// Bit 0: new operations may start. Bit 1: the station must not retry.
+/// Write the flags: bit 0 when new operations may start, bit 1 when the
+/// station must not retry. Before `init` the flags are 0 and the result is
+/// `ZNX_RADIO_E_INVAL`.
+///
+/// # Safety
+/// `out` is valid for writes.
 #[unsafe(no_mangle)]
-pub extern "C" fn znx_radio_flags() -> u32 {
-    with(|r| (r.admitting() as u32) | ((r.retries_suppressed() as u32) << 1))
+pub unsafe extern "C" fn znx_radio_flags(out: *mut u32) -> i32 {
+    with(E_INVAL, |r| {
+        let bits = (r.admitting() as u32) | ((r.retries_suppressed() as u32) << 1);
+        unsafe { *out = bits };
+        OK
+    })
 }

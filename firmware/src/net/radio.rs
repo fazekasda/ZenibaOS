@@ -38,21 +38,54 @@ pub struct Claimed {
     pub fresh: bool,
 }
 
-/// The radio state of one VM: the claim table and the mode machine.
+/// The radio state of the process: the claim table and the mode machine.
+///
+/// Lifetime. [`Radio::uninit`] is the static starting value. [`Radio::init`]
+/// may succeed once, and it is the only way the sequence and the epochs start.
+/// After that the state is kept for the life of the process: a second `init`
+/// is refused and changes nothing, so no sequence of a released grant can be
+/// handed out again. A new VM goes through [`Radio::vm_reset`] with a new epoch.
 pub struct Radio {
     vm_epoch: u32,
+    ready: bool,
     claims: Claims,
     mode: Mode,
 }
 
 impl Radio {
-    /// An off radio with no claim, for the VM with `vm_epoch`.
-    pub const fn new(vm_epoch: u32) -> Self {
+    /// The starting value before [`Radio::init`]. Every call that depends on
+    /// the owner's VM epoch is refused until `init` succeeds.
+    pub const fn uninit() -> Self {
         Self {
-            vm_epoch,
+            vm_epoch: 0,
+            ready: false,
             claims: Claims::new(),
             mode: Mode::new(1, 0),
         }
+    }
+
+    /// An initialized radio for the VM with `vm_epoch`. Tests use this.
+    pub const fn new(vm_epoch: u32) -> Self {
+        let mut radio = Self::uninit();
+        radio.vm_epoch = vm_epoch;
+        radio.ready = true;
+        radio
+    }
+
+    /// Start the radio for the first VM. Returns `false`, and changes nothing,
+    /// if the radio is already initialized.
+    pub fn init(&mut self, vm_epoch: u32) -> bool {
+        if self.ready {
+            return false;
+        }
+        self.vm_epoch = vm_epoch;
+        self.ready = true;
+        true
+    }
+
+    /// Whether [`Radio::init`] has succeeded.
+    pub fn is_ready(&self) -> bool {
+        self.ready
     }
 
     /// The owner of process instance `slot`/`generation` in this VM.
@@ -169,11 +202,16 @@ impl Radio {
         self.mode.owner_stopped(now, probe, &mut self.claims, owner)
     }
 
-    /// A new VM starts with `vm_epoch`, which must differ from the current
-    /// one. The claim is dropped, and every grant of the old VM is stale.
-    pub fn vm_reset(&mut self, now: u32, probe: &Probe, vm_epoch: u32) -> Action {
+    /// A new VM starts with `vm_epoch`. The claim is dropped, and every grant
+    /// of the old VM is stale. `vm_epoch` must differ from the current one and
+    /// the radio must be initialized; otherwise nothing changes and this
+    /// returns `None`. The runtime picks each epoch once and never reuses it.
+    pub fn vm_reset(&mut self, now: u32, probe: &Probe, vm_epoch: u32) -> Option<Action> {
+        if !self.ready || vm_epoch == self.vm_epoch {
+            return None;
+        }
         self.vm_epoch = vm_epoch;
-        self.mode.reset(now, probe, &mut self.claims)
+        Some(self.mode.reset(now, probe, &mut self.claims))
     }
 
     /// System priority: shutdown, Sleep, USB handoff and recovery. Needs no
@@ -460,7 +498,7 @@ mod tests {
     fn a_vm_reset_drops_the_claim_and_makes_old_grants_stale() {
         let mut radio = Radio::new(1);
         let old = radio.claim(0, 1, true).unwrap().grant;
-        assert_eq!(radio.vm_reset(0, &IDLE, 2), Action::None);
+        assert_eq!(radio.vm_reset(0, &IDLE, 2), Some(Action::None));
         assert_eq!(radio.holder(), None);
         assert_eq!(radio.check_live(old), Err(ClaimError::Stale));
         assert_eq!(radio.release(0, &IDLE, old), Err(ClaimError::Stale));
@@ -472,5 +510,54 @@ mod tests {
         // The old VM's grant is another owner now, so it is refused as foreign.
         assert_eq!(radio.check_live(old), Err(ClaimError::NotOwner));
         assert_eq!(radio.release(0, &IDLE, old), Err(ClaimError::NotOwner));
+    }
+
+    /// Regression: a second `init` used to restart the claim sequence, so a
+    /// grant released before it became live again. The second `init` must be
+    /// refused, and the released grant must stay stale.
+    #[test]
+    fn a_second_init_cannot_revive_a_released_grant() {
+        let mut radio = Radio::uninit();
+        assert!(!radio.is_ready());
+        assert!(radio.init(1));
+        let first = radio.claim(0, 1, false).unwrap().grant;
+        radio.release(0, &IDLE, first).unwrap();
+
+        // Refused, with nothing changed: the sequence and the owner's epoch stay.
+        assert!(!radio.init(1));
+        assert!(!radio.init(2));
+        assert_eq!(radio.holder(), None);
+        let again = radio.claim(0, 1, false).unwrap();
+        assert!(again.fresh);
+        assert!(again.grant.sequence > first.sequence);
+        assert_eq!(again.grant.owner, first.owner, "the epoch is still VM 1");
+        assert_eq!(radio.check_live(first), Err(ClaimError::Stale));
+        assert_eq!(radio.release(0, &IDLE, first), Err(ClaimError::Stale));
+        assert_eq!(radio.holder(), Some(again.grant));
+    }
+
+    /// Regression: a second `init` while a claim is live must not drop it.
+    #[test]
+    fn a_second_init_keeps_a_live_claim() {
+        let mut radio = Radio::uninit();
+        radio.init(1);
+        let held = radio.claim(0, 1, true).unwrap().grant;
+        assert!(!radio.init(7));
+        assert_eq!(radio.holder(), Some(held));
+        assert_eq!(radio.check_live(held), Ok(()));
+    }
+
+    #[test]
+    fn an_uninitialized_radio_has_no_epoch_to_reset_into() {
+        let mut radio = Radio::uninit();
+        assert_eq!(radio.vm_reset(0, &IDLE, 2), None);
+        assert!(!radio.is_ready());
+        assert!(radio.init(2));
+        assert_eq!(
+            radio.vm_reset(0, &IDLE, 2),
+            None,
+            "the same epoch is not a new VM"
+        );
+        assert_eq!(radio.vm_reset(0, &IDLE, 3), Some(Action::None));
     }
 }
