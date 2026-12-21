@@ -13,6 +13,12 @@
 //   - Joining: nothing yet. The copy stays.
 // A copy belongs to one trial, by its number. Every copy is wiped when it is dropped.
 //
+// A save-join trial whose values do not fit the copy (N92 follow-up) is still tracked:
+// it is marked unstaged, with no copy. Its settle never keeps the old record. Saved
+// forgets it, because the committed record would otherwise name the old network after
+// the new one was saved. Connected-not-saved forgets it too; failed, cancelled or
+// replaced leave the record alone, as for a copy.
+//
 // Pure logic: the caller passes the record operations, so the host test runs this
 // file as it is. Called only under the port lock (zeniba_wifi_native.c). Defined in
 // znet_saved_join.c. The lifecycle binds it to the saved record (znet_radio_lifecycle.c).
@@ -30,8 +36,9 @@
 #define ZNR_SJ_KEY_MAX 64u
 
 typedef struct {
-    bool armed;
-    uint32_t n; // the trial this copy belongs to
+    bool armed;    // a copy is held for trial n
+    bool unstaged; // a save-join trial n runs with no copy: its values did not fit
+    uint32_t n;    // the trial this copy (or unstaged trial) belongs to
     uint8_t ssid_len;
     uint8_t key_len;
     uint8_t ssid[ZNR_SJ_SSID_MAX];
@@ -48,15 +55,16 @@ typedef struct {
 // Wipes the copy. Safe when nothing is armed.
 void znr_saved_join_drop(znr_saved_join_t *p);
 
-// A join started a trial (arm) or did not. Any earlier copy is dropped first. A copy
-// is armed only when arm is set and the values fit the record's bounds with a trial
-// number above zero; otherwise the join keeps no copy and the committed record stays.
+// A join started a trial (arm) or did not. Any earlier copy is dropped first. A join
+// that does not save (arm false) keeps nothing. A save-join (arm true) holds a copy
+// when the values fit the copy's bounds; otherwise it is marked unstaged for trial n,
+// fail closed, and no copy is kept.
 void znr_saved_join_start(znr_saved_join_t *p, bool arm, uint32_t n, const uint8_t *ssid,
     size_t sl, const uint8_t *key, size_t kl);
 
-// After a poll. have and n are the trial the poll left (have false when there is none),
-// phase is its ZWN_T_* phase. Settles the copy as described above, then wipes it when
-// it is no longer pending.
+// After a poll or a cancel. have and n are the trial the poll left (have false when there
+// is none), phase is its ZWN_T_* phase. Settles the copy as described above, then wipes
+// it when it is no longer pending.
 void znr_saved_join_settle(znr_saved_join_t *p, const znr_saved_join_ops_t *ops, bool have,
     uint32_t n, uint8_t phase);
 

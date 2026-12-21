@@ -27,6 +27,7 @@ scenarios=(
   async_timeout_fails_closed quiesce_retry_after_incomplete racing_posts_after_close
   vm_reset_racing_post vm_reset_partial_boot vm_reset_stuck_caller_fails_closed
   quiesce_stuck_caller_before_boot_fails_closed
+  pending_copy_wiped_by_quiesce pending_copy_wiped_by_failed_quiesce pending_copy_wiped_by_vm_reset
 )
 
 # Each mutant: a label and a perl substitution on znet_radio_lifecycle.c.
@@ -43,6 +44,10 @@ mutant_label=(
   'preboot_reopen_ignored'
   'reset_wait_ignored'
   'fail_teardown_not_stopped'
+  'quiesce_keeps_pending_copy'
+  'vm_reset_keeps_pending_copy'
+  'wipe_without_port_lock'
+  'failed_teardown_keeps_pending_copy'
 )
 mutant_edit=(
   's/(    znr_radio_runtime_bind_settings\(znr_lifecycle_settings_busy\);\n    L\.board_called = true;\n)(    int rc = znr_radio_board_start\(\);\n)/$1    znr_bind(znr_radio_dispatch_table(), NULL);\n$2/'
@@ -57,6 +62,10 @@ mutant_edit=(
   's/        if \(!znr_radio_dispatch_reopen\(ZNR_LIFECYCLE_IDLE_MS\)\) \{\n            return fail_teardown\(\);\n        \}\n        return true;/        (void)znr_radio_dispatch_reopen(ZNR_LIFECYCLE_IDLE_MS);\n        return true;/'
   's/    if \(!znr_radio_dispatch_wait_idle\(ZNR_LIFECYCLE_IDLE_MS\)\) \{\n        L\.stats\.vm_reset_incomplete\+\+;\n        return fail_teardown\(\);\n    \}/    (void)0;/'
   's/    L\.stopped = true;\n    L\.stats\.quiesce_incomplete\+\+;/    L.stats.quiesce_incomplete++;/'
+  's/    bool ok = quiesce_steps\(owners, n, cause\);\n    wipe_pending_join\(\);/    bool ok = quiesce_steps(owners, n, cause);/'
+  's/    bool ok = vm_reset_steps\(\);\n    wipe_pending_join\(\);/    bool ok = vm_reset_steps();/'
+  's/static void wipe_pending_join\(void\) \{\n    zwn_port_lock\(\);/static void wipe_pending_join(void) {/'
+  's/    bool ok = quiesce_steps\(owners, n, cause\);\n    wipe_pending_join\(\);/    bool ok = quiesce_steps(owners, n, cause);\n    if (ok) {\n        wipe_pending_join();\n    }/'
 )
 
 # The tree is the directories the test reads, laid out as in the repository.

@@ -22,8 +22,15 @@ void znr_saved_join_drop(znr_saved_join_t *p) {
 void znr_saved_join_start(znr_saved_join_t *p, bool arm, uint32_t n, const uint8_t *ssid,
     size_t sl, const uint8_t *key, size_t kl) {
     znr_saved_join_drop(p);
-    if (!arm || n == 0 || ssid == NULL || sl == 0 || sl > ZNR_SJ_SSID_MAX ||
-        kl > ZNR_SJ_KEY_MAX || (key == NULL && kl != 0)) {
+    if (!arm) {
+        return;
+    }
+    if (n == 0 || ssid == NULL || sl == 0 || sl > ZNR_SJ_SSID_MAX || kl > ZNR_SJ_KEY_MAX ||
+        (key == NULL && kl != 0)) {
+        // The trial runs but its values cannot be copied. Its commit must not leave the old
+        // record behind, so the trial is tracked without a copy (see settle).
+        p->unstaged = true;
+        p->n = n;
         return;
     }
     memcpy(p->ssid, ssid, sl);
@@ -38,7 +45,7 @@ void znr_saved_join_start(znr_saved_join_t *p, bool arm, uint32_t n, const uint8
 
 void znr_saved_join_settle(znr_saved_join_t *p, const znr_saved_join_ops_t *ops, bool have,
     uint32_t n, uint8_t phase) {
-    if (!p->armed) {
+    if (!p->armed && !p->unstaged) {
         return;
     }
     if (!have || n != p->n) {
@@ -52,7 +59,12 @@ void znr_saved_join_settle(znr_saved_join_t *p, const znr_saved_join_ops_t *ops,
     case ZWN_T_JOINING:
         return; // still pending
     case ZWN_T_SAVED:
-        ops->store(p->ssid, p->ssid_len, p->key, p->key_len);
+        if (p->armed) {
+            ops->store(p->ssid, p->ssid_len, p->key, p->key_len);
+        } else {
+            // Saved with no copy to record: the committed record would name the old network.
+            ops->forget();
+        }
         break;
     case ZWN_T_NOT_SAVED:
         // The save may have partly run: the record cannot be trusted.

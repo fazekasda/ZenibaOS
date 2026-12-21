@@ -230,11 +230,31 @@ static int lk_join_network(const uint8_t *ssid, size_t sl, const uint8_t *key, s
     zwn_port_unlock();
     return r;
 }
+// N92 follow-up: a cancelled join is a terminal trial, so its pending copy is settled
+// here, under the same lock and admission, and never waits for a later poll. A cancel
+// refused by admission changes nothing, and the copy stays with its trial.
+static int lk_cancel_join(zwn_trial_t *out, zwn_err_t *err) {
+    zwn_port_lock();
+    int r;
+    if (znr_adm_settings_enter()) {
+        r = real_rules->cancel_join(out, err);
+        zwn_trial_t t;
+        memset(&t, 0, sizeof t);
+        bool have = real_rules->trial(&t) != 0;
+        znr_lifecycle_saved_join_settle(have, t.n, t.phase);
+        znr_adm_settings_leave();
+    } else {
+        znr_adm_settings_refuse(err);
+        r = -1;
+    }
+    zwn_port_unlock();
+    return r;
+}
 #else
 LK_STATION_R(int, poll, (zwn_op_t *op), (op), 0)
 LK_R(int, join_network, (const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl, int save, const uint8_t *replace, size_t rl, int discard, uint32_t timeout_ms, zwn_trial_t *out, zwn_err_t *err), (ssid, sl, key, kl, save, replace, rl, discard, timeout_ms, out, err))
-#endif
 LK_STATION_R(int, cancel_join, (zwn_trial_t *out, zwn_err_t *err), (out, err), (znr_adm_settings_refuse(err), -1))
+#endif
 LK_R(int, trial, (zwn_trial_t *out), (out))
 LK_PROFILE_R(int, disable, (zwn_disabled_t *out, zwn_err_t *err), (out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_CHANGED())
 LK_PROFILE_R(int, forget_network, (const uint8_t *ssid, size_t sl, zwn_forgot_t *out, zwn_err_t *err), (ssid, sl, out, err), (znr_adm_settings_refuse(err), ZWN_E_WIFI), ZNR_SAVED_CHANGED())

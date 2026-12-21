@@ -147,8 +147,9 @@ static void scenario_replaced_or_gone_drops(void) {
     CHECK(copy_is_wiped(&p));
 }
 
-/* A join that does not arm, or a start that refuses the values, keeps no copy. A start
- * drops an earlier copy first, so a join without save never leaves one behind. */
+/* A join that does not save keeps no copy: a start with arm clear drops an earlier one,
+ * so a join without save never leaves a copy behind. A save-join whose values fit arms
+ * its copy. An open network carries no key. */
 static void scenario_start_refusals(void) {
     znr_saved_join_t p;
     memset(&p, 0, sizeof p);
@@ -157,29 +158,107 @@ static void scenario_start_refusals(void) {
     znr_saved_join_start(&p, true, 7, SSID_A, 5, KEY_A, 11);
     CHECK(p.armed);
     znr_saved_join_start(&p, false, 8, SSID_A, 5, KEY_A, 11);
-    CHECK(!p.armed && copy_is_wiped(&p));
+    CHECK(!p.armed && !p.unstaged && copy_is_wiped(&p));
     znr_saved_join_settle(&p, &ops, true, 7, ZWN_T_SAVED);
     CHECK(store_calls == 0 && forget_calls == 0);
-
-    znr_saved_join_start(&p, true, 0, SSID_A, 5, KEY_A, 11);
-    CHECK(!p.armed);
-    znr_saved_join_start(&p, true, 9, SSID_A, 33, KEY_A, 11);
-    CHECK(!p.armed);
-    znr_saved_join_start(&p, true, 9, SSID_A, 0, KEY_A, 11);
-    CHECK(!p.armed);
-    znr_saved_join_start(&p, true, 9, SSID_A, 5, KEY_A, 65);
-    CHECK(!p.armed);
-    znr_saved_join_start(&p, true, 9, NULL, 5, KEY_A, 11);
-    CHECK(!p.armed);
-    znr_saved_join_start(&p, true, 9, SSID_A, 5, NULL, 4);
-    CHECK(!p.armed);
-    CHECK(copy_is_wiped(&p));
 
     /* An open network: no key, the copy holds the SSID alone. */
     znr_saved_join_start(&p, true, 10, SSID_A, 5, NULL, 0);
     CHECK(p.armed && p.key_len == 0);
     znr_saved_join_settle(&p, &ops, true, 10, ZWN_T_SAVED);
     CHECK(store_calls == 1 && rec_kl == 0 && rec_sl == 5);
+}
+
+/* N92 follow-up: a save-join whose values do not fit the copy still runs a trial, so it
+ * is tracked as unstaged, with no copy. Its commit must never leave the old record: a
+ * save forgets it (the new selection cannot be recorded), and an uncertain save forgets
+ * it too. A failed, cancelled or connected-only trial wrote nothing and keeps the record.
+ * A refusal wipes an earlier copy, and a later trial replaces the mark. */
+static void scenario_oversized_arm_is_unstaged(void) {
+    znr_saved_join_t p;
+    memset(&p, 0, sizeof p);
+    reset_fakes();
+
+    /* The copy holds a key; the next start cannot copy its values and must wipe it. */
+    znr_saved_join_start(&p, true, 20, SSID_A, 5, KEY_A, 11);
+    CHECK(p.armed);
+    znr_saved_join_start(&p, true, 21, SSID_A, 5, KEY_A, ZNR_SJ_KEY_MAX + 1u);
+    CHECK(!p.armed && p.unstaged && p.n == 21);
+    CHECK(all_zero(p.key, sizeof p.key) && all_zero(p.ssid, sizeof p.ssid));
+    znr_saved_join_settle(&p, &ops, true, 21, ZWN_T_JOINING);
+    CHECK(p.unstaged && store_calls == 0 && forget_calls == 0);
+    znr_saved_join_settle(&p, &ops, true, 21, ZWN_T_SAVED);
+    CHECK(store_calls == 0 && forget_calls == 1);
+    CHECK(copy_is_wiped(&p));
+    reset_fakes();
+
+    /* Each value that cannot be copied, and trial 0: all unstaged, all forget on a save. */
+    struct {
+        const uint8_t *ssid;
+        size_t sl;
+        const uint8_t *key;
+        size_t kl;
+        uint32_t n;
+    } bad[] = {
+        {SSID_A, ZWN_SSID_MAX + 1u, KEY_A, 11, 22},
+        {SSID_A, 0, KEY_A, 11, 22},
+        {SSID_A, 5, KEY_A, ZNR_SJ_KEY_MAX + 1u, 22},
+        {SSID_A, 5, KEY_A, 1000, 22},
+        {SSID_A, 5, KEY_A, 11, 0},
+        {NULL, 5, KEY_A, 11, 22},
+        {SSID_A, 5, NULL, 4, 22},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        memset(&p, 0, sizeof p);
+        znr_saved_join_start(&p, true, bad[i].n, bad[i].ssid, bad[i].sl, bad[i].key, bad[i].kl);
+        CHECK(!p.armed && p.unstaged);
+        CHECK(all_zero(p.key, sizeof p.key) && all_zero(p.ssid, sizeof p.ssid));
+        znr_saved_join_settle(&p, &ops, true, bad[i].n, ZWN_T_SAVED);
+        CHECK(store_calls == 0 && forget_calls == 1);
+        CHECK(copy_is_wiped(&p));
+        reset_fakes();
+    }
+
+    /* An uncertain save forgets as well. */
+    memset(&p, 0, sizeof p);
+    znr_saved_join_start(&p, true, 23, SSID_A, ZWN_SSID_MAX + 1u, KEY_A, 11);
+    znr_saved_join_settle(&p, &ops, true, 23, ZWN_T_NOT_SAVED);
+    CHECK(store_calls == 0 && forget_calls == 1);
+    CHECK(copy_is_wiped(&p));
+    reset_fakes();
+
+    /* Failed, cancelled, connected-only: no write, the committed record stays. */
+    static const uint8_t phases[] = {ZWN_T_CONNECTED, ZWN_T_FAILED, ZWN_T_CANCELLED};
+    for (size_t i = 0; i < sizeof phases; i++) {
+        memset(&p, 0, sizeof p);
+        znr_saved_join_start(&p, true, 24, SSID_A, 5, KEY_A, 65);
+        znr_saved_join_settle(&p, &ops, true, 24, phases[i]);
+        CHECK(store_calls == 0 && forget_calls == 0);
+        CHECK(copy_is_wiped(&p));
+    }
+
+    /* A replaced or vanished trial wrote nothing: the mark goes, the record stays. */
+    memset(&p, 0, sizeof p);
+    znr_saved_join_start(&p, true, 25, SSID_A, 5, KEY_A, 65);
+    znr_saved_join_settle(&p, &ops, true, 26, ZWN_T_SAVED);
+    CHECK(store_calls == 0 && forget_calls == 0 && copy_is_wiped(&p));
+    znr_saved_join_start(&p, true, 25, SSID_A, 5, KEY_A, 65);
+    znr_saved_join_settle(&p, &ops, false, 0, ZWN_T_SAVED);
+    CHECK(store_calls == 0 && forget_calls == 0 && copy_is_wiped(&p));
+
+    /* A later join without save clears the mark; a later staged join replaces it. */
+    memset(&p, 0, sizeof p);
+    znr_saved_join_start(&p, true, 27, SSID_A, 5, KEY_A, 65);
+    znr_saved_join_start(&p, false, 28, SSID_A, 5, KEY_A, 11);
+    CHECK(!p.unstaged && !p.armed);
+    znr_saved_join_settle(&p, &ops, true, 27, ZWN_T_SAVED);
+    CHECK(store_calls == 0 && forget_calls == 0);
+    znr_saved_join_start(&p, true, 29, SSID_A, 5, KEY_A, 65);
+    znr_saved_join_start(&p, true, 30, SSID_B, 5, KEY_B, 5);
+    CHECK(p.armed && !p.unstaged && p.n == 30);
+    znr_saved_join_settle(&p, &ops, true, 30, ZWN_T_SAVED);
+    CHECK(store_calls == 1 && forget_calls == 0);
+    CHECK(rec_sl == 5 && memcmp(rec_ssid, SSID_B, 5) == 0);
 }
 
 /* A second join that starts replaces the first copy: only the newest trial's values can
@@ -214,6 +293,7 @@ static void scenario_drop_wipes(void) {
 }
 
 int main(void) {
+    scenario_oversized_arm_is_unstaged();
     scenario_saved_stores_once();
     scenario_joining_keeps_copy();
     scenario_uncertain_save_forgets();
@@ -223,7 +303,7 @@ int main(void) {
     scenario_newer_join_replaces();
     scenario_drop_wipes();
     if (failed == 0) {
-        printf("ok   saved join state machine (8 scenarios)\n");
+        printf("ok   saved join state machine (9 scenarios)\n");
         return 0;
     }
     fprintf(stderr, "FAIL saved join state machine\n");

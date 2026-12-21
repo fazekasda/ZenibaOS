@@ -74,6 +74,7 @@ void fk_reset(void) {
     fk_never_quiet = 0;
     fk_steps = 0;
     fk_step_ms = 10;
+    fk_port_locks = 0;
     service_up = 0;
 }
 
@@ -318,4 +319,14 @@ void znr_radio_service_step(void) {
 
 const znr_service_t *fk_bound_table(void) {
     return bound;
+}
+
+// The port lock the lifecycle takes around its pending-copy wipe (N92 follow-up). The
+// host test has no Settings calls, so the lock is a counted no-op: a scenario can see
+// that the wipe ran under it.
+int fk_port_locks;
+void zwn_port_lock(void) {
+    fk_port_locks++;
+}
+void zwn_port_unlock(void) {
 }
