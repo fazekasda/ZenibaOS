@@ -20,6 +20,7 @@ pub mod profile;
 pub mod profile_codec;
 pub mod profile_edit;
 pub mod profile_store;
+pub mod radio;
 pub mod scan;
 pub mod schedule;
 pub mod sntp;

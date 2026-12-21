@@ -43,6 +43,7 @@ pub mod ws;
 #[allow(unexpected_cfgs)]
 #[cfg(zeniba_portal)]
 pub mod portal;
+pub mod radio;
 pub mod scan;
 pub mod station;
 #[allow(unexpected_cfgs)]

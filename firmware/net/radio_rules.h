@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// The C contract of the radio rules (plan row N84): the znx_radio_* entry
+// points of firmware/src/net/ffi/radio.rs over the claim table (claim.rs, N47)
+// and the mode machine (mode.rs, N51). Internal to firmware/net; nothing here
+// is part of net_abi.h.
+//
+// The production service adapter (the znr_service_t table of
+// firmware/runtime/znet_radio.h) calls these functions and carries out the
+// returned action. The adapter decides nothing about claims or transitions;
+// it converts its arguments and reports the driver's results back as events.
+//
+// Ownership. The VM epoch comes from the runtime through znx_radio_init() and
+// znx_radio_vm_reset(). A grant names its holder by slot and generation. A
+// grant is live only when every field equals the live claim: owner, takeover
+// flag and sequence. A released or replaced grant is stale.
+//
+// Status results. Zero is success. The refusals equal the ZNR_E_* values of
+// znet_radio.h, so the adapter passes them on unchanged:
+//   Busy (another claim, no takeover, a switch or trial running, a write):
+//       ZNX_RADIO_E_BUSY
+//   Not the holder, or stale: ZNX_RADIO_E_PERM
+//   Invalid target or event kind: ZNX_RADIO_E_INVAL
+//   No reservation or no sequence left: ZNX_RADIO_E_NOMEM
+//
+// Caller duties:
+//  - Core 0 owns the radio, or the caller serializes every call. The Rust cell
+//    is the last line of defence, not the only one.
+//  - Call znx_radio_init() once at boot, and znx_radio_vm_reset() with a new
+//    epoch when the VM restarts.
+//  - Carry out each action completely before the next call. ZNX_RADIO_ACT_NONE
+//    means wait for an event or a tick.
+//  - A check is valid only while exclusive access lasts. Repeat
+//    znx_radio_configure_commit() when the change is applied, after any point
+//    where the lock was given up.
+//  - Probe bits are the caller's reading right before the call. They are not
+//    cached.
+
+#ifndef ZENIBA_NET_RADIO_RULES_H
+#define ZENIBA_NET_RADIO_RULES_H
+
+#include <stdint.h>
+
+#include "net_abi.h"
+
+// Status results (equal to ZNR_OK and ZNR_E_* of znet_radio.h).
+#define ZNX_RADIO_OK      0
+#define ZNX_RADIO_E_BUSY  (-1)
+#define ZNX_RADIO_E_PERM  (-2)
+#define ZNX_RADIO_E_INVAL (-3)
+#define ZNX_RADIO_E_NOMEM (-4)
+
+// Probe bits: the caller's reading right before a call.
+#define ZNX_RADIO_PROBE_TRAFFIC   1u  // live transfers, listeners or sockets
+#define ZNX_RADIO_PROBE_TRIAL     2u  // a Settings trial runs
+#define ZNX_RADIO_PROBE_WRITING   4u  // a profile or settings write is active
+#define ZNX_RADIO_PROBE_SCAN_BUSY 8u  // a scan runs or drains
+#define ZNX_RADIO_PROBE_SAVED     16u // a usable saved selection exists
+
+// Switch targets, as ZNR_TARGET_* of znet_radio.h.
+#define ZNX_RADIO_TARGET_OFF     0u
+#define ZNX_RADIO_TARGET_STATION 1u
+#define ZNX_RADIO_TARGET_HOTSPOT 2u
+
+// Driver work. Carry out exactly one per call, then wait for its event.
+#define ZNX_RADIO_ACT_NONE          0u // wait for an event or a tick
+#define ZNX_RADIO_ACT_RESET_SCAN    1u // reset the scan, then ZNX_RADIO_EV_SCAN_IDLE
+#define ZNX_RADIO_ACT_RETIRE        2u // retire services, then ZNX_RADIO_EV_RETIRED
+#define ZNX_RADIO_ACT_STOP_STATION  3u // leave the association, then EV_STOPPED
+#define ZNX_RADIO_ACT_STOP_AP       4u // stop DHCP and the access point, then EV_STOPPED
+#define ZNX_RADIO_ACT_CLEAR         5u // clear leases, address, route, DNS for epoch
+#define ZNX_RADIO_ACT_START_STATION 6u // start under epoch, then EV_STATION_UP or _FAILED
+#define ZNX_RADIO_ACT_START_AP      7u // start under epoch, then EV_AP_UP or _FAILED
+#define ZNX_RADIO_ACT_REBOOT        8u // cleanup failed: reboot through recovery
+
+// Driver results, read by znx_radio_event_t.kind.
+#define ZNX_RADIO_EV_SCAN_IDLE       1u
+#define ZNX_RADIO_EV_RETIRED         2u
+#define ZNX_RADIO_EV_STOPPED         3u // flag: the driver shows the interface down
+#define ZNX_RADIO_EV_CLEARED         4u // station, ap, torn_*: what the clear found
+#define ZNX_RADIO_EV_STATION_UP      5u // epoch, station, ap
+#define ZNX_RADIO_EV_STATION_FAILED  6u // epoch, cause
+#define ZNX_RADIO_EV_AP_UP           7u // epoch, station, ap, protected, dhcp_*
+#define ZNX_RADIO_EV_AP_FAILED       8u // epoch, cause
+
+// Report outcomes, as znx_radio_report_t.outcome.
+#define ZNX_RADIO_OUT_READY     0u
+#define ZNX_RADIO_OUT_ABORTED   1u // detail: one of ZNX_RADIO_ABORT_*
+#define ZNX_RADIO_OUT_FAILED    2u // cause: a ZN_LINK_CAUSE_*
+#define ZNX_RADIO_OUT_STOPPED   3u
+#define ZNX_RADIO_OUT_REBOOT    4u
+
+// Abort details.
+#define ZNX_RADIO_ABORT_SCAN_STALLED 0u
+#define ZNX_RADIO_ABORT_AUTHORITY    1u
+#define ZNX_RADIO_ABORT_BUSY         2u
+
+// A grant as the holder knows it. Same layout as znr_grant_t.
+typedef struct {
+    uint8_t slot;
+    uint8_t takeover;
+    uint32_t generation;
+    uint32_t sequence; // never zero
+} znx_radio_grant_t;
+
+typedef struct {
+    uint8_t kind;      // ZNX_RADIO_ACT_*
+    uint8_t protected; // ACT_START_AP: the security to bring up
+    uint32_t epoch;    // the interface epoch of CLEAR and the START actions
+} znx_radio_action_t;
+
+typedef struct {
+    uint8_t kind;         // ZNX_RADIO_EV_*
+    uint8_t station;      // interface bits
+    uint8_t ap;
+    uint8_t flag;         // STOPPED
+    uint8_t protected;    // AP_UP
+    uint8_t dhcp_ap_only; // AP_UP
+    uint8_t cause;        // STATION_FAILED, AP_FAILED
+    uint8_t torn_address; // CLEARED
+    uint8_t torn_route;
+    uint8_t torn_dns;
+    uint32_t epoch;
+    int32_t dhcp_status;  // AP_UP: dhcp_server_status(), 0 when serving
+} znx_radio_event_t;
+
+typedef struct {
+    uint8_t outcome;    // ZNX_RADIO_OUT_*
+    uint8_t detail;     // ZNX_RADIO_ABORT_* when aborted
+    uint8_t cause;      // ZN_LINK_CAUSE_* when failed
+    uint8_t mode;       // ZN_LINK_MODE_* the radio is in now
+    uint8_t has_grant;  // nonzero: grant is set
+    znx_radio_grant_t grant;
+} znx_radio_report_t;
+
+_Static_assert(sizeof(znx_radio_grant_t) == 12, "znx_radio_grant_t layout");
+_Static_assert(sizeof(znx_radio_action_t) == 8, "znx_radio_action_t layout");
+_Static_assert(sizeof(znx_radio_event_t) == 20, "znx_radio_event_t layout");
+_Static_assert(sizeof(znx_radio_report_t) == 20, "znx_radio_report_t layout");
+
+// Start the radio of a VM: no claim, mode off.
+void znx_radio_init(uint32_t vm_epoch);
+
+// Claim for slot/generation. *fresh is 1 if this call created the grant, 0 for
+// a repeat by the holder.
+int32_t znx_radio_claim(uint8_t slot, uint32_t generation, uint8_t takeover,
+                        znx_radio_grant_t *out, uint8_t *fresh);
+
+// Release. grant must be live; otherwise ZNX_RADIO_E_PERM, and nothing changes.
+int32_t znx_radio_release(const znx_radio_grant_t *grant, uint32_t now,
+                          uint32_t probe, znx_radio_action_t *out);
+
+// Ask for a switch. checked and reserved are the caller's results of its target
+// checks and reservations. On ZNX_RADIO_OK, *out is the first action. On any
+// refusal nothing changed.
+int32_t znx_radio_switch(const znx_radio_grant_t *grant, uint8_t kind,
+                         uint8_t protected, uint8_t checked, uint8_t reserved,
+                         uint32_t now, uint32_t probe, znx_radio_action_t *out);
+
+// Configuration: check before disrupting, then commit once applied. disruptive
+// is nonzero when the change would interrupt ordinary users.
+int32_t znx_radio_configure_check(const znx_radio_grant_t *grant, uint8_t disruptive,
+                                  uint32_t probe);
+int32_t znx_radio_configure_commit(const znx_radio_grant_t *grant, uint8_t disruptive,
+                                   uint32_t probe);
+
+// Live check for a read the holder asks for (clients, settings).
+int32_t znx_radio_check_live(const znx_radio_grant_t *grant);
+
+// The live grant. Returns 1 and writes *out if there is one, 0 if none.
+int32_t znx_radio_holder(znx_radio_grant_t *out);
+
+// Feed one driver result. Unknown kinds give ZNX_RADIO_E_INVAL and change nothing.
+int32_t znx_radio_event(const znx_radio_event_t *ev, uint32_t now, uint32_t probe,
+                        znx_radio_action_t *out);
+
+// Time has passed.
+void znx_radio_tick(uint32_t now, uint32_t probe, znx_radio_action_t *out);
+
+// An instance stopped, for any reason: releases its claim, if it holds one.
+void znx_radio_owner_stopped(uint8_t slot, uint32_t generation, uint32_t now,
+                             uint32_t probe, znx_radio_action_t *out);
+
+// A new VM starts with vm_epoch, which must differ from the current one. Drops
+// the claim; every old grant is stale.
+void znx_radio_vm_reset(uint32_t vm_epoch, uint32_t now, uint32_t probe,
+                        znx_radio_action_t *out);
+
+// System priority: stop offline from any step. cause is a ZN_LINK_CAUSE_*.
+void znx_radio_force_stop(uint8_t cause, uint32_t now, uint32_t probe,
+                          znx_radio_action_t *out);
+
+// The report of the last finished switch, once. Returns 1 and writes *out if
+// there was one, 0 if not.
+int32_t znx_radio_take_report(znx_radio_report_t *out);
+
+// Write the owned link fields into *snapshot; the other fields stay.
+void znx_radio_fill_link(zn_link_snapshot_t *snapshot);
+
+// Take the link the station machine published, after one of its steps.
+void znx_radio_sync(uint32_t interface_epoch, uint32_t sequence, uint8_t mode,
+                    uint8_t phase, uint8_t cause);
+
+// Bit 0: new operations may start. Bit 1: the station must not retry.
+uint32_t znx_radio_flags(void);
+
+#endif // ZENIBA_NET_RADIO_RULES_H
