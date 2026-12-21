@@ -30,9 +30,14 @@
 // before the call returns. Nothing keeps a key or an SSID after a call.
 //
 // Protected access point. A protected switch starts only with a key, and a
-// key starts only a protected access point. The board checks the mode the
-// driver reports after start; if it is not protected the access point is
-// stopped and the switch fails. The board never retries with an open network.
+// key starts only a protected access point. zn_ap_start reads the driver's
+// auth back before it activates; the board then compares the mode the adapter
+// recorded. On a mismatch the access point is stopped and the switch fails.
+// The board never retries with an open network.
+//
+// Hardware presence. zn_ap_observe gates on the logical active flag, which a
+// stop clears before the driver is called. STOP_AP and CLEAR therefore take
+// presence from the result of zn_ap_stop, which reads the driver under its lock.
 
 #ifndef ZENIBA_NET_RADIO_BOARD_H
 #define ZENIBA_NET_RADIO_BOARD_H
@@ -75,6 +80,27 @@ typedef struct {
 int znr_radio_board_start(void);
 
 znr_board_stats_t znr_radio_board_stats(void);
+
+// Binding prerequisites. The runtime binding of the seams below, and any
+// change to the drivers they call, must keep these; the host test assumes them.
+//  1. Core-0 dispatch. Every port call reaches hardware only inside an adapter
+//     entry on ZRB_HW_CORE. zrb_core must report the real calling core.
+//  2. Lock order. zrb_serial_lock is the outer lock. station.c and ap.c take
+//     the CYW43 port lock inside their own calls and never hold it across one,
+//     so the serial lock is never reversed with it and never taken twice.
+//  3. DHCP start atomicity. zrb_dhcp_start returns nonzero only with no server
+//     state and no UDP PCB left behind; the board does not call zrb_dhcp_stop
+//     after a failed start.
+//  4. Saved selection bounds. zrb_saved_selection writes ssid_len 1..32 and
+//     key_len 0..64 into the declared buffers and nothing beyond them. The board
+//     rejects other lengths as NOT_FOUND.
+//  5. Refusal consumption. The board drains a join refusal by calling
+//     zn_station_observe, which consumes the one-shot refusal flag (station.h).
+//     A non-consuming station read would break that drain and must come with
+//     its own drain.
+//  6. Presence. STOP_AP and CLEAR take the AP hardware presence from the return
+//     of zn_ap_stop (ap.c ap_down: the interface bit or the netif survives). No
+//     ap.c change is needed; zn_ap_observe is not used for presence.
 
 // ---- runtime seams -----------------------------------------------------------
 // Implemented by the runtime binding (a later row) and by the host test. The

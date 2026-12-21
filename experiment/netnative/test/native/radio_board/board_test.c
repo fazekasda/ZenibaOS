@@ -40,6 +40,7 @@ static struct {
     // access point
     int ap_starts, open_starts, ap_stops, dhcp_starts, dhcp_stops;
     bool ap_driver_fail, ap_lie_open, ap_stop_sticks;
+    bool ap_hw;            // the driver's interface bit: separate from the logical active flag
     int dhcp_status;
     int clients;
     // seams
@@ -137,18 +138,22 @@ int zn_ap_start(zn_ap_t *ap, const zn_ap_config_t *cfg) {
         return ZN_AP_DRIVER;
     }
     ap->active = true;
+    F.ap_hw = true;
     ap->protected_mode = cfg->key != NULL && !F.ap_lie_open;
     ap->channel = (uint8_t)cfg->channel;
     return ZN_AP_OK;
 }
 
+// As ap.c: the logical state clears first, then the driver is asked to take the
+// hardware down. A sticky hardware bit survives, reported only by the result.
 int zn_ap_stop(zn_ap_t *ap) {
     F.ap_stops++;
+    ap->active = false;
+    ap->protected_mode = false;
     if (F.ap_stop_sticks) {
         return ZN_AP_DRIVER;
     }
-    ap->active = false;
-    ap->protected_mode = false;
+    F.ap_hw = false;
     return ZN_AP_OK;
 }
 
@@ -156,7 +161,7 @@ bool zn_ap_observe(zn_ap_t *ap, zn_link_snapshot_t *snap) {
     if (ap->active && snap != NULL) {
         snap->valid |= ZN_LINK_HAS_ADDRESS;
     }
-    return ap->active;
+    return ap->active && F.ap_hw;
 }
 
 int zn_ap_stations(zn_ap_t *ap, uint8_t *macs, int capacity) {
@@ -484,7 +489,23 @@ static void stop_ap_sticky_reboots(void) {
     off_target(&t);
     (void)switch_to(&t);
     check(F.reboots >= 1, "a sticky access point reboots the radio");
+    check(F.ap_hw, "hardware still up after a sticky stop");
     puts("ok stop_ap_sticky_reboots");
+}
+
+static void stop_ap_clean_no_reboot(void) {
+    setup();
+    znr_target_t t;
+    hotspot(&t, "badge", NULL);
+    (void)switch_to(&t);
+    check(F.ap_hw, "access point hardware up before the stop");
+    off_target(&t);
+    (void)switch_to(&t);
+    check(!F.ap_hw, "hardware down after a clean stop");
+    check(F.reboots == 0, "a clean stop does not reboot");
+    zn_link_snapshot_t s = last_published();
+    check(s.mode == ZN_LINK_MODE_OFF && s.phase == ZN_LINK_PHASE_DOWN, "radio off after a clean stop");
+    puts("ok stop_ap_clean_no_reboot");
 }
 
 static void wrong_core_no_hardware(void) {
@@ -541,6 +562,7 @@ static const struct {
     {"refused_join_drained", refused_join_drained},
     {"late_join_answer_discarded", late_join_answer_discarded},
     {"stop_ap_sticky_reboots", stop_ap_sticky_reboots},
+    {"stop_ap_clean_no_reboot", stop_ap_clean_no_reboot},
     {"wrong_core_no_hardware", wrong_core_no_hardware},
     {"configure_caps_clients", configure_caps_clients},
 };

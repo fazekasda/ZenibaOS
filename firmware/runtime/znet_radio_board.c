@@ -170,7 +170,9 @@ static void run_start_station(const znr_target_t *t) {
 // ---- access point start ----------------------------------------------------------
 
 // Starts the hotspot. Fails closed: a protected start needs its key, an open
-// start must have none, and the mode the driver reports must match the request.
+// start must have none, and the adapter's recorded mode must match the
+// request. zn_ap_start reads the driver's auth back before it activates; the
+// board compares what the adapter recorded and reads nothing else.
 static void run_start_ap(uint8_t protected_request, const znr_target_t *t) {
     bool want_protected = protected_request != 0;
     if (t == NULL || t->kind != ZNR_TARGET_HOTSPOT || want_protected != (t->has_key != 0)) {
@@ -191,7 +193,7 @@ static void run_start_ap(uint8_t protected_request, const znr_target_t *t) {
         return;
     }
     if (B.ap.protected_mode != want_protected) {
-        // The driver came up in another security mode: close it again.
+        // The adapter recorded another security mode: close it again.
         (void)zn_ap_stop(&B.ap);
         B.stats.ap_refused++;
         ap_failed(ZN_LINK_CAUSE_DRIVER, 0);
@@ -246,9 +248,13 @@ static void run_action(uint8_t kind, uint8_t protected_request, const znr_target
             zrb_dhcp_stop();
             B.dhcp_up = false;
         }
-        (void)zn_ap_stop(&B.ap);
+        // The stop result is the driver's presence after the stop, read under
+        // the driver lock (ap_down: the interface bit or the netif survives).
+        // zn_ap_observe is not used: it gates on the logical active flag, which
+        // the stop clears first.
+        int stop_rc = zn_ap_stop(&B.ap);
         ev.kind = ZNX_RADIO_EV_STOPPED;
-        ev.flag = zn_ap_observe(&B.ap, NULL) ? 0 : 1;
+        ev.flag = stop_rc == ZN_AP_OK ? 1 : 0;
         decide(&ev);
         break;
     case ZNX_RADIO_ACT_CLEAR: {
@@ -257,7 +263,9 @@ static void run_action(uint8_t kind, uint8_t protected_request, const znr_target
         zn_station_observation_t o = zn_station_observe(&B.station, &s);
         ev.kind = ZNX_RADIO_EV_CLEARED;
         ev.station = o.reading != ZN_STATION_IDLE ? 1 : 0;
-        ev.ap = zn_ap_observe(&B.ap, NULL) ? 1 : 0;
+        // A leftover access point is stopped once more (mode.rs Clear). The
+        // stop's result is the presence after it, from the same locked read.
+        ev.ap = zn_ap_stop(&B.ap) != ZN_AP_OK ? 1 : 0;
         // Leftovers: an address, route or DNS server the station still shows.
         ev.torn_address = (s.valid & ZN_LINK_HAS_ADDRESS) != 0 ? 1 : 0;
         ev.torn_route = (s.valid & ZN_LINK_HAS_GATEWAY) != 0 ? 1 : 0;

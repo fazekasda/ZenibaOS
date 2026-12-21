@@ -4412,8 +4412,8 @@ CMAKE
   };
 
   # N87: the production board ports (firmware/runtime/znet_radio_board.c) under
-  # the N86 adapter and the N84 rules, with fake driver seams: 14 scenarios and
-  # four planted mutants of the board port. Host only; the port is not linked
+  # the N86 adapter and the N84 rules, with fake driver seams: 15 scenarios and
+  # five planted mutants of the board port. Host only; the port is not linked
   # into any image yet.
   radioBoardTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-radio-board-tests";
@@ -4444,8 +4444,8 @@ CMAKE
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'radio board port host tests: ok' test-log
-      grep -qx 'ok   all 14 scenarios pass against the production board port' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 4
+      grep -qx 'ok   all 15 scenarios pass against the production board port' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 5
       mkdir "$out"
       cp test-log "$out/"
     '';
