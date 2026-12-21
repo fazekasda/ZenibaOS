@@ -183,8 +183,9 @@ uint32_t zrb_now_ms(void) {
     return to_ms_since_boot(get_absolute_time());
 }
 
-// A new VM gets the next epoch. Zero is never handed out, and the counter
-// never repeats within one boot.
+// A new VM gets the next epoch. The counter counts up to 0xFFFFFFFF and then
+// wraps to 1, so zero is never handed out. An epoch value repeats only after
+// 2^32 VMs within one boot.
 uint32_t zrb_vm_epoch(void) {
     if (++R.epoch == 0) {
         ++R.epoch;

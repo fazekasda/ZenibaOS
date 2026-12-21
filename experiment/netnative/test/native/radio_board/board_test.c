@@ -38,6 +38,8 @@ static struct {
     int station_runs, join_calls, last_action;
     char joined_ssid[40], joined_key[80];
     bool power_on, power_fail;
+    bool ready;            // zrb_ready: the runtime is initialised
+    int station_inits, ap_inits; // calls to the adapter inits, for the start refusal
     // access point
     int ap_starts, open_starts, ap_stops, dhcp_starts, dhcp_stops;
     bool ap_driver_fail, ap_lie_open, ap_stop_sticks;
@@ -64,6 +66,7 @@ static void check(bool ok, const char *what) {
 // Station adapter (firmware/net/station.h).
 void zn_station_init(zn_station_t *st, cyw43_t *cyw) {
     (void)cyw;
+    F.station_inits++;
     memset(st, 0, sizeof *st);
 }
 
@@ -148,6 +151,7 @@ int zn_station_set_power_save(zn_station_t *st, bool on) {
 // Access point adapter (firmware/net/ap.h).
 void zn_ap_init(zn_ap_t *ap, cyw43_t *cyw) {
     (void)cyw;
+    F.ap_inits++;
     memset(ap, 0, sizeof *ap);
 }
 
@@ -227,7 +231,7 @@ void znx_xfer_interrupt(uint32_t *ended) {
 void zrb_serial_lock(void) {}
 void zrb_serial_unlock(void) {}
 bool zrb_ready(void) {
-    return true;
+    return F.ready;
 }
 uint32_t zrb_core(void) {
     return F.core;
@@ -280,6 +284,7 @@ static znr_grant_t grant;
 
 static void setup(void) {
     memset(&F, 0, sizeof F);
+    F.ready = true;
     F.now = 1000;
     F.probe = ZNX_RADIO_PROBE_SAVED;
     F.has_saved = true;
@@ -585,10 +590,25 @@ static void publish_keeps_renumber_signal(void) {
     puts("ok publish_keeps_renumber_signal");
 }
 
+static void board_start_refused_before_init(void) {
+    memset(&F, 0, sizeof F);
+    F.now = 1000;
+    F.ready = false; // the runtime is not initialised
+    check(znr_radio_board_start() == ZNR_E_INVAL, "start refused before init");
+    check(F.station_inits == 0 && F.ap_inits == 0, "no station or AP adapter is initialised");
+    check(znr_radio_service_table() == NULL, "no service table is registered");
+    F.ready = true;
+    check(znr_radio_board_start() == ZNR_OK, "start succeeds once the runtime is ready");
+    check(F.station_inits == 1 && F.ap_inits == 1, "the adapters initialise once, on the ready start");
+    check(znr_radio_service_table() != NULL, "the service table is registered after the ready start");
+    puts("ok board_start_refused_before_init");
+}
+
 static const struct {
     const char *name;
     void (*fn)(void);
 } scenarios[] = {
+    {"board_start_refused_before_init", board_start_refused_before_init},
     {"open_hotspot", open_hotspot},
     {"protected_hotspot", protected_hotspot},
     {"protected_fail_closed", protected_fail_closed},
