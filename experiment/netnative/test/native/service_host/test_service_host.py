@@ -164,6 +164,46 @@ check(rt[2] == 0 and rt[5] == 0, "no live TCP or transfer before shutdown")
 check(rt[3] == 0, "no lwIP lock violation")
 check(rt[4] == 0, "no dropped wire frame")
 
+# Station scan through the production scan adapter (scan_read). The station
+# is connected with its DHCP address, so the link status is TCP/IP UP, not
+# the join-only status the driver keeps reporting. A scan is accepted here;
+# the old wiring refused it as joining.
+import zeniba_wifiscan as ws  # noqa: E402
+
+scanner = ws.Scanner()
+check(scanner.start() is True, "Scanner.start is accepted with the station up on DHCP")
+check(scanner.poll() == "scanning", "the accepted scan is running in the station adapter")
+scanner.cancel()
+
+# Negative cases for the same adapter: a scan is refused as joining unless
+# the link is up with a fresh address. Driver JOIN; an up link whose address
+# was kept through a rejoin while DHCP is stopped and not bound (stale); an up
+# link with no address (NOIP). The fault controls do not advance the clock, so
+# the service does not react between them and the scan calls.
+for mode, what in ((1, "driver join"), (2, "stale address, DHCP not bound"), (3, "up with no address")):
+    n.link_fault(mode)
+    refused = ws.Scanner()
+    check(refused.start() is False and refused.reason == "joining",
+          "Scanner refuses joining with " + what)
+
+# Restore the link and DHCP, then wait for a bound lease again: the scan is
+# accepted once the address is fresh.
+n.link_fault(0)
+for _ in range(100):
+    n.advance(100)
+    svc.poll()
+    snap = n.published()
+    if svc.link == LINK_UP and snap is not None and snap[13] == PHASE_UP and (snap[2] & HAS_ADDRESS):
+        break
+check(svc.link == LINK_UP, "link is up with a bound lease after the faults")
+# The cancelled scan's table drains before a new one is free: refused as
+# busy for about 32 s after the cancel, as the scan service documents.
+n.advance(35000)
+svc.poll()
+restored = ws.Scanner()
+check(restored.start() is True, "Scanner.start is accepted again once the lease is bound")
+restored.cancel()
+
 # Clean shutdown through the production service.
 svc.shutdown()
 check(n.running() is False, "Service.shutdown stopped the service")
