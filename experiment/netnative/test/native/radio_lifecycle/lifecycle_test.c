@@ -76,15 +76,19 @@ static void *claim_from_core1(void *arg) {
     return NULL;
 }
 
-// Starts a core 1 claim and returns once core 0 can see it posted.
-static pthread_t post_claim(struct caller *c) {
+// Starts a core 1 claim and returns once core 0 has seen at least `want` posts.
+static pthread_t post_claim_n(struct caller *c, uint32_t want) {
     pthread_t t;
     CHECK(pthread_create(&t, NULL, claim_from_core1, c) == 0);
-    while (znr_radio_dispatch_stats().posted == 0) {
+    while (znr_radio_dispatch_stats().posted < want) {
         struct timespec ts = {0, 100000};
         nanosleep(&ts, NULL);
     }
     return t;
+}
+
+static pthread_t post_claim(struct caller *c) {
+    return post_claim_n(c, 1);
 }
 
 static void boot_ok(void) {
@@ -231,7 +235,6 @@ static void quiesce_drops_posted(void) {
     pthread_join(t, NULL);
     CHECK(c.rc == ZNR_E_BUSY);
     EXPECT_LOG("force:1", "bind:null");
-    CHECK(znr_lifecycle_stats().dropped == 1);
     CHECK(znr_radio_dispatch_stats().dropped == 1);
     CHECK(znr_radio_dispatch_stats().served == 0);
     puts("ok   quiesce drops a call core 1 posted: it never runs and the caller gets BUSY");
@@ -343,6 +346,182 @@ static void unbound_settings_fail_closed(void) {
 
 // ---- the scenario table ------------------------------------------------------------------
 
+// ---- partial boot, asynchronous teardown and racing posts ------------------------------
+
+// Posts one claim from core 1 and returns its answer. Used to check admission.
+static int call_from_core1(void) {
+    struct caller c = {0};
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, claim_from_core1, &c) == 0);
+    pthread_join(t, NULL); // a refused post returns at once; no wait for a post count
+    return c.rc;
+}
+
+static void partial_boot_no_service(void) {
+    fk_reset();
+    fk_board_rc = ZNR_E_INVAL; // the board start fails before the service initialises
+    CHECK(znr_lifecycle_boot() == ZNR_E_INVAL);
+    clear_log();
+    // Nothing is up to drive and the table is unbound, so quiet cannot be shown.
+    CHECK(znr_lifecycle_quiesce(NULL, 0, 1) == false);
+    EXPECT_LOG("bind:null");
+    CHECK(znr_lifecycle_stats().quiesce_incomplete == 1);
+    CHECK(!znr_lifecycle_bound());
+    // Admission stayed closed: a call from core 1 is refused without a post.
+    CHECK(call_from_core1() == ZNR_E_BUSY);
+    CHECK(znr_radio_dispatch_stats().posted == 0);
+    // A failed teardown is not a stop: a second boot is refused.
+    CHECK(znr_lifecycle_boot() == ZNR_E_INVAL);
+    puts("ok   partial boot without a service: quiesce does not report quiet, admission closed");
+}
+
+static void partial_boot_service_up_drives(void) {
+    fk_reset();
+    fk_board_rc = ZNR_E_INVAL;  // the start failed after the service initialised
+    fk_board_up_on_fail = 1;
+    fk_quiet_pending = 3;       // the service still has actions in flight
+    CHECK(znr_lifecycle_boot() == ZNR_E_INVAL);
+    clear_log();
+    // The unbound table does not count as stopped: the teardown drives the service.
+    const znr_lifecycle_owner_t owners[] = {{1, 5}};
+    CHECK(znr_lifecycle_quiesce(owners, 1, 3) == true);
+    EXPECT_LOG("owner:1:5", "force:3", "bind:null");
+    CHECK(fk_steps == 3);
+    CHECK(znr_lifecycle_stats().quiet_steps == 3);
+    CHECK(znr_lifecycle_stats().quiesces == 1);
+    CHECK(znr_lifecycle_boot() == ZNR_E_INVAL);
+    puts("ok   partial boot with a live service: quiesce drives it to quiet before it reports");
+}
+
+static void async_completion(void) {
+    fk_reset();
+    boot_ok();
+    fk_quiet_pending = 5; // the stop completes asynchronously, on the fifth step
+    CHECK(znr_lifecycle_quiesce(NULL, 0, 1) == true);
+    EXPECT_LOG("force:1", "bind:null");
+    CHECK(fk_steps == 5);
+    CHECK(znr_lifecycle_stats().quiet_steps == 5);
+    CHECK(znr_lifecycle_stats().quiet_timeouts == 0);
+    puts("ok   asynchronous completion: quiesce waits for quiet, then reports it");
+}
+
+static void async_timeout_fails_closed(void) {
+    fk_reset();
+    boot_ok();
+    fk_never_quiet = 1; // a stuck action never completes
+    CHECK(znr_lifecycle_quiesce(NULL, 0, 1) == false);
+    EXPECT_LOG("force:1", "bind:null");
+    // Bounded: 2000 ms at 10 ms a step is exactly 200 steps.
+    CHECK(fk_steps == 200);
+    CHECK(znr_lifecycle_stats().quiet_timeouts == 1);
+    CHECK(znr_lifecycle_stats().quiesce_incomplete == 1);
+    CHECK(!znr_lifecycle_bound());
+    // Another attempt drives it again, and is bounded again.
+    CHECK(znr_lifecycle_quiesce(NULL, 0, 1) == false);
+    CHECK(fk_steps == 400);
+    CHECK(znr_lifecycle_stats().quiesce_incomplete == 2);
+    CHECK(znr_lifecycle_boot() == ZNR_E_INVAL);
+    puts("ok   asynchronous timeout: the wait is bounded, and an incomplete stop fails closed");
+}
+
+static void quiesce_retry_after_incomplete(void) {
+    fk_reset();
+    boot_ok();
+    fk_never_quiet = 1;
+    CHECK(znr_lifecycle_quiesce(NULL, 0, 1) == false);
+    fk_never_quiet = 0; // the stuck action ends
+    clear_log();
+    CHECK(znr_lifecycle_quiesce(NULL, 0, 1) == true);
+    EXPECT_LOG("force:1", "bind:null");
+    CHECK(znr_lifecycle_stats().quiesces == 1);
+    CHECK(znr_lifecycle_boot() == ZNR_E_INVAL);
+    puts("ok   a retried teardown reports quiet once the service does, and stays stopped");
+}
+
+struct loop {
+    int stop;
+    int ok;
+    int busy;
+};
+
+// Posts claims from core 1 until told to stop. Nothing on core 0 serves them, so
+// every call ends BUSY: dropped at the close, or refused after it.
+static void *claim_loop(void *arg) {
+    struct loop *l = arg;
+    fk_set_core(1);
+    while (!__atomic_load_n(&l->stop, __ATOMIC_ACQUIRE)) {
+        znr_grant_t g;
+        int fresh = 0;
+        int rc = znr_radio_dispatch_table()->claim(NULL, 1, 1, 0, &g, &fresh);
+        if (rc == ZNR_OK) {
+            l->ok++;
+        } else {
+            l->busy++;
+        }
+    }
+    return NULL;
+}
+
+static void racing_posts_after_close(void) {
+    // Fifty rounds: a core 1 caller posts in a loop while core 0 closes admission
+    // at a different point each round. After the close no post is admitted, and
+    // nothing is served.
+    for (int round = 0; round < 50; round++) {
+        struct loop l = {0, 0, 0};
+        pthread_t t;
+        CHECK(pthread_create(&t, NULL, claim_loop, &l) == 0);
+        struct timespec before = {0, 20000L * (round % 5)};
+        nanosleep(&before, NULL);
+        CHECK(znr_radio_dispatch_close());
+        uint32_t posted_at_close = znr_radio_dispatch_stats().posted;
+        struct timespec after = {0, 2000000L};
+        nanosleep(&after, NULL);
+        __atomic_store_n(&l.stop, 1, __ATOMIC_RELEASE);
+        pthread_join(t, NULL);
+        CHECK(znr_radio_dispatch_stats().posted == posted_at_close);
+        CHECK(znr_radio_dispatch_stats().served == 0);
+        CHECK(l.ok == 0);
+        CHECK(l.busy > 0);
+        CHECK(znr_radio_dispatch_wait_idle(1000));
+        CHECK(znr_radio_dispatch_reopen());
+    }
+    CHECK(fk_log_count() == 0);
+    puts("ok   fifty racing rounds: a post racing the close is dropped or refused, never admitted");
+}
+
+static void vm_reset_racing_post(void) {
+    fk_reset();
+    boot_ok();
+    struct caller c = {0};
+    pthread_t t = post_claim(&c);
+    CHECK(znr_lifecycle_vm_reset() == true);
+    pthread_join(t, NULL);
+    CHECK(c.rc == ZNR_E_BUSY);
+    EXPECT_LOG("reset");
+    CHECK(znr_radio_dispatch_stats().dropped == 1);
+    // Admission reopened after the reset: a new call from core 1 is served on core 0.
+    struct caller d = {0};
+    pthread_t u = post_claim_n(&d, 2);
+    znr_lifecycle_poll();
+    pthread_join(u, NULL);
+    CHECK(d.rc == ZNR_OK);
+    CHECK(znr_radio_dispatch_stats().served == 1);
+    EXPECT_LOG("reset", "claim");
+    puts("ok   a reset drops a racing post, waits for callers to leave, and reopens admission");
+}
+
+static void vm_reset_partial_boot(void) {
+    fk_reset();
+    fk_board_rc = ZNR_E_INVAL;
+    CHECK(znr_lifecycle_boot() == ZNR_E_INVAL);
+    clear_log();
+    // Unbound is not reset: after a partial boot the service state is unknown.
+    CHECK(znr_lifecycle_vm_reset() == false);
+    EXPECT_LOG("bind:null");
+    CHECK(znr_lifecycle_stats().vm_reset_incomplete == 1);
+    puts("ok   a soft reset after a partial boot fails closed: unbound is not quiet");
+}
+
 struct scenario {
     const char *name;
     void (*run)(void);
@@ -366,6 +545,14 @@ static const struct scenario scenarios[] = {
     {"saved_changed_forgets", saved_changed_forgets},
     {"settings_busy_bits", settings_busy_bits},
     {"unbound_settings_fail_closed", unbound_settings_fail_closed},
+    {"partial_boot_no_service", partial_boot_no_service},
+    {"partial_boot_service_up_drives", partial_boot_service_up_drives},
+    {"async_completion", async_completion},
+    {"async_timeout_fails_closed", async_timeout_fails_closed},
+    {"quiesce_retry_after_incomplete", quiesce_retry_after_incomplete},
+    {"racing_posts_after_close", racing_posts_after_close},
+    {"vm_reset_racing_post", vm_reset_racing_post},
+    {"vm_reset_partial_boot", vm_reset_partial_boot},
 };
 
 int main(int argc, char **argv) {

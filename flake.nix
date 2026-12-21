@@ -372,8 +372,9 @@
           # does not link them yet.
           netnative-radio-runtime-tests = netnative.radioRuntimeTests;
           # Task N89. The production radio lifecycle over the N88 runtime and dispatch:
-          # 17 scenarios with a real core 1 thread, the Settings hook compile check with
-          # the gate off and on, and eight planted mutants, host only. Gated: not linked
+          # 25 scenarios with real core 1 threads (posts racing the close, asynchronous
+          # quiet, partial boot), the Settings hook compile check with
+          # the gate off and on, and nine planted mutants, host only. Gated: not linked
           # into any image.
           netnative-radio-lifecycle-tests = netnative.radioLifecycleTests;
           # Task N23. The resolver over the pinned lwIP DNS client with the

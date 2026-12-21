@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Shared fakes of the N89 host test: the clock and core of the calling thread,
-// the board start, the service table, the Settings reads and an event log of the
-// calls that reach the service. fakes.c defines them.
+// the board start, the service table with its asynchronous quiet state, the
+// Settings reads and an event log of the calls that reach the service. fakes.c
+// defines them.
 
 #ifndef RADIO_LIFECYCLE_TEST_FAKES_H
 #define RADIO_LIFECYCLE_TEST_FAKES_H
@@ -15,10 +16,15 @@
 #define FK_LOG_LEN 48
 
 // Controls, set by a scenario.
-extern int fk_claims_fail;   // the runtime's spin lock claim fails
-extern int fk_board_rc;      // what znr_radio_board_start returns
-extern uint32_t fk_trial;    // znx_wifi_trial result (0 none, else a trial)
-extern int fk_writing;       // zpv_writing result
+extern int fk_claims_fail;      // the runtime's spin lock claim fails
+extern int fk_board_rc;         // what znr_radio_board_start returns
+extern int fk_board_up_on_fail; // a failing board start still left the service initialised
+extern uint32_t fk_trial;       // znx_wifi_trial result (0 none, else a trial)
+extern int fk_writing;          // zpv_writing result
+extern int fk_quiet_pending;    // service steps still needed before it reports quiet
+extern int fk_never_quiet;      // the service never reports quiet (a stuck action)
+extern int fk_steps;            // service steps run (counted, not logged)
+extern uint64_t fk_step_ms;     // clock advance per service step, in ms
 
 void fk_set_core(unsigned core);          // the calling thread's core
 void fk_now(uint64_t ms);                 // the monotonic clock, in ms

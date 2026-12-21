@@ -27,6 +27,12 @@ int fk_claims_fail;
 int fk_board_rc;
 uint32_t fk_trial;
 int fk_writing;
+int fk_board_up_on_fail;
+int fk_quiet_pending;
+int fk_never_quiet;
+int fk_steps;
+uint64_t fk_step_ms = 10;
+static int service_up;
 
 static _Thread_local unsigned tl_core;
 static uint64_t now_ms;
@@ -63,6 +69,12 @@ void fk_reset(void) {
     fk_board_rc = 0;
     fk_trial = 0;
     fk_writing = 0;
+    fk_board_up_on_fail = 0;
+    fk_quiet_pending = 0;
+    fk_never_quiet = 0;
+    fk_steps = 0;
+    fk_step_ms = 10;
+    service_up = 0;
 }
 
 void fk_clear_log(void) {
@@ -185,6 +197,11 @@ int zpv_writing(void) {
 // Records whether the runtime was initialised when the board started.
 int znr_radio_board_start(void) {
     event(zrb_ready() ? "board_start:ready" : "board_start:unready");
+    // A successful start initialises the service. A failing start initialises it
+    // only when the scenario says the failure came after the service init.
+    if (fk_board_rc == 0 || fk_board_up_on_fail) {
+        service_up = 1;
+    }
     return fk_board_rc;
 }
 
@@ -280,7 +297,22 @@ static const znr_service_t service = {
 };
 
 const znr_service_t *znr_radio_service_table(void) {
-    return &service;
+    return service_up ? &service : NULL;
+}
+
+// Quiet is shown when no action is pending: the scenario sets how many steps the
+// service needs (an asynchronous completion), or that it never gets there.
+bool znr_radio_service_quiet(void) {
+    return service_up && fk_quiet_pending == 0 && !fk_never_quiet;
+}
+
+// One core 0 service step: the clock advances, and one pending action completes.
+void znr_radio_service_step(void) {
+    fk_steps++;
+    now_ms += fk_step_ms;
+    if (fk_quiet_pending > 0) {
+        fk_quiet_pending--;
+    }
 }
 
 

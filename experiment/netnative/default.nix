@@ -4496,8 +4496,8 @@ CMAKE
 
   # N89: the production radio lifecycle (firmware/runtime/znet_radio_lifecycle.c)
   # over the N88 runtime and dispatch, with fake board, service, Settings and
-  # clock: 17 scenarios with a real core 1 thread, the Settings hook compile check
-  # with the gate off and on, and eight planted mutants. Gated: no image links it.
+  # clock: 25 scenarios with a real core 1 thread, the Settings hook compile check
+  # with the gate off and on, and nine planted mutants. Gated: no image links it.
   radioLifecycleTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-radio-lifecycle-tests";
     src = fs.toSource {
@@ -4528,9 +4528,9 @@ CMAKE
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'radio lifecycle host tests: ok' test-log
-      grep -qx 'ok   all 17 lifecycle scenarios pass' test-log
+      grep -qx 'ok   all 25 lifecycle scenarios pass' test-log
       grep -qx 'ok   the Settings hooks compile with the gate off and on' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 8
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 9
       mkdir "$out"
       cp test-log "$out/"
     '';

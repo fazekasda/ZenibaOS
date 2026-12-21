@@ -23,6 +23,9 @@ scenarios=(
   poll_serves_core1_on_core0 poll_off_core0_noop poll_gap quiesce_order quiesce_drops_posted
   quiesce_off_core0_refused quiesce_before_boot vm_reset_core0 saved_record_sync
   saved_changed_forgets settings_busy_bits unbound_settings_fail_closed
+  partial_boot_no_service partial_boot_service_up_drives async_completion
+  async_timeout_fails_closed quiesce_retry_after_incomplete racing_posts_after_close
+  vm_reset_racing_post vm_reset_partial_boot
 )
 
 # Each mutant: a label and a perl substitution on znet_radio_lifecycle.c.
@@ -30,21 +33,23 @@ mutant_label=(
   'board_start_after_bind'
   'failed_init_keeps_table'
   'quiesce_force_before_owners'
-  'quiesce_keeps_posted_call'
+  'quiesce_admission_open'
   'refused_record_keeps_old'
   'writing_bit_dropped'
   'quiesce_stays_bound'
-  'second_boot_unbinds'
+  'quiet_not_driven'
+  'partial_boot_trusts_unbound'
 )
 mutant_edit=(
-  's/(    znr_radio_runtime_bind_settings\(znr_lifecycle_settings_busy\);\n)(    int rc = znr_radio_board_start\(\);\n)/$1    znr_bind(znr_radio_dispatch_table(), NULL);\n$2/'
+  's/(    znr_radio_runtime_bind_settings\(znr_lifecycle_settings_busy\);\n    L\.board_called = true;\n)(    int rc = znr_radio_board_start\(\);\n)/$1    znr_bind(znr_radio_dispatch_table(), NULL);\n$2/'
   's/    znr_bind\(NULL, NULL\); \/\/ fail closed: whatever was bound before is removed/    (void)0;/'
   's/(    for \(size_t i = 0; i < n; i\+\+\) \{\n        s->owner_stopped\(NULL, owners\[i\]\.slot, owners\[i\]\.generation\);\n    \}\n)(    s->force_stop\(NULL, cause\);\n)/$2$1/'
-  's/(never run from here on\.\n    if \()znr_radio_dispatch_drop\(\)\)/$1 0)/'
+  's/    if \(!znr_radio_dispatch_close\(\)\) \{\n        return fail_teardown\(\);\n    \}\n    if \(!L\.board_called\) \{/    if (0) {\n        return fail_teardown();\n    }\n    if (!L.board_called) {/'
   's/    \/\/ A refused record must not leave the previous selection behind\.\n    znr_radio_runtime_forget_selection\(\);/    (void)0;/'
   's/    if \(zpv_writing\(\) != 0\) \{/    if (0) {/'
-  's/    znr_bind\(NULL, NULL\);\n    L\.bound = false;/    L.bound = false;/'
-  's/if \(zrb_core\(\) != ZRB_HW_CORE \|\| L\.bound \|\| L\.stopped\) \{/if (zrb_core() != ZRB_HW_CORE || L.stopped) {/'
+  's/    znr_bind\(NULL, NULL\);\n    L\.bound = false;\n    L\.stopped = true;/    L.bound = false;\n    L.stopped = true;/'
+  's/    if \(!drive_to_quiet\(\)\) \{/    if (!true) {/'
+  's/        return fail_teardown\(\);\n    \}\n    for \(size_t i = 0; i < n; i\+\+\) \{/        znr_bind(NULL, NULL);\n        L.bound = false;\n        return true;\n    }\n    for (size_t i = 0; i < n; i++) {/'
 )
 
 # The tree is the directories the test reads, laid out as in the repository.

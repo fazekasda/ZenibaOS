@@ -28,6 +28,7 @@ enum {
     ST_POSTED, // core 1 wrote a call and waits
     ST_TAKEN,  // core 0 is running it
     ST_DONE,   // core 0 wrote the answer
+    ST_CLOSED, // core 0 closed admission: no post is admitted until reopened
 };
 
 // One call and its answer. Arguments are written by core 1 before POSTED;
@@ -52,6 +53,7 @@ typedef struct {
 
 static struct {
     volatile uint32_t state;
+    uint32_t inflight;  // core 1 callers inside post (entry to exit); atomic
     uint32_t next_seq;  // core 1, while it owns the mailbox
     uint32_t reply_seq; // core 0: the sequence number of the answer in call
     zrd_call_t call;
@@ -84,7 +86,20 @@ static const znr_service_t *live_table(void) {
     return zrb_ready() ? znr_radio_service_table() : NULL;
 }
 
+static int post_admitted(zrd_call_t *c);
+
+// Admission. The only transition into POSTED is a compare-and-swap from IDLE, so
+// a close that moved the mailbox to CLOSED (znr_radio_dispatch_close) is final for
+// every post that has not yet published its call. A post that loads anything but
+// IDLE writes nothing into the mailbox.
 static int post(zrd_call_t *c) {
+    __atomic_add_fetch(&M.inflight, 1, __ATOMIC_SEQ_CST);
+    int status = post_admitted(c);
+    __atomic_sub_fetch(&M.inflight, 1, __ATOMIC_SEQ_CST);
+    return status;
+}
+
+static int post_admitted(zrd_call_t *c) {
     if (__atomic_load_n(&M.state, __ATOMIC_ACQUIRE) != ST_IDLE) {
         M.stats.busy++;
         return ZNR_E_BUSY;
@@ -94,8 +109,14 @@ static int post(zrd_call_t *c) {
     }
     c->seq = M.next_seq;
     M.call = *c;
+    uint32_t idle = ST_IDLE;
+    if (!__atomic_compare_exchange_n(&M.state, &idle, ST_POSTED, false, __ATOMIC_ACQ_REL,
+            __ATOMIC_ACQUIRE)) {
+        M.stats.busy++; // closed between the load and the swap
+        wipe(&M.call.target, sizeof M.call.target);
+        return ZNR_E_BUSY;
+    }
     M.stats.posted++;
-    __atomic_store_n(&M.state, ST_POSTED, __ATOMIC_RELEASE);
 
     uint32_t deadline = zrb_now_ms() + ZRD_WAIT_MS;
     bool answered = false;
@@ -105,8 +126,8 @@ static int post(zrd_call_t *c) {
             answered = true;
             break;
         }
-        if (st == ST_IDLE) {
-            break; // core 0 dropped the call before it ran
+        if (st == ST_IDLE || st == ST_CLOSED) {
+            break; // core 0 dropped the call, or closed admission, before it ran
         }
         if (st == ST_POSTED && time_reached(zrb_now_ms(), deadline)) {
             uint32_t expected = ST_POSTED;
@@ -131,9 +152,12 @@ static int post(zrd_call_t *c) {
         } else {
             M.stats.stale++;
         }
+        // Release DONE only. If core 0 closed admission meanwhile, CLOSED stays.
+        uint32_t done = ST_DONE;
+        __atomic_compare_exchange_n(&M.state, &done, ST_IDLE, false, __ATOMIC_ACQ_REL,
+            __ATOMIC_ACQUIRE);
     }
     wipe(&M.call.target, sizeof M.call.target);
-    __atomic_store_n(&M.state, ST_IDLE, __ATOMIC_RELEASE);
     return status;
 }
 
@@ -422,6 +446,59 @@ bool znr_radio_dispatch_drop(void) {
     M.stats.dropped++;
     wipe(&M.call.target, sizeof M.call.target);
     return true;
+}
+
+// Closes admission, then drops a posted call. Order matters: the state moves to
+// CLOSED first, so a post racing this call either was admitted before (and is
+// dropped here) or is refused. Core 0 only. Returns false only if the mailbox was
+// TAKEN, which core 0 cannot observe outside serve(); the caller then fails closed.
+bool znr_radio_dispatch_close(void) {
+    for (;;) {
+        uint32_t st = __atomic_load_n(&M.state, __ATOMIC_ACQUIRE);
+        if (st == ST_CLOSED) {
+            return true;
+        }
+        if (st == ST_TAKEN) {
+            return false;
+        }
+        uint32_t expected = st;
+        if (__atomic_compare_exchange_n(&M.state, &expected, ST_CLOSED, false, __ATOMIC_ACQ_REL,
+                __ATOMIC_ACQUIRE)) {
+            if (st == ST_POSTED) {
+                M.stats.dropped++;
+                wipe(&M.call.target, sizeof M.call.target);
+            }
+            return true;
+        }
+    }
+}
+
+// Waits, at most wait_ms on core 0's clock, until no core 1 caller is inside
+// post. Core 0 does not wait for a call to be answered: a caller inside post after
+// a close leaves at once. False: a caller is still inside (a contract breach or
+// too slow), and the caller must keep admission closed.
+bool znr_radio_dispatch_wait_idle(uint32_t wait_ms) {
+    uint32_t deadline = zrb_now_ms() + wait_ms;
+    for (;;) {
+        if (__atomic_load_n(&M.inflight, __ATOMIC_SEQ_CST) == 0) {
+            return true;
+        }
+        if (time_reached(zrb_now_ms(), deadline)) {
+            return false;
+        }
+        ZRD_RELAX();
+    }
+}
+
+// Reopens admission. Refused, and nothing changes, while a core 1 caller is
+// inside post or the mailbox is not closed. Core 0 only, after a reset.
+bool znr_radio_dispatch_reopen(void) {
+    if (__atomic_load_n(&M.inflight, __ATOMIC_SEQ_CST) != 0) {
+        return false;
+    }
+    uint32_t expected = ST_CLOSED;
+    return __atomic_compare_exchange_n(&M.state, &expected, ST_IDLE, false, __ATOMIC_ACQ_REL,
+        __ATOMIC_ACQUIRE);
 }
 
 znr_dispatch_stats_t znr_radio_dispatch_stats(void) {

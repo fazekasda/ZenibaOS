@@ -25,19 +25,24 @@
 // serves at most one posted guest call (znr_radio_dispatch_poll). It does nothing
 // before a successful boot or after quiesce.
 //
-// Void lifecycle calls. Owner stop, force stop and VM reset must not depend on the
-// one shared mailbox: a call posted by core 1 may be refused while the mailbox is
-// busy, and its answer never comes back. So these run from core 0 directly on the
-// service table, and never through the dispatch table:
+// Admission and void calls. The mailbox is closed first, by
+// znr_radio_dispatch_close(), so a core 1 post racing the teardown is refused or
+// dropped and nothing posted afterwards is taken. The owner stops, force stop and
+// reset then run from core 0 directly on the service table, never through the
+// dispatch table:
 //   - znr_lifecycle_quiesce(owners, n, cause) is shutdown, Sleep and USB handoff.
-//     It drops a call core 1 has posted but core 0 has not taken, calls owner
-//     stop for each listed instance, then force stop, and then unbinds the table.
-//     It returns true only when all of that ran on core 0. The table stays
-//     unbound until the next power cycle, so no guest reaches the radio after it.
-//     Off core 0 it returns false and runs nothing: the caller must treat the
-//     teardown as not done and must not power down the radio on that evidence.
-//   - znr_lifecycle_vm_reset() is a soft reset. It drops a posted call and
-//     resets the service (new epoch) when the table is bound.
+//     It closes admission, runs the owner stops and the force stop, then runs
+//     znr_radio_service_step() until znr_radio_service_quiet() holds, for at most
+//     ZNR_LIFECYCLE_QUIET_MS on core 0's clock. True only when quiet was shown; then
+//     the table is unbound for the power cycle. False when it was not shown (the
+//     service never initialised, the wait ran out, or it was called off core 0):
+//     the table is unbound, admission stays closed, and the caller must reboot
+//     rather than power down on that result. Before any board start, quiesce
+//     reopens admission and returns true: no hardware was touched.
+//   - znr_lifecycle_vm_reset() is a soft reset. It closes admission, waits at most
+//     ZNR_LIFECYCLE_IDLE_MS for core 1 callers to leave the mailbox, resets the
+//     service, then reopens admission. A caller that does not leave fails the reset
+//     closed. After a partial boot it fails closed too: unbound is not quiet.
 //
 // Settings busy source. znr_lifecycle_settings_busy() is what the runtime calls
 // inside an adapter entry (zrb_busy_probe). It reads the Settings trial
@@ -63,11 +68,15 @@
 //     refuses after a selection change, until the network is saved again.
 //  2. Join with save. The record is forgotten before the outcome is known. Needed:
 //     store the record only when the trial reports the network as saved.
-//  3. Settings start while a radio switch runs. The radio reads the Settings
-//     trial and transaction bits and refuses; the reverse direction is not
-//     covered. The Settings join path does not yet read the radio's switch state
-//     (a znr_lifecycle_radio_busy() seam is not written), so the station could be
-//     driven by both at once. This is the open station coordination item.
+//  3. Settings double drive and transaction. The radio reads the Settings trial
+//     and transaction bits (znx_wifi_trial, zpv_writing) and refuses; the reverse
+//     direction is not covered. The Settings join and select paths do not read the
+//     radio's switch state (a znr_lifecycle_radio_busy() seam is not written), so a
+//     Settings join can start while a radio switch runs and both can drive the
+//     station. Needed: a radio-busy read on the Settings side, taken before the
+//     Settings station call, and a transaction that holds the Settings write open
+//     across the saved-record hook. Until both exist, the station coordination is
+//     open and this gate must stay at 0 in every image.
 //  4. Probe timing. zpv_writing() and znx_wifi_trial() are read once per adapter
 //     entry. A Settings write that starts just after the read is not seen by that
 //     entry. The radio refuses only what it sees at entry.
@@ -84,8 +93,13 @@
 //  7. Hardware bounds. The post-TAKEN wait and the core 0 poll cadence need
 //     measurements on the badge (runtime acceptance items 2 and 3). The host
 //     test shows ordering and refusals only.
-//  8. The DHCP owner guard, the image audit (runtime acceptance item 1), the
-//     budgets (item 6), the managed socket and the portal are separate rows.
+//  8. DHCP. The stock DHCP server must not run while the radio owns the AP: the
+//     build needs CYW43_NETUTILS' stock start off and ZRB_STOCK_AP_DHCP_OFF set,
+//     and the image audit must show nothing listens on port 67 in the radio's
+//     mode (runtime acceptance item 1). The DHCP owner guard in
+//     znet_radio_runtime.h is host-tested only. Until the audit passes on the
+//     image, DHCP ownership is not established and the gate stays at 0.
+//  9. The budgets (item 6), the managed socket and the portal are separate rows.
 //
 // Not changed here. The station snapshot (zn_station_snapshot) and the board's
 // refusal and renumber handling are the N88 board's; this file does not observe
@@ -115,11 +129,14 @@ typedef struct {
     uint32_t polls;            // core 0 polls that ran
     uint32_t poll_wrong_core;  // polls off core 0: nothing ran
     uint32_t max_poll_gap_ms;  // longest gap between two core 0 polls, once bound
-    uint32_t quiesces;         // quiesce calls that ran on core 0 and unbound
+    uint32_t quiesces;         // teardowns that proved quiet and unbound
     uint32_t quiesce_refused;  // quiesce calls off core 0: nothing ran
-    uint32_t dropped;          // posted calls dropped by a quiesce or reset
-    uint32_t vm_resets;        // VM resets that ran on core 0
+    uint32_t quiesce_incomplete; // teardowns that could not prove quiet (fail closed)
+    uint32_t quiet_steps;      // service steps a teardown ran while it waited for quiet
+    uint32_t quiet_timeouts;   // teardowns whose bounded wait for quiet ran out
+    uint32_t vm_resets;        // VM resets that reset the service and reopened admission
     uint32_t vm_reset_refused; // VM resets off core 0: nothing ran
+    uint32_t vm_reset_incomplete; // VM resets that could not prove an idle mailbox (fail closed)
     uint32_t saved_selected;   // saved records stored
     uint32_t saved_refused;    // saved records refused (the old record was forgotten)
     uint32_t saved_changed;    // saved records forgotten on a Settings change
@@ -138,12 +155,12 @@ void znr_lifecycle_poll(void);
 
 // Core 0 only. Shutdown, Sleep and USB handoff. Runs the owner stops, then the
 // force stop with cause, directly on the service table, then unbinds. True when
-// it ran; false when called off core 0 (nothing ran). Before a boot, a quiesce
-// returns true and runs nothing: no radio state can exist.
+// it ran; false when called off core 0 (nothing ran) or when quiet was not shown.
+// Before any board start, a quiesce returns true and runs nothing.
 bool znr_lifecycle_quiesce(const znr_lifecycle_owner_t *owners, size_t n, uint8_t cause);
 
 // Core 0 only. A soft reset: drops a posted call and, when bound, resets the
-// service. True when it ran; false off core 0.
+// service after it closes admission and waits for callers. True when it ran.
 bool znr_lifecycle_vm_reset(void);
 
 // Settings hooks. Both return nothing useful to the facade: a refusal is
