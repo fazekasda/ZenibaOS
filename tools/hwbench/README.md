@@ -32,7 +32,7 @@ Every module is a flat file in this directory. Tests are `test_<module>.py` next
 | `runlog.py` | Logs pings to the badge and its DNS queries through a long run and summarises them (H7.02) |
 | `cutloop.py` | Saves the boot selection in a loop while the operator cuts the power, and judges what came back (H8.01) |
 | `cue.py` | Plays a sound when the P08 run asks the operator for a press, and repeats it until the badge has logged the press (H3, H6) |
-| `wsbench.py` | Host-only WebSocket soak for N85: four paced peers, bursts, a stalled reader, a fifth connection and connect cycles against a `ws://` endpoint, with a redacted JSON report |
+| `wsbench.py` | Host-only WebSocket soak for N85: four peers at one 256-byte frame per second, bursts, a stalled reader, a fifth connection and connect cycles against a `ws://` endpoint, with a redacted JSON report and separate investigation flags |
 | `packages/probe/` | A foreground app that shows the minutely worker's latest result, installed on the badge for the bench |
 | `packages/ipcsrv/` | A worker serving "weather" over IPC, answering parked requests every 2 s, for the S01 bench |
 | `packages/ipcfg/` | A foreground keeping 4 "weather" requests outstanding and printing every ending, for the S01 bench |
@@ -117,19 +117,82 @@ H7.06 switches the hotspot off and on with `nmcli connection down|up zeniba-benc
 
 ## Live WebSocket soak (`wsbench.py`, N85)
 
-`wsbench.py` is host-only. It opens plain `ws://` connections to the endpoint it is given and reads the answers. It never touches the badge's radio, flash, firmware or Wi-Fi settings, and it does not flash or reconfigure anything. Run it from the repository root with the standard library only:
+`wsbench.py` is host-only. It opens plain `ws://` connections to the endpoint it is given and reads the answers. It never touches the badge's radio, flash, firmware or Wi-Fi settings, and it flashes and reconfigures nothing. Run it from the repository root with the standard library only:
 
 ```sh
 python3 tools/hwbench/wsbench.py ws://HOST:PORT/ws --out ~/.local/state/zeniba-bench/ws-soak.json
 ```
 
-The defaults are the N85 workload: 100 connect, echo and close cycles on their own connections, then a 600 s soak. In the soak, four logical peers send 64-byte messages at 256 payload bytes per second each, alternating text and binary. Five bursts of 2048 bytes leave all healthy peers at the same scheduled instant. Peer 4 is a stalled reader: it reads nothing for 60 s (`--stall-hold`), and the badge should close it. A fifth connection opened one second into the stall must get HTTP 503.
+The defaults are the N85 contract:
 
-Checks: every healthy echo is exact and in order, nothing is missing, healthy peers' echo gaps stay under `--progress-gap` (2 s) overall and during the stall, healthy peers are not closed before the bench stops, the stalled peer is closed before then, the fifth connection gets 503 and every cycle completes. Messages the server starts itself (the N73 app's `tick N`) are counted as foreign and do not fail a run. The process exits 0 when every check passes, 1 when one fails and 2 for bad arguments.
+- 100 connect, echo and close cycles, each on its own connection, run first.
+- A 600 s soak. Each of four logical peers sends one 256-byte message per second, alternating text and binary. That is 256 payload bytes per second per peer, paced by the host clock.
+- Five 2048-byte bursts leave all healthy peers at one scheduled instant. The report gives the send skew. Bursts sit half a second after a whole second, so they never share a slot with a paced frame.
+- Peer 4 is a stalled reader. It reads nothing for 60 s (`--stall-hold`), and the endpoint should close it.
+- A fifth connection, opened one second into the stall, must get HTTP 503 and must not evict a peer.
 
-Labels in the report: `logical_connections` holds the WebSocket peers this bench opened (soak peers, the fifth probe, cycles). `physical_associations` is marked `observed: false`. One laptop cannot show four Wi-Fi associations, so the report counts only the distinct local addresses. The endpoint host is always `[redacted]`. `--redact-file` removes more strings, one per line, and the output file is created with mode 600.
+### Pass/fail checks
 
-Short runs for testing use the same flags with smaller values, for example `--soak-seconds 3 --stall-at 0.6 --stall-hold 1.2 --fifth-offset 0.2 --cycles 4`. `--rate-bps` changes the paced rate, which must stay 256 for the N85 run. `--stall-hold 0` turns the stalled reader off. Host tests use an in-process endpoint on loopback (`test_wsbench.py`) and never reach a badge.
+- Every healthy echo is exact and in send order, with no missing echo after the drain.
+- Each healthy message is echoed within `--health-limit` (default 5 s), measured from its own send. This is the health limit. It is independent of the investigation threshold and of inter-echo spacing.
+- Healthy messages sent during the stall also meet the health limit.
+- Healthy peers are not closed before the bench stops, and they close cleanly.
+- The stalled peer is closed by the endpoint before the bench stops.
+- The fifth connection gets 503, and every cycle completes.
+
+Inter-echo spacing (the gap between arrivals on one peer) is reported as information. It is not a stall, and it never fails a run.
+
+### Investigation flags (not pass/fail)
+
+`investigation` in the report lists send-to-echo latencies over `--investigate-ms` (default 100 ms) for healthy peers and for bursts, and host send lag over the same threshold. These flags never change the verdict. They are for follow-up only. No baseline is compared: the threshold is absolute, and no V1 or earlier run is measured.
+
+### Timing: host clock versus device polling
+
+Every time in the report is on the host's monotonic clock. A send time is the moment the frame write starts. An echo time is the moment the reader returns. Send-to-echo therefore includes host scheduling and the network path. It does not include the badge's own polling cadence (its main loop, worker or radio event timing), because the host cannot observe the badge. A device poll interval shows up in these figures only as delay, never as a separately measured value.
+
+### Evidence scope and backpressure
+
+A loopback endpoint (`127.0.0.1`, `localhost`, or any loopback address) is labelled `loopback-client-validation` in `evidence_scope`. It validates the client and the report only. It says nothing about the badge.
+
+Backpressure is never verified by this bench. `backpressure.verified` is always `false`. A stalled reader that the endpoint closes shows that closure happened, and nothing more. It does not show EAGAIN, the per-peer pending queue or the stall deadline behaved as specified. A pause on the host is not evidence of backpressure handling, and no backpressure claim should be made from one.
+
+A real endpoint run, which the badge work still needs, must add the endpoint's own counters, read at the same time as the report:
+
+- the number of EAGAIN returns from `send`, and the pending-queue depth and peak per peer;
+- the time and reason for each close of a stalled peer, from the endpoint side;
+- the endpoint's capacity refusals (the 503 count) and the peers open at each point;
+- the host clock offset from the endpoint, or a shared clock, so the two timelines line up;
+- the Wi-Fi association state for each client, if the run is to say anything about associations.
+
+Without those counters, a real run still measures what the host saw, and nothing about the endpoint's internal behaviour.
+
+### Physical associations
+
+`physical_associations.observed` is always `false`. Every logical connection comes from one host, so one local address cannot show four associations. The bench counts only the distinct local addresses it used. Four-client association evidence needs four physical clients (`docs/network-design.md`, qualification).
+
+### Labels and redaction
+
+`logical_connections` holds the WebSocket peers this bench opened: the soak peers, the fifth probe, and the cycles. The endpoint host is always `[redacted]`. `--redact-file` removes further strings, one per line. The `--out` file is created with mode 600.
+
+A run whose frame size or rate differs from the N85 values is recorded with `contract.n85_settings: false` and an `off_contract` list.
+
+### Short runs
+
+Host tests use the same flags with smaller values, for example `--soak-seconds 2.5 --stall-at 0.6 --stall-hold 1.2 --fifth-offset 0.2 --cycles 4 --frame-bytes 512 --rate-bps 32768`. Those runs are off-contract by design. `--stall-hold 0` turns the stalled reader off. `test_wsbench.py` runs the whole soak against an in-process endpoint on loopback and never reaches a badge.
+
+### Not measured by this bench
+
+The following are unmeasured. No result in this section covers them:
+
+- reconnect and rejoin behaviour;
+- HTTP GET routes (the page fetch, 404 and 405 handling);
+- resource recovery after close, and garbage collection;
+- input and display activity on the badge;
+- polling and radio gaps on the badge;
+- stack and pool peaks;
+- a V1 baseline comparison.
+
+Exit status: 0 when every check passes, 1 when a check fails, 2 for bad arguments. Investigation flags do not change it.
 
 ### Things the first session learned
 

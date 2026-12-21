@@ -4,44 +4,62 @@
 Drives a live WebSocket endpoint from the host and checks what comes back: the
 N73 example's `/ws` route, or any endpoint with the same echo contract. Only
 ws:// connections to the URL given on the command line are opened. The bench
-does not reach the badge's radio, flash or firmware.
+does not reach the badge's radio, flash, firmware or Wi-Fi settings.
 
-Contract checked:
+Contract (N85 defaults):
 
-* Every text or binary message a healthy peer sends is echoed back byte for
-  byte, in send order, on the same logical connection.
-* Four logical peers send paced traffic at --rate-bps (default 256 payload
-  bytes per second per peer, in 64-byte messages), alternating text and binary,
-  for --soak-seconds (default 600).
-* Bursts of --burst-bytes (default 2048) leave every healthy peer at the same
-  scheduled instant. The send skew between peers is reported.
-* One peer is a stalled reader. It reads nothing for --stall-hold seconds while
-  the others keep going. The badge should close it, and the healthy peers must
-  keep making progress meanwhile.
-* A fifth connection opened during the stall must get HTTP 503 and must not
-  evict an existing peer.
-* --cycles connect, echo and close cycles run first, each on its own
-  connection.
+* Each of four logical peers sends one 256-byte message per second, alternating
+  text and binary, for --soak-seconds (default 600). That is 256 payload bytes
+  per second per peer, sent by the host clock.
+* Five 2048-byte bursts leave all healthy peers at one scheduled instant. Their
+  send skew is reported.
+* Every healthy message must be echoed back byte for byte, in send order, on
+  the same logical connection. No message may stay unanswered longer than the
+  health limit (--health-limit, default 5 s), measured from its send.
+* Peer 4 is a stalled reader. It reads nothing for --stall-hold seconds (default
+  60) while the others keep going. Healthy messages sent during the stall must
+  still meet the health limit. The endpoint should close the stalled peer.
+* A fifth connection opened one second into the stall must get HTTP 503 and
+  must not evict an existing peer.
+* --cycles (default 100) connect, echo and close cycles run first, each on its
+  own connection.
 
-Messages the server originates (for example the N73 app's `tick N` text) are
-counted as foreign and do not fail a run.
+Health is a pass/fail property of each message. Inter-echo spacing (the gap
+between arrivals on one peer) is reported as information and is not a stall.
+Send-to-echo latencies over --investigate-ms (default 100) are investigation
+flags: they are listed separately and never change the verdict. No baseline is
+compared; the threshold is absolute.
+
+Timing is measured on the host clock. A send time is the moment the bench
+starts writing the frame; an echo time is the moment its reader returns. The
+figures therefore include host scheduling and the network path, and they do not
+include the badge's own polling cadence, which this bench cannot see.
+
+Server-originated messages (for example the N73 app's `tick N` text) are counted
+as foreign and never fail a run.
 
 Logical connections (WebSocket peers this bench opened) and physical
 associations (Wi-Fi stations the badge serves) are reported separately. This
 host cannot observe associations, so the report says so and counts only the
 distinct local addresses it used.
 
+Evidence scope: a loopback endpoint gives client and report validation only.
+Backpressure (EAGAIN, the per-peer pending queue, the stall deadline) is never
+verified by this bench. A stalled reader that the endpoint closes shows that
+closure happened, not why. See tools/hwbench/README.md for what a real run needs.
+
 Standard library only. The command line:
 
     wsbench.py ws://HOST:PORT/ws [--soak-seconds 600] [--out FILE]
 
 Exit status: 0 when every check passes, 1 when a check fails, 2 for bad
-arguments.
+arguments. Investigation flags do not change the exit status.
 """
 
 import argparse
 import base64
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -67,6 +85,11 @@ CLOSE_WAIT = 5.0
 REDACTED = "[redacted]"
 VALID_CLOSE = set(range(1000, 1004)) | set(range(1007, 1012))
 REPORT_LIMIT = 5
+# N85 contract values. Any other value is recorded as off_contract.
+N85_FRAME_BYTES = 256
+N85_RATE_BPS = 256
+DEFAULT_HEALTH_LIMIT_S = 5.0
+DEFAULT_INVESTIGATE_MS = 100.0
 
 
 class ProtocolError(Exception):
@@ -98,6 +121,15 @@ def parse_endpoint(url):
     if parts.query:
         path += "?" + parts.query
     return Endpoint(parts.hostname, parts.port or 80, path)
+
+
+def is_loopback(host):
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 # -- RFC 6455 framing -------------------------------------------------------
@@ -389,12 +421,6 @@ def summarize(values):
             "p95": pick(95), "p99": pick(99), "max": round(ordered[-1], 3)}
 
 
-def max_gap(times, start, end):
-    """Longest silence between start, the times in between, and end (seconds)."""
-    points = [start] + sorted(t for t in times if start < t < end) + [end]
-    return max(b - a for a, b in zip(points, points[1:]))
-
-
 # -- Logical peers --------------------------------------------------------
 
 class Run:
@@ -417,10 +443,11 @@ class Logical:
         self.open_status = None
         self.open_ms = None
         self.sent = {}
+        self.send_lag = []
         self.send_error = None
         self.send_error_at = None
-        self.lag_max = 0.0
         self.next_expected = 0
+        self.echo_log = []  # (seq, t_sent, t_echo, is_burst), in arrival order
         self.echoed = 0
         self.burst_echoed = 0
         self.bytes_sent = 0
@@ -433,9 +460,6 @@ class Logical:
         self.protocol_errors = 0
         self.foreign = 0
         self.foreign_bytes = 0
-        self.latency = []
-        self.burst_latency = []
-        self.echo_times = []
         self.closed_at = None
         self.closed_kind = None
         self.closed_before_stop = False
@@ -463,7 +487,7 @@ class Logical:
                 self.send_error_at = time.monotonic()
                 return
             self.bytes_sent += size
-            self.lag_max = max(self.lag_max, time.monotonic() - target)
+            self.send_lag.append((time.monotonic() - target) * 1000.0)
 
     def reader(self, run):
         close_started = None
@@ -538,19 +562,22 @@ class Logical:
             self.next_expected = seq + 1
         self.echoed += 1
         self.bytes_echoed += len(payload)
-        self.echo_times.append(now)
-        latency = (now - t_sent) * 1000.0
-        self.latency.append(latency)
+        self.echo_log.append((seq, t_sent, now, burst))
         if burst:
             self.burst_echoed += 1
-            self.burst_latency.append(latency)
 
 
-def build_schedule(soak, rate_bps, paced_size, bursts, burst_bytes):
-    """Shared send timeline: (offset_s, seq, opcode, size, is_burst) per message."""
-    interval = paced_size / float(rate_bps)
-    events = [(k * interval, paced_size, False) for k in range(int(soak * rate_bps / paced_size))]
-    events += [(soak * (i + 1) / (bursts + 1), burst_bytes, True) for i in range(bursts)]
+def build_schedule(soak, rate_bps, frame_bytes, bursts, burst_bytes):
+    """Shared send timeline: (offset_s, seq, opcode, size, is_burst) per message.
+
+    Paced frames fall on the whole seconds of the soak at rate_bps / frame_bytes
+    per second (one per second at the N85 values). Bursts sit half a second
+    after their nominal instant, so they never share a slot with a paced frame.
+    """
+    interval = frame_bytes / float(rate_bps)
+    events = [(k * interval, frame_bytes, False)
+              for k in range(int(soak * rate_bps / frame_bytes))]
+    events += [(soak * (i + 1) / (bursts + 1) + 0.5, burst_bytes, True) for i in range(bursts)]
     events.sort(key=lambda e: (e[0], e[2]))
     return [(offset, seq, OP_TEXT if seq % 2 == 0 else OP_BIN, size, burst)
             for seq, (offset, size, burst) in enumerate(events)]
@@ -592,7 +619,7 @@ def run_soak(ep, cfg, log):
     stall_window = ((t0 + cfg.stall_at, t0 + cfg.stall_at + cfg.stall_hold)
                     if stalled_pid is not None else None)
     run = Run(t0, stall_window)
-    schedule = build_schedule(cfg.soak, cfg.rate_bps, cfg.paced_size,
+    schedule = build_schedule(cfg.soak, cfg.rate_bps, cfg.frame_bytes,
                               cfg.bursts, cfg.burst_bytes)
     threads = []
     for peer in peers:
@@ -615,8 +642,7 @@ def run_soak(ep, cfg, log):
         thread.join(CLOSE_WAIT + cfg.io_timeout + 5.0)
     _close_all(peers)
     return {"error": None, "peers": peers, "t0": t0, "stall_window": stall_window,
-            "stop_at": run.stop_at, "schedule": schedule, "fifth": fifth,
-            "stalled_pid": stalled_pid}
+            "stop_at": run.stop_at, "schedule": schedule, "fifth": fifth}
 
 
 def probe_fifth(ep, cfg, t0):
@@ -686,8 +712,19 @@ def run_cycles(ep, cfg, log):
 
 # -- Report ---------------------------------------------------------------
 
+def _ms(seconds):
+    return round(seconds * 1000.0, 3)
+
+
 def _peer_report(peer, cfg, soak):
     t0 = soak["t0"]
+    window = soak["stall_window"]
+    to_echo = [_ms(t_echo - t_sent) for _seq, t_sent, t_echo, _b in peer.echo_log]
+    arrivals = [t_echo for _seq, _t, t_echo, _b in peer.echo_log]
+    spacing = [_ms(b - a) for a, b in zip(arrivals, arrivals[1:])]
+    over = [(seq, _ms(t_echo - t_sent), t_sent, burst)
+            for seq, t_sent, t_echo, burst in peer.echo_log
+            if _ms(t_echo - t_sent) > cfg.investigate_ms]
     entry = {
         "id": "P%d" % peer.pid,
         "role": peer.role,
@@ -709,13 +746,15 @@ def _peer_report(peer, cfg, soak):
         "foreign_bytes": peer.foreign_bytes,
         "send_error": peer.send_error,
         "send_error_at_s": None if peer.send_error_at is None else round(peer.send_error_at - t0, 3),
-        "send_lag_max_ms": round(peer.lag_max * 1000.0, 3),
-        "latency_ms": summarize(peer.latency),
-        "burst_latency_ms": summarize(peer.burst_latency),
-        # Healthy gaps run over the send schedule only. The drain sends nothing,
-        # so counting it would measure the drain, not the endpoint.
-        "max_gap_ms": (round(max_gap(peer.echo_times, t0, t0 + cfg.soak) * 1000.0, 1)
-                       if peer.role == "healthy" else None),
+        "send_to_echo_ms": summarize(to_echo),
+        "max_send_to_echo_ms": max(to_echo) if to_echo else None,
+        # Information only: spacing between arrivals on one peer is not a stall.
+        "echo_spacing_ms": summarize(spacing),
+        "send_lag_ms": summarize(peer.send_lag),
+        "investigate_send_to_echo_over": len(over),
+        "investigate_examples": [
+            {"seq": seq, "ms": ms, "sent_at_s": round(t_sent - t0, 3), "burst": burst}
+            for seq, ms, t_sent, burst in over[:REPORT_LIMIT]],
         "closed": None if peer.closed_at is None else peer.closed_kind,
         # When the bench saw the close. A stalled reader sees it only after it
         # resumes reading, so send_error_at_s is the earlier evidence.
@@ -725,19 +764,23 @@ def _peer_report(peer, cfg, soak):
         "close_unanswered": peer.close_unanswered,
         "notes": peer.notes,
     }
-    window = soak["stall_window"]
     if window is not None:
         if peer.role == "stalled":
             entry["sent_during_stall"] = sum(
                 1 for rec in peer.sent.values() if window[0] <= rec[2] < window[1])
         else:
-            entry["max_gap_during_stall_ms"] = round(
-                max_gap(peer.echo_times, window[0], window[1]) * 1000.0, 1)
+            during = [_ms(t_echo - t_sent) for _seq, t_sent, t_echo, _b in peer.echo_log
+                      if window[0] <= t_sent < window[1]]
+            entry["sent_during_stall"] = sum(
+                1 for rec in peer.sent.values() if window[0] <= rec[2] < window[1])
+            entry["during_stall_send_to_echo_ms"] = summarize(during)
+            entry["max_during_stall_send_to_echo_ms"] = max(during) if during else None
     return entry
 
 
 def evaluate(report, cfg):
     checks = []
+    health_ms = cfg.health_limit * 1000.0
 
     def add(name, ok, detail):
         checks.append({"name": name, "ok": bool(ok), "detail": detail})
@@ -765,12 +808,20 @@ def evaluate(report, cfg):
         "every sent message echoed, %d bursts each" % cfg.bursts if not short
         else "missing echoes on %s" % ", ".join(short))
 
-    slow = [p["id"] for p in healthy if p["max_gap_ms"] > cfg.progress_gap * 1000.0
-            or p.get("max_gap_during_stall_ms", 0) > cfg.progress_gap * 1000.0]
-    worst = max([p["max_gap_ms"] for p in healthy] + [0.0])
-    add("healthy_progress", not slow,
-        "largest echo gap %.0f ms (limit %.0f ms)" % (worst, cfg.progress_gap * 1000.0)
-        if not slow else "progress gap over limit on %s" % ", ".join(slow))
+    late = [p["id"] for p in healthy if p["max_send_to_echo_ms"] is None
+            or p["max_send_to_echo_ms"] > health_ms]
+    worst = max([p["max_send_to_echo_ms"] or 0.0 for p in healthy] + [0.0])
+    add("healthy_send_to_echo_within_health_limit", handshakes_ok and not late,
+        "largest send-to-echo %.0f ms (health limit %.0f ms)" % (worst, health_ms)
+        if not late else "send-to-echo over the health limit on %s" % ", ".join(late))
+
+    if cfg.stall_hold > 0 and stalled:
+        during_bad = [p["id"] for p in healthy if p.get("max_during_stall_send_to_echo_ms") is None
+                      or p["max_during_stall_send_to_echo_ms"] > health_ms]
+        add("healthy_during_stall_within_health_limit", not during_bad,
+            "healthy messages sent during the stall met the health limit"
+            if not during_bad else "stall-window messages over the limit on %s"
+            % ", ".join(during_bad))
 
     open_bad = [p["id"] for p in healthy if p["closed_before_stop"] or p["close_unanswered"]
                 or not p["close_frame_after_stop"]]
@@ -794,6 +845,26 @@ def evaluate(report, cfg):
     return checks
 
 
+def _investigation(peers, cfg):
+    healthy = [p for p in peers if p["role"] == "healthy"]
+    examples = []
+    for p in healthy:
+        for ex in p["investigate_examples"]:
+            examples.append(dict(ex, peer=p["id"]))
+    lag_over = sum(1 for p in healthy
+                   if p["send_lag_ms"]["n"] and p["send_lag_ms"]["max"] > cfg.investigate_ms)
+    return {
+        "threshold_ms": cfg.investigate_ms,
+        "verdict_effect": "none",
+        "note": ("Flags for follow-up only. They do not change the verdict. No baseline is "
+                 "compared: the threshold is absolute, and no V1 or earlier run is measured."),
+        "healthy_send_to_echo_over": sum(p["investigate_send_to_echo_over"] for p in healthy),
+        "burst_send_to_echo_over": sum(1 for ex in examples if ex["burst"]),
+        "host_send_late_peers_over": lag_over,
+        "examples": examples[:REPORT_LIMIT],
+    }
+
+
 def scrub(text, secrets):
     for secret in secrets:
         if len(secret) >= 4:
@@ -803,19 +874,46 @@ def scrub(text, secrets):
 
 def run_bench(ep, cfg, log=lambda _msg: None):
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    loopback = is_loopback(ep.host)
     cycles = run_cycles(ep, cfg, log)
     soak = run_soak(ep, cfg, log)
     cyc_failures = [{"n": r["n"], "error": r["error"]} for r in cycles if not r["ok"]][:REPORT_LIMIT]
+    off_contract = []
+    if cfg.frame_bytes != N85_FRAME_BYTES:
+        off_contract.append("frame_bytes %d (N85: %d)" % (cfg.frame_bytes, N85_FRAME_BYTES))
+    if cfg.rate_bps != N85_RATE_BPS:
+        off_contract.append("rate_bps %g (N85: %d)" % (cfg.rate_bps, N85_RATE_BPS))
     report = {
-        "schema": "wsbench/1",
+        "schema": "wsbench/2",
         "started_utc": started,
         "endpoint": {"scheme": "ws", "host": REDACTED, "port": ep.port, "path": ep.path},
+        "evidence_scope": {
+            "kind": "loopback-client-validation" if loopback else "endpoint-run",
+            "note": ("Loopback endpoint: validates the client and the report only. It is not "
+                     "evidence about the badge.") if loopback else
+                    "Endpoint run. The bench cannot read the endpoint's own counters.",
+            "device_counters_collected": False,
+        },
+        "contract": {
+            "frame_bytes": cfg.frame_bytes,
+            "cadence": "one frame per second per peer, alternating text and binary",
+            "rate_bps": cfg.rate_bps,
+            "n85_settings": not off_contract,
+            "off_contract": off_contract,
+        },
         "parameters": {
-            "soak_seconds": cfg.soak, "rate_bps": cfg.rate_bps, "paced_size": cfg.paced_size,
+            "soak_seconds": cfg.soak, "frame_bytes": cfg.frame_bytes, "rate_bps": cfg.rate_bps,
             "bursts": cfg.bursts, "burst_bytes": cfg.burst_bytes, "cycles": cfg.cycles,
             "stall_at_s": cfg.stall_at, "stall_hold_s": cfg.stall_hold,
             "fifth_offset_s": cfg.fifth_offset, "drain_s": cfg.drain,
-            "progress_gap_s": cfg.progress_gap, "rcvbuf": cfg.rcvbuf,
+            "health_limit_s": cfg.health_limit, "investigate_ms": cfg.investigate_ms,
+            "rcvbuf": cfg.rcvbuf,
+        },
+        "timing": {
+            "clock": "host monotonic clock; send is the moment the frame write starts, echo "
+                     "is the moment its reader returns",
+            "includes": "host scheduling and the network path",
+            "excludes": "the badge's own polling cadence, which the host cannot observe",
         },
         "logical_connections": {
             "connect_cycles": {
@@ -835,6 +933,21 @@ def run_bench(ep, cfg, log=lambda _msg: None):
             "note": ("Not measured. Every logical connection comes from this host, so "
                      "one local address cannot show four associations."),
         },
+        "backpressure": {
+            "verified": False,
+            "note": ("The stalled reader stops reading. Closure afterwards is observed, but "
+                     "this bench cannot attribute it to EAGAIN, the per-peer pending queue or "
+                     "the stall deadline. A pause alone is not evidence of backpressure handling."),
+        },
+        "not_measured": [
+            "reconnect and rejoin behaviour",
+            "HTTP GET routes (page fetch, 404 and 405 handling)",
+            "resource recovery after close and garbage collection",
+            "input and display activity on the badge",
+            "polling and radio gaps on the badge",
+            "stack and pool peaks",
+            "V1 baseline comparison",
+        ],
     }
     local = set()
     if soak.get("error"):
@@ -849,21 +962,22 @@ def run_bench(ep, cfg, log=lambda _msg: None):
         for peer in soak["peers"]:
             if peer.sess is not None:
                 local.add(peer.sess.local)
-        healthy_lat = [v for p in soak["peers"] if p.role == "healthy" for v in p.latency]
-        healthy_burst = [v for p in soak["peers"] if p.role == "healthy" for v in p.burst_latency]
+        healthy_burst = [_ms(t_echo - t_sent)
+                         for p in soak["peers"] if p.role == "healthy"
+                         for _seq, t_sent, t_echo, burst in p.echo_log if burst]
         skews = []
-        for seq, (offset, _seq, opcode, size, burst) in enumerate(soak["schedule"]):
+        for seq, (_offset, _seq, _opcode, _size, burst) in enumerate(soak["schedule"]):
             if not burst:
                 continue
             times = [p.sent[seq][2] for p in soak["peers"]
                      if p.role == "healthy" and seq in p.sent]
             if len(times) > 1:
-                skews.append((max(times) - min(times)) * 1000.0)
+                skews.append(_ms(max(times) - min(times)))
         report["bursts"] = {
             "count": cfg.bursts, "bytes": cfg.burst_bytes,
-            "send_skew_ms": summarize(skews), "latency_ms": summarize(healthy_burst),
+            "send_skew_ms": summarize(skews), "send_to_echo_ms": summarize(healthy_burst),
         }
-        report["latency_ms"] = {"healthy_echo": summarize(healthy_lat)}
+        report["investigation"] = _investigation(peers, cfg)
     report["physical_associations"]["distinct_local_addresses"] = len(local)
     report["logical_connections"]["counts"] = {
         "soak_peers": PEERS,
@@ -874,7 +988,8 @@ def run_bench(ep, cfg, log=lambda _msg: None):
         report["checks"] = [{"name": "soak_handshakes", "ok": False, "detail": soak["error"]}]
     else:
         report["checks"] = evaluate(report, cfg)
-    report["verdict"] = "pass" if report["checks"] and all(c["ok"] for c in report["checks"]) else "fail"
+    report["verdict"] = ("pass" if report["checks"] and all(c["ok"] for c in report["checks"])
+                         else "fail")
     return report
 
 
@@ -889,9 +1004,11 @@ def _parser():
     parser.add_argument("--cycles", type=int, default=100)
     parser.add_argument("--bursts", type=int, default=5)
     parser.add_argument("--burst-bytes", type=int, default=MAX_MESSAGE)
-    parser.add_argument("--rate-bps", type=float, default=256.0,
-                        help="payload bytes per second per peer and direction (contract: 256)")
-    parser.add_argument("--paced-size", type=int, default=64)
+    parser.add_argument("--frame-bytes", dest="frame_bytes", type=int, default=N85_FRAME_BYTES,
+                        help="paced frame size (N85: 256, one per second per peer)")
+    parser.add_argument("--rate-bps", type=float, default=N85_RATE_BPS,
+                        help="paced payload bytes per second per peer (N85: 256); with "
+                             "--frame-bytes 256 this gives one frame per second")
     parser.add_argument("--stall-at", type=float, default=None,
                         help="seconds into the soak when the stalled reader stops (default 40%%)")
     parser.add_argument("--stall-hold", type=float, default=60.0,
@@ -899,8 +1016,12 @@ def _parser():
     parser.add_argument("--fifth-offset", type=float, default=1.0,
                         help="seconds after the stall starts for the fifth connection")
     parser.add_argument("--drain", type=float, default=5.0)
-    parser.add_argument("--progress-gap", type=float, default=2.0,
-                        help="largest allowed silence between a healthy peer's echoes, seconds")
+    parser.add_argument("--health-limit", dest="health_limit", type=float,
+                        default=DEFAULT_HEALTH_LIMIT_S,
+                        help="seconds a healthy message may wait for its echo (pass/fail)")
+    parser.add_argument("--investigate-ms", dest="investigate_ms", type=float,
+                        default=DEFAULT_INVESTIGATE_MS,
+                        help="send-to-echo milliseconds that raise an investigation flag only")
     parser.add_argument("--rcvbuf", type=int, default=4096,
                         help="receive buffer of the stalled peer, bytes")
     parser.add_argument("--connect-timeout", type=float, default=10.0)
@@ -926,14 +1047,16 @@ def main(argv=None):
         parser.error("--cycles and --bursts cannot be negative")
     if not 1 <= cfg.burst_bytes <= MAX_MESSAGE:
         parser.error("--burst-bytes must be 1 to %d" % MAX_MESSAGE)
-    if cfg.rate_bps <= 0 or not 24 <= cfg.paced_size <= MAX_MESSAGE:
-        parser.error("--rate-bps must be positive and --paced-size 24 to %d" % MAX_MESSAGE)
+    if cfg.rate_bps <= 0 or not 24 <= cfg.frame_bytes <= MAX_MESSAGE:
+        parser.error("--rate-bps must be positive and --frame-bytes 24 to %d" % MAX_MESSAGE)
     if not 0 <= cfg.stall_at < cfg.soak or cfg.stall_hold < 0:
         parser.error("--stall-at must fall inside the soak and --stall-hold cannot be negative")
     if cfg.fifth_offset < 0 or cfg.stall_at + cfg.fifth_offset >= cfg.soak:
         parser.error("the fifth connection must come inside the soak")
-    if cfg.drain < 0 or cfg.progress_gap <= 0 or cfg.rcvbuf <= 0:
-        parser.error("--drain cannot be negative; --progress-gap and --rcvbuf must be positive")
+    if cfg.drain < 0 or cfg.rcvbuf <= 0:
+        parser.error("--drain cannot be negative and --rcvbuf must be positive")
+    if cfg.health_limit <= 0 or cfg.investigate_ms <= 0:
+        parser.error("--health-limit and --investigate-ms must be positive")
 
     secrets = [ep.host]
     if cfg.redact_file:
@@ -952,7 +1075,13 @@ def main(argv=None):
     else:
         sys.stdout.write(text)
     passed = sum(1 for c in report["checks"] if c["ok"])
-    log("verdict: %s (%d/%d checks)" % (report["verdict"], passed, len(report["checks"])))
+    flags = report.get("investigation", {})
+    log("verdict: %s (%d/%d checks); investigation flags: %d send-to-echo over %g ms, "
+        "%d burst; scope: %s" % (
+            report["verdict"], passed, len(report["checks"]),
+            flags.get("healthy_send_to_echo_over", 0), cfg.investigate_ms,
+            flags.get("burst_send_to_echo_over", 0),
+            report["evidence_scope"]["kind"]))
     return 0 if report["verdict"] == "pass" else 1
 
 

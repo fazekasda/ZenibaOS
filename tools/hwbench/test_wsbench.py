@@ -25,10 +25,11 @@ RFC_KEY = "dGhlIHNhbXBsZSBub25jZQ=="
 class FakeBadge:
     """A loopback endpoint with the N73 echo contract and a stall-close deadline."""
 
-    def __init__(self, capacity=4, stall_deadline=0.8, mode="echo"):
+    def __init__(self, capacity=4, stall_deadline=0.8, mode="echo", lag_s=0.15):
         self.capacity = capacity
         self.stall_deadline = stall_deadline
         self.mode = mode
+        self.lag_s = lag_s
         self.active = 0
         self.refused = 0
         self.lock = threading.Lock()
@@ -137,6 +138,8 @@ class FakeBadge:
             if op not in (wsbench.OP_TEXT, wsbench.OP_BIN):
                 continue
             echoes += 1
+            if self.mode == "lag" and echoes % 10 == 0:
+                time.sleep(self.lag_s)
             if self.mode == "drop" and echoes % 7 == 0:
                 continue
             out = payload
@@ -157,8 +160,8 @@ def cfg_for(**overrides):
     """A short run's settings, parsed the way main() parses them."""
     args = ["ws://127.0.0.1:1/ws", "--soak-seconds", "2.5", "--cycles", "4", "--bursts", "2",
             "--stall-at", "0.6", "--stall-hold", "1.2", "--fifth-offset", "0.2",
-            "--drain", "0.5", "--progress-gap", "1.5", "--rate-bps", "32768",
-            "--paced-size", "512", "--connect-timeout", "5", "--io-timeout", "1.5"]
+            "--drain", "0.5", "--health-limit", "1.5", "--rate-bps", "32768",
+            "--frame-bytes", "512", "--connect-timeout", "5", "--io-timeout", "1.5"]
     cfg = wsbench._parser().parse_args(args)
     cfg.url = None
     for key, value in overrides.items():
@@ -245,22 +248,23 @@ class ContractTests(unittest.TestCase):
             wsbench.make_message(wsbench.OP_BIN, 0, 0, 4)
 
     def test_schedule_paces_and_bursts(self):
-        sched = wsbench.build_schedule(600, 256, 64, 5, 2048)
+        sched = wsbench.build_schedule(600, 256, 256, 5, 2048)
         paced = [s for s in sched if s[4] is False]
         bursts = [s for s in sched if s[4] is True]
-        self.assertEqual(len(paced), 2400)  # 600 s x 256 B/s / 64 B
+        self.assertEqual(len(paced), 600)  # 600 s x 256 B/s / 256 B: one per second
         self.assertEqual(len(bursts), 5)
         self.assertTrue(all(s[3] == 2048 for s in bursts))
         self.assertEqual([s[1] for s in sched], list(range(len(sched))))
         self.assertEqual([s[2] for s in sched[:4]], [wsbench.OP_TEXT, wsbench.OP_BIN,
                                                     wsbench.OP_TEXT, wsbench.OP_BIN])
-        self.assertAlmostEqual(paced[1][0] - paced[0][0], 0.25)
+        self.assertAlmostEqual(paced[1][0] - paced[0][0], 1.0)
+        self.assertTrue(all(abs(b[0] - round(b[0]) - 0.5) < 1e-9 for b in bursts))
 
     def test_summary_and_gaps(self):
         self.assertEqual(wsbench.summarize([]), {"n": 0})
         stats = wsbench.summarize([1.0, 2.0, 3.0, 4.0])
         self.assertEqual((stats["p50"], stats["max"], stats["n"]), (2.0, 4.0, 4))
-        self.assertEqual(wsbench.max_gap([1.0, 1.5, 4.0], 0.0, 5.0), 2.5)
+        self.assertEqual(wsbench.summarize([0.5, 1.0])["max"], 1.0)
 
     def test_endpoint_parsing(self):
         ep = wsbench.parse_endpoint("ws://badge.local:8080")
@@ -355,6 +359,58 @@ class FakeRunTests(unittest.TestCase):
         self.assertEqual(report["checks"][0]["name"], "soak_handshakes")
 
 
+class ContractDefaultsTests(unittest.TestCase):
+    def test_defaults_are_the_n85_contract(self):
+        cfg = wsbench._parser().parse_args(["ws://h/ws"])
+        self.assertEqual((cfg.frame_bytes, cfg.rate_bps), (256, 256))
+        self.assertEqual((cfg.soak, cfg.cycles, cfg.bursts, cfg.burst_bytes),
+                         (600.0, 100, 5, 2048))
+        self.assertEqual((cfg.stall_hold, cfg.fifth_offset), (60.0, 1.0))
+        self.assertEqual((cfg.health_limit, cfg.investigate_ms), (5.0, 100.0))
+
+    def test_loopback_scope_is_labelled(self):
+        self.assertTrue(wsbench.is_loopback("127.0.0.1"))
+        self.assertTrue(wsbench.is_loopback("localhost"))
+        self.assertFalse(wsbench.is_loopback("10.42.0.153"))
+        self.assertFalse(wsbench.is_loopback("badge.example"))
+
+
+class InvestigationTests(unittest.TestCase):
+    def test_flags_do_not_change_the_verdict(self):
+        # Every 10th echo waits 150 ms: above the 100 ms flag, far under the
+        # 1.5 s health limit, so the run passes and reports flags.
+        fake = FakeBadge(capacity=4, stall_deadline=0.8, mode="lag", lag_s=0.15)
+        try:
+            report, _cfg = run_against(fake, stall_hold=0, drain=2.0)
+        finally:
+            fake.close()
+        self.assertEqual(report["verdict"], "pass", [c for c in report["checks"] if not c["ok"]])
+        flags = report["investigation"]
+        self.assertEqual(flags["verdict_effect"], "none")
+        self.assertGreater(flags["healthy_send_to_echo_over"], 0)
+        self.assertEqual(report["evidence_scope"]["kind"], "loopback-client-validation")
+        self.assertFalse(report["backpressure"]["verified"])
+
+    def test_health_limit_fails_independently_of_flags(self):
+        fake = FakeBadge(capacity=4, stall_deadline=0.8, mode="lag", lag_s=0.15)
+        try:
+            report, _cfg = run_against(fake, stall_hold=0, drain=0.5, health_limit=0.05)
+        finally:
+            fake.close()
+        self.assertEqual(report["verdict"], "fail")
+        self.assertFalse(check_map(report)["healthy_send_to_echo_within_health_limit"]["ok"])
+        self.assertGreater(report["investigation"]["healthy_send_to_echo_over"], 0)
+
+    def test_off_contract_run_is_labelled(self):
+        fake = FakeBadge(capacity=4, stall_deadline=0.8)
+        try:
+            report, _cfg = run_against(fake, stall_hold=0, drain=0.5)
+        finally:
+            fake.close()
+        self.assertFalse(report["contract"]["n85_settings"])
+        self.assertTrue(any("frame_bytes" in item for item in report["contract"]["off_contract"]))
+
+
 class CommandLineTests(unittest.TestCase):
     def test_rejects_wss_and_bad_timings(self):
         for argv in (["wss://h/ws"],
@@ -376,8 +432,8 @@ class CommandLineTests(unittest.TestCase):
                 handle.write("nomatch-secret-value\n")
             argv = [fake.url(), "--soak-seconds", "2.5", "--cycles", "2", "--bursts", "1",
                     "--stall-at", "0.6", "--stall-hold", "1.2", "--fifth-offset", "0.2",
-                    "--drain", "0.5", "--progress-gap", "1.5", "--rate-bps", "32768",
-                    "--paced-size", "512", "--out", out, "--redact-file", redact]
+                    "--drain", "0.5", "--health-limit", "1.5", "--rate-bps", "32768",
+                    "--frame-bytes", "512", "--out", out, "--redact-file", redact]
             with contextlib.redirect_stderr(io.StringIO()):
                 code = wsbench.main(argv)
             fake.close()
