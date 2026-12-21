@@ -23,6 +23,8 @@ scenarios=(
   reentry_busy async_start scan_drain_abort failed_cleanup_reboots
   driver_answer_mismatch configure_disruptive async_key_wiped
   async_stop_station_target async_stop_protected_key second_switch_keeps_target
+  stop_wait_control owner_stop_keeps_wait release_keeps_wait force_stop_keeps_wait
+  reset_replaces_wait
   publish_dedupe
 )
 
@@ -37,6 +39,8 @@ mutant_label=(
   'country_change_not_disruptive'
   'finish_wipes_while_switching'
   'refused_switch_wipes_staged_target'
+  'settle_clears_wait_on_none'
+  'report_leaves_wait_open'
 )
 mutant_edit=(
   's/if \(R\.in_call && R\.owner == me\) \{/if (0) {/'
@@ -47,6 +51,8 @@ mutant_edit=(
   's/uint8_t disruptive = \(config->fields & ZNR_CONFIG_COUNTRY\) != 0 \? 1 : 0;/uint8_t disruptive = 0;/'
   's/static void finish_switch\(void\) \{\n/static void finish_switch(void) {\n    wipe_target();\n/'
   's/    rc = znx_radio_switch\(/    memcpy(\&R.target, target, sizeof R.target);\n    rc = znx_radio_switch(/; s/        R\.stats\.refused\+\+;/        wipe_target();\n        R.stats.refused++;/'
+  's/static void carry\(znx_radio_action_t act\) \{\n/static void carry(znx_radio_action_t act) {\n    R.waiting = false;\n/'
+  's/    R\.waiting = false;\n    wipe_target\(\);\n    R\.stats\.reports\+\+;/    wipe_target();\n    R.stats.reports++;/'
 )
 
 # The adapter's includes are relative to firmware/runtime, so the tree is a

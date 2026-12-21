@@ -676,6 +676,10 @@ static int s_async_start(void) {
     step_n(1, 10);
     expect_mode(ZN_LINK_MODE_STATION, ZN_LINK_PHASE_UP);
     CHECK(F.station);
+    CHECK(znr_radio_service_stats().reports == 1); /* the wait finished the switch */
+    uint32_t events = znr_radio_service_stats().events;
+    step_n(2, 10); /* nothing awaited: no answer is fed again */
+    CHECK(znr_radio_service_stats().events == events);
     return finish("async_start");
 }
 
@@ -699,6 +703,11 @@ static int s_scan_drain_abort(void) {
     CHECK(F.station && !F.ap);
     CHECK(F.last_error == ZN_STATUS_BUSY);
     CHECK(!F.ap);
+    /* The aborted wait is over: a late scan answer is not fed to the rules. */
+    uint32_t events = znr_radio_service_stats().events;
+    F.scan_busy = false;
+    step_n(2, 10);
+    CHECK(znr_radio_service_stats().events == events);
     return finish("scan_drain_abort");
 }
 
@@ -871,6 +880,77 @@ static int s_second_switch_keeps_target(void) {
     return finish("second_switch_keeps_target");
 }
 
+/* A switch to a hotspot waits on a held station stop. The rules then answer
+ * the replacement (how) with ACT_NONE, which must keep the wait; a non-NONE
+ * replacement must run. how: 0 owner stop, 1 release, 2 force stop, 3 VM
+ * reset, -1 none (control). The held stop is released, idle steps and deadlines
+ * pass, and the radio must end offline with no reboot, or hotspot for control. */
+static int wait_then_replace(const char *name, int how) {
+    start();
+    znr_grant_t g;
+    claim_ok(1, 7, 0, &g);
+    znr_target_t st;
+    target_station(&st, "zn-saved");
+    switch_ok(&g, &st);
+    CHECK(F.station);
+    F.hold[ZNX_RADIO_ACT_STOP_STATION] = true;
+    znr_target_t ho;
+    target_hotspot(&ho, "zn-hot", NULL);
+    switch_ok(&g, &ho);
+    CHECK(!znr_radio_service_quiet()); /* the switch waits on the stop */
+    switch (how) {
+    case 0:
+        svc()->owner_stopped(NULL, 1, 7);
+        break;
+    case 1:
+        CHECK(svc()->release(NULL, &g) == ZNR_OK);
+        break;
+    case 2:
+        svc()->force_stop(NULL, ZN_LINK_CAUSE_REQUESTED);
+        break;
+    case 3:
+        F.vm_epoch = 101;
+        svc()->reset(NULL);
+        break;
+    default:
+        break;
+    }
+    /* Idle steps, then the stop answers, then deadlines pass. */
+    step_n(2, 10);
+    F.hold[ZNX_RADIO_ACT_STOP_STATION] = false;
+    step_n(1, 10);
+    step_n(3, 20000);
+    CHECK(F.reboots == 0);
+    if (how < 0) {
+        expect_mode(ZN_LINK_MODE_HOTSPOT, ZN_LINK_PHASE_UP);
+        CHECK(F.ap && !F.station);
+    } else {
+        expect_mode(ZN_LINK_MODE_OFF, ZN_LINK_PHASE_DOWN);
+        expect_quiet_radio();
+    }
+    return finish(name);
+}
+
+static int s_stop_wait_control(void) {
+    return wait_then_replace("stop_wait_control", -1);
+}
+
+static int s_owner_stop_keeps_wait(void) {
+    return wait_then_replace("owner_stop_keeps_wait", 0);
+}
+
+static int s_release_keeps_wait(void) {
+    return wait_then_replace("release_keeps_wait", 1);
+}
+
+static int s_force_stop_keeps_wait(void) {
+    return wait_then_replace("force_stop_keeps_wait", 2);
+}
+
+static int s_reset_replaces_wait(void) {
+    return wait_then_replace("reset_replaces_wait", 3);
+}
+
 typedef int (*scenario_fn)(void);
 static const struct {
     const char *name;
@@ -894,6 +974,11 @@ static const struct {
     {"driver_answer_mismatch", s_driver_answer_mismatch},
     {"configure_disruptive", s_configure_disruptive},
     {"async_key_wiped", s_async_key_wiped},
+    {"stop_wait_control", s_stop_wait_control},
+    {"owner_stop_keeps_wait", s_owner_stop_keeps_wait},
+    {"release_keeps_wait", s_release_keeps_wait},
+    {"force_stop_keeps_wait", s_force_stop_keeps_wait},
+    {"reset_replaces_wait", s_reset_replaces_wait},
     {"async_stop_station_target", s_async_stop_station_target},
     {"async_stop_protected_key", s_async_stop_protected_key},
     {"second_switch_keeps_target", s_second_switch_keeps_target},

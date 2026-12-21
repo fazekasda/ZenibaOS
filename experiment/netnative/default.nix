@@ -4376,7 +4376,7 @@ CMAKE
       '';
 
   # N86: the production radio service adapter (firmware/runtime/znet_radio_service.c)
-  # over the N84 radio rules, with 22 fake-port scenarios and eight planted
+  # over the N84 radio rules, with 27 fake-port scenarios and ten planted
   # mutants of the adapter. Host only; needs no unix port or image.
   radioServiceTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-radio-service-tests";
@@ -4405,7 +4405,7 @@ CMAKE
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'radio service adapter host tests: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9] caught: ' test-log)" -eq 8
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 10
       mkdir "$out"
       cp test-log "$out/"
     '';

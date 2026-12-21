@@ -116,7 +116,9 @@ static void finish_switch(void) {
         publish_now(ZN_STATUS_OK, false);
         return;
     }
-    // A report exists only once the rules have finished the switch.
+    // A report exists only once the rules have finished the switch: nothing
+    // is awaited any more, and nothing of it needs keeping.
+    R.waiting = false;
     wipe_target();
     R.stats.reports++;
     zn_status_t st = ZN_STATUS_OK;
@@ -217,10 +219,21 @@ static const znr_target_t *start_argument(uint8_t kind) {
 
 // Carries out act and whatever the rules return next, until the rules say
 // wait or stop. Only a finished chain ends a switch.
+// The end of an entry or a step. A report exists only once the rules have
+// finished a switch; taking it ends any wait that was left behind (an aborted
+// drain leaves its scan action unanswered). Without a report nothing changes.
+static void settle(void) {
+    finish_switch();
+}
+
 static void carry(znx_radio_action_t act) {
-    // The rules' answer is the authority: an older asynchronous action, if any,
-    // is replaced and its result ignored from now on.
-    R.waiting = false;
+    // ACT_NONE from the rules means "wait for an event or a tick". An action
+    // in flight (a stop or a start) keeps waiting for its answer. A non-NONE
+    // action is the rules' replacement: it runs, and it is the one awaited.
+    if (act.kind == ZNX_RADIO_ACT_NONE) {
+        settle();
+        return;
+    }
     for (unsigned n = 0; act.kind != ZNX_RADIO_ACT_NONE; ++n) {
         if (n >= R_MAX_ACTIONS || act.kind == ZNX_RADIO_ACT_REBOOT) {
             R.stats.reboots++;
@@ -463,6 +476,9 @@ void znr_radio_service_step(void) {
         znx_radio_event_t ev;
         memset(&ev, 0, sizeof ev);
         if (R.ports.poll(R.ports.ctx, R.pending, &ev) && normalize(&ev)) {
+            // The wait is complete: clear it before its answer is fed. The
+            // answer's next action, if any, sets a new wait in carry().
+            R.waiting = false;
             carry(feed(&ev));
             leave();
             return;
@@ -476,7 +492,7 @@ void znr_radio_service_step(void) {
     if (znx_radio_tick(now(), probe(), &act) == ZNX_RADIO_OK && act.kind != ZNX_RADIO_ACT_NONE) {
         carry(act);
     } else {
-        finish_switch();
+        settle();
     }
     leave();
 }
