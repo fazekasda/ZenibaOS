@@ -54,7 +54,9 @@ cp --no-preserve=mode "$root"/firmware/net/*.h "$tree/firmware/net/"
 cp -R --no-preserve=mode "$root/firmware/src/net" "$tree/firmware/src/net"
 cp --no-preserve=mode "$root/firmware/runtime/znet_radio.h" "$root/firmware/runtime/znet_radio_service.h" \
   "$root/firmware/runtime/znet_radio_service.c" "$root/firmware/runtime/znet_radio_board.h" \
-  "$root/firmware/runtime/znet_radio_board.c" "$tree/firmware/runtime/"
+  "$root/firmware/runtime/znet_radio_board.c" "$root/firmware/runtime/znet_radio_admission.c" \
+  "$root/firmware/runtime/znet_radio_admission.h" "$root/firmware/runtime/zeniba_wifi_native.h" \
+  "$tree/firmware/runtime/"
 chmod -R u+w "$tree"
 
 # Builds the radio rules staticlib from the Rust sources under $1 into $2.
@@ -74,7 +76,8 @@ build_test() {
   "$cc" "${cflags[@]}" -I "$here/stub" -I "$here/../radio_service/stub" \
     -I "$tree/firmware/net" -I "$tree/firmware/runtime" \
     -o "$exe" "$here/board_test.c" "$board" \
-    "$tree/firmware/runtime/znet_radio_service.c" "$lib" -lpthread -ldl -lm
+    "$tree/firmware/runtime/znet_radio_service.c" "$tree/firmware/runtime/znet_radio_admission.c" \
+    "$lib" -lpthread -ldl -lm
 }
 
 # Runs every scenario with the test program $1, logging to $work. Returns 1 on

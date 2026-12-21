@@ -75,15 +75,19 @@
 //     refuses after a selection change, until the network is saved again.
 //  2. Join with save. The record is forgotten before the outcome is known. Needed:
 //     store the record only when the trial reports the network as saved.
-//  3. Settings double drive and transaction. The radio reads the Settings trial
-//     and transaction bits (znx_wifi_trial, zpv_writing) and refuses; the reverse
-//     direction is not covered. The Settings join and select paths do not read the
-//     radio's switch state (a znr_lifecycle_radio_busy() seam is not written), so a
-//     Settings join can start while a radio switch runs and both can drive the
-//     station. Needed: a radio-busy read on the Settings side, taken before the
-//     Settings station call, and a transaction that holds the Settings write open
-//     across the saved-record hook. Until both exist, the station coordination is
-//     open and this gate must stay at 0 in every image.
+//  3. Settings double drive and transaction. Station coordination is done in N91
+//     (znet_radio_admission.h): a radio transition and a Settings station call
+//     (join, reconnect, start, cancel, disable, the forgets) each refuse while the
+//     other holds the station, in both directions, under one atomic word. The
+//     saved-selection transaction is not done. Remaining, needed before the gate
+//     opens: (a) a Settings select, replace or join-with-save holds its write open
+//     across the saved-record hook, so the record and the outcome change together;
+//     (b) the Settings attach and reset (zwn_attach, zwn_reset) are not admitted:
+//     they swap the service the station calls drive, and they need their own
+//     admission and ordering with the radio's record; (c) a select or a join outcome that
+//     is refused after the record changed reverts the record. Until these exist the
+//     saved record can change while a join with save runs, and this gate must stay
+//     at 0 in every image.
 //  4. Probe timing. zpv_writing() and znx_wifi_trial() are read once per adapter
 //     entry. A Settings write that starts just after the read is not seen by that
 //     entry. The radio refuses only what it sees at entry.
@@ -108,6 +112,16 @@
 //     znet_radio_runtime.h is host-tested only. Until the audit passes on the
 //     image, DHCP ownership is not established and the gate stays at 0.
 //  9. The budgets (item 6), the managed socket and the portal are separate rows.
+// 10. Admission contention (N91, pre-enable). Every core 0 step takes radio admission
+//     (znr_radio_service_step) even when the radio is idle, and a step is refused while
+//     a Settings station call counts. Effects: (a) a core 1 Settings call can be refused
+//     BUSY for the brief window of an idle step, a false contention; (b) while a long
+//     Settings call runs, idle deadlines are deferred until it ends. Neither can
+//     overlap a radio transition, so safety holds. A fix needs a read-only rules query
+//     that says whether a tick would act (so an idle step takes no admission). Without
+//     it the step stays as it is, and the gate must stay at 0. Remaining saved-selection
+//     dependencies (item 3 (a) to (c)) are still open, and the Settings busy probe reads
+//     the trial and writing bits unlocked (znet_radio_admission.h, exceptions and lock order).
 //
 // Not changed here. The station snapshot (zn_station_snapshot) and the board's
 // refusal and renumber handling are the N88 board's; this file does not observe

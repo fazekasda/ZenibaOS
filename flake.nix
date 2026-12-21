@@ -377,6 +377,12 @@
           # the gate off and on, and nine planted mutants, host only. Gated: not linked
           # into any image.
           netnative-radio-lifecycle-tests = netnative.radioLifecycleTests;
+          # Task N91. Station admission between a radio transition and the Settings
+          # station calls, in both directions, under one atomic word: 11 scenarios
+          # with a race seam and real threads, the Settings wrappers of
+          # zeniba_wifi_native.c compiled from source with the gate off and on, and
+          # twelve planted mutants, host only. Gated: not linked into any image.
+          netnative-radio-admission-tests = netnative.radioAdmissionTests;
           # Task N23. The resolver over the pinned lwIP DNS client with the
           # flush patch, a fake netif and a scripted DNS server.
           netnative-resolver-tests = netnative.resolverTests;

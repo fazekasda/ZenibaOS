@@ -16,6 +16,7 @@
 
 #include "radio_rules.h"
 #include "znet_radio.h"
+#include "znet_radio_admission.h"
 #include "znet_radio_service.h"
 
 static int failed;
@@ -921,6 +922,10 @@ static int wait_then_replace(const char *name, int how) {
     step_n(1, 10);
     step_n(3, 20000);
     CHECK(F.reboots == 0);
+    /* N91: however the wait ended, the transition gives its admission back. */
+    CHECK(!znr_adm_radio_active());
+    CHECK(znr_adm_settings_enter());
+    znr_adm_settings_leave();
     if (how < 0) {
         expect_mode(ZN_LINK_MODE_HOTSPOT, ZN_LINK_PHASE_UP);
         CHECK(F.ap && !F.station);
@@ -949,6 +954,100 @@ static int s_force_stop_keeps_wait(void) {
 
 static int s_reset_replaces_wait(void) {
     return wait_then_replace("reset_replaces_wait", 3);
+}
+
+/* ---- N91: station admission between the radio and Settings ------------------------ */
+
+/* A Settings station call holds the station: every entry that can start driver
+ * work is refused BUSY and changes nothing, and so is the step. */
+static int s_settings_holds_entries(void) {
+    start();
+    CHECK(znr_adm_settings_enter());
+    znr_grant_t g;
+    int fresh = 0;
+    CHECK(svc()->claim(NULL, 1, 7, 0, &g, &fresh) == ZNR_E_BUSY);
+    CHECK(fresh == 0);
+    CHECK(F.tlen == 0);             /* no driver action ran */
+    CHECK(!F.station && !F.ap);
+    step_n(3, 10);                  /* the steps are refused too: no tick acts */
+    CHECK(F.tlen == 0);
+    CHECK(!znr_adm_radio_active()); /* the radio holds nothing while Settings does */
+    CHECK(znr_radio_service_stats().settings_refused == 4);
+    znr_adm_settings_leave();
+    /* Released: the same claim and switch run. */
+    claim_ok(1, 7, 0, &g);
+    znr_target_t st;
+    target_station(&st, "zn-saved");
+    switch_ok(&g, &st);
+    expect_mode(ZN_LINK_MODE_STATION, ZN_LINK_PHASE_UP);
+    CHECK(!znr_adm_radio_active());
+    return finish("settings_holds_entries");
+}
+
+/* A switch that waits for the driver holds the station: a Settings station call is
+ * refused until the report, then it runs. */
+static int s_radio_transition_refuses_settings(void) {
+    start();
+    znr_grant_t g;
+    claim_ok(1, 7, 0, &g);
+    znr_target_t st;
+    target_station(&st, "zn-saved");
+    F.hold[ZNX_RADIO_ACT_START_STATION] = true;
+    switch_ok(&g, &st);
+    CHECK(!znr_radio_service_quiet());
+    CHECK(znr_adm_radio_active());
+    CHECK(!znr_adm_settings_enter());  /* refused while the radio transitions */
+    CHECK(znr_adm_settings_count() == 0);
+    step_n(2, 10);
+    CHECK(znr_adm_radio_active());     /* still waiting, still held */
+    CHECK(!znr_adm_settings_enter());
+    F.hold[ZNX_RADIO_ACT_START_STATION] = false;
+    step_n(1, 10);
+    expect_mode(ZN_LINK_MODE_STATION, ZN_LINK_PHASE_UP);
+    CHECK(!znr_adm_radio_active());    /* the report ended the transition */
+    CHECK(znr_adm_settings_enter());
+    znr_adm_settings_leave();
+    return finish("radio_transition_refuses_settings");
+}
+
+/* A switch that finishes at once ends its admission with the call. */
+static int s_sync_switch_releases(void) {
+    start();
+    znr_grant_t g;
+    claim_ok(1, 7, 0, &g);
+    znr_target_t ho;
+    target_hotspot(&ho, "zn-hot", NULL);
+    switch_ok(&g, &ho);
+    expect_mode(ZN_LINK_MODE_HOTSPOT, ZN_LINK_PHASE_UP);
+    CHECK(!znr_adm_radio_active());
+    CHECK(znr_adm_settings_enter());
+    znr_adm_settings_leave();
+    return finish("sync_switch_releases");
+}
+
+/* N91: a switch that waits with no driver action in flight (a scan drain) is an
+ * open transition: it holds admission until its deadline reports. */
+static int s_drain_wait_holds_admission(void) {
+    start();
+    znr_grant_t g;
+    claim_ok(1, 7, 0, &g);
+    znr_target_t st;
+    target_station(&st, "zn-saved");
+    switch_ok(&g, &st);
+    expect_mode(ZN_LINK_MODE_STATION, ZN_LINK_PHASE_UP);
+    F.scan_busy = true;
+    znr_target_t ho;
+    target_hotspot(&ho, "zn-hot", NULL);
+    switch_ok(&g, &ho);
+    CHECK(!znr_radio_service_quiet());
+    CHECK(znr_adm_radio_active());        /* open, though no action waits */
+    CHECK(!znr_adm_settings_enter());
+    step_n(1, 60000);                     /* the drain deadline reports the abort */
+    CHECK(!znr_adm_radio_active());
+    CHECK(znr_adm_settings_enter());
+    znr_adm_settings_leave();
+    F.scan_busy = false;
+    return finish("drain_wait_holds_admission");
 }
 
 typedef int (*scenario_fn)(void);
@@ -983,6 +1082,10 @@ static const struct {
     {"async_stop_protected_key", s_async_stop_protected_key},
     {"second_switch_keeps_target", s_second_switch_keeps_target},
     {"publish_dedupe", s_publish_dedupe},
+    {"settings_holds_entries", s_settings_holds_entries},
+    {"radio_transition_refuses_settings", s_radio_transition_refuses_settings},
+    {"sync_switch_releases", s_sync_switch_releases},
+    {"drain_wait_holds_admission", s_drain_wait_holds_admission},
 };
 
 int main(int argc, char **argv) {

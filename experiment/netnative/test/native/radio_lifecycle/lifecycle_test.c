@@ -443,6 +443,7 @@ static void quiesce_retry_after_incomplete(void) {
 
 struct loop {
     int stop;
+    int started;  // set once the poster is inside a claim call
     int ok;
     int busy;
 };
@@ -453,6 +454,7 @@ static void *claim_loop(void *arg) {
     struct loop *l = arg;
     fk_set_core(1);
     while (!__atomic_load_n(&l->stop, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&l->started, 1, __ATOMIC_RELEASE);
         znr_grant_t g;
         int fresh = 0;
         int rc = znr_radio_dispatch_table()->claim(NULL, 1, 1, 0, &g, &fresh);
@@ -470,9 +472,17 @@ static void racing_posts_after_close(void) {
     // at a different point each round. After the close no post is admitted, and
     // nothing is served.
     for (int round = 0; round < 50; round++) {
-        struct loop l = {0, 0, 0};
+        struct loop l = {0, 0, 0, 0};
         pthread_t t;
         CHECK(pthread_create(&t, NULL, claim_loop, &l) == 0);
+        // Wait until the poster has made its first claim call. Otherwise a scheduler
+        // that has not run the poster yet by the close leaves it with no call at all,
+        // and the busy count below would be 0 with nothing wrong in the runtime.
+        for (int spins = 0; spins < 10000 && !__atomic_load_n(&l.started, __ATOMIC_ACQUIRE); spins++) {
+            struct timespec tick = {0, 100000L};
+            nanosleep(&tick, NULL);
+        }
+        CHECK(__atomic_load_n(&l.started, __ATOMIC_ACQUIRE) == 1);
         struct timespec before = {0, 20000L * (round % 5)};
         nanosleep(&before, NULL);
         CHECK(znr_radio_dispatch_close());
