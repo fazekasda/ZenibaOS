@@ -49,14 +49,15 @@
 // (znx_wifi_trial) and the profile transaction (zpv_writing). It takes no lock of
 // this binding and calls into no radio code, as znet_radio_runtime.h requires.
 //
-// Saved-profile sync. The Settings facade (zeniba_wifi_native.c) calls one of the
-// two hooks below after each successful Settings write, through the macros, so the
+// Saved-profile sync. The Settings facade (zeniba_wifi_native.c) calls the hook
+// macros below after each successful Settings write, so the
 // radio's saved record matches the Settings selection:
-//   ZNR_SAVED_SELECTED(ssid, sl, key, kl)  the network Settings now selects, with its key;
-//   ZNR_SAVED_CHANGED()                    any other change: the record is forgotten.
+//   ZNR_SAVED_EDIT(rc, selected, ssid, sl, key, kl)  a successful save or replace: the
+//                                                   network Settings now selects, with its
+//                                                   key, or any other change (forgotten).
 // Fail closed: a refused record, or a change whose key the caller does not have,
 // leaves no record. The radio then refuses a join of the saved selection instead
-// of joining a stale one. Both hooks take only the saved-selection lock, so they
+// of joining a stale one. The hooks take only the saved-selection lock, so they
 // may run on core 1.
 
 // Remaining requirements (not in this slice; each belongs to a gated row):
@@ -173,11 +174,33 @@ uint32_t znr_lifecycle_settings_busy(void);
 
 znr_lifecycle_stats_t znr_lifecycle_stats(void);
 
+// Hook sites. With the gate at 0 each macro expands to nothing, so the facade's
+// arguments are not evaluated and no code is emitted: the existing images keep
+// their linked size and their audit pins. Only the gated build evaluates them.
+//   ZNR_SAVED_EDIT(rc, selected, ssid, sl, key, kl)  a save or replace that succeeded
+//                                                    (rc == 0): selected stores the
+//                                                    record, otherwise it is forgotten.
+//   ZNR_SAVED_CHANGED_ON_OK(rc)                      a change that succeeded (rc == 0).
+//   ZNR_SAVED_CHANGED_IF(cond)                       a change before its outcome is known.
+//   ZNR_SAVED_CHANGED()                              an unconditional change.
 #if ZNR_RADIO_LIFECYCLE
-#define ZNR_SAVED_SELECTED(ssid, sl, key, kl) ((void)znr_lifecycle_saved_selected((ssid), (sl), (key), (kl)))
+#define ZNR_SAVED_EDIT(rc, selected, ssid, sl, key, kl) \
+    do { \
+        if ((rc) == 0) { \
+            if (selected) { \
+                (void)znr_lifecycle_saved_selected((ssid), (sl), (key), (kl)); \
+            } else { \
+                znr_lifecycle_saved_changed(); \
+            } \
+        } \
+    } while (0)
+#define ZNR_SAVED_CHANGED_ON_OK(rc) do { if ((rc) == 0) { znr_lifecycle_saved_changed(); } } while (0)
+#define ZNR_SAVED_CHANGED_IF(cond) do { if (cond) { znr_lifecycle_saved_changed(); } } while (0)
 #define ZNR_SAVED_CHANGED() znr_lifecycle_saved_changed()
 #else
-#define ZNR_SAVED_SELECTED(ssid, sl, key, kl) ((void)0)
+#define ZNR_SAVED_EDIT(rc, selected, ssid, sl, key, kl) ((void)0)
+#define ZNR_SAVED_CHANGED_ON_OK(rc) ((void)0)
+#define ZNR_SAVED_CHANGED_IF(cond) ((void)0)
 #define ZNR_SAVED_CHANGED() ((void)0)
 #endif
 

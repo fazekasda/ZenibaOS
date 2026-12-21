@@ -12,6 +12,7 @@
 #include "extmod/vfs.h"
 
 #include "profile_vfs.h"
+#include "../runtime/znet_radio_lifecycle.h"
 
 // The attached VFS object, a GC root while attached and MP_OBJ_NULL
 // otherwise. The owner detaches before a soft reset.
@@ -160,9 +161,13 @@ void zpv_end(zpv_txn_t *t) {
     }
 }
 
+#if ZNR_RADIO_LIFECYCLE
+// Only the gated radio lifecycle reads this (N89). Compiled out otherwise, so the
+// gate-off image links no new code.
 int zpv_writing(void) {
     return s_busy != 0;
 }
+#endif
 
 // One guarded method call. Only this frame calls nlr_push, and after a
 // longjmp it reads nothing but the buffer, so no caller variable can be

@@ -473,14 +473,7 @@ static mp_obj_t zw_save(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_ar
     zwn_summary_t sum;
     zwn_err_t e;
     int rc = R->save(s, sl, k, kl, mp_obj_is_true(a[2].u_obj), &sum, &e);
-    // N89: the radio's saved record follows the Settings selection (no-op unless enabled).
-    if (rc == 0) {
-        if (mp_obj_is_true(a[2].u_obj)) {
-            ZNR_SAVED_SELECTED(s, sl, k, kl);
-        } else {
-            ZNR_SAVED_CHANGED();
-        }
-    }
+      ZNR_SAVED_EDIT(rc, mp_obj_is_true(a[2].u_obj), s, sl, k, kl);
     return finish_edit(rc, &sum, &e);
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(zw_save_obj, 1, zw_save);
@@ -496,9 +489,7 @@ static mp_obj_t zw_select(mp_obj_t ssid) {
     zwn_err_t e;
     // N89: a selection carries no key here, so it leaves no radio record (fail closed).
     int rc = R->select(s, sl, &sum, &e);
-    if (rc == 0) {
-        ZNR_SAVED_CHANGED();
-    }
+    ZNR_SAVED_CHANGED_ON_OK(rc);
     return finish_edit(rc, &sum, &e);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zw_select_obj, zw_select);
@@ -510,9 +501,7 @@ static mp_obj_t zw_forget(mp_obj_t ssid) {
     zwn_summary_t sum;
     zwn_err_t e;
     int rc = R->forget(s, sl, &sum, &e);
-    if (rc == 0) {
-        ZNR_SAVED_CHANGED();
-    }
+    ZNR_SAVED_CHANGED_ON_OK(rc);
     return finish_edit(rc, &sum, &e);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zw_forget_obj, zw_forget);
@@ -527,13 +516,7 @@ static mp_obj_t zw_replace(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw
     zwn_summary_t sum;
     zwn_err_t e;
     int rc = R->replace(o, ol, s, sl, k, kl, mp_obj_is_true(a[3].u_obj), &sum, &e);
-    if (rc == 0) {
-        if (mp_obj_is_true(a[3].u_obj)) {
-            ZNR_SAVED_SELECTED(s, sl, k, kl);
-        } else {
-            ZNR_SAVED_CHANGED();
-        }
-    }
+    ZNR_SAVED_EDIT(rc, mp_obj_is_true(a[3].u_obj), s, sl, k, kl);
     return finish_edit(rc, &sum, &e);
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(zw_replace_obj, 2, zw_replace);
@@ -554,9 +537,7 @@ static mp_obj_t zw_edit(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_ar
     zwn_summary_t sum;
     zwn_err_t e;
     int rc = R->edit(s, sl, n, nl, k, kl, &sum, &e);
-    if (rc == 0) {
-        ZNR_SAVED_CHANGED();
-    }
+    ZNR_SAVED_CHANGED_ON_OK(rc);
     return finish_edit(rc, &sum, &e);
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(zw_edit_obj, 1, zw_edit);
@@ -642,9 +623,7 @@ static mp_obj_t zw_join_network(size_t n_args, const mp_obj_t *pos_args, mp_map_
     zwn_err_t e;
     int rc = R->join_network(s, sl, k, kl, mp_obj_is_true(a[2].u_obj), r, rl, mp_obj_is_true(a[4].u_obj), timeout, &t, &e);
     // N89: a join that saves may change the selection before its outcome is known.
-    if (mp_obj_is_true(a[2].u_obj)) {
-        ZNR_SAVED_CHANGED();
-    }
+    ZNR_SAVED_CHANGED_IF(mp_obj_is_true(a[2].u_obj));
     if (rc != 0) {
         raise_err(&e);
     }
