@@ -71,7 +71,11 @@
 // starts a trial, the caller's SSID and key are copied into a pending copy. Each poll
 // settles that copy: a saved join stores it, a failed save (uncertain) forgets the
 // record, and a failed, cancelled or replaced join wipes the copy and keeps the
-// committed record.
+// committed record. A save-join whose values do not fit the copy still runs, tracked
+// without a copy: its save forgets the record instead of keeping the old one. A cancel
+// settles the copy at once, and quiesce and VM reset wipe any copy under the port lock,
+// whatever they prove. A quiesce or VM reset refused off the hardware core changes
+// nothing, the copy included. No copy outlives its trial's teardown.
 //
 // Still not synced: a select to a network the record does not name. The facade has
 // no key for it (requirement 1), so the record is forgotten and the radio refuses

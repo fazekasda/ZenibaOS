@@ -4505,8 +4505,11 @@ CMAKE
   # N89: the production radio lifecycle (firmware/runtime/znet_radio_lifecycle.c)
   # over the N88 runtime and dispatch, with fake board, service, Settings and
   # clock: 25 scenarios with a real core 1 thread, the Settings hook compile check
-  # with the gate off and on, and twelve planted mutants (N90: 27 scenarios, the two
-  # stuck-caller teardown contracts included). Gated: no image links it.
+  # with the gate off and on, and sixteen planted mutants (N90: 27 scenarios, the two
+  # stuck-caller teardown contracts included; N92 follow-up: the pending join copy is
+  # wiped by quiesce and VM reset, 3 scenarios and 4 mutants; N93 review: a quiesce or
+  # VM reset refused off core 0 keeps the copy, 2 scenarios and 2 mutants, 32 scenarios
+  # and 18 mutants in all). Gated: no image links it.
   radioLifecycleTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-radio-lifecycle-tests";
     src = fs.toSource {
@@ -4539,9 +4542,9 @@ CMAKE
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'radio lifecycle host tests: ok' test-log
-      grep -qx 'ok   all 27 lifecycle scenarios pass' test-log
+      grep -qx 'ok   all 32 lifecycle scenarios pass' test-log
       grep -qx 'ok   the Settings hooks compile with the gate off and on' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 12
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 18
       mkdir "$out"
       cp test-log "$out/"
     '';
@@ -4552,9 +4555,10 @@ CMAKE
   # directions, under one atomic word. Host only, with a race seam that orders the
   # two sides inside the compare-and-swap window, real threads on both sides, and
   # the Settings station wrappers of zeniba_wifi_native.c compiled from their real
-  # source with the gate off and on: 11 scenarios, 11 wrapper scenarios each gate,
-  # the pending join copy (znet_saved_join.c) with 7 planted mutants, and 31 planted
-  # mutants in all. Gated: no image links it.
+  # source with the gate off and on: 11 scenarios, 12 wrapper scenarios each gate (the
+  # cancel settles its copy), the pending join copy (znet_saved_join.c) with 9 scenarios
+  # and 10 planted mutants (the unstaged path among them), and 35 planted mutants in all.
+  # Gated: no image links it.
   radioAdmissionTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-radio-admission-tests";
     src = fs.toSource {
@@ -4580,10 +4584,10 @@ CMAKE
       [ "$status" -eq 0 ]
       grep -qx 'radio admission host tests: ok' test-log
       grep -qx 'ok   all 11 admission scenarios pass' test-log
-      grep -qx 'ok   Settings station wrappers, gate 0 (11 scenarios)' test-log
-      grep -qx 'ok   saved join state machine (8 scenarios)' test-log
-      grep -qx 'ok   Settings station wrappers, gate 1 (11 scenarios)' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 31
+      grep -qx 'ok   Settings station wrappers, gate 0 (12 scenarios)' test-log
+      grep -qx 'ok   saved join state machine (9 scenarios)' test-log
+      grep -qx 'ok   Settings station wrappers, gate 1 (12 scenarios)' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 35
       mkdir "$out"
       cp test-log "$out/"
     '';

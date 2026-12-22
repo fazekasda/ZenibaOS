@@ -197,7 +197,16 @@ static int f_join_network(const uint8_t *a, size_t b, const uint8_t *c, size_t d
     }
     return fake_join_rc;
 }
-static int f_cancel_join(zwn_trial_t *out, zwn_err_t *err) { note(); (void)out; (void)err; return 0; }
+static bool fake_cancel_sets;    /* the fake cancel moves the trial to CANCELLED */
+static int f_cancel_join(zwn_trial_t *out, zwn_err_t *err) {
+    note();
+    (void)out;
+    (void)err;
+    if (fake_cancel_sets && fake_trial_on) {
+        fake_trial.phase = ZWN_T_CANCELLED;
+    }
+    return 0;
+}
 static int f_trial(zwn_trial_t *out) {
     if (!fake_trial_on) {
         return 0;
@@ -242,6 +251,7 @@ static void reset_fake(void) {
     fake_join_rc = 0;
     fake_join_phase = ZWN_T_JOINING;
     fake_poll_sets = false;
+    fake_cancel_sets = false;
 }
 
 /* ---- scenarios ------------------------------------------------------------------------ */
@@ -552,6 +562,47 @@ static void check_select_record(void) {
     znr_adm_radio_end();
 }
 
+/* N92 follow-up: a cancelled join is terminal. Its pending copy is settled by the cancel
+ * itself, under the port lock and admission, with the phase the cancel left, so no later
+ * poll can still store it. A cancel that admission refuses runs nothing and settles
+ * nothing. Gate 0 has no pending copy, so its cancel is the plain call. */
+static void check_cancel_settles_copy(void) {
+    static const uint8_t ssid[] = "zn";
+    static const uint8_t key[] = "pw";
+    zwn_err_t e;
+    zwn_trial_t t;
+    real_rules = &fake_rules;
+
+    reset_fake();
+    CHECK(lk_join_network(ssid, 2, key, 2, 1, NULL, 0, 0, 1000, &t, &e) == 0);
+    CHECK(calls == 1);
+
+    /* The counters only: reset_fake would also forget the trial the join started. */
+    calls = 0;
+    join_settle_calls = 0;
+    fake_cancel_sets = true;
+    CHECK(lk_cancel_join(&t, &e) == 0);
+    CHECK(calls == 1 && port_depth == 0);
+    if (GATED) {
+        CHECK(join_settle_calls == 1 && settle_have && settle_n == 1);
+        CHECK(settle_phase == ZWN_T_CANCELLED);
+    } else {
+        CHECK(join_settle_calls == 0);
+    }
+
+    if (GATED) {
+        reset_fake();
+        fake_trial_on = true;
+        fake_trial.n = 2;
+        fake_trial.phase = ZWN_T_JOINING;
+        CHECK(znr_adm_radio_begin());
+        CHECK(lk_cancel_join(&t, &e) == -1);
+        CHECK(e.kind == ZWN_E_WIFI);
+        CHECK(calls == 0 && join_settle_calls == 0 && port_depth == 0);
+        znr_adm_radio_end();
+    }
+}
+
 /* Attach and reset end any pending join, so its copy is wiped with the trial it belonged
  * to. Each also runs under the port lock, and each leaves the committed record forgotten. */
 static void check_pending_drop(void) {
@@ -755,7 +806,8 @@ int main(int argc, char **argv) {
     check_profile_writes_sync();
     check_attach_reset();
     check_pending_drop();
-    scenario_count = 11;
+    check_cancel_settles_copy();
+    scenario_count = 12;
     if (failed == 0) {
         printf("ok   Settings station wrappers, gate %d (%d scenarios)\n", GATED, scenario_count);
         return 0;

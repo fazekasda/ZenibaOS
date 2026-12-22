@@ -163,7 +163,7 @@ if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ] && [ -f "$work/lk_region.i
     'poll_skips_admission' 'join_arms_refused' 'join_arms_without_save'
     'settle_skipped_in_poll' 'profile_hook_after_leave' 'failed_save_keeps_record'
     'attach_keeps_record' 'reset_keeps_record' 'disable_keeps_record'
-    'select_always_forgets' 'attach_keeps_pending' 'reset_keeps_pending')
+    'select_always_forgets' 'attach_keeps_pending' 'reset_keeps_pending' 'cancel_settle_skipped')
   region_edits=(
     's/if \(znr_adm_settings_enter\(\)\) \{/if (1) {/g'
     's/znr_adm_settings_leave\(\);/(void)0;/g'
@@ -179,6 +179,7 @@ if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ] && [ -f "$work/lk_region.i
     's/ZNR_SAVED_SELECT\(r, ssid, sl\)/ZNR_SAVED_CHANGED()/'
     's/(real_rules->attach\(service\);\n    ZNR_SAVED_CHANGED\(\);\n    )ZNR_SAVED_JOIN_DROP\(\);/$1(void)0;/'
     's/(real_rules->reset\(\);\n    ZNR_SAVED_CHANGED\(\);\n    )ZNR_SAVED_JOIN_DROP\(\);/$1(void)0;/'
+    's/(r = real_rules->cancel_join\(out, err\);\n        zwn_trial_t t;\n        memset\(&t, 0, sizeof t\);\n        bool have = real_rules->trial\(&t\) != 0;\n        )znr_lifecycle_saved_join_settle\(have, t\.n, t\.phase\);/$1(void)have;/'
   )
   cp "$work/lk_region.inc" "$work/lk_region.orig"
   for m in "${!region_edits[@]}"; do
@@ -222,15 +223,19 @@ fi
 if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ]; then
   sj_labels=('join_start_arms_without_arm' 'joining_settle_drops_copy'
     'uncertain_save_keeps_record' 'failed_join_stores' 'settle_ignores_trial'
-    'drop_keeps_key' 'start_keeps_earlier_copy')
+    'drop_keeps_key' 'start_keeps_earlier_copy' 'unstaged_saved_stores'
+    'unstaged_not_marked' 'unstaged_not_settled')
   sj_edits=(
-    's/if \(!arm \|\| n == 0/if (!(arm || 1) || n == 0/'
+    's/    if \(!arm\) \{\n        return;\n    \}/    if (0 \&\& !arm) {\n        return;\n    }/'
     's|case ZWN_T_JOINING:\n        return; // still pending|case ZWN_T_JOINING:\n        break; // still pending|'
-    's|ops->forget\(\);|(void)0;|'
+    's|(case ZWN_T_NOT_SAVED:\n        // The save may have partly run: the record cannot be trusted\.\n        )ops->forget\(\);|$1(void)0;|'
     's|    case ZWN_T_SAVED:\n|    case ZWN_T_FAILED:\n    case ZWN_T_SAVED:\n|'
     's#if \(!have \|\| n != p->n\) \{#if (!have || (n != p->n \&\& 0)) {#'
     's|wipe\(p, sizeof \*p\);|wipe(p, sizeof p->armed);|'
     's|    znr_saved_join_drop\(p\);\n    if \(!arm|    if (!arm|'
+    's|(// Saved with no copy to record[^\n]*\n\s*)ops->forget\(\);|$1ops->store(p->ssid, p->ssid_len, p->key, p->key_len);|'
+    's|        p->unstaged = true;\n        p->n = n;|        p->n = n;|'
+    's|if \(!p->armed && !p->unstaged\) \{|if (!p->armed) {|'
   )
   sj_original=$work/original-saved-join.c
   cp "$sj_src" "$sj_original"

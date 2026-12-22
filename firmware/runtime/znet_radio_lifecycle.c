@@ -36,6 +36,11 @@
 int znx_wifi_trial(zwn_trial_t *out);
 int zpv_writing(void);
 
+// The pending copy of a join that saves (N92, znet_saved_join.h). Only the port lock
+// touches it: the facade calls its settle and start inside the locked wrappers, and the
+// teardowns wipe it under the lock.
+static znr_saved_join_t pending_join;
+
 static struct {
     // The board start was entered. From then on the hardware may be touched, even
     // if the boot failed. A teardown must then prove quiet; it may not assume
@@ -138,11 +143,18 @@ static bool drive_to_quiet(void) {
     }
 }
 
-bool znr_lifecycle_quiesce(const znr_lifecycle_owner_t *owners, size_t n, uint8_t cause) {
-    if (zrb_core() != ZRB_HW_CORE) {
-        L.stats.quiesce_refused++;
-        return false;
-    }
+// N92 follow-up: a teardown or reset that passes the core check leaves no pending join
+// copy behind, whatever it proved. A call refused off the hardware core changes nothing,
+// the copy included: the radio keeps running and the trial still settles. The copy is
+// taken under the port lock, as its settle is. The lock is not held by these callers
+// (the service steps above take it in the poll).
+static void wipe_pending_join(void) {
+    zwn_port_lock();
+    znr_saved_join_drop(&pending_join);
+    zwn_port_unlock();
+}
+
+static bool quiesce_steps(const znr_lifecycle_owner_t *owners, size_t n, uint8_t cause) {
     // Admission closes first. A post racing this call is either refused or was
     // admitted before it and is dropped here. Nothing posted later is taken.
     if (!znr_radio_dispatch_close()) {
@@ -177,11 +189,18 @@ bool znr_lifecycle_quiesce(const znr_lifecycle_owner_t *owners, size_t n, uint8_
     return true;
 }
 
-bool znr_lifecycle_vm_reset(void) {
+bool znr_lifecycle_quiesce(const znr_lifecycle_owner_t *owners, size_t n, uint8_t cause) {
+    // A call off the hardware core is refused before anything changes.
     if (zrb_core() != ZRB_HW_CORE) {
-        L.stats.vm_reset_refused++;
+        L.stats.quiesce_refused++;
         return false;
     }
+    bool ok = quiesce_steps(owners, n, cause);
+    wipe_pending_join();
+    return ok;
+}
+
+static bool vm_reset_steps(void) {
     // Close, then wait for core 1 callers to leave, then reset, then reopen. A
     // caller that cannot leave in time, or a reopen that cannot be shown, fails the
     // reset closed: the result is false and nothing reports success with admission
@@ -223,6 +242,17 @@ bool znr_lifecycle_vm_reset(void) {
     return true;
 }
 
+bool znr_lifecycle_vm_reset(void) {
+    // A call off the hardware core is refused before anything changes.
+    if (zrb_core() != ZRB_HW_CORE) {
+        L.stats.vm_reset_refused++;
+        return false;
+    }
+    bool ok = vm_reset_steps();
+    wipe_pending_join();
+    return ok;
+}
+
 // ---- Settings ----------------------------------------------------------------------
 
 bool znr_lifecycle_saved_selected(const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl) {
@@ -247,8 +277,6 @@ bool znr_lifecycle_saved_names(const uint8_t *ssid, size_t sl) {
 
 // The pending copy of a join that saves (N92). Only the port lock touches it: the
 // facade calls these inside its locked wrappers, on either core.
-static znr_saved_join_t pending_join;
-
 static void store_joined(const uint8_t *ssid, size_t sl, const uint8_t *key, size_t kl) {
     (void)znr_lifecycle_saved_selected(ssid, sl, key, kl);
 }
