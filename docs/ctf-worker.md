@@ -11,10 +11,10 @@ CTF Controls is task CTF08. Until it is merged, the package has no `main.py`. Th
 | `state` | `why` | What happens next |
 | --- | --- | --- |
 | `nostore` | `waiting for the store`, `reading the settings`, `reading the scores` | Passes in a moment, at every start and after a save or reset. In an image without the store the first one stays. |
-| `nostore` | `cannot read the settings` | Stays. The worker has tried four times, one second apart, because `ENODEV` can also mean that memory ran out. |
+| `nostore` | `cannot read the settings` | Stays. The worker has tried four times, one or two seconds apart, because `ENODEV` can also mean that memory ran out. |
 | `nostore` | `other scoring rules` | Stays. Something else wrote the season during a game, and the game has ended. |
 | `invalid` | `no settings.json`, `larger than 2048 bytes`, or the field and reason from `settings.py` | Stays until the file is corrected over USB and the badge restarts |
-| `off` | `cannot read the scores` | The season is damaged or cannot be read, also after four tries. Controls can start again, reset the season or save another season name. |
+| `off` | `cannot read the scores` | The season is damaged or cannot be read, after four tries or at a `start`. Controls can start again, reset the season or save another season name. |
 | `off`, `on` | Empty | |
 
 `stopping` is an answer nobody sees in these two modes, because `stop` ends everything within one callback. The hotspot will need time for it.
@@ -24,9 +24,9 @@ CTF Controls is task CTF08. Until it is merged, the package has no `main.py`. Th
 ## Notes for every client
 
 - Get a token from `lookup("ctf")` and send every request to it. After a restart the old token is `MISSING`, so a session ID never reaches a later game. The first session of every run has the ID 1.
-- `busy` as a reply to any request means that nothing has changed. Send the same request again after a second. It is the answer when memory runs out, when an award for this challenge is being saved, and for changes in Controls while a save, a reset or a start is under way.
+- `busy` as a reply to any request means that nothing has changed. The one exception is a `join` that runs out of memory: with 16 idle nicknames the game may have forgotten them, their wrong tries and waits included. Send the same request again after a second. It is the answer when memory runs out, when an award for this challenge is being saved, and for changes in Controls while a save, a reset or a start is under way.
 - The reply to a right answer, to `save`, `reset` and `start` waits for flash. Flash takes time, and so does a repeated step after memory ran out, so give these requests a timeout of 10 seconds or more. A request that timed out can be sent again: a solved challenge is then `ok` with `new` false.
-- `rev` changes with every join, end, award and state, with the draft, and with `open` and `accept`. A wrong answer does not change it.
+- `rev` changes with every join, end, award and state, with the draft, with `open` and `accept`, and with a `start` that is refused with `store` or `season`, because the reason in `why` can change. A wrong answer does not change it.
 - `board`, `join` and every request with a session ID are answered with `state` unless a game is on. `text` works always.
 
 ### Citizen (CTF09)
@@ -58,7 +58,7 @@ The worker does three things, all in callbacks: it answers a request, handles an
 
 Work for the store is a list of jobs, and one job at a time has a request there. A job stays in the list until its reply is sent. If a step raises for lack of memory, the job repeats that step at the next tick. A late, doubled or lost event changes nothing, because the result is taken once and the timer looks for it, too.
 
-Replies are made before the state changes, also the one to a wrong answer, which counts as a try. A request that runs out of memory is therefore `busy`, has changed nothing and can be repeated. Keep this order in new requests.
+Replies are made before the state changes, also the one to a wrong answer, which counts as a try. A request that runs out of memory is therefore `busy` and can be repeated. Apart from the `join` above it has changed nothing. Keep this order in new requests.
 
 MicroPython leaves out the arguments of an exception that it raises without memory. The worker takes every exception without arguments for that. All other exceptions are defects and end it.
 
@@ -78,7 +78,7 @@ All imports are at the top of the module, and the only later one is `import zeni
 
 | What | Figure |
 | --- | --- |
-| `worker.py` | 23,975 bytes, limit 65,536 |
+| `worker.py` | 24,111 bytes, limit 65,536 |
 | Largest reply | 288 bytes as sent today (`get`), 321 with every string at its limit (`picks`), limit 512 |
 | Loaded modules of the package | About 55,000 bytes |
 | A full season of 64 players, two sessions and all their rounds | 42,848 bytes |

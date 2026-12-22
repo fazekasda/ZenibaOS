@@ -360,9 +360,7 @@ class Worker:
             return ERR["args"]
         try:
             d = d.replace(**change)
-        except ValueError as e:
-            if no_memory(e):
-                raise
+        except ValueError:  # also without arguments it is a refusal
             return ERR["args"]
         out = {"dirty": not d == self.settings}
         self.draft = d
@@ -522,6 +520,9 @@ class Worker:
             self.rev += 1
             self.finish(job, job.out)
         elif kind == "start":
+            if error:
+                self.scores, self.why = False, "cannot read the scores"
+                self.rev += 1
             self.finish(job, refused if error else self.begin(job.value))
         elif kind == "mail":
             self.finish(job, None)  # messages are refused or kept without it, too
@@ -538,7 +539,6 @@ class Worker:
         self.settings = self.draft = self.scores = None
         self.rev += 1
         job.out = out
-        job.tries = 0
         self.again(job, "settings")
 
     def loaded(self, job):
@@ -590,6 +590,7 @@ class Worker:
         # HOTSPOT: draw the key and bring the network up before this.
         self.game = g
         self.state, self.why, self.open = "on", "", True
+        self.scores = True  # it was read again
         self.accept = self.settings.inbox["acceptMessages"]
         self.limits = True
         self.rev += 1

@@ -325,6 +325,7 @@ def play():
     note(r.admin("get"))
     note(r.admin("set", "relay", 0))
     note(r.admin("set", "ranges", 0))
+    note(r.admin("set", "players", 3))  # refused, with or without memory
     note(r.admin("revert"))
     note(r.admin("revert"))  # without a draft that it would free
     note(r.admin("set", "relay", 0))

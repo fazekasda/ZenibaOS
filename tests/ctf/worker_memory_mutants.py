@@ -47,6 +47,7 @@ MUTANTS = (
     ("no memory while the settings are read is a bad file",
      [("            s, bad = schema.parse(job.value[0])\n", "            try:\n                s, bad = schema.parse(job.value[0])\n"
        "            except MemoryError:\n                s, bad = None, (\"\", \"?\")\n")], "Error"),
+    ("set answers args when memory runs out", [("        except ValueError:  # also without", "        except (ValueError, MemoryError):  # also without")], "reply "),
     ("memory is needed after a wrong try is counted", [("        return wrong\n", "        bytearray(4096)\n        return wrong\n")], "busy, but"),
     ("the reply to a set is made after the change",
      [("        out = {\"dirty\": not d == self.settings}\n        self.draft = d\n", "        self.draft = d\n        bytearray(4096)\n        out = {\"dirty\": not d == self.settings}\n")],

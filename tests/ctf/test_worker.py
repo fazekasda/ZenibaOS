@@ -302,9 +302,15 @@ def solve(sh, sid, id, kind="code"):
     return ask(sh, *answer(sh, sid, id, kind))
 
 
-def begin(sh, **options):
+def scores(sh):
+    """The row of ready about the season."""
+    return [r[1:] for r in admin(sh, "ready").get("rows", ()) if r[0] == "Scores"][0]
+
+
+def begin(sh):
     """Starts the game and returns the sessions of Ada and Bob."""
     check(admin(sh, "start") == {"state": "on"}, "the game starts")
+    check(scores(sh) == [True, hello(sh)["season"]] and hello(sh)["why"] == "", "ready says that the scores are fine (%r)" % (scores(sh),))
     return [ask(sh, "join", n)["sid"] for n in ("Ada", "Bob")]
 
 
@@ -606,7 +612,9 @@ def case_draft():
     check(hello(sh)["season"] == "hamburg-1" and h.read("/system/" + JSON) == document(), "the draft is only a draft")
     check(admin(sh, "start") == {"err": "dirty"}, "no start with a draft")
     check(["Changes", False, "not saved"] in admin(sh, "ready").get("rows", ()), "ready says so")
+    r1 = hello(sh)["rev"]
     check(admin(sh, "revert") == {"dirty": False} and admin(sh, "get") == was, "revert")
+    check(hello(sh)["rev"] == r1 + 1, "revert changes rev")
     w0 = h.writes()
     check(admin(sh, "save") == {"ok": True} and h.writes() == w0, "a save without a change writes nothing")
     with open("/system/" + JSON, "wb") as f:
@@ -704,6 +712,7 @@ def case_save_reply():
     done()
 
 
+def case_busy():
     h.case("requests while a save or a reset reads again")
     for verb, name, error in (("save", "settings", EIO), ("save", "season", EIO), ("reset", "season", ENODEV)):
         sh = boot()
@@ -751,14 +760,39 @@ def case_damaged():
         else:
             with open(path, "wb") as f:
                 f.write(good)
-        if way != "retry":
-            check(state(sh) == ("off", "") and admin(sh, "ready").get("rows", ())[2][1] is True, "%s: the reason is gone" % way)
+        if way != "retry":  # there the start finds out
+            check(state(sh) == ("off", "") and scores(sh)[0] is True, "%s: the reason is gone" % way)
         a, b = begin(sh)
         check(hello(sh)["why"] == "" and solve(sh, a, "cache")["points"] == (25 if way == "retry" else 15), "%s: and it plays" % way)
         admin(sh, "stop")
         run(sh, 50)
         with open("/system/" + JSON, "wb") as f:
             f.write(document())  # the season as before
+    done()
+
+    h.case("a season that is damaged after the boot")
+    sh = boot()
+    begin(sh)
+    solve(sh, 1, "lease")
+    admin(sh, "stop")
+    done_restart(sh)
+    check(state(sh) == ("off", "") and scores(sh) == [True, "hamburg-1"], "it was read")
+    with open(path, "wb") as f:
+        f.write(good[:-1])
+    r1 = hello(sh)["rev"]
+    check(admin(sh, "start") == {"err": "store"} and state(sh) == ("off", "cannot read the scores") and hello(sh)["rev"] > r1 and
+          scores(sh) == [False, "cannot read the scores"], "start finds the damage and says so (%r)" % (scores(sh),))
+    f = Failing("reset_season", EIO)
+    q = send(["admin", ticket(), "reset", "hamburg-1"], 10000)
+    r1 = hello(sh)["rev"]
+    check(wait(sh, q) == (ipc.OK, {"err": "store"}), "a reset that fails is not a success after the reads (%r)" % (q[3],))
+    check(state(sh) == ("off", "cannot read the scores") and hello(sh)["rev"] > r1, "and the season is still damaged")
+    cs().reset_season("hamburg-1")
+    cs().award("hamburg-1", [["lease", 99]], "Eve", 0)
+    check(admin(sh, "start") == {"err": "season"} and state(sh) == ("off", "") and scores(sh) == [False, "other scoring rules"],
+          "a start that finds other rules says that instead (%r)" % (scores(sh),))
+    cs().reset_season("hamburg-1")
+    begin(sh)
     done()
 
 
@@ -811,14 +845,33 @@ def case_first_reads():
         check(ask(sh, "admin", "00000000", verb) == {"err": "denied"}, "%s is denied" % verb)
     done()
 
+    h.case("four tries for each of the two reads")
+    sh = boot("ctf", "ctf", 0)
+    f, g = Failing("settings", *[EIO] * 3), Failing("season", *[EIO] * 3)
+    run(sh, 4500)
+    r1 = hello(sh)["rev"]
+    check(state(sh)[0] == "nostore" and (f.calls, g.calls) == (4, 1), "the season has tries of its own (%d %d)" % (f.calls, g.calls))
+    run(sh, 5000)
+    check(state(sh) == ("off", "") and g.calls == 4 and hello(sh)["rev"] > r1, "and is read on the fourth (%d)" % g.calls)
+    done()
+    sh = boot("ctf", "ctf", 0)
+    Failing("season", *[EIO] * 4)
+    run(sh, 3000)
+    r1 = hello(sh)["rev"]
+    run(sh, 2000)
+    check(state(sh) == ("off", "cannot read the scores") and hello(sh)["rev"] == r1 + 1, "giving up changes rev")
+    begin(sh)  # the season can be read again
+    done()
+
 
 def case_start_errors():
     h.case("start and reset that fail")
     for error in (EIO, ENODEV):
         sh = boot()
         f = Failing("season", error)
-        check(admin(sh, "start") == {"err": "store"} and state(sh) == ("off", ""), "start with errno %d" % error)
-        check(admin(sh, "start") == {"state": "on"} and f.calls == 2, "the next start reads again")
+        check(admin(sh, "start") == {"err": "store"} and state(sh) == ("off", "cannot read the scores"), "start with errno %d" % error)
+        begin(sh)
+        check(f.calls == 2, "the next start reads again")
         done()
     sh = boot()
     a, b = begin(sh)
@@ -835,6 +888,7 @@ def case_start_errors():
         check(admin(sh, "reset", name) == {"err": "args"}, "reset needs the season's name, not %r" % (name,))
     check(saved(sh) == {"Ada": ["lease"]}, "nothing is deleted")
     admin(sh, "set", "cache", 1)
+    check(admin(sh, "reset", "wien-2") == {"err": "args"}, "the name comes before the draft")
     check(admin(sh, "reset", "hamburg-1") == {"err": "dirty"} and admin(sh, "get")["ch"][1] == ["cache", 1] and
           saved(sh) == {"Ada": ["lease"]}, "reset does not drop a draft")
     admin(sh, "revert")
