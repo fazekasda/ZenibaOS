@@ -18,8 +18,11 @@
 // port and waits, and core 0 answers in znhl_step(). Nothing but the
 // published words is shared, and core 1 never enters lwIP. The wait is
 // bounded by ZNHL_WAIT_MS. After it the request is withdrawn and http_listen()
-// raises OSError(EIO); nothing was opened then. An answer nobody collects
-// (core 1 was retired while it waited) is closed by a later step.
+// raises OSError(EIO); nothing was opened then. Stopping the instance does not
+// cut the wait short: the stop raises an exception that the caller sees when
+// the call returns, and the binding then closes the listener. So an answer
+// stays uncollected only when core 1 itself was reset or held up. A later step
+// closes that one.
 //
 //   IDLE   -> POSTED   core 1, after it wrote the request
 //   POSTED -> TAKEN    core 0
@@ -43,8 +46,25 @@
 // 24-bit counter above it, never zero. A call with a token that no longer
 // names its entry does nothing or returns ZNHT_T_IO.
 //
-// Close. close() is N33's graceful close: a FIN after the queued reply bytes,
-// or a reset when the peer sent bytes that nobody read.
+// Close. close() frees the token at once and the transport keeps the place.
+// It first waits until the peer acknowledged the bytes already sent, then
+// closes: a FIN, or a reset when the peer sent bytes that nobody read. It
+// watches the connection until the peer closed its side too. lwIP alone would
+// wait for ever: a peer that answers window probes resets lwIP's count of
+// them, and FIN_WAIT_1 has no time limit. Two deadlines end that with a reset:
+//
+//   ZNHL_STALL_MS  without progress. Progress is ZNHL_PROGRESS newly
+//                  acknowledged bytes, or everything acknowledged. Any other
+//                  segment is none, and neither is one byte at a time. After
+//                  the FIN it is the time the peer has for its own FIN. While
+//                  the binding still sends, send() fails after the same time.
+//   ZNHL_CLOSE_MS  after close(), whatever the peer does.
+//
+// An interface change and the service's stop reset what is left at once.
+//
+// Send limit. A connection has at most ZNHL_SEND_MAX unacknowledged bytes.
+// lwIP would take 6,400, nearly all of the heap that every connection of the
+// badge shares.
 
 #ifndef ZENIBA_ZNET_HTTP_LWIP_H
 #define ZENIBA_ZNET_HTTP_LWIP_H
@@ -61,6 +81,16 @@
 #define ZNHL_LISTENERS 4u
 #define ZNHL_CONNS 6u
 #define ZNHL_RX_FIRST 8u
+
+// Before lwIP has measured a peer's round trip, it sends a lost segment again
+// after 3 s and after 9 s. So 10 s allows two losses in a row.
+#define ZNHL_STALL_MS 10000u
+#define ZNHL_CLOSE_MS 20000u
+// One full segment (TCP_MSS). A reader that takes less in ZNHL_STALL_MS is
+// slower than 80 bytes a second.
+#define ZNHL_PROGRESS 800u
+// Two full segments, so a peer that acknowledges every second one keeps going.
+#define ZNHL_SEND_MAX 1600u
 
 #ifndef ZNHL_WAIT_MS
 #define ZNHL_WAIT_MS 200u
@@ -83,13 +113,17 @@ typedef struct {
     uint32_t ended;     // listeners ended by an interface change
     uint32_t accepted;  // connections given to the binding
     uint32_t full;      // accepts put off because every connection was in use
+    uint32_t stalled;   // sends failed for a peer without progress
+    uint32_t cut;       // closed connections reset at a deadline
 } znhl_stats_t;
 
 // All of these run on core 0.
 //
 // start: after the service's tables are up. Resets the binding, binds the
 // transport. stop: before the service resets its tables. Closes every server
-// and connection of the binding, then unbinds. Both are safe to repeat.
+// and connection of the binding, then unbinds. A second stop does nothing. A
+// second start without a stop between would clear tables that lwIP still
+// points into; the service never does that.
 void znhl_start(const znhl_port_t *port);
 void znhl_stop(uint32_t now);
 // The link: its interface epoch and its IPv4 address in network order, 0

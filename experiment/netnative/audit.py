@@ -1578,13 +1578,13 @@ CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # Measured on the image of this change (CTF11). reserve_distance is free
 # minus FREE_MIN_NETNATIVE: negative while the image misses the reserve.
 CTF_PINS = {
-    "firmware_use": 1823740,
-    "free": 273412,
-    "reserve_distance": -54268,
-    "static_sram": 338104,
-    "gc_heap": 173892,
+    "firmware_use": 1824284,
+    "free": 272868,
+    "reserve_distance": -54812,
+    "static_sram": 338232,
+    "gc_heap": 173764,
     "http_static": 43848,
-    "transport_static": 3488,
+    "transport_static": 3616,
 }
 CTF_RESERVE_VERDICT = "below"
 

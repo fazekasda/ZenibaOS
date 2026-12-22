@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """CTF11 HTTP transport test on the host.
 
-  micropython test_http_transport.py
+  micropython test_http_transport.py [heap]
 
 Runs on the zeniba-nethttplwip unix port: the network service of the CTF
 image with znet.http_listen(), the Rust session rules, the transport
 znet_http_lwip.c, the TCP leaves and the pinned lwIP core. `_nsvctest` plays
 the radio, DHCP and the clock. `_nhttest` holds TCP clients on the same stack
-and the two seams with which the test plays core 1.
+and the seams with which the test plays core 1.
+
+With `heap` it runs only the setup and heap(), for a build whose lwIP heap has
+the badge's size.
 """
 import gc
 import sys
@@ -26,7 +29,7 @@ EIO, EBADF, ENOMEM, ENODEV, EADDRINUSE = 5, 9, 12, 19, 98
 UP = 2
 PORT = 8080
 # _nhttest.transport() indices.
-OPENED, REFUSED, REMOTE, WITHDRAWN, EXPIRED, ENDED, ACCEPTED, FULL = range(8)
+OPENED, REFUSED, REMOTE, WITHDRAWN, EXPIRED, ENDED, ACCEPTED, FULL, STALLED, CUT = range(10)
 
 failed = []
 count = 0
@@ -139,6 +142,230 @@ def hello(req):
         req.reply(404, b"Missing")
 
 
+LONG = bytes((i * 31 + (i >> 8)) & 255 for i in range(30000))
+FITS = 7400  # the client's window takes 6,400; lwIP and the binding the rest
+streams = []
+
+
+def stream(req):
+    """/long and /fits get that many bytes, as fast as write() takes them."""
+    size = {"/long": len(LONG), "/fits": FITS}.get(req.path)
+    if size:
+        req.reply(200, length=size)
+        streams.append([req, 0, size])
+    else:
+        hello(req)
+
+
+def flow():
+    a.enter()
+    for item in list(streams):
+        req, at, size = item
+        try:
+            item[1] += req.write(LONG[at:min(at + 512, size)])
+        except OSError:
+            streams.remove(item)
+            continue
+        if item[1] == size:
+            streams.remove(item)
+
+
+def run(ms, each=None):
+    """Lets ms pass with the app offering its bytes; each() runs once a second."""
+    for k in range(ms // 50):
+        if each and k % 20 == 0:
+            each()
+        pump(1, 50)
+        flow()
+
+
+def held(clients, path):
+    """The clients ask for path and read nothing, until their windows are full."""
+    for i in clients:
+        c.connect(i, PORT, True)
+        c.send(i, get(path))
+        run(50)
+    for _ in range(100):
+        if all(len(c.received(i)) == 6400 for i in clients):
+            run(600)
+            return
+        run(50)
+    check(False, "a client that reads nothing gets one window")
+
+
+def gone(clients, name):
+    """The server has no connection left. A client whose window is shut does not
+    accept a reset, but the next thing it says is answered with one."""
+    check(c.server_pcbs()[0] == 0, name)
+    for i in clients:
+        c.release(i)
+        c.send(i, b"x")
+    run(200)
+    check(all(c.state(i)[2] != 0 for i in clients), name + ", with a reset")
+    check(c.binding()[1] == c.binding()[2], name + ", and no peer slot")
+    for i in clients:
+        c.end(i, 1)
+
+
+def quiet(i, half, port=PORT, owner=None):
+    """Client i has its reply and the server is about to close."""
+    owner = owner or a
+    c.connect(i, port, False)
+    until(lambda: c.state(i)[0], "client %d connects" % i)
+    c.send(i, get("/"))
+    if half:
+        c.end(i, 2)
+    for _ in range(40):
+        svc.poll()
+        owner.events()
+        n.advance(5)
+        if body(i) == b"Hello from Tufty":
+            break
+    n.advance(300)  # its delayed ACK
+    check(body(i) == b"Hello from Tufty" and c.server_pcbs()[1] == c.server_pcbs()[3] == 0,
+          "its reply arrived before the FIN")
+
+
+def stalls(srv):
+    """Clients that hold a connection, against the two deadlines. Returns the
+    server that is open at the end."""
+    a.handler = stream
+
+    five = range(5)
+    held(five, "/fits")
+    check(not streams and c.binding()[1] == c.binding()[2], "five replies are finished and closed")
+    check(c.server_pcbs()[0] == 5, "their connections still wait for the clients")
+    run(4000)
+    check(c.server_pcbs()[0] == 5, "they have some time")
+    run(7000)
+    gone(five, "a finished reply gives its connection up")
+
+    held([0], "/long")
+    streams[0][0].close()
+    run(4000)
+    check(c.server_pcbs()[0] == 1, "Request.close() gives sent bytes some time")
+    run(7000)
+    gone([0], "Request.close() gives its connection up")
+
+    held([0], "/long")
+    srv.close()
+    run(11000)
+    gone([0], "Server.close() gives its connection up")
+    a.enter()
+    srv = znet.http_listen(PORT)
+
+    held([0], "/long")
+    t = c.transport()
+    check(len(streams) == 1, "the app still offers bytes")
+    run(11000)
+    check(c.transport()[STALLED] == t[STALLED] + 1 and not streams, "a send to a stalled client fails")
+    gone([0], "an app that goes on gives its connection up")
+
+    held([0], "/long")
+    run(11000, lambda: c.trickle(0, 1))
+    gone([0], "a live client that takes a byte a second")
+    held([0], "/fits")
+    run(11000, lambda: c.trickle(0, 1))
+    gone([0], "a closing client that takes a byte a second")
+
+    held([0], "/long")
+    for _ in range(6):
+        c.trickle(0, 800)
+        run(5000)
+    check(len(streams) == 1 and c.state(0)[2] == 0, "a client that takes 800 bytes in 5 s is only slow")
+    c.release(0)
+    run(4000)
+    check(body(0) == LONG, "and gets all its bytes")
+    c.end(0, 0)
+    run(200)
+
+    # Progress at 9 s and 18 s after the close, then a client that does not
+    # close its side: only the limit after close() ends that before 28 s.
+    held([0], "/fits")
+    run(8000)
+    c.trickle(0, 800)
+    run(9000)
+    check(c.server_pcbs()[0] == 1, "progress starts the shorter deadline again")
+    c.release(0)
+    run(1000)
+    check(c.server_pcbs()[2] == 1 and len(body(0)) == FITS, "the FIN follows the last byte")
+    run(3000)
+    gone([0], "no close takes longer than 20 s")
+
+    # The three states in which the peer owes something after the last byte.
+    quiet(0, False)
+    run(500)
+    check(c.server_pcbs()[2] == 1, "FIN_WAIT_2: the client does not close")
+    run(8000)
+    check(c.server_pcbs()[2] == 1, "it has some time")
+    run(3000)
+    gone([0], "a client that never closes")
+    for half, state in ((False, 1), (True, 3)):
+        quiet(0, half)
+        c.deaf(0)
+        run(8000)
+        check(c.server_pcbs()[state] == 1, "the FIN is not answered")
+        run(3000)
+        check(c.server_pcbs()[0] == 0, "a client that vanished before the FIN")
+        c.end(0, 1)
+
+    # A place in use for a close holds up an accept no longer than that.
+    for i in range(6):
+        quiet(i, False)
+        run(50)
+    t = c.transport()
+    c.connect(6, PORT, False)
+    c.send(6, get("/"))
+    run(1000)
+    check(c.transport()[FULL] > t[FULL] and not c.received(6), "six closing connections hold up a seventh")
+    run(11000)
+    check(body(6) == b"Hello from Tufty", "until the first deadline")
+    for i in range(7):
+        c.end(i, 1)
+    run(200)
+    return srv
+
+
+def heap(srv):
+    """The badge's lwIP heap with clients that stop reading."""
+    a.handler = stream
+
+    c.connect(0, PORT, False)
+    c.send(0, get("/long"))
+    ms = 0
+    while body(0) != LONG and ms < 60000:
+        pump()
+        flow()
+        ms += 5
+    check(body(0) == LONG, "a client that reads gets all its bytes")
+    print("30,000 bytes took %d ms" % ms)
+    c.end(0, 0)
+    run(500)
+
+    print("lwIP heap left, no client: %d" % c.heap_left())
+    for i in range(3):
+        c.connect(i, PORT, True)
+        c.send(i, get("/long"))
+        run(1500)
+        print("lwIP heap left, %d stalled: %d" % (i + 1, c.heap_left()))
+        if i == 0:
+            c.connect(5, PORT, False)
+            c.send(5, get("/"))
+            run(1000)
+            check(body(5) == b"Hello from Tufty", "another client is answered beside a stalled one")
+            c.end(5, 0)
+    check(c.server_pcbs()[0] == len(streams) == 3, "three clients stall")
+    run(12000)
+    gone(range(3), "three stalled clients on the badge's heap")
+    for i in range(3):
+        c.connect(i, PORT, False)
+        c.send(i, get("/"))
+    run(2000)
+    check(all(body(i) == b"Hello from Tufty" for i in range(3)), "the next clients are answered")
+    for i in range(3):
+        c.end(i, 1)
+
+
 # ---- without the service and without a link ---------------------------------
 
 n.init()
@@ -167,6 +394,10 @@ until(published_up, "the link comes up")
 a.handler = hello
 srv = znet.http_listen(PORT)
 check(srv.port == PORT and not srv.closed, "http_listen returns an open server")
+if len(sys.argv) > 1:
+    heap(srv)
+    print("http transport heap: ok (%d checks)" % count)
+    raise SystemExit(0)
 check(c.pcbs()[0] == 1, "one listening socket")
 check(errno(znet.http_listen, PORT) == EADDRINUSE, "a port in use raises EADDRINUSE")
 check(c.pcbs()[0] == 1, "the refused listen leaves no socket")
@@ -196,6 +427,20 @@ c.send(0, get("/"))
 c.end(0, 2)
 until(lambda: c.state(0)[1], "a half-closed client is answered")
 check(body(0) == b"Hello from Tufty", "the half-closed client gets the reply")
+c.end(0, 0)
+
+# The end of the stream inside a request ends the connection at once, not at
+# the head deadline.
+c.connect(0, PORT, False)
+until(lambda: c.state(0)[0], "a fourth client connects")
+c.send(0, b"GET /x HT")
+pump(5)
+seen = len(a.requests)
+c.end(0, 2)
+pump(100)
+check(c.state(0)[1] and c.received(0).startswith(b"HTTP/1.1 400 "), "half a request and a FIN get a 400 at once")
+check(len(a.requests) == seen, "and no request comes of it")
+check(c.binding()[1] == c.binding()[2] and c.server_pcbs()[0] == 0, "its connection is freed")
 c.end(0, 0)
 
 # ---- a request body and a kept connection -----------------------------------
@@ -249,30 +494,6 @@ pump(5)
 
 # ---- a long reply to a client that stops reading ----------------------------
 
-LONG = bytes((i * 31 + (i >> 8)) & 255 for i in range(30000))
-streams = []
-
-
-def stream(req):
-    if req.path == "/long":
-        req.reply(200, length=len(LONG))
-        streams.append([req, 0])
-    else:
-        hello(req)
-
-
-def flow():
-    a.enter()
-    for item in list(streams):
-        try:
-            item[1] += item[0].write(LONG[item[1]:item[1] + 512])
-        except OSError:
-            streams.remove(item)
-            continue
-        if item[1] == len(LONG):
-            streams.remove(item)
-
-
 a.handler = stream
 c.connect(0, PORT, True)
 until(lambda: c.state(0)[0], "the slow client connects")
@@ -296,6 +517,10 @@ for _ in range(600):
         break
 check(c.state(0)[1] and body(0) == LONG, "all 30,000 bytes arrive once the client reads")
 c.end(0, 0)
+pump(20)
+idle()
+srv = stalls(srv)
+idle()
 
 # ---- more clients than the server takes -------------------------------------
 
@@ -411,26 +636,47 @@ check(c.transport()[WITHDRAWN] == t[WITHDRAWN] + 1 and c.transport()[REMOTE] == 
 check(c.pcbs()[0] == 2, "and opened nothing")
 
 
-class Retired(Exception):
+# Core 0 gives the answer up between core 1's look at it and its taking it.
+def too_late():
+    n.advance(200)
+    svc.poll()
+
+
+t = c.transport()
+c.on_collect(too_late)
+c.core(1, poll_once)
+check(errno(znet.http_listen, PORT + 2) == EIO, "an answer withdrawn at the last moment raises EIO")
+c.on_collect(None)
+c.core(0, None)
+pump()
+check(c.pcbs()[0] == 2 and c.transport()[EXPIRED] == t[EXPIRED] + 1, "and its listener is closed")
+
+# The service or the instance stops while core 1 waits: before core 0 took the
+# request, and after it answered. A stop while core 0 answers cannot happen:
+# both run on core 0.
+
+
+class Reset(Exception):
     pass
 
 
-def retire():
+def reset():
     poll_once()
-    raise Retired()
+    raise Reset()
 
 
-c.core(1, retire)
+t = c.transport()
+c.core(1, reset)
 try:
     znet.http_listen(PORT + 2)
-    check(False, "core 1 is retired in the wait")
-except Retired:
+    check(False, "core 1 is reset in the wait")
+except Reset:
     pass
 check(c.pcbs()[0] == 3, "the answer nobody collected holds a listener")
 check(errno(znet.http_listen, PORT + 3) == EIO, "the mailbox is not reused before that")
 c.core(0, None)
 pump(45)
-check(c.pcbs()[0] == 2 and c.transport()[EXPIRED] == 1, "core 0 closes it")
+check(c.pcbs()[0] == 2 and c.transport()[EXPIRED] == t[EXPIRED] + 1, "core 0 closes it")
 c.core(1, poll_once)
 again = znet.http_listen(PORT + 2)
 check(not again.closed, "core 1 can listen again")
@@ -445,6 +691,8 @@ check(c.pcbs()[0] == 1, "both are closed")
 b = Owner(0, 3)
 b.handler = hello
 owners.append(b)
+a.handler = stream
+held([5], "/long")
 b.enter()
 other = znet.http_listen(PORT + 1)
 c.connect(0, PORT, False)
@@ -455,17 +703,45 @@ owners.remove(a)
 pump(5)
 check(srv.closed and not other.closed, "a stopped instance loses its server, the other keeps its own")
 check(c.pcbs()[0] == 1 and (c.state(0)[1] or c.state(0)[2]), "its socket and its client's connection end")
+check(c.server_pcbs()[0] > 0 and not c.state(5)[2], "its client that reads nothing has some time")
 c.send(1, get("/"))
 until(lambda: c.state(1)[1], "the other instance still answers")
 check(body(1) == b"Hello from Tufty", "with its own reply")
+run(11000)
+gone([5], "a stopped instance gives its connections up")
 b.enter()
 mine = znet.http_listen(PORT)
 check(not mine.closed, "the port of the stopped instance is free")
 for i in range(2):
     c.end(i, 0)
 
+# An instance stops while its call on core 1 waits, before and after core 0
+# answers. The call finishes first and the listener goes with it.
+for name, turn in (
+    ("before the answer", lambda: (svc.instance_stopped(1, 9), poll_once())),
+    ("after the answer", lambda: (poll_once(), svc.instance_stopped(1, 9))),
+):
+    n.bind(1, 9)
+    before = c.pcbs()[0]
+    c.core(1, turn)
+    check(errno(znet.http_listen, PORT + 5) == EBADF, "an instance stopped " + name + " gets no server")
+    c.core(0, None)
+    b.enter()
+    pump(3)
+    check(c.pcbs()[0] == before, "and its listener is closed, " + name)
+
 # ---- the link is lost and comes back ----------------------------------------
 
+# One client never closed, one vanished before it acknowledged the reply, and
+# one waits for a reply.
+quiet(1, False, owner=b)
+run(500)
+c.connect(2, PORT, False)
+until(lambda: c.state(2)[0], "a client connects before it goes deaf")
+c.send(2, get("/"))
+n.advance(5)
+c.deaf(2)
+run(500)
 b.handler = None
 c.connect(0, PORT, False)
 until(lambda: c.state(0)[0], "a client connects before the link is lost")
@@ -474,8 +750,9 @@ until(lambda: b.requests, "its request waits for a reply")
 t = c.transport()
 epoch = n.published()[0]
 n.link_fault(1)
-until(lambda: svc.link != UP, "the link is lost")
-until(lambda: n.published()[0] != epoch, "the interface epoch moves on", 4000)
+check(c.server_pcbs() == (3, 0, 1, 0), "three connections in three phases")
+until(lambda: svc.link != UP and n.published()[0] != epoch, "the link is lost and the epoch moves on")
+check(c.server_pcbs()[0] == 0, "all three end with the link")
 check(c.transport()[ENDED] == t[ENDED] + 2 and c.pcbs()[0] == 0, "both listeners end with the link")
 b.enter()
 check(errno(b.requests[0].reply, 200, b"x") == EBADF, "the request of the lost link is stale")
@@ -496,17 +773,52 @@ c.end(0, 0)
 
 # ---- shutdown, restart and the end of the VM --------------------------------
 
+def restart():
+    global svc
+    svc = zn.start(object())
+    check(c.binding() == (0, 0, 0, 0, 0), "a restarted service has a fresh binding")
+    check(w.start() is True, "the station joins again")
+    until(published_up, "the link comes up after the restart", 20000)
+    b.enter()
+
+
+# One client is live, one never closes and one stopped reading.
 c.connect(0, PORT, False)
 until(lambda: c.state(0)[0], "a client is connected at the shutdown")
+c.connect(1, PORT, False)
+c.send(1, get("/"))
+run(1000)
+streams.clear()
+b.handler = lambda req: req.reply(200, LONG[:1000])
+c.connect(2, PORT, False)
+until(lambda: c.state(2)[0], "a client connects before it goes deaf")
+c.send(2, get("/"))
+n.advance(5)
+c.deaf(2)
+run(500)
+check(c.server_pcbs() == (3, 0, 1, 0), "three connections in three phases again")
 b.enter()
 svc.shutdown()
 check(mine.closed and c.pcbs()[0] == 0, "shutdown closes the server and its socket")
 check(errno(znet.http_listen, PORT) == ENODEV, "after shutdown http_listen raises ENODEV")
-check(c.pcbs()[1] <= 2, "shutdown leaves its client's connection closing and no other")
-c.end(0, 1)
-svc = zn.start(object())
-check(w.start() is True, "the station joins again")
-until(published_up, "the link comes up after the restart", 20000)
+check(c.server_pcbs()[0] == 0, "shutdown leaves no connection behind")
+check(c.binding()[1] == c.binding()[2], "and no peer slot")
+for i in range(3):
+    c.end(i, 1)
+restart()
+
+# The service stops while core 1 waits, before and after core 0 answers.
+t = c.transport()
+for name, turn in (
+    ("before the answer", lambda: (svc.shutdown(), n.advance(5))),
+    ("after the answer", lambda: (svc.poll(), svc.shutdown())),
+):
+    c.core(1, turn)
+    check(errno(znet.http_listen, PORT) == EIO, "a service stopped " + name + " raises EIO")
+    c.core(0, None)
+    check(c.pcbs()[0] == 0 and c.transport()[WITHDRAWN] == t[WITHDRAWN], "at once and without a listener")
+    restart()
+b.handler = hello
 mine = znet.http_listen(PORT)
 c.connect(0, PORT, False)
 c.send(0, get("/"))
@@ -529,6 +841,8 @@ owners.clear()
 svc = None
 n.bind(-1, 0)
 check(last.closed and c.pcbs()[0] == 0, "the soft reset closes the last server")
+n.vm_start()
+check(c.binding() == (0, 0, 0, 0, 0), "the new VM has a fresh binding")
 c.end(0, 1)
 idle()
 check(c.pcbs() == (0, 0, 0), "no TCP PCB is left")

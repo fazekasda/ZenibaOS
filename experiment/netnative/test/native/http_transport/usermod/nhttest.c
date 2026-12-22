@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// `_nhttest`: raw lwIP clients for the CTF11 HTTP transport test, and the two
+// `_nhttest`: raw lwIP clients for the CTF11 HTTP transport test, and the
 // seams of znet_http_lwip.c. The clients run on the stack of `_nsvctest`,
 // whose fake wire carries the segments of both ends. Everything they do holds
 // the port lock, so a lock violation counted by `_nsvctest` is the
@@ -11,6 +11,7 @@
 #include "py/obj.h"
 #include "py/runtime.h"
 
+#include "lwip/mem.h"
 #include "lwip/memp.h"
 #include "lwip/priv/tcp_priv.h"
 #include "lwip/tcp.h"
@@ -26,7 +27,7 @@
 
 typedef struct {
     struct tcp_pcb *pcb;
-    bool connected, fin, hold;
+    bool connected, fin, hold, deaf;
     err_t err;
     uint32_t in_len, owed;
     uint8_t in[IN_MAX];
@@ -44,13 +45,11 @@ int nht_core(void) {
     return core;
 }
 
-// Core 1 waits: the test's callable plays core 0 for a moment. It may raise,
-// which leaves the wait as the retirement of core 1 does.
-void nht_relax(void) {
-    mp_obj_t f = MP_STATE_VM(nhttest_on_wait);
-    if (f == MP_OBJ_NULL) {
-        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("core 1 waits for nobody"));
-    }
+MP_REGISTER_ROOT_POINTER(mp_obj_t nhttest_on_collect);
+
+// The test's callable plays core 0 for a moment. It may raise, which leaves
+// the wait as a reset of core 1 does.
+static void play_core0(mp_obj_t f) {
     int was = core;
     core = 0;
     nlr_buf_t nlr;
@@ -63,6 +62,26 @@ void nht_relax(void) {
         nlr_jump(nlr.ret_val);
     }
 }
+
+void nht_relax(void) {
+    if (MP_STATE_VM(nhttest_on_wait) == MP_OBJ_NULL) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("core 1 waits for nobody"));
+    }
+    play_core0(MP_STATE_VM(nhttest_on_wait));
+}
+
+void nht_collect(void) {
+    if (MP_STATE_VM(nhttest_on_collect) != MP_OBJ_NULL) {
+        play_core0(MP_STATE_VM(nhttest_on_collect));
+    }
+}
+
+// Runs f once core 1 saw an answer and before it takes it; None for nothing.
+static mp_obj_t t_on_collect(mp_obj_t f) {
+    MP_STATE_VM(nhttest_on_collect) = f == mp_const_none ? MP_OBJ_NULL : f;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_on_collect_obj, t_on_collect);
 
 static mp_obj_t t_core(mp_obj_t n, mp_obj_t f) {
     core = (int)mp_obj_get_int(n);
@@ -180,6 +199,54 @@ static mp_obj_t t_release(mp_obj_t i) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(t_release_obj, t_release);
 
+// Reads n bytes of what a held client has and tells the server at once, which
+// lwIP does not do for a small step. What the peer sends next fills it again.
+static mp_obj_t t_trickle(mp_obj_t i, mp_obj_t n_in) {
+    peer_t *c = peer(i);
+    u16_t n = (u16_t)mp_obj_get_int(n_in);
+    CYW43_THREAD_ENTER
+    if (c->pcb != NULL && c->owed >= n) {
+        c->owed -= n;
+        tcp_recved(c->pcb, n);
+        c->pcb->rcv_ann_wnd = c->pcb->rcv_wnd;
+        tcp_ack_now(c->pcb);
+        tcp_output(c->pcb);
+    }
+    CYW43_THREAD_EXIT
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(t_trickle_obj, t_trickle);
+
+// The wire loses every segment to and from a deaf client.
+static netif_output_fn wire_output;
+
+static err_t output_filter(struct netif *nif, struct pbuf *p, const ip4_addr_t *dst) {
+    uint8_t h[24];
+    if (pbuf_copy_partial(p, h, sizeof h, 0) == sizeof h && h[9] == 6) {
+        u16_t a = (u16_t)(h[20] << 8 | h[21]), b = (u16_t)(h[22] << 8 | h[23]);
+        for (uint32_t i = 0; i < PEERS; ++i) {
+            struct tcp_pcb *pcb = peers[i].pcb;
+            if (peers[i].deaf && pcb != NULL && (pcb->local_port == a || pcb->local_port == b)) {
+                return ERR_OK;
+            }
+        }
+    }
+    return wire_output(nif, p, dst);
+}
+
+static mp_obj_t t_deaf(mp_obj_t i) {
+    struct netif *nif = &cyw43_state.netif[CYW43_ITF_STA];
+    CYW43_THREAD_ENTER
+    if (nif->output != output_filter) {
+        wire_output = nif->output;
+        nif->output = output_filter;
+    }
+    peer(i)->deaf = true;
+    CYW43_THREAD_EXIT
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_deaf_obj, t_deaf);
+
 // end(peer, how): 0 close, 1 abort, 2 close the sending side only.
 static mp_obj_t t_end(mp_obj_t i, mp_obj_t how) {
     peer_t *c = peer(i);
@@ -259,15 +326,54 @@ static mp_obj_t t_pcbs(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_pcbs_obj, t_pcbs);
 
+// The active PCBs of the server's side, by state: (all, FIN_WAIT_1, FIN_WAIT_2,
+// LAST_ACK). The test listens on ports 8080 to 8089.
+static mp_obj_t t_server_pcbs(void) {
+    uint32_t n[4] = {0};
+    CYW43_THREAD_ENTER
+    for (struct tcp_pcb *p = tcp_active_pcbs; p != NULL; p = p->next) {
+        if (p->local_port >= 8080 && p->local_port < 8090) {
+            n[0]++;
+            n[1] += p->state == FIN_WAIT_1;
+            n[2] += p->state == FIN_WAIT_2;
+            n[3] += p->state == LAST_ACK;
+        }
+    }
+    CYW43_THREAD_EXIT
+    mp_obj_t items[4];
+    for (uint32_t i = 0; i < 4; ++i) {
+        items[i] = MP_OBJ_NEW_SMALL_INT(n[i]);
+    }
+    return mp_obj_new_tuple(4, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_server_pcbs_obj, t_server_pcbs);
+
+// The bytes of lwIP's heap that 128-byte blocks can still have.
+static mp_obj_t t_heap_left(void) {
+    static void *blocks[1024];
+    uint32_t n = 0;
+    CYW43_THREAD_ENTER
+    while (n < 1024 && (blocks[n] = mem_malloc(128)) != NULL) {
+        ++n;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        mem_free(blocks[i]);
+    }
+    CYW43_THREAD_EXIT
+    return MP_OBJ_NEW_SMALL_INT(n * 128u);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_heap_left_obj, t_heap_left);
+
 static mp_obj_t t_transport(void) {
     znhl_stats_t s = znhl_stats();
-    mp_obj_t items[8] = {
+    mp_obj_t items[10] = {
         mp_obj_new_int_from_uint(s.opened), mp_obj_new_int_from_uint(s.refused),
         mp_obj_new_int_from_uint(s.remote), mp_obj_new_int_from_uint(s.withdrawn),
         mp_obj_new_int_from_uint(s.expired), mp_obj_new_int_from_uint(s.ended),
         mp_obj_new_int_from_uint(s.accepted), mp_obj_new_int_from_uint(s.full),
+        mp_obj_new_int_from_uint(s.stalled), mp_obj_new_int_from_uint(s.cut),
     };
-    return mp_obj_new_tuple(8, items);
+    return mp_obj_new_tuple(10, items);
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_transport_obj, t_transport);
 
@@ -287,6 +393,11 @@ static MP_DEFINE_CONST_FUN_OBJ_0(t_binding_obj, t_binding);
 static const mp_rom_map_elem_t globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__nhttest)},
     {MP_ROM_QSTR(MP_QSTR_core), MP_ROM_PTR(&t_core_obj)},
+    {MP_ROM_QSTR(MP_QSTR_on_collect), MP_ROM_PTR(&t_on_collect_obj)},
+    {MP_ROM_QSTR(MP_QSTR_trickle), MP_ROM_PTR(&t_trickle_obj)},
+    {MP_ROM_QSTR(MP_QSTR_deaf), MP_ROM_PTR(&t_deaf_obj)},
+    {MP_ROM_QSTR(MP_QSTR_server_pcbs), MP_ROM_PTR(&t_server_pcbs_obj)},
+    {MP_ROM_QSTR(MP_QSTR_heap_left), MP_ROM_PTR(&t_heap_left_obj)},
     {MP_ROM_QSTR(MP_QSTR_connect), MP_ROM_PTR(&t_connect_obj)},
     {MP_ROM_QSTR(MP_QSTR_send), MP_ROM_PTR(&t_send_obj)},
     {MP_ROM_QSTR(MP_QSTR_release), MP_ROM_PTR(&t_release_obj)},
