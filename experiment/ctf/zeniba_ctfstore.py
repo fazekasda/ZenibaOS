@@ -1,0 +1,536 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# ZenibaOS CTF05: settings saves and scores for the package "ctf", a shell
+# extension frozen into the CTF badge image (docs/ctf-store.md). An app
+# cannot write files, so this module writes for it and checks every value.
+#
+#   worker      Once its start() has returned, the "step" hook puts one
+#               Store into that instance's module cache as "zeniba_ctfstore"
+#               and posts EV_STORE (0x4230) with 0.
+#   foreground  The same with one Controls as "zeniba_ctfcontrols". Its
+#               ticket() proves to the worker that a request came from the
+#               instance in the foreground slot.
+#   settings    /system/apps/ctf/settings.json on the FAT volume, which a
+#               computer also edits. Saved as zeniba_wifi saves its file:
+#               temporary file, close, rename, with a read-back after each.
+#   pages       /system/apps/ctf/www/, read only.
+#   scores      one record a season in /zeniba/ctf/ on the private littlefs
+#               volume, replaced in one commit as zeniba_settings does.
+#
+# Both cores run Python at once and the file systems have no lock, while the
+# shell uses them on core 0. So the worker's calls on core 1 only queue a
+# request, and the "step" hook does all file work on core 0, one request a
+# step. The supervisor is also called on core 0 only: controls() reads a
+# value the hooks keep and never asks _zeniba.
+#
+# Errors: OSError(EINVAL) for a malformed argument, raised by the call
+# itself, or a file over its limit. EINVAL, ESTALE, ENOSPC, EBUSY and
+# ENODEV mean nothing was written. Any failure after the first write is EIO:
+# the old or the new record is there, and the caller must read again.
+import binascii
+import hashlib
+import json
+import os
+
+import zeniba_volumes as zv
+
+PACKAGE = "ctf"
+EV_STORE = 0x4230
+FG, WORKER = 0, 1
+GUEST = ("zeniba_ctfcontrols", "zeniba_ctfstore")  # by slot
+LIVE = (2, 3)  # PHASE_RUNNING, PHASE_HELD
+FULL = -5
+
+SETTINGS = zv.APPS_DIR + "/ctf/settings.json"
+SETTINGS_TMP = zv.APPS_DIR + "/ctf/settings.new"
+SETTINGS_MAX = 2048
+PAGES = zv.APPS_DIR + "/ctf/www/"
+PAGE_MAX = 64 * 1024
+PAGE_NAME_MAX = 64
+
+SCORES_DIR = "/zeniba/ctf"
+SCORES_TMP = SCORES_DIR + "/score.new"
+SCORES_PREFIX = "s-"
+SCORES_MAX = 4096  # a full season is smaller, so its data fits one sector
+# Free 4 KiB blocks an award needs at most: two new folders of two blocks
+# each, the record, and what littlefs splits or moves while it commits.
+SCORES_SPACE = 8
+SEASONS = 8
+PLAYERS = 64
+CHALLENGES = 6
+SEASON_MAX = 24
+ID_MAX = 16
+NICK_MAX = 16
+POINTS_MAX = 100
+
+READ_ATTEMPTS = 3
+REQUESTS = 4
+
+ENOENT = 2
+EIO = 5
+EAGAIN = 11
+EBUSY = 16
+EEXIST = 17
+ENODEV = 19
+EINVAL = 22
+ENOSPC = 28
+ESTALE = 116
+
+
+def _read(path, limit):
+    """At most limit + 1 bytes of the file, or None if there is none."""
+    for attempt in range(READ_ATTEMPTS):
+        try:
+            size = os.stat(path)[6]
+            with open(path, "rb") as f:
+                return f.read(min(size, limit) + 1)
+        except OSError as e:
+            if e.errno == ENOENT:
+                return None
+            if attempt == READ_ATTEMPTS - 1:
+                raise
+
+
+def _write(path, data):
+    with open(path, "wb") as f:
+        if f.write(data) != len(data):
+            raise OSError(ENOSPC)
+        f.flush()
+
+
+def _space(root, blocks):
+    s = os.statvfs(root)
+    # littlefs may count a block twice, so on a full volume the number of
+    # free blocks can wrap below 0.
+    if not blocks <= s[3] <= s[2]:
+        raise OSError(ENOSPC)
+
+
+def _commit(fn, *args):
+    """Every write goes through here, after all checks. Whatever the file
+    system calls a failure, flash may have changed: the worker gets EIO.
+    The second argument is for the log."""
+    try:
+        return fn(*args)
+    except OSError as e:
+        raise OSError(EIO, e.errno)
+
+
+# ---- settings, on core 0 ----
+
+
+def _document(raw):
+    """True for UTF-8 JSON with an object at the top. A byte-order mark at
+    the start is allowed."""
+    try:
+        s = str(raw, "utf-8")
+        # The firmware's decoder accepts surrogates and sequences longer
+        # than they need to be; an editor's would not.
+        n = 0
+        for c in s:
+            c = ord(c)
+            if 0xD800 <= c < 0xE000 or c > 0x10FFFF:
+                return False
+            n += 1 if c < 0x80 else 2 if c < 0x800 else 3 if c < 0x10000 else 4
+        return n == len(raw) and type(json.loads(s[1:] if s[:1] == "\ufeff" else s)) is dict
+    except ValueError:
+        return False
+
+
+def _token(data, path):
+    """Names the document and which of the two files held it."""
+    if data is None:
+        return "none"
+    return binascii.hexlify(hashlib.sha256(path.encode() + data).digest()[:8]).decode()
+
+
+def _current():
+    """(data or None, path it came from). The temporary file counts only
+    while the real one is absent, which is how a save cut inside the rename
+    leaves them. It is then complete, unless that save was the very first
+    and never got to write it: such a file is no document and no record."""
+    zv.require_public()
+    data = _read(SETTINGS, SETTINGS_MAX)
+    if data is not None:
+        if len(data) > SETTINGS_MAX:
+            raise OSError(EINVAL)
+        return data, SETTINGS
+    data = _read(SETTINGS_TMP, SETTINGS_MAX)
+    if data is not None and (len(data) > SETTINGS_MAX or not _document(data)):
+        data = None
+    return data, SETTINGS_TMP
+
+
+def settings():
+    """(raw or None, token). Never writes."""
+    data, path = _current()
+    return data, _token(data, path)
+
+
+def save_settings(raw, token):
+    data, path = _current()
+    if _token(data, path) != token:
+        raise OSError(ESTALE)
+    if data != raw or path != SETTINGS:
+        _space("/system", 2)  # the document, and its folder if that has to grow
+        _commit(_replace, raw, data is not None and path == SETTINGS_TMP)
+    return _token(raw, SETTINGS)
+
+
+def _replace(raw, promote):
+    if promote:
+        # The temporary file is the only record: keep it whole under the
+        # real name before it is truncated.
+        os.rename(SETTINGS_TMP, SETTINGS)
+    _write(SETTINGS_TMP, raw)
+    if _read(SETTINGS_TMP, SETTINGS_MAX) != raw:
+        raise OSError(EIO)
+    # FAT removes an existing SETTINGS first. A cut in between leaves the
+    # checked temporary file, which _current() then reads.
+    os.rename(SETTINGS_TMP, SETTINGS)
+    if _read(SETTINGS, SETTINGS_MAX) != raw:
+        raise OSError(EIO)
+
+
+def _page_name(s):
+    """One plain file name, so no path leaves the folder."""
+    return type(s) is str and 0 < len(s) <= PAGE_NAME_MAX and s[0] != "." and \
+        all("a" <= c <= "z" or "A" <= c <= "Z" or "0" <= c <= "9" or c in "-_." for c in s)
+
+
+def page(name):
+    zv.require_public()
+    data = _read(PAGES + name, PAGE_MAX)
+    if data is not None and len(data) > PAGE_MAX:
+        raise OSError(EINVAL)
+    return data
+
+
+# ---- scores, on core 0 ----
+
+
+def _word(s, limit):
+    """A season or challenge name: a to z, 0 to 9 and "-", not first. With
+    _page_name() the only guest input that reaches a path."""
+    return type(s) is str and 0 < len(s) <= limit and s[0] != "-" and \
+        all("a" <= c <= "z" or "0" <= c <= "9" or c == "-" for c in s)
+
+
+def _rules(rules):
+    """The rules as a new [[id, points], ...], or None."""
+    if type(rules) not in (list, tuple) or not 0 < len(rules) <= CHALLENGES:
+        return None
+    out = []
+    for r in rules:
+        if type(r) not in (list, tuple) or len(r) != 2 or not _word(r[0], ID_MAX) or \
+                type(r[1]) is not int or not 0 < r[1] <= POINTS_MAX or r[0] in [o[0] for o in out]:
+            return None
+        out.append([r[0], r[1]])
+    return out
+
+
+def _nick(nick):
+    return type(nick) is str and 0 < len(nick) <= NICK_MAX and nick == nick.strip(" ") and \
+        all(" " <= c <= "~" for c in nick)
+
+
+def _score_file(name):
+    return SCORES_DIR + "/" + SCORES_PREFIX + name + ".json"
+
+
+def _crc(body):
+    return b"%08x" % (binascii.crc32(body) & 0xFFFFFFFF)
+
+
+def _load(name):
+    """[rules, [[nick, awards], ...]] or None if there is no record. awards
+    has bit i set for rule i. OSError(EIO) for a record that is there and
+    is not one this module wrote."""
+    zv.require_private()
+    data = _read(_score_file(name), SCORES_MAX)
+    if data is None:
+        return None
+    try:
+        if len(data) > SCORES_MAX or data[:8] != _crc(data[8:]):
+            raise ValueError
+        version, rules, players = json.loads(data[8:])
+        if version != 1 or rules != _rules(rules) or not 0 < len(players) <= PLAYERS:
+            raise ValueError
+        keys = set()
+        for nick, awards in players:
+            if not _nick(nick) or type(awards) is not int or not 0 < awards < 1 << len(rules):
+                raise ValueError
+            keys.add(nick.lower())
+        if len(keys) != len(players):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise OSError(EIO)
+    return [rules, players]
+
+
+def _store(name, rec):
+    body = json.dumps([1, rec[0], rec[1]], separators=(",", ":")).encode()
+    for d in ("/zeniba", SCORES_DIR):
+        try:
+            os.mkdir(d)
+        except OSError as e:
+            if e.errno != EEXIST:
+                raise
+    _write(SCORES_TMP, _crc(body) + body)
+    # The commit point: littlefs replaces the record in one commit.
+    os.rename(SCORES_TMP, _score_file(name))
+
+
+def _seasons():
+    try:
+        return len([1 for e in os.ilistdir(SCORES_DIR) if e[0].startswith(SCORES_PREFIX)])
+    except OSError as e:
+        if e.errno == ENOENT:
+            return 0
+        raise
+
+
+def season(name):
+    """Players in the order of their first award, ids in the order of the
+    rules."""
+    rec = _load(name)
+    if rec is None:
+        return {"rules": None, "players": []}
+    rules, players = rec
+    return {"rules": rules,
+            "players": [[n, [r[0] for i, r in enumerate(rules) if a >> i & 1]] for n, a in players]}
+
+
+def award(name, rules, nick, i):
+    """i is the challenge's index in rules."""
+    rec = _load(name)
+    if rec is None:
+        if _seasons() >= SEASONS:
+            raise OSError(ENOSPC)
+        rec = [rules, []]
+    elif rec[0] != rules:
+        raise ValueError("the season has other rules")
+    key = nick.lower()
+    for p in rec[1]:
+        if p[0].lower() == key:
+            if p[1] >> i & 1:
+                return False
+            p[1] |= 1 << i
+            break
+    else:
+        if len(rec[1]) >= PLAYERS:
+            raise OSError(ENOSPC)
+        rec[1].append([nick, 1 << i])
+    _space("/", SCORES_SPACE)
+    _commit(_store, name, rec)
+    return True
+
+
+def reset_season(name):
+    """Deletes the record, readable or not."""
+    zv.require_private()
+    _commit(_remove, _score_file(name))
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except OSError as e:
+        if e.errno != ENOENT:
+            raise
+
+
+# ---- what the worker gets ----
+
+
+def _need(ok):
+    if not ok:
+        raise OSError(EINVAL)
+
+
+class Store:
+    """One per worker instance. The queue between the cores is REQUESTS
+    pairs of lists made before the worker sees them. Only the worker writes
+    _ask, only core 0 writes _ans, and each writes a request's number last:
+
+      _ask  [number asked, number taken, function, arguments]
+      _ans  [number done, value, error]
+
+    A pair is free while asked == taken, waits for core 0 while asked !=
+    done, and holds a result from then until the worker takes it. Core 0
+    also keeps _ran, the number it ran last, and _due, the number whose
+    event a full queue refused, or 0."""
+
+    EV_STORE = EV_STORE
+
+    def __init__(self):
+        self._n = 0
+        self._ask = [[0, 0, None, None] for _ in range(REQUESTS)]
+        self._ans = [[0, None, None] for _ in range(REQUESTS)]
+        self._ran = self._due = 0
+
+    def _request(self, fn, *args):
+        for q in self._ask:
+            if q[0] == q[1]:
+                self._n += 1
+                q[2], q[3] = fn, args
+                q[0] = self._n  # last: core 0 may read the pair from here on
+                return q[0]
+        raise OSError(EBUSY)
+
+    def result(self, n):
+        """The value of request n or its error, once. OSError(EAGAIN) while
+        it is not done, OSError(EINVAL) if there is no such request."""
+        for q, a in zip(self._ask, self._ans):
+            if q[0] == n and q[1] != n:
+                if a[0] != n:
+                    raise OSError(EAGAIN)
+                value, error = a[1], a[2]
+                q[2] = q[3] = None
+                q[1] = n  # last: the pair is free from here on
+                if error is not None:
+                    raise error
+                return value
+        raise OSError(EINVAL)
+
+    def settings(self):
+        return self._request(settings)
+
+    def save_settings(self, raw, token):
+        _need(type(raw) is bytes and len(raw) <= SETTINGS_MAX and type(token) is str and _document(raw))
+        return self._request(save_settings, raw, token)
+
+    def page(self, name):
+        _need(_page_name(name))
+        return self._request(page, name)
+
+    def season(self, name):
+        _need(_word(name, SEASON_MAX))
+        return self._request(season, name)
+
+    def award(self, name, rules, nick, id):
+        rules = _rules(rules)
+        nick = nick.strip(" ") if type(nick) is str else None
+        _need(_word(name, SEASON_MAX) and rules is not None and _nick(nick))
+        ids = [r[0] for r in rules]
+        _need(type(id) is str and id in ids)
+        return self._request(award, name, rules, nick, ids.index(id))
+
+    def reset_season(self, name):
+        _need(_word(name, SEASON_MAX))
+        return self._request(reset_season, name)
+
+    def controls(self, ticket):
+        """At once: whether ticket belongs to the ctf instance in the
+        foreground slot."""
+        t = _ticket[0]
+        return t is not None and type(ticket) is str and ticket == t
+
+
+class Controls:
+    """What the foreground gets."""
+
+    EV_STORE = EV_STORE
+
+    def __init__(self, ticket):
+        self._t = ticket
+
+    def ticket(self):
+        return self._t
+
+
+# ---- the hooks, on core 0 ----
+
+_hand = [[0, 0, None], [0, 0, None]]  # per slot: [generation handed, generation told, object]
+_ticket = [None]  # the live foreground's, written on core 0 and read by the worker
+
+
+def _run(sh, fn, args):
+    """(value, error)."""
+    try:
+        return fn(*args), None
+    except ValueError as e:
+        return None, e
+    except Exception as e:  # noqa: BLE001 - the worker gets it, the shell goes on
+        sh.log("ctfstore: %s: %r" % (fn.__name__, e))
+        code = e.errno if isinstance(e, OSError) else EIO
+        return None, OSError(code if code in (EINVAL, ESTALE, ENOSPC, ENODEV) else EIO)
+
+
+def serve(sh, gen, store):
+    """Runs the next request, if there is one, and posts its event. It
+    looks for the next number and not for the lowest one: the worker may
+    add two requests during the scan, of which it would see the second
+    only. Nothing runs while an event is still due, so none is lost. A
+    request is done from start to end in this step: the rest of one could
+    meet the load of the next worker on core 1."""
+    if store._due and sh.z.post(WORKER, gen, EV_STORE, store._due) == FULL:
+        return
+    store._due = 0
+    n = store._ran + 1
+    for q, a in zip(store._ask, store._ans):
+        if q[1] == a[0]:
+            a[1] = a[2] = None  # taken: let go of it
+        if q[0] == n:
+            store._ran = n
+            a[1], a[2] = _run(sh, q[2], q[3])
+            a[0] = n  # last: the worker may take the result from here on
+            if sh.z.post(WORKER, gen, EV_STORE, n) == FULL:
+                store._due = n  # again on the next step
+            return
+
+
+def _live(sh, slot):
+    """The generation of the running ctf instance in slot, or 0."""
+    p = sh.procs[slot]
+    if p is None or not sh.runtime or (p.pkg_id or "").lower() != PACKAGE or \
+            sh.z.occupant(slot) != p.gen or sh.z.phase(slot) not in LIVE:
+        return 0
+    return p.gen
+
+
+def expire(sh):
+    """Ends the ticket and drops the requests of instances that are gone."""
+    for slot in (FG, WORKER):
+        st = _hand[slot]
+        if st[2] is not None and (not sh.runtime or sh.z.occupant(slot) != st[0]):
+            st[2] = None
+            if slot == FG:
+                _ticket[0] = None
+
+
+def step(sh):
+    expire(sh)
+    for slot in (FG, WORKER):
+        gen, st = _live(sh, slot), _hand[slot]
+        if not gen:
+            continue
+        if st[0] != gen:
+            mods = sh.z.modules(slot)
+            if mods is None:
+                continue
+            if slot == FG:
+                t = binascii.hexlify(os.urandom(4)).decode()
+                st[2] = Controls(t)
+                _ticket[0] = t
+            else:
+                st[2] = Store()
+            mods[GUEST[slot]] = st[2]
+            st[0] = gen
+            sh.log("ctfstore: %s handed to slot %d generation %d" % (GUEST[slot], slot, gen))
+        if st[1] != gen:
+            if sh.z.post(slot, gen, EV_STORE, 0) == FULL:
+                continue  # again on the next step
+            st[1] = gen
+        if slot == WORKER:
+            serve(sh, gen, st[2])
+
+
+def attach(sh):
+    for st in _hand:
+        st[0], st[1], st[2] = 0, 0, None
+    _ticket[0] = None
+    # "notice" comes with every STOPPED, also inside a launch, which runs no
+    # "step" hook.
+    sh.on("notice", lambda n: expire(sh))
+    sh.on("step", lambda: step(sh))

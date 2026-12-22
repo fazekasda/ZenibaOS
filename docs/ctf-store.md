@@ -1,0 +1,161 @@
+# CTF store (CTF05)
+
+An app cannot write files. [`zeniba_ctfstore`](../experiment/ctf/zeniba_ctfstore.py) is a shell extension that saves the settings and the scores of the [Model Citizens CTF](ctf.md) for the package `ctf`, and reads its web pages. It is frozen into the image `tufty2350-ctf-badge`, which is the V1 candidate plus this module. V1 does not contain it.
+
+The [CTF interfaces](ctf-interfaces.md#frozen-services) are the contract. This page describes how the module meets it, what the tests show and what still needs a badge. The mail calls of the contract are task CTF06 and are not in the module yet.
+
+Everything here was tested on the host. Nothing has run on a badge.
+
+## What an app gets
+
+The `step` hook looks at both slots after every pass of the shell loop. When an instance of the package folder `ctf` has returned from `start()`, the hook puts one object into that instance's module cache and posts `EV_STORE` (`0x4230`) with 0. It does this once for each instance and repeats the post on later steps while the event queue is full. The folder name decides. A package that only calls itself `ctf` in its manifest gets nothing.
+
+| Slot | Module | Object |
+| --- | --- | --- |
+| Worker | `zeniba_ctfstore` | `settings()`, `page(name)`, `save_settings(raw, token)`, `season(name)`, `award(name, rules, nick, id)`, `reset_season(name)`, `result(n)`, `controls(ticket)` |
+| Foreground | `zeniba_ctfcontrols` | `ticket()` |
+
+Both also have the constant `EV_STORE`.
+
+```python
+def on_event(ctx, kind, arg):
+    if kind == 0x4230:
+        import zeniba_ctfstore as store
+        if arg == 0:
+            store.settings()        # returns 1, the first request number
+        else:
+            value = store.result(arg)   # the value, or raises the error
+```
+
+### Errors
+
+| Error | Raised by | Meaning |
+| --- | --- | --- |
+| `EINVAL` | The call | An argument is malformed. No request was made. |
+| `EBUSY` | The call | Four requests are outstanding. A request counts until its result is taken. |
+| `EINVAL` | `result(n)` | The settings file has more than 2,048 bytes or the page more than 64 KiB, or `n` is not an outstanding request |
+| `EAGAIN` | `result(n)` | The request is not done. This does not occur after its event. |
+| `ESTALE`, `ENOSPC`, `ENODEV` | `result(n)` | Refused before anything was written: the file changed, a limit or the volume is full, or the volume is not mounted |
+| `ValueError` | `result(n)` | The season has other rules. Nothing was written. |
+| `EIO` | `result(n)` | A record cannot be read or is damaged, or a write failed. After a write the old or the new record is there, so read again. |
+
+Every write goes through one function that turns any `OSError` into `EIO`, so a full volume that is only noticed half way is `EIO` too. To make that rare, a save first asks for 2 free FAT clusters and an award for 8 free littlefs blocks (32 KiB). On a nearly full volume littlefs can count a block twice, and the free count that MicroPython reports then wraps to about 2^32. The check treats that as full.
+
+The log line for a failed request names the call and the error. No log line has a nickname, a ticket or a setting.
+
+## Between the cores
+
+The worker runs on core 1. The shell reads and writes both volumes on core 0. MicroPython has no global lock here, and the FAT and littlefs drivers have none either ([instance loader](instance-loader.md)). A lock inside the store would not help, because the shell would not take it. So the worker's calls only queue a request, and the hook does all file work on core 0, between two `run()` calls.
+
+A request runs from start to end in one step, a 64 KiB page or a save included. If it were split, its rest could overlap the loader's reads for the next worker.
+
+The queue has no lock. It is four pairs of lists, made before the worker sees the object. The worker writes only the first list of a pair and core 0 only the second:
+
+| List | Fields |
+| --- | --- |
+| Worker | number asked, number taken, function, arguments |
+| Core 0 | number done, value, error |
+
+Each side writes the number last. The other side looks at the number first and at the rest only when the number says that it is ready. A pair is free while asked equals taken. The arguments were checked and copied on core 1, so a list that the app changes later has no effect.
+
+Core 0 looks for the next number and not for the lowest one. The worker may fill two pairs while the hook scans them, and the hook could then see only the newer. At most one event is ever waiting for room in the event queue, and no request runs until it is posted. A result taken before its event therefore does not lose the event.
+
+`controls()` compares with one field that core 0 keeps. It cannot ask `_zeniba.occupant()`, because the supervisor may only be called on core 0. The field is cleared by the `notice` hook, which runs for every instance that ends, also inside a launch, where the shell runs no `step` hook.
+
+### When the worker stops
+
+A Stop is answered between callbacks and never inside a call ([instance loader](instance-loader.md)). The queue holds no lock, so a stopped or failed worker leaves none behind. The object and its queue belong to one instance. When that instance is gone, the hook forgets the object with its waiting requests, and the next instance gets a new one. A request that had started has finished by then, because the hook runs it whole. This is also what happens on `quiesce()`, before a volume is formatted and before USB disk mode: both slots are empty before the volume is released, and no request runs in between.
+
+So an award whose result the worker never saw may be on flash. After a restart, `season()` tells.
+
+## Settings
+
+The file is `/system/apps/ctf/settings.json` on the FAT volume, where a computer can edit it over USB. The save follows the [saved network configuration](network-config.md#what-a-successful-save-means):
+
+1. Read the current document and compare the token. The token is a digest of the content and the name of the file it was read from.
+2. Check the free space.
+3. If only `settings.new` exists and it is a whole JSON object, rename it to `settings.json`. A broken `settings.new` is overwritten.
+4. Write `settings.new`, close it, read it back and compare.
+5. Rename it over `settings.json`. FatFs removes the old file first.
+6. Read `settings.json` back and compare.
+
+Saving a document that is already there writes nothing. The store checks the size, that the text is strict UTF-8 and that the top level is an object. The fields belong to the app.
+
+### Power cuts
+
+A save replaces seven sectors on the fake flash, or eight if it first renames `settings.new`. The fixture cuts the power at each of them in three ways: before the sector, half way into it, and between its erase and its program. This is a save over an existing file:
+
+| Sector | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Holds | folder | allocation table | file data | folder | folder | allocation table | folder |
+| Cut before it | old | old | old | old | old | new | new |
+| Cut inside it | no promise | no promise | old | no promise | no promise | no promise | no promise |
+
+After a cut before sector 6 or 7 only `settings.new` is there, and it is complete. The first row also holds when the flash service refuses every operation from that sector on. When it refuses a single one, the document is the old or the new one as well.
+
+"No promise" is what any FAT write in V1 has. What the next boot showed in these runs:
+
+- **Folder sector:** the volume mounted, but the folder `ctf` had lost its files, `worker.py` included. V1 offers no recovery in this case, because the volume itself is readable. The app is gone from the launcher until the wearer copies it over USB again. This differs from the Wi-Fi file, which is in the root folder, where the same cut makes the volume `corrupt`.
+- **Allocation sector:** the volume mounted and the package's files were readable. The table is shared by all files, so this does not show that nothing else was hurt.
+
+The scores were intact after every cut.
+
+A `settings.new` left by a cut stays until the next save. If the wearer deletes only `settings.json` over USB, the store reads `settings.new`. To remove the settings, delete both.
+
+## Scores
+
+Each season is one file, `/zeniba/ctf/s-<season>.json`, on the private littlefs volume. It holds a CRC-32 and a JSON list with the rules and, for each player, the nickname and one number whose bits are the awards. The largest season, 64 players with 6 awards each, has 2,597 bytes in the test.
+
+An award writes the whole record to `score.new` and renames it over the old one. littlefs does the rename in one commit, so the record is the old or the new one at every cut. The fixture checks this for the first award of a season, an award in a small and in a large season, and a reset. The rules are part of the record, so the first award stores both at once.
+
+A record that cannot be read, has a wrong checksum or breaks a rule of the format is `EIO` for `season()` and `award()`, and is never taken for an empty one. `reset_season()` deletes it. Season names have only `a` to `z`, `0` to `9` and `-`, and page names are one plain file name, so no argument can lead to another folder.
+
+## How much is written
+
+Counted on the fake flash. A sector has 4 KiB.
+
+| Operation | Sector erases | Program calls |
+| --- | --- | --- |
+| Settings save | 7 | 7, each a whole sector |
+| Award in a season of 64 players | 1 | 5 |
+| Average of 200 awards in seasons of up to 50 players | 0.47 | 3.1 |
+| Anything that changes nothing | 0 | 0 |
+
+Core 0 does nothing else during a request, so the foreground and the buttons wait. The flash service also parks core 1 for each erase and program ([storage](storage.md)). With the 45 ms that [storage](storage.md) assumes for a typical sector erase, a save would take about a third of a second for its erases alone and an award under a tenth. This is an estimate, not a measurement. The shell logs every hook that takes longer than 20 ms as `step hook of zeniba_ctfstore took N ms`, which gives the real figure on a badge.
+
+8 full seasons are 3,072 awards, and littlefs spreads their erases over the volume. A save always replaces the same few folder and allocation sectors, so it is meant for settings that a person changes, not for state.
+
+## Image
+
+`nix build .#tufty2350-ctf-badge` builds it from the candidate's sources with three changes: the board name and version string, the frozen module, and `"zeniba_ctfstore"` at the end of the shell's `EXTENSIONS`. The build fails if the shell differs from `zeniba_shell.py` in anything else.
+
+| | V1 candidate | CTF badge | Change |
+| --- | --- | --- | --- |
+| Firmware use | 1,681,376 B | 1,687,940 B | +6,564 B |
+| Growth over U01 | +88,660 B | +95,224 B | limit 98,304 B |
+| Free in the partition | 415,776 B | 409,212 B | minimum 393,216 B |
+| Static SRAM | 232,472 B | 232,472 B | 0 |
+
+The [size budget](size-budget.md) leaves 3,080 B of growth. The mailbox of CTF06 will probably not fit and needs a decision about the limit for this image.
+
+The audit `tufty2350-ctf-badge` checks these limits, the S02 layout, that no function was added or changed in size, that the module is the only new one, and that the V1 candidate's UF2 is still the one in the [V1 qualification](v1-qualification.md#current-build).
+
+## Tests
+
+`nix build .#checks.x86_64-linux.ctf-store-tests` runs four fixtures and a set of planted defects for each. Every defect must make its fixture fail with the check it was written for.
+
+| Fixture | Shows |
+| --- | --- |
+| [`store.py`](../experiment/ctf/test/store.py) | Every call with good, malformed, stale, oversized, unreadable and missing input, full tables, full volumes, unavailable volumes, damaged records, reboots, the queue and a stop before and after a request ran. Real FAT and littlefs drivers on the fake flash. |
+| [`cuts.py`](../experiment/ctf/test/cuts.py) | Power cuts and refused operations at every write of a save, an award and a reset |
+| [`handover.py`](../experiment/ctf/test/handover.py) | The real shell with every V1 extension and real packages in both slots: who gets what, the ticket, a full event queue, a stop, `quiesce()`, USB disk mode and a worker that fails |
+| [`threads.py`](../experiment/ctf/test/threads.py) | The queue alone. At every single access to one of its fields by one side, the work of the other side is run: 5,580 interleavings with one switch each. Then up to 3,000 requests between two real threads on a MicroPython port without a global lock. |
+
+`threads.py` tests the logic of the queue and not the badge's memory system. The threads run on the build host's processor, whose memory order is stricter than the Arm architecture requires.
+
+## Open on a badge
+
+- How long core 0 stands still for a save, an award and a 64 KiB page
+- The queue on the two Cortex-M33 cores, with an app that sends requests while the foreground draws
+- A real power cut during a save and during an award
+- Whether an award during a transfer or a hotspot game disturbs the network

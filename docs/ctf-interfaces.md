@@ -198,10 +198,10 @@ Each call returns a request number. When the work is done, `EV_STORE` arrives wi
 
 | Call | Result |
 | --- | --- |
-| `settings()` | `(raw, token)`: the bytes of `/system/apps/ctf/settings.json`. Without that file, those of `settings.new` beside it, if a cut save left it there and it is a whole JSON object. Otherwise `raw` is `None`. A file over 2,048 bytes is `OSError(EINVAL)`, one that cannot be read `OSError(EIO)`. |
-| `page(name)` | The bytes of the file `name` in `/system/apps/ctf/www/`, at most 64 KiB, or `None`. `name` is one plain file name. |
+| `settings()` | `(raw, token)`: the bytes of `/system/apps/ctf/settings.json`. Without that file, those of `settings.new` beside it, if a cut save left it there and it is a whole JSON object. Otherwise `raw` is `None`. A file over 2,048 bytes is `OSError(EINVAL)`, one that cannot be read `OSError(EIO)`. `OSError(ENODEV)` while the public volume is not mounted. |
+| `page(name)` | The bytes of the file `name` in `/system/apps/ctf/www/`, at most 64 KiB, or `None`. `name` is one plain file name. A larger file is `OSError(EINVAL)`, one that cannot be read `OSError(EIO)`. `OSError(ENODEV)` while the public volume is not mounted. |
 | `save_settings(raw, token)` | Replaces the file and returns a new token. `OSError(ESTALE)` if the file is not the one the token names. At most 2,048 bytes of UTF-8 JSON with an object at the top. |
-| `season(name)` | `{"rules": [[id, points], ...] or None, "players": [[nick, [id, ...]], ...]}` |
+| `season(name)` | `{"rules": [[id, points], ...] or None, "players": [[nick, [id, ...]], ...]}`. A record that is damaged, oversized or cannot be read is `OSError(EIO)`. `OSError(ENODEV)` while the private volume is not mounted. |
 | `award(name, rules, nick, id)` | `True` for a new award. `False`, with nothing written, if this season, nickname key and challenge have one. The first award of a season stores its rules in the same commit. `ValueError` if they differ later. |
 | `reset_season(name)` | Deletes that season's awards and rules |
 | `mail_append(note, contact, sub)` | `True` when stored, `False` if this submission is stored already |
