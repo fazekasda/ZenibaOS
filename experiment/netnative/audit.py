@@ -110,9 +110,11 @@ server and its lwIP transport). It checks the flash layout, the V1 digest and
 the image's own version string and board name, that the server and the
 transport that feeds it are linked, and that no WebSocket, mDNS, portal,
 discovery, radio claim, WLAN alias or access point symbol is.
-The frozen set must be the N45 set. Firmware use, free space, the distance to
-FREE_MIN_NETNATIVE, static SRAM, the GC heap and the static SRAM of the server
-and the transport are pinned in CTF_PINS, and so is the reserve verdict.
+The frozen set must be the N45 set without CTF_UNFROZEN, and the HTTP session
+table must be in .bss (CTF20). Firmware use, free space, static SRAM, the GC heap
+and the static SRAM of the server and the transport are pinned in CTF_PINS. The
+distance to FREE_MIN_NETNATIVE is worked out from the image: a shortfall fails
+unless CTF_SHORT states exactly that many bytes.
 
 Writes report.txt, budget.txt and picotool.txt to --out. Exits 1 on
 any failed check. The runtime library and the Arm/soft-float ABI belong
@@ -1575,18 +1577,43 @@ CTF_ABSENT_PREFIXES = (
     ("radio", ("znr_", "zrb_", "znw_", "zn_ap_", "znx_radio_", "_ZN8zenibaos3net3ffi5radio")),
 )
 CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
-# Measured on the image of this change (CTF11). reserve_distance is free
-# minus FREE_MIN_NETNATIVE: negative while the image misses the reserve.
+# Measured on the image of this change (CTF20).
 CTF_PINS = {
-    "firmware_use": 1824612,
-    "free": 272540,
-    "reserve_distance": -55140,
-    "static_sram": 338280,
-    "gc_heap": 173716,
-    "http_static": 43848,
+    "firmware_use": 1609376,
+    "free": 487776,
+    "static_sram": 338320,
+    "gc_heap": 173676,
+    "http_static": 43888,
     "transport_static": 3664,
 }
-CTF_RESERVE_VERDICT = "below"
+# The bytes that the image may be short of FREE_MIN_NETNATIVE. The audit works
+# out the verdict from the image. A change that takes the image below the reserve
+# fails until it states here by how many bytes, and in docs/ctf-flash.md why.
+CTF_SHORT = 0
+# The same words with and without a stated shortfall: the check in default.nix
+# looks for them.
+CTF_RESERVE_LABEL = "ctf: the image keeps the 320 KiB reserve, less the stated shortfall"
+# The frozen modules of the N45 image that this one leaves out (CTF20), because
+# nothing in it reaches them. ctf/frozen.py checks that on the sources.
+CTF_UNFROZEN = (
+    # micropython-lib and asyncio
+    "requests/__init__.py", "mip/__init__.py", "ntptime.py", "ssl.py", "webrepl.py",
+    "webrepl_setup.py", "urequests.py", "urllib/urequest.py", "umqtt/simple.py",
+    "aioble/__init__.py", "aioble/core.py", "aioble/device.py", "aioble/peripheral.py",
+    "aioble/server.py", "aioble/central.py", "aioble/client.py", "aioble/l2cap.py",
+    "aioble/security.py", "asyncio/__init__.py", "asyncio/core.py", "asyncio/event.py",
+    "asyncio/funcs.py", "asyncio/lock.py", "asyncio/stream.py", "uasyncio.py", "datetime.py",
+    # the vendor's launcher library and helpers
+    "hardware_test.py", "board.py", "easing.py", "fetch.py", "lsm6ds3.py", "pimoroni.py",
+    "qwstpad.py", "screenshot.py", "secrets.py", "wifi.py", "badgeware/__init__.py",
+    "badgeware/badge.py", "badgeware/filesystem.py", "badgeware/math.py", "badgeware/memory.py",
+    "badgeware/rtc.py", "badgeware/state.py", "badgeware/text.py",
+    # bench experiments
+    "zeniba_experiment.py", "zeniba_p05.py", "zeniba_p08_apps.py", "zeniba_p08_trace.py",
+)
+# The session table of the HTTP server. It starts as zeros, so it must not
+# have a copy in flash.
+CTF_SESSION_TABLE = "_ZN8zenibaos3net3ffi11http_server4HTTP"
 
 
 def ctf_static(elf, rows):
@@ -1608,25 +1635,44 @@ def ctf_feature_checks(elf, frozen_ctf, frozen_n45):
         out.append((not present, f"ctf: no {label} symbol is linked", f"present {present[:5]}"))
     out.append((not elf.undefined, "ctf: no strong undefined symbol in the ELF",
                 f"undefined {sorted(elf.undefined)[:5]}"))
-    out.append((sorted(frozen_ctf) == sorted(frozen_n45),
-                "ctf: the frozen modules are the N45 set, unchanged",
-                f"ctf {len(frozen_ctf)}, N45 {len(frozen_n45)}"))
+    back = sorted(set(frozen_ctf) & set(CTF_UNFROZEN))
+    out.append((not back, "ctf: no frozen module that was left out is back", f"present {back[:5]}"))
+    expected = sorted(m for m in frozen_n45 if m not in CTF_UNFROZEN)
+    out.append((sorted(m for m in frozen_ctf if m not in back) == expected
+                and set(CTF_UNFROZEN) <= set(frozen_n45),
+                "ctf: the other frozen modules are those of the N45 image",
+                f"ctf {len(frozen_ctf)}, N45 {len(frozen_n45)}, left out {len(CTF_UNFROZEN)}, "
+                f"differing {sorted(set(expected) ^ set(frozen_ctf))[:5]}"))
     return out
 
 
+def ctf_table_checks(elf):
+    """Where the HTTP session table is, as (ok, label, detail) triples."""
+    lo, size = elf.section(".bss")
+    at = [elf.symbols[n][0] for n in elf.symbols if n.startswith(CTF_SESSION_TABLE)]
+    return [(len(at) == 1 and lo <= at[0] < lo + size,
+             "ctf: the HTTP session table is in .bss",
+             f"at {[hex(a) for a in at]}, .bss is {lo:#x} to {lo + size:#x}")]
+
+
+def ctf_verdict(measured):
+    """The free space against the reserve, in words."""
+    distance = measured["free"] - FREE_MIN_NETNATIVE
+    verdict = reserve_verdict(measured["free"], FREE_MIN_NETNATIVE)
+    return f"{measured['free']} bytes free, {verdict} the 320 KiB reserve, distance {distance:+d} bytes"
+
+
 def ctf_pin_checks(measured):
-    """The pinned measurements and the reserve verdict of the CTF image as
-    (ok, label, detail) triples."""
+    """The pinned measurements of the CTF image and its distance to the
+    reserve as (ok, label, detail) triples. The distance is worked out here."""
     out = []
     for name, value in CTF_PINS.items():
         got = measured[name]
         out.append((got == value, f"ctf: {name} is the pinned measurement",
                     f"measured {got}, pinned {value}"))
-    verdict = reserve_verdict(measured["free"], FREE_MIN_NETNATIVE)
-    out.append((verdict == CTF_RESERVE_VERDICT,
-                "ctf: the free space against the 320 KiB reserve is the pinned verdict",
-                f"{measured['free']} bytes, {verdict} the reserve by "
-                f"{abs(measured['free'] - FREE_MIN_NETNATIVE)} bytes, pinned {CTF_RESERVE_VERDICT}"))
+    short = max(0, FREE_MIN_NETNATIVE - measured["free"])
+    out.append((short == CTF_SHORT, CTF_RESERVE_LABEL,
+                f"{ctf_verdict(measured)}, stated shortfall {CTF_SHORT}"))
     return out
 
 
@@ -1636,8 +1682,7 @@ def ctf_budget_lines(measured, n45):
     for name in CTF_PINS:
         a, b = measured[name], n45[name]
         rows.append(f"{name:<20} ctf {a:>8}  N45 {b:>8}  delta {a - b:+d}")
-    rows.append(f"reserve verdict: {reserve_verdict(measured['free'], FREE_MIN_NETNATIVE)} the "
-                f"320 KiB reserve, distance {measured['reserve_distance']:+d} bytes")
+    rows.append(f"reserve verdict: {ctf_verdict(measured)}")
     return rows
 
 
@@ -1688,7 +1733,7 @@ def ctf_main(args):
     def measure(elf, facts, map_path, figures):
         use, free = (int(v) for v in figures)
         return {
-            "firmware_use": use, "free": free, "reserve_distance": free - FREE_MIN_NETNATIVE,
+            "firmware_use": use, "free": free,
             "static_sram": static_sram(facts),
             "gc_heap": facts["symbols"]["__GcHeapEnd"] - facts["symbols"]["__GcHeapStart"],
             **ctf_static(elf, map_input_sections(map_path.read_text())),
@@ -1706,6 +1751,7 @@ def ctf_main(args):
     for ok, label, detail in (
             budget_checks("ctf", ctf_facts, cfg["lwip"], cfg["tls"], measured["free"], None)
             + ctf_feature_checks(ctf_elf, ctf_facts["frozen"], nn_facts["frozen"])
+            + ctf_table_checks(ctf_elf)
             + ctf_pin_checks(measured)):
         check(ok, label, detail)
     budget = ctf_budget_lines(measured, n45)
