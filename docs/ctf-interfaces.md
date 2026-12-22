@@ -74,7 +74,7 @@ The code is a short check and not a proof. There are 4,096 codes for 1,680 possi
 | `cards(id, seed)` | The same facts for the badge: a list of pages, each a list of at most 8 lines of at most 26 characters |
 | `picks(id, seed)` | One entry for each number of the answer: `(prompt, [label, ...])`, for the compact view |
 
-The task documents the facts of each round in this page. `tests/ctf/vectors.json` is a list of `{"id", "seed", "facts", "answer", "code"}` with at least 50 seeds a round, among them 0 and 2^32 - 1. The Python and JavaScript tests both read it.
+CTF01 documents the facts of each round in `docs/ctf-rounds.md`. `tests/ctf/vectors.json` is a list of `{"id", "seed", "facts", "answer", "code"}`, where `seed` is an integer, with at least 50 seeds a round, among them 0 and 2^32 - 1. The Python and JavaScript tests both read it.
 
 ### `settings.py`
 
@@ -276,3 +276,4 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF17 | CTF16 | Split Jurisdiction | A standard DNS client can follow the hierarchy, and every answer stays on the badge |
 | CTF18 | CTF10, CTF19 | Bench and rehearsal procedure | Numbered steps for the maintainer, with the evidence each gate needs |
 | CTF19 | CTF06, CTF08, CTF12, CTF13, CTF14 | Frozen services in `tufty2350-ctf`, hotspot in Controls and the worker | Access point start with a confirmation, the join credential, pausing messages, and a Stop that reports each verified step or its failure. Badge: only after the evidence of CTF12 and CTF13. |
+| CTF20 | CTF11 | Flash reductions in `tufty2350-ctf` only | The image with HTTP is above the reserve, which stays as it is, and the distance with the radio parts is measured. Whatever is left out is shown to be unused. The other images are byte-identical. Badge: timing, if the Rust library is built for size. |
