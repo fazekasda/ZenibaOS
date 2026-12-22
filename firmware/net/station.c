@@ -24,12 +24,18 @@
 //
 // # Leave
 //
-// cyw43_wifi_leave(), then, while the interface exists, the DHCP client is
-// released and started again, as V1 Port.leave() does with
-// ipconfig(dhcp4=False) and ipconfig(dhcp4=True). The release clears the
-// address at once, so the old lease cannot read as the next link's address.
-// With a static configuration (ipconfig.c, N48) DHCP stays stopped and the
-// static address stays: the caller chose it for the session.
+// cyw43_wifi_leave() while the driver is up, then, while the interface
+// exists, the DHCP client is released and started again, as V1 Port.leave()
+// does with ipconfig(dhcp4=False) and ipconfig(dhcp4=True). The release
+// clears the address at once, so the old lease cannot read as the next
+// link's address. With a static configuration (ipconfig.c, N48) DHCP stays
+// stopped and the static address stays: the caller chose it for the session.
+//
+// cyw43_wifi_leave() is an ioctl, and every ioctl runs cyw43_ensure_up(),
+// which powers the chip and downloads its firmware when the driver is down
+// (cyw43_poll is NULL). A chip that is down holds no association, so the
+// leave then skips the driver and clears only the adapter's own view. A
+// leave never powers the radio, which keeps a shutdown short.
 //
 // # Readings
 //
@@ -119,7 +125,10 @@ static int station_leave(zn_station_t *st) {
     st->up_address = 0;
     st->refused = false;
 
-    int ret = cyw43_wifi_leave(cyw, CYW43_ITF_STA);
+    CYW43_THREAD_ENTER;
+    bool driver_up = cyw43_poll != NULL;
+    CYW43_THREAD_EXIT;
+    int ret = driver_up ? cyw43_wifi_leave(cyw, CYW43_ITF_STA) : 0;
 
     CYW43_THREAD_ENTER;
     if (STA_ACTIVE(cyw) && st->static_address == 0) {
