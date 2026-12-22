@@ -37,6 +37,8 @@ pkgs.runCommand "citizen-game-tests"
       "$@" >> "$log" 2>&1 || { cat "$log"; exit 1; }
     }
     run python3 -m unittest -v tests/citizen/test_art.py
+    # The only text that differs between two builds.
+    sed -i "s/^\(Ran [0-9]* tests\) in .*/\1/" "$log"
     # The font and the port are both here, so nothing may be skipped.
     if grep skipped "$log"; then exit 1; fi
     for game in escape runner circuit; do
