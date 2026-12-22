@@ -29,7 +29,7 @@ If nobody submits for a whole number of these periods after a third wrong submis
 - The `points` of a reply are the sum of the points in `progress(sid)` that are done. If it returns `"sid"`, the session ended while the award was saved. The award still counts.
 - A full store gives `failed` every time. The player can go on with all rounds and submit again, but gets no points.
 - For a live round, pass the seed that the player's round was served with. A result for the seed of another or an earlier session is `wrong`.
-- A call that raises `MemoryError` has given out no session, award or point. The worker can make it again.
+- A call that raises `MemoryError` can be made again. `join` and `submit` have then given out nothing. `reload` may have added some of the saved awards. Repeat `committed`, `failed` and `reload` until they succeed, or the award stays `busy`.
 - The saved season is trusted. The store checks a record before it returns it, and the game does not check it again.
 - Make one `Game` for each start. Session IDs begin at 1 in every `Game`, so do not replace one while a client can still hold an ID of the old one.
 - The game works out the answer of a phone round once for each session and challenge, at the first submission. `rounds.cards()` and `rounds.picks()` make the round again on every call. A worker that calls them for each page should keep their result.
@@ -42,7 +42,7 @@ Only players with an award are listed, so a restart shows the same board. Player
 
 A full season of 64 players with 6 awards each and two sessions keep 31,800 bytes on the 64-bit test port. The badge's words are half as wide, so about half of that is expected there. This has not been measured.
 
-The game remembers the spelling and the wrong submissions of nicknames without an award. Once 16 or more of them have no session, the next new nickname makes it forget them. Nicknames with a waiting award are always kept, without a limit while the season cannot be read. A visitor cannot use either alone, because every new nickname needs a free slot and only the wearer ends a session.
+The game remembers the spelling and the wrong submissions of nicknames without an award. Once 16 or more of them have no session, the next new nickname makes it forget them. Nicknames with a waiting award are always kept, without a limit while the season cannot be read. A visitor cannot use either alone, because every new nickname needs a free slot, only the wearer ends a session, and a `join` that is refused forgets nobody.
 
 ## Tests
 

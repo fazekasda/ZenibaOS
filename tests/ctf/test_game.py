@@ -253,7 +253,13 @@ def test_what_is_forgotten():
     a, name, total = g.join("ADA")
     assert name == "Ada" and solve(g, a, "lease") == ("wait", WAIT)
     g.end(a)
-    # One new nickname more, and all of them go.
+    # One new nickname more, and all of them go. One that is refused does not count.
+    b, c = g.join("p0")[0], g.join("p1")[0]
+    g._players["p15"] = game.Player("p15")
+    g._players["p16"] = game.Player("p16")
+    assert g.join("p17") == "full" and len(g._players) == 18
+    del g._players["p15"], g._players["p16"]
+    g.end(b), g.end(c)
     g.end(g.join("p15")[0])
     assert list(g._players) == ["p15"]
     a, name, total = g.join("ADA")
@@ -347,7 +353,7 @@ def test_almost_right():
         a = g.join("Ada")[0]
         code, answer = [right(id, g.seed(a, id), kind) for kind in ("code", "pick")]
         almost = [("code", v) for v in (code + "U", code + " ", " " + code, code + "\n", code.lower(), code[:-1], code[1:])]
-        almost += [("pick", v) for v in (answer[:-1], answer[1:], answer + [0], answer + answer[-1:], answer[:1])]
+        almost += [("pick", v) for v in (answer[:-1], answer[1:], answer + [0], [0] + answer, answer + answer, answer[:1])]
         for n, (kind, value) in enumerate(almost):
             assert g.submit(a, id, kind, value, n * WAIT) == ("wrong",), (id, kind, value)
 

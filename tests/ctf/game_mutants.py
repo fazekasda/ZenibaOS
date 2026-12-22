@@ -45,6 +45,9 @@ MUTANTS = (
     ("eight nicknames are remembered", [("IDLE_MAX = 16", "IDLE_MAX = 8")], "test_what_is_forgotten"),
     ("one nickname is forgotten at a time", [("            for key in idle:\n", "            for key in idle[:1]:\n")],
      "test_what_is_forgotten"),
+    ("a join that is refused forgets nicknames",
+     [("        if len(self._sessions) >= self._slots:\n", "        self._forget()\n        if len(self._sessions) >= self._slots:\n")],
+     "test_what_is_forgotten"),
     ("a waiting award is forgotten", [("p.done or p.waiting)]", "p.done)]")], "test_idle_nicknames_are_bounded"),
     ("a session's player is forgotten", [("not (p.live or p.done", "not (p.done")], "test_idle_nicknames_are_bounded"),
     ("a new seed on every call", [("        if id not in s.seeds:\n", "        if True:\n")], "test_seeds"),
@@ -57,6 +60,8 @@ MUTANTS = (
     ("a code in lower case", [("return value == code if", "return value.upper() == code if")], "test_almost_right"),
     ("the start of an answer", [("list(value) == answer", "list(value) == answer[:len(value) or 9]")], "test_almost_right"),
     ("an answer with more after it", [("list(value) == answer", "list(value)[:len(answer)] == answer")],
+     "test_almost_right"),
+    ("an answer with more before it", [("list(value) == answer", "list(value)[-len(answer):] == answer")],
      "test_almost_right"),
     ("a code counts for any session", [("        seed = self._seed(s, id)\n        if kind", "        seed = self._seed("
                                         "list(self._sessions.values())[0], id)\n        if kind")], "test_mix_ups"),
