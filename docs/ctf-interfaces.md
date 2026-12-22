@@ -128,7 +128,7 @@ When `award` raises anything but `EIO`, nothing was written: the worker calls `f
 - The season has the award: `reload` settles it, and the next submission is `done`. `failed` is not called.
 - The season was read and lacks the award: `reload`, then `failed`.
 - The season cannot be read: neither is called. The award keeps waiting and its submissions stay refused with `busy`. The worker repeats the read every 5 seconds until it succeeds or the game stops. The next start reads the season from flash.
-- `reload` raises `ValueError("season")`: something else wrote the season, which no part of this design does. The worker ends the sessions, listeners and hotspot as `stop` does, but goes to `nostore` with the reason in `why` and stays there until the wearer stops it. It does not return to `off`, so one run of the worker never has two games.
+- `reload` raises `ValueError("season")`: something else wrote the season, which no part of this design does. The worker ends the sessions, listeners and hotspot as `stop` does, but goes to `nostore` with the reason in `why` and stays there until the wearer stops it. The store object is there, so `ready` and `stop` still work. It does not return to `off`, so one run of the worker never has two games.
 
 Over the badge's own network a session is bound to a random 128-bit token in a cookie, which a reconnecting browser sends again. The nickname alone never takes over a live session: `join` answers `taken`, and the wearer can end the old one. The IPC service uses session IDs, because the wearer's own screen is the only client.
 
