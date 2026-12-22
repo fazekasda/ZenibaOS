@@ -7,7 +7,8 @@
 #
 # Stages the firmware tree as the CTF image has it: the transport of
 # experiment/netnative/ctf beside the runtime and ctf11-service-http.patch on
-# the network service. Builds the Rust rules (with the HTTP server FFI), the
+# the network service, and ctf20-session-zero.patch on the Rust rules. Builds
+# those for size, as the image does (with the HTTP server FFI), the
 # pinned lwIP core and Mbed TLS, and the pinned MicroPython unix port (variant
 # zeniba-nethttplwip, AddressSanitizer and UBSan) with that service, the HTTP
 # server binding and the `_nsvctest` board fake. Runs test_http_transport.py
@@ -41,10 +42,13 @@ cp -R --no-preserve=mode "$root/experiment/launcher" "$stage/experiment/launcher
 cp "$root/experiment/netnative/ctf/"znet_http_lwip.[ch] "$stage/firmware/runtime/"
 patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$stage" \
   < "$root/experiment/netnative/patches/ctf11-service-http.patch"
+patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$stage" \
+  < "$root/experiment/netnative/patches/ctf20-session-zero.patch"
 echo "ok   sources staged"
 
 export CARGO_HOME="$work/cargo-home"
-CARGO_TARGET_DIR="$work/rust-target" cargo rustc --frozen --offline \
+# For size, as the image builds it (CTF20).
+CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_TARGET_DIR="$work/rust-target" cargo rustc --frozen --offline \
   --manifest-path "$stage/firmware/Cargo.toml" --target "$host" --release --lib \
   --features vm,net_native -- --cfg zeniba_net_service --cfg zeniba_http_server \
   > "$work/cargo.log" 2>&1 || { cat "$work/cargo.log"; exit 1; }
