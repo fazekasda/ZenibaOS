@@ -130,7 +130,7 @@ def test_join():
     g = new()
     assert g.join("  Ada ") == (1, "Ada", 0)
     assert g.progress(1) == [[id, p, False] for id, p in rules()]
-    for nick in ("", " ", "x" * 17, " " + "x" * 17, "a\tb", "a\n", "\x7f", "café", "K") + JUNK[:7] + JUNK[9:]:
+    for nick in ("", " ", "x" * 17, " " + "x" * 17, "a\tb", "a\n", "\x7f", "caf\u00e9", "\u212a") + JUNK[:7] + JUNK[9:]:
         assert g.join(nick) == "nick", nick
     assert g.join(" " * 40 + "~ !\"#$%&'()*+,-." + " " * 40) == (2, "~ !\"#$%&'()*+,-.", 0)
 
