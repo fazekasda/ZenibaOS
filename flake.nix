@@ -356,6 +356,9 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # Task CTF03. The CTF's phone page in a real browser, with planted
+          # defects.
+          ctf-page-tests = import ./tests/ctf/page.nix { inherit pkgs; };
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
           # Task N03. The renamed netnative image audit and the image ABI

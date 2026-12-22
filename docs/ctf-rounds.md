@@ -122,6 +122,8 @@ To solve it, go through the deliveries in order and keep the stored address and 
 
 The second condition of step 8 makes the round need both halves of the rule. A player who uses the first answer until it expires, and then reads the record for every delivery, is wrong in every round. So is a player who always reads the record.
 
+The three deliveries never use three different addresses. For that, each delivery would have to use the stored first answer or ask at its own minute, so none after the first expiry could use an address other than the record's, and the second condition discards such a round.
+
 About 7% of the draws are kept, so a round takes 14 on average. Each repetition uses 6 draws and depends only on the state of the generator. A walk through all 2^32 states found at most 270 rejected draws in a row, so the loop ends for every seed.
 
 ## Route
