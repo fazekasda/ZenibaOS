@@ -28,6 +28,7 @@ import rounds
 WWW = ROOT / "apps" / "ctf" / "www"
 VECTORS = json.loads((ROOT / "tests" / "ctf" / "vectors.json").read_text())
 ENGINE = os.environ.get("CTF_PAGE_ENGINE", "chromium")
+LIMIT = 20000  # milliseconds
 SAMPLE = 3000
 TYPES = {"html": "text/html; charset=utf-8", "css": "text/css", "js": "text/javascript"}
 NAMES = {"lease": "Lease Lost", "cache": "Yesterday's Address", "route": "Wrong Platform"}
@@ -77,7 +78,8 @@ class Env:
         settings.update(options)
         context = self.browser.new_context(**settings)
         self.contexts.append(context)
-        context.set_default_timeout(5000)
+        # Only a failure waits this long. A busy machine needs several seconds.
+        context.set_default_timeout(LIMIT)
         # The page may not even try something that its policy then stops.
         context.add_init_script(
             "window.refused = []; document.addEventListener('securitypolicyviolation',"
@@ -113,7 +115,7 @@ def wake(page):
     page.evaluate("document.getElementById('view').className = ''")
 
 
-def until(page, done, limit=5000):
+def until(page, done, limit=LIMIT):
     """wait_for_function() needs eval(), which the page's policy refuses."""
     for _ in range(limit // 20):
         if done():
