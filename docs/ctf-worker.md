@@ -11,9 +11,10 @@ CTF Controls is task CTF08. Until it is merged, the package has no `main.py`. Th
 | `state` | `why` | What happens next |
 | --- | --- | --- |
 | `nostore` | `waiting for the store`, `reading the settings`, `reading the scores` | Passes in a moment, at every start and after a save or reset. In an image without the store the first one stays. |
-| `nostore` | `cannot read the settings`, `cannot read the scores` | Stays. The worker has tried four times, one second apart, because `ENODEV` can also mean that memory ran out. |
+| `nostore` | `cannot read the settings` | Stays. The worker has tried four times, one second apart, because `ENODEV` can also mean that memory ran out. |
 | `nostore` | `other scoring rules` | Stays. Something else wrote the season during a game, and the game has ended. |
 | `invalid` | `no settings.json`, `larger than 2048 bytes`, or the field and reason from `settings.py` | Stays until the file is corrected over USB and the badge restarts |
+| `off` | `cannot read the scores` | The season is damaged or cannot be read, also after four tries. Controls can start again, reset the season or save another season name. |
 | `off`, `on` | Empty | |
 
 `stopping` is an answer nobody sees in these two modes, because `stop` ends everything within one callback. The hotspot will need time for it.
@@ -44,10 +45,12 @@ CTF Controls is task CTF08. Until it is merged, the package has no `main.py`. Th
 - `set` with a value that the settings refuse is `args`, and the draft stays. That includes setting the last challenge to 0. To exchange the only challenge, add the new one first.
 - `save` goes to the store also without a change, so it notices a file that was edited meanwhile. An unchanged file is not written.
 - After `save` and `reset`, the worker reads the file and the season again and replies then. It does the same after `store` because of a changed file or an uncertain write. For other errors the draft is kept. After such a reply, get the state from `hello`: the new file can be `invalid`.
-- `start` checks in this order: `dirty`, `radio`, then the season: `store` if it cannot be read, `season` if its rules are others. `reset` with the season's name removes the old rules and scores. A new season name keeps them.
+- These two and `set`, `revert` and `start` are `busy` until that reply, although `state` is `nostore` while the worker reads. A client whose `save` timed out can send it again: `busy` means that the first one still runs. `get` and `site` answer `state` in that time.
+- `start` checks in this order: `dirty`, `radio`, then the season: `store` if it cannot be read, `season` if its rules are others. `reset` with the season's name removes the old rules and scores. A new season name keeps them. `reset` is `dirty` while the draft is not saved, because the draft would be gone.
 - `accept` in `get` is the draft in `off` and the running game's own value in `on`. It goes back to the saved one at the next start.
 - `stop` does not wait for the store. An award that the store has not begun is dropped. The client gets `PEER_GONE` and can send the answer again in the next game.
-- In `nostore` only `ready` and `stop` work. A damaged season therefore cannot be reset from Controls. A new season name in the file over USB is the way out.
+- In `nostore` only `ready` and `stop` work, once a save or reset is over.
+- With a season that cannot be read, the state is `off`, the row `Scores` is not `ok`, and `why` is not empty. `start` reads the season again and answers `store` while that fails. `reset` deletes a damaged record. The reason goes away with the next season that can be read.
 
 ## Inside
 
@@ -55,15 +58,15 @@ The worker does three things, all in callbacks: it answers a request, handles an
 
 Work for the store is a list of jobs, and one job at a time has a request there. A job stays in the list until its reply is sent. If a step raises for lack of memory, the job repeats that step at the next tick. A late, doubled or lost event changes nothing, because the result is taken once and the timer looks for it, too.
 
-Replies are made before the state changes. A request that runs out of memory is therefore `busy` and can be repeated.
+Replies are made before the state changes, also the one to a wrong answer, which counts as a try. A request that runs out of memory is therefore `busy`, has changed nothing and can be repeated. Keep this order in new requests.
 
 MicroPython leaves out the arguments of an exception that it raises without memory. The worker takes every exception without arguments for that. All other exceptions are defects and end it.
 
 One case remains. A request is decoded before the worker's handler is called. If memory runs out there, the worker stops, as any IPC service in V1.
 
-### The public volume
+### The volumes
 
-All imports are at the top of the module, and the only later one is `import zeniba_ctfstore`, which the module cache answers. Do not add an import inside a function, a `_zeniba.read` or a call in `os` that takes a path. The tests mount the public volume through a layer that records every call made by the worker after its `start()` has returned, found or not, and every case ends by checking that there was none.
+All imports are at the top of the module, and the only later one is `import zeniba_ctfstore`, which the module cache answers. Do not add an import inside a function, a `_zeniba.read` or a call in `os` that takes a path. This holds for the private volume too: core 0 works on both, and neither has a lock. The tests mount both volumes through layers that record every call made by the worker after its `start()` has returned, found or not. Every case ends by checking that there was none.
 
 ### Where the hotspot goes (CTF14, CTF19)
 
@@ -75,12 +78,12 @@ All imports are at the top of the module, and the only later one is `import zeni
 
 | What | Figure |
 | --- | --- |
-| `worker.py` | 23,660 bytes, limit 65,536 |
+| `worker.py` | 23,975 bytes, limit 65,536 |
 | Largest reply | 288 bytes as sent today (`get`), 321 with every string at its limit (`picks`), limit 512 |
 | Loaded modules of the package | About 55,000 bytes |
 | A full season of 64 players, two sessions and all their rounds | 42,848 bytes |
 
-The memory figures are from the 64-bit test port. The badge's words are half as wide, so less is expected there. The worker has no heap of its own: both instances and the shell share one of 8,259,072 bytes in the PSRAM ([limits](author-guide.md#limits)). The CTF worker takes about 1.2% of it by the figures of the test port.
+The memory figures are from the 64-bit test port and vary by a few hundred bytes. The build prints them to the console and leaves them out of its output, which is the same in every build. The badge's words are half as wide, so less is expected there. The worker has no heap of its own: both instances and the shell share one of 8,259,072 bytes in the PSRAM ([limits](author-guide.md#limits)). The CTF worker takes about 1.2% of it by the figures of the test port.
 
 A page of `cards` or `picks` is made once for each session and challenge and kept until the session ends.
 
@@ -91,7 +94,7 @@ nix build -L .#checks.x86_64-linux.ctf-worker-tests
 ```
 
 - [`test_worker.py`](../tests/ctf/test_worker.py) runs the worker under the real shell with the real store on the fake flash. Two players play at once. It covers every request and verb in every state, each error of the store at each point, a changed or damaged settings file, lost and doubled events, clients that vanish, USB disk mode, malformed requests and the size of every reply. The players share one client, because the badge has one foreground.
-- [`test_worker_memory.py`](../tests/ctf/test_worker_memory.py) plays a whole game again and again. The worker's calls find a heap with only a few bytes free, from none up to where nothing fails any more: first requests and events, then the events alone. The replies must be those of a game without shortage, and there must be one game.
+- [`test_worker_memory.py`](../tests/ctf/test_worker_memory.py) plays a whole game again and again. The worker's calls find a heap with only a few bytes free, from none up to where nothing fails any more: first requests and events, then the events alone. The replies must be those of a game without shortage, there must be one game, and the state after a `busy` must be the state before it.
 - [`test_worker_mutants.py`](../tests/ctf/test_worker_mutants.py) and [`worker_memory_mutants.py`](../tests/ctf/worker_memory_mutants.py) plant one defect at a time and require the tests to fail for its reason.
 
 ## Open badge evidence

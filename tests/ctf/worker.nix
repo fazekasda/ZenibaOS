@@ -73,7 +73,7 @@ pkgs.stdenv.mkDerivation {
       --fixture tests/ctf/test_worker.py --mutants tests/ctf/test_worker_mutants.py \
       --log logs/test_worker --jobs "$NIX_BUILD_CORES" 2>&1 | tee test-log
     grep -qx "test_worker host tests: ok" test-log
-    python3 tests/ctf/worker_memory_mutants.py ${noBuffer}/bin/micropython experiment/ctf 2>&1 | tee memory-log
+    python3 tests/ctf/worker_memory_mutants.py ${noBuffer}/bin/micropython experiment/ctf | tee memory-log
     grep -Eqx 'mutants: ([1-9][0-9]*) caught of \1' memory-log
     cat memory-log >> test-log
     # CI stores this output as one report of at most 2 MiB (ci/results.sh).

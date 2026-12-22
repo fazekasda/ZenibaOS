@@ -9,13 +9,15 @@ build without the static buffer for exceptions, as on the badge:
 APP is apps/ctf and STORE the folder of zeniba_ctfstore.py. Every call of the
 worker in a whole game is made with the heap filled up to a few free bytes, for
 one amount after another. The worker may answer "busy" or take longer. It must
-not raise, and once it has memory again the same request has to give the
-reply of a game without shortage: no lost session, award or start. The store's
+not raise, "busy" must have changed nothing, and once it has memory again the
+same request has to give the reply of a game without shortage: no lost
+session, award or start. The store's
 own queue is used, its file work is replaced and always has memory, because
 the store's tests cover the other core.
 
-It also prints what the loaded worker keeps on the heap, and with --time how
-long the slowest round takes."""
+Lines that start with "figure:" differ a little from run to run: how far the
+shortage was felt and what the loaded worker keeps on the heap, and with
+--time how long the slowest round takes."""
 import gc
 import sys
 import time
@@ -209,9 +211,22 @@ def make(*args):
 worker.game.Game = make
 
 
+def state():
+    """All that a request may change and "busy" must not have: what is told to
+    a client, and the counted tries. A seed that was drawn is not in it, as
+    nobody has seen it yet."""
+    w = worker.W
+    g = w.game
+    return [w.state, w.why, w.rev, w.open, w.accept, list(w.sids), list(w.names), w.scores,
+            w.settings and w.settings.rules(), w.draft and schema.dump(w.draft), [j.kind for j in w.jobs if j.rid],
+            g and [g._sid, sorted([(sid, s.player.name) for sid, s in g._sessions.items()]),
+                   sorted([(p.name, p.live, p.points, p.done, p.waiting, sorted(p.wrong.items()))
+                           for p in g._players.values() if p.live or p.done or p.wrong or p.waiting])]]
+
+
 class Run:
-    def __init__(self):
-        Disk.raw, Disk.rules, Disk.fail = document(), None, []
+    def __init__(self, raw=None):
+        Disk.raw, Disk.rules, Disk.fail = raw or document(), None, []
         Disk.players = {}
         Disk.limit = None
         games[0] = 0
@@ -256,6 +271,7 @@ class Run:
         kept = short[0]
         for _ in range(20):
             REPLIES[1] = None
+            before = state()
             r = call(worker.on_request, (1, 1), 1, value)
             if r is Zeniba.EXIT:
                 short[0] = kept
@@ -268,6 +284,7 @@ class Run:
                 return dict(r)
             self.busy += 1
             short[0] = None
+            assert state() == before, "busy, but %r changed %r to %r" % (value[-2:], before, state())
             NOW[0] += 1000
             self.core0()
             worker.tick((1, 1), 1)
@@ -306,6 +323,10 @@ def play():
     note(r.ask("hello"))
     note(r.admin("ready"))
     note(r.admin("get"))
+    note(r.admin("set", "relay", 0))
+    note(r.admin("set", "ranges", 0))
+    note(r.admin("revert"))
+    note(r.admin("revert"))  # without a draft that it would free
     note(r.admin("set", "relay", 0))
     note(r.admin("set", "ranges", 0))
     note(r.admin("save"))
@@ -375,6 +396,14 @@ def lose():
     assert r.admin("stop")[0]["sessions"] is True
 
 
+def refuse():
+    """A settings file with an error."""
+    r = Run(document().replace(b'"id": "cache", "points": 10', b'"id": "cache", "points": 0'))
+    w = worker.W
+    assert (w.state, w.why, w.settings) == ("invalid", "challenges[1].points: must be 1 to 100", None), (w.state, w.why)
+    assert r.admin("ready")["rows"] == [["Settings", False, "must be 1 to 100"]]
+
+
 def compare(a, b):
     for i, (x, y) in enumerate(zip(a, b)):
         assert x == y, "reply %d is %r and not %r" % (i, y, x)
@@ -422,10 +451,11 @@ def slowest():
 
 
 if "--time" in sys.argv:
-    print("rounds.cards, best of 20: " + slowest())
+    print("figure: rounds.cards, best of 20: " + slowest())
 want, busy, waits = play()
 assert busy == 0 and play() == (want, 0, waits)
 lose()
+refuse()
 # Requests and events without memory, then events alone: after a request that
 # was refused, the award's own events have memory. From nothing free up to
 # 1.5 KiB above the last call that failed.
@@ -436,6 +466,7 @@ for spared[0] in (False, True):
         try:
             got, busy, ticks = play()
             lose()
+            refuse()
             compare(want, got)
         except Exception:
             short[0] = None
@@ -450,9 +481,9 @@ for spared[0] in (False, True):
         free += 32 if free < 1024 else 96 if free < 4096 else 512  # a block of this port has 32
         assert free < 1 << 17, "never without a failure"
     assert late > 100 and (spared[0] or refused > 1000), "the shortage was not felt"
-    print("a game with 0 to %d bytes free%s: %d requests refused, %d ticks more, no reply differs" % (
+    print("figure: a game with 0 to %d bytes free%s: %d requests refused, %d ticks more, no reply differs" % (
         last, " for events" if spared[0] else "", refused, late))
 kept = full_season()
-print("heap: %d bytes for the loaded modules, %d for a full season with two sessions" % (package, kept))
+print("figure: heap: %d bytes for the loaded modules, %d for a full season with two sessions" % (package, kept))
 assert package + kept < 256 * 1024
 print("test_worker_memory: ok")

@@ -10,11 +10,12 @@
 # them is in the foreground at a time, as on the badge, so the two players
 # share one client and have requests under way together.
 #
-# The public volume is mounted through Fat, which notes every call that the
-# worker makes on it after its start() has returned: an import, a stat or an
-# open, found or not. Every case ends with the check that there was none.
+# Both volumes are mounted through layers which note every call that the worker
+# makes on them after its start() has returned: an import, a stat or an open,
+# found or not. Every case ends with the check that there was none.
 # The clock is virtual. After the three arguments, names of cases run only
 # those. Prints "test_worker: ok".
+import os
 import sys
 
 SRC = sys.argv[1]
@@ -96,14 +97,14 @@ APPS.update(FILES)
 APPS.update({"apps/ctf/main.py": CLIENT, "apps/citizen/main.py": CLIENT, "apps/citizen/app.json": b'{"name": "Citizen"}',
              JSON: document()})
 
-# ---- the public volume ----
+# ---- the volumes ----
 
 looks = []
 loaded = [0]  # the generation of the worker whose start() has returned
 
 
 class Fat:
-    """The FAT volume, and who uses it."""
+    """The public volume, and who uses it."""
 
     def __init__(self, bdev):
         self._fs = vfs.VfsFat(bdev)
@@ -111,6 +112,17 @@ class Fat:
     @staticmethod
     def mkfs(bdev):
         vfs.VfsFat.mkfs(bdev)
+
+
+class Lfs:
+    """The same for the private volume."""
+
+    def __init__(self, bdev, **options):
+        self._fs = vfs.VfsLfs2(bdev, **options)
+
+    @staticmethod
+    def mkfs(bdev, **options):
+        vfs.VfsLfs2.mkfs(bdev, **options)
 
 
 def _through(name):
@@ -126,21 +138,36 @@ def _through(name):
 for name in ("mount", "umount", "open", "stat", "ilistdir", "statvfs", "mkdir", "rmdir", "remove", "rename", "chdir",
              "getcwd"):
     setattr(Fat, name, _through(name))
+    setattr(Lfs, name, _through(name))
 
 
 class Vfs:
     VfsFat = Fat
-    VfsLfs2 = vfs.VfsLfs2
+    VfsLfs2 = Lfs
     mount = staticmethod(vfs.mount)
     umount = staticmethod(vfs.umount)
+
+
+class Os:
+    """The store's os. Its tickets are the same in every run, so the logs are."""
+
+    n = 0
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def urandom(self, n):
+        Os.n += 1
+        return rounds.mix(1000 + Os.n).to_bytes(4, "big")
 
 
 _fresh = k._fresh
 
 
 def fresh(b):
-    b.zv.vfs = Vfs
+    b.zv.vfs = b.zs.vfs = Vfs
     _fresh(b)
+    sys.modules["zeniba_ctfstore"].os = Os()
 
 
 k._fresh = fresh
@@ -299,7 +326,7 @@ def saved(sh, season="hamburg-1"):
 
 def done():
     """The end of every case."""
-    check(looks == [], "the worker did not look at the public volume (%r)" % (looks[:4],))
+    check(looks == [], "the worker did not look at a volume (%r)" % (looks[:4],))
     del looks[:]
     check(len(games) == len(set(games)), "no run of the worker made two games (%r)" % (games,))
     h.down()
@@ -436,6 +463,7 @@ def case_game():
     cs().step, real = lambda sh: None, cs().step
     q, p = send(want, 50), send(want)
     check(wait(sh, q, p) == (ipc.TIMEOUT, None) and p[3][1] == {"err": "busy"}, "no answer, and a repeat is busy (%r)" % (p,))
+    check(admin(sh, "save") == {"err": "state"}, "an award is no change under way for Controls")
     check(hello(sh)["players"][0][2] == 25 and saved(sh)["Ada"] == ["lease", "cache"], "nothing is claimed meanwhile")
     cs().step = real
     run(sh, 50)
@@ -446,9 +474,13 @@ def case_game():
           ask(sh, "board", -1) == {"err": "args"} and ask(sh, "board", "0") == {"err": "args"}, "its pages")
 
     # Admissions and the end of a session.
+    r1 = hello(sh)["rev"]
     check(admin(sh, "open", False) == {"open": False} and hello(sh)["open"] is False, "admissions close")
+    check(hello(sh)["rev"] == r1 + 1, "open changes rev")
+    check(admin(sh, "accept", False) == {"accept": False} and hello(sh)["rev"] == r1 + 2, "accept changes rev")
     check(admin(sh, "end", 2) == {"ok": True} and ask(sh, "list", 2) == {"err": "sid"} and
           admin(sh, "end", 2) == {"err": "sid"} and admin(sh, "end", True) == {"err": "sid"}, "end")
+    check(hello(sh)["rev"] == r1 + 3, "end changes rev, once")
     check(ask(sh, "join", "Bob") == {"err": "state"} and ask(sh, "list", 1)["ch"][0][2] is True, "nobody joins, Ada goes on")
     check(ask(sh, "invite")["line"] == "no new players now", "no invitation either")
     check(admin(sh, "open", True) == {"open": True} and ask(sh, "join", "BOB") == {"sid": 3, "nick": "Bob", "points": 25},
@@ -672,31 +704,103 @@ def case_save_reply():
     done()
 
 
+    h.case("requests while a save or a reset reads again")
+    for verb, name, error in (("save", "settings", EIO), ("save", "season", EIO), ("reset", "season", ENODEV)):
+        sh = boot()
+        if verb == "save":
+            admin(sh, "set", "lease", 11)
+        f = Failing(name, *[error] * 3)
+        again = ["save"] if verb == "save" else ["reset", "hamburg-1"]
+        q = send(["admin", ticket()] + again, 500)
+        check(wait(sh, q) == (ipc.TIMEOUT, None), "the client gives up on the %s" % verb)
+        for i in range(2):
+            odd = [v[0] for v in (["set", "lease", 1], ["save"], ["revert"], ["start"], ["reset", "hamburg-1"])
+                   if admin(sh, *v) != {"err": "busy"}]
+            check(state(sh)[0] == "nostore" and odd == [], "%s: all are busy while the %s is read (%r)" % (verb, name, odd))
+            run(sh, 1000)
+        check(admin(sh, "get") == {"err": "state"} and admin(sh, "start", 1) == {"err": "args"}, "get is not, nor a malformed one")
+        run(sh, 2000)
+        check(state(sh) == ("off", "") and admin(sh, *again) == {"ok": True}, "then the %s can be sent again" % verb)
+        check(admin(sh, "get")["ch"][0] == ["lease", 11 if verb == "save" else 10], "and it had been done")
+        done()
+
+
+def case_damaged():
+    h.case("a damaged season")
+    sh = boot()
+    a, b = begin(sh)
+    solve(sh, a, "lease")
+    admin(sh, "stop")
+    run(sh, 50)
+    path = "/zeniba/ctf/s-hamburg-1.json"
+    with open(path, "rb") as f:
+        good = f.read()
+    for way in ("reset", "season", "retry"):
+        with open(path, "wb") as f:
+            f.write(good[:-1])
+        done_restart(sh)
+        run(sh, 4000)
+        check(state(sh) == ("off", "cannot read the scores"), "the state is off and says why (%r)" % (state(sh),))
+        check(["Scores", False, "cannot read the scores"] in admin(sh, "ready").get("rows", ()) and
+              admin(sh, "get").get("dirty") is False, "ready has it, and get works")
+        check(admin(sh, "start") == {"err": "store"} and state(sh) == ("off", "cannot read the scores"), "start tries and fails")
+        if way == "reset":
+            check(admin(sh, "reset", "hamburg-1") == {"ok": True} and saved(sh) == {}, "reset deletes the record")
+        elif way == "season":
+            check(admin(sh, "set", "season", "wien-2") == {"dirty": True} and admin(sh, "save") == {"ok": True}, "another season")
+        else:
+            with open(path, "wb") as f:
+                f.write(good)
+        if way != "retry":
+            check(state(sh) == ("off", "") and admin(sh, "ready").get("rows", ())[2][1] is True, "%s: the reason is gone" % way)
+        a, b = begin(sh)
+        check(hello(sh)["why"] == "" and solve(sh, a, "cache")["points"] == (25 if way == "retry" else 15), "%s: and it plays" % way)
+        admin(sh, "stop")
+        run(sh, 50)
+        with open("/system/" + JSON, "wb") as f:
+            f.write(document())  # the season as before
+    done()
+
+
 def case_first_reads():
     h.case("the first reads fail")
     for name, why in (("settings", "cannot read the settings"), ("season", "cannot read the scores")):
+        end = "nostore" if name == "settings" else "off"
         for error in (EIO, ENODEV):
             sh = boot("ctf", "ctf", 0)
             f = Failing(name, *[error] * 3)
             run(sh, 1500)
             check(state(sh)[0] == "nostore" and state(sh)[1].startswith("reading"), "%s: it tries again (%r)" % (name, state(sh)))
+            check([admin(sh, *v) for v in (["start"], ["save"], ["reset", "hamburg-1"])] == [{"err": "state"}] * 3, "no request is under way")
             run(sh, 2500)
             check(state(sh) == ("off", "") and f.calls == 4, "and works on the fourth (%d)" % f.calls)
             done()
             sh = boot("ctf", "ctf", 0)
             f = Failing(name, *[error] * 99)
             run(sh, 5000)
-            check(state(sh) == ("nostore", why), "errno %d stays: %s (%r)" % (error, why, state(sh)))
+            check(state(sh) == (end, why), "errno %d stays: %s (%r)" % (error, why, state(sh)))
             n = f.calls
             run(sh, 20000)
             check(f.calls == n == 4, "it gives up after four")
-            check(admin(sh, "start") == {"err": "state"} and ask(sh, "join", "Ada") == {"err": "state"}, "no game")
+            check(admin(sh, "start") == {"err": "state" if name == "settings" else "store"} and state(sh) == (end, why) and
+                  ask(sh, "join", "Ada") == {"err": "state"}, "no game")
             rows = admin(sh, "ready").get("rows", ())
             check([r[0] for r in rows if not r[1] and r[2] == why] == ["Settings" if name == "settings" else "Scores"], "ready (%r)" % (rows,))
             check(admin(sh, "stop") == STOPPED, "stop works")
             run(sh, 50)
             check(z.occupant(WK) == 0, "and ends it")
             done()
+
+    h.case("a defect in the reader of the settings")
+    sh = boot("ctf", "ctf", 0)
+
+    def parse(raw):
+        raise RuntimeError("a defect")
+
+    worker().schema.parse = parse
+    run(sh, 100)
+    check(z.occupant(WK) == 0 and "RuntimeError" in sh.worker_note, "it ends the worker and is reported (%r)" % (sh.worker_note,))
+    done()
 
     h.case("an image without the store")
     sh = boot("ctf", "ctf", 0)
@@ -724,11 +828,16 @@ def case_start_errors():
     admin(sh, "set", "lease", 12)
     admin(sh, "save")
     check(state(sh) == ("off", "") and ["Scores", False, "other scoring rules"] in admin(sh, "ready").get("rows", ()), "ready sees the other rules")
-    n = len(games)
+    n, r1 = len(games), hello(sh)["rev"]
+    check(admin(sh, "start") == {"err": "season"} and hello(sh)["rev"] > r1, "start refuses them, and rev changes with the reason")
     check(admin(sh, "start") == {"err": "season"} and state(sh) == ("off", "") and len(games) == n, "start refuses them")
     for name in ("", "hamburg", "Hamburg-1", None, 1, ["hamburg-1"]):
         check(admin(sh, "reset", name) == {"err": "args"}, "reset needs the season's name, not %r" % (name,))
     check(saved(sh) == {"Ada": ["lease"]}, "nothing is deleted")
+    admin(sh, "set", "cache", 1)
+    check(admin(sh, "reset", "hamburg-1") == {"err": "dirty"} and admin(sh, "get")["ch"][1] == ["cache", 1] and
+          saved(sh) == {"Ada": ["lease"]}, "reset does not drop a draft")
+    admin(sh, "revert")
     f = Failing("reset_season", ENODEV)
     check(admin(sh, "reset", "hamburg-1") == {"err": "store"} and saved(sh) == {"Ada": ["lease"]}, "a refused reset")
     f = Failing("reset_season", EIO, late=True)
@@ -1214,7 +1323,7 @@ def case_random():
     h.case("the seeds are random")
     boot()
     seen = [draws[0]() for _ in range(32)]
-    check(len(set(seen)) == 32 and 0 <= min(seen) and 1 << 24 < max(seen) < 1 << 32, "numbers of 32 bits, all different (%r)" % (seen[:4],))
+    check(len(set(seen)) == 32 and 0 <= min(seen) and 1 << 24 < max(seen) < 1 << 32, "numbers of 32 bits, all different")
     done()
 
 

@@ -23,15 +23,15 @@ MUTANTS = (
        "            r = self.game.submit(sid, id, kind, value, _ticks())\n        finally:\n"
        "            if r is None or r[0] != \"award\":\n                self.jobs.pop()\n",
        "        r = self.game.submit(sid, id, kind, value, _ticks())\n        if r[0] == \"award\":\n"
-       "            job = Job(\"award\", rid)\n            self.jobs.append(job)\n")], "busy for ever"),
+       "            job = Job(\"award\", rid)\n            self.jobs.append(job)\n")], "busy, but"),
     ("a job stays after a failed submission", [("            if r is None or r[0] != \"award\":\n                self.jobs.pop()\n",
                                                 "            if r is not None and r[0] != \"award\":\n                self.jobs.pop()\n")], "Error"),
     ("the reply to a join is made last",
      [("        out = {\"sid\": 0, \"nick\": \"\", \"points\": 0}\n", ""),
       ("        self.sids[i], self.names[i], out[\"points\"] = r\n        out[\"sid\"], out[\"nick\"] = self.sids[i], self.names[i]\n        self.rev += 1\n        return out\n",
-       "        self.sids[i], self.names[i], points = r\n        self.rev += 1\n        return {\"sid\": r[0], \"nick\": r[1], \"points\": points}\n")], "reply "),
-    ("memory is needed after the game is made", [("        self.game = g\n", "        self.game = g\n        bytearray(4096)\n")], "games in one run"),
-    ("no memory for the game is another season", [("            if no_memory(e):\n                return ERR[\"busy\"]\n            self.scores = False\n", "            self.scores = False\n")], "Error"),
+       "        self.sids[i], self.names[i], points = r\n        self.rev += 1\n        return {\"sid\": r[0], \"nick\": r[1], \"points\": points}\n")], "busy, but"),
+    ("memory is needed after the game is made", [("        self.game = g\n", "        self.game = g\n        bytearray(4096)\n")], "busy, but"),
+    ("no memory for the game is another season", [("            if no_memory(e):\n                return ERR[\"busy\"]\n            self.scores, self.why = False, \"\"\n", "            self.scores, self.why = False, \"\"\n")], "Error"),
     ("no memory for committed() is a refusal",
      [("            self.game.committed(job.nick, job.id)\n            out", "            try:\n                self.game.committed(job.nick, job.id)\n"
        "            except MemoryError:\n                return self.finish(job, refused)\n            out")], "Error"),
@@ -44,8 +44,16 @@ MUTANTS = (
     ("no memory in a tick stops the worker", [("            if not no_memory(e):\n                raise\n\n    def step", "            raise\n\n    def step")], "Error"),
     ("no memory in a request stops the worker", [("        if not no_memory(e):\n            raise\n        out = ERR[\"busy\"]\n", "        raise\n")], "Error"),
     ("the error for no memory needs memory", [("        out = ERR[\"busy\"]\n", "        out = {\"err\": \"busy\"}\n")], "Error"),
-    ("no memory while the settings are read is a bad file", [("            except Exception:  # noqa: BLE001 - only without memory for the reason\n                raise MemoryError\n",
-                                                             "            except Exception:  # noqa: BLE001\n                s, bad = None, (\"\", \"?\")\n")], "Error"),
+    ("no memory while the settings are read is a bad file",
+     [("            s, bad = schema.parse(job.value[0])\n", "            try:\n                s, bad = schema.parse(job.value[0])\n"
+       "            except MemoryError:\n                s, bad = None, (\"\", \"?\")\n")], "Error"),
+    ("memory is needed after a wrong try is counted", [("        return wrong\n", "        bytearray(4096)\n        return wrong\n")], "busy, but"),
+    ("the reply to a set is made after the change",
+     [("        out = {\"dirty\": not d == self.settings}\n        self.draft = d\n", "        self.draft = d\n        bytearray(4096)\n        out = {\"dirty\": not d == self.settings}\n")],
+     "busy, but"),
+    ("the reply to a revert is made after the change",
+     [("            out = {\"dirty\": False}\n            self.draft = s\n            self.rev += 1\n            return out\n",
+       "            self.draft = s\n            self.rev += 1\n            return {\"dirty\": False}\n")], "busy, but"),
     ("the store is taken before there is a job", [("            job = Job(\"settings\")\n            import zeniba_ctfstore\n\n            self.jobs.append(job)\n", "            import zeniba_ctfstore\n"),
                                                   ("            self.store = zeniba_ctfstore\n", "            self.store = zeniba_ctfstore\n            self.jobs.append(Job(\"settings\"))\n")], "Error"),
     ("the mailbox's limits are forgotten", [("            job = None\n            if hasattr", "            self.limits = False\n            job = None\n            if hasattr")], "reply "),
@@ -68,7 +76,9 @@ def run(source, tmp, micropython, store, number):
                        capture_output=True, text=True, timeout=1800)
     lines = (p.stdout + p.stderr).splitlines()
     if number < 0:
-        print("\n".join(lines).replace(tmp, "<tmp>"))
+        # The figures differ a little from run to run: only on the console.
+        print("\n".join([line for line in lines if not line.startswith("figure: ")]).replace(tmp, "<tmp>"))
+        print("\n".join([line for line in lines if line.startswith("figure: ")]), file=sys.stderr)
     if (p.returncode == 0) != (number < 0) or must not in " ".join(lines[-2:]):
         return "exit %d without %r\n%s" % (p.returncode, must, "\n".join(lines[-12:]))
     return None

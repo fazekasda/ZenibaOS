@@ -220,7 +220,9 @@ class Worker:
         return made[key]
 
     def submit(self, rid, sid, id, kind, value):
-        # The job comes first. An award without one would wait forever.
+        # The job and the reply to a wrong answer come first: an award without
+        # a job would wait for ever, and a try that counts is not "busy".
+        wrong = {"ok": False, "new": False, "points": self.points(sid, "")}
         job = Job("award", rid)
         self.jobs.append(job)
         r = None
@@ -238,7 +240,7 @@ class Worker:
             return {"err": "wait", "ms": r[1]}
         if r[0] == "done":
             return self.solved(sid, "", id, False)
-        return {"ok": False, "new": False, "points": self.points(sid, "")}
+        return wrong
 
     def points(self, sid, name):
         """A player's total. Without the session, which can end while its
@@ -265,10 +267,10 @@ class Worker:
         count, states = VERBS[verb]
         if len(a) != 3 + count:
             return ERR["args"]
+        if states is OFF and self.state != "on" and self.jobs and self.jobs[0].rid:
+            return ERR["busy"]  # a save, reset or start is under way, or reads again
         if self.state not in states:
             return ERR["state"]
-        if states is OFF and self.jobs:
-            return ERR["busy"]  # a save, reset or start is under way
         s = self.settings
         if verb == "ready":
             return {"rows": self.ready()}
@@ -283,9 +285,10 @@ class Worker:
             self.jobs.append(Job("save", rid))
             return None
         if verb == "revert":
+            out = {"dirty": False}
             self.draft = s
             self.rev += 1
-            return {"dirty": False}
+            return out
         if verb == "start":
             if not self.draft == s:
                 return ERR["dirty"]
@@ -296,6 +299,8 @@ class Worker:
         if verb == "reset":
             if type(a[3]) is not str or a[3] != s.season:
                 return ERR["args"]
+            if not self.draft == s:
+                return ERR["dirty"]  # it would be gone
             self.jobs.append(Job("reset", rid))
             return None
         if verb == "key":
@@ -545,10 +550,7 @@ class Worker:
         elif job.value[0] is None:
             why = "no settings.json"
         else:
-            try:
-                s, bad = schema.parse(job.value[0])
-            except Exception:  # noqa: BLE001 - only without memory for the reason
-                raise MemoryError
+            s, bad = schema.parse(job.value[0])
             if bad:
                 why = (bad[0] + ": " + bad[1] if bad[0] else bad[1])[:LINE]
         if why:
@@ -568,7 +570,9 @@ class Worker:
         if job.tries < READS:
             self.again(job, job.kind, TICK_MS)
             return
-        self.why = why  # the state is nostore, and stays
+        self.why = why  # without settings the state stays nostore
+        if job.kind == "season":  # start and reset try again
+            self.state, self.scores = "off", False
         self.rev += 1
         self.finish(job, job.out)
 
@@ -580,11 +584,12 @@ class Worker:
         except (MemoryError, ValueError) as e:
             if no_memory(e):
                 return ERR["busy"]
-            self.scores = False
+            self.scores, self.why = False, ""
+            self.rev += 1
             return ERR["season"]
         # HOTSPOT: draw the key and bring the network up before this.
         self.game = g
-        self.state, self.open = "on", True
+        self.state, self.why, self.open = "on", "", True
         self.accept = self.settings.inbox["acceptMessages"]
         self.limits = True
         self.rev += 1
