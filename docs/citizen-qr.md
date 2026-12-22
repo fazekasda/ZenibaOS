@@ -49,10 +49,10 @@ The whole symbol is one long integer. The Reed-Solomon division, the eight masks
 ## Tests
 
 ```sh
-nix build --impure -L -f tests/citizen/test_qr.nix vm shell
+nix build -L .#checks.x86_64-linux.citizen-qr-vm-tests .#checks.x86_64-linux.citizen-qr-shell-tests
 ```
 
-`--impure` lets the file find the flake of its own checkout. `nix flake check` and CI do not run these tests yet, because no check in `flake.nix` imports the file.
+Both are part of `nix flake check` and of CI. `tests/citizen/test_qr.nix` defines them as `vm` and `shell`, and also builds on its own with `nix build --impure -L -f tests/citizen/test_qr.nix vm shell`.
 
 `vm` runs `cqr.py` from source on two builds of the pinned MicroPython.
 

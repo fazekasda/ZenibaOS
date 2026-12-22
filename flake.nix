@@ -294,6 +294,7 @@
             netnative
             ;
           unixPorts = import ./experiment/unix-ports.nix { inherit pkgs reference; };
+          citizenQr = import ./tests/citizen/test_qr.nix { inherit pkgs rust reference; };
         in
         {
           board-services-tests = boardServices.hostTests;
@@ -324,6 +325,19 @@
           # Task C02. The Model Citizens app's reader, screens and event
           # order, on CPython and on the launcher fixtures' MicroPython port.
           citizen-app-tests = import ./tests/citizen { inherit pkgs launcher; };
+          # Task C07. The app's artwork and game rules on both Pythons, its QR
+          # codes on two MicroPython builds and under the shell, and the whole
+          # app with its real modules under the shell, with planted defects.
+          citizen-game-tests = import ./tests/citizen/games.nix {
+            inherit pkgs;
+            inherit (launcher) port;
+          };
+          citizen-qr-vm-tests = citizenQr.vm;
+          citizen-qr-shell-tests = citizenQr.shell;
+          citizen-smoke-tests = import ./tests/citizen/smoke.nix {
+            inherit pkgs;
+            inherit (launcher) port;
+          };
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
           # Task N03. The renamed netnative image audit and the image ABI

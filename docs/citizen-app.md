@@ -95,24 +95,46 @@ The app has at most one `_zeniba.after()` timer, and none on a break or on a sti
 
 ## Tests
 
+`nix flake check` and the host-tests job of CI run five checks of the app. They need no badge. Each builds on its own, for example:
+
 ```sh
-nix build .#checks.x86_64-linux.citizen-app-tests
+nix build -L .#checks.x86_64-linux.citizen-smoke-tests
+```
+
+| Check | What it runs |
+| --- | --- |
+| `citizen-app-tests` | The settings reader and `main.py`, with doubles for the artwork, the QR encoder and the games |
+| `citizen-game-tests` | The artwork and the rules of each game, on CPython and on the pinned MicroPython. It also rebuilds `jersey10.bin` from the pinned font and compares it. |
+| `citizen-qr-vm-tests`, `citizen-qr-shell-tests` | The QR encoder, see [QR codes](citizen-qr.md#tests) |
+| `citizen-smoke-tests` | The whole app with its real modules under the real shell, loader and supervisor |
+
+### The foreground
+
+```sh
 nix develop -c env PYTHONPATH=tests/citizen python3 -m unittest test_settings test_app test_vm
 ```
 
-Both commands run the three files below and nothing else in `tests/citizen`. The Nix check is part of `nix flake check` and runs all three in full. The second command skips `test_vm.py` unless `CITIZEN_MICROPYTHON` names the launcher fixtures' MicroPython port.
+This runs the three files of `citizen-app-tests`. It skips `test_vm.py` unless `CITIZEN_MICROPYTHON` names the launcher fixtures' MicroPython port.
 
 - `test_settings.py` covers the settings reader.
 - `test_app.py` drives `main.py` on a virtual clock with doubles for the firmware, the artwork, the QR encoder and the games.
 - `test_vm.py` repeats the reader's cases on the pinned MicroPython. It also runs the app under the real shell, loader and supervisor to check the order of events around HOME.
 
-Do not run `unittest discover` on the whole folder. The QR tests need NumPy and MicroPython modules that the development shell does not have. They have their own runner, which `nix flake check` does not start:
+Do not run `unittest discover` on the whole folder. The QR tests need NumPy and MicroPython modules that the development shell does not have.
 
-```sh
-nix build --impure -L -f tests/citizen/test_qr.nix vm shell
-```
+### The whole app
 
-[QR codes](citizen-qr.md) describes those tests.
+`test_smoke.py` plays six rounds through the buttons. A round loses, replays and wins each game, starts its second level, and leaves a running game with C and with HOME. It opens a code after each game, steps through all five enabled contacts, and lets the contact screen, the picker and a puzzle time out. The clock is virtual, so every run is the same. The test checks:
+
+- Every frame the app presents is one it may show. A contact frame must hold the exact code of an enabled contact. The sixth contact in the settings is disabled and must never show.
+- A break frame holds the name and nothing else. For 100 seconds of a break no timer exists and nothing is drawn, and only C has an effect.
+- HOME from a game or a contact comes back to the name, and from a break to the break.
+- The app never has more than one timer, and starts no worker.
+- The heap in use on the name card stays within 512 bytes from the second round to the last, after a collection. The first round loads the modules.
+
+Six planted defects, among them a kept game, a timer that is not cancelled and a contact left open after HOME, must each fail it.
+
+The heap is that of a 64-bit host, so the test shows that nothing accumulates and not how much the badge needs. The stand-in for the display is always ready and callbacks take no virtual time, so it says nothing about speed.
 
 ## What still needs a badge
 
