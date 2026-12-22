@@ -216,11 +216,17 @@ mutant anywindow $t 's|LWIP_MIN(pcb->mss, pcb->snd_wnd_max / 2)|pcb->mss|' \
 mutant windownow $t 's|pcb->snd_wnd_max / 2|pcb->snd_wnd / 2|' \
   'a client with a small window for a moment is served'
 mutant latemss $t 's/pcb->mss != c->mss/false/' \
-  'MSS 17 with the request: the client is reset'
+  'MSS 17 with the request: its bytes are not cut into more pbufs'
+mutant raisedmss $t 's/pcb->mss != c->mss/pcb->mss < c->mss/' \
+  'MSS 800 after 600: no segment is longer than the client first said'
 mutant onlyfloor $t 's/pcb->mss != c->mss/pcb->mss < ZNHL_SEGMENT_MIN/' \
-  'MSS 600 with the request: the client is reset'
-mutant lateuncut $t '/^static int32_t t_send/,/^}/s|^        cut(c);$||' \
-  'MSS 17 with the request: the client is reset'
+  'MSS 600 with the request: the accepted MSS is back and nobody is reset'
+# The same call in t_send() has no mutant: only a segment that comes between
+# turn() and the send needs it, and the test's wire delivers none there.
+mutant mssstep $t '/^static void turn/,/^}/s|^        keep_mss(.*$||' \
+  'lost bytes are repeated beside a forged MSS'
+mutant tinycwnd $t 's/pcb->cwnd < c->mss/false/' \
+  'lost bytes are repeated beside a forged MSS'
 mutant anyqueue $h 's|^#define ZNHL_QUEUE_MAX .*$|#define ZNHL_QUEUE_MAX 32u|' \
   'small writes take at most eight pbufs'
 mutant overroom $t 's|uint32_t room = .*;$|uint32_t room = len;|' \

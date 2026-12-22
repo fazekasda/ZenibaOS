@@ -200,10 +200,34 @@ static void cut(conn_t *c) {
     c->phase = FREE;
 }
 
+// Puts the MSS of the accept back. lwIP takes the option from every segment,
+// also from one that it then drops for its sequence number, so anybody who
+// knows the ports can send it. tcp_write() expects that no queued segment is
+// longer than the MSS, and the peer accepts none longer than it first said.
+// lwIP also makes the MSS its congestion window before it repeats lost bytes.
+// With a tiny one no queued segment fits, so that is put right too.
+static void keep_mss(const conn_t *c, struct tcp_pcb *pcb) {
+    if (pcb == NULL) {
+        return;
+    }
+    if (pcb->mss != c->mss) {
+        T.stats.remss++;
+        pcb->mss = c->mss;
+    }
+    if (pcb->cwnd < c->mss) {
+        pcb->cwnd = c->mss;
+        (void)tcp_output(pcb);
+    }
+}
+
 // One turn of a place: its deadlines, and the close once the binding is done
 // with it.
 static void turn(conn_t *c) {
     bool late = since(c->close_ms, ZNHL_CLOSE_MS);
+    if (c->phase == LIVE || c->phase == DRAINING) {
+        // Each step too: lwIP also sizes what it sends again with it.
+        keep_mss(c, zn_tcp_rx_pcb(T.port.rx, &c->id));
+    }
     if (c->phase == LIVE) {
         if (stalled(c)) {
             T.stats.stalled++;
@@ -367,13 +391,8 @@ static int32_t t_send(void *ctx, uint32_t token, const void *buf, uint32_t len) 
     // NULL once the stream was lost or ended; the write then says CLOSED.
     struct tcp_pcb *pcb = zn_tcp_rx_pcb(T.port.rx, &c->id);
     zn_status_t st;
-    if (pcb != NULL && pcb->mss != c->mss) {
-        // lwIP also takes the option from a segment without SYN, and
-        // tcp_write() expects that no queued segment is longer than the MSS.
-        T.stats.small++;
-        cut(c);
-        st = ZN_STATUS_CLOSED;
-    } else if (pcb != NULL && (c->tx.in_flight >= ZNHL_SEND_MAX || tcp_sndqueuelen(pcb) >= ZNHL_QUEUE_MAX)) {
+    keep_mss(c, pcb);
+    if (pcb != NULL && (c->tx.in_flight >= ZNHL_SEND_MAX || tcp_sndqueuelen(pcb) >= ZNHL_QUEUE_MAX)) {
         st = ZN_STATUS_WOULD_BLOCK;
     } else {
         bool first = c->tx.in_flight == 0;
