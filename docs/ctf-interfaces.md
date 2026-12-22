@@ -104,22 +104,22 @@ Every field is required. An unknown field, a field given twice, a number that is
 
 ### `game.py`
 
-Pure rules, with no import from the firmware. The caller supplies the saved season, runs the store and draws the random numbers.
+Pure rules, with no import from the firmware. The caller supplies the saved season, runs the store and draws the random numbers. An error is one of the service's codes. [Notes for the caller](ctf-game.md) are on their own page.
 
 | Call | Result |
 | --- | --- |
 | `Game(settings, season, rand)` | `season` is what the store's `season()` returned. `rand()` returns a 32-bit integer. `ValueError("season")` if frozen rules differ from the settings. |
 | `join(nick)` | `(sid, nick, points)`, with the nickname as first written, or an error code as a string |
-| `end(sid)` | Frees the slot. Awards stay. |
-| `seed(sid, id)` | The session's seed for that challenge, drawn on first use and kept until the session ends |
-| `submit(sid, id, kind, value, now_ms)` | `kind` is `code`, `pick` or, for a live round, `solved`. One of `("award", nick, id)` for the store, `("done",)` if it is solved already, `("wrong",)`, `("wait", ms)` or `("err", code)`. |
+| `end(sid)` | Frees the slot. Awards stay. `None`, or an error code as a string. |
+| `seed(sid, id)` | The session's seed for that challenge, drawn on first use and kept until the session ends, or an error code as a string. No two running sessions have the same seed for a challenge. |
+| `submit(sid, id, kind, value, now_ms)` | `kind` is `code`, `pick` or, for a live round, `solved`, whose `value` is the seed of the round that was solved. One of `("award", nick, id)` for the store, `("done",)` if it is solved already, `("wrong",)`, `("wait", ms)` or `("err", code)`. |
 | `committed(nick, id)` | The store has the award, whether its call returned `True` or `False`. Adds the points if they are missing, and only now may the worker report success. |
 | `failed(nick, id)` | The store certainly does not have it. The player may submit again. Does nothing if the award is not waiting. |
-| `reload(season)` | Takes over the awards of a newly read `season()`. An award enters the points once, however often it is seen. A waiting award that is in it is settled as by `committed`. One that is not in it keeps waiting. |
-| `board(offset, limit)` | `(total, [[rank, nick, points], ...])` |
-| `progress(sid)` | `[[id, points, done], ...]` for the selected challenges |
+| `reload(season)` | `ValueError("season")` as above. Takes over the awards of a newly read `season()`. An award enters the points once, however often it is seen. A waiting award that is in it is settled as by `committed`. One that is not in it keeps waiting. |
+| `board(offset, limit)` | `(total, [[rank, nick, points], ...])`, or `"args"` |
+| `progress(sid)` | `[[id, points, done], ...]` for the selected challenges, or `"sid"` |
 
-After three wrong submissions for one session and challenge, further ones are refused with `wait` for 30 seconds. Nothing else in the game depends on time.
+After three wrong submissions for one player and challenge, further ones are refused with `wait` for 30 seconds. Then the count starts again from zero. It belongs to the nickname, so ending the session and joining again does not clear it. Nothing else in the game depends on time.
 
 A repeated submission of a solved challenge succeeds with `new` false and adds nothing. While an award waits for the store, the same submission is refused with `busy`, so a client can only repeat it.
 
