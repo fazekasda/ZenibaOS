@@ -145,6 +145,8 @@ void zrb_dhcp_stop(void);
 // can transmit, whatever the driver answered before. The next start loads the
 // radio's firmware again.
 bool zrb_radio_off(void);
+// The radio is shown to be off: what watches over the access point can end.
+void zrb_guard_end(void);
 // The switch leaves the old link: the service ends its station and everything
 // that uses the interface. Runs before zrb_radio_off() and before each stop.
 void zrb_retire(void);

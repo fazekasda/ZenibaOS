@@ -35,6 +35,8 @@ DOWN, STARTING, UP = znet.PHASE_DOWN, znet.PHASE_STARTING, znet.PHASE_UP
 RUNNING, STOPPING = 2, 4
 REQUESTED, DRIVER = 1, 8
 REBOOT = 77
+# The timer of the guard took the power and restarted the badge.
+GUARD, GUARD_MS = 79, 20000
 # What fault() does to a command: the radio refuses it, does not answer it, is dead
 # from there on, refuses everything from there on, refuses with the error flag alone,
 # does what it is told and does not say so.
@@ -277,7 +279,7 @@ def run():
             done.append((name, []))
         done[-1][1].append(status)
     for name, results in done:
-        reboots = results.count(REBOOT)
+        reboots = results.count(REBOOT) + results.count(GUARD)
         print("ok   %s: %d case%s%s" % (name, len(results), "s" if len(results) > 1 else "",
               ", %d ended with a reboot" % reboots if reboots else ""))
     return len(scenarios)
@@ -476,6 +478,100 @@ def new_service(cause):
 
 def reconnect():
     return w.reconnect()[0] == "joining"
+
+
+def repl(app):
+    """Ctrl-C: the shell's loop is gone and core 0 waits at the prompt. The worker on
+    core 1 goes on, and nobody can stop it."""
+    app.events()
+
+
+def stuck_foreground(app):
+    """A callback of the foreground that does not return. Someone pressed Stop for the
+    worker before that, which the next step of the shell would have seen."""
+    app.stop()
+
+
+@scenario(expect=GUARD, cases=[(s, h) for s in (state_up, state_playing, state_leaving) for h in (repl, stuck_foreground)])
+def core0_stops_stepping(state, how):
+    app = App()
+    state(app)
+    pump()
+    how(app)
+    n.advance(GUARD_MS - 100)
+    check(is_up() and c.chip()[AP_UP] and c.chip()[POWER], "until then it is on the air")
+    n.advance(200)
+    check(False, "the guard restarted the badge")
+
+
+@scenario(expect=GUARD)
+def core0_stops_after_a_start():
+    """The shell makes no step after the one that started the access point."""
+    app = App()
+    app.claim()
+    c.core(1, lambda: (n.advance(1), svc.poll()))
+    app.radio.hotspot(NAME, key=KEY, channel=6)
+    c.core(0, None)
+    check(c.chip()[AP_UP], "on the air")
+    n.advance(GUARD_MS + 100)
+    check(False, "the guard restarted the badge")
+
+
+@scenario()
+def long_gaps_between_steps():
+    """What the shell may take with nothing wrong. The access point stays."""
+    app = App()
+    up(app)
+    for _ in range(4):
+        n.advance(GUARD_MS - 1000)
+        pump(3)
+        check(is_up(), "after a gap of 19 s")
+    pump(600, 100)
+    check(is_up(), "and after a minute of steps")
+    phone(0)
+
+
+@scenario(cases=[(e,) for e in ENDS])
+def no_guard_after_the_end(cause):
+    """After an end the station and the badge have no timer that runs."""
+    global svc
+    app = App()
+    up(app)
+    cause(app)
+    pump(2)
+    check(not c.chip()[POWER], "off")
+    n.advance(3 * GUARD_MS)
+    if cause in RESTARTS:
+        apps[:] = []
+        svc = None
+        new_service(cause)
+        again = App(gen=8)
+        up(again)
+        again.end()
+        pump(2)
+        n.advance(2 * GUARD_MS)
+
+
+@scenario(cases=[(k,) for k in ("up", "bsscfg:ssid", "bsscfg:maxassoc?", "bss")])
+def no_guard_after_a_failed_start(what):
+    app = App()
+    app.claim()
+    c.fault(what, REFUSED)
+    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+    pump(5)
+    check(not is_up(), "the start failed")
+    n.advance(3 * GUARD_MS)
+    app.end()
+
+
+@scenario()
+def no_guard_without_an_access_point():
+    """A claim, and the station: the shell may stop as long as it wants."""
+    app = App()
+    app.claim()
+    n.advance(3 * GUARD_MS)
+    pump(2)
+    check(svc.link == 2, "the station is up")
 
 
 def join_again():

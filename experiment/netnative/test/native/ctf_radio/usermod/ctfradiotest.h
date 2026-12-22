@@ -9,6 +9,7 @@
 
 #define CTR_EXIT_REBOOT 77
 #define CTR_EXIT_DEFECT 78
+#define CTR_EXIT_GUARD 79
 #define CTR_PHONES 12u
 #define CTR_CONNS 20u
 

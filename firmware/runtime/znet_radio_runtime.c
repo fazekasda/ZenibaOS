@@ -322,6 +322,9 @@ bool zrb_radio_off(void) {
     zeniba_ll_wipe(&self->cyw43_ll);
     bool off = self->itf_state == 0 && cyw43_hal_pin_read(CYW43_PIN_WL_REG_ON) == 0;
     CYW43_THREAD_EXIT;
+    if (off) {
+        zrb_guard_end();
+    }
     return off;
 }
 #endif

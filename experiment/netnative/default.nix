@@ -824,6 +824,8 @@ CMAKE
     # from the station of the network service to the radio runtime and back.
     cp ${./ctf/znet_ctf_radio.c} "$out/runtime/znet_ctf_radio.c"
     cp ${./ctf/znet_ctf_radio.h} "$out/runtime/znet_ctf_radio.h"
+    cp ${./ctf/znet_ctf_guard.c} "$out/runtime/znet_ctf_guard.c"
+    cp ${./ctf/znet_ctf_guard.h} "$out/runtime/znet_ctf_guard.h"
     for p in ${./patches/ctf12-service-radio.patch} ${./patches/ctf12-runtime-radio.patch}; do
       patch -s -p3 --fuzz=0 --no-backup-if-mismatch -d "$out/runtime" < "$p"
     done
@@ -868,6 +870,7 @@ target_sources(usermod_zeniba INTERFACE
     ''${CMAKE_CURRENT_LIST_DIR}/znet_radio_admission.c
     ''${CMAKE_CURRENT_LIST_DIR}/znet_saved_join.c
     ''${CMAKE_CURRENT_LIST_DIR}/znet_ctf_radio.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_ctf_guard.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/ap.c
 )
 target_include_directories(usermod_zeniba INTERFACE ''${MICROPY_DIR}/shared/netutils)

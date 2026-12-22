@@ -13,6 +13,7 @@
 #include "modznet.h"
 #include "zeniba_loader.h"
 #include "zeniba_supervisor.h"
+#include "znet_ctf_guard.h"
 #include "znet_ctf_radio.h"
 #include "znet_radio.h"
 #include "znet_radio_board.h"
@@ -103,12 +104,15 @@ void znrc_step(void) {
     if (!znr_lifecycle_bound() || radio == NULL) {
         return;
     }
+    // At both ends: a call of the worker that waits for the radio is time of its own.
+    znrc_guard_renew();
     if (radio->holder(NULL, &holder) != 0 && !runs(&holder)) {
         G.stats.orphans++;
         radio->owner_stopped(NULL, holder.slot, holder.generation);
     }
     znr_lifecycle_poll();
     znr_radio_service_step();
+    znrc_guard_renew();
 }
 
 bool znrc_engaged(void) {
@@ -156,6 +160,10 @@ void zrb_publish(const zn_link_snapshot_t *snapshot, zn_status_t error) {
         G.engaged = false;
         G.port.station_resume(G.epoch, G.sequence);
     }
+}
+
+void zrb_guard_end(void) {
+    znrc_guard_end();
 }
 
 // ---- the check before the access point is on the air ----------------------------
@@ -252,6 +260,10 @@ int zeniba_ap_before_up(cyw43_ll_t *ll) {
     // zeniba_ap_command() and read each value back. Return an error for a value that
     // is not as asked: then no access point starts with a profile that was not
     // verified.
+
+    // From here on the access point can be on the air. It ends if core 0 makes no more
+    // steps, until zrb_radio_off() has shown that the radio has no power.
+    znrc_guard_arm();
     return 0;
 }
 

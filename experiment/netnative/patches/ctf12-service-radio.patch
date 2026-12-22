@@ -140,9 +140,27 @@
      zn_time_step(&S.tm, (uint8_t)link, link == 2);
      zn_scansvc_step(now);
      CYW43_THREAD_ENTER
+@@ -1104,6 +1164,9 @@
+     bool earlier;
+     if (!hang_logged && znc_report(&caller, &step, &earlier)) {
+         hang_logged = true;
++        if (caller == ZNC_CALLER_UNATTENDED) {
++            mp_printf(&mp_plat_print, "ZenibaOS: core 0 left the access point alone; its power was cut and the badge rebooted\n");
++        } else
+         mp_printf(&mp_plat_print, "ZenibaOS: network shutdown (%s) hung at step %s%s; the watchdog rebooted\n",
+             znc_caller_name(caller), znc_step_name(step), earlier ? " (another watchdog's deadline)" : "");
+     }
 --- a/firmware/runtime/zeniba_net_cover.h
 +++ b/firmware/runtime/zeniba_net_cover.h
-@@ -78,7 +78,8 @@
+@@ -58,6 +58,7 @@
+ #define ZNC_CALLER_SOFT_RESET 1u
+ #define ZNC_CALLER_SHUTDOWN 2u
+ #define ZNC_CALLER_VM_END 3u
++#define ZNC_CALLER_UNATTENDED 4u // no shutdown: znet_ctf_guard.c (CTF12)
+
+ // The steps, in the order the stretch runs them. The values are recorded in
+ // the watchdog scratch record; keep them stable.
+@@ -78,13 +79,18 @@
  #define ZNC_STEP_VOLUME 15u        // zpv_detach
  #define ZNC_STEP_ZNET 16u          // znb_reset
  #define ZNC_STEP_TEST_STALL 17u    // the test-only stuck shutdown image
@@ -152,9 +170,51 @@
 
  void znc_arm(uint8_t caller);
  void znc_step(uint8_t step);
+ void znc_disarm(void);
+ bool znc_armed(void);
+
++// The words for scratch 0, 1 and 4 that tell the next boot of a reset which another
++// watchdog makes (znet_ctf_guard.c).
++void znc_prepare(uint8_t caller, uint8_t step, uint32_t words[3]);
++
+ // Reads the record a watchdog reset left, once per hardware boot, and clears
+ // it. Scratch 0 and 1 are cleared only when they hold a record of ours (its
+ // magic and check word); a guest's words stay. A record counts as a hang
 --- a/firmware/runtime/zeniba_net_cover.c
 +++ b/firmware/runtime/zeniba_net_cover.c
-@@ -187,7 +187,7 @@
+@@ -123,6 +123,12 @@
+     return cover.depth != 0;
+ }
+
++void znc_prepare(uint8_t caller, uint8_t step, uint32_t words[3]) {
++    words[0] = ZNC_RECORD_MAGIC | ((uint32_t)caller << 8) | step;
++    words[1] = ~words[0] ^ ZNC_RECORD_CHECK;
++    words[2] = ZNC_SDK_NON_REBOOT_MAGIC;
++}
++
+ void znc_boot(void) {
+     if (boot.read) {
+         return;
+@@ -143,7 +149,7 @@
+     bool hang = (watchdog_hw->reason & WATCHDOG_REASON_TIMER_BITS) != 0
+         && watchdog_hw->scratch[4] == ZNC_SDK_NON_REBOOT_MAGIC
+         && (record & 0xe000u) == 0
+-        && caller >= ZNC_CALLER_SOFT_RESET && caller <= ZNC_CALLER_VM_END
++        && caller >= ZNC_CALLER_SOFT_RESET && caller <= ZNC_CALLER_UNATTENDED
+         && step >= ZNC_STEP_ARMED && step < ZNC_STEPS;
+     watchdog_hw->scratch[0] = 0;
+     watchdog_hw->scratch[1] = 0;
+@@ -179,15 +185,15 @@
+ }
+
+ const char *znc_caller_name(uint8_t caller) {
+-    static const char *const names[] = {"?", "soft reset", "shutdown", "vm end"};
+-    return caller <= ZNC_CALLER_VM_END ? names[caller] : names[0];
++    static const char *const names[] = {"?", "soft reset", "shutdown", "vm end", "unattended"};
++    return caller <= ZNC_CALLER_UNATTENDED ? names[caller] : names[0];
+ }
+
+ const char *znc_step_name(uint8_t step) {
      static const char *const names[ZNC_STEPS] = {
          "?", "armed", "operations", "net life", "settings", "legacy", "transfers", "time",
          "scan", "leave", "observe", "sockets", "handover", "wipe", "settings reset", "volume",

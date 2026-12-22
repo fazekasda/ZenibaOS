@@ -29,6 +29,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "hardware/irq.h"
+#include "hardware/structs/sio.h"
+#include "hardware/structs/timer.h"
 #include "hardware/sync.h"
 #include "netif/ethernet.h"
 #include "pico/sync.h"
@@ -209,6 +212,86 @@ void zeniba_reboot(const char *msg, uint32_t len) {
     _exit(chip.defect != NULL ? CTR_EXIT_DEFECT : CTR_EXIT_REBOOT);
 }
 
+// The guard's timer and interrupt. The interrupt comes when the clock moves past the
+// alarm with interrupts on, as on the badge, whatever core 0 does.
+ctr_sio_t ctr_sio;
+static struct {
+    ctr_timer_t timer;
+    irq_handler_t handler;
+    bool enabled;
+} guard;
+
+ctr_timer_t *ctr_timer1(void) {
+    guard.timer.timerawl = ticks_ms * 1000u;
+    return &guard.timer;
+}
+
+static void guard_irq(unsigned int num) {
+    if (num != TIMER1_IRQ_0) {
+        defect("an interrupt that nothing here should use");
+    }
+    if (core != 0) {
+        defect("the guard's interrupt on core 1");
+    }
+}
+
+void irq_clear(unsigned int num) {
+    guard_irq(num);
+}
+
+void irq_set_exclusive_handler(unsigned int num, irq_handler_t handler) {
+    guard_irq(num);
+    if (guard.enabled) {
+        defect("the guard was armed twice");
+    }
+    guard.handler = handler;
+}
+
+void irq_set_priority(unsigned int num, uint8_t priority) {
+    guard_irq(num);
+    if (priority != PICO_HIGHEST_IRQ_PRIORITY) {
+        defect("the guard's interrupt can be held up");
+    }
+}
+
+void irq_set_enabled(unsigned int num, bool enabled) {
+    guard_irq(num);
+    guard.enabled = enabled;
+}
+
+static void guard_step(void) {
+    if (guard.enabled && !interrupts_off && (guard.timer.inte & 1u) != 0
+        && (int32_t)(ctr_timer1()->timerawl - guard.timer.alarm[0]) >= 0) {
+        guard.handler();
+        defect("the guard's interrupt came back");
+    }
+}
+
+// The interrupt waits for the watchdog. The badge restarts, and its next boot reads
+// the cause.
+void ctr_guard_spins(void) {
+    if (ctr_sio.gpio_clr != 1u << CYW43_PIN_WL_REG_ON || ctr_sio.gpio_hi_clr != 0) {
+        defect("the guard left the radio on");
+    }
+    if ((znc_fake_watchdog.ctrl & WATCHDOG_CTRL_ENABLE_BITS) == 0 || znc_fake_watchdog.load > 100000u
+        || (znc_fake_psm.wdsel | PSM_WDSEL_ROSC_BITS | PSM_WDSEL_XOSC_BITS) != PSM_WDSEL_BITS) {
+        defect("the guard does not restart the badge");
+    }
+    uint8_t caller = 0, step = 0;
+    bool earlier = false;
+    znc_fake_watchdog.reason = WATCHDOG_REASON_TIMER_BITS;
+    znc_fake_reboot();
+    znc_boot();
+    if (!znc_report(&caller, &step, &earlier) || caller != ZNC_CALLER_UNATTENDED || step != ZNC_STEP_RADIO || earlier) {
+        defect("the next boot does not know the cause");
+    }
+    if (chip.defect != NULL) {
+        printf("DEFECT %s\n", chip.defect);
+    }
+    fflush(stdout);
+    _exit(chip.defect != NULL ? CTR_EXIT_DEFECT : CTR_EXIT_GUARD);
+}
+
 static spin_lock_t spins[8];
 static int spins_used;
 
@@ -269,6 +352,7 @@ uint32_t cyw43_hal_ticks_us(void) {
 
 static void pass(uint32_t ms) {
     ticks_ms += ms;
+    guard_step();
 }
 
 // The wait between two looks for an answer.
@@ -1125,6 +1209,7 @@ static void take_packet(uint8_t itf, const uint8_t *f, size_t len) {
 
 // The driver's interrupt work until nothing waits.
 static void chip_step(void) {
+    guard_step();
     for (int i = 0; i < 64 && cyw43_poll != NULL && chip.n != 0; ++i) {
         znsvc_lock_enter();
         cyw43_poll();
