@@ -119,7 +119,7 @@ Pure rules, with no import from the firmware. The caller supplies the saved seas
 | `board(offset, limit)` | `(total, [[rank, nick, points], ...])`, or `"args"` |
 | `progress(sid)` | `[[id, points, done], ...]` for the selected challenges, or `"sid"` |
 
-After three wrong submissions for one player and challenge, further ones are refused with `wait` for 30 seconds. Then the count starts again from zero. It belongs to the nickname, so ending the session and joining again does not clear it. Nothing else in the game depends on time.
+After three wrong submissions for one player and challenge, further ones are refused with `wait` for 30 seconds. Then the count starts again from zero. It belongs to the nickname, so ending the session and joining again does not clear it. The game may forget a nickname without an award once 16 of them have no session, which clears its count and its spelling. Nothing else in the game depends on time.
 
 A repeated submission of a solved challenge succeeds with `new` false and adds nothing. While an award waits for the store, the same submission is refused with `busy`, so a client can only repeat it.
 
@@ -128,6 +128,7 @@ When `award` raises anything but `EIO`, nothing was written: the worker calls `f
 - The season has the award: `reload` settles it, and the next submission is `done`. `failed` is not called.
 - The season was read and lacks the award: `reload`, then `failed`.
 - The season cannot be read: neither is called. The award keeps waiting and its submissions stay refused with `busy`. The worker repeats the read every 5 seconds until it succeeds or the game stops. The next start reads the season from flash.
+- `reload` raises `ValueError("season")`: something else wrote the season, which no part of this design does. The worker ends the sessions, listeners and hotspot as `stop` does, but goes to `nostore` with the reason in `why` and stays there until the wearer stops it. It does not return to `off`, so one run of the worker never has two games.
 
 Over the badge's own network a session is bound to a random 128-bit token in a cookie, which a reconnecting browser sends again. The nickname alone never takes over a live session: `join` answers `taken`, and the wearer can end the old one. The IPC service uses session IDs, because the wearer's own screen is the only client.
 
@@ -172,7 +173,7 @@ The network address, channel and site change over USB only. Settings never chang
 
 A foreground has one request outstanding and one timer. The worker uses one operation entry for the service, one for its timer and one for the network, of the eight an instance has.
 
-`state` is `invalid` (settings, with the reason in `why`), `nostore`, `off`, `on` or `stopping`. The worker is in `nostore` until the store object has arrived and it has read the settings and the season, so a view sees that state for a moment at every start. It stays there in an image without the object and after an `EIO` or `ENODEV` from one of the two reads. `why` says which. No settings file, one over 2,048 bytes (`EINVAL`) and one that `parse` refuses are `invalid`. Without the object no ticket can be checked, so every admin verb is `denied` and the wearer stops the worker in Processes. `rev` changes with every award, session and settings change, so a view knows when to ask for more. A session ID is valid for one run of the worker. A foreground therefore gets a token from `lookup("ctf")`, sends every request to that token and not to the name, and forgets its session, seeds and invitation when it hears `MISSING` or `PEER_GONE`. A new token starts from `hello`.
+`state` is `invalid` (settings, with the reason in `why`), `nostore`, `off`, `on` or `stopping`. The worker is in `nostore` until the store object has arrived and it has read the settings and the season, so a view sees that state for a moment at every start. It stays there in an image without the object, after an `EIO` or `ENODEV` from one of the two reads, and after a [season with other rules](#gamepy) during a game. `why` says which. No settings file, one over 2,048 bytes (`EINVAL`) and one that `parse` refuses are `invalid`. Without the object no ticket can be checked, so every admin verb is `denied` and the wearer stops the worker in Processes. `rev` changes with every award, session and settings change, so a view knows when to ask for more. A session ID is valid for one run of the worker. A foreground therefore gets a token from `lookup("ctf")`, sends every request to that token and not to the name, and forgets its session, seeds and invitation when it hears `MISSING` or `PEER_GONE`. A new token starts from `hello`.
 
 `url` depends on the mode: `None` in offline mode, `http://192.168.4.1/` with the same fragment in hotspot mode and `site` in phone mode. In phone mode the puzzle address is `site` followed by `#`, the challenge, `.` and the seed, for example `https://game.example/#lease.1a2b3c4d`. The nickname is never part of it.
 

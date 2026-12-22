@@ -83,10 +83,14 @@ class Game:
         if not p:
             self._forget()
             p = self._player(nick)
+        # Memory can run out at any allocation, so here and below the reply is
+        # made first and the state changes last: the call can be made again.
+        sid = self._sid + 1
+        reply = sid, p.name, p.points
+        self._sessions[sid] = Session(p)
+        self._sid = sid
         p.live = True
-        self._sid += 1
-        self._sessions[self._sid] = Session(p)
-        return self._sid, p.name, p.points
+        return reply
 
     def end(self, sid):
         s = self._session(sid)
@@ -125,8 +129,9 @@ class Game:
         if not self._right(s, id, kind, value):
             p.wrong[id] = (wrong + 1, now_ms)
             return ("wrong",)
+        reply = "award", p.name, id
         p.waiting += (id,)
-        return "award", p.name, id
+        return reply
 
     def committed(self, nick, id):
         nick = trimmed(nick)
@@ -185,11 +190,13 @@ class Game:
                 del self._players[key]
 
     def _add(self, p, id):
-        p.waiting = tuple([i for i in p.waiting if i != id])
+        points = self._points[id]
+        waiting = tuple([i for i in p.waiting if i != id])
         if id not in p.done:
             p.done += (id,)
-            p.points += self._points[id]
+            p.points += points
             self._ranking = None
+        p.waiting = waiting
 
     def _seed(self, s, id):
         if id not in s.seeds:
