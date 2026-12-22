@@ -292,6 +292,37 @@ static void scenario_drop_wipes(void) {
     CHECK(store_calls == 0 && forget_calls == 0);
 }
 
+/* N93 follow-up: the pending query a teardown reads before it drops the copy. An armed copy
+ * and an unstaged trial are pending; nothing, a join without save, a settled trial and a
+ * dropped copy are not. The query reads only. */
+static void scenario_pending_query(void) {
+    znr_saved_join_t p;
+    memset(&p, 0, sizeof p);
+    reset_fakes();
+    CHECK(!znr_saved_join_pending(&p));
+
+    znr_saved_join_start(&p, true, 40, SSID_A, 5, KEY_A, 11);
+    CHECK(znr_saved_join_pending(&p));
+    CHECK(p.armed && p.n == 40); /* the read changed nothing */
+    znr_saved_join_drop(&p);
+    CHECK(!znr_saved_join_pending(&p));
+
+    znr_saved_join_start(&p, true, 41, SSID_A, 5, KEY_A, ZNR_SJ_KEY_MAX + 1u);
+    CHECK(p.unstaged && znr_saved_join_pending(&p));
+    znr_saved_join_drop(&p);
+    CHECK(!znr_saved_join_pending(&p));
+
+    znr_saved_join_start(&p, false, 42, SSID_A, 5, KEY_A, 11);
+    CHECK(!znr_saved_join_pending(&p));
+
+    znr_saved_join_start(&p, true, 43, SSID_A, 5, KEY_A, 11);
+    znr_saved_join_settle(&p, &ops, true, 43, ZWN_T_JOINING);
+    CHECK(znr_saved_join_pending(&p));
+    znr_saved_join_settle(&p, &ops, true, 43, ZWN_T_FAILED);
+    CHECK(!znr_saved_join_pending(&p));
+    CHECK(store_calls == 0 && forget_calls == 0);
+}
+
 int main(void) {
     scenario_oversized_arm_is_unstaged();
     scenario_saved_stores_once();
@@ -302,8 +333,9 @@ int main(void) {
     scenario_start_refusals();
     scenario_newer_join_replaces();
     scenario_drop_wipes();
+    scenario_pending_query();
     if (failed == 0) {
-        printf("ok   saved join state machine (9 scenarios)\n");
+        printf("ok   saved join state machine (10 scenarios)\n");
         return 0;
     }
     fprintf(stderr, "FAIL saved join state machine\n");

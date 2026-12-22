@@ -73,9 +73,13 @@
 // record, and a failed, cancelled or replaced join wipes the copy and keeps the
 // committed record. A save-join whose values do not fit the copy still runs, tracked
 // without a copy: its save forgets the record instead of keeping the old one. A cancel
-// settles the copy at once, and quiesce and VM reset wipe any copy under the port lock,
-// whatever they prove. A quiesce or VM reset refused off the hardware core changes
-// nothing, the copy included. No copy outlives its trial's teardown.
+// settles the copy at once. A quiesce or VM reset that passes the core check wipes any
+// copy under the port lock, whether it succeeds or fails. When the copy it drops was
+// pending (armed or unstaged), it forgets the record as well, under the same lock: the
+// trial may outlive the reset and save its network, and its settle would then find no
+// copy while the record still named the old network. With no copy pending the record is
+// kept. A quiesce or VM reset refused off the hardware core changes nothing, the copy
+// and the record included. No copy outlives its trial's teardown.
 //
 // Still not synced: a select to a network the record does not name. The facade has
 // no key for it (requirement 1), so the record is forgotten and the radio refuses
@@ -194,11 +198,13 @@ void znr_lifecycle_poll(void);
 // Core 0 only. Shutdown, Sleep and USB handoff. Runs the owner stops, then the
 // force stop with cause, directly on the service table, then unbinds. True when
 // it ran; false when called off core 0 (nothing ran) or when quiet was not shown.
-// Before any board start, a quiesce returns true and runs nothing.
+// Before any board start, a quiesce returns true and runs nothing. On core 0 it then
+// wipes the pending join copy, and forgets the record when a copy was pending.
 bool znr_lifecycle_quiesce(const znr_lifecycle_owner_t *owners, size_t n, uint8_t cause);
 
 // Core 0 only. A soft reset: drops a posted call and, when bound, resets the
-// service after it closes admission and waits for callers. True when it ran.
+// service after it closes admission and waits for callers. True when it ran. On
+// core 0 it then wipes the pending join copy as quiesce does, whatever the result.
 bool znr_lifecycle_vm_reset(void);
 
 // Settings hooks. Both return nothing useful to the facade: a refusal is

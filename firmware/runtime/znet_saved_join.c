@@ -19,6 +19,10 @@ void znr_saved_join_drop(znr_saved_join_t *p) {
     wipe(p, sizeof *p); // clears armed, n, the lengths and both buffers
 }
 
+bool znr_saved_join_pending(const znr_saved_join_t *p) {
+    return p->armed || p->unstaged;
+}
+
 void znr_saved_join_start(znr_saved_join_t *p, bool arm, uint32_t n, const uint8_t *ssid,
     size_t sl, const uint8_t *key, size_t kl) {
     znr_saved_join_drop(p);

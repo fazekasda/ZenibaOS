@@ -2,8 +2,8 @@
 //
 // Shared fakes of the N89 host test: the clock and core of the calling thread,
 // the board start, the service table with its asynchronous quiet state, the
-// Settings reads and an event log of the calls that reach the service. fakes.c
-// defines them.
+// Settings reads, the port lock with the forgets and drops made under it, and an
+// event log of the calls that reach the service. fakes.c defines them.
 
 #ifndef RADIO_LIFECYCLE_TEST_FAKES_H
 #define RADIO_LIFECYCLE_TEST_FAKES_H
@@ -25,7 +25,12 @@ extern int fk_quiet_pending;    // service steps still needed before it reports 
 extern int fk_never_quiet;      // the service never reports quiet (a stuck action)
 extern int fk_steps;            // service steps run (counted, not logged)
 extern uint64_t fk_step_ms;     // clock advance per service step, in ms
-extern int fk_port_locks;      // port lock takes (the lifecycle wipes its pending copy under it)
+extern int fk_port_locks;       // port lock takes (the lifecycle wipes its pending copy under it)
+extern int fk_port_unlocks;     // port lock releases: every scenario must balance them
+extern int fk_forgets;          // record forgets (znr_radio_runtime_forget_selection calls)
+extern int fk_forgets_unlocked; // of those, the ones made without the port lock held
+extern int fk_drops;            // pending copy drops (znr_saved_join_drop calls from outside)
+extern int fk_drops_unlocked;   // of those, the ones made without the port lock held
 
 void fk_set_core(unsigned core);          // the calling thread's core
 void fk_now(uint64_t ms);                 // the monotonic clock, in ms

@@ -29,6 +29,9 @@ scenarios=(
   quiesce_stuck_caller_before_boot_fails_closed
   pending_copy_wiped_by_quiesce pending_copy_wiped_by_failed_quiesce pending_copy_wiped_by_vm_reset
   pending_copy_kept_by_refused_quiesce pending_copy_kept_by_refused_vm_reset
+  pending_copy_wiped_by_preboot_quiesce pending_copy_wiped_by_failed_vm_reset
+  vm_reset_armed_copy_forgets_record vm_reset_unstaged_forgets_record vm_reset_no_copy_keeps_record
+  quiesce_armed_copy_forgets_record quiesce_unstaged_forgets_record quiesce_no_copy_keeps_record
 )
 
 # Each mutant: a label and a perl substitution on znet_radio_lifecycle.c.
@@ -51,6 +54,13 @@ mutant_label=(
   'failed_teardown_keeps_pending_copy'
   'refused_quiesce_wipes_pending_copy'
   'refused_vm_reset_wipes_pending_copy'
+  'preboot_quiesce_keeps_pending_copy'
+  'failed_vm_reset_keeps_pending_copy'
+  'wipe_without_port_unlock'
+  'wipe_never_forgets_record'
+  'wipe_always_forgets_record'
+  'forget_after_unlock'
+  'drop_after_unlock'
 )
 mutant_edit=(
   's/(    znr_radio_runtime_bind_settings\(znr_lifecycle_settings_busy\);\n    L\.board_called = true;\n)(    int rc = znr_radio_board_start\(\);\n)/$1    znr_bind(znr_radio_dispatch_table(), NULL);\n$2/'
@@ -60,7 +70,7 @@ mutant_edit=(
   's/    \/\/ A refused record must not leave the previous selection behind\.\n    znr_radio_runtime_forget_selection\(\);/    (void)0;/'
   's/    if \(zpv_writing\(\) != 0\) \{/    if (0) {/'
   's/    znr_bind\(NULL, NULL\);\n    L\.bound = false;\n    L\.stopped = true;/    L.bound = false;\n    L.stopped = true;/'
-  's/    if \(!drive_to_quiet\(\)\) \{/    if (!true) {/'
+  's/    if \(!drive_to_quiet\(\)\) \{/    if (!true \&\& !drive_to_quiet()) {/'
   's/        return fail_teardown\(\);\n    \}\n    for \(size_t i = 0; i < n; i\+\+\) \{/        znr_bind(NULL, NULL);\n        L.bound = false;\n        return true;\n    }\n    for (size_t i = 0; i < n; i++) {/'
   's/        if \(!znr_radio_dispatch_reopen\(ZNR_LIFECYCLE_IDLE_MS\)\) \{\n            return fail_teardown\(\);\n        \}\n        return true;/        (void)znr_radio_dispatch_reopen(ZNR_LIFECYCLE_IDLE_MS);\n        return true;/'
   's/    if \(!znr_radio_dispatch_wait_idle\(ZNR_LIFECYCLE_IDLE_MS\)\) \{\n        L\.stats\.vm_reset_incomplete\+\+;\n        return fail_teardown\(\);\n    \}/    (void)0;/'
@@ -71,6 +81,13 @@ mutant_edit=(
   's/    bool ok = quiesce_steps\(owners, n, cause\);\n    wipe_pending_join\(\);/    bool ok = quiesce_steps(owners, n, cause);\n    if (ok) {\n        wipe_pending_join();\n    }/'
   's/(bool znr_lifecycle_quiesce\(const znr_lifecycle_owner_t \*owners, size_t n, uint8_t cause\) \{\n)/$1    wipe_pending_join();\n/'
   's/(bool znr_lifecycle_vm_reset\(void\) \{\n)/$1    wipe_pending_join();\n/'
+  's/    bool ok = quiesce_steps\(owners, n, cause\);\n    wipe_pending_join\(\);/    bool ok = quiesce_steps(owners, n, cause);\n    if (L.board_called) {\n        wipe_pending_join();\n    }/'
+  's/    bool ok = vm_reset_steps\(\);\n    wipe_pending_join\(\);/    bool ok = vm_reset_steps();\n    if (ok) {\n        wipe_pending_join();\n    }/'
+  's/        forget_joined\(\);\n    \}\n    zwn_port_unlock\(\);/        forget_joined();\n    }/'
+  's/    if \(pending\) \{\n        forget_joined\(\);\n    \}/    (void)pending;/'
+  's/    if \(pending\) \{\n        forget_joined\(\);/    if (pending || 1) {\n        forget_joined();/'
+  's/    if \(pending\) \{\n        forget_joined\(\);\n    \}\n    zwn_port_unlock\(\);\n/    zwn_port_unlock();\n    if (pending) {\n        forget_joined();\n    }\n/'
+  's/(    znr_saved_join_drop\(&pending_join\);\n)(    if \(pending\) \{\n        forget_joined\(\);\n    \}\n    zwn_port_unlock\(\);\n)/$2$1/'
 )
 
 # The tree is the directories the test reads, laid out as in the repository.
@@ -89,20 +106,30 @@ stubs=$root/experiment/netnative/test/native
 inc=(-I "$stubs/radio_runtime/stub" -I "$stubs/radio_service/stub" -I "$tree/firmware/net" -I "$tree/firmware/runtime")
 
 # The objects of one build. The lifecycle is built with its gate on; the core 0
-# dispatch with a 50 ms core 1 wait so a timeout scenario stays quick.
+# dispatch with a 50 ms core 1 wait so a timeout scenario stays quick. A failed step
+# fails the build: the mutant loop calls this inside a condition, where set -e is off,
+# so each step is chained (N93 follow-up). A mutant that does not compile is then
+# reported, never counted as caught.
+# The link wraps the record forget and the copy drop (-Wl,--wrap), so the fakes see
+# whether each runs with the port lock held (N93 review).
 build() {
   local exe=$1 lifecycle_src=$2
-  local obj=$work/obj.$$
+  local obj=$work/obj.$$ rc=0
+  rm -f "$exe"
   mkdir -p "$obj"
-  "$cc" "${cflags[@]}" -DZRD_WAIT_MS=50 "${inc[@]}" -c "$src/znet_radio_runtime.c" -o "$obj/runtime.o"
-  "$cc" "${cflags[@]}" -DZRD_WAIT_MS=50 -DZRD_TAKEN_WAIT_MS=50 -include "$here/hook_seam.h" "${inc[@]}" \
-    -c "$src/znet_radio_dispatch.c" -o "$obj/dispatch.o"
-  "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -c "$src/znet_saved_join.c" -o "$obj/saved_join.o"
-  "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -c "$lifecycle_src" -o "$obj/lifecycle.o"
-  "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -c "$here/fakes.c" -o "$obj/fakes.o"
-  "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -I "$here" -c "$here/lifecycle_test.c" -o "$obj/test.o"
-  "$cc" -o "$exe" "$obj/runtime.o" "$obj/dispatch.o" "$obj/saved_join.o" "$obj/lifecycle.o" "$obj/fakes.o" "$obj/test.o" -lpthread
+  {
+    "$cc" "${cflags[@]}" -DZRD_WAIT_MS=50 "${inc[@]}" -c "$src/znet_radio_runtime.c" -o "$obj/runtime.o" &&
+    "$cc" "${cflags[@]}" -DZRD_WAIT_MS=50 -DZRD_TAKEN_WAIT_MS=50 -include "$here/hook_seam.h" "${inc[@]}" \
+      -c "$src/znet_radio_dispatch.c" -o "$obj/dispatch.o" &&
+    "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -c "$src/znet_saved_join.c" -o "$obj/saved_join.o" &&
+    "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -c "$lifecycle_src" -o "$obj/lifecycle.o" &&
+    "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -c "$here/fakes.c" -o "$obj/fakes.o" &&
+    "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -I "$here" -c "$here/lifecycle_test.c" -o "$obj/test.o" &&
+    "$cc" -o "$exe" "$obj/runtime.o" "$obj/dispatch.o" "$obj/saved_join.o" "$obj/lifecycle.o" "$obj/fakes.o" "$obj/test.o" \
+      -Wl,--wrap=znr_radio_runtime_forget_selection,--wrap=znr_saved_join_drop -lpthread
+  } || rc=1
   rm -rf "$obj"
+  return "$rc"
 }
 
 # Runs every scenario of the program $1, logging to $work. Returns 1 on the first

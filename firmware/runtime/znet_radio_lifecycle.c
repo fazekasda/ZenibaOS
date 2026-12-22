@@ -143,14 +143,31 @@ static bool drive_to_quiet(void) {
     }
 }
 
+static void forget_joined(void);
+
 // N92 follow-up: a teardown or reset that passes the core check leaves no pending join
-// copy behind, whatever it proved. A call refused off the hardware core changes nothing,
-// the copy included: the radio keeps running and the trial still settles. The copy is
-// taken under the port lock, as its settle is. The lock is not held by these callers
-// (the service steps above take it in the poll).
+// copy behind, whether it succeeds or fails. A call refused off the hardware core
+// changes nothing, the copy and the record included: the radio keeps running and the
+// trial still settles.
+//
+// N93 follow-up: when the dropped copy was pending (armed or unstaged), the record is
+// forgotten as well, as a settle does after an uncertain save. The Settings trial may
+// outlive the reset and save its network later; its settle then finds no copy, and a
+// kept record would still name the old network. With nothing pending the record stays.
+// Quiesce and VM reset follow the same rule. Forgetting clears only the runtime's RAM
+// record (znr_radio_runtime_forget_selection); it writes no profile and calls no radio.
+//
+// The copy and the record change under the port lock, as the settle's do. This function
+// takes the lock itself, after the teardown steps; none of those steps takes it. The
+// lock is recursive (zeniba_net_service.c), so a core 0 caller that already holds it
+// may call quiesce or vm_reset too.
 static void wipe_pending_join(void) {
     zwn_port_lock();
+    bool pending = znr_saved_join_pending(&pending_join);
     znr_saved_join_drop(&pending_join);
+    if (pending) {
+        forget_joined();
+    }
     zwn_port_unlock();
 }
 
