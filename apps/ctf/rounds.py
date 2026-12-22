@@ -137,9 +137,9 @@ def make_cache(r):
         "cached": {"at": start, "address": options[role[0]]},
     }
     while True:
-        facts["ttl"] = 10 + 5 * r.below(6)
-        first = start + 5 + 5 * r.below(9)
-        second = first + 5 + 5 * r.below(12)
+        facts["ttl"] = 20 + 5 * r.below(4)
+        first = start + 5 + 5 * r.below(14)
+        second = first + 5 + 5 * r.below(18)
         facts["changes"] = [
             {"at": first, "address": options[role[1]]},
             {"at": second, "address": options[role[2]]},
@@ -149,11 +149,14 @@ def make_cache(r):
         parcels = []
         slot = -1
         for i in range(3):
-            slot += 1 + r.below(9)
+            slot += 1 + r.below(13)
             parcels.append({"name": names[i], "at": start + 5 * slot + i + 1})
         facts["parcels"] = parcels
         used = [options[n] for n in solve_cache(facts)]
-        late = [i for i in range(3) if used[i] != record(facts, parcels[i]["at"])]
+        # Some delivery after the first expiry has to use an answer that was
+        # stored again and is out of date. Reading the record is wrong there.
+        again = [i for i in range(3) if parcels[i]["at"] - start >= facts["ttl"]]
+        late = [i for i in again if used[i] != record(facts, parcels[i]["at"])]
         if late and not used[0] == used[1] == used[2]:
             return facts
 
@@ -267,7 +270,8 @@ def check(id, seed, code):
 
 
 def check_answer(id, seed, answer):
-    if not known(id, seed) or type(answer) not in (list, tuple):
+    # "is", because a class can bring its own == through a metaclass.
+    if not known(id, seed) or type(answer) is not list and type(answer) is not tuple:
         return False
     # True == 1 and 1.0 == 1, but neither is an answer.
     if [n for n in answer if type(n) is not int]:

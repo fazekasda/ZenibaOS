@@ -81,15 +81,15 @@ A phone looks up the address of a desk and stores the answer. The record then ch
   "name": "desk.example",
   "options": ["192.0.2.107", "198.51.100.108", "203.0.113.75"],
   "cached": {"at": 900, "address": "198.51.100.108"},
-  "ttl": 15,
+  "ttl": 25,
   "changes": [
-    {"at": 935, "address": "203.0.113.75"},
-    {"at": 940, "address": "192.0.2.107"}
+    {"at": 955, "address": "203.0.113.75"},
+    {"at": 960, "address": "192.0.2.107"}
   ],
   "parcels": [
-    {"name": "lamp", "at": 931},
-    {"name": "kite", "at": 942},
-    {"name": "teapot", "at": 958}
+    {"name": "lamp", "at": 951},
+    {"name": "kite", "at": 967},
+    {"name": "teapot", "at": 988}
   ]
 }
 ```
@@ -111,12 +111,18 @@ Draws:
 2. `role = shuffle([0, 1, 2])`. The first lookup gets `options[role[0]]`. The record changes to `options[role[1]]` and then to `options[role[2]]`.
 3. `names = shuffle(PARCELS)`. The parcels are `names[0]`, `names[1]` and `names[2]`.
 4. `start = 480 + 5 * below(85)`. This is `cached.at`.
-5. `ttl = 10 + 5 * below(6)`.
-6. `first = start + 5 + 5 * below(9)`, `second = first + 5 + 5 * below(12)`. These are the times of the changes.
-7. `slot` starts at -1. For i = 0, 1, 2: `slot = slot + 1 + below(9)`, and parcel i has `at = start + 5 * slot + i + 1`.
-8. Work out the answer. Keep the round if the three numbers are not all the same and at least one delivery uses another address than the record has at that minute. Otherwise repeat from step 5.
+5. `ttl = 20 + 5 * below(4)`.
+6. `first = start + 5 + 5 * below(14)`, `second = first + 5 + 5 * below(18)`. These are the times of the changes.
+7. `slot` starts at -1. For i = 0, 1, 2: `slot = slot + 1 + below(13)`, and parcel i has `at = start + 5 * slot + i + 1`.
+8. Work out the answer. Keep the round if both of these hold, and otherwise repeat from step 5:
+   - The three numbers are not all the same.
+   - At least one delivery with `at - start >= ttl` uses another address than the record has at that minute.
 
 To solve it, go through the deliveries in order and keep the stored address and the minute it was stored.
+
+The second condition of step 8 makes the round need both halves of the rule. A player who uses the first answer until it expires, and then reads the record for every delivery, is wrong in every round. So is a player who always reads the record.
+
+About 7% of the draws are kept, so a round takes 14 on average. Each repetition uses 6 draws and depends only on the state of the generator. A walk through all 2^32 states found at most 270 rejected draws in a row, so the loop ends for every seed.
 
 ## Route
 
@@ -171,7 +177,7 @@ A prefix ruler for a page can show the 32 bits of the address above those of eac
 
 Numbers start at 0 on the badge, in the facts and in the answer. A page that lets a player tap cards does not need to show them.
 
-`lease` has 1,680 possible answers and there are 4,096 codes, so in about a third of its rounds some wrong answer has the same code as the right one. For `cache` and `route` this happens in about one round of a hundred. A page has to compare the answer itself and may not decide by the code.
+`lease` has 1,680 possible answers and there are 4,096 codes, so in about a third of its rounds some wrong answer has the same code as the right one. For `cache` this happens in under 1% of the rounds and for `route` in under 2%. A page has to compare the answer itself and may not decide by the code.
 
 ## Test vectors
 
@@ -191,4 +197,4 @@ nix develop -c python3 tests/ctf/test_rounds.py --write
 nix build -L .#checks.x86_64-linux.ctf-rounds-tests
 ```
 
-It runs [`test_rounds.py`](../tests/ctf/test_rounds.py) on CPython with 2,000 seeds a round and on the pinned MicroPython with 150. The test has its own description of the three rules, tries every possible answer against it and requires exactly one, the one that `solve` returns. It does the same with facts read back from the badge's cards. [`test_rounds_mutants.py`](../tests/ctf/test_rounds_mutants.py) then plants defects such as "the lowest metric wins", one at a time, and requires the right test to fail.
+It runs [`test_rounds.py`](../tests/ctf/test_rounds.py) on CPython with 2,000 seeds a round and on the pinned MicroPython with 150. The test has its own description of the three rules, tries every possible answer against it and requires exactly one, the one that `solve` returns. It also reads the facts back from the badge's cards and requires them to be complete. [`test_rounds_mutants.py`](../tests/ctf/test_rounds_mutants.py) then plants defects such as "the lowest metric wins", one at a time, and requires the right test to fail.

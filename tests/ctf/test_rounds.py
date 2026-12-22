@@ -103,7 +103,8 @@ def right_answers(id, facts):
     return [t for t in ANSWERS[id] if fits[0][t[0]] and fits[1][t[1]] and fits[2][t[2]]]
 
 
-# The facts as the badge shows them, read back from the text alone.
+# The facts as the badge shows them, read back from the text alone. The result
+# has the shape of make(), so that a wrong name or metric shows as well.
 
 def minutes(text):
     return int(text[:2]) * 60 + int(text[3:])
@@ -119,30 +120,38 @@ def read_cards(id, pages):
             word, value = lines[n + 1].split()
             assert word == {"DISCOVER": "from", "OFFER": "offers", "REQUEST": "wants", "ACK": "leases"}[kind]
             cards.append({"type": kind, "xid": xid, "mac" if kind == "DISCOVER" else "ip": value})
-        return {"phone": {"mac": pages[0][2].strip()}, "cards": cards}
+        question = pages[0]
+        name, other = question[0].split("'")[0], question[3].split("'")[0]
+        assert question[0] == name + "'s phone carries the" and question[6] == name + "'s phone in the"
+        mac = question[2].strip()
+        macs = [card["mac"] for card in cards if "mac" in card and card["mac"] != mac]
+        return {"phone": {"name": name, "mac": mac}, "other": {"name": other, "mac": macs[0]}, "cards": cards}
     if id == "cache":
         story, times = pages[1:]
         assert times[0] == "Deliveries:" and times[4] == "Addresses:"
         moves = [{"at": minutes(story[n][:5]), "address": story[n + 1].strip()} for n in (3, 5)]
         assert [line.split()[0] for line in times[5:]] == ["0", "1", "2"]
         return {
+            "name": pages[0][0].split()[1],
             "cached": {"at": minutes(story[0][:5]), "address": story[1].strip()},
             "ttl": int(story[2].split()[1]),
             "changes": moves,
-            "parcels": [{"at": minutes(line.split()[2])} for line in times[1:4]],
+            "parcels": [{"name": line.split()[0], "at": minutes(line.split()[2])} for line in times[1:4]],
             "options": [line.split()[1] for line in times[5:]],
         }
     lines = pages[1] + pages[2]
     routes = []
     for n in range(0, len(lines), 3):
-        assert lines[n].split()[0] == str(len(routes))
-        routes.append({"prefix": lines[n + 1].strip()})
+        number, desk, word, metric = lines[n].split()
+        assert number == str(len(routes)) and desk[-1] == "," and word == "metric"
+        routes.append({"prefix": lines[n + 1].strip(), "desk": desk[:-1], "metric": int(metric)})
         # The last address of the range has the same network bits, then ones.
         length = int(routes[-1]["prefix"].split("/")[1])
         first, last = bits(routes[-1]["prefix"].split("/")[0]), bits(lines[n + 2].split()[2])
         assert first == first[:length] + "0" * (32 - length)
         assert last == first[:length] + "1" * (32 - length)
-    return {"routes": routes, "parcels": [{"address": line.split()[2]} for line in pages[0][2:5]]}
+    parcels = [{"name": line.split()[0], "address": line.split()[2]} for line in pages[0][2:5]]
+    return {"routes": routes, "parcels": parcels}
 
 
 def shape(value):
@@ -256,7 +265,7 @@ def test_no_delivery_falls_on_an_expiry_or_a_change():
         moves = [change["at"] for change in facts["changes"]]
         assert facts["cached"]["at"] < at[0] < at[1] < at[2] < 24 * 60
         assert facts["cached"]["at"] < moves[0] < moves[1]
-        assert 10 <= facts["ttl"] <= 35
+        assert 20 <= facts["ttl"] <= 35
         assert not set(at) & set(moves)
         # A phone that is one minute late with both would answer the same.
         assert cache_history(facts, 1) == cache_history(facts), seed
@@ -293,18 +302,44 @@ def test_shortcuts_fail():
         assert most >= 3
 
 
+def test_an_answer_stored_again_matters():
+    # A player who uses the first answer until it expires, and from then on
+    # reads the record for every delivery, is wrong in every round.
+    for seed in SEEDS:
+        facts = rounds.make("cache", seed)
+        expiry = facts["cached"]["at"] + facts["ttl"]
+        guess = []
+        for parcel in facts["parcels"]:
+            address = facts["cached"]["address"]
+            for change in facts["changes"]:
+                if expiry <= parcel["at"] and change["at"] <= parcel["at"]:
+                    address = change["address"]
+            guess.append(address)
+        assert guess != cache_history(facts), seed
+
+
 def test_no_round_is_degenerate():
     for id in rounds.PHONE:
         seen = {}
+        orders = {}
         for seed in SEEDS:
-            answer = tuple(rounds.solve(id, rounds.make(id, seed)))
+            facts = rounds.make(id, seed)
+            answer = tuple(rounds.solve(id, facts))
             seen[answer] = seen.get(answer, 0) + 1
+            if id == "cache":
+                # The same answer as first, second or third address in time.
+                times = [facts["cached"]["address"]] + [change["address"] for change in facts["changes"]]
+                order = tuple([times.index(facts["options"][n]) for n in answer])
+                orders[order] = orders.get(order, 0) + 1
             if id == "lease":
                 assert list(answer) != sorted(answer), seed
             else:
                 assert len(set(answer)) > 1, (id, seed)
         # No answer is a good guess, and each number comes up in each place.
-        assert max(seen.values()) * 7 <= len(SEEDS), (id, max(seen.values()))
+        # The 10 allows for chance in a small sample.
+        assert max(seen.values()) <= len(SEEDS) // 7 + 10, (id, max(seen.values()))
+        if orders:
+            assert max(orders.values()) <= len(SEEDS) * 2 // 5 + 10, orders
         for place in range(len(ANSWERS[id][0])):
             assert {answer[place] for answer in seen} == {answer[place] for answer in ANSWERS[id]}
 
@@ -410,10 +445,26 @@ class Rude:
         raise RuntimeError("measured")
 
 
+def rude_class():
+    """An object whose class raises when compared, where a class can do that."""
+    try:
+        class Meta(type):
+            def __eq__(self, other):
+                raise RuntimeError("class compared")
+
+            def __hash__(self):
+                raise RuntimeError("class hashed")
+
+        return [Meta("RudeClass", (), {})()]
+    except TypeError:
+        assert MICROPYTHON
+        return []
+
+
 def test_malformed_input_is_refused():
     junk = [None, True, False, -1, 0.0, 1.5, 2 ** 32, 2 ** 70, float("nan"), "", "0", "lease ", chr(0x20AC), b"lease",
             b"UDABUD", bytearray(4), (), [], [None] * 4, ["0", "1", "2", "3"], [[0], [1], [2]], [Rude()] * 3, {}, {"a": 1},
-            {1, 2}, object(), Rude(), Rude, len, iter([1]), range(4), "U" * 5000, [0] * 5000]
+            {1, 2}, object(), Rude(), Rude, len, iter([1]), range(4), "U" * 5000, [0] * 5000] + rude_class()
     for id in rounds.PHONE:
         right = rounds.solve(id, rounds.make(id, 1))
         press = rounds.code(id, 1, right)
@@ -450,6 +501,7 @@ def test_cards_show_everything_needed():
                 for line in page:
                     plain(line, 26)
             facts = read_cards(id, pages)
+            assert facts == rounds.make(id, seed), (id, seed)
             answer = tuple(rounds.solve(id, rounds.make(id, seed)))
             if id == "lease" and seed not in FEW:
                 assert lease_fits(facts, answer)
