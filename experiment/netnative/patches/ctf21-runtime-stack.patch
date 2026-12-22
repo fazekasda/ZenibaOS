@@ -11,7 +11,7 @@ keeps one address over the reset. It appears in the log at VM start and as
  #include "znet_http_server.h"
  #include "zeniba_net_cover.h"
 +#include "zeniba_stack_guard.h"
- 
+
  #if !MICROPY_PY_THREAD || MICROPY_PY_THREAD_GIL
  #error "the ZenibaOS runtime needs RP2 threading without a GIL"
 @@ -1170,6 +1171,21 @@

@@ -8,33 +8,33 @@ The two 4 KiB buffers of a FAT format come from the heap.
 --- a/micropython/ports/rp2/CMakeLists.txt
 +++ b/micropython/ports/rp2/CMakeLists.txt
 @@ -563,7 +563,7 @@
- 
+
  if(PICO_RP2350)
      target_link_options(${MICROPY_TARGET} PRIVATE
 -        -Wl,--defsym=__micropy_extra_stack__=4096
 +        -Wl,--defsym=__micropy_extra_stack__=12288
      )
  endif()
- 
+
 --- a/micropython/ports/rp2/main.c
 +++ b/micropython/ports/rp2/main.c
 @@ -145,7 +145,10 @@
      mp_hal_time_ns_set_from_rtc();
- 
+
      // Initialise stack extents and GC heap.
 -    mp_cstack_init_with_top(&__StackTop, &__StackTop - &__StackBottom);
 +    // ZenibaOS CTF21: Python may recurse through the upper 12 KiB, as before.
 +    // The stack goes on below them for the native calls and the interrupts at
 +    // that depth, and ends at the guard (zeniba_stack_guard.h).
 +    mp_cstack_init_with_top(&__StackTop, 12 * 1024);
- 
+
      #if MICROPY_HW_ENABLE_PSRAM
      size_t psram_size = psram_get_size(); // 0 if PSRAM was not brought up
 --- a/micropython/extmod/vfs_fat.c
 +++ b/micropython/extmod/vfs_fat.c
 @@ -105,11 +105,13 @@
      fs_user_mount_t *vfs = MP_OBJ_TO_PTR(fat_vfs_make_new(&mp_fat_vfs_type, 1, 0, &bdev_in));
- 
+
      // make the filesystem
 -    uint8_t working_buf[FF_MAX_SS];
 -    FRESULT res = f_mkfs(&vfs->fatfs, FM_FAT | FM_SFD, 0, working_buf, sizeof(working_buf));

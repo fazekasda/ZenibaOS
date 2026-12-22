@@ -36,4 +36,3 @@ ZenibaOS CTF21: Request.header() takes its 2 KiB buffer from the heap.
 +    return value;
  }
  static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(request_header_obj, 2, 3, request_header);
- 
