@@ -12,6 +12,7 @@
 #            handover.py and mailshell.py (the whole shell). On the S02
 #            port, which has real threads and no GIL: threads.py. On U01's
 #            port with nomem-port.patch: nomem.py, memory.py and mailmem.py.
+# noBuffer:  that last port, also for the worker's tests (tests/ctf/worker.nix).
 # check:     size_budget.py on the audit, then audit.py against the V1
 #            candidate and U01 images.
 #
@@ -198,5 +199,10 @@ let
       '';
 in
 {
-  inherit image hostTests check;
+  inherit
+    image
+    hostTests
+    check
+    noBuffer
+    ;
 }
