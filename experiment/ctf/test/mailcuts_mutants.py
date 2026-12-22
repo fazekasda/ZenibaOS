@@ -35,3 +35,7 @@ MUTANTS = (
     ("free space is not checked", [("    _space(\"/\", MAIL_SPACE)\n", "")], "refuses the next one whole", P),
     ("an append asks for one free block", [("MAIL_SPACE = 8", "MAIL_SPACE = 1")], "refuses the next one whole", P),
 )
+
+# The line that ends a mutant's run at its first right failure (ctfkit.py).
+_TOP = "# SPDX-License-Identifier: Apache-2.0\n"
+MUTANTS = tuple((m[0], m[1] + [(_TOP, _TOP + "# must: " + m[2] + "\n")]) + m[2:] for m in MUTANTS)

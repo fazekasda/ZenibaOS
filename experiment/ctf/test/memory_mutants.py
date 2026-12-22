@@ -17,3 +17,7 @@ MUTANTS = (
      [("            finally:\n                a[0] = n  #", "            if failed is None or type(failed) is OSError:\n                a[0] = n  #")],
      "first award, allocation n:", P),
 )
+
+# The line that ends a mutant's run at its first right failure (ctfkit.py).
+_TOP = "# SPDX-License-Identifier: Apache-2.0\n"
+MUTANTS = tuple((m[0], m[1] + [(_TOP, _TOP + "# must: " + m[2] + "\n")]) + m[2:] for m in MUTANTS)

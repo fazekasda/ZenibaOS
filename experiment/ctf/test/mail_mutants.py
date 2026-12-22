@@ -129,3 +129,7 @@ MUTANTS = (
     ("the worker can read", [("    def mail_limit(self, accept", "    def mail_read(self):\n        return self._request(mailbox)\n\n    def mail_limit(self, accept")],
      "the worker's object has no call that reads", P),
 )
+
+# The line that ends a mutant's run at its first right failure (ctfkit.py).
+_TOP = "# SPDX-License-Identifier: Apache-2.0\n"
+MUTANTS = tuple((m[0], m[1] + [(_TOP, _TOP + "# must: " + m[2] + "\n")]) + m[2:] for m in MUTANTS)

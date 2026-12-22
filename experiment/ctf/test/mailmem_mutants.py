@@ -20,3 +20,7 @@ MUTANTS = (
                                            ("    _put(MAIL_DIR, MAIL_TMP, MAIL_INDEX, box)\n", "    _unread[0] = 0\n    _put(MAIL_DIR, MAIL_TMP, MAIL_INDEX, box)\n")],
      "allocation n", P),
 )
+
+# The line that ends a mutant's run at its first right failure (ctfkit.py).
+_TOP = "# SPDX-License-Identifier: Apache-2.0\n"
+MUTANTS = tuple((m[0], m[1] + [(_TOP, _TOP + "# must: " + m[2] + "\n")]) + m[2:] for m in MUTANTS)

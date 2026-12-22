@@ -416,39 +416,6 @@ while more:
         lost.append(at)
     b.cs._store("s1", [RULES, [["ada", 1]]])
 check(at > 5 and not lost, "after a failed read reset_season() does not call a record gone that is there (%r)" % (lost,))
-
-case("one failed read and the number of seasons")
-b = Bed()
-for i in range(7):
-    b("award", "a-longer-name-%d" % i, RULES, "ada", "lease")
-wrong, at, more = [], 0, True
-while more:
-    at += 1
-    more = failing(at, listing)[1]
-    r = b("award", "eighth", RULES, "ada", "lease")
-    if r is not True and err(r) != EIO:
-        wrong.append((at, "before", r))
-    b("reset_season", "eighth")
-    r, inside = failing(at, lambda: b("award", "eighth", RULES, "ada", "lease"))
-    more = more or inside
-    if r is not True and err(r) != EIO:
-        wrong.append((at, "inside", r))
-    b("reset_season", "eighth")
-check(at > 5 and not wrong, "with 7 seasons a failed read never says that the table is full (%r)" % (wrong[:3],))
-b("award", "eighth", RULES, "ada", "lease")
-wrong, at, more = [], 0, True
-while more:
-    at += 1
-    more = failing(at, listing)[1]
-    r = b("award", "ninth", RULES, "ada", "lease")
-    if err(r) not in (ENOSPC, EIO):
-        wrong.append((at, "before", r))
-    r, inside = failing(at, lambda: b("award", "ninth", RULES, "ada", "lease"))
-    more = more or inside
-    if err(r) not in (ENOSPC, EIO) or players(b, "ninth"):
-        wrong.append((at, "inside", r))
-    b("reset_season", "ninth")
-check(at > 5 and not wrong, "with 8 seasons a failed read never makes room for a ninth (%r)" % (wrong[:3],))
 rp2.Flash.readblocks = real_read
 
 
@@ -739,5 +706,40 @@ sv.ph = 4
 b.sh.step()
 check(error(new.result, n) == EAGAIN and h.digests() == d0, "a worker that is stopping runs no more requests")
 check(not any("ada" in s or "s1" in s for s in b.sh.lines), "no log line has a nickname")
+
+case("one failed read and the number of seasons")  # last, because it takes longest
+rp2.Flash.readblocks = readblocks
+b = Bed()
+for i in range(7):
+    b("award", "a-longer-name-%d" % i, RULES, "ada", "lease")
+wrong, at, more, before = [], 0, True, True
+while more or before:
+    at += 1
+    if before:
+        before = failing(at, listing)[1]
+        r = b("award", "eighth", RULES, "ada", "lease")
+        if r is not True and err(r) != EIO:
+            wrong.append((at, "before", r))
+        b("reset_season", "eighth")
+    r, more = failing(at, lambda: b("award", "eighth", RULES, "ada", "lease"))
+    if r is not True and err(r) != EIO:
+        wrong.append((at, "inside", r))
+    b("reset_season", "eighth")
+check(at > 5 and not wrong, "with 7 seasons a failed read never says that the table is full (%r)" % (wrong[:3],))
+b("award", "eighth", RULES, "ada", "lease")
+wrong, at, more, before = [], 0, True, True
+while more or before:
+    at += 1
+    if before:
+        before = failing(at, listing)[1]
+        r = b("award", "ninth", RULES, "ada", "lease")
+        if err(r) not in (ENOSPC, EIO):
+            wrong.append((at, "before", r))
+    r, more = failing(at, lambda: b("award", "ninth", RULES, "ada", "lease"))
+    if err(r) not in (ENOSPC, EIO) or players(b, "ninth"):
+        wrong.append((at, "inside", r))
+    b("reset_season", "ninth")
+check(at > 5 and not wrong, "with 8 seasons a failed read never makes room for a ninth (%r)" % (wrong[:3],))
+rp2.Flash.readblocks = real_read
 
 h.finish("store")
