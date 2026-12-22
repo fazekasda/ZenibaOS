@@ -288,6 +288,12 @@ void rust_eh_personality(void) {
 
 cyw43_t cyw43_state;
 
+// The driver is up while cyw43_poll is set: cyw43_ensure_up() sets it when it
+// powers the chip, and cyw43_deinit() clears it.
+static void fake_poll(void) {
+}
+void (*cyw43_poll)(void);
+
 #define WIRE_MAX 32
 #define FRAME_MAX 1600
 
@@ -307,6 +313,7 @@ static struct {
     uint32_t joins;
     uint32_t leaves;
     uint32_t pms;
+    uint32_t power_ups; // cyw43_ensure_up() power-ups and firmware downloads
     int fail_status; // if nonzero, the next joins report this link status
     bool just_left;  // one observation reads down after a leave
 } drv;
@@ -383,6 +390,8 @@ void cyw43_wifi_set_up(cyw43_t *self, int itf, bool up, uint32_t country) {
             // Power-up and firmware download wait several hundred ms.
             fake_wait();
             drv.powered = true;
+            drv.power_ups++;
+            cyw43_poll = fake_poll;
             drv.pm = CYW43_DEFAULT_PM;
         }
         if ((self->itf_state & (1u << itf)) == 0) {
@@ -454,6 +463,22 @@ int cyw43_wifi_join(cyw43_t *self, size_t ssid_len, const uint8_t *ssid, size_t 
 
 int cyw43_wifi_leave(cyw43_t *self, int itf) {
     (void)itf;
+    if (cyw43_poll == NULL) {
+        // The ioctl runs cyw43_ensure_up(): with the driver down it drops
+        // the netifs, powers the chip and downloads its firmware first.
+        znsvc_lock_enter();
+        if ((self->itf_state & (1u << CYW43_ITF_STA)) != 0) {
+            struct netif *n = &self->netif[CYW43_ITF_STA];
+            dhcp_stop(n);
+            netif_remove(n);
+        }
+        self->itf_state = 0;
+        fake_wait();
+        drv.powered = true;
+        drv.power_ups++;
+        cyw43_poll = fake_poll;
+        znsvc_lock_exit();
+    }
     at_leave.seen = true;
     at_leave.armed = znc_armed();
     at_leave.ctrl = znc_fake_watchdog.ctrl;
@@ -848,6 +873,7 @@ static void radio_defaults(void) {
     static const uint8_t bssid[6] = {0x02, 0x00, 0x00, 0xaa, 0xbb, 0xcc};
     memset(&cyw43_state, 0, sizeof(cyw43_state));
     memset(&drv, 0, sizeof(drv));
+    cyw43_poll = NULL;
     memcpy(drv.mac, mac, 6);
     memcpy(drv.bssid, bssid, 6);
     drv.rssi = -55;
@@ -912,6 +938,8 @@ static mp_obj_t t_init(void) {
     memset(&waits, 0, sizeof(waits));
     memset(&at_leave, 0, sizeof(at_leave));
     dhcp_silent = false;
+    // A power-on.
+    znc_fake_powman.chip_reset = POWMAN_CHIP_RESET_HAD_POR_BITS;
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_init_obj, t_init);
@@ -1015,6 +1043,42 @@ static mp_obj_t t_wdt_guest(mp_obj_t us_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(t_wdt_guest_obj, t_wdt_guest);
 
+// A guest's words in watchdog scratch 0 and 1, as machine.mem_backup
+// writes them.
+static mp_obj_t t_guest_scratch(mp_obj_t w0_in, mp_obj_t w1_in) {
+    znc_fake_watchdog.scratch[0] = (uint32_t)mp_obj_get_int_truncated(w0_in);
+    znc_fake_watchdog.scratch[1] = (uint32_t)mp_obj_get_int_truncated(w1_in);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(t_guest_scratch_obj, t_guest_scratch);
+
+// cyw43_deinit(): the station netif goes, the chip is powered down and the
+// driver is down (cyw43_poll NULL) until the next cyw43_ensure_up().
+static mp_obj_t t_radio_down(void) {
+    znsvc_lock_enter();
+    if ((cyw43_state.itf_state & (1u << CYW43_ITF_STA)) != 0) {
+        struct netif *n = &cyw43_state.netif[CYW43_ITF_STA];
+        dhcp_stop(n);
+        netif_remove(n);
+    }
+    cyw43_state.itf_state = 0;
+    znsvc_lock_exit();
+    cyw43_poll = NULL;
+    drv.powered = false;
+    drv.associated = false;
+    drv.link = CYW43_LINK_DOWN;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_radio_down_obj, t_radio_down);
+
+// (driver up, chip powered, power-ups so far).
+static mp_obj_t t_radio(void) {
+    mp_obj_t items[3] = {mp_obj_new_bool(cyw43_poll != NULL), mp_obj_new_bool(drv.powered),
+        mp_obj_new_int_from_uint(drv.power_ups)};
+    return mp_obj_new_tuple(3, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_radio_obj, t_radio);
+
 // Hold (True) or answer (False) DHCP discovers.
 static mp_obj_t t_dhcp_hold(mp_obj_t on_in) {
     dhcp_silent = mp_obj_is_true(on_in);
@@ -1022,11 +1086,18 @@ static mp_obj_t t_dhcp_hold(mp_obj_t on_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(t_dhcp_hold_obj, t_dhcp_hold);
 
-// A chip reset: the watchdog's timer (True) or a reset that is not one
-// (False). Scratch registers survive; the watchdog stops; the cover's RAM
-// and the service's once-per-boot state start over as after a reboot.
+// A chip reset: the watchdog's timer (True) or a RESET press (False).
+// Scratch registers survive; the watchdog stops; the cover's RAM and the
+// service's once-per-boot state start over as after a reboot. The
+// watchdog's reset goes through the PSM only, so powman's chip_reset keeps
+// the HAD_POR or HAD_RUN_LOW of the reset that started the boot chain; a
+// RESET press clears REASON and sets HAD_RUN_LOW.
 static mp_obj_t t_hw_reset(mp_obj_t timer_in) {
-    znc_fake_watchdog.reason = mp_obj_is_true(timer_in) ? WATCHDOG_REASON_TIMER_BITS : 0;
+    bool timer = mp_obj_is_true(timer_in);
+    znc_fake_watchdog.reason = timer ? WATCHDOG_REASON_TIMER_BITS : 0;
+    if (!timer) {
+        znc_fake_powman.chip_reset = POWMAN_CHIP_RESET_HAD_RUN_LOW_BITS;
+    }
     znc_fake_watchdog.ctrl = WATCHDOG_CTRL_PAUSE_DBG0_BITS | WATCHDOG_CTRL_PAUSE_DBG1_BITS |
         WATCHDOG_CTRL_PAUSE_JTAG_BITS;
     znc_fake_watchdog.load = 0;
@@ -1909,6 +1980,9 @@ static const mp_rom_map_elem_t t_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_wdt), MP_ROM_PTR(&t_wdt_obj)},
     {MP_ROM_QSTR(MP_QSTR_wdt_guest), MP_ROM_PTR(&t_wdt_guest_obj)},
     {MP_ROM_QSTR(MP_QSTR_hw_reset), MP_ROM_PTR(&t_hw_reset_obj)},
+    {MP_ROM_QSTR(MP_QSTR_guest_scratch), MP_ROM_PTR(&t_guest_scratch_obj)},
+    {MP_ROM_QSTR(MP_QSTR_radio_down), MP_ROM_PTR(&t_radio_down_obj)},
+    {MP_ROM_QSTR(MP_QSTR_radio), MP_ROM_PTR(&t_radio_obj)},
     {MP_ROM_QSTR(MP_QSTR_dhcp_hold), MP_ROM_PTR(&t_dhcp_hold_obj)},
     {MP_ROM_QSTR(MP_QSTR_restore_leave_record), MP_ROM_PTR(&t_restore_leave_record_obj)},
     {MP_ROM_QSTR(MP_QSTR_advance), MP_ROM_PTR(&t_advance_obj)},

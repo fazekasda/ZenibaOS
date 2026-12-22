@@ -1102,7 +1102,9 @@ void zns_vm_start(void) {
 }
 
 // Inside a soft reset the runtime's cover is already armed and this one only
-// nests in it. An exception ends this level of the cover and goes on.
+// nests in it. An exception ends this level of the cover and is raised
+// again. The soft reset's own level stays armed then, and reboots the badge
+// instead of leaving it in nlr_jump_fail() (runtime-shutdown-cover.patch).
 void zns_vm_end(void) {
     znc_arm(ZNC_CALLER_VM_END);
     nlr_buf_t nlr;
@@ -1137,8 +1139,8 @@ static mp_obj_t sv_poll(mp_obj_t self) {
 static MP_DEFINE_CONST_FUN_OBJ_1(sv_poll_obj, sv_poll);
 
 // The shell's stop_guests() calls this for Sleep and USB disk mode, with the
-// guests stopped. It catches any exception and goes on, so the cover ends on
-// that path too.
+// guests stopped. An exception ends this level of the cover and is raised
+// again to the caller, so the cover ends on that path too.
 static mp_obj_t sv_shutdown(mp_obj_t self) {
     (void)self;
     znc_arm(ZNC_CALLER_SHUTDOWN);

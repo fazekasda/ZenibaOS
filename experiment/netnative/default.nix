@@ -2774,7 +2774,7 @@ PYDUP
       cat test-log
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
-      grep -qx 'shutdown cover: ok (48 checks)' test-log
+      grep -qx 'shutdown cover: ok (53 checks)' test-log
       grep -qx 'ok   rust rules library built' test-log
       grep -qE '^ok   lwIP library built \([0-9]+ files\)$' test-log
       grep -qx 'ok   Mbed TLS library built' test-log
@@ -2783,7 +2783,7 @@ PYDUP
       grep -qx 'ok   test run (status 0)' test-log
       grep -qx 'ZenibaOS: network shutdown (shutdown) hung at step leave; the watchdog rebooted' test-log
       test "$(grep -c 'hung at step' test-log)" -eq 1
-      grep -qx 'shutdown during join: ok (117 checks)' test-log
+      grep -qx 'shutdown during join: ok (170 checks)' test-log
       grep -qx 'ok   shutdown during join (status 0)' test-log
 
       # Mutant 1: Service.shutdown() and the VM end run without the watchdog

@@ -8,7 +8,7 @@
  
  #if !MICROPY_PY_THREAD || MICROPY_PY_THREAD_GIL
  #error "the ZenibaOS runtime needs RP2 threading without a GIL"
-@@ -1073,17 +1074,26 @@
+@@ -1073,17 +1074,30 @@
  void zeniba_soft_reset_begin(void) {
      vm_phase = zs_vm_event(vm_phase, ZS_VM_RESET_BEGIN, false);
      core1_retire_or_reboot();
@@ -16,6 +16,10 @@
 +    // the radio. The watchdog cover reboots the badge if that never returns
 +    // and records the step for the next boot (zeniba_net_cover.h). Core 1
 +    // has stopped, so nothing else can feed or reprogram the watchdog.
++    // An exception out of zns_vm_end() stays armed on purpose: main.c calls
++    // this at soft_reset_exit with no nlr handler, so it would end in
++    // nlr_jump_fail(), which loops on a breakpoint forever. The cover turns
++    // that freeze into a reboot and names the step it came from.
 +    znc_arm(ZNC_CALLER_SOFT_RESET);
      // Core 1 has stopped. Operations end here, before the banner reaches any
      // guest stream; vm_roots_clear() repeats this without effect.

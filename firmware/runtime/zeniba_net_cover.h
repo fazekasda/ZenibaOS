@@ -16,9 +16,14 @@
 //
 // The cover nests: an arm while armed only counts, and the outer disarm
 // ends it. The last step entered is kept in watchdog scratch 0 and 1, which
-// survive a watchdog reset and which neither the SDK, the boot ROM nor the
-// board code use. On the next boot znc_boot() reads that record once and
-// clears it; zeniba_netsvc.shutdown_hang() returns it for that boot.
+// survive a watchdog reset. The SDK, the boot ROM (scratch 2 to 7) and the
+// board code leave them alone, but a guest can use them through
+// machine.mem_backup: the arm saves both words and the outer disarm puts
+// them back. A hang overwrites them. On the next boot znc_boot() reads the
+// record once and clears it; zeniba_netsvc.shutdown_hang() returns it for
+// that boot. No better place exists: mem_backup opens powman's scratch to
+// guests too, and SRAM kept across a reset would need its own section in
+// the port's linker script, which this image leaves as it is.
 //
 // Another watchdog keeps its protection. If one was enabled when the cover
 // arms (a guest's machine.WDT, or a pending watchdog_reboot()), the cover
@@ -36,13 +41,18 @@
 #include <stdint.h>
 
 // The longest a covered shutdown may take before the watchdog resets the
-// chip. The stop path issues at most four radio ioctls (the leave, then the
-// MAC, RSSI and BSSID reads of the last observation), and the pinned
-// cyw43-driver bounds each at 2 s: 1 s waiting for bus credit in
-// cyw43_sdpcm_send_common() and 1 s (CYW43_IOCTL_TIMEOUT_US) for the reply
-// in cyw43_do_ioctl(). 8 s is that bound; the rest is margin for the lwIP,
-// Mbed TLS and table work around it. The RP2350 watchdog counts at most
-// 0xffffff us, about 16.7 s.
+// chip. With the radio up the stop path issues at most three radio ioctls:
+// the leave (SET_DISASSOC), then RSSI and BSSID only when the last
+// observation still reads UP. The MAC read takes the driver's copy and the
+// scan reset only drops the station netif, so neither issues one. The
+// pinned cyw43-driver bounds each ioctl at 2 s: 1 s waiting for bus credit
+// in cyw43_sdpcm_send_common() and 1 s (CYW43_IOCTL_TIMEOUT_US) for the
+// reply in cyw43_do_ioctl(). 6 s is that bound; the rest is margin for the
+// lwIP, Mbed TLS and table work around it. With the driver down
+// (cyw43_poll NULL) the leave skips the driver (firmware/net/station.c), so
+// a stop never runs cyw43_ensure_up()'s power-up and firmware download, and
+// issues no ioctl. The RP2350 watchdog counts at most 0xffffff us, about
+// 16.7 s.
 #define ZNC_COVER_MS 12000u
 
 #define ZNC_CALLER_SOFT_RESET 1u
@@ -76,10 +86,13 @@ void znc_disarm(void);
 bool znc_armed(void);
 
 // Reads the record a watchdog reset left, once per hardware boot, and clears
-// it. A record counts only when the watchdog's timer caused the reset, the
-// SDK's non-reboot magic is still in scratch 4 (an intentional
-// watchdog_reboot() or ROM reboot replaces it), the reset was not a power-on,
-// brown-out or RUN pin reset, and both record words agree. After a hang it
+// it. Scratch 0 and 1 are cleared only when they hold a record of ours (its
+// magic and check word); a guest's words stay. A record counts as a hang
+// only when the watchdog's timer caused the reset (a power-on, brown-out,
+// RUN pin or debugger reset clears REASON) and the SDK's non-reboot magic is
+// still in scratch 4 (an intentional watchdog_reboot() or ROM reboot
+// replaces it). powman's chip_reset is not read: the cover's reset leaves
+// it showing the reset that started the boot chain. After a hang it
 // also clears the double-tap flag, so the reboot reaches ZenibaOS and not
 // USB disk mode. On the badge a constructor runs it before the board's
 // powman_startup(); calling it again does nothing.

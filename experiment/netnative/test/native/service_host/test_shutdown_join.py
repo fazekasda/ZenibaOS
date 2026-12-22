@@ -22,8 +22,14 @@ plain memory (shutdown_cover/fakehw).
    enabled again after it, with its own time, longer or shorter than the
    cover's.
 5. A watchdog reset with a recorded step is reported once: the serial line
-   at the next VM start and zeniba_netsvc.shutdown_hang(). A reset that is
-   not a watchdog timeout reports nothing.
+   at the next VM start and zeniba_netsvc.shutdown_hang(), whether the boot
+   chain began with a power-on (powman HAD_POR) or a RESET press
+   (HAD_RUN_LOW). A RESET press with an old record reports nothing.
+6. A guest's words in watchdog scratch 0 and 1 (machine.mem_backup) are
+   put back after a shutdown and kept by an ordinary boot.
+7. A stop with the radio driver down (cyw43_poll NULL) never powers the
+   radio: the leave skips the driver, and the service publishes the same
+   offline link as after a stop with the radio up.
 """
 import sys
 import vfs
@@ -38,6 +44,11 @@ COVER_US = 12000000
 NON_REBOOT_MAGIC = 0x6AB73121
 STEP_LEAVE = 9
 WAIT_TURNS = 3
+PHASE_DOWN = 0
+HAS_SSID = 2
+HAS_ADDRESS = 32
+GUEST0 = 0x11223344
+GUEST1 = 0x55667788
 
 _failed = []
 _count = 0
@@ -128,7 +139,7 @@ check(cover is not None and cover[0] and cover[1], "the soft reset's cover is ar
 check(cover is not None and cover[2] == COVER_US and cover[3] == STEP_LEAVE and cover[4],
       "the soft reset's cover loads ZNC_COVER_MS and records the leave")
 wdt = n.wdt()
-check(not wdt[0] and not wdt[1] and wdt[3] == 0 and wdt[4] == 0, "the soft reset's cover ended")
+check(not wdt[0] and not wdt[1] and wdt[3] == 0 and wdt[4] == 0, "the soft reset's cover ended, scratch 0 and 1 put back")
 check(n.waits()[2] == 0, "the port lock is free after the soft reset")
 
 # ---- 2. Ctrl-C in the join's wait, then Service.shutdown and the VM end -----
@@ -188,7 +199,7 @@ for point in ("radio", "dhcp"):
             check(cover[5] == NON_REBOOT_MAGIC, name + ": scratch 4 holds the SDK's non-reboot magic")
         wdt = n.wdt()
         check(not wdt[0] and not wdt[1], name + ": the cover ended and the watchdog is off again")
-        check(wdt[3] == 0 and wdt[4] == 0 and wdt[5] == 0, name + ": the record is cleared and scratch 4 put back")
+        check(wdt[3] == 0 and wdt[4] == 0 and wdt[5] == 0, name + ": scratch 0, 1 and 4 put back")
         check(n.waits()[2] == 0, name + ": the port lock is free")
         if caller == "shutdown":
             # A second shutdown, then the VM end: nothing left to stop.
@@ -238,6 +249,9 @@ svc = join_to("radio")
 svc.shutdown()
 cover = n.leave_cover()
 check(cover is not None and cover[3] == STEP_LEAVE, "the shutdown recorded the leave")
+# What a stop with the radio up publishes, for section 7.
+pub_up = n.published()
+check(pub_up is not None and pub_up[13] == PHASE_DOWN, "the stop published the offline link")
 n.vm_end()
 # Had the radio never returned from the leave, the watchdog's timer would
 # have reset the chip with the scratch registers the cover wrote there.
@@ -245,7 +259,8 @@ n.hw_reset(True)
 n.restore_leave_record()
 print("-- boot after a hang --")
 check(vm_begin(), "the VM after the hang starts")
-check(zn.shutdown_hang() == ("shutdown", "leave", False), "shutdown_hang() names the caller and the step")
+check(zn.shutdown_hang() == ("shutdown", "leave", False),
+      "shutdown_hang() names the caller and the step, with HAD_POR of the power-on still set")
 wdt = n.wdt()
 check(wdt[3] == 0 and wdt[4] == 0, "the record is cleared at the boot that reported it")
 n.vm_end()
@@ -256,6 +271,101 @@ n.hw_reset(False)
 n.restore_leave_record()
 check(vm_begin(), "the boot after a RESET press starts")
 check(zn.shutdown_hang() is None, "nothing is reported after a reset that was not the watchdog's")
+check(n.wdt()[3] == 0 and n.wdt()[4] == 0, "the old record is cleared at that boot")
+n.vm_end()
+
+# The boot chain began with that RESET press; now a shutdown hangs.
+check(vm_begin(), "a VM for a hang after a RESET press starts")
+svc = join_to("radio")
+n.soft_reset()
+cover = n.leave_cover()
+check(cover is not None and cover[3] == STEP_LEAVE, "the soft reset recorded the leave")
+n.hw_reset(True)
+n.restore_leave_record()
+print("-- boot after a hang, chain started by RESET --")
+check(vm_begin(), "the VM after that hang starts")
+check(zn.shutdown_hang() == ("soft reset", "leave", False),
+      "a hang is reported with HAD_RUN_LOW of the RESET press still set")
+n.vm_end()
+
+# ---- 6. A guest's words in scratch 0 and 1 ------------------------------------
+
+check(vm_begin(), "a VM for the guest's scratch words starts")
+n.guest_scratch(GUEST0, GUEST1)
+svc = join_to("radio")
+svc.shutdown()
+cover = n.leave_cover()
+check(cover is not None and cover[3] == STEP_LEAVE and cover[4], "the record replaces the guest's words in the leave")
+wdt = n.wdt()
+check(wdt[3] == GUEST0 and wdt[4] == GUEST1, "Service.shutdown puts the guest's scratch 0 and 1 back")
+svc = join_to("radio")
+n.soft_reset()
+wdt = n.wdt()
+check(wdt[3] == GUEST0 and wdt[4] == GUEST1, "the soft reset's nested cover puts them back")
+n.hw_reset(False)
+check(vm_begin(), "an ordinary boot with the guest's words starts")
+wdt = n.wdt()
+check(zn.shutdown_hang() is None and wdt[3] == GUEST0 and wdt[4] == GUEST1,
+      "an ordinary boot reports nothing and keeps the guest's words")
+n.vm_end()
+n.hw_reset(True)
+check(vm_begin(), "a guest's own watchdog timeout with its words starts")
+wdt = n.wdt()
+check(zn.shutdown_hang() is None and wdt[3] == GUEST0 and wdt[4] == GUEST1,
+      "a watchdog timeout without a record reports nothing and keeps the words")
+n.vm_end()
+n.guest_scratch(0, 0)
+
+# ---- 7. A stop with the radio driver down -------------------------------------
+
+
+def radio_down_stop(caller, joined):
+    name = "%s with the radio down (%s)" % (caller, "after a join" if joined else "never joined")
+    check(vm_begin(), name + ": VM started")
+    if joined:
+        svc = join_to("radio")
+    else:
+        svc = zn.start(object())
+    # cyw43_deinit(): the driver is down until the next power-up.
+    n.radio_down()
+    n.leave_cover()
+    ups = n.radio()[2]
+    turns = n.waits()[0]
+    leaves = n.driver()[1]
+    if caller == "shutdown":
+        svc.shutdown()
+    else:
+        n.soft_reset()
+    check(n.running() is False, name + ": the service stopped")
+    radio = n.radio()
+    check(not radio[0] and not radio[1] and radio[2] == ups, name + ": the radio is not powered up")
+    check(n.driver()[1] == leaves and n.leave_cover() is None, name + ": the driver's leave is skipped")
+    check(n.waits()[0] == turns, name + ": the stop waits on no driver call")
+    if caller == "shutdown":
+        # The soft reset forgets the published link right after (znb_reset).
+        check(w.status()["link"] == "off", name + ": Settings reports off")
+        pub = n.published()
+        check(pub is not None and pub[13] == PHASE_DOWN and pub[12:15] == pub_up[12:15],
+              name + ": the offline link is published as after a stop with the radio up")
+        check(pub is not None and (pub[2] & (HAS_ADDRESS | HAS_SSID)) == 0 and pub[3] == b"\x00\x00\x00\x00"
+              and pub[7] == b"", name + ": no address and no network in it")
+    wdt = n.wdt()
+    check(not wdt[0] and not wdt[1] and wdt[3] == 0, name + ": the cover ended")
+    if caller == "shutdown":
+        n.vm_end()
+
+
+for caller in ("shutdown", "soft reset"):
+    for joined in (False, True):
+        radio_down_stop(caller, joined)
+
+# The radio comes back with the next join.
+check(vm_begin(), "a VM after the radio-down stops starts")
+ups = n.radio()[2]
+svc = join_to("radio")
+check(n.radio()[0] and n.radio()[2] == ups + 1, "the next join powers the radio once")
+svc.shutdown()
+check(n.leave_cover() is not None, "a stop with the radio up leaves through the driver again")
 n.vm_end()
 
 finish()

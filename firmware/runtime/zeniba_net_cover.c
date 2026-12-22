@@ -23,7 +23,9 @@
 // stores 0 or the boot ROM's vector magic there.
 #define ZNC_SDK_NON_REBOOT_MAGIC 0x6ab73121u
 // The record in scratch 0: magic, flags, caller, step. Scratch 1 holds its
-// check word. Scratch 2 to 7 belong to the boot ROM and the SDK.
+// check word. Scratch 2 to 7 belong to the boot ROM and the SDK. A guest may
+// use scratch 0 and 1 through machine.mem_backup: the cover saves both words
+// and puts them back.
 #define ZNC_RECORD_MAGIC 0x5a3c0000u
 #define ZNC_RECORD_MAGIC_MASK 0xffff0000u
 #define ZNC_RECORD_CHECK 0x9e3779b9u
@@ -31,8 +33,6 @@
 
 #define ZNC_PAUSE_BITS (WATCHDOG_CTRL_PAUSE_DBG0_BITS | WATCHDOG_CTRL_PAUSE_DBG1_BITS | \
     WATCHDOG_CTRL_PAUSE_JTAG_BITS)
-#define ZNC_NOT_A_HANG_RESET (POWMAN_CHIP_RESET_HAD_POR_BITS | POWMAN_CHIP_RESET_HAD_BOR_BITS | \
-    POWMAN_CHIP_RESET_HAD_RUN_LOW_BITS)
 
 static struct {
     uint32_t depth;
@@ -40,7 +40,7 @@ static struct {
     // What the cover replaced, put back by the outer disarm.
     uint32_t ctrl;
     uint32_t remaining_us;
-    uint32_t scratch4;
+    uint32_t scratch0, scratch1, scratch4;
     uint32_t armed_at_us;
 } cover;
 
@@ -53,7 +53,12 @@ static struct {
 
 static void write_record(uint32_t record) {
     watchdog_hw->scratch[0] = record;
-    watchdog_hw->scratch[1] = record == 0 ? 0 : ~record ^ ZNC_RECORD_CHECK;
+    watchdog_hw->scratch[1] = ~record ^ ZNC_RECORD_CHECK;
+}
+
+static bool is_record(uint32_t record, uint32_t check) {
+    return (record & ZNC_RECORD_MAGIC_MASK) == ZNC_RECORD_MAGIC
+        && check == (~record ^ ZNC_RECORD_CHECK);
 }
 
 void znc_arm(uint8_t caller) {
@@ -65,6 +70,8 @@ void znc_arm(uint8_t caller) {
     uint32_t flags = 0;
     cover.ctrl = ctrl;
     cover.remaining_us = ctrl & WATCHDOG_CTRL_TIME_BITS;
+    cover.scratch0 = watchdog_hw->scratch[0];
+    cover.scratch1 = watchdog_hw->scratch[1];
     cover.scratch4 = watchdog_hw->scratch[4];
     cover.armed_at_us = time_us_32();
     if ((ctrl & WATCHDOG_CTRL_ENABLE_BITS) != 0 && cover.remaining_us < load) {
@@ -97,7 +104,8 @@ void znc_disarm(void) {
         return;
     }
     hw_clear_bits(&watchdog_hw->ctrl, WATCHDOG_CTRL_ENABLE_BITS);
-    write_record(0);
+    watchdog_hw->scratch[0] = cover.scratch0;
+    watchdog_hw->scratch[1] = cover.scratch1;
     watchdog_hw->scratch[4] = cover.scratch4;
     hw_write_masked(&watchdog_hw->ctrl, cover.ctrl, ZNC_PAUSE_BITS);
     if ((cover.ctrl & WATCHDOG_CTRL_ENABLE_BITS) != 0) {
@@ -124,15 +132,21 @@ void znc_boot(void) {
     uint32_t check = watchdog_hw->scratch[1];
     uint8_t caller = (uint8_t)((record >> 8) & 0xfu);
     uint8_t step = (uint8_t)(record & 0xffu);
+    if (!is_record(record, check)) {
+        // Not ours: a guest's words, or nothing. Leave them.
+        return;
+    }
+    // powman's chip_reset is not read. The cover's reset goes through the PSM
+    // only (psm_hw->wdsel) and leaves powman alone, so chip_reset can still
+    // show the power-on or RUN pin reset that started the boot chain. A
+    // hardware reset clears REASON instead (regs/watchdog.h).
     bool hang = (watchdog_hw->reason & WATCHDOG_REASON_TIMER_BITS) != 0
         && watchdog_hw->scratch[4] == ZNC_SDK_NON_REBOOT_MAGIC
-        && (powman_hw->chip_reset & ZNC_NOT_A_HANG_RESET) == 0
-        && (record & ZNC_RECORD_MAGIC_MASK) == ZNC_RECORD_MAGIC
         && (record & 0xe000u) == 0
-        && check == (~record ^ ZNC_RECORD_CHECK)
         && caller >= ZNC_CALLER_SOFT_RESET && caller <= ZNC_CALLER_VM_END
         && step >= ZNC_STEP_ARMED && step < ZNC_STEPS;
-    write_record(0);
+    watchdog_hw->scratch[0] = 0;
+    watchdog_hw->scratch[1] = 0;
     if (hang) {
         boot.hang = true;
         boot.caller = caller;
