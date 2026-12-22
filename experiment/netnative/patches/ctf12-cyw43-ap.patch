@@ -1,0 +1,197 @@
+--- a/src/cyw43_ctrl.c
++++ b/src/cyw43_ctrl.c
+@@ -76,8 +76,19 @@
+ #endif
+
+ static void cyw43_poll_func(void);
+-static void cyw43_wifi_ap_init(cyw43_t *self);
+-static void cyw43_wifi_ap_set_up(cyw43_t *self, bool up);
++static int cyw43_wifi_ap_init(cyw43_t *self);
++static int cyw43_wifi_ap_set_up(cyw43_t *self, bool up);
++
++// ZenibaOS CTF12. The access point starts only in a build with
++// ZENIBA_AP_UNLOCKED. Without it no code that configures one is compiled, and
++// cyw43_ll_wifi_ap_set_up() can only take one down.
++//
++// The hook runs once the access point is configured and before it is on the
++// air. It reads the settings back. Any value but 0 stops the start: no
++// interface is added and nothing is transmitted.
++#if ZENIBA_AP_UNLOCKED
++int zeniba_ap_before_up(cyw43_ll_t *self);
++#endif
+
+ /*******************************************************************************/
+ // Initialisation and polling
+@@ -337,6 +348,13 @@
+         cyw43_dump_async_event(ev);
+     }
+
++    // ZenibaOS CTF12: the rest of this function is about the station, except for
++    // the link. A phone that leaves the access point or fails its key must not
++    // make the driver leave or join a network.
++    if (ev->interface == CYW43_ITF_AP && ev->event_type != CYW43_EV_LINK) {
++        return;
++    }
++
+     if (ev->event_type == CYW43_EV_ESCAN_RESULT && self->wifi_scan_state == 1) {
+         // Escan result event
+         if (ev->status == 8) {
+@@ -553,6 +571,11 @@
+ void cyw43_wifi_set_up(cyw43_t *self, int itf, bool up, uint32_t country) {
+     CYW43_THREAD_ENTER;
+     if (up) {
++        if ((self->itf_state & ~(1u << itf)) != 0) {
++            // ZenibaOS CTF12: a station or an access point, never both.
++            CYW43_THREAD_EXIT;
++            return;
++        }
+         if (self->itf_state == 0) {
+             if (cyw43_wifi_on(self, country) != 0) {
+                 CYW43_THREAD_EXIT;
+@@ -560,8 +583,9 @@
+             }
+             cyw43_wifi_pm(self, CYW43_DEFAULT_PM);
+         }
+-        if (itf == CYW43_ITF_AP) {
+-            cyw43_wifi_ap_init(self);
++        if (itf == CYW43_ITF_AP && cyw43_wifi_ap_init(self) != 0) {
++            CYW43_THREAD_EXIT;
++            return;
+         }
+         if ((self->itf_state & (1 << itf)) == 0) {
+             cyw43_cb_tcpip_deinit(self, itf);
+@@ -570,7 +594,10 @@
+         }
+         if (itf == CYW43_ITF_AP) {
+             // Avoid a race by bringing the AP link up after the interface
+-            cyw43_wifi_ap_set_up(self, true);
++            if (cyw43_wifi_ap_set_up(self, true) != 0) {
++                cyw43_cb_tcpip_deinit(self, itf);
++                self->itf_state &= ~(1 << itf);
++            }
+         }
+     } else {
+         if (itf == CYW43_ITF_AP) {
+@@ -686,28 +713,32 @@
+ /*******************************************************************************/
+ // WiFi AP
+
+-static void cyw43_wifi_ap_init(cyw43_t *self) {
++static int cyw43_wifi_ap_init(cyw43_t *self) {
++    #if ZENIBA_AP_UNLOCKED
+     CYW43_THREAD_ENTER;
+     int ret = cyw43_ensure_up(self);
+-    if (ret) {
+-        CYW43_THREAD_EXIT;
+-        return;
++    if (ret == 0) {
++        ret = cyw43_ll_wifi_ap_init(&self->cyw43_ll, self->ap_ssid_len, self->ap_ssid, self->ap_auth, self->ap_key_len, self->ap_key, self->ap_channel);
++    }
++    if (ret == 0) {
++        ret = zeniba_ap_before_up(&self->cyw43_ll);
+     }
+-
+-    cyw43_ll_wifi_ap_init(&self->cyw43_ll, self->ap_ssid_len, self->ap_ssid, self->ap_auth, self->ap_key_len, self->ap_key, self->ap_channel);
+     CYW43_THREAD_EXIT;
++    return ret;
++    #else
++    (void)self;
++    return -CYW43_EPERM;
++    #endif
+ }
+
+-static void cyw43_wifi_ap_set_up(cyw43_t *self, bool up) {
++static int cyw43_wifi_ap_set_up(cyw43_t *self, bool up) {
+     CYW43_THREAD_ENTER;
+     int ret = cyw43_ensure_up(self);
+-    if (ret) {
+-        CYW43_THREAD_EXIT;
+-        return;
++    if (ret == 0) {
++        ret = cyw43_ll_wifi_ap_set_up(&self->cyw43_ll, up);
+     }
+-
+-    cyw43_ll_wifi_ap_set_up(&self->cyw43_ll, up);
+     CYW43_THREAD_EXIT;
++    return ret;
+ }
+
+ void cyw43_wifi_ap_get_max_stas(cyw43_t *self, int *max_stas) {
+--- a/src/cyw43_ll.c
++++ b/src/cyw43_ll.c
+@@ -2194,6 +2194,7 @@
+ /*******************************************************************************/
+ // WiFi AP
+
++#if ZENIBA_AP_UNLOCKED // ZenibaOS CTF12, see cyw43_ctrl.c
+ int cyw43_ll_wifi_ap_init(cyw43_ll_t *self_in, size_t ssid_len, const uint8_t *ssid, uint32_t auth, size_t key_len, const uint8_t *key, uint32_t channel) {
+     cyw43_int_t *self = CYW_INT_FROM_LL(self_in);
+
+@@ -2294,13 +2295,23 @@
+
+     return 0;
+ }
++#endif
+
+ int cyw43_ll_wifi_ap_set_up(cyw43_ll_t *self_in, bool up) {
+     cyw43_int_t *self = CYW_INT_FROM_LL(self_in);
+
+-    cyw43_write_iovar_u32_u32(self, "bss", WWD_AP_INTERFACE, up, WWD_STA_INTERFACE);
++    #if !ZENIBA_AP_UNLOCKED
++    if (up) {
++        return -CYW43_EPERM;
++    }
++    #endif
+
+-    return 0;
++    // As cyw43_write_iovar_u32_u32(), which drops the answer.
++    uint8_t *buf = &self->spid_buf[SDPCM_HEADER_LEN + 16];
++    memcpy(buf, "bss\x00", 4);
++    cyw43_put_le32(buf + 4, WWD_AP_INTERFACE);
++    cyw43_put_le32(buf + 8, up);
++    return cyw43_do_ioctl(self, SDPCM_SET, WLC_SET_VAR, 12, buf, WWD_STA_INTERFACE);
+ }
+
+ int cyw43_ll_wifi_ap_get_stas(cyw43_ll_t *self_in, int *num_stas, uint8_t *macs) {
+--- a/src/cyw43_lwip.c
++++ b/src/cyw43_lwip.c
+@@ -233,29 +233,29 @@
+         netif_create_ip6_linklocal_address(n, 1);
+         netif_set_ip6_autoconfig_enabled(n, 1);
+         #endif
+-    } else {
+-        #if CYW43_NETUTILS
+-        dhcp_server_init(&self->dhcp_server, &ipconfig[0], &ipconfig[1]);
+-        #endif
+     }
++    // ZenibaOS CTF12: the radio runtime starts and stops the access point's DHCP
++    // server (znet_radio_runtime.c), so the driver starts none.
+
+     // Hook for any additional initialization than needs to be done.
+-    CYW43_CB_TCPIP_INIT_EXTRA(self, itf);
++    // ZenibaOS CTF12: that is the mDNS responder. It takes 3 KiB of stack and has
++    // nothing to say on the access point.
++    if (itf == CYW43_ITF_STA) {
++        CYW43_CB_TCPIP_INIT_EXTRA(self, itf);
++    }
+ }
+
+ void cyw43_cb_tcpip_deinit(cyw43_t *self, int itf) {
+     // Hook for any additional deinitialization than needs to be done.
+-    CYW43_CB_TCPIP_DEINIT_EXTRA(self, itf);
++    if (itf == CYW43_ITF_STA) {
++        CYW43_CB_TCPIP_DEINIT_EXTRA(self, itf);
++    }
+
+     struct netif *n = &self->netif[itf];
+     if (itf == CYW43_ITF_STA) {
+         #if LWIP_IPV4 && LWIP_DHCP
+         dhcp_stop(n);
+         #endif
+-    } else {
+-        #if CYW43_NETUTILS
+-        dhcp_server_deinit(&self->dhcp_server);
+-        #endif
+     }
+     struct netif *netif;
+     NETIF_FOREACH(netif) {

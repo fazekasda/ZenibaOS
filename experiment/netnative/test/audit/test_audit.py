@@ -366,8 +366,7 @@ def ctf_tests(m):
     for label, sym in (("WebSocket", "znws_request_upgrade"), ("WebSocket", "znx_ws_open"),
                        ("mDNS", "zn_mdns_advertise"), ("mDNS", "zn_mdns_browse_start"),
                        ("portal", "znx_portal_configure"), ("portal", "zn_portal_dns_init"),
-                       ("discovery", "znd_link_published"), ("radio", "znr_bind"),
-                       ("radio", "znw_bind"), ("radio", "zn_ap_start"), ("radio", "znx_radio_init")):
+                       ("discovery", "znd_link_published"), ("WLAN alias", "znw_bind")):
         check(failing(m.ctf_feature_checks(fake(feats + [sym]), frozen, frozen))
               == ["ctf: no %s symbol is linked" % label],
               "ctf_feature_checks fails when %s is linked (mutant)" % sym)
@@ -377,6 +376,14 @@ def ctf_tests(m):
     check(failing(m.ctf_feature_checks(fake(feats), frozen + ["zeniba_http.py"], frozen))
           == ["ctf: the frozen modules are the N45 set, unchanged"],
           "ctf_feature_checks fails on an added frozen module (mutant)")
+
+    # The header of the image's own pools changes what its lwipopts.h says.
+    with tempfile.TemporaryDirectory() as d:
+        own = pathlib.Path(d, "own.h")
+        own.write_text("#undef MEM_SIZE\n#define MEM_SIZE (3 * COUNT)\n#define COUNT 500\n")
+        got = m.preprocess(own.parent, (own.name,), {"MEM_SIZE": "8000", "TCP_MSS": "800"})
+        check(m.values(got, ("MEM_SIZE", "TCP_MSS")) == {"MEM_SIZE": 1500, "TCP_MSS": 800},
+              "the image's own lwIP options replace those of the tree and keep the rest")
 
     pins = dict(m.CTF_PINS)
     check(not failing(m.ctf_pin_checks(pins)), "ctf_pin_checks passes the pinned measurements")

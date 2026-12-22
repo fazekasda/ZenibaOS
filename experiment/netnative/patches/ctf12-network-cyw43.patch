@@ -1,0 +1,54 @@
+--- a/extmod/network_cyw43.c
++++ b/extmod/network_cyw43.c
+@@ -58,7 +58,6 @@
+ } network_cyw43_obj_t;
+
+ static const network_cyw43_obj_t network_cyw43_wl_sta = { { &mp_network_cyw43_type }, &cyw43_state, CYW43_ITF_STA };
+-static const network_cyw43_obj_t network_cyw43_wl_ap = { { &mp_network_cyw43_type }, &cyw43_state, CYW43_ITF_AP };
+
+ // Avoid race conditions with callbacks by tracking the last up or down request
+ // we have made for each interface.
+@@ -98,7 +97,8 @@
+     if (n_args == 0 || mp_obj_get_int(args[0]) == MOD_NETWORK_STA_IF) {
+         return MP_OBJ_FROM_PTR(&network_cyw43_wl_sta);
+     } else {
+-        return MP_OBJ_FROM_PTR(&network_cyw43_wl_ap);
++        // ZenibaOS CTF12: only the radio runtime starts an access point.
++        mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("no access point"));
+     }
+ }
+
+@@ -114,14 +114,8 @@
+ }
+ static MP_DEFINE_CONST_FUN_OBJ_2(network_cyw43_send_ethernet_obj, network_cyw43_send_ethernet);
+
+-static mp_obj_t network_cyw43_ioctl(mp_obj_t self_in, mp_obj_t cmd_in, mp_obj_t buf_in) {
+-    network_cyw43_obj_t *self = MP_OBJ_TO_PTR(self_in);
+-    mp_buffer_info_t buf;
+-    mp_get_buffer_raise(buf_in, &buf, MP_BUFFER_READ | MP_BUFFER_WRITE);
+-    cyw43_ioctl(self->cyw, mp_obj_get_int(cmd_in), buf.len, buf.buf, self->itf);
+-    return mp_const_none;
+-}
+-static MP_DEFINE_CONST_FUN_OBJ_3(network_cyw43_ioctl_obj, network_cyw43_ioctl);
++// ZenibaOS CTF12: no ioctl(). It could start an access point that nothing here
++// knows about.
+
+ /*******************************************************************************/
+ // network API
+@@ -568,8 +562,6 @@
+
+ static const mp_rom_map_elem_t network_cyw43_locals_dict_table[] = {
+     { MP_ROM_QSTR(MP_QSTR_send_ethernet), MP_ROM_PTR(&network_cyw43_send_ethernet_obj) },
+-    { MP_ROM_QSTR(MP_QSTR_ioctl), MP_ROM_PTR(&network_cyw43_ioctl_obj) },
+-
+     { MP_ROM_QSTR(MP_QSTR_deinit), MP_ROM_PTR(&network_cyw43_deinit_obj) },
+     { MP_ROM_QSTR(MP_QSTR_active), MP_ROM_PTR(&network_cyw43_active_obj) },
+     { MP_ROM_QSTR(MP_QSTR_scan), MP_ROM_PTR(&network_cyw43_scan_obj) },
+@@ -583,7 +575,6 @@
+
+     // Class constants.
+     { MP_ROM_QSTR(MP_QSTR_IF_STA), MP_ROM_INT(MOD_NETWORK_STA_IF) },
+-    { MP_ROM_QSTR(MP_QSTR_IF_AP), MP_ROM_INT(MOD_NETWORK_AP_IF) },
+     { MP_ROM_QSTR(MP_QSTR_SEC_OPEN), MP_ROM_INT(CYW43_AUTH_OPEN) },
+     { MP_ROM_QSTR(MP_QSTR_SEC_WPA_WPA2), MP_ROM_INT(CYW43_AUTH_WPA2_MIXED_PSK) },
+     { MP_ROM_QSTR(MP_QSTR_SEC_WPA3), MP_ROM_INT(CYW43_AUTH_WPA3_SAE_AES_PSK) },
