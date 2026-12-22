@@ -3,19 +3,19 @@
 This page answers whether the native networking image can carry an HTTP server
 for the [CTF](ctf.md) within its flash reserve, and what is left of SRAM. It covers the
 image `tufty2350-ctf`: the native networking candidate (`tufty2350-netnative`)
-with the HTTP server and the transport behind it. The image has no radio
-binding, WebSocket, mDNS, portal or discovery code. The radio is CTF12.
+with the HTTP server and the transport behind it, and the code for the game's own
+access point, which this image cannot start. [ctf-radio.md](ctf-radio.md) describes
+that part. The image has no WebSocket, mDNS publishing, portal or discovery code.
 
 Nothing here was measured on a badge.
 
 ## Answer
 
-- **Flash: it does not fit yet.** The image leaves 272,476 bytes free. The
-  reserve is 327,680 bytes (320 KiB), so it is 55,204 bytes short.
-- **Two build changes would bring the HTTP image above the reserve,** by 12,700
-  bytes. With the radio parts of CTF12 linked as well, the same build is 10,416
-  bytes short again. See [reductions](#possible-reductions).
-- **SRAM: 173,712 bytes are not taken by static data,** 47,532 fewer than in the
+- **Flash: it does not fit yet.** The image leaves 251,772 bytes free. The
+  reserve is 327,680 bytes (320 KiB), so it is 75,908 bytes short.
+- **Two build changes would bring the image without the radio above the reserve,**
+  by 12,700 bytes. CTF20 applies them and more. See [reductions](#possible-reductions).
+- **SRAM: 147,324 bytes are not taken by static data,** 73,920 fewer than in the
   networking candidate. The linker calls this range the GC heap. On a badge with
   PSRAM the Python heap is in PSRAM instead and this range is only the fallback,
   so apps do not lose these bytes. The runtime heap has not been measured.
@@ -31,16 +31,20 @@ pins each value in `CTF_PINS`. A different value fails the check.
 
 | Figure | `tufty2350-ctf` | `tufty2350-netnative` | Difference |
 | --- | --- | --- | --- |
-| Firmware use | 1,824,676 B | 1,760,220 B | +64,456 B |
-| Free in the 2 MiB partition | 272,476 B | 336,932 B | -64,456 B |
-| Distance to the 327,680 B reserve | -55,204 B | +9,252 B | -64,456 B |
-| Static SRAM | 338,284 B | 290,752 B | +47,532 B |
-| SRAM GC heap range (linker symbols) | 173,712 B | 221,244 B | -47,532 B |
+| Firmware use | 1,845,380 B | 1,760,220 B | +85,160 B |
+| Free in the 2 MiB partition | 251,772 B | 336,932 B | -85,160 B |
+| Distance to the 327,680 B reserve | -75,908 B | +9,252 B | -85,160 B |
+| Static SRAM | 364,672 B | 290,752 B | +73,920 B |
+| SRAM GC heap range (linker symbols) | 147,324 B | 221,244 B | -73,920 B |
 | HTTP server static SRAM | 43,848 B | 0 | +43,848 B |
 | HTTP transport static SRAM | 3,668 B | 0 | +3,668 B |
 
 UF2 SHA-256:
-`f567a174ecdfeacacb2fb994eb29b5f67b75229b89d23e3ec5344c0712405f9d`.
+`7855dd784eecc8271369e8c89ac636a499b17baa0a9c09ea1041d1c7d3bc1915`.
+
+The access point takes 20,704 bytes of flash and 26,388 bytes of SRAM of these. Of the
+SRAM, 24,484 bytes are the [larger memory of the
+network](ctf-radio.md#memory-of-the-network).
 
 The image names itself `Pimoroni Tufty 2350 (ZenibaOS CTF)`, version
 `bw-1.29.0-gc-zenibaos-ctf`, and its files are `zenibaos-ctf.*`. The V1
@@ -49,7 +53,8 @@ candidate, the networking candidate and the full image keep the digests in
 
 ### Where the added bytes are
 
-Flash, from the link maps of the two images, by object file:
+Flash of the HTTP part, from the link maps of the image before the access point and
+of the networking candidate, by object file:
 
 | Object | Bytes |
 | --- | --- |
@@ -89,11 +94,10 @@ image. The rows after them are object sizes from the map, not links.
 
 | Change | Free | Distance to the reserve |
 | --- | --- | --- |
-| This image, before the last change of its transport (+64 B) | 272,540 B | -55,140 B |
+| The image with HTTP and without the access point | 272,540 B | -55,140 B |
 | Session table that starts as zeros (`.bss`) | 293,704 B | -33,976 B |
 | Rust library built with `opt-level = "s"` instead of 3 | 318,832 B | -8,848 B |
 | Both | 340,380 B | +12,700 B |
-| Both, with the radio parts below | 317,264 B | -10,416 B |
 
 `opt-level = "z"` was worse than `"s"`: 315,460 bytes free.
 
@@ -108,33 +112,6 @@ image. The rows after them are object sizes from the map, not links.
 
 Whether to take these changes or to set another reserve is a maintainer
 decision. This task does not change the reserve.
-
-## Radio estimate
-
-This comes from a throwaway local link, not from object sizes alone. The link
-added these parts to the image, with calls to the lifecycle's boot, poll, quiesce
-and VM reset so the linker keeps them:
-
-- `ap.c`, the seven `znet_radio*.c` files and `znet_saved_join.c`
-- the Rust claim and mode rules (`--cfg zeniba_radio_ffi`)
-- the N50 DHCP server patch, with the driver's own DHCP start removed
-
-| Throwaway build | Firmware use | Added flash | Added static SRAM |
-| --- | --- | --- | --- |
-| Radio parts | 1,849,084 B | 24,472 B | 1,828 B |
-| Radio parts and the WLAN aliases (`znet_wlan.c`) | 1,855,260 B | 30,648 B | 2,008 B |
-
-By object, the radio parts are 9,256 bytes of Rust, about 11,300 of
-`znet_radio*.c`, 948 of `ap.c`, 422 more in the DHCP server and about 2,700 of
-names, argument tables and hooks. With them the unreduced image would leave
-248,068 bytes free, 79,612 short of the reserve, and 171,888 bytes of SRAM
-outside static data.
-
-The estimate covers the code as it stands today. The open items for CTF12 will
-add to it. No radio code is in the delivered image, and the audit rejects it.
-
-The throwaway link needed three changes that CTF12 must make properly. They are
-listed [below](#work-left-for-ctf12).
 
 ## The transport
 
@@ -168,9 +145,9 @@ What an app and its author must know:
   stays open but serves nothing. Close it and listen again after link up.
 - There are at most four servers. All of them together have four lasting clients
   and one short one.
-- The whole badge has five TCP connections (`MEMP_NUM_TCP_PCB`). HTTP clients,
-  two HTTPS transfers and closing connections share them. When none is free, a
-  new client gets no answer. Its TCP repeats the attempt after a few seconds,
+- The whole badge has ten TCP connections (`MEMP_NUM_TCP_PCB`), five in the other
+  images. HTTP clients, HTTPS transfers and closing connections share them. When
+  none is free, a new client gets no answer. Its TCP repeats the attempt after a few seconds,
   and that succeeds once a connection was freed. A connection that a client
   holds without using it is freed at the
   [deadlines](#deadlines-of-a-connection) below.
@@ -252,25 +229,23 @@ their deadlines, because lwIP itself drops a closed connection 20 s after the
 client's last byte.
 
 - **These limits hold for a connection, not for a client.** A laptop that
-  connects again at once can keep all five connections of the badge busy.
+  connects again at once can keep all places of the server busy.
   Nothing in this image prevents that.
 - While a reply is written, only its progress is checked. A client that takes 54
   bytes a second holds its place for as long as the reply lasts, so keep replies
   small. If the app keeps connections, one client can do this for eight requests
   in a row, with 15 s before and 60 s for each. That is ten minutes plus the
   replies.
-- **A healthy client can be cut too.** If other connections keep lwIP's heap full
-  for 15 s, a client that is waiting for its first bytes looks the same as one
-  that refuses them.
+- **A healthy client can be cut too.** If other connections kept lwIP's heap full
+  for 15 s, a client that is waiting for its first bytes would look the same as one
+  that refuses them. In this image five readers that stopped do not fill it.
 - When the app writes to a client that was cut, its request ends as for a client
   that reset the connection.
-- The transport has six places for clients and closing connections, and the
-  badge has five TCP connections. lwIP usually runs out first, and the next
-  client gets no answer until a connection is free. But a place can outlive its
-  connection: when a client resets while the app works on its request, the place
-  stays taken until the app answers or closes the request. New clients can then
-  connect and wait for a place. In the host test five clients left like this and
-  five silent ones followed. The server ended the last of them after 20.9 s.
+- The transport has six places for clients and closing connections. A place can
+  outlive its connection: when a client resets while the app works on its request,
+  the place stays taken until the app answers or closes the request. New clients can
+  then connect and wait for a place. In the host test five clients left like this
+  and five silent ones followed. The server ended the last of them after 20.9 s.
 
 ### A phone that is away for a moment
 
@@ -296,14 +271,19 @@ that stops reading also blocks the others for longer.
 
 ### Shared memory
 
-All sends on the badge take their memory from one lwIP heap of 8,000 bytes
-(`MEM_SIZE`): HTTP replies, HTTPS requests, DNS, DHCP and TCP
-acknowledgments. They also share 32 segments. lwIP would let one connection
-queue 6,400 bytes, or all 32 segments. The limits above stop that for HTTP
-clients. The other images and the HTTPS transfers keep lwIP's.
+All sends on the badge take their memory from one lwIP heap: HTTP replies, HTTPS
+requests, DNS, DHCP and TCP acknowledgments. They also share the segments. lwIP would
+let one connection queue 6,400 bytes, or 32 segments. The limits above stop that for
+HTTP clients. The other images and the HTTPS transfers keep lwIP's.
 
-The host test measures this with the heap at 8,000 bytes. Its headers are
-larger than the badge's, so the badge has slightly more left:
+This image has a heap of 12,000 bytes and 48 segments, where the other images have
+8,000 bytes and 32. [ctf-radio.md](ctf-radio.md#memory-of-the-network) has all sizes,
+the reasons and what the test of the access point measures. In short: five clients
+that stopped reading take 9,760 bytes, so the next client is still answered, and no
+client can fill the pool for received data.
+
+The transport's own test keeps the smaller heap of 8,000 bytes. It shows what the
+limits do by themselves:
 
 | Clients that stopped reading | Heap left | Without the two send limits |
 | --- | --- | --- |
@@ -314,46 +294,29 @@ larger than the badge's, so the badge has slightly more left:
 | Four | 256 B | not reached |
 
 - Without the limits, one stalled client took nearly the whole heap, and the next
-  client got no answer. An HTTPS transfer sends from the same heap and would have
-  had to wait too.
-- With them, the next client is answered beside one stalled client. A
-  30,000-byte reply on the simulated link takes 315 ms with either limit, because
+  client got no answer.
+- A 30,000-byte reply on the simulated link takes 315 ms with either limit, because
   the 512 bytes per step are the tighter one.
-- Four stalled clients use up the heap. Then every connection waits, HTTPS
-  included, until a deadline frees memory. In the host test the first of the four
-  ends 8.8 s after the last one stalled and the last one after 25.0 s. A healthy
-  fifth client that asked for 2,000 bytes meanwhile waited at most 15.0 s. The
-  transport cannot prevent that. Only a larger heap can, see item 14
-  [below](#work-left-for-ctf12).
+- With a heap of 8,000 bytes four stalled clients use it up, and every connection
+  waits until a deadline frees memory. In that test the first of the four ends 8.8 s
+  after the last one stalled and the last one after 25.0 s. A healthy fifth client
+  that asked for 2,000 bytes meanwhile waited at most 15.0 s.
+- With the memory of this image the wait is for a place instead: five clients that
+  stopped take all five, and the next page comes when the first of them is cut, about
+  15 s later.
 - **For the pages of CTF14:** a page can take that long, or its connection can be
   cut, while other clients stall. Neither means that the badge is gone. So a page
   must try again by itself, with a pause between two tries, and must not show an
   error after the first one.
 
-**Received data is not limited well enough.** It waits in a pool of 16 buffers
-(`PBUF_POOL_SIZE`), while the network service lets its connections keep 24. A
-client that sends many small segments after its request can fill the pool while
-the app works on the reply. The badge then receives nothing, acknowledgments
-included, until that connection is closed. The transport discards what a closed
-connection received, so it ends there.
-
-Segments that arrive out of order wait in the same pool and do not count
-against the 24. They also take from the 32 segments. lwIP is built without a
-limit for them (`TCP_OOSEQ_MAX_BYTES` and `TCP_OOSEQ_MAX_PBUFS` are 0). Relief
-comes only after the pool ran empty: the network timer calls
-`sys_check_timeouts()`, which then drops the out-of-order segments of one
-connection. The frame that found the pool empty is lost.
-
-All this follows from the source. The simulated link does not use the pool, so
-no test shows it.
-
 ## Evidence
 
 | Evidence | Where | What it shows |
 | --- | --- | --- |
-| Host | `netnative-http-transport-tests` | 457 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, tiny segments and windows, a changed or forged MSS option, clients that are away for a moment, a full heap, unfinished handshakes, each deadline and one over the wrap of the clock, reused lwIP memory, the time to the last byte, client limits, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 16 more checks run with lwIP's heap at the badge's 8,000 bytes. 49 planted faults are caught. |
+| Host | `netnative-http-transport-tests` | 457 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, tiny segments and windows, a changed or forged MSS option, clients that are away for a moment, a full heap, unfinished handshakes, each deadline and one over the wrap of the clock, reused lwIP memory, the time to the last byte, client limits, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 16 more checks run with lwIP's heap at 8,000 bytes, the size in the other images. 49 planted faults are caught. |
+| Access point | `netnative-ctf-radio-tests` | The same parts over the game's access point, with this image's memory: [ctf-radio.md](ctf-radio.md#tests). |
 | Image audit | `tufty2350-ctf` | Identity, flash layout, linked and absent symbols, frozen modules, the pinned figures and the reserve verdict. It rejects the networking candidate and the full image in this image's place, and a map with 1 KiB more HTTP SRAM. |
-| Local measurement | Not in CI | The reductions and the radio estimate above. |
+| Local measurement | Not in CI | The reductions above. |
 
 The host tests simulate the second core by the core number the transport reads
 and by running the other side inside the wait. They do not run two cores at
@@ -378,74 +341,27 @@ Three places have no planted fault:
 - Where the Python heap is, how large it is and its lowest free size with the
   shell, Citizen and the CTF worker running.
 - Latency and throughput during drawing, flash writes and garbage collection.
-- Phone browsers, which open several connections at once against the five that
-  exist.
-- The lwIP heap of 8,000 bytes with several phones, one of them leaving the
+- Phone browsers, which open several connections at once.
+- The lwIP heap with several phones, one of them leaving the
   network in the middle of a reply, while an HTTPS transfer runs.
 - Shutdown, Sleep, USB entry and soft reset with clients connected.
 - H01 of the [network plan](network-implementation-plan.md) for the station
-  path. H02 follows with CTF12.
+  path. H02 for the access point has [its own steps](ctf-radio.md#h02-the-bench-run).
 
-## Work left for CTF12
+## What CTF12 closed
 
-The numbers in brackets are the remaining requirements in
-`firmware/runtime/znet_radio_lifecycle.h`.
+CTF11 left a list of 16 items for the access point.
+[ctf-radio.md](ctf-radio.md#the-list-of-ctf11) has the state of each with its
+evidence. Open are:
 
-Before linking:
-
-1. Rename the static `time_reached()` in `znet_radio_dispatch.c`. It collides with
-   the Pico SDK function of that name, so the file does not compile for the
-   badge. The host tests do not see this.
-2. Define `znr_port_reboot()`. No production source has it. The WLAN aliases, if
-   wanted, also need `znw_port_now_ms()`.
-3. Link the seven `znet_radio*.c` files, `ap.c`, `znet_saved_join.c` and the Rust
-   library with `--cfg zeniba_radio_ffi`. Build with `ZNET_WITH_RADIO`,
-   `ZNR_RADIO_LIFECYCLE=1` and `shared/netutils` as an include directory.
-   `firmware/net/profile_vfs.c` needs `ZNR_RADIO_LIFECYCLE=1` too, so set it for
-   the whole image and not only for the radio files.
-4. Apply `n50-ap-dhcp-server.patch`, remove the driver's own DHCP server start
-   from `cyw43_lwip.c` and only then define `ZRB_STOCK_AP_DHCP_OFF`. Audit that
-   nothing else listens on port 67. [8]
-
-Wiring and rules:
-
-5. Call the lifecycle's boot, poll, quiesce and VM reset from core 0. A failed
-   quiesce must not count as done. [5]
-6. Decide what happens after a failed board start, when the radio may be half
-   up. [6]
-7. Decide whether C may read the saved key of a newly selected network. Until
-   then, joining the saved network is refused after such a selection. [1]
-8. Put the Settings attach and reset under radio admission. [3]
-9. Close the gap where a Settings write starts just after the radio read the busy
-   flags. [4]
-10. Stop an idle radio step from refusing Settings calls. [10]
-11. Settle the memory and socket budgets. The managed socket and the portal stay
-    out of this image. [9]
-
-HTTP over the access point:
-
-12. Report the access point's epoch and address through `znhl_interface()`. Today
-    only the station's link does this.
-13. Take down the listeners and the access point on worker exit, crash, Processes
-    stop, Sleep, USB entry and soft reset. The listener half exists and is host
-    tested for instance stop, service shutdown and VM reset.
-14. Decide the TCP connection and memory budget. Two players and a visitor with
-    ordinary browsers can want more than five connections, and four clients that
-    stopped reading fill the 8,000-byte lwIP heap. The receive pool has 16
-    buffers against the 24 that the service allows, and one client can fill it.
-    Segments out of order take from the same pool without any limit. lwIP has
-    `TCP_OOSEQ_MAX_PBUFS` for that, which this build leaves at 0.
-    `firmware/src/net/admission.rs` names what was enough for its full model in
-    host tests: 10 connections, 48 receive buffers, 64 segments and a heap of
-    16,000 bytes. All of it costs SRAM, and changing it in this image alone keeps
-    the others as they are.
-15. Move the transport and its patches from `experiment/netnative` into
-    `firmware/` when the image is no longer an experiment.
-16. Settle the flash reserve, then update `CTF_PINS`, `CTF_RESERVE_VERDICT` and the
-    list of absent symbols in the audit.
-
-On a badge: measure the mailbox wait and the poll interval of the radio
-dispatch [7], then run H02.
+- Item 7: whether C may read the saved key of a newly selected network. That changes a
+  documented boundary and is the maintainer's decision. Joining the saved network after
+  such a selection stays refused.
+- Item 15: the transport, the access point and their patches move from
+  `experiment/netnative` into `firmware/` when the image is no longer an experiment.
+- Item 16: the reserve. The pins and the list of absent symbols are up to date. The
+  image is above the reserve only with the reductions of CTF20.
+- What needs a badge: requirement 7 and all of H02.
 
 ## Commands
 
@@ -453,6 +369,7 @@ dispatch [7], then run H02.
 nix build .#tufty2350-ctf
 nix build -L .#checks.x86_64-linux.tufty2350-ctf
 nix build -L .#checks.x86_64-linux.netnative-http-transport-tests
+nix build -L .#checks.x86_64-linux.netnative-ctf-radio-tests
 ```
 
 The check writes `ctf-report.txt` and `ctf-budget.txt`. Flash the image only when

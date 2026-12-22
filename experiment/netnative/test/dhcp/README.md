@@ -1,6 +1,6 @@
 # AP-only DHCP server host harness (N50)
 
-[`patches/n50-ap-dhcp-server.patch`](../../patches/n50-ap-dhcp-server.patch) changes the stock netutils DHCP server, `shared/netutils/dhcpserver.c` and `.h` of the pinned MicroPython (`micropython` in `reference/tufty2350/sources.nix`). The CYW43 driver starts that server from `cyw43_cb_tcpip_init` on the AP interface when `CYW43_NETUTILS` is set, and stops it from `cyw43_cb_tcpip_deinit`. The patch edits the file in place and keeps `dhcp_server_init` and `dhcp_server_deinit` as they were, so there is still one server and the driver needs no change. No image applies the patch yet. Turning it on belongs to the mode switch (N51) and the image rows.
+[`patches/n50-ap-dhcp-server.patch`](../../patches/n50-ap-dhcp-server.patch) changes the stock netutils DHCP server, `shared/netutils/dhcpserver.c` and `.h` of the pinned MicroPython (`micropython` in `reference/tufty2350/sources.nix`). The CYW43 driver starts that server from `cyw43_cb_tcpip_init` on the AP interface when `CYW43_NETUTILS` is set, and stops it from `cyw43_cb_tcpip_deinit`. The patch edits the file in place and keeps `dhcp_server_init` and `dhcp_server_deinit` as they were, so there is still one server and the driver needs no change. Only the CTF images apply it (CTF12), with the driver's own start and stop taken out.
 
 What the patch changes:
 
