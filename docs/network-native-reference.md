@@ -49,9 +49,10 @@ The cover is in `firmware/runtime/zeniba_net_cover.c`. It holds for:
 
 The timeout is `ZNC_COVER_MS`, 12 seconds. With the radio up, the stop path
 makes at most three radio ioctls: the leave, then the signal and BSSID reads
-only when the last observation still reads the link as up. The MAC read uses
-the driver's copy and issues none. The pinned cyw43 driver bounds each ioctl
-at 2 seconds: 1 second for bus credit and 1 second for the reply. MicroPython
+only when the last observation still reads the link as up. The MAC read comes
+from the board, not the chip, and issues none. The pinned cyw43 driver bounds
+each ioctl at 2 seconds: 1 second for bus credit and 1 second for the reply.
+MicroPython
 sets `CYW43_IOCTL_TIMEOUT_US` to 1 second in `extmod/cyw43_config_common.h`,
 over the driver's own 500 ms default. So the radio part is at most 6 seconds.
 The watchdog counts at most about 16.7 seconds.

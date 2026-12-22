@@ -43,7 +43,7 @@
 // The longest a covered shutdown may take before the watchdog resets the
 // chip. With the radio up the stop path issues at most three radio ioctls:
 // the leave (SET_DISASSOC), then RSSI and BSSID only when the last
-// observation still reads UP. The MAC read takes the driver's copy and the
+// observation still reads UP. The MAC comes from cyw43_hal_get_mac() and the
 // scan reset only drops the station netif, so neither issues one. The
 // pinned cyw43-driver bounds each ioctl at 2 s: 1 s waiting for bus credit
 // in cyw43_sdpcm_send_common() and 1 s (CYW43_IOCTL_TIMEOUT_US) for the
