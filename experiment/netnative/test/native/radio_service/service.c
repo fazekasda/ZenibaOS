@@ -33,6 +33,7 @@ static int failed;
 typedef struct {
     bool station, ap, protected_ap, dhcp;
     bool scan_busy;
+    bool bad_cause;  /* the station start answers with a cause that does not exist */
     uint32_t live;   /* live transfers: the probe's traffic bit */
     bool saved;      /* a usable saved selection exists */
     uint32_t vm_epoch;
@@ -182,6 +183,9 @@ static void p_run(void *ctx, uint8_t kind, uint32_t epoch, uint8_t protected_ap,
         record_ssid(t);
         if (F.wrong_answer) {
             F.pend.kind = ZNX_RADIO_EV_SCAN_IDLE;
+        } else if (F.bad_cause) {
+            F.pend.kind = ZNX_RADIO_EV_STATION_FAILED;
+            F.pend.cause = 200;
         } else if (F.station_fault) {
             F.pend.kind = ZNX_RADIO_EV_STATION_FAILED;
             F.pend.cause = ZN_LINK_CAUSE_AUTH;
@@ -959,7 +963,8 @@ static int s_reset_replaces_wait(void) {
 /* ---- N91: station admission between the radio and Settings ------------------------ */
 
 /* A Settings station call holds the station: every entry that can start driver
- * work is refused BUSY and changes nothing, and so is the step. */
+ * work is refused BUSY and changes nothing. A step with no switch open has nothing
+ * to do, so it runs, takes no admission and starts nothing (CTF12). */
 static int s_settings_holds_entries(void) {
     start();
     CHECK(znr_adm_settings_enter());
@@ -969,10 +974,10 @@ static int s_settings_holds_entries(void) {
     CHECK(fresh == 0);
     CHECK(F.tlen == 0);             /* no driver action ran */
     CHECK(!F.station && !F.ap);
-    step_n(3, 10);                  /* the steps are refused too: no tick acts */
+    step_n(3, 10);                  /* idle steps: not refused, and no action */
     CHECK(F.tlen == 0);
     CHECK(!znr_adm_radio_active()); /* the radio holds nothing while Settings does */
-    CHECK(znr_radio_service_stats().settings_refused == 4);
+    CHECK(znr_radio_service_stats().settings_refused == 1);
     znr_adm_settings_leave();
     /* Released: the same claim and switch run. */
     claim_ok(1, 7, 0, &g);
@@ -982,6 +987,32 @@ static int s_settings_holds_entries(void) {
     expect_mode(ZN_LINK_MODE_STATION, ZN_LINK_PHASE_UP);
     CHECK(!znr_adm_radio_active());
     return finish("settings_holds_entries");
+}
+
+/* An idle step takes no admission, so no Settings call can meet it (CTF12). A step
+ * with a switch open does: here the drain wait, whose deadline must still pass. */
+static int s_idle_step_takes_no_admission(void) {
+    start();
+    uint32_t before = znr_adm_stats().radio_admitted;
+    step_n(50, 1000);
+    CHECK(znr_adm_stats().radio_admitted == before);
+    znr_grant_t g;
+    claim_ok(1, 7, 0, &g);
+    znr_target_t st;
+    target_station(&st, "zn-saved");
+    switch_ok(&g, &st);
+    before = znr_adm_stats().radio_admitted;
+    step_n(50, 1000);
+    CHECK(znr_adm_stats().radio_admitted == before);
+    F.scan_busy = true;
+    znr_target_t ho;
+    target_hotspot(&ho, "zn-hot", NULL);
+    switch_ok(&g, &ho);
+    CHECK(!znr_radio_service_quiet() && znr_adm_radio_active());
+    step_n(1, 60000);
+    CHECK(!znr_adm_radio_active());
+    F.scan_busy = false;
+    return finish("idle_step_takes_no_admission");
 }
 
 /* A switch that waits for the driver holds the station: a Settings station call is
@@ -1050,6 +1081,30 @@ static int s_drain_wait_holds_admission(void) {
     return finish("drain_wait_holds_admission");
 }
 
+/* The rules reject an answer of the driver, so no action waits and none follows. A
+ * release opened this switch, not a request. The steps must still go on, or its
+ * deadline never comes (CTF12). */
+static int s_rejected_answer_keeps_ticking(void) {
+    start();
+    F.saved = true;
+    znr_grant_t g;
+    claim_ok(1, 7, 0, &g);
+    znr_target_t ho;
+    target_hotspot(&ho, "zn-hot", NULL);
+    switch_ok(&g, &ho);
+    expect_mode(ZN_LINK_MODE_HOTSPOT, ZN_LINK_PHASE_UP);
+    F.bad_cause = true;
+    CHECK(svc()->release(NULL, &g) == ZNR_OK);
+    CHECK(znr_radio_service_stats().rejected == 1);
+    CHECK(F.last.phase == ZN_LINK_PHASE_STARTING);
+    CHECK(znr_adm_radio_active());
+    step_n(3, 60000);
+    expect_mode(ZN_LINK_MODE_OFF, ZN_LINK_PHASE_DOWN);
+    CHECK(!znr_adm_radio_active());
+    CHECK(F.reboots == 0);
+    return finish("rejected_answer_keeps_ticking");
+}
+
 typedef int (*scenario_fn)(void);
 static const struct {
     const char *name;
@@ -1083,9 +1138,11 @@ static const struct {
     {"second_switch_keeps_target", s_second_switch_keeps_target},
     {"publish_dedupe", s_publish_dedupe},
     {"settings_holds_entries", s_settings_holds_entries},
+    {"idle_step_takes_no_admission", s_idle_step_takes_no_admission},
     {"radio_transition_refuses_settings", s_radio_transition_refuses_settings},
     {"sync_switch_releases", s_sync_switch_releases},
     {"drain_wait_holds_admission", s_drain_wait_holds_admission},
+    {"rejected_answer_keeps_ticking", s_rejected_answer_keeps_ticking},
 };
 
 int main(int argc, char **argv) {

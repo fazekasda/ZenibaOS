@@ -176,6 +176,8 @@ typedef struct {
     uint32_t quiesce_incomplete; // teardowns that could not prove quiet (fail closed)
     uint32_t quiet_steps;      // service steps a teardown ran while it waited for quiet
     uint32_t quiet_timeouts;   // teardowns whose bounded wait for quiet ran out
+    uint32_t resumes;          // starts after a proven teardown
+    uint32_t resume_refused;   // resumes off core 0, without a proven teardown, or while bound
     uint32_t vm_resets;        // VM resets that reset the service and reopened admission
     uint32_t vm_reset_refused; // VM resets off core 0: nothing ran
     uint32_t vm_reset_incomplete; // VM resets that could not prove an idle mailbox (fail closed)
@@ -201,6 +203,14 @@ void znr_lifecycle_poll(void);
 // Before any board start, a quiesce returns true and runs nothing. On core 0 it then
 // wipes the pending join copy, and forgets the record when a copy was pending.
 bool znr_lifecycle_quiesce(const znr_lifecycle_owner_t *owners, size_t n, uint8_t cause);
+
+// Core 0 only. The next start of the network service in one power cycle, after a
+// quiesce that returned true: Sleep and wake, USB entry and exit, a soft reset. It
+// resets the rules, so no grant and no switch of the time before is left, then opens
+// admission and binds the table. It starts no radio. False when the last teardown
+// proved nothing, while bound, or off core 0 (nothing ran); also false, with
+// everything closed as after a failed quiesce, when the reset shows no quiet radio.
+bool znr_lifecycle_resume(void);
 
 // Core 0 only. A soft reset: drops a posted call and, when bound, resets the
 // service after it closes admission and waits for callers. True when it ran. On
