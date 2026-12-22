@@ -119,7 +119,7 @@ Pure rules, with no import from the firmware. The caller supplies the saved seas
 | `board(offset, limit)` | `(total, [[rank, nick, points], ...])`, or `"args"` |
 | `progress(sid)` | `[[id, points, done], ...]` for the selected challenges, or `"sid"` |
 
-After three wrong submissions for one player and challenge, further ones are refused with `wait` for 30 seconds. Then the count starts again from zero. It belongs to the nickname, so ending the session and joining again does not clear it. Nothing else in the game depends on time.
+After three wrong submissions for one player and challenge, further ones are refused with `wait` for 30 seconds. Then the count starts again from zero. It belongs to the nickname, so ending the session and joining again does not clear it. The game may forget a nickname without an award once 16 of them have no session, which clears its count and its spelling. Nothing else in the game depends on time.
 
 A repeated submission of a solved challenge succeeds with `new` false and adds nothing. While an award waits for the store, the same submission is refused with `busy`, so a client can only repeat it.
 
@@ -128,6 +128,7 @@ When `award` raises anything but `EIO`, nothing was written: the worker calls `f
 - The season has the award: `reload` settles it, and the next submission is `done`. `failed` is not called.
 - The season was read and lacks the award: `reload`, then `failed`.
 - The season cannot be read: neither is called. The award keeps waiting and its submissions stay refused with `busy`. The worker repeats the read every 5 seconds until it succeeds or the game stops. The next start reads the season from flash.
+- `reload` raises `ValueError("season")`: something else wrote the season, which no part of this design does. The worker ends the sessions, listeners and hotspot as `stop` does, but goes to `nostore` with the reason in `why` and stays there until the wearer stops it. It does not return to `off`, so one run of the worker never has two games.
 
 Over the badge's own network a session is bound to a random 128-bit token in a cookie, which a reconnecting browser sends again. The nickname alone never takes over a live session: `join` answers `taken`, and the wearer can end the old one. The IPC service uses session IDs, because the wearer's own screen is the only client.
 
@@ -172,7 +173,7 @@ The network address, channel and site change over USB only. Settings never chang
 
 A foreground has one request outstanding and one timer. The worker uses one operation entry for the service, one for its timer and one for the network, of the eight an instance has.
 
-`state` is `invalid` (settings, with the reason in `why`), `nostore`, `off`, `on` or `stopping`. The worker is in `nostore` until the store object has arrived and it has read the settings and the season, so a view sees that state for a moment at every start. It stays there in an image without the object and after an `EIO` or `ENODEV` from one of the two reads. `why` says which. No settings file, one over 2,048 bytes (`EINVAL`) and one that `parse` refuses are `invalid`. Without the object no ticket can be checked, so every admin verb is `denied` and the wearer stops the worker in Processes. `rev` changes with every award, session and settings change, so a view knows when to ask for more. A session ID is valid for one run of the worker. A foreground therefore gets a token from `lookup("ctf")`, sends every request to that token and not to the name, and forgets its session, seeds and invitation when it hears `MISSING` or `PEER_GONE`. A new token starts from `hello`.
+`state` is `invalid` (settings, with the reason in `why`), `nostore`, `off`, `on` or `stopping`. The worker is in `nostore` until the store object has arrived and it has read the settings and the season, so a view sees that state for a moment at every start. It stays there in an image without the object, after an `EIO` or `ENODEV` from one of the two reads, and after a [season with other rules](#gamepy) during a game. `why` says which. No settings file, one over 2,048 bytes (`EINVAL`) and one that `parse` refuses are `invalid`. Without the object no ticket can be checked, so every admin verb is `denied` and the wearer stops the worker in Processes. `rev` changes with every award, session and settings change, so a view knows when to ask for more. A session ID is valid for one run of the worker. A foreground therefore gets a token from `lookup("ctf")`, sends every request to that token and not to the name, and forgets its session, seeds and invitation when it hears `MISSING` or `PEER_GONE`. A new token starts from `hello`.
 
 `url` depends on the mode: `None` in offline mode, `http://192.168.4.1/` with the same fragment in hotspot mode and `site` in phone mode. In phone mode the puzzle address is `site` followed by `#`, the challenge, `.` and the seed, for example `https://game.example/#lease.1a2b3c4d`. The nickname is never part of it.
 
@@ -194,14 +195,14 @@ Loading itself can still overlap work on core 0 that does not take the mutex: a 
 
 ### `zeniba_ctfstore`, for the worker of the package `ctf`
 
-Each call returns a request number. When the work is done, `EV_STORE` arrives with that number, and `result(n)` returns the value or raises the error, once. At most 4 requests are outstanding, and a fifth is `OSError(EBUSY)`. Requests run in order. A request runs from start to end in one step of the shell. If the worker stops, those not yet started are dropped.
+Each call returns a request number. When the work is done, `EV_STORE` arrives with that number, and `result(n)` returns the value or raises the error, once. At most 4 requests are outstanding, and a fifth is `OSError(EBUSY)`. Requests run in order. A request runs from start to end in one step of the shell. A `MemoryError`, or an `OSError` without an errno, from any of these calls means that memory ran out and says nothing about the request: a call that makes a request has then queued nothing, and `result(n)` still has the result. The worker calls again later. It treats neither as a refused write. If the worker stops, those not yet started are dropped.
 
 | Call | Result |
 | --- | --- |
-| `settings()` | `(raw, token)`: the bytes of `/system/apps/ctf/settings.json`. Without that file, those of `settings.new` beside it, if a cut save left it there and it is a whole JSON object. Otherwise `raw` is `None`. A file over 2,048 bytes is `OSError(EINVAL)`, one that cannot be read `OSError(EIO)`. |
-| `page(name)` | The bytes of the file `name` in `/system/apps/ctf/www/`, at most 64 KiB, or `None`. `name` is one plain file name. |
+| `settings()` | `(raw, token)`: the bytes of `/system/apps/ctf/settings.json`. Without that file, those of `settings.new` beside it, if a cut save left it there and it is a whole JSON object. Otherwise `raw` is `None`. A file over 2,048 bytes is `OSError(EINVAL)`, one that cannot be read `OSError(EIO)`. `OSError(ENODEV)` while the public volume is not mounted. |
+| `page(name)` | The bytes of the file `name` in `/system/apps/ctf/www/`, at most 64 KiB, or `None`. `name` is one plain file name. A larger file is `OSError(EINVAL)`, one that cannot be read `OSError(EIO)`. `OSError(ENODEV)` while the public volume is not mounted. |
 | `save_settings(raw, token)` | Replaces the file and returns a new token. `OSError(ESTALE)` if the file is not the one the token names. At most 2,048 bytes of UTF-8 JSON with an object at the top. |
-| `season(name)` | `{"rules": [[id, points], ...] or None, "players": [[nick, [id, ...]], ...]}` |
+| `season(name)` | `{"rules": [[id, points], ...] or None, "players": [[nick, [id, ...]], ...]}`. A record that is damaged, oversized or cannot be read is `OSError(EIO)`. `OSError(ENODEV)` while the private volume is not mounted. |
 | `award(name, rules, nick, id)` | `True` for a new award. `False`, with nothing written, if this season, nickname key and challenge have one. The first award of a season stores its rules in the same commit. `ValueError` if they differ later. |
 | `reset_season(name)` | Deletes that season's awards and rules |
 | `mail_append(note, contact, sub)` | `True` when stored, `False` if this submission is stored already |
@@ -220,7 +221,7 @@ Replacing a flash sector is an erase and then a program. What a power cut leaves
 | Inside the replacement of a sector with file data | The old document. Only `settings.new` is ever written, and `settings.json` is still there. |
 | Inside the replacement of a directory or allocation sector, also after its erase and before its program | No promise. The public volume may be damaged, as by any FAT write in V1. |
 
-In the last case the boot offers V1's recovery if it finds the volume corrupt, and the wearer copies the package and the settings over USB again. If the volume still mounts, a missing or broken file is reported as `invalid` and no game starts. The scores and messages are on the other volume and are not affected.
+In the last case the boot offers V1's recovery if it finds the volume corrupt, and the wearer copies the package and the settings over USB again. If the volume still mounts and the package itself is intact, a missing or broken settings file is reported as `invalid` and no game starts. A cut in the directory sector of the folder `ctf` can take `worker.py` with it on a volume that still mounts. The launcher then marks the package as invalid, V1 offers no recovery for it, and the wearer copies the package over USB again. The scores and messages are on the other volume and are not affected.
 
 `sub` is a submission ID of 16 hex digits that the page draws for each message, unrelated to any game session. The mailbox stores it with the message and remembers the last 16 after their messages are deleted. A known ID is answered before the limits are checked, so a visitor who repeats a delivered message hears that it was delivered, even when the mailbox is full or paused by then.
 

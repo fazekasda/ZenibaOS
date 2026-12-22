@@ -1,0 +1,92 @@
+--- a/firmware/runtime/zeniba_net_service.c
++++ b/firmware/runtime/zeniba_net_service.c
+@@ -70,6 +70,8 @@
+ #include "zeniba_net_service.h"
+ #include "zeniba_supervisor.h"
+ #include "zeniba_wifi_native.h"
++#include "znet_http_lwip.h"
++#include "znet_http_server.h"
+ 
+ #ifndef ZNS_COUNTRY
+ #define ZNS_COUNTRY ((uint32_t)'X' | ((uint32_t)'X' << 8)) // worldwide, revision 0
+@@ -339,6 +341,12 @@
+         new_interface_epoch(S.link.interface_epoch);
+     }
+     znx_station_fill(&snap);
++    // The HTTP listeners follow the link: its epoch, and its address or none.
++    uint32_t address = 0;
++    if ((snap.valid & ZN_LINK_HAS_ADDRESS) != 0) {
++        memcpy(&address, snap.address, 4);
++    }
++    znhl_interface(S.epoch, address);
+     publish(&snap, S.link.sequence);
+ }
+ 
+@@ -593,12 +601,14 @@
+ 
+ static uint32_t tx_sent(void *ctx, uint16_t index, struct tcp_pcb *pcb, uint16_t len) {
+     (void)ctx;
+-    return index >= 1 && index <= ZNS_SLOTS ? zn_tcp_tx_sent(&S.tx[index - 1u], pcb, len) : 0;
++    return index >= 1 && index <= ZNS_SLOTS ? zn_tcp_tx_sent(&S.tx[index - 1u], pcb, len) :
++        znhl_tx_sent(index, pcb, len);
+ }
+ 
+ static uint32_t tx_poll(void *ctx, uint16_t index, struct tcp_pcb *pcb) {
+     (void)ctx;
+-    return index >= 1 && index <= ZNS_SLOTS ? zn_tcp_tx_poll(&S.tx[index - 1u], pcb) : 0;
++    return index >= 1 && index <= ZNS_SLOTS ? zn_tcp_tx_poll(&S.tx[index - 1u], pcb) :
++        znhl_tx_poll(index, pcb);
+ }
+ 
+ static void signal_none(void *ctx, uint16_t index, uint32_t generation, uint32_t flags) {
+@@ -979,6 +989,8 @@
+     zn_scansvc_init(&scan_rules, &scan_port);
+     znx_xfer_reset();
+     znlg_bind(&legacy_service, NULL);
++    const znhl_port_t http = {&S.rx, &S.cl, make_identity};
++    znhl_start(&http);
+     znh_service_started();
+     zwn_attach(&settings_service);
+     S.running = true;
+@@ -986,7 +998,8 @@
+     return true;
+ }
+ 
+-// Order: transfers, time query, scan, link, the handover, the bindings.
++// Order: transfers, HTTP servers, time query, scan, link, the handover, the
++// bindings. The servers end while the link is up, so their peers see it.
+ // Every caller holds the watchdog cover (zeniba_net_cover.h); each step is
+ // recorded, so a hang reboots the badge and names the step it stopped in.
+ static void stop_service(void) {
+@@ -1000,6 +1013,7 @@
+     znlg_shutdown();
+     znc_step(ZNC_STEP_TRANSFERS);
+     znx_xfer_shutdown();
++    znhl_stop(mp_hal_ticks_ms());
+     znc_step(ZNC_STEP_TIME);
+     zn_time_shutdown(&S.tm);
+     znc_step(ZNC_STEP_SCAN);
+@@ -1044,6 +1058,7 @@
+     zn_tcp_close_poll(&S.cl, now);
+     CYW43_THREAD_EXIT
+     znx_xfer_poll(link, now);
++    znhl_step(now);
+     znh_step();
+ }
+ 
+@@ -1098,6 +1113,7 @@
+     zwn_depth = 0;
+     znlg_reset();
+     znh_reset();
++    znht_reset();
+     zwn_init(&settings_rules);
+ }
+ 
+@@ -1162,6 +1178,7 @@
+ static mp_obj_t sv_instance_stopped(mp_obj_t self, mp_obj_t slot, mp_obj_t generation) {
+     (void)self;
+     znlg_owner_stopped((uint8_t)mp_obj_get_int(slot), (uint32_t)mp_obj_get_int(generation));
++    znht_owner_stopped((uint8_t)mp_obj_get_int(slot), (uint32_t)mp_obj_get_int(generation));
+     return mp_const_none;
+ }
+ static MP_DEFINE_CONST_FUN_OBJ_3(sv_instance_stopped_obj, sv_instance_stopped);

@@ -155,6 +155,16 @@
               reference
               ;
           };
+          # Task CTF05. The V1 candidate plus the CTF's settings and score
+          # store. The candidate itself is unchanged.
+          ctf = import ./experiment/ctf {
+            inherit
+              pkgs
+              launcher
+              candidate
+              reference
+              ;
+          };
           # Task N03. The V1 candidate renamed for the native networking
           # experiment: the image, its audit, the image ABI check, the crate
           # check (N04c) and the host tests (N05). No netnative code is
@@ -190,6 +200,7 @@
             setup
             refapps
             candidate
+            ctf
             netnative
             ;
           shell = pkgs.mkShellNoCC {
@@ -236,12 +247,17 @@
         tufty2350-u03-settings = project.${system}.setup.image;
         tufty2350-u04-refapps = project.${system}.refapps.image;
         tufty2350-v1-candidate = project.${system}.candidate.image;
+        # Task CTF05. The V1 candidate plus the CTF's store.
+        tufty2350-ctf-badge = project.${system}.ctf.image;
         # Task N03. The V1 candidate under the netnative name; the default
         # package and the V1 image are unchanged.
         tufty2350-netnative = project.${system}.netnative.image;
         # Task N81. The native image with every feature enabled together; the
         # N45 image above and the V1 candidate are unchanged.
         tufty2350-netnative-full = project.${system}.netnative.fullImage;
+        # Task CTF11. The native image with the HTTP server and its lwIP
+        # transport only. Experimental; no radio binding and never the default.
+        tufty2350-ctf = project.${system}.netnative.ctfImage;
         # TEST ONLY. The native image with a network shutdown that never
         # returns, for the bench run of the watchdog cover. Nothing depends
         # on it; never a release image.
@@ -291,6 +307,7 @@
             setup
             refapps
             candidate
+            ctf
             netnative
             ;
           unixPorts = import ./experiment/unix-ports.nix { inherit pkgs reference; };
@@ -361,6 +378,9 @@
           ctf-page-tests = import ./tests/ctf/page.nix { inherit pkgs; };
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
+          # Task CTF05. The CTF's settings and score store, and its image.
+          ctf-store-tests = ctf.hostTests;
+          tufty2350-ctf-badge = ctf.check;
           # Task N03. The renamed netnative image audit and the image ABI
           # check. The image audit is named tufty2350* so CI routes it with
           # the other image audits; the ABI check is a host check.
@@ -368,6 +388,10 @@
           # Task N81. The full-feature image audit: its unit tests, the full checks
           # and two real-artifact mutants (N45 in its place, 1 KiB more WS SRAM).
           tufty2350-netnative-full = netnative.fullCheck;
+          # Task CTF11. The HTTP subset image: identity, linked and absent
+          # symbols, pinned flash and SRAM figures, the reserve verdict and
+          # three mutants.
+          tufty2350-ctf = netnative.ctfCheck;
           netnative-abi = netnative.abiCheck;
           # Task N04c. The net_native crate and the C/Rust ABI layout.
           netnative-crate = netnative.crateCheck;
@@ -497,6 +521,9 @@
           # Minutely's verified TLS download while the foreground changes;
           # mutants disabling polling or handover in step() must fail.
           netnative-service-workflow = netnative.serviceWorkflowTests;
+          # Task CTF11. The CTF image's network service, HTTP server and lwIP
+          # transport with real TCP clients on the unix port, and mutants.
+          netnative-http-transport-tests = netnative.httpTransportTests;
           # Task N46. The native path compared with the V1 legacy and system
           # traces, Settings mutants, time beside a transfer, two transfers
           # and TLS fail-closed cases; undocumented differences fail.

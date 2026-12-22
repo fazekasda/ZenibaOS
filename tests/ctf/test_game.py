@@ -241,6 +241,65 @@ def test_idle_nicknames_are_bounded():
     assert name == "Waiter" and solve(g, b, "route") == ("err", "busy")
 
 
+def test_what_is_forgotten():
+    g = new()
+    a = g.join("Ada")[0]
+    for n in range(3):
+        miss(g, a, "lease")
+    g.end(a)
+    for n in range(15):
+        g.end(g.join("p%d" % n)[0])
+    assert len(g._players) == 16
+    a, name, total = g.join("ADA")
+    assert name == "Ada" and solve(g, a, "lease") == ("wait", WAIT)
+    g.end(a)
+    # One new nickname more, and all of them go. One that is refused does not count.
+    b, c = g.join("p0")[0], g.join("p1")[0]
+    g._players["p15"] = game.Player("p15")
+    g._players["p16"] = game.Player("p16")
+    assert g.join("p17") == "full" and len(g._players) == 18
+    del g._players["p15"], g._players["p16"]
+    g.end(b), g.end(c)
+    g.end(g.join("p15")[0])
+    assert list(g._players) == ["p15"]
+    a, name, total = g.join("ADA")
+    assert name == "ADA" and miss(g, a, "lease") == ("wrong",)
+
+
+def test_a_call_that_failed():
+    # A name that is gone and a class that raises stand for memory that runs
+    # out while the reply or the session is made.
+    def fails(fn, *args):
+        try:
+            fn(*args)
+        except (AttributeError, KeyError, MemoryError):
+            return True
+
+    def boom(player):
+        raise MemoryError
+
+    g = new()
+    g.end(g.join("Ada")[0])
+    p, session = g._players["ada"], game.Session
+    del p.name
+    assert fails(g.join, "Ada")
+    p.name = "Ada"
+    game.Session = boom
+    try:
+        assert fails(g.join, "Ada") and fails(g.join, "Bob")
+    finally:
+        game.Session = session
+    assert g.join("Ada") == (2, "Ada", 0) and g.join("Bob") == (3, "Bob", 0)
+    g.seed(2, "lease")
+    del p.name
+    assert fails(solve, g, 2, "lease")
+    p.name = "Ada"
+    assert solve(g, 2, "lease") == ("award", "Ada", "lease")
+    # An award that is not in the rules, which the store never returns.
+    assert fails(g.reload, {"rules": rules(), "players": [["Eve", ["bogus"]]]})
+    assert g.board(0, 9) == (0, [])
+
+
 # ---- submissions ----
 
 
@@ -252,6 +311,9 @@ def test_seeds():
     assert seeds == [g.seed(sid, id) for sid in (a, b) for id in IDS]
     g.end(a)
     assert g.seed(b, "lease") == seeds[6]
+    # 32 bits, whatever the caller draws.
+    g = game.Game(config(), FRESH, lambda: 5 << 32 | 7)
+    assert g.seed(g.join("Ada")[0], "lease") == 7
     # Only on first use.
     calls = []
     g = game.Game(config(), FRESH, lambda: calls.append(1) or 0)
@@ -283,6 +345,29 @@ def test_every_way_to_solve():
     a = g.join("Ada")[0]
     answer = tuple(right("lease", g.seed(a, "lease"), "pick"))
     assert g.submit(a, "lease", "pick", answer, 0) == ("award", "Ada", "lease")
+
+
+def test_almost_right():
+    for id in PHONE:
+        g = new()
+        a = g.join("Ada")[0]
+        code, answer = [right(id, g.seed(a, id), kind) for kind in ("code", "pick")]
+        almost = [("code", v) for v in (code + "U", code + " ", " " + code, code + "\n", code.lower(), code[:-1], code[1:])]
+        almost += [("pick", v) for v in (answer[:-1], answer[1:], answer + [0], [0] + answer, answer + answer, answer[:1])]
+        for n, (kind, value) in enumerate(almost):
+            assert g.submit(a, id, kind, value, n * WAIT) == ("wrong",), (id, kind, value)
+
+
+def test_order_of_errors():
+    g = new(ids=("lease",))
+    a = g.join("Ada")[0]
+    assert g.seed(99, "zones") == "sid" and g.submit(99, "zones", None, None, 0) == ("err", "sid")
+    assert g.submit(a, "zones", None, None, 0) == ("err", "off")
+    assert solve(g, a, "lease")[0] == "award"
+    assert g.submit(a, "lease", "code", None, 0) == ("err", "args")  # and not "busy"
+    g.committed("Ada", "lease")
+    assert g.submit(a, "lease", "code", None, 0) == ("err", "args")
+    assert g.submit(a, "lease", "code", "", 0) == ("done",)
 
 
 def test_agrees_with_rounds():

@@ -64,6 +64,10 @@ SET10's System page, measured on `v1/SET10-system` from `main` at `10ef699` (the
 
 `GROWTH_MAX` is relative to U01, so it cannot see U01 itself growing. `FREE_MIN` is an absolute floor on the partition. With U01 as measured, a candidate at the full 98,304 B of growth would use 1,690,644 B and leave 406,508 B free, which passes the 393,216 B floor. The floor therefore fails first only if U01 also grows by more than 13,292 B. Either check failing means the budget needs a new decision. Do not raise a limit to make a page fit without one.
 
+## The CTF badge image
+
+`tufty2350-ctf-badge` has the floor only: its [audit](../experiment/ctf/audit.py) fails below 393,216 B free and reports the growth over U01 without a limit. The maintainer decided this on 22 December 2026, because the growth limit is a tripwire for V1's frozen Python and V1 already uses 88,660 B of the 98,304 B. V1 and every other image keep their limits.
+
 ## Tests
 
 `nix build .#checks.x86_64-linux.size-budget-tests` runs [`experiment/candidate/test/size_budget.py`](../experiment/candidate/test/size_budget.py) against both audits. It checks both limits at the boundary: 98,304 B growth and 393,216 B free pass, 98,305 B growth or 393,215 B free fail, each failing only its own check and naming the measured value and the limit. Growth of 0 or less fails. It also checks that `main()` passes every `size_budget()` result to `expect()` and that no other check reads the limits.
