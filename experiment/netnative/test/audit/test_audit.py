@@ -347,6 +347,20 @@ def full_tests(m, tmp):
 
 
 def ctf_tests(m):
+    """All CTF tests with the pins of the audit, then with a reserve that is
+    met to the byte and with one that is missed by a stated number. A change
+    that states a shortfall must not have to touch these tests."""
+    pins, stated = m.CTF_PINS, m.CTF_SHORT
+    ctf_tests_once(m)
+    for short in (0, 1, 9912):
+        free = m.FREE_MIN_NETNATIVE - short
+        m.CTF_PINS = dict(pins, free=free, firmware_use=2048 * 1024 - free)
+        m.CTF_SHORT = short
+        ctf_tests_once(m)
+    m.CTF_PINS, m.CTF_SHORT = pins, stated
+
+
+def ctf_tests_once(m):
     """CTF11: the CTF image checks on their pure inputs. The real image is
     audited by the tufty2350-ctf check."""
     import types
@@ -397,12 +411,18 @@ def ctf_tests(m):
               "ctf_table_checks fails when the table is %s (mutant)" % what)
 
     pins = dict(m.CTF_PINS)
-    check(not failing(m.ctf_pin_checks(pins)), "ctf_pin_checks passes the pinned measurements")
+    check(not failing(m.ctf_pin_checks(pins)),
+          "ctf_pin_checks passes the pinned measurements with %d bytes stated short" % m.CTF_SHORT)
     for name in pins:
         for step in (1, -1):
-            check(failing(m.ctf_pin_checks(dict(pins, **{name: pins[name] + step})))
-                  == ["ctf: %s is the pinned measurement" % name],
-                  "ctf_pin_checks fails when %s moves by %+d (mutant)" % (name, step))
+            moved = dict(pins, **{name: pins[name] + step})
+            want = ["ctf: %s is the pinned measurement" % name]
+            # At the reserve or below it, other free bytes are another shortfall.
+            if max(0, m.FREE_MIN_NETNATIVE - moved["free"]) != m.CTF_SHORT:
+                want.append(m.CTF_RESERVE_LABEL)
+            check(failing(m.ctf_pin_checks(moved)) == want,
+                  "ctf_pin_checks fails when %s moves by %+d, with %d stated short (mutant)"
+                  % (name, step, m.CTF_SHORT))
     check(pins["firmware_use"] + pins["free"] == 2048 * 1024,
           "the pinned CTF figures agree with the partition")
     # The verdict comes from the free bytes. Only an exact shortfall that is
@@ -414,7 +434,7 @@ def ctf_tests(m):
         m.CTF_SHORT = short
         got = [l for l in failing(m.ctf_pin_checks(dict(pins, free=m.FREE_MIN_NETNATIVE + free)))
                if l != pinned]
-        check((not got) == passes and all("320 KiB reserve" in l for l in got),
+        check(got == ([] if passes else [m.CTF_RESERVE_LABEL]),
               "ctf_pin_checks with %+d bytes to the reserve and %d stated: %s"
               % (free, short, "passes" if passes else "fails (mutant)"))
     m.CTF_SHORT = stated

@@ -1590,6 +1590,9 @@ CTF_PINS = {
 # out the verdict from the image. A change that takes the image below the reserve
 # fails until it states here by how many bytes, and in docs/ctf-flash.md why.
 CTF_SHORT = 0
+# The same words with and without a stated shortfall: the check in default.nix
+# looks for them.
+CTF_RESERVE_LABEL = "ctf: the image keeps the 320 KiB reserve, less the stated shortfall"
 # The frozen modules of the N45 image that this one leaves out (CTF20), because
 # nothing in it reaches them. ctf/frozen.py checks that on the sources.
 CTF_UNFROZEN = (
@@ -1668,9 +1671,7 @@ def ctf_pin_checks(measured):
         out.append((got == value, f"ctf: {name} is the pinned measurement",
                     f"measured {got}, pinned {value}"))
     short = max(0, FREE_MIN_NETNATIVE - measured["free"])
-    out.append((short == CTF_SHORT,
-                "ctf: the image keeps the 320 KiB reserve" if CTF_SHORT == 0 else
-                f"ctf: the image is short of the 320 KiB reserve by the stated {CTF_SHORT} bytes",
+    out.append((short == CTF_SHORT, CTF_RESERVE_LABEL,
                 f"{ctf_verdict(measured)}, stated shortfall {CTF_SHORT}"))
     return out
 

@@ -1182,7 +1182,7 @@ CMAKE
           "no WebSocket symbol is linked" "no mDNS symbol is linked" \
           "no portal symbol is linked" "no discovery symbol is linked" \
           "no frozen module that was left out is back" "the HTTP session table is in .bss" \
-          "the image keeps the 320 KiB reserve"
+          "the image keeps the 320 KiB reserve, less the stated shortfall"
         ! grep -qF 'FAIL  ctf: HTTP server reply is linked' out-full.txt
         mutant map "http_static is the pinned measurement"
         test "$(grep -c '^FAIL' out-map.txt)" -eq 1
@@ -1642,9 +1642,12 @@ PYDUP
       test "$(grep -c ': ok$' test-log)" -eq 6
       cat test-log
     '';
+    # Without the order of the tests, the times and the build messages, so that
+    # a rebuild gives the same file.
     installPhase = ''
       mkdir "$out"
-      cp test-log "$out/"
+      grep '^test .* ok$' test-log | sort > "$out/test-log"
+      sed -n 's/; finished in .*//; /^test result: /p; /^host_/p' test-log >> "$out/test-log"
     '';
   });
 

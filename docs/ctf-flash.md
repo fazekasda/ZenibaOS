@@ -102,7 +102,9 @@ One difference remains. **At the USB console** of this image, `import requests`,
   way round
 
 The unit tests of the audit and six planted defects for `frozen.py` show that
-each of these rules fails when it should.
+each of these rules fails when it should. The CTF tests also run with a stated
+shortfall, and a throwaway image with 170,000 bytes of padding passed the whole
+check once its shortfall of 9,920 bytes was stated.
 
 `nix build -L .#checks.x86_64-linux.netnative-ctf-rust-tests` builds the crate
 with this image's patch and settings. It runs the crate's 707 tests and the six
@@ -137,7 +139,7 @@ frames above it, and the C callbacks below it, are not counted.
 
 | Call | CTF11 build | This build |
 | --- | --- | --- |
-| `znx_http_server_reset` | 22,360 B | 8 B |
+| `znx_http_server_reset` (frame of 22,264 B and the memory copy) | 22,360 B | 8 B |
 | `znx_wifi_join_network` | 11,200 B | 9,152 B |
 | `znx_wifi_forget_network` | 11,064 B | 9,824 B |
 | `znx_wifi_forget_all` | 11,048 B | 9,832 B |
@@ -149,17 +151,40 @@ frames above it, and the C callbacks below it, are not counted.
 
 Two findings:
 
-1. The CTF11 build put a whole session table on the stack in every HTTP server
-   reset. That is more than core 0 has. The patch now frees the slots in place,
-   so no build setting can bring the copy back.
-2. The Wi-Fi calls of Settings leave little of the 12 KiB, also in
-   `tufty2350-netnative`, whose Rust code is built as CTF11 was. This build needs
-   about 1,200 bytes less at the deepest point. V1 badge runs without the
-   native network used up to 4,864 bytes of this stack in total, so the sum may
-   exceed 12 KiB. Below the stack is the SRAM range for the fallback heap. It is
-   unused on a badge with PSRAM, so an overflow would go unnoticed there and
-   damage the heap on a badge that starts without PSRAM. This needs a
-   measurement and is not solved here.
+1. The CTF11 build put a whole session table (22,264 bytes) on the stack in every
+   HTTP server reset. That is more than core 0 has. The patch now frees the slots
+   in place, so no build setting can bring the copy back.
+2. **Forgetting a saved network in Settings overflows the stack of core 0,** by
+   the static count, in this image and in `tufty2350-netnative`. This change does
+   not fix it. Task [CTF21](ctf-interfaces.md#tasks) does, for this image.
+
+The count for the second finding:
+
+| Part | `tufty2350-netnative` | This image |
+| --- | --- | --- |
+| Port startup | 216 B | 216 B |
+| Nine Python frames, at least 208 B each | 1,872 B | 1,872 B |
+| C binding of `zeniba_wifi` | 624 B | 624 B |
+| Rust | 11,056 B | 9,816 B |
+| Sum, at least | 13,768 B | 12,528 B |
+| Core 0 stack | 12,288 B | 12,288 B |
+
+Interrupts use the same stack. The radio's poll (`cyw43_poll_func`) can add 1,320
+to 1,408 bytes.
+
+Nothing reports the overflow:
+
+- Core 0 has no stack limit register set, so the processor does not fault.
+- MicroPython checks its recursion limit when it enters Python code, not inside C
+  or Rust.
+- Below the stack is the SRAM range of the fallback heap. With PSRAM that range is
+  unused and the overflow does no harm. Without PSRAM it holds the end of the
+  Python heap, and the overflow overwrites objects there.
+- `stack_peak` in `_zeniba.stats()` cannot show more than 12,288. That value means
+  that the stack overflowed.
+
+No V1 image has this path. V1's Wi-Fi settings are Python code. V1 badge runs used
+up to 4,864 bytes of this stack.
 
 ### Open bench runs
 
@@ -168,7 +193,7 @@ None of these has run:
 - Boot, launcher, Clock and Minutely with this image, and the stack watermarks of
   both cores.
 - Join, save, forget one and forget all networks in Settings, then the core 0
-  watermark. `_zeniba.stats()` reports it as `stack_peak`.
+  watermark, `stack_peak`. 12,288 means overflow.
 - Worker start times against `WORKER_START_MS`.
 - Soft reset, Sleep and USB entry during a transfer, with the watchdog cover
   armed.
