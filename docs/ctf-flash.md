@@ -1,0 +1,229 @@
+# Flash of the CTF image (CTF20)
+
+This page says what the image `tufty2350-ctf` leaves out or builds differently
+to stay above its flash reserve, how that is checked, and what else could go.
+The image is described in [ctf-network.md](ctf-network.md). Nothing here was
+measured on a badge.
+
+## Rule
+
+The reserve is 327,680 bytes (320 KiB) free in the 2 MiB firmware partition. It
+did not change.
+
+From this change on, every change to this image either keeps it above the
+reserve or says by how much it is short. The audit computes the free space from
+the linked image and compares it with `CTF_SHORT` in
+`experiment/netnative/audit.py`, which is 0. An image below the reserve fails
+until `CTF_SHORT` states the exact shortfall. An image above the reserve fails
+if `CTF_SHORT` still states one. A shortfall needs the maintainer's agreement.
+
+## Result
+
+| Step | Firmware use | Free | Distance to the reserve |
+| --- | --- | --- | --- |
+| CTF11 image | 1,824,612 B | 272,540 B | -55,140 B |
+| Session table in `.bss`, Rust library with `opt-level = "s"` | 1,751,588 B | 345,564 B | +17,884 B |
+| 48 frozen Python modules left out | 1,621,884 B | 475,268 B | +147,588 B |
+| Rust library as one unit with link-time optimization (this image) | 1,609,376 B | 487,776 B | +160,096 B |
+
+Saved in total: 215,236 bytes.
+
+What later tasks add, from a throwaway local link of this image:
+
+| Build | Free | Distance to the reserve |
+| --- | --- | --- |
+| This image | 487,776 B | +160,096 B |
+| With the radio parts of CTF12 | 466,368 B | +138,688 B |
+| With the radio parts and the CTF store (`zeniba_ctfstore`) | 459,500 B | +131,820 B |
+| With both and the mailbox at its limit of 15,788 B (arithmetic, no link) | 443,712 B | +116,032 B |
+
+The radio link has the parts named in the
+[radio estimate](ctf-network.md#radio-estimate). They take 21,408 bytes here
+against 24,472 before, because the Rust part is smaller too. The open items of
+CTF12 will add to that. Pages and services of CTF08, CTF14 and CTF19 are not in
+the estimate.
+
+## What changed
+
+### Rust library
+
+Three settings and one patch apply to this image's library only
+(`ctfRustProfile` and `ctfRuntimeLib` in `experiment/netnative/default.nix`):
+
+- `opt-level = "s"`, `codegen-units = 1` and `lto = "fat"`. The other images
+  keep the profile in `firmware/Cargo.toml`.
+- `patches/ctf20-session-zero.patch`. A free slot of the HTTP session table is
+  now all zeros, so the 22,264-byte table is in `.bss` and flash has no copy of
+  it. A reset frees the slots in place.
+
+`opt-level = "z"` in place of `"s"` makes the library 3,844 bytes smaller. It
+needs more stack in the Wi-Fi calls (11,280 bytes against 9,832), so it is not
+used.
+
+### Frozen Python
+
+The image freezes the shell and what it imports, and nothing else. Left out:
+
+| Group | Modules |
+| --- | --- |
+| Vendor launcher library and helpers | `badgeware` (with its parts), `board`, `easing`, `fetch`, `lsm6ds3`, `pimoroni`, `qwstpad`, `screenshot`, `secrets`, `wifi`, `hardware_test` |
+| `micropython-lib` | `requests`, `mip`, `ntptime`, `webrepl`, `ssl`, `urllib.urequest`, `umqtt.simple`, `aioble`, `datetime` |
+| `extmod/asyncio` | `asyncio` |
+| Bench experiments | `zeniba_experiment`, `zeniba_p05`, `zeniba_p08_apps`, `zeniba_p08_trace` |
+
+`CTF_UNFROZEN` in the audit lists all 48 files.
+
+Why this is safe:
+
+- An app never sees a frozen module. The
+  [author guide](author-guide.md#imports-and-files) promises that, and the
+  loader enforces it. No V1 app can have used one of these.
+- `experiment/netnative/ctf/frozen.py` follows every import from the boot files
+  and the shell through the frozen sources of the built image. It fails if an
+  import cannot be resolved, or if a frozen module is never reached. It also
+  fails on a computed import, `exec`, `eval` or `compile` that it does not know.
+- No C source of the image imports one of the names.
+- `badgeware` could not run before either. It imports the vendor's `st7789`
+  module, which no ZenibaOS image has.
+
+One difference remains. **At the USB console** of this image, `import requests`,
+`mip`, `asyncio`, `aioble` and the others now raise `ImportError`. `rp2` and
+`_msc` stay.
+
+## Checks
+
+`nix build -L .#checks.x86_64-linux.tufty2350-ctf` fails when:
+
+- a frozen module that was left out is back, or one is frozen that nothing
+  reaches
+- the Rust session table is not in `.bss`
+- a pinned figure moved
+- the image is below the reserve and `CTF_SHORT` does not say so, or the other
+  way round
+
+The unit tests of the audit and six planted defects for `frozen.py` show that
+each of these rules fails when it should.
+
+`nix build -L .#checks.x86_64-linux.netnative-ctf-rust-tests` builds the crate
+with this image's patch and settings. It runs the crate's 707 tests and the six
+C host tests of the supervisor, relay, safepoint, heap sampling, operation table
+and IPC table. `netnative-http-transport-tests` uses the same settings.
+
+Every other host check that builds Rust code also ran once with these settings,
+in a throwaway copy, and passed. Among them are the service workflow with TLS,
+the V1 parity replay, the transfer, scan and restart tests, and the launcher
+tests. They are not part of CI in that form.
+
+## What depends on the optimization level
+
+The library also holds the supervisor. These are the places where speed or stack
+use matters:
+
+| Assumption | Depends on the Rust build | Finding |
+| --- | --- | --- |
+| Watchdog cover of the network shutdown, 12 s | Hardly | The bound is three radio commands of 2 s each in C. Rust adds table work. |
+| `REBOOT_DELAY_MS`, 100 ms | No | C code only |
+| `WORKER_START_MS`, 1,000 ms | Slightly | The time goes into reading and compiling the worker in C. The supervisor calls on the way grew from 114 and 375 instructions to 438 and 664 (`spawn_worker`, `acknowledge`; static count over all branches). |
+| Sections with interrupts off | No | The runtime's lock protects the C mailbox and operation table. No supervisor call runs inside it. |
+| Rust's spin locks (`firmware/src/net/ffi/sync.rs`) | Slightly | They do not mask interrupts. The other core waits longer if a call takes longer. |
+| HTTP request parsing and copying | Yes | Runs on core 0 in the shell's step. Throughput and frame time need the bench. |
+| Stack depth | Yes | See below |
+
+### Stack
+
+Core 0 has 12 KiB of stack. Core 1 has 16 KiB. The table has the deepest path
+through the Rust code of each call, from the disassembly. The C and Python
+frames above it, and the C callbacks below it, are not counted.
+
+| Call | CTF11 build | This build |
+| --- | --- | --- |
+| `znx_http_server_reset` | 22,360 B | 8 B |
+| `znx_wifi_join_network` | 11,200 B | 9,152 B |
+| `znx_wifi_forget_network` | 11,064 B | 9,824 B |
+| `znx_wifi_forget_all` | 11,048 B | 9,832 B |
+| `znx_wifi_poll` | 10,208 B | 9,064 B |
+| `znx_wifi_reset` | 56 B | 6,832 B |
+| `znx_http_server_open` | 112 B | 3,496 B |
+| `zeniba_sv_launch_foreground` | 104 B | 400 B |
+| `zeniba_sv_acknowledge` | 112 B | 392 B |
+
+Two findings:
+
+1. The CTF11 build put a whole session table on the stack in every HTTP server
+   reset. That is more than core 0 has. The patch now frees the slots in place,
+   so no build setting can bring the copy back.
+2. The Wi-Fi calls of Settings leave little of the 12 KiB, also in
+   `tufty2350-netnative`, whose Rust code is built as CTF11 was. This build needs
+   about 1,200 bytes less at the deepest point. V1 badge runs without the
+   native network used up to 4,864 bytes of this stack in total, so the sum may
+   exceed 12 KiB. Below the stack is the SRAM range for the fallback heap. It is
+   unused on a badge with PSRAM, so an overflow would go unnoticed there and
+   damage the heap on a badge that starts without PSRAM. This needs a
+   measurement and is not solved here.
+
+### Open bench runs
+
+None of these has run:
+
+- Boot, launcher, Clock and Minutely with this image, and the stack watermarks of
+  both cores.
+- Join, save, forget one and forget all networks in Settings, then the core 0
+  watermark. `_zeniba.stats()` reports it as `stack_peak`.
+- Worker start times against `WORKER_START_MS`.
+- Soft reset, Sleep and USB entry during a transfer, with the watchdog cover
+  armed.
+- Frame time and HTTP throughput with two clients.
+
+## When the trust anchor is read
+
+The native image does not read `/system/ca.der` at boot or at wake. The network
+service reads it on core 0, inside its step, when a transfer starts TLS after
+its TCP connection is up (`zns_tls_start()` in
+`firmware/runtime/zeniba_net_service.c`). It reads again:
+
+- at the first TLS start after the service was shut down, so after Sleep, a USB
+  session or a soft reset
+- at the first TLS start after the public volume was unmounted or mounted again
+- at every TLS start while no usable anchor is loaded, for example because the
+  file is missing
+
+Only a transfer starts TLS. Setting the clock over the network does not. Only the
+worker gets `zeniba_net`, there is one worker slot, and stopping a worker ends
+its transfers. So no such read can happen while the CTF worker loads or runs,
+unless the CTF worker itself starts an HTTPS transfer. System code that starts a
+transfer of its own would change this and must be checked again.
+
+The load still works with the size build. `netnative-service-host-tests` and
+`netnative-service-workflow` read a test anchor from a mounted volume and verify
+a server with it. `netnative-parity` covers a wrong name and an untrusted
+certificate. No test measures the moment of the read. The order above follows
+from the source.
+
+## Further options
+
+The image does not need these today. Each saving is a local link of this image
+with only that part removed. Any of them is a maintainer decision, because an app
+or the console can import what goes. The author guide names only `_zeniba`,
+`_zeniba_board` and `zeniba_ipc` as built-ins for apps, but the loader does not
+stop an app from importing the others.
+
+| Left out | Saves | Cost |
+| --- | --- | --- |
+| Stock lwIP PPP | 22,296 B | `network.PPP` is gone. The badge has no modem. |
+| Stock mDNS responder | 11,224 B | The badge no longer answers for its own name under `.local`. |
+| IPv6 | 25,040 B | No IPv6 for stock sockets. The native service uses IPv4 only. |
+| PPP, mDNS responder and IPv6 together | 54,488 B | All three |
+| DTLS | 5,888 B | No DTLS in the stock `tls` module. The HTTPS client does not use it. |
+| Stock `tls` module, TLS server and DTLS | 24,680 B | `import tls` fails. The native HTTPS client stays. It needs a replacement for the module's entropy hook. |
+| WebREPL's C module | 1,072 B | None known. Its Python part is already out. |
+| Breakout and sensor drivers | 89,052 B | No `breakout_*` modules for hardware on the QwST port |
+| `ulab` | 109,680 B | No `ulab` numeric arrays |
+| Bluetooth, radio firmware kept | 66,400 B | No `bluetooth` module |
+| Bluetooth with the Wi-Fi-only radio firmware | 73,680 B | As above, and another firmware file for the radio, which this task must not touch |
+| PicoVector | 193,928 B | No `picovector` drawing. The `powman` module borrows its buffer and would need its own. |
+
+If space gets short, PPP, the mDNS responder and IPv6 are the first to consider.
+Their cost to the wearer is the smallest.
+
+Not possible as a switch: link-time optimization of the C code. The link fails,
+because the runtime and the Pico SDK replace functions with `--wrap`.

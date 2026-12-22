@@ -9,9 +9,14 @@
 #            package, the benchmark image list or any V1 artifact.
 # ctfImage:  the image plus the HTTP server (N68) and its lwIP transport
 #            (ctf/znet_http_lwip.c), under its own name (CTF11). No radio
-#            binding. docs/ctf-network.md has the figures.
+#            binding. docs/ctf-network.md has the figures. CTF20 builds its
+#            Rust library for size and leaves out frozen Python that nothing
+#            reaches (docs/ctf-flash.md).
 # ctfCheck:  audit.py --ctf on that image: identity, linked and absent
-#            symbols, pinned figures, and three mutants.
+#            symbols, pinned figures, the computed reserve verdict, and
+#            three mutants. Then ctf/frozen.py on its frozen sources.
+# ctfRustTests: the crate's tests and the supervisor's C host tests with the
+#            patch and settings of that image's Rust library.
 # check:     test/audit/test_audit.py, then audit.py against this image
 #            and the V1 candidate it derives from: distinct identity in
 #            the picotool info and the ELF,

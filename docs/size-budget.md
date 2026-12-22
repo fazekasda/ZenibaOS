@@ -68,6 +68,10 @@ SET10's System page, measured on `v1/SET10-system` from `main` at `10ef699` (the
 
 `tufty2350-ctf-badge` has the floor only: its [audit](../experiment/ctf/audit.py) fails below 393,216 B free and reports the growth over U01 without a limit. The maintainer decided this on 22 December 2026, because the growth limit is a tripwire for V1's frozen Python and V1 already uses 88,660 B of the 98,304 B. V1 and every other image keep their limits.
 
+## The CTF networking image
+
+`tufty2350-ctf` is outside these budgets. Its limit is the 327,680 B reserve of the native networking images, which its [audit](../experiment/netnative/audit.py) checks on the linked image. It is 160,096 B above it. Every later change keeps the image above the reserve or states the shortfall in `CTF_SHORT` ([rule](ctf-flash.md#rule)).
+
 ## Tests
 
 `nix build .#checks.x86_64-linux.size-budget-tests` runs [`experiment/candidate/test/size_budget.py`](../experiment/candidate/test/size_budget.py) against both audits. It checks both limits at the boundary: 98,304 B growth and 393,216 B free pass, 98,305 B growth or 393,215 B free fail, each failing only its own check and naming the measured value and the limit. Growth of 0 or less fails. It also checks that `main()` passes every `size_budget()` result to `expect()` and that no other check reads the limits.
