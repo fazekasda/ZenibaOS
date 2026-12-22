@@ -598,7 +598,7 @@ real = b.cs._space
 
 
 def refused(*args):
-    raise OSError(13)
+    raise OSError(1)
 
 
 b.cs._space = refused

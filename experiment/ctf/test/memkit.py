@@ -46,12 +46,12 @@ def short(fn, shared, a=None):
         return NONE
 
 
-def sweep(label, prepare, ask, look, old, new):
+def sweep(label, prepare, ask, look, old, new, bed=Bed):
     """ask(store) makes one request that turns look(bed) from old into new.
     Allocation n of it fails, from the call to the result, alone or with
     every later one. Stops at the first n that goes wrong."""
     case("memory sweep: " + label)
-    b = Bed()
+    b = bed()
     prepare(b)
     h.down()
     base = bytes(rp2.FLASH)
@@ -60,7 +60,7 @@ def sweep(label, prepare, ask, look, old, new):
         while bad is None:
             n += 1
             rp2.FLASH[:] = base
-            b = Bed()
+            b = bed()
             look(b)
             shared, hook, take, posts = b.cs.SHARED, b.sh.hooks["step"], b.st.result, b.sh.z.posts
             del posts[:]
@@ -84,7 +84,7 @@ def sweep(label, prepare, ask, look, old, new):
             now = look(b)
             if not on:
                 h.down()
-                b = Bed()
+                b = bed()
             kept = look(b) == now
             if what == "done":
                 good = now == new

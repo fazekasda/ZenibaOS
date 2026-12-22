@@ -31,7 +31,7 @@ MUTANTS = (
      "also if there is no memory for the EIO", P),
     ("result() passes the static object on", [("    return e is not SHARED and len(e.args) > 0\n", "    return len(e.args) > 0\n")],
      "result() does not pass such an error on", P),
-    ("a call passes the static object on", [("    raise e if _sound(e) else NO_MEMORY\n", "    raise e\n")],
+    ("a call passes the static object on", [("    raise e if _sound(e) else instead\n", "    raise e\n")],
      "nor does a call that is refused", P),
     ("result() raises the static object", [("                    raise NO_MEMORY  #", "                    raise MemoryError  #")],
      "result() without memory is a MemoryError", P),

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Artifact checks for the ZenibaOS CTF badge image (CTF05).
+"""Artifact checks for the ZenibaOS CTF badge image (CTF05, CTF06).
 
 Inspects the built ELF and UF2 without running them and compares them with
 the V1 candidate they extend:
@@ -12,10 +12,10 @@ the V1 candidate they extend:
     the candidate audit's floor of free space. The growth over U01 is a
     figure in the report and has no limit here (docs/size-budget.md);
   * the frozen code is the tested source: every string constant of
-    zeniba_ctfstore.py and of zeniba_shell.py is in the image, and the
-    frozen modules of ours are the candidate's and this one (the image
-    build already fails unless the shell is U01's but for the name it adds
-    to EXTENSIONS);
+    zeniba_ctfstore.py, zeniba_mailbox.py and zeniba_shell.py is in the
+    image, and the frozen modules of ours are the candidate's and these two
+    (the image build already fails unless the shell is U01's but for the
+    names it adds to EXTENSIONS);
   * no function changed size and none was added (empty allowlist), and
     static SRAM is the candidate's.
 
@@ -35,7 +35,7 @@ FLASH_START = 0x10000000
 FIRMWARE_END = 0x10200000
 NAME = "zenibaos-ctf-badge"
 BOARD = b"Pimoroni Tufty 2350 (ZenibaOS CTF badge)"
-MODULE = "zeniba_ctfstore.py"
+MODULES = {"zeniba_ctfstore.py", "zeniba_mailbox.py"}
 RAM = (".data", ".bss", ".uninitialized_data")
 
 
@@ -75,7 +75,7 @@ def main():
     p.add_argument("--s05-audit", required=True)
     p.add_argument("--candidate-audit", required=True)
     p.add_argument("--qualification", required=True, help="docs/v1-qualification.md")
-    p.add_argument("--module", required=True, help="zeniba_ctfstore.py")
+    p.add_argument("--module", required=True, action="append", help="each of the image's own frozen modules")
     p.add_argument("--shell", required=True, help="experiment/launcher/zeniba_shell.py")
     p.add_argument("--out", required=True)
     a = p.parse_args()
@@ -118,9 +118,11 @@ def main():
     expect(len(uses) == 3, "layout.py reports the three images' firmware use (%r)" % uses)
 
     # ---- frozen sources ----
-    expect(frozen(blob) - frozen(v1_blob) == {MODULE} and not frozen(v1_blob) - frozen(blob),
-           "the frozen modules are the candidate's and %s" % MODULE)
-    for path in (a.module, a.shell):
+    expect(frozen(blob) - frozen(v1_blob) == MODULES and not frozen(v1_blob) - frozen(blob),
+           "the frozen modules are the candidate's and %s" % " and ".join(sorted(MODULES)))
+    source = {os.path.basename(p).split("-", 1)[-1]: p for p in a.module}
+    expect(set(source) == MODULES, "the source of each is checked")
+    for path in a.module + [a.shell]:
         consts = s05a.string_constants(path)
         missing = [c for c in consts if c.encode() not in blob]
         expect(consts and not missing, "%s: all %d string constants are in the image (missing %r)"
@@ -144,8 +146,9 @@ def main():
     static, v1_static = (sum(s.get(n, (0, 0))[1] for n in RAM) for s in (sizes, v1_sizes))
     expect(static == v1_static, "static SRAM is the candidate's (%+d)" % (static - v1_static))
     lines = ["image sha256 %s (%d bytes)" % (digest, len(raw)), "V1 candidate sha256 %s" % v1_digest,
-             "zeniba_ctfstore.py sha256 %s (%d bytes)" % (hashlib.sha256(read(a.module)).hexdigest(), len(read(a.module))),
              "static SRAM: v1=%d ctf=%d delta=%+d" % (v1_static, static, static - v1_static)]
+    lines[2:2] = ["%s sha256 %s (%d bytes)" % (n, hashlib.sha256(read(p)).hexdigest(), len(read(p)))
+                  for n, p in sorted(source.items())]
     if len(uses) == 3:
         free = FIRMWARE_END - FLASH_START - uses[0]
         grow = uses[0] - uses[2]

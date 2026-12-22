@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# ZenibaOS CTF05: settings saves and scores for the package "ctf", a shell
-# extension frozen into the CTF badge image (docs/ctf-store.md). An app
-# cannot write files, so this module writes for it and checks every value.
+# ZenibaOS CTF05 and CTF06: settings saves, scores and visitors' messages for
+# the package "ctf", a shell extension frozen into the CTF badge image
+# (docs/ctf-store.md). An app cannot write files, so this module writes for
+# it and checks every value.
 #
 #   worker      Once its start() has returned, the "step" hook puts one
 #               Store into that instance's module cache as "zeniba_ctfstore"
@@ -16,6 +17,9 @@
 #   pages       /system/apps/ctf/www/, read only.
 #   scores      one record a season in /zeniba/ctf/ on the private littlefs
 #               volume, replaced in one commit as zeniba_settings does.
+#   mail        /zeniba/mail/ on the same volume: an index and one file a
+#               message (docs/ctf-mailbox.md). The worker can only append.
+#               zeniba_mailbox gives the package citizen the rest.
 #
 # Both cores run Python at once and the file systems have no lock, while the
 # shell uses them on core 0. So the worker's calls on core 1 only queue a
@@ -24,8 +28,8 @@
 # value the hooks keep and never asks _zeniba.
 #
 # Errors: OSError(EINVAL) for a malformed argument, raised by the call
-# itself, or a file over its limit. EINVAL, ESTALE, ENOSPC, EBUSY and
-# ENODEV mean nothing was written. Any failure after the first write is EIO:
+# itself, or a file over its limit. EINVAL, ESTALE, ENOSPC, EACCES, EBUSY
+# and ENODEV mean nothing was written. Any failure after the first write is EIO:
 # the old or the new record is there, and the caller must read again.
 import binascii
 import hashlib
@@ -52,7 +56,7 @@ PAGE_NAME_MAX = 64
 SCORES_DIR = "/zeniba/ctf"
 SCORES_TMP = SCORES_DIR + "/score.new"
 SCORES_PREFIX = "s-"
-SCORES_MAX = 4096  # a full season is smaller, so its data fits one sector
+RECORD_MAX = 4096  # a full season and a full index are smaller and fit one sector
 # Free 4 KiB blocks an award needs at most: two new folders of two blocks
 # each, the record, and what littlefs splits or moves while it commits.
 SCORES_SPACE = 8
@@ -64,6 +68,18 @@ ID_MAX = 16
 NICK_MAX = 16
 POINTS_MAX = 100
 
+MAIL_DIR = "/zeniba/mail"
+MAIL_INDEX = MAIL_DIR + "/index"
+MAIL_TMP = MAIL_DIR + "/index.new"
+MAIL_PREFIX = "m-"
+# The same for a message: two new folders, its file, the index and its copy.
+MAIL_SPACE = 8
+MAILS = 50
+NOTE_MAX = 280  # bytes
+CONTACT_MAX = 120
+SUBS = 16  # submission IDs remembered after their messages are deleted
+SUB_LEN = 16
+
 READ_ATTEMPTS = 3
 SCANS = 4  # of a folder: one failed read can spoil a scan, and two must agree
 REQUESTS = 4
@@ -71,6 +87,7 @@ REQUESTS = 4
 ENOENT = 2
 EIO = 5
 EAGAIN = 11
+EACCES = 13
 EBUSY = 16
 EEXIST = 17
 ENODEV = 19
@@ -80,7 +97,7 @@ ESTALE = 116
 
 
 # What a request may fail with besides EIO.
-REFUSED = (EINVAL, ESTALE, ENOSPC, ENODEV)
+REFUSED = (EINVAL, ESTALE, ENOSPC, EACCES, ENODEV)
 OTHER_RULES = "the season has other rules"  # award() returns it, result() raises it
 
 
@@ -113,10 +130,10 @@ def _sound(e):
     return e is not SHARED and len(e.args) > 0
 
 
-def _refuse(code):
-    """Ends a call of the worker."""
+def _refuse(code, instead=NO_MEMORY):
+    """Ends a call of an app. instead belongs to the caller's core."""
     e = OSError(code)
-    raise e if _sound(e) else NO_MEMORY
+    raise e if _sound(e) else instead
 
 
 def _open(path):
@@ -174,6 +191,18 @@ def _commit(fn, *args):
         raise e if _sound(e) else FAILED
 
 
+def _strict(s, raw):
+    """Whether raw is s in UTF-8 as others read it. The firmware's decoder
+    accepts surrogates and sequences longer than they need to be."""
+    n = 0
+    for c in s:
+        c = ord(c)
+        if 0xD800 <= c < 0xE000 or c > 0x10FFFF:
+            return False
+        n += 1 if c < 0x80 else 2 if c < 0x800 else 3 if c < 0x10000 else 4
+    return n == len(raw)
+
+
 # ---- settings, on core 0 ----
 
 
@@ -182,15 +211,7 @@ def _document(raw):
     the start is allowed."""
     try:
         s = str(raw, "utf-8")
-        # The firmware's decoder accepts surrogates and sequences longer
-        # than they need to be; an editor's would not.
-        n = 0
-        for c in s:
-            c = ord(c)
-            if 0xD800 <= c < 0xE000 or c > 0x10FFFF:
-                return False
-            n += 1 if c < 0x80 else 2 if c < 0x800 else 3 if c < 0x10000 else 4
-        return n == len(raw) and type(json.loads(s[1:] if s[:1] == "\ufeff" else s)) is dict
+        return _strict(s, raw) and type(json.loads(s[1:] if s[:1] == "\ufeff" else s)) is dict
     except ValueError:
         return False
 
@@ -264,6 +285,61 @@ def page(name):
     return data
 
 
+# ---- records on the private volume, on core 0 ----
+
+
+def _crc(body):
+    return b"%08x" % (binascii.crc32(body) & 0xFFFFFFFF)
+
+
+def _record(path, check):
+    """check(content) of the record at path, or None if there is none.
+    OSError(EIO) for one that is there and is not one this module wrote."""
+    data = _read(path, RECORD_MAX)
+    if data is None:
+        return None
+    try:
+        if len(data) > RECORD_MAX or data[:8] != _crc(data[8:]):
+            raise ValueError
+        return check(json.loads(data[8:]))
+    except (ValueError, TypeError):
+        raise OSError(EIO)
+
+
+def _put(folder, tmp, path, rec):
+    body = json.dumps(rec, separators=(",", ":")).encode()
+    for d in ("/zeniba", folder):
+        try:
+            os.mkdir(d)
+        except OSError as e:
+            if _errno(e) != EEXIST:
+                raise
+    _write(tmp, _crc(body) + body)
+    # The commit point: littlefs replaces the record in one commit.
+    os.rename(tmp, path)
+
+
+def _names(folder, prefix):
+    """The names in folder that start with prefix. A listing does not report
+    a failed read: littlefs gives an entry again or leaves one out, and the
+    next look at the folder may find none (_open). So two scans in a row
+    must agree."""
+    last = None
+    for _ in range(SCANS):
+        names = set()
+        try:
+            for e in os.ilistdir(folder):
+                if e[0].startswith(prefix):
+                    names.add(e[0])
+        except OSError as e:
+            if _errno(e) != ENOENT:
+                raise
+        if names == last:
+            return names
+        last = names
+    raise OSError(EIO)
+
+
 # ---- scores, on core 0 ----
 
 
@@ -296,68 +372,29 @@ def _score_file(name):
     return SCORES_DIR + "/" + SCORES_PREFIX + name + ".json"
 
 
-def _crc(body):
-    return b"%08x" % (binascii.crc32(body) & 0xFFFFFFFF)
+def _season(rec):
+    version, rules, players = rec
+    if version != 1 or rules != _rules(rules) or not 0 < len(players) <= PLAYERS:
+        raise ValueError
+    keys = set()
+    for nick, awards in players:
+        if not _nick(nick) or type(awards) is not int or not 0 < awards < 1 << len(rules):
+            raise ValueError
+        keys.add(nick.lower())
+    if len(keys) != len(players):
+        raise ValueError
+    return [rules, players]
 
 
 def _load(name):
     """[rules, [[nick, awards], ...]] or None if there is no record. awards
-    has bit i set for rule i. OSError(EIO) for a record that is there and
-    is not one this module wrote."""
+    has bit i set for rule i."""
     zv.require_private()
-    data = _read(_score_file(name), SCORES_MAX)
-    if data is None:
-        return None
-    try:
-        if len(data) > SCORES_MAX or data[:8] != _crc(data[8:]):
-            raise ValueError
-        version, rules, players = json.loads(data[8:])
-        if version != 1 or rules != _rules(rules) or not 0 < len(players) <= PLAYERS:
-            raise ValueError
-        keys = set()
-        for nick, awards in players:
-            if not _nick(nick) or type(awards) is not int or not 0 < awards < 1 << len(rules):
-                raise ValueError
-            keys.add(nick.lower())
-        if len(keys) != len(players):
-            raise ValueError
-    except (ValueError, TypeError):
-        raise OSError(EIO)
-    return [rules, players]
+    return _record(_score_file(name), _season)
 
 
 def _store(name, rec):
-    body = json.dumps([1, rec[0], rec[1]], separators=(",", ":")).encode()
-    for d in ("/zeniba", SCORES_DIR):
-        try:
-            os.mkdir(d)
-        except OSError as e:
-            if _errno(e) != EEXIST:
-                raise
-    _write(SCORES_TMP, _crc(body) + body)
-    # The commit point: littlefs replaces the record in one commit.
-    os.rename(SCORES_TMP, _score_file(name))
-
-
-def _names(folder, prefix):
-    """The names in folder that start with prefix. A listing does not report
-    a failed read: littlefs gives an entry again or leaves one out, and the
-    next look at the folder may find none (_open). So two scans in a row
-    must agree."""
-    last = None
-    for _ in range(SCANS):
-        names = set()
-        try:
-            for e in os.ilistdir(folder):
-                if e[0].startswith(prefix):
-                    names.add(e[0])
-        except OSError as e:
-            if _errno(e) != ENOENT:
-                raise
-        if names == last:
-            return names
-        last = names
-    raise OSError(EIO)
+    _put(SCORES_DIR, SCORES_TMP, _score_file(name), [1, rec[0], rec[1]])
 
 
 def season(name):
@@ -411,12 +448,128 @@ def _remove(path):
             raise
 
 
+# ---- mail, on core 0 ----
+#
+# The index is [version, next mid, messages, subs, pin]. A message is
+# [mid, 1 while unread, 1 for a note + 2 for a contact, checksum of its file,
+# sub], oldest first, and a mid is never used again. subs are the last IDs of
+# deleted messages. pin is None or zeniba_mailbox's [salt, hash, attempts].
+# The files hold the contact, a line break and the note. A message exists
+# when the index names it, so every change is one commit of the index, and a
+# file without an entry is a left-over.
+
+MIDS, MSGS, OLD, PIN = 1, 2, 3, 4
+_unread = [None]  # what unread() returns, or None to count again
+_swept = [False]  # no left-overs since this boot
+
+
+def _index(rec):
+    version, mids, msgs, old, pin = rec
+    last = 0
+    for mid, unread, parts, crc, sub in msgs:
+        if not last < mid < mids or unread not in (0, 1) or not 0 < parts < 4 or not _sub(sub):
+            raise ValueError
+        last = mid
+    if version != 1 or mids < 1 or len(msgs) > MAILS or len(old) > SUBS:
+        raise ValueError
+    if pin is not None:
+        salt, digest, tries = pin
+        if type(salt) is not str or type(digest) is not str or tries < 0:
+            raise ValueError
+    return rec
+
+
+def mailbox():
+    """The index, or a new one. Messages without an index are no empty
+    mailbox: it is damaged."""
+    zv.require_private()
+    box = _record(MAIL_INDEX, _index)
+    if box is None:
+        if _names(MAIL_DIR, MAIL_PREFIX):
+            raise OSError(EIO)
+        box = [1, 1, [], [], None]
+    return box
+
+
+def put_mailbox(box):
+    """Called inside _commit(). The count is made before the write, so that
+    nothing after it needs memory."""
+    n = 0
+    for m in box[MSGS]:
+        n += m[1]
+    _unread[0] = None
+    _put(MAIL_DIR, MAIL_TMP, MAIL_INDEX, box)
+    _unread[0] = n
+
+
+def unread():
+    zv.require_private()
+    if _unread[0] is None:
+        _unread[0] = sum([m[1] for m in mailbox()[MSGS]])
+    return _unread[0]
+
+
+def mail_file(mid):
+    return "%s/%s%d" % (MAIL_DIR, MAIL_PREFIX, mid)
+
+
+def sweep(box):
+    """Removes the files that the index does not name: of deleted messages,
+    and of one whose append was cut."""
+    _swept[0] = False
+    keep = [MAIL_PREFIX + str(m[0]) for m in box[MSGS]]
+    for name in _names(MAIL_DIR, MAIL_PREFIX):
+        if name not in keep:
+            _remove(MAIL_DIR + "/" + name)
+    _swept[0] = True
+
+
+def mail_limit(limit, accept, capacity):
+    limit[0], limit[1] = accept, capacity
+
+
+def mail_append(limit, note, contact, sub):
+    box = mailbox()
+    if sub in box[OLD] or sub in [m[4] for m in box[MSGS]]:
+        return False
+    if not limit[0]:
+        raise OSError(EACCES)
+    if len(box[MSGS]) >= limit[1]:
+        raise OSError(ENOSPC)
+    _space("/", MAIL_SPACE)
+    _commit(_append, box, (contact + "\n" + note).encode(), bool(note) + 2 * bool(contact), sub)
+    return True
+
+
+def _append(box, body, parts, sub):
+    if box[MIDS] == 1:
+        put_mailbox(box)  # an index from here on, see mailbox()
+    if not _swept[0]:
+        sweep(box)
+    mid = box[MIDS]
+    _write(mail_file(mid), body)
+    box[MSGS].append([mid, 1, parts, binascii.crc32(body) & 0xFFFFFFFF, sub])
+    box[MIDS] = mid + 1
+    put_mailbox(box)
+
+
 # ---- what the worker gets ----
 
 
 def _need(ok):
     if not ok:
         _refuse(EINVAL)
+
+
+def _text(s, limit, breaks=""):
+    """A str of at most limit bytes with no control character but breaks."""
+    return type(s) is str and len(s) <= limit and \
+        all(" " <= c <= "~" or c >= "\xa0" or c in breaks for c in s) and \
+        len(s.encode()) <= limit and _strict(s, s.encode())
+
+
+def _sub(s):
+    return type(s) is str and len(s) == SUB_LEN and all(c in "0123456789abcdef" for c in s)
 
 
 class Store:
@@ -440,6 +593,7 @@ class Store:
         self._ask = [[0, 0, None, None] for _ in range(REQUESTS)]
         self._ans = [[0, None, None] for _ in range(REQUESTS)]
         self._ran = self._due = 0
+        self._mail = [False, 0]  # core 0's: accept, capacity
 
     def _request(self, fn, *args):
         for q in self._ask:
@@ -498,6 +652,16 @@ class Store:
     def reset_season(self, name):
         _need(_word(name, SEASON_MAX))
         return self._request(reset_season, name)
+
+    def mail_append(self, note, contact, sub):
+        sub = sub.lower() if type(sub) is str else None
+        _need(_text(note, NOTE_MAX, "\n") and _text(contact, CONTACT_MAX) and (note + contact).strip() and _sub(sub))
+        return self._request(mail_append, self._mail, note, contact, sub)
+
+    def mail_limit(self, accept, capacity):
+        """Until its first mail_limit() a worker stores no message."""
+        _need(type(accept) is bool and type(capacity) is int and 0 < capacity <= MAILS)
+        return self._request(mail_limit, self._mail, accept, capacity)
 
     def controls(self, ticket):
         """At once: whether ticket belongs to the ctf instance in the
@@ -575,20 +739,54 @@ def serve(sh, gen, store):
             return
 
 
-def _live(sh, slot):
-    """The generation of the running ctf instance in slot, or 0."""
+def _live(sh, slot, package):
+    """The generation of the package's running instance in slot, or 0."""
     p = sh.procs[slot]
-    if p is None or not sh.runtime or (p.pkg_id or "").lower() != PACKAGE or \
+    if p is None or not sh.runtime or (p.pkg_id or "").lower() != package or \
             sh.z.occupant(slot) != p.gen or sh.z.phase(slot) not in LIVE:
         return 0
     return p.gen
+
+
+def gone(sh, slot, st):
+    """Whether the instance that has st's object is no longer there."""
+    return st[2] is not None and (not sh.runtime or sh.z.occupant(slot) != st[0])
+
+
+def hand(sh, slot, package, name, st, make):
+    """Gives the package's instance in slot its object, make(), under name
+    and tells it, both once. st is [generation handed, generation told,
+    object]. Returns the generation, or 0 while there is none to serve."""
+    gen = _live(sh, slot, package)
+    if not gen:
+        return 0
+    if st[0] != gen:
+        mods = sh.z.modules(slot)
+        if mods is None:
+            return 0
+        st[2] = make()
+        mods[name] = st[2]
+        st[0] = gen
+        _log(sh, "ctfstore: %s handed to generation %d", name, gen)
+    if st[1] != gen:
+        if sh.z.post(slot, gen, EV_STORE, 0) == FULL:
+            return 0  # again on the next step
+        st[1] = gen
+    return gen
+
+
+def _controls():
+    t = binascii.hexlify(os.urandom(4)).decode()
+    c = Controls(t)
+    _ticket[0] = t
+    return c
 
 
 def expire(sh):
     """Ends the ticket and drops the requests of instances that are gone."""
     for slot in (FG, WORKER):
         st = _hand[slot]
-        if st[2] is not None and (not sh.runtime or sh.z.occupant(slot) != st[0]):
+        if gone(sh, slot, st):
             st[2] = None
             if slot == FG:
                 _ticket[0] = None
@@ -596,29 +794,10 @@ def expire(sh):
 
 def step(sh):
     expire(sh)
-    for slot in (FG, WORKER):
-        gen, st = _live(sh, slot), _hand[slot]
-        if not gen:
-            continue
-        if st[0] != gen:
-            mods = sh.z.modules(slot)
-            if mods is None:
-                continue
-            if slot == FG:
-                t = binascii.hexlify(os.urandom(4)).decode()
-                st[2] = Controls(t)
-                _ticket[0] = t
-            else:
-                st[2] = Store()
-            mods[GUEST[slot]] = st[2]
-            st[0] = gen
-            _log(sh, "ctfstore: %s handed to generation %d", GUEST[slot], gen)
-        if st[1] != gen:
-            if sh.z.post(slot, gen, EV_STORE, 0) == FULL:
-                continue  # again on the next step
-            st[1] = gen
-        if slot == WORKER:
-            serve(sh, gen, st[2])
+    hand(sh, FG, PACKAGE, GUEST[FG], _hand[FG], _controls)
+    gen = hand(sh, WORKER, PACKAGE, GUEST[WORKER], _hand[WORKER], Store)
+    if gen:
+        serve(sh, gen, _hand[WORKER][2])
 
 
 def attach(sh):
