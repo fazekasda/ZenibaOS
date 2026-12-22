@@ -77,12 +77,32 @@ ENOSPC = 28
 ESTALE = 116
 
 
+# What a request may fail with besides EIO.
+REFUSED = (EINVAL, ESTALE, ENOSPC, ENODEV)
+OTHER_RULES = "the season has other rules"  # award() returns it, result() raises it
+
+
+def _open(path):
+    """open(path, "rb"), after a first one whose answer counts for nothing:
+    littlefs marks its read cache valid before it fills it. After a failed
+    read, of whatever file, the next lookup may see an old folder or none.
+    It loads the cache again on its way. os.stat() would not do, because it
+    hides a failed read of the time stamp."""
+    try:
+        open(path, "rb").close()
+    except OSError as e:
+        if e.errno != ENOENT:
+            raise
+    return open(path, "rb")
+
+
 def _read(path, limit):
     """At most limit + 1 bytes of the file, or None if there is none."""
     for attempt in range(READ_ATTEMPTS):
         try:
-            size = os.stat(path)[6]
-            with open(path, "rb") as f:
+            with _open(path) as f:
+                size = f.seek(0, 2)
+                f.seek(0)
                 return f.read(min(size, limit) + 1)
         except OSError as e:
             if e.errno == ENOENT:
@@ -309,7 +329,7 @@ def award(name, rules, nick, i):
             raise OSError(ENOSPC)
         rec = [rules, []]
     elif rec[0] != rules:
-        raise ValueError("the season has other rules")
+        return OTHER_RULES
     key = nick.lower()
     for p in rec[1]:
         if p[0].lower() == key:
@@ -334,6 +354,7 @@ def reset_season(name):
 
 def _remove(path):
     try:
+        _open(path).close()
         os.remove(path)
     except OSError as e:
         if e.errno != ENOENT:
@@ -354,12 +375,14 @@ class Store:
     _ask, only core 0 writes _ans, and each writes a request's number last:
 
       _ask  [number asked, number taken, function, arguments]
-      _ans  [number done, value, error: None, an errno or a ValueError]
+      _ans  [number done, value, errno or 0]
 
     A pair is free while asked == taken, waits for core 0 while asked !=
     done, and holds a result from then until the worker takes it. Core 0
     also keeps _ran, the number it ran last, and _due, the number whose
-    event is not posted yet, or 0."""
+    event is not posted yet, or 0. No exception object is in the queue:
+    without memory MicroPython raises one that both cores share, and leaves
+    out its arguments."""
 
     EV_STORE = EV_STORE
 
@@ -380,19 +403,22 @@ class Store:
 
     def result(self, n):
         """The value of request n or its error, once. OSError(EAGAIN) while
-        it is not done, OSError(EINVAL) if there is no such request."""
+        it is not done, OSError(EINVAL) if there is no such request. After
+        a MemoryError or an OSError without errno the worker calls again."""
         for q, a in zip(self._ask, self._ans):
             if q[0] == n and q[1] != n:
                 if a[0] != n:
                     raise OSError(EAGAIN)
                 value, error = a[1], a[2]
-                if type(error) is int:
-                    # Made before the pair is free: without memory for it
-                    # the worker can call again.
+                if error:
                     error = OSError(error)
+                elif value is OTHER_RULES:
+                    error = ValueError(value)
+                if error and not error.args:
+                    raise MemoryError  # the pair is still taken
                 q[2] = q[3] = None
                 q[1] = n  # last: the pair is free from here on
-                if error is not None:
+                if error:
                     raise error
                 return value
         raise OSError(EINVAL)
@@ -476,19 +502,17 @@ def serve(sh, gen, store):
     n = store._ran + 1
     for q, a in zip(store._ask, store._ans):
         if q[1] == a[0]:
-            a[1] = a[2] = None  # taken: let go of it
+            a[1] = None  # taken: let go of it
         if q[0] == n:
             fn, failed = q[2], None
             a[1], a[2] = None, EIO
             store._ran = n
             try:
                 a[1] = fn(*q[3])
-                a[2] = None
-            except ValueError as e:
-                a[2] = e
+                a[2] = 0
             except OSError as e:
                 failed = e
-                if e.errno in (EINVAL, ESTALE, ENOSPC, ENODEV):
+                if e.errno in REFUSED:
                     a[2] = e.errno
             except Exception as e:  # noqa: BLE001 - the worker gets EIO, the shell goes on
                 failed = e

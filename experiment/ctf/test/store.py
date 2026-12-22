@@ -333,6 +333,12 @@ class Short:
     def __exit__(self, *exc):
         self.f.close()
 
+    def close(self):
+        self.f.close()
+
+    def seek(self, *at):
+        return self.f.seek(*at)
+
     def read(self, n):
         return self.f.read(n)
 
@@ -348,6 +354,69 @@ b.cs.open = Short
 r = b("award", "s1", RULES, "bob", "lease")
 del b.cs.open
 check(err(r) == EIO and players(b) == [ADA], "a short write is EIO, with the record intact (%r)" % (r,))
+
+case("one failed read of the private volume")
+three = [ADA, ["bob", ["lease"]], ["eve", ["lease"]]]
+real_read, reads = rp2.Flash.readblocks, [0, -1]
+
+
+def readblocks(flash, block, buf, *offset):
+    reads[0] += 1
+    if reads[0] == reads[1]:
+        return -5
+    return real_read(flash, block, buf, *offset)
+
+
+rp2.Flash.readblocks = readblocks
+b = Bed()
+for p in three:
+    b("award", "s1", RULES, p[0], "lease")
+
+
+def failing(at, fn):
+    """fn's result if its read number at fails, and whether it had one."""
+    reads[:] = [0, at]
+    r = fn()
+    reads[1] = -1
+    return r, reads[0] >= at
+
+
+def listing():
+    """Another user of the volume, whose failed read leaves the cache."""
+    try:
+        os.stat("/zeniba")
+        os.stat(SCORE)
+    except OSError:
+        pass
+
+
+SCORE = "/zeniba/ctf/s-s1.json"
+for what, before in (("inside the request", None), ("just before it", listing)):
+    lost, at, more = [], 0, True
+    while more:
+        at += 1
+        if before:
+            more = failing(at, before)[1]
+            r = b("award", "s1", RULES, "zoe", "lease")
+        else:
+            r, more = failing(at, lambda: b("award", "s1", RULES, "zoe", "lease"))
+        got = players(b)
+        if got != three + [["zoe", ["lease"]]] and not (err(r) == EIO and got == three):
+            lost.append((at, r, got))
+        rec = b.cs._load("s1")
+        rec[1] = [[p[0], 1] for p in three]
+        b.cs._store("s1", rec)
+    check(at > 5 and not lost, "a failed read %s costs no award (%r)" % (what, lost[:2]))
+lost, at, more = [], 0, True
+while more:
+    at += 1
+    more = failing(at, listing)[1]
+    r = b("reset_season", "s1")
+    if err(r) is None and players(b) != []:
+        lost.append(at)
+    b.cs._store("s1", [RULES, [["ada", 1]]])
+check(at > 5 and not lost, "after a failed read reset_season() does not call a record gone that is there (%r)" % (lost,))
+rp2.Flash.readblocks = real_read
 
 case("damaged score records")
 b = Bed()
@@ -449,6 +518,19 @@ b.cs._score_file = None
 r = b("season", "q")
 check(err(r) == EIO and b("settings")[0] is None, "an unexpected exception is EIO for the worker, and the hook goes on")
 
+b = Bed()
+real = b.cs._space
+
+
+def refused(*args):
+    raise OSError(13)
+
+
+b.cs._space = refused
+r = b("award", "q", RULES, "zoe", "lease")
+b.cs._space = real
+check(err(r) == EIO, "an errno that no call documents is EIO, also before the first write (%r)" % (r,))
+
 case("no memory")
 
 
@@ -525,7 +607,7 @@ real, b.cs.season = b.cs.season, boom
 n = b.st.season("mem")
 b.cs.season = real
 b.sh.step()
-b.cs.OSError = boom
+b.cs.OSError = lambda *a: OSError()  # as MicroPython does without memory, see nomem.py
 first = raised(b.st.result, n)
 del b.cs.OSError
 check(first is MemoryError and error(b.st.result, n) == EIO, "result() without memory for the error can be called again")

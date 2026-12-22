@@ -4,12 +4,14 @@
 #            and named last in the shell's EXTENSIONS. Those two edits and the
 #            board name are the whole difference. The candidate's derivation is
 #            not touched, so the V1 UF2 stays what it is.
-# hostTests: run.py from experiment/launcher/test with four fixtures and
+# hostTests: run.py from experiment/launcher/test with five fixtures and
 #            their mutants: store.py and cuts.py (FAT and littlefs on the
 #            fake flash) and handover.py (the whole shell) on U01's unix
-#            port, and threads.py on the S02 port, which has real threads and
-#            no GIL.
-# check:     audit.py against the V1 candidate and U01 images.
+#            port, threads.py on the S02 port, which has real threads and
+#            no GIL, and nomem.py on that port without its static buffer for
+#            exceptions.
+# check:     size_budget.py on the audit, then audit.py against the V1
+#            candidate and U01 images.
 #
 # docs/ctf-store.md describes the module and the evidence.
 {
@@ -23,6 +25,18 @@ let
   fs = lib.fileset;
   v1 = candidate.image;
   ports = import ../unix-ports.nix { inherit pkgs reference; };
+  # The badge has no static buffer for exceptions raised without memory
+  # (ports/rp2/mpconfigport.h), so nomem.py runs on a port without it.
+  noBuffer = ports.storage.overrideAttrs (old: {
+    name = "zeniba-unix-port-ctf-nomem";
+    buildPhase =
+      builtins.replaceStrings
+        [ "make -C mp/ports/unix" ]
+        [
+          "substituteInPlace mp/ports/unix/variants/mpconfigvariant_common.h --replace-fail 'EXCEPTION_BUF_SIZE (256)' 'EXCEPTION_BUF_SIZE (0)'\nmake -C mp/ports/unix"
+        ]
+        old.buildPhase;
+  });
   module = ./zeniba_ctfstore.py;
   extensions = ''"zeniba_netapi", "zeniba_power")'';
   withStore = ''"zeniba_netapi", "zeniba_power", "zeniba_ctfstore")'';
@@ -126,7 +140,7 @@ let
         cp "$f" "$fakes/"
       done
       : > test-log
-      for run in store:${launcher.port} cuts:${launcher.port} handover:${launcher.port} threads:${ports.storage}; do
+      for run in store:${launcher.port} cuts:${launcher.port} handover:${launcher.port} threads:${ports.storage} nomem:${noBuffer}; do
         fixture=''${run%%:*}
         status=0
         python3 -I experiment/launcher/test/run.py --upy "''${run#*:}/bin/micropython" \
@@ -164,6 +178,7 @@ let
         ];
       }
       ''
+        python3 -I ${./test/size_budget.py} ${./audit.py} ${../candidate/audit.py}
         python3 -I ${./audit.py} --image ${image} --v1 ${v1} --u01 ${launcher.image} \
           --layout ${../storage/layout.py} --layout-header ${../../firmware/storage/zeniba_layout.h} \
           --p07-audit ${../network-service/audit.py} --s05-audit ${../usbdisk/audit.py} \

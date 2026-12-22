@@ -9,8 +9,8 @@ the V1 candidate they extend:
     build table of docs/v1-qualification.md records, and this image's UF2
     is a different file with its own board name and version string;
   * layout: the S02 layout tool on this image, the candidate and U01, and
-    the candidate audit's size_budget() on the growth over U01 and the free
-    space (docs/size-budget.md);
+    the candidate audit's floor of free space. The growth over U01 is a
+    figure in the report and has no limit here (docs/size-budget.md);
   * the frozen code is the tested source: every string constant of
     zeniba_ctfstore.py and of zeniba_shell.py is in the image, and the
     frozen modules of ours are the candidate's and this one (the image
@@ -54,6 +54,14 @@ def read(path):
 def frozen(blob):
     """The names of our frozen modules."""
     return {m.decode() for m in re.findall(rb"zeniba_[a-z0-9_]+\.py(?=\0)", blob)}
+
+
+def size_budget(grow, free, floor):
+    """The size checks as (passed, message) pairs: grow is the firmware use
+    over U01, free the bytes left in the firmware partition, both as
+    layout.py measures them."""
+    return [(grow > 0, "frozen bytecode added: %+d bytes over U01, no limit for this image" % grow),
+            (free >= floor, "firmware partition keeps %d bytes free, at least %d" % (free, floor))]
 
 
 def main():
@@ -143,10 +151,9 @@ def main():
         grow = uses[0] - uses[2]
         lines.append("firmware partition use: v1=%d ctf=%d delta=%+d, %+d over U01, %d bytes free"
                      % (uses[1], uses[0], uses[0] - uses[1], grow, free))
-        lines.append("left for later tasks: %d bytes of growth, %d bytes above the free minimum"
-                     % (canda.GROWTH_MAX - grow, free - canda.FREE_MIN))
+        lines.append("left for later tasks: %d bytes above the free minimum" % (free - canda.FREE_MIN))
         expect(uses[0] > uses[1], "the image grew over the candidate (%+d)" % (uses[0] - uses[1]))
-        for ok, msg in canda.size_budget(grow, free):
+        for ok, msg in size_budget(grow, free, canda.FREE_MIN):
             expect(ok, msg)
     with open(os.path.join(a.out, "memory.txt"), "w") as f:
         f.write("\n".join(lines) + "\n")

@@ -228,9 +228,9 @@ if failures:
 # This port's collector does not stop the other thread, as the badge's
 # runtime does. So nothing is collected from here on, and the worker asks
 # for no more once half of the heap is used or ASK_MS have passed. How far it
-# gets depends on the host, a busy one manages 15 requests a second: the
-# only a small number is needed, and it is printed only if the test fails, so
-# that the log is the same for every build.
+# gets depends on the host, a busy one manages 15 requests a second: only
+# a small number is needed, and it is printed only if the test fails, so that
+# the log is the same for every build.
 gc.collect()
 gc.disable()
 ROUNDS, LEAST, ASK_MS = 3000, 20, 20000

@@ -38,6 +38,7 @@ def on_event(ctx, kind, arg):
 | `ESTALE`, `ENOSPC`, `ENODEV` | `result(n)` | Refused before anything was written: the file changed, a limit or the volume is full, or the volume is not mounted |
 | `ValueError` | `result(n)` | The season has other rules. Nothing was written. |
 | `EIO` | `result(n)` | A record cannot be read or is damaged, or a write failed. After a write the old or the new record is there, so read again. |
+| `MemoryError`, or an `OSError` whose `errno` is `None` | Any of them | Memory ran out. The call has queued nothing, or `result(n)` still has the result. Call again. |
 
 Every write goes through one function that turns any `OSError` into `EIO`, so a full volume that is only noticed half way is `EIO` too. To make that rare, a save first asks for 2 free FAT clusters and an award for 8 free littlefs blocks (32 KiB). On a nearly full volume littlefs can count a block twice, and the free count that MicroPython reports then wraps to about 2^32. The check treats that as full.
 
@@ -54,7 +55,7 @@ The queue has no lock. It is four pairs of lists, made before the worker sees th
 | List | Fields |
 | --- | --- |
 | Worker | number asked, number taken, function, arguments |
-| Core 0 | number done, value, error |
+| Core 0 | number done, value, errno or 0 |
 
 Each side writes the number last. The other side looks at the number first and at the rest only when the number says that it is ready. A pair is free while asked equals taken. The arguments were checked and copied on core 1, so a list that the app changes later has no effect.
 
@@ -62,7 +63,9 @@ Core 0 looks for the next number and not for the lowest one. The worker may fill
 
 `controls()` compares with one field that core 0 keeps. It cannot ask `_zeniba.occupant()`, because the supervisor may only be called on core 0. The field is cleared by the `notice` hook, which runs for every instance that ends, also inside a launch, where the shell runs no `step` hook. When Controls ends other than by a launch, the shell first opens the launcher, which scans the packages and draws, and only then runs the hook, so for that time the old ticket is still accepted although the slot is empty; the worst case is an admin request that the ended Controls really sent.
 
-The heap can run out at any point, also when an award is already on flash. From the moment a request counts as run, its result is `EIO` until the work has returned, and nothing allocates between that return and the published result. The event counts as due until the supervisor has taken it. So every request gets a result and its event, and a log line that finds no memory is left out.
+The heap can run out at any point, also when an award is already on flash. From the moment a request counts as run, its result is `EIO` until the work has returned, and nothing allocates between that return and the published result. The event counts as due until the supervisor has taken it. So every request gets a result and its event, and a log line that finds no memory is left out. An interrupt between a successful post and the note that it was made posts that event twice; `result(n)` is then `EINVAL` for the second.
+
+MicroPython does not fail when there is no memory for an exception. It raises one static object that both cores share, and leaves out the arguments, so `errno` is `None`. Three rules follow. The queue holds errnos and never an exception. An error without a known errno is `EIO`. And `result(n)` makes its exception before it frees the pair, and raises `MemoryError` with the pair still taken if the arguments are missing.
 
 ### When the worker stops
 
@@ -110,7 +113,11 @@ Each season is one file, `/zeniba/ctf/s-<season>.json`, on the private littlefs 
 
 An award writes the whole record to `score.new` and renames it over the old one. littlefs does the rename in one commit, so the record is the old or the new one at every cut. The fixture checks this for the first award of a season, an award in a small and in a large season, and a reset. The rules are part of the record, so the first award stores both at once.
 
-A record that cannot be read, has a wrong checksum or breaks a rule of the format is `EIO` for `season()` and `award()`, and is never taken for an empty one. `reset_season()` deletes it. Season names have only `a` to `z`, `0` to `9` and `-`, and page names are one plain file name, so no argument can lead to another folder.
+A record that cannot be read, has a wrong checksum or breaks a rule of the format is `EIO` for `season()` and `award()`, and is never taken for an empty one. `reset_season()` deletes it.
+
+A failed read of the block device can make a record look absent. littlefs marks its read cache valid before it fills it, so the next lookup of any file may see an old folder or none. An award would then replace the season with a new one. The store therefore opens every file twice and believes only the second answer, because the first lookup loads the cache again. It does not use `os.stat()` for this, which hides a failed read of the time stamp. No way to such a failed read is known on the badge, where a read is a memory copy.
+
+Season names have only `a` to `z`, `0` to `9` and `-`, and page names are one plain file name, so no argument can lead to another folder.
 
 ## How much is written
 
@@ -133,25 +140,28 @@ Core 0 does nothing else during a request, so the foreground and the buttons wai
 
 | | V1 candidate | CTF badge | Change |
 | --- | --- | --- | --- |
-| Firmware use | 1,681,376 B | 1,688,004 B | +6,628 B |
-| Growth over U01 | +88,660 B | +95,288 B | limit 98,304 B |
-| Free in the partition | 415,776 B | 409,148 B | minimum 393,216 B |
+| Firmware use | 1,681,376 B | 1,688,148 B | +6,772 B |
+| Growth over U01 | +88,660 B | +95,432 B | no limit |
+| Free in the partition | 415,776 B | 409,004 B | minimum 393,216 B |
 | Static SRAM | 232,472 B | 232,472 B | 0 |
 
-The [size budget](size-budget.md) leaves 3,016 B of growth. The mailbox of CTF06 will probably not fit and needs a decision about the limit for this image.
+This image has one size limit, the floor of 393,216 B free in the firmware partition ([size budget](size-budget.md#the-ctf-badge-image)). That leaves 15,788 B for the mailbox of CTF06.
 
-The audit `tufty2350-ctf-badge` checks these limits, the S02 layout, that no function was added or changed in size, that the module is the only new one, and that the V1 candidate's UF2 is still the one in the [V1 qualification](v1-qualification.md#current-build).
+The audit `tufty2350-ctf-badge` checks this limit, the S02 layout, that no function was added or changed in size, that the module is the only new one, and that the V1 candidate's UF2 is still the one in the [V1 qualification](v1-qualification.md#current-build).
 
 ## Tests
 
-`nix build .#checks.x86_64-linux.ctf-store-tests` runs four fixtures and a set of planted defects for each. Every defect must make its fixture fail with the check it was written for.
+`nix build .#checks.x86_64-linux.ctf-store-tests` runs five fixtures and a set of planted defects for each. Every defect must make its fixture fail with the check it was written for.
 
 | Fixture | Shows |
 | --- | --- |
-| [`store.py`](../experiment/ctf/test/store.py) | Every call with good, malformed, stale, oversized, unreadable and missing input, full tables, full volumes, unavailable volumes, damaged records, writes that are lost, short or damaged without an error, reboots, the queue, memory that runs out during and after the work, and a stop before and after a request ran. Real FAT and littlefs drivers on the fake flash. |
+| [`store.py`](../experiment/ctf/test/store.py) | Every call with good, malformed, stale, oversized, unreadable and missing input, full tables, full volumes, unavailable volumes, damaged records, writes that are lost, short or damaged without an error, reboots, the queue, memory that runs out during and after the work, and a stop before and after a request ran. One failed read at every read of an award, and of another lookup before an award or a reset. Real FAT and littlefs drivers on the fake flash. |
 | [`cuts.py`](../experiment/ctf/test/cuts.py) | Power cuts and refused operations at every write of a save, an award and a reset |
 | [`handover.py`](../experiment/ctf/test/handover.py) | The real shell with every V1 extension and real packages in both slots: who gets what, the ticket over the end of either part, a full event queue, a stop, `quiesce()`, USB disk mode and a worker that fails |
-| [`threads.py`](../experiment/ctf/test/threads.py) | The queue alone. At every single access to one of its fields by one side, the work of the other side is run: 5,835 interleavings with one switch each. Then up to 3,000 requests between two real threads on a MicroPython port without a global lock. |
+| [`threads.py`](../experiment/ctf/test/threads.py) | The queue alone. At every single access to one of its fields by one side, the work of the other side is run: 5,535 interleavings with one switch each. Then up to 3,000 requests between two real threads on a MicroPython port without a global lock. |
+| [`nomem.py`](../experiment/ctf/test/nomem.py) | The queue on a MicroPython port that, like the badge, has no static buffer for the arguments of an exception: errors raised with the heap locked, on either side |
+
+The image audit first runs [`size_budget.py`](../experiment/ctf/test/size_budget.py): a growth over 96 KiB passes, one byte below the floor fails, and the V1 candidate's audit still refuses that growth.
 
 `threads.py` tests the logic of the queue and not the badge's memory system. The threads run on the build host's processor, whose memory order is stricter than the Arm architecture requires.
 
