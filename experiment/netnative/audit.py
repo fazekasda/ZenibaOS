@@ -1320,13 +1320,13 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # the audit until this table is updated with the new measurement and reason.
 # Remeasured for the network shutdown watchdog cover and the cyw43 wait hook
 # (firmware/runtime/zeniba_net_cover.c, zeniba_cyw43_hook.c), which both
-# images link: firmware use +1,320 bytes, static SRAM +32 bytes (the cover's
-# state), GC heap -32 bytes.
+# images link: firmware use +1,328 bytes, static SRAM +40 bytes (the cover's
+# state, with the two guest scratch words it saves), GC heap -40 bytes.
 FULL_PINS = {
-    "firmware_use": 1912052,
-    "free": 185100,
-    "static_sram": 419748,
-    "gc_heap": 92248,
+    "firmware_use": 1912060,
+    "free": 185092,
+    "static_sram": 419756,
+    "gc_heap": 92240,
     "ws_static": 35370,
     "http_static": 45368,
     "discovery_static": 46324,
