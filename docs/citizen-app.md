@@ -83,9 +83,15 @@ If the badge dims or blanks its screen, the first press only lights it. Check [d
 | `cqr` | `draw(board, payload)` draws the code in the left 120 x 120 pixels. `False` means that the payload does not fit. |
 | `escape`, `runner`, `circuit` | `Game(level, seed)` with `press(mask)`, `draw(board)` and `result()`, which is `None` or `(won, lines)`. `runner` also has `advance(ms)`. |
 
-The app does nothing while more events are queued behind the one it is handling. After a Home hold the queue delivers the presses made before it first and `EV_RESUMED` last, so the app drops those presses. The queue holds eight events. The shell does not notice when a full queue refuses `EV_RESUMED`, so the app treats a queue that was full as a resume and drops what was in it, which can include a real press.
+The app does nothing while more events are queued behind the one it is handling. After a Home hold the queue delivers the presses made before it first and `EV_RESUMED` last, so the app drops those presses.
 
-The app has at most one `_zeniba.after()` timer, and none on a break or on a still name card. It calls `_zeniba_board.ready()` before an animated frame and leaves the frame out while the panel is busy. The firmware publishes `ready()`, but the [author guide](author-guide.md#the-board-api) does not list it.
+The queue holds eight events. The shell does not notice when a full queue refuses one, whether that is `EV_RESUMED` or a press. The app therefore treats a queue that was full as a resume, leaves any contact or game and drops the presses in it:
+
+- On a break it stays on the break. If you pressed C to end the break, press it again.
+- Elsewhere it opens the break screen if C was among the presses, even if that C came before a hold, and the name card if not.
+- A press that the full queue refused never reaches the app. If that was C, the name card shows instead of the break screen, but no contact does.
+
+The app has at most one `_zeniba.after()` timer, and none on a break or on a still name card. It draws only when `_zeniba_board.ready()` says that the last frame has left. While the panel is busy it leaves an animated frame out and tries a new screen again every 10 ms, so buttons keep working. A retry draws the screen that is current by then. The firmware publishes `ready()`, but the [author guide](author-guide.md#the-board-api) does not list it.
 
 ## Tests
 

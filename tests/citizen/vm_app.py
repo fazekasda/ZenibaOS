@@ -162,11 +162,11 @@ for name, route in ROUTES:
             h.down()
 
 h.case("a full queue refuses EV_RESUMED")
-for route, want in (((C,), "QUIET"), ((UP,), "CARD")):
-    sh = reach(True, route)
-    room = 8 - z.queued(0)
-    got = hold(sh, (C, UP) * (room // 2) + (C,) * (room % 2))
-    check(got and set(got) == {want}, "only %s (%r)" % (want, got))
+for route, masks, want in (((C,), (C, UP), "QUIET"), ((UP,), (C, UP), "QUIET"), ((UP,), (UP, B), "CARD"),
+                           ((C,), (UP, B), "QUIET")):
+    sh = reach(False, route)
+    got = hold(sh, masks * 4)
+    check(got and set(got) == {want}, "%r then %r: only %s (%r)" % (route, masks, want, got))
     k.press(sh, C)
     k.run(sh, 20)
     check(drawn()[-1] == ("CARD" if want == "QUIET" else "QUIET"), "the buttons work again")

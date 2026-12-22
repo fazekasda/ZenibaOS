@@ -34,7 +34,7 @@ SETUP, NAME, CONTACT, PICKER, PLAY, RESULT, BREAK = range(7)
 FRAME_MS = 125  # the name card, 8 updates a second
 FRAMES = 40  # one cycle of its artwork, five seconds
 LIVE_MS = 40  # a game that runs by itself
-RETRY_MS = 100  # after a frame the display did not take
+RETRY_MS = 10  # until the panel can take a new screen; a frame needs about 8
 IDLE_MS = 30000  # contacts, the picker and results
 PLAY_IDLE_MS = 90000
 # The queue holds eight events. The shell posts EV_RESUMED once and does not
@@ -89,6 +89,7 @@ class App:
         self.noted = []  # button masks and TICKs waiting for an empty queue
         self.back = False  # the app was resumed
         self.flood = False  # EV_RESUMED may be lost: drop what is queued
+        self.hide = False  # but C was among it
         self.screen = SETUP
         self.topic = 0
         self.frame = 0
@@ -126,10 +127,10 @@ class App:
         period, ms = 0, None
         if self.live:
             period = LIVE_MS
-        elif self.screen == NAME and self.cfg.motion:
-            period = FRAME_MS
         elif self.dirty:
             ms = RETRY_MS
+        elif self.screen == NAME and self.cfg.motion:
+            period = FRAME_MS
         elif self.deadline is not None:
             ms = max(1, time.ticks_diff(self.deadline, time.ticks_ms()))
         if period and self.timer is not None and self.period == period:
@@ -150,8 +151,7 @@ class App:
     # ---- events ----
 
     def note(self, item):
-        if not self.flood:
-            self.noted.append(item)
+        self.noted.append(item)
         self.drain()
 
     def tick(self, handle):
@@ -164,6 +164,7 @@ class App:
 
     def resumed(self):
         self.noted = []
+        self.hide = False  # that C was pressed before the hold
         self.back = True
         self.drain()
 
@@ -171,13 +172,19 @@ class App:
         left = z.queued(0)
         if left >= FULL:
             self.flood = self.back = True
+        if self.flood:
+            # Whether these came before a hold or after it is unknown. Drop
+            # them, but a wearer who pressed C gets the break either way.
+            self.hide = self.hide or any(item & C for item in self.noted)
             self.noted = []
         if left:
             return
         noted, self.noted = self.noted, []
         if self.back:
-            self.back = self.flood = False
-            self.show(self.screen if self.screen in (SETUP, BREAK) else NAME)
+            if self.screen not in (SETUP, BREAK):
+                self.show(BREAK if self.hide else NAME)
+            self.back = self.flood = self.hide = False
+            self.fresh = True
         for item in noted:
             if item == TICK:
                 self.step()
@@ -196,17 +203,22 @@ class App:
             self.show(NAME)
             return
         self.moving = self.live
-        if self.screen == NAME and self.cfg.motion:
+        if self.screen == NAME and self.cfg.motion and not self.dirty:
             self.frame = (self.frame + 1) % FRAMES
             self.moving = True
 
     def settle(self):
         """Draws once for all that was handled, then sets the timer."""
         # While the last frame is on its way to the panel, drawing would wait
-        # for it. Leave a moving frame out and stay free for the buttons.
-        if self.fresh and not self.live or (self.fresh or self.moving or self.dirty) and b.ready():
+        # for it and hold up the buttons. A new screen is then drawn by the
+        # retry timer, as whatever the screen is by that time. A moving frame
+        # is left out.
+        new = self.fresh or self.dirty
+        if (new or self.moving) and b.ready():
             self.paint()
-        if self.fresh:
+        elif self.fresh:
+            self.dirty = True
+        if self.fresh or new and not self.dirty:
             # The inactivity time starts once the screen is up: a QR code can
             # take a while to make.
             self.touch()

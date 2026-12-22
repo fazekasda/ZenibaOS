@@ -15,6 +15,20 @@ BUTTONS, RESUMED = 0x4201, 0x4202
 WRAP = 1 << 30  # time.ticks_ms() on the badge
 DOUBLES = ("_zeniba", "_zeniba_board", "cart", "cqr", "escape", "runner", "circuit", "settings")
 
+REAL = {}
+
+
+def setUpModule():
+    REAL.update((name, sys.modules[name]) for name in DOUBLES if name in sys.modules)
+
+
+def tearDownModule():
+    # Tests of the real modules may follow in the same process.
+    for name in DOUBLES:
+        sys.modules.pop(name, None)
+    sys.modules.update(REAL)
+
+
 CONTACTS = [
     ("Email", "mailto:pixel@example.org"),
     ("GitHub", "https://github.com/pixel"),
@@ -63,6 +77,7 @@ class Badge:
         self.ops, self.shown, self.frames = [], [], 0
         self.busy = False
         self.timeouts = 0
+        self.waits = 0  # drawing calls that had to wait for the last frame
         self.fits = options.get("fits", True)
         self.qr = options.get("qr", True)
         self.qr_ms = options.get("qr_ms", 0)
@@ -89,6 +104,8 @@ class Badge:
         for name, names in mods.items():
             m = sys.modules[name] = types.ModuleType(name)
             m.__dict__.update(names)
+        for name in options.get("without", ()):
+            sys.modules[name] = None  # the import fails, also where the real module is installed
         sys.path.insert(0, APP_DIR)
         try:
             spec = importlib.util.spec_from_file_location("citizen_main", os.path.join(APP_DIR, "main.py"))
@@ -125,6 +142,7 @@ class Badge:
         if self.timeouts:
             self.timeouts -= 1
             raise OSError(110)
+        self.waits += self.busy
         self.busy = False
 
     def fill(self, x, y, w, h, color):
@@ -295,6 +313,12 @@ class Contact(unittest.TestCase):
             self.assertIn(text, b.shown)
             self.assertFalse([o for o in b.shown if isinstance(o, tuple) or "pixel" in o])
 
+    def test_missing_encoder(self):
+        b = Badge(without=("cqr",))
+        b.press(UP)
+        self.assertEqual(b.shown[0], "EMAIL")
+        self.assertIn("NO CODE COULD BE MADE", b.shown)
+
     def test_timeout_starts_once_the_code_is_up(self):
         b = Badge(qr_ms=5000)
         b.press(UP)
@@ -453,6 +477,56 @@ class Play(unittest.TestCase):
         b.run(1000)
         self.assertEqual(Game.made[0].log, log)
 
+    def crash(self):
+        """The runner ends while its last frame is still being sent."""
+        b = Badge()
+        b.press(B, DOWN, B)
+        b.run(80)
+        b.busy = True
+        b.waits = 0
+        Game.outcome = (False, ("DISTANCE 12",))
+        b.run(40)
+        self.assertEqual(b.main.APP.screen, b.main.RESULT)
+        self.assertIsNone(b.main.APP.game)
+        self.assertEqual(b.screen(), ("game", "runner"))
+        return b
+
+    def test_result_waits_for_a_busy_panel_without_blocking(self):
+        b = self.crash()
+        frames = b.frames
+        b.run(300)
+        self.assertEqual((b.waits, b.frames), (0, frames))
+        b.busy = False
+        b.run(10)
+        self.assertIn("RUN OVER", b.shown)
+        self.assertEqual((b.waits, b.frames), (0, frames + 1))
+        b.run(29000)
+        self.assertEqual(b.frames, frames + 1)
+        b.run(1000)
+        self.assertEqual(b.screen()[0], "card")
+
+    def test_hide_replaces_a_result_that_was_never_drawn(self):
+        b = self.crash()
+        (handle, (_, callback, _)), = b.timers.items()
+        b.press(C)
+        self.assertEqual((b.main.APP.screen, b.waits), (b.main.BREAK, 0))
+        callback((0, 1), handle)  # the redraw meant for the result
+        frames = b.frames
+        b.busy = False
+        b.run(10)
+        self.assertEqual((b.shown, b.frames, b.timers, b.waits), ([HIDDEN], frames + 1, {}, 0))
+
+    def test_no_screen_waits_for_the_panel(self):
+        for route in ((A,), (UP,), (B,), (B, B), (C,)):
+            b = Badge()
+            b.busy, b.waits = True, 0
+            b.press(*route)
+            b.run(50)
+            self.assertEqual((b.waits, b.frames), (0, 1))
+            b.busy = False
+            b.run(10)
+            self.assertEqual(b.frames, 2)
+
     def test_callback_of_an_earlier_round(self):
         b = Badge()
         b.press(B, DOWN, B)
@@ -544,13 +618,21 @@ class Resume(unittest.TestCase):
         self.assertEqual(b.screen(), ("code", CONTACTS[0][1]))
 
     def test_a_full_queue_may_have_lost_the_resume(self):
-        for route, shown in (((C,), HIDDEN), ((UP,), ("card", "ONE"))):
-            b = Badge()
-            b.press(*route)
-            b.deliver(C, UP, C, UP, C, UP, C, UP)
-            self.assertEqual(b.screen(), shown)
-        b.press(UP)  # input works again
-        self.assertEqual(b.screen()[0], "code")
+        name = ("card", "ONE")
+        for events, on_break, outside in (
+                ((C, UP) * 4, HIDDEN, HIDDEN), ((UP,) * 7 + (C,), HIDDEN, HIDDEN), ((C,) + (UP,) * 7, HIDDEN, HIDDEN),
+                ((UP | C,) + (UP,) * 7, HIDDEN, HIDDEN), ((UP, B) * 4, HIDDEN, name),
+                # The resume did arrive: C came before the hold, then after it.
+                ((C,) * 7 + (RESUMED,), HIDDEN, name), ((UP,) * 6 + (RESUMED, C), HIDDEN, HIDDEN)):
+            for route, shown in (((C,), on_break), ((), outside), ((UP,), outside), ((B, DOWN, B), outside)):
+                b = Badge()
+                b.press(*route)
+                frames = b.frames
+                b.deliver(*events)
+                self.assertEqual((b.screen(), b.frames), (shown, frames + 1), (route, events))
+                self.assertIsNone(b.main.APP.game)
+                b.press(C)  # input works again
+                self.assertEqual(b.screen(), name if shown == HIDDEN else HIDDEN)
 
     def test_queued_presses_without_a_hold_all_count_and_draw_once(self):
         b = Badge()
