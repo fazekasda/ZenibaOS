@@ -104,6 +104,16 @@ against FREE_MIN_NETNATIVE is pinned too: the full image is below it, a known
 gap that a separate budget change must settle. The 320 KiB reserve itself is
 not changed by N81.
 
+The CTF image audit (CTF11) runs with `--ctf`, against the N45 image, the V1
+candidate and the HTTP subset image (`tufty2350-ctf`, which links the HTTP
+server and its lwIP transport). It checks the flash layout, the V1 digest and
+the image's own version string and board name, that the server and the
+transport that feeds it are linked, and that no WebSocket, mDNS, portal,
+discovery, radio claim, WLAN alias or access point symbol is.
+The frozen set must be the N45 set. Firmware use, free space, the distance to
+FREE_MIN_NETNATIVE, static SRAM, the GC heap and the static SRAM of the server
+and the transport are pinned in CTF_PINS, and so is the reserve verdict.
+
 Writes report.txt, budget.txt and picotool.txt to --out. Exits 1 on
 any failed check. The runtime library and the Arm/soft-float ABI belong
 to the abiCheck target, not this audit.
@@ -1539,6 +1549,173 @@ def full_main(args):
     return finish(args.out, budget)
 
 
+# ---- CTF11: the HTTP subset image ----
+
+CTF_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS CTF)"
+CTF_VERSION = "bw-1.29.0-gc-zenibaos-ctf"
+# The server is useful only with its transport: znhl_start binds the table,
+# znhl_step runs the server, and zn_tcp_listen_open is reachable from the
+# image only through that table. The full image has the first symbol and none
+# of the others.
+CTF_FEATURE_SYMBOLS = (
+    ("HTTP server reply", "znx_http_server_reply"),
+    ("transport start", "znhl_start"),
+    ("transport step", "znhl_step"),
+    ("transport stop", "znhl_stop"),
+    ("TCP listen leaf", "zn_tcp_listen_open"),
+)
+# Symbols of what the image leaves out, by the prefix of each source file's
+# exported names. The stock mDNS responder of lwIP (mdns_resp_*) is part of
+# every image and is not one of these.
+CTF_ABSENT_PREFIXES = (
+    ("WebSocket", ("znws_", "znx_ws_", "_ZN8zenibaos3net3ffi2ws", "_ZN8zenibaos3net2ws")),
+    ("mDNS", ("zn_mdns_",)),
+    ("portal", ("znpt_", "znx_portal_", "zn_portal_", "_ZN8zenibaos3net3ffi6portal")),
+    ("discovery", ("znd_",)),
+    ("radio", ("znr_", "zrb_", "znw_", "zn_ap_", "znx_radio_", "_ZN8zenibaos3net3ffi5radio")),
+)
+CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
+# Measured on the image of this change (CTF11). reserve_distance is free
+# minus FREE_MIN_NETNATIVE: negative while the image misses the reserve.
+CTF_PINS = {
+    "firmware_use": 1823740,
+    "free": 273412,
+    "reserve_distance": -54268,
+    "static_sram": 338104,
+    "gc_heap": 173892,
+    "http_static": 43848,
+    "transport_static": 3488,
+}
+CTF_RESERVE_VERDICT = "below"
+
+
+def ctf_static(elf, rows):
+    """The static SRAM of the HTTP server and of its transport, in bytes."""
+    return {
+        "http_static": object_static(rows, FULL_HTTP_OBJECTS) + symbol_static(elf, FULL_HTTP_RUST),
+        "transport_static": object_static(rows, CTF_TRANSPORT_OBJECTS),
+    }
+
+
+def ctf_feature_checks(elf, frozen_ctf, frozen_n45):
+    """What the CTF image links, leaves out and freezes, as
+    (ok, label, detail) triples."""
+    out = []
+    for label, sym in CTF_FEATURE_SYMBOLS:
+        out.append((sym in elf.symbols, f"ctf: {label} is linked", f"symbol {sym}"))
+    for label, prefixes in CTF_ABSENT_PREFIXES:
+        present = sorted(n for n in elf.symbols if n.startswith(prefixes))
+        out.append((not present, f"ctf: no {label} symbol is linked", f"present {present[:5]}"))
+    out.append((not elf.undefined, "ctf: no strong undefined symbol in the ELF",
+                f"undefined {sorted(elf.undefined)[:5]}"))
+    out.append((sorted(frozen_ctf) == sorted(frozen_n45),
+                "ctf: the frozen modules are the N45 set, unchanged",
+                f"ctf {len(frozen_ctf)}, N45 {len(frozen_n45)}"))
+    return out
+
+
+def ctf_pin_checks(measured):
+    """The pinned measurements and the reserve verdict of the CTF image as
+    (ok, label, detail) triples."""
+    out = []
+    for name, value in CTF_PINS.items():
+        got = measured[name]
+        out.append((got == value, f"ctf: {name} is the pinned measurement",
+                    f"measured {got}, pinned {value}"))
+    verdict = reserve_verdict(measured["free"], FREE_MIN_NETNATIVE)
+    out.append((verdict == CTF_RESERVE_VERDICT,
+                "ctf: the free space against the 320 KiB reserve is the pinned verdict",
+                f"{measured['free']} bytes, {verdict} the reserve by "
+                f"{abs(measured['free'] - FREE_MIN_NETNATIVE)} bytes, pinned {CTF_RESERVE_VERDICT}"))
+    return out
+
+
+def ctf_budget_lines(measured, n45):
+    """The CTF image against the N45 image, figure by figure."""
+    rows = ["== CTF image against the N45 image"]
+    for name in CTF_PINS:
+        a, b = measured[name], n45[name]
+        rows.append(f"{name:<20} ctf {a:>8}  N45 {b:>8}  delta {a - b:+d}")
+    rows.append(f"reserve verdict: {reserve_verdict(measured['free'], FREE_MIN_NETNATIVE)} the "
+                f"320 KiB reserve, distance {measured['reserve_distance']:+d} bytes")
+    return rows
+
+
+def ctf_main(args):
+    """The CTF11 audit: the HTTP subset image against V1 and the N45 image."""
+    ctf_uf2 = args.ctf_image / "zenibaos-ctf.uf2"
+    ctf_elf_path = args.ctf_image / "zenibaos-ctf.elf"
+    ctf_map_path = args.ctf_image / "zenibaos-ctf.elf.map"
+    nn_uf2 = args.image / "zenibaos-netnative.uf2"
+    nn_elf_path = args.image / "zenibaos-netnative.elf"
+    nn_map_path = args.image / "zenibaos-netnative.elf.map"
+    cand_uf2 = args.candidate / "zenibaos-v1-candidate.uf2"
+    for path in (ctf_uf2, ctf_elf_path, ctf_map_path, nn_uf2, nn_elf_path, nn_map_path, cand_uf2):
+        check(path.is_file(), f"artifact exists: {path}")
+    if failures:
+        return finish(args.out)
+
+    # Identity: the image names itself and neither of the other two.
+    rc, info = run(["picotool", "info", "-a", str(ctf_uf2)])
+    picotool_text.append(f"== ctf: {ctf_uf2}\n{info}")
+    check(rc == 0, "picotool info succeeds on the CTF UF2")
+    check(re.search(rf"^ version:\s+{re.escape(CTF_VERSION)}\s*$", info, re.M) is not None,
+          "ctf: the UF2 names the CTF version string")
+    ctf_blob = ctf_elf_path.read_bytes()
+    check(CTF_BOARD in ctf_blob, "ctf: the ELF carries the CTF board name")
+    check(NN_BOARD not in ctf_blob and V1_BOARD not in ctf_blob,
+          "ctf: the ELF carries no netnative or V1 board name")
+    others = [v for v in (NN_VERSION, V1_VERSION) if v.encode() in ctf_blob]
+    check(not others, "ctf: the ELF carries no netnative or V1 version string", f"present {others}")
+
+    rc, layout_out = run([sys.executable, str(args.layout), "--layout", str(args.layout_header),
+                          "--elf", str(ctf_elf_path), "--uf2", str(ctf_uf2),
+                          "--elf", str(nn_elf_path), "--uf2", str(nn_uf2)])
+    check(rc == 0, "the CTF and N45 images fit the V1 flash layout")
+    fw = re.findall(r"firmware use: (\d+) bytes \(.*?\), (\d+) bytes \(\d+ KiB\) free", layout_out)
+    check(len(fw) == 2, "layout.py reports one firmware use per image", str(fw))
+    if len(fw) != 2:
+        return finish(args.out)
+    for ok, label, detail in layout_checks(layout_table(args.layout_header.read_text())):
+        check(ok, label, detail)
+
+    ctf_sha, nn_sha = sha256(ctf_uf2), sha256(nn_uf2)
+    for ok, label, detail in digest_checks(sha256(cand_uf2), ctf_sha):
+        check(ok, label, detail)
+    check(ctf_sha != nn_sha, "the CTF UF2 digest differs from the N45 digest",
+          f"ctf {ctf_sha}, N45 {nn_sha}")
+
+    def measure(elf, facts, map_path, figures):
+        use, free = (int(v) for v in figures)
+        return {
+            "firmware_use": use, "free": free, "reserve_distance": free - FREE_MIN_NETNATIVE,
+            "static_sram": static_sram(facts),
+            "gc_heap": facts["symbols"]["__GcHeapEnd"] - facts["symbols"]["__GcHeapStart"],
+            **ctf_static(elf, map_input_sections(map_path.read_text())),
+        }
+
+    ctf_elf, nn_elf = Elf(ctf_blob), Elf(nn_elf_path.read_bytes())
+    ctf_facts, nn_facts = elf_facts(ctf_elf), elf_facts(nn_elf)
+    measured = measure(ctf_elf, ctf_facts, ctf_map_path, fw[0])
+    n45 = measure(nn_elf, nn_facts, nn_map_path, fw[1])
+    try:
+        cfg = config(args.source)
+    except Unresolved as e:
+        check(False, "the configuration headers resolve", str(e))
+        return finish(args.out)
+    for ok, label, detail in (
+            budget_checks("ctf", ctf_facts, cfg["lwip"], cfg["tls"], measured["free"], None)
+            + ctf_feature_checks(ctf_elf, ctf_facts["frozen"], nn_facts["frozen"])
+            + ctf_pin_checks(measured)):
+        check(ok, label, detail)
+    budget = ctf_budget_lines(measured, n45)
+    report.append("")
+    report.append(f"ctf UF2  sha256 {ctf_sha}  {ctf_uf2.stat().st_size} bytes")
+    report.extend(budget)
+    print("\n".join(budget))
+    return finish(args.out, budget)
+
+
 def finish(out_dir, budget=()):
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "report.txt").write_text("\n".join(report) + "\n")
@@ -1588,6 +1765,10 @@ def main():
                    help="audit the N81 full image (--full-image) against --image and --candidate")
     p.add_argument("--full-image", type=pathlib.Path,
                    help="the full-feature image derivation for --full")
+    p.add_argument("--ctf", action="store_true",
+                   help="audit the CTF11 image (--ctf-image) against --image and --candidate")
+    p.add_argument("--ctf-image", type=pathlib.Path,
+                   help="the HTTP subset image derivation for --ctf")
     args = p.parse_args()
 
     if args.full:
@@ -1595,6 +1776,12 @@ def main():
             if getattr(args, name) is None:
                 p.error(f"--full needs --{name.replace('_', '-')}")
         return full_main(args)
+
+    if args.ctf:
+        for name in ("ctf_image", "image", "candidate", "source", "layout", "layout_header", "out"):
+            if getattr(args, name) is None:
+                p.error(f"--ctf needs --{name.replace('_', '-')}")
+        return ctf_main(args)
 
     if args.extract_pins:
         if args.elf is None or args.inputs is None:

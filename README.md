@@ -37,6 +37,7 @@ Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build o
 | `tufty2350-u03-settings` | The Settings menu (display, boot apps, clock) and the file browser | [Settings and files](docs/settings-files.md) |
 | `tufty2350-u04-refapps` | The worker network facade, screen off and sleep | [Reference apps](docs/reference-apps.md) |
 | `tufty2350-v1-candidate` | All of the above in one image | [V1 qualification](docs/v1-qualification.md) |
+| `tufty2350-ctf` | An experiment outside V1: the native networking image with an HTTP server | [CTF networking image](docs/ctf-network.md) |
 
 ## Documentation
 
