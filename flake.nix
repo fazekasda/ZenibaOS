@@ -338,6 +338,12 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # Task CTF01. The CTF's phone rounds on both Pythons, with planted
+          # defects.
+          ctf-rounds-tests = import ./tests/ctf/rounds.nix {
+            inherit pkgs;
+            inherit (launcher) port;
+          };
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
           # Task N03. The renamed netnative image audit and the image ABI
