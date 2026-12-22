@@ -106,6 +106,12 @@ void harness_core_locked(void) {
 
 cyw43_t cyw43_state;
 
+/* The driver is up while cyw43_poll is set: cyw43_ensure_up() sets it when it
+ * powers the chip, and cyw43_deinit() clears it. */
+static void fake_poll(void) {
+}
+void (*cyw43_poll)(void);
+
 #define LOG_MAX 32
 static struct {
     int link;            /* what cyw43_wifi_link_status reports */
@@ -176,6 +182,7 @@ void cyw43_wifi_set_up(cyw43_t *self, int itf, bool up, uint32_t country) {
                 return;
             }
             drv.powered = true;
+            cyw43_poll = fake_poll;
             drv.pm = CYW43_DEFAULT_PM;
         }
         if ((self->itf_state & (1u << itf)) == 0) {
@@ -685,6 +692,7 @@ static void reset(const char *name) {
     power_off();
     memset(&cyw43_state, 0, sizeof(cyw43_state));
     memset(&drv, 0, sizeof(drv));
+    cyw43_poll = NULL;
     static const uint8_t mac[6] = {0x28, 0xcd, 0xc1, 0x00, 0x00, 0x01};
     static const uint8_t bssid[6] = {0x02, 0x00, 0x00, 0xaa, 0xbb, 0xcc};
     memcpy(drv.mac, mac, 6);

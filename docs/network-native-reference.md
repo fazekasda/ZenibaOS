@@ -24,11 +24,11 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
 | Image | Build | UF2 sha256 | Status |
 | --- | --- | --- | --- |
 | V1 candidate (rollback) | `nix build .#tufty2350-v1-candidate` | `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb` | Default V1 image. Keeps 415,776 bytes free. |
-| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `2a905dc8a5a7a2faba2bf85280e29b0ce99cbd6581e0edeeda0279c32ac9e189` | Experimental native service image (N45). Hardware gate H01 open. Keeps 338,244 bytes free, 10,564 above the 320 KiB reserve. |
-| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `0bf24da5b8d78fb040452401cc252484f89037594781d49a30bda7a966083e28` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 186,420 bytes free, 141,260 bytes short of the reserve. |
+| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `7ad1a19f4cf1bb0eefe76ef7009666e03038975aa31506000c3cf24ed74c162f` | Experimental native service image (N45). Hardware gate H01 open. Keeps 336,932 bytes free, 9,252 above the 320 KiB reserve. |
+| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `a1b51930205b12a11f7af2f9a3ce8ecfd90624dab989775e850208d4abdefa21` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 185,092 bytes free, 142,588 bytes short of the reserve. |
 
-The digests above and the memory figures below were rebuilt and measured on
-`main` at `1d7458b` (22 December 2026).
+The digests above and the memory figures below were rebuilt and measured
+with the network shutdown watchdog cover (22 December 2026).
 
 The netnative candidate image does not contain the HTTP server, WebSocket, mDNS, portal or
 walk-up features. Only the full-feature image links them, and it is not
@@ -36,6 +36,86 @@ promotable at its current free space.
 
 The partition table and every volume offset are the V1 ones in all three images
 (the layout check in the audit).
+
+## Shutdown watchdog cover
+
+Both native images arm the RP2350 watchdog around every stop of the network
+service, so a stop that never returns reboots the badge instead of freezing it.
+The cover is in `firmware/runtime/zeniba_net_cover.c`. It holds for:
+
+- a soft reset (Ctrl-D, the end of a VM): the stop of the operations, the
+  network lifetimes, the service and `znet`;
+- `Service.shutdown()`, which the shell calls for Sleep and USB disk mode.
+
+The timeout is `ZNC_COVER_MS`, 12 seconds. With the radio up, the stop path
+makes at most three radio ioctls: the leave, then the signal and BSSID reads
+only when the last observation still reads the link as up. The MAC read comes
+from the board, not the chip, and issues none. The pinned cyw43 driver bounds
+each ioctl at 2 seconds: 1 second for bus credit and 1 second for the reply.
+MicroPython
+sets `CYW43_IOCTL_TIMEOUT_US` to 1 second in `extmod/cyw43_config_common.h`,
+over the driver's own 500 ms default. So the radio part is at most 6 seconds.
+The watchdog counts at most about 16.7 seconds.
+
+With the radio driver down, the stop makes no radio call. Every cyw43 ioctl
+first runs `cyw43_ensure_up()`, which powers the chip and downloads its
+firmware when the driver is down. The station leave in `firmware/net/station.c`
+therefore skips the driver then, and only clears its own view of the network.
+The published offline link is the same as before.
+
+On one retail Tufty 2350 on 22 December 2026, the longest soft reset took
+65.8 ms and the longest `Service.shutdown()` 62.0 ms. A soft reset with a
+half-started driver took 1,417 ms, which matches a leave that powered the radio
+up. That bench run used the image before this change, and the radio-down stop
+has not been timed on a badge since.
+
+A watchdog a guest armed (`machine.WDT`) keeps its deadline when that deadline
+is earlier, and is enabled again with its remaining time after the stop. A
+guest's words in watchdog scratch 0 and 1 (`machine.mem_backup`) are saved when
+the cover arms and put back after the stop. After a normal stop the cover is
+off.
+
+When the cover reboots the badge, the next boot reports it once. The first VM
+prints this line on the console:
+
+```text
+ZenibaOS: network shutdown (<caller>) hung at step <step>; the watchdog rebooted
+```
+
+`<caller>` is `soft reset`, `shutdown` or `vm end`. `zeniba_netsvc.shutdown_hang()`
+returns `(caller, step, earlier)` for the rest of that boot, and `None` on any
+other boot. `earlier` is `True` when a guest's earlier watchdog deadline was
+kept. The record lives in watchdog scratch registers 0 and 1 and carries a
+magic and a check word. The next boot clears it, and leaves other words in
+those registers alone. It is reported only when the watchdog's timer caused the
+reset. A power-on or a RESET press clears the watchdog's reset reason, so an old
+record is not reported then, and an intentional reboot replaces the SDK magic
+in scratch 4. The power manager's reset flags are not read: the watchdog's
+reset leaves them showing the power-on or RESET press that started the boot
+chain. A hang overwrites a guest's words in scratch 0 and 1. The reboot after a
+hang starts ZenibaOS, not USB disk mode.
+
+The cyw43 driver's wait hook in the native images no longer runs MicroPython's
+scheduler. A Ctrl-C or any other pending exception raised during a radio wait
+(power-up, join) is now raised after the call returns, instead of unwinding
+through the driver and its locks. Only the USB device task runs during the
+wait. The V1 image keeps MicroPython's hook.
+
+`nix build .#tufty2350-netnative-test-stuck-shutdown` builds a test-only image in
+which every covered stop spins forever at the step `test stall`. It exists only
+for the bench run that proves the cover, and it is not part of any default or
+release package. Do not flash it for anything else. Each path stalls:
+
+- Soft reset: Ctrl-C, then Ctrl-D at the console. Expect
+  `("soft reset", "test stall", False)`.
+- Sleep: the Sleep row of the launcher. Expect `("shutdown", "test stall", False)`.
+- USB disk mode: the USB disk mode row. Expect `("shutdown", "test stall", False)`.
+
+Sleep and USB disk mode stop the network only while the service runs, so boot
+normally (not a safe boot) first. About 12 seconds after the stall the badge
+restarts into ZenibaOS. Read `zeniba_netsvc.shutdown_hang()` at the REPL then.
+The console line is printed at the first VM start, which can come before a
+host opens the serial port.
 
 ## Compatibility matrix
 
@@ -167,25 +247,25 @@ map and the layout tool. They are static. They are not runtime measurements.
 
 | Figure | Candidate | Full | V1 candidate |
 | --- | --- | --- | --- |
-| Firmware partition use (of 2,097,152) | 1,758,908 | 1,910,732 | 1,681,376 |
-| Firmware free | 338,244 | 186,420 | 415,776 |
-| Free against the 320 KiB native reserve (327,680) | +10,564 | -141,260 | n/a (V1 floor 384 KiB) |
-| Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 290,712 | 419,716 | 232,744 |
-| SRAM GC heap (linker symbols) | 221,284 | 92,280 | 279,252 |
+| Firmware partition use (of 2,097,152) | 1,760,220 | 1,912,060 | 1,681,376 |
+| Firmware free | 336,932 | 185,092 | 415,776 |
+| Free against the 320 KiB native reserve (327,680) | +9,252 | -142,588 | n/a (V1 floor 384 KiB) |
+| Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 290,752 | 419,756 | 232,744 |
+| SRAM GC heap (linker symbols) | 221,244 | 92,240 | 279,252 |
 | lwIP static total (pools, heap) | 27,595 | not in the full report (pool and heap checks pass) | 27,595 |
 | lwIP heap `ram_heap` | 8,019 (`MEM_SIZE` 8000) | 8,019 | 8,019 |
 | WebSocket static SRAM | not linked | 35,370 | not linked |
 | HTTP server static SRAM | not linked | 45,368 | not linked |
 | Discovery static SRAM (publish, browse, binding) | not linked | 46,324 | not linked |
 | Frozen Python modules | 73 | 73 | 82 |
-| TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 92,280) | 40,960 |
+| TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 92,240) | 40,960 |
 
-Full against the candidate: firmware use +151,824, static SRAM +129,004, GC heap
+Full against the candidate: firmware use +151,840, static SRAM +129,004, GC heap
 -129,004, frozen modules unchanged.
 
 The full image's pins in `experiment/netnative/audit.py` are `FULL_PINS`:
-`firmware_use` 1910732, `free` 186420, `static_sram` 419716, `gc_heap` 92280,
-`ws_static` 35370, `http_static` 45368 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 141,260 bytes, and the audit pins
+`firmware_use` 1912060, `free` 185092, `static_sram` 419756, `gc_heap` 92240,
+`ws_static` 35370, `http_static` 45368 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 142,588 bytes, and the audit pins
 that verdict as `below` (`FULL_RESERVE_VERDICT`). On this change,
 `nix build .#checks.x86_64-linux.tufty2350-netnative-full` reran the N81 audit, and every pinned value above matched its measurement.
 

@@ -102,6 +102,12 @@ void harness_core_locked(void) {
 
 cyw43_t cyw43_state;
 
+/* The driver is up while cyw43_poll is set: cyw43_ensure_up() sets it when it
+ * powers the chip, and cyw43_deinit() clears it. */
+static void fake_poll(void) {
+}
+void (*cyw43_poll)(void);
+
 #define LOG_MAX 32
 static struct {
     int link;            /* what cyw43_wifi_link_status reports */
@@ -176,6 +182,7 @@ void cyw43_wifi_set_up(cyw43_t *self, int itf, bool up, uint32_t country) {
                 return;
             }
             drv.powered = true;
+            cyw43_poll = fake_poll;
             drv.pm = CYW43_DEFAULT_PM;
         }
         if ((self->itf_state & (1u << itf)) == 0) {
@@ -239,6 +246,11 @@ int cyw43_wifi_leave(cyw43_t *self, int itf) {
     (void)self;
     (void)itf;
     driver_entry("leave");
+    if (cyw43_poll == NULL) {
+        /* The ioctl runs cyw43_ensure_up(), which powers the chip. */
+        drv.powered = true;
+        cyw43_poll = fake_poll;
+    }
     drv.link = CYW43_LINK_DOWN;
     return drv.leave_ret;
 }
@@ -504,6 +516,7 @@ static void reset(const char *name) {
     harness_lock_exit();
     memset(&cyw43_state, 0, sizeof(cyw43_state));
     memset(&drv, 0, sizeof(drv));
+    cyw43_poll = NULL;
     static const uint8_t mac[6] = {0x28, 0xcd, 0xc1, 0x00, 0x00, 0x01};
     static const uint8_t bssid[6] = {0x02, 0x00, 0x00, 0xaa, 0xbb, 0xcc};
     memcpy(drv.mac, mac, 6);
@@ -944,6 +957,57 @@ static void case_driver_refusal(void) {
     pass();
 }
 
+static void case_leave_with_driver_down(void) {
+    reset("leave with the driver down");
+    zn_station_config_t c = config(1);
+
+    /* Nothing powered the radio yet: a leave clears the adapter's view and
+     * never calls the driver, whose ioctl would power the chip first. */
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_LEAVE, NULL) == 0);
+    CLEAN();
+    CHECK(drv.calls == 0);
+    CHECK(!drv.powered && cyw43_poll == NULL);
+    zn_station_observation_t o = observe();
+    CHECK(o.reading == ZN_STATION_IDLE && !o.refused);
+    CHECK(!(snap.valid & ZN_LINK_HAS_SSID));
+
+    /* Joined, then the driver went down (cyw43_deinit): the leave forgets
+     * the network without powering the chip again. */
+    CHECK(bring_up(1));
+    harness_lock_enter();
+    struct netif *n = &cyw43_state.netif[CYW43_ITF_STA];
+    dhcp_release_and_stop(n);
+    netif_remove(n);
+    harness_lock_exit();
+    cyw43_state.itf_state = 0;
+    cyw43_poll = NULL;
+    drv.powered = false;
+    drv.link = CYW43_LINK_DOWN;
+    drv.calls = 0;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_LEAVE, NULL) == 0);
+    CLEAN();
+    CHECK(drv.calls == 0);
+    CHECK(!drv.powered && cyw43_poll == NULL);
+    o = observe();
+    CHECK(o.reading == ZN_STATION_IDLE);
+    CHECK(!(snap.valid & ZN_LINK_HAS_SSID) && snap.ssid_length == 0);
+
+    /* A rejoin with the driver down powers it through set_up only. */
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) == 0);
+    CLEAN();
+    CHECK(strcmp(logged(0), "set_up") == 0);
+    for (int i = 0; i < drv.calls && i < LOG_MAX; i++) {
+        CHECK(strcmp(logged(i), "leave") != 0);
+    }
+
+    /* With the driver up the leave reaches it. */
+    drv.calls = 0;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_LEAVE, NULL) == 0);
+    CHECK(strcmp(logged(0), "leave") == 0);
+    CLEAN();
+    pass();
+}
+
 static void case_rssi_failure(void) {
     reset("rssi failure");
     CHECK(bring_up(1));
@@ -1081,6 +1145,7 @@ int main(void) {
     case_changed_address();
     case_snapshot_keeps_step();
     case_driver_refusal();
+    case_leave_with_driver_down();
     case_rssi_failure();
     case_lock_ownership();
     case_channel_and_bssid();

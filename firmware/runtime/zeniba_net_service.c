@@ -63,6 +63,7 @@
 #include "../net/profile_vfs.h"
 
 #include "modznet.h"
+#include "zeniba_net_cover.h"
 #include "zeniba_net_handover.h"
 #include "zeniba_net_legacy.h"
 #include "zeniba_net_life.h"
@@ -986,19 +987,29 @@ static bool start_service(void) {
 }
 
 // Order: transfers, time query, scan, link, the handover, the bindings.
+// Every caller holds the watchdog cover (zeniba_net_cover.h); each step is
+// recorded, so a hang reboots the badge and names the step it stopped in.
 static void stop_service(void) {
     if (!S.running) {
         return;
     }
     S.running = false;
+    znc_step(ZNC_STEP_SETTINGS);
     zwn_attach(NULL);
+    znc_step(ZNC_STEP_LEGACY);
     znlg_shutdown();
+    znc_step(ZNC_STEP_TRANSFERS);
     znx_xfer_shutdown();
+    znc_step(ZNC_STEP_TIME);
     zn_time_shutdown(&S.tm);
+    znc_step(ZNC_STEP_SCAN);
     zn_scansvc_reset(mp_hal_ticks_ms());
+    znc_step(ZNC_STEP_LEAVE);
     run_action(znx_station_step(mp_hal_ticks_ms(), 2, 0, 0, 0));
     // The link is offline now: publish it, so a restart continues from it.
+    znc_step(ZNC_STEP_OBSERVE);
     observe(mp_hal_ticks_ms());
+    znc_step(ZNC_STEP_SOCKETS);
     CYW43_THREAD_ENTER
     zn_tcp_close_reset(&S.cl, znl_epoch() + 1u);
     zn_tcp_rx_reset(&S.rx, znl_epoch() + 1u);
@@ -1006,8 +1017,10 @@ static void stop_service(void) {
     zn_udp_reset(&S.udp, znl_epoch() + 1u);
     zn_resolver_reset(&S.res);
     CYW43_THREAD_EXIT
+    znc_step(ZNC_STEP_HANDOVER);
     znh_service_stopped();
     znlg_bind(NULL, NULL);
+    znc_step(ZNC_STEP_WIPE);
     wipe_config();
     mbedtls_ctr_drbg_free(&S.drbg);
     mbedtls_entropy_free(&S.entropy);
@@ -1066,7 +1079,19 @@ void zwn_port_unlock(void) {
     }
 }
 
+// Reported once per hardware boot: the serial line at the first VM start,
+// zeniba_netsvc.shutdown_hang() for as long as the boot lasts.
+static bool hang_logged;
+
 void zns_vm_start(void) {
+    znc_boot();
+    uint8_t caller, step;
+    bool earlier;
+    if (!hang_logged && znc_report(&caller, &step, &earlier)) {
+        hang_logged = true;
+        mp_printf(&mp_plat_print, "ZenibaOS: network shutdown (%s) hung at step %s%s; the watchdog rebooted\n",
+            znc_caller_name(caller), znc_step_name(step), earlier ? " (another watchdog's deadline)" : "");
+    }
     vm_started = true;
     mp_thread_mutex_init(&zwn_mutex);
     zwn_owner = 0;
@@ -1076,11 +1101,28 @@ void zns_vm_start(void) {
     zwn_init(&settings_rules);
 }
 
+// Inside a soft reset the runtime's cover is already armed and this one only
+// nests in it. An exception ends this level of the cover and is raised
+// again. The soft reset's own level stays armed then, and reboots the badge
+// instead of leaving it in nlr_jump_fail() (runtime-shutdown-cover.patch).
 void zns_vm_end(void) {
+    znc_arm(ZNC_CALLER_VM_END);
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) != 0) {
+        znc_disarm();
+        nlr_jump(nlr.ret_val);
+    }
+    #ifdef ZNC_TEST_STUCK_SHUTDOWN
+    znc_test_stuck_shutdown();
+    #endif
     stop_service();
+    znc_step(ZNC_STEP_SETTINGS_RESET);
     zwn_reset();
+    znc_step(ZNC_STEP_VOLUME);
     zpv_detach();
     vm_started = false;
+    nlr_pop();
+    znc_disarm();
 }
 
 // ---- the module zeniba_netsvc ------------------------------------------------
@@ -1096,9 +1138,23 @@ static mp_obj_t sv_poll(mp_obj_t self) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(sv_poll_obj, sv_poll);
 
+// The shell's stop_guests() calls this for Sleep and USB disk mode, with the
+// guests stopped. An exception ends this level of the cover and is raised
+// again to the caller, so the cover ends on that path too.
 static mp_obj_t sv_shutdown(mp_obj_t self) {
     (void)self;
+    znc_arm(ZNC_CALLER_SHUTDOWN);
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) != 0) {
+        znc_disarm();
+        nlr_jump(nlr.ret_val);
+    }
+    #ifdef ZNC_TEST_STUCK_SHUTDOWN
+    znc_test_stuck_shutdown();
+    #endif
     stop_service();
+    nlr_pop();
+    znc_disarm();
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(sv_shutdown_obj, sv_shutdown);
@@ -1167,6 +1223,24 @@ static mp_obj_t zns_start(mp_obj_t z) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zns_start_obj, zns_start);
 
+// None, or (caller, step, earlier) when a network shutdown hung and the
+// watchdog cover rebooted the badge before this boot.
+static mp_obj_t zns_shutdown_hang(void) {
+    uint8_t caller, step;
+    bool earlier;
+    if (!znc_report(&caller, &step, &earlier)) {
+        return mp_const_none;
+    }
+    const char *c = znc_caller_name(caller), *s = znc_step_name(step);
+    mp_obj_t items[3] = {
+        mp_obj_new_str(c, strlen(c)),
+        mp_obj_new_str(s, strlen(s)),
+        mp_obj_new_bool(earlier),
+    };
+    return mp_obj_new_tuple(3, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zns_shutdown_hang_obj, zns_shutdown_hang);
+
 static mp_obj_t zns_attach_volume(mp_obj_t fs) {
     zpv_attach(fs);
     return mp_const_none;
@@ -1190,6 +1264,7 @@ static const mp_rom_map_elem_t module_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_start), MP_ROM_PTR(&zns_start_obj)},
     {MP_ROM_QSTR(MP_QSTR_attach_volume), MP_ROM_PTR(&zns_attach_volume_obj)},
     {MP_ROM_QSTR(MP_QSTR_detach_volume), MP_ROM_PTR(&zns_detach_volume_obj)},
+    {MP_ROM_QSTR(MP_QSTR_shutdown_hang), MP_ROM_PTR(&zns_shutdown_hang_obj)},
     {MP_ROM_QSTR(MP_QSTR_LINK_NAMES), MP_ROM_PTR(&link_names)},
 };
 static MP_DEFINE_CONST_DICT(module_globals, module_globals_table);

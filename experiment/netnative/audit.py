@@ -1318,11 +1318,15 @@ FULL_HTTP_RUST = "_ZN8zenibaos3net3ffi11http_server"
 FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse.c.o")
 # Measured on the full image of this change (N81). A different value fails
 # the audit until this table is updated with the new measurement and reason.
+# Remeasured for the network shutdown watchdog cover and the cyw43 wait hook
+# (firmware/runtime/zeniba_net_cover.c, zeniba_cyw43_hook.c), which both
+# images link: firmware use +1,328 bytes, static SRAM +40 bytes (the cover's
+# state, with the two guest scratch words it saves), GC heap -40 bytes.
 FULL_PINS = {
-    "firmware_use": 1910732,
-    "free": 186420,
-    "static_sram": 419716,
-    "gc_heap": 92280,
+    "firmware_use": 1912060,
+    "free": 185092,
+    "static_sram": 419756,
+    "gc_heap": 92240,
     "ws_static": 35370,
     "http_static": 45368,
     "discovery_static": 46324,

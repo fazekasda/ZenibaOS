@@ -14,6 +14,10 @@
 //   zeniba_netsvc.attach_volume(fs)      the volume owner mounted /system
 //   zeniba_netsvc.detach_volume()        ... and is about to unmount it
 //   zeniba_netsvc.LINK_NAMES             ("off", "joining", "up", "lost", "failed")
+//   zeniba_netsvc.shutdown_hang()        None, or (caller, step, earlier) when a
+//                                        network shutdown hung and the watchdog
+//                                        cover rebooted the badge before this
+//                                        boot (zeniba_net_cover.h)
 //   Service.poll() / shutdown() / instance_stopped(slot, generation)
 //   Service.link / power_save            attributes
 //   Service.time_wait_ms() / query_time(host, port)   the zeniba_wifi ones
@@ -23,9 +27,16 @@
 // Rust transfer table, which has its own lock. Core 0 and core 1 never wait
 // for each other for longer than one table call.
 //
+// Shutdowns. Service.shutdown() and zns_vm_end() hold the watchdog cover
+// (zeniba_net_cover.h) while they stop the service, and the soft reset holds
+// it around all of its network stops; a stop that does not return reboots
+// the badge. The first zns_vm_start() of a boot prints one line when the
+// previous boot ended that way.
+//
 // Caller duties of the runtime (the n45 runtime patch):
 //  - zns_vm_start() once the VM is ready, before any script runs.
-//  - zns_vm_end() at the start of a soft reset, after core 1 stopped.
+//  - zns_vm_end() at the start of a soft reset, after core 1 stopped, inside
+//    the soft reset's cover (runtime-shutdown-cover.patch).
 //  - znlg_owner_stopped(slot, generation) wherever an instance's resources
 //    are stopped (zeniba_sv_stop and launch teardown).
 //  - zeniba_runtime.c calls znb_reset() beside znl_reset().

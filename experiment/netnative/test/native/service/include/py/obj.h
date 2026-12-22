@@ -68,6 +68,7 @@ typedef struct { void *ret_val; } nlr_buf_t;
 #define MP_QSTR_znet 30
 #define MP_QSTR_watch 31
 #define MP_QSTR_unwatch 32
+#define MP_QSTR_shutdown_hang 46
 #define MP_QSTR_events 33
 #define MP_QSTR_EVENTS_MAX 34
 #define MP_QSTR_SOURCE_LINK 35

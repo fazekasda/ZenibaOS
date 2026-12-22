@@ -172,6 +172,28 @@
     },
     {
       "attr": "postUnpack",
+      "reason": "Shutdown hang fix: point the cyw43 driver's wait hook at zeniba_cyw43_event_hook, which raises nothing and runs no Python, by the reviewed cyw43-event-hook.patch",
+      "lines": [
+        {
+          "line": "# The cyw43 driver's wait hook raises nothing and runs no Python here:",
+          "count": 1
+        },
+        {
+          "line": "# its callers hold locks across the wait (zeniba_cyw43_hook.c).",
+          "count": 1
+        },
+        {
+          "line": "patch -s -p1 --fuzz=0 -d micropython < /nix/store/HASH-cyw43-event-hook.patch",
+          "count": 1
+        },
+        {
+          "line": "grep -q '^#define CYW43_EVENT_POLL_HOOK zeniba_cyw43_event_hook()$' micropython/extmod/cyw43_config_common.h",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "attr": "postUnpack",
       "reason": "N45: remove the nine replaced V1 Python frozen modules from the image",
       "lines": [
         {
@@ -406,11 +428,11 @@
     },
     {
       "attr": "postUnpack",
-      "reason": "N03/N45: blank separator line in the netnative postUnpack additions",
+      "reason": "N03/N45: blank separator line in the netnative postUnpack additions (one more for the cyw43 wait hook block)",
       "lines": [
         {
           "line": "",
-          "count": 5
+          "count": 6
         }
       ]
     },
@@ -442,6 +464,13 @@
       "sha256": "5f1c5cf1a536218e2bbd2ebfafefc1695014996b0a2e3926a55f61c3e1ee8825",
       "repo_file": "experiment/netnative/patches/lwip-dns-flush.patch",
       "reason": "N23: lwIP DNS table flush patch; byte-identical copy of experiment/netnative/patches/lwip-dns-flush.patch"
+    },
+    {
+      "kind": "source",
+      "name": "cyw43-event-hook.patch",
+      "sha256": "9982f0d2c75e30017aac2b68403f0028ce914c8cc31b43d452ec1df52730dc9e",
+      "repo_file": "experiment/netnative/patches/cyw43-event-hook.patch",
+      "reason": "Shutdown hang fix: MicroPython cyw43 configuration patch, the driver's wait hook raises nothing and runs no Python; byte-identical copy of experiment/netnative/patches/cyw43-event-hook.patch"
     },
     {
       "kind": "source",

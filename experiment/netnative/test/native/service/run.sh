@@ -30,16 +30,21 @@ common=(-std=gnu11 -O1 -g -ffunction-sections -fdata-sections
         -fsanitize=address,undefined -fno-sanitize-recover=all
         -I "$here/include" -I "$root/firmware" -I "$root/firmware/runtime" -I "$root/firmware/net")
 
-# modznet.c and the leaf stubs do not depend on the service source.
+# modznet.c, the leaf stubs and the shutdown cover (on its fake watchdog
+# registers) do not depend on the service source.
 "$cc" "${common[@]}" -c "$root/firmware/runtime/modznet.c" -o "$work/modznet.o"
 "$cc" "${common[@]}" -c "$here/stubs.c" -o "$work/stubs.o"
+fakehw="$root/experiment/netnative/test/native/shutdown_cover/fakehw"
+"$cc" "${common[@]}" -I "$fakehw" -c "$root/firmware/runtime/zeniba_net_cover.c" -o "$work/cover.o"
+"$cc" "${common[@]}" -I "$fakehw" -c "$fakehw/znc_fake_hw.c" -o "$work/fakehw.o"
 
 build() { # output binary, directory holding runtime/zeniba_net_service.c
   local out=$1 dir=$2
   "$cc" "${common[@]}" -DZNS_SERVICE_SOURCE="\"$dir/runtime/zeniba_net_service.c\"" \
     -c "$here/test_service.c" -o "$dir/test_service.o"
   "$cc" -fsanitize=address,undefined -Wl,--gc-sections -o "$out" \
-    "$dir/test_service.o" "$work/modznet.o" "$work/stubs.o" "$rs/libstation.a" \
+    "$dir/test_service.o" "$work/modznet.o" "$work/stubs.o" "$work/cover.o" "$work/fakehw.o" \
+    "$rs/libstation.a" \
     -lpthread -ldl -lm
 }
 
