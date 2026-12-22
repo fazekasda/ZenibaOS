@@ -639,6 +639,23 @@ static void arm_pending_copy(void) {
     znr_lifecycle_saved_join_start(true, 5, ssid, 4, key, 9);
 }
 
+// The committed record a pending copy may replace (N93 follow-up). Needs a boot.
+static void select_old(void) {
+    CHECK(znr_lifecycle_saved_selected((const uint8_t *)"old", 3, (const uint8_t *)"oldkey12", 8));
+    CHECK(znr_lifecycle_stats().saved_selected == 1);
+}
+
+static bool has_selection(void) {
+    zrb_saved_t out;
+    return zrb_saved_selection(&out);
+}
+
+static bool selection_is_old(void) {
+    zrb_saved_t out;
+    return zrb_saved_selection(&out) && out.ssid_len == 3 && memcmp(out.ssid, "old", 3) == 0 &&
+        out.key_len == 8 && memcmp(out.key, "oldkey12", 8) == 0;
+}
+
 static void settle_saved_writes_nothing(void) {
     znr_lifecycle_stats_t before = znr_lifecycle_stats();
     znr_lifecycle_saved_join_settle(true, 5, ZWN_T_SAVED);
@@ -684,8 +701,8 @@ static void pending_copy_wiped_by_vm_reset(void) {
     puts("ok   a VM reset wipes the pending join copy under the port lock");
 }
 
-// A teardown or reset refused off core 0 changes nothing: the copy stays, and the
-// trial's later saved settle stores the network it named.
+// A teardown or reset refused off core 0 changes nothing: the copy and the record "old"
+// stay, and the trial's later saved settle stores the network it named.
 static void settle_saved_stores_copy(void) {
     znr_lifecycle_stats_t before = znr_lifecycle_stats();
     znr_lifecycle_saved_join_settle(true, 5, ZWN_T_SAVED);
@@ -702,6 +719,7 @@ static void settle_saved_stores_copy(void) {
 static void pending_copy_kept_by_refused_quiesce(void) {
     fk_reset();
     boot_ok();
+    select_old();
     arm_pending_copy();
     const znr_lifecycle_owner_t owners[] = {{1, 5}};
     int locks = fk_port_locks;
@@ -711,13 +729,15 @@ static void pending_copy_kept_by_refused_quiesce(void) {
     CHECK(fk_port_locks == locks); // no wipe ran
     CHECK(znr_lifecycle_bound());
     CHECK(znr_lifecycle_stats().quiesce_refused == 1);
+    CHECK(selection_is_old() && znr_lifecycle_stats().saved_changed == 0);
     settle_saved_stores_copy();
-    puts("ok   a quiesce refused off core 0 keeps the pending join copy: a later saved settle stores it");
+    puts("ok   a quiesce refused off core 0 keeps the pending join copy and the record: a later saved settle stores it");
 }
 
 static void pending_copy_kept_by_refused_vm_reset(void) {
     fk_reset();
     boot_ok();
+    select_old();
     arm_pending_copy();
     int locks = fk_port_locks;
     fk_set_core(1);
@@ -726,8 +746,132 @@ static void pending_copy_kept_by_refused_vm_reset(void) {
     CHECK(fk_port_locks == locks);
     CHECK(znr_lifecycle_bound());
     CHECK(znr_lifecycle_stats().vm_reset_refused == 1);
+    CHECK(selection_is_old() && znr_lifecycle_stats().saved_changed == 0);
     settle_saved_stores_copy();
-    puts("ok   a VM reset refused off core 0 keeps the pending join copy: a later saved settle stores it");
+    puts("ok   a VM reset refused off core 0 keeps the pending join copy and the record: a later saved settle stores it");
+}
+
+// ---- N93 follow-up: every wipe path, and the record a dropped copy leaves ------------------
+
+// Before any board start the runtime holds no record, but a pending copy may already be
+// armed. A quiesce on core 0 must wipe it on the never-booted path too: after the first
+// boot, the trial's saved settle stores nothing.
+static void pending_copy_wiped_by_preboot_quiesce(void) {
+    fk_reset();
+    arm_pending_copy();
+    CHECK(znr_lifecycle_quiesce(NULL, 0, 1) == true);
+    CHECK(fk_log_count() == 0);
+    CHECK(fk_port_locks == 1 && fk_port_unlocks == 1);
+    CHECK(znr_lifecycle_stats().saved_changed == 1); // the pending copy forgot the record
+    boot_ok();
+    settle_saved_writes_nothing();
+    puts("ok   a quiesce before any boot wipes the pending join copy: after boot a saved settle stores nothing");
+}
+
+// A VM reset that fails closed (a core 1 caller never leaves) still wipes the copy, and
+// forgets the record the trial could have replaced.
+static void pending_copy_wiped_by_failed_vm_reset(void) {
+    fk_reset();
+    boot_ok();
+    select_old();
+    arm_pending_copy();
+    struct caller c = {0};
+    lc_pause_at("admitted");
+    pthread_t t = start_paused_claim(&c);
+    atomic_bool stop = false;
+    pthread_t clk;
+    CHECK(pthread_create(&clk, NULL, drive_clock, &stop) == 0);
+    int locks = fk_port_locks;
+    CHECK(znr_lifecycle_vm_reset() == false);
+    atomic_store(&stop, true);
+    pthread_join(clk, NULL);
+    CHECK(znr_lifecycle_stats().vm_reset_incomplete == 1);
+    CHECK(fk_port_locks == locks + 1 && fk_port_unlocks == fk_port_locks);
+    CHECK(!has_selection());
+    CHECK(znr_lifecycle_stats().saved_changed == 1);
+    settle_saved_writes_nothing();
+    sem_post(&lc_go);
+    pthread_join(t, NULL);
+    CHECK(c.rc == ZNR_E_BUSY);
+    puts("ok   a failed VM reset wipes the pending join copy and forgets the record");
+}
+
+// Arms a save-join trial whose key does not fit the copy: it runs unstaged.
+static void arm_unstaged_trial(void) {
+    static uint8_t key[70];
+    memset(key, 'k', sizeof key);
+    znr_lifecycle_saved_join_start(true, 5, (const uint8_t *)"home", 4, key, sizeof key);
+}
+
+// The teardown under test, on core 0. Returns its result.
+typedef bool (*teardown_fn)(void);
+
+static bool do_quiesce(void) {
+    const znr_lifecycle_owner_t owners[] = {{1, 5}};
+    return znr_lifecycle_quiesce(owners, 1, 3);
+}
+
+static bool do_vm_reset(void) {
+    return znr_lifecycle_vm_reset();
+}
+
+// Runs a teardown that passes the core check over the record "old" and the pending state
+// arm sets up (NULL: nothing pending). A pending copy, armed or unstaged, forgets the
+// record; with none the record stays.
+static void record_after_teardown(teardown_fn teardown, void (*arm)(void), bool forgotten) {
+    fk_reset();
+    boot_ok();
+    select_old();
+    if (arm != NULL) {
+        arm();
+    }
+    int locks = fk_port_locks;
+    CHECK(teardown() == true);
+    CHECK(fk_port_locks == locks + 1 && fk_port_unlocks == fk_port_locks);
+    if (forgotten) {
+        CHECK(!has_selection());
+        CHECK(znr_lifecycle_stats().saved_changed == 1);
+    } else {
+        CHECK(selection_is_old());
+        CHECK(znr_lifecycle_stats().saved_changed == 0);
+    }
+    // Whatever was pending is gone: a later saved settle of trial 5 writes nothing.
+    znr_lifecycle_stats_t before = znr_lifecycle_stats();
+    znr_lifecycle_saved_join_settle(true, 5, ZWN_T_SAVED);
+    znr_lifecycle_stats_t after = znr_lifecycle_stats();
+    CHECK(after.saved_selected == before.saved_selected);
+    CHECK(after.saved_changed == before.saved_changed);
+    CHECK(forgotten ? !has_selection() : selection_is_old());
+}
+
+static void vm_reset_armed_copy_forgets_record(void) {
+    record_after_teardown(do_vm_reset, arm_pending_copy, true);
+    puts("ok   a VM reset that drops an armed copy forgets the record");
+}
+
+static void vm_reset_unstaged_forgets_record(void) {
+    record_after_teardown(do_vm_reset, arm_unstaged_trial, true);
+    puts("ok   a VM reset that drops an unstaged save-join trial forgets the record");
+}
+
+static void vm_reset_no_copy_keeps_record(void) {
+    record_after_teardown(do_vm_reset, NULL, false);
+    puts("ok   a VM reset with no pending copy keeps the record");
+}
+
+static void quiesce_armed_copy_forgets_record(void) {
+    record_after_teardown(do_quiesce, arm_pending_copy, true);
+    puts("ok   a quiesce that drops an armed copy forgets the record");
+}
+
+static void quiesce_unstaged_forgets_record(void) {
+    record_after_teardown(do_quiesce, arm_unstaged_trial, true);
+    puts("ok   a quiesce that drops an unstaged save-join trial forgets the record");
+}
+
+static void quiesce_no_copy_keeps_record(void) {
+    record_after_teardown(do_quiesce, NULL, false);
+    puts("ok   a quiesce with no pending copy keeps the record");
 }
 
 struct scenario {
@@ -768,6 +912,14 @@ static const struct scenario scenarios[] = {
     {"pending_copy_wiped_by_vm_reset", pending_copy_wiped_by_vm_reset},
     {"pending_copy_kept_by_refused_quiesce", pending_copy_kept_by_refused_quiesce},
     {"pending_copy_kept_by_refused_vm_reset", pending_copy_kept_by_refused_vm_reset},
+    {"pending_copy_wiped_by_preboot_quiesce", pending_copy_wiped_by_preboot_quiesce},
+    {"pending_copy_wiped_by_failed_vm_reset", pending_copy_wiped_by_failed_vm_reset},
+    {"vm_reset_armed_copy_forgets_record", vm_reset_armed_copy_forgets_record},
+    {"vm_reset_unstaged_forgets_record", vm_reset_unstaged_forgets_record},
+    {"vm_reset_no_copy_keeps_record", vm_reset_no_copy_keeps_record},
+    {"quiesce_armed_copy_forgets_record", quiesce_armed_copy_forgets_record},
+    {"quiesce_unstaged_forgets_record", quiesce_unstaged_forgets_record},
+    {"quiesce_no_copy_keeps_record", quiesce_no_copy_keeps_record},
 };
 
 int main(int argc, char **argv) {
@@ -778,6 +930,13 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < sizeof scenarios / sizeof scenarios[0]; i++) {
         if (strcmp(argv[1], scenarios[i].name) == 0) {
             scenarios[i].run();
+            // Every port lock take is released (N93 follow-up): a wipe that leaves the lock held
+            // would block every Settings call from the other core.
+            if (fk_port_locks != fk_port_unlocks) {
+                fprintf(stderr, "FAIL port lock taken %d times, released %d\n", fk_port_locks,
+                    fk_port_unlocks);
+                return 1;
+            }
             return 0;
         }
     }

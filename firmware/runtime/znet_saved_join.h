@@ -55,6 +55,11 @@ typedef struct {
 // Wipes the copy. Safe when nothing is armed.
 void znr_saved_join_drop(znr_saved_join_t *p);
 
+// True when a save-join trial is pending: a copy is armed, or the trial runs unstaged.
+// A teardown that drops a pending trial must not leave the record it may replace
+// (znet_radio_lifecycle.c). Reads only.
+bool znr_saved_join_pending(const znr_saved_join_t *p);
+
 // A join started a trial (arm) or did not. Any earlier copy is dropped first. A join
 // that does not save (arm false) keeps nothing. A save-join (arm true) holds a copy
 // when the values fit the copy's bounds; otherwise it is marked unstaged for trial n,

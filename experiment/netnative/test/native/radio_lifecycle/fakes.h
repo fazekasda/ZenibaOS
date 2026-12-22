@@ -25,7 +25,8 @@ extern int fk_quiet_pending;    // service steps still needed before it reports 
 extern int fk_never_quiet;      // the service never reports quiet (a stuck action)
 extern int fk_steps;            // service steps run (counted, not logged)
 extern uint64_t fk_step_ms;     // clock advance per service step, in ms
-extern int fk_port_locks;      // port lock takes (the lifecycle wipes its pending copy under it)
+extern int fk_port_locks;       // port lock takes (the lifecycle wipes its pending copy under it)
+extern int fk_port_unlocks;     // port lock releases: every scenario must balance them
 
 void fk_set_core(unsigned core);          // the calling thread's core
 void fk_now(uint64_t ms);                 // the monotonic clock, in ms

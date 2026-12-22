@@ -75,6 +75,7 @@ void fk_reset(void) {
     fk_steps = 0;
     fk_step_ms = 10;
     fk_port_locks = 0;
+    fk_port_unlocks = 0;
     service_up = 0;
 }
 
@@ -323,10 +324,13 @@ const znr_service_t *fk_bound_table(void) {
 
 // The port lock the lifecycle takes around its pending-copy wipe (N92 follow-up). The
 // host test has no Settings calls, so the lock is a counted no-op: a scenario can see
-// that the wipe ran under it.
+// that the wipe ran under it, and the test checks after every scenario that each take
+// was released (N93 follow-up).
 int fk_port_locks;
+int fk_port_unlocks;
 void zwn_port_lock(void) {
     fk_port_locks++;
 }
 void zwn_port_unlock(void) {
+    fk_port_unlocks++;
 }

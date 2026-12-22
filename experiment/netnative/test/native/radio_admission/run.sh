@@ -206,8 +206,8 @@ if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ] && [ -f "$work/lk_region.i
 fi
 
 # N92 requirement 2: the pending copy of a join that saves (znet_saved_join.c), run as
-# it is with recording fakes for the saved record. Then seven planted defects in a copy
-# of it must each make the test fail.
+# it is with recording fakes for the saved record. Then each planted defect in a copy
+# of it must make the test fail. The last two are in the pending query (N93 follow-up).
 sj_src=$src/znet_saved_join.c
 if "$cc" "${cflags[@]}" "${inc[@]}" -c "$sj_src" -o "$work/saved-join.o" \
   && "$cc" "${cflags[@]}" "${inc[@]}" -c "$here/saved_join_test.c" -o "$work/saved-join-test.o" \
@@ -224,7 +224,8 @@ if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ]; then
   sj_labels=('join_start_arms_without_arm' 'joining_settle_drops_copy'
     'uncertain_save_keeps_record' 'failed_join_stores' 'settle_ignores_trial'
     'drop_keeps_key' 'start_keeps_earlier_copy' 'unstaged_saved_stores'
-    'unstaged_not_marked' 'unstaged_not_settled')
+    'unstaged_not_marked' 'unstaged_not_settled'
+    'pending_ignores_unstaged' 'pending_always')
   sj_edits=(
     's/    if \(!arm\) \{\n        return;\n    \}/    if (0 \&\& !arm) {\n        return;\n    }/'
     's|case ZWN_T_JOINING:\n        return; // still pending|case ZWN_T_JOINING:\n        break; // still pending|'
@@ -236,6 +237,8 @@ if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ]; then
     's|(// Saved with no copy to record[^\n]*\n\s*)ops->forget\(\);|$1ops->store(p->ssid, p->ssid_len, p->key, p->key_len);|'
     's|        p->unstaged = true;\n        p->n = n;|        p->n = n;|'
     's|if \(!p->armed && !p->unstaged\) \{|if (!p->armed) {|'
+    's#    return p->armed \|\| p->unstaged;#    return p->armed;#'
+    's#    return p->armed \|\| p->unstaged;#    (void)p;\n    return true;#'
   )
   sj_original=$work/original-saved-join.c
   cp "$sj_src" "$sj_original"
