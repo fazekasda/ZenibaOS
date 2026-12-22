@@ -35,10 +35,10 @@ def on_event(ctx, kind, arg):
 | `EBUSY` | The call | Four requests are outstanding. A request counts until its result is taken. |
 | `EINVAL` | `result(n)` | The settings file has more than 2,048 bytes or the page more than 64 KiB, or `n` is not an outstanding request |
 | `EAGAIN` | `result(n)` | The request is not done. This does not occur after its event. |
-| `ESTALE`, `ENOSPC`, `ENODEV` | `result(n)` | Refused before anything was written: the file changed, a limit or the volume is full, or the volume is not mounted |
+| `ESTALE`, `ENOSPC`, `ENODEV` | `result(n)` | Refused before anything was written: the file changed, a limit or the volume is full, or the volume is not mounted. `ENODEV` can also mean that memory ran out: V1's `zeniba_volumes` takes a volume for absent when it finds no memory to look for it. |
 | `ValueError` | `result(n)` | The season has other rules. Nothing was written. |
 | `EIO` | `result(n)` | A record cannot be read or is damaged, or a write failed. After a write the old or the new record is there, so read again. |
-| `MemoryError`, or an `OSError` whose `errno` is `None` | Any of them | Memory ran out. The call has queued nothing, or `result(n)` still has the result. Call again. |
+| `MemoryError`, an `OSError` whose `errno` is `None`, or a `ValueError` without arguments | Any of them | Memory ran out. The call has queued nothing, or `result(n)` still has the result. Call again. |
 
 Every write goes through one function that turns any `OSError` into `EIO`, so a full volume that is only noticed half way is `EIO` too. To make that rare, a save first asks for 2 free FAT clusters and an award for 8 free littlefs blocks (32 KiB). On a nearly full volume littlefs can count a block twice, and the free count that MicroPython reports then wraps to about 2^32. The check treats that as full.
 
@@ -65,7 +65,16 @@ Core 0 looks for the next number and not for the lowest one. The worker may fill
 
 The heap can run out at any point, also when an award is already on flash. From the moment a request counts as run, its result is `EIO` until the work has returned, and nothing allocates between that return and the published result. The event counts as due until the supervisor has taken it. So every request gets a result and its event, and a log line that finds no memory is left out. An interrupt between a successful post and the note that it was made posts that event twice; `result(n)` is then `EINVAL` for the second.
 
-MicroPython does not fail when there is no memory for an exception. It raises one static object that both cores share, and leaves out the arguments, so `errno` is `None`. Three rules follow. The queue holds errnos and never an exception. An error without a known errno is `EIO`. And `result(n)` makes its exception before it frees the pair, and raises `MemoryError` with the pair still taken if the arguments are missing.
+MicroPython does not fail when there is no memory for an exception. It raises one static object that both cores share. Usually that object has no arguments, so its `errno` is `None`. If the memory suffices for the arguments but not for the exception, the object has them, and the other core can replace them, the errno included, before anybody looks. The module therefore gets hold of the static object when it loads and believes nothing that it says:
+
+- The queue holds errnos and never an exception.
+- An error that is this object, or has no known errno, is `EIO`. A file is missing only if an exception of its own says `ENOENT`.
+- A failed write raises a new `EIO`. If that is the static object too, it raises one that was made when the module loaded.
+- A call of the worker that is refused, and `result(n)`, check the exception they made. If it is the static object or has no arguments, they raise a `MemoryError` made beforehand, and `result(n)` leaves the pair taken.
+
+The exceptions made beforehand are only for this case. MicroPython adds to the traceback of an exception each time it is raised and never clears it, so raising the same one for every error would use up memory.
+
+One gap stays. When an allocation fails inside a call of the worker, MicroPython itself raises the static object there, and core 0 can overwrite it before the app looks at it. The app then sees another error than the `MemoryError`. This needs both cores to run out of memory within the same few instructions.
 
 ### When the worker stops
 
@@ -117,6 +126,8 @@ A record that cannot be read, has a wrong checksum or breaks a rule of the forma
 
 A failed read of the block device can make a record look absent. littlefs marks its read cache valid before it fills it, so the next lookup of any file may see an old folder or none. An award would then replace the season with a new one. The store therefore opens every file twice and believes only the second answer, because the first lookup loads the cache again. It does not use `os.stat()` for this, which hides a failed read of the time stamp. No way to such a failed read is known on the badge, where a read is a memory copy.
 
+A listing of the folder does not report a failed read at all. It gives an entry twice or leaves one out. For the limit of 8 seasons the store therefore counts different names, and lists the folder until two scans in a row agree. After four scans without that it is `EIO`.
+
 Season names have only `a` to `z`, `0` to `9` and `-`, and page names are one plain file name, so no argument can lead to another folder.
 
 ## How much is written
@@ -151,15 +162,16 @@ The audit `tufty2350-ctf-badge` checks this limit, the S02 layout, that no funct
 
 ## Tests
 
-`nix build .#checks.x86_64-linux.ctf-store-tests` runs five fixtures and a set of planted defects for each. Every defect must make its fixture fail with the check it was written for.
+`nix build .#checks.x86_64-linux.ctf-store-tests` runs six fixtures and a set of planted defects for each. Every defect must make its fixture fail with the check it was written for.
 
 | Fixture | Shows |
 | --- | --- |
-| [`store.py`](../experiment/ctf/test/store.py) | Every call with good, malformed, stale, oversized, unreadable and missing input, full tables, full volumes, unavailable volumes, damaged records, writes that are lost, short or damaged without an error, reboots, the queue, memory that runs out during and after the work, and a stop before and after a request ran. One failed read at every read of an award, and of another lookup before an award or a reset. Real FAT and littlefs drivers on the fake flash. |
+| [`store.py`](../experiment/ctf/test/store.py) | Every call with good, malformed, stale, oversized, unreadable and missing input, full tables, full volumes, unavailable volumes, damaged records, writes that are lost, short or damaged without an error, reboots, the queue, memory that runs out during and after the work, and a stop before and after a request ran. One failed read at every read of an award, and of another lookup before an award or a reset, also with 7 and 8 seasons stored. Real FAT and littlefs drivers on the fake flash. |
 | [`cuts.py`](../experiment/ctf/test/cuts.py) | Power cuts and refused operations at every write of a save, an award and a reset |
 | [`handover.py`](../experiment/ctf/test/handover.py) | The real shell with every V1 extension and real packages in both slots: who gets what, the ticket over the end of either part, a full event queue, a stop, `quiesce()`, USB disk mode and a worker that fails |
 | [`threads.py`](../experiment/ctf/test/threads.py) | The queue alone. At every single access to one of its fields by one side, the work of the other side is run: 5,535 interleavings with one switch each. Then up to 3,000 requests between two real threads on a MicroPython port without a global lock. |
-| [`nomem.py`](../experiment/ctf/test/nomem.py) | The queue on a MicroPython port that, like the badge, has no static buffer for the arguments of an exception: errors raised with the heap locked, on either side |
+| [`nomem.py`](../experiment/ctf/test/nomem.py) | The queue on a MicroPython port that, like the badge, has no static buffer for the arguments of an exception: errors raised with the heap locked, on either side, and errors in the static object that the other core has overwritten |
+| [`memory.py`](../experiment/ctf/test/memory.py) | On the same port, every single allocation of an award, a season reset and a settings save fails, alone or with all later ones, from the worker's call to its result: about 1,900 runs. Each leaves the old or the new record, one event and a queue that goes on, and the call then succeeds when it is made again. |
 
 The image audit first runs [`size_budget.py`](../experiment/ctf/test/size_budget.py): a growth over 96 KiB passes, one byte below the floor fails, and the V1 candidate's audit still refuses that growth.
 

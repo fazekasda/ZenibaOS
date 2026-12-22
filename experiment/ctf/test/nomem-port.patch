@@ -1,0 +1,85 @@
+The unix port for nomem.py (experiment/ctf/default.nix). Never part of an
+image.
+
+- no static buffer for the arguments of an exception raised without memory,
+  as on the badge (ports/rp2/mpconfigport.h)
+- micropython.fail_alloc(n, on) makes allocation n from now fail
+
+--- a/ports/unix/variants/mpconfigvariant_common.h
++++ b/ports/unix/variants/mpconfigvariant_common.h
+@@ -67,7 +67,7 @@
+
+ // Allow exception details in low-memory conditions.
+ #define MICROPY_ENABLE_EMERGENCY_EXCEPTION_BUF (1)
+-#define MICROPY_EMERGENCY_EXCEPTION_BUF_SIZE (256)
++#define MICROPY_EMERGENCY_EXCEPTION_BUF_SIZE (0)
+
+ // Allow loading of .mpy files.
+ #define MICROPY_PERSISTENT_CODE_LOAD   (1)
+--- a/py/gc.c
++++ b/py/gc.c
+@@ -1039,6 +1039,12 @@
+ }
+ #endif
+
++// ZenibaOS CTF06 test port: micropython.fail_alloc() sets these.
++size_t gc_fail_at;  // the allocation that fails, counted from now, or 0
++bool gc_fail_on;    // and every one after it
++bool gc_fail_hold;  // allocations of a stand-in for C code, not counted
++size_t gc_failed;
++
+ void *gc_alloc(size_t n_bytes, unsigned int alloc_flags) {
+     bool has_finaliser = alloc_flags & GC_ALLOC_FLAG_HAS_FINALISER;
+     // A no-scan block holds pure data with no heap pointers, so it can never own
+@@ -1058,6 +1064,12 @@
+         return NULL;
+     }
+
++    if (gc_fail_at > 0 && !gc_fail_hold && --gc_fail_at == 0) {
++        gc_fail_at = gc_fail_on;
++        gc_failed++;
++        return NULL;
++    }
++
+     GC_ENTER();
+
+     mp_state_mem_area_t *area;
+--- a/py/modmicropython.c
++++ b/py/modmicropython.c
+@@ -150,6 +150,27 @@
+ }
+ static MP_DEFINE_CONST_FUN_OBJ_0(mp_micropython_heap_unlock_obj, mp_micropython_heap_unlock);
+
++// ZenibaOS CTF06 test port. fail_alloc(n, on) makes allocation n from now
++// fail, and with on every later one. Returns how many failed since the last
++// call. fail_hold(True) takes the allocations that follow out of the count.
++extern size_t gc_fail_at, gc_failed;
++extern bool gc_fail_on, gc_fail_hold;
++
++static mp_obj_t mp_micropython_fail_alloc(mp_obj_t n, mp_obj_t on) {
++    size_t failed = gc_failed;
++    gc_failed = 0;
++    gc_fail_on = mp_obj_is_true(on);
++    gc_fail_at = mp_obj_get_int(n);
++    return MP_OBJ_NEW_SMALL_INT(failed);
++}
++static MP_DEFINE_CONST_FUN_OBJ_2(mp_micropython_fail_alloc_obj, mp_micropython_fail_alloc);
++
++static mp_obj_t mp_micropython_fail_hold(mp_obj_t hold) {
++    gc_fail_hold = mp_obj_is_true(hold);
++    return mp_const_none;
++}
++static MP_DEFINE_CONST_FUN_OBJ_1(mp_micropython_fail_hold_obj, mp_micropython_fail_hold);
++
+ #if MICROPY_PY_MICROPYTHON_HEAP_LOCKED
+ static mp_obj_t mp_micropython_heap_locked(void) {
+     return MP_OBJ_NEW_SMALL_INT(MP_STATE_THREAD(gc_lock_depth) >> GC_LOCK_DEPTH_SHIFT);
+@@ -230,6 +251,8 @@
+     #if MICROPY_ENABLE_GC
+     { MP_ROM_QSTR(MP_QSTR_heap_lock), MP_ROM_PTR(&mp_micropython_heap_lock_obj) },
+     { MP_ROM_QSTR(MP_QSTR_heap_unlock), MP_ROM_PTR(&mp_micropython_heap_unlock_obj) },
++    { MP_ROM_QSTR(MP_QSTR_fail_alloc), MP_ROM_PTR(&mp_micropython_fail_alloc_obj) },
++    { MP_ROM_QSTR(MP_QSTR_fail_hold), MP_ROM_PTR(&mp_micropython_fail_hold_obj) },
+     #if MICROPY_PY_MICROPYTHON_HEAP_LOCKED
+     { MP_ROM_QSTR(MP_QSTR_heap_locked), MP_ROM_PTR(&mp_micropython_heap_locked_obj) },
+     #endif

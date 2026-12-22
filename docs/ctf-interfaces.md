@@ -195,7 +195,7 @@ Loading itself can still overlap work on core 0 that does not take the mutex: a 
 
 ### `zeniba_ctfstore`, for the worker of the package `ctf`
 
-Each call returns a request number. When the work is done, `EV_STORE` arrives with that number, and `result(n)` returns the value or raises the error, once. At most 4 requests are outstanding, and a fifth is `OSError(EBUSY)`. Requests run in order. A request runs from start to end in one step of the shell. A `MemoryError`, or an `OSError` without an errno, from any of these calls means that memory ran out and says nothing about the request: a call that makes a request has then queued nothing, and `result(n)` still has the result. The worker calls again later. It treats neither as a refused write. If the worker stops, those not yet started are dropped.
+Each call returns a request number. When the work is done, `EV_STORE` arrives with that number, and `result(n)` returns the value or raises the error, once. At most 4 requests are outstanding, and a fifth is `OSError(EBUSY)`. Requests run in order. A request runs from start to end in one step of the shell. A `MemoryError`, an `OSError` without an errno, or a `ValueError` without arguments, from any of these calls means that memory ran out and says nothing about the request: a call that makes a request has then queued nothing, and `result(n)` still has the result. The worker calls again later. It treats none of them as a refused write. If the worker stops, those not yet started are dropped.
 
 | Call | Result |
 | --- | --- |

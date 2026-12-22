@@ -92,6 +92,13 @@ class Bed:
         """The value of one request, or its errno, or "ValueError"."""
         try:
             n = getattr(self.st, name)(*args)
+        except OSError as e:
+            return Err(e.errno)
+        return self.run(n)
+
+    def run(self, n):
+        """The same for a request that is already made."""
+        try:
             self.sh.step()
             return self.st.result(n)
         except OSError as e:

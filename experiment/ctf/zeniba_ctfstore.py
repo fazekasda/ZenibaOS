@@ -30,6 +30,7 @@
 import binascii
 import hashlib
 import json
+import micropython
 import os
 
 import zeniba_volumes as zv
@@ -64,6 +65,7 @@ NICK_MAX = 16
 POINTS_MAX = 100
 
 READ_ATTEMPTS = 3
+SCANS = 4  # of a folder: one failed read can spoil a scan, and two must agree
 REQUESTS = 4
 
 ENOENT = 2
@@ -82,6 +84,41 @@ REFUSED = (EINVAL, ESTALE, ENOSPC, ENODEV)
 OTHER_RULES = "the season has other rules"  # award() returns it, result() raises it
 
 
+def _without_memory():
+    """The one exception object that MicroPython raises, on both cores, when
+    there is no memory for a new one."""
+    micropython.heap_lock()
+    try:
+        raise OSError
+    except OSError as e:
+        return e
+    finally:
+        micropython.heap_unlock()
+
+
+# The other core can overwrite this object, its arguments included, between
+# a raise and the look at it. So nothing here believes what it says.
+SHARED = _without_memory()
+# Raised in its place. Each belongs to one core.
+FAILED = OSError(EIO)  # core 0: a failed write
+NO_MEMORY = MemoryError()  # core 1: a call of the worker
+
+
+def _errno(e):
+    return None if e is SHARED else e.errno
+
+
+def _sound(e):
+    """Whether e is an object of its own and has its arguments."""
+    return e is not SHARED and len(e.args) > 0
+
+
+def _refuse(code):
+    """Ends a call of the worker."""
+    e = OSError(code)
+    raise e if _sound(e) else NO_MEMORY
+
+
 def _open(path):
     """open(path, "rb"), after a first one whose answer counts for nothing:
     littlefs marks its read cache valid before it fills it. After a failed
@@ -91,7 +128,7 @@ def _open(path):
     try:
         open(path, "rb").close()
     except OSError as e:
-        if e.errno != ENOENT:
+        if _errno(e) != ENOENT:
             raise
     return open(path, "rb")
 
@@ -105,7 +142,7 @@ def _read(path, limit):
                 f.seek(0)
                 return f.read(min(size, limit) + 1)
         except OSError as e:
-            if e.errno == ENOENT:
+            if _errno(e) == ENOENT:
                 return None
             if attempt == READ_ATTEMPTS - 1:
                 raise
@@ -127,13 +164,14 @@ def _space(root, blocks):
 
 
 def _commit(fn, *args):
-    """Every write goes through here, after all checks. Whatever the file
-    system calls a failure, flash may have changed: the worker gets EIO.
+    """Every write goes through here, after all checks. Whatever a failure
+    is called, flash may have changed: it becomes EIO, also without memory.
     The second argument is for the log."""
     try:
         return fn(*args)
-    except OSError as e:
-        raise OSError(EIO, e.errno)
+    except Exception as e:  # noqa: BLE001
+        e = OSError(EIO, getattr(e, "errno", None))
+        raise e if _sound(e) else FAILED
 
 
 # ---- settings, on core 0 ----
@@ -294,20 +332,32 @@ def _store(name, rec):
         try:
             os.mkdir(d)
         except OSError as e:
-            if e.errno != EEXIST:
+            if _errno(e) != EEXIST:
                 raise
     _write(SCORES_TMP, _crc(body) + body)
     # The commit point: littlefs replaces the record in one commit.
     os.rename(SCORES_TMP, _score_file(name))
 
 
-def _seasons():
-    try:
-        return len([1 for e in os.ilistdir(SCORES_DIR) if e[0].startswith(SCORES_PREFIX)])
-    except OSError as e:
-        if e.errno == ENOENT:
-            return 0
-        raise
+def _names(folder, prefix):
+    """The names in folder that start with prefix. A listing does not report
+    a failed read: littlefs gives an entry again or leaves one out, and the
+    next look at the folder may find none (_open). So two scans in a row
+    must agree."""
+    last = None
+    for _ in range(SCANS):
+        names = set()
+        try:
+            for e in os.ilistdir(folder):
+                if e[0].startswith(prefix):
+                    names.add(e[0])
+        except OSError as e:
+            if _errno(e) != ENOENT:
+                raise
+        if names == last:
+            return names
+        last = names
+    raise OSError(EIO)
 
 
 def season(name):
@@ -325,7 +375,7 @@ def award(name, rules, nick, i):
     """i is the challenge's index in rules."""
     rec = _load(name)
     if rec is None:
-        if _seasons() >= SEASONS:
+        if len(_names(SCORES_DIR, SCORES_PREFIX)) >= SEASONS:
             raise OSError(ENOSPC)
         rec = [rules, []]
     elif rec[0] != rules:
@@ -357,7 +407,7 @@ def _remove(path):
         _open(path).close()
         os.remove(path)
     except OSError as e:
-        if e.errno != ENOENT:
+        if _errno(e) != ENOENT:
             raise
 
 
@@ -366,7 +416,7 @@ def _remove(path):
 
 def _need(ok):
     if not ok:
-        raise OSError(EINVAL)
+        _refuse(EINVAL)
 
 
 class Store:
@@ -381,8 +431,7 @@ class Store:
     done, and holds a result from then until the worker takes it. Core 0
     also keeps _ran, the number it ran last, and _due, the number whose
     event is not posted yet, or 0. No exception object is in the queue:
-    without memory MicroPython raises one that both cores share, and leaves
-    out its arguments."""
+    without memory MicroPython raises one that both cores share (SHARED)."""
 
     EV_STORE = EV_STORE
 
@@ -399,29 +448,29 @@ class Store:
                 q[2], q[3] = fn, args
                 q[0] = self._n  # last: core 0 may read the pair from here on
                 return q[0]
-        raise OSError(EBUSY)
+        _refuse(EBUSY)
 
     def result(self, n):
         """The value of request n or its error, once. OSError(EAGAIN) while
         it is not done, OSError(EINVAL) if there is no such request. After
-        a MemoryError or an OSError without errno the worker calls again."""
+        an error that says memory ran out the worker calls again."""
         for q, a in zip(self._ask, self._ans):
             if q[0] == n and q[1] != n:
                 if a[0] != n:
-                    raise OSError(EAGAIN)
+                    _refuse(EAGAIN)
                 value, error = a[1], a[2]
                 if error:
                     error = OSError(error)
                 elif value is OTHER_RULES:
                     error = ValueError(value)
-                if error and not error.args:
-                    raise MemoryError  # the pair is still taken
+                if error and not _sound(error):
+                    raise NO_MEMORY  # the pair is still taken
                 q[2] = q[3] = None
                 q[1] = n  # last: the pair is free from here on
                 if error:
                     raise error
                 return value
-        raise OSError(EINVAL)
+        _refuse(EINVAL)
 
     def settings(self):
         return self._request(settings)
@@ -512,7 +561,7 @@ def serve(sh, gen, store):
                 a[2] = 0
             except OSError as e:
                 failed = e
-                if e.errno in REFUSED:
+                if _errno(e) in REFUSED:
                     a[2] = e.errno
             except Exception as e:  # noqa: BLE001 - the worker gets EIO, the shell goes on
                 failed = e

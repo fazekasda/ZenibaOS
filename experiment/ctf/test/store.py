@@ -416,7 +416,82 @@ while more:
         lost.append(at)
     b.cs._store("s1", [RULES, [["ada", 1]]])
 check(at > 5 and not lost, "after a failed read reset_season() does not call a record gone that is there (%r)" % (lost,))
+
+case("one failed read and the number of seasons")
+b = Bed()
+for i in range(7):
+    b("award", "a-longer-name-%d" % i, RULES, "ada", "lease")
+wrong, at, more = [], 0, True
+while more:
+    at += 1
+    more = failing(at, listing)[1]
+    r = b("award", "eighth", RULES, "ada", "lease")
+    if r is not True and err(r) != EIO:
+        wrong.append((at, "before", r))
+    b("reset_season", "eighth")
+    r, inside = failing(at, lambda: b("award", "eighth", RULES, "ada", "lease"))
+    more = more or inside
+    if r is not True and err(r) != EIO:
+        wrong.append((at, "inside", r))
+    b("reset_season", "eighth")
+check(at > 5 and not wrong, "with 7 seasons a failed read never says that the table is full (%r)" % (wrong[:3],))
+b("award", "eighth", RULES, "ada", "lease")
+wrong, at, more = [], 0, True
+while more:
+    at += 1
+    more = failing(at, listing)[1]
+    r = b("award", "ninth", RULES, "ada", "lease")
+    if err(r) not in (ENOSPC, EIO):
+        wrong.append((at, "before", r))
+    r, inside = failing(at, lambda: b("award", "ninth", RULES, "ada", "lease"))
+    more = more or inside
+    if err(r) not in (ENOSPC, EIO) or players(b, "ninth"):
+        wrong.append((at, "inside", r))
+    b("reset_season", "ninth")
+check(at > 5 and not wrong, "with 8 seasons a failed read never makes room for a ninth (%r)" % (wrong[:3],))
 rp2.Flash.readblocks = real_read
+
+
+class Listing:
+    """os, with a listing of its own."""
+
+    def __init__(self, fn):
+        self.ilistdir, self.scans = fn, 0
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+
+def told(fn):
+    """The award of a ninth season while fn(scan) gives the listing."""
+    def ilistdir(path):
+        fake.scans += 1
+        return fn(fake.scans)
+
+    fake = Listing(ilistdir)
+    b.cs.os = fake
+    try:
+        r, w = writes(lambda: b("award", "ninth", RULES, "ada", "lease"))
+    finally:
+        b.cs.os = os
+    if r is True:
+        b("reset_season", "ninth")
+    return err(r) or r, w, fake.scans
+
+
+def unreadable(n):
+    raise OSError(EIO)
+
+
+EIGHT = [("s-%d.json" % i, 0x8000, 0, 9) for i in range(8)]
+r = told(unreadable)
+check(r[:2] == (EIO, (0, 0)), "a folder that cannot be listed is EIO, not an empty table (%r)" % (r,))
+r = told(lambda n: iter(EIGHT[n % 2:]))
+check(r == (EIO, (0, 0), b.cs.SCANS), "a listing that never agrees with itself is EIO after a few scans (%r)" % (r,))
+r = told(lambda n: iter(EIGHT[:7] if n == 1 else EIGHT))
+check(r == (ENOSPC, (0, 0), 3), "one scan that leaves a season out is not believed (%r)" % (r,))
+r = told(lambda n: iter(EIGHT[:7] + EIGHT[6:7]))
+check(r[0] is True, "a season listed twice counts once (%r)" % (r,))
 
 case("damaged score records")
 b = Bed()
