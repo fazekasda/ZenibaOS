@@ -22,6 +22,11 @@ void znsvc_lock_exit(void);
 #define CYW43_THREAD_ENTER          znsvc_lock_enter();
 #define CYW43_THREAD_EXIT           znsvc_lock_exit();
 #define CYW43_THREAD_LOCK_CHECK
+/* The netnative image's wait hook (firmware/runtime/zeniba_cyw43_hook.c and
+ * experiment/netnative/patches/cyw43-event-hook.patch); the fake driver's
+ * waits run it. */
+void zeniba_cyw43_event_hook(void);
+#define CYW43_EVENT_POLL_HOOK       zeniba_cyw43_event_hook()
 #define CYW43_SDPCM_SEND_COMMON_WAIT
 #define CYW43_DO_IOCTL_WAIT
 

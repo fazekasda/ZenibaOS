@@ -1,2 +1,3 @@
 experiment/netnative/patches/lwip-mdns-pending.patch -whitespace
 experiment/netnative/patches/lwip-mdns-search.patch -whitespace
+experiment/netnative/patches/cyw43-event-hook.patch -whitespace

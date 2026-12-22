@@ -557,6 +557,7 @@ target_sources(usermod_zeniba INTERFACE
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_handover.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_wifi_native.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_service.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_cyw43_hook.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/station.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/ipconfig.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/resolver.c
@@ -637,6 +638,11 @@ CMAKE
       lwip=$(dirname $(dirname $(dirname "$dns")))
       patch -s -p1 -d "$lwip" < ${./patches/lwip-dns-flush.patch}
       grep -q 'dns_flush_all' "$dns"
+
+      # The cyw43 driver's wait hook raises nothing and runs no Python here:
+      # its callers hold locks across the wait (zeniba_cyw43_hook.c).
+      patch -s -p1 --fuzz=0 -d micropython < ${./patches/cyw43-event-hook.patch}
+      grep -q '^#define CYW43_EVENT_POLL_HOOK zeniba_cyw43_event_hook()$' micropython/extmod/cyw43_config_common.h
 
       # The Python orchestration the native service replaces.
       for m in ${pkgs.lib.concatStringsSep " " replacedFrozen}; do
@@ -897,6 +903,7 @@ CMAKE
         test -f ${./patches/lwip-dns-flush.patch}
         test -f ${./patches/n45-shell-native-service.patch}
         test -f ${./patches/n45-volumes-attach.patch}
+        test -f ${./patches/cyw43-event-hook.patch}
         test -f ${lwipContentMutantPatch}
         python3 -I ${./audit.py} --extract-pins \
           --elf ${image}/zenibaos-netnative.elf --inputs ${netnativeInputSet} > netnative-pins.txt \

@@ -37,6 +37,7 @@ SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_net_legacy.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_net_handover.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_wifi_native.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_net_service.c
+SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_cyw43_hook.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_loader.c
 SRC_USERMOD += $(ZSVC_ROOT)/firmware/runtime/tests/unix/zeniba/zltest.c
 SRC_USERMOD += $(ZSVC_ROOT)/experiment/launcher/test/unix/zsv/zsvtest.c

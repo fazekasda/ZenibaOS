@@ -35,6 +35,7 @@ SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_net_legacy.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_net_handover.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_wifi_native.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_net_service.c
+SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_cyw43_hook.c
 
 # The host board side and the profile volume's RAM block device module.
 SRC_USERMOD += $(USERMOD_DIR)/nsvctest.c

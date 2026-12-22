@@ -1,0 +1,15 @@
+--- a/extmod/cyw43_config_common.h
++++ b/extmod/cyw43_config_common.h
+@@ -88,8 +88,10 @@
+ // Older style hook macros on some ports
+ #define CYW43_EVENT_POLL_HOOK MICROPY_EVENT_POLL_HOOK
+ #else
+-// Newer style hooks on other ports
+-#define CYW43_EVENT_POLL_HOOK mp_event_handle_nowait()
++// ZenibaOS netnative: the driver waits inside locks its callers hold, so its
++// hook raises nothing and runs no Python (firmware/runtime/zeniba_cyw43_hook.c).
++void zeniba_cyw43_event_hook(void);
++#define CYW43_EVENT_POLL_HOOK zeniba_cyw43_event_hook()
+ #endif
+ 
+ static inline void cyw43_delay_us(uint32_t us) {
