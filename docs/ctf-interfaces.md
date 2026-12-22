@@ -91,14 +91,14 @@ The task documents the facts of each round in this page. `tests/ctf/vectors.json
 | `version` | `1` |
 | `season` | As above |
 | `mode` | `offline`, `phone` or `hotspot` |
-| `site` | `https://`, a domain name with at least two labels, an optional port and a path that starts and ends with `/`. At most 80 bytes. A label is 1 to 63 of `a`-`z`, `0`-`9` and `-`, not `-` at either end, and the last label has a letter. The path holds `A`-`Z`, `a`-`z`, `0`-`9`, `-`, `.`, `_`, `~` and `/`, with no empty, `.` or `..` segment. So there is no user name, query, fragment, escape or IP address. |
+| `site` | `https://`, a domain name with at least two labels, an optional port from 1 to 65535 without leading zeros and a path that starts and ends with `/`. At most 80 bytes. A label is 1 to 63 of `a`-`z`, `0`-`9` and `-`, not `-` at either end, and the last label has a letter. The path holds `A`-`Z`, `a`-`z`, `0`-`9`, `-`, `.`, `_`, `~` and `/`, with no empty, `.` or `..` segment. So there is no user name, query, fragment, escape or IP address. |
 | `ssid` | 1 to 32 printable ASCII characters without a space at either end. Refused without regard to case: names that start with two digits and `c3`, and `eduroam`, `freifunk` and `spacenet` anywhere in the name. |
 | `channel` | `1`, `5`, `9` or `13` |
 | `maxPlayers` | `1` or `2` |
 | `inbox` | `acceptMessages`, a boolean, and `capacity`, 1 to 50 |
 | `challenges` | 1 to 6 objects with a known `id`, each at most once, and `points` from 1 to 100. A challenge that is not listed is off. |
 
-Every field is required. An unknown field, a field given twice, a number that is not a plain integer and a file over 2,048 bytes are errors. A UTF-8 byte-order mark at the start is allowed. A site whose host is `example` or ends in `.example`, `.invalid`, `.test` or `.localhost` parses, and `Settings.placeholder` is then `True`: phone mode is unavailable until it is replaced.
+Every field is required. An unknown field, a field given twice, a number that is not a plain integer and a file over 2,048 bytes are errors. A UTF-8 byte-order mark at the start is allowed. A site whose host ends in `.example`, `.invalid`, `.test` or `.localhost` parses, and `Settings.placeholder` is then `True`: phone mode is unavailable until it is replaced.
 
 `settings.py` is the only owner of this schema. The worker parses a document before it uses or saves it. The store checks size, encoding and that the top level is an object, and knows no field.
 
@@ -109,23 +109,25 @@ Pure rules, with no import from the firmware. The caller supplies the saved seas
 | Call | Result |
 | --- | --- |
 | `Game(settings, season, rand)` | `season` is what the store's `season()` returned. `rand()` returns a 32-bit integer. `ValueError("season")` if frozen rules differ from the settings. |
-| `join(nick)` | A session, or an error code |
+| `join(nick)` | `(sid, nick, points)`, with the nickname as first written, or an error code as a string |
 | `end(sid)` | Frees the slot. Awards stay. |
 | `seed(sid, id)` | The session's seed for that challenge, drawn on first use and kept until the session ends |
-| `submit(sid, id, kind, value, now_ms)` | `kind` is `code`, `pick` or, for a live round, `solved`. A right answer returns the award to commit, a wrong one is counted. |
-| `committed(award, new)`, `failed(award)` | The store's outcome. Only `committed` changes points, and only now may the worker report success. |
+| `submit(sid, id, kind, value, now_ms)` | `kind` is `code`, `pick` or, for a live round, `solved`. One of `("award", nick, id)` for the store, `("done",)` if it is solved already, `("wrong",)`, `("wait", ms)` or `("err", code)`. |
+| `committed(nick, id)` | The store has the award, whether its call returned `True` or `False`. Adds the points if they are missing, and only now may the worker report success. |
+| `failed(nick, id)` | The store does not have it. The player may submit again. |
+| `reload(season)` | Takes over the awards of a newly read `season()`. An award enters the points once, however often it is seen. |
 | `board(offset, limit)` | `(total, [[rank, nick, points], ...])` |
 | `progress(sid)` | `[[id, points, done], ...]` for the selected challenges |
 
 After three wrong submissions for one session and challenge, further ones are refused with `wait` for 30 seconds. Nothing else in the game depends on time.
 
-A repeated submission of a solved challenge succeeds with `new` false and adds nothing. While an award waits for the store, the same submission is refused with `busy`, so a client can only repeat it.
+A repeated submission of a solved challenge succeeds with `new` false and adds nothing. While an award waits for the store, the same submission is refused with `busy`, so a client can only repeat it. After an `EIO` the worker answers that request with `store`, reads the season again and calls `reload` and `failed`. If the award was on flash after all, the next submission is `done`.
 
 Over the badge's own network a session is bound to a random 128-bit token in a cookie, which a reconnecting browser sends again. The nickname alone never takes over a live session: `join` answers `taken`, and the wearer can end the old one. The IPC service uses session IDs, because the wearer's own screen is the only client.
 
 ## The service `ctf`
 
-[IPC](ipc.md) carries at most 512 bytes a message. A request is a list: the operation, then its arguments. A reply is a dict. A refused request replies `{"err": code}`, with `code` one of `args`, `state`, `full`, `taken`, `nick`, `sid`, `off`, `wait`, `busy`, `store`, `season`, `radio`, `denied` or `unknown`. `wait` also has `ms`.
+[IPC](ipc.md) carries at most 512 bytes a message. A request is a list: the operation, then its arguments. A reply is a dict. A refused request replies `{"err": code}`, with `code` one of `args`, `state`, `full`, `taken`, `nick`, `sid`, `off`, `wait`, `busy`, `dirty`, `store`, `season`, `radio`, `denied` or `unknown`. `wait` also has `ms`.
 
 | Request | Reply |
 | --- | --- |
@@ -146,13 +148,14 @@ The handler of an IPC service cannot see who sent a request. Requests that chang
 
 | Verb | Allowed in | Reply |
 | --- | --- | --- |
-| `"ready"` | Any state | `rows` as `[[name, ok, text], ...]`, at most 6 with 26 characters of text |
+| `"ready"` | Any state | `rows` as `[[name, ok, text], ...]`, at most 6, with 12 characters of name and 26 of text |
 | `"get"` | Any state but `invalid` | `mode`, `season`, `players`, `ssid`, `channel`, `accept`, `cap`, `dirty`, `ch` as `[[id, points], ...]` with 0 points for a challenge that is off |
 | `"site"` | Any state but `invalid` | `site` |
 | `"set", field, value` | `off` | `dirty`. Changes the draft only. `field` is `mode`, `season`, `players`, `accept` or a challenge ID, whose value is its points or 0. |
 | `"save"` | `off` | `ok`. `store` if the file changed since it was read. The worker then loads it again and the draft is gone. |
 | `"revert"` | `off` | `dirty` |
-| `"start"` | `off` | `state`. `season` if the season's frozen rules differ, `radio` if the mode is not available. |
+| `"start"` | `off` | `state`. `season` if the season's frozen rules differ, `radio` if the mode is not available, `dirty` if the draft is not saved. |
+| `"key"` | `on`, hotspot only | `ssid`, `key` (at most 16 characters) and `url` for the join screen. The key is drawn at each start and kept in memory only. |
 | `"open", bool` | `on` | `open`. Admissions only, running sessions go on. |
 | `"accept", bool` | `on` | `accept`. Visitor messages, until the worker stops. |
 | `"end", sid` | `on` | `ok` |
@@ -163,7 +166,9 @@ The network address, channel and site change over USB only. Settings never chang
 
 A foreground has one request outstanding and one timer. The worker uses one operation entry for the service, one for its timer and one for the network, of the eight an instance has.
 
-`state` is `invalid` (settings, with the reason in `why`), `nostore`, `off`, `on` or `stopping`. `rev` changes with every award, session and settings change, so a view knows when to ask for more. The puzzle address is `site` followed by `#`, the challenge, `.` and the seed, for example `https://game.example/#lease.1a2b3c4d`. The nickname is never part of it.
+`state` is `invalid` (settings, with the reason in `why`), `nostore`, `off`, `on` or `stopping`. `rev` changes with every award, session and settings change, so a view knows when to ask for more. A session ID is valid for one run of the worker. A foreground therefore gets a token from `lookup("ctf")`, sends every request to that token and not to the name, and forgets its session, seeds and invitation when it hears `MISSING` or `PEER_GONE`. A new token starts from `hello`.
+
+`url` depends on the mode: `None` in offline mode, `http://192.168.4.1/` with the same fragment in hotspot mode and `site` in phone mode. In phone mode the puzzle address is `site` followed by `#`, the challenge, `.` and the seed, for example `https://game.example/#lease.1a2b3c4d`. The nickname is never part of it.
 
 The worker starts in `off` after every boot and the hotspot is down. Station Wi-Fi is not the CTF's: it follows the network saved in Settings, and starting the hotspot ends it. Only Controls turns the game on, so nothing comes back by itself after a compliance stop, a crash or a power cut. **Stop CTF** closes admissions and listeners, releases the radio, checks that the access point is down, ends the sessions, replies with what it verified and then exits. To play again, the wearer presses B on CTF Controls in the launcher, which starts the worker, then A, which opens Controls, and selects Start.
 
@@ -175,7 +180,7 @@ The badge's HTTP routes are a fixed list: the page files, join, the player reque
 
 An app cannot write files. Shell extensions write for it and check sizes, names and limits themselves. Like [`zeniba_wearer`](author-guide.md#the-wearers-profile-zeniba_wearer), each puts an object into one instance's module cache after `start()` has returned and then posts `EV_STORE` (`0x4230`) with 0 as its argument. A post that a full queue refuses is repeated on a later step. Apps are cooperative here as everywhere in V1: the rules below stop mistakes and nosy visitors, not a hostile app.
 
-Both cores run Python at once and the file systems have no lock of their own, so all file work of these services runs on core 0, where the shell's own file work runs. The worker is on core 1 and gets its results later. The foreground is on core 0 and its calls are direct. The loader's reads are the one thing left on core 1, so the worker reads its package files and imports its modules only before it has started a request that writes. For a hotspot game it loads the pages into memory before it opens admissions.
+Both cores run Python at once and the file systems have no lock of their own, so all file work of these services runs on core 0, where the shell's own file work runs. The worker is on core 1 and gets its results later. The foreground is on core 0 and its calls are direct. The loader's reads for the worker are the one thing left on core 1. They only touch the public FAT volume, so they never meet the scores and messages on the private one. The settings file is the exception: the worker reads no package file and imports nothing while a `settings` or `save_settings` request is outstanding. For a hotspot game it loads the pages into memory before it opens admissions.
 
 `EINVAL`, `ESTALE`, `ENOSPC`, `EBUSY` and `ENODEV` mean that nothing changed. `EIO` from a write is uncertain: the old or the new record may be on flash. The caller reads again before it decides, and never reports success.
 
@@ -192,7 +197,7 @@ Each call returns a request number. When the work is done, `EV_STORE` arrives wi
 | `reset_season(name)` | Deletes that season's awards and rules |
 | `mail_append(note, contact, sub)` | `True` when stored, `False` if this submission is stored already |
 | `mail_limit(accept, capacity)` | Sets what `mail_append` accepts. A lower capacity discards nothing. |
-| `controls(ticket)` | At once, not as a request: whether the ticket belongs to the Controls instance in the foreground slot |
+| `controls(ticket)` | At once, not as a request: whether the ticket belongs to the Controls instance in the foreground slot. Core 0 keeps the current ticket in one field of the object and clears it when that instance ends. The call only compares, and asks the supervisor nothing. |
 
 Limits: 8 seasons, 64 players a season and 6 awards each. The scores are in `/zeniba/ctf/` on the private volume, where a record is replaced in one commit.
 
@@ -222,7 +227,7 @@ The PIN is 4 to 8 presses of UP, DOWN, A and B, passed as a string of `U`, `D`, 
 
 Five wrong attempts in a row lock the inbox for 5 minutes. An attempt is counted on flash before its result is known, and a right PIN clears the count. If the count cannot be written, `unlock` raises and the inbox stays locked. The 5 minutes run on the monotonic clock, because the badge's date may be unset or changed. A restart during a lockout starts the 5 minutes again.
 
-The unlock belongs to one instance and ends after 60 seconds without a call, with `lock()`, and in the firmware on HOME, sleep, USB mode and the end of the instance. HOME holds the app with its memory intact and without running it. The launcher covers the screen at once, and on `EV_RESUMED` Citizen drops the text it still has before it draws.
+The unlock belongs to one instance and ends after 60 seconds without a call, with `lock()`, and in the firmware on HOME, sleep, USB mode and the end of the instance. HOME holds the app with its memory intact and without running it. The launcher covers the screen at once. After a resume Citizen drops the text it still has before it handles a press or draws. A full queue can swallow `EV_RESUMED`, so its [full-queue rule](citizen-app.md#modules) does the same.
 
 A message is at most 280 bytes of note and 120 of contact. Control characters other than a line break in the note are refused before anything is written.
 
@@ -237,12 +242,12 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF02 | - | `settings.py`, `docs/ctf-settings.example.json` | Every rule of the table has an accepting and a refusing fixture on both Pythons |
 | CTF03 | CTF01 | `apps/ctf/www/` | The JavaScript matches the vectors, and the three rounds can be solved by touch with no request after loading |
 | CTF04 | CTF01, CTF02 | `game.py` | Two sessions, repeats, stale sessions, mix-ups, a full store and ranking with ties are covered |
-| CTF05 | - | `zeniba_ctfstore.py` without mail, `zeniba_ctfcontrols`, `tufty2350-ctf-badge` | Power cuts at each write leave an old or new document, and the image audit passes with V1 unchanged. Badge: flash pauses. |
+| CTF05 | - | `zeniba_ctfstore.py` without mail, `zeniba_ctfcontrols`, `tufty2350-ctf-badge` | A power cut between flash operations leaves the old or the new document, a torn metadata sector may lead to V1's recovery, scores are always old or new, and the image audit passes with V1 unchanged. Badge: flash pauses. |
 | CTF06 | CTF05 | `zeniba_mailbox.py`, the mail calls, the Settings page | The storage cases of the [design](ctf.md#storage-and-acceptance) pass on the host |
 | CTF07 | CTF01, CTF02, CTF04, CTF05 | `worker.py`, `app.json` | The offline and phone modes run under the real shell with two clients |
 | CTF08 | CTF07 | Controls | Settings, readiness, start, admissions, ending a session, season reset, scores and Stop work from the buttons for the offline and phone modes, with confirmations |
 | CTF09 | CTF07 | Citizen's CTF view, invitation and leaderboard | The existing Citizen checks still pass, and an unavailable worker shows a message |
-| CTF10 | CTF06, CTF09 | Citizen's envelope and inbox | Hide, HOME, timeout and app switch leave no message text behind |
+| CTF10 | CTF06, CTF09 | Citizen's envelope and inbox | Hide, HOME, timeout and app switch leave no message text behind, also when HOME is pressed with a full event queue and an open note |
 | CTF11 | - | HTTP subset image, measured | Flash and SRAM figures against the reserve. No radio yet. |
 | CTF12 | CTF11 | Radio binding in `tufty2350-ctf`, firmware teardown | The open items of `znet_radio_lifecycle.h` are closed or named as gates. The access point and listeners go down on worker exit, crash, Processes stop, sleep, USB entry and soft reset. Badge: H02. |
 | CTF13 | CTF12 | Event radio profile | Rates, interval, width and power are set through the driver and read back. Badge: independent capture. |
@@ -251,4 +256,4 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF16 | CTF11 | Datagram API, Relay Desk | Measured socket budget. A reference client recovers the omission and real loss. |
 | CTF17 | CTF16 | Split Jurisdiction | A standard DNS client can follow the hierarchy, and every answer stays on the badge |
 | CTF18 | CTF10, CTF19 | Bench and rehearsal procedure | Numbered steps for the maintainer, with the evidence each gate needs |
-| CTF19 | CTF08, CTF12, CTF14 | Hotspot in Controls and the worker | Access point start with a confirmation, the join credential, pausing messages, and a Stop that reports each verified step or its failure |
+| CTF19 | CTF06, CTF08, CTF12, CTF13, CTF14 | Frozen services in `tufty2350-ctf`, hotspot in Controls and the worker | Access point start with a confirmation, the join credential, pausing messages, and a Stop that reports each verified step or its failure. Badge: only after the evidence of CTF12 and CTF13. |
