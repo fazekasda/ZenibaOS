@@ -376,6 +376,13 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # Task CTF07. The CTF's worker under the shell with its real modules,
+          # and without memory, with planted defects.
+          ctf-worker-tests = import ./tests/ctf/worker.nix {
+            inherit pkgs;
+            inherit (launcher) port;
+            inherit (ctf) noBuffer;
+          };
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
           # Task CTF05. The CTF's settings and score store, and its image.

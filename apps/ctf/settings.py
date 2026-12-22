@@ -390,6 +390,8 @@ def parse(raw):
         # Some editors put a byte-order mark first.
         return Settings(_Json(raw, 3 if raw[:3] == b"\xef\xbb\xbf" else 0).document()), None
     except ValueError as error:
+        if not error.args:  # so MicroPython raises it when memory runs out
+            raise MemoryError
         return None, error.args[0]
 
 

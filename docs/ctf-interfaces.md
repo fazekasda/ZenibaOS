@@ -80,7 +80,7 @@ CTF01 documents the facts of each round in `docs/ctf-rounds.md`. `tests/ctf/vect
 
 | Call | Result |
 | --- | --- |
-| `parse(raw)` | `(Settings, None)` or `(None, (field, reason))`. `field` is a path such as `challenges[2].points`, or `""` for the whole file. Neither string repeats a value from the file. Both fit 26 characters a line on at most 2 lines. |
+| `parse(raw)` | `(Settings, None)` or `(None, (field, reason))`. `field` is a path such as `challenges[2].points`, or `""` for the whole file. Neither string repeats a value from the file. Both fit 26 characters a line on at most 2 lines. `MemoryError` if memory runs out, which says nothing about the file. |
 | `dump(settings)` | The canonical document as UTF-8 bytes, at most 2,048. `parse(dump(s))` equals `s`. |
 | `Settings.replace(**changes)` | A new validated `Settings`, or `ValueError((field, reason))` |
 | `Settings.points(id)` | The points, or `None` if the challenge is not selected |
@@ -125,20 +125,20 @@ A repeated submission of a solved challenge succeeds with `new` false and adds n
 
 When `award` raises anything but `EIO`, nothing was written: the worker calls `failed` and answers `store`, or `full` for `ENOSPC`. After an `EIO` it answers `store` and reads the season again:
 
-- The season has the award: `reload` settles it, and the next submission is `done`. `failed` is not called.
+- The season has the award: `reload` settles it, and the next submission is `done`. A `failed` after it has no effect.
 - The season was read and lacks the award: `reload`, then `failed`.
 - The season cannot be read: neither is called. The award keeps waiting and its submissions stay refused with `busy`. The worker repeats the read every 5 seconds until it succeeds or the game stops. The next start reads the season from flash.
-- `reload` raises `ValueError("season")`: something else wrote the season, which no part of this design does. The worker ends the sessions, listeners and hotspot as `stop` does, but goes to `nostore` with the reason in `why` and stays there until the wearer stops it. It does not return to `off`, so one run of the worker never has two games.
+- `reload` raises `ValueError("season")`: something else wrote the season, which no part of this design does. The worker ends the sessions, listeners and hotspot as `stop` does, but goes to `nostore` with the reason in `why` and stays there until the wearer stops it. The store object is there, so `ready` and `stop` still work. It does not return to `off`, so one run of the worker never has two games.
 
 Over the badge's own network a session is bound to a random 128-bit token in a cookie, which a reconnecting browser sends again. The nickname alone never takes over a live session: `join` answers `taken`, and the wearer can end the old one. The IPC service uses session IDs, because the wearer's own screen is the only client.
 
 ## The service `ctf`
 
-[IPC](ipc.md) carries at most 512 bytes a message. A request is a list: the operation, then its arguments. A reply is a dict. A refused request replies `{"err": code}`, with `code` one of `args`, `state`, `full`, `taken`, `nick`, `sid`, `off`, `wait`, `busy`, `dirty`, `store`, `season`, `radio`, `denied` or `unknown`. `wait` also has `ms`.
+[IPC](ipc.md) carries at most 512 bytes a message. A request is a list: the operation, then its arguments. A reply is a dict. A refused request replies `{"err": code}`, with `code` one of `args`, `state`, `full`, `taken`, `nick`, `sid`, `off`, `wait`, `busy`, `dirty`, `store`, `season`, `radio`, `denied` or `unknown`. `wait` also has `ms`. `busy` can answer any request, also when memory runs out: nothing has changed, and the client sends it again later. One exception: a `join` that runs out of memory may have made the game forget [idle nicknames](#gamepy). [Notes for clients](ctf-worker.md) are on their own page.
 
 | Request | Reply |
 | --- | --- |
-| `["hello"]` | `v` (1), `state`, `why`, `mode`, `season`, `open` (admissions), `rev`, `players` as `[[sid, nick, points], ...]` |
+| `["hello"]` | `v` (1), `state`, `why` (empty if there is nothing to say), `mode` and `season` (`None` without valid settings), `open` (admissions), `rev`, `players` as `[[sid, nick, points], ...]` |
 | `["board", offset]` | `n`, `rows` with at most 5 entries |
 | `["join", nick]` | `sid`, `nick`, `points` |
 | `["list", sid]` | `ch` as `[[id, points, done, available], ...]` |
@@ -147,7 +147,9 @@ Over the badge's own network a session is bound to a random 128-bit token in a c
 | `["picks", sid, id, index]` | `n`, `prompt`, `labels` |
 | `["code", sid, id, code]`, `["pick", sid, id, answer]` | `ok`, `new`, `points` (the player's total), `flag` when `ok`. Sent after the award is committed. |
 | `["text", id, "hint" or "lesson"]` | `text` |
-| `["invite"]` | `on`, `qr`, `line` |
+| `["invite"]` | `on`, `qr`, `line`. `on` in a phone or hotspot game with open admissions, and then `qr` has the address. |
+
+`hello`, `text` and `invite` work in every state. The others need `on`, and `join` open admissions as well, or the reply is `state`. A wrong answer has `ok` and `new` false.
 
 Bounds that keep every message under 512 bytes: `why`, `prompt` and `line` have at most 52 characters, `qr` 120, `text` 240, `lines` 8 of 26, `labels` 8 of 26. The worker's tests encode the largest message of each kind.
 
@@ -159,21 +161,23 @@ The handler of an IPC service cannot see who sent a request. Requests that chang
 | `"get"` | `off`, `on` or `stopping` | `mode`, `season`, `players`, `ssid`, `channel`, `accept`, `cap`, `dirty`, `ch` as `[[id, points], ...]` with 0 points for a challenge that is off |
 | `"site"` | `off`, `on` or `stopping` | `site` |
 | `"set", field, value` | `off` | `dirty`. Changes the draft only. `field` is `mode`, `season`, `players`, `accept` or a challenge ID, whose value is its points or 0. |
-| `"save"` | `off` | `ok`. `store` if the file changed since it was read. The worker then loads it again and the draft is gone. |
+| `"save"` | `off` | `ok`. `store` if the file changed since it was read. The worker then loads it again and the draft is gone, as after an uncertain write. After any other error the draft is kept. |
 | `"revert"` | `off` | `dirty` |
-| `"start"` | `off` | `state`. `season` if the season's frozen rules differ, `radio` if the mode is not available, `dirty` if the draft is not saved. |
+| `"start"` | `off` | `state`. `season` if the season's frozen rules differ, `radio` if the mode is not available, `dirty` if the draft is not saved. Admissions are open. |
 | `"key"` | `on`, hotspot only | `ssid`, `key` (at most 16 characters) and `url` for the join screen. The key is drawn at each start and kept in memory only. |
 | `"open", bool` | `on` | `open`. Admissions only, running sessions go on. |
 | `"accept", bool` | `on` | `accept`. Visitor messages, until the worker stops. |
 | `"end", sid` | `on` | `ok` |
-| `"reset", season` | `off` | `ok`. The name must be the current season's. |
-| `"stop"` | Any state, once the store object is there | `sessions`, `listeners` and `radio`: what was verified as ended, `why` if something was not. Then the worker exits. |
+| `"reset", season` | `off` | `ok`. The name must be the current season's, or the reply is `args`. `dirty` if the draft is not saved, as it would be gone. |
+| `"stop"` | Any state, once the store object is there | `sessions`, `listeners` and `radio`: what was verified as ended, `why` if something was not. Then the worker exits. It does not wait for the store. |
+
+`set`, `save`, `revert`, `start` and `reset` are `busy` while a save, a start or a reset is under way. `save` and `reset` reply after the file and the season were read again. `state` is `nostore` meanwhile, and these five verbs are still `busy` and not `state`.
 
 The network address, channel and site change over USB only. Settings never change during a game: `set` and `save` work in `off`, and a file edited over USB is read at the next boot.
 
 A foreground has one request outstanding and one timer. The worker uses one operation entry for the service, one for its timer and one for the network, of the eight an instance has.
 
-`state` is `invalid` (settings, with the reason in `why`), `nostore`, `off`, `on` or `stopping`. The worker is in `nostore` until the store object has arrived and it has read the settings and the season, so a view sees that state for a moment at every start. It stays there in an image without the object, after an `EIO` or `ENODEV` from one of the two reads, and after a [season with other rules](#gamepy) during a game. `why` says which. No settings file, one over 2,048 bytes (`EINVAL`) and one that `parse` refuses are `invalid`. Without the object no ticket can be checked, so every admin verb is `denied` and the wearer stops the worker in Processes. `rev` changes with every award, session and settings change, so a view knows when to ask for more. A session ID is valid for one run of the worker. A foreground therefore gets a token from `lookup("ctf")`, sends every request to that token and not to the name, and forgets its session, seeds and invitation when it hears `MISSING` or `PEER_GONE`. A new token starts from `hello`.
+`state` is `invalid` (settings, with the reason in `why`), `nostore`, `off`, `on` or `stopping`. The worker is in `nostore` until the store object has arrived and it has read the settings and the season, so a view sees that state for a moment at every start. It stays there in an image without the object, if four tries, one or two seconds apart, cannot read the settings (`EIO` or `ENODEV`), and after a [season with other rules](#gamepy) during a game. `why` says which. If only the season cannot be read, the state is `off` with the reason in `why`, also when a `start` finds that out: `start` reads it again and answers `store` while that fails, `reset` deletes a damaged record, and another season name can be saved. No settings file, one over 2,048 bytes (`EINVAL`) and one that `parse` refuses are `invalid`. Without the object no ticket can be checked, so every admin verb is `denied` and the wearer stops the worker in Processes. `rev` changes with every award, session and settings change, so a view knows when to ask for more. A session ID is valid for one run of the worker. A foreground therefore gets a token from `lookup("ctf")`, sends every request to that token and not to the name, and forgets its session, seeds and invitation when it hears `MISSING` or `PEER_GONE`. A new token starts from `hello`.
 
 `url` depends on the mode: `None` in offline mode, `http://192.168.4.1/` with the same fragment in hotspot mode and `site` in phone mode. In phone mode the puzzle address is `site` followed by `#`, the challenge, `.` and the seed, for example `https://game.example/#lease.1a2b3c4d`. The nickname is never part of it.
 
@@ -191,7 +195,7 @@ The badge's HTTP routes are a fixed list: the page files, join, the player reque
 
 An app cannot write files. Shell extensions write for it and check sizes, names and limits themselves. Like [`zeniba_wearer`](author-guide.md#the-wearers-profile-zeniba_wearer), each puts an object into one instance's module cache after `start()` has returned and then posts `EV_STORE` (`0x4230`) with 0 as its argument. A post that a full queue refuses is repeated on a later step. Apps are cooperative here as everywhere in V1: the rules below stop mistakes and nosy visitors, not a hostile app.
 
-Both cores run Python at once and the file systems have no lock of their own, so all file work of these services runs on core 0, where the shell's own file work runs. The worker is on core 1 and gets its results later. The foreground is on core 0 and its calls are direct. The loader's reads for the worker are the one thing left on core 1. They hold the loader's files mutex, but the shell's reads and writes of the public volume do not take it. The CTF therefore has one rule: **the worker looks at the public volume only while it loads**. It imports every module it uses, built-in ones too, before its `start()` returns, and afterwards it neither imports nor calls `_zeniba.read`. A later `import json` would search the package first, even if the module was imported before. The one exception is `import zeniba_ctfstore`, once `EV_STORE` with 0 has arrived: the module cache answers it without a look at the volume. Whatever else it needs from the public volume it asks this store for, the pages of a hotspot game too, which it loads before it opens admissions. The store accepts no request before `start()` has returned, so its own work on the public volume never meets a read of the worker.
+Both cores run Python at once and the file systems have no lock of their own, so all file work of these services runs on core 0, where the shell's own file work runs. The worker is on core 1 and gets its results later. The foreground is on core 0 and its calls are direct. The loader's reads for the worker are the one thing left on core 1. They hold the loader's files mutex, but the shell's reads and writes of the public volume do not take it. The CTF therefore has one rule: **the worker looks at the public volume only while it loads**, and at the private volume never. It imports every module it uses, built-in ones too, before its `start()` returns, and afterwards it neither imports nor calls `_zeniba.read`. A later `import json` would search the package first, even if the module was imported before. The one exception is `import zeniba_ctfstore`, once `EV_STORE` with 0 has arrived: the module cache answers it without a look at the volume. Whatever else it needs from the public volume it asks this store for, the pages of a hotspot game too, which it loads before it opens admissions. The store accepts no request before `start()` has returned, so its own work on the public volume never meets a read of the worker.
 
 Loading itself can still overlap work on core 0 that does not take the mutex: a launcher rescan, a settings write, or the read of `/system/ca.der` when a boot or a wake starts the network. (`tufty2350-ctf` reads that file later, [at the start of a verified transfer](ctf-flash.md#when-the-trust-anchor-is-read), which cannot fall into the load of the CTF worker.) The shell waits up to 1 second (`WORKER_START_MS`) for a worker it starts and does none of these meanwhile, so only a slower load is exposed. That is so for every worker the shell starts in V1 and not special to the CTF. A worker that a foreground starts gets no such wait, so Controls never starts the CTF worker itself. The load time of the CTF worker on a badge is evidence to collect. Closing it means that the shell takes the loader's mutex, which changes V1 and is the maintainer's decision. The CTF tasks do not depend on it and do not claim that it is closed.
 

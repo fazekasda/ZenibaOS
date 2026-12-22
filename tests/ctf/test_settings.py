@@ -597,6 +597,25 @@ def test_memory():
     assert got[1] is None and used < 32 * 1024, used
 
 
+def test_no_memory():
+    # MicroPython then raises an exception without its arguments. That says
+    # nothing about the file.
+    def short(field, reason):
+        raise ValueError
+
+    real, settings._refuse = settings._refuse, short
+    try:
+        for raw in (b"{", doc("site"), doc(channel="2")):
+            try:
+                parse(raw)
+            except MemoryError:
+                continue
+            assert False, raw
+        assert parse(EXAMPLE)[1] is None
+    finally:
+        settings._refuse = real
+
+
 def test_file_size():
     with open(_APP + "/settings.py", "rb") as f:
         assert len(f.read()) < 64 * 1024

@@ -73,6 +73,7 @@ Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build o
 - [Model Citizens CTF design](docs/ctf.md) and its [interfaces and tasks](docs/ctf-interfaces.md)
 - [CTF settings and score store](docs/ctf-store.md)
 - [CTF networking image](docs/ctf-network.md) and its [access point](docs/ctf-radio.md)
+- [CTF worker](docs/ctf-worker.md)
 - [Board services for the Tufty experiment](docs/board-services.md)
 - [Tufty 3.1.1 reference build](docs/reference-build.md)
 - [Hardware reference](docs/hardware.md)
