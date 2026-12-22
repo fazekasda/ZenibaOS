@@ -5,7 +5,9 @@
 // znet_radio_board.h for what each seam must do.
 //
 // Lock order, outermost first:
-//   1. the serial lock (zrb_serial_lock), held for one adapter entry;
+//   1. the serial lock (zrb_serial_lock), held for one adapter entry. It is a
+//      mutex and leaves interrupts on: an entry runs driver calls that take tens
+//      of milliseconds and need the interrupts of the CYW43 driver;
 //   2. the saved-selection lock, taken inside zrb_saved_selection() and
 //      zrb_busy_probe(), which run inside an entry, and by the Settings calls;
 //   3. the CYW43 and lwIP thread lock (CYW43_THREAD_ENTER), taken inside the
@@ -29,6 +31,10 @@
 #include "../net/radio_rules.h"
 #include "znet_radio_board.h"
 #include "znet_radio_runtime.h"
+
+#ifndef ZNR_HOTSPOT_ONLY
+#define ZNR_HOTSPOT_ONLY 0 // as znet_radio.h
+#endif
 
 // DHCP owner (see znet_radio_runtime.h). The N50 baseline is the driver-owned
 // AP server; zrb_dhcp_start is the N88 runtime-owned experimental start of that
@@ -57,9 +63,8 @@ uint32_t znx_scan_running(void *c);
 
 static struct {
     bool init;
-    spin_lock_t *serial;
+    mutex_t serial;
     spin_lock_t *saved_lock;
-    uint32_t serial_irq;     // held while the serial lock is held (not recursive)
     bool serial_held;        // a lock call took the serial lock; its unlock releases it
     uint32_t epoch;          // the last VM epoch handed out
     uint32_t (*settings_busy)(void);
@@ -95,12 +100,11 @@ bool znr_radio_runtime_init(void) {
     if (R.init) {
         return false;
     }
-    int serial = spin_lock_claim_unused(true);
     int saved = spin_lock_claim_unused(true);
-    if (serial < 0 || saved < 0) {
+    if (saved < 0) {
         return false;
     }
-    R.serial = spin_lock_instance((uint)serial);
+    mutex_init(&R.serial);
     R.saved_lock = spin_lock_instance((uint)saved);
     R.init = true;
     return true;
@@ -110,8 +114,9 @@ bool znr_radio_runtime_init(void) {
 
 bool znr_radio_runtime_save_selection(const uint8_t *ssid, size_t ssid_len, const uint8_t *key,
     size_t key_len) {
-    // Before init there is no lock: refuse, so nothing is stored unguarded.
-    if (!R.init) {
+    // Before init there is no lock: refuse, so nothing is stored unguarded. An
+    // access point only build joins no network, so it keeps no key either.
+    if (!R.init || ZNR_HOTSPOT_ONLY) {
         return false;
     }
     // A refused replacement leaves the record as it was.
@@ -171,7 +176,7 @@ void zrb_serial_lock(void) {
         R.serial_held = false;
         return;
     }
-    R.serial_irq = spin_lock_blocking(R.serial);
+    mutex_enter_blocking(&R.serial);
     R.serial_held = true;
 }
 
@@ -180,7 +185,7 @@ void zrb_serial_unlock(void) {
         return;
     }
     R.serial_held = false;
-    spin_unlock(R.serial, R.serial_irq);
+    mutex_exit(&R.serial);
 }
 
 // The runtime is initialised: the adapter may run. Every adapter entry checks
@@ -301,3 +306,18 @@ void zrb_dhcp_stop(void) {
     R.dhcp_up = false;
     CYW43_THREAD_EXIT;
 }
+
+#if ZNR_HOTSPOT_ONLY
+// cyw43_deinit() drops both interfaces, takes the chip's power and resets the
+// driver. After a failed firmware load it returns at once and leaves the power on,
+// so the pin is driven here as well. Then both are read back.
+bool zrb_radio_off(void) {
+    CYW43_THREAD_ENTER;
+    cyw43_t *self = zrb_cyw43();
+    cyw43_deinit(self);
+    cyw43_hal_pin_low(CYW43_PIN_WL_REG_ON);
+    bool off = self->itf_state == 0 && cyw43_hal_pin_read(CYW43_PIN_WL_REG_ON) == 0;
+    CYW43_THREAD_EXIT;
+    return off;
+}
+#endif

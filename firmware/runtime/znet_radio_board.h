@@ -46,6 +46,7 @@
 #include <stdint.h>
 
 #include "cyw43.h"
+#include "net_abi.h"
 
 // The core that runs every hardware action (the adapter's core 0 entry).
 #define ZRB_HW_CORE 0u
@@ -135,5 +136,19 @@ bool zrb_saved_selection(zrb_saved_t *out);
 // serves, else the negative status. Stops it with zrb_dhcp_stop.
 int zrb_dhcp_start(void);
 void zrb_dhcp_stop(void);
+
+// Seams of a ZNR_HOTSPOT_ONLY build (znet_radio.h). There the network service
+// owns the station and publishes the link; the board drives only the access point.
+//
+// Takes the power from the radio chip and reads that back. True only when no
+// interface is left in the driver and the chip's power pin is low. Then nothing
+// can transmit, whatever the driver answered before. The next start loads the
+// radio's firmware again.
+bool zrb_radio_off(void);
+// The switch leaves the old link: the service ends its station and everything
+// that uses the interface. Runs before zrb_radio_off() and before each stop.
+void zrb_retire(void);
+// A changed or settled snapshot. The service puts its epoch and sequence in.
+void zrb_publish(const zn_link_snapshot_t *snapshot, zn_status_t error);
 
 #endif // ZENIBA_NET_RADIO_BOARD_H

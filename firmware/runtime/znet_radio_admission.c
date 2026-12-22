@@ -92,8 +92,14 @@ uint32_t znr_adm_settings_count(void) {
     return atomic_load(&word) / ADM_ONE_SETTINGS;
 }
 
+#if ZNR_HOTSPOT_ONLY
+// The access point holds admission for as long as it is up (CTF12).
+static const char REFUSED_TEXT[] =
+    "An app uses the radio for its own network. Stop the app in Processes, then try again.";
+#else
 static const char REFUSED_TEXT[] =
     "The radio is changing its network. Try again when it has settled.";
+#endif
 
 void znr_adm_settings_refuse(zwn_err_t *err) {
     memset(err, 0, sizeof *err);

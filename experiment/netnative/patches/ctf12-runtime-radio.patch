@@ -1,0 +1,47 @@
+--- a/firmware/runtime/zeniba_runtime.c
++++ b/firmware/runtime/zeniba_runtime.c
+@@ -60,6 +60,7 @@
+ #include "zeniba_net_legacy.h"
+ #include "zeniba_net_service.h"
+ #include "znet_http_server.h"
++#include "znet_ctf_radio.h"
+ #include "zeniba_net_cover.h"
+
+ #if !MICROPY_PY_THREAD || MICROPY_PY_THREAD_GIL
+@@ -1045,23 +1046,33 @@
+ // once core 1 sits in the boot ROM. Only then is the message written, straight
+ // to the USB CDC FIFO without MicroPython's console, dupterm or scheduler.
+ // Nothing waits for the host to read it.
+-static void __attribute__((noreturn, noinline)) core1_reboot(void) {
++//
++// The radio of this image reboots the same way when it is not shown to be off
++// (CTF12, znr_port_reboot()).
++void __attribute__((noreturn, noinline)) zeniba_reboot(const char *msg, uint32_t len) {
+     (void)save_and_disable_interrupts();
+     watchdog_reboot(0, SRAM_END, REBOOT_DELAY_MS);
+     multicore_reset_core1();
+     watchdog_reboot(0, SRAM_END, REBOOT_DELAY_MS);
+     #if MICROPY_HW_USB_CDC
+-    static const char msg[] = "ZenibaOS: core 1 did not return to a safepoint; rebooting\r\n";
+     if (tud_inited() && tud_cdc_n_connected(0)) {
+-        tud_cdc_n_write(0, msg, sizeof(msg) - 1);
++        tud_cdc_n_write(0, msg, len);
+         tud_cdc_n_write_flush(0);
+     }
++    #else
++    (void)msg;
++    (void)len;
+     #endif
+     for (;;) {
+         __wfi();
+     }
+ }
+
++static void __attribute__((noreturn, noinline)) core1_reboot(void) {
++    static const char msg[] = "ZenibaOS: core 1 did not return to a safepoint; rebooting\r\n";
++    zeniba_reboot(msg, sizeof(msg) - 1);
++}
++
+ static void core1_retire_or_reboot(void) {
+     if (!core1_retire_thread()) {
+         core1_reboot();

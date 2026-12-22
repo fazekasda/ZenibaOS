@@ -107,9 +107,11 @@ not changed by N81.
 The CTF image audit (CTF11) runs with `--ctf`, against the N45 image, the V1
 candidate and the HTTP subset image (`tufty2350-ctf`, which links the HTTP
 server and its lwIP transport). It checks the flash layout, the V1 digest and
-the image's own version string and board name, that the server and the
-transport that feeds it are linked, and that no WebSocket, mDNS, portal,
-discovery, radio claim, WLAN alias or access point symbol is.
+the image's own version string and board name, that the server, the
+transport that feeds it and the radio binding are linked, and that no
+WebSocket, mDNS, portal, discovery or WLAN alias symbol is. lwIP's pools must
+be those of ctf/znet_ctf_lwip.h (`--lwip-options`). Whether the image can start
+an access point is the question of ctf/ap.py.
 The frozen set must be the N45 set without CTF_UNFROZEN, and the HTTP session
 table must be in .bss (CTF20). Firmware use, free space, static SRAM, the GC heap
 and the static SRAM of the server and the transport are pinned in CTF_PINS. The
@@ -1290,11 +1292,14 @@ def budget_lines(nn, cand, nn_cfg, cand_cfg, nn_free, cand_free, nn_use, cand_us
     return rows
 
 
-def config(source):
-    """The lwIP and TLS values from one image source tree."""
+def config(source, options=None):
+    """The lwIP and TLS values from one image source tree. options is a header that
+    an image includes at the end of its lwipopts.h (CTF12)."""
     root = source / "micropython"
     target = {n: str(v) for n, (v, _, _) in TARGET_MACROS.items()}
     lwip_defs = preprocess(root, LWIP_HEADERS, target)
+    if options is not None:
+        lwip_defs = preprocess(options.parent, (options.name,), lwip_defs)
     tls_defs = preprocess(root, TLS_HEADERS, target)
     return {"lwip": values(lwip_defs, LWIP_REPORT), "tls": values(tls_defs, TLS_REPORT)}
 
@@ -1565,6 +1570,11 @@ CTF_FEATURE_SYMBOLS = (
     ("transport step", "znhl_step"),
     ("transport stop", "znhl_stop"),
     ("TCP listen leaf", "zn_tcp_listen_open"),
+    # CTF12: the radio binding. ctf/ap.py shows what it can do in this image.
+    ("radio binding", "znr_bind"),
+    ("radio start", "znrc_start"),
+    ("radio step", "znrc_step"),
+    ("radio stop", "znrc_stop"),
 )
 # Symbols of what the image leaves out, by the prefix of each source file's
 # exported names. The stock mDNS responder of lwIP (mdns_resp_*) is part of
@@ -1574,10 +1584,10 @@ CTF_ABSENT_PREFIXES = (
     ("mDNS", ("zn_mdns_",)),
     ("portal", ("znpt_", "znx_portal_", "zn_portal_", "_ZN8zenibaos3net3ffi6portal")),
     ("discovery", ("znd_",)),
-    ("radio", ("znr_", "zrb_", "znw_", "zn_ap_", "znx_radio_", "_ZN8zenibaos3net3ffi5radio")),
+    ("WLAN alias", ("znw_",)),
 )
 CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
-# Measured on the image of this change (CTF20).
+# Measured on the image of this change (CTF12 on CTF20).
 CTF_PINS = {
     "firmware_use": 1609376,
     "free": 487776,
@@ -1744,7 +1754,7 @@ def ctf_main(args):
     measured = measure(ctf_elf, ctf_facts, ctf_map_path, fw[0])
     n45 = measure(nn_elf, nn_facts, nn_map_path, fw[1])
     try:
-        cfg = config(args.source)
+        cfg = config(args.source, args.lwip_options)
     except Unresolved as e:
         check(False, "the configuration headers resolve", str(e))
         return finish(args.out)
@@ -1815,6 +1825,8 @@ def main():
                    help="audit the CTF11 image (--ctf-image) against --image and --candidate")
     p.add_argument("--ctf-image", type=pathlib.Path,
                    help="the HTTP subset image derivation for --ctf")
+    p.add_argument("--lwip-options", type=pathlib.Path,
+                   help="ctf/znet_ctf_lwip.h, which the --ctf image includes in its lwipopts.h")
     args = p.parse_args()
 
     if args.full:
@@ -1824,7 +1836,8 @@ def main():
         return full_main(args)
 
     if args.ctf:
-        for name in ("ctf_image", "image", "candidate", "source", "layout", "layout_header", "out"):
+        for name in ("ctf_image", "image", "candidate", "source", "layout", "layout_header",
+                     "lwip_options", "out"):
             if getattr(args, name) is None:
                 p.error(f"--ctf needs --{name.replace('_', '-')}")
         return ctf_main(args)

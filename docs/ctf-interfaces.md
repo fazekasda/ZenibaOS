@@ -179,7 +179,11 @@ A foreground has one request outstanding and one timer. The worker uses one oper
 
 The worker starts in `off` after every boot and the hotspot is down. Station Wi-Fi is not the CTF's: it follows the network saved in Settings, and starting the hotspot ends it. Only Controls turns the game on, so nothing comes back by itself after a compliance stop, a crash or a power cut. **Stop CTF** closes admissions and listeners, releases the radio, checks that the access point is down, ends the sessions, replies with what it verified and then exits. To play again, the wearer presses B on CTF Controls in the launcher, which starts the worker, then A, which opens Controls, and selects Start.
 
-The worker's own cleanup is not enough, because a crash or a Processes stop gives it no chance to run. In the hotspot image the firmware takes down the listeners and the access point whenever the worker's instance ends, and on sleep, USB entry and soft reset.
+The worker's own cleanup is not enough, because a crash or a Processes stop gives it no chance to run. In the hotspot image the firmware takes down the listeners and the access point whenever the worker's instance ends, and on sleep, USB entry and soft reset. [CTF access point](ctf-radio.md) has the calls, the rules for the caller and what each end does. Three things follow from it:
+
+- The worker reads `znet.info()` for the answer that the access point is down: mode off and phase down. Down means that the radio chip has no power, and the firmware read that back. If it cannot, the badge restarts with the radio off, so a Stop may end with a restart and no reply.
+- Station Wi-Fi stays off after the hotspot, also after a Stop, until the wearer selects Reconnect in Settings or the badge wakes or restarts. While the hotspot is up, Settings refuses to change Wi-Fi.
+- `tufty2350-ctf` cannot start the hotspot. `hotspot()` raises `OSError(EOPNOTSUPP)`, and `znet.capabilities()["hotspot_protected"]` is `False`. Controls then says that hotspot mode is not available.
 
 The badge's HTTP routes are a fixed list: the page files, join, the player requests above, the leaderboard and sending a message. None of them reaches an admin verb or reads a message.
 

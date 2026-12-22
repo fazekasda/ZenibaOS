@@ -73,7 +73,7 @@ static bool on_hw_core(void) {
     return zrb_core() == ZRB_HW_CORE;
 }
 
-static bool time_reached(uint32_t now, uint32_t deadline) {
+static bool ms_reached(uint32_t now, uint32_t deadline) {
     return (int32_t)(now - deadline) >= 0;
 }
 
@@ -160,7 +160,7 @@ static int post_admitted(zrd_call_t *c) {
         if (st == ST_IDLE) {
             break; // dropped by core 0 (close or drop) before it ran
         }
-        if (st == ST_POSTED && time_reached(zrb_now_ms(), deadline)) {
+        if (st == ST_POSTED && ms_reached(zrb_now_ms(), deadline)) {
             if (state_cas(ST_POSTED, ST_IDLE)) {
                 owned = true;
                 M.stats.timeouts++; // core 0 will not take it now
@@ -176,7 +176,7 @@ static int post_admitted(zrd_call_t *c) {
             if (!taken_seen) {
                 taken_seen = true;
                 taken_deadline = now + ZRD_TAKEN_WAIT_MS;
-            } else if (time_reached(now, taken_deadline)) {
+            } else if (ms_reached(now, taken_deadline)) {
                 if (state_cas(ST_TAKEN, ST_ABANDONED)) {
                     // Core 0 runs the call to its end and frees the mailbox. Core 1
                     // must not touch the call from here on.
@@ -526,7 +526,7 @@ bool znr_radio_dispatch_wait_idle(uint32_t wait_ms) {
         if (atomic_load_explicit(&M.inflight, memory_order_seq_cst) == 0) {
             return true;
         }
-        if (time_reached(zrb_now_ms(), deadline)) {
+        if (ms_reached(zrb_now_ms(), deadline)) {
             return false;
         }
         ZRD_RELAX();
@@ -544,7 +544,7 @@ bool znr_radio_dispatch_reopen(uint32_t wait_ms) {
             atomic_store_explicit(&M.admit, true, memory_order_seq_cst);
             return true;
         }
-        if (time_reached(zrb_now_ms(), deadline)) {
+        if (ms_reached(zrb_now_ms(), deadline)) {
             return false;
         }
         ZRD_RELAX();
