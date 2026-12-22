@@ -52,8 +52,8 @@ REASONS = (
     "must be 1 to 24 characters", "only a-z, 0-9 and -", "must not start with -", "unknown mode",
     "printable ASCII, no spaces", "longer than 80 characters", "must start with https://", "no ? or # allowed",
     "no user name allowed", "no IP address allowed", "port is not valid", "domain is not valid",
-    "needs a full domain name", "path is not valid", "must end with /", "no . or .. in the path",
-    "printable ASCII only", "must be 1 to 32 characters", "no space at either end", "reserved network name",
+    "needs a full domain name", "path is not valid", "must end with /", "no empty, . or .. segment",
+    "domain needs lower case", "printable ASCII only", "must be 1 to 32 characters", "no space at either end", "reserved network name",
     "must be 1, 5, 9 or 13", "must be 1 or 2", "must be true or false", "must be 1 to 50", "must be a list",
     "must have 1 to 6 entries", "unknown challenge", "listed twice", "must be 1 to 100",
 )
@@ -305,11 +305,12 @@ def test_mode():
 L63 = "a" * 63
 
 GOOD_SITES = (
-    "https://a.b/", "https://game.example.org/", "https://GAME.Example.ORG/", "https://a-b.c--d.e/",
-    "https://xn--bcher-kva.example/", "https://1.2.3.4.org/", "https://1a.2b/", "https://a.0xg/", "https://a.x0/",
+    "https://a.b/", "https://game.example.org/", "https://a-0.b-0/", "https://a-b.c--d.e/",
+    "https://xn--bcher-kva.example/", "https://1.2.3.4.org/", "https://1a.2b.c/", "https://0x7f.1.a/", "https://a.x0/", "https://a.z/",
+    "https://0-9.a9/",
     "https://a.b:1/", "https://a.b:443/", "https://a.b:65535/", "https://a.b/ctf/", "https://a.b/A-z_0.9~/x/",
     "https://a.b/.../", "https://a.b/.x/", "https://a.b/..x/y../", "https://a.b/~me/",
-    "https://" + L63 + ".ab/", "https://a.b/" + "x" * 67 + "/",
+    "https://" + L63 + ".ab/", "https://a." + L63 + "/", "https://a.b/" + "x" * 67 + "/",
 )
 
 BAD_SITES = (
@@ -325,9 +326,10 @@ BAD_SITES = (
     ("no user name allowed", ("https://u@a.b/", "https://u:p@a.b/", "https://@a.b/", "https://a.b:443@c.d/",
                               "https://a.b\\\\@c.d/")),
     ("no IP address allowed", ("https://127.0.0.1/", "https://127.0.0.1:443/", "https://127.1/", "https://2130706433/",
-                               "https://0x7f000001/", "https://0X7F000001/", "https://0x7f.0.0.0x1/", "https://0x7f.1/",
-                               "https://0177.0.0.01/", "https://0/", "https://a.0x/", "https://a.b.5/", "https://a.0xFf/",
-                               "https://1.2.3.4.5/", "https://[::1]/", "https://[::ffff:127.0.0.1]:443/",
+                               "https://0x7f000001/", "https://0x7f.0.0.0x1/", "https://0x7f.1/",
+                               "https://0177.0.0.01/", "https://0/", "https://a.0x/", "https://a.b.5/", "https://a.0xff/",
+                               "https://1.2.3.4.5/", "https://a.0b/", "https://a.9/",
+                               "https://[::1]/", "https://[::ffff:127.0.0.1]:443/",
                                "https://[v1.a]/")),
     ("port is not valid", ("https://a.b:/", "https://a.b:0/", "https://a.b:65536/", "https://a.b:0443/", "https://a.b:+1/",
                            "https://a.b:-1/", "https://a.b:x/", "https://a.b:1:2/", "https://a.b:4_43/",
@@ -335,14 +337,18 @@ BAD_SITES = (
     ("domain is not valid", ("https://", "https:///", "https:///a.b/", "https://.a.b/", "https://a..b/", "https://a.b./",
                              "https://./", "https://-a.b/", "https://a-.b/", "https://a.-b/", "https://a.b-/",
                              "https://a_b.c/", "https://a%2eb.c/", "https://a.b\\\\c.d/", "https://a.b\\\\/", "https://a,b.c/",
-                             "https://a.b;c/", "https://*.b/", "https://a!.b/", "https://" + L63 + "a.b/")),
+                             "https://a.b;c/", "https://*.b/", "https://a!.b/", "https://" + L63 + "a.b/",
+                             "https://a." + L63 + "a/")),
+    ("domain needs lower case", ("https://A.b/", "https://a.B/", "https://GAME.EXAMPLE/", "https://a.b.Zz:443/",
+                                 "https://0X7F000001/")),
     ("needs a full domain name", ("https://localhost/", "https://example/", "https://a/", "https://a:443/")),
     ("path is not valid", ("https://a.b/%2e%2e/", "https://a.b/%/", "https://a.b/a\\\\b/", "https://a.b/\\\\/", "https://a.b/a:b/",
                            "https://a.b/a@b/", "https://a.b/a+b/", "https://a.b/a&b/", "https://a.b/a;b/",
                            "https://a.b/\\\"/", "https://a.b/<x>/", "https://a.b/'/", "https://a.b/(/")),
     ("must end with /", ("https://a.b", "https://a.b:443", "https://a.b/x", "https://a.b/x/y", "https://a.b/..")),
-    ("no . or .. in the path", ("https://a.b/../", "https://a.b/x/../", "https://a.b/../x/", "https://a.b/./",
-                                "https://a.b/x/./y/")),
+    ("no empty, . or .. segment", ("https://a.b/../", "https://a.b/x/../", "https://a.b/../x/", "https://a.b/./",
+                                "https://a.b/x/./y/", "https://a.b//", "https://a.b///", "https://a.b//x/", "https://a.b/x//",
+                                "https://a.b/x//y/")),
 )
 
 
@@ -357,7 +363,7 @@ def test_site():
 
 
 def test_placeholder():
-    for host in ("game.example", "a.b.example", "GAME.EXAMPLE", "a.invalid", "a.test", "a.localhost", "a.Test:443"):
+    for host in ("game.example", "a.b.example", "a.invalid", "a.test", "a.localhost", "a.test:443"):
         assert accepts(doc(site=text("https://" + host + "/"))).placeholder is True, host
     for host in ("example.org", "example.com", "a.examples", "myexample.org", "game-example.org", "a.tests", "test.de",
                  "invalid.net", "localhost.net", "a.notatest"):

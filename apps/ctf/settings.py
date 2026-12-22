@@ -239,8 +239,8 @@ def _season(value):
 
 
 def _host(site):
-    # The authority without its port, in lower case.
-    return site[8:].partition("/")[0].partition(":")[0].lower()
+    # The authority without its port.
+    return site[8:].partition("/")[0].partition(":")[0]
 
 
 def _site(value):
@@ -264,14 +264,16 @@ def _site(value):
     port = authority.partition(":")
     if port[1] and not (_only(port[2], DIGITS) and port[2][0] != "0" and int(port[2]) < 65536):
         bad("port is not valid")
-    labels = _host(value).split(".")
+    host = _host(value)
+    if host != host.lower():
+        bad("domain needs lower case")
+    labels = host.split(".")
     for label in labels:
-        if not _only(label, ALNUM + "-") or len(label) > 63 or label[0] == "-" or label[-1] == "-":
+        if not _only(label, LOWER + DIGITS + "-") or len(label) > 63 or label[0] == "-" or label[-1] == "-":
             bad("domain is not valid")
     # Browsers read a host whose last label is a number as an IPv4 address,
-    # also in hex and with fewer than four parts.
-    last = labels[-1]
-    if _only(last, DIGITS) or (last[:2] == "0x" and (len(last) == 2 or _only(last[2:], HEX))):
+    # also in hex and with fewer than four parts. Each starts with a digit.
+    if labels[-1][0] in DIGITS:
         bad("no IP address allowed")
     if len(labels) < 2:
         bad("needs a full domain name")
@@ -279,9 +281,9 @@ def _site(value):
         bad("path is not valid")
     if not slash or value[-1] != "/":
         bad("must end with /")
-    # Browsers resolve both, so the address would not be the one shown.
-    if any(part in (".", "..") for part in path.split("/")):
-        bad("no . or .. in the path")
+    # Browsers resolve . and .., so the address would not be the one shown.
+    if any(part in ("", ".", "..") for part in path.split("/")[:-1]):
+        bad("no empty, . or .. segment")
 
 
 def _ssid(value):

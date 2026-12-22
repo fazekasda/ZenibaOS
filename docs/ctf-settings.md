@@ -43,9 +43,10 @@ The numbers are plain integers. `10.0`, `1e1`, `010`, `-0` and `"10"` are errors
 An address such as `https://ctf.example.org/` or `https://example.org:8443/parcels/`, at most 80 characters.
 
 - It starts with `https://` in lower case and ends with `/`.
-- The host is a domain name with at least two parts, such as `example.org`. An IP address is refused in every form that browsers accept, including `2130706433` and `0x7f.1`. Write an international name in its `xn--` form.
+- The host is a domain name in lower case with at least two parts, such as `example.org`. Each part is 1 to 63 of `a`-`z`, `0`-`9` and `-`, without a `-` at either end. Write an international name in its `xn--` form.
+- The last part of the host starts with a letter. This refuses an IP address in every form that browsers accept, including `2130706433` and `0x7f.1`.
 - A port is a number from 1 to 65535 without a leading zero.
-- The path holds letters, digits, `-`, `.`, `_`, `~` and `/`. A `.` or `..` between two slashes is refused.
+- The path holds letters, digits, `-`, `.`, `_`, `~` and `/`. Two slashes in a row are refused, and so is `.` or `..` between two slashes.
 - User names, `?`, `#`, `%` and backslashes are refused.
 
 A name that ends in `.example`, `.invalid`, `.test` or `.localhost` is a placeholder. The file is valid with one, but phone mode is unavailable until you replace it.
