@@ -33,6 +33,7 @@ typedef struct {
     uint32_t in_len, owed;
     int mss, window; // what the wire makes of its announcements, 0 as they are
     int behind;      // and how many bytes its acknowledgments lack
+    int late_mss;    // an MSS option for its next segment without SYN, 0 for none
     uint8_t in[IN_MAX];
 } peer_t;
 
@@ -198,6 +199,35 @@ static void reshape(struct pbuf *p, struct tcp_hdr *h, const peer_t *c) {
     checksum(p, h, &src, &dst);
 }
 
+// Sends a client's segment with an MSS option, which only a SYN may have.
+static err_t with_mss(struct netif *nif, const struct pbuf *p, const ip4_addr_t *to, int mss) {
+    struct pbuf *q = pbuf_alloc(PBUF_RAW, (u16_t)(p->tot_len + 4u), PBUF_RAM);
+    if (q == NULL) {
+        return ERR_MEM;
+    }
+    uint8_t *f = q->payload;
+    u16_t head = (u16_t)(IP_HLEN + TCPH_HDRLEN_BYTES((struct tcp_hdr *)((uint8_t *)p->payload + IP_HLEN)));
+    pbuf_copy_partial(p, f, head, 0);
+    pbuf_copy_partial(p, f + head + 4, (u16_t)(p->tot_len - head), head);
+    f[head] = 2;
+    f[head + 1] = 4;
+    f[head + 2] = (uint8_t)(mss >> 8);
+    f[head + 3] = (uint8_t)mss;
+    struct ip_hdr *ip = q->payload;
+    struct tcp_hdr *h = (struct tcp_hdr *)(ip + 1);
+    TCPH_HDRLEN_SET(h, (head - IP_HLEN + 4) / 4);
+    IPH_LEN_SET(ip, lwip_htons(q->tot_len));
+    IPH_CHKSUM_SET(ip, 0);
+    IPH_CHKSUM_SET(ip, inet_chksum(ip, IP_HLEN));
+    ip4_addr_t src, dst;
+    ip4_addr_copy(src, ip->src);
+    ip4_addr_copy(dst, ip->dest);
+    checksum(q, h, &src, &dst);
+    err_t err = wire_output(nif, q, to);
+    pbuf_free(q);
+    return err;
+}
+
 // Loses every segment to and from a deaf client.
 static err_t output_filter(struct netif *nif, struct pbuf *p, const ip4_addr_t *dst) {
     if (p->len >= IP_HLEN + TCP_HLEN && IPH_PROTO((struct ip_hdr *)p->payload) == IP_PROTO_TCP) {
@@ -213,6 +243,11 @@ static err_t output_filter(struct netif *nif, struct pbuf *p, const ip4_addr_t *
             }
             if (pcb->local_port == from && (peers[i].mss | peers[i].window | peers[i].behind) != 0) {
                 reshape(p, h, &peers[i]);
+            }
+            if (pcb->local_port == from && peers[i].late_mss != 0 && (TCPH_FLAGS(h) & TCP_SYN) == 0) {
+                int mss = peers[i].late_mss;
+                peers[i].late_mss = 0;
+                return with_mss(nif, p, dst, mss);
             }
         }
     }
@@ -244,6 +279,56 @@ static mp_obj_t t_behind(mp_obj_t i, mp_obj_t n) {
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(t_behind_obj, t_behind);
+
+// The client's next segment has an MSS option.
+static mp_obj_t t_late_mss(mp_obj_t i, mp_obj_t mss) {
+    peer(i)->late_mss = (int)mp_obj_get_int(mss);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(t_late_mss_obj, t_late_mss);
+
+// From now on the client announces at most n bytes of window; 0 for no limit.
+static mp_obj_t t_narrow(mp_obj_t i, mp_obj_t n) {
+    peer(i)->window = (int)mp_obj_get_int(n);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(t_narrow_obj, t_narrow);
+
+// Another service of the badge, which listens on a port outside the test's
+// range; 0 ends it. Returns how many connections it has, half-open or not.
+static mp_obj_t t_other(mp_obj_t port_in) {
+    static struct tcp_pcb *other;
+    static u16_t port;
+    u16_t want = (u16_t)mp_obj_get_int(port_in);
+    uint32_t n = 0;
+    CYW43_THREAD_ENTER
+    if (other == NULL && want != 0) {
+        struct tcp_pcb *pcb = tcp_new_ip_type(IPADDR_TYPE_V4);
+        if (pcb != NULL && tcp_bind(pcb, IP4_ADDR_ANY, want) == ERR_OK) {
+            other = tcp_listen(pcb);
+            port = want;
+        }
+    }
+    struct tcp_pcb *p = tcp_active_pcbs;
+    while (p != NULL) {
+        struct tcp_pcb *next = p->next;
+        if (other != NULL && p->local_port == port) {
+            ++n;
+            if (want == 0) {
+                tcp_abort(p);
+                next = tcp_active_pcbs;
+            }
+        }
+        p = next;
+    }
+    if (other != NULL && want == 0) {
+        (void)tcp_close(other);
+        other = NULL;
+    }
+    CYW43_THREAD_EXIT
+    return MP_OBJ_NEW_SMALL_INT(n);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_other_obj, t_other);
 
 // raw(source port, port, flags, sequence, acknowledgment): one segment from
 // 10.0.0.77, a host that never answers.
@@ -354,14 +439,24 @@ static mp_obj_t t_trickle(mp_obj_t i, mp_obj_t n_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(t_trickle_obj, t_trickle);
 
-static mp_obj_t t_deaf(mp_obj_t i) {
+static mp_obj_t deaf(mp_obj_t i, bool on) {
     CYW43_THREAD_ENTER
     (void)filtered();
-    peer(i)->deaf = true;
+    peer(i)->deaf = on;
     CYW43_THREAD_EXIT
     return mp_const_none;
 }
+
+static mp_obj_t t_deaf(mp_obj_t i) {
+    return deaf(i, true);
+}
 static MP_DEFINE_CONST_FUN_OBJ_1(t_deaf_obj, t_deaf);
+
+// The deaf client is back.
+static mp_obj_t t_hear(mp_obj_t i) {
+    return deaf(i, false);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_hear_obj, t_hear);
 
 // end(peer, how): 0 close, 1 abort, 2 close the sending side only.
 static mp_obj_t t_end(mp_obj_t i, mp_obj_t how) {
@@ -552,6 +647,10 @@ static const mp_rom_map_elem_t globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_floor), MP_ROM_PTR(&t_floor_obj)},
     {MP_ROM_QSTR(MP_QSTR_shape), MP_ROM_PTR(&t_shape_obj)},
     {MP_ROM_QSTR(MP_QSTR_behind), MP_ROM_PTR(&t_behind_obj)},
+    {MP_ROM_QSTR(MP_QSTR_late_mss), MP_ROM_PTR(&t_late_mss_obj)},
+    {MP_ROM_QSTR(MP_QSTR_narrow), MP_ROM_PTR(&t_narrow_obj)},
+    {MP_ROM_QSTR(MP_QSTR_other), MP_ROM_PTR(&t_other_obj)},
+    {MP_ROM_QSTR(MP_QSTR_hear), MP_ROM_PTR(&t_hear_obj)},
     {MP_ROM_QSTR(MP_QSTR_raw), MP_ROM_PTR(&t_raw_obj)},
     {MP_ROM_QSTR(MP_QSTR_hog), MP_ROM_PTR(&t_hog_obj)},
     {MP_ROM_QSTR(MP_QSTR_queued), MP_ROM_PTR(&t_queued_obj)},

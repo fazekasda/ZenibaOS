@@ -63,9 +63,10 @@
 //                  and neither is one byte at a time. The clock runs while
 //                  bytes are on their way, and while lwIP refuses the first
 //                  byte for lack of memory. After the FIN it is the time the
-//                  peer has for its own FIN. A half-open connection has the
-//                  same time for its handshake.
+//                  peer has for its own FIN.
 //   ZNHL_CLOSE_MS  after close(), whatever the peer does.
+//
+// A half-open connection has ZNHL_HANDSHAKE_MS, whatever the peer sends.
 //
 // While neither bytes are on their way nor a close is, the deadlines of the
 // session (firmware/src/net/http/session.rs) or the app end the connection.
@@ -75,7 +76,9 @@
 // in at most ZNHL_QUEUE_MAX pbufs plus those of one send. lwIP would take
 // 6,400 bytes, nearly all of the heap that every connection of the badge
 // shares, or all 32 segments. A peer that makes lwIP cut segments below
-// ZNHL_SEGMENT_MIN is reset when it is accepted. Nagle's algorithm is off: the
+// ZNHL_SEGMENT_MIN is reset when it is accepted, and one that changes its MSS
+// later is reset at the next send. Only a SYN may carry that option (RFC 9293,
+// section 3.7.1), but lwIP takes it from every segment. Nagle's algorithm is off: the
 // binding already collects small writes, and the end of a reply must not wait
 // for a delayed ACK.
 
@@ -95,12 +98,15 @@
 #define ZNHL_CONNS 6u
 #define ZNHL_RX_FIRST 8u
 
-// Before lwIP has measured a peer's round trip, it sends a lost segment again
-// after 3 s and after 9 s. So 10 s allows two losses in a row.
-#define ZNHL_STALL_MS 10000u
+// lwIP sends a lost segment again after about 2.5, 7.5 and 17.5 s on a new
+// connection, and after about 1.5, 4.5, 10.5 and 22.5 s once it knows the round
+// trip. So 15 s covers two repeats and, on a kept connection, the third.
+#define ZNHL_STALL_MS 15000u
 #define ZNHL_CLOSE_MS 20000u
+// lwIP sends a SYN-ACK again after 3 s and after 9 s.
+#define ZNHL_HANDSHAKE_MS 10000u
 // One full segment (TCP_MSS). A reader that takes less in ZNHL_STALL_MS is
-// slower than 80 bytes a second.
+// slower than 54 bytes a second.
 #define ZNHL_PROGRESS 800u
 // Three sends of the binding and a rest, so a peer that acknowledges every
 // second segment keeps going.
@@ -135,7 +141,7 @@ typedef struct {
     uint32_t full;      // accepts put off because every connection was in use
     uint32_t stalled;   // connections reset for no progress before their close
     uint32_t cut;       // closed connections reset at a deadline
-    uint32_t small;     // connections refused for ZNHL_SEGMENT_MIN
+    uint32_t small;     // connections reset for ZNHL_SEGMENT_MIN or a changed MSS
     uint32_t half_open; // handshakes reset at their deadline
 } znhl_stats_t;
 

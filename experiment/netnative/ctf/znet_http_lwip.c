@@ -61,6 +61,7 @@ typedef struct {
     uint32_t token; // the binding's name for it while LIVE, else 0
     uint8_t phase;
     bool refused; // lwIP took no byte at the last send, with none on its way
+    uint16_t mss; // the PCB's at the accept
     zn_identity_t id;
     zn_tcp_tx_t tx;
     uint32_t mark_ms;    // the last progress
@@ -156,7 +157,7 @@ static void watch_half_open(void) {
     for (struct tcp_pcb *p = tcp_active_pcbs; p != NULL; p = p->next) {
         for (uint32_t i = 0; p->state == SYN_RCVD && p->poll == NULL && i < ZNHL_LISTENERS; ++i) {
             if (T.listeners[i].token != 0 && T.listeners[i].port == p->local_port) {
-                tcp_poll(p, half_open_late, ZNHL_STALL_MS / TCP_SLOW_INTERVAL);
+                tcp_poll(p, half_open_late, ZNHL_HANDSHAKE_MS / TCP_SLOW_INTERVAL);
             }
         }
     }
@@ -321,6 +322,7 @@ static int32_t t_accept(void *ctx, uint32_t token, uint32_t *out) {
             (void)zn_tcp_close_abort(T.port.close, T.port.rx, &c->id);
             st = ZN_STATUS_WOULD_BLOCK; // the next one gets its turn in the next step
         } else {
+            c->mss = pcb->mss;
             tcp_nagle_disable(pcb);
         }
     }
@@ -365,7 +367,13 @@ static int32_t t_send(void *ctx, uint32_t token, const void *buf, uint32_t len) 
     // NULL once the stream was lost or ended; the write then says CLOSED.
     struct tcp_pcb *pcb = zn_tcp_rx_pcb(T.port.rx, &c->id);
     zn_status_t st;
-    if (pcb != NULL && (c->tx.in_flight >= ZNHL_SEND_MAX || tcp_sndqueuelen(pcb) >= ZNHL_QUEUE_MAX)) {
+    if (pcb != NULL && pcb->mss != c->mss) {
+        // lwIP also takes the option from a segment without SYN, and
+        // tcp_write() expects that no queued segment is longer than the MSS.
+        T.stats.small++;
+        cut(c);
+        st = ZN_STATUS_CLOSED;
+    } else if (pcb != NULL && (c->tx.in_flight >= ZNHL_SEND_MAX || tcp_sndqueuelen(pcb) >= ZNHL_QUEUE_MAX)) {
         st = ZN_STATUS_WOULD_BLOCK;
     } else {
         bool first = c->tx.in_flight == 0;

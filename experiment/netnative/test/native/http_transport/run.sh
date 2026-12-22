@@ -188,12 +188,22 @@ mutant refusedforever $t 's/(c->tx.in_flight > 0 || c->refused)/c->tx.in_flight 
   'a tiny MSS ends at the deadline, the client gone'
 mutant refusedanew $t 's|if (first && !(nothing && c->refused))|if (first)|' \
   'a tiny MSS ends at the deadline, the client gone'
+mutant refusedstill $t 's/c->refused = nothing;/c->refused |= nothing;/' \
+  'and the client gets the rest'
+mutant refusedbefore $t 's/^    c->refused = false;$//' \
+  'a tiny MSS: no byte of five replies is taken'
+mutant impatient $h 's|^#define ZNHL_STALL_MS .*$|#define ZNHL_STALL_MS 10000u|' \
+  'they have some time'
 mutant slowapp $t 's/^    if (c->tx.acked - c->mark_acked >= c->goal) {$/    if (c->tx.in_flight == 0 || c->tx.acked - c->mark_acked >= ZNHL_PROGRESS) {/' \
-  '5 bytes every 100 ms reach a healthy client for 20 s'
+  '4 bytes every 100 ms reach a healthy client for 25 s'
 mutant endunmarked $t '/^static void turn/,/^}/s|^                mark(c);$||' \
   'and the client has time to close its side'
 mutant halfopen $t 's/^        for (uint32_t i = 0; p->state == SYN_RCVD/        for (uint32_t i = 9; p->state == SYN_RCVD/' \
   'each ends at the deadline'
+mutant halfopenother $t 's/ && T.listeners\[i\].port == p->local_port//' \
+  "another service's handshake is spared"
+mutant halfopendone $t 's/if (pcb->state != SYN_RCVD) {/if (false) {/' \
+  'a client that finished its handshake late is not reset'
 mutant clockwrap $t 's|return (uint32_t)(mp_hal_ticks_ms() - start) >= ms;|return (uint32_t)mp_hal_ticks_ms() >= (uint32_t)(start + ms);|' \
   'a client that reads nothing gets one window'
 mutant wrongpcb $t 's|return p->callback_arg == c .*;$|return p;|' \
@@ -203,6 +213,14 @@ mutant anymss $t 's|< ZNHL_SEGMENT_MIN)|< 1u)|' \
   'MSS 1, window 0: the client is refused'
 mutant anywindow $t 's|LWIP_MIN(pcb->mss, pcb->snd_wnd_max / 2)|pcb->mss|' \
   'MSS 0, window 2: the client is refused'
+mutant windownow $t 's|pcb->snd_wnd_max / 2|pcb->snd_wnd / 2|' \
+  'a client with a small window for a moment is served'
+mutant latemss $t 's/pcb->mss != c->mss/false/' \
+  'MSS 17 with the request: the client is reset'
+mutant onlyfloor $t 's/pcb->mss != c->mss/pcb->mss < ZNHL_SEGMENT_MIN/' \
+  'MSS 600 with the request: the client is reset'
+mutant lateuncut $t '/^static int32_t t_send/,/^}/s|^        cut(c);$||' \
+  'MSS 17 with the request: the client is reset'
 mutant anyqueue $h 's|^#define ZNHL_QUEUE_MAX .*$|#define ZNHL_QUEUE_MAX 32u|' \
   'small writes take at most eight pbufs'
 mutant overroom $t 's|uint32_t room = .*;$|uint32_t room = len;|' \

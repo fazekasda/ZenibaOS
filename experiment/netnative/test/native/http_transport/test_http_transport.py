@@ -238,21 +238,21 @@ def stalls(srv):
     held(five, "/fits")
     check(not streams and c.binding()[1] == c.binding()[2], "five replies are finished and closed")
     check(c.server_pcbs()[0] == 5, "their connections still wait for the clients")
-    run(4000)
+    run(9000)
     check(c.server_pcbs()[0] == 5, "they have some time")
     run(7000)
     gone(five, "a finished reply gives its connection up")
 
     held([0], "/long")
     streams[0][0].close()
-    run(4000)
+    run(10000)
     check(c.server_pcbs()[0] == 1, "Request.close() gives sent bytes some time")
-    run(7000)
+    run(6000)
     gone([0], "Request.close() gives its connection up")
 
     held([0], "/long")
     srv.close()
-    run(11000)
+    run(16000)
     gone([0], "Server.close() gives its connection up")
     a.enter()
     srv = znet.http_listen(PORT)
@@ -260,15 +260,15 @@ def stalls(srv):
     held([0], "/long")
     t = c.transport()
     check(len(streams) == 1, "the app still offers bytes")
-    run(11000)
+    run(16000)
     check(c.transport()[STALLED] == t[STALLED] + 1 and not streams, "a send to a stalled client fails")
     gone([0], "an app that goes on gives its connection up")
 
     held([0], "/long")
-    run(11000, lambda: c.trickle(0, 1))
+    run(16000, lambda: c.trickle(0, 1))
     gone([0], "a live client that takes a byte a second")
     held([0], "/fits")
-    run(11000, lambda: c.trickle(0, 1))
+    run(16000, lambda: c.trickle(0, 1))
     gone([0], "a closing client that takes a byte a second")
 
     held([0], "/long")
@@ -283,7 +283,7 @@ def stalls(srv):
     run(200)
 
     # Progress at 8 s and 17 s after the close, then a client that does not
-    # close its side: only the limit after close() ends that before 28 s.
+    # close its side: only the limit after close() ends that before 31 s.
     held([0], "/fits")
     run(7000)
     c.trickle(0, 1024)
@@ -299,14 +299,14 @@ def stalls(srv):
     quiet(0, False)
     run(500)
     check(c.server_pcbs()[2] == 1, "FIN_WAIT_2: the client does not close")
-    run(8000)
+    run(13000)
     check(c.server_pcbs()[2] == 1, "it has some time")
     run(3000)
     gone([0], "a client that never closes")
     for half, state in ((False, 1), (True, 3)):
         quiet(0, half)
         c.deaf(0)
-        run(8000)
+        run(13000)
         check(c.server_pcbs()[state] == 1, "the FIN is not answered")
         run(3000)
         check(c.server_pcbs()[0] == 0, "a client that vanished before the FIN")
@@ -321,7 +321,7 @@ def stalls(srv):
     c.send(6, get("/"))
     run(1000)
     check(c.transport()[FULL] > t[FULL] and not c.received(6), "six closing connections hold up a seventh")
-    run(11000)
+    run(16000)
     check(body(6) == b"Hello from Tufty", "until the first deadline")
     for i in range(7):
         c.end(i, 1)
@@ -368,7 +368,7 @@ def small_segments():
                     c.deaf(i)
             c.shape(0, 0)
             check(c.server_pcbs()[0] == 5 and c.queued()[0] == 0, "a tiny %s: no byte of five replies is taken" % name)
-            run(6000)
+            run(11000)
             check(c.server_pcbs()[0] == 5, "a tiny %s: they have some time" % name)
             run(5000)
             check(c.server_pcbs()[0] == 0 and c.transport()[STALLED] == t[STALLED] + 5 and not streams,
@@ -380,7 +380,7 @@ def small_segments():
     c.floor(536)
 
     # The same state without a fault of the client: others fill the heap.
-    for ms, name in ((5000, "answers"), (11000, "ends")):
+    for ms, name in ((10000, "answers"), (16000, "ends")):
         c.connect(0, PORT, False)
         run(300)
         c.hog(True)
@@ -388,11 +388,116 @@ def small_segments():
         run(ms)
         c.hog(False)
         run(1000)
-        ok = body(0) == LONG[:2000] if ms < 10000 else c.state(0)[2] != 0
+        ok = body(0) == LONG[:2000] if ms < 15000 else c.state(0)[2] != 0
         check(ok, "a full heap for %d s %s a healthy client" % (ms // 1000, name))
         c.end(0, 1)
         streams.clear()
         run(200)
+
+
+def late_mss():
+    """Clients that send the MSS option again after the handshake. lwIP takes it
+    from every segment."""
+    def small(name, before):
+        check(c.transport()[SMALL] == before[SMALL] + 1 and c.server_pcbs()[0] == 0, name + ": the client is reset")
+        check(not streams and c.binding()[1] == c.binding()[2], name + ": the app and the binding are rid of it")
+        c.connect(1, PORT, False)
+        c.send(1, get("/700"))
+        run(1000)
+        check(body(1) == LONG[:700], name + ": another client is served")
+        c.end(0, 1)
+        c.end(1, 0)
+        run(200)
+
+    a.handler = stream
+    for mss in (17, 16, 1, 600):
+        t = c.transport()
+        c.connect(0, PORT, False)
+        until(lambda: c.state(0)[0], "a client connects with a full MSS")
+        run(100)
+        c.late_mss(0, mss)
+        c.send(0, get("/long"))
+        run(100)
+        small("MSS %d with the request" % mss, t)
+    # Bytes in segments of 800 are already queued, some of them not yet sent.
+    for mss in (17, 600):
+        t = c.transport()
+        held([0], "/long")
+        c.late_mss(0, mss)
+        c.trickle(0, 1)
+        run(100)
+        small("MSS %d with an acknowledgment" % mss, t)
+    # The option repeated: not allowed either, but harmless.
+    c.connect(0, PORT, False)
+    until(lambda: c.state(0)[0], "a client connects to repeat its MSS")
+    run(100)
+    c.late_mss(0, 1460)
+    c.send(0, get("/2000"))
+    run(1000)
+    check(body(0) == LONG[:2000], "the same MSS again changes nothing")
+    c.end(0, 0)
+    run(200)
+
+    # A closed connection sends nothing new, so the option is of no use there.
+    held([0], "/fits")
+    c.late_mss(0, 17)
+    c.trickle(0, 1)
+    run(1000)
+    check(c.queued()[1] <= 8, "a closed connection does not cut its bytes again")
+    c.release(0)
+    run(1000)
+    check(len(body(0)) == FITS and c.state(0)[1] and c.state(0)[2] == 0, "its client gets the reply and a FIN")
+    c.end(0, 0)
+    run(200)
+
+    # A window that is small at the accept was larger before.
+    t = c.transport()
+    c.connect(0, PORT, False)
+    c.narrow(0, 500)
+    n.advance(5)
+    c.send(0, get("/2000"))
+    n.advance(5)
+    run(300)
+    c.narrow(0, 0)
+    run(2000)
+    check(c.transport()[SMALL] == t[SMALL] and body(0) == LONG[:2000], "a client with a small window for a moment is served")
+    c.end(0, 0)
+    run(200)
+
+
+def outages():
+    """How long a client can be away while its reply is sent. It depends on when
+    lwIP's timer, which ticks twice a second, sends the lost bytes again."""
+    a.handler = stream
+
+    def survived(kept, ms):
+        n_ = 0
+        for phase in range(10):
+            c.connect(0, PORT, False)
+            until(lambda: c.state(0)[0], "a client connects before it goes away")
+            if kept:
+                c.send(0, get("/k700"))
+                run(1000)
+            n.advance(1 + 50 * phase)
+            at = len(c.received(0))
+            c.send(0, get("/2000"))
+            n.advance(5)
+            c.deaf(0)
+            run(ms)
+            c.hear(0)
+            run(21000 - ms)
+            n_ += c.received(0)[at:].endswith(LONG[:2000])
+            c.end(0, 1)
+            streams.clear()
+            run(200)
+        return n_
+
+    for kept in (False, True):
+        got = [(s, survived(kept, s * 1000)) for s in (5, 7, 8, 10, 12, 14)]
+        print("a %s connection survives, of ten outages: %s" % (
+            "kept" if kept else "new", ", ".join("%d of %d s" % (k, s) for s, k in got)))
+        check(all(k == 10 for s, k in got if s <= (10 if kept else 7)),
+              "a client on a %s connection gets its reply after an outage" % ("kept" if kept else "new"))
 
 
 def pace():
@@ -425,14 +530,14 @@ def pace():
     while at < 1000:
         a.enter()
         try:
-            at += slow[0].write(LONG[at:at + 5])
+            at += slow[0].write(LONG[at:at + 4])
         except OSError:
             break
         run(100)
         most = max(most, c.queued()[1])
     c.behind(0, 0)
     run(2000)
-    check(body(0) == LONG[:1000] and c.state(0)[2] == 0, "5 bytes every 100 ms reach a healthy client for 20 s")
+    check(body(0) == LONG[:1000] and c.state(0)[2] == 0, "4 bytes every 100 ms reach a healthy client for 25 s")
     c.end(0, 0)
     run(300)
     slow.clear()
@@ -448,7 +553,7 @@ def pace():
         most = max(most, c.queued()[1])
     check(most == 8, "small writes take at most eight pbufs")
     slow[0].close()
-    run(11000)
+    run(16000)
     check(c.server_pcbs()[0] == 0, "and their connection ends")
     c.end(0, 1)
     a.handler = stream
@@ -461,7 +566,7 @@ def edges():
     check(c.queued()[0] == 1600, "at most 1,600 bytes are on their way to a client")
     # The app pauses in the middle of its reply.
     req = streams.pop()[0]
-    run(11000)
+    run(16000)
     check(c.server_pcbs()[0] == 0, "a stalled client ends while the app writes nothing")
     a.enter()
     check(errno(lambda: [req.write(LONG[:512]) or pump() for _ in range(9)]) == EBADF, "the app learns it from its next writes")
@@ -505,7 +610,7 @@ def edges():
     a.handler = None
     a.requests.clear()
     c.end(0, 1)
-    n.advance(10500)
+    n.advance(15500)
     for i in range(1, 4):
         c.connect(i, PORT, False)
         c.send(i, get("/"))
@@ -540,6 +645,72 @@ def edges():
     check(c.server_pcbs()[0] == 3, "they have some time")
     run(3000, rubbish_ack)
     check(c.server_pcbs()[0] == 0 and c.transport()[HALF_OPEN] == t[HALF_OPEN] + 3, "each ends at the deadline")
+
+    # The same for another service of the badge is not the transport's business.
+    c.other(9000)
+    c.raw(20003, 9000, SYN, 100, 0)
+    for _ in range(12):
+        run(1000)
+        c.raw(20003, 9000, ACK, 101, 5)
+    check(c.other(9000) == 1 and c.transport()[HALF_OPEN] == t[HALF_OPEN] + 3, "another service's handshake is spared")
+    c.other(0)
+
+    # A handshake that took long, of a client that then waits for a place. Five
+    # clients took one each, and are gone while the app works on their requests.
+    a.handler = None
+    a.requests.clear()
+    for i in range(5):
+        c.connect(i, PORT, False)
+        c.send(i, get("/"))
+        run(100)
+        c.end(i, 1)
+    run(100)
+    check(len(a.requests) == 5 and c.server_pcbs()[0] == 0, "five requests outlive their clients")
+    t = c.transport()
+    for i in range(5):
+        c.connect(i, PORT, False)
+        if i == 4:
+            c.deaf(i)
+        run(100)
+    c.hear(4)
+    ms = 0
+    while not c.state(4)[1] and not c.state(4)[2] and ms < 60000:
+        run(100)
+        ms += 100
+    print("the last of five silent clients behind five such requests: %.1f s" % (ms / 1000))
+    check(c.transport()[FULL] > t[FULL], "a client can wait for a place while lwIP has room")
+    check(c.state(4)[2] == 0 and c.transport()[HALF_OPEN] == t[HALF_OPEN], "a client that finished its handshake late is not reset")
+    check(20000 <= ms <= 22000, "the last one waits for one deadline and has another")
+    for req in a.requests:
+        req.close()
+    a.requests.clear()
+    for i in range(5):
+        c.end(i, 1)
+    run(200)
+    a.handler = stream
+
+    # lwIP refused a send once, then took it. After that the app pauses.
+    slow = []
+    a.handler = lambda req: (req.reply(200, length=1000), slow.append(req))
+    c.connect(0, PORT, False)
+    run(300)
+    c.hog(True)
+    c.send(0, get("/"))
+    run(300)
+    a.enter()
+    slow[0].write(LONG[:500])
+    run(1000)
+    check(not body(0), "a full heap holds a reply up")
+    c.hog(False)
+    run(1000)
+    check(body(0) == LONG[:500], "it goes out when there is memory")
+    run(16000)
+    a.enter()
+    check(errno(lambda: slow[0].write(LONG[500:1000])) == 0, "a pause of the app is no stall of the client")
+    run(1000)
+    check(body(0) == LONG[:1000], "and the client gets the rest")
+    c.end(0, 0)
+    run(200)
     a.handler = stream
 
 
@@ -571,29 +742,29 @@ def lifetimes():
                 pass
 
     def sip(k):
-        if k % 9 == 8:
+        if k % 14 == 13:
             c.trickle(0, 800)
 
     def drip(k):
         c.send(0, b"x")
 
     for name, hold, first, each, low, high in (
-        ("silent", False, b"", None, 15, 16),
+        ("silent", False, b"", None, 20, 21),
         ("a head byte a second", False, b"", drip, 5, 6),
-        ("no request but rubbish", False, b"BAD\r\n\r\n", None, 10, 11),
+        ("no request but rubbish", False, b"BAD\r\n\r\n", None, 15, 16),
         ("a body byte a second", False, POST, drip, 60, 61),
         ("a body that stops halfway", False, POST + b"x" * 2500, None, 20, 21),
         ("a kept connection left idle", False, get("/k700"), None, 20, 21),
-        ("a finished reply not read", True, get("/fits"), None, 10, 11),
+        ("a finished reply not read", True, get("/fits"), None, 15, 16),
         ("a finished reply read slowly", True, get("/fits"), sip, 20, 21),
-        ("30,000 bytes read slowly", True, get("/long"), sip, 240, 300),
+        ("30,000 bytes read slowly", True, get("/long"), sip, 380, 450),
     ):
         c.connect(0, PORT, hold)
         until(lambda: c.server_pcbs()[0] == 1, "a client connects to stay")
         if first:
             c.send(0, first)
         ms = k = 0
-        while c.server_pcbs()[0] and ms < 400000:
+        while c.server_pcbs()[0] and ms < 600000:
             pump(1, 50)
             flow()
             drain()
@@ -621,7 +792,7 @@ def wrap():
     check(c.server_pcbs()[0] == 2, "two clients stall before the wrap")
     run(3000)
     check(c.server_pcbs()[0] == 2, "the wrap does not end them")
-    run(8000)
+    run(13000)
     gone(range(2), "they end at the deadline after it")
 
 
@@ -654,7 +825,17 @@ def heap(srv):
             check(body(5) == b"Hello from Tufty", "another client is answered beside a stalled one")
             c.end(5, 0)
     check(c.server_pcbs()[0] == len(streams) == 4, "four clients stall")
-    run(12000)
+    seen = []
+    # The memory of the first one lets the last one read on for a moment, which
+    # is progress.
+    ms = 0
+    while c.server_pcbs()[0] and ms < 60000:
+        run(100)
+        ms += 100
+        if c.server_pcbs()[0] == 3 and not seen:
+            seen.append(ms)
+    print("the first of four stalled clients ends after %.1f s, the last after %.1f s" % (seen[0] / 1000, ms / 1000))
+    check(ms <= 32000, "none of them needs more than two deadlines")
     gone(range(4), "four stalled clients on the badge's heap")
     for i in range(4):
         c.connect(i, PORT, False)
@@ -821,6 +1002,10 @@ idle()
 srv = stalls(srv)
 idle()
 small_segments()
+idle()
+late_mss()
+idle()
+outages()
 idle()
 pace()
 idle()
@@ -1016,7 +1201,7 @@ check(c.server_pcbs()[0] > 0 and not c.state(5)[2], "its client that reads nothi
 c.send(1, get("/"))
 until(lambda: c.state(1)[1], "the other instance still answers")
 check(body(1) == b"Hello from Tufty", "with its own reply")
-run(11000)
+run(16000)
 gone([5], "a stopped instance gives its connections up")
 b.enter()
 mine = znet.http_listen(PORT)
