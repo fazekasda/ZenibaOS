@@ -119,7 +119,7 @@ Pure rules, with no import from the firmware. The caller supplies the saved seas
 | `board(offset, limit)` | `(total, [[rank, nick, points], ...])`, or `"args"` |
 | `progress(sid)` | `[[id, points, done], ...]` for the selected challenges, or `"sid"` |
 
-After three wrong submissions for one player and challenge, further ones are refused with `wait` for 30 seconds. Then the count starts again from zero. It belongs to the nickname, so ending the session and joining again does not clear it. Nothing else in the game depends on time.
+After three wrong submissions for one player and challenge, further ones are refused with `wait` for 30 seconds. Then the count starts again from zero. It belongs to the nickname, so ending the session and joining again does not clear it. The game may forget a nickname without an award once 16 of them have no session, which clears its count and its spelling. Nothing else in the game depends on time.
 
 A repeated submission of a solved challenge succeeds with `new` false and adds nothing. While an award waits for the store, the same submission is refused with `busy`, so a client can only repeat it.
 
@@ -128,6 +128,7 @@ When `award` raises anything but `EIO`, nothing was written: the worker calls `f
 - The season has the award: `reload` settles it, and the next submission is `done`. `failed` is not called.
 - The season was read and lacks the award: `reload`, then `failed`.
 - The season cannot be read: neither is called. The award keeps waiting and its submissions stay refused with `busy`. The worker repeats the read every 5 seconds until it succeeds or the game stops. The next start reads the season from flash.
+- `reload` raises `ValueError("season")`: something else wrote the season, which no part of this design does. The worker ends the game, goes to `off` and gives the reason in `why`.
 
 Over the badge's own network a session is bound to a random 128-bit token in a cookie, which a reconnecting browser sends again. The nickname alone never takes over a live session: `join` answers `taken`, and the wearer can end the old one. The IPC service uses session IDs, because the wearer's own screen is the only client.
 
