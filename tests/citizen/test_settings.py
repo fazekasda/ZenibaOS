@@ -5,22 +5,18 @@ import importlib.util
 import io
 import json
 import os
+import sys
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import settings_cases  # noqa: E402
+from settings_cases import GOOD  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 _spec = importlib.util.spec_from_file_location("citizen_settings", os.path.join(ROOT, "apps/citizen/settings.py"))
 settings = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(settings)
-
-GOOD = {
-    "Email": "mailto:pixel@example.org",
-    "GitHub": "https://github.com/pixel",
-    "Signal": "https://signal.me/#eu/AbC-_123",
-    "Discord": "https://discord.gg/AbC123",
-    "Telegram": "https://t.me/pixel",
-    "Matrix": "https://matrix.to/#/@pixel:example.org",
-}
-
 
 def entry(service, payload=None, enabled=True):
     return {"service": service, "enabled": enabled, "payload": GOOD.get(service) if payload is None else payload}
@@ -109,37 +105,15 @@ class Contacts(unittest.TestCase):
                          [("Email", GOOD["Email"])])
         self.assertEqual(parse(contacts=[entry("Email", enabled=False), entry("Email", other)]).contacts, [])
 
-    def test_payload_forms(self):
-        accepted = {
-            "Email": ["mailto:a.b+c@mail.example.org"],
-            "GitHub": ["https://github.com/a-b", "https://github.com/pixel/"],
-            "Signal": ["https://signal.me/#p/+4900000000"],
-            "Discord": ["https://discord.com/invite/AbC", "https://discord.com/users/1234567890"],
-            "Telegram": ["https://t.me/+AbC_1"],
-            "Matrix": ["https://matrix.to/#/%40pixel%3Aexample.org", GOOD["Matrix"] + "?via=example.org"],
-        }
-        refused = {
-            "Email": ["", "mailto:", "pixel@example.org", "mailto:pixel", "mailto:@example.org", "mailto:a@",
-                      "mailto:a@b@c", "mailto:a@example.org?subject=x", "mailto:a?@example.org", "mailto:a@b..c",
-                      "mailto:a@example.org,b"],
-            "GitHub": ["https://github.com/", "http://github.com/pixel", "https://github.com/pixel/repo",
-                       "https://github.com.example/pixel", "https://gist.github.com/pixel",
-                       "https://github.com/pixel?tab=x"],
-            "Signal": ["https://signal.me/", "https://signal.me/#", "https://signal.group/#abc", "http://signal.me/#p/1"],
-            "Discord": ["https://discord.gg/", "https://discord.com/users/", "https://discord.com/users/pixel",
-                        "https://discord.com/channels/1/2", "https://discord.gg/a/b", "pixel#1234"],
-            "Telegram": ["https://t.me/", "http://t.me/pixel", "https://t.me//x", "https://t.me/?x", "@pixel"],
-            "Matrix": ["https://matrix.to/#/#room:example.org", "https://matrix.to/#/@pixel",
-                       "https://matrix.to/#/@:example.org", "https://matrix.to/#/@pixel:", "https://matrix.to/@a:b.c"],
-        }
+    def test_shared_cases(self):
+        def check(ok, what):
+            with self.subTest(what):
+                self.assertTrue(ok, what)
+
+        settings_cases.run(settings, check)
         for service in settings.SERVICES:
-            for payload in accepted[service] + [GOOD[service]]:
-                self.assertEqual(parse(contacts=[entry(service, payload)]).contacts, [(service, payload)])
-            blanks = [" " + GOOD[service], GOOD[service] + "\n", GOOD[service] + " x", GOOD[service] + "é"]
-            for payload in refused[service] + blanks:
-                self.assertEqual(parse(contacts=[entry(service, payload)]).contacts, [], payload)
-            wrong = [s for s in settings.SERVICES if s != service and settings.valid(s, GOOD[service])]
-            self.assertEqual(wrong, [])
+            others = [s for s in settings.SERVICES if s != service and settings.valid(s, GOOD[service])]
+            self.assertEqual(others, [])
 
 
 if __name__ == "__main__":

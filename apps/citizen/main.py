@@ -7,8 +7,14 @@
 # runner and circuit.
 #
 # One timer exists at a time, and none on a screen that waits for nothing, so
-# a break runs no code until a button is pressed. A callback of an earlier
-# timer finds that its handle is no longer self.timer and does nothing.
+# a break runs no code until a button is pressed.
+#
+# Nothing happens inside the callback of one event while more are queued.
+# After a Home hold the events queued before it come first and EV_RESUMED
+# last, and they must not act on the badge the wearer has come back to. So
+# each callback only notes its event, and the one that finds the queue empty
+# handles what is noted. Because timers change only then, no event of a
+# cancelled timer is ever queued, and every queued event reaches this module.
 import time
 
 import _zeniba as z
@@ -31,7 +37,11 @@ LIVE_MS = 40  # a game that runs by itself
 RETRY_MS = 100  # after a frame the display did not take
 IDLE_MS = 30000  # contacts, the picker and results
 PLAY_IDLE_MS = 90000
-HELD_MS = 2000  # a live game's timer this late means the app was held
+# The queue holds eight events. The shell posts EV_RESUMED once and does not
+# see that a full queue refused it. The first event out of a full queue
+# leaves this many behind.
+FULL = 7
+TICK = 0  # noted among the button masks when the timer fires
 
 # The columns beside a QR code hold six characters.
 SIDE = {"Discord": ("DIS-", "CORD"), "Telegram": ("TELE-", "GRAM")}
@@ -74,6 +84,11 @@ class App:
         self.period = 0  # of the timer, 0 for one that fires once
         self.deadline = None  # when an idle screen gives way to the name
         self.dirty = False  # the panel does not show the current screen yet
+        self.fresh = False  # a button or the timer changed what to show
+        self.moving = False  # the timer moved the artwork or the game
+        self.noted = []  # button masks and TICKs waiting for an empty queue
+        self.back = False  # the app was resumed
+        self.flood = False  # EV_RESUMED may be lost: drop what is queued
         self.screen = SETUP
         self.topic = 0
         self.frame = 0
@@ -91,6 +106,7 @@ class App:
             else:
                 self.cfg, self.reason = None, "USE A SHORTER NAME"
         self.show(self.screen)
+        self.settle()
 
     def drop_game(self):
         self.game = None
@@ -131,25 +147,70 @@ class App:
         idle = self.screen in (CONTACT, PICKER, PLAY, RESULT)
         self.deadline = time.ticks_add(time.ticks_ms(), ms) if idle else None
 
+    # ---- events ----
+
+    def note(self, item):
+        if not self.flood:
+            self.noted.append(item)
+        self.drain()
+
     def tick(self, handle):
-        if handle != self.timer:
+        if handle == self.timer:
+            if not self.period:
+                self.timer = None
+            self.note(TICK)
+        else:
+            self.drain()
+
+    def resumed(self):
+        self.noted = []
+        self.back = True
+        self.drain()
+
+    def drain(self):
+        left = z.queued(0)
+        if left >= FULL:
+            self.flood = self.back = True
+            self.noted = []
+        if left:
             return
-        if not self.period:
-            self.timer = None
+        noted, self.noted = self.noted, []
+        if self.back:
+            self.back = self.flood = False
+            self.show(self.screen if self.screen in (SETUP, BREAK) else NAME)
+        for item in noted:
+            if item == TICK:
+                self.step()
+            else:
+                self.press(item)
+        self.settle()
+
+    def step(self):
+        """The timer fired."""
+        if self.fresh:  # a button came first and starts the time again
+            return
         now = time.ticks_ms()
         if self.live and self.advance(now):
             return
         if self.deadline is not None and time.ticks_diff(self.deadline, now) <= 0:
             self.show(NAME)
             return
-        moving = self.live
+        self.moving = self.live
         if self.screen == NAME and self.cfg.motion:
             self.frame = (self.frame + 1) % FRAMES
-            moving = True
+            self.moving = True
+
+    def settle(self):
+        """Draws once for all that was handled, then sets the timer."""
         # While the last frame is on its way to the panel, drawing would wait
-        # for it. Leave this frame out and stay free for the buttons.
-        if (moving or self.dirty) and b.ready():
+        # for it. Leave a moving frame out and stay free for the buttons.
+        if self.fresh and not self.live or (self.fresh or self.moving or self.dirty) and b.ready():
             self.paint()
+        if self.fresh:
+            # The inactivity time starts once the screen is up: a QR code can
+            # take a while to make.
+            self.touch()
+        self.fresh = self.moving = False
         self.arm()
 
     # ---- drawing ----
@@ -158,12 +219,7 @@ class App:
         self.screen = screen
         if screen not in (PLAY, RESULT):
             self.drop_game()
-        self.cancel()
-        self.paint()
-        # The inactivity time starts once the screen is up: a QR code can
-        # take a while to make.
-        self.touch()
-        self.arm()
+        self.fresh = True
 
     def paint(self):
         try:
@@ -277,11 +333,6 @@ class App:
         """Moves a live game up to now. True if that ended it."""
         ms = time.ticks_diff(now, self.moved)
         self.moved = now
-        if ms > HELD_MS:
-            # Home holds the app without telling it, and events queued since
-            # then arrive before EV_RESUMED. Do not play the held time.
-            self.show(NAME)
-            return True
         if ms > 0:
             self.game.advance(ms)
         return self.ended()
@@ -338,8 +389,7 @@ class App:
         if mask == A:
             if self.cfg.topics:
                 self.topic = (self.topic + 1) % len(self.cfg.topics)
-                self.paint()
-                self.arm()
+                self.fresh = True
         elif mask == B:
             self.pick = 0
             self.missing = False
@@ -353,18 +403,11 @@ class App:
         if self.live and self.advance(time.ticks_ms()):
             return
         self.game.press(mask)
-        if self.ended():
-            return
-        self.touch()
-        if not self.live or b.ready():
-            self.paint()
-        self.arm()
+        if not self.ended():
+            self.fresh = True
 
     def new_seed(self):
         return time.ticks_ms() & 0x3FFFFFFF
-
-    def resumed(self):
-        self.show(self.screen if self.screen in (SETUP, BREAK) else NAME)
 
 
 APP = None
@@ -380,7 +423,9 @@ def start(ctx):
 
 
 def on_event(ctx, kind, arg):
-    if kind == EV_BUTTONS:
-        APP.press(arg)
+    if kind == EV_BUTTONS and arg:
+        APP.note(arg)
     elif kind == EV_RESUMED:
         APP.resumed()
+    else:
+        APP.drain()

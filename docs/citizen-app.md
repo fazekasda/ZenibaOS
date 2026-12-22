@@ -24,7 +24,7 @@ Anyone with a cable can read the drive. Leave a private value out of the file. `
 
 ## Settings
 
-The file is UTF-8 JSON.
+The file is UTF-8 JSON, read strictly. A missing or extra comma, or a field given twice in one entry, makes the whole file invalid.
 
 | Field | Value |
 | --- | --- |
@@ -38,11 +38,13 @@ The badge shows a contact only if `enabled` is the literal `true` and `payload` 
 | `service` | `payload` |
 | --- | --- |
 | `Email` | `mailto:pixel@example.org`, one address with no subject or other fields |
-| `GitHub` | `https://github.com/pixel` |
-| `Signal` | The link that Signal shares, `https://signal.me/#...` |
-| `Discord` | `https://discord.gg/...`, `https://discord.com/invite/...` or `https://discord.com/users/` and the numeric ID |
-| `Telegram` | `https://t.me/...` |
-| `Matrix` | `https://matrix.to/#/@pixel:example.org` |
+| `GitHub` | `https://github.com/pixel`, a profile and no repository |
+| `Signal` | The link that Signal shares: `https://signal.me/#eu/` and 64 characters, or `https://signal.me/#p/` and the number from `+` on |
+| `Discord` | `https://discord.gg/` or `https://discord.com/invite/` and the code, or `https://discord.com/users/` and the 17 to 20 digit ID |
+| `Telegram` | `https://t.me/` and a username, a `+` invite, `joinchat/` and an invite, or a number from `+` on |
+| `Matrix` | `https://matrix.to/#/@pixel:example.org`, with a port or `?via=` servers if the link has them |
+
+A mail or Matrix server must be a domain name such as `example.org`, not an IP address. The check covers the form only. Scan each code to find out whether it leads to you.
 
 The app skips a topic or contact it cannot use and says nothing about it, so step through your contacts after an edit. If a service is listed twice, only its first entry counts, even when that entry is disabled.
 
@@ -81,15 +83,22 @@ If the badge dims or blanks its screen, the first press only lights it. Check [d
 | `cqr` | `draw(board, payload)` draws the code in the left 120 x 120 pixels. `False` means that the payload does not fit. |
 | `escape`, `runner`, `circuit` | `Game(level, seed)` with `press(mask)`, `draw(board)` and `result()`, which is `None` or `(won, lines)`. `runner` also has `advance(ms)`. |
 
+The app does nothing while more events are queued behind the one it is handling. After a Home hold the queue delivers the presses made before it first and `EV_RESUMED` last, so the app drops those presses. The queue holds eight events. The shell does not notice when a full queue refuses `EV_RESUMED`, so the app treats a queue that was full as a resume and drops what was in it, which can include a real press.
+
 The app has at most one `_zeniba.after()` timer, and none on a break or on a still name card. It calls `_zeniba_board.ready()` before an animated frame and leaves the frame out while the panel is busy. The firmware publishes `ready()`, but the [author guide](author-guide.md#the-board-api) does not list it.
 
 ## Tests
 
 ```sh
+nix build .#checks.x86_64-linux.citizen-app-tests
 nix develop -c python3 -m unittest discover -s tests/citizen
 ```
 
-`test_settings.py` covers the settings reader. `test_app.py` drives `main.py` on a virtual clock with doubles for the firmware, the artwork, the QR encoder and the games.
+The first command runs everything and is part of `nix flake check`. The second skips `test_vm.py` unless `CITIZEN_MICROPYTHON` names the launcher fixtures' MicroPython port.
+
+- `test_settings.py` covers the settings reader.
+- `test_app.py` drives `main.py` on a virtual clock with doubles for the firmware, the artwork, the QR encoder and the games.
+- `test_vm.py` repeats the reader's cases on the pinned MicroPython. It also runs the app under the real shell, loader and supervisor to check the order of events around HOME.
 
 ## What still needs a badge
 

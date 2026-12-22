@@ -18,7 +18,7 @@ DOUBLES = ("_zeniba", "_zeniba_board", "cart", "cqr", "escape", "runner", "circu
 CONTACTS = [
     ("Email", "mailto:pixel@example.org"),
     ("GitHub", "https://github.com/pixel"),
-    ("Signal", "https://signal.me/#eu/AbC"),
+    ("Signal", "https://signal.me/#p/+4915112345678"),
     ("Discord", "https://discord.gg/AbC"),
     ("Telegram", "https://t.me/pixel"),
     ("Matrix", "https://matrix.to/#/@pixel:example.org"),
@@ -59,6 +59,7 @@ class Badge:
         self.now = now
         self.timers = {}
         self.next = 1
+        self.queue = 0  # events that wait behind the one being delivered
         self.ops, self.shown, self.frames = [], [], 0
         self.busy = False
         self.timeouts = 0
@@ -75,7 +76,8 @@ class Badge:
         for name in DOUBLES:
             sys.modules.pop(name, None)
         mods = {
-            "_zeniba": dict(read=self.read, after=self.after, cancel=self.cancel),
+            "_zeniba": dict(read=self.read, after=self.after, cancel=self.cancel,
+                             queued=lambda slot: self.queue),
             "_zeniba_board": dict(WIDTH=160, HEIGHT=120, fill=self.fill, text=self.text, present=self.present,
                                   ready=lambda: not self.busy, ops=self.ops),
             "cart": dict(fits=lambda name: self.fits, card=self.card, quiet=self.quiet),
@@ -115,6 +117,7 @@ class Badge:
         return handle
 
     def cancel(self, handle):
+        assert self.queue == 0, "a queued event could belong to this timer"
         return self.timers.pop(handle, None) is not None
 
     # _zeniba_board: drawing waits for the last frame, or times out.
@@ -162,6 +165,17 @@ class Badge:
     def press(self, *masks):
         for mask in masks:
             self.main.on_event((0, 1), BUTTONS, mask)
+
+    def deliver(self, *events):
+        """Events that were queued together: a mask, RESUMED or "timer"."""
+        for i, event in enumerate(events):
+            self.queue = len(events) - 1 - i
+            if event == "timer":
+                self.fire(next(iter(self.timers)))
+            elif event == RESUMED:
+                self.main.on_event((0, 1), RESUMED, 0)
+            else:
+                self.main.on_event((0, 1), BUTTONS, event)
 
     def fire(self, handle):
         _, callback, period = self.timers[handle]
@@ -506,18 +520,54 @@ class Resume(unittest.TestCase):
         b.main.on_event((0, 1), RESUMED, 0)
         self.assertEqual((b.shown, b.frames, b.timers), ([HIDDEN], frames + 1, {}))
 
-    def test_held_time_is_not_played(self):
-        # Events queued during a hold come before EV_RESUMED.
-        for event in ("tick", "press"):
+    def test_events_from_before_a_hold_do_nothing(self):
+        stale = [(C, UP), (UP,), (C,), (C, B, B), ("timer", UP, "timer"), (UP, C, C, DOWN, A, B)]
+        for name, route in list(Hide.ROUTES.items()) + [("break", (C,))]:
+            for events in stale:
+                b = Badge()
+                b.press(*route)
+                if "timer" in events and not b.timers:
+                    continue
+                if b.main.APP.period == 0 and events.count("timer") > 1:
+                    events = events[:2]
+                games, frames = [list(g.log) for g in Game.made], b.frames
+                b.now += 600000
+                b.deliver(*events + (RESUMED,))
+                self.assertEqual(b.frames, frames + 1, (name, events))
+                self.assertEqual(b.shown, [HIDDEN] if name == "break" else [("card", "PIXEL", "ONE", b.shown[0][-1])])
+                self.assertEqual([g.log for g in Game.made], games)
+
+    def test_presses_after_the_resume_count(self):
+        b = Badge()
+        b.press(C)
+        b.deliver(UP, RESUMED, C, UP)
+        self.assertEqual(b.screen(), ("code", CONTACTS[0][1]))
+
+    def test_a_full_queue_may_have_lost_the_resume(self):
+        for route, shown in (((C,), HIDDEN), ((UP,), ("card", "ONE"))):
             b = Badge()
-            b.press(B, DOWN, B)
-            b.now += 60000
-            if event == "tick":
-                b.fire(next(iter(b.timers)))
-            else:
-                b.press(UP)
-            self.assertEqual(b.screen()[0], "card")
-            self.assertEqual(Game.made[0].log, [])
+            b.press(*route)
+            b.deliver(C, UP, C, UP, C, UP, C, UP)
+            self.assertEqual(b.screen(), shown)
+        b.press(UP)  # input works again
+        self.assertEqual(b.screen()[0], "code")
+
+    def test_queued_presses_without_a_hold_all_count_and_draw_once(self):
+        b = Badge()
+        frames = b.frames
+        b.deliver(UP, DOWN, DOWN)
+        self.assertEqual((b.screen(), b.frames), (("code", CONTACTS[2][1]), frames + 1))
+        b.deliver(A, UP, C)
+        self.assertEqual((b.shown, b.frames, b.timers), ([HIDDEN], frames + 2, {}))
+
+    def test_other_events_do_not_strand_a_press(self):
+        b = Badge(motion=False)
+        b.queue = 1
+        b.press(UP)
+        self.assertEqual(b.screen()[0], "card")
+        b.queue = 0
+        b.main.on_event((0, 1), 0x4210, 0)
+        self.assertEqual(b.screen()[0], "code")
 
 
 class Setup(unittest.TestCase):
