@@ -134,11 +134,11 @@ Over the badge's own network a session is bound to a random 128-bit token in a c
 
 ## The service `ctf`
 
-[IPC](ipc.md) carries at most 512 bytes a message. A request is a list: the operation, then its arguments. A reply is a dict. A refused request replies `{"err": code}`, with `code` one of `args`, `state`, `full`, `taken`, `nick`, `sid`, `off`, `wait`, `busy`, `dirty`, `store`, `season`, `radio`, `denied` or `unknown`. `wait` also has `ms`.
+[IPC](ipc.md) carries at most 512 bytes a message. A request is a list: the operation, then its arguments. A reply is a dict. A refused request replies `{"err": code}`, with `code` one of `args`, `state`, `full`, `taken`, `nick`, `sid`, `off`, `wait`, `busy`, `dirty`, `store`, `season`, `radio`, `denied` or `unknown`. `wait` also has `ms`. `busy` can answer any request, also when memory runs out: nothing has changed, and the client sends it again later. [Notes for clients](ctf-worker.md) are on their own page.
 
 | Request | Reply |
 | --- | --- |
-| `["hello"]` | `v` (1), `state`, `why`, `mode`, `season`, `open` (admissions), `rev`, `players` as `[[sid, nick, points], ...]` |
+| `["hello"]` | `v` (1), `state`, `why` (empty if there is nothing to say), `mode` and `season` (`None` without valid settings), `open` (admissions), `rev`, `players` as `[[sid, nick, points], ...]` |
 | `["board", offset]` | `n`, `rows` with at most 5 entries |
 | `["join", nick]` | `sid`, `nick`, `points` |
 | `["list", sid]` | `ch` as `[[id, points, done, available], ...]` |
@@ -147,7 +147,9 @@ Over the badge's own network a session is bound to a random 128-bit token in a c
 | `["picks", sid, id, index]` | `n`, `prompt`, `labels` |
 | `["code", sid, id, code]`, `["pick", sid, id, answer]` | `ok`, `new`, `points` (the player's total), `flag` when `ok`. Sent after the award is committed. |
 | `["text", id, "hint" or "lesson"]` | `text` |
-| `["invite"]` | `on`, `qr`, `line` |
+| `["invite"]` | `on`, `qr`, `line`. `on` in a phone or hotspot game with open admissions, and then `qr` has the address. |
+
+`hello`, `text` and `invite` work in every state. The others need `on`, and `join` open admissions as well, or the reply is `state`. A wrong answer has `ok` and `new` false.
 
 Bounds that keep every message under 512 bytes: `why`, `prompt` and `line` have at most 52 characters, `qr` 120, `text` 240, `lines` 8 of 26, `labels` 8 of 26. The worker's tests encode the largest message of each kind.
 
@@ -159,21 +161,23 @@ The handler of an IPC service cannot see who sent a request. Requests that chang
 | `"get"` | `off`, `on` or `stopping` | `mode`, `season`, `players`, `ssid`, `channel`, `accept`, `cap`, `dirty`, `ch` as `[[id, points], ...]` with 0 points for a challenge that is off |
 | `"site"` | `off`, `on` or `stopping` | `site` |
 | `"set", field, value` | `off` | `dirty`. Changes the draft only. `field` is `mode`, `season`, `players`, `accept` or a challenge ID, whose value is its points or 0. |
-| `"save"` | `off` | `ok`. `store` if the file changed since it was read. The worker then loads it again and the draft is gone. |
+| `"save"` | `off` | `ok`. `store` if the file changed since it was read. The worker then loads it again and the draft is gone, as after an uncertain write. After any other error the draft is kept. |
 | `"revert"` | `off` | `dirty` |
-| `"start"` | `off` | `state`. `season` if the season's frozen rules differ, `radio` if the mode is not available, `dirty` if the draft is not saved. |
+| `"start"` | `off` | `state`. `season` if the season's frozen rules differ, `radio` if the mode is not available, `dirty` if the draft is not saved. Admissions are open. |
 | `"key"` | `on`, hotspot only | `ssid`, `key` (at most 16 characters) and `url` for the join screen. The key is drawn at each start and kept in memory only. |
 | `"open", bool` | `on` | `open`. Admissions only, running sessions go on. |
 | `"accept", bool` | `on` | `accept`. Visitor messages, until the worker stops. |
 | `"end", sid` | `on` | `ok` |
 | `"reset", season` | `off` | `ok`. The name must be the current season's. |
-| `"stop"` | Any state, once the store object is there | `sessions`, `listeners` and `radio`: what was verified as ended, `why` if something was not. Then the worker exits. |
+| `"stop"` | Any state, once the store object is there | `sessions`, `listeners` and `radio`: what was verified as ended, `why` if something was not. Then the worker exits. It does not wait for the store. |
+
+`set`, `save`, `revert`, `start` and `reset` are `busy` while a save, a start or a reset is under way. `save` and `reset` reply after the file and the season were read again.
 
 The network address, channel and site change over USB only. Settings never change during a game: `set` and `save` work in `off`, and a file edited over USB is read at the next boot.
 
 A foreground has one request outstanding and one timer. The worker uses one operation entry for the service, one for its timer and one for the network, of the eight an instance has.
 
-`state` is `invalid` (settings, with the reason in `why`), `nostore`, `off`, `on` or `stopping`. The worker is in `nostore` until the store object has arrived and it has read the settings and the season, so a view sees that state for a moment at every start. It stays there in an image without the object, after an `EIO` or `ENODEV` from one of the two reads, and after a [season with other rules](#gamepy) during a game. `why` says which. No settings file, one over 2,048 bytes (`EINVAL`) and one that `parse` refuses are `invalid`. Without the object no ticket can be checked, so every admin verb is `denied` and the wearer stops the worker in Processes. `rev` changes with every award, session and settings change, so a view knows when to ask for more. A session ID is valid for one run of the worker. A foreground therefore gets a token from `lookup("ctf")`, sends every request to that token and not to the name, and forgets its session, seeds and invitation when it hears `MISSING` or `PEER_GONE`. A new token starts from `hello`.
+`state` is `invalid` (settings, with the reason in `why`), `nostore`, `off`, `on` or `stopping`. The worker is in `nostore` until the store object has arrived and it has read the settings and the season, so a view sees that state for a moment at every start. It stays there in an image without the object, after an `EIO` or `ENODEV` from one of the two reads that four tries a second apart do not clear, and after a [season with other rules](#gamepy) during a game. `why` says which. No settings file, one over 2,048 bytes (`EINVAL`) and one that `parse` refuses are `invalid`. Without the object no ticket can be checked, so every admin verb is `denied` and the wearer stops the worker in Processes. `rev` changes with every award, session and settings change, so a view knows when to ask for more. A session ID is valid for one run of the worker. A foreground therefore gets a token from `lookup("ctf")`, sends every request to that token and not to the name, and forgets its session, seeds and invitation when it hears `MISSING` or `PEER_GONE`. A new token starts from `hello`.
 
 `url` depends on the mode: `None` in offline mode, `http://192.168.4.1/` with the same fragment in hotspot mode and `site` in phone mode. In phone mode the puzzle address is `site` followed by `#`, the challenge, `.` and the seed, for example `https://game.example/#lease.1a2b3c4d`. The nickname is never part of it.
 

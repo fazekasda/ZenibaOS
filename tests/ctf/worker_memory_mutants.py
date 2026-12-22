@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Runs test_worker_memory.py, then plants one defect at a time in a copy of
+worker.py and requires the test to fail for the reason given.
+
+  worker_memory_mutants.py MICROPYTHON STORE
+
+MICROPYTHON is the unix port without the static buffer for exceptions, STORE
+the folder of zeniba_ctfstore.py."""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP = os.path.join(HERE, "../../apps/ctf")
+
+# (label, [(old, new), ...], text of the test's last lines)
+MUTANTS = (
+    ("an award without a job",
+     [("        job = Job(\"award\", rid)\n        self.jobs.append(job)\n        r = None\n        try:\n"
+       "            r = self.game.submit(sid, id, kind, value, _ticks())\n        finally:\n"
+       "            if r is None or r[0] != \"award\":\n                self.jobs.pop()\n",
+       "        r = self.game.submit(sid, id, kind, value, _ticks())\n        if r[0] == \"award\":\n"
+       "            job = Job(\"award\", rid)\n            self.jobs.append(job)\n")], "busy for ever"),
+    ("a job stays after a failed submission", [("            if r is None or r[0] != \"award\":\n                self.jobs.pop()\n",
+                                                "            if r is not None and r[0] != \"award\":\n                self.jobs.pop()\n")], "Error"),
+    ("the reply to a join is made last",
+     [("        out = {\"sid\": 0, \"nick\": \"\", \"points\": 0}\n", ""),
+      ("        self.sids[i], self.names[i], out[\"points\"] = r\n        out[\"sid\"], out[\"nick\"] = self.sids[i], self.names[i]\n        self.rev += 1\n        return out\n",
+       "        self.sids[i], self.names[i], points = r\n        self.rev += 1\n        return {\"sid\": r[0], \"nick\": r[1], \"points\": points}\n")], "reply "),
+    ("memory is needed after the game is made", [("        self.game = g\n", "        self.game = g\n        bytearray(4096)\n")], "games in one run"),
+    ("no memory for the game is another season", [("            if no_memory(e):\n                return ERR[\"busy\"]\n            self.scores = False\n", "            self.scores = False\n")], "Error"),
+    ("no memory for committed() is a refusal",
+     [("            self.game.committed(job.nick, job.id)\n            out", "            try:\n                self.game.committed(job.nick, job.id)\n"
+       "            except MemoryError:\n                return self.finish(job, refused)\n            out")], "Error"),
+    ("the job ends before its reply is made",
+     [("            out = self.solved(job.sid, job.nick, job.id, job.value)\n            self.rev += 1\n            self.finish(job, out)\n",
+       "            self.finish(job, None)\n            self.rev += 1\n            self.jobs.append(Job(\"mail\", 1))\n"
+       "            self.finish(self.jobs[-1], self.solved(job.sid, job.nick, job.id, job.value))\n")], "Error"),
+    ("the result is asked for twice", [("            job.value = self.store.result(job.n)\n            job.error = 0\n", "            job.value = self.store.result(job.n)\n            job.error = 0\n            bytearray(4096)\n")],
+     "Error"),
+    ("no memory in a tick stops the worker", [("            if not no_memory(e):\n                raise\n\n    def step", "            raise\n\n    def step")], "Error"),
+    ("no memory in a request stops the worker", [("        if not no_memory(e):\n            raise\n        out = ERR[\"busy\"]\n", "        raise\n")], "Error"),
+    ("the error for no memory needs memory", [("        out = ERR[\"busy\"]\n", "        out = {\"err\": \"busy\"}\n")], "Error"),
+    ("no memory while the settings are read is a bad file", [("            except Exception:  # noqa: BLE001 - only without memory for the reason\n                raise MemoryError\n",
+                                                             "            except Exception:  # noqa: BLE001\n                s, bad = None, (\"\", \"?\")\n")], "Error"),
+    ("the store is taken before there is a job", [("            job = Job(\"settings\")\n            import zeniba_ctfstore\n\n            self.jobs.append(job)\n", "            import zeniba_ctfstore\n"),
+                                                  ("            self.store = zeniba_ctfstore\n", "            self.store = zeniba_ctfstore\n            self.jobs.append(Job(\"settings\"))\n")], "Error"),
+    ("the mailbox's limits are forgotten", [("            job = None\n            if hasattr", "            self.limits = False\n            job = None\n            if hasattr")], "reply "),
+)
+
+
+def run(source, tmp, micropython, store, number):
+    label, edits, must = MUTANTS[number] if number >= 0 else ("", (), "test_worker_memory: ok")
+    for old, new in edits:
+        if source.count(old) != 1:
+            return "pattern found %d times: %r" % (source.count(old), old)
+        source = source.replace(old, new)
+    app = os.path.join(tmp, str(number))
+    os.mkdir(app)
+    for name in ("game.py", "rounds.py", "settings.py"):
+        shutil.copy(os.path.join(APP, name), app)
+    with open(os.path.join(app, "worker.py"), "w") as f:
+        f.write(source)
+    p = subprocess.run([micropython, "-X", "heapsize=1M", os.path.join(HERE, "test_worker_memory.py"), app, store],
+                       capture_output=True, text=True, timeout=1800)
+    lines = (p.stdout + p.stderr).splitlines()
+    if number < 0:
+        print("\n".join(lines).replace(tmp, "<tmp>"))
+    if (p.returncode == 0) != (number < 0) or must not in " ".join(lines[-2:]):
+        return "exit %d without %r\n%s" % (p.returncode, must, "\n".join(lines[-12:]))
+    return None
+
+
+def main(micropython, store):
+    with open(os.path.join(APP, "worker.py")) as f:
+        source = f.read()
+    workers = int(os.environ.get("NIX_BUILD_CORES") or 0) or os.cpu_count()
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(workers) as pool:
+        results = list(pool.map(lambda n: run(source, tmp, micropython, store, n), range(-1, len(MUTANTS))))
+    for (label, edits, must), problem in zip((("the worker itself", (), ""),) + MUTANTS, results):
+        print("%s  %s" % ("ok  " if problem is None else "FAIL", label))
+        if problem:
+            print(problem)
+    caught = results[1:].count(None)
+    print("mutants: %d caught of %d" % (caught, len(MUTANTS)))
+    return 0 if results.count(None) == len(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(*sys.argv[1:]))
