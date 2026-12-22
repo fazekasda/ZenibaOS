@@ -49,7 +49,7 @@ MUTANTS = (
     ("an inbox of 51", [('"inbox.capacity") <= 50', '"inbox.capacity") <= 51')], "test_inbox"),
     ("a site may be 81 characters", [("SITE_MAX = 80", "SITE_MAX = 81")], "test_site"),
     ("plain http passes", [('value.startswith("https://")', 'value.startswith("http")')], "test_site"),
-    ("a query passes", [('if "?" in value or "#" in value:', 'if "#" in value:')], "test_site"),
+    ("a query is not named", [('if "?" in value or "#" in value:', 'if "#" in value:')], "test_site"),
     ("a user name is not named", [('if "@" in authority:', "if False:")], "test_site"),
     ("an address passes", [("if labels[-1][0] in DIGITS:", "if False:")], "test_site"),
     ("only a decimal address is refused", [("if labels[-1][0] in DIGITS:", "if _only(labels[-1], DIGITS):")], "test_site"),
