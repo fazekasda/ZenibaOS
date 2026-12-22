@@ -66,6 +66,7 @@ Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build o
 - [Settings and file browser](docs/settings-files.md)
 - [Display settings and device preferences](docs/display-settings.md)
 - [Reference apps and power states](docs/reference-apps.md)
+- [Model Citizens badge app](docs/citizen-app.md) and its [proposal](docs/40c3-badge.md)
 - [Board services for the Tufty experiment](docs/board-services.md)
 - [Tufty 3.1.1 reference build](docs/reference-build.md)
 - [Hardware reference](docs/hardware.md)

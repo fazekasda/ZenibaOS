@@ -1,0 +1,105 @@
+# The Model Citizens badge app
+
+`apps/citizen` is a foreground app for the 40C3 badge: a name card, up to six contacts as QR codes, three games and a break screen. The [proposal](40c3-badge.md) describes the design. This page covers installing it, the settings file and what the buttons do.
+
+No badge has run this app. [What still needs a badge](#what-still-needs-a-badge) lists the open checks.
+
+## Install
+
+1. Copy the example settings into the app folder:
+
+   ```sh
+   cp docs/40c3-badge.example.json apps/citizen/settings.json
+   ```
+
+   Git ignores that file. Keep your real settings out of commits.
+2. Edit `apps/citizen/settings.json` as described below.
+3. Open USB disk mode from the launcher, or press RESET twice within a second, and copy the whole `apps/citizen` folder to the drive's `apps/` folder.
+4. Eject the drive. The badge restarts.
+5. Press A on Model Citizens in the launcher. To start it with the badge, choose it in Settings, Boot apps.
+
+To change your details later, edit `apps/citizen/settings.json` on the drive and eject. The app reads the file each time it is launched. Resuming it after HOME does not read the file again.
+
+Anyone with a cable can read the drive. Leave a private value out of the file. `"enabled": false` hides it from the screen only.
+
+## Settings
+
+The file is UTF-8 JSON.
+
+| Field | Value |
+| --- | --- |
+| `name` | Required. The app shows it exactly as written or not at all. |
+| `topics` | A list of lines for the name card, each 1 to 26 printable ASCII characters |
+| `motion` | `true` moves the artwork, and so does leaving the field out. Any other value keeps it still. |
+| `contacts` | A list of entries with `service`, `enabled` and `payload`, in the order the badge shows them |
+
+The badge shows a contact only if `enabled` is the literal `true` and `payload` has the form of its service. It never trims or changes a payload.
+
+| `service` | `payload` |
+| --- | --- |
+| `Email` | `mailto:pixel@example.org`, one address with no subject or other fields |
+| `GitHub` | `https://github.com/pixel` |
+| `Signal` | The link that Signal shares, `https://signal.me/#...` |
+| `Discord` | `https://discord.gg/...`, `https://discord.com/invite/...` or `https://discord.com/users/` and the numeric ID |
+| `Telegram` | `https://t.me/...` |
+| `Matrix` | `https://matrix.to/#/@pixel:example.org` |
+
+The app skips a topic or contact it cannot use and says nothing about it, so step through your contacts after an edit. If a service is listed twice, only its first entry counts, even when that entry is disabled.
+
+The app shows a setup prompt, with no name and no contacts, when it cannot use the file:
+
+| Prompt | What to do |
+| --- | --- |
+| `NO SETTINGS.JSON FOUND` | Copy the file into `apps/citizen` |
+| `SETTINGS.JSON NOT VALID` | Fix the JSON. A missing or extra comma is the usual cause. |
+| `NAME IS MISSING` | Set `name` to a line of text |
+| `USE A SHORTER NAME` | The name is too wide, or the badge font lacks one of its characters |
+
+## Buttons
+
+| Screen | Up / Down | A | B | C |
+| --- | --- | --- | --- | --- |
+| Name | First / second contact | Next topic | Games | Hide |
+| Contact | Previous / next | Name | Name | Hide |
+| Games | Previous / next | Name | Play | Hide |
+| Result | | Games | Next level, or the same map again after a loss | Hide |
+| Break | | | | Name |
+
+In a game, UP, DOWN, A and B play and C hides. The game picker lists the controls. Hiding ends the game.
+
+C wins when it is pressed with other buttons. Every other combination does nothing. Contacts, the picker and results return to the name after 30 seconds without a press, a game after 90 seconds. HOME opens the launcher. Resuming the app shows the name, or the break screen if you were on a break.
+
+If the badge dims or blanks its screen, the first press only lights it. Check [display settings](display-settings.md) before you wear it.
+
+## Modules
+
+`main.py` owns the screens, the buttons, the one timer and every `present()`. `settings.py` reads the file. The other modules only draw or hold game state, and `main.py` imports each one when it first needs it:
+
+| Module | Interface |
+| --- | --- |
+| `cart` | `card(board, name, topic, frame)` draws the name card, `quiet(board, name)` the break screen, `fits(name)` says whether the name can be shown. `topic` is `None` without topics. `frame` is 0 to 39 at 8 a second, always 0 with motion off. |
+| `cqr` | `draw(board, payload)` draws the code in the left 120 x 120 pixels. `False` means that the payload does not fit. |
+| `escape`, `runner`, `circuit` | `Game(level, seed)` with `press(mask)`, `draw(board)` and `result()`, which is `None` or `(won, lines)`. `runner` also has `advance(ms)`. |
+
+The app has at most one `_zeniba.after()` timer, and none on a break or on a still name card. It calls `_zeniba_board.ready()` before an animated frame and leaves the frame out while the panel is busy. The firmware publishes `ready()`, but the [author guide](author-guide.md#the-board-api) does not list it.
+
+## Tests
+
+```sh
+nix develop -c python3 -m unittest discover -s tests/citizen
+```
+
+`test_settings.py` covers the settings reader. `test_app.py` drives `main.py` on a virtual clock with doubles for the firmware, the artwork, the QR encoder and the games.
+
+## What still needs a badge
+
+| Question | Status |
+| --- | --- |
+| How long each game and the QR encoder take to load and draw, and how late C and HOME respond meanwhile. Both wait for the running callback. | Not run |
+| Frame time on the name card and in Packet Runner, which the app draws every 40 ms | Not run |
+| HOME, resume, the first press after a blank, and Screen off on every screen | Not run |
+| Changed settings after an eject | Not run |
+| Every enabled code scanned with Android and iOS | Not run |
+| The name read at two metres | Not run |
+| Memory after many rounds of games and codes | Not run |
+| Battery life with motion on and off | Not run |

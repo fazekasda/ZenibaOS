@@ -6,3 +6,5 @@
 # Local agent working notes, transcripts and plans. AGENTS.md is shared policy.
 /.agent-local/
 __pycache__/
+# The wearer's own name and contacts (docs/citizen-app.md).
+/apps/citizen/settings.json
