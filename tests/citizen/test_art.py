@@ -8,6 +8,8 @@ Set MICROPYTHON to a unix port of MicroPython to compare every drawing call
 there with CPython's. Set JERSEY10_TTF to the pinned font, with fontTools
 installed, to rebuild the atlas and compare it.
 """
+import importlib.util
+import json
 import os
 import struct
 import subprocess
@@ -17,8 +19,8 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import citizen_art as art
 
-NAMES = ("PIXEL", "Jürgen", "Dávid Fazekas", "Łukasz", "Ñș", "Zoë-Ångström", "ĥ", "W" * 12, "")
-TOPICS = (None, "ASK ME ABOUT ZENIBAOS", "FRAG MICH ÜBER GRÖSSE", "word " * 30)
+NAMES = ("PIXEL", "Jürgen", "Dávid Fazekas", "Łukasz", "Ñș", "Zoë-Ångström", "ĥ", "W" * 12, "", "\u00a0", " \u00a0 ", "A\u00a0B")
+TOPICS = (None, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "\u00a0", "ASK ME ABOUT ZENIBAOS", "FRAG MICH ÜBER GRÖSSE", "word " * 30)
 
 # Runs in MicroPython: prints a checksum of the calls per name and topic.
 PORT = """
@@ -128,7 +130,7 @@ class Art(unittest.TestCase):
             self.assertNotEqual(self.quiet(plain).pixels, self.quiet(accented).pixels, accented)
 
     def test_unsupported_names_are_refused(self):
-        for name in ("", "   ", None, 7, ["A"], "ĥ", "Иван", "太郎", "Zoë", "A\nB", "\U0001F600", "W" * 12,
+        for name in ("", "   ", "\u00a0", " \u00a0 ", None, 7, ["A"], "ĥ", "Иван", "太郎", "Zoë", "A\nB", "\U0001F600", "W" * 12,
                      "A" * 5000):
             self.assertIs(self.cart.fits(name), False)
             for draw in (self.card, self.quiet):
@@ -196,13 +198,38 @@ class Art(unittest.TestCase):
                       "FRAG MICH ÜBER GRÖSSE", "É" * 60, "ĥello", "two\nlines"):
             board = self.card(topic=topic)
             box = ink(board, range(50, 120), self.cart.GOLD)
-            self.assertTrue(4 <= box[0] <= 6 and box[2] < 156 and 84 <= box[1] and box[3] <= 101, (topic, box))
+            self.assertTrue(4 <= box[0] <= 6 and box[2] <= 158 and 84 <= box[1] and box[3] <= 101, (topic, box))
             for op in board.ops:
                 if op[0] == "text":
                     self.assertTrue(all(32 <= ord(ch) < 127 for ch in op[3]))
         lines = [op[3] for op in self.card(topic="word " * 30).ops if op[0] == "text" and op[5] == self.cart.GOLD]
         self.assertEqual(len(lines), 2)
         self.assertTrue(lines[1].endswith("..."))
+
+    def topic_lines(self, topic):
+        return [op[1:4] for op in self.card(topic=topic).ops if op[0] == "text" and op[5] == self.cart.GOLD]
+
+    def test_topic_fills_the_line_before_it_is_cut(self):
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        self.assertEqual(self.topic_lines(alphabet), [(4, 89, alphabet)])
+        self.assertEqual(ink(self.card(topic="H" * 26), range(84, 102)), (4, 89, 158, 95))
+        self.assertEqual(self.topic_lines(alphabet + "!"), [(4, 89, alphabet[:23] + "...")])
+        for n in range(1, 27):
+            self.assertEqual(self.topic_lines("x" * n), [(4, 89, "x" * n)])
+        words = "A" * 12 + " " + "B" * 13
+        self.assertEqual(self.topic_lines(words), [(4, 89, words)])
+        self.assertEqual(self.topic_lines(words + "B"), [(4, 85, "A" * 12), (4, 94, "B" * 14)])
+
+    @unittest.skipUnless(os.path.exists(os.path.join(art.APP, "settings.py")), "settings.py is not there yet")
+    def test_every_topic_the_settings_accept_is_shown_whole(self):
+        spec = importlib.util.spec_from_file_location("settings", os.path.join(art.APP, "settings.py"))
+        settings = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(settings)
+        topics = ["x" * n for n in range(1, 60)] + ["A" * 12 + " " + "B" * 13]
+        found, _ = settings.parse(json.dumps({"name": "PIXEL", "topics": topics}).encode())
+        self.assertIn("x" * settings.TOPIC_MAX, found.topics)
+        for topic in found.topics:
+            self.assertEqual(self.topic_lines(topic), [(4, 89, topic)])
 
     def test_break_shows_only_the_name(self):
         self.assertFalse([op for op in self.quiet("PIXEL").ops if op[0] == "text"])

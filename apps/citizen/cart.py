@@ -14,6 +14,7 @@ GREEN = 0x75A9  # 75B54B
 GOLD = 0xFDC7  # FAB93E
 
 FRAMES = 40  # one loop at 8 frames a second
+TOPIC_COLS = 26  # characters from x = 4 to 158, as many as settings.py allows
 NAME_W = 152
 NAME_H = 34
 # Letter sizes in half pixels per font pixel, largest first. Capitals are ten
@@ -101,11 +102,15 @@ def _layout(name, sizes=SIZES):
             break
         entries.append(i)
     else:
-        for size in sizes:
-            placed = _place(f, entries, size)
-            if placed:
-                found = placed
-                break
+        if not any(f[i + 5] for i in entries):
+            # Only blanks. MicroPython's strip() keeps U+00A0.
+            found = "NAME IS EMPTY"
+        else:
+            for size in sizes:
+                placed = _place(f, entries, size)
+                if placed:
+                    found = placed
+                    break
     _last[sizes] = (name, found)
     return found
 
@@ -132,24 +137,24 @@ def _name(board, name, top):
 
 
 def _topic(board, topic):
-    words = topic.split()
+    topic = " ".join(topic.replace("\u00a0", " ").split())
     if any(ord(ch) > 126 for ch in topic):
         # The firmware font is ASCII only.
-        found = _layout(" ".join(words), (2,))
+        found = _layout(topic, (2,))
         if not isinstance(found, str):
             _rects(board, 4, 93 - found[2] // 2, found[0], GOLD)
             return
     lines = [""]
-    for word in "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in " ".join(words)).split(" "):
-        if lines[-1] and len(lines[-1]) + 1 + len(word) > 25:
+    for word in "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in topic).split(" "):
+        if lines[-1] and len(lines[-1]) + 1 + len(word) > TOPIC_COLS:
             lines.append("")
         lines[-1] += (" " if lines[-1] else "") + word
     # A cut topic ends in dots.
     cut = len(lines) > 2
     lines = lines[:2]
     for n, line in enumerate(lines):
-        if len(line) > 25 or (cut and n == 1):
-            line = line[:22] + "..."
+        if len(line) > TOPIC_COLS or (cut and n == 1):
+            line = line[:TOPIC_COLS - 3] + "..."
         board.text(4, (89 if len(lines) == 1 else 85) + n * 9, line, 1, GOLD)
 
 
