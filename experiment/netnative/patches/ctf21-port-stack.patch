@@ -5,8 +5,8 @@ margin. Native calls and interrupts at that depth went on below the stack, into
 the SRAM heap that this badge does not use. That range is now part of the stack.
 The two 4 KiB buffers of a FAT format come from the heap.
 
---- a/micropython/ports/rp2/CMakeLists.txt
-+++ b/micropython/ports/rp2/CMakeLists.txt
+--- a/ports/rp2/CMakeLists.txt
++++ b/ports/rp2/CMakeLists.txt
 @@ -563,7 +563,7 @@
 
  if(PICO_RP2350)
@@ -16,8 +16,8 @@ The two 4 KiB buffers of a FAT format come from the heap.
      )
  endif()
 
---- a/micropython/ports/rp2/main.c
-+++ b/micropython/ports/rp2/main.c
+--- a/ports/rp2/main.c
++++ b/ports/rp2/main.c
 @@ -145,7 +145,10 @@
      mp_hal_time_ns_set_from_rtc();
 
@@ -30,8 +30,8 @@ The two 4 KiB buffers of a FAT format come from the heap.
 
      #if MICROPY_HW_ENABLE_PSRAM
      size_t psram_size = psram_get_size(); // 0 if PSRAM was not brought up
---- a/micropython/extmod/vfs_fat.c
-+++ b/micropython/extmod/vfs_fat.c
+--- a/extmod/vfs_fat.c
++++ b/extmod/vfs_fat.c
 @@ -105,11 +105,13 @@
      fs_user_mount_t *vfs = MP_OBJ_TO_PTR(fat_vfs_make_new(&mp_fat_vfs_type, 1, 0, &bdev_in));
 

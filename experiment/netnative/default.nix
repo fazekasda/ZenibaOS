@@ -827,6 +827,12 @@ CMAKE
     for p in ${./patches/ctf12-service-radio.patch} ${./patches/ctf12-runtime-radio.patch}; do
       patch -s -p3 --fuzz=0 --no-backup-if-mismatch -d "$out/runtime" < "$p"
     done
+    # CTF21: the guard below core 0's stack.
+    cp ${./ctf/zeniba_stack_guard.c} "$out/runtime/zeniba_stack_guard.c"
+    cp ${./ctf/zeniba_stack_guard.h} "$out/runtime/zeniba_stack_guard.h"
+    for p in ${./patches/ctf21-runtime-stack.patch} ${./patches/ctf21-http-header.patch}; do
+      patch -s -p3 --fuzz=0 --no-backup-if-mismatch -d "$out/runtime" < "$p"
+    done
     # Every caller duty that znet_radio_lifecycle.h lists has its call.
     for call in 'znrc_start(&radio_port);' 'znrc_stop();' 'znrc_step();'; do
       test "$(grep -cxF "    $call" "$out/runtime/zeniba_net_service.c")" -eq 1
@@ -855,6 +861,9 @@ target_compile_definitions(usermod_zeniba INTERFACE ZNET_WITH_HTTP_SERVER)
 list(APPEND MICROPY_CPP_DEF_EXTRA ZNET_WITH_HTTP_SERVER)
 set_source_files_properties(''${CMAKE_CURRENT_LIST_DIR}/znet_http_server.c PROPERTIES
     COMPILE_OPTIONS "-Wno-error=maybe-uninitialized")
+
+# ZenibaOS CTF21: the guard below core 0's stack.
+target_sources(usermod_zeniba INTERFACE ''${CMAKE_CURRENT_LIST_DIR}/zeniba_stack_guard.c)
 
 # ZenibaOS CTF12: the access point's radio runtime. The definitions hold for the
 # whole image: the adapter, the Settings service and the driver must agree.
@@ -888,13 +897,19 @@ CMAKE
     CARGO_PROFILE_RELEASE_LTO = "fat";
   };
 
+  # Its source changes, for the same library alone.
+  ctfRustPatches = [
+    ./patches/ctf20-session-zero.patch
+    ./patches/ctf21-profiles-in-place.patch
+  ];
+
   # The runtime library with the HTTP server and radio FFI and no other optional
   # one.
   # CTF20: built with that profile, and with the HTTP session table in .bss.
   # Both hold for this library only, so no other image moves.
   ctfRuntimeLib = netRuntimeLib.overrideAttrs (old: ctfRustProfile // {
     pname = "zenibaos-runtime-net-ctf-${rustTarget}";
-    patches = [ ./patches/ctf20-session-zero.patch ];
+    patches = ctfRustPatches;
     patchFlags = [ "-p2" "--fuzz=0" ];
     buildPhase =
       assert pkgs.lib.hasInfix "-- --cfg zeniba_net_service\n" old.buildPhase;
@@ -981,6 +996,7 @@ CMAKE
       freeze("../modules/common/")
       freeze("../modules/zeniba/")'
       cp ${ctfManifest} $board/manifest.py
+
       # ZenibaOS CTF12: one way to start an access point, and one DHCP server.
       # The driver starts an access point only in a build with
       # ZENIBA_AP_UNLOCKED, which this image is not, and no DHCP server at all.
@@ -996,6 +1012,9 @@ CMAKE
         '#include "pico/rand.h"' '#include "pico/rand.h"
       #include "znet_ctf_lwip.h"'
       grep -qx '#include "znet_ctf_lwip.h"' micropython/ports/rp2/lwip_inc/lwipopts.h
+
+      # ZenibaOS CTF21: 8 KiB more stack for core 0, below Python's limit.
+      patch -s -p1 --fuzz=0 -d micropython < ${./patches/ctf21-port-stack.patch}
     '';
     # The sources and the built-in names go beside the image, so that the
     # check can plant defects in a copy.
@@ -1759,7 +1778,7 @@ PYDUP
   ctfRustTests = pkgs.stdenv.mkDerivation (ctfRustProfile // {
     name = "check-netnative-ctf-rust-tests";
     src = ../../firmware;
-    patches = [ ./patches/ctf20-session-zero.patch ];
+    patches = ctfRustPatches;
     patchFlags = [ "-p2" "--fuzz=0" ];
     nativeBuildInputs = [ rust ];
     dontConfigure = true;
@@ -1772,7 +1791,7 @@ PYDUP
       fi
       grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' test-log
       cargo rustc --offline --locked --release --lib --features vm,net_native \
-        --target-dir "$TMPDIR/target" -- --cfg zeniba_net_service --cfg zeniba_http_server
+        --target-dir "$TMPDIR/target" -- --cfg zeniba_net_service --cfg zeniba_http_server --cfg zeniba_radio_ffi
       lib="$TMPDIR/target/release/libzenibaos.a"
       host() {
         t=$1
@@ -3479,6 +3498,8 @@ PYDUP
         ./ctf
         ./patches/ctf11-service-http.patch
         ./patches/ctf20-session-zero.patch
+        ./patches/ctf21-profiles-in-place.patch
+        ./patches/ctf21-http-header.patch
         ./patches/lwip-dns-flush.patch
         ./test/native/http_transport
         ./test/native/service_host

@@ -6,20 +6,19 @@ keeps one address over the reset. It appears in the log at VM start and as
 
 --- a/firmware/runtime/zeniba_runtime.c
 +++ b/firmware/runtime/zeniba_runtime.c
-@@ -61,6 +61,7 @@
- #include "zeniba_net_service.h"
+@@ -62,6 +62,7 @@
  #include "znet_http_server.h"
+ #include "znet_ctf_radio.h"
  #include "zeniba_net_cover.h"
 +#include "zeniba_stack_guard.h"
 
  #if !MICROPY_PY_THREAD || MICROPY_PY_THREAD_GIL
  #error "the ZenibaOS runtime needs RP2 threading without a GIL"
-@@ -1170,6 +1171,21 @@
- // pending work, leaves that node only entries of the new heap. relay_node
- // does nothing until the new VM's init(), because vm_roots_clear() clears
- // `initialized` and init() resets the relay.
-+//
-+// The first VM after a reset by the stack guard says so (CTF21).
+@@ -1165,6 +1166,20 @@
+     vm_roots_clear();
+ }
+
++// The first VM after a reset by the stack guard says so (zeniba_stack_guard.h).
 +static bool stack_fault_logged;
 +
 +static void stack_fault_log(void) {
@@ -33,10 +32,10 @@ keeps one address over the reset. It appears in the log at VM start and as
 +        exact ? "at" : "in a call near", (unsigned)address);
 +}
 +
- void zeniba_vm_ready(void) {
-     if (core() != 0) {
-         return;
-@@ -1180,6 +1196,7 @@
+ // The derivation calls this from main.c right after mp_init(), on cold boot
+ // and after every soft reset, before any Python of the new VM runs. The old
+ // heap is swept, mp_init() has emptied the scheduler's Python callback
+@@ -1191,6 +1206,7 @@
      // The native network service binds its tables for this VM: before any
      // script runs, so zeniba_wifi has its rules at the first import (N45).
      zns_vm_start();
@@ -44,7 +43,7 @@ keeps one address over the reset. It appears in the log at VM start and as
      __dmb();
      vm_phase = zs_vm_event(vm_phase, ZS_VM_READY, core1_reusable());
  }
-@@ -2184,6 +2201,15 @@
+@@ -2195,6 +2211,15 @@
      put(d, MP_QSTR_last_error_type, mp_obj_new_tuple(2, types));
      put(d, MP_QSTR_stack_size, pair(f.stack_size, w.stack_size));
      put(d, MP_QSTR_stack_peak, pair(f.stack_peak, w.stack_peak));
