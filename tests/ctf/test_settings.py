@@ -315,7 +315,7 @@ GOOD_SITES = (
 
 BAD_SITES = (
     ("must start with https://", ("", "/", "http://a.b/", "HTTPS://a.b/", "https:/a.b/", "https:a.b/", "//a.b/", "a.b",
-                                  "ftp://a.b/", "javascript:alert(1)//", "data:text/html,x", "file:///a.b/",
+                                  "http://xa.b/", "ftp://a.b/", "javascript:alert(1)//", "data:text/html,x", "file:///a.b/",
                                   "xhttps://a.b/")),
     ("printable ASCII, no spaces", (" https://a.b/", "https://a.b/ ", "https://a b.c/", "https://a.b/\\n", "https://a.b/\\t/",
                                     "https://a.b/\\u0000/", "https://a.b/\\u007f/", "https://\u0430.b/",

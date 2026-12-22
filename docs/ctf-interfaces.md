@@ -74,7 +74,7 @@ The code is a short check and not a proof. There are 4,096 codes for 1,680 possi
 | `cards(id, seed)` | The same facts for the badge: a list of pages, each a list of at most 8 lines of at most 26 characters |
 | `picks(id, seed)` | One entry for each number of the answer: `(prompt, [label, ...])`, for the compact view |
 
-The task documents the facts of each round in this page. `tests/ctf/vectors.json` is a list of `{"id", "seed", "facts", "answer", "code"}` with at least 50 seeds a round, among them 0 and 2^32 - 1. The Python and JavaScript tests both read it.
+CTF01 documents the facts of each round in `docs/ctf-rounds.md`. `tests/ctf/vectors.json` is a list of `{"id", "seed", "facts", "answer", "code"}`, where `seed` is an integer, with at least 50 seeds a round, among them 0 and 2^32 - 1. The Python and JavaScript tests both read it.
 
 ### `settings.py`
 
@@ -154,9 +154,9 @@ The handler of an IPC service cannot see who sent a request. Requests that chang
 
 | Verb | Allowed in | Reply |
 | --- | --- | --- |
-| `"ready"` | Any state | `rows` as `[[name, ok, text], ...]`, at most 6, with 12 characters of name and 26 of text |
-| `"get"` | Any state but `invalid` | `mode`, `season`, `players`, `ssid`, `channel`, `accept`, `cap`, `dirty`, `ch` as `[[id, points], ...]` with 0 points for a challenge that is off |
-| `"site"` | Any state but `invalid` | `site` |
+| `"ready"` | Any state, once the store object is there | `rows` as `[[name, ok, text], ...]`, at most 6, with 12 characters of name and 26 of text |
+| `"get"` | `off`, `on` or `stopping` | `mode`, `season`, `players`, `ssid`, `channel`, `accept`, `cap`, `dirty`, `ch` as `[[id, points], ...]` with 0 points for a challenge that is off |
+| `"site"` | `off`, `on` or `stopping` | `site` |
 | `"set", field, value` | `off` | `dirty`. Changes the draft only. `field` is `mode`, `season`, `players`, `accept` or a challenge ID, whose value is its points or 0. |
 | `"save"` | `off` | `ok`. `store` if the file changed since it was read. The worker then loads it again and the draft is gone. |
 | `"revert"` | `off` | `dirty` |
@@ -166,13 +166,13 @@ The handler of an IPC service cannot see who sent a request. Requests that chang
 | `"accept", bool` | `on` | `accept`. Visitor messages, until the worker stops. |
 | `"end", sid` | `on` | `ok` |
 | `"reset", season` | `off` | `ok`. The name must be the current season's. |
-| `"stop"` | Any state | `sessions`, `listeners` and `radio`: what was verified as ended, `why` if something was not. Then the worker exits. |
+| `"stop"` | Any state, once the store object is there | `sessions`, `listeners` and `radio`: what was verified as ended, `why` if something was not. Then the worker exits. |
 
 The network address, channel and site change over USB only. Settings never change during a game: `set` and `save` work in `off`, and a file edited over USB is read at the next boot.
 
 A foreground has one request outstanding and one timer. The worker uses one operation entry for the service, one for its timer and one for the network, of the eight an instance has.
 
-`state` is `invalid` (settings, with the reason in `why`), `nostore`, `off`, `on` or `stopping`. `rev` changes with every award, session and settings change, so a view knows when to ask for more. A session ID is valid for one run of the worker. A foreground therefore gets a token from `lookup("ctf")`, sends every request to that token and not to the name, and forgets its session, seeds and invitation when it hears `MISSING` or `PEER_GONE`. A new token starts from `hello`.
+`state` is `invalid` (settings, with the reason in `why`), `nostore`, `off`, `on` or `stopping`. The worker is in `nostore` until the store object has arrived and it has read the settings and the season, so a view sees that state for a moment at every start. It stays there in an image without the object and after an `EIO` or `ENODEV` from one of the two reads. `why` says which. No settings file, one over 2,048 bytes (`EINVAL`) and one that `parse` refuses are `invalid`. Without the object no ticket can be checked, so every admin verb is `denied` and the wearer stops the worker in Processes. `rev` changes with every award, session and settings change, so a view knows when to ask for more. A session ID is valid for one run of the worker. A foreground therefore gets a token from `lookup("ctf")`, sends every request to that token and not to the name, and forgets its session, seeds and invitation when it hears `MISSING` or `PEER_GONE`. A new token starts from `hello`.
 
 `url` depends on the mode: `None` in offline mode, `http://192.168.4.1/` with the same fragment in hotspot mode and `site` in phone mode. In phone mode the puzzle address is `site` followed by `#`, the challenge, `.` and the seed, for example `https://game.example/#lease.1a2b3c4d`. The nickname is never part of it.
 
@@ -186,15 +186,15 @@ The badge's HTTP routes are a fixed list: the page files, join, the player reque
 
 An app cannot write files. Shell extensions write for it and check sizes, names and limits themselves. Like [`zeniba_wearer`](author-guide.md#the-wearers-profile-zeniba_wearer), each puts an object into one instance's module cache after `start()` has returned and then posts `EV_STORE` (`0x4230`) with 0 as its argument. A post that a full queue refuses is repeated on a later step. Apps are cooperative here as everywhere in V1: the rules below stop mistakes and nosy visitors, not a hostile app.
 
-Both cores run Python at once and the file systems have no lock of their own, so all file work of these services runs on core 0, where the shell's own file work runs. The worker is on core 1 and gets its results later. The foreground is on core 0 and its calls are direct. The loader's reads for the worker are the one thing left on core 1. They hold the loader's files mutex, but the shell's reads and writes of the public volume do not take it. The CTF therefore has one rule: **the worker reads package files only while it loads**. It imports every module before its `start()` returns, and afterwards it neither imports nor calls `_zeniba.read`. Whatever else it needs from the public volume it asks this store for, the pages of a hotspot game too, which it loads before it opens admissions. The store accepts no request before `start()` has returned, so its own work on the public volume never meets a read of the worker.
+Both cores run Python at once and the file systems have no lock of their own, so all file work of these services runs on core 0, where the shell's own file work runs. The worker is on core 1 and gets its results later. The foreground is on core 0 and its calls are direct. The loader's reads for the worker are the one thing left on core 1. They hold the loader's files mutex, but the shell's reads and writes of the public volume do not take it. The CTF therefore has one rule: **the worker looks at the public volume only while it loads**. It imports every module it uses, built-in ones too, before its `start()` returns, and afterwards it neither imports nor calls `_zeniba.read`. A later `import json` would search the package first, even if the module was imported before. The one exception is `import zeniba_ctfstore`, once `EV_STORE` with 0 has arrived: the module cache answers it without a look at the volume. Whatever else it needs from the public volume it asks this store for, the pages of a hotspot game too, which it loads before it opens admissions. The store accepts no request before `start()` has returned, so its own work on the public volume never meets a read of the worker.
 
-Loading itself can still overlap a launcher rescan or a settings write on core 0. That is so for every worker in V1 and not special to the CTF. Closing it means that the shell takes the loader's mutex, which changes V1 and is the maintainer's decision. The CTF tasks do not depend on it and do not claim that it is closed.
+Loading itself can still overlap work on core 0 that does not take the mutex: a launcher rescan, a settings write, or the read of `/system/ca.der` when a boot or a wake starts the network. The shell waits up to 1 second (`WORKER_START_MS`) for a worker it starts and does none of these meanwhile, so only a slower load is exposed. That is so for every worker the shell starts in V1 and not special to the CTF. A worker that a foreground starts gets no such wait, so Controls never starts the CTF worker itself. The load time of the CTF worker on a badge is evidence to collect. Closing it means that the shell takes the loader's mutex, which changes V1 and is the maintainer's decision. The CTF tasks do not depend on it and do not claim that it is closed.
 
 `EINVAL`, `ESTALE`, `ENOSPC`, `EBUSY` and `ENODEV` from a write mean that it was refused before anything was written. The store checks sizes, limits and free space first. Any error after the first operation that may have changed flash is raised as `EIO`, whatever the file system called it. `EIO` from a write is uncertain: the old or the new record may be on flash. The caller reads again before it decides, and never reports success.
 
 ### `zeniba_ctfstore`, for the worker of the package `ctf`
 
-Each call returns a request number. When the work is done, `EV_STORE` arrives with that number, and `result(n)` returns the value or raises the error, once. At most 4 requests are outstanding, and a fifth is `OSError(EBUSY)`. Requests run in order. If the worker stops, those not yet started are dropped and one that started completes.
+Each call returns a request number. When the work is done, `EV_STORE` arrives with that number, and `result(n)` returns the value or raises the error, once. At most 4 requests are outstanding, and a fifth is `OSError(EBUSY)`. Requests run in order. A request runs from start to end in one step of the shell. If the worker stops, those not yet started are dropped.
 
 | Call | Result |
 | --- | --- |
@@ -210,7 +210,7 @@ Each call returns a request number. When the work is done, `EV_STORE` arrives wi
 
 Limits: 8 seasons, 64 players a season and 6 awards each. The scores are in `/zeniba/ctf/` on the private volume, where a record is replaced in one commit.
 
-The settings file is on the public FAT volume, which has no such commit. A save follows the steps of the [saved network configuration](network-config.md#what-a-successful-save-means), with `settings.new` as the staged file: promote a staged file that is the only one, write and close `settings.new`, rename it, read it back.
+The settings file is on the public FAT volume, which has no such commit. A save follows the steps of the [saved network configuration](network-config.md#what-a-successful-save-means), with `settings.new` as the staged file: promote a staged file that `settings()` would return, write and close `settings.new`, rename it, read it back.
 
 Replacing a flash sector is an erase and then a program. What a power cut leaves depends on where it falls:
 
@@ -257,13 +257,13 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | ID | Needs | Owns | Done when |
 | --- | --- | --- | --- |
 | CTF00 | - | These two pages | Reviewed and merged |
-| CTF01 | - | `rounds.py`, `vectors.json` | Every seed in a large sample has exactly one answer, `solve` finds it, and both Pythons match the vectors |
+| CTF01 | - | `rounds.py`, `vectors.json`, `docs/ctf-rounds.md` | Every seed in a large sample has exactly one answer, `solve` finds it, and both Pythons match the vectors |
 | CTF02 | - | `settings.py`, `docs/ctf-settings.example.json` | Every rule of the table has an accepting and a refusing fixture on both Pythons |
 | CTF03 | CTF01 | `apps/ctf/www/` | The JavaScript matches the vectors, and the three rounds can be solved by touch with no request after loading |
 | CTF04 | CTF01, CTF02 | `game.py` | Two sessions, repeats, stale sessions, mix-ups, a full store and ranking with ties are covered |
 | CTF05 | - | `zeniba_ctfstore.py` without mail, `zeniba_ctfcontrols`, `tufty2350-ctf-badge` | Host tests cut the power at every erase and program of a save and find what the [settings table](#zeniba_ctfstore-for-the-worker-of-the-package-ctf) says, scores are old or new at every cut, a failure after the first write is `EIO`, and the image audit passes with V1 unchanged. Badge: flash pauses. |
 | CTF06 | CTF05 | `zeniba_mailbox.py`, the mail calls, the Settings page | The storage cases of the [design](ctf.md#storage-and-acceptance) pass on the host |
-| CTF07 | CTF01, CTF02, CTF04, CTF05 | `worker.py`, `app.json` | The offline and phone modes run under the real shell with two clients. A test fails if the worker imports or reads a package file after `start()`. |
+| CTF07 | CTF01, CTF02, CTF04, CTF05 | `worker.py`, `app.json` | The offline and phone modes run under the real shell with two clients. A test fails if the worker looks at the public volume after `start()`, by an import or otherwise. Counting the files it reads is not enough. Badge: load time. |
 | CTF08 | CTF07 | Controls | Settings, readiness, start, admissions, ending a session, season reset, scores and Stop work from the buttons for the offline and phone modes, with confirmations |
 | CTF09 | CTF07 | Citizen's CTF view, invitation and leaderboard | The existing Citizen checks still pass, and an unavailable worker shows a message |
 | CTF10 | CTF06, CTF09 | Citizen's envelope and inbox | Hide, HOME, timeout and app switch leave no message text behind, also when HOME is pressed with a full event queue and an open note |
@@ -275,4 +275,5 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF16 | CTF11 | Datagram API, Relay Desk | Measured socket budget. A reference client recovers the omission and real loss. |
 | CTF17 | CTF16 | Split Jurisdiction | A standard DNS client can follow the hierarchy, and every answer stays on the badge |
 | CTF18 | CTF10, CTF19 | Bench and rehearsal procedure | Numbered steps for the maintainer, with the evidence each gate needs |
-| CTF19 | CTF06, CTF08, CTF12, CTF13, CTF14 | Frozen services in `tufty2350-ctf`, hotspot in Controls and the worker | Access point start with a confirmation, the join credential, pausing messages, and a Stop that reports each verified step or its failure. Badge: only after the evidence of CTF12 and CTF13. |
+| CTF19 | CTF06, CTF08, CTF12, CTF13, CTF14, CTF20 | Frozen services in `tufty2350-ctf`, hotspot in Controls and the worker | Access point start with a confirmation, the join credential, pausing messages, and a Stop that reports each verified step or its failure. The finished image is above the flash reserve. Badge: only after the evidence of CTF12 and CTF13. |
+| CTF20 | CTF11 | Flash reductions in `tufty2350-ctf` only | The image with HTTP is above the reserve, which stays as it is, and the distance with the radio parts is measured. Whatever is left out is shown to be unused. Changes to shared code apply through a patch or a build switch for this image, so the other images stay byte-identical. Badge: timing, if the Rust library is built for size. |

@@ -75,10 +75,10 @@ A reason without a field is about the whole file:
 
 A misspelled name is reported as the field that `is missing`. A field that appears twice is `given twice`, even if both values are the same.
 
-The reader checks the size, the encoding and the JSON first, then `version`, then whether fields are missing, unknown or given twice. After that it checks the values in the order of the table.
+The reader checks the size, the encoding and the JSON first, then `version`, then whether fields are missing, unknown or given twice. After that it checks the values in the order of the table. Missing, unknown and repeated fields inside `inbox` and `challenges` are found when that field's turn comes.
 
 ## For the code
 
-`parse()`, `dump()` and `Settings` are the interface. The attributes of `Settings` have the names and shapes of the fields, with `challenges` in the order of the IDs above. Read them and make changes with `replace()`, which takes the same names, replaces a list or object whole and checks everything again. `dump()` writes one fixed layout, so saving the settings loses the layout you typed and keeps every value.
+`parse()`, `dump()` and `Settings` are the interface. The attributes of `Settings` have the names and shapes of the fields, with `challenges` in the order of the IDs above. Read them and make changes with `replace()`, which takes the same names, replaces a list or object whole and checks everything again. `dump()` writes one fixed layout, so saving the settings loses the layout you typed and keeps every value. `points(id)` gives a challenge's points or `None` if it is off, `rules()` lists the selected challenges with their points, and `placeholder` is true while the site is an example.
 
 Run the tests with `nix build -L .#checks.x86_64-linux.ctf-settings-tests`.

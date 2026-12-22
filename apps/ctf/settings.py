@@ -376,7 +376,7 @@ class Settings:
 
     @property
     def placeholder(self):
-        # A name that never resolves: phone mode needs a real site.
+        # A name reserved for examples and tests: phone mode needs a real site.
         host = _host(self.site)
         return any(host.endswith(name) for name in PLACEHOLDERS)
 
