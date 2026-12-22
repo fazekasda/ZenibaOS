@@ -478,12 +478,13 @@ in one VM with stubbed leaves; its mutant seeded at 1, 1 must fail.
 verified client with the earliest clock check; the trust anchor is read on
 the first TLS start.
 
-**Cost.** Firmware use 1,758,836 B (+77,460 B over the candidate), free
-338,316 B, SRAM GC heap 221,284 B (candidate 279,252 B). The audit uses a
+**Cost.** Firmware use 1,758,908 B (+77,532 B over the candidate), free
+338,244 B, SRAM GC heap 221,284 B (candidate 279,252 B). The audit uses a
 reserve of 320 KiB (327,680 B) for this image only, as the flash row of
-`docs/network-design.md` allows after the 384 KiB floor failed at 338,316 B
-free. Exact headroom is 10,636 B. 320 KiB is not the tightest round figure
-(330 KiB would leave 396 B); it is a 64 KiB step under the V1 floor that
+`docs/network-design.md` allows when the 384 KiB floor fails, and this
+image fails it at 338,244 B free. Exact headroom is 10,564 B. 320 KiB is
+not the tightest round figure
+(330 KiB would leave 324 B); it is a 64 KiB step under the V1 floor that
 leaves room for one small row. The same audit proves that the partition
 table and every volume offset equal the V1 ones, that both images fit the V1
 layout and that the V1 candidate UF2 digest is unchanged. The audit tests
@@ -549,9 +550,9 @@ of different content and requires only the source content-hash rule to
 fail; and duplicates an allowed postUnpack line in the real netnative
 attrs and requires only the added-line multiset rule to fail. It keeps the V1
 384 KiB floor and the native 320 KiB reserve, tests each at exactly the
-boundary and one byte below, and reports the net flash cost (1,758,836 B
-used, +77,460 B over V1), GC heap delta (-57,968 B), frozen module delta
-(-9) and margin above the native floor (10,636 B). The V1 candidate UF2
+boundary and one byte below, and reports the net flash cost (1,758,908 B
+used, +77,532 B over V1), GC heap delta (-57,968 B), frozen module delta
+(-9) and margin above the native floor (10,564 B). The V1 candidate UF2
 digest must still equal
 `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`; a
 mismatch fails. Negative tests in `test/audit/test_audit.py` cover a fake

@@ -145,11 +145,11 @@ FREE_MIN = 384 * 1024
 # The reserve of the netnative image alone (N45). The Flash row of
 # docs/network-design.md asks to try the 384 KiB floor first and, if the
 # measured image cannot keep it, to set a separately justified reserve for
-# this image only. The wired image keeps 338,316 bytes free after the V1
-# Python service, its lab drivers and its C module are gone, 77,460 bytes less
+# this image only. The wired image keeps 338,244 bytes free after the V1
+# Python service, its lab drivers and its C module are gone, 77,532 bytes less
 # than the candidate (free 415,776). 320 KiB is 64 KiB under the V1 floor. It
-# is not the tightest round figure: 330 KiB would still pass but leave 532
-# bytes, no room for any later row. 320 KiB leaves 10,636 bytes (3.2%), so
+# is not the tightest round figure: 330 KiB would still pass but leave 324
+# bytes, no room for any later row. 320 KiB leaves 10,564 bytes (3.2%), so
 # each later row that adds code must free what it adds or ask for a new
 # decision. The partition table and volume offsets stay the V1 ones (the
 # layout check) and the V1 candidate and every other image keep FREE_MIN.
