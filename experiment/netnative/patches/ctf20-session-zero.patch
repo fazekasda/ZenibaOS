@@ -1,0 +1,137 @@
+ZenibaOS CTF20: the free slots of the HTTP session table are zeros.
+
+`tufty2350-ctf` only. The table is 22,264 bytes of SRAM, and six bytes of its
+first value were not zero: the tag of each free slot and the turn cursor. They
+put the table into .data, so flash held a copy of it. With a tag of its own that
+is 0 for a free slot, and a cursor that names the slot where the next turn
+starts, the table is .bss. The order of the turns is the same.
+
+A reset frees the slots in place. Before, it built a new table and copied it,
+and some builds put that table on the stack: 22 KiB on core 0's 12 KiB.
+
+The other images build the unpatched source.
+
+--- a/firmware/src/net/ffi/http_server.rs
++++ b/firmware/src/net/ffi/http_server.rs
+@@ -220,7 +220,7 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn znx_http_server_reset() -> u32 {
+     HTTP.with(|h| {
+-        h.sessions = Sessions::new();
++        h.sessions.reset();
+         h.service = h.service.wrapping_add(1).max(1);
+         h.service
+     })
+--- a/firmware/src/net/http/session.rs
++++ b/firmware/src/net/http/session.rs
+@@ -368,16 +368,45 @@
+     }
+ }
+
++/// `Option<Peer>` with a tag of its own that is 0 while the slot is free. The
++/// compiler gives `None` of an `Option<Peer>` a nonzero byte inside `Peer`, and
++/// that puts the whole table and its zeros into flash.
++#[repr(u8)]
++enum Place {
++    Free = 0,
++    Taken(Peer) = 1,
++}
++
++impl Place {
++    const fn as_ref(&self) -> Option<&Peer> {
++        match self {
++            Self::Free => None,
++            Self::Taken(peer) => Some(peer),
++        }
++    }
++
++    const fn as_mut(&mut self) -> Option<&mut Peer> {
++        match self {
++            Self::Free => None,
++            Self::Taken(peer) => Some(peer),
++        }
++    }
++
++    const fn is_none(&self) -> bool {
++        matches!(self, Self::Free)
++    }
++}
++
+ struct Slot {
+     generation: u32,
+-    peer: Option<Peer>,
++    peer: Place,
+ }
+
+ impl Slot {
+     const fn new() -> Self {
+         Self {
+             generation: 0,
+-            peer: None,
++            peer: Place::Free,
+         }
+     }
+ }
+@@ -385,6 +414,7 @@
+ /// Fixed peer table and fair round-robin cursor. See the module comment.
+ pub struct Sessions {
+     slots: [Slot; MAX_PEERS],
++    /// The slot at which the next turn starts looking.
+     turn_cursor: usize,
+ }
+
+@@ -393,8 +423,18 @@
+     pub const fn new() -> Self {
+         Self {
+             slots: [const { Slot::new() }; MAX_PEERS],
+-            turn_cursor: MAX_PEERS - 1,
+-        }
++            turn_cursor: 0,
++        }
++    }
++
++    /// Back to `new()`, one slot at a time. Core 0 has 12 KiB of stack and the
++    /// table is 22 KiB, so a new table must never be built there first.
++    pub fn reset(&mut self) {
++        for slot in &mut self.slots {
++            slot.generation = 0;
++            slot.peer = Place::Free;
++        }
++        self.turn_cursor = 0;
+     }
+
+     fn index(&self, peer: PeerId) -> Option<usize> {
+@@ -431,7 +471,7 @@
+             .ok_or(Error::Full(class))?;
+         let slot = &mut self.slots[index];
+         slot.generation = slot.generation.wrapping_add(1);
+-        slot.peer = Some(Peer::new(class, now));
++        slot.peer = Place::Taken(Peer::new(class, now));
+         Ok(PeerId {
+             slot: index as u8,
+             generation: slot.generation,
+@@ -441,7 +481,7 @@
+     /// Free a slot after its PCB is gone. A repeated call is stale.
+     pub fn closed(&mut self, peer: PeerId) -> Result<(), Error> {
+         let index = self.index(peer).ok_or(Error::StalePeer)?;
+-        self.slots[index].peer = None;
++        self.slots[index].peer = Place::Free;
+         Ok(())
+     }
+
+@@ -486,12 +526,12 @@
+     /// One fair turn: the next occupied, non-closing slot after the last
+     /// one, going around. Every such peer gets one turn in every rotation.
+     pub fn next_turn(&mut self) -> Option<PeerId> {
+-        for step in 1..=MAX_PEERS {
++        for step in 0..MAX_PEERS {
+             let index = (self.turn_cursor + step) % MAX_PEERS;
+             let slot = &self.slots[index];
+-            if let Some(peer) = &slot.peer {
++            if let Some(peer) = slot.peer.as_ref() {
+                 if peer.state != State::Closing {
+-                    self.turn_cursor = index;
++                    self.turn_cursor = (index + 1) % MAX_PEERS;
+                     return Some(PeerId {
+                         slot: index as u8,
+                         generation: slot.generation,

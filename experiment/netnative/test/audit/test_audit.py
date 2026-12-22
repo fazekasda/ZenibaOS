@@ -347,6 +347,20 @@ def full_tests(m, tmp):
 
 
 def ctf_tests(m):
+    """All CTF tests with the pins of the audit, then with a reserve that is
+    met to the byte and with one that is missed by a stated number. A change
+    that states a shortfall must not have to touch these tests."""
+    pins, stated = m.CTF_PINS, m.CTF_SHORT
+    ctf_tests_once(m)
+    for short in (0, 1, 9912):
+        free = m.FREE_MIN_NETNATIVE - short
+        m.CTF_PINS = dict(pins, free=free, firmware_use=2048 * 1024 - free)
+        m.CTF_SHORT = short
+        ctf_tests_once(m)
+    m.CTF_PINS, m.CTF_SHORT = pins, stated
+
+
+def ctf_tests_once(m):
     """CTF11: the CTF image checks on their pure inputs. The real image is
     audited by the tufty2350-ctf check."""
     import types
@@ -356,41 +370,76 @@ def ctf_tests(m):
 
     feats = [s for _, s in m.CTF_FEATURE_SYMBOLS]
     frozen = ["main.py", "zeniba_shell.py"]
+    n45 = frozen + list(m.CTF_UNFROZEN)
     # The stock responder of lwIP is in every image and is not the discovery feature.
-    good = m.ctf_feature_checks(fake(feats + ["mdns_resp_init", "zn_scan_start"]), frozen, frozen[::-1])
+    good = m.ctf_feature_checks(fake(feats + ["mdns_resp_init", "zn_scan_start"]), frozen, n45[::-1])
     check(not failing(good), "ctf_feature_checks passes the HTTP subset (%r)" % failing(good))
     for label, sym in m.CTF_FEATURE_SYMBOLS:
         names = [s for s in feats if s != sym]
-        check(failing(m.ctf_feature_checks(fake(names), frozen, frozen)) == ["ctf: %s is linked" % label],
+        check(failing(m.ctf_feature_checks(fake(names), frozen, n45)) == ["ctf: %s is linked" % label],
               "ctf_feature_checks fails without %s (mutant)" % sym)
     for label, sym in (("WebSocket", "znws_request_upgrade"), ("WebSocket", "znx_ws_open"),
                        ("mDNS", "zn_mdns_advertise"), ("mDNS", "zn_mdns_browse_start"),
                        ("portal", "znx_portal_configure"), ("portal", "zn_portal_dns_init"),
                        ("discovery", "znd_link_published"), ("radio", "znr_bind"),
                        ("radio", "znw_bind"), ("radio", "zn_ap_start"), ("radio", "znx_radio_init")):
-        check(failing(m.ctf_feature_checks(fake(feats + [sym]), frozen, frozen))
+        check(failing(m.ctf_feature_checks(fake(feats + [sym]), frozen, n45))
               == ["ctf: no %s symbol is linked" % label],
               "ctf_feature_checks fails when %s is linked (mutant)" % sym)
-    check(failing(m.ctf_feature_checks(fake(feats, ["zn_missing"]), frozen, frozen))
+    check(failing(m.ctf_feature_checks(fake(feats, ["zn_missing"]), frozen, n45))
           == ["ctf: no strong undefined symbol in the ELF"],
           "ctf_feature_checks fails on a strong undefined symbol (mutant)")
-    check(failing(m.ctf_feature_checks(fake(feats), frozen + ["zeniba_http.py"], frozen))
-          == ["ctf: the frozen modules are the N45 set, unchanged"],
-          "ctf_feature_checks fails on an added frozen module (mutant)")
+    others = ["ctf: the other frozen modules are those of the N45 image"]
+    for what, ctf, base in (("an added frozen module", frozen + ["zeniba_http.py"], n45),
+                            ("a missing frozen module", frozen[:1], n45),
+                            ("a left out module that N45 never had", frozen, n45[:-1])):
+        check(failing(m.ctf_feature_checks(fake(feats), ctf, base)) == others,
+              "ctf_feature_checks fails on %s (mutant)" % what)
+    for back in m.CTF_UNFROZEN:
+        check(failing(m.ctf_feature_checks(fake(feats), frozen + [back], n45))
+              == ["ctf: no frozen module that was left out is back"],
+              "ctf_feature_checks fails when %s is back (mutant)" % back)
+
+    def table(*at):
+        return types.SimpleNamespace(symbols={m.CTF_SESSION_TABLE + "17h%d" % i: (a, 8) for i, a in enumerate(at)},
+                                     section=lambda name: {".bss": (0x20000100, 0x100)}[name])
+
+    check(not failing(m.ctf_table_checks(table(0x20000100))), "ctf_table_checks passes the table in .bss")
+    for what, at in (("in .data", (0x200000F0,)), ("after .bss", (0x20000200,)), ("absent", ()),
+                     ("there twice", (0x20000100, 0x20000110))):
+        check(failing(m.ctf_table_checks(table(*at))) == ["ctf: the HTTP session table is in .bss"],
+              "ctf_table_checks fails when the table is %s (mutant)" % what)
 
     pins = dict(m.CTF_PINS)
-    check(not failing(m.ctf_pin_checks(pins)), "ctf_pin_checks passes the pinned measurements")
+    check(not failing(m.ctf_pin_checks(pins)),
+          "ctf_pin_checks passes the pinned measurements with %d bytes stated short" % m.CTF_SHORT)
     for name in pins:
         for step in (1, -1):
-            check(failing(m.ctf_pin_checks(dict(pins, **{name: pins[name] + step})))
-                  == ["ctf: %s is the pinned measurement" % name],
-                  "ctf_pin_checks fails when %s moves by %+d (mutant)" % (name, step))
-    check(pins["firmware_use"] + pins["free"] == 2048 * 1024
-          and pins["reserve_distance"] == pins["free"] - m.FREE_MIN_NETNATIVE,
-          "the pinned CTF figures agree with the partition and the reserve")
-    label = "ctf: the free space against the 320 KiB reserve is the pinned verdict"
-    check(label in failing(m.ctf_pin_checks(dict(pins, free=m.FREE_MIN_NETNATIVE))),
-          "ctf_pin_checks fails when the free space reaches the reserve (mutant)")
+            moved = dict(pins, **{name: pins[name] + step})
+            want = ["ctf: %s is the pinned measurement" % name]
+            # At the reserve or below it, other free bytes are another shortfall.
+            if max(0, m.FREE_MIN_NETNATIVE - moved["free"]) != m.CTF_SHORT:
+                want.append(m.CTF_RESERVE_LABEL)
+            check(failing(m.ctf_pin_checks(moved)) == want,
+                  "ctf_pin_checks fails when %s moves by %+d, with %d stated short (mutant)"
+                  % (name, step, m.CTF_SHORT))
+    check(pins["firmware_use"] + pins["free"] == 2048 * 1024,
+          "the pinned CTF figures agree with the partition")
+    # The verdict comes from the free bytes. Only an exact shortfall that is
+    # stated in CTF_SHORT passes below the reserve.
+    stated = m.CTF_SHORT
+    pinned = "ctf: free is the pinned measurement"
+    for short, free, passes in ((0, 1, True), (0, 0, True), (0, -1, False), (7, -7, True),
+                                (7, -8, False), (7, -6, False), (7, 0, False)):
+        m.CTF_SHORT = short
+        got = [l for l in failing(m.ctf_pin_checks(dict(pins, free=m.FREE_MIN_NETNATIVE + free)))
+               if l != pinned]
+        check(got == ([] if passes else [m.CTF_RESERVE_LABEL]),
+              "ctf_pin_checks with %+d bytes to the reserve and %d stated: %s"
+              % (free, short, "passes" if passes else "fails (mutant)"))
+    m.CTF_SHORT = stated
+    text = m.ctf_verdict({"free": m.FREE_MIN_NETNATIVE - 3})
+    check("below" in text and "distance -3 bytes" in text, "ctf_verdict names the shortfall")
 
 
 def failing(results):
