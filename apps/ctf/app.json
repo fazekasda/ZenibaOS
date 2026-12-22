@@ -1,0 +1,1 @@
+{"v": 1, "name": "CTF Controls", "worker": "worker.py", "service": "ctf", "display": {"width": 160, "height": 120, "format": "rgb565"}}

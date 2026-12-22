@@ -42,7 +42,7 @@ Only players with an award are listed, so a restart shows the same board. Player
 
 A full season of 64 players with 6 awards each and two sessions keep 31,800 bytes on the 64-bit test port. The badge's words are half as wide, so about half of that is expected there. This has not been measured.
 
-The game remembers the spelling and the wrong submissions of nicknames without an award. Once 16 or more of them have no session, the next new nickname makes it forget them. Nicknames with a waiting award are always kept, without a limit while the season cannot be read. A visitor cannot use either alone, because every new nickname needs a free slot, only the wearer ends a session, and a `join` that is refused forgets nobody.
+The game remembers the spelling and the wrong submissions of nicknames without an award. Once 16 or more of them have no session, the next new nickname makes it forget them. Nicknames with a waiting award are always kept, without a limit while the season cannot be read. A visitor cannot use either alone, because every new nickname needs a free slot, only the wearer ends a session, and a `join` that is refused with an error code forgets nobody. One that runs out of memory may have forgotten the idle ones already.
 
 ## Tests
 

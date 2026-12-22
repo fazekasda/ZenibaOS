@@ -84,6 +84,10 @@ MUTANTS = (
     ("equality ignores the inbox", [("getattr(other, name) for name in TOP)",
                                      'getattr(other, name) for name in TOP if name != "inbox")')], "test_equality"),
     ("a message repeats the season", [('"only a-z, 0-9 and -")', '"not " + value)')], "test_season"),
+    ("no memory reads as a bad file", [("            raise MemoryError\n", "            return None, (\"\", JSON)\n"),
+                                       ("TWICE = object()", "JSON = \"not valid JSON, line 1\"\nTWICE = object()")], "test_no_memory"),
+    ("no memory is an IndexError", [("        if not error.args:  # so MicroPython raises it when memory runs out\n            raise MemoryError\n", "")],
+     "test_no_memory"),
     ("parse raises on a cut escape", [("c = self.s[self.i] if self.i < len(self.s) else 0\n            k =",
                                        "c = self.s[self.i]\n            k =")], "test_damaged_files"),
 )
