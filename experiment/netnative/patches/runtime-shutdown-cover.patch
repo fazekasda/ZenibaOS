@@ -1,0 +1,37 @@
+--- a/firmware/runtime/zeniba_runtime.c
++++ b/firmware/runtime/zeniba_runtime.c
+@@ -59,6 +59,7 @@
+ #include "modznet.h"
+ #include "zeniba_net_legacy.h"
+ #include "zeniba_net_service.h"
++#include "zeniba_net_cover.h"
+ 
+ #if !MICROPY_PY_THREAD || MICROPY_PY_THREAD_GIL
+ #error "the ZenibaOS runtime needs RP2 threading without a GIL"
+@@ -1073,17 +1074,26 @@
+ void zeniba_soft_reset_begin(void) {
+     vm_phase = zs_vm_event(vm_phase, ZS_VM_RESET_BEGIN, false);
+     core1_retire_or_reboot();
++    // From here to the banner core 0 stops the network, which can wait on
++    // the radio. The watchdog cover reboots the badge if that never returns
++    // and records the step for the next boot (zeniba_net_cover.h). Core 1
++    // has stopped, so nothing else can feed or reprogram the watchdog.
++    znc_arm(ZNC_CALLER_SOFT_RESET);
+     // Core 1 has stopped. Operations end here, before the banner reaches any
+     // guest stream; vm_roots_clear() repeats this without effect.
++    znc_step(ZNC_STEP_OPERATIONS);
+     zo_shutdown();
+     // Core 0 releases every network resource now: no network poll follows,
+     // and gc_sweep_all() frees the storage they point to (N13).
++    znc_step(ZNC_STEP_NET_LIFE);
+     znl_reset();
+     // The znet module forgets its published state with them (N14b), and the
+     // native network service ends: transfers, queries, the radio, the
+     // bindings (N45). Core 1 has stopped, so nothing can call it.
+     zns_vm_end();
++    znc_step(ZNC_STEP_ZNET);
+     znb_reset();
++    znc_disarm();
+ }
+ 
+ // Roots and core 1 bookkeeping of a VM, cleared when it ends and again before

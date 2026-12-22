@@ -35,13 +35,19 @@ SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_net_legacy.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_net_handover.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_wifi_native.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_net_service.c
+SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_net_cover.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_cyw43_hook.c
+
+# The shutdown cover's watchdog registers as plain memory.
+ZSVC_FAKEHW := $(ZSVC_ROOT)/experiment/netnative/test/native/shutdown_cover/fakehw
+SRC_USERMOD += $(ZSVC_FAKEHW)/znc_fake_hw.c
 
 # The host board side and the profile volume's RAM block device module.
 SRC_USERMOD += $(USERMOD_DIR)/nsvctest.c
 SRC_USERMOD += $(ZSVC_ROOT)/experiment/netnative/test/profile/usermod/zpvtest/modzpvtest.c
 
 CFLAGS_USERMOD += -std=gnu11 -I$(USERMOD_DIR) -I$(ZSVC_FW) -I$(ZSVC_NET) -I$(ZSVC_RUNTIME)
+CFLAGS_USERMOD += -I$(ZSVC_FAKEHW)
 CFLAGS_USERMOD += -I$(ZSVC_CYW43_DIR)/src -I$(ZSVC_LWIP_DIR)/src/include
 CFLAGS_USERMOD += -I$(ZSVC_MPY)/ports/rp2/mbedtls -I$(ZSVC_MBED)/include -I$(ZSVC_MBED)/library
 CFLAGS_USERMOD += -DMBEDTLS_CONFIG_FILE='"mbedtls_config_port.h"' -DZWN_NETERROR_FROM_LEGACY

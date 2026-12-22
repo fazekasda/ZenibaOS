@@ -196,6 +196,13 @@
 #            test network and the test CA on a RAM FAT volume; start, join,
 #            DHCP, DNS for tls.test, published up link and clean shutdown with
 #            one start, one shutdown and no live TLS/TCP. ASan and UBSan.
+#            Then the watchdog cover's own test on fake registers, and
+#            test_shutdown_join.py: a Ctrl-C pending in the driver's power-up
+#            and join waits is raised after zeniba_wifi.start() returns and the
+#            soft reset after it finishes; Service.shutdown, the VM end and the
+#            soft reset while joining hold the cover and end it; a guest's
+#            watchdog is restored; a hang is reported once. Mutants without the
+#            cover and with MicroPython's default cyw43 wait hook must fail.
 # serviceWorkflowTests: the N45 patched shell and the production zeniba_netsvc
 #            service on the pinned unix port: a RAM FAT test volume with the
 #            real apps/clock and apps/minutely (url.txt on tls.test), a saved
@@ -514,8 +521,9 @@ let
 
   # The runtime directory of the wired image and the leaves it links, side by
   # side because the runtime sources reach the leaves as ../net/. The N13,
-  # N14a and N45 patches apply to the runtime copy; the C modules of the
-  # service join the user module. The N52 binding (znet_radio.c) is not in
+  # N14a and N45 patches and the watchdog cover of the soft reset's network
+  # end apply to the runtime copy; the C modules of the service join the user
+  # module. The N52 binding (znet_radio.c) is not in
   # it: N45 enables no radio claim, and ZNET_WITH_RADIO stays off.
   netRuntime =
     pkgs.runCommand "netnative-n45-runtime"
@@ -528,6 +536,7 @@ let
             ./patches/n13-runtime-net-life.patch
             ./patches/n14a-runtime-port-lock.patch
             ./patches/n45-runtime-service.patch
+            ./patches/runtime-shutdown-cover.patch
           ];
         };
         nativeBuildInputs = [ pkgs.patch ];
@@ -539,13 +548,16 @@ let
         chmod -R u+w "$out"
         rm -rf "$out/runtime/tests"
         cp "$src/firmware/net/net_abi.h" "$out/runtime/"
-        for p in n13-runtime-net-life n14a-runtime-port-lock n45-runtime-service; do
+        for p in n13-runtime-net-life n14a-runtime-port-lock n45-runtime-service runtime-shutdown-cover; do
           (cd "$out/runtime" && patch -s -p3 --no-backup-if-mismatch < "$src/experiment/netnative/patches/$p.patch")
         done
         grep -q 'zns_vm_start();' "$out/runtime/zeniba_runtime.c"
         grep -q 'zns_vm_end();' "$out/runtime/zeniba_runtime.c"
         test "$(grep -c 'znlg_owner_stopped(' "$out/runtime/zeniba_runtime.c")" -eq 2
         test "$(grep -c '^    znb_reset();' "$out/runtime/zeniba_runtime.c")" -ge 2
+        grep -q '^    znc_arm(ZNC_CALLER_SOFT_RESET);$' "$out/runtime/zeniba_runtime.c"
+        test "$(sed -n '/^void zeniba_soft_reset_begin(void) {$/,/^}$/p' "$out/runtime/zeniba_runtime.c" \
+          | grep -c '^    znc_disarm();$')" -eq 1
         cat >> "$out/runtime/micropython.cmake" <<'CMAKE'
 
 # ZenibaOS N45: the native network service.
@@ -557,6 +569,7 @@ target_sources(usermod_zeniba INTERFACE
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_handover.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_wifi_native.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_service.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_cover.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_cyw43_hook.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/station.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/ipconfig.c
@@ -767,6 +780,52 @@ CMAKE
     installPhase = builtins.replaceStrings [ "${netRuntimeLib}" ] [ "${netFullRuntimeLib}" ] old.installPhase;
     meta = old.meta // {
       description = "The native image with every feature enabled together (N81); an experimental image, never the default";
+    };
+  });
+
+  # ---- TEST ONLY: a network shutdown that never returns ----------------------
+
+  # The bench uses this image to prove that the watchdog cover of the network
+  # shutdown (firmware/runtime/zeniba_net_cover.h) reboots the badge from a
+  # soft reset, Sleep and USB disk mode. Every covered shutdown records the
+  # step "test stall" and spins. The switch is the compile definition
+  # ZNC_TEST_STUCK_SHUTDOWN, set only in this runtime copy: no other image
+  # compiles the stall, nothing can turn it on at run time, and no default or
+  # release package depends on this one. serviceLink checks that the normal
+  # and full images do not contain it. Never flash it for anything but that
+  # bench run.
+  stuckShutdownRuntime = pkgs.runCommand "netnative-test-stuck-shutdown-runtime" { } ''
+    mkdir -p "$out"
+    cp -r ${netRuntime}/runtime ${netRuntime}/net "$out/"
+    chmod -R u+w "$out"
+    cat >> "$out/runtime/micropython.cmake" <<'CMAKE'
+
+# TEST ONLY (tufty2350-netnative-test-stuck-shutdown): every covered network
+# shutdown stalls inside the watchdog cover.
+target_compile_definitions(usermod_zeniba INTERFACE ZNC_TEST_STUCK_SHUTDOWN)
+CMAKE
+  '';
+
+  stuckShutdownImage = image.overrideAttrs (old: {
+    pname = "tufty2350-zeniba-netnative-test-stuck-shutdown";
+    objectSeed = image.objects;
+    passthru = old.passthru // {
+      inherit stuckShutdownRuntime;
+    };
+    postUnpack = old.postUnpack + ''
+
+      # TEST ONLY: the stuck network shutdown, and a board name that says so.
+      substituteInPlace $board/usermodules.cmake --replace-fail \
+        "include(${netRuntime}/runtime/micropython.cmake)" \
+        "include(${stuckShutdownRuntime}/runtime/micropython.cmake)"
+      sed -i 's|"Pimoroni Tufty 2350 (ZenibaOS netnative)"|"Pimoroni Tufty 2350 (ZenibaOS netnative TEST stuck shutdown)"|' $board/mpconfigboard.h
+      grep -q 'ZenibaOS netnative TEST stuck shutdown' $board/mpconfigboard.h
+    '';
+    installPhase =
+      builtins.replaceStrings [ "zenibaos-netnative" ] [ "zenibaos-netnative-test-stuck-shutdown" ]
+        old.installPhase;
+    meta = old.meta // {
+      description = "TEST ONLY: the native image with a network shutdown that never returns, for the watchdog cover bench run";
     };
   });
 
@@ -2633,6 +2692,7 @@ PYDUP
       root = ../..;
       fileset = fs.unions [
         ./test/native/service
+        ./test/native/shutdown_cover/fakehw
         ../../firmware/net
         ../../firmware/runtime/modznet.c
         ../../firmware/runtime/modznet.h
@@ -2641,6 +2701,8 @@ PYDUP
         ../../firmware/runtime/zeniba_net_legacy.h
         ../../firmware/runtime/zeniba_net_life.h
         ../../firmware/runtime/zeniba_net_ops.h
+        ../../firmware/runtime/zeniba_net_cover.c
+        ../../firmware/runtime/zeniba_net_cover.h
         ../../firmware/runtime/zeniba_net_service.c
         ../../firmware/runtime/zeniba_net_service.h
         ../../firmware/runtime/zeniba_op_open.h
@@ -2681,6 +2743,7 @@ PYDUP
       root = ../..;
       fileset = fs.unions [
         ./test/native/service_host
+        ./test/native/shutdown_cover
         ./test/native/tls_client
         ./test/profile/usermod/zpvtest/modzpvtest.c
         ./patches/lwip-dns-flush.patch
@@ -2699,21 +2762,73 @@ PYDUP
     dontConfigure = true;
     dontStrip = true;
     buildPhase = ''
+      work="$TMPDIR/service-host"
+      repo="$work/repo"
+      mkdir -p "$work"
+      cp -RL --no-preserve=mode "$src" "$repo"
+
       status=0
-      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/service_host/run.sh" \
-        "$src" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
-        ${pinned.mbedtls} "$TMPDIR/service-host" > test-log 2>&1 || status=$?
+      JOBS=$NIX_BUILD_CORES bash "$repo/experiment/netnative/test/native/service_host/run.sh" \
+        "$repo" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$work" > test-log 2>&1 || status=$?
       cat test-log
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
+      grep -qx 'shutdown cover: ok (48 checks)' test-log
       grep -qx 'ok   rust rules library built' test-log
       grep -qE '^ok   lwIP library built \([0-9]+ files\)$' test-log
       grep -qx 'ok   Mbed TLS library built' test-log
       grep -qx 'ok   unix port built' test-log
       grep -qx 'service host workflow: ok (60 checks)' test-log
       grep -qx 'ok   test run (status 0)' test-log
+      grep -qx 'ZenibaOS: network shutdown (shutdown) hung at step leave; the watchdog rebooted' test-log
+      test "$(grep -c 'hung at step' test-log)" -eq 1
+      grep -qx 'shutdown during join: ok (117 checks)' test-log
+      grep -qx 'ok   shutdown during join (status 0)' test-log
+
+      # Mutant 1: Service.shutdown() and the VM end run without the watchdog
+      # cover.
+      service="$repo/firmware/runtime/zeniba_net_service.c"
+      cp "$service" "$work/zeniba_net_service.c.orig"
+      substituteInPlace "$service" \
+        --replace-fail '    znc_arm(ZNC_CALLER_SHUTDOWN);' '    (void)0;' \
+        --replace-fail '    znc_arm(ZNC_CALLER_VM_END);' '    (void)0;'
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$repo/experiment/netnative/test/native/service_host/run.sh" \
+        "$repo" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$work" nocover > mutant-nocover.log 2>&1 || status=$?
+      cat mutant-nocover.log
+      [ "$status" -ne 0 ]
+      grep -qx 'ok   unix port rebuilt for mutant nocover' mutant-nocover.log
+      test "$(grep -m1 '^FAIL ' mutant-nocover.log)" = \
+        "FAIL Service.shutdown's cover is armed in the radio leave"
+      ! grep -qE 'AddressSanitizer|runtime error:' mutant-nocover.log
+      cp "$work/zeniba_net_service.c.orig" "$service"
+      touch "$service"
+
+      # Mutant 2: the cyw43 wait hook is MicroPython's default again, which
+      # runs the scheduler and raises a pending exception inside the driver.
+      hook="$repo/firmware/runtime/zeniba_cyw43_hook.c"
+      substituteInPlace "$hook" \
+        --replace-fail '#include "py/mpstate.h"' '#include "py/mpstate.h"
+      #include "py/runtime.h"' \
+        --replace-fail 'void zeniba_cyw43_event_hook(void) {' 'void zeniba_cyw43_event_hook(void) {
+          mp_event_handle_nowait();'
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$repo/experiment/netnative/test/native/service_host/run.sh" \
+        "$repo" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$work" oldhook > mutant-oldhook.log 2>&1 || status=$?
+      cat mutant-oldhook.log
+      [ "$status" -ne 0 ]
+      grep -qx 'ok   unix port rebuilt for mutant oldhook' mutant-oldhook.log
+      test "$(grep -m1 '^FAIL ' mutant-oldhook.log)" = \
+        'FAIL the interrupt in the power-up wait is raised after zeniba_wifi.start() returned'
+      grep -qx 'FAIL the port lock is free after an interrupt in the power-up wait' mutant-oldhook.log
+      ! grep -qE 'AddressSanitizer|runtime error:' mutant-oldhook.log
+
+      echo 'ok   mutants nocover and oldhook caught'
       mkdir "$out"
-      cp test-log "$out/"
+      cp test-log mutant-nocover.log mutant-oldhook.log "$out/"
     '';
   };
 
@@ -2726,6 +2841,7 @@ PYDUP
       fileset = fs.unions [
         ./test/native/service_workflow
         ./test/native/service_host
+        ./test/native/shutdown_cover
         ./test/native/tls_client
         ./test/profile/usermod/zpvtest/modzpvtest.c
         ./patches/lwip-dns-flush.patch
@@ -2850,6 +2966,7 @@ PYDUP
         ./test/system
         ./test/native/service_workflow
         ./test/native/service_host
+        ./test/native/shutdown_cover
         ./test/native/tls_client
         ../network-service/zeniba_net.py
         ../network-service/zeniba_net_device.py
@@ -4173,6 +4290,10 @@ CMAKE
   # (the radio claim binding N52, the access point and listeners N50 and N57,
   # the bounded step runner) is not in; and the V1 candidate, from which the
   # image derives, has none of it.
+  # The shutdown watchdog cover and the cyw43 wait hook are linked, the
+  # driver's waits call the hook and not mp_event_handle_nowait, the soft
+  # reset arms the cover before the network stops and disarms it after, and
+  # the test-only stall is in the stuck-shutdown image alone.
   serviceLink =
     pkgs.runCommand "check-netnative-service-link"
       {
@@ -4231,6 +4352,53 @@ CMAKE
           say "FAIL the V1 candidate has native network symbols"; exit 1
         fi
         say "ok   the V1 candidate has no native network symbol"
+
+        # The watchdog cover of the network shutdown and the cyw43 wait hook.
+        for f in znc_arm znc_step znc_disarm znc_boot znc_report zns_shutdown_hang \
+                 zeniba_cyw43_event_hook znc_boot_constructor; do
+          grep -qE " [Tt] $f\$" syms || { say "FAIL $f not defined"; exit 1; }
+        done
+        say "ok   shutdown cover, its boot constructor and the cyw43 wait hook defined"
+        if grep -qE " (znc_|zeniba_cyw43_event_hook)" v1syms; then
+          say "FAIL the V1 candidate has the cover or the hook"; exit 1
+        fi
+        say "ok   the V1 candidate has neither"
+        arm-none-eabi-objdump -d --no-show-raw-insn "$elf" > dis
+        # The driver's waits (cyw43_delay_ms, inlined into the driver) call
+        # the hook; no driver function calls mp_event_handle_nowait.
+        awk '/^[0-9a-f]+ <cyw43_[a-z_0-9]+>:$/ { fn = $2; next } /^$/ { fn = "" }
+             fn != "" && /bl.*<zeniba_cyw43_event_hook>/ { hook[fn] = 1 }
+             fn != "" && /bl.*<mp_event_handle_nowait>/ { print "old " fn }
+             END { for (f in hook) print "hook " f }' dis | sort > cyw43-waits
+        cat cyw43-waits >> test-log
+        if grep -q '^old ' cyw43-waits; then say "FAIL a cyw43 driver function runs mp_event_handle_nowait"; exit 1; fi
+        grep -qE '^hook <cyw43_' cyw43-waits || { say "FAIL no cyw43 driver function calls the hook"; exit 1; }
+        say "ok   the cyw43 driver's waits run zeniba_cyw43_event_hook"
+        # The soft reset: arm, then the four stops, then disarm, in order
+        # (the compiler may make the disarm a tail call, b.w).
+        awk '/^[0-9a-f]+ <zeniba_soft_reset_begin>:$/ { on = 1; next } on && /^$/ { exit }
+             on && /\t(bl|b\.w)\t[0-9a-f]+ </ && match($0, /<[a-z_0-9]+>/) { print substr($0, RSTART + 1, RLENGTH - 2) }' dis \
+          | grep -xE 'znc_arm|zo_shutdown|znl_reset|zns_vm_end|znb_reset|znc_disarm' > soft-reset-calls || true
+        cat soft-reset-calls >> test-log
+        test "$(tr '\n' ' ' < soft-reset-calls)" = "znc_arm zo_shutdown znl_reset zns_vm_end znb_reset znc_disarm " \
+          || { say "FAIL zeniba_soft_reset_begin does not cover the network stop"; exit 1; }
+        say "ok   zeniba_soft_reset_begin: znc_arm, zo_shutdown, znl_reset, zns_vm_end, znb_reset, znc_disarm"
+        # The test-only stall.
+        for e in "$elf" ${fullImage}/zenibaos-netnative.elf; do
+          if arm-none-eabi-nm "$e" | grep -qE " znc_test_stuck_shutdown\$"; then
+            say "FAIL $e contains the test-only stuck shutdown"; exit 1
+          fi
+          if arm-none-eabi-strings -n 8 "$e" | grep -q 'TEST stuck shutdown'; then
+            say "FAIL $e carries the test board name"; exit 1
+          fi
+        done
+        say "ok   the native and full images have no test-only stuck shutdown"
+        stuck=${stuckShutdownImage}/zenibaos-netnative-test-stuck-shutdown.elf
+        arm-none-eabi-nm "$stuck" | grep -qE " [Tt] znc_test_stuck_shutdown\$" \
+          || { say "FAIL the stuck-shutdown image lacks the stall"; exit 1; }
+        arm-none-eabi-strings -n 8 "$stuck" | grep -q 'Pimoroni Tufty 2350 (ZenibaOS netnative TEST stuck shutdown)' \
+          || { say "FAIL the stuck-shutdown image lacks its board name"; exit 1; }
+        say "ok   the stuck-shutdown image has the stall and its test board name"
         say "netnative service link: ok"
         mkdir "$out"
         cp test-log "$out/"
@@ -4643,6 +4811,7 @@ in
   inherit
     image
     fullImage
+    stuckShutdownImage
     fullCheck
     radioFfiTests
     radioServiceTests

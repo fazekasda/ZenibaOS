@@ -242,6 +242,10 @@
         # Task N81. The native image with every feature enabled together; the
         # N45 image above and the V1 candidate are unchanged.
         tufty2350-netnative-full = project.${system}.netnative.fullImage;
+        # TEST ONLY. The native image with a network shutdown that never
+        # returns, for the bench run of the watchdog cover. Nothing depends
+        # on it; never a release image.
+        tufty2350-netnative-test-stuck-shutdown = project.${system}.netnative.stuckShutdownImage;
         # Every UI01 screen as a PNG, from the draw calls. Not a check.
         ui-preview = project.${system}.candidate.preview;
         # The SET02 keyboard's frames as PNG files. Not a check.

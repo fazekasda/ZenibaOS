@@ -48,6 +48,9 @@ mp_int_t mp_obj_get_int_truncated(mp_obj_t o) { return (mp_int_t)o; }
 mp_obj_t mp_obj_new_int_from_uint(uint32_t v) { return v; }
 mp_obj_t mp_obj_new_tuple(size_t n, const mp_obj_t *items) { (void)n;(void)items; return 0; }
 mp_obj_t mp_obj_new_bool(int v) { return v ? 1 : 0; }
+mp_obj_t mp_obj_new_str(const char *data, size_t len) { (void)data; (void)len; return 0; }
+const mp_print_t mp_plat_print = {0};
+int mp_printf(const mp_print_t *print, const char *fmt, ...) { (void)print; (void)fmt; return 0; }
 mp_obj_t mp_obj_new_list(size_t n, const mp_obj_t *items) { (void)n;(void)items; return 0; }
 void mp_obj_list_append(mp_obj_t list, mp_obj_t item) { (void)list;(void)item; }
 bool mp_obj_is_callable(mp_obj_t o) { (void)o; return false; }
