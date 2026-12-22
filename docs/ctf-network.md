@@ -5,17 +5,19 @@ for the [CTF](ctf.md) within its flash reserve, and what is left of SRAM. It cov
 image `tufty2350-ctf`: the native networking candidate (`tufty2350-netnative`)
 with the HTTP server and the transport behind it. The image has no radio
 binding, WebSocket, mDNS, portal or discovery code. The radio is CTF12.
+CTF20 then reduced its flash. [ctf-flash.md](ctf-flash.md) has the steps, what
+was left out and the rule for later changes.
 
 Nothing here was measured on a badge.
 
 ## Answer
 
-- **Flash: it does not fit yet.** The image leaves 272,540 bytes free. The
-  reserve is 327,680 bytes (320 KiB), so it is 55,140 bytes short.
-- **Two build changes would bring the HTTP image above the reserve,** by 12,700
-  bytes. With the radio parts of CTF12 linked as well, the same build is 10,416
-  bytes short again. See [reductions](#possible-reductions).
-- **SRAM: 173,716 bytes are not taken by static data,** 47,528 fewer than in the
+- **Flash: it fits.** The image leaves 487,776 bytes free, 160,096 more than the
+  reserve of 327,680 bytes (320 KiB). As CTF11 delivered it, it was 55,140 bytes
+  short. With the radio parts of CTF12, the CTF store and the mailbox, about
+  116,000 bytes above the reserve are expected to remain. See
+  [ctf-flash.md](ctf-flash.md#result).
+- **SRAM: 173,676 bytes are not taken by static data,** 47,568 fewer than in the
   networking candidate. The linker calls this range the GC heap. On a badge with
   PSRAM the Python heap is in PSRAM instead and this range is only the fallback,
   so apps do not lose these bytes. The runtime heap has not been measured.
@@ -31,16 +33,16 @@ pins each value in `CTF_PINS`. A different value fails the check.
 
 | Figure | `tufty2350-ctf` | `tufty2350-netnative` | Difference |
 | --- | --- | --- | --- |
-| Firmware use | 1,824,612 B | 1,760,220 B | +64,392 B |
-| Free in the 2 MiB partition | 272,540 B | 336,932 B | -64,392 B |
-| Distance to the 327,680 B reserve | -55,140 B | +9,252 B | -64,392 B |
-| Static SRAM | 338,280 B | 290,752 B | +47,528 B |
-| SRAM GC heap range (linker symbols) | 173,716 B | 221,244 B | -47,528 B |
-| HTTP server static SRAM | 43,848 B | 0 | +43,848 B |
+| Firmware use | 1,609,376 B | 1,760,220 B | -150,844 B |
+| Free in the 2 MiB partition | 487,776 B | 336,932 B | +150,844 B |
+| Distance to the 327,680 B reserve | +160,096 B | +9,252 B | +150,844 B |
+| Static SRAM | 338,320 B | 290,752 B | +47,568 B |
+| SRAM GC heap range (linker symbols) | 173,676 B | 221,244 B | -47,568 B |
+| HTTP server static SRAM | 43,888 B | 0 | +43,888 B |
 | HTTP transport static SRAM | 3,664 B | 0 | +3,664 B |
 
 UF2 SHA-256:
-`7b83b1420b5fb1da62a4c439aea1046695f2e28d83686b6d6ca2b9b56058353b`.
+`e15e9ab04e09b625cb372b92a437513b1b46492989c5916339ac4adcf75749d5`.
 
 The image names itself `Pimoroni Tufty 2350 (ZenibaOS CTF)`, version
 `bw-1.29.0-gc-zenibaos-ctf`, and its files are `zenibaos-ctf.*`. The V1
@@ -49,7 +51,8 @@ candidate, the networking candidate and the full image keep the digests in
 
 ### Where the added bytes are
 
-Flash, from the link maps of the two images, by object file:
+Flash of the CTF11 image, before the reductions, from the link maps of the two
+images, by object file:
 
 | Object | Bytes |
 | --- | --- |
@@ -62,15 +65,15 @@ Flash, from the link maps of the two images, by object file:
 
 The parts do not add up exactly to the image difference because of alignment.
 
-The session table is 22,264 bytes of SRAM that starts almost entirely as zeros.
-Only six bytes of its initial value are not zero, and these put the whole table
-into `.data`, so flash holds a copy of it.
+The session table is 22,264 bytes of SRAM that started almost entirely as zeros.
+Six bytes of its initial value were not zero, and these put the whole table into
+`.data`, so flash held a copy of it. CTF20 moved it to `.bss`.
 
 SRAM: the Rust session table takes 22,264 bytes and `znet_http_server.c` takes
 21,584, mostly the per-peer read, body and send buffers. The transport takes
 3,664.
 
-### Largest parts of the whole image
+### Largest parts of the CTF11 image
 
 | Part | Flash |
 | --- | --- |
@@ -82,36 +85,20 @@ SRAM: the Rust session table takes 22,264 bytes and `znet_http_server.c` takes
 | IPv6 | about 12,900 B |
 | Stock lwIP mDNS responder | about 11,000 B |
 
-### Possible reductions
+### Reductions
 
-None is applied. The first two were measured with throwaway local builds of this
-image. The rows after them are object sizes from the map, not links.
-
-| Change | Free | Distance to the reserve |
-| --- | --- | --- |
-| This image | 272,540 B | -55,140 B |
-| Session table that starts as zeros (`.bss`) | 293,704 B | -33,976 B |
-| Rust library built with `opt-level = "s"` instead of 3 | 318,832 B | -8,848 B |
-| Both | 340,380 B | +12,700 B |
-| Both, with the radio parts below | 317,264 B | -10,416 B |
-
-`opt-level = "z"` was worse than `"s"`: 315,460 bytes free.
-
-- The `.bss` change is a small edit in `firmware/src/net`: store the empty
-  states as zero. It changes no behavior.
-- `opt-level = "s"` applies to the whole Rust library, the supervisor included.
-  Its timing needs a new bench run. Limiting the setting to this image keeps the
-  other images as they are.
-- Leaving out stock PPP (about 18,700 bytes) would cover the last gap. The stock
-  mDNS responder is another 11,000 bytes. Both remove stock
-  networking features from this image and need a check that nothing uses them.
-
-Whether to take these changes or to set another reserve is a maintainer
-decision. This task does not change the reserve.
+CTF20 applied the session table in `.bss` and a Rust library built for size, and
+left out 48 frozen Python modules. [ctf-flash.md](ctf-flash.md) has the measured
+steps and the savings of what could still go, such as stock PPP, the stock mDNS
+responder and IPv6. The reserve did not change.
 
 ## Radio estimate
 
-This comes from a throwaway local link, not from object sizes alone. The link
+This is CTF11's estimate for the image before its reductions. With the size
+build the radio parts take 21,408 bytes, and the image with them stays 138,688
+bytes above the reserve ([ctf-flash.md](ctf-flash.md#result)).
+
+It comes from a throwaway local link, not from object sizes alone. The link
 added these parts to the image, with calls to the lifecycle's boot, poll, quiesce
 and VM reset so the linker keeps them:
 
@@ -346,8 +333,9 @@ no test shows it.
 | Evidence | Where | What it shows |
 | --- | --- | --- |
 | Host | `netnative-http-transport-tests` | 442 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, tiny segments and windows, a late MSS option, clients that are away for a moment, a full heap, unfinished handshakes, each deadline and one over the wrap of the clock, reused lwIP memory, the time to the last byte, client limits, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 15 more checks run with lwIP's heap at the badge's 8,000 bytes. 47 planted faults are caught. |
-| Image audit | `tufty2350-ctf` | Identity, flash layout, linked and absent symbols, frozen modules, the pinned figures and the reserve verdict. It rejects the networking candidate and the full image in this image's place, and a map with 1 KiB more HTTP SRAM. |
-| Local measurement | Not in CI | The reductions and the radio estimate above. |
+| Image audit | `tufty2350-ctf` | Identity, flash layout, linked and absent symbols, frozen modules, the pinned figures and the computed reserve verdict. It rejects a left-out frozen module that is back, the networking candidate and the full image in this image's place, and a map with 1 KiB more HTTP SRAM. |
+| Rust build | `netnative-ctf-rust-tests` | The crate's 707 tests and the C host tests of the supervisor, with this image's patch and size settings. |
+| Local measurement | Not in CI | The radio estimate above and the options in [ctf-flash.md](ctf-flash.md#further-options). |
 
 The host tests simulate the second core by the core number the transport reads
 and by running the other side inside the wait. They do not run two cores at
@@ -432,8 +420,9 @@ HTTP over the access point:
     the others as they are.
 15. Move the transport and its patches from `experiment/netnative` into
     `firmware/` when the image is no longer an experiment.
-16. Settle the flash reserve, then update `CTF_PINS`, `CTF_RESERVE_VERDICT` and the
-    list of absent symbols in the audit.
+16. Update `CTF_PINS` and the list of absent symbols in the audit. The image must
+    stay above the reserve, or `CTF_SHORT` states the shortfall
+    ([rule](ctf-flash.md#rule)).
 
 On a badge: measure the mailbox wait and the poll interval of the radio
 dispatch [7], then run H02.
