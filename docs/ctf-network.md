@@ -10,12 +10,12 @@ Nothing here was measured on a badge.
 
 ## Answer
 
-- **Flash: it does not fit yet.** The image leaves 272,868 bytes free. The
-  reserve is 327,680 bytes (320 KiB), so it is 54,812 bytes short.
-- **Two build changes would bring the HTTP image above the reserve,** by 13,028
-  bytes. With the radio parts of CTF12 linked as well, the same build is 10,088
+- **Flash: it does not fit yet.** The image leaves 272,580 bytes free. The
+  reserve is 327,680 bytes (320 KiB), so it is 55,100 bytes short.
+- **Two build changes would bring the HTTP image above the reserve,** by 12,740
+  bytes. With the radio parts of CTF12 linked as well, the same build is 10,376
   bytes short again. See [reductions](#possible-reductions).
-- **SRAM: 173,764 bytes are not taken by static data,** 47,480 fewer than in the
+- **SRAM: 173,716 bytes are not taken by static data,** 47,528 fewer than in the
   networking candidate. The linker calls this range the GC heap. On a badge with
   PSRAM the Python heap is in PSRAM instead and this range is only the fallback,
   so apps do not lose these bytes. The runtime heap has not been measured.
@@ -31,16 +31,16 @@ pins each value in `CTF_PINS`. A different value fails the check.
 
 | Figure | `tufty2350-ctf` | `tufty2350-netnative` | Difference |
 | --- | --- | --- | --- |
-| Firmware use | 1,824,284 B | 1,760,220 B | +64,064 B |
-| Free in the 2 MiB partition | 272,868 B | 336,932 B | -64,064 B |
-| Distance to the 327,680 B reserve | -54,812 B | +9,252 B | -64,064 B |
-| Static SRAM | 338,232 B | 290,752 B | +47,480 B |
-| SRAM GC heap range (linker symbols) | 173,764 B | 221,244 B | -47,480 B |
+| Firmware use | 1,824,572 B | 1,760,220 B | +64,352 B |
+| Free in the 2 MiB partition | 272,580 B | 336,932 B | -64,352 B |
+| Distance to the 327,680 B reserve | -55,100 B | +9,252 B | -64,352 B |
+| Static SRAM | 338,280 B | 290,752 B | +47,528 B |
+| SRAM GC heap range (linker symbols) | 173,716 B | 221,244 B | -47,528 B |
 | HTTP server static SRAM | 43,848 B | 0 | +43,848 B |
-| HTTP transport static SRAM | 3,616 B | 0 | +3,616 B |
+| HTTP transport static SRAM | 3,664 B | 0 | +3,664 B |
 
 UF2 SHA-256:
-`7c910e1a5b63f2f278135c2479382b78d1f3a258773ec8613c9adf2c4604b3e8`.
+`935eece92576ec14318564acc11529d445e557adeaecc3e216fdf2f83a755a65`.
 
 The image names itself `Pimoroni Tufty 2350 (ZenibaOS CTF)`, version
 `bw-1.29.0-gc-zenibaos-ctf`, and its files are `zenibaos-ctf.*`. The V1
@@ -57,7 +57,7 @@ Flash, from the link maps of the two images, by object file:
 | Load image of the Rust session table (`.data`) | 22,264 |
 | `znet_http_server.c` | 9,435 |
 | `tcp_listen.c` | 1,716 |
-| `znet_http_lwip.c`, the transport | 2,026 |
+| `znet_http_lwip.c`, the transport | 2,314 |
 | `tcp_rx.c`, names, argument tables and the rest | about 730 |
 
 The parts do not add up exactly to the image difference because of alignment.
@@ -68,7 +68,7 @@ into `.data`, so flash holds a copy of it.
 
 SRAM: the Rust session table takes 22,264 bytes and `znet_http_server.c` takes
 21,584, mostly the per-peer read, body and send buffers. The transport takes
-3,616.
+3,664.
 
 ### Largest parts of the whole image
 
@@ -89,13 +89,13 @@ image. The rows after them are object sizes from the map, not links.
 
 | Change | Free | Distance to the reserve |
 | --- | --- | --- |
-| This image | 272,868 B | -54,812 B |
-| Session table that starts as zeros (`.bss`) | 294,032 B | -33,648 B |
-| Rust library built with `opt-level = "s"` instead of 3 | 319,160 B | -8,520 B |
-| Both | 340,708 B | +13,028 B |
-| Both, with the radio parts below | 317,592 B | -10,088 B |
+| This image | 272,580 B | -55,100 B |
+| Session table that starts as zeros (`.bss`) | 293,744 B | -33,936 B |
+| Rust library built with `opt-level = "s"` instead of 3 | 318,872 B | -8,808 B |
+| Both | 340,420 B | +12,740 B |
+| Both, with the radio parts below | 317,304 B | -10,376 B |
 
-`opt-level = "z"` was worse than `"s"`: 315,788 bytes free.
+`opt-level = "z"` was worse than `"s"`: 315,500 bytes free.
 
 - The `.bss` change is a small edit in `firmware/src/net`: store the empty
   states as zero. It changes no behavior.
@@ -121,13 +121,13 @@ and VM reset so the linker keeps them:
 
 | Throwaway build | Firmware use | Added flash | Added static SRAM |
 | --- | --- | --- | --- |
-| Radio parts | 1,848,756 B | 24,472 B | 1,828 B |
-| Radio parts and the WLAN aliases (`znet_wlan.c`) | 1,854,932 B | 30,648 B | 2,008 B |
+| Radio parts | 1,849,044 B | 24,472 B | 1,828 B |
+| Radio parts and the WLAN aliases (`znet_wlan.c`) | 1,855,220 B | 30,648 B | 2,008 B |
 
 By object, the radio parts are 9,256 bytes of Rust, about 11,300 of
 `znet_radio*.c`, 948 of `ap.c`, 422 more in the DHCP server and about 2,700 of
 names, argument tables and hooks. With them the unreduced image would leave
-248,396 bytes free, 79,284 short of the reserve, and 171,936 bytes of SRAM
+248,108 bytes free, 79,572 short of the reserve, and 171,888 bytes of SRAM
 outside static data.
 
 The estimate covers the code as it stands today. The open items for CTF12 will
@@ -171,80 +171,139 @@ What an app and its author must know:
 - The whole badge has five TCP connections (`MEMP_NUM_TCP_PCB`). HTTP clients,
   two HTTPS transfers and closing connections share them. When none is free, a
   new client gets no answer. Its TCP repeats the attempt after a few seconds,
-  and that succeeds once a connection was freed. The connection of a client
-  that stopped reading is freed at the [deadlines](#deadlines-of-a-connection)
-  below.
+  and that succeeds once a connection was freed. A connection that a client
+  holds without using it is freed at the
+  [deadlines](#deadlines-of-a-connection) below.
 - Each client moves at most 512 bytes each way per service step. The shell runs a
   step about every 5 ms when it is not busy, so about 100 KB/s is an upper bound
   and drawing lowers it.
-- Closing a request with unread body bytes resets the connection. Read the body
-  before replying. This also affects an early error reply, such as a 413 while
-  the client still sends the body: the reply goes out and a reset follows. A
-  browser may then show a connection error instead of the reply. CTF14 must
-  check the size in the page before it sends, and must not count on the 413
-  being seen.
-- A reply that the app stops writing halfway keeps its client's place until the
-  app closes the request or its instance stops.
+- Read the body before replying. After a reply the transport discards what the
+  client still sends until the client has the whole reply, then it closes. More
+  bytes after that are answered with a reset. This affects an early error reply,
+  such as a 413 in the middle of a long body: a browser may show a connection
+  error instead of the reply. CTF14 must check the size in the page before it
+  sends, and must not count on the 413 being seen. A request closed without a
+  reply and with unread bytes is reset at once.
+- A request that the app neither answers nor closes, or a reply that it stops
+  writing halfway, keeps its client's place until the app closes the request or
+  its instance stops.
+- The end of a reply is sent at once. On the simulated link the last byte of
+  700 bytes arrives after 30 ms and that of 7,400 bytes after 95 ms, with a client
+  that delays its acknowledgments by 250 ms. Kept connections have the same
+  times.
 
 ### Deadlines of a connection
 
-lwIP alone never gives up on a client that stops reading but still answers.
-Such a client could hold one of the five connections for ever, also after the
-reply was finished, the server closed or the app stopped. The transport
-therefore keeps a closed connection in its own table until lwIP is rid of it and
-resets it at a deadline. The constants are in `znet_http_lwip.h`.
+Every connection has a clock in each state in which the client could keep it
+waiting. The first three rows are the session rules in
+`firmware/src/net/http/session.rs`. The others are the transport's, since lwIP
+alone lets a client that still answers hold a connection for ever.
+
+| State | What ends it |
+| --- | --- |
+| Handshake not finished | 10 s, whatever the client sends |
+| Request head | 5 s from its start |
+| Request body | 15 s without a byte, 60 s for the whole request |
+| Waiting for the app's reply | The app. Nothing here notices that the client left |
+| Reply bytes on their way, or lwIP has no memory for the first one | 10 s without progress |
+| The app pauses in its reply, nothing is on its way | The app |
+| Kept connection between requests | 15 s, and eight requests at most |
+| Closed, sent bytes not acknowledged | 10 s without progress, 20 s in all |
+| Closed, waiting for the client's end | 10 s, and 20 s in all since the close |
+
+A connection that both sides closed can stay in lwIP for two more minutes, but
+gives its memory to the next one that needs it. A link change or a service stop
+resets all of them at once.
+
+The constants are in `znet_http_lwip.h`.
 
 | Constant | Value | Meaning and reason |
 | --- | --- | --- |
-| `ZNHL_STALL_MS` | 10 s | Longest time without progress. It applies while the app still writes, while sent bytes wait for their acknowledgment after the close, and while the client owes the end of the connection. Before lwIP knows a client's round trip, it repeats a lost segment after 3 s and again after 9 s, so 10 s allows two losses in a row. |
-| `ZNHL_PROGRESS` | 800 bytes | What counts as progress: one full segment newly acknowledged, or everything acknowledged. A client that takes one byte at a time makes none. The slowest client that is served takes 80 bytes a second. |
-| `ZNHL_CLOSE_MS` | 20 s | Longest time from the close to the end of the connection, whatever the client does. At most 1,600 bytes are on their way at the close, so a client that takes a little over 80 bytes a second still gets all of them. |
-| `ZNHL_SEND_MAX` | 1,600 bytes | Most bytes on their way to one client. See [below](#memory-for-sending). |
+| `ZNHL_STALL_MS` | 10 s | Longest time without progress. Before lwIP knows a client's round trip, it repeats a lost segment after 3 s and again after 9 s, so 10 s allows two losses in a row. |
+| `ZNHL_PROGRESS` | 800 bytes | Newly acknowledged bytes that count as progress. If fewer were on their way at the last progress, those are enough. A client that takes one byte at a time makes none while the app keeps writing. |
+| `ZNHL_CLOSE_MS` | 20 s | Longest time from the close to the end of the connection. At most 1,600 bytes are on their way at the close, so a client that takes a little over 80 bytes a second still gets all of them. |
+| `ZNHL_SEND_MAX` | 1,600 bytes | Most bytes on their way to one client. See [below](#shared-memory). |
+| `ZNHL_QUEUE_MAX` | 8 | Buffers in lwIP's send queue from which on a client has to wait. |
+| `ZNHL_SEGMENT_MIN` | 536 bytes | A client is refused when lwIP would cut its data into smaller segments: its MSS is lower, or its window never reached twice this value. 536 is what IPv4 assumes for a client that names no MSS. |
 
-- When the app still writes to a stalled client, the send fails and the
-  request ends as for a client that reset the connection.
-- When the link changes or the service stops, connections that are still closing
-  are reset at once.
-- Six places hold clients and closing connections. When all six are in use, the
-  next client waits for one of them, so for 20 s at most if they are closing.
-- While a reply is written, nothing limits its total time. A client that keeps
-  taking 80 bytes a second holds its place for as long as the reply lasts.
-  Keep replies small.
+What one client can reach, from the host test. It never closes its side:
 
-### Memory for sending
+| Client | Holds a connection for |
+| --- | --- |
+| Sends nothing | 15.0 s |
+| Sends a head byte a second | 5.0 s |
+| Sends rubbish instead of a request | 10.3 s |
+| Sends a body byte a second | 60.0 s |
+| Stops halfway through its body | 20.5 s |
+| Leaves a kept connection idle | 20.4 s |
+| Reads nothing of a finished reply | 10.9 s |
+| Reads 800 bytes of a finished reply every 9 s | 20.9 s |
+| Reads 800 bytes of a 30,000-byte reply every 9 s | 272.1 s |
+
+The body that stops halfway and the idle connection end earlier than the sum of
+their deadlines, because lwIP itself drops a closed connection 20 s after the
+client's last byte.
+
+- **These limits hold for a connection, not for a client.** A laptop that
+  connects again at once can keep all five connections of the badge busy.
+  Nothing in this image prevents that.
+- While a reply is written, only its progress is checked. A client that takes 80
+  bytes a second holds its place for as long as the reply lasts, so keep replies
+  small. If the app keeps connections, one client can do this for eight requests
+  in a row, with 15 s before and 60 s for each. That is ten minutes plus the
+  replies.
+- **A healthy client can be cut too.** If other connections keep lwIP's heap full
+  for 10 s, a client that is waiting for its first bytes looks the same as one
+  that refuses them.
+- When the app writes to a client that was cut, its request ends as for a client
+  that reset the connection.
+- The transport has six places for clients and closing connections, but the
+  badge has only five TCP connections. So lwIP is always the first to run out,
+  and the next client gets no answer until one is free.
+
+### Shared memory
 
 All sends on the badge take their memory from one lwIP heap of 8,000 bytes
 (`MEM_SIZE`): HTTP replies, HTTPS requests, DNS, DHCP and TCP
-acknowledgments. Received data has its own pool. lwIP would let one
-connection queue 6,400 bytes. The transport limits an HTTP client to 1,600, two
-full segments. The other images and the HTTPS transfers keep their limits.
+acknowledgments. They also share 32 segments. lwIP would let one connection
+queue 6,400 bytes, or all 32 segments. The limits above stop that for HTTP
+clients. The other images and the HTTPS transfers keep lwIP's.
 
 The host test measures this with the heap at 8,000 bytes. Its headers are
 larger than the badge's, so the badge has slightly more left:
 
-| Clients that stopped reading | Heap left with the limit | Without it (6,400) |
+| Clients that stopped reading | Heap left | Without the two send limits |
 | --- | --- | --- |
 | None | 7,424 B | 7,424 B |
-| One | 5,760 B | 768 B |
+| One | 5,760 B | 384 B |
 | Two | 3,840 B | not reached |
-| Three | 1,152 B | not reached |
+| Three | 2,048 B | not reached |
+| Four | 256 B | not reached |
 
-- Without the limit, one stalled client took nearly the whole heap, and the next
+- Without the limits, one stalled client took nearly the whole heap, and the next
   client got no answer. An HTTPS transfer sends from the same heap and would have
   had to wait too.
-- With it, the next client is answered beside one stalled client. A 30,000-byte
-  reply on the simulated link takes 315 ms with either limit, because the
-  512 bytes per step are the tighter one.
-- Three stalled clients still leave little, and a fourth can use up the rest.
-  Then every connection waits, HTTPS included, until the first deadline frees
-  memory after 10 s. The transport cannot prevent that. Only a larger heap
-  can, see item 14 [below](#work-left-for-ctf12).
+- With them, the next client is answered beside one stalled client. A
+  30,000-byte reply on the simulated link takes 315 ms with either limit, because
+  the 512 bytes per step are the tighter one.
+- Four stalled clients use up the heap. Then every connection waits, HTTPS
+  included, until the first deadline frees memory after 10 s. The transport
+  cannot prevent that. Only a larger heap can, see item 14
+  [below](#work-left-for-ctf12).
+
+**Received data is not limited well enough.** It waits in a pool of 16 buffers
+(`PBUF_POOL_SIZE`), while the network service lets its connections keep 24. A
+client that sends many small segments after its request can fill the pool while
+the app works on the reply. The badge then receives nothing, acknowledgments
+included, until that connection is closed. The transport discards what a closed
+connection received, so it ends there. This follows from the two numbers. The
+simulated link does not use the pool, so no test shows it.
 
 ## Evidence
 
 | Evidence | Where | What it shows |
 | --- | --- | --- |
-| Host | `netnative-http-transport-tests` | 188 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, each deadline, client limits, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 14 more checks run with lwIP's heap at the badge's 8,000 bytes. 25 planted faults are caught. |
+| Host | `netnative-http-transport-tests` | 284 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, tiny segments and windows, a full heap, unfinished handshakes, each deadline and one over the wrap of the clock, reused lwIP memory, the time to the last byte, client limits, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 14 more checks run with lwIP's heap at the badge's 8,000 bytes. 38 planted faults are caught. |
 | Image audit | `tufty2350-ctf` | Identity, flash layout, linked and absent symbols, frozen modules, the pinned figures and the reserve verdict. It rejects the networking candidate and the full image in this image's place, and a map with 1 KiB more HTTP SRAM. |
 | Local measurement | Not in CI | The reductions and the radio estimate above. |
 
@@ -320,11 +379,13 @@ HTTP over the access point:
     stop, Sleep, USB entry and soft reset. The listener half exists and is host
     tested for instance stop, service shutdown and VM reset.
 14. Decide the TCP connection and memory budget. Two players and a visitor with
-    ordinary browsers can want more than five connections, and three clients that
-    stopped reading nearly fill the 8,000-byte lwIP heap. Both cost SRAM. A
-    `MEM_SIZE` of 16,000 in this image alone would take 8,000 bytes more and
-    hold four stalled clients at the 2,688 bytes that the third one took in
-    the test.
+    ordinary browsers can want more than five connections, and four clients that
+    stopped reading fill the 8,000-byte lwIP heap. The receive pool has 16
+    buffers against the 24 that the service allows, and one client can fill it.
+    `firmware/src/net/admission.rs` names what was enough for its full model in
+    host tests: 10 connections, 48 receive buffers, 64 segments and a heap of
+    16,000 bytes. All of it costs SRAM, and changing it in this image alone keeps
+    the others as they are.
 15. Move the transport and its patches from `experiment/netnative` into
     `firmware/` when the image is no longer an experiment.
 16. Settle the flash reserve, then update `CTF_PINS`, `CTF_RESERVE_VERDICT` and the

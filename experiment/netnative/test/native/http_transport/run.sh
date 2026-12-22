@@ -165,25 +165,52 @@ mutant unbound $t 's|^    znht_bind(&transport, NULL);$|    znht_bind(T.running 
   'no address yet: http_listen raises EIO'
 mutant unstepped $s 's|^    znhl_step(now);$||' \
   'the server closes after its reply'
-mutant leakedconn $t '/^static void close_turn/,/^}/s|^            c->phase = FREE;$||' \
+mutant leakedconn $t '/^static void turn/,/^}/s|^            c->phase = FREE;$||' \
   'another client is answered meanwhile'
 mutant sendblock $t '/^static int32_t t_send/,/^}/s|ZNHT_T_WOULD_BLOCK|ZNHT_T_IO|' \
   'all 30,000 bytes arrive once the client reads'
 mutant endoffile $t '/^static int32_t t_recv/,/^}/s|return (int32_t)n;|return n > 0 ? (int32_t)n : ZNHT_T_WOULD_BLOCK;|' \
   'half a request and a FIN get a 400 at once'
 # The deadlines of a connection.
-mutant sendforever $t '/^static int32_t t_send/,/^}/s|stalled(c)|false|' \
+mutant sendforever $t '/^static void turn/,/^}/s|if (stalled(c))|if (false)|' \
   'a send to a stalled client fails'
-mutant drainforever $t '/^static void close_turn/,/^}/s/late || stalled(c)/late/' \
+mutant drainforever $t '/^static void turn/,/^}/s/late || stalled(c)/late/' \
   'a finished reply gives its connection up'
-mutant endforever $t '/^static void close_turn/,/^}/s/late || since(c->mark_ms, ZNHL_STALL_MS)/late/' \
+mutant endforever $t '/^static void turn/,/^}/s/late || since(c->mark_ms, ZNHL_STALL_MS)/late/' \
   'a client that never closes'
 mutant nolimit $t 's|bool late = .*;$|bool late = false;|' \
   'no close takes longer than 20 s'
 mutant anybyte $h 's|^#define ZNHL_PROGRESS .*$|#define ZNHL_PROGRESS 1u|' \
   'a live client that takes a byte a second'
-mutant greedy $h 's|^#define ZNHL_SEND_MAX .*$|#define ZNHL_SEND_MAX 6400u|' \
+mutant greedy $h 's|^#define ZNHL_SEND_MAX .*$|#define ZNHL_SEND_MAX 6400u|;s|^#define ZNHL_QUEUE_MAX .*$|#define ZNHL_QUEUE_MAX 32u|' \
   'another client is answered beside a stalled one' heap
+mutant refusedforever $t 's/(c->tx.in_flight > 0 || c->refused)/c->tx.in_flight > 0/' \
+  'a tiny MSS ends at the deadline, the client gone'
+mutant refusedanew $t 's|if (first && !(nothing && c->refused))|if (first)|' \
+  'a tiny MSS ends at the deadline, the client gone'
+mutant slowapp $t 's/^    if (c->tx.acked - c->mark_acked >= c->goal) {$/    if (c->tx.in_flight == 0 || c->tx.acked - c->mark_acked >= ZNHL_PROGRESS) {/' \
+  '5 bytes every 100 ms reach a healthy client for 20 s'
+mutant endunmarked $t '/^static void turn/,/^}/s|^                mark(c);$||' \
+  'and the client has time to close its side'
+mutant halfopen $t 's/^        for (uint32_t i = 0; p->state == SYN_RCVD/        for (uint32_t i = 9; p->state == SYN_RCVD/' \
+  'each ends at the deadline'
+mutant clockwrap $t 's|return (uint32_t)(mp_hal_ticks_ms() - start) >= ms;|return (uint32_t)mp_hal_ticks_ms() >= (uint32_t)(start + ms);|' \
+  'a client that reads nothing gets one window'
+mutant wrongpcb $t 's|return p->callback_arg == c .*;$|return p;|' \
+  'a deadline of an ended connection spares the next clients'
+# What a connection takes from the others.
+mutant anymss $t 's|< ZNHL_SEGMENT_MIN)|< 1u)|' \
+  'MSS 1, window 0: the client is refused'
+mutant anywindow $t 's|LWIP_MIN(pcb->mss, pcb->snd_wnd_max / 2)|pcb->mss|' \
+  'MSS 0, window 2: the client is refused'
+mutant anyqueue $h 's|^#define ZNHL_QUEUE_MAX .*$|#define ZNHL_QUEUE_MAX 32u|' \
+  'small writes take at most eight pbufs'
+mutant overroom $t 's|uint32_t room = .*;$|uint32_t room = len;|' \
+  'at most 1,600 bytes are on their way to a client'
+mutant hoard $t 's|if (c->tx.accepted > 0) {|if (c->tx.accepted == 0) {|' \
+  'a closed connection keeps no received data'
+mutant nagle $t 's|^            tcp_nagle_disable(pcb);$||' \
+  'the end of a reply does not wait for a delayed ACK'
 mutant linkleft $t '/^void znhl_interface/,/^}/s|^            cut(&T.conns\[i\]);$||' \
   'all three end with the link'
 # The same loop in znhl_stop() has no mutant: the service leaves the network

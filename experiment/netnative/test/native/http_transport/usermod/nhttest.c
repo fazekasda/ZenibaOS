@@ -11,6 +11,7 @@
 #include "py/obj.h"
 #include "py/runtime.h"
 
+#include "lwip/inet_chksum.h"
 #include "lwip/mem.h"
 #include "lwip/memp.h"
 #include "lwip/priv/tcp_priv.h"
@@ -30,6 +31,8 @@ typedef struct {
     bool connected, fin, hold, deaf;
     err_t err;
     uint32_t in_len, owed;
+    int mss, window; // what the wire makes of its announcements, 0 as they are
+    int behind;      // and how many bytes its acknowledgments lack
     uint8_t in[IN_MAX];
 } peer_t;
 
@@ -90,6 +93,20 @@ static mp_obj_t t_core(mp_obj_t n, mp_obj_t f) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(t_core_obj, t_core);
 
+// The smallest segment the transport accepts. 536 as in the image; the test
+// lowers it to reach the deadline behind it.
+static uint32_t segment_min = 536;
+
+uint32_t nht_floor(void) {
+    return segment_min;
+}
+
+static mp_obj_t t_floor(mp_obj_t n) {
+    segment_min = (uint32_t)mp_obj_get_int(n);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_floor_obj, t_floor);
+
 // ---- clients ----------------------------------------------------------------
 
 static peer_t *peer(mp_obj_t i_in) {
@@ -123,8 +140,10 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) 
 
 static void on_err(void *arg, err_t err) {
     peer_t *c = arg;
-    c->pcb = NULL;
-    c->err = err;
+    if (c != NULL) { // NULL after a fault of the transport took the PCB over
+        c->pcb = NULL;
+        c->err = err;
+    }
 }
 
 static err_t on_connected(void *arg, struct tcp_pcb *pcb, err_t err) {
@@ -146,6 +165,121 @@ static void drop(peer_t *c, bool abort) {
     }
 }
 
+// ---- the wire between the clients and the server ----------------------------
+
+static netif_output_fn wire_output;
+
+static void checksum(struct pbuf *p, struct tcp_hdr *h, const ip4_addr_t *src, const ip4_addr_t *dst) {
+    h->chksum = 0;
+    pbuf_remove_header(p, IP_HLEN);
+    h->chksum = ip_chksum_pseudo(p, IP_PROTO_TCP, p->tot_len, (const ip_addr_t *)src, (const ip_addr_t *)dst);
+    pbuf_add_header(p, IP_HLEN);
+}
+
+// Makes a client announce another MSS (-1 for none) or a smaller window.
+static void reshape(struct pbuf *p, struct tcp_hdr *h, const peer_t *c) {
+    struct ip_hdr *ip = p->payload;
+    if (c->window != 0 && lwip_ntohs(h->wnd) > c->window) {
+        h->wnd = lwip_htons((u16_t)c->window);
+    }
+    h->ackno = lwip_htonl(lwip_ntohl(h->ackno) - (u32_t)c->behind);
+    uint8_t *opt = (uint8_t *)(h + 1);
+    if (c->mss != 0 && (TCPH_FLAGS(h) & TCP_SYN) != 0 && opt[0] == 2 && opt[1] == 4) {
+        if (c->mss < 0) {
+            memset(opt, 1, 4);
+        } else {
+            opt[2] = (uint8_t)(c->mss >> 8);
+            opt[3] = (uint8_t)c->mss;
+        }
+    }
+    ip4_addr_t src, dst;
+    ip4_addr_copy(src, ip->src);
+    ip4_addr_copy(dst, ip->dest);
+    checksum(p, h, &src, &dst);
+}
+
+// Loses every segment to and from a deaf client.
+static err_t output_filter(struct netif *nif, struct pbuf *p, const ip4_addr_t *dst) {
+    if (p->len >= IP_HLEN + TCP_HLEN && IPH_PROTO((struct ip_hdr *)p->payload) == IP_PROTO_TCP) {
+        struct tcp_hdr *h = (struct tcp_hdr *)((uint8_t *)p->payload + IP_HLEN);
+        u16_t from = lwip_ntohs(h->src), to = lwip_ntohs(h->dest);
+        for (uint32_t i = 0; i < PEERS; ++i) {
+            struct tcp_pcb *pcb = peers[i].pcb;
+            if (pcb == NULL || (pcb->local_port != from && pcb->local_port != to)) {
+                continue;
+            }
+            if (peers[i].deaf) {
+                return ERR_OK;
+            }
+            if (pcb->local_port == from && (peers[i].mss | peers[i].window | peers[i].behind) != 0) {
+                reshape(p, h, &peers[i]);
+            }
+        }
+    }
+    return wire_output(nif, p, dst);
+}
+
+static struct netif *filtered(void) {
+    struct netif *nif = &cyw43_state.netif[CYW43_ITF_STA];
+    if (nif->output != output_filter) {
+        wire_output = nif->output;
+        nif->output = output_filter;
+    }
+    return nif;
+}
+
+// What the next clients announce: their MSS and their largest window.
+static int next_mss, next_window;
+
+static mp_obj_t t_shape(mp_obj_t mss, mp_obj_t window) {
+    next_mss = (int)mp_obj_get_int(mss);
+    next_window = (int)mp_obj_get_int(window);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(t_shape_obj, t_shape);
+
+// A client on a slow link: its acknowledgments always lack the last n bytes.
+static mp_obj_t t_behind(mp_obj_t i, mp_obj_t n) {
+    peer(i)->behind = (int)mp_obj_get_int(n);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(t_behind_obj, t_behind);
+
+// raw(source port, port, flags, sequence, acknowledgment): one segment from
+// 10.0.0.77, a host that never answers.
+static mp_obj_t t_raw(size_t n_args, const mp_obj_t *args) {
+    (void)n_args;
+    CYW43_THREAD_ENTER
+    struct netif *nif = filtered();
+    struct pbuf *p = pbuf_alloc(PBUF_RAW, IP_HLEN + TCP_HLEN, PBUF_RAM);
+    if (p != NULL) {
+        memset(p->payload, 0, p->len);
+        struct ip_hdr *ip = p->payload;
+        struct tcp_hdr *h = (struct tcp_hdr *)(ip + 1);
+        ip4_addr_t src, dst = *netif_ip4_addr(nif);
+        IP4_ADDR(&src, 10, 0, 0, 77);
+        IPH_VHL_SET(ip, 4, IP_HLEN / 4);
+        IPH_LEN_SET(ip, lwip_htons(p->tot_len));
+        IPH_TTL_SET(ip, 64);
+        IPH_PROTO_SET(ip, IP_PROTO_TCP);
+        ip4_addr_copy(ip->src, src);
+        ip4_addr_copy(ip->dest, dst);
+        IPH_CHKSUM_SET(ip, inet_chksum(ip, IP_HLEN));
+        h->src = lwip_htons((u16_t)mp_obj_get_int(args[0]));
+        h->dest = lwip_htons((u16_t)mp_obj_get_int(args[1]));
+        h->seqno = lwip_htonl((u32_t)mp_obj_get_int(args[3]));
+        h->ackno = lwip_htonl((u32_t)mp_obj_get_int(args[4]));
+        TCPH_HDRLEN_FLAGS_SET(h, TCP_HLEN / 4, (u16_t)mp_obj_get_int(args[2]));
+        h->wnd = lwip_htons(6400);
+        checksum(p, h, &src, &dst);
+        wire_output(nif, p, &dst);
+        pbuf_free(p);
+    }
+    CYW43_THREAD_EXIT
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(t_raw_obj, 5, 5, t_raw);
+
 // connect(peer, port, hold): the netif's own address, so the wire returns it.
 static mp_obj_t t_connect(mp_obj_t i, mp_obj_t port, mp_obj_t hold) {
     peer_t *c = peer(i);
@@ -153,6 +287,9 @@ static mp_obj_t t_connect(mp_obj_t i, mp_obj_t port, mp_obj_t hold) {
     drop(c, true);
     memset(c, 0, sizeof *c);
     c->hold = mp_obj_is_true(hold);
+    c->mss = next_mss;
+    c->window = next_window;
+    (void)filtered();
     err_t err = ERR_MEM;
     c->pcb = tcp_new_ip_type(IPADDR_TYPE_V4);
     if (c->pcb != NULL) {
@@ -217,30 +354,9 @@ static mp_obj_t t_trickle(mp_obj_t i, mp_obj_t n_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(t_trickle_obj, t_trickle);
 
-// The wire loses every segment to and from a deaf client.
-static netif_output_fn wire_output;
-
-static err_t output_filter(struct netif *nif, struct pbuf *p, const ip4_addr_t *dst) {
-    uint8_t h[24];
-    if (pbuf_copy_partial(p, h, sizeof h, 0) == sizeof h && h[9] == 6) {
-        u16_t a = (u16_t)(h[20] << 8 | h[21]), b = (u16_t)(h[22] << 8 | h[23]);
-        for (uint32_t i = 0; i < PEERS; ++i) {
-            struct tcp_pcb *pcb = peers[i].pcb;
-            if (peers[i].deaf && pcb != NULL && (pcb->local_port == a || pcb->local_port == b)) {
-                return ERR_OK;
-            }
-        }
-    }
-    return wire_output(nif, p, dst);
-}
-
 static mp_obj_t t_deaf(mp_obj_t i) {
-    struct netif *nif = &cyw43_state.netif[CYW43_ITF_STA];
     CYW43_THREAD_ENTER
-    if (nif->output != output_filter) {
-        wire_output = nif->output;
-        nif->output = output_filter;
-    }
+    (void)filtered();
     peer(i)->deaf = true;
     CYW43_THREAD_EXIT
     return mp_const_none;
@@ -364,16 +480,55 @@ static mp_obj_t t_heap_left(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_heap_left_obj, t_heap_left);
 
+// Fills lwIP's heap but for 16 holes of 256 bytes, which small frames fit and a
+// full send does not, or gives all back.
+static mp_obj_t t_hog(mp_obj_t on) {
+    static void *blocks[1024];
+    CYW43_THREAD_ENTER
+    for (uint32_t i = 0; i < 1024; ++i) {
+        if (mp_obj_is_true(on)) {
+            blocks[i] = mem_malloc(256);
+        } else if (blocks[i] != NULL) {
+            mem_free(blocks[i]);
+            blocks[i] = NULL;
+        }
+    }
+    for (uint32_t i = 0; i < 32 && blocks[i] != NULL; i += 2) {
+        mem_free(blocks[i]);
+        blocks[i] = NULL;
+    }
+    CYW43_THREAD_EXIT
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_hog_obj, t_hog);
+
+// (most bytes, most pbufs) that one connection of the server queues.
+static mp_obj_t t_queued(void) {
+    uint32_t bytes = 0, pbufs = 0;
+    CYW43_THREAD_ENTER
+    for (struct tcp_pcb *p = tcp_active_pcbs; p != NULL; p = p->next) {
+        if (p->local_port >= 8080 && p->local_port < 8090) {
+            bytes = LWIP_MAX(bytes, (uint32_t)TCP_SND_BUF - tcp_sndbuf(p));
+            pbufs = LWIP_MAX(pbufs, tcp_sndqueuelen(p));
+        }
+    }
+    CYW43_THREAD_EXIT
+    mp_obj_t items[2] = {MP_OBJ_NEW_SMALL_INT(bytes), MP_OBJ_NEW_SMALL_INT(pbufs)};
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_queued_obj, t_queued);
+
 static mp_obj_t t_transport(void) {
     znhl_stats_t s = znhl_stats();
-    mp_obj_t items[10] = {
+    mp_obj_t items[12] = {
         mp_obj_new_int_from_uint(s.opened), mp_obj_new_int_from_uint(s.refused),
         mp_obj_new_int_from_uint(s.remote), mp_obj_new_int_from_uint(s.withdrawn),
         mp_obj_new_int_from_uint(s.expired), mp_obj_new_int_from_uint(s.ended),
         mp_obj_new_int_from_uint(s.accepted), mp_obj_new_int_from_uint(s.full),
         mp_obj_new_int_from_uint(s.stalled), mp_obj_new_int_from_uint(s.cut),
+        mp_obj_new_int_from_uint(s.small), mp_obj_new_int_from_uint(s.half_open),
     };
-    return mp_obj_new_tuple(10, items);
+    return mp_obj_new_tuple(12, items);
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_transport_obj, t_transport);
 
@@ -394,6 +549,12 @@ static const mp_rom_map_elem_t globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__nhttest)},
     {MP_ROM_QSTR(MP_QSTR_core), MP_ROM_PTR(&t_core_obj)},
     {MP_ROM_QSTR(MP_QSTR_on_collect), MP_ROM_PTR(&t_on_collect_obj)},
+    {MP_ROM_QSTR(MP_QSTR_floor), MP_ROM_PTR(&t_floor_obj)},
+    {MP_ROM_QSTR(MP_QSTR_shape), MP_ROM_PTR(&t_shape_obj)},
+    {MP_ROM_QSTR(MP_QSTR_behind), MP_ROM_PTR(&t_behind_obj)},
+    {MP_ROM_QSTR(MP_QSTR_raw), MP_ROM_PTR(&t_raw_obj)},
+    {MP_ROM_QSTR(MP_QSTR_hog), MP_ROM_PTR(&t_hog_obj)},
+    {MP_ROM_QSTR(MP_QSTR_queued), MP_ROM_PTR(&t_queued_obj)},
     {MP_ROM_QSTR(MP_QSTR_trickle), MP_ROM_PTR(&t_trickle_obj)},
     {MP_ROM_QSTR(MP_QSTR_deaf), MP_ROM_PTR(&t_deaf_obj)},
     {MP_ROM_QSTR(MP_QSTR_server_pcbs), MP_ROM_PTR(&t_server_pcbs_obj)},

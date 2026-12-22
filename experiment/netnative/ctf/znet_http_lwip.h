@@ -47,24 +47,37 @@
 // names its entry does nothing or returns ZNHT_T_IO.
 //
 // Close. close() frees the token at once and the transport keeps the place.
-// It first waits until the peer acknowledged the bytes already sent, then
-// closes: a FIN, or a reset when the peer sent bytes that nobody read. It
-// watches the connection until the peer closed its side too. lwIP alone would
-// wait for ever: a peer that answers window probes resets lwIP's count of
-// them, and FIN_WAIT_1 has no time limit. Two deadlines end that with a reset:
+// It first waits until the peer acknowledged the bytes already sent and
+// discards what the peer still sends. Then it closes with a FIN, which lwIP
+// follows with a reset when more bytes arrive. It watches the connection until
+// the peer closed its side too. A connection that got no byte and whose peer
+// sent some that nobody read is reset at once.
+//
+// Deadlines. lwIP alone would wait for ever: a peer that answers window probes
+// resets lwIP's count of them, and FIN_WAIT_1 has no time limit. Two deadlines
+// end a connection with a reset:
 //
 //   ZNHL_STALL_MS  without progress. Progress is ZNHL_PROGRESS newly
-//                  acknowledged bytes, or everything acknowledged. Any other
-//                  segment is none, and neither is one byte at a time. After
-//                  the FIN it is the time the peer has for its own FIN. While
-//                  the binding still sends, send() fails after the same time.
+//                  acknowledged bytes, or fewer if those were all bytes on
+//                  their way at the last progress. Any other segment is none,
+//                  and neither is one byte at a time. The clock runs while
+//                  bytes are on their way, and while lwIP refuses the first
+//                  byte for lack of memory. After the FIN it is the time the
+//                  peer has for its own FIN. A half-open connection has the
+//                  same time for its handshake.
 //   ZNHL_CLOSE_MS  after close(), whatever the peer does.
 //
+// While neither bytes are on their way nor a close is, the deadlines of the
+// session (firmware/src/net/http/session.rs) or the app end the connection.
 // An interface change and the service's stop reset what is left at once.
 //
-// Send limit. A connection has at most ZNHL_SEND_MAX unacknowledged bytes.
-// lwIP would take 6,400, nearly all of the heap that every connection of the
-// badge shares.
+// Shared memory. A connection has at most ZNHL_SEND_MAX unacknowledged bytes
+// in at most ZNHL_QUEUE_MAX pbufs plus those of one send. lwIP would take
+// 6,400 bytes, nearly all of the heap that every connection of the badge
+// shares, or all 32 segments. A peer that makes lwIP cut segments below
+// ZNHL_SEGMENT_MIN is reset when it is accepted. Nagle's algorithm is off: the
+// binding already collects small writes, and the end of a reply must not wait
+// for a delayed ACK.
 
 #ifndef ZENIBA_ZNET_HTTP_LWIP_H
 #define ZENIBA_ZNET_HTTP_LWIP_H
@@ -89,8 +102,15 @@
 // One full segment (TCP_MSS). A reader that takes less in ZNHL_STALL_MS is
 // slower than 80 bytes a second.
 #define ZNHL_PROGRESS 800u
-// Two full segments, so a peer that acknowledges every second one keeps going.
+// Three sends of the binding and a rest, so a peer that acknowledges every
+// second segment keeps going.
 #define ZNHL_SEND_MAX 1600u
+#define ZNHL_QUEUE_MAX 8u
+// The MSS of an IPv4 peer that names none, so no conforming peer has less.
+// lwIP also cuts segments to half the largest window the peer ever announced.
+#ifndef ZNHL_SEGMENT_MIN
+#define ZNHL_SEGMENT_MIN 536u
+#endif
 
 #ifndef ZNHL_WAIT_MS
 #define ZNHL_WAIT_MS 200u
@@ -113,8 +133,10 @@ typedef struct {
     uint32_t ended;     // listeners ended by an interface change
     uint32_t accepted;  // connections given to the binding
     uint32_t full;      // accepts put off because every connection was in use
-    uint32_t stalled;   // sends failed for a peer without progress
+    uint32_t stalled;   // connections reset for no progress before their close
     uint32_t cut;       // closed connections reset at a deadline
+    uint32_t small;     // connections refused for ZNHL_SEGMENT_MIN
+    uint32_t half_open; // handshakes reset at their deadline
 } znhl_stats_t;
 
 // All of these run on core 0.

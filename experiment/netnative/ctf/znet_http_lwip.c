@@ -44,6 +44,7 @@ _Static_assert(ZNHL_RX_FIRST + ZNHL_CONNS <= ZN_TCP_RX_INDICES, "streams fit the
 
 typedef struct {
     uint32_t token; // 0 when free
+    uint16_t port;
     zn_identity_t id;
 } listener_t;
 
@@ -59,10 +60,12 @@ enum {
 typedef struct {
     uint32_t token; // the binding's name for it while LIVE, else 0
     uint8_t phase;
+    bool refused; // lwIP took no byte at the last send, with none on its way
     zn_identity_t id;
     zn_tcp_tx_t tx;
     uint32_t mark_ms;    // the last progress
     uint32_t mark_acked; // tx.acked then
+    uint32_t goal;       // what tx.acked must grow by for the next one
     uint32_t close_ms;   // when the binding closed it
     struct tcp_pcb *pcb; // ENDING only; compared, never followed unseen
 } conn_t;
@@ -126,6 +129,7 @@ static void signal_none(void *ctx, uint16_t index, uint32_t generation, uint32_t
 static void mark(conn_t *c) {
     c->mark_ms = mp_hal_ticks_ms();
     c->mark_acked = c->tx.acked;
+    c->goal = LWIP_MIN(c->tx.in_flight, ZNHL_PROGRESS);
 }
 
 static bool since(uint32_t start, uint32_t ms) {
@@ -133,7 +137,40 @@ static bool since(uint32_t start, uint32_t ms) {
 }
 
 static bool stalled(const conn_t *c) {
-    return c->tx.in_flight > 0 && since(c->mark_ms, ZNHL_STALL_MS);
+    return (c->tx.in_flight > 0 || c->refused) && since(c->mark_ms, ZNHL_STALL_MS);
+}
+
+// lwIP restarts its own limit of a half-open connection with every segment of
+// the peer. Its poll timer goes on, so that one ends it.
+static err_t half_open_late(void *arg, struct tcp_pcb *pcb) {
+    (void)arg;
+    if (pcb->state != SYN_RCVD) {
+        return ERR_OK; // queued; the stream installs its own poll
+    }
+    T.stats.half_open++;
+    tcp_abort(pcb);
+    return ERR_ABRT;
+}
+
+static void watch_half_open(void) {
+    for (struct tcp_pcb *p = tcp_active_pcbs; p != NULL; p = p->next) {
+        for (uint32_t i = 0; p->state == SYN_RCVD && p->poll == NULL && i < ZNHL_LISTENERS; ++i) {
+            if (T.listeners[i].token != 0 && T.listeners[i].port == p->local_port) {
+                tcp_poll(p, half_open_late, ZNHL_STALL_MS / TCP_SLOW_INTERVAL);
+            }
+        }
+    }
+}
+
+// Nobody reads a closed connection. Its pbufs go back to the pool that all
+// connections share, and the window stays open.
+static void discard(const conn_t *c) {
+    uint8_t buf[128];
+    size_t n;
+    do {
+        n = 0;
+        (void)zn_tcp_rx_read(T.port.rx, &c->id, buf, sizeof buf, &n);
+    } while (n > 0);
 }
 
 // The PCB of an ENDING place while lwIP still has it on the active list. In
@@ -162,10 +199,20 @@ static void cut(conn_t *c) {
     c->phase = FREE;
 }
 
-// One turn of a place that the binding closed.
-static void close_turn(conn_t *c) {
+// One turn of a place: its deadlines, and the close once the binding is done
+// with it.
+static void turn(conn_t *c) {
     bool late = since(c->close_ms, ZNHL_CLOSE_MS);
-    if (c->phase == DRAINING) {
+    if (c->phase == LIVE) {
+        if (stalled(c)) {
+            T.stats.stalled++;
+            cut(c); // the binding learns it from its next call
+        }
+    } else if (c->phase == DRAINING) {
+        // Without a reply, unread bytes make lwIP reset the connection at once.
+        if (c->tx.accepted > 0) {
+            discard(c);
+        }
         struct tcp_pcb *pcb = zn_tcp_rx_pcb(T.port.rx, &c->id);
         if (pcb != NULL && c->tx.in_flight > 0) {
             if (late || stalled(c)) {
@@ -179,7 +226,9 @@ static void close_turn(conn_t *c) {
         (void)zn_tcp_close_stream(T.port.close, T.port.rx, &c->id, mp_hal_ticks_ms(), REFUSED_CLOSE_MS);
         c->phase = FREE;
         if (pcb == NULL || T.port.close->closed == closed) {
-            return; // a refused close is the close table's
+            // A refused close is the close table's. lwIP 2.2.1 refuses none:
+            // it keeps a FIN that it has no memory for and says ERR_OK.
+            return;
         }
         for (struct tcp_pcb *p = tcp_active_pcbs; p != NULL; p = p->next) {
             if (p == pcb) {
@@ -217,6 +266,7 @@ static int32_t open_here(uint16_t port, uint32_t *out) {
             CYW43_THREAD_EXIT
             if (st == ZN_STATUS_OK) {
                 l->token = new_token(i);
+                l->port = port;
                 *out = l->token;
                 T.stats.opened++;
                 return 0;
@@ -261,7 +311,19 @@ static int32_t t_accept(void *ctx, uint32_t token, uint32_t *out) {
     // Under the same lock as the adoption: a sent or poll callback of the
     // stream finds its record ready.
     zn_tcp_tx_init(&c->tx);
+    c->refused = false;
     zn_status_t st = zn_tcp_listen_accept(&T.listen, &l->id, T.port.rx, &c->id);
+    struct tcp_pcb *pcb = st == ZN_STATUS_OK ? zn_tcp_rx_pcb(T.port.rx, &c->id) : NULL;
+    if (pcb != NULL) {
+        // tcp_write() cuts segments of this size.
+        if (LWIP_MIN(pcb->mss, pcb->snd_wnd_max / 2) < ZNHL_SEGMENT_MIN) {
+            T.stats.small++;
+            (void)zn_tcp_close_abort(T.port.close, T.port.rx, &c->id);
+            st = ZN_STATUS_WOULD_BLOCK; // the next one gets its turn in the next step
+        } else {
+            tcp_nagle_disable(pcb);
+        }
+    }
     CYW43_THREAD_EXIT
     if (st == ZN_STATUS_WOULD_BLOCK) {
         return 1;
@@ -303,18 +365,19 @@ static int32_t t_send(void *ctx, uint32_t token, const void *buf, uint32_t len) 
     // NULL once the stream was lost or ended; the write then says CLOSED.
     struct tcp_pcb *pcb = zn_tcp_rx_pcb(T.port.rx, &c->id);
     zn_status_t st;
-    if (pcb != NULL && stalled(c)) {
-        T.stats.stalled++;
-        st = ZN_STATUS_IO;
-    } else if (pcb != NULL && c->tx.in_flight >= ZNHL_SEND_MAX) {
+    if (pcb != NULL && (c->tx.in_flight >= ZNHL_SEND_MAX || tcp_sndqueuelen(pcb) >= ZNHL_QUEUE_MAX)) {
         st = ZN_STATUS_WOULD_BLOCK;
     } else {
         bool first = c->tx.in_flight == 0;
         uint32_t room = ZNHL_SEND_MAX - c->tx.in_flight;
         st = zn_tcp_tx_write(&c->tx, pcb, buf, len < room ? len : room, &n);
-        if (first) {
+        // A refused write leaves nothing that a peer could acknowledge. The
+        // clock then runs from the first refusal, not from the last.
+        bool nothing = first && st == ZN_STATUS_WOULD_BLOCK;
+        if (first && !(nothing && c->refused)) {
             mark(c);
         }
+        c->refused = nothing;
     }
     CYW43_THREAD_EXIT
     if (st == ZN_STATUS_OK) {
@@ -333,7 +396,7 @@ static void t_close(void *ctx, uint32_t token) {
     CYW43_THREAD_ENTER
     c->phase = DRAINING;
     c->close_ms = mp_hal_ticks_ms();
-    close_turn(c);
+    turn(c);
     CYW43_THREAD_EXIT
 }
 
@@ -470,8 +533,9 @@ void znhl_step(uint32_t now) {
     }
     CYW43_THREAD_ENTER
     for (uint32_t i = 0; i < ZNHL_CONNS; ++i) {
-        close_turn(&T.conns[i]);
+        turn(&T.conns[i]);
     }
+    watch_half_open();
     CYW43_THREAD_EXIT
     znht_step(now);
     // After the step, which ran the listener closes: a port the guest closed
@@ -486,7 +550,7 @@ uint32_t znhl_tx_sent(uint16_t index, struct tcp_pcb *pcb, uint16_t len) {
     }
     conn_t *c = &T.conns[i];
     uint32_t wake = zn_tcp_tx_sent(&c->tx, pcb, len);
-    if (c->tx.in_flight == 0 || c->tx.acked - c->mark_acked >= ZNHL_PROGRESS) {
+    if (c->tx.acked - c->mark_acked >= c->goal) {
         mark(c);
     }
     return wake;
