@@ -60,7 +60,9 @@ Each side writes the number last. The other side looks at the number first and a
 
 Core 0 looks for the next number and not for the lowest one. The worker may fill two pairs while the hook scans them, and the hook could then see only the newer. At most one event is ever waiting for room in the event queue, and no request runs until it is posted. A result taken before its event therefore does not lose the event.
 
-`controls()` compares with one field that core 0 keeps. It cannot ask `_zeniba.occupant()`, because the supervisor may only be called on core 0. The field is cleared by the `notice` hook, which runs for every instance that ends, also inside a launch, where the shell runs no `step` hook.
+`controls()` compares with one field that core 0 keeps. It cannot ask `_zeniba.occupant()`, because the supervisor may only be called on core 0. The field is cleared by the `notice` hook, which runs for every instance that ends, also inside a launch, where the shell runs no `step` hook. When Controls ends other than by a launch, the shell first opens the launcher, which scans the packages and draws, and only then runs the hook, so for that time the old ticket is still accepted although the slot is empty; the worst case is an admin request that the ended Controls really sent.
+
+The heap can run out at any point, also when an award is already on flash. From the moment a request counts as run, its result is `EIO` until the work has returned, and nothing allocates between that return and the published result. The event counts as due until the supervisor has taken it. So every request gets a result and its event, and a log line that finds no memory is left out.
 
 ### When the worker stops
 
@@ -95,7 +97,7 @@ After a cut before sector 6 or 7 only `settings.new` is there, and it is complet
 
 "No promise" is what any FAT write in V1 has. What the next boot showed in these runs:
 
-- **Folder sector:** the volume mounted, but the folder `ctf` had lost its files, `worker.py` included. V1 offers no recovery in this case, because the volume itself is readable. The app is gone from the launcher until the wearer copies it over USB again. This differs from the Wi-Fi file, which is in the root folder, where the same cut makes the volume `corrupt`.
+- **Folder sector:** the volume mounted, but the folder `ctf` had lost its files, `worker.py` included. V1 offers no recovery in this case, because the volume itself is readable. The launcher still lists `ctf`, with the status invalid and the reason "no main.py or app.json", and starts neither part until the wearer copies the package over USB again. This differs from the Wi-Fi file, which is in the root folder, where the same cut makes the volume `corrupt`.
 - **Allocation sector:** the volume mounted and the package's files were readable. The table is shared by all files, so this does not show that nothing else was hurt.
 
 The scores were intact after every cut.
@@ -131,12 +133,12 @@ Core 0 does nothing else during a request, so the foreground and the buttons wai
 
 | | V1 candidate | CTF badge | Change |
 | --- | --- | --- | --- |
-| Firmware use | 1,681,376 B | 1,687,940 B | +6,564 B |
-| Growth over U01 | +88,660 B | +95,224 B | limit 98,304 B |
-| Free in the partition | 415,776 B | 409,212 B | minimum 393,216 B |
+| Firmware use | 1,681,376 B | 1,688,004 B | +6,628 B |
+| Growth over U01 | +88,660 B | +95,288 B | limit 98,304 B |
+| Free in the partition | 415,776 B | 409,148 B | minimum 393,216 B |
 | Static SRAM | 232,472 B | 232,472 B | 0 |
 
-The [size budget](size-budget.md) leaves 3,080 B of growth. The mailbox of CTF06 will probably not fit and needs a decision about the limit for this image.
+The [size budget](size-budget.md) leaves 3,016 B of growth. The mailbox of CTF06 will probably not fit and needs a decision about the limit for this image.
 
 The audit `tufty2350-ctf-badge` checks these limits, the S02 layout, that no function was added or changed in size, that the module is the only new one, and that the V1 candidate's UF2 is still the one in the [V1 qualification](v1-qualification.md#current-build).
 
@@ -146,10 +148,10 @@ The audit `tufty2350-ctf-badge` checks these limits, the S02 layout, that no fun
 
 | Fixture | Shows |
 | --- | --- |
-| [`store.py`](../experiment/ctf/test/store.py) | Every call with good, malformed, stale, oversized, unreadable and missing input, full tables, full volumes, unavailable volumes, damaged records, reboots, the queue and a stop before and after a request ran. Real FAT and littlefs drivers on the fake flash. |
+| [`store.py`](../experiment/ctf/test/store.py) | Every call with good, malformed, stale, oversized, unreadable and missing input, full tables, full volumes, unavailable volumes, damaged records, writes that are lost, short or damaged without an error, reboots, the queue, memory that runs out during and after the work, and a stop before and after a request ran. Real FAT and littlefs drivers on the fake flash. |
 | [`cuts.py`](../experiment/ctf/test/cuts.py) | Power cuts and refused operations at every write of a save, an award and a reset |
-| [`handover.py`](../experiment/ctf/test/handover.py) | The real shell with every V1 extension and real packages in both slots: who gets what, the ticket, a full event queue, a stop, `quiesce()`, USB disk mode and a worker that fails |
-| [`threads.py`](../experiment/ctf/test/threads.py) | The queue alone. At every single access to one of its fields by one side, the work of the other side is run: 5,580 interleavings with one switch each. Then up to 3,000 requests between two real threads on a MicroPython port without a global lock. |
+| [`handover.py`](../experiment/ctf/test/handover.py) | The real shell with every V1 extension and real packages in both slots: who gets what, the ticket over the end of either part, a full event queue, a stop, `quiesce()`, USB disk mode and a worker that fails |
+| [`threads.py`](../experiment/ctf/test/threads.py) | The queue alone. At every single access to one of its fields by one side, the work of the other side is run: 5,835 interleavings with one switch each. Then up to 3,000 requests between two real threads on a MicroPython port without a global lock. |
 
 `threads.py` tests the logic of the queue and not the badge's memory system. The threads run on the build host's processor, whose memory order is stricter than the Arm architecture requires.
 

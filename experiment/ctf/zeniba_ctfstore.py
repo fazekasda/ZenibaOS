@@ -354,12 +354,12 @@ class Store:
     _ask, only core 0 writes _ans, and each writes a request's number last:
 
       _ask  [number asked, number taken, function, arguments]
-      _ans  [number done, value, error]
+      _ans  [number done, value, error: None, an errno or a ValueError]
 
     A pair is free while asked == taken, waits for core 0 while asked !=
     done, and holds a result from then until the worker takes it. Core 0
     also keeps _ran, the number it ran last, and _due, the number whose
-    event a full queue refused, or 0."""
+    event is not posted yet, or 0."""
 
     EV_STORE = EV_STORE
 
@@ -386,6 +386,10 @@ class Store:
                 if a[0] != n:
                     raise OSError(EAGAIN)
                 value, error = a[1], a[2]
+                if type(error) is int:
+                    # Made before the pair is free: without memory for it
+                    # the worker can call again.
+                    error = OSError(error)
                 q[2] = q[3] = None
                 q[1] = n  # last: the pair is free from here on
                 if error is not None:
@@ -445,16 +449,12 @@ _hand = [[0, 0, None], [0, 0, None]]  # per slot: [generation handed, generation
 _ticket = [None]  # the live foreground's, written on core 0 and read by the worker
 
 
-def _run(sh, fn, args):
-    """(value, error)."""
+def _log(sh, text, a, b):
+    """A log line is not worth a request: without memory there is none."""
     try:
-        return fn(*args), None
-    except ValueError as e:
-        return None, e
-    except Exception as e:  # noqa: BLE001 - the worker gets it, the shell goes on
-        sh.log("ctfstore: %s: %r" % (fn.__name__, e))
-        code = e.errno if isinstance(e, OSError) else EIO
-        return None, OSError(code if code in (EINVAL, ESTALE, ENOSPC, ENODEV) else EIO)
+        sh.log(text % (a, b))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def serve(sh, gen, store):
@@ -463,20 +463,42 @@ def serve(sh, gen, store):
     add two requests during the scan, of which it would see the second
     only. Nothing runs while an event is still due, so none is lost. A
     request is done from start to end in this step: the rest of one could
-    meet the load of the next worker on core 1."""
-    if store._due and sh.z.post(WORKER, gen, EV_STORE, store._due) == FULL:
-        return
-    store._due = 0
+    meet the load of the next worker on core 1.
+
+    Memory may run out at any allocation, also after the work is done. From
+    the moment a request counts as run, nothing between the work and its
+    published result allocates, and the result is EIO until it is known to
+    be something else. The event is due before it is posted."""
+    if store._due:
+        if sh.z.post(WORKER, gen, EV_STORE, store._due) == FULL:
+            return
+        store._due = 0
     n = store._ran + 1
     for q, a in zip(store._ask, store._ans):
         if q[1] == a[0]:
             a[1] = a[2] = None  # taken: let go of it
         if q[0] == n:
+            fn, failed = q[2], None
+            a[1], a[2] = None, EIO
             store._ran = n
-            a[1], a[2] = _run(sh, q[2], q[3])
-            a[0] = n  # last: the worker may take the result from here on
-            if sh.z.post(WORKER, gen, EV_STORE, n) == FULL:
-                store._due = n  # again on the next step
+            try:
+                a[1] = fn(*q[3])
+                a[2] = None
+            except ValueError as e:
+                a[2] = e
+            except OSError as e:
+                failed = e
+                if e.errno in (EINVAL, ESTALE, ENOSPC, ENODEV):
+                    a[2] = e.errno
+            except Exception as e:  # noqa: BLE001 - the worker gets EIO, the shell goes on
+                failed = e
+            finally:
+                a[0] = n  # last: the worker may take the result from here on
+                store._due = n
+            if sh.z.post(WORKER, gen, EV_STORE, n) != FULL:
+                store._due = 0
+            if failed is not None:
+                _log(sh, "ctfstore: %s: %r", fn.__name__, failed)
             return
 
 
@@ -517,7 +539,7 @@ def step(sh):
                 st[2] = Store()
             mods[GUEST[slot]] = st[2]
             st[0] = gen
-            sh.log("ctfstore: %s handed to slot %d generation %d" % (GUEST[slot], slot, gen))
+            _log(sh, "ctfstore: %s handed to generation %d", GUEST[slot], gen)
         if st[1] != gen:
             if sh.z.post(slot, gen, EV_STORE, 0) == FULL:
                 continue  # again on the next step

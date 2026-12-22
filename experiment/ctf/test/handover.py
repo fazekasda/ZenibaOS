@@ -131,6 +131,15 @@ open_app(sh, "CTF Controls")
 t2 = given(FG).ticket()
 check(t2 != t and st.controls(t2) is True and st.controls(t) is False, "a new instance gets a new ticket, the old one stays dead")
 check(z.occupant(WK) and given(WK) is st, "the worker keeps its store meanwhile")
+check(sh.stop_slot(WK, z.occupant(WK)) and select(sh, "CTF Controls") is not None, "the worker stops")
+if sh.mode == "app":
+    press(sh, HOME)
+check(select(sh, "CTF Controls"), "listed")
+press(sh, shellkit.B)
+run(sh, 100)
+st = given(WK)
+check(st is not None and given(FG).ticket() == t2 and st.controls(t2) is True,
+      "the ticket outlives a worker: the next one accepts it")
 check(sh.stop_slot(FG, z.occupant(FG)) and st.controls(t2) is False, "a stop ends the ticket")
 h.down()
 
@@ -212,14 +221,13 @@ check(select(sh, "USB disk mode"), "listed")
 st.save_settings(b'{"version": 2}', "none")
 st.award("s1", RULES, "bob", "lease")
 st.reset_season("s1")
-real_run, ran = sys.modules["zeniba_ctfstore"]._run, []
-sys.modules["zeniba_ctfstore"]._run = lambda *a: ran.append(a) or real_run(*a)
+ran = st._ran
 try:
     press(sh, A)
     check(False, "disk mode did not reset")
 except SystemExit:
     pass
-check(not ran and zdc._sim_log()[3] == 1, "disk mode is entered with the waiting requests dropped")
+check(st._ran == ran and zdc._sim_log()[3] == 1, "disk mode is entered with the waiting requests dropped")
 h.down()
 sh = shell()
 run(sh, 100)

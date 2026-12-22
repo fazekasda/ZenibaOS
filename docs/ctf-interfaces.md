@@ -220,7 +220,7 @@ Replacing a flash sector is an erase and then a program. What a power cut leaves
 | Inside the replacement of a sector with file data | The old document. Only `settings.new` is ever written, and `settings.json` is still there. |
 | Inside the replacement of a directory or allocation sector, also after its erase and before its program | No promise. The public volume may be damaged, as by any FAT write in V1. |
 
-In the last case the boot offers V1's recovery if it finds the volume corrupt, and the wearer copies the package and the settings over USB again. If the volume still mounts, a missing or broken file is reported as `invalid` and no game starts. The scores and messages are on the other volume and are not affected.
+In the last case the boot offers V1's recovery if it finds the volume corrupt, and the wearer copies the package and the settings over USB again. If the volume still mounts and the package itself is intact, a missing or broken settings file is reported as `invalid` and no game starts. A cut in the directory sector of the folder `ctf` can take `worker.py` with it on a volume that still mounts. The launcher then marks the package as invalid, V1 offers no recovery for it, and the wearer copies the package over USB again. The scores and messages are on the other volume and are not affected.
 
 `sub` is a submission ID of 16 hex digits that the page draws for each message, unrelated to any game session. The mailbox stores it with the message and remembers the last 16 after their messages are deleted. A known ID is answered before the limits are checked, so a visitor who repeats a delivered message hears that it was delivered, even when the mailbox is full or paused by then.
 

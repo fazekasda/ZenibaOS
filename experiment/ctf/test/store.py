@@ -8,6 +8,7 @@
 #
 # Prints "store: ok".
 import json
+import micropython
 import os
 
 from ctfkit import (ADA, EAGAIN, EBUSY, EINVAL, EIO, ENODEV, ENOSPC, ESTALE, EV_STORE, JSON, NEW, ONE, RULES, TWO, WWW,
@@ -267,6 +268,87 @@ for k in range(i):
         pass
 check(b("award", "s1", RULES, "bob", "lease") is True, "with space again the award succeeds")
 
+case("a little space on the private volume")
+b = Bed()
+b("award", "s1", RULES, "ada", "lease")
+i = 0
+while os.statvfs("/")[3] > 7:
+    with open("/fill%d" % i, "wb") as f:
+        i += 1
+        f.write(b"z" * 4096)
+r, w = writes(lambda: b("award", "s1", RULES, "bob", "lease"))
+check(err(r) == ENOSPC and w == (0, 0) and players(b) == [ADA],
+      "fewer free blocks than an award may need is ENOSPC (%d, %r)" % (os.statvfs("/")[3], r))
+
+case("writes that go wrong without an error")
+real_write, fault = rp2.Flash.writeblocks, None
+
+
+def writeblocks(flash, block, buf, *offset):
+    if fault is None or not fault(buf):
+        return real_write(flash, block, buf, *offset)
+
+
+rp2.Flash.writeblocks = writeblocks  # before the boot: a mount keeps the method
+b = Bed()
+tok = b("save_settings", ONE, "none")
+lost = []
+
+
+def fault(buf):
+    """The write with the document never reaches flash."""
+    if bytes(buf[:len(TWO)]) == TWO:
+        lost.append(1)
+        return True
+
+
+r = b("save_settings", TWO, tok)
+fault = None
+check(lost == [1] and err(r) == EIO and b("settings") == (ONE, tok),
+      "a lost write of settings.new is EIO, with settings.json untouched (%r)" % (r,))
+
+
+def fault(buf):
+    """The write that ends the rename also damages the document. It is the
+    folder's sector with the real name only."""
+    names = [bytes(buf[i:i + 11]) for i in range(0, len(buf), 32)]
+    if b"SETTIN~1JSO" in names and b"SETTINGSNEW" not in names:
+        rp2.FLASH[bytes(rp2.FLASH).find(TWO)] ^= 1
+
+
+r = b("save_settings", TWO, tok)
+fault = None
+check(err(r) == EIO and b("settings")[0] not in (ONE, TWO), "a settings.json that reads back wrong is EIO (%r)" % (r,))
+
+
+class Short:
+    """A file that takes one byte less than it is given."""
+
+    def __init__(self, path, mode):
+        self.f = open(path, mode)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+    def read(self, n):
+        return self.f.read(n)
+
+    def flush(self):
+        self.f.flush()
+
+    def write(self, data):
+        return self.f.write(data[:-1])
+
+
+b("award", "s1", RULES, "ada", "lease")
+b.cs.open = Short
+r = b("award", "s1", RULES, "bob", "lease")
+del b.cs.open
+check(err(r) == EIO and players(b) == [ADA], "a short write is EIO, with the record intact (%r)" % (r,))
+
 case("damaged score records")
 b = Bed()
 b("award", "s1", RULES, "ada", "lease")
@@ -283,6 +365,8 @@ for what, data in (
         ("empty", b""), ("cut", good[:-1]), ("one bit", good.replace(b"ada", b"adb")),
         ("not JSON", signed(b"{")), ("an object", signed(b"{}")), ("version 2", signed(good[8:].replace(b"[1,", b"[2,", 1))),
         ("no player", signed(b'[1,[["lease",10]],[]]')), ("an unknown award", signed(b'[1,[["lease",10]],[["ada",2]]]')),
+        ("a nickname with a line break", signed(b'[1,[["lease",10]],[["a\\nb",1]]]')),
+        ("a nickname of 17 characters", signed(b'[1,[["lease",10]],[["' + b"x" * 17 + b'",1]]]')),
         ("a player twice", signed(b'[1,[["lease",10]],[["ada",1],["ADA",1]]]')), ("too large", good + b" " * 4096)):
     with open(path, "wb") as f:
         f.write(data)
@@ -364,6 +448,105 @@ real = b.cs.season
 b.cs._score_file = None
 r = b("season", "q")
 check(err(r) == EIO and b("settings")[0] is None, "an unexpected exception is EIO for the worker, and the hook goes on")
+
+case("no memory")
+
+
+def boom(*args):
+    raise MemoryError
+
+
+def raised(fn, *args):
+    """The exception's type, or None. Allocates nothing before it returns."""
+    try:
+        fn(*args)
+    except BaseException as e:  # noqa: BLE001
+        return type(e)
+
+
+b = Bed()
+sv, hook = b.sh.z, b.sh.hooks["step"]
+real = b.cs.award
+
+
+def locked(*args):
+    r = real(*args)
+    micropython.heap_lock()
+    return r
+
+
+def locked_boom(*args):
+    real(*args)
+    micropython.heap_lock()
+    raise MemoryError
+
+
+for what, fn, want in (("ends", locked, True), ("fails", locked_boom, EIO)):
+    b.cs.award = fn
+    n = b.st.award("mem", RULES, what, "lease")
+    del sv.posts[:]
+    sv.posts = tuple(sv.posts)  # the stand-in's post() needs memory too
+    raised(hook)
+    micropython.heap_unlock()
+    b.cs.award = real
+    sv.posts = []
+    b.sh.step()
+    b.sh.step()
+    try:
+        r = b.st.result(n)
+    except OSError as e:
+        r = e.errno
+    check(r == want and sv.posts == [(1, 7, EV_STORE, n)] and what in [p[0] for p in players(b, "mem")],
+          "no memory from the moment the work %s: a result and one event (%r, %r)" % (what, r, sv.posts))
+for what, exc in (("no memory", MemoryError), ("an interrupt", KeyboardInterrupt)):
+    def stop(*args):
+        real(*args)
+        raise exc
+
+    b.cs.award, b.sh.log = stop, boom
+    n = b.st.award("mem", RULES, what, "lease")
+    del sv.posts[:]
+    raised(hook)
+    b.cs.award = real
+    b.sh.step()
+    check(error(b.st.result, n) == EIO and sv.posts == [(1, 7, EV_STORE, n)],
+          "%s after the work, and none for the log: EIO and one event (%r)" % (what, sv.posts))
+n = b.st.award("mem", [["lease", 1]], "ada", "lease")
+post, sv.post = sv.post, boom
+del sv.posts[:]
+raised(hook)
+raised(hook)
+sv.post = post
+b.sh.step()
+b.sh.step()
+check(sv.posts == [(1, 7, EV_STORE, n)] and raised(b.st.result, n) is ValueError,
+      "post() without memory: the event stays due (%r)" % (sv.posts,))
+real, b.cs.season = b.cs.season, boom
+n = b.st.season("mem")
+b.cs.season = real
+b.sh.step()
+b.cs.OSError = boom
+first = raised(b.st.result, n)
+del b.cs.OSError
+check(first is MemoryError and error(b.st.result, n) == EIO, "result() without memory for the error can be called again")
+
+
+class Full:
+    """The worker's modules, with no memory for one more."""
+
+    __setitem__ = boom
+
+
+b.sh.procs[1], sv.gen, sv.mods = Proc(8, "ctf"), 8, Full()
+del sv.posts[:]
+first = raised(hook)
+sv.mods, sv.post = {}, boom
+second = raised(hook)
+sv.post = post
+for _ in range(3):
+    b.sh.step()
+check(first is second is MemoryError and len(sv.mods) == 1 and sv.posts == [(1, 8, EV_STORE, 0)],
+      "the hand-over is made again if memory ran out in it or in its post, and told once (%r)" % (sv.posts,))
 
 case("a worker that is starting")
 b = Bed()

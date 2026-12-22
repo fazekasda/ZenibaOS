@@ -229,7 +229,8 @@ if failures:
 # runtime does. So nothing is collected from here on, and the worker asks
 # for no more once half of the heap is used or ASK_MS have passed. How far it
 # gets depends on the host, a busy one manages 15 requests a second: the
-# count is printed and only a small one is needed.
+# only a small number is needed, and it is printed only if the test fails, so
+# that the log is the same for every build.
 gc.collect()
 gc.disable()
 ROUNDS, LEAST, ASK_MS = 3000, 20, 20000
@@ -289,8 +290,8 @@ while not state["done"] and time.ticks_diff(end, time.ticks_ms()) > 0:
         time.sleep_us(50)
 check(state["done"] and not state["bad"], "two threads: every request got its own result (%r)" % (state["bad"][:3],))
 check(ran == ["r%d" % i for i in range(state["got"])] and state["got"] >= LEAST, "two threads: each ran once, in order")
-print("two threads: %d requests" % state["got"])
 if failures:
+    print("two threads: %d requests" % state["got"])
     print("%d checks failed" % len(failures))
     sys.exit(1)
 print("threads: ok")
