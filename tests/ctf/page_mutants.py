@@ -65,6 +65,14 @@ MUTANTS = (
     ("browsers fill in old choices", [(PAGE, 'name: name, autocomplete: "off"', "name: name")], "test_going_back_shows_the_state_of_the_round"),
     ("browsers fill in the old time", [(PAGE, 'id: "time", autocomplete: "off"', 'id: "time"')],
      "test_going_back_shows_the_state_of_the_round"),
+    ("filled in choices are not noticed", [(PAGE, 'node.addEventListener("input", act)', 'node.addEventListener("change", act)')],
+     "test_choices_that_a_browser_fills_in"),
+    ("a filled in parcel is not noticed",
+     [(PAGE, 'node.addEventListener("input", act)', 'node.addEventListener(name === "parcel" ? "change" : "input", act)')],
+     "test_choices_that_a_browser_fills_in"),
+    ("practice leaves no way back", [(PAGE, "history.pushState(", "history.replaceState(")], "test_practice_rounds"),
+    ("a double tap reaches the result", [(PAGE, "        rest();\n        result.heading", "        result.heading")],
+     "test_a_double_tap_stays_out_of_the_new_view"),
     ("a double tap reaches the new round", [(STYLE, ".rest { pointer-events: none; }\n", "")],
      "test_a_double_tap_stays_out_of_the_new_view"),
     ("a new view never answers", [(PAGE, 'view.className = ""; }, 500', 'view.className = ""; }, 5000')],
@@ -82,7 +90,14 @@ MUTANTS = (
      "test_lease_cards_can_be_taken_back"),
     ("no card shows a MAC", [(PAGE, "(card.mac || card.ip)", '(card.ip || "")')], "test_lease_by_touch"),
     ("the other phone is not named", [(PAGE, "facts.other.name + \"'s phone joins too.", "\"Another phone joins too.")], "test_lease_by_touch"),
-    ("the TTL is missing", [(PAGE, '", TTL " + facts.ttl + " min"', '""')], "test_cache_by_touch"),
+    ("the TTL is missing", [(PAGE, '" with TTL " + facts.ttl + " min"', '""')], "test_cache_by_touch"),
+    ("a rule is missing", [(PAGE, '          el("li", {}, "It keeps an answer until its age is the TTL, to the minute, and does not ask before."),\n', "")],
+     "test_cache_by_touch"),
+    ("a rule is false", [(PAGE, "A change counts from its minute.", "A change counts one minute later.")], "test_cache_by_touch"),
+    ("a paragraph tells the answer",
+     [(PAGE, "    play.append.apply(play, round.nodes);\n",
+       '    play.append.apply(play, round.nodes);\n    play.append(el("p", {}, Rounds.solve(id, Rounds.make(id, seed)).join(" ")));\n')],
+     "test_route_by_touch"),
     ("events lie out of order", [(PAGE, "    events.sort(function (a, b) { return a.at - b.at; });\n", "")], "test_cache_by_touch"),
     ("prefixes and ranges are not displayed", [(STYLE, ".route .data { display: block; }", ".route .data { display: none; }")],
      "test_route_by_touch"),
@@ -128,10 +143,22 @@ MUTANTS = (
     ("a locked button looks like any other", [(STYLE, "button.plain:disabled { border: 2px dashed var(--line);", "button.plain:disabled {")],
      "test_result"),
     ("the other parcels are locked away", [(PAGE, "locks: choices,", "locks: choices.concat(tabs),")], "test_result"),
+    ("the slider is locked away", [(PAGE, "locks: locks,", "locks: locks.concat(slider),")], "test_result"),
+    ("the event buttons are dead after a right answer",
+     [(PAGE, "        check.hidden = true;\n",
+       '        check.hidden = true;\n        if (id === "cache") play.addEventListener("click", function (e) { e.stopPropagation(); }, true);\n')],
+     "test_result"),
+    ("the next parcel is dead after a right answer",
+     [(PAGE, "        check.hidden = true;\n",
+       '        check.hidden = true;\n        if (id === "route") play.addEventListener("click", function (e) { e.stopPropagation(); }, true);\n')],
+     "test_result"),
+    ("the code stands from right to left", [(STYLE, "\n.code { ", "\n.code { flex-direction: row-reverse; ")], "test_result"),
     ("the code is not displayed", [(STYLE, "\n.code { ", "\n.code { visibility: hidden; ")], "test_result"),
-    ("the names of the buttons are tiny", [(STYLE, "font-size: .8125rem; font-weight: 700; text-align: center;",
+    ("the names of the buttons are tiny", [(STYLE, "font-size: .75rem; font-weight: 700; text-align: center;",
                                              "font-size: 1px; font-weight: 700; text-align: center;")], "test_result"),
     ("the focus stays on the hidden button", [(PAGE, "        result.heading.focus();\n", "")], "test_result"),
+    ("a wide code needs two rows", [(STYLE, "font-size: .75rem; font-weight: 700; text-align: center;",
+                                    "font-size: 1rem; font-weight: 700; text-align: center;")], "test_result"),
     ("the code is small", [(STYLE, "font-size: 2.25rem", "font-size: 1rem")], "test_result"),
 
     ("cards are not buttons", [(PAGE, 'el("button", { type: "button", class: style }', 'el("div", { role: "button", class: style }')],
@@ -143,9 +170,15 @@ MUTANTS = (
      "test_names_and_roles"),
     ("the ruler is read out bit by bit", [(PAGE, '{ class: "bits", "aria-hidden": "true" }', '{ class: "bits" }')], "test_names_and_roles"),
     ("the ruler is wider than the phone", [(STYLE, ".bits { display: flex; flex-wrap: wrap;", ".bits { display: flex; padding-left: 2rem;")], "test_layout"),
-    ("an address breaks over two lines", [(STYLE, ".data { word-break: break-word; }", ".data { word-break: break-word; display: inline-block; width: 6rem; }")],
+    ("an address breaks over two lines", [(STYLE, ".data { display: inline-block;", ".data { display: inline-block; width: 6rem;")],
      "test_names_stay_in_one_piece"),
-    ("long names never break", [(STYLE, ".data { word-break: break-word; }", ".data { white-space: nowrap; }")], "test_large_text"),
+    ("an address breaks where the line ends", [(STYLE, ".data { display: inline-block;", ".data {")], "test_names_stay_in_one_piece"),
+    ("long names never break", [(STYLE, ".data { display: inline-block; }", ".data { white-space: nowrap; }"),
+                                 (PAGE, 'node.append(part, i % 2 ? el("wbr") : "")', "node.append(part)")],
+     "test_large_text"),
+    ("addresses break inside a number", [(STYLE, ".data { display: inline-block; }", ".data { display: inline-block; word-break: break-word; }"),
+                                                (PAGE, 'node.append(part, i % 2 ? el("wbr") : "")', "node.append(part)")], "test_large_text"),
+    ("the last buttons of the code stand apart", [(STYLE, ".code { justify-content: flex-start; ", ".code { ")], "test_large_text"),
     ("the code never wraps", [(STYLE, ".pair, .parcels, .code { display: flex; flex-wrap: wrap;", ".pair, .parcels, .code { display: flex;")],
      "test_large_text"),
     ("large bits run out of the page", [(STYLE, ".bits { display: flex; flex-wrap: wrap;", ".bits { display: flex;")], "test_large_text"),
@@ -181,7 +214,7 @@ MUTANTS = (
 )
 
 
-# The other engines fill in nothing that a script has made.
+# The other engines fill in nothing when a test goes back.
 CHROMIUM = ("browsers fill in old choices", "browsers fill in the old time")
 if test_page.ENGINE != "chromium":
     MUTANTS = tuple([mutant for mutant in MUTANTS if mutant[0] not in CHROMIUM])
@@ -189,6 +222,8 @@ if test_page.ENGINE != "chromium":
 
 def start():
     """Each process has its own browser and server."""
+    # The defects of the generator show in far fewer rounds.
+    test_page.SAMPLE = 300
     global browser, site
     browser = getattr(sync_playwright().start(), test_page.ENGINE).launch()
     site = test_page.Site()

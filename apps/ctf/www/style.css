@@ -45,8 +45,8 @@ h2 { margin: 1.5rem 0 .25rem; font-size: 1.25rem; line-height: 1.25; }
 p { margin: .6rem 0; }
 .small { margin-top: 0; color: var(--soft); font-size: .9375rem; }
 .data, .clock, .bits { font-family: ui-monospace, Menlo, "Roboto Mono", "Droid Sans Mono", monospace; }
-/* Breaks inside a word only if the word is longer than the line. */
-.data { word-break: break-word; }
+/* Stays in one piece if the line below has room for it. */
+.data { display: inline-block; }
 .rest { pointer-events: none; }
 ul { margin: .6rem 0; padding-left: 1.25rem; }
 
@@ -161,6 +161,6 @@ summary { min-height: 2.75rem; padding: .6rem .75rem; font-weight: 700; color: v
 details p { margin: 0; padding: 0 .75rem .75rem; }
 [role="status"] { margin: 0; font-weight: 700; }
 [role="status"]:not(:empty) { margin: .75rem 0; padding: .6rem .75rem; border: 2px solid var(--text); border-radius: .5rem; }
-.code { margin: .75rem 0 .5rem; padding: 0; list-style: none; }
-.code li { flex: 0 1 16.66%; padding: .3rem 0; border: 2px solid transparent; border-radius: .4rem; background: var(--mark) padding-box; color: var(--on-mark); font-size: .8125rem; font-weight: 700; text-align: center; }
+.code { justify-content: flex-start; margin: .75rem 0 .5rem; padding: 0; list-style: none; }
+.code li { flex: 0 1 16.66%; padding: .3rem 0; border: 2px solid transparent; border-radius: .4rem; background: var(--mark) padding-box; color: var(--on-mark); font-size: .75rem; font-weight: 700; text-align: center; }
 .code b { display: block; font-size: 2.25rem; line-height: 1.1; }

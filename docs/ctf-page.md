@@ -30,7 +30,7 @@ The page compares the answer and never the code, because [codes collide](ctf-rou
 
 A new view ignores taps for half a second. Otherwise the second tap of a double tap on a practice button chooses a card or a desk in the new round. The keyboard works at once.
 
-The page asks browsers not to fill in its inputs again (`autocomplete="off"`). Chrome does that after going back or after a restart and sends no event, so choices would be on the screen that the page knows nothing about. A round that is loaded again starts empty.
+Browsers may fill in the inputs of a page that was left, and the page then has to know what the screen shows. Chrome does it after going back or after a restart and sends no event, so the page turns it off with `autocomplete="off"`. Firefox ignores that for radio buttons when it restores a session, and sends the event `input` without `change`. The page therefore listens to `input`, which every browser also sends once for a tap or a key. So a round that is loaded again starts empty in Chrome, while Firefox can bring back the choices that were on the screen. In Wrong Platform those are the parcel and its desk, and the other two parcels have no desk yet.
 
 Anyone can read the rules in the page's source. The design accepts that for these rounds.
 
@@ -40,9 +40,9 @@ Anyone can read the rules in the page's source. The design accepts that for thes
 | --- | --- | --- |
 | `index.html` | 1,217 | The frame, the policy and the notice |
 | `rounds.js` | 10,377 | Generator, solver, codes and texts, the same as `apps/ctf/rounds.py` |
-| `page.js` | 17,492 | The views |
-| `style.css` | 7,895 | Layout, light and dark |
-| Together | 36,981 | About 13 KB if a server compresses them |
+| `page.js` | 17,780 | The views |
+| `style.css` | 7,912 | Layout, light and dark |
+| Together | 37,286 | About 13 KB if a server compresses them |
 
 There is no build step and no dependency. The files are ASCII, and their names and sizes fit the store's `page(name)` in the [interfaces](ctf-interfaces.md).
 
@@ -74,16 +74,16 @@ nix build -L .#checks.x86_64-linux.ctf-page-tests
 [`test_page.py`](../tests/ctf/test_page.py) plays the page in headless Chromium through Playwright, both from nixpkgs, at 320 by 568 pixels and with touch. It reads the text as a player sees it: text that is not displayed, transparent, tiny or outside the page makes a test fail. It covers:
 
 - facts, answers and codes against the [test vectors](ctf-rounds.md#test-vectors) and against `rounds.py` for 3,000 more seeds of each round, and the hints and lessons
-- all three rounds played by touch and by keyboard, with the facts read back from the visible text
+- all three rounds played by touch and by keyboard, with the whole visible text of a round compared, so no rule is missing and nothing is added
 - the timeline and the bit ruler, measured on the screen
-- going back to a page that was left, double taps, and what stays usable after a right answer
+- going back to a page that was left, choices that a browser fills in, double taps, and what stays usable after a right answer
 - broken addresses, wrong answers, and a wrong answer that has the right code
 - requests: the server sees four while the page loads and none afterwards, and the browser reports no attempt that the policy stopped
 - contrast of at least 7 to 1 in light and dark, controls of at least 44 by 44 pixels, labels and roles
-- no sideways scrolling, also with text at 130% and 200%, and no broken address at 100%
+- no sideways scrolling, also with text at 130% and 200%, no broken address at 100%, and larger addresses that break only after a dot or a colon
 - external references, old browsers, file names and sizes
 
-[`page_mutants.py`](../tests/ctf/page_mutants.py) then plants 105 defects, one at a time, and requires the named test to fail. Every test has at least one.
+[`page_mutants.py`](../tests/ctf/page_mutants.py) then plants 120 defects, one at a time, and requires the named test to fail. Every test has at least one.
 
 The same tests run on the other two engines, which are too large for CI to download each time:
 
@@ -92,14 +92,15 @@ nix build -L .#checks.x86_64-linux.ctf-page-tests.webkit
 nix build -L .#checks.x86_64-linux.ctf-page-tests.firefox
 ```
 
-They leave out two of the defects, because only Chromium fills in the inputs of a page that was left.
+They leave out two of the defects, because only Chromium fills in the inputs when a test goes back. No engine here restores a session. A test sets the choices and sends `input` alone, as Firefox does.
 
 ## What needs a real phone
 
 - Safari on an iPhone and Chrome and Firefox on Android, over `http://192.168.4.1/` on a network without internet. The WebKit build in the tests is not Safari on iOS.
 - The slider under a finger, and the bit ruler in the phone's own font
 - The text size settings of iOS and Android. The tests enlarge the text through the page's styles, which may differ from what a phone does.
-- VoiceOver and TalkBack: the order of reading, the time on the slider and the announcement of results
+- VoiceOver and TalkBack: the order of reading, the time on the slider, the announcement of results, and whether an address is read as one piece in spite of the places where it may break
+- A session that Firefox for Android restores
 - Sunlight
 - The load time from the badge, and a load that breaks off halfway
 - First-time players who solve all three rounds without help

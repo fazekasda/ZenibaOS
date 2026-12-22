@@ -26,8 +26,15 @@
     return node;
   }
 
+  // An address that is wider than the page breaks after a dot or a colon.
+  function fill(node, text) {
+    node.textContent = "";
+    text.split(/([.:])/).forEach(function (part, i) { node.append(part, i % 2 ? el("wbr") : ""); });
+    return node;
+  }
+
   function data(text) {
-    return el("span", { class: "data" }, text);
+    return fill(el("span", { class: "data" }), text);
   }
 
   function button(text, style, act) {
@@ -36,12 +43,13 @@
     return node;
   }
 
-  // Going back to a page that was left, Chrome fills in its inputs again and
-  // sends no event. autocomplete="off" stops that, so an input always shows
-  // the state of its round.
+  // Browsers fill in the inputs of a page that was left. Chrome sends no event
+  // for that, but autocomplete="off" stops it. Firefox ignores that for radio
+  // buttons when it restores a session, and sends "input" without "change". A
+  // choice by the player sends both, "input" first.
   function radio(name, act) {
     const node = el("input", { type: "radio", name: name, autocomplete: "off" });
-    node.addEventListener("change", act);
+    node.addEventListener("input", act);
     return node;
   }
 
@@ -70,8 +78,8 @@
       places.push(el("span", { class: "place" }));
       return button(el("span", {},
         el("b", {}, card.type + " "),
-        el("span", { class: "data" }, "xid " + card.xid + " "),
-        el("span", { class: "data" }, words[card.type] + " " + (card.mac || card.ip) + " ")
+        data("xid " + card.xid + " "),
+        data(words[card.type] + " " + (card.mac || card.ip) + " ")
       ), "card", function () {
         const at = picked.indexOf(n);
         if (at >= 0) picked.splice(at, 1);
@@ -117,7 +125,7 @@
     const locks = [];
     const events = [{
       at: start,
-      node: el("p", {}, clock(start) + " phone asks and gets ", data(facts.cached.address), ", TTL " + facts.ttl + " min")
+      node: el("p", {}, clock(start) + " phone asks and gets ", data(facts.cached.address), " with TTL " + facts.ttl + " min")
     }];
     facts.changes.forEach(function (change) {
       events.push({ at: change.at, node: el("p", {}, clock(change.at) + " record changes to ", data(change.address)) });
@@ -172,7 +180,7 @@
       slider.value = minute;
       slider.setAttribute("aria-valuetext", clock(minute) + ", the record says " + address);
       time.textContent = clock(minute);
-      says.textContent = address;
+      fill(says, address);
       hand.style.left = 100 * (minute - start) / (end - start) + "%";
       events.forEach(function (event) {
         const age = minute - event.at;
@@ -246,8 +254,8 @@
       desks.append(el("label", { class: "choice route" },
         el("span", { class: "name" }, choice, el("span", {}, item.desk + ", metric " + item.metric + " ")),
         range.length ? "" : "Default route ",
-        el("span", { class: "data" }, item.prefix + " "),
-        el("span", { class: "data" }, "up to " + Rounds.dotted(range.last) + " "),
+        data(item.prefix + " "),
+        data("up to " + Rounds.dotted(range.last) + " "),
         rulers[n]));
       return choice;
     });
@@ -325,10 +333,10 @@
     const node = el("section", {}, heading, keys);
     if (practice) {
       node.append(el("p", {}, "This was a practice round, so no badge waits for this code. In a round from a badge " +
-        "you would now press these six buttons on it, from left to right."));
+        "you would now press these six buttons on it, from left to right, row by row."));
     } else {
       node.append(el("p", {}, "Ask the person who wears the badge to open the answer view of this round. Then press these " +
-        "six buttons on it, from left to right. The code counts only on the badge that gave you this round."));
+        "six buttons on it, from left to right, row by row. The code counts only on the badge that gave you this round."));
     }
     node.append(el("h2", {}, "What this round shows"), el("p", {}, Rounds.LESSONS[id]),
       button("Practice " + NAMES[id], "plain", function () { startPractice(id); }));

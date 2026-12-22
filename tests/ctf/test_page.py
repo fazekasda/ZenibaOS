@@ -161,7 +161,14 @@ SEEN = """nodes => nodes.map(node => {
     if (!solid || parseFloat(style.fontSize) < 12 || box.width < 4 || box.left < 0 ||
         box.right > innerWidth + 1 || box.top + scrollY < 0) return "[hidden: " + walk.currentNode.data + "]";
   }
-  return node.innerText.replace(/\\s+/g, " ").trim();
+  // WebKit drops the space where a line ends before an address, so the text is
+  // read from a page where every line has room.
+  const top = scrollY;
+  document.body.style.minWidth = "9999px";
+  const text = node.innerText.replace(/\\s+/g, " ").trim();
+  document.body.style.minWidth = "";
+  scrollTo(0, top);
+  return text;
 })"""
 
 
@@ -210,6 +217,13 @@ def answer_with(page, id, facts, answer):
 
 def shown_code(page):
     """The letter and the name of each button, or nothing if there is no code."""
+    places = page.evaluate(
+        """[...document.querySelectorAll('.code li')].map(node => {
+             const box = node.getBoundingClientRect(); return [Math.round(box.top), box.left, box.right]; })""")
+    # They stand from left to right, row by row. Each row starts at the left and has no gaps.
+    for before, after in zip(places, places[1:]):
+        start = before[2] if before[0] == after[0] else places[0][1]
+        assert after[0] >= before[0] and abs(after[1] - start) <= 1, places
     return [line.split(" ") for line in seen(page, ".code li")]
 
 
@@ -267,6 +281,7 @@ def test_sample_matches_python(env):
     page = env.open()
     seeds = [n * 0x9E3779B1 + 0x1234567 & rounds.M32 for n in range(SAMPLE)]
     for id in rounds.PHONE:
+        # page_mutants.py makes SAMPLE smaller.
         for start in range(0, SAMPLE, 500):
             cases = []
             for seed in seeds[start:start + 500]:
@@ -380,8 +395,11 @@ def test_practice_rounds(env):
     seen = set()
     for id in rounds.PHONE:
         for _ in range(2):
+            entries = page.evaluate("history.length")
             page.get_by_role("button", name="Practice " + NAMES[id]).tap()
             wake(page)
+            # The way back leads to the view before.
+            assert page.evaluate("history.length") == entries + 1
             fragment = page.evaluate("location.hash")
             assert re.fullmatch(r"#%s\.[0-9a-f]{8}" % id, fragment), fragment
             seen.add(fragment)
@@ -432,7 +450,7 @@ def read_cache(page):
              "changes": [], "parcels": []}
     for row in rows:
         at = minutes(row[:5])
-        first = re.match(r".{5} phone asks and gets (\S+), TTL (\d+) min", row)
+        first = re.match(r".{5} phone asks and gets (\S+) with TTL (\d+) min", row)
         change = re.match(r".{5} record changes to (\d+\.\d+\.\d+\.\d+) (?:in \d+ min|now|\d+ min ago)$", row)
         if first:
             facts["cached"] = {"at": at, "address": first.group(1)}
@@ -470,10 +488,59 @@ def read_route(page):
 READ = {"lease": read_lease, "cache": read_cache, "route": read_route}
 
 
+def bits(value):
+    return ["{:032b}".format(value)[at:at + 8] for at in range(0, 32, 8)]
+
+
+def whole(id, seed, facts):
+    """All text of a new round, so nothing is missing, false or too much."""
+    if id == "lease":
+        name = facts["phone"]["name"]
+        words = {"DISCOVER": "from", "OFFER": "offers", "REQUEST": "wants", "ACK": "leases"}
+        body = [
+            "%s's phone carries the missing parcel. Its MAC: %s" % (name, facts["phone"]["mac"]),
+            "%s's phone joins too. Each join keeps one xid, its transaction ID." % facts["other"]["name"],
+            "Pick the four cards of %s's phone in the order they were sent. Tap a chosen card to take it back." % name,
+        ] + ["%s xid %s %s %s" % (card["type"], card["xid"], words[card["type"]], card.get("mac") or card["ip"])
+             for card in facts["cards"]] + ["Take all cards back"]
+    elif id == "cache":
+        start, first = facts["cached"]["at"], facts["cached"]["address"]
+        events = [(start, "phone asks and gets %s with TTL %d min" % (first, facts["ttl"]), "")]
+        events += [(change["at"], "record changes to " + change["address"], "") for change in facts["changes"]]
+        events += [(parcel["at"], parcel["name"] + " is delivered", " " + " ".join(facts["options"])) for parcel in facts["parcels"]]
+        body = [
+            "Which %s address does the phone use for each delivery?" % facts["name"],
+            "After %s the phone asks only when a parcel is delivered." % rounds.clock(start),
+            "It keeps an answer until its age is the TTL, to the minute, and does not ask before.",
+            "From that minute the next delivery asks again. The phone keeps the new answer for a full TTL.",
+            "The answer is what the record says at the minute of asking. A change counts from its minute.",
+            "%s The record says %s Move the time Previous event Next event" % (rounds.clock(start), first),
+            "Upper bar: the record, split where it changes. Marks below it: the deliveries.",
+        ] + ["%s %s %s%s" % (rounds.clock(at), what, "in %d min" % (at - start) if at > start else "now", options)
+             for at, what, options in sorted(events)]
+    else:
+        address = rounds.prefix(facts["parcels"][0]["address"] + "/32")[0]
+        body = [
+            "A router sends each parcel to one desk. Which one? A lower metric is cheaper.",
+            "The ruler of a route shows the bits of the parcel's address above those of the route. The marked bits are "
+            "the prefix. A route fits if they are the same in both rows.",
+            "Choose a parcel",
+        ] + [parcel["name"] + " no desk yet" for parcel in facts["parcels"]] + ["%(name)s to %(address)s" % facts["parcels"][0]]
+        for route in facts["routes"]:
+            value, length = rounds.prefix(route["prefix"])
+            body += ["%s, metric %d" % (route["desk"], route["metric"])] + ["Default route"] * (length == 0)
+            body += [route["prefix"], "up to", rounds.dotted(value | rounds.M32 >> length)]
+            body += [row for part in zip(bits(address), bits(value)) for row in part]
+        body.append("Next parcel")
+    return " ".join([NAMES[id], "Round %s %08x" % (id, seed)] + body + ["Check the answer Hint All rounds"])
+
+
 def play(env, id):
     page = env.open()
     for seed in (0, 7, 0x1A2B3C4D, rounds.M32):
         go(page, link(id, seed))
+        body = seen(page, "main")[0]
+        assert body == whole(id, seed, rounds.make(id, seed)), body
         facts = READ[id](page)
         assert facts == rounds.make(id, seed), (id, seed, facts)
         solve(page, id, seed)
@@ -688,6 +755,39 @@ def test_going_back_shows_the_state_of_the_round(env):
             solve(page, id, 7)
 
 
+def test_choices_that_a_browser_fills_in(env):
+    """Firefox restores a session after the page has loaded. It sets `checked`
+    of each chosen radio button in turn and sends "input" without "change"."""
+    page = env.open()
+
+    def fill_in(selector, n):
+        page.locator(selector).nth(n).evaluate(
+            "node => { node.checked = true; node.dispatchEvent(new Event('input', {bubbles: true})); }")
+
+    go(page, link("cache", 7))
+    facts = rounds.make("cache", 7)
+    right = rounds.solve("cache", facts)
+    for row, n in enumerate([n for _, n in sorted(zip([parcel["at"] for parcel in facts["parcels"]], right))]):
+        fill_in("fieldset >> nth=%d >> input" % row, n)
+    check(page)
+    assert "".join([key for key, _ in shown_code(page)]) == rounds.code("cache", 7, right), status(page)
+
+    go(page, link("route", 7))
+    facts = rounds.make("route", 7)
+    right = rounds.solve("route", facts)
+    fill_in(".parcels input", 2)
+    fill_in(".route input", right[2])
+    names, desk = [parcel["name"] for parcel in facts["parcels"]], facts["routes"][right[2]]["desk"]
+    assert seen(page, "legend")[-1] == "%s to %s" % (names[2], facts["parcels"][2]["address"])
+    assert picture(page) == [2, right[2]]
+    assert seen(page, ".parcels label") == [names[0] + " no desk yet", names[1] + " no desk yet", "%s %s" % (names[2], desk)]
+    for place in (0, 1):
+        choose(page, "route", facts, place, right[place])
+    check(page)
+    assert "".join([key for key, _ in shown_code(page)]) == rounds.code("route", 7, right), status(page)
+    clean(page)
+
+
 def test_a_double_tap_stays_out_of_the_new_view(env):
     page = env.open(viewport={"width": 320, "height": 1000})
     page.evaluate("document.body.style.paddingBottom = '1000px'")
@@ -739,6 +839,20 @@ def test_a_double_tap_stays_out_of_the_new_view(env):
         go(page, "#")
         end_rest()
 
+    # The result opens below the button that checks the answer.
+    go(page, link("cache", 7))
+    end_rest()
+    facts = rounds.make("cache", 7)
+    for place, n in enumerate(rounds.solve("cache", facts)):
+        choose(page, "cache", facts, place, n)
+    assert page.evaluate("held") == []
+    check(page)
+    x, y = page.get_by_role("button", name="Practice").evaluate(
+        "node => { node.scrollIntoView(); const box = node.getBoundingClientRect(); return [box.left + 25, box.top + 20]; }")
+    assert not control(x, y)
+    end_rest()
+    assert control(x, y)
+
 
 # Answers and results.
 
@@ -746,7 +860,8 @@ def test_a_double_tap_stays_out_of_the_new_view(env):
 # marks of what the player has chosen.
 SHAPES = """() => {
   const own = a => a.name === 'aria-pressed' || a.name === 'class' && (a.value === '' || a.value === 'chosen');
-  const shape = node => node.tagName + [...node.attributes].filter(a => !own(a)).map(a => a.name + '=' + a.value).join(' ') +
+  // Addresses have places to break, and a MAC has more of them.
+  const shape = node => node.tagName === 'WBR' ? '' : node.tagName + [...node.attributes].filter(a => !own(a)).map(a => a.name + '=' + a.value).join(' ') +
     '(' + [...node.children].map(shape).join('') + ')';
   return ['.cards button', '.events .choice', '.route', '.parcels .choice', '.events li fieldset'].map(name =>
     [...new Set([...document.querySelectorAll(name)].map(node => shape(node).replace(/delivery\\d/g, 'delivery')))]).filter(list => list.length);
@@ -809,7 +924,7 @@ def test_result(env):
         solve(page, id, 4)
         shown = seen(page, "main")[0]
         assert rounds.lesson(id) in shown
-        for words in ("person who wears the badge", "answer view of this round", "from left to right", "Right."):
+        for words in ("person who wears the badge", "answer view of this round", "from left to right, row by row.", "Right."):
             assert words in shown, words
         assert page.evaluate("parseFloat(getComputedStyle(document.querySelector('.code b')).fontSize)") >= 32
         assert page.evaluate("[document.activeElement.tagName, document.activeElement.textContent]") == ["H2", "Your code"]
@@ -831,14 +946,22 @@ def test_result(env):
                       node => getComputedStyle(node).backgroundColor === 'rgb(255, 217, 138)').map(node => node.innerText.trim())"""
         if id == "cache":
             assert page.evaluate(marked) == [facts["options"][n] for _, n in sorted(zip([p["at"] for p in facts["parcels"]], right))]
+            slider = page.get_by_role("slider")
+            minute = int(slider.input_value())
             page.get_by_role("button", name="Next event").tap()
+            assert seen(page, ".clock") != [rounds.clock(minute)] and slider.is_enabled()
         if id == "route":
             for parcel, n in zip(facts["parcels"], right):
                 page.get_by_role("radio", name=re.compile("^%s " % parcel["name"])).tap()
                 assert seen(page, "legend")[-1] == "%s to %s" % (parcel["name"], parcel["address"])
                 assert page.evaluate(marked) == [parcel["name"], "%(desk)s, metric %(metric)d" % facts["routes"][n]]
             page.get_by_role("button", name="Next parcel").tap()
+            assert seen(page, "legend")[-1].startswith(facts["parcels"][0]["name"] + " to ")
         assert len(shown_code(page)) == 6 and "Right." in status(page)
+    # The widest code still stands in one row.
+    go(page, link("lease", 612))
+    assert [name for _, name in solve(page, "lease", 612)] == ["DOWN"] * 6
+    assert page.evaluate("new Set([...document.querySelectorAll('.code li')].map(node => node.offsetTop)).size") == 1
     clean(page)
 
 
@@ -979,7 +1102,7 @@ def test_names_stay_in_one_piece(env):
             broken = page.evaluate(
                 """[...document.querySelectorAll('.data')].map(node => {
                      const range = document.createRange(); range.selectNodeContents(node);
-                     return [node.textContent, new Set([...range.getClientRects()].map(box => Math.round(box.top))).size];
+                     return [node.textContent, new Set([...range.getClientRects()].filter(box => box.width).map(box => Math.round(box.top))).size];
                    }).filter(([, lines]) => lines !== 1)""")
             assert broken == [], (id, seed, broken)
 
@@ -995,6 +1118,26 @@ LARGER = {
       nodes.forEach((node, n) => { node.style.fontSize = sizes[n] * percent / 100 + 'px'; });
     }""",
 }
+
+
+# Each number of an address, each word and each xid stays in one line.
+BROKEN = """() => {
+  const broken = [];
+  document.querySelectorAll('.data').forEach(node => {
+    const walk = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) {
+      const words = /\\S+/g;
+      let word;
+      while ((word = words.exec(walk.currentNode.data))) {
+        const range = document.createRange();
+        range.setStart(walk.currentNode, word.index);
+        range.setEnd(walk.currentNode, word.index + word[0].length);
+        if (new Set([...range.getClientRects()].map(box => Math.round(box.top))).size > 1) broken.push(node.textContent);
+      }
+    }
+  });
+  return broken;
+}"""
 
 
 def test_large_text(env):
@@ -1013,6 +1156,8 @@ def test_large_text(env):
                     assert seen(page, "body")[0], where
                     assert len(shown_code(page)) == 6
                 fits(page, where)
+                broken = page.evaluate(BROKEN)
+                assert broken == [], (where, broken)
                 if id == "route":
                     # Large bits wrap by eights, which stay in columns.
                     assert page.evaluate(
