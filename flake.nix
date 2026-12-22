@@ -155,6 +155,16 @@
               reference
               ;
           };
+          # Task CTF05. The V1 candidate plus the CTF's settings and score
+          # store. The candidate itself is unchanged.
+          ctf = import ./experiment/ctf {
+            inherit
+              pkgs
+              launcher
+              candidate
+              reference
+              ;
+          };
           # Task N03. The V1 candidate renamed for the native networking
           # experiment: the image, its audit, the image ABI check, the crate
           # check (N04c) and the host tests (N05). No netnative code is
@@ -190,6 +200,7 @@
             setup
             refapps
             candidate
+            ctf
             netnative
             ;
           shell = pkgs.mkShellNoCC {
@@ -236,6 +247,8 @@
         tufty2350-u03-settings = project.${system}.setup.image;
         tufty2350-u04-refapps = project.${system}.refapps.image;
         tufty2350-v1-candidate = project.${system}.candidate.image;
+        # Task CTF05. The V1 candidate plus the CTF's store.
+        tufty2350-ctf-badge = project.${system}.ctf.image;
         # Task N03. The V1 candidate under the netnative name; the default
         # package and the V1 image are unchanged.
         tufty2350-netnative = project.${system}.netnative.image;
@@ -291,6 +304,7 @@
             setup
             refapps
             candidate
+            ctf
             netnative
             ;
           unixPorts = import ./experiment/unix-ports.nix { inherit pkgs reference; };
@@ -358,6 +372,9 @@
           };
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
+          # Task CTF05. The CTF's settings and score store, and its image.
+          ctf-store-tests = ctf.hostTests;
+          tufty2350-ctf-badge = ctf.check;
           # Task N03. The renamed netnative image audit and the image ABI
           # check. The image audit is named tufty2350* so CI routes it with
           # the other image audits; the ABI check is a host check.
