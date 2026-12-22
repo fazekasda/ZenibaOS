@@ -91,7 +91,7 @@ The task documents the facts of each round in this page. `tests/ctf/vectors.json
 | `version` | `1` |
 | `season` | As above |
 | `mode` | `offline`, `phone` or `hotspot` |
-| `site` | `https://`, a domain name with at least two labels, an optional port from 1 to 65535 without leading zeros and a path that starts and ends with `/`. At most 80 bytes. A label is 1 to 63 of `a`-`z`, `0`-`9` and `-`, not `-` at either end, and the last label has a letter. The path holds `A`-`Z`, `a`-`z`, `0`-`9`, `-`, `.`, `_`, `~` and `/`, with no empty, `.` or `..` segment. So there is no user name, query, fragment, escape or IP address. |
+| `site` | `https://`, a domain name with at least two labels, an optional port from 1 to 65535 without leading zeros and a path that starts and ends with `/`. At most 80 bytes. A label is 1 to 63 of `a`-`z`, `0`-`9` and `-`, not `-` at either end, and the last label starts with a letter. The path holds `A`-`Z`, `a`-`z`, `0`-`9`, `-`, `.`, `_`, `~` and `/`, with no empty, `.` or `..` segment. So there is no user name, query, fragment, escape or IP address. |
 | `ssid` | 1 to 32 printable ASCII characters without a space at either end. Refused without regard to case: names that start with two digits and `c3`, and `eduroam`, `freifunk` and `spacenet` anywhere in the name. |
 | `channel` | `1`, `5`, `9` or `13` |
 | `maxPlayers` | `1` or `2` |
@@ -114,14 +114,20 @@ Pure rules, with no import from the firmware. The caller supplies the saved seas
 | `seed(sid, id)` | The session's seed for that challenge, drawn on first use and kept until the session ends |
 | `submit(sid, id, kind, value, now_ms)` | `kind` is `code`, `pick` or, for a live round, `solved`. One of `("award", nick, id)` for the store, `("done",)` if it is solved already, `("wrong",)`, `("wait", ms)` or `("err", code)`. |
 | `committed(nick, id)` | The store has the award, whether its call returned `True` or `False`. Adds the points if they are missing, and only now may the worker report success. |
-| `failed(nick, id)` | The store does not have it. The player may submit again. |
-| `reload(season)` | Takes over the awards of a newly read `season()`. An award enters the points once, however often it is seen. |
+| `failed(nick, id)` | The store certainly does not have it. The player may submit again. Does nothing if the award is not waiting. |
+| `reload(season)` | Takes over the awards of a newly read `season()`. An award enters the points once, however often it is seen. A waiting award that is in it is settled as by `committed`. One that is not in it keeps waiting. |
 | `board(offset, limit)` | `(total, [[rank, nick, points], ...])` |
 | `progress(sid)` | `[[id, points, done], ...]` for the selected challenges |
 
 After three wrong submissions for one session and challenge, further ones are refused with `wait` for 30 seconds. Nothing else in the game depends on time.
 
-A repeated submission of a solved challenge succeeds with `new` false and adds nothing. While an award waits for the store, the same submission is refused with `busy`, so a client can only repeat it. After an `EIO` the worker answers that request with `store`, reads the season again and calls `reload` and `failed`. If the award was on flash after all, the next submission is `done`.
+A repeated submission of a solved challenge succeeds with `new` false and adds nothing. While an award waits for the store, the same submission is refused with `busy`, so a client can only repeat it.
+
+When `award` raises anything but `EIO`, nothing was written: the worker calls `failed` and answers `store`, or `full` for `ENOSPC`. After an `EIO` it answers `store` and reads the season again:
+
+- The season has the award: `reload` settles it, and the next submission is `done`. `failed` is not called.
+- The season was read and lacks the award: `reload`, then `failed`.
+- The season cannot be read: neither is called. The award keeps waiting and its submissions stay refused with `busy`. The worker repeats the read every 5 seconds until it succeeds or the game stops. The next start reads the season from flash.
 
 Over the badge's own network a session is bound to a random 128-bit token in a cookie, which a reconnecting browser sends again. The nickname alone never takes over a live session: `join` answers `taken`, and the wearer can end the old one. The IPC service uses session IDs, because the wearer's own screen is the only client.
 
@@ -180,9 +186,11 @@ The badge's HTTP routes are a fixed list: the page files, join, the player reque
 
 An app cannot write files. Shell extensions write for it and check sizes, names and limits themselves. Like [`zeniba_wearer`](author-guide.md#the-wearers-profile-zeniba_wearer), each puts an object into one instance's module cache after `start()` has returned and then posts `EV_STORE` (`0x4230`) with 0 as its argument. A post that a full queue refuses is repeated on a later step. Apps are cooperative here as everywhere in V1: the rules below stop mistakes and nosy visitors, not a hostile app.
 
-Both cores run Python at once and the file systems have no lock of their own, so all file work of these services runs on core 0, where the shell's own file work runs. The worker is on core 1 and gets its results later. The foreground is on core 0 and its calls are direct. The loader's reads for the worker are the one thing left on core 1. They only touch the public FAT volume, so they never meet the scores and messages on the private one. The settings file is the exception: the worker reads no package file and imports nothing while a `settings` or `save_settings` request is outstanding. For a hotspot game it loads the pages into memory before it opens admissions.
+Both cores run Python at once and the file systems have no lock of their own, so all file work of these services runs on core 0, where the shell's own file work runs. The worker is on core 1 and gets its results later. The foreground is on core 0 and its calls are direct. The loader's reads for the worker are the one thing left on core 1. They hold the loader's files mutex, but the shell's reads and writes of the public volume do not take it. The CTF therefore has one rule: **the worker reads package files only while it loads**. It imports every module before its `start()` returns, and afterwards it neither imports nor calls `_zeniba.read`. Whatever else it needs from the public volume it asks this store for, the pages of a hotspot game too, which it loads before it opens admissions. The store accepts no request before `start()` has returned, so its own work on the public volume never meets a read of the worker.
 
-`EINVAL`, `ESTALE`, `ENOSPC`, `EBUSY` and `ENODEV` mean that nothing changed. `EIO` from a write is uncertain: the old or the new record may be on flash. The caller reads again before it decides, and never reports success.
+Loading itself can still overlap a launcher rescan or a settings write on core 0. That is so for every worker in V1 and not special to the CTF. Closing it means that the shell takes the loader's mutex, which changes V1 and is the maintainer's decision. The CTF tasks do not depend on it and do not claim that it is closed.
+
+`EINVAL`, `ESTALE`, `ENOSPC`, `EBUSY` and `ENODEV` from a write mean that it was refused before anything was written. The store checks sizes, limits and free space first. Any error after the first operation that may have changed flash is raised as `EIO`, whatever the file system called it. `EIO` from a write is uncertain: the old or the new record may be on flash. The caller reads again before it decides, and never reports success.
 
 ### `zeniba_ctfstore`, for the worker of the package `ctf`
 
@@ -190,7 +198,8 @@ Each call returns a request number. When the work is done, `EV_STORE` arrives wi
 
 | Call | Result |
 | --- | --- |
-| `settings()` | `(raw, token)`: the bytes of `/system/apps/ctf/settings.json`, or `None` if there is no file |
+| `settings()` | `(raw, token)`: the bytes of `/system/apps/ctf/settings.json`. Without that file, those of `settings.new` beside it, if a cut save left it there and it is a whole JSON object. Otherwise `raw` is `None`. A file over 2,048 bytes is `OSError(EINVAL)`, one that cannot be read `OSError(EIO)`. |
+| `page(name)` | The bytes of the file `name` in `/system/apps/ctf/www/`, at most 64 KiB, or `None`. `name` is one plain file name. |
 | `save_settings(raw, token)` | Replaces the file and returns a new token. `OSError(ESTALE)` if the file is not the one the token names. At most 2,048 bytes of UTF-8 JSON with an object at the top. |
 | `season(name)` | `{"rules": [[id, points], ...] or None, "players": [[nick, [id, ...]], ...]}` |
 | `award(name, rules, nick, id)` | `True` for a new award. `False`, with nothing written, if this season, nickname key and challenge have one. The first award of a season stores its rules in the same commit. `ValueError` if they differ later. |
@@ -201,7 +210,17 @@ Each call returns a request number. When the work is done, `EV_STORE` arrives wi
 
 Limits: 8 seasons, 64 players a season and 6 awards each. The scores are in `/zeniba/ctf/` on the private volume, where a record is replaced in one commit.
 
-The settings file is on the public FAT volume, which has no such commit. A save follows the [saved network configuration](network-config.md#what-a-successful-save-means): after a power cut on an intact volume the next read finds the complete old or new document. A cut that tears a directory or allocation sector can leave the volume corrupt. The boot then offers recovery as V1 does, and the scores and messages are not affected.
+The settings file is on the public FAT volume, which has no such commit. A save follows the steps of the [saved network configuration](network-config.md#what-a-successful-save-means), with `settings.new` as the staged file: promote a staged file that is the only one, write and close `settings.new`, rename it, read it back.
+
+Replacing a flash sector is an erase and then a program. What a power cut leaves depends on where it falls:
+
+| Cut | Next `settings()` |
+| --- | --- |
+| Between two sector replacements | The complete old or the complete new document, under one of the two names |
+| Inside the replacement of a sector with file data | The old document. Only `settings.new` is ever written, and `settings.json` is still there. |
+| Inside the replacement of a directory or allocation sector, also after its erase and before its program | No promise. The public volume may be damaged, as by any FAT write in V1. |
+
+In the last case the boot offers V1's recovery if it finds the volume corrupt, and the wearer copies the package and the settings over USB again. If the volume still mounts, a missing or broken file is reported as `invalid` and no game starts. The scores and messages are on the other volume and are not affected.
 
 `sub` is a submission ID of 16 hex digits that the page draws for each message, unrelated to any game session. The mailbox stores it with the message and remembers the last 16 after their messages are deleted. A known ID is answered before the limits are checked, so a visitor who repeats a delivered message hears that it was delivered, even when the mailbox is full or paused by then.
 
@@ -242,9 +261,9 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF02 | - | `settings.py`, `docs/ctf-settings.example.json` | Every rule of the table has an accepting and a refusing fixture on both Pythons |
 | CTF03 | CTF01 | `apps/ctf/www/` | The JavaScript matches the vectors, and the three rounds can be solved by touch with no request after loading |
 | CTF04 | CTF01, CTF02 | `game.py` | Two sessions, repeats, stale sessions, mix-ups, a full store and ranking with ties are covered |
-| CTF05 | - | `zeniba_ctfstore.py` without mail, `zeniba_ctfcontrols`, `tufty2350-ctf-badge` | A power cut between flash operations leaves the old or the new document, a torn metadata sector may lead to V1's recovery, scores are always old or new, and the image audit passes with V1 unchanged. Badge: flash pauses. |
+| CTF05 | - | `zeniba_ctfstore.py` without mail, `zeniba_ctfcontrols`, `tufty2350-ctf-badge` | Host tests cut the power at every erase and program of a save and find what the [settings table](#zeniba_ctfstore-for-the-worker-of-the-package-ctf) says, scores are old or new at every cut, a failure after the first write is `EIO`, and the image audit passes with V1 unchanged. Badge: flash pauses. |
 | CTF06 | CTF05 | `zeniba_mailbox.py`, the mail calls, the Settings page | The storage cases of the [design](ctf.md#storage-and-acceptance) pass on the host |
-| CTF07 | CTF01, CTF02, CTF04, CTF05 | `worker.py`, `app.json` | The offline and phone modes run under the real shell with two clients |
+| CTF07 | CTF01, CTF02, CTF04, CTF05 | `worker.py`, `app.json` | The offline and phone modes run under the real shell with two clients. A test fails if the worker imports or reads a package file after `start()`. |
 | CTF08 | CTF07 | Controls | Settings, readiness, start, admissions, ending a session, season reset, scores and Stop work from the buttons for the offline and phone modes, with confirmations |
 | CTF09 | CTF07 | Citizen's CTF view, invitation and leaderboard | The existing Citizen checks still pass, and an unavailable worker shows a message |
 | CTF10 | CTF06, CTF09 | Citizen's envelope and inbox | Hide, HOME, timeout and app switch leave no message text behind, also when HOME is pressed with a full event queue and an open note |
