@@ -310,12 +310,16 @@ void zrb_dhcp_stop(void) {
 #if ZNR_HOTSPOT_ONLY
 // cyw43_deinit() drops both interfaces, takes the chip's power and resets the
 // driver. After a failed firmware load it returns at once and leaves the power on,
-// so the pin is driven here as well. Then both are read back.
+// so the pin is driven here as well. Then both are read back. The driver's buffer of
+// the bus still has the frame with the key, so it is wiped (ctf12-cyw43-ap.patch).
+void zeniba_ll_wipe(cyw43_ll_t *ll);
+
 bool zrb_radio_off(void) {
     CYW43_THREAD_ENTER;
     cyw43_t *self = zrb_cyw43();
     cyw43_deinit(self);
     cyw43_hal_pin_low(CYW43_PIN_WL_REG_ON);
+    zeniba_ll_wipe(&self->cyw43_ll);
     bool off = self->itf_state == 0 && cyw43_hal_pin_read(CYW43_PIN_WL_REG_ON) == 0;
     CYW43_THREAD_EXIT;
     return off;

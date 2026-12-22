@@ -162,59 +162,96 @@ void zrb_publish(const zn_link_snapshot_t *snapshot, zn_status_t error) {
 
 #if ZENIBA_AP_UNLOCKED
 
-// The values of the pinned driver (cyw43_ll.c) for CYW43_AUTH_WPA2_AES_PSK.
+// The values of the pinned driver (cyw43_ll.c) for WPA2 with AES.
 #define WSEC_AES 0x04u
-#define WPA_AUTH_PSK 0x04u
 #define WPA2_AUTH_PSK 0x80u
+
+#define GET_CHANNEL (29u << 1) // WLC_GET_CHANNEL, as cyw43_ll_ioctl() takes it
+
+// cyw43_ll_ioctl() with the radio's answer in the result (ctf12-cyw43-ap.patch).
+int zeniba_ap_command(cyw43_ll_t *ll, const char *what, uint32_t cmd, size_t len, uint8_t *buf,
+    uint32_t iface);
 
 static uint32_t le32(const uint8_t *p) {
     return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-static size_t put_name(uint8_t *buf, const char *name, uint32_t interface) {
+static size_t put_name(uint8_t *buf, const char *name) {
     size_t n = strlen(name) + 1;
     memcpy(buf, name, n);
     memset(buf + n, 0, 4);
-    buf[n] = (uint8_t)interface;
+    buf[n] = CYW43_ITF_AP;
     return n + 4;
 }
 
-// Reads a variable of the access point's configuration.
-static bool read_back(cyw43_ll_t *ll, const char *name, uint32_t *value) {
-    uint8_t buf[28];
-    size_t n = put_name(buf, name, CYW43_ITF_AP);
-    if (cyw43_ll_ioctl(ll, CYW43_IOCTL_GET_VAR, n, buf, CYW43_ITF_STA) != 0) {
-        return false;
-    }
-    *value = le32(buf);
-    return true;
+// Reads a variable of the access point's configuration into buf, which has size bytes.
+static int read_back(cyw43_ll_t *ll, const char *name, uint8_t *buf, size_t size) {
+    size_t n = put_name(buf, name);
+    memset(buf + n, 0, size - n);
+    return zeniba_ap_command(ll, name, CYW43_IOCTL_GET_VAR, size, buf, CYW43_ITF_STA);
 }
 
-// The driver calls this with the access point configured and not yet on the air
-// (ctf12-cyw43-ap.patch). Any value but 0 stops the start.
+// The message names the setting and no value.
+static int differs(const char *what) {
+    CYW43_WARN("access point: the radio did not keep %s\n", what);
+    return -CYW43_EIO;
+}
+
+// The driver calls this once the radio has accepted every setting, and before the
+// access point is on the air (ctf12-cyw43-ap.patch). Any value but 0 stops the
+// start. An accepted setting can still be a changed one, so the radio is asked for
+// all of them but the key. Nothing here reads the key.
 int zeniba_ap_before_up(cyw43_ll_t *ll) {
-    // The driver drops the answers of its own writes, so only the radio can say
-    // that the network will be protected.
-    uint32_t wsec, auth;
-    if (!read_back(ll, "bsscfg:wsec", &wsec) || (wsec & 0xffu) != WSEC_AES) {
-        return -CYW43_EIO;
+    const cyw43_t *self = zrb_cyw43();
+    uint8_t buf[12 + 4 + 36]; // the longest: bsscfg:ssid
+    int rc;
+
+    // The network will be protected, with WPA2 and AES and nothing older.
+    if ((rc = read_back(ll, "bsscfg:wsec", buf, 28)) != 0) {
+        return rc;
     }
-    if (!read_back(ll, "bsscfg:wpa_auth", &auth) || (auth & WPA2_AUTH_PSK) == 0 ||
-        (auth & ~(WPA2_AUTH_PSK | WPA_AUTH_PSK)) != 0) {
-        return -CYW43_EIO;
+    if ((le32(buf) & 0xffu) != WSEC_AES) {
+        return differs("bsscfg:wsec");
     }
-    // The client limit. What the radio took shows in capabilities(). H02 checks
-    // that the radio keeps to it; until then the DHCP pool of 8 is the limit.
-    uint8_t buf[28];
-    size_t n = put_name(buf, "bsscfg:maxassoc", CYW43_ITF_AP);
+    if ((rc = read_back(ll, "bsscfg:wpa_auth", buf, 28)) != 0) {
+        return rc;
+    }
+    if (le32(buf) != WPA2_AUTH_PSK) {
+        return differs("bsscfg:wpa_auth");
+    }
+
+    // The name is the one the wearer sees, and the channel the one that was asked.
+    if ((rc = read_back(ll, "bsscfg:ssid", buf, sizeof buf)) != 0) {
+        return rc;
+    }
+    if (le32(buf) != self->ap_ssid_len || self->ap_ssid_len > 32 ||
+        memcmp(buf + 4, self->ap_ssid, self->ap_ssid_len) != 0) {
+        return differs("bsscfg:ssid");
+    }
+    memset(buf, 0, 12); // the channel of the hardware, the one set, the one of a scan
+    if ((rc = zeniba_ap_command(ll, "the channel", GET_CHANNEL, 12, buf, CYW43_ITF_STA)) != 0) {
+        return rc;
+    }
+    if (le32(buf + 4) != self->ap_channel) {
+        return differs("the channel");
+    }
+
+    // The client limit. H02 checks that the radio keeps to it.
+    size_t n = put_name(buf, "bsscfg:maxassoc");
     memset(buf + n, 0, 4);
     buf[n] = ZNRC_CLIENTS;
-    if (cyw43_ll_ioctl(ll, CYW43_IOCTL_SET_VAR, n + 4, buf, CYW43_ITF_STA) != 0) {
-        return -CYW43_EIO;
+    if ((rc = zeniba_ap_command(ll, "bsscfg:maxassoc", CYW43_IOCTL_SET_VAR, n + 4, buf,
+        CYW43_ITF_STA)) != 0 || (rc = read_back(ll, "bsscfg:maxassoc", buf, 28)) != 0) {
+        return rc;
     }
-    // CTF13: set the event profile (rates, beacon interval, width, power) here and
-    // read each value back. Return an error for a value that is not as asked: then
-    // no access point starts with a profile that was not verified.
+    if (le32(buf) != ZNRC_CLIENTS) {
+        return differs("bsscfg:maxassoc");
+    }
+
+    // CTF13: set the event profile (rates, beacon interval, width, power) here with
+    // zeniba_ap_command() and read each value back. Return an error for a value that
+    // is not as asked: then no access point starts with a profile that was not
+    // verified.
     return 0;
 }
 

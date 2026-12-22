@@ -9,6 +9,8 @@
 
 #define CTR_EXIT_REBOOT 77
 #define CTR_EXIT_DEFECT 78
+#define CTR_PHONES 12u
+#define CTR_CONNS 20u
 
 typedef struct {
     bool power, loaded, ap_up;
@@ -35,8 +37,12 @@ void ctr_enter(uint8_t slot, uint32_t generation);
 void ctr_core(int n);
 int ctr_core_now(void);
 
-void ctr_chip_fault(uint32_t in_calls, bool stays);
-void ctr_chip_set(bool stuck, bool plain);
+void ctr_chip_fault(uint32_t in_calls, const char *name, uint8_t kind);
+void ctr_chip_stuck(void);
+void ctr_chip_lie(const char *what, uint32_t value);
+char *ctr_chip_log(void);
+const void *ctr_driver(size_t *len);
+const char *ctr_printed(void);
 void ctr_no_spin_lock(void);
 void ctr_defect(const char *what);
 ctr_chip_t ctr_chip(void);

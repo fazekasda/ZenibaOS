@@ -187,19 +187,53 @@ static mp_obj_t t_key(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_key_obj, t_key);
 
-// fault(n, stays): the n-th call to the chip from now fails, or all from it on.
-static mp_obj_t t_fault(mp_obj_t n, mp_obj_t stays) {
-    ctr_chip_fault((uint32_t)mp_obj_get_int(n), mp_obj_is_true(stays));
+// fault(at, kind): what happens to a command to the chip (chip.h). at is its name, for
+// the first of that name, or its number from now. 0: nothing.
+static mp_obj_t t_fault(mp_obj_t at, mp_obj_t kind) {
+    bool name = mp_obj_is_str(at);
+    ctr_chip_fault(name ? 0 : (uint32_t)mp_obj_get_int(at), name ? qstr_str(mp_obj_str_get_qstr(at)) : NULL,
+        (uint8_t)mp_obj_get_int(kind));
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(t_fault_obj, t_fault);
 
-// broken(the power pin sticks, the radio loses the security setting)
-static mp_obj_t t_broken(mp_obj_t stuck, mp_obj_t plain) {
-    ctr_chip_set(mp_obj_is_true(stuck), mp_obj_is_true(plain));
+// The names of the commands since the last call, one on a line.
+static mp_obj_t t_commands(void) {
+    char *log = ctr_chip_log();
+    mp_obj_t names = text(log);
+    log[0] = 0;
+    return names;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_commands_obj, t_commands);
+
+// The power pin stays high from now on.
+static mp_obj_t t_stuck(void) {
+    ctr_chip_stuck();
     return mp_const_none;
 }
-static MP_DEFINE_CONST_FUN_OBJ_2(t_broken_obj, t_broken);
+static MP_DEFINE_CONST_FUN_OBJ_0(t_stuck_obj, t_stuck);
+
+// lie(setting, value): the radio accepts the setting and keeps this value.
+static mp_obj_t t_lie(mp_obj_t what, mp_obj_t value) {
+    ctr_chip_lie(qstr_str(mp_obj_str_get_qstr(what)), (uint32_t)mp_obj_get_int(value));
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(t_lie_obj, t_lie);
+
+// holds(data): the driver has it somewhere in its memory.
+static mp_obj_t t_holds(mp_obj_t data) {
+    mp_buffer_info_t b;
+    mp_get_buffer_raise(data, &b, MP_BUFFER_READ);
+    size_t n;
+    const void *p = ctr_driver(&n);
+    return mp_obj_new_bool(memmem(p, n, b.buf, b.len) != NULL);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_holds_obj, t_holds);
+
+static mp_obj_t t_printed(void) {
+    return text(ctr_printed());
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_printed_obj, t_printed);
 
 // ---- phones ------------------------------------------------------------------------
 
@@ -212,25 +246,25 @@ static uint32_t index_of(mp_obj_t o, uint32_t n) {
 }
 
 static mp_obj_t t_join(mp_obj_t i) {
-    return mp_obj_new_bool(ctr_phone_join(index_of(i, 6)));
+    return mp_obj_new_bool(ctr_phone_join(index_of(i, CTR_PHONES)));
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(t_join_obj, t_join);
 
 static mp_obj_t t_part(mp_obj_t i) {
-    ctr_phone_part(index_of(i, 6));
+    ctr_phone_part(index_of(i, CTR_PHONES));
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(t_part_obj, t_part);
 
 static mp_obj_t t_lease(mp_obj_t i) {
-    ctr_phone_lease(index_of(i, 6));
+    ctr_phone_lease(index_of(i, CTR_PHONES));
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(t_lease_obj, t_lease);
 
 // (associated, DHCP state, address, requests, answers, frames heard)
 static mp_obj_t t_phone(mp_obj_t i) {
-    ctr_phone_t p = ctr_phone(index_of(i, 6));
+    ctr_phone_t p = ctr_phone(index_of(i, CTR_PHONES));
     uint8_t ip[4] = {(uint8_t)(p.ip >> 24), (uint8_t)(p.ip >> 16), (uint8_t)(p.ip >> 8), (uint8_t)p.ip};
     mp_obj_t items[] = {
         mp_obj_new_bool(p.assoc), MP_OBJ_NEW_SMALL_INT(p.dhcp), mp_obj_new_bytes(ip, 4),
@@ -243,7 +277,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(t_phone_obj, t_phone);
 // connect(connection, phone, port, window)
 static mp_obj_t t_connect(size_t n_args, const mp_obj_t *a) {
     (void)n_args;
-    ctr_connect(index_of(a[0], 20), index_of(a[1], 6), (uint16_t)mp_obj_get_int(a[2]), (uint16_t)mp_obj_get_int(a[3]));
+    ctr_connect(index_of(a[0], CTR_CONNS), index_of(a[1], CTR_PHONES), (uint16_t)mp_obj_get_int(a[2]), (uint16_t)mp_obj_get_int(a[3]));
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(t_connect_obj, 4, 4, t_connect);
@@ -254,7 +288,7 @@ static mp_obj_t t_send(size_t n_args, const mp_obj_t *a) {
     (void)n_args;
     mp_buffer_info_t b;
     mp_get_buffer_raise(a[1], &b, MP_BUFFER_READ);
-    ctr_send(index_of(a[0], 20), b.buf, b.len, (uint32_t)mp_obj_get_int(a[2]), (uint8_t)mp_obj_get_int(a[3]));
+    ctr_send(index_of(a[0], CTR_CONNS), b.buf, b.len, (uint32_t)mp_obj_get_int(a[2]), (uint8_t)mp_obj_get_int(a[3]));
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(t_send_obj, 4, 4, t_send);
@@ -266,21 +300,21 @@ static mp_obj_t t_event(mp_obj_t type, mp_obj_t status, mp_obj_t reason) {
 static MP_DEFINE_CONST_FUN_OBJ_3(t_event_obj, t_event);
 
 static mp_obj_t t_fragments(mp_obj_t i, mp_obj_t n) {
-    ctr_fragments(index_of(i, 6), (uint32_t)mp_obj_get_int(n));
+    ctr_fragments(index_of(i, CTR_PHONES), (uint32_t)mp_obj_get_int(n));
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(t_fragments_obj, t_fragments);
 
 // deaf(connection, on): the client acknowledges nothing. on None: it is gone.
 static mp_obj_t t_deaf(mp_obj_t k, mp_obj_t on) {
-    ctr_conn_set(index_of(k, 20), mp_obj_is_true(on), on != mp_const_none);
+    ctr_conn_set(index_of(k, CTR_CONNS), mp_obj_is_true(on), on != mp_const_none);
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(t_deaf_obj, t_deaf);
 
 // (connected, the badge closed, reset, bytes not acknowledged, bytes received)
 static mp_obj_t t_conn(mp_obj_t k) {
-    ctr_conn_t c = ctr_conn(index_of(k, 20));
+    ctr_conn_t c = ctr_conn(index_of(k, CTR_CONNS));
     mp_obj_t items[] = {
         mp_obj_new_bool(c.connected), mp_obj_new_bool(c.fin), mp_obj_new_bool(c.rst),
         mp_obj_new_int_from_uint(c.unacked), MP_OBJ_NEW_SMALL_INT(c.in_len),
@@ -290,7 +324,7 @@ static mp_obj_t t_conn(mp_obj_t k) {
 static MP_DEFINE_CONST_FUN_OBJ_1(t_conn_obj, t_conn);
 
 static mp_obj_t t_received(mp_obj_t k) {
-    ctr_conn_t c = ctr_conn(index_of(k, 20));
+    ctr_conn_t c = ctr_conn(index_of(k, CTR_CONNS));
     return mp_obj_new_bytes(c.in, c.in_len);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(t_received_obj, t_received);
@@ -430,7 +464,11 @@ static const mp_rom_map_elem_t globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_chip), MP_ROM_PTR(&t_chip_obj)},
     {MP_ROM_QSTR(MP_QSTR_key), MP_ROM_PTR(&t_key_obj)},
     {MP_ROM_QSTR(MP_QSTR_fault), MP_ROM_PTR(&t_fault_obj)},
-    {MP_ROM_QSTR(MP_QSTR_broken), MP_ROM_PTR(&t_broken_obj)},
+    {MP_ROM_QSTR(MP_QSTR_commands), MP_ROM_PTR(&t_commands_obj)},
+    {MP_ROM_QSTR(MP_QSTR_stuck), MP_ROM_PTR(&t_stuck_obj)},
+    {MP_ROM_QSTR(MP_QSTR_lie), MP_ROM_PTR(&t_lie_obj)},
+    {MP_ROM_QSTR(MP_QSTR_holds), MP_ROM_PTR(&t_holds_obj)},
+    {MP_ROM_QSTR(MP_QSTR_printed), MP_ROM_PTR(&t_printed_obj)},
     {MP_ROM_QSTR(MP_QSTR_join), MP_ROM_PTR(&t_join_obj)},
     {MP_ROM_QSTR(MP_QSTR_part), MP_ROM_PTR(&t_part_obj)},
     {MP_ROM_QSTR(MP_QSTR_lease), MP_ROM_PTR(&t_lease_obj)},

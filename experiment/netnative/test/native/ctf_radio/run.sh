@@ -47,6 +47,10 @@ apply "$stage" ctf12-service-radio
 apply "$stage" ctf20-session-zero
 cp -R --no-preserve=mode "$cyw43" "$work/cyw43"
 apply "$work/cyw43" ctf12-cyw43-ap
+# The driver keeps two pointers in its state, which take two words more on this host.
+# A static_assert of the driver checks the sum.
+sed -i '/^#define CYW43_LL_STATE_SIZE_WORDS (526 + 1 + /s/526/528/' "$work/cyw43/src/cyw43_ll.h"
+grep -q 'STATE_SIZE_WORDS (528 + 1 + ' "$work/cyw43/src/cyw43_ll.h"
 cp -R --no-preserve=mode "$mpy" "$work/mp"
 apply "$work/mp" n50-ap-dhcp-server
 apply "$work/mp" ctf12-network-cyw43

@@ -2,7 +2,7 @@
 #
 # CTF12: the N45 service user module from a source tree that run.sh patched as
 # the CTF image does, plus the HTTP server with its lwIP transport, the radio
-# runtime, the pinned driver's control and lwIP files and the patched DHCP server
+# runtime, the pinned driver's control, low-level and lwIP files and the patched DHCP server
 # of the access point. chip.h plays the radio chip, the phones and the runtime.
 CTR_DIR := $(USERMOD_DIR)
 CTR_HOST := $(ZSVC_ROOT)/experiment/netnative/test/native/service_host/usermod
@@ -29,6 +29,7 @@ SRC_USERMOD += $(ZSVC_RUNTIME)/znet_ctf_radio.c
 SRC_USERMOD += $(ZSVC_NET)/ap.c
 SRC_USERMOD += $(CTR_DRIVER)/cyw43_ctrl.c
 SRC_USERMOD += $(CTR_DRIVER)/cyw43_lwip.c
+SRC_USERMOD += $(CTR_DIR)/cyw43_ll_host.c
 SRC_USERMOD += $(CTR_DIR)/dhcpserver_host.c
 SRC_USERMOD += $(CTR_DIR)/ctfradiotest.c
 

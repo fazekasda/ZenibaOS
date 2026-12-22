@@ -4,13 +4,18 @@
 // nsvctest.c includes this file in place of its own driver fakes (ZNSVC_CHIP).
 //
 // The pinned driver runs for real, with the patches of the CTF image: its control
-// file, its lwIP file and its locks. This file is what stands below it:
+// file, its low-level file (cyw43_ll_host.c), its lwIP file and its locks. This file
+// is what stands below it:
 //
 //   power     the WL_REG_ON pin. Without power the chip forgets everything, and
-//             a call to it counts as a defect.
-//   chip      the cyw43_ll_* calls. Each counts, and the test makes one of them
-//             fail, or all from one on. Packets and events that wait are handed up
-//             inside cyw43_poll() and inside a radio command, as the driver does.
+//             a transfer to it counts as a defect.
+//   chip      the SPI registers and the frames of the bus. The firmware download is
+//             left out (cyw43_ll_bus_init). A frame is a packet or a command. The
+//             chip queues its answers, events and packets in one row, and the driver
+//             takes them from there, so what waits is handed up inside a command as
+//             on the badge. Each command counts. The test makes one of them fail,
+//             or all from one on: the chip refuses it (an answer with an error, which
+//             the pinned driver takes for a success) or does not answer.
 //   phones    associate, lease an address and speak TCP by themselves, outside
 //             lwIP. The test sends any segment it wants in their name.
 //   home      the station's network: ARP here, DHCP and DNS in nsvctest.c.
@@ -20,6 +25,7 @@
 // A defect that no single check would see is kept in chip.defect and read at the
 // end of every scenario.
 
+#include <stdarg.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -30,20 +36,21 @@
 #include "shared/netutils/netutils.h"
 
 #include "../net/ap.h"
+#include "cyw43_internal.h"
+#include "cyw43_spi.h"
+
 #include "ctfradiotest.h"
 #include "znet_ctf_radio.h"
 
-#define PHONES 6u
-#define CONNS 20u
+#define PHONES CTR_PHONES
+#define CONNS CTR_CONNS
 #define CONN_IN 32768u
-#define RX_MAX 256u
-#define EVENTS_MAX 32u
+#define FRAMES 320u
 
 typedef struct {
-    uint8_t itf;
     uint16_t len;
-    uint8_t data[1520];
-} eth_t;
+    uint8_t data[1536];
+} frame_t;
 
 typedef struct {
     bool assoc;
@@ -67,21 +74,31 @@ static struct {
     bool power;   // WL_REG_ON
     bool stuck;   // the pin does not go low
     bool loaded;  // the firmware runs
-    bool ap_ready, ap_up;
-    bool plain;   // the radio loses the write of the security type
+    bool up;      // the interface
+    bool ap_up;
     uint8_t ssid[32], key[64];
     size_t ssid_len, key_len;
     uint32_t channel, wsec, wpa_auth, maxassoc;
+    struct {
+        uint32_t wsec, wpa_auth;
+        size_t key_len;
+    } sta;
+    uint32_t pm[4]; // the power saving of the station, until WLC_SET_PM
+    const char *lie; // the radio accepts this setting and keeps another value
+    uint32_t lie_value;
     uint32_t ap_ups, power_ups;
     uint32_t calls, fault_at;
-    bool fault_stays;
-    const char *fault, *defect;
-    void *cb;
-    cyw43_async_event_t events[EVENTS_MAX];
-    uint32_t n_events;
-    eth_t rx[RX_MAX]; // to the badge
-    uint32_t rx_head, rx_n, rx_lost;
-    bool handing_up;
+    const char *fault_name;
+    uint8_t fault_kind;
+    bool dead;
+    char fault[48];
+    char log[2048]; // the names of the commands, one on a line
+    const char *defect;
+    uint8_t sequence; // of the next frame of the driver
+    uint8_t credit;   // the last one that a frame told the driver
+    uint8_t sleep_csr;
+    frame_t frames[FRAMES]; // to the badge
+    uint32_t head, n, rx_lost;
     phone_t phones[PHONES];
     conn_t conns[CONNS];
 } chip;
@@ -246,12 +263,29 @@ uint32_t cyw43_hal_ticks_ms(void) {
     return ticks_ms;
 }
 
+uint32_t cyw43_hal_ticks_us(void) {
+    return ticks_ms * 1000u;
+}
+
+static void pass(uint32_t ms) {
+    ticks_ms += ms;
+}
+
+// The wait between two looks for an answer.
+void ctr_wait(void) {
+    pass(1);
+}
+
 void cyw43_delay_ms(uint32_t ms) {
     if (lock_depth <= 0) {
         defect("the driver waits without its lock");
     }
-    ticks_ms += ms;
+    pass(ms);
     fake_wait();
+}
+
+void cyw43_delay_us(uint32_t us) {
+    pass((us + 999u) / 1000u);
 }
 
 void netutils_ethernet_trace(const mp_print_t *print, size_t len, const uint8_t *buf, unsigned int flags) {
@@ -264,10 +298,14 @@ void netutils_ethernet_trace(const mp_print_t *print, size_t len, const uint8_t 
 // ---- power -----------------------------------------------------------------------
 
 static void forget_firmware(void) {
-    chip.loaded = chip.ap_ready = chip.ap_up = false;
-    chip.n_events = chip.rx_n = 0;
+    chip.loaded = chip.up = chip.ap_up = false;
+    chip.n = 0;
     memset(chip.key, 0, sizeof chip.key);
-    chip.key_len = 0;
+    chip.key_len = chip.ssid_len = 0;
+    chip.channel = chip.wsec = chip.wpa_auth = 0;
+    chip.maxassoc = 10;
+    chip.sequence = 0;
+    chip.credit = 1;
     for (uint32_t i = 0; i < PHONES; ++i) {
         chip.phones[i].assoc = false;
     }
@@ -283,6 +321,9 @@ void cyw43_hal_pin_config(int pin, int mode, int pull, int alt) {
 }
 
 int cyw43_hal_pin_read(int pin) {
+    if (pin == CYW43_PIN_WL_HOST_WAKE) {
+        return chip.power && chip.n != 0;
+    }
     return pin == CYW43_PIN_WL_REG_ON ? chip.power : 0;
 }
 
@@ -306,9 +347,22 @@ void cyw43_hal_get_mac(int idx, uint8_t mac[6]) {
 
 // ---- the chip --------------------------------------------------------------------
 
-// A call that the driver makes to the chip. True if it fails.
-static bool fails(const char *what) {
-    chip.calls++;
+static uint32_t get_le32(const uint8_t *p) {
+    return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void put_le16(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void put_le32(uint8_t *p, uint32_t v) {
+    put_le16(p, v);
+    put_le16(p + 2, v >> 16);
+}
+
+// Every transfer on the bus. False if the chip has no power.
+static bool on_bus(void) {
     if (lock_depth <= 0) {
         defect("the chip was called without the driver's lock");
     }
@@ -317,64 +371,107 @@ static bool fails(const char *what) {
     }
     if (!chip.power) {
         defect("the chip was called without power");
-        return true;
+        return false;
     }
-    if (chip.fault_at != 0 && (chip.calls == chip.fault_at || (chip.fault_stays && chip.calls > chip.fault_at))) {
-        if (chip.fault == NULL) {
-            chip.fault = what;
-        }
-        return true;
+    return true;
+}
+
+// The faults that the test asks for with fault().
+enum { FAULT_NONE, FAULT_REFUSED, FAULT_LOST, FAULT_DEAD, FAULT_REFUSES, FAULT_FLAGGED, FAULT_UNHEARD };
+
+static uint8_t fault(const char *what) {
+    chip.calls++;
+    size_t n = strlen(chip.log);
+    snprintf(chip.log + n, sizeof chip.log - n, "%s\n", what);
+    if (chip.dead) {
+        return FAULT_DEAD;
     }
-    return false;
+    bool hit = chip.fault_name != NULL ? chip.fault[0] == 0 && strcmp(chip.fault_name, what) == 0 :
+        chip.fault_at != 0 && (chip.calls == chip.fault_at ||
+            (chip.fault_kind == FAULT_REFUSES && chip.calls > chip.fault_at));
+    if (!hit) {
+        return FAULT_NONE;
+    }
+    if (chip.fault[0] == 0) {
+        snprintf(chip.fault, sizeof chip.fault, "%s", what);
+    }
+    chip.dead = chip.fault_kind == FAULT_DEAD;
+    return chip.fault_kind;
+}
+
+// A frame for the badge, with a body of n bytes after the bus header, or NULL if
+// there is no room.
+static uint8_t *frame(uint8_t channel, uint8_t header, size_t n) {
+    size_t len = header + n;
+    if (chip.dead) {
+        return NULL;
+    }
+    if (!chip.loaded || chip.n == FRAMES || len > sizeof chip.frames[0].data) {
+        chip.rx_lost++;
+        return NULL;
+    }
+    frame_t *f = &chip.frames[(chip.head + chip.n++) % FRAMES];
+    f->len = (uint16_t)len;
+    memset(f->data, 0, len);
+    put_le16(f->data, (uint32_t)len);
+    put_le16(f->data + 2, ~(uint32_t)len & 0xffffu);
+    f->data[5] = channel;
+    f->data[7] = header;
+    f->data[9] = chip.credit = (uint8_t)(chip.sequence + 16u);
+    return f->data + header;
+}
+
+// The driver may send a number of frames until a frame of the chip allows more. If
+// it is about to run out, the chip sends one without a body. It goes first, as the
+// driver drops the packets that it finds while it waits for this.
+static void give_credit(void) {
+    if (chip.dead || (uint8_t)(chip.credit - chip.sequence) > 4u) {
+        return;
+    }
+    if (chip.n == FRAMES) {
+        defect("the driver may send nothing more");
+        return;
+    }
+    uint32_t head = (chip.head + FRAMES - 1u) % FRAMES;
+    frame_t *f = &chip.frames[head];
+    chip.head = head;
+    chip.n++;
+    f->len = 12;
+    memset(f->data, 0, 12);
+    put_le16(f->data, 12);
+    put_le16(f->data + 2, 0xffffu - 12u);
+    f->data[7] = 12;
+    f->data[9] = chip.credit = (uint8_t)(chip.sequence + 16u);
+}
+
+static void event_of(uint8_t itf, uint32_t type, uint32_t status, uint16_t flags, uint32_t reason) {
+    uint8_t *b = frame(1, 14, 8 + 24 + 48);
+    if (b == NULL) {
+        return;
+    }
+    b[3] = 1; // 4 bytes more before the packet
+    uint8_t *e = b + 8;
+    e[12] = 0x88;
+    e[13] = 0x6c;
+    e[20] = 0x10;
+    e[21] = 0x18;
+    e += 24;
+    put16(e + 2, flags);
+    put32(e + 4, type);
+    put32(e + 8, status);
+    put32(e + 12, reason);
+    e[46] = itf;
 }
 
 static void event(uint8_t itf, uint32_t type, uint32_t status, uint16_t flags) {
-    if (chip.n_events < EVENTS_MAX) {
-        cyw43_async_event_t *e = &chip.events[chip.n_events++];
-        memset(e, 0, sizeof *e);
-        e->interface = itf;
-        e->event_type = type;
-        e->status = status;
-        e->flags = flags;
-    }
-}
-
-static void hand_up(void) {
-    if (chip.handing_up) {
-        return;
-    }
-    chip.handing_up = true;
-    static cyw43_async_event_t events[EVENTS_MAX];
-    uint32_t n = chip.n_events;
-    memcpy(events, chip.events, n * sizeof events[0]);
-    chip.n_events = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        cyw43_cb_process_async_event(chip.cb, &events[i]);
-    }
-    static eth_t f;
-    while (chip.rx_n > 0) {
-        f = chip.rx[chip.rx_head];
-        chip.rx_head = (chip.rx_head + 1) % RX_MAX;
-        chip.rx_n--;
-        cyw43_cb_process_ethernet(chip.cb, f.itf, f.len, f.data);
-    }
-    chip.handing_up = false;
-}
-
-void cyw43_ll_init(cyw43_ll_t *self, void *cb_data) {
-    (void)self;
-    chip.cb = cb_data;
-}
-
-void cyw43_ll_deinit(cyw43_ll_t *self) {
-    (void)self;
+    event_of(itf, type, status, flags, 0);
 }
 
 int cyw43_ll_bus_init(cyw43_ll_t *self, const uint8_t *mac) {
     (void)self;
     (void)mac;
     fake_wait();
-    if (fails("firmware download")) {
+    if (!on_bus() || fault("firmware download") != FAULT_NONE) {
         return -CYW43_EIO;
     }
     chip.loaded = true;
@@ -385,95 +482,8 @@ int cyw43_ll_bus_init(cyw43_ll_t *self, const uint8_t *mac) {
     return 0;
 }
 
-int cyw43_ll_wifi_get_mac(cyw43_ll_t *self, uint8_t *addr) {
+void cyw43_spi_deinit(cyw43_int_t *self) {
     (void)self;
-    memcpy(addr, badge_mac, 6);
-    return 0;
-}
-
-void cyw43_ll_bus_sleep(cyw43_ll_t *self, bool can_sleep) {
-    (void)self;
-    (void)can_sleep;
-}
-
-bool cyw43_ll_has_work(cyw43_ll_t *self) {
-    (void)self;
-    return chip.n_events != 0 || chip.rx_n != 0;
-}
-
-void cyw43_ll_process_packets(cyw43_ll_t *self) {
-    (void)self;
-    hand_up();
-}
-
-int cyw43_ll_wifi_on(cyw43_ll_t *self, uint32_t country) {
-    (void)self;
-    if (country != ((uint32_t)'X' | (uint32_t)'X' << 8)) {
-        defect("the radio starts with another country");
-    }
-    return fails("wifi on") ? -CYW43_EIO : 0;
-}
-
-int cyw43_ll_wifi_pm(cyw43_ll_t *self, uint32_t pm, uint32_t ret, uint32_t bcn, uint32_t dtim, uint32_t assoc) {
-    (void)self;
-    if (fails("power saving")) {
-        return -CYW43_EIO;
-    }
-    drv.pm = cyw43_pm_value((uint8_t)pm, (uint16_t)ret, (uint8_t)bcn, (uint8_t)dtim, (uint8_t)assoc);
-    drv.pms++;
-    return 0;
-}
-
-int cyw43_ll_wifi_get_pm(cyw43_ll_t *self, uint32_t *pm, uint32_t *ret, uint32_t *bcn, uint32_t *dtim, uint32_t *assoc) {
-    (void)self;
-    *pm = *ret = *bcn = *dtim = *assoc = 0;
-    return 0;
-}
-
-int cyw43_ll_wifi_scan(cyw43_ll_t *self, cyw43_wifi_scan_options_t *opts) {
-    (void)self;
-    (void)opts;
-    return fails("scan") ? -CYW43_EIO : 0;
-}
-
-int cyw43_ll_wifi_join(cyw43_ll_t *self, size_t ssid_len, const uint8_t *ssid, size_t key_len, const uint8_t *key,
-    uint32_t auth_type, const uint8_t *bssid, uint32_t channel) {
-    (void)self;
-    (void)key;
-    (void)bssid;
-    if (chip.ap_up) {
-        defect("a join while the access point is on the air");
-    }
-    fake_wait();
-    // A join sends several commands, and what waits is handed up before the last.
-    hand_up();
-    if (fails("join")) {
-        return -CYW43_EIO;
-    }
-    drv.joins++;
-    memset(drv.ssid, 0, sizeof drv.ssid);
-    memcpy(drv.ssid, ssid, ssid_len);
-    drv.ssid_len = (uint8_t)ssid_len;
-    drv.auth = auth_type;
-    drv.key_len = key_len;
-    drv.channel = channel;
-    drv.associated = true;
-    drv.link = CYW43_LINK_JOIN;
-    event(CYW43_ITF_STA, CYW43_EV_AUTH, 0, 0);
-    event(CYW43_ITF_STA, CYW43_EV_LINK, 0, 1);
-    event(CYW43_ITF_STA, CYW43_EV_PSK_SUP, 6, 0);
-    return 0;
-}
-
-void cyw43_ll_wifi_set_wpa_auth(cyw43_ll_t *self) {
-    (void)self;
-}
-
-void cyw43_ll_wifi_rejoin(cyw43_ll_t *self) {
-    (void)self;
-    if (chip.ap_up) {
-        defect("the station joined beside the access point");
-    }
 }
 
 void ctr_responder(int itf) {
@@ -483,143 +493,146 @@ void ctr_responder(int itf) {
 }
 
 void ctr_event(uint32_t type, uint32_t status, uint32_t reason) {
-    event(CYW43_ITF_AP, type, status, 0);
-    if (chip.n_events != 0) {
-        chip.events[chip.n_events - 1].reason = reason;
-    }
+    event_of(CYW43_ITF_AP, type, status, 0, reason);
 }
 
-int cyw43_ll_wifi_get_bssid(cyw43_ll_t *self, uint8_t *bssid) {
+// The registers that the driver uses once the firmware runs.
+
+int cyw43_read_reg_u8(cyw43_int_t *self, uint32_t fn, uint32_t reg) {
     (void)self;
-    memcpy(bssid, drv.bssid, 6);
+    // SDIO_SLEEP_CSR, the only one: the chip is awake as soon as it is asked.
+    if (!on_bus() || fn != BACKPLANE_FUNCTION || reg != 0x1001fu) {
+        defect("a read of a register that nothing here should read");
+    }
+    return chip.sleep_csr != 0 ? 3 : 0;
+}
+
+int cyw43_write_reg_u8(cyw43_int_t *self, uint32_t fn, uint32_t reg, uint32_t v) {
+    (void)self;
+    if (!on_bus() || fn != BACKPLANE_FUNCTION || reg != 0x1001fu) {
+        defect("a write to a register that nothing here should write");
+    }
+    chip.sleep_csr = (uint8_t)v;
     return 0;
 }
 
-int cyw43_ll_wifi_update_multicast_filter(cyw43_ll_t *self, uint8_t *addr, bool add) {
+int cyw43_read_reg_u16(cyw43_int_t *self, uint32_t fn, uint32_t reg) {
+    (void)self;
+    return on_bus() && fn == BUS_FUNCTION && reg == SPI_INTERRUPT_REGISTER && chip.n != 0 ? F2_PACKET_AVAILABLE : 0;
+}
+
+int cyw43_write_reg_u16(cyw43_int_t *self, uint32_t fn, uint32_t reg, uint16_t v) {
+    (void)self;
+    (void)fn;
+    (void)reg;
+    (void)v;
+    on_bus();
+    return 0;
+}
+
+uint32_t cyw43_read_reg_u32(cyw43_int_t *self, uint32_t fn, uint32_t reg) {
+    (void)self;
+    if (!on_bus() || fn != BUS_FUNCTION || reg != SPI_STATUS_REGISTER || chip.n == 0) {
+        return 0;
+    }
+    return GSPI_PACKET_AVAILABLE | (uint32_t)chip.frames[chip.head].len << 9;
+}
+
+int cyw43_write_reg_u32(cyw43_int_t *self, uint32_t fn, uint32_t reg, uint32_t v) {
+    (void)self;
+    (void)fn;
+    (void)reg;
+    (void)v;
+    defect("a register that nothing here should write");
+    return 0;
+}
+
+int cyw43_read_bytes(cyw43_int_t *self, uint32_t fn, uint32_t addr, size_t len, uint8_t *buf) {
     (void)self;
     (void)addr;
-    (void)add;
-    return 0;
-}
-
-int cyw43_ll_gpio_set(cyw43_ll_t *self, int gpio_n, bool gpio_en) {
-    (void)self;
-    (void)gpio_n;
-    (void)gpio_en;
-    return 0;
-}
-
-int cyw43_ll_gpio_get(cyw43_ll_t *self, int gpio_n, bool *gpio_en) {
-    (void)self;
-    (void)gpio_n;
-    *gpio_en = false;
-    return 0;
-}
-
-static uint32_t get_le32(const uint8_t *p) {
-    return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-
-static void put_le32(uint8_t *p, uint32_t v) {
-    for (int i = 0; i < 4; ++i) {
-        p[i] = (uint8_t)(v >> 8 * i);
-    }
-}
-
-int cyw43_ll_ioctl(cyw43_ll_t *self, uint32_t cmd, size_t len, uint8_t *buf, uint32_t iface) {
-    (void)self;
-    (void)iface;
-    // The driver hands up what waits while it waits for the answer.
-    hand_up();
-    if (cmd == CYW43_IOCTL_SET_DISASSOC) {
-        if (fails("leave")) {
-            return -CYW43_EIO;
-        }
-        drv.leaves++;
-        if (chip.ap_up) {
-            defect("the station left beside the access point");
-        }
-        drv.associated = false;
-        drv.link = CYW43_LINK_DOWN;
-        event(CYW43_ITF_STA, CYW43_EV_DISASSOC, 0, 0);
-        return 0;
-    }
-    if (cmd == CYW43_IOCTL_GET_RSSI) {
-        if (fails("signal strength")) {
-            return -CYW43_EIO;
-        }
-        put_le32(buf, (uint32_t)drv.rssi);
-        return 0;
-    }
-    const char *name = (const char *)buf;
-    size_t n = strnlen(name, len) + 1;
-    if ((cmd != CYW43_IOCTL_GET_VAR && cmd != CYW43_IOCTL_SET_VAR) || n + 4 > len) {
-        defect("a radio command that nothing here should send");
+    if (!on_bus() || fn != WLAN_FUNCTION || chip.n == 0 || len != chip.frames[chip.head].len) {
+        defect("a read that nothing here should make");
         return -CYW43_EIO;
     }
-    if (get_le32(buf + n) != CYW43_ITF_AP) {
-        defect("an access point setting on another interface");
-    }
-    static const char *const names[] = {"bsscfg:wsec", "bsscfg:wpa_auth", "bsscfg:maxassoc"};
-    uint32_t *const vars[] = {&chip.wsec, &chip.wpa_auth, &chip.maxassoc};
-    uint32_t *var = NULL;
-    const char *what = NULL;
-    for (int i = 0; i < 3; ++i) {
-        if (strcmp(name, names[i]) == 0) {
-            var = vars[i];
-            what = names[i];
-        }
-    }
-    if (var == NULL || !chip.ap_ready) {
-        defect("an access point setting that the radio does not have");
-        return -CYW43_EIO;
-    }
-    if (fails(what)) {
-        return -CYW43_EIO;
-    }
-    if (cmd == CYW43_IOCTL_GET_VAR) {
-        memset(buf, 0, len);
-        put_le32(buf, *var);
-    } else {
-        *var = get_le32(buf + n + 4);
-    }
+    memcpy(buf, chip.frames[chip.head].data, len);
+    chip.head = (chip.head + 1) % FRAMES;
+    chip.n--;
     return 0;
 }
 
-#if ZENIBA_AP_UNLOCKED
-int cyw43_ll_wifi_ap_init(cyw43_ll_t *self, size_t ssid_len, const uint8_t *ssid, uint32_t auth, size_t key_len,
-    const uint8_t *key, uint32_t channel) {
-    (void)self;
-    hand_up();
-    if (fails("access point settings")) {
-        return -CYW43_EIO;
+// The commands of the driver (WLC_*, the set and the get of a variable aside).
+static const struct {
+    uint16_t number;
+    bool set;
+    const char *name;
+} commands[] = {
+    {2, true, "up"}, {20, true, "infrastructure"}, {22, true, "authentication"}, {23, false, "bssid"},
+    {26, true, "join"}, {29, false, "channel"}, {30, true, "channel"}, {52, true, "leave"},
+    {64, true, "antenna"}, {78, true, "dtim"}, {86, true, "pm"}, {110, true, "gmode"},
+    {127, false, "rssi"}, {134, true, "wsec"}, {142, true, "band"}, {159, false, "clients"},
+    {165, true, "wpa_auth"}, {268, true, "key"},
+};
+
+// The variables, and which of the two interfaces the command is for. Those of an
+// access point (bsscfg:) name it in their first word.
+static const struct {
+    const char *name;
+    uint8_t itf; // 2: both
+} variables[] = {
+    {"country", 0}, {"bus:txglom", 0}, {"apsta", 0}, {"ampdu_ba_wsize", 0}, {"ampdu_mpdu", 0},
+    {"ampdu_rx_factor", 0}, {"bsscfg:event_msgs", 0}, {"pm2_sleep_ret", 0}, {"bcn_li_bcn", 0},
+    {"bcn_li_dtim", 0}, {"assoc_listen", 0}, {"cur_etheraddr", 0}, {"mcast_list", 0}, {"escan", 0}, {"mfp", 2},
+    {"bsscfg:sup_wpa", 0}, {"bsscfg:sup_wpa2_eapver", 0}, {"bsscfg:sup_wpa_tmo", 0}, {"bss", 0},
+    {"bsscfg:ssid", 0}, {"bsscfg:wsec", 0}, {"bsscfg:wpa_auth", 0}, {"bsscfg:maxassoc", 0}, {"2g_mrate", 1},
+};
+
+// What the radio keeps of a value.
+static uint32_t kept(const char *what, uint32_t v) {
+    return chip.lie != NULL && strcmp(chip.lie, what) == 0 ? chip.lie_value : v;
+}
+
+static int32_t station_leaves(void) {
+    drv.leaves++;
+    if (chip.ap_up) {
+        defect("the station left beside the access point");
     }
-    memcpy(chip.ssid, ssid, ssid_len);
-    chip.ssid_len = ssid_len;
-    memcpy(chip.key, key, key_len);
-    chip.key_len = key_len;
-    chip.channel = channel;
-    chip.wsec = chip.plain ? 0 : auth & 0xffu;
-    chip.wpa_auth = auth == CYW43_AUTH_WPA2_AES_PSK ? 0x84u : 0;
-    chip.maxassoc = 10;
-    chip.ap_ready = true;
+    drv.associated = false;
+    drv.link = CYW43_LINK_DOWN;
+    event(CYW43_ITF_STA, CYW43_EV_DISASSOC, 0, 0);
     return 0;
 }
-#endif
 
-int cyw43_ll_wifi_ap_set_up(cyw43_ll_t *self, bool up) {
-    (void)self;
-    #if !ZENIBA_AP_UNLOCKED
+static int32_t station_joins(const uint8_t *p) {
+    if (chip.ap_up) {
+        defect("a join while the access point is on the air");
+    }
+    fake_wait();
+    drv.joins++;
+    drv.ssid_len = (uint8_t)get_le32(p);
+    memset(drv.ssid, 0, sizeof drv.ssid);
+    memcpy(drv.ssid, p + 4, drv.ssid_len);
+    drv.auth = chip.sta.wsec == 0 ? CYW43_AUTH_OPEN :
+        chip.sta.wpa_auth == 0x80u ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_WPA_TKIP_PSK;
+    drv.key_len = chip.sta.wsec == 0 ? 0 : chip.sta.key_len;
+    drv.channel = CYW43_CHANNEL_NONE;
+    drv.associated = true;
+    drv.link = CYW43_LINK_JOIN;
+    event(CYW43_ITF_STA, CYW43_EV_AUTH, 0, 0);
+    event(CYW43_ITF_STA, CYW43_EV_LINK, 0, 1);
+    event(CYW43_ITF_STA, CYW43_EV_PSK_SUP, 6, 0);
+    return 0;
+}
+
+#define NOT_UP (-4) // as the firmware counts its errors
+#define UNSUPPORTED (-23)
+#define NOT_ASSOCIATED (-30)
+
+static int32_t ap_set_up(bool up) {
     if (up) {
-        return -CYW43_EPERM; // as the patched driver
-    }
-    #endif
-    hand_up();
-    if (fails(up ? "access point up" : "access point down")) {
-        return -CYW43_EIO;
-    }
-    if (up) {
-        if (!chip.ap_ready || chip.wsec != 4 || chip.wpa_auth != 0x84u || chip.key_len < 8) {
+        if (!chip.up || chip.ssid_len == 0) {
+            return NOT_UP;
+        }
+        if (chip.wsec != 4 || chip.wpa_auth != 0x80u || chip.key_len < 8) {
             defect("an access point without protection went on the air");
         }
         if (drv.associated || (cyw43_state.itf_state & 1u << CYW43_ITF_STA) != 0) {
@@ -639,24 +652,212 @@ int cyw43_ll_wifi_ap_set_up(cyw43_ll_t *self, bool up) {
     return 0;
 }
 
-int cyw43_ll_wifi_ap_get_stas(cyw43_ll_t *self, int *num, uint8_t *macs) {
-    (void)self;
-    hand_up();
-    if (fails("client list")) {
-        return -CYW43_EIO;
+// Runs a command. p has its n bytes and gets the answer. The result is the status.
+static int32_t variable(bool set, const char *name, uint8_t *p, size_t n) {
+    size_t skip = strlen(name) + 1;
+    uint8_t *v = p + skip;
+    if (strcmp(name, "country") == 0 && (get_le32(v) != ((uint32_t)'X' | (uint32_t)'X' << 8) || !set)) {
+        defect("the radio starts with another country");
     }
-    int max = (int)chip.maxassoc;
-    if (macs == NULL) {
-        *num = max;
+    if (strcmp(name, "cur_etheraddr") == 0 && !set) {
+        memcpy(p, badge_mac, 6);
         return 0;
     }
-    int n = 0;
-    for (uint32_t i = 0; i < PHONES && n < max && n < *num; ++i) {
-        if (chip.phones[i].assoc) {
-            phone_mac(i, macs + 6 * n++);
+    static const char *const saving[] = {"pm2_sleep_ret", "bcn_li_bcn", "bcn_li_dtim", "assoc_listen"};
+    for (int i = 0; i < 4; ++i) {
+        if (strcmp(name, saving[i]) == 0) {
+            chip.pm[i] = get_le32(v);
         }
     }
-    *num = n;
+    bool bss = strcmp(name, "bss") == 0;
+    uint32_t *const words[] = {&chip.wsec, &chip.wpa_auth, &chip.maxassoc};
+    static const char *const names[] = {"bsscfg:wsec", "bsscfg:wpa_auth", "bsscfg:maxassoc"};
+    uint32_t *word = NULL;
+    for (int i = 0; i < 3; ++i) {
+        if (strcmp(name, names[i]) == 0) {
+            word = words[i];
+        }
+    }
+    bool ssid = strcmp(name, "bsscfg:ssid") == 0;
+    if (!bss && !ssid && word == NULL) {
+        return set ? 0 : UNSUPPORTED;
+    }
+    if (n < skip + 4 + (set ? 4u : 0u) || get_le32(v) != CYW43_ITF_AP) {
+        defect("an access point setting on another interface");
+        return UNSUPPORTED;
+    }
+    if (bss) {
+        if (set) {
+            return ap_set_up(get_le32(v + 4) != 0);
+        }
+        if (!chip.ap_up) {
+            return NOT_ASSOCIATED;
+        }
+        put_le32(p, 1);
+    } else if (ssid && set) {
+        chip.ssid_len = get_le32(v + 4);
+        memcpy(chip.ssid, v + 8, 32);
+        chip.ssid[0] = (uint8_t)kept(name, chip.ssid[0]);
+    } else if (ssid) {
+        if (n < 36) {
+            defect("the answer with the name does not fit");
+            return UNSUPPORTED;
+        }
+        memset(p, 0, n);
+        put_le32(p, (uint32_t)chip.ssid_len);
+        memcpy(p + 4, chip.ssid, 32);
+    } else if (set) {
+        *word = kept(name, word == &chip.wsec ? get_le32(v + 4) & 0xffu : get_le32(v + 4));
+    } else {
+        memset(p, 0, n);
+        put_le32(p, *word);
+    }
+    return 0;
+}
+
+static int32_t command(uint32_t number, uint8_t itf, uint8_t *p, size_t n) {
+    switch (number) {
+        case 2:
+            chip.up = true;
+            return 0;
+        case 23:
+            memcpy(p, drv.bssid, 6);
+            return 0;
+        case 26:
+            return station_joins(p);
+        case 29:
+            put_le32(p, chip.channel);
+            put_le32(p + 4, chip.channel);
+            return 0;
+        case 30:
+            chip.channel = kept("channel", get_le32(p));
+            return 0;
+        case 52:
+            return station_leaves();
+        case 86:
+            drv.pm = cyw43_pm_value((uint8_t)get_le32(p), (uint16_t)chip.pm[0], (uint8_t)chip.pm[1],
+                (uint8_t)chip.pm[2], (uint8_t)chip.pm[3]);
+            drv.pms++;
+            return 0;
+        case 127:
+            put_le32(p, (uint32_t)drv.rssi);
+            return 0;
+        case 134:
+            chip.sta.wsec = get_le32(p);
+            return 0;
+        case 159: {
+            uint32_t max = get_le32(p), k = 0;
+            if (n < 4 + 6 * max) {
+                defect("the answer with the clients does not fit");
+                return UNSUPPORTED;
+            }
+            for (uint32_t i = 0; i < PHONES && k < max; ++i) {
+                if (chip.phones[i].assoc) {
+                    phone_mac(i, p + 4 + 6 * k++);
+                }
+            }
+            put_le32(p, k);
+            return 0;
+        }
+        case 165:
+            chip.sta.wpa_auth = get_le32(p);
+            return 0;
+        case 268:
+            if (itf == CYW43_ITF_AP) {
+                chip.key_len = p[0];
+                memcpy(chip.key, p + 4, sizeof chip.key);
+            } else {
+                chip.sta.key_len = p[0];
+            }
+            return 0;
+        default:
+            return 0;
+    }
+}
+
+static void take_command(const uint8_t *b, size_t n) {
+    uint32_t number = get_le32(b), flags = get_le32(b + 8);
+    uint8_t itf = (uint8_t)(flags >> 12 & 15u);
+    bool set = (flags & 2u) != 0;
+    static uint8_t p[1500];
+    n = get_le32(b + 4);
+    memcpy(p, b + 16, n);
+    bool var = number == 262 || number == 263;
+    const char *name = NULL;
+    if (var && strnlen((const char *)p, n) < n) {
+        for (size_t i = 0; i < MP_ARRAY_SIZE(variables); ++i) {
+            if (strcmp((const char *)p, variables[i].name) == 0 && set == (number == 263) &&
+                (variables[i].itf == itf || variables[i].itf == 2)) {
+                name = variables[i].name;
+            }
+        }
+    }
+    for (size_t i = 0; !var && i < MP_ARRAY_SIZE(commands); ++i) {
+        if (commands[i].number == number && commands[i].set == set) {
+            name = commands[i].name;
+        }
+    }
+    if (name == NULL) {
+        defect("a radio command that nothing here should send");
+        return;
+    }
+    // The name for the test: a read has a question mark, and what the driver sends
+    // for the access point and for the station alike has a mark for the first.
+    char what[48];
+    bool both = (var && (strcmp(name, "mfp") == 0 || strcmp(name, "ampdu_ba_wsize") == 0)) ||
+        number == 268 || number == 110;
+    bool ap = itf == CYW43_ITF_AP || (var && strcmp(name, "ampdu_ba_wsize") == 0 && p[15] == 2);
+    snprintf(what, sizeof what, "%s%s%s", both && ap ? "ap " : "", name, set ? "" : "?");
+    int32_t status = 0;
+    uint8_t kind = fault(what);
+    if (kind == FAULT_LOST || kind == FAULT_DEAD) {
+        return;
+    }
+    if (kind == FAULT_REFUSED || kind == FAULT_REFUSES) {
+        status = UNSUPPORTED;
+    }
+    // The answer comes before the events of the command, so it is made first and
+    // filled in afterwards.
+    static uint8_t unheard[16 + sizeof p];
+    uint8_t *a = kind == FAULT_UNHEARD ? unheard : frame(0, 12, 16 + n);
+    if (a == NULL) {
+        return;
+    }
+    if (kind == FAULT_NONE || kind == FAULT_UNHEARD) {
+        status = var ? variable(set, name, p, n) : command(number, itf, p, n);
+    }
+    put_le32(a, number);
+    put_le32(a + 4, (uint32_t)n);
+    put_le32(a + 8, flags | (status != 0 || kind == FAULT_FLAGGED ? 1u : 0u));
+    put_le32(a + 12, (uint32_t)status);
+    memcpy(a + 16, p, n);
+}
+
+static void take_packet(uint8_t itf, const uint8_t *f, size_t len);
+
+int cyw43_write_bytes(cyw43_int_t *self, uint32_t fn, uint32_t addr, size_t len, const uint8_t *buf) {
+    (void)self;
+    (void)addr;
+    size_t size = buf[0] | (size_t)buf[1] << 8;
+    if (!on_bus() || !chip.loaded || fn != WLAN_FUNCTION || size > len || (size ^ (buf[2] | (size_t)buf[3] << 8)) != 0xffffu ||
+        size < buf[7] + 4u) {
+        defect("a frame that nothing here should send");
+        return -CYW43_EIO;
+    }
+    if (buf[4] != chip.sequence || (uint8_t)(chip.credit - chip.sequence) == 0) {
+        defect("a frame out of turn");
+    }
+    chip.sequence++;
+    if (chip.dead) {
+        return 0;
+    }
+    const uint8_t *b = buf + buf[7];
+    if ((buf[5] & 15u) == 0) {
+        take_command(b, size - buf[7]);
+    } else {
+        take_packet(b[2], b + 4, size - buf[7] - 4u);
+    }
+    give_credit();
     return 0;
 }
 
@@ -668,17 +869,15 @@ void cyw43_schedule_internal_poll_dispatch(void (*func)(void)) {
 // ---- the air ---------------------------------------------------------------------
 
 static void to_badge(uint8_t itf, const uint8_t *to, const uint8_t *from, uint16_t type, const uint8_t *p, size_t len) {
-    if (!chip.loaded || chip.rx_n == RX_MAX || len + 14u > sizeof chip.rx[0].data) {
-        chip.rx_lost++;
+    uint8_t *b = frame(2, 14, 4 + 14 + len);
+    if (b == NULL) {
         return;
     }
-    eth_t *f = &chip.rx[(chip.rx_head + chip.rx_n++) % RX_MAX];
-    f->itf = itf;
-    f->len = (uint16_t)(len + 14u);
-    memcpy(f->data, to, 6);
-    memcpy(f->data + 6, from, 6);
-    put16(f->data + 12, type);
-    memcpy(f->data + 14, p, len);
+    b[2] = itf;
+    memcpy(b + 4, to, 6);
+    memcpy(b + 10, from, 6);
+    put16(b + 16, type);
+    memcpy(b + 18, p, len);
 }
 
 // An IP packet of the station's network (nsvctest.c).
@@ -887,24 +1086,11 @@ static void phone_hears(uint32_t i, const uint8_t *f, size_t len) {
     }
 }
 
-int cyw43_ll_send_ethernet(cyw43_ll_t *self, int itf, size_t len, const void *buf, bool is_pbuf) {
-    (void)self;
-    static uint8_t f[1600];
-    if (!chip.power || !chip.loaded) {
-        defect("a packet for a chip without power");
-        return -CYW43_EIO;
-    }
-    if (core != 0) {
-        defect("a packet was sent on core 1");
-    }
-    if (len > sizeof f || len < 14) {
+// A packet of the badge.
+static void take_packet(uint8_t itf, const uint8_t *f, size_t len) {
+    if (len < 14) {
         defect("a packet with a bad length");
-        return -CYW43_EIO;
-    }
-    if (is_pbuf) {
-        pbuf_copy_partial(buf, f, (uint16_t)len, 0);
-    } else {
-        memcpy(f, buf, len);
+        return;
     }
     if (itf == CYW43_ITF_AP) {
         if (chip.ap_up) {
@@ -912,10 +1098,10 @@ int cyw43_ll_send_ethernet(cyw43_ll_t *self, int itf, size_t len, const void *bu
                 phone_hears(i, f, len);
             }
         }
-        return 0;
+        return;
     }
     if (!drv.associated) {
-        return 0;
+        return;
     }
     if (be16(f + 12) == 0x0806) {
         const uint8_t *p = f + 14;
@@ -935,12 +1121,11 @@ int cyw43_ll_send_ethernet(cyw43_ll_t *self, int itf, size_t len, const void *bu
     } else {
         wire_dropped++;
     }
-    return 0;
 }
 
 // The driver's interrupt work until nothing waits.
 static void chip_step(void) {
-    for (int i = 0; i < 64 && cyw43_poll != NULL && cyw43_ll_has_work(NULL); ++i) {
+    for (int i = 0; i < 64 && cyw43_poll != NULL && chip.n != 0; ++i) {
         znsvc_lock_enter();
         cyw43_poll();
         znsvc_lock_exit();
@@ -954,15 +1139,21 @@ static void chip_reset(void) {
 
 // ---- for ctfradiotest.c -------------------------------------------------------------
 
-void ctr_chip_fault(uint32_t in_calls, bool stays) {
+void ctr_chip_fault(uint32_t in_calls, const char *name, uint8_t kind) {
+    chip.fault_name = name;
     chip.fault_at = in_calls != 0 ? chip.calls + in_calls : 0;
-    chip.fault_stays = stays;
-    chip.fault = NULL;
+    chip.fault_kind = kind;
+    chip.fault[0] = 0;
+    chip.dead = false;
 }
 
-void ctr_chip_set(bool stuck, bool plain) {
-    chip.stuck = stuck;
-    chip.plain = plain;
+void ctr_chip_stuck(void) {
+    chip.stuck = true;
+}
+
+void ctr_chip_lie(const char *what, uint32_t value) {
+    chip.lie = what;
+    chip.lie_value = value;
 }
 
 void ctr_defect(const char *what) {
@@ -971,8 +1162,32 @@ void ctr_defect(const char *what) {
 
 ctr_chip_t ctr_chip(void) {
     ctr_chip_t c = {chip.power, chip.loaded, chip.ap_up, cyw43_state.itf_state, chip.ap_ups, chip.power_ups,
-        chip.calls, chip.channel, chip.maxassoc, chip.rx_lost, chip.fault, chip.defect};
+        chip.calls, chip.channel, chip.maxassoc, chip.rx_lost, chip.fault[0] != 0 ? chip.fault : NULL, chip.defect};
     return c;
+}
+
+const void *ctr_driver(size_t *len) {
+    *len = sizeof cyw43_state;
+    return &cyw43_state;
+}
+
+char *ctr_chip_log(void) {
+    return chip.log;
+}
+
+// What the driver prints.
+static char printed[2048];
+
+void ctr_print(const char *format, ...) {
+    size_t n = strlen(printed);
+    va_list a;
+    va_start(a, format);
+    vsnprintf(printed + n, sizeof printed - n, format, a);
+    va_end(a);
+}
+
+const char *ctr_printed(void) {
+    return printed;
 }
 
 const uint8_t *ctr_chip_key(size_t *len) {

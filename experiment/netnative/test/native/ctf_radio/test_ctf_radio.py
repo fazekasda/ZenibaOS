@@ -35,6 +35,10 @@ DOWN, STARTING, UP = znet.PHASE_DOWN, znet.PHASE_STARTING, znet.PHASE_UP
 RUNNING, STOPPING = 2, 4
 REQUESTED, DRIVER = 1, 8
 REBOOT = 77
+# What fault() does to a command: the radio refuses it, does not answer it, is dead
+# from there on, refuses everything from there on, refuses with the error flag alone,
+# does what it is told and does not say so.
+REFUSED, LOST, DEAD, REFUSES, FLAGGED, UNHEARD = range(1, 7)
 # _ctfradio.chip() indices.
 POWER, LOADED, AP_UP, ITF, AP_UPS, POWER_UPS, CALLS, CHANNEL, MAXASSOC, RX_LOST, FAULT, DEFECT = range(12)
 # _ctfradio.radio() indices.
@@ -402,7 +406,7 @@ def state_stopping(app):
 def state_failed(app):
     """The start failed in the middle, and the claim is still held."""
     app.claim()
-    c.fault(9, False)
+    c.fault("ap key", REFUSED)
     core1(app.radio.hotspot, NAME, key=KEY, channel=6)
     check(c.chip()[FAULT] is not None and not is_up(), "the start failed")
 
@@ -534,13 +538,35 @@ def ends(state, cause):
 
 # ---- failures of the radio -------------------------------------------------------
 
-def calls_of(fn):
-    before = c.chip()[CALLS]
+def commands_of(fn):
+    c.commands()
     fn()
-    return c.chip()[CALLS] - before
+    return tuple(c.commands().split("\n")[:-1])
 
 
-START_CALLS = 11
+# The commands of a start, in order. Those of the first part start the radio, for the
+# station as well, and the pinned driver takes no notice of their answers. Those of
+# the second make the access point, and each of them has to succeed. The last one asks
+# for capabilities() when the access point is up.
+GENERAL = ("leave", "firmware download", "cur_etheraddr?", "country", "antenna", "bus:txglom", "apsta",
+           "ampdu_ba_wsize", "ampdu_mpdu", "ampdu_rx_factor", "bsscfg:event_msgs", "up", "pm2_sleep_ret",
+           "bcn_li_bcn", "bcn_li_dtim", "assoc_listen", "pm", "gmode", "band")
+ACCESS_POINT = ("bss?", "ap ampdu_ba_wsize", "bsscfg:ssid", "channel", "bsscfg:wsec", "ap mfp", "bsscfg:wpa_auth",
+                "ap key", "ap gmode", "2g_mrate", "dtim", "bsscfg:wsec?", "bsscfg:wpa_auth?", "bsscfg:ssid?", "channel?",
+                "bsscfg:maxassoc", "bsscfg:maxassoc?", "bss")
+START = GENERAL + ACCESS_POINT + ("bsscfg:maxassoc?",)
+
+
+def stops(k, kind):
+    """What a failed command means. Without the firmware, or with an interface that is
+    not up, no access point starts. The radio refuses "bss?" as long as none is up, so
+    only no answer at all stops the start there."""
+    what = START[k]
+    if k == len(START) - 1:
+        return False
+    if k < len(GENERAL):
+        return kind in (DEAD, REFUSES) or what in ("firmware download", "up")
+    return what != "bss?" or kind in (LOST, DEAD, REFUSES)
 
 
 @scenario()
@@ -549,42 +575,66 @@ def number_of_radio_commands():
     needs no answer of the radio, so no fault of the radio can stop it."""
     app = App()
     app.claim()
-    start = calls_of(lambda: core1(app.radio.hotspot, NAME, key=KEY, channel=6))
+    start = commands_of(lambda: core1(app.radio.hotspot, NAME, key=KEY, channel=6))
     until(is_up, "up")
     play(app)
-    check(start == START_CALLS - 1, "a start takes %d radio commands, not %d" % (START_CALLS - 1, start))
-    check(calls_of(lambda: core1(app.radio.off)) == 0, "a stop takes none")
+    check(start == START, "the commands of a start: %s" % ", ".join(start))
+    check(commands_of(lambda: core1(app.radio.off)) == (), "a stop takes none")
 
 
-# A radio that fails here is on the air as asked. The leave is of the station,
-# whose radio then loses its power.
-HARMLESS = (None, "leave", "power saving", "client list")
-
-
-@scenario(cases=[(k, stays) for stays in (False, True) for k in range(1, START_CALLS + 1)])
-def start_with_a_failed_command(k, stays):
+@scenario(cases=[(k, kind) for kind in (REFUSED, LOST, DEAD, REFUSES) for k in range(len(START))])
+def start_with_a_failed_command(k, kind):
     app = App()
     app.claim()
-    c.fault(k, stays)
+    c.fault(k + 1, kind)
     core1(app.radio.hotspot, NAME, key=KEY, channel=6)
     pump(5)
     hit = c.chip()[FAULT]
-    if not stays:
-        check(is_up() == (hit in HARMLESS), "%s failed: is it up?" % hit)
+    check(hit == START[k], "command %d is %s, not %s" % (k, START[k], hit))
+    check(is_up() != stops(k, kind), "%s failed: is it up?" % hit)
     if is_up():
+        c.fault(0, 0)
         phone(0)
-        c.fault(0, False)
         core1(app.radio.off)
         pump(2)
     else:
-        check(hit is not None, "only a failed command stops a start")
+        check(c.chip()[AP_UPS] == 0, "%s failed: nothing was on the air" % hit)
         check(info()["cause"] == DRIVER, "%s: the cause is the driver" % hit)
+        if hit in ACCESS_POINT and kind == REFUSED:
+            check("the radio refused" in c.printed(), "%s: the console says so" % hit)
     until(is_off, "%s: off" % hit)
     verified_down("start, failed: %s" % hit)
-    c.fault(0, False)
+    check(not c.holds(KEY), "%s: the driver has no key left" % hit)
+    check(KEY.decode() not in c.printed(), "%s: the console has no key" % hit)
+    c.fault(0, 0)
     core1(app.radio.hotspot, NAME, key=KEY, channel=6)
     until(is_up, "the next start works")
     phone(0)
+
+
+@scenario()
+def on_the_air_unheard():
+    """The access point comes on the air and the radio does not say so. The badge does
+    not know whether there is one, so the radio loses its power."""
+    app = App()
+    app.claim()
+    c.fault("bss", UNHEARD)
+    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+    pump(2)
+    check(c.chip()[AP_UPS] == 1 and info()["cause"] == DRIVER, "it was on the air")
+    verified_down("unheard")
+
+
+@scenario(cases=[(what,) for what in ("ap key", "bsscfg:wpa_auth", "channel", "bss")])
+def refused_with_a_flag_only(what):
+    """An answer that is an error by its flag and has no error code."""
+    app = App()
+    app.claim()
+    c.fault(what, FLAGGED)
+    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+    pump(5)
+    check(c.chip()[FAULT] == what and info()["cause"] == DRIVER, "%s stops the start" % what)
+    verified_down("flagged: %s" % what)
 
 
 @scenario(expect=REBOOT, cases=[(e,) for e in ENDS])
@@ -592,7 +642,7 @@ def stop_with_a_stuck_power_pin(cause):
     """The chip keeps its power. Nothing may count that as off."""
     app = App()
     up(app)
-    c.broken(True, False)
+    c.stuck()
     cause(app)
     pump(3)
 
@@ -601,20 +651,41 @@ def stop_with_a_stuck_power_pin(cause):
 def start_with_a_stuck_power_pin():
     app = App()
     app.claim()
-    c.broken(True, False)
+    c.stuck()
     core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+
+
+# The radio says yes to a setting and keeps another value: no protection, WPA beside
+# WPA2, another name, another channel, no useful limit.
+@scenario(cases=[("bsscfg:wsec", 0), ("bsscfg:wsec", 6), ("bsscfg:wpa_auth", 0), ("bsscfg:wpa_auth", 0x84),
+                 ("bsscfg:ssid", ord("x")), ("channel", 1), ("bsscfg:maxassoc", 10)])
+def setting_not_kept(what, value):
+    app = App()
+    app.claim()
+    c.lie(what, value)
+    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+    pump(5)
+    check(c.chip()[AP_UPS] == 0 and info()["cause"] == DRIVER, "%s is %d: nothing on the air" % (what, value))
+    check("did not keep" in c.printed() and KEY.decode() not in c.printed(), "%s: the console names it" % what)
+    verified_down("not kept: %s" % what)
 
 
 @scenario()
-def lost_security_setting():
-    """The radio did not take WPA2: the access point never goes on the air."""
+def key_is_nowhere():
+    """The driver's bus buffer has the key after a start. It goes with the power."""
     app = App()
-    app.claim()
-    c.broken(False, True)
-    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
-    pump(5)
-    check(c.chip()[AP_UPS] == 0 and info()["cause"] == DRIVER, "no unprotected access point")
-    verified_down("lost security setting")
+    up(app)
+    check(KEY.decode() not in str(info()) + c.printed(), "neither info() nor the console has the key")
+    core1(app.radio.off)
+    until(is_off, "off")
+    check(not c.holds(KEY), "nor has the driver after the end")
+
+
+@scenario()
+def only_wpa2_at_the_driver():
+    """The driver refuses an open access point, whoever asks for it."""
+    svc.shutdown()
+    check(c.drive() is False and c.chip()[AP_UPS] == 0, "no open access point")
 
 
 # ---- who may use it ----------------------------------------------------------------

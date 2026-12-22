@@ -13,8 +13,8 @@
 +// ZENIBA_AP_UNLOCKED. Without it no code that configures one is compiled, and
 +// cyw43_ll_wifi_ap_set_up() can only take one down.
 +//
-+// The hook runs once the access point is configured and before it is on the
-+// air. It reads the settings back. Any value but 0 stops the start: no
++// The hook runs once the radio has accepted every setting (cyw43_ll.c) and before
++// the access point is on the air. It reads the settings back. Any value but 0 stops the start: no
 +// interface is added and nothing is transmitted.
 +#if ZENIBA_AP_UNLOCKED
 +int zeniba_ap_before_up(cyw43_ll_t *self);
@@ -119,17 +119,237 @@
  void cyw43_wifi_ap_get_max_stas(cyw43_t *self, int *max_stas) {
 --- a/src/cyw43_ll.c
 +++ b/src/cyw43_ll.c
-@@ -2194,6 +2194,7 @@
+@@ -184,6 +184,7 @@
+ #define CDCF_IOC_ID_SHIFT (16)
+ #define CDCF_IOC_ID_MASK (0xffff0000)
+ #define CDCF_IOC_IF_SHIFT (12)
++#define CDCF_IOC_ERROR (1) // ZenibaOS CTF12: set in an answer that is a refusal
+
+ #define SDPCM_GET (0)
+ #define SDPCM_SET (2)
+@@ -294,6 +295,11 @@
+ #define CYW43_WPA_MAX_PASSWORD_LEN 64
+ #define CYW43_WPA_SAE_MAX_PASSWORD_LEN 128
+
++// ZenibaOS CTF12. What the radio said to the last command: 0, or its error code.
++// The driver takes every answer for a success. That stays so for the station, only
++// ap_command() looks at this.
++static int32_t zeniba_answer;
++
+ static int cyw43_ll_sdpcm_poll_device(cyw43_int_t *self, size_t *len, uint8_t **buf);
+ static void cyw43_write_iovar_n(cyw43_int_t *self, const char *var, size_t len, const void *buf, uint32_t iface);
+
+@@ -875,6 +881,10 @@
+             }
+             // TODO extract and check/use the interface number from ioctl_header->flags
+             // at this point the packet matches the last request sent and can be processed
++            zeniba_answer = (int32_t)ioctl_header->status;
++            if (zeniba_answer == 0 && (ioctl_header->flags & CDCF_IOC_ERROR) != 0) {
++                zeniba_answer = -1;
++            }
+             #pragma GCC diagnostic push
+             #pragma GCC diagnostic ignored "-Wcast-qual"
+             uint8_t *payload = (uint8_t *)ioctl_header + IOCTL_HEADER_LEN;
+@@ -2194,125 +2204,170 @@
  /*******************************************************************************/
  // WiFi AP
 
-+#if ZENIBA_AP_UNLOCKED // ZenibaOS CTF12, see cyw43_ctrl.c
++// ZenibaOS CTF12. The driver's access point code dropped the answers of the radio
++// and the errors of the bus, so a refused key or channel looked like a success.
++// Here every command counts, and the start is WPA2 with AES only. See cyw43_ctrl.c
++// for ZENIBA_AP_UNLOCKED.
++
++// One command for the access point. An error of the bus, no answer and a refusal
++// all fail. The message names the command and never what was in it.
++static int ap_command(cyw43_int_t *self, const char *what, uint32_t kind, uint32_t cmd, size_t len, uint8_t *buf, uint32_t iface) {
++    int ret = cyw43_do_ioctl(self, kind, cmd, len, buf, iface);
++    if (ret == 0 && zeniba_answer != 0) {
++        CYW43_WARN("access point: the radio refused %s (%d)\n", what, (int)zeniba_answer);
++        ret = -CYW43_EIO;
++    }
++    return ret;
++}
++
++#if ZENIBA_AP_UNLOCKED
++
++// As cyw43_ll_ioctl(), with the answer of the radio in the result.
++int zeniba_ap_command(cyw43_ll_t *self_in, const char *what, uint32_t cmd, size_t len, uint8_t *buf, uint32_t iface) {
++    cyw43_int_t *self = CYW_INT_FROM_LL(self_in);
++    return ap_command(self, what, cmd & 1 ? SDPCM_SET : SDPCM_GET, cmd >> 1, len, buf, iface);
++}
++
++static int ap_set_u32(cyw43_int_t *self, const char *what, uint32_t cmd, uint32_t val, uint32_t iface) {
++    uint8_t *buf = &self->spid_buf[SDPCM_HEADER_LEN + 16];
++    cyw43_put_le32(buf, val);
++    return ap_command(self, what, SDPCM_SET, cmd, 4, buf, iface);
++}
++
++// Sets a variable to n bytes, which may be in spid_buf.
++static int ap_set_var(cyw43_int_t *self, const char *var, size_t n, const void *val, uint32_t iface) {
++    uint8_t *buf = &self->spid_buf[SDPCM_HEADER_LEN + 16];
++    size_t name = strlen(var) + 1;
++    memmove(buf + name, val, n);
++    memcpy(buf, var, name);
++    return ap_command(self, var, SDPCM_SET, WLC_SET_VAR, name + n, buf, iface);
++}
++
++static int ap_set_var_u32(cyw43_int_t *self, const char *var, uint32_t val, uint32_t iface) {
++    uint8_t v[4];
++    cyw43_put_le32(v, val);
++    return ap_set_var(self, var, 4, v, iface);
++}
++
++// A variable of the access point's configuration.
++static int ap_set_cfg_u32(cyw43_int_t *self, const char *var, uint32_t val) {
++    uint8_t v[8];
++    cyw43_put_le32(v, WWD_AP_INTERFACE);
++    cyw43_put_le32(v + 4, val);
++    return ap_set_var(self, var, 8, v, WWD_STA_INTERFACE);
++}
++
  int cyw43_ll_wifi_ap_init(cyw43_ll_t *self_in, size_t ssid_len, const uint8_t *ssid, uint32_t auth, size_t key_len, const uint8_t *key, uint32_t channel) {
      cyw43_int_t *self = CYW_INT_FROM_LL(self_in);
 
-@@ -2294,13 +2295,23 @@
+     uint8_t *buf = &self->spid_buf[SDPCM_HEADER_LEN + 16];
 
-     return 0;
+-    // Get state of AP
+-    // TODO: this can fail with sdpcm status = 0xffffffe2 (NOTASSOCIATED)
+-    // in such a case the AP is not up and we should not check the result
++    if (auth != CYW43_AUTH_WPA2_AES_PSK || ssid_len < 1 || ssid_len > 32 || key_len < 8 || key_len > 63) {
++        return -CYW43_EINVAL;
++    }
++
++    // Get state of AP. The radio refuses this with NOTASSOCIATED if the AP is not
++    // up. An AP that is up was not configured here.
+     memcpy(buf, "bss\x00", 4);
+     cyw43_put_le32(buf + 4, WWD_AP_INTERFACE);
+-    cyw43_do_ioctl(self, SDPCM_GET, WLC_GET_VAR, 8, buf, WWD_STA_INTERFACE);
+-    uint32_t res = cyw43_get_le32(buf); // le or be?
+-
+-    if (res) {
+-        // already up ...
+-        return 0;
++    int ret = cyw43_do_ioctl(self, SDPCM_GET, WLC_GET_VAR, 8, buf, WWD_STA_INTERFACE);
++    if (ret == 0 && zeniba_answer == 0 && cyw43_get_le32(buf) != 0) {
++        ret = -CYW43_EIO;
+     }
+-
+-    // Check key length
+-    if (auth != CYW43_AUTH_OPEN && auth != CYW43_AUTH_WPA3_SAE_AES_PSK && key_len > CYW43_WPA_MAX_PASSWORD_LEN) {
+-        return -CYW43_EINVAL;
+-    } else if (auth == CYW43_AUTH_WPA3_SAE_AES_PSK && key_len > CYW43_WPA_SAE_MAX_PASSWORD_LEN) {
+-        return -CYW43_EINVAL;
++    if (ret != 0) {
++        return ret;
+     }
+
+     // set the AMPDU parameter for AP (window size = 2)
+-    cyw43_write_iovar_u32(self, "ampdu_ba_wsize", 2, WWD_STA_INTERFACE);
++    if ((ret = ap_set_var_u32(self, "ampdu_ba_wsize", 2, WWD_STA_INTERFACE)) != 0) {
++        return ret;
++    }
+
+     // set SSID
+     cyw43_put_le32(buf, WWD_AP_INTERFACE);
+     cyw43_put_le32(buf + 4, ssid_len);
+     memset(buf + 8, 0, 32);
+     memcpy(buf + 8, ssid, ssid_len);
+-    cyw43_write_iovar_n(self, "bsscfg:ssid", 4 + 4 + 32, buf, WWD_STA_INTERFACE);
++    if ((ret = ap_set_var(self, "bsscfg:ssid", 4 + 4 + 32, buf, WWD_STA_INTERFACE)) != 0) {
++        return ret;
++    }
+
+     // set channel
+-    cyw43_set_ioctl_u32(self, WLC_SET_CHANNEL, channel, WWD_STA_INTERFACE);
++    if ((ret = ap_set_u32(self, "the channel", WLC_SET_CHANNEL, channel, WWD_STA_INTERFACE)) != 0) {
++        return ret;
++    }
+
+     // set security type
+-    cyw43_write_iovar_u32_u32(self, "bsscfg:wsec", WWD_AP_INTERFACE, auth, WWD_STA_INTERFACE);
++    if ((ret = ap_set_cfg_u32(self, "bsscfg:wsec", auth)) != 0) {
++        return ret;
++    }
+
+     // set management frame protection
+-    uint32_t auth_mfp = MFP_NONE;
+-    if (auth == CYW43_AUTH_WPA3_SAE_AES_PSK) {
+-        auth_mfp = MFP_REQUIRED;
+-    } else if (auth == CYW43_AUTH_WPA3_WPA2_AES_PSK) {
+-        auth_mfp = MFP_CAPABLE;
++    if ((ret = ap_set_var_u32(self, "mfp", MFP_NONE, WWD_AP_INTERFACE)) != 0) {
++        return ret;
+     }
+-    cyw43_write_iovar_u32(self, "mfp", auth_mfp, WWD_AP_INTERFACE);
+
+-    if (auth == CYW43_AUTH_OPEN) {
+-        // nothing to do
+-    } else {
+-        // set WPA/WPA2 auth params
+-        uint32_t val = 0;
+-        if (auth == CYW43_AUTH_WPA_TKIP_PSK) {
+-            val = CYW43_WPA_AUTH_PSK;
+-        } else if (auth == CYW43_AUTH_WPA2_AES_PSK || auth == CYW43_AUTH_WPA2_MIXED_PSK) {
+-            val = CYW43_WPA_AUTH_PSK | CYW43_WPA2_AUTH_PSK;
+-        } else if (auth == CYW43_AUTH_WPA3_SAE_AES_PSK) {
+-            val = CYW43_WPA3_AUTH_SAE_PSK;
+-        } else if (auth == CYW43_AUTH_WPA3_WPA2_AES_PSK) {
+-            val = CYW43_WPA3_AUTH_SAE_PSK | CYW43_WPA2_AUTH_PSK;
+-        }
+-        assert(val);
+-        cyw43_write_iovar_u32_u32(self, "bsscfg:wpa_auth", WWD_AP_INTERFACE, val, WWD_STA_INTERFACE);
+-
+-        // set password
+-        if (val & CYW43_WPA3_AUTH_SAE_PSK) {
+-            cyw43_put_le16(buf, key_len);
+-            memset(buf + 2, 0, CYW43_WPA_SAE_MAX_PASSWORD_LEN);
+-            memcpy(buf + 2, key, key_len);
+-            cyw43_delay_ms(2); // Delay required to allow radio firmware to be ready to receive PMK and avoid intermittent failure
+-            cyw43_write_iovar_n(self, "sae_password", 2 + CYW43_WPA_SAE_MAX_PASSWORD_LEN, buf, WWD_AP_INTERFACE);
+-        }
+-        if (val & (CYW43_WPA_AUTH_PSK | CYW43_WPA2_AUTH_PSK)) {
+-            cyw43_put_le16(buf, key_len);
+-            cyw43_put_le16(buf + 2, 1);
+-            memset(buf + 4, 0, CYW43_WPA_MAX_PASSWORD_LEN);
+-            memcpy(buf + 4, key, key_len);
+-            cyw43_delay_ms(2); // WICED has this
+-            cyw43_do_ioctl(self, SDPCM_SET, WLC_SET_WSEC_PMK, 2 + 2 + CYW43_WPA_MAX_PASSWORD_LEN, buf, WWD_AP_INTERFACE);
+-        }
++    // Set the WPA2 auth params. The driver asked for WPA and WPA2 here
++    // (CYW43_WPA_AUTH_PSK as well). It joins a WPA2 network with this value.
++    if ((ret = ap_set_cfg_u32(self, "bsscfg:wpa_auth", CYW43_WPA2_AUTH_PSK)) != 0) {
++        return ret;
+     }
+
+-    if (auth == CYW43_AUTH_WPA3_SAE_AES_PSK || auth == CYW43_AUTH_WPA3_WPA2_AES_PSK) {
+-        cyw43_write_iovar_u32(self, "sae_max_pwe_loop", WWD_AP_INTERFACE, 5);
++    // set password
++    cyw43_put_le16(buf, key_len);
++    cyw43_put_le16(buf + 2, 1);
++    memset(buf + 4, 0, CYW43_WPA_MAX_PASSWORD_LEN);
++    memcpy(buf + 4, key, key_len);
++    cyw43_delay_ms(2); // WICED has this
++    if ((ret = ap_command(self, "the key", SDPCM_SET, WLC_SET_WSEC_PMK, 2 + 2 + CYW43_WPA_MAX_PASSWORD_LEN, buf, WWD_AP_INTERFACE)) != 0) {
++        return ret;
+     }
+
+     // set GMode to auto (value of 1)
+-    cyw43_set_ioctl_u32(self, WLC_SET_GMODE, 1, WWD_AP_INTERFACE);
++    if ((ret = ap_set_u32(self, "the G mode", WLC_SET_GMODE, 1, WWD_AP_INTERFACE)) != 0) {
++        return ret;
++    }
+
+     // set multicast tx rate to 11Mbps
+-    cyw43_write_iovar_u32(self, "2g_mrate", 11000000 / 500000, WWD_AP_INTERFACE);
++    if ((ret = ap_set_var_u32(self, "2g_mrate", 11000000 / 500000, WWD_AP_INTERFACE)) != 0) {
++        return ret;
++    }
+
+     // set DTIM period
+-    cyw43_set_ioctl_u32(self, WLC_SET_DTIMPRD, 1, WWD_AP_INTERFACE);
+-
+-    return 0;
++    return ap_set_u32(self, "the DTIM period", WLC_SET_DTIMPRD, 1, WWD_AP_INTERFACE);
  }
 +#endif
 
@@ -144,15 +364,63 @@
 +    #endif
 
 -    return 0;
-+    // As cyw43_write_iovar_u32_u32(), which drops the answer.
 +    uint8_t *buf = &self->spid_buf[SDPCM_HEADER_LEN + 16];
 +    memcpy(buf, "bss\x00", 4);
 +    cyw43_put_le32(buf + 4, WWD_AP_INTERFACE);
 +    cyw43_put_le32(buf + 8, up);
-+    return cyw43_do_ioctl(self, SDPCM_SET, WLC_SET_VAR, 12, buf, WWD_STA_INTERFACE);
++    return ap_command(self, "bss", SDPCM_SET, WLC_SET_VAR, 12, buf, WWD_STA_INTERFACE);
  }
 
++// The driver asked for "maxassoc" twice. The second time the first answer had
++// overwritten the name, so the radio could only refuse. It is asked once here, for
++// the limit of the access point's own configuration. An image that starts no access
++// point has nothing to ask.
  int cyw43_ll_wifi_ap_get_stas(cyw43_ll_t *self_in, int *num_stas, uint8_t *macs) {
++    #if ZENIBA_AP_UNLOCKED
+     cyw43_int_t *self = CYW_INT_FROM_LL(self_in);
+
+     uint8_t *buf = &self->spid_buf[SDPCM_HEADER_LEN + 16];
+
+     // Get max number of associated STAs
+-    memcpy(buf, "maxassoc\x00", 9);
+-    cyw43_put_le32(buf + 9, WWD_AP_INTERFACE);
+-    cyw43_do_ioctl(self, SDPCM_GET, WLC_GET_VAR, 9 + 4, buf, WWD_STA_INTERFACE);
+-    int err = cyw43_do_ioctl(self, SDPCM_GET, WLC_GET_VAR, 9 + 4, buf, WWD_STA_INTERFACE);
++    memcpy(buf, "bsscfg:maxassoc\x00", 16);
++    cyw43_put_le32(buf + 16, WWD_AP_INTERFACE);
++    int err = ap_command(self, "bsscfg:maxassoc", SDPCM_GET, WLC_GET_VAR, 16 + 4, buf, WWD_STA_INTERFACE);
+     if (err != 0) {
+         return err;
+     }
+@@ -2331,7 +2386,7 @@
+
+     // Get associated STAs
+     cyw43_put_le32(buf, maxassoc);
+-    err = cyw43_do_ioctl(self, SDPCM_GET, WLC_GET_ASSOCLIST, 4 + maxassoc * 6, buf, WWD_AP_INTERFACE);
++    err = ap_command(self, "the client list", SDPCM_GET, WLC_GET_ASSOCLIST, 4 + maxassoc * 6, buf, WWD_AP_INTERFACE);
+     if (err != 0) {
+         return err;
+     }
+@@ -2339,6 +2394,19 @@
+     *num_stas = MIN(stas_connected, maxassoc);
+     memcpy(macs, buf + 4, *num_stas * 6);
+     return 0;
++    #else
++    (void)self_in;
++    (void)num_stas;
++    (void)macs;
++    return -CYW43_EPERM;
++    #endif
++}
++
++// ZenibaOS CTF12. The buffer of the bus holds the last frames, the one with the key
++// among them. cyw43_ll_init() leaves it as it is.
++void zeniba_ll_wipe(cyw43_ll_t *self_in) {
++    cyw43_int_t *self = CYW_INT_FROM_LL(self_in);
++    memset(self->spid_buf, 0, sizeof(self->spid_buf));
+ }
+
+ #if CYW43_GPIO
 --- a/src/cyw43_lwip.c
 +++ b/src/cyw43_lwip.c
 @@ -233,29 +233,29 @@
