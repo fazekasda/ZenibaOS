@@ -97,14 +97,22 @@ The app has at most one `_zeniba.after()` timer, and none on a break or on a sti
 
 ```sh
 nix build .#checks.x86_64-linux.citizen-app-tests
-nix develop -c python3 -m unittest discover -s tests/citizen
+nix develop -c env PYTHONPATH=tests/citizen python3 -m unittest test_settings test_app test_vm
 ```
 
-The first command runs everything and is part of `nix flake check`. The second skips `test_vm.py` unless `CITIZEN_MICROPYTHON` names the launcher fixtures' MicroPython port.
+Both commands run the three files below and nothing else in `tests/citizen`. The Nix check is part of `nix flake check` and runs all three in full. The second command skips `test_vm.py` unless `CITIZEN_MICROPYTHON` names the launcher fixtures' MicroPython port.
 
 - `test_settings.py` covers the settings reader.
 - `test_app.py` drives `main.py` on a virtual clock with doubles for the firmware, the artwork, the QR encoder and the games.
 - `test_vm.py` repeats the reader's cases on the pinned MicroPython. It also runs the app under the real shell, loader and supervisor to check the order of events around HOME.
+
+Do not run `unittest discover` on the whole folder. The QR tests need NumPy and MicroPython modules that the development shell does not have. They have their own runner, which `nix flake check` does not start:
+
+```sh
+nix build --impure -L -f tests/citizen/test_qr.nix vm shell
+```
+
+[QR codes](citizen-qr.md) describes those tests.
 
 ## What still needs a badge
 
