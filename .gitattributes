@@ -2,3 +2,5 @@ experiment/netnative/patches/lwip-mdns-pending.patch -whitespace
 experiment/netnative/patches/lwip-mdns-search.patch -whitespace
 experiment/netnative/patches/cyw43-event-hook.patch -whitespace
 experiment/netnative/patches/runtime-shutdown-cover.patch -whitespace
+experiment/netnative/patches/ctf11-runtime-http.patch -whitespace
+experiment/netnative/patches/ctf11-service-http.patch -whitespace

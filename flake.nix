@@ -255,6 +255,9 @@
         # Task N81. The native image with every feature enabled together; the
         # N45 image above and the V1 candidate are unchanged.
         tufty2350-netnative-full = project.${system}.netnative.fullImage;
+        # Task CTF11. The native image with the HTTP server and its lwIP
+        # transport only. Experimental; no radio binding and never the default.
+        tufty2350-ctf = project.${system}.netnative.ctfImage;
         # TEST ONLY. The native image with a network shutdown that never
         # returns, for the bench run of the watchdog cover. Nothing depends
         # on it; never a release image.
@@ -382,6 +385,10 @@
           # Task N81. The full-feature image audit: its unit tests, the full checks
           # and two real-artifact mutants (N45 in its place, 1 KiB more WS SRAM).
           tufty2350-netnative-full = netnative.fullCheck;
+          # Task CTF11. The HTTP subset image: identity, linked and absent
+          # symbols, pinned flash and SRAM figures, the reserve verdict and
+          # three mutants.
+          tufty2350-ctf = netnative.ctfCheck;
           netnative-abi = netnative.abiCheck;
           # Task N04c. The net_native crate and the C/Rust ABI layout.
           netnative-crate = netnative.crateCheck;
@@ -511,6 +518,9 @@
           # Minutely's verified TLS download while the foreground changes;
           # mutants disabling polling or handover in step() must fail.
           netnative-service-workflow = netnative.serviceWorkflowTests;
+          # Task CTF11. The CTF image's network service, HTTP server and lwIP
+          # transport with real TCP clients on the unix port, and mutants.
+          netnative-http-transport-tests = netnative.httpTransportTests;
           # Task N46. The native path compared with the V1 legacy and system
           # traces, Settings mutants, time beside a transfer, two transfers
           # and TLS fail-closed cases; undocumented differences fail.

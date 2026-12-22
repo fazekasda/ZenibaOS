@@ -1,0 +1,27 @@
+--- a/firmware/runtime/zeniba_runtime.c
++++ b/firmware/runtime/zeniba_runtime.c
+@@ -59,6 +59,7 @@
+ #include "modznet.h"
+ #include "zeniba_net_legacy.h"
+ #include "zeniba_net_service.h"
++#include "znet_http_server.h"
+ #include "zeniba_net_cover.h"
+ 
+ #if !MICROPY_PY_THREAD || MICROPY_PY_THREAD_GIL
+@@ -1382,6 +1383,8 @@
+         teardown(cmd->slot, own_slot ? s : NULL);
+         // The native facade ends the instance's transfers silently (N41).
+         znlg_owner_stopped(cmd->slot, cmd->generation);
++        // Its HTTP servers close; core 0 ends their sockets (CTF11).
++        znht_owner_stopped(cmd->slot, cmd->generation);
+         if (own_slot) {
+             s->generation = 0;
+             s->stops++;
+@@ -1408,6 +1411,7 @@
+             teardown(cmd->slot, s);
+             if (previous_generation != 0) {
+                 znlg_owner_stopped(cmd->slot, previous_generation);
++                znht_owner_stopped(cmd->slot, previous_generation);
+             }
+         }
+         // Network resources may be opened for this generation only (N13).
