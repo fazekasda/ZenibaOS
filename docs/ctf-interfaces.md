@@ -80,7 +80,7 @@ CTF01 documents the facts of each round in `docs/ctf-rounds.md`. `tests/ctf/vect
 
 | Call | Result |
 | --- | --- |
-| `parse(raw)` | `(Settings, None)` or `(None, (field, reason))`. `field` is a path such as `challenges[2].points`, or `""` for the whole file. Neither string repeats a value from the file. Both fit 26 characters a line on at most 2 lines. |
+| `parse(raw)` | `(Settings, None)` or `(None, (field, reason))`. `field` is a path such as `challenges[2].points`, or `""` for the whole file. Neither string repeats a value from the file. Both fit 26 characters a line on at most 2 lines. `MemoryError` if memory runs out, which says nothing about the file. |
 | `dump(settings)` | The canonical document as UTF-8 bytes, at most 2,048. `parse(dump(s))` equals `s`. |
 | `Settings.replace(**changes)` | A new validated `Settings`, or `ValueError((field, reason))` |
 | `Settings.points(id)` | The points, or `None` if the challenge is not selected |
