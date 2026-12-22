@@ -7,6 +7,16 @@
 #            `renamed` is the rename-only V1 image kept for the port lock
 #            and isolation checks. Nothing here changes the default V1
 #            package, the benchmark image list or any V1 artifact.
+# ctfImage:  the image plus the HTTP server (N68) and its lwIP transport
+#            (ctf/znet_http_lwip.c), under its own name (CTF11). No radio
+#            binding. docs/ctf-network.md has the figures. CTF20 builds its
+#            Rust library for size and leaves out frozen Python that nothing
+#            reaches (docs/ctf-flash.md).
+# ctfCheck:  audit.py --ctf on that image: identity, linked and absent
+#            symbols, pinned figures, the computed reserve verdict, and
+#            three mutants. Then ctf/frozen.py on its frozen sources.
+# ctfRustTests: the crate's tests and the supervisor's C host tests with the
+#            patch and settings of that image's Rust library.
 # check:     test/audit/test_audit.py, then audit.py against this image
 #            and the V1 candidate it derives from: distinct identity in
 #            the picotool info and the ELF,
@@ -219,6 +229,10 @@
 #            response/GET check, and disabling znh_step() in step() must fail
 #            it at the handover EV_NET check. Both mutant runs must exit
 #            nonzero with that first FAIL line, not a build error.
+# httpTransportTests: the CTF image's service, HTTP server binding, Rust
+#            rules and lwIP transport (CTF11) on their own unix port with
+#            TCP clients over a fake netif, a part with lwIP's heap at the
+#            badge's 8,000 bytes, and 47 mutants.
 # legacyTests: firmware/runtime/zeniba_net_legacy.c, the native legacy network
 #            facade (N41), on its own unix port (variant zeniba-netlegacy,
 #            AddressSanitizer and UBSan) with the real zeniba_ops.c and a test
@@ -783,6 +797,179 @@ CMAKE
     };
   });
 
+  # ---- CTF11: the HTTP subset image ------------------------------------------
+
+  # The N45 runtime plus the HTTP server (N68) and nothing else of the full
+  # image: no WebSocket, mDNS, portal, discovery or radio source. The server
+  # binding needs a transport, which no other image has: ctf/znet_http_lwip.c
+  # binds it to the lwIP leaves, and two patches call it from the network
+  # service and the supervisor's Stop. They apply to this copy only, so the
+  # N45 and full images and their derivations do not move.
+  ctfRuntime = pkgs.runCommand "netnative-ctf11-runtime" { nativeBuildInputs = [ pkgs.patch ]; } ''
+    mkdir -p "$out"
+    cp -r ${netRuntime}/runtime ${netRuntime}/net "$out/"
+    chmod -R u+w "$out"
+    cp ${./ctf/znet_http_lwip.c} "$out/runtime/znet_http_lwip.c"
+    cp ${./ctf/znet_http_lwip.h} "$out/runtime/znet_http_lwip.h"
+    for p in ${./patches/ctf11-service-http.patch} ${./patches/ctf11-runtime-http.patch}; do
+      patch -s -p3 --fuzz=0 --no-backup-if-mismatch -d "$out/runtime" < "$p"
+    done
+    # Every caller duty that znet_http_server.h lists has its call.
+    test "$(grep -c '^ *znht_owner_stopped(cmd->slot, ' "$out/runtime/zeniba_runtime.c")" -eq 2
+    test "$(grep -c '^    znht_owner_stopped(' "$out/runtime/zeniba_net_service.c")" -eq 1
+    for call in 'znhl_start(&http);' 'znhl_stop(mp_hal_ticks_ms());' 'znhl_step(now);' \
+      'znhl_interface(S.epoch, address);' 'znht_reset();'; do
+      grep -qxF "    $call" "$out/runtime/zeniba_net_service.c"
+    done
+    cat >> "$out/runtime/micropython.cmake" <<'CMAKE'
+
+# ZenibaOS CTF11: the HTTP server and its lwIP transport.
+target_sources(usermod_zeniba INTERFACE
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_http_server.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_http_lwip.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/tcp_listen.c
+)
+target_compile_definitions(usermod_zeniba INTERFACE ZNET_WITH_HTTP_SERVER)
+# For the qstr pass and for the one downgraded warning, see netFullRuntime.
+list(APPEND MICROPY_CPP_DEF_EXTRA ZNET_WITH_HTTP_SERVER)
+set_source_files_properties(''${CMAKE_CURRENT_LIST_DIR}/znet_http_server.c PROPERTIES
+    COMPILE_OPTIONS "-Wno-error=maybe-uninitialized")
+CMAKE
+  '';
+
+  # CTF20: how the CTF image's Rust library is built. For size, as one unit
+  # with link-time optimization. The other images keep Cargo.toml's profile.
+  # With one unit the Wi-Fi calls also need less stack than there. "z" would
+  # save 4 KB more and needs more stack (docs/ctf-flash.md).
+  ctfRustProfile = {
+    CARGO_PROFILE_RELEASE_OPT_LEVEL = "s";
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
+    CARGO_PROFILE_RELEASE_LTO = "fat";
+  };
+
+  # The runtime library with the HTTP server FFI and no other optional one.
+  # CTF20: built with that profile, and with the HTTP session table in .bss.
+  # Both hold for this library only, so no other image moves.
+  ctfRuntimeLib = netRuntimeLib.overrideAttrs (old: ctfRustProfile // {
+    pname = "zenibaos-runtime-net-ctf-${rustTarget}";
+    patches = [ ./patches/ctf20-session-zero.patch ];
+    patchFlags = [ "-p2" "--fuzz=0" ];
+    buildPhase =
+      assert pkgs.lib.hasInfix "-- --cfg zeniba_net_service\n" old.buildPhase;
+      builtins.replaceStrings
+        [ "-- --cfg zeniba_net_service\n" ]
+        [ "-- --cfg zeniba_net_service --cfg zeniba_http_server\n" ]
+        old.buildPhase;
+  });
+
+  # CTF20: the frozen Python that nothing in this image reaches. An app never
+  # sees a frozen module, so only the firmware's own Python and the console
+  # could. ctf/frozen.py follows the imports of what stays and fails the build
+  # when a module here is needed or when one comes back. docs/ctf-flash.md
+  # lists them.
+  ctfUnfrozen = [
+    # The vendor's launcher library and helpers. badgeware needs the vendor's
+    # display module, which no ZenibaOS image has.
+    "common/badgeware"
+    "common/board.py"
+    "common/easing.py"
+    "common/fetch.py"
+    "common/lsm6ds3.py"
+    "common/pimoroni.py"
+    "common/qwstpad.py"
+    "common/screenshot.py"
+    "common/secrets.py"
+    "common/wifi.py"
+    "python/hardware_test.py"
+    # Bench experiments of P04, P05 and P08. The driver of the last one is
+    # gone from the native images already.
+    "zeniba/zeniba_experiment.py"
+    "zeniba/zeniba_p05.py"
+    "zeniba/zeniba_p08_apps.py"
+    "zeniba/zeniba_p08_trace.py"
+  ];
+  # The manifest without micropython-lib and asyncio.
+  ctfManifest = pkgs.writeText "manifest.py" ''
+    # ZenibaOS CTF20: the rp2 module, the vendor's two folders as far as they
+    # are left, and the firmware's own modules.
+    freeze("$(PORT_DIR)/modules", "rp2.py")
+    freeze("../modules/python/")
+    freeze("../modules/common/")
+    freeze("../modules/zeniba/")
+  '';
+
+  # The N45 image with that runtime and library under its own board name,
+  # version and file names, so neither the image nor a running badge can be
+  # taken for the netnative candidate.
+  ctfImage = image.overrideAttrs (old: {
+    pname = "tufty2350-zeniba-ctf";
+    MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-ctf";
+    MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-ctf";
+    objectSeed = image.objects;
+    passthru = old.passthru // {
+      inherit ctfRuntime ctfRuntimeLib;
+    };
+    postUnpack = old.postUnpack + ''
+
+      # ZenibaOS CTF11: the HTTP subset.
+      substituteInPlace $board/usermodules.cmake --replace-fail \
+        "include(${netRuntime}/runtime/micropython.cmake)" \
+        "include(${ctfRuntime}/runtime/micropython.cmake)"
+      substituteInPlace $board/usermodules.cmake --replace-fail \
+        'set(ZENIBA_RUST_LIB ${netRuntimeLib}/lib/libzenibaos.a)' \
+        'set(ZENIBA_RUST_LIB ${ctfRuntimeLib}/lib/libzenibaos.a)'
+      ! grep -qF -e '${netRuntime}/' -e '${netRuntimeLib}/' $board/usermodules.cmake
+      sed -i 's|"Pimoroni Tufty 2350 (ZenibaOS netnative)"|"Pimoroni Tufty 2350 (ZenibaOS CTF)"|' $board/mpconfigboard.h
+      grep -q '"Pimoroni Tufty 2350 (ZenibaOS CTF)"' $board/mpconfigboard.h
+
+      # ZenibaOS CTF20: leave out the frozen Python that nothing reaches. The
+      # manifest must still be the one that ctfManifest was made from.
+      for m in ${pkgs.lib.concatStringsSep " " ctfUnfrozen}; do
+        test -e tufty2350/modules/$m
+        rm -r tufty2350/modules/$m
+      done
+      test "$(tr -d '\r' < $board/manifest.py | grep -E '^[a-z]')" = 'require("bundle-networking")
+      require("urllib.urequest")
+      require("umqtt.simple")
+      require("aioble")
+      freeze("$(PORT_DIR)/modules", "rp2.py")
+      include("$(MPY_DIR)/extmod/asyncio")
+      require("datetime")
+      freeze("../modules/python/")
+      freeze("../modules/common/")
+      freeze("../modules/zeniba/")'
+      cp ${ctfManifest} $board/manifest.py
+    '';
+    # The sources and the built-in names go beside the image, so that the
+    # check can plant defects in a copy.
+    installPhase =
+      builtins.replaceStrings
+        [
+          "zenibaos-netnative"
+          "${netRuntimeLib}"
+          "runHook preInstall\n"
+        ]
+        [
+          "zenibaos-ctf"
+          "${ctfRuntimeLib}"
+          ''
+            runHook preInstall
+            frozen=$out/share/zenibaos/frozen
+            mkdir -p $frozen
+            cp -R tufty2350/modules/{python,common,zeniba}/. micropython/ports/rp2/modules/rp2.py $frozen/
+            find $frozen -type f ! -name '*.py' -delete
+            grep -oE 'MP_ROM_QSTR\(MP_QSTR_\w+\)' build-tufty/genhdr/moduledefs.h \
+              | sed 's/.*MP_QSTR_//;s/)//' | sort -u > $out/share/zenibaos/builtins.txt
+            python3 -I ${./ctf/frozen.py} --sources $frozen --builtins $out/share/zenibaos/builtins.txt \
+              --mpy build-tufty/frozen_mpy
+          ''
+        ]
+        old.installPhase;
+    meta = old.meta // {
+      description = "The native image with the HTTP server and its transport and no other network feature (CTF11); an experimental image, never the default";
+    };
+  });
+
   # ---- TEST ONLY: a network shutdown that never returns ----------------------
 
   # The bench uses this image to prove that the watchdog cover of the network
@@ -944,6 +1131,90 @@ CMAKE
         cp full-out/picotool.txt "$out/full-picotool.txt"
         cp mutant-features.txt "$out/mutant-features.txt"
         cp mutant-ws.txt "$out/mutant-ws.txt"
+      '';
+
+  # CTF11: the HTTP subset image against the N45 image and the V1 candidate.
+  # Three mutants must fail: the N45 image and the full image under the CTF
+  # file names, and a map with 1 KiB more HTTP server SRAM. Then the frozen
+  # sources of the image with ctf/frozen.py, and six defects in a copy (CTF20).
+  ctfCheck =
+    pkgs.runCommand "check-tufty2350-ctf"
+      {
+        nativeBuildInputs = [
+          pkgs.picotool
+          pkgs.python3
+        ];
+      }
+      ''
+        python3 -I ${./test/audit/test_audit.py} --audit ${./audit.py} > audit-tests.txt \
+          || { cat audit-tests.txt; exit 1; }
+        audit() {
+          python3 -I ${./audit.py} --ctf --ctf-image "$1" --image ${image} \
+            --candidate ${cand} --source ${image.src} \
+            --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
+            --out "$2" > "$2.txt" 2>&1
+        }
+        # mutant NAME LABEL...: the audit must fail, on each of these labels.
+        mutant() {
+          name=$1; shift
+          if audit "mutant-$name" "out-$name"; then
+            echo "the CTF audit passed the mutant $name"; cat "out-$name.txt"; exit 1
+          fi
+          for label in "$@"; do
+            grep -qF "FAIL  ctf: $label" "out-$name.txt" \
+              || { echo "mutant $name: no failure of: $label"; cat "out-$name.txt"; exit 1; }
+          done
+        }
+        audit ${ctfImage} ctf-out || { cat ctf-out.txt; exit 1; }
+        cat ctf-out.txt
+        for f in uf2 elf elf.map; do
+          install -Dm644 ${image}/zenibaos-netnative.$f mutant-n45/zenibaos-ctf.$f
+          install -Dm644 ${fullImage}/zenibaos-netnative.$f mutant-full/zenibaos-ctf.$f
+          install -Dm644 ${ctfImage}/zenibaos-ctf.$f mutant-map/zenibaos-ctf.$f
+        done
+        printf ' .bss           0x20000000      0x400 mutant/znet_http_server.c.o\n' \
+          >> mutant-map/zenibaos-ctf.elf.map
+        mutant n45 "the ELF carries the CTF board name" "HTTP server reply is linked" \
+          "transport start is linked" "no frozen module that was left out is back" \
+          "the HTTP session table is in .bss"
+        # The full image has the server and no transport behind it.
+        mutant full "transport start is linked" "transport step is linked" \
+          "no WebSocket symbol is linked" "no mDNS symbol is linked" \
+          "no portal symbol is linked" "no discovery symbol is linked" \
+          "no frozen module that was left out is back" "the HTTP session table is in .bss" \
+          "the image keeps the 320 KiB reserve, less the stated shortfall"
+        ! grep -qF 'FAIL  ctf: HTTP server reply is linked' out-full.txt
+        mutant map "http_static is the pinned measurement"
+        test "$(grep -c '^FAIL' out-map.txt)" -eq 1
+        # The frozen modules, by their imports.
+        frozen() {
+          python3 -I ${./ctf/frozen.py} --sources "$1" \
+            --builtins ${ctfImage}/share/zenibaos/builtins.txt
+        }
+        frozen ${ctfImage}/share/zenibaos/frozen > frozen.txt || { cat frozen.txt; exit 1; }
+        : > frozen-mutants.txt
+        # planted FILE LINE PROBLEM: that line at the end of a copy of FILE.
+        planted() {
+          rm -rf planted
+          cp -R --no-preserve=mode ${ctfImage}/share/zenibaos/frozen planted
+          if [ "$2" = gone ]; then rm "planted/$1"; else printf '%s\n' "$2" >> "planted/$1"; fi
+          if frozen planted > planted.txt; then echo "frozen.py passed: $1: $2"; exit 1; fi
+          grep -qF "FAIL  $3" planted.txt || { echo "frozen.py: no failure of: $3"; cat planted.txt; exit 1; }
+          echo "ok   $1: $2: $3" >> frozen-mutants.txt
+        }
+        planted datetime.py "import time" "datetime is frozen and nothing reaches it"
+        planted zeniba_shell.py "import asyncio" "zeniba_shell imports asyncio, which is neither frozen nor built in"
+        planted zeniba_files.py "__import__('date' + 'time')" "zeniba_files: an import by a computed name"
+        planted zeniba_files.py "exec('import datetime')" "zeniba_files: exec() in line"
+        planted zeniba_keyboard.py gone "zeniba_wifi_page imports zeniba_keyboard, which is neither frozen nor built in"
+        planted _msc.py gone "_msc is not frozen"
+        cat frozen-mutants.txt
+        mkdir "$out"
+        cp frozen.txt frozen-mutants.txt "$out/"
+        cp audit-tests.txt ctf-out.txt out-n45.txt out-full.txt out-map.txt "$out/"
+        cp ctf-out/report.txt "$out/ctf-report.txt"
+        cp ctf-out/budget.txt "$out/ctf-budget.txt"
+        cp ctf-out/picotool.txt "$out/ctf-picotool.txt"
       '';
 
   check =
@@ -1332,6 +1603,53 @@ PYDUP
       ./test/abi
     ];
   };
+
+  # CTF20: the supervisor and the network rules as the CTF image builds them,
+  # with its patch and its profile. The crate's tests, then the C host tests
+  # of the supervisor, the relay, the safepoint, the heap sampling, the
+  # operation table and the IPC table that runtime-host-abi runs on the
+  # default build.
+  ctfRustTests = pkgs.stdenv.mkDerivation (ctfRustProfile // {
+    name = "check-netnative-ctf-rust-tests";
+    src = ../../firmware;
+    patches = [ ./patches/ctf20-session-zero.patch ];
+    patchFlags = [ "-p2" "--fuzz=0" ];
+    nativeBuildInputs = [ rust ];
+    dontConfigure = true;
+    buildPhase = ''
+      export CARGO_HOME="$TMPDIR/cargo-home"
+      if ! cargo test --offline --locked --release --features net_native \
+        --target-dir "$TMPDIR/target" > test-log 2>&1; then
+        cat test-log
+        exit 1
+      fi
+      grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' test-log
+      cargo rustc --offline --locked --release --lib --features vm,net_native \
+        --target-dir "$TMPDIR/target" -- --cfg zeniba_net_service --cfg zeniba_http_server
+      lib="$TMPDIR/target/release/libzenibaos.a"
+      host() {
+        t=$1
+        shift
+        $CC -std=c11 -Wall -Wextra -Werror -Iruntime "runtime/tests/$t.c" "$@" -Wl,--gc-sections -o "$t"
+        "./$t" | tee -a test-log
+      }
+      host host_supervisor "$lib"
+      host host_relay runtime/zeniba_relay.c "$lib"
+      host host_safepoint
+      host host_heapsample
+      host host_ops runtime/zeniba_ops.c "$lib"
+      host host_ipc runtime/zeniba_ipc.c runtime/zeniba_ops.c "$lib"
+      test "$(grep -c ': ok$' test-log)" -eq 6
+      cat test-log
+    '';
+    # Without the order of the tests, the times and the build messages, so that
+    # a rebuild gives the same file.
+    installPhase = ''
+      mkdir "$out"
+      grep '^test .* ok$' test-log | sort > "$out/test-log"
+      sed -n 's/; finished in .*//; /^test result: /p; /^host_/p' test-log >> "$out/test-log"
+    '';
+  });
 
   # Separate from abiCheck because it needs no firmware image. CI does not
   # store images, so inside abiCheck every edit to these sources would
@@ -2945,6 +3263,56 @@ PYDUP
       cp test-log mutant-polling.log mutant-handover.log "$out/"
     '';
   };
+
+  # CTF11: the HTTP server of the CTF image end to end on the unix port: the
+  # patched network service, the binding, the Rust session rules, the lwIP
+  # transport and real TCP clients. run.sh builds and catches the mutants.
+  httpTransportTests = pkgs.stdenv.mkDerivation (ctfRustProfile // {
+    name = "check-netnative-http-transport-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./ctf
+        ./patches/ctf11-service-http.patch
+        ./patches/ctf20-session-zero.patch
+        ./patches/lwip-dns-flush.patch
+        ./test/native/http_transport
+        ./test/native/service_host
+        ./test/native/service_workflow/usermod
+        ./test/native/shutdown_cover
+        ./test/native/tls_client/shim
+        ./test/profile/usermod/zpvtest/modzpvtest.c
+        ../launcher/test/unix/zsv
+        ../../firmware/net
+        ../../firmware/runtime
+        ../../firmware/usbdisk
+        ../../firmware/storage
+        ../../firmware/Cargo.toml
+        ../../firmware/Cargo.lock
+        ../../firmware/src
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.python3
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash experiment/netnative/test/native/http_transport/run.sh \
+        "$PWD" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$TMPDIR/http-transport" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      grep -qxE 'http transport: ok \([0-9]+ checks\)' test-log
+      grep -qxE 'http transport heap: ok \([0-9]+ checks\)' test-log
+      grep -qx 'http transport mutants: ok' test-log
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  });
 
   # N46: the N45 production-service workflow port drives the same scenarios
   # as the N01 legacy replay and the N02 system traces, plus the Settings,
@@ -4811,8 +5179,11 @@ in
   inherit
     image
     fullImage
+    ctfImage
     stuckShutdownImage
     fullCheck
+    ctfCheck
+    ctfRustTests
     radioFfiTests
     radioServiceTests
     radioBoardTests
@@ -4855,6 +5226,7 @@ in
     serviceRestartTests
     serviceHostTests
     serviceWorkflowTests
+    httpTransportTests
     parityTests
     legacyTests
     handoverTests
