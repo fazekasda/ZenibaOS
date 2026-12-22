@@ -100,25 +100,75 @@ def run_qemu(qemu, firmware, text):
     return body.decode().split("OK", 1)[-1].replace("\r", "")
 
 
-def parse(name, out, count):
-    cases, frames, notes = {}, {}, {}
+NOTES = {"LOAD": 3, "REFUSED": 1, "RAISED": 0, "REPEAT": 1, "SPARE": 1, "END": 0}  # numbers in each
+
+
+def records(out, count):
+    """Reads the VM's output: (cases, frames, notes, problems). There must be
+    exactly one CASE and one FRAME for each of the `count` payloads, one of
+    each note, and nothing else."""
+    cases, frames, notes, problems = {}, {}, {}, []
+
+    def keep(table, key, value, what):
+        if key in table:
+            problems.append("duplicate " + what)
+        table[key] = value
+
     for line in out.splitlines():
-        key, _, rest = line.partition(" ")
-        if key == "CASE":
-            i, ok, *numbers = rest.split()
-            cases[int(i)] = [ok == "True"] + [int(v) for v in numbers]
-        elif key == "FRAME":
-            i, data = rest.split()
-            frames[int(i)] = np.frombuffer(bytes.fromhex(data), "<u2").reshape(120, 160)
-        elif key == "BAD":
-            check(False, name + ": " + rest)
-        else:
-            notes[key] = [int(v) for v in rest.split()] if rest else []
-    check(len(cases) == count and "END" in notes, name + ": every case ran")
-    check(notes.get("REFUSED") == [0], name + ": refused payloads draw nothing")
-    check("RAISED" in notes, name + ": a board error reaches the caller")
-    check(notes.get("REPEAT", [1])[0] <= 0, name + ": 20 draws hold no memory (%r)" % notes.get("REPEAT"))
+        key, *rest = line.split() if line.strip() else [""]
+        try:
+            if key == "CASE":
+                i, ok, us, allocated, held, fills = rest
+                keep(cases, int(i), [{"True": True, "False": False}[ok]] + [int(v) for v in (us, allocated, held, fills)],
+                     "CASE " + i)
+            elif key == "FRAME":
+                i, data = rest
+                keep(frames, int(i), np.frombuffer(bytes.fromhex(data), "<u2").reshape(120, 160), "FRAME " + i)
+            elif len(rest) == NOTES[key]:
+                keep(notes, key, [int(v) for v in rest], key)
+            else:
+                problems.append("malformed " + key)
+        except (KeyError, ValueError):
+            problems.append("unexpected record %r" % line[:60])
+    for what, table, wanted in (("CASE", cases, range(count)), ("FRAME", frames, range(count)), ("note", notes, NOTES)):
+        problems += ["missing %s %s" % (what, k) for k in wanted if k not in table]
+        problems += ["unexpected %s %s" % (what, k) for k in table if k not in wanted]
+    return cases, frames, notes, problems
+
+
+def parse(name, out, count):
+    """The records of a complete run. Ends the test if any is missing, repeated
+    or unknown, so no later check can be skipped for want of its input."""
+    cases, frames, notes, problems = records(out, count)
+    if problems:
+        sys.exit("FAIL %s: %s" % (name, "; ".join(problems[:20])))
+    check(notes["REFUSED"] == [0], name + ": refused payloads draw nothing")
+    check(notes["REPEAT"][0] <= 0, name + ": 20 draws hold no memory (%r)" % notes["REPEAT"])
+    reject_damaged(name, out, count)
     return cases, frames, notes
+
+
+def reject_damaged(name, out, count):
+    """Regression: the same output with one record omitted, repeated or added
+    must be refused, for every kind of record."""
+    lines = out.splitlines()
+    last = count - 1
+    for prefix, what in (("CASE 0 ", "CASE 0"), ("CASE %d " % last, "CASE %d" % last),
+                         ("FRAME 0 ", "FRAME 0"), ("FRAME %d " % last, "FRAME %d" % last), ("END", "note END")):
+        at = next(i for i, line in enumerate(lines) if line.startswith(prefix))
+        found = records("\n".join(lines[:at] + lines[at + 1:]), count)[3]
+        check(found == ["missing " + what], "%s: an omitted %s is refused (%r)" % (name, what, found))
+        found = records("\n".join(lines + [lines[at]]), count)[3]
+        check(found == ["duplicate " + what.replace("note ", "")], "%s: a repeated %s is refused (%r)" % (name, what, found))
+        if prefix != "END":
+            kind = what.split()[0]
+            extra = lines[at].replace(prefix, "%s %d " % (kind, count), 1)
+            found = records("\n".join(lines + [extra]), count)[3]
+            check(found == ["unexpected %s %d" % (kind, count)], "%s: an extra %s is refused (%r)" % (name, kind, found))
+    found = records("\n".join(line for line in lines if not line.startswith("FRAME ")), count)[3]
+    check(len(found) == count, "%s: output without any FRAME is refused" % name)
+    check(records(out + "\nBAD refusal", count)[3], "%s: a BAD line is refused" % name)
+    print("%s: %d CASE and %d FRAME records, damaged copies refused" % (name, count, count))
 
 
 def symbol_of(frame, payload, name):
@@ -229,8 +279,6 @@ def main():
     same = 0
     for i, payload in enumerate(payloads):
         name = "case %d (%d bytes)" % (i, len(payload))
-        if i not in cases or i not in frames:
-            continue
         check(cases[i][0], name + ": draw() returns True")
         modules = symbol_of(frames[i], payload, name)
         decode(frames[i], payload, name)
@@ -254,12 +302,10 @@ def main():
         chosen = [text_of(n) for n in lengths]
         out = run_qemu(a.qemu, a.firmware, script(a.cqr, chosen, True))
         cases, frames, notes = parse("Cortex-M", out, len(chosen))
-        us, allocated, held = notes.get("LOAD", [0, 0, 0])
+        us, allocated, held = notes["LOAD"]
         print("Cortex-M33 VM: load %.1f M instructions, %d bytes allocated, %d held" % (us / 1000, allocated, held))
         print("bytes  modules  scale  fills  M instructions  bytes allocated  bytes held")
         for i, payload in enumerate(chosen):
-            if i not in cases or i not in frames:
-                continue
             ok, us, allocated, held, fills = cases[i]
             n = side(len(payload))
             name = "Cortex-M %d bytes" % len(payload)
@@ -271,7 +317,7 @@ def main():
             check(us < 25000, name + ": under 25 M instructions (%.1f)" % (us / 1000))
             print("%5d  %7d  %5d  %5d  %14.1f  %15d  %10d" % (
                 len(payload), n, 120 // (n + 8), fills, us / 1000, allocated, held))
-        spare = notes.get("SPARE", [1 << 30])[0]
+        spare = notes["SPARE"][0]
         check(spare <= 32768, "Cortex-M: the largest symbol draws in 32 KiB of free heap")
         print("largest symbol draws with %d bytes of heap free" % spare)
 
