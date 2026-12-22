@@ -17,6 +17,7 @@
 
   const view = document.getElementById("view");
   let shown = null;
+  let resting = 0;
 
   function el(tag, attributes) {
     const node = document.createElement(tag);
@@ -35,10 +36,21 @@
     return node;
   }
 
+  // Going back to a page that was left, Chrome fills in its inputs again and
+  // sends no event. autocomplete="off" stops that, so an input always shows
+  // the state of its round.
   function radio(name, act) {
-    const node = el("input", { type: "radio", name: name });
+    const node = el("input", { type: "radio", name: name, autocomplete: "off" });
     node.addEventListener("change", act);
     return node;
+  }
+
+  // The second tap of a double tap must not land in what the first one opened.
+  // Nobody has read that yet, so half a second is not missed.
+  function rest() {
+    clearTimeout(resting);
+    view.className = "rest";
+    resting = setTimeout(function () { view.className = ""; }, 500);
   }
 
   function clock(minute) {
@@ -46,8 +58,8 @@
   }
 
   // Each round gets its facts and a function to call when a choice changes.
-  // It returns its nodes, the answer so far, with null for an open choice,
-  // and what to say while one is open.
+  // It returns its nodes, those to lock once it is solved, the answer so far,
+  // with null for an open choice, and what to say while one is open.
 
   function lease(facts, changed) {
     const name = facts.phone.name;
@@ -80,6 +92,10 @@
     update();
     const group = el("div", { class: "cards", role: "group", "aria-label": "The eight cards" });
     group.append.apply(group, cards);
+    const clear = button("Take all cards back", "plain", function () {
+      picked.length = 0;
+      update();
+    });
     return {
       nodes: [
         el("p", {}, name + "'s phone carries the missing parcel. Its MAC: ", data(facts.phone.mac)),
@@ -87,11 +103,9 @@
         el("p", {}, el("strong", {}, "Pick the four cards of " + name + "'s phone in the order they were sent."),
           " Tap a chosen card to take it back."),
         group,
-        button("Take all cards back", "plain", function () {
-          picked.length = 0;
-          update();
-        })
+        clear
       ],
+      locks: cards.concat(clear),
       answer: function () { return [0, 1, 2, 3].map(function (i) { return i < picked.length ? picked[i] : null; }); },
       open: "Choose four cards first."
     };
@@ -100,6 +114,7 @@
   function cache(facts, changed) {
     const start = facts.cached.at;
     const picked = [null, null, null];
+    const locks = [];
     const events = [{
       at: start,
       node: el("p", {}, clock(start) + " phone asks and gets ", data(facts.cached.address), ", TTL " + facts.ttl + " min")
@@ -111,10 +126,12 @@
       const age = el("p", { class: "small" });
       const group = el("fieldset", {}, el("legend", {}, clock(parcel.at) + " " + parcel.name + " is delivered"), age);
       facts.options.forEach(function (address, n) {
-        group.append(el("label", { class: "choice" }, radio("delivery" + i, function () {
+        const choice = radio("delivery" + i, function () {
           picked[i] = n;
           changed("");
-        }), data(address)));
+        });
+        locks.push(choice);
+        group.append(el("label", { class: "choice" }, choice, data(address)));
       });
       events.push({ at: parcel.at, node: group, age: age });
     });
@@ -149,7 +166,7 @@
 
     const time = el("span", { class: "clock" });
     const says = data("");
-    const slider = el("input", { type: "range", id: "time", min: start, max: end, step: 1, value: start });
+    const slider = el("input", { type: "range", id: "time", autocomplete: "off", min: start, max: end, step: 1, value: start });
     function move(minute) {
       const address = Rounds.record(facts, minute);
       slider.value = minute;
@@ -177,9 +194,11 @@
     return {
       nodes: [
         el("p", {}, el("strong", {}, "Which " + facts.name + " address does the phone use for each delivery?")),
-        el("p", {}, "It keeps an answer until its age is the TTL, to the minute. From that minute the next " +
-          "delivery asks again and keeps the new answer for a full TTL. The phone asks only for a delivery, " +
-          "and it gets what the record says at that minute. A change counts from its minute."),
+        el("ul", {},
+          el("li", {}, "After " + clock(start) + " the phone asks only when a parcel is delivered."),
+          el("li", {}, "It keeps an answer until its age is the TTL, to the minute, and does not ask before."),
+          el("li", {}, "From that minute the next delivery asks again. The phone keeps the new answer for a full TTL."),
+          el("li", {}, "The answer is what the record says at the minute of asking. A change counts from its minute.")),
         el("div", { class: "timeline" },
           el("p", {}, time, "The record says ", says),
           lanes,
@@ -190,16 +209,24 @@
           el("p", { class: "small" }, "Upper bar: the record, split where it changes. Marks below it: the deliveries.")),
         list
       ],
+      locks: locks,
       answer: function () { return picked.slice(); },
       open: "Choose an address for every delivery first."
     };
   }
 
-  // The 32 bits of an address in groups of 8, with the first `length` marked.
-  function bits(value, length) {
-    const text = value.toString(2).padStart(32, "0").replace(/(.{8})(?=.)/g, "$1 ");
-    const end = length ? length + (length - 1 >> 3) : 0;
-    return el("span", {}, el("b", {}, text.slice(0, end)), text.slice(end));
+  // The bits of two addresses, one above the other, with the first `length`
+  // marked. Each of the four parts has 8 bits, and large text wraps between them.
+  function ruler(address, network, length) {
+    return [0, 8, 16, 24].map(function (from) {
+      const part = el("span", {});
+      [address, network].forEach(function (value) {
+        const bits = value.toString(2).padStart(32, "0").slice(from, from + 8);
+        const marked = Math.max(0, length - from);
+        part.append(el("span", {}, el("b", {}, bits.slice(0, marked)), bits.slice(marked)));
+      });
+      return part;
+    });
   }
 
   function route(facts, changed) {
@@ -217,7 +244,7 @@
       });
       rulers.push(el("span", { class: "bits", "aria-hidden": "true" }));
       desks.append(el("label", { class: "choice route" },
-        el("span", { class: "name" }, choice, item.desk + ", metric " + item.metric + " "),
+        el("span", { class: "name" }, choice, el("span", {}, item.desk + ", metric " + item.metric + " ")),
         range.length ? "" : "Default route ",
         el("span", { class: "data" }, item.prefix + " "),
         el("span", { class: "data" }, "up to " + Rounds.dotted(range.last) + " "),
@@ -226,7 +253,7 @@
     });
     const chosen = [];
     const tabs = facts.parcels.map(function (parcel, i) {
-      chosen.push(el("span", {}));
+      chosen.push(el("small", {}));
       return radio("parcel", function () {
         current = i;
         update();
@@ -235,20 +262,26 @@
     const parcels = el("fieldset", {}, el("legend", {}, "Choose a parcel"));
     const row = el("div", { class: "parcels" });
     tabs.forEach(function (tab, i) {
-      row.append(el("label", { class: "choice" }, tab, el("span", {}, facts.parcels[i].name + " ", chosen[i])));
+      row.append(el("label", { class: "choice" }, tab, el("span", {}, facts.parcels[i].name + " "), chosen[i]));
     });
     parcels.append(row);
+    // The class does the work of :checked, which WebKit does not always draw
+    // again when a script changes a locked radio button.
+    function show(input, on) {
+      input.checked = on;
+      input.nextSibling.className = on ? "chosen" : "";
+    }
     function update() {
       const parcel = facts.parcels[current];
       const address = Rounds.prefix(parcel.address + "/32").value;
-      tabs[current].checked = true;
+      tabs.forEach(function (tab, i) { show(tab, i === current); });
       question.textContent = "";
       question.append(parcel.name + " to ", data(parcel.address));
       choices.forEach(function (choice, n) {
         const range = Rounds.prefix(facts.routes[n].prefix);
-        choice.checked = picked[current] === n;
+        show(choice, picked[current] === n);
         rulers[n].textContent = "";
-        rulers[n].append(bits(address, range.length), bits(range.value, range.length));
+        rulers[n].append.apply(rulers[n], ruler(address, range.value, range.length));
       });
       chosen.forEach(function (node, i) {
         node.textContent = picked[i] === null ? "no desk yet" : facts.routes[picked[i]].desk;
@@ -268,6 +301,7 @@
           tabs[current].focus();
         })
       ],
+      locks: choices,
       answer: function () { return picked.slice(); },
       open: "Choose a desk for every parcel first."
     };
@@ -316,10 +350,11 @@
         status.textContent = "Try " + tries + " is not right. Look at the facts again, change your answer and check once more.";
       } else {
         const result = solved(id, seed, answer, practice);
-        play.querySelectorAll("button, input").forEach(function (node) { node.disabled = true; });
+        round.locks.forEach(function (node) { node.disabled = true; });
         check.hidden = true;
         status.textContent = "Right. The code follows.";
         status.after(result.node);
+        rest();
         result.heading.focus();
       }
     });
@@ -368,6 +403,7 @@
     view.append.apply(view, nodes);
     document.title = (match ? NAMES[match[1]] + " - " : "") + "Model Citizens CTF";
     if (!first) {
+      rest();
       window.scrollTo(0, 0);
       nodes[0].focus();
     }

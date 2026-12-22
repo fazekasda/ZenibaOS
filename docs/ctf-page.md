@@ -26,7 +26,11 @@ If the part after `#` changes, the page shows the new round. A practice round ha
 
 The timeline never shows what the phone has stored, because that is the puzzle. The ruler marks the same number of bits in both rows and leaves the comparison to the player.
 
-The page compares the answer and never the code, because [codes collide](ctf-rounds.md#python-interface). A wrong answer gets the same sentence whatever is wrong with it, and the player can try again as often as they like. The right answer shows the six button presses, what to do with them on the badge, and the lesson. Its choices are then locked, so the code always belongs to the answer on the screen.
+The page compares the answer and never the code, because [codes collide](ctf-rounds.md#python-interface). A wrong answer gets the same sentence whatever is wrong with it, and the player can try again as often as they like. The right answer shows the six button presses, what to do with them on the badge, and the lesson. Its choices are then locked, so the code always belongs to the answer on the screen. The timeline still moves, and the player can still look at each parcel.
+
+A new view ignores taps for half a second. Otherwise the second tap of a double tap on a practice button chooses a card or a desk in the new round. The keyboard works at once.
+
+The page asks browsers not to fill in its inputs again (`autocomplete="off"`). Chrome does that after going back or after a restart and sends no event, so choices would be on the screen that the page knows nothing about. A round that is loaded again starts empty.
 
 Anyone can read the rules in the page's source. The design accepts that for these rounds.
 
@@ -36,9 +40,9 @@ Anyone can read the rules in the page's source. The design accepts that for thes
 | --- | --- | --- |
 | `index.html` | 1,217 | The frame, the policy and the notice |
 | `rounds.js` | 10,377 | Generator, solver, codes and texts, the same as `apps/ctf/rounds.py` |
-| `page.js` | 16,020 | The views |
-| `style.css` | 7,035 | Layout, light and dark |
-| Together | 34,649 | About 12 KB if a server compresses them |
+| `page.js` | 17,492 | The views |
+| `style.css` | 7,895 | Layout, light and dark |
+| Together | 36,981 | About 13 KB if a server compresses them |
 
 There is no build step and no dependency. The files are ASCII, and their names and sizes fit the store's `page(name)` in the [interfaces](ctf-interfaces.md).
 
@@ -50,6 +54,7 @@ Serve the four files from one directory, at any path that ends in `/`, with `ind
 - Plain HTTP works. The page uses nothing that needs a secure context.
 - Replace all four files together. A cache that mixes an old `rounds.js` with a new `page.js` can break the page, and an old generator gives codes that the badge refuses.
 - The page has its Content-Security-Policy in a meta tag. It allows only the page's own scripts and styles, and `data:` images for the empty tab icon. A browser ignores `frame-ancestors` in a meta tag, so a public host should send `Content-Security-Policy: frame-ancestors 'none'` as a header.
+- Plan for more connections than files. In a review, desktop Chrome and Firefox each held up to three connections at once for the four requests, and Chrome opened three more that it never used. The badge's stock lwIP configuration has five TCP connections in all, so two phones that load together can need more than there are. The server has to close connections after each reply and survive a refused one. The icon is an empty `data:` address, and Chrome asked for none.
 - A host sees the requests for the four files like any web server. It does not see the round or anything the player does.
 
 To try the page on this machine, run `python3 -m http.server --bind 127.0.0.1 --directory apps/ctf/www` and open `http://127.0.0.1:8000/`.
@@ -66,16 +71,19 @@ The oldest targets are Safari 13, Chrome 76 and Firefox 68, all from 2019. Chrom
 nix build -L .#checks.x86_64-linux.ctf-page-tests
 ```
 
-[`test_page.py`](../tests/ctf/test_page.py) plays the page in headless Chromium through Playwright, both from nixpkgs, at 320 by 568 pixels and with touch. It covers:
+[`test_page.py`](../tests/ctf/test_page.py) plays the page in headless Chromium through Playwright, both from nixpkgs, at 320 by 568 pixels and with touch. It reads the text as a player sees it: text that is not displayed, transparent, tiny or outside the page makes a test fail. It covers:
 
 - facts, answers and codes against the [test vectors](ctf-rounds.md#test-vectors) and against `rounds.py` for 3,000 more seeds of each round, and the hints and lessons
-- all three rounds played by touch and by keyboard, with the facts read back from the text on the screen
+- all three rounds played by touch and by keyboard, with the facts read back from the visible text
+- the timeline and the bit ruler, measured on the screen
+- going back to a page that was left, double taps, and what stays usable after a right answer
 - broken addresses, wrong answers, and a wrong answer that has the right code
 - requests: the server sees four while the page loads and none afterwards, and the browser reports no attempt that the policy stopped
-- contrast of at least 7 to 1 in light and dark, controls of at least 44 by 44 pixels, no sideways scrolling, labels and roles
+- contrast of at least 7 to 1 in light and dark, controls of at least 44 by 44 pixels, labels and roles
+- no sideways scrolling, also with text at 130% and 200%, and no broken address at 100%
 - external references, old browsers, file names and sizes
 
-[`page_mutants.py`](../tests/ctf/page_mutants.py) then plants 73 defects, one at a time, and requires the named test to fail. Every test has at least one.
+[`page_mutants.py`](../tests/ctf/page_mutants.py) then plants 105 defects, one at a time, and requires the named test to fail. Every test has at least one.
 
 The same tests run on the other two engines, which are too large for CI to download each time:
 
@@ -84,10 +92,13 @@ nix build -L .#checks.x86_64-linux.ctf-page-tests.webkit
 nix build -L .#checks.x86_64-linux.ctf-page-tests.firefox
 ```
 
+They leave out two of the defects, because only Chromium fills in the inputs of a page that was left.
+
 ## What needs a real phone
 
 - Safari on an iPhone and Chrome and Firefox on Android, over `http://192.168.4.1/` on a network without internet. The WebKit build in the tests is not Safari on iOS.
-- The slider under a finger, and the bit ruler at the phone's own font and at a larger text size
+- The slider under a finger, and the bit ruler in the phone's own font
+- The text size settings of iOS and Android. The tests enlarge the text through the page's styles, which may differ from what a phone does.
 - VoiceOver and TalkBack: the order of reading, the time on the slider and the announcement of results
 - Sunlight
 - The load time from the badge, and a load that breaks off halfway

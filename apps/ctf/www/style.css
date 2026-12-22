@@ -45,7 +45,10 @@ h2 { margin: 1.5rem 0 .25rem; font-size: 1.25rem; line-height: 1.25; }
 p { margin: .6rem 0; }
 .small { margin-top: 0; color: var(--soft); font-size: .9375rem; }
 .data, .clock, .bits { font-family: ui-monospace, Menlo, "Roboto Mono", "Droid Sans Mono", monospace; }
-.data { white-space: nowrap; }
+/* Breaks inside a word only if the word is longer than the line. */
+.data { word-break: break-word; }
+.rest { pointer-events: none; }
+ul { margin: .6rem 0; padding-left: 1.25rem; }
 
 button, .link {
   display: block;
@@ -64,15 +67,17 @@ button, .link {
   touch-action: manipulation;
 }
 button.plain, .link { background: var(--back); color: var(--main); }
+button.plain:disabled { border: 2px dashed var(--line); color: var(--soft); font-weight: 400; }
 .link { text-decoration: none; }
-.pair { display: grid; grid-template-columns: 1fr 1fr; grid-gap: .5rem; }
-.pair button { margin: 0; }
+/* These rows wrap when their text no longer fits. */
+.pair, .parcels, .code { display: flex; flex-wrap: wrap; justify-content: space-between; }
+.pair button { flex: 0 1 calc(50% - .25rem); margin: 0 0 .5rem; }
 :focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
 h1:focus, h2:focus { outline: none; }
 
 fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 legend { padding: 0; font-weight: 700; }
-input[type="radio"] { flex: none; width: 1.25rem; height: 1.25rem; margin: 0 .6rem 0 0; accent-color: var(--main); }
+input[type="radio"] { flex: none; width: 1.25rem; height: 1.25rem; margin: 0 .25rem 0 0; accent-color: var(--main); }
 .choice {
   display: flex;
   align-items: center;
@@ -83,11 +88,15 @@ input[type="radio"] { flex: none; width: 1.25rem; height: 1.25rem; margin: 0 .6r
   border-radius: .5rem;
   background: var(--back);
 }
+input + span { padding: .1rem .35rem; border-radius: .3rem; }
+input:disabled + span { color: var(--soft); }
+.events input:checked + span, input + span.chosen { background: var(--mark); color: var(--on-mark); }
 
 /* Lease */
 .cards { display: grid; grid-template-columns: minmax(0, 1fr); grid-gap: .5rem; margin: .75rem 0; }
 button.card {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   margin: 0;
@@ -98,18 +107,20 @@ button.card {
   text-align: left;
 }
 .card b, .card .data { display: block; }
+.card:disabled { border-style: dashed; color: var(--soft); }
 .card .data { font-size: .9375rem; }
 .card .place { flex: none; padding: .2rem .35rem; border-radius: .3rem; font-weight: 700; }
-.card[aria-pressed="true"] { border-color: var(--main); box-shadow: inset 0 0 0 2px var(--main); }
+.card[aria-pressed="true"] { border: 2px solid var(--main); box-shadow: inset 0 0 0 2px var(--main); color: var(--text); }
 .card[aria-pressed="true"] .place { background: var(--mark); color: var(--on-mark); }
 
 /* Cache */
 .timeline { margin: 1rem 0; padding: .75rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--panel); }
 .timeline p { margin: 0 0 .5rem; }
-.timeline .small { margin: .6rem 0 0; }
+.timeline label { display: block; }
+.timeline .small { margin: .1rem 0 0; }
 .clock { display: block; font-size: 2rem; font-weight: 700; line-height: 1.1; }
 /* The thumb is 28px wide, so its middle stays 14px away from both ends. */
-.lanes { position: relative; height: 34px; margin: 0 14px; }
+.lanes { position: relative; height: 42px; margin: 0 14px; }
 .lanes i { position: absolute; }
 .lanes .part { top: 0; height: 16px; border: 1px solid var(--text); background: var(--back); }
 .lanes .part:nth-child(2) { background: var(--line); }
@@ -128,16 +139,19 @@ input[type="range"]::-moz-range-thumb { box-sizing: border-box; width: 28px; hei
 .events .choice { margin-right: .5rem; }
 
 /* Route */
-.parcels { display: grid; grid-template-columns: repeat(3, 1fr); grid-gap: .5rem; margin: .5rem 0 1rem; }
-.parcels .choice { flex-direction: column; justify-content: center; margin: 0; padding: .4rem .2rem; text-align: center; }
+.parcels { margin: .5rem 0; }
+.parcels .choice { flex: 0 1 calc(33.33% - .35rem); flex-direction: column; justify-content: center; margin: 0 0 .5rem; padding: .4rem .2rem; text-align: center; }
 .parcels input[type="radio"] { margin: 0 0 .2rem; }
-.parcels span span { display: block; font-size: .875rem; color: var(--soft); }
+.parcels small { font-size: .875rem; color: var(--soft); }
 .route { display: block; padding: .5rem; }
 .route .name { display: flex; align-items: center; min-height: 2rem; font-weight: 700; }
 .route .data { display: block; }
-/* 32 bits and 3 spaces, each .6em wide, fill the width that is there. */
-.bits { display: block; margin-top: .3rem; font-size: calc((100vw - 3.4rem) / 21.3); line-height: 1.35; white-space: pre; }
-.bits span { display: block; color: var(--soft); }
+/* 32 bits of .6em and 3 gaps of .5em fill the width that is there. With a
+   large text setting the bits grow too, and the four parts wrap. */
+.bits { display: flex; flex-wrap: wrap; margin-top: .3rem; font-size: calc((100vw - 3.4rem) / 21.3); font-size: max(calc((100vw - 3.4rem) / 21.3), .76rem); line-height: 1.35; }
+.bits > span { margin: 0 .5em .2em 0; }
+.bits > span:last-child { margin-right: 0; }
+.bits span span { display: block; color: var(--soft); }
 .bits b { padding: .1em 0; background: var(--mark); color: var(--on-mark); font-weight: 400; }
 @media (min-width: 40rem) { .bits { font-size: 1.1rem; } }
 
@@ -147,6 +161,6 @@ summary { min-height: 2.75rem; padding: .6rem .75rem; font-weight: 700; color: v
 details p { margin: 0; padding: 0 .75rem .75rem; }
 [role="status"] { margin: 0; font-weight: 700; }
 [role="status"]:not(:empty) { margin: .75rem 0; padding: .6rem .75rem; border: 2px solid var(--text); border-radius: .5rem; }
-.code { display: grid; grid-template-columns: repeat(6, 1fr); grid-gap: .25rem; margin: .75rem 0; padding: 0; list-style: none; }
-.code li { padding: .3rem 0; border-radius: .4rem; background: var(--mark); color: var(--on-mark); font-size: .8125rem; font-weight: 700; text-align: center; }
+.code { margin: .75rem 0 .5rem; padding: 0; list-style: none; }
+.code li { flex: 0 1 16.66%; padding: .3rem 0; border: 2px solid transparent; border-radius: .4rem; background: var(--mark) padding-box; color: var(--on-mark); font-size: .8125rem; font-weight: 700; text-align: center; }
 .code b { display: block; font-size: 2.25rem; line-height: 1.1; }

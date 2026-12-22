@@ -3,8 +3,8 @@
 
 The page is served from memory over plain HTTP on the loopback address and
 played at the size of a small phone, by touch where the engine has it. The
-facts are read back from what the page shows and compared with
-apps/ctf/rounds.py. page_mutants.py runs single tests again on pages with
+facts are read back from the text a player can see (see SEEN) and compared
+with apps/ctf/rounds.py. page_mutants.py runs single tests again on pages with
 planted defects. Run both through Nix, which brings the browser:
 
     nix build -L .#checks.x86_64-linux.ctf-page-tests
@@ -17,7 +17,6 @@ import pathlib
 import re
 import sys
 import threading
-import time
 
 import esprima
 from playwright.sync_api import sync_playwright
@@ -74,7 +73,7 @@ class Env:
         site.files = files
 
     def open(self, fragment="", **options):
-        settings = {"viewport": SMALL, "has_touch": True, "is_mobile": ENGINE != "firefox"}
+        settings = {"viewport": SMALL, "device_scale_factor": 2, "has_touch": True, "is_mobile": ENGINE != "firefox"}
         settings.update(options)
         context = self.browser.new_context(**settings)
         self.contexts.append(context)
@@ -106,6 +105,21 @@ def go(page, fragment):
     page.evaluate("fragment => { location.hash = fragment; }", fragment)
     # Both events of the change have run when a later task does.
     page.evaluate("() => new Promise(done => setTimeout(done, 30))")
+    wake(page)
+
+
+def wake(page):
+    """A new view ignores taps for half a second, which has a test of its own."""
+    page.evaluate("document.getElementById('view').className = ''")
+
+
+def until(page, done, limit=5000):
+    """wait_for_function() needs eval(), which the page's policy refuses."""
+    for _ in range(limit // 20):
+        if done():
+            return
+        page.wait_for_timeout(20)
+    raise AssertionError("waited too long")
 
 
 def clean(page):
@@ -121,8 +135,45 @@ def text(page):
     return page.evaluate("document.body.innerText")
 
 
+# innerText leaves out what CSS does not display. The rest of the ways to hide
+# text are refused here: no size, tiny or transparent letters, or a place
+# outside the page.
+SEEN = """nodes => nodes.map(node => {
+  if (!node.getClientRects().length) return "";
+  const walk = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+  while (walk.nextNode()) {
+    const parent = walk.currentNode.parentElement;
+    if (!walk.currentNode.data.trim() || !parent.getClientRects().length) continue;
+    const style = getComputedStyle(parent);
+    if (style.visibility !== "visible") continue;
+    const range = document.createRange();
+    range.selectNodeContents(walk.currentNode);
+    const box = range.getBoundingClientRect();
+    let solid = !/, 0\\)$/.test(style.color) || style.color.startsWith("rgb(");
+    for (let up = parent; up; up = up.parentElement) {
+      const outer = getComputedStyle(up);
+      const frame = up.getBoundingClientRect();
+      solid = solid && Number(outer.opacity) >= 1 && outer.clipPath === "none" &&
+        (outer.overflowY === "visible" || up === document.documentElement || box.bottom <= frame.bottom + 2);
+    }
+    if (!solid || parseFloat(style.fontSize) < 12 || box.width < 4 || box.left < 0 ||
+        box.right > innerWidth + 1 || box.top + scrollY < 0) return "[hidden: " + walk.currentNode.data + "]";
+  }
+  return node.innerText.replace(/\\s+/g, " ").trim();
+})"""
+
+
+def seen(page, selector):
+    """The text of each such element. None of it may be hidden."""
+    texts = page.locator(selector).evaluate_all(SEEN)
+    assert [line for line in texts if line.startswith("[hidden: ")] == []
+    return texts
+
+
 def status(page):
-    return page.get_by_role("status").text_content()
+    if not page.get_by_role("status").text_content():
+        return ""
+    return seen(page, "[role=status]")[0]
 
 
 def check(page):
@@ -156,7 +207,8 @@ def answer_with(page, id, facts, answer):
 
 
 def shown_code(page):
-    return page.evaluate("[...document.querySelectorAll('.code li')].map(li => [li.firstChild.textContent, li.lastChild.textContent])")
+    """The letter and the name of each button, or nothing if there is no code."""
+    return [line.split(" ") for line in seen(page, ".code li")]
 
 
 def solve(page, id, seed):
@@ -164,7 +216,8 @@ def solve(page, id, seed):
     answer_with(page, id, facts, rounds.solve(id, facts))
     keys = shown_code(page)
     right = rounds.code(id, seed, rounds.solve(id, facts))
-    assert "".join([key for key, _ in keys]) == right, (keys, right, status(page))
+    assert keys == [[key, PRESS[key]] for key in right], (keys, right, status(page))
+    wake(page)
     return keys
 
 
@@ -301,15 +354,21 @@ def test_a_changed_fragment_loads_the_new_round(env):
     page = env.open(link("lease", 1))
     assert heading(page) == NAMES["lease"] and "lease 00000001" in text(page)
     solve(page, "lease", 1)
-    go(page, link("lease", 2))
+    # A little and a lot: the focus on the heading alone corrects only the
+    # second, because it needs no scrolling while the heading is in view.
+    for seed, scrolled in ((3, 30), (2, 600)):
+        page.evaluate("y => scrollTo(0, y)", scrolled)
+        assert page.evaluate("scrollY") == scrolled
+        go(page, link("lease", seed))
+        assert page.evaluate("scrollY") == 0, scrolled
     assert "lease 00000002" in text(page) and shown_code(page) == [] and status(page) == ""
     go(page, link("route", rounds.M32))
     assert heading(page) == NAMES["route"] and "route ffffffff" in text(page)
     assert page.title() == "Wrong Platform - Model Citizens CTF"
     page.go_back()
-    page.wait_for_function("document.body.innerText.includes('lease 00000002')")
+    until(page, lambda: "lease 00000002" in text(page))
     page.get_by_role("link", name="All rounds").tap()
-    page.wait_for_function("!document.body.innerText.includes('00000002')")
+    until(page, lambda: heading(page) == START)
     assert heading(page) == START and "does not name a round" not in text(page)
     clean(page)
 
@@ -320,6 +379,7 @@ def test_practice_rounds(env):
     for id in rounds.PHONE:
         for _ in range(2):
             page.get_by_role("button", name="Practice " + NAMES[id]).tap()
+            wake(page)
             fragment = page.evaluate("location.hash")
             assert re.fullmatch(r"#%s\.[0-9a-f]{8}" % id, fragment), fragment
             seen.add(fragment)
@@ -330,7 +390,8 @@ def test_practice_rounds(env):
         page.reload()
         assert "Practice round " + id in text(page)
         page.get_by_role("link", name="All rounds").tap()
-        page.wait_for_function("name => document.querySelector('h1').textContent === name", arg=START)
+        until(page, lambda: heading(page) == START)
+        wake(page)
     assert len(seen) == 6
     go(page, link("lease", 5))
     assert "Practice round" not in text(page)
@@ -342,13 +403,15 @@ def test_practice_rounds(env):
 # The rounds. Each reads the facts back from the page's text.
 
 def read_lease(page):
-    body = page.locator("main").inner_text()
+    body = seen(page, "main")[0]
     name, mac = re.search(r"(\w+)'s phone carries the missing parcel\. Its MAC: ([0-9a-f:]{17})", body).groups()
     other = re.search(r"(\w+)'s phone joins too", body).group(1)
     assert "Pick the four cards of %s's phone in the order they were sent." % name in body
     cards = []
-    for line in page.locator(".cards button").all_text_contents():
-        kind, xid, word, value = re.fullmatch(r"(\w+) xid ([0-9a-f]{8}) (\w+) (\S+) (?:1st|2nd|3rd|4th)?", line).groups()
+    for line in seen(page, ".cards button"):
+        match = re.fullmatch(r"(\w+) xid ([0-9a-f]{8}) (\w+) (\S+)", line)
+        assert match, line
+        kind, xid, word, value = match.groups()
         assert word == {"DISCOVER": "from", "OFFER": "offers", "REQUEST": "wants", "ACK": "leases"}[kind]
         cards.append({"type": kind, "xid": xid, "mac" if kind == "DISCOVER" else "ip": value})
     macs = [card["mac"] for card in cards if card.get("mac", mac) != mac]
@@ -360,34 +423,35 @@ def minutes(value):
 
 
 def read_cache(page):
-    body = page.locator("main").text_content()
-    rows = page.locator(".events li").all_text_contents()
+    body = seen(page, "main")[0]
+    rows = seen(page, ".events li")
     assert [row[:5] for row in rows] == sorted([row[:5] for row in rows]) and len(rows) == 6
     facts = {"name": re.search(r"Which (\S+) address does the phone use for each delivery\?", body).group(1),
              "changes": [], "parcels": []}
     for row in rows:
         at = minutes(row[:5])
         first = re.match(r".{5} phone asks and gets (\S+), TTL (\d+) min", row)
-        change = re.match(r".{5} record changes to (\d+\.\d+\.\d+\.\d+?)(?:in \d+ min|now|\d+ min ago)$", row)
+        change = re.match(r".{5} record changes to (\d+\.\d+\.\d+\.\d+) (?:in \d+ min|now|\d+ min ago)$", row)
         if first:
             facts["cached"] = {"at": at, "address": first.group(1)}
             facts["ttl"] = int(first.group(2))
         elif change:
             facts["changes"].append({"at": at, "address": change.group(1)})
         else:
-            facts["parcels"].append({"name": re.match(r".{5} (\w+) is delivered", row).group(1), "at": at})
-    for group in page.get_by_role("group").filter(has_text="is delivered").all():
-        facts["options"] = [line.strip() for line in group.locator("label").all_text_contents()]
+            parcel = re.match(r".{5} (\w+) is delivered (?:in \d+ min|now|\d+ min ago) (\S+) (\S+) (\S+)$", row)
+            assert parcel, row
+            facts["parcels"].append({"name": parcel.group(1), "at": at})
+            facts["options"] = list(parcel.groups()[1:])
     return facts
 
 
 def read_route(page):
-    assert "A lower metric is cheaper." in text(page)
+    assert "A lower metric is cheaper." in seen(page, "main")[0]
     routes = []
-    for label in page.locator("label.route").all():
-        line = label.evaluate("node => { const copy = node.cloneNode(true); copy.querySelector('.bits').remove(); return copy.textContent; }")
-        desk, metric, default, prefix, last = re.fullmatch(
-            r"(\w+), metric (\d+) (Default route )?(\S+) up to (\S+) ", line).groups()
+    for line in seen(page, "label.route"):
+        match = re.fullmatch(r"(\w+), metric (\d+) (Default route )?(\S+) up to (\S+)(?: [01]{8}){8}", line)
+        assert match, line
+        desk, metric, default, prefix, last = match.groups()
         value, length = rounds.prefix(prefix)
         assert last == rounds.dotted(value | rounds.M32 >> length)
         assert (default is not None) == (length == 0), line
@@ -395,8 +459,8 @@ def read_route(page):
     parcels = []
     for label in page.locator(".parcels label").all():
         label.tap()
-        name, address = page.locator("legend").last.text_content().split(" to ")
-        assert label.text_content().startswith(name + " ")
+        name, address = seen(page, "legend")[-1].split(" to ")
+        assert seen(page, ".parcels label")[len(parcels)] == name + " no desk yet"
         parcels.append({"name": name, "address": address})
     return {"routes": routes, "parcels": parcels}
 
@@ -431,7 +495,8 @@ def test_lease_cards_can_be_taken_back(env):
     facts = rounds.make("lease", 7)
 
     def places():
-        return [line.rsplit(" ", 1)[1] for line in page.locator(".cards button").all_text_contents()]
+        lines = [line.split(" ") for line in seen(page, ".cards button")]
+        return [line[5] if len(line) > 5 else "" for line in lines]
 
     for n in (4, 1, 6, 2):
         choose(page, "lease", facts, 0, n)
@@ -447,6 +512,21 @@ def test_lease_cards_can_be_taken_back(env):
     solve(page, "lease", 7)
 
 
+LANES = """() => {
+  const box = node => node.getBoundingClientRect();
+  const all = name => [...document.querySelectorAll('.lanes .' + name)].filter(node => {
+    for (let up = node; up; up = up.parentElement) if (Number(getComputedStyle(up).opacity) < 1) return false;
+    const style = getComputedStyle(node);
+    return style.visibility === 'visible' && !/, 0\\)$/.test(style.backgroundColor.replace(/^rgb\\(.*/, ''));
+  }).map(node => ({ left: box(node).left, right: box(node).right, height: box(node).height, bottom: box(node).bottom,
+                    color: getComputedStyle(node).backgroundColor }));
+  const slider = document.getElementById('time');
+  return { lanes: [box(document.querySelector('.lanes')).left, box(document.querySelector('.lanes')).width],
+           part: all('part'), stop: all('stop'), hand: all('hand'), label: box(slider.labels[0]).top,
+           thumb: box(slider).left + 14 + (box(slider).width - 28) * (slider.value - slider.min) / (slider.max - slider.min) };
+}"""
+
+
 def test_timeline(env):
     page = env.open()
     slider = page.get_by_role("slider", name="Move the time")
@@ -458,12 +538,32 @@ def test_timeline(env):
 
         def shows(minute):
             says = rounds.record(facts, minute)
-            assert page.locator(".clock").text_content() == rounds.clock(minute)
-            assert "The record says " + says in page.locator(".timeline").text_content(), minute
+            assert seen(page, ".timeline p")[0] == "%s The record says %s" % (rounds.clock(minute), says)
             assert slider.get_attribute("aria-valuetext") == "%s, the record says %s" % (rounds.clock(minute), says)
-            ages = page.locator(".events li .small").all_text_contents()
+            ages = seen(page, ".events li .small")
             assert ages == ["in %d min" % (at - minute) if at > minute else "%d min ago" % (minute - at) if at < minute
                             else "now" for at in times], (minute, ages)
+            lanes(minute)
+
+        def lanes(minute):
+            """The bar, the marks and the hand, measured on the screen."""
+            drawn = page.evaluate(LANES)
+            left, width = drawn["lanes"]
+            end = times[-1] + 5
+
+            def x(at):
+                return left + width * (at - start) / (end - start)
+
+            edges = [start] + [change["at"] for change in facts["changes"]] + [end]
+            assert len(drawn["part"]) == 3 and len({part["color"] for part in drawn["part"]}) == 3
+            for part, one, two in zip(drawn["part"], edges, edges[1:]):
+                assert abs(part["left"] - x(one)) < 1 and abs(part["right"] - x(two)) < 1 and part["height"] >= 12, part
+            assert len(drawn["stop"]) == 3 and len(drawn["hand"]) == 1
+            for mark, at in zip(drawn["stop"] + drawn["hand"], [parcel["at"] for parcel in facts["parcels"]] + [minute]):
+                assert abs((mark["left"] + mark["right"]) / 2 - x(at)) <= 1.5 and mark["height"] >= 12, (mark, at)
+            # The hand stands above the thumb of the slider and off its label.
+            assert abs((drawn["hand"][0]["left"] + drawn["hand"][0]["right"]) / 2 - drawn["thumb"]) <= 1.5, drawn
+            assert drawn["hand"][0]["bottom"] <= drawn["label"], drawn
 
         shows(start)
         forward, backward = [page.get_by_role("button", name=name) for name in ("Next event", "Previous event")]
@@ -497,25 +597,159 @@ def test_ruler(env):
             page.get_by_role("radio", name=re.compile("^%s " % parcel["name"])).tap()
             rulers = page.evaluate(
                 """[...document.querySelectorAll('.bits')].map(ruler => [...ruler.children].map(
-                     row => [row.firstChild.textContent, row.textContent]))""")
-            assert len(rulers) == 4
-            for route, rows in zip(facts["routes"], rulers):
+                     part => [...part.children].map(row => [row.querySelector('b').textContent, row.textContent])))""")
+            assert len(rulers) == 4 and [part for ruler in rulers for part in ruler if len(part) != 2] == []
+            lines = seen(page, ".bits")
+            for route, ruler, line in zip(facts["routes"], rulers, lines):
                 value, length = rounds.prefix(route["prefix"])
                 address = rounds.prefix(parcel["address"] + "/32")[0]
-                assert len(rows) == 2
-                for number, (marked, row) in zip((address, value), rows):
+                assert line == " ".join([row for part in ruler for _, row in part]), line
+                for number, rows in zip((address, value), zip(*ruler)):
                     digits = "{:032b}".format(number)
-                    assert row.replace(" ", "") == digits and len(row) == 35
-                    assert marked.replace(" ", "") == digits[:length], (route, marked)
-    # Both rows of a ruler have the same width, so the bits stand in columns.
-    widths = page.evaluate(
-        """[...document.querySelectorAll('.bits > span')].map(row => {
-             const range = document.createRange(); range.selectNodeContents(row);
-             return Math.round(range.getBoundingClientRect().width); })""")
-    assert len(set(widths)) == 1 and 240 <= widths[0] <= 290, widths
+                    assert [len(row) for _, row in rows] == [8] * 4 and "".join([row for _, row in rows]) == digits
+                    assert "".join([marked for marked, _ in rows]) == digits[:length], (route, rows)
+        # At the usual text size the four parts stand in one line, and the two
+        # rows of a part have the same width, so the bits stand in columns.
+        tops = page.evaluate("[...document.querySelectorAll('.bits')].map(ruler => new Set([...ruler.children].map(part => part.offsetTop)).size)")
+        assert tops == [1] * 4, tops
+        widths = page.evaluate(
+            """[...document.querySelectorAll('.bits span span')].map(row => {
+                 const range = document.createRange(); range.selectNodeContents(row);
+                 return Math.round(range.getBoundingClientRect().width); })""")
+        assert max(widths) - min(widths) <= 1 and 55 <= widths[0] <= 75, widths
+        # The marks have to show, not only be there.
+        assert page.evaluate("getComputedStyle(document.querySelector('.bits b')).backgroundColor") == "rgb(255, 217, 138)"
+
+
+def test_parcels_keep_their_desks(env):
+    page = env.open()
+    for seed in (7, 9):
+        go(page, link("route", seed))
+        facts = rounds.make("route", seed)
+        desks = [n % 4 for n in range(seed, seed + 3)]
+        for place, n in enumerate(desks):
+            choose(page, "route", facts, place, n)
+        names = [parcel["name"] for parcel in facts["parcels"]]
+        chosen = ["%s %s" % (name, facts["routes"][n]["desk"]) for name, n in zip(names, desks)]
+        assert seen(page, ".parcels label") == chosen
+        for turn in (0, 1, 2, 0):
+            page.get_by_role("button", name="Next parcel").tap()
+            assert picture(page) == [turn, desks[turn]] and seen(page, ".parcels label") == chosen
+            assert seen(page, "legend")[-1] == "%s to %s" % (names[turn], facts["parcels"][turn]["address"])
+
+
+def picture(page):
+    """Which radio button of each group looks chosen."""
+    return page.evaluate("""() => {
+      const groups = {};
+      document.querySelectorAll('input[type=radio]').forEach(node => (groups[node.name] = groups[node.name] || []).push(node.checked));
+      return Object.values(groups).map(group => group.indexOf(true));
+    }""")
+
+
+def test_going_back_shows_the_state_of_the_round(env):
+    """A browser may fill in old inputs without telling the page. The screen
+    and the page then have to agree, so the round can still be solved."""
+    for id in rounds.PHONE:
+        page = env.open(link(id, 7))
+        facts = rounds.make(id, 7)
+        right = rounds.solve(id, facts)
+        for place, n in enumerate(right):
+            choose(page, id, facts, place, n)
+        if id == "cache":
+            for _ in range(3):
+                page.get_by_role("button", name="Next event").tap()
+        page.goto("about:blank")
+        page.go_back()
+        until(page, lambda: heading(page) == NAMES[id])
+        # What a browser fills in arrives at the latest with this event.
+        page.wait_for_timeout(100)
+        if id == "lease":
+            marks = page.locator(".cards [aria-pressed=true]").count()
+        else:
+            marks = len([n for n in picture(page)[-3 if id == "cache" else 1:] if n >= 0])
+        if id == "cache":
+            minute = int(page.get_by_role("slider").input_value())
+            assert seen(page, ".clock") == [rounds.clock(minute)], minute
+        if id == "route":
+            names = [parcel["name"] for parcel in facts["parcels"]]
+            assert names[picture(page)[0]] == seen(page, "legend")[-1].split(" ")[0]
+            assert (marks == 1) == ("no desk yet" not in seen(page, ".parcels label")[picture(page)[0]])
+        # All choices are there, as in a page that was kept, or none is.
+        check(page)
+        full = {"lease": 4, "cache": 3, "route": 1}[id]
+        assert marks in (0, full), (id, marks)
+        if marks:
+            assert len(shown_code(page)) == 6, (id, status(page))
+        else:
+            assert " first." in status(page), (id, status(page))
+            solve(page, id, 7)
+
+
+def test_a_double_tap_stays_out_of_the_new_view(env):
+    page = env.open(viewport={"width": 320, "height": 1000})
+    page.evaluate("document.body.style.paddingBottom = '1000px'")
+    # The test decides when the rest ends, so a slow machine changes nothing,
+    # and every practice round is the same, so its controls keep their places.
+    page.evaluate("""() => {
+      const real = window.setTimeout;
+      window.held = [];
+      window.setTimeout = (act, delay) => delay < 100 ? real(act, delay) : held.push([act, delay]);
+      Math.random = () => 0.3;
+    }""")
+
+    def end_rest():
+        delays = page.evaluate("held.splice(0).map(([act, delay]) => { act(); return delay; })")
+        assert delays and all([300 <= delay <= 600 for delay in delays]), delays
+
+    def control(x, y):
+        return page.evaluate(
+            """([x, y]) => { const node = document.elementFromPoint(x, y);
+                 return Boolean(node && node.closest('main button, main label, main input')); }""", [x, y])
+
+    for id in rounds.PHONE:
+        button = page.get_by_role("button", name="Practice " + NAMES[id])
+        button.tap()
+        end_rest()
+        # The first controls of the round. The button is put in their place.
+        places = page.evaluate(
+            """() => [...document.querySelectorAll('main button, main label.choice, main input[type=range]')].map(node => {
+                 const box = node.getBoundingClientRect(); return [box.left + 25, box.top + box.height / 2];
+               }).filter(([, y]) => y < 960).slice(0, 2)""")
+        assert len(places) == 2, id
+        for x, y in places:
+            go(page, "#")
+            end_rest()
+            page.locator("h1").evaluate("node => { node.style.marginTop = '1000px'; }")
+            button.evaluate("(node, y) => scrollTo(0, node.getBoundingClientRect().top + 20 + scrollY - y)", y)
+            page.touchscreen.tap(x, y)
+            page.touchscreen.tap(x, y)
+            assert heading(page) == NAMES[id]
+            chosen = page.locator("[aria-pressed=true], .route :checked, .events :checked").count()
+            assert chosen == 0 and (id != "route" or picture(page)[0] == 0), (id, y)
+            if id == "cache":
+                slider = page.get_by_role("slider")
+                assert slider.input_value() == slider.get_attribute("min"), y
+            # After the rest the control in that place answers.
+            assert not control(x, y)
+            end_rest()
+            assert control(x, y), (id, y)
+        go(page, "#")
+        end_rest()
 
 
 # Answers and results.
+
+# The elements and attributes of each choice, without its text and without the
+# marks of what the player has chosen.
+SHAPES = """() => {
+  const own = a => a.name === 'aria-pressed' || a.name === 'class' && (a.value === '' || a.value === 'chosen');
+  const shape = node => node.tagName + [...node.attributes].filter(a => !own(a)).map(a => a.name + '=' + a.value).join(' ') +
+    '(' + [...node.children].map(shape).join('') + ')';
+  return ['.cards button', '.events .choice', '.route', '.parcels .choice', '.events li fieldset'].map(name =>
+    [...new Set([...document.querySelectorAll(name)].map(node => shape(node).replace(/delivery\\d/g, 'delivery')))]).filter(list => list.length);
+}"""
+
 
 def test_wrong_answers_give_nothing_away(env):
     page = env.open()
@@ -525,6 +759,12 @@ def test_wrong_answers_give_nothing_away(env):
         facts = rounds.make(id, seed)
         right = rounds.solve(id, facts)
         code = rounds.code(id, seed, right)
+        def alike():
+            shapes = page.evaluate(SHAPES)
+            assert shapes and [kind for kind in shapes if len(kind) > 1] == [], shapes
+
+        alike()
+        assert page.locator("[aria-pressed=true], .route .chosen, .events :checked").count() == 0
         check(page)
         assert " first." in status(page), status(page)
         size = {"lease": 8, "cache": 3, "route": 4}[id]
@@ -543,6 +783,13 @@ def test_wrong_answers_give_nothing_away(env):
             said.add(status(page).replace("Try %d" % (turn + 1), ""))
             assert shown_code(page) == [] and rounds.lesson(id) not in page.locator("main").text_content()
             assert code not in page.content()
+            alike()
+            # A changed answer is not wrong yet.
+            if id == "lease":
+                page.get_by_role("button", name="Take all cards back").tap()
+            else:
+                choose(page, id, facts, 2, (answer[2] + 1) % size)
+            assert status(page) == "", status(page)
         # The same words whatever was wrong, and no mark on any choice.
         assert len(said) == 1, said
         assert page.locator("[aria-invalid], .wrong, .right").count() == 0
@@ -557,17 +804,39 @@ def test_result(env):
     for id in rounds.PHONE:
         go(page, link(id, 4))
         assert "Your code" not in page.locator("main").text_content()
-        keys = solve(page, id, 4)
-        assert len(keys) == 6 and all([name == PRESS[key] for key, name in keys]), keys
-        shown = text(page)
+        solve(page, id, 4)
+        shown = seen(page, "main")[0]
         assert rounds.lesson(id) in shown
         for words in ("person who wears the badge", "answer view of this round", "from left to right", "Right."):
             assert words in shown, words
         assert page.evaluate("parseFloat(getComputedStyle(document.querySelector('.code b')).fontSize)") >= 32
         assert page.evaluate("[document.activeElement.tagName, document.activeElement.textContent]") == ["H2", "Your code"]
         # The answer that belongs to the code stays on the screen.
-        assert page.locator("main button:enabled:visible").all_text_contents() == ["Practice " + NAMES[id]]
-        assert page.locator("main input:enabled").count() == 0
+        facts = rounds.make(id, 4)
+        right = rounds.solve(id, facts)
+        look = {"lease": [], "cache": ["Previous event", "Next event"], "route": ["Next parcel"]}[id]
+        assert page.locator("main button:enabled:visible").all_text_contents() == look + ["Practice " + NAMES[id]]
+        locked = page.locator({"lease": ".cards button", "cache": ".events input", "route": ".route input"}[id])
+        assert locked.count() == {"lease": 8, "cache": 9, "route": 4}[id]
+        assert locked.evaluate_all("nodes => nodes.every(node => node.disabled)")
+        if id == "lease":
+            clear = page.get_by_role("button", name="Take all cards back")
+            assert clear.is_disabled() and clear.evaluate("node => getComputedStyle(node).borderTopStyle") == "dashed"
+            assert [line.split(" ")[5] for line in [seen(page, ".cards button")[n] for n in right]] == ["1st", "2nd", "3rd", "4th"]
+        # A mark behind the text shows a locked choice, because browsers draw
+        # a locked radio button pale.
+        marked = """[...document.querySelectorAll('.choice input + span')].filter(
+                      node => getComputedStyle(node).backgroundColor === 'rgb(255, 217, 138)').map(node => node.innerText.trim())"""
+        if id == "cache":
+            assert page.evaluate(marked) == [facts["options"][n] for _, n in sorted(zip([p["at"] for p in facts["parcels"]], right))]
+            page.get_by_role("button", name="Next event").tap()
+        if id == "route":
+            for parcel, n in zip(facts["parcels"], right):
+                page.get_by_role("radio", name=re.compile("^%s " % parcel["name"])).tap()
+                assert seen(page, "legend")[-1] == "%s to %s" % (parcel["name"], parcel["address"])
+                assert page.evaluate(marked) == [parcel["name"], "%(desk)s, metric %(metric)d" % facts["routes"][n]]
+            page.get_by_role("button", name="Next parcel").tap()
+        assert len(shown_code(page)) == 6 and "Right." in status(page)
     clean(page)
 
 
@@ -662,13 +931,17 @@ SMALL_TARGETS = """[...document.querySelectorAll('button, a, summary, label.choi
 }).map(node => node.textContent)"""
 
 
-def looks_right(page, where):
+def fits(page, where):
     wide = page.evaluate("document.scrollingElement.scrollWidth")
     assert wide <= page.viewport_size["width"], "%s is %d wide" % (where, wide)
     cut = page.evaluate(
         """[...document.querySelectorAll('main *')].filter(node => node.scrollWidth > node.clientWidth + 1
              && node.clientWidth && getComputedStyle(node).display !== 'inline').map(node => node.textContent)""")
     assert cut == [], (where, cut)
+
+
+def looks_right(page, where):
+    fits(page, where)
     assert page.evaluate(SMALL_TARGETS) == [], where
     assert page.evaluate(CONTRAST) == [], where
 
@@ -695,6 +968,57 @@ def test_layout(env):
             looks_right(page, "%(width)d wide" % size)
 
 
+def test_names_stay_in_one_piece(env):
+    """At the usual text size no address, number or prefix is broken."""
+    page = env.open()
+    for id in rounds.PHONE:
+        for seed in range(12):
+            go(page, link(id, seed))
+            broken = page.evaluate(
+                """[...document.querySelectorAll('.data')].map(node => {
+                     const range = document.createRange(); range.selectNodeContents(node);
+                     return [node.textContent, new Set([...range.getClientRects()].map(box => Math.round(box.top))).size];
+                   }).filter(([, lines]) => lines !== 1)""")
+            assert broken == [], (id, seed, broken)
+
+
+# A browser's text size changes the rem. A phone's own setting may change
+# nothing but the letters.
+LARGER = {
+    "page": "percent => { document.documentElement.style.fontSize = percent + '%'; }",
+    "letters": """percent => {
+      const nodes = [...document.querySelectorAll('body, body *')];
+      nodes.forEach(node => { node.style.fontSize = ''; });
+      const sizes = nodes.map(node => parseFloat(getComputedStyle(node).fontSize));
+      nodes.forEach((node, n) => { node.style.fontSize = sizes[n] * percent / 100 + 'px'; });
+    }""",
+}
+
+
+def test_large_text(env):
+    for way, script in LARGER.items():
+        page = env.open()
+        for percent in (130, 200):
+            for id in ("start",) + rounds.PHONE:
+                where = (way, percent, id)
+                go(page, "#" if id == "start" else link(id, 7))
+                if id != "start":
+                    page.get_by_text("Hint", exact=True).tap()
+                    solve(page, id, 7)
+                page.evaluate(script, percent)
+                if id != "start":
+                    # Reads every text, and that none is outside the page.
+                    assert seen(page, "body")[0], where
+                    assert len(shown_code(page)) == 6
+                fits(page, where)
+                if id == "route":
+                    # Large bits wrap by eights, which stay in columns.
+                    assert page.evaluate(
+                        """[...document.querySelectorAll('.bits > span')].every(part =>
+                             part.children[0].offsetLeft === part.children[1].offsetLeft &&
+                             part.children[0].offsetTop < part.children[1].offsetTop && part.scrollWidth <= part.clientWidth + 1)"""), where
+
+
 # Nothing leaves the page.
 
 def test_no_request_after_loading(env):
@@ -713,13 +1037,21 @@ def test_no_request_after_loading(env):
             page.get_by_role("button", name="Take all cards back").tap()
         solve(page, id, 1)
         page.get_by_role("button", name="Practice " + NAMES[id]).tap()
+        wake(page)
         page.get_by_role("link", name="All rounds").tap()
-        page.wait_for_function("name => document.querySelector('h1').textContent === name", arg=START)
+        until(page, lambda: heading(page) == START)
     page.wait_for_timeout(100)
     assert env.site.asked == loaded and later == [], (env.site.asked, later)
     assert page.evaluate("[document.cookie, localStorage.length, sessionStorage.length]") == ["", 0, 0]
     assert page.context.cookies() == []
     clean(page)
+
+
+def test_head(env):
+    """The phone may zoom, and no browser has a reason to look for an icon."""
+    source = env.files["index.html"].decode()
+    assert re.findall(r'<meta name="viewport" content="([^"]*)">', source) == ["width=device-width, initial-scale=1"]
+    assert re.findall(r"<link rel=\"icon\" ([^>]*)>", source) == ['href="data:,"']
 
 
 def test_policy(env):
@@ -786,6 +1118,9 @@ def test_old_browsers(env):
                 assert not re.search(r"(\.|\b(?=[A-Z]))%s\s*\(" % word, source), (name, word)
         if name.endswith(".css"):
             source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+            # max() follows a plain value for the same property, which stays
+            # in force where max() is not known.
+            source = re.sub(r"(font-size: calc[^;]*; )font-size: max[^;]*;", r"\1", source)
             newer = re.findall(r"clamp\(|\bmin\(|\bmax\(|:is\(|:where\(|:has\(|\binset:|aspect-ratio|(?<!grid-)\bgap:|[ds]vh"
                                r"|@layer|@container|color-mix|&|content-visibility|overflow-wrap: anywhere", source)
             assert newer == [], newer
@@ -816,9 +1151,8 @@ def test_the_page_says_what_it_is(env):
     page = env.open()
     for fragment in ("", "#nothing", link("lease", 1), link("cache", 1), link("route", 1)):
         go(page, fragment)
-        shown = page.get_by_role("contentinfo").text_content()
+        shown = seen(page, "footer")[0]
         assert "This page is a game with invented data." in shown and "Nothing you do here leaves your phone." in shown
-        assert page.get_by_role("contentinfo").is_visible()
 
 
 TESTS = {name: test for name, test in list(globals().items()) if name.startswith("test_")}
@@ -839,20 +1173,18 @@ def run(browser, site, source, names=TESTS):
 
 
 def main():
-    started = time.monotonic()
+    # No times in the output, so that two builds of the check are the same.
     failed = 0
     with sync_playwright() as playwright:
         browser = getattr(playwright, ENGINE).launch()
         print("%s %s" % (ENGINE, browser.version))
         site = Site()
         for name in TESTS:
-            began = time.monotonic()
             error = run(browser, site, files(), [name])[name]
-            print("%s %s %.1f s%s" % ("FAIL" if error else "ok", name, time.monotonic() - began,
-                                       " " + repr(error)[:1500] if error else ""), flush=True)
+            print("%s %s%s" % ("FAIL" if error else "ok", name, " " + repr(error)[:1500] if error else ""), flush=True)
             failed += error is not None
         browser.close()
-    print("page: %d of %d tests failed, %d seeds a round, %.0f s" % (failed, len(TESTS), SAMPLE, time.monotonic() - started))
+    print("page: %d of %d tests failed, %d seeds a round" % (failed, len(TESTS), SAMPLE))
     sys.exit(1 if failed else 0)
 
 

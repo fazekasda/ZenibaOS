@@ -11,6 +11,19 @@ let
     ps.esprima
     ps.playwright
   ]);
+  # Only these fonts, so that widths do not depend on the machine. Without the
+  # aliases "monospace" would be a proportional font.
+  fonts = pkgs.writeText "fonts.conf" ''
+    <?xml version="1.0"?>
+    <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+    <fontconfig>
+      <dir>${pkgs.dejavu_fonts}/share/fonts</dir>
+      <cachedir prefix="xdg">fontconfig</cachedir>
+      <alias binding="same"><family>monospace</family><prefer><family>DejaVu Sans Mono</family></prefer></alias>
+      <alias binding="same"><family>sans-serif</family><prefer><family>DejaVu Sans</family></prefer></alias>
+      <alias binding="same"><family>system-ui</family><prefer><family>DejaVu Sans</family></prefer></alias>
+    </fontconfig>
+  '';
   tests =
     engine:
     pkgs.runCommand "ctf-page-tests"
@@ -36,7 +49,7 @@ let
             withFfmpeg = false;
           };
           PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
-          FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+          FONTCONFIG_FILE = fonts;
           CTF_PAGE_ENGINE = engine;
         }
         // pkgs.lib.optionalAttrs (engine == "webkit") {
@@ -53,9 +66,11 @@ let
         log=$out/test-log
         export HOME=$TMPDIR
         cd "$src"
+        # The browser driver of each worker writes to stderr at any time. That
+        # stays out of the log, so that two builds of the check are the same.
         run() {
           echo "== $*" >> "$log"
-          "$@" >> "$log" 2>&1 || { cat "$log"; exit 1; }
+          "$@" >> "$log" || { cat "$log"; exit 1; }
         }
         run python3 tests/ctf/test_page.py
         run python3 tests/ctf/page_mutants.py
