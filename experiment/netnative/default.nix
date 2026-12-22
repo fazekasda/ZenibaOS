@@ -832,14 +832,23 @@ set_source_files_properties(''${CMAKE_CURRENT_LIST_DIR}/znet_http_server.c PROPE
 CMAKE
   '';
 
+  # CTF20: how the CTF image's Rust library is built. For size, as one unit
+  # with link-time optimization. The other images keep Cargo.toml's profile.
+  # With one unit the Wi-Fi calls also need less stack than there. "z" would
+  # save 4 KB more and needs more stack (docs/ctf-flash.md).
+  ctfRustProfile = {
+    CARGO_PROFILE_RELEASE_OPT_LEVEL = "s";
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
+    CARGO_PROFILE_RELEASE_LTO = "fat";
+  };
+
   # The runtime library with the HTTP server FFI and no other optional one.
-  # CTF20: built for size, and with the HTTP session table in .bss. Both hold
-  # for this library only, so no other image moves.
-  ctfRuntimeLib = netRuntimeLib.overrideAttrs (old: {
+  # CTF20: built with that profile, and with the HTTP session table in .bss.
+  # Both hold for this library only, so no other image moves.
+  ctfRuntimeLib = netRuntimeLib.overrideAttrs (old: ctfRustProfile // {
     pname = "zenibaos-runtime-net-ctf-${rustTarget}";
     patches = [ ./patches/ctf20-session-zero.patch ];
     patchFlags = [ "-p2" "--fuzz=0" ];
-    CARGO_PROFILE_RELEASE_OPT_LEVEL = "s";
     buildPhase =
       assert pkgs.lib.hasInfix "-- --cfg zeniba_net_service\n" old.buildPhase;
       builtins.replaceStrings
@@ -1589,6 +1598,50 @@ PYDUP
       ./test/abi
     ];
   };
+
+  # CTF20: the supervisor and the network rules as the CTF image builds them,
+  # with its patch and its profile. The crate's tests, then the C host tests
+  # of the supervisor, the relay, the safepoint, the heap sampling, the
+  # operation table and the IPC table that runtime-host-abi runs on the
+  # default build.
+  ctfRustTests = pkgs.stdenv.mkDerivation (ctfRustProfile // {
+    name = "check-netnative-ctf-rust-tests";
+    src = ../../firmware;
+    patches = [ ./patches/ctf20-session-zero.patch ];
+    patchFlags = [ "-p2" "--fuzz=0" ];
+    nativeBuildInputs = [ rust ];
+    dontConfigure = true;
+    buildPhase = ''
+      export CARGO_HOME="$TMPDIR/cargo-home"
+      if ! cargo test --offline --locked --release --features net_native \
+        --target-dir "$TMPDIR/target" > test-log 2>&1; then
+        cat test-log
+        exit 1
+      fi
+      grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' test-log
+      cargo rustc --offline --locked --release --lib --features vm,net_native \
+        --target-dir "$TMPDIR/target" -- --cfg zeniba_net_service --cfg zeniba_http_server
+      lib="$TMPDIR/target/release/libzenibaos.a"
+      host() {
+        t=$1
+        shift
+        $CC -std=c11 -Wall -Wextra -Werror -Iruntime "runtime/tests/$t.c" "$@" -Wl,--gc-sections -o "$t"
+        "./$t" | tee -a test-log
+      }
+      host host_supervisor "$lib"
+      host host_relay runtime/zeniba_relay.c "$lib"
+      host host_safepoint
+      host host_heapsample
+      host host_ops runtime/zeniba_ops.c "$lib"
+      host host_ipc runtime/zeniba_ipc.c runtime/zeniba_ops.c "$lib"
+      test "$(grep -c ': ok$' test-log)" -eq 6
+      cat test-log
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  });
 
   # Separate from abiCheck because it needs no firmware image. CI does not
   # store images, so inside abiCheck every edit to these sources would
@@ -3206,7 +3259,7 @@ PYDUP
   # CTF11: the HTTP server of the CTF image end to end on the unix port: the
   # patched network service, the binding, the Rust session rules, the lwIP
   # transport and real TCP clients. run.sh builds and catches the mutants.
-  httpTransportTests = pkgs.stdenv.mkDerivation {
+  httpTransportTests = pkgs.stdenv.mkDerivation (ctfRustProfile // {
     name = "check-netnative-http-transport-tests";
     src = fs.toSource {
       root = ../..;
@@ -3251,7 +3304,7 @@ PYDUP
       mkdir "$out"
       cp test-log "$out/"
     '';
-  };
+  });
 
   # N46: the N45 production-service workflow port drives the same scenarios
   # as the N01 legacy replay and the N02 system traces, plus the Settings,
@@ -5122,6 +5175,7 @@ in
     stuckShutdownImage
     fullCheck
     ctfCheck
+    ctfRustTests
     radioFfiTests
     radioServiceTests
     radioBoardTests

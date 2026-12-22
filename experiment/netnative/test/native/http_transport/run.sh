@@ -47,8 +47,9 @@ patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$stage" \
 echo "ok   sources staged"
 
 export CARGO_HOME="$work/cargo-home"
-# For size, as the image builds it (CTF20).
-CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_TARGET_DIR="$work/rust-target" cargo rustc --frozen --offline \
+# The check sets the image's profile in CARGO_PROFILE_RELEASE_* (CTF20).
+: "${CARGO_PROFILE_RELEASE_OPT_LEVEL:?}" "${CARGO_PROFILE_RELEASE_LTO:?}"
+CARGO_TARGET_DIR="$work/rust-target" cargo rustc --frozen --offline \
   --manifest-path "$stage/firmware/Cargo.toml" --target "$host" --release --lib \
   --features vm,net_native -- --cfg zeniba_net_service --cfg zeniba_http_server \
   > "$work/cargo.log" 2>&1 || { cat "$work/cargo.log"; exit 1; }
