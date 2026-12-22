@@ -155,8 +155,8 @@
               reference
               ;
           };
-          # Task CTF05. The V1 candidate plus the CTF's settings and score
-          # store. The candidate itself is unchanged.
+          # Tasks CTF05 and CTF06. The V1 candidate plus the CTF's settings,
+          # score and message store. The candidate itself is unchanged.
           ctf = import ./experiment/ctf {
             inherit
               pkgs
@@ -247,7 +247,7 @@
         tufty2350-u03-settings = project.${system}.setup.image;
         tufty2350-u04-refapps = project.${system}.refapps.image;
         tufty2350-v1-candidate = project.${system}.candidate.image;
-        # Task CTF05. The V1 candidate plus the CTF's store.
+        # Tasks CTF05 and CTF06. The V1 candidate plus the CTF's store.
         tufty2350-ctf-badge = project.${system}.ctf.image;
         # Task N03. The V1 candidate under the netnative name; the default
         # package and the V1 image are unchanged.
@@ -372,7 +372,8 @@
           };
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
-          # Task CTF05. The CTF's settings and score store, and its image.
+          # Tasks CTF05 and CTF06. The CTF's settings, score and message
+          # store, and its image.
           ctf-store-tests = ctf.hostTests;
           tufty2350-ctf-badge = ctf.check;
           # Task N03. The renamed netnative image audit and the image ABI

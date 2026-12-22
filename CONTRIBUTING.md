@@ -92,7 +92,7 @@ The System page (task SET10) is the last settings page, in `experiment/setup/zen
 
 The native networking experiment (task N82) has its own images, `tufty2350-netnative` and the non-promotable `tufty2350-netnative-full`, and its reference apps under `experiment/netnative/examples`. The [native networking reference](docs/network-native-reference.md) is the compatibility matrix, the list of calls that no image provides, the build and test commands, the static memory figures and the rollback procedure. The netnative candidate image is not the default and has no HTTP server, WebSocket, mDNS, portal or walk-up feature.
 
-The CTF badge image (task CTF05) is the candidate plus one shell extension, `experiment/ctf/zeniba_ctfstore.py`, which saves settings and scores for the package `ctf`. The candidate itself does not change. `nix build .#tufty2350-ctf-badge` builds it, and `nix flake check` runs `ctf-store-tests` and the `tufty2350-ctf-badge` audit. The [CTF store notes](docs/ctf-store.md) describe the module, its power-cut tests and what still needs a badge.
+The CTF badge image (tasks CTF05 and CTF06) is the candidate plus two shell extensions in `experiment/ctf`. `zeniba_ctfstore.py` saves settings, scores and visitors' messages for the package `ctf`, and `zeniba_mailbox.py` lets the package `citizen` read the messages after a PIN. The candidate itself does not change. `nix build .#tufty2350-ctf-badge` builds it, and `nix flake check` runs `ctf-store-tests` and the `tufty2350-ctf-badge` audit. The [CTF store notes](docs/ctf-store.md) and the [CTF mailbox notes](docs/ctf-mailbox.md) describe the modules, their power-cut tests and what still needs a badge.
 
 ### Reusing objects between images
 

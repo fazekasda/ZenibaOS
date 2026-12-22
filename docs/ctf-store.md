@@ -1,8 +1,8 @@
 # CTF store (CTF05)
 
-An app cannot write files. [`zeniba_ctfstore`](../experiment/ctf/zeniba_ctfstore.py) is a shell extension that saves the settings and the scores of the [Model Citizens CTF](ctf.md) for the package `ctf`, and reads its web pages. It is frozen into the image `tufty2350-ctf-badge`, which is the V1 candidate plus this module. V1 does not contain it.
+An app cannot write files. [`zeniba_ctfstore`](../experiment/ctf/zeniba_ctfstore.py) is a shell extension that saves the settings and the scores of the [Model Citizens CTF](ctf.md) for the package `ctf`, and reads its web pages. It is frozen into the image `tufty2350-ctf-badge`, which is the V1 candidate plus this module and the [mailbox](ctf-mailbox.md). V1 does not contain it.
 
-The [CTF interfaces](ctf-interfaces.md#frozen-services) are the contract. This page describes how the module meets it, what the tests show and what still needs a badge. The mail calls of the contract are task CTF06 and are not in the module yet.
+The [CTF interfaces](ctf-interfaces.md#frozen-services) are the contract. This page describes how the module meets it, what the tests show and what still needs a badge. The mail calls and the module `zeniba_mailbox` have [their own page](ctf-mailbox.md).
 
 Everything here was tested on the host. Nothing has run on a badge.
 
@@ -12,7 +12,7 @@ The `step` hook looks at both slots after every pass of the shell loop. When an 
 
 | Slot | Module | Object |
 | --- | --- | --- |
-| Worker | `zeniba_ctfstore` | `settings()`, `page(name)`, `save_settings(raw, token)`, `season(name)`, `award(name, rules, nick, id)`, `reset_season(name)`, `result(n)`, `controls(ticket)` |
+| Worker | `zeniba_ctfstore` | `settings()`, `page(name)`, `save_settings(raw, token)`, `season(name)`, `award(name, rules, nick, id)`, `reset_season(name)`, `mail_append(note, contact, sub)`, `mail_limit(accept, capacity)`, `result(n)`, `controls(ticket)` |
 | Foreground | `zeniba_ctfcontrols` | `ticket()` |
 
 Both also have the constant `EV_STORE`.
@@ -36,13 +36,14 @@ def on_event(ctx, kind, arg):
 | `EINVAL` | `result(n)` | The settings file has more than 2,048 bytes or the page more than 64 KiB, or `n` is not an outstanding request |
 | `EAGAIN` | `result(n)` | The request is not done. This does not occur after its event. |
 | `ESTALE`, `ENOSPC`, `ENODEV` | `result(n)` | Refused before anything was written: the file changed, a limit or the volume is full, or the volume is not mounted. `ENODEV` can also mean that memory ran out: V1's `zeniba_volumes` takes a volume for absent when it finds no memory to look for it. |
+| `EACCES` | `result(n)` | `mail_append` only: messages are paused, or this worker has made no `mail_limit()` yet. Nothing was written. |
 | `ValueError` | `result(n)` | The season has other rules. Nothing was written. |
 | `EIO` | `result(n)` | A record cannot be read or is damaged, or a write failed. After a write the old or the new record is there, so read again. |
 | `MemoryError`, an `OSError` whose `errno` is `None`, or a `ValueError` without arguments | Any of them | Memory ran out. The call has queued nothing, or `result(n)` still has the result. Call again. |
 
 Every write goes through one function that turns any `OSError` into `EIO`, so a full volume that is only noticed half way is `EIO` too. To make that rare, a save first asks for 2 free FAT clusters and an award for 8 free littlefs blocks (32 KiB). On a nearly full volume littlefs can count a block twice, and the free count that MicroPython reports then wraps to about 2^32. The check treats that as full.
 
-The log line for a failed request names the call and the error. No log line has a nickname, a ticket or a setting.
+The log line for a failed request names the call and the error. No log line has a nickname, a ticket, a setting or a message.
 
 ## Between the cores
 
@@ -147,22 +148,22 @@ Core 0 does nothing else during a request, so the foreground and the buttons wai
 
 ## Image
 
-`nix build .#tufty2350-ctf-badge` builds it from the candidate's sources with three changes: the board name and version string, the frozen module, and `"zeniba_ctfstore"` at the end of the shell's `EXTENSIONS`. The build fails if the shell differs from `zeniba_shell.py` in anything else.
+`nix build .#tufty2350-ctf-badge` builds it from the candidate's sources with three changes: the board name and version string, the two frozen modules `zeniba_ctfstore` and `zeniba_mailbox`, and their names at the end of the shell's `EXTENSIONS`. The build fails if the shell differs from `zeniba_shell.py` in anything else.
 
 | | V1 candidate | CTF badge | Change |
 | --- | --- | --- | --- |
-| Firmware use | 1,681,376 B | 1,688,148 B | +6,772 B |
-| Growth over U01 | +88,660 B | +95,432 B | no limit |
-| Free in the partition | 415,776 B | 409,004 B | minimum 393,216 B |
+| Firmware use | 1,681,376 B | 1,697,336 B | +15,960 B |
+| Growth over U01 | +88,660 B | +104,620 B | no limit |
+| Free in the partition | 415,776 B | 399,816 B | minimum 393,216 B |
 | Static SRAM | 232,472 B | 232,472 B | 0 |
 
-This image has one size limit, the floor of 393,216 B free in the firmware partition ([size budget](size-budget.md#the-ctf-badge-image)). That leaves 15,788 B for the mailbox of CTF06.
+This image has one size limit, the floor of 393,216 B free in the firmware partition ([size budget](size-budget.md#the-ctf-badge-image)). The image is 6,600 B above it. The mailbox, both sides of it, costs 8,788 B of the growth.
 
-The audit `tufty2350-ctf-badge` checks this limit, the S02 layout, that no function was added or changed in size, that the module is the only new one, and that the V1 candidate's UF2 is still the one in the [V1 qualification](v1-qualification.md#current-build).
+The audit `tufty2350-ctf-badge` checks this limit, the S02 layout, that no function was added or changed in size, that the two modules are the only new ones, and that the V1 candidate's UF2 is still the one in the [V1 qualification](v1-qualification.md#current-build).
 
 ## Tests
 
-`nix build .#checks.x86_64-linux.ctf-store-tests` runs six fixtures and a set of planted defects for each. Every defect must make its fixture fail with the check it was written for.
+`nix build .#checks.x86_64-linux.ctf-store-tests` runs ten fixtures and a set of planted defects for each. Four of them test the [mailbox](ctf-mailbox.md#tests). Every defect must make its fixture fail with the check it was written for.
 
 | Fixture | Shows |
 | --- | --- |
