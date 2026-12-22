@@ -29,7 +29,11 @@ GC heap delta, frozen module delta and floor margin are reported.
 `tufty2350-netnative-service-link`
 reads the ELF to prove every service, facade, handover and `znx_*` symbol
 is defined, no network symbol is undefined, the gated N52, N59, N57 and N58
-bindings stay out and V1 `_zeniba_net` is absent.
+bindings stay out and V1 `_zeniba_net` is absent. It also proves the
+shutdown watchdog cover and the cyw43 wait hook are linked, the driver's
+waits call the hook and never `mp_event_handle_nowait`, the soft reset calls
+`znc_arm` before its network stops and `znc_disarm` after, and only
+`tufty2350-netnative-test-stuck-shutdown` holds the test stall.
 `netnative-shell-workflow` runs the candidate and console fixtures and
 their mutants against the patched shell and volume owner; it still uses a
 `zeniba_netsvc` Python adapter backed by the V1 service, so it proves the
@@ -43,7 +47,13 @@ production service on the pinned unix port with the real station rules,
 Settings binding, resolver, lwIP core and Mbed TLS, substituting only board
 I/O: a saved test network and the test CA on a RAM FAT volume, association,
 DHCP, a DNS answer for `tls.test`, the published up link and a clean
-shutdown. `netnative-service-workflow` drives the N45 patched shell and that
+shutdown. The same check runs the watchdog cover's test on fake registers
+and `test_shutdown_join.py`: a Ctrl-C pending in a driver wait inside
+`zeniba_wifi.start()` is raised after the call returns and the soft reset
+after it finishes; shutdowns while joining hold the cover and end it; a
+guest's watchdog is restored; a hang is reported once. Mutants without the
+cover and with MicroPython's default cyw43 wait hook must fail.
+`netnative-service-workflow` drives the N45 patched shell and that
 production service together: the real Clock and Minutely apps on a RAM FAT
 volume, Minutely's single HTTPS GET to a paced verified-TLS peer on
 `tls.test` with the 65,536-byte fixture body, the production handover
@@ -62,10 +72,10 @@ and TLS transfers on the badge still need hardware evidence.
 | --- | --- |
 | `nix build .#checks.x86_64-linux.tufty2350-netnative` | The image audit: distinct identity, the V1 flash layout and volume offsets on both images, V1 digest stability, the N06 budget report with deltas and the native-only 320 KiB reserve, and the N46 final module audit: replaced Python modules absent from the ELF frozen table, native built-ins and facade present, SDK and dependency pins equal and reported, both floors tested at their boundaries, and the net flash cost, GC heap/frozen deltas and floor margin reported. |
 | `nix build .#checks.x86_64-linux.tufty2350-netnative-full` | The N81 full-feature image audit (`nix build .#tufty2350-netnative-full` builds the image): the audit's unit tests, then the full checks against the N45 image and the V1 candidate. The HTTP server, WebSocket server, mDNS publish/browse and portal binding are linked; no radio, AP or portal DNS entry point is; the frozen set is the N45 set; the flash layout and V1 digest hold; the measured firmware use, free space, static SRAM per feature and GC heap are pinned; the 320 KiB reserve verdict is pinned as below. Two real-artifact mutants (the N45 image in its place, and 1 KiB more WebSocket SRAM) must fail. |
-| `nix build .#checks.x86_64-linux.tufty2350-netnative-service-link` | The wired image ELF: the production service, facade, handover and `znx_*` symbols are defined, no network symbol is undefined, the gated N52, N59, N57 and N58 bindings stay out, and V1 `_zeniba_net` is absent. |
+| `nix build .#checks.x86_64-linux.tufty2350-netnative-service-link` | The wired image ELF: the production service, facade, handover and `znx_*` symbols are defined, no network symbol is undefined, the gated N52, N59, N57 and N58 bindings stay out, and V1 `_zeniba_net` is absent. The shutdown cover and cyw43 wait hook are linked and called in order, and the test stall is only in the stuck-shutdown image. |
 | `nix build .#checks.x86_64-linux.netnative-shell-workflow` | The candidate and console fixtures against the patched shell and volume owner, with their mutants. The `zeniba_netsvc` there is still a Python adapter backed by the V1 service, so this proves the shell side only; the production service runs in `netnative-service-workflow`. |
 | `nix build .#checks.x86_64-linux.netnative-service-restart-tests` | The production service, modznet and Rust station machine on the host with stubbed leaves: a stop and start in one VM publishes a strictly newer interface epoch and sequence, and a mutant seeded at 1, 1 fails. |
-| `nix build .#checks.x86_64-linux.netnative-service-host-tests` | The production `zeniba_netsvc` service on the pinned unix port with the real station rules, Settings binding, resolver, lwIP core and Mbed TLS; only board I/O is faked. Attaches a RAM FAT test volume with `/system/wifi.json` and the test CA, joins the saved network, gets a DHCP lease, resolves `tls.test` through the production resolver, polls the published link to up and shuts down cleanly: one start, one shutdown, no live TLS/TCP, ASan and UBSan. |
+| `nix build .#checks.x86_64-linux.netnative-service-host-tests` | The production `zeniba_netsvc` service on the pinned unix port with the real station rules, Settings binding, resolver, lwIP core and Mbed TLS; only board I/O is faked. Attaches a RAM FAT test volume with `/system/wifi.json` and the test CA, joins the saved network, gets a DHCP lease, resolves `tls.test` through the production resolver, polls the published link to up and shuts down cleanly: one start, one shutdown, no live TLS/TCP, ASan and UBSan. Then the shutdown watchdog cover on fake registers, a Ctrl-C in the driver's waits inside `zeniba_wifi.start()`, shutdowns while joining, guest watchdog restore and the one-time hang report, with the `nocover` and `oldhook` mutants failing. |
 | `nix build .#checks.x86_64-linux.netnative-service-workflow` | The N45 patched shell drives the production `zeniba_netsvc` service end to end: real Clock and Minutely on a RAM FAT volume with `/system/wifi.json` and the test CA, Minutely started before networking, `EV_NET` delivered once via the production handover before any IP address, association, DHCP and DNS, a paced verified-TLS peer serving the 65,536-byte fixture body while the foreground changes through Home and the launcher, one GET with the exact request bytes, one status-0 terminal result with digest `f98e28a6`, no second GET within the 60 s period, unchanged worker generation, clean shutdown with no live TLS/TCP/transfer, and the V1 Python modules absent. Mutants disabling native transfer polling or worker handover in `step()` rebuild the port and must fail at the paced response/GET and handover `EV_NET` checks respectively. ASan and UBSan. |
 | `nix build .#checks.x86_64-linux.netnative-parity` | The same N45 production-service path and port, one build, through 20 parity scenarios compared field by field with V1 traces regenerated in the check by actually running V1: N01 good/chunked/refused/cancelled; N02 clock sync, owner stop, Home, Sleep, full handover queue, failed trial, USB release/remount, explicit reconnect under two live transfers and save during download; plus V1 runs for Settings mutants, wake, a time query beside a real 64 KiB transfer, two concurrent transfers and fail-closed TLS on unset clock, wrong name and untrusted certificate. Every difference fails unless it is in the expected-differences table below with those exact values. Five mutants must fail for their intended reason: an edited V1 trace value, duplicate `EV_END`, a handover that retries twice, a stale `EV_READABLE` after close and a double service start at wake. ASan and UBSan. |
 | `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |

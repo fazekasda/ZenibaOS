@@ -24,11 +24,11 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
 | Image | Build | UF2 sha256 | Status |
 | --- | --- | --- | --- |
 | V1 candidate (rollback) | `nix build .#tufty2350-v1-candidate` | `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb` | Default V1 image. Keeps 415,776 bytes free. |
-| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `2a905dc8a5a7a2faba2bf85280e29b0ce99cbd6581e0edeeda0279c32ac9e189` | Experimental native service image (N45). Hardware gate H01 open. Keeps 338,244 bytes free, 10,564 above the 320 KiB reserve. |
-| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `0bf24da5b8d78fb040452401cc252484f89037594781d49a30bda7a966083e28` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 186,420 bytes free, 141,260 bytes short of the reserve. |
+| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `f43f1a6179086ed93f878f4a6c50b5ae538ab8231bc4b32f5ca607dafd1e3c4a` | Experimental native service image (N45). Hardware gate H01 open. Keeps 336,940 bytes free, 9,260 above the 320 KiB reserve. |
+| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `ecb9e8d0ff4dc27c2e8b6723f99998acb0b6fc63032cbcb9692d2c98376e85bf` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 185,100 bytes free, 142,580 bytes short of the reserve. |
 
-The digests above and the memory figures below were rebuilt and measured on
-`main` at `1d7458b` (22 December 2026).
+The digests above and the memory figures below were rebuilt and measured
+with the network shutdown watchdog cover (22 December 2026).
 
 The netnative candidate image does not contain the HTTP server, WebSocket, mDNS, portal or
 walk-up features. Only the full-feature image links them, and it is not
@@ -36,6 +36,65 @@ promotable at its current free space.
 
 The partition table and every volume offset are the V1 ones in all three images
 (the layout check in the audit).
+
+## Shutdown watchdog cover
+
+Both native images arm the RP2350 watchdog around every stop of the network
+service, so a stop that never returns reboots the badge instead of freezing it.
+The cover is in `firmware/runtime/zeniba_net_cover.c`. It holds for:
+
+- a soft reset (Ctrl-D, the end of a VM): the stop of the operations, the
+  network lifetimes, the service and `znet`;
+- `Service.shutdown()`, which the shell calls for Sleep and USB disk mode.
+
+The timeout is `ZNC_COVER_MS`, 12 seconds. The stop path makes at most four
+radio calls (the leave, then the MAC, signal and BSSID reads), and the pinned
+cyw43 driver bounds each at 2 seconds: 1 second for bus credit and 1 second
+for the reply. MicroPython sets `CYW43_IOCTL_TIMEOUT_US` to 1 second in
+`extmod/cyw43_config_common.h`, over the driver's own 500 ms default. The
+watchdog counts at most about 16.7 seconds. No stop has been timed against this
+bound on a badge yet.
+
+A watchdog a guest armed (`machine.WDT`) keeps its deadline when that deadline
+is earlier, and is enabled again with its remaining time after the stop. After
+a normal stop the cover is off and its record is cleared.
+
+When the cover reboots the badge, the next boot reports it once. The first VM
+prints this line on the console:
+
+```text
+ZenibaOS: network shutdown (<caller>) hung at step <step>; the watchdog rebooted
+```
+
+`<caller>` is `soft reset`, `shutdown` or `vm end`. `zeniba_netsvc.shutdown_hang()`
+returns `(caller, step, earlier)` for the rest of that boot, and `None` on any
+other boot. `earlier` is `True` when a guest's earlier watchdog deadline was
+kept. The record lives in watchdog scratch registers 0 and 1 and carries a
+check word. It is cleared at the next boot and is never reported after a
+power-on, a RESET press or an intentional reboot. The reboot after a hang starts
+ZenibaOS, not USB disk mode.
+
+The cyw43 driver's wait hook in the native images no longer runs MicroPython's
+scheduler. A Ctrl-C or any other pending exception raised during a radio wait
+(power-up, join) is now raised after the call returns, instead of unwinding
+through the driver and its locks. Only the USB device task runs during the
+wait. The V1 image keeps MicroPython's hook.
+
+`nix build .#tufty2350-netnative-test-stuck-shutdown` builds a test-only image in
+which every covered stop spins forever at the step `test stall`. It exists only
+for the bench run that proves the cover, and it is not part of any default or
+release package. Do not flash it for anything else. Each path stalls:
+
+- Soft reset: Ctrl-C, then Ctrl-D at the console. Expect
+  `("soft reset", "test stall", False)`.
+- Sleep: the Sleep row of the launcher. Expect `("shutdown", "test stall", False)`.
+- USB disk mode: the USB disk mode row. Expect `("shutdown", "test stall", False)`.
+
+Sleep and USB disk mode stop the network only while the service runs, so boot
+normally (not a safe boot) first. About 12 seconds after the stall the badge
+restarts into ZenibaOS. Read `zeniba_netsvc.shutdown_hang()` at the REPL then.
+The console line is printed at the first VM start, which can come before a
+host opens the serial port.
 
 ## Compatibility matrix
 
@@ -167,25 +226,25 @@ map and the layout tool. They are static. They are not runtime measurements.
 
 | Figure | Candidate | Full | V1 candidate |
 | --- | --- | --- | --- |
-| Firmware partition use (of 2,097,152) | 1,758,908 | 1,910,732 | 1,681,376 |
-| Firmware free | 338,244 | 186,420 | 415,776 |
-| Free against the 320 KiB native reserve (327,680) | +10,564 | -141,260 | n/a (V1 floor 384 KiB) |
-| Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 290,712 | 419,716 | 232,744 |
-| SRAM GC heap (linker symbols) | 221,284 | 92,280 | 279,252 |
+| Firmware partition use (of 2,097,152) | 1,760,212 | 1,912,052 | 1,681,376 |
+| Firmware free | 336,940 | 185,100 | 415,776 |
+| Free against the 320 KiB native reserve (327,680) | +9,260 | -142,580 | n/a (V1 floor 384 KiB) |
+| Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 290,744 | 419,748 | 232,744 |
+| SRAM GC heap (linker symbols) | 221,252 | 92,248 | 279,252 |
 | lwIP static total (pools, heap) | 27,595 | not in the full report (pool and heap checks pass) | 27,595 |
 | lwIP heap `ram_heap` | 8,019 (`MEM_SIZE` 8000) | 8,019 | 8,019 |
 | WebSocket static SRAM | not linked | 35,370 | not linked |
 | HTTP server static SRAM | not linked | 45,368 | not linked |
 | Discovery static SRAM (publish, browse, binding) | not linked | 46,324 | not linked |
 | Frozen Python modules | 73 | 73 | 82 |
-| TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 92,280) | 40,960 |
+| TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 92,248) | 40,960 |
 
-Full against the candidate: firmware use +151,824, static SRAM +129,004, GC heap
+Full against the candidate: firmware use +151,840, static SRAM +129,004, GC heap
 -129,004, frozen modules unchanged.
 
 The full image's pins in `experiment/netnative/audit.py` are `FULL_PINS`:
-`firmware_use` 1910732, `free` 186420, `static_sram` 419716, `gc_heap` 92280,
-`ws_static` 35370, `http_static` 45368 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 141,260 bytes, and the audit pins
+`firmware_use` 1912052, `free` 185100, `static_sram` 419748, `gc_heap` 92248,
+`ws_static` 35370, `http_static` 45368 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 142,580 bytes, and the audit pins
 that verdict as `below` (`FULL_RESERVE_VERDICT`). On this change,
 `nix build .#checks.x86_64-linux.tufty2350-netnative-full` reran the N81 audit, and every pinned value above matched its measurement.
 
