@@ -2,7 +2,7 @@
 
 `apps/ctf/settings.json` holds the settings of the Model Citizens CTF, an educational networking game for the badge. This page is for the person who edits the file. `apps/ctf/settings.py` checks it.
 
-So far only the reader and its host tests exist. No badge has run it, and the game that will use the settings is not built yet.
+So far the reader and the [worker](ctf-worker.md) that uses the settings exist, with host tests. No badge has run them.
 
 ## Edit the file
 

@@ -10,6 +10,7 @@
 #            port, threads.py on the S02 port, which has real threads and
 #            no GIL, and nomem.py on that port without its static buffer for
 #            exceptions.
+# noBuffer:  that last port, also for the worker's tests (tests/ctf/worker.nix).
 # check:     size_budget.py on the audit, then audit.py against the V1
 #            candidate and U01 images.
 #
@@ -187,5 +188,10 @@ let
       '';
 in
 {
-  inherit image hostTests check;
+  inherit
+    image
+    hostTests
+    check
+    noBuffer
+    ;
 }

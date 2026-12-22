@@ -257,7 +257,8 @@ def test_what_is_forgotten():
     b, c = g.join("p0")[0], g.join("p1")[0]
     g._players["p15"] = game.Player("p15")
     g._players["p16"] = game.Player("p16")
-    assert g.join("p17") == "full" and len(g._players) == 18
+    for nick, code in (("p17", "full"), ("P0", "taken"), (" ", "nick")):
+        assert g.join(nick) == code and len(g._players) == 18, nick
     del g._players["p15"], g._players["p16"]
     g.end(b), g.end(c)
     g.end(g.join("p15")[0])
