@@ -350,6 +350,12 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # Task CTF04. The CTF's sessions, awards and ranking on both
+          # Pythons, against a model and with planted defects.
+          ctf-game-tests = import ./tests/ctf/game.nix {
+            inherit pkgs;
+            inherit (launcher) port;
+          };
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
           # Task N03. The renamed netnative image audit and the image ABI
