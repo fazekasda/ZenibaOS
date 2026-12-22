@@ -4511,9 +4511,10 @@ CMAKE
   # VM reset refused off core 0 keeps the copy, 2 scenarios and 2 mutants; N93
   # follow-up: the wipe on the pre-boot quiesce and the failed VM reset, the port lock
   # released after every scenario, and a dropped pending copy forgets the record,
-  # 8 scenarios and 5 mutants, 40 scenarios and 23 mutants in all; a mutant that does
-  # not compile now fails the check instead of counting as caught). Gated: no image
-  # links it.
+  # 8 scenarios and 5 mutants; N93 review: the record forget and the copy drop run
+  # with the port lock held, 2 mutants; 40 scenarios and 25 mutants in all; a mutant
+  # that does not compile now fails the check instead of counting as caught). Gated:
+  # no image links it.
   radioLifecycleTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-radio-lifecycle-tests";
     src = fs.toSource {
@@ -4548,7 +4549,7 @@ CMAKE
       grep -qx 'radio lifecycle host tests: ok' test-log
       grep -qx 'ok   all 40 lifecycle scenarios pass' test-log
       grep -qx 'ok   the Settings hooks compile with the gate off and on' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 23
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 25
       mkdir "$out"
       cp test-log "$out/"
     '';
@@ -4562,7 +4563,7 @@ CMAKE
   # source with the gate off and on: 11 scenarios, 12 wrapper scenarios each gate (the
   # cancel settles its copy), the pending join copy (znet_saved_join.c) with 10 scenarios
   # and 12 planted mutants (the unstaged path and the pending query among them), and 37
-  # planted mutants in all.
+  # planted mutants in all. A mutant that does not compile fails the check (N93 review).
   # Gated: no image links it.
   radioAdmissionTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-radio-admission-tests";

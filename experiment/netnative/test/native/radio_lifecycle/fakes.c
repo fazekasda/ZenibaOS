@@ -22,6 +22,7 @@
 #include "znet_radio.h"
 #include "znet_radio_board.h"
 #include "znet_radio_service.h"
+#include "znet_saved_join.h"
 
 int fk_claims_fail;
 int fk_board_rc;
@@ -33,6 +34,7 @@ int fk_never_quiet;
 int fk_steps;
 uint64_t fk_step_ms = 10;
 static int service_up;
+static int port_depth; // port lock takes not yet released
 
 static _Thread_local unsigned tl_core;
 static uint64_t now_ms;
@@ -76,6 +78,11 @@ void fk_reset(void) {
     fk_step_ms = 10;
     fk_port_locks = 0;
     fk_port_unlocks = 0;
+    port_depth = 0;
+    fk_forgets = 0;
+    fk_forgets_unlocked = 0;
+    fk_drops = 0;
+    fk_drops_unlocked = 0;
     service_up = 0;
 }
 
@@ -325,12 +332,40 @@ const znr_service_t *fk_bound_table(void) {
 // The port lock the lifecycle takes around its pending-copy wipe (N92 follow-up). The
 // host test has no Settings calls, so the lock is a counted no-op: a scenario can see
 // that the wipe ran under it, and the test checks after every scenario that each take
-// was released (N93 follow-up).
+// was released (N93 follow-up). The lock is recursive on hardware, so the fake keeps a
+// depth: a forget or drop sees whether it runs with the lock held (N93 review).
 int fk_port_locks;
 int fk_port_unlocks;
 void zwn_port_lock(void) {
     fk_port_locks++;
+    port_depth++;
 }
 void zwn_port_unlock(void) {
     fk_port_unlocks++;
+    port_depth--;
+}
+
+// The record forget and the copy drop the lifecycle calls, wrapped at link time
+// (-Wl,--wrap in run.sh): each call is counted, and so is each call made with the port
+// lock not held. The real function then runs. Calls inside znet_saved_join.c itself
+// (its start and settle drop the copy) need not pass through the wrapper.
+int fk_forgets;
+int fk_forgets_unlocked;
+int fk_drops;
+int fk_drops_unlocked;
+void __real_znr_radio_runtime_forget_selection(void);
+void __wrap_znr_radio_runtime_forget_selection(void) {
+    fk_forgets++;
+    if (port_depth <= 0) {
+        fk_forgets_unlocked++;
+    }
+    __real_znr_radio_runtime_forget_selection();
+}
+void __real_znr_saved_join_drop(znr_saved_join_t *p);
+void __wrap_znr_saved_join_drop(znr_saved_join_t *p) {
+    fk_drops++;
+    if (port_depth <= 0) {
+        fk_drops_unlocked++;
+    }
+    __real_znr_saved_join_drop(p);
 }

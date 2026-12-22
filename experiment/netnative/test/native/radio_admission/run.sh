@@ -64,15 +64,22 @@ src=$tree/firmware/runtime
 inc=(-I "$src" -I "$here")
 
 # The admission source is built with the race seam; the production build has
-# none, so it is checked separately with no seam header.
+# none, so it is checked separately with no seam header. A failed step fails the
+# build: the mutant loop calls this inside a condition, where set -e is off, so each
+# step is chained (N93 review). A mutant that does not compile is then reported,
+# never counted as caught.
 build() {
   local exe=$1 admission_src=$2
-  local obj=$work/obj.$$
+  local obj=$work/obj.$$ rc=0
+  rm -f "$exe"
   mkdir -p "$obj"
-  "$cc" "${cflags[@]}" -include "$here/hook_seam.h" "${inc[@]}" -c "$admission_src" -o "$obj/admission.o"
-  "$cc" "${cflags[@]}" "${inc[@]}" -c "$here/admission_test.c" -o "$obj/test.o"
-  "$cc" -o "$exe" "$obj/admission.o" "$obj/test.o" -lpthread
+  {
+    "$cc" "${cflags[@]}" -include "$here/hook_seam.h" "${inc[@]}" -c "$admission_src" -o "$obj/admission.o" &&
+    "$cc" "${cflags[@]}" "${inc[@]}" -c "$here/admission_test.c" -o "$obj/test.o" &&
+    "$cc" -o "$exe" "$obj/admission.o" "$obj/test.o" -lpthread
+  } || rc=1
   rm -rf "$obj"
+  return "$rc"
 }
 
 # Runs every scenario of the program $1, logging to $work. Returns 1 on the first

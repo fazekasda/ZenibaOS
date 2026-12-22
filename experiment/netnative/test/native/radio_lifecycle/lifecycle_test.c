@@ -650,6 +650,25 @@ static bool has_selection(void) {
     return zrb_saved_selection(&out);
 }
 
+// The teardown under test dropped the pending copy with the port lock held, and forgot the
+// record under it too when forgotten is set (N93 review). The counts are taken before the
+// teardown; a forget or drop made after zwn_port_unlock() counts as unlocked.
+struct lock_marks {
+    int forgets, forgets_unlocked, drops, drops_unlocked;
+};
+
+static struct lock_marks lock_marks(void) {
+    struct lock_marks m = {fk_forgets, fk_forgets_unlocked, fk_drops, fk_drops_unlocked};
+    return m;
+}
+
+static void check_under_port_lock(struct lock_marks m, bool forgotten) {
+    CHECK(fk_drops == m.drops + 1);
+    CHECK(fk_drops_unlocked == m.drops_unlocked);
+    CHECK(fk_forgets == m.forgets + (forgotten ? 1 : 0));
+    CHECK(fk_forgets_unlocked == m.forgets_unlocked);
+}
+
 static bool selection_is_old(void) {
     zrb_saved_t out;
     return zrb_saved_selection(&out) && out.ssid_len == 3 && memcmp(out.ssid, "old", 3) == 0 &&
@@ -759,9 +778,11 @@ static void pending_copy_kept_by_refused_vm_reset(void) {
 static void pending_copy_wiped_by_preboot_quiesce(void) {
     fk_reset();
     arm_pending_copy();
+    struct lock_marks m = lock_marks();
     CHECK(znr_lifecycle_quiesce(NULL, 0, 1) == true);
     CHECK(fk_log_count() == 0);
     CHECK(fk_port_locks == 1 && fk_port_unlocks == 1);
+    check_under_port_lock(m, true);
     CHECK(znr_lifecycle_stats().saved_changed == 1); // the pending copy forgot the record
     boot_ok();
     settle_saved_writes_nothing();
@@ -782,9 +803,11 @@ static void pending_copy_wiped_by_failed_vm_reset(void) {
     pthread_t clk;
     CHECK(pthread_create(&clk, NULL, drive_clock, &stop) == 0);
     int locks = fk_port_locks;
+    struct lock_marks m = lock_marks();
     CHECK(znr_lifecycle_vm_reset() == false);
     atomic_store(&stop, true);
     pthread_join(clk, NULL);
+    check_under_port_lock(m, true);
     CHECK(znr_lifecycle_stats().vm_reset_incomplete == 1);
     CHECK(fk_port_locks == locks + 1 && fk_port_unlocks == fk_port_locks);
     CHECK(!has_selection());
@@ -817,7 +840,8 @@ static bool do_vm_reset(void) {
 
 // Runs a teardown that passes the core check over the record "old" and the pending state
 // arm sets up (NULL: nothing pending). A pending copy, armed or unstaged, forgets the
-// record; with none the record stays.
+// record; with none the record stays. The drop, and the forget when there is one, run with
+// the port lock held.
 static void record_after_teardown(teardown_fn teardown, void (*arm)(void), bool forgotten) {
     fk_reset();
     boot_ok();
@@ -826,8 +850,10 @@ static void record_after_teardown(teardown_fn teardown, void (*arm)(void), bool 
         arm();
     }
     int locks = fk_port_locks;
+    struct lock_marks m = lock_marks();
     CHECK(teardown() == true);
     CHECK(fk_port_locks == locks + 1 && fk_port_unlocks == fk_port_locks);
+    check_under_port_lock(m, forgotten);
     if (forgotten) {
         CHECK(!has_selection());
         CHECK(znr_lifecycle_stats().saved_changed == 1);

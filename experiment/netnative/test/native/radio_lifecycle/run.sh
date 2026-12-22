@@ -59,6 +59,8 @@ mutant_label=(
   'wipe_without_port_unlock'
   'wipe_never_forgets_record'
   'wipe_always_forgets_record'
+  'forget_after_unlock'
+  'drop_after_unlock'
 )
 mutant_edit=(
   's/(    znr_radio_runtime_bind_settings\(znr_lifecycle_settings_busy\);\n    L\.board_called = true;\n)(    int rc = znr_radio_board_start\(\);\n)/$1    znr_bind(znr_radio_dispatch_table(), NULL);\n$2/'
@@ -84,6 +86,8 @@ mutant_edit=(
   's/        forget_joined\(\);\n    \}\n    zwn_port_unlock\(\);/        forget_joined();\n    }/'
   's/    if \(pending\) \{\n        forget_joined\(\);\n    \}/    (void)pending;/'
   's/    if \(pending\) \{\n        forget_joined\(\);/    if (pending || 1) {\n        forget_joined();/'
+  's/    if \(pending\) \{\n        forget_joined\(\);\n    \}\n    zwn_port_unlock\(\);\n/    zwn_port_unlock();\n    if (pending) {\n        forget_joined();\n    }\n/'
+  's/(    znr_saved_join_drop\(&pending_join\);\n)(    if \(pending\) \{\n        forget_joined\(\);\n    \}\n    zwn_port_unlock\(\);\n)/$2$1/'
 )
 
 # The tree is the directories the test reads, laid out as in the repository.
@@ -106,6 +110,8 @@ inc=(-I "$stubs/radio_runtime/stub" -I "$stubs/radio_service/stub" -I "$tree/fir
 # fails the build: the mutant loop calls this inside a condition, where set -e is off,
 # so each step is chained (N93 follow-up). A mutant that does not compile is then
 # reported, never counted as caught.
+# The link wraps the record forget and the copy drop (-Wl,--wrap), so the fakes see
+# whether each runs with the port lock held (N93 review).
 build() {
   local exe=$1 lifecycle_src=$2
   local obj=$work/obj.$$ rc=0
@@ -119,7 +125,8 @@ build() {
     "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -c "$lifecycle_src" -o "$obj/lifecycle.o" &&
     "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -c "$here/fakes.c" -o "$obj/fakes.o" &&
     "$cc" "${cflags[@]}" -DZNR_RADIO_LIFECYCLE=1 "${inc[@]}" -I "$here" -c "$here/lifecycle_test.c" -o "$obj/test.o" &&
-    "$cc" -o "$exe" "$obj/runtime.o" "$obj/dispatch.o" "$obj/saved_join.o" "$obj/lifecycle.o" "$obj/fakes.o" "$obj/test.o" -lpthread
+    "$cc" -o "$exe" "$obj/runtime.o" "$obj/dispatch.o" "$obj/saved_join.o" "$obj/lifecycle.o" "$obj/fakes.o" "$obj/test.o" \
+      -Wl,--wrap=znr_radio_runtime_forget_selection,--wrap=znr_saved_join_drop -lpthread
   } || rc=1
   rm -rf "$obj"
   return "$rc"
