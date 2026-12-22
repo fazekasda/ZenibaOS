@@ -8,3 +8,5 @@
 __pycache__/
 # The wearer's own name and contacts (docs/citizen-app.md).
 /apps/citizen/settings.json
+# The wearer's own game site and network name (docs/ctf-settings.md).
+/apps/ctf/settings.json
