@@ -338,6 +338,12 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # Task CTF01. The CTF's phone rounds on both Pythons, with planted
+          # defects.
+          ctf-rounds-tests = import ./tests/ctf/rounds.nix {
+            inherit pkgs;
+            inherit (launcher) port;
+          };
           # Task CTF02. The CTF's settings schema on both Pythons, with
           # planted defects.
           ctf-settings-tests = import ./tests/ctf/settings.nix {
