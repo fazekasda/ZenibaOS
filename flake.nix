@@ -392,6 +392,8 @@
           # symbols, pinned flash and SRAM figures, the reserve verdict and
           # three mutants.
           tufty2350-ctf = netnative.ctfCheck;
+          # Task CTF20. The Rust tests of that image's size build.
+          netnative-ctf-rust-tests = netnative.ctfRustTests;
           netnative-abi = netnative.abiCheck;
           # Task N04c. The net_native crate and the C/Rust ABI layout.
           netnative-crate = netnative.crateCheck;

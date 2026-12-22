@@ -24,10 +24,10 @@ Nothing here has run on a badge. All of it is host work.
   it cannot, the badge restarts with the radio's power off.
 - Afterwards Wi-Fi stays off until the wearer selects Reconnect, or the badge
   wakes or restarts.
-- It takes 20,704 bytes of flash and 26,388 bytes of SRAM. Of the SRAM, 24,484
+- It takes 17,680 bytes of flash and 26,392 bytes of SRAM. Of the SRAM, 24,484
   bytes are for more connections and network memory.
-- With it the image is 75,908 bytes below its flash reserve. A local build together
-  with CTF20 (commit `6cb421e`) is 142,416 bytes above it.
+- With it the image is 142,416 bytes above its [flash reserve](ctf-flash.md#rule),
+  and the bench image 141,000 bytes.
 
 ## The build-time lock
 
@@ -244,10 +244,10 @@ fails for one it does not know.
 
 | Path | Deepest | Deepest where PendSV can come in |
 | --- | --- | --- |
-| Boot and wake | 5,144 B | 1,080 B |
-| Each step, with the start and the stop of the access point | 5,008 B | 944 B |
-| Sleep, USB disk mode, shutdown | 5,088 B | 1,024 B |
-| Soft reset | 5,088 B | 1,024 B |
+| Boot and wake | 5,144 B | 1,120 B |
+| Each step, with the start and the stop of the access point | 5,008 B | 984 B |
+| Sleep, USB disk mode, shutdown | 5,088 B | 1,064 B |
+| Soft reset | 5,088 B | 1,064 B |
 
 PendSV runs the driver, lwIP and the DHCP server on the same stack:
 
@@ -257,13 +257,12 @@ PendSV runs the driver, lwIP and the DHCP server on the same stack:
 | PendSV, access point, the DHCP server included | 2,960 B |
 | Another interrupt | 288 B |
 
-**The largest chain takes 8,720 of 12,288 bytes.** It is 2,608 bytes for the runtime
-and nine nested Python calls above the service, 1,080 bytes at boot or wake, 4,528
+**The largest chain takes 8,760 of 12,288 bytes.** It is 2,608 bytes for the runtime
+and nine nested Python calls above the service, 1,120 bytes at boot or wake, 4,528
 bytes of PendSV, 288 bytes of one more interrupt and twice the 108 bytes that the
 processor saves when an interrupt comes in. The check fails if less than
 3,072 bytes are left, or if one part grows past its limit in `LIMITS`.
 
-- The build together with CTF20 needs 40 bytes more: 8,760.
 - The deepest point of the first table lies inside a driver call that holds PendSV
   off, so the two are not added.
 - 616 bytes of the access point's part are one frame of the DHCP server. It holds a
@@ -276,20 +275,29 @@ processor saves when an interrupt comes in. The check fails if less than
 - Not counted: a third IPv6 packet about a duplicate address that comes in while two
   others are at work. This is so on the station of each image.
 
-**Two older problems are not part of these figures.** Both are outside the access
-point, and CTF20 found them:
+### What CTF21 can use
 
-- The reset of the HTTP server takes a frame of 22,144 bytes at each soft reset, more
-  than the whole stack. CTF20 removes it. Do not take an image without that change to
-  a bench.
-- The Settings calls for Wi-Fi take up to about 11,200 bytes in this build and 9,832
-  with CTF20, before any interrupt. PendSV of the station can add up to 4,528 bytes
-  and not only the 1,408 counted until now. So they do not fit. This task did not
-  change them, except that attach and reset take admission first. What would bring
-  them down: `commit()` in `profile_edit.rs` has a frame of 4,960 bytes, and each edit
-  another 2,400 to 2,640, because whole profiles are returned by value. One spare
-  profile in static memory, filled in place under the lock the calls already hold,
-  would remove most of both. Leaving out the mDNS responder saves about 2,600 more.
+The check covers the access point's paths and nothing else of core 0. The Settings
+calls for Wi-Fi take up to 9,824 bytes in Rust alone and do not fit
+([ctf-flash.md](ctf-flash.md#stack)). [CTF21](ctf-interfaces.md#tasks) owns them, the
+stack limit and the check of all call chains. This task did not change those calls,
+except that attach and reset take admission first.
+
+These parts hold for any path of core 0 in this image:
+
+| Part | Bytes | Holds for |
+| --- | --- | --- |
+| PendSV, station | 4,528 | Every path on which PendSV can come in while the station is on. 3,504 of it are one packet, the rest are packets that come in while the driver waits. |
+| PendSV, access point | 2,960 | The same while the access point is up |
+| Another interrupt | 288 | Every path |
+| Saved by the processor | 108 | Each of the two interrupts |
+| Above a call of the service | 2,608 | Port startup 216, nine Python calls of 264, one builtin 16. Another binding has its own frame in place of the last one. |
+
+- They change with lwIP, the driver or the mDNS responder. Without the responder about
+  2,600 bytes of the first row go away.
+- `stack.py` reads the image after link time optimization, Rust included. A new path
+  is an entry in `ROOTS`, and its calls through pointers go into `CALLS`.
+- The first table is not for reuse. It holds for the access point's paths only.
 
 ## The list of CTF11
 
@@ -313,7 +321,7 @@ The numbers in brackets are the requirements in
 | 13. Teardown | Closed on the host | Test: `ends`. On a badge: H02 |
 | 14. Memory | Closed on the host | [Above](#memory-of-the-network). With real phones: H02 |
 | 15. Move out of `experiment/` | Open | When the image is no longer an experiment |
-| 16. Reserve, pins and absent symbols | Pins and symbols closed | The reserve is met only with CTF20, see [ctf-network.md](ctf-network.md#figures) |
+| 16. Reserve, pins and absent symbols | Closed | 142,416 bytes above the reserve, `CTF_SHORT` is 0. See [ctf-network.md](ctf-network.md#figures) |
 | Mailbox and step times [7] | Gate | H02, step 11 |
 
 ## H02: the bench run
@@ -325,9 +333,6 @@ a run for the venue. Restore the normal image at the end.
 The worker for it is `experiment/netnative/ctf/bench/ctf`. It starts one access point
 when it is launched, says the key on the USB console, serves a few pages and reports
 every five seconds. The host test runs the same file.
-
-The image must contain CTF20: without it the soft reset of step 6 overruns the stack
-([above](#stack-of-core-0)).
 
 You need the badge, a USB cable, four phones or laptops, a fifth client, and a Linux
 laptop with a Wi-Fi adapter that can capture (`$IF` below, channel 1).
@@ -415,7 +420,8 @@ laptop with a Wi-Fi adapter that can capture (`$IF` below, channel 1).
 17. Stack. Before step 7, after it and after step 12 press Ctrl-C on the console and
     read `stack_peak` of core 0 with `import _zeniba; print(_zeniba.stats())`. Expected:
     the access point does not raise it above 8,760. Read it before step 13, since the
-    Settings calls go deeper. 12,288 means that the stack overran.
+    Settings calls go deeper. 12,288 means that the stack was used to its end. A
+    lower value does not prove that nothing overran.
 18. Look for the line `ZenibaOS: the radio was not shown to be off; rebooting` in the
     console log of the whole session. Each one is a finding, although the badge did
     the right thing.
@@ -437,8 +443,8 @@ It stays with the general network image.
 
 What the tests cannot show: the model answers each command at once or fails it. Real
 timing, the power pin, the radio's own firmware and two cores that really run at once
-need the badge. The stack figures were compared with the compiler's own
-(`-fstack-usage`) for 5,763 functions of the image. 5,744 agree. The other 19 are
+need the badge. The reader of the stack was compared with the compiler's own figures
+(`-fstack-usage`) for 5,763 C functions, in a build before CTF20. 5,744 agree. The other 19 are
 functions with a variable number of arguments, one name used twice and three that the
 reader cannot follow. None of those three is on a path of the access point.
 

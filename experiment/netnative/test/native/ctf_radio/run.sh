@@ -6,10 +6,10 @@
 #               <pinned Mbed TLS source tree> <work directory>
 #
 # Stages the firmware tree, the driver and MicroPython's DHCP server as the CTF
-# bench image has them: every ctf11 and ctf12 patch and the N50 patch. Builds the
-# Rust rules (HTTP server and radio FFI), the pinned lwIP core with the pools of
-# the image, Mbed TLS, and the pinned MicroPython unix port (variant
-# zeniba-netctfradio, AddressSanitizer and UBSan) with the network service, the
+# bench image has them: every ctf11, ctf12 and ctf20 patch and the N50 patch. Builds
+# the Rust rules (HTTP server and radio FFI) for size, as the image does, the
+# pinned lwIP core with the pools of the image, Mbed TLS, and the pinned
+# MicroPython unix port (variant zeniba-netctfradio, AddressSanitizer and UBSan) with the network service, the
 # radio runtime, the HTTP server and the driver on a fake radio chip. Runs
 # test_ctf_radio.py on the unlocked build and once for each mutant below, which
 # must fail. Then it builds the locked image's flags and runs the test's part for
@@ -44,6 +44,7 @@ apply() {
 }
 apply "$stage" ctf11-service-http
 apply "$stage" ctf12-service-radio
+apply "$stage" ctf20-session-zero
 cp -R --no-preserve=mode "$cyw43" "$work/cyw43"
 apply "$work/cyw43" ctf12-cyw43-ap
 cp -R --no-preserve=mode "$mpy" "$work/mp"
@@ -52,6 +53,8 @@ apply "$work/mp" ctf12-network-cyw43
 echo "ok   sources staged"
 
 export CARGO_HOME="$work/cargo-home"
+# The check sets the image's profile in CARGO_PROFILE_RELEASE_* (CTF20).
+: "${CARGO_PROFILE_RELEASE_OPT_LEVEL:?}" "${CARGO_PROFILE_RELEASE_LTO:?}"
 CARGO_TARGET_DIR="$work/rust-target" cargo rustc --frozen --offline \
   --manifest-path "$stage/firmware/Cargo.toml" --target "$host" --release --lib \
   --features net_native -- --cfg zeniba_net_service --cfg zeniba_http_server --cfg zeniba_radio_ffi \
