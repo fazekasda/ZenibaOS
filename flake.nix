@@ -321,6 +321,9 @@
           tufty2350-u03-settings = setup.check;
           refapps-host-tests = refapps.hostTests;
           tufty2350-u04-refapps = refapps.check;
+          # Task C02. The Model Citizens app's reader, screens and event
+          # order, on CPython and on the launcher fixtures' MicroPython port.
+          citizen-app-tests = import ./tests/citizen { inherit pkgs launcher; };
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
           # Task N03. The renamed netnative image audit and the image ABI

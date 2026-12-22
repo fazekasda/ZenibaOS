@@ -1,0 +1,13 @@
+{
+  "name": "PIXEL",
+  "topics": ["ASK ME ABOUT ZENIBAOS", "I BUILD TINY COMPUTERS", "SHOW ME YOUR BADGE"],
+  "motion": true,
+  "contacts": [
+    {"service": "Email", "enabled": false, "payload": "mailto:pixel@example.org"},
+    {"service": "GitHub", "enabled": false, "payload": ""},
+    {"service": "Signal", "enabled": false, "payload": ""},
+    {"service": "Discord", "enabled": false, "payload": ""},
+    {"service": "Telegram", "enabled": false, "payload": ""},
+    {"service": "Matrix", "enabled": false, "payload": ""}
+  ]
+}

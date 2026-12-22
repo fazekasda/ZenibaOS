@@ -1,0 +1,443 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Model Citizens, the 40C3 badge (docs/citizen-app.md). This module owns the
+# screens, the buttons, the one timer and every present(). It draws the
+# contact, picker, result and setup screens. The rest is imported when first
+# needed: cart (name card and break), cqr (QR codes) and the games escape,
+# runner and circuit.
+#
+# One timer exists at a time, and none on a screen that waits for nothing, so
+# a break runs no code until a button is pressed.
+#
+# Nothing happens inside the callback of one event while more are queued.
+# After a Home hold the events queued before it come first and EV_RESUMED
+# last, and they must not act on the badge the wearer has come back to. So
+# each callback only notes its event, and the one that finds the queue empty
+# handles what is noted. Because timers change only then, no event of a
+# cancelled timer is ever queued, and every queued event reaches this module.
+import time
+
+import _zeniba as z
+import _zeniba_board as b
+
+import settings
+
+EV_BUTTONS = 0x4201
+EV_RESUMED = 0x4202
+A, B, C, UP, DOWN = 0x10, 0x08, 0x04, 0x02, 0x01
+
+# RGB565 of #031202, #DFEED5, #75B54B and #FAB93E.
+DARK, LIGHT, GREEN, AMBER = 0x0080, 0xDF7A, 0x75A9, 0xFDC7
+
+SETUP, NAME, CONTACT, PICKER, PLAY, RESULT, BREAK = range(7)
+
+FRAME_MS = 125  # the name card, 8 updates a second
+FRAMES = 40  # one cycle of its artwork, five seconds
+LIVE_MS = 40  # a game that runs by itself
+RETRY_MS = 10  # until the panel can take a new screen; a frame needs about 8
+IDLE_MS = 30000  # contacts, the picker and results
+PLAY_IDLE_MS = 90000
+# The queue holds eight events. The shell posts EV_RESUMED once and does not
+# see that a full queue refused it. The first event out of a full queue
+# leaves this many behind.
+FULL = 7
+TICK = 0  # noted among the button masks when the timer fires
+
+# The columns beside a QR code hold six characters.
+SIDE = {"Discord": ("DIS-", "CORD"), "Telegram": ("TELE-", "GRAM")}
+
+# Title, goal and controls, two lines each, then whether time moves the game.
+GAMES = (
+    ("ESCAPE", "THE MODEL", "COLLECT THE ID FRAGMENTS", "AND REACH THE CITY EXIT",
+     "UP/DOWN: MOVE", "A: LEFT  B: RIGHT", False),
+    ("PACKET", "RUNNER", "DODGE THE FIREWALLS", "AND COLLECT BANDWIDTH",
+     "UP/DOWN: CHANGE LANE", "A: SHIELD  B: BOOST", True),
+    ("CIRCUIT", "BREAKER", "POWER EVERY CITIZEN", "BEFORE MOVES RUN OUT",
+     "UP/DOWN: CHANGE ROW", "A: COLUMN  B: ROTATE", False),
+)
+
+
+def load_game(i):
+    if i == 0:
+        import escape as m
+    elif i == 1:
+        import runner as m
+    else:
+        import circuit as m
+    return m.Game
+
+
+def footer(a, bb, c):
+    # Each label sits above its button: left, middle and right.
+    b.text(4, 108, a, 1, LIGHT)
+    b.text(80 - len(bb) * 3, 108, bb, 1, LIGHT)
+    b.text(157 - len(c) * 6, 108, c, 1, LIGHT)
+
+
+def clear():
+    b.fill(0, 0, b.WIDTH, b.HEIGHT, DARK)
+
+
+class App:
+    def __init__(self):
+        self.timer = None
+        self.period = 0  # of the timer, 0 for one that fires once
+        self.deadline = None  # when an idle screen gives way to the name
+        self.dirty = False  # the panel does not show the current screen yet
+        self.fresh = False  # a button or the timer changed what to show
+        self.moving = False  # the timer moved the artwork or the game
+        self.noted = []  # button masks and TICKs waiting for an empty queue
+        self.back = False  # the app was resumed
+        self.flood = False  # EV_RESUMED may be lost: drop what is queued
+        self.hide = False  # but C was among it
+        self.screen = SETUP
+        self.topic = 0
+        self.frame = 0
+        self.contact = 0
+        self.pick = 0
+        self.missing = False  # the picked game could not be loaded
+        self.drop_game()
+        self.cfg, self.reason = settings.load(z.read)
+        if self.cfg is not None:
+            import cart
+
+            self.cart = cart
+            if cart.fits(self.cfg.name):
+                self.screen = NAME
+            else:
+                self.cfg, self.reason = None, "USE A SHORTER NAME"
+        self.show(self.screen)
+        self.settle()
+
+    def drop_game(self):
+        self.game = None
+        self.live = False
+        self.result = None
+        self.moved = 0  # when a live game was last advanced
+
+    # ---- the timer ----
+
+    def cancel(self):
+        if self.timer is not None:
+            z.cancel(self.timer)
+            self.timer = None
+
+    def arm(self):
+        """Sets the timer the current screen needs, if any."""
+        period, ms = 0, None
+        if self.live:
+            period = LIVE_MS
+        elif self.dirty:
+            ms = RETRY_MS
+        elif self.screen == NAME and self.cfg.motion:
+            period = FRAME_MS
+        elif self.deadline is not None:
+            ms = max(1, time.ticks_diff(self.deadline, time.ticks_ms()))
+        if period and self.timer is not None and self.period == period:
+            return  # it already repeats at this rate
+        self.cancel()
+        self.period = period
+        if period:
+            self.timer = z.after(period, tick, period)
+        elif ms is not None:
+            self.timer = z.after(ms, tick)
+
+    def touch(self):
+        """Starts the inactivity time of the current screen again."""
+        ms = PLAY_IDLE_MS if self.screen == PLAY else IDLE_MS
+        idle = self.screen in (CONTACT, PICKER, PLAY, RESULT)
+        self.deadline = time.ticks_add(time.ticks_ms(), ms) if idle else None
+
+    # ---- events ----
+
+    def note(self, item):
+        self.noted.append(item)
+        self.drain()
+
+    def tick(self, handle):
+        if handle == self.timer:
+            if not self.period:
+                self.timer = None
+            self.note(TICK)
+        else:
+            self.drain()
+
+    def resumed(self):
+        self.noted = []
+        self.hide = False  # that C was pressed before the hold
+        self.back = True
+        self.drain()
+
+    def drain(self):
+        left = z.queued(0)
+        if left >= FULL:
+            self.flood = self.back = True
+        if self.flood:
+            # Whether these came before a hold or after it is unknown. Drop
+            # them, but a wearer who pressed C gets the break either way.
+            self.hide = self.hide or any(item & C for item in self.noted)
+            self.noted = []
+        if left:
+            return
+        noted, self.noted = self.noted, []
+        if self.back:
+            if self.screen not in (SETUP, BREAK):
+                self.show(BREAK if self.hide else NAME)
+            self.back = self.flood = self.hide = False
+            self.fresh = True
+        for item in noted:
+            if item == TICK:
+                self.step()
+            else:
+                self.press(item)
+        self.settle()
+
+    def step(self):
+        """The timer fired."""
+        if self.fresh:  # a button came first and starts the time again
+            return
+        now = time.ticks_ms()
+        if self.live and self.advance(now):
+            return
+        if self.deadline is not None and time.ticks_diff(self.deadline, now) <= 0:
+            self.show(NAME)
+            return
+        self.moving = self.live
+        if self.screen == NAME and self.cfg.motion and not self.dirty:
+            self.frame = (self.frame + 1) % FRAMES
+            self.moving = True
+
+    def settle(self):
+        """Draws once for all that was handled, then sets the timer."""
+        # While the last frame is on its way to the panel, drawing would wait
+        # for it and hold up the buttons. A new screen is then drawn by the
+        # retry timer, as whatever the screen is by that time. A moving frame
+        # is left out.
+        new = self.fresh or self.dirty
+        if (new or self.moving) and b.ready():
+            self.paint()
+        elif self.fresh:
+            self.dirty = True
+        if self.fresh or new and not self.dirty:
+            # The inactivity time starts once the screen is up: a QR code can
+            # take a while to make.
+            self.touch()
+        self.fresh = self.moving = False
+        self.arm()
+
+    # ---- drawing ----
+
+    def show(self, screen):
+        self.screen = screen
+        if screen not in (PLAY, RESULT):
+            self.drop_game()
+        self.fresh = True
+
+    def paint(self):
+        try:
+            self.draw()
+            self.dirty = b.present() != 0
+        except OSError:  # the panel did not finish the frame before this one
+            self.dirty = True
+
+    def draw(self):
+        s = self.screen
+        if s == NAME:
+            topics = self.cfg.topics
+            self.cart.card(b, self.cfg.name, topics[self.topic] if topics else None, self.frame)
+        elif s == BREAK:
+            clear()
+            self.cart.quiet(b, self.cfg.name)
+        elif s == PLAY:
+            self.game.draw(b)
+        elif s == CONTACT:
+            self.draw_contact()
+        elif s == PICKER:
+            self.draw_picker()
+        elif s == RESULT:
+            self.draw_result()
+        else:
+            self.draw_setup()
+
+    def draw_contact(self):
+        service, payload = self.cfg.contacts[self.contact]
+        where = "%d/%d" % (self.contact + 1, len(self.cfg.contacts))
+        clear()
+        problem = None
+        try:
+            import cqr
+
+            if not cqr.draw(b, payload):
+                problem = "LINK TOO LONG FOR A CODE"
+        except OSError:
+            raise  # the panel was busy: paint() tries again
+        except Exception:  # whatever went wrong, never show half a code
+            problem = "NO CODE COULD BE MADE"
+        if problem:
+            clear()
+            b.text(4, 6, service.upper(), 2, LIGHT)
+            b.text(4, 30, where, 1, LIGHT)
+            b.text(4, 56, problem, 1, AMBER)
+            footer("A BACK", "", "C HIDE")
+            return
+        y = 8
+        for part in SIDE.get(service, (service.upper(),)):
+            b.text(123, y, part, 1, AMBER)
+            y += 10
+        b.text(123, 34, where, 1, LIGHT)
+        b.text(123, 88, "A BACK", 1, LIGHT)
+        b.text(123, 108, "C HIDE", 1, LIGHT)
+
+    def draw_picker(self):
+        g = GAMES[self.pick]
+        clear()
+        b.text(4, 4, "GAMES", 1, GREEN)
+        b.text(139, 4, "%d/%d" % (self.pick + 1, len(GAMES)), 1, LIGHT)
+        b.text(4, 18, g[0], 2, AMBER)
+        b.text(4, 35, g[1], 2, AMBER)
+        if self.missing:
+            b.text(4, 58, "THIS GAME IS NOT INSTALLED", 1, LIGHT)
+        else:
+            b.text(4, 56, g[2], 1, LIGHT)
+            b.text(4, 65, g[3], 1, LIGHT)
+            b.text(4, 80, g[4], 1, GREEN)
+            b.text(4, 89, g[5], 1, GREEN)
+        footer("A BACK", "B PLAY", "C HIDE")
+
+    def draw_result(self):
+        won, lines = self.result
+        clear()
+        b.text(4, 6, "LEVEL CLEAR" if won else "RUN OVER", 2, GREEN if won else AMBER)
+        b.text(4, 28, "LEVEL %d" % self.level, 1, LIGHT)
+        y = 48
+        for line in lines[:3]:
+            b.text(4, y, line, 1, LIGHT)
+            y += 14
+        footer("A GAMES", "B NEXT" if won else "B REPLAY", "C HIDE")
+
+    def draw_setup(self):
+        clear()
+        b.text(4, 6, "BADGE SETUP", 2, LIGHT)
+        b.text(4, 34, self.reason, 1, AMBER)
+        b.text(4, 56, "EDIT THIS FILE OVER USB:", 1, LIGHT)
+        b.text(4, 68, "APPS/CITIZEN/", 1, LIGHT)
+        b.text(4, 77, "SETTINGS.JSON", 1, LIGHT)
+        b.text(4, 95, "THEN EJECT THE DRIVE", 1, LIGHT)
+
+    # ---- games ----
+
+    def begin(self, level, seed):
+        """Starts the picked game. The press that got here is used up."""
+        self.drop_game()
+        try:
+            game = load_game(self.pick)
+        except (ImportError, OSError):
+            self.missing = True
+            self.show(PICKER)
+            return
+        self.level, self.seed = level, seed
+        self.game = game(level, seed)
+        self.live = GAMES[self.pick][-1]
+        self.moved = time.ticks_ms()
+        self.show(PLAY)
+
+    def advance(self, now):
+        """Moves a live game up to now. True if that ended it."""
+        ms = time.ticks_diff(now, self.moved)
+        self.moved = now
+        if ms > 0:
+            self.game.advance(ms)
+        return self.ended()
+
+    def ended(self):
+        result = self.game.result()
+        if result is None:
+            return False
+        self.drop_game()
+        self.result = result
+        self.show(RESULT)
+        return True
+
+    # ---- buttons ----
+
+    def press(self, mask):
+        s = self.screen
+        if s == SETUP:
+            return
+        if mask & C:  # wins over anything pressed with it
+            self.show(NAME if s == BREAK else BREAK)
+            return
+        if s == BREAK or mask not in (A, B, UP, DOWN):
+            return
+        if s == NAME:
+            self.press_name(mask)
+        elif s == CONTACT:
+            if mask in (A, B):
+                self.show(NAME)
+            else:
+                self.contact = (self.contact + (1 if mask == DOWN else -1)) % len(self.cfg.contacts)
+                self.show(CONTACT)
+        elif s == PICKER:
+            if mask == A:
+                self.show(NAME)
+            elif mask == B:
+                self.begin(1, self.new_seed())
+            else:
+                self.missing = False
+                self.pick = (self.pick + (1 if mask == DOWN else -1)) % len(GAMES)
+                self.show(PICKER)
+        elif s == PLAY:
+            self.press_play(mask)
+        elif mask == A:
+            self.missing = False
+            self.show(PICKER)
+        elif mask == B:
+            if self.result[0]:
+                self.begin(self.level + 1, self.new_seed())
+            else:
+                self.begin(self.level, self.seed)  # the same map again
+
+    def press_name(self, mask):
+        if mask == A:
+            if self.cfg.topics:
+                self.topic = (self.topic + 1) % len(self.cfg.topics)
+                self.fresh = True
+        elif mask == B:
+            self.pick = 0
+            self.missing = False
+            self.show(PICKER)
+        elif self.cfg.contacts:
+            self.contact = 0 if mask == UP else 1 % len(self.cfg.contacts)
+            self.show(CONTACT)
+
+    def press_play(self, mask):
+        # The lane before this press holds until now.
+        if self.live and self.advance(time.ticks_ms()):
+            return
+        self.game.press(mask)
+        if not self.ended():
+            self.fresh = True
+
+    def new_seed(self):
+        return time.ticks_ms() & 0x3FFFFFFF
+
+
+APP = None
+
+
+def tick(ctx, handle):
+    APP.tick(handle)
+
+
+def start(ctx):
+    global APP
+    APP = App()
+
+
+def on_event(ctx, kind, arg):
+    if kind == EV_BUTTONS and arg:
+        APP.note(arg)
+    elif kind == EV_RESUMED:
+        APP.resumed()
+    else:
+        APP.drain()
