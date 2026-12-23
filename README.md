@@ -72,7 +72,7 @@ Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build o
 - [Model Citizens CTF design](docs/ctf.md) and its [interfaces and tasks](docs/ctf-interfaces.md)
 - [CTF phone rounds](docs/ctf-rounds.md) and the [phone page](docs/ctf-page.md) that plays them
 - [CTF settings and score store](docs/ctf-store.md)
-- [CTF worker](docs/ctf-worker.md) and its [web server](docs/ctf-web.md) for the badge's own network
+- [CTF worker](docs/ctf-worker.md)
 - [CTF Controls](docs/ctf-controls.md)
 - [CTF in Citizen](docs/ctf-citizen.md)
 - [Board services for the Tufty experiment](docs/board-services.md)
