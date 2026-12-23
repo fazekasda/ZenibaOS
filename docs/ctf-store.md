@@ -140,12 +140,12 @@ Core 0 does nothing else during a request, so the foreground and the buttons wai
 
 | | V1 candidate | CTF badge | Change |
 | --- | --- | --- | --- |
-| Firmware use | 1,681,376 B | 1,688,148 B | +6,772 B |
-| Growth over U01 | +88,660 B | +95,432 B | no limit |
-| Free in the partition | 415,776 B | 409,004 B | minimum 393,216 B |
+| Firmware use | 1,686,532 B | 1,693,304 B | +6,772 B |
+| Growth over U01 | +88,652 B | +95,424 B | no limit |
+| Free in the partition | 410,620 B | 403,848 B | minimum 393,216 B |
 | Static SRAM | 232,472 B | 232,472 B | 0 |
 
-This image has one size limit, the floor of 393,216 B free in the firmware partition ([size budget](size-budget.md#the-ctf-badge-image)). That leaves 15,788 B for the mailbox of CTF06.
+This image has one size limit, the floor of 393,216 B free in the firmware partition ([size budget](size-budget.md#the-ctf-badge-image)). That leaves 10,632 B for the mailbox of CTF06.
 
 The audit `tufty2350-ctf-badge` checks this limit, the S02 layout, that no function was added or changed in size, that the module is the only new one, and that the V1 candidate's UF2 is still the one in the [V1 qualification](v1-qualification.md#current-build).
 
