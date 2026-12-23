@@ -31,12 +31,12 @@ Moving to FreeRTOS or a second network core is not worth it now. It would add st
 | S2 | A stopped worker's transfer can stay alive. If the transfer in slot 0 ended first, `znx_xfer_owner_stopped` checks the wrong entry for slot 1. The transfer then starts DNS for an app that is gone and holds its slot until the deadline, up to 600 s. | Reproduced | `firmware/src/net/ffi/xfer.rs:749` |
 | S3 | Any app can import `zeniba_netsvc` and call `poll()`, `shutdown()` or `instance_stopped()`, also from core 1. The C state has no lock for that. | Read | `firmware/runtime/zeniba_net_service.c:1134` |
 | S4 | The receive table may keep 24 packet buffers, but the native image has 16. Two downloads that nobody reads can use them all. DNS, DHCP and ACKs are then dropped too. | Read; effect inferred | `zeniba_net_service.c:971` |
-| S5 | A radio chip that stops answering is never detected. The link stays "up", and each pass can block for up to about 3 s in two radio commands. | Read | `firmware/net/station.c:351` |
+| S5 | A radio chip that stops answering is never detected. The link stays "up", and each pass can block for up to about 4 s in two radio commands. | Read | `firmware/net/station.c:351` |
 | S6 | Starting, stopping or replacing an app can wait up to 3 s without polling the network. | Reproduced | `experiment/launcher/zeniba_shell.py:415`, `:539` |
 | S7 | A Rust panic loops forever. A foreground callback that never returns needs the RESET button. | Read | `firmware/src/lib.rs:38` |
 | S8 | A worker that ignores its stop keeps the slot until a reset. | Read | `zeniba_relay.c:158` |
 | S9 | `quiesce()` reports success when the network shutdown raised. No realistic way for the native shutdown to raise was found. | Reproduced with an injected error | `zeniba_shell.py:1746` |
-| S10 | The CTF web server accepts a connection and then closes it when all 5 peers are busy, so its queue never helps. Two phones that load the page together can reach that. | Read; effect inferred | `firmware/runtime/znet_http_server.c:2075` |
+| S10 | The CTF web server accepts a connection and then closes it when all 5 peers are busy, so its queue never helps. Two phones that load the page together can reach that. | Read; effect inferred | `firmware/runtime/znet_http_server.c:2075`, `:2108` |
 | S11 | A closed connection whose peer vanished holds one of 5 TCP slots for lwIP's full retry time. | Read | `firmware/net/tcp_close.c:123` |
 | S12 | Pointers to old transfer objects survive a soft reset. Low harm. | Read | `zeniba_net_legacy.c:51` |
 
@@ -77,17 +77,17 @@ These are proposals. K01 measures the present values first.
 
 | Measure | Known now | Target |
 | --- | --- | --- |
-| Longest service pass, TLS included | 534 to 645 ms (V1) | 100 ms, the limit [network-design.md](network-design.md#qualification) already names |
+| Longest service pass, TLS included | 534 to 645 ms (V1) | 100 ms, the threshold for an investigation in [network-design.md](network-design.md#qualification) |
 | Longest wait of a worker in `readinto` | Not measured, up to one pass | 5 ms |
 | Longest collection | 27 ms | 10 ms |
 | Free core 0 stack on the deepest path | Below zero | 3,072 bytes, and a fault instead of a silent overflow |
 | Radio commands with the link up | 2 per pass | 1 per second |
-| Recovery from a silent radio | Never | Link reported down within 5 s, then a rejoin without a reboot |
+| Recovery from a silent radio | Never | Link reported down within 10 s, then a rejoin without a reboot |
 | Handles, transfers and packet buffers after a stop | Can leak | Back to the baseline |
 
 ## Work
 
-Each row is one pull request with its own review. Sizes: S is up to about 100 changed lines, M up to 400, L more.
+Each row is one pull request with its own review unless the order below says otherwise. Sizes: S is up to about 100 changed lines, M up to 400, L more.
 
 ### Phase 0: measure and make room
 
@@ -105,7 +105,7 @@ Each row is one pull request with its own review. Sizes: S is up to about 100 ch
 | K05 | S | S3 | Every entry point raises unless it runs on core 0 outside an app. Check whether the trust anchor read needs the files lock, since core 1 may import from FAT at the same time. | An app and a worker call each entry and get `RuntimeError`. The shell still works. |
 | K06 | M | S4, S11 | Size the pool as the CTF image does: limit + 2 per TCP slot + 2, which is 36 buffers and 17,840 bytes more SRAM. Limit out-of-order segments. Abort closed connections after a deadline. | Real lwIP on the host: with two unread streams and small segments a DNS reply still arrives. |
 | K07 | S | P5 | Read RSSI once a second and BSSID when the link comes up. Update the published RSSI. | A fake driver counts commands over 1,000 passes. A changed RSSI reaches the status. |
-| K08 | M | S5 | After 3 failed commands in a row: report the link as failed, close connections, power-cycle the chip, rejoin with the normal backoff. A wrong key or missing network never triggers it. | A fake driver stays silent until the power cycle. Repeat 50 times on the badge with an injected failure. |
+| K08 | M | S5 | After 3 failed commands in a row, which take up to 6 s: report the link as failed, close connections, power-cycle the chip, rejoin with the normal backoff. A wrong key or missing network never triggers it. | A fake driver stays silent until the power cycle. Repeat 50 times on the badge with an injected failure. |
 | K09 | S | S6, S9 | Use one tick helper for `step`, `pump` and `register`. `quiesce()` returns False when the shutdown raised, and a second shutdown can finish it. | The reproducer, as a test: poll gap stays below 50 ms during a 3 s wait. |
 | K10 | S | S10 | Accept a connection only when a peer slot is free. Give queued connections a deadline. | Seven clients with slow replies all get 200. |
 | K11 | S | S7 | On a Rust panic, store a record and reboot through the watchdog. Show it at the next boot. | A test image with an injected panic reboots and reports. |
@@ -114,7 +114,7 @@ Each row is one pull request with its own review. Sizes: S is up to about 100 ch
 
 | Task | Size | Fixes | Work | Accept or drop |
 | --- | --- | --- | --- | --- |
-| K12a | S | P3 | Define `MBEDTLS_HAVE_ASM`. | `umaal` is in the image, TLS tests pass, handshake time drops. |
+| K12a | S | P3 | Define `MBEDTLS_HAVE_ASM`. | `mbedtls_mpi_core_mla` uses `umaal`, TLS tests pass, handshake time drops. |
 | K12b | M | P1, P2 | Take the transfer out of the table, release the lock, run TLS, put it back after checking its ID and cancellation. Run one `mbedtls_ssl_handshake_step` per pass. | A worker read returns within 5 ms during a handshake. Close and owner stop during a handshake are tested. |
 | K12c | M | P1 | Enable restartable ECC and treat "crypto in progress" as "call again". The operation limit is global, so check Python's own `ssl` on core 1. | Only if a pass is still above 100 ms after K12a and K12b. |
 | K13 | S | P4 | Set `gc.threshold`. Compare 256 KB, 512 KB and 1 MB. | Longest pause at most 10 ms, total GC time not higher than now. |
@@ -142,26 +142,28 @@ Together with a larger core 0 stack these would use nearly all of the 221,244 by
 
 ### Phase 5: qualify
 
-Run the ten-minute load of [network-design.md](network-design.md#qualification): two HTTPS downloads, app switches, forced collections and HOME presses. Add 100 connect and close cycles, 50 radio failures, and 30 soft resets between 4 and 8 s after boot. The station report records 5 failures in 6 such resets on V1 ([report](evidence/station-rc1-h01-report.md)), and their cause is still open. Fuzz the HTTP and WebSocket parsers on the host.
+Run the ten-minute load of [network-design.md](network-design.md#qualification): echo traffic, 2 KiB bursts, a stalled receiver, a fifth connection, and 100 connect and close cycles. Add two HTTPS downloads, app switches, forced collections, HOME presses, 50 radio failures, and 30 soft resets between 4 and 8 s after boot. The station report records 5 failures in 6 such resets on V1 ([report](evidence/station-rc1-h01-report.md)), and their cause is still open. Fuzz the HTTP and WebSocket parsers on the host.
 
 ## Order and dependencies
 
-```
-K01, K02 ─┬─ K03 ───────────────┬─ K15
-          ├─ K04 K05 K09 K10 K11   (independent)
-          ├─ K06
-          ├─ K07 ── K08 ────────┬─ K17
-          └─ K12a ─ K12b ─ K12c ┘
-             K13, K14 (after K01)
-```
+| Task | Starts after |
+| --- | --- |
+| K01, K02, K04, K05, K07, K09, K10, K11, K16 | Nothing |
+| K03 | Nothing. Its merge may need the flash that K02 frees. |
+| K06 | K04, K05 and K07, because it changes the same files |
+| K08 | K07 |
+| K12a, K13, K14 | K01, which gives the baseline |
+| K12b, then K12c | K12a |
+| K15 | K03 and the results of K12 and K13 |
+| K17 | K08 and K12b |
 
-K04, K05, K07, K10 and K11 can start at once and in parallel. K04, K05, K06 and K07 all touch the network service, so merge them one after another.
+K04, K05 and K07 touch the network service, so they share one pull request with one commit each.
 
 ## Decisions
 
 The maintainer decided on 23 December 2026:
 
-1. **Station release candidate.** K03 to K07 go into the candidate. The frozen image `cd5d47c3` has S1 to S5 and has not run on a badge, so the H01 run was still ahead. Freeze the image again after K07 and run H01 once.
+1. **Station release candidate.** K03 to K07 go into the candidate. The frozen image `cd5d47c3` has S1 to S5 and has not run on a badge, so the H01 run was still ahead. S5 stays open until K08, which is not in the candidate. When all five have merged, freeze the image again and run H01 once.
 2. **40C3.** The CTF image gets K10 and K03 first. K05, K11 and K13 follow only if they are ready before its bench run. TLS work does not matter for a plain HTTP hotspot.
 3. **Frozen bench modules.** K02 removes them from the native image. Bench procedures that use them need V1 or a copy on the volume.
 
