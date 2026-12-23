@@ -359,5 +359,8 @@ in
     hostTests
     preview
     check
+    # For the emulator smoke check (tools/sim/smoke.nix).
+    hostSource
+    stage
     ;
 }
