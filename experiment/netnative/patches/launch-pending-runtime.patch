@@ -1,0 +1,59 @@
+ZenibaOS: only a launch of the same registry entry blocks register_package().
+
+The native network images. The V1 runtime keeps the global rule.
+
+--- a/firmware/runtime/zeniba_runtime.c
++++ b/firmware/runtime/zeniba_runtime.c
+@@ -1649,28 +1649,25 @@
+ // from it. The launch checks both; see zeniba_loader.h.
+ //
+ // Before the first run() any caller may register. After it (U01), only
+-// system code on core 0 between run() calls may, and only while the
+-// supervisor reports no launch pending: no foreground is queued and every
+-// occupant's Launch has been acknowledged. A dispatcher reads the registry
+-// only while running a Launch, so nothing reads the entry being replaced,
+-// and the next Launch reaches core 1 through the mailbox spin lock, which
+-// orders this write before that read. Instances already running keep the
+-// package they were launched with. A pending launch raises OSError(EBUSY);
+-// pump run() and register again.
++// system code on core 0 between run() calls may. In the native network images
++// a queued or unacknowledged Launch protects only its own entry. A dispatcher
++// reads an entry only while running a Launch of it, so nothing reads the entry
++// being replaced, and the next Launch reaches core 1 through the mailbox spin
++// lock, which orders this write before that read. Instances already running
++// keep the package they were launched with. While a launch of this entry is
++// pending the call raises OSError(EBUSY); pump run() and register again.
+ static mp_obj_t zeniba_register_package(mp_obj_t app_in, mp_obj_t root, mp_obj_t entry) {
+     require_ready();
+-    if (registry_frozen) {
+-        if (core() != 0 || in_loop || cores[0].generation != 0) {
+-            mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("register after run(): system code only"));
+-        }
+-        if (zeniba_sv_launch_pending()) {
+-            mp_raise_OSError(MP_EBUSY);
+-        }
++    if (registry_frozen && (core() != 0 || in_loop || cores[0].generation != 0)) {
++        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("register after run(): system code only"));
+     }
+     mp_int_t app = mp_obj_get_int(app_in);
+     if (app < 1 || app > ZENIBA_APPS || !mp_obj_is_str(root) || !mp_obj_is_str(entry)) {
+         mp_raise_ValueError(MP_ERROR_TEXT("app 1..8, root and entry"));
+     }
++    if (registry_frozen && zeniba_sv_launch_pending_for((uint32_t)app)) {
++        mp_raise_OSError(MP_EBUSY);
++    }
+     mp_obj_t items[2] = {root, entry};
+     MP_STATE_VM(zeniba_registry)[app - 1] = mp_obj_new_tuple(2, items);
+     return mp_const_none;
+--- a/firmware/runtime/zeniba_supervisor.h
++++ b/firmware/runtime/zeniba_supervisor.h
+@@ -152,6 +152,9 @@
+ // queued, or an occupant's Launch is not yet handed out or acknowledged.
+ // While it is 0 no dispatcher reads the registry (U01).
+ int32_t zeniba_sv_launch_pending(void);
++// 1 while a queued or unacknowledged launch uses this registry entry. In the
++// native network images only.
++int32_t zeniba_sv_launch_pending_for(uint32_t app);
+ // Latches a Home press (P08). It takes effect once the foreground has no
+ // callback outstanding. A full event queue cannot discard it.
+ void zeniba_sv_press_home(void);

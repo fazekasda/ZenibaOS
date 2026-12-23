@@ -736,3 +736,23 @@ impl Supervisor {
         }
     }
 }
+
+/// The per-reference form of [`Supervisor::launch_pending`], for the native
+/// network images. It stands at the end of the file so that the V1 build,
+/// which leaves it out, keeps its line numbers.
+#[cfg(any(test, feature = "net_native"))]
+impl Supervisor {
+    /// True while a queued or unacknowledged launch uses `app`, or with
+    /// `None` any reference. System code may replace the registry entry of a
+    /// reference for which this is false.
+    pub fn launch_pending_for(&self, app: Option<AppRef>) -> bool {
+        let matches_app = |candidate| app.is_none_or(|wanted| wanted == candidate);
+        self.queued_foreground.is_some_and(matches_app)
+            || self.slots.iter().any(|s| {
+                s.occupant.as_ref().is_some_and(|i| {
+                    matches_app(i.app)
+                        && (!i.launched || matches!(i.in_flight, Some((CommandKind::Launch, _))))
+                })
+            })
+    }
+}
