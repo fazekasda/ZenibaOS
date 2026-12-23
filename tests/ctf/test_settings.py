@@ -108,7 +108,7 @@ def raises(call, field, reason):
 def test_the_example():
     s = accepts(EXAMPLE)
     assert (s.version, s.season, s.mode, s.site) == (1, "hamburg-1", "offline", "https://game.example/")
-    assert (s.ssid, s.channel, s.maxPlayers) == ("ParcelDesk-7", 1, 2)
+    assert (s.ssid, s.channel, s.maxPlayers) == ("ParcelDesk-7", 9, 2)
     assert s.inbox == {"acceptMessages": True, "capacity": 50}
     assert s.inbox["acceptMessages"] is True
     assert s.rules() == [["lease", 10], ["cache", 10], ["route", 10], ["relay", 30], ["ranges", 30], ["zones", 30]]
@@ -191,7 +191,7 @@ def test_json_refused():
                 good.replace(b",", b",,", 1), good.replace(b":", b" ", 1), good.replace(b"true", b"True"),
                 good.replace(b"true", b"tru"), good.replace(b"true", b"truee")):
         refuses(raw, "", JSON + "1")
-    refuses(EXAMPLE.replace(b'"channel": 1,', b'"channel": 1'), "", JSON + "8")
+    refuses(EXAMPLE.replace(b'"channel": 9,', b'"channel": 9'), "", JSON + "8")
     refuses(b"\n\n\n{]", "", JSON + "4")
 
 

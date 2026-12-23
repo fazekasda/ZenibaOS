@@ -4,6 +4,8 @@
 
 Browser engines have run the page in tests. No phone and no badge has.
 
+There are two copies. `index.html` is the static site of the phone mode. `badge.html` is the page that a badge serves in its own network. It adds [`badge.js`](../apps/ctf/www/badge.js): the nickname, the player's own rounds, sending answers and the leaderboard. [The badge's web server](ctf-web.md#the-page) describes that part. Everything below is about the static site, and the rounds are the same in both.
+
 ## Addresses
 
 The part after `#` names the round. A browser does not send that part to the server.
@@ -40,15 +42,15 @@ Anyone can read the rules in the page's source. The design accepts that for thes
 | --- | --- | --- |
 | `index.html` | 1,217 | The frame, the policy and the notice |
 | `rounds.js` | 10,377 | Generator, solver, codes and texts, the same as `apps/ctf/rounds.py` |
-| `page.js` | 17,780 | The views |
-| `style.css` | 7,912 | Layout, light and dark |
-| Together | 37,286 | About 13 KB if a server compresses them |
+| `page.js` | 18,158 | The views |
+| `style.css` | 8,364 | Layout, light and dark |
+| Together | 38,116 | About 13 KB if a server compresses them |
 
 There is no build step and no dependency. The files are ASCII, and their names and sizes fit the store's `page(name)` in the [interfaces](ctf-interfaces.md).
 
 ## Hosting
 
-Serve the four files from one directory, at any path that ends in `/`, with `index.html` as its index. The first load makes four requests.
+Serve these four files and not `badge.html` and `badge.js`, from one directory, at any path that ends in `/`, with `index.html` as its index. The first load makes four requests.
 
 - Send the types `text/html`, `text/css` and `text/javascript`. With the header `X-Content-Type-Options: nosniff`, a wrong type stops the page.
 - Plain HTTP works. The page uses nothing that needs a secure context.

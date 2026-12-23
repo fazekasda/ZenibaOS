@@ -29,7 +29,7 @@ Every field is required.
 | `mode` | `offline`, `phone` or `hotspot` |
 | `site` | The address of the phone puzzles, see [below](#site) |
 | `ssid` | The network name for hotspot mode, see [below](#ssid) |
-| `channel` | The Wi-Fi channel: `1`, `5`, `9` or `13` |
+| `channel` | The Wi-Fi channel: `1`, `5`, `9` or `13`, see [below](#channel) |
 | `maxPlayers` | `1` or `2` |
 | `inbox` | An object with `acceptMessages`, which is `true` or `false`, and `capacity`, from 1 to 50 messages |
 | `challenges` | A list of 1 to 6 objects with an `id` and its `points`, from 1 to 100 |
@@ -50,6 +50,10 @@ An address such as `https://ctf.example.org/` or `https://example.org:8443/parce
 - User names, `?`, `#`, `%` and backslashes are refused.
 
 A name that ends in `.example`, `.invalid`, `.test` or `.localhost` is a placeholder. The file is valid with one, but phone mode is unavailable until you replace it.
+
+### Channel
+
+The example has channel 9, and it is the one to take without a reason for another. Of the four, only its 20 MHz do not cover a frequency on which Bluetooth LE devices advertise (2402, 2426 and 2480 MHz). Phones of every region can use it, which is not so for channel 13. This follows from the frequency plan. Nobody has measured it at an event.
 
 ### SSID
 

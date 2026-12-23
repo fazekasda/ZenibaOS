@@ -249,11 +249,12 @@ def case_cookie():
     h.case("stolen and stale cookies")
     sh = up()
     begin(sh)
+    key = N[0].key
     a = join(sh, "Ada", T1)
     for token in (None, T2, T1[:31], T1 + "1", "A" * 32, "g" * 32, "1"):
         check(api(sh, "/api/me", token=token) == {"err": "sid"} and
               api(sh, "/api/answer", solution(a, "lease"), token) == {"err": "sid"}, "the cookie %r is nobody's" % token)
-    check(join(sh, "Bob", "short") == {"err": "sid"} and join(sh, "Bob", None) == {"err": "sid"}, "no join without a whole token")
+    check(join(sh, "Bob", T2[:31]) == {"err": "sid"} and join(sh, "Bob", None) == {"err": "sid"}, "no join without a whole token")
     check(join(sh, "ADA", T2) == {"err": "taken"}, "the nickname does not take over a session")
     check(ask(sh, "join", "Bob")["sid"] == 2 and join(sh, "Bob", T2) == {"err": "taken"}, "nor one from the badge's own screen")
     check(admin(sh, "end", 1) == {"ok": True}, "the wearer ends the session")
@@ -267,6 +268,7 @@ def case_cookie():
     N[0].watches = 0
     begin(sh)
     check(api(sh, "/api/me", token=T3) == {"err": "sid"}, "a cookie ends with the game")
+    check(N[0].key != key, "every game has a new key")
     done(sh)
 
 
@@ -523,7 +525,7 @@ def case_stop():
     N[0].fail["off"] = [fake_znet.EBUSY, "stuck"]
     q = send(["admin", ticket(), "stop"], 20000)
     run(sh, 500)
-    check(q[3] is None and state(sh)[0] == "stopping" and hello(sh)["open"] is False and hello(sh)["players"] == [] and server.closed,
+    check(q[3] is None and state(sh)[0] == "stopping" and hello(sh)["open"] is False and worker().W.sids == [0, 0] and server.closed,
           "admissions, sessions and the server end at once")
     check(ask(sh, "join", "Bob") == {"err": "state"}, "nobody joins")
     q2 = send(["admin", ticket(), "stop"], 20000)

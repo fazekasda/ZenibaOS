@@ -26,8 +26,8 @@ MUTANTS = tuple([m + (WORKER,) for m in (
     ("a file is looked for", after_start("os.stat('/system/apps/ctf')"), "did not look at a volume"),
     ("the free space is read", after_start("os.statvfs('/system')"), "did not look at a volume"),
     ("a round's module is imported when it is played",
-     [("        s = self.settings\n        text = \"%08x\" % seed\n",
-       "        try:\n            import relay\n        except ImportError:\n            pass\n        s = self.settings\n        text = \"%08x\" % seed\n")], "did not look at a volume"),
+     [("        s = self.settings\n        site = ",
+       "        try:\n            import relay\n        except ImportError:\n            pass\n        s = self.settings\n        site = ")], "did not look at a volume"),
     ("the store is imported before it is given", [("            if not self.given:\n                return False\n", "")],
      "it stays in nostore"),
 
@@ -67,7 +67,7 @@ MUTANTS = tuple([m + (WORKER,) for m in (
                                                      "            try:\n                s, bad = schema.parse(job.value[0])\n            except Exception:\n                raise MemoryError\n")],
      "it ends the worker and is reported"),
     ("the game starts by itself", [("            self.finish(job, job.out)\n        elif kind == \"start\":\n",
-                                    "            self.begin(job.value)\n            self.finish(job, job.out)\n        elif kind == \"start\":\n")],
+                                    "            self.begin(job)\n        elif kind == \"start\":\n")],
      "after a boot the state is off"),
     ("two timers", [(START, START * 2)], "two operation entries"),
     ("a service name that is taken goes unseen", [("    if ipc.register(\"ctf\", on_request) != ipc.OK:\n        raise RuntimeError(\"the service ctf is taken\")\n",
@@ -110,7 +110,7 @@ MUTANTS = tuple([m + (WORKER,) for m in (
      "cards of 2"),
     ("picks and cards are mixed up", [("        key = what + id\n", "        key = id\n")], "picks of 1"),
     ("the results are made for every page", [("        if key not in made:\n", "        if True:\n")], "made once for each session"),
-    ("an address in offline mode", [("if s.mode == \"phone\" else None}", "}")], "round ("),
+    ("an address in offline mode", [("if site else None}", "}")], "round ("),
     ("the seed is not in hex", [("text = \"%08x\" % seed", "text = str(seed)")], "round ("),
     ("no address in the invitation", [("{\"on\": True, \"qr\": s.site,", "{\"on\": True, \"qr\": \"\",")], "the invitation"),
     ("a long address is written out", [("line if len(line) <= LINE else \"scan the code\"", "line")], "a long address"),
@@ -154,14 +154,14 @@ MUTANTS = tuple([m + (WORKER,) for m in (
     ("a look after EIO makes a new game", [("            self.game.reload(job.value)\n", "            self.game = game.Game(self.settings, job.value, rand)\n")],
      "made two games"),
     ("other rules after EIO are ignored", [("            self.lost()\n            return\n", "            pass\n")], "the game has ended"),
-    ("the sessions stay after other rules", [("        self.scores = False\n        self.end_game()\n", "        self.scores = False\n")], "the game has ended"),
+    ("the sessions stay after other rules", [("is seen down\n        self.end_game()\n", "is seen down\n")], "the game has ended"),
     ("requests get no reply after other rules", [("        for job in self.jobs:\n            self.reply(job, ERR[\"store\"])\n        self.jobs.clear()\n", "        self.jobs.clear()\n")],
      "nobody has a success"),
     ("the jobs stay after other rules", [("        self.jobs.clear()\n        self.job = None\n        self.rev += 1\n", "        self.job = None\n        self.rev += 1\n")],
      "case_other_season was cut short"),
     ("other rules lead back to off", [("self.state, self.why = \"nostore\", \"other scoring rules\"", "self.state, self.why = \"off\", \"other scoring rules\"")],
      "the game has ended"),
-    ("start does not see other rules", [("            return ERR[\"season\"]\n", "            return ERR[\"store\"]\n")], "start refuses them"),
+    ("start does not see other rules", [("return self.finish(job, ERR[\"season\"])\n", "return self.finish(job, ERR[\"store\"])\n")], "start refuses them"),
     ("a season that is refused changes no rev", [("            self.scores, self.why = False, \"\"\n            self.rev += 1\n", "            self.scores, self.why = False, \"\"\n")],
      "rev changes with the reason"),
     ("ready does not see other rules", [("self.scores = rules is None or rules == self.settings.rules()", "self.scores = True")], "ready sees the other rules"),
@@ -169,19 +169,19 @@ MUTANTS = tuple([m + (WORKER,) for m in (
      "the game starts"),
 
     # Stop.
-    ("the worker stays after stop", [("        ipc.reply(rid, STOPPED)\n        return z.EXIT\n", "        return STOPPED\n")], "then the worker exits"),
-    ("stop goes back to off", [("        ipc.reply(rid, STOPPED)\n        return z.EXIT\n", "        self.state = \"off\"\n        return STOPPED\n")],
+    ("the worker stays after stop", [("return z.EXIT if self.gone else None", "return None")], "then the worker exits"),
+    ("stop goes back to off", [("        self.gone = True\n        self.reply(job, STOPPED)\n", "        self.state = \"off\"\n        self.finish(job, STOPPED)\n")],
      "then the worker exits"),
-    ("stop has no reply", [("        ipc.reply(rid, STOPPED)\n", "")], "stop says what has ended"),
+    ("stop has no reply", [("        self.reply(job, STOPPED)\n", "")], "stop says what has ended"),
     ("the sessions are not ended", [("                self.game.end(sid)\n                ended = ", "                ended = ")], "stop says what has ended"),
-    ("stop waits for the store", [("        self.state = \"stopping\"\n", "        if self.jobs:\n            return ERR[\"busy\"]\n        self.state = \"stopping\"\n")],
+    ("stop waits for the store", [("        job = Job(\"stop\", rid)\n", "        if self.jobs:\n            return ERR[\"busy\"]\n        job = Job(\"stop\", rid)\n")],
      "stop does not wait for the store"),
 
     # The draft.
     ("a draft is in force before the save", [("        self.draft = d\n        self.rev += 1\n", "        self.draft = self.settings = d\n        self.rev += 1\n")], "get shows the draft"),
     ("start with a draft", [("            if not self.draft == s:\n                return ERR[\"dirty\"]\n", "")], "no start with a draft"),
     ("a placeholder is played", [("    if s.mode == \"phone\" and s.placeholder:\n        return \"site is a placeholder\"\n", "")], "no phone mode with a placeholder"),
-    ("the hotspot starts", [("        return \"hotspot not in this image\"  # HOTSPOT\n", "        return None\n")], "but not started"),
+    ("the hotspot starts", [("        return web.missing()\n", "        return None\n")], "but not started"),
     ("a value that is refused is ignored", [("        except ValueError:  # also without arguments it is a refusal\n            return ERR[\"args\"]\n        out", "        except ValueError:\n            pass\n        out")],
      "set refuses"),
     ("false is zero points", [("if type(value) is not int or value != 0:", "if value != 0:")], "set refuses 'lease' False"),
@@ -225,8 +225,7 @@ MUTANTS = tuple([m + (WORKER,) for m in (
     # Memory, events and the mailbox.
     ("an OSError without an errno is a refusal", [("            if no_memory(e):\n                raise\n            job.error", "            if isinstance(e, MemoryError):\n                raise\n            job.error")],
      "the first reads"),
-    ("only a MemoryError is no memory", [("    return isinstance(e, MemoryError) or not e.args\n", "    return isinstance(e, MemoryError)\n")], "the first reads"),
-    ("a MemoryError stops the worker", [("        except Exception as e:  # noqa: BLE001\n            if not no_memory(e):\n                raise\n\n    def step", "        except OSError:\n            pass\n\n    def step")],
+    ("a MemoryError stops the worker", [("        except Exception as e:  # noqa: BLE001\n            if not no_memory(e):\n                raise\n\n    def go", "        except OSError:\n            pass\n\n    def go")],
      "the first reads"),
     ("no memory during an award fails it", [("            if no_memory(e):\n                raise\n            job.error = ", "            if no_memory(e) and job.kind != \"award\":\n                raise\n            job.error = 5 if no_memory(e) else ")],
      "an award is neither refused nor saved"),
@@ -240,3 +239,8 @@ MUTANTS = tuple([m + (WORKER,) for m in (
     ("the seeds repeat", [("    return int.from_bytes(os.urandom(4), \"big\")\n", "    return 7\n")], "numbers of 32 bits"),
     ("the seeds are bytes", [("os.urandom(4)", "os.urandom(1)")], "numbers of 32 bits"),
 )])
+
+# web.py has what both modules use.
+MUTANTS += (
+    ("only a MemoryError is no memory", [("    return isinstance(e, MemoryError) or not e.args\n", "    return isinstance(e, MemoryError)\n")], "the first reads", "apps/ctf/web.py"),
+)
