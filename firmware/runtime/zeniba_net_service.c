@@ -518,6 +518,26 @@ static void result_of(const zn_tls_client_t *c, zn_status_t st, size_t n, bool r
     }
 }
 
+// The volume of /system has no lock of its own, and a worker on core 1 reads it
+// for its imports and assets under the loader's files lock. Core 0 reads the
+// trust anchor under it, and both cores the saved-network files (profile_vfs.h).
+// Without a worker loop no core 1 read can run, and the lock may not exist yet.
+// Core 1 calls into neither the transfer table nor the Settings rules with it
+// held, so this cannot deadlock with their locks.
+bool zpv_port_lock(void) {
+    bool locked = zr_worker_ready();
+    if (locked) {
+        zl_port_files_lock();
+    }
+    return locked;
+}
+
+void zpv_port_unlock(bool locked) {
+    if (locked) {
+        zl_port_files_unlock();
+    }
+}
+
 int32_t zns_tls_start(uint32_t slot, const uint8_t *host, uint32_t len, int32_t check, int32_t year,
     zns_io_t *io) {
     slot_t *c = &S.slot[slot];
@@ -530,19 +550,9 @@ int32_t zns_tls_start(uint32_t slot, const uint8_t *host, uint32_t len, int32_t 
     // The anchor is loaded when the first TLS transfer starts and reloaded
     // when the volume generation moved on (zt_current).
     if (!S.anchor_ok || zt_current(&S.anchor) != ZT_OK) {
-        // The anchor is a file on /system, which a worker on core 1 reads for
-        // its imports and assets under the loader's files lock; the volume has
-        // no lock of its own. Without a worker loop no core 1 read can run, and
-        // the lock may not exist yet. Core 1 never calls into the transfer
-        // table with the lock held, so this cannot deadlock with its lock.
-        bool locked = zr_worker_ready();
-        if (locked) {
-            zl_port_files_lock();
-        }
+        bool locked = zpv_port_lock();
         S.anchor_ok = zt_load(&S.anchor) == ZT_OK;
-        if (locked) {
-            zl_port_files_unlock();
-        }
+        zpv_port_unlock(locked);
     }
     zn_tls_client_params_t p = {
         .anchor = &S.anchor,

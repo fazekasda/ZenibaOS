@@ -25,8 +25,9 @@
 // Transactions. zpv_begin() takes the only transaction slot and records the
 // generation. One transaction is a whole profile read or save; N19 builds the
 // recovery and commit sequence from these calls. The adapter holds no lock
-// during a VFS call: the owner and the adapter run in thread mode on the
-// same core, which is the exclusion the volume owner already relies on.
+// of its own during a VFS call: the owner and the adapter run in thread mode on the
+// same core, which is the exclusion the volume owner already relies on. Each
+// read, write and rename does hold the lock of zpv_port_lock().
 //
 // Names. The adapter passes the VFS object volume-absolute names
 // ("/wifi.json", "/wifi.new"), so the volume's current directory never
@@ -52,6 +53,7 @@
 #ifndef ZENIBA_NET_PROFILE_VFS_H
 #define ZENIBA_NET_PROFILE_VFS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -95,6 +97,16 @@ int zpv_attached(void);
 // transaction and always frees the slot.
 zpv_result_t zpv_begin(zpv_txn_t *t);
 void zpv_end(zpv_txn_t *t);
+
+// The volume has no lock of its own, and another core may read it: core 1
+// loads package modules and assets under the loader's files lock. zpv_read(),
+// zpv_write() and zpv_rename() run between these two calls. The network
+// service provides them; the weak ones of profile_vfs.c, for a build without
+// it, do nothing. Lock order: the transfer or Settings lock first, then this
+// one, then the GC. Nobody may take either of the first two while holding it.
+// lock() says whether it locked, and unlock() takes that answer.
+bool zpv_port_lock(void);
+void zpv_port_unlock(bool locked);
 
 // Nonzero while a transaction is open (between a successful zpv_begin and its
 // zpv_end). A read for the radio's busy probe (N89): it takes no lock and

@@ -170,7 +170,8 @@ through a `zeniba_wifi.facade()` that system code handed it
 | `zeniba_netsvc.shutdown_hang`, `LINK_NAMES`; `Service.link`, `power_save` | Read | A store raises |
 | `zeniba_wifi.save`, `select`, `forget`, `replace`, `edit`, `rekey`, `facade` | No | `WifiError` |
 | `zeniba_wifi.start`, `poll`, `reconnect`, `join_network`, `cancel_join`, `disable`, `forget_network`, `forget_all`, `set_power_save` | No | `WifiError`, also with no service |
-| `zeniba_wifi.svc.time_wait_ms`, `query_time`; a query's `result`, `utc`, `cancel` | No | `NetError` |
+| `zeniba_wifi.svc.time_wait_ms`, `query_time`; `cancel` of a query on the running service | No | `NetError` |
+| A time query's `result`, `utc` and attributes; `cancel` of a detached or stale query, which returns `None` | Whoever holds the query | No caller check. Only system code can start a query |
 | `zeniba_wifi.load`, `current`, `describe`, `boot_read`, `status`, `trial`, `power_save`, `valid_ssid`, `valid_key`, errors and constants; `zeniba_wifiscan` | Yes. No answer holds a key | Nothing |
 | A facade's `saved`, `reload`, `save`, `select`, `forget`, `reconnect`, `result`, `link` | Only the app it was handed to | Only system code can get a facade. `reconnect` only queues a request that the shell serves |
 | `znet.watch`, `unwatch`, `events` | Yes, its own watch | They need a bound instance |
@@ -187,10 +188,11 @@ included, and can drive the station through `network.WLAN`. A callback that an
 app registers with the scheduler, a timer or an interrupt runs with no instance
 bound, so the checks let it through.
 
-The service reads `/system/ca.der` on core 0 under the loader's files lock,
-because a worker on core 1 reads the same FAT volume for its imports and
-assets. Other core 0 reads of `/system`, by the shell and the Settings pages,
-do not take that lock.
+The network code reads `/system/ca.der`, and reads and writes the saved-network
+files, under the loader's files lock. A worker on core 1 reads the same FAT
+volume for its imports and assets, and can itself call `zeniba_wifi.load()`.
+Other reads of `/system`, by the shell, the Settings pages and an app's own
+`open()`, do not take that lock.
 
 ## Compatibility matrix
 

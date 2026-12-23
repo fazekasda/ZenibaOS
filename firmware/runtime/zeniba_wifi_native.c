@@ -33,8 +33,9 @@
 //   zwn_port_system(), so they are refused with no service attached too. A
 //   facade that system code hands an app keeps its own save, select, forget
 //   and reconnect, as in V1. The rules check zwn_service_t.system() as well.
-//   Service.time_wait_ms, Service.query_time and TimeQuery.cancel raise
-//   NetError. zwn_attach and zwn_reset are C calls that no script can reach.
+//   Service.time_wait_ms, Service.query_time and cancel of a query on the
+//   running service raise NetError; a query's result and utc have no caller
+//   check. zwn_attach and zwn_reset are C calls that no script can reach.
 // - power_save survives zwn_reset (Sleep and USB) and is cleared by zwn_init.
 // - NetError is this module's own class. N41 keeps its own static type, so
 //   an except clause on one does not catch the other. The pages catch

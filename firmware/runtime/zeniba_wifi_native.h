@@ -30,10 +30,13 @@
 // Callers. The calls that change the saved networks (save, select, forget,
 // replace, edit, rekey), facade(), the calls that change or steer the network
 // (start, poll, reconnect, join_network, cancel_join, disable, forget_network,
-// forget_all, set_power_save) and the time query are for system code: core 0
-// with no app instance bound (zwn_port_system). The reads and the scanner are
-// open to guests. A facade (saved, reload, save, select, forget, reconnect,
-// result, link) works for whoever system code hands it to, as in V1.
+// forget_all, set_power_save), Service.time_wait_ms, Service.query_time and
+// cancel of a time query on the running service are for system code: core 0
+// with no app instance bound (zwn_port_system). A query's result and utc have
+// no caller check, and cancel returns None for a detached or stale query. The
+// reads and the scanner are open to guests. A facade (saved, reload, save,
+// select, forget, reconnect, result, link) works for whoever system code hands
+// it to, as in V1.
 #ifndef ZENIBA_WIFI_NATIVE_H
 #define ZENIBA_WIFI_NATIVE_H
 

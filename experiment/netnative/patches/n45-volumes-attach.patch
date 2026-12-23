@@ -18,13 +18,12 @@
  def _unmount():
      """Unmounts whatever is at PUBLIC_ROOT. Only the guarded calls below use
      it; their finally clause puts the placeholder back."""
--    _s["fs"] = None
--    if _at(PUBLIC_ROOT) is not None:
 +    mounted = _at(PUBLIC_ROOT) is not None
 +    if mounted:
 +        # First, so that a refused caller keeps the volume recorded (K05).
 +        _znet("detach_volume")
-+    _s["fs"] = None
+     _s["fs"] = None
+-    if _at(PUBLIC_ROOT) is not None:
 +    if mounted:
          vfs.umount(PUBLIC_ROOT)
 
@@ -37,7 +36,7 @@
              vfs.umount(PUBLIC_ROOT)
          except Exception:
              pass
-@@ -365,9 +381,11 @@
+@@ -365,11 +381,13 @@
              kinds[name] = (stored, mode)
      except BaseException:
          try:
@@ -49,3 +48,16 @@
      _s["fs"] = fs
 +    _znet("attach_volume", fs)
      return kinds
+
+
+@@ -449,6 +467,10 @@
+
+
+ def _mount_boot(log, attempts):
++    # N45: the network service lets only system code take the volume from it.
++    # Ask before anything is recorded: _attempt would take the refusal for a
++    # CORRUPT volume, and recovery offers to format one.
++    _znet("detach_volume")
+     _s["created"], _s["issues"] = [], []
+     if disk_owned():
+         _unmount()

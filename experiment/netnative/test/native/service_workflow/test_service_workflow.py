@@ -588,6 +588,18 @@ check(out == "system code only" and record is not None and volumes._s["fs"] is r
       and volumes._at(volumes.PUBLIC_ROOT) is record,
       "a refused unmount keeps the volume recorded and mounted (%s)" % out)
 
+# The saved-network file is on the volume of the trust anchor: a load from core 1,
+# as a worker makes it, takes the files lock like every other profile access.
+ios, locked = n.profile_ios()
+n.set_core(1)
+native_wifi.load()
+n.set_core(0)
+now, now_locked = n.profile_ios()
+check(now > ios and now_locked - locked == now - ios,
+      "a load from core 1 reads under the files lock (%d of %d)" % (now_locked - locked, now - ios))
+check(now_locked == now,
+      "every saved-network read and write took the files lock (%d of %d)" % (now_locked, now))
+
 # ---- a stop ends a transfer that is on the wire (kernel task K04) ------------
 
 # The stopped owner's only transfer sits in the second slot, with the first one
@@ -659,6 +671,40 @@ n.set_core(0)
 check(read("/system/wifi.json") == saved and native_wifi.current() == record
       and native_wifi.power_save() is False,
       "no service: the saved file and the power saving choice are unchanged")
+
+# The volume owner refuses its other transitions before it records anything. A
+# refusal is no fault of the volume: the state CORRUPT would offer to format it.
+def volume_state():
+    return (volumes.public_state(), volumes.public_available(), volumes.needs_recovery(),
+            volumes._s["fs"], volumes._at(volumes.PUBLIC_ROOT), volumes._s["attempts"],
+            list(volumes._s["created"]), list(volumes._s["issues"]), zp.attached())
+
+
+def volume_refused(who, name, call):
+    before = volume_state()
+    n.set_core(1)
+    try:
+        out = "ran, %s" % (call(),)
+    except RuntimeError as e:
+        out = str(e)
+    n.set_core(0)
+    check(out == "system code only", "%s: %s is refused (%s)" % (who, name, out))
+    check(volume_state() == before, "%s: %s left the volume as it was (%s)" % (who, name, volumes.public_state()))
+
+
+VOLUME_CALLS = (
+    ("mount_boot", lambda: volumes.mount_boot(lambda line: None)),
+    ("release_public", volumes.release_public),
+    ("format_public", lambda: volumes.format_public(volumes.CONFIRM, lambda line: None)),
+)
+check(volumes.public_state()[0] == volumes.MOUNTED, "the public volume is mounted")
+for name, call in VOLUME_CALLS:
+    volume_refused("mounted", name, call)
+check(volumes.release_public()[0] == volumes.RELEASED, "system code releases the volume")
+volume_refused("released", "retry_public", lambda: volumes.retry_public(lambda line: None))
+volume_refused("released", "mount_boot", lambda: volumes.mount_boot(lambda line: None))
+check(volumes.retry_public()[0] == volumes.MOUNTED and zp.attached() is True,
+      "system code mounts it again")
 
 # Close the test peer and let lwIP drop any TIME_WAIT state, then require
 # nothing left of either side.

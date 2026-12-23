@@ -503,7 +503,7 @@
     {
       "kind": "source",
       "name": "n45-volumes-attach.patch",
-      "sha256": "35197762f11708d22f602137fdf5a3b38a3e897cae31fe763cf31a782cb7e758",
+      "sha256": "cd7cad674804429b6b2b7e34241d0e9aa8646377250c85082c424db3ccc1159c",
       "repo_file": "experiment/netnative/patches/n45-volumes-attach.patch",
       "reason": "N45: frozen zeniba_volumes.py adaptation, not a dependency tree; byte-identical copy of experiment/netnative/patches/n45-volumes-attach.patch"
     },

@@ -71,6 +71,7 @@
 
 #include "net_abi.h"
 #include "modznet.h"
+#include "profile_vfs.h"
 #include "trust.h"
 #include "zeniba_ipc_py.h"
 #include "zeniba_loader.h"
@@ -276,11 +277,15 @@ void __real_zl_port_files_lock(void);
 void __real_zl_port_files_unlock(void);
 zt_result_t __real_zt_load(zt_anchor_t *a);
 static uint32_t files_depth, trust_loads, trust_loads_locked;
+// The same for the saved-network files: a profile read, write or rename counts as
+// locked when it took the lock.
+static uint32_t files_taken, profile_ios, profile_ios_locked;
 
 void __wrap_zl_port_files_lock(void);
 void __wrap_zl_port_files_lock(void) {
     __real_zl_port_files_lock();
     files_depth++;
+    files_taken++;
 }
 
 void __wrap_zl_port_files_unlock(void);
@@ -294,6 +299,30 @@ zt_result_t __wrap_zt_load(zt_anchor_t *a) {
     trust_loads++;
     trust_loads_locked += files_depth != 0;
     return __real_zt_load(a);
+}
+
+zpv_result_t __real_zpv_read(zpv_txn_t *t, zpv_name_t name, uint8_t *buf, size_t cap, size_t *len);
+zpv_result_t __real_zpv_write(zpv_txn_t *t, zpv_name_t name, const uint8_t *data, size_t len);
+zpv_result_t __real_zpv_rename(zpv_txn_t *t, zpv_name_t from, zpv_name_t to);
+
+#define PROFILE_IO(call)                                        \
+    uint32_t taken = files_taken;                               \
+    zpv_result_t r = call;                                      \
+    profile_ios++;                                              \
+    profile_ios_locked += files_taken != taken && files_depth == 0; \
+    return r
+
+zpv_result_t __wrap_zpv_read(zpv_txn_t *t, zpv_name_t name, uint8_t *buf, size_t cap, size_t *len);
+zpv_result_t __wrap_zpv_read(zpv_txn_t *t, zpv_name_t name, uint8_t *buf, size_t cap, size_t *len) {
+    PROFILE_IO(__real_zpv_read(t, name, buf, cap, len));
+}
+zpv_result_t __wrap_zpv_write(zpv_txn_t *t, zpv_name_t name, const uint8_t *data, size_t len);
+zpv_result_t __wrap_zpv_write(zpv_txn_t *t, zpv_name_t name, const uint8_t *data, size_t len) {
+    PROFILE_IO(__real_zpv_write(t, name, data, len));
+}
+zpv_result_t __wrap_zpv_rename(zpv_txn_t *t, zpv_name_t from, zpv_name_t to);
+zpv_result_t __wrap_zpv_rename(zpv_txn_t *t, zpv_name_t from, zpv_name_t to) {
+    PROFILE_IO(__real_zpv_rename(t, from, to));
 }
 #endif
 
@@ -2036,6 +2065,13 @@ static mp_obj_t t_trust_loads(void) {
     return mp_obj_new_tuple(2, items);
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_trust_loads_obj, t_trust_loads);
+
+// (saved-network file operations, those that took the files lock and released it)
+static mp_obj_t t_profile_ios(void) {
+    mp_obj_t items[2] = {int_u(profile_ios), int_u(profile_ios_locked)};
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_profile_ios_obj, t_profile_ios);
 #endif
 
 // Link faults for the scan adapter, as the driver and lwIP leave them after a
@@ -2172,6 +2208,7 @@ static const mp_rom_map_elem_t t_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_cleanup), MP_ROM_PTR(&t_cleanup_obj)},
     {MP_ROM_QSTR(MP_QSTR_set_core), MP_ROM_PTR(&t_set_core_obj)},
     {MP_ROM_QSTR(MP_QSTR_trust_loads), MP_ROM_PTR(&t_trust_loads_obj)},
+    {MP_ROM_QSTR(MP_QSTR_profile_ios), MP_ROM_PTR(&t_profile_ios_obj)},
 #endif
 };
 static MP_DEFINE_CONST_DICT(t_globals, t_globals_table);
