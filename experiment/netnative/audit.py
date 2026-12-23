@@ -1340,8 +1340,8 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # images link: firmware use +1,328 bytes, static SRAM +40 bytes (the cover's
 # state, with the two guest scratch words it saves), GC heap -40 bytes.
 FULL_PINS = {
-    "firmware_use": 1917208,
-    "free": 179944,
+    "firmware_use": 1918232,
+    "free": 178920,
     "static_sram": 419756,
     "gc_heap": 92240,
     "ws_static": 35370,
@@ -1587,10 +1587,10 @@ CTF_ABSENT_PREFIXES = (
     ("WLAN alias", ("znw_",)),
 )
 CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
-# Measured on the image of this change (CTF12 and CTF13).
+# Measured on the image with the launcher icon grid (GH03).
 CTF_PINS = {
-    "firmware_use": 1630680,
-    "free": 466472,
+    "firmware_use": 1636900,
+    "free": 460252,
     "static_sram": 365024,
     "gc_heap": 146972,
     "http_static": 43888,
