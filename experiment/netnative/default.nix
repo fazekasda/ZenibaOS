@@ -1274,13 +1274,20 @@ CMAKE
         ];
       }
       ''
-        python3 -I ${./test/audit/test_audit.py} --audit ${./audit.py} > audit-tests.txt \
-          || { cat audit-tests.txt; exit 1; }
+        ${auditParts}
+        unit_tests() {
+          python3 -I ${./test/audit/test_audit.py} --audit ${./audit.py} > audit-tests.txt \
+            || { cat audit-tests.txt; exit 1; }
+        }
+        full_audit() {
         python3 -I ${./audit.py} --full --full-image ${fullImage} --image ${image} \
           --candidate ${cand} --source ${image.src} \
           --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
           --out full-out > full-out.txt 2>&1 \
           || { cat full-out.txt; exit 1; }
+        cat full-out.txt
+        }
+        feature_mutant() {
         if python3 -I ${./audit.py} --full --full-image ${image} --image ${image} \
           --candidate ${cand} --source ${image.src} \
           --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
@@ -1288,6 +1295,8 @@ CMAKE
           echo "the N45 image passed as the full image"; cat mutant-features.txt; exit 1
         fi
         grep -qx 'FAIL  full: HTTP server reply is linked  symbol znx_http_server_reply' mutant-features.txt
+        }
+        ws_mutant() {
         mkdir mutant-map
         cp ${fullImage}/zenibaos-netnative.uf2 ${fullImage}/zenibaos-netnative.elf mutant-map/
         cat ${fullImage}/zenibaos-netnative.elf.map > mutant-map/zenibaos-netnative.elf.map
@@ -1299,6 +1308,12 @@ CMAKE
           echo "1 KiB more WebSocket SRAM passed the full-image audit"; cat mutant-ws.txt; exit 1
         fi
         grep -q '^FAIL  full: ws_static is the pinned measurement' mutant-ws.txt
+        }
+        part unit_tests
+        part full_audit
+        part feature_mutant
+        part ws_mutant
+        finish_parts
         mkdir "$out"
         cp audit-tests.txt full-out.txt "$out/"
         cp full-out/report.txt "$out/full-report.txt"
@@ -1307,6 +1322,24 @@ CMAKE
         cp mutant-features.txt "$out/mutant-features.txt"
         cp mutant-ws.txt "$out/mutant-ws.txt"
       '';
+
+  # An audit check runs every part, so a failing part (a size pin, say) cannot
+  # hide the result of a later one. Each part runs under errexit in its own
+  # subshell; finish_parts fails the build if any of them failed.
+  auditParts = ''
+    failed=
+    part() {
+      echo "=== $1"
+      set +e
+      (set -e; "$1")
+      status=$?
+      set -e
+      [ "$status" -eq 0 ] || { echo "=== $1 failed"; failed="$failed $1"; }
+    }
+    finish_parts() {
+      [ -z "$failed" ] || { echo "failed parts:$failed"; exit 1; }
+    }
+  '';
 
   # The audit of the access point (CTF12), with its stack reader beside it.
   # ctf/stack.py also reads the station image (K03).
@@ -1399,9 +1432,14 @@ CMAKE
         ];
       }
       ''
-        python3 -I ${./test/audit/test_audit.py} --audit ${./audit.py} > audit-tests.txt \
-          || { cat audit-tests.txt; exit 1; }
-        python3 -I ${./test/audit/test_ap.py} --ctf ${ctfAudit} > ap-tests.txt || { cat ap-tests.txt; exit 1; }
+        ${auditParts}
+        unit_tests() {
+          python3 -I ${./test/audit/test_audit.py} --audit ${./audit.py} > audit-tests.txt \
+            || { cat audit-tests.txt; exit 1; }
+        }
+        ap_tests() {
+          python3 -I ${./test/audit/test_ap.py} --ctf ${ctfAudit} > ap-tests.txt || { cat ap-tests.txt; exit 1; }
+        }
         audit() {
           python3 -I ${./audit.py} --ctf --ctf-image "$1" --image ${image} \
             --candidate ${cand} --source ${image.src} \
@@ -1419,8 +1457,11 @@ CMAKE
               || { echo "mutant $name: no failure of: $label"; cat "out-$name.txt"; exit 1; }
           done
         }
-        audit ${ctfImage} ctf-out || { cat ctf-out.txt; exit 1; }
-        cat ctf-out.txt
+        ctf_audit() {
+          audit ${ctfImage} ctf-out || { cat ctf-out.txt; exit 1; }
+          cat ctf-out.txt
+        }
+        ctf_audit_mutants() {
         for f in uf2 elf elf.map; do
           install -Dm644 ${image}/zenibaos-netnative.$f mutant-n45/zenibaos-ctf.$f
           install -Dm644 ${fullImage}/zenibaos-netnative.$f mutant-full/zenibaos-ctf.$f
@@ -1440,6 +1481,7 @@ CMAKE
         ! grep -qF 'FAIL  ctf: HTTP server reply is linked' out-full.txt
         mutant map "http_static is the pinned measurement"
         test "$(grep -c '^FAIL' out-map.txt)" -eq 1
+        }
 
         # ap DIRECTORY [ARGUMENT...]
         ap() {
@@ -1447,10 +1489,12 @@ CMAKE
           python3 -I ${ctfAudit}/ap.py --image "$dir" --name zenibaos-ctf \
             --audit ${./audit.py} --lwip-options ${ctfLwip}/znet_ctf_lwip.h "$@"
         }
+        ap_audit() {
         ap ${ctfImage} --without ${cand}/zenibaos-v1-candidate.elf \
           --without ${image}/zenibaos-netnative.elf --without ${fullImage}/zenibaos-netnative.elf \
           > ap.txt || { cat ap.txt; exit 1; }
         cat ap.txt
+        }
         # ap_mutant NAME LABEL: ap.py must fail on ap-planted/zenibaos-ctf.*, with this alone.
         ap_mutant() {
           if ap ap-planted > "ap-$1.txt"; then
@@ -1459,6 +1503,7 @@ CMAKE
           test "$(grep -c '^FAIL' "ap-$1.txt")" -eq 1 && grep -qF "FAIL  zenibaos-ctf: $2" "ap-$1.txt" \
             || { echo "mutant $1: not $2 alone"; cat "ap-$1.txt"; exit 1; }
         }
+        ap_mutants() {
         mkdir ap-planted
         cp ${ctfImage}/zenibaos-ctf.elf ${ctfImage}/zenibaos-ctf.elf.map ap-planted/
         awk '/<dhcp_server_process>:$/ { on = 1 }
@@ -1472,6 +1517,7 @@ CMAKE
         if ap ap-planted > ap-pointer.txt; then echo "ap.py passed an open pointer call"; exit 1; fi
         grep -q 'zrb_dhcp_start calls through a pointer that CALLS does not name' ap-pointer.txt
         grep -q 'FAIL  zenibaos-ctf: only the radio runtime starts a DHCP server' ap-pointer.txt
+        }
 
         # The frozen modules, by their imports.
         frozen() {
@@ -1479,10 +1525,13 @@ CMAKE
             --builtins ${ctfImage}/share/zenibaos/builtins.txt
         }
         # CTF19: the frozen store and mailbox are the tested sources.
+        frozen_audit() {
         ${pkgs.lib.concatMapStrings (m: ''
           cmp ${m} ${ctfImage}/share/zenibaos/frozen/${baseNameOf m}
         '') ctf.modules}
         frozen ${ctfImage}/share/zenibaos/frozen > frozen.txt || { cat frozen.txt; exit 1; }
+        }
+        frozen_mutants() {
         : > frozen-mutants.txt
         # planted FILE LINE PROBLEM: that line at the end of a copy of FILE.
         planted() {
@@ -1500,6 +1549,11 @@ CMAKE
         planted zeniba_keyboard.py gone "zeniba_wifi_page imports zeniba_keyboard, which is neither frozen nor built in"
         planted _msc.py gone "_msc is not frozen"
         cat frozen-mutants.txt
+        }
+        for p in unit_tests ap_tests ctf_audit ctf_audit_mutants ap_audit ap_mutants frozen_audit frozen_mutants; do
+          part $p
+        done
+        finish_parts
         mkdir "$out"
         cp frozen.txt frozen-mutants.txt "$out/"
         cp ap-tests.txt ap.txt ap-frame.txt ap-pointer.txt "$out/"
@@ -1518,8 +1572,11 @@ CMAKE
         ];
       }
       ''
-        python3 -I ${./test/audit/test_audit.py} --audit ${./audit.py} > audit-tests.txt \
-          || { cat audit-tests.txt; exit 1; }
+        ${auditParts}
+        unit_tests() {
+          python3 -I ${./test/audit/test_audit.py} --audit ${./audit.py} > audit-tests.txt \
+            || { cat audit-tests.txt; exit 1; }
+        }
         # Keep the repo patch store paths that audit.py hashes by content in
         # this derivation's inputs, plus the content-mutant test input.
         test -f ${./patches/lwip-dns-flush.patch}
@@ -1540,6 +1597,7 @@ CMAKE
         python3 -I ${./audit.py} --extract-pins \
           --elf ${cand}/zenibaos-v1-candidate.elf --inputs ${candidateInputSet} > candidate-pins.txt \
           || { cat candidate-pins.txt; exit 1; }
+        native_audit() {
         python3 -I ${./audit.py} --image ${image} --candidate ${cand} \
           --source ${image.src} --candidate-source ${cand.src} \
           --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
@@ -1583,6 +1641,9 @@ CMAKE
 
         cp ${netnativeInputSet} "$out/netnative-input-set.txt"
         cp ${candidateInputSet} "$out/candidate-input-set.txt"
+        }
+        mutant_audits() {
+        mkdir -p "$out"
 
         # N46 wiring negative test (h): same-named lwip-dns-flush.patch with
         # different content must fail exactly the source content-hash rule.
@@ -1842,6 +1903,11 @@ PYDUP
           cat duplicate-line-mutant-out/report.txt; exit 1
         fi
         cp duplicate-line-mutant-out/report.txt "$out/duplicate-line-mutant-report.txt"
+        }
+        part unit_tests
+        part native_audit
+        part mutant_audits
+        finish_parts
       '';
 
   # The ABI baseline of the image: it carries the runtime library built
