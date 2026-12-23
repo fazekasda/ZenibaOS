@@ -569,7 +569,7 @@ boundary and one byte below, and reports the net flash cost (1,758,908 B
 used, +77,532 B over V1), GC heap delta (-57,968 B), frozen module delta
 (-9) and margin above the native floor (10,564 B). The V1 candidate UF2
 digest must still equal
-`4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`; a
+`254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8`; a
 mismatch fails. Negative tests in `test/audit/test_audit.py` cover a fake
 frozen table that still contains `zeniba_netapi`, a missing native symbol
 or name, a moved volume offset, a 2 MiB firmware partition mutation, both

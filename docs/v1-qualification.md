@@ -30,16 +30,16 @@ The digest `sha256sum` prints and the one the audit records must match each othe
 
 ### Current build
 
-The current candidate adds direct resume from the launcher. [An automated run on a retail badge](evidence/v1-automated-resume.md) recorded the Home and resume cycles on this image. Install the updated Minutely app separately over USB for the optional `url.txt` override. The UF2 leaves installed apps in place.
+The current candidate adds direct resume from the launcher. [An automated run on a retail badge](evidence/v1-automated-resume.md) recorded the Home and resume cycles on this image. Install the updated Minutely app separately over USB for the optional `url.txt` override. The UF2 leaves installed apps in place. The build below also freezes the launcher icons of [GH01](launcher-icons.md) and was rebuilt for it. No badge has run it: the automated run used the build before GH01, UF2 sha256 `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
 
 | Item | Value |
 | --- | --- |
 | Package | `tufty2350-v1-candidate` |
-| UF2 sha256 | `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb` |
-| UF2 size | 3,363,328 bytes |
+| UF2 sha256 | `254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8` |
+| UF2 size | 3,374,080 bytes |
 | Board name string | `Pimoroni Tufty 2350 (ZenibaOS V1 candidate)` |
 | `zeniba_shell.py` sha256 | `bc3ee58a731aa975dc1e66de2b6c61f4b47f3292abe204c189500c856a18d973` |
-| U01 base image sha256 | `b0eada8178894a770595a775547e71beb19450c799792791b5e9f1afc9fe3fe7` |
+| U01 base image sha256 | `dff3a89f58ccf7c49086f3cfcb2ac9ec3f1187eee1bef452b49d7609ac284c3b` |
 | Frozen settings modules | `zeniba_prefs`, `zeniba_wifi_page`, `zeniba_display`, `zeniba_power_page`, `zeniba_time_page`, `zeniba_profile`, `zeniba_system`, with `zeniba_device` and `zeniba_keyboard` |
 | Reference app `apps/clock/main.py` sha256 | `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20` |
 | Reference app `apps/minutely/app.json` sha256 | `c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e` |
@@ -159,7 +159,7 @@ Inspect `result/test-log` for the candidate and console results. Each fixture re
 - the reference apps the bench installs: each Python file compiles, the worker's `app.json` names its entry and service, and their sha256 digests are pinned;
 - glyph coverage: every character the shell and the extensions draw, and every package and manifest name the S04 fixture uses, is a letter, a digit or a glyph of the clockface font.
 
-The figures below describe the 11 December bench image. The current candidate uses 1,681,376 B of flash, 88,660 B over U01, leaving 415,776 B free. Static SRAM use is 232,472 B on both images.
+The figures below describe the 11 December bench image. The current candidate uses 1,686,532 B of flash, 88,652 B over U01, leaving 410,620 B free. Static SRAM use is 232,472 B on both images.
 
 | Quantity | U01 | Candidate | Change |
 | --- | --- | --- | --- |

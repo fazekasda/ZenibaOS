@@ -69,9 +69,10 @@ The image freezes the shell and what it imports, and nothing else. Left out:
 | Vendor launcher library and helpers | `badgeware` (with its parts), `board`, `easing`, `fetch`, `lsm6ds3`, `pimoroni`, `qwstpad`, `screenshot`, `secrets`, `wifi`, `hardware_test` |
 | `micropython-lib` | `requests`, `mip`, `ntptime`, `webrepl`, `ssl`, `urllib.urequest`, `umqtt.simple`, `aioble`, `datetime` |
 | `extmod/asyncio` | `asyncio` |
+| Launcher icons, until the shell imports them | `zeniba_icons` |
 | Bench experiments | `zeniba_experiment`, `zeniba_p05`, `zeniba_p08_apps`, `zeniba_p08_trace` |
 
-`CTF_UNFROZEN` in the audit lists all 48 files.
+`CTF_UNFROZEN` in the audit lists all 49 files.
 
 Why this is safe:
 

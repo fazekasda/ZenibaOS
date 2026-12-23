@@ -309,7 +309,9 @@ def scores(sh):
 
 def begin(sh):
     """Starts the game and returns the sessions of Ada and Bob."""
+    rev = hello(sh)["rev"]
     check(admin(sh, "start") == {"state": "on"}, "the game starts")
+    check(hello(sh)["rev"] > rev, "a start changes rev")
     check(scores(sh) == [True, hello(sh)["season"]] and hello(sh)["why"] == "", "ready says that the scores are fine (%r)" % (scores(sh),))
     return [ask(sh, "join", n)["sid"] for n in ("Ada", "Bob")]
 
@@ -609,6 +611,7 @@ def case_draft():
                          (["lease"], 1), ("mode", ["offline"]), ("version", 1)):
         check(admin(sh, "set", field, value) == {"err": "args"}, "set refuses %r %r" % (field, value))
     check(admin(sh, "get") == now, "and changes nothing")
+    check(hello(sh)["rev"] == rev, "a refused set does not change rev")
     check(hello(sh)["season"] == "hamburg-1" and h.read("/system/" + JSON) == document(), "the draft is only a draft")
     check(admin(sh, "start") == {"err": "dirty"}, "no start with a draft")
     check(["Changes", False, "not saved"] in admin(sh, "ready").get("rows", ()), "ready says so")
@@ -708,6 +711,7 @@ def case_save_reply():
     q = send(["admin", ticket(), "save"])
     run(sh, 500)
     check(q[3] is None and f.calls == 1, "the reply comes after the file and the season were read (%r)" % (q,))
+    check(scores(sh) == [False, "reading the scores"], "until then ready does not show the old scores (%r)" % (scores(sh),))
     check(wait(sh, q) == (ipc.OK, {"ok": True}) and f.calls == 2 and state(sh) == ("off", ""), "then it does (%r)" % (q,))
     done()
 
@@ -793,6 +797,14 @@ def case_damaged():
           "a start that finds other rules says that instead (%r)" % (scores(sh),))
     cs().reset_season("hamburg-1")
     begin(sh)
+    done()
+
+    h.case("a season that gets other rules after the boot")
+    sh = boot()
+    check(scores(sh) == [True, "hamburg-1"], "it was fine")
+    cs().award("hamburg-1", [["lease", 99]], "Eve", 0)
+    check(admin(sh, "start") == {"err": "season"} and scores(sh) == [False, "other scoring rules"],
+          "a start that finds other rules also says so in ready (%r)" % (scores(sh),))
     done()
 
 
