@@ -1642,8 +1642,10 @@ CASES = [
     case_method_path_headers_and_body,
     case_replies_head_and_bodyless,
     case_malformed_request,
-    case_concurrency_and_transient,
+    # The stale case first: it is the direct check that a close callback ends
+    # the Request. The concurrency case also needs that, to free a session.
     case_stale_generations_and_peer_close,
+    case_concurrency_and_transient,
     case_server_close_frees_peers,
     case_arguments_and_lifecycle,
     case_keep_alive_and_pipelining,
