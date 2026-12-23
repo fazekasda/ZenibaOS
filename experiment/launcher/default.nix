@@ -4,6 +4,8 @@
 #            and exclusive USB disk mode) with
 #              * S04's zeniba_packages and S06's zeniba_wifi frozen beside
 #                the S03 modules, and S06's vfs_fat_file.c close patch;
+#              * GH01's zeniba_icons beside zeniba_ui: the launcher's frozen icons
+#                and the loader of package icons;
 #              * zeniba_shell (boot order, launcher, on-screen recovery and
 #                the USB disk screen) and a main.py that runs it instead of
 #                the P08 gate.
@@ -21,6 +23,8 @@
 #            repeat, idle, auto blank and the backlight) with
 #            settings_shell_mutants.py. Later tasks add their own
 #            fixture and mutants module the same way.
+# iconTests: tools/launcher_icons/test_icon.py (converter, generated art),
+#            then run.py with icons.py and icons_mutants.py (GH01).
 # check:     artifact audit of the image against S05.
 #
 # docs/launcher.md describes the boot, the screens, the interfaces and the
@@ -44,6 +48,7 @@ let
     ./main.py
     ./zeniba_shell.py
     ./zeniba_ui.py
+    ./zeniba_icons.py
     ../packages/zeniba_packages.py
     ../netconfig/zeniba_wifi.py
     ../usbdisk/zeniba_disk.py
@@ -79,12 +84,13 @@ let
 
       # S04 discovery and S06 settings, as their images freeze them.
       test -f tufty2350/modules/zeniba/zeniba_net.py
-      for m in zeniba_packages zeniba_wifi zeniba_ui zeniba_shell; do
+      for m in zeniba_packages zeniba_wifi zeniba_ui zeniba_icons zeniba_shell; do
         test ! -e tufty2350/modules/zeniba/$m.py
       done
       install -m644 ${../packages/zeniba_packages.py} tufty2350/modules/zeniba/zeniba_packages.py
       install -m644 ${../netconfig/zeniba_wifi.py} tufty2350/modules/zeniba/zeniba_wifi.py
       install -m644 ${./zeniba_ui.py} tufty2350/modules/zeniba/zeniba_ui.py
+      install -m644 ${./zeniba_icons.py} tufty2350/modules/zeniba/zeniba_icons.py
       install -m644 ${./zeniba_shell.py} tufty2350/modules/zeniba/zeniba_shell.py
 
       # S06: a FAT file whose f_close() fails is closed anyway, so no
@@ -204,6 +210,80 @@ let
     '';
   };
 
+  iconTests = pkgs.stdenv.mkDerivation {
+    name = "launcher-icon-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./main.py
+        ./zeniba_shell.py
+        ./zeniba_ui.py
+        ./zeniba_icons.py
+        (fs.difference ./test (fs.union ./test/unix ./test/unix-variant))
+        ../../tools/launcher_icons
+        ../../apps/citizen
+        ../../apps/clock
+        ../../apps/ctf
+        ../../apps/minutely
+        ../procman/zeniba_procman.py
+        ../setup/zeniba_prefs.py
+        ../setup/zeniba_files.py
+        ../refapps/zeniba_power.py
+        ../packages/zeniba_packages.py
+        ../netconfig/zeniba_wifi.py
+        ../network-service/zeniba_net.py
+        ../usbdisk/zeniba_disk.py
+        ../usbdisk/test/fake/rp2.py
+        ../volumes/_boot_fat.py
+        ../volumes/zeniba_volumes.py
+        ../volumes/zeniba_settings.py
+        ../volumes/zeniba_recovery.py
+        ../volumes/test/s03_harness.py
+        ../volumes/test/fake
+        ../storage/zeniba_storage.py
+        ../storage/test/fake/rp2.py
+        ../storage/test/gen_layout.py
+        ../../firmware/storage/zeniba_layout.h
+      ];
+    };
+    PYTHONDONTWRITEBYTECODE = 1;
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    buildPhase = ''
+      runHook preBuild
+      python3 -I tools/launcher_icons/test_icon.py > test-log 2>&1 || { cat test-log; exit 1; }
+      cat test-log
+      src=$(mktemp -d "$TMPDIR/src.XXXXXX")
+      fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
+      cp experiment/volumes/_boot_fat.py experiment/volumes/zeniba_volumes.py experiment/volumes/zeniba_settings.py \
+        experiment/volumes/zeniba_recovery.py experiment/storage/zeniba_storage.py experiment/usbdisk/zeniba_disk.py \
+        experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py \
+        experiment/network-service/zeniba_net.py experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py \
+        experiment/launcher/zeniba_icons.py experiment/launcher/main.py "$src/"
+      mkdir "$src/apps"
+      cp -R --no-preserve=mode apps/citizen apps/clock apps/ctf apps/minutely "$src/apps/"
+      python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
+      cp experiment/storage/test/fake/rp2.py "$fakes/rp2_s02.py"
+      cp experiment/usbdisk/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py \
+        experiment/volumes/test/fake/shadowlog.py experiment/launcher/test/fake/*.py "$fakes/"
+      status=0
+      python3 -I experiment/launcher/test/run.py --upy ${ports.shell}/bin/micropython \
+        --src "$src" --fakes "$fakes" --harness experiment/volumes/test \
+        --fixture icons --mutants icons_mutants --log logs --jobs "$NIX_BUILD_CORES" > icons-log 2>&1 || status=$?
+      cat icons-log
+      cat icons-log >> test-log
+      [ "$status" -eq 0 ]
+      grep -qx "ok   fixture icons" icons-log
+      grep -Eqx 'mutants: ([1-9][0-9]*) passed of \1' icons-log
+      grep -qx "icons host tests: ok" icons-log
+      runHook postBuild
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp -R test-log logs "$out/"
+    '';
+  };
+
   check =
     pkgs.runCommand "check-tufty2350-u01-launcher"
       {
@@ -222,7 +302,7 @@ let
       '';
 in
 {
-  inherit image hostTests check;
+  inherit image hostTests iconTests check;
   # The fixtures' unix port, for the candidate's.
   port = ports.shell;
 }

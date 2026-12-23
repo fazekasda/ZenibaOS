@@ -33,9 +33,9 @@ pins each value in `CTF_PINS`. A different value fails the check.
 
 | Figure | `tufty2350-ctf` | `tufty2350-netnative` | Difference |
 | --- | --- | --- | --- |
-| Firmware use | 1,609,376 B | 1,760,220 B | -150,844 B |
-| Free in the 2 MiB partition | 487,776 B | 336,932 B | +150,844 B |
-| Distance to the 327,680 B reserve | +160,096 B | +9,252 B | +150,844 B |
+| Firmware use | 1,609,376 B | 1,765,384 B | -156,008 B |
+| Free in the 2 MiB partition | 487,776 B | 331,768 B | +156,008 B |
+| Distance to the 327,680 B reserve | +160,096 B | +4,088 B | +156,008 B |
 | Static SRAM | 338,320 B | 290,752 B | +47,568 B |
 | SRAM GC heap range (linker symbols) | 173,676 B | 221,244 B | -47,568 B |
 | HTTP server static SRAM | 43,888 B | 0 | +43,888 B |

@@ -33,7 +33,7 @@ Limits, read from `experiment/packages/zeniba_packages.py` on `main` at `5e7ad45
 | Label | 32 bytes |
 | Service name | 16 characters |
 
-Tufty 2350 matches exactly the layout `{"width": 160, "height": 120, "format": "rgb565"}`. For naming rules, case and how the launcher discovers packages, see [app packages and assets](packages.md).
+Tufty 2350 matches exactly the layout `{"width": 160, "height": 120, "format": "rgb565"}`. For naming rules, case and how the launcher discovers packages, see [app packages and assets](packages.md). A folder may also carry an optional launcher icon, `assets/icon.bin`; [launcher icons](launcher-icons.md) says how to make one from a PNG.
 
 ## Callbacks
 
