@@ -36,6 +36,7 @@ CONTACTS = [
     ("Discord", "https://discord.gg/AbC"),
     ("Telegram", "https://t.me/pixel"),
     ("Matrix", "https://matrix.to/#/@pixel:example.org"),
+    ("Instagram", "https://www.instagram.com/pixel_40.c3/"),
 ]
 
 
@@ -69,7 +70,7 @@ class Game:
 class Badge:
     """The app on a virtual clock, with the firmware calls it makes."""
 
-    def __init__(self, contacts=6, topics=("ONE", "TWO"), motion=True, raw=None, now=WRAP - 5000, **options):
+    def __init__(self, contacts=7, topics=("ONE", "TWO"), motion=True, raw=None, now=WRAP - 5000, **options):
         self.now = now
         self.timers = {}
         self.next = 1
@@ -165,9 +166,10 @@ class Badge:
         return 0
 
     # cart and cqr
-    def card(self, board, name, topic, frame):
+    def card(self, board, name, topic, frame, key):
         board.fill(0, 0, 160, 120, 0)
         self.ops.append(("card", name, topic, frame))
+        self.key = key
 
     def quiet(self, board, name):
         self.ops.append(("quiet", name))
@@ -277,14 +279,33 @@ class Contact(unittest.TestCase):
         code = [("code", p) for _, p in CONTACTS]
         b = Badge()
         self.assertEqual(self.codes(b, UP), [code[0]])
-        self.assertIn("1/6", b.shown)
+        self.assertIn("1/7", b.shown)
         b.press(A)
-        self.assertEqual(self.codes(b, DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, UP),
-                         [code[1], code[2], code[3], code[4], code[5], code[0], code[5]])
+        self.assertEqual(self.codes(b, DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, UP),
+                         code[1:] + [code[0], code[-1]])
         for back in (A, B):
             b.press(back)
             self.assertEqual(b.screen(), ("card", "ONE"))
             b.press(UP)
+
+    def test_example_contacts_are_opt_in(self):
+        with open(os.path.join(APP_DIR, "../../docs/40c3-badge.example.json"), "rb") as f:
+            config = json.load(f)
+        for key in (UP, DOWN):
+            b = Badge(raw=json.dumps(config).encode())
+            card = b.screen()
+            b.press(key)
+            self.assertEqual(b.screen(), ("card", "ENABLE A VALID CONTACT IN SETTINGS.JSON"))
+            self.assertEqual(b.key, "A BACK")
+            b.press(A)
+            self.assertEqual((b.screen(), b.key), (card, "A TOPIC"))
+            b.press(key)
+            b.press(B)  # leaving the card drops the hint
+            b.press(A)
+            self.assertEqual(b.screen(), card)
+        config["contacts"][0]["enabled"] = True
+        b = Badge(raw=json.dumps(config).encode())
+        self.assertEqual(self.codes(b, UP, DOWN), [("code", config["contacts"][0]["payload"])] * 2)
 
     def test_none_one_and_two(self):
         b = Badge(contacts=0)
@@ -299,7 +320,8 @@ class Contact(unittest.TestCase):
     def test_labels(self):
         b = Badge()
         for service, label in (("Email", ["EMAIL"]), ("GitHub", ["GITHUB"]), ("Signal", ["SIGNAL"]),
-                               ("Discord", ["DIS-", "CORD"]), ("Telegram", ["TELE-", "GRAM"]), ("Matrix", ["MATRIX"])):
+                               ("Discord", ["DIS-", "CORD"]), ("Telegram", ["TELE-", "GRAM"]), ("Matrix", ["MATRIX"]),
+                               ("Instagram", ["INSTA-", "GRAM"])):
             b.press(UP if service == "Email" else DOWN)
             self.assertEqual(b.shown[1:1 + len(label)], label)
             self.assertIn("A BACK", b.shown)
@@ -668,7 +690,7 @@ class Setup(unittest.TestCase):
             self.assertEqual((b.shown, b.timers), (shown, {}))
 
     def test_a_new_launch_reads_the_file_again(self):
-        self.assertEqual(Badge(contacts=6).main.APP.cfg.name, "PIXEL")
+        self.assertEqual(Badge(contacts=7).main.APP.cfg.name, "PIXEL")
         self.assertIsNone(Badge(raw=b"").main.APP.cfg)
         b = Badge(raw=b'{"name": "OTHER"}')
         self.assertEqual(b.shown, [("card", "OTHER", None, 0)])
