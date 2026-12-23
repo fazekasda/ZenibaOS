@@ -87,7 +87,7 @@ REFUSED = {
 }
 # What to do about a row of "ready" that is not fine.
 ADVICE = {
-    "Settings": "Correct settings.json over USB, then eject the drive.",
+    "Settings": "Correct it over USB.",
     "Changes": "Save or undo them in Settings.",
     "Scores": "Take the next season in Settings, or reset this one.",
     "Mode": "Choose another mode in Settings.",
@@ -129,7 +129,7 @@ def next_season(name):
     i = len(name)
     while i and name[i - 1] in "0123456789":
         i -= 1
-    number = str(int(name[i:]) + 1) if i < len(name) else "2" if name[-1] == "-" else "-2"
+    number = str(int(name[i:]) + 1)[-SEASON_MAX:] if i < len(name) else "2" if name[-1] == "-" else "-2"
     return name[:min(i, SEASON_MAX - len(number))] + number
 
 
@@ -369,6 +369,8 @@ class App:
         """The answer to hello."""
         old, self.info = self.info, v
         state = v["state"]
+        if state not in ("off", "on", "invalid"):
+            self.due = after(2 * TICK_MS)  # it passes in a moment
         if old is not None and old["state"] != state and self.kind != "stop":
             self.show(HOME)
         if old is None or old["state"] != state or old["why"] != v["why"]:
@@ -391,6 +393,7 @@ class App:
     def done(self, verb, v):
         """The worker did what the wearer asked for."""
         if verb == "start":
+            self.info["state"] = v["state"]
             if self.info["mode"] == "hotspot":
                 self.show(JOIN)
             else:
@@ -546,7 +549,7 @@ class App:
                         text = v["why"]
                     out.append(("", name, "NO", KEY, text + ". " + ADVICE.get(name, "")))
             if state == "off":
-                out.append(("settings", "Settings", "", SOFT, "Mode, season, points and players."))
+                out.append(("settings", "Change settings", "", SOFT, "Mode, season, points and players."))
                 out.append(("start", "Start game", v["mode"], SOFT, "Nothing starts by itself."))
                 out.append(("reset", "Reset season", "", SOFT, "Deletes the scores of this season, after a question."))
             for name, ok, text in rows:
@@ -574,6 +577,8 @@ class App:
         game. Settings and the questions about a start and a reset are left
         when a game starts."""
         s = self.screen
+        if self.doing and self.verb == "start":
+            return True  # the hotspot may be up before the answer comes
         return s in (HOME, SCORES, JOIN) or s == ASK and self.kind == "end"
 
     def key(self, mask):
@@ -815,7 +820,7 @@ class App:
                 b.text(2, 15, "Wi-Fi name", 1, SOFT)
                 lines(25, d["ssid"], KEY, 2)
                 b.text(2, 45, "Channel %d" % d["channel"], 1, TEXT)
-                lines(58, "Phones near you can see it. It has no internet. Follow the rules of the venue. "
+                lines(56, "Phones near you can see it. It has no internet. Follow the rules of the venue. "
                       "Stop CTF turns it off at once.", SOFT, 6)
                 keys(("UP", "START"), ("C", "BACK"))
             else:
