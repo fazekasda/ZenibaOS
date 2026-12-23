@@ -250,8 +250,14 @@ renewing the timer. The access point would stay on. So the image has its own han
 With the guard armed it sets the stack limit to 0 and the stack pointer to a small stack
 of its own, since the fault may be a bad stack pointer, and goes on as the timer does.
 Without, it stays a `bkpt`, as before. No other fault handler is enabled, so bus,
-memory and usage faults end up here too, an overrun stack included.
+memory and usage faults end up here too.
 
+- The image sets no stack limit, so a stack that overruns does not fault by itself.
+  It writes into the memory below, and the access point can stay on.
+  [CTF21](ctf-interfaces.md#tasks) adds the limit.
+- The guard is armed late in a start, before the network can be on the air. If core 1
+  faults earlier in the start, core 0 can finish it with a dead worker. Sleep, USB disk
+  mode or switching the badge off then ends the access point.
 - On the way out the pin is driven low first, then the watchdog is set to restart the
   badge after 20 ms.
 - After a fault the other core may still run for those 20 ms. The handler drives the pin

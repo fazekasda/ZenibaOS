@@ -67,8 +67,9 @@ static void __attribute__((used)) __not_in_flash_func(guard_expired)(void) {
 // The hard fault of both cores, which share the vector table in SRAM, in place of the
 // SDK's, which is a bkpt. It runs at priority -1, above the guard's interrupt, so a
 // fault would otherwise leave the access point on for good. No other fault handler is
-// enabled, so every fault ends up here, a stack that overran included. With the guard
-// armed it does what the interrupt does. Without, it stays a bkpt.
+// enabled, so bus, memory and usage faults end up here too. The image sets no stack
+// limit, so a stack that overruns does not fault by itself (CTF21). With the guard
+// armed the handler does what the interrupt does. Without, it stays a bkpt.
 //
 // The stack pointer may be what was wrong, so nothing uses the stack before it points
 // somewhere good. The stack limit goes first, so that setting the pointer is allowed.

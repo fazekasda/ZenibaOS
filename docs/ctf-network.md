@@ -15,7 +15,7 @@ Nothing here was measured on a badge.
 - **Flash: it fits.** The image leaves 466,472 bytes free, 138,792 more than the
   reserve of 327,680 bytes (320 KiB). As CTF11 delivered it, without the access
   point, it was 55,140 bytes short. With the CTF store and the mailbox, about
-  116,200 bytes above the reserve are expected to remain. See
+  116,100 bytes above the reserve are expected to remain. See
   [ctf-flash.md](ctf-flash.md#result).
 - **SRAM: 146,972 bytes are not taken by static data,** 74,272 fewer than in the
   networking candidate. The linker calls this range the GC heap. On a badge with
