@@ -85,14 +85,14 @@ pkgs.stdenv.mkDerivation {
     python3 -I experiment/launcher/test/run.py --upy ${port}/bin/micropython \
       --src "$src" --fakes "$fakes" --harness experiment/volumes/test \
       --fixture tests/citizen/test_ctf.py --mutants tests/citizen/test_ctf_mutants.py \
-      --log logs --jobs "$NIX_BUILD_CORES" > full-log 2>&1 || { grep -v "^frame: \|^code: " full-log; exit 1; }
+      --log logs/test_ctf --jobs "$NIX_BUILD_CORES" > full-log 2>&1 || { grep -v "^frame: \|^code: " full-log; exit 1; }
     # The frames are data for the next step and not for the report.
     grep -v "^frame: \|^code: " full-log | tee test-log
     grep -qx "test_ctf host tests: ok" test-log
-    python3 tests/citizen/ctf_frames.py logs/test_ctf.log | tee frames-log
+    python3 tests/citizen/ctf_frames.py logs/test_ctf/test_ctf.log | tee frames-log
     grep -qx "citizen ctf frames: ok" frames-log
     cat frames-log >> test-log
-    sed -i "/^frame: /d; /^code: /d" logs/*
+    sed -i "/^frame: /d; /^code: /d" logs/test_ctf/*
     # CI stores this output as one report of at most 2 MiB (ci/results.sh).
     python3 -I experiment/launcher/test/report_size.py $((1024 * 1024)) test-log logs/* | tee -a test-log
     runHook postBuild
