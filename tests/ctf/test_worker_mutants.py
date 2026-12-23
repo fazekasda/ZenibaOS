@@ -55,7 +55,7 @@ MUTANTS = tuple([m + (WORKER,) for m in (
     ("a start that cannot read leaves the row", [("self.scores, self.why = False, \"cannot read the scores\"", "self.why = \"cannot read the scores\"")], "start finds the damage"),
     ("a start that cannot read changes no rev", [("\"cannot read the scores\"\n                self.rev += 1\n", "\"cannot read the scores\"\n")], "start finds the damage"),
     ("a start with other rules leaves the row", [("            self.scores, self.why = False, \"\"\n", "            self.why = \"\"\n")], "also says so in ready"),
-    ("a start changes no rev", [("        self.limits = True\n        self.rev += 1\n        return out\n\n    def awarded", "        self.limits = True\n        return out\n\n    def awarded")],
+    ("a start changes no rev", [("        self.limits = True\n        self.rev += 1\n        self.finish(job, out)\n\n    def awarded", "        self.limits = True\n        self.finish(job, out)\n\n    def awarded")],
      "a start changes rev"),
     ("the old scores are shown while they are read again", [("self.settings = self.draft = self.scores = None\n        self.rev", "self.settings = self.draft = None\n        self.rev")],
      "ready does not show the old scores"),

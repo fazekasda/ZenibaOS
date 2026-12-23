@@ -478,8 +478,13 @@ def full_season():
         "version": 1, "season": "hamburg-1", "mode": "phone", "site": "https://ctf.example.org/", "ssid": "ParcelDesk-7",
         "channel": 1, "maxPlayers": 2, "inbox": {"acceptMessages": True, "capacity": 50},
         "challenges": [{"id": id, "points": 10} for id in schema.CHALLENGES]})
-    assert worker.W.begin(season) == {"state": "on"}
-    del season
+    job = worker.Job("start")  # as after the season was read
+    job.value = season
+    worker.W.jobs.append(job)
+    worker.W.job = job
+    worker.W.begin(job)
+    assert worker.W.state == "on" and not worker.W.jobs
+    del season, job
     for nick in ("Ada", "Bob"):
         sid = worker.W.answer(1, ["join", nick])["sid"]
         for id in rounds.PHONE:

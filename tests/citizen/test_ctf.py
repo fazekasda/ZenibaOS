@@ -1326,7 +1326,11 @@ def game(sh, *names):
     """The game without Controls, which would take Citizen's place."""
     w = worker()
     check1(w.state == "off", "no game yet (%s %s)" % (w.state, w.why))
-    w.begin(cs().season("hamburg-1"))
+    job = z.modules(WK)["worker"].Job("start")  # as after the season was read
+    job.value = cs().season("hamburg-1")
+    w.jobs.append(job)
+    w.job = job
+    w.begin(job)
     for name in names or ("Ada",):
         direct("join", name)
 
