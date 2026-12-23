@@ -28,10 +28,13 @@ pkgs.stdenvNoCC.mkDerivation {
       ../../apps/ctf/cqr.py
       ../../apps/ctf/game.py
       ../../apps/ctf/main.py
+      ../../apps/ctf/ranges.py
+      ../../apps/ctf/relay.py
       ../../apps/ctf/rounds.py
       ../../apps/ctf/settings.py
       ../../apps/ctf/web.py
       ../../apps/ctf/worker.py
+      ../../apps/ctf/zones.py
       ../../apps/ctf/www/badge.html
       ../../apps/ctf/www/badge.js
       ../../apps/ctf/www/index.html

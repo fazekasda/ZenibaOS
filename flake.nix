@@ -381,6 +381,12 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # Task CTF17. The rules of the CTF's live rounds on both Pythons,
+          # with reference solvers and planted defects.
+          ctf-live-rules-tests = import ./tests/ctf/live-rules.nix {
+            inherit pkgs;
+            inherit (launcher) port;
+          };
           # Task CTF02. The CTF's settings schema on both Pythons, with
           # planted defects.
           ctf-settings-tests = import ./tests/ctf/settings.nix {
