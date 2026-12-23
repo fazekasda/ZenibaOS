@@ -117,7 +117,7 @@ fi
 
 # Mutant (K08): a silent radio is reported but not powered off.
 prepare "$work/nopower" "$root/firmware/runtime/zeniba_net_service.c"
-sed -i 's|^    zn_station_power_off(&S\.st);$|    (void)0;|' "$work/nopower/runtime/zeniba_net_service.c"
+sed -i 's|^        zn_station_power_off(&S\.st);$|        (void)0;|'"$work/nopower/runtime/zeniba_net_service.c"
 if cmp -s "$work/normal/runtime/zeniba_net_service.c" "$work/nopower/runtime/zeniba_net_service.c"; then
   echo "FAIL mutant did not apply"
   status=1
