@@ -32,7 +32,6 @@ TRIES = 5  # of each step of the start
 UP_TRIES = 10  # looks at a network that is starting
 
 ITEMS = 5  # requests at once, as many as the server has places
-BATCH = 8  # records that znet.events() gives at most
 BODY_MAX = 256
 # A message: the page sends at most 849 bytes (docs/ctf-web.md).
 MESSAGE_MAX = 1024
@@ -136,9 +135,6 @@ class Web:
         self.stored = False  # the store failed and not the radio
         self.files = {}
         self.items = []
-        # Refused requests that there was no memory to close. Made now, as
-        # there may be none when one is put here.
-        self.shut = [None] * BATCH
         self.timer = False
         self.tokens = [None, None]  # of the sessions in sids
         self.sids = [0, 0]
@@ -238,8 +234,6 @@ class Web:
 
     def down(self):
         self.items.clear()
-        for i in range(BATCH):  # the server closes them
-            self.shut[i] = None
         self.tokens[0] = self.tokens[1] = None
         if self.server is not None and not self.server.closed:
             self.server.close()
@@ -305,19 +299,15 @@ class Web:
             return False
         jobs = len(self.w.jobs)
         soon = link = False
-        for i in range(BATCH):
-            req = self.shut[i]
-            if req is not None:
-                self.shut[i] = None
-                soon = not self.close(req) or soon
         # If events() raises, the firmware has put its records back and calls
         # again (znet_events() in modznet.c). Once it has returned, a request
-        # is only here: nothing in this loop may end it early.
+        # is only here, so a lack of memory must not end this loop: admit() and
+        # close() take it.
         for e in znet.events(self.watch):
             if e.kind != znet.REQUEST:
                 link = True
             elif e.source is not self.server or not self.admit(e.value):
-                soon = not self.close(e.value) or soon
+                self.close(e.value)
         for item in self.items[:]:
             end = self.advance(item)
             soon = soon or end is None or item.stage == WRITE and not end
@@ -360,19 +350,15 @@ class Web:
         return False
 
     def close(self, req):
-        """Closes a request that gets no Item. False if that has to be done
-        again."""
+        """Closes a request that gets no Item."""
         try:
             req.close()
         except Exception as e:  # noqa: BLE001
-            if no_memory(e):
-                # A dropped request is closed by its finaliser, later.
-                if None in self.shut:
-                    self.shut[self.shut.index(None)] = req
-                return False
-            if not isinstance(e, OSError):  # an OSError: the client has gone
+            # In the firmware close() allocates nothing and raises only the
+            # OSError of a request that is gone. So no memory here says the
+            # same: there was none for that error.
+            if not isinstance(e, OSError) and not no_memory(e):
                 raise
-        return True
 
     def advance(self, item):
         """step(), and what its errors mean. True once the request can be

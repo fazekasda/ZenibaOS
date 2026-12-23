@@ -708,7 +708,7 @@ def case_intake_memory():
     sh = up()
     begin(sh)
     web, mod, net = worker().W.web, worker().web, N[0]
-    real_item, real_close = mod.Item, fake_znet.Request.close
+    real_item = mod.Item
     for failing in ((1,), (2,), (1, 2, 3, 4, 5)):
         made = [0]
 
@@ -729,25 +729,6 @@ def case_intake_memory():
     settled(sh, qs, "no memory to append")
     check(len([c for c in qs if c.whole]) == 2 and web.items.left == 0, "and the others are answered")
     web.items = []
-
-    # Nor to close: it is done later, when memory is there again.
-    short = [3]
-
-    def close(req):
-        if short[0]:
-            short[0] -= 1
-            raise MemoryError()
-        real_close(req)
-
-    fake_znet.Request.close = close
-    def none(req):
-        raise MemoryError()
-
-    mod.Item = none
-    qs = several(sh, 3)
-    settled(sh, qs, "no memory to close")
-    mod.Item, fake_znet.Request.close = real_item, real_close
-    check(short[0] == 0 and not [c for c in qs if c.whole], "closed at last")
 
     # A look at the link that fails for lack of memory loses no request.
     real_info, left = net.info, [1]

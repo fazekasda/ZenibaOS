@@ -87,7 +87,7 @@ The start and the stop of the network are jobs like those of the store. A step t
 | What | Figure |
 | --- | --- |
 | `worker.py` | 29,964 bytes, limit 65,536 |
-| `web.py` | 21,076 bytes, limit 65,536 |
+| `web.py` | 20,516 bytes, limit 65,536 |
 | Largest reply | 288 bytes as sent today (`get`), 321 with every string at its limit (`picks`), limit 512 |
 | Loaded modules of the package | About 55,000 bytes |
 | A full season of 64 players, two sessions and all their rounds | 42,848 bytes |
