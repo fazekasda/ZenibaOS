@@ -70,6 +70,9 @@ class MailSh(Sh):
             if name == event:
                 fn(*args)
 
+    def home(self, gen):
+        """attach() wraps it. These fixtures hold the app by its phase."""
+
     def add_screen(self, mode, screen):
         self.page = screen
 

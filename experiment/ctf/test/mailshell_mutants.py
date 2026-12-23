@@ -13,7 +13,8 @@ MUTANTS = (
                                        "    cs.hand(sh, cs.WORKER, PACKAGE, NAME, _other, Mailbox)\n"),
                                       ("_hand = [0, 0, None]  #", "_other = [0, 0, None]\n_hand = [0, 0, None]  #")],
      "get no mailbox", Q),
-    ("a held app stays unlocked", [("(not running or _diff", "(_diff")], "HOME locks it while the app is held", Q),
+    # mail_mutants.py removes the check in step(), which hides behind this one.
+    ("HOME does not lock at once", [("    sh.home = home\n", "")], "HOME and A in one poll", Q),
     ("the unlock has no end", [("        if self._t is None or not 0 <= _diff(now, self._t) < OPEN_MS:\n", "        if self._t is None:\n"),
                                (" or _diff(_ticks(), box._t) >= OPEN_MS):", "):")], "then it is locked", Q),
     ("an ended instance stays unlocked until the next step", [("    sh.on(\"notice\", lambda n: expire(sh))\n    sh.on(\"step\", lambda: step(sh))\n    sh.add_screen",

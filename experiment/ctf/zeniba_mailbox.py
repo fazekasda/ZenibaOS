@@ -366,7 +366,7 @@ class Page:
             try:
                 r = _do(attempt, pin)
             except (OSError, MemoryError) as e:
-                return self.failed(sh, "PIN", e)
+                return self.failed(sh, "old PIN", e)
             if r == 0:
                 self.stage = NEW
             else:
@@ -380,7 +380,8 @@ class Page:
         self.close(text, True)
 
     def failed(self, sh, what, e):
-        self.close("Not done (%r)." % (e,))
+        # After an error the change may be on flash or not.
+        self.close("Failed. Try %s." % ("the old and the new PIN" if what == "PIN" else "again"))
         sh.log("citizen inbox: %s: %r" % (what, e))
 
 
@@ -420,7 +421,7 @@ def step(sh):
         return
     running = sh.z.phase(FG) == RUNNING
     if box._t is not None and (not running or _diff(_ticks(), box._t) >= OPEN_MS):
-        box.lock()  # HOME holds the app, and no press resumes it before this
+        box.lock()  # the 60 seconds, and a held app; HOME has locked already
     if gen and running and box._watch is not None:
         try:
             if cs.unread() == box._watch:
@@ -440,3 +441,14 @@ def attach(sh):
     sh.add_screen(MODE, _PAGE)
     zp.SHORT["Citizen inbox"] = "inbox"
     zp.add_page(sh, 70, "Citizen inbox", _open, _detail)
+    real = sh.home
+
+    def home(gen):
+        # Here and not in step(): with HOME and A in one poll the launcher
+        # resumes the app before the next step.
+        box = _hand[2]
+        if box is not None:
+            box.lock()
+        return real(gen)
+
+    sh.home = home

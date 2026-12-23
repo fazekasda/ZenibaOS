@@ -44,6 +44,8 @@ The foreground of the package folder `citizen` gets one object as `zeniba_mailbo
 | `EIO` | A record is damaged or a write failed. Read again. |
 | `MemoryError` | Memory ran out before anything was written. Call again. |
 
+The store accepts every character except control characters, so a note can contain U+2028 or marks that change the writing direction. Citizen (CTF10) must draw messages through `ui.printable()` or an equivalent.
+
 `EV_MAIL` (`0x4231`) carries 0 and not the count. It is posted only while Citizen runs. If it was held or its queue was full, the notice comes later. If the count cannot be read the notice comes too, once, and `unread()` then raises the reason. Citizen should call `watch()` again only with a count that it has read.
 
 Citizen can work with the CTF worker stopped and the network off.
@@ -52,7 +54,7 @@ Citizen can work with the CTF worker stopped and the network off.
 
 `unlock()` opens the inbox for its own instance. The 60 seconds start again with each `list`, `read`, `mark` and `delete`. `unread()`, `has_pin()` and `watch()` do not count, because the envelope calls them while nobody reads. A failed `unlock()` also ends an open one.
 
-After every pass of the shell loop a hook looks at the foreground. It locks the inbox when the instance is held, stopping or gone, or when the time is up. HOME holds the app, and only a later press can resume it, so the hook always runs in between. The resumed app gets `EACCES` on its first event. A second hook locks the object at every end of an instance, also inside a launch. Sleep and USB disk mode stop the instance first.
+HOME locks the inbox where the shell handles it, before the launcher opens. If HOME and A arrive together, the launcher resumes Citizen in the same pass of the shell loop, and the inbox is locked by then. The resumed app gets `EACCES` on its first event. After every pass a hook looks at the foreground too. It locks the inbox when the instance is held, stopping or gone, or when the time is up. HOME is the only way in which the shell holds an app, so no other press holds and resumes Citizen between two passes. A second hook locks the object at every end of an instance, also inside a launch. Sleep and USB disk mode stop the instance first.
 
 This stops visitors who press buttons. It is no barrier against a hostile app, like the rest of V1.
 
@@ -63,6 +65,7 @@ The Settings page **Citizen inbox** (row 70, only in this image) sets, changes a
 - A new PIN is entered twice.
 - A change asks for the old PIN first. That attempt counts like one in Citizen, and both share the lockout.
 - A reset is for a forgotten PIN. It deletes the PIN and every message after a confirmation, in one commit. It also repairs a damaged index.
+- After an error the page cannot tell whether the change is on flash. When a new PIN was being saved it says `Failed. Try the old and the new PIN.`
 - The page forgets what was entered when it closes and after 60 seconds without a press.
 
 The badge writes the count of attempts to flash before it tells the result, for the right PIN too, and clears it in a second commit after the right one. The fifth wrong PIN in a row starts 5 minutes in which every attempt returns the milliseconds left. After them the count starts again.
@@ -77,7 +80,7 @@ The PIN keeps a visitor who holds the badge from reading mail with the buttons. 
 - The badge stores a random salt and a SHA-256 hash of salt and PIN. There are only 87,296 possible PINs, so whoever has the hash finds the PIN at once. Do not use a PIN that matters elsewhere.
 - Deleted text can stay on the flash chip until littlefs uses its block again.
 - Until a PIN is set, anyone who holds the badge can set one. The wearer should set it before accepting messages.
-- Anyone who holds the badge can reset the PIN and delete the mail, but not read it.
+- Anyone who holds the badge can reset the PIN and delete the mail, but not read it. Whoever sets a PIN after a reset can read the messages that arrive later.
 
 No log line, event, IPC message, score record or file on the USB volume contains text, contact, PIN or hash. A failed request is logged with its name and error number only.
 

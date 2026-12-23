@@ -192,6 +192,12 @@ press(sh, A)
 run(sh, 50)
 check(box() is b and out(FG) == [(0x4202, 0, EACCES)], "and the resumed app finds it locked on its first event (%r)" % (out(FG),))
 check(b.unlock("UDAB") == 0, "open again")
+del out(FG)[:]
+press(sh, HOME | A)
+run(sh, 50)
+check(sh.mode == "app" and box() is b and b._t is None and out(FG) == [(0x4202, 0, EACCES)],
+      "HOME and A in one poll hold and resume it in one step, and it is locked (%r)" % (out(FG),))
+check(b.unlock("UDAB") == 0, "and open again")
 g = z.occupant(FG)
 full = 0
 while z.post(FG, g, 0x4207, full) == 0 and full < 200:
@@ -333,6 +339,19 @@ check(page(sh) == (0, "PIN saved."), "a ninth press is not taken")
 stars = [s for f in shellkit.shell_frames(t0) for s in f if "*" in s]
 check("*" * 8 in stars and not any(set(s) <= set("UDAB") and len(s) > 1 for f in shellkit.shell_frames(t0) for s in f),
       "the screen shows a star for each press and no PIN")
+real = mb.set_pin
+
+
+def refused(pin):
+    raise OSError(5)
+
+
+mb.set_pin = refused
+press(sh, A)
+for pin in ("UUUUDDDD", "AAAA", "AAAA"):
+    enter(sh, pin)
+mb.set_pin = real
+check(page(sh) == (0, "Failed. Try the old and the new PIN."), "a failed change may have been stored, and the page says so (%r)" % (page(sh),))
 press(sh, HOME)
 check(sh.mode == "launcher", "HOME leaves")
 open_app(sh, "Citizen")
