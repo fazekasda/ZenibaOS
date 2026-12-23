@@ -7,7 +7,7 @@ The [Citizen app](citizen-app.md) is where players see the [Model Citizens CTF](
 | Offline | Two players take turns on the badge: nicknames, rounds, leaderboard |
 | Hotspot | The leaderboard and the invitation. Players join and play in the browsers of their phones. The key of the badge's Wi-Fi is in CTF Controls and not here. |
 
-The worker cannot start a hotspot game yet. In a phone game, which the settings still allow, Citizen is the same as offline plus the invitation. It shows no address of a round and takes no code from a phone.
+In a phone game, which the settings still allow, Citizen is the same as offline plus the invitation. It shows no address of a round and takes no code from a phone.
 
 Nothing here has run on a badge. [What still needs a badge](#what-still-needs-a-badge) lists the open checks.
 
@@ -96,7 +96,7 @@ One case remains, as for every client in V1: a reply is decoded before the app i
 nix build -L .#checks.x86_64-linux.citizen-ctf-tests
 ```
 
-[`test_ctf.py`](../tests/citizen/test_ctf.py) runs Citizen under the real shell with the real worker and store on the fake flash. Two players solve every round with buttons. A small service that follows the [contract](ctf-interfaces.md#the-service-ctf) stands in for the worker of a hotspot game. Each presented frame must fit the panel. [`ctf_frames.py`](../tests/citizen/ctf_frames.py) reads every QR code with ZXing-C++ and ZBar. `--pictures DIR` writes the fullest frame of each kind of screen as a PNG:
+[`test_ctf.py`](../tests/citizen/test_ctf.py) runs Citizen under the real shell with the real worker and store on the fake flash. Two players solve every round with buttons. One hotspot game runs the real worker on [`fake_znet.py`](../tests/ctf/fake_znet.py). For the other hotspot cases a small service that follows the [contract](ctf-interfaces.md#the-service-ctf) stands in for the worker. Each presented frame must fit the panel. [`ctf_frames.py`](../tests/citizen/ctf_frames.py) reads every QR code with ZXing-C++ and ZBar. `--pictures DIR` writes the fullest frame of each kind of screen as a PNG:
 
 ```sh
 python3 tests/citizen/ctf_frames.py <log of test_ctf.py> --pictures <folder outside the repository>

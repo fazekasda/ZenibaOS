@@ -24,32 +24,8 @@ T1, T2, T3 = "1" * 32, "2" * 32, "0123456789abcdef" * 2
 UP = "hotspot"
 ALL = {"sessions": True, "listeners": True, "radio": True}
 
-N = [None]  # the znet of this boot
-
-
-def watched(callback):
-    handle = z._op_open(*(z._bound() + (callback,)))
-    return handle, lambda: z._op_signal(handle)
-
-
-class Loader:
-    """Puts the stand-in where the image has its built-in module."""
-
-    def __init__(self, real):
-        self._real = real
-
-    def __getattr__(self, name):
-        return getattr(self._real, name)
-
-    def new(self, slot, root):
-        self._real.new(slot, root)
-        if slot == WK and N[0]:
-            self._real.modules(slot)["znet"] = N[0]
-
-
-z._zl = Loader(z._zl)
+N = fake_znet.install(z, WK)  # the znet of this boot
 _launch = z._launch
-_run = z.run
 
 
 def launch(slot, gen, app):
@@ -59,21 +35,14 @@ def launch(slot, gen, app):
     return r
 
 
-def steps(ms):
-    if type(N[0]) is fake_znet.Net:
-        N[0].step()
-    return _run(ms)
-
-
 z._launch = launch
-z.run = steps
 
 # ---- helpers ----
 
 
 def up(sh=None, **changes):
     """The shell in hotspot mode, not started yet."""
-    N[0] = fake_znet.Net(watched)
+    N[0] = fake_znet.shell_net(z)
     fields = {"mode": "hotspot", "channel": 9}
     fields.update(changes)
     return boot(json=document(**fields))
@@ -465,7 +434,7 @@ def case_start_fails():
     done(sh)
 
     h.case("images without a hotspot")
-    for net in (None, fake_znet, fake_znet.Net(watched)):
+    for net in (None, fake_znet, fake_znet.shell_net(z)):
         sh = up()
         N[0] = net
         if type(net) is fake_znet.Net:

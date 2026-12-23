@@ -8,9 +8,10 @@
 #   micropython -X heapsize=96M test_ctf.py <src> <fakes> <volumes test dir>
 #
 # The buttons go through the shell. Only a program in the place of CTF Controls
-# starts the game, because only that package gets a ticket. The worker has no
-# hotspot yet, so a small service in its place follows the contract for that
-# mode (docs/ctf-interfaces.md). What a screen says
+# starts the game, because only that package gets a ticket. One case plays the
+# hotspot mode with the real worker on tests/ctf/fake_znet.py. The others have a
+# small service in its place that follows the contract for that mode
+# (docs/ctf-interfaces.md). What a screen says
 # comes from the frames that were presented. Every one of them must fit the
 # panel, and the app may have one timer and one request at a time, may send
 # only what a player may ask, and may only send it to the worker's token.
@@ -32,7 +33,8 @@ def _read(path):
 
 CITIZEN = ("app.json", "cart.py", "circuit.py", "cqr.py", "ctf.py", "escape.py", "jersey10.bin", "main.py", "runner.py",
            "settings.py")
-WORKER = ("app.json", "game.py", "rounds.py", "settings.py", "worker.py")
+WORKER = ("app.json", "game.py", "rounds.py", "settings.py", "web.py", "worker.py")
+WWW = ("badge.html", "badge.js", "page.js", "rounds.js", "style.css")
 
 # Read and imported now, while the host root is still mounted.
 FILES = dict([("apps/citizen/" + n, _read(SRC + "/apps/citizen/" + n)) for n in CITIZEN] +
@@ -45,12 +47,16 @@ sys.path.pop(0)
 for name in ("rounds", "settings"):
     del sys.modules[name]
 
+sys.path.append(__file__.rsplit("/", 1)[0] + "/../ctf" if "/" in __file__ else "../ctf")
+import fake_znet  # noqa: E402
 import shellkit as k  # noqa: E402
 from shellkit import A, B, C, DOWN, FG, HOME, UP, WK, board, check, h, z, zdc  # noqa: E402
 
 import zeniba_ipc as ipc  # noqa: E402
 
 k.EXTRA = k.EXTRA + ("zeniba_procman", "zeniba_ctfstore")
+NET = fake_znet.install(z, WK)
+PAGES = dict([("apps__ctf__www__" + n, _read(SRC + "/apps/ctf/www/" + n)) for n in WWW])
 PHONE = rounds.PHONE
 EIO, ENOSPC, EBUSY = 5, 28, 16
 NAME = "PIXEL"
@@ -174,6 +180,8 @@ def launch(slot, gen, app):
     mods = z.modules(slot)
     if slot == WK and "worker" in mods and hasattr(mods["worker"], "W"):
         mods["worker"]._ticks = z._ticks_ms
+        if hasattr(mods["worker"], "web"):  # the stand-in has no server
+            mods["worker"].web._ticks = z._ticks_ms
         mods["worker"].rand = rand
     if slot == FG and "main" in mods and hasattr(mods["main"], "APP"):
         mods["main"].time = Clock()
@@ -476,6 +484,7 @@ def done(sh):
     del faults[:], PANEL.bad[:]
     PANEL.crowded = 0
     h.down()
+    NET[0] = None
 
 
 def part(name):
@@ -1403,6 +1412,22 @@ def case_hotspot():
     see("it says why", "NO INVITATION", "PLAY ON THIS BADGE")
     tap(sh, A)
     on_menu("back", "Ada")
+    done(sh)
+
+    h.case("a hotspot game with the real worker")
+    NET[0] = fake_znet.shell_net(z)
+    sh = boot(json=document(mode="hotspot"), start=False, citizen=False, **PAGES)
+    controls(sh, ["start"])
+    wait(sh, 1500)
+    check(NET[0].mode == NET[0].MODE_HOTSPOT and worker().state == "on", "the network is up")
+    open_app(sh, "Model Citizens")
+    enter(sh)
+    choose(sh, "INVITATION")
+    shows_code("the invitation", BADGE)
+    NET[0].gone()
+    wait(sh, 7000)
+    see("without the network", "NO INVITATION")
+    check(not link(), "there is no code")
     done(sh)
 
     h.case("a hotspot game")

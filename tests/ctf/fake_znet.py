@@ -18,6 +18,40 @@ ONE_SHOT = 1024
 BODY = 2048
 
 
+def install(z, slot):
+    """Puts a Net where the image has its built-in module, for the instance in
+    a slot of the shell fixtures. Returns a list: its one item is the Net of the
+    next boot, or None. The Net makes a step whenever the shell runs."""
+    now = [None]
+    real_loader, real_run = z._zl, z.run
+
+    class Loader:
+        def __getattr__(self, name):
+            return getattr(real_loader, name)
+
+        def new(self, s, root):
+            real_loader.new(s, root)
+            if s == slot and now[0]:
+                real_loader.modules(s)["znet"] = now[0]
+
+    def run(ms):
+        if type(now[0]) is Net:
+            now[0].step()
+        return real_run(ms)
+
+    z._zl, z.run = Loader(), run
+    return now
+
+
+def shell_net(z):
+    """A Net whose callbacks run in the instance that watches it."""
+    def watched(callback):
+        handle = z._op_open(*(z._bound() + (callback,)))
+        return handle, lambda: z._op_signal(handle)
+
+    return Net(watched)
+
+
 class Record:
     def __init__(self, source, kind, value, error=0):
         self.source, self.kind, self.value, self.error = source, kind, value, error

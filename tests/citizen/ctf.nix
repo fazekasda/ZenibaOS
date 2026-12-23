@@ -15,6 +15,7 @@ pkgs.stdenv.mkDerivation {
       ./ctf_frames.py
       ./test_ctf.py
       ./test_ctf_mutants.py
+      ../ctf/fake_znet.py
       ../../apps/citizen/app.json
       ../../apps/citizen/cart.py
       ../../apps/citizen/circuit.py
@@ -29,7 +30,9 @@ pkgs.stdenv.mkDerivation {
       ../../apps/ctf/game.py
       ../../apps/ctf/rounds.py
       ../../apps/ctf/settings.py
+      ../../apps/ctf/web.py
       ../../apps/ctf/worker.py
+      ../../apps/ctf/www
       ../../experiment/board-services/src/clockface.c
       ../../experiment/ctf/zeniba_ctfstore.py
       ../../experiment/launcher/main.py
