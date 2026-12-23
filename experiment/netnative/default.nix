@@ -2377,7 +2377,7 @@ PYDUP
           "$src/firmware/net" ${cyw43Src} ${lwipSrc} "$TMPDIR/station" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 31
+        test "$(grep -c '^ok   ' test-log)" -eq 32
         grep -qx 'station host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log

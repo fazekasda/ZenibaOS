@@ -98,7 +98,7 @@
 #define STA_ACTIVE(cyw) ((((cyw)->itf_state) >> CYW43_ITF_STA) & 1u)
 
 // How often an up link asks the radio for its signal and its BSSID. Each is a
-// command that waits for the radio's answer (up to about 1.5 s when the chip
+// command that waits for the radio's answer (up to about 2 s when the chip
 // is silent) with the lwIP lock held, so an observation, about every 5 ms,
 // does not ask each time. The driver reports no roaming event, so only asking
 // again finds a new BSSID on a link that stays up.
@@ -162,6 +162,7 @@ static int station_leave(zn_station_t *st) {
     memset(st->ssid, 0, sizeof(st->ssid));
     st->up_address = 0;
     st->refused = false;
+    forget_radio_readings(st);
 
     CYW43_THREAD_ENTER;
     bool driver_up = cyw43_poll != NULL;

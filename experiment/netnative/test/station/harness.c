@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "ipconfig.h"
 #include "station.h"
 
 #include "lwip/dhcp.h"
@@ -1101,6 +1102,13 @@ static void case_radio_readings_follow(void) {
     CHECK(pass_later(5).reading == ZN_STATION_UP);
     CHECK(memcmp(snap.bssid, second, 6) == 0);
 
+    /* So does a join without a leave, while the link still reads up. */
+    static const uint8_t other[6] = {0x02, 0x00, 0x00, 0x21, 0x43, 0x65};
+    memcpy(drv.bssid, other, 6);
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == 0);
+    CHECK(pass_later(5).reading == ZN_STATION_UP);
+    CHECK(memcmp(snap.bssid, other, 6) == 0);
+
     /* So does a link that the driver lost and found again. */
     static const uint8_t third[6] = {0x02, 0x00, 0x00, 0x44, 0x55, 0x66};
     memcpy(drv.bssid, third, 6);
@@ -1120,6 +1128,22 @@ static void case_radio_readings_follow(void) {
         CHECK(pass_later(5).reading == ZN_STATION_UP);
     }
     CHECK(memcmp(snap.bssid, fourth, 6) == 0 && drv.bssid_calls == 1);
+
+    /* A leave drops the readings. With a static address the netif stays up
+     * until the driver's link event, so an observation in between must not
+     * carry the old network's BSSID or signal. */
+    zn_ipconfig_t ip = {ZN_IPCONFIG_HAS_ALL, 24, {10, 0, 0, 9}, {10, 0, 0, 1}, {10, 0, 0, 53}};
+    CHECK(zn_ipconfig_static(&st, &ip) == ZN_STATUS_OK);
+    pass_later(5); /* one observation that is down for the changed address */
+    CHECK(pass_later(5).reading == ZN_STATION_UP);
+    CHECK(snap.valid & LINK_READINGS);
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_LEAVE, NULL) == 0);
+    drv.rssi_ret = -CYW43_EIO;
+    drv.bssid_ret = -CYW43_EIO;
+    CHECK(pass_later(5).reading == ZN_STATION_UP);
+    static const uint8_t none[6];
+    CHECK(!(snap.valid & LINK_READINGS));
+    CHECK(snap.rssi == 0 && memcmp(snap.bssid, none, 6) == 0);
     CLEAN();
     pass();
 }

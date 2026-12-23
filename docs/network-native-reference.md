@@ -149,7 +149,8 @@ While the link is up, the service asks the radio for the signal at most once a
 second. It asks for the BSSID when the link comes up and then every 10 s, which
 finds a new access point after roaming. `zeniba_wifi.status()` shows a new
 signal within about a second. A change of signal alone publishes no link event,
-so a `znet` watcher sees none for it.
+so a `znet` watcher sees none for it, and `znet.events()` and `znet.info()` keep
+the RSSI of the last published event.
 
 ## Who may call the service
 

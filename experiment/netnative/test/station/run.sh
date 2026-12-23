@@ -71,6 +71,7 @@ mutants=(
   "radio command rate|sys_now() - st->rssi_ms >= RSSI_PERIOD_MS|1"
   "radio readings follow|st->up_address = 0;\\n    forget_radio_readings(st);|st->up_address = 0;"
   "radio readings follow|if (obs.reading != ZN_STATION_UP) {\\n        forget_radio_readings(st);|if (obs.reading != ZN_STATION_UP) {"
+  "radio readings follow|st->refused = false;\\n    forget_radio_readings(st);|st->refused = false;"
   "channel and bssid|uint32_t channel = cfg->channel == 0 ? CYW43_CHANNEL_NONE : cfg->channel;|uint32_t channel = cfg->channel;"
   "fresh lease after leave|dhcp_start(n);\\n    }\\n    CYW43_THREAD_EXIT;|dhcp_start(n);\\n    }"
   "snapshot keeps the address step|zn_station_observe(&copy, snap)|zn_station_observe(st, snap)"
