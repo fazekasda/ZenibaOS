@@ -373,6 +373,9 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # Task CTF03. The CTF's phone page in a real browser, with planted
+          # defects.
+          ctf-page-tests = import ./tests/ctf/page.nix { inherit pkgs; };
           # Task CTF07. The CTF's worker under the shell with its real modules,
           # and without memory, with planted defects.
           ctf-worker-tests = import ./tests/ctf/worker.nix {
