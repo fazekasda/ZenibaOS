@@ -120,7 +120,7 @@ def on_request(ctx, rid, a):
         KEPT.append((rid, out))
         return
     ipc.reply(rid, out)
-    if op == "stop" and S["exit"]:
+    if op == "stop" and "err" not in out and S["exit"]:
         return z.EXIT
 
 
@@ -753,7 +753,7 @@ def case_stop():
     h.case("a stop that is not verified")
     for name, change, words in (
             ("radio", {"stopped": {"sessions": True, "listeners": True, "radio": False, "why": "the access point is still up now, for sure"}},
-             ("NOT VERIFIED", "the access point is still", "Processes, or switch the badge off")),
+             ("NOT VERIFIED", "the access point is still", "Switch the badge off")),
             ("exit", {"exit": False}, ("STILL RUNS", "Processes, or switch the badge off"))):
         sh = hotspot(**change)
         tap(sh, B, A)
@@ -792,7 +792,7 @@ def case_stop():
     tap(sh, A)
     F.S["die"] = True
     run(sh, 100)
-    check(has("NOT VERIFIED", "ended", "switch the badge off") and not has("To play again"), "a crash verifies nothing (%s)" % text())
+    check(has("NOT VERIFIED", "ended", "Switch the badge off") and not has("To play again"), "a crash verifies nothing (%s)" % text())
     done()
 
 
@@ -1017,8 +1017,7 @@ def case_queue():
     F = worker()
     tap(sh, B)
     check(has("STOP CTF?"), "the question")
-    real, seen = app().drain, []
-    gen = z.occupant(FG)
+    seen, gen = [], z.occupant(FG)
     for _ in range(12):
         seen.append(z.post(FG, gen, 0x4201, A))
     check(-5 in seen, "the queue was full (%r)" % (seen,))
@@ -1089,7 +1088,6 @@ def case_memory():
     tap(sh, B, A)
     run(sh, 100)
     check(has("To play again"), "then Stop works (%s)" % text())
-    short(m, "band", 0)
     done()
 
 

@@ -383,6 +383,12 @@
             inherit (launcher) port;
             inherit (ctf) noBuffer;
           };
+          # Task CTF08. CTF Controls by button presses, with the real worker and
+          # with a fake one for the hotspot, with planted defects.
+          ctf-controls-tests = import ./tests/ctf/controls.nix {
+            inherit pkgs;
+            inherit (launcher) port;
+          };
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
           # Task CTF05. The CTF's settings and score store, and its image.

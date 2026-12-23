@@ -67,6 +67,7 @@ HELD = "HOME came before the answer. This is the state now."
 SHORT = "Memory ran out. Look at the state before you go on."
 START_AGAIN = "Press HOME. In the launcher, press B on CTF Controls, then A."
 BY_HAND = "Not verified. Press HOME and end CTF Controls in Processes, or switch the badge off."
+SWITCH_OFF = "Not verified, and the worker has ended. Switch the badge off to be sure."
 USB = "Changed over USB only, in settings.json."
 CHANGES = "The settings have changes. Save or undo them first."
 DOING = {"start": "Starting. This can take 15 seconds.", "save": "Saving. This can take 15 seconds.",
@@ -561,7 +562,7 @@ class App:
         d = self.data
         fixed = "A changes the points. At least one stays on."
         out = [("mode", "Mode", d["mode"], FOCUS, "hotspot: phones join the badge. offline: only on this badge."),
-               ("season", "Season", "", FOCUS, d["season"] + ". A takes the next one. It starts without scores."),
+               ("season", "Season", d["season"] if len(d["season"]) < 18 else "", FOCUS, d["season"] + ". A takes the next one. It starts without scores."),
                ("players", "Players at once", str(d["players"]), FOCUS, "1 or 2 sessions at a time."),
                ("accept", "Messages", "yes" if d["accept"] else "no", FOCUS, "Visitors can leave a message, in hotspot mode.")]
         for id, points in d["ch"]:
@@ -612,7 +613,7 @@ class App:
         elif s == LOST:
             self.due = _ticks()
         elif s == STOPPED:
-            if self.clean():
+            if self.gone:
                 self.leave()
             else:
                 self.stop()
@@ -890,8 +891,8 @@ class App:
         elif not self.doing and (e is None or self.gone or self.late):
             if e is not None and "why" in e:
                 lines(56, e["why"], KEY, 2)
-            band(BY_HAND, False)
-            keys(("A", "TRY AGAIN"), ("C", "BACK"))
+            band(SWITCH_OFF if self.gone else BY_HAND, False)
+            keys(("A", "OK" if self.gone else "TRY AGAIN"), ("C", "BACK"))
         else:
             keys()
 
