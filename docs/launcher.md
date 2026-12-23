@@ -121,15 +121,15 @@ A guest that spawns an owned worker by app reference gets whatever the reference
 
 ## A stuck app (native network images)
 
-The native network images (`tufty2350-netnative`, `-netnative-full`, `-ctf`) watch HOME from a 50 ms timer interrupt, so it works while the VM never returns to the shell. The timer counts only while HOME is down and one foreground callback has not returned. A responsive app returns between samples, so a long press keeps its present meaning, and C at start-up and double-tap RESET are unchanged.
+The native network images (`tufty2350-netnative`, `-netnative-full`, `-ctf`) watch HOME from a 50 ms timer interrupt, so it works while the VM never returns to the shell. The timer counts only while HOME is down and one callback on core 0 has not returned: a foreground callback, a scheduled one (`machine.Timer`, pin, socket and BLE handlers, `micropython.schedule`) or a finaliser of the app. Each is timed on its own, so a chain of short callbacks never adds up, and a callback scheduled inside a foreground one counts as part of it. System work that runs through the scheduler (USB, the network link, Bluetooth, the stop relay) is not timed and is never interrupted. A responsive app returns between samples, so a long press keeps its present meaning, and C at start-up and double-tap RESET are unchanged.
 
 | HOME held in one callback | What happens |
 | --- | --- |
 | 2 s | A `KeyboardInterrupt` in the app. If it leaves the callback, the app is stopped and the launcher says it did not respond. The HOME press of the hold is dropped. An app can catch it. |
 | 4 s | A [VM abort](https://github.com/micropython/micropython/blob/v1.29.0/py/scheduler.c), then an ordinary soft reset. No Python runs on the way out, so `except` and `finally` cannot stop it, and open files get what any soft reset gives them. The badge boots as usual. |
-| Released after 10 s | A watchdog reboot, for a native call that never returns to the VM. The next boot prints `Rebooted: an app did not respond while HOME was held`. It is not a [panic record](panic-recovery.md). The reboot waits for the release, because HOME is also BOOTSEL. |
+| Released after 10 s | A watchdog reboot, for a native call that never returns to the VM or a scheduled callback that catches the interrupt. The next boot prints `Rebooted: an app did not respond while HOME was held`. It is not a [panic record](panic-recovery.md). The reboot waits for the release (two released samples in a row), because HOME is also BOOTSEL. |
 
-The abort waits while the scheduler is locked. That covers the files lock of core 0, the finalisers and scheduled callbacks. Block device calls (`rp2.Flash`) raise no pending exception and take no abort, so a FatFs or littlefs operation is never cut between two blocks. A scheduled callback that never returns, and code with interrupts off, are reached only by the 10 s reboot or, with interrupts off, by RESET.
+The abort waits while the scheduler is locked. That covers the files lock of core 0, the finalisers and scheduled callbacks. Block device calls (`rp2.Flash`) raise no pending exception and take no abort, so a FatFs or littlefs operation is never cut between two blocks. A scheduled callback runs with the scheduler locked: the 2 s interrupt reaches it, ends that run only (the scheduler prints the exception, and the app is not stopped), and if it catches that, the 4 s abort is held back and only the 10 s reboot ends it. Code with interrupts off and `hard=True` handlers that never return are reached only by RESET. A periodic timer that hangs on every run is interrupted each time and never reaches 10 s: press RESET and hold C.
 
 A saved app that hangs in every boot starts again after the reset. Hold C while the badge starts (or during the soft reset) to open recovery, which starts no saved app.
 
@@ -145,7 +145,7 @@ Use a `tufty2350-netnative` badge with the USB console open. Install throwaway a
 2. A loop inside `try: ... except: pass`: nothing at 2 s, a soft reset at 4 s, then a normal boot.
 3. A loop that writes and closes a file on the public volume: after the reset the volume mounts and the last complete file is intact. Repeat 20 times.
 4. A responsive app, HOME held 30 s: only the usual Home.
-5. A `machine.Timer` callback that never returns: release HOME after 10 s, and the badge reboots without entering BOOTSEL.
+5. `start()` creates a one-shot `machine.Timer` whose callback loops and returns: the callback gets `KeyboardInterrupt` after about 2 s. Repeat with the loop inside `try: ... except: pass` in a `while True`: nothing at 4 s, and releasing HOME after 10 s reboots the badge without entering BOOTSEL.
 6. A worker that loops in `try/except`, then stop it: the offer appears in the launcher, A restarts.
 
 ## For later tasks

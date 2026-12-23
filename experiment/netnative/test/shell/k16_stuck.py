@@ -18,6 +18,7 @@ class Machine:
 
     def soft_reset(self):
         Machine.resets += 1
+        raise SystemExit
 
 
 def boot():
@@ -66,12 +67,28 @@ def case_worker_offer():
     z.stuck_gen = 9
     sh.loop(2)
     check(sh.mode == "stuck_worker", "a later worker is offered")
-    press(sh, A)
-    check(Machine.resets == 1, "A restarts the VM")
+    try:
+        press(sh, A)
+        left = False
+    except SystemExit:
+        left = True
+    check(left and Machine.resets == 1, "A restarts the VM and leaves the shell")
+
+
+def case_offer_from_recovery():
+    h.case("the offer replaces recovery and B goes back to it")
+    sh = boot()
+    press(sh, HOME)
+    sh.open_recovery("test")
+    z.stuck_gen = 11
+    sh.loop(2)
+    check(sh.mode == "stuck_worker", "offered over recovery: %r" % sh.mode)
+    press(sh, B)
+    check(sh.mode == "recovery" and sh.reason == "test", "B returns to recovery: %r" % sh.mode)
 
 
 sys.modules["machine"] = Machine()
-for case in (case_stuck_app, case_other_error, case_worker_offer):
+for case in (case_stuck_app, case_other_error, case_worker_offer, case_offer_from_recovery):
     z.stuck = z.stuck_gen = 0
     case()
 h.finish("k16_stuck")

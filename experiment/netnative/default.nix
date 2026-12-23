@@ -1351,12 +1351,12 @@ CMAKE
       cat test-log
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
-      for c in stuck_and_caught responsive_long_press release native_reboot timer_wrap worker record \
-        abort_loop abort_after_caught_interrupt abort_deferred_while_locked usable_after_abort; do
+      for c in stuck_and_caught responsive_long_press release native_reboot spans timer_wrap worker record \
+        abort_loop abort_after_caught_interrupt abort_deferred_while_locked scheduled_span_balanced usable_after_abort; do
         grep -qx "case $c: ok" test-log
       done
       grep -qx 'vm_abort: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 9
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 13
       test "$(tail -n 1 test-log)" = "stuck app tests: ok"
     '';
     installPhase = ''
@@ -3529,6 +3529,8 @@ PYDUP
         ./patches/n45-shell-native-service.patch
         ./patches/k09-shell-tick.patch
         ./patches/n45-volumes-attach.patch
+        ./patches/k16-shell-stuck.patch
+        ./test/shell/k16_fake.py
         ../netconfig/c/vfs-fat-close-invalidates.patch
         ../launcher/main.py
         ../launcher/zeniba_shell.py
@@ -5276,24 +5278,7 @@ CMAKE
                 _log("detach_volume")
             PY
             # K16: the runtime's two questions, on the stand-in of this check.
-            cat >> "$fakes/_zeniba.py" <<PY
-
-            stuck = stuck_gen = 0
-
-
-            def _board():
-                return _sys.modules["_zeniba_board"]
-
-
-            def take_stuck():
-                global stuck
-                gen, stuck = stuck, 0
-                return gen
-
-
-            def stuck_worker():
-                return stuck_gen
-            PY
+            cat ${./test/shell/k16_fake.py} >> "$fakes/_zeniba.py"
             : > test-log
           ''
           ''

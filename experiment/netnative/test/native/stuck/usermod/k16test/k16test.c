@@ -49,6 +49,25 @@ static mp_obj_t k16_unlock(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(k16_unlock_obj, k16_unlock);
 
+// The hooks of the scheduled span, as zeniba_stuck_rp2.c defines them.
+static int sched_depth, sched_spans;
+void zeniba_sched_begin(void);
+void zeniba_sched_end(void);
+void zeniba_sched_begin(void) {
+    sched_depth++;
+    sched_spans++;
+}
+void zeniba_sched_end(void) {
+    sched_depth--;
+}
+
+// spans() -> (scheduled callbacks entered, those still inside).
+static mp_obj_t k16_spans(void) {
+    mp_obj_t items[2] = {MP_OBJ_NEW_SMALL_INT(sched_spans), MP_OBJ_NEW_SMALL_INT(sched_depth)};
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(k16_spans_obj, k16_spans);
+
 static const mp_rom_map_elem_t k16_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__k16test) },
     { MP_ROM_QSTR(MP_QSTR_guarded), MP_ROM_PTR(&k16_guarded_obj) },
@@ -56,6 +75,7 @@ static const mp_rom_map_elem_t k16_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_interrupt), MP_ROM_PTR(&k16_interrupt_obj) },
     { MP_ROM_QSTR(MP_QSTR_lock), MP_ROM_PTR(&k16_lock_obj) },
     { MP_ROM_QSTR(MP_QSTR_unlock), MP_ROM_PTR(&k16_unlock_obj) },
+    { MP_ROM_QSTR(MP_QSTR_spans), MP_ROM_PTR(&k16_spans_obj) },
 };
 static MP_DEFINE_CONST_DICT(k16_globals, k16_globals_table);
 

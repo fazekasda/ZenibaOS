@@ -10,11 +10,12 @@
 
 // Core 0. Starts the sampling timer once per boot.
 void zsr_start(void);
-// Core 0, around every dispatch of a foreground callback. leave() drops a
-// pending interrupt or abort of the callback that just ended, and returns
-// true if the hold interrupted it.
-void zsr_fg_enter(void);
-bool zsr_fg_leave(void);
+// Core 0, around every span of guest code: a foreground callback, a scheduled
+// callback, a finaliser. They nest. The leave() that ends the outermost span
+// drops a pending interrupt or abort and returns true if the hold interrupted
+// it.
+void zsr_enter(void);
+bool zsr_leave(void);
 // Core 0, at a soft reset.
 void zsr_reset(void);
 

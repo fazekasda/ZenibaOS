@@ -32,12 +32,15 @@ cat "$work/host-log"
 # <case that must fail>@<file>@<sed expression>
 mutants=(
   "responsive_long_press@zeniba_stuck.c@s/if (seq != h->seq) {/if (h->seq == 0) {/"
-  "release@zeniba_stuck.c@s/if (seq == 0 || !home) {/if (seq == 0 || (!home \&\& h->seq == 0)) {/"
+  "release@zeniba_stuck.c@s/if (!home) {/if (!home \&\& h->seq == 0) {/"
   "stuck_and_caught@zeniba_stuck.c@s/h->stage == 1 \&\& held >= ZHS_ABORT_US/h->stage == 9/"
-  "native_reboot@zeniba_stuck.c@s/seq != 0 \&\& seq == h->seq \&\& h->stage == 3/h->stage == 3/"
+  "native_reboot@zeniba_stuck.c@s/seq == h->seq \&\& h->stage == 3/h->stage == 3/"
   "timer_wrap@zeniba_stuck.c@s/if (h->stage == 0 \&\& held >= ZHS_INTERRUPT_US) {/if (h->stage == 0 \&\& now_us >= h->since + ZHS_INTERRUPT_US) {/"
   "worker@zeniba_stuck.c@s/w->offered = true;/w->offered = false;/"
   "worker@zeniba_stuck.c@s/w->tries == 0 ? ZHS_GRACE_US : ZHS_RETRY_US/ZHS_RETRY_US/"
+  "native_reboot@zeniba_stuck.c@s/++h->released < 2/++h->released < 1/"
+  "spans@zeniba_stuck.c@s/if (s->depth++ == 0) {/s->depth++; {/"
+  "spans@zeniba_stuck.c@s/s->count = s->count == UINT32_MAX ? 1 : s->count + 1;/s->count = 1;/"
   "record@zeniba_stuck_rp2.c@s/0x4b160001u/0x7d280001u/"
 )
 for m in "${!mutants[@]}"; do
@@ -64,7 +67,7 @@ mkdir -p "$work/mp/ports/unix/variants/$variant"
 cp -R "$here/../unix-variant/." "$work/mp/ports/unix/variants/$variant/"
 patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$work/mp" < "$root/experiment/netnative/patches/k16-vm-abort-gate.patch"
 build() {
-  make -C "$work/mp/ports/unix" -j"$jobs" VARIANT=$variant USER_C_MODULES="$here/usermod" \
+  make -C "$work/mp/ports/unix" -j"$jobs" VARIANT=$variant USER_C_MODULES="$here/usermod" MICROPY_PY_THREAD=1 \
     CFLAGS_EXTRA=-DMICROPY_ENABLE_VM_ABORT=1 >> "$work/build-log" 2>&1 || { tail -n 30 "$work/build-log"; return 1; }
 }
 exe=$work/mp/ports/unix/build-$variant/micropython
@@ -77,13 +80,25 @@ run_vm "$work/vm-log" || rc=$?
 cat "$work/vm-log"
 [ "$rc" -eq 0 ] || { echo "FAIL vm abort run (exit $rc)"; exit 1; }
 
+cp "$work/mp/py/scheduler.c" "$work/scheduler.c"
+sed -i 's/^        zeniba_sched_end();$//' "$work/mp/py/scheduler.c"
+! grep -q '^        zeniba_sched_end();$' "$work/mp/py/scheduler.c"
+build
+rc=0
+run_vm "$work/span-mutant.log" || rc=$?
+if [ "$rc" -ne 0 ] && grep -q '^FAIL scheduled_span_balanced$' "$work/span-mutant.log"; then
+  echo "ok   mutant $((${#mutants[@]} + 1)) caught by: scheduled_span_balanced"
+else
+  cat "$work/span-mutant.log"; echo "FAIL span mutant (exit $rc)"; status=1
+fi
+cp "$work/scheduler.c" "$work/mp/py/scheduler.c"
 sed -i 's/ \&\& MP_STATE_VM(sched_state) >= 0) {$/) {/' "$work/mp/py/scheduler.c"
 ! grep -q 'sched_state) >= 0) {$' "$work/mp/py/scheduler.c"
 build
 rc=0
 run_vm "$work/vm-mutant.log" || rc=$?
 if [ "$rc" -ne 0 ] && grep -q '^FAIL abort_deferred_while_locked$' "$work/vm-mutant.log"; then
-  echo "ok   mutant $((${#mutants[@]} + 1)) caught by: abort_deferred_while_locked"
+  echo "ok   mutant $((${#mutants[@]} + 2)) caught by: abort_deferred_while_locked"
 else
   cat "$work/vm-mutant.log"; echo "FAIL gate mutant (exit $rc)"; status=1
 fi

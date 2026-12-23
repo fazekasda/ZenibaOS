@@ -72,14 +72,14 @@ static void __attribute__((constructor(103))) stuck_boot_constructor(void) {
 #define HOME_PIN 22
 
 static zhs_hold_t hold;
-static volatile uint32_t fg_seq; // 0 outside a foreground callback
-static uint32_t seq_count;
+static zhs_span_t span;
+static volatile uint32_t running; // the outermost span's number, 0 for none
 static volatile bool interrupted;
 static repeating_timer_t timer;
 
 static bool sample(repeating_timer_t *t) {
     (void)t;
-    switch (zhs_hold(&hold, !gpio_get(HOME_PIN), fg_seq, time_us_32())) {
+    switch (zhs_hold(&hold, !gpio_get(HOME_PIN), running, time_us_32())) {
         case ZHS_INTERRUPT:
             interrupted = true;
             mp_sched_keyboard_interrupt();
@@ -103,17 +103,25 @@ void zsr_start(void) {
     }
 }
 
-void zsr_fg_enter(void) {
-    interrupted = false;
-    seq_count = seq_count == UINT32_MAX ? 1 : seq_count + 1;
-    fg_seq = seq_count;
+void zsr_enter(void) {
+    uint32_t irq = save_and_disable_interrupts();
+    bool outer = span.depth == 0;
+    uint32_t seq = zhs_enter(&span);
+    if (outer) {
+        interrupted = false;
+        running = seq;
+    }
+    restore_interrupts(irq);
 }
 
-bool zsr_fg_leave(void) {
+bool zsr_leave(void) {
     uint32_t irq = save_and_disable_interrupts();
-    fg_seq = 0;
-    bool was = interrupted;
-    interrupted = false;
+    bool was = false;
+    if (zhs_leave(&span)) {
+        running = 0;
+        was = interrupted;
+        interrupted = false;
+    }
     if (was) {
         // Neither may reach the shell, which runs next.
         MP_STATE_VM(vm_abort) = false;
@@ -125,10 +133,24 @@ bool zsr_fg_leave(void) {
     return was;
 }
 
+// The hooks of k16-scheduled-span.patch in py/scheduler.c.
+void zeniba_sched_begin(void);
+void zeniba_sched_end(void);
+void zeniba_sched_begin(void) {
+    zsr_enter();
+}
+void zeniba_sched_end(void) {
+    (void)zsr_leave();
+}
+
 void zsr_reset(void) {
-    fg_seq = 0;
+    span.depth = 0;
+    running = 0;
     interrupted = false;
     MP_STATE_VM(vm_abort) = false;
+    // mp_init() keeps the heap lock of micropython.heap_lock(), which an abort
+    // would carry into the next VM.
+    MP_STATE_THREAD(gc_lock_depth) = 0;
 }
 
 #endif

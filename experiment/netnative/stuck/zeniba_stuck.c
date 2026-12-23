@@ -4,14 +4,23 @@
 #include <string.h>
 
 zhs_action_t zhs_hold(zhs_hold_t *h, bool home, uint32_t seq, uint32_t now_us) {
-    if (seq == 0 || !home) {
-        // Released after 10 s in the same callback: a native call that no
-        // interrupt and no abort reaches. A release with HOME down would boot
-        // into BOOTSEL, so the reboot waits for it.
-        zhs_action_t act = seq != 0 && seq == h->seq && h->stage == 3 ? ZHS_REBOOT : ZHS_NONE;
+    if (seq == 0) {
+        memset(h, 0, sizeof(*h));
+        return ZHS_NONE;
+    }
+    if (!home) {
+        // One sample may be a contact bounce, and a reboot with HOME down
+        // would boot into BOOTSEL.
+        if (++h->released < 2) {
+            return ZHS_NONE;
+        }
+        // Released after 10 s in the same span: a native call that no
+        // interrupt and no abort reaches.
+        zhs_action_t act = seq == h->seq && h->stage == 3 ? ZHS_REBOOT : ZHS_NONE;
         memset(h, 0, sizeof(*h));
         return act;
     }
+    h->released = 0;
     if (seq != h->seq) {
         h->seq = seq;
         h->since = now_us;
@@ -51,4 +60,15 @@ zhs_action_t zhs_worker(zhs_worker_t *w, uint32_t gen, uint32_t now_us) {
     }
     w->offered = true;
     return ZHS_OFFER;
+}
+
+uint32_t zhs_enter(zhs_span_t *s) {
+    if (s->depth++ == 0) {
+        s->count = s->count == UINT32_MAX ? 1 : s->count + 1;
+    }
+    return s->count;
+}
+
+bool zhs_leave(zhs_span_t *s) {
+    return s->depth != 0 && --s->depth == 0;
 }

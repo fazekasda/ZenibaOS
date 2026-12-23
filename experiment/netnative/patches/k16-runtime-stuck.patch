@@ -49,7 +49,17 @@
      }
      uint32_t epoch = park_request[me];
      if (epoch != 0) {
-@@ -961,10 +976,13 @@
+@@ -651,7 +666,9 @@
+         mp_load_method_maybe(MP_OBJ_FROM_PTR(obj), MP_QSTR___del__, dest);
+         if (dest[0] != MP_OBJ_NULL) {
+             mp_sched_lock();
++            zsr_enter();
+             mp_call_function_1_protected(dest[0], dest[1]);
++            (void)zsr_leave();
+             mp_sched_unlock();
+         }
+         nlr_pop();
+@@ -961,10 +978,13 @@
      nlr_buf_t nlr;
      if (nlr_push(&nlr) == 0) {
          MP_STATE_VM(zeniba_retire_exc) = mp_obj_new_exception(&mp_type_SystemExit);
@@ -63,7 +73,7 @@
      park_setup();
      // Core 1 is reusable: it holds nothing and runs core1_idle(), or it has
      // never run or was reset.
-@@ -1075,6 +1093,12 @@
+@@ -1075,6 +1095,12 @@
  // start.
  void zeniba_soft_reset_begin(void) {
      vm_phase = zs_vm_event(vm_phase, ZS_VM_RESET_BEGIN, false);
@@ -76,7 +86,7 @@
      core1_retire_or_reboot();
      // From here to the banner core 0 stops the network, which can wait on
      // the radio. The watchdog cover reboots the badge if that never returns
-@@ -1192,6 +1216,10 @@
+@@ -1192,6 +1218,10 @@
      static bool panic_boot_handled;
      if (!panic_boot_handled) {
          panic_boot_handled = true;
@@ -87,37 +97,38 @@
          zeniba_panic_record_t record;
          if (zeniba_panic_report(&record)) {
              mp_printf(&mp_plat_print, "Rust panic on core %u (file %08x, line %u)\n",
-@@ -1477,6 +1505,10 @@
+@@ -1477,6 +1507,10 @@
      c->slot = cmd->slot;
      c->generation = cmd->generation;
      uint32_t began = time_us_32();
-+    bool stuck = false;
++    bool interrupt = false;
 +    if (core() == 0) {
-+        zsr_fg_enter();
++        zsr_enter();
 +    }
      nlr_buf_t nlr;
      if (nlr_push(&nlr) == 0) {
          mp_obj_t result = guest_call(cmd, callback, op_kind);
-@@ -1494,7 +1526,11 @@
-             qstr type_name;
-             uint32_t detail = classify(exc, &type_name);
+@@ -1496,7 +1530,7 @@
              record_error(s, ack, detail, type_name);
--            if (ZENIBA_ERROR_CLASS(detail) == ZENIBA_EXC_KEYBOARD_INTERRUPT && core() == 0) {
-+            // K16: a hold of HOME interrupted this callback: no Ctrl-C for the shell.
-+            stuck = core() == 0 && zsr_fg_leave();
-+            if (stuck && ZENIBA_ERROR_CLASS(detail) == ZENIBA_EXC_KEYBOARD_INTERRUPT) {
-+                stuck_foreground = cmd->generation;
-+            } else if (ZENIBA_ERROR_CLASS(detail) == ZENIBA_EXC_KEYBOARD_INTERRUPT && core() == 0) {
+             if (ZENIBA_ERROR_CLASS(detail) == ZENIBA_EXC_KEYBOARD_INTERRUPT && core() == 0) {
                  // Ctrl-C on the console. Stop this instance, then leave run().
-                 interrupt_pending = true;
+-                interrupt_pending = true;
++                interrupt = true;
              }
-@@ -1504,7 +1540,18 @@
+         }
+     }
+@@ -1504,7 +1538,23 @@
      if (took > s->max_callback_us) {
          s->max_callback_us = took;
      }
 -    c->generation = 0;
 +    if (core() == 0) {
-+        (void)zsr_fg_leave();
++        // K16: a hold of HOME interrupted this callback: no Ctrl-C for the shell.
++        if (zsr_leave() && interrupt) {
++            stuck_foreground = cmd->generation;
++        } else if (interrupt) {
++            interrupt_pending = true;
++        }
 +        c->generation = 0;
 +    } else {
 +        // An interrupt that came too late for its callback is dropped.
@@ -131,7 +142,7 @@
  }
  
  // ---- relay port ----
-@@ -1630,6 +1677,9 @@
+@@ -1630,6 +1680,9 @@
      cores[0].thread = mp_thread_get_state();
      registry_frozen = false;
      interrupt_pending = false;
@@ -141,7 +152,7 @@
      paint_stack((uint32_t *)&__StackBottom, (uint32_t *)&__StackTop);
      zh_reset(&heap_sample, time_us_32(), heap_walk, NULL);
      initialized = true;
-@@ -1763,6 +1813,32 @@
+@@ -1763,6 +1816,32 @@
      return posted;
  }
  
@@ -174,7 +185,7 @@
  // Persistent foreground dispatcher: runs for `ms` milliseconds, then returns
  // to the caller (the system code standing in for the shell). An exception
  // that ends it, Ctrl-C included, leaves only after zr_drain_stops().
-@@ -1784,6 +1860,7 @@
+@@ -1784,6 +1863,7 @@
              moved |= post_operations();
              zr_drain_notices();
              zr_background();
@@ -182,7 +193,7 @@
              finalise_pending();
              zh_poll(&heap_sample, time_us_32(), heap_walk, NULL);
              if (interrupt_pending) {
-@@ -2296,6 +2373,20 @@
+@@ -2296,6 +2376,20 @@
  }
  static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_stats_obj, zeniba_stats);
  
@@ -203,7 +214,7 @@
  static mp_obj_t zeniba_last_panic(void) {
      zeniba_panic_record_t record;
      if (!zeniba_panic_report(&record)) {
-@@ -2347,6 +2438,8 @@
+@@ -2347,6 +2441,8 @@
      { MP_ROM_QSTR(MP_QSTR_retire_core1), MP_ROM_PTR(&zeniba_retire_core1_obj) },
      { MP_ROM_QSTR(MP_QSTR_stats), MP_ROM_PTR(&zeniba_stats_obj) },
      { MP_ROM_QSTR(MP_QSTR_last_panic), MP_ROM_PTR(&zeniba_last_panic_obj) },

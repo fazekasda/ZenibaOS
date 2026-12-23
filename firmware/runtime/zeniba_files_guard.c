@@ -16,9 +16,9 @@
 // its lock are shared by both cores. Core 1 runs no scheduled work, so it takes
 // the files lock alone.
 //
-// The lock does not stop a pending exception, for example a Ctrl-C, which leaves
-// the block device and is caught by every caller under the files lock. It does
-// not stop a hard=True interrupt handler either.
+// In the native images those block calls raise no pending exception and take no
+// VM abort (K16, k16-flash-events.patch): both wait for the next bytecode. The
+// lock does not stop a hard=True interrupt handler.
 
 #include "py/runtime.h"
 #include "pico/multicore.h"

@@ -44,6 +44,11 @@ pkgs.stdenv.mkDerivation {
       ../../experiment/refapps/zeniba_netapi.py
       ../../experiment/refapps/zeniba_power.py
       ../../experiment/refapps/test/fake
+      ../../experiment/netnative/patches/n45-shell-native-service.patch
+      ../../experiment/netnative/patches/k09-shell-tick.patch
+      ../../experiment/netnative/patches/k09-power-message.patch
+      ../../experiment/netnative/patches/k16-shell-stuck.patch
+      ../../experiment/netnative/test/shell/k16_fake.py
       ../../experiment/launcher/main.py
       ../../experiment/launcher/zeniba_shell.py
       ../../experiment/launcher/zeniba_ui.py
@@ -81,6 +86,11 @@ pkgs.stdenv.mkDerivation {
       experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py experiment/network-service/*.py \
       experiment/launcher/*.py experiment/setup/*.py experiment/procman/zeniba_procman.py \
       experiment/refapps/*.py experiment/ctf/zeniba_*.py "$src/"
+    # The shell of the image: N45, K09 and K16, then the extension list.
+    patch -s "$src/zeniba_shell.py" < experiment/netnative/patches/n45-shell-native-service.patch
+    patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < experiment/netnative/patches/k09-shell-tick.patch
+    patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_power.py" < experiment/netnative/patches/k09-power-message.patch
+    patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < experiment/netnative/patches/k16-shell-stuck.patch
     ${ctf.patchShell "$src/zeniba_shell.py"}
     mkdir -p "$src/apps"
     cp -R apps/citizen "$src/apps/"
@@ -92,6 +102,7 @@ pkgs.stdenv.mkDerivation {
     for f in experiment/refapps/test/fake/*.py; do
       cp "$f" "$fakes/"
     done
+    cat experiment/netnative/test/shell/k16_fake.py >> "$fakes/_zeniba.py"
     python3 -I experiment/launcher/test/run.py --upy ${port}/bin/micropython \
       --src "$src" --fakes "$fakes" --harness experiment/volumes/test \
       --fixture tests/citizen/test_inbox.py --mutants tests/citizen/test_inbox_mutants.py \

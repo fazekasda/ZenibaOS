@@ -77,6 +77,9 @@ static bool held(uint32_t ms) { (void)ms; return true; }
 static bool released_at_1900(uint32_t ms) { return ms < 1900; }
 static bool released_at_2500(uint32_t ms) { return ms < 2500; }
 static bool released_at_12s(uint32_t ms) { return ms < 12000; }
+static uint32_t next_at_11s(uint32_t ms) { return ms < 11000 ? 1 : 2; }
+static bool released_at_11s(uint32_t ms) { return ms < 11000; }
+static bool bounce_at_11s(uint32_t ms) { return ms != 11000; }
 static bool tapping(uint32_t ms) { return ms % 1500 < 1400; }
 
 static void case_stuck_and_caught(void) {
@@ -104,9 +107,47 @@ static void case_native_reboot(void) {
     // Nothing is delivered: the reboot waits for the release after 10 s.
     CHECK(run(0, 11900, one, held).n == 2);
     trace_t t = run(0, 13000, one, released_at_12s);
-    CHECK(t.n == 3 && t.what[2] == ZHS_REBOOT && t.at[2] == 12000);
+    CHECK(t.n == 3 && t.what[2] == ZHS_REBOOT && t.at[2] == 12050);
     t = run(0, 13000, returns_at_11s, released_at_12s);
     CHECK(t.n == 2);
+    // The next callback starts as HOME is released: nothing of the old one.
+    CHECK(run(0, 13000, next_at_11s, released_at_11s).n == 2);
+    // A single released sample is a bounce, not a release.
+    CHECK(run(0, 13000, one, bounce_at_11s).n == 2);
+}
+
+// The badge's calls, as zsr_enter() and zsr_leave() make them.
+static void case_spans(void) {
+    zhs_hold_t h = {0};
+    zhs_span_t s = {0};
+    uint32_t running = 0, now = 0;
+    unsigned actions = 0;
+    // A chain of short scheduled callbacks with HOME held never adds up.
+    for (int i = 0; i < 200; i++) {
+        running = zhs_enter(&s);
+        for (int k = 0; k < 3; k++, now += ZHS_SAMPLE_MS * MS) {
+            actions += zhs_hold(&h, true, running, now) != ZHS_NONE;
+        }
+        CHECK(zhs_leave(&s));
+    }
+    CHECK(actions == 0 && s.depth == 0);
+    // A foreground callback stuck while short callbacks nest in it: they
+    // neither restart its time nor end it.
+    running = zhs_enter(&s);
+    uint32_t start = now;
+    uint32_t at = 0;
+    for (int i = 0; i < 100 && !at; i++, now += ZHS_SAMPLE_MS * MS) {
+        CHECK(zhs_enter(&s) == running);
+        CHECK(!zhs_leave(&s));
+        if (zhs_hold(&h, true, running, now) == ZHS_INTERRUPT) {
+            at = now - start;
+        }
+    }
+    CHECK(at == ZHS_INTERRUPT_US);
+    CHECK(zhs_leave(&s) && s.depth == 0);
+    // One leave too many does not underflow.
+    CHECK(!zhs_leave(&s) && s.depth == 0);
+    CHECK(zhs_enter(&s) != running);
 }
 
 static void case_timer_wrap(void) {
@@ -171,6 +212,7 @@ int main(void) {
         {"responsive_long_press", case_responsive_long_press},
         {"release", case_release},
         {"native_reboot", case_native_reboot},
+        {"spans", case_spans},
         {"timer_wrap", case_timer_wrap},
         {"worker", case_worker},
         {"record", case_record},

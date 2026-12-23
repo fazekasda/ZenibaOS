@@ -42,6 +42,8 @@ pkgs.stdenv.mkDerivation {
       ../../experiment/netnative/patches/n45-shell-native-service.patch
       ../../experiment/netnative/patches/k09-shell-tick.patch
       ../../experiment/netnative/patches/k09-power-message.patch
+      ../../experiment/netnative/patches/k16-shell-stuck.patch
+      ../../experiment/netnative/test/shell/k16_fake.py
       ../../experiment/packages/zeniba_packages.py
       ../../experiment/netconfig/zeniba_wifi.py
       ../../experiment/network-service/zeniba_net.py
@@ -76,6 +78,7 @@ pkgs.stdenv.mkDerivation {
     patch -s "$src/zeniba_shell.py" < experiment/netnative/patches/n45-shell-native-service.patch
     patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < experiment/netnative/patches/k09-shell-tick.patch
     patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_power.py" < experiment/netnative/patches/k09-power-message.patch
+    patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < experiment/netnative/patches/k16-shell-stuck.patch
     ${ctf.patchShell "$src/zeniba_shell.py"}
     mkdir -p "$src/apps"
     cp -R apps/citizen apps/ctf "$src/apps/"
@@ -85,6 +88,7 @@ pkgs.stdenv.mkDerivation {
       experiment/volumes/test/fake/shadowlog.py experiment/launcher/test/fake/*.py "$fakes/"
     # U04's network stand-ins overlay the launcher's.
     cp experiment/refapps/test/fake/*.py "$fakes/"
+    cat experiment/netnative/test/shell/k16_fake.py >> "$fakes/_zeniba.py"
     MICROPYPATH=".frozen:$PWD/experiment/launcher/test" ${port}/bin/micropython -X heapsize=96M \
       tests/ctf/test_image.py "$src" "$fakes" experiment/volumes/test 2>&1 | tee test-log
     grep -qx "test_image: ok" test-log

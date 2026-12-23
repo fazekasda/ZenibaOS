@@ -626,7 +626,7 @@
     {
       "kind": "source",
       "name": "k16-vm-abort-gate.patch",
-      "sha256": "8d5df37845699d9568aebc5049cd2d94b9408b673c77e3b42cbe4bd87f79e1bb",
+      "sha256": "013ae8ccb85b9313301be4adcf1d32f58a7ec7b75abd04fdc2392692f9b0a36c",
       "repo_file": "experiment/netnative/patches/k16-vm-abort-gate.patch",
       "reason": "K16: a VM abort waits for the scheduler's unlock; byte-identical copy of experiment/netnative/patches/k16-vm-abort-gate.patch"
     },
@@ -640,7 +640,7 @@
     {
       "kind": "source",
       "name": "k16-shell-stuck.patch",
-      "sha256": "ba9144969d945c0daabce6cd7d5c46ae32c0e1c9ec5f229cdbff34da9ec312e3",
+      "sha256": "6e161e44bfbd5bbb50c8bd57155591fdeaf19b7f5eb81940c15c1eaf8755347c",
       "repo_file": "experiment/netnative/patches/k16-shell-stuck.patch",
       "reason": "K16: the stuck app and worker screens; byte-identical copy of experiment/netnative/patches/k16-shell-stuck.patch"
     }

@@ -1,6 +1,20 @@
 --- a/py/scheduler.c
 +++ b/py/scheduler.c
-@@ -219,7 +219,10 @@
+@@ -112,7 +112,13 @@
+         MP_STATE_VM(sched_idx) = IDX_MASK(MP_STATE_VM(sched_idx) + 1);
+         --MP_STATE_VM(sched_len);
+         MICROPY_END_ATOMIC_SECTION(atomic_state);
++        // ZenibaOS K16: a hold of HOME times this callback. The C nodes above
++        // are system work (USB, the supervisor) and are not timed.
++        void zeniba_sched_begin(void);
++        void zeniba_sched_end(void);
++        zeniba_sched_begin();
+         mp_call_function_1_protected(item.func, item.arg);
++        zeniba_sched_end();
+     } else {
+         MICROPY_END_ATOMIC_SECTION(atomic_state);
+     }
+@@ -219,7 +225,10 @@
  
      // Handle pending VM abort.
      #if MICROPY_ENABLE_VM_ABORT
