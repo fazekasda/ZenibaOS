@@ -31,6 +31,7 @@ in
       doCheck = false;
       postInstall = ''
         install -Dm444 LICENSE "$out/share/licenses/rp2350sim/LICENSE"
+        install -Dm444 ${./tufty.yaml} "$out/share/rp2350sim/tufty.yaml"
       '';
       meta = common.meta // {
         mainProgram = "rp2350sim";
@@ -47,11 +48,12 @@ in
       doCheck = false;
       buildPhase = ''
         runHook preBuild
-        if ! go test -v -p "$NIX_BUILD_CORES" ./internal/rp2350/ ./internal/devices/ > test-log.txt 2>&1; then
+        if ! go test -v -p "$NIX_BUILD_CORES" ./internal/rp2350/ ./internal/devices/ ./internal/board/ ./cmd/rp2350sim/ > test-log.txt 2>&1; then
           cat test-log.txt
           exit 1
         fi
         grep '^ok' test-log.txt
+        go run ./cmd/rp2350sim -check-boards ${./tufty.yaml}
         runHook postBuild
       '';
       installPhase = ''

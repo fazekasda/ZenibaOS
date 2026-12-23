@@ -3,14 +3,36 @@
 [rp2350sim](https://github.com/akhenakh/rp2350sim) is an RP2350 emulator written
 in Go. This folder builds it at commit
 `1caf8014d22ab30d4ee0a10a3b568c9fd20d7938` with the patches in `patches/`, each
-of which fixes a register the firmware depends on and adds a test for it. The
-emulator does not have the Tufty board yet. No firmware image depends on it.
+of which fixes or adds something the firmware depends on and has a test. No
+firmware image depends on the emulator.
 
 ```bash
 nix build .#sim                        # result/bin/rp2350sim
 nix build .#checks.x86_64-linux.sim-tests
 cat result/test-log.txt
 ```
+
+## Tufty 2350 board
+
+`tufty.yaml` describes the badge: PSRAM, the display, the six buttons, the RTC
+and the two inputs the firmware reads at boot (USB power and the power
+button). The package installs it as `share/rp2350sim/tufty.yaml`.
+
+```bash
+nix build .#sim
+result/bin/rp2350sim -boards result/share/rp2350sim/tufty.yaml -board tufty \
+  -flash flash.bin -seconds 5 -lcd-png screen.png -sensors
+```
+
+- `flash.bin` is a flash image. The emulator writes it back on exit.
+- Screenshots are the 320 x 240 picture as the wearer sees it, in full
+  colour. `-sensors` logs the backlight duty.
+- The clock starts unset, so screens do not depend on the time of day.
+- The tearing signal is 60 Hz with a 1.2 ms pulse. The real pulse width is not
+  known.
+- Known gap: while CS stays low, a new frame does not change the model's
+  `VisualGeneration()` until the next RAMWR, so a live view can show the old
+  picture. `-lcd-png` and `screenshot:` are not affected.
 
 ## Refresh a patch
 
