@@ -38,7 +38,8 @@ Later tasks:
 | With the store and the mailbox of CTF19, against 393,216 B | 450,112 B | +56,896 B |
 | With the launcher icon grid of GH03, against 393,216 B | 442,972 B | +49,756 B |
 | With the stack guard of K03 | 437,768 B | +44,552 B |
-| With the waiting HTTP clients of K10 (the current image) | 437,424 B | +44,208 B |
+| With the waiting HTTP clients of K10 | 437,424 B | +44,208 B |
+| With the kernel fixes of K04, K05 and K07 (the current image) | 436,824 B | +43,608 B |
 
 The [access point](ctf-radio.md) takes 21,304 bytes, the store and the mailbox
 of CTF19 together 16,360.

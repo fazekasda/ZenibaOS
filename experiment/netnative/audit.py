@@ -1349,11 +1349,15 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # flash; static SRAM +2,840 bytes (Wi-Fi records and HTTP peers out of the stack
 # frames); GC heap -17,176 bytes (those and 14,336 bytes more stack).
 # Remeasured for K10 (HTTP clients wait for a session): 1 byte of HTTP static.
+# Remeasured for K04, K05 and K07 on top (transfer ownership, the caller checks of
+# the network service, zeniba_wifi and the volume owner, the radio reading cache
+# and the files lock): firmware use +1,152 bytes, static SRAM +16 bytes, GC heap
+# -16 bytes.
 FULL_PINS = {
-    "firmware_use": 1859848,
-    "free": 237304,
-    "static_sram": 422596,
-    "gc_heap": 75064,
+    "firmware_use": 1861000,
+    "free": 236152,
+    "static_sram": 422612,
+    "gc_heap": 75048,
     "ws_static": 35370,
     "http_static": 45409,
     "discovery_static": 46324,
@@ -1601,11 +1605,13 @@ CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # 7,140 bytes. K02 changes nothing here: this image already left the bench
 # modules out. K03 and then K10 (HTTP clients wait for a session: 344 bytes of
 # flash and 1 byte of HTTP static) were measured on top.
+# K04, K05 and K07 on top: firmware use +600 bytes, static SRAM +16 bytes, which
+# also leave the GC heap.
 CTF_PINS = {
-    "firmware_use": 1659728,
-    "free": 437424,
-    "static_sram": 367840,
-    "gc_heap": 129820,
+    "firmware_use": 1660328,
+    "free": 436824,
+    "static_sram": 367856,
+    "gc_heap": 129804,
     "http_static": 43889,
     "transport_static": 3668,
 }
