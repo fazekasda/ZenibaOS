@@ -355,6 +355,12 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # Task CTF09. The citizen app's CTF view with the CTF's real worker,
+          # with planted defects.
+          citizen-ctf-tests = import ./tests/citizen/ctf.nix {
+            inherit pkgs;
+            inherit (launcher) port;
+          };
           # Task CTF01. The CTF's phone rounds on both Pythons, with planted
           # defects.
           ctf-rounds-tests = import ./tests/ctf/rounds.nix {

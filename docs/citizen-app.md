@@ -1,6 +1,6 @@
 # The Model Citizens badge app
 
-`apps/citizen` is a foreground app for the 40C3 badge: a name card, up to six contacts as QR codes, three games and a break screen. The [proposal](40c3-badge.md) describes the design. This page covers installing it, the settings file and what the buttons do.
+`apps/citizen` is a foreground app for the 40C3 badge: a name card, up to six contacts as QR codes, three games, the player's side of a [CTF](ctf-citizen.md) and a break screen. The [proposal](40c3-badge.md) describes the design. This page covers installing it, the settings file and what the buttons do.
 
 No badge has run this app. [What still needs a badge](#what-still-needs-a-badge) lists the open checks.
 
@@ -69,7 +69,9 @@ The app shows a setup prompt, with no name and no contacts, when it cannot use t
 
 In a game, UP, DOWN, A and B play and C hides. The game picker lists the controls. Hiding ends the game.
 
-C wins when it is pressed with other buttons. Every other combination does nothing. Contacts, the picker and results return to the name after 30 seconds without a press, a game after 90 seconds. HOME opens the launcher. Resuming the app shows the name, or the break screen if you were on a break.
+The last entry of Games is the CTF, which has [its own page](ctf-citizen.md). It needs the package `ctf`. Without it, the entry says that no CTF runs.
+
+C wins when it is pressed with other buttons. Every other combination does nothing. Contacts, the picker and results return to the name after 30 seconds without a press, a game after 90 seconds and the CTF after 180. HOME opens the launcher. Resuming the app shows the name, or the break screen if you were on a break.
 
 If the badge dims or blanks its screen, the first press only lights it. Check [display settings](display-settings.md) before you wear it.
 
@@ -82,6 +84,7 @@ If the badge dims or blanks its screen, the first press only lights it. Check [d
 | `cart` | `card(board, name, topic, frame)` draws the name card, `quiet(board, name)` the break screen, `fits(name)` says whether the name can be shown. `topic` is `None` without topics. `frame` is 0 to 39 at 8 a second, always 0 with motion off. |
 | `cqr` | `draw(board, payload)` draws the code in the left 120 x 120 pixels. `False` means that the payload does not fit. |
 | `escape`, `runner`, `circuit` | `Game(level, seed)` with `press(mask)`, `draw(board)` and `result()`, which is `None` or `(won, lines)`. `runner` also has `advance(ms)`. |
+| `ctf` | `View(time, reply)`, the [CTF](ctf-citizen.md#for-the-next-author). A view has several screens and may send IPC requests. |
 
 The app does nothing while more events are queued behind the one it is handling. After a Home hold the queue delivers the presses made before it first and `EV_RESUMED` last, so the app drops those presses.
 
@@ -95,7 +98,7 @@ The app has at most one `_zeniba.after()` timer, and none on a break or on a sti
 
 ## Tests
 
-`nix flake check` and the host-tests job of CI run five checks of the app. They need no badge. Each builds on its own, for example:
+`nix flake check` and the host-tests job of CI run six checks of the app. They need no badge. Each builds on its own, for example:
 
 ```sh
 nix build -L .#checks.x86_64-linux.citizen-smoke-tests
@@ -107,6 +110,7 @@ nix build -L .#checks.x86_64-linux.citizen-smoke-tests
 | `citizen-game-tests` | The artwork and the rules of each game, on CPython and on the pinned MicroPython. It also rebuilds `jersey10.bin` from the pinned font and compares it. |
 | `citizen-qr-vm-tests`, `citizen-qr-shell-tests` | The QR encoder, see [QR codes](citizen-qr.md#tests) |
 | `citizen-smoke-tests` | The whole app with its real modules under the real shell, loader and supervisor |
+| `citizen-ctf-tests` | The [CTF view](ctf-citizen.md#tests) with the CTF's real worker and store |
 
 ### The foreground
 
