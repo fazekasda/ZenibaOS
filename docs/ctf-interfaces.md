@@ -7,6 +7,7 @@ This page fixes what the parts of the [Model Citizens CTF](ctf.md) agree on, so 
 | Part | Where | Runs on |
 | --- | --- | --- |
 | Phone round rules | `apps/ctf/rounds.py` | Worker, core 1 |
+| Live round rules | `apps/ctf/ranges.py`, `relay.py`, `zones.py`, with [their contract](ctf-live-rounds.md) | Worker |
 | Phone round page | `apps/ctf/www/` | A phone browser. `index.html` is the static HTTPS site and `badge.html` the badge's own page. |
 | Settings schema | `apps/ctf/settings.py` | Worker |
 | Sessions, awards and ranking | `apps/ctf/game.py` | Worker |
@@ -281,15 +282,17 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF12 | CTF11 | Radio binding in `tufty2350-ctf`, firmware teardown | The open items of `znet_radio_lifecycle.h` are closed or named as gates. The access point and listeners go down on worker exit, crash, Processes stop, sleep, USB entry and soft reset. Badge: H02. |
 | CTF13 | CTF12 | Event radio profile | Rates, interval, width and power are set through the driver and read back, [as far as the radio can tell](ctf-radio.md#radio-profile). Built with CTF12. Badge: independent capture. |
 | CTF14 | CTF03, CTF06, CTF07, CTF11 | Badge-hosted pages, join, phone rounds, leaderboard, visitor form | Bounded requests on the host transport, with slow and repeated ones. Badge: phones, after CTF12 and CTF13 and their gates. |
-| CTF15 | CTF14 | Partial Delivery | A standard HTTP client solves it across an edition change |
-| CTF16 | CTF11 | Datagram API, Relay Desk | Measured socket budget. A reference client recovers the omission and real loss. |
-| CTF17 | CTF16 | Split Jurisdiction | A standard DNS client can follow the hierarchy, and every answer stays on the badge |
-| CTF18 | CTF10, CTF19 | Bench and rehearsal procedure | Numbered steps for the maintainer, with the evidence each gate needs |
+| CTF15 | CTF14 | [Response headers](ctf-live-rounds.md#response-headers-ctf15) in the HTTP server binding | Host tests cover the limits, the refused names and values, 206, 412 and 416, and unchanged bytes without headers |
+| CTF16 | CTF11, CTF12 | [Datagrams](ctf-live-rounds.md#datagrams-ctf16) for the worker of `tufty2350-ctf` | Measured memory. Host tests with real lwIP cover every end of an endpoint, a flood and calls from core 1. V1 and `tufty2350-netnative` are byte-identical. |
+| CTF17 | CTF01 | `ranges.py`, `relay.py`, `zones.py`: the [rules](ctf-live-rounds.md#rules-ctf17) of the three live rounds | A reference solver that uses only what is on the wire solves each round for many seeds and secrets on both Pythons, and the obvious shortcuts give a wrong answer |
+| CTF18 | CTF10, CTF19, CTF25 | Rehearsal procedure, the full example settings and the measured sizes of the finished image | Numbered steps for the maintainer, with the evidence each gate needs |
 | CTF19 | CTF06, CTF08, CTF12, CTF13, CTF14, CTF20, CTF21 | Frozen services in `tufty2350-ctf`, hotspot in the worker | The hotspot screens of [Controls](ctf-controls.md) work with the real worker: access point start, the join credential, pausing messages, and a Stop that reports each verified step or its failure. The finished image leaves at least 384 KiB of the firmware partition free. Badge: only after the evidence of CTF12 and CTF13. |
 | CTF20 | CTF11 | Flash reductions in `tufty2350-ctf` only | The image with HTTP is above the reserve, which stays as it is, and the distance with the radio parts is measured. Whatever is left out is shown to be unused. Changes to shared code apply through a patch or a build switch for this image, so the other images stay byte-identical. Badge: timing, if the Rust library is built for size. |
 | CTF21 | CTF20 | The stack of core 0 in `tufty2350-ctf` | The longest static chain of every native call stays below the 12 KiB with a stated margin for Python frames and interrupts. An overflow of core 0's stack faults instead of writing below it. An audit limits the frame size. Other images stay as they are. The stack of core 0 is enlarged or guarded, so that [Set PIN and an award](ctf-flash.md#the-store-and-the-mailbox) cannot overrun it. Badge: stack peak, with `stack_peak` of `_zeniba.stats()` read after Set PIN and after an award. |
 | CTF22 | CTF12, CTF14, CTF19 | Automated hotspot bench test, `tools/hwbench/ctfbench.py`, [ctf-bench.md](ctf-bench.md) | Host tests with fakes cover the backup, the refusals, the game over HTTP and the restore of the laptop's Wi-Fi. A run refuses a badge, image or backup that does not match. Badge: the bench run. |
 | CTF23 | CTF06, CTF14, CTF19 | The message form on the badge's page and `POST /api/message` | Host tests cover a visitor while both places are taken, paused and full, a failing store, a repeat after a lost reply, the largest body, five at once with an award between them, and script-like text, which stays text. Badge: phones, after CTF12 and CTF13 and their gates. |
+| CTF24 | CTF19 | Phone mode in Controls. CTF Mini and the reduced demo settings are gone. | Controls offers `phone` when the site is no placeholder, and says why when it is one |
+| CTF25 | CTF15, CTF16, CTF17 | The live rounds in the [worker, the page and Citizen](ctf-live-rounds.md#worker-and-page-ctf25) | Two players solve all six rounds against the fake network, and a standard HTTP and DNS client solve theirs against the real modules |
 
 CTF10 is done on the host: [the inbox](ctf-citizen.md#the-inbox). It has not run on a badge. On the same hand count as below, its `unlock()` and `delete()` leave 17,256 bytes of core 0's stack free with the hotspot up and 15,176 with a saved network, of the 26,624 that K03 gave it.
 

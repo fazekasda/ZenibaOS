@@ -1,0 +1,125 @@
+# CTF live rounds
+
+The three expert rounds of the [design](ctf.md#six-rounds-to-prototype) talk to the badge itself. This page fixes what their parts agree on, so that the firmware, the rules and the worker can be built and reviewed separately. A task that needs a different interface changes this page in the same pull request. Nothing here has run on a badge.
+
+| Round | ID | The player talks to | Lesson |
+| --- | --- | --- | --- |
+| Partial Delivery | `ranges` | `http://192.168.4.1/ranges/SEED` | Ranges, ETags and starting again when the edition changes |
+| Relay Desk | `relay` | UDP port 4210 | Sequence numbers, duplicates, reordering and asking again |
+| Split Jurisdiction | `zones` | DNS on UDP ports 5300 and 5301, then one HTTP request | Referrals, aliases and service records |
+
+They need a laptop, or a phone with a terminal. They run in hotspot mode only. `SEED` is the round's seed as 8 lowercase hex digits. It names the player's session, because no two running sessions have the same seed for a round. It is public.
+
+## Common rules
+
+- **An answer cannot be worked out from this repository.** The worker draws 16 random bytes for each session, the secret. It never leaves the badge. The contents of a round follow from the secret, the ID and the seed.
+- **Every round ends with a text answer.** The player enters it on the badge's page. The page sends it to `POST /api/answer` with the seed, as for a phone round, and `answer` is a string. So the session, the three tries before a wait, the award and the flag are those of the phone rounds.
+- An answer is compared without spaces and without regard to case.
+- Nobody joins over UDP. A datagram with the seed of no running session gets no reply.
+- A reply goes only to the address that asked. One datagram brings one reply of at most 512 bytes, except `HELLO` of the relay, whose stream is bounded below.
+- Every end of the hotspot ends the ports and the rounds with it.
+
+## Firmware
+
+Both parts are in `tufty2350-ctf`. V1 and `tufty2350-netnative` stay byte-identical.
+
+### Response headers (CTF15)
+
+`Request.reply(status, body, content_type=None, length=None, keep_alive=False, headers=())`
+
+`headers` is a tuple or list of `(name, value)` pairs of `str`, at most 8 pairs and at most 512 bytes in all. The names that [`reply.rs`](../firmware/src/net/http/reply.rs) reserves, a name that is no token and a value with a control character raise `ValueError`, and nothing is sent. The request can then still be answered. Without `headers` the bytes on the wire are those of before.
+
+### Datagrams (CTF16)
+
+| Call | Result |
+| --- | --- |
+| `znet.udp_listen(port)` | An `Endpoint` on the access point's address. Only the holder of the radio claim, while the access point is up, or `OSError(EPERM)` or `OSError(ENODEV)`. `OSError(EADDRINUSE)` for a port in use, `OSError(ENOMEM)` with no free place, `ValueError` for a port outside of 1024 to 65535. At most 3 at once. |
+| `Endpoint.recvfrom()` | `(data, (address, port))` with `bytes`, `str` and `int`, or `None` if nothing waits. A datagram of more than 512 bytes is dropped and never cut. |
+| `Endpoint.sendto(data, to)` | `True` if the network took it, `False` if there is no room now. At most 512 bytes, or `ValueError`. `to` is an address inside the access point's network, or `OSError(EINVAL)`. No broadcast and no multicast. |
+| `Endpoint.port`, `Endpoint.closed`, `Endpoint.close()` | A second `close()` does nothing. |
+
+A datagram that arrives signals the owner's `znet.watch()`. `znet.events()` can then be empty. Each endpoint keeps two datagrams and drops the next ones.
+
+An endpoint ends with its instance however that ends, with the access point, on sleep, USB disk mode and soft reset. After that every call but `close()` and `closed` raises `OSError(EBADF)`. Calls come from core 1. lwIP runs on core 0 only.
+
+The attribute `znet.udp_listen` tells the worker that the image has the live rounds. Both firmware parts are in the image or neither is.
+
+## Rules (CTF17)
+
+`apps/ctf/ranges.py`, `apps/ctf/relay.py` and `apps/ctf/zones.py` are pure: no firmware module, no clock, no randomness of their own. Each has `HINT` and `LESSON`, at most 240 characters of ASCII, and one class. They import the generator from `rounds.py`.
+
+The stream of a round is that of [the generator](ctf-interfaces.md#the-generator) with the ID `id + "." + secret as 32 hex digits`.
+
+| Class | Calls |
+| --- | --- |
+| All | `check(text)` returns a `bool` and never raises for a `str` |
+| `ranges.Round(seed, secret)` | `reply(method, headers)` returns `(status, body, content_type, headers)`. `headers` in is a callable that takes a lowercase name and returns a `str` or `None`. |
+| `relay.Round(seed, secret)` | `stream()` returns the list of datagrams of one stream, in the order of sending. `part(n)` returns one datagram, or `None`. |
+| `zones.Round(seed, secret)` | `name` is the first question. `page(code)` returns the text for `/zones/CODE`, or `None` if the code is not of this round. |
+
+`relay.parse(data)` returns `("hello", seed)`, `("again", seed, n)` or `None`. `zones.answer(server, data, find)` returns the reply to one DNS message as `bytes`, or `None` for no reply. `server` is 0 for port 5300 and 1 for port 5301. `find(seed)` returns the `Round` of a running session, or `None`.
+
+### Partial Delivery
+
+The manifest is ASCII text of 16 lines and 3,000 to 3,800 bytes. Each line names a parcel's step and ends with a mark, one letter or digit of `A`-`Z` and `2`-`7`. The answer is the 16 marks in the order of the lines. The first lines say so in words.
+
+There are two editions of the same length. No line has the same mark in both, so a manifest that mixes them has a wrong answer. The badge changes to the second edition after 2 to 4 partial replies, which is always before a first delivery is complete. It stays there.
+
+| Request | Reply |
+| --- | --- |
+| `HEAD` | 200 with `ETag`, `Accept-Ranges: bytes` and the length |
+| `GET` with one range | 206 with `Content-Range` and `ETag`, and at most 512 bytes. A longer range gets its first 512, and `Content-Range` says so. |
+| `GET` without a range | 400 and a text that this desk hands out parts of at most 512 bytes |
+| More than one range, or another unit | 400 and a text |
+| A range behind the end | 416 with `Content-Range: bytes */SIZE` |
+| `If-Match` that names no current ETag | 412 with the current `ETag`. `*` matches. |
+| `If-Range` that is not the current ETag | As without a range, which is what RFC 9110 asks for |
+
+Every reply has the current `ETag`, a strong one, and `Cache-Control: no-store`. `HEAD` and refused requests do not count as partial replies.
+
+### Relay Desk
+
+Datagrams are ASCII. A line feed at the end is allowed.
+
+| The player sends | The badge sends |
+| --- | --- |
+| `HELLO SEED` | The stream |
+| `AGAIN SEED n` | Part n |
+
+The dispatch has 12 parts of 3 letters or digits. A part is `n/12 XYZ`, with n from 1. The answer is the 12 texts in order, 36 characters.
+
+A stream has 14 datagrams, 40 ms apart: 11 parts, two of them twice, and `END 12` last. One part from 2 to 11 is never in it. No part stands more than 3 places from where it would be without the reordering, and at least two are out of order. Every `HELLO` brings the same stream, so a player can repeat it after a real loss. `AGAIN` returns every part, not only the missing one.
+
+A `HELLO` during a stream or within one second after its end gets no reply. One session gets at most 10 parts a second for `AGAIN`.
+
+### Split Jurisdiction
+
+The badge plays two DNS servers. Every name is under `.example`. The server on port 5300 has the zone `example`. The one on port 5301 has the zone `SEED.example`. `WORD` and the codes come from the secret.
+
+1. The page shows the first question: ask `192.168.4.1`, port 5300, for the `SRV` record of `_parcel._tcp.SEED.example`.
+2. Port 5300 refers to the zone's own server: `NS` in the authority section, and as additional records its `A` (`192.168.4.1`) and a `TXT` record `port=5301`, because an `NS` record has no port.
+3. Port 5301 answers with a `CNAME` to `_parcel._tcp.WORD-SEED.example`. That is outside of its zone, so the rest of the chain is not in the reply.
+4. Port 5300 answers that name with two `SRV` records of different priority, both with port 80. The order in the reply is random.
+5. The `TXT` record of each target has a path, `path=/zones/CODE`. The target with the lower number gives the receipt of 8 characters, which is the answer. The other one says that it is the desk to try second.
+
+A standard DNS client can take every step. Replies are at most 512 bytes and never truncated. The question is repeated with the spelling it came with. Names compare without regard to case. An EDNS record in the question is ignored.
+
+| Question | Reply |
+| --- | --- |
+| Not under `.example`, or another class than `IN` | `REFUSED` |
+| A name with the seed of no running session | `NXDOMAIN` with `SOA`. No round is needed for it. |
+| Another name that does not exist | `NXDOMAIN` with `SOA` |
+| A name that exists, with a type it does not have | No answer, `SOA` in the authority section |
+| Another opcode | `NOTIMP` |
+| A message with a header that cannot be read further, or not exactly one question | `FORMERR` |
+| Less than 12 bytes, or a message that is a reply | Nothing |
+
+## Worker and page (CTF25)
+
+- The rounds of a session are made at the first request that needs them and dropped with the session. The secret belongs to the session.
+- The worker opens the three ports as the last step of the start, after the web server. A port that cannot be opened ends the start as a failed web server does.
+- One callback of the worker handles at most 4 datagrams and then lets the web server go on.
+- The three rounds are playable when the mode is `hotspot` and the image has `znet.udp_listen`. Otherwise they are listed as not available, as before.
+- `GET /api/me` lists them with their seed like the phone rounds. The page shows the task, the address, one example command for macOS, Linux and Windows, the hint, a field for the answer and, after the award, the lesson. The page's texts and those of the modules are the same, and a test compares them.
+- The IPC calls `round` and `text` work for them. `cards`, `picks`, `code` and `pick` answer `off`. Citizen shows that the round is played on a laptop, with the address of the page.
+- `GET` and `HEAD` for `/ranges/SEED` and `GET` for `/zones/CODE` need no cookie. The `Host` check is that of the other routes.
