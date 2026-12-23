@@ -295,8 +295,9 @@ class Worker:
         if verb == "start":
             if not self.draft == s:
                 return ERR["dirty"]
-            if unavailable(s):
-                return ERR["radio"]
+            why = unavailable(s)
+            if why:
+                return ERR["busy" if why == web.BUSY else "radio"]
             self.jobs.append(Job("start", rid))
             return None
         if verb == "reset":
@@ -333,14 +334,15 @@ class Worker:
         rows = [["Settings", s is not None, "valid" if s else self.why.split(": ")[-1][:26]]]
         if not s:
             return rows
+        why = unavailable(s)
         playable = len([1 for id, points in s.rules() if id in PLAYABLE])
         rows += [
             ["Changes", self.draft == s, "saved" if self.draft == s else "not saved"],
             ["Scores", bool(self.scores), s.season if self.scores else self.why or "other scoring rules"],
-            ["Mode", not unavailable(s), unavailable(s) or s.mode],
+            ["Mode", not why, why or s.mode],
             ["Rounds", playable > 0, "%d of %d can be played" % (playable, len(s.challenges))],
         ]
-        if s.mode == "hotspot" and not unavailable(s):
+        if s.mode == "hotspot" and not why:
             rows.append(self.web.row(self.state == "on"))
         return rows
 

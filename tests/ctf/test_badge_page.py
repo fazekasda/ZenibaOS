@@ -158,12 +158,17 @@ def test_a_reload_goes_on(env):
     cookie, = page.context.cookies()
     assert (cookie["name"], cookie["sameSite"], cookie["domain"], len(cookie["value"])) == ("ctf", "Strict", "192.168.4.1", 32), cookie
     assert page.evaluate("[localStorage.length, sessionStorage.length]") == [0, 0]
-    # The wearer ends the session. The same nickname brings the points back,
-    # with another token.
+    # The wearer ends the session. The same nickname brings the points back.
     badge.admin("end", 1)
     page.reload()
+    second = page.context.new_page()
+    second.goto(badge_site.ADDRESS)
+    shows(second, "Take a pseudonym")
     joined(page, "Ada")
-    assert "You have 10 points." in text(page) and page.context.cookies()[0]["value"] != cookie["value"]
+    assert "You have 10 points." in text(page)
+    # A second tab that asks to join gets the session that the browser has.
+    joined(second, "Ada")
+    assert page.context.cookies()[0]["value"] == cookie["value"]
     clean(page)
 
 
@@ -183,6 +188,57 @@ def test_lost_replies(env):
     shows(page, "No answer from the badge.")
     shows(page, "The badge had this answer already. You have 10 points.")
     assert badge.store.players == {"Ada": ["lease"]}
+
+
+def test_tries_come_to_an_end(env):
+    badge = env.badge()
+    page = env.phone(badge)
+    page.clock.install()
+    page.reload()
+    shows(page, "Nobody has points yet.")
+    wake(page)
+
+    def until_it_stops():
+        def stopped():
+            page.clock.fast_forward(8000)
+            return page.get_by_role("button", name="Try again").count() == 1
+        until(page, stopped)
+
+    def quiet():
+        page.wait_for_timeout(200)
+        count = len(badge.asked)
+        page.clock.fast_forward(600000)
+        page.wait_for_timeout(300)
+        assert len(badge.asked) == count, badge.asked[count:]
+
+    # Many taps are still one chain of requests, and it ends.
+    badge.away = True
+    refresh = page.get_by_role("button", name="Refresh the leaderboard")
+    for _ in range(4):
+        refresh.tap()
+    shows(page, "Trying again in 2 seconds.")
+    count = len(badge.asked)
+    until_it_stops()
+    assert len(badge.asked) - count <= 5, badge.asked[count:]
+    quiet()
+    badge.away = False
+    page.get_by_role("button", name="Try again").tap()
+    until(page, lambda: page.get_by_role("button", name="Try again").count() == 0)
+    # The badge knows the player, but every reply was lost.
+    badge.lose += ["/api/join"] * 6
+    join(page, "Ada")
+    until_it_stops()
+    assert badge.lose == [] and page.get_by_label("Nickname").is_enabled()
+    page.get_by_role("button", name="Try again").tap()
+    shows(page, "You play as Ada")
+    assert badge.admin("end", 2) == {"err": "sid"}, "one session"
+    # A view that was left asks no more.
+    badge.away = True
+    refresh.tap()
+    shows(page, "Trying again in 2 seconds.")
+    t.go(page, "#lease.0000000b")
+    quiet()
+    clean(page)
 
 
 def test_a_phone_that_is_away(env):

@@ -10,6 +10,7 @@ window.Badge = function (page) {
   const el = page.el;
   const button = page.button;
   const PATIENCE = 15000; // The badge itself gives up after 10 seconds.
+  const TRIES = 6; // Half a minute of pauses. Then the player decides.
   const REFUSED = {
     nick: "Use 1 to 16 letters, digits or signs, without accents or emoji.",
     taken: "Somebody plays with this nickname now. Take another one. If it is yours, the wearer of the badge can end the old game.",
@@ -22,21 +23,50 @@ window.Badge = function (page) {
   let known = false; // the badge has said which
   let table = null; // the leaderboard
   let home = null; // the nodes of the start view
+  const chains = {}; // what ends the requests for each purpose
 
-  // Asks until the badge answers. tell() gets a text while it does not, and
-  // done() its reply. A repeated request changes nothing twice.
-  function call(path, body, tell, done) {
+  function drop(path) {
+    if (chains[path]) chains[path]();
+    delete chains[path];
+  }
+
+  // Asks until the badge answers, at most TRIES times. tell() gets a text
+  // while it does not, and done() its reply. A repeated request changes nothing
+  // twice. Each path has one chain of requests: a new one ends the old one.
+  // stopped() is called when the last try failed, and returns what the button
+  // "Try again" does.
+  function call(path, body, tell, done, stopped) {
     let pause = 2;
+    let tries = 0;
+    let timer = 0;
+    let request = null;
+    let live = true;
+    drop(path);
+    chains[path] = function () {
+      live = false;
+      clearTimeout(timer);
+      // An answer or a join that is on its way may still arrive.
+      if (request && !body) request.abort();
+    };
     function again(text, seconds) {
-      tell(text + " Trying again in " + seconds + " seconds.");
-      setTimeout(send, seconds * 1000);
+      if (tries < TRIES) {
+        tell(text + " Trying again in " + seconds + " seconds.");
+        timer = setTimeout(send, seconds * 1000);
+        return;
+      }
+      const next = stopped ? stopped() : function () { call(path, body, tell, done); };
+      tell(text, button("Try again", "plain", function () {
+        tell("Asking the badge.");
+        next();
+      }));
     }
     function later(text) {
       again(text, pause);
       pause = Math.min(pause * 2, 8);
     }
     function send() {
-      const stop = new AbortController();
+      const stop = request = new AbortController();
+      tries += 1;
       const clock = setTimeout(function () { stop.abort(); }, PATIENCE);
       const options = { cache: "no-store", credentials: "same-origin", signal: stop.signal };
       if (body) {
@@ -46,6 +76,7 @@ window.Badge = function (page) {
       }
       fetch(path, options).then(function (reply) { return reply.json(); }).then(function (reply) {
         clearTimeout(clock);
+        if (!live) return;
         if (reply.err === "busy") later("The badge is busy.");
         else if (reply.err === "store") later("The badge could not save this.");
         else if (reply.err === "wait") again("Too many wrong tries.", Math.ceil(reply.ms / 1000));
@@ -55,7 +86,7 @@ window.Badge = function (page) {
         }
       }, function () {
         clearTimeout(clock);
-        later("No answer from the badge. Is your phone still in its network?");
+        if (live) later("No answer from the badge. Is your phone still in its network?");
       });
     }
     send();
@@ -66,12 +97,18 @@ window.Badge = function (page) {
   }
 
   function teller(node) {
-    return function (text) { node.textContent = text; };
+    return function (text, more) {
+      node.textContent = text;
+      if (more) node.append(more);
+    };
   }
 
-  // The token is new for every join. The cookie is there before the request,
-  // so after a lost reply or a reload the badge still knows this browser.
+  // The cookie is there before the request, so after a lost reply or a reload
+  // the badge still knows this browser. A browser keeps its token, or a second
+  // try or a second tab would lose the session of the first.
   function token() {
+    const old = /(?:^|; )ctf=([0-9a-f]{32})(?:;|$)/.exec(document.cookie);
+    if (old) return old[1];
     const bytes = crypto.getRandomValues(new Uint8Array(16));
     return Array.from(bytes, function (n) { return n.toString(16).padStart(2, "0"); }).join("");
   }
@@ -84,7 +121,10 @@ window.Badge = function (page) {
       return;
     }
     if (form.enter.disabled) return;
-    form.enter.disabled = form.nick.disabled = true;
+    function lock(on) { form.enter.disabled = form.nick.disabled = on; }
+    lock(true);
+    drop("/api/me"); // What it says about this browser is old by now.
+    form.asks.textContent = "";
     form.says.textContent = "Joining.";
     document.cookie = "ctf=" + token() + "; path=/; max-age=86400; samesite=strict";
     call("/api/join", { nick: nick }, teller(form.says), function (reply) {
@@ -94,8 +134,11 @@ window.Badge = function (page) {
         home.title.focus();
         return;
       }
-      form.enter.disabled = form.nick.disabled = false;
+      lock(false);
       form.says.textContent = REFUSED[reply.err] || "The badge refused this.";
+    }, function () {
+      lock(false);
+      return join;
     });
   }
 
@@ -163,7 +206,7 @@ window.Badge = function (page) {
   // leaderboard. It needs no session.
   function start(malformed) {
     const says = el("p", { class: "small" });
-    home = { player: el("div", {}), table: el("div", {}), tableSays: el("p", { class: "small" }), says: el("p", { role: "status" }) };
+    home = { asks: says, player: el("div", {}), table: el("div", {}), tableSays: el("p", { class: "small" }), says: el("p", { role: "status" }) };
     drawPlayer();
     drawTable();
     call("/api/me", null, teller(says), function (reply) {
@@ -211,5 +254,8 @@ window.Badge = function (page) {
     return { node: el("section", {}, heading, says, more, lesson), heading: heading };
   }
 
-  return { start: start, solved: solved };
+  // The view changes: nothing goes on for the old one.
+  function leave() { Object.keys(chains).forEach(drop); }
+
+  return { start: start, solved: solved, leave: leave };
 };

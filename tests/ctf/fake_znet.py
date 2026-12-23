@@ -11,7 +11,7 @@ It runs on MicroPython under the shell (test_web.py) and on CPython behind a
 real server for the browser (badge_site.py). A test is on the other side: it
 makes the clients, sets what fails in `fail` and calls step()."""
 
-EPERM, EIO, EBADF, EBUSY, ENODEV, EADDRINUSE, ENOTSUP = 1, 5, 9, 16, 19, 98, 95
+EPERM, EIO, EBADF, EBUSY, ENODEV, EADDRINUSE, ENOTSUP, EINVAL = 1, 5, 9, 16, 19, 98, 95, 22
 PLACES = 5
 STEP = 512
 ONE_SHOT = 1024
@@ -68,7 +68,9 @@ class Request:
     def header(self, name, default=None):
         for key, value in self._live().headers.items():
             if key.lower() == name.lower():
-                return value
+                # As mp_obj_new_str() in the firmware: UnicodeError without
+                # arguments for what is not UTF-8.
+                return str(value, "utf-8") if type(value) is bytes else value
         return default
 
     def readinto(self, buffer):
@@ -140,6 +142,8 @@ class Radio:
             raise OSError(what)
         if key is None or not 8 <= len(key) <= 63:
             raise ValueError("key required")
+        if channel not in (1, 5, 9, 13):
+            raise OSError(EINVAL)
         net.ssid, net.key, net.channel = ssid, key, channel
         net.epoch += 1
         if what == "silent":  # carried out, but the radio failed
@@ -153,13 +157,16 @@ class Radio:
         what = net.next("off")
         if type(what) is int:
             raise OSError(what)
-        if what != "stuck":
+        # As the real one: without a hotspot there is nothing to end, and the
+        # saved network stays.
+        if what != "stuck" and net.mode == net.MODE_HOTSPOT:
             net.gone()
 
     def release(self):
         net = self._held()
         net.calls.append("release")
-        net.gone()
+        if net.mode == net.MODE_HOTSPOT:
+            net.gone()
         net.holder = None
 
 

@@ -410,6 +410,7 @@
     if (key === shown) return;
     const first = shown === null;
     shown = key;
+    if (badge) badge.leave();
     const nodes = match ? roundView(match[1], parseInt(match[2], 16), practice)
       : (badge ? badge.start : startView)(location.hash.length > 1);
     while (view.firstChild) view.removeChild(view.firstChild);

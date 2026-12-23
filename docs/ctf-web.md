@@ -2,7 +2,7 @@
 
 In hotspot mode the badge is everything a player needs. It opens its own Wi-Fi network, serves the page of the [Model Citizens CTF](ctf.md) at `http://192.168.4.1/`, checks the answers and shows the leaderboard. There is no other server and no internet access. [`apps/ctf/web.py`](../apps/ctf/web.py) is the part of the [worker](ctf-worker.md) that does this, and [`badge.html`](../apps/ctf/www/badge.html) with [`badge.js`](../apps/ctf/www/badge.js) is the page.
 
-Host tests cover all of this against a stand-in for the radio and the server. No badge and no phone has run it. The image `tufty2350-ctf` is built with its access point locked, so `start` answers `radio` there.
+Host tests cover all of this against a stand-in for the radio and the server. No badge and no phone has run it. It needs the image `tufty2350-ctf` with the access point of task CTF12. In every other image `start` answers `radio`.
 
 The visitor's message form, the expert rounds, name resolution and a captive portal are not here. The place for the form is marked in the route list and in `badge.js`.
 
@@ -13,17 +13,17 @@ Only `start` in Controls opens the network. The worker then goes through these s
 1. Claim the radio. This ends a connection to a saved network.
 2. Draw a new key and start the network with WPA2 on the channel from the [settings](ctf-settings.md).
 3. Look at `znet.info()` until it reports an access point that is up. A call that returned is no proof.
-4. Load the five files through the store. They stay in memory, about 47 KB.
+4. Load the five files through the store. They stay in memory, about 49 KB.
 5. Listen on port 80.
 6. Begin the game, open admissions and answer `start`.
 
-A radio that is busy is asked five times and `info()` ten times, one second apart. If a step fails, the radio goes down again, `why` names the step, and the worker is back in `off`.
+A radio that is busy is asked five times and `info()` ten times, one second apart. If a step fails, the radio goes down again, `why` names the step, and the worker is back in `off`. A start that ends before step 2 has worked leaves the saved network connected.
 
 The key has 12 characters from `abcdefghijkmnpqrstuvwxyz23456789`, which is 60 random bits. There is no `l`, `o`, `0` or `1`, and nothing that a Wi-Fi QR code would have to escape. It is kept in memory only, and the next start draws another one.
 
 ## Stop
 
-`stop` closes admissions and the server, turns the radio off, ends the sessions and looks at `znet.info()` until it reports the radio as off. It tries for two seconds. The reply has one field for each part:
+`stop` closes admissions and the server, turns the radio off, ends the sessions and looks at `znet.info()` until it reports the radio as off, or a saved network if the hotspot never started. That takes up to three seconds. The reply has one field for each part:
 
 ```text
 {"sessions": True, "listeners": True, "radio": True}
@@ -44,11 +44,11 @@ Bounds:
 | --- | --- |
 | Requests at once | 5, and 4 phones in the network |
 | Body | 256 bytes |
-| Time for the body | 5 seconds |
+| Time for the body, and then to act on it | 5 seconds each |
 | Time for the store to save an award | 10 seconds, then `busy` |
 | Time to take a reply | 30 seconds |
 
-A body that is too long or too slow gets no reply, and the connection is closed. Each connection carries one request.
+A request that is over a limit gets no reply, and the connection is closed. Only a slow store is answered. Each connection carries one request.
 
 - `Host` has to be `192.168.4.1` or `192.168.4.1:80`, on every route. This refuses a foreign name that points at the badge.
 - A `POST` needs `Origin: http://192.168.4.1`. This refuses the page of another site, and a browser that sends no `Origin`. Firefox sends it since version 70.
@@ -58,7 +58,7 @@ A body that is too long or too slow gets no reply, and the connection is closed.
 
 A session belongs to a random 128-bit token, sent as the cookie `ctf` with 32 lowercase hex digits. The client draws the token and sends it with `join`. The badge binds it to the session. A `join` that is repeated with the same token gets the same session, so a lost reply costs nothing.
 
-The page sets the cookie itself, with `SameSite=Strict`, for one day. **It is not `HttpOnly`**, because the firmware's HTTP server can set no header but the type and length. Any script on the page could read it. The page therefore has a Content-Security-Policy that allows only the badge's own files, in a meta tag for the same reason, and it shows every name as text.
+The page sets the cookie itself, with `SameSite=Strict`, for one day. It keeps a token that the browser has, so a second tab or a second try joins the same session. A cookie without a time could go away when a phone closes the browser, and the nickname would be `taken` until the wearer ends the old session. **It is not `HttpOnly`**, because the firmware's HTTP server can set no header but the type and length. Any script on the page could read it. The page therefore has a Content-Security-Policy that allows only the badge's own files, in a meta tag for the same reason, and it shows every name as text.
 
 A token is worthless once its session has ended. The nickname alone never takes over a session.
 
@@ -84,7 +84,7 @@ A refused request has `{"err": code}`. What the game refuses has the status 200,
 | 200 | `busy` | Nothing is decided yet. Send the same request again after a second. |
 | 200 | `store` | Not saved. Send it again. |
 | 200 | `full` | `answer`: no room for more awards |
-| 400 | `args` | The body is no JSON object |
+| 400 | `args` | The body is no JSON object, or a text is not UTF-8 |
 | 403 | `denied` | Wrong `Host` or `Origin` |
 | 404 | `unknown` | No such route |
 | 405 | `args` | Wrong method |
@@ -142,7 +142,7 @@ answer = rounds.solve("lease", facts)
 - the nickname, the player's three rounds and points, and the leaderboard, which needs no session
 - the right answer goes to the badge by itself, and the page says that it is saved only after the badge has said so
 - a note that this network has no internet
-- after a request without a reply, a new try after 2, 4 and then every 8 seconds, with a line that says so
+- after a request without a reply, a new try after 2, 4 and then every 8 seconds, with a line that says so. After six tries the page stops and offers **Try again**. Each kind of request has one such series, and it ends when the player leaves the view.
 
 After a reload the cookie brings the session back. The page stores nothing else and asks only the badge. A round opened from a picture on the badge's screen belongs to the player there. The page then shows the six buttons to press, as the static site does.
 

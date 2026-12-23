@@ -33,6 +33,7 @@ UP_TRIES = 10  # looks at a network that is starting
 ITEMS = 5  # requests at once, as many as the server has places
 BODY_MAX = 256
 READ_MS = 5000  # for the body of a request
+ACT_MS = 5000  # to act on it, while memory is short
 ANSWER_MS = 10000  # for the store to save an award
 WRITE_MS = 30000  # for a reply
 PIECE = 1024  # of a reply: the most reply() and write() take
@@ -62,8 +63,11 @@ def no_memory(e):
     return isinstance(e, MemoryError) or not e.args
 
 
+BUSY = "the radio is busy"
+
+
 def missing():
-    """Why this image cannot start the network, or None."""
+    """Why the network cannot be started, or None. BUSY passes."""
     if znet is None:
         return "hotspot not in this image"
     try:
@@ -73,7 +77,7 @@ def missing():
     except OSError as e:
         if no_memory(e):
             raise
-        return "the radio does not work"
+        return BUSY if e.args[0] == EBUSY else "the radio does not work"
 
 
 def token_of(cookies):
@@ -242,9 +246,11 @@ class Web:
     def is_down(self):
         if znet is None:
             return True
+        # A station is not the CTF's. off() leaves it alone if the hotspot was
+        # never started.
         i = znet.info()
-        if self.radio is None:
-            return i["mode"] != znet.MODE_HOTSPOT  # a station is not the CTF's
+        if self.radio is None or i["mode"] == znet.MODE_STATION:
+            return i["mode"] != znet.MODE_HOTSPOT
         return i["mode"] == znet.MODE_OFF and i["phase"] == znet.PHASE_DOWN
 
     def row(self, on):
@@ -305,23 +311,29 @@ class Web:
     def step(self, item):
         """True once nothing is left to do for the request."""
         late = time.ticks_diff(_ticks(), item.due) >= 0
+        saving = item.stage == WAIT and item.out is None and item.data is None
+        # No stage is made again for ever, whatever fails in it.
+        if late and not saving:
+            item.req.close()
+            return True
         while item.stage == READ:
-            n = None
-            if item.n <= BODY_MAX:
-                n = item.req.readinto(memoryview(item.body)[item.n:])
-                if n is None and not late:
-                    return False
-            if n is None:  # too long, or too slow
+            if item.n > BODY_MAX:
                 item.req.close()
                 return True
+            n = item.req.readinto(memoryview(item.body)[item.n:])
+            if n is None:
+                return False
+            due = time.ticks_add(_ticks(), ACT_MS)
             item.n += n
             if n == 0:
-                item.stage = ACT
+                item.stage, item.due = ACT, due
         if item.stage == ACT:
             due = time.ticks_add(_ticks(), ANSWER_MS)
-            if item.out is None and item.data is None:
+            try:
                 item.out = self.act(item)
-            item.stage, item.due, late = WAIT, due, False
+            except UnicodeError:  # it has no arguments and is no lack of memory
+                item.out = self.refuse(item, 400, "args")
+            item.stage, item.due = WAIT, due
         if item.stage == WAIT:
             if item.data is None:
                 if item.out is None:
@@ -334,10 +346,7 @@ class Web:
                 return True
             due = time.ticks_add(_ticks(), WRITE_MS)
             item.req.reply(item.status, length=len(item.data), content_type=item.kind)
-            item.stage, item.due, late = WRITE, due, False
-        if late:
-            item.req.close()
-            return True
+            item.stage, item.due = WRITE, due
         item.at += item.req.write(memoryview(item.data)[item.at:item.at + PIECE])
         return item.at == len(item.data)
 

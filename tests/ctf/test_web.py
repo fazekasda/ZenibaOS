@@ -138,7 +138,7 @@ def solution(me, which, **changes):
 
 
 def is_down():
-    return N[0].mode == N[0].MODE_OFF and N[0].phase == N[0].PHASE_DOWN
+    return N[0].mode == N[0].MODE_STATION or N[0].mode == N[0].MODE_OFF and N[0].phase == N[0].PHASE_DOWN
 
 
 def stop(sh):
@@ -310,6 +310,23 @@ def case_bad_requests():
     a = join(sh, "Ada", T1)
     for body in (b"", b"{", b"[]", b"1", b"null", b"\xff\xfe", b"[" * 200, b'{"nick": "Bob"} x'):
         check(http(sh, "/api/join", body, T2) == (400, {"err": "args"}), "%r is no request" % body[:20])
+    # Bytes that are not UTF-8, five at once: none of them may keep its place.
+    for bad in (lambda: client("/api/join", b'{"nick": "\xff"}', T2), lambda: client("/api/me", token=T1, Cookie=b"ctf=\xff"),
+                lambda: client("/api/me", Host=b"\xff"), lambda: client("/api/join", {"nick": "Bob"}, T2, Origin=b"\xff")):
+        for c in [asks(sh, bad()) for _ in range(5)]:
+            ended(sh, c, 2000)
+            check(c.whole and (c.status, json.loads(c.data)) == (400, {"err": "args"}), "bytes that are no text (%r)" % (c.status,))
+        check(api(sh, "/api/me", token=T1)["nick"] == "Ada", "and the next request gets its reply")
+    # Whatever else fails without arguments does not keep a place for ever.
+    real = fake_znet.Request.header
+
+    def broken(*args):
+        raise OSError()
+
+    fake_znet.Request.header = broken
+    c = ended(sh, asks(sh, client("/api/me", token=T1)))
+    fake_znet.Request.header = real
+    check(c.closed and c.status is None and worker().W.web.items == [], "a request that cannot be worked on is given up")
     for nick in (None, 5, "", " ", "x" * 17, "é", ["Bob"], {"a": 1}):
         check(join(sh, nick, T2) == {"err": "nick"}, "%r is no nickname" % (nick,))
     for change, code in (({"id": "nope"}, "off"), ({"id": "relay"}, "off"), ({"id": None}, "off"), ({"id": ["lease"]}, "off"),
@@ -406,6 +423,8 @@ def case_start_fails():
         wait(sh, q)
         check(q[3] == (0, {"err": code}), "%r: %s (%r)" % (fail, code, q[3]))
         check(state(sh)[0] == "off" and state(sh)[1].endswith(why) and hello(sh)["open"] is False, "and says why (%r)" % (state(sh),))
+        check((net.mode == net.MODE_STATION) == (name in ("claim", "hotspot") and type(fail[name][0]) is int),
+              "without a hotspot the saved network stays")
         check(net.mode != net.MODE_HOTSPOT and net.holder is None and (net.server is None or net.server.closed), "the radio is down")
         net.fail = {}
         t.cs().page = page
@@ -436,12 +455,21 @@ def case_start_fails():
     check(is_down() and ["Radio", True, "off"] in admin(sh, "ready").get("rows", ()), "it goes on trying")
     done(sh)
 
+    h.case("a radio that is busy")
+    sh = up()
+    N[0].fail = {"capabilities": [fake_znet.EBUSY] * 2}
+    check(admin(sh, "start") == {"err": "busy"} and ["Mode", False, "the radio is busy"] in admin(sh, "ready").get("rows", ()),
+          "is no missing hotspot")
+    begin(sh)
+    check(stop(sh) == ALL, "and starts later")
+    done(sh)
+
     h.case("images without a hotspot")
     for net in (None, fake_znet, fake_znet.Net(watched)):
         sh = up()
         N[0] = net
         if type(net) is fake_znet.Net:
-            net.protected = False  # tufty2350-ctf as it is built by default
+            net.protected = False
         t.press(sh, t.HOME)
         z.stop(WK, z.occupant(WK))
         run(sh, 50)
@@ -499,7 +527,9 @@ def case_stop():
         send(["admin", ticket(), "start"], 60000)
         run(sh, 300 if fail else 6)
         check(state(sh)[0] == "off", "%r: the start is under way" % (fail,))
+        before = N[0].mode
         check(stop(sh) == ALL and N[0].holder is None, "Stop ends it")
+        check((N[0].mode == N[0].MODE_STATION) == (before == N[0].MODE_STATION), "and leaves the saved network alone if there was no hotspot")
         run(sh, 3000)
         check("hotspot" not in N[0].calls or is_down(), "and it stays down")
         done(sh)

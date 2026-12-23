@@ -19,7 +19,7 @@ CTF Controls is task CTF08. Until it is merged, the package has no `main.py`. Th
 | `off` | `the radio refused`, `the network did not start`, `the server did not start`, `cannot read the pages`, `badge.js is missing` or another file, `the radio did not go down` | A start of the hotspot failed. Controls can start again. |
 | `on` | `the hotspot went down` | The network ended during the game. Admissions are closed and phones cannot reach the badge. Nothing starts it again: stop the worker, start it with B and select Start. |
 | `off`, `on` | Empty | |
-| `stopping` | Empty | The hotspot is being taken down, for about two seconds at most. The other modes stop within one callback, so nobody sees this state there. |
+| `stopping` | Empty | The hotspot is being taken down, for about three seconds at most. The other modes stop within one callback, so nobody sees this state there. |
 
 `hello` works in every state. Without valid settings its `mode` and `season` are `None`.
 
@@ -49,10 +49,11 @@ CTF Controls is task CTF08. Until it is merged, the package has no `main.py`. Th
 - After `save` and `reset`, the worker reads the file and the season again and replies then. It does the same after `store` because of a changed file or an uncertain write. For other errors the draft is kept. After such a reply, get the state from `hello`: the new file can be `invalid`.
 - These two and `set`, `revert` and `start` are `busy` until that reply, although `state` is `nostore` while the worker reads. A client whose `save` timed out can send it again: `busy` means that the first one still runs. `get` and `site` answer `state` in that time.
 - In hotspot mode `start` replies once phones can connect, or once the radio is down again after a failure. That usually takes a few seconds. If the radio keeps refusing it can take half a minute. `hello` works meanwhile. To give up, send `stop`.
+- `start` is `busy` if the radio did not answer in time, and `Mode` in `ready` then says `the radio is busy`. Send it again.
 - `start` checks in this order: `dirty`, `radio`, then the season: `store` if it cannot be read, `season` if its rules are others. `reset` with the season's name removes the old rules and scores. A new season name keeps them. `reset` is `dirty` while the draft is not saved, because the draft would be gone.
 - `accept` in `get` is the draft in `off` and the running game's own value in `on`. It goes back to the saved one at the next start.
 - `key` and `open` with `True` answer `radio` once the network went down.
-- `stop` in hotspot mode can take two seconds, so give it a timeout of 5 or more. A field that is false in its reply means that this part was not seen to end, and `why` names it. The worker exits then too, and the firmware takes the network down with it, but nobody has checked that. A second `stop` during the first gets the reply, and the first gets `busy`.
+- `stop` in hotspot mode can take three seconds, so give it a timeout of 5 or more. A field that is false in its reply means that this part was not seen to end, and `why` names it. The worker exits then too, and the firmware takes the network down with it, but nobody has checked that. A second `stop` during the first gets the reply, and the first gets `busy`.
 - `stop` does not wait for the store. An award that the store has not begun is dropped. The client gets `PEER_GONE` and can send the answer again in the next game.
 - In `nostore` only `ready` and `stop` work, once a save or reset is over.
 - With a season that cannot be read, the state is `off`, the row `Scores` is not `ok`, and `why` is not empty. `start` reads the season again and answers `store` while that fails. `reset` deletes a damaged record. The reason goes away with the next season that can be read.
@@ -83,8 +84,8 @@ The start and the stop of the network are jobs like those of the store. A step t
 
 | What | Figure |
 | --- | --- |
-| `worker.py` | 27,520 bytes, limit 65,536 |
-| `web.py` | 15,679 bytes, limit 65,536 |
+| `worker.py` | 27,569 bytes, limit 65,536 |
+| `web.py` | 16,110 bytes, limit 65,536 |
 | Largest reply | 288 bytes as sent today (`get`), 321 with every string at its limit (`picks`), limit 512 |
 | Loaded modules of the package | About 55,000 bytes |
 | A full season of 64 players, two sessions and all their rounds | 42,848 bytes |
