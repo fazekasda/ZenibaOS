@@ -16,6 +16,7 @@
 //! | 4 | Fail, keep the failure | | | |
 //! | 5 | Fail with a failure | failure, 0 to 5 | | |
 //! | 6 | Observe | reading, `ZN_STATION_*` | refusal: 0 none, 1 join, 2 leave | |
+//! | 7 | RadioLost | | | |
 //!
 //! The action returned is `ZN_STATION_ACTION_*`.
 
@@ -105,6 +106,7 @@ pub extern "C" fn znx_station_step(now: u32, kind: i32, a: i32, b: i32, c: i32) 
         3 => Input::Off,
         4 => Input::Fail(None),
         5 => Input::Fail(failure(a)),
+        7 => Input::RadioLost,
         _ => Input::Observe(Observation {
             reading: reading(a),
             refused: match b {

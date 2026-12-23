@@ -242,6 +242,11 @@ int cyw43_wifi_join(cyw43_t *self, size_t ssid_len, const uint8_t *ssid, size_t 
     return 0;
 }
 
+/* station.c's power off (K08); no case here reaches it. */
+void cyw43_deinit(cyw43_t *self) {
+    (void)self;
+}
+
 int cyw43_wifi_leave(cyw43_t *self, int itf) {
     (void)self;
     (void)itf;

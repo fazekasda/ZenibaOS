@@ -124,6 +124,10 @@ static struct {
     uint32_t channel;   /* as the last join passed it */
     bool has_bssid;
     uint8_t join_bssid[6];
+    bool silent;         /* the chip answers nothing: each command waits 2 s */
+    bool dead;           /* and a power cycle does not help */
+    int lose;            /* this many commands get no answer */
+    int deinits;
     int calls;
     int rssi_calls, bssid_calls; /* radio commands, past LOG_MAX too */
     const char *log[LOG_MAX];
@@ -140,6 +144,19 @@ static void driver_entry(const char *name) {
     drv.calls++;
 }
 
+/* A command the chip does not answer blocks as the pinned driver does: up to
+ * 1 s to send and 1 s for the answer. */
+static bool unanswered(void) {
+    if (!drv.silent && drv.lose == 0) {
+        return false;
+    }
+    if (drv.lose > 0) {
+        drv.lose--;
+    }
+    now_ms += 2000;
+    return true;
+}
+
 static const char *logged(int i) {
     return i < drv.calls && i < LOG_MAX ? drv.log[i] : "";
 }
@@ -154,9 +171,8 @@ static struct {
 } wire[WIRE_MAX];
 static int wire_n;
 
-static err_t fake_output(struct netif *n, struct pbuf *p, const ip4_addr_t *dst) {
+static err_t fake_output(struct netif *n, struct pbuf *p) {
     (void)n;
-    (void)dst;
     if (wire_n < WIRE_MAX && p->tot_len <= FRAME_MAX) {
         wire[wire_n].len = pbuf_copy_partial(p, wire[wire_n].data, p->tot_len, 0);
         wire_n++;
@@ -164,8 +180,14 @@ static err_t fake_output(struct netif *n, struct pbuf *p, const ip4_addr_t *dst)
     return ERR_OK;
 }
 
+static err_t fake_ip_output(struct netif *n, struct pbuf *p, const ip4_addr_t *dst) {
+    (void)dst;
+    return n->linkoutput(n, p);
+}
+
 static err_t fake_netif_init(struct netif *n) {
-    n->output = fake_output;
+    n->linkoutput = fake_output;
+    n->output = fake_ip_output;
     n->mtu = 1500;
     n->hwaddr_len = 6;
     memcpy(n->hwaddr, drv.mac, 6);
@@ -248,6 +270,9 @@ int cyw43_wifi_leave(cyw43_t *self, int itf) {
     (void)self;
     (void)itf;
     driver_entry("leave");
+    if (unanswered()) {
+        return -CYW43_ETIMEDOUT;
+    }
     if (cyw43_poll == NULL) {
         /* The ioctl runs cyw43_ensure_up(), which powers the chip. */
         drv.powered = true;
@@ -261,6 +286,9 @@ int cyw43_wifi_get_rssi(cyw43_t *self, int32_t *rssi) {
     (void)self;
     driver_entry("rssi");
     drv.rssi_calls++;
+    if (unanswered()) {
+        return -CYW43_ETIMEDOUT;
+    }
     if (drv.rssi_ret != 0) {
         return drv.rssi_ret;
     }
@@ -272,6 +300,9 @@ int cyw43_wifi_get_bssid(cyw43_t *self, uint8_t bssid[6]) {
     (void)self;
     driver_entry("bssid");
     drv.bssid_calls++;
+    if (unanswered()) {
+        return -CYW43_ETIMEDOUT;
+    }
     if (drv.bssid_ret != 0) {
         return drv.bssid_ret;
     }
@@ -285,6 +316,28 @@ int cyw43_wifi_get_mac(cyw43_t *self, int itf, uint8_t mac[6]) {
     driver_entry("mac");
     memcpy(mac, drv.mac, 6);
     return 0;
+}
+
+/* cyw43_deinit() as the pinned driver does it: it takes the lock itself,
+ * stops DHCP and removes the netif, powers the chip off and resets its state. */
+void cyw43_deinit(cyw43_t *self) {
+    driver_entry("deinit");
+    drv.deinits++;
+    if (cyw43_poll == NULL) {
+        return;
+    }
+    harness_lock_enter();
+    if (self->itf_state & (1u << CYW43_ITF_STA)) {
+        struct netif *n = &self->netif[CYW43_ITF_STA];
+        dhcp_release_and_stop(n);
+        netif_remove(n);
+    }
+    self->itf_state = 0;
+    cyw43_poll = NULL;
+    drv.powered = false;
+    drv.link = CYW43_LINK_DOWN;
+    drv.silent = drv.dead;
+    harness_lock_exit();
 }
 
 /* The pinned cyw43_lwip.c function, line for line for IPv4, with the lock
@@ -1070,8 +1123,8 @@ static void case_radio_command_rate(void) {
     CHECK(drv.rssi_calls == 5 && drv.bssid_calls == 0);
 
     /* A failed read is not repeated on every pass either. */
-    drv.rssi_ret = -CYW43_EIO;
-    drv.bssid_ret = -CYW43_EIO;
+    drv.rssi_ret = -CYW43_EPERM;
+    drv.bssid_ret = -CYW43_EPERM;
     drv.rssi_calls = drv.bssid_calls = 0;
     for (int i = 0; i < 4000; i++) {
         pass_later(5);
@@ -1243,6 +1296,168 @@ static void case_no_key_copy(void) {
     pass();
 }
 
+/* The service loop for `ms` or until the radio is silent. Returns the time
+ * it took, or 0 when the radio stayed in use. */
+static uint32_t until_silent(uint32_t ms) {
+    uint32_t start = now_ms;
+    while (now_ms - start < ms) {
+        now_ms += 5;
+        observe();
+        if (zn_station_silent(&st)) {
+            return now_ms - start;
+        }
+    }
+    return 0;
+}
+
+static void case_silent_found(void) {
+    reset("silent radio found");
+    CHECK(bring_up(1));
+    drv.silent = true;
+    drv.rssi_calls = drv.bssid_calls = 0;
+    uint32_t took = until_silent(20000);
+    CHECK(took != 0 && took <= 10000);
+    CHECK(drv.rssi_calls == 3 && drv.bssid_calls == 0);
+    CLEAN();
+    pass();
+}
+
+static void case_answered_resets(void) {
+    reset("answered commands reset");
+    CHECK(bring_up(1));
+    for (int i = 0; i < 10; i++) {
+        drv.lose = 2;
+        CHECK(until_silent(8000) == 0 && drv.lose == 0);
+    }
+    /* A command the driver never sent says nothing either way. */
+    drv.lose = 2;
+    CHECK(until_silent(5000) == 0);
+    drv.rssi_ret = -CYW43_EPERM;
+    CHECK(until_silent(20000) == 0);
+    CLEAN();
+    pass();
+}
+
+static void case_link_failures(void) {
+    static const int links[] = {CYW43_LINK_BADAUTH, CYW43_LINK_NONET, CYW43_LINK_FAIL, CYW43_LINK_DOWN};
+    reset("link failures do not restart");
+    CHECK(bring_up(1));
+    for (int i = 0; i < 4; i++) {
+        radio_drop(links[i]);
+        CHECK(until_silent(40000) == 0);
+        zn_station_config_t c = config(1);
+        CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) == 0);
+        CHECK(until_silent(40000) == 0);
+        drv.join_ret = -CYW43_EPERM;
+        CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) != 0);
+        CHECK(until_silent(1000) == 0);
+        drv.join_ret = 0;
+    }
+    CHECK(drv.deinits == 0);
+    CLEAN();
+    pass();
+}
+
+static void case_silent_without_link(void) {
+    reset("silent radio without a link");
+    zn_station_config_t c = config(1);
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == 0);
+    drv.silent = true;
+    CHECK(until_silent(20000) == 0); /* no command, nothing to learn */
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_LEAVE, NULL) == 0);
+    uint32_t took = until_silent(20000);
+    CHECK(took != 0 && took <= 8000);
+    CLEAN();
+    pass();
+}
+
+static void case_join_asks_first(void) {
+    reset("join asks a silent radio first");
+    CHECK(bring_up(1));
+    drv.silent = true;
+    zn_station_config_t c = config(1);
+    drv.calls = 0;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) == -CYW43_ETIMEDOUT);
+    CHECK(strcmp(logged(0), "leave") == 0 && strcmp(logged(1), "set_up") == 0);
+    CHECK(strcmp(logged(2), "bssid") == 0 && drv.calls == 3);
+    CHECK(observe().refused);
+    CLEAN();
+    pass();
+}
+
+static int netifs(void) {
+    int n = 0;
+    struct netif *i;
+    NETIF_FOREACH(i) {
+        n++;
+    }
+    return n;
+}
+
+static void case_restart(void) {
+    reset("restart the radio");
+    zn_station_config_t c = config(1);
+    CHECK(bring_up(1));
+    int before = netifs();
+    for (int i = 0; i < 50; i++) {
+        drv.silent = true;
+        CHECK(until_silent(20000) != 0);
+        /* Nothing goes to the chip that does not answer. */
+        wire_n = 0;
+        zn_station_mute(&st);
+        zn_station_power_off(&st);
+        CHECK(wire_n == 0 && !drv.powered && cyw43_poll == NULL);
+        CHECK(netifs() == before - 1);
+        CHECK(!zn_station_silent(&st));
+        zn_station_observation_t o = observe();
+        CHECK(o.reading == ZN_STATION_IDLE && !(snap.valid & ZN_LINK_HAS_SSID));
+        CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) == 0);
+        CHECK(drv.powered && drv.pm_at_join == CYW43_NONE_PM);
+        radio_associate();
+        serve();
+        CHECK(observe().reading == ZN_STATION_UP);
+        CHECK(netifs() == before);
+    }
+    CHECK(drv.deinits == 50);
+    CLEAN();
+    pass();
+}
+
+static void case_silent_for_good(void) {
+    reset("silent for good");
+    CHECK(bring_up(1));
+    drv.silent = drv.dead = true;
+    CHECK(until_silent(20000) != 0);
+    zn_station_mute(&st);
+    zn_station_power_off(&st);
+    zn_station_config_t c = config(1);
+    /* Each retry of a chip that stays dead costs one command and no join. */
+    for (int i = 0; i < 20; i++) {
+        drv.calls = 0;
+        CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) != 0);
+        for (int j = 0; j < drv.calls; j++) {
+            CHECK(strcmp(logged(j), "join") != 0 && strcmp(logged(j), "pm") != 0);
+        }
+        (void)until_silent(8000);
+        zn_station_mute(&st);
+        zn_station_power_off(&st);
+    }
+    CLEAN();
+    pass();
+}
+
+static void case_access_point(void) {
+    reset("access point");
+    CHECK(bring_up(1));
+    drv.silent = true;
+    cyw43_state.itf_state |= 1u << CYW43_ITF_AP;
+    CHECK(until_silent(30000) == 0);
+    cyw43_state.itf_state &= ~(1u << CYW43_ITF_AP);
+    CHECK(until_silent(20000) != 0);
+    CLEAN();
+    pass();
+}
+
 int main(void) {
     harness_lock_enter();
     lwip_init();
@@ -1262,6 +1477,14 @@ int main(void) {
     case_lock_ownership();
     case_channel_and_bssid();
     case_no_key_copy();
+    case_silent_found();
+    case_answered_resets();
+    case_link_failures();
+    case_silent_without_link();
+    case_join_asks_first();
+    case_restart();
+    case_silent_for_good();
+    case_access_point();
     reset("teardown");
     if (failures == 0) {
         printf("station host tests: ok\n");

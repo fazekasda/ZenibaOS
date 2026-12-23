@@ -2411,12 +2411,12 @@ PYDUP
           "$src/firmware/net" ${cyw43Src} ${lwipSrc} "$TMPDIR/station" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 32
+        test "$(grep -c '^ok   ' test-log)" -eq 45
         grep -qx 'station host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
         grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
-        test "$(grep -c '^ok   mutant [0-9][0-9]* caught by: ' test-log)" -eq 14
+        test "$(grep -c '^ok   mutant [0-9][0-9]* caught by: ' test-log)" -eq 19
         grep -qx 'station harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"
@@ -3280,6 +3280,7 @@ PYDUP
       grep -qx 'ok   service restart test (status 0)' test-log
       grep -qx 'ok   mutant seeding 1, 1 caught by: service_restart' test-log
       grep -qx 'ok   mutant without the stop cut caught by: service_restart' test-log
+      grep -qx 'ok   mutant without the power off caught by: radio_recovery' test-log
       grep -qx 'ok   a pool of 16 does not compile' test-log
       grep -qx 'service restart host tests: ok' test-log
       mkdir "$out"

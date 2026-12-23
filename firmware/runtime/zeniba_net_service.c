@@ -343,6 +343,24 @@ static void observe(uint32_t now) {
     S.reading = o.reading;
     int refused = o.refused ? (S.last_action == 2 ? 2 : 1) : 0;
     run_action(znx_station_step(now, 6, o.reading, refused, 0));
+    // K08: the radio stopped answering. The link fails, which ends the
+    // connections of its epoch, and the chip is powered off. The station rules
+    // start it again after their usual pause. Not while the service stops: its
+    // leave already ends the link.
+    if (S.running && zn_station_silent(&S.st)) {
+        S.stats.radio_resets++;
+        zn_station_mute(&S.st);
+        (void)znx_station_step(now, 7, 0, 0, 0);
+        znx_station_link(&S.link);
+        if (S.link.interface_epoch != S.epoch) {
+            new_interface_epoch(S.link.interface_epoch);
+        }
+        zn_station_power_off(&S.st);
+        memset(&snap, 0, sizeof snap);
+        CYW43_THREAD_ENTER
+        S.reading = zn_station_observe(&S.st, &snap).reading;
+        CYW43_THREAD_EXIT
+    }
     znx_station_link(&S.link);
     if (S.link.interface_epoch != S.epoch) {
         new_interface_epoch(S.link.interface_epoch);
