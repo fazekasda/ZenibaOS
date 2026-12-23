@@ -218,6 +218,8 @@
               ffmpeg
               v4l-utils
               glib
+              iw
+              tcpdump
             ];
           };
         }
@@ -787,9 +789,12 @@
               }
               ''
                 status=0
-                cp -r ${./tools/hwbench} hwbench
-                chmod -R u+w hwbench
-                python3 -m unittest discover -s hwbench -v > test-log 2>&1 || status=$?
+                # The CTF run's tests use the game's own rounds and screens.
+                mkdir tools apps
+                cp -r ${./tools/hwbench} tools/hwbench
+                cp -r ${./apps/ctf} apps/ctf
+                chmod -R u+w tools apps
+                python3 -m unittest discover -s tools/hwbench -v > test-log 2>&1 || status=$?
                 cat test-log
                 [ "$status" -eq 0 ]
                 mkdir "$out"
