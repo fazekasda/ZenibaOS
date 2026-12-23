@@ -1141,7 +1141,7 @@ CMAKE
 
   # The bench image of panic recovery: the module _zeniba_panic_test and the
   # Rust function it calls exist in this runtime copy and library alone.
-  # serviceLink checks that the normal and full images have neither.
+  # serviceLink checks that the normal, full, CTF and stuck-shutdown images have neither.
   panicTestRuntime = pkgs.runCommand "netnative-test-panic-runtime" { } ''
     mkdir -p "$out"
     cp -r ${netRuntime}/runtime ${netRuntime}/net "$out/"
@@ -5248,7 +5248,7 @@ CMAKE
           || { say "FAIL zeniba_soft_reset_begin does not cover the network stop"; exit 1; }
         say "ok   zeniba_soft_reset_begin: znc_arm, zo_shutdown, znl_reset, zns_vm_end, znb_reset, znc_disarm"
         # The test-only stall.
-        for e in "$elf" ${fullImage}/zenibaos-netnative.elf; do
+        for e in "$elf" ${fullImage}/zenibaos-netnative.elf ${ctfImage}/zenibaos-ctf.elf; do
           if arm-none-eabi-nm "$e" | grep -qE " znc_test_stuck_shutdown\$"; then
             say "FAIL $e contains the test-only stuck shutdown"; exit 1
           fi
@@ -5256,7 +5256,7 @@ CMAKE
             say "FAIL $e carries the test board name"; exit 1
           fi
         done
-        say "ok   the native and full images have no test-only stuck shutdown"
+        say "ok   the native, full and CTF images have no test-only stuck shutdown"
         stuck=${stuckShutdownImage}/zenibaos-netnative-test-stuck-shutdown.elf
         arm-none-eabi-nm "$stuck" | grep -qE " [Tt] znc_test_stuck_shutdown\$" \
           || { say "FAIL the stuck-shutdown image lacks the stall"; exit 1; }
@@ -5265,14 +5265,14 @@ CMAKE
         say "ok   the stuck-shutdown image has the stall and its test board name"
         # K11: the images reboot on a Rust panic; only the test image can
         # raise one on demand.
-        for e in "$elf" ${fullImage}/zenibaos-netnative.elf; do
+        for e in "$elf" ${fullImage}/zenibaos-netnative.elf "$stuck" ${ctfImage}/zenibaos-ctf.elf; do
           arm-none-eabi-nm "$e" | grep -qE " [Tt] zeniba_panic_reboot\$" \
             || { say "FAIL $e lacks panic recovery"; exit 1; }
           if arm-none-eabi-nm "$e" | grep -qE " (zeniba_panic_test_inject|zeniba_panic_test_module)\$"; then
             say "FAIL $e contains the test-only panic injector"; exit 1
           fi
         done
-        say "ok   the native and full images recover from a panic and have no injector"
+        say "ok   the native, full, CTF and stuck-shutdown images recover from a panic and have no injector"
         for s in zeniba_panic_test_inject zeniba_panic_test_module zeniba_panic_reboot; do
           arm-none-eabi-nm ${panicTestImage}/zenibaos-netnative-test-panic.elf | grep -qE " [TtRrDd] $s\$" \
             || { say "FAIL the panic test image lacks $s"; exit 1; }
