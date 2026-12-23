@@ -86,15 +86,15 @@ The start and the stop of the network are jobs like those of the store. A step t
 
 | What | Figure |
 | --- | --- |
-| `worker.py` | 29,905 bytes, limit 65,536 |
-| `web.py` | 17,827 bytes, limit 65,536 |
+| `worker.py` | 29,964 bytes, limit 65,536 |
+| `web.py` | 21,076 bytes, limit 65,536 |
 | Largest reply | 288 bytes as sent today (`get`), 321 with every string at its limit (`picks`), limit 512 |
 | Loaded modules of the package | About 55,000 bytes |
 | A full season of 64 players, two sessions and all their rounds | 42,848 bytes |
 
 The memory figures are from the 64-bit test port and vary by a few hundred bytes. The build prints them to the console and leaves them out of its output, which is the same in every build. The badge's words are half as wide, so less is expected there. The worker has no heap of its own: both instances and the shell share one of 8,259,072 bytes in the PSRAM ([limits](author-guide.md#limits)). The CTF worker takes about 1.2% of it by the figures of the test port.
 
-A page of `cards` or `picks` is made once for each session and challenge and kept until the session ends.
+The facts of a round are made once for each session and challenge, for its cards, its picks and its first answer. They and the pages of `cards` and `picks` are kept until the session ends.
 
 ## Tests
 
@@ -112,7 +112,7 @@ nix build -L .#checks.x86_64-linux.ctf-worker-tests
 None of these has been measured.
 
 - **Load time.** The shell waits 1 second (`WORKER_START_MS`) for the worker's `start()`. A slower load can meet the shell's own work on the public volume, as described [in the contract](ctf-interfaces.md#frozen-services). Measure with an empty and with a full public volume, at boot and with B.
-- **The slowest round.** The `cache` round of seed 2340477782 draws the most random numbers. `rounds.cards()` takes about 20 times as long for it as for another seed: 3 to 11 ms against 0.14 to 0.6 ms on the test port, depending on the clock of the desktop computer. On the badge the first `cards`, the first `picks` and the first answer each make the round, and the worker answers nobody else meanwhile.
+- **The slowest round.** The `cache` round of seed 2340477782 draws the most random numbers. `rounds.cards()` takes about 20 times as long for it as for another seed: 3 to 11 ms against 0.14 to 0.6 ms on the test port, depending on the clock of the desktop computer. On the badge the first of `cards`, `picks` and an answer makes the round, and the worker answers nobody else meanwhile.
 - **Two cores.** On the host the shell and the worker take turns. On the badge they run at once without a lock.
 - **Flash pauses.** An erase stops core 1. Measure `hello` during an award and a save.
 - **Memory.** Free heap with Citizen in the foreground, a full season and two sessions, and again after an hour of play.
