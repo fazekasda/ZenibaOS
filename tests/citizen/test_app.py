@@ -389,10 +389,11 @@ class Picker(unittest.TestCase):
     def test_wraps_both_ways_and_opens_on_the_first(self):
         b = Badge()
         titles = []
-        for mask in (B, DOWN, DOWN, DOWN, UP, UP, UP):
+        for mask in (B, DOWN, DOWN, DOWN, DOWN, UP, UP, UP, UP):
             b.press(mask)
             titles.append(b.shown[2])
-        self.assertEqual(titles, ["ESCAPE", "PACKET", "CIRCUIT", "ESCAPE", "CIRCUIT", "PACKET", "ESCAPE"])
+        self.assertEqual(titles, ["ESCAPE", "PACKET", "CIRCUIT", "CAPTURE", "ESCAPE",
+                                  "CAPTURE", "CIRCUIT", "PACKET", "ESCAPE"])
         for label in ("A BACK", "B PLAY", "C HIDE"):
             self.assertIn(label, b.shown)
         b.press(DOWN, A)
