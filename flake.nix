@@ -637,9 +637,9 @@
           tufty2350-boardtest = boardServices.check;
           panic-recovery-tests = pkgs.runCommandCC "check-panic-recovery" { } ''
             cc -std=c11 -Wall -Wextra -Werror \
-              -I ${./firmware/runtime} \
+              -I ${./experiment/netnative/panic} \
               -I ${./experiment/netnative/test/native/shutdown_cover/fakehw} \
-              ${./experiment/netnative/test/native/shutdown_cover/host_panic.c} \
+              ${./experiment/netnative/panic/host_panic.c} \
               -o host-panic
             ./host-panic
             touch "$out"

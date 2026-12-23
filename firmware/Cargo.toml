@@ -12,8 +12,11 @@ crate-type = ["staticlib"]
 # Export the supervisor's C entry points for the threaded MicroPython runtime
 # instead of the LED bring-up loop.
 vm = []
-# The dedicated K11 bench image enables this fault injection.
-panic_test = []
+# K11: a panic is recorded and reboots the badge. Only the Arm libraries of the
+# native network images enable it; their C side defines zeniba_panic_reboot.
+panic_record = []
+# The fault injection of the K11 bench image.
+panic_test = ["panic_record"]
 # Opt-in skeleton for the native network service (plan task N04). Empty for
 # now: N04b adds the C/Rust ABI records behind it.
 net_native = []

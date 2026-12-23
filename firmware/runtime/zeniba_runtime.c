@@ -30,7 +30,6 @@
 // and the bench procedure.
 
 #include <string.h>
-#include "zeniba_panic.h"
 
 #include "py/gc.h"
 #include "py/mperrno.h"
@@ -1116,15 +1115,6 @@ void zeniba_vm_ready(void) {
     if (core() != 0) {
         return;
     }
-    static bool panic_boot_handled;
-    if (!panic_boot_handled) {
-        panic_boot_handled = true;
-        zeniba_panic_record_t record;
-        if (zeniba_panic_report(&record)) {
-            mp_printf(&mp_plat_print, "Rust panic on core %u (file %08x, line %u)\n",
-                (unsigned)record.core, (unsigned)record.file_id, (unsigned)record.line);
-        }
-    }
     fin_queue_clear();
     finalise_running = false;
     vm_roots_clear();
@@ -2196,20 +2186,6 @@ static mp_obj_t zeniba_stats(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_stats_obj, zeniba_stats);
 
-static mp_obj_t zeniba_last_panic(void) {
-    zeniba_panic_record_t record;
-    if (!zeniba_panic_report(&record)) {
-        return mp_const_none;
-    }
-    mp_obj_t fields[] = {
-        MP_OBJ_NEW_SMALL_INT(record.core),
-        mp_obj_new_int_from_uint(record.file_id),
-        MP_OBJ_NEW_SMALL_INT(record.line),
-    };
-    return mp_obj_new_tuple(MP_ARRAY_SIZE(fields), fields);
-}
-static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_last_panic_obj, zeniba_last_panic);
-
 static const mp_rom_map_elem_t zeniba_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__zeniba) },
     { MP_ROM_QSTR(MP_QSTR_init), MP_ROM_PTR(&zeniba_init_obj) },
@@ -2246,7 +2222,6 @@ static const mp_rom_map_elem_t zeniba_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_core1_reusable), MP_ROM_PTR(&zeniba_core1_reusable_obj) },
     { MP_ROM_QSTR(MP_QSTR_retire_core1), MP_ROM_PTR(&zeniba_retire_core1_obj) },
     { MP_ROM_QSTR(MP_QSTR_stats), MP_ROM_PTR(&zeniba_stats_obj) },
-    { MP_ROM_QSTR(MP_QSTR_last_panic), MP_ROM_PTR(&zeniba_last_panic_obj) },
     { MP_ROM_QSTR(MP_QSTR_EXIT), MP_ROM_PTR(&exit_obj) },
     { MP_ROM_QSTR(MP_QSTR_BUSY), MP_ROM_INT(ZENIBA_ERR_BUSY) },
     { MP_ROM_QSTR(MP_QSTR_DENIED), MP_ROM_INT(ZENIBA_ERR_DENIED) },
@@ -2262,24 +2237,3 @@ const mp_obj_module_t zeniba_module = {
 };
 
 MP_REGISTER_MODULE(MP_QSTR__zeniba, zeniba_module);
-
-#ifdef ZENIBA_PANIC_TEST
-extern _Noreturn void zeniba_panic_test_inject(void);
-
-static mp_obj_t panic_test_inject(void) {
-    zeniba_panic_test_inject();
-}
-static MP_DEFINE_CONST_FUN_OBJ_0(panic_test_inject_obj, panic_test_inject);
-
-static const mp_rom_map_elem_t panic_test_globals_table[] = {
-    { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__zeniba_panic_test) },
-    { MP_ROM_QSTR(MP_QSTR_inject), MP_ROM_PTR(&panic_test_inject_obj) },
-};
-static MP_DEFINE_CONST_DICT(panic_test_globals, panic_test_globals_table);
-
-const mp_obj_module_t zeniba_panic_test_module = {
-    .base = { &mp_type_module },
-    .globals = (mp_obj_dict_t *)&panic_test_globals,
-};
-MP_REGISTER_MODULE(MP_QSTR__zeniba_panic_test, zeniba_panic_test_module);
-#endif

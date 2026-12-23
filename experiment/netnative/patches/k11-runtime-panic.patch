@@ -1,0 +1,55 @@
+--- a/firmware/runtime/zeniba_runtime.c
++++ b/firmware/runtime/zeniba_runtime.c
+@@ -48,6 +48,7 @@
+ #include "zeniba_ipc.h"
+ #include "zeniba_ipc_py.h"
+ #include "zeniba_loader.h"
++#include "zeniba_panic.h"
+ #include "zeniba_net_life.h"
+ #include "zeniba_ops.h"
+ #include "zeniba_op_open.h"
+@@ -1188,6 +1189,15 @@
+     if (core() != 0) {
+         return;
+     }
++    static bool panic_boot_handled;
++    if (!panic_boot_handled) {
++        panic_boot_handled = true;
++        zeniba_panic_record_t record;
++        if (zeniba_panic_report(&record)) {
++            mp_printf(&mp_plat_print, "Rust panic on core %u (file %08x, line %u)\n",
++                (unsigned)record.core, (unsigned)record.file_id, (unsigned)record.line);
++        }
++    }
+     fin_queue_clear();
+     finalise_running = false;
+     vm_roots_clear();
+@@ -2289,6 +2299,20 @@
+ }
+ static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_stats_obj, zeniba_stats);
+ 
++static mp_obj_t zeniba_last_panic(void) {
++    zeniba_panic_record_t record;
++    if (!zeniba_panic_report(&record)) {
++        return mp_const_none;
++    }
++    mp_obj_t fields[] = {
++        MP_OBJ_NEW_SMALL_INT(record.core),
++        mp_obj_new_int_from_uint(record.file_id),
++        MP_OBJ_NEW_SMALL_INT(record.line),
++    };
++    return mp_obj_new_tuple(MP_ARRAY_SIZE(fields), fields);
++}
++static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_last_panic_obj, zeniba_last_panic);
++
+ static const mp_rom_map_elem_t zeniba_module_globals_table[] = {
+     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__zeniba) },
+     { MP_ROM_QSTR(MP_QSTR_init), MP_ROM_PTR(&zeniba_init_obj) },
+@@ -2325,6 +2349,7 @@
+     { MP_ROM_QSTR(MP_QSTR_core1_reusable), MP_ROM_PTR(&zeniba_core1_reusable_obj) },
+     { MP_ROM_QSTR(MP_QSTR_retire_core1), MP_ROM_PTR(&zeniba_retire_core1_obj) },
+     { MP_ROM_QSTR(MP_QSTR_stats), MP_ROM_PTR(&zeniba_stats_obj) },
++    { MP_ROM_QSTR(MP_QSTR_last_panic), MP_ROM_PTR(&zeniba_last_panic_obj) },
+     { MP_ROM_QSTR(MP_QSTR_EXIT), MP_ROM_PTR(&exit_obj) },
+     { MP_ROM_QSTR(MP_QSTR_BUSY), MP_ROM_INT(ZENIBA_ERR_BUSY) },
+     { MP_ROM_QSTR(MP_QSTR_DENIED), MP_ROM_INT(ZENIBA_ERR_DENIED) },

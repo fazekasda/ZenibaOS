@@ -18,9 +18,9 @@ add_custom_target(rust_firmware
     VERBATIM
 )
 
-add_executable(zenibaos board.c runtime/zeniba_panic.c)
+add_executable(zenibaos board.c)
 add_dependencies(zenibaos rust_firmware)
-target_link_libraries(zenibaos PRIVATE "${rust_archive}" pico_stdlib hardware_watchdog)
+target_link_libraries(zenibaos PRIVATE "${rust_archive}" pico_stdlib)
 pico_set_program_name(zenibaos "ZenibaOS")
 pico_add_extra_outputs(zenibaos)
 

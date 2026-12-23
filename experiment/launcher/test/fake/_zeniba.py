@@ -272,10 +272,6 @@ def _sample_heap():
     return h
 
 
-def last_panic():
-    return None
-
-
 def stats():
     m = _ipc()
     _, used, total, peak = _sample_heap()

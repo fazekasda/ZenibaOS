@@ -532,7 +532,7 @@ let
           "$3 ~ /^zeniba_sv_/"
         ]
         [
-          "cargo rustc --frozen --release --lib --features vm,net_native --target ${rustTarget} --target-dir \"$TMPDIR/target\" -- --cfg zeniba_net_service\n"
+          "cargo rustc --frozen --release --lib --features vm,net_native,panic_record --target ${rustTarget} --target-dir \"$TMPDIR/target\" -- --cfg zeniba_net_service\n"
           "$3 ~ /^(zeniba_sv_|znx_)/"
         ]
         old.buildPhase;
@@ -558,7 +558,10 @@ let
             ./patches/runtime-shutdown-cover.patch
             ./patches/k03-runtime-stack.patch
             ./patches/k03-http-header.patch
+            ./patches/k11-runtime-panic.patch
             ./stack
+            ./panic/zeniba_panic.c
+            ./panic/zeniba_panic.h
           ];
         };
         nativeBuildInputs = [ pkgs.patch ];
@@ -579,6 +582,9 @@ let
         for p in k03-runtime-stack k03-http-header; do
           (cd "$out/runtime" && patch -s -p3 --fuzz=0 --no-backup-if-mismatch < "$src/experiment/netnative/patches/$p.patch")
         done
+        # K11: a Rust panic reboots the badge and the next boot reports it.
+        cp "$src/experiment/netnative/panic/"zeniba_panic.[ch] "$out/runtime/"
+        (cd "$out/runtime" && patch -s -p3 --fuzz=0 --no-backup-if-mismatch < "$src/experiment/netnative/patches/k11-runtime-panic.patch")
         grep -q 'zns_vm_start();' "$out/runtime/zeniba_runtime.c"
         grep -q 'zns_vm_end();' "$out/runtime/zeniba_runtime.c"
         test "$(grep -c 'znlg_owner_stopped(' "$out/runtime/zeniba_runtime.c")" -eq 2
@@ -600,6 +606,7 @@ target_sources(usermod_zeniba INTERFACE
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_cover.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_cyw43_hook.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_stack_guard.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_panic.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/station.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/ipconfig.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/resolver.c
@@ -1092,37 +1099,57 @@ CMAKE
     };
   });
 
-  # K11 bench image. Only this build includes the Rust injection entry point
-  # and the Python module that invokes it.
+  # ---- TEST ONLY: an injected Rust panic (K11) -------------------------------
+
+  # The bench image of panic recovery: the module _zeniba_panic_test and the
+  # Rust function it calls exist in this runtime copy and library alone.
+  # serviceLink checks that the normal and full images have neither.
+  panicTestRuntime = pkgs.runCommand "netnative-test-panic-runtime" { } ''
+    mkdir -p "$out"
+    cp -r ${netRuntime}/runtime ${netRuntime}/net "$out/"
+    chmod -R u+w "$out"
+    cp ${./panic/zeniba_panic_test.c} "$out/runtime/zeniba_panic_test.c"
+    cat >> "$out/runtime/micropython.cmake" <<'CMAKE'
+
+# TEST ONLY (tufty2350-netnative-test-panic): an injected Rust panic.
+target_sources(usermod_zeniba INTERFACE
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_panic_test.c
+)
+CMAKE
+  '';
+
   panicTestLib = netRuntimeLib.overrideAttrs (old: {
-    pname = "zenibaos-runtime-panic-test-${rustTarget}";
-    buildPhase = builtins.replaceStrings
-      [ "--features vm,net_native " "(zeniba_sv_|znx_)" ]
-      [ "--features vm,net_native,panic_test " "(zeniba_sv_|znx_|zeniba_panic_test_inject$)" ]
-      old.buildPhase;
+    pname = "zenibaos-runtime-net-test-panic-${rustTarget}";
+    buildPhase =
+      assert pkgs.lib.hasInfix "net_native,panic_record " old.buildPhase;
+      assert pkgs.lib.hasInfix "(zeniba_sv_|znx_)/" old.buildPhase;
+      builtins.replaceStrings
+        [ "net_native,panic_record " "(zeniba_sv_|znx_)/" ]
+        [ "net_native,panic_test " "(zeniba_sv_|znx_|zeniba_panic_test_inject$)/" ]
+        old.buildPhase;
   });
 
   panicTestImage = image.overrideAttrs (old: {
     pname = "tufty2350-zeniba-netnative-test-panic";
     objectSeed = image.objects;
     postUnpack = old.postUnpack + ''
+
+      # TEST ONLY: the panic injector, and a board name that says so.
+      substituteInPlace $board/usermodules.cmake --replace-fail \
+        "include(${netRuntime}/runtime/micropython.cmake)" \
+        "include(${panicTestRuntime}/runtime/micropython.cmake)"
       substituteInPlace $board/usermodules.cmake --replace-fail \
         'set(ZENIBA_RUST_LIB ${netRuntimeLib}/lib/libzenibaos.a)' \
         'set(ZENIBA_RUST_LIB ${panicTestLib}/lib/libzenibaos.a)'
-      cat >> "$board/usermodules.cmake" <<'CMAKE'
-      target_compile_definitions(usermod_zeniba INTERFACE ZENIBA_PANIC_TEST)
-      # MicroPython preprocesses its module and qstr tables separately.
-      list(APPEND MICROPY_CPP_DEF_EXTRA ZENIBA_PANIC_TEST)
-      CMAKE
-      substituteInPlace "$board/mpconfigboard.h" --replace-fail \
-        "Pimoroni Tufty 2350 (ZenibaOS netnative)" \
-        "Pimoroni Tufty 2350 (ZenibaOS netnative TEST Rust panic)"
+      sed -i 's|"Pimoroni Tufty 2350 (ZenibaOS netnative)"|"Pimoroni Tufty 2350 (ZenibaOS netnative TEST Rust panic)"|' $board/mpconfigboard.h
+      grep -q 'ZenibaOS netnative TEST Rust panic' $board/mpconfigboard.h
     '';
     installPhase =
-      builtins.replaceStrings [ "zenibaos-netnative" ] [ "zenibaos-netnative-test-panic" ]
+      builtins.replaceStrings [ "zenibaos-netnative" "${netRuntimeLib}" ]
+        [ "zenibaos-netnative-test-panic" "${panicTestLib}" ]
         old.installPhase;
     meta = old.meta // {
-      description = "TEST ONLY: Native Tufty image with a Rust panic injection module";
+      description = "TEST ONLY: the native image with an injected Rust panic, for the K11 bench run";
     };
   });
 
@@ -5024,6 +5051,21 @@ CMAKE
         arm-none-eabi-strings -n 8 "$stuck" | grep -q 'Pimoroni Tufty 2350 (ZenibaOS netnative TEST stuck shutdown)' \
           || { say "FAIL the stuck-shutdown image lacks its board name"; exit 1; }
         say "ok   the stuck-shutdown image has the stall and its test board name"
+        # K11: the images reboot on a Rust panic; only the test image can
+        # raise one on demand.
+        for e in "$elf" ${fullImage}/zenibaos-netnative.elf; do
+          arm-none-eabi-nm "$e" | grep -qE " [Tt] zeniba_panic_reboot\$" \
+            || { say "FAIL $e lacks panic recovery"; exit 1; }
+          if arm-none-eabi-nm "$e" | grep -qE " (zeniba_panic_test_inject|zeniba_panic_test_module)\$"; then
+            say "FAIL $e contains the test-only panic injector"; exit 1
+          fi
+        done
+        say "ok   the native and full images recover from a panic and have no injector"
+        for s in zeniba_panic_test_inject zeniba_panic_test_module zeniba_panic_reboot; do
+          arm-none-eabi-nm ${panicTestImage}/zenibaos-netnative-test-panic.elf | grep -qE " [TtRrDd] $s\$" \
+            || { say "FAIL the panic test image lacks $s"; exit 1; }
+        done
+        say "ok   the panic test image has the injector"
         say "netnative service link: ok"
         mkdir "$out"
         cp test-log "$out/"

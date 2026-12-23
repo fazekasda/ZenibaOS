@@ -1,6 +1,12 @@
 # Rust panic recovery on Tufty 2350
 
-When Rust panics, the first core to enter the handler records its core number
+Panic recovery is part of the native network images only
+(`tufty2350-netnative`, `-netnative-full`, `-ctf` and their test images). Their
+Rust library has the `panic_record` feature, and `experiment/netnative/panic/`
+holds the C side. Every other image, V1 included, keeps the handler that loops
+until RESET: V1 is the rollback image and its digest is pinned.
+
+When Rust panics in one of those images, the first core to enter the handler records its core number
 and source location and forces an immediate watchdog reboot into flash. The
 handler uses a fixed-size record and performs no allocation, console I/O,
 or filesystem access. It can run when a supervisor or runtime lock is held.
@@ -23,6 +29,15 @@ resets and disappears on the next ordinary hardware boot. The C accessor
 (`PanicInfo::location().file()`). Use the exact build's source paths to map it.
 The record carries only the location and core.
 
+## A panic at every boot
+
+The badge then reboots again and again. Each boot prints the record of the one
+before. Holding C while the badge starts opens recovery, which starts no saved
+app or worker, so a panic that a saved app triggers stops there. A panic in the
+runtime itself also hits recovery, because recovery runs the runtime too. Then
+use BOOTSEL to flash another image. A RESET press clears the scratch registers,
+so the next boot reports nothing.
+
 ## Verification
 
 Run the host register simulation and build the dedicated bench image:
@@ -36,14 +51,19 @@ The host check exercises the real C record writer and boot reader against
 simulated RP2350 registers. It checks both core IDs, reset mode, record
 consumption, repeat reads, a timer reset and a damaged record.
 
-The bench image is `result/zenibaos-netnative-test-panic.uf2`. On an authorized
+The bench image is `result/zenibaos-netnative-test-panic.uf2`. The
+`netnative-service-link` check builds it and checks that the native and full
+images have no injector. On an authorized
 retail Tufty test, reach the REPL over USB serial and confirm
 `__import__("_zeniba").last_panic() is None` on a normal boot. Run
 `__import__("_zeniba_panic_test").inject()`. Expect USB serial to disconnect
 and the badge to boot normally. Reconnect and call
 `__import__("_zeniba").last_panic()`. Expect a tuple with core 0 and the
-source location of `zeniba_panic_test_inject` in `firmware/src/lib.rs`.
+source location of `zeniba_panic_test_inject` in
+`firmware/src/panic_record.rs`.
 Read it after a MicroPython soft reset, then press RESET once and verify
 that a normal hardware boot returns `None`. Record the image revision, tuple,
 and observed boot behavior. The test injector is compiled only into this
 bench image.
+
+The retail Tufty run has not happened.
