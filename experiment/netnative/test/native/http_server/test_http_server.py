@@ -452,6 +452,89 @@ def case_replies_head_and_bodyless():
     eq(stats()[H_BAD], 0, "no service defects")
 
 
+def case_reply_headers():
+    fresh()
+    held = []
+    owner = request_list(Owner(), [], lambda r, rec: held.append(r))
+    owner.run(lambda: znet.http_listen(port=8080, clients=4))
+
+    def ask(method="GET"):
+        p = zt.connect(8080)
+        zt.send(p, request_raw(method, "/"))
+        advance(owner, 2)
+        return p, held[-1]
+
+    def answer(p, req, *args, **kw):
+        owner.run(lambda: req.reply(*args, **kw))
+        advance(owner, 3)
+        return output_of(p)
+
+    def refused(exc, req, headers):
+        raises(exc, owner.run, lambda: req.reply(200, b"x", headers=headers))
+
+    end = b"Connection: close\r\n\r\n"
+    plain = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n" + end + b"ok"
+    for headers in ((), []):
+        p, req = ask()
+        eq(answer(p, req, 200, b"ok", headers=headers), plain, "no headers, the same bytes")
+
+    # In order, after Content-Type. Pairs are tuples or lists, values may be empty.
+    p, req = ask()
+    eq(answer(p, req, 200, b"ok", content_type="text/plain",
+              headers=[["ETag", '"a b"'], ("Cache-Control", "no-store"), ("X-Empty", "")]),
+       b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nETag: "a b"\r\n'
+       b"Cache-Control: no-store\r\nX-Empty: \r\nContent-Length: 2\r\n" + end + b"ok",
+       "headers on the wire")
+
+    # Every refusal sends nothing and leaves the request open.
+    p, req = ask()
+    for name in ("Content-Length", "transfer-encoding", "CONNECTION", "Keep-Alive",
+                 "Proxy-Connection", "tE", "Trailer", "UPGRADE", "Content-type",
+                 "", "a b", "a:", "a\r\n", "n\xe9", "a\x00", "n" * 65):
+        refused(ValueError, req, (("A", "b"), (name, "v")))
+    for value in ("a\r\nB: c", "a\n", "a\x00", "a\x7f", "a\x1f", " a", "a\t", "\xe9", "v" * 257):
+        refused(ValueError, req, (("A", value),))
+    refused(ValueError, req, (("A", "b"),) * 9)
+    refused(ValueError, req, (("A",),))
+    refused(ValueError, req, (("A", "b", "c"),))
+    refused(ValueError, req, (("n", "v" * 255), ("n", "v" * 256)))  # 513 bytes
+    for headers in (None, {"A": "b"}, "AB", ("AB",), (None,), ((b"A", "b"),), (("A", b"b"),), (("A", 1),)):
+        refused(TypeError, req, headers)
+    raises(ValueError, owner.run, lambda: req.reply(204, b"x", headers=(("A", "b"),)))
+    advance(owner, 2)
+    eq(output_of(p), b"", "a refused reply sends nothing")
+
+    # 8 pairs and 512 bytes, with the longest Content-Type and reason.
+    headers = [("n", "v" * 63)] * 8
+    eq(sum(len(n) + len(v) for n, v in headers), 512, "512 bytes")
+    kind = "k" * 256
+    got = answer(p, req, 431, content_type=kind, length=0, headers=headers)
+    eq(got, b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: " + kind.encode()
+       + b"\r\n" + (b"n: " + b"v" * 63 + b"\r\n") * 8 + b"Content-Length: 0\r\n" + end,
+       "the largest head")
+
+    # The replies of byte ranges.
+    p, req = ask()
+    eq(answer(p, req, 206, b"cd", headers=(("Content-Range", "bytes 2-3/3200"), ("ETag", '"e1"'),
+                                          ("Accept-Ranges", "bytes"))),
+       b'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/3200\r\nETag: "e1"\r\n'
+       b"Accept-Ranges: bytes\r\nContent-Length: 2\r\n" + end + b"cd", "206")
+    p, req = ask()
+    eq(answer(p, req, 412, headers=(("ETag", '"e2"'),)),
+       b'HTTP/1.1 412 \r\nETag: "e2"\r\nContent-Length: 0\r\n' + end, "412")
+    p, req = ask()
+    eq(answer(p, req, 416, headers=(("Content-Range", "bytes */3200"),)),
+       b"HTTP/1.1 416 \r\nContent-Range: bytes */3200\r\nContent-Length: 0\r\n" + end, "416")
+    p, req = ask("HEAD")
+    eq(answer(p, req, 200, b"hello", headers=(("Accept-Ranges", "bytes"),)),
+       b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 5\r\n" + end, "HEAD")
+    for status, line in ((204, b"204 No Content"), (304, b"304 Not Modified")):
+        p, req = ask()
+        eq(answer(p, req, status, headers=(("ETag", '"e"'),)),
+           b"HTTP/1.1 " + line + b'\r\nETag: "e"\r\n' + end, "bodyless")
+    eq(stats()[H_BAD], 0, "no service defects")
+
+
 def case_malformed_request():
     fresh()
     seen = []
@@ -1641,6 +1724,7 @@ CASES = [
     case_design_example,
     case_method_path_headers_and_body,
     case_replies_head_and_bodyless,
+    case_reply_headers,
     case_malformed_request,
     # The stale case first: it is the direct check that a close callback ends
     # the Request. The concurrency case also needs that, to free a session.

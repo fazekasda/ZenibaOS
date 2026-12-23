@@ -136,6 +136,14 @@ What an app and its author must know:
   few seconds, and that succeeds once a connection was freed. A connection that a
   client holds without using it is freed at the
   [deadlines](#deadlines-of-a-connection) below.
+- `reply()` takes `headers`, a tuple or list of `(name, value)` pairs of `str`,
+  such as `ETag` or `Content-Range`: at most 8 pairs, and at most 512 bytes of
+  names and values together. Each name is at most 64 bytes and each value at
+  most 256. The server writes `Content-Length`, `Content-Type` and `Connection`
+  itself, so these and the other names of the framing are refused. A refused
+  call raises `ValueError` or `TypeError` and sends nothing, so the request can
+  still be answered.
+  [`znet_http_server.h`](../firmware/runtime/znet_http_server.h) has the rules.
 - Each client moves at most 512 bytes each way per service step. The shell runs a
   step about every 5 ms when it is not busy, so about 100 KB/s is an upper bound
   and drawing lowers it.
