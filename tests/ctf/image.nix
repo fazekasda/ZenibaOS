@@ -40,6 +40,8 @@ pkgs.stdenv.mkDerivation {
       ../../experiment/launcher/test/shellkit.py
       ../../experiment/launcher/test/fake
       ../../experiment/netnative/patches/n45-shell-native-service.patch
+      ../../experiment/netnative/patches/k09-shell-tick.patch
+      ../../experiment/netnative/patches/k09-power-message.patch
       ../../experiment/packages/zeniba_packages.py
       ../../experiment/netconfig/zeniba_wifi.py
       ../../experiment/network-service/zeniba_net.py
@@ -72,6 +74,8 @@ pkgs.stdenv.mkDerivation {
     # As in the image: the native network service of N45, then the extension
     # list with the store and the mailbox.
     patch -s "$src/zeniba_shell.py" < experiment/netnative/patches/n45-shell-native-service.patch
+    patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < experiment/netnative/patches/k09-shell-tick.patch
+    patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_power.py" < experiment/netnative/patches/k09-power-message.patch
     ${ctf.patchShell "$src/zeniba_shell.py"}
     mkdir -p "$src/apps"
     cp -R apps/citizen apps/ctf "$src/apps/"

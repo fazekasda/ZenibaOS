@@ -251,6 +251,18 @@
         {
           "line": "patch -s tufty2350/modules/zeniba/zeniba_volumes.py < /nix/store/HASH-n45-volumes-attach.patch",
           "count": 1
+        },
+        {
+          "line": "# K09, on the N45 shell; the V1 images keep the shell without it.",
+          "count": 1
+        },
+        {
+          "line": "patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < /nix/store/HASH-k09-shell-tick.patch",
+          "count": 1
+        },
+        {
+          "line": "patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_power.py < /nix/store/HASH-k09-power-message.patch",
+          "count": 1
         }
       ]
     },
@@ -499,6 +511,20 @@
       "sha256": "c31146e24f43844a4ce0fa7a2334c081b616b32ea1ed8d2e48f213f8fce8755d",
       "repo_file": "experiment/netnative/patches/n45-shell-native-service.patch",
       "reason": "N45: frozen zeniba_shell.py adaptation, not a dependency tree; byte-identical copy of experiment/netnative/patches/n45-shell-native-service.patch"
+    },
+    {
+      "kind": "source",
+      "name": "k09-shell-tick.patch",
+      "sha256": "0306e5972fd271eef7b4434f4ffcd10b97d1347e3e324a6d205530744054503b",
+      "repo_file": "experiment/netnative/patches/k09-shell-tick.patch",
+      "reason": "K09: shell waits poll the network and shutdown can be retried; byte-identical copy of experiment/netnative/patches/k09-shell-tick.patch"
+    },
+    {
+      "kind": "source",
+      "name": "k09-power-message.patch",
+      "sha256": "1841c3771480ad9a14c86e5c64fa6bf08da8a54e626617d9b365bc7e2060a485",
+      "repo_file": "experiment/netnative/patches/k09-power-message.patch",
+      "reason": "K09: Sleep names an incomplete shutdown; byte-identical copy of experiment/netnative/patches/k09-power-message.patch"
     },
     {
       "kind": "source",

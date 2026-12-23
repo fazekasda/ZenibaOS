@@ -5,7 +5,6 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     rust-overlay.url = "github:oxalica/rust-overlay";
     rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
-    v1-rollback.url = "github:fazekasda/ZenibaOS/da31188d8f82469a1fda533c22a9d7b61d434ce2";
   };
 
   outputs =
@@ -13,7 +12,6 @@
       self,
       nixpkgs,
       rust-overlay,
-      v1-rollback,
       ...
     }:
     let
@@ -410,14 +408,6 @@
           };
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
-          tufty2350-v1-rollback = pkgs.runCommand "check-tufty2350-v1-rollback" { } ''
-            mkdir -p "$out"
-            ${pkgs.python3}/bin/python3 -I ${./experiment/netnative/audit.py} \
-              --rollback-uf2 ${
-                v1-rollback.packages.${system}.tufty2350-v1-candidate
-              }/zenibaos-v1-candidate.uf2 \
-              > "$out/report.txt" || { cat "$out/report.txt"; exit 1; }
-          '';
           # Tasks CTF05 and CTF06. The CTF's settings, score and message
           # store.
           ctf-store-tests = ctf.hostTests;

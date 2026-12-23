@@ -416,7 +416,8 @@ class Shell:
         self.ensure_runtime()
         end = _deadline(ms)
         while True:
-            self._tick()
+            self.z.run(TICK_MS)
+            self.collect()
             if until is not None and until():
                 return True
             if _diff(end, _ticks()) <= 0:
@@ -549,7 +550,8 @@ class Shell:
                     return "cannot register: %r" % (e,)
             if _diff(end, _ticks()) <= 0:
                 return "another program is still starting; try again"
-            self._tick()
+            self.z.run(TICK_MS)
+            self.collect()
 
     # ---- display ----
 
@@ -878,19 +880,15 @@ class Shell:
                 steps -= 1
             self.step()
 
-    def _tick(self, read_input=False):
+    def step(self):
         self.poll_network()
-        if read_input:
-            self.input()
+        self.input()
         if self.runtime:
             self.z.run(TICK_MS)
             self.collect()
         else:
             # Recovery or the launcher before any launch: nothing to run.
             time.sleep_ms(TICK_MS)
-
-    def step(self):
-        self._tick(read_input=True)
         if self.bounce is not None:
             self.animate()
         if self.mode in ("launcher", "recovery", "confirm") and self.dirty:
@@ -1731,10 +1729,11 @@ class Shell:
     def stop_guests(self):
         """Stops both slots through the supervisor, gives them STOP_MS to
         empty, then shuts the network service down. True only when both
-        slots are free and the network is off. If a slot is occupied, leave
-        the network running. If shutdown raises, retain the service so the
-        next stop can retry it. On False the caller must leave the volume
-        alone (S03, S05). Without a runtime, only the network is stopped."""
+        slots are confirmed free: formatting the public volume and USB disk
+        mode go ahead only then (S03, S05). On False the slot still
+        occupied keeps running, the network is left as it is and the caller
+        must not touch the volume. Without a runtime no guest can run, so
+        only the network is stopped."""
         fg = wk = 0
         if self.runtime:
             for slot in (FG, WORKER):
@@ -1747,26 +1746,23 @@ class Shell:
         if free and self.svc is not None:
             try:
                 self.svc.shutdown()
-            except Exception as e:  # noqa: BLE001
-                self.log("network shutdown raised %r; retry required" % (e,))
-            else:
-                self.svc = None
-                self.net_note = "off"
+            except Exception as e:  # noqa: BLE001 - the service is dropped either way
+                self.log("network shutdown raised %r; the service is dropped" % (e,))
+            self.svc = None
+            self.net_note = "off"
         self.note("stopped_all", fg=fg, wk=wk, net=self.svc is None)
         if not free:
             self.log("apps did not stop within %d ms (foreground %d, worker %d)" % (STOP_MS, fg, wk))
-        return free and self.svc is None
+        return free
 
     def stop_all(self):
         """The stop for zeniba_disk.request(): stop_guests(), raising
-        OSError(EBUSY) when shutdown is incomplete, so request() releases
+        OSError(EBUSY) when a slot is still occupied, so request() releases
         nothing and does not reset."""
         if not self.stop_guests():
             self.reason = "An app did not stop; USB disk mode was refused."
             self.reason_good = False
-            if not self.runtime or (not self.z.occupant(FG) and not self.z.occupant(WORKER)):
-                self.reason = "Network shutdown failed; USB disk mode was refused."
-            raise OSError(EBUSY, self.reason)
+            raise OSError(EBUSY, "an app did not stop")
 
     def disk_request(self):
         try:
@@ -1893,8 +1889,6 @@ class Shell:
             why = self.reason
             if not self.stop_guests():
                 self.note("format_refused")
-                if not self.runtime or (not self.z.occupant(FG) and not self.z.occupant(WORKER)):
-                    return self.open_recovery("Network shutdown failed, so nothing was erased.")
                 self.say("Apps did not stop; refused")
                 return self.open_recovery("An app did not stop, so nothing was erased.")
             self.reason = why

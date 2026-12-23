@@ -705,6 +705,9 @@ CMAKE
       # owner tells it when /system comes and goes.
       patch -s tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/n45-shell-native-service.patch}
       patch -s tufty2350/modules/zeniba/zeniba_volumes.py < ${./patches/n45-volumes-attach.patch}
+      # K09, on the N45 shell; the V1 images keep the shell without it.
+      patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/k09-shell-tick.patch}
+      patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_power.py < ${./patches/k09-power-message.patch}
       # Nothing that stays imports what went. Apps import zeniba_net, which
       # the worker handover (N44) gives them; the module imports above are
       # the ones that reach the V1 service. zeniba_wifi and zeniba_wifiscan are
@@ -1380,6 +1383,8 @@ CMAKE
         test -f ${./patches/lwip-dns-flush.patch}
         test -f ${./patches/n45-shell-native-service.patch}
         test -f ${./patches/n45-volumes-attach.patch}
+        test -f ${./patches/k09-shell-tick.patch}
+        test -f ${./patches/k09-power-message.patch}
         test -f ${./patches/cyw43-event-hook.patch}
         test -f ${./patches/k03-port-stack.patch}
         test -f ${lwipContentMutantPatch}
@@ -3331,6 +3336,7 @@ PYDUP
         ./test/profile/usermod/zpvtest/modzpvtest.c
         ./patches/lwip-dns-flush.patch
         ./patches/n45-shell-native-service.patch
+        ./patches/k09-shell-tick.patch
         ./patches/n45-volumes-attach.patch
         ../netconfig/c/vfs-fat-close-invalidates.patch
         ../launcher/main.py
@@ -3570,6 +3576,7 @@ PYDUP
         ./test/profile/usermod/zpvtest/modzpvtest.c
         ./patches/lwip-dns-flush.patch
         ./patches/n45-shell-native-service.patch
+        ./patches/k09-shell-tick.patch
         ./patches/n45-volumes-attach.patch
         ../netconfig/c/vfs-fat-close-invalidates.patch
         ../launcher/main.py
@@ -5016,6 +5023,8 @@ CMAKE
           ''
             patch -s "$src/zeniba_shell.py" < ${./patches/n45-shell-native-service.patch}
             patch -s "$src/zeniba_volumes.py" < ${./patches/n45-volumes-attach.patch}
+            patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < ${./patches/k09-shell-tick.patch}
+            patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_power.py" < ${./patches/k09-power-message.patch}
             ! grep -q 'import _zeniba_net\|zeniba_net_device\|read_trust' "$src/zeniba_shell.py"
             # The fixtures re-import the shell's modules at each boot from the
             # frozen set, so the adapter is one of them.
@@ -5066,6 +5075,11 @@ CMAKE
               grep -qx "netsvc: $want" test-log || { echo "FAIL the shell side never called $want"; exit 1; }
             done
             echo "ok   zeniba_netsvc start, attach_volume and detach_volume were called" | tee -a test-log
+            MICROPYPATH=".frozen:$PWD/experiment/launcher/test" ${v1Ports.shell}/bin/micropython -X heapsize=96M \
+              ${./test/shell/k09_tick.py} "$src" "$fakes" experiment/volumes/test > k09-log 2>&1 \
+              || { cat k09-log; exit 1; }
+            cat k09-log | tee -a test-log
+            grep -qx 'k09_tick: ok' k09-log
             # CI stores this output''
         ]
         old.buildPhase;

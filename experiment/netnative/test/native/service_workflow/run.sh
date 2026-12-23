@@ -186,6 +186,8 @@ cp "$root/experiment/volumes/_boot_fat.py" \
 chmod u+w "$src/zeniba_shell.py" "$src/zeniba_volumes.py"
 patch -s "$src/zeniba_shell.py" < "$root/experiment/netnative/patches/n45-shell-native-service.patch"
 patch -s "$src/zeniba_volumes.py" < "$root/experiment/netnative/patches/n45-volumes-attach.patch"
+patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" \
+  < "$root/experiment/netnative/patches/k09-shell-tick.patch"
 ! grep -q 'import _zeniba_net\|zeniba_net_device\|read_trust' "$src/zeniba_shell.py"
 grep -q 'import zeniba_netsvc as zn' "$src/zeniba_shell.py"
 grep -q 'def _znet(' "$src/zeniba_volumes.py"

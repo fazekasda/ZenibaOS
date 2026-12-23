@@ -684,19 +684,14 @@ def main():
     check(m.elf_has_string(nn_elf, "zeniba_net"),
           "elf_has_string accepts an exact NUL-terminated module name")
 
-    candidate, native = "0" * 64, "1" * 64
-    check(not failing(m.digest_checks(candidate, native)),
-          "the native UF2 differs from both V1 images")
-    bad = failing(m.digest_checks(candidate, candidate))
-    check(len(bad) == 1 and "current candidate digest" in bad[0],
-          "equal candidate and native UF2 digests fail (%r)" % bad)
-    bad = failing(m.digest_checks(candidate, m.ROLLBACK_UF2_SHA256))
-    check(len(bad) == 1 and "qualified rollback digest" in bad[0],
-          "equal rollback and native UF2 digests fail (%r)" % bad)
-    check(not failing([m.rollback_digest_check(m.ROLLBACK_UF2_SHA256)]),
-          "the qualified rollback digest passes")
-    check(failing([m.rollback_digest_check(candidate)]),
-          "a current candidate UF2 cannot pass as the qualified rollback")
+    check(not failing(m.digest_checks(m.V1_UF2_SHA256, "0" * 64)),
+          "the V1 digest matches and the native digest differs")
+    bad = failing(m.digest_checks("0" * 64, "1" * 64))
+    check(len(bad) == 1 and "candidate UF2 digest" in bad[0],
+          "a V1 candidate UF2 digest mismatch fails (%r)" % bad)
+    bad = failing(m.digest_checks(m.V1_UF2_SHA256, m.V1_UF2_SHA256))
+    check(len(bad) == 1 and "netnative UF2 digest" in bad[0],
+          "equal candidate and netnative UF2 digests fail (%r)" % bad)
 
     # N46: input sets and pins come from the image derivation's whole
     # input manifest plus the built ELF evidence; rule B diffs every

@@ -271,7 +271,7 @@ and checks the launcher comes back with the backlight at 128.
 
 Row 310 "Sleep". Choosing it runs `sleep()`. First `sh.quiesce()`: both slots stopped and verified empty, every
 transfer ended, the link left. If quiesce fails, nothing sleeps: the shell
-shows the message "Shutdown incomplete", the row returns `False` and the
+shows the message "An app did not stop", the row returns `False` and the
 backlight stays on. A host test pins a worker that does not
 stop and checks sleep is refused.
 
