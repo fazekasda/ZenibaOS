@@ -321,6 +321,72 @@ The pinned values are in `experiment/netnative/audit.py`: `FULL_PINS`,
 `FREE_MIN_NETNATIVE = 320 * 1024` (327,680 bytes) and `FULL_RESERVE_VERDICT`.
 Changing a pin needs a measured value and a reason in the same change.
 
+## Memory of the network
+
+lwIP keeps every received frame in one pool of fixed buffers until somebody takes
+it. `firmware/net/znet_pools.h` sets the size of the pool and the limit for
+segments out of order, for the netnative and the netnative-full image. The CTF
+image sets its own figures first and takes the same pool rule
+([ctf-radio.md](ctf-radio.md#memory-of-the-network)). V1 keeps the figures of the
+MicroPython port.
+
+| Part of the pool | Buffers |
+| --- | --- |
+| Data that the app did not read yet (the receive table of the service) | 24 |
+| 2 for each of the 5 TCP connections | 10 |
+| The frame at work | 2 |
+| Pool, 16 before | 36 |
+
+A buffer takes 892 bytes, so the 20 more take 17,840 bytes of static SRAM. They
+come out of the SRAM range of the GC heap, which the badge uses when PSRAM does
+not start. With PSRAM the GC heap is in PSRAM. The stack of core 0 stays at
+26,624 bytes. A compile-time check in `zeniba_net_service.c` fails the build when
+the pool is smaller than the rule.
+
+**Segments out of order.** All connections together keep at most 7 buffers of
+them, `TCP_WND / TCP_MSS - 1`, a window without its first segment. lwIP asks
+`zn_ooseq_limit()` (`firmware/net/tcp_rx.c`) when a segment arrives out of order.
+The peer sends the others again. Before this limit, one connection could take the
+whole pool.
+
+What the host test `netnative-rx-pool-tests` measures with the unmodified lwIP:
+
+| Case | Buffers in use | A DNS reply arrives |
+| --- | --- | --- |
+| Two streams that the app does not read, 8 byte segments | 27 of 36 | yes |
+| Five such streams | 33 of 36 | yes |
+| Segments out of order on all five connections | 7 of 36 | yes |
+| Two unread streams and segments out of order on the other three | 34 of 36 | yes |
+
+**A lossy link.** The same test downloads 400 KiB with 20 ms each way and drops
+frames of the sender at random. The times are the mean of 8 runs of a simulation,
+not of a radio.
+
+| Frames lost | No limit | 7 shared (this) | 2 for each connection |
+| --- | --- | --- | --- |
+| 0 % | 2.9 s | 2.9 s | 2.9 s |
+| 1 % | 4.3 s | 4.3 s | 11.0 s |
+| 3 % | 10.3 s | 10.3 s | 29.0 s |
+| 10 % | 51.3 s | 51.3 s | 79.5 s |
+
+One download loses nothing against no limit. Several connections that lose frames
+at the same time share the 7 buffers, and their peers send more again.
+
+**This is no bound against a peer that wants to fill the pool.** The sum has no
+place for the first segment of each stream together with a refused one on every
+connection, for fragments of IP packets (lwIP's reassembly stays on in these
+images), for the raw sockets of the `socket` module, or for answers that wait for
+ARP. Such peers can take all 36. Frames are lost then and sent again, and lwIP
+takes back segments out of order. In the host test a DNS lookup gets no first
+reply and succeeds with lwIP's own retry.
+
+**Closed connections.** A connection that was closed holds its PCB until the peer
+acknowledged everything. lwIP alone waits without end for a peer that answers and
+takes nothing. The poll of the service (`zn_tcp_close_poll()`) aborts a closed
+connection after 20 s without an acknowledgement of new data, or 120 s after the
+close. A stop of the service aborts all of them at once, because no poll comes
+later. A connection that was not closed is never aborted by this.
+
 ## Memory profile
 
 All figures are from the image audit on the host, read from the ELF, the link

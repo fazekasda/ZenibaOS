@@ -38,6 +38,7 @@ mkdir -p "$stage/experiment"
 cp -R --no-preserve=mode "$root/firmware" "$stage/firmware"
 cp -R --no-preserve=mode "$root/experiment/netnative" "$stage/experiment/netnative"
 cp "$root/experiment/netnative/ctf/"znet_*.[ch] "$stage/firmware/runtime/"
+cp "$root/firmware/net/znet_pools.h" "$stage/firmware/runtime/" # which znet_ctf_lwip.h includes
 # K03: znet_ctf_guard.c is called from the stack guard's fault handler.
 cp "$root/experiment/netnative/stack/zeniba_stack_guard.h" "$stage/firmware/runtime/"
 apply() {

@@ -43,6 +43,9 @@
 #undef MEM_SIZE
 #define MEM_SIZE 12000
 
+/* A host build may have read znet_pools.h before this. */
+#undef ZN_OOSEQ_PBUFS
+#undef TCP_OOSEQ_PBUFS_LIMIT
 #define TCP_OOSEQ_PBUFS_LIMIT(pcb) ((pcb)->local_port < 0xc000u ? 0u : 4u)
 
 #undef IP_REASSEMBLY
