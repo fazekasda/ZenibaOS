@@ -270,10 +270,10 @@ static int radio_profile(cyw43_ll_t *ll, uint32_t channel) {
     int rc;
     if ((rc = set_number(ll, "the G mode", SET(WLC_SET_GMODE), GMODE_ONLY)) != 0 ||
         (rc = set_number(ll, "the 802.11b protection", SET(WLC_SET_PROTECTION), 0)) != 0 ||
-        (rc = zeniba_ap_command(ll, "the rates", SET(WLC_SET_RATESET), sizeof buf, buf, CYW43_ITF_AP)) != 0 ||
         (rc = set_variable(ll, "2g_mrate", RATE_12M, CYW43_ITF_AP)) != 0 ||
         (rc = set_number(ll, "the beacon interval", SET(WLC_SET_BCNPRD), BEACON_TU)) != 0 ||
         (rc = set_variable(ll, "qtxpower", POWER_QDBM, CYW43_ITF_STA)) != 0 ||
+        (rc = zeniba_ap_command(ll, "the rates", SET(WLC_SET_RATESET), sizeof buf, buf, CYW43_ITF_AP)) != 0 ||
         (rc = number_is(ll, "the G mode", GET(WLC_GET_GMODE), GMODE_ONLY)) != 0 ||
         (rc = number_is(ll, "the 802.11b protection", GET(WLC_GET_PROTECTION), 0)) != 0 ||
         (rc = number_is(ll, "the beacon interval", GET(WLC_GET_BCNPRD), BEACON_TU)) != 0) {
@@ -284,6 +284,11 @@ static int radio_profile(cyw43_ll_t *ll, uint32_t channel) {
         return rc;
     }
     if (le32(buf) != sizeof rates || memcmp(buf + 4, rates, sizeof rates) != 0) {
+        // The count comes from the chip. Never read past the fixed response.
+        CYW43_WARN("access point: rate count %u (500 kbit/s units, bit 7 basic)\n", (unsigned)le32(buf));
+        for (unsigned i = 0; i < le32(buf) && i < sizeof buf - 4; ++i) {
+            CYW43_WARN("access point: rate[%u] = %u\n", i, (unsigned)buf[4 + i]);
+        }
         return differs("the rates");
     }
     uint32_t v;

@@ -310,9 +310,11 @@ def shot(name):
 
 
 def resume(sh):
-    """HOME, then A on the row of the held app."""
-    press(sh, HOME)
-    run(sh, 50)
+    """HOME out of the app, then A on the row of the held app. On the launcher,
+    HOME would open the status panel instead."""
+    if sh.mode != "launcher":
+        press(sh, HOME)
+        run(sh, 50)
     check(sh.mode == "launcher" and select(sh, "CTF Controls"), "the launcher is there")
     press(sh, A)
     run(sh, 300)

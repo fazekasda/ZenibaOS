@@ -30,7 +30,9 @@ MUTANTS = (
      [("        out = {\"sid\": 0, \"nick\": \"\", \"points\": 0}\n", ""),
       ("        self.sids[i], self.names[i], out[\"points\"] = r\n        out[\"sid\"], out[\"nick\"] = self.sids[i], self.names[i]\n        self.rev += 1\n        return out\n",
        "        self.sids[i], self.names[i], points = r\n        self.rev += 1\n        return {\"sid\": r[0], \"nick\": r[1], \"points\": points}\n")], "busy, but"),
-    ("memory is needed after the game is made", [("        self.game = g\n", "        self.game = g\n        bytearray(4096)\n")], "busy, but"),
+    # The job stays and starts again. Whether a "busy" or the game count shows
+    # it first depends on the layout of the heap.
+    ("memory is needed after the game is made", [("        self.game = g\n", "        self.game = g\n        bytearray(4096)\n")], "games in one run"),
     ("no memory for the game is another season", [("            if no_memory(e):\n                return self.finish(job, ERR[\"busy\"])\n            self.scores, self.why = False, \"\"\n", "            self.scores, self.why = False, \"\"\n")], "Error"),
     ("no memory for committed() is a refusal",
      [("            self.game.committed(job.nick, job.id)\n            out", "            try:\n                self.game.committed(job.nick, job.id)\n"
