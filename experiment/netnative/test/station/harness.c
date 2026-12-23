@@ -128,6 +128,8 @@ static struct {
     bool dead;           /* and a power cycle does not help */
     int lose;            /* this many commands get no answer */
     int deinits;
+    bool bus_held;       /* the driver's bus_data: what a release can find */
+    int claims;          /* PIO and DMA sets claimed and not released */
     int calls;
     int rssi_calls, bssid_calls; /* radio commands, past LOG_MAX too */
     const char *log[LOG_MAX];
@@ -155,6 +157,43 @@ static bool unanswered(void) {
     }
     now_ms += 2000;
     return true;
+}
+
+/* cyw43_spi_init() claims a PIO state machine, its program and two DMA
+ * channels, whether or not the chip then answers; a second claim without a
+ * release leaks the first. cyw43_spi_deinit() releases what bus_data holds. */
+static void bus_release(void) {
+    if (drv.bus_held) {
+        drv.bus_held = false;
+        drv.claims--;
+    }
+}
+
+/* cyw43_ensure_up(): a bus that fails to start keeps its claims. */
+static bool ensure_up(void) {
+    if (cyw43_poll != NULL) {
+        return true;
+    }
+    drv.bus_held = true;
+    drv.claims++;
+    if (drv.power_fail) {
+        return false;
+    }
+    drv.powered = true;
+    cyw43_poll = fake_poll;
+    drv.pm = CYW43_DEFAULT_PM;
+    return true;
+}
+
+void harness_pin_low(int pin) {
+    if (pin == CYW43_PIN_WL_REG_ON) {
+        drv.powered = false;
+    }
+}
+
+void cyw43_ll_deinit(cyw43_ll_t *self) {
+    (void)self;
+    bus_release();
 }
 
 static const char *logged(int i) {
@@ -201,13 +240,10 @@ void cyw43_wifi_set_up(cyw43_t *self, int itf, bool up, uint32_t country) {
     harness_lock_enter();
     if (up && itf == CYW43_ITF_STA) {
         if (self->itf_state == 0) {
-            if (drv.power_fail) {
+            if (!ensure_up()) {
                 harness_lock_exit();
                 return;
             }
-            drv.powered = true;
-            cyw43_poll = fake_poll;
-            drv.pm = CYW43_DEFAULT_PM;
         }
         if ((self->itf_state & (1u << itf)) == 0) {
             /* cyw43_cb_tcpip_init for the station interface. */
@@ -273,11 +309,8 @@ int cyw43_wifi_leave(cyw43_t *self, int itf) {
     if (unanswered()) {
         return -CYW43_ETIMEDOUT;
     }
-    if (cyw43_poll == NULL) {
-        /* The ioctl runs cyw43_ensure_up(), which powers the chip. */
-        drv.powered = true;
-        cyw43_poll = fake_poll;
-    }
+    /* The ioctl runs cyw43_ensure_up(), which powers the chip. */
+    (void)ensure_up();
     drv.link = CYW43_LINK_DOWN;
     return drv.leave_ret;
 }
@@ -293,6 +326,25 @@ int cyw43_wifi_get_rssi(cyw43_t *self, int32_t *rssi) {
         return drv.rssi_ret;
     }
     *rssi = drv.rssi;
+    return 0;
+}
+
+/* The one ioctl station.c sends itself: the signal strength, to ask whether
+ * the chip answers. It brings the chip up first, as the driver does. */
+int cyw43_ioctl(cyw43_t *self, uint32_t cmd, size_t len, uint8_t *buf, uint32_t iface) {
+    (void)self;
+    (void)iface;
+    driver_entry("ioctl");
+    drv.rssi_calls++;
+    if (!ensure_up()) {
+        return -CYW43_EIO;
+    }
+    if (unanswered()) {
+        return -CYW43_ETIMEDOUT;
+    }
+    if (cmd == 0xfe && len == sizeof(drv.rssi)) {
+        memcpy(buf, &drv.rssi, len);
+    }
     return 0;
 }
 
@@ -334,6 +386,7 @@ void cyw43_deinit(cyw43_t *self) {
     }
     self->itf_state = 0;
     cyw43_poll = NULL;
+    bus_release();
     drv.powered = false;
     drv.link = CYW43_LINK_DOWN;
     drv.silent = drv.dead;
@@ -1378,8 +1431,8 @@ static void case_join_asks_first(void) {
     zn_station_config_t c = config(1);
     drv.calls = 0;
     CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) == -CYW43_ETIMEDOUT);
-    CHECK(strcmp(logged(0), "leave") == 0 && strcmp(logged(1), "set_up") == 0);
-    CHECK(strcmp(logged(2), "bssid") == 0 && drv.calls == 3);
+    CHECK(strcmp(logged(0), "leave") == 0 && strcmp(logged(1), "ioctl") == 0);
+    CHECK(drv.calls == 2);
     CHECK(observe().refused);
     CLEAN();
     pass();
@@ -1424,24 +1477,49 @@ static void case_restart(void) {
 }
 
 static void case_silent_for_good(void) {
-    reset("silent for good");
-    CHECK(bring_up(1));
-    drv.silent = drv.dead = true;
-    CHECK(until_silent(20000) != 0);
-    zn_station_mute(&st);
-    zn_station_power_off(&st);
-    zn_station_config_t c = config(1);
-    /* Each retry of a chip that stays dead costs one command and no join. */
-    for (int i = 0; i < 20; i++) {
-        drv.calls = 0;
-        CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) != 0);
-        for (int j = 0; j < drv.calls; j++) {
-            CHECK(strcmp(logged(j), "join") != 0 && strcmp(logged(j), "pm") != 0);
-        }
-        (void)until_silent(8000);
+    /* Two ways to stay dead: the firmware loads and answers nothing, or the
+     * bus does not start at all. */
+    for (int dead_bus = 0; dead_bus < 2; dead_bus++) {
+        reset("silent for good");
+        CHECK(bring_up(1));
+        CHECK(drv.claims == 1);
+        drv.silent = drv.dead = true;
+        CHECK(until_silent(20000) != 0);
         zn_station_mute(&st);
         zn_station_power_off(&st);
+        CHECK(drv.claims == 0 && !drv.powered);
+        drv.power_fail = dead_bus != 0;
+        zn_station_config_t c = config(1);
+        /* Each retry of a chip that stays dead costs one command and no join,
+         * and leaves nothing claimed. */
+        for (int i = 0; i < 20; i++) {
+            drv.calls = 0;
+            CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) != 0);
+            CHECK(drv.claims == 0 && !drv.powered && cyw43_poll == NULL);
+            for (int j = 0; j < drv.calls; j++) {
+                CHECK(strcmp(logged(j), "join") != 0 && strcmp(logged(j), "pm") != 0);
+                CHECK(strcmp(logged(j), "set_up") != 0);
+            }
+            (void)until_silent(8000);
+            zn_station_mute(&st);
+            zn_station_power_off(&st);
+            CHECK(drv.claims == 0);
+        }
+        /* The chip comes back. */
+        drv.silent = drv.dead = drv.power_fail = false;
+        CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) == 0);
+        CHECK(drv.claims == 1 && drv.powered);
+        radio_associate();
+        serve();
+        CHECK(observe().reading == ZN_STATION_UP);
+        CLEAN();
     }
+    /* A radio not yet known to be silent, whose bus does not start. */
+    reset("silent for good");
+    zn_station_config_t c = config(1);
+    drv.power_fail = true;
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == -CYW43_EPERM);
+    CHECK(drv.claims == 0 && !drv.powered && st.suspect);
     CLEAN();
     pass();
 }

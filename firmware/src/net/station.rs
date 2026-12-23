@@ -141,6 +141,10 @@ pub enum Refused {
     Join,
     /// The leave of a rejoin was refused, so its join never ran.
     Leave,
+    /// The radio chip did not answer the start (K08). Unlike a refused join, a
+    /// join that system code asked for keeps being retried after the usual
+    /// pause, unless it was a single attempt.
+    Silent,
 }
 
 /// One input of a step.
@@ -456,7 +460,16 @@ impl Station {
         if self.state == State::Off {
             return RadioAction::None;
         }
-        self.left |= self.state == State::Joining && self.attempt == Attempt::Once;
+        if self.left {
+            // A link that system code left does not become failed. One still
+            // being left is gone now.
+            if self.state == State::Stopping {
+                self.cause = LINK_CAUSE_REQUESTED;
+                self.set_state(State::Lost, now);
+            }
+            return RadioAction::None;
+        }
+        self.left = self.state == State::Joining && self.attempt == Attempt::Once;
         self.start_pending = false;
         self.after_leave = true;
         self.failure = Some(Failure::Radio);
@@ -572,11 +585,13 @@ impl Station {
         // Only reached while joining.
         self.state = State::Failed;
         self.since = now;
-        if self.attempt == Attempt::Retry {
+        if self.attempt == Attempt::Retry
+            || (refused == Refused::Silent && self.attempt == Attempt::First)
+        {
             // V1 `_retry`: the leave mark survives a refused leave and was
             // cleared by `_start_join` before a refused join. The next pause
             // applies either way.
-            self.after_leave = refused == Refused::Leave;
+            self.after_leave = refused != Refused::Join;
             return RadioAction::None;
         }
         // A refused join that system code asked for is left and not retried,
@@ -1469,9 +1484,9 @@ mod tests {
         let mut left = Rig::new();
         left.up_and_drop();
         left.leave();
-        for rig in [&mut once, &mut left] {
+        for (rig, phase) in [(&mut once, LINK_PHASE_FAILED), (&mut left, LINK_PHASE_LOST)] {
             rig.input(Input::RadioLost);
-            assert_eq!(rig.phase(), LINK_PHASE_FAILED);
+            assert_eq!(rig.phase(), phase);
             rig.calls.clear();
             rig.run(2000);
             assert!(rig.calls.is_empty());
@@ -1480,6 +1495,36 @@ mod tests {
         let before = off.st.link();
         off.input(Input::RadioLost);
         assert_eq!(off.st.link(), before);
+    }
+
+    #[test]
+    fn join_refused_by_a_silent_radio_is_retried() {
+        for (once, retried) in [(false, true), (true, false)] {
+            let mut st = Station::new(0, 1, 1);
+            let request = JoinRequest {
+                timeout_ms: 1000,
+                once,
+                reads_up: false,
+            };
+            assert_eq!(st.step(0, Input::Join(request)), RadioAction::Join);
+            let silent = Input::Observe(Observation {
+                reading: Reading::Idle,
+                refused: Refused::Silent,
+            });
+            let _ = st.step(0, silent);
+            assert_eq!(st.link().phase, LINK_PHASE_FAILED);
+            assert_eq!(st.failure(), Some(Failure::Radio));
+            let idle = Input::Observe(Observation {
+                reading: Reading::Idle,
+                refused: Refused::None,
+            });
+            let expected = if retried {
+                RadioAction::Rejoin
+            } else {
+                RadioAction::None
+            };
+            assert_eq!(st.step(5000, idle), expected);
+        }
     }
 
     #[test]
@@ -1521,7 +1566,7 @@ mod tests {
             Reading::NotFound,
             Reading::Rejected,
         ] {
-            for refused in [Refused::None, Refused::Join, Refused::Leave] {
+            for refused in [Refused::None, Refused::Join, Refused::Leave, Refused::Silent] {
                 inputs.push(Input::Observe(Observation { reading, refused }));
             }
         }
@@ -1624,7 +1669,13 @@ mod tests {
                         Input::Fail(_) => &[(LINK_PHASE_FAILED, RadioAction::None)],
                         Input::RadioLost => match before.phase {
                             LINK_PHASE_DOWN => &[(LINK_PHASE_DOWN, RadioAction::None)],
-                            _ => &[(LINK_PHASE_FAILED, RadioAction::None)],
+                            LINK_PHASE_UP => &[(LINK_PHASE_FAILED, RadioAction::None)],
+                            LINK_PHASE_STOPPING => &[(LINK_PHASE_LOST, RadioAction::None)],
+                            // Kept when system code left the link.
+                            _ => &[
+                                (before.phase, RadioAction::None),
+                                (LINK_PHASE_FAILED, RadioAction::None),
+                            ],
                         },
                         Input::Leave => match before.phase {
                             LINK_PHASE_UP | LINK_PHASE_STOPPING => {

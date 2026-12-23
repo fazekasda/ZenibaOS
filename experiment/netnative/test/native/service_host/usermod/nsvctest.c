@@ -579,6 +579,24 @@ void cyw43_deinit(cyw43_t *self) {
     znsvc_lock_exit();
 }
 
+// station.c's probe and bus release (K08); no case here reaches them.
+int cyw43_ioctl(cyw43_t *self, uint32_t cmd, size_t len, uint8_t *buf, uint32_t iface) {
+    (void)self;
+    (void)cmd;
+    (void)len;
+    (void)buf;
+    (void)iface;
+    return 0;
+}
+
+void cyw43_ll_deinit(cyw43_ll_t *self) {
+    (void)self;
+}
+
+void harness_pin_low(int pin) {
+    (void)pin;
+}
+
 int cyw43_wifi_leave(cyw43_t *self, int itf) {
     (void)itf;
     if (cyw43_poll == NULL) {

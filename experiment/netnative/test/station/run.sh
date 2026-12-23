@@ -69,7 +69,7 @@ mutants=(
   "driver refusal|obs.refused = st->refused;|obs.refused = false;"
   "rssi failure|st->rssi_ok = rc == 0 \\&\\&|st->rssi_ok = (rc, 1) \\&\\&"
   "radio command rate|sys_now() - st->rssi_ms >= period|1"
-  "radio readings follow|st->up_address = 0;\\n    forget_radio_readings(st);|st->up_address = 0;"
+  "radio readings follow|st->unanswered = false;\\n    forget_radio_readings(st);|st->unanswered = false;"
   "radio readings follow|if (obs.reading != ZN_STATION_UP) {\\n        forget_radio_readings(st);|if (obs.reading != ZN_STATION_UP) {"
   "radio readings follow|st->refused = false;\\n    forget_radio_readings(st);|st->refused = false;"
   "channel and bssid|uint32_t channel = cfg->channel == 0 ? CYW43_CHANNEL_NONE : cfg->channel;|uint32_t channel = cfg->channel;"
@@ -79,6 +79,7 @@ mutants=(
   "rssi failure|st->silent = 0;\\n        st->suspect = false;|st->suspect = false;"
   "join asks a silent radio first|if (st->silent != 0 .. st->suspect) {|if (0) {"
   "restart the radio|n->linkoutput = drop_output;|n->linkoutput = 0 ? drop_output : n->linkoutput;"
+  "silent for good|cyw43_ll_deinit(\\&cyw->cyw43_ll);|(void)0;"
   "access point|if (ap) {|if (0) {"
   "leave with the driver down|if (driver_up) {|if (true) {"
 )

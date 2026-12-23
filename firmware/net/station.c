@@ -84,8 +84,17 @@
 // While one is outstanding the next is asked for after SILENT_RETRY_MS instead
 // of RSSI_PERIOD_MS, and zn_station_silent() asks on its own when the link is
 // not up, so three fail within about 8 s. At most one command waits per pass.
-// Until the chip has answered after a power off, a join asks it first: a join
-// with a dead chip would otherwise block for many commands.
+// While a command is unanswered, or the chip has not answered since it was
+// powered off, a join asks it first, with cyw43_ioctl(), which also brings the
+// bus up: cyw43_wifi_set_up() sends many commands and drops their results, so a
+// chip that loads its firmware and then answers nothing would block for long.
+// After a power off an unanswered probe powers the chip off again. One retry
+// then costs the bus start and one command: about 2 s for the command, and
+// about 2 s more if the driver's own waits in the bus start run out.
+//
+// A bus start that fails leaves cyw43_poll NULL with the PIO state machine, its
+// program and two DMA channels claimed. cyw43_deinit() returns early then, and
+// the next start would claim them again, so zn_station_release_bus() frees them.
 //
 // # Locks
 //
@@ -153,11 +162,15 @@ static void forget_radio_readings(zn_station_t *st) {
     st->bssid_asked = false;
 }
 
+static bool unanswered(int rc) {
+    return rc == -CYW43_ETIMEDOUT || rc == -CYW43_EIO;
+}
+
 // Counts the result of a radio command. answer: a 0 means the chip answered.
 // Errors the driver gives without asking the chip (no interface, a bad
 // argument) count neither way.
 static void heard(zn_station_t *st, int rc, bool answer) {
-    if (rc == -CYW43_ETIMEDOUT || rc == -CYW43_EIO) {
+    if (unanswered(rc)) {
         if (st->silent < ZN_STATION_SILENT_LIMIT) {
             st->silent++;
         }
@@ -168,10 +181,11 @@ static void heard(zn_station_t *st, int rc, bool answer) {
     }
 }
 
-// One command whose only use is to see that the chip answers.
+// One command whose only use is to see that the chip answers. It brings the bus
+// up first when the driver is down.
 static int probe(zn_station_t *st) {
-    uint8_t bssid[6];
-    int rc = cyw43_wifi_get_bssid(st->cyw, bssid);
+    int32_t rssi = 0;
+    int rc = cyw43_ioctl(st->cyw, CYW43_IOCTL_GET_RSSI, sizeof(rssi), (uint8_t *)&rssi, CYW43_ITF_STA);
     heard(st, rc, true);
     return rc;
 }
@@ -235,13 +249,41 @@ static int station_leave(zn_station_t *st) {
     return ret;
 }
 
+bool zn_station_release_bus(cyw43_t *cyw) {
+    CYW43_THREAD_ENTER;
+    bool down = cyw43_poll == NULL;
+    if (down) {
+        // Does nothing to a bus that was never started or is released already.
+        cyw43_ll_deinit(&cyw->cyw43_ll);
+        cyw43_hal_pin_low(CYW43_PIN_WL_REG_ON);
+    }
+    CYW43_THREAD_EXIT;
+    return down;
+}
+
 static int station_join(zn_station_t *st, const zn_station_config_t *cfg) {
     cyw43_t *cyw = st->cyw;
     st->up_address = 0;
+    st->unanswered = false;
     forget_radio_readings(st);
     if (!config_valid(cfg)) {
         st->refused = true;
         return -CYW43_EINVAL;
+    }
+
+    if (st->silent != 0 || st->suspect) {
+        int rc = probe(st);
+        if (rc != 0) {
+            if (st->suspect) {
+                zn_station_power_off(st);
+            } else {
+                (void)zn_station_release_bus(cyw);
+            }
+            st->power_applied = false;
+            st->refused = true;
+            st->unanswered = unanswered(rc);
+            return rc;
+        }
     }
 
     cyw43_wifi_set_up(cyw, CYW43_ITF_STA, true, cfg->country);
@@ -257,16 +299,12 @@ static int station_join(zn_station_t *st, const zn_station_config_t *cfg) {
         // The radio did not start; cyw43_wifi_set_up() returns nothing.
         st->power_applied = false;
         st->refused = true;
-        return -CYW43_EPERM;
-    }
-
-    if (st->silent != 0 || st->suspect) {
-        int rc = probe(st);
-        if (rc != 0) {
-            st->power_applied = false;
-            st->refused = true;
-            return rc;
+        // A driver that is still down never reached the chip.
+        if (zn_station_release_bus(cyw)) {
+            st->unanswered = true;
+            st->suspect = true;
         }
+        return -CYW43_EPERM;
     }
 
     int pm = cyw43_wifi_pm(cyw, pm_value(st->power_save));
@@ -282,6 +320,7 @@ static int station_join(zn_station_t *st, const zn_station_config_t *cfg) {
     heard(st, ret, false);
     if (ret != 0) {
         st->refused = true;
+        st->unanswered = unanswered(ret);
         return ret < 0 ? ret : -ret;
     }
     st->refused = false;
@@ -372,6 +411,7 @@ void zn_station_power_off(zn_station_t *st) {
     // The driver's own path: it removes the netifs, powers the chip down and
     // resets its state. The next join powers it up and loads its firmware.
     cyw43_deinit(st->cyw);
+    (void)zn_station_release_bus(st->cyw);
     st->silent = 0;
     st->suspect = true;
     st->joined = false;
@@ -446,6 +486,7 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
     zn_station_observation_t obs;
     obs.reading = reading_of(status);
     obs.refused = st->refused;
+    obs.unanswered = st->refused && st->unanswered;
     st->refused = false;
 
     bool fresh = address_fresh(st, address, bound, dhcp_running);

@@ -344,7 +344,7 @@ static void observe(uint32_t now) {
     zn_station_observation_t o = zn_station_observe(&S.st, &snap);
     CYW43_THREAD_EXIT
     S.reading = o.reading;
-    int refused = o.refused ? (S.last_action == 2 ? 2 : 1) : 0;
+    int refused = o.refused ? (o.unanswered ? 3 : S.last_action == 2 ? 2 : 1) : 0;
     run_action(znx_station_step(now, 6, o.reading, refused, 0));
     // K08: the radio stopped answering. The link fails, which ends the
     // connections of its epoch, and the chip is powered off. The station rules
@@ -962,6 +962,7 @@ static int scan_set_active(void *ctx, int on) {
     cyw43_wifi_set_up(&cyw43_state, CYW43_ITF_STA, on != 0, ZNS_COUNTRY);
     CYW43_THREAD_EXIT
     // A scan of a dead chip must not keep the bus claimed (K08).
+    (void)zn_station_release_bus(&cyw43_state);
     return 0;
 }
 

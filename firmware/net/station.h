@@ -67,6 +67,7 @@ typedef struct {
 typedef struct {
     int8_t reading; // ZN_STATION_*
     bool refused;   // the driver refused the join of the last run
+    bool unanswered; // ... because the chip did not answer (K08)
 } zn_station_observation_t;
 
 // Adapter state. One per radio, in static storage; zero it with
@@ -89,6 +90,7 @@ typedef struct {
     // and whether the chip has not answered since it was powered off.
     uint8_t silent;
     bool suspect;
+    bool unanswered; // the refusal that waits is a silent chip's
     uint32_t silent_ms;
     // Static IPv4 of ipconfig.c, network order. static_address 0 is DHCP.
     uint32_t static_address;
@@ -130,6 +132,12 @@ int zn_station_scan_link_locked(const zn_station_t *st);
 // zn_station_mute(), retires the link and calls zn_station_power_off(). Core 0,
 // outside lwIP and driver callbacks.
 bool zn_station_silent(zn_station_t *st);
+
+// With the driver down, frees what a failed bus start still holds and drives
+// WL_REG_ON low, and returns true. With the driver up it does nothing. Safe to
+// repeat and on a bus that was never started. Call it after anything that can
+// start the bus.
+bool zn_station_release_bus(cyw43_t *cyw);
 
 // Drops the station netif's output, so that closing its connections sends
 // nothing to a chip that does not answer.
