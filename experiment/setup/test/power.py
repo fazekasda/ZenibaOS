@@ -507,6 +507,7 @@ def case_auto_owners():
         run(sh, 100)
         check(lit() == 230, "on again")
         press(sh, DOWN)
+        press(sh, DOWN)
         press(sh, A)
         check(sh.mode == "dispreset", "Reset display asks (%r)" % sh.mode)
         press(sh, A)

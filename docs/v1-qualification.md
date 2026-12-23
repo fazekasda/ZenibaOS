@@ -35,11 +35,11 @@ The current candidate adds direct resume from the launcher. [An automated run on
 | Item | Value |
 | --- | --- |
 | Package | `tufty2350-v1-candidate` |
-| UF2 sha256 | `254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8` |
-| UF2 size | 3,374,080 bytes |
+| UF2 sha256 | `e14e78a3ae3b2361e96d2017b497344d19f88cce0c243db0708ee1f50b93ee9b` |
+| UF2 size | 3,377,664 bytes |
 | Board name string | `Pimoroni Tufty 2350 (ZenibaOS V1 candidate)` |
-| `zeniba_shell.py` sha256 | `bc3ee58a731aa975dc1e66de2b6c61f4b47f3292abe204c189500c856a18d973` |
-| U01 base image sha256 | `dff3a89f58ccf7c49086f3cfcb2ac9ec3f1187eee1bef452b49d7609ac284c3b` |
+| `zeniba_shell.py` sha256 | `cab7121557d77a07d967a0b12ca5239fb95f007d991636ceed67987f3a9e9682` |
+| U01 base image sha256 | `58a031214b61c18156c8f8883f898822bc2403a3ced384a7242bd54270cf868f` |
 | Frozen settings modules | `zeniba_prefs`, `zeniba_wifi_page`, `zeniba_display`, `zeniba_power_page`, `zeniba_time_page`, `zeniba_profile`, `zeniba_system`, with `zeniba_device` and `zeniba_keyboard` |
 | Reference app `apps/clock/main.py` sha256 | `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20` |
 | Reference app `apps/minutely/app.json` sha256 | `c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e` |

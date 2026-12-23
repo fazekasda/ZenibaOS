@@ -475,7 +475,7 @@
     {
       "kind": "source",
       "name": "n45-shell-native-service.patch",
-      "sha256": "74dd540cc4bbf61b0126a1752b62ceeb918ad8300336c5777e1523d52f1f404d",
+      "sha256": "c31146e24f43844a4ce0fa7a2334c081b616b32ea1ed8d2e48f213f8fce8755d",
       "repo_file": "experiment/netnative/patches/n45-shell-native-service.patch",
       "reason": "N45: frozen zeniba_shell.py adaptation, not a dependency tree; byte-identical copy of experiment/netnative/patches/n45-shell-native-service.patch"
     },

@@ -181,6 +181,24 @@ def case_listing():
     sh = shell()
     wk = z.occupant(WK)
     press(sh, HOME)
+    import zeniba_icons
+    reads = []
+    original = zeniba_icons.package
+    def counted(pkg):
+        reads.append(pkg.name)
+        return original(pkg)
+    zeniba_icons.package = counted
+    try:
+        press(sh, C)
+        check(len(reads) == 6, "rescan loads only the visible page")
+        press(sh, DOWN)
+        sh.draw_launcher()
+        check(len(reads) == 6, "selection and redraw reuse the visible icons")
+        for _ in range(5):
+            press(sh, DOWN)
+        check(len(reads) == 12, "next page loads its own six icons")
+    finally:
+        zeniba_icons.package = original
     tags = dict((i.label, sh.tag(i.pkg)) for i in sh.items if i.pkg is not None)
     check(tags.get("clock") == "FG" and tags.get("Ticker") == "WK" and tags.get("Combo") == "FG+WK",
           "roles: %r" % ([(k, tags.get(k)) for k in ("clock", "Ticker", "Combo")],))

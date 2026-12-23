@@ -29,7 +29,9 @@
 # and opens the launcher; launching another app replaces it, while A on the
 # held app's own launcher row resumes that held instance instead.
 #
-# The launcher lists zeniba_packages.scan() with each package's role and
+# The launcher lists zeniba_packages.scan() as pages of 3 x 2 icons, with the
+# selected entry's name and role below; Home on the grid opens and closes a
+# status and details panel. It shows each package's role and
 # display compatibility. A launch re-resolves the package with find() and
 # registers it under FG_REF or WORKER_REF just before the supervisor launch.
 # Registration after run() needs the U01 runtime rule: system code between
@@ -67,6 +69,7 @@
 #   * Backlight: recovery, its confirmation and USB disk mode always run
 #     at BACKLIGHT_BOOT (230). Leaving them, and every wake, restores the
 #     wearer's level: set_level(), or 230 until something sets one.
+import sys
 import time
 
 import zeniba_ui as ui
@@ -156,6 +159,19 @@ TRUST_FILE = zv.PUBLIC_ROOT + "/ca.der"
 TRUST_MAX = 4096
 
 EBUSY = 16
+
+# The launcher grid: GRID_COLS x GRID_ROWS cells a page, in reading order.
+GRID_COLS = 3
+GRID_ROWS = 2
+PAGE = GRID_COLS * GRID_ROWS
+CELL_W = 53
+CELL_H = 29
+GRID_Y = 15
+NAME_Y = 74
+NOTE_Y = 83
+# The selected icon hops after Up or Down: its offset from each time on, ms.
+BOUNCE = ((0, 0), (40, -2), (80, -1))
+BOUNCE_MS = 120
 
 # Screen: 160 x 120, 5 x 7 glyphs at 6 px per character. LINE is the pitch of
 # Shell.lines(). The look of the firmware's own screens is zeniba_ui's;
@@ -282,6 +298,16 @@ def owned_entry(p):
         return (p.root, "")
 
 
+def _home_motion():
+    """The Display page's Home motion setting. On in an image without that
+    page, and while it is not loaded."""
+    page = sys.modules.get("zeniba_display")
+    try:
+        return page is None or page.home_motion()
+    except Exception:  # noqa: BLE001 - a preference never stops the launcher
+        return True
+
+
 def _row_disk(sh, keys):
     return sh.disk_request()
 
@@ -308,13 +334,18 @@ class Shell:
         self.reason = ""
         self.message = ""
         self.good = False  # message reports a success; say() sets both
+        self.moved = False  # the selection moved since say(): the grid drops it
         self.reason_good = False  # the same for reason, on the launcher
         self.items = []
+        self.page_icons = [None] * PAGE
         self.sel = 0
         # The launcher's own row: sel while the launcher shows, kept while
         # recovery borrows sel for its menu.
         self.lsel = 0
         self.top = 0
+        self.panel = False  # the launcher's status and details panel
+        self.bounce = None  # when the selected icon began to hop, or None
+        self.bounce_dy = 0
         self.catalog = None
         self.fg_gen = 0
         self.fg_label = None
@@ -858,6 +889,8 @@ class Shell:
         else:
             # Recovery or the launcher before any launch: nothing to run.
             time.sleep_ms(TICK_MS)
+        if self.bounce is not None:
+            self.animate()
         if self.mode in ("launcher", "recovery", "confirm") and self.dirty:
             self.draw()
         elif self.mode in self.screens and self.dirty:
@@ -902,6 +935,15 @@ class Shell:
             elif not pressed:
                 self.repeat()
             return
+        if mode == "launcher" and self.mode == mode:
+            # Home on the launcher itself, not the press that opened it.
+            if pressed & HOME:
+                self.panel = not self.panel
+                self.stop_bounce()
+                self.dirty = True
+                return
+            if self.panel:
+                return
         other = pressed & ~HOME
         if not other:
             return
@@ -1350,11 +1392,14 @@ class Shell:
         the caller says it reports a success."""
         self.message = text
         self.good = good
+        self.moved = False
 
     def open_launcher(self, why="", good=False):
         """Opens the launcher with why it opened. good marks why as the
         result of something the wearer did."""
         self.mode = "launcher"
+        self.panel = False
+        self.stop_bounce()
         self.reason = why
         self.reason_good = good
         self.scan()
@@ -1375,6 +1420,7 @@ class Shell:
         for order, seq, label, action, detail, _owner in self.rows:
             items.append(Item(label, action=action, detail=detail, order=order, key=seq))
         self.items = items
+        self.page_icons = [None] * PAGE
         for i, it in enumerate(items):
             if it.key == old:
                 sel = i
@@ -1450,9 +1496,106 @@ class Shell:
         return y + 1 if y != y0 else y
 
     def draw_launcher(self):
+        if self.panel and self.items:
+            return self.draw_panel()
         n = len(self.items)
+        pages = max(1, (n + PAGE - 1) // PAGE)
         # A Home press is routine, so it goes beside the name, not in a row.
-        ui.screen(self, "ZenibaOS Home" if self.reason == HOME_REASON else "ZenibaOS", ui.position(self.sel, n))
+        ui.screen(self, "ZenibaOS Home" if self.reason == HOME_REASON else "ZenibaOS",
+                  "PAGE %d/%d" % (self.sel // PAGE + 1, pages))
+        if self.top != self.sel - self.sel % PAGE:
+            self.page_icons = [None] * PAGE
+        self.top = self.sel - self.sel % PAGE
+        for i in range(self.top, min(n, self.top + PAGE)):
+            self.draw_cell(i - self.top, self.items[i], i == self.sel)
+        if n:
+            it = self.items[self.sel]
+            tag = "" if it.pkg is None else self.tag(it.pkg)
+            room = ui.COLS - (len(tag) + 1 if tag else 0)
+            self.text(ui.X, NAME_Y, ui.clip(">" + it.label, room), ui.TEXT)
+            if tag:
+                self.text(ui.right_x(tag), NAME_Y, tag, ui.SOFT)
+        # A message is about the entry it was said on. The panel keeps it.
+        message = "" if self.moved else self.message
+        end = ui.message(self, message, self.good, 3, ui.KEYS_Y - 1)
+        if n:
+            self.draw_note(self.items[self.sel], message, end)
+            ui.keys(self, self.launcher_keys(self.items[self.sel]))
+        self.present()
+
+    def start_bounce(self):
+        """Starts the selected icon's hop again, unless Home motion is off."""
+        self.bounce = _ticks() if _home_motion() else None
+        self.bounce_dy = 0
+
+    def stop_bounce(self):
+        self.bounce = None
+        self.bounce_dy = 0
+
+    def animate(self):
+        """Once per loop pass while an icon hops: redraws when its offset
+        changes. Leaving the grid ends the hop."""
+        if self.blanked or self.mode != "launcher" or self.panel:
+            return self.stop_bounce()
+        ms = _diff(_ticks(), self.bounce)
+        dy = 0
+        if ms >= BOUNCE_MS:
+            self.bounce = None
+        else:
+            for at, offset in BOUNCE:
+                if ms >= at:
+                    dy = offset
+        if dy != self.bounce_dy:
+            self.bounce_dy = dy
+            self.dirty = True
+
+    def draw_cell(self, cell, item, selected):
+        """One grid cell: the icon, in a focus frame when selected. The icon
+        is cached for the visible page."""
+        import zeniba_icons
+
+        x = cell % GRID_COLS * CELL_W + 12
+        y = GRID_Y + cell // GRID_COLS * CELL_H
+        if selected:
+            self.fill(x, y, 30, 28, ui.FOCUS)
+            self.fill(x + 2, y + 2, 26, 24, ui.CANVAS)
+        p = item.pkg
+        icon = self.page_icons[cell]
+        if icon is None:
+            icon = zeniba_icons.system(item.order) if p is None else zeniba_icons.package(p)
+            self.page_icons[cell] = icon
+        top = y + 2 + (self.bounce_dy if selected else 0)
+        zeniba_icons.draw(self, icon, x + 3, top)
+        if p is not None and p.status() != "ok":
+            zeniba_icons.draw(self, zeniba_icons.warning(), x + 3, top)
+
+    def draw_note(self, item, message, end):
+        """Below the name and above end: why the selected package cannot
+        run, else why the launcher opened and why no worker runs, else the
+        selected entry's detail."""
+        y = NOTE_Y
+        lines = (end - y) // ui.LINE
+        if lines < 1:
+            return
+        if item.pkg is not None and item.pkg.status() != "ok":
+            ui.paragraph(self, y, self.detail(item), ui.KEY, lines)
+            return
+        if self.reason_good and self.reason:
+            ui.message(self, self.reason, True, lines, end)
+            return
+        if self.reason and self.reason != HOME_REASON:
+            y = ui.paragraph(self, y, self.reason, ui.KEY, lines)
+        left = (end - y) // ui.LINE
+        if left and self.worker_note and not self.wk_gen and self.worker_note not in message:
+            y = ui.paragraph(self, y, "Worker: " + self.worker_note, rows=left)
+        if y == NOTE_Y:
+            ui.paragraph(self, y, self.detail(item), rows=min(2, lines))
+
+    def draw_panel(self):
+        """Home on the grid: the worker and the link, the launcher's notices
+        and message in full, and the selected entry's detail."""
+        it = self.items[self.sel]
+        ui.screen(self, it.label, "STATUS")
         wk = self.wk_label if self.wk_gen else "-"
         # The longest names of the two that fit the line.
         for w, net in (("Worker:", "Net:"), ("Worker:", "N:"), ("W:", "N:")):
@@ -1461,19 +1604,10 @@ class Shell:
         wk = w + wk
         ui.status(self, wk, ui.clip(net + self.net_note, max(12, ui.COLS - 1 - len(wk))))
         y = self.draw_notices(ui.BODY_Y)
-        # As many message lines as leave two rows, one at least.
-        fit = (ui.DETAIL_Y - 3 - y - 2 * ui.ROW) // ui.LINE
-        end = ui.message(self, self.message, self.good, max(1, min(3, fit)))
-        rows = max(1, (end - y) // ui.ROW)
-        self.top = ui.window(self.sel, self.top, n, rows)
-        for i in range(self.top, min(n, self.top + rows)):
-            it = self.items[i]
-            tag = "" if it.pkg is None else self.tag(it.pkg)
-            ui.row(self, y, it.label, tag, i == self.sel, ui.SOFT if tag == "!" else ui.TEXT)
-            y += ui.ROW
-        if n:
-            ui.paragraph(self, ui.DETAIL_Y, self.detail(self.items[self.sel]))
-            ui.keys(self, self.launcher_keys(self.items[self.sel]))
+        space = (ui.DETAIL_Y - 3 - y) // ui.LINE
+        ui.message(self, self.message, self.good, max(1, min(3, space)))
+        ui.paragraph(self, ui.DETAIL_Y, self.detail(it))
+        ui.keys(self, (("HOME", "BACK"),))
         self.present()
 
     def launcher_keys(self, item):
@@ -1508,8 +1642,12 @@ class Shell:
         n = len(self.items)
         if keys & UP:
             self.sel = self.lsel = (self.sel - 1) % n
+            self.moved = True
+            self.start_bounce()
         elif keys & DOWN:
             self.sel = self.lsel = (self.sel + 1) % n
+            self.moved = True
+            self.start_bounce()
         elif keys & C:
             self.scan()
         elif keys & (A | B):

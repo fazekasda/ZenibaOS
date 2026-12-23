@@ -13,6 +13,7 @@ No badge has run this. Every statement comes from the host fixtures and the imag
 | Screen off | Never, 30 s, 1 min, 2 min, 5 min, 15 min | Never |
 | Awake on USB | On, Off | On |
 | Auto brightness | Opens SET07's screen ([power settings](power-settings.md#automatic-brightness)) | Off |
+| Home motion | On, Off | On |
 | Reset display | Asks, then puts the defaults back, automatic brightness off | |
 
 UP and DOWN move, A opens or switches, C goes back to Settings and HOME to the launcher. The list shows five rows at a time and scrolls. A time is chosen from a list and saved with A. Every save is one write, and a choice that is already saved writes nothing. A save that fails says `Not saved` with the reason. The old choice then stays in the file and in use.
@@ -21,7 +22,32 @@ UP and DOWN move, A opens or switches, C goes back to Settings and HOME to the l
 
 The levels are in steps of the board's gamma curve. `zb_display_backlight()` adds a floor of an eighth of the duty, so 48 is already close to the darkest the panel can show: about 13% duty, against 18, 25, 43 and 78% for the others.
 
-**Reset display.** A resets and any other button keeps the settings. Only this page's fields leave the file, the automatic brightness and its two readings included. `zeniba_display.reset(sh)` does the same for Reset display and Reset preferences on the [System page](system-page.md). The boot apps, the Wi-Fi networks and the clock are not touched.
+**Reset display.** A resets and any other button keeps the settings. Only this page's fields leave the file, Home motion, the automatic brightness and its two readings included. `zeniba_display.reset(sh)` does the same for Reset display and Reset preferences on the [System page](system-page.md). The boot apps, the Wi-Fi networks and the clock are not touched.
+
+## Home motion
+
+Home motion says whether the Home screen may move, for the graphical launcher's icon bounce. It is a choice of its own, separate from any app's motion setting, such as the one in the [Model Citizens app](citizen-app.md). It is on unless the wearer switches it off with A on its row. The launcher in this image has nothing that moves, so the switch has no visible effect until the graphical Home reads it.
+
+The read interface is one function, which returns `True` or `False`:
+
+```python
+zeniba_display.home_motion()
+```
+
+It returns the value in use and reads no file, so a redraw may call it. A switch takes effect at once. Code outside this module, the shell included, must not depend on the module being there: images without the Settings pages have none, and recovery and USB disk mode run no settings code. Treat an absent page as the default, on:
+
+```python
+page = sys.modules.get("zeniba_display") if "zeniba_display" in sh.extensions else None
+motion = page.home_motion() if page else True
+```
+
+| Case | Home motion |
+| --- | --- |
+| No file, or a file saved before this field | On; the file is not rewritten |
+| The field is not `true` or `false` | On; `Section.reason` names it, the other fields load and the file stays |
+| The file cannot be used, or no private volume | On, as every preference |
+| Reset display, Reset preferences, or a boot after "Format settings volume" | On |
+| A recovery boot | The saved choice stays in the file; no code reads it until an ordinary boot |
 
 ## Idle
 
@@ -51,10 +77,10 @@ The wearer's level is `Shell.level`. `zeniba_display` sets it at the end of its 
 `/zeniba/device.json` is on the private volume beside the boot selection, and is a file of its own. The USB drive does not show it. It is not part of `zeniba_settings` (the boot apps) or of `/system/wifi.json`.
 
 ```json
-{"v": 1, "display": {"level": 128, "dim": 0, "off": 0, "usb": true, "auto": false, "cal": null}}
+{"v": 1, "display": {"level": 128, "dim": 0, "off": 0, "usb": true, "auto": false, "cal": null, "motion": true}}
 ```
 
-`dim` and `off` are seconds, 0 for never. `auto` and `cal` belong to SET07's automatic brightness ([power settings](power-settings.md#the-settings)), which also adds a `power` section. [`zeniba_device.py`](../experiment/setup/zeniba_device.py) is the only code that reads or writes the file. Each page declares one section with the default and the valid values of each field:
+`motion` is [Home motion](#home-motion), `true` or `false`. `dim` and `off` are seconds, 0 for never. `auto` and `cal` belong to SET07's automatic brightness ([power settings](power-settings.md#the-settings)), which also adds a `power` section. [`zeniba_device.py`](../experiment/setup/zeniba_device.py) is the only code that reads or writes the file. Each page declares one section with the default and the valid values of each field:
 
 ```python
 import zeniba_device

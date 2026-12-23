@@ -36,6 +36,7 @@ pkgs.stdenv.mkDerivation {
       ../../experiment/launcher/main.py
       ../../experiment/launcher/zeniba_shell.py
       ../../experiment/launcher/zeniba_ui.py
+      ../../experiment/launcher/zeniba_icons.py
       ../../experiment/launcher/test/shellkit.py
       ../../experiment/launcher/test/fake
       ../../experiment/netnative/patches/n45-shell-native-service.patch

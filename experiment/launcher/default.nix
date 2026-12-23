@@ -133,6 +133,7 @@ let
         ./main.py
         ./zeniba_shell.py
         ./zeniba_ui.py
+        ./zeniba_icons.py
         (fs.difference ./test (fs.union ./test/unix ./test/unix-variant))
         ../packages/zeniba_packages.py
         ../netconfig/zeniba_wifi.py
@@ -169,7 +170,7 @@ let
       cp experiment/volumes/_boot_fat.py experiment/volumes/zeniba_volumes.py experiment/volumes/zeniba_settings.py \
         experiment/volumes/zeniba_recovery.py experiment/storage/zeniba_storage.py experiment/usbdisk/zeniba_disk.py \
         experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py \
-        experiment/network-service/zeniba_net.py experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py \
+        experiment/network-service/zeniba_net.py experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py experiment/launcher/zeniba_icons.py \
         experiment/launcher/main.py "$src/"
       python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
       cp experiment/storage/test/fake/rp2.py "$fakes/rp2_s02.py"

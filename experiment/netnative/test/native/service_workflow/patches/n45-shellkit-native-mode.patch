@@ -30,9 +30,9 @@ index 1ea59f1..2c5e7e0 100644
 +    import zeniba_net_device as dev  # noqa: E402
 +
  h.MODULES = h.MODULES + ("zeniba_disk",)
- EXTRA = ("zeniba_packages", "zeniba_wifi", "zeniba_net", "zeniba_ui", "zeniba_shell")
+ EXTRA = ("zeniba_packages", "zeniba_wifi", "zeniba_net", "zeniba_ui", "zeniba_icons", "zeniba_shell")
 +if NATIVE:
-+    EXTRA = ("zeniba_packages", "zeniba_wifi", "zeniba_ui", "zeniba_shell", "_thread")
++    EXTRA = ("zeniba_packages", "zeniba_wifi", "zeniba_ui", "zeniba_icons", "zeniba_shell", "_thread")
  FG, WK = 0, 1
  A, B, C, UP, DOWN, HOME = board.A, board.B, board.C, board.UP, board.DOWN, board.HOME
  RUNNING, HELD = 2, 3

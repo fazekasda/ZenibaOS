@@ -927,8 +927,6 @@ CMAKE
     "python/hardware_test.py"
     # Bench experiments of P04, P05 and P08. The driver of the last one is
     # gone from the native images already.
-    # GH01's launcher icons: the shell of this image does not import them yet.
-    "zeniba/zeniba_icons.py"
     "zeniba/zeniba_experiment.py"
     "zeniba/zeniba_p05.py"
     "zeniba/zeniba_p08_apps.py"
@@ -1899,6 +1897,7 @@ PYDUP
       ../refapps
       ../launcher/zeniba_shell.py
       ../launcher/zeniba_ui.py
+      ../launcher/zeniba_icons.py
       ../netconfig/main.py
       ../netconfig/zeniba_wifi.py
       ../netconfig/test/s06_harness.py
@@ -3291,6 +3290,7 @@ PYDUP
         ../launcher/main.py
         ../launcher/zeniba_shell.py
         ../launcher/zeniba_ui.py
+        ../launcher/zeniba_icons.py
         ../launcher/test/shellkit.py
         ../launcher/test/fake
         ../volumes/test/fake
@@ -3530,6 +3530,7 @@ PYDUP
         ../launcher/main.py
         ../launcher/zeniba_shell.py
         ../launcher/zeniba_ui.py
+        ../launcher/zeniba_icons.py
         ../launcher/test/shellkit.py
         ../launcher/test/fake
         ../launcher/test/unix/zsv

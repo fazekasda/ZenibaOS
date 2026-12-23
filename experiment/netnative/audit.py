@@ -135,7 +135,7 @@ import sys
 
 # The current-build table of docs/v1-qualification.md records this UF2
 # digest for the V1 candidate. The frozen sources must keep building it.
-V1_UF2_SHA256 = "254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8"
+V1_UF2_SHA256 = "e14e78a3ae3b2361e96d2017b497344d19f88cce0c243db0708ee1f50b93ee9b"
 V1_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"
 NN_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS netnative)"
 V1_VERSION = "bw-1.29.0-gc-zenibaos-v1-candidate"
@@ -1340,8 +1340,8 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # images link: firmware use +1,328 bytes, static SRAM +40 bytes (the cover's
 # state, with the two guest scratch words it saves), GC heap -40 bytes.
 FULL_PINS = {
-    "firmware_use": 1917208,
-    "free": 179944,
+    "firmware_use": 1918232,
+    "free": 178920,
     "static_sram": 419756,
     "gc_heap": 92240,
     "ws_static": 35370,
@@ -1587,7 +1587,8 @@ CTF_ABSENT_PREFIXES = (
     ("WLAN alias", ("znw_",)),
 )
 CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
-# Measured on the image of this change (CTF12 and CTF13).
+# The upstream measurement of CTF19, taken without GH03's launcher icon grid:
+# firmware_use and free are to be measured again on the combined image.
 CTF_PINS = {
     "firmware_use": 1647040,
     "free": 450112,
@@ -1621,8 +1622,6 @@ CTF_UNFROZEN = (
     "qwstpad.py", "screenshot.py", "secrets.py", "wifi.py", "badgeware/__init__.py",
     "badgeware/badge.py", "badgeware/filesystem.py", "badgeware/math.py", "badgeware/memory.py",
     "badgeware/rtc.py", "badgeware/state.py", "badgeware/text.py",
-    # GH01 launcher icons, which nothing in this image imports yet
-    "zeniba_icons.py",
     # bench experiments
     "zeniba_experiment.py", "zeniba_p05.py", "zeniba_p08_apps.py", "zeniba_p08_trace.py",
 )

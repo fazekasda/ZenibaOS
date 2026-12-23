@@ -20,7 +20,8 @@ APP = os.path.join(ROOT, "apps", "citizen")
 SRC = ("volumes/_boot_fat.py", "volumes/zeniba_volumes.py", "volumes/zeniba_settings.py",
        "volumes/zeniba_recovery.py", "storage/zeniba_storage.py", "usbdisk/zeniba_disk.py",
        "packages/zeniba_packages.py", "netconfig/zeniba_wifi.py", "network-service/zeniba_net.py",
-       "launcher/zeniba_shell.py", "launcher/zeniba_ui.py", "launcher/main.py")
+       "launcher/zeniba_shell.py", "launcher/zeniba_ui.py", "launcher/zeniba_icons.py",
+       "launcher/main.py")
 FAKES = ("usbdisk/test/fake/rp2.py", "volumes/test/fake/zeniba_p08.py", "volumes/test/fake/shadowlog.py")
 
 

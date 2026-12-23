@@ -28,6 +28,7 @@ pkgs.stdenv.mkDerivation {
         ../../experiment/launcher/main.py
         ../../experiment/launcher/zeniba_shell.py
         ../../experiment/launcher/zeniba_ui.py
+        ../../experiment/launcher/zeniba_icons.py
         ../../experiment/launcher/test/run.py
         ../../experiment/launcher/test/shellkit.py
         ../../experiment/launcher/test/fake

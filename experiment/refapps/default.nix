@@ -67,6 +67,7 @@ let
         ../launcher/main.py
         ../launcher/zeniba_shell.py
         ../launcher/zeniba_ui.py
+        ../launcher/zeniba_icons.py
         ../launcher/test/run.py
         ../launcher/test/shellkit.py
         ../launcher/test/fake
@@ -98,7 +99,7 @@ let
       cp experiment/volumes/_boot_fat.py experiment/volumes/zeniba_volumes.py experiment/volumes/zeniba_settings.py \
         experiment/volumes/zeniba_recovery.py experiment/storage/zeniba_storage.py experiment/usbdisk/zeniba_disk.py \
         experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py \
-        experiment/network-service/zeniba_net.py experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py \
+        experiment/network-service/zeniba_net.py experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py experiment/launcher/zeniba_icons.py \
         experiment/launcher/main.py "$src/"
       cp experiment/refapps/zeniba_netapi.py experiment/refapps/zeniba_power.py "$src/"
       # The reference apps, for the fixture to install and for mutants.

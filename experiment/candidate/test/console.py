@@ -167,6 +167,31 @@ def list_screen(name):
           "%s: one full-width focus bar, and its row alone starts with > (%r)" % (name, f))
 
 
+def picked():
+    """The name and role under the launcher grid, None without exactly one
+    selection frame."""
+    frames = [o for o in shown() if o[0] == "fill" and o[5] == FOCUS and o[3:5] == (30, 28)]
+    if len(frames) != 1:
+        return None
+    return [o[3] for o in shown() if o[0] == "text" and o[2] == 74]
+
+
+def grid_screen(name):
+    """shot() of the launcher grid."""
+    shot(name)
+    f = picked()
+    check(f is not None and f[0][:1] == ">" and len([s for s in texts() if s[:1] == ">"]) == 1,
+          "%s: one selection frame, and its name alone starts with > (%r)" % (name, f))
+
+
+def panel_texts(sh):
+    """The texts of the status panel: Home on the grid, and Home back."""
+    press(sh, HOME)
+    t = texts()
+    press(sh, HOME)
+    return t
+
+
 def open_row(sh, label):
     if sh.mode == "app":
         press(sh, HOME)
@@ -192,39 +217,42 @@ def case_launcher():
     sh = shell()
     run(sh, 100)
     n = len(sh.items)
-    list_screen("launcher-first-boot")
+    grid_screen("launcher-first-boot")
     check(select(sh, "clock"), "clock listed")
-    list_screen("launcher")
-    check(focus() == [">clock", "FG"], "the row shows its name and role (%r)" % (focus(),))
+    grid_screen("launcher")
+    check(picked() == [">clock", "FG"], "the grid names the selection and its role (%r)" % (picked(),))
     check("No default app set." in texts(), "the routine reason takes one line (%r)" % (texts(),))
-    check("%d/%d" % (sh.sel + 1, n) in texts(), "the masthead shows the position in the list (%r)" % (texts()[:2],))
-    check("Worker:-" in texts() and "Net:up" in texts(), "the status line shows the worker and the link (%r)" % (texts(),))
+    pages = (n + 5) // 6
+    check("PAGE %d/%d" % (sh.sel // 6 + 1, pages) in texts(), "the masthead shows the page (%r)" % (texts()[:2],))
+    t = panel_texts(sh)
+    check("Worker:-" in t and "Net:up" in t, "the panel shows the worker and the link (%r)" % (t,))
     check(labels() == [("A", "OPEN"), ("C", "RESCAN")], "keys of a foreground app (%r)" % (labels(),))
     check(select(sh, "Ticker"), "Ticker listed")
     check(labels() == [("B", "WORKER"), ("C", "RESCAN")], "keys of a worker with the slot free (%r)" % (labels(),))
     press(sh, B)
-    list_screen("launcher-worker-started")
+    grid_screen("launcher-worker-started")
     check(band(RAIL) == "Worker Ticker running" and not band(DANGER), "a started worker is reported as a result, "
           "not as an error (%r)" % (texts(),))
-    check("Worker:Ticker" in texts(), "the status line names the worker")
+    check("Worker:Ticker" in panel_texts(sh), "the panel names the worker")
     check(labels() == [("B", "BUSY"), ("C", "RESCAN")] and strip()[0][2] != KEY,
           "B is dim and says BUSY while a worker holds the slot (%r)" % (strip(),))
     check(select(sh, "Combo"), "Combo listed")
     check(labels() == [("A", "OPEN"), ("B", "BUSY"), ("C", "RESCAN")], "keys of a combined package (%r)" % (labels(),))
     press(sh, B)
-    list_screen("launcher-busy")
+    grid_screen("launcher-busy")
     check(band(DANGER) == "Worker slot busy: Ticker", "the refusal is an error band (%r)" % (texts(),))
     check(select(sh, "eink"), "eink listed")
-    list_screen("launcher-incompatible")
+    grid_screen("launcher-incompatible")
     check(labels() == [("C", "RESCAN")], "no key offers to open an incompatible package (%r)" % (labels(),))
     check(select(sh, LONG), "the long name is listed")
-    list_screen("launcher-long-name")
-    f = focus()
+    grid_screen("launcher-long-name")
+    f = picked()
     check(f[0] == ">" + LONG[:17] + ".." and f[1] == "FG+WK", "a long name is cut with .. before its role (%r)" % (f,))
-    check(LONG in "".join(texts()).replace("apps/", ""), "the detail line has the whole name (%r)" % (texts(),))
+    t = panel_texts(sh)
+    check(LONG in "".join(t).replace("apps/", ""), "the panel detail has the whole name (%r)" % (t,))
     check(select(sh, "Storage and recovery"), "the last row")
-    list_screen("launcher-last-row")
-    check("%d/%d" % (n, n) in texts(), "an off-screen list still tells the position")
+    grid_screen("launcher-last-row")
+    check("PAGE %d/%d" % (pages, pages) in texts(), "the last page says so")
     check(labels() == [("A", "SELECT"), ("C", "RESCAN")], "keys of a system row (%r)" % (labels(),))
     h.case("launcher: the longest notices and message together")
     sh.reason = "An app did not stop; USB disk mode was refused." + " And more." * 9
@@ -234,20 +262,25 @@ def case_launcher():
     sh.message = "cannot register: OSError(19, 'a driver message that goes on and on and on')"
     for i in range(n):
         press(sh, DOWN, 1)
-        if faults(shown()) or not focus():
+        if faults(shown()) or not picked():
             break
-    list_screen("launcher-crowded")
+    # Moving put the message away; a new one shows beside the notices.
+    sh.say("cannot register: OSError(19, 'a driver message that goes on and on and on')")
+    redraw(sh)
+    grid_screen("launcher-crowded")
     check([s for s in texts() if s.endswith("..")], "text that was cut says so")
+    press(sh, HOME)
+    shot("launcher-crowded-panel")
     h.down()
     h.case("launcher: the status line's names, and a routine Home press")
     volume(FILES, ("clock", "ticker"))
     sh = shell()
     press(sh, HOME)
-    list_screen("launcher-home")
+    grid_screen("launcher-home")
     check(sh.reason == "Home" and "ZenibaOS Home" in texts() and len([s for s in texts() if "Home" in s]) == 1,
           "Home is said in the masthead and takes no row (%r %r)" % (sh.reason, texts()))
-    check("clock" in focus()[0] or len([o for o in shown() if o[0] == "text" and 22 <= o[2] < 92 and o[1] == 2]) == 7,
-          "seven rows (%r)" % (texts(),))
+    check(picked() is not None, "a selection on the grid (%r)" % (texts(),))
+    press(sh, HOME)
     for wk, net, want in (("Minutely", "up", ["Net:up", "Worker:Minutely"]),
                           ("Minutely", "joining", ["N:joining", "Worker:Minutely"]),
                           (LONG[:20], "up", ["N:up", "W:" + LONG[:17] + ".."])):
@@ -262,7 +295,8 @@ def case_failures():
     h.case("launcher: a worker and an app that failed say where")
     volume(FILES, ("raiser", "badworker"))
     sh = shell()
-    list_screen("launcher-both-failed")
+    grid_screen("launcher-both-failed")
+    press(sh, HOME)
     t = last_shell_text()
     check("raiser failed to start: ValueError at line 5" in t, "the app's line is readable (%r)" % t)
     check("badworker failed to start: RuntimeError at line 6" in t, "the worker's line is readable (%r)" % t)
@@ -383,8 +417,12 @@ def case_display():
           "a failed save is an error band and changes nothing (%r)" % (texts(),))
     press(sh, DOWN)
     list_screen("display-auto-row")
-    check(focus() == [">Auto brightness", "Off"] and "Reset display" not in texts() and "6/6" not in texts(),
-          "the sixth row scrolls the list (%r)" % (texts(),))
+    check(focus() == [">Auto brightness", "Off"] and "Reset display" not in texts() and "5/7" in texts(),
+          "the fifth of seven rows, the last still below (%r)" % (texts(),))
+    press(sh, DOWN)
+    list_screen("display-motion-row")
+    check(focus() == [">Home motion", "On"] and labels()[0] == ("A", "SWITCH") and "Icon motion on Home. Off" in texts() and "keeps it still." in texts(),
+          "Home motion is the next row (%r)" % (texts(),))
     press(sh, DOWN)
     check(">Reset display" in texts() and "Brightness" not in " ".join(texts()), "and the last one (%r)" % (texts(),))
     press(sh, A)
@@ -726,7 +764,7 @@ def case_files():
     goto(b"combo")
     press(sh, B)
     press(sh, A)
-    list_screen("launcher-deleted")
+    grid_screen("launcher-deleted")
     check(band(RAIL) == "Deleted combo" and not band(DANGER), "deleted (%r)" % (texts(),))
     h.down()
 
@@ -814,7 +852,7 @@ def case_format():
     check(sh.mode == "recovery" and band(DANGER).startswith("App volume format failed:") and not band(RAIL),
           "a failed app volume format is an error in recovery (%r %r)" % (sh.mode, texts()))
     erase(sh, "Format the app volume")
-    list_screen("format-apps-done")
+    grid_screen("format-apps-done")
     check(sh.mode == "launcher" and band(RAIL).startswith("Formatted.") and not band(DANGER),
           "a good one is a result on the launcher, with no error left (%r %r)" % (sh.mode, texts()))
     press(sh, DOWN)
@@ -843,7 +881,7 @@ def case_format():
     check(sh.mode == "recovery" and band(DANGER).startswith("Settings format failed:") and not band(RAIL),
           "a failed settings format is an error and claims nothing (%r %r)" % (sh.mode, texts()))
     erase(sh, "Format settings volume")
-    list_screen("format-settings-done")
+    grid_screen("format-settings-done")
     check(sh.mode == "launcher" and band(RAIL) == "Boot apps and preferences erased. Apps kept." and not band(DANGER),
           "a good one is a result on the launcher that names the preferences (%r %r)" % (sh.mode, texts()))
     h.down()
