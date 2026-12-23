@@ -263,6 +263,7 @@
         # returns, for the bench run of the watchdog cover. Nothing depends
         # on it; never a release image.
         tufty2350-netnative-test-stuck-shutdown = project.${system}.netnative.stuckShutdownImage;
+        tufty2350-netnative-test-panic = project.${system}.netnative.panicTestImage;
         # Task CTF19. The files of the CTF for the badge's USB drive.
         ctf-drive = import ./experiment/ctf/drive.nix { inherit (project.${system}) pkgs; };
         # Every UI01 screen as a PNG, from the draw calls. Not a check.
@@ -636,6 +637,15 @@
                 cat "$out/test-log.txt"
               '';
           tufty2350-boardtest = boardServices.check;
+          panic-recovery-tests = pkgs.runCommandCC "check-panic-recovery" { } ''
+            cc -std=c11 -Wall -Wextra -Werror \
+              -I ${./experiment/netnative/panic} \
+              -I ${./experiment/netnative/test/native/shutdown_cover/fakehw} \
+              ${./experiment/netnative/panic/host_panic.c} \
+              -o host-panic
+            ./host-panic
+            touch "$out"
+          '';
           # Host unit tests for the device-independent supervisor. A separate
           # native build, so the firmware package and its inputs are unchanged.
           supervisor-tests = pkgs.stdenv.mkDerivation {
