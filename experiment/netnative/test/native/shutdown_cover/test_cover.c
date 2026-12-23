@@ -44,13 +44,8 @@ static void check(int ok, const char *what) {
 }
 
 static void power_on(void) {
-    memset(&znc_fake_watchdog, 0, sizeof znc_fake_watchdog);
-    memset(&znc_fake_psm, 0, sizeof znc_fake_psm);
-    memset(&znc_fake_powman, 0, sizeof znc_fake_powman);
-    znc_fake_powman.chip_reset = POWMAN_CHIP_RESET_HAD_POR_BITS;
-    znc_fake_watchdog.ctrl = RESET_CTRL;
+    znc_fake_chip_reset(ZNC_FAKE_POWER_ON);
     znc_fake_now_us = 1000;
-    znc_fake_reboot();
 }
 
 static int enabled(void) {
@@ -67,6 +62,7 @@ static int record_valid(uint32_t step) {
 static void guest_wdt(uint32_t remaining_us) {
     znc_fake_watchdog.scratch[4] = NON_REBOOT_MAGIC;
     znc_fake_watchdog.ctrl = WATCHDOG_CTRL_ENABLE_BITS | remaining_us;
+    znc_fake_watchdog.load = remaining_us;
 }
 
 static void case_arm_disarm(void) {
@@ -217,8 +213,7 @@ static void hung(uint8_t caller, uint8_t step) {
     znc_fake_watchdog.scratch[4] = 0;
     znc_arm(caller);
     znc_step(step);
-    znc_fake_watchdog.reason = WATCHDOG_REASON_TIMER_BITS;
-    znc_fake_watchdog.ctrl = RESET_CTRL;
+    znc_fake_chip_reset(ZNC_FAKE_TIMER);
 }
 
 static void boot_hang(void) {
@@ -252,9 +247,7 @@ static void boot_hang_after_run_pin(void) {
     znc_fake_watchdog.scratch[4] = 0;
     znc_arm(ZNC_CALLER_SHUTDOWN);
     znc_step(ZNC_STEP_OBSERVE);
-    znc_fake_watchdog.reason = WATCHDOG_REASON_TIMER_BITS;
-    znc_fake_watchdog.ctrl = RESET_CTRL;
-    znc_fake_reboot();
+    znc_fake_chip_reset(ZNC_FAKE_TIMER);
     znc_boot();
     uint8_t caller = 0, step = 0;
     bool earlier = true;
@@ -280,7 +273,7 @@ static void boot_earlier(void) {
     guest_wdt(500000u);
     znc_arm(ZNC_CALLER_SHUTDOWN);
     znc_step(ZNC_STEP_WIPE);
-    znc_fake_watchdog.reason = WATCHDOG_REASON_TIMER_BITS;
+    znc_fake_chip_reset(ZNC_FAKE_TIMER);
     znc_boot();
     uint8_t caller, step;
     bool earlier = false;
@@ -328,8 +321,8 @@ static void boot_run_pin(void) {
     // RESET pressed twice while the shutdown hung, before the watchdog
     // fired: a hardware reset, so REASON reads 0.
     hung(ZNC_CALLER_SOFT_RESET, ZNC_STEP_LEAVE);
-    znc_fake_watchdog.reason = 0;
-    znc_fake_powman.chip_reset = POWMAN_CHIP_RESET_HAD_RUN_LOW_BITS | POWMAN_CHIP_RESET_DOUBLE_TAP_BITS;
+    znc_fake_chip_reset(ZNC_FAKE_RUN_PIN);
+    znc_fake_powman.chip_reset |= POWMAN_CHIP_RESET_DOUBLE_TAP_BITS;
     expect_none("boot_run_pin");
     check((znc_fake_powman.chip_reset & POWMAN_CHIP_RESET_DOUBLE_TAP_BITS) != 0,
         "boot_run_pin: the double-tap flag is left to the board");
@@ -381,9 +374,8 @@ static void boot_guest_words(void) {
     znc_fake_watchdog.scratch[0] = GUEST0;
     znc_fake_watchdog.scratch[1] = GUEST1;
     expect_none_keep("boot_guest_words", true);
-    znc_fake_reboot();
-    znc_fake_watchdog.reason = WATCHDOG_REASON_TIMER_BITS;
-    znc_fake_watchdog.scratch[4] = NON_REBOOT_MAGIC;
+    guest_wdt(1000000u);
+    znc_fake_chip_reset(ZNC_FAKE_TIMER);
     expect_none_keep("boot_guest_timeout", true);
     // A guest word with our magic but no matching check word stays too.
     znc_fake_reboot();
@@ -399,9 +391,166 @@ static void boot_clean_shutdown(void) {
     znc_arm(ZNC_CALLER_SHUTDOWN);
     znc_step(ZNC_STEP_WIPE);
     znc_disarm();
-    znc_fake_watchdog.scratch[4] = NON_REBOOT_MAGIC;
-    znc_fake_watchdog.reason = WATCHDOG_REASON_TIMER_BITS;
+    guest_wdt(1000000u);
+    znc_fake_chip_reset(ZNC_FAKE_TIMER);
     expect_none_keep("boot_clean_shutdown", true);
+}
+
+// ---- after a watchdog reset the watchdog is spent ---------------------------
+//
+// The boot kinds measured on the badge, and the cover's own reboot. After a
+// timer reset CTRL keeps ENABLE with TIME 0. That watchdog does not run, so
+// the cover must load its full time and leave the watchdog off after.
+
+#define BOOT_MACHINE_RESET 0 // machine.reset(): a forced reset
+#define BOOT_USB_EJECT 1     // zd_port_reboot(): watchdog_reboot(0, SRAM_END, delay)
+#define BOOT_GUEST_WDT 2     // a guest's machine.WDT ran out
+#define BOOT_COVER 3         // the cover's own reset after a hang
+
+static void boot_from(int kind) {
+    power_on();
+    switch (kind) {
+        case BOOT_MACHINE_RESET:
+            znc_fake_watchdog.scratch[4] = 0;
+            znc_fake_chip_reset(ZNC_FAKE_FORCE);
+            break;
+        case BOOT_USB_EJECT:
+            znc_fake_watchdog.scratch[4] = 0;
+            znc_fake_watchdog.ctrl = WATCHDOG_CTRL_ENABLE_BITS | 10000u;
+            znc_fake_watchdog.load = 10000u;
+            znc_fake_chip_reset(ZNC_FAKE_TIMER);
+            break;
+        case BOOT_GUEST_WDT:
+            guest_wdt(2000000u);
+            znc_fake_chip_reset(ZNC_FAKE_TIMER);
+            break;
+        default:
+            znc_arm(ZNC_CALLER_SHUTDOWN);
+            znc_step(ZNC_STEP_LEAVE);
+            znc_fake_chip_reset(ZNC_FAKE_TIMER);
+            break;
+    }
+    znc_boot();
+}
+
+static void boot_state(const char *what, int kind) {
+    static const uint32_t ctrl[] = {0, WATCHDOG_CTRL_ENABLE_BITS, WATCHDOG_CTRL_ENABLE_BITS, WATCHDOG_CTRL_ENABLE_BITS};
+    static const uint32_t reason[] = {WATCHDOG_REASON_FORCE_BITS, WATCHDOG_REASON_TIMER_BITS,
+        WATCHDOG_REASON_TIMER_BITS, WATCHDOG_REASON_TIMER_BITS};
+    static const uint32_t scratch4[] = {0, 0, NON_REBOOT_MAGIC, NON_REBOOT_MAGIC};
+    char name[96];
+    snprintf(name, sizeof name, "%s: CTRL, REASON and scratch 4 as measured", what);
+    check(znc_fake_watchdog.ctrl == ctrl[kind] && znc_fake_watchdog.reason == reason[kind] &&
+            znc_fake_watchdog.scratch[4] == scratch4[kind],
+        name);
+    snprintf(name, sizeof name, "%s: a spent watchdog does not fire", what);
+    check(!znc_fake_fires_within(0xffffffu), name);
+}
+
+// One covered stretch: the full cover while armed, nothing after.
+static void covered(const char *what, uint8_t outer, uint8_t inner) {
+    char name[128];
+    znc_arm(outer);
+    if (inner != 0) {
+        znc_arm(inner);
+    }
+    znc_step(ZNC_STEP_LEAVE);
+    snprintf(name, sizeof name, "%s: the cover loads its full time", what);
+    check(enabled() && znc_fake_watchdog.load == COVER_US, name);
+    snprintf(name, sizeof name, "%s: it would reset at 12 s and not before", what);
+    check(znc_fake_fires_within(COVER_US) && !znc_fake_fires_within(COVER_US - 1u), name);
+    snprintf(name, sizeof name, "%s: no earlier deadline is recorded", what);
+    check(record_valid(ZNC_STEP_LEAVE) && (znc_fake_watchdog.scratch[0] & 0x1000u) == 0, name);
+    znc_fake_now_us += 150000u;
+    if (inner != 0) {
+        znc_disarm();
+    }
+    znc_disarm();
+    snprintf(name, sizeof name, "%s: the watchdog is left disabled", what);
+    check(!enabled() && !znc_fake_fires_within(0xffffffu), name);
+}
+
+static void after_boot(const char *what, int kind) {
+    char name[128];
+    boot_from(kind);
+    uint8_t caller, step;
+    bool earlier = true;
+    snprintf(name, sizeof name, "%s: a hang is reported only after the cover's own reset", what);
+    check(znc_report(&caller, &step, &earlier) == (kind == BOOT_COVER), name);
+    if (kind == BOOT_COVER) {
+        snprintf(name, sizeof name, "%s: the hang names the shutdown, not an earlier deadline", what);
+        check(caller == ZNC_CALLER_SHUTDOWN && step == ZNC_STEP_LEAVE && !earlier, name);
+    }
+    boot_state(what, kind);
+    snprintf(name, sizeof name, "%s, first soft reset", what);
+    covered(name, ZNC_CALLER_SOFT_RESET, ZNC_CALLER_VM_END);
+    snprintf(name, sizeof name, "%s, shutdown", what);
+    covered(name, ZNC_CALLER_SHUTDOWN, 0);
+    snprintf(name, sizeof name, "%s, second shutdown", what);
+    covered(name, ZNC_CALLER_SHUTDOWN, 0);
+    snprintf(name, sizeof name, "%s, VM end", what);
+    covered(name, ZNC_CALLER_VM_END, 0);
+}
+
+static void stall_after(const char *what, int kind) {
+    // The first stop after such a boot hangs: the full cover resets the chip,
+    // and the next boot reports it once, without an earlier deadline.
+    char name[128];
+    boot_from(kind);
+    znc_arm(ZNC_CALLER_SHUTDOWN);
+    znc_step(ZNC_STEP_TEST_STALL);
+    snprintf(name, sizeof name, "%s, stall: the full cover is loaded", what);
+    check(znc_fake_fires_within(COVER_US) && !znc_fake_fires_within(COVER_US - 1u), name);
+    znc_fake_chip_reset(ZNC_FAKE_TIMER);
+    znc_boot();
+    uint8_t caller = 0, step = 0;
+    bool earlier = true;
+    snprintf(name, sizeof name, "%s, stall: reported with earlier False", what);
+    check(znc_report(&caller, &step, &earlier) && caller == ZNC_CALLER_SHUTDOWN && step == ZNC_STEP_TEST_STALL &&
+            !earlier,
+        name);
+    znc_fake_chip_reset(ZNC_FAKE_FORCE);
+    znc_boot();
+    snprintf(name, sizeof name, "%s, stall: reported once", what);
+    check(!znc_report(&caller, &step, &earlier), name);
+}
+
+static void guest_after(const char *what, int kind) {
+    // A guest arms machine.WDT after such a boot: its running watchdog keeps
+    // today's rules.
+    char name[128];
+    boot_from(kind);
+    guest_wdt(1000000u);
+    znc_arm(ZNC_CALLER_SHUTDOWN);
+    snprintf(name, sizeof name, "%s, guest WDT: its earlier deadline is kept", what);
+    check(znc_fake_watchdog.load == 1000000u && (znc_fake_watchdog.scratch[0] & 0x1000u) != 0, name);
+    znc_fake_now_us += 300000u;
+    znc_disarm();
+    snprintf(name, sizeof name, "%s, guest WDT: enabled again with the rest of its time", what);
+    check(enabled() && znc_fake_watchdog.load == 700000u, name);
+}
+
+static void spent(int kind) {
+    static const char *const names[] = {"machine.reset()", "USB disk eject", "guest WDT expiry", "cover reboot"};
+    after_boot(names[kind], kind);
+    stall_after(names[kind], kind);
+    guest_after(names[kind], kind);
+}
+
+static void boot_spent_machine_reset(void) {
+    spent(BOOT_MACHINE_RESET);
+}
+
+static void boot_spent_usb_eject(void) {
+    spent(BOOT_USB_EJECT);
+}
+
+static void boot_spent_guest_wdt(void) {
+    spent(BOOT_GUEST_WDT);
+}
+
+static void boot_spent_cover(void) {
+    spent(BOOT_COVER);
 }
 
 int main(void) {
@@ -426,6 +575,10 @@ int main(void) {
         {"boot_damaged", boot_damaged},
         {"boot_guest_words", boot_guest_words},
         {"boot_clean_shutdown", boot_clean_shutdown},
+        {"boot_spent_machine_reset", boot_spent_machine_reset},
+        {"boot_spent_usb_eject", boot_spent_usb_eject},
+        {"boot_spent_guest_wdt", boot_spent_guest_wdt},
+        {"boot_spent_cover", boot_spent_cover},
     };
     for (size_t i = 0; i < sizeof boots / sizeof boots[0]; i++) {
         int f = run_boot(boots[i].name, boots[i].f);

@@ -68,6 +68,16 @@ void znc_arm(uint8_t caller) {
     uint32_t ctrl = watchdog_hw->ctrl;
     uint32_t load = ZNC_COVER_MS * 1000u;
     uint32_t flags = 0;
+    // A watchdog timer reset leaves ENABLE set with TIME 0, measured on the
+    // badge after a machine.WDT expiry, a delayed watchdog_reboot() and the
+    // cover's own reboot. That watchdog is spent: LOAD 0 with ENABLE does
+    // not fire, so nothing runs and there is nothing to keep or put back.
+    // Only a counter that still has time left is another watchdog. The
+    // constructor does not clear the spent bit at boot: V1 boots with it
+    // too, and machine.lightsleep() reads it, so the boot state stays V1's.
+    if ((ctrl & WATCHDOG_CTRL_TIME_BITS) == 0) {
+        ctrl &= ~WATCHDOG_CTRL_ENABLE_BITS;
+    }
     cover.ctrl = ctrl;
     cover.remaining_us = ctrl & WATCHDOG_CTRL_TIME_BITS;
     cover.scratch0 = watchdog_hw->scratch[0];
@@ -109,8 +119,11 @@ void znc_disarm(void) {
     watchdog_hw->scratch[4] = cover.scratch4;
     hw_write_masked(&watchdog_hw->ctrl, cover.ctrl, ZNC_PAUSE_BITS);
     if ((cover.ctrl & WATCHDOG_CTRL_ENABLE_BITS) != 0) {
-        // The earlier watchdog continues with the time it had left. Had it
-        // run out, its deadline was loaded above and the chip has reset.
+        // The other watchdog continues with the time it had left. It had
+        // time left at the arm (a spent one is not restored), so the 1 us
+        // fallback is reached only when its own deadline has passed while
+        // the cover held it, which the loaded deadline should have turned
+        // into a reset already: it then fires at once, as it would have.
         uint32_t spent = time_us_32() - cover.armed_at_us;
         uint32_t left = cover.remaining_us > spent ? cover.remaining_us - spent : 1u;
         watchdog_hw->load = left;

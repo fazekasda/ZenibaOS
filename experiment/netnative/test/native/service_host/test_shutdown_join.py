@@ -30,6 +30,13 @@ plain memory (shutdown_cover/fakehw).
 7. A stop with the radio driver down (cyw43_poll NULL) never powers the
    radio: the leave skips the driver, and the service publishes the same
    offline link as after a stop with the radio up.
+8. After each boot the badge showed (machine.reset(), the USB disk eject's
+   delayed reboot, a guest's expired machine.WDT, the cover's own reboot) the
+   watchdog may be spent: ENABLE with TIME 0. The first soft reset, two
+   Service.shutdown() in a row and a VM end each hold the full 12 s cover
+   and leave the watchdog disabled; a hang there is reported once with
+   earlier False; a guest's machine.WDT armed after such a boot keeps its
+   earlier deadline.
 """
 import sys
 import vfs
@@ -367,5 +374,97 @@ check(n.radio()[0] and n.radio()[2] == ups + 1, "the next join powers the radio 
 svc.shutdown()
 check(n.leave_cover() is not None, "a stop with the radio up leaves through the driver again")
 n.vm_end()
+
+# ---- 8. After a watchdog reset the watchdog is spent --------------------------
+
+FORCE = 2
+BOOTS = ("machine.reset()", "USB disk eject", "guest WDT expiry", "cover reboot")
+
+
+def boot(kind):
+    """The chip reset of one boot kind, with the VM ended before it."""
+    if kind == "machine.reset()":
+        n.wdt_guest(0)
+        n.hw_reset(FORCE)
+    elif kind == "USB disk eject":
+        n.wdt_reboot(10000)
+        n.hw_reset(True)
+    elif kind == "guest WDT expiry":
+        n.wdt_guest(2000000)
+        n.hw_reset(True)
+    else:
+        # A shutdown that never returned from the leave.
+        check(vm_begin(), kind + ": the VM before the hang starts")
+        svc = join_to("radio")
+        svc.shutdown()
+        n.vm_end()
+        n.restore_leave_record()
+        n.hw_reset(True)
+
+
+def full_cover(name):
+    cover = n.leave_cover()
+    check(cover is not None and cover[0] and cover[1] and cover[2] == COVER_US and cover[4],
+          name + ": the full 12 s cover is armed in the leave")
+    wdt = n.wdt()
+    check(not wdt[0] and not wdt[1] and not n.wdt_fires(0xFFFFFF),
+          name + ": the watchdog is disabled after and cannot fire")
+    check(n.running() is False, name + ": the service stopped without a reset")
+
+
+for kind in BOOTS:
+    boot(kind)
+    check(vm_begin(), kind + ": the VM starts")
+    wdt = n.wdt()
+    check(wdt[1] == (kind != "machine.reset()") and not n.wdt_fires(0xFFFFFF),
+          kind + ": the watchdog is spent after the boot, and does not fire")
+    expect = ("shutdown", "leave", False) if kind == "cover reboot" else None
+    check(zn.shutdown_hang() == expect, kind + ": a hang is reported only after the cover's own reboot")
+    # The first soft reset.
+    join_to("radio")
+    n.soft_reset()
+    full_cover(kind + ", first soft reset")
+    # Two Service.shutdown() in a row, each after a join.
+    check(vm_begin(), kind + ": the next VM starts")
+    for i in (1, 2):
+        svc = join_to("radio")
+        svc.shutdown()
+        full_cover("%s, shutdown %d" % (kind, i))
+    n.vm_end()
+    # The VM end with the service running.
+    check(vm_begin(), kind + ": a VM for the VM end starts")
+    join_to("radio")
+    n.vm_end()
+    full_cover(kind + ", VM end")
+    # A guest's machine.WDT armed after such a boot keeps its deadline.
+    check(vm_begin(), kind + ": a VM for the guest watchdog starts")
+    svc = join_to("radio")
+    n.wdt_guest(1000000)
+    svc.shutdown()
+    cover = n.leave_cover()
+    check(cover is not None and cover[2] == 1000000, kind + ", guest WDT: its earlier deadline is kept")
+    wdt = n.wdt()
+    check(wdt[1] and 0 < wdt[2] <= 1000000, kind + ", guest WDT: enabled again with the rest of its time")
+    n.wdt_guest(0)
+    n.vm_end()
+    # A hang in the first stop after such a boot is reported once, not as
+    # an earlier deadline.
+    boot(kind)
+    check(vm_begin(), kind + ": a VM for the stall starts")
+    zn.shutdown_hang()
+    svc = join_to("radio")
+    svc.shutdown()
+    cover = n.leave_cover()
+    check(cover is not None and cover[2] == COVER_US, kind + ", stall: the full cover is armed")
+    n.vm_end()
+    n.restore_leave_record()
+    n.hw_reset(True)
+    check(vm_begin(), kind + ", stall: the VM after the hang starts")
+    check(zn.shutdown_hang() == ("shutdown", "leave", False), kind + ", stall: reported with earlier False")
+    n.vm_end()
+    n.hw_reset(FORCE)
+    check(vm_begin(), kind + ", stall: the boot after starts")
+    check(zn.shutdown_hang() is None, kind + ", stall: reported once")
+    n.vm_end()
 
 finish()
