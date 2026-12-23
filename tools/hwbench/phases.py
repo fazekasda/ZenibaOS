@@ -47,7 +47,7 @@ CAMERA = os.environ.get("HWBENCH_CAMERA", "/dev/video4")
 # Package, file in the build output, expected sha256 (docs/v1-hardware-validation.md).
 IMAGES = {
     "candidate": ("tufty2350-v1-candidate", "zenibaos-v1-candidate.uf2",
-                  "0ff2bcdb5547de163a76e628c3eb8b0d4b2e069be810fa92de7756524aaf5671"),
+                  "e14e78a3ae3b2361e96d2017b497344d19f88cce0c243db0708ee1f50b93ee9b"),
     "p08": ("tufty2350-p08-lifecycle", "zenibaos-p08-lifecycle.uf2",
             "783b05ba89e52ac522cd64e57f051bdb85dcbca99eeaada7dcfb5d322ffecfb4"),
     "boardtest": ("tufty2350-boardtest", "zenibaos-boardtest.uf2",

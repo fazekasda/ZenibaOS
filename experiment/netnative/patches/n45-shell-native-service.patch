@@ -1,6 +1,6 @@
 --- a/zeniba_shell.py
 +++ b/zeniba_shell.py
-@@ -815,17 +815,6 @@
+@@ -816,17 +816,6 @@
 
      # ---- network (S06) ----
 
@@ -18,7 +18,7 @@
      def start_network(self):
          """S06's U01 wiring, after the foreground has started: create the
          service, attach it with the trust anchor, start the join. Returns
-@@ -839,14 +828,12 @@
+@@ -840,14 +829,12 @@
              return
          self.note("net_start")
          try:

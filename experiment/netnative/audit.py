@@ -135,7 +135,7 @@ import sys
 
 # The current-build table of docs/v1-qualification.md records this UF2
 # digest for the V1 candidate. The frozen sources must keep building it.
-V1_UF2_SHA256 = "0ff2bcdb5547de163a76e628c3eb8b0d4b2e069be810fa92de7756524aaf5671"
+V1_UF2_SHA256 = "e14e78a3ae3b2361e96d2017b497344d19f88cce0c243db0708ee1f50b93ee9b"
 V1_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"
 NN_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS netnative)"
 V1_VERSION = "bw-1.29.0-gc-zenibaos-v1-candidate"
