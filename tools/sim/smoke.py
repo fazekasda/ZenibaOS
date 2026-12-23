@@ -30,10 +30,12 @@ import mkflash
 
 WIDTH, HEIGHT = 320, 240
 CLOCK_HZ = 150_000_000
-CONSOLE_LIMIT = "20s"
-PIXEL_LIMIT = "10s"
+# Virtual time, about three times what a good run needs, so that a failing run
+# ends early. A good first run is done after 5.3 s, the others after 2 s.
+CONSOLE_LIMIT = "10s"
+PIXEL_LIMIT = "4s"
+RUN_SECONDS = {"first": 16, "second": 6, "recovery": 6}
 SETTLE = "300ms"  # after the first pixels of a new screen arrive
-RUN_SECONDS = 40  # virtual, the limit of one run
 DONE = "smoke-done"
 # Exit codes of rp2350sim.
 EXITS = {3: "a core halted", 4: "the last line never came, so a step did not finish", 5: "wall-clock limit",
@@ -153,8 +155,8 @@ def hex888(c):
 
 
 class Script:
-    def __init__(self, screens, keep):
-        self.screens, self.keep = screens, keep
+    def __init__(self, run, screens, keep):
+        self.run, self.screens, self.keep = run, screens, keep
         self.steps, self.shots, self.at = [], [], []
         self.last = [0] * (WIDTH * HEIGHT)
 
@@ -170,7 +172,7 @@ class Script:
         for x, y, c in wait_points(self.last, picture):
             self.add("wait_pixel", {"x": x, "y": y, "color": hex888(c), "tolerance": 0, "timeout": PIXEL_LIMIT}, name)
         self.add("wait", SETTLE, name)
-        path = os.path.join(self.keep, "%d-%s.png" % (len(self.shots), name))
+        path = os.path.join(self.keep, "%s-%d-%s.png" % (self.run, len(self.shots), name))
         self.add("screenshot", path, name)
         self.shots.append((name, path))
         self.last = picture
@@ -189,7 +191,7 @@ class Script:
 
 
 def build_script(run, screens, keep):
-    s = Script(screens, keep)
+    s = Script(run, screens, keep)
     storage = "import zeniba_storage as t, zeniba_settings as s, os"
     if run == "first":
         s.console("launcher: 1 packages")
@@ -198,11 +200,15 @@ def build_script(run, screens, keep):
         s.screen("clock-unset")
         s.button("home")
         s.screen("launcher-home")
-        s.repl(storage, "print('private', t.private_state())", "print('saved', s.save(None, None))")
+        s.repl(storage, "print('private', t.private_state())", "print('saved', s.save(None, None))",
+               "f = open('/smoke.txt', 'w'); f.write('kept-7391'); f.close()")
     elif run == "second":
         s.console("launcher: 1 packages")
         s.screen("launcher")
-        s.repl(storage, "print('private', t.private_state())")
+        # A name, saved after the screenshot: recovery reads it back, and
+        # starts no saved app.
+        s.repl(storage, "print('private', t.private_state())", "print('marker', open('/smoke.txt').read())",
+               "print('saved', s.save(None, 'smoke-worker'))")
     else:
         s.add("press", "c")
         s.console("recovery gesture (C held)")
@@ -213,13 +219,23 @@ def build_script(run, screens, keep):
     return s
 
 
-# What the firmware must have printed, and must not have.
+# The extensions both images attach on a normal boot: the shell's EXTENSIONS and
+# the settings pages that zeniba_prefs adds (experiment/candidate/default.nix,
+# modules and libs). The shell skips an absent module without a word, so each
+# line is required.
+ATTACHED = ["extension zeniba_%s attached" % n for n in (
+    "procman", "prefs", "files", "netapi", "power", "display", "wifi_page", "power_page", "time_page", "profile",
+    "system")]
+
+# What the firmware must have printed, and what no run may print.
 EXPECT = {
-    "first": ["boot selection foreground=None worker=None (default, no saved selection)",
-              "private ('formatted', 'partition was erased')", "saved {"],
-    "second": ["boot selection foreground=None worker=None (saved)", "private ('mounted', '')"],
-    "recovery": ["private ('mounted', '')", "'source': 'saved'", "apps ['clock']"],
+    "first": ATTACHED + ["boot selection foreground=None worker=None (default, no saved selection)",
+                         "private ('formatted', 'partition was erased')", "saved {"],
+    "second": ATTACHED + ["boot selection foreground=None worker=None (saved)", "private ('mounted', '')",
+                          "marker kept-7391", "saved {"],
+    "recovery": ["private ('mounted', '')", "'source': 'saved'", "'worker': 'smoke-worker'", "apps ['clock']"],
 }
+FORBIDDEN = ["failed to import", "attach() raised"]
 
 
 def failed_step(log):
@@ -247,6 +263,16 @@ def compare(name, screens, png):
             % (name, count, box[0], box[2] - 1, box[1], box[3] - 1, text_view(screens[name], found, box)))
 
 
+def sandbox(bwrap, keep):
+    """The command prefix that runs the emulator, third-party code, without
+    network and with only the folder keep writable. Empty without bwrap, as
+    in the Nix build, which is a sandbox itself."""
+    if not bwrap:
+        return []
+    return [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--ro-bind", "/", "/",
+            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run", "--tmpfs", "/tmp", "--bind", keep, keep]
+
+
 def emulate(a, run, flash, screens, keep):
     """One run. Returns (failure texts, log, wall seconds, virtual seconds)."""
     s = build_script(run, screens, keep)
@@ -258,18 +284,25 @@ def emulate(a, run, flash, screens, keep):
         f.write("%s\n    scenarios: %s\n" % (text, json.dumps([{"name": "smoke", "steps": s.steps}])))
     last = os.path.join(keep, run + "-final.png")
     summary = os.path.join(keep, run + ".json")
-    command = [a.emulator, "-boards", board, "-board", "tufty", "-flash", flash, "-scenario", "smoke",
-               "-seconds", str(RUN_SECONDS), "-expect", DONE, "-stop-on-expect", "-lcd-png", last,
+    # A file left by an earlier run must not stand in for one of this run.
+    for path in [last, summary] + [png for _, png in s.shots]:
+        if os.path.exists(path):
+            os.remove(path)
+    command = sandbox(a.sandbox, keep) + [a.emulator, "-boards", board, "-board", "tufty", "-flash", flash, "-scenario", "smoke",
+               "-seconds", str(RUN_SECONDS[run]), "-expect", DONE, "-stop-on-expect", "-lcd-png", last,
                "-summary-file", summary, "-wall-timeout", "600s", "-log-format", "text"]
     start = time.monotonic()
     p = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     wall = time.monotonic() - start
     log = p.stdout.decode(errors="replace").replace("\r", "")
-    virtual = None
+    figures = {}
     if os.path.exists(summary):
         with open(summary) as f:
-            virtual = json.load(f)["cycles"] / CLOCK_HZ
+            figures = json.load(f)
+    virtual = figures["cycles"] / CLOCK_HZ if "cycles" in figures else None
     failures = []
+    if figures.get("boots") != 1:
+        failures.append("the badge booted %s times in this run, expected once" % figures.get("boots", "an unknown number of"))
     stopped_at = None
     if p.returncode:
         failures.append("the emulator exited with code %d: %s" % (p.returncode, EXITS.get(p.returncode, "error")))
@@ -280,14 +313,16 @@ def emulate(a, run, flash, screens, keep):
         if step is not None and step < len(s.steps):
             failures.append("waiting at step %d: %s" % (step + 1, json.dumps(s.steps[step])))
             stopped_at = s.at[step]
-    for i, (name, png) in enumerate(s.shots):
-        if os.path.exists(png):
+    for name, png in s.shots:
+        # A run that stopped early has not taken its later screenshots.
+        if not p.returncode or os.path.exists(png):
             failures.append(compare(name, screens, png))
     if stopped_at is not None:
         # The wait for this screen gave up: show what was there instead.
         failures.append(compare(stopped_at, screens, last))
     if not p.returncode:
         failures += ["the console lacks %r" % t for t in EXPECT[run] if t not in log]
+    failures += ["the console shows %r" % t for t in FORBIDDEN if t in log]
     return [f for f in failures if f], log, wall, virtual
 
 
@@ -308,6 +343,7 @@ def main(argv=None):
     p.add_argument("--reproduce", required=True, help="command that runs this again, for the failure text")
     p.add_argument("--report", help="folder for report.txt and the console logs")
     p.add_argument("--keep", help="keep the flash file and every screenshot in this folder")
+    p.add_argument("--sandbox", metavar="BWRAP", help="run the emulator in this bubblewrap")
     p.add_argument("--fault", choices=("wrong-reference", "no-public", "fresh-second-boot"),
                    help="break something on purpose, to see the check fail")
     a = p.parse_args(argv)
@@ -323,6 +359,11 @@ def main(argv=None):
     os.makedirs(keep, exist_ok=True)
     if a.report:
         os.makedirs(a.report, exist_ok=True)
+    if a.sandbox:
+        probe = subprocess.run(sandbox(a.sandbox, keep) + [sys.executable, "-c", "pass"], capture_output=True, text=True)
+        if probe.returncode:
+            sys.exit("sim-smoke: cannot start the sandbox, so the emulator is not run. Unprivileged user namespaces"
+                     " may be disabled.\n" + probe.stderr.strip())
     flash = os.path.join(keep, "flash.bin")
 
     def fresh():

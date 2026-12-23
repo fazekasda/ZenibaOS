@@ -50,9 +50,14 @@ Each check does three runs on one flash file:
 
 | Run | Steps | What it shows |
 | --- | --- | --- |
-| first | Fresh flash. Launcher, A opens the clock ("clock not set"), HOME. Ctrl-C, then save a boot selection at the Python prompt. | The image boots, formats the blank private volume, shows the three screens and takes a save. |
-| second | Boot again. | The boot reads `(saved)` instead of `(default, no saved selection)`, and the private volume is `mounted`, not `formatted`. |
-| recovery | C held at reset. | The recovery screen shows both volumes `mounted`. The selection and `apps/clock` are still there. |
+| first | Fresh flash. Launcher, A opens the clock ("clock not set"), HOME. Ctrl-C, then save a boot selection and a marker file at the Python prompt. | The image boots, formats the blank private volume, shows the three screens and takes a save. |
+| second | Boot again. Then save a named worker selection. | The boot reads `(saved)` instead of `(default, no saved selection)`, the marker file is there and the private volume is `mounted`, not `formatted`. |
+| recovery | C held at reset. | The recovery screen shows both volumes `mounted`. The named selection and `apps/clock` are still there. |
+
+A run also fails if a screenshot is missing, if the badge booted more than
+once, if one of the shell extensions did not attach, or if one failed to import
+or attach. `smoke.py` lists the expected extensions. Each run has a limit in
+virtual time, so a failing run ends early.
 
 `smoke_screens.py` draws the expected screens with our own shell on the unix
 port, and `preview/replay.c` turns the draw calls into pictures, so a change to
@@ -67,12 +72,15 @@ view of that region (expected and found), the last console lines and the command
 that runs it again. To keep the flash file and the screenshots:
 
 ```bash
-nix run .#sim-smoke -- v1-candidate --keep /tmp/sim-smoke   # or netnative
+nix run .#sim-smoke -- v1-candidate --keep /tmp/sim-smoke/v1-candidate   # or netnative
 ```
 
-This runs the emulator on your machine, outside the Nix sandbox. See the note
-on third-party code below. The kept files contain the firmware: do not publish
-them. `--fault wrong-reference`, `--fault no-public` and
+rp2350sim is third-party code, so this command runs it in
+[bubblewrap](https://github.com/containers/bubblewrap): no network, the file
+system read-only except the kept folder, and a private `/tmp` and `/run`. It can
+still read your files. If your system does not allow unprivileged user
+namespaces, the command stops with a message and does not run the emulator. The
+kept files contain the firmware: do not publish them. `--fault wrong-reference`, `--fault no-public` and
 `--fault fresh-second-boot` break one thing on purpose, to see the check fail.
 
 What it does not cover:

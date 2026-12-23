@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests of the picture handling in smoke.py."""
 
+import argparse
+import json
 import os
 import struct
+import sys
 import tempfile
 import unittest
 import zlib
@@ -100,6 +103,75 @@ class Pictures(unittest.TestCase):
     def test_failed_step(self):
         self.assertEqual(smoke.failed_step('msg="scenario failed" step=3 steps=20'), 3)
         self.assertIsNone(smoke.failed_step("no script line"))
+
+
+# Stands in for rp2350sim: writes the pictures the scenario asks for, prints a
+# log and a summary, as plan.json says.
+FAKE = """#!%s
+import json, shutil, sys
+args = sys.argv[1:]
+def value(name):
+    return args[args.index(name) + 1]
+with open(value("-boards")) as f:
+    steps = json.loads(f.read().split("scenarios: ", 1)[1])[0]["steps"]
+with open(PLAN) as f:
+    plan = json.load(f)
+for step in steps:
+    if "screenshot" in step and plan["pictures"]:
+        shutil.copy(PICTURE, step["screenshot"])
+with open(value("-summary-file"), "w") as f:
+    json.dump({"cycles": 1, "boots": plan["boots"]}, f)
+print(plan["log"])
+sys.exit(plan["exit"])
+"""
+
+
+class Runs(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = folder.name
+        self.plan = os.path.join(self.dir, "plan.json")
+        picture = os.path.join(self.dir, "picture.png")
+        png(picture, PICTURE, filters=(0,))
+        fake = os.path.join(self.dir, "fake")
+        with open(fake, "w") as f:
+            f.write((FAKE % sys.executable).replace("(PLAN)", "(%r)" % self.plan).replace("PICTURE,", "%r," % picture))
+        os.chmod(fake, 0o755)
+        board = os.path.join(self.dir, "board.yaml")
+        with open(board, "w") as f:
+            f.write("boards:\n  - id: tufty\n")
+        self.args = argparse.Namespace(emulator=fake, board=board, sandbox=None)
+        self.screens = {name: PICTURE for name in ("launcher", "clock-unset", "launcher-home", "recovery")}
+
+    def failures(self, **plan):
+        plan = dict({"pictures": True, "boots": 1, "exit": 0, "log": "\n".join(smoke.EXPECT["first"])}, **plan)
+        with open(self.plan, "w") as f:
+            json.dump(plan, f)
+        return smoke.emulate(self.args, "first", "flash.bin", self.screens, self.dir)[0]
+
+    def test_all_fine(self):
+        self.assertEqual(self.failures(), [])
+
+    def test_no_picture_fails_also_after_a_good_run(self):
+        self.assertEqual(self.failures(), [])
+        found = self.failures(pictures=False)
+        self.assertEqual(len(found), 3)
+        self.assertIn("wrote no picture", found[0])
+
+    def test_exit_code_fails(self):
+        self.assertIn("exited with code 6", self.failures(exit=6)[0])
+
+    def test_missing_console_text_fails(self):
+        log = "\n".join(t for t in smoke.EXPECT["first"] if "netapi" not in t)
+        self.assertEqual(self.failures(log=log), ["the console lacks 'extension zeniba_netapi attached'"])
+
+    def test_extension_error_fails(self):
+        log = "\n".join(smoke.EXPECT["first"] + ["extension zeniba_x attach() raised OSError()"])
+        self.assertEqual(self.failures(log=log), ["the console shows 'attach() raised'"])
+
+    def test_reboot_fails(self):
+        self.assertEqual(self.failures(boots=2), ["the badge booted 2 times in this run, expected once"])
 
 
 if __name__ == "__main__":

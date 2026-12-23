@@ -11,7 +11,17 @@
 let
   inherit (pkgs) lib;
   emulator = (import ./. { inherit pkgs; }).package;
-  board = ../../experiment/board-services;
+  board = lib.fileset.toSource {
+    root = ../../experiment/board-services;
+    fileset = lib.fileset.unions (
+      map (f: ../../experiment/board-services + "/${f}") [
+        "include"
+        "src/clockface.c"
+        "src/frame.c"
+        "src/time.c"
+      ]
+    );
+  };
   apps = pkgs.linkFarm "sim-smoke-apps" { clock = ../../apps/clock; };
 
   # The expected screens: our shell's draw calls, replayed through the badge's
@@ -90,7 +100,9 @@ in
         ''
           mkdir "$out"
           python3 ${runner}/tools/sim/smoke.py ${
-            lib.escapeShellArgs (arguments name image "nix run .#sim-smoke -- ${name} --keep /tmp/sim-smoke")
+            lib.escapeShellArgs (
+              arguments name image "nix run .#sim-smoke -- ${name} --keep /tmp/sim-smoke/${name}"
+            )
           } --keep "$TMPDIR/run" --report "$out"
         ''
     )
@@ -109,8 +121,10 @@ in
       ${lib.concatStrings (
         lib.mapAttrsToList (name: image: ''
           ${name}) exec python3 ${runner}/tools/sim/smoke.py ${
-            lib.escapeShellArgs (arguments name image "nix run .#sim-smoke -- ${name} --keep /tmp/sim-smoke")
-          } "$@" ;;
+            lib.escapeShellArgs (
+              arguments name image "nix run .#sim-smoke -- ${name} --keep /tmp/sim-smoke/${name}"
+            )
+          } --sandbox ${lib.getExe pkgs.bubblewrap} "$@" ;;
         '') images
       )}
       *) echo "usage: sim-smoke ${lib.concatStringsSep "|" (lib.attrNames images)} [--keep DIR] [--fault KIND]" >&2; exit 2 ;;
