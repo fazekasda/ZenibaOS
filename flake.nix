@@ -812,6 +812,8 @@
                 mkdir "$out"
                 cp test-log "$out/"
               '';
+          # The emulator's flash file builder (tools/sim/mkflash.py).
+          sim-mkflash-tests = import ./tools/sim/mkflash.nix { inherit pkgs; };
           # Host verification for the P06 paced HTTPS fixture. Runs on loopback
           # with throwaway certificates generated inside the build sandbox.
           paced-fixture =
