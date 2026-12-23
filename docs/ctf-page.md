@@ -4,7 +4,7 @@
 
 Browser engines have run the page in tests. No phone and no badge has.
 
-There are two copies. `index.html` is the static site of the phone mode. `badge.html` is the page that a badge serves in its own network. It adds [`badge.js`](../apps/ctf/www/badge.js): the nickname, the player's own rounds, sending answers and the leaderboard. [The badge's web server](ctf-web.md#the-page) describes that part. Everything below is about the static site, and the rounds are the same in both.
+There are two copies. `index.html` is the static site of the phone mode. `badge.html` is the page that a badge serves in its own network. It adds [`badge.js`](../apps/ctf/www/badge.js): the nickname, the player's own rounds, sending answers, the leaderboard and a [message to the wearer](ctf-web.md#messages). [The badge's web server](ctf-web.md#the-page) describes that part. Everything below is about the static site, and the rounds are the same in both.
 
 ## Addresses
 

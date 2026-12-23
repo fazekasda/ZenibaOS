@@ -188,7 +188,7 @@ The worker's own cleanup is not enough, because a crash or a Processes stop give
 
 If the hotspot goes down during a game, the worker closes admissions and takes the server and the radio down. `state` stays `on` with the reason in `why`, and sessions can go on at the badge. Nothing starts the network again before the wearer has stopped the worker and started a new game.
 
-The badge's [HTTP routes](ctf-web.md#routes) are a fixed list: the page files, join, the player's rounds, an answer, the leaderboard and, later, sending a message. None of them reaches an admin verb or reads a message.
+The badge's [HTTP routes](ctf-web.md#routes) are a fixed list: the page files, join, the player's rounds, an answer, the leaderboard and [sending a message](ctf-web.md#messages). None of them reaches an admin verb or reads a message.
 
 ## Frozen services
 
@@ -289,6 +289,7 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF20 | CTF11 | Flash reductions in `tufty2350-ctf` only | The image with HTTP is above the reserve, which stays as it is, and the distance with the radio parts is measured. Whatever is left out is shown to be unused. Changes to shared code apply through a patch or a build switch for this image, so the other images stay byte-identical. Badge: timing, if the Rust library is built for size. |
 | CTF21 | CTF20 | The stack of core 0 in `tufty2350-ctf` | The longest static chain of every native call stays below the 12 KiB with a stated margin for Python frames and interrupts. An overflow of core 0's stack faults instead of writing below it. An audit limits the frame size. Other images stay as they are. The stack of core 0 is enlarged or guarded, so that [Set PIN and an award](ctf-flash.md#the-store-and-the-mailbox) cannot overrun it. Badge: stack peak, with `stack_peak` of `_zeniba.stats()` read after Set PIN and after an award. |
 | CTF22 | CTF12, CTF14, CTF19 | Automated hotspot bench test, `tools/hwbench/ctfbench.py`, [ctf-bench.md](ctf-bench.md) | Host tests with fakes cover the backup, the refusals, the game over HTTP and the restore of the laptop's Wi-Fi. A run refuses a badge, image or backup that does not match. Badge: the bench run. |
+| CTF23 | CTF06, CTF14, CTF19 | The message form on the badge's page and `POST /api/message` | Host tests cover a visitor while both places are taken, paused and full, a failing store, a repeat after a lost reply, the largest body, five at once with an award between them, and script-like text, which stays text. Badge: phones, after CTF12 and CTF13 and their gates. |
 
 CTF10 is done on the host: [the inbox](ctf-citizen.md#the-inbox). It has not run on a badge. On the same hand count as below, its `unlock()` and `delete()` leave 2,928 bytes of core 0's stack free with the hotspot up and 1,360 with a saved network.
 
