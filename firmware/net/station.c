@@ -64,8 +64,10 @@
 // the client state; power_save always, with its valid bit only once the
 // driver took the policy. A reading the driver fails to give keeps its valid
 // bit clear and its bytes zero. V1 returned whatever cyw43_wifi_get_rssi left
-// in an uninitialised variable when it failed. channel is not read: the
-// pinned driver has no call for it.
+// in an uninitialised variable when it failed. rssi and bssid are radio
+// commands, so an up link asks for the signal at most once a second and for
+// the BSSID every 10 s; both again after a join or a reading that is not up.
+// channel is not read: the pinned driver has no call for it.
 //
 // # Locks
 //
@@ -91,8 +93,17 @@
 #include "lwip/ip4_addr.h"
 #include "lwip/netif.h"
 #include "lwip/prot/dhcp.h"
+#include "lwip/sys.h"
 
 #define STA_ACTIVE(cyw) ((((cyw)->itf_state) >> CYW43_ITF_STA) & 1u)
+
+// How often an up link asks the radio for its signal and its BSSID. Each is a
+// command that waits for the radio's answer (up to about 1.5 s when the chip
+// is silent) with the lwIP lock held, so an observation, about every 5 ms,
+// does not ask each time. The driver reports no roaming event, so only asking
+// again finds a new BSSID on a link that stays up.
+#define RSSI_PERIOD_MS 1000u
+#define BSSID_PERIOD_MS 10000u
 
 void zn_station_init(zn_station_t *st, cyw43_t *cyw) {
     memset(st, 0, sizeof(*st));
@@ -114,6 +125,33 @@ static bool config_valid(const zn_station_config_t *cfg) {
         return false;
     }
     return cfg->key_length == 0 || cfg->key != NULL;
+}
+
+// The next observation that is up asks the radio again.
+static void forget_radio_readings(zn_station_t *st) {
+    st->rssi_asked = false;
+    st->bssid_asked = false;
+}
+
+// Asks the radio for the readings that are due. The time is taken after the
+// answer, so a command that waited or failed is not repeated at once.
+static void read_radio(zn_station_t *st) {
+    cyw43_t *cyw = st->cyw;
+    if (!st->rssi_asked || sys_now() - st->rssi_ms >= RSSI_PERIOD_MS) {
+        int32_t rssi = 0;
+        st->rssi_ok = cyw43_wifi_get_rssi(cyw, &rssi) == 0 && rssi >= INT16_MIN && rssi <= INT16_MAX;
+        st->rssi = st->rssi_ok ? (int16_t)rssi : 0;
+        st->rssi_asked = true;
+        st->rssi_ms = sys_now();
+    }
+    if (!st->bssid_asked || sys_now() - st->bssid_ms >= BSSID_PERIOD_MS) {
+        st->bssid_ok = cyw43_wifi_get_bssid(cyw, st->bssid) == 0;
+        if (!st->bssid_ok) {
+            memset(st->bssid, 0, sizeof(st->bssid));
+        }
+        st->bssid_asked = true;
+        st->bssid_ms = sys_now();
+    }
 }
 
 static int station_leave(zn_station_t *st) {
@@ -143,6 +181,7 @@ static int station_leave(zn_station_t *st) {
 static int station_join(zn_station_t *st, const zn_station_config_t *cfg) {
     cyw43_t *cyw = st->cyw;
     st->up_address = 0;
+    forget_radio_readings(st);
     if (!config_valid(cfg)) {
         st->refused = true;
         return -CYW43_EINVAL;
@@ -302,6 +341,10 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
         st->up_address = 0;
     }
 
+    if (obs.reading != ZN_STATION_UP) {
+        forget_radio_readings(st);
+    }
+
     if (snap == NULL) {
         return obs;
     }
@@ -347,15 +390,14 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
             memcpy(snap->dns, &dns, 4);
             valid |= ZN_LINK_HAS_DNS;
         }
-        int32_t rssi = 0;
-        if (cyw43_wifi_get_rssi(cyw, &rssi) == 0 && rssi >= INT16_MIN && rssi <= INT16_MAX) {
-            snap->rssi = (int16_t)rssi;
+        read_radio(st);
+        if (st->rssi_ok) {
+            snap->rssi = st->rssi;
             valid |= ZN_LINK_HAS_RSSI;
         }
-        if (cyw43_wifi_get_bssid(cyw, snap->bssid) == 0) {
+        if (st->bssid_ok) {
+            memcpy(snap->bssid, st->bssid, sizeof(st->bssid));
             valid |= ZN_LINK_HAS_BSSID;
-        } else {
-            memset(snap->bssid, 0, sizeof(snap->bssid));
         }
     }
     snap->valid = valid;

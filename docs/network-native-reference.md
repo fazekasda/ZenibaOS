@@ -143,6 +143,14 @@ The bench run of this image on one retail badge is in the
 [H01 report](evidence/station-rc1-h01-report.md#watchdog-proof). Soft reset,
 Sleep and USB disk mode each rebooted after about 12 s and were reported once.
 
+## Signal and BSSID readings
+
+While the link is up, the service asks the radio for the signal at most once a
+second. It asks for the BSSID when the link comes up and then every 10 s, which
+finds a new access point after roaming. `zeniba_wifi.status()` shows a new
+signal within about a second. A change of signal alone publishes no link event,
+so a `znet` watcher sees none for it.
+
 ## Who may call the service
 
 Every app can import `zeniba_netsvc`, and the module has one service object.

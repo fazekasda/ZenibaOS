@@ -316,6 +316,8 @@ static void publish(const zn_link_snapshot_t *snap, uint32_t sequence) {
     zn_link_snapshot_t a = *snap, b = S.last;
     a.rssi = b.rssi = 0;
     if (S.published && S.published_sequence == sequence && memcmp(&a, &b, sizeof a) == 0) {
+        // A signal change alone is no link event; the status reads it from S.last.
+        S.last.rssi = snap->rssi;
         return;
     }
     S.published = true;

@@ -188,6 +188,17 @@ check(status["settings"] == "ok" and status["rssi"] == -55 and status["transfers
 dhcp = n.dhcp()
 check(dhcp[0] >= 1 and dhcp[1] >= 1 and dhcp[2] == 1, "DHCP server saw discover, offer and one ACK")
 
+# The status shows a new signal reading within a second, and no link event is
+# published for it (kernel task K07).
+publishes = n.stats()[5]
+for rssi in (-71, -55):
+    n.set_rssi(rssi)
+    for _ in range(200):
+        n.advance(5)
+        svc.poll()
+    check(w.status()["rssi"] == rssi, "a changed RSSI reaches the status within a second")
+check(n.stats()[5] == publishes, "and publishes no link event")
+
 check(n.dns()[0] == 0, "no transfer of a stopped owner started a DNS lookup")
 
 # Production resolver over lwIP DNS: ask for tls.test, answer from the fake

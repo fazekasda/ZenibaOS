@@ -2098,6 +2098,13 @@ static mp_obj_t t_instance(mp_obj_t slot_in, mp_obj_t generation_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(t_instance_obj, t_instance);
 
+// The signal the fake radio reports from now on.
+static mp_obj_t t_set_rssi(mp_obj_t rssi) {
+    drv.rssi = (int32_t)mp_obj_get_int(rssi);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_set_rssi_obj, t_set_rssi);
+
 // The legacy facade, as the handover gives it to a worker.
 static mp_obj_t t_facade(void) {
     return znlg_facade();
@@ -2110,6 +2117,7 @@ static const mp_rom_map_elem_t t_globals_table[] = {
 #if !defined(ZSVC_WORKFLOW) && !defined(ZNSVC_CHIP)
     {MP_ROM_QSTR(MP_QSTR_instance), MP_ROM_PTR(&t_instance_obj)},
     {MP_ROM_QSTR(MP_QSTR_facade), MP_ROM_PTR(&t_facade_obj)},
+    {MP_ROM_QSTR(MP_QSTR_set_rssi), MP_ROM_PTR(&t_set_rssi_obj)},
 #endif
     {MP_ROM_QSTR(MP_QSTR_link_fault), MP_ROM_PTR(&t_link_fault_obj)},
     {MP_ROM_QSTR(MP_QSTR_init), MP_ROM_PTR(&t_init_obj)},

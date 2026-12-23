@@ -76,6 +76,12 @@ typedef struct {
     bool power_applied;  // the driver took the policy at the last join or change
     bool joined;         // a join ran and no leave since
     bool renumbered;     // ipconfig.c changed the addressing; see observe
+    // The radio readings of the up link: whether they were asked for since it
+    // came up, whether the driver gave them, and when (sys_now()).
+    bool rssi_asked, rssi_ok, bssid_asked, bssid_ok;
+    uint32_t rssi_ms, bssid_ms;
+    int16_t rssi;
+    uint8_t bssid[6];
     // Static IPv4 of ipconfig.c, network order. static_address 0 is DHCP.
     uint32_t static_address;
     uint32_t static_netmask;
