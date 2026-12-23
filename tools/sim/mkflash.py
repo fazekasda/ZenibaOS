@@ -16,7 +16,8 @@ puts first in a UF2 is left out. A UF2 that writes into the public, private or
 reserved partition is rejected, as are malformed or incomplete ones.
 
 --apps names a folder of package folders, such as a folder holding copies of
-apps/clock and apps/minutely. All of it is copied except __pycache__.
+apps/clock and apps/minutely. All of it is copied except __pycache__, and
+symlinks are followed. Names must be ASCII, or the volume would change them.
 
 The same input gives the same bytes. The output is written to a temporary file
 and renamed, so a failed run leaves no file and keeps an older one.
@@ -53,6 +54,8 @@ FAMILIES = ("rp2350-arm-s", "data", "absolute")
 # mtools and FatFs do not accept these in a name. mtools also reads [ ] as a
 # pattern.
 BAD_NAME_CHARACTERS = '"*/:<>?\\|[]'
+# mtools asks on the terminal what to do with these.
+DEVICE_NAMES = {"con", "aux", "nul", "prn"} | {p + str(n) for p in ("com", "lpt") for n in range(1, 10)}
 
 # Date of every file on the volume: 1 January 2026, UTC.
 TIMESTAMP = 1767225600
@@ -131,13 +134,14 @@ def apply_uf2(image, path, parts, defs):
 
 def _run(command, env):
     try:
+        # A new session has no terminal, so mtools can never stop to ask.
         p = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                           text=True, errors="replace")
+                           text=True, errors="replace", start_new_session=True)
     except FileNotFoundError:
         raise FlashError("%s is not on PATH" % command[0]) from None
     if p.returncode:
         message = (p.stderr + p.stdout).strip()
-        if "Disk full" in message:
+        if "Disk full" in message or "No free cluster" in message:
             raise FlashError("the apps folder does not fit in the public volume")
         raise FlashError("%s failed: %s" % (command[0], message))
 
@@ -151,6 +155,10 @@ def _walk(source, target):
             continue
         if (any(c in BAD_NAME_CHARACTERS or ord(c) < 0x20 for c in name) or name.endswith((".", " "))):
             raise FlashError("%r: a FAT volume cannot hold this name" % path)
+        if not name.isascii():
+            raise FlashError("%r: the name is not ASCII" % path)
+        if name.lower() in DEVICE_NAMES:
+            raise FlashError("%r: a DOS device name cannot be used" % path)
         if seen.setdefault(name.casefold(), name) != name:
             raise FlashError("%r: differs only in case from %r, which FAT cannot hold" % (path, seen[name.casefold()]))
         if os.path.isdir(path):

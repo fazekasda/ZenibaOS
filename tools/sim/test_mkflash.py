@@ -167,6 +167,52 @@ class Apps(Case):
             second = self.read(self.build(uf2((0, 1)), name="b.bin", apps=apps))
         self.assertEqual(first, second)
 
+    def test_dates(self):
+        flash = self.build(uf2((0, 1)), apps=self.apps())
+        listing = self.tool("mdir", "-/", "-i", "%s@@%d" % (flash, PUBLIC), "::").decode()
+        entries = [line for line in listing.splitlines() if re.search(r"\d{4}-\d\d-\d\d", line)]
+        self.assertTrue(any("<DIR>" in line for line in entries))
+        self.assertTrue(any("<DIR>" not in line for line in entries))
+        for line in entries:
+            self.assertRegex(line, r" 2026-01-01 +0:00 ")
+
+    def test_tool_environment(self):
+        # The dates above cannot show a missing TZ on a machine set to UTC.
+        with mock.patch("subprocess.run", wraps=subprocess.run) as run:
+            mkflash.build(self.write("image.uf2", uf2((0, 1))), os.path.join(self.dir, "flash.bin"),
+                          apps=self.apps())
+        self.assertTrue(run.call_args_list)
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs["env"]["TZ"], "UTC")
+            self.assertTrue(call.kwargs["start_new_session"])
+
+    def test_listing_order(self):
+        apps = self.apps()
+        first = self.read(self.build(uf2((0, 1)), name="a.bin", apps=apps))
+        listdir = os.listdir
+        with mock.patch("os.listdir", lambda path: sorted(listdir(path), reverse=True)):
+            second = self.read(self.build(uf2((0, 1)), name="b.bin", apps=apps))
+        self.assertEqual(first, second)
+
+    def test_device_names(self):
+        for i, name in enumerate(("con", "AUX", "nul", "prn", "com1", "Lpt9")):
+            for kind, path in (("file", name), ("folder", name + "/x.py")):
+                with self.subTest(name=name, kind=kind):
+                    apps = "%s%d" % (kind, i)
+                    self.write(os.path.join(apps, "a", path), b"")
+                    self.rejects(uf2((0, 1)), "/a/%s'.*device name" % name, apps=os.path.join(self.dir, apps))
+
+    def test_non_ascii_names(self):
+        for i, name in enumerate(("caf\u00e9.py", "\U0001f600.py")):
+            with self.subTest(name=ascii(name)):
+                self.write("apps%d/a/%s" % (i, name), b"")
+                self.rejects(uf2((0, 1)), "not ASCII", apps=os.path.join(self.dir, "apps%d" % i))
+
+    def test_no_free_cluster(self):
+        failed = subprocess.CompletedProcess([], 1, "", "No free cluster")
+        with mock.patch("subprocess.run", return_value=failed):
+            self.rejects(uf2((0, 1)), "does not fit")
+
     def test_too_large(self):
         self.write("apps/big/data.bin", bytes(defs["ZF_PUBLIC_BYTES"]))
         self.rejects(uf2((0, 1)), "does not fit", apps=os.path.join(self.dir, "apps"))
