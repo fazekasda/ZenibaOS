@@ -293,6 +293,7 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF23 | CTF06, CTF14, CTF19 | The message form on the badge's page and `POST /api/message` | Host tests cover a visitor while both places are taken, paused and full, a failing store, a repeat after a lost reply, the largest body, five at once with an award between them, and script-like text, which stays text. Badge: phones, after CTF12 and CTF13 and their gates. |
 | CTF24 | CTF19 | Phone mode in Controls. CTF Mini and the reduced demo settings are gone. | Controls offers `phone` when the site is no placeholder, and says why when it is one |
 | CTF25 | CTF15, CTF16, CTF17 | The live rounds in the [worker, the page and Citizen](ctf-live-rounds.md#worker-and-page-ctf25) | Two players solve all six rounds against the fake network, and a standard HTTP and DNS client solve theirs against the real modules |
+| CTF26 | CTF12, CTF13 | A hotspot start that reads the rates in use, tries again within the venue rules and logs every setting | Host tests with a model of the radio for each way it can answer. No rate under 12 Mbit/s ever goes on the air. Badge: the start, then an independent capture. |
 
 CTF10 is done on the host: [the inbox](ctf-citizen.md#the-inbox). It has not run on a badge. On the same hand count as below, its `unlock()` and `delete()` leave 17,256 bytes of core 0's stack free with the hotspot up and 15,176 with a saved network, of the 26,624 that K03 gave it.
 
