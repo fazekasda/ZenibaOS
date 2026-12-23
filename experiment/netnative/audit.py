@@ -1607,10 +1607,10 @@ CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # flash and 1 byte of HTTP static) were measured on top.
 # K04, K05 and K07 on top: firmware use +600 bytes, static SRAM +16 bytes, which
 # also leave the GC heap. The scheduler lock around the files lock: firmware use
-# +48 bytes. The rate readback diagnostics of the radio: firmware use +192 bytes.
+# +48 bytes. The rate readback diagnostics of the radio: firmware use +200 bytes.
 CTF_PINS = {
-    "firmware_use": 1660568,
-    "free": 436584,
+    "firmware_use": 1660576,
+    "free": 436576,
     "static_sram": 367856,
     "gc_heap": 129804,
     "http_static": 43889,
