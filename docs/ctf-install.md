@@ -127,16 +127,11 @@ Both images have the same [partitions](storage.md) and volume formats. The UF2 o
 
 On V1 there is no CTF: Controls cannot start a game, Citizen says that no CTF runs, and Settings has no **Citizen inbox**. **Format settings volume**, on either image, erases the scores, the PIN and the messages together with the boot apps and preferences.
 
-## CTF Mini on the badge
+## If the badge still has CTF Mini
 
-CTF Mini is a small stand-in for the CTF app that only collects messages.
-Use the CTF firmware and set a Citizen inbox PIN first: the app accepts
-messages whatever the CTF settings say. Move the full CTF folder outside
-apps and disable the boot worker. Copy the contents
-of `apps/ctfmini` into `apps/ctf` on the badge. Only this package path
-can claim the radio and append to the inbox.
-
-Open CTF Mini and press B. Join ParcelDesk-7 with the displayed key and
-open http://192.168.4.1/ on the phone. The form accepts a note and an
-optional contact. The mailbox holds up to 50 messages. Press A to stop
-before leaving: HOME alone leaves the hotspot running. Open Citizen, then Inbox to read messages with your PIN.
+An earlier build of the badge may have a small stand-in app in the folder
+`apps/ctf`. Overwrite its files `main.py`, `worker.py` and `app.json` with
+those of the full app, and copy all the other files of
+[`apps/ctf`](../apps/ctf) too. `settings.json` must exist in that folder. If
+the old full app is in a folder `ctf-disabled` outside `apps`, its
+`settings.json` can be copied back.
