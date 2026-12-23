@@ -13,7 +13,7 @@ Nothing here was measured on a badge.
 
 ## Answer
 
-- **Flash: it fits.** The image leaves 437,424 bytes free, 44,208 more than its
+- **Flash: it fits.** The image leaves 437,232 bytes free, 44,016 more than its
   reserve of 393,216 bytes (384 KiB). As CTF11 delivered it, without the access
   point, it was 55,140 bytes short of the 320 KiB of that time. The store and the
   mailbox of CTF19 take 16,360 bytes. See [ctf-flash.md](ctf-flash.md#result).
@@ -33,9 +33,9 @@ pins each value in `CTF_PINS`. A different value fails the check.
 
 | Figure | `tufty2350-ctf` | `tufty2350-netnative` | Difference |
 | --- | --- | --- | --- |
-| Firmware use | 1,659,728 B | 1,734,468 B | -74,740 B |
-| Free in the 2 MiB partition | 437,424 B | 362,684 B | +74,740 B |
-| Above its own reserve (393,216 B and 327,680 B) | +44,208 B | +35,004 B | +9,204 B |
+| Firmware use | 1,659,920 B | 1,734,468 B | -74,548 B |
+| Free in the 2 MiB partition | 437,232 B | 362,684 B | +74,548 B |
+| Above its own reserve (393,216 B and 327,680 B) | +44,016 B | +35,004 B | +9,012 B |
 | Static SRAM | 367,840 B | 293,552 B | +74,288 B |
 | SRAM GC heap range (linker symbols) | 129,820 B | 204,108 B | -74,288 B |
 | HTTP server static SRAM | 43,889 B | 0 | +43,889 B |
