@@ -34,8 +34,8 @@ Later tasks:
 | --- | --- | --- |
 | The image of CTF20 | 487,776 B | +160,096 B |
 | With the access point of CTF12 (the current image) | 466,472 B | +138,792 B |
-| With the CTF store (`zeniba_ctfstore`) as well (arithmetic) | 459,700 B | +132,020 B |
-| With the mailbox at its limit of 15,788 B as well (arithmetic) | 443,912 B | +116,232 B |
+| With the CTF store (`zeniba_ctfstore`) as well (arithmetic) | 459,604 B | +131,924 B |
+| With the mailbox at its limit of 15,788 B as well (arithmetic) | 443,816 B | +116,136 B |
 
 The [access point](ctf-radio.md) takes 21,304 bytes. The store took 6,868 bytes in a
 local link of CTF20. Pages and services of CTF08, CTF14 and CTF19 are not in the

@@ -37,7 +37,7 @@ Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build o
 | `tufty2350-u03-settings` | The Settings menu (display, boot apps, clock) and the file browser | [Settings and files](docs/settings-files.md) |
 | `tufty2350-u04-refapps` | The worker network facade, screen off and sleep | [Reference apps](docs/reference-apps.md) |
 | `tufty2350-v1-candidate` | All of the above in one image | [V1 qualification](docs/v1-qualification.md) |
-| `tufty2350-ctf` | An experiment outside V1: the native networking image with an HTTP server and the access point of the CTF, which only its worker can start | [CTF networking image](docs/ctf-network.md) and its [access point](docs/ctf-radio.md) |
+| `tufty2350-ctf` | An experiment outside V1: the native networking image with an HTTP server | [CTF networking image](docs/ctf-network.md) |
 | `tufty2350-ctf-badge` | The candidate plus settings saves and scores for the CTF app. Not a V1 image. | [CTF store](docs/ctf-store.md) |
 
 ## Documentation
@@ -72,11 +72,11 @@ Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build o
 - [Model Citizens CTF design](docs/ctf.md) and its [interfaces and tasks](docs/ctf-interfaces.md)
 - [CTF phone rounds](docs/ctf-rounds.md) and the [phone page](docs/ctf-page.md) that plays them
 - [CTF settings and score store](docs/ctf-store.md)
-- [CTF networking image](docs/ctf-network.md) and its [access point](docs/ctf-radio.md)
 - [CTF worker](docs/ctf-worker.md)
 - [CTF Controls](docs/ctf-controls.md)
 - [CTF in Citizen](docs/ctf-citizen.md)
 - [Board services for the Tufty experiment](docs/board-services.md)
+- [CTF networking image](docs/ctf-network.md) and its [access point](docs/ctf-radio.md)
 - [Tufty 3.1.1 reference build](docs/reference-build.md)
 - [Hardware reference](docs/hardware.md)
 - [Architecture research](docs/architecture-research.md)
