@@ -30,6 +30,9 @@ result/bin/rp2350sim -boards result/share/rp2350sim/tufty.yaml -board tufty \
 - The clock starts unset, so screens do not depend on the time of day.
 - The tearing signal is 60 Hz with a 1.2 ms pulse. The real pulse width is not
   known.
+- Known gap: while CS stays low, a new frame does not change the model's
+  `VisualGeneration()` until the next RAMWR, so a live view can show the old
+  picture. `-lcd-png` and `screenshot:` are not affected.
 
 ## Refresh a patch
 

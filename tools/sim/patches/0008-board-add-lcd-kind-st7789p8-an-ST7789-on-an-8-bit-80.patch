@@ -15,20 +15,20 @@ TE is a 1.2 ms pulse (assumed) at 60 Hz, from a deadline, so idle time
 can still be skipped.
 ---
  cmd/rp2350sim/main.go             |   6 +-
- internal/board/boards.go          |  42 +++++++++---
+ internal/board/boards.go          |  26 ++++++-
  internal/board/boards.schema.json |  10 ++-
- internal/board/st7789p8_test.go   |  30 ++++++++
- internal/devices/st7789.go        |  68 ++++++++++++++++---
- internal/devices/st7789p8.go      |  62 +++++++++++++++++
- internal/devices/st7789p8_test.go | 109 ++++++++++++++++++++++++++++++
+ internal/board/st7789p8_test.go   |  29 +++++++
+ internal/devices/st7789.go        |  64 ++++++++++++---
+ internal/devices/st7789p8.go      |  62 +++++++++++++++
+ internal/devices/st7789p8_test.go | 125 ++++++++++++++++++++++++++++++
  internal/sim/machine.go           |   6 +-
- 8 files changed, 311 insertions(+), 22 deletions(-)
+ 8 files changed, 312 insertions(+), 16 deletions(-)
  create mode 100644 internal/board/st7789p8_test.go
  create mode 100644 internal/devices/st7789p8.go
  create mode 100644 internal/devices/st7789p8_test.go
 
 diff --git a/cmd/rp2350sim/main.go b/cmd/rp2350sim/main.go
-index f6b434d..1a0a38d 100644
+index f6b434d..3022bab 100644
 --- a/cmd/rp2350sim/main.go
 +++ b/cmd/rp2350sim/main.go
 @@ -1118,7 +1118,11 @@ func main() {
@@ -38,14 +38,14 @@ index f6b434d..1a0a38d 100644
 -			if d.Kind == "st7701rgb" {
 +			if d.Kind == "st7789p8" {
 +				lcd = devices.NewST7789P8(c, devices.ParallelPins{
-+					CS: d.CS, DC: d.DC, RST: d.RST, WR: d.WR, TE: d.TE, Data0: d.Data0,
++					CS: d.CS, DC: d.DC, WR: d.WR, TE: d.TE, Data0: d.Data0,
 +				})
 +			} else if d.Kind == "st7701rgb" {
  				lcd = devices.NewST7701RGB(c, devices.ST7701Pins{
  					CS: d.CS, SCK: d.SCK, SDA: d.SDA, RST: d.RST,
  					DE: d.DE, VSYNC: d.VSYNC, HSYNC: d.HSYNC, PCLK: d.PCLK, Data0: d.Data0,
 diff --git a/internal/board/boards.go b/internal/board/boards.go
-index bcf3bc9..c2614e6 100644
+index bcf3bc9..8882bc4 100644
 --- a/internal/board/boards.go
 +++ b/internal/board/boards.go
 @@ -366,8 +366,9 @@ func ParseMAC(s string) ([6]byte, error) {
@@ -55,37 +55,23 @@ index bcf3bc9..c2614e6 100644
 -	// Kind selects the panel transport: "st7789" (SPI + GRAM, the default)
 -	// or "st7701rgb" (ST7701S on a 16-bit RGB parallel bus driven by PIO,
 +	// Kind selects the panel transport: "st7789" (SPI + GRAM, the default),
-+	// "st7789p8" (ST7789 on an 8-bit 8080 bus: cs, dc, wr, rd, te, data0 and
-+	// an optional rst) or "st7701rgb" (ST7701S on a 16-bit RGB parallel bus driven by PIO,
++	// "st7789p8" (ST7789 on an 8-bit 8080 bus: cs, dc, wr, rd, te and data0;
++	// rst is not used) or "st7701rgb" (ST7701S on a 16-bit RGB parallel bus driven by PIO,
  	// with a bit-banged 9-bit init link on CS/SCK/SDA).
  	Kind string `yaml:"kind"`
  	SPI  int    `yaml:"spi"`
-@@ -377,13 +378,17 @@ type LCDDevice struct {
- 	// RGB parallel wiring (kind st7701rgb only): DE/VSYNC/HSYNC/PCLK and
- 	// Data0, the first of sixteen consecutive data pins carrying the
- 	// RGB565 word, B1 first. SCK/SDA are the init link.
--	SCK    int `yaml:"sck"`
--	SDA    int `yaml:"sda"`
--	DE     int `yaml:"de"`
--	VSYNC  int `yaml:"vsync"`
--	HSYNC  int `yaml:"hsync"`
--	PCLK   int `yaml:"pclk"`
--	Data0  int `yaml:"data0"`
-+	SCK   int `yaml:"sck"`
-+	SDA   int `yaml:"sda"`
-+	DE    int `yaml:"de"`
-+	VSYNC int `yaml:"vsync"`
-+	HSYNC int `yaml:"hsync"`
-+	PCLK  int `yaml:"pclk"`
-+	Data0 int `yaml:"data0"`
-+	// Strobes and tearing signal of kind st7789p8.
-+	WR     int `yaml:"wr"`
-+	RD     int `yaml:"rd"`
-+	TE     int `yaml:"te"`
+@@ -386,6 +387,10 @@ type LCDDevice struct {
+ 	Data0  int `yaml:"data0"`
  	Width  int `yaml:"width"`
  	Height int `yaml:"height"`
++	// Strobes and tearing signal of kind st7789p8.
++	WR int `yaml:"wr"`
++	RD int `yaml:"rd"`
++	TE int `yaml:"te"`
  	// Rotation is the panel's logical rotation (0/90/180/270) used to map
-@@ -818,6 +823,17 @@ func parseBoards(data []byte, baseDir string) ([]BoardDef, error) {
+ 	// pointer input back to native touch coordinates.
+ 	Rotation  int  `yaml:"rotation"`
+@@ -818,6 +823,15 @@ func parseBoards(data []byte, baseDir string) ([]BoardDef, error) {
  				if d.DC < 0 || d.RST < 0 {
  					return nil, fmt.Errorf("boards: %s: lcd needs dc and rst pins", b.ID)
  				}
@@ -94,16 +80,14 @@ index bcf3bc9..c2614e6 100644
 +				if min(d.CS, d.DC, d.WR, d.RD, d.TE, d.Data0) <= 0 || d.Data0 > 40 {
 +					return nil, fmt.Errorf("boards: %s: st7789p8 lcd needs cs, dc, wr, rd, te and data0 pins (data0..data0+7)", b.ID)
 +				}
-+				if d.RST == 0 {
-+					d.RST = -1 // no reset pin
-+				}
++				d.RST = -1 // rst is not used
 +				if d.Width != 320 || d.Height != 240 || d.Rotation != 90 {
 +					return nil, fmt.Errorf("boards: %s: st7789p8 lcd must be 320x240 with rotation 90", b.ID)
 +				}
  			case "st7701rgb":
  				// The init link is bit-banged on GPIO and shares its pins
  				// with the CAN controller's SPI0, so this panel claims no
-@@ -1460,6 +1476,14 @@ func parseBoards(data []byte, baseDir string) ([]BoardDef, error) {
+@@ -1460,6 +1474,14 @@ func parseBoards(data []byte, baseDir string) ([]BoardDef, error) {
  			} else {
  				addDevicePin("lcd dc", d.DC)
  			}
@@ -152,10 +136,10 @@ index 51ac5fe..f63aeef 100644
            "description": "Logical width",
 diff --git a/internal/board/st7789p8_test.go b/internal/board/st7789p8_test.go
 new file mode 100644
-index 0000000..f83d90a
+index 0000000..3d66e1e
 --- /dev/null
 +++ b/internal/board/st7789p8_test.go
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,29 @@
 +package board
 +
 +import (
@@ -166,8 +150,7 @@ index 0000000..f83d90a
 +func TestST7789P8Board(t *testing.T) {
 +	const good = "boards:\n  - { id: t, name: T, package: qfn80, lcd: { kind: st7789p8, data0: 32, " +
 +		"wr: 30, rd: 31, cs: 27, dc: 28, te: 21, width: 320, height: 240, rotation: 90 } }\n"
-+	boards, err := parseBoards([]byte(good), "")
-+	if err != nil || boards[0].LCD.RST != -1 {
++	if _, err := parseBoards([]byte(good), ""); err != nil {
 +		t.Fatalf("parse: %v", err)
 +	}
 +	// The schema knows the kind and its pins.
@@ -187,7 +170,7 @@ index 0000000..f83d90a
 +	}
 +}
 diff --git a/internal/devices/st7789.go b/internal/devices/st7789.go
-index 0b20ebd..71424e4 100644
+index 0b20ebd..5b8c896 100644
 --- a/internal/devices/st7789.go
 +++ b/internal/devices/st7789.go
 @@ -62,6 +62,11 @@ type ST7789 struct {
@@ -210,7 +193,15 @@ index 0b20ebd..71424e4 100644
  	d.visualGen++
  	for i := range d.gram {
  		d.gram[i] = 0
-@@ -148,6 +154,9 @@ func (d *ST7789) addressSize() (width, height int) {
+@@ -141,13 +147,16 @@ func (d *ST7789) reset() {
+ }
+ 
+ func (d *ST7789) addressSize() (width, height int) {
+-	if d.madctl&0x20 != 0 { // MV exchanges rows and columns
++	if d.madctl&0x20 != 0 && !d.mounted { // MV exchanges rows and columns
+ 		return d.gramHeight, d.gramWidth
+ 	}
+ 	return d.gramWidth, d.gramHeight
  }
  
  func (d *ST7789) visibleSize() (width, height int) {
@@ -242,7 +233,7 @@ index 0b20ebd..71424e4 100644
  	}
  }
  
-@@ -307,22 +324,54 @@ func (d *ST7789) data(b byte) {
+@@ -307,22 +324,48 @@ func (d *ST7789) data(b byte) {
  // column by column: X*240+Y. Using one formula for both aliases pixels 240
  // columns apart and duplicates right-edge content on the left of the next row.
  func (d *ST7789) gramOffset(x, y int) int {
@@ -265,20 +256,14 @@ index 0b20ebd..71424e4 100644
 +}
 +
 +// viewerPosition maps a logical address to the picture of a mounted panel:
-+// MV, MX and MY give the physical column and row of the 240x320 memory, and
-+// the mounting turns that memory 90 degrees clockwise.
++// MY mirrors the rows of the 240x320 memory, and the mounting turns it 90
++// degrees clockwise. MV and MX are ignored: no firmware of this board sets
++// them, and a picture that needs them comes out wrong.
 +func (d *ST7789) viewerPosition(x, y int) (int, int) {
-+	col, row := x, y
-+	if d.madctl&0x20 != 0 {
-+		col, row = y, x
-+	}
-+	if d.madctl&0x40 != 0 { // MX
-+		col = st7789GramWidth - 1 - col
-+	}
 +	if d.madctl&0x80 != 0 { // MY
-+		row = st7789GramHeight - 1 - row
++		y = st7789GramHeight - 1 - y
 +	}
-+	return st7789GramHeight - 1 - row, col
++	return st7789GramHeight - 1 - y, x
 +}
 +
  func (d *ST7789) putPixel(px uint16) {
@@ -300,7 +285,7 @@ index 0b20ebd..71424e4 100644
  				if d.dirtyMaxY < 0 || vy < d.dirtyMinY {
  					d.dirtyMinY = vy
  				}
-@@ -361,7 +410,11 @@ func (d *ST7789) PixelsWritten() int { return d.pixels }
+@@ -361,7 +404,11 @@ func (d *ST7789) PixelsWritten() int { return d.pixels }
  func (d *ST7789) PixelCount() uint64 { return uint64(d.pixels) }
  
  // SetBrightness implements Display.
@@ -313,7 +298,7 @@ index 0b20ebd..71424e4 100644
  
  // Draws reports how many RAMWR commands the driver has issued. It is the
  // "frame" counter scenarios wait on: a full-screen flush or a rectangle fill is
-@@ -384,11 +437,11 @@ func (d *ST7789) PixelAt(x, y int) (r, g, b uint8, ok bool) {
+@@ -384,11 +431,11 @@ func (d *ST7789) PixelAt(x, y int) (r, g, b uint8, ok bool) {
  		brightness = 0
  	}
  	brightness = min(max(brightness, 0), 1)
@@ -327,7 +312,7 @@ index 0b20ebd..71424e4 100644
  			px = d.gram[gramX*d.stride+gramY]
  		} else {
  			px = d.gram[gramY*d.stride+gramX]
-@@ -479,8 +532,7 @@ func (d *ST7789) convertRows(y0, y1, w, originX, originY int, brightness float32
+@@ -479,8 +526,7 @@ func (d *ST7789) convertRows(y0, y1, w, originX, originY int, brightness float32
  		bTab[i] = uint8(float32(uint8(i)<<3) * brightness)
  	}
  	bgr := d.madctl&0x08 != 0
@@ -339,7 +324,7 @@ index 0b20ebd..71424e4 100644
  		gramY := originY + y
 diff --git a/internal/devices/st7789p8.go b/internal/devices/st7789p8.go
 new file mode 100644
-index 0000000..e713e76
+index 0000000..1f30d42
 --- /dev/null
 +++ b/internal/devices/st7789p8.go
 @@ -0,0 +1,62 @@
@@ -354,16 +339,16 @@ index 0000000..e713e76
 +)
 +
 +// ParallelPins is the wiring of an ST7789 on an 8-bit 8080 bus. Data0 is the
-+// first of eight consecutive data pins. RST is -1 without a reset pin.
++// first of eight consecutive data pins.
 +type ParallelPins struct {
-+	CS, DC, RST, WR, TE, Data0 int
++	CS, DC, WR, TE, Data0 int
 +}
 +
 +// NewST7789P8 attaches a 240x320 ST7789 that is mounted turned by 90 degrees,
 +// so the viewer sees 320x240. A byte is latched on the rising edge of WR while
 +// CS is low. Reads over RD are not modelled.
 +func NewST7789P8(chip *rp2350.Chip, pins ParallelPins) *ST7789 {
-+	d := NewST7789(chip, pins.CS, pins.DC, pins.RST, st7789GramWidth, st7789GramHeight)
++	d := NewST7789(chip, pins.CS, pins.DC, -1, st7789GramWidth, st7789GramHeight)
 +	d.mounted = true
 +	d.stride = st7789GramHeight
 +	chip.Pins.AddMaskChangeListener(1<<uint(pins.WR), func(_ int, level bool) {
@@ -407,10 +392,10 @@ index 0000000..e713e76
 +}
 diff --git a/internal/devices/st7789p8_test.go b/internal/devices/st7789p8_test.go
 new file mode 100644
-index 0000000..6c4ae21
+index 0000000..c7e0e26
 --- /dev/null
 +++ b/internal/devices/st7789p8_test.go
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,125 @@
 +package devices
 +
 +import (
@@ -436,8 +421,9 @@ index 0000000..6c4ae21
 +// p8Panel is a selected panel (CS 27, TE 21) set up as the Tufty firmware does.
 +func p8Panel() (*rp2350.Chip, *ST7789) {
 +	c := rp2350.New()
-+	d := NewST7789P8(c, ParallelPins{CS: 27, DC: 28, RST: -1, WR: 30, TE: 21, Data0: 32})
++	d := NewST7789P8(c, ParallelPins{CS: 27, DC: 28, WR: 30, TE: 21, Data0: 32})
 +	c.Pins.SetExternal(27, false)
++	p8Command(c, 0x01)       // SWRESET
 +	p8Command(c, 0x11)       // SLPOUT
 +	p8Command(c, 0x36, 0x90) // MADCTL MY|ML
 +	p8Command(c, 0x29)       // DISPON
@@ -457,6 +443,11 @@ index 0000000..6c4ae21
 +	if d.PixelCount() != 2 || img.RGBAAt(20, 10) != red || img.RGBAAt(20, 11) != green {
 +		t.Fatalf("pixels %d: %v %v", d.PixelCount(), img.RGBAAt(20, 10), img.RGBAAt(20, 11))
 +	}
++	// MV is ignored and must not reach outside the picture.
++	c.Pins.SetExternal(27, false)
++	p8Command(c, 0x36, 0xB0)
++	p8Command(c, 0x2A, 1, 0x3F, 1, 0x3F)
++	p8Command(c, 0x2C, 0xF8, 0x00)
 +}
 +
 +// The firmware sends the viewer's picture column by column: pixel k of a frame
@@ -515,13 +506,23 @@ index 0000000..6c4ae21
 +	if rises, ms := measure(); rises < 5 || rises > 6 || ms != 7 {
 +		t.Fatalf("after TEON: %d rises, %d ms high", rises, ms)
 +	}
++	c.Reset() // the panel keeps running over a chip reset
++	if rises, _ := measure(); rises < 5 {
++		t.Fatalf("after a chip reset: %d rises", rises)
++	}
++	p8Command(c, 0x01) // SWRESET turns TE off
++	p8Command(c, 0x11) // SLPOUT
++	if rises, ms := measure(); rises != 0 || ms != 0 {
++		t.Fatalf("after SWRESET: %d rises, %d ms high", rises, ms)
++	}
++	p8Command(c, 0x35, 0x00)
 +	p8Command(c, 0x10) // SLPIN
 +	if rises, ms := measure(); rises != 0 || ms != 0 {
 +		t.Fatalf("asleep: %d rises, %d ms high", rises, ms)
 +	}
 +}
 diff --git a/internal/sim/machine.go b/internal/sim/machine.go
-index 2e714a6..27f0358 100644
+index 2e714a6..e842e45 100644
 --- a/internal/sim/machine.go
 +++ b/internal/sim/machine.go
 @@ -1623,7 +1623,11 @@ func (e *Machine) resetChip() {
@@ -531,7 +532,7 @@ index 2e714a6..27f0358 100644
 -			if d.Kind == "st7701rgb" {
 +			if d.Kind == "st7789p8" {
 +				e.lcd = devices.NewST7789P8(c, devices.ParallelPins{
-+					CS: d.CS, DC: d.DC, RST: d.RST, WR: d.WR, TE: d.TE, Data0: d.Data0,
++					CS: d.CS, DC: d.DC, WR: d.WR, TE: d.TE, Data0: d.Data0,
 +				})
 +			} else if d.Kind == "st7701rgb" {
  				e.lcd = devices.NewST7701RGB(c, devices.ST7701Pins{
