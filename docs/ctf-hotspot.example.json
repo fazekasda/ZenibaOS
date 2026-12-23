@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "season": "hamburg-1",
+  "mode": "hotspot",
+  "site": "https://game.example/",
+  "ssid": "ParcelDesk-7",
+  "channel": 9,
+  "maxPlayers": 2,
+  "inbox": {"acceptMessages": false, "capacity": 50},
+  "challenges": [
+    {"id":"lease","points":10},
+    {"id":"cache","points":15},
+    {"id":"route","points":20}
+  ]
+}

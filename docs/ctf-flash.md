@@ -7,8 +7,9 @@ measured on a badge.
 
 ## Rule
 
-The reserve is 327,680 bytes (320 KiB) free in the 2 MiB firmware partition. It
-did not change.
+The reserve is 393,216 bytes (384 KiB) free in the 2 MiB firmware partition, the
+floor of V1. CTF19 raised it from the 327,680 bytes (320 KiB) of the other native
+networking images. The tables up to CTF19 count against 327,680.
 
 From this change on, every change to this image either keeps it above the
 reserve or says by how much it is short. The audit computes the free space from
@@ -33,13 +34,11 @@ Later tasks:
 | Build | Free | Distance to the reserve |
 | --- | --- | --- |
 | The image of CTF20 | 487,776 B | +160,096 B |
-| With the access point of CTF12 (the current image) | 466,472 B | +138,792 B |
-| With the CTF store (`zeniba_ctfstore`) as well (arithmetic) | 459,604 B | +131,924 B |
-| With the mailbox at its limit of 15,788 B as well (arithmetic) | 443,816 B | +116,136 B |
+| With the access point of CTF12 | 466,472 B | +138,792 B |
+| With the store and the mailbox of CTF19 (the current image), against 393,216 B | 450,112 B | +56,896 B |
 
-The [access point](ctf-radio.md) takes 21,304 bytes. The store took 6,868 bytes in a
-local link of CTF20. Pages and services of CTF08, CTF14 and CTF19 are not in the
-estimate.
+The [access point](ctf-radio.md) takes 21,304 bytes, the store and the mailbox
+of CTF19 together 16,360.
 
 ## What changed
 
@@ -193,12 +192,38 @@ Nothing reports the overflow:
 No V1 image has this path. V1's Wi-Fi settings are Python code. V1 badge runs used
 up to 4,864 bytes of this stack.
 
+### The store and the mailbox
+
+Both run on core 0 and write files: the store in the shell's step, the mailbox in
+the step, in Citizen's calls and on the Settings page. Their deepest call is a rename
+on the private volume. From the entry of the VFS down it takes 2,576 bytes: through
+`mp_vfs_lfs2_rename`, `lfs2_rename`, the repair of orphans
+(`lfs2_fs_deorphan`), a compaction with a split (`lfs2_dir_split`,
+`lfs2_dir_compact`), a program with its read back (`lfs2_bd_prog`, `lfs2_bd_cmp`)
+and the block device. A rename on the public FAT takes 2,296.
+
+| Part | Bytes |
+| --- | --- |
+| Port startup, nine Python frames and the built-in | 2,608 |
+| The file system call | 2,576 |
+| One other interrupt, with what the processor saves | 396 |
+| PendSV with the hotspot up, with what the processor saves | 3,068 |
+| Sum with the hotspot up, of 12,288 | 8,648 |
+| Sum on the station, where PendSV takes 4,636 | 10,216 |
+
+The station leaves 2,072 bytes free, less than the 3,072 that the audit of the
+access point asks for. V1 writes its settings the same way. The count is from the
+disassembly of this image, made once with `experiment/netnative/ctf/stack.py`. No
+check repeats it. It leaves out a garbage collection inside the call, its
+finalisers, and raising or printing an exception. Nothing was measured on a badge.
+
 ### Open bench runs
 
 None of these has run:
 
 - Boot, launcher, Clock and Minutely with this image, and the stack watermarks of
   both cores.
+- The stack watermark after a settings save, an award and a PIN change.
 - Join, save, forget one and forget all networks in Settings, then the core 0
   watermark, `stack_peak`. 12,288 means the end was reached. Less proves nothing.
 - Worker start times against `WORKER_START_MS`.

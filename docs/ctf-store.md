@@ -1,6 +1,6 @@
 # CTF store (CTF05)
 
-An app cannot write files. [`zeniba_ctfstore`](../experiment/ctf/zeniba_ctfstore.py) is a shell extension that saves the settings and the scores of the [Model Citizens CTF](ctf.md) for the package `ctf`, and reads its web pages. It is frozen into the image `tufty2350-ctf-badge`, which is the V1 candidate plus this module and the [mailbox](ctf-mailbox.md). V1 does not contain it.
+An app cannot write files. [`zeniba_ctfstore`](../experiment/ctf/zeniba_ctfstore.py) is a shell extension that saves the settings and the scores of the [Model Citizens CTF](ctf.md) for the package `ctf`, and reads its web pages. It is frozen into the image [`tufty2350-ctf`](ctf-network.md) together with the [mailbox](ctf-mailbox.md). V1 does not contain it.
 
 The [CTF interfaces](ctf-interfaces.md#frozen-services) are the contract. This page describes how the module meets it, what the tests show and what still needs a badge. The mail calls and the module `zeniba_mailbox` have [their own page](ctf-mailbox.md).
 
@@ -148,18 +148,9 @@ Core 0 does nothing else during a request, so the foreground and the buttons wai
 
 ## Image
 
-`nix build .#tufty2350-ctf-badge` builds it from the candidate's sources with three changes: the board name and version string, the two frozen modules `zeniba_ctfstore` and `zeniba_mailbox`, and their names at the end of the shell's `EXTENSIONS`. The build fails if the shell differs from `zeniba_shell.py` in anything else.
+`nix build .#tufty2350-ctf` builds it. It is the [CTF networking image](ctf-network.md), which also freezes `zeniba_ctfstore` and `zeniba_mailbox` and ends the shell's `EXTENSIONS` with their two names. The build fails if the shell differs in anything else from the one of the networking image. The audit compares the frozen sources with the files in `experiment/ctf`.
 
-| | V1 candidate | CTF badge | Change |
-| --- | --- | --- | --- |
-| Firmware use | 1,686,532 B | 1,702,620 B | +16,088 B |
-| Growth over U01 | +88,652 B | +104,740 B | no limit |
-| Free in the partition | 410,620 B | 394,532 B | minimum 393,216 B |
-| Static SRAM | 232,472 B | 232,472 B | 0 |
-
-This image has one size limit, the floor of 393,216 B free in the firmware partition ([size budget](size-budget.md#the-ctf-badge-image)). The image is 1,316 B above it. The mailbox, both sides of it, costs 9,316 B of the growth.
-
-The audit `tufty2350-ctf-badge` checks this limit, the S02 layout, that no function was added or changed in size, that the two modules are the only new ones, and that the V1 candidate's UF2 is still the one in the [V1 qualification](v1-qualification.md#current-build).
+The image keeps at least 393,216 B of the firmware partition free ([size budget](size-budget.md#the-ctf-image)). [ctf-network.md](ctf-network.md#figures) has the figures, [ctf-flash.md](ctf-flash.md#stack) the stack of the file system calls. [Install and play](ctf-install.md) says how to put it on a badge.
 
 ## Tests
 
@@ -174,7 +165,7 @@ The audit `tufty2350-ctf-badge` checks this limit, the S02 layout, that no funct
 | [`nomem.py`](../experiment/ctf/test/nomem.py) | The queue on a MicroPython port that, like the badge, has no static buffer for the arguments of an exception: errors raised with the heap locked, on either side, and errors in the static object that the other core has overwritten |
 | [`memory.py`](../experiment/ctf/test/memory.py) | On the same port, every single allocation of an award, a season reset and a settings save fails, alone or with all later ones, from the worker's call to its result: about 1,900 runs. Each leaves the old or the new record, one event and a queue that goes on, and the call then succeeds when it is made again. |
 
-The image audit first runs [`size_budget.py`](../experiment/ctf/test/size_budget.py): a growth over 96 KiB passes, one byte below the floor fails, and the V1 candidate's audit still refuses that growth.
+`nix build .#checks.x86_64-linux.ctf-image-tests` plays one game over the parts together: the shell with this image's extension list, the store, the mailbox, the worker, Controls and Citizen, with [`fake_znet.py`](../tests/ctf/fake_znet.py) as the radio ([`test_image.py`](../tests/ctf/test_image.py)). The native modules of the image, among them the network service and the real `znet`, are not part of it.
 
 `threads.py` tests the logic of the queue and not the badge's memory system. The threads run on the build host's processor, whose memory order is stricter than the Arm architecture requires.
 

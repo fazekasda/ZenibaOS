@@ -1,6 +1,6 @@
 # CTF mailbox (CTF06)
 
-Visitors of the [Model Citizens CTF](ctf.md) can leave the wearer a note and a contact. The worker of the package `ctf` stores them through [`zeniba_ctfstore`](../experiment/ctf/zeniba_ctfstore.py). The wearer reads them in Citizen through [`zeniba_mailbox`](../experiment/ctf/zeniba_mailbox.py), after entering a PIN. Both modules are shell extensions, frozen only into the image `tufty2350-ctf-badge`. The [CTF store](ctf-store.md) page describes that image, the hand-over of the objects and the queue between the cores.
+Visitors of the [Model Citizens CTF](ctf.md) can leave the wearer a note and a contact. The worker of the package `ctf` stores them through [`zeniba_ctfstore`](../experiment/ctf/zeniba_ctfstore.py). The wearer reads them in Citizen through [`zeniba_mailbox`](../experiment/ctf/zeniba_mailbox.py), after entering a PIN. Both modules are shell extensions, frozen only into the image `tufty2350-ctf`. The [CTF store](ctf-store.md) page describes that image, the hand-over of the objects and the queue between the cores.
 
 The [CTF interfaces](ctf-interfaces.md#frozen-services) are the contract. This page describes how the modules meet it.
 
@@ -44,7 +44,7 @@ The foreground of the package folder `citizen` gets one object as `zeniba_mailbo
 | `EIO` | A record is damaged or a write failed. Read again. |
 | `MemoryError` | Memory ran out before anything was written. Call again. |
 
-The store accepts every character except control characters, so a note can contain U+2028 or marks that change the writing direction. Citizen (CTF10) must draw messages through `ui.printable()` or an equivalent.
+The store accepts every character except control characters, so a note can contain U+2028 or marks that change the writing direction. Citizen cannot import `zeniba_ui`, because an app sees no frozen module. So Citizen (CTF10) splits a note at its line feeds and replaces every character outside 0x20 to 0x7E before it draws one.
 
 `EV_MAIL` (`0x4231`) carries 0 and not the count. It is posted only while Citizen runs. If it was held or its queue was full, the notice comes later. If the count cannot be read the notice comes too, once, and `unread()` then raises the reason. Citizen should call `watch()` again only with a count that it has read.
 
@@ -54,7 +54,7 @@ Citizen can work with the CTF worker stopped and the network off.
 
 `unlock()` opens the inbox for its own instance. The 60 seconds start again with each `list`, `read`, `mark` and `delete`. `unread()`, `has_pin()` and `watch()` do not count, because the envelope calls them while nobody reads. A failed `unlock()` also ends an open one.
 
-HOME locks the inbox where the shell handles it, before the launcher opens. If HOME and A arrive together, the launcher resumes Citizen in the same pass of the shell loop, and the inbox is locked by then. The resumed app gets `EACCES` on its first event. After every pass a hook looks at the foreground too. It locks the inbox when the instance is held, stopping or gone, or when the time is up. HOME is the only way in which the shell holds an app, so no other press holds and resumes Citizen between two passes. A second hook locks the object at every end of an instance, also inside a launch. Sleep and USB disk mode stop the instance first.
+HOME locks the inbox where the shell handles it, before the launcher opens. If HOME and A arrive together and the launcher has Citizen's row selected, it resumes Citizen in the same pass of the shell loop, and the inbox is locked by then. The resumed app gets `EACCES` on its first event. After every pass a hook looks at the foreground too. It locks the inbox when the instance is held, stopping or gone, or when the time is up. HOME is the only way in which the shell holds an app, so no other press holds and resumes Citizen between two passes. A second hook locks the object at every end of an instance, also inside a launch. Sleep and USB disk mode stop the instance first.
 
 This stops visitors who press buttons. It is no barrier against a hostile app, like the rest of V1.
 
@@ -65,7 +65,7 @@ The Settings page **Citizen inbox** (row 70, only in this image) sets, changes a
 - A new PIN is entered twice.
 - A change asks for the old PIN first. That attempt counts like one in Citizen, and both share the lockout.
 - A reset is for a forgotten PIN. It deletes the PIN and every message after a confirmation, in one commit. It also repairs a damaged index.
-- After an error the page cannot tell whether the change is on flash. When a new PIN was being saved it says `Failed. Try the old and the new PIN.`
+- After an error the page cannot tell whether the change is on flash. When a changed PIN was being saved it says `Failed. Try the old and the new PIN.`, and for a first PIN `Failed. Try the new PIN.`
 - The page forgets what was entered when it closes and after 60 seconds without a press.
 
 The badge writes the count of attempts to flash before it tells the result, for the right PIN too, and clears it in a second commit after the right one. The fifth wrong PIN in a row starts 5 minutes in which every attempt returns the milliseconds left. After them the count starts again.

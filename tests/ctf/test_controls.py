@@ -814,8 +814,28 @@ def case_real_hotspot():
         check(has("NO GAME") and has(*words) and not has("row Mode"), "%r: the reason (%s)" % (fail, text()))
         done()
 
+    h.case("a start that fails while nobody looks")
+    for name, hide, back in (("HOME", lambda sh: tap(sh, HOME), resume),
+                             ("the Stop question", lambda sh: tap(sh, B), lambda sh: tap(sh, C))):
+        sh, net = real_hotspot(hotspot=[fake_znet.EBUSY] * 9)
+        ask_start(sh)
+        tap(sh, UP)
+        hide(sh)
+        run(sh, 12000)
+        check(worker().W.state == "off" and worker().W.why == "the radio refused", "%s: it has failed" % name)
+        back(sh)
+        run(sh, 1500)
+        check(has("the radio refused.", "Try again."), "%s: the reason is there (%s)" % (name, text()))
+        # A refusal for another reason does not repeat it.
+        net.protected = False
+        go(sh, "Start game")
+        tap(sh, A, UP)
+        run(sh, 1500)
+        check(has("This mode cannot be played now.") and not has("the radio refused"), "%s: the next refusal (%s)" % (name, text()))
+        done()
+
     h.case("Stop during a start")
-    sh, net = real_hotspot(hotspot=[fake_znet.EBUSY] * 9)
+    sh, net = real_hotspot(hotspot=["never"])
     ask_start(sh)
     tap(sh, UP)
     run(sh, 1500)

@@ -319,6 +319,19 @@ t0 = z._ticks_ms()
 press(sh, A)
 enter(sh, "UDA")
 check(page(sh) == (0, "") and not box().has_pin(), "C with three presses goes back and sets nothing")
+real = mb.set_pin
+
+
+def refused_first(pin):
+    raise OSError(5)
+
+
+mb.set_pin = refused_first
+press(sh, A)
+enter(sh, "UDAB")
+enter(sh, "UDAB")
+mb.set_pin = real
+check(page(sh) == (0, "Failed. Try the new PIN."), "a first PIN that failed has no old one (%r)" % (page(sh),))
 press(sh, A)
 enter(sh, "UDAB")
 check(page(sh)[0] == mb.AGAIN, "four presses and C ask again")

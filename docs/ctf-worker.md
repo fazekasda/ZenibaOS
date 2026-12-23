@@ -28,7 +28,7 @@ It plays the offline, phone and hotspot modes. The badge's own network and its w
 - Get a token from `lookup("ctf")` and send every request to it. After a restart the old token is `MISSING`, so a session ID never reaches a later game. The first session of every run has the ID 1.
 - `busy` as a reply to any request means that nothing has changed. The one exception is a `join` that runs out of memory: with 16 idle nicknames the game may have forgotten them, their wrong tries and waits included. Send the same request again after a second. It is the answer when memory runs out, when an award for this challenge is being saved, and for changes in Controls while a save, a reset or a start is under way.
 - The reply to a right answer, to `save`, `reset` and `start` waits for flash. Flash takes time, and so does a repeated step after memory ran out, so give these requests a timeout of 10 seconds or more. A request that timed out can be sent again: a solved challenge is then `ok` with `new` false.
-- `rev` changes with every join, end, award and state, with the draft, with `open` and `accept`, and with a `start` that is refused with `store` or `season`, because the reason in `why` can change. A wrong answer does not change it.
+- `rev` changes with every join, end, award and state, with the draft, with `open` and `accept`, and with a refused `start` that changes `why`: one refused with `store` or `season` gives its reason, and one refused with `dirty`, `busy` or `radio` clears an old reason of the hotspot. A wrong answer does not change it.
 - `board`, `join` and every request with a session ID are answered with `state` unless a game is on. `text` works always.
 
 ### Citizen (CTF09)
@@ -80,14 +80,14 @@ All imports are at the top of the module, and the only later one is `import zeni
 
 The start and the stop of the network are jobs like those of the store. A step that has to wait is made again later, and `stop` drops a start that is under way. `web.py` decides from `znet.info()` whether the network is up or down. [Its page](ctf-web.md) describes the steps. `grep HOTSPOT apps/ctf/worker.py` finds the place where the live rounds become available.
 
-`mail_limit(accept, capacity)` is called at the start of a game and after `accept`, if the store has it. The store of `tufty2350-ctf-badge` has had it since CTF06 ([mailbox](ctf-mailbox.md)). The worker makes no other mail call yet.
+`mail_limit(accept, capacity)` is called at the start of a game and after `accept`, if the store has it. The store has had it since CTF06 ([mailbox](ctf-mailbox.md)). The worker makes no other mail call yet.
 
 ## Size and memory
 
 | What | Figure |
 | --- | --- |
-| `worker.py` | 27,569 bytes, limit 65,536 |
-| `web.py` | 16,110 bytes, limit 65,536 |
+| `worker.py` | 28,202 bytes, limit 65,536 |
+| `web.py` | 16,266 bytes, limit 65,536 |
 | Largest reply | 288 bytes as sent today (`get`), 321 with every string at its limit (`picks`), limit 512 |
 | Loaded modules of the package | About 55,000 bytes |
 | A full season of 64 players, two sessions and all their rounds | 42,848 bytes |

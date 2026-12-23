@@ -272,6 +272,8 @@ class Page:
     def __init__(self):
         self.close()
 
+    had = False  # whether a PIN was set when this change began
+
     def close(self, text="", good=False):
         self.stage, self.sel = MENU, 0
         self.pin = self.first = ""
@@ -340,7 +342,8 @@ class Page:
                     if now is None:
                         self.text, self.good = "Cannot read the PIN.", False
                     else:
-                        self.stage = OLD if now[0] else NEW
+                        self.had = now[0]  # for the text of a failure
+                        self.stage = OLD if self.had else NEW
         elif keys & C:
             if len(self.pin) < PIN_MIN:
                 self.close()
@@ -381,7 +384,8 @@ class Page:
 
     def failed(self, sh, what, e):
         # After an error the change may be on flash or not.
-        self.close("Failed. Try %s." % ("the old and the new PIN" if what == "PIN" else "again"))
+        new = "the old and the new PIN" if self.had else "the new PIN"
+        self.close("Failed. Try %s." % (new if what == "PIN" else "again"))
         sh.log("citizen inbox: %s: %r" % (what, e))
 
 

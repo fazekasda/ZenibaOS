@@ -17,10 +17,7 @@ This page fixes what the parts of the [Model Citizens CTF](ctf.md) agree on, so 
 
 `apps/ctf/app.json` is `{"v": 1, "name": "CTF Controls", "worker": "worker.py", "service": "ctf", "display": {"width": 160, "height": 120, "format": "rgb565"}}`.
 
-Two images carry the frozen parts, and neither changes V1:
-
-- `tufty2350-ctf-badge` is the V1 candidate with the two frozen modules. It can play the offline and phone modes.
-- `tufty2350-ctf` is the native networking image with the two frozen modules, the HTTP server and the radio binding. Nothing may turn its radio on for the public before the gates in the [design](ctf.md#can-we-run-it-at-congress) pass.
+One image carries the frozen parts, and it does not change V1. `tufty2350-ctf` is the native networking image with the two frozen modules, the HTTP server and the radio binding ([install and play](ctf-install.md)). Nothing may turn its radio on for the public before the gates in the [design](ctf.md#can-we-run-it-at-congress) pass.
 
 App code runs on MicroPython 1.29 and on CPython 3 in tests. It uses no module outside the [built-ins an app may import](author-guide.md#imports-and-files). Every file stays under 64 KiB. All text for the badge is printable ASCII, at most 26 characters a line.
 
@@ -274,7 +271,7 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF02 | - | `settings.py`, `docs/ctf-settings.example.json` | Every rule of the table has an accepting and a refusing fixture on both Pythons |
 | CTF03 | CTF01 | `apps/ctf/www/` | The JavaScript matches the vectors, and the three rounds can be solved by touch with no request after loading |
 | CTF04 | CTF01, CTF02 | `game.py` | Two sessions, repeats, stale sessions, mix-ups, a full store and ranking with ties are covered |
-| CTF05 | - | `zeniba_ctfstore.py` without mail, `zeniba_ctfcontrols`, `tufty2350-ctf-badge` | Host tests cut the power at every erase and program of a save and find what the [settings table](#zeniba_ctfstore-for-the-worker-of-the-package-ctf) says, scores are old or new at every cut, a failure after the first write is `EIO`, and the image audit passes with V1 unchanged. Badge: flash pauses. |
+| CTF05 | - | `zeniba_ctfstore.py` without mail, `zeniba_ctfcontrols`, `tufty2350-ctf-badge` (retired by CTF19) | Host tests cut the power at every erase and program of a save and find what the [settings table](#zeniba_ctfstore-for-the-worker-of-the-package-ctf) says, scores are old or new at every cut, a failure after the first write is `EIO`, and the image audit passes with V1 unchanged. Badge: flash pauses. |
 | CTF06 | CTF05 | `zeniba_mailbox.py`, the mail calls, the Settings page | The storage cases of the [design](ctf.md#storage-and-acceptance) pass on the host |
 | CTF07 | CTF01, CTF02, CTF04, CTF05 | `worker.py`, `app.json` | The offline and phone modes run under the real shell with two clients. A test fails if the worker looks at the public volume after `start()`, by an import or otherwise. Counting the files it reads is not enough. Badge: load time. |
 | CTF08 | CTF07 | Controls | Settings, readiness, start, admissions, messages, ending a session, season reset, scores, the join screen and Stop work from the buttons for the hotspot and offline modes, with confirmations. The hotspot is tested against a fake worker. |
@@ -288,6 +285,6 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF16 | CTF11 | Datagram API, Relay Desk | Measured socket budget. A reference client recovers the omission and real loss. |
 | CTF17 | CTF16 | Split Jurisdiction | A standard DNS client can follow the hierarchy, and every answer stays on the badge |
 | CTF18 | CTF10, CTF19 | Bench and rehearsal procedure | Numbered steps for the maintainer, with the evidence each gate needs |
-| CTF19 | CTF06, CTF08, CTF12, CTF13, CTF14, CTF20, CTF21 | Frozen services in `tufty2350-ctf`, hotspot in the worker | The hotspot screens of [Controls](ctf-controls.md) work with the real worker: access point start, the join credential, pausing messages, and a Stop that reports each verified step or its failure. The finished image is above the flash reserve. Badge: only after the evidence of CTF12 and CTF13. |
+| CTF19 | CTF06, CTF08, CTF12, CTF13, CTF14, CTF20, CTF21 | Frozen services in `tufty2350-ctf`, hotspot in the worker | The hotspot screens of [Controls](ctf-controls.md) work with the real worker: access point start, the join credential, pausing messages, and a Stop that reports each verified step or its failure. The finished image leaves at least 384 KiB of the firmware partition free. Badge: only after the evidence of CTF12 and CTF13. |
 | CTF20 | CTF11 | Flash reductions in `tufty2350-ctf` only | The image with HTTP is above the reserve, which stays as it is, and the distance with the radio parts is measured. Whatever is left out is shown to be unused. Changes to shared code apply through a patch or a build switch for this image, so the other images stay byte-identical. Badge: timing, if the Rust library is built for size. |
 | CTF21 | CTF20 | The stack of core 0 in `tufty2350-ctf` | The longest static chain of every native call stays below the 12 KiB with a stated margin for Python frames and interrupts. An overflow of core 0's stack faults instead of writing below it. An audit limits the frame size. Other images stay as they are. Badge: stack peak. |
