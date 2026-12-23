@@ -5276,7 +5276,7 @@ CMAKE
                 _log("detach_volume")
             PY
             # K16: the runtime's two questions, on the stand-in of this check.
-            cat >> experiment/launcher/test/fake/_zeniba.py <<PY
+            cat >> "$fakes/_zeniba.py" <<PY
 
             stuck = stuck_gen = 0
 
