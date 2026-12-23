@@ -1478,7 +1478,9 @@ CMAKE
           "no portal symbol is linked" "no discovery symbol is linked" \
           "no frozen module that was left out is back" \
           "the image keeps 384 KiB free, less the stated shortfall"
-        ! grep -qF 'FAIL  ctf: HTTP server reply is linked' out-full.txt
+        if grep -qF 'FAIL  ctf: HTTP server reply is linked' out-full.txt; then
+          echo "mutant full: the full image links the HTTP server reply"; exit 1
+        fi
         mutant map "http_static is the pinned measurement"
         test "$(grep -c '^FAIL' out-map.txt)" -eq 1
         }

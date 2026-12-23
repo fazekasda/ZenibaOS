@@ -156,7 +156,6 @@ pending.clear()
 
 # No memory to keep a request: it is closed.
 w.requests.clear()
-kept = w.__dict__.get("bytearray", bytearray)
 w.bytearray = raises(MemoryError())
 req = Request(b'["a",""]')
 pending.append(types.SimpleNamespace(kind=znet.REQUEST, source=w.server, value=req))
