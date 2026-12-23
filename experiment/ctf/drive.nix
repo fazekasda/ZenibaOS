@@ -46,7 +46,7 @@ pkgs.stdenvNoCC.mkDerivation {
   dontBuild = true;
   doCheck = true;
   checkPhase = ''
-    PYTHONDONTWRITEBYTECODE=1 python3 -c 'import sys; sys.path.insert(0, "apps/ctf"); import settings; settings.parse(open("docs/ctf-hotspot.example.json", "rb").read())'
+    PYTHONDONTWRITEBYTECODE=1 python3 -c 'import sys; sys.path.insert(0, "apps/ctf"); import settings; s, bad = settings.parse(open("docs/ctf-hotspot.example.json", "rb").read()); sys.exit(None if s and not bad else repr(bad))'
   '';
   installPhase = ''
     mkdir -p "$out"

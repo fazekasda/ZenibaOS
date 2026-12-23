@@ -88,7 +88,7 @@ To play again, press HOME, then B and A on CTF Controls. The scores stay. **Rese
 3. Hold HOME, press RESET and let go.
 4. Copy `v1/zenibaos-v1-candidate.uf2` to the drive `RP2350`. The badge restarts.
 5. Press RESET twice within a second. The drive appears.
-6. If you renamed files before you flashed the CTF image: delete any `wifi.json` or `wifi.new` that is there now, since it comes from a network saved on the CTF image. Then rename `wifi.json.off` back to `wifi.json`, and `wifi.new.off` back to `wifi.new`.
+6. For `wifi.json.off`, and for `wifi.new.off` if there is one: if the drive also has a file of that name without `.off`, delete that one, since it comes from a network saved on the CTF image. Then remove `.off` from the name. Without an `.off` file, delete nothing.
 7. Eject the drive. The badge restarts and uses your saved networks again.
 
 ## What changing images keeps
