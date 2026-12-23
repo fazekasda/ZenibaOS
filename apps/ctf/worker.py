@@ -11,8 +11,9 @@
 #
 # Memory can run out at any allocation. A request is then answered with
 # "busy" and has changed nothing: its reply is made first and the state changes
-# last. A job, which is work with the store, stays where it was and goes on
-# with the next tick.
+# last. The one exception is a join: the game may have forgotten the idle
+# nicknames by then. A job, which is work with the store, stays where it was
+# and goes on with the next tick.
 import os
 import time
 
@@ -28,7 +29,7 @@ EIO, EAGAIN, EBUSY, EINVAL, ENOSPC, ESTALE = 5, 11, 16, 22, 28, 116
 
 TICK_MS = 1000
 REREAD_MS = 5000  # after an award with an uncertain end
-READS = 4  # of the settings and of the season, a tick apart
+READS = 4  # of the settings and of the season, one or two ticks apart
 ROWS = 5  # of the board in one reply
 LINE = 52
 
@@ -45,6 +46,10 @@ ERR = dict([(code, {"err": code}) for code in (
     "unknown")])
 OK = {"ok": True}
 STOPPED = {"sessions": True, "listeners": True, "radio": True}
+# Made once: "except (A, B)" makes its tuple when the exception arrives. If that
+# fails, a result that the store gives only once is lost.
+REFUSED = (OSError, ValueError)
+NO_GAME = (MemoryError, ValueError)
 
 # Length of each request.
 OPS = {"hello": 1, "board": 2, "join": 2, "list": 2, "round": 3, "cards": 4, "picks": 4, "code": 4, "pick": 4,
@@ -471,7 +476,7 @@ class Worker:
                 return False
             job.value = self.store.result(job.n)
             job.error = 0
-        except (OSError, ValueError) as e:
+        except REFUSED as e:
             if no_memory(e):
                 raise
             job.error = "season" if isinstance(e, ValueError) else e.errno
@@ -581,7 +586,7 @@ class Worker:
         out = {"state": "on"}
         try:
             g = game.Game(self.settings, season, rand)
-        except (MemoryError, ValueError) as e:
+        except NO_GAME as e:
             if no_memory(e):
                 return ERR["busy"]
             self.scores, self.why = False, ""
