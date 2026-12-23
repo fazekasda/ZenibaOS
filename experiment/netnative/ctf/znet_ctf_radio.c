@@ -112,6 +112,9 @@ void znrc_step(void) {
     }
     znr_lifecycle_poll();
     znr_radio_service_step();
+    if (G.engaged) {
+        zrb_dhcp_reuse();
+    }
     znrc_guard_renew();
 }
 

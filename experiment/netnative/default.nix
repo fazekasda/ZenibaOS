@@ -78,7 +78,8 @@
 # dhcpTests: patches/n50-ap-dhcp-server.patch, the AP-only DHCP server
 #            (N50), on a copy of the pinned netutils server over the pinned
 #            lwIP core, IPv4 only and dual stack: bind failure, AP scope,
-#            options, lease reuse, saturation, redaction, deinit, malformed
+#            options, lease reuse, saturation, leases of clients that
+#            left, redaction, deinit, malformed
 #            input, long idle expiry, the lwIP DHCP client, a differential
 #            against the stock server, Arm compiles against the pico-sdk
 #            clock and mutants. Only the CTF images apply the patch.
@@ -2236,11 +2237,11 @@ PYDUP
 
   # N50: patches/n50-ap-dhcp-server.patch, the AP-only DHCP server, applied
   # to a copy of the pinned shared/netutils/dhcpserver.c and run over the
-  # pinned lwIP core. Needs no image and no unix port. 3 source checks, 13
+  # pinned lwIP core. Needs no image and no unix port. 3 source checks, 14
   # cases in the sanitized run, 3 builds (IPv4 sanitized and plain, dual
   # stack sanitized), the differential against the stock server, 2 Arm
-  # compiles against the pico-sdk clock and 26 mutants. No image applies the
-  # patch; enabling it is the mode switch's and the image rows' job.
+  # compiles against the pico-sdk clock and 30 mutants. Only the CTF images
+  # apply the patch (CTF12).
   dhcpTests =
     pkgs.runCommandCC "check-netnative-dhcp-tests"
       {
@@ -2266,7 +2267,7 @@ PYDUP
         cat test-log
         [ "$status" -eq 0 ]
         ! grep -q '^FAIL ' test-log
-        test "$(grep -c '^ok   ' test-log)" -eq 48
+        test "$(grep -c '^ok   ' test-log)" -eq 53
         grep -qx 'dhcp host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
@@ -2274,7 +2275,7 @@ PYDUP
         grep -qx 'ok   build dual stack sanitized (status 0)' test-log
         grep -qx 'ok   build arm (cortex-m33, soft-float, LWIP_IPV6 0, pico-sdk clock)' test-log
         grep -qx 'ok   build arm (cortex-m33, soft-float, LWIP_IPV6 1, pico-sdk clock)' test-log
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 26
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 30
         grep -qx 'dhcp harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"

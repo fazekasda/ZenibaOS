@@ -308,6 +308,22 @@ void zrb_dhcp_stop(void) {
 }
 
 #if ZNR_HOTSPOT_ONLY
+// A phone found every address leased. Most phones leave without a word, so an address
+// can belong to one that is gone. The radio knows who is connected. It is asked once
+// for each DISCOVER that got no answer, and without its list no lease changes hands.
+void zrb_dhcp_reuse(void) {
+    uint8_t phones[8 * 6];
+    int n = (int)(sizeof phones / 6);
+    CYW43_THREAD_ENTER;
+    if (R.dhcp_up && dhcp_server_waiting(&R.dhcp)) {
+        if (cyw43_ll_wifi_ap_get_stas(&zrb_cyw43()->cyw43_ll, &n, phones) != 0 || n < 0) {
+            n = 0;
+        }
+        dhcp_server_reuse(&R.dhcp, phones, (size_t)n);
+    }
+    CYW43_THREAD_EXIT;
+}
+
 // cyw43_deinit() drops both interfaces, takes the chip's power and resets the
 // driver. After a failed firmware load it returns at once and leaves the power on,
 // so the pin is driven here as well. Then both are read back. The driver's buffer of
