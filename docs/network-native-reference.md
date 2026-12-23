@@ -385,7 +385,10 @@ acknowledged everything. lwIP alone waits without end for a peer that answers an
 takes nothing. The poll of the service (`zn_tcp_close_poll()`) aborts a closed
 connection after 20 s without an acknowledgement of new data, or 120 s after the
 close. A stop of the service aborts all of them at once, because no poll comes
-later. A connection that was not closed is never aborted by this.
+later. The poll attaches each deadline record to its lwIP PCB allocation through
+an extension slot. lwIP clears the slot when it allocates a PCB, so reuse starts
+a new deadline even when the ports and send sequence match. A half-close leaves
+the receive side active and outside this sweep.
 
 ## Memory profile
 

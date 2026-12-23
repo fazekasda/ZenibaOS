@@ -62,7 +62,8 @@
 // is left alone. TIME_WAIT needs no deadline: it holds no pbuf, and
 // tcp_alloc takes the oldest one back when the PCBs run out. An owner that
 // keeps its own, shorter deadline on a closed PCB (the CTF's HTTP transport)
-// acts first. No handler and no argument of the PCB is touched.
+// acts first. The poll uses a dedicated lwIP extension slot for identity.
+// The socket callbacks and their argument stay with the owner.
 //
 // Release counting. Each PCB is given back exactly once: by an accepted
 // close, by tcp_abort, or by lwIP through the err callback. The counters
@@ -105,8 +106,6 @@ typedef struct {
 // What the poll remembers of one closed connection. Private to tcp_close.c.
 typedef struct {
     const struct tcp_pcb *pcb; // NULL when free; followed only while lwIP lists it
-    uint16_t local_port, remote_port;
-    uint32_t snd_lbb;     // with pcb and the ports, which connection this is
     uint32_t lastack;    // the highest byte the peer acknowledged
     uint32_t closed_ms;   // when a poll saw it first
     uint32_t progress_ms; // when lastack last moved

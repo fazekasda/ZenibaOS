@@ -1257,6 +1257,8 @@ static void case_reused(void) {
     CHECK(first != NULL);
     serve(ZN_TCP_CLOSE_STALL_MS - 1000);
     CHECK(listed(first));
+    uint16_t local_port = first->local_port, remote_port = first->remote_port;
+    uint32_t snd_lbb = first->snd_lbb, lastack = first->lastack;
     /* It goes, and the next connection takes its memory before a poll: lwIP
      * hands out the PCB freed last first. */
     peers_close();
@@ -1270,8 +1272,15 @@ static void case_reused(void) {
     drop_tx = true;
     struct tcp_pcb *second = zn_tcp_rx_pcb(&rx, &b);
     CHECK(zn_tcp_close_stream(&cl, &rx, &b, now_ms, 1000) == ZN_STATUS_OK);
-    CHECK(second == first);
+    CHECK(second == first && listed(second));
+    /* Model a coincident sequence and port reuse without sending any more
+     * segments. The address and all the old identity fields now match. */
+    second->local_port = local_port;
+    second->remote_port = remote_port;
+    second->snd_lbb = snd_lbb;
+    second->lastack = lastack;
     zn_tcp_close_poll(&cl, now_ms);
+    CHECK(listed(second) && cl.expired == 0);
     CHECK(cut_at_deadline(second));
     drain();
     CHECK(no_leak());

@@ -94,16 +94,15 @@ static int closing(const struct tcp_pcb *pcb) {
     }
 }
 
-// lwIP uses a PCB's memory again, and two peers can have the same ports. Each
-// connection starts its send sequence elsewhere, and after a close the number
-// stands still (the FIN of TF_CLOSEPEND moves it, which starts that
-// connection's deadline anew once).
+// lwIP zeroes extension data on PCB allocation. A recycled address
+// can match a record only after this allocation has been registered.
+static uint8_t linger_id = LWIP_TCP_PCB_NUM_EXT_ARG_ID_INVALID;
+
 static int same(const zn_tcp_close_linger_t *l, const struct tcp_pcb *pcb) {
-    return l->pcb == pcb && l->local_port == pcb->local_port && l->remote_port == pcb->remote_port &&
-           l->snd_lbb == pcb->snd_lbb;
+    return l->pcb == pcb && tcp_ext_arg_get(pcb, linger_id) == l;
 }
 
-static zn_tcp_close_linger_t *record(zn_tcp_close_t *c, const struct tcp_pcb *pcb,
+static zn_tcp_close_linger_t *record(zn_tcp_close_t *c, struct tcp_pcb *pcb,
                                      uint32_t now_ms) {
     zn_tcp_close_linger_t *unused = NULL;
     for (uint32_t i = 0; i < MEMP_NUM_TCP_PCB; i++) {
@@ -116,9 +115,7 @@ static zn_tcp_close_linger_t *record(zn_tcp_close_t *c, const struct tcp_pcb *pc
     // One record for each PCB of the pool: there is always a free one.
     if (unused != NULL) {
         unused->pcb = pcb;
-        unused->local_port = pcb->local_port;
-        unused->remote_port = pcb->remote_port;
-        unused->snd_lbb = pcb->snd_lbb;
+        tcp_ext_arg_set(pcb, linger_id, unused);
         unused->lastack = pcb->lastack;
         unused->closed_ms = now_ms;
         unused->progress_ms = now_ms;
@@ -128,8 +125,10 @@ static zn_tcp_close_linger_t *record(zn_tcp_close_t *c, const struct tcp_pcb *pc
 
 // Aborts the closed connections past their deadline, or all of them.
 static uint32_t linger(zn_tcp_close_t *c, uint32_t now_ms, int all) {
+    if (!all && linger_id == LWIP_TCP_PCB_NUM_EXT_ARG_ID_INVALID)
+        linger_id = tcp_ext_arg_alloc_id();
     // Forget those that lwIP has finished.
-    for (uint32_t i = 0; i < MEMP_NUM_TCP_PCB; i++) {
+    for (uint32_t i = 0; !all && i < MEMP_NUM_TCP_PCB; i++) {
         zn_tcp_close_linger_t *l = &c->linger[i];
         const struct tcp_pcb *p = tcp_active_pcbs;
         while (p != NULL && !(same(l, p) && closing(p)))
@@ -165,9 +164,10 @@ static uint32_t linger(zn_tcp_close_t *c, uint32_t now_ms, int all) {
         count++;
         pcb = tcp_active_pcbs; // the list changed: walk again
     }
-    if (all)
+    if (all) {
+        memset(c->linger, 0, sizeof(c->linger));
         c->cut += count;
-    else
+    } else
         c->expired += count;
     return count;
 }

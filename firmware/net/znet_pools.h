@@ -46,4 +46,7 @@ unsigned short zn_ooseq_limit(const struct tcp_pcb *pcb); /* tcp_rx.c */
 #define TCP_OOSEQ_PBUFS_LIMIT(pcb) zn_ooseq_limit(pcb)
 #endif
 
+/* The TCP close poll uses one lwIP extension per PCB for its lifetime. */
+#define LWIP_TCP_PCB_NUM_EXT_ARGS 1
+
 #endif
