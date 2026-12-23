@@ -661,7 +661,8 @@ python3 experiment/netnative/ctf/stack.py ctf/zenibaos-ctf.dis ctf/zenibaos-ctf.
 
 ### Rate check and retry
 
-Start a hotspot game with the [example settings](ctf-settings.md) as they are.
+Start a hotspot game with the [hotspot example settings](ctf-hotspot.example.json)
+as they are. `ctf-drive` installs this file as `settings.json`.
 Build the experimental image with `nix build .#tufty2350-ctf -o result-ctf`.
 It writes the rates after multicast, beacon and power settings to test whether
 a later write reset them. The expected rates and security checks stay the same.

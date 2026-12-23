@@ -132,6 +132,14 @@ On V1 there is no CTF: Controls cannot start a game, Citizen says that no CTF ru
 An earlier build of the badge may have a small stand-in app in the folder
 `apps/ctf`. Overwrite its files `main.py`, `worker.py` and `app.json` with
 those of the full app, and copy all the other files of
-[`apps/ctf`](../apps/ctf) too. `settings.json` must exist in that folder. If
-the old full app is in a folder `ctf-disabled` outside `apps`, its
-`settings.json` can be copied back.
+[`apps/ctf`](../apps/ctf) too.
+
+If the old full app is in a folder `ctf-disabled` outside `apps`, copy
+`ctf-disabled/settings.json` into `apps/ctf` before you start a game. Let it
+replace any example file there, and do not copy the `settings.json` of
+`ctf-drive` over it. The example's season `hamburg-1` can hide your scores,
+if yours has another name, or be refused at the start, if your scores under
+that name were given for other points.
+
+If there is no such folder, use the `settings.json` of `ctf-drive` and
+[change its values](ctf-settings.md) as you need them.
