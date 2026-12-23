@@ -135,7 +135,7 @@ import sys
 
 # The current-build table of docs/v1-qualification.md records this UF2
 # digest for the V1 candidate. The frozen sources must keep building it.
-V1_UF2_SHA256 = "254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8"
+V1_UF2_SHA256 = "9249197e3aaeebd6ee96212d911cc167a0fb5bba77189c96749b892d308cf682"
 V1_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"
 NN_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS netnative)"
 V1_VERSION = "bw-1.29.0-gc-zenibaos-v1-candidate"
@@ -1339,9 +1339,11 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # (firmware/runtime/zeniba_net_cover.c, zeniba_cyw43_hook.c), which both
 # images link: firmware use +1,328 bytes, static SRAM +40 bytes (the cover's
 # state, with the two guest scratch words it saves), GC heap -40 bytes.
+# Remeasured for the Home motion setting (GH02), which adds frozen Python to
+# the Display page: firmware use +208 bytes, static SRAM unchanged.
 FULL_PINS = {
-    "firmware_use": 1917208,
-    "free": 179944,
+    "firmware_use": 1917416,
+    "free": 179736,
     "static_sram": 419756,
     "gc_heap": 92240,
     "ws_static": 35370,
@@ -1588,9 +1590,11 @@ CTF_ABSENT_PREFIXES = (
 )
 CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # Measured on the image of this change (CTF12 and CTF13).
+# Remeasured for the Home motion setting (GH02): firmware use +208 bytes,
+# static SRAM unchanged.
 CTF_PINS = {
-    "firmware_use": 1630680,
-    "free": 466472,
+    "firmware_use": 1630888,
+    "free": 466264,
     "static_sram": 365024,
     "gc_heap": 146972,
     "http_static": 43888,
