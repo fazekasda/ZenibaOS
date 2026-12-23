@@ -13,7 +13,7 @@ Nothing here was measured on a badge.
 
 ## Answer
 
-- **Flash: it fits.** The image leaves 437,768 bytes free, 44,552 more than its
+- **Flash: it fits.** The image leaves 437,424 bytes free, 44,208 more than its
   reserve of 393,216 bytes (384 KiB). As CTF11 delivered it, without the access
   point, it was 55,140 bytes short of the 320 KiB of that time. The store and the
   mailbox of CTF19 take 16,360 bytes. See [ctf-flash.md](ctf-flash.md#result).
@@ -33,16 +33,16 @@ pins each value in `CTF_PINS`. A different value fails the check.
 
 | Figure | `tufty2350-ctf` | `tufty2350-netnative` | Difference |
 | --- | --- | --- | --- |
-| Firmware use | 1,659,384 B | 1,734,468 B | -75,084 B |
-| Free in the 2 MiB partition | 437,768 B | 362,684 B | +75,084 B |
-| Above its own reserve (393,216 B and 327,680 B) | +44,552 B | +35,004 B | +9,548 B |
+| Firmware use | 1,659,728 B | 1,734,468 B | -74,740 B |
+| Free in the 2 MiB partition | 437,424 B | 362,684 B | +74,740 B |
+| Above its own reserve (393,216 B and 327,680 B) | +44,208 B | +35,004 B | +9,204 B |
 | Static SRAM | 367,840 B | 293,552 B | +74,288 B |
 | SRAM GC heap range (linker symbols) | 129,820 B | 204,108 B | -74,288 B |
-| HTTP server static SRAM | 43,888 B | 0 | +43,888 B |
+| HTTP server static SRAM | 43,889 B | 0 | +43,889 B |
 | HTTP transport static SRAM | 3,668 B | 0 | +3,668 B |
 
 UF2 SHA-256:
-`bfc69bb1d40852c71d9bd983b557616aebb24cde3b47d05b6b0112c81a371cf6`.
+`c6ba3b408b209ecdf334a9579fc0f9e404c8cc39aa90135fd54c118090c5c0b8`.
 
 Without the access point the image had 487,776 bytes free and 338,320 bytes of static
 SRAM. So CTF12 took 21,304 bytes of flash and 26,704 bytes of SRAM. Of the SRAM,
@@ -343,7 +343,7 @@ limits do by themselves:
 
 | Evidence | Where | What it shows |
 | --- | --- | --- |
-| Host | `netnative-http-transport-tests` | 507 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, tiny segments and windows, a changed or forged MSS option, clients that are away for a moment, a full heap, unfinished handshakes, each deadline and one over the wrap of the clock, reused lwIP memory, the time to the last byte, client limits, seven clients that all get their reply from a slow app, waiting clients and their 20 s, two servers that take turns, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 16 more checks run with lwIP's heap at 8,000 bytes, the size in the other images. 50 planted faults are caught. |
+| Host | `netnative-http-transport-tests` | 514 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, tiny segments and windows, a changed or forged MSS option, clients that are away for a moment, a full heap, unfinished handshakes, each deadline and one over the wrap of the clock, reused lwIP memory, the time to the last byte, client limits, seven clients that all get their reply from a slow app, waiting clients and their 20 s, two servers that take turns, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 16 more checks run with lwIP's heap at 8,000 bytes, the size in the other images. 50 planted faults are caught. |
 | Access point | `netnative-ctf-radio-tests` | The same parts over the game's access point, with this image's memory: [ctf-radio.md](ctf-radio.md#tests). |
 | Image audit | `tufty2350-ctf` | Identity, flash layout, linked and absent symbols, frozen modules, the pinned figures and the computed reserve verdict. It rejects a left-out frozen module that is back, the networking candidate and the full image in this image's place, and a map with 1 KiB more HTTP SRAM. `ap.py` then looks at the access point: [ctf-radio.md](ctf-radio.md#tests). |
 | Rust build | `netnative-ctf-rust-tests` | The crate's 707 tests and the C host tests of the supervisor, with this image's patch and size settings. |

@@ -37,7 +37,8 @@ Later tasks:
 | With the access point of CTF12 | 466,472 B | +138,792 B |
 | With the store and the mailbox of CTF19, against 393,216 B | 450,112 B | +56,896 B |
 | With the launcher icon grid of GH03, against 393,216 B | 442,972 B | +49,756 B |
-| With the stack guard of K03 (the current image) | 437,768 B | +44,552 B |
+| With the stack guard of K03 | 437,768 B | +44,552 B |
+| With the waiting HTTP clients of K10 (the current image) | 437,424 B | +44,208 B |
 
 The [access point](ctf-radio.md) takes 21,304 bytes, the store and the mailbox
 of CTF19 together 16,360.
