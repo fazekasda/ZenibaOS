@@ -31,13 +31,14 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
 | Image | Build | UF2 sha256 | Status |
 | --- | --- | --- | --- |
 | V1 candidate (rollback) | `nix build .#tufty2350-v1-candidate` | `254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8` | Default V1 image. Keeps 410,620 bytes free. |
-| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `f3e592fa50fcd45313677ee82ad906ebfb5a6bb35047567ceee59c95c860fa1e` | Experimental native service image (N45). Hardware gate H01 open. Keeps 362,684 bytes free, 35,004 above the 320 KiB reserve. |
+| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `3cd69fc34528b80d899da388606d2d058895f4a11c5447f7c8c0dffc80dd7d75` | Experimental native service image (N45). Hardware gate H01 open. Keeps 361,748 bytes free, 34,068 above the 320 KiB reserve. |
 | Station proof of concept (`tufty2350-netnative` at commit `a7f2639`) | `nix build .#tufty2350-netnative` in a checkout of that commit | `cd5d47c3e2d81605049fc6c4c1d2f723be6670e3cbe85ad213430454f018536b` | Experimental native service image (N45), without the later changes on `main`. Its rollback image is the V1 candidate of the same commit, `4b10b217`. Not run on a badge ([report](evidence/station-rc1-h01-report.md)). Keeps 336,932 bytes free, 9,252 above the 320 KiB reserve. |
-| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `3a51024a960559ae1080b0726179449c00d55d67e04acecc8091e3f2e64ec3fc` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 237,304 bytes free, 90,376 bytes short of the reserve. |
+| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `3d811182eb06b97796df76723ec126be13c31a04cfc9f6702cc6ea85fa848bba` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 236,104 bytes free, 91,576 bytes short of the reserve. |
 
 The native and full digests above and their memory figures below were measured
-with the launcher icon grid of GH03, without the bench modules (K02) and with
-the stack of core 0 of K03 (23 December 2026). The V1 digest and V1 figures are those of GH01. The current V1
+with the launcher icon grid of GH03, without the bench modules (K02), with the
+stack of core 0 of K03, with the HTTP server changes of K10 and with the service
+fixes of K04, K05 and K07 (23 December 2026). The V1 digest and V1 figures are those of GH01. The current V1
 digest is in [v1-qualification.md](v1-qualification.md).
 
 The netnative candidate image does not contain the HTTP server, WebSocket, mDNS, portal or
@@ -142,6 +143,60 @@ host opens the serial port.
 The bench run of this image on one retail badge is in the
 [H01 report](evidence/station-rc1-h01-report.md#watchdog-proof). Soft reset,
 Sleep and USB disk mode each rebooted after about 12 s and were reported once.
+
+## Signal and BSSID readings
+
+While the link is up, the service asks the radio for the signal at most once a
+second. It asks for the BSSID when the link comes up and then every 10 s, which
+finds a new access point after roaming. `zeniba_wifi.status()` shows a new
+signal within about a second. A change of signal alone publishes no link event,
+so a `znet` watcher sees none for it, and `znet.events()` and `znet.info()` keep
+the RSSI of the last published event.
+
+## Who may call the service
+
+System code means core 0 with no app instance bound. The shell, its Settings
+pages, the volume owner and the REPL are system code. A foreground app and a
+worker are not.
+
+Every app can import `zeniba_netsvc`, `zeniba_wifi` and `znet`. A V1 app could
+not import the network service or `zeniba_wifi`, and V1 had no `znet`. It used
+the network through the `zeniba_net` facade. It changed saved networks only
+through a `zeniba_wifi.facade()` that system code handed it
+([network-config.md](network-config.md#guest-access)).
+
+| Surface | May an app use it | What stops it |
+| --- | --- | --- |
+| `zeniba_netsvc.start`, `attach_volume`, `detach_volume`; `Service.poll`, `shutdown`, `instance_stopped`, `time_wait_ms`, `query_time` | No | `RuntimeError("system code only")` |
+| `zeniba_netsvc.shutdown_hang`, `LINK_NAMES`; `Service.link`, `power_save` | Read | A store raises |
+| `zeniba_wifi.save`, `select`, `forget`, `replace`, `edit`, `rekey`, `facade` | No | `WifiError` |
+| `zeniba_wifi.start`, `poll`, `reconnect`, `join_network`, `cancel_join`, `disable`, `forget_network`, `forget_all`, `set_power_save` | No | `WifiError`, also with no service |
+| `zeniba_wifi.svc.time_wait_ms`, `query_time`; `cancel` of a query on the running service | No | `NetError` |
+| A time query's `result`, `utc` and attributes; `cancel` of a detached or stale query, which returns `None` | Whoever holds the query | No caller check. Only system code can start a query |
+| `zeniba_wifi.load`, `current`, `describe`, `boot_read`, `status`, `trial`, `power_save`, `valid_ssid`, `valid_key`, errors and constants; `zeniba_wifiscan` | Yes. No answer holds a key | Nothing |
+| A facade's `saved`, `reload`, `save`, `select`, `forget`, `reconnect`, `result`, `link` | Only the app it was handed to | Only system code can get a facade. `reconnect` only queues a request that the shell serves |
+| `znet.watch`, `unwatch`, `events` | Yes, its own watch | They need a bound instance |
+| `znet.http_listen`, `browse` and the objects they return, with a server's `advertise`, `withdraw` and `portal` (`browse` and these three: full image; `http_listen`: full and CTF images) | Yes, its own objects | `OSError` for another instance |
+| `znet.claim_radio` and the `Radio` it returns (CTF image) | Only the worker in `/system/apps/ctf` | `OSError(EPERM)` |
+| `znet.info`, `capabilities` (CTF image) and every `znet` constant | Read. No answer holds a key | Nothing |
+
+No attribute of these modules and objects can be written.
+
+This keeps an app's mistake away from the other apps. It is not a security
+boundary ([instance-loader.md](instance-loader.md)), and it is no secret store.
+As in V1, an app can open `/system/wifi.json` and read or rewrite it, keys
+included, and can drive the station through `network.WLAN`. A callback that an
+app registers with the scheduler, a timer or an interrupt runs with no instance
+bound, so the checks let it through.
+
+The network code reads `/system/ca.der`, and reads and writes the saved-network
+files, under the loader's files lock. A worker on core 1 reads the same FAT
+volume for its imports and assets, and can itself call `zeniba_wifi.load()`.
+Core 0 holds that lock with MicroPython's scheduler locked
+(`firmware/runtime/zeniba_files_guard.c`), so a Timer, pin or
+`micropython.schedule` callback waits until the file work under it is done.
+Other reads of `/system`, by the shell, the Settings pages and an app's own
+`open()`, do not take that lock.
 
 ## Compatibility matrix
 
@@ -273,25 +328,25 @@ map and the layout tool. They are static. They are not runtime measurements.
 
 | Figure | Candidate | Full | V1 candidate |
 | --- | --- | --- | --- |
-| Firmware partition use (of 2,097,152) | 1,734,468 | 1,859,848 | 1,686,532 |
-| Firmware free | 362,684 | 237,304 | 410,620 |
-| Free against the 320 KiB native reserve (327,680) | +35,004 | -90,376 | n/a (V1 floor 384 KiB) |
-| Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 293,552 | 422,596 | 232,744 |
-| SRAM GC heap (linker symbols) | 204,108 | 75,064 | 279,252 |
+| Firmware partition use (of 2,097,152) | 1,735,404 | 1,861,048 | 1,686,532 |
+| Firmware free | 361,748 | 236,104 | 410,620 |
+| Free against the 320 KiB native reserve (327,680) | +34,068 | -91,576 | n/a (V1 floor 384 KiB) |
+| Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 293,568 | 422,612 | 232,744 |
+| SRAM GC heap (linker symbols) | 204,092 | 75,048 | 279,252 |
 | lwIP static total (pools, heap) | 27,595 | not in the full report (pool and heap checks pass) | 27,595 |
 | lwIP heap `ram_heap` | 8,019 (`MEM_SIZE` 8000) | 8,019 | 8,019 |
 | WebSocket static SRAM | not linked | 35,370 | not linked |
 | HTTP server static SRAM | not linked | 45,409 | not linked |
 | Discovery static SRAM (publish, browse, binding) | not linked | 46,324 | not linked |
 | Frozen Python modules | 70 | 70 | 83 |
-| TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 75,064) | 40,960 |
+| TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 75,048) | 40,960 |
 
-Full against the candidate: firmware use +125,380, static SRAM +129,044, GC heap
+Full against the candidate: firmware use +125,644, static SRAM +129,044, GC heap
 -129,044, frozen modules unchanged.
 
 The full image's pins in `experiment/netnative/audit.py` are `FULL_PINS`:
-`firmware_use` 1859848, `free` 237304, `static_sram` 422596, `gc_heap` 75064,
-`ws_static` 35370, `http_static` 45409 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 90,376 bytes, and the audit pins
+`firmware_use` 1861048, `free` 236104, `static_sram` 422612, `gc_heap` 75048,
+`ws_static` 35370, `http_static` 45409 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 91,576 bytes, and the audit pins
 that verdict as `below` (`FULL_RESERVE_VERDICT`). On this change,
 `nix build .#checks.x86_64-linux.tufty2350-netnative-full` reran the N81 audit, and every pinned value above matched its measurement.
 

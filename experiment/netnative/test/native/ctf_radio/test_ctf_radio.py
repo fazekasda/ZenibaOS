@@ -895,16 +895,25 @@ def wrong_core():
     c.core(0, None)
     check(not down, "a quiesce on core 1 says nothing about the radio")
     check(is_up() and c.chip()[CALLS] == calls and c.chip()[POWER], "and changes nothing")
+    c.core(1, None)
+    refused = 0
+    for call in (svc.poll, svc.shutdown):
+        try:
+            call()
+        except RuntimeError:
+            refused += 1
+    c.core(0, None)
+    check(refused == 2 and is_up() and c.chip()[CALLS] == calls, "the service refuses core 1")
 
 
 @scenario(expect=REBOOT)
 def failed_quiesce():
     """A teardown that says nothing about the radio is not taken for a stop. Here it
-    comes from the wrong core, which the quiesce refuses."""
+    comes from a VM end on the wrong core, which the quiesce refuses."""
     app = App()
     up(app)
     c.core(1, lambda: n.advance(50))
-    svc.shutdown()
+    n.vm_end()
 
 
 @scenario()

@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "ipconfig.h"
 #include "station.h"
 
 #include "lwip/dhcp.h"
@@ -124,6 +125,7 @@ static struct {
     bool has_bssid;
     uint8_t join_bssid[6];
     int calls;
+    int rssi_calls, bssid_calls; /* radio commands, past LOG_MAX too */
     const char *log[LOG_MAX];
 } drv;
 
@@ -258,6 +260,7 @@ int cyw43_wifi_leave(cyw43_t *self, int itf) {
 int cyw43_wifi_get_rssi(cyw43_t *self, int32_t *rssi) {
     (void)self;
     driver_entry("rssi");
+    drv.rssi_calls++;
     if (drv.rssi_ret != 0) {
         return drv.rssi_ret;
     }
@@ -268,6 +271,7 @@ int cyw43_wifi_get_rssi(cyw43_t *self, int32_t *rssi) {
 int cyw43_wifi_get_bssid(cyw43_t *self, uint8_t bssid[6]) {
     (void)self;
     driver_entry("bssid");
+    drv.bssid_calls++;
     if (drv.bssid_ret != 0) {
         return drv.bssid_ret;
     }
@@ -1013,6 +1017,7 @@ static void case_rssi_failure(void) {
     CHECK(bring_up(1));
     drv.rssi_ret = -CYW43_EIO;
     drv.rssi = -40;
+    now_ms += 1000;
     zn_station_observation_t o = observe();
     CLEAN();
     CHECK(o.reading == ZN_STATION_UP);
@@ -1021,19 +1026,124 @@ static void case_rssi_failure(void) {
 
     drv.rssi_ret = 0;
     drv.rssi = -200000; /* does not fit int16 */
+    now_ms += 1000;
     observe();
     CHECK(!(snap.valid & ZN_LINK_HAS_RSSI) && snap.rssi == 0);
     drv.rssi = INT16_MIN;
+    now_ms += 1000;
     observe();
     CHECK((snap.valid & ZN_LINK_HAS_RSSI) && snap.rssi == INT16_MIN);
     drv.rssi = -71;
+    now_ms += 1000;
     observe();
     CHECK((snap.valid & ZN_LINK_HAS_RSSI) && snap.rssi == -71);
 
     drv.bssid_ret = -CYW43_EIO;
+    now_ms += 10000;
     observe();
     CHECK(!(snap.valid & ZN_LINK_HAS_BSSID));
     CHECK(snap.bssid[0] == 0 && snap.bssid[5] == 0);
+    CLEAN();
+    pass();
+}
+
+/* One pass of the service loop, about every 5 ms. */
+static zn_station_observation_t pass_later(uint32_t ms) {
+    now_ms += ms;
+    return observe();
+}
+
+static const uint32_t LINK_READINGS = ZN_LINK_HAS_RSSI | ZN_LINK_HAS_BSSID;
+
+static void case_radio_command_rate(void) {
+    reset("radio command rate");
+    CHECK(bring_up(1));
+    /* The observation that found the link up read both. */
+    CHECK(drv.rssi_calls == 1 && drv.bssid_calls == 1);
+    drv.rssi_calls = drv.bssid_calls = 0;
+    for (int i = 0; i < 1000; i++) {
+        CHECK(pass_later(5).reading == ZN_STATION_UP);
+        CHECK((snap.valid & LINK_READINGS) == LINK_READINGS && snap.rssi == -55);
+        CHECK(memcmp(snap.bssid, drv.bssid, 6) == 0);
+    }
+    /* 5 s: the signal once a second, the BSSID not yet again. */
+    CHECK(drv.rssi_calls == 5 && drv.bssid_calls == 0);
+
+    /* A failed read is not repeated on every pass either. */
+    drv.rssi_ret = -CYW43_EIO;
+    drv.bssid_ret = -CYW43_EIO;
+    drv.rssi_calls = drv.bssid_calls = 0;
+    for (int i = 0; i < 4000; i++) {
+        pass_later(5);
+    }
+    CHECK(drv.rssi_calls == 20 && drv.bssid_calls <= 2 && drv.bssid_calls >= 1);
+    CHECK((snap.valid & LINK_READINGS) == 0 && snap.rssi == 0);
+    CHECK(snap.bssid[0] == 0 && snap.bssid[5] == 0);
+    CLEAN();
+    pass();
+}
+
+static void case_radio_readings_follow(void) {
+    reset("radio readings follow");
+    CHECK(bring_up(1));
+    drv.rssi = -40;
+    pass_later(995);
+    CHECK(snap.rssi == -55); /* not due yet */
+    pass_later(5);
+    CHECK(snap.rssi == -40);
+
+    /* A rejoin reads the new access point at once. */
+    static const uint8_t second[6] = {0x02, 0x00, 0x00, 0x11, 0x22, 0x33};
+    memcpy(drv.bssid, second, 6);
+    zn_station_config_t c = config(1);
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_REJOIN, &c) == 0);
+    radio_associate();
+    serve();
+    CHECK(pass_later(5).reading == ZN_STATION_UP);
+    CHECK(memcmp(snap.bssid, second, 6) == 0);
+
+    /* So does a join without a leave, while the link still reads up. */
+    static const uint8_t other[6] = {0x02, 0x00, 0x00, 0x21, 0x43, 0x65};
+    memcpy(drv.bssid, other, 6);
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_JOIN, &c) == 0);
+    CHECK(pass_later(5).reading == ZN_STATION_UP);
+    CHECK(memcmp(snap.bssid, other, 6) == 0);
+
+    /* So does a link that the driver lost and found again. */
+    static const uint8_t third[6] = {0x02, 0x00, 0x00, 0x44, 0x55, 0x66};
+    memcpy(drv.bssid, third, 6);
+    radio_drop(CYW43_LINK_JOIN);
+    CHECK(pass_later(5).reading != ZN_STATION_UP);
+    radio_associate();
+    serve();
+    CHECK(pass_later(5).reading == ZN_STATION_UP);
+    CHECK(memcmp(snap.bssid, third, 6) == 0);
+
+    /* Roaming keeps the link up: the driver reports no event, so the BSSID is
+     * asked for again after at most 10 s. */
+    static const uint8_t fourth[6] = {0x02, 0x00, 0x00, 0x77, 0x88, 0x99};
+    memcpy(drv.bssid, fourth, 6);
+    drv.bssid_calls = 0;
+    for (int i = 0; i < 2000; i++) {
+        CHECK(pass_later(5).reading == ZN_STATION_UP);
+    }
+    CHECK(memcmp(snap.bssid, fourth, 6) == 0 && drv.bssid_calls == 1);
+
+    /* A leave drops the readings. With a static address the netif stays up
+     * until the driver's link event, so an observation in between must not
+     * carry the old network's BSSID or signal. */
+    zn_ipconfig_t ip = {ZN_IPCONFIG_HAS_ALL, 24, {10, 0, 0, 9}, {10, 0, 0, 1}, {10, 0, 0, 53}};
+    CHECK(zn_ipconfig_static(&st, &ip) == ZN_STATUS_OK);
+    pass_later(5); /* one observation that is down for the changed address */
+    CHECK(pass_later(5).reading == ZN_STATION_UP);
+    CHECK(snap.valid & LINK_READINGS);
+    CHECK(zn_station_run(&st, ZN_STATION_ACTION_LEAVE, NULL) == 0);
+    drv.rssi_ret = -CYW43_EIO;
+    drv.bssid_ret = -CYW43_EIO;
+    CHECK(pass_later(5).reading == ZN_STATION_UP);
+    static const uint8_t none[6];
+    CHECK(!(snap.valid & LINK_READINGS));
+    CHECK(snap.rssi == 0 && memcmp(snap.bssid, none, 6) == 0);
     CLEAN();
     pass();
 }
@@ -1147,6 +1257,8 @@ int main(void) {
     case_driver_refusal();
     case_leave_with_driver_down();
     case_rssi_failure();
+    case_radio_command_rate();
+    case_radio_readings_follow();
     case_lock_ownership();
     case_channel_and_bssid();
     case_no_key_copy();

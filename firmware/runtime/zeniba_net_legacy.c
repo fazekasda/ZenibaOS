@@ -101,6 +101,10 @@ void znlg_reset(void) {
     shut_down = false;
     memset(&stats, 0, sizeof(stats));
     zo_port_unlock(s);
+    // The cached wrappers belong to the VM that just ended.
+    for (size_t i = 0; i < ZNLG_TRANSFERS; ++i) {
+        MP_STATE_VM(znlg_objs)[i] = MP_OBJ_NULL;
+    }
 }
 
 znlg_stats_t znlg_stats(void) {

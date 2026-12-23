@@ -71,15 +71,19 @@
 
 #include "net_abi.h"
 #include "modznet.h"
+#include "profile_vfs.h"
 #include "trust.h"
 #include "zeniba_ipc_py.h"
 #include "zeniba_loader.h"
 #include "zeniba_net_cover.h"
 #include "zeniba_net_life.h"
 #include "zeniba_net_service.h"
+#include "zeniba_relay.h"
 #include "znc_fake_hw.h"
 #include "zeniba_ops.h"
 #include "zeniba_supervisor.h"
+
+#include "zeniba_net_legacy.h"
 
 #ifdef ZSVC_WORKFLOW
 #include "mbedtls/ctr_drbg.h"
@@ -90,7 +94,6 @@
 #include "mbedtls/x509_crt.h"
 
 #include "zeniba_net_handover.h"
-#include "zeniba_net_legacy.h"
 static void workflow_peer_step(void);
 #endif
 
@@ -100,6 +103,7 @@ int32_t zns_dns_start(uint32_t slot, const uint8_t *host, uint32_t len);
 int32_t zns_dns_poll(uint32_t slot, uint32_t *addr);
 void zns_dns_cancel(uint32_t slot);
 uint32_t znx_xfer_live_count(void);
+uint32_t znx_xfer_held(void);
 
 // ---- deterministic clock and random numbers ---------------------------------
 
@@ -198,8 +202,10 @@ void znsvc_core_locked(void) {
 }
 
 #ifndef ZNSVC_CHIP
+// `_nsvctest.set_core` moves the thread; every other port stays on core 0.
+static int test_core;
 int get_core_num(void) {
-    return 0;
+    return test_core;
 }
 #endif
 
@@ -207,7 +213,9 @@ int get_core_num(void) {
 
 MP_REGISTER_ROOT_POINTER(mp_obj_t nsvctest_roots[ZO_SLOTS * ZO_PER_SLOT]);
 
-#ifdef ZSVC_WORKFLOW
+#ifndef ZNSVC_CHIP
+// The instance bound to this thread: `bind` of the workflow port, `instance`
+// of the service host port.
 static bool wf_bound;
 static uint8_t wf_bound_slot;
 static uint32_t wf_bound_generation;
@@ -231,19 +239,94 @@ void zno_port_unlock(uint32_t state) {
 
 #ifndef ZNSVC_CHIP
 void zi_port_bound(uint8_t *slot, uint32_t *generation) {
-#ifdef ZSVC_WORKFLOW
     if (!wf_bound) {
         mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("no instance on this thread"));
     }
     *slot = wf_bound_slot;
     *generation = wf_bound_generation;
-#else
-    (void)slot;
-    (void)generation;
-    mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("no instance on this thread"));
-#endif
 }
 #endif // ZNSVC_CHIP
+
+// What the service asks of the runtime (zeniba_loader.h, zeniba_relay.h). The
+// workflow port takes the first three from zeniba_loader.c's test binding.
+#ifndef ZSVC_WORKFLOW
+int zl_port_current_slot(void) {
+#ifdef ZNSVC_CHIP
+    // The access point test keeps its app entered while it plays the shell.
+    return -1;
+#else
+    return wf_bound ? wf_bound_slot : -1;
+#endif
+}
+
+void zl_port_files_lock(void) {
+}
+
+void zl_port_files_unlock(void) {
+}
+#endif
+
+bool zr_worker_ready(void) {
+    return true;
+}
+
+#ifdef ZSVC_WORKFLOW
+// zns_tls_start() reads the trust anchor under the files lock. The port functions
+// count the lock and the linker wraps count the anchor loads made with it held.
+// The lock itself is zltest.c's (zltest_port.c). The badge's mutex is not
+// recursive, so a lock taken while it is held is counted: there the core would
+// wait for itself.
+void zltest_files_lock(void);
+void zltest_files_unlock(void);
+zt_result_t __real_zt_load(zt_anchor_t *a);
+static uint32_t files_depth, trust_loads, trust_loads_locked;
+// The same for the saved-network files: a profile read, write or rename counts as
+// locked when it took the lock.
+static uint32_t files_taken, files_nested, profile_ios, profile_ios_locked;
+
+void zl_port_files_lock(void) {
+    files_nested += files_depth != 0;
+    zltest_files_lock();
+    files_depth++;
+    files_taken++;
+}
+
+void zl_port_files_unlock(void) {
+    files_depth--;
+    zltest_files_unlock();
+}
+
+zt_result_t __wrap_zt_load(zt_anchor_t *a);
+zt_result_t __wrap_zt_load(zt_anchor_t *a) {
+    trust_loads++;
+    trust_loads_locked += files_depth != 0;
+    return __real_zt_load(a);
+}
+
+zpv_result_t __real_zpv_read(zpv_txn_t *t, zpv_name_t name, uint8_t *buf, size_t cap, size_t *len);
+zpv_result_t __real_zpv_write(zpv_txn_t *t, zpv_name_t name, const uint8_t *data, size_t len);
+zpv_result_t __real_zpv_rename(zpv_txn_t *t, zpv_name_t from, zpv_name_t to);
+
+#define PROFILE_IO(call)                                        \
+    uint32_t taken = files_taken;                               \
+    zpv_result_t r = call;                                      \
+    profile_ios++;                                              \
+    profile_ios_locked += files_taken != taken && files_depth == 0; \
+    return r
+
+zpv_result_t __wrap_zpv_read(zpv_txn_t *t, zpv_name_t name, uint8_t *buf, size_t cap, size_t *len);
+zpv_result_t __wrap_zpv_read(zpv_txn_t *t, zpv_name_t name, uint8_t *buf, size_t cap, size_t *len) {
+    PROFILE_IO(__real_zpv_read(t, name, buf, cap, len));
+}
+zpv_result_t __wrap_zpv_write(zpv_txn_t *t, zpv_name_t name, const uint8_t *data, size_t len);
+zpv_result_t __wrap_zpv_write(zpv_txn_t *t, zpv_name_t name, const uint8_t *data, size_t len) {
+    PROFILE_IO(__real_zpv_write(t, name, data, len));
+}
+zpv_result_t __wrap_zpv_rename(zpv_txn_t *t, zpv_name_t from, zpv_name_t to);
+zpv_result_t __wrap_zpv_rename(zpv_txn_t *t, zpv_name_t from, zpv_name_t to) {
+    PROFILE_IO(__real_zpv_rename(t, from, to));
+}
+#endif
 
 mp_obj_t *zi_port_roots(uint8_t slot) {
     return &MP_STATE_VM(nsvctest_roots)[slot * ZO_PER_SLOT];
@@ -255,11 +338,12 @@ mp_obj_t zl_modules(uint8_t slot) {
     return mp_const_none;
 }
 
-// No worker is launched by this commit's smoke test, so the supervisor has no
-// occupant and refuses posts as stale. Commit 2 links the real supervisor.
+// No worker is launched by the service host test: a slot has an occupant only
+// after `_nsvctest.instance`, and posts are refused as stale.
+static uint32_t host_occupant[ZO_SLOTS];
+
 uint32_t zeniba_sv_occupant(uint8_t slot) {
-    (void)slot;
-    return 0;
+    return slot < ZO_SLOTS ? host_occupant[slot] : 0;
 }
 
 int32_t zeniba_sv_phase(uint8_t slot) {
@@ -1275,15 +1359,16 @@ static mp_obj_t t_runtime(void) {
     znsvc_lock_enter();
     int tcp = tcp_live();
     znsvc_lock_exit();
-    mp_obj_t items[6] = {
+    mp_obj_t items[7] = {
         int_u(entropy_calls),
         int_u((uint32_t)mbed_live),
         MP_OBJ_NEW_SMALL_INT(tcp),
         int_u(lock_violations),
         int_u(wire_dropped),
         int_u(znx_xfer_live_count()),
+        int_u(znx_xfer_held()),
     };
-    return mp_obj_new_tuple(6, items);
+    return mp_obj_new_tuple(7, items);
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_runtime_obj, t_runtime);
 
@@ -1969,6 +2054,35 @@ static mp_obj_t t_cleanup(void) {
 static MP_DEFINE_CONST_FUN_OBJ_0(t_cleanup_obj, t_cleanup);
 #endif // ZSVC_WORKFLOW
 
+#ifdef ZSVC_WORKFLOW
+static mp_obj_t t_set_core(mp_obj_t core_in) {
+    test_core = (int)mp_obj_get_int(core_in);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_set_core_obj, t_set_core);
+
+// (anchor loads of the service, those made under the files lock)
+static mp_obj_t t_trust_loads(void) {
+    mp_obj_t items[2] = {int_u(trust_loads), int_u(trust_loads_locked)};
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_trust_loads_obj, t_trust_loads);
+
+// (saved-network file operations, those that took the files lock and released it)
+static mp_obj_t t_profile_ios(void) {
+    mp_obj_t items[2] = {int_u(profile_ios), int_u(profile_ios_locked)};
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_profile_ios_obj, t_profile_ios);
+
+// (how often the files lock is held now, how often it was taken while held)
+static mp_obj_t t_files_lock(void) {
+    mp_obj_t items[2] = {int_u(files_depth), int_u(files_nested)};
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_files_lock_obj, t_files_lock);
+#endif
+
 // Link faults for the scan adapter, as the driver and lwIP leave them after a
 // link event. Nothing advances the clock here, so the service does not react
 // until the test polls it. Modes:
@@ -2014,8 +2128,42 @@ static mp_obj_t t_link_fault(mp_obj_t mode_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(t_link_fault_obj, t_link_fault);
 
+#if !defined(ZSVC_WORKFLOW) && !defined(ZNSVC_CHIP)
+// instance(slot, generation): makes that instance the occupant of its slot and
+// the caller of this thread. instance(-1, 0) returns to system code.
+static mp_obj_t t_instance(mp_obj_t slot_in, mp_obj_t generation_in) {
+    mp_int_t slot = mp_obj_get_int(slot_in);
+    wf_bound = slot >= 0 && slot < ZO_SLOTS;
+    if (wf_bound) {
+        wf_bound_slot = (uint8_t)slot;
+        wf_bound_generation = (uint32_t)mp_obj_get_int_truncated(generation_in);
+        host_occupant[slot] = wf_bound_generation;
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(t_instance_obj, t_instance);
+
+// The signal the fake radio reports from now on.
+static mp_obj_t t_set_rssi(mp_obj_t rssi) {
+    drv.rssi = (int32_t)mp_obj_get_int(rssi);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_set_rssi_obj, t_set_rssi);
+
+// The legacy facade, as the handover gives it to a worker.
+static mp_obj_t t_facade(void) {
+    return znlg_facade();
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_facade_obj, t_facade);
+#endif
+
 static const mp_rom_map_elem_t t_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__nsvctest)},
+#if !defined(ZSVC_WORKFLOW) && !defined(ZNSVC_CHIP)
+    {MP_ROM_QSTR(MP_QSTR_instance), MP_ROM_PTR(&t_instance_obj)},
+    {MP_ROM_QSTR(MP_QSTR_facade), MP_ROM_PTR(&t_facade_obj)},
+    {MP_ROM_QSTR(MP_QSTR_set_rssi), MP_ROM_PTR(&t_set_rssi_obj)},
+#endif
     {MP_ROM_QSTR(MP_QSTR_link_fault), MP_ROM_PTR(&t_link_fault_obj)},
     {MP_ROM_QSTR(MP_QSTR_init), MP_ROM_PTR(&t_init_obj)},
     {MP_ROM_QSTR(MP_QSTR_vm_start), MP_ROM_PTR(&t_vm_start_obj)},
@@ -2067,6 +2215,10 @@ static const mp_rom_map_elem_t t_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_peer_stop), MP_ROM_PTR(&t_peer_stop_obj)},
     {MP_ROM_QSTR(MP_QSTR_peer_sha256), MP_ROM_PTR(&t_peer_sha256_obj)},
     {MP_ROM_QSTR(MP_QSTR_cleanup), MP_ROM_PTR(&t_cleanup_obj)},
+    {MP_ROM_QSTR(MP_QSTR_set_core), MP_ROM_PTR(&t_set_core_obj)},
+    {MP_ROM_QSTR(MP_QSTR_trust_loads), MP_ROM_PTR(&t_trust_loads_obj)},
+    {MP_ROM_QSTR(MP_QSTR_profile_ios), MP_ROM_PTR(&t_profile_ios_obj)},
+    {MP_ROM_QSTR(MP_QSTR_files_lock), MP_ROM_PTR(&t_files_lock_obj)},
 #endif
 };
 static MP_DEFINE_CONST_DICT(t_globals, t_globals_table);

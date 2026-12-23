@@ -40,6 +40,7 @@ Later tasks:
 | With the stack guard of K03 | 437,768 B | +44,552 B |
 | With the waiting HTTP clients of K10 | 437,424 B | +44,208 B |
 | With rate readback diagnostics | 437,232 B | +44,016 B |
+| With the kernel fixes of K04, K05 and K07 and the diagnostics (the current image) | 436,576 B | +43,360 B |
 
 The [access point](ctf-radio.md) takes 21,304 bytes, the store and the mailbox
 of CTF19 together 16,360.

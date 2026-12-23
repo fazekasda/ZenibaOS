@@ -600,6 +600,7 @@ target_sources(usermod_zeniba INTERFACE
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_cover.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_cyw43_hook.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_stack_guard.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_files_guard.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/station.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/ipconfig.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/resolver.c
@@ -621,6 +622,11 @@ target_include_directories(usermod_zeniba INTERFACE
     ''${MICROPY_DIR}/lib/cyw43-driver/src)
 # zeniba_wifi and the facade of the apps raise one NetError.
 target_compile_definitions(usermod_zeniba INTERFACE ZWN_NETERROR_FROM_LEGACY)
+# Core 0 holds the loader's files lock with the scheduler locked (zeniba_files_guard.c).
+target_link_options(usermod_zeniba INTERFACE
+    "LINKER:--wrap=zl_port_files_lock"
+    "LINKER:--wrap=zl_port_files_unlock"
+)
 CMAKE
       '';
 
@@ -1418,6 +1424,17 @@ CMAKE
         fi
         grep -q '^FAIL znx_wifi_forget_all takes a frame of' stack-planted.txt
         cp stack.txt stack-planted.txt "$out/"
+
+        # K05: every use of the loader's files lock goes through the scheduler
+        # lock of zeniba_files_guard.c.
+        callers() {
+          awk -v to="<$1>" '/^[0-9a-f]+ <.*>:$/ { from = $2 } $NF == to && /\t(bl|b|b\.w|b\.n)\t/ { print from }' \
+            ${image}/zenibaos-netnative.dis | sort -u
+        }
+        for f in zl_port_files_lock zl_port_files_unlock; do
+          [ "$(callers $f)" = "<__wrap_$f>:" ] || { echo "$f is called past the guard: $(callers $f)"; exit 1; }
+          [ -n "$(callers __wrap_$f)" ] || { echo "nothing calls __wrap_$f"; exit 1; }
+        done
 
         cp ${netnativeInputSet} "$out/netnative-input-set.txt"
         cp ${candidateInputSet} "$out/candidate-input-set.txt"
@@ -2377,12 +2394,12 @@ PYDUP
           "$src/firmware/net" ${cyw43Src} ${lwipSrc} "$TMPDIR/station" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 26
+        test "$(grep -c '^ok   ' test-log)" -eq 32
         grep -qx 'station host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
         grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
-        test "$(grep -c '^ok   mutant [0-9][0-9]* caught by: ' test-log)" -eq 10
+        test "$(grep -c '^ok   mutant [0-9][0-9]* caught by: ' test-log)" -eq 14
         grep -qx 'station harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"
@@ -3181,8 +3198,10 @@ PYDUP
         ../../firmware/runtime/modznet.c
         ../../firmware/runtime/modznet.h
         ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_loader.h
         ../../firmware/runtime/zeniba_net_handover.h
         ../../firmware/runtime/zeniba_net_legacy.h
+        ../../firmware/runtime/zeniba_relay.h
         ../../firmware/runtime/zeniba_net_life.h
         ../../firmware/runtime/zeniba_net_ops.h
         ../../firmware/runtime/zeniba_net_cover.c
@@ -3264,7 +3283,7 @@ PYDUP
       grep -qE '^ok   lwIP library built \([0-9]+ files\)$' test-log
       grep -qx 'ok   Mbed TLS library built' test-log
       grep -qx 'ok   unix port built' test-log
-      grep -qx 'service host workflow: ok (60 checks)' test-log
+      grep -qx 'service host workflow: ok (71 checks)' test-log
       grep -qx 'ok   test run (status 0)' test-log
       grep -qx 'ZenibaOS: network shutdown (shutdown) hung at step leave; the watchdog rebooted' test-log
       test "$(grep -c 'hung at step' test-log)" -eq 1

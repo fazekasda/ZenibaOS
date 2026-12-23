@@ -95,6 +95,14 @@ static zpv_result_t check(zpv_txn_t *t) {
     return ZPV_OK;
 }
 
+__attribute__((weak)) bool zpv_port_lock(void) {
+    return false;
+}
+
+__attribute__((weak)) void zpv_port_unlock(bool locked) {
+    (void)locked;
+}
+
 static int valid_name(zpv_name_t name) {
     return name == ZPV_FILE || name == ZPV_TMP;
 }
@@ -242,7 +250,7 @@ static zpv_result_t close_after(zpv_txn_t *t, mp_obj_t *file, zpv_result_t r) {
     return r;
 }
 
-zpv_result_t zpv_read(zpv_txn_t *t, zpv_name_t name, uint8_t *buf, size_t cap, size_t *len) {
+static zpv_result_t read_record(zpv_txn_t *t, zpv_name_t name, uint8_t *buf, size_t cap, size_t *len) {
     zpv_result_t r = check(t);
     if (r != ZPV_OK) {
         return r;
@@ -284,7 +292,7 @@ zpv_result_t zpv_read(zpv_txn_t *t, zpv_name_t name, uint8_t *buf, size_t cap, s
     return ZPV_OK;
 }
 
-zpv_result_t zpv_write(zpv_txn_t *t, zpv_name_t name, const uint8_t *data, size_t len) {
+static zpv_result_t write_record(zpv_txn_t *t, zpv_name_t name, const uint8_t *data, size_t len) {
     zpv_result_t r = check(t);
     if (r != ZPV_OK) {
         return r;
@@ -319,7 +327,7 @@ zpv_result_t zpv_write(zpv_txn_t *t, zpv_name_t name, const uint8_t *data, size_
     return close_file(t, &file);
 }
 
-zpv_result_t zpv_rename(zpv_txn_t *t, zpv_name_t from, zpv_name_t to) {
+static zpv_result_t rename_record(zpv_txn_t *t, zpv_name_t from, zpv_name_t to) {
     zpv_result_t r = check(t);
     if (r != ZPV_OK) {
         return r;
@@ -328,4 +336,27 @@ zpv_result_t zpv_rename(zpv_txn_t *t, zpv_name_t from, zpv_name_t to) {
         return ZPV_EINVAL;
     }
     return call(t, MP_STATE_VM(zeniba_profile_vfs), MP_QSTR_rename, s_names[from], s_names[to], NULL, 0, NULL);
+}
+
+// The calls that reach the FAT. None of them leaves by an exception (call() and
+// guarded() catch every one), so the lock is always released.
+zpv_result_t zpv_read(zpv_txn_t *t, zpv_name_t name, uint8_t *buf, size_t cap, size_t *len) {
+    bool locked = zpv_port_lock();
+    zpv_result_t r = read_record(t, name, buf, cap, len);
+    zpv_port_unlock(locked);
+    return r;
+}
+
+zpv_result_t zpv_write(zpv_txn_t *t, zpv_name_t name, const uint8_t *data, size_t len) {
+    bool locked = zpv_port_lock();
+    zpv_result_t r = write_record(t, name, data, len);
+    zpv_port_unlock(locked);
+    return r;
+}
+
+zpv_result_t zpv_rename(zpv_txn_t *t, zpv_name_t from, zpv_name_t to) {
+    bool locked = zpv_port_lock();
+    zpv_result_t r = rename_record(t, from, to);
+    zpv_port_unlock(locked);
+    return r;
 }

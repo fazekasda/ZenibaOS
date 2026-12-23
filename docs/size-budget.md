@@ -66,7 +66,7 @@ SET10's System page, measured on `v1/SET10-system` from `main` at `10ef699` (the
 
 ## The CTF image
 
-`tufty2350-ctf` is outside the growth limit. It keeps at least 393,216 B (384 KiB) of the partition free, which its [audit](../experiment/netnative/audit.py) checks on the linked image. The other native networking images keep 327,680 B. With the CTF store and mailbox frozen in, the image leaves 437,232 B free, 44,016 B above its floor. Every later change keeps it above the floor or states the shortfall in `CTF_SHORT` ([rule](ctf-flash.md#rule)).
+`tufty2350-ctf` is outside the growth limit. It keeps at least 393,216 B (384 KiB) of the partition free, which its [audit](../experiment/netnative/audit.py) checks on the linked image. The other native networking images keep 327,680 B. With the CTF store and mailbox frozen in, the image leaves 436,576 B free, 43,360 B above its floor. Every later change keeps it above the floor or states the shortfall in `CTF_SHORT` ([rule](ctf-flash.md#rule)).
 
 ## Tests
 

@@ -185,8 +185,11 @@ static mp_obj_t zt_reset(void) {
         seen_n[s] = 0;
         posts_ok[s] = posts_full[s] = posts_stale[s] = 0;
     }
+    // znlg_reset() drops the cached transfer objects itself.
     for (size_t i = 0; i < ZNLG_TRANSFERS; ++i) {
-        MP_STATE_VM(znlg_objs)[i] = MP_OBJ_NULL;
+        if (MP_STATE_VM(znlg_objs)[i] != MP_OBJ_NULL) {
+            mp_raise_msg(&mp_type_AssertionError, MP_ERROR_TEXT("znlg_reset kept a transfer object"));
+        }
     }
     bound = false;
     next_generation = 0;
