@@ -23,7 +23,7 @@ HINTS = {
     "lease": "A phone discovers, a server offers, the phone requests, the server acknowledges. "
     "Only the discover card shows a MAC address. Its transaction ID, the xid, leads to the other three.",
     "cache": "Take the deliveries in order. While the stored answer is younger than its TTL, the phone does not "
-    "look at the record. Once it is not, the phone stores what the record says then, for another full TTL.",
+    "look at the record. The first delivery after that stores what the record says at its minute, for another full TTL.",
     "route": "Find every route whose range holds the address. The default route holds them all. "
     "The narrowest range, which has the longest prefix, wins. The metric only decides between equal prefixes.",
 }
