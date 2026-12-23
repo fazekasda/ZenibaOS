@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Wed, 23 Dec 2026 19:11:38 +0100
+Subject: [PATCH 4/5] rp2350: keep the LAST bit of a USB OUT buffer
+
+Hardware: in the DPRAM buffer control register the CPU sets LAST on the
+last buffer of a transfer. When a packet arrives, the controller writes the
+length and FULL and leaves LAST (USB chapter of the RP2350 datasheet).
+
+Firmware: TinyUSB ends a transfer on a short packet or on LAST. Without the
+bit a full 64-byte packet did not end the transfer, and USB input stopped
+for good.
+
+Test: TestUSBOutKeepsLastBit delivers a packet to a bulk endpoint and to
+EP0, with and without LAST.
+---
+ internal/rp2350/usb.go      |  4 ++--
+ internal/rp2350/usb_test.go | 18 ++++++++++++++++++
+ 2 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/internal/rp2350/usb.go b/internal/rp2350/usb.go
+index e8b56e6..77e1a3b 100644
+--- a/internal/rp2350/usb.go
++++ b/internal/rp2350/usb.go
+@@ -948,7 +948,7 @@ func (u *usbBlock) takeIN(ep int) []byte {
+ func (u *usbBlock) writeEP0OUT(n int, data1 bool) {
+ 	buf := u.selectedBuffer(0, false)
+ 	ctrl := u.word(usbBufCtrlOffOut(0))
+-	half := uint32(n) | usbBufFull
++	half := uint32(n) | usbBufFull | usbBufferHalf(ctrl, buf)&usbBufLast
+ 	if data1 {
+ 		half |= usbBufData1
+ 	}
+@@ -1441,7 +1441,7 @@ func (u *usbBlock) sendOUT(ep int, data []byte) bool {
+ 	ctrl := u.word(off)
+ 	armed := usbBufferHalf(ctrl, buf)
+ 	u.writeBytes(u.bufferAddr(ep, false, buf), data)
+-	half := uint32(len(data)) | usbBufFull
++	half := uint32(len(data)) | usbBufFull | armed&usbBufLast
+ 	if armed&usbBufData1 != 0 {
+ 		half |= usbBufData1
+ 	}
+diff --git a/internal/rp2350/usb_test.go b/internal/rp2350/usb_test.go
+index 85abdae..afbe7e6 100644
+--- a/internal/rp2350/usb_test.go
++++ b/internal/rp2350/usb_test.go
+@@ -893,3 +893,21 @@ func TestUSBEndpointAbortDone(t *testing.T) {
+ 		t.Fatalf("EP_ABORT_DONE after the abort ended = %#x, want 0", got)
+ 	}
+ }
++
++// TestUSBOutKeepsLastBit checks that a received packet leaves the LAST bit the
++// CPU wrote with the buffer, on a bulk endpoint and on EP0.
++func TestUSBOutKeepsLastBit(t *testing.T) {
++	for _, last := range []uint32{0, usbBufLast} {
++		c := New()
++		c.usb.setWord(usbBufCtrlOffOut(2), usbBufAvail|last)
++		c.SendUSBCDC(make([]byte, 64))
++		if got := c.usb.word(usbBufCtrlOffOut(2)); got&usbBufFull == 0 || got&usbBufLast != last {
++			t.Fatalf("EP2 OUT control = %#x, want full with LAST %#x", got, last)
++		}
++		c.usb.setWord(usbBufCtrlOffOut(0), usbBufAvail|last)
++		c.usb.writeEP0OUT(7, true)
++		if got := c.usb.word(usbBufCtrlOffOut(0)); got&usbBufFull == 0 || got&usbBufLast != last {
++			t.Fatalf("EP0 OUT control = %#x, want full with LAST %#x", got, last)
++		}
++	}
++}

@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Wed, 23 Dec 2026 19:11:10 +0100
+Subject: [PATCH 1/5] rp2350: model IO_QSPI so the flash chip select reads high
+
+Hardware: GPIO_QSPI_SS_STATUS (IO_QSPI chapter of the RP2350 datasheet)
+reports the chip select pin. OUTTOPAD (bit 9) and INFROMPAD (bit 17) are
+set while the flash is idle, because the select is active low.
+
+Firmware: after a flash operation the MicroPython rp2 port and the
+ZenibaOS flash service wait for OUTTOPAD with no timeout. Without the
+block the read returns zero and boot hangs.
+
+The block keeps the other registers as storage, so the atomic aliases work
+as in other blocks, and applies SS_CTRL.OUTOVER to the reported level.
+
+Test: TestIOQSPIChipSelectIdle reads the idle status, checks that the
+status is read-only, and drives the select low and back with OUTOVER.
+---
+ internal/rp2350/chip.go        |  1 +
+ internal/rp2350/ioqspi.go      | 38 ++++++++++++++++++++++++++++++++++
+ internal/rp2350/ioqspi_test.go | 33 +++++++++++++++++++++++++++++
+ 3 files changed, 72 insertions(+)
+ create mode 100644 internal/rp2350/ioqspi.go
+ create mode 100644 internal/rp2350/ioqspi_test.go
+
+diff --git a/internal/rp2350/chip.go b/internal/rp2350/chip.go
+index a606704..4941698 100644
+--- a/internal/rp2350/chip.go
++++ b/internal/rp2350/chip.go
+@@ -437,6 +437,7 @@ func New() *Chip {
+ 	c.addRegBlock(c.wd.block)
+ 	c.addRegBlock(newSysInfo(c))
+ 	c.addRegBlock(newTBMAN(c))
++	c.addRegBlock(newIOQSPI())
+ 	c.trng = newTRNG()
+ 	c.addRegBlock(c.trng.block)
+ 	c.sha = newSHA()
+diff --git a/internal/rp2350/ioqspi.go b/internal/rp2350/ioqspi.go
+new file mode 100644
+index 0000000..f7f2025
+--- /dev/null
++++ b/internal/rp2350/ioqspi.go
+@@ -0,0 +1,38 @@
++package rp2350
++
++// IO_QSPI controls the six flash pins and the two USB pins. The emulator has no
++// wire to the flash chip (flash is memory), so the flash is always idle: chip
++// select rests high unless software overrides it. The other registers are plain
++// storage. They reset to zero, which is how the boot ROM leaves the flash pins
++// (function 0, XIP); there is no boot ROM code here that would set them.
++const (
++	ioQSPIBase     = 0x40030000
++	ioQSPISSStatus = 0x18
++	ioQSPISSCtrl   = 0x1C
++
++	ioStatusOutToPad  = 1 << 9
++	ioStatusInFromPad = 1 << 17
++)
++
++func newIOQSPI() *regBlock {
++	b := newRegBlock(ioQSPIBase, 0x1000)
++	b.readFn = func(c *Chip, off uint32) (uint32, bool) {
++		// Eight STATUS/CTRL pairs; the STATUS words are read-only.
++		if off >= 0x40 || off%8 != 0 {
++			return 0, false
++		}
++		if off != ioQSPISSStatus {
++			return 0, true
++		}
++		high := true
++		switch (b.regs[ioQSPISSCtrl/4] >> 12) & 3 { // OUTOVER
++		case 1, 2: // inverted, or forced low
++			high = false
++		}
++		if high {
++			return ioStatusOutToPad | ioStatusInFromPad, true
++		}
++		return 0, true
++	}
++	return b
++}
+diff --git a/internal/rp2350/ioqspi_test.go b/internal/rp2350/ioqspi_test.go
+new file mode 100644
+index 0000000..5fb46dd
+--- /dev/null
++++ b/internal/rp2350/ioqspi_test.go
+@@ -0,0 +1,33 @@
++package rp2350
++
++import "testing"
++
++// TestIOQSPIChipSelectIdle checks that the flash chip select reads high while
++// the flash is idle, as software waits for after a flash operation, and that
++// the output override of SS_CTRL still moves it.
++func TestIOQSPIChipSelectIdle(t *testing.T) {
++	c := New()
++	const (
++		status = 0x40030018   // GPIO_QSPI_SS_STATUS
++		ctrl   = 0x4003001C   // GPIO_QSPI_SS_CTRL
++		high   = 1<<9 | 1<<17 // OUTTOPAD, INFROMPAD
++	)
++	if got := c.Read32(status); got != high {
++		t.Fatalf("idle SS status = %#x, want %#x", got, high)
++	}
++	c.Write32(status, 0)
++	if got := c.Read32(status); got != high {
++		t.Fatalf("SS status after a write = %#x, want read-only %#x", got, high)
++	}
++	c.Write32(ctrl+0x2000, 2<<12) // SET alias: OUTOVER = drive low
++	if got := c.Read32(status); got != 0 {
++		t.Fatalf("SS status with OUTOVER low = %#x, want 0", got)
++	}
++	if got := c.Read32(ctrl); got != 2<<12 {
++		t.Fatalf("SS_CTRL = %#x, want %#x", got, 2<<12)
++	}
++	c.Write32(ctrl+0x3000, 2<<12) // CLR alias: back to the peripheral
++	if got := c.Read32(status); got != high {
++		t.Fatalf("SS status after override = %#x, want %#x", got, high)
++	}
++}
