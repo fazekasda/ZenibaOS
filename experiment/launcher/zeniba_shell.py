@@ -337,6 +337,7 @@ class Shell:
         self.moved = False  # the selection moved since say(): the grid drops it
         self.reason_good = False  # the same for reason, on the launcher
         self.items = []
+        self.page_icons = [None] * PAGE
         self.sel = 0
         # The launcher's own row: sel while the launcher shows, kept while
         # recovery borrows sel for its menu.
@@ -1419,6 +1420,7 @@ class Shell:
         for order, seq, label, action, detail, _owner in self.rows:
             items.append(Item(label, action=action, detail=detail, order=order, key=seq))
         self.items = items
+        self.page_icons = [None] * PAGE
         for i, it in enumerate(items):
             if it.key == old:
                 sel = i
@@ -1501,6 +1503,8 @@ class Shell:
         # A Home press is routine, so it goes beside the name, not in a row.
         ui.screen(self, "ZenibaOS Home" if self.reason == HOME_REASON else "ZenibaOS",
                   "PAGE %d/%d" % (self.sel // PAGE + 1, pages))
+        if self.top != self.sel - self.sel % PAGE:
+            self.page_icons = [None] * PAGE
         self.top = self.sel - self.sel % PAGE
         for i in range(self.top, min(n, self.top + PAGE)):
             self.draw_cell(i - self.top, self.items[i], i == self.sel)
@@ -1547,7 +1551,7 @@ class Shell:
 
     def draw_cell(self, cell, item, selected):
         """One grid cell: the icon, in a focus frame when selected. The icon
-        is read at each draw."""
+        is cached for the visible page."""
         import zeniba_icons
 
         x = cell % GRID_COLS * CELL_W + 12
@@ -1556,7 +1560,10 @@ class Shell:
             self.fill(x, y, 30, 28, ui.FOCUS)
             self.fill(x + 2, y + 2, 26, 24, ui.CANVAS)
         p = item.pkg
-        icon = zeniba_icons.system(item.order) if p is None else zeniba_icons.package(p)
+        icon = self.page_icons[cell]
+        if icon is None:
+            icon = zeniba_icons.system(item.order) if p is None else zeniba_icons.package(p)
+            self.page_icons[cell] = icon
         top = y + 2 + (self.bounce_dy if selected else 0)
         zeniba_icons.draw(self, icon, x + 3, top)
         if p is not None and p.status() != "ok":

@@ -49,7 +49,7 @@ The entry files are ordinary package modules for the [P05 loader](instance-loade
 
 ### Launcher icon
 
-A package may ship `assets/icon.bin`, a 24 x 24 picture of 296 bytes. It is optional and needs no field in `app.json`. Make it from a PNG with `nix develop -c python3 tools/launcher_icons/icon.py convert icon.png apps/dash/assets/icon.bin`, then copy the whole folder to the badge. Without the file, or with one that cannot be used, the launcher shows a generic icon and the app runs as before. The [launcher icon notes](launcher-icons.md) give the format and the colours. The list launcher of V1 draws no icons; the graphical Home that will is [planned](graphical-launcher-plan.md).
+A package may ship `assets/icon.bin`, a 24 x 24 picture of 296 bytes. It is optional and needs no field in `app.json`. Make it from a PNG with `nix develop -c python3 tools/launcher_icons/icon.py convert icon.png apps/dash/assets/icon.bin`, then copy the whole folder to the badge. Without the file, or with one that cannot be used, the launcher shows a generic icon and the app runs as before. The [launcher icon notes](launcher-icons.md) give the format and the colours. The [Home grid](launcher.md) shows six icons per page.
 
 ### `app.json` fields
 

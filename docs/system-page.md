@@ -89,7 +89,7 @@ Every reset applies at once, without a restart.
 
 ### Reset display
 
-`zeniba_display.reset(sh)`: brightness 3/5, no dim, no screen off, awake on USB, automatic brightness off and both light readings gone, in the file and in use. Every other setting stays. A failed write changes nothing and says `Not reset: storage error N. Nothing changed.` The Display page's own Reset display does the same.
+`zeniba_display.reset(sh)`: brightness 3/5, no dim, no screen off, awake on USB, [Home motion](display-settings.md#home-motion) on, automatic brightness off and both light readings gone, in the file and in use. Every other setting stays. A failed write changes nothing and says `Not reset: storage error N. Nothing changed.` The Display page's own Reset display does the same.
 
 ### Reset preferences
 

@@ -1,6 +1,6 @@
 # Launcher icons (GH01)
 
-The icons of the [graphical Home plan](graphical-launcher-plan.md): 24 x 24 pixels of palette indices. This task draws them, defines the file a package may ship and gives the launcher a loader and a renderer. It changes no screen. The list launcher does not import the module, and the grid that does is the plan's next step.
+The [Home grid](launcher.md) draws 24 × 24 icons from a fixed palette. It caches the visible page and reloads the artwork when you change pages or rescan.
 
 No badge has shown these icons. The pictures were checked on the host only, and colour and legibility on the panel are open.
 
