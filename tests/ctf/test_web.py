@@ -1,0 +1,586 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The CTF's hotspot mode (apps/ctf/web.py and worker.py, docs/ctf-web.md)
+# under the shell of the CTF badge image, with the real rules, settings, store
+# and page files. fake_znet.py stands in for the radio and the HTTP server. It
+# starts like test_worker.py, whose helpers it uses:
+#
+#   micropython -X heapsize=96M test_web.py <src> <fakes> <volumes test dir>
+#
+# Every case ends with the check that the worker looked at no volume after its
+# start() and forgot no request. Prints "test_web: ok".
+import json
+import sys
+
+import fake_znet
+import test_worker as t
+from test_worker import (B, FG, WK, Failing, admin, answer, ask, boot, check, document, h, hello, ipc, open_app, right, run,
+                         saved, send, state, ticket, wait, worker, z)
+
+HOST, ORIGIN = "192.168.4.1", "http://192.168.4.1"
+FILES = {"/": "badge.html", "/style.css": "style.css", "/rounds.js": "rounds.js", "/badge.js": "badge.js", "/page.js": "page.js"}
+WWW = dict([(n, t.VOLUME["apps/ctf/www/" + n]) for n in FILES.values()])
+T1, T2, T3 = "1" * 32, "2" * 32, "0123456789abcdef" * 2
+UP = "hotspot"
+ALL = {"sessions": True, "listeners": True, "radio": True}
+
+N = [None]  # the znet of this boot
+
+
+def watched(callback):
+    handle = z._op_open(*(z._bound() + (callback,)))
+    return handle, lambda: z._op_signal(handle)
+
+
+class Loader:
+    """Puts the stand-in where the image has its built-in module."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def new(self, slot, root):
+        self._real.new(slot, root)
+        if slot == WK and N[0]:
+            self._real.modules(slot)["znet"] = N[0]
+
+
+z._zl = Loader(z._zl)
+_launch = z._launch
+_run = z.run
+
+
+def launch(slot, gen, app):
+    r = _launch(slot, gen, app)
+    if slot == WK and worker() and hasattr(worker(), "W"):
+        worker().web._ticks = z._ticks_ms
+    return r
+
+
+def steps(ms):
+    if type(N[0]) is fake_znet.Net:
+        N[0].step()
+    return _run(ms)
+
+
+z._launch = launch
+z.run = steps
+
+# ---- helpers ----
+
+
+def up(sh=None, **changes):
+    """The shell in hotspot mode, not started yet."""
+    N[0] = fake_znet.Net(watched)
+    fields = {"mode": "hotspot", "channel": 9}
+    fields.update(changes)
+    return boot(json=document(**fields))
+
+
+def begin(sh):
+    check(admin(sh, "start") == {"state": "on"}, "the hotspot game starts (%r)" % (hello(sh),))
+
+
+def client(path, body=None, token=None, method=None, **headers):
+    fields = {"Host": HOST}
+    if body is not None:
+        fields["Origin"] = ORIGIN
+        if type(body) is not bytes:
+            body = json.dumps(body).encode()
+    if token:
+        fields["Cookie"] = "other=1; ctf=" + token
+    for name, value in headers.items():
+        fields[name] = value
+    return fake_znet.Client(method or ("GET" if body is None else "POST"), path,
+                            dict([(n, v) for n, v in fields.items() if v is not None]), body or b"")
+
+
+def asks(sh, c):
+    check(N[0].connect(c), "somebody listens")
+    return c
+
+
+def ended(sh, c, ms=40000):
+    for _ in range(ms // 5):
+        if c.closed:
+            break
+        sh.loop(1)
+    return c
+
+
+def http(sh, *args, **kw):
+    """The reply to a request as (status, value). The value is a dict, or None
+    if the badge closed the connection without a whole reply."""
+    c = ended(sh, asks(sh, client(*args, **kw)))
+    if not c.whole:
+        return c.status, None
+    check(c.length == len(c.data), "the length is right")
+    return c.status, json.loads(c.data) if c.kind == "application/json" else c.data
+
+
+def api(sh, *args, **kw):
+    status, value = http(sh, *args, **kw)
+    check(status == 200, "status 200 (%r, %r)" % (status, value))
+    return value
+
+
+def join(sh, nick, token):
+    return api(sh, "/api/join", {"nick": nick}, token)
+
+
+def solution(me, which, **changes):
+    seed = [ch[3] for ch in me["ch"] if ch[0] == which][0]
+    out = {"id": which, "seed": seed, "answer": right(which, seed, "pick")}
+    out.update(changes)
+    return out
+
+
+def is_down():
+    return N[0].mode == N[0].MODE_OFF and N[0].phase == N[0].PHASE_DOWN
+
+
+def stop(sh):
+    """The reply of Stop and whether the worker has gone. It must match what
+    the radio really did."""
+    r = admin(sh, "stop")
+    check(type(r) is dict and r.get("radio") is (N[0].mode != N[0].MODE_HOTSPOT), "Stop says what the radio did (%r)" % (r,))
+    run(sh, 30)
+    check(z.occupant(WK) == 0, "then the worker exits")
+    return r
+
+
+def done(sh):
+    net = N[0]
+    run(sh, 100)
+    if net and net.server and not net.server.closed:
+        left = [c for c in net.server.clients if not c.replied]
+        check(left == [], "no request is forgotten (%r)" % ([c.path for c in left],))
+    t.done()
+    N[0] = None
+
+
+# ---- cases ----
+
+
+def case_game():
+    h.case("hotspot: two players and a visitor")
+    sh = up()
+    net = N[0]
+    check(["Radio", True, "off"] in admin(sh, "ready").get("rows", ()) and net.calls == [] and net.mode == net.MODE_STATION,
+          "nothing starts by itself (%r)" % (net.calls,))
+    check(admin(sh, "key") == {"err": "state"}, "no key without a game")
+    begin(sh)
+    check(net.calls == ["claim", "hotspot", "listen"], "claimed, started, then listened (%r)" % (net.calls,))
+    k = admin(sh, "key")
+    check(k == {"ssid": "ParcelDesk-7", "key": net.key, "url": "http://192.168.4.1/"} and net.channel == 9, "the join credential (%r)" % (k,))
+    check(8 <= len(k["key"]) <= 16 and not [c for c in k["key"] if c not in "abcdefghijkmnpqrstuvwxyz23456789"], "a key that is easy to type")
+    check(["Radio", True, "hotspot is on"] in admin(sh, "ready").get("rows", ()), "ready says that it is on")
+    check(ask(sh, "invite") == {"on": True, "qr": "http://192.168.4.1/", "line": "192.168.4.1"}, "the invitation")
+    r = api(sh, "/api/board")
+    check(r == {"season": "hamburg-1", "open": True, "rows": []}, "a visitor reads the leaderboard (%r)" % (r,))
+    check(api(sh, "/api/me") == {"err": "sid"}, "and has no rounds")
+
+    a, b = join(sh, " Ada ", T1), join(sh, "<b>Bob</b>", T2)
+    check(a["nick"] == "Ada" and a["points"] == 0 and [c[:3] for c in a["ch"]] ==
+          [["lease", 10, False], ["cache", 15, False], ["route", 20, False]], "a player gets the phone rounds (%r)" % (a,))
+    check(b["nick"] == "<b>Bob</b>" and not set([c[3] for c in a["ch"]]) & set([c[3] for c in b["ch"]]), "each player has own seeds")
+    check(join(sh, "Cyd", T3) == {"err": "full"} and api(sh, "/api/me", token=T3) == {"err": "sid"}, "no place for a third player")
+    check(ask(sh, "round", 1, "lease") == {"seed": a["ch"][0][3], "done": False, "url": "http://192.168.4.1/#lease." + a["ch"][0][3]},
+          "the badge shows the same round")
+
+    r = api(sh, "/api/answer", solution(a, "lease"), T1)
+    check(r == {"ok": True, "new": True, "points": 10, "flag": "CTF{four_messages_one_xid}"} and saved(sh) == {"Ada": ["lease"]},
+          "a right answer is on flash (%r)" % (r,))
+    r = api(sh, "/api/answer", solution(a, "lease"), T1)
+    check(r["ok"] is True and r["new"] is False and r["points"] == 10, "a repeated one adds nothing")
+    check(api(sh, "/api/answer", solution(b, "lease", answer=[0, 0, 0, 0]), T2) == {"ok": False, "new": False, "points": 0}, "a wrong one")
+    check(api(sh, "/api/answer", solution(b, "lease"), T2)["new"] is True, "then the right one")
+    check(api(sh, "/api/board")["rows"] == [[1, "<b>Bob</b>", 10], [1, "Ada", 10]], "the leaderboard has both")
+    me = api(sh, "/api/me", token=T1)
+    check(me["points"] == 10 and me["ch"][0] == ["lease", 10, True, a["ch"][0][3]] and me["ch"][1:] == a["ch"][1:],
+          "a reload has the same rounds (%r)" % (me,))
+    check(admin(sh, "open", False) == {"open": False} and ask(sh, "invite")["on"] is False and api(sh, "/api/board")["open"] is False and
+          api(sh, "/api/answer", solution(a, "route"), T1)["points"] == 30, "without admissions the players go on")
+    check(admin(sh, "end", 2) == {"ok": True} and join(sh, "Cyd", T3) == {"err": "state"}, "nobody can join then")
+    check(stop(sh) == ALL and net.holder is None, "Stop")
+    check(ask(sh, "hello") == ipc.MISSING and net.mode == net.MODE_OFF, "and nothing is left")
+    t.done_restart(sh)
+    check(state(sh) == ("off", "") and net.mode == net.MODE_OFF, "a new worker starts nothing")
+    done(sh)
+
+
+def case_pages():
+    h.case("the pages and the list of routes")
+    sh = up()
+    begin(sh)
+    for path, name in FILES.items():
+        status, data = http(sh, path)
+        check(status == 200 and data == WWW[name], "%s is %s" % (path, name))
+    kinds = [ended(sh, asks(sh, client(p))).kind for p in ("/", "/page.js", "/style.css")]
+    check(kinds == ["text/html; charset=utf-8", "text/javascript; charset=utf-8", "text/css; charset=utf-8"], "their types (%r)" % (kinds,))
+    for path in ("/index.html", "/badge.html", "/settings.json", "/../settings.json", "/%2e%2e/settings.json", "/www/page.js", "//", "/page.js/",
+                 "/worker.py", "/api", "/api/admin", "/api/stop", "/admin", "/api/key", "/api/me/", ""):
+        check(http(sh, path)[0] == 404 and http(sh, path, {"nick": "x"}, T1)[0] == 404, "%r is no route" % path)
+    for path, body in (("/", {}), ("/api/me", {}), ("/api/board", {}), ("/api/join", None), ("/api/answer", None)):
+        check(http(sh, path, body, T1)[0] == 405, "%s has one method" % path)
+    check(http(sh, "/", method="HEAD")[0] == 405, "no HEAD")
+    done(sh)
+
+
+def case_origin():
+    h.case("another site, another name")
+    sh = up()
+    begin(sh)
+    a = join(sh, "Ada", T1)
+    for host in ("evil.example", "192.168.4.1.evil.example", "192.168.4.1:8080", "", None):
+        check(http(sh, "/api/me", token=T1, Host=host) == (403, {"err": "denied"}), "Host %r reads nothing" % host)
+        check(http(sh, "/api/join", {"nick": "Eve"}, T2, Host=host)[0] == 403, "Host %r changes nothing" % host)
+    for origin in ("http://evil.example", "https://192.168.4.1", "http://192.168.4.1.evil.example", "null", None):
+        check(http(sh, "/api/join", {"nick": "Eve"}, T2, Origin=origin)[0] == 403, "Origin %r does not join" % origin)
+        check(http(sh, "/api/answer", solution(a, "lease"), T1, Origin=origin)[0] == 403, "Origin %r does not answer" % origin)
+    check(len(hello(sh)["players"]) == 1 and saved(sh) == {}, "nothing has changed")
+    check(api(sh, "/api/me", token=T1, Host="192.168.4.1:80")["nick"] == "Ada", "the port may be named")
+    done(sh)
+
+
+def case_cookie():
+    h.case("stolen and stale cookies")
+    sh = up()
+    begin(sh)
+    a = join(sh, "Ada", T1)
+    for token in (None, T2, T1[:31], T1 + "1", "A" * 32, "g" * 32, "1"):
+        check(api(sh, "/api/me", token=token) == {"err": "sid"} and
+              api(sh, "/api/answer", solution(a, "lease"), token) == {"err": "sid"}, "the cookie %r is nobody's" % token)
+    check(join(sh, "Bob", "short") == {"err": "sid"} and join(sh, "Bob", None) == {"err": "sid"}, "no join without a whole token")
+    check(join(sh, "ADA", T2) == {"err": "taken"}, "the nickname does not take over a session")
+    check(ask(sh, "join", "Bob")["sid"] == 2 and join(sh, "Bob", T2) == {"err": "taken"}, "nor one from the badge's own screen")
+    check(admin(sh, "end", 1) == {"ok": True}, "the wearer ends the session")
+    check(api(sh, "/api/me", token=T1) == {"err": "sid"} and api(sh, "/api/answer", solution(a, "lease"), T1) == {"err": "sid"},
+          "and with it the cookie, stolen or not")
+    c = join(sh, "Ada", T3)
+    check(c["nick"] == "Ada" and api(sh, "/api/me", token=T1) == {"err": "sid"}, "also after the player has joined again")
+    check(api(sh, "/api/answer", solution(a, "lease"), T3) == {"err": "args"}, "a round of the old session is not the new one")
+    check(stop(sh) == ALL, "Stop")
+    t.done_restart(sh)
+    N[0].watches = 0
+    begin(sh)
+    check(api(sh, "/api/me", token=T3) == {"err": "sid"}, "a cookie ends with the game")
+    done(sh)
+
+
+def case_repeats():
+    h.case("lost replies and repeats")
+    sh = up()
+    begin(sh)
+    c = asks(sh, client("/api/join", {"nick": "Ada"}, T1))
+    c.takes = False
+    run(sh, 60)
+    check(c.replied and not c.data, "the reply to the join is lost")
+    c.leave()
+    a = join(sh, "Ada", T1)
+    check(a.get("nick") == "Ada" and len(hello(sh)["players"]) == 1, "the same request gets the same session (%r)" % (a,))
+    slow = Failing("award", late=True)
+    c = asks(sh, client("/api/answer", solution(a, "lease"), T1))
+    for _ in range(100):
+        if worker().W.jobs:
+            break
+        sh.loop(1)
+    c.leave()
+    run(sh, 200)
+    slow.end()
+    check(saved(sh) == {"Ada": ["lease"]}, "the award is saved although the player has gone")
+    r = api(sh, "/api/answer", solution(a, "lease"), T1)
+    check(r["ok"] and not r["new"] and r["points"] == 10, "and the repeated answer hears it")
+    # Two at once: one waits for the store, the other is told to come back.
+    two = [asks(sh, client("/api/answer", solution(a, "cache"), T1)) for _ in range(2)]
+    out = [json.loads(ended(sh, c).data) for c in two]
+    check([x for x in out if x.get("new")] and len([x for x in out if x.get("new")]) == 1 and saved(sh) == {"Ada": ["lease", "cache"]},
+          "two at once give one award (%r)" % (out,))
+    done(sh)
+
+
+def case_bad_requests():
+    h.case("malformed, large and slow requests")
+    sh = up()
+    begin(sh)
+    a = join(sh, "Ada", T1)
+    for body in (b"", b"{", b"[]", b"1", b"null", b"\xff\xfe", b"[" * 200, b'{"nick": "Bob"} x'):
+        check(http(sh, "/api/join", body, T2) == (400, {"err": "args"}), "%r is no request" % body[:20])
+    for nick in (None, 5, "", " ", "x" * 17, "é", ["Bob"], {"a": 1}):
+        check(join(sh, nick, T2) == {"err": "nick"}, "%r is no nickname" % (nick,))
+    for change, code in (({"id": "nope"}, "off"), ({"id": "relay"}, "off"), ({"id": None}, "off"), ({"id": ["lease"]}, "off"),
+                         ({"seed": "00000000"}, "args"), ({"seed": None}, "args"), ({"answer": None}, "args"),
+                         ({"answer": "UUUUUU"}, "args"), ({"answer": [1.5]}, "args"), ({"answer": [True]}, "args")):
+        check(api(sh, "/api/answer", solution(a, "lease", **change), T1) == {"err": code}, "%r is %s" % (change, code))
+    c = ended(sh, asks(sh, client("/api/join", b'{"nick": "Bob", "x": "' + b"x" * 5000 + b'"}', T2)))
+    check(c.closed and c.status is None and len(hello(sh)["players"]) == 1, "a large body is cut off")
+    c = client("/api/join", {"nick": "Bob"}, T2)
+    c.pace = 0
+    t0 = z._ticks_ms()
+    ended(sh, asks(sh, c))
+    check(c.status is None and 4900 < z._ticks_ms() - t0 < 7000, "a body that does not come is given up")
+
+    # Five that do nothing hold every place, and only for a time.
+    idle = [client("/api/join", {"nick": "Bob"}, T2) for _ in range(5)]
+    for c in idle:
+        c.pace = 0
+        asks(sh, c)
+    check(api(sh, "/api/me", token=T1)["nick"] == "Ada", "the next client gets its reply after them")
+    stalled = [asks(sh, client("/page.js")) for _ in range(5)]
+    for c in stalled:
+        c.takes = False
+    check(api(sh, "/api/me", token=T1)["nick"] == "Ada" and not [c for c in stalled if c.whole], "also after five that read nothing")
+    check(N[0].most == 5 and worker().W.web.items == [], "never more than five")
+    done(sh)
+
+
+def case_store():
+    h.case("the store fails during a game")
+    sh = up()
+    begin(sh)
+    a = join(sh, "Ada", T1)
+    f = Failing("award", t.ENOSPC, t.ENODEV)
+    check(api(sh, "/api/answer", solution(a, "lease"), T1) == {"err": "full"} and
+          api(sh, "/api/answer", solution(a, "lease"), T1) == {"err": "store"} and saved(sh) == {}, "no success without the award")
+    f.end()
+    check(api(sh, "/api/answer", solution(a, "lease"), T1)["new"] is True, "and it can be sent again")
+    f, g = Failing("award", t.EIO, late=True), Failing("season", t.EIO)
+    check(api(sh, "/api/answer", solution(a, "cache"), T1) == {"err": "store"}, "an uncertain end is no success")
+    check(api(sh, "/api/answer", solution(a, "cache"), T1) == {"err": "busy"}, "it waits for a new look")
+    run(sh, 7000)
+    f.end()
+    g.end()
+    r = api(sh, "/api/answer", solution(a, "cache"), T1)
+    check(r["ok"] and not r["new"] and r["points"] == 25, "which finds the award")
+    # An award that takes longer than a client should wait.
+    real = t.store().result
+
+    def never(n):
+        raise OSError(11)
+
+    t.store().result = never
+    t0 = z._ticks_ms()
+    check(api(sh, "/api/answer", solution(a, "route"), T1) == {"err": "busy"} and 9900 < z._ticks_ms() - t0 < 12000, "a slow store is busy")
+    t.store().result = real
+    run(sh, 2000)
+    check(api(sh, "/api/answer", solution(a, "route"), T1)["points"] == 45, "and the award was not lost")
+
+    h.case("other scoring rules during a game")
+    other = {"rules": [["lease", 99]], "players": []}
+    b = join(sh, "Bob", T2)
+    f, real = Failing("award", t.EIO), t.cs().season
+    t.cs().season = lambda name: other
+    N[0].fail["off"] = [fake_znet.EBUSY, fake_znet.EBUSY]
+    api(sh, "/api/answer", solution(b, "lease"), T2)
+    run(sh, 6000)
+    check(state(sh) == ("nostore", "other scoring rules") and is_down() and N[0].holder is None, "the game and its network end")
+    t.cs().season = real
+    check(stop(sh) == ALL, "Stop works")
+    done(sh)
+
+
+def case_start_fails():
+    h.case("a start that fails")
+    refused = "the radio refused"
+    for fail, why, code in (
+            ({"claim": [fake_znet.EPERM]}, refused, "radio"), ({"claim": [fake_znet.EBUSY] * 9}, refused, "radio"),
+            ({"hotspot": [fake_znet.ENOTSUP]}, refused, "radio"), ({"hotspot": [fake_znet.EBUSY] * 9}, refused, "radio"),
+            ({"hotspot": ["silent"]}, "the network did not start", "radio"), ({"hotspot": ["never"]}, "the network did not start", "radio"),
+            ({"listen": [fake_znet.EIO] * 9}, "the server did not start", "radio"),
+            ({"page": [t.EIO]}, "cannot read the pages", "store"), ({"page": [None]}, " is missing", "store")):
+        sh = up()
+        net, page = N[0], t.cs().page
+        name = list(fail)[0]
+        if name == "page":
+            if fail["page"][0]:
+                Failing("page", *fail["page"])
+            else:
+                t.cs().page = lambda name: None
+        else:
+            net.fail = dict([(n, list(x)) for n, x in fail.items()])
+        q = send(["admin", ticket(), "start"], 60000)
+        wait(sh, q)
+        check(q[3] == (0, {"err": code}), "%r: %s (%r)" % (fail, code, q[3]))
+        check(state(sh)[0] == "off" and state(sh)[1].endswith(why) and hello(sh)["open"] is False, "and says why (%r)" % (state(sh),))
+        check(net.mode != net.MODE_HOTSPOT and net.holder is None and (net.server is None or net.server.closed), "the radio is down")
+        net.fail = {}
+        t.cs().page = page
+        begin(sh)
+        check(hello(sh)["why"] == "" and http(sh, "/")[0] == 200, "the next start works")
+        check(stop(sh) == ALL, "and stops")
+        done(sh)
+
+    h.case("a start that needs time")
+    sh = up()
+    N[0].fail = {"claim": [fake_znet.EBUSY], "hotspot": [fake_znet.EBUSY, "slow"], "listen": [fake_znet.EIO]}
+    q = send(["admin", ticket(), "start"], 60000)
+    run(sh, 1500)
+    check(q[3] is None and hello(sh)["open"] is False and state(sh) == ("off", "starting the hotspot"), "no admissions before it is up")
+    check(admin(sh, "start") == {"err": "busy"} and admin(sh, "set", "players", 1) == {"err": "busy"}, "the start is under way")
+    wait(sh, q)
+    check(q[3] == (0, {"state": "on"}) and N[0].calls == ["claim", "claim", "hotspot", "hotspot", "listen", "listen"], "it works in the end")
+    done(sh)
+
+    h.case("a radio that does not go down after a failed start")
+    sh = up()
+    N[0].fail = {"listen": [fake_znet.EIO] * 5, "off": ["stuck"] * 12}
+    q = send(["admin", ticket(), "start"], 60000)
+    wait(sh, q)
+    check(q[3] == (0, {"err": "radio"}) and state(sh) == ("off", "the radio did not go down"), "the wearer is told (%r)" % (state(sh),))
+    check(["Radio", False, "did not go down"] in admin(sh, "ready").get("rows", ()), "ready says so")
+    run(sh, 12000)
+    check(is_down() and ["Radio", True, "off"] in admin(sh, "ready").get("rows", ()), "it goes on trying")
+    done(sh)
+
+    h.case("images without a hotspot")
+    for net in (None, fake_znet, fake_znet.Net(watched)):
+        sh = up()
+        N[0] = net
+        if type(net) is fake_znet.Net:
+            net.protected = False  # tufty2350-ctf as it is built by default
+        t.press(sh, t.HOME)
+        z.stop(WK, z.occupant(WK))
+        run(sh, 50)
+        open_app(sh, "CTF Controls", B)
+        open_app(sh, "CTF Controls")
+        run(sh, 100)
+        check(admin(sh, "start") == {"err": "radio"} and state(sh) == ("off", "") and
+              ["Mode", False, "hotspot not in this image"] in admin(sh, "ready").get("rows", ()), "start answers radio")
+        check(admin(sh, "stop") == ALL, "and Stop works")
+        N[0] = None
+        run(sh, 30)
+        t.done()
+
+
+def case_link_loss():
+    h.case("the network goes away")
+    sh = up()
+    begin(sh)
+    net = N[0]
+    a = join(sh, "Ada", T1)
+    c = asks(sh, client("/page.js"))
+    c.takes = False
+    run(sh, 60)
+    net.gone()
+    run(sh, 100)
+    calls = net.calls[:]
+    check(hello(sh)["open"] is False and state(sh) == ("on", "the hotspot went down"), "no admissions (%r)" % (state(sh),))
+    check(["Radio", False, "hotspot went down"] in admin(sh, "ready").get("rows", ()) and admin(sh, "key") == {"err": "radio"} and
+          admin(sh, "open", True) == {"err": "radio"} and ask(sh, "invite")["on"] is False, "and no invitation")
+    check(t.solve(sh, 1, "lease")["ok"] is True, "the player can go on at the badge")
+    run(sh, 20000)
+    check(net.mode == net.MODE_OFF and "hotspot" not in net.calls[len(calls):] and net.calls.count("hotspot") == 1, "nothing starts it again")
+    check(stop(sh) == ALL, "Stop")
+    check(a["nick"] == "Ada", "(the player had joined)")
+    done(sh)
+
+    h.case("another network in its place")
+    sh = up()
+    begin(sh)
+    N[0].epoch += 1
+    run(sh, 2500)
+    check(is_down() and hello(sh)["open"] is False, "a network that is not the one started is taken down")
+    done(sh)
+
+
+def case_stop():
+    h.case("Stop in every state")
+    # Before a game, in each step of a start, in a game with work under way.
+    sh = up()
+    check(stop(sh) == ALL and N[0].calls == [] and N[0].mode == N[0].MODE_STATION, "before a game it leaves the saved network alone")
+    done(sh)
+    for fail in ({"claim": [16] * 9}, {"hotspot": [16] * 9}, {"hotspot": ["never"]}, {"listen": [5] * 9}, {}):
+        sh = up()
+        N[0].fail = fail
+        send(["admin", ticket(), "start"], 60000)
+        run(sh, 300 if fail else 6)
+        check(state(sh)[0] == "off", "%r: the start is under way" % (fail,))
+        check(stop(sh) == ALL and N[0].holder is None, "Stop ends it")
+        run(sh, 3000)
+        check("hotspot" not in N[0].calls or is_down(), "and it stays down")
+        done(sh)
+
+    sh = up()
+    begin(sh)
+    a = join(sh, "Ada", T1)
+    busy = [asks(sh, client("/page.js")) for _ in range(2)]
+    late = client("/api/join", {"nick": "Bob"}, T2)
+    late.pace = 0
+    asks(sh, late)
+    run(sh, 60)
+    asks(sh, client("/api/answer", solution(a, "lease"), T1))
+    sh.loop(2)
+    server = N[0].server
+    check(stop(sh) == ALL and server.closed and not [c for c in busy + [late] if not c.closed], "in a game, with requests under way")
+    done(sh)
+
+    h.case("Stop with a radio that is slow to go down")
+    sh = up()
+    begin(sh)
+    server = N[0].server
+    N[0].fail["off"] = [fake_znet.EBUSY, "stuck"]
+    q = send(["admin", ticket(), "stop"], 20000)
+    run(sh, 500)
+    check(q[3] is None and state(sh)[0] == "stopping" and hello(sh)["open"] is False and hello(sh)["players"] == [] and server.closed,
+          "admissions, sessions and the server end at once")
+    check(ask(sh, "join", "Bob") == {"err": "state"}, "nobody joins")
+    q2 = send(["admin", ticket(), "stop"], 20000)
+    wait(sh, q, q2)
+    check(q[3] == (0, {"err": "busy"}) and q2[3] == (0, ALL) and is_down(), "the last one who asks gets the reply (%r, %r)" % (q[3], q2[3]))
+    run(sh, 30)
+    check(z.occupant(WK) == 0, "then the worker exits")
+    done(sh)
+
+    h.case("Stop with a radio that does not go down")
+    for what in ("stuck", fake_znet.EBUSY):
+        sh = up()
+        begin(sh)
+        N[0].fail["off"] = [what] * 99
+        q = send(["admin", ticket(), "stop"], 20000)
+        wait(sh, q)
+        check(q[3] == (0, {"sessions": True, "listeners": True, "radio": False, "why": "the radio did not go down"}) and not is_down(),
+              "%r is no success (%r)" % (what, q[3]))
+        run(sh, 30)
+        check(z.occupant(WK) == 0, "the worker exits, and the firmware ends the network")
+        done(sh)
+
+
+def case_memory():
+    h.case("memory runs out at the calls of the radio and the server")
+    sh = up()
+    begin(sh)
+    a = join(sh, "Ada", T1)
+    web, net = worker().web, N[0]
+    for name in ("reply", "readinto", "header"):
+        real = getattr(fake_znet.Request, name)
+        left = [2]
+
+        def short(*args, **kw):
+            if left[0]:
+                left[0] -= 1
+                raise MemoryError() if left[0] else OSError()
+            return real(*args, **kw)
+
+        setattr(fake_znet.Request, name, short)
+        check(api(sh, "/api/answer", solution(a, "lease"), T1)["points"] == 10, "%s() is made again" % name)
+        setattr(fake_znet.Request, name, real)
+    real, left = net.info, [3]
+
+    def info():
+        if left[0]:
+            left[0] -= 1
+            raise MemoryError()
+        return real()
+
+    net.info = info
+    q = send(["admin", ticket(), "stop"], 20000)
+    wait(sh, q)
+    check(q[3] == (0, ALL) and is_down() and web is not None, "Stop goes on until it knows")
+    run(sh, 30)
+    done(sh)
+
+
+if __name__ == "__main__":
+    t.play(globals(), "test_web")

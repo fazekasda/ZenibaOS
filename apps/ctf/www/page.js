@@ -2,7 +2,8 @@
 //
 // The phone page of the Model Citizens CTF. docs/ctf-page.md describes it.
 // Text reaches the page only as text nodes, never as HTML. Nothing is
-// requested or stored after the page has loaded.
+// requested or stored after the page has loaded. The badge's own copy also has
+// badge.js, which does both and replaces the start view.
 "use strict";
 
 (function () {
@@ -343,6 +344,8 @@
     return { node: node, heading: heading };
   }
 
+  const badge = window.Badge && window.Badge({ el: el, button: button, rest: rest, NAMES: NAMES, ABOUT: ABOUT });
+
   function roundView(id, seed, practice) {
     let tries = 0;
     const status = el("p", { role: "status" });
@@ -357,10 +360,11 @@
         tries++;
         status.textContent = "Try " + tries + " is not right. Look at the facts again, change your answer and check once more.";
       } else {
-        const result = solved(id, seed, answer, practice);
+        const code = function () { return solved(id, seed, answer, practice); };
+        const result = badge && !practice ? badge.solved(id, seed, answer, code) : code();
         round.locks.forEach(function (node) { node.disabled = true; });
         check.hidden = true;
-        status.textContent = "Right. The code follows.";
+        status.textContent = badge && !practice ? "Right." : "Right. The code follows.";
         status.after(result.node);
         rest();
         result.heading.focus();
@@ -406,7 +410,8 @@
     if (key === shown) return;
     const first = shown === null;
     shown = key;
-    const nodes = match ? roundView(match[1], parseInt(match[2], 16), practice) : startView(location.hash.length > 1);
+    const nodes = match ? roundView(match[1], parseInt(match[2], 16), practice)
+      : (badge ? badge.start : startView)(location.hash.length > 1);
     while (view.firstChild) view.removeChild(view.firstChild);
     view.append.apply(view, nodes);
     document.title = (match ? NAMES[match[1]] + " - " : "") + "Model Citizens CTF";

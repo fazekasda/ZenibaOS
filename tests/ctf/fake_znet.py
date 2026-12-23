@@ -1,0 +1,291 @@
+# SPDX-License-Identifier: Apache-2.0
+"""A stand-in for `znet` as the image tufty2350-ctf has it: the radio binding
+of docs/ctf-radio.md and the HTTP server of docs/ctf-network.md and
+firmware/runtime/znet_http_server.h. It keeps their rules: a switch returns
+before anybody knows whether it worked, info() is the only truth, a reply
+needs the whole body, write() takes nothing before the head is sent and at
+most 1,024 bytes after that, 512 bytes go out in a step, and a request whose
+client has gone raises EBADF.
+
+It runs on MicroPython under the shell (test_web.py) and on CPython behind a
+real server for the browser (badge_site.py). A test is on the other side: it
+makes the clients, sets what fails in `fail` and calls step()."""
+
+EPERM, EIO, EBADF, EBUSY, ENODEV, EADDRINUSE, ENOTSUP = 1, 5, 9, 16, 19, 98, 95
+PLACES = 5
+STEP = 512
+ONE_SHOT = 1024
+BODY = 2048
+
+
+class Record:
+    def __init__(self, source, kind, value, error=0):
+        self.source, self.kind, self.value, self.error = source, kind, value, error
+
+
+class Client:
+    """One connection with one request, as the other side sees it."""
+
+    def __init__(self, method, path, headers, body=b"", pace=None):
+        self.method, self.path, self.headers = method, path, headers
+        self.coming = body  # not yet sent
+        self.pace = pace  # bytes of the body for each step, None for all
+        self.takes = True  # reads what comes
+        self.status = self.kind = None
+        self.data = b""
+        self.length = None
+        self.closed = False  # by the badge
+        self.whole = False  # the reply is complete
+        # The badge's side.
+        self.buffer = b""
+        self.tx = b""
+        self.left = None  # bytes of a reply with a length that write() may still bring
+        self.replied = self.head = False
+        self.server = None
+
+    def leave(self):
+        self.closed = True
+
+
+class Request:
+    def __init__(self, client):
+        self._c = client
+
+    def _live(self, replied=False):
+        c = self._c
+        if c.closed or c.server.closed or c.replied != replied:
+            raise OSError(EBADF)
+        return c
+
+    @property
+    def method(self):
+        return self._live().method
+
+    @property
+    def path(self):
+        return self._live().path.split("?")[0]
+
+    def header(self, name, default=None):
+        for key, value in self._live().headers.items():
+            if key.lower() == name.lower():
+                return value
+        return default
+
+    def readinto(self, buffer):
+        c = self._live()
+        if not c.buffer:
+            return None if c.coming else 0
+        if not len(buffer):
+            return None
+        n = min(len(buffer), len(c.buffer))
+        buffer[:n] = c.buffer[:n]
+        c.buffer = c.buffer[n:]
+        return n
+
+    def reply(self, status, body=b"", content_type=None, length=None, keep_alive=False):
+        c = self._live()
+        if c.coming or c.buffer:
+            raise RuntimeError("request body not complete")
+        if len(body) > (0 if length is not None else ONE_SHOT):
+            raise ValueError("body over one-shot limit")
+        c.replied, c.status, c.kind = True, status, content_type
+        c.length = len(body) if length is None else length
+        c.tx, c.left = bytes(body), length
+
+    def write(self, data):
+        c = self._live(True)
+        if not c.left:
+            raise OSError(EBADF)
+        if len(data) > c.left:
+            raise OSError(22)
+        n = min(len(data), ONE_SHOT - len(c.tx)) if c.head else 0
+        c.tx += bytes(data[:n])
+        c.left -= n
+        return n
+
+    def close(self):
+        c = self._c
+        if c.closed or c.replied and not c.left:
+            raise OSError(EBADF)
+        c.closed = True
+
+
+class Server:
+    def __init__(self, net):
+        self._net = net
+        self.closed = False
+        self.clients = []
+
+    def close(self):
+        self.closed = True
+        for c in self.clients:
+            c.closed = True
+        self.clients = []
+
+
+class Radio:
+    def __init__(self, net):
+        self._net = net
+
+    def _held(self):
+        if self._net.holder is not self:
+            raise OSError(EPERM)
+        return self._net
+
+    def hotspot(self, ssid, key=None, channel=None):
+        net = self._held()
+        net.calls.append("hotspot")
+        what = net.next("hotspot")
+        if type(what) is int:
+            raise OSError(what)
+        if key is None or not 8 <= len(key) <= 63:
+            raise ValueError("key required")
+        net.ssid, net.key, net.channel = ssid, key, channel
+        net.epoch += 1
+        if what == "silent":  # carried out, but the radio failed
+            return net.set(net.MODE_OFF, net.PHASE_DOWN, 8)
+        net.pending = 3 if what == "slow" else 0
+        net.set(net.MODE_HOTSPOT, net.PHASE_STARTING if net.pending or what == "never" else net.PHASE_UP)
+
+    def off(self):
+        net = self._held()
+        net.calls.append("off")
+        what = net.next("off")
+        if type(what) is int:
+            raise OSError(what)
+        if what != "stuck":
+            net.gone()
+
+    def release(self):
+        net = self._held()
+        net.calls.append("release")
+        net.gone()
+        net.holder = None
+
+
+class Net:
+    """The module. `watched(callback)` returns the handle and a function that
+    calls the callback soon."""
+
+    MODE_OFF, MODE_STATION, MODE_HOTSPOT = 0, 1, 2
+    PHASE_DOWN, PHASE_STARTING, PHASE_UP = 0, 1, 2
+    LINK_UP, REQUEST, CLOSED = 0, 3, 4
+
+    def __init__(self, watched):
+        self._watched = watched
+        self.fail = {}  # {call: [an errno or a word for each of the next calls]}
+        self.calls = []
+        self.protected = True
+        self.holder = self.server = None
+        self.mode, self.phase, self.cause, self.epoch = self.MODE_STATION, self.PHASE_UP, 0, 7
+        self.ssid = self.key = self.channel = None
+        self.pending = 0
+        self.records = []
+        self.signal = None
+        self.waiting = []  # clients without a place
+        self.watches = 0
+        self.most = 0  # requests at once
+
+    def next(self, call):
+        todo = self.fail.get(call)
+        return todo.pop(0) if todo else None
+
+    def set(self, mode, phase, cause=0):
+        self.mode, self.phase, self.cause = mode, phase, cause
+        self.post(Record(0, 1, (mode, phase, cause, self.epoch, 0)))
+
+    def post(self, record):
+        self.records.append(record)
+        if self.signal:
+            self.signal()
+
+    def gone(self):
+        """The network ends. The Server object stays open and serves nobody."""
+        if self.server:
+            for c in self.server.clients:
+                c.closed = True
+            self.server.clients = []
+        self.server = None
+        self.set(self.MODE_OFF, self.PHASE_DOWN)
+
+    # ---- the module's calls ----
+
+    def capabilities(self):
+        what = self.next("capabilities")
+        if what:
+            raise OSError(what)
+        return {"hotspot_protected": self.protected, "max_clients": 4}
+
+    def info(self):
+        if self.pending:
+            self.pending -= 1
+            if not self.pending:
+                self.phase = self.PHASE_UP
+        return {"mode": self.mode, "phase": self.phase, "cause": self.cause, "epoch": self.epoch}
+
+    def watch(self, callback):
+        self.watches += 1
+        assert self.watches == 1, "an instance has one watch"
+        handle, self.signal = self._watched(callback)
+        return handle
+
+    def events(self, handle, limit=8):
+        out, self.records = self.records[:limit], self.records[limit:]
+        if self.records:
+            self.signal()
+        return [r for r in out if r.kind != self.REQUEST or not r.value._c.closed]
+
+    def claim_radio(self, takeover=False):
+        self.calls.append("claim")
+        what = self.next("claim")
+        if what:
+            raise OSError(what)
+        if self.holder is None:
+            self.holder = Radio(self)
+        return self.holder
+
+    def http_listen(self, port=8080, clients=4):
+        self.calls.append("listen")
+        what = self.next("listen")
+        if what:
+            raise OSError(what)
+        if self.mode != self.MODE_HOTSPOT or self.phase != self.PHASE_UP:
+            raise OSError(EIO)
+        assert port == 80 and self.server is None, port
+        self.server = Server(self)
+        return self.server
+
+    # ---- the other side ----
+
+    def connect(self, client):
+        """False if nobody listens. A client without a place waits for one."""
+        if self.server is None or self.server.closed:
+            return False
+        self.waiting.append(client)
+        return True
+
+    def step(self):
+        """One step of core 0."""
+        s = self.server
+        if s is None or s.closed:
+            self.waiting = []
+            return
+        s.clients = [c for c in s.clients if not c.closed]
+        while self.waiting and len(s.clients) < PLACES:
+            c = self.waiting.pop(0)
+            c.server = s
+            s.clients.append(c)
+            self.most = max(self.most, len(s.clients))
+            self.post(Record(s, self.REQUEST, Request(c)))
+        for c in s.clients:
+            if c.coming and len(c.buffer) < BODY:
+                n = len(c.coming) if c.pace is None else c.pace
+                n = min(n, BODY - len(c.buffer))
+                c.buffer, c.coming = c.buffer + c.coming[:n], c.coming[n:]
+                self.signal()
+            if c.replied and c.takes:
+                c.head = True
+                c.data += c.tx[:STEP]
+                c.tx = c.tx[STEP:]
+                if not c.tx and not c.left:
+                    c.closed = c.whole = True

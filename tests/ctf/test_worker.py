@@ -28,7 +28,8 @@ def _read(path):
 
 
 # Read and imported now, while the host root is still mounted.
-FILES = dict([("apps/ctf/" + n, _read(APP + n)) for n in ("app.json", "game.py", "rounds.py", "settings.py", "worker.py")])
+FILES = dict([("apps/ctf/" + n, _read(APP + n)) for n in ("app.json", "game.py", "rounds.py", "settings.py", "web.py", "worker.py")])
+VOLUME = dict([("apps/ctf/www/" + n, _read(APP + "www/" + n)) for n in os.listdir(APP + "www")])  # for test_web.py
 sys.path.insert(0, APP[:-1])
 import rounds  # noqa: E402
 import settings as schema  # noqa: E402
@@ -94,6 +95,7 @@ def document(**changes):
 
 APPS = dict(k.BASE)
 APPS.update(FILES)
+APPS.update(VOLUME)
 APPS.update({"apps/ctf/main.py": CLIENT, "apps/citizen/main.py": CLIENT, "apps/citizen/app.json": b'{"name": "Citizen"}',
              JSON: document()})
 
@@ -1381,14 +1383,20 @@ def case_random():
     done()
 
 
-only = sys.argv[4:]
-for name in sorted([n for n in globals() if n.startswith("case_")], key=lambda n: (n != "case_game", n)):
-    if not only or name[5:] in only:
-        try:
-            globals()[name]()
-        except Exception as e:  # noqa: BLE001 - an answer without the key, say
-            sys.print_exception(e)
-            check(False, "%s was cut short: %r" % (name, e))
-            del looks[:]
-            h.down()
-h.finish("test_worker")
+def play(cases, name):
+    """Runs the functions called case_, the game first."""
+    only = sys.argv[4:]
+    for case in sorted([n for n in cases if n.startswith("case_")], key=lambda n: (n != "case_game", n)):
+        if not only or case[5:] in only:
+            try:
+                cases[case]()
+            except Exception as e:  # noqa: BLE001 - an answer without the key, say
+                sys.print_exception(e)
+                check(False, "%s was cut short: %r" % (case, e))
+                del looks[:]
+                h.down()
+    h.finish(name)
+
+
+if __name__ == "__main__":  # test_web.py uses the helpers
+    play(globals(), "test_worker")
