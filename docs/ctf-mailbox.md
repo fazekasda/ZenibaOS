@@ -44,7 +44,7 @@ The foreground of the package folder `citizen` gets one object as `zeniba_mailbo
 | `EIO` | A record is damaged or a write failed. Read again. |
 | `MemoryError` | Memory ran out before anything was written. Call again. |
 
-The store accepts every character except control characters, so a note can contain U+2028 or marks that change the writing direction. Citizen cannot import `zeniba_ui`, because an app sees no frozen module. So Citizen (CTF10) splits a note at its line feeds and replaces every character outside 0x20 to 0x7E before it draws one.
+The store accepts every character except control characters, so a note can contain U+2028 or marks that change the writing direction. Citizen cannot import `zeniba_ui`, because an app sees no frozen module. So Citizen's [inbox](ctf-citizen.md#the-inbox) splits a note at its line feeds and replaces every character outside 0x20 to 0x7E before it draws one.
 
 `EV_MAIL` (`0x4231`) carries 0 and not the count. It is posted only while Citizen runs. If it was held or its queue was full, the notice comes later. If the count cannot be read the notice comes too, once, and `unread()` then raises the reason. Citizen should call `watch()` again only with a count that it has read.
 

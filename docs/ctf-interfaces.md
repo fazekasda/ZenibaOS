@@ -291,6 +291,8 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF22 | CTF12, CTF14, CTF19 | Automated hotspot bench test, `tools/hwbench/ctfbench.py`, [ctf-bench.md](ctf-bench.md) | Host tests with fakes cover the backup, the refusals, the game over HTTP and the restore of the laptop's Wi-Fi. A run refuses a badge, image or backup that does not match. Badge: the bench run. |
 | CTF23 | CTF06, CTF14, CTF19 | The message form on the badge's page and `POST /api/message` | Host tests cover a visitor while both places are taken, paused and full, a failing store, a repeat after a lost reply, the largest body, five at once with an award between them, and script-like text, which stays text. Badge: phones, after CTF12 and CTF13 and their gates. |
 
+CTF10 is done on the host: [the inbox](ctf-citizen.md#the-inbox). It has not run on a badge. On the same hand count as below, its `unlock()` and `delete()` leave 2,928 bytes of core 0's stack free with the hotspot up and 1,360 with a saved network.
+
 CTF19 lands before CTF21, which its row lists as needed. CTF21 stays open. This is acceptable for an experimental image that has not run on a badge, for two reasons:
 
 - The badge is used with no saved network ([Install and play](ctf-install.md#back-up)). Nothing joins a station, and there is no network to forget, which is the call that overflows.

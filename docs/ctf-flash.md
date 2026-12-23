@@ -202,27 +202,36 @@ on the private volume. From `os.rename` down it takes 2,576 bytes: through the V
 `lfs2_dir_compact`), a program with its read back (`lfs2_bd_prog`, `lfs2_bd_cmp`)
 and the block device. A rename on the public FAT takes 2,296.
 
-The two deepest ways to that rename:
+The deepest ways to that rename:
 
 - Set PIN in Settings: 15 Python frames, from `main.py` to the mailbox's `_put`.
 - An award: 12 Python frames, through the store's `step` hook.
+- `unlock()` and `delete()` in [Citizen's inbox](ctf-citizen.md#the-inbox): 12 Python
+  frames, from `main.py` to the mailbox's `_put`. `mark()` takes 11. Citizen's
+  `main.py` makes each of these calls from its timer callback.
 
-| Part, in bytes | Set PIN | Award |
-| --- | --- | --- |
-| Port startup | 216 | 216 |
-| Python frames, 184 to 248 each | 3,056 | 2,504 |
-| A closure call and the `fn(*args)` calls | 240 | 328 |
-| The rename | 2,576 | 2,576 |
-| One other interrupt, with what the processor saves | 396 | 396 |
-| PendSV on the station, with what the processor saves | 4,636 | 4,636 |
-| **Sum on the station** | 11,120 | 10,656 |
-| Free of 12,288 on the station | 1,168 | 1,632 |
-| Sum with the hotspot up, where PendSV takes 3,068 | 9,552 | 9,088 |
-| Free of 12,288 with the hotspot up | 2,736 | 3,200 |
+| Part, in bytes | Set PIN | Award | Citizen |
+| --- | --- | --- | --- |
+| Port startup | 216 | 216 | 216 |
+| Python frames, 184 to 248 each | 3,056 | 2,504 | 2,504 |
+| Closure, method and `fn(*args)` calls, and for Citizen the C under its callback | 240 | 328 | 600 |
+| The rename | 2,576 | 2,576 | 2,576 |
+| One other interrupt, with what the processor saves | 396 | 396 | 396 |
+| PendSV on the station, with what the processor saves | 4,636 | 4,636 | 4,636 |
+| **Sum on the station** | 11,120 | 10,656 | 10,928 |
+| Free of 12,288 on the station | 1,168 | 1,632 | 1,360 |
+| Sum with the hotspot up, where PendSV takes 3,068 | 9,552 | 9,088 | 9,360 |
+| Free of 12,288 with the hotspot up | 2,736 | 3,200 | 2,928 |
 
-The audit of the access point asks for 3,072 free bytes. Set PIN and an award on the
-station, and Set PIN with the hotspot up, leave less. Only an award with the hotspot up
-leaves more, by 128 bytes. V1 writes its settings with the same rename.
+The audit of the access point asks for 3,072 free bytes. Only an award with the hotspot
+up leaves more, by 128 bytes. V1 writes its settings with the same rename.
+
+Citizen's 12 frames are taken at the award's figure for 12 frames, not one by one.
+At 248 bytes each they would take 472 bytes more. One branch of `delete()`, which
+removes a file left from an earlier write, is 13 frames deep and only opens a file.
+Citizen's `list()`, `read()` and `unread()` are up to about 19 frames deep, write
+nothing and are not summed. The [inbox test](../tests/citizen/test_inbox.py) checks the
+number of frames down to the write, not the bytes.
 
 This is a hand count from the disassembly and the compiled Python of this image. No
 check repeats it. It leaves out a garbage collection inside the call, its finalisers,
@@ -236,7 +245,8 @@ None of these has run:
 
 - Boot, launcher, Clock and Minutely with this image, and the stack watermarks of
   both cores.
-- The stack watermark after a settings save, an award and a PIN change.
+- The stack watermark after a settings save, an award, a PIN change, and an unlock
+  and a delete in Citizen.
 - Join, save, forget one and forget all networks in Settings, then the core 0
   watermark, `stack_peak`. 12,288 means the end was reached. Less proves nothing.
 - Worker start times against `WORKER_START_MS`.

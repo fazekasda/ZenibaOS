@@ -17,6 +17,7 @@ pkgs.stdenvNoCC.mkDerivation {
       ../../apps/citizen/cqr.py
       ../../apps/citizen/ctf.py
       ../../apps/citizen/escape.py
+      ../../apps/citizen/inbox.py
       ../../apps/citizen/jersey10.bin
       ../../apps/citizen/main.py
       ../../apps/citizen/OFL.txt
