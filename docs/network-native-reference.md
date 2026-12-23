@@ -31,13 +31,13 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
 | Image | Build | UF2 sha256 | Status |
 | --- | --- | --- | --- |
 | V1 candidate (rollback) | `nix build .#tufty2350-v1-candidate` | `254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8` | Default V1 image. Keeps 410,620 bytes free. |
-| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `9e584969c59aee843671d2cf500809dcb7dde0f5f8017eeb2e383bbda3466163` | Experimental native service image (N45). Hardware gate H01 open. Keeps 374,632 bytes free, 46,952 above the 320 KiB reserve. |
+| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `f3e592fa50fcd45313677ee82ad906ebfb5a6bb35047567ceee59c95c860fa1e` | Experimental native service image (N45). Hardware gate H01 open. Keeps 362,684 bytes free, 35,004 above the 320 KiB reserve. |
 | Station proof of concept (`tufty2350-netnative` at commit `a7f2639`) | `nix build .#tufty2350-netnative` in a checkout of that commit | `cd5d47c3e2d81605049fc6c4c1d2f723be6670e3cbe85ad213430454f018536b` | Experimental native service image (N45), without the later changes on `main`. Its rollback image is the V1 candidate of the same commit, `4b10b217`. Not run on a badge ([report](evidence/station-rc1-h01-report.md)). Keeps 336,932 bytes free, 9,252 above the 320 KiB reserve. |
-| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `54c1546e03968a62e7b219d9d53773f0cc8abf8e6b3573ba373edaeaf0e83e12` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 222,792 bytes free, 104,888 bytes short of the reserve. |
+| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `0fefb1fc70b0bbfb15d038a1e0a33b61f1bdfece388f721493371fb6ecb4864e` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 237,304 bytes free, 90,376 bytes short of the reserve. |
 
 The native and full digests above and their memory figures below were measured
-with the launcher icon grid of GH03 and without the bench modules (K02,
-23 December 2026). The V1 digest and V1 figures are those of GH01. The current V1
+with the launcher icon grid of GH03, without the bench modules (K02) and with
+the stack of core 0 of K03 (23 December 2026). The V1 digest and V1 figures are those of GH01. The current V1
 digest is in [v1-qualification.md](v1-qualification.md).
 
 The netnative candidate image does not contain the HTTP server, WebSocket, mDNS, portal or
@@ -273,25 +273,25 @@ map and the layout tool. They are static. They are not runtime measurements.
 
 | Figure | Candidate | Full | V1 candidate |
 | --- | --- | --- | --- |
-| Firmware partition use (of 2,097,152) | 1,722,520 | 1,874,360 | 1,686,532 |
-| Firmware free | 374,632 | 222,792 | 410,620 |
-| Free against the 320 KiB native reserve (327,680) | +46,952 | -104,888 | n/a (V1 floor 384 KiB) |
-| Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 290,752 | 419,756 | 232,744 |
-| SRAM GC heap (linker symbols) | 221,244 | 92,240 | 279,252 |
+| Firmware partition use (of 2,097,152) | 1,734,468 | 1,859,848 | 1,686,532 |
+| Firmware free | 362,684 | 237,304 | 410,620 |
+| Free against the 320 KiB native reserve (327,680) | +35,004 | -90,376 | n/a (V1 floor 384 KiB) |
+| Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 293,552 | 422,596 | 232,744 |
+| SRAM GC heap (linker symbols) | 204,108 | 75,064 | 279,252 |
 | lwIP static total (pools, heap) | 27,595 | not in the full report (pool and heap checks pass) | 27,595 |
 | lwIP heap `ram_heap` | 8,019 (`MEM_SIZE` 8000) | 8,019 | 8,019 |
 | WebSocket static SRAM | not linked | 35,370 | not linked |
-| HTTP server static SRAM | not linked | 45,368 | not linked |
+| HTTP server static SRAM | not linked | 45,408 | not linked |
 | Discovery static SRAM (publish, browse, binding) | not linked | 46,324 | not linked |
 | Frozen Python modules | 70 | 70 | 83 |
-| TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 92,240) | 40,960 |
+| TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 75,064) | 40,960 |
 
-Full against the candidate: firmware use +151,840, static SRAM +129,004, GC heap
--129,004, frozen modules unchanged.
+Full against the candidate: firmware use +125,380, static SRAM +129,044, GC heap
+-129,044, frozen modules unchanged.
 
 The full image's pins in `experiment/netnative/audit.py` are `FULL_PINS`:
-`firmware_use` 1874360, `free` 222792, `static_sram` 419756, `gc_heap` 92240,
-`ws_static` 35370, `http_static` 45368 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 104,888 bytes, and the audit pins
+`firmware_use` 1859848, `free` 237304, `static_sram` 422596, `gc_heap` 75064,
+`ws_static` 35370, `http_static` 45408 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 90,376 bytes, and the audit pins
 that verdict as `below` (`FULL_RESERVE_VERDICT`). On this change,
 `nix build .#checks.x86_64-linux.tufty2350-netnative-full` reran the N81 audit, and every pinned value above matched its measurement.
 

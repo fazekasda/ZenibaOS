@@ -1344,13 +1344,17 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # Remeasured for the launcher icon grid (GH03: the bounce and the icon cache
 # added 920 bytes after its pins were taken) and for K02, which removed the
 # four bench modules: firmware use -44,792 bytes.
+# Remeasured for K03 (the stack of core 0): firmware use -14,512 bytes, since the
+# HTTP session table of 22,264 bytes is now in .bss and no longer loads from
+# flash; static SRAM +2,840 bytes (Wi-Fi records and HTTP peers out of the stack
+# frames); GC heap -17,176 bytes (those and 14,336 bytes more stack).
 FULL_PINS = {
-    "firmware_use": 1874360,
-    "free": 222792,
-    "static_sram": 419756,
-    "gc_heap": 92240,
+    "firmware_use": 1859848,
+    "free": 237304,
+    "static_sram": 422596,
+    "gc_heap": 75064,
     "ws_static": 35370,
-    "http_static": 45368,
+    "http_static": 45408,
     "discovery_static": 46324,
 }
 # No per-feature static SRAM verdict is drawn here. The 16 KiB figure in
