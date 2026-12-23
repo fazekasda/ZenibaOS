@@ -1,6 +1,6 @@
 # The Model Citizens badge app
 
-`apps/citizen` is a foreground app for the 40C3 badge: a name card, up to six contacts as QR codes, three games, the player's side of a [CTF](ctf-citizen.md) and a break screen. The [proposal](40c3-badge.md) describes the design. This page covers installing it, the settings file and what the buttons do.
+`apps/citizen` is a foreground app for the 40C3 badge: a name card, up to six contacts as QR codes, three games, the players' view of a [CTF](ctf-citizen.md) and a break screen. The [proposal](40c3-badge.md) describes the design. This page covers installing it, the settings file and what the buttons do.
 
 No badge has run this app. [What still needs a badge](#what-still-needs-a-badge) lists the open checks.
 

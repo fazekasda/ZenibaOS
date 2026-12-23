@@ -6,9 +6,8 @@ player or to privacy and must make the fixture fail for that reason."""
 MAIN = "apps/citizen/main.py"
 CTF = "apps/citizen/ctf.py"
 MUTANTS = (
-    ("the address has the nickname",
-     [("            self.link = self.url\n", "            self.link = self.url + \".\" + self.nick\n")],
-     "the round's code: the code holds", CTF),
+    ("a hotspot game offers its players on the badge",
+     [("            if r[\"mode\"] == \"hotspot\":\n", "            if r[\"mode\"] is None:\n")], "only two entries", CTF),
     ("a name is taken without the notice",
      [("        elif action == NEW:\n            self.show(NOTICE)\n", "        elif action == NEW:\n            self.names()\n")],
      "before a name is taken", CTF),

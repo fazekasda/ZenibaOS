@@ -8,7 +8,9 @@
 #   micropython -X heapsize=96M test_ctf.py <src> <fakes> <volumes test dir>
 #
 # The buttons go through the shell. Only a program in the place of CTF Controls
-# starts the game, because only that package gets a ticket. What a screen says
+# starts the game, because only that package gets a ticket. The worker has no
+# hotspot yet, so a small service in its place follows the contract for that
+# mode (docs/ctf-interfaces.md). What a screen says
 # comes from the frames that were presented. Every one of them must fit the
 # panel, and the app may have one timer and one request at a time, may send
 # only what a player may ask, and may only send it to the worker's token.
@@ -54,6 +56,7 @@ EIO, ENOSPC, EBUSY = 5, 28, 16
 NAME = "PIXEL"
 WHITE, DARK = 0xFFFF, 0x0080
 SITE = "https://ctf.example.org/play/"
+BADGE = "http://192.168.4.1/"
 FLAGS = {"lease": "CTF{four_messages_one_xid}", "cache": "CTF{cached_until_the_ttl}", "route": "CTF{longest_prefix_wins}"}
 POINTS = {"lease": 10, "cache": 15, "route": 20}
 
@@ -77,6 +80,53 @@ def pump(ctx, handle):
 
 def start(ctx):
     z.after(20, pump, 20)
+
+
+def on_event(ctx, kind, arg):
+    pass
+"""
+# In the place of the worker: a hotspot game, as far as Citizen may ask.
+HOTSPOT = b"""import zeniba_ipc as ipc
+
+
+class Service:
+    def __init__(self):
+        self.state, self.why, self.open, self.rev = "on", "", True, 1
+        self.qr, self.line = "http://192.168.4.1/", "192.168.4.1"
+        self.players = [[1, "Ada", 45], [2, "Bob", 10]]
+        self.rows = [[1, "Ada", 45], [2, "Bob", 10], [2, "cyd", 10], [4, "Dee", 5], [4, "Eve", 5], [4, "Flo", 5]]
+        self.other = []
+
+    def answer(self, rid, a):
+        if a == ["hello"]:
+            on = self.state == "on"
+            return {"v": 1, "state": self.state, "why": self.why, "mode": "hotspot", "season": "hamburg-1",
+                    "open": on and self.open, "rev": self.rev, "players": self.players if on else []}
+        if a == ["invite"]:
+            if self.state != "on":
+                return {"on": False, "qr": "", "line": "no game is running"}
+            if not self.open:
+                return {"on": False, "qr": "", "line": "no new players now"}
+            return {"on": True, "qr": self.qr, "line": self.line}
+        if self.state != "on":
+            return {"err": "state"}
+        if a[0] == "board":
+            return {"n": len(self.rows), "rows": self.rows[a[1]:a[1] + 5]}
+        self.other.append(a)
+        return {"err": "args"}
+
+
+W = Service()
+
+
+def on_request(ctx, rid, value):
+    out = W.answer(rid, value)
+    if out is not None:
+        ipc.reply(rid, out)
+
+
+def start(ctx):
+    ipc.register("ctf", on_request)
 
 
 def on_event(ctx, kind, arg):
@@ -146,7 +196,7 @@ z._detail = detail
 
 asked = []  # operations sent by the app
 faults = []  # rules it broke
-allowed = ("hello", "board", "join", "list", "round", "cards", "picks", "code", "pick", "text", "invite")
+allowed = ("hello", "board", "join", "list", "round", "cards", "picks", "pick", "text", "invite")
 _request, _spawn, _stop = ipc.request, z.spawn_worker, z.stop
 
 
@@ -161,7 +211,7 @@ def request(service, value, callback, timeout_ms=2000):
             faults.append("a request to %r" % (service,))
         if value[0] not in allowed:
             faults.append("the request %r" % (value,))
-        if value[0] in ("code", "pick") and timeout_ms < 10000:
+        if value[0] == "pick" and timeout_ms < 10000:
             faults.append("an answer with a timeout of %d" % timeout_ms)
         if len(ipc._records((FG, z.occupant(FG)))) > 0:
             faults.append("two requests at a time")
@@ -270,13 +320,11 @@ class Panel:
     def keep(self, view, ops, texts, code):
         s = view.screen
         kind = "code" if code else "waiting" if s == 0 or view.slow else "%02d" % s
-        if kind == "04":  # the keyboard's sheets
+        if kind == "01":  # the menu, with two rows in a hotspot game
+            kind += " %d" % len(view.rows)
+        elif kind == "04":  # the keyboard's sheets
             kind += " %d" % view.sheet
-        elif kind == "06":  # a round with and without a phone
-            kind += " phone" if view.url else ""
-        elif kind == "10":  # the last look at an answer
-            kind += " code" if view.typed else ""
-        elif kind == "14":
+        elif kind == "13":
             kind += " " + view.title
         size = sum([len(op[3]) for op in texts])
         if size > self.kinds.get(kind, (0,))[0]:
@@ -409,6 +457,11 @@ def boot(json=document(), start=True, citizen=True, names=(), wk="ctf", **files)
     return sh
 
 
+def hotspot():
+    """Citizen in front of a hotspot game."""
+    return boot(start=False, **{"apps__ctf__worker.py": HOTSPOT})
+
+
 def enter(sh):
     """From the name to the CTF."""
     tap(sh, B, DOWN, DOWN, DOWN, B)
@@ -512,9 +565,6 @@ def answer_of(sid, id):
     return rounds.solve(id, rounds.make(id, n))
 
 
-BUTTONS = {"U": UP, "D": DOWN, "A": A, "B": B}
-
-
 def take(sh, answer):
     """Chooses the numbers in the compact view, up to the last look."""
     for n, want in enumerate(answer):
@@ -528,7 +578,7 @@ def take(sh, answer):
 
 
 def solve_here(sh, sid, id):
-    choose(sh, id.upper(), "ANSWER HERE")
+    choose(sh, id.upper(), "ANSWER")
     take(sh, answer_of(sid, id))
     tap(sh, B)
     k.run(sh, 100)
@@ -581,8 +631,8 @@ def case_play():
             choose(sh, names[sid])
             see("whose turn it is", names[sid], "%d P" % total[sid])
             choose(sh, id.upper())
-            see("the round", names[sid], "READ THE CARDS", "ANSWER HERE", "HINT")
-            check(not sees("PHONE") and not sees("LESSON"), "no phone and no lesson yet (%r)" % words())
+            see("the round", names[sid], "READ THE CARDS", "ANSWER", "HINT")
+            check(not sees("LESSON"), "no lesson yet (%r)" % words())
             pages = rounds.cards(id, seed(sid, id))
             choose(sh, "READ THE CARDS")
             for n, lines in enumerate(pages):
@@ -638,18 +688,24 @@ def case_play():
     done(sh)
 
 
+def until(there, step):
+    """A defect must fail here and not go round for ever."""
+    for _ in range(12):
+        if there():
+            return
+        step()
+    raise RuntimeError("no way to the key")
+
+
 def write(sh, text, send=True):
     """Types a nickname on the keyboard."""
     v = app().view
     sheets = z.modules(FG)["ctf"].SHEETS
     for ch in text:
-        while ch not in sheets[v.sheet]:
-            key(sh, 0)
-        i = sheets[v.sheet].index(ch)
-        while v.row != i // 10:
-            tap(sh, DOWN)
-        while v.col != i % 10:
-            tap(sh, A)
+        until(lambda: ch in sheets[v.sheet], lambda: key(sh, 0))
+        i = sheets[v.sheet].find(ch)
+        until(lambda: v.row == i // 10, lambda: tap(sh, DOWN))
+        until(lambda: v.col == i % 10, lambda: tap(sh, A))
         tap(sh, B)
     see("the name so far", text[:16])
     if send:
@@ -659,10 +715,8 @@ def write(sh, text, send=True):
 def key(sh, n):
     """Presses the sheet key, delete or done."""
     v = app().view
-    while v.row != 4:
-        tap(sh, UP)
-    while v.key() != n:
-        tap(sh, A)
+    until(lambda: v.row == 4, lambda: tap(sh, UP))
+    until(lambda: v.key() == n, lambda: tap(sh, A))
     tap(sh, B)
 
 
@@ -759,60 +813,13 @@ def direct_end(sid):
     check(worker().end(sid) == {"ok": True}, "session %d ends" % sid)
 
 
-def type_code(sh, code):
-    for ch in code:
-        tap(sh, BUTTONS[ch])
-
-
-def case_phone():
-    h.case("phone mode")
-    sh = boot(document(mode="phone"), names=("Ada", "Bob"))
+def case_texts():
+    h.case("a session that Controls ends")
+    sh = boot(names=("Ada", "Bob"))
     enter(sh)
-    total = 0
-    for id in PHONE:
-        for sid, nick in ((1, "Ada"), (2, "Bob")):
-            choose(sh, nick)
-            choose(sh, id.upper())
-            see("the round", "SOLVE IT ON A PHONE", "ENTER THE PHONE'S CODE", "READ THE CARDS", "ANSWER HERE", nick)
-            choose(sh, "SOLVE IT ON A PHONE")
-            address = "%s#%s.%08x" % (SITE, id, seed(sid, id))
-            shows_code("the round's code", address)
-            see("beside it", id.upper(), nick, "B CODE", "A BACK", "C HIDE")
-            check("ada" not in address.lower() and "bob" not in address.lower(), "no nickname in the address")
-            tap(sh, UP)
-            line = address.split("://")[1]
-            check("".join(words()).find(line[:26]) >= 0 and line[26:] in words(), "the address as text (%r)" % words())
-            tap(sh, DOWN)
-            shows_code("and back", address)
-            count = PANEL.count
-            wait(sh, 12000)
-            check(PANEL.count == count and asked[-1] == ["round", sid, id], "it looks for changes without drawing")
-            # What a phone works out from the address alone.
-            where, n = address.split("#")[1].split(".")
-            code = rounds.code(where, int(n, 16), rounds.solve(where, rounds.make(where, int(n, 16))))
-            tap(sh, B)
-            see("the buttons", "THE CODE FROM THE PHONE", "U IS UP", nick)
-            type_code(sh, code)
-            see("the last look", "B SEND", "A CHANGE", *list(code))
-            tap(sh, A)
-            check(not sees("B SEND") and sees("IN ORDER"), "A starts again")
-            type_code(sh, code)
-            tap(sh, B)
-            k.run(sh, 100)
-            if sid == 1:
-                total += POINTS[id]
-            see("solved", "SOLVED", FLAGS[id], "%d POINTS" % total, nick)
-            check(asked[-1] == ["code", sid, id, code], "with the player's own session (%r)" % (asked[-1],))
-            tap(sh, A, A)
-    # The compact view is there, too, and a code can be left.
-    choose(sh, "Ada", "ROUTE", "ANSWER HERE")
+    choose(sh, "Ada", "ROUTE", "ANSWER")
     tap(sh, A)
-    see("A leaves the first question", "ANSWER HERE", "LESSON")
-    choose(sh, "ENTER THE PHONE'S CODE")
-    type_code(sh, "UUDDAB")
-    tap(sh, UP)
-    see("UP leaves the code", "ENTER THE PHONE'S CODE")
-    # The other player's code.
+    see("A leaves the first question", "ANSWER", "HINT")
     direct_end(1)
     tap(sh, A)
     see("an ended session", "SESSION ENDED")
@@ -822,10 +829,8 @@ def case_phone():
     done(sh)
 
     h.case("the longest texts")
-    site = "https://" + "a" * 50 + ".example.org/"
-    site += "b" * (79 - len(site)) + "/"
     long = ("W" * 16, "X" * 16)
-    sh = boot(document(mode="phone", season="s" * 24, site=site, challenges=[{"id": i, "points": 100} for i in schema.CHALLENGES]),
+    sh = boot(document(season="s" * 24, challenges=[{"id": i, "points": 100} for i in schema.CHALLENGES]),
               names=long)
     g = worker().game
     g.reload({"rules": None, "players": [["%016d" % i, ["lease"]] for i in range(62)]})
@@ -834,11 +839,6 @@ def case_phone():
             g.committed(long[sid - 1], id)
     enter(sh)
     on_menu("the menu", "600 P", *long)
-    choose(sh, "INVITATION")
-    shows_code("the longest site", site)
-    tap(sh, UP)
-    see("its text", "scan the code")
-    tap(sh, A)
     choose(sh, "LEADERBOARD")
     see("the board", "SCORES 1/13", "600", *long)
     tap(sh, UP)
@@ -847,14 +847,12 @@ def case_phone():
     choose(sh, long[0])
     see("six rounds", "600 P", "100 DONE", "ZONES")
     for id in PHONE:
-        choose(sh, id.upper(), "SOLVE IT ON A PHONE")
-        shows_code("the longest address", "%s#%s.%08x" % (site, id, seed(1, id)))
-        tap(sh, UP, A)
+        choose(sh, id.upper())
         for n in range(3):
             choose(sh, "READ THE CARDS")
             tap(sh, *[DOWN] * n)
             tap(sh, A)
-        choose(sh, "ANSWER HERE")
+        choose(sh, "ANSWER")
         take(sh, answer_of(1, id))
         tap(sh, UP)
         for text in ("HINT", "LESSON"):
@@ -871,7 +869,6 @@ def case_phone():
     Say("picks", *[{"n": 4, "prompt": "P" * 26 + " " + "Q" * 25, "labels": ["L" * 26] * 8}] * 3)
     tap(sh, B, B, B, B)
     see("and its answers", "L" * 26, "B SEND")
-    Say("code", {"ok": True, "new": False, "points": 600, "flag": "CTF{" + "f" * 21 + "}"})
     Say("pick", {"ok": True, "new": False, "points": 600, "flag": "CTF{" + "f" * 21 + "}"})
     tap(sh, B)
     see("the longest flag", "SOLVED BEFORE", "CTF{" + "f" * 21 + "}", "600 POINTS")
@@ -885,7 +882,7 @@ def case_wrong():
     h.case("wrong answers")
     sh = boot(names=("Ada", "Bob"))
     enter(sh)
-    choose(sh, "Ada", "LEASE", "ANSWER HERE")
+    choose(sh, "Ada", "LEASE", "ANSWER")
     take(sh, [0, 1])
     see("the third card", "LEASE 3/4")
     tap(sh, A)
@@ -899,8 +896,8 @@ def case_wrong():
     check(chosen()[:2] == "4 ", "which is still marked")
     tap(sh, B)
     tap(sh, DOWN)
-    see("DOWN leaves it", "ANSWER HERE")
-    choose(sh, "ANSWER HERE")
+    see("DOWN leaves it", "ANSWER")
+    choose(sh, "ANSWER")
     for n in range(3):
         take(sh, [0, 0, 0, 0])
         tap(sh, B)
@@ -932,7 +929,7 @@ def case_wrong():
     solve_here(sh, 2, "lease")
     see("the other player", "SOLVED", "10 POINTS", "Bob")
     tap(sh, A)
-    choose(sh, "ROUTE", "ANSWER HERE")
+    choose(sh, "ROUTE", "ANSWER")
     for n in range(4):
         take(sh, [0, 0, 0])
         tap(sh, B)
@@ -940,7 +937,7 @@ def case_wrong():
             tap(sh, B)
     see("a wait that is left", "PLEASE WAIT")
     tap(sh, A)
-    see("the round", "ANSWER HERE")
+    see("the round", "ANSWER")
     count = PANEL.count
     wait(sh, 40000)
     check(PANEL.count == count, "nothing draws the seconds then")
@@ -987,7 +984,7 @@ def case_store():
     tap(sh, A)
     # Flash takes its time.
     step, cs().step = cs().step, lambda sh: None
-    choose(sh, "ROUTE", "ANSWER HERE")
+    choose(sh, "ROUTE", "ANSWER")
     take(sh, answer_of(1, "route"))
     tap(sh, B)
     wait(sh, 9000)
@@ -1007,7 +1004,7 @@ def case_store():
     direct_end(1)
     direct("join", "Cyd")
     tap(sh, A, A)
-    choose(sh, "Cyd", "LEASE", "ANSWER HERE")
+    choose(sh, "Cyd", "LEASE", "ANSWER")
     take(sh, answer_of(2, "lease"))
     tap(sh, B)
     k.run(sh, 100)
@@ -1109,7 +1106,7 @@ def case_replies():
         "list": ("Ada",),
         "round": ("Ada", "LEASE"),
         "cards": ("Ada", "LEASE", "READ THE CARDS"),
-        "picks": ("Ada", "LEASE", "ANSWER HERE"),
+        "picks": ("Ada", "LEASE", "ANSWER"),
         "text": ("Ada", "LEASE", "HINT"),
         "invite": ("INVITATION",),
     }
@@ -1242,10 +1239,10 @@ def to_name(sh):
 def case_worker():
     h.case("the worker ends")
     ways = (("menu", ()), ("board", ("LEADERBOARD",)), ("rounds", ("Ada",)), ("round", ("Ada", "LEASE")),
-            ("cards", ("Ada", "LEASE", "READ THE CARDS")), ("picks", ("Ada", "LEASE", "ANSWER HERE")),
-            ("phone", ("Ada", "LEASE", "SOLVE IT ON A PHONE")), ("invite", ("INVITATION",)))
-    press = {"menu": B, "board": None, "rounds": B, "round": B, "cards": DOWN, "picks": B, "phone": None, "invite": None}
-    sh = boot(document(mode="phone"), names=("Ada",))
+            ("cards", ("Ada", "LEASE", "READ THE CARDS")), ("picks", ("Ada", "LEASE", "ANSWER")),
+            ("hint", ("Ada", "LEASE", "HINT")))
+    press = {"menu": B, "board": None, "rounds": B, "round": B, "cards": DOWN, "picks": B, "hint": (A, B)}
+    sh = boot(names=("Ada",))
     for name, way in ways:
         for restart in (False, True):
             end_worker(sh)
@@ -1259,15 +1256,15 @@ def case_worker():
                 begin(sh)
                 game(sh, "Eve")
             if press[name]:
-                tap(sh, press[name])
+                tap(sh, *(press[name] if type(press[name]) is tuple else (press[name],)))
             else:
                 shown = PANEL.count
                 wait(sh, 5200)
                 check(PANEL.count == shown + 1, "it notices by itself")
             see("%s, %s" % (name, "restarted" if restart else "stopped"), "CTF STOPPED", "SAVED POINTS STAY", "B AGAIN")
             v = app().view
-            check((v.sid, v.nick, v.id, v.url, v.link, v.line, v.token, v.rows) == (0, "", None, None, "", "", None, ()),
-                  "nothing of the old run is kept (%r)" % ((v.sid, v.nick, v.url, v.link),))
+            check((v.sid, v.nick, v.id, v.answers, v.token, v.rows) == (0, "", None, [], None, ()),
+                  "nothing of the old run is kept (%r)" % ((v.sid, v.nick, v.id),))
             tap(sh, B)
             if restart:
                 on_menu("the new run", "Eve", "0 P")
@@ -1394,26 +1391,36 @@ def case_board():
     done(sh)
 
 
-def case_invite():
-    h.case("the invitation")
+def case_hotspot():
+    h.case("offline mode has no invitation")
     sh = boot(names=("Ada",))
     enter(sh)
     choose(sh, "INVITATION")
-    see("offline mode has none", "NO INVITATION", "PLAY ON THIS BADGE")
+    see("it says why", "NO INVITATION", "PLAY ON THIS BADGE")
     tap(sh, A)
     on_menu("back", "Ada")
     done(sh)
-    sh = boot(document(mode="phone"))
+
+    h.case("a hotspot game")
+    sh = hotspot()
     enter(sh)
-    choose(sh, "INVITATION")
-    shows_code("the invitation", SITE)
+
+    def rows():
+        return [op[3] for op in PANEL.ops if op[0] == "text" and op[1] == 4 and 18 <= op[2] < 90]
+
+    check(rows() == ["LEADERBOARD", "INVITATION"], "only two entries (%r)" % (rows(),))
+    check(not sees("Ada") and not sees("NEW PLAYER"), "no player, no joining")
+    tap(sh, DOWN)
+    see("where the key is", "THE GAME'S ADDRESS", "WI-FI KEY IS IN CONTROLS")
+    tap(sh, B)
+    shows_code("the invitation", BADGE)
     see("beside it", "INVITE", "SCAN", "A BACK", "C HIDE")
     tap(sh, B)
-    shows_code("B does nothing", SITE)
+    shows_code("B does nothing", BADGE)
     tap(sh, DOWN)
-    see("the line", "THE ADDRESS IN THE CODE", "ctf.example.org/play/")
+    see("the line", "THE ADDRESS IN THE CODE", "192.168.4.1")
     wait(sh, 11000)
-    see("it stays as text", "ctf.example.org/play/")
+    see("it stays as text", "192.168.4.1")
     tap(sh, DOWN)
     count = PANEL.count
     wait(sh, 11000)
@@ -1425,21 +1432,15 @@ def case_invite():
     check(app().view.link == "" and not link(), "the code is gone")
     tap(sh, B)
     see("still closed", "NO INVITATION")
+    tap(sh, A, DOWN)
+    see("the menu says so", "NO NEW PLAYERS CAN JOIN")
     w.open = True
     tap(sh, B)
-    shows_code("admissions open", SITE)
-    w.open = False
-    tap(sh, A)
-    on_menu("the menu")
-    w.open = True
-    tap(sh, DOWN, B)
-    if not link():
-        tap(sh, A)
-        choose(sh, "INVITATION")
-    shows_code("once more", SITE)
+    shows_code("admissions open", BADGE)
     w.state = "off"
     wait(sh, 5200)
     see("the game ends", "NO INVITATION", "NO GAME IS RUNNING")
+    check(not link(), "without a code")
     w.state = "on"
     tap(sh, B)
     held = Hold("invite")
@@ -1447,13 +1448,93 @@ def case_invite():
     see("a worker that does not answer", "NO REPLY")
     check(not link(), "takes it away, too")
     held.end()
+    w.qr = "http://" + "a" * 112 + "/"
+    w.line = "l" * 52
+    tap(sh, B)
+    shows_code("the longest address", w.qr)
+    tap(sh, UP)
+    see("the longest line", "l" * 26)
+    # The panel fails in the middle of a code.
+    w.qr, w.line = BADGE, "192.168.4.1"
+    tap(sh, A, DOWN, B)
+    fill, errors = board.fill, [110]
+
+    def stuck(*args):
+        if errors and args[-1] == WHITE:
+            raise OSError(errors.pop())
+        return fill(*args)
+
+    board.fill = stuck
+    tap(sh, UP, DOWN)
+    k.run(sh, 50)
+    board.fill = fill
+    shows_code("half a code is never shown", BADGE)
+    cqr = z.modules(FG)["cqr"]
+    real, cqr.draw = cqr.draw, lambda b, payload: b.fill(0, 0, 50, 50, WHITE) and False
+    tap(sh, UP, DOWN)
+    see("without a code", "NO CODE COULD BE MADE", "192.168.4.1")
+    top = max([i for i, op in enumerate(PANEL.ops) if op == ("fill", 0, 0, 160, 120, DARK)])
+    check(not [op for op in PANEL.ops[top:] if op[-1] == WHITE], "and nothing of it is left on the screen")
+    cqr.draw = real
+    # The leaderboard needs no session here either.
+    tap(sh, A)
+    choose(sh, "LEADERBOARD")
+    see("the board", "SCORES 1/2", "Ada", "45", "Eve")
+    w.rows[1] = [1, "Bob", 45]
+    w.rev += 1
+    wait(sh, 5200)
+    check(words().count("45") == 2 and words().count(" 1") == 2, "it follows rev (%r)" % (words(),))
+    tap(sh, DOWN)
+    see("its second page", "SCORES 2/2", "Flo")
+    check(w.other == [], "nothing else was asked (%r)" % (w.other,))
+
+    part("the hotspot's worker ends")
+    for way in ((), ("LEADERBOARD",), ("INVITATION",)):
+        for restart in (False, True):
+            end_worker(sh)
+            begin(sh)
+            to_name(sh)
+            enter(sh)
+            choose(sh, *way)
+            check1(way != ("INVITATION",) or link(), "the code is shown")
+            old = app().view.token
+            end_worker(sh)
+            if restart:
+                begin(sh)
+            if way:
+                wait(sh, 5200)
+            else:
+                tap(sh, B)
+            see("%r, %s" % (way, "restarted" if restart else "stopped"), "CTF STOPPED", "B AGAIN")
+            v = app().view
+            check(not link() and (v.link, v.line, v.token) == ("", "", None), "the invitation is forgotten")
+            tap(sh, B)
+            if restart:
+                on_menu("the new run")
+                check(app().view.token != old, "has its own token")
+            else:
+                see("no worker", "NO CTF RUNS")
+            tap(sh, A, A)
     done(sh)
 
 
-# How to reach every screen from the menu, in phone mode with Ada and Bob.
+# How to reach the screens of a hotspot game.
+def shared():
+    def way(*path):
+        return lambda sh: [choose(sh, step) if type(step) is str else tap(sh, step) for step in path]
+
+    return (
+        ("hotspot menu", way(), "LEADERBOARD"),
+        ("hotspot board", way("LEADERBOARD"), "SCORES 1/2"),
+        ("invitation", way("INVITATION"), "INVITE"),
+        ("invitation, text", way("INVITATION", UP), "192.168.4.1"),
+    )
+
+
+# How to reach every screen from the menu, offline with Ada and Bob.
 def screens():
     def answer(sh, wrong):
-        choose(sh, "Ada", "ROUTE", "ANSWER HERE")
+        choose(sh, "Ada", "ROUTE", "ANSWER")
         take(sh, [0, 0, 0] if wrong else answer_of(1, "route"))
 
     def three(sh):
@@ -1481,10 +1562,6 @@ def screens():
         tap(sh, B)
         k.run(sh, 400)
 
-    def code(sh, text):
-        choose(sh, "Ada", "LEASE", "ENTER THE PHONE'S CODE")
-        type_code(sh, text)
-
     def go(*labels):
         return lambda sh: choose(sh, *labels)
 
@@ -1500,14 +1577,8 @@ def screens():
         ("rounds", go("Ada"), "LEASE"),
         ("round", go("Ada", "LEASE"), "HINT"),
         ("cards", go("Ada", "LEASE", "READ THE CARDS"), "LEASE 1/3"),
-        ("picks", go("Ada", "LEASE", "ANSWER HERE"), "Card 1 of 4"),
+        ("picks", go("Ada", "LEASE", "ANSWER"), "Card 1 of 4"),
         ("last look", lambda sh: answer(sh, False), "B SEND"),
-        ("code", lambda sh: code(sh, "UDA"), "THE CODE FROM THE PHONE"),
-        ("code, last look", lambda sh: code(sh, "UDABUU"), "B SEND"),
-        ("phone", go("Ada", "CACHE", "SOLVE IT ON A PHONE"), "B CODE"),
-        ("phone, text", then(go("Ada", "CACHE", "SOLVE IT ON A PHONE"), UP), "THE ADDRESS IN THE CODE"),
-        ("invitation", go("INVITATION"), "INVITE"),
-        ("invitation, text", then(go("INVITATION"), UP), "ctf.example.org/play/"),
         ("board", go("LEADERBOARD"), "SCORES"),
         ("hint", go("Ada", "LEASE", "HINT"), "A phone discovers"),
         ("message", go("Ada", "RELAY"), "NOT HERE"),
@@ -1531,9 +1602,19 @@ def reach(sh, way, text):
 
 def case_screens():
     h.case("hide, HOME, a full queue and time on every screen")
-    sh = boot(document(mode="phone"), names=("Ada", "Bob"))
+    sh = boot(names=("Ada", "Bob"))
+    every_screen(sh, screens())
+    check(worker().state == "on" and [n for n in worker().names if n] == ["Ada", "Bob"], "both still play")
+    done(sh)
+    h.case("the same in a hotspot game")
+    sh = hotspot()
+    every_screen(sh, shared())
+    done(sh)
+
+
+def every_screen(sh, all):
     gen = z.occupant(WK)
-    for name, way, text in screens():
+    for name, way, text in all:
         reach(sh, way, text)
         # C covers it at once, and nothing runs until the next C.
         PANEL.count = 0
@@ -1590,34 +1671,31 @@ def case_screens():
         wait(sh, 47000)  # a countdown or a late reply starts them again
         check(PANEL.ops == CARD and app().view is None, "%s: then the name (%r)" % (name, words()))
         check1(z.operations(FG) == 0, "%s: without a timer" % name)
-    check(z.occupant(WK) == gen and worker().state == "on" and [n for n in worker().names if n] == ["Ada", "Bob"],
-          "the worker never stopped")
-    done(sh)
+    check(z.occupant(WK) == gen, "the worker never stopped")
 
 
 def case_display():
     h.case("a dark panel, a busy one, sleep and USB")
-    sh = boot(document(mode="phone"), names=("Ada", "Bob"))
+    sh = boot(names=("Ada", "Bob"))
     enter(sh)
-    choose(sh, "Ada", "LEASE", "ENTER THE PHONE'S CODE")
-    type_code(sh, "UD")
+    choose(sh, "Ada", "LEASE", "ANSWER")
     sh.set_auto_blank(30000)
     wait(sh, 31000)
     check(sh.blanked, "the panel is dark")
     k.press(sh, A)
     k.run(sh, 30)
-    check(not sh.blanked and app().view.code == "UD", "the first press only lights it (%r)" % app().view.code)
+    check(not sh.blanked and sees("LEASE 1/4"), "the first press only lights it (%r)" % (words(),))
     tap(sh, A)
-    check(app().view.code == "UDA", "the second counts")
+    see("the second counts", "READ THE CARDS")
     sh.set_auto_blank(0)
     # The panel is still busy with the last frame.
     real, board.ready = board.ready, lambda: False
     count = PANEL.count
-    tap(sh, B, UP, UP)
-    check(PANEL.count == count and app().view.screen == 10, "a busy panel holds up no button")
+    tap(sh, B, DOWN, B, B, B)
+    check(PANEL.count == count and app().view.page == 3, "a busy panel holds up no button")
     board.ready = real
     k.run(sh, 20)
-    check(PANEL.count == count + 1 and sees("B SEND"), "it gets the last screen once it is ready")
+    check(PANEL.count == count + 1 and sees("LEASE 4/4"), "it gets the last screen once it is ready")
     text, errors = board.text, [110, 110]
 
     def late(*args):
@@ -1626,29 +1704,10 @@ def case_display():
         return text(*args)
 
     board.text = late
-    tap(sh, UP)
+    tap(sh, B)
     k.run(sh, 50)
     board.text = text
-    see("a timeout of the display", "ENTER THE PHONE'S CODE")
-    choose(sh, "SOLVE IT ON A PHONE")
-    fill, errors = board.fill, [110]
-
-    def stuck(*args):
-        if errors and args[-1] == WHITE:
-            raise OSError(errors.pop())
-        return fill(*args)
-
-    board.fill = stuck
-    tap(sh, UP, DOWN)
-    k.run(sh, 50)
-    board.fill = fill
-    shows_code("half a code is never shown", "%s#lease.%08x" % (SITE, seed(1, "lease")))
-    cqr, real = z.modules(FG)["cqr"], None
-    real, cqr.draw = cqr.draw, lambda b, payload: b.fill(0, 0, 50, 50, WHITE) and False
-    tap(sh, UP, DOWN)
-    see("without a code", "NO CODE COULD BE MADE", "ctf.example.org/play/")
-    check(not [op for op in PANEL.ops if op[-1] == WHITE and op[3] == 50 and op is PANEL.ops[-1]], "only its text")
-    cqr.draw = real
+    see("a timeout of the display", "B SEND")
     # Sleep, and the start after it.
     check(sh.quiesce() and z.occupant(FG) == 0 and z.occupant(WK) == 0, "sleep stops both")
     sh.start_defaults()
@@ -1764,7 +1823,7 @@ def case_long():
     h.case("the heap over many rounds")
     import gc
 
-    sh = boot(document(mode="phone"), names=("Ada", "Bob"))
+    sh = boot(names=("Ada", "Bob"))
     used = []
     ways = [s for s in screens() if s[0] not in ("three wrong answers", "waiting for an answer")]
     for n in range(5):

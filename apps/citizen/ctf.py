@@ -5,6 +5,10 @@
 # of the package ctf provides, and only asks: it never starts, stops or
 # administers the game.
 #
+# Offline, two players take turns on the badge. In a hotspot game they play in
+# the browsers of their phones, so the view has only the leaderboard and the
+# invitation.
+#
 # main.py owns the buttons, the timer and present(). It calls open(), press(),
 # tick() and answer(), then looks at `left` and `fresh`, and it calls draw().
 # It never calls while more events are queued, so a request can be cancelled
@@ -31,19 +35,19 @@ ANSWER_MS = 15000  # the reply to an answer waits for flash
 SLOW_MS = 300  # until a request shows that it is waiting
 AGAIN_MS = 1000  # after "busy"
 TRIES = 5
-POLL_MS = 5000  # the board and the two codes, while they are shown
+POLL_MS = 5000  # the board and the invitation, while they are shown
 
 # Screens.
-(ASKING, MENU, NOTICE, NAMES, KEYS, ROUNDS, ROUND, CARDS, PICKS, CODE, CHECK, QR, BOARD, TEXT, MESSAGE,
- COUNT) = range(16)
+(ASKING, MENU, NOTICE, NAMES, KEYS, ROUNDS, ROUND, CARDS, PICKS, CHECK, QR, BOARD, TEXT, MESSAGE,
+ COUNT) = range(15)
 LISTS = (MENU, NAMES, ROUNDS, ROUND)
 
 # What `due` is for.
 SLOW, AGAIN, POLL, LOOK, SECOND = range(5)
 
 # What a button or a row does.
-(LEAVE, OPEN, SEND, GO_ON, NEW, JOIN, WRITE, SCORES, INVITE, LIST, PLAY, BACK, PHONE, TYPE, READ, ANSWER, HINT,
- LESSON) = range(18)
+(LEAVE, OPEN, SEND, GO_ON, NEW, JOIN, WRITE, SCORES, INVITE, LIST, PLAY, BACK, READ, ANSWER, HINT,
+ LESSON) = range(16)
 
 TITLES = {
     "lease": "LEASE LOST",
@@ -66,7 +70,6 @@ SHEETS = (
     "!\"#$%&'()*+,/:;<=>?@[\\]^`{|}~ 0123456789",
 )
 SHEET_KEYS = ("abc", "#+=", "ABC")  # the sheet that comes next
-CODE_LEN = 6
 
 NO_MEMORY = ("THE BADGE HAS NO MEMORY", "FREE JUST NOW.")
 
@@ -129,6 +132,8 @@ class View:
         """Everything that belongs to one run of the worker."""
         self.rev = None
         self.season = ""
+        self.link = self.line = ""  # the invitation
+        self.plain = False
         self.rows = ()  # (action, argument, left text, right text, color, help)
         self.at = 0
         self.nick = ""
@@ -142,17 +147,12 @@ class View:
     def reset(self):
         """Everything that belongs to one round of one player."""
         self.id = None
-        self.url = None
         self.done = False
-        self.link = self.line = ""
-        self.plain = False
         self.page = self.pages = 0
         self.prompt = ""
         self.labels = ()
         self.cur = 0
         self.answers = []  # (number, prompt, label) of each pick so far
-        self.code = ""
-        self.typed = False  # the answer is a code
 
     def close(self):
         """The view is left. A late reply reaches nobody."""
@@ -203,7 +203,7 @@ class View:
         self.tries += 1
         if self.tries > TRIES:
             self.drop()
-            if self.value[0] in ("code", "pick"):
+            if self.value[0] == "pick":
                 self.say("STILL SAVING", "THE BADGE IS NOT DONE WITH THIS ANSWER. NO POINTS YET. SEND IT AGAIN SOON.",
                          BACK, "ROUND", SEND, "SEND")
             else:
@@ -252,8 +252,6 @@ class View:
             self.count()
         elif self.screen == BOARD:
             self.ask(["hello"], self.compare, quiet=True)
-        elif self.id:
-            self.ask(["round", self.sid, self.id], self.linked, quiet=True)
         else:
             self.ask(["invite"], self.invited, quiet=True)
 
@@ -299,7 +297,7 @@ class View:
     def silent(self):
         self.drop()
         op = self.value[0]
-        if op == "code" or op == "pick":
+        if op == "pick":
             self.say("NO REPLY YET", "THE ANSWER MAY HAVE ARRIVED. SEND IT AGAIN: A ROUND COUNTS ONLY ONCE.",
                      BACK, "ROUND", SEND, "SEND")
         elif op == "join":
@@ -310,7 +308,7 @@ class View:
 
     def refused(self, err, data):
         op = self.value[0]
-        solving = op == "code" or op == "pick"
+        solving = op == "pick"
         if err == "wait":
             self.until = self.time.ticks_add(self.now(), data["ms"])
             self.show(COUNT)
@@ -374,13 +372,19 @@ class View:
         self.rev = r["rev"]
         if state == "on":
             self.season = r["season"]
-            rows = [(GO_ON, (sid, nick), nick, "%d P" % points, GREEN, "GO ON AS THIS PLAYER")
-                    for sid, nick, points in r["players"]]
-            if r["open"]:
-                rows.append((NEW, None, "NEW PLAYER", "", LIGHT, "JOIN THE GAME WITH A NICKNAME"))
+            rows = []
+            about = "THE ADDRESS OF THE GAME"
+            if r["mode"] == "hotspot":
+                about = "THE GAME'S ADDRESS. THE WI-FI KEY IS IN CONTROLS."
+            else:
+                for sid, nick, points in r["players"]:
+                    rows.append((GO_ON, (sid, nick), nick, "%d P" % points, GREEN, "GO ON AS THIS PLAYER"))
+                if r["open"]:
+                    rows.append((NEW, None, "NEW PLAYER", "", LIGHT, "JOIN THE GAME WITH A NICKNAME"))
+            if not r["open"]:
+                about = "NO NEW PLAYERS CAN JOIN JUST NOW"
             rows.append((SCORES, None, "LEADERBOARD", "", LIGHT, "THE POINTS OF ALL PLAYERS"))
-            rows.append((INVITE, None, "INVITATION", "", LIGHT, "A CODE FOR ANOTHER PHONE" if r["open"] else
-                         "NO NEW PLAYERS CAN JOIN JUST NOW"))
+            rows.append((INVITE, None, "INVITATION", "", LIGHT, about))
             self.show_rows(MENU, rows)
         elif state == "invalid":
             self.say("SETTINGS", "THE CTF CANNOT USE ITS SETTINGS FILE: " + why, LEAVE, "BACK", OPEN, "AGAIN")
@@ -429,24 +433,13 @@ class View:
     def opened(self, r):
         self.reset()
         self.id = self.value[2]
-        self.url, self.done = r["url"], r["done"]
-        rows = []
-        if self.url:
-            rows.append((PHONE, None, "SOLVE IT ON A PHONE", "", LIGHT, "A CODE WITH THE ADDRESS OF THIS ROUND"))
-            rows.append((TYPE, None, "ENTER THE PHONE'S CODE", "", LIGHT, "SIX BUTTONS THAT THE PHONE SHOWS"))
-        rows.append((READ, None, "READ THE CARDS", "", LIGHT, "THE ROUND ON THIS BADGE"))
-        rows.append((ANSWER, None, "ANSWER HERE", "", LIGHT, "CHOOSE THE ANSWER ON THIS BADGE"))
-        rows.append((HINT, None, "HINT", "", LIGHT, "COSTS NO POINTS"))
+        self.done = r["done"]
+        rows = [(READ, None, "READ THE CARDS", "", LIGHT, "WHAT IS KNOWN"),
+                (ANSWER, None, "ANSWER", "", LIGHT, "THE QUESTIONS, ONE BY ONE"),
+                (HINT, None, "HINT", "", LIGHT, "COSTS NO POINTS")]
         if self.done:
             rows.append((LESSON, None, "LESSON", "", GREEN, "WHAT THIS ROUND TEACHES"))
         self.show_rows(ROUND, rows)
-
-    def linked(self, r):
-        """The code of a round is still shown. Is it still right?"""
-        if r["url"] != self.link:
-            self.opened(r)
-        else:
-            self.wake(POLL, POLL_MS)
 
     def invited(self, r):
         if not r["on"]:
@@ -496,14 +489,13 @@ class View:
         n = self.value[3]
         self.cur = self.answers[n][0] if n < len(self.answers) else 0
         self.page, self.pages, self.prompt, self.labels = n, r["n"], r["prompt"], r["labels"]
-        self.typed = False
         self.show(PICKS)
 
     def judged(self, r):
         points = r["points"]
         if not r["ok"]:
             self.say("NOT RIGHT", "NO POINTS THIS TIME. TRY AGAIN OR READ THE HINT. AFTER THREE WRONG TRIES YOU "
-                     "WAIT 30 SECONDS.", BACK, "ROUND", TYPE if self.typed else ANSWER, "AGAIN")
+                     "WAIT 30 SECONDS.", BACK, "ROUND", ANSWER, "AGAIN")
             return
         self.done = True
         self.say("SOLVED" if r["new"] else "SOLVED BEFORE",
@@ -561,17 +553,6 @@ class View:
                          LIST, "LIST", LIST, "LIST")
         elif action == BACK:
             self.show(ROUND)
-        elif action == PHONE:
-            self.link = self.url
-            self.line = self.url.split("://", 1)[1]
-            self.plain = False
-            self.show(QR)
-            self.wake(POLL, 1)  # the round's screen may have been open for long
-        elif action == TYPE:
-            self.drop()
-            self.code = ""
-            self.typed = True
-            self.show(CODE)
         elif action == READ:
             self.cards(0)
         elif action == ANSWER:
@@ -642,31 +623,20 @@ class View:
             else:
                 self.cur = (self.cur + step) % len(self.labels)
                 self.fresh = True
-        elif s == CODE:
-            self.code += "U" if mask == UP else "D" if mask == DOWN else "A" if mask == A else "B"
-            self.show(CHECK if len(self.code) == CODE_LEN else CODE)
         elif s == CHECK:
             if mask == B:
-                if self.typed:
-                    value = ["code", self.sid, self.id, self.code]
-                else:
-                    value = ["pick", self.sid, self.id, [n for n, prompt, label in self.answers]]
+                value = ["pick", self.sid, self.id, [n for n, prompt, label in self.answers]]
                 self.ask(value, self.judged, ANSWER_MS)
             elif mask != A:
                 self.show(ROUND)
-            elif self.typed:
-                self.do(TYPE)
             else:
                 self.question(self.pages - 1)
         elif s == QR:
             if mask == A:
-                self.drop()
-                self.do(BACK if self.id else OPEN)
+                self.open()
             elif mask != B:
                 self.plain = not self.plain
                 self.fresh = True
-            elif self.id:
-                self.do(TYPE)
         elif s == BOARD:
             if mask == A:
                 self.open()
@@ -714,7 +684,7 @@ class View:
         s = self.screen
         b.fill(0, 0, b.WIDTH, b.HEIGHT, DARK)
         if s == ASKING or self.slow:
-            solving = self.value and self.value[0] in ("code", "pick")
+            solving = self.value and self.value[0] == "pick"
             self.head(b, "CTF")
             b.text(4, 24, "ONE MOMENT", 2, AMBER)
             b.text(4, 50, "CHECKING YOUR ANSWER." if solving else "ASKING THE CTF.", 1, LIGHT)
@@ -759,7 +729,7 @@ class View:
                 b.text(4, y, label, 1, DARK if n == self.cur else LIGHT)
                 y += 9
             self.foot(b, "A BACK", "B TAKE")
-        elif s == CODE or s == CHECK:
+        elif s == CHECK:
             self.draw_check(b)
         elif s == QR:
             self.draw_link(b)
@@ -862,31 +832,15 @@ class View:
 
     def draw_check(self, b):
         self.head(b, self.id.upper())
-        if self.typed:
-            b.text(4, 18, "THE CODE FROM THE PHONE", 1, AMBER)
-            for n in range(CODE_LEN):
-                x = 10 + n * 24
-                b.fill(x, 56, 18, 2, LIGHT)
-                if n < len(self.code):
-                    b.text(x + 2, 32, self.code[n], 3, GREEN)
-            b.text(4, 64, "U IS UP, D IS DOWN", 1, LIGHT)
-        else:
-            y = 15
-            for n, prompt, label in self.answers:
-                b.text(4, y, prompt[:COLS], 1, LIGHT)
-                b.text(4, y + 9, label, 1, GREEN)
-                y += 19
-        if self.screen == CHECK:
-            b.text(4, 94, "UP OR DOWN: LEAVE IT", 1, AMBER)
-            self.foot(b, "A CHANGE", "B SEND")
-        else:
-            b.text(4, 78, "PRESS THE BUTTONS IN ORDER", 1, LIGHT)
-            b.text(4, 88, "AFTER SIX YOU CAN SEND IT", 1, LIGHT)
-            b.text(4, 98, "OR START AGAIN.", 1, LIGHT)
-            b.text(121, 108, "C HIDE", 1, LIGHT)
+        y = 15
+        for n, prompt, label in self.answers:
+            b.text(4, y, prompt[:COLS], 1, LIGHT)
+            b.text(4, y + 9, label, 1, GREEN)
+            y += 19
+        b.text(4, 94, "UP OR DOWN: LEAVE IT", 1, AMBER)
+        self.foot(b, "A CHANGE", "B SEND")
 
     def draw_link(self, b):
-        name = self.id.upper() if self.id else "INVITE"
         problem = False
         if not self.plain:
             try:
@@ -899,26 +853,20 @@ class View:
                 problem = True
         if self.plain or problem:
             b.fill(0, 0, b.WIDTH, b.HEIGHT, DARK)
-            self.head(b, name)
+            self.head(b, "INVITE")
             b.text(4, 20, "NO CODE COULD BE MADE." if problem else "THE ADDRESS IN THE CODE:", 1, AMBER)
             y = 36
             for line in wrap(self.line):
                 b.text(4, y, line, 1, LIGHT)
                 y += 10
             b.text(4, 90, "UP OR DOWN: THE CODE", 1, AMBER)
-            self.foot(b, "A BACK", "B ENTER" if self.id else "")
+            self.foot(b, "A BACK", "")
             return
-        b.text(123, 4, name, 1, AMBER)
-        y = 18
-        nick = self.nick if self.id else "SCAN ME"
-        while nick:
-            b.text(123, y, nick[:6], 1, LIGHT)
-            nick = nick[6:].strip(" ")
-            y += 9
+        b.text(123, 4, "INVITE", 1, AMBER)
+        b.text(123, 18, "SCAN", 1, LIGHT)
+        b.text(123, 27, "ME", 1, LIGHT)
         b.text(123, 54, "UP OR", 1, LIGHT)
         b.text(123, 63, "DOWN:", 1, LIGHT)
         b.text(123, 72, "TEXT", 1, LIGHT)
-        if self.id:
-            b.text(121, 86, "B CODE", 1, LIGHT)
         b.text(121, 97, "A BACK", 1, LIGHT)
         b.text(121, 108, "C HIDE", 1, LIGHT)

@@ -4,7 +4,7 @@
 # screens, the buttons, the one timer and every present(). It draws the
 # contact, picker, result and setup screens. The rest is imported when first
 # needed: cart (name card and break), cqr (QR codes), the games escape,
-# runner and circuit, and ctf, the player's side of the CTF.
+# runner and circuit, and ctf, the players' view of the CTF.
 #
 # The CTF is a view and not a game: it has several screens, asks a worker and
 # waits for the replies. main.py passes it buttons, ticks and replies, asks it
