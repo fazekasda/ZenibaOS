@@ -1,0 +1,170 @@
+# Emulator implementation plan
+
+This plan adds an emulated Tufty 2350 to the project. It runs the unmodified firmware image on Linux with its memory, flash, screen, buttons and USB port. The base is [rp2350sim](https://github.com/akhenakh/rp2350sim), as [the research](emulator-research.md) recommended. The plan was written on 23 December 2026 against commit `7efbbe95` and checked again the same day against `3a835962`, see [what moved](#what-moved-since-the-first-version).
+
+Phase 0 started on 23 December 2026. It ends at the gate after E05. Nothing has been reported to the rp2350sim author.
+
+## Goal
+
+A developer runs one command and gets a badge on the desktop. CI boots the real image, presses buttons and checks the screen. A physical badge is then needed only for what an emulator cannot show.
+
+| Need | First version | Later |
+| --- | --- | --- |
+| Memory | 520 KB SRAM, 8 MB PSRAM | |
+| Storage | 16 MiB flash file that survives restarts | Power cuts at a chosen write |
+| Screen | Screenshots in tests, then a window | |
+| Buttons | Scripts, then the PC keyboard | |
+| USB | Serial port for `mpremote` and `hwbench` | Disk mode, mounted by Linux |
+
+Timing, current draw, battery and radio range stay badge tests. So does BOOTSEL, because rp2350sim replaces the boot ROM with its own code.
+
+## What was tried for this plan
+
+These runs used rp2350sim `1caf801` with experimental patches, on an i7-12700H.
+
+| Probe | Result |
+| --- | --- |
+| V1 candidate image | Reaches the launcher. 10 virtual seconds took 36 s on the first boot and 17 s on the second. |
+| Recovery, C held at reset | The recovery screen appears. |
+| Python prompt on the V1 candidate | Works after Ctrl-C stops the shell. |
+| Disk mode | Failed at first: the badge restarted into the launcher. rp2350sim clears the POWMAN flag on a watchdog reset. With two added lines the firmware enters disk mode. |
+| `mpremote` through a pseudo-terminal | `exec` worked at once. `cp` hung, because any full 64-byte packet stopped USB input for good. rp2350sim drops the `LAST` bit that the firmware checks. After a one-line fix, a 20,000-byte file went to the emulated badge and back unchanged. |
+| rp2350sim's own tests | `internal/rp2350` and `internal/devices` pass with these two fixes. |
+
+This leaves five register fixes, a display input and a PWM change. All are small. Not tried: the desktop window, the debugger port, Wi-Fi, `hwbench`, and mounting the drive in Linux.
+
+### What moved since the first version
+
+`main` gained 126 commits between the two checks. Both current images still work with the experimental patches. Measured on the same computer:
+
+| Probe at `3a835962` | Result |
+| --- | --- |
+| First boot, V1 candidate | Launcher reached. 10 virtual seconds took 34 s. |
+| First boot, native image | Launcher reached. 10 virtual seconds took 35 s. The new stack guard did not get in the way. |
+| Second boot, V1 candidate | 14 virtual seconds took 34 s. Boot, launcher, clock and HOME were done after the first 12 s. The launcher then waited for the rest. |
+
+- The launcher is now a paged grid of icons with a short bounce on selection. It draws more, so speed figures from before and after are not comparable.
+- The flash layout, `ci/` and the names of the two images for E05 are unchanged. There are new images, `tufty2350-netnative-full` and `tufty2350-ctf`. E05 does not cover them.
+- `ui-preview` can serve as the reference for `clock-unset` and `recovery-gesture`. Its launcher screens show made-up packages, so E05 has to draw its own launcher reference with the same tools.
+- `ACCESSCTRL.DMA` has no model in rp2350sim. It reads as zero, which is what the firmware's flash check wants. A real image that forgot to write it would pass here and fail on a badge.
+
+Three problems need a task, not only a patch:
+
+- **Scripts lose track of time after a reset.** The cycle counter restarts at zero, so a 12 s wait that spans the reset never ends in a 30 s run.
+- **The board file and the USB bridge exclude each other.** The `mpremote` run had no screen or buttons.
+- **The USB bridge drops output when its queue is full.** A test could then miss log lines.
+
+## Design
+
+```text
+nix run .#sim ──> tools/sim/badgesim.py
+                    ├─ builds flash.bin from a UF2 and an apps folder
+                    └─ starts the patched rp2350sim with tools/sim/tufty.yaml
+                          ├─ flash.bin          storage
+                          ├─ window or PNG      screen, buttons
+                          ├─ pseudo-terminal    mpremote, hwbench
+                          └─ USB/IP server      disk mode (phase 2)
+```
+
+**Where the code lives.** Start with patches in this repository, under `tools/sim/patches`, applied to a pinned upstream commit. The patches are small today, and this way the first gate needs no new repository. Move to a fork when phase 2 starts, because the USB/IP server is too large to review as a patch.
+
+**Go stays out of the firmware.** The emulator is its own package. No firmware derivation depends on it, so image digests do not change. The locked nixpkgs has Go 1.27.4, and rp2350sim needs 1.27.3.
+
+**Expected screens come from our own code.** `ui-preview` already renders screens with the badge's font and panel conversion. Tests compare emulator screenshots with those, which avoids approving the emulator's output as its own reference. The references are drawn during the build, so a change to a screen changes both sides and needs no new PNG. A screen that cannot be drawn that way gets a committed PNG that a person has looked at.
+
+**CI keeps text only.** Images contain PicoVector, which has no licence, so no UF2 or flash file may be stored. [`ci/default.nix`](../ci/default.nix) already drops everything except text reports. Emulator checks are named `tufty2350-sim-*`, which puts them in the job that builds the images. A failed screenshot comparison prints the differing region as text and the command that reproduces it locally.
+
+## Work
+
+Each row is one pull request with its own review. Sizes: S is up to about 100 changed lines, M up to 400, L more.
+
+### Phase 0: the real image in CI
+
+| Task | Size | Work | Done when |
+| --- | --- | --- | --- |
+| E01 | M | Package the pinned rp2350sim as `packages.sim`. Turn the five fixes into proper patches, each with a Go test: `IO_QSPI` chip select status, `EP_ABORT_DONE`, `TXSTALL`, the `LAST` bit, and POWMAN state kept over a watchdog reset. | The package builds, its tests pass, and each new test fails without its fix. |
+| E02 | M | Advance PWM counters by calculation, not one step at a time. | The launcher runs at 0.5 of real time or better on a second boot. First boot is measured and reported too. Upstream's PWM tests pass. |
+| E03 | M | Add the Tufty board: the 8-bit display with the right orientation, tearing signal and backlight level, six buttons, and the RTC. | A screenshot of the launcher is upright and equals the panel buffer. |
+| E04 | S | Build a flash image from a UF2 and an `apps` folder in `tools/sim/mkflash.py`. Read the layout from `zeniba_layout.h`, skip the RP2350-E10 block and create the public volume. | Unit tests cover the layout, the skipped block and an image that is too large. |
+| E05 | M | Add `tufty2350-sim-smoke` for the V1 candidate and the native image: first boot, launcher, open the clock, HOME, second boot with kept data, recovery. | The check passes in CI three times in a row and takes less than 5 minutes. |
+
+**Gate.** Stop after E05 and decide. Continue if the check is stable and the patches stay below about 1,000 lines. Otherwise compare again with rp2350js and QEMU. Even if the plan ends here, CI boots the real image on every pull request.
+
+### Phase 1: a tool for daily work
+
+| Task | Size | Work | Done when |
+| --- | --- | --- | --- |
+| E06 | S | Add `nix run .#sim`. Options: `--image`, `--apps`, `--fresh`, `--state`. The state folder is outside the checkout by default. | A new developer reaches the launcher with one command from the README. |
+| E07 | M | Offer USB serial as a pseudo-terminal together with the board file. Slow the badge down when the reader is slow, and never drop output. Reconnect after a badge reset. | `mpremote exec` and `cp` work. `hwbench` runs an automated step with `--device`. A 1 MB transfer matches in both directions. |
+| E08 | M | Show the window and map keys to the six buttons. First build rp2350sim's own desktop program with our board and test it for an hour. Write a small window only if that does not fit. | A person can open an app, go Home and hold C at reset using only the keyboard. |
+| E09 | M | Close the gaps: `VMAXNM` and `VMINNM`, system clock from the PLL, and one time axis over resets. | No float instruction in our images halts the emulator. A script can wait across a restart. |
+
+### Phase 2: USB disk
+
+| Task | Size | Work | Done when |
+| --- | --- | --- | --- |
+| E10 | M | Separate the USB controller from rp2350sim's built-in host, so that another host can drive it. | The existing USB tests pass through the new interface. |
+| E11 | L | Add a USB/IP server that listens on localhost only. The prototype behind the [research result](emulator-research.md#usb-to-the-linux-host) was 168 lines of Python and is not in this repository. Use a serial number of its own, so that tools never confuse it with a real badge. | A Linux virtual machine sees the serial port and the drive. |
+| E12 | M | Test disk mode in a NixOS virtual machine: mount, copy an app to the drive, eject, restart, start that app. Also pull the cable during a copy. | The test passes in CI, or runs on demand if the runners cannot do it. |
+
+Attaching the drive to your own desktop needs root, because the kernel creates the device. The virtual machine test does not touch the host. Until E12 is done, `mkflash.py` puts files into a stopped badge.
+
+### Phase 3: more regression tests
+
+| Task | Size | Work |
+| --- | --- | --- |
+| E13 | L | Turn suitable steps of the [hardware plan](v1-hardware-validation.md) into emulator tests, see below. |
+| E14 | M | Cut power at a chosen flash write and check that both volumes recover. Report code that runs from flash during an erase. |
+| E15 | M | Write down how to debug with GDB, after testing the port with our two cores. |
+| E16 | L | Try the virtual Wi-Fi chip with the native network service. Give it a fixed time limit, because nothing here has been tested. |
+
+First candidates for E13:
+
+| Steps | Subject |
+| --- | --- |
+| H4.02, H4.03, H5.11 | Recovery, formatting the settings volume, safe start |
+| H4.06 | Punctuation on the recovery screens |
+| H5.02, H5.05, H5.06, H5.07 | Boot apps, HOME, stopping a worker, deleting a package |
+| H5.10, H5.13 | A broken app returns to the launcher, the repaired app starts |
+| H8.2, H8.3, H8.4, H8.6 | Cable pulled during a copy, host format, file names, malformed `wifi.json`. H8.2 to H8.4 need E12. |
+
+An emulator pass finds regressions early. It does not replace the recorded badge run for a release.
+
+## Order
+
+| Task | Starts after |
+| --- | --- |
+| E01, E04 | Nothing |
+| E02, E03 | E01 |
+| E05 | E02, E03, E04 |
+| E06, E07, E09 | E05 and the gate |
+| E08 | E06 |
+| E10, E11, E12 | E07, one after the other |
+| E13 | E05 and the gate for the first steps, E12 for the disk steps |
+| E14, E15, E16 | E09 |
+
+E01 and E04 can run in parallel, and so can E02 and E03. E01, E04, E05 and E06 change `flake.nix` by a few lines each, so conflicts with the kernel work stay small.
+
+## Risks
+
+| Risk | Response |
+| --- | --- |
+| rp2350sim is five weeks old and has one main author | Pin the commit. Update on purpose, with the smoke check as the test. Patches keep working if the project stops. |
+| The emulator accepts something the badge rejects | Keep the badge runs for releases. When a badge finds a bug the emulator missed, note it in the emulator's limits or add a model. |
+| CI is slow or unstable | The runner speed is not measured yet. E05 measures it. Tests wait for console text or pixels, never for wall time. |
+| More register gaps appear | Treat an unknown register access as a test failure once the present ones are listed. |
+| The work delays the badge | Phase 0 changes no firmware and runs few local tests. |
+
+## Decisions
+
+1. **When to start.** Decided on 23 December 2026: phase 0 starts now and stops at the gate.
+2. **Patches here first, fork at phase 2.** Decided for phase 0. The fork would be public, so it needs the maintainer's approval at that point.
+3. **Upstream.** Open. The suggestion is to offer the five fixes to the author after E01, when they have tests. They are plain bugs and not specific to our badge.
+4. **USB disk.** Open. Phase 2 is the most expensive part. If serial access and `mkflash.py` turn out to be enough, skip it.
+
+## Not planned
+
+- **A QEMU machine.** It stays the fallback at the gate.
+- **A desktop build of the shell without the firmware.** The host tests already contain most of it. It would suit app and layout work, but the emulator covers that too once E08 is done.
+- **Exact timing, or a model of the flash cache.** No result from the emulator should be read as a speed measurement.
+- **The real boot ROM.** Flashing through BOOTSEL stays a badge test.
