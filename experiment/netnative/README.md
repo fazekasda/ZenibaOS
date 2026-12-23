@@ -13,8 +13,8 @@ image, not a rename-only V1 build. The Arm image links the production
 native network service: `firmware/runtime/zeniba_net_service.c`, the Rust
 `firmware/src/net/ffi` exports (`znx_*`), the station, resolver, UDP, TCP,
 verified TLS and scan leaves, the legacy network facade, the worker
-handover and the native Settings and time modules. It freezes nine fewer
-Python modules than V1 (82 to 73), keeps the patched shell and volume
+handover and the native Settings and time modules. It freezes thirteen fewer
+Python modules than V1 (83 to 70), keeps the patched shell and volume
 owner, and leaves the default V1 image unchanged. `renamed` is the
 rename-only V1 image, kept for the port lock and isolation checks.
 
@@ -464,7 +464,10 @@ the module `zeniba_netsvc`: `start(z)`, `attach_volume(fs)`,
 **Replaced Python.** `zeniba_net`, `zeniba_net_device`, `zeniba_netapi`,
 `zeniba_wifi`, `zeniba_wifiscan` and the lab drivers `zeniba_p08`,
 `zeniba_s02`, `zeniba_net_cases` and `zeniba_net_experiment` are not
-frozen in this image (82 to 73 frozen modules). The names `zeniba_net`,
+frozen in this image. Nor are the bench modules `zeniba_experiment`,
+`zeniba_p05`, `zeniba_p08_apps` and `zeniba_p08_trace` (83 to 70 frozen
+modules). A bench procedure that needs one of them uses V1 or the image of
+its own task (P04, P05, P08), or a copy of the file on the volume. The names `zeniba_net`,
 `zeniba_wifi` and `zeniba_wifiscan` are native modules. The shell keeps its
 order and its offline recovery: a service that fails to start leaves the
 badge offline, as before. The shell and volume owner differ from V1 only by

@@ -35,7 +35,8 @@ Later tasks:
 | --- | --- | --- |
 | The image of CTF20 | 487,776 B | +160,096 B |
 | With the access point of CTF12 | 466,472 B | +138,792 B |
-| With the store and the mailbox of CTF19 (the current image), against 393,216 B | 450,112 B | +56,896 B |
+| With the store and the mailbox of CTF19, against 393,216 B | 450,112 B | +56,896 B |
+| With the launcher icon grid of GH03 (the current image), against 393,216 B | 442,972 B | +49,756 B |
 
 The [access point](ctf-radio.md) takes 21,304 bytes, the store and the mailbox
 of CTF19 together 16,360.
@@ -67,9 +68,10 @@ The image freezes the shell and what it imports, and nothing else. Left out:
 | `micropython-lib` | `requests`, `mip`, `ntptime`, `webrepl`, `ssl`, `urllib.urequest`, `umqtt.simple`, `aioble`, `datetime` |
 | `extmod/asyncio` | `asyncio` |
 | Launcher icons, until the shell imports them | `zeniba_icons` |
-| Bench experiments | `zeniba_experiment`, `zeniba_p05`, `zeniba_p08_apps`, `zeniba_p08_trace` |
 
-`CTF_UNFROZEN` in the audit lists all 49 files.
+`CTF_UNFROZEN` in the audit lists all 44 files. The four bench modules
+`zeniba_experiment`, `zeniba_p05`, `zeniba_p08_apps` and `zeniba_p08_trace` are
+not in that list, because `tufty2350-netnative` no longer freezes them.
 
 Why this is safe:
 

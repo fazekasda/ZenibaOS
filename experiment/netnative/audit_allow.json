@@ -194,14 +194,14 @@
     },
     {
       "attr": "postUnpack",
-      "reason": "N45: remove the nine replaced V1 Python frozen modules from the image",
+      "reason": "N45, K02: remove the replaced V1 Python modules and the bench modules from the image",
       "lines": [
         {
           "line": "# The Python orchestration the native service replaces.",
           "count": 1
         },
         {
-          "line": "for m in zeniba_net.py zeniba_net_device.py zeniba_netapi.py zeniba_wifi.py zeniba_wifiscan.py zeniba_p08.py zeniba_s02.py zeniba_net_cases.py zeniba_net_experiment.py; do",
+          "line": "for m in zeniba_net.py zeniba_net_device.py zeniba_netapi.py zeniba_wifi.py zeniba_wifiscan.py zeniba_p08.py zeniba_s02.py zeniba_net_cases.py zeniba_net_experiment.py zeniba_experiment.py zeniba_p05.py zeniba_p08_apps.py zeniba_p08_trace.py; do",
           "count": 1
         },
         {
@@ -261,7 +261,7 @@
           "count": 1
         },
         {
-          "line": "for m in zeniba_net_device.py zeniba_netapi.py zeniba_p08.py zeniba_s02.py zeniba_net_cases.py zeniba_net_experiment.py; do",
+          "line": "for m in zeniba_net_device.py zeniba_netapi.py zeniba_p08.py zeniba_s02.py zeniba_net_cases.py zeniba_net_experiment.py zeniba_experiment.py zeniba_p05.py zeniba_p08_apps.py zeniba_p08_trace.py; do",
           "count": 1
         },
         {
