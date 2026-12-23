@@ -1,0 +1,225 @@
+--- a/firmware/runtime/zeniba_runtime.c
++++ b/firmware/runtime/zeniba_runtime.c
+@@ -49,6 +49,8 @@
+ #include "zeniba_ipc_py.h"
+ #include "zeniba_loader.h"
+ #include "zeniba_panic.h"
++#include "zeniba_stuck.h"
++#include "zeniba_stuck_rp2.h"
+ #include "zeniba_net_life.h"
+ #include "zeniba_ops.h"
+ #include "zeniba_op_open.h"
+@@ -240,6 +242,13 @@
+ // The last gc_info() sample. zeniba_heapsample.h says when it is taken.
+ static zh_heap_t heap_sample;
+ static mp_sched_node_t relay_node;
++// K16. The generation a hold interrupted last (core 0), the worker's stop
++// timing (core 0) and the interrupt asked of core 1's running callback.
++static uint32_t stuck_foreground, stuck_offer;
++static zhs_worker_t stuck_watch;
++static volatile bool stuck_inject;
++static volatile uint32_t stuck_gen;
++MP_REGISTER_ROOT_POINTER(mp_obj_t zeniba_stuck_exc);
+ static mp_sched_node_t finalise_node;
+ static bool finalise_running;
+ 
+@@ -476,8 +485,7 @@
+ // thread state in its own frame, so the state is live exactly while it lies
+ // above the interrupted stack pointer. Below it, the frame has returned and
+ // the memory belongs to whatever ran since.
+-static void __not_in_flash_func(retire_inject_here)(const uint32_t *frame, uint32_t exc_return) {
+-    mp_obj_t exc = MP_STATE_VM(zeniba_retire_exc);
++static void __not_in_flash_func(retire_inject_here)(const uint32_t *frame, uint32_t exc_return, mp_obj_t exc) {
+     mp_state_thread_t *ts = (mp_state_thread_t *)core_state[1];
+     // Thread mode on the main stack is the only case the SDK uses.
+     if (exc == MP_OBJ_NULL || ts == NULL || (exc_return & 0x4u) != 0) {
+@@ -498,7 +506,14 @@
+     __dmb();
+     if (me == 1 && retire_inject) {
+         retire_inject = false;
+-        retire_inject_here(frame, exc_return);
++        retire_inject_here(frame, exc_return, MP_STATE_VM(zeniba_retire_exc));
++    }
++    if (me == 1 && stuck_inject) {
++        stuck_inject = false;
++        // Only into the callback of the instance that is being stopped.
++        if (cores[1].generation == stuck_gen) {
++            retire_inject_here(frame, exc_return, MP_STATE_VM(zeniba_stuck_exc));
++        }
+     }
+     uint32_t epoch = park_request[me];
+     if (epoch != 0) {
+@@ -651,7 +666,9 @@
+         mp_load_method_maybe(MP_OBJ_FROM_PTR(obj), MP_QSTR___del__, dest);
+         if (dest[0] != MP_OBJ_NULL) {
+             mp_sched_lock();
++            zsr_enter();
+             mp_call_function_1_protected(dest[0], dest[1]);
++            (void)zsr_leave();
+             mp_sched_unlock();
+         }
+         nlr_pop();
+@@ -961,10 +978,13 @@
+     nlr_buf_t nlr;
+     if (nlr_push(&nlr) == 0) {
+         MP_STATE_VM(zeniba_retire_exc) = mp_obj_new_exception(&mp_type_SystemExit);
++        MP_STATE_VM(zeniba_stuck_exc) = mp_obj_new_exception(&mp_type_KeyboardInterrupt);
+         nlr_pop();
+     } else {
+         MP_STATE_VM(zeniba_retire_exc) = MP_OBJ_FROM_PTR(&MP_STATE_VM(mp_kbd_exception));
++        MP_STATE_VM(zeniba_stuck_exc) = MP_OBJ_FROM_PTR(&MP_STATE_VM(mp_kbd_exception));
+     }
++    stuck_inject = false;
+     park_setup();
+     // Core 1 is reusable: it holds nothing and runs core1_idle(), or it has
+     // never run or was reset.
+@@ -1075,6 +1095,12 @@
+ // start.
+ void zeniba_soft_reset_begin(void) {
+     vm_phase = zs_vm_event(vm_phase, ZS_VM_RESET_BEGIN, false);
++    // K16: a VM abort leaves run() and a callback without their ends.
++    zsr_reset();
++    stuck_inject = false;
++    in_loop = false;
++    interrupt_pending = false;
++    cores[0].generation = 0;
+     core1_retire_or_reboot();
+     // From here to the banner core 0 stops the network, which can wait on
+     // the radio. The watchdog cover reboots the badge if that never returns
+@@ -1192,6 +1218,10 @@
+     static bool panic_boot_handled;
+     if (!panic_boot_handled) {
+         panic_boot_handled = true;
++        zsr_boot();
++        if (zsr_rebooted()) {
++            mp_printf(&mp_plat_print, "Rebooted: an app did not respond while HOME was held\n");
++        }
+         zeniba_panic_record_t record;
+         if (zeniba_panic_report(&record)) {
+             mp_printf(&mp_plat_print, "Rust panic on core %u (file %08x, line %u)\n",
+@@ -1477,6 +1507,10 @@
+     c->slot = cmd->slot;
+     c->generation = cmd->generation;
+     uint32_t began = time_us_32();
++    bool interrupt = false;
++    if (core() == 0) {
++        zsr_enter();
++    }
+     nlr_buf_t nlr;
+     if (nlr_push(&nlr) == 0) {
+         mp_obj_t result = guest_call(cmd, callback, op_kind);
+@@ -1496,7 +1530,7 @@
+             record_error(s, ack, detail, type_name);
+             if (ZENIBA_ERROR_CLASS(detail) == ZENIBA_EXC_KEYBOARD_INTERRUPT && core() == 0) {
+                 // Ctrl-C on the console. Stop this instance, then leave run().
+-                interrupt_pending = true;
++                interrupt = true;
+             }
+         }
+     }
+@@ -1504,7 +1538,23 @@
+     if (took > s->max_callback_us) {
+         s->max_callback_us = took;
+     }
+-    c->generation = 0;
++    if (core() == 0) {
++        // K16: a hold of HOME interrupted this callback: no Ctrl-C for the shell.
++        if (zsr_leave() && interrupt) {
++            stuck_foreground = cmd->generation;
++        } else if (interrupt) {
++            interrupt_pending = true;
++        }
++        c->generation = 0;
++    } else {
++        // An interrupt that came too late for its callback is dropped.
++        uint32_t irq = save_and_disable_interrupts();
++        c->generation = 0;
++        if (MP_STATE_THREAD(mp_pending_exception) == MP_STATE_VM(zeniba_stuck_exc)) {
++            MP_STATE_THREAD(mp_pending_exception) = MP_OBJ_NULL;
++        }
++        restore_interrupts(irq);
++    }
+ }
+ 
+ // ---- relay port ----
+@@ -1630,6 +1680,9 @@
+     cores[0].thread = mp_thread_get_state();
+     registry_frozen = false;
+     interrupt_pending = false;
++    stuck_foreground = stuck_offer = 0;
++    memset(&stuck_watch, 0, sizeof(stuck_watch));
++    zsr_start();
+     paint_stack((uint32_t *)&__StackBottom, (uint32_t *)&__StackTop);
+     zh_reset(&heap_sample, time_us_32(), heap_walk, NULL);
+     initialized = true;
+@@ -1763,6 +1816,32 @@
+     return posted;
+ }
+ 
++// K16: a worker that ignores its stop gets KeyboardInterrupt a few times, then
++// stuck_worker() offers the shell a VM restart. Core 1 is never reset alone.
++static void watch_worker(void) {
++    uint32_t gen = zeniba_sv_phase(ZENIBA_SLOT_WORKER) == ZENIBA_PHASE_STOPPING
++        ? zeniba_sv_occupant(ZENIBA_SLOT_WORKER) : 0;
++    if (gen != stuck_offer) {
++        stuck_offer = 0;
++    }
++    switch (zhs_worker(&stuck_watch, gen, time_us_32())) {
++        case ZHS_INTERRUPT:
++            if (core1_state == ZS_CORE1_RUNNING) {
++                stuck_gen = gen;
++                __dmb();
++                stuck_inject = true;
++                __dmb();
++                multicore_doorbell_set_other_core((uint)park_bell);
++            }
++            break;
++        case ZHS_OFFER:
++            stuck_offer = gen;
++            break;
++        default:
++            break;
++    }
++}
++
+ // Persistent foreground dispatcher: runs for `ms` milliseconds, then returns
+ // to the caller (the system code standing in for the shell). An exception
+ // that ends it, Ctrl-C included, leaves only after zr_drain_stops().
+@@ -1784,6 +1863,7 @@
+             moved |= post_operations();
+             zr_drain_notices();
+             zr_background();
++            watch_worker();
+             finalise_pending();
+             zh_poll(&heap_sample, time_us_32(), heap_walk, NULL);
+             if (interrupt_pending) {
+@@ -2296,6 +2376,20 @@
+ }
+ static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_stats_obj, zeniba_stats);
+ 
++// take_stuck() -> the generation a hold of HOME interrupted, once, or 0.
++static mp_obj_t zeniba_take_stuck(void) {
++    uint32_t gen = stuck_foreground;
++    stuck_foreground = 0;
++    return mp_obj_new_int_from_uint(gen);
++}
++static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_take_stuck_obj, zeniba_take_stuck);
++
++// stuck_worker() -> the generation of a worker that ignores its stop, or 0.
++static mp_obj_t zeniba_stuck_worker(void) {
++    return mp_obj_new_int_from_uint(stuck_offer);
++}
++static MP_DEFINE_CONST_FUN_OBJ_0(zeniba_stuck_worker_obj, zeniba_stuck_worker);
++
+ static mp_obj_t zeniba_last_panic(void) {
+     zeniba_panic_record_t record;
+     if (!zeniba_panic_report(&record)) {
+@@ -2347,6 +2441,8 @@
+     { MP_ROM_QSTR(MP_QSTR_retire_core1), MP_ROM_PTR(&zeniba_retire_core1_obj) },
+     { MP_ROM_QSTR(MP_QSTR_stats), MP_ROM_PTR(&zeniba_stats_obj) },
+     { MP_ROM_QSTR(MP_QSTR_last_panic), MP_ROM_PTR(&zeniba_last_panic_obj) },
++    { MP_ROM_QSTR(MP_QSTR_take_stuck), MP_ROM_PTR(&zeniba_take_stuck_obj) },
++    { MP_ROM_QSTR(MP_QSTR_stuck_worker), MP_ROM_PTR(&zeniba_stuck_worker_obj) },
+     { MP_ROM_QSTR(MP_QSTR_EXIT), MP_ROM_PTR(&exit_obj) },
+     { MP_ROM_QSTR(MP_QSTR_BUSY), MP_ROM_INT(ZENIBA_ERR_BUSY) },
+     { MP_ROM_QSTR(MP_QSTR_DENIED), MP_ROM_INT(ZENIBA_ERR_DENIED) },

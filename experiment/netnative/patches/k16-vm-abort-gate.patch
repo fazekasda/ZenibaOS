@@ -1,0 +1,28 @@
+--- a/py/scheduler.c
++++ b/py/scheduler.c
+@@ -112,7 +112,13 @@
+         MP_STATE_VM(sched_idx) = IDX_MASK(MP_STATE_VM(sched_idx) + 1);
+         --MP_STATE_VM(sched_len);
+         MICROPY_END_ATOMIC_SECTION(atomic_state);
++        // ZenibaOS K16: a hold of HOME times this callback. The C nodes above
++        // are system work (USB, the supervisor) and are not timed.
++        void zeniba_sched_begin(void);
++        void zeniba_sched_end(void);
++        zeniba_sched_begin();
+         mp_call_function_1_protected(item.func, item.arg);
++        zeniba_sched_end();
+     } else {
+         MICROPY_END_ATOMIC_SECTION(atomic_state);
+     }
+@@ -219,7 +225,10 @@
+ 
+     // Handle pending VM abort.
+     #if MICROPY_ENABLE_VM_ABORT
+-    if (handle_exceptions && MP_STATE_VM(vm_abort) && mp_thread_is_main_thread()) {
++    // ZenibaOS K16: not while the scheduler is locked. The files lock, the
++    // finalisers and the scheduled callbacks lock it, and none of them may be
++    // left halfway. The flag stays set until the unlock.
++    if (handle_exceptions && MP_STATE_VM(vm_abort) && mp_thread_is_main_thread() && MP_STATE_VM(sched_state) >= 0) {
+         MP_STATE_VM(vm_abort) = false;
+         if (raise_exceptions && nlr_get_abort() != NULL) {
+             nlr_jump_abort();

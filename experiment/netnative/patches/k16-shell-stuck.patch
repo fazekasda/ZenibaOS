@@ -1,0 +1,87 @@
+--- a/zeniba_shell.py
++++ b/zeniba_shell.py
+@@ -375,6 +375,9 @@
+         self.to_clear = []  # of those, the refs to register empty again
+         self.deleting = 0  # open busy_begin() sections
+         self.next_fg = (None, None)  # (label, pkg_id) of a queued launch
++        self.swallow_home = False  # the hold that stopped a stuck app
++        self.stuck_shown = 0  # the worker generation already offered
++        self.stuck_from = None  # the screen the offer replaced
+         self._seq = 0
+         self._owner = None
+         self._depth = 0
+@@ -483,6 +486,10 @@
+                     self.open_launcher("")
+             elif reason != REPLACED:
+                 why = "%s %s" % (self.fg_label, stop_text(reason, detail))
++                if self.z.take_stuck() == gen:
++                    # K16: the HOME press of the hold is still queued.
++                    why = "%s did not respond and was stopped" % self.fg_label
++                    self.swallow_home = True
+                 self.log("foreground " + why)
+                 self.note("fg_stopped", reason=reason, detail=detail)
+                 self.open_launcher(why)
+@@ -876,8 +883,24 @@
+             # Recovery or the launcher before any launch: nothing to run.
+             time.sleep_ms(TICK_MS)
+ 
++    def check_stuck_worker(self):
++        """K16: offers a VM restart once for a worker that ignores its stop.
++        Only the shell's own screens are replaced; a live app keeps the
++        display until Home opens the launcher."""
++        if not self.runtime:
++            return
++        gen = self.z.stuck_worker()
++        if not gen or gen == self.stuck_shown or self.mode not in ("launcher", "recovery"):
++            return
++        self.stuck_shown = gen
++        self.stuck_from = self.mode
++        if "stuck_worker" not in self.screens:
++            self.add_screen("stuck_worker", _StuckWorker())
++        self.open_screen("stuck_worker")
++
+     def step(self):
+         self._tick(read_input=True)
++        self.check_stuck_worker()
+         if self.bounce is not None:
+             self.animate()
+         if self.mode in ("launcher", "recovery", "confirm") and self.dirty:
+@@ -905,6 +928,9 @@
+             pressed = 0
+         # The mode the press was made in: a screen that a "home" hook opens
+         # for this press does not also receive it.
++        if self.swallow_home:
++            self.swallow_home = False
++            pressed &= ~HOME
+         mode = self.mode
+         if pressed & HOME and self.mode == "app" and self.runtime:
+             self.z.press_home()
+@@ -1906,6 +1932,28 @@
+         return self.open_recovery(self.reason)
+ 
+ 
++class _StuckWorker:
++    """K16. Restarting is the wearer's choice; nothing restarts on its own."""
++
++    def draw(self, sh):
++        ui.screen(sh, "Worker did not stop")
++        ui.paragraph(sh, 30, "%s ignores its stop. Restart the badge software to end it." % (sh.wk_label or "A worker"), ui.TEXT, 4, 9)
++        ui.keys(sh, (("A", "RESTART"), ("B", "BACK")))
++        sh.present()
++
++    def key(self, sh, keys):
++        if keys & A:
++            import machine
++
++            sh.log("restarting the VM for a stuck worker")
++            machine.soft_reset()
++        if keys & (B | HOME):
++            if sh.stuck_from == "recovery":
++                sh.open_recovery(sh.reason)
++            else:
++                sh.open_launcher("")
++
++
+ def main():
+     sh = Shell()
+     sh.boot()

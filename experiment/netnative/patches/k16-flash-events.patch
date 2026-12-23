@@ -1,0 +1,17 @@
+--- a/ports/rp2/rp2_flash.c
++++ b/ports/rp2/rp2_flash.c
+@@ -40,6 +40,14 @@
+ #include "hardware/structs/ssi.h"
+ #endif
+ 
++// ZenibaOS K16: the calls below run scheduled work and the USB task, but raise
++// no pending exception and take no VM abort, so a FatFs or littlefs operation
++// is never left between two blocks. Both are taken at the next bytecode.
++#define mp_event_handle_nowait() do { \
++        MICROPY_INTERNAL_EVENT_HOOK; \
++        mp_handle_pending(MP_HANDLE_PENDING_CALLBACKS_ONLY); \
++} while (0)
++
+ #define BLOCK_SIZE_BYTES (FLASH_SECTOR_SIZE)
+ 
+ // Size of buffer for flash writes from PSRAM, since they are mutually exclusive

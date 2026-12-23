@@ -519,6 +519,40 @@
           "count": 2
         }
       ]
+    },
+    {
+      "attr": "postUnpack",
+      "reason": "K16: a held HOME interrupts a stuck app; VM abort support, block device events and the shell screens",
+      "lines": [
+        {
+          "line": "# K16: a VM abort that waits for the scheduler's unlock, block devices",
+          "count": 1
+        },
+        {
+          "line": "# that raise nothing, and the abort itself.",
+          "count": 1
+        },
+        {
+          "line": "patch -s -p1 --fuzz=0 -d micropython < /nix/store/HASH-k16-vm-abort-gate.patch",
+          "count": 1
+        },
+        {
+          "line": "patch -s -p1 --fuzz=0 -d micropython < /nix/store/HASH-k16-flash-events.patch",
+          "count": 1
+        },
+        {
+          "line": "printf '%s\\n' '#define MICROPY_ENABLE_VM_ABORT (1)' '#define MICROPY_PYEXEC_ENABLE_VM_ABORT (1)' >> $board/mpconfigboard.h",
+          "count": 1
+        },
+        {
+          "line": "# K16, on the K09 shell: the stuck app and worker screens.",
+          "count": 1
+        },
+        {
+          "line": "patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < /nix/store/HASH-k16-shell-stuck.patch",
+          "count": 1
+        }
+      ]
     }
   ],
   "inputs": [
@@ -588,6 +622,27 @@
       "name": "tufty2350-zeniba-v1-candidate-3.1.1.drv",
       "ref": "v1-candidate",
       "reason": "N03/N45: V1 candidate image derivation providing the objectSeed objects (patch-bearing candidate derivation pinned by exact repo-built drvPath ref v1-candidate)"
+    },
+    {
+      "kind": "source",
+      "name": "k16-vm-abort-gate.patch",
+      "sha256": "013ae8ccb85b9313301be4adcf1d32f58a7ec7b75abd04fdc2392692f9b0a36c",
+      "repo_file": "experiment/netnative/patches/k16-vm-abort-gate.patch",
+      "reason": "K16: a VM abort waits for the scheduler's unlock; byte-identical copy of experiment/netnative/patches/k16-vm-abort-gate.patch"
+    },
+    {
+      "kind": "source",
+      "name": "k16-flash-events.patch",
+      "sha256": "83b6b091a3b71ad2028eb30554b8e7ff0db90ef0a1b39cdd0b129e5886be9fce",
+      "repo_file": "experiment/netnative/patches/k16-flash-events.patch",
+      "reason": "K16: block devices raise no pending exception and take no abort; byte-identical copy of experiment/netnative/patches/k16-flash-events.patch"
+    },
+    {
+      "kind": "source",
+      "name": "k16-shell-stuck.patch",
+      "sha256": "6e161e44bfbd5bbb50c8bd57155591fdeaf19b7f5eb81940c15c1eaf8755347c",
+      "repo_file": "experiment/netnative/patches/k16-shell-stuck.patch",
+      "reason": "K16: the stuck app and worker screens; byte-identical copy of experiment/netnative/patches/k16-shell-stuck.patch"
     }
   ]
 }

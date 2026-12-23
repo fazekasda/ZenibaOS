@@ -1356,11 +1356,13 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # Remeasured for K06, K08, K09, K11 and the independent launches together:
 # firmware use +2,152 bytes, static SRAM +18,056 bytes, GC heap -18,056 bytes. The
 # SRAM is mostly the larger pool of receive buffers of K06.
+# K16 (a stuck app and HOME): firmware use +2,408 bytes, static SRAM +156 bytes,
+# GC heap -156 bytes.
 FULL_PINS = {
-    "firmware_use": 1863200,
-    "free": 233952,
-    "static_sram": 440668,
-    "gc_heap": 56992,
+    "firmware_use": 1865608,
+    "free": 231544,
+    "static_sram": 440824,
+    "gc_heap": 56836,
     "ws_static": 35370,
     "http_static": 45409,
     "discovery_static": 46324,
@@ -1613,11 +1615,13 @@ CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # +48 bytes. The rate readback diagnostics of the radio: firmware use +200 bytes.
 # K06, K08, K09, K11 and the independent launches together: firmware use +3,032
 # bytes, static SRAM +352 bytes, GC heap -352 bytes.
+# K16 (a stuck app and HOME): firmware use +2,408 bytes, static SRAM +156 bytes,
+# GC heap -156 bytes.
 CTF_PINS = {
-    "firmware_use": 1663608,
-    "free": 433544,
-    "static_sram": 368208,
-    "gc_heap": 129452,
+    "firmware_use": 1666016,
+    "free": 431136,
+    "static_sram": 368364,
+    "gc_heap": 129296,
     "http_static": 43889,
     "transport_static": 3668,
 }
