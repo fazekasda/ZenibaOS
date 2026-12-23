@@ -61,6 +61,7 @@
 #include "../net/tls_bio.h"
 #include "../net/tls_client.h"
 #include "../net/profile_vfs.h"
+#include "../net/znet_pools.h"
 
 #include "modznet.h"
 #include "zeniba_net_cover.h"
@@ -80,6 +81,10 @@
 #define ZNS_SLOTS 2u
 #define ZNS_SYSTEM 0xFFu
 #define ZNS_CLOSE_MS 1000u
+
+// The image's lwipopts.h sizes the pool by the rule of znet_pools.h.
+_Static_assert(PBUF_POOL_SIZE >= ZNS_RX_PBUFS + 2 * MEMP_NUM_TCP_PCB + 2,
+    "the pool holds what the receive table may keep, with room left");
 
 // ---- the Rust side (firmware/src/net/ffi) ----------------------------------
 
@@ -998,7 +1003,7 @@ static bool start_service(void) {
     znx_time_reset();
     zn_time_init(&S.tm, &time_rules, &tp, &S.res, &S.udp);
     zn_tcp_connect_init(&S.tcn, signal_none, NULL);
-    zn_tcp_rx_init(&S.rx, signal_none, NULL, TCP_WND, 2u * (TCP_WND / TCP_MSS) + 8u);
+    zn_tcp_rx_init(&S.rx, signal_none, NULL, TCP_WND, ZNS_RX_PBUFS);
     zn_tcp_rx_hooks_t hooks = {tx_sent, tx_poll, NULL};
     zn_tcp_rx_hooks(&S.rx, &hooks);
     zn_tcp_close_init(&S.cl);
@@ -1042,6 +1047,8 @@ static void stop_service(void) {
     znc_step(ZNC_STEP_SOCKETS);
     CYW43_THREAD_ENTER
     zn_tcp_close_reset(&S.cl, znl_epoch() + 1u);
+    // No poll comes any more to end a closed connection at its deadline.
+    zn_tcp_close_cut(&S.cl);
     zn_tcp_rx_reset(&S.rx, znl_epoch() + 1u);
     zn_tcp_connect_reset(&S.tcn, znl_epoch() + 1u);
     zn_udp_reset(&S.udp, znl_epoch() + 1u);

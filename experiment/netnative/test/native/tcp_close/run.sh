@@ -34,6 +34,13 @@ mutants=(
   "tcp_close.c|forced abort of open, lost and ended streams|/^zn_status_t zn_tcp_close_abort/,/^}/s/^        abort_pcb(c, pcb);/        (void)try_close(c, pcb);/"
   "tcp_close.c|a refused close waits, consumes data and retries|/^uint32_t zn_tcp_close_poll/,/^}/s/^            install(s);/            (void)0;/"
   "tcp_close.c|arguments, stale and repeated close|s/if (timeout_ms == 0 || timeout_ms > ZN_TCP_CLOSE_TIMEOUT_MAX)/if (timeout_ms > ZN_TCP_CLOSE_TIMEOUT_MAX)/"
+  "tcp_close.c|a closed connection to a silent peer is freed at the deadline|s/^    linger(c, now_ms, 0);/    (void)0;/"
+  "tcp_close.c|a peer that answers and takes nothing is cut at the deadline|s/now_ms - l->progress_ms >= ZN_TCP_CLOSE_STALL_MS/0/"
+  "tcp_close.c|a slow peer that acknowledges gets all its bytes after the close|s/^                l->progress_ms = now_ms;\$/                (void)0;/"
+  "tcp_close.c|a close that only trickles ends at the longest time allowed|s/now_ms - l->closed_ms >= ZN_TCP_CLOSE_LINGER_MS/0/"
+  "tcp_close.c|open, half-closed and half-open connections are never cut|s/if ((pcb->flags \& TF_RXCLOSED) == 0)/if (0)/"
+  "tcp_close.c|a PCB used again starts its own deadline|/^static int same(/,/^}/{/l->snd_lbb == pcb->snd_lbb;/d;s/return l->pcb == pcb \&\& .*\&\&\$/return l->pcb == pcb;/;}"
+  "tcp_close.c|a stop cuts every closed connection at once and no open one|/^uint32_t zn_tcp_close_cut/,/^}/s/linger(c, 0, 1)/0/"
   "tcp_rx.c|arguments, stale and repeated close|/^zn_status_t zn_tcp_rx_detach/,/^}/s/^        detach(pcb);/        (void)0;/"
   "tcp_rx.c|unread bytes turn the close into a reset|/^zn_status_t zn_tcp_rx_detach/,/^}/s/^    drop_chain(rx, e);/    (void)0;/"
 )

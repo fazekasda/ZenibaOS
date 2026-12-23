@@ -6,6 +6,8 @@
 
 #include <string.h>
 
+#include "lwip/priv/tcp_priv.h" // tcp_active_pcbs
+
 _Static_assert(ZN_TCP_CLOSE_SLOTS <= 0xffu, "the slot fits the low token byte");
 
 // The table the lwIP callbacks resolve tokens against.
@@ -73,6 +75,101 @@ static void install(zn_tcp_close_slot_t *s) {
     tcp_arg(s->pcb, (void *)(uintptr_t)s->token);
     tcp_recv(s->pcb, on_recv);
     tcp_err(s->pcb, on_err);
+}
+
+// ---- closed connections that lwIP still has -------------------------------
+
+// Nobody reads it any more, and lwIP has not finished it.
+static int closing(const struct tcp_pcb *pcb) {
+    if ((pcb->flags & TF_RXCLOSED) == 0)
+        return 0;
+    switch (pcb->state) {
+    case FIN_WAIT_1:
+    case FIN_WAIT_2:
+    case CLOSING:
+    case LAST_ACK:
+        return 1;
+    default:
+        return (pcb->flags & TF_CLOSEPEND) != 0; // the FIN is still to be queued
+    }
+}
+
+// lwIP uses a PCB's memory again, and two peers can have the same ports. Each
+// connection starts its send sequence elsewhere, and after a close the number
+// stands still (the FIN of TF_CLOSEPEND moves it, which starts that
+// connection's deadline anew once).
+static int same(const zn_tcp_close_linger_t *l, const struct tcp_pcb *pcb) {
+    return l->pcb == pcb && l->local_port == pcb->local_port && l->remote_port == pcb->remote_port &&
+           l->snd_lbb == pcb->snd_lbb;
+}
+
+static zn_tcp_close_linger_t *record(zn_tcp_close_t *c, const struct tcp_pcb *pcb,
+                                     uint32_t now_ms) {
+    zn_tcp_close_linger_t *unused = NULL;
+    for (uint32_t i = 0; i < MEMP_NUM_TCP_PCB; i++) {
+        zn_tcp_close_linger_t *l = &c->linger[i];
+        if (same(l, pcb))
+            return l;
+        if (l->pcb == NULL && unused == NULL)
+            unused = l;
+    }
+    // One record for each PCB of the pool: there is always a free one.
+    if (unused != NULL) {
+        unused->pcb = pcb;
+        unused->local_port = pcb->local_port;
+        unused->remote_port = pcb->remote_port;
+        unused->snd_lbb = pcb->snd_lbb;
+        unused->lastack = pcb->lastack;
+        unused->closed_ms = now_ms;
+        unused->progress_ms = now_ms;
+    }
+    return unused;
+}
+
+// Aborts the closed connections past their deadline, or all of them.
+static uint32_t linger(zn_tcp_close_t *c, uint32_t now_ms, int all) {
+    // Forget those that lwIP has finished.
+    for (uint32_t i = 0; i < MEMP_NUM_TCP_PCB; i++) {
+        zn_tcp_close_linger_t *l = &c->linger[i];
+        const struct tcp_pcb *p = tcp_active_pcbs;
+        while (p != NULL && !(same(l, p) && closing(p)))
+            p = p->next;
+        if (p == NULL)
+            l->pcb = NULL;
+    }
+    uint32_t count = 0;
+    struct tcp_pcb *pcb = tcp_active_pcbs;
+    while (pcb != NULL) {
+        if (!closing(pcb)) {
+            pcb = pcb->next;
+            continue;
+        }
+        if (!all) {
+            zn_tcp_close_linger_t *l = record(c, pcb, now_ms);
+            if (l == NULL) {
+                pcb = pcb->next;
+                continue;
+            }
+            if (l->lastack != pcb->lastack) {
+                l->lastack = pcb->lastack;
+                l->progress_ms = now_ms;
+            }
+            if (!(now_ms - l->progress_ms >= ZN_TCP_CLOSE_STALL_MS ||
+                  now_ms - l->closed_ms >= ZN_TCP_CLOSE_LINGER_MS)) {
+                pcb = pcb->next;
+                continue;
+            }
+            l->pcb = NULL;
+        }
+        tcp_abort(pcb);
+        count++;
+        pcb = tcp_active_pcbs; // the list changed: walk again
+    }
+    if (all)
+        c->cut += count;
+    else
+        c->expired += count;
+    return count;
 }
 
 // ---- interface -----------------------------------------------------------
@@ -181,7 +278,12 @@ uint32_t zn_tcp_close_poll(zn_tcp_close_t *c, uint32_t now_ms) {
             install(s);
         }
     }
+    linger(c, now_ms, 0);
     return count;
+}
+
+uint32_t zn_tcp_close_cut(zn_tcp_close_t *c) {
+    return linger(c, 0, 1);
 }
 
 uint32_t zn_tcp_close_interface(zn_tcp_close_t *c, uint32_t interface_epoch) {

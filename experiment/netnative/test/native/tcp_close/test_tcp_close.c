@@ -17,6 +17,10 @@
  * refuse a close: the pinned lwIP returns ERR_OK for an established
  * stream even when its FIN cannot be allocated.
  *
+ * The deadline of a closed connection (K06): the peer is silent, holds its
+ * window closed, or takes a little now and then, and zn_tcp_close_poll()
+ * runs every 100 ms as the service's step does.
+ *
  * Each case prints "ok   <name>" or "FAIL <name>: <reason>"; the run ends
  * with "tcp close host tests: ok".
  */
@@ -275,6 +279,8 @@ static struct {
     bool data_after_fin;
     int8_t err;      /* err callback code, 0 if none */
     bool close_on_fin;
+    bool hold;       /* take no byte: the window closes */
+    uint32_t held;   /* bytes not yet credited */
 } peer[PEERS];
 static int last_peer = -1;
 
@@ -313,9 +319,24 @@ static err_t peer_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err
         for (uint16_t k = 0; k < q->len; k++)
             if (((uint8_t *)q->payload)[k] != pattern(peer[i].got++))
                 peer[i].bad = true;
-    tcp_recved(pcb, p->tot_len);
+    if (peer[i].hold)
+        peer[i].held += p->tot_len;
+    else
+        tcp_recved(pcb, p->tot_len);
     pbuf_free(p);
     return ERR_OK;
+}
+
+/* The application of the peer takes n held bytes, and the peer says so. */
+static void peer_take(int i, uint32_t n) {
+    if (n > peer[i].held)
+        n = peer[i].held;
+    peer[i].held -= n;
+    if (peer[i].pcb != NULL && n > 0) {
+        tcp_recved(peer[i].pcb, (u16_t)n);
+        tcp_ack_now(peer[i].pcb);
+        tcp_output(peer[i].pcb);
+    }
 }
 
 static err_t peer_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
@@ -995,6 +1016,286 @@ static void case_random(void) {
     finish();
 }
 
+/* ---- the deadline of a closed connection (K06) -------------------------- */
+
+static bool listed(const struct tcp_pcb *pcb) {
+    for (const struct tcp_pcb *q = tcp_active_pcbs; q != NULL; q = q->next)
+        if (q == pcb)
+            return true;
+    return false;
+}
+
+/* ms of the service: the stack's timers, the wire and the close poll. */
+static void serve(uint32_t ms) {
+    while (ms > 0) {
+        uint32_t step = ms < 100 ? ms : 100;
+        advance(step, true);
+        zn_tcp_close_poll(&cl, now_ms);
+        ms -= step;
+    }
+}
+
+static struct tcp_pcb *close_at_once(const zn_identity_t *id) {
+    struct tcp_pcb *pcb = zn_tcp_rx_pcb(&rx, id);
+    if (zn_tcp_close_stream(&cl, &rx, id, now_ms, 1000) != ZN_STATUS_OK)
+        return NULL;
+    zn_tcp_close_poll(&cl, now_ms); /* the first sight of it */
+    return pcb;
+}
+
+/* The peers are on the same stack, so one of theirs that was closed too can
+ * be cut beside ours. */
+static bool cut_at_deadline(const struct tcp_pcb *pcb) {
+    uint32_t before = cl.expired;
+    serve(ZN_TCP_CLOSE_STALL_MS - 500);
+    if (!listed(pcb) || cl.expired != before) {
+        printf("     gone before the deadline\n");
+        return false;
+    }
+    serve(1000);
+    if (listed(pcb) || cl.expired == before) {
+        printf("     still there after the deadline: listed %d, expired %u\n", listed(pcb),
+               cl.expired - before);
+        return false;
+    }
+    return true;
+}
+
+static void case_silent(void) {
+    start("a closed connection to a silent peer is freed at the deadline");
+    /* FIN_WAIT_1 with bytes the peer never acknowledges. */
+    zn_identity_t id = ident(1, 7);
+    CHECK(open_stream(&id) >= 0);
+    zn_tcp_tx_t tx;
+    zn_tcp_tx_init(&tx);
+    drop_tx = true;
+    CHECK(stream_write(&id, &tx, 3000) == 3000);
+    struct tcp_pcb *pcb = close_at_once(&id);
+    CHECK(pcb != NULL && pcb->state == FIN_WAIT_1);
+    CHECK(cut_at_deadline(pcb));
+    drain();
+    CHECK(no_leak());
+
+    /* LAST_ACK: the peer closed first, the last ACK never comes. */
+    zn_identity_t a = ident(2, 7);
+    int p = open_stream(&a);
+    CHECK(p >= 0);
+    struct tcp_pcb *pp = peer[p].pcb;
+    peer_forget(pp);
+    peer[p].pcb = NULL;
+    CHECK(tcp_close(pp) == ERR_OK);
+    advance(5, true);
+    drop_tx = true;
+    pcb = close_at_once(&a);
+    CHECK(pcb != NULL && pcb->state == LAST_ACK);
+    CHECK(cut_at_deadline(pcb));
+    drain();
+    CHECK(no_leak());
+
+    /* CLOSING: both FINs cross, the ACKs are lost. */
+    zn_identity_t b = ident(3, 7);
+    int q = open_stream(&b);
+    CHECK(q >= 0);
+    pp = peer[q].pcb;
+    peer_forget(pp);
+    peer[q].pcb = NULL;
+    CHECK(tcp_close(pp) == ERR_OK);
+    pcb = close_at_once(&b);
+    CHECK(pcb != NULL);
+    drop_tx = true;
+    pump();
+    CHECK(pcb->state == CLOSING);
+    CHECK(cut_at_deadline(pcb));
+    drain();
+    CHECK(no_leak());
+
+    /* FIN_WAIT_2: the peer took the FIN and never closes. lwIP ends this
+     * one after 20 s of its own too. */
+    zn_identity_t c = ident(4, 7);
+    int r = open_stream(&c);
+    CHECK(r >= 0);
+    peer[r].close_on_fin = false;
+    pcb = close_at_once(&c);
+    CHECK(pcb != NULL);
+    advance(500, true);
+    CHECK(listed(pcb) && pcb->state == FIN_WAIT_2);
+    serve(ZN_TCP_CLOSE_STALL_MS + 1000);
+    CHECK(!listed(pcb));
+    drain();
+    CHECK(no_leak());
+    finish();
+}
+
+/* A stream whose peer holds its window closed, with queued bytes unsent. */
+static struct tcp_pcb *held_stream(const zn_identity_t *id, int *p, zn_tcp_tx_t *tx) {
+    *p = open_stream(id);
+    if (*p < 0)
+        return NULL;
+    peer[*p].hold = true;
+    peer[*p].close_on_fin = false;
+    zn_tcp_tx_init(tx);
+    if (stream_write(id, tx, TCP_SND_BUF) != TCP_SND_BUF)
+        return NULL;
+    advance(1000, true); /* acknowledged: the send buffer is free again */
+    if (stream_write(id, tx, TCP_SND_BUF) != TCP_SND_BUF)
+        return NULL;
+    advance(1000, true);
+    if (peer[*p].got != TCP_WND)
+        return NULL;
+    return close_at_once(id);
+}
+
+static void case_window(void) {
+    start("a peer that answers and takes nothing is cut at the deadline");
+    zn_identity_t id = ident(5, 7);
+    int p;
+    zn_tcp_tx_t tx;
+    struct tcp_pcb *pcb = held_stream(&id, &p, &tx);
+    CHECK(pcb != NULL && pcb->unacked == NULL && pcb->unsent != NULL);
+    /* The zero window probes are answered: lwIP alone would keep it. */
+    CHECK(cut_at_deadline(pcb));
+    CHECK(peer[p].got == TCP_WND);
+    /* A closed window also drops our reset. The next segment of the peer
+     * meets no PCB and gets another. */
+    peer_take(p, TCP_WND);
+    advance(5, true);
+    CHECK(peer[p].err == ERR_RST && peer[p].got == TCP_WND);
+    drain();
+    CHECK(no_leak());
+    finish();
+}
+
+static void case_slow(void) {
+    start("a slow peer that acknowledges gets all its bytes after the close");
+    zn_identity_t id = ident(6, 7);
+    int p;
+    zn_tcp_tx_t tx;
+    struct tcp_pcb *pcb = held_stream(&id, &p, &tx);
+    CHECK(pcb != NULL);
+    uint32_t start_ms = now_ms;
+    while (peer[p].got < 2 * TCP_SND_BUF && now_ms - start_ms < 100000) {
+        serve(15000);
+        CHECK(peer[p].err == 0);
+        peer_take(p, 2 * TCP_MSS);
+    }
+    serve(2000);
+    CHECK(peer[p].got == 2 * TCP_SND_BUF && !peer[p].bad && peer[p].fin && peer[p].err == 0);
+    CHECK(now_ms - start_ms > 2 * ZN_TCP_CLOSE_STALL_MS && cl.expired == 0);
+    printf("note slow: %u bytes in %u s after the close\n", (unsigned)peer[p].got,
+           (unsigned)(now_ms - start_ms) / 1000);
+    drain();
+    CHECK(no_leak());
+    finish();
+}
+
+static void case_cap(void) {
+    start("a close that only trickles ends at the longest time allowed");
+    zn_identity_t id = ident(7, 7);
+    int p;
+    zn_tcp_tx_t tx;
+    struct tcp_pcb *pcb = held_stream(&id, &p, &tx);
+    CHECK(pcb != NULL);
+    uint32_t start_ms = now_ms;
+    /* One segment every 18 s: progress, and too slow to ever end in time. */
+    while (now_ms - start_ms + 18000 < ZN_TCP_CLOSE_LINGER_MS) {
+        serve(18000);
+        CHECK(listed(pcb) && cl.expired == 0);
+        peer_take(p, TCP_MSS);
+    }
+    serve(ZN_TCP_CLOSE_LINGER_MS - (now_ms - start_ms) - 500);
+    CHECK(listed(pcb) && cl.expired == 0);
+    serve(1000);
+    CHECK(!listed(pcb) && cl.expired == 1);
+    CHECK(peer[p].got > TCP_WND && peer[p].got < 2 * TCP_SND_BUF);
+    peer_take(p, TCP_WND);
+    advance(5, true);
+    CHECK(peer[p].err == ERR_RST);
+    drain();
+    CHECK(no_leak());
+    finish();
+}
+
+static void case_spared(void) {
+    start("open, half-closed and half-open connections are never cut");
+    zn_identity_t a = ident(8, 7), b = ident(9, 7);
+    CHECK(open_stream(&a) >= 0);
+    int pb = open_stream(&b);
+    CHECK(pb >= 0);
+    /* b: the peer closed its side, we did not. */
+    CHECK(tcp_shutdown(peer[pb].pcb, 0, 1) == ERR_OK);
+    serve(ZN_TCP_CLOSE_LINGER_MS + 10000);
+    CHECK(zn_tcp_rx_pcb(&rx, &a) != NULL && listed(zn_tcp_rx_pcb(&rx, &a)));
+    CHECK(zn_tcp_rx_pcb(&rx, &b) != NULL && zn_tcp_rx_pcb(&rx, &b)->state == CLOSE_WAIT);
+    CHECK(cl.expired == 0);
+    CHECK(zn_tcp_close_abort(&cl, &rx, &a) == ZN_STATUS_OK);
+    CHECK(zn_tcp_close_abort(&cl, &rx, &b) == ZN_STATUS_OK);
+    drain();
+    CHECK(no_leak());
+
+    /* The send side shut down and the receive side still read. */
+    zn_identity_t c = ident(10, 7);
+    int pc = open_stream(&c);
+    CHECK(pc >= 0);
+    peer[pc].close_on_fin = false;
+    struct tcp_pcb *pcb = NULL;
+    CHECK(zn_tcp_rx_detach(&rx, &c, &pcb) == ZN_STATUS_OK);
+    CHECK(tcp_shutdown(pcb, 0, 1) == ERR_OK);
+    serve(ZN_TCP_CLOSE_LINGER_MS + 10000);
+    CHECK(listed(pcb) && pcb->state == FIN_WAIT_2 && cl.expired == 0);
+    tcp_abort(pcb);
+    drain();
+    CHECK(no_leak());
+    finish();
+}
+
+static void case_reused(void) {
+    start("a PCB used again starts its own deadline");
+    zn_identity_t a = ident(11, 7);
+    CHECK(open_stream(&a) >= 0);
+    drop_tx = true;
+    struct tcp_pcb *first = close_at_once(&a);
+    CHECK(first != NULL);
+    serve(ZN_TCP_CLOSE_STALL_MS - 1000);
+    CHECK(listed(first));
+    /* It goes, and the next connection takes its memory before a poll: lwIP
+     * hands out the PCB freed last first. */
+    peers_close();
+    advance(5, true);
+    tcp_abort(first);
+    /* Longer than any close may last, without a poll to notice. */
+    advance(ZN_TCP_CLOSE_LINGER_MS, true);
+    drop_tx = false;
+    zn_identity_t b = ident(11, 7);
+    CHECK(open_stream(&b) >= 0);
+    drop_tx = true;
+    struct tcp_pcb *second = zn_tcp_rx_pcb(&rx, &b);
+    CHECK(zn_tcp_close_stream(&cl, &rx, &b, now_ms, 1000) == ZN_STATUS_OK);
+    CHECK(second == first);
+    zn_tcp_close_poll(&cl, now_ms);
+    CHECK(cut_at_deadline(second));
+    drain();
+    CHECK(no_leak());
+    finish();
+}
+
+static void case_cut(void) {
+    start("a stop cuts every closed connection at once and no open one");
+    zn_identity_t a = ident(12, 7), b = ident(13, 7);
+    CHECK(open_stream(&a) >= 0);
+    CHECK(open_stream(&b) >= 0);
+    drop_tx = true;
+    struct tcp_pcb *pcb = zn_tcp_rx_pcb(&rx, &a);
+    CHECK(zn_tcp_close_stream(&cl, &rx, &a, now_ms, 1000) == ZN_STATUS_OK);
+    CHECK(listed(pcb));
+    CHECK(zn_tcp_close_cut(&cl) == 1 && !listed(pcb));
+    CHECK(zn_tcp_close_cut(&cl) == 0);
+    CHECK(listed(zn_tcp_rx_pcb(&rx, &b)));
+    CHECK(zn_tcp_close_abort(&cl, &rx, &b) == ZN_STATUS_OK);
+    drain();
+    CHECK(no_leak());
+    finish();
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("tcp close host tests: lwIP %s\n", LWIP_VERSION_STRING);
@@ -1011,6 +1312,13 @@ int main(void) {
     case_full();
     case_pressure();
     case_random();
+    case_silent();
+    case_window();
+    case_slow();
+    case_cap();
+    case_spared();
+    case_reused();
+    case_cut();
     cleanup_after_failure();
     if (failures != 0) {
         printf("tcp close host tests: %d failed\n", failures);

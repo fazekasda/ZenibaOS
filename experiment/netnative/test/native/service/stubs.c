@@ -144,6 +144,8 @@ uint32_t zn_tcp_tx_poll(zn_tcp_tx_t *tx, struct tcp_pcb *pcb) { (void)tx;(void)p
 void zn_tcp_close_init(zn_tcp_close_t *c) { memset(c, 0, sizeof *c); }
 uint32_t zn_tcp_close_poll(zn_tcp_close_t *c, uint32_t now) { (void)c;(void)now; return 0; }
 uint32_t zn_tcp_close_reset(zn_tcp_close_t *c, uint32_t e) { (void)c;(void)e; return 0; }
+uint32_t zn_tcp_close_cuts;
+uint32_t zn_tcp_close_cut(zn_tcp_close_t *c) { (void)c; zn_tcp_close_cuts++; return 0; }
 uint32_t zn_tcp_close_interface(zn_tcp_close_t *c, uint32_t e) { (void)c;(void)e; return 0; }
 zn_status_t zn_tcp_close_stream(zn_tcp_close_t *c, zn_tcp_rx_t *rx, const zn_identity_t *i, uint32_t now, uint32_t timeout) { (void)c;(void)rx;(void)i;(void)now;(void)timeout; return ZN_STATUS_OK; }
 

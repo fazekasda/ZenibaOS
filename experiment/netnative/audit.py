@@ -1301,7 +1301,7 @@ def config(source, options=None):
     target = {n: str(v) for n, (v, _, _) in TARGET_MACROS.items()}
     lwip_defs = preprocess(root, LWIP_HEADERS, target)
     if options is not None:
-        lwip_defs = preprocess(options.parent, (options.name,), lwip_defs)
+        lwip_defs = preprocess(options.parent, (options.name, "znet_pools.h"), lwip_defs)
     tls_defs = preprocess(root, TLS_HEADERS, target)
     return {"lwip": values(lwip_defs, LWIP_REPORT), "tls": values(tls_defs, TLS_REPORT)}
 

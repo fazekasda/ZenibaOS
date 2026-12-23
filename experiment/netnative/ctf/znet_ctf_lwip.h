@@ -1,21 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0
  *
  * lwIP's pools and heap for the CTF image (task CTF12). The image includes this
- * at the end of ports/rp2/lwip_inc/lwipopts.h, so only that image changes. The
- * access point test measures with the same values
- * (experiment/netnative/test/native/ctf_radio).
+ * at the end of ports/rp2/lwip_inc/lwipopts.h, before the pool rule of
+ * znet_pools.h, so only that image changes. The access point test measures with
+ * the same values (experiment/netnative/test/native/ctf_radio).
  *
  * TCP connections. The server has six places: five peers and one that still
  * closes. The rest are handshakes and connections that wait to be accepted.
  *
- * Receive pool. Every frame of the network waits here until somebody took it. The
- * size is the sum of what connections in use keep:
- *
- *   ZNS_RX_PBUFS   what the connections of the service keep together until the
- *                  app reads it (the pool limit of zn_tcp_rx_init());
- *   2 for each     the segment that lwIP holds after a connection refused it. A
- *   connection     segment longer than our MSS takes two buffers;
- *   2              the frame at work.
+ * Receive pool. Its size follows the rule of znet_pools.h with 10 connections and
+ * a receive table of 16 buffers: 38.
  *
  * This is no bound for a client that wants to fill the pool. The first segment of a
  * connection that waits to be accepted, the segments after a refused one and the
@@ -37,13 +31,11 @@
 #ifndef ZENIBA_ZNET_CTF_LWIP_H
 #define ZENIBA_ZNET_CTF_LWIP_H
 
+#undef ZNS_RX_PBUFS
 #define ZNS_RX_PBUFS 16
 
 #undef MEMP_NUM_TCP_PCB
 #define MEMP_NUM_TCP_PCB 10
-
-#undef PBUF_POOL_SIZE
-#define PBUF_POOL_SIZE (ZNS_RX_PBUFS + 2 * MEMP_NUM_TCP_PCB + 2)
 
 #undef MEMP_NUM_TCP_SEG
 #define MEMP_NUM_TCP_SEG 48
@@ -57,5 +49,7 @@
 #define IP_REASSEMBLY 0
 #undef LWIP_IPV6_REASS
 #define LWIP_IPV6_REASS 0
+
+#include "znet_pools.h"
 
 #endif

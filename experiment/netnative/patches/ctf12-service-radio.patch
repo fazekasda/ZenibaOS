@@ -87,15 +87,6 @@
  // ---- the stream calls of the transfer table ---------------------------------
 
  int32_t zns_utc_year(void) {
-@@ -978,7 +1028,7 @@
-     znx_time_reset();
-     zn_time_init(&S.tm, &time_rules, &tp, &S.res, &S.udp);
-     zn_tcp_connect_init(&S.tcn, signal_none, NULL);
--    zn_tcp_rx_init(&S.rx, signal_none, NULL, TCP_WND, 2u * (TCP_WND / TCP_MSS) + 8u);
-+    zn_tcp_rx_init(&S.rx, signal_none, NULL, TCP_WND, ZNS_RX_PBUFS); // znet_ctf_lwip.h
-     zn_tcp_rx_hooks_t hooks = {tx_sent, tx_poll, NULL};
-     zn_tcp_rx_hooks(&S.rx, &hooks);
-     zn_tcp_close_init(&S.cl);
 @@ -993,13 +1043,15 @@
      znhl_start(&http);
      znh_service_started();
