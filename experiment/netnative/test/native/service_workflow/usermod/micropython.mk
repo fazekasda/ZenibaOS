@@ -44,7 +44,9 @@ SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_cyw43_hook.c
 ZSVC_FAKEHW := $(ZSVC_ROOT)/experiment/netnative/test/native/shutdown_cover/fakehw
 SRC_USERMOD += $(ZSVC_FAKEHW)/znc_fake_hw.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_loader.c
-SRC_USERMOD += $(ZSVC_ROOT)/firmware/runtime/tests/unix/zeniba/zltest.c
+# The images' scheduler lock around the loader's files lock, linked as they link it.
+SRC_USERMOD += $(ZSVC_RUNTIME)/zeniba_files_guard.c
+SRC_USERMOD += $(ZSVC_WF)/zltest_port.c
 SRC_USERMOD += $(ZSVC_ROOT)/experiment/launcher/test/unix/zsv/zsvtest.c
 
 # The S05 disk module with its simulated hardware hooks and the profile
@@ -63,7 +65,9 @@ CFLAGS_USERMOD += -I$(ZSVC_FW)/usbdisk -I$(ZSVC_FW)/storage
 CFLAGS_USERMOD += -I$(ZSVC_CYW43_DIR)/src -I$(ZSVC_LWIP_DIR)/src/include
 CFLAGS_USERMOD += -I$(ZSVC_MPY)/ports/rp2/mbedtls -I$(ZSVC_MBED)/include -I$(ZSVC_MBED)/library
 CFLAGS_USERMOD += -DMBEDTLS_CONFIG_FILE='"mbedtls_config_port.h"' -DZWN_NETERROR_FROM_LEGACY
-# nsvctest.c observes the files lock around the trust anchor and saved-network reads.
-LDFLAGS_USERMOD += -Wl,--wrap=zt_load -Wl,--wrap=zl_port_files_lock -Wl,--wrap=zl_port_files_unlock -Wl,--wrap=zpv_read -Wl,--wrap=zpv_write -Wl,--wrap=zpv_rename
+# nsvctest.c is the files lock and observes it around the trust anchor and
+# saved-network reads.
+LDFLAGS_USERMOD += -Wl,--wrap=zl_port_files_lock -Wl,--wrap=zl_port_files_unlock
+LDFLAGS_USERMOD += -Wl,--wrap=zt_load -Wl,--wrap=zpv_read -Wl,--wrap=zpv_write -Wl,--wrap=zpv_rename
 LDFLAGS_USERMOD += $(ZSVC_RUST_LIB) $(ZSVC_LWIP_LIB) $(ZSVC_MBED_LIB)
 LDFLAGS_USERMOD += -lpthread -ldl -lm -lrt -lutil -lgcc_s

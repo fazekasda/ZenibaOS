@@ -271,27 +271,29 @@ bool zr_worker_ready(void) {
 }
 
 #ifdef ZSVC_WORKFLOW
-// zns_tls_start() reads the trust anchor under the files lock. The linker wraps
-// count the anchor loads and those made with the lock held.
-void __real_zl_port_files_lock(void);
-void __real_zl_port_files_unlock(void);
+// zns_tls_start() reads the trust anchor under the files lock. The port functions
+// count the lock and the linker wraps count the anchor loads made with it held.
+// The lock itself is zltest.c's (zltest_port.c). The badge's mutex is not
+// recursive, so a lock taken while it is held is counted: there the core would
+// wait for itself.
+void zltest_files_lock(void);
+void zltest_files_unlock(void);
 zt_result_t __real_zt_load(zt_anchor_t *a);
 static uint32_t files_depth, trust_loads, trust_loads_locked;
 // The same for the saved-network files: a profile read, write or rename counts as
 // locked when it took the lock.
-static uint32_t files_taken, profile_ios, profile_ios_locked;
+static uint32_t files_taken, files_nested, profile_ios, profile_ios_locked;
 
-void __wrap_zl_port_files_lock(void);
-void __wrap_zl_port_files_lock(void) {
-    __real_zl_port_files_lock();
+void zl_port_files_lock(void) {
+    files_nested += files_depth != 0;
+    zltest_files_lock();
     files_depth++;
     files_taken++;
 }
 
-void __wrap_zl_port_files_unlock(void);
-void __wrap_zl_port_files_unlock(void) {
+void zl_port_files_unlock(void) {
     files_depth--;
-    __real_zl_port_files_unlock();
+    zltest_files_unlock();
 }
 
 zt_result_t __wrap_zt_load(zt_anchor_t *a);
@@ -2072,6 +2074,13 @@ static mp_obj_t t_profile_ios(void) {
     return mp_obj_new_tuple(2, items);
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_profile_ios_obj, t_profile_ios);
+
+// (how often the files lock is held now, how often it was taken while held)
+static mp_obj_t t_files_lock(void) {
+    mp_obj_t items[2] = {int_u(files_depth), int_u(files_nested)};
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_files_lock_obj, t_files_lock);
 #endif
 
 // Link faults for the scan adapter, as the driver and lwIP leave them after a
@@ -2209,6 +2218,7 @@ static const mp_rom_map_elem_t t_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_set_core), MP_ROM_PTR(&t_set_core_obj)},
     {MP_ROM_QSTR(MP_QSTR_trust_loads), MP_ROM_PTR(&t_trust_loads_obj)},
     {MP_ROM_QSTR(MP_QSTR_profile_ios), MP_ROM_PTR(&t_profile_ios_obj)},
+    {MP_ROM_QSTR(MP_QSTR_files_lock), MP_ROM_PTR(&t_files_lock_obj)},
 #endif
 };
 static MP_DEFINE_CONST_DICT(t_globals, t_globals_table);

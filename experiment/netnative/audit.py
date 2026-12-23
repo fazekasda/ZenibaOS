@@ -1352,10 +1352,10 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # Remeasured for K04, K05 and K07 on top (transfer ownership, the caller checks of
 # the network service, zeniba_wifi and the volume owner, the radio reading cache
 # and the files lock): firmware use +1,152 bytes, static SRAM +16 bytes, GC heap
-# -16 bytes.
+# -16 bytes. The scheduler lock around the files lock: firmware use +48 bytes.
 FULL_PINS = {
-    "firmware_use": 1861000,
-    "free": 236152,
+    "firmware_use": 1861048,
+    "free": 236104,
     "static_sram": 422612,
     "gc_heap": 75048,
     "ws_static": 35370,
@@ -1606,10 +1606,11 @@ CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # modules out. K03 and then K10 (HTTP clients wait for a session: 344 bytes of
 # flash and 1 byte of HTTP static) were measured on top.
 # K04, K05 and K07 on top: firmware use +600 bytes, static SRAM +16 bytes, which
-# also leave the GC heap.
+# also leave the GC heap. The scheduler lock around the files lock: firmware use
+# +48 bytes.
 CTF_PINS = {
-    "firmware_use": 1660328,
-    "free": 436824,
+    "firmware_use": 1660376,
+    "free": 436776,
     "static_sram": 367856,
     "gc_heap": 129804,
     "http_static": 43889,

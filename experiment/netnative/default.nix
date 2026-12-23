@@ -600,6 +600,7 @@ target_sources(usermod_zeniba INTERFACE
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_cover.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_cyw43_hook.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_stack_guard.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_files_guard.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/station.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/ipconfig.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/resolver.c
@@ -621,6 +622,11 @@ target_include_directories(usermod_zeniba INTERFACE
     ''${MICROPY_DIR}/lib/cyw43-driver/src)
 # zeniba_wifi and the facade of the apps raise one NetError.
 target_compile_definitions(usermod_zeniba INTERFACE ZWN_NETERROR_FROM_LEGACY)
+# Core 0 holds the loader's files lock with the scheduler locked (zeniba_files_guard.c).
+target_link_options(usermod_zeniba INTERFACE
+    "LINKER:--wrap=zl_port_files_lock"
+    "LINKER:--wrap=zl_port_files_unlock"
+)
 CMAKE
       '';
 
@@ -1418,6 +1424,17 @@ CMAKE
         fi
         grep -q '^FAIL znx_wifi_forget_all takes a frame of' stack-planted.txt
         cp stack.txt stack-planted.txt "$out/"
+
+        # K05: every use of the loader's files lock goes through the scheduler
+        # lock of zeniba_files_guard.c.
+        callers() {
+          awk -v to="<$1>" '/^[0-9a-f]+ <.*>:$/ { from = $2 } $NF == to && /\t(bl|b|b\.w|b\.n)\t/ { print from }' \
+            ${image}/zenibaos-netnative.dis | sort -u
+        }
+        for f in zl_port_files_lock zl_port_files_unlock; do
+          [ "$(callers $f)" = "<__wrap_$f>:" ] || { echo "$f is called past the guard: $(callers $f)"; exit 1; }
+          [ -n "$(callers __wrap_$f)" ] || { echo "nothing calls __wrap_$f"; exit 1; }
+        done
 
         cp ${netnativeInputSet} "$out/netnative-input-set.txt"
         cp ${candidateInputSet} "$out/candidate-input-set.txt"

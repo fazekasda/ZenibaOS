@@ -522,8 +522,10 @@ static void result_of(const zn_tls_client_t *c, zn_status_t st, size_t n, bool r
 // for its imports and assets under the loader's files lock. Core 0 reads the
 // trust anchor under it, and both cores the saved-network files (profile_vfs.h).
 // Without a worker loop no core 1 read can run, and the lock may not exist yet.
-// Core 1 calls into neither the transfer table nor the Settings rules with it
-// held, so this cannot deadlock with their locks.
+// The order is the transfer or Settings lock first, then this one. Core 1 calls
+// into neither with it held. Core 0 holds it with the scheduler locked
+// (zeniba_files_guard.c), so no callback that a filesystem call runs can take
+// them, or this lock again.
 bool zpv_port_lock(void) {
     bool locked = zr_worker_ready();
     if (locked) {

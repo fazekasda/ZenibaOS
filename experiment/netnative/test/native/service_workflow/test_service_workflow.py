@@ -143,11 +143,31 @@ files = {
     "apps/minutely/app.json": read(ROOT + "/apps/minutely/app.json"),
     "apps/minutely/worker.py": read(ROOT + "/apps/minutely/worker.py"),
     "apps/minutely/url.txt": (URL + "\n").encode(),
+    "apps/minutely/late.py": b"VALUE = 1\n",
+    "apps/minutely/inner.py": b"VALUE = 2\n",
     "apps/other/main.py": OTHER,
     "wifi.json": WIFI_JSON,
     "ca.der": CA,
 }
 volume(files, selection=("clock", "minutely"))
+
+# The block device runs `flash_event` on each transfer, before the mount binds it.
+import rp2
+
+flash_event = [None]
+
+
+def hooked(transfer):
+    def call(self, *args):
+        if flash_event[0] is not None:
+            flash_event[0]()
+        return transfer(self, *args)
+
+    return call
+
+
+rp2.Flash.readblocks = hooked(rp2.Flash.readblocks)
+rp2.Flash.writeblocks = hooked(rp2.Flash.writeblocks)
 
 # ---- boot: worker before networking, then the foreground --------------------
 
@@ -645,6 +665,119 @@ def stop_while(stage, reached):
 
 stop_while("TLS handshake", lambda st: st[P_ACCEPTED] == 1 and not st[P0_READY])
 stop_while("receiving", lambda st: st[P0_RESPONDED] and 0 < st[P0_OFF] < st[P0_LEN])
+
+# ---- scheduled callbacks and the files lock ---------------------------------
+
+# On the badge rp2_flash_readblocks() and writeblocks() run scheduled callbacks
+# (Timer, pin, micropython.schedule) on core 0, also in the middle of a read under
+# the files lock. That lock is not recursive, and core 1 takes it while it holds
+# the Settings lock. So no callback may run until core 0 has released it. Here the
+# block device is Python, and the VM runs a scheduled callback at its bytecode.
+import micropython
+import _zltest as zl
+
+
+def bound_to_worker(call):
+    zl.bind(WK)
+    try:
+        return call()
+    finally:
+        zl.bind(None)
+
+
+def during(outer, callback):
+    """Runs outer() and schedules callback at its first transfer under the lock."""
+    pending = [callback]
+
+    def event():
+        if pending and n.files_lock()[0]:
+            micropython.schedule(pending.pop(), None)
+            for _ in range(100):  # bytecode boundaries, where the VM looks for work
+                pass
+
+    flash_event[0] = event
+    try:
+        return outer()
+    finally:
+        flash_event[0] = None
+        for _ in range(100):
+            pass
+        check(not pending, "a transfer was made under the files lock")
+
+
+def callback_case(name, outer, module):
+    seen = {}
+
+    def callback(_):
+        seen["held"] = n.files_lock()[0]
+        nested = n.files_lock()[1]
+        seen["import"] = bound_to_worker(lambda: __import__(module).VALUE)
+        seen["asset"] = bound_to_worker(lambda: bytes(zl.read("url.txt")))
+        seen["nested"] = n.files_lock()[1] - nested
+        if not seen["held"]:  # under the lock the next two would be core 1's order reversed
+            seen["status"] = native_wifi.status()["link"]
+            seen["load"] = native_wifi.load() is not None
+
+    during(outer, callback)
+    check(seen.get("held") == 0,
+          "%s: the callback ran with the files lock free (held %s)" % (name, seen.get("held")))
+    check(seen["nested"] == 0, "%s: the callback waited for no lock of its own core" % name)
+    check(seen["asset"] == files["apps/minutely/url.txt"] and seen.get("load") is True
+          and seen.get("status") == native_wifi.status()["link"],
+          "%s: import, asset read, status() and load() ran in the callback" % name)
+    check(n.files_lock()[0] == 0, "%s: the files lock is free again" % name)
+
+
+callback_case("a saved-network read", native_wifi.load, "late")
+callback_case("an asset read", lambda: bound_to_worker(lambda: zl.read("url.txt")), "inner")
+callback_case("a saved-network write",
+              lambda: native_wifi.save(SSID, KEY, True), "late")
+
+
+def scheduler_runs():
+    ran = []
+    micropython.schedule(ran.append, True)
+    for _ in range(100):
+        pass
+    return ran == [True]
+
+
+def interrupted(outer):
+    def event():
+        if n.files_lock()[0]:
+            flash_event[0] = None
+            raise KeyboardInterrupt
+
+    flash_event[0] = event
+    try:
+        outer()
+        out = "ran"
+    except KeyboardInterrupt:
+        out = "KeyboardInterrupt"
+    except OSError:
+        out = "OSError"
+    except native_wifi.WifiError:
+        out = "WifiError"
+    check(flash_event[0] is None, "a transfer under the files lock raised")
+    flash_event[0] = None
+    return out
+
+
+# A Ctrl-C leaves the block device as an exception whatever the scheduler does.
+for name, outer in (("an asset read", lambda: bound_to_worker(lambda: zl.read("url.txt"))),
+                    ("a saved-network read", native_wifi.load)):
+    out = interrupted(outer)
+    check(n.files_lock()[0] == 0 and scheduler_runs(),
+          "%s: after an exception (%s) the lock is free and callbacks run" % (name, out))
+
+# Core 1 runs no scheduled work, and the lock would be core 0's too: it takes the
+# files lock and leaves the scheduler alone. This port has one thread, so the
+# callback that core 0 scheduled runs inside core 1's read.
+held = []
+n.set_core(1)
+during(native_wifi.load, lambda _: held.append(n.files_lock()[0]))
+n.set_core(0)
+check(held == [1], "core 1's read leaves the scheduler unlocked (%s)" % held)
 
 # ---- clean shutdown ---------------------------------------------------------
 
