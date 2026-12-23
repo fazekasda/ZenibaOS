@@ -1398,3 +1398,36 @@ fn launch_pending_covers_every_unacknowledged_launch() {
     assert!(!sup.launch_pending());
     notices(&mut sup);
 }
+
+/// The native network images gate a registry entry on launches of that entry
+/// only.
+#[test]
+fn launch_pending_for_one_reference_leaves_the_others_free() {
+    let mut sup = Supervisor::new();
+    let mut fake = FakeDispatcher::default();
+    assert!(!sup.launch_pending_for(None));
+
+    // A worker launch of app 2: reserved, handed out, acknowledged.
+    sup.spawn_worker(Requester::System, DASHBOARD).unwrap();
+    assert!(!sup.launch_pending_for(Some(CLOCK)));
+    assert!(sup.launch_pending_for(Some(DASHBOARD)));
+    assert!(sup.launch_pending_for(None));
+    fake.begin(&mut sup, Slot::Worker);
+    assert!(!sup.launch_pending_for(Some(CLOCK)));
+    assert!(sup.launch_pending_for(Some(DASHBOARD)));
+    fake.finish(&mut sup, Slot::Worker);
+    assert!(!sup.launch_pending_for(Some(DASHBOARD)));
+    assert!(!sup.launch_pending_for(None));
+
+    // A foreground launch queued behind a busy one.
+    let mut sup = Supervisor::new();
+    let mut fake = FakeDispatcher::default();
+    let clock = started(sup.launch_foreground(CLOCK));
+    fake.run(&mut sup);
+    sup.post_event(clock, tick(0)).unwrap();
+    fake.begin(&mut sup, Slot::Foreground);
+    assert_eq!(sup.launch_foreground(LAUNCHER), ForegroundLaunch::Queued);
+    assert!(sup.launch_pending_for(Some(LAUNCHER)));
+    assert!(!sup.launch_pending_for(Some(CLOCK)));
+    assert!(!sup.launch_pending_for(Some(DASHBOARD)));
+}

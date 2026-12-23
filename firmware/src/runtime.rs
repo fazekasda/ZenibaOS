@@ -452,6 +452,15 @@ mod exports {
             None => 0,
         }
     }
+
+    /// 1 while a queued or unacknowledged launch uses the registry entry
+    /// `app`. For the native network images; last in this module so that the
+    /// V1 build keeps its line numbers.
+    #[cfg(feature = "net_native")]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zeniba_sv_launch_pending_for(app: u32) -> i32 {
+        i32::from(supervisor().launch_pending_for(Some(AppRef(app))))
+    }
 }
 
 #[cfg(test)]

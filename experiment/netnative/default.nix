@@ -559,6 +559,7 @@ let
             ./patches/k03-runtime-stack.patch
             ./patches/k03-http-header.patch
             ./patches/k11-runtime-panic.patch
+            ./patches/launch-pending-runtime.patch
             ./stack
             ./panic/zeniba_panic.c
             ./panic/zeniba_panic.h
@@ -585,6 +586,9 @@ let
         # K11: a Rust panic reboots the badge and the next boot reports it.
         cp "$src/experiment/netnative/panic/"zeniba_panic.[ch] "$out/runtime/"
         (cd "$out/runtime" && patch -s -p3 --fuzz=0 --no-backup-if-mismatch < "$src/experiment/netnative/patches/k11-runtime-panic.patch")
+        # A pending launch blocks only the registry entry that it uses.
+        (cd "$out/runtime" && patch -s -p3 --fuzz=0 --no-backup-if-mismatch < "$src/experiment/netnative/patches/launch-pending-runtime.patch")
+        grep -q 'zeniba_sv_launch_pending_for((uint32_t)app)' "$out/runtime/zeniba_runtime.c"
         grep -q 'zns_vm_start();' "$out/runtime/zeniba_runtime.c"
         grep -q 'zns_vm_end();' "$out/runtime/zeniba_runtime.c"
         test "$(grep -c 'znlg_owner_stopped(' "$out/runtime/zeniba_runtime.c")" -eq 2
