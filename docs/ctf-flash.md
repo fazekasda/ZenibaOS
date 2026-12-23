@@ -181,6 +181,7 @@ fixes both.
 - `ctf/stack.py` reads the disassembly of both images. Their checks fail for a
   function frame over 1,024 bytes that has no listed exception, for a native call
   over 8,192 bytes, and when less than 3,072 bytes would be left in the worst case.
+  [What the figures cover](#what-the-figures-cover) says what they leave out.
 
 The deepest static path of a call from Python, in bytes, without the Python above it:
 
@@ -201,9 +202,9 @@ The worst case on core 0, with Python at its limit:
 | Python at its limit, and the last call over it | 12,312 | 12,312 |
 | The deepest native call | 6,728 | 7,280 |
 | The deepest native call where PendSV can come in, with PendSV | 9,556 | 9,404 |
-| One more interrupt | 396 | 396 |
-| Sum, with the larger of the two rows above | 22,264 | 22,112 |
-| Free of 26,624 | 4,360 | 4,512 |
+| One more interrupt | 404 | 404 |
+| Sum, with the larger of the two rows above | 22,272 | 22,120 |
+| Free of 26,624 | 4,352 | 4,504 |
 
 The stack takes 14,336 bytes more SRAM, and the records about 2,800. Both come from
 the SRAM range below the stack. It holds the Python heap only on a badge whose PSRAM
@@ -212,6 +213,59 @@ did not come up. That heap shrinks from 221,244 to 204,108 bytes in
 
 No V1 image has these paths. V1's Wi-Fi settings are Python code. V1 badge runs used
 up to 4,864 bytes of this stack.
+
+#### What the figures cover
+
+The sum is not a bound for all that these images can run. It covers ZenibaOS's own
+natives, the entries of the access point, PendSV and the interrupt handlers, as
+`ctf/stack.py` reads them. The guard is for the rest. The rest is:
+
+- In the vendor's code the audit follows a call through a pointer only where it has
+  an entry for it. In these two images, 353 functions have a call without an entry or
+  a frame of a size that is only known when they run, and the audit skips that. It
+  skips 22 loops too. It prints both numbers and fails when they change.
+- The compiler and an import count as nothing. So do Python callbacks, which Python's
+  own limit holds to the upper 12 KiB, a `hard=True` interrupt handler included.
+- A native finaliser runs while a native call waits, so it comes on top of that call,
+  and counts as nothing.
+
+The finalisers were counted once by hand on these two images, with 296 bytes from the
+wait to the finaliser. No check repeats it.
+
+| Finaliser | Bytes | Where PendSV can come in |
+| --- | --- | --- |
+| `network.PPP` | 4,744 | 1,376 |
+| A file of the settings volume (littlefs) | 2,328 | 2,328 |
+| An SSL socket | 2,032 | 560 |
+| A socket | 1,992 | 40 |
+| A file of the app volume (FAT) | 1,136 | 1,136 |
+
+With the deepest of these on top of the deepest wait, the free stack is 3,224 bytes in
+`tufty2350-netnative` and 2,756 in this image. So nothing overflows, but this image is
+then under the 3,072 bytes of margin. That takes an app that makes a `network.PPP`
+and drops it while it is active. Without such an app, 3,224 and 3,440 bytes stay
+free.
+
+#### What restarts the badge now
+
+Before K03 an overflow ran into the memory below the stack. On a badge with PSRAM
+nothing used that memory, so some programs that overflowed did no harm. They restart
+the badge now:
+
+- A filled `framebuf.poly()` with a few thousand vertices. It takes 4 bytes of stack
+  for each vertex (`extmod/modframebuf.c`). About 3,500 are enough from deep Python,
+  and about 6,000 from anywhere.
+- Deep native recursion that does not call `mp_cstack_check()`.
+
+Nothing limits repeated restarts. An app that starts at each boot and overflows
+restarts the badge again and again. Hold C while the badge starts. The recovery screen
+opens before the saved apps, their extensions and the Wi-Fi join. A double tap of RESET
+starts USB disk mode, also before them ([Recovery](author-guide.md#recovery)). Then
+remove the app or take it out of Boot apps. This is from the source: the frozen
+`boot.py` and `main.py` run, not those on a volume, and the shell reads button C before
+it starts an app. It was not tried on a badge with a real overflow. A path of the
+firmware that overflows before the shell reads the button would need new firmware:
+HOME/BOOT with RESET opens the boot ROM drive before any firmware runs.
 
 ### The store and the mailbox
 
@@ -237,12 +291,12 @@ The deepest ways to that rename:
 | Python frames, 184 to 248 each | 3,056 | 2,504 | 2,504 |
 | Closure, method and `fn(*args)` calls, and for Citizen the C under its callback | 240 | 328 | 600 |
 | The rename | 2,576 | 2,576 | 2,576 |
-| One other interrupt, with what the processor saves | 396 | 396 | 396 |
-| PendSV on the station, with what the processor saves | 4,636 | 4,636 | 4,636 |
-| **Sum on the station** | 11,120 | 10,656 | 10,928 |
-| Free of 26,624 on the station | 15,504 | 15,968 | 15,696 |
-| Sum with the hotspot up, where PendSV takes 3,068 | 9,552 | 9,088 | 9,360 |
-| Free of 26,624 with the hotspot up | 17,072 | 17,536 | 17,264 |
+| One other interrupt, with what the processor saves | 404 | 404 | 404 |
+| PendSV on the station, with what the processor saves | 5,148 | 5,148 | 5,148 |
+| **Sum on the station** | 11,640 | 11,176 | 11,448 |
+| Free of 26,624 on the station | 14,984 | 15,448 | 15,176 |
+| Sum with the hotspot up, where PendSV takes 3,068 | 9,560 | 9,096 | 9,368 |
+| Free of 26,624 with the hotspot up | 17,064 | 17,528 | 17,256 |
 
 Before K03 the stack had 12,288 bytes and only an award with the hotspot up left the
 3,072 free bytes that the audit asks for. V1 writes its settings with the same rename.

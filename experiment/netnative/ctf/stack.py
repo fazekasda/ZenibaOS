@@ -12,9 +12,16 @@ there. What it takes has to fit below, together with PendSV, which runs the driv
 poll, lwIP and, in the CTF image, the DHCP server, and one more interrupt. The guard
 faults on the first byte that does not fit (stack/zeniba_stack_guard.h).
 
-What the disassembly does not say is written down below and in stack_natives.py. All of
-it is checked: a call through a pointer that nothing explains fails, and so does a name
-that a chain reaches and the image does not have.
+What the disassembly does not say is written down below and in stack_natives.py. The
+figure is not a bound for all that the image can run. It covers ZenibaOS's own natives,
+the entries of the access point, PendSV and the interrupts in IRQS. There a call through
+a pointer that nothing explains fails, and so does a name that a chain reaches and the
+image does not have. The vendor's functions are followed only where their pointer calls
+have an entry. The other pointer calls, the frames of a size that is only known when
+they run, and the loops without an entry count as nothing. The report gives their
+number, which VENDOR_GAPS pins. The compiler, an import, and the finalisers and Python
+callbacks that run at a wait count as nothing too. The guard faults when any of these
+does not fit.
 
   CALLS   where a call through a pointer goes. A number stands for a depth in bytes.
   ENDS    functions that count as nothing, with the reason.
@@ -159,6 +166,13 @@ CALLS = {
     "PendSV_Handler": ["cyw43_poll_func", "soft_timer_handler"],
     "soft_timer_handler": ["mp_network_soft_timer_callback"],
     "mp_pairheap_meld": ["soft_timer_lt"],
+    # The alarm pool serves sleeps of the Pico SDK, machine.Timer and the double tap of
+    # RESET. lightsleep() and the soft timer have a hardware alarm of their own.
+    "alarm_pool_irq_handler": ["alarm_callback", "alarm_clear_double_tap", "sleep_until_callback"],
+    "hardware_alarm_irq_handler": ["alarm_sleep_callback", "soft_timer_hardware_callback"],
+    # Turns the interrupt off again when its Python handler failed.
+    "mp_irq_handler": ["machine_pin_irq_trigger", "machine_i2c_target_irq_trigger", "rp2_dma_irq_trigger",
+                       "rp2_pio_irq_trigger", "rp2_state_machine_irq_trigger", "uart_irq_trigger"],
     # A call into the boot ROM.
     "rom_get_boot_random": [64],
 }
@@ -175,8 +189,9 @@ ENDS = {
     "cyw43_bluetooth_hci_process": "Bluetooth",
     "mp_os_dupterm_tx_strn": "a second console (WebREPL)",
     "mp_print_float": "no message of these paths has a %f",
-    # Counted with the Python above.
-    "mp_handle_pending": "a callback of Python",
+    # A callback of Python is counted with the Python above. A native finaliser runs from
+    # here too, at a wait inside a native call, and counts as nothing: docs/ctf-flash.md.
+    "mp_handle_pending": "a callback of Python or a finaliser",
 }
 # A call that takes one branch of the callee only.
 EDGES = {
@@ -235,7 +250,17 @@ ROOTS = {
     "Sleep, USB and shutdown": ("sv_shutdown", "stop_service", "znrc_stop"),
     "soft reset": ("zns_vm_end", "stop_service", "znrc_stop"),
 }
-IRQS = ("dcd_rp2040_irq", "display_dma_irq", "display_te_irq", "input_gpio_irq", "zeniba_park_isr_c")
+# The interrupt handlers of the image. They have the SDK's default priority, so one of
+# them at a time comes over PendSV or over Python. The park interrupt has PendSV's, the
+# lowest. The watchdog of the CTF radio has the highest and can come over another, but it
+# restarts the badge. The handlers of a shared interrupt (GPIO, DMA, USB) run one after
+# the other, each on the SDK's stub, which keeps CHAIN bytes. A hard=True handler in
+# Python counts as nothing here (mp_irq_dispatch in ENDS).
+IRQS = ("dcd_rp2040_irq", "display_dma_irq", "display_te_irq", "input_gpio_irq", "gpio_irq_handler", "gpio_irq",
+        "alarm_pool_irq_handler", "hardware_alarm_irq_handler", "rp2_dma_irq_handler", "dma_irq0_handler",
+        "dma_irq1_handler", "uart0_irq_handler", "uart1_irq_handler", "pio0_irq0", "pio1_irq0", "pio2_irq0",
+        "i2c_target_irq_handler", "multicore_lockout_handler", "zeniba_park_isr_c")
+CHAIN = 8
 AP_IRQS = ("guard_expired",)
 # Python's own limit (mp_cstack_init_with_top() in main()), and what the last call that
 # passes it can add: the frames of mp_execute_bytecode, fun_bc_call and
@@ -285,6 +310,10 @@ UNREAD = {
     "zf_trampoline": "changes to the stack of the flash service",
     "__restore_core_regs": "the unwinder of C++",
 }
+# What the walk of the vendor's functions skips: how many functions have a pointer call
+# that CALLS does not name or a frame of a size only known when it runs, and how many
+# loops LOOPS does not name. More or fewer fails, so that a change is seen.
+VENDOR_GAPS = (353, 22)
 # Fewer native calls than this, and the link map was not read right.
 NATIVES, STATION_NATIVES = 300, 250
 
@@ -737,10 +766,10 @@ def ours(img, linkmap):
 
 
 def measure(lines, elf, linkmap, ap=True):
-    """({what: bytes}, {what: chain}, problems). A root has two figures: its deepest
-    point, and with ", then PendSV" the deepest one where PendSV can come in. The code
-    that waits for the radio holds PendSV off, so the two do not add up. ap is False
-    for an image with no access point."""
+    """({what: bytes}, {what: chain}, problems, gaps of the vendor). A root has two
+    figures: its deepest point, and with ", then PendSV" the deepest one where PendSV can
+    come in. The code that waits for the radio holds PendSV off, so the two do not add
+    up. ap is False for an image with no access point."""
     lines, problems, size, chains = list(lines), [], {}, {}
     img = image(lines, elf, AP_ONLY, HANDED_UP_STATION, partial=not ap)
     images = {"station": img}
@@ -758,7 +787,7 @@ def measure(lines, elf, linkmap, ap=True):
             note(what + ", then PendSV", above + i.before_pendsv(path[-1]), ())
     for mode, i in images.items():
         size["PendSV, " + mode], chains["PendSV, " + mode] = i.deepest("PendSV_Handler")
-    size["another interrupt"] = max(img.deepest(i)[0] for i in IRQS + (AP_IRQS if ap else ()))
+    size["another interrupt"] = CHAIN + max(img.deepest(i)[0] for i in IRQS + (AP_IRQS if ap else ()))
     own, vendor = ours(img, linkmap)
     if len(own) < (NATIVES if ap else STATION_NATIVES):
         problems.append("only %d native calls found: the link map is not read right" % len(own))
@@ -772,11 +801,16 @@ def measure(lines, elf, linkmap, ap=True):
                      for k, v in sorted(i.undeclared.items())]
         problems += ["a loop that LOOPS does not name: " + " > ".join(v) for v in i.cycles.values()]
     # The vendor's as far as the calls have a name or an entry above.
+    known = set(img.undeclared), set(img.cycles)
     for name in vendor:
         note("calls of the vendor", *img.deepest(name))
         n, chain, _ = img.search(name, (), 0, img.budget, True)
         note("calls of the vendor, then PendSV", n, chain)
-    return size, chains, sorted(set(problems)) + frames(img, ap) + guard(img, elf)
+    gaps = len(set(img.undeclared) - known[0]), len(set(img.cycles) - known[1])
+    if gaps != VENDOR_GAPS:
+        problems.append("the walk skips %d pointer calls or variable frames and %d loops of the vendor, "
+                        "not the %d and %d of VENDOR_GAPS" % (gaps + VENDOR_GAPS))
+    return size, chains, sorted(set(problems)) + frames(img, ap) + guard(img, elf), gaps
 
 
 def frames(img, ap=True):
@@ -868,7 +902,7 @@ def limits(size):
 def check(lines, elf, linkmap, show=False, ap=True):
     """(report, problems)."""
     try:
-        size, chains, problems = measure(lines, elf, linkmap, ap)
+        size, chains, problems, gaps = measure(lines, elf, linkmap, ap)
     except Unknown as e:
         return [], ["core 0's stack: %s" % e]
     report = []
@@ -878,6 +912,7 @@ def check(lines, elf, linkmap, show=False, ap=True):
             report.append("   " + " > ".join("%s %d" % (f, d) for d, f in chains[what] if d))
     report.append("core 0 stack: all of it, with Python at its limit of %d: %d of %d bytes, %d free"
                   % (PYTHON_LIMIT, total(size), STACK, STACK - total(size)))
+    report.append("core 0 stack: not followed in the vendor's code: %d pointer calls or variable frames, %d loops" % gaps)
     return report, problems + limits(size)
 
 

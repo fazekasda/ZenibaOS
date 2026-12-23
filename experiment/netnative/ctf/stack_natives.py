@@ -133,7 +133,7 @@ METHOD = ("mp_call_method_n_kw",) + CALL
 FILES = [METHOD + (f,) for f in ("fat_vfs_open", "fat_vfs_remove", "fat_vfs_rename", "mp_stream_close", "stream_readinto",
                                  "stream_write_method", "stream_flush")]
 EDGES = {
-    # Finalisers run from a callback, on top of Python alone (finalise_node_cb).
+    # A collection only queues a finaliser. It runs from mp_handle_pending (stack.py).
     ("gc_collect_end", "__mp_load_method_maybe_veneer"): None,
     ("gc_collect_end", "__mp_call_function_1_protected_veneer"): None,
     ("gc_collect_end", "mp_load_method_maybe"): None,

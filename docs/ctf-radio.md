@@ -384,8 +384,10 @@ Core 0 has 26,624 bytes of stack and a guard below it (K03,
 [ctf-flash.md](ctf-flash.md#stack)). It had 12,288 and no guard. The access point runs
 there. `experiment/netnative/ctf/stack.py` reads the disassembly of the linked image,
 so C, Rust, inlining and link time optimization are all as they are in the image. It
-follows every branch and every call, knows where each call through a pointer goes, and
-fails for one it does not know.
+follows every branch and every call. In ZenibaOS's natives, the paths of the access
+point, PendSV and the interrupts it knows where each call through a pointer goes, and
+fails for one it does not know. The figures are not a bound for everything else:
+[ctf-flash.md](ctf-flash.md#what-the-figures-cover) says what they leave out.
 
 | Path | Deepest | Deepest where PendSV can come in |
 | --- | --- | --- |
@@ -402,12 +404,12 @@ PendSV runs the driver, lwIP and the DHCP server on the same stack:
 | --- | --- |
 | PendSV, station | 5,040 B |
 | PendSV, access point, the DHCP server included | 2,960 B |
-| Another interrupt | 288 B |
+| Another interrupt | 296 B |
 
-**The largest chain takes 22,112 of 26,624 bytes.** It is Python at its limit of
+**The largest chain takes 22,120 of 26,624 bytes.** It is Python at its limit of
 12,032 bytes with 280 for the last call over it, 4,256 bytes of a native call where
-PendSV can come in, 5,040 bytes of PendSV, 288 bytes of one more interrupt and twice
-the 108 bytes that the processor saves when an interrupt comes in. 4,512 bytes stay
+PendSV can come in, 5,040 bytes of PendSV, 296 bytes of one more interrupt and twice
+the 108 bytes that the processor saves when an interrupt comes in. 4,504 bytes stay
 free. The check fails if less than 3,072 bytes are left, if one part grows past its
 limit in `LIMITS`, or if one function takes a frame over 1,024 bytes that `FRAMES`
 does not list.
@@ -432,7 +434,7 @@ These parts hold for any path of core 0 in this image:
 | --- | --- | --- |
 | PendSV, station | 5,040 | Every path on which PendSV can come in while the station is on. It is one packet and the packets that come in while the driver waits. |
 | PendSV, access point | 2,960 | The same while the access point is up |
-| Another interrupt | 288 | Every path |
+| Another interrupt | 296 | Every path |
 | Saved by the processor | 108 | Each of the two interrupts |
 | Python | 12,312 | Its limit of 12,032 and the last call over it |
 
@@ -612,7 +614,7 @@ pairs, separated by a space. A value has no space.
     press Ctrl-D, which starts the shell again and begins a new measurement, and launch the
     worker for the next step. Read it before step 5, after step 10, and before each row of step
     11 that resets the badge. Read it before step 12, since the Settings calls go deeper.
-    Expected: at most 22,112, and `_zeniba.stats()["stack_fault"]` is `None`. An
+    Expected: at most 22,120, and `_zeniba.stats()["stack_fault"]` is `None`. An
     overflow restarts the badge and `stack_fault` names the address after it.
 17. **bench.** Look for the line `ZenibaOS: the radio was not shown to be off; rebooting` in
     the console log of the whole session. Each one is a finding, although the badge did
