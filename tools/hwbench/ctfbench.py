@@ -127,15 +127,24 @@ class Results:
     def __init__(self, out=print, mask=None):
         self.cases = {}
         self.out = out
-        self.secrets = []
+        self.secrets = []  # never written; the session checks for them too
+        # Masked, but not for the session's check: a connection can be named
+        # like a word of a case.
+        self.names = []
 
-    def mask(self, text):
-        for s in self.secrets:
-            text = re.sub(re.escape(s), "[redacted]", text, flags=re.IGNORECASE)
-        return text
+    def mask(self, value):
+        """value with every secret and name replaced in each of its strings."""
+        if isinstance(value, dict):
+            return {k: self.mask(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.mask(v) for v in value]
+        if isinstance(value, str):
+            for s in self.secrets + self.names:
+                value = re.sub(re.escape(s), "[redacted]", value, flags=re.IGNORECASE)
+        return value
 
     def add(self, case, verdict, note="", data=None, way=""):
-        data = json.loads(self.mask(json.dumps(data or {})))
+        data = self.mask(json.loads(json.dumps(data or {})))
         note = self.mask(note)
         self.cases[case] = {"id": case, "title": dict(CASES).get(case, case), "verdict": verdict, "note": note,
                             "data": data, "way": way}
@@ -165,18 +174,30 @@ class Results:
         return 2 if any(c["verdict"] == "skip" and c["id"] not in optional for c in rows) else 0
 
     def write(self, session):
-        rows = self.finish()
-        session.add_redactions(self.secrets)
-        for c in rows:
-            session.record(c["id"], phase=PHASE, title=c["title"], kind="auto", verdict=c["verdict"],
-                           observed=("not checked: " if c["verdict"] == "skip" else "") + c["note"],
-                           data=dict(c["data"], way=c["way"]) if c["way"] else c["data"])
-        for name, text in (("results.json", json.dumps({"task": PHASE, "info": session.info, "cases": rows},
-                                                       indent=2, sort_keys=True) + "\n"),
-                           ("report.md", report.render(session))):
+        """results.json first, which needs nothing from the session, then the
+        session's records and report.md. Returns the cases that the session
+        refused to record."""
+        # Again: a secret can be newer than a case that holds it.
+        rows = [{k: v if k in ("id", "verdict") else self.mask(v) for k, v in c.items()} for c in self.finish()]
+
+        def put(name, text):
             fd = os.open(str(session.path / name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as f:
                 f.write(text)
+
+        put("results.json", json.dumps({"task": PHASE, "info": session.info, "cases": rows},
+                                       indent=2, sort_keys=True) + "\n")
+        session.add_redactions(self.secrets)
+        refused = []
+        for c in rows:
+            try:
+                session.record(c["id"], phase=PHASE, title=c["title"], kind="auto", verdict=c["verdict"],
+                               observed=("not checked: " if c["verdict"] == "skip" else "") + c["note"],
+                               data=dict(c["data"], way=c["way"]) if c["way"] else c["data"])
+            except evidence.SessionError:
+                refused.append(c["id"])
+        put("report.md", report.render(session))
+        return refused
 
 
 def bound(kind, iface):
@@ -345,21 +366,28 @@ class Bench:
                 way = None
         finally:
             self.laptop.route(False, check=False)
-        self.results.add("join.no-internet", "fail" if way or dns else "pass",
-                         "with the badge as next hop, an outside address does not answer, and the badge answers no DNS",
+        self.results.add("join.no-internet", "fail" if way or dns else "skip" if dns is None else "pass",
+                         "with the badge as next hop, an outside address does not answer, and the badge answers no DNS"
+                         if dns is not None else "the DNS query could not be sent or its answer not awaited",
                          {"tcp": way or "no answer", "dns_answer": dns})
 
     def dns_answers(self, address):
+        """True, False if nothing came in time, None if it cannot be told."""
         query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
         with bound(socket.SOCK_DGRAM, self.iface) as s:
             try:
                 s.bind((address, 0))
                 s.settimeout(3)
                 s.sendto(query, (ctflaptop.BADGE_IP, 53))
+            except OSError:
+                return None
+            try:
                 s.recvfrom(512)
                 return True
-            except OSError:
+            except TimeoutError:
                 return False
+            except OSError:
+                return None
 
     def play(self, address):
         def connect():
@@ -455,6 +483,9 @@ class Bench:
             at = action()
         except NotChecked as e:
             self.results.add(case, "skip", str(e), way=self.way)
+            # The badge sits at the prompt with the hotspot up, and its guard
+            # would restart it in the middle of the next case.
+            self.driver.restart()
             return
         verdict, note, data = self.watch_gone(at, LIMITS[case])
         parts = [(verdict, note)]
@@ -765,7 +796,7 @@ def cmd_run(args, out=print):
     results = Results(out)
     results.secrets.append(args.serial)  # the port and the backup folder have it in their names
     if len(info["connection"]) >= 4:
-        results.secrets.append(info["connection"])  # often the name of a home network
+        results.names.append(info["connection"])  # often the name of a home network
     touched = session = False
     try:
         version, machine = identity(driver, args.expect_version)
@@ -817,8 +848,10 @@ def cmd_run(args, out=print):
             signal.signal(signal.SIGINT, signal.default_int_handler)
     code = results.exit_code(args.monitor)
     if session:
-        results.write(session)
+        refused = results.write(session)
         out("Results: %s/results.json and report.md" % session.path)
+        if refused:
+            out("Only in results.json: %s" % ", ".join(refused))
     if code == 2:
         out("Not every required case was checked.")
     return code

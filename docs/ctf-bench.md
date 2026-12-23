@@ -15,7 +15,22 @@
 
 The run adds two players with points to the season in `settings.json`. It refuses a season whose name does not begin with `bench-`, and one that already has scores. It never writes or removes a season file itself.
 
-**First run.** Make a backup with your own settings in place and keep it. Then select **USB disk mode** on the badge. The desktop may mount the drive by itself. If not:
+**First run.** Prepare the terminal, from the repository root:
+
+```sh
+nix develop .#bench
+mkdir -m 700 "$HOME/ctf-bench"      # once; outside of every Git repository
+export BENCH="$HOME/ctf-bench"
+ls /dev/serial/by-id                # the badge is usb-..._SERIAL-if00
+```
+
+Make a backup with your own settings in place and keep it:
+
+```sh
+python3 tools/hwbench/ctfbench.py backup --serial SERIAL --go
+```
+
+Then select **USB disk mode** on the badge. The desktop may mount the drive by itself. If not:
 
 ```sh
 lsblk -o PATH,LABEL,TRAN,SERIAL,MOUNTPOINTS    # the USB disk with the badge's serial number
@@ -41,9 +56,14 @@ From the repository root:
 
 ```sh
 nix develop .#bench
-export BENCH=/path/to/private/bench        # mode 700, outside of every Git repository
+export BENCH="$HOME/ctf-bench"             # made with mkdir -m 700, outside of every Git repository
+ls /dev/serial/by-id                       # SERIAL is in usb-..._SERIAL-if00
 
-# 1. Copy both volumes of the badge. The run refuses without this copy.
+# 0. Before the first run: keep a backup with your own settings, then set the
+#    bench season over USB. See "Set the badge for a run" above.
+
+# 1. Copy both volumes of the badge, after the season edit. The run refuses
+#    without this copy.
 python3 tools/hwbench/ctfbench.py backup --serial SERIAL --go
 
 # 2. Look at what the run will do. Without --go nothing is touched.
@@ -93,9 +113,10 @@ With `--hands` the badge runs its own `main.py`, and the run prints one numbered
 
 Every socket of the test is tied to `--iface` (`SO_BINDTODEVICE`), and nothing is sent if that fails. The run refuses a route on another interface that covers `192.168.4.1`, wider prefixes included, and after joining it also asks `ip route get`, which follows policy routing. A VPN that takes over all addresses has to be off.
 
-It records the state in `$BENCH/ctf-network.json` first and restores it at the end, after an error and after Ctrl-C. After a killed run or a power cut:
+It records the state in `$BENCH/ctf-network.json` first and restores it at the end, after an error and after Ctrl-C. After a killed run or a power cut, **the badge's hotspot can still be on: press RESET on the badge.** Then restore the laptop. A new terminal needs `nix develop .#bench` and `BENCH` set again:
 
 ```sh
+export BENCH="$HOME/ctf-bench"
 python3 tools/hwbench/ctfbench.py restore
 ```
 

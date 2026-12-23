@@ -70,8 +70,10 @@ class Driver:
 
     def __init__(self, world):
         self.world, self.link = world, Link(world)
+        self.log = []
 
     def act(self, name, up):
+        self.log.append(name)
         if name not in self.world.broken:
             self.world.up = up
         self.world.now += 1
@@ -84,6 +86,7 @@ class Driver:
         pass
 
     def restart(self):
+        self.log.append("restart")
         self.world.up = "autostart" in self.world.broken
 
     def start(self):
@@ -142,6 +145,7 @@ class Driver:
         self.world.now += 1
 
     def fault(self):
+        self.log.append("fault")
         if "fault" not in self.world.broken and "no-fault" not in self.world.broken:
             self.world.up = False
 
@@ -263,8 +267,8 @@ class JoinTest(unittest.TestCase):
 
 
 class Socket:
-    def __init__(self, log, refuse):
-        self.log, self.refuse = log, refuse
+    def __init__(self, log, refuse, fails=None):
+        self.log, self.refuse, self.fails = log, refuse, fails or {}
 
     def setsockopt(self, *args):
         if self.refuse:
@@ -272,10 +276,15 @@ class Socket:
         self.log.append(args)
 
     def recvfrom(self, size):
-        raise TimeoutError
+        raise self.fails.get("recvfrom", TimeoutError())
 
     def __getattr__(self, name):
-        return lambda *args: self.log.append((name,))
+        def call(*args):
+            if name in self.fails:
+                raise self.fails[name]
+            self.log.append((name,))
+
+        return call
 
     def __enter__(self):
         return self
@@ -316,6 +325,18 @@ class OnlyTheBadgeTest(unittest.TestCase):
         self.assertFalse(issubclass(ctfbench.NotBound, OSError))  # or it would pass for a refusal
 
 
+class DnsTest(unittest.TestCase):
+    def test_only_a_receive_timeout_is_no_answer(self):
+        for fails, want in (({}, False), ({"sendto": OSError("unreachable")}, None),
+                            ({"bind": OSError("no address")}, None), ({"recvfrom": ConnectionRefusedError()}, None),
+                            ({"sendto": TimeoutError()}, None)):
+            b, results = bench(World())
+            with mock.patch.object(ctfbench.socket, "socket", lambda *a: Socket([], False, fails)):
+                self.assertIs(b.dns_answers("192.168.4.16"), want, fails)
+                b.no_internet("192.168.4.16")
+            self.assertEqual(verdicts(results)["join.no-internet"], "pass" if want is False else "skip", fails)
+
+
 class EndTest(unittest.TestCase):
     def ends(self, *broken):
         world = World(*broken)
@@ -351,6 +372,13 @@ class EndTest(unittest.TestCase):
         got, results = self.ends("no-fault")
         self.assertEqual(got["end.fault"], "skip")
         self.assertIn("did not fault: OSError", results.cases["end.fault"]["note"])
+
+    def test_an_end_that_was_not_caused_leaves_no_hotspot_behind(self):
+        world = World("no-fault")
+        b, _ = bench(world)
+        b.ends()
+        log = b.driver.log
+        self.assertEqual(log[log.index("fault") + 1], "restart")
 
     def test_coming_back_by_itself_or_losing_scores_fails(self):
         for fault in ("autostart", "lost"):
@@ -400,6 +428,41 @@ class ResultsTest(unittest.TestCase):
         self.assertEqual(results.exit_code(None), 2)
         results.add("restore.badge", "fail")
         self.assertEqual(results.exit_code(None), 1)
+
+
+class WriteTest(unittest.TestCase):
+    def written(self, results):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = evidence.Session.create(os.path.join(tmp, "s"), info={})
+            refused = results.write(session)
+            rows = json.loads((session.path / "results.json").read_text())["cases"]
+            report = (session.path / "report.md").read_text()
+            return refused, rows, report, [s["step"] for s in session.steps()]
+
+    def results(self, names=(), secrets=()):
+        results = ctfbench.Results(out=lambda line: None)
+        results.names += names
+        results.secrets += secrets
+        for case, _ in ctfbench.CASES:
+            results.add(case, "pass", "Sleep on Hotspot", {"seen": True, "freq_mhz": 2452, "list": ["Sleep"]})
+        return results
+
+    def test_a_connection_named_like_a_case_loses_nothing(self):
+        names = ["Sleep", "Hotspot", "true", "2452", "pass", "auto", "CTF22"]
+        refused, rows, report, steps = self.written(self.results(names))
+        self.assertEqual((refused, len(rows), steps), ([], len(ctfbench.CASES), [c for c, _ in ctfbench.CASES]))
+        for row in rows:
+            for name in ("Sleep", "Hotspot"):
+                self.assertNotIn(name, row["title"] + row["note"] + json.dumps(row["data"]))
+        self.assertEqual(rows[0]["data"]["freq_mhz"], 2452)
+        self.assertIn("end.sleep", report)
+
+    def test_a_record_that_the_session_refuses_is_still_in_the_results(self):
+        refused, rows, report, steps = self.written(self.results(secrets=["end.sleep"]))
+        self.assertEqual(refused, ["end.sleep"])
+        self.assertEqual(len(rows), len(ctfbench.CASES))
+        self.assertEqual(len(steps), len(ctfbench.CASES) - 1)
+        self.assertIn("end.reset", report)
 
 
 class CommandTest(unittest.TestCase):
