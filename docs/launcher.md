@@ -119,6 +119,35 @@ Once a launch has been acknowledged, and the shell has taken its started or fail
 
 A guest that spawns an owned worker by app reference gets whatever the reference names at that moment. The shell therefore keeps a third reference, `OWNED_REF` (3), pointed at the launching foreground's own worker entry ([owned workers](#reserved-rows-and-owned-workers)).
 
+## A stuck app (native network images)
+
+The native network images (`tufty2350-netnative`, `-netnative-full`, `-ctf`) watch HOME from a 50 ms timer interrupt, so it works while the VM never returns to the shell. The timer counts only while HOME is down and one foreground callback has not returned. A responsive app returns between samples, so a long press keeps its present meaning, and C at start-up and double-tap RESET are unchanged.
+
+| HOME held in one callback | What happens |
+| --- | --- |
+| 2 s | A `KeyboardInterrupt` in the app. If it leaves the callback, the app is stopped and the launcher says it did not respond. The HOME press of the hold is dropped. An app can catch it. |
+| 4 s | A [VM abort](https://github.com/micropython/micropython/blob/v1.29.0/py/scheduler.c), then an ordinary soft reset. No Python runs on the way out, so `except` and `finally` cannot stop it, and open files get what any soft reset gives them. The badge boots as usual. |
+| Released after 10 s | A watchdog reboot, for a native call that never returns to the VM. The next boot prints `Rebooted: an app did not respond while HOME was held`. It is not a [panic record](panic-recovery.md). The reboot waits for the release, because HOME is also BOOTSEL. |
+
+The abort waits while the scheduler is locked. That covers the files lock of core 0, the finalisers and scheduled callbacks. Block device calls (`rp2.Flash`) raise no pending exception and take no abort, so a FatFs or littlefs operation is never cut between two blocks. A scheduled callback that never returns, and code with interrupts off, are reached only by the 10 s reboot or, with interrupts off, by RESET.
+
+A saved app that hangs in every boot starts again after the reset. Hold C while the badge starts (or during the soft reset) to open recovery, which starts no saved app.
+
+The abort reaches core 0 only. A worker that is still stopping after 3 s gets `KeyboardInterrupt` three times, 500 ms apart. If it still runs, the launcher or recovery screen says `Worker did not stop`, with A to restart the VM and B to go back. Nothing restarts on its own, and core 1 is never reset alone: the soft reset asks its thread to exit and reboots the whole chip if it does not. A live foreground app keeps the display until HOME opens the launcher.
+
+The host checks are `netnative-stuck-app-tests` (timing, reboot record and a real VM abort on the unix port) and `netnative-shell-workflow` (the screens). The runtime glue has no host test, and no badge has run it.
+
+### Bench procedure (not run)
+
+Use a `tufty2350-netnative` badge with the USB console open. Install throwaway apps whose `start()` or `on_event()` does each of these, then hold HOME:
+
+1. `while True: pass`: the launcher says the app did not respond, after about 2 s.
+2. A loop inside `try: ... except: pass`: nothing at 2 s, a soft reset at 4 s, then a normal boot.
+3. A loop that writes and closes a file on the public volume: after the reset the volume mounts and the last complete file is intact. Repeat 20 times.
+4. A responsive app, HOME held 30 s: only the usual Home.
+5. A `machine.Timer` callback that never returns: release HOME after 10 s, and the badge reboots without entering BOOTSEL.
+6. A worker that loops in `try/except`, then stop it: the offer appears in the launcher, A restarts.
+
 ## For later tasks
 
 U02, U03 and U04 extend the shell without editing [`zeniba_shell.py`](../experiment/launcher/zeniba_shell.py). Each adds a frozen module under its own `experiment/<dir>/` and the lines in `flake.nix` that freeze it. The interface below is the contract between them. It changes only in a PR that lands before the tasks that depend on the change.

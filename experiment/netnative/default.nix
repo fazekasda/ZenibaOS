@@ -560,6 +560,8 @@ let
             ./patches/k03-http-header.patch
             ./patches/k11-runtime-panic.patch
             ./patches/launch-pending-runtime.patch
+            ./patches/k16-runtime-stuck.patch
+            ./stuck
             ./stack
             ./panic/zeniba_panic.c
             ./panic/zeniba_panic.h
@@ -589,6 +591,9 @@ let
         # A pending launch blocks only the registry entry that it uses.
         (cd "$out/runtime" && patch -s -p3 --fuzz=0 --no-backup-if-mismatch < "$src/experiment/netnative/patches/launch-pending-runtime.patch")
         grep -q 'zeniba_sv_launch_pending_for((uint32_t)app)' "$out/runtime/zeniba_runtime.c"
+        # K16: a held HOME interrupts a stuck app.
+        cp "$src/experiment/netnative/stuck/"zeniba_stuck*.[ch] "$out/runtime/"
+        (cd "$out/runtime" && patch -s -p3 --fuzz=0 --no-backup-if-mismatch < "$src/experiment/netnative/patches/k16-runtime-stuck.patch")
         grep -q 'zns_vm_start();' "$out/runtime/zeniba_runtime.c"
         grep -q 'zns_vm_end();' "$out/runtime/zeniba_runtime.c"
         test "$(grep -c 'znlg_owner_stopped(' "$out/runtime/zeniba_runtime.c")" -eq 2
@@ -612,6 +617,8 @@ target_sources(usermod_zeniba INTERFACE
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_stack_guard.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_files_guard.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_panic.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_stuck.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_stuck_rp2.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/station.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/ipconfig.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/resolver.c
@@ -709,6 +716,11 @@ CMAKE
       patch -s -p1 --fuzz=0 -d micropython < ${./patches/cyw43-event-hook.patch}
       grep -q '^#define CYW43_EVENT_POLL_HOOK zeniba_cyw43_event_hook()$' micropython/extmod/cyw43_config_common.h
 
+      # K16: a VM abort that waits for the scheduler's unlock, block devices
+      # that raise nothing, and the abort itself.
+      patch -s -p1 --fuzz=0 -d micropython < ${./patches/k16-vm-abort-gate.patch}
+      patch -s -p1 --fuzz=0 -d micropython < ${./patches/k16-flash-events.patch}
+      printf '%s\n' '#define MICROPY_ENABLE_VM_ABORT (1)' '#define MICROPY_PYEXEC_ENABLE_VM_ABORT (1)' >> $board/mpconfigboard.h
       # K03: 14 KiB more stack for core 0, below Python's limit.
       patch -s -p1 --fuzz=0 -d micropython < ${./patches/k03-port-stack.patch}
 
@@ -734,6 +746,8 @@ CMAKE
       # K09, on the N45 shell; the V1 images keep the shell without it.
       patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/k09-shell-tick.patch}
       patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_power.py < ${./patches/k09-power-message.patch}
+      # K16, on the K09 shell: the stuck app and worker screens.
+      patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/k16-shell-stuck.patch}
       # Nothing that stays imports what went. Apps import zeniba_net, which
       # the worker handover (N44) gives them; the module imports above are
       # the ones that reach the V1 service. zeniba_wifi and zeniba_wifiscan are
@@ -1313,6 +1327,44 @@ CMAKE
 
   # K03: the guard below core 0's stack on QEMU's Cortex-M33, with planted
   # defects (test/stack_guard/run.sh).
+  # K16: the hold and worker timing, the reboot record, and a real VM abort on
+  # the unix port.
+  stuckAppTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-stuck-app-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/stuck
+        ./test/native/unix-variant
+        ./test/native/shutdown_cover/fakehw
+        ./stuck
+        ./patches/k16-vm-abort-gate.patch
+      ];
+    };
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/stuck/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/stuck" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in stuck_and_caught responsive_long_press release native_reboot timer_wrap worker record \
+        abort_loop abort_after_caught_interrupt abort_deferred_while_locked usable_after_abort; do
+        grep -qx "case $c: ok" test-log
+      done
+      grep -qx 'vm_abort: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 9
+      test "$(tail -n 1 test-log)" = "stuck app tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
   stackGuardTests =
     pkgs.runCommand "check-netnative-stack-guard"
       {
@@ -1473,6 +1525,9 @@ CMAKE
         test -f ${./patches/n45-volumes-attach.patch}
         test -f ${./patches/k09-shell-tick.patch}
         test -f ${./patches/k09-power-message.patch}
+        test -f ${./patches/k16-shell-stuck.patch}
+        test -f ${./patches/k16-vm-abort-gate.patch}
+        test -f ${./patches/k16-flash-events.patch}
         test -f ${./patches/cyw43-event-hook.patch}
         test -f ${./patches/k03-port-stack.patch}
         test -f ${lwipContentMutantPatch}
@@ -5176,6 +5231,7 @@ CMAKE
             patch -s "$src/zeniba_volumes.py" < ${./patches/n45-volumes-attach.patch}
             patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < ${./patches/k09-shell-tick.patch}
             patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_power.py" < ${./patches/k09-power-message.patch}
+            patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < ${./patches/k16-shell-stuck.patch}
             ! grep -q 'import _zeniba_net\|zeniba_net_device\|read_trust' "$src/zeniba_shell.py"
             # The fixtures re-import the shell's modules at each boot from the
             # frozen set, so the adapter is one of them.
@@ -5219,6 +5275,25 @@ CMAKE
             def detach_volume():
                 _log("detach_volume")
             PY
+            # K16: the runtime's two questions, on the stand-in of this check.
+            cat >> experiment/launcher/test/fake/_zeniba.py <<PY
+
+            stuck = stuck_gen = 0
+
+
+            def _board():
+                return _sys.modules["_zeniba_board"]
+
+
+            def take_stuck():
+                global stuck
+                gen, stuck = stuck, 0
+                return gen
+
+
+            def stuck_worker():
+                return stuck_gen
+            PY
             : > test-log
           ''
           ''
@@ -5231,6 +5306,11 @@ CMAKE
               || { cat k09-log; exit 1; }
             cat k09-log | tee -a test-log
             grep -qx 'k09_tick: ok' k09-log
+            MICROPYPATH=".frozen:$PWD/experiment/launcher/test" ${v1Ports.shell}/bin/micropython -X heapsize=96M \
+              ${./test/shell/k16_stuck.py} "$src" "$fakes" experiment/volumes/test > k16-log 2>&1 \
+              || { cat k16-log; exit 1; }
+            cat k16-log | tee -a test-log
+            grep -qx 'k16_stuck: ok' k16-log
             # CI stores this output''
         ]
         old.buildPhase;
@@ -5596,6 +5676,7 @@ in
     dhcpTests
     profileTests
     stackGuardTests
+    stuckAppTests
     queueTests
     resolverTests
     stationTests

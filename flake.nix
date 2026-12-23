@@ -561,6 +561,9 @@
           tufty2350-netnative-service-link = netnative.serviceLink;
           # Task N45. The candidate fixtures against the patched shell and volume owner.
           netnative-shell-workflow = netnative.workflowTests;
+          # Task K16. A held HOME interrupts a stuck app: timing, the reboot
+          # record and a real VM abort.
+          netnative-stuck-app-tests = netnative.stuckAppTests;
           # Task N14b. The znet base module and its event batch on an
           # isolated unix port.
           netnative-modznet-tests = netnative.modznetTests;
