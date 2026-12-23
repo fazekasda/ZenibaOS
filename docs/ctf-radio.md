@@ -17,18 +17,19 @@ Nothing here has run on a badge. All of it is host work.
 - The access point starts only when the worker of `/system/apps/ctf` asks for it. It
   never starts after a boot, a wake, a soft reset or a crash.
 - It needs a WPA2 key. There is no open network and no WPA.
-- Channels 1, 5, 9 and 13 at 20 MHz, no rate below 12 Mbit/s, at most 6 dBm. Each
-  setting is read back. If one is refused or reads back wrong, nothing goes on the air.
+- Channels 1, 5, 9 and 13 at 20 MHz, no rate below 12 Mbit/s, power limit set to
+  6 dBm. Each setting is read back. If one is refused or reads back wrong, nothing
+  goes on the air.
 - It ends with the worker, however the worker ends, and on Sleep, USB disk mode,
   shutdown and soft reset. If core 0 stops looking after it, a timer ends it after
-  20 seconds.
+  20 seconds. A hard fault on either core ends it at once, with a restart.
 - Off means that the radio chip has no power, and the firmware reads that back. If
   it cannot, the badge restarts with the radio's power off.
 - Afterwards Wi-Fi stays off until the wearer selects Reconnect, or the badge
   wakes or restarts.
-- It takes 21,208 bytes of flash and 26,516 bytes of SRAM. Of the SRAM, 24,484
+- It takes 21,304 bytes of flash and 26,704 bytes of SRAM. Of the SRAM, 24,484
   bytes are for more connections and network memory.
-- With it the image is 138,888 bytes above its [flash reserve](ctf-flash.md#rule).
+- With it the image is 138,792 bytes above its [flash reserve](ctf-flash.md#rule).
 
 ## Which image can start it
 
@@ -42,7 +43,7 @@ keeps an access point from starting unasked is in the firmware:
 | WPA2 with AES or nothing | The binding, the driver's start and the check before the air |
 | Every setting is read back before it goes on the air | `zeniba_ap_before_up()` |
 | Off is shown by the power pin | `zrb_radio_off()` |
-| A timer that core 0 renews | `znet_ctf_guard.c` |
+| A timer that core 0 renews, and the same way out of a hard fault | `znet_ctf_guard.c` |
 
 `experiment/netnative/ctf/ap.py` looks at the linked images. The V1 candidate,
 `tufty2350-netnative` and `tufty2350-netnative-full` have none of this code, and this
@@ -165,20 +166,27 @@ power. 802.11n, the protection and the multicast rate had to be set as well, bec
 each of them brings in rates below 12 Mbit/s. The fastest rate is then 54 Mbit/s.
 The badge sends about 100 KB/s at most, so nothing is lost.
 
-**What the radio cannot tell.** No command that we found covers these two, and nothing
-here guesses them:
+**The rate of the beacon.** No command that we found covers it: neither Infineon's
+driver nor the `wl` tool has one that sets or reads it. The radio should take the lowest
+basic rate, 12 Mbit/s. Only a capture shows it.
 
-- **The rate of the beacon.** Neither Infineon's driver nor the `wl` tool has a command
-  that sets or reads it. The radio should take the lowest basic rate, 12 Mbit/s. Only a
-  capture shows it.
-- **The power at the antenna.** `qtxpower` is the limit that the radio was given, not
-  what it sends. Only a measurement with other equipment shows it.
+**The power at the antenna.** `qtxpower` is a limit that the image asks for, and reading
+it back shows that the radio holds the request, not what it sends. The radio may have a
+higher minimum of its own: Broadcom's open driver for other chips, `brcmsmac`, raises
+its target to at least 8 or 10 dBm (`phy_cmn.c`, `phy_int.h`). The `wl` tool has three
+commands that report power, `curpower` (command 256, also in `whd_wlioctl.h`),
+`txpwr_target_max` and `txinstpwr`. The image uses none of them, and it is not known
+whether this firmware has them. `curpower` is left out on purpose: the tool's own source
+warns that it can crash the firmware. So only the measurement in H02, step 6, counts.
 
 **What is not proven.** The radio's own firmware is a binary, and its table of commands is
 in the chip's ROM. So the host cannot see whether this version (7.95.61) accepts every
 command above. If it refuses one, no access point starts and the console says which:
 `access point: the radio refused …` or `the radio did not keep …`. That is the first
 thing that H02 shows.
+
+The image uses the worldwide country code `XX`. The radio may restrict channel 13 under
+it. Phones set to a North American region may not see channel 13.
 
 Sources:
 
@@ -206,6 +214,7 @@ Sources:
 | Sleep, USB disk mode, shutdown | The network service stops the radio first, before anything else of it |
 | Soft reset | The same |
 | Core 0 makes no step for 20 s | A timer. Its interrupt takes the radio's power, and the badge restarts |
+| A hard fault on either core | The fault handler takes the radio's power at once, and the badge restarts |
 
 A stop takes the power of the radio chip first. It sends no command to the radio, so a
 radio that no longer answers cannot prevent it. The phones see the network vanish
@@ -217,8 +226,8 @@ Ctrl-C on the console, or while an app's callback never returns, there are no st
 the worker on core 1 would go on with nobody to stop it. So a hardware timer (TIMER1)
 runs while the access point can be on the air, and each step sets it back. After 20 s
 without a step its interrupt drives the power pin low and restarts the badge. The next
-boot says: "core 0 left the access point alone; its power was cut and the badge
-rebooted".
+boot says: "core 0 stopped or a core faulted with the access point up; its power was
+cut and the badge rebooted".
 
 - 20 s is longer than what the shell can take with nothing wrong, about 15 s if all of
   its waits come together.
@@ -227,10 +236,32 @@ rebooted".
 - The interrupt runs from SRAM and calls nothing, so it needs neither the flash nor the
   other core. It has to wait while core 0 has its interrupts off, which is a fraction of a
   second for a flash erase.
+- Two calls of an app are not covered. After `machine.disable_irq()` on core 0 without an
+  end the interrupt never comes. `machine.lightsleep()` stops the timer with the core.
 - It does not use the watchdog until it is due. After USB disk mode, after a start that
   the watchdog caused and after its own restart, the watchdog reads as enabled with no time
   left. The timer neither reads nor changes that, and still ends the access point. The host
   test has these three cases.
+
+**A hard fault.** A fault runs at priority -1, above the timer's interrupt, and both
+cores use one vector table, in SRAM. The SDK's handler is a `bkpt`, so a fault on core
+0 would hold the interrupt off for good, and after a fault on core 1 core 0 would go on
+renewing the timer. The access point would stay on. So the image has its own handler.
+With the guard armed it sets the stack limit to 0 and the stack pointer to a small stack
+of its own, since the fault may be a bad stack pointer, and goes on as the timer does.
+Without, it stays a `bkpt`, as before. No other fault handler is enabled, so bus,
+memory and usage faults end up here too, an overrun stack included.
+
+- On the way out the pin is driven low first, then the watchdog is set to restart the
+  badge after 20 ms.
+- After a fault the other core may still run for those 20 ms. The handler drives the pin
+  low again and again. If the other core stops or sets back the watchdog, the handler
+  asks for the restart outright after 40 ms.
+- A second fault inside the handler locks the core up, and nothing ends the access point
+  then. Before the pin is low the handler only reads its flag, sets the two stack
+  registers, saves a few registers on that stack and reads two words of SRAM.
+- `ap.py` checks in the linked image that vector 3 leads to this handler in SRAM, and
+  what it does.
 
 **A stop that cannot be shown.** The firmware reads the power pin and the driver's
 state back. If either is wrong, or a teardown was refused or did not finish, the
@@ -426,7 +457,7 @@ The numbers in brackets are the requirements in
 | 13. Teardown | Closed on the host | Test: `ends`. On a badge: H02 |
 | 14. Memory | Closed on the host | [Above](#memory-of-the-network). With real phones: H02 |
 | 15. Move out of `experiment/` | Open | When the image is no longer an experiment |
-| 16. Reserve, pins and absent symbols | Closed | 138,888 bytes above the reserve, `CTF_SHORT` is 0. See [ctf-network.md](ctf-network.md#figures) |
+| 16. Reserve, pins and absent symbols | Closed | 138,792 bytes above the reserve, `CTF_SHORT` is 0. See [ctf-network.md](ctf-network.md#figures) |
 | Mailbox and step times [7] | Gate | H02, step 10 |
 
 ## H02: the bench run
@@ -445,6 +476,11 @@ Each step says who does it:
   that captures (`$MON`) and one that joins (`$STA`).
 - **phones**: the maintainer, by hand, with four phones or laptops and a fifth client.
 
+**Launching the worker takes a person at the badge**, also in a step marked **bench**.
+The console gives the laptop a prompt only after Ctrl-C, which ends the shell's loop,
+and without that loop core 0 makes no steps. So steps 5, 11, 13 and 15 need somebody
+who launches the worker when the script asks.
+
 **What the worker prints.** Each line is `H02 <ms> event=<name>` and then `key=value`
 pairs, separated by a space. A value has no space.
 
@@ -456,6 +492,7 @@ pairs, separated by a space. A value has no space.
 | `up` | `address`, `channel`, `max_clients` | When it serves pages |
 | `clients` | `n`, `slowest_ms`, or `error`, `errno` | Every 5 s |
 | `down` | `verified` | After `/off`. 1 if `info()` shows it down |
+| `busy` | `name` | A call found core 0 busy (`EBUSY`) and is made again |
 
 **Prepare**
 
@@ -490,9 +527,9 @@ pairs, separated by a space. A value has no space.
 
 5. **bench.** Launch the worker. Expected: `event=state mode=2 phase=2`, then `event=up
    address=192.168.4.1 channel=9 max_clients=4`. Note `ms` of `claim_radio` and `hotspot`.
-   If it says `event=state mode=0 … cause=8` instead, the line before it on the console
-   names the setting that the radio refused or did not keep. Record it and stop here: that
-   setting needs another way.
+   If it says `event=state mode=0 … cause=8` instead, look on the console for the line
+   with `access point: the radio`. It names the setting that the radio refused or did not
+   keep. Record it and stop here: that setting needs another way.
 6. **bench.** Check in the capture, for every frame that the badge sent since the start:
    - Channel 9, 20 MHz. No HT or VHT element in the beacon.
    - The beacon is sent at 12 Mbit/s. This is the value that the radio cannot report.
@@ -541,7 +578,8 @@ pairs, separated by a space. A value has no space.
     | The call | `/off` | bench | `event=down verified=1` |
     | A crash | `/crash` | bench | The error of the worker |
     | Soft reset | Ctrl-C, then Ctrl-D within 20 s | bench | |
-    | Core 0 stops | Ctrl-C and nothing more | bench | The beacons end after 20 s and the badge restarts. The next boot says that core 0 left the access point alone |
+    | Core 0 stops | Ctrl-C and nothing more | bench | The beacons end after 20 s and the badge restarts. The next boot says that core 0 stopped or a core faulted |
+    | A hard fault | `/fault` | bench | The beacons end at once and the badge restarts. The next boot says the same line. If the beacons go on, pull the cable and switch the battery off, and record it |
     | Stop | Processes, the worker, B | phones | |
     | Sleep | Launcher, Sleep | phones | |
     | USB disk mode | Launcher row 900 | phones | |
@@ -585,7 +623,7 @@ It stays with the general network image.
 | Check | What it shows |
 | --- | --- |
 | `netnative-ctf-radio-tests` | The network service, the radio runtime, the Rust rules, the HTTP server, lwIP, the DHCP server and the CYW43 driver, with the patches of the image, on a model of the radio chip with phones: 347 scenarios, and 24 planted defects that they catch. Among them are each radio command refused, lost or never answered, each setting that reads back wrong, every end in every state, and the timer. The model refuses any access without power, on the wrong core or without the driver's lock, and any access point without WPA2 or outside of the radio profile. |
-| `tufty2350-ctf` | `ap.py` on the image, and on three others for none of its access point. Two images that it must reject: a frame of 4,000 bytes in the DHCP server, and a call through an unknown pointer. |
+| `tufty2350-ctf` | `ap.py` on the image, the fault vector and its handler included, and on three others for none of its access point. Two images that it must reject: a frame of 4,000 bytes in the DHCP server, and a call through an unknown pointer. |
 | `netnative-radio-runtime-tests`, `-lifecycle-tests`, `-service-tests`, `-admission-tests`, `-board-tests` | The parts of the runtime by themselves, with their planted defects |
 
 What the tests cannot show: the model answers each command at once or fails it. Real

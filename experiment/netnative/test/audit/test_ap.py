@@ -166,6 +166,29 @@ def ap_tests(a, s):
     check(guard("movs r2, #67", "b.n <guard_expired+0x2>", base=0x10001000), "one in flash does not")
     check(guard("push {r4, lr}", "bl <other>", "pop {r4, pc}"), "nor one that calls")
 
+    class Elf:
+        def __init__(self, vector, symbols):
+            self.symbols, self.vector = symbols, vector
+
+        def read(self, addr, size):
+            return (self.vector | 1).to_bytes(size, "little")
+
+    def fault(change=lambda lines: lines, vector=0x20001010, more=(), words=(0x20003000, 0x20004080)):
+        body = ["ldr r0, [pc, #20]", "ldrb r0, [r0, #0]", "cbnz r0, <HardFault_Handler+0x8>", "bkpt 0x0000",
+                "movs r0, #0", "msr MSPLIM, r0", "ldr r0, [pc, #12]", "msr MSP, r0", "b.w <guard_expired>"]
+        code = Code(0x20001000).add("guard_expired", "b.n <guard_expired>")
+        code.add("HardFault_Handler", *(change(body) + [".word 0x%x" % w for w in words]))
+        symbols = {"__vectors": (0x10000000, 0), "znrc_guard_armed": (0x20003000, 1),
+                   "znrc_fault_stack": (0x20004000, 128), "runtime_init_install_ram_vector_table": (0x10002000, 4)}
+        symbols.update((m, (0x10002000, 4)) for m in more)
+        return failing(a.fault_checks(s, code.lines(), Elf(vector, symbols)))
+    check(not fault(), "vector 3 into the handler passes")
+    check(fault(vector=0x10000000 + 0x11c), "one that leads elsewhere does not (mutant)")
+    check(fault(lambda b: b[:-1] + ["b.n <HardFault_Handler>"]), "nor a handler that stays (mutant)")
+    check(fault(lambda b: b[:5] + b[6:]), "nor one that leaves the stack limit (mutant)")
+    check(fault(words=(0x20003000, 0x20082000)), "nor one with another stack (mutant)")
+    check(fault(more=["exception_set_exclusive_handler"]), "nor an image that can set the vector again (mutant)")
+
     def ports(extra=(), init=("zrb_dhcp_start",), number=67):
         code = Code().add("udp_bind", "bx lr")
         for b in a.UDP_BIND:

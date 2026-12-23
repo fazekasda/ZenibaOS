@@ -145,7 +145,7 @@
      if (!hang_logged && znc_report(&caller, &step, &earlier)) {
          hang_logged = true;
 +        if (caller == ZNC_CALLER_UNATTENDED) {
-+            mp_printf(&mp_plat_print, "ZenibaOS: core 0 left the access point alone; its power was cut and the badge rebooted\n");
++            mp_printf(&mp_plat_print, "ZenibaOS: core 0 stopped or a core faulted with the access point up; its power was cut and the badge rebooted\n");
 +        } else
          mp_printf(&mp_plat_print, "ZenibaOS: network shutdown (%s) hung at step %s%s; the watchdog rebooted\n",
              znc_caller_name(caller), znc_step_name(step), earlier ? " (another watchdog's deadline)" : "");
