@@ -340,6 +340,7 @@ def case_late_join():
     h.case("a late copy of a join after the session was ended")
     # The copy can wait for a place while the wearer ends the session.
     sh = up()
+    begin(sh)
     body = {"nick": "Ada", "n": "0123456789abcdef"}
     a = api(sh, "/api/join", body, T1)
     check(a.get("nick") == "Ada" and api(sh, "/api/join", body, T1) == a, "a repeat gets the same session")
