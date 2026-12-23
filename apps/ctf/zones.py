@@ -21,10 +21,6 @@ LESSON = (
 )
 
 ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-STARTS = ("amber", "birch", "cedar", "coral", "ember", "fern", "hazel", "iron",
-          "lark", "maple", "olive", "pearl", "quill", "river", "slate", "wren")
-ENDS = ("bay", "brook", "court", "cove", "field", "ford", "gate", "hill",
-        "mill", "moor", "point", "port", "ridge", "stead", "vale", "yard")
 ADDRESS = bytes((192, 168, 4, 1))
 PORT_TEXT = b"port=5301"
 HTTP = 80
@@ -61,7 +57,7 @@ class Round:
         def letters(n):
             return "".join([ALPHABET[r.below(32)] for _ in range(n)])
 
-        self._word = (STARTS[r.below(16)] + ENDS[r.below(16)]).encode()
+        self._word = letters(8).lower().encode()  # 32^8 of them: nobody tries them all
         first, second = letters(4), letters(4)
         while second == first:
             second = letters(4)

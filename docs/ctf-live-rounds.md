@@ -12,7 +12,7 @@ They need a laptop, or a phone with a terminal. They run in hotspot mode only. `
 
 ## Common rules
 
-- **An answer cannot be worked out from this repository.** The worker draws 16 random bytes for each session, the secret. It never leaves the badge. The contents of a round follow from the secret, the ID and the seed.
+- **An answer cannot be worked out from this repository.** The worker draws 16 random bytes for each session, the secret. It never leaves the badge. The contents of a round follow from the secret, the ID and the seed. The generator has 32 bits of state, so someone with this code could search for a skipped step from what they see; this is accepted because it is more work than the round.
 - **Every round ends with a text answer.** The player enters it on the badge's page. The page sends it to `POST /api/answer` with the seed, as for a phone round, and `answer` is a string. So the session, the three tries before a wait, the award and the flag are those of the phone rounds.
 - An answer is compared without spaces and without regard to case.
 - Nobody joins over UDP. A datagram with the seed of no running session gets no reply.
@@ -54,7 +54,7 @@ The stream of a round is that of [the generator](ctf-interfaces.md#the-generator
 | --- | --- |
 | All | `check(text)` returns a `bool` and never raises for a `str` |
 | `ranges.Round(seed, secret)` | `reply(method, headers)` returns `(status, body, content_type, headers)`. `headers` in is a callable that takes a lowercase name and returns a `str` or `None`. |
-| `relay.Round(seed, secret)` | `stream()` returns the list of datagrams of one stream, in the order of sending. `part(n)` returns one datagram, or `None`. |
+| `relay.Round(seed, secret)` | `stream()` returns the list of datagrams of one stream, in the order of sending. `part(n)` returns the reply to `AGAIN` for part n (the part or `SENT n`), or `None` for a number outside of 1 to 12. |
 | `zones.Round(seed, secret)` | `name` is the first question. `page(code)` returns the text for `/zones/CODE`, or `None` if the code is not of this round. |
 
 `relay.parse(data)` returns `("hello", seed)`, `("again", seed, n)` or `None`. `zones.answer(server, data, find)` returns the reply to one DNS message as `bytes`, or `None` for no reply. `server` is 0 for port 5300 and 1 for port 5301. `find(seed)` returns the `Round` of a running session, or `None`.
@@ -88,17 +88,17 @@ Datagrams are ASCII. A line feed at the end of the player's datagram is allowed,
 | The player sends | The badge sends |
 | --- | --- |
 | `HELLO SEED` | The stream |
-| `AGAIN SEED n` | Part n |
+| `AGAIN SEED n` | Part n if the stream leaves it out, else `SENT n` |
 
 The dispatch has 12 parts of 3 letters or digits. A part is `n/12 XYZ`, with n from 1. The answer is the 12 texts in order, 36 characters.
 
-A stream has 14 datagrams, 40 ms apart: 11 parts, two of them twice, and `END 12` last. One part from 2 to 11 is never in it. No part stands more than 3 places from where it would be without the reordering, and at least two are out of order. Every `HELLO` brings the same stream, so a player can repeat it after a real loss. `AGAIN` returns every part, not only the missing one.
+A stream has 14 datagrams, 40 ms apart: 11 parts, two of them twice, and `END 12` last. One part from 2 to 11 is never in it. No part stands more than 3 places from where it would be without the reordering, and at least two are out of order. Every `HELLO` brings the same stream, so a player can repeat it after a real loss. `AGAIN` gives the text only of the part that the stream leaves out. For any other part from 1 to 12 the reply is `SENT n`: it is in the stream, and `HELLO` brings the stream again. So `AGAIN` alone cannot collect the dispatch, and a real loss is repaired with another `HELLO`.
 
 A `HELLO` during a stream or within one second after its end gets no reply. One session gets at most 10 parts a second for `AGAIN`.
 
 ### Split Jurisdiction
 
-The badge plays two DNS servers. Every name is under `.example`. The server on port 5300 has the zone `example`. The one on port 5301 has the zone `SEED.example`. `WORD` and the codes come from the secret.
+The badge plays two DNS servers. Every name is under `.example`. The server on port 5300 has the zone `example`. The one on port 5301 has the zone `SEED.example`. `WORD` and the codes come from the secret. `WORD` is 8 characters of `a`-`z` and `2`-`7`, one of 32^8 (about 10^12), so that nobody gets past port 5301 by trying every word.
 
 1. The page shows the first question: ask `192.168.4.1`, port 5300, for the `SRV` record of `_parcel._tcp.SEED.example`.
 2. Port 5300 refers to the zone's own server: `NS` in the authority section, and as additional records its `A` (`192.168.4.1`) and a `TXT` record `port=5301`, because an `NS` record has no port.

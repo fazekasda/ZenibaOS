@@ -24,6 +24,7 @@ MUTANTS = (
     ("some line keeps its mark", "ranges.py", "r.other(32, mark) for mark", "r.below(32) for mark"),
     ("the parts can arrive in order", "relay.py", "if firsts != sorted(firsts):", "order = base\n            if True:"),
     ("the last part can be missing", "relay.py", "2 + r.below(PARTS - 2)", "2 + r.below(PARTS - 1)"),
+    ("AGAIN gives every part", "relay.py", "if n in self._order else", "if False else"),
     ("parts move far", "relay.py", "i + r.below(4) << 4", "i + r.below(9) << 4"),
     ("the higher priority gets the receipt", "zones.py", "(low, low + 5 * (1 + r.below(8)))", "(low + 45, low)"),
     ("a referral is authoritative", "zones.py", "additional=glue)\n    found", "additional=glue, aa=True)\n    found"),

@@ -166,39 +166,52 @@ def test_ranges_requests():
     get(412, range="bytes=0-1", if_match="W/" + tag)
     get(412, range="bytes=0-1", if_match="")
     get(412, range="bytes=0-1", if_match=tag * 200)
+    get(412, range="bytes=0-1", if_match='"a", ' * 250 + tag)  # too long to be read
     get(304, range="bytes=0-1", if_none_match="W/" + tag)
     get(400, range="bytes=0-1", if_range="W/" + tag)
     get(400, range="bytes=0-1", if_range="Wed, 23 Dec 2026 10:00:00 GMT")
     get(400, if_match='"a"')  # a refused request has no preconditions
     assert ask(round_, "HEAD", if_match='"a"')[0] == 412
     assert ask(round_, "HEAD", range="bytes=0-1")[:2] == (200, whole)
-    assert ask(round_, "PUT", range="bytes=0-1")[2]["Allow"] == "GET, HEAD"
+    for method in ("PUT", "POST"):
+        status, _, got = ask(round_, method, range="bytes=0-1")
+        assert status == 405 and got["Allow"] == "GET, HEAD"
 
 
 # ---- Relay Desk ----
 
-def solve_relay(round_, seed):
+def solve_relay(round_, seed, lose):
+    """Says HELLO until it has the dispatch. `lose` drops datagrams."""
     assert relay.parse(b"HELLO %08x\n" % seed) == ("hello", seed)
-    stream = round_.stream()
     got = {}
-    for datagram in stream[:-1]:
-        head, text = datagram.decode().split()
-        n, total = head.split("/")
-        got[int(n)] = text
-        assert total == "12"
-    assert stream[-1] == b"END 12\n"
-    for n in range(1, 13):
-        if n not in got:
-            kind, asked, part = relay.parse(b"AGAIN %08x %d" % (seed, n))
-            assert (kind, asked, part) == ("again", seed, n)
-            got[n] = round_.part(part).decode().split()[1]
-    return "".join([got[n] for n in range(1, 13)])
+    for _ in range(40):
+        stream = round_.stream()
+        assert stream[-1] == b"END 12\n"
+        for datagram in stream[:-1]:
+            if not lose():
+                head, text = datagram.decode().split()
+                n, total = head.split("/")
+                got[int(n)] = text
+                assert total == "12"
+        for n in range(1, 13):
+            if n not in got:
+                assert relay.parse(b"AGAIN %08x %d" % (seed, n)) == ("again", seed, n)
+                reply = round_.part(n)
+                if reply != b"SENT %d\n" % n and not lose():
+                    head, text = reply.decode().split()
+                    assert head == "%d/12" % n
+                    got[n] = text
+        if len(got) == 12:
+            return "".join([got[n] for n in range(1, 13)])
+    raise AssertionError("not solved")
 
 
 def test_relay_solved_and_shortcuts_fail():
     for seed, key in CASES:
         round_ = relay.Round(seed, key)
-        answer = solve_relay(round_, seed)
+        r = rounds.Stream("loss", seed)
+        answer = solve_relay(round_, seed, lambda: not r.below(3))
+        assert answer == solve_relay(round_, seed, lambda: False)
         assert len(answer) == 36 and round_.check(answer) and round_.check(answer.lower() + " \n")
         stream = round_.stream()
         assert stream == round_.stream() == relay.Round(seed, key).stream() and len(stream) == 14
@@ -222,8 +235,13 @@ def test_relay_solved_and_shortcuts_fail():
         assert not round_.check("".join(texts) + lost)  # by arrival
         inserted = texts[:missing[0] - 1] + [lost] + texts[missing[0] - 1:]
         assert not round_.check("".join(inserted))
-        for n in range(1, 13):
-            assert round_.part(n).startswith(b"%d/12 " % n)
+        # AGAIN alone gives one part and eleven times SENT.
+        replies = [round_.part(n) for n in range(1, 13)]
+        given = [reply for reply in replies if not reply.startswith(b"SENT ")]
+        assert given == [round_.part(missing[0])] and given[0].startswith(b"%d/12 " % missing[0])
+        assert [reply for n, reply in enumerate(replies, 1) if n != missing[0]] == [
+            b"SENT %d\n" % n for n in unique]
+        assert not round_.check(given[0].split()[1].decode())
     for n in (0, 13, -1, True, 1.0, "1", None):
         assert round_.part(n) is None
 
@@ -386,6 +404,12 @@ def test_zones_table():
             expect(server, name, zones.SRV, 3, "example")
         expect(server, round_.name, zones.SRV, 4, flags=0x1000)
         expect(server, round_.name, zones.SRV, 4, flags=0x2800)
+        expect(server, round_.name, zones.SRV, 4, flags=0x0800)  # opcode 1
+        expect(server, round_.name, zones.SRV, 5, klass=0x0101)
+        # AA and TC of a question are not echoed. dns_ask() looks at TC.
+        for name in (round_.name, "parcel.test"):
+            reply = zones.answer(server, query(name, zones.SRV, flags=0x0700), find)
+            assert not reply[2] & 2 and bool(reply[2] & 4) == (server == 1 and name == round_.name)
     expect(0, "amberbay-11111111.example", zones.SRV, 3, "example")
     expect(0, "nothing.example", zones.A, 3, "example")
     expect(0, "x-" + zone, zones.A, 3, "example")

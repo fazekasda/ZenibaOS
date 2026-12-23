@@ -8,7 +8,7 @@ import rounds
 
 HINT = (
     "Say HELLO with your seed and keep every datagram. Put the parts in the order of their numbers, "
-    "not of arrival, and drop the copies. Is a number missing? You may ask the desk again."
+    "not of arrival, and drop the copies. HELLO again if some are lost. One number never comes: ask for that one."
 )
 LESSON = (
     "UDP may lose, repeat and reorder datagrams, and it does not send again by itself. Sequence "
@@ -70,15 +70,19 @@ class Round:
                 break
         self._order = bytes(order)
 
+    def _datagram(self, n):
+        return ("%d/%d %s\n" % (n, PARTS, self._text[3 * n - 3:3 * n])).encode()
+
     def part(self, n):
-        """The datagram of part n, or None."""
+        """The answer to AGAIN: the part that the stream leaves out, "SENT n"
+        for one that is in it, or None for a number outside of 1 to 12."""
         if type(n) is not int or not 1 <= n <= PARTS:
             return None
-        return ("%d/%d %s\n" % (n, PARTS, self._text[3 * n - 3:3 * n])).encode()
+        return ("SENT %d\n" % n).encode() if n in self._order else self._datagram(n)
 
     def stream(self):
         """The datagrams of one stream, in the order of sending."""
-        return [self.part(n) for n in self._order] + [END]
+        return [self._datagram(n) for n in self._order] + [END]
 
     def check(self, text):
         if len(text) > 200 or [c for c in text if c > "\x7f"]:
