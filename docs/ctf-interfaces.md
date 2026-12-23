@@ -294,6 +294,8 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF24 | CTF19 | Phone mode in Controls. CTF Mini and the reduced demo settings are gone. | Controls offers `phone` when the site is no placeholder, and says why when it is one |
 | CTF25 | CTF15, CTF16, CTF17 | The live rounds in the [worker, the page and Citizen](ctf-live-rounds.md#worker-and-page-ctf25) | Two players solve all six rounds against the fake network, and a standard HTTP and DNS client solve theirs against the real modules |
 | CTF26 | CTF12, CTF13 | A hotspot start that reads the rates in use, tries again within the venue rules and logs every setting | Host tests with a model of the radio for each way it can answer. No rate under 12 Mbit/s ever goes on the air. Badge: the start, then an independent capture. |
+| CTF27 | CTF14 | A web server in the worker that loses no request, and shorter waits | Host tests: with memory running out at any point of the intake, every request is answered or its connection is closed. A request over the limit is closed. A saved answer that comes late is still sent. The page load is measured before and after. The facts of a round are made once for each session and round. |
+| CTF28 | CTF15, CTF27 | A deadline in the HTTP server for a request that the app never answers | Host tests: the connection closes at the deadline and its place is free again. A slow answer from the store stays inside it. |
 
 CTF10 is done on the host: [the inbox](ctf-citizen.md#the-inbox). It has not run on a badge. On the same hand count as below, its `unlock()` and `delete()` leave 17,256 bytes of core 0's stack free with the hotspot up and 15,176 with a saved network, of the 26,624 that K03 gave it.
 
