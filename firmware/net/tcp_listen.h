@@ -91,8 +91,10 @@
 #define ZN_TCP_LISTEN_INDICES 32u
 // Established connections one listener may hold, half-open ones included.
 #define ZN_TCP_LISTEN_BACKLOG_MAX 4u
-// Longest a connection waits to be accepted, to within half a second.
-#define ZN_TCP_LISTEN_WAIT_MS 10000u
+// Longest a connection waits to be accepted, to within half a second. It is
+// longer than the 15 s after which a stalled or idle client loses its place, so
+// a client behind such ones gets the first freed place.
+#define ZN_TCP_LISTEN_WAIT_MS 20000u
 
 // Entry states.
 #define ZN_TCP_LISTEN_FREE  0

@@ -981,12 +981,13 @@ static void case_expiry(void) {
     advance(5000, true);
     CHECK(cli_connect(1, PORT));
     cli_send(1, 0, 100);
-    CHECK(cli_start(2, PORT));
+    advance(10000, true);
+    CHECK(cli_start(2, PORT)); /* late: its TCP gives up after about 20 s */
     pump();
     CHECK(!cli[2].connected && ls.entries[18].info.queued == 2);
-    advance(4000, true); /* 9 s and 4 s */
+    advance(4000, true); /* 19 s and 14 s */
     CHECK(ls.entries[18].info.queued == 2 && cli[0].err == 0);
-    advance(1100, true); /* the first is past its 10 s */
+    advance(1100, true); /* the first is past its 20 s */
     CHECK(cli[0].err == ERR_RST && cli[1].err == 0);
     CHECK(ls.aborted == aborted + 1 && backlog_consistent());
     advance(5000, true); /* and so is the second, which moved forward */
@@ -1007,7 +1008,7 @@ static void case_expiry(void) {
     cli_close(3);
     advance(5, true);
     CHECK(ls.entries[18].info.queued == 1);
-    advance(10100, true);
+    advance(20100, true);
     CHECK(ls.entries[18].info.queued == 0 && ls.aborted == aborted + 3 && backlog_consistent());
     CHECK(zn_tcp_close_abort(&cl, &rx, &s) == ZN_STATUS_OK);
     CHECK(zn_tcp_listen_close(&ls, &id) == ZN_STATUS_OK);

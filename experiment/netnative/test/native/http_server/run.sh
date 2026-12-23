@@ -107,8 +107,6 @@ mutants=(
   'znet_http_server.c|listener_close_orphan|s/            bool retained = retain_orphan_listener_locked\(svc, ctx, listener\);/            bool retained = retain_orphan_listener_locked(svc, ctx, listener) \&\& false;/'
   # A server at its limit takes a durable session it has no right to.
   'znet_http_server.c|concurrency_and_transient|s/durable < \(int32_t\)ZNHT_MAX_DURABLE &&\n        server_count_durable_locked\(server_index, srv->generation\) < \(int32_t\)srv->clients\)/durable < (int32_t)ZNHT_MAX_DURABLE)/'
-  # A freed peer slot does not ask for a step.
-  'znet_http_server.c|concurrency_and_transient|s/step_pending \|\| peers_freed != peers_offered;/step_pending;/'
 )
 
 mkdir -p "$work"

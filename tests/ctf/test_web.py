@@ -305,6 +305,37 @@ def case_repeats():
     done(sh)
 
 
+def case_abandoned():
+    h.case("an abandoned request next to its retry")
+    # A request can wait for a place while its page gives up and asks again.
+    # The badge then serves both.
+    sh = up()
+    begin_at_once(sh)
+
+    def twice(path, body, token=None):
+        two = [client(path, body, token), client(path, body, token)]
+        two[0].takes = False
+        for c in two:
+            asks(sh, c)
+        out = json.loads(ended(sh, two[1]).data)
+        two[0].leave()
+        return out
+
+    a = twice("/api/join", {"nick": "Ada"}, T1)
+    check(a.get("nick") == "Ada" and len(hello(sh)["players"]) == 1, "a join runs twice and gives one session (%r)" % (a,))
+    b = join(sh, "Bob", T2)
+    check(b.get("nick") == "Bob", "the other place is still free (%r)" % (b,))
+    twice("/api/answer", solution(a, "lease"), T1)
+    run(sh, 200)
+    r = api(sh, "/api/answer", solution(a, "lease"), T1)
+    check(r["ok"] and r["points"] == 10 and saved(sh) == {"Ada": ["lease"]}, "an answer gives its points once (%r)" % (r,))
+    body = {"note": "once", "contact": "", "sub": S1}
+    twice("/api/message", body)
+    run(sh, 200)
+    check(api(sh, "/api/message", body) == {"ok": True} and mail() == [("once", "")], "a message is stored once (%r)" % (mail(),))
+    done(sh)
+
+
 def case_bad_requests():
     h.case("malformed, large and slow requests")
     sh = up()

@@ -519,11 +519,9 @@ def case_concurrency_and_transient():
     eq(stats()[H_REFUSED], 0, "sixth peer not refused")
     eq(zt.state(sixth), 1, "sixth peer stays queued")
     eq(stats()[H_PEERS_OPEN], 5, "no peer table leak")
-    check(not zt.pending(), "nothing to step for")
 
     # A peer goes away. No connection arrives, and the queued one is taken.
     zt.close_peer(peers[0])
-    check(zt.pending(), "a freed session asks for a step")
     advance(owner, 2)
     eq(zt.state(sixth), 2, "the queued peer is accepted")
     eq(sorted(seen), sorted(paths + ["/transient", "/sixth"]), "its request arrives")

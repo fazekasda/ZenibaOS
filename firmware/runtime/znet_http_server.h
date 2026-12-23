@@ -171,9 +171,7 @@
 //    stale). These request deferred closes; the next znht_step() performs
 //    them on core 0.
 //  - Observe znht_step_pending() after guest calls set it, so the core 0 loop
-//    can run znht_step() soon; it is cleared at the start of each step. It
-//    is also true when a peer slot became free after the last step asked
-//    for queued connections.
+//    can run znht_step() soon; it is cleared at the start of each step.
 //
 // Nothing in this file is linked into either image while ZNET_WITH_HTTP_SERVER
 // is off.

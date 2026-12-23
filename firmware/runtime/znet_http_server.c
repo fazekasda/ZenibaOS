@@ -234,9 +234,6 @@ static peer_t peers[ZNHT_MAX_PEERS];
 static event_queue_t queues[ZO_SLOTS];
 static uint8_t peer_cursor;
 static uint8_t accept_cursor; // server that is asked first; core 0 only
-// Peer slots freed, and that count when a step last asked for connections.
-static uint8_t peers_freed;
-static uint8_t peers_offered;
 static znht_stats_t stats;
 static pending_listener_op_t pending_listeners[ZNHT_PENDING_LISTENERS];
 static uint8_t pending_listener_head;
@@ -521,7 +518,6 @@ static void peer_finalize_locked(peer_t *p, ops_t *ops) {
     uint8_t slot = p->peer_slot;
     uint32_t gen = p->peer_generation;
     p->used = false;
-    peers_freed++;
     p->conn = 0;
     p->tx_len = 0;
     p->tx_epoch++;
@@ -2778,9 +2774,6 @@ void znht_step(uint32_t now) {
     // Accept queued connections while a session is free, one per server and
     // round. A round starts after the server that got the last one, so every
     // server with a queue gets a freed session in turn.
-    s = lock_state();
-    peers_offered = peers_freed;
-    unlock_state(s);
     uint8_t first = accept_cursor;
     bool again = true;
     for (int round = 0; again && round < (int)(ZNHT_MAX_PEERS + 2u); ++round) {
@@ -2890,7 +2883,6 @@ void znht_reset(void) {
     memset(&stats, 0, sizeof(stats));
     peer_cursor = 0;
     accept_cursor = 0;
-    peers_offered = peers_freed;
     last_now = 0;
 #ifdef ZNET_WITH_WS
     znws_clear_all();
@@ -2943,9 +2935,7 @@ void znht_owner_stopped(uint8_t slot, uint32_t generation) {
 
 bool znht_step_pending(void) {
     uint32_t s = lock_state();
-    // A queued connection may get a session that became free after the last
-    // step asked for it, and no new event says so.
-    bool pending = step_pending || peers_freed != peers_offered;
+    bool pending = step_pending;
     unlock_state(s);
     return pending;
 }

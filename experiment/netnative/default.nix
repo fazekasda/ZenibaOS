@@ -4061,7 +4061,7 @@ PYDUP
       grep -qx 'ok   unix port built' test-log
       grep -qx 'ok   modznet.c compiles with ZNET_WITH_HTTP and ZNET_WITH_HTTP_SERVER' test-log
       grep -qx 'http server: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 41
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 40
       test "$(tail -n 1 test-log)" = "http server host tests: ok"
     '';
     installPhase = ''

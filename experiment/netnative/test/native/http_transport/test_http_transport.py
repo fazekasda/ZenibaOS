@@ -316,7 +316,6 @@ def stalls(srv):
     for i in range(6):
         quiet(i, False)
         run(50)
-    run(6000)  # the queue gives the seventh only 10 s
     t = c.transport()
     c.connect(6, PORT, False)
     c.send(6, get("/"))
@@ -751,7 +750,7 @@ def edges():
         ms += 100
     print("a handshake with a deaf client ends after %.1f s" % (ms / 1000))
     check(c.state(4)[0] and ms > 8000, "a handshake ends late")
-    run(3000)
+    run(13000)
     check(c.state(4)[2] == 0 and c.transport()[HALF_OPEN] == t[HALF_OPEN],
           "a client that finished its handshake late is not reset")
     run(8000)
@@ -1199,13 +1198,14 @@ for i in range(5, 9):
     c.connect(i, PORT, False)
     pump(20)
 check(waiting(range(5, 9)), "four silent clients wait in the queue")
+run(17500)
+check(waiting(range(5, 9)), "the queued clients have some time")
+# Its TCP gives up after about 20 s, so it asks only now.
 c.connect(9, PORT, False)
 run(1000)
 check(not c.state(9)[0] and not c.state(9)[2], "a client behind a full queue gets no answer yet")
-run(6500)
-check(waiting(range(5, 9)), "the queued clients have some time")
-run(3000)
-check(all(c.state(i)[2] != 0 for i in range(5, 9)), "an idle queued client is dropped after 10 s")
+run(2000)
+check(all(c.state(i)[2] != 0 for i in range(5, 9)), "an idle queued client is dropped after 20 s")
 check(waiting(range(5)), "the served clients are not")
 for _ in range(200):
     if c.state(9)[0]:
@@ -1227,6 +1227,29 @@ check(all(body(i) == b"Hello from Tufty" for i in (0, 1, 2, 3, 4, 9)), "the serv
 for i in range(10):
     c.end(i, 0)
 pump(10)
+
+# Five clients that stop in their body hold every session for 15 s. The client
+# behind them is still waiting then, and gets the first place.
+idle()
+a.handler = None
+a.requests.clear()
+for i in range(5):
+    c.connect(i, PORT, False)
+    c.send(i, b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\nhalf.")
+    pump(20)
+c.connect(5, PORT, False)
+c.send(5, get("/"))
+run(13000)
+check(len(a.requests) == 5 and waiting([5]), "it waits behind five idle bodies")
+run(4000)
+check(len(a.requests) == 6, "and gets a place when the first of them is cut")
+a.enter()
+hello(a.requests[5])
+run(200)
+check(body(5) == b"Hello from Tufty", "with its reply")
+for i in range(6):
+    c.end(i, 0)
+run(200)
 
 # Every session and every place in the queue is taken, and lwIP has no PCB for
 # one more client. The clients that are in lose nothing.

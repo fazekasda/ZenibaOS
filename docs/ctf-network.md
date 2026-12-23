@@ -75,7 +75,7 @@ Six bytes of its initial value were not zero, and these put the whole table into
 `.data`, so flash held a copy of it. CTF20 moved it to `.bss`.
 
 SRAM: the Rust session table takes 22,264 bytes and `znet_http_server.c` takes
-21,587, mostly the per-peer read, body and send buffers. The transport takes
+21,585, mostly the per-peer read, body and send buffers. The transport takes
 3,668.
 
 ### Largest parts of the CTF11 image
@@ -170,7 +170,7 @@ connection for ever.
 | State | What ends it | Whose rule |
 | --- | --- | --- |
 | Handshake not finished | 10 s, whatever the client sends | Transport |
-| Waiting for a place | 10 s, whether the client sent its request or not | Listener |
+| Waiting for a place | 20 s, whether the client sent its request or not | Listener |
 | Request head | 5 s from its start | Session |
 | Request body | 15 s without a byte, 60 s for the whole request | Session |
 | Waiting for the app's reply | The app. Nothing here notices that the client left | None |
@@ -184,7 +184,7 @@ A connection that both sides closed can stay in lwIP for two more minutes, but
 gives its memory to the next one that needs it. A link change or a service stop
 resets all of them at once.
 
-The constants are in `znet_http_lwip.h`. The 10 s of a waiting client are
+The constants are in `znet_http_lwip.h`. The 20 s of a waiting client are
 `ZN_TCP_LISTEN_WAIT_MS` in `firmware/net/tcp_listen.h`.
 
 | Constant | Value | Meaning and reason |
@@ -230,7 +230,7 @@ client's last byte.
   that reset the connection.
 - A place can outlive its connection: when a client resets while the app works on
   its request, the place stays taken until the app answers or closes the request.
-  New clients then wait, and are reset after 10 s.
+  New clients then wait, and are reset after 20 s.
 
 ### Clients that wait
 
@@ -240,7 +240,7 @@ its server. lwIP holds up to four per server there, with what they sent.
 
 - A freed place is filled at the next service step. No new connection is needed
   for that. Servers with waiting clients get freed places in turn.
-- A connection that still waits after 10 s is reset. Its place in the queue and
+- A connection that still waits after 20 s is reset. Its place in the queue and
   its TCP connection are free again. A client that is being served has no such
   limit.
 - While a queue is full, one more client gets no answer. Its TCP repeats the
@@ -253,9 +253,29 @@ its server. lwIP holds up to four per server there, with what they sent.
   none until one ends. lwIP gives the connection of an ending client to a new
   one, but never that of an established client, so replies on their way are not
   lost.
-- 10 s is less than the 15 s that the CTF page waits for a reply. A page that is
-  reset tries again. The cost: a client behind five that all stopped is reset
-  before the first of them is cut, after about 15 s, and has to try again.
+- 20 s is longer than the 15 s after which a stalled client, an idle body or an
+  idle kept connection loses its place. So a client behind five of those gets the
+  first place that is freed. A build check keeps this time above `ZNHL_STALL_MS`,
+  and the host test keeps it above the idle body limit of the session rules.
+- A browser does not repeat a page load. A reset of `/`, the style sheet or a
+  script shows an error page, or a page that stays on "Loading the game", until
+  the player reloads it.
+- Only the page's `/api` requests are repeated. The page gives up after 15 s and
+  asks again, while the old request can still wait and is then served too. That
+  changes nothing twice: a repeated join gets the session of its cookie, a
+  repeated right answer adds no points, and a repeated message is stored once. A
+  client that sends a wrong answer twice has two wrong tries. The page sends only
+  answers that it has checked.
+- While a connection waits, the badge keeps only the first segment that it sent,
+  up to 800 bytes. The client sends the rest again, after pauses that grow. The
+  5 s for the head, and the 5 s that the CTF gives a body, start when the place is
+  taken. So a request that needs a second segment can be closed if it waited more
+  than about 5 s. With typical headers, a phone browser's request head for these
+  pages is about 450 to 550 bytes, and about 730 in an app's built-in browser.
+  This was computed, not captured from a phone. So page loads fit in one segment,
+  unless another device left large cookies for 192.168.4.1. A long message, or a
+  browser that sends the body apart from the head, does not fit in one. The page
+  then asks again.
 
 ### A phone that is away for a moment
 
@@ -312,9 +332,8 @@ limits do by themselves:
   after the last one stalled and the last one after 25.0 s. A healthy fifth client
   that asked for 2,000 bytes meanwhile waited at most 15.0 s.
 - With the memory of this image the wait is for a place instead: five clients that
-  stopped take all five. The next client waits, is reset after 10 s and asks
-  again. Its page comes when the first of the five is cut, about 15 s after it
-  first asked.
+  stopped take all five. The next client waits. Its page comes when the first of
+  the five is cut, about 15 s after it asked.
 - **For the pages of CTF14:** a page can take that long, or its connection can be
   cut, while other clients stall. Neither means that the badge is gone. So a page
   must try again by itself, with a pause between two tries, and must not show an
@@ -324,7 +343,7 @@ limits do by themselves:
 
 | Evidence | Where | What it shows |
 | --- | --- | --- |
-| Host | `netnative-http-transport-tests` | 504 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, tiny segments and windows, a changed or forged MSS option, clients that are away for a moment, a full heap, unfinished handshakes, each deadline and one over the wrap of the clock, reused lwIP memory, the time to the last byte, client limits, seven clients that all get their reply from a slow app, waiting clients and their 10 s, two servers that take turns, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 16 more checks run with lwIP's heap at 8,000 bytes, the size in the other images. 50 planted faults are caught. |
+| Host | `netnative-http-transport-tests` | 507 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, tiny segments and windows, a changed or forged MSS option, clients that are away for a moment, a full heap, unfinished handshakes, each deadline and one over the wrap of the clock, reused lwIP memory, the time to the last byte, client limits, seven clients that all get their reply from a slow app, waiting clients and their 20 s, two servers that take turns, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 16 more checks run with lwIP's heap at 8,000 bytes, the size in the other images. 50 planted faults are caught. |
 | Access point | `netnative-ctf-radio-tests` | The same parts over the game's access point, with this image's memory: [ctf-radio.md](ctf-radio.md#tests). |
 | Image audit | `tufty2350-ctf` | Identity, flash layout, linked and absent symbols, frozen modules, the pinned figures and the computed reserve verdict. It rejects a left-out frozen module that is back, the networking candidate and the full image in this image's place, and a map with 1 KiB more HTTP SRAM. `ap.py` then looks at the access point: [ctf-radio.md](ctf-radio.md#tests). |
 | Rust build | `netnative-ctf-rust-tests` | The crate's 707 tests and the C host tests of the supervisor, with this image's patch and size settings. |
