@@ -2399,7 +2399,7 @@ PYDUP
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
         grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
-        test "$(grep -c '^ok   mutant [0-9][0-9]* caught by: ' test-log)" -eq 13
+        test "$(grep -c '^ok   mutant [0-9][0-9]* caught by: ' test-log)" -eq 14
         grep -qx 'station harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"
@@ -3198,8 +3198,10 @@ PYDUP
         ../../firmware/runtime/modznet.c
         ../../firmware/runtime/modznet.h
         ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_loader.h
         ../../firmware/runtime/zeniba_net_handover.h
         ../../firmware/runtime/zeniba_net_legacy.h
+        ../../firmware/runtime/zeniba_relay.h
         ../../firmware/runtime/zeniba_net_life.h
         ../../firmware/runtime/zeniba_net_ops.h
         ../../firmware/runtime/zeniba_net_cover.c

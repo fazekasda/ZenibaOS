@@ -754,7 +754,9 @@ def edges():
     check(c.state(4)[2] == 0 and c.transport()[HALF_OPEN] == t[HALF_OPEN],
           "a client that finished its handshake late is not reset")
     run(8000)
-    check(c.state(4)[2] != 0, "it waits for a session no longer than the queue allows")
+    # Reset with no end of stream first: a client that is turned away gets one,
+    # and its own reset after ZNHL_STALL_MS would pass for the queue's.
+    check(not c.state(4)[1] and c.state(4)[2] != 0, "it waits for a session no longer than the queue allows")
     for req in a.requests:
         req.close()
     a.requests.clear()

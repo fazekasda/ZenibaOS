@@ -10,7 +10,18 @@ everything is hosted on the badge. The [rules of the
 venue](ctf.md#can-we-run-it-at-congress) still hold for how the radio is used, and
 [the radio profile](#radio-profile) follows them.
 
-Nothing here has run on a badge. All of it is host work.
+A retail Tufty 2350 failed the rate check during startup on 23 December 2026.
+The ZenibaOS CTF console identified MicroPython bw-1.29.0-gc-zenibaos-ctf.
+The exact installed image digest was not verified.
+
+With the saved CTF worker running, open CTF Controls, select Start game in
+hotspot mode and confirm with UP. The button simulator reproduced the reported
+error with Model Citizens skipped for that boot. The USB console printed
+`[CYW43] access point: the radio did not keep the rates`. The driver accepted
+`WLC_SET_RATESET` and answered `WLC_GET_RATESET`, but the count or rate bytes
+differed from the requested list. Startup stopped before the access point went
+on air. The console did not report the returned bytes. The retry procedure
+below captures the count and rates with the existing profile and validation.
 
 ## In short
 
@@ -647,3 +658,18 @@ nix build -L .#checks.x86_64-linux.netnative-ctf-radio-tests
 nix build -L .#checks.x86_64-linux.tufty2350-ctf
 python3 experiment/netnative/ctf/stack.py ctf/zenibaos-ctf.dis ctf/zenibaos-ctf.elf chains
 ```
+
+### Tufty demo
+
+[Demo settings](ctf-demo.json) select Tufty-Demo on channel 9, one player,
+three challenges and no incoming messages. Keep a copy of the existing
+`/apps/ctf/settings.json` before using the demo file in its place. The demo
+uses a separate season. The placeholder site is unused in hotspot mode.
+
+Build the experimental image with `nix build .#tufty2350-ctf -o result-ctf-demo`.
+It writes the rates after multicast, beacon and power settings to test whether
+a later write reset them. The expected rates and security checks stay the same.
+A mismatch logs the count and up to 16 encoded rates on USB. Bit 7 marks a
+basic rate. Divide the remaining seven bits by two for Mbit/s. The expected
+bytes in decimal are 152, 36, 176, 72, 96 and 108. The settings file alone
+cannot change the radio commands. A retail retry and beacon check are pending.
