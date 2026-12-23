@@ -232,7 +232,7 @@ def impact(sh, kind):
         ch = _changed(zd.PREFS)
         if not ch:
             return None, None, "Display is at its defaults. Nothing changed."
-        return "Brightness 3/5, auto off, no dim, no screen off, awake on USB.", tuple(ch), None
+        return "Brightness 3/5, auto off, no dim, no screen off, awake on USB, motion on.", tuple(ch), None
     if kind == 4:
         names = []
         shared = False

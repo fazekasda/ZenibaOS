@@ -69,6 +69,7 @@
 #   * Backlight: recovery, its confirmation and USB disk mode always run
 #     at BACKLIGHT_BOOT (230). Leaving them, and every wake, restores the
 #     wearer's level: set_level(), or 230 until something sets one.
+import sys
 import time
 
 import zeniba_ui as ui
@@ -168,6 +169,9 @@ CELL_H = 29
 GRID_Y = 15
 NAME_Y = 74
 NOTE_Y = 83
+# The selected icon hops after Up or Down: its offset from each time on, ms.
+BOUNCE = ((0, 0), (40, -2), (80, -1))
+BOUNCE_MS = 120
 
 # Screen: 160 x 120, 5 x 7 glyphs at 6 px per character. LINE is the pitch of
 # Shell.lines(). The look of the firmware's own screens is zeniba_ui's;
@@ -294,6 +298,16 @@ def owned_entry(p):
         return (p.root, "")
 
 
+def _home_motion():
+    """The Display page's Home motion setting. On in an image without that
+    page, and while it is not loaded."""
+    page = sys.modules.get("zeniba_display")
+    try:
+        return page is None or page.home_motion()
+    except Exception:  # noqa: BLE001 - a preference never stops the launcher
+        return True
+
+
 def _row_disk(sh, keys):
     return sh.disk_request()
 
@@ -329,6 +343,8 @@ class Shell:
         self.lsel = 0
         self.top = 0
         self.panel = False  # the launcher's status and details panel
+        self.bounce = None  # when the selected icon began to hop, or None
+        self.bounce_dy = 0
         self.catalog = None
         self.fg_gen = 0
         self.fg_label = None
@@ -872,6 +888,8 @@ class Shell:
         else:
             # Recovery or the launcher before any launch: nothing to run.
             time.sleep_ms(TICK_MS)
+        if self.bounce is not None:
+            self.animate()
         if self.mode in ("launcher", "recovery", "confirm") and self.dirty:
             self.draw()
         elif self.mode in self.screens and self.dirty:
@@ -920,6 +938,7 @@ class Shell:
             # Home on the launcher itself, not the press that opened it.
             if pressed & HOME:
                 self.panel = not self.panel
+                self.stop_bounce()
                 self.dirty = True
                 return
             if self.panel:
@@ -1379,6 +1398,7 @@ class Shell:
         result of something the wearer did."""
         self.mode = "launcher"
         self.panel = False
+        self.stop_bounce()
         self.reason = why
         self.reason_good = good
         self.scan()
@@ -1499,6 +1519,32 @@ class Shell:
             ui.keys(self, self.launcher_keys(self.items[self.sel]))
         self.present()
 
+    def start_bounce(self):
+        """Starts the selected icon's hop again, unless Home motion is off."""
+        self.bounce = _ticks() if _home_motion() else None
+        self.bounce_dy = 0
+
+    def stop_bounce(self):
+        self.bounce = None
+        self.bounce_dy = 0
+
+    def animate(self):
+        """Once per loop pass while an icon hops: redraws when its offset
+        changes. Leaving the grid ends the hop."""
+        if self.blanked or self.mode != "launcher" or self.panel:
+            return self.stop_bounce()
+        ms = _diff(_ticks(), self.bounce)
+        dy = 0
+        if ms >= BOUNCE_MS:
+            self.bounce = None
+        else:
+            for at, offset in BOUNCE:
+                if ms >= at:
+                    dy = offset
+        if dy != self.bounce_dy:
+            self.bounce_dy = dy
+            self.dirty = True
+
     def draw_cell(self, cell, item, selected):
         """One grid cell: the icon, in a focus frame when selected. The icon
         is read at each draw."""
@@ -1511,9 +1557,10 @@ class Shell:
             self.fill(x + 2, y + 2, 26, 24, ui.CANVAS)
         p = item.pkg
         icon = zeniba_icons.system(item.order) if p is None else zeniba_icons.package(p)
-        zeniba_icons.draw(self, icon, x + 3, y + 2)
+        top = y + 2 + (self.bounce_dy if selected else 0)
+        zeniba_icons.draw(self, icon, x + 3, top)
         if p is not None and p.status() != "ok":
-            zeniba_icons.draw(self, zeniba_icons.warning(), x + 3, y + 2)
+            zeniba_icons.draw(self, zeniba_icons.warning(), x + 3, top)
 
     def draw_note(self, item, message, end):
         """Below the name and above end: why the selected package cannot
@@ -1589,9 +1636,11 @@ class Shell:
         if keys & UP:
             self.sel = self.lsel = (self.sel - 1) % n
             self.moved = True
+            self.start_bounce()
         elif keys & DOWN:
             self.sel = self.lsel = (self.sel + 1) % n
             self.moved = True
+            self.start_bounce()
         elif keys & C:
             self.scan()
         elif keys & (A | B):
