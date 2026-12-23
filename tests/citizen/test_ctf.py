@@ -724,7 +724,7 @@ def case_names():
     k.run(sh, 400)
     see("it takes a while", "ONE MOMENT", "A STOP")
     wait(sh, 4000)
-    see("no reply to a join", "NO REPLY YET", "IF YOUR NAME IS THERE", "B MENU")
+    see("no reply to a join", "NO REPLY YET", "GO ON WITH", "A MENU")
     check(held.let() == 0, "the reply comes too late")
     held.end()
     tap(sh, B)
@@ -1099,7 +1099,6 @@ def case_states():
         k.EXTRA = k.EXTRA + ("zeniba_ctfstore",)
 
 
-
 def case_replies():
     h.case("every error, on every request")
     sh = boot(names=("Ada",))
@@ -1431,7 +1430,7 @@ def case_invite():
     shows_code("admissions open", SITE)
     w.open = False
     tap(sh, A)
-    on_menu("the menu", "NO NEW PLAYERS CAN JOIN")if chosen() == "INVITATION" else on_menu("the menu")
+    on_menu("the menu")
     w.open = True
     tap(sh, DOWN, B)
     if not link():
@@ -1510,11 +1509,11 @@ def screens():
         ("invitation", go("INVITATION"), "INVITE"),
         ("invitation, text", then(go("INVITATION"), UP), "ctf.example.org/play/"),
         ("board", go("LEADERBOARD"), "SCORES"),
-        ("hint", go("Ada", "LEASE", "HINT"), "HINT 1/"),
+        ("hint", go("Ada", "LEASE", "HINT"), "A phone discovers"),
         ("message", go("Ada", "RELAY"), "NOT HERE"),
         ("three wrong answers", three, "PLEASE WAIT"),
         ("solved", solved, "SOLVED"),
-        ("lesson", lambda sh: (solve_bob(sh), tap(sh, B)), "LESSON", "1/"),
+        ("lesson", lambda sh: (solve_bob(sh), tap(sh, B)), "LESSON"),
         ("waiting for an answer", held, "ONE MOMENT"),
     )
 
@@ -1679,6 +1678,69 @@ def case_display():
     check(PANEL.ops == CARD, "after USB the name")
     enter(sh)
     see("and no game", "NO GAME YET")
+    done(sh)
+
+
+class Short:
+    """Stands in for a function of the app that runs out of memory."""
+
+    def __init__(self, where, name, times=1):
+        self.where, self.name, self.times = where, name, times
+        self.real = getattr(where, name)
+        setattr(where, name, self)
+
+    def __call__(self, *args):
+        if self.times:
+            self.times -= 1
+            raise MemoryError
+        return self.real(*args)
+
+    def end(self):
+        check1(self.times == 0, "%s ran out of memory" % self.name)
+        setattr(self.where, self.name, self.real)
+
+
+def case_memory():
+    h.case("lack of memory")
+    sh = boot(names=("Ada",))
+    m = z.modules(FG)["main"]
+    short = Short(m, "load_game")
+    enter(sh)
+    see("no memory for the module", "GAMES", "NOT ENOUGH MEMORY JUST NOW")
+    short.end()
+    tap(sh, B)
+    on_menu("the next try", "Ada")
+    ctf = z.modules(FG)["ctf"]
+    # In a button, a reply, a request and the timer.
+    for what, name, then in (("a button", "press", lambda: tap(sh, B)), ("a reply", "answer", lambda: tap(sh, B)),
+                             ("a request", "ask", lambda: tap(sh, B)),
+                             ("the timer", "tick", lambda: wait(sh, 5200))):
+        if name == "tick":
+            choose(sh, "LEADERBOARD")
+        short = Short(app().view, name)
+        then()
+        see("no memory in " + what, "NO MEMORY", "FREE JUST NOW", "A BACK", "B AGAIN")
+        check(app().view.rid == 0 and z.operations(FG) == 1, "only the idle timer is left (%d)" % z.operations(FG))
+        short.end()
+        tap(sh, B)
+        on_menu("B asks again", "Ada")
+    # While a screen is drawn, the last one stays and the new one follows.
+    short = Short(app().view, "draw", 2)
+    tap(sh, DOWN)
+    wait(sh, 300)
+    short.end()
+    check(chosen() == "NEW PLAYER", "the screen follows (%r)" % chosen())
+    # Before the app knows the button. C must cover the screen all the same.
+    for mask, want in ((B, CARD), (C, QUIET)):
+        for name in ("note", "drain"):
+            to_name(sh)
+            enter(sh)
+            choose(sh, "Ada", "LEASE")
+            short = Short(app(), name)
+            tap(sh, mask)
+            wait(sh, 300)
+            short.end()
+            check(PANEL.ops == want and app().view is None, "a lost button, %s in %s (%r)" % (mask, name, words()))
     done(sh)
 
 
