@@ -96,6 +96,7 @@ let
         ../launcher/main.py
         ../launcher/zeniba_shell.py
         ../launcher/zeniba_ui.py
+        ../launcher/zeniba_icons.py
         ../launcher/test/run.py
         ../launcher/test/report_size.py
         ../launcher/test/shellkit.py

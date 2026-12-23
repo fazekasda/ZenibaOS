@@ -123,6 +123,7 @@ let
       ../launcher/main.py
       ../launcher/zeniba_shell.py
       ../launcher/zeniba_ui.py
+      ../launcher/zeniba_icons.py
       ../launcher/test/run.py
       ../launcher/test/report_size.py
       ../launcher/test/shellkit.py
@@ -159,7 +160,7 @@ let
       experiment/volumes/zeniba_recovery.py experiment/storage/zeniba_storage.py experiment/usbdisk/zeniba_disk.py \
       experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py \
       experiment/network-service/zeniba_net.py experiment/network-service/zeniba_wifiscan.py \
-      experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py experiment/launcher/main.py "$src/"
+      experiment/launcher/zeniba_shell.py experiment/launcher/zeniba_ui.py experiment/launcher/zeniba_icons.py experiment/launcher/main.py "$src/"
     cp experiment/setup/zeniba_wifi_page.py experiment/setup/zeniba_keyboard.py "$src/"
     cp experiment/procman/zeniba_procman.py experiment/setup/zeniba_prefs.py experiment/setup/zeniba_files.py \
       experiment/setup/zeniba_display.py experiment/setup/zeniba_device.py \

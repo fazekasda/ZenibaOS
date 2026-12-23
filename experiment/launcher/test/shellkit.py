@@ -40,7 +40,7 @@ import zeniba_net_device as dev  # noqa: E402
 import zeniba_ipc  # noqa: E402,F401 - before any boot mounts the volumes; _zeniba hands it to guests
 
 h.MODULES = h.MODULES + ("zeniba_disk",)
-EXTRA = ("zeniba_packages", "zeniba_wifi", "zeniba_net", "zeniba_ui", "zeniba_shell")
+EXTRA = ("zeniba_packages", "zeniba_wifi", "zeniba_net", "zeniba_ui", "zeniba_icons", "zeniba_shell")
 FG, WK = 0, 1
 A, B, C, UP, DOWN, HOME = board.A, board.B, board.C, board.UP, board.DOWN, board.HOME
 RUNNING, HELD = 2, 3

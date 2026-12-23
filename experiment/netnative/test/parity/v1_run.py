@@ -373,6 +373,7 @@ def stage_shell(work):
         "experiment/network-service/zeniba_net.py",
         "experiment/launcher/zeniba_shell.py",
         "experiment/launcher/zeniba_ui.py",
+        "experiment/launcher/zeniba_icons.py",
         "experiment/launcher/main.py",
         "experiment/refapps/zeniba_netapi.py",
     )

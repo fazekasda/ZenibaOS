@@ -181,6 +181,7 @@ cp "$root/experiment/volumes/_boot_fat.py" \
   "$root/experiment/packages/zeniba_packages.py" \
   "$root/experiment/launcher/zeniba_shell.py" \
   "$root/experiment/launcher/zeniba_ui.py" \
+  "$root/experiment/launcher/zeniba_icons.py" \
   "$root/experiment/launcher/main.py" "$src/"
 chmod u+w "$src/zeniba_shell.py" "$src/zeniba_volumes.py"
 patch -s "$src/zeniba_shell.py" < "$root/experiment/netnative/patches/n45-shell-native-service.patch"

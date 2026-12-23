@@ -1618,8 +1618,6 @@ CTF_UNFROZEN = (
     "qwstpad.py", "screenshot.py", "secrets.py", "wifi.py", "badgeware/__init__.py",
     "badgeware/badge.py", "badgeware/filesystem.py", "badgeware/math.py", "badgeware/memory.py",
     "badgeware/rtc.py", "badgeware/state.py", "badgeware/text.py",
-    # GH01 launcher icons, which nothing in this image imports yet
-    "zeniba_icons.py",
     # bench experiments
     "zeniba_experiment.py", "zeniba_p05.py", "zeniba_p08_apps.py", "zeniba_p08_trace.py",
 )
