@@ -187,7 +187,7 @@ The worker's own cleanup is not enough, because a crash or a Processes stop give
 
 - The worker reads `znet.info()` for the answer that the access point is down: mode off and phase down. Down means that the radio chip has no power, and the firmware read that back. If it cannot, the badge restarts with the radio off, so a Stop may end with a restart and no reply.
 - Station Wi-Fi stays off after the hotspot, also after a Stop, until the wearer selects Reconnect in Settings or the badge wakes or restarts. While the hotspot is up, Settings refuses to change Wi-Fi.
-- `tufty2350-ctf` cannot start the hotspot. `hotspot()` raises `OSError(EOPNOTSUPP)`, and `znet.capabilities()["hotspot_protected"]` is `False`. Controls then says that hotspot mode is not available.
+- Only `tufty2350-ctf` has the hotspot, and it starts only when the worker asks. The other images have no `znet` with `claim_radio()`. Controls then says that hotspot mode is not available.
 
 The badge's HTTP routes are a fixed list: the page files, join, the player requests above, the leaderboard and sending a message. None of them reaches an admin verb or reads a message.
 
@@ -278,7 +278,7 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF10 | CTF06, CTF09 | Citizen's envelope and inbox | Hide, HOME, timeout and app switch leave no message text behind, also when HOME is pressed with a full event queue and an open note |
 | CTF11 | - | HTTP subset image, measured | Flash and SRAM figures against the reserve. No radio yet. |
 | CTF12 | CTF11 | Radio binding in `tufty2350-ctf`, firmware teardown | The open items of `znet_radio_lifecycle.h` are closed or named as gates. The access point and listeners go down on worker exit, crash, Processes stop, sleep, USB entry and soft reset. Badge: H02. |
-| CTF13 | CTF12 | Event radio profile | Rates, interval, width and power are set through the driver and read back. Badge: independent capture. |
+| CTF13 | CTF12 | Event radio profile | Rates, interval, width and power are set through the driver and read back, [as far as the radio can tell](ctf-radio.md#radio-profile). Built with CTF12. Badge: independent capture. |
 | CTF14 | CTF03, CTF06, CTF07, CTF11 | Badge-hosted pages, join, phone rounds, leaderboard, visitor form | Bounded requests on the host transport, with slow and repeated ones. Badge: phones, after CTF12 and CTF13 and their gates. |
 | CTF15 | CTF14 | Partial Delivery | A standard HTTP client solves it across an edition change |
 | CTF16 | CTF11 | Datagram API, Relay Desk | Measured socket budget. A reference client recovers the omission and real loss. |

@@ -152,29 +152,19 @@ def stack_tests(s):
 
 
 def ap_tests(a, s):
-    start = list(a.START_SYMBOLS)
-    bench = b"\0".join(a.START_COMMANDS) + b"\0" + a.UNLOCKED_BOARD + b"\0"
-    normal = b"Pimoroni Tufty 2350 (ZenibaOS CTF)\0" + a.REFUSAL + b"\0"
-    common = list(a.COMMON_SYMBOLS)
-
     def failing(checks):
         return [l for ok, l, _ in checks if not ok]
-    check(not failing(a.lock_checks(common, normal, "locked")), "the normal image is locked")
-    check(not failing(a.lock_checks(common + start, bench, "unlocked")), "the bench image is unlocked")
-    check(failing(a.lock_checks(common + start, bench, "locked")) == ["the image is locked"],
-          "an image that can start an access point is not the normal one (mutant)")
-    check(failing(a.lock_checks(common, normal, "unlocked")) == ["the image is unlocked"], "and the other way round (mutant)")
-    mixed = "the image either can start an access point or has none of its code"
-    for sym in start:
-        check(mixed in failing(a.lock_checks(common + [sym], normal, "locked")), "%s in the normal image fails (mutant)" % sym)
-        check(mixed in failing(a.lock_checks(common + [x for x in start if x != sym], bench, "unlocked")),
-              "the bench image without %s fails (mutant)" % sym)
-    for c in a.START_COMMANDS:
-        check(mixed in failing(a.lock_checks(common, normal + c + b"\0", "locked")), "%s in the normal image fails (mutant)" % c.decode())
-    check(mixed in failing(a.lock_checks(common + start, bench.replace(a.UNLOCKED_BOARD, b"ZenibaOS CTF"), "unlocked")),
-          "a bench image that does not say so fails (mutant)")
-    check(failing(a.lock_checks(common[1:], normal, "locked")) == ["the radio runtime and the way down are linked"],
-          "an image without the way down fails (mutant)")
+    every = a.SYMBOLS + a.DRIVER
+    check(not failing(a.code_checks(every)), "an image with the access point passes")
+    check(failing(a.code_checks(every[1:])), "one without the hook does not")
+    check(not failing(a.without_checks("v1", a.DRIVER)), "another image may have the driver's part")
+    check(failing(a.without_checks("v1", a.DRIVER + a.SYMBOLS[:1])), "and nothing of the game's")
+
+    def guard(*lines, base=0x20001000):
+        return failing(a.guard_checks(s, Code(base).add("other", "bx lr").add("guard_expired", *lines).lines()))
+    check(not guard("movs r2, #67", "b.n <guard_expired+0x2>"), "a guard that writes and waits passes")
+    check(guard("movs r2, #67", "b.n <guard_expired+0x2>", base=0x10001000), "one in flash does not")
+    check(guard("push {r4, lr}", "bl <other>", "pop {r4, pc}"), "nor one that calls")
 
     def ports(extra=(), init=("zrb_dhcp_start",), number=67):
         code = Code().add("udp_bind", "bx lr")

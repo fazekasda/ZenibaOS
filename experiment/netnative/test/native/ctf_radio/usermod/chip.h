@@ -82,6 +82,8 @@ static struct {
     uint8_t ssid[32], key[64];
     size_t ssid_len, key_len;
     uint32_t channel, wsec, wpa_auth, maxassoc;
+    uint32_t nmode, gmode, protection, mrate, beacon, limit; // the radio profile
+    uint8_t rates[20];
     struct {
         uint32_t wsec, wpa_auth;
         size_t key_len;
@@ -388,6 +390,12 @@ static void forget_firmware(void) {
     chip.key_len = chip.ssid_len = 0;
     chip.channel = chip.wsec = chip.wpa_auth = 0;
     chip.maxassoc = 10;
+    chip.nmode = 1;
+    chip.gmode = 1;
+    chip.protection = UINT32_MAX;
+    chip.mrate = 2;
+    chip.beacon = 100;
+    chip.limit = 127;
     chip.sequence = 0;
     chip.credit = 1;
     for (uint32_t i = 0; i < PHONES; ++i) {
@@ -650,7 +658,8 @@ static const struct {
     bool set;
     const char *name;
 } commands[] = {
-    {2, true, "up"}, {20, true, "infrastructure"}, {22, true, "authentication"}, {23, false, "bssid"},
+    {2, true, "up"}, {3, true, "down"}, {71, false, "rates"}, {72, true, "rates"}, {75, false, "beacon"},
+    {76, true, "beacon"}, {109, false, "gmode"}, {150, false, "protection"}, {151, true, "protection"}, {20, true, "infrastructure"}, {22, true, "authentication"}, {23, false, "bssid"},
     {26, true, "join"}, {29, false, "channel"}, {30, true, "channel"}, {52, true, "leave"},
     {64, true, "antenna"}, {78, true, "dtim"}, {86, true, "pm"}, {110, true, "gmode"},
     {127, false, "rssi"}, {134, true, "wsec"}, {142, true, "band"}, {159, false, "clients"},
@@ -668,6 +677,7 @@ static const struct {
     {"bcn_li_dtim", 0}, {"assoc_listen", 0}, {"cur_etheraddr", 0}, {"mcast_list", 0}, {"escan", 0}, {"mfp", 2},
     {"bsscfg:sup_wpa", 0}, {"bsscfg:sup_wpa2_eapver", 0}, {"bsscfg:sup_wpa_tmo", 0}, {"bss", 0},
     {"bsscfg:ssid", 0}, {"bsscfg:wsec", 0}, {"bsscfg:wpa_auth", 0}, {"bsscfg:maxassoc", 0}, {"2g_mrate", 1},
+    {"nmode", 0}, {"qtxpower", 0}, {"chanspec", 0},
 };
 
 // What the radio keeps of a value.
@@ -708,6 +718,7 @@ static int32_t station_joins(const uint8_t *p) {
 }
 
 #define NOT_UP (-4) // as the firmware counts its errors
+#define NOT_DOWN (-5)
 #define UNSUPPORTED (-23)
 #define NOT_ASSOCIATED (-30)
 
@@ -718,6 +729,17 @@ static int32_t ap_set_up(bool up) {
         }
         if (chip.wsec != 4 || chip.wpa_auth != 0x80u || chip.key_len < 8) {
             defect("an access point without protection went on the air");
+        }
+        // The rules of the venue (docs/ctf.md) and the maintainer's channels.
+        bool slow = chip.nmode != 0 || chip.gmode != 2 || chip.protection != 0 || chip.mrate < 24;
+        for (uint32_t i = 0; i < chip.rates[0]; ++i) {
+            slow = slow || (chip.rates[4 + i] & 127) < 24;
+        }
+        if (slow || chip.rates[0] == 0) {
+            defect("an access point with rates below 12 Mbit/s");
+        }
+        if (chip.beacon < 98 || chip.limit > 24 || chip.channel > 13 || chip.channel % 4 != 1) {
+            defect("an access point outside of its profile");
         }
         if (drv.associated || (cyw43_state.itf_state & 1u << CYW43_ITF_STA) != 0) {
             defect("the access point and the station share the radio");
@@ -752,6 +774,24 @@ static int32_t variable(bool set, const char *name, uint8_t *p, size_t n) {
         if (strcmp(name, saving[i]) == 0) {
             chip.pm[i] = get_le32(v);
         }
+    }
+    static const char *const numbers[] = {"nmode", "2g_mrate", "qtxpower"};
+    uint32_t *const profile[] = {&chip.nmode, &chip.mrate, &chip.limit};
+    for (int i = 0; i < 3; ++i) {
+        if (strcmp(name, numbers[i]) == 0 && set) {
+            if (i == 0 && chip.up) {
+                return NOT_DOWN;
+            }
+            *profile[i] = kept(name, get_le32(v));
+            return 0;
+        } else if (strcmp(name, numbers[i]) == 0) {
+            put_le32(p, *profile[i]);
+            return 0;
+        }
+    }
+    if (strcmp(name, "chanspec") == 0 && !set) {
+        put_le32(p, kept(name, 0x1000u | chip.channel));
+        return 0;
     }
     bool bss = strcmp(name, "bss") == 0;
     uint32_t *const words[] = {&chip.wsec, &chip.wpa_auth, &chip.maxassoc};
@@ -801,8 +841,39 @@ static int32_t variable(bool set, const char *name, uint8_t *p, size_t n) {
 
 static int32_t command(uint32_t number, uint8_t itf, uint8_t *p, size_t n) {
     switch (number) {
-        case 2:
+        case 2: // the driver sends no number at its first start, then one
             chip.up = true;
+            return 0;
+        case 3:
+            chip.up = false;
+            return 0;
+        case 71:
+            memcpy(p, chip.rates, 20);
+            return 0;
+        case 72:
+            memcpy(chip.rates, p, 20);
+            chip.rates[4] = (uint8_t)kept("rates", chip.rates[4]);
+            return 0;
+        case 75:
+            put_le32(p, chip.beacon);
+            return 0;
+        case 76:
+            chip.beacon = kept("beacon", get_le32(p));
+            return 0;
+        case 109:
+            put_le32(p, chip.gmode);
+            return 0;
+        case 110:
+            // The G mode puts the rates of the radio's own back, as in Linux's
+            // brcms_c_set_gmode().
+            chip.gmode = kept("gmode", get_le32(p));
+            memcpy(chip.rates, "\x0c\0\0\0\x82\x84\x8b\x96\x0c\x12\x18\x24\x30\x48\x60\x6c\0\0\0\0", 20);
+            return 0;
+        case 150:
+            put_le32(p, chip.protection);
+            return 0;
+        case 151:
+            chip.protection = kept("protection", get_le32(p));
             return 0;
         case 23:
             memcpy(p, drv.bssid, 6);
@@ -888,9 +959,9 @@ static void take_command(const uint8_t *b, size_t n) {
     // The name for the test: a read has a question mark, and what the driver sends
     // for the access point and for the station alike has a mark for the first.
     char what[48];
-    bool both = (var && (strcmp(name, "mfp") == 0 || strcmp(name, "ampdu_ba_wsize") == 0)) ||
+    bool both = (var && strcmp(name, "mfp") == 0) ||
         number == 268 || number == 110;
-    bool ap = itf == CYW43_ITF_AP || (var && strcmp(name, "ampdu_ba_wsize") == 0 && p[15] == 2);
+    bool ap = itf == CYW43_ITF_AP;
     snprintf(what, sizeof what, "%s%s%s", both && ap ? "ap " : "", name, set ? "" : "?");
     int32_t status = 0;
     uint8_t kind = fault(what);
@@ -1337,6 +1408,47 @@ void ctr_fragments(uint32_t i, uint32_t n) {
         phone_ip(i, 17, chip.phones[i].ip, AP_IP, part, sizeof part);
     }
     fragment = 0;
+}
+
+// n echo requests from as many addresses that nobody has.
+void ctr_pings(uint32_t i, uint32_t n) {
+    static uint8_t e[1400];
+    memset(e, 0, sizeof e);
+    e[0] = 8;
+    put16(e + 2, ip_checksum(e, sizeof e));
+    for (uint32_t k = 0; k < n; ++k) {
+        phone_ip(i, 1, (AP_IP & 0xffffff00u) + 100u + k, AP_IP, e, sizeof e);
+    }
+}
+
+// What an earlier reset leaves in the watchdog: 1 after USB disk mode, 2 after a start
+// that a watchdog caused, 3 after one that the guard caused. Each reads as enabled
+// with no time left.
+void ctr_watchdog(int before) {
+    znc_fake_reboot();
+    znc_fake_watchdog.ctrl = WATCHDOG_CTRL_ENABLE_BITS;
+    znc_fake_watchdog.load = 0;
+    znc_fake_watchdog.reason = WATCHDOG_REASON_TIMER_BITS;
+    uint32_t words[3] = {0, 0, before == 2 ? 0x6ab73121u : 0};
+    if (before == 3) {
+        znc_prepare(ZNC_CALLER_UNATTENDED, ZNC_STEP_RADIO, words);
+    }
+    znc_fake_watchdog.scratch[0] = words[0];
+    znc_fake_watchdog.scratch[1] = words[1];
+    znc_fake_watchdog.scratch[4] = words[2];
+    znc_boot();
+    uint8_t caller, step;
+    bool earlier;
+    if (znc_report(&caller, &step, &earlier) != (before == 3)) {
+        defect("the boot read another cause");
+    }
+}
+
+void ctr_watchdog_now(uint32_t w[4]) {
+    w[0] = znc_fake_watchdog.ctrl;
+    w[1] = znc_fake_watchdog.load;
+    w[2] = znc_fake_watchdog.scratch[0];
+    w[3] = znc_fake_watchdog.scratch[4];
 }
 
 void ctr_conn_set(uint32_t k, bool deaf, bool used) {

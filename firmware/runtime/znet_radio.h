@@ -98,14 +98,6 @@
 #define ZNR_HOTSPOT_ONLY 0
 #endif
 
-// The build-time lock of the access point. Without this definition a
-// ZNR_HOTSPOT_ONLY build refuses hotspot() with EOPNOTSUPP, and the image leaves
-// the driver's access point start out as well. Only the bench build of H02
-// defines it (experiment/netnative/default.nix).
-#ifndef ZENIBA_AP_UNLOCKED
-#define ZENIBA_AP_UNLOCKED 0
-#endif
-
 #define ZNR_SSID_MAX 32u
 #define ZNR_KEY_MIN 8u
 #define ZNR_KEY_MAX 63u

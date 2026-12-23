@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The radio of the CTF image (task CTF12): a WPA2 access point beside the
-// station of the network service. Only tufty2350-ctf and its bench build compile
-// it, with ZNR_HOTSPOT_ONLY (firmware/runtime/znet_radio.h).
+// station of the network service. Only tufty2350-ctf compiles it, with
+// ZNR_HOTSPOT_ONLY (firmware/runtime/znet_radio.h).
 //
 // Who has the radio. The network service drives the station, as in every image.
 // The radio runtime (znet_radio_*.c) drives only the access point. This file is

@@ -1,56 +1,61 @@
-# CTF access point (CTF12)
+# CTF access point (CTF12, CTF13)
 
-The image `tufty2350-ctf` has the code for a small WPA2 network of its own, for
-the hotspot mode of the [CTF](ctf.md). This page describes who can start it, how
-it ends, what it costs and what a badge still has to show. The HTTP server that
+The image `tufty2350-ctf` can start a small WPA2 network of its own, for the hotspot
+mode of the [CTF](ctf.md). This page describes who can start it, how the radio is set,
+how it ends, what it costs and what a badge still has to show. The HTTP server that
 runs on it is in [ctf-network.md](ctf-network.md).
 
-**The image that is built by default cannot start it.** The start is left out at
-build time. A separate bench build has it. Whether an access point may be used at
-an event is a question for the people who run the network there, and it is open.
-[ctf.md](ctf.md#can-we-run-it-at-congress) has the rules of the venue. Nothing on
-this page is an answer to it.
+The maintainer decided on 22 December 2026 that the hotspot is allowed and that
+everything is hosted on the badge. The [rules of the
+venue](ctf.md#can-we-run-it-at-congress) still hold for how the radio is used, and
+[the radio profile](#radio-profile) follows them.
 
 Nothing here has run on a badge. All of it is host work.
 
 ## In short
 
-- The access point starts only when the worker of the package folder `ctf` asks
-  for it. It never starts after a boot, a wake, a soft reset or a crash.
-- It needs a WPA2 key. There is no open network.
+- The access point starts only when the worker of `/system/apps/ctf` asks for it. It
+  never starts after a boot, a wake, a soft reset or a crash.
+- It needs a WPA2 key. There is no open network and no WPA.
+- Channels 1, 5, 9 and 13 at 20 MHz, no rate below 12 Mbit/s, at most 6 dBm. Each
+  setting is read back. If one is refused or reads back wrong, nothing goes on the air.
 - It ends with the worker, however the worker ends, and on Sleep, USB disk mode,
-  shutdown and soft reset.
+  shutdown and soft reset. If core 0 stops looking after it, a timer ends it after
+  20 seconds.
 - Off means that the radio chip has no power, and the firmware reads that back. If
   it cannot, the badge restarts with the radio's power off.
 - Afterwards Wi-Fi stays off until the wearer selects Reconnect, or the badge
   wakes or restarts.
-- It takes 17,680 bytes of flash and 26,392 bytes of SRAM. Of the SRAM, 24,484
+- It takes 21,208 bytes of flash and 26,516 bytes of SRAM. Of the SRAM, 24,484
   bytes are for more connections and network memory.
-- With it the image is 142,416 bytes above its [flash reserve](ctf-flash.md#rule),
-  and the bench image 141,000 bytes.
+- With it the image is 138,888 bytes above its [flash reserve](ctf-flash.md#rule).
 
-## The build-time lock
+## Which image can start it
 
-| Package | Can start an access point | For |
-| --- | --- | --- |
-| `tufty2350-ctf` | No | Everything |
-| `tufty2350-ctf-bench-ap` | Yes | The bench runs of H02 and CTF13, each at the maintainer's request |
+Only `tufty2350-ctf`. There is no separate bench image and no lock in the build. What
+keeps an access point from starting unasked is in the firmware:
 
-The bench image has its own board name, version and file names
-(`zenibaos-ctf-bench-ap.*`). No other package, image list or default uses it.
+| Safeguard | Where |
+| --- | --- |
+| Only a worker that runs from exactly `/system/apps/ctf` can claim the radio | `znr_port_may_claim()` |
+| Only a call of `hotspot()` starts it. No boot, wake or restart does | The host test looks for one after each |
+| WPA2 with AES or nothing | The binding, the driver's start and the check before the air |
+| Every setting is read back before it goes on the air | `zeniba_ap_before_up()` |
+| Off is shown by the power pin | `zrb_radio_off()` |
+| A timer that core 0 renews | `znet_ctf_guard.c` |
 
-Without `ZENIBA_AP_UNLOCKED=1` three things are different, and each is enough:
+`experiment/netnative/ctf/ap.py` looks at the linked images. The V1 candidate,
+`tufty2350-netnative` and `tufty2350-netnative-full` have none of this code, and this
+change leaves their files as they were.
 
-- `Radio.hotspot()` raises `OSError(EOPNOTSUPP, "this image cannot start an
-  access point")` before it looks at its arguments.
-- The driver's function that configures an access point is not compiled, so the
-  image does not contain it.
-- The driver's function that turns the access point on refuses to.
+One thing is not new and not changed here: those images and `tufty2350-ctf-badge` have
+MicroPython's own `network.WLAN`, as Pimoroni's firmware does. It includes the stock
+access point. No code of ZenibaOS uses it. In `tufty2350-ctf` it is taken out.
 
-`experiment/netnative/ctf/ap.py` reads the linked image and says which of the two
-it is: `this image cannot start an access point` or `this image CAN start an
-access point`. The check `tufty2350-ctf` fails if the normal image can, and it
-proves that by giving the bench image the normal image's name.
+**A crash that repeats.** Boot apps can start the worker at each boot. A worker that
+starts the access point by itself and crashes the badge would do so again after each
+restart. The game's worker starts in `off`. If another version ever does it, hold C while
+the badge starts. The recovery screen then opens and no worker runs.
 
 ## For the worker (CTF19)
 
@@ -61,7 +66,7 @@ what the access point needs: there is no `connect()` and no `configure()`.
 import znet
 
 radio = znet.claim_radio(takeover=True)     # changes nothing yet
-radio.hotspot("ParcelDesk-7", key=key, channel=5)
+radio.hotspot("ParcelDesk-7", key=key, channel=9)
 
 i = znet.info()
 up = i["mode"] == znet.MODE_HOTSPOT and i["phase"] == znet.PHASE_UP
@@ -76,11 +81,11 @@ radio.release()
 
 | Call | Meaning |
 | --- | --- |
-| `znet.claim_radio(takeover=False)` | The right to use the radio. `EPERM` for anyone but the worker of the folder `ctf`. `ENODEV` while the network service is stopped or the radio could not be set up. With `takeover=True` the start may end an HTTPS transfer of another app. Without it `hotspot()` raises `EBUSY` while one runs. |
-| `radio.hotspot(ssid, key=…, channel=…)` | Starts it. `ssid` has 1 to 32 bytes, `key` 8 to 63 printable characters, `channel` is 1 to 13. All three are needed. The station leaves its network first. |
+| `znet.claim_radio(takeover=False)` | The right to use the radio. `EPERM` for anyone but the worker of `/system/apps/ctf`. `ENODEV` while the network service is stopped or the radio could not be set up. With `takeover=True` the start may end an HTTPS transfer of another app. Without it `hotspot()` raises `EBUSY` while one runs. |
+| `radio.hotspot(ssid, key=…, channel=…)` | Starts it. `ssid` has 1 to 32 bytes, `key` 8 to 63 printable characters, `channel` is 1, 5, 9 or 13. All three are needed. The station leaves its network first. |
 | `znet.info()` | A `dict` with `mode`, `phase`, `cause`, `epoch`, `ssid`, `channel`, `address` and more. |
 | `radio.clients()` | The hardware addresses of the phones in the network |
-| `znet.capabilities()` | `max_clients` is what the radio took as its limit. `hotspot_protected` is `False` in the locked image. |
+| `znet.capabilities()` | `max_clients` is what the radio took as its limit, and 0 before the first start. `hotspot_protected` is `True`. |
 | `radio.off()` | Ends it |
 | `radio.release()` | Gives the right back, and ends the access point if it is up |
 
@@ -102,21 +107,94 @@ Rules for the caller:
   new `http_listen()`.
 - Do not keep the key. The firmware copies it for the start and overwrites its
   copies. It is never in `info()`, in a log or in a file. The driver keeps it in
-  its own memory until the power goes off.
+  its own memory until the power goes off. Then that and the buffer of the bus are
+  overwritten.
 
 The address is always `192.168.4.1/24`. Phones get `192.168.4.16` to `.23` for 24
 hours. The answer names no router and no DNS server, so a phone may warn that the
 network has no internet.
 
+A phone keeps its address while it is in the network. Behind the eight addresses is
+no list of eight phones for a day: when all are given out, a new phone gets the oldest
+one whose phone is no longer in the radio's client list. The first request of the new
+phone starts that search, and its next one gets the address.
+
 **Clients.** The limit is four: two players, a visitor and one more. It is set in
 the radio, and the start fails if the radio does not take it. Whether the radio
-keeps to it is a question for H02. Behind it stands the DHCP server with eight
-addresses.
+keeps to it is a question for H02.
 
-**Not yet possible.** Rates, beacon interval, width and power are the radio's
-defaults. CTF13 sets and reads them back in `zeniba_ap_before_up()` in
-`znet_ctf_radio.c`. The driver calls it when the access point is configured and
-not yet on the air. Any error it returns stops the start.
+**Errors**, for the texts of Controls:
+
+| Call | Error | Meaning |
+| --- | --- | --- |
+| `claim_radio()` | `EPERM` | Not the game's worker |
+| | `ENODEV` | The network service is stopped, or the radio could not be set up at boot |
+| | `EBUSY` | Core 0 was busy, or somebody has the claim |
+| `hotspot()` | `ValueError` | No key, a key or a name of the wrong length, or a channel outside of 1 to 14 |
+| | `EINVAL` | Any channel but 1, 5, 9 and 13 |
+| | `EBUSY` | Core 0 was busy, an HTTPS transfer runs and the claim has no `takeover`, or Settings is changing Wi-Fi |
+| `hotspot()`, `off()`, `clients()` | `EPERM` | The claim was given back or taken away |
+| `off()`, `release()`, `clients()`, `capabilities()` | `EBUSY` | Core 0 was busy |
+| `http_listen(80)` | `EADDRINUSE` | A server on port 80 is still open. Close the old one first |
+
+If core 0 took a call just before the 200 ms were over, the call raises `EBUSY` and
+still runs to its end. So after any `EBUSY`, look at `info()` before the next step.
+
+## Radio profile
+
+CTF13. The driver's hook `zeniba_ap_before_up()` in `znet_ctf_radio.c` sets these when
+the access point is configured and not yet on the air. Then it reads all of them back,
+since one setting can change another. A refusal, no answer or a wrong value ends the
+start: the radio loses its power, `info()` has the cause `DRIVER`, and the console names
+the setting.
+
+| Setting | Value | Set with | Read back |
+| --- | --- | --- | --- |
+| Channel | 1, 5, 9 or 13, others raise `EINVAL` | `WLC_SET_CHANNEL` (30) | `WLC_GET_CHANNEL` (29) |
+| Width | 20 MHz | Follows from the channel command | `chanspec`, which has channel, band and width |
+| 802.11n | Off. Its lowest rate is 6.5 Mbit/s | `nmode` 0, with the radio's MAC down | `nmode` |
+| 802.11b | Off | `WLC_SET_GMODE` (110), 2 for G only | `WLC_GET_GMODE` (109) |
+| Protection for 802.11b neighbors | Off. It would send at 802.11b rates | `WLC_SET_GMODE_PROTECTION_OVERRIDE` (151), 0 | 150 |
+| Rates | 12 and 24 Mbit/s basic, 18, 36, 48 and 54 | `WLC_SET_RATESET` (72) | `WLC_GET_RATESET` (71) |
+| Multicast rate | 12 Mbit/s. The driver used 11, an 802.11b rate | `2g_mrate` | `2g_mrate` |
+| Beacon interval | 100 units of 1.024 ms, 102.4 ms | `WLC_SET_BCNPRD` (76) | `WLC_GET_BCNPRD` (75) |
+| Power limit | 6 dBm, as 24 quarters. The bit that lifts the limits of the country and the board stays 0 | `qtxpower` | `qtxpower`. 6 dBm or a lower step passes |
+
+The rules of the venue ask for the channels, the width, the rates, the interval and the
+power. 802.11n, the protection and the multicast rate had to be set as well, because
+each of them brings in rates below 12 Mbit/s. The fastest rate is then 54 Mbit/s.
+The badge sends about 100 KB/s at most, so nothing is lost.
+
+**What the radio cannot tell.** No command that we found covers these two, and nothing
+here guesses them:
+
+- **The rate of the beacon.** Neither Infineon's driver nor the `wl` tool has a command
+  that sets or reads it. The radio should take the lowest basic rate, 12 Mbit/s. Only a
+  capture shows it.
+- **The power at the antenna.** `qtxpower` is the limit that the radio was given, not
+  what it sends. Only a measurement with other equipment shows it.
+
+**What is not proven.** The radio's own firmware is a binary, and its table of commands is
+in the chip's ROM. So the host cannot see whether this version (7.95.61) accepts every
+command above. If it refuses one, no access point starts and the console says which:
+`access point: the radio refused …` or `the radio did not keep …`. That is the first
+thing that H02 shows.
+
+Sources:
+
+- Commands, their numbers and formats: `whd_wlioctl.h` and `whd_wifi_api.c` in
+  [Infineon's wifi-host-driver](https://github.com/Infineon/wifi-host-driver), release
+  2.3.0, which supports this chip.
+- What the values mean: `wlu.c` of the Cypress `wl` tool, in the
+  [published sources of the Nest thermostat](https://nest-open-source.googlesource.com/nest-learning-thermostat/5.10/cypress-utility):
+  `gmode`, `gmode_protection_override`, `rateset`, `bi`, `2g_mrate`, `chanspec` and
+  `txpwr1`, which uses `qtxpower`.
+- The order: Linux's `brcmfmac` sets the beacon interval before the access point is
+  up, and `brcmsmac` puts the default rates back when the G mode changes. So the rates come
+  after the mode.
+- `nmode`: Broadcom's `bcmdhd` sets it to 0 before the interface is up. The `wl` tool
+  has no text about it. That it needs the MAC down is taken from there and is the
+  least certain part.
 
 ## How it ends
 
@@ -127,11 +205,32 @@ not yet on the air. Any error it returns stops the start.
 | Stop in Processes | The same, as soon as the worker is told to stop and before it has ended |
 | Sleep, USB disk mode, shutdown | The network service stops the radio first, before anything else of it |
 | Soft reset | The same |
+| Core 0 makes no step for 20 s | A timer. Its interrupt takes the radio's power, and the badge restarts |
 
 A stop takes the power of the radio chip first. It sends no command to the radio, so a
 radio that no longer answers cannot prevent it. The phones see the network vanish
 without a goodbye. The listener, the connections, the DHCP server and the interface
 end in the same step.
+
+**The timer.** Core 0 looks after the access point once per step of the shell. After a
+Ctrl-C on the console, or while an app's callback never returns, there are no steps, and
+the worker on core 1 would go on with nobody to stop it. So a hardware timer (TIMER1)
+runs while the access point can be on the air, and each step sets it back. After 20 s
+without a step its interrupt drives the power pin low and restarts the badge. The next
+boot says: "core 0 left the access point alone; its power was cut and the badge
+rebooted".
+
+- 20 s is longer than what the shell can take with nothing wrong, about 15 s if all of
+  its waits come together.
+- On the console this means: after a Ctrl-C you have 20 s for the prompt while the
+  access point is up. Take it down with `/off` first.
+- The interrupt runs from SRAM and calls nothing, so it needs neither the flash nor the
+  other core. It has to wait while core 0 has its interrupts off, which is a fraction of a
+  second for a flash erase.
+- It does not use the watchdog until it is due. After USB disk mode, after a start that
+  the watchdog caused and after its own restart, the watchdog reads as enabled with no time
+  left. The timer neither reads nor changes that, and still ends the access point. The host
+  test has these three cases.
 
 **A stop that cannot be shown.** The firmware reads the power pin and the driver's
 state back. If either is wrong, or a teardown was refused or did not finish, the
@@ -148,12 +247,12 @@ started cannot prove a quiet radio. An immediate restart would be worse: the
 failure would come back at each boot, and the badge would never get to its
 launcher.
 
-**A failed start of the access point.** Ten commands go to the radio. If the
-firmware download, the configuration, the security, the client limit or the last
-command fails, the radio loses its power and `info()` says `DRIVER`. The start also
-reads the security settings back and stops if the radio does not report WPA2 with
-AES. The driver ignored such errors before. Its patch is
-`ctf12-cyw43-ap.patch`.
+**A failed start of the access point.** A start is about 50 commands to the radio. The
+pinned driver takes every answer for a success. For the access point's part each
+refusal, each missing answer and each error of the bus now ends the start, the radio
+loses its power and `info()` says `DRIVER`. The start also reads back the security, the
+name, the channel, the client limit and the [radio profile](#radio-profile). The patch is
+`ctf12-cyw43-ap.patch`. The station treats answers as before.
 
 The host test runs every end in every state: claimed, the call just before the
 mailbox, the call in the mailbox, a failed start, up, playing with three phones,
@@ -182,7 +281,7 @@ image's copies only:
 | --- | --- |
 | `ctf12-service-radio.patch` | The network service starts, steps and stops the radio and lends it the interface |
 | `ctf12-runtime-radio.patch` | The restart path of the runtime takes a message, so the radio can use it |
-| `ctf12-cyw43-ap.patch` | The lock, checked errors at the start, the hook before the air, one interface at a time, no DHCP server and no mDNS responder of the driver's on the access point, and events of phones that no longer count as events of the station |
+| `ctf12-cyw43-ap.patch` | WPA2 only, checked errors at the start, 802.11n off, the hook before the air, one interface at a time, no DHCP server and no mDNS responder of the driver's on the access point, and events of phones that no longer count as events of the station |
 | `ctf12-network-cyw43.patch` | `network.WLAN` offers no access point and no raw command to the radio |
 
 `n50-ap-dhcp-server.patch` replaces the DHCP server. The build defines
@@ -213,11 +312,17 @@ What the test measures:
 | Clients that stopped reading | Four take 7,808 of 8,000 B | All five places take 9,760 of 12,000 B and 20 segments |
 | Three browsers with four connections each | First page after 55 ms, last after 6,055 ms | The same |
 
-- **One client cannot fill the receive pool.** Its size is the sum of all that can
-  wait: 16 buffers for data that the app did not read yet, two for each connection
-  and two more. lwIP holds nothing else. Segments out of order are dropped on the
-  connections of the server, and the phone sends them again. HTTPS connections keep
-  four. Fragments of packets are dropped, and lwIP's reassembly is left out.
+- **The pool has room for everything that connections in use keep**: 16 buffers for data
+  that the app did not read yet, two for each connection and two more. Segments out of order
+  are dropped on the connections of the server, and the phone sends them again. HTTPS
+  connections keep four. Fragments of packets are dropped, and lwIP's reassembly is left
+  out.
+- **One phone can still fill it if it wants to.** Not in the sum are the first segment of a
+  connection that waits to be accepted, more segments after a refused one, and answers
+  to pings that wait for an address. In the test, five full connections, four new ones and
+  12 pings take all 38, and 5 frames are refused. In a longer run of a review up to 225 were
+  refused in 20 s. Lost frames are sent again, so the others see a delay and no outage:
+  the player's page came after about 510 ms and a lease after about 1.5 s.
 - **Five readers that stopped leave 2,240 bytes.** That is enough for a lease, for
   the answer to the next client and for TCP's own replies. The next page comes when
   the first of them is cut, after about 15 s.
@@ -245,7 +350,7 @@ fails for one it does not know.
 | Path | Deepest | Deepest where PendSV can come in |
 | --- | --- | --- |
 | Boot and wake | 5,144 B | 1,120 B |
-| Each step, with the start and the stop of the access point | 5,008 B | 984 B |
+| Each step, with the start and the stop of the access point | 5,016 B | 992 B |
 | Sleep, USB disk mode, shutdown | 5,088 B | 1,064 B |
 | Soft reset | 5,088 B | 1,064 B |
 
@@ -306,7 +411,7 @@ The numbers in brackets are the requirements in
 
 | Item | State | Evidence or gate |
 | --- | --- | --- |
-| 1. Name clash in the dispatch | Closed | Both images link |
+| 1. Name clash in the dispatch | Closed | The image links |
 | 2. `znr_port_reboot()` | Closed | `znet_ctf_radio.c`. Test: with a power pin that stays high, each of the seven ends restarts the badge |
 | 3. Sources and build flags for the whole image | Closed | `ctfRuntime` in `default.nix`. The WLAN aliases stay out, and the audit rejects them |
 | 4. DHCP server and port 67 [8] | Closed | `ap.py` on the linked image. Renewal with real phones: H02 |
@@ -321,8 +426,8 @@ The numbers in brackets are the requirements in
 | 13. Teardown | Closed on the host | Test: `ends`. On a badge: H02 |
 | 14. Memory | Closed on the host | [Above](#memory-of-the-network). With real phones: H02 |
 | 15. Move out of `experiment/` | Open | When the image is no longer an experiment |
-| 16. Reserve, pins and absent symbols | Closed | 142,416 bytes above the reserve, `CTF_SHORT` is 0. See [ctf-network.md](ctf-network.md#figures) |
-| Mailbox and step times [7] | Gate | H02, step 11 |
+| 16. Reserve, pins and absent symbols | Closed | 138,888 bytes above the reserve, `CTF_SHORT` is 0. See [ctf-network.md](ctf-network.md#figures) |
+| Mailbox and step times [7] | Gate | H02, step 10 |
 
 ## H02: the bench run
 
@@ -331,103 +436,145 @@ disturbs nobody. A shielded box or a room away from other users is best. It is n
 a run for the venue. Restore the normal image at the end.
 
 The worker for it is `experiment/netnative/ctf/bench/ctf`. It starts one access point
-when it is launched, says the key on the USB console, serves a few pages and reports
+when it is launched, prints the key on the USB console, serves a few pages and reports
 every five seconds. The host test runs the same file.
 
-You need the badge, a USB cable, four phones or laptops, a fifth client, and a Linux
-laptop with a Wi-Fi adapter that can capture (`$IF` below, channel 1).
+Each step says who does it:
+
+- **bench**: the bench laptop, with a script. It has the badge's console, a Wi-Fi adapter
+  that captures (`$MON`) and one that joins (`$STA`).
+- **phones**: the maintainer, by hand, with four phones or laptops and a fifth client.
+
+**What the worker prints.** Each line is `H02 <ms> event=<name>` and then `key=value`
+pairs, separated by a space. A value has no space.
+
+| `event` | Keys | When |
+| --- | --- | --- |
+| `call` | `name`, `ms` | After `claim_radio`, `hotspot` and `off`: how long core 1 waited |
+| `state` | `mode`, `phase`, `cause`, `epoch` | At each change. 2 and 2 is up, 0 and 0 is down |
+| `start` | `ssid`, `channel`, `key`, or `error`, `errno` | After `hotspot()` |
+| `up` | `address`, `channel`, `max_clients` | When it serves pages |
+| `clients` | `n`, `slowest_ms`, or `error`, `errno` | Every 5 s |
+| `down` | `verified` | After `/off`. 1 if `info()` shows it down |
 
 **Prepare**
 
-1. Build both images and note their digests and the commit:
+1. **bench.** Build the image and note its digest and the commit:
    ```sh
    nix build .#tufty2350-ctf -o ctf
-   nix build .#tufty2350-ctf-bench-ap -o ctf-bench-ap
-   sha256sum ctf/*.uf2 ctf-bench-ap/*.uf2
+   sha256sum ctf/*.uf2
    nix build .#checks.x86_64-linux.tufty2350-ctf -o ctf-audit
-   cat ctf-audit/ap.txt ctf-audit/ap-bench.txt
+   cat ctf-audit/ap.txt
    ```
-2. Back up the badge as in the [bench procedure](v1-bench.md#before-any-run).
-3. Copy `experiment/netnative/ctf/bench/ctf` to `/system/apps/ctf` in USB disk mode.
-   Move an installed `ctf` package away first. Do not select it in Boot apps.
-4. Start a capture on the laptop and leave it running for the whole session:
+   Back up the badge as in the [bench procedure](v1-bench.md#before-any-run) and flash
+   the image.
+2. **bench.** Copy `experiment/netnative/ctf/bench/ctf` to `/system/apps/ctf` in USB disk
+   mode. Move an installed `ctf` package away first. Do not select it in Boot apps.
+   After USB disk mode the first soft reset or Sleep can restart the badge. That is a known
+   fault of the shutdown cover and no finding of this run.
+3. **bench.** Start a capture and leave it running for the whole session:
    ```sh
-   sudo iw dev $IF set type monitor && sudo ip link set $IF up
-   sudo iw dev $IF set channel 1
-   sudo tcpdump -i $IF -w h02.pcap
+   sudo iw dev $MON set type monitor && sudo ip link set $MON up
+   sudo iw dev $MON set channel 9
+   sudo tcpdump -i $MON -w h02.pcap
    ```
 
-**The locked image**
+**Nothing by itself**
 
-5. Flash `tufty2350-ctf` and launch the worker. Expected on the console: `no access
-   point: OSError(95, …)`. Expected in the capture: no frame of `ZenibaOS-bench`.
-   Wi-Fi goes on. If this step fails, stop here.
+4. **bench.** Start the badge without a saved network, then with one. Wait two minutes
+   each time. Do the same after Sleep and wake, after USB disk mode and after Ctrl-C and
+   Ctrl-D on the console. Let the capture go through channels 1 to 13 meanwhile, and set
+   it back to 9. Expected: no beacon from the badge in any case.
 
-**The bench image**
+**The start and the radio profile**
 
-6. Flash `tufty2350-ctf-bench-ap`. Start it without a saved network, then with one.
-   Wait two minutes each time. Do the same after Sleep and wake, after USB disk mode
-   and after Ctrl-C and Ctrl-D on the console. Expected: no beacon from the badge in
-   any case.
-7. Launch the worker. Note the times of `claim_radio()` and `hotspot()`, and how long
-   the foreground stands still. Expected: `mode 2 phase 2`, then `listening on
-   192.168.4.1`. From the first beacon note the channel, the beacon interval, the
-   rates and the security elements. This is what CTF13 has to change.
-8. Security. Join with the key. Expected: WPA2 with CCMP in the association. Then try
-   a wrong key, no key, and a client set to WPA with TKIP. Expected: none of the
-   three gets in. If a client that offers WPA with AES gets in, record it: the
-   driver allows that suite.
-9. Clients. Join four phones and then the fifth client. Expected: `limit of the
-   radio: 4`, `clients 4`, and the fifth is refused. Each phone has an address from
-   `.16` to `.23`. Let one phone leave and join again. Expected: the same address.
-   On a Linux client renew the lease (`sudo dhcpcd -n $IF`) and read the answer in
-   its log. Expected: the same address, 24 hours, no router and no DNS server.
-   Note what each phone says about a network without internet and whether it stays.
-10. Pages. Open `http://192.168.4.1/` on each phone, then `/big` on all four at once,
-    and reload ten times. Expected: every page arrives. Then switch the Wi-Fi of one
-    phone off in the middle of `/big`. Expected: the others go on.
-11. Times [7]. Leave Citizen in the foreground and let it draw for ten minutes with
-    the phones reloading. Note the largest `slowest clients()`. Expected: far below
-    200 ms. Above that, calls fail with `EBUSY`.
-12. Ends. For each row launch the worker, join two phones, load `/big` on one and
-    cause the end during the load. In the capture note the last beacon and the time
-    from the action to it. Watch for ten more minutes after the last row. Expected:
-    the beacons stop at once and do not come back until the next launch.
+5. **bench.** Launch the worker. Expected: `event=state mode=2 phase=2`, then `event=up
+   address=192.168.4.1 channel=9 max_clients=4`. Note `ms` of `claim_radio` and `hotspot`.
+   If it says `event=state mode=0 … cause=8` instead, the line before it on the console
+   names the setting that the radio refused or did not keep. Record it and stop here: that
+   setting needs another way.
+6. **bench.** Check in the capture, for every frame that the badge sent since the start:
+   - Channel 9, 20 MHz. No HT or VHT element in the beacon.
+   - The beacon is sent at 12 Mbit/s. This is the value that the radio cannot report.
+   - No frame at 1, 2, 5.5, 6, 9 or 11 Mbit/s, data, management and control alike.
+   - Supported rates: 12 and 24 as basic, 18, 36, 48 and 54. No other.
+   - Beacon interval 100 units, 102.4 ms between two beacons.
+   - An RSN element with CCMP and PSK. No WPA element.
 
-    | End | How | Expected on the console |
-    | --- | --- | --- |
-    | The call | `/off` | `verified down: True` |
-    | A crash | `/crash` | The error of the worker |
-    | Stop | Processes, the worker, B | |
-    | Sleep | Launcher, Sleep | |
-    | USB disk mode | Launcher row 900 | |
-    | Soft reset | Ctrl-C, then Ctrl-D on the console | |
-    | Power | Pull the cable and switch the battery off | |
+   Then measure the power with a spectrum analyzer or a calibrated receiver. Expected: at
+   most 6 dBm. Without such equipment, compare the received strength with a device of known
+   power at the same place, and record that it is an estimate.
+7. **bench.** Security. Join with the key. Expected: WPA2 with CCMP in the association. Then
+   try a wrong key, no key, WPA with TKIP and WPA with AES. Expected: none of the four gets
+   in.
 
-13. Settings. While the access point is up, select Reconnect in Settings. Expected:
-    the text under [What the wearer sees](#what-the-wearer-sees). End the worker and
-    select it again. Expected: the saved network comes back.
-14. Channels. Set `CHANNEL` in the worker to 5, 9 and 13, and launch it each time.
-    Expected: beacons on that channel, or no beacons and `mode 0` with cause 8 if the
-    radio refuses the channel. With 14: no access point, an error from `hotspot()`.
-    A beacon on any other channel is a failure.
-15. Takeover. Let a foreground app load something over HTTPS and launch the worker
+**Clients**
+
+8. **bench.** Leases. Join, ask for an address and renew it:
+   `sudo dhcpcd -n $STA`. Expected: an address from `.16` to `.23`, the same one again,
+   24 hours, no router and no DNS server. Leave and join again. Expected: the same address.
+   Then change the adapter's hardware address and join, nine times in a row
+   (`sudo ip link set $STA address 02:00:00:00:00:01` and so on). Expected: the ninth gets an
+   address as well, within a few seconds. If the capture and the join need the same adapter,
+   take another Linux client for this step.
+9. **phones.** Join four phones, then the fifth client. Expected: `n=4`, and the fifth is
+   refused. Leave cellular on. Open `http://192.168.4.1/` on each phone, then `/big` on all
+   four at once, and reload ten times. Expected: every page arrives. Then switch the Wi-Fi of
+   one phone off in the middle of `/big`. Expected: the others go on. Note what each
+   phone says about a network without internet, whether it stays, and whether it needs a
+   confirmation. From one client ping the address of another and record whether it
+   answers: the image sets nothing that keeps clients apart.
+10. **phones.** Times [7]. Leave Citizen in the foreground and let it draw for ten minutes
+    with the phones reloading. Expected: `slowest_ms` far below 200. Above that, calls
+    fail with `EBUSY`.
+
+**The end**
+
+11. **bench**, with two **phones** if they are there. For each row launch the worker, join,
+    load `/big` and cause the end during the load. Read the stack first (step 16), since a
+    reset clears it. In the capture note the last beacon and the time from the action to it.
+    Watch for ten more minutes after the last row. Expected: the beacons stop at once and do
+    not come back until the next launch.
+
+    | End | How | Who | Expected on the console |
+    | --- | --- | --- | --- |
+    | The call | `/off` | bench | `event=down verified=1` |
+    | A crash | `/crash` | bench | The error of the worker |
+    | Soft reset | Ctrl-C, then Ctrl-D within 20 s | bench | |
+    | Core 0 stops | Ctrl-C and nothing more | bench | The beacons end after 20 s and the badge restarts. The next boot says that core 0 left the access point alone |
+    | Stop | Processes, the worker, B | phones | |
+    | Sleep | Launcher, Sleep | phones | |
+    | USB disk mode | Launcher row 900 | phones | |
+    | Power | Pull the cable and switch the battery off | phones | |
+
+12. **phones.** Settings. While the access point is up, select Reconnect in Settings.
+    Expected: the text under [What the wearer sees](#what-the-wearer-sees). End the worker
+    and select it again. Expected: the saved network comes back.
+13. **bench.** Channels. Set `CHANNEL` in the worker to 1, 5 and 13. Before each launch set
+    the capture to that channel (`sudo iw dev $MON set channel 5`), and check as in step 6.
+    Then launch once more and let the capture go through all other channels, two seconds
+    each. Expected: beacons on the chosen channel, and on no other. A receiver can hear a
+    neighbor channel, so read the channel in the beacon and not only the one of the capture.
+    With 6: `event=start error=OSError errno=22` and no beacon.
+14. **phones.** Takeover. Let a foreground app load something over HTTPS and launch the worker
     during the transfer. Expected: the access point starts and the transfer ends with an
-    error in its app. Set `TAKEOVER = False` and do it again. Expected: `no access point:
-    OSError(16,)` and the transfer finishes.
-16. Repeat. Launch the worker and end it with `/off` twenty times. Expected: twenty times
-    `verified down: True` and no restart of the badge.
-17. Stack. Before step 7, after it and after step 12 press Ctrl-C on the console and
-    read `stack_peak` of core 0 with `import _zeniba; print(_zeniba.stats())`. Expected:
-    the access point does not raise it above 8,760. Read it before step 13, since the
-    Settings calls go deeper. 12,288 means that the stack was used to its end. A
-    lower value does not prove that nothing overran.
-18. Look for the line `ZenibaOS: the radio was not shown to be off; rebooting` in the
-    console log of the whole session. Each one is a finding, although the badge did
+    error in its app. Set `TAKEOVER = False` and do it again. Expected: `event=start
+    error=OSError errno=16` and the transfer finishes.
+15. **bench.** Repeat. Launch the worker and end it with `/off` twenty times. Expected:
+    `verified=1` twenty times and no restart of the badge.
+16. **bench.** Stack. Take the access point down with `/off`, press Ctrl-C and read
+    `import _zeniba; print(_zeniba.stats()["stack_peak"])`. The first number is core 0. Then
+    press Ctrl-D, which starts the shell again and begins a new measurement, and launch the
+    worker for the next step. Read it before step 5, after step 10, and before each row of step
+    11 that resets the badge. Read it before step 12, since the Settings calls go deeper.
+    Expected: at most 8,760. 12,288 means that the stack was used to its end. A lower
+    value does not prove that nothing overran.
+17. **bench.** Look for the line `ZenibaOS: the radio was not shown to be off; rebooting` in
+    the console log of the whole session. Each one is a finding, although the badge did
     the right thing.
 
 **Finish.** Flash the image the badge had, restore its files and remove the worker.
-Record the board, the commit, both digests, the captures and the console log with the
+Record the board, the commit, the digest, the captures and the console log with the
 keys removed.
 
 The open mode in the text of H02 cannot be tested with this image, since it has none.
@@ -437,8 +584,8 @@ It stays with the general network image.
 
 | Check | What it shows |
 | --- | --- |
-| `netnative-ctf-radio-tests` | The network service, the radio runtime, the Rust rules, the HTTP server, lwIP, the DHCP server and the CYW43 driver, with the patches of the image, on a model of the radio chip with five phones: 113 scenarios on the unlocked build, 24 planted defects that they catch, and the locked build. The model refuses any access without power, on the wrong core or without the driver's lock, and any access point without WPA2. |
-| `tufty2350-ctf` | `ap.py` on both images, and three images that it must reject: the bench image under the normal name, a frame of 4,000 bytes in the DHCP server, and a call through an unknown pointer. |
+| `netnative-ctf-radio-tests` | The network service, the radio runtime, the Rust rules, the HTTP server, lwIP, the DHCP server and the CYW43 driver, with the patches of the image, on a model of the radio chip with phones: 347 scenarios, and 24 planted defects that they catch. Among them are each radio command refused, lost or never answered, each setting that reads back wrong, every end in every state, and the timer. The model refuses any access without power, on the wrong core or without the driver's lock, and any access point without WPA2 or outside of the radio profile. |
+| `tufty2350-ctf` | `ap.py` on the image, and on three others for none of its access point. Two images that it must reject: a frame of 4,000 bytes in the DHCP server, and a call through an unknown pointer. |
 | `netnative-radio-runtime-tests`, `-lifecycle-tests`, `-service-tests`, `-admission-tests`, `-board-tests` | The parts of the runtime by themselves, with their planted defects |
 
 What the tests cannot show: the model answers each command at once or fails it. Real
@@ -451,6 +598,5 @@ reader cannot follow. None of those three is on a path of the access point.
 ```sh
 nix build -L .#checks.x86_64-linux.netnative-ctf-radio-tests
 nix build -L .#checks.x86_64-linux.tufty2350-ctf
-nix build .#tufty2350-ctf-bench-ap     # only for a bench run
 python3 experiment/netnative/ctf/stack.py ctf/zenibaos-ctf.dis ctf/zenibaos-ctf.elf chains
 ```

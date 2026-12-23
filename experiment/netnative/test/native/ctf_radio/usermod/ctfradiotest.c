@@ -444,6 +444,28 @@ static mp_obj_t t_drive(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_drive_obj, t_drive);
 
+// watchdog(before): the state after an earlier reset (chip.h). watchdog(): what a guard
+// that only watches must leave alone.
+static mp_obj_t t_watchdog(size_t n, const mp_obj_t *a) {
+    if (n != 0) {
+        ctr_watchdog(mp_obj_get_int(a[0]));
+    }
+    uint32_t w[4];
+    ctr_watchdog_now(w);
+    mp_obj_t items[4];
+    for (size_t i = 0; i < 4; ++i) {
+        items[i] = mp_obj_new_int_from_uint(w[i]);
+    }
+    return mp_obj_new_tuple(4, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(t_watchdog_obj, 0, 1, t_watchdog);
+
+static mp_obj_t t_pings(mp_obj_t phone, mp_obj_t n) {
+    ctr_pings((uint32_t)mp_obj_get_int(phone), (uint32_t)mp_obj_get_int(n));
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(t_pings_obj, t_pings);
+
 static mp_obj_t t_no_spin_lock(void) {
     ctr_no_spin_lock();
     return mp_const_none;
@@ -487,6 +509,8 @@ static const mp_rom_map_elem_t globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_step), MP_ROM_PTR(&t_step_obj)},
     {MP_ROM_QSTR(MP_QSTR_quiesce), MP_ROM_PTR(&t_quiesce_obj)},
     {MP_ROM_QSTR(MP_QSTR_drive), MP_ROM_PTR(&t_drive_obj)},
+    {MP_ROM_QSTR(MP_QSTR_watchdog), MP_ROM_PTR(&t_watchdog_obj)},
+    {MP_ROM_QSTR(MP_QSTR_pings), MP_ROM_PTR(&t_pings_obj)},
     {MP_ROM_QSTR(MP_QSTR_no_spin_lock), MP_ROM_PTR(&t_no_spin_lock_obj)},
 };
 static MP_DEFINE_CONST_DICT(globals, globals_table);

@@ -3,8 +3,7 @@
 This page answers whether the native networking image can carry an HTTP server
 for the [CTF](ctf.md) within its flash reserve, and what is left of SRAM. It covers the
 image `tufty2350-ctf`: the native networking candidate (`tufty2350-netnative`)
-with the HTTP server and the transport behind it, and the code for the game's own
-access point, which this image cannot start. [ctf-radio.md](ctf-radio.md) describes
+with the HTTP server and the transport behind it, and the game's own access point. [ctf-radio.md](ctf-radio.md) describes
 that part. The image has no WebSocket, mDNS publishing, portal or discovery code.
 CTF20 reduced its flash. [ctf-flash.md](ctf-flash.md) has the steps, what was left
 out and the rule for later changes.
@@ -13,12 +12,12 @@ Nothing here was measured on a badge.
 
 ## Answer
 
-- **Flash: it fits.** The image leaves 470,096 bytes free, 142,416 more than the
+- **Flash: it fits.** The image leaves 466,568 bytes free, 138,888 more than the
   reserve of 327,680 bytes (320 KiB). As CTF11 delivered it, without the access
   point, it was 55,140 bytes short. With the CTF store and the mailbox, about
-  119,800 bytes above the reserve are expected to remain. See
+  116,200 bytes above the reserve are expected to remain. See
   [ctf-flash.md](ctf-flash.md#result).
-- **SRAM: 147,284 bytes are not taken by static data,** 73,960 fewer than in the
+- **SRAM: 147,160 bytes are not taken by static data,** 74,084 fewer than in the
   networking candidate. The linker calls this range the GC heap. On a badge with
   PSRAM the Python heap is in PSRAM instead and this range is only the fallback,
   so apps do not lose these bytes. The runtime heap has not been measured.
@@ -34,19 +33,19 @@ pins each value in `CTF_PINS`. A different value fails the check.
 
 | Figure | `tufty2350-ctf` | `tufty2350-netnative` | Difference |
 | --- | --- | --- | --- |
-| Firmware use | 1,627,056 B | 1,760,220 B | -133,164 B |
-| Free in the 2 MiB partition | 470,096 B | 336,932 B | +133,164 B |
-| Distance to the 327,680 B reserve | +142,416 B | +9,252 B | +133,164 B |
-| Static SRAM | 364,712 B | 290,752 B | +73,960 B |
-| SRAM GC heap range (linker symbols) | 147,284 B | 221,244 B | -73,960 B |
+| Firmware use | 1,630,584 B | 1,760,220 B | -129,636 B |
+| Free in the 2 MiB partition | 466,568 B | 336,932 B | +129,636 B |
+| Distance to the 327,680 B reserve | +138,888 B | +9,252 B | +129,636 B |
+| Static SRAM | 364,836 B | 290,752 B | +74,084 B |
+| SRAM GC heap range (linker symbols) | 147,160 B | 221,244 B | -74,084 B |
 | HTTP server static SRAM | 43,888 B | 0 | +43,888 B |
 | HTTP transport static SRAM | 3,668 B | 0 | +3,668 B |
 
 UF2 SHA-256:
-`7422b40531a088c3414786f0671979561299ee3103fa93a18f54d82aba24c040`.
+`904b0e062a40e1672a93c9f1d9b3f22380930b1b1c680811ff5e3a421ecf3ab8`.
 
 Without the access point the image had 487,776 bytes free and 338,320 bytes of static
-SRAM. So CTF12 takes 17,680 bytes of flash and 26,392 bytes of SRAM. Of the SRAM,
+SRAM. So CTF12 takes 21,208 bytes of flash and 26,516 bytes of SRAM. Of the SRAM,
 24,484 bytes are the [larger memory of the
 network](ctf-radio.md#memory-of-the-network).
 
@@ -264,8 +263,8 @@ HTTP clients. The other images and the HTTPS transfers keep lwIP's.
 This image has a heap of 12,000 bytes and 48 segments, where the other images have
 8,000 bytes and 32. [ctf-radio.md](ctf-radio.md#memory-of-the-network) has all sizes,
 the reasons and what the test of the access point measures. In short: five clients
-that stopped reading take 9,760 bytes, so the next client is still answered, and no
-client can fill the pool for received data.
+that stopped reading take 9,760 bytes, so the next client is still answered. One
+phone can fill the pool for received data. The others then wait longer.
 
 The transport's own test keeps the smaller heap of 8,000 bytes. It shows what the
 limits do by themselves:

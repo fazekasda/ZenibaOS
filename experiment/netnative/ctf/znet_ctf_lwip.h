@@ -9,14 +9,19 @@
  * The rest are handshakes and connections that wait to be accepted.
  *
  * Receive pool. Every frame of the network waits here until somebody took it. The
- * size is the sum of all that can wait, so no client and no group of clients can
- * empty it and keep the frames of the others out:
+ * size is the sum of what connections in use keep:
  *
  *   ZNS_RX_PBUFS   what the connections of the service keep together until the
  *                  app reads it (the pool limit of zn_tcp_rx_init());
  *   2 for each     the segment that lwIP holds after a connection refused it. A
  *   connection     segment longer than our MSS takes two buffers;
  *   2              the frame at work.
+ *
+ * This is no bound for a client that wants to fill the pool. The first segment of a
+ * connection that waits to be accepted, the segments after a refused one and the
+ * answers that wait for ARP are not in the sum. One phone can fill the pool with them.
+ * Frames of the others are lost then and sent again, so their pages come later
+ * (docs/ctf-radio.md, "Memory of the network").
  *
  * Segments that arrive out of order are dropped on a server's connection, so the
  * phone sends them again. The connections of an HTTPS transfer, which have a port

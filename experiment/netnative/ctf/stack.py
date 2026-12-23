@@ -221,7 +221,8 @@ ROOTS = {
     "Sleep, USB and shutdown": ("sv_shutdown", "stop_service", "znrc_stop"),
     "soft reset": ("zns_vm_end", "stop_service", "znrc_stop"),
 }
-IRQS = ("dcd_rp2040_irq", "display_dma_irq", "display_te_irq", "input_gpio_irq", "zeniba_park_isr_c")
+IRQS = ("dcd_rp2040_irq", "display_dma_irq", "display_te_irq", "input_gpio_irq", "zeniba_park_isr_c",
+        "guard_expired")
 # Above a binding: the start of the port, and nine Python functions, as the audit of
 # the other paths counts them (docs/ctf-flash.md). A call costs at most the frames of
 # mp_execute_bytecode, fun_bc_call and mp_call_method_n_kw and 72 bytes of state.

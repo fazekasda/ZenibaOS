@@ -42,15 +42,14 @@ static uint32_t next(uint32_t n) {
 // ---- the owner ----------------------------------------------------------------
 
 bool znr_port_may_claim(uint8_t slot) {
-    static const char folder[] = "ctf";
+    static const char folder[] = "/system/apps/ctf";
     mp_obj_t root = slot == WORKER_SLOT ? zl_root(slot) : mp_const_none;
     if (!mp_obj_is_str(root)) {
         return false;
     }
     size_t len;
     const char *path = mp_obj_str_get_data(root, &len);
-    size_t n = sizeof folder - 1;
-    return len > n && path[len - n - 1] == '/' && memcmp(path + len - n, folder, n) == 0;
+    return len == sizeof folder - 1 && memcmp(path, folder, len) == 0;
 }
 
 static bool runs(const znr_grant_t *holder) {
@@ -171,13 +170,33 @@ void zrb_guard_end(void) {
 
 // ---- the check before the access point is on the air ----------------------------
 
-#if ZENIBA_AP_UNLOCKED
-
 // The values of the pinned driver (cyw43_ll.c) for WPA2 with AES.
 #define WSEC_AES 0x04u
 #define WPA2_AUTH_PSK 0x80u
 
-#define GET_CHANNEL (29u << 1) // WLC_GET_CHANNEL, as cyw43_ll_ioctl() takes it
+// The radio profile (CTF13, docs/ctf-radio.md#radio-profile). Rates count in
+// 500 kbit/s and power in quarters of a dBm.
+#define RATE_12M 24u
+#define BASIC 0x80u
+#define BEACON_TU 100u    // of 1.024 ms
+#define POWER_QDBM 24u    // 6 dBm
+#define GMODE_ONLY 2u     // 802.11g without 802.11b
+#define CHANSPEC_2G_20 0x1000u
+static const uint8_t rates[] = {RATE_12M | BASIC, 36, 48 | BASIC, 72, 96, 108};
+
+// Commands as cyw43_ll_ioctl() takes them: the number twice, and one more to set.
+// The numbers are those of whd_wlioctl.h in Infineon's driver for this chip.
+#define GET(number) ((number) << 1)
+#define SET(number) ((number) << 1 | 1u)
+#define WLC_CHANNEL 29u
+#define WLC_GET_RATESET 71u
+#define WLC_SET_RATESET 72u
+#define WLC_GET_BCNPRD 75u
+#define WLC_SET_BCNPRD 76u
+#define WLC_GET_GMODE 109u
+#define WLC_SET_GMODE 110u
+#define WLC_GET_PROTECTION 150u
+#define WLC_SET_PROTECTION 151u
 
 // cyw43_ll_ioctl() with the radio's answer in the result (ctf12-cyw43-ap.patch).
 int zeniba_ap_command(cyw43_ll_t *ll, const char *what, uint32_t cmd, size_t len, uint8_t *buf,
@@ -185,6 +204,13 @@ int zeniba_ap_command(cyw43_ll_t *ll, const char *what, uint32_t cmd, size_t len
 
 static uint32_t le32(const uint8_t *p) {
     return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
 }
 
 static size_t put_name(uint8_t *buf, const char *name) {
@@ -206,6 +232,84 @@ static int read_back(cyw43_ll_t *ll, const char *name, uint8_t *buf, size_t size
 static int differs(const char *what) {
     CYW43_WARN("access point: the radio did not keep %s\n", what);
     return -CYW43_EIO;
+}
+
+static int set_number(cyw43_ll_t *ll, const char *what, uint32_t cmd, uint32_t value) {
+    uint8_t buf[4];
+    put_le32(buf, value);
+    return zeniba_ap_command(ll, what, cmd, 4, buf, CYW43_ITF_AP);
+}
+
+static int set_variable(cyw43_ll_t *ll, const char *name, uint32_t value, uint32_t iface) {
+    uint8_t buf[16];
+    size_t n = strlen(name) + 1;
+    memcpy(buf, name, n);
+    put_le32(buf + n, value);
+    return zeniba_ap_command(ll, name, SET(263u), n + 4, buf, iface);
+}
+
+static int number_is(cyw43_ll_t *ll, const char *what, uint32_t cmd, uint32_t value) {
+    uint8_t buf[4] = {0};
+    int rc = zeniba_ap_command(ll, what, cmd, 4, buf, CYW43_ITF_AP);
+    return rc != 0 ? rc : le32(buf) == value ? 0 : differs(what);
+}
+
+static int get_variable(cyw43_ll_t *ll, const char *name, uint32_t iface, uint32_t *value) {
+    uint8_t buf[16] = {0};
+    memcpy(buf, name, strlen(name) + 1);
+    int rc = zeniba_ap_command(ll, name, GET(262u), sizeof buf, buf, iface);
+    *value = le32(buf);
+    return rc;
+}
+
+// Sets the profile, and then reads all of it, since one setting can change another:
+// the G mode puts back the rates of the radio's own.
+static int radio_profile(cyw43_ll_t *ll, uint32_t channel) {
+    uint8_t buf[4 + 16] = {sizeof rates};
+    memcpy(buf + 4, rates, sizeof rates);
+    int rc;
+    if ((rc = set_number(ll, "the G mode", SET(WLC_SET_GMODE), GMODE_ONLY)) != 0 ||
+        (rc = set_number(ll, "the 802.11b protection", SET(WLC_SET_PROTECTION), 0)) != 0 ||
+        (rc = zeniba_ap_command(ll, "the rates", SET(WLC_SET_RATESET), sizeof buf, buf, CYW43_ITF_AP)) != 0 ||
+        (rc = set_variable(ll, "2g_mrate", RATE_12M, CYW43_ITF_AP)) != 0 ||
+        (rc = set_number(ll, "the beacon interval", SET(WLC_SET_BCNPRD), BEACON_TU)) != 0 ||
+        (rc = set_variable(ll, "qtxpower", POWER_QDBM, CYW43_ITF_STA)) != 0 ||
+        (rc = number_is(ll, "the G mode", GET(WLC_GET_GMODE), GMODE_ONLY)) != 0 ||
+        (rc = number_is(ll, "the 802.11b protection", GET(WLC_GET_PROTECTION), 0)) != 0 ||
+        (rc = number_is(ll, "the beacon interval", GET(WLC_GET_BCNPRD), BEACON_TU)) != 0) {
+        return rc;
+    }
+    memset(buf, 0, sizeof buf);
+    if ((rc = zeniba_ap_command(ll, "the rates", GET(WLC_GET_RATESET), sizeof buf, buf, CYW43_ITF_AP)) != 0) {
+        return rc;
+    }
+    if (le32(buf) != sizeof rates || memcmp(buf + 4, rates, sizeof rates) != 0) {
+        return differs("the rates");
+    }
+    uint32_t v;
+    if ((rc = get_variable(ll, "nmode", CYW43_ITF_STA, &v)) != 0) {
+        return rc;
+    }
+    if (v != 0) {
+        return differs("nmode");
+    }
+    if ((rc = get_variable(ll, "2g_mrate", CYW43_ITF_AP, &v)) != 0) {
+        return rc;
+    }
+    if ((v & 0x030000ffu) != RATE_12M) { // the rate and its encoding, of a rate specification
+        return differs("2g_mrate");
+    }
+    if ((rc = get_variable(ll, "qtxpower", CYW43_ITF_STA, &v)) != 0) {
+        return rc;
+    }
+    v &= 0x7fffffffu; // bit 31 would lift the limits of the country and the board
+    if (v == 0 || v > POWER_QDBM) {
+        return differs("qtxpower");
+    }
+    if ((rc = get_variable(ll, "chanspec", CYW43_ITF_STA, &v)) != 0) {
+        return rc;
+    }
+    return (v & 0xffffu) == (CHANSPEC_2G_20 | channel) ? 0 : differs("chanspec");
 }
 
 // The driver calls this once the radio has accepted every setting, and before the
@@ -240,7 +344,7 @@ int zeniba_ap_before_up(cyw43_ll_t *ll) {
         return differs("bsscfg:ssid");
     }
     memset(buf, 0, 12); // the channel of the hardware, the one set, the one of a scan
-    if ((rc = zeniba_ap_command(ll, "the channel", GET_CHANNEL, 12, buf, CYW43_ITF_STA)) != 0) {
+    if ((rc = zeniba_ap_command(ll, "the channel", GET(WLC_CHANNEL), 12, buf, CYW43_ITF_STA)) != 0) {
         return rc;
     }
     if (le32(buf + 4) != self->ap_channel) {
@@ -259,15 +363,12 @@ int zeniba_ap_before_up(cyw43_ll_t *ll) {
         return differs("bsscfg:maxassoc");
     }
 
-    // CTF13: set the event profile (rates, beacon interval, width, power) here with
-    // zeniba_ap_command() and read each value back. Return an error for a value that
-    // is not as asked: then no access point starts with a profile that was not
-    // verified.
+    if ((rc = radio_profile(ll, self->ap_channel)) != 0) {
+        return rc;
+    }
 
     // From here on the access point can be on the air. It ends if core 0 makes no more
     // steps, until zrb_radio_off() has shown that the radio has no power.
     znrc_guard_arm();
     return 0;
 }
-
-#endif // ZENIBA_AP_UNLOCKED

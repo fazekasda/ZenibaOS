@@ -57,6 +57,9 @@ ctr_phone_t ctr_phone(uint32_t i);
 void ctr_connect(uint32_t k, uint32_t phone, uint16_t port, uint16_t window);
 void ctr_send(uint32_t k, const uint8_t *p, size_t len, uint32_t gap, uint8_t flags);
 void ctr_fragments(uint32_t i, uint32_t n);
+void ctr_pings(uint32_t i, uint32_t n);
+void ctr_watchdog(int before);
+void ctr_watchdog_now(uint32_t w[4]);
 // An event of the access point, as the chip reports what a phone did.
 void ctr_event(uint32_t type, uint32_t status, uint32_t reason);
 void ctr_conn_set(uint32_t k, bool deaf, bool used);

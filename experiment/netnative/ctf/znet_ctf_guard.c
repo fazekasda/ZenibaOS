@@ -7,8 +7,6 @@
 
 #include "znet_ctf_guard.h"
 
-#if ZENIBA_AP_UNLOCKED
-
 #include "cyw43.h"
 #include "hardware/irq.h"
 #include "hardware/structs/psm.h"
@@ -81,16 +79,3 @@ void znrc_guard_end(void) {
     hw_clear_bits(&timer1_hw->inte, ALARM_BIT);
     timer1_hw->armed = ALARM_BIT; // a one disarms
 }
-
-#else // an image without an access point has nothing to guard
-
-void znrc_guard_arm(void) {
-}
-
-void znrc_guard_renew(void) {
-}
-
-void znrc_guard_end(void) {
-}
-
-#endif

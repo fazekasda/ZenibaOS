@@ -363,7 +363,7 @@ static int p_check_target(void *ctx, const znr_target_t *t) {
     (void)ctx;
     #if ZNR_HOTSPOT_ONLY
     if (t->kind != ZNR_TARGET_OFF &&
-        (t->kind != ZNR_TARGET_HOTSPOT || !t->has_key || !ZENIBA_AP_UNLOCKED)) {
+        (t->kind != ZNR_TARGET_HOTSPOT || !t->has_key || t->channel % 4 != 1)) { // 1, 5, 9, 13
         return 0;
     }
     #endif
@@ -515,7 +515,7 @@ static void p_capabilities(void *ctx, znr_caps_t *out) {
     (void)ctx;
     memset(out, 0, sizeof *out);
     #if ZNR_HOTSPOT_ONLY
-    out->flags = ZENIBA_AP_UNLOCKED ? ZNR_CAP_HOTSPOT_PROTECTED | ZNR_CAP_CLIENT_LIST : 0;
+    out->flags = ZNR_CAP_HOTSPOT_PROTECTED | ZNR_CAP_CLIENT_LIST;
     #else
     out->flags = ZNR_CAP_STATION | ZNR_CAP_HOTSPOT_OPEN | ZNR_CAP_HOTSPOT_PROTECTED |
         ZNR_CAP_CLIENT_LIST;

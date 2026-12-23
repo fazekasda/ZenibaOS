@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CTF12 access point test on the host.
 
-  micropython test_ctf_radio.py <folder of the bench worker> [locked]
+  micropython test_ctf_radio.py <folder of the bench worker>
 
 Runs on the zeniba-netctfradio unix port: the network service of the CTF image
 with the radio runtime, the HTTP server and its lwIP transport, the pinned lwIP
@@ -11,10 +11,8 @@ clock and the station's network.
 
 Every scenario is a process that starts from a badge that has just joined its
 Wi-Fi. A scenario may end with the reboot of the badge. The end of each one checks
-that nothing touched a chip without power, that no unprotected access point went on
-the air and that the driver ran on core 0 under its lock.
-
-With `locked` it runs the part for the image that cannot start an access point.
+that nothing touched a chip without power, that no access point without protection or
+outside of its radio profile went on the air and that the driver ran on core 0 under its lock.
 """
 import sys
 import vfs
@@ -102,7 +100,7 @@ def core1(fn, *args, **kw):
 class App:
     """An instance: the worker of a package, or a foreground app in slot 0."""
 
-    def __init__(self, gen=7, root="/apps/ctf", slot=1):
+    def __init__(self, gen=7, root="/system/apps/ctf", slot=1):
         self.slot, self.gen, self.root = slot, gen, root
         self.requests = 0
         c.instance(slot, gen, RUNNING, root)
@@ -127,7 +125,7 @@ class App:
 
     def start(self):
         self.claim()
-        core1(self.radio.hotspot, NAME, key=KEY, channel=6)
+        core1(self.radio.hotspot, NAME, key=KEY, channel=9)
 
     def stop(self, phase=STOPPING):
         c.instance(self.slot, self.gen, phase, self.root)
@@ -212,7 +210,7 @@ def boot(radio=True):
     n.vm_start()
     zn.attach_volume(fs)
     check(w.boot_read()["state"] == "ok", "the saved network is loaded")
-    c.instance(1, 7, RUNNING, "/apps/ctf")
+    c.instance(1, 7, RUNNING, "/system/apps/ctf")
     c.enter(1, 7)
     check(errno(znet.claim_radio) == ENODEV, "no service: claim_radio raises ENODEV")
     svc = zn.start(object())
@@ -293,13 +291,13 @@ def start_join_play_stop():
     before = info()
     radio = app.claim()
     check(c.holder() == (1, 7) and info()["mode"] == STATION, "a claim alone changes nothing")
-    core1(radio.hotspot, NAME, key=KEY, channel=6)
+    core1(radio.hotspot, NAME, key=KEY, channel=9)
     until(is_up, "the access point comes up")
     i, chip = info(), c.chip()
     check(i["address"] == b"\xc0\xa8\x04\x01" and i["netmask"] == b"\xff\xff\xff\x00", "at 192.168.4.1/24")
-    check(i["ssid"] == NAME.encode() and i["channel"] == 6 and i["dhcp"] == znet.DHCP_SERVER, "as asked")
+    check(i["ssid"] == NAME.encode() and i["channel"] == 9 and i["dhcp"] == znet.DHCP_SERVER, "as asked")
     check(i["epoch"] != before["epoch"] and i["sequence"] > before["sequence"], "with an epoch of its own")
-    check(chip[AP_UP] and chip[CHANNEL] == 6 and chip[MAXASSOC] == 4 and c.key() == KEY, "the chip has the settings")
+    check(chip[AP_UP] and chip[CHANNEL] == 9 and chip[MAXASSOC] == 4 and c.key() == KEY, "the chip has the settings")
     check(c.stack()[3] == 1 and chip[ITF] == 2, "one DHCP server, and no station interface")
     server = znet.http_listen(80)
     for k in range(3):
@@ -367,7 +365,7 @@ def state_posted(app):
     app.claim()
     c.hook("published", app.cause)
     app.cause = none
-    app.lost = errno(core1, app.radio.hotspot, NAME, key=KEY, channel=6)
+    app.lost = errno(core1, app.radio.hotspot, NAME, key=KEY, channel=9)
 
 
 def state_admitted(app):
@@ -375,7 +373,7 @@ def state_admitted(app):
     app.claim()
     c.hook("admitted", app.cause)
     app.cause = none
-    app.lost = errno(core1, app.radio.hotspot, NAME, key=KEY, channel=6)
+    app.lost = errno(core1, app.radio.hotspot, NAME, key=KEY, channel=9)
 
 
 def state_up(app):
@@ -409,7 +407,7 @@ def state_failed(app):
     """The start failed in the middle, and the claim is still held."""
     app.claim()
     c.fault("ap key", REFUSED)
-    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+    core1(app.radio.hotspot, NAME, key=KEY, channel=9)
     check(c.chip()[FAULT] is not None and not is_up(), "the start failed")
 
 
@@ -478,100 +476,6 @@ def new_service(cause):
 
 def reconnect():
     return w.reconnect()[0] == "joining"
-
-
-def repl(app):
-    """Ctrl-C: the shell's loop is gone and core 0 waits at the prompt. The worker on
-    core 1 goes on, and nobody can stop it."""
-    app.events()
-
-
-def stuck_foreground(app):
-    """A callback of the foreground that does not return. Someone pressed Stop for the
-    worker before that, which the next step of the shell would have seen."""
-    app.stop()
-
-
-@scenario(expect=GUARD, cases=[(s, h) for s in (state_up, state_playing, state_leaving) for h in (repl, stuck_foreground)])
-def core0_stops_stepping(state, how):
-    app = App()
-    state(app)
-    pump()
-    how(app)
-    n.advance(GUARD_MS - 100)
-    check(is_up() and c.chip()[AP_UP] and c.chip()[POWER], "until then it is on the air")
-    n.advance(200)
-    check(False, "the guard restarted the badge")
-
-
-@scenario(expect=GUARD)
-def core0_stops_after_a_start():
-    """The shell makes no step after the one that started the access point."""
-    app = App()
-    app.claim()
-    c.core(1, lambda: (n.advance(1), svc.poll()))
-    app.radio.hotspot(NAME, key=KEY, channel=6)
-    c.core(0, None)
-    check(c.chip()[AP_UP], "on the air")
-    n.advance(GUARD_MS + 100)
-    check(False, "the guard restarted the badge")
-
-
-@scenario()
-def long_gaps_between_steps():
-    """What the shell may take with nothing wrong. The access point stays."""
-    app = App()
-    up(app)
-    for _ in range(4):
-        n.advance(GUARD_MS - 1000)
-        pump(3)
-        check(is_up(), "after a gap of 19 s")
-    pump(600, 100)
-    check(is_up(), "and after a minute of steps")
-    phone(0)
-
-
-@scenario(cases=[(e,) for e in ENDS])
-def no_guard_after_the_end(cause):
-    """After an end the station and the badge have no timer that runs."""
-    global svc
-    app = App()
-    up(app)
-    cause(app)
-    pump(2)
-    check(not c.chip()[POWER], "off")
-    n.advance(3 * GUARD_MS)
-    if cause in RESTARTS:
-        apps[:] = []
-        svc = None
-        new_service(cause)
-        again = App(gen=8)
-        up(again)
-        again.end()
-        pump(2)
-        n.advance(2 * GUARD_MS)
-
-
-@scenario(cases=[(k,) for k in ("up", "bsscfg:ssid", "bsscfg:maxassoc?", "bss")])
-def no_guard_after_a_failed_start(what):
-    app = App()
-    app.claim()
-    c.fault(what, REFUSED)
-    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
-    pump(5)
-    check(not is_up(), "the start failed")
-    n.advance(3 * GUARD_MS)
-    app.end()
-
-
-@scenario()
-def no_guard_without_an_access_point():
-    """A claim, and the station: the shell may stop as long as it wants."""
-    app = App()
-    app.claim()
-    n.advance(3 * GUARD_MS)
-    pump(2)
-    check(svc.link == 2, "the station is up")
 
 
 def join_again():
@@ -647,21 +551,23 @@ def commands_of(fn):
 GENERAL = ("leave", "firmware download", "cur_etheraddr?", "country", "antenna", "bus:txglom", "apsta",
            "ampdu_ba_wsize", "ampdu_mpdu", "ampdu_rx_factor", "bsscfg:event_msgs", "up", "pm2_sleep_ret",
            "bcn_li_bcn", "bcn_li_dtim", "assoc_listen", "pm", "gmode", "band")
-ACCESS_POINT = ("bss?", "ap ampdu_ba_wsize", "bsscfg:ssid", "channel", "bsscfg:wsec", "ap mfp", "bsscfg:wpa_auth",
-                "ap key", "ap gmode", "2g_mrate", "dtim", "bsscfg:wsec?", "bsscfg:wpa_auth?", "bsscfg:ssid?", "channel?",
-                "bsscfg:maxassoc", "bsscfg:maxassoc?", "bss")
+ACCESS_POINT = ("bss?", "down", "nmode", "up", "bsscfg:ssid", "channel", "bsscfg:wsec", "ap mfp", "bsscfg:wpa_auth",
+                "ap key", "dtim", "bsscfg:wsec?", "bsscfg:wpa_auth?", "bsscfg:ssid?", "channel?",
+                "bsscfg:maxassoc", "bsscfg:maxassoc?", "ap gmode", "protection", "rates", "2g_mrate", "beacon",
+                "qtxpower", "gmode?", "protection?", "beacon?", "rates?", "nmode?", "2g_mrate?", "qtxpower?",
+                "chanspec?", "bss")
 START = GENERAL + ACCESS_POINT + ("bsscfg:maxassoc?",)
 
 
 def stops(k, kind):
-    """What a failed command means. Without the firmware, or with an interface that is
-    not up, no access point starts. The radio refuses "bss?" as long as none is up, so
-    only no answer at all stops the start there."""
+    """What a failed command means. Without the firmware no access point starts. The
+    first "up" may fail, since the access point's own follows. The radio refuses "bss?"
+    as long as none is up, so only no answer at all stops the start there."""
     what = START[k]
     if k == len(START) - 1:
         return False
     if k < len(GENERAL):
-        return kind in (DEAD, REFUSES) or what in ("firmware download", "up")
+        return kind in (DEAD, REFUSES) or what == "firmware download"
     return what != "bss?" or kind in (LOST, DEAD, REFUSES)
 
 
@@ -671,10 +577,12 @@ def number_of_radio_commands():
     needs no answer of the radio, so no fault of the radio can stop it."""
     app = App()
     app.claim()
-    start = commands_of(lambda: core1(app.radio.hotspot, NAME, key=KEY, channel=6))
+    start = commands_of(lambda: core1(app.radio.hotspot, NAME, key=KEY, channel=9))
     until(is_up, "up")
     play(app)
-    check(start == START, "the commands of a start: %s" % ", ".join(start))
+    if start != START:
+        print("     the commands were: %s" % ", ".join(start))
+    check(start == START, "the commands of a start")
     check(commands_of(lambda: core1(app.radio.off)) == (), "a stop takes none")
 
 
@@ -683,7 +591,7 @@ def start_with_a_failed_command(k, kind):
     app = App()
     app.claim()
     c.fault(k + 1, kind)
-    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+    core1(app.radio.hotspot, NAME, key=KEY, channel=9)
     pump(5)
     hit = c.chip()[FAULT]
     check(hit == START[k], "command %d is %s, not %s" % (k, START[k], hit))
@@ -696,14 +604,14 @@ def start_with_a_failed_command(k, kind):
     else:
         check(c.chip()[AP_UPS] == 0, "%s failed: nothing was on the air" % hit)
         check(info()["cause"] == DRIVER, "%s: the cause is the driver" % hit)
-        if hit in ACCESS_POINT and kind == REFUSED:
+        if k >= len(GENERAL) and k < len(START) - 1 and kind == REFUSED:
             check("the radio refused" in c.printed(), "%s: the console says so" % hit)
     until(is_off, "%s: off" % hit)
     verified_down("start, failed: %s" % hit)
     check(not c.holds(KEY), "%s: the driver has no key left" % hit)
     check(KEY.decode() not in c.printed(), "%s: the console has no key" % hit)
     c.fault(0, 0)
-    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+    core1(app.radio.hotspot, NAME, key=KEY, channel=9)
     until(is_up, "the next start works")
     phone(0)
 
@@ -715,7 +623,7 @@ def on_the_air_unheard():
     app = App()
     app.claim()
     c.fault("bss", UNHEARD)
-    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+    core1(app.radio.hotspot, NAME, key=KEY, channel=9)
     pump(2)
     check(c.chip()[AP_UPS] == 1 and info()["cause"] == DRIVER, "it was on the air")
     verified_down("unheard")
@@ -727,7 +635,7 @@ def refused_with_a_flag_only(what):
     app = App()
     app.claim()
     c.fault(what, FLAGGED)
-    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+    core1(app.radio.hotspot, NAME, key=KEY, channel=9)
     pump(5)
     check(c.chip()[FAULT] == what and info()["cause"] == DRIVER, "%s stops the start" % what)
     verified_down("flagged: %s" % what)
@@ -748,18 +656,21 @@ def start_with_a_stuck_power_pin():
     app = App()
     app.claim()
     c.stuck()
-    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+    core1(app.radio.hotspot, NAME, key=KEY, channel=9)
 
 
 # The radio says yes to a setting and keeps another value: no protection, WPA beside
-# WPA2, another name, another channel, no useful limit.
+# WPA2, another name, another channel, no useful limit, and one value for each setting
+# of the radio profile.
 @scenario(cases=[("bsscfg:wsec", 0), ("bsscfg:wsec", 6), ("bsscfg:wpa_auth", 0), ("bsscfg:wpa_auth", 0x84),
-                 ("bsscfg:ssid", ord("x")), ("channel", 1), ("bsscfg:maxassoc", 10)])
+                 ("bsscfg:ssid", ord("x")), ("channel", 1), ("bsscfg:maxassoc", 10), ("nmode", 1),
+                 ("gmode", 1), ("protection", 0xffffffff), ("rates", 0x8c), ("2g_mrate", 22), ("beacon", 50),
+                 ("qtxpower", 25), ("chanspec", 0x1801)])
 def setting_not_kept(what, value):
     app = App()
     app.claim()
     c.lie(what, value)
-    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+    core1(app.radio.hotspot, NAME, key=KEY, channel=9)
     pump(5)
     check(c.chip()[AP_UPS] == 0 and info()["cause"] == DRIVER, "%s is %d: nothing on the air" % (what, value))
     check("did not keep" in c.printed() and KEY.decode() not in c.printed(), "%s: the console names it" % what)
@@ -784,11 +695,132 @@ def only_wpa2_at_the_driver():
     check(c.drive() is False and c.chip()[AP_UPS] == 0, "no open access point")
 
 
+# ---- the guard: core 0 makes no more steps ----------------------------------------
+
+def repl(app):
+    """Ctrl-C: the shell's loop is gone and core 0 waits at the prompt. The worker on
+    core 1 goes on, and nobody can stop it."""
+    app.events()
+
+
+def stuck_foreground(app):
+    """A callback of the foreground that does not return. Someone pressed Stop for the
+    worker before that, which the next step of the shell would have seen."""
+    app.stop()
+
+
+@scenario(expect=GUARD, cases=[(s, h) for s in (state_up, state_playing, state_leaving) for h in (repl, stuck_foreground)])
+def core0_stops_stepping(state, how):
+    app = App()
+    state(app)
+    pump()
+    how(app)
+    n.advance(GUARD_MS - 100)
+    check(is_up() and c.chip()[AP_UP] and c.chip()[POWER], "until then it is on the air")
+    n.advance(200)
+    check(False, "the guard restarted the badge")
+
+
+@scenario(expect=GUARD)
+def core0_stops_after_a_start():
+    """The shell makes no step after the one that started the access point."""
+    app = App()
+    app.claim()
+    c.core(1, lambda: (n.advance(1), svc.poll()))
+    app.radio.hotspot(NAME, key=KEY, channel=9)
+    c.core(0, None)
+    check(c.chip()[AP_UP], "on the air")
+    n.advance(GUARD_MS + 100)
+    check(False, "the guard restarted the badge")
+
+
+@scenario()
+def long_gaps_between_steps():
+    """What the shell may take with nothing wrong. The access point stays."""
+    app = App()
+    up(app)
+    for _ in range(4):
+        n.advance(GUARD_MS - 1000)
+        pump(3)
+        check(is_up(), "after a gap of 19 s")
+    pump(600, 100)
+    check(is_up(), "and after a minute of steps")
+    phone(0)
+
+
+@scenario(cases=[(e,) for e in ENDS])
+def no_guard_after_the_end(cause):
+    """After an end the station and the badge have no timer that runs."""
+    global svc
+    app = App()
+    up(app)
+    cause(app)
+    pump(2)
+    check(not c.chip()[POWER], "off")
+    n.advance(3 * GUARD_MS)
+    if cause in RESTARTS:
+        apps[:] = []
+        svc = None
+        new_service(cause)
+        again = App(gen=8)
+        up(again)
+        again.end()
+        pump(2)
+        n.advance(2 * GUARD_MS)
+
+
+@scenario(cases=[(k,) for k in ("down", "bsscfg:ssid", "bsscfg:maxassoc?", "bss")])
+def no_guard_after_a_failed_start(what):
+    app = App()
+    app.claim()
+    c.fault(what, REFUSED)
+    core1(app.radio.hotspot, NAME, key=KEY, channel=9)
+    pump(5)
+    check(not is_up(), "the start failed")
+    n.advance(3 * GUARD_MS)
+    app.end()
+
+
+AFTER_USB, AFTER_WATCHDOG, AFTER_GUARD = 1, 2, 3
+
+
+@scenario(expect=GUARD, cases=[(AFTER_USB,), (AFTER_WATCHDOG,), (AFTER_GUARD,)])
+def guard_and_an_old_watchdog(before):
+    """After each of these resets the watchdog reads as enabled with no time left. The
+    guard has a timer of its own. It neither reads that nor changes it until it is due,
+    and then it restarts the badge as always."""
+    left = c.watchdog(before)
+    app = App()
+    up(app)
+    for _ in range(4):
+        n.advance(GUARD_MS - 1000)
+        pump(3)
+    check(is_up() and c.watchdog() == left, "the access point stays, and the watchdog is as before")
+    core1(app.radio.off)
+    until(is_off, "off() ends it")
+    n.advance(3 * GUARD_MS)
+    check(c.watchdog() == left, "the end leaves it alone too")
+    core1(app.radio.hotspot, NAME, key=KEY, channel=9)
+    until(is_up, "up again")
+    n.advance(GUARD_MS + 100)
+    check(False, "the guard restarted the badge")
+
+
+@scenario()
+def no_guard_without_an_access_point():
+    """A claim, and the station: the shell may stop as long as it wants."""
+    app = App()
+    app.claim()
+    n.advance(3 * GUARD_MS)
+    pump(2)
+    check(svc.link == 2, "the station is up")
+
+
 # ---- who may use it ----------------------------------------------------------------
 
 @scenario()
 def only_the_worker_of_the_game():
-    for slot, root in ((1, "/apps/other"), (1, "/apps/xctf"), (1, "ctf"), (1, "/apps/ctf/x"), (1, ""), (0, "/apps/ctf")):
+    for slot, root in ((1, "/apps/other"), (1, "/system/apps/xctf"), (1, "/private/ctf"), (1, "/system/apps/ctf/x"), (1, ""), (0, "/system/apps/ctf")):
         app = App(root=root, slot=slot)
         check(errno(app.claim) == EPERM, "slot %d of %r may not claim" % (slot, root))
         app.end()
@@ -800,7 +832,7 @@ def only_the_worker_of_the_game():
     app.end()
     new = App(gen=8)
     new.claim()
-    check(errno(core1, radio.hotspot, NAME, key=KEY, channel=6) == EPERM, "the old object cannot start")
+    check(errno(core1, radio.hotspot, NAME, key=KEY, channel=9) == EPERM, "the old object cannot start")
     check(errno(core1, radio.off) == EPERM and c.holder() == (1, 8), "nor stop")
     pump(5)
     check(c.chip()[AP_UPS] == 0, "nothing went on the air")
@@ -832,14 +864,14 @@ def bad_arguments():
         except kind:
             return True
         return False
-    check(raises((OSError, ValueError, TypeError), NAME, channel=6), "no open access point")
-    check(raises((OSError, ValueError, TypeError), NAME, key=None, channel=6), "not with None either")
-    check(raises((OSError, ValueError, TypeError), NAME, key=b"", channel=6), "nor with an empty key")
-    check(raises((OSError, ValueError, TypeError), NAME, key=b"1234567", channel=6), "the key has 8 bytes or more")
-    check(raises((OSError, ValueError, TypeError), NAME, key=b"1" * 64, channel=6), "and 63 or less")
-    check(raises((OSError, ValueError, TypeError), "", key=KEY, channel=6), "the name is not empty")
-    check(raises((OSError, ValueError, TypeError), "n" * 33, key=KEY, channel=6), "and has 32 bytes or less")
-    for channel in (0, 14, -1, None):
+    check(raises((OSError, ValueError, TypeError), NAME, channel=9), "no open access point")
+    check(raises((OSError, ValueError, TypeError), NAME, key=None, channel=9), "not with None either")
+    check(raises((OSError, ValueError, TypeError), NAME, key=b"", channel=9), "nor with an empty key")
+    check(raises((OSError, ValueError, TypeError), NAME, key=b"1234567", channel=9), "the key has 8 bytes or more")
+    check(raises((OSError, ValueError, TypeError), NAME, key=b"1" * 64, channel=9), "and 63 or less")
+    check(raises((OSError, ValueError, TypeError), "", key=KEY, channel=9), "the name is not empty")
+    check(raises((OSError, ValueError, TypeError), "n" * 33, key=KEY, channel=9), "and has 32 bytes or less")
+    for channel in (0, 2, 6, 11, 14, -1, None):
         check(raises((OSError, ValueError, TypeError), NAME, key=KEY, channel=channel), "channel %s" % channel)
     pump(5)
     check(info()["mode"] == STATION and svc.link == 2, "the station was not touched")
@@ -876,11 +908,12 @@ def core0_too_late():
     app = App()
     app.claim()
     c.core(1, lambda: n.advance(20))
-    check(errno(app.radio.hotspot, NAME, key=KEY, channel=6) == EBUSY, "the start is refused with EBUSY")
+    check(errno(app.radio.hotspot, NAME, key=KEY, channel=9) == EBUSY, "the start is refused with EBUSY")
+    check(errno(znet.capabilities) == EBUSY, "and capabilities() has no made-up answer")
     c.core(0, None)
     pump(20)
     check(info()["mode"] == STATION and c.chip()[AP_UPS] == 0, "and never happens")
-    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+    core1(app.radio.hotspot, NAME, key=KEY, channel=9)
     until(is_up, "the worker tries again")
 
 
@@ -915,7 +948,7 @@ def settings_race():
 
     def start():
         c.enter(1, 7)
-        tried.append(errno(app.radio.hotspot, NAME, key=KEY, channel=6))
+        tried.append(errno(app.radio.hotspot, NAME, key=KEY, channel=9))
     c.race(start)
     try:
         refused = not reconnect()
@@ -952,7 +985,7 @@ def settings_during_start():
 
     def start():
         c.enter(1, 7)
-        tried.append(errno(app.radio.hotspot, NAME, key=KEY, channel=6))
+        tried.append(errno(app.radio.hotspot, NAME, key=KEY, channel=9))
     c.race(start)
     try:
         w.save("other", "synthetic-key-3", True)
@@ -971,7 +1004,7 @@ def one_epoch_per_network():
     app = App()
     epochs = [info()["epoch"]]
     for k in range(3):
-        up(app) if k == 0 else (core1(app.radio.hotspot, NAME, key=KEY, channel=6), until(is_up, "up"))
+        up(app) if k == 0 else (core1(app.radio.hotspot, NAME, key=KEY, channel=9), until(is_up, "up"))
         epochs.append(info()["epoch"])
         server = znet.http_listen(80)
         phone(0)
@@ -1000,7 +1033,7 @@ def request_of_a_dead_network():
     core1(app.radio.off)
     until(is_off, "off")
     server.close()
-    core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+    core1(app.radio.hotspot, NAME, key=KEY, channel=9)
     until(is_up, "up again")
     phone(1)
     heard = c.phone(1)[5]
@@ -1025,6 +1058,28 @@ def fourth_and_fifth_phone():
     c.lease(4)
     until(lambda: c.phone(4)[1] == 3, "with a lease of its own")
     check(core1(znet.capabilities)["max_clients"] == 4, "capabilities() says four")
+
+
+@scenario()
+def nine_phones_one_after_the_other():
+    """The phones leave without a word, so each keeps its address in the server's list."""
+    app = App()
+    up(app)
+    phone(0)
+    first = c.phone(0)[2]
+    for k in range(1, 8):
+        phone(k)
+        c.part(k)
+    check(c.join(8), "the ninth phone associates")
+    c.lease(8)
+    pump(3)
+    check(c.phone(8)[1] == 1, "every address is taken")
+    c.lease(8)
+    until(lambda: c.phone(8)[1] == 3, "its next attempt gets one")
+    check(c.phone(8)[2] != first, "not that of the phone that is still there")
+    app.server = znet.http_listen(80)
+    get(0, 8)
+    get(1, 0)
 
 
 @scenario()
@@ -1073,7 +1128,7 @@ def ctrl_c_in_a_start(k):
     app.claim()
     n.interrupt_in_wait(k)
     try:
-        core1(app.radio.hotspot, NAME, key=KEY, channel=6)
+        core1(app.radio.hotspot, NAME, key=KEY, channel=9)
         for _ in range(100):
             pass
     except KeyboardInterrupt:
@@ -1253,6 +1308,70 @@ def every_connection_and_the_receive_pool():
     check(c.received(19).endswith(b"score 7"), "with the page")
 
 
+def flood_connections():
+    """Five connections full of what the badge keeps, and new ones that are not served yet."""
+    for k in range(4):
+        c.connect(k, 0, 80, 6400)
+        pump(2)
+    for _ in range(20):
+        c.send(0, b"x", 0, 0)
+    for k in range(1, 4):
+        c.send(k, b"z" * 1400, 0, 0)
+        c.send(k, b"z" * 1400, 0, 0)
+    pump(1)
+    for k in range(4, 8):
+        c.connect(k, 0, 80, 6400)
+    pump(2)
+    for k in range(4, 8):
+        c.send(k, b"z" * 1400, 0, 0)
+        c.send(k, b"z" * 1400, 0, 0)
+
+
+def flood_pings():
+    """The answers to addresses that nobody has wait for ARP, and lwIP keeps them."""
+    c.pings(0, 12)
+    pump(1)
+
+
+def flood_both():
+    flood_pings()
+    flood_connections()
+
+
+@scenario(cases=[(flood_connections,), (flood_pings,), (flood_both,)])
+def a_full_receive_pool(flood):
+    """What the size of the pool does not cover. One phone can fill it. Frames of the
+    others are lost then and sent again, so the player waits and is answered."""
+    app = Pages()
+    up(app)
+    app.server = znet.http_listen(80)
+    phone(0)
+    phone(1)
+    app.hold = True
+    check(dial(19, 1), "the player's connection opens")
+    c.pools(True)
+    ms = 0
+    for turn in range(40):
+        if turn % 10 == 0:
+            flood()
+        if turn == 5:
+            app.hold = False
+        if turn % 10 == 5:
+            c.connect(18, 1, 80, 6400)
+        pump(4)
+    show("%s, four times" % flood.__name__)
+    flood()
+    c.send(19, GET, 0, 0)
+    while not c.conn(19)[1] and ms < 20000:
+        if ms % 100 == 0:
+            c.pings(0, 12)
+        pump()
+        ms += 5
+    check(c.received(19).endswith(b"score 7"), "the player is answered")
+    print("     the player's page after %d ms" % ms)
+    until(lambda: pool("receive")[0] == 0, "the pool is empty again", 8000)
+
+
 @scenario()
 def readers_that_stop_and_the_heap():
     """Every place of the server has a reader that stopped. Memory is left for what
@@ -1344,7 +1463,14 @@ class Bench(App):
         sys.modules.pop("worker", None)  # each launch loads it anew
         self.module = __import__("worker")
         self.said = []
-        self.module.say = self.said.append
+        self.module.print = lambda *words: self.said.append(" ".join(str(w) for w in words))
+
+    def heard(self, event):
+        """What the lines of one event say, as a script of the bench reads them."""
+        lines = [s.split() for s in self.said]
+        check(all(w[0] == "H02" and int(w[1]) >= 0 for w in lines), "each line has its time")
+        pairs = [dict(p.split("=", 1) for p in w[2:]) for w in lines]
+        return [p for p in pairs if p["event"] == event]
 
     def launch(self):
         self.enter()
@@ -1365,7 +1491,9 @@ def bench_worker():
     app = Bench(BENCH)
     app.launch()
     until(lambda: app.module.S["server"] is not None, "it starts the access point and listens")
-    key = [s for s in app.said if s.startswith("name ")][0].split()[-1]
+    start, on = app.heard("start")[0], app.heard("up")[0]
+    key = start["key"]
+    check(start["channel"] == on["channel"] == "9" and on["address"] == "192.168.4.1" and on["max_clients"] == "4", "and what it is")
     check(len(key) == 16 and c.key() == key.encode(), "it says the key")
     phone(0)
 
@@ -1377,9 +1505,9 @@ def bench_worker():
     until(lambda: c.received(0).endswith(b"</h1>"), "/ has a page")
     page(1, b"/big")
     until(lambda: c.conn(1)[4] > 30000, "/big has 30,000 bytes")
-    until(lambda: "clients 1" in app.said, "it reports the client", 2000)
+    until(lambda: app.heard("clients")[-1:] and app.heard("clients")[-1]["n"] == "1", "it reports the client", 2000)
     page(2, b"/off")
-    until(lambda: "verified down: True" in app.said, "/off ends it")
+    until(lambda: app.heard("down") == [{"event": "down", "verified": "1"}], "/off ends it")
     verified_down("/off")
     pump(300)
     check(c.holder() is None and c.chip()[AP_UPS] == 1, "and it does not start again")
@@ -1399,37 +1527,5 @@ def bench_worker():
     verified_down("/crash")
 
 
-def locked():
-    """The image that is published: no call starts an access point."""
-    boot()
-    app = App()
-    radio = app.claim()
-    caps = core1(znet.capabilities)
-    check(caps["hotspot_protected"] is False and caps["hotspot_open"] is False, "capabilities() has no access point")
-    try:
-        core1(radio.hotspot, NAME, key=KEY, channel=6)
-        check(False, "hotspot() is refused")
-    except OSError as e:
-        check(e.args == (ENOTSUP, "this image cannot start an access point"), "hotspot() says why it is refused")
-    pump(50)
-    check(svc.link == 2 and info()["mode"] == STATION, "the station is not touched")
-    core1(radio.off)
-    core1(radio.release)
-    app.end()
-    pump(5)
-    check(svc.link == 2, "off() and release() leave it alone too")
-    app = Bench(BENCH, 8)
-    app.launch()
-    check(any(s.startswith("no access point: ") for s in app.said), "the bench worker says that it is refused")
-    pump(20)
-    check(svc.link == 2 and c.chip()[AP_UPS] == 0, "and changes nothing")
-    app.end()
-    check(not c.drive(), "the driver refuses as well")
-    chip = c.chip()
-    check(chip[AP_UPS] == 0 and not chip[AP_UP] and chip[DEFECT] is None, "nothing went on the air")
-    print("ok   locked")
-    return 1
-
-
-total = locked() if sys.argv[2:] == ["locked"] else run()
+total = run()
 print("ctf radio: ok (%d scenarios, %d checks before them)" % (total, count))

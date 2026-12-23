@@ -256,11 +256,8 @@
         # N45 image above and the V1 candidate are unchanged.
         tufty2350-netnative-full = project.${system}.netnative.fullImage;
         # Task CTF11. The native image with the HTTP server and its lwIP
-        # transport and a locked access point. Experimental and never the default.
+        # transport and the access point. Experimental and never the default.
         tufty2350-ctf = project.${system}.netnative.ctfImage;
-        # BENCH ONLY. The same image that can start its access point. Nothing
-        # depends on it but the audit of the image above; never published.
-        tufty2350-ctf-bench-ap = project.${system}.netnative.ctfBenchImage;
         # TEST ONLY. The native image with a network shutdown that never
         # returns, for the bench run of the watchdog cover. Nothing depends
         # on it; never a release image.

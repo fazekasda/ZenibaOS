@@ -6,14 +6,13 @@
 #               <pinned Mbed TLS source tree> <work directory>
 #
 # Stages the firmware tree, the driver and MicroPython's DHCP server as the CTF
-# bench image has them: every ctf11, ctf12 and ctf20 patch and the N50 patch. Builds
-# the Rust rules (HTTP server and radio FFI) for size, as the image does, the
-# pinned lwIP core with the pools of the image, Mbed TLS, and the pinned
-# MicroPython unix port (variant zeniba-netctfradio, AddressSanitizer and UBSan) with the network service, the
-# radio runtime, the HTTP server and the driver on a fake radio chip. Runs
-# test_ctf_radio.py on the unlocked build and once for each mutant below, which
-# must fail. Then it builds the locked image's flags and runs the test's part for
-# them. Writes only below the work directory.
+# image has them: every ctf11, ctf12 and ctf20 patch and the N50 patch. Builds the
+# Rust rules (HTTP server and radio FFI) for size, as the image does, the pinned
+# lwIP core with the pools of the image, Mbed TLS, and the pinned MicroPython unix
+# port (variant zeniba-netctfradio, AddressSanitizer and UBSan) with the network
+# service, the radio runtime, the HTTP server and the driver on a fake radio chip.
+# Runs test_ctf_radio.py, and once more for each mutant below, which must fail.
+# Writes only below the work directory.
 set -euo pipefail
 
 root=$1
@@ -99,13 +98,12 @@ cp -R "$here/../http_transport/unix-variant" "$work/mp/ports/unix/variants/zenib
 cp -R "$here/unix-variant" "$work/mp/ports/unix/variants/$variant"
 build="$work/mp/ports/unix/build-$variant"
 
-# build <log> [flags]: the qstr outputs are regenerated from all sources, as in
+# build <log>: the qstr outputs are regenerated from all sources, as in
 # the service workflow test. The port is linked again each time.
 build() {
   rm -f "$build"/genhdr/qstr.i.last "$build"/genhdr/*.split "$build/micropython"
   make -C "$work/mp/ports/unix" -j"$jobs" VARIANT=$variant \
     USER_C_MODULES="$here/usermod" \
-    CTR_FLAGS="${2:--DZENIBA_AP_UNLOCKED=1}" \
     ZSVC_ROOT="$stage" \
     ZSVC_CYW43_DIR="$work/cyw43" \
     ZSVC_LWIP_DIR="$work/lwip" \
@@ -117,16 +115,16 @@ build() {
     > "$1" 2>&1 || { grep -m20 -A6 'error' "$1" || cat "$1"; exit 1; }
 }
 
-# run <log> [locked]
+# run <log>
 run() {
   ASAN_OPTIONS=detect_leaks=0:exitcode=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
     timeout -k 5 300 "$build/micropython" -X heapsize=32M "$here/test_ctf_radio.py" \
-    "$root/experiment/netnative/ctf/bench/ctf" ${2:+"$2"} \
+    "$root/experiment/netnative/ctf/bench/ctf" \
     > "$1" 2>&1
 }
 
 build "$work/build.log"
-echo "ok   unix port built, access point unlocked"
+echo "ok   unix port built"
 rc=0
 run "$work/test.log" || rc=$?
 cat "$work/test.log"
@@ -171,7 +169,7 @@ v=znet_radio_service.c
 d=cyw43_ctrl.c
 # Who may have it, and when it ends. The closed mailbox and the idle step have their
 # mutants in the radio_lifecycle and radio_service tests.
-mutant anyfolder $g 's/^    return len > n && .*$/    return len > n || path != NULL;/' \
+mutant anyfolder $g 's/^    return len == sizeof folder - 1 && .*$/    return len != 0 \&\& path != folder;/' \
   "slot 1 of '/apps/other' may not claim"
 mutant orphan $g 's/!runs(&holder)) {/!runs(\&holder) \&\& false) {/' \
   'the claim ends with the instance'
@@ -187,20 +185,20 @@ mutant noresume $g 's/^    } else if (!znr_lifecycle_resume()) {$/    } else if 
   'ends(state_claimed, end_sleep) ended with 1, not 0'
 # Off is off.
 mutant pinhigh $r 's/^    cyw43_hal_pin_low(CYW43_PIN_WL_REG_ON);$//' \
-  'start_with_a_failed_command(2, False) ended with 77, not 0'
+  'start_with_a_failed_command(1, 1) ended with 77, not 0'
 mutant pinunread $r 's/^    bool off = .*$/    bool off = true;/' \
   'stop_with_a_stuck_power_pin(end_off) ended with 0, not 77'
 mutant dhcpleft $r '/^void zrb_dhcp_stop/,/^}/s/^    dhcp_server_deinit(&R.dhcp);$//' \
   'off(): no DHCP server and no interface'
 # Protected, or not at all.
-mutant unread $g 's/ || (wsec & 0xffu) != WSEC_AES//' \
-  'no unprotected access point'
+mutant unread $g 's/^    if ((le32(buf) & 0xffu) != WSEC_AES) {$/    if (false) {/' \
+  'bsscfg:wsec is 0: nothing on the air'
 mutant unlimited $g 's/^    buf\[n\] = ZNRC_CLIENTS;$/    buf[n] = 10;/' \
-  'the chip has the settings'
+  'the access point comes up'
 mutant initerror $d 's/ && cyw43_wifi_ap_init(self) != 0) {/ \&\& cyw43_wifi_ap_init(self) == 1) {/' \
-  'access point settings failed: is it up?'
-mutant uperror $d 's/if (cyw43_wifi_ap_set_up(self, true) != 0) {/if (cyw43_wifi_ap_set_up(self, true) == 1) {/' \
   'the start failed'
+mutant uperror $d 's/if (cyw43_wifi_ap_set_up(self, true) != 0) {/if (cyw43_wifi_ap_set_up(self, true) == 1) {/' \
+  'bss failed: is it up?'
 # The station, the interface and Settings.
 mutant phoneevent $d 's/^    if (ev->interface == CYW43_ITF_AP && .*$/    if (false) {/' \
   'event 6 of a phone: the access point stays'
@@ -211,7 +209,7 @@ mutant oldepoch $g '/^void zrb_retire/,/^}/s/^    G.epoch = next(G.epoch);$//' \
 mutant noaddress $g 's/^        G.port.interface(G.epoch, address);$/        G.port.interface(G.epoch, 0);/' \
   'start_join_play_stop() ended with 1, not 0'
 mutant stationstays $g 's/^        G.port.station_off();$//' \
-  'the start failed'
+  'the commands of a start'
 mutant stationlost $g 's/^        G.port.station_resume(G.epoch, G.sequence);$//' \
   'the cause and a new epoch are kept'
 mutant observed $s 's/^    if (!znrc_engaged()) {$/    if (true) {/' \
@@ -226,15 +224,3 @@ mutant settingsin $v 's/^    if (R.published && R.last.mode == ZN_LINK_MODE_HOTS
 mutant hoard $s 's/TCP_WND, ZNS_RX_PBUFS);/TCP_WND, 64u);/' \
   'it holds part of the pool, not all'
 echo "ctf radio mutants: ok"
-
-# The image that is published.
-rm -rf "$build"
-build "$work/build-locked.log" -DZENIBA_AP_UNLOCKED=0
-echo "ok   unix port built, access point locked"
-run "$work/test-locked.log" locked || { cat "$work/test-locked.log"; exit 1; }
-cat "$work/test-locked.log"
-if run "$work/test-lockedrun.log"; then
-  echo "FAIL the locked build runs an access point"
-  exit 1
-fi
-echo "ok   the scenarios of the unlocked build fail on it"

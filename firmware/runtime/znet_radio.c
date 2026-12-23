@@ -239,6 +239,11 @@ static mp_obj_t znr_capabilities(void) {
     znr_caps_t c;
     memset(&c, 0, sizeof(c));
     svc->capabilities(service_ctx, &c);
+    #if ZNR_HOTSPOT_ONLY
+    if (c.channel_max == 0) { // core 0 did not answer in time
+        mp_raise_OSError(MP_EBUSY);
+    }
+    #endif
     mp_obj_t d = mp_obj_new_dict(12);
     store(d, MP_QSTR_abi, MP_OBJ_NEW_SMALL_INT(ZN_ABI_VERSION));
     store(d, MP_QSTR_station, mp_obj_new_bool(c.flags & ZNR_CAP_STATION));
@@ -426,11 +431,6 @@ static mp_obj_t radio_hotspot(size_t n_args, const mp_obj_t *pos_args, mp_map_t 
     const znr_service_t *svc;
     radio_t *self = holder_self(pos_args[0], &svc);
     #if ZNR_HOTSPOT_ONLY
-    #if !ZENIBA_AP_UNLOCKED
-    static const char locked[] = "this image cannot start an access point";
-    mp_obj_t why[2] = {MP_OBJ_NEW_SMALL_INT(MP_EOPNOTSUPP), mp_obj_new_str(locked, sizeof locked - 1)};
-    nlr_raise(mp_obj_new_exception_args(&mp_type_OSError, 2, why));
-    #endif
     if (a[1].u_obj == mp_const_none) {
         mp_raise_ValueError(MP_ERROR_TEXT("key required"));
     }

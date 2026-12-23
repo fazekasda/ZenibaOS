@@ -110,8 +110,8 @@ server and its lwIP transport). It checks the flash layout, the V1 digest and
 the image's own version string and board name, that the server, the
 transport that feeds it and the radio binding are linked, and that no
 WebSocket, mDNS, portal, discovery or WLAN alias symbol is. lwIP's pools must
-be those of ctf/znet_ctf_lwip.h (`--lwip-options`). Whether the image can start
-an access point is the question of ctf/ap.py.
+be those of ctf/znet_ctf_lwip.h (`--lwip-options`). The access point is the
+subject of ctf/ap.py.
 The frozen set must be the N45 set without CTF_UNFROZEN, and the HTTP session
 table must be in .bss (CTF20). Firmware use, free space, static SRAM, the GC heap
 and the static SRAM of the server and the transport are pinned in CTF_PINS. The
@@ -1570,7 +1570,7 @@ CTF_FEATURE_SYMBOLS = (
     ("transport step", "znhl_step"),
     ("transport stop", "znhl_stop"),
     ("TCP listen leaf", "zn_tcp_listen_open"),
-    # CTF12: the radio binding. ctf/ap.py shows what it can do in this image.
+    # CTF12: the radio binding. ctf/ap.py looks at it more closely.
     ("radio binding", "znr_bind"),
     ("radio start", "znrc_start"),
     ("radio step", "znrc_step"),
@@ -1587,12 +1587,12 @@ CTF_ABSENT_PREFIXES = (
     ("WLAN alias", ("znw_",)),
 )
 CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
-# Measured on the image of this change (CTF12).
+# Measured on the image of this change (CTF12 and CTF13).
 CTF_PINS = {
-    "firmware_use": 1627056,
-    "free": 470096,
-    "static_sram": 364712,
-    "gc_heap": 147284,
+    "firmware_use": 1630584,
+    "free": 466568,
+    "static_sram": 364836,
+    "gc_heap": 147160,
     "http_static": 43888,
     "transport_static": 3668,
 }

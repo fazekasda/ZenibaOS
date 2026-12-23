@@ -9,17 +9,14 @@
 #            package, the benchmark image list or any V1 artifact.
 # ctfImage:  the image plus the HTTP server (N68) and its lwIP transport
 #            (ctf/znet_http_lwip.c), under its own name (CTF11), and the
-#            radio binding of an access point that this build cannot start
-#            (CTF12). docs/ctf-network.md has the figures. CTF20 builds its
+#            game's access point (CTF12). docs/ctf-network.md has the figures. CTF20 builds its
 #            Rust library for size and leaves out frozen Python that nothing
 #            reaches (docs/ctf-flash.md).
-# ctfBenchImage: the same with the start of the access point, for the bench
-#            run H02 only. Nothing publishes it.
 # ctfCheck:  audit.py --ctf on that image: identity, linked and absent
 #            symbols, pinned figures, the computed reserve verdict, and
-#            three mutants. ctf/ap.py on both images: which can start an
-#            access point, port 67, lwIP's memory and core 0's stack, and
-#            three mutants. Then ctf/frozen.py on its frozen sources.
+#            three mutants. ctf/ap.py: the access point's code, which the
+#            other images do not have, port 67, lwIP's memory and core 0's
+#            stack, and two mutants. Then ctf/frozen.py on its frozen sources.
 # ctfRadioTests: that access point on the host, with a model of the radio chip.
 # ctfRustTests: the crate's tests and the supervisor's C host tests with the
 #            patch and settings of that image's Rust library.
@@ -969,8 +966,8 @@ CMAKE
       grep -q '"Pimoroni Tufty 2350 (ZenibaOS CTF)"' $board/mpconfigboard.h
 
       # ZenibaOS CTF12: one way to start an access point, and one DHCP server.
-      # The driver starts an access point only in a build with
-      # ZENIBA_AP_UNLOCKED, which this image is not, and no DHCP server at all.
+      # The driver starts it with WPA2 only and after a hook that checks the radio
+      # (ctf/znet_ctf_radio.c), and it starts no DHCP server at all.
       # Python has no access point interface and no raw driver call.
       patch -s -p1 --fuzz=0 -d micropython < ${./patches/n50-ap-dhcp-server.patch}
       patch -s -p1 --fuzz=0 -d micropython < ${./patches/ctf12-network-cyw43.patch}
@@ -1028,47 +1025,6 @@ CMAKE
         old.installPhase;
     meta = old.meta // {
       description = "The native image with the HTTP server and its transport and no other network feature (CTF11); an experimental image, never the default";
-    };
-  });
-
-  # ---- BENCH ONLY: the CTF image that can start its access point --------------
-
-  # tufty2350-ctf refuses to start an access point: ZENIBA_AP_UNLOCKED is not
-  # defined, so neither the binding nor the driver has the code. This copy has it,
-  # for the bench sessions H02 and CTF13 and nothing else. The switch exists only
-  # here. No default, release or other package depends on this image, nothing can
-  # turn it on at run time, and the board name on the console says what it is.
-  # Starting the access point needs the permissions that docs/ctf.md lists.
-  ctfBenchRuntime = pkgs.runCommand "netnative-ctf12-bench-runtime" { } ''
-    mkdir -p "$out"
-    cp -r ${ctfRuntime}/runtime ${ctfRuntime}/net "$out/"
-    chmod -R u+w "$out"
-    cat >> "$out/runtime/micropython.cmake" <<'CMAKE'
-
-# BENCH ONLY (tufty2350-ctf-bench-ap): this build can start an access point.
-target_compile_definitions(usermod_zeniba INTERFACE ZENIBA_AP_UNLOCKED=1)
-list(APPEND MICROPY_CPP_DEF_EXTRA ZENIBA_AP_UNLOCKED=1)
-CMAKE
-  '';
-
-  ctfBenchImage = ctfImage.overrideAttrs (old: {
-    pname = "tufty2350-zeniba-ctf-bench-ap";
-    objectSeed = ctfImage.objects;
-    passthru = old.passthru // {
-      inherit ctfBenchRuntime;
-    };
-    postUnpack = old.postUnpack + ''
-
-      # BENCH ONLY: the access point can start, and the board name says so.
-      substituteInPlace $board/usermodules.cmake --replace-fail \
-        "include(${ctfRuntime}/runtime/micropython.cmake)" \
-        "include(${ctfBenchRuntime}/runtime/micropython.cmake)"
-      sed -i 's|"Pimoroni Tufty 2350 (ZenibaOS CTF)"|"Pimoroni Tufty 2350 (ZenibaOS CTF BENCH access point)"|' $board/mpconfigboard.h
-      grep -q '"Pimoroni Tufty 2350 (ZenibaOS CTF BENCH access point)"' $board/mpconfigboard.h
-    '';
-    installPhase = builtins.replaceStrings [ "zenibaos-ctf" ] [ "zenibaos-ctf-bench-ap" ] old.installPhase;
-    meta = old.meta // {
-      description = "BENCH ONLY: the CTF image that can start its access point, for H02 and CTF13; never published and never the default";
     };
   });
 
@@ -1247,10 +1203,9 @@ CMAKE
   # CTF11: the HTTP subset image against the N45 image and the V1 candidate.
   # Three mutants must fail: the N45 image and the full image under the CTF
   # file names, and a map with 1 KiB more HTTP server SRAM.
-  # CTF12: ctf/ap.py on this image, which must be locked, and on the bench image,
-  # which must not be. The bench image under this image's names must fail, and so
-  # must a frame of 4,000 bytes in the DHCP server and an open call through a
-  # pointer.
+  # CTF12: ctf/ap.py on this image, and on the others for none of its access point. A
+  # frame of 4,000 bytes in the DHCP server must fail, and so must an open call
+  # through a pointer.
   # CTF20: the frozen sources of the image with ctf/frozen.py, and six defects in a
   # copy.
   ctfCheck =
@@ -1304,27 +1259,26 @@ CMAKE
         mutant map "http_static is the pinned measurement"
         test "$(grep -c '^FAIL' out-map.txt)" -eq 1
 
-        # ap DIRECTORY NAME STATE
+        # ap DIRECTORY [ARGUMENT...]
         ap() {
-          python3 -I ${ctfAudit}/ap.py --image "$1" --name "$2" --expect "$3" \
-            --audit ${./audit.py} --lwip-options ${./ctf/znet_ctf_lwip.h}
+          dir=$1; shift
+          python3 -I ${ctfAudit}/ap.py --image "$dir" --name zenibaos-ctf \
+            --audit ${./audit.py} --lwip-options ${./ctf/znet_ctf_lwip.h} "$@"
         }
-        ap ${ctfImage} zenibaos-ctf locked > ap.txt || { cat ap.txt; exit 1; }
-        ap ${ctfBenchImage} zenibaos-ctf-bench-ap unlocked > ap-bench.txt || { cat ap-bench.txt; exit 1; }
-        cat ap.txt ap-bench.txt
+        ap ${ctfImage} --without ${cand}/zenibaos-v1-candidate.elf \
+          --without ${image}/zenibaos-netnative.elf --without ${fullImage}/zenibaos-netnative.elf \
+          > ap.txt || { cat ap.txt; exit 1; }
+        cat ap.txt
         # ap_mutant NAME LABEL: ap.py must fail on ap-planted/zenibaos-ctf.*, with this alone.
         ap_mutant() {
-          if ap ap-planted zenibaos-ctf locked > "ap-$1.txt"; then
+          if ap ap-planted > "ap-$1.txt"; then
             echo "ap.py passed the mutant $1"; cat "ap-$1.txt"; exit 1
           fi
           test "$(grep -c '^FAIL' "ap-$1.txt")" -eq 1 && grep -qF "FAIL  zenibaos-ctf: $2" "ap-$1.txt" \
             || { echo "mutant $1: not $2 alone"; cat "ap-$1.txt"; exit 1; }
         }
         mkdir ap-planted
-        for f in elf dis; do cp ${ctfBenchImage}/zenibaos-ctf-bench-ap.$f ap-planted/zenibaos-ctf.$f; done
-        chmod u+w ap-planted/*
-        ap_mutant unlocked "the image is locked"
-        cp -f ${ctfImage}/zenibaos-ctf.elf ap-planted/
+        cp ${ctfImage}/zenibaos-ctf.elf ap-planted/
         awk '/<dhcp_server_process>:$/ { on = 1 }
              on && sub(/sub(\.w|w)?[ \t]+sp, sp, #[0-9]+/, "sub.w\tsp, sp, #4000") { on = 0; done = 1 }
              { print } END { exit !done }' ${ctfImage}/zenibaos-ctf.dis > ap-planted/zenibaos-ctf.dis
@@ -1333,7 +1287,7 @@ CMAKE
         awk '/<zrb_dhcp_start>:$/ { on = 1 }
              on && sub(/bl[ \t]+[0-9a-f]+ <dhcp_server_init>/, "blx\tr3") { on = 0; done = 1 }
              { print } END { exit !done }' ${ctfImage}/zenibaos-ctf.dis > ap-planted/zenibaos-ctf.dis
-        if ap ap-planted zenibaos-ctf locked > ap-pointer.txt; then echo "ap.py passed an open pointer call"; exit 1; fi
+        if ap ap-planted > ap-pointer.txt; then echo "ap.py passed an open pointer call"; exit 1; fi
         grep -q 'zrb_dhcp_start calls through a pointer that CALLS does not name' ap-pointer.txt
         grep -q 'FAIL  zenibaos-ctf: only the radio runtime starts a DHCP server' ap-pointer.txt
 
@@ -1362,7 +1316,7 @@ CMAKE
         cat frozen-mutants.txt
         mkdir "$out"
         cp frozen.txt frozen-mutants.txt "$out/"
-        cp ap-tests.txt ap.txt ap-bench.txt ap-unlocked.txt ap-frame.txt ap-pointer.txt "$out/"
+        cp ap-tests.txt ap.txt ap-frame.txt ap-pointer.txt "$out/"
         cp audit-tests.txt ctf-out.txt out-n45.txt out-full.txt out-map.txt "$out/"
         cp ctf-out/report.txt "$out/ctf-report.txt"
         cp ctf-out/budget.txt "$out/ctf-budget.txt"
@@ -3417,8 +3371,7 @@ PYDUP
     '';
   };
 
-  # CTF12: the access point of the CTF image, unlocked and locked, on the unix
-  # port: the network service, the radio runtime, the rules, the HTTP server, lwIP,
+  # CTF12: the access point of the CTF image on the unix port: the network service, the radio runtime, the rules, the HTTP server, lwIP,
   # the DHCP server and the driver, all with the image's patches, on a model of the
   # radio chip with phones. run.sh builds and catches the mutants.
   ctfRadioTests = pkgs.stdenv.mkDerivation (ctfRustProfile // {
@@ -3465,10 +3418,8 @@ PYDUP
       cat test-log
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
-      grep -qE '^ctf radio: ok \(113 scenarios, ' test-log
+      grep -qE '^ctf radio: ok \(347 scenarios, ' test-log
       test "$(grep -c '^ok   mutant [a-z0-9]* caught$' test-log)" -eq 24
-      grep -qx 'ok   locked' test-log
-      grep -qx 'ok   the scenarios of the unlocked build fail on it' test-log
       grep -qx 'ctf radio mutants: ok' test-log
       mkdir "$out"
       cp test-log "$out/"
@@ -5393,7 +5344,6 @@ in
     fullImage
     ctfImage
     stuckShutdownImage
-    ctfBenchImage
     fullCheck
     ctfCheck
     ctfRustTests

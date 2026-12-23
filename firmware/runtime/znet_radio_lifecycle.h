@@ -86,9 +86,9 @@
 // rather than joins a stale key.
 
 // Requirements for an image that opens the gate. CTF12 opens it for tufty2350-ctf
-// and its bench build, with ZNR_HOTSPOT_ONLY: this binding runs only an access
+// alone, with ZNR_HOTSPOT_ONLY: this binding runs only an access
 // point there, and the station stays with the network service and Settings. The
-// states below are for those two images. docs/ctf-radio.md has the evidence. An image
+// states below are for that image. docs/ctf-radio.md has the evidence. An image
 // that also lets this binding run the station has to look at each of them again.
 //  1. Saved key for a Settings select to another network. OPEN, the maintainer's
 //     decision. A select of the network the record already names keeps the record

@@ -1,6 +1,6 @@
 --- a/src/cyw43_ctrl.c
 +++ b/src/cyw43_ctrl.c
-@@ -76,8 +76,19 @@
+@@ -76,8 +76,14 @@
  #endif
 
  static void cyw43_poll_func(void);
@@ -9,20 +9,15 @@
 +static int cyw43_wifi_ap_init(cyw43_t *self);
 +static int cyw43_wifi_ap_set_up(cyw43_t *self, bool up);
 +
-+// ZenibaOS CTF12. The access point starts only in a build with
-+// ZENIBA_AP_UNLOCKED. Without it no code that configures one is compiled, and
-+// cyw43_ll_wifi_ap_set_up() can only take one down.
-+//
-+// The hook runs once the radio has accepted every setting (cyw43_ll.c) and before
-+// the access point is on the air. It reads the settings back. Any value but 0 stops the start: no
-+// interface is added and nothing is transmitted.
-+#if ZENIBA_AP_UNLOCKED
++// ZenibaOS CTF12. The hook runs once the radio has accepted every setting of the
++// driver (cyw43_ll.c) and before the access point is on the air. It sets the radio
++// profile and reads everything back. Any value but 0 stops the start: no interface is
++// added and nothing is transmitted.
 +int zeniba_ap_before_up(cyw43_ll_t *self);
-+#endif
 
  /*******************************************************************************/
  // Initialisation and polling
-@@ -337,6 +348,13 @@
+@@ -337,6 +343,13 @@
          cyw43_dump_async_event(ev);
      }
 
@@ -36,7 +31,7 @@
      if (ev->event_type == CYW43_EV_ESCAN_RESULT && self->wifi_scan_state == 1) {
          // Escan result event
          if (ev->status == 8) {
-@@ -553,6 +571,11 @@
+@@ -553,6 +566,11 @@
  void cyw43_wifi_set_up(cyw43_t *self, int itf, bool up, uint32_t country) {
      CYW43_THREAD_ENTER;
      if (up) {
@@ -48,7 +43,7 @@
          if (self->itf_state == 0) {
              if (cyw43_wifi_on(self, country) != 0) {
                  CYW43_THREAD_EXIT;
-@@ -560,8 +583,9 @@
+@@ -560,8 +578,9 @@
              }
              cyw43_wifi_pm(self, CYW43_DEFAULT_PM);
          }
@@ -60,7 +55,7 @@
          }
          if ((self->itf_state & (1 << itf)) == 0) {
              cyw43_cb_tcpip_deinit(self, itf);
-@@ -570,7 +594,10 @@
+@@ -570,7 +589,10 @@
          }
          if (itf == CYW43_ITF_AP) {
              // Avoid a race by bringing the AP link up after the interface
@@ -72,13 +67,12 @@
          }
      } else {
          if (itf == CYW43_ITF_AP) {
-@@ -686,28 +713,32 @@
+@@ -686,28 +708,27 @@
  /*******************************************************************************/
  // WiFi AP
 
 -static void cyw43_wifi_ap_init(cyw43_t *self) {
 +static int cyw43_wifi_ap_init(cyw43_t *self) {
-+    #if ZENIBA_AP_UNLOCKED
      CYW43_THREAD_ENTER;
      int ret = cyw43_ensure_up(self);
 -    if (ret) {
@@ -94,10 +88,6 @@
 -    cyw43_ll_wifi_ap_init(&self->cyw43_ll, self->ap_ssid_len, self->ap_ssid, self->ap_auth, self->ap_key_len, self->ap_key, self->ap_channel);
      CYW43_THREAD_EXIT;
 +    return ret;
-+    #else
-+    (void)self;
-+    return -CYW43_EPERM;
-+    #endif
  }
 
 -static void cyw43_wifi_ap_set_up(cyw43_t *self, bool up) {
@@ -119,7 +109,7 @@
  void cyw43_wifi_ap_get_max_stas(cyw43_t *self, int *max_stas) {
 --- a/src/cyw43_ll.c
 +++ b/src/cyw43_ll.c
-@@ -184,6 +184,7 @@
+@@ -184,11 +184,13 @@
  #define CDCF_IOC_ID_SHIFT (16)
  #define CDCF_IOC_ID_MASK (0xffff0000)
  #define CDCF_IOC_IF_SHIFT (12)
@@ -127,7 +117,13 @@
 
  #define SDPCM_GET (0)
  #define SDPCM_SET (2)
-@@ -294,6 +295,11 @@
+
+ #define WLC_UP (2)
++#define WLC_DOWN (3) // ZenibaOS CTF13
+ #define WLC_SET_INFRA (20)
+ #define WLC_SET_AUTH (22)
+ #define WLC_GET_BSSID (23)
+@@ -294,6 +296,11 @@
  #define CYW43_WPA_MAX_PASSWORD_LEN 64
  #define CYW43_WPA_SAE_MAX_PASSWORD_LEN 128
 
@@ -139,7 +135,7 @@
  static int cyw43_ll_sdpcm_poll_device(cyw43_int_t *self, size_t *len, uint8_t **buf);
  static void cyw43_write_iovar_n(cyw43_int_t *self, const char *var, size_t len, const void *buf, uint32_t iface);
 
-@@ -875,6 +881,10 @@
+@@ -875,6 +882,10 @@
              }
              // TODO extract and check/use the interface number from ioctl_header->flags
              // at this point the packet matches the last request sent and can be processed
@@ -150,14 +146,13 @@
              #pragma GCC diagnostic push
              #pragma GCC diagnostic ignored "-Wcast-qual"
              uint8_t *payload = (uint8_t *)ioctl_header + IOCTL_HEADER_LEN;
-@@ -2194,125 +2204,170 @@
+@@ -2194,125 +2205,155 @@
  /*******************************************************************************/
  // WiFi AP
 
 +// ZenibaOS CTF12. The driver's access point code dropped the answers of the radio
 +// and the errors of the bus, so a refused key or channel looked like a success.
-+// Here every command counts, and the start is WPA2 with AES only. See cyw43_ctrl.c
-+// for ZENIBA_AP_UNLOCKED.
++// Here every command counts, and the start is WPA2 with AES only.
 +
 +// One command for the access point. An error of the bus, no answer and a refusal
 +// all fail. The message names the command and never what was in it.
@@ -169,8 +164,6 @@
 +    }
 +    return ret;
 +}
-+
-+#if ZENIBA_AP_UNLOCKED
 +
 +// As cyw43_ll_ioctl(), with the answer of the radio in the result.
 +int zeniba_ap_command(cyw43_ll_t *self_in, const char *what, uint32_t cmd, size_t len, uint8_t *buf, uint32_t iface) {
@@ -243,11 +236,17 @@
 +        return ret;
      }
 
-     // set the AMPDU parameter for AP (window size = 2)
+-    // set the AMPDU parameter for AP (window size = 2)
 -    cyw43_write_iovar_u32(self, "ampdu_ba_wsize", 2, WWD_STA_INTERFACE);
-+    if ((ret = ap_set_var_u32(self, "ampdu_ba_wsize", 2, WWD_STA_INTERFACE)) != 0) {
++    // CTF13: no 802.11n, so that no rate is below 12 Mbit/s (its lowest is 6.5). It
++    // can change only while the radio's MAC is down. The settings follow after it.
++    // The driver's window for 802.11n aggregates has no use then and is not set.
++    if ((ret = ap_set_u32(self, "down", WLC_DOWN, 1, WWD_STA_INTERFACE)) != 0 ||
++        (ret = ap_set_var_u32(self, "nmode", 0, WWD_STA_INTERFACE)) != 0 ||
++        (ret = ap_set_u32(self, "up", WLC_UP, 1, WWD_STA_INTERFACE)) != 0) {
 +        return ret;
 +    }
++    cyw43_delay_ms(50); // as cyw43_ll_wifi_on() after WLC_UP
 
      // set SSID
      cyw43_put_le32(buf, WWD_AP_INTERFACE);
@@ -333,17 +332,12 @@
 +        return ret;
      }
 
-     // set GMode to auto (value of 1)
+-    // set GMode to auto (value of 1)
 -    cyw43_set_ioctl_u32(self, WLC_SET_GMODE, 1, WWD_AP_INTERFACE);
-+    if ((ret = ap_set_u32(self, "the G mode", WLC_SET_GMODE, 1, WWD_AP_INTERFACE)) != 0) {
-+        return ret;
-+    }
-
-     // set multicast tx rate to 11Mbps
+-
+-    // set multicast tx rate to 11Mbps
 -    cyw43_write_iovar_u32(self, "2g_mrate", 11000000 / 500000, WWD_AP_INTERFACE);
-+    if ((ret = ap_set_var_u32(self, "2g_mrate", 11000000 / 500000, WWD_AP_INTERFACE)) != 0) {
-+        return ret;
-+    }
++    // The G mode and the multicast rate are set with the other rates, in the hook.
 
      // set DTIM period
 -    cyw43_set_ioctl_u32(self, WLC_SET_DTIMPRD, 1, WWD_AP_INTERFACE);
@@ -351,18 +345,12 @@
 -    return 0;
 +    return ap_set_u32(self, "the DTIM period", WLC_SET_DTIMPRD, 1, WWD_AP_INTERFACE);
  }
-+#endif
 
  int cyw43_ll_wifi_ap_set_up(cyw43_ll_t *self_in, bool up) {
      cyw43_int_t *self = CYW_INT_FROM_LL(self_in);
 
 -    cyw43_write_iovar_u32_u32(self, "bss", WWD_AP_INTERFACE, up, WWD_STA_INTERFACE);
-+    #if !ZENIBA_AP_UNLOCKED
-+    if (up) {
-+        return -CYW43_EPERM;
-+    }
-+    #endif
-
+-
 -    return 0;
 +    uint8_t *buf = &self->spid_buf[SDPCM_HEADER_LEN + 16];
 +    memcpy(buf, "bss\x00", 4);
@@ -373,10 +361,8 @@
 
 +// The driver asked for "maxassoc" twice. The second time the first answer had
 +// overwritten the name, so the radio could only refuse. It is asked once here, for
-+// the limit of the access point's own configuration. An image that starts no access
-+// point has nothing to ask.
++// the limit of the access point's own configuration.
  int cyw43_ll_wifi_ap_get_stas(cyw43_ll_t *self_in, int *num_stas, uint8_t *macs) {
-+    #if ZENIBA_AP_UNLOCKED
      cyw43_int_t *self = CYW_INT_FROM_LL(self_in);
 
      uint8_t *buf = &self->spid_buf[SDPCM_HEADER_LEN + 16];
@@ -392,7 +378,7 @@
      if (err != 0) {
          return err;
      }
-@@ -2331,7 +2386,7 @@
+@@ -2331,7 +2372,7 @@
 
      // Get associated STAs
      cyw43_put_le32(buf, maxassoc);
@@ -401,26 +387,20 @@
      if (err != 0) {
          return err;
      }
-@@ -2339,6 +2394,19 @@
-     *num_stas = MIN(stas_connected, maxassoc);
-     memcpy(macs, buf + 4, *num_stas * 6);
+@@ -2341,6 +2382,13 @@
      return 0;
-+    #else
-+    (void)self_in;
-+    (void)num_stas;
-+    (void)macs;
-+    return -CYW43_EPERM;
-+    #endif
-+}
-+
+ }
+
 +// ZenibaOS CTF12. The buffer of the bus holds the last frames, the one with the key
 +// among them. cyw43_ll_init() leaves it as it is.
 +void zeniba_ll_wipe(cyw43_ll_t *self_in) {
 +    cyw43_int_t *self = CYW_INT_FROM_LL(self_in);
 +    memset(self->spid_buf, 0, sizeof(self->spid_buf));
- }
-
++}
++
  #if CYW43_GPIO
+
+ int cyw43_ll_gpio_set(cyw43_ll_t *self_in, int gpio_n, bool gpio_en) {
 --- a/src/cyw43_lwip.c
 +++ b/src/cyw43_lwip.c
 @@ -233,29 +233,29 @@
