@@ -12,6 +12,7 @@ MUTANTS = tuple([m + (WEB,) for m in (
     ("a round of another session counts", [("        if value.get(\"seed\") != \"%08x\" % seed:\n", "        if False:\n")], "a round of the old session"),
     ("a slow client keeps its place", [("        if late and not saving:\n", "        if False:\n")], "a body that does not come"),
     ("every key is the same", [("LETTERS[b & 31]", "LETTERS[0]")], "every game has a new key"),
+    ("a network that is coming up is started again", [("            if znet.info()[\"mode\"] != znet.MODE_HOTSPOT:\n", "            if True:\n")], "it is not started again"),
     ("a radio that stays up passes for down", [("        if refused or not self.is_down():\n", "        if refused:\n")], "the wearer is told"),
     ("another network passes for the one started", [(" or i[\"epoch\"] != self.epoch:", ":")], "a network that is not the one started"),
 )]) + (
