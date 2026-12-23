@@ -30,6 +30,8 @@ EV_STORE = 0x4230
 EIO, EAGAIN, EACCES, EBUSY, EINVAL, ENOSPC, ESTALE = 5, 11, 13, 16, 22, 28, 116
 
 TICK_MS = 1000
+ROUNDS = 4  # of jobs and requests in one callback
+QUIET_MS = 5000  # after a new message, before the next one is taken
 REREAD_MS = 5000  # after an award with an uncertain end
 DOWN_TRIES = 4  # to see the radio down, a tick apart
 READS = 4  # of the settings and of the season, one or two ticks apart
@@ -115,6 +117,7 @@ class Worker:
         self.game = None  # one for each run: a stop ends the worker
         self.open = False
         self.accept = False
+        self.taken = None  # when the last new message was stored
         self.limits = False  # to be passed on to the mailbox
         self.sids = [0, 0]
         self.names = ["", ""]
@@ -259,6 +262,10 @@ class Worker:
         for job in self.jobs:
             if job.kind == "message":  # one at a time, so awards go on
                 return ERR["busy"]
+        # A script must not fill the mailbox in seconds. A difference below 0
+        # means that the ticks have gone round since, long ago.
+        if self.taken is not None and 0 <= time.ticks_diff(_ticks(), self.taken) < QUIET_MS:
+            return ERR["busy"]
         job = Job("message", rid)
         job.text = (note, contact, sub)
         self.jobs.append(job)
@@ -450,13 +457,15 @@ class Worker:
 
     def run(self):
         """Goes on with the jobs until each waits for the store, the clock or
-        memory."""
+        memory. Requests can bring new jobs without an end, so the rest of
+        them waits for a moment after some rounds."""
         try:
-            more = True
-            while more and not self.gone:
+            for _ in range(ROUNDS):
                 while self.step():
                     pass
-                more = self.web.turn()
+                if self.gone or not self.web.turn():
+                    return
+            self.web.later()
         except Exception as e:  # noqa: BLE001
             if not no_memory(e):
                 raise
@@ -590,6 +599,8 @@ class Worker:
         elif kind == "mail":
             self.finish(job, None)  # messages are refused or kept without it, too
         elif kind == "message":  # True or False: it is on flash, now or before
+            if not error and job.value:
+                self.taken = _ticks()
             self.finish(job, MAIL_REFUSED.get(error, ERR["store"]) if error else OK)
         elif not error:  # save and reset
             self.load(job, OK)

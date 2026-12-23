@@ -66,7 +66,7 @@ No game starts by itself, also not after a restart.
 
 ## Turn messages on
 
-A visitor in the hotspot can leave you a note and a contact on the badge's page, without playing. The example settings have this off. Anyone who holds a badge without a PIN can set one, so [set the PIN](#set-the-pin) first.
+A visitor in the hotspot can leave you a note and a contact on the badge's page, without playing. The example settings have this off. Anyone who holds a badge without a PIN can set one, and whoever sets it can read the messages that are already there. So [set the PIN](#set-the-pin) before you turn messages on.
 
 For one game, turn it on after the start: in Controls choose **Messages** and press A. It shows `on`. A again pauses it.
 

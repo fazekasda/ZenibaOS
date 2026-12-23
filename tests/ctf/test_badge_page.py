@@ -335,6 +335,7 @@ def test_a_round_from_the_badges_screen(env):
 
 def test_a_message(env):
     badge = env.badge()
+    badge.worker.QUIET_MS = 0  # test_messages_one_after_another has the pause
     for phone, nick in ((env.phone(badge), "Ada"), (env.phone(badge), "Bob")):
         joined(phone, nick)
     # A visitor, while both places are taken and nobody else may start.
@@ -345,7 +346,8 @@ def test_a_message(env):
     shows(page, "No new players at the moment.")
     body = text(page)
     for words in ("Leave a message", "until they delete it", "stored there as plain text", "This hotspot is shared",
-                  "A contact is optional.", "No reply comes through this page.", "0 of 280 bytes", "0 of 120 bytes"):
+                  "does not appear on the leaderboard", "A contact is optional, and a public handle will do.",
+                  "No reply comes through this page.", "0 of 280 bytes", "0 of 120 bytes"):
         assert words in body, words
     looks_right(page, "message")
     note, contact = fields(page)
@@ -412,6 +414,7 @@ def test_messages_paused_and_full(env):
 def test_a_message_and_another_view(env):
     """What is typed stays, and so does the ID of a message on its way."""
     badge = env.badge()
+    badge.worker.QUIET_MS = 0  # test_messages_one_after_another has the pause
     page = env.phone(badge)
     posts = []
     page.on("request", lambda r: r.url.endswith("/api/message") and posts.append(r.post_data_json))
@@ -437,6 +440,39 @@ def test_a_message_and_another_view(env):
     delivered(page, "other words")
     assert posts[-1]["sub"] != posts[2]["sub"]
     clean(page)
+
+
+def test_messages_one_after_another(env):
+    """The badge takes one new message in 5 seconds. The page waits by itself."""
+    badge = env.badge()
+    first, second = env.phone(badge), env.phone(badge)
+    for page in (first, second):
+        shows(page, "Nobody has points yet.")
+    delivered(first, "first")
+    leave_message(second, "second")
+    shows(second, "The badge is busy. Trying again in 2 seconds.")
+    shows(second, "Delivered. The badge has saved your message.")
+    assert [m[0] for m in badge.store.mail] == ["first", "second"]
+    # After all tries without an answer the page says what is safe to do.
+    first.clock.install()
+    first.reload()
+    shows(first, "Nobody has points yet.")
+    badge.away = True
+    leave_message(first, "no answer")
+    shows(first, "Trying again in 2 seconds.")
+    assert "may have arrived" not in text(first)
+
+    def stopped():
+        first.clock.fast_forward(8000)
+        return first.get_by_role("button", name="Try again").count() == 1
+
+    until(first, stopped)
+    shows(first, "The message may have arrived already. Sending the same text again is safe.")
+    badge.away = False
+    first.get_by_role("button", name="Try again").tap()
+    shows(first, "Delivered.")
+    assert [m[0] for m in badge.store.mail] == ["first", "second", "no answer"]
+    clean(second)
 
 
 def test_layout(env):

@@ -311,10 +311,15 @@ class Web:
                     raise
             if end:
                 self.items.remove(item)
-        if soon and not self.timer:
+        if soon:
+            self.later()
+        return len(self.w.jobs) > jobs
+
+    def later(self):
+        """Has the worker go on in a moment, without an event."""
+        if not self.timer:
             z.after(TURN_MS, self.turned)
             self.timer = True
-        return len(self.w.jobs) > jobs
 
     def step(self, item):
         """True once nothing is left to do for the request."""

@@ -156,6 +156,8 @@ The wearer opens and pauses messages with `acceptMessages` in the [settings](ctf
 
 The message is a job of the worker like an award. There is at most one at a time, and another one is `busy` meanwhile, so a burst of messages puts at most one job ahead of an award. Nothing logs a message, and none is in a score, an event or an error. The worker drops its copy when the store has taken the text. The request's body is dropped before that.
 
+After a new message is stored, the next ones are `busy` for 5 seconds, also a repeat of a stored one. The page sends again after 2 and 4 seconds, so a visitor who comes right after another one sees the message delivered without doing anything. The pause keeps a script from filling the 50 places in seconds. A patient script can still fill them, in about 4 minutes. The wearer answers that by pausing **Messages** in Controls and deleting in the inbox.
+
 ### The size of a body
 
 The page sends `{"note":"…","contact":"…","sub":"…"}`, which is 49 bytes around the two texts. JSON writes a quote, a backslash and a line feed as two bytes each, and the page replaces every other control character by a space. So the longest valid message of the page is 49 + 2 × 280 + 2 × 120 = 849 bytes. The route reads up to 1,024. A client that writes every character as `\u` and four digits needs more and gets no reply. The other routes keep 256.

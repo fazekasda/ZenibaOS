@@ -113,6 +113,13 @@ def message(sh, note="", contact="", sub=S1, token=None):
     return api(sh, "/api/message", {"note": note, "contact": contact, "sub": sub}, token)
 
 
+def begin_at_once(sh):
+    """A game whose messages follow each other without the pause, which
+    case_message_quiet has."""
+    begin(sh)
+    worker().QUIET_MS = 0
+
+
 def mail():
     """What the flash says: (note, contact) of each stored message."""
     cs = t.cs()
@@ -612,7 +619,7 @@ def case_memory():
 def case_message():
     h.case("a message to the wearer")
     sh = up()
-    begin(sh)
+    begin_at_once(sh)
     a = join(sh, "Ada", T1)
     join(sh, "Bob", T2)
     check(api(sh, "/api/board")["messages"] is True and join(sh, "Cyd", T3) == {"err": "full"}, "both places are taken")
@@ -671,7 +678,7 @@ def case_message():
 def case_message_refused():
     h.case("messages paused and a full mailbox")
     sh = up(inbox={"acceptMessages": False, "capacity": 1})
-    begin(sh)
+    begin_at_once(sh)
     ok = {"ok": True}
     check(api(sh, "/api/board")["messages"] is False and message(sh, "x") == {"err": "state"} and mail() == [], "paused at the start")
     check(admin(sh, "accept", True) == {"accept": True} and api(sh, "/api/board")["messages"] is True and message(sh, "x") == ok,
@@ -684,7 +691,7 @@ def case_message_refused():
 
     h.case("the store fails a message")
     sh = up()
-    begin(sh)
+    begin_at_once(sh)
     for errors, late in (((t.EIO,), False), ((t.ENODEV,), False), ((t.EIO,), True)):
         f = Failing("mail_append", *errors, late=late)
         check(message(sh, "x") == {"err": "store"}, "no success before the store has it (%r, %r)" % (errors, late))
@@ -721,7 +728,7 @@ def case_message_refused():
     sh = up()
     real = t.cs().Store.mail_append
     del t.cs().Store.mail_append
-    begin(sh)
+    begin_at_once(sh)
     check(api(sh, "/api/board")["messages"] is False and message(sh, "x") == {"err": "off"}, "off")
     t.cs().Store.mail_append = real
     done(sh)
@@ -730,7 +737,7 @@ def case_message_refused():
 def case_message_burst():
     h.case("five at once, with an award between them")
     sh = up()
-    begin(sh)
+    begin_at_once(sh)
     a = join(sh, "Ada", T1)
     subs = (S1, S2, S3, S4)
     bodies = [{"note": "burst", "contact": "", "sub": s} for s in subs]
@@ -758,6 +765,70 @@ def case_message_burst():
         c.pace = 0
         asks(sh, c)
     check(api(sh, "/api/me", token=T1)["nick"] == "Ada" and worker().W.web.items == [], "five such hold the places for a time only")
+    done(sh)
+
+
+def case_message_quiet():
+    h.case("a pause after each new message")
+    sh = up()
+    begin(sh)
+    a = join(sh, "Ada", T1)
+    ok, busy = {"ok": True}, {"err": "busy"}
+    check(message(sh, "a") == ok and message(sh, "b", sub=S2) == busy and len(mail()) == 1, "the next one has to wait")
+    check(message(sh, "a") == busy, "also a repeat of the stored one, for now")
+    check(api(sh, "/api/answer", solution(a, "lease"), T1)["new"] is True, "awards do not wait")
+    run(sh, 4000)
+    check(message(sh, "b", sub=S2) == busy, "4 seconds are not enough")
+    run(sh, 1000)
+    check(message(sh, "a") == ok and message(sh, "b", sub=S2) == ok and len(mail()) == 2, "5 are, and a repeat starts no pause")
+    run(sh, 5000)
+    check(admin(sh, "accept", False) == {"accept": False} and message(sh, "c", sub=S3) == {"err": "state"} and
+          admin(sh, "accept", True) == {"accept": True} and message(sh, "c", sub=S3) == ok, "nor does a refused one")
+    worker().W.taken = worker().time.ticks_add(worker()._ticks(), 60000)
+    check(message(sh, "d", sub=S4) == ok, "ticks that have gone round keep nobody out")
+    done(sh)
+
+
+def case_message_flood():
+    h.case("messages that are refused at once, without an end")
+    sh = up()
+    begin(sh)
+    w, net = worker().W, N[0]
+    turn, job, events = w.web.turn, w.run, net.events
+    flood, turns, most = [], [0], [0]
+
+    def refused():
+        return client("/api/message", {"note": "a\tb", "contact": "", "sub": S1})
+
+    def counted_turn():
+        turns[0] += 1
+        return turn()
+
+    def counted_run():
+        turns[0] = 0
+        job()
+        most[0] = max(most[0], turns[0])
+
+    def another(handle, limit=8):
+        # A new request at every look, and no signal with it: only the
+        # worker's own timer can go on with what is left.
+        if len(flood) < 40:
+            signal, net.signal = net.signal, lambda: None
+            flood.append(refused())
+            net.connect(flood[-1])
+            net.step()
+            net.signal = signal
+        return events(handle, limit)
+
+    w.web.turn, w.run, net.events = counted_turn, counted_run, another
+    first = asks(sh, refused())
+    run(sh, 1500)
+    w.web.turn, w.run, net.events = turn, job, events
+    check(most[0] == 4, "4 rounds in one callback (%d)" % most[0])
+    out = [json.loads(c.data) if c.whole else None for c in [first] + flood]
+    check(len(flood) == 40 and not [x for x in out if x not in ({"err": "args"}, {"err": "busy"})] and w.jobs == [],
+          "and the rest is soon done, every request of it (%d, %r)" % (len(flood), out[-6:]))
+    check(message(sh, "real", sub=S2) == {"ok": True} and mail() == [("real", "")], "then a message is taken")
     done(sh)
 
 

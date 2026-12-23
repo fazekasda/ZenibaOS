@@ -15,6 +15,7 @@ window.Badge = function (page) {
   const MESSAGE = "/api/message";
   const NOTE_MAX = 280; // bytes in UTF-8, as the badge counts them
   const CONTACT_MAX = 120;
+  const MAYBE = " The message may have arrived already. Sending the same text again is safe.";
   const UNDELIVERED = {
     state: "Messages are paused at the moment. Your text is still here.",
     full: "The badge has no room for another message. Tell its wearer.",
@@ -258,8 +259,9 @@ window.Badge = function (page) {
     const form = el("div", { hidden: "" },
       el("p", {}, "You need not play. Write a message, a contact or both."),
       el("p", { class: "note" }, el("strong", {}, "The wearer keeps it on the badge until they delete it."),
-        " It is stored there as plain text. This hotspot is shared and the page uses plain HTTP, so send nothing " +
-        "secret. A contact is optional. No reply comes through this page."),
+        " It is stored there as plain text and does not appear on the leaderboard. This hotspot is shared and the " +
+        "page uses plain HTTP, so send nothing secret. A contact is optional, and a public handle will do. No reply " +
+        "comes through this page."),
       el("label", { for: "note" }, "Your message"), note, noteSize,
       el("label", { for: "contact" }, "Contact, if you want (email, handle, phone or link)"), contact, contactSize,
       enter, says);
@@ -297,7 +299,10 @@ window.Badge = function (page) {
     lock(true);
     talk.waiting = true;
     talk.says.textContent = "Sending.";
-    call(MESSAGE, sent, teller(talk.says), function (reply) {
+    const tell = teller(talk.says);
+    call(MESSAGE, sent, function (text, more) {
+      tell(more ? text + MAYBE : text, more); // a button comes after the last try
+    }, function (reply) {
       lock(false);
       talk.waiting = false;
       if (reply.ok) {
