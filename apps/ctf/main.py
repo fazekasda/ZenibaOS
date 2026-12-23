@@ -58,7 +58,7 @@ HOME, SETTINGS, SCORES, JOIN, ASK, STOPPED, LOST = range(7)
 TITLES = ("CTF", "SETTINGS", "SCORES", "JOIN", "", "STOP CTF", "CTF CONTROLS")
 QUESTIONS = {"stop": "STOP CTF?", "start": "START THE HOTSPOT?", "end": "END SESSION?", "reset": "RESET SEASON?"}
 
-NO_ANSWER = "The worker does not answer. It is asked again. If this stays: B STOP, or HOME and Processes."
+NO_ANSWER = "The worker does not answer. It is asked again. If this stays: B STOP, or WK in Processes."
 BUSY = "The worker is busy. It is asked again."
 DENIED = "The firmware does not know Controls yet. It is asked again."
 BUSY_LONG = "The worker is still busy. Nothing was changed. Try again later."
@@ -66,7 +66,8 @@ LATE = "No answer in time. It may still be done. This is the state now."
 HELD = "HOME came before the answer. This is the state now."
 SHORT = "Memory ran out. Look at the state before you go on."
 START_AGAIN = "Press HOME. In the launcher, press B on CTF Controls, then A."
-BY_HAND = "Not verified. Press HOME and end CTF Controls in Processes, or switch the badge off."
+# Processes opens with this app selected (FG). The worker is the other row.
+BY_HAND = "Not verified. Press HOME. In Processes, select WK and press B. Or switch the badge off."
 SWITCH_OFF = "Not verified, and the worker has ended. Switch the badge off to be sure."
 USB = "Changed over USB only, in settings.json."
 CHANGES = "The settings have changes. Save or undo them first."
@@ -251,6 +252,7 @@ class App:
         self.gone = False  # the worker's service is gone after it
         self.late = False  # it should be
         self.died = False  # the worker was there before
+        self.unsure = False  # a stop was cut off before its result was clean
         # The screen.
         self.screen = HOME
         self.sel = self.top = 0
@@ -351,7 +353,7 @@ class App:
         elif err:
             self.due = after(POLL_MS)
             self.rev = None  # load it again
-            if err != "state":
+            if err != "state" and not (self.screen == JOIN and self.data):  # the code stays
                 self.say(DENIED if err == "denied" else BUSY)
         else:
             self.due = after(POLL_MS)
@@ -362,7 +364,9 @@ class App:
             else:
                 if verb == "board":
                     v["at"] = self.sel
-                self.seen = self.seen and self.screen != HOME  # its rows can move
+                # The rows of the first screen can move, and a question has
+                # said nothing before its data is drawn.
+                self.seen = self.seen and self.screen != HOME and self.data is not None
                 self.data = v
                 self.fresh = True
 
@@ -370,6 +374,8 @@ class App:
         """The answer to hello."""
         old, self.info = self.info, v
         state = v["state"]
+        if state == "off":
+            self.unsure = False  # a new worker: none goes back to off
         if state not in ("off", "on", "invalid"):
             self.due = after(2 * TICK_MS)  # it passes in a moment
         if old is not None and old["state"] != state and self.kind != "stop":
@@ -426,6 +432,7 @@ class App:
 
     def stop(self):
         self.ended = None
+        self.unsure = False
         self.gone = self.late = False
         self.show(STOPPED)
         self.do("stop")
@@ -470,6 +477,8 @@ class App:
         """After a hold, lost events or a lack of memory: no question and no
         request goes on, and nothing that was shown is kept."""
         text = SHORT if self.stale else HELD if self.doing else ""
+        if self.screen == STOPPED and not self.clean():
+            self.unsure = True
         self.drop()
         self.token = self.info = None
         self.show(HOME)
@@ -751,9 +760,12 @@ class App:
         if s == STOPPED:
             self.draw_stopped()
         elif s == LOST:
-            lines(16, "The CTF worker has stopped. There is no game." if self.died else
+            lines(16, "The CTF worker has ended. The stop was not verified." if self.unsure else
+                  "The CTF worker has stopped. There is no game." if self.died else
                   "The CTF worker is not running. There is no game.", TEXT)
             lines(40, "To start it: " + START_AGAIN)
+            if self.unsure:
+                band(BY_HAND, False)
             keys(("A", "LOOK AGAIN"))
         elif s == ASK:
             self.draw_question()

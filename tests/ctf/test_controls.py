@@ -661,6 +661,23 @@ def case_hotspot():
     tap(sh, A)
     check(has("W" * 26), "a long name fits (%s)" % text())
     tap(sh, C)
+    # The name and channel come late, and an UP before they are drawn.
+    F.LATE.append("get")
+    go(sh, "Start game")
+    tap(sh, A)
+    run(sh, 300)
+    check(has("Asking the CTF worker."), "the question waits for them (%s)" % text())
+    ready, board.ready = board.ready, lambda: False
+    board_reply(F, *F.KEPT.pop())
+    run(sh, 20)
+    check(app().data is not None and has("Asking the CTF worker."), "they are there and not on the display")
+    press(sh, UP)
+    run(sh, 20)
+    board.ready = ready
+    run(sh, 200)
+    check(asked("start") == 0 and has("Channel 5"), "an UP before they are shown starts nothing (%s)" % text())
+    F.LATE[:] = []
+    tap(sh, C)
     F.S["ssid"] = "A;b,c:\"d\\e"
     check(not secrets(), "no key so far")
     codes = []
@@ -697,6 +714,12 @@ def case_hotspot():
     go(sh, "Join screen")
     tap(sh, A)
     check(has("1 OF 2") and secrets(), "the join screen again")
+    F.ERR["hello"] = ["busy"]
+    kept = []
+    for _ in range(15):
+        run(sh, 100)
+        kept.append(has("1 OF 2"))
+    check(F.ERR["hello"] == [] and all(kept), "a busy hello leaves the code (%s)" % text())
     tap(sh, B)
     check(has("STOP CTF?") and not secrets(), "Stop drops the key (%s)" % text())
     tap(sh, A)
@@ -754,7 +777,7 @@ def case_stop():
     for name, change, words in (
             ("radio", {"stopped": {"sessions": True, "listeners": True, "radio": False, "why": "the access point is still up now, for sure"}},
              ("NOT VERIFIED", "the access point is still", "Switch the badge off")),
-            ("exit", {"exit": False}, ("STILL RUNS", "Processes, or switch the badge off"))):
+            ("exit", {"exit": False}, ("STILL RUNS", "In Processes, select WK and press B. Or switch the badge off."))):
         sh = hotspot(**change)
         tap(sh, B, A)
         run(sh, 3200)
@@ -773,7 +796,7 @@ def case_stop():
     check(has("Stopping.", "..."), "it waits (%s)" % text())
     shot("stopping")
     run(sh, 5200)
-    check(has("NOT VERIFIED", "Processes, or switch the badge off", "TRY AGAIN") and not has("To play again"), "no answer (%s)" % text())
+    check(has("NOT VERIFIED", "In Processes, select WK and press B. Or switch the badge off.", "TRY AGAIN") and not has("To play again"), "no answer (%s)" % text())
     shot("unverified")
     tap(sh, C)
     run(sh, 1000)
@@ -783,6 +806,17 @@ def case_stop():
     tap(sh, B, A)
     run(sh, 1000)
     check(asked("stop") == 4 and has("To play again"), "busy is repeated (%s)" % text())
+    done()
+    sh = hotspot()
+    worker().MUTE.append("stop")
+    tap(sh, B, A)
+    run(sh, 5200)
+    controls = z.occupant(FG)
+    press(sh, HOME)
+    run(sh, 50)
+    check(select(sh, "Processes"), "Processes is listed")
+    tap(sh, A, DOWN, B)
+    check(z.occupant(WK) == 0 and z.occupant(FG) == controls, "the advice, followed to the letter, ends the worker (%s)" % text())
     done()
     sh = hotspot()
     F = worker()
@@ -1008,6 +1042,28 @@ def case_home():
     press(sh, A)
     run(sh, 300)
     check(has("HOME came before the answer.", "GAME ON"), "a stop that HOME cut off is not taken for done (%s)" % text())
+    F.S["die"] = True
+    run(sh, 1500)
+    advice = "The stop was not verified.", "In Processes, select WK and press B. Or switch the badge off."
+    check(has(*advice), "the worker ends after the resume (%s)" % text())
+    shot("cut-off")
+    again(sh)
+    check(has("NO GAME"), "a new worker (%s)" % text())
+    z.stop(WK, z.occupant(WK))
+    run(sh, 1200)
+    check(has("There is no game.") and not has("not verified"), "whose end is not about that stop (%s)" % text())
+    done()
+    sh = hotspot()
+    F = worker()
+    F.LATE.append("stop")
+    tap(sh, B, A)
+    press(sh, HOME)
+    F.S["die"] = True
+    run(sh, 100)
+    check(z.occupant(WK) == 0 and select(sh, "CTF Controls"), "the worker ends during the hold")
+    press(sh, A)
+    run(sh, 300)
+    check(has(*advice) and not has("There is no game."), "the resumed app says so (%s)" % text())
     done()
 
 

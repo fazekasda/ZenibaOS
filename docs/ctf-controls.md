@@ -16,7 +16,7 @@ In the launcher, B on **CTF Controls** starts the worker and A opens Controls. N
 | Scores | Rank, name and points, five a page. The board exists only during a game. |
 | Join screen | A goes through three pages: the Wi-Fi code, the code of the page, and both as text with the key |
 
-**Stop CTF.** B on every screen of a running game, then A. It also works while a start is under way. The result lists sessions, web page, hotspot and worker, each as ended or not verified. If something is not verified, the screen says to end CTF Controls in Processes or to switch the badge off. To play again, press HOME, then B and A on CTF Controls in the launcher.
+**Stop CTF.** B on every screen of a running game, then A. It also works while a start is under way. The result lists sessions, web page, hotspot and worker, each as ended or not verified. If something is not verified, the screen says to press HOME, open Processes, select the row `WK` and press B, or to switch the badge off. `WK` is the worker. The row `FG` has the same name and is only this app: ending it leaves the worker and the hotspot running. If HOME cuts a stop off and the worker is gone afterwards, Controls says that the stop was not verified and gives the same advice. To play again, press HOME, then B and A on CTF Controls in the launcher.
 
 **Questions.** The button that opens a question never answers it.
 
