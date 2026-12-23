@@ -332,6 +332,8 @@
           netconfig-tests = netconfig.hostTests;
           tufty2350-s06-netconfig = netconfig.check;
           launcher-host-tests = launcher.hostTests;
+          # Task GH01. The launcher icons: format, converter, art and loader.
+          launcher-icon-tests = launcher.iconTests;
           tufty2350-u01-launcher = launcher.check;
           procman-host-tests = procman.hostTests;
           tufty2350-u02-procman = procman.check;
@@ -388,6 +390,12 @@
             inherit pkgs;
             inherit (launcher) port;
             inherit (ctf) noBuffer;
+          };
+          # Task CTF08. CTF Controls by button presses, with the real worker and
+          # with a fake one for the hotspot, with planted defects.
+          ctf-controls-tests = import ./tests/ctf/controls.nix {
+            inherit pkgs;
+            inherit (launcher) port;
           };
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;

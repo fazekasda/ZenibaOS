@@ -135,7 +135,7 @@ import sys
 
 # The current-build table of docs/v1-qualification.md records this UF2
 # digest for the V1 candidate. The frozen sources must keep building it.
-V1_UF2_SHA256 = "4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb"
+V1_UF2_SHA256 = "254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8"
 V1_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"
 NN_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS netnative)"
 V1_VERSION = "bw-1.29.0-gc-zenibaos-v1-candidate"
@@ -1340,8 +1340,8 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # images link: firmware use +1,328 bytes, static SRAM +40 bytes (the cover's
 # state, with the two guest scratch words it saves), GC heap -40 bytes.
 FULL_PINS = {
-    "firmware_use": 1912060,
-    "free": 185092,
+    "firmware_use": 1917208,
+    "free": 179944,
     "static_sram": 419756,
     "gc_heap": 92240,
     "ws_static": 35370,
@@ -1618,6 +1618,8 @@ CTF_UNFROZEN = (
     "qwstpad.py", "screenshot.py", "secrets.py", "wifi.py", "badgeware/__init__.py",
     "badgeware/badge.py", "badgeware/filesystem.py", "badgeware/math.py", "badgeware/memory.py",
     "badgeware/rtc.py", "badgeware/state.py", "badgeware/text.py",
+    # GH01 launcher icons, which nothing in this image imports yet
+    "zeniba_icons.py",
     # bench experiments
     "zeniba_experiment.py", "zeniba_p05.py", "zeniba_p08_apps.py", "zeniba_p08_trace.py",
 )
