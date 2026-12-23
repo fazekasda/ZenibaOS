@@ -1231,10 +1231,10 @@ CMAKE
         ];
       }
       ''
-        bash ${./test/stack_guard}/run.sh ${./stack}/zeniba_stack_guard.c work > log || { cat log; exit 1; }
-        cat log
+        bash ${./test/stack_guard}/run.sh ${./stack}/zeniba_stack_guard.c work > test-log || { cat test-log; exit 1; }
+        cat test-log
         mkdir "$out"
-        cp log "$out/"
+        cp test-log "$out/"
       '';
 
   # CTF11: the HTTP subset image against the N45 image and the V1 candidate.
