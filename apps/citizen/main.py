@@ -365,6 +365,8 @@ class App:
         try:
             self.draw()
             self.dirty = b.present() != 0
+            if self.screen == VIEW:
+                self.view.seen = not self.dirty
         except OSError:  # the panel did not finish the frame before this one
             self.dirty = True
         except Exception as e:  # noqa: BLE001

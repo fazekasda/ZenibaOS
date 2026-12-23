@@ -75,11 +75,11 @@ The PIN screen tells of a wrong PIN, of the minutes left after five wrong ones a
 
 The list has six messages on a page, the newest first: number, `NEW` if unread, and whether there is a note, a contact or both. An open message shows the contact and then the note, split at its line feeds and wrapped. Every character outside 0x20 to 0x7E shows as `?`. A contact is text only. Citizen opens nothing and makes no code of it. A message is marked read when it is shown.
 
-Deleting takes two different buttons, B and then UP, so one press never deletes. After a deletion the next older message is selected, or the next newer one. A message that arrives does not move the selection.
+Deleting takes two different buttons, B and then UP, so one press never deletes. UP counts only once the question is on the panel. After a deletion the next older message is selected, or the next newer one. A message that arrives does not move the selection.
 
 ### Hiding
 
-C (except on the PIN screen), HOME, an app switch, sleep, USB disk mode and 60 seconds without a press leave the inbox. Citizen puts a blank frame on the panel first, then drops the text and locks the mailbox. When the mailbox has locked itself and answers `EACCES`, the PIN screen shows again and not an error.
+C (except on the PIN screen), HOME, an app switch, sleep, USB disk mode and 60 seconds without a press leave the inbox. For C and the 60 seconds, Citizen puts a blank frame on the panel first, then drops the text and locks the mailbox. For the others the shell draws over the message, and Citizen puts up the blank frame when it comes back. When the mailbox has locked itself and answers `EACCES`, the PIN screen shows again and not an error.
 
 `unlock()`, `mark()` and `delete()` write to flash on core 0, whose [stack is short](ctf-flash.md#the-store-and-the-mailbox). `main.py` makes them from its timer callback, after the screen is drawn and only while no event waits. HOME or C that came first therefore drop the call.
 

@@ -77,6 +77,7 @@ class View:
         self.left = False  # the wearer has gone back to the Games menu
         self.fresh = False  # there is something new to draw
         self.screen = LOCK
+        self.seen = False
         self.wipe()
 
     def wipe(self):
@@ -104,8 +105,8 @@ class View:
 
     def blank(self):
         """A frame with nothing on it, before anything is dropped."""
-        b.fill(0, 0, b.WIDTH, b.HEIGHT, DARK)
         try:
+            b.fill(0, 0, b.WIDTH, b.HEIGHT, DARK)
             b.present()
         except OSError:  # main.py draws the next screen soon
             pass
@@ -120,6 +121,7 @@ class View:
     def show(self, screen):
         self.screen = screen
         self.raw = screen == LOCK
+        self.seen = False  # main.py sets it once the panel has the frame
         self.fresh = True
 
     def say(self, title, lines, a, a_text, b_=NONE, b_text=""):
@@ -313,8 +315,9 @@ class View:
                 self.top = max(0, min(top, len(self.lines) - LINES))
                 self.fresh = True
         elif s == SURE:
-            # Not B, which opened this: one press never deletes.
-            if mask == UP:
+            # Not B, which opened this: one press never deletes. And not
+            # before the question is on the panel.
+            if mask == UP and self.seen:
                 self.remove()
             elif mask == A:
                 if self.back == NOTE:
