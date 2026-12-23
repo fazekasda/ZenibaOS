@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "season": "tufty-demo",
+  "mode": "hotspot",
+  "site": "https://game.example/",
+  "ssid": "Tufty-Demo",
+  "channel": 9,
+  "maxPlayers": 1,
+  "inbox": {"acceptMessages": false, "capacity": 1},
+  "challenges": [
+    {"id":"lease","points":10},
+    {"id":"cache","points":15},
+    {"id":"route","points":20}
+  ]
+}

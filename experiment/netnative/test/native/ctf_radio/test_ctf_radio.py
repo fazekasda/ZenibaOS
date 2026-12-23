@@ -553,8 +553,8 @@ GENERAL = ("leave", "firmware download", "cur_etheraddr?", "country", "antenna",
            "bcn_li_bcn", "bcn_li_dtim", "assoc_listen", "pm", "gmode", "band")
 ACCESS_POINT = ("bss?", "down", "nmode", "up", "bsscfg:ssid", "channel", "bsscfg:wsec", "ap mfp", "bsscfg:wpa_auth",
                 "ap key", "dtim", "bsscfg:wsec?", "bsscfg:wpa_auth?", "bsscfg:ssid?", "channel?",
-                "bsscfg:maxassoc", "bsscfg:maxassoc?", "ap gmode", "protection", "rates", "2g_mrate", "beacon",
-                "qtxpower", "gmode?", "protection?", "beacon?", "rates?", "nmode?", "2g_mrate?", "qtxpower?",
+                "bsscfg:maxassoc", "bsscfg:maxassoc?", "ap gmode", "protection", "2g_mrate", "beacon",
+                "qtxpower", "rates", "gmode?", "protection?", "beacon?", "rates?", "nmode?", "2g_mrate?", "qtxpower?",
                 "chanspec?", "bss")
 START = GENERAL + ACCESS_POINT + ("bsscfg:maxassoc?",)
 
@@ -675,6 +675,11 @@ def setting_not_kept(what, value):
     check(c.chip()[AP_UPS] == 0 and info()["cause"] == DRIVER, "%s is %d: nothing on the air" % (what, value))
     check("did not keep" in c.printed() and KEY.decode() not in c.printed(), "%s: the console names it" % what)
     verified_down("not kept: %s" % what)
+    if what == "rates":
+        check("rate count 6" in c.printed() and "rate[0] = 140" in c.printed(), "the console shows the rates read back")
+        c.lie(what, 152)
+        core1(app.radio.hotspot, NAME, key=KEY, channel=9)
+        until(is_up, "the next start works after the rate readback matches")
 
 
 @scenario()
