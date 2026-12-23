@@ -29,6 +29,9 @@ class Store:
         self.mail.append((note, contact))
         return len(self.mail)
 
+    def result(self, n):
+        return True
+
 
 class Request:
     def __init__(self, body=b"", method="POST", path="/send", host="192.168.4.1",
@@ -61,6 +64,9 @@ class Request:
 
 
 w.store, w.server = Store(), object()
+up = {"mode": 2, "phase": 2}
+znet.MODE_HOTSPOT, znet.PHASE_UP = 2, 2
+znet.info = lambda: dict(up)
 
 
 def send(req, steps=600):
@@ -85,6 +91,47 @@ assert send(Request(method="GET", path="/private")).status == 404
 slow = send(Request(b"[", stall=True), steps=6000)
 assert slow.closed and not w.requests
 assert len(w.store.mail) == 1
+
+
+def raises(error):
+    def fail(*args):
+        raise error
+    return fail
+
+
+# A busy store is not the visitor's fault; its refusal of the text is.
+kept = w.store.mail_append
+for error, status in ((OSError(16), 503), (OSError(), 503), (OSError(22), 400)):
+    w.store.mail_append = raises(error)
+    assert send(Request(b'["a",""]')).status == status
+w.store.mail_append = kept
+
+# No memory ends neither a request nor the worker: the next tick goes on.
+w.enabled, w.job = True, 0
+kept, w.json = w.json, types.SimpleNamespace(loads=raises(MemoryError()))
+req = Request(b'["later",""]')
+pending.append(types.SimpleNamespace(kind=znet.REQUEST, source=w.server, value=req))
+for _ in range(3):
+    w.tick(None, 0)
+w.json = kept
+w.tick(None, 0)
+assert w.store.mail[-1] == ("later", "")
+for name in ("events", "info"):
+    kept = getattr(znet, name)
+    setattr(znet, name, raises(MemoryError()))
+    w.tick(None, 0)
+    setattr(znet, name, kept)
+w.job, w.server, w.watch = 0, None, None
+w.store.mail_limit = raises(MemoryError())
+w.tick(None, 0)
+
+# The screen says when the hotspot has dropped.
+w.server, w.state = object(), "Hotspot active"
+w.tick(None, 0)
+assert w.state == "Hotspot active"
+up["mode"] = 0
+w.tick(None, 0)
+assert w.state == "Hotspot down. A to stop" and len(w.state) <= 25
 
 # The store is imported only once the firmware has handed it over.
 w.store = None

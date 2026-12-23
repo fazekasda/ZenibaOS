@@ -11,6 +11,7 @@ PAGE = b"""<!doctype html><meta name=viewport content="width=device-width,initia
 <h2>Leave a message</h2><form><textarea placeholder="Note (280 bytes)" maxlength=280 required></textarea><input placeholder="Contact (optional)" maxlength=120><button>Send</button></form><p></p>
 <script>let f=document.forms[0],p=document.querySelector('p');f.onsubmit=async e=>{e.preventDefault();f[2].disabled=true;try{let r=await fetch('/send',{method:'POST',body:JSON.stringify([f[0].value,f[1].value])});p.textContent=await r.text();if(r.ok)f.reset()}catch{p.textContent='Connection lost'}f[2].disabled=false}</script>"""
 BODY_MAX = 1024
+BAD_TEXT = b"Text too long or not allowed"
 START_TICKS = 150  # of 200 ms: a hotspot can take 30 seconds to come up
 state = "Waiting for inbox"
 key = ""
@@ -56,8 +57,13 @@ def receive(req, body):
             sub = "".join("%02x" % n for n in os.urandom(8))
             job = store.mail_append(data[0], data[1], sub)
             sender = req
-        except (ValueError, OSError):
-            req.reply(400, b"Check text and byte limits")
+        except ValueError:
+            req.reply(400, BAD_TEXT)
+        except OSError as e:
+            if e.args and e.args[0] == 22:  # EINVAL: the store's limits, in bytes
+                req.reply(400, BAD_TEXT)
+            else:
+                req.reply(503, b"Inbox busy, try again")
 
 
 def serve():
@@ -89,7 +95,24 @@ def serve():
         requests.remove(item)
 
 
+def look():
+    global state
+    try:
+        info = znet.info()
+    except OSError:
+        return  # ask again
+    if info["mode"] != znet.MODE_HOTSPOT or info["phase"] != znet.PHASE_UP:
+        state = "Hotspot down. A to stop"
+
+
 def tick(ctx, handle):
+    try:
+        step()
+    except MemoryError:
+        pass  # the next tick goes on
+
+
+def step():
     global store, job, radio, watch, server, key, state, tries, sender, count, last
     if store is None:
         # Only after EV_STORE: an earlier import would search the public
@@ -123,6 +146,7 @@ def tick(ctx, handle):
                 pass
             sender = None
     if server:
+        look()
         serve()
         return
     if tries >= START_TICKS:
