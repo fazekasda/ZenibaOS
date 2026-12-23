@@ -26,17 +26,18 @@ class Fake:
     """Answers by a part of the command line."""
 
     def __init__(self, **answers):
-        self.calls, self.fail = [], []
+        self.calls, self.fail, self.stderr, self.envs = [], [], "no", []
         self.answers = {"device status": DEVICES, "route show default": '[{"dev": "wlan9"}]',
                         "GENERAL.AUTOCONNECT": "yes\n", "radio wifi": "enabled\n"}
         self.answers.update(answers)
 
-    def __call__(self, argv, input=None, **kw):
+    def __call__(self, argv, input=None, env=None, **kw):
+        self.envs.append(env)
         line = " ".join(argv)
         self.calls.append((line, input))
         code = 4 if any(f in line for f in self.fail) else 0
         out = next((v for k, v in self.answers.items() if k in line), "")
-        return subprocess.CompletedProcess(argv, code, out, "no" if code else "")
+        return subprocess.CompletedProcess(argv, code, out, self.stderr if code else "")
 
 
 class ParseTest(unittest.TestCase):
@@ -81,6 +82,9 @@ class LaptopTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(self.state).st_mode), 0o600)
         with open(self.state) as f:
             self.assertEqual(json.load(f)["uuid"], "0000-1111")
+        self.assertEqual(os.listdir(self.tmp.name), ["state.json"])
+        with self.assertRaises(ctflaptop.LaptopError):
+            laptop.record()  # an earlier state is never written over
         fake.calls.clear()
         self.assertEqual(laptop.restore(), [])
         lines = [c[0] for c in fake.calls]
@@ -101,11 +105,48 @@ class LaptopTest(unittest.TestCase):
 
     def test_the_key_is_only_on_stdin(self):
         fake = Fake()
-        self.assertTrue(self.laptop(fake).join("ParcelDesk-7", "secretkey234"))
+        self.assertEqual(self.laptop(fake).join("ParcelDesk-7", "secretkey234"), "ok")
         self.assertFalse([line for line, _ in fake.calls if "secretkey234" in line])
         self.assertEqual([i for _, i in fake.calls if i], ["802-11-wireless-security.psk:secretkey234\n"])
+        self.assertEqual({e["LC_ALL"] for e in fake.envs}, {"C"})
+
+    def test_a_refused_key_is_told_from_other_failures(self):
+        fake = Fake()
         fake.fail = ["connection up id"]
-        self.assertFalse(self.laptop(fake).join("ParcelDesk-7", "secretkey234"))
+        fake.stderr = "Error: Connection activation failed: Secrets were required, but not provided.\n"
+        self.assertEqual(self.laptop(fake).join("ParcelDesk-7", "wrongkey"), "auth")
+        fake.stderr = "Error: Timeout expired (40 seconds)\n"
+        self.assertEqual(self.laptop(fake).join("ParcelDesk-7", "wrongkey"), "Error: Timeout expired (40 seconds)")
+
+    def test_leaving_keeps_the_adapter_idle(self):
+        fake = Fake()
+        self.laptop(fake).leave()
+        self.assertEqual([c[0] for c in fake.calls][-1], "nmcli device disconnect wlan9")
+
+    def test_a_route_that_covers_the_badge_is_refused(self):
+        for route in ('{"dst": "192.168.0.0/16", "dev": "tun0"}', '{"dst": "128.0.0.0/1", "dev": "tun0"}',
+                      '{"dst": "192.168.4.1", "dev": "eth0", "table": "52"}',
+                      '{"dst": "192.168.0.0/16", "type": "blackhole"}'):
+            with self.assertRaises(ctflaptop.LaptopError, msg=route):
+                self.laptop(Fake(**{"show table all": "[%s]" % route})).inspect()
+        fine = [{"dst": "default", "dev": "eth0"}, {"dst": "192.168.4.0/24", "dev": "wlan9"},
+                {"dst": "10.0.0.0/8", "dev": "tun0"}, {"dst": "192.168.4.255", "dev": "wlan9"}]
+        self.assertEqual(ctflaptop.covering_routes(json.dumps(fine), "wlan9"), [])
+
+    def test_policy_routing_is_seen(self):
+        here = '[{"dst": "192.168.4.1", "dev": "wlan9"}]'
+        self.assertIsNone(self.laptop(Fake(**{"route get": here})).badge_route_problem("192.168.4.16"))
+        for got in ('[{"dst": "192.168.4.1", "dev": "tun0"}]',
+                    '[{"dst": "192.168.4.1", "dev": "wlan9", "gateway": "192.168.4.9"}]', "[]"):
+            why = self.laptop(Fake(**{"route get": got})).badge_route_problem("192.168.4.16")
+            self.assertIn("another way", why, got)
+        fake = Fake(**{"route get 192.168.4.1 from": '[{"dev": "tun0"}]', "route get": here})
+        self.assertIn("another way", self.laptop(fake).badge_route_problem("192.168.4.16"))
+
+    def test_a_live_monitor_adapter_is_refused(self):
+        live = DEVICES.replace("wlan8:wifi:disconnected::", "wlan8:wifi:connected:2222:other")
+        with self.assertRaises(ctflaptop.LaptopError):
+            self.laptop(Fake(**{"device status": live}), monitor="wlan8").inspect()
 
     def test_scan(self):
         fake = Fake()

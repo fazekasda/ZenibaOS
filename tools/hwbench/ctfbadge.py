@@ -212,7 +212,10 @@ HOME, JOIN, ASK, STOPPED = 0, 3, 4, 5
 CONTROLS = "CTF Controls"
 PROCESSES, SLEEP, DISK = "Processes", "Sleep", "USB disk mode"
 BOOT_LINE = r"ZenibaOS"
-COVER_LINE = r"core 0 left the access point alone"
+# The boot line after the guard of docs/ctf-radio.md has cut the radio.
+COVER_LINE = r"core 0 stopped or a core faulted with the access point up"
+# Nothing answers at this address: a hard fault (as /fault of the H02 worker).
+FAULT = "import machine; machine.mem32[0x30000000]\r"
 
 
 class BadgeError(Exception):
@@ -262,6 +265,30 @@ class Console:
             self.link.expect(BOOT_LINE, 40, since)
         except repl.ReplTimeout:
             pass  # the line can be lost; the scans that follow do not need it
+
+    def restarted(self, since, timeout=60):
+        """True once the serial port has gone away and come back."""
+        deadline = time.monotonic() + timeout
+        while True:
+            events = [r["s"] for r in self.link._records(since) if r["d"] == "ev"]
+            if "close" in events and "open" in events[events.index("close"):]:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+
+    def fault(self):
+        """At the prompt, after interrupt(): reads where nothing is."""
+        self.link.write(FAULT.encode())
+
+    def prompt_back(self, since):
+        """The console's answer if the line returned, else None. A late
+        prompt of the Ctrl-C comes before the echo of the line."""
+        text = self.link.stream_since(since).rstrip()
+        at = text.find("mem32[")
+        if at >= 0 and "\n" in text[at:] and text.endswith(">>>"):
+            return " ".join(text.splitlines()[-3:-1])[-160:]
+        return None
 
     def restart(self):
         """A hard reset into the badge's own main.py."""
@@ -365,8 +392,11 @@ class Pad(Console):
             if s["ctl"]["rows"][s["ctl"]["sel"]] == "start":
                 break
             s = self.send("d")
+        self.controls("Start game selected", lambda c: c["screen"] == HOME and c["seen"]
+                      and c["rows"][c["sel"]:c["sel"] + 1] == ["start"])
         self.send("a")
-        self.controls("the start question", lambda c: c["screen"] == ASK and c["data"] and c["seen"])
+        self.controls("the start question", lambda c: c["screen"] == ASK and c["kind"] == "start" and c["data"]
+                      and c["seen"])
         self.send("u")
         self.controls("the join screen", lambda c: c["screen"] == JOIN and c["data"] and not c["doing"], 40)
 
@@ -429,7 +459,10 @@ class Pad(Console):
         return at
 
     def wake(self):
+        if self.send("s")["mode"] != "sleep":
+            raise BadgeError("the badge was not asleep any more")
         self.send("c")
+        self.until("the wake", lambda s: s["mode"] != "sleep")
 
     def disk(self):
         self.select(DISK)
@@ -506,7 +539,11 @@ class Hands(Console):
         return self.say("On the badge: HOME, select Sleep, press A.")
 
     def wake(self):
+        if not self.ask("   Is the screen still dark? y or n: ").strip().lower().startswith("y"):
+            raise BadgeError("the badge was not asleep any more")
         self.say("On the badge: press C to wake it.")
+        if not self.ask("   Is the launcher back? y or n: ").strip().lower().startswith("y"):
+            raise BadgeError("the badge did not come back from Sleep")
 
     def disk(self):
         return self.say("On the badge: HOME, select USB disk mode, press A.")
@@ -546,7 +583,11 @@ except OSError:
 
 # Every file of both volumes. The public one is mounted at /system.
 LISTING = """
-import os, json, hashlib, binascii
+import os, json, hashlib, binascii, vfs
+mounted = [p for _, p in vfs.mount()]
+for v in ('/', '/system'):
+    if v not in mounted:
+        raise OSError('the volume %s is not mounted' % v)
 def walk(d):
     for e in os.ilistdir(d):
         p = d.rstrip('/') + '/' + e[0]
@@ -562,7 +603,6 @@ def walk(d):
                         break
                     h.update(b)
             print('BKF ' + json.dumps([p, binascii.hexlify(h.digest()).decode()]))
-os.statvfs('/system')
 walk('/')
 walk('/system')
 print('BKF-END')
@@ -612,11 +652,26 @@ def local_path(folder, path):
     return os.path.join(folder, volume, *(parts[1:] if volume == "public" else parts))
 
 
+def volumes(paths):
+    """(public, private) of some paths on the badge."""
+    public = [p for p in paths if p.startswith("/system/")]
+    return public, [p for p in paths if not p.startswith("/system/")]
+
+
+def volume_totals(folder, listing):
+    """{"public": (files, bytes), "private": ...} of a backup."""
+    return {name: (len(paths), sum(os.path.getsize(local_path(folder, p)) for p in paths))
+            for name, paths in zip(("public", "private"), volumes(listing))}
+
+
 def backup(run, folder, serial, version):
     """Copies every file of both volumes and reads each copy back against the
     digest the badge computed. run(code) runs on the badge and returns its
     output. The manifest is written last."""
     listing = parse_listing(run(LISTING))
+    public, private = volumes(listing)
+    if not public or not private:
+        raise BadgeError("nothing to copy from the %s volume" % ("public" if not public else "private"))
     os.makedirs(folder, mode=0o700)
     for path, digest in sorted(listing.items()):
         data = parse_file(run(READ % path))
@@ -656,7 +711,7 @@ def verify_backup(folder, serial, listing):
                     return "the backup copy of %s is damaged" % path
         except OSError:
             return "the backup copy of %s is missing" % path
-    if not any(p.startswith("/system/") for p in files) or all(p.startswith("/system/") for p in files):
+    if not all(volumes(files)):
         return "the backup does not cover both volumes"
     changed = sorted(p for p in set(listing) | set(files) if listing.get(p) != files.get(p))
     if changed:

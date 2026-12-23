@@ -9,6 +9,7 @@ it back after a killed run. The Wi-Fi key goes to nmcli on its standard
 input. It is never in an argument list and NetworkManager does not store it.
 """
 
+import ipaddress
 import json
 import os
 import shutil
@@ -63,6 +64,20 @@ def parse_devices(text):
 def parse_default_routes(text):
     """The interfaces of `ip -j route show default`."""
     return [r["dev"] for r in json.loads(text or "[]") if "dev" in r]
+
+
+def covering_routes(text, iface):
+    """The routes of `ip -4 -j route show table all` that cover the badge's
+    address and do not go out of iface. A default route does not count."""
+    badge = ipaddress.ip_address(BADGE_IP)
+    out = []
+    for r in json.loads(text or "[]"):
+        if r.get("dst") in (None, "default"):
+            continue
+        net = ipaddress.ip_network(r["dst"], strict=False)
+        if net.prefixlen and badge in net and r.get("dev") != iface:
+            out.append("%s dev %s table %s" % (r["dst"], r.get("dev"), r.get("table", "main")))
+    return out
 
 
 def parse_connection(text):
@@ -120,7 +135,9 @@ class Laptop:
         if root:
             argv = ["sudo", "-n", self.tools.get(argv[0], argv[0])] + argv[1:]
         try:
-            p = self._run(argv, capture_output=True, text=True, input=input, timeout=timeout)
+            # The messages of nmcli are read, so they must not be translated.
+            p = self._run(argv, capture_output=True, text=True, input=input, timeout=timeout,
+                          env=dict(os.environ, LC_ALL="C"))
         except (OSError, subprocess.TimeoutExpired) as e:
             raise LaptopError("%s: %s" % (argv[0], type(e).__name__)) from None
         if check and p.returncode != 0:
@@ -145,9 +162,31 @@ class Laptop:
         near = self.run(["ip", "-4", "route", "show", "192.168.4.0/24"]).stdout.strip()
         if near:
             raise LaptopError("the laptop already has a network at 192.168.4.0/24, the badge's addresses")
+        if self.monitor and devices[self.monitor]["uuid"]:
+            raise LaptopError("the monitor adapter has a live connection")
+        others = self.other_routes()
+        if others:
+            raise LaptopError("another route covers the badge's address: %s" % ", ".join(others))
         lost = devices[self.iface]["connection"]
         return {"main": self.iface in default, "connected": bool(lost), "connection": lost,
                 "other_default": [d for d in default if d != self.iface]}
+
+    def other_routes(self):
+        return covering_routes(self.run(["ip", "-4", "-j", "route", "show", "table", "all"]).stdout, self.iface)
+
+    def badge_route_problem(self, address):
+        """Why traffic to the badge might not stay on this adapter, or None.
+        `ip route get` also follows policy routing."""
+        others = self.other_routes()
+        if others:
+            return "other routes cover it: %s" % ", ".join(others)
+        for argv in (["ip", "-j", "route", "get", BADGE_IP],
+                     ["ip", "-j", "route", "get", BADGE_IP, "from", address]):
+            got = json.loads(self.run(argv).stdout or "[]")
+            if len(got) != 1 or got[0].get("dev") != self.iface or got[0].get("gateway"):
+                return "the kernel would send it another way (%s)" % (
+                    got[0].get("dev") if got else "no route")
+        return None
 
     # -- record and restore ------------------------------------------------
 
@@ -157,9 +196,21 @@ class Laptop:
         auto = self.run(["nmcli", "-g", "GENERAL.AUTOCONNECT", "device", "show", self.iface]).stdout.strip()
         state = {"iface": self.iface, "uuid": devices[self.iface]["uuid"], "autoconnect": auto != "no",
                  "radio": self.run(["nmcli", "radio", "wifi"]).stdout.strip(), "monitor": self.monitor}
-        fd = os.open(self.state_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        if os.path.exists(self.state_path):
+            raise LaptopError("an earlier run's state file is there: ctfbench.py restore")
+        # Whole or not at all, also across a power cut.
+        part = "%s.part" % self.state_path
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(state, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, self.state_path)
+        folder = os.open(os.path.dirname(os.path.abspath(self.state_path)), os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
         return state
 
     def prepare(self):
@@ -167,6 +218,12 @@ class Laptop:
         self.record()
         if self.devices()[self.iface]["uuid"]:
             self.run(["nmcli", "device", "disconnect", self.iface])
+        else:
+            self.disconnect()  # or it may connect by itself during the run
+
+    def disconnect(self):
+        """Also keeps NetworkManager from connecting the adapter again."""
+        self.run(["nmcli", "device", "disconnect", self.iface], check=False)
 
     def restore(self):
         """Puts back what record() found. Every part is tried. Returns the
@@ -248,17 +305,27 @@ class Laptop:
     # -- joining -------------------------------------------------------------
 
     def join(self, ssid, key):
-        """True if the laptop joined and got an address."""
+        """"ok" if the laptop joined and got an address, "auth" if the key
+        was not accepted, else the message of nmcli."""
         self.leave()
         self.run(["nmcli", "connection", "add", "type", "wifi", "ifname", self.iface, "con-name", CONNECTION,
                   "ssid", ssid, "connection.autoconnect", "no", "wifi-sec.key-mgmt", "wpa-psk",
-                  "wifi-sec.psk-flags", "2", "ipv4.never-default", "yes", "ipv6.method", "disabled"])
+                  "wifi-sec.psk-flags", "2", "ipv4.never-default", "yes", "ipv6.method", "disabled",
+                  "connection.auth-retries", "1"])
         p = self.run(["nmcli", "--wait", "40", "connection", "up", "id", CONNECTION, "passwd-file", "/dev/stdin"],
                      check=False, input="802-11-wireless-security.psk:%s\n" % key, timeout=60)
-        return p.returncode == 0
+        if p.returncode == 0:
+            return "ok"
+        said = (p.stderr or p.stdout or "").strip()
+        if "Secrets were required" in said:  # NetworkManager's word for a refused key
+            return "auth"
+        return (said.splitlines() or ["nmcli exited %d" % p.returncode])[0][:200]
 
     def leave(self):
+        """Deletes the temporary connection and keeps the adapter idle, so
+        that no saved network comes back during the run."""
         self.run(["nmcli", "connection", "delete", "id", CONNECTION], check=False)
+        self.disconnect()
 
     def connection(self):
         return parse_connection(self.run(["nmcli", "-t", "-f", "IP4,DHCP4", "connection", "show", "id",

@@ -8,8 +8,10 @@ import os
 import re
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 APP = HERE.parent.parent / "apps" / "ctf"
@@ -40,6 +42,13 @@ class SnippetTest(unittest.TestCase):
         for code in (ctfbadge.PAD, ctfbadge.IDENTITY, ctfbadge.SCORES % "hamburg-1", ctfbadge.LISTING,
                      ctfbadge.READ % "/a b'c"):
             compile(code, "badge", "exec")
+
+    def test_the_listing_needs_both_volumes_mounted(self):
+        for points in (["/"], ["/system"], []):
+            vfs = types.SimpleNamespace(mount=lambda points=points: [(None, p) for p in points])
+            with mock.patch.dict(sys.modules, {"vfs": vfs}):
+                with self.assertRaisesRegex(OSError, "not mounted"):
+                    exec(ctfbadge.LISTING, {})
 
     def test_screens_and_label_are_those_of_controls(self):
         source = (APP / "main.py").read_text(encoding="utf-8")
@@ -84,9 +93,16 @@ class BackupTest(unittest.TestCase):
         self.assertIn("missing", self.verify())
 
     def test_one_volume_is_not_enough(self):
-        folder = os.path.join(self.bench, "ctf-backup-ABC-2")
-        ctfbadge.backup(run({"/a": b"1"}), folder, "ABC", "v")
-        self.assertIn("both volumes", self.verify({"/a": b"1"}))
+        for n, files in enumerate(({"/a": b"1"}, {"/system/a": b"1"}, {})):
+            folder = os.path.join(self.bench, "ctf-backup-ABC-%d" % (n + 2))
+            with self.assertRaises(ctfbadge.BadgeError):
+                ctfbadge.backup(run(files), folder, "ABC", "v")
+            self.assertFalse(os.path.exists(folder))
+        self.assertEqual(ctfbadge.latest_backup(self.bench, "ABC"), self.folder)
+
+    def test_what_was_copied_is_counted_for_each_volume(self):
+        self.assertEqual(ctfbadge.volume_totals(self.folder, FILES),
+                         {"public": (1, 2), "private": (2, 11 + 256 * 5)})
 
     def test_cut_output_and_odd_paths(self):
         with self.assertRaises(ValueError):
@@ -121,6 +137,8 @@ class Menu:
             s["mode"] = "launcher"
         elif c == "d" and s["mode"] == "launcher":
             s["sel"] = (s["sel"] + 1) % len(s["items"])
+        elif c == "c" and s["mode"] == "sleep":
+            s["mode"] = "launcher"
         elif c == "a" and s["mode"] == "launcher":
             s["mode"] = "sleep" if s["items"][s["sel"]] == "Sleep" else "app"
         self.records.append("PAD " + json.dumps(s))
@@ -139,6 +157,15 @@ class PadTest(unittest.TestCase):
         self.assertEqual(link.state["mode"], "sleep")
         self.assertEqual([c for c in link.sent if c != "s"], ["h", "d", "d", "d", "a"])
 
+    def test_wake_needs_a_sleeping_badge(self):
+        pad, link = self.pad()
+        with self.assertRaises(ctfbadge.BadgeError):
+            pad.wake()
+        self.assertNotIn("c", link.sent)
+        pad.sleep()
+        pad.wake()
+        self.assertEqual(link.state["mode"], "launcher")
+
     def test_other_app_and_missing_row(self):
         pad, link = self.pad()
         self.assertEqual(pad.other_app(), "Clock")
@@ -149,6 +176,31 @@ class PadTest(unittest.TestCase):
         pad, _ = self.pad()
         with self.assertRaises(ctfbadge.BadgeError):
             pad.wait_state(5, 0)
+
+
+class Records:
+    def __init__(self, events=(), stream=""):
+        self.events, self.stream = [{"d": "ev", "s": e} for e in events], stream
+
+    def _records(self, offset):
+        return self.events[offset:]
+
+    def stream_since(self, offset):
+        return self.stream
+
+
+class ConsoleTest(unittest.TestCase):
+    def test_a_restart_is_the_port_going_and_coming_back(self):
+        for events, want in (((), False), (("close",), False), (("open",), False), (("open", "close"), False),
+                             (("close", "open"), True)):
+            self.assertIs(ctfbadge.Console(Records(events)).restarted(0, 0), want, events)
+
+    def test_a_returned_prompt_means_no_fault(self):
+        line = "machine.mem32[0x30000000]\n"
+        for stream, faulted in ((line, True), ("\r\n>>> ", True), ("\n>>> " + line, True),
+                                (line + "0\n>>> ", False), (line + "Traceback\nOSError\n>>> ", False)):
+            got = ctfbadge.Console(Records(stream=stream)).prompt_back(0)
+            self.assertIs(got is None, faulted, repr(stream))
 
 
 class HandsTest(unittest.TestCase):
