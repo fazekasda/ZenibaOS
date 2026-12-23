@@ -172,9 +172,9 @@ def sprite(board, x, y):
     board.fill(x + 4, y + 3, 1, 1, BG)
 
 
-def card(board, name, topic, frame):
-    """The name card. topic is None if there is none. frame 0 is the still
-    card, 0 to 39 at 8 a second animate it."""
+def card(board, name, topic, frame, key="A TOPIC"):
+    """The name card. topic is None if there is none, key says what A does
+    with it. frame 0 is the still card, 0 to 39 at 8 a second animate it."""
     frame %= FRAMES
     board.fill(0, 0, 160, 120, BG)
     board.text(4, 3, "40C3", 2, FG)
@@ -192,7 +192,7 @@ def card(board, name, topic, frame):
     _name(board, name, 50)
     if topic:
         _topic(board, topic)
-        board.text(4, 107, "A TOPIC", 1, FG)
+        board.text(4, 107, key, 1, FG)
     board.text(60, 107, "B GAMES", 1, FG)
     board.text(121, 107, "C HIDE", 1, FG)
 

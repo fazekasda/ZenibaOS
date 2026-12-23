@@ -61,7 +61,7 @@ MAIL = 0x400  # EV_MAIL
 DONE = 0x800  # the call that a view left pending has ended
 
 # The columns beside a QR code hold six characters.
-SIDE = {"Discord": ("DIS-", "CORD"), "Telegram": ("TELE-", "GRAM")}
+SIDE = {"Discord": ("DIS-", "CORD"), "Telegram": ("TELE-", "GRAM"), "Instagram": ("INSTA-", "GRAM")}
 
 # Title, goal and controls, two lines each, then whether time moves the game,
 # or None for a view.
@@ -127,6 +127,7 @@ class App:
         self.hide = False  # but C was among it
         self.screen = SETUP
         self.topic = 0
+        self.contact_hint = False
         self.frame = 0
         self.contact = 0
         self.pick = 0
@@ -353,6 +354,7 @@ class App:
             self.view.close()
             self.view = None
         self.screen = screen
+        self.contact_hint = False
         if screen not in (PLAY, RESULT):
             self.drop_game()
         self.looked = False
@@ -379,7 +381,11 @@ class App:
         s = self.screen
         if s == NAME:
             topics = self.cfg.topics
-            self.cart.card(b, self.cfg.name, topics[self.topic] if topics else None, self.frame)
+            topic = topics[self.topic] if topics else None
+            key = "A TOPIC"
+            if self.contact_hint:  # two lines of the card, like a long topic
+                topic, key = "ENABLE A VALID CONTACT IN SETTINGS.JSON", "A BACK"
+            self.cart.card(b, self.cfg.name, topic, self.frame, key)
             if self.unread:
                 self.cart.envelope(b, self.unread)
         elif s == BREAK:
@@ -588,7 +594,10 @@ class App:
 
     def press_name(self, mask):
         if mask == A:
-            if self.cfg.topics:
+            if self.contact_hint:
+                self.contact_hint = False
+                self.fresh = True
+            elif self.cfg.topics:
                 self.topic = (self.topic + 1) % len(self.cfg.topics)
                 self.fresh = True
         elif mask == B:
@@ -598,6 +607,9 @@ class App:
         elif self.cfg.contacts:
             self.contact = 0 if mask == UP else 1 % len(self.cfg.contacts)
             self.show(CONTACT)
+        else:
+            self.contact_hint = True
+            self.fresh = True
 
     def press_play(self, mask):
         # The lane before this press holds until now.

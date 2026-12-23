@@ -8,6 +8,7 @@
     {"service": "Signal", "enabled": false, "payload": ""},
     {"service": "Discord", "enabled": false, "payload": ""},
     {"service": "Telegram", "enabled": false, "payload": ""},
-    {"service": "Matrix", "enabled": false, "payload": ""}
+    {"service": "Matrix", "enabled": false, "payload": ""},
+    {"service": "Instagram", "enabled": false, "payload": ""}
   ]
 }
