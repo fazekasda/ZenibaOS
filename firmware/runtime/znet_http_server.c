@@ -233,6 +233,7 @@ static server_entry_t servers[ZNHT_MAX_SERVERS];
 static peer_t peers[ZNHT_MAX_PEERS];
 static event_queue_t queues[ZO_SLOTS];
 static uint8_t peer_cursor;
+static uint8_t accept_cursor; // server that is asked first; core 0 only
 static znht_stats_t stats;
 static pending_listener_op_t pending_listeners[ZNHT_PENDING_LISTENERS];
 static uint8_t pending_listener_head;
@@ -2054,6 +2055,20 @@ static int32_t server_count_durable_locked(uint8_t server_slot, uint32_t server_
     return n;
 }
 
+// True when a new connection of this server would get a session: a durable one
+// within the server's limit, or the transient one that all servers share.
+static bool server_room_locked(uint8_t server_index, const http_server_t *srv) {
+    int32_t durable = znx_http_server_count(service_gen, 1);
+    if (durable >= 0 && durable < (int32_t)ZNHT_MAX_DURABLE &&
+        server_count_durable_locked(server_index, srv->generation) < (int32_t)srv->clients) {
+        return true;
+    }
+    return znx_http_server_count(service_gen, 2) == 0;
+}
+
+// Takes one queued connection of the server, if a session is free for it. A
+// connection that has no session stays in the listener's queue: the next step
+// asks again, so it needs no new event.
 static bool accept_one(uint8_t server_index, uint32_t now) {
     uint32_t s = lock_state();
     server_entry_t *entry = &servers[server_index];
@@ -2063,6 +2078,10 @@ static bool accept_one(uint8_t server_index, uint32_t now) {
         return false;
     }
     http_server_t *srv = entry->obj;
+    if (!server_room_locked(server_index, srv)) {
+        unlock_state(s);
+        return false;
+    }
     uint32_t server_gen = srv->generation;
     uint32_t listener = entry->listener;
     const znht_transport_t *tr = transport;
@@ -2098,20 +2117,6 @@ static bool accept_one(uint8_t server_index, uint32_t now) {
         return true;
     }
     srv = entry->obj;
-    uint8_t free_peer = ZNHT_MAX_PEERS;
-    for (uint8_t i = 0; i < ZNHT_MAX_PEERS; ++i) {
-        if (!peers[i].used) {
-            free_peer = i;
-            break;
-        }
-    }
-    if (free_peer == ZNHT_MAX_PEERS) {
-        stats.transport_closes++;
-        stats.refused++;
-        unlock_state(s);
-        tr->close(ctx, conn);
-        return true;
-    }
     uint32_t class = 0;
     uint32_t ps = 0;
     uint32_t pg = 0;
@@ -2766,18 +2771,18 @@ void znht_step(uint32_t now) {
     step_drain_peer_closes();
     step_drain_listener_closes();
 
-    // Accept queued connections, bounded by the peer slots.
-    for (uint8_t i = 0; i < ZNHT_MAX_SERVERS; ++i) {
-        s = lock_state();
-        bool active = servers[i].used && servers[i].obj != NULL && servers[i].obj->open &&
-            servers[i].listener_open;
-        unlock_state(s);
-        if (!active) {
-            continue;
-        }
-        for (int tries = 0; tries < (int)(ZNHT_MAX_PEERS + 2u); ++tries) {
-            if (!accept_one(i, now)) {
-                break;
+    // Accept queued connections while a session is free, one per server and
+    // round. A round starts after the server that got the last one, so every
+    // server with a queue gets a freed session in turn.
+    uint8_t first = accept_cursor;
+    bool again = true;
+    for (int round = 0; again && round < (int)(ZNHT_MAX_PEERS + 2u); ++round) {
+        again = false;
+        for (uint8_t k = 0; k < ZNHT_MAX_SERVERS; ++k) {
+            uint8_t i = (uint8_t)((first + k) % ZNHT_MAX_SERVERS);
+            if (accept_one(i, now)) {
+                accept_cursor = (uint8_t)((i + 1u) % ZNHT_MAX_SERVERS);
+                again = true;
             }
         }
     }
@@ -2877,6 +2882,7 @@ void znht_reset(void) {
     }
     memset(&stats, 0, sizeof(stats));
     peer_cursor = 0;
+    accept_cursor = 0;
     last_now = 0;
 #ifdef ZNET_WITH_WS
     znws_clear_all();

@@ -41,6 +41,8 @@ mutants=(
   "tcp_listen.c|a refused handoff leaves the connection queued|/^zn_status_t zn_tcp_listen_accept/,/^}/s/^    if (st != ZN_STATUS_OK)\$/    if (0)/"
   "tcp_rx.c|a refused handoff leaves the connection queued|/^zn_status_t zn_tcp_rx_adopt_pcb/,/^}/s/^    if (e->info.state != ZN_TCP_RX_FREE)\$/    if (0)/"
   "tcp_rx.c|data and FIN before accept reach the reader|/^zn_status_t zn_tcp_rx_adopt_pcb/,/^}/s/(void)tcp_process_refused_data(pcb);.*/(void)0;/"
+  "tcp_listen.c|a connection that waits too long is aborted and gives its place back|s/^    tcp_poll(q->pcb, on_queued_poll, 1);.*/    (void)0;/"
+  "tcp_listen.c|a connection that waits too long is aborted and gives its place back|s/ZN_TCP_LISTEN_WAIT_MS \/ TCP_SLOW_INTERVAL)/ZN_TCP_LISTEN_WAIT_MS)/"
 )
 
 mkdir -p "$work"

@@ -512,23 +512,46 @@ def case_concurrency_and_transient():
     eq(sorted(seen), sorted(paths + ["/transient"]), "transient slot accepted fifth peer")
     eq(stats()[H_ACCEPTED], 5, "five peers accepted")
 
-    refused = zt.connect(8080)
-    zt.send(refused, request_raw("GET", "/sixth"))
+    sixth = zt.connect(8080)
+    zt.send(sixth, request_raw("GET", "/sixth"))
     advance(owner, 2)
     eq(sorted(seen), sorted(paths + ["/transient"]), "sixth peer has no REQUEST event")
-    eq(stats()[H_REFUSED], 1, "sixth peer refused")
-    eq(zt.state(refused), 3, "refused connection closed")
+    eq(stats()[H_REFUSED], 0, "sixth peer not refused")
+    eq(zt.state(sixth), 1, "sixth peer stays queued")
     eq(stats()[H_PEERS_OPEN], 5, "no peer table leak")
 
-    for p, path in zip(peers + [extra], paths + ["/transient"]):
+    # A peer goes away. No connection arrives, and the queued one is taken.
+    zt.close_peer(peers[0])
+    advance(owner, 2)
+    eq(zt.state(sixth), 2, "the queued peer is accepted")
+    eq(sorted(seen), sorted(paths + ["/transient", "/sixth"]), "its request arrives")
+
+    rest = list(zip(peers[1:] + [extra, sixth], paths[1:] + ["/transient", "/sixth"]))
+    for p, path in rest:
         body = path.encode()
         owner.run(lambda path=path, body=body: held[path].reply(200, body))
     for _ in range(3):
         advance(owner, 1)
-    for p, path in zip(peers + [extra], paths + ["/transient"]):
+    for p, path in rest:
         out = output_of(p)
         check(out.endswith(path.encode()), "peer gets its own reply: " + path)
         check(out.startswith(b"HTTP/1.1 200 OK\r\n"), "status for " + path)
+    eq(stats()[H_BAD], 0, "no service defects")
+
+    # A server at its own limit: one durable peer and the transient one. The
+    # third waits, although durable sessions are free.
+    fresh()
+    owner = Owner().start(on)
+    owner.run(lambda: znet.http_listen(port=8080, clients=1))
+    three = [zt.connect(8080) for _ in range(3)]
+    for p, path in zip(three, ["/one", "/two", "/three"]):
+        zt.send(p, request_raw("GET", path))
+    advance(owner, 2)
+    eq([zt.state(p) for p in three], [2, 2, 1], "the third waits for the server's limit")
+    eq(stats()[H_REFUSED], 0, "and is not refused")
+    owner.run(lambda: held["/one"].reply(200, b"one"))
+    advance(owner, 3)
+    eq(zt.state(three[2]), 2, "it is taken when the first is done")
     eq(stats()[H_BAD], 0, "no service defects")
 
 
@@ -1619,8 +1642,10 @@ CASES = [
     case_method_path_headers_and_body,
     case_replies_head_and_bodyless,
     case_malformed_request,
-    case_concurrency_and_transient,
+    # The stale case first: it is the direct check that a close callback ends
+    # the Request. The concurrency case also needs that, to free a session.
     case_stale_generations_and_peer_close,
+    case_concurrency_and_transient,
     case_server_close_frees_peers,
     case_arguments_and_lifecycle,
     case_keep_alive_and_pipelining,

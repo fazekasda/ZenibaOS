@@ -128,7 +128,7 @@ CALLS = {
     "tcp_input": RECV + ERR + ["on_sent", "on_connected", "on_accept"],
     "tcp_input_delayed_close": ERR,
     "tcp_process_refused_data": RECV,
-    "tcp_slowtmr": ERR + ["on_poll", "half_open_late"],
+    "tcp_slowtmr": ERR + ["on_poll", "half_open_late", "on_queued_poll"],
     "udp_input": ["dhcp_recv", "dns_recv", "mdns_recv", "dhcp_server_process", "recv_cb"],
     "sys_check_timeouts": ["lwip_cyclic_timer", "tcpip_tcp_timer",
                            "mdns_handle_tc_question", "mdns_probe_and_announce"],

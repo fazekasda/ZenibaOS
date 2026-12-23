@@ -39,8 +39,12 @@
 #endif
 
 _Static_assert(ZNHL_LISTENERS == ZNHT_MAX_SERVERS, "one listener per server");
-_Static_assert(ZNHL_CONNS == ZNHT_MAX_PEERS + 1u, "one connection more than peers");
+_Static_assert(ZNHL_CONNS == ZNHT_MAX_PEERS + 1u,
+               "one place for a closing connection beside the peers");
 _Static_assert(ZNHL_RX_FIRST + ZNHL_CONNS <= ZN_TCP_RX_INDICES, "streams fit the receive table");
+// The idle limits of session.rs are 15 s too; the host test covers those.
+_Static_assert(ZN_TCP_LISTEN_WAIT_MS >= ZNHL_STALL_MS + 5000u,
+               "a client behind stalled ones waits long enough for a place");
 
 typedef struct {
     uint32_t token; // 0 when free
@@ -146,7 +150,8 @@ static bool stalled(const conn_t *c) {
 static err_t half_open_late(void *arg, struct tcp_pcb *pcb) {
     (void)arg;
     if (pcb->state != SYN_RCVD) {
-        return ERR_OK; // queued; the stream installs its own poll
+        // Not reached: the listener replaces this handler when it queues.
+        return ERR_OK;
     }
     T.stats.half_open++;
     tcp_abort(pcb);

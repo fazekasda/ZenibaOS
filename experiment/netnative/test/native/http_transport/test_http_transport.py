@@ -727,8 +727,9 @@ def edges():
     check(c.other(9000) == 1 and c.transport()[HALF_OPEN] == t[HALF_OPEN] + 3, "another service's handshake is spared")
     c.other(0)
 
-    # A handshake that took long, of a client that then waits for a place. Five
-    # clients took one each, and are gone while the app works on their requests.
+    # A handshake that took long, of a client that then waits for a session.
+    # Five clients took one each, and are gone while the app works on their
+    # requests.
     a.handler = None
     a.requests.clear()
     for i in range(5):
@@ -739,20 +740,23 @@ def edges():
     run(100)
     check(len(a.requests) == 5 and c.server_pcbs()[0] == 0, "five requests outlive their clients")
     t = c.transport()
-    for i in range(5):
-        c.connect(i, PORT, False)
-        if i == 4:
-            c.deaf(i)
-        run(100)
+    c.connect(4, PORT, False)
+    c.deaf(4)
+    run(8000)
     c.hear(4)
-    ms = 0
-    while not c.state(4)[1] and not c.state(4)[2] and ms < 60000:
+    ms = 8000
+    while not c.state(4)[0] and ms < 15000:
         run(100)
         ms += 100
-    print("the last of five silent clients behind five such requests: %.1f s" % (ms / 1000))
-    check(c.transport()[FULL] > t[FULL], "a client can wait for a place while lwIP has room")
-    check(c.state(4)[2] == 0 and c.transport()[HALF_OPEN] == t[HALF_OPEN], "a client that finished its handshake late is not reset")
-    check(20000 <= ms <= 22000, "the last one waits for one deadline and has another")
+    print("a handshake with a deaf client ends after %.1f s" % (ms / 1000))
+    check(c.state(4)[0] and ms > 8000, "a handshake ends late")
+    run(13000)
+    check(c.state(4)[2] == 0 and c.transport()[HALF_OPEN] == t[HALF_OPEN],
+          "a client that finished its handshake late is not reset")
+    run(8000)
+    # Reset with no end of stream first: a client that is turned away gets one,
+    # and its own reset after ZNHL_STALL_MS would pass for the queue's.
+    check(not c.state(4)[1] and c.state(4)[2] != 0, "it waits for a session no longer than the queue allows")
     for req in a.requests:
         req.close()
     a.requests.clear()
@@ -1118,24 +1122,220 @@ idle()
 
 # ---- more clients than the server takes -------------------------------------
 
+# Five are served. The others wait in the listener's queue, and the app answers
+# one request every two seconds.
 a.handler = None
 a.requests.clear()
-for i in range(8):
+for i in range(7):
     c.connect(i, PORT, False)
     c.send(i, get("/"))
-    if i % 4 == 3:
-        pump(20)  # the backlog holds four
+    pump(20)
 check(len(a.requests) == 5, "four durable clients and one more are served")
-over = [i for i in range(8) if c.state(i)[1] or c.state(i)[2]]
-check(len(over) == 3 and not c.received(over[0]), "the others are turned away")
-for req in a.requests:
-    hello(req)
-until(lambda: sum(1 for i in range(8) if body(i) == b"Hello from Tufty") == 5, "every accepted client is answered")
-for i in range(8):
-    c.end(i, 0)
+check(all(c.state(i)[1] == 0 and c.state(i)[2] == 0 for i in range(7)),
+      "the other two wait and are not turned away")
+left = set(range(7))
+for k in range(7):
+    until(lambda: len(a.requests) > k, "request %d of seven arrives" % (k + 1))
+    run(2000)
+    a.enter()
+    hello(a.requests[k])
+    run(200)
+    for i in [i for i in left if body(i) == b"Hello from Tufty"]:
+        check(c.received(i).startswith(b"HTTP/1.1 200 "), "a waiting client gets a 200")
+        c.end(i, 0)
+        left.remove(i)
+check(not left, "seven clients each get their reply")
 a.requests.clear()
 pump(10)
 check(c.binding()[1] == c.binding()[2], "every connection of the binding ended")
+
+# ---- clients that wait ------------------------------------------------------
+
+
+def occupy(path="/"):
+    """Five clients whose requests the app keeps: no session is left."""
+    a.handler = None
+    a.requests.clear()
+    for i in range(5):
+        c.connect(i, PORT, False)
+        c.send(i, get(path))
+        pump(20)
+    check(len(a.requests) == 5, "five requests are held")
+
+
+def queue_two():
+    for i in (5, 6):
+        c.connect(i, PORT, False)
+        c.send(i, get("/"))
+        pump(20)
+    check(waiting((5, 6)), "two clients wait")
+
+
+def waiting(clients):
+    return all(c.state(i)[0] and not c.state(i)[1] and not c.state(i)[2] for i in clients)
+
+
+def answer(clients, name):
+    """Answers every request until each of these clients has its reply."""
+    left = set(clients)
+    done = len(a.requests) - 5
+    for _ in range(100):
+        a.enter()
+        for req in a.requests[done:]:
+            hello(req)
+        done = len(a.requests)
+        run(100)
+        for i in [i for i in left if body(i) == b"Hello from Tufty"]:
+            c.end(i, 0)
+            left.remove(i)
+        if not left:
+            break
+    check(not left, name)
+
+
+# Silent clients wait in the queue while every session is taken.
+idle()
+occupy()
+for i in range(5, 9):
+    c.connect(i, PORT, False)
+    pump(20)
+check(waiting(range(5, 9)), "four silent clients wait in the queue")
+run(17500)
+check(waiting(range(5, 9)), "the queued clients have some time")
+# Its TCP gives up after about 20 s, so it asks only now.
+c.connect(9, PORT, False)
+run(1000)
+check(not c.state(9)[0] and not c.state(9)[2], "a client behind a full queue gets no answer yet")
+run(2000)
+check(all(c.state(i)[2] != 0 for i in range(5, 9)), "an idle queued client is dropped after 20 s")
+check(waiting(range(5)), "the served clients are not")
+for _ in range(200):
+    if c.state(9)[0]:
+        break
+    run(100)
+check(c.state(9)[0], "their places in the queue are free again")
+check(c.server_pcbs()[0] == 6, "and their TCP connections")
+c.send(9, get("/"))
+done = list(a.requests)
+a.enter()
+for req in done:
+    hello(req)
+run(200)
+until(lambda: len(a.requests) == 6, "a freed session takes the client without a new event")
+a.enter()
+hello(a.requests[5])
+run(200)
+check(all(body(i) == b"Hello from Tufty" for i in (0, 1, 2, 3, 4, 9)), "the served clients and the late one get their replies")
+for i in range(10):
+    c.end(i, 0)
+pump(10)
+
+# Five clients that stop in their body hold every session for 15 s. The client
+# behind them is still waiting then, and gets the first place.
+idle()
+a.handler = None
+a.requests.clear()
+for i in range(5):
+    c.connect(i, PORT, False)
+    c.send(i, b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\nhalf.")
+    pump(20)
+c.connect(5, PORT, False)
+c.send(5, get("/"))
+run(13000)
+check(len(a.requests) == 5 and waiting([5]), "it waits behind five idle bodies")
+run(4000)
+check(len(a.requests) == 6, "and gets a place when the first of them is cut")
+a.enter()
+hello(a.requests[5])
+run(200)
+check(body(5) == b"Hello from Tufty", "with its reply")
+for i in range(6):
+    c.end(i, 0)
+run(200)
+
+# Every session and every place in the queue is taken, and lwIP has no PCB for
+# one more client. The clients that are in lose nothing.
+idle()
+occupy()
+for i in range(5, 8):
+    c.connect(i, PORT, False)
+    c.send(i, get("/"))
+    pump(20)
+c.spare_pcbs(1)
+c.connect(8, PORT, False)
+run(500)
+check(not c.state(8)[0] and not c.state(8)[2], "without a free PCB one more client gets no answer")
+check(waiting(range(8)), "and nobody else is dropped for it")
+c.end(8, 1)
+answer(range(8), "the clients that were in all get their replies")
+c.spare_pcbs(-1)
+pump(10)
+
+# Closing the server, losing the link and (below) ending the VM drop the queue.
+occupy()
+queue_two()
+a.enter()
+srv.close()
+pump(5)
+check(all(c.state(i)[2] != 0 for i in (5, 6)), "Server.close() drops the queued clients")
+check(c.server_pcbs()[0] <= 5, "and frees their connections")
+for i in range(7):
+    c.end(i, 1)
+pump(10)
+srv = znet.http_listen(PORT)
+
+occupy()
+queue_two()
+epoch = n.published()[0]
+n.link_fault(1)
+until(lambda: svc.link != UP and n.published()[0] != epoch, "the link is lost with clients in the queue")
+check(c.server_pcbs()[0] == 0, "no queued connection outlives the link")
+for i in range(7):
+    c.end(i, 1)
+n.link_fault(0)
+until(published_up, "the link comes back with an empty queue", 20000)
+a.enter()
+srv.close()
+pump()
+srv = znet.http_listen(PORT)
+
+# Two servers share the sessions. A freed one goes to each in turn.
+a.enter()
+second = znet.http_listen(PORT + 1)
+occupy("/a")
+paths = []
+a.handler = lambda req: paths.append(req.path)
+for i, port, path in ((5, PORT, "/a"), (6, PORT, "/a"), (7, PORT + 1, "/b"), (8, PORT + 1, "/b")):
+    c.connect(i, port, False)
+    c.send(i, get(path))
+    pump(20)
+check(len(a.requests) == 5 and waiting(range(5, 9)), "no session is free for either server")
+ended = set()
+for k in range(4):
+    a.enter()
+    hello(a.requests[k])
+    for _ in range(20):
+        run(100)
+        for i in range(9):
+            if i not in ended and c.state(i)[1]:
+                c.end(i, 0)
+                ended.add(i)
+        if len(a.requests) == 6 + k:
+            break
+    check(len(a.requests) == 6 + k, "a freed session takes one waiting client")
+check(sorted(paths[:2]) == sorted(paths[2:4]) == ["/a", "/b"], "two servers get the freed sessions in turn")
+a.enter()
+for req in a.requests[4:]:
+    hello(req)
+run(500)
+check(all(c.state(i)[1] for i in range(9)), "and every client of both gets its reply")
+for i in range(9):
+    if i not in ended:
+        c.end(i, 0)
+second.close()
+a.requests.clear()
+pump(10)
+check(c.binding()[1] == c.binding()[2], "every connection of the binding ended again")
 
 # ---- a client that resets ---------------------------------------------------
 
@@ -1428,18 +1628,59 @@ pump(3)
 check(c.pcbs()[0] == 0, "a dropped server closes its socket")
 
 last = znet.http_listen(PORT)
-c.connect(0, PORT, False)
-until(lambda: c.state(0)[0], "a client is connected at the soft reset")
+b.handler = None
+b.requests.clear()
+for i in range(6):
+    c.connect(i, PORT, False)
+    c.send(i, get("/"))
+    pump(20)
+check(len(b.requests) == 5 and c.state(5)[0] and not c.state(5)[2],
+      "five clients are served and one waits at the soft reset")
 n.soft_reset()
+n.advance(50)
+check(c.state(5)[2] != 0, "the soft reset drops the queued client")
 owners.clear()
 svc = None
 n.bind(-1, 0)
 check(last.closed and c.pcbs()[0] == 0, "the soft reset closes the last server")
 n.vm_start()
 check(c.binding() == (0, 0, 0, 0, 0), "the new VM has a fresh binding")
-c.end(0, 1)
+for i in range(6):
+    c.end(i, 1)
 idle()
 check(c.pcbs() == (0, 0, 0), "no TCP PCB is left")
+
+# All five sessions were taken at the reset. The new VM has each of them again,
+# and its server queues and serves as before.
+n.runtime_init()
+zn.attach_volume(fs)
+check(w.boot_read()["state"] == "ok", "the new VM loads the saved network")
+svc = zn.start(object())
+check(w.start() is True, "the station joins after the soft reset")
+until(published_up, "the link comes up after the soft reset", 20000)
+d = Owner(0, 4)
+owners.append(d)
+last = znet.http_listen(PORT)
+for i in range(6):
+    c.connect(i, PORT, False)
+    c.send(i, get("/"))
+    pump(20)
+check(len(d.requests) == 5 and waiting([5]), "after the reset five are served again and one waits")
+d.enter()
+hello(d.requests[0])
+until(lambda: len(d.requests) == 6, "and the waiting one is taken when a session is free")
+d.enter()
+for req in d.requests[1:]:
+    hello(req)
+run(500)
+check(all(body(i) == b"Hello from Tufty" for i in range(6)), "with every reply")
+for i in range(6):
+    c.end(i, 0)
+d.enter()
+last.close()
+pump()
+idle()
+check(c.pcbs() == (0, 0, 0), "and no TCP PCB is left again")
 rt = n.runtime()
 check(rt[3] == 0, "every lwIP call held the port lock")
 check(rt[4] == 0, "no wire frame was dropped")

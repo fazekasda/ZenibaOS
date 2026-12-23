@@ -1348,13 +1348,14 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # HTTP session table of 22,264 bytes is now in .bss and no longer loads from
 # flash; static SRAM +2,840 bytes (Wi-Fi records and HTTP peers out of the stack
 # frames); GC heap -17,176 bytes (those and 14,336 bytes more stack).
+# Remeasured for K10 (HTTP clients wait for a session): 1 byte of HTTP static.
 FULL_PINS = {
     "firmware_use": 1859848,
     "free": 237304,
     "static_sram": 422596,
     "gc_heap": 75064,
     "ws_static": 35370,
-    "http_static": 45408,
+    "http_static": 45409,
     "discovery_static": 46324,
 }
 # No per-feature static SRAM verdict is drawn here. The 16 KiB figure in
@@ -1598,13 +1599,14 @@ CTF_ABSENT_PREFIXES = (
 CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # Measured on the image of CTF19 with the launcher icon grid (GH03), which adds
 # 7,140 bytes. K02 changes nothing here: this image already left the bench
-# modules out.
+# modules out. K03 and then K10 (HTTP clients wait for a session: 344 bytes of
+# flash and 1 byte of HTTP static) were measured on top.
 CTF_PINS = {
-    "firmware_use": 1659384,
-    "free": 437768,
+    "firmware_use": 1659728,
+    "free": 437424,
     "static_sram": 367840,
     "gc_heap": 129820,
-    "http_static": 43888,
+    "http_static": 43889,
     "transport_static": 3668,
 }
 # What this image keeps free (CTF19): the V1 floor of 384 KiB, which is more

@@ -105,6 +105,8 @@ mutants=(
   'znet_http_server.c|events_requeue_on_raise|s/    if \(q->count \+ q->reserved >= ZNHT_EVENTS_MAX\) \{/    if (q->count >= ZNHT_EVENTS_MAX) {/'
   # The still_ours failure path drops the freshly opened listener token.
   'znet_http_server.c|listener_close_orphan|s/            bool retained = retain_orphan_listener_locked\(svc, ctx, listener\);/            bool retained = retain_orphan_listener_locked(svc, ctx, listener) \&\& false;/'
+  # A server at its limit takes a durable session it has no right to.
+  'znet_http_server.c|concurrency_and_transient|s/durable < \(int32_t\)ZNHT_MAX_DURABLE &&\n        server_count_durable_locked\(server_index, srv->generation\) < \(int32_t\)srv->clients\)/durable < (int32_t)ZNHT_MAX_DURABLE)/'
 )
 
 mkdir -p "$work"

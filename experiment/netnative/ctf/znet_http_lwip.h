@@ -93,8 +93,8 @@
 #include "../net/tcp_close.h"
 #include "../net/tcp_rx.h"
 
-// One connection more than the binding has peers: it accepts a connection
-// before it refuses it.
+// Five connections for the peers of the binding, and one place for a
+// connection that still closes while the next one is accepted.
 #define ZNHL_LISTENERS 4u
 #define ZNHL_CONNS 6u
 #define ZNHL_RX_FIRST 8u

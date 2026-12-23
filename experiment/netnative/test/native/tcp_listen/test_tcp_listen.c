@@ -558,15 +558,17 @@ static void case_accept(void) {
     CHECK(backlog_consistent());
     struct tcp_pcb *pcb = ls.entries[1].queue[0].pcb;
     void *queued_recv = (void *)pcb->recv;
+    void *queued_poll = (void *)pcb->poll;
     CHECK(pcb->callback_arg == (void *)(uintptr_t)ls.entries[1].queue[0].token);
-    CHECK(pcb->recv != NULL && pcb->errf != NULL && pcb->sent == NULL && pcb->poll == NULL);
+    CHECK(pcb->recv != NULL && pcb->errf != NULL && pcb->sent == NULL && pcb->poll != NULL);
     CHECK(pcb->so_options & SOF_REUSEADDR);
     zn_identity_t s = ident(9, 7);
     CHECK(zn_tcp_listen_accept(&ls, &id, &rx, &s) == ZN_STATUS_OK);
     /* The stream handlers replaced ours in the same call. */
     CHECK(zn_tcp_rx_pcb(&rx, &s) == pcb);
     CHECK(pcb->callback_arg == (void *)(uintptr_t)rx.entries[9].token);
-    CHECK((void *)pcb->recv != queued_recv && pcb->sent != NULL && pcb->poll != NULL);
+    CHECK((void *)pcb->recv != queued_recv && pcb->sent != NULL);
+    CHECK(pcb->poll != NULL && (void *)pcb->poll != queued_poll);
     CHECK((pcb->flags & TF_BACKLOGPEND) == 0);
     CHECK(ls.entries[1].info.queued == 0 && ls.accepted == 1 && backlog_consistent());
     CHECK(lpcb_of(1)->accepts_pending == 0);
@@ -618,8 +620,10 @@ static void case_backlog(void) {
     zn_identity_t s0 = ident(10, 7);
     CHECK(zn_tcp_listen_accept(&ls, &id, &rx, &s0) == ZN_STATUS_OK);
     CHECK(lpcb_of(2)->accepts_pending == 1 && backlog_consistent());
-    /* One place free: exactly one more connection gets in. */
-    advance(8000, true);
+    /* One place free: exactly one more connection gets in. Stop there, before
+     * the queued one has waited too long. */
+    for (int k = 0; k < 55 && !cli[2].connected && !cli[3].connected; k++)
+        advance(100, true);
     CHECK((cli[2].connected ? 1 : 0) + (cli[3].connected ? 1 : 0) == 1);
     CHECK(ls.entries[2].info.queued == 2 && backlog_consistent());
     /* Accept order is arrival order. */
@@ -967,6 +971,52 @@ static void case_handoff_refused(void) {
     finish();
 }
 
+static void case_expiry(void) {
+    start("a connection that waits too long is aborted and gives its place back");
+    zn_identity_t id = ident(18, 7);
+    CHECK(zn_tcp_listen_open(&ls, &id, 7, HOST_ADDR, PORT, 2) == ZN_STATUS_OK);
+    uint32_t aborted = ls.aborted;
+    /* A silent one, and 5 s later one with data that nobody reads. */
+    CHECK(cli_connect(0, PORT));
+    advance(5000, true);
+    CHECK(cli_connect(1, PORT));
+    cli_send(1, 0, 100);
+    advance(10000, true);
+    CHECK(cli_start(2, PORT)); /* late: its TCP gives up after about 20 s */
+    pump();
+    CHECK(!cli[2].connected && ls.entries[18].info.queued == 2);
+    advance(4000, true); /* 19 s and 14 s */
+    CHECK(ls.entries[18].info.queued == 2 && cli[0].err == 0);
+    advance(1100, true); /* the first is past its 20 s */
+    CHECK(cli[0].err == ERR_RST && cli[1].err == 0);
+    CHECK(ls.aborted == aborted + 1 && backlog_consistent());
+    advance(5000, true); /* and so is the second, which moved forward */
+    CHECK(cli[1].err == ERR_RST && ls.aborted == aborted + 2 && backlog_consistent());
+    /* Its place is free: the third one gets in with a later SYN. An accepted
+     * stream has no such limit. */
+    for (int k = 0; k < 200 && !cli[2].connected; k++)
+        advance(100, true);
+    CHECK(cli[2].connected && ls.entries[18].info.queued == 1);
+    zn_identity_t s = ident(19, 7);
+    CHECK(zn_tcp_listen_accept(&ls, &id, &rx, &s) == ZN_STATUS_OK);
+    advance(30000, true);
+    zn_tcp_rx_info_t ri;
+    CHECK(cli[2].err == 0 && zn_tcp_rx_info(&rx, &s, &ri) == ZN_STATUS_OK);
+    CHECK(zn_tcp_rx_pcb(&rx, &s) != NULL && ls.aborted == aborted + 2);
+    /* A client that closed while it waited. */
+    CHECK(cli_connect(3, PORT));
+    cli_close(3);
+    advance(5, true);
+    CHECK(ls.entries[18].info.queued == 1);
+    advance(20100, true);
+    CHECK(ls.entries[18].info.queued == 0 && ls.aborted == aborted + 3 && backlog_consistent());
+    CHECK(zn_tcp_close_abort(&cl, &rx, &s) == ZN_STATUS_OK);
+    CHECK(zn_tcp_listen_close(&ls, &id) == ZN_STATUS_OK);
+    drain();
+    CHECK(no_leak());
+    finish();
+}
+
 static void case_alloc(void) {
     start("allocation failures leave nothing behind");
     zn_identity_t id = ident(16, 7);
@@ -1113,6 +1163,7 @@ int main(void) {
     case_epochs();
     case_stale();
     case_handoff_refused();
+    case_expiry();
     case_alloc();
     case_random();
     if (failures != 0) {

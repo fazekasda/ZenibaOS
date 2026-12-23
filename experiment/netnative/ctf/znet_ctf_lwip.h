@@ -5,8 +5,8 @@
  * access point test measures with the same values
  * (experiment/netnative/test/native/ctf_radio).
  *
- * TCP connections. The server has six places, five peers and the one it refuses.
- * The rest are handshakes and connections that wait to be accepted.
+ * TCP connections. The server has six places: five peers and one that still
+ * closes. The rest are handshakes and connections that wait to be accepted.
  *
  * Receive pool. Every frame of the network waits here until somebody took it. The
  * size is the sum of what connections in use keep:

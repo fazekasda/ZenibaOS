@@ -42,7 +42,7 @@ Bounds:
 
 | What | Limit |
 | --- | --- |
-| Requests at once | 5, and 4 phones in the network |
+| Requests at once | 5, and 4 phones in the network. Up to 4 more connections [wait](ctf-network.md#clients-that-wait), 20 seconds at most |
 | Body | 256 bytes, and 1,024 for a [message](#messages) |
 | Time for the body, and then to act on it | 5 seconds each |
 | Time for the store to save an award or a message | 10 seconds, then `busy` |
@@ -183,7 +183,7 @@ A practice round exists in this copy only as an address, for example `http://192
 
 ## Tests
 
-- [`test_web.py`](../tests/ctf/test_web.py) runs the worker under the real shell with the real store and [`fake_znet.py`](../tests/ctf/fake_znet.py), in the check `ctf-worker-tests`. It covers two players and a visitor, a third player, repeated and lost replies, slow and oversized requests, foreign and stale cookies, wrong `Host` and `Origin`, a store that fails, a radio that refuses or does not come up, the loss of the network, and Stop in every state, also with a radio that does not go down. For messages it covers each refusal, repeats and lost replies, the largest body, five at once with an award between them, and that nothing prints a text.
+- [`test_web.py`](../tests/ctf/test_web.py) runs the worker under the real shell with the real store and [`fake_znet.py`](../tests/ctf/fake_znet.py), in the check `ctf-worker-tests`. It covers two players and a visitor, a third player, repeated and lost replies, an abandoned request next to its retry, slow and oversized requests, foreign and stale cookies, wrong `Host` and `Origin`, a store that fails, a radio that refuses or does not come up, the loss of the network, and Stop in every state, also with a radio that does not go down. For messages it covers each refusal, repeats and lost replies, the largest body, five at once with an award between them, and that nothing prints a text.
 - [`test_badge_page.py`](../tests/ctf/test_badge_page.py) plays the page in Chromium, in the check `ctf-page-tests`. [`badge_site.py`](../tests/ctf/badge_site.py) serves it with the worker's own code. Run alone, that file serves the page for a look by hand.
 
 ## What needs a badge and real phones
