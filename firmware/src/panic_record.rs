@@ -11,6 +11,13 @@ unsafe extern "C" {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    // An interrupt that panics on this core before the reboot would find
+    // PANICKING set and wait below for ever.
+    #[cfg(target_arch = "arm")]
+    // SAFETY: masks interrupts on a core that never returns from here.
+    unsafe {
+        core::arch::asm!("cpsid i", options(nostack, preserves_flags));
+    }
     // The first core owns the record even if both cores panic.
     static PANICKING: AtomicBool = AtomicBool::new(false);
     if !PANICKING.swap(true, Ordering::Relaxed) {
