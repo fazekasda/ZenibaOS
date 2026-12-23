@@ -270,14 +270,30 @@ static void guard_step(void) {
 }
 
 // The interrupt waits for the watchdog. The badge restarts, and its next boot reads
-// the cause.
+// the cause. After the first turn of that wait the other core, which may still run
+// after a fault, drives the pin high and stops the watchdog, and the time runs on. The
+// second turn has to have undone both.
 void ctr_guard_spins(void) {
-    if (ctr_sio.gpio_clr != 1u << CYW43_PIN_WL_REG_ON || ctr_sio.gpio_hi_clr != 0) {
+    static int turn;
+    bool low = ctr_sio.gpio_clr == 1u << CYW43_PIN_WL_REG_ON && ctr_sio.gpio_hi_clr == 0;
+    if (turn++ == 0) {
+        if ((znc_fake_watchdog.ctrl & WATCHDOG_CTRL_ENABLE_BITS) == 0 || znc_fake_watchdog.load > 100000u
+            || (znc_fake_psm.wdsel | PSM_WDSEL_ROSC_BITS | PSM_WDSEL_XOSC_BITS) != PSM_WDSEL_BITS) {
+            defect("the guard does not restart the badge");
+        }
+        if (!low) {
+            defect("the guard left the radio on");
+        }
+        ctr_sio.gpio_clr = 0;
+        znc_fake_watchdog.ctrl &= ~WATCHDOG_CTRL_ENABLE_BITS;
+        ticks_ms += 100;
+        return;
+    }
+    if (!low) {
         defect("the guard left the radio on");
     }
-    if ((znc_fake_watchdog.ctrl & WATCHDOG_CTRL_ENABLE_BITS) == 0 || znc_fake_watchdog.load > 100000u
-        || (znc_fake_psm.wdsel | PSM_WDSEL_ROSC_BITS | PSM_WDSEL_XOSC_BITS) != PSM_WDSEL_BITS) {
-        defect("the guard does not restart the badge");
+    if ((znc_fake_watchdog.ctrl & WATCHDOG_CTRL_TRIGGER_BITS) == 0) {
+        defect("the guard does not ask for the restart itself");
     }
     uint8_t caller = 0, step = 0;
     bool earlier = false;

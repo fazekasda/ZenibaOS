@@ -178,7 +178,7 @@ mutants=(
   "lease of a gone client@@ || !listed(mac, macs, n)) {@@) {"
   "lease of a gone client@@    memset(d->waiting, 0, sizeof(d->waiting));\n    d->send_router@@    d->send_router"
   "identifier redaction@@    if (len < DHCP_MIN_SIZE@@    printf(\"%u\", (unsigned)len);\n    if (len < DHCP_MIN_SIZE"
-  "deinit@@    memset(d->lease, 0, sizeof(d->lease));\n    memset(d->waiting, 0, sizeof(d->waiting));\n    d->send_router = false;\n    d->send_dns = false;\n    d->status = -MP_ENODEV;@@    d->send_router = false;\n    d->send_dns = false;\n    d->status = -MP_ENODEV;"
+  "lease of a gone client@@    memset(d->lease, 0, sizeof(d->lease));\n    memset(d->waiting, 0, sizeof(d->waiting));\n    d->send_router = false;\n    d->send_dns = false;\n    d->status = -MP_ENODEV;@@    d->send_router = false;\n    d->send_dns = false;\n    d->status = -MP_ENODEV;"
   "bind@@        udp_remove(d->udp);\n        d->udp = NULL;@@        d->udp = NULL;"
   "deinit@@    return d->udp != NULL ? 0 : d->status != 0 ? d->status : -MP_ENODEV;@@    return d->udp != NULL ? 0 : d->status;"
   "malformed input@@        || dhcp_msg.op != BOOTREQUEST\n@@\n"
