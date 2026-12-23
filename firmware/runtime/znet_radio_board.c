@@ -22,7 +22,9 @@ void znx_xfer_interrupt(uint32_t *ended);
 
 static struct {
     bool init;
+    #if !ZNR_HOTSPOT_ONLY
     zn_station_t station;
+    #endif
     zn_ap_t ap;
     bool dhcp_up;
     // The one awaited action: the kind of the last run.
@@ -43,12 +45,14 @@ static bool hardware_here(void) {
     return false;
 }
 
+#if !ZNR_HOTSPOT_ONLY
 static void wipe(void *p, size_t n) {
     volatile uint8_t *q = (volatile uint8_t *)p;
     while (n--) {
         *q++ = 0;
     }
 }
+#endif
 
 static void decide(const znx_radio_event_t *ev) {
     B.ev = *ev;
@@ -63,6 +67,7 @@ static void begin(uint8_t kind) {
     B.stats.runs++;
 }
 
+#if !ZNR_HOTSPOT_ONLY
 // A refusal of a join is reported once, by the next observation. Reading it
 // here keeps it from failing the next station start.
 static void drain_refusal(void) {
@@ -71,6 +76,7 @@ static void drain_refusal(void) {
         B.stats.refusals_drained++;
     }
 }
+#endif
 
 static void station_failed(uint8_t cause) {
     znx_radio_event_t ev;
@@ -91,6 +97,7 @@ static void ap_failed(uint8_t cause, int32_t dhcp_status) {
 
 // ---- station start -------------------------------------------------------------
 
+#if !ZNR_HOTSPOT_ONLY
 // Reads the join. Only a finished join decides; joining, or associated without
 // an address yet, waits for the next poll or the adapter's deadline.
 static void station_decide(void) {
@@ -166,6 +173,7 @@ static void run_start_station(const znr_target_t *t) {
         station_failed(ZN_LINK_CAUSE_DRIVER);
     }
 }
+#endif
 
 // ---- access point start ----------------------------------------------------------
 
@@ -232,10 +240,18 @@ static void run_action(uint8_t kind, uint8_t protected_request, const znr_target
         uint32_t ended = 0;
         znx_xfer_interrupt(&ended);
         B.stats.retire_ended += ended;
+        #if ZNR_HOTSPOT_ONLY
+        // A station that left its network keeps its interface, and no access point
+        // starts beside it. So the radio loses its power here too. A chip that
+        // keeps it shows in CLEAR, which reports what is left.
+        zrb_retire();
+        (void)zrb_radio_off();
+        #endif
         ev.kind = ZNX_RADIO_EV_RETIRED;
         decide(&ev);
         break;
     }
+    #if !ZNR_HOTSPOT_ONLY
     case ZNX_RADIO_ACT_STOP_STATION:
         drain_refusal();
         (void)zn_station_run(&B.station, ZN_STATION_ACTION_LEAVE, NULL);
@@ -243,6 +259,14 @@ static void run_action(uint8_t kind, uint8_t protected_request, const znr_target
         ev.flag = zn_station_observe(&B.station, NULL).reading == ZN_STATION_IDLE ? 1 : 0;
         decide(&ev);
         break;
+    #else
+    // CLEAR found something that is not the access point.
+    case ZNX_RADIO_ACT_STOP_STATION:
+        ev.kind = ZNX_RADIO_EV_STOPPED;
+        ev.flag = zrb_radio_off() ? 1 : 0;
+        decide(&ev);
+        break;
+    #endif
     case ZNX_RADIO_ACT_STOP_AP:
         if (B.dhcp_up) {
             zrb_dhcp_stop();
@@ -253,11 +277,22 @@ static void run_action(uint8_t kind, uint8_t protected_request, const znr_target
         // zn_ap_observe is not used: it gates on the logical active flag, which
         // the stop clears first.
         int stop_rc = zn_ap_stop(&B.ap);
+        #if ZNR_HOTSPOT_ONLY
+        // The driver drops the radio's errors, so its word does not show that the
+        // access point is down. A chip without power does.
+        stop_rc = zrb_radio_off() ? ZN_AP_OK : ZN_AP_DRIVER;
+        #endif
         ev.kind = ZNX_RADIO_EV_STOPPED;
         ev.flag = stop_rc == ZN_AP_OK ? 1 : 0;
         decide(&ev);
         break;
     case ZNX_RADIO_ACT_CLEAR: {
+        #if ZNR_HOTSPOT_ONLY
+        ev.kind = ZNX_RADIO_EV_CLEARED;
+        ev.station = zrb_radio_off() ? 0 : 1;
+        decide(&ev);
+        break;
+        #else
         zn_link_snapshot_t s;
         memset(&s, 0, sizeof s);
         zn_station_observation_t o = zn_station_observe(&B.station, &s);
@@ -272,9 +307,14 @@ static void run_action(uint8_t kind, uint8_t protected_request, const znr_target
         ev.torn_dns = (s.valid & ZN_LINK_HAS_DNS) != 0 ? 1 : 0;
         decide(&ev);
         break;
+        #endif
     }
     case ZNX_RADIO_ACT_START_STATION:
+        #if ZNR_HOTSPOT_ONLY
+        station_failed(ZN_LINK_CAUSE_DRIVER); // the rules have no reason to ask
+        #else
         run_start_station(t);
+        #endif
         break;
     case ZNX_RADIO_ACT_START_AP:
         run_start_ap(protected_request, t);
@@ -321,6 +361,12 @@ static uint32_t p_vm_epoch(void *ctx) {
 // state; this checks the bytes and the channel range.
 static int p_check_target(void *ctx, const znr_target_t *t) {
     (void)ctx;
+    #if ZNR_HOTSPOT_ONLY
+    if (t->kind != ZNR_TARGET_OFF &&
+        (t->kind != ZNR_TARGET_HOTSPOT || !t->has_key || t->channel % 4 != 1)) { // 1, 5, 9, 13
+        return 0;
+    }
+    #endif
     switch (t->kind) {
     case ZNR_TARGET_OFF:
         return 1;
@@ -382,9 +428,11 @@ static int p_poll(void *ctx, uint8_t kind, znx_radio_event_t *ev) {
         if (!hardware_here()) {
             return 0;
         }
+        #if !ZNR_HOTSPOT_ONLY
         if (kind == ZNX_RADIO_ACT_START_STATION) {
             station_decide();
         }
+        #endif
         if (!B.decided) {
             return 0;
         }
@@ -400,18 +448,27 @@ static void p_fill(void *ctx, zn_link_snapshot_t *snapshot) {
     if (!hardware_here()) {
         return;
     }
+    #if !ZNR_HOTSPOT_ONLY
     // Publishing reads the link without consuming it: a refusal, the renumber
     // signal or the NO_ADDRESS step of a changed address must reach the next
     // observation (zn_station_snapshot).
     zn_station_snapshot(&B.station, snapshot);
+    #endif
     if (zn_ap_observe(&B.ap, NULL)) {
         (void)zn_ap_observe(&B.ap, snapshot);
+        if (B.dhcp_up) {
+            snapshot->dhcp = ZN_LINK_DHCP_SERVER;
+        }
     }
 }
 
 static void p_publish(void *ctx, const zn_link_snapshot_t *snapshot, zn_status_t error) {
     (void)ctx;
+    #if ZNR_HOTSPOT_ONLY
+    zrb_publish(snapshot, error);
+    #else
     znr_publish_link(snapshot, error);
+    #endif
 }
 
 static void p_reboot(void *ctx) {
@@ -423,6 +480,10 @@ static void p_reboot(void *ctx) {
 // CYW43 country change belongs to the runtime binding, so it is refused.
 static int p_configure(void *ctx, const znr_config_t *config) {
     (void)ctx;
+    #if ZNR_HOTSPOT_ONLY
+    (void)config;
+    return ZNR_E_NOTSUP; // power saving is the station's, in Settings
+    #else
     if (!hardware_here()) {
         return ZNR_E_BUSY;
     }
@@ -438,6 +499,7 @@ static int p_configure(void *ctx, const znr_config_t *config) {
         }
     }
     return ZNR_OK;
+    #endif
 }
 
 static int p_clients(void *ctx, uint8_t macs[][6], uint32_t cap) {
@@ -452,14 +514,20 @@ static int p_clients(void *ctx, uint8_t macs[][6], uint32_t cap) {
 static void p_capabilities(void *ctx, znr_caps_t *out) {
     (void)ctx;
     memset(out, 0, sizeof *out);
+    #if ZNR_HOTSPOT_ONLY
+    out->flags = ZNR_CAP_HOTSPOT_PROTECTED | ZNR_CAP_CLIENT_LIST;
+    #else
     out->flags = ZNR_CAP_STATION | ZNR_CAP_HOTSPOT_OPEN | ZNR_CAP_HOTSPOT_PROTECTED |
         ZNR_CAP_CLIENT_LIST;
+    #endif
     int max = zn_ap_max_stations(&B.ap);
     out->max_clients = max > 0 && max < 255 ? (uint8_t)max : 0;
     out->channel_min = ZN_AP_CHANNEL_MIN;
     out->channel_max = ZN_AP_CHANNEL_MAX;
     // Power off and power saving only; balanced is refused in configure.
+    #if !ZNR_HOTSPOT_ONLY
     out->power_modes = (uint8_t)((1u << ZNR_POWER_OFF) | (1u << ZNR_POWER_SAVE));
+    #endif
 }
 
 // ---- public ---------------------------------------------------------------------
@@ -471,7 +539,9 @@ int znr_radio_board_start(void) {
     if (B.init) {
         return ZNR_E_INVAL;
     }
+    #if !ZNR_HOTSPOT_ONLY
     zn_station_init(&B.station, zrb_cyw43());
+    #endif
     zn_ap_init(&B.ap, zrb_cyw43());
     znr_radio_ports_t p;
     memset(&p, 0, sizeof p);

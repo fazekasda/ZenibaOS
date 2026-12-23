@@ -116,6 +116,70 @@ static void boot_order(void) {
     puts("ok   boot order: init, board start, then the table is bound; Settings bound");
 }
 
+// CTF12: the network service starts again in one power cycle. The rules are reset
+// first, and only then can a guest reach the radio. Nothing else runs.
+static void resume_after_quiesce(void) {
+    fk_reset();
+    boot_ok();
+    for (uint32_t i = 1; i <= 3; i++) {
+        CHECK(znr_lifecycle_quiesce(NULL, 0, 0));
+        CHECK(fk_bound_table() == NULL);
+        clear_log();
+        fk_quiet_pending = 2; // the reset finds a stop to wait for
+        CHECK(znr_lifecycle_resume());
+        EXPECT_LOG("reset", "bind:table");
+        CHECK(fk_quiet_pending == 0);
+        CHECK(znr_lifecycle_bound() && fk_bound_table() == znr_radio_dispatch_table());
+        CHECK(znr_lifecycle_stats().resumes == i);
+        clear_log();
+        // A guest's call reaches core 0 again.
+        struct caller c = {0};
+        pthread_t t = post_claim_n(&c, i);
+        znr_lifecycle_poll();
+        CHECK(pthread_join(t, NULL) == 0);
+        CHECK(c.rc == ZNR_OK);
+    }
+    CHECK(znr_lifecycle_stats().boots == 1);
+    puts("ok   resume: reset, quiet, admission open, then the table; three times");
+}
+
+static void resume_refusals(void) {
+    fk_reset();
+    CHECK(!znr_lifecycle_resume()); // before any boot
+    boot_ok();
+    CHECK(!znr_lifecycle_resume()); // while bound
+    CHECK(znr_lifecycle_bound());
+    CHECK(znr_lifecycle_quiesce(NULL, 0, 0));
+    clear_log();
+    fk_set_core(1);
+    CHECK(!znr_lifecycle_resume()); // off core 0
+    fk_set_core(0);
+    CHECK(fk_log_count() == 0 && fk_bound_table() == NULL);
+    CHECK(znr_lifecycle_stats().resume_refused == 3);
+    CHECK(znr_lifecycle_resume()); // the refusals changed nothing
+    // A teardown that proves nothing leaves only a reboot.
+    fk_never_quiet = 1;
+    CHECK(!znr_lifecycle_quiesce(NULL, 0, 0));
+    fk_never_quiet = 0;
+    clear_log();
+    CHECK(!znr_lifecycle_resume());
+    CHECK(fk_log_count() == 0 && fk_bound_table() == NULL);
+    puts("ok   resume refused: before boot, while bound, off core 0, after a failed quiesce");
+}
+
+static void resume_not_quiet_fails_closed(void) {
+    fk_reset();
+    boot_ok();
+    CHECK(znr_lifecycle_quiesce(NULL, 0, 0));
+    fk_never_quiet = 1;
+    CHECK(!znr_lifecycle_resume());
+    CHECK(fk_bound_table() == NULL && !znr_lifecycle_bound());
+    fk_never_quiet = 0;
+    CHECK(!znr_lifecycle_resume());
+    CHECK(znr_lifecycle_boot() == ZNR_E_INVAL);
+    puts("ok   resume with a radio that is not quiet: nothing bound, no second try");
+}
+
 static void init_fails_closed(void) {
     fk_reset();
     fk_claims_fail = 1;
@@ -907,6 +971,9 @@ struct scenario {
 
 static const struct scenario scenarios[] = {
     {"boot_order", boot_order},
+    {"resume_after_quiesce", resume_after_quiesce},
+    {"resume_refusals", resume_refusals},
+    {"resume_not_quiet_fails_closed", resume_not_quiet_fails_closed},
     {"init_fails_closed", init_fails_closed},
     {"board_fails_closed", board_fails_closed},
     {"boot_refused_off_core0", boot_refused_off_core0},

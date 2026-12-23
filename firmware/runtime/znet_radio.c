@@ -239,6 +239,11 @@ static mp_obj_t znr_capabilities(void) {
     znr_caps_t c;
     memset(&c, 0, sizeof(c));
     svc->capabilities(service_ctx, &c);
+    #if ZNR_HOTSPOT_ONLY
+    if (c.channel_max == 0) { // core 0 did not answer in time
+        mp_raise_OSError(MP_EBUSY);
+    }
+    #endif
     mp_obj_t d = mp_obj_new_dict(12);
     store(d, MP_QSTR_abi, MP_OBJ_NEW_SMALL_INT(ZN_ABI_VERSION));
     store(d, MP_QSTR_station, mp_obj_new_bool(c.flags & ZNR_CAP_STATION));
@@ -275,6 +280,11 @@ static mp_obj_t znr_claim_radio(size_t n_args, const mp_obj_t *pos_args, mp_map_
     uint32_t generation;
     zi_port_bound(&slot, &generation);
     const znr_service_t *svc = need_service();
+    #if ZNR_HOTSPOT_ONLY
+    if (!znr_port_may_claim(slot)) {
+        mp_raise_OSError(MP_EPERM);
+    }
+    #endif
     znr_grant_t grant;
     memset(&grant, 0, sizeof(grant));
     int fresh = 0;
@@ -371,6 +381,7 @@ static void set_channel(znr_target_t *t, mp_obj_t o) {
     t->channel = (uint8_t)c;
 }
 
+#if !ZNR_HOTSPOT_ONLY
 static void set_bssid(znr_target_t *t, mp_obj_t o) {
     if (o == mp_const_none) {
         return;
@@ -384,6 +395,7 @@ static void set_bssid(znr_target_t *t, mp_obj_t o) {
     memcpy(t->bssid, p, 6);
     t->has_bssid = 1;
 }
+#endif
 
 static mp_obj_t send_target(radio_t *self, const znr_service_t *svc, znr_target_t *t) {
     count(&stats.switches);
@@ -418,6 +430,11 @@ static mp_obj_t radio_hotspot(size_t n_args, const mp_obj_t *pos_args, mp_map_t 
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args, 3, allowed, a);
     const znr_service_t *svc;
     radio_t *self = holder_self(pos_args[0], &svc);
+    #if ZNR_HOTSPOT_ONLY
+    if (a[1].u_obj == mp_const_none) {
+        mp_raise_ValueError(MP_ERROR_TEXT("key required"));
+    }
+    #endif
     TARGET_BEGIN(t, ZNR_TARGET_HOTSPOT);
     set_ssid(&t, a[0].u_obj);
     set_key(&t, a[1].u_obj);
@@ -427,6 +444,7 @@ static mp_obj_t radio_hotspot(size_t n_args, const mp_obj_t *pos_args, mp_map_t 
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(radio_hotspot_obj, 2, radio_hotspot);
 
+#if !ZNR_HOTSPOT_ONLY
 static mp_obj_t radio_connect(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     static const mp_arg_t allowed[] = {
         { MP_QSTR_ssid, MP_ARG_OBJ, { .u_obj = mp_const_none } },
@@ -453,6 +471,7 @@ static mp_obj_t radio_connect(size_t n_args, const mp_obj_t *pos_args, mp_map_t 
     return send_target(self, svc, &t);
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(radio_connect_obj, 1, radio_connect);
+#endif
 
 static mp_obj_t radio_off(mp_obj_t self_in) {
     const znr_service_t *svc;
@@ -494,6 +513,7 @@ static mp_obj_t radio_clients(mp_obj_t self_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(radio_clients_obj, radio_clients);
 
+#if !ZNR_HOTSPOT_ONLY
 static mp_obj_t radio_configure(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     static const mp_arg_t allowed[] = {
         { MP_QSTR_power, MP_ARG_OBJ, { .u_obj = mp_const_none } },
@@ -534,6 +554,7 @@ static mp_obj_t radio_configure(size_t n_args, const mp_obj_t *pos_args, mp_map_
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(radio_configure_obj, 1, radio_configure);
+#endif
 
 static void radio_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
     if (dest[0] == MP_OBJ_NULL && attr == MP_QSTR_takeover) {
@@ -546,11 +567,13 @@ static void radio_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
 
 static const mp_rom_map_elem_t radio_locals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_hotspot), MP_ROM_PTR(&radio_hotspot_obj) },
+    #if !ZNR_HOTSPOT_ONLY
     { MP_ROM_QSTR(MP_QSTR_connect), MP_ROM_PTR(&radio_connect_obj) },
+    { MP_ROM_QSTR(MP_QSTR_configure), MP_ROM_PTR(&radio_configure_obj) },
+    #endif
     { MP_ROM_QSTR(MP_QSTR_off), MP_ROM_PTR(&radio_off_obj) },
     { MP_ROM_QSTR(MP_QSTR_release), MP_ROM_PTR(&radio_release_obj) },
     { MP_ROM_QSTR(MP_QSTR_clients), MP_ROM_PTR(&radio_clients_obj) },
-    { MP_ROM_QSTR(MP_QSTR_configure), MP_ROM_PTR(&radio_configure_obj) },
 };
 static MP_DEFINE_CONST_DICT(radio_locals, radio_locals_table);
 

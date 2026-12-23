@@ -1,0 +1,225 @@
+--- a/firmware/runtime/zeniba_net_service.c
++++ b/firmware/runtime/zeniba_net_service.c
+@@ -72,6 +72,8 @@
+ #include "zeniba_wifi_native.h"
+ #include "znet_http_lwip.h"
+ #include "znet_http_server.h"
++#include "znet_ctf_radio.h"
++#include "znet_radio.h"
+
+ #ifndef ZNS_COUNTRY
+ #define ZNS_COUNTRY ((uint32_t)'X' | ((uint32_t)'X' << 8)) // worldwide, revision 0
+@@ -229,6 +231,10 @@
+     bool published;
+     zn_link_snapshot_t last;
+     znx_link_t link;
++    // The sequence number of the resumed station. While it stands still, the end
++    // of the access point stays published, with its cause (CTF12).
++    bool resumed;
++    uint32_t resumed_sequence;
+     zn_resolver_t res;
+     zn_udp_t udp;
+     zn_time_t tm;
+@@ -313,6 +319,12 @@
+ }
+
+ static void publish(const zn_link_snapshot_t *snap, uint32_t sequence) {
++    if (S.resumed) {
++        if (sequence == S.resumed_sequence) {
++            return;
++        }
++        S.resumed = false;
++    }
+     zn_link_snapshot_t a = *snap, b = S.last;
+     a.rssi = b.rssi = 0;
+     if (S.published && S.published_sequence == sequence && memcmp(&a, &b, sizeof a) == 0) {
+@@ -322,7 +334,7 @@
+     S.published_sequence = sequence;
+     S.last = *snap;
+     S.stats.publishes++;
+-    znb_publish(snap, ZN_STATUS_OK);
++    znr_publish_link(snap, ZN_STATUS_OK);
+ }
+
+ // One observation of the radio, its rules, the action, the epoch and the
+@@ -350,6 +362,44 @@
+     publish(&snap, S.link.sequence);
+ }
+
++// ---- the station and the access point (CTF12, znet_ctf_radio.h) --------------
++
++static void radio_station_off(void) {
++    uint32_t now = mp_hal_ticks_ms();
++    run_action(znx_station_step(now, 2, 0, 0, 0));
++    wipe_config();
++    S.resumed = false;
++    observe(now);
++}
++
++static void radio_station_resume(uint32_t epoch, uint32_t sequence) {
++    // The driver lost its power, so the adapter starts over. Its power saving is
++    // the wearer's and applies at the next join.
++    bool power_save = S.st.power_save;
++    zn_station_init(&S.st, &cyw43_state);
++    S.st.power_save = power_save;
++    znx_station_resume(mp_hal_ticks_ms(), 1, epoch, sequence);
++    znx_station_link(&S.link);
++    S.resumed = true;
++    S.resumed_sequence = S.link.sequence;
++}
++
++static void radio_interface(uint32_t epoch, uint32_t address) {
++    if (epoch != S.epoch) {
++        new_interface_epoch(epoch);
++    }
++    znhl_interface(epoch, address);
++}
++
++static void radio_published(uint32_t *epoch, uint32_t *sequence) {
++    *epoch = S.epoch;
++    *sequence = S.published_sequence;
++}
++
++static const znrc_port_t radio_port = {
++    radio_station_off, radio_station_resume, radio_interface, radio_published,
++};
++
+ // ---- the stream calls of the transfer table ---------------------------------
+
+ int32_t zns_utc_year(void) {
+@@ -978,7 +1028,7 @@
+     znx_time_reset();
+     zn_time_init(&S.tm, &time_rules, &tp, &S.res, &S.udp);
+     zn_tcp_connect_init(&S.tcn, signal_none, NULL);
+-    zn_tcp_rx_init(&S.rx, signal_none, NULL, TCP_WND, 2u * (TCP_WND / TCP_MSS) + 8u);
++    zn_tcp_rx_init(&S.rx, signal_none, NULL, TCP_WND, ZNS_RX_PBUFS); // znet_ctf_lwip.h
+     zn_tcp_rx_hooks_t hooks = {tx_sent, tx_poll, NULL};
+     zn_tcp_rx_hooks(&S.rx, &hooks);
+     zn_tcp_close_init(&S.cl);
+@@ -993,13 +1043,15 @@
+     znhl_start(&http);
+     znh_service_started();
+     zwn_attach(&settings_service);
++    znrc_start(&radio_port);
+     S.running = true;
+     S.stats.starts++;
+     return true;
+ }
+
+-// Order: transfers, HTTP servers, time query, scan, link, the handover, the
+-// bindings. The servers end while the link is up, so their peers see it.
++// Order: the access point, transfers, HTTP servers, time query, scan, link, the
++// handover, the bindings. The servers end while the station is up, so their peers
++// see it. Those of the access point end with its power.
+ // Every caller holds the watchdog cover (zeniba_net_cover.h); each step is
+ // recorded, so a hang reboots the badge and names the step it stopped in.
+ static void stop_service(void) {
+@@ -1007,6 +1059,9 @@
+         return;
+     }
+     S.running = false;
++    // Before the Settings service goes: it changes only with the access point down.
++    znc_step(ZNC_STEP_RADIO);
++    znrc_stop();
+     znc_step(ZNC_STEP_SETTINGS);
+     zwn_attach(NULL);
+     znc_step(ZNC_STEP_LEGACY);
+@@ -1049,8 +1104,13 @@
+     }
+     uint32_t now = mp_hal_ticks_ms();
+     S.stats.steps++;
+-    observe(now);
+-    int link = link_number(&S.link);
++    // The access point has the interface while it is engaged: the station is not
++    // observed, and for time, scans and transfers there is no network.
++    znrc_step();
++    if (!znrc_engaged()) {
++        observe(now);
++    }
++    int link = znrc_engaged() ? 0 : link_number(&S.link);
+     zn_time_step(&S.tm, (uint8_t)link, link == 2);
+     zn_scansvc_step(now);
+     CYW43_THREAD_ENTER
+@@ -1104,6 +1164,9 @@
+     bool earlier;
+     if (!hang_logged && znc_report(&caller, &step, &earlier)) {
+         hang_logged = true;
++        if (caller == ZNC_CALLER_UNATTENDED) {
++            mp_printf(&mp_plat_print, "ZenibaOS: core 0 stopped or a core faulted with the access point up; its power was cut and the badge rebooted\n");
++        } else
+         mp_printf(&mp_plat_print, "ZenibaOS: network shutdown (%s) hung at step %s%s; the watchdog rebooted\n",
+             znc_caller_name(caller), znc_step_name(step), earlier ? " (another watchdog's deadline)" : "");
+     }
+--- a/firmware/runtime/zeniba_net_cover.h
++++ b/firmware/runtime/zeniba_net_cover.h
+@@ -58,6 +58,7 @@
+ #define ZNC_CALLER_SOFT_RESET 1u
+ #define ZNC_CALLER_SHUTDOWN 2u
+ #define ZNC_CALLER_VM_END 3u
++#define ZNC_CALLER_UNATTENDED 4u // no shutdown: znet_ctf_guard.c (CTF12)
+
+ // The steps, in the order the stretch runs them. The values are recorded in
+ // the watchdog scratch record; keep them stable.
+@@ -78,13 +79,18 @@
+ #define ZNC_STEP_VOLUME 15u        // zpv_detach
+ #define ZNC_STEP_ZNET 16u          // znb_reset
+ #define ZNC_STEP_TEST_STALL 17u    // the test-only stuck shutdown image
+-#define ZNC_STEPS 18u
++#define ZNC_STEP_RADIO 18u         // the access point down (CTF12)
++#define ZNC_STEPS 19u
+
+ void znc_arm(uint8_t caller);
+ void znc_step(uint8_t step);
+ void znc_disarm(void);
+ bool znc_armed(void);
+
++// The words for scratch 0, 1 and 4 that tell the next boot of a reset which another
++// watchdog makes (znet_ctf_guard.c).
++void znc_prepare(uint8_t caller, uint8_t step, uint32_t words[3]);
++
+ // Reads the record a watchdog reset left, once per hardware boot, and clears
+ // it. Scratch 0 and 1 are cleared only when they hold a record of ours (its
+ // magic and check word); a guest's words stay. A record counts as a hang
+--- a/firmware/runtime/zeniba_net_cover.c
++++ b/firmware/runtime/zeniba_net_cover.c
+@@ -123,6 +123,12 @@
+     return cover.depth != 0;
+ }
+
++void znc_prepare(uint8_t caller, uint8_t step, uint32_t words[3]) {
++    words[0] = ZNC_RECORD_MAGIC | ((uint32_t)caller << 8) | step;
++    words[1] = ~words[0] ^ ZNC_RECORD_CHECK;
++    words[2] = ZNC_SDK_NON_REBOOT_MAGIC;
++}
++
+ void znc_boot(void) {
+     if (boot.read) {
+         return;
+@@ -143,7 +149,7 @@
+     bool hang = (watchdog_hw->reason & WATCHDOG_REASON_TIMER_BITS) != 0
+         && watchdog_hw->scratch[4] == ZNC_SDK_NON_REBOOT_MAGIC
+         && (record & 0xe000u) == 0
+-        && caller >= ZNC_CALLER_SOFT_RESET && caller <= ZNC_CALLER_VM_END
++        && caller >= ZNC_CALLER_SOFT_RESET && caller <= ZNC_CALLER_UNATTENDED
+         && step >= ZNC_STEP_ARMED && step < ZNC_STEPS;
+     watchdog_hw->scratch[0] = 0;
+     watchdog_hw->scratch[1] = 0;
+@@ -179,15 +185,15 @@
+ }
+
+ const char *znc_caller_name(uint8_t caller) {
+-    static const char *const names[] = {"?", "soft reset", "shutdown", "vm end"};
+-    return caller <= ZNC_CALLER_VM_END ? names[caller] : names[0];
++    static const char *const names[] = {"?", "soft reset", "shutdown", "vm end", "unattended"};
++    return caller <= ZNC_CALLER_UNATTENDED ? names[caller] : names[0];
+ }
+
+ const char *znc_step_name(uint8_t step) {
+     static const char *const names[ZNC_STEPS] = {
+         "?", "armed", "operations", "net life", "settings", "legacy", "transfers", "time",
+         "scan", "leave", "observe", "sockets", "handover", "wipe", "settings reset", "volume",
+-        "znet", "test stall",
++        "znet", "test stall", "access point",
+     };
+     return step < ZNC_STEPS ? names[step] : names[0];
+ }

@@ -156,6 +156,29 @@ void spin_unlock(spin_lock_t *lock, uint32_t saved) {
     held[lock->id] = 0;
 }
 
+// The serial lock is a mutex: a real one leaves interrupts on, so it must never be
+// taken with a spin lock held.
+void mutex_init(mutex_t *m) {
+    m->ready = true;
+    m->held = false;
+}
+
+void mutex_enter_blocking(mutex_t *m) {
+    if (!m->ready || m->held || held[0] || held[1] || held[2] || held[3]) {
+        fprintf(stderr, "FAIL the mutex is taken before init, while held or inside a spin lock\n");
+        _Exit(1);
+    }
+    m->held = true;
+}
+
+void mutex_exit(mutex_t *m) {
+    if (!m->held) {
+        fprintf(stderr, "FAIL the mutex is released without its take\n");
+        _Exit(1);
+    }
+    m->held = false;
+}
+
 // ---- CYW43 and DHCP (the runtime links them; the lifecycle never reaches them) --
 
 cyw43_t cyw43_state;

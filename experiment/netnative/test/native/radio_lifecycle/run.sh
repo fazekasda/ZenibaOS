@@ -19,7 +19,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 cc=${CC:-gcc}
 cflags=(-std=c11 -Wall -Wextra -Werror -pedantic -D_POSIX_C_SOURCE=200809L)
 scenarios=(
-  boot_order init_fails_closed board_fails_closed boot_refused_off_core0 boot_twice_refused
+  boot_order resume_after_quiesce resume_refusals resume_not_quiet_fails_closed
+  init_fails_closed board_fails_closed boot_refused_off_core0 boot_twice_refused
   poll_serves_core1_on_core0 poll_off_core0_noop poll_gap quiesce_order quiesce_drops_posted
   quiesce_off_core0_refused quiesce_before_boot vm_reset_core0 saved_record_sync
   saved_changed_forgets settings_busy_bits unbound_settings_fail_closed
@@ -61,6 +62,11 @@ mutant_label=(
   'wipe_always_forgets_record'
   'forget_after_unlock'
   'drop_after_unlock'
+  'resume_without_proof'
+  'resume_keeps_old_rules'
+  'resume_ignores_quiet'
+  'failed_teardown_can_resume'
+  'resume_before_reset'
 )
 mutant_edit=(
   's/(    znr_radio_runtime_bind_settings\(znr_lifecycle_settings_busy\);\n    L\.board_called = true;\n)(    int rc = znr_radio_board_start\(\);\n)/$1    znr_bind(znr_radio_dispatch_table(), NULL);\n$2/'
@@ -88,6 +94,11 @@ mutant_edit=(
   's/    if \(pending\) \{\n        forget_joined\(\);/    if (pending || 1) {\n        forget_joined();/'
   's/    if \(pending\) \{\n        forget_joined\(\);\n    \}\n    zwn_port_unlock\(\);\n/    zwn_port_unlock();\n    if (pending) {\n        forget_joined();\n    }\n/'
   's/(    znr_saved_join_drop\(&pending_join\);\n)(    if \(pending\) \{\n        forget_joined\(\);\n    \}\n    zwn_port_unlock\(\);\n)/$2$1/'
+  's/ \|\| L\.bound \|\| !L\.quiet\) \{/ || L.bound) {/'
+  's/    s->reset\(NULL\);\n    if \(!drive_to_quiet/    if (!drive_to_quiet/'
+  's/    if \(!drive_to_quiet\(\) \|\| /    if (/'
+  's/    L\.quiet = false; \/\/ no resume either: only a reboot helps\n//; s/    L\.quiet = false; \/\/ a new teardown must prove it again\n//'
+  's/(    s->reset\(NULL\);\n)(    if \(!drive_to_quiet\(\) .*?\n    \}\n    znr_bind\(znr_radio_dispatch_table\(\), NULL\);\n)/$2$1/s'
 )
 
 # The tree is the directories the test reads, laid out as in the repository.

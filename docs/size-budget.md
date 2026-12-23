@@ -70,7 +70,7 @@ SET10's System page, measured on `v1/SET10-system` from `main` at `10ef699` (the
 
 ## The CTF networking image
 
-`tufty2350-ctf` is outside these budgets. Its limit is the 327,680 B reserve of the native networking images, which its [audit](../experiment/netnative/audit.py) checks on the linked image. It is 160,096 B above it. Every later change keeps the image above the reserve or states the shortfall in `CTF_SHORT` ([rule](ctf-flash.md#rule)).
+`tufty2350-ctf` is outside these budgets. Its limit is the 327,680 B reserve of the native networking images, which its [audit](../experiment/netnative/audit.py) checks on the linked image. It is 138,792 B above it. Every later change keeps the image above the reserve or states the shortfall in `CTF_SHORT` ([rule](ctf-flash.md#rule)).
 
 ## Tests
 

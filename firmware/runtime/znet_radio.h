@@ -52,6 +52,7 @@
 //    Every other failure leaves the radio at a safe mode.
 //  - Define znr_port_reboot() (the existing recovery path).
 //  - Build modznet.c with -DZNET_WITH_RADIO to add the entries below.
+//  - A ZNR_HOTSPOT_ONLY build defines znr_port_may_claim().
 
 #ifndef ZENIBA_ZNET_RADIO_H
 #define ZENIBA_ZNET_RADIO_H
@@ -83,6 +84,19 @@
 #define ZNR_E_INVAL (-3) // EINVAL
 #define ZNR_E_NOMEM (-4) // ENOMEM: a resource could not be reserved
 #define ZNR_E_NOTSUP (-5)
+
+// A build in which this binding runs only an access point (CTF12). The station
+// stays with the network service and Settings:
+//  - Radio has no connect() and no configure(). A station target is refused.
+//  - hotspot() needs a key: there is no open access point.
+//  - znr_port_may_claim() says who may claim.
+//  - The saved selection is never stored, so a release always ends offline.
+//  - The radio is without power before and after an access point, and off() is
+//    done only when that was read back (zrb_radio_off, znet_radio_board.h).
+//  - While the access point is up, Settings calls are refused.
+#ifndef ZNR_HOTSPOT_ONLY
+#define ZNR_HOTSPOT_ONLY 0
+#endif
 
 #define ZNR_SSID_MAX 32u
 #define ZNR_KEY_MIN 8u
@@ -179,6 +193,11 @@ typedef struct {
 
 // Port function: the controlled reboot through the recovery path.
 void znr_port_reboot(void);
+#if ZNR_HOTSPOT_ONLY
+// Port function: whether the instance bound to the calling core may claim the
+// radio. claim_radio() raises OSError(EPERM) if not.
+bool znr_port_may_claim(uint8_t slot);
+#endif
 
 void znr_bind(const znr_service_t *service, void *ctx);
 // Stores the snapshot as the answer of info() and publishes it to the watches.
