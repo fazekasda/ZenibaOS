@@ -133,7 +133,7 @@ bool zsr_leave(void) {
     return was;
 }
 
-// The hooks of k16-scheduled-span.patch in py/scheduler.c.
+// The hooks of k16-vm-abort-gate.patch in py/scheduler.c.
 void zeniba_sched_begin(void);
 void zeniba_sched_end(void);
 void zeniba_sched_begin(void) {
