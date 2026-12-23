@@ -1448,9 +1448,25 @@ def case_hotspot():
     see("a worker that does not answer", "NO REPLY")
     check(not link(), "takes it away, too")
     held.end()
+    # A twice before the reply to hello: the screen stays, and so does the look.
+    w.qr = BADGE
+    for label in ("LEADERBOARD", "INVITATION"):
+        to_name(sh)
+        enter(sh)
+        choose(sh, label)
+        held = Hold("hello")
+        tap(sh, A, A)
+        held.end()
+        check(sees("SCORES") or link(), "A, A leaves the screen up (%r)" % (words(),))
+        w.state = "off"
+        wait(sh, 5200)
+        see("A, A on %s, then the game ends" % label, "NO GAME")
+        check(not link(), "and no code is left")
+        w.state = "on"
+    tap(sh, B)
     w.qr = "http://" + "a" * 112 + "/"
     w.line = "l" * 52
-    tap(sh, B)
+    wait(sh, 5200)
     shows_code("the longest address", w.qr)
     tap(sh, UP)
     see("the longest line", "l" * 26)
@@ -1668,7 +1684,7 @@ def every_screen(sh, all):
         reach(sh, way, text)
         wait(sh, 178000)
         check(PANEL.ops != CARD, "%s: three minutes without a button" % name)
-        wait(sh, 47000)  # a countdown or a late reply starts them again
+        wait(sh, 2500)  # neither a countdown nor a reply starts them again
         check(PANEL.ops == CARD and app().view is None, "%s: then the name (%r)" % (name, words()))
         check1(z.operations(FG) == 0, "%s: without a timer" % name)
     check(z.occupant(WK) == gen, "the worker never stopped")
@@ -1800,6 +1816,15 @@ def case_memory():
             wait(sh, 300)
             short.end()
             check(PANEL.ops == want and app().view is None, "a lost button, %s in %s (%r)" % (mask, name, words()))
+    # A C behind the button that runs out of memory.
+    to_name(sh)
+    enter(sh)
+    short = Short(app(), "press")
+    z.post(FG, sh.fg_gen, k.EV_BUTTONS, DOWN)
+    z.post(FG, sh.fg_gen, k.EV_BUTTONS, C)
+    wait(sh, 300)
+    short.end()
+    check(PANEL.ops == QUIET and app().view is None, "a C behind it still opens the break (%r)" % (words(),))
     done(sh)
 
 

@@ -576,6 +576,8 @@ class View:
                     self.left = True
                 elif joining:
                     self.open()  # perhaps it has joined
+                elif s == QR or s == BOARD:
+                    self.wake(POLL, POLL_MS)  # still shown, so still looked after
             return
         step = 1 if mask == DOWN else -1
         if s in LISTS:

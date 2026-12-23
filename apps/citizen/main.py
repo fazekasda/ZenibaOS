@@ -230,12 +230,16 @@ class App:
             self.noted = []
         if left:
             return
-        noted, self.noted = self.noted, []
         if self.back:
             if self.screen not in (SETUP, BREAK):
                 self.show(BREAK if self.hide else NAME)
             self.back = self.flood = self.hide = False
             self.fresh = True
+        # If memory runs out below, the next drain() still knows of a C.
+        for item in self.noted:
+            if item & C:
+                self.hide = True
+        noted, self.noted = self.noted, []
         for item in noted:
             if item == TICK:
                 self.step()
@@ -243,6 +247,7 @@ class App:
                 self.press(item)
             elif self.screen == VIEW:
                 self.feed(REPLY)
+        self.hide = False
         self.settle()
 
     def step(self):
@@ -276,8 +281,10 @@ class App:
             self.dirty = True
         if self.fresh or new and not self.dirty:
             # The inactivity time starts once the screen is up: a QR code can
-            # take a while to make.
-            self.touch()
+            # take a while to make. A view also draws without a press, so there
+            # only a press starts it.
+            if self.screen != VIEW:
+                self.touch()
         self.fresh = self.moving = False
         self.arm()
 
@@ -410,6 +417,7 @@ class App:
         if GAMES[self.pick][-1] is None:
             self.view = game(time, replied)
             self.show(VIEW)
+            self.touch()
             self.feed(OPEN)
             return
         self.level, self.seed = level, seed
