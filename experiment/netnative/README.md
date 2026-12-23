@@ -472,7 +472,18 @@ its own task (P04, P05, P08), or a copy of the file on the volume. The names `ze
 `zeniba_wifi` and `zeniba_wifiscan` are native modules. The shell keeps its
 order and its offline recovery: a service that fails to start leaves the
 badge offline, as before. The shell and volume owner differ from V1 only by
-`patches/n45-shell-native-service.patch` and `n45-volumes-attach.patch`.
+`patches/n45-shell-native-service.patch`, `n45-volumes-attach.patch` and the
+K09 patches below.
+
+**Shell waits (K09).** `patches/k09-shell-tick.patch` applies on the N45
+shell, without fuzz. The launch, stop and registration waits poll the network
+with the same tick as the main loop, so it stays serviced during a 3 s wait.
+If the service's `shutdown()` raises, the shell keeps the service:
+`quiesce()` returns False, disk mode and the app-volume format are refused,
+and a later stop retries it. `patches/k09-power-message.patch` changes Sleep's
+refusal to "Shutdown incomplete". The netnative, full and CTF images take both
+patches. The V1 images keep their shell. `netnative-shell-workflow` runs the
+cases in `test/shell/k09_tick.py`.
 
 **Settings serialization.** Every call into the Settings rules takes a
 recursive cross-core lock (`zwn_port_lock`). The order is the lock, then
@@ -525,7 +536,8 @@ both images must contain the five reference pins by exact
 drvPath/outPath, every netnative-only input must be on the explicit input
 allow-list with a reason, and every other new input fails. The
 allow-listed source files (`lwip-dns-flush.patch`,
-`n45-shell-native-service.patch`, `n45-volumes-attach.patch`) are pinned
+`n45-shell-native-service.patch`, `n45-volumes-attach.patch`,
+`k09-shell-tick.patch`, `k09-power-message.patch`) are pinned
 by the plain SHA-256 of their regular-file bytes, name the repo file
 under `experiment/netnative/patches/`, and the audit hashes the actual
 store path found in the input set. The allow-listed input derivations
