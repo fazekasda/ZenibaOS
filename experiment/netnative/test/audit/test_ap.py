@@ -8,6 +8,7 @@ checked by tufty2350-ctf.
 import argparse
 import importlib.util
 import pathlib
+import struct
 import sys
 
 failures = []
@@ -105,7 +106,7 @@ def stack_tests(s):
             check(False, "%s is an error" % what)
 
     unknown(Code().add(*leaf).add("a", "push {r4, lr}", "pop {r4, pc}", "bl <leaf>", "pop {r4, pc}"), "no branch leads to the call")
-    unknown(Code().add("a", "sub.w sp, sp, #22264", "bx lr"), "more than all of core 0's stack")
+    unknown(Code().add("a", "sub.w sp, sp, #%d" % (s.STACK + 8), "bx lr"), "more than all of core 0's stack")
     unknown(Code().add("a", "sub.w sp, sp, #64", "b.n <a>"), "more than all of core 0's stack")
     unknown(Code().add("a", "push {r4, lr}", "blx r3", "pop {r4, pc}"), "no function gone", calls={"a": ["gone"]})
 
@@ -140,15 +141,75 @@ def stack_tests(s):
         "a", "push {r4, lr}", "bl <lwip_lock_acquire>", "bl <lwip_lock_release>", "bl <leaf>", "pop {r4, pc}")
     check(image(held).before_pendsv("a") == 72, "but after it")
 
+    img = image(Code().add(*leaf).add("a", "push {r4, lr}", "blx r3", "pop {r4, pc}"), calls={"a": ["gone", "leaf"]}, partial=True)
+    check(img.deepest("a")[0] == 72, "a partial image leaves out the targets that it does not have")
+
     good = dict({r: 5000 for r in s.ROOTS}, **{r + ", then PendSV": 1000 for r in s.ROOTS})
-    good.update({"PendSV, station": 4500, "PendSV, access point": 3000, "another interrupt": 300})
+    good.update({"PendSV, station": 4500, "PendSV, access point": 3000, "another interrupt": 300,
+                 "native calls": 6000, "native calls, then PendSV": 4000,
+                 "calls of the vendor": 5000, "calls of the vendor, then PendSV": 3000})
     check(not s.limits(good), "figures below the limits pass")
-    check(s.total(good) == s.PORT + s.PYTHON + s.BUILTIN + 1000 + 2 * s.EXCEPTION + 4500 + 300,
+    check(s.total(good) == s.PYTHON_LIMIT + s.PYTHON + s.BUILTIN + 4000 + 2 * s.EXCEPTION + 4500 + 300,
           "the sum has PendSV on the point where it can come in")
+    check(s.total(dict(good, **{"native calls": 9000})) == s.PYTHON_LIMIT + s.PYTHON + s.BUILTIN + 9000 + s.EXCEPTION + 300,
+          "or takes the deepest native call, if that is more")
     for what in good:
-        check(any(p.startswith(what + " takes") for p in s.limits(dict(good, **{what: 6000}))),
+        limit = s.LIMITS.get(what, s.LIMIT_BEFORE_PENDSV if what.endswith(", then PendSV") else s.LIMIT_ROOT)
+        check(any(p.startswith(what + " takes") for p in s.limits(dict(good, **{what: limit + 8}))),
               "%s over its limit fails (mutant)" % what)
-    check(s.STACK - s.MARGIN < s.total(dict(good, **{"PendSV, station": 6000})), "and the sum has a limit of its own")
+    free = s.STACK - s.MARGIN - s.total(good)
+    over = dict(good, **{"another interrupt": 300 + free + 8})
+    check(any("leaves less than" in p for p in s.limits(over)), "and the sum has a limit of its own (mutant)")
+    check(s.MARGIN >= 3072, "which keeps 3,072 bytes free")
+
+    def frames(*lines, ap=True, name="f"):
+        return s.frames(image(Code().add(name, *lines)), ap)
+    deep = ("sub.w sp, sp, #%d" % (s.FRAME + 8), "add.w sp, sp, #%d" % (s.FRAME + 8), "bx lr")
+    check(not frames("sub sp, #64", "add sp, #64", "bx lr"), "a small frame passes")
+    check(frames(*deep), "a frame over the limit fails (mutant)")
+    excepted = "znx_wifi_forget_all"
+    check(not frames(*deep, name=excepted), "unless FRAMES allows it")
+    check(frames(*deep, name=excepted, ap=False), "in the image that it names (mutant)")
+    check(frames("bx lr", name=excepted) == ["FRAMES names %s, which needs no exception" % excepted],
+          "an exception that is not needed fails")
+
+    def guard(stack=s.STACK, limit=s.PYTHON_LIMIT, msr="msr MSPLIM, r3", boot="zsg_boot_constructor", handler="zsg_fault"):
+        bottom = 0x20080000 - 0x4000
+        code = Code().add("main", "mov.w r1, #%d" % limit, "bx lr")
+        code.add("zsg_boot", msr, "bx lr", ".word 0x%x" % bottom)
+        code.add("zsg_boot_constructor", "b.w <zsg_boot>")
+        code.add("zsg_fault", "bx lr").add("other", "bx lr")
+        code.add("HardFault_Handler", "b.w <%s>" % handler)
+        places = {n: a for n, a, _ in code.functions}
+        vectors, inits = 0x10008000, 0x10009000
+        elf = elf_file({"__StackBottom": bottom, "__StackTop": bottom + stack, "__GcHeapEnd": bottom,
+                        "__vectors": vectors, "__init_array_start": inits, "__init_array_end": inits + 4},
+                       {vectors + 12: places["HardFault_Handler"] | 1, inits: places[boot] | 1})
+        return s.guard(s.Image(code.lines(), elf, {}), elf)
+    check(not guard(), "an image with the stack and the guard passes")
+    check(guard(stack=s.STACK - 0x1000), "a smaller stack fails (mutant)")
+    check(guard(limit=s.STACK), "Python with another limit fails (mutant)")
+    check(guard(msr="nop"), "a start that sets no stack limit fails (mutant)")
+    check(guard(boot="other"), "a start that nothing calls fails (mutant)")
+    check(guard(handler="other"), "a hard fault that does not go to the guard fails (mutant)")
+
+
+def elf_file(symbols, words):
+    """An ELF file with nothing but these symbols and words of the data, as far as
+    ctf/stack.py reads one."""
+    names, table = b"\0", bytes(16)
+    for name, value in symbols.items():
+        table += struct.pack("<IIIBBH", len(names), value, 0, 0x10, 0, 1)
+        names += name.encode() + b"\0"
+    symtab, strtab = 52, 52 + len(table)
+    data = strtab + len(names)
+    heads = [(0,) * 10, (0, 2, 0, 0, symtab, len(table), 2, 1, 4, 16), (0, 3, 0, 0, strtab, len(names), 0, 0, 1, 0)]
+    heads += [(0, 1, 2, addr, data + 4 * i, 4, 0, 0, 4, 0) for i, addr in enumerate(words)]
+    header = bytearray(52)
+    struct.pack_into("<I", header, 32, data + 4 * len(words))
+    struct.pack_into("<HH", header, 46, 40, len(heads))
+    return (bytes(header) + table + names + struct.pack("<%dI" % len(words), *words.values())
+            + b"".join(struct.pack("<10I", *h) for h in heads))
 
 
 def ap_tests(a, s):
@@ -173,18 +234,25 @@ def ap_tests(a, s):
         def read(self, addr, size):
             return (self.vector | 1).to_bytes(size, "little")
 
-    def fault(change=lambda lines: lines, vector=0x20001010, more=(), words=(0x20003000, 0x20004080)):
-        body = ["ldr r0, [pc, #20]", "ldrb r0, [r0, #0]", "cbnz r0, <HardFault_Handler+0x8>", "bkpt 0x0000",
+    def fault(change=lambda lines: lines, vector=None, more=(), words=(0x20003000, 0x20004080),
+              on="zsg_other_fault", end="bl <guard_expired>"):
+        body = ["ldr r0, [pc, #20]", "ldrb r0, [r0, #0]", "cbnz r0, <zsg_other_fault+0x8>", "bkpt 0x0000",
                 "movs r0, #0", "msr MSPLIM, r0", "ldr r0, [pc, #12]", "msr MSP, r0", "b.w <guard_expired>"]
         code = Code(0x20001000).add("guard_expired", "b.n <guard_expired>")
-        code.add("HardFault_Handler", *(change(body) + [".word 0x%x" % w for w in words]))
+        code.add("zsg_before_reset", end, "bx lr")
+        code.add("zsg_fault", "bx lr")
+        code.add("zsg_other_fault", *(change(body) + [".word 0x%x" % w for w in words]))
+        code.add("HardFault_Handler", "bpl.n <HardFault_Handler+0x6>", "b.w <zsg_fault>", "b.w <%s>" % on)
         symbols = {"__vectors": (0x10000000, 0), "znrc_guard_armed": (0x20003000, 1),
                    "znrc_fault_stack": (0x20004000, 128), "runtime_init_install_ram_vector_table": (0x10002000, 4)}
         symbols.update((m, (0x10002000, 4)) for m in more)
-        return failing(a.fault_checks(s, code.lines(), Elf(vector, symbols)))
+        entry = next(at for n, at, _ in code.functions if n == "HardFault_Handler")
+        return failing(a.fault_checks(s, code.lines(), Elf(vector or entry, symbols)))
     check(not fault(), "vector 3 into the handler passes")
     check(fault(vector=0x10000000 + 0x11c), "one that leads elsewhere does not (mutant)")
-    check(fault(lambda b: b[:-1] + ["b.n <HardFault_Handler>"]), "nor a handler that stays (mutant)")
+    check(fault(lambda b: b[:-1] + ["b.n <zsg_other_fault>"]), "nor a handler that stays (mutant)")
+    check(fault(on="zsg_fault"), "nor a guard that does not go on into it (mutant)")
+    check(fault(end="bl <zsg_fault>"), "nor a stack overflow that leaves the access point up (mutant)")
     check(fault(lambda b: b[:5] + b[6:]), "nor one that leaves the stack limit (mutant)")
     check(fault(words=(0x20003000, 0x20082000)), "nor one with another stack (mutant)")
     check(fault(more=["exception_set_exclusive_handler"]), "nor an image that can set the vector again (mutant)")

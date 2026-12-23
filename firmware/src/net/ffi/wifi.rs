@@ -521,7 +521,7 @@ fn put_forgot(f: &Forgot, out: &mut ZForgot) {
 pub extern "C" fn znx_wifi_reset() {
     SHIM.with(|g| {
         g.wifi = Wifi::new();
-        g.profiles = Profiles::new();
+        g.profiles.reset();
     });
     SERVICE.store(core::ptr::null_mut(), Ordering::Release);
 }
@@ -550,9 +550,9 @@ pub extern "C" fn znx_wifi_load(current: i32, out: *mut ZSummary) {
 pub extern "C" fn znx_wifi_valid(which: i32, t: *const u8, n: usize) -> i32 {
     let t = bytes(t, n);
     (if which == 0 {
-        Ssid::new(t).is_ok()
+        Ssid::check(t).is_ok()
     } else {
-        Key::new(t).is_ok()
+        Key::check(t).is_ok()
     }) as i32
 }
 

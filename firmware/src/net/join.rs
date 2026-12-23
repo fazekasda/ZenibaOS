@@ -405,6 +405,21 @@ pub struct Trial {
 }
 
 impl Trial {
+    /// Joining, with an empty name.
+    const BLANK: Self = Self {
+        n: 0,
+        mode: Mode::Once,
+        ssid: Ssid::BLANK,
+        key: None,
+        replace: None,
+        discard: false,
+        phase: Phase::Joining,
+        failure: None,
+        reason: Reason::None,
+        interrupted: 0,
+        join: None,
+    };
+
     /// 1 for the first trial since boot.
     pub fn n(&self) -> u32 {
         self.n
@@ -713,8 +728,8 @@ impl Wifi {
         volume: &mut impl Volume,
         args: JoinArgs<'_>,
     ) -> Result<&Trial, Refusal> {
-        let ssid = Ssid::new(args.ssid).map_err(invalid)?;
-        let key = Key::new(args.key).map_err(invalid)?;
+        Ssid::check(args.ssid).map_err(invalid)?;
+        Key::check(args.key).map_err(invalid)?;
         let svc = system_svc(svc)?;
         if args.save {
             profiles
@@ -730,21 +745,17 @@ impl Wifi {
         self.cancel_trial("replaced by a new join");
         self.trials = self.trials.wrapping_add(1);
         self.live = Some(Source::Trial);
-        let mut t = Trial {
-            n: self.trials,
-            mode: if args.save { Mode::Saved } else { Mode::Once },
-            ssid,
-            key: Some(key),
-            // Only a saved trial uses it, and its plan check passed, so a
-            // name that is not a valid SSID never reaches here with `save`.
-            replace: args.replace.and_then(|r| Ssid::new(r).ok()),
-            discard: args.discard_malformed,
-            phase: Phase::Joining,
-            failure: None,
-            reason: Reason::None,
-            interrupted: 0,
-            join: None,
-        };
+        // Nothing below refuses, so the new trial takes the place of the old
+        // one now. Its key goes straight there and not over the stack.
+        let t = self.trial.insert(Trial::BLANK);
+        t.n = self.trials;
+        t.mode = if args.save { Mode::Saved } else { Mode::Once };
+        t.ssid.set(args.ssid);
+        t.key.insert(Key::BLANK).set(args.key);
+        // Only a saved trial uses it, and its plan check passed, so a name
+        // that is not a valid SSID never reaches here with `save`.
+        t.replace = args.replace.and_then(|r| Ssid::new(r).ok());
+        t.discard = args.discard_malformed;
         let mut ended = 0;
         let mut step = Step::EndingTransfers;
         let timeout_ms = if args.timeout_ms == 0 {
@@ -773,7 +784,7 @@ impl Wifi {
             }
         }
         t.interrupted = ended;
-        Ok(self.trial.insert(t))
+        Ok(t)
     }
 
     /// V1 `_poll_trial`.

@@ -1,0 +1,61 @@
+ZenibaOS K03: the first VM after a stack overflow on core 0 says so.
+
+The native images. The guard (stack/zeniba_stack_guard.h) resets the badge and
+keeps one address over the reset. It appears in the log at VM start and as
+`stack_fault` in _zeniba.stats().
+
+--- a/firmware/runtime/zeniba_runtime.c
++++ b/firmware/runtime/zeniba_runtime.c
+@@ -55,6 +55,7 @@
+ #include "zeniba_heapsample.h"
+ #include "zeniba_safepoint.h"
+ #include "zeniba_supervisor.h"
++#include "zeniba_stack_guard.h"
+ #include "zeniba_net_ops.h"
+ #include "modznet.h"
+ #include "zeniba_net_legacy.h"
+@@ -1153,6 +1154,20 @@
+     vm_roots_clear();
+ }
+ 
++// The first VM after a reset by the stack guard says so (zeniba_stack_guard.h).
++static bool stack_fault_logged;
++
++static void stack_fault_log(void) {
++    uint32_t address;
++    bool exact;
++    if (stack_fault_logged || !zsg_report(&address, &exact)) {
++        return;
++    }
++    stack_fault_logged = true;
++    mp_printf(&mp_plat_print, "ZenibaOS: core 0 ran out of stack %s 0x%08x; the badge restarted\n",
++        exact ? "at" : "in a call near", (unsigned)address);
++}
++
+ // The derivation calls this from main.c right after mp_init(), on cold boot
+ // and after every soft reset, before any Python of the new VM runs. The old
+ // heap is swept, mp_init() has emptied the scheduler's Python callback
+@@ -1179,6 +1194,7 @@
+     // The native network service binds its tables for this VM: before any
+     // script runs, so zeniba_wifi has its rules at the first import (N45).
+     zns_vm_start();
++    stack_fault_log();
+     __dmb();
+     vm_phase = zs_vm_event(vm_phase, ZS_VM_READY, core1_reusable());
+ }
+@@ -2180,6 +2196,15 @@
+     put(d, MP_QSTR_last_error_type, mp_obj_new_tuple(2, types));
+     put(d, MP_QSTR_stack_size, pair(f.stack_size, w.stack_size));
+     put(d, MP_QSTR_stack_peak, pair(f.stack_peak, w.stack_peak));
++    // (address, exact) of the overflow that ended the last run, or None.
++    uint32_t address;
++    bool exact;
++    mp_obj_t fault = mp_const_none;
++    if (zsg_report(&address, &exact)) {
++        mp_obj_t items[2] = {mp_obj_new_int_from_uint(address), mp_obj_new_bool(exact)};
++        fault = mp_obj_new_tuple(2, items);
++    }
++    put(d, MP_QSTR_stack_fault, fault);
+     put(d, MP_QSTR_stack_core1_base, mp_obj_new_int_from_uint(w.stack_base));
+     put(d, MP_QSTR_heap_total, mp_obj_new_int_from_uint(h.total));
+     put(d, MP_QSTR_heap_used, mp_obj_new_int_from_uint(h.used));

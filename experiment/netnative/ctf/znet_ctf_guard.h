@@ -15,7 +15,9 @@
 // A hard fault runs above the timer's interrupt, on either core, and would leave the
 // access point on: the timer cannot interrupt it, and after a fault on core 1 core 0
 // goes on renewing the timer. So the hard fault of this image does the same as the
-// timer while the guard is armed. The next boot says the same line for both.
+// timer while the guard is armed. The next boot says the same line for both. A stack
+// overflow on core 0 ends the access point the same way, and the next boot adds the line
+// of the stack guard (zeniba_stack_guard.h).
 //
 // The timer is TIMER1, alarm 0, with its interrupt on core 0 at the highest priority.
 // Nothing else in the image uses TIMER1. The interrupt needs neither flash nor the

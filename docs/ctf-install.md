@@ -2,7 +2,7 @@
 
 How to put the image `tufty2350-ctf` on a badge, start the [Model Citizens CTF](ctf.md) and go back to V1. Everything here comes from the sources and host tests. **Nothing has run on a badge.** The image is experimental. Flashing it is the maintainer's decision.
 
-**Warning.** Use this image with no saved Wi-Fi network: rename `wifi.json`, and `wifi.new` if there is one, before you flash ([Back up](#back-up)). Core 0 has 12,288 bytes of stack and little of it is free on a network. Do not join or save a network in Settings on this image, and above all do not remove one there. That call can use more than the whole stack and overwrite memory ([ctf-flash.md](ctf-flash.md#stack), task CTF21).
+**Warning.** Use this image with no saved Wi-Fi network: rename `wifi.json`, and `wifi.new` if there is one, before you flash ([Back up](#back-up)). The game needs none, and no saved network path of this image has run on a badge. Do not join, save or remove a network in Settings on this image. Before K03 those calls could use more than the whole stack of core 0. They fit now, by a static count ([ctf-flash.md](ctf-flash.md#stack)).
 
 ## Build
 

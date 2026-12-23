@@ -16,6 +16,7 @@
 #include "pico/platform.h"
 
 #include "zeniba_net_cover.h"
+#include "zeniba_stack_guard.h"
 
 #define ALARM 0u
 #define ALARM_BIT (1u << ALARM)
@@ -63,17 +64,25 @@ static void __attribute__((used)) __not_in_flash_func(guard_expired)(void) {
     }
 }
 
+// A stack overflow on core 0 (zeniba_stack_guard.h) resets the chip from the guard's
+// handler. With the access point on, that is done here instead.
+void __attribute__((noinline)) __not_in_flash_func(zsg_before_reset)(void) {
+    if (znrc_guard_armed) {
+        guard_expired();
+    }
+}
+
 #ifdef __ARM_ARCH_8M_MAIN__
-// The hard fault of both cores, which share the vector table in SRAM, in place of the
-// SDK's, which is a bkpt. It runs at priority -1, above the guard's interrupt, so a
+// Every other hard fault of both cores, which share the vector table in SRAM. The
+// stack guard's handler is the vector (zeniba_stack_guard.c) and comes here, in place of
+// its breakpoint. The hard fault runs at priority -1, above the guard's interrupt, so a
 // fault would otherwise leave the access point on for good. No other fault handler is
-// enabled, so bus, memory and usage faults end up here too. The image sets no stack
-// limit, so a stack that overruns does not fault by itself (CTF21). With the guard
-// armed the handler does what the interrupt does. Without, it stays a bkpt.
+// enabled, so bus, memory and usage faults end up here too. With the guard armed the
+// handler does what the interrupt does. Without, it stays a bkpt.
 //
 // The stack pointer may be what was wrong, so nothing uses the stack before it points
 // somewhere good. The stack limit goes first, so that setting the pointer is allowed.
-void __attribute__((naked, used, section(".time_critical.znrc_fault"))) isr_hardfault(void) {
+void __attribute__((naked, used, section(".time_critical.znrc_fault"))) zsg_other_fault(void) {
     __asm volatile (
         "ldr r0, =znrc_guard_armed\n"
         "ldrb r0, [r0]\n"

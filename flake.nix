@@ -443,6 +443,8 @@
           # Task N18. The profile storage adapter on the patched FAT driver,
           # with an unpatched control.
           netnative-profile-tests = netnative.profileTests;
+          # Task K03. The guard below core 0's stack on QEMU's Cortex-M33.
+          netnative-stack-guard-tests = netnative.stackGuardTests;
           # Task N34. The trust anchor reader on the pinned FAT driver.
           netnative-trust-tests = netnative.trustTests;
           # Task N35. The nonblocking Mbed TLS transport over the pinned

@@ -13,11 +13,11 @@ Nothing here was measured on a badge.
 
 ## Answer
 
-- **Flash: it fits.** The image leaves 442,972 bytes free, 49,756 more than its
+- **Flash: it fits.** The image leaves 437,768 bytes free, 44,552 more than its
   reserve of 393,216 bytes (384 KiB). As CTF11 delivered it, without the access
   point, it was 55,140 bytes short of the 320 KiB of that time. The store and the
   mailbox of CTF19 take 16,360 bytes. See [ctf-flash.md](ctf-flash.md#result).
-- **SRAM: 146,972 bytes are not taken by static data,** 74,272 fewer than in the
+- **SRAM: 129,820 bytes are not taken by static data,** 74,288 fewer than in the
   networking candidate. The linker calls this range the GC heap. On a badge with
   PSRAM the Python heap is in PSRAM instead and this range is only the fallback,
   so apps do not lose these bytes. The runtime heap has not been measured.
@@ -33,16 +33,16 @@ pins each value in `CTF_PINS`. A different value fails the check.
 
 | Figure | `tufty2350-ctf` | `tufty2350-netnative` | Difference |
 | --- | --- | --- | --- |
-| Firmware use | 1,654,180 B | 1,722,520 B | -68,340 B |
-| Free in the 2 MiB partition | 442,972 B | 374,632 B | +68,340 B |
-| Above its own reserve (393,216 B and 327,680 B) | +49,756 B | +46,952 B | +2,804 B |
-| Static SRAM | 365,024 B | 290,752 B | +74,272 B |
-| SRAM GC heap range (linker symbols) | 146,972 B | 221,244 B | -74,272 B |
+| Firmware use | 1,659,384 B | 1,734,468 B | -75,084 B |
+| Free in the 2 MiB partition | 437,768 B | 362,684 B | +75,084 B |
+| Above its own reserve (393,216 B and 327,680 B) | +44,552 B | +35,004 B | +9,548 B |
+| Static SRAM | 367,840 B | 293,552 B | +74,288 B |
+| SRAM GC heap range (linker symbols) | 129,820 B | 204,108 B | -74,288 B |
 | HTTP server static SRAM | 43,888 B | 0 | +43,888 B |
 | HTTP transport static SRAM | 3,668 B | 0 | +3,668 B |
 
 UF2 SHA-256:
-`fb300a6293a8158efcd800911ee4153c6160119d376fbdf8424b367789cb7a39`.
+`bfc69bb1d40852c71d9bd983b557616aebb24cde3b47d05b6b0112c81a371cf6`.
 
 Without the access point the image had 487,776 bytes free and 338,320 bytes of static
 SRAM. So CTF12 took 21,304 bytes of flash and 26,704 bytes of SRAM. Of the SRAM,

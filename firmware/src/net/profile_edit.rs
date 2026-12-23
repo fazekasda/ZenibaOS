@@ -61,18 +61,24 @@
 //!
 //! # Memory
 //!
-//! `Profiles` holds the store (about 6.4 KB) and the last record. Keep it in
-//! fixed storage. A mutation keeps the loaded record, a builder and the new
-//! record on the stack, about 3.5 KB. Records erase their text when dropped;
-//! moves can leave copies behind, as `profile` describes.
+//! `Profiles` holds the store (about 6.4 KB) and three records of about
+//! 1.2 KB: the last one, the loaded one a mutation starts from and the next
+//! one it commits. Keep it in fixed storage. No record passes over the stack:
+//! each is decoded or built in its place, and a commit exchanges the next one
+//! with the last one.
+//!
+//! The working records are safe to share because every use of them is inside
+//! one `&mut self` call, which nothing can enter twice. Each such call erases
+//! both before it returns, also after an error.
 
 use core::fmt;
+use core::marker::PhantomData;
 
 use super::profile::{
     Builder, Key, MAX_NETWORKS, Malformed, Network, NetworkProblem, Record, Ssid, State, Summary,
     VERSION, Value,
 };
-use super::profile_store::{CommitError, Store, VfsError, Volume};
+use super::profile_store::{CommitError, Found, Store, VfsError, Volume};
 
 /// Why a mutation wrote nothing, or why its commit failed.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -176,11 +182,13 @@ pub struct Gone {
 }
 
 impl Gone {
+    const NONE: Self = Self {
+        names: [const { None }; MAX_NETWORKS],
+    };
+
     /// Names from a saved record, so each is a valid SSID.
     fn of<'a>(names: impl Iterator<Item = &'a [u8]>) -> Self {
-        let mut gone = Self {
-            names: [const { None }; MAX_NETWORKS],
-        };
+        let mut gone = Self::NONE;
         for (slot, name) in gone.names.iter_mut().zip(names) {
             *slot = Ssid::new(name).ok();
         }
@@ -226,12 +234,6 @@ enum Mode {
     Discard,
 }
 
-/// The record a mutation starts from.
-struct Base {
-    record: Option<Record>,
-    promote: bool,
-}
-
 /// One network of the next record, borrowed from the base or the arguments.
 #[derive(Copy, Clone)]
 struct Entry<'a> {
@@ -239,19 +241,22 @@ struct Entry<'a> {
     key: &'a [u8],
 }
 
-/// The next record, before the builder checks it.
-struct Plan<'a> {
-    nets: [Option<Entry<'a>>; MAX_NETWORKS],
+/// The next record, before the builder checks it. Its text belongs to the base
+/// (`'r`) or to the arguments (`'a`), which outlive the base's borrow.
+struct Plan<'r, 'a: 'r> {
+    nets: [Option<Entry<'r>>; MAX_NETWORKS],
     len: usize,
-    selected: Option<&'a [u8]>,
+    selected: Option<&'r [u8]>,
+    arguments: PhantomData<&'a [u8]>,
 }
 
-impl<'a> Plan<'a> {
-    fn of(record: Option<&'a Record>) -> Self {
+impl<'r> Plan<'r, '_> {
+    fn of(record: Option<&'r Record>) -> Self {
         let mut plan = Self {
             nets: [None; MAX_NETWORKS],
             len: 0,
             selected: None,
+            arguments: PhantomData,
         };
         if let Some(record) = record {
             for network in record.networks() {
@@ -274,7 +279,7 @@ impl<'a> Plan<'a> {
     }
 
     /// False when full; callers check first.
-    fn push(&mut self, ssid: &'a [u8], key: &'a [u8]) -> bool {
+    fn push(&mut self, ssid: &'r [u8], key: &'r [u8]) -> bool {
         match self.nets.get_mut(self.len) {
             Some(slot) => {
                 *slot = Some(Entry { ssid, key });
@@ -285,13 +290,13 @@ impl<'a> Plan<'a> {
         }
     }
 
-    fn set(&mut self, index: usize, ssid: &'a [u8], key: &'a [u8]) {
+    fn set(&mut self, index: usize, ssid: &'r [u8], key: &'r [u8]) {
         if let Some(slot) = self.nets.get_mut(index) {
             *slot = Some(Entry { ssid, key });
         }
     }
 
-    fn key_at(&self, index: usize) -> &'a [u8] {
+    fn key_at(&self, index: usize) -> &'r [u8] {
         match self.nets.get(index) {
             Some(Some(e)) => e.key,
             _ => b"",
@@ -316,6 +321,15 @@ impl<'a> Plan<'a> {
         true
     }
 
+    /// `remove`, as the forget calls need it.
+    fn drop_saved(&mut self, ssid: &[u8]) -> Result<(), EditError> {
+        if self.remove(ssid) {
+            Ok(())
+        } else {
+            Err(EditError::NotSaved)
+        }
+    }
+
     fn clear(&mut self) {
         self.nets = [None; MAX_NETWORKS];
         self.len = 0;
@@ -330,8 +344,8 @@ impl<'a> Plan<'a> {
     /// the place of `replace` if given, else it is added.
     fn place(
         &mut self,
-        ssid: &'a [u8],
-        key: &'a [u8],
+        ssid: &'r [u8],
+        key: &'r [u8],
         replace: Option<&[u8]>,
     ) -> Result<(), EditError> {
         if let Some(i) = self.find(ssid) {
@@ -352,14 +366,14 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    fn build(&self) -> Result<Record, EditError> {
-        let mut builder = Builder::new();
+    fn build_on(&self, record: &mut Record) -> Result<(), EditError> {
+        let mut builder = Builder::on(record);
         for e in self.nets.iter().take(self.len).flatten() {
             builder.network(Value::Text(e.ssid), Value::Text(e.key));
         }
         let selected = self.selected.map_or(Value::Null, Value::Text);
         builder
-            .finish(Some(VERSION), selected)
+            .settle(Some(VERSION), selected)
             .map_err(EditError::Rejected)
     }
 
@@ -370,35 +384,54 @@ impl<'a> Plan<'a> {
 
 /// V1 `_check`: SSID first, then key.
 fn check(ssid: &[u8], key: &[u8]) -> Result<(), EditError> {
-    Ssid::new(ssid).map_err(EditError::Invalid)?;
-    Key::new(key).map_err(EditError::Invalid)?;
-    Ok(())
+    Ssid::check(ssid).map_err(EditError::Invalid)?;
+    Key::check(key).map_err(EditError::Invalid)
 }
 
 /// The saved profiles: the store, and the record and summary of the last
-/// load or commit (V1's `_s["record"]` and `_s["summary"]`). About 7.7 KB;
+/// load or commit (V1's `_s["record"]` and `_s["summary"]`). About 10 KB;
 /// keep it in fixed storage.
 pub struct Profiles {
     store: Store,
-    record: Option<Record>,
+    /// Empty if the last load found no record.
+    record: Record,
     summary: Option<Summary>,
+    /// The record a mutation starts from. Empty between calls.
+    base: Record,
+    /// The record it commits. Empty between calls.
+    next: Record,
 }
 
 impl Profiles {
     pub const fn new() -> Self {
         Self {
             store: Store::new(),
-            record: None,
+            record: Record::empty(),
             summary: None,
+            base: Record::empty(),
+            next: Record::empty(),
         }
+    }
+
+    /// Back to `new` in place, with every buffer erased.
+    pub fn reset(&mut self) {
+        self.store.erase();
+        self.record.clear();
+        self.summary = None;
+        self.wipe();
+    }
+
+    /// Erases the working records.
+    fn wipe(&mut self) {
+        self.base.clear();
+        self.next.clear();
     }
 
     /// V1 `load`: reads the file and keeps what it found. Never writes.
     pub fn load(&mut self, volume: &mut impl Volume) -> Summary {
-        let loaded = self.store.load(volume);
-        self.record = loaded.record;
-        self.summary = Some(loaded.summary.clone());
-        loaded.summary
+        let found = self.store.load_into(volume, &mut self.record);
+        self.summary = Some(found.summary.clone());
+        found.summary
     }
 
     /// V1 `current`: the summary of the last load or commit, loading once if
@@ -413,7 +446,7 @@ impl Profiles {
     /// V1 `selected_config`: the selected network of the last load or commit,
     /// with its key. For the join only.
     pub fn selected(&self) -> Option<&Network> {
-        self.record.as_ref()?.selected()
+        self.record.selected()
     }
 
     /// V1 `save`. Adds the network, or gives a saved one with the same SSID
@@ -426,20 +459,20 @@ impl Profiles {
         select: bool,
     ) -> Result<Summary, EditError> {
         check(ssid, key)?;
-        let base = self.base(volume, Mode::Ordinary)?;
-        let mut plan = Plan::of(base.record.as_ref());
-        match plan.find(ssid) {
-            Some(i) => plan.set(i, ssid, key),
-            None => {
-                if !plan.push(ssid, key) {
-                    return Err(EditError::Full);
+        self.change(volume, Mode::Ordinary, |plan| {
+            match plan.find(ssid) {
+                Some(i) => plan.set(i, ssid, key),
+                None => {
+                    if !plan.push(ssid, key) {
+                        return Err(EditError::Full);
+                    }
                 }
             }
-        }
-        if select {
-            plan.selected = Some(ssid);
-        }
-        self.commit(volume, &plan, base.promote)
+            if select {
+                plan.selected = Some(ssid);
+            }
+            Ok(())
+        })
     }
 
     /// V1 `select`. `None` selects no network.
@@ -448,25 +481,20 @@ impl Profiles {
         volume: &mut impl Volume,
         ssid: Option<&[u8]>,
     ) -> Result<Summary, EditError> {
-        let base = self.base(volume, Mode::Ordinary)?;
-        let mut plan = Plan::of(base.record.as_ref());
-        if let Some(ssid) = ssid
-            && !plan.has(ssid)
-        {
-            return Err(EditError::NotSaved);
-        }
-        plan.selected = ssid;
-        self.commit(volume, &plan, base.promote)
+        self.change(volume, Mode::Ordinary, |plan| {
+            if let Some(ssid) = ssid
+                && !plan.has(ssid)
+            {
+                return Err(EditError::NotSaved);
+            }
+            plan.selected = ssid;
+            Ok(())
+        })
     }
 
     /// V1 `forget`. Forgetting the selected network selects none.
     pub fn forget(&mut self, volume: &mut impl Volume, ssid: &[u8]) -> Result<Summary, EditError> {
-        let base = self.base(volume, Mode::Ordinary)?;
-        let mut plan = Plan::of(base.record.as_ref());
-        if !plan.remove(ssid) {
-            return Err(EditError::NotSaved);
-        }
-        self.commit(volume, &plan, base.promote)
+        self.change(volume, Mode::Ordinary, |plan| plan.drop_saved(ssid))
     }
 
     /// V1 `replace`. Strict. Puts `ssid` with `key` in the place of `old`,
@@ -480,19 +508,19 @@ impl Profiles {
         select: bool,
     ) -> Result<Summary, EditError> {
         check(ssid, key)?;
-        let base = self.base(volume, Mode::Strict)?;
-        let mut plan = Plan::of(base.record.as_ref());
-        if !plan.has(old) {
-            return Err(EditError::NotSaved);
-        }
-        if ssid != old && plan.has(ssid) {
-            return Err(EditError::AlreadySaved);
-        }
-        plan.place(ssid, key, Some(old))?;
-        if select {
-            plan.selected = Some(ssid);
-        }
-        self.commit(volume, &plan, base.promote)
+        self.change(volume, Mode::Strict, |plan| {
+            if !plan.has(old) {
+                return Err(EditError::NotSaved);
+            }
+            if ssid != old && plan.has(ssid) {
+                return Err(EditError::AlreadySaved);
+            }
+            plan.place(ssid, key, Some(old))?;
+            if select {
+                plan.selected = Some(ssid);
+            }
+            Ok(())
+        })
     }
 
     /// V1 `edit`. Strict. Renames a saved network, gives it a new key, or
@@ -508,24 +536,24 @@ impl Profiles {
             return Err(EditError::NothingToChange);
         }
         if let Some(name) = new_ssid {
-            Ssid::new(name).map_err(EditError::Invalid)?;
+            Ssid::check(name).map_err(EditError::Invalid)?;
         }
         if let Some(key) = key {
-            Key::new(key).map_err(EditError::Invalid)?;
+            Key::check(key).map_err(EditError::Invalid)?;
         }
-        let base = self.base(volume, Mode::Strict)?;
-        let mut plan = Plan::of(base.record.as_ref());
-        let i = plan.find(ssid).ok_or(EditError::NotSaved)?;
-        let name = new_ssid.unwrap_or(ssid);
-        if name != ssid && plan.has(name) {
-            return Err(EditError::AlreadySaved);
-        }
-        let key = key.unwrap_or(plan.key_at(i));
-        plan.set(i, name, key);
-        if plan.selects(ssid) {
-            plan.selected = Some(name);
-        }
-        self.commit(volume, &plan, base.promote)
+        self.change(volume, Mode::Strict, |plan| {
+            let i = plan.find(ssid).ok_or(EditError::NotSaved)?;
+            let name = new_ssid.unwrap_or(ssid);
+            if name != ssid && plan.has(name) {
+                return Err(EditError::AlreadySaved);
+            }
+            let key = key.unwrap_or(plan.key_at(i));
+            plan.set(i, name, key);
+            if plan.selects(ssid) {
+                plan.selected = Some(name);
+            }
+            Ok(())
+        })
     }
 
     /// V1 `rekey`: `edit` with a key only.
@@ -545,13 +573,8 @@ impl Profiles {
         volume: &mut impl Volume,
         ssid: &[u8],
     ) -> Result<Forgotten, EditError> {
-        let base = self.base(volume, Mode::Strict)?;
-        let mut plan = Plan::of(base.record.as_ref());
-        if !plan.remove(ssid) {
-            return Err(EditError::NotSaved);
-        }
+        let summary = self.change(volume, Mode::Strict, |plan| plan.drop_saved(ssid))?;
         let gone = Gone::of(core::iter::once(ssid));
-        let summary = self.commit(volume, &plan, base.promote)?;
         Ok(Forgotten { summary, gone })
     }
 
@@ -565,11 +588,12 @@ impl Profiles {
         if !confirm {
             return Err(EditError::NotConfirmed);
         }
-        let base = self.base(volume, Mode::Discard)?;
-        let mut plan = Plan::of(base.record.as_ref());
-        let gone = plan.gone();
-        plan.clear();
-        let summary = self.commit(volume, &plan, base.promote)?;
+        let mut gone = Gone::NONE;
+        let summary = self.change(volume, Mode::Discard, |plan| {
+            gone = plan.gone();
+            plan.clear();
+            Ok(())
+        })?;
         Ok(Forgotten { summary, gone })
     }
 
@@ -580,19 +604,27 @@ impl Profiles {
     /// a `wifi.json` that selects none. `Unreadable` and `Unavailable` mean
     /// the next boot may still join; the caller turns the radio off anyway.
     pub fn disable(&mut self, volume: &mut impl Volume) -> Result<Option<Summary>, EditError> {
-        let loaded = self.store.load(volume);
-        match loaded.summary.state() {
+        let result = self.disable_inner(volume);
+        self.wipe();
+        result
+    }
+
+    fn disable_inner(&mut self, volume: &mut impl Volume) -> Result<Option<Summary>, EditError> {
+        let found = self.store.load_into(volume, &mut self.base);
+        match found.summary.state() {
             State::Ok => {}
             State::Absent | State::Malformed => return Ok(None),
             State::Unavailable => return Err(EditError::Unavailable),
             State::Unreadable => return Err(EditError::Unreadable),
         }
-        let mut plan = Plan::of(loaded.record.as_ref());
-        if plan.selected.is_none() && !loaded.promote {
+        if self.base.selected().is_none() && !found.promote {
             return Ok(None);
         }
-        plan.selected = None;
-        self.commit(volume, &plan, loaded.promote).map(Some)
+        self.commit(volume, found.promote, |plan| {
+            plan.selected = None;
+            Ok(())
+        })
+        .map(Some)
     }
 
     /// The check V1 `join_network(save=True)` makes before it joins. Writes
@@ -606,9 +638,11 @@ impl Profiles {
         discard_malformed: bool,
     ) -> Result<(), EditError> {
         check(ssid, key)?;
-        let base = self.base(volume, join_mode(discard_malformed))?;
-        let mut plan = Plan::of(base.record.as_ref());
-        plan.place(ssid, key, replace)
+        let result = self
+            .base(volume, join_mode(discard_malformed))
+            .and_then(|_| Plan::of(Some(&self.base)).place(ssid, key, replace));
+        self.wipe();
+        result
     }
 
     /// The save of V1 `_poll_trial` once the joined network has an address:
@@ -622,46 +656,58 @@ impl Profiles {
         discard_malformed: bool,
     ) -> Result<Summary, EditError> {
         check(ssid, key)?;
-        let base = self.base(volume, join_mode(discard_malformed))?;
-        let mut plan = Plan::of(base.record.as_ref());
-        plan.place(ssid, key, replace)?;
-        plan.selected = Some(ssid);
-        self.commit(volume, &plan, base.promote)
+        self.change(volume, join_mode(discard_malformed), |plan| {
+            plan.place(ssid, key, replace)?;
+            plan.selected = Some(ssid);
+            Ok(())
+        })
     }
 
-    /// V1 `_base` and `_base_strict`.
-    fn base(&mut self, volume: &mut impl Volume, mode: Mode) -> Result<Base, EditError> {
-        let loaded = self.store.load(volume);
-        let empty = Base {
-            record: None,
-            promote: false,
-        };
-        match loaded.summary.state() {
-            State::Ok => Ok(Base {
-                record: loaded.record,
-                promote: loaded.promote,
-            }),
-            State::Absent => Ok(empty),
+    /// One mutation: load, let `edit` change the plan, commit. Whatever the
+    /// result, the working records are erased when it returns.
+    fn change<'a>(
+        &mut self,
+        volume: &mut impl Volume,
+        mode: Mode,
+        edit: impl for<'r> FnOnce(&mut Plan<'r, 'a>) -> Result<(), EditError>,
+    ) -> Result<Summary, EditError> {
+        let result = self
+            .base(volume, mode)
+            .and_then(|promote| self.commit(volume, promote, edit));
+        self.wipe();
+        result
+    }
+
+    /// V1 `_base` and `_base_strict`: the record a mutation starts from, in
+    /// `self.base`. Gives `Loaded::promote`.
+    fn base(&mut self, volume: &mut impl Volume, mode: Mode) -> Result<bool, EditError> {
+        let Found { summary, promote } = self.store.load_into(volume, &mut self.base);
+        match summary.state() {
+            State::Ok => Ok(promote),
+            State::Absent => Ok(false),
             State::Malformed if mode == Mode::Strict => Err(EditError::Malformed),
-            State::Malformed => Ok(empty),
+            State::Malformed => Ok(false),
             State::Unavailable => Err(EditError::Unavailable),
             State::Unreadable => Err(EditError::Unreadable),
         }
     }
 
-    /// V1 `_commit`. Keeps the record and summary only on success.
-    fn commit(
+    /// V1 `_commit` of the base as `edit` changes it. Keeps the record and
+    /// summary only on success.
+    fn commit<'a>(
         &mut self,
         volume: &mut impl Volume,
-        plan: &Plan<'_>,
         promote: bool,
+        edit: impl for<'r> FnOnce(&mut Plan<'r, 'a>) -> Result<(), EditError>,
     ) -> Result<Summary, EditError> {
-        let record = plan.build()?;
+        let mut plan = Plan::of(Some(&self.base));
+        edit(&mut plan)?;
+        plan.build_on(&mut self.next)?;
         let summary = self
             .store
-            .commit(volume, &record, promote)
+            .commit(volume, &self.next, promote)
             .map_err(EditError::Commit)?;
-        self.record = Some(record);
+        core::mem::swap(&mut self.record, &mut self.next);
         self.summary = Some(summary.clone());
         Ok(summary)
     }
@@ -849,6 +895,13 @@ mod tests {
                 .map(|n| (n.ssid().as_bytes().to_vec(), n.key().secret().to_vec()))
                 .collect(),
         )
+    }
+
+    impl Plan<'_, '_> {
+        fn build(&self) -> Result<Record, EditError> {
+            let mut record = Record::empty();
+            self.build_on(&mut record).map(|()| record)
+        }
     }
 
     fn want(selected: Option<(&[u8], &[u8])>, nets: &[(&[u8], &[u8])]) -> Saved {
@@ -1691,6 +1744,65 @@ mod tests {
             Err(CommitError::Vfs(VfsError::NotFound))
         );
         assert_eq!(saved(&v), want(None, &[A, B]));
+    }
+
+    // ---- the working records ----
+
+    /// After each mutation, and after each way it can fail, no name and no
+    /// key is left in the working records. A failed one keeps the last record.
+    #[test]
+    fn no_mutation_leaves_a_working_record() {
+        let file = json(Some(A.0), &[A, B]);
+        let faults = [
+            None,
+            Some((Call::Begin, 1)),
+            Some((Call::Read(Name::File), 3)),
+            Some((Call::Write(Name::Temp), 1)),
+            Some((Call::Rename(Name::Temp, Name::File), 1)),
+        ];
+        let files = [Some(file.as_bytes()), None, Some(MALFORMED)];
+        for (i, fault, data) in (0..MUTATIONS)
+            .flat_map(|i| faults.iter().map(move |f| (i, f)))
+            .flat_map(|(i, f)| files.iter().map(move |d| (i, f, d)))
+        {
+            let mut p = profiles();
+            p.load(&mut Fake::with(&json(Some(E.0), &[E])));
+            let mut v = Fake::mount(*data, None);
+            if let Some((call, times)) = *fault {
+                v = v.fail(call, VfsError::Io, times);
+            }
+            let (name, result) = run(i, &mut p, &mut v);
+            for record in [&p.base, &p.next] {
+                assert_eq!(record.networks().count(), 0, "{name} {fault:?}");
+                assert!(record.selected().is_none(), "{name} {fault:?}");
+            }
+            if result.is_err() {
+                assert_eq!(p.selected().unwrap().key().secret(), E.1, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn disable_leaves_no_working_record() {
+        for (file, writes) in [(json(Some(A.0), &[A]), true), (json(None, &[A]), false)] {
+            let mut v = Fake::with(&file);
+            let mut p = profiles();
+            assert_eq!(p.disable(&mut v).unwrap().is_some(), writes);
+            assert_eq!(p.base.networks().count() + p.next.networks().count(), 0);
+        }
+    }
+
+    #[test]
+    fn reset_forgets_the_last_load() {
+        let mut v = Fake::with(&json(Some(A.0), &[A]));
+        let mut p = profiles();
+        p.load(&mut v);
+        assert!(p.selected().is_some());
+        p.reset();
+        assert!(p.selected().is_none() && p.summary.is_none());
+        assert_eq!(p.record.networks().count(), 0);
+        // The next `current` reads the file again.
+        assert_eq!(names(&p.current(&mut v)), [A.0.to_vec()]);
     }
 
     // ---- redaction ----

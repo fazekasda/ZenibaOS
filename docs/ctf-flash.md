@@ -36,7 +36,8 @@ Later tasks:
 | The image of CTF20 | 487,776 B | +160,096 B |
 | With the access point of CTF12 | 466,472 B | +138,792 B |
 | With the store and the mailbox of CTF19, against 393,216 B | 450,112 B | +56,896 B |
-| With the launcher icon grid of GH03 (the current image), against 393,216 B | 442,972 B | +49,756 B |
+| With the launcher icon grid of GH03, against 393,216 B | 442,972 B | +49,756 B |
+| With the stack guard of K03 (the current image) | 437,768 B | +44,552 B |
 
 The [access point](ctf-radio.md) takes 21,304 bytes, the store and the mailbox
 of CTF19 together 16,360.
@@ -45,14 +46,16 @@ of CTF19 together 16,360.
 
 ### Rust library
 
-Three settings and one patch apply to this image's library only
-(`ctfRustProfile` and `ctfRuntimeLib` in `experiment/netnative/default.nix`):
+Three settings apply to this image's library only (`ctfRustProfile` and
+`ctfRuntimeLib` in `experiment/netnative/default.nix`):
 
 - `opt-level = "s"`, `codegen-units = 1` and `lto = "fat"`. The other images
   keep the profile in `firmware/Cargo.toml`.
-- `patches/ctf20-session-zero.patch`. A free slot of the HTTP session table is
-  now all zeros, so the 22,264-byte table is in `.bss` and flash has no copy of
-  it. A reset frees the slots in place.
+
+CTF20 also made a free slot of the HTTP session table all zeros, so the 22,264-byte
+table is in `.bss` and flash has no copy of it. A reset frees the slots in place.
+That was a patch for this image. K03 moved it into the source, so every native
+networking image has it.
 
 `opt-level = "z"` in place of `"s"` makes the library 3,844 bytes smaller. It
 needs more stack in the Wi-Fi calls (about 11,270 bytes against 9,824), so it is
@@ -107,7 +110,7 @@ shortfall, and a throwaway image with 170,000 bytes of padding passed the whole
 check once its shortfall of 9,920 bytes was stated.
 
 `nix build -L .#checks.x86_64-linux.netnative-ctf-rust-tests` builds the crate
-with this image's patch and settings. It runs the crate's 707 tests and the six
+with this image's settings. It runs the crate's 707 tests and the six
 C host tests of the supervisor, relay, safepoint, heap sampling, operation table
 and IPC table. `netnative-http-transport-tests` uses the same settings.
 
@@ -133,13 +136,15 @@ use matters:
 
 ### Stack
 
-Core 0 has 12 KiB of stack. Core 1 has 16 KiB. The table has the deepest path
-through the Rust code of each call, from the disassembly. The C and Python
-frames above it, and the C callbacks below it, are not counted. A function that
-frees its frame before it jumps on, as the `memcpy` stub does, adds nothing. The
-access point of CTF12 did not change these figures.
+Core 0 has 26 KiB of stack, with a guard below it (K03). This holds for this image,
+for `tufty2350-netnative` and for the images built from it. Before K03 it had 12 KiB
+and no guard. Core 1 has 16 KiB.
 
-| Call | CTF11 build | This build |
+The table has the deepest path through the Rust code of each call as CTF20 measured
+it, from the disassembly. The C and Python frames above it, and the C callbacks below
+it, are not counted.
+
+| Call | CTF11 build | CTF20 build |
 | --- | --- | --- |
 | `znx_http_server_reset` (frame of 22,264 B and the memory copy) | 22,344 B | 8 B |
 | `znx_wifi_join_network` | 11,192 B | 9,144 B |
@@ -151,48 +156,116 @@ access point of CTF12 did not change these figures.
 | `zeniba_sv_launch_foreground` | 88 B | 240 B |
 | `zeniba_sv_acknowledge` | 96 B | 232 B |
 
-Two findings:
+CTF20 found two problems. The CTF11 build put a whole session table (22,264 bytes)
+on the stack in every HTTP server reset. The slots are now freed in place. And
+forgetting a saved network in Settings needed at least 13,768 bytes of the 12,288
+in `tufty2350-netnative` and 12,528 in this image. Nothing reported the overflow. K03
+fixes both.
 
-1. The CTF11 build put a whole session table (22,264 bytes) on the stack in every
-   HTTP server reset. That is more than core 0 has. The patch now frees the slots
-   in place, so no build setting can bring the copy back.
-2. **Forgetting a saved network in Settings overflows the stack of core 0,** by
-   the static count, in this image and in `tufty2350-netnative`. This change does
-   not fix it. Task [CTF21](ctf-interfaces.md#tasks) does, for this image.
+#### Since K03
 
-The count for the second finding:
+- The Wi-Fi records and the peers of the HTTP server are in static memory, not in
+  stack frames. So are the buffers of a FAT format and of a request header, which are
+  on the heap.
+- Python stops itself 12 KiB below the top of the stack, as before. The rest is for
+  a native call at that depth and for the interrupts on it.
+- The stack limit register of the processor (MSPLIM) marks the end
+  (`stack/zeniba_stack_guard.h`). An overflow faults and writes nothing below the
+  stack. The badge restarts. The next start prints
+  `ZenibaOS: core 0 ran out of stack at 0x........; the badge restarted`, or `in a call
+  near` when the processor could not save its registers, and
+  `_zeniba.stats()["stack_fault"]` has the address. With the access point on the air,
+  [its guard](ctf-radio.md#how-it-ends) cuts the radio's power first.
+- The flash service switches to a stack of its own and clears the limit for that
+  time. That stack has no guard. The limit also does not watch core 1.
+- `ctf/stack.py` reads the disassembly of both images. Their checks fail for a
+  function frame over 1,024 bytes that has no listed exception, for a native call
+  over 8,192 bytes, and when less than 3,072 bytes would be left in the worst case.
+  [What the figures cover](#what-the-figures-cover) says what they leave out.
+
+The deepest static path of a call from Python, in bytes, without the Python above it:
+
+| Call | `tufty2350-netnative` before | after | This image before | after |
+| --- | --- | --- | --- | --- |
+| Join a network | 11,800 | 6,048 | 10,304 | 6,320 |
+| Forget a network | 11,624 | 6,728 | 10,440 | 7,144 |
+| Forget all | 11,608 | 6,720 | 10,448 | 7,280 |
+| Save | 10,760 | 5,952 | 9,584 | 6,440 |
+| Edit | 10,776 | 5,952 | 9,584 | 6,432 |
+| Poll | 10,432 | 5,832 | 9,592 | 6,008 |
+| Format a FAT volume | 5,232 | 1,144 | 5,232 | 1,144 |
+
+The worst case on core 0, with Python at its limit:
 
 | Part | `tufty2350-netnative` | This image |
 | --- | --- | --- |
-| Port startup | 216 B | 216 B |
-| Nine Python frames, at least 208 B each | 1,872 B | 1,872 B |
-| C binding of `zeniba_wifi` | 624 B | 624 B |
-| Rust | 11,056 B | 9,816 B |
-| Sum, at least | 13,768 B | 12,528 B |
-| Core 0 stack | 12,288 B | 12,288 B |
+| Python at its limit, and the last call over it | 12,312 | 12,312 |
+| The deepest native call | 6,728 | 7,280 |
+| The deepest native call where PendSV can come in, with PendSV | 9,556 | 9,404 |
+| One more interrupt | 404 | 404 |
+| Sum, with the larger of the two rows above | 22,272 | 22,120 |
+| Free of 26,624 | 4,352 | 4,504 |
 
-Interrupts use the same stack, and they are not in this sum. PendSV runs the radio's
-poll (`cyw43_poll_func`) with lwIP. On the station it can add up to 4,528 bytes: 3,504
-for one packet, and more if others come in while the driver waits for the radio. About
-2,600 bytes of that are the stock mDNS responder. One more interrupt can add 288. The
-processor saves 108 bytes for each of the two.
-[ctf-radio.md](ctf-radio.md#stack-of-core-0) has the measurement.
+The stack takes 14,336 bytes more SRAM, and the records about 2,800. Both come from
+the SRAM range below the stack. It holds the Python heap only on a badge whose PSRAM
+did not come up. That heap shrinks from 221,244 to 204,108 bytes in
+`tufty2350-netnative` and from 146,972 to 129,820 in this image.
 
-Nothing reports the overflow:
-
-- Core 0 has no stack limit register set, so the processor does not fault.
-- MicroPython checks its recursion limit when it enters Python code, not inside C
-  or Rust.
-- Below the stack is the SRAM range of the fallback heap. With PSRAM that range is
-  unused and the overflow does no harm. Without PSRAM it holds the end of the
-  Python heap, and the overflow overwrites objects there.
-- `stack_peak` in `_zeniba.stats()` cannot show more than 12,288. That value means
-  that the stack was used to its end or overflowed. A lower value does not rule an
-  overflow out: it is the deepest word that was changed, and a function does not write
-  to every word of its frame.
-
-No V1 image has this path. V1's Wi-Fi settings are Python code. V1 badge runs used
+No V1 image has these paths. V1's Wi-Fi settings are Python code. V1 badge runs used
 up to 4,864 bytes of this stack.
+
+#### What the figures cover
+
+The sum is not a bound for all that these images can run. It covers ZenibaOS's own
+natives, the entries of the access point, PendSV and the interrupt handlers, as
+`ctf/stack.py` reads them. The guard is for the rest. The rest is:
+
+- In the vendor's code the audit follows a call through a pointer only where it has
+  an entry for it. In these two images, 353 functions have a call without an entry or
+  a frame of a size that is only known when they run, and the audit skips that. It
+  skips 22 loops too. It prints both numbers and fails when they change.
+- The compiler and an import count as nothing. So do Python callbacks, which Python's
+  own limit holds to the upper 12 KiB, a `hard=True` interrupt handler included.
+- A native finaliser runs while a native call waits, so it comes on top of that call,
+  and counts as nothing.
+
+The finalisers were counted once by hand on these two images, with 296 bytes from the
+wait to the finaliser. No check repeats it.
+
+| Finaliser | Bytes | Where PendSV can come in |
+| --- | --- | --- |
+| `network.PPP` | 4,744 | 1,376 |
+| A file of the settings volume (littlefs) | 2,328 | 2,328 |
+| An SSL socket | 2,032 | 560 |
+| A socket | 1,992 | 40 |
+| A file of the app volume (FAT) | 1,136 | 1,136 |
+
+With the deepest of these on top of the deepest wait, the free stack is 3,224 bytes in
+`tufty2350-netnative` and 2,756 in this image. So nothing overflows, but this image is
+then under the 3,072 bytes of margin. That takes an app that makes a `network.PPP`
+and drops it while it is active. Without such an app, 3,224 and 3,440 bytes stay
+free.
+
+#### What restarts the badge now
+
+Before K03 an overflow ran into the memory below the stack. On a badge with PSRAM
+nothing used that memory, so some programs that overflowed did no harm. They restart
+the badge now:
+
+- A filled `framebuf.poly()` with a few thousand vertices. It takes 4 bytes of stack
+  for each vertex (`extmod/modframebuf.c`). About 3,500 are enough from deep Python,
+  and about 6,000 from anywhere.
+- Deep native recursion that does not call `mp_cstack_check()`.
+
+Nothing limits repeated restarts. An app that starts at each boot and overflows
+restarts the badge again and again. Hold C while the badge starts. The recovery screen
+opens before the saved apps, their extensions and the Wi-Fi join. A double tap of RESET
+starts USB disk mode, also before them ([Recovery](author-guide.md#recovery)). Then
+remove the app or take it out of Boot apps. This is from the source: the frozen
+`boot.py` and `main.py` run, not those on a volume, and the shell reads button C before
+it starts an app. It was not tried on a badge with a real overflow. A path of the
+firmware that overflows before the shell reads the button would need new firmware:
+HOME/BOOT with RESET opens the boot ROM drive before any firmware runs.
 
 ### The store and the mailbox
 
@@ -218,15 +291,15 @@ The deepest ways to that rename:
 | Python frames, 184 to 248 each | 3,056 | 2,504 | 2,504 |
 | Closure, method and `fn(*args)` calls, and for Citizen the C under its callback | 240 | 328 | 600 |
 | The rename | 2,576 | 2,576 | 2,576 |
-| One other interrupt, with what the processor saves | 396 | 396 | 396 |
-| PendSV on the station, with what the processor saves | 4,636 | 4,636 | 4,636 |
-| **Sum on the station** | 11,120 | 10,656 | 10,928 |
-| Free of 12,288 on the station | 1,168 | 1,632 | 1,360 |
-| Sum with the hotspot up, where PendSV takes 3,068 | 9,552 | 9,088 | 9,360 |
-| Free of 12,288 with the hotspot up | 2,736 | 3,200 | 2,928 |
+| One other interrupt, with what the processor saves | 404 | 404 | 404 |
+| PendSV on the station, with what the processor saves | 5,148 | 5,148 | 5,148 |
+| **Sum on the station** | 11,640 | 11,176 | 11,448 |
+| Free of 26,624 on the station | 14,984 | 15,448 | 15,176 |
+| Sum with the hotspot up, where PendSV takes 3,068 | 9,560 | 9,096 | 9,368 |
+| Free of 26,624 with the hotspot up | 17,064 | 17,528 | 17,256 |
 
-The audit of the access point asks for 3,072 free bytes. Only an award with the hotspot
-up leaves more, by 128 bytes. V1 writes its settings with the same rename.
+Before K03 the stack had 12,288 bytes and only an award with the hotspot up left the
+3,072 free bytes that the audit asks for. V1 writes its settings with the same rename.
 
 Citizen's 12 frames are taken at the award's figure for 12 frames, not one by one.
 At 248 bytes each they would take 472 bytes more. One branch of `delete()`, which
@@ -237,8 +310,7 @@ number of frames down to the write, not the bytes.
 
 This is a hand count from the disassembly and the compiled Python of this image. No
 check repeats it. It leaves out a garbage collection inside the call, its finalisers,
-and raising or printing an exception. None of these sums has room for much of that.
-Core 0 does not fault on an overrun: it writes below its stack, and nothing reports it.
+and raising or printing an exception. An overrun faults and restarts the badge.
 Nothing was measured on a badge.
 
 ### Open bench runs
@@ -250,7 +322,9 @@ None of these has run:
 - The stack watermark after a settings save, an award, a PIN change, and an unlock
   and a delete in Citizen.
 - Join, save, forget one and forget all networks in Settings, then the core 0
-  watermark, `stack_peak`. 12,288 means the end was reached. Less proves nothing.
+  watermark, `stack_peak`, and `stack_fault`. Expected: no restart, `stack_fault` is
+  `None` and `stack_peak` of core 0 is below 26,624. A low watermark proves nothing
+  about paths that did not run.
 - Worker start times against `WORKER_START_MS`.
 - Soft reset, Sleep and USB entry during a transfer, with the watchdog cover
   armed.

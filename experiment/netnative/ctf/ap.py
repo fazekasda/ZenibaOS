@@ -6,15 +6,17 @@
            and the way down are linked. In each --without image none of them is.
   guard    The interrupt that ends an access point nobody looks after runs from SRAM,
            calls nothing and branches to nothing outside of itself.
-  fault    Vector 3, the hard fault of both cores, leads to a handler in SRAM that,
-           with the guard armed, sets a stack of its own and goes on into that
-           interrupt. Nothing sets the vector again.
+  fault    Vector 3, the hard fault of both cores, leads to the stack guard's handler
+           in SRAM. What is no stack overflow goes on into zsg_other_fault(), here a
+           handler that, with the guard armed, sets a stack of its own and goes on
+           into that interrupt. A stack overflow ends the access point from
+           zsg_before_reset(). Nothing sets the vector again.
   port 67  One function starts the DHCP server, the radio runtime's, and no other
            code binds a socket to a port that it knows to be 67. The callers of
            udp_bind() are listed by name, so a new one fails.
   lwIP     The pools, the heap and the limits of ctf/znet_ctf_lwip.h are those of the
            image, and it reassembles no fragments.
-  stack    ctf/stack.py: core 0's stack.
+  stack    ctf/stack.py: core 0's stack, its guard and the frame limit.
 
 usage: ap.py --image <directory> --name <base name> --audit <audit.py>
              --lwip-options <znet_ctf_lwip.h> [--without <ELF of another image>]...
@@ -31,8 +33,8 @@ SYMBOLS = ("zeniba_ap_before_up", "znrc_start", "znrc_step", "znrc_stop", "znrc_
 # The driver's part. Images with the stock network.WLAN have it too.
 DRIVER = ("cyw43_ll_wifi_ap_init", "cyw43_ll_wifi_ap_set_up", "dhcp_server_init", "dhcp_server_deinit")
 SRAM = range(0x20000000, 0x20082000)
-# The hard fault handler of ctf/znet_ctf_guard.c, instruction by instruction: the flag,
-# today's bkpt, the stack limit, a stack of its own, and on into the interrupt's code.
+# The handler of ctf/znet_ctf_guard.c, instruction by instruction: the flag, today's
+# bkpt, the stack limit, a stack of its own, and on into the interrupt's code.
 FAULT = (("ldr", "r0, [pc"), ("ldrb", "r0, [r0"), ("cbnz", "r0, "), ("bkpt", "0x0000"), ("movs", "r0, #0"),
          ("msr", "MSPLIM, r0"), ("ldr", "r0, [pc"), ("msr", "MSP, r0"), ("b.w", ""))
 FAULT_STACK = 128  # bytes, znrc_fault_stack
@@ -92,16 +94,27 @@ def fault_checks(stack, lines, elf):
     if missing:
         return [(False, label, "missing %s" % missing)]
     vector = int.from_bytes(elf.read(elf.symbols["__vectors"][0] + 12, 4), "little")
-    f = next((f for f in functions.values() if f.start == vector & ~1), None)
-    if f is None or f.start not in SRAM:
+    entry = next((f for f in functions.values() if f.start == vector & ~1), None)
+    if entry is None or entry.start not in SRAM:
         return [(False, label, "vector 3 is %x" % vector)]
+    f = functions.get("zsg_other_fault")
+    if f is None or f.start not in SRAM:
+        return [(False, label, "no zsg_other_fault in SRAM")]
     wrong = []
+    if not any(f.start == int(m.group(1), 16) for m in (stack.TARGET.search(ops) for _, _, _, ops in entry.code) if m):
+        wrong.append("the handler of vector 3 does not go on into zsg_other_fault")
+    end = functions.get("zsg_before_reset")
+    expired = functions.get("guard_expired")
+    if end is None or end.start not in SRAM or expired is None:
+        wrong.append("no zsg_before_reset in SRAM")
+    elif not any(op.startswith("b") and stack.TARGET.search(ops)
+                 and int(stack.TARGET.search(ops).group(1), 16) == expired.start for _, _, op, ops in end.code):
+        wrong.append("zsg_before_reset does not end the access point")
     code = [(op, ops) for _, _, op, ops in f.code]
     if len(code) != len(FAULT) or any(op != o or not ops.startswith(p) for (op, ops), (o, p) in zip(code, FAULT)):
         wrong.append("it is %s" % "; ".join("%s %s" % c for c in code))
     else:
         m = stack.TARGET.search(code[-1][1])
-        expired = functions.get("guard_expired")
         if expired is None or not m or int(m.group(1), 16) != expired.start:
             wrong.append("it does not go on into guard_expired")
         words = [elf.symbols["znrc_guard_armed"][0], elf.symbols["znrc_fault_stack"][0] + FAULT_STACK]
@@ -191,7 +204,8 @@ def main():
               + port_checks(stack, lines, blob) + lwip_checks(audit, elf, args.lwip_options))
     for other in args.without:
         checks += without_checks("%s/%s" % (other.parent.name[33:], other.name), audit.Elf(other.read_bytes()).symbols)
-    report, problems = stack.check(lines, blob)
+    linkmap = (args.image / (args.name + ".elf.map")).read_text()
+    report, problems = stack.check(lines, blob, linkmap)
     checks.append((not problems, "core 0's stack is within its limits", "; ".join(problems)))
     for ok, label, detail in checks:
         print("%s  %s: %s%s" % ("ok  " if ok else "FAIL", args.name, label, "" if ok else "  " + detail))

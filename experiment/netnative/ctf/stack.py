@@ -1,14 +1,27 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""How deep the access point of the CTF image takes core 0's stack (CTF12).
+"""How deep a native networking image takes core 0's stack (CTF12, K03).
 
-Core 0 has 12 KiB of stack and nothing that stops at its end. This reads the
-disassembly of the linked image, so it covers C and Rust alike, with inlining and
-link time optimization as they are. For each function it follows every branch and
-notes how deep the stack is at each call. A chain is the sum over its calls.
+This reads the disassembly of the linked image, so it covers C and Rust alike, with
+inlining and link time optimization as they are. For each function it follows every
+branch and notes how deep the stack is at each call. A chain is the sum over its calls.
 
-What the disassembly does not say is written down below. All of it is checked: a
-name the image does not have fails, and so does a call that nothing here explains.
+The stack has two parts (k03-port-stack.patch). Python stops itself in the upper one,
+PYTHON_LIMIT bytes deep: mp_cstack_check(). A native call can come at any depth up to
+there. What it takes has to fit below, together with PendSV, which runs the driver's
+poll, lwIP and, in the CTF image, the DHCP server, and one more interrupt. The guard
+faults on the first byte that does not fit (stack/zeniba_stack_guard.h).
+
+What the disassembly does not say is written down below and in stack_natives.py. The
+figure is not a bound for all that the image can run. It covers ZenibaOS's own natives,
+the entries of the access point, PendSV and the interrupts in IRQS. There a call through
+a pointer that nothing explains fails, and so does a name that a chain reaches and the
+image does not have. The vendor's functions are followed only where their pointer calls
+have an entry. The other pointer calls, the frames of a size that is only known when
+they run, and the loops without an entry count as nothing. The report gives their
+number, which VENDOR_GAPS pins. The compiler, an import, and the finalisers and Python
+callbacks that run at a wait count as nothing too. The guard faults when any of these
+does not fit.
 
   CALLS   where a call through a pointer goes. A number stands for a depth in bytes.
   ENDS    functions that count as nothing, with the reason.
@@ -17,20 +30,26 @@ name the image does not have fails, and so does a call that nothing here explain
   LOOPS   functions that a chain can reach again from itself: how often at most,
           and why. The bytes of one round are added that often.
 
-ROOTS are the entries of the access point on core 0, each through the binding that
-calls it. The sum at the end adds what can be on the stack besides: the Python
-above it, PendSV with the driver's poll, lwIP and the DHCP server, and one more
-interrupt. test_ap.py has the parser's own cases.
+The natives are all functions of ZenibaOS that a table or an object of the image
+names; the link map tells them from those of the vendor. ROOTS are the entries of the
+access point on core 0, each through the binding that calls it, in the CTF image.
+Every function of the image has a frame limit. test_ap.py has the parser's own cases.
 
-usage: stack.py <image.dis> <image.elf> [chains]
+usage: stack.py [--station] <image.dis> <image.elf> <image.elf.map> [chains]
+       --station  an image with no access point (tufty2350-netnative)
 """
 import bisect
+import importlib.util
 import pathlib
 import re
 import struct
 import sys
 
-STACK = 12288
+_spec = importlib.util.spec_from_file_location("ctf_stack_natives", pathlib.Path(__file__).with_name("stack_natives.py"))
+natives = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(natives)
+
+STACK = 26624
 LABEL = re.compile(r"^([0-9a-f]{8}) <(.+)>:$")
 LINE = re.compile(r"^([0-9a-f]{8}):\t([0-9a-f ]+?)\s*\t([a-z][a-z0-9.]*)(?:\t(.*))?$")
 DATA = re.compile(r"^([0-9a-f]{8}):\t([0-9a-f]+)\s*\t\.(?:word|short|byte)\t")
@@ -147,6 +166,13 @@ CALLS = {
     "PendSV_Handler": ["cyw43_poll_func", "soft_timer_handler"],
     "soft_timer_handler": ["mp_network_soft_timer_callback"],
     "mp_pairheap_meld": ["soft_timer_lt"],
+    # The alarm pool serves sleeps of the Pico SDK, machine.Timer and the double tap of
+    # RESET. lightsleep() and the soft timer have a hardware alarm of their own.
+    "alarm_pool_irq_handler": ["alarm_callback", "alarm_clear_double_tap", "sleep_until_callback"],
+    "hardware_alarm_irq_handler": ["alarm_sleep_callback", "soft_timer_hardware_callback"],
+    # Turns the interrupt off again when its Python handler failed.
+    "mp_irq_handler": ["machine_pin_irq_trigger", "machine_i2c_target_irq_trigger", "rp2_dma_irq_trigger",
+                       "rp2_pio_irq_trigger", "rp2_state_machine_irq_trigger", "uart_irq_trigger"],
     # A call into the boot ROM.
     "rom_get_boot_random": [64],
 }
@@ -163,8 +189,9 @@ ENDS = {
     "cyw43_bluetooth_hci_process": "Bluetooth",
     "mp_os_dupterm_tx_strn": "a second console (WebREPL)",
     "mp_print_float": "no message of these paths has a %f",
-    # Counted with the Python above.
-    "mp_handle_pending": "a callback of Python",
+    # A callback of Python is counted with the Python above. A native finaliser runs from
+    # here too, at a wait inside a native call, and counts as nothing: docs/ctf-flash.md.
+    "mp_handle_pending": "a callback of Python or a finaliser",
 }
 # A call that takes one branch of the callee only.
 EDGES = {
@@ -204,12 +231,14 @@ HANDS_UP = {
     ("cyw43_sdpcm_send_common", "cyw43_cb_process_async_event"): 1,
 }
 # (packets, events) on top of each other. The answer to a packet of the access point
-# needs no command, so one is all. On the station the first packet can say that an IPv6
-# address is taken, which changes the multicast filter with a command, and a second one
-# comes during that. A third would need another such packet at that moment. An event
-# sends something only if it says that the link is up.
+# needs no command, so one is all. On the station a packet can say that an IPv6 address
+# is taken. That sends a command only if it leaves the address's multicast group, once
+# for each group, and lwIP takes the group off its list first. The addresses that the
+# badge makes itself share one group. An address that an app sets by hand
+# (WLAN.ipconfig(addr6=...)), one at a time, can have a second. So a third packet is the
+# last. An event sends something only if it says that the link is up.
 HANDED_UP_AP = (1, 1)
-HANDED_UP_STATION = (2, 1)
+HANDED_UP_STATION = (3, 1)
 
 # PendSV does not run between these two on the same core.
 HOLDS = {"lwip_lock_acquire": 1, "pendsv_suspend": 1, "lwip_lock_release": -1, "pendsv_resume": -1}
@@ -221,20 +250,72 @@ ROOTS = {
     "Sleep, USB and shutdown": ("sv_shutdown", "stop_service", "znrc_stop"),
     "soft reset": ("zns_vm_end", "stop_service", "znrc_stop"),
 }
-IRQS = ("dcd_rp2040_irq", "display_dma_irq", "display_te_irq", "input_gpio_irq", "zeniba_park_isr_c",
-        "guard_expired")
-# Above a binding: the start of the port, and nine Python functions, as the audit of
-# the other paths counts them (docs/ctf-flash.md). A call costs at most the frames of
-# mp_execute_bytecode, fun_bc_call and mp_call_method_n_kw and 72 bytes of state.
-PORT = 216
-PYTHON = 9 * 264
+# The interrupt handlers of the image. They have the SDK's default priority, so one of
+# them at a time comes over PendSV or over Python. The park interrupt has PendSV's, the
+# lowest. The watchdog of the CTF radio has the highest and can come over another, but it
+# restarts the badge. The handlers of a shared interrupt (GPIO, DMA, USB) run one after
+# the other, each on the SDK's stub, which keeps CHAIN bytes. A hard=True handler in
+# Python counts as nothing here (mp_irq_dispatch in ENDS).
+IRQS = ("dcd_rp2040_irq", "display_dma_irq", "display_te_irq", "input_gpio_irq", "gpio_irq_handler", "gpio_irq",
+        "alarm_pool_irq_handler", "hardware_alarm_irq_handler", "rp2_dma_irq_handler", "dma_irq0_handler",
+        "dma_irq1_handler", "uart0_irq_handler", "uart1_irq_handler", "pio0_irq0", "pio1_irq0", "pio2_irq0",
+        "i2c_target_irq_handler", "multicore_lockout_handler", "zeniba_park_isr_c")
+CHAIN = 8
+AP_IRQS = ("guard_expired",)
+# Python's own limit (mp_cstack_init_with_top() in main()), and what the last call that
+# passes it can add: the frames of mp_execute_bytecode, fun_bc_call and
+# mp_call_method_n_kw, 72 bytes of state, and the call of a builtin.
+PYTHON_LIMIT = 12032
+PYTHON = 264
 BUILTIN = 16
 EXCEPTION = 108  # what the processor pushes, with the floating point registers
-# The most that each may take, and what has to stay free.
-LIMITS = {"PendSV, station": 4864, "PendSV, access point": 3328, "another interrupt": 384}
-LIMIT_ROOT = 5632
-LIMIT_BEFORE_PENDSV = 1280
+# The most that each may take, and what has to stay free. The margin is for the calls of
+# MicroPython between Python's last check and the native call, such as map().
+LIMITS = {"PendSV, station": 5376, "PendSV, access point": 3328, "another interrupt": 384,
+          "native calls": 8192, "native calls, then PendSV": 4608,
+          "calls of the vendor": 7680, "calls of the vendor, then PendSV": 4352}
+LIMIT_ROOT = 6144
+LIMIT_BEFORE_PENDSV = 1408
 MARGIN = 3072
+# The most that one function may take, and those that take more: in every image, only
+# in the CTF image and only in the station's. The two build the same Rust differently.
+FRAME = 1024
+FRAMES_AP = {
+    "znx_wifi_forget_all": (1664, "the names of the networks, moved from step to step"),
+    "znx_wifi_forget_network": (1536, "the names of the networks, moved from step to step"),
+    "znx_xfer_open": (1280, "a transfer with its host and path"),
+}
+FRAMES_STATION = {
+    # znx_xfer_open()'s closure, which is not inlined here.
+    "_ZN8zenibaos3net3ffi4sync13Cell$LT$T$GT$4with": (1344, "a transfer with its host and path"),
+}
+FRAMES = {
+    # The vendor's.
+    "mdns_handle_probe_tiebreaking": (1592, "a packet of the mDNS responder"),
+    "mdns_handle_response": (1120, "a packet of the mDNS responder"),
+    "mbedtls_rsa_rsaes_pkcs1_v15_decrypt": (1080, "a block of RSA"),
+    "_ZN10picovectorL9blur_spanEPNS_7image_tEPNS_12blur_brush_tEiiiPKh": (2456, "drawing"),
+    "_ZN10picovector7image_t4waveEiifb": (1200, "drawing"),
+    "_ZN10picovector7image_t7duotoneENS_7color_tES1_": (1072, "drawing"),
+    "BreakoutPMW3901_frame_capture": (1280, "a frame of the motion sensor"),
+    "two_way_long_needle": (1088, "strstr() of the C library"),
+}
+# Functions whose stack this cannot follow.
+UNREAD = {
+    "_call_xip_setup": "written by hand, at the start",
+    "double2int_z_entry": "arithmetic of the Pico SDK, written by hand",
+    "double2uint_z_entry": "arithmetic of the Pico SDK, written by hand",
+    "drr_core": "arithmetic of the Pico SDK, written by hand",
+    "mp_execute_bytecode": "jumps through a table of labels; PYTHON has its frame",
+    "zf_trampoline": "changes to the stack of the flash service",
+    "__restore_core_regs": "the unwinder of C++",
+}
+# What the walk of the vendor's functions skips: how many functions have a pointer call
+# that CALLS does not name or a frame of a size only known when it runs, and how many
+# loops LOOPS does not name. More or fewer fails, so that a change is seen.
+VENDOR_GAPS = (353, 22)
+# Fewer native calls than this, and the link map was not read right.
+NATIVES, STATION_NATIVES = 300, 250
 
 
 class Unknown(Exception):
@@ -285,6 +366,33 @@ def symbols(elf):
                     sources[value & ~1] = file
                     places.setdefault("%s(%s)" % (label, file), set()).add(value & ~1)
     return sources, places
+
+
+def tables(elf):
+    """What the data of the image holds: (words, objects). words has every aligned word
+    of the loaded sections, as (address, value). objects has the place and size of each
+    named object."""
+    shoff, = struct.unpack_from("<I", elf, 32)
+    size, count = struct.unpack_from("<HH", elf, 46)
+    heads = [struct.unpack_from("<10I", elf, shoff + i * size) for i in range(count)]
+    words, objects = {}, {}
+    for h in heads:
+        if h[1] == 1 and h[2] & 2 and not h[3] & 3:  # SHT_PROGBITS, SHF_ALLOC
+            words.update(zip(range(h[3], h[3] + h[5] - 3, 4), struct.unpack_from("<%dI" % (h[5] // 4), elf, h[4])))
+        elif h[1] == 2:
+            names = heads[h[6]][4]
+            for at in range(h[4], h[4] + h[5], 16):
+                name, value, length, info = struct.unpack_from("<IIIB", elf, at)
+                if info & 15 == 1:  # STT_OBJECT
+                    label = elf[names + name:elf.index(b"\0", names + name)].decode()
+                    objects.setdefault(label, set()).add((value, length))
+    return words, objects
+
+
+def linked(text):
+    """Where the link map puts each piece of code: sorted (address, size, object)."""
+    out = re.findall(r"^ \.(?:text|time_critical)\S*\s+0x([0-9a-f]{8,16})\s+0x([0-9a-f]+) (\S+)$", text, re.M)
+    return sorted((int(a, 16), int(n, 16), o) for a, n, o in out if int(a, 16) and int(n, 16))
 
 
 def parse(lines, sources):
@@ -355,11 +463,10 @@ def table_targets(f, at, op):
     return out
 
 
-def flow(f, starts):
+def flow(f, starts, order):
     """(calls, frame): calls is a set of (depth, target, held), with the target's name,
     or None for a call through a pointer, and whether the function holds PendSV off
-    then. frame is the deepest stack of the function itself."""
-    order = sorted(starts)
+    then. frame is the deepest stack of the function itself. order is sorted(starts)."""
 
     def called(m):
         return starts[order[bisect.bisect(order, int(m.group(1), 16)) - 1]]
@@ -416,7 +523,7 @@ def flow(f, starts):
             elif base == "ldr" and re.match(r"pc, \[r\d+, r\d+, lsl #2\]", ops):
                 # A switch: its table stands in the literals of the function.
                 for w in f.words.values():
-                    if w & ~1 in index:
+                    if index.get(w & ~1):  # not its own start
                         work.append((index[w & ~1], depth, fp, held))
                 ends = True
             elif base == "ldr" and ops.startswith("pc, ["):
@@ -471,31 +578,85 @@ def flow(f, starts):
 def plain(name):
     """The name in the source: without the marks of a copy that the compiler made,
     and without the hash of a Rust name."""
-    name = re.sub(r"17h[0-9a-f]{16}E$", "", name)
-    return re.sub(r"\.(constprop|isra|part|lto_priv|llvm)\b[^(]*", "", name)
+    name = re.sub(r"\.(constprop|isra|part|lto_priv|llvm)\b[^(]*", "", name)
+    return re.sub(r"17h[0-9a-f]{16}E(?=$|\()", "", name)
 
 
 class Image:
-    def __init__(self, lines, elf, pointers, ends=(), loops={}, edges={}, hands_up={}, budget=()):
-        sources, self.places = symbols(elf) if elf else ({}, {})
-        self.functions, self.starts = parse(lines, sources)
-        self.pointers, self.ends = pointers, ends
+    def __init__(self, lines, elf, pointers, ends=(), loops={}, edges={}, hands_up={}, budget=(),
+                 checked=(), like=None, partial=False):
+        """like is another view of the same image, whose reading this one shares.
+        partial is an image with a part of what the tables name: a target of a
+        pointer that it does not have cannot be called there."""
+        if like is None:
+            sources, self.places = symbols(elf) if elf else ({}, {})
+            self.functions, self.starts = parse(lines, sources)
+            self.words, self.objects = tables(elf) if elf else ({}, {})
+            self.order, self.flows = sorted(self.starts), {}
+            self.sources = sources
+        else:
+            for part in ("places", "functions", "starts", "words", "objects", "order", "flows", "sources"):
+                setattr(self, part, getattr(like, part))
+        self.checked = frozenset(checked)
+        self.pointers, self.ends = dict(pointers), ends
+        self.expanded, self.partial = {}, partial
         self.loops, self.edges = loops, edges
         self.hands_up, self.budget = hands_up, tuple(budget)
-        self.flows, self.memo, self.free = {}, {}, {}
+        self.memo = {}
         self.undeclared, self.cycles = {}, {}
+
+    def table(self, name):
+        """The functions that a constant table of the image names. With "table:part"
+        those with part in their name."""
+        name, _, part = name.partition(":")
+        places = self.objects.get(name, ())
+        found = sorted({self.starts[w & ~1] for at, size in places for a in range(at, at + size, 4)
+                        for w in [self.words.get(a, 0)] if w & 1 and w & ~1 in self.starts})
+        found = [f for f in found if part in f]
+        if not found and not (part and places):
+            raise Unknown("the image has no table %s" % name)
+        return found
+
+    def named_by(self, target):
+        """The functions of one entry of CALLS."""
+        if isinstance(target, str) and target[:1] == "@":
+            name = target[1:].partition(":")[0]
+            return [] if self.partial and name not in self.objects else self.table(target[1:])
+        return [target]
+
+    def has(self, target):
+        """Whether the image has the function that a target names."""
+        if not isinstance(target, str):
+            return True
+        try:
+            self.resolve(target)
+        except Unknown:
+            return False
+        return True
+
+    def named(self):
+        """Every function that a word of the image's data points to."""
+        return {self.starts[w & ~1] for w in self.words.values() if w & 1 and w & ~1 in self.starts}
 
     def flow(self, name):
         if name not in self.flows:
-            calls, frame = flow(self.functions[name], self.starts)
+            calls, frame = flow(self.functions[name], self.starts, self.order)
             self.flows[name] = sorted(calls, key=str), frame
         return self.flows[name]
 
     def targets(self, name, target, path):
         if target is not None and target != "*variable frame*":
-            return [self.edges.get((plain(name), plain(target)), target)]
-        if plain(name) in self.pointers:
-            return self.pointers[plain(name)]
+            to = self.edges.get((plain(name), plain(target)), target)
+            return to if isinstance(to, list) else [to]
+        key = plain(name)
+        if key not in self.pointers:  # a static one that no other of its name stands beside
+            f = self.functions.get(name)
+            key = "%s(%s)" % (key, self.sources.get(f.start)) if f else key
+        if key in self.pointers:
+            if key not in self.expanded:  # "@table" is the functions of a table of the image
+                found = [f for t in self.pointers[key] for f in self.named_by(t)]
+                self.expanded[key] = [f for f in found if not self.partial or self.has(f)]
+            return self.expanded[key]
         self.undeclared[name] = path
         return []
 
@@ -519,12 +680,14 @@ class Image:
         """(bytes, chain) below the call of name. Chain is [(bytes, function)]."""
         return self.search(name, (), 0, self.budget)[:2]
 
-    def search(self, name, path, below, budget):
+    def search(self, name, path, below, budget, free=False):
         """deepest(), and the first place in path that the result depends on. path is
         what is on the stack, as (function, bytes above it), and budget how often the
-        driver may still hand something up."""
+        driver may still hand something up. free leaves out the calls that are made
+        while PendSV is held off."""
         if name is None or self.is_end(name):
-            return 0, (), len(path)
+            n = self.ends.get(plain(name or ""), 0) if isinstance(self.ends, dict) else 0
+            return n if isinstance(n, int) else 0, (), len(path)
         if ASSEMBLY.search(name):
             return ASSEMBLY_BYTES, ((ASSEMBLY_BYTES, name),), len(path)
         name = self.resolve(name)
@@ -536,48 +699,45 @@ class Image:
                 self.cycles.setdefault(frozenset(on[at:]), on[at:])
             extra = times * (below - path[at][1])
             return extra, ((extra, "again %s" % name),), at
-        if (name, budget) in self.memo:
-            return self.memo[name, budget] + (len(path),)
+        if plain(name) in self.checked:
+            frame = self.flow(name)[1]
+            return frame, ((frame, name),), len(path)
+        if (name, budget, free) in self.memo:
+            return self.memo[name, budget, free] + (len(path),)
         try:
             calls, frame = self.flow(name)
         except Unknown as e:
             raise Unknown("%s, called by %s" % (e, " > ".join(on[-6:]))) from None
         best, first = (frame, ((frame, name),)), len(path)
-        for depth, target, _ in calls:
+        for depth, target, held in calls:
+            if free and held:
+                continue
             for t in self.targets(name, target, on):
                 left = budget
                 if isinstance(t, int):
                     n, chain = t, ()
+                elif isinstance(t, tuple):  # through each of these to the last
+                    via = sum(self.flow(self.resolve(f))[1] for f in t[:-1])
+                    n, chain, at = self.search(t[-1], path + ((name, below, budget),), below + depth + via, budget,
+                                                  free)
+                    n, chain, first = n + via, ((via, "a call of Python's"),) + chain, min(first, at)
                 else:
                     kind = self.hands_up.get((plain(name), plain(t or "")))
                     if kind is not None:
                         if budget[kind] == 0:
                             continue
                         left = tuple(b - (i == kind) for i, b in enumerate(budget))
-                    n, chain, at = self.search(t, path + ((name, below, budget),), below + depth, left)
+                    n, chain, at = self.search(t, path + ((name, below, budget),), below + depth, left, free)
                     first = min(first, at)
                 if depth + n > best[0]:
                     best = (depth + n, ((depth, name),) + chain)
         if first == len(path):  # else it was cut short, and holds for this path only
-            self.memo[name, budget] = best
+            self.memo[name, budget, free] = best
         return best + (first,)
 
-    def before_pendsv(self, name, path=()):
+    def before_pendsv(self, name):
         """deepest() at the points where PendSV can come in."""
-        if name is None or self.is_end(name) or ASSEMBLY.search(name):
-            return 0
-        name = self.resolve(name)
-        if name in path:
-            cycle = path[path.index(name):]
-            if not any(plain(n) in self.loops for n in cycle):
-                self.cycles.setdefault(frozenset(cycle), cycle)
-            return 0
-        if name not in self.free:
-            calls, frame = self.flow(name)
-            self.free[name] = max([frame] + [
-                depth + (t if isinstance(t, int) else self.before_pendsv(t, path + (name,)))
-                for depth, target, held in calls if not held for t in self.targets(name, target, path)])
-        return self.free[name]
+        return self.search(name, (), 0, self.budget, True)[0]
 
     def depth_at(self, caller, callee):
         """How deep caller's stack is when it calls callee."""
@@ -588,43 +748,142 @@ class Image:
         return max(found)
 
 
-def image(lines, elf, ends, budget):
-    return Image(lines, elf, CALLS, set(ENDS) | set(ends), LOOPS, EDGES, HANDS_UP, budget)
+def image(lines, elf, ends, budget, like=None, partial=False):
+    return Image(lines, elf, {**CALLS, **natives.CALLS}, {**dict.fromkeys(ENDS, 0), **natives.ENDS, **dict.fromkeys(ends, 0)},
+                 {**LOOPS, **natives.LOOPS}, {**EDGES, **natives.EDGES}, HANDS_UP, budget, natives.CHECKED, like, partial)
 
 
-def measure(lines, elf):
-    """({what: bytes}, {what: chain}, problems). A root has two figures: its deepest
-    point, and with ", then PendSV" the deepest one where PendSV can come in. The code
-    that waits for the radio holds PendSV off, so the two do not add up."""
+def ours(img, linkmap):
+    """The native calls of ZenibaOS, and what else the image's data points to. The build
+    compiles ZenibaOS's sources from the Nix store and the vendor's from its own tree."""
+    places = [(a, a + n) for a, n, o in linked(linkmap) if "/nix/store/" in o and (o[0] != "/" or "/libzenibaos" in o)]
+    own, vendor = set(), set()
+    for name in img.named() - set(natives.ELSEWHERE):
+        at = img.functions[name].start
+        i = bisect.bisect(places, (at, 1 << 32)) - 1
+        (own if i >= 0 and places[i][0] <= at < places[i][1] else vendor).add(name)
+    return sorted(own), sorted(vendor - {"mp_execute_bytecode"})  # the labels of its table are no calls
+
+
+def measure(lines, elf, linkmap, ap=True):
+    """({what: bytes}, {what: chain}, problems, gaps of the vendor). A root has two
+    figures: its deepest point, and with ", then PendSV" the deepest one where PendSV can
+    come in. The code that waits for the radio holds PendSV off, so the two do not add
+    up. ap is False for an image with no access point."""
     lines, problems, size, chains = list(lines), [], {}, {}
-    images = {"station": image(lines, elf, AP_ONLY, HANDED_UP_STATION),
-              "access point": image(lines, elf, STATION_ONLY, HANDED_UP_AP)}
-    for what, path in ROOTS.items():
-        for img in images.values():
-            above = sum(img.depth_at(a, b) for a, b in zip(path, path[1:]))
-            n, chain = img.deepest(path[-1])
-            if above + n > size.get(what, 0):
-                size[what], chains[what] = above + n, chain
-            then = what + ", then PendSV"
-            size[then] = max(size.get(then, 0), above + img.before_pendsv(path[-1]))
-    for mode, img in images.items():
-        size["PendSV, " + mode], chains["PendSV, " + mode] = img.deepest("PendSV_Handler")
-    size["another interrupt"] = max(images["station"].deepest(i)[0] for i in IRQS)
-    for img in images.values():
+    img = image(lines, elf, AP_ONLY, HANDED_UP_STATION, partial=not ap)
+    images = {"station": img}
+    if ap:
+        images["access point"] = image(lines, elf, STATION_ONLY, HANDED_UP_AP, img)
+
+    def note(what, n, chain):
+        if n > size.get(what, 0):
+            size[what], chains[what] = n, chain
+    for what, path in ROOTS.items() if ap else ():
+        for i in images.values():
+            above = sum(i.depth_at(a, b) for a, b in zip(path, path[1:]))
+            n, chain = i.deepest(path[-1])
+            note(what, above + n, chain)
+            note(what + ", then PendSV", above + i.before_pendsv(path[-1]), ())
+    for mode, i in images.items():
+        size["PendSV, " + mode], chains["PendSV, " + mode] = i.deepest("PendSV_Handler")
+    size["another interrupt"] = CHAIN + max(img.deepest(i)[0] for i in IRQS + (AP_IRQS if ap else ()))
+    own, vendor = ours(img, linkmap)
+    if len(own) < (NATIVES if ap else STATION_NATIVES):
+        problems.append("only %d native calls found: the link map is not read right" % len(own))
+    for name in own:
+        for i in images.values():
+            note("native calls", *i.deepest(name))
+            n, chain, _ = i.search(name, (), 0, i.budget, True)
+            note("native calls, then PendSV", n, chain)
+    for i in images.values():
         problems += ["%s calls through a pointer that CALLS does not name (%s)" % (k, " > ".join(v[-4:]))
-                     for k, v in sorted(img.undeclared.items())]
-        problems += ["a loop that LOOPS does not name: " + " > ".join(v) for v in img.cycles.values()]
-    return size, chains, sorted(set(problems))
+                     for k, v in sorted(i.undeclared.items())]
+        problems += ["a loop that LOOPS does not name: " + " > ".join(v) for v in i.cycles.values()]
+    # The vendor's as far as the calls have a name or an entry above.
+    known = set(img.undeclared), set(img.cycles)
+    for name in vendor:
+        note("calls of the vendor", *img.deepest(name))
+        n, chain, _ = img.search(name, (), 0, img.budget, True)
+        note("calls of the vendor, then PendSV", n, chain)
+    gaps = len(set(img.undeclared) - known[0]), len(set(img.cycles) - known[1])
+    if gaps != VENDOR_GAPS:
+        problems.append("the walk skips %d pointer calls or variable frames and %d loops of the vendor, "
+                        "not the %d and %d of VENDOR_GAPS" % (gaps + VENDOR_GAPS))
+    return size, chains, sorted(set(problems)) + frames(img, ap) + guard(img, elf), gaps
+
+
+def frames(img, ap=True):
+    """Every function of the image whose frame is over the limit."""
+    problems, known, exceptions = [], set(), {**FRAMES, **(FRAMES_AP if ap else FRAMES_STATION)}
+    for name in img.functions:
+        if ASSEMBLY.search(name):
+            continue
+        try:
+            n = img.flow(name)[1]
+        except Unknown as e:
+            if plain(name) not in UNREAD:
+                problems.append("the frame of %s cannot be read: %s" % (name, e))
+            continue
+        limit = exceptions.get(plain(name), (FRAME,))[0]
+        if n > limit:
+            problems.append("%s takes a frame of %d bytes, more than %d" % (name, n, limit))
+        elif n > FRAME:
+            known.add(plain(name))
+    present = {plain(n) for n in img.functions}
+    return problems + ["FRAMES names %s, which needs no exception" % n for n in sorted((set(exceptions) & present) - known)]
+
+
+def values(elf):
+    """name -> value of each symbol. A static name can stand for several."""
+    shoff, = struct.unpack_from("<I", elf, 32)
+    size, count = struct.unpack_from("<HH", elf, 46)
+    heads = [struct.unpack_from("<10I", elf, shoff + i * size) for i in range(count)]
+    out = {}
+    for h in heads:
+        if h[1] == 2:
+            names = heads[h[6]][4]
+            for at in range(h[4], h[4] + h[5], 16):
+                name, value = struct.unpack_from("<II", elf, at)
+                if name:
+                    out[elf[names + name:elf.index(b"\0", names + name)].decode()] = value
+    return out
+
+
+def guard(img, elf):
+    """Whether the image has the stack and the guard that the figures stand on."""
+    at, problems = values(elf), []
+
+    def need(ok, text):
+        if not ok:
+            problems.append(text)
+    code = {n: img.functions[n].code if n in img.functions else [] for n in ("main", "zsg_boot", "HardFault_Handler")}
+    bottom, top = at.get("__StackBottom", 0), at.get("__StackTop", 0)
+    need(top - bottom == STACK, "core 0's stack has %d bytes, not %d" % (top - bottom, STACK))
+    need(0 < at.get("__GcHeapEnd", 0) <= bottom, "the heap reaches into core 0's stack")
+    need(any(op.startswith("mov") and ops.endswith("#%d" % PYTHON_LIMIT) for _, _, op, ops in code["main"]),
+         "main() does not stop Python at %d bytes" % PYTHON_LIMIT)
+    need(any(op == "msr" and ops.startswith("MSPLIM") for _, _, op, ops in code["zsg_boot"])
+         and bottom in img.functions["zsg_boot"].words.values(), "zsg_boot() does not set the limit of core 0's stack")
+    boot = [img.starts.get(img.words.get(a, 0) & ~1) for a in range(at.get("__init_array_start", 0), at.get("__init_array_end", 0), 4)]
+    need("zsg_boot_constructor" in boot, "nothing calls zsg_boot() at the start")
+    vector = img.words.get(at.get("__vectors", 0) + 12, 0)
+    need(img.starts.get(vector & ~1) == "HardFault_Handler"
+         and any("<zsg_fault>" in ops for _, _, _, ops in code["HardFault_Handler"]), "a hard fault does not go to the guard")
+    for name in natives.CHECKED:
+        if name not in img.functions:
+            continue
+        need(any("<mp_cstack_check>" in ops or "<__mp_cstack_check_veneer>" in ops for _, _, _, ops in img.functions[name].code),
+             "%s() does not check Python's limit" % name)
+    return problems
 
 
 def total(size):
-    """The most that core 0 can have on its stack while the access point's code runs."""
-    pendsv = EXCEPTION + max(size["PendSV, station"], size["PendSV, access point"])
-    worst = 0
-    for what in ROOTS:
-        above = PORT + (0 if what == "soft reset" else PYTHON + BUILTIN)
-        worst = max(worst, above + max(size[what], size[what + ", then PendSV"] + pendsv))
-    return worst + EXCEPTION + size["another interrupt"]
+    """The most that core 0 can have on its stack: Python at its limit, the deepest
+    native call or the one that leaves PendSV the least, and one more interrupt."""
+    pendsv = EXCEPTION + max(n for what, n in size.items() if what.startswith("PendSV, "))
+    worst = max(max(size[w], size[w + ", then PendSV"] + pendsv) for w in ("native calls", "calls of the vendor"))
+    return PYTHON_LIMIT + PYTHON + BUILTIN + worst + EXCEPTION + size["another interrupt"]
 
 
 def limits(size):
@@ -640,24 +899,28 @@ def limits(size):
     return problems
 
 
-def check(lines, elf, show=False):
+def check(lines, elf, linkmap, show=False, ap=True):
     """(report, problems)."""
     try:
-        size, chains, problems = measure(lines, elf)
+        size, chains, problems, gaps = measure(lines, elf, linkmap, ap)
     except Unknown as e:
         return [], ["core 0's stack: %s" % e]
     report = []
     for what, n in size.items():
         report.append("core 0 stack: %-38s %5d bytes" % (what, n))
-        if show and what in chains:
+        if show and chains.get(what):
             report.append("   " + " > ".join("%s %d" % (f, d) for d, f in chains[what] if d))
-    report.append("core 0 stack: all of it, with %d bytes above: %d of %d bytes"
-                  % (PORT + PYTHON + BUILTIN, total(size), STACK))
+    report.append("core 0 stack: all of it, with Python at its limit of %d: %d of %d bytes, %d free"
+                  % (PYTHON_LIMIT, total(size), STACK, STACK - total(size)))
+    report.append("core 0 stack: not followed in the vendor's code: %d pointer calls or variable frames, %d loops" % gaps)
     return report, problems + limits(size)
 
 
-def main(dis, elf, show=""):
-    report, problems = check(pathlib.Path(dis).read_text().splitlines(), pathlib.Path(elf).read_bytes(), show)
+def main(*args):
+    ap = "--station" not in args
+    dis, elf, linkmap, *show = [a for a in args if a != "--station"]
+    dis, elf, linkmap = (pathlib.Path(p) for p in (dis, elf, linkmap))
+    report, problems = check(dis.read_text().splitlines(), elf.read_bytes(), linkmap.read_text(), show, ap)
     print("\n".join(report + ["FAIL " + p for p in problems]))
     return 1 if problems else 0
 

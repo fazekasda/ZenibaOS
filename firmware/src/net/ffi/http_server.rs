@@ -220,7 +220,7 @@ fn slice_mut<'a>(ptr: *mut u8, len: u32) -> &'a mut [u8] {
 #[unsafe(no_mangle)]
 pub extern "C" fn znx_http_server_reset() -> u32 {
     HTTP.with(|h| {
-        h.sessions = Sessions::new();
+        h.sessions.reset();
         h.service = h.service.wrapping_add(1).max(1);
         h.service
     })
