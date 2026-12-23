@@ -87,7 +87,8 @@ def launch(motion=True, comma=b""):
     k.press(sh, A)
     z._s["instances"][0].time = Clock()
     k.run(sh, 50)
-    check("A TOPIC" in board._frames(0, 0)[-1][2], "the name card draws its footer")
+    if not comma:  # else the app shows the setup screen, not the card
+        check("A TOPIC" in board._frames(0, 0)[-1][2], "the name card draws its footer")
     return sh
 
 
