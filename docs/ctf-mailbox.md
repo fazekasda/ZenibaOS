@@ -26,7 +26,7 @@ A new worker accepts nothing until its first `mail_limit()`. The limits belong t
 
 The store looks for `sub` before it looks at the limits. A visitor who repeats a stored message therefore gets `False` also while messages are paused or the mailbox is full. The last 16 submissions of deleted messages are remembered as well. Capital hex digits are the same ID as small ones.
 
-The only control character allowed is the line feed in a note. Browsers send a line break in a form as CR LF, so the form handler (CTF14) must turn that into LF first, or every note of two lines is `EINVAL`.
+The only control character allowed is the line feed in a note. Browsers send a line break in a form as CR LF, so the [form handler](ctf-web.md#messages) turns that into LF first, or every note of two lines would be `EINVAL`.
 
 The object has no call that reads, lists or deletes a message.
 

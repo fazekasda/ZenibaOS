@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // What the badge's own copy of the page adds to page.js: the nickname, the
-// player's rounds, sending right answers and the leaderboard. docs/ctf-web.md
-// describes the requests. Only badge.html loads this file. Everything that
-// comes from the badge reaches the page as text and never as HTML.
+// player's rounds, sending right answers, the leaderboard and a message to the
+// wearer. docs/ctf-web.md describes the requests. Only badge.html loads this
+// file. Everything that comes from the badge reaches the page as text and never
+// as HTML.
 "use strict";
 
 window.Badge = function (page) {
@@ -11,6 +12,15 @@ window.Badge = function (page) {
   const button = page.button;
   const PATIENCE = 15000; // The badge itself gives up after 10 seconds.
   const TRIES = 6; // Half a minute of pauses. Then the player decides.
+  const MESSAGE = "/api/message";
+  const NOTE_MAX = 280; // bytes in UTF-8, as the badge counts them
+  const CONTACT_MAX = 120;
+  const UNDELIVERED = {
+    state: "Messages are paused at the moment. Your text is still here.",
+    full: "The badge has no room for another message. Tell its wearer.",
+    args: "The badge did not accept this text.",
+    off: "This badge cannot take messages."
+  };
   const REFUSED = {
     nick: "Use 1 to 16 letters, digits or signs, without accents or emoji.",
     taken: "Somebody plays with this nickname now. Take another one. If it is yours, the wearer of the badge can end the old game.",
@@ -24,6 +34,8 @@ window.Badge = function (page) {
   let table = null; // the leaderboard
   let home = null; // the nodes of the start view
   const chains = {}; // what ends the requests for each purpose
+  let talk = null; // the message form, made once: what is typed stays
+  let sent = null; // the last message and its ID, until the badge has it
 
   function drop(path) {
     if (chains[path]) chains[path]();
@@ -103,14 +115,17 @@ window.Badge = function (page) {
     };
   }
 
+  function random(length) {
+    const bytes = crypto.getRandomValues(new Uint8Array(length));
+    return Array.from(bytes, function (n) { return n.toString(16).padStart(2, "0"); }).join("");
+  }
+
   // The cookie is there before the request, so after a lost reply or a reload
   // the badge still knows this browser. A browser keeps its token, or a second
   // try or a second tab would lose the session of the first.
   function token() {
     const old = /(?:^|; )ctf=([0-9a-f]{32})(?:;|$)/.exec(document.cookie);
-    if (old) return old[1];
-    const bytes = crypto.getRandomValues(new Uint8Array(16));
-    return Array.from(bytes, function (n) { return n.toString(16).padStart(2, "0"); }).join("");
+    return old ? old[1] : random(16);
   }
 
   function join() {
@@ -199,16 +214,118 @@ window.Badge = function (page) {
     call("/api/board", null, teller(says), function (reply) {
       table = reply.err ? null : reply;
       drawTable();
+      drawTalk();
     });
   }
 
-  // The start view. A form for a message to the wearer would follow the
-  // leaderboard. It needs no session.
+  // The text as the badge takes it: valid UTF-8, lines that end in a line
+  // feed, and a space for any other control character.
+  function clean(text) {
+    return new TextDecoder().decode(new TextEncoder().encode(text))
+      .replace(/\r\n?/g, "\n").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, " ");
+  }
+
+  function size(text) { return new TextEncoder().encode(text).length; }
+
+  function counter(field, most, out) {
+    const n = size(clean(field.value));
+    out.textContent = n + " of " + most + " bytes" + (n > most ? ". Too long." : "");
+  }
+
+  function count() {
+    counter(talk.note, NOTE_MAX, talk.noteSize);
+    counter(talk.contact, CONTACT_MAX, talk.contactSize);
+  }
+
+  // What the last try said is not about a text that has changed since.
+  function typed() {
+    if (!talk.waiting) talk.says.textContent = "";
+    count();
+  }
+
+  function lock(on) { talk.enter.disabled = talk.note.disabled = talk.contact.disabled = on; }
+
+  function makeTalk() {
+    const note = el("textarea", { id: "note", rows: "5", autocomplete: "off", "aria-describedby": "note-size" });
+    const contact = el("input", { type: "text", id: "contact", autocomplete: "off", autocapitalize: "off",
+      spellcheck: "false", "aria-describedby": "contact-size" });
+    const noteSize = el("p", { id: "note-size", class: "small" });
+    const contactSize = el("p", { id: "contact-size", class: "small" });
+    note.addEventListener("input", typed);
+    contact.addEventListener("input", typed);
+    const says = el("p", { role: "status" });
+    const enter = button("Send the message", "", deliver);
+    const form = el("div", { hidden: "" },
+      el("p", {}, "You need not play. Write a message, a contact or both."),
+      el("p", { class: "note" }, el("strong", {}, "The wearer keeps it on the badge until they delete it."),
+        " It is stored there as plain text. This hotspot is shared and the page uses plain HTTP, so send nothing " +
+        "secret. A contact is optional. No reply comes through this page."),
+      el("label", { for: "note" }, "Your message"), note, noteSize,
+      el("label", { for: "contact" }, "Contact, if you want (email, handle, phone or link)"), contact, contactSize,
+      enter, says);
+    const paused = el("p", { hidden: "" }, "Messages are paused at the moment.");
+    return {
+      node: el("section", {}, el("h2", {}, "Leave a message"), paused, form),
+      form: form, paused: paused, note: note, contact: contact, noteSize: noteSize, contactSize: contactSize,
+      enter: enter, says: says,
+      waiting: false // a message is sent and has no final answer
+    };
+  }
+
+  // Nothing shows before the badge has said whether messages are open. A form
+  // with a message on its way stays, or nobody could send it again.
+  function drawTalk() {
+    const on = Boolean(table && table.messages);
+    talk.form.hidden = !on && !talk.waiting;
+    talk.paused.hidden = !table || on;
+  }
+
+  function deliver() {
+    if (talk.enter.disabled) return;
+    const note = clean(talk.note.value);
+    const contact = clean(talk.contact.value);
+    if (!(note + contact).trim()) {
+      talk.says.textContent = "Write a message or a contact first.";
+      return;
+    }
+    if (size(note) > NOTE_MAX || size(contact) > CONTACT_MAX) {
+      talk.says.textContent = "This is too long. Make it shorter.";
+      return;
+    }
+    // One ID for each message. The badge stores a repeat of it only once.
+    if (!sent || sent.note !== note || sent.contact !== contact) sent = { note: note, contact: contact, sub: random(8) };
+    lock(true);
+    talk.waiting = true;
+    talk.says.textContent = "Sending.";
+    call(MESSAGE, sent, teller(talk.says), function (reply) {
+      lock(false);
+      talk.waiting = false;
+      if (reply.ok) {
+        sent = null;
+        talk.note.value = talk.contact.value = "";
+        count();
+        talk.says.textContent = "Delivered. The badge has saved your message.";
+      } else {
+        talk.says.textContent = UNDELIVERED[reply.err] || "The badge did not accept this message.";
+      }
+    }, function () {
+      lock(false);
+      return deliver;
+    });
+  }
+
+  // The start view. The message form follows the leaderboard and needs no
+  // session.
   function start(malformed) {
     const says = el("p", { class: "small" });
     home = { asks: says, player: el("div", {}), table: el("div", {}), tableSays: el("p", { class: "small" }), says: el("p", { role: "status" }) };
+    if (!talk) {
+      talk = makeTalk();
+      count();
+    }
     drawPlayer();
     drawTable();
+    drawTalk();
     call("/api/me", null, teller(says), function (reply) {
       // A form that somebody is filling in stays.
       if (!known || me || !reply.err) take(reply);
@@ -221,7 +338,7 @@ window.Badge = function (page) {
     ];
     if (malformed) nodes.push(el("p", { class: "note" }, el("strong", {}, "This address does not name a round.")));
     return nodes.concat(says, home.player, el("h2", {}, "Leaderboard"), home.table, home.tableSays,
-      button("Refresh the leaderboard", "plain", refresh));
+      button("Refresh the leaderboard", "plain", refresh), talk.node);
   }
 
   // What follows a right answer. code() makes the section with the six
@@ -255,7 +372,13 @@ window.Badge = function (page) {
   }
 
   // The view changes: nothing goes on for the old one.
-  function leave() { Object.keys(chains).forEach(drop); }
+  function leave() {
+    Object.keys(chains).forEach(drop);
+    if (talk && talk.waiting) {
+      lock(false);
+      talk.says.textContent = "Not known to be delivered. Send it again.";
+    }
+  }
 
   return { start: start, solved: solved, leave: leave };
 };

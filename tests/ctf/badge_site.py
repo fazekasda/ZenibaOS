@@ -55,6 +55,9 @@ class Store:
         self.players = {}
         self.rules = None
         self.refuse = []
+        self.mail = []  # (note, contact, sub)
+        self.refuse_mail = []  # an errno for each of the next messages
+        self.limit = False, 0
         self.results, self.events, self.n = {}, collections.deque(), 0
 
     def _done(self, value, error=None):
@@ -87,6 +90,23 @@ class Store:
         if new:
             ids.append(id)
         return self._done(new)
+
+    def mail_limit(self, accept, capacity):
+        self.limit = accept, capacity
+        return self._done(None)
+
+    def mail_append(self, note, contact, sub):
+        """As the frozen store: a repeat first, then the pause and the room.
+        test_web.py checks the worker against the store itself."""
+        if self.refuse_mail:
+            return self._done(None, self.refuse_mail.pop(0))
+        if sub in [m[2] for m in self.mail]:
+            return self._done(False)
+        accept, capacity = self.limit
+        if not accept or len(self.mail) >= capacity:
+            return self._done(None, 28 if accept else 13)
+        self.mail.append((note, contact, sub))
+        return self._done(True)
 
     def controls(self, ticket):
         return ticket == TICKET

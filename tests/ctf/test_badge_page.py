@@ -4,6 +4,7 @@ browser, against the worker's own route code (badge_site.py). The rounds
 themselves are tested in test_page.py, whose helpers play them here. The check
 ctf-page-tests runs this file."""
 
+import re
 import sys
 
 import esprima
@@ -95,6 +96,26 @@ def home(page):
 
 def table(page):
     return seen(page, "tbody tr")
+
+
+CONTACT = "Contact, if you want (email, handle, phone or link)"
+
+
+def fields(page):
+    return page.get_by_label("Your message"), page.get_by_label(CONTACT)
+
+
+def leave_message(page, note="", contact=""):
+    wake(page)
+    for field, words in zip(fields(page), (note, contact)):
+        field.fill(words)
+    page.get_by_role("button", name="Send the message").tap()
+
+
+def delivered(page, note="", contact=""):
+    leave_message(page, note, contact)
+    shows(page, "Delivered. The badge has saved your message.")
+    assert [field.input_value() for field in fields(page)] == ["", ""], "the form is empty again"
 
 
 def test_a_game(env):
@@ -309,6 +330,112 @@ def test_a_round_from_the_badges_screen(env):
     shows(page, "You have 10 points.")
     t.go(page, "#nothing")
     shows(page, "This address does not name a round.")
+    clean(page)
+
+
+def test_a_message(env):
+    badge = env.badge()
+    for phone, nick in ((env.phone(badge), "Ada"), (env.phone(badge), "Bob")):
+        joined(phone, nick)
+    # A visitor, while both places are taken and nobody else may start.
+    badge.admin("open", False)
+    page = env.phone(badge)
+    posts = []
+    page.on("request", lambda r: r.url.endswith("/api/message") and posts.append(r.post_data_json))
+    shows(page, "No new players at the moment.")
+    body = text(page)
+    for words in ("Leave a message", "until they delete it", "stored there as plain text", "This hotspot is shared",
+                  "A contact is optional.", "No reply comes through this page.", "0 of 280 bytes", "0 of 120 bytes"):
+        assert words in body, words
+    looks_right(page, "message")
+    note, contact = fields(page)
+    leave_message(page, "   ", "")
+    shows(page, "Write a message or a contact first.")
+    leave_message(page, "\u00e9" * 141)
+    shows(page, "282 of 280 bytes. Too long.")
+    shows(page, "This is too long.")
+    leave_message(page, "", "\u20ac" * 41)
+    shows(page, "123 of 120 bytes. Too long.")
+    assert posts == [] and contact.input_value() == "\u20ac" * 41, "nothing was sent or cut"
+    delivered(page, contact="synthetic handle")
+    note.fill("x")
+    assert "Delivered." not in text(page), "the news is about the last message"
+    delivered(page, note="<img src=x onerror=alert(1)>\n\tsecond line\x0b")
+    delivered(page, '"' * 280, "\\" * 120)
+    assert [(m[0], m[1]) for m in badge.store.mail] == [
+        ("", "synthetic handle"), ("<img src=x onerror=alert(1)>\n second line ", ""), ('"' * 280, "\\" * 120)], badge.store.mail
+    subs = [m[2] for m in badge.store.mail]
+    assert len(set(subs)) == 3 and all([re.fullmatch("[0-9a-f]{16}", s) for s in subs]), subs
+    assert subs == [p["sub"] for p in posts] and page.locator("img").count() == 0
+    # A lost reply, then a store that fails: one message each, with one ID.
+    del posts[:]
+    badge.lose.append("/api/message")
+    leave_message(page, "lost reply")
+    shows(page, "No answer from the badge.")
+    assert note.input_value() == "lost reply" and note.is_disabled()
+    shows(page, "Delivered.")
+    badge.store.refuse_mail = [5]
+    leave_message(page, "failing store")
+    shows(page, "The badge could not save this.")
+    shows(page, "Delivered.")
+    assert [m[0] for m in badge.store.mail[3:]] == ["lost reply", "failing store"]
+    assert len(posts) == 4 and posts[0] == posts[1] and posts[2] == posts[3] and posts[0]["sub"] != posts[2]["sub"], posts
+    clean(page)
+
+
+def test_messages_paused_and_full(env):
+    badge = env.badge(inbox={"acceptMessages": False, "capacity": 1})
+    page = env.phone(badge)
+    shows(page, "Messages are paused at the moment.")
+    assert page.get_by_label("Your message").is_hidden()
+    refresh = page.get_by_role("button", name="Refresh the leaderboard")
+    badge.admin("accept", True)
+    refresh.tap()
+    until(page, lambda: page.get_by_label("Your message").is_visible())
+    delivered(page, "first")
+    leave_message(page, "second")
+    shows(page, "The badge has no room for another message.")
+    badge.admin("accept", False)
+    wake(page)
+    page.get_by_role("button", name="Send the message").tap()
+    shows(page, "Messages are paused at the moment. Your text is still here.")
+    assert fields(page)[0].input_value() == "second"
+    refresh.tap()
+    until(page, lambda: page.get_by_label("Your message").is_hidden())
+    badge.admin("accept", True)
+    refresh.tap()
+    until(page, lambda: page.get_by_label("Your message").is_visible())
+    assert fields(page)[0].input_value() == "second" and [m[0] for m in badge.store.mail] == ["first"]
+    clean(page)
+
+
+def test_a_message_and_another_view(env):
+    """What is typed stays, and so does the ID of a message on its way."""
+    badge = env.badge()
+    page = env.phone(badge)
+    posts = []
+    page.on("request", lambda r: r.url.endswith("/api/message") and posts.append(r.post_data_json))
+    shows(page, "Nobody has points yet.")
+    badge.lose.append("/api/message")
+    leave_message(page, "on the way")
+    shows(page, "No answer from the badge.")
+    t.go(page, "#lease.0000000b")
+    home(page)
+    shows(page, "Not known to be delivered. Send it again.")
+    note = fields(page)[0]
+    assert note.input_value() == "on the way" and note.is_enabled() and len(posts) == 1
+    page.get_by_role("button", name="Send the message").tap()
+    shows(page, "Delivered.")
+    assert len(posts) == 2 and posts[0] == posts[1] and [m[0] for m in badge.store.mail] == ["on the way"]
+    # Changed text is another message.
+    badge.away = True
+    leave_message(page, "first words")
+    shows(page, "Trying again in 2 seconds.")
+    t.go(page, "#lease.0000000b")
+    home(page)
+    badge.away = False
+    delivered(page, "other words")
+    assert posts[-1]["sub"] != posts[2]["sub"]
     clean(page)
 
 

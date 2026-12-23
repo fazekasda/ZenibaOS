@@ -44,7 +44,7 @@ The example game has the hotspot name `ParcelDesk-7` on channel 9, three rounds 
 
 ## Set the PIN
 
-The PIN protects the message inbox. This image has no way to send a message yet, but set it now.
+The PIN protects the message inbox. Set it before you [turn messages on](#turn-messages-on).
 
 1. In the launcher choose **Settings**, press A.
 2. Choose **Citizen inbox**, press A.
@@ -63,6 +63,16 @@ Do not use a PIN that matters elsewhere ([what it protects](ctf-mailbox.md#what-
 4. Press UP. A start can take 30 seconds.
 
 No game starts by itself, also not after a restart.
+
+## Turn messages on
+
+A visitor in the hotspot can leave you a note and a contact on the badge's page, without playing. The example settings have this off. Anyone who holds a badge without a PIN can set one, so [set the PIN](#set-the-pin) first.
+
+For one game, turn it on after the start: in Controls choose **Messages** and press A. It shows `on`. A again pauses it.
+
+To have it on at every start, stop the game if one runs, choose **Change settings**, set **Messages** to `yes` and save. Editing `acceptMessages` in `apps/ctf/settings.json` does the same.
+
+The badge's page shows the form under the leaderboard. A phone that had the page open already sees it after **Refresh the leaderboard**. The mailbox keeps up to 50 messages (`capacity` in the settings) until you delete them.
 
 ## Play
 
