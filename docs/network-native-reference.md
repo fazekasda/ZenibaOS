@@ -69,11 +69,21 @@ half-started driver took 1,417 ms, which matches a leave that powered the radio
 up. That bench run used the image before this change, and the radio-down stop
 has not been timed on a badge since.
 
-A watchdog a guest armed (`machine.WDT`) keeps its deadline when that deadline
-is earlier, and is enabled again with its remaining time after the stop. A
-guest's words in watchdog scratch 0 and 1 (`machine.mem_backup`) are saved when
-the cover arms and put back after the stop. After a normal stop the cover is
-off.
+A watchdog a guest armed (`machine.WDT`) that is still counting keeps its
+deadline when that deadline is earlier, and is enabled again with its remaining
+time after the stop. A guest's words in watchdog scratch 0 and 1
+(`machine.mem_backup`) are saved when the cover arms and put back after the
+stop. After a normal stop the cover is off.
+
+After any watchdog timer reset the badge boots with the watchdog spent: CTRL
+keeps ENABLE with a count of 0, and such a watchdog never fires. That is the
+boot state after the USB disk eject (a delayed `watchdog_reboot()`), after a
+guest's `machine.WDT` ran out and after the cover's own reboot. After
+`machine.reset()` CTRL reads 0. The cover treats a spent watchdog as off: it
+loads its full 12 seconds, does not mark the record `earlier`, and leaves the
+watchdog disabled after the stop. The image before this fix took the spent
+watchdog for a guest's: the stop ran with no cover and the badge reset right
+after it, on the first soft reset or Sleep after such a boot.
 
 When the cover reboots the badge, the next boot reports it once. The first VM
 prints this line on the console:
@@ -84,8 +94,8 @@ ZenibaOS: network shutdown (<caller>) hung at step <step>; the watchdog rebooted
 
 `<caller>` is `soft reset`, `shutdown` or `vm end`. `zeniba_netsvc.shutdown_hang()`
 returns `(caller, step, earlier)` for the rest of that boot, and `None` on any
-other boot. `earlier` is `True` when a guest's earlier watchdog deadline was
-kept. The record lives in watchdog scratch registers 0 and 1 and carries a
+other boot. `earlier` is `True` when a running guest watchdog's earlier
+deadline was kept; a spent watchdog never sets it. The record lives in watchdog scratch registers 0 and 1 and carries a
 magic and a check word. The next boot clears it, and leaves other words in
 those registers alone. It is reported only when the watchdog's timer caused the
 reset. A power-on or a RESET press clears the watchdog's reset reason, so an old
