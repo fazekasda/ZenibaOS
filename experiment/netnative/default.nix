@@ -236,7 +236,7 @@
 # httpTransportTests: the CTF image's service, HTTP server binding, Rust
 #            rules and lwIP transport (CTF11) on their own unix port with
 #            TCP clients over a fake netif, a part with lwIP's heap at the
-#            badge's 8,000 bytes, and 47 mutants.
+#            badge's 8,000 bytes, and 50 mutants.
 # legacyTests: firmware/runtime/zeniba_net_legacy.c, the native legacy network
 #            facade (N41), on its own unix port (variant zeniba-netlegacy,
 #            AddressSanitizer and UBSan) with the real zeniba_ops.c and a test
@@ -2679,12 +2679,12 @@ PYDUP
           > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 35
+        test "$(grep -c '^ok   ' test-log)" -eq 38
         for b in sanitized plain; do
           grep -qx "ok   build $b (status 0)" test-log
           grep -qx "note $b random: 8 seeds, 600 steps, [0-9]* accepted, 0 mismatches" test-log
         done
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 18
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 20
         test "$(grep -c '^ok   arm compile ' test-log)" -eq 2
         grep -qx 'tcp listen host tests: ok' test-log
         mkdir "$out"
@@ -4061,7 +4061,7 @@ PYDUP
       grep -qx 'ok   unix port built' test-log
       grep -qx 'ok   modznet.c compiles with ZNET_WITH_HTTP and ZNET_WITH_HTTP_SERVER' test-log
       grep -qx 'http server: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 39
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 41
       test "$(tail -n 1 test-log)" = "http server host tests: ok"
     '';
     installPhase = ''

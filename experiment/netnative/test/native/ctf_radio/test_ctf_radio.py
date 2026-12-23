@@ -1392,20 +1392,21 @@ def readers_that_stop_and_the_heap():
     phone(3)
     check(dial(5, 3), "the next phone connects")
     c.send(5, GET, 0, 0)
-    until(lambda: c.conn(5)[1] or c.conn(5)[2], "and is told that no place is free")
+    pump(100)
+    check(not c.conn(5)[1] and not c.conn(5)[2], "and waits: no place is free")
     check(pool("heap")[3] == 0 and pool("segment")[3] == 0, "no allocation failed")
-    # The first reader that is cut makes room.
-    waited = 0
-    while waited < 8000:
+    # The first reader that is cut makes room. A phone that the queue gave up
+    # before that asks once more.
+    waited, k = 0, 5
+    while waited < 8000 and not c.received(k).endswith(b"score 7"):
         waited += 1
         pump()
-        if waited % 200 == 0:
-            c.connect(6, 3, 80, 6400)
-            pump(3)
-            c.send(6, GET, 0, 0)
-        if c.received(6).endswith(b"score 7"):
-            break
-    check(c.received(6).endswith(b"score 7"), "the page comes when the first reader is cut")
+        if k == 5 and c.conn(5)[2]:
+            k = 6
+            check(dial(k, 3), "the phone connects again")
+            c.send(k, GET, 0, 0)
+    check(c.received(k).endswith(b"score 7"), "the page comes when the first reader is cut")
+    print("     on connection %d, %d ms after the next phone asked" % (k, waited * 5))
 
 
 @scenario()

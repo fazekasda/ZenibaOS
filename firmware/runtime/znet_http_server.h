@@ -108,9 +108,12 @@
 //       Ends the listener and frees it. Queued unaccepted connections are
 //       aborted by the transport.
 //   accept(ctx, listener, *conn)
-//       0 with the next queued connection token, 1 when none is queued, or a
-//       negative error. The binding decides the N67 class and closes a
-//       refused connection with close().
+//       0 with the next queued connection token, 1 when none is queued or
+//       the transport can hold no more, or a negative error. The binding asks
+//       only while it has a session for the connection, so the others stay
+//       queued in the transport, which ends them after its own deadline. It
+//       takes one per server in turn. It decides the N67 class and closes a
+//       connection it cannot take after all with close().
 //   recv(ctx, conn, buf, cap)
 //       bytes copied (1 to cap), 0 for peer EOF, ZNHT_T_WOULD_BLOCK, or a
 //       negative error. cap is at most ZNHT_READ_STEP.
@@ -159,7 +162,8 @@
 //    http_listen().
 //  - znht_step(now) from core 0 with wrapping monotonic milliseconds, between
 //    dispatcher turns. It expires peers with that clock, accepts queued
-//    connections, feeds input, sends replies and delivers events.
+//    connections while a session is free, feeds input, sends replies and
+//    delivers events.
 //  - znht_conn_closed(conn) from a TCP close callback after the PCB is gone.
 //  - znht_owner_stopped() beside zo_stop_slot() and znht_shutdown() before a
 //    soft reset; znht_reset() when the VM starts or the service restarts
@@ -167,7 +171,9 @@
 //    stale). These request deferred closes; the next znht_step() performs
 //    them on core 0.
 //  - Observe znht_step_pending() after guest calls set it, so the core 0 loop
-//    can run znht_step() soon; it is cleared at the start of each step.
+//    can run znht_step() soon; it is cleared at the start of each step. It
+//    is also true when a peer slot became free after the last step asked
+//    for queued connections.
 //
 // Nothing in this file is linked into either image while ZNET_WITH_HTTP_SERVER
 // is off.
@@ -185,6 +191,8 @@
 
 // The N67 peer slots: four durable plus one transient. Same as MAX_PEERS.
 #define ZNHT_MAX_PEERS 5u
+// The durable ones among them. Same as PERSISTENT in session.rs.
+#define ZNHT_MAX_DURABLE 4u
 // Active servers across both instances. One per opens listener.
 #define ZNHT_MAX_SERVERS 4u
 // One N67 read or send step in bytes. Equal to schedule::READ_STEP.

@@ -42,7 +42,7 @@ Bounds:
 
 | What | Limit |
 | --- | --- |
-| Requests at once | 5, and 4 phones in the network |
+| Requests at once | 5, and 4 phones in the network. Up to 4 more connections [wait](ctf-network.md#clients-that-wait), 10 seconds at most |
 | Body | 256 bytes, and 1,024 for a [message](#messages) |
 | Time for the body, and then to act on it | 5 seconds each |
 | Time for the store to save an award or a message | 10 seconds, then `busy` |

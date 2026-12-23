@@ -184,10 +184,28 @@ static void on_queued_err(void *arg, err_t err) {
     queue_remove(t, e, (uint32_t)(q - e->queue));
 }
 
+// A connection that nobody took in time: it gives its backlog place and its
+// PCB back. An accepted stream has N31's poll handler instead of this one.
+static err_t on_queued_poll(void *arg, struct tcp_pcb *pcb) {
+    zn_tcp_listen_entry_t *e = NULL;
+    zn_tcp_listen_pending_t *q = lookup_queued(arg, pcb, &e);
+    if (q == NULL ||
+        (uint16_t)(tcp_ticks - q->since) < ZN_TCP_LISTEN_WAIT_MS / TCP_SLOW_INTERVAL)
+        return ERR_OK;
+    zn_tcp_listen_t *t = registered;
+    q->pcb = NULL;
+    t->aborted++;
+    queue_remove(t, e, (uint32_t)(q - e->queue));
+    detach(pcb);
+    tcp_abort(pcb); // also gives the backlog place back
+    return ERR_ABRT;
+}
+
 static void queued_install(zn_tcp_listen_pending_t *q) {
     tcp_arg(q->pcb, (void *)(uintptr_t)q->token);
     tcp_recv(q->pcb, on_queued_recv);
     tcp_err(q->pcb, on_queued_err);
+    tcp_poll(q->pcb, on_queued_poll, 1); // every TCP_SLOW_INTERVAL
 }
 
 static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
@@ -217,6 +235,7 @@ static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
     memset(q, 0, sizeof(*q));
     q->pcb = pcb;
     q->token = next_token(t, TOKEN_QUEUED | (uint32_t)e->identity.index << 2 | k);
+    q->since = (uint16_t)tcp_ticks;
     e->info.queued++;
     t->queued++;
     queued_install(q);

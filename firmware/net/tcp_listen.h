@@ -50,6 +50,12 @@
 // lwIP's err callback for a queued connection (reset by the peer, eviction)
 // removes it from the queue without touching the PCB.
 //
+// Waiting. A connection that is still queued ZN_TCP_LISTEN_WAIT_MS after the
+// accept callback is aborted (RST) and leaves the queue, which gives its
+// backlog place and its PCB back. A queued connection's poll handler counts
+// lwIP's slow timer for this. Adoption replaces that handler, so an accepted
+// stream has no such limit.
+//
 // Ending a listener. The listening PCB loses its handlers and is closed
 // (lwIP frees it at once). Half-open connections of that listener are
 // aborted at once (RST) rather than left for lwIP's SYN timer, and queued
@@ -85,6 +91,8 @@
 #define ZN_TCP_LISTEN_INDICES 32u
 // Established connections one listener may hold, half-open ones included.
 #define ZN_TCP_LISTEN_BACKLOG_MAX 4u
+// Longest a connection waits to be accepted, to within half a second.
+#define ZN_TCP_LISTEN_WAIT_MS 10000u
 
 // Entry states.
 #define ZN_TCP_LISTEN_FREE  0
@@ -105,6 +113,7 @@ typedef struct {
     struct tcp_pcb *pcb; // owned while queued, else NULL
     uint32_t token;      // lwIP callback argument; 0 when free
     uint8_t fin;         // the peer closed with nothing refused
+    uint16_t since;      // tcp_ticks of the accept callback, low bits
 } zn_tcp_listen_pending_t;
 
 typedef struct {
@@ -137,7 +146,8 @@ typedef struct {
     uint32_t opened, refused; // opens accepted, opens refused for a collision
     uint32_t queued, accepted; // connections queued by lwIP, taken by the owner
     uint32_t lost;     // queued connections lwIP's err callback took
-    uint32_t aborted;  // queued and half-open connections this module aborted
+    uint32_t aborted;  // queued and half-open connections this module aborted,
+                       // expired ones included
     uint32_t overflow; // accept callbacks with the queue full
     uint32_t no_pcb;   // accept callbacks lwIP made without a PCB (ERR_MEM)
     uint32_t late;     // callbacks for an entry that no longer matches

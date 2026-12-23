@@ -75,7 +75,7 @@ Six bytes of its initial value were not zero, and these put the whole table into
 `.data`, so flash held a copy of it. CTF20 moved it to `.bss`.
 
 SRAM: the Rust session table takes 22,264 bytes and `znet_http_server.c` takes
-21,584, mostly the per-peer read, body and send buffers. The transport takes
+21,587, mostly the per-peer read, body and send buffers. The transport takes
 3,668.
 
 ### Largest parts of the CTF11 image
@@ -110,8 +110,8 @@ only to this image's copy of the runtime:
 - `ctf11-runtime-http.patch` closes an instance's servers when the supervisor
   stops that instance.
 
-The sources in `firmware/runtime` and `firmware/net` are unchanged, which is why
-the other images stay byte-identical.
+The server binding is in `firmware/runtime` and the listener in `firmware/net`.
+Of the images, only this one and `netnative-full` link them.
 
 **Cores.** lwIP runs on core 0 only. Accepting, reading, sending and closing
 already run there. `znet.http_listen()` is the exception, since it runs on the
@@ -129,6 +129,7 @@ What an app and its author must know:
   stays open but serves nothing. Close it and listen again after link up.
 - There are at most four servers. All of them together have four lasting clients
   and one short one.
+- More clients [wait for a place](#clients-that-wait). They are not turned away.
 - The whole badge has ten TCP connections (`MEMP_NUM_TCP_PCB`), five in the other
   images. HTTP clients, HTTPS transfers and closing connections share them. When
   none is free, a new client gets no answer. Its TCP repeats the attempt after a
@@ -169,6 +170,7 @@ connection for ever.
 | State | What ends it | Whose rule |
 | --- | --- | --- |
 | Handshake not finished | 10 s, whatever the client sends | Transport |
+| Waiting for a place | 10 s, whether the client sent its request or not | Listener |
 | Request head | 5 s from its start | Session |
 | Request body | 15 s without a byte, 60 s for the whole request | Session |
 | Waiting for the app's reply | The app. Nothing here notices that the client left | None |
@@ -182,7 +184,8 @@ A connection that both sides closed can stay in lwIP for two more minutes, but
 gives its memory to the next one that needs it. A link change or a service stop
 resets all of them at once.
 
-The constants are in `znet_http_lwip.h`.
+The constants are in `znet_http_lwip.h`. The 10 s of a waiting client are
+`ZN_TCP_LISTEN_WAIT_MS` in `firmware/net/tcp_listen.h`.
 
 | Constant | Value | Meaning and reason |
 | --- | --- | --- |
@@ -225,11 +228,34 @@ client's last byte.
   that refuses them. In this image five readers that stopped do not fill it.
 - When the app writes to a client that was cut, its request ends as for a client
   that reset the connection.
-- The transport has six places for clients and closing connections. A place can
-  outlive its connection: when a client resets while the app works on its request,
-  the place stays taken until the app answers or closes the request. New clients can
-  then connect and wait for a place. In the host test five clients left like this
-  and five silent ones followed. The server ended the last of them after 20.9 s.
+- A place can outlive its connection: when a client resets while the app works on
+  its request, the place stays taken until the app answers or closes the request.
+  New clients then wait, and are reset after 10 s.
+
+### Clients that wait
+
+The server takes a connection only while it has a place for it: one of its
+lasting clients, or the short one. Every other connection stays in the queue of
+its server. lwIP holds up to four per server there, with what they sent.
+
+- A freed place is filled at the next service step. No new connection is needed
+  for that. Servers with waiting clients get freed places in turn.
+- A connection that still waits after 10 s is reset. Its place in the queue and
+  its TCP connection are free again. A client that is being served has no such
+  limit.
+- While a queue is full, one more client gets no answer. Its TCP repeats the
+  attempt after a few seconds.
+- Closing the server, a link change, a service stop and a new VM reset all
+  waiting clients at once.
+- The transport has six places: five for the clients that are served and one for
+  a connection that still closes. Six places and four waiting clients take all
+  ten TCP connections of the badge. Then a new client or HTTPS transfer gets
+  none until one ends. lwIP gives the connection of an ending client to a new
+  one, but never that of an established client, so replies on their way are not
+  lost.
+- 10 s is less than the 15 s that the CTF page waits for a reply. A page that is
+  reset tries again. The cost: a client behind five that all stopped is reset
+  before the first of them is cut, after about 15 s, and has to try again.
 
 ### A phone that is away for a moment
 
@@ -286,8 +312,9 @@ limits do by themselves:
   after the last one stalled and the last one after 25.0 s. A healthy fifth client
   that asked for 2,000 bytes meanwhile waited at most 15.0 s.
 - With the memory of this image the wait is for a place instead: five clients that
-  stopped take all five, and the next page comes when the first of them is cut, about
-  15 s later.
+  stopped take all five. The next client waits, is reset after 10 s and asks
+  again. Its page comes when the first of the five is cut, about 15 s after it
+  first asked.
 - **For the pages of CTF14:** a page can take that long, or its connection can be
   cut, while other clients stall. Neither means that the badge is gone. So a page
   must try again by itself, with a pause between two tries, and must not show an
@@ -297,7 +324,7 @@ limits do by themselves:
 
 | Evidence | Where | What it shows |
 | --- | --- | --- |
-| Host | `netnative-http-transport-tests` | 457 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, tiny segments and windows, a changed or forged MSS option, clients that are away for a moment, a full heap, unfinished handshakes, each deadline and one over the wrap of the clock, reused lwIP memory, the time to the last byte, client limits, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 16 more checks run with lwIP's heap at 8,000 bytes, the size in the other images. 49 planted faults are caught. |
+| Host | `netnative-http-transport-tests` | 504 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, tiny segments and windows, a changed or forged MSS option, clients that are away for a moment, a full heap, unfinished handshakes, each deadline and one over the wrap of the clock, reused lwIP memory, the time to the last byte, client limits, seven clients that all get their reply from a slow app, waiting clients and their 10 s, two servers that take turns, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 16 more checks run with lwIP's heap at 8,000 bytes, the size in the other images. 50 planted faults are caught. |
 | Access point | `netnative-ctf-radio-tests` | The same parts over the game's access point, with this image's memory: [ctf-radio.md](ctf-radio.md#tests). |
 | Image audit | `tufty2350-ctf` | Identity, flash layout, linked and absent symbols, frozen modules, the pinned figures and the computed reserve verdict. It rejects a left-out frozen module that is back, the networking candidate and the full image in this image's place, and a map with 1 KiB more HTTP SRAM. `ap.py` then looks at the access point: [ctf-radio.md](ctf-radio.md#tests). |
 | Rust build | `netnative-ctf-rust-tests` | The crate's 707 tests and the C host tests of the supervisor, with this image's patch and size settings. |

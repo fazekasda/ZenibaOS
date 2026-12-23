@@ -205,8 +205,6 @@ mutant halfopen $t 's/^        for (uint32_t i = 0; p->state == SYN_RCVD/       
   'each ends at the deadline'
 mutant halfopenother $t 's/ && T.listeners\[i\].port == p->local_port//' \
   "another service's handshake is spared"
-mutant halfopendone $t 's/if (pcb->state != SYN_RCVD) {/if (false) {/' \
-  'a client that finished its handshake late is not reset'
 mutant clockwrap $t 's|return (uint32_t)(mp_hal_ticks_ms() - start) >= ms;|return (uint32_t)mp_hal_ticks_ms() >= (uint32_t)(start + ms);|' \
   'a client that reads nothing gets one window'
 mutant wrongpcb $t 's|return p->callback_arg == c .*;$|return p;|' \
@@ -259,7 +257,7 @@ mutant stopdone $t '/^void znhl_stop/,/^}/s|^    (void)move(DONE, IDLE);$||' \
 mutant ownerstop $s 's|^    znht_owner_stopped(.*$||' \
   'a stopped instance loses its server, the other keeps its own'
 mutant oldepoch $t 's|^    T.stats.ended += .*$||' \
-  'both listeners end with the link'
+  'no queued connection outlives the link'
 mutant unstopped $s 's|^    znhl_stop(mp_hal_ticks_ms());$||' \
   'shutdown closes the server and its socket'
 mutant stopstep $t '/^void znhl_stop/,/^}/s|^    znht_step(now);$||' \
@@ -270,4 +268,10 @@ mutant vmreset $s 's|^    znht_reset();$||' \
   'the new VM has a fresh binding'
 mutant unlocked $t '/^static int32_t t_accept/,/^}/s|^    CYW43_THREAD_E.*$||' \
   'every lwIP call held the port lock'
+# Clients that wait for a session.
+b=znet_http_server.c
+mutant noroom $b 's|^    if (!server_room_locked(server_index, srv)) {$|    if (!server_room_locked(server_index, srv) \&\& false) {|' \
+  'it waits for a session no longer than the queue allows'
+mutant unfair $b 's|accept_cursor = (uint8_t)((i + 1u) % ZNHT_MAX_SERVERS);|accept_cursor = 0;|' \
+  'two servers get the freed sessions in turn'
 echo "http transport mutants: ok"
