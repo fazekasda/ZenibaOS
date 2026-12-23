@@ -600,6 +600,7 @@ target_sources(usermod_zeniba INTERFACE
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_cover.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_cyw43_hook.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_stack_guard.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_files_guard.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/station.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/ipconfig.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/resolver.c
@@ -621,6 +622,11 @@ target_include_directories(usermod_zeniba INTERFACE
     ''${MICROPY_DIR}/lib/cyw43-driver/src)
 # zeniba_wifi and the facade of the apps raise one NetError.
 target_compile_definitions(usermod_zeniba INTERFACE ZWN_NETERROR_FROM_LEGACY)
+# Core 0 holds the loader's files lock with the scheduler locked (zeniba_files_guard.c).
+target_link_options(usermod_zeniba INTERFACE
+    "LINKER:--wrap=zl_port_files_lock"
+    "LINKER:--wrap=zl_port_files_unlock"
+)
 CMAKE
       '';
 
@@ -694,6 +700,15 @@ CMAKE
 
       # K03: 14 KiB more stack for core 0, below Python's limit.
       patch -s -p1 --fuzz=0 -d micropython < ${./patches/k03-port-stack.patch}
+
+      # K06: the receive pool holds what the receive table may keep, and
+      # segments out of order have a limit. The CTF image puts its own figures
+      # in front of these.
+      cp ${netRuntime}/net/znet_pools.h micropython/ports/rp2/lwip_inc/znet_pools.h
+      substituteInPlace micropython/ports/rp2/lwip_inc/lwipopts.h --replace-fail \
+        '#include "pico/rand.h"' '#include "pico/rand.h"
+      #include "znet_pools.h"'
+      grep -qx '#include "znet_pools.h"' micropython/ports/rp2/lwip_inc/lwipopts.h
 
       # The Python orchestration the native service replaces.
       for m in ${pkgs.lib.concatStringsSep " " replacedFrozen}; do
@@ -1211,6 +1226,14 @@ CMAKE
 
   # The audit of the access point (CTF12), with its stack reader beside it.
   # ctf/stack.py also reads the station image (K03).
+  # The CTF image's lwIP options and the pool rule it includes (K06), side by
+  # side as in the image.
+  ctfLwip = pkgs.runCommand "netnative-ctf-lwip" { } ''
+    mkdir "$out"
+    cp ${./ctf/znet_ctf_lwip.h} "$out/znet_ctf_lwip.h"
+    cp ${../../firmware/net/znet_pools.h} "$out/znet_pools.h"
+  '';
+
   ctfAudit = fs.toSource {
     root = ./ctf;
     fileset = fs.unions [
@@ -1261,7 +1284,7 @@ CMAKE
           python3 -I ${./audit.py} --ctf --ctf-image "$1" --image ${image} \
             --candidate ${cand} --source ${image.src} \
             --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
-            --lwip-options ${./ctf/znet_ctf_lwip.h} --out "$2" > "$2.txt" 2>&1
+            --lwip-options ${ctfLwip}/znet_ctf_lwip.h --out "$2" > "$2.txt" 2>&1
         }
         # mutant NAME LABEL...: the audit must fail, on each of these labels.
         mutant() {
@@ -1300,7 +1323,7 @@ CMAKE
         ap() {
           dir=$1; shift
           python3 -I ${ctfAudit}/ap.py --image "$dir" --name zenibaos-ctf \
-            --audit ${./audit.py} --lwip-options ${./ctf/znet_ctf_lwip.h} "$@"
+            --audit ${./audit.py} --lwip-options ${ctfLwip}/znet_ctf_lwip.h "$@"
         }
         ap ${ctfImage} --without ${cand}/zenibaos-v1-candidate.elf \
           --without ${image}/zenibaos-netnative.elf --without ${fullImage}/zenibaos-netnative.elf \
@@ -1418,6 +1441,17 @@ CMAKE
         fi
         grep -q '^FAIL znx_wifi_forget_all takes a frame of' stack-planted.txt
         cp stack.txt stack-planted.txt "$out/"
+
+        # K05: every use of the loader's files lock goes through the scheduler
+        # lock of zeniba_files_guard.c.
+        callers() {
+          awk -v to="<$1>" '/^[0-9a-f]+ <.*>:$/ { from = $2 } $NF == to && /\t(bl|b|b\.w|b\.n)\t/ { print from }' \
+            ${image}/zenibaos-netnative.dis | sort -u
+        }
+        for f in zl_port_files_lock zl_port_files_unlock; do
+          [ "$(callers $f)" = "<__wrap_$f>:" ] || { echo "$f is called past the guard: $(callers $f)"; exit 1; }
+          [ -n "$(callers __wrap_$f)" ] || { echo "nothing calls __wrap_$f"; exit 1; }
+        done
 
         cp ${netnativeInputSet} "$out/netnative-input-set.txt"
         cp ${candidateInputSet} "$out/candidate-input-set.txt"
@@ -2377,12 +2411,12 @@ PYDUP
           "$src/firmware/net" ${cyw43Src} ${lwipSrc} "$TMPDIR/station" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 26
+        test "$(grep -c '^ok   ' test-log)" -eq 32
         grep -qx 'station host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
         grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
-        test "$(grep -c '^ok   mutant [0-9][0-9]* caught by: ' test-log)" -eq 10
+        test "$(grep -c '^ok   mutant [0-9][0-9]* caught by: ' test-log)" -eq 14
         grep -qx 'station harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"
@@ -2624,7 +2658,37 @@ PYDUP
         mkdir "$out"
         cp test-log "$out/"
       '';
-  # Needs no image and no unix port. 13 cases, 2 builds, 14 mutants and
+  # K06. The receive pool and out-of-order limit of znet_pools.h: 5 cases,
+  # 2 builds and 4 mutants. Needs no image and no unix port.
+  rxPoolTests =
+    pkgs.runCommandCC "check-netnative-rx-pool-tests"
+      {
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/lwip/include
+            ./test/native/pool
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/pool/run.sh" "$src/firmware/net" \
+          ${lwipSrc} "$src/experiment/netnative/test/native/pool/include" "$TMPDIR/pool" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 11
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 4
+        grep -qx 'pool host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
+  # Needs no image and no unix port. 20 cases, 2 builds, 21 mutants and
   # two Arm compiles.
   tcpCloseTests =
     pkgs.runCommandCC "check-netnative-tcp-close-tests"
@@ -2646,12 +2710,12 @@ PYDUP
           > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 31
+        test "$(grep -c '^ok   ' test-log)" -eq 45
         for b in sanitized plain; do
           grep -qx "ok   build $b (status 0)" test-log
           grep -qx "note $b random: 8 seeds, 1200 steps, [0-9]* streams, 0 mismatches" test-log
         done
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 14
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 21
         test "$(grep -c '^ok   arm compile ' test-log)" -eq 2
         grep -qx 'tcp close host tests: ok' test-log
         mkdir "$out"
@@ -3181,8 +3245,10 @@ PYDUP
         ../../firmware/runtime/modznet.c
         ../../firmware/runtime/modznet.h
         ../../firmware/runtime/zeniba_ipc_py.h
+        ../../firmware/runtime/zeniba_loader.h
         ../../firmware/runtime/zeniba_net_handover.h
         ../../firmware/runtime/zeniba_net_legacy.h
+        ../../firmware/runtime/zeniba_relay.h
         ../../firmware/runtime/zeniba_net_life.h
         ../../firmware/runtime/zeniba_net_ops.h
         ../../firmware/runtime/zeniba_net_cover.c
@@ -3191,6 +3257,7 @@ PYDUP
         ../../firmware/runtime/zeniba_net_service.h
         ../../firmware/runtime/zeniba_op_open.h
         ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_relay.h
         ../../firmware/runtime/zeniba_supervisor.h
         ../../firmware/runtime/zeniba_wifi_native.h
         ../../firmware/runtime/znet_radio_lifecycle.h
@@ -3212,6 +3279,8 @@ PYDUP
       ! grep -q '^FAIL ' test-log
       grep -qx 'ok   service restart test (status 0)' test-log
       grep -qx 'ok   mutant seeding 1, 1 caught by: service_restart' test-log
+      grep -qx 'ok   mutant without the stop cut caught by: service_restart' test-log
+      grep -qx 'ok   a pool of 16 does not compile' test-log
       grep -qx 'service restart host tests: ok' test-log
       mkdir "$out"
       cp test-log "$out/"
@@ -3264,7 +3333,7 @@ PYDUP
       grep -qE '^ok   lwIP library built \([0-9]+ files\)$' test-log
       grep -qx 'ok   Mbed TLS library built' test-log
       grep -qx 'ok   unix port built' test-log
-      grep -qx 'service host workflow: ok (60 checks)' test-log
+      grep -qx 'service host workflow: ok (71 checks)' test-log
       grep -qx 'ok   test run (status 0)' test-log
       grep -qx 'ZenibaOS: network shutdown (shutdown) hung at step leave; the watchdog rebooted' test-log
       test "$(grep -c 'hung at step' test-log)" -eq 1
@@ -5444,6 +5513,7 @@ in
     portalDnsTests
     tcpRxTests
     tcpCloseTests
+    rxPoolTests
     tcpListenTests
     netOpsTests
     netLifeTests

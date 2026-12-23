@@ -208,6 +208,44 @@
     },
     {
       "attr": "postUnpack",
+      "reason": "K06: install the native lwIP receive pool, out-of-order bound and TCP PCB lifetime extension",
+      "lines": [
+        {
+          "line": "# K06: the receive pool holds what the receive table may keep, and",
+          "count": 1
+        },
+        {
+          "line": "# segments out of order have a limit. The CTF image puts its own figures",
+          "count": 1
+        },
+        {
+          "line": "# in front of these.",
+          "count": 1
+        },
+        {
+          "line": "cp /nix/store/HASH-netnative-n45-runtime/net/znet_pools.h micropython/ports/rp2/lwip_inc/znet_pools.h",
+          "count": 1
+        },
+        {
+          "line": "substituteInPlace micropython/ports/rp2/lwip_inc/lwipopts.h --replace-fail \\",
+          "count": 1
+        },
+        {
+          "line": "  '#include \"pico/rand.h\"' '#include \"pico/rand.h\"",
+          "count": 1
+        },
+        {
+          "line": "#include \"znet_pools.h\"'",
+          "count": 1
+        },
+        {
+          "line": "grep -qx '#include \"znet_pools.h\"' micropython/ports/rp2/lwip_inc/lwipopts.h",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "attr": "postUnpack",
       "reason": "N45, K02: remove the replaced V1 Python modules and the bench modules from the image",
       "lines": [
         {
@@ -442,11 +480,11 @@
     },
     {
       "attr": "postUnpack",
-      "reason": "N03/N45: blank separator line in the netnative postUnpack additions (one more for the cyw43 wait hook block, one for K03's)",
+      "reason": "N03/N45: blank separator line in the netnative postUnpack additions (one more for the cyw43 wait hook block, one for K03 and one for K06)",
       "lines": [
         {
           "line": "",
-          "count": 7
+          "count": 8
         }
       ]
     },
@@ -503,7 +541,7 @@
     {
       "kind": "source",
       "name": "n45-volumes-attach.patch",
-      "sha256": "5366f93190773b64b9a35ae4424f954ee6fbdc03eeccadaebb15a36825342b37",
+      "sha256": "cd7cad674804429b6b2b7e34241d0e9aa8646377250c85082c424db3ccc1159c",
       "repo_file": "experiment/netnative/patches/n45-volumes-attach.patch",
       "reason": "N45: frozen zeniba_volumes.py adaptation, not a dependency tree; byte-identical copy of experiment/netnative/patches/n45-volumes-attach.patch"
     },

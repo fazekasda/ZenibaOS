@@ -171,7 +171,7 @@ def port_checks(stack, lines, elf):
 
 
 def lwip_checks(audit, elf, options):
-    lwip = audit.preprocess(options.parent, (options.name,), {})
+    lwip = audit.preprocess(options.parent, (options.name, "znet_pools.h"), {})
     facts = audit.elf_facts(elf)
     want = {d: audit._eval(lwip.get(d, "none"), lwip) for d in list(POOLS) + ["MEM_SIZE"]}
     out = []

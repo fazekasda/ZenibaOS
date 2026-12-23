@@ -19,7 +19,10 @@
 //                            tcp_abort (RST). For a deliberate abort by the
 //                            owner or a stop.
 //   zn_tcp_close_poll()      retries refused closes and aborts those whose
-//                            deadline passed.
+//                            deadline passed. Then it ends closed
+//                            connections that lwIP kept too long (below).
+//   zn_tcp_close_cut()       aborts every closed connection lwIP still has,
+//                            for a stop that ends the polls.
 //   zn_tcp_close_interface() aborts waiting closes of another interface epoch.
 //   zn_tcp_close_reset()     aborts waiting closes of another VM epoch.
 //
@@ -44,6 +47,24 @@
 // if lwIP refuses again. When every slot is in use a refused close is
 // aborted at once.
 //
+// The deadline of a closed connection. tcp_close leaves the PCB to lwIP,
+// which keeps it while the peer has something to take or to say: unsent
+// bytes, a FIN without an ACK, a FIN that does not come. A peer that is gone
+// is retransmitted to for minutes, and one that answers with a closed window
+// is kept for good, so a few of them take every PCB (K06). Each poll looks at
+// lwIP's active PCBs for those that are closed (TF_RXCLOSED, so nobody reads
+// them any more) and in FIN_WAIT_1, FIN_WAIT_2, CLOSING or LAST_ACK, or
+// still wait to send their FIN. One is aborted (RST) when the peer
+// acknowledged nothing new for ZN_TCP_CLOSE_STALL_MS, and in any case
+// ZN_TCP_CLOSE_LINGER_MS after the poll saw it first. It does not matter who
+// closed it: this module, N30's release, N31's release or MicroPython's
+// socket. A connection whose send side alone was shut down still receives and
+// is left alone. TIME_WAIT needs no deadline: it holds no pbuf, and
+// tcp_alloc takes the oldest one back when the PCBs run out. An owner that
+// keeps its own, shorter deadline on a closed PCB (the CTF's HTTP transport)
+// acts first. The poll uses a dedicated lwIP extension slot for identity.
+// The socket callbacks and their argument stay with the owner.
+//
 // Release counting. Each PCB is given back exactly once: by an accepted
 // close, by tcp_abort, or by lwIP through the err callback. The counters
 // below add up to every stream this module took.
@@ -65,6 +86,11 @@
 
 #define ZN_TCP_CLOSE_SLOTS 32u
 #define ZN_TCP_CLOSE_TIMEOUT_MAX 0x7fffffffu
+// A closed connection: the longest time without a new ACK, as the CTF's HTTP
+// transport (ZNHL_CLOSE_MS) and lwIP's own FIN_WAIT_2 limit, and the longest
+// time in all, lwIP's own LAST_ACK limit (2 MSL).
+#define ZN_TCP_CLOSE_STALL_MS 20000u
+#define ZN_TCP_CLOSE_LINGER_MS 120000u
 
 // One waiting close. Private to tcp_close.c; tests may read it.
 typedef struct {
@@ -76,6 +102,14 @@ typedef struct {
     uint32_t timeout_ms;
     uint32_t attempts; // tcp_close calls refused so far
 } zn_tcp_close_slot_t;
+
+// What the poll remembers of one closed connection. Private to tcp_close.c.
+typedef struct {
+    const struct tcp_pcb *pcb; // NULL when free; followed only while lwIP lists it
+    uint32_t lastack;    // the highest byte the peer acknowledged
+    uint32_t closed_ms;   // when a poll saw it first
+    uint32_t progress_ms; // when lastack last moved
+} zn_tcp_close_linger_t;
 
 typedef struct {
     uint32_t counter; // token counter, 24 bits
@@ -90,7 +124,11 @@ typedef struct {
     uint32_t deadline; // aborts because the deadline passed
     uint32_t full;     // aborts because no slot was free
     uint32_t late;     // callbacks for a slot that no longer holds the PCB
+    // Closed connections that lwIP had. They are not in the counts above.
+    uint32_t expired; // aborted at their deadline
+    uint32_t cut;     // aborted by zn_tcp_close_cut()
     zn_tcp_close_slot_t slots[ZN_TCP_CLOSE_SLOTS];
+    zn_tcp_close_linger_t linger[MEMP_NUM_TCP_PCB];
 } zn_tcp_close_t;
 
 void zn_tcp_close_init(zn_tcp_close_t *c);
@@ -105,9 +143,12 @@ zn_status_t zn_tcp_close_stream(zn_tcp_close_t *c, zn_tcp_rx_t *rx, const zn_ide
 // Forced abort of the stream id names in rx. OK or STALE as above.
 zn_status_t zn_tcp_close_abort(zn_tcp_close_t *c, zn_tcp_rx_t *rx, const zn_identity_t *id);
 
-// Retries every waiting close and aborts those past their deadline.
-// Returns how many slots it freed.
+// Retries every waiting close and aborts those past their deadline, then
+// aborts the closed connections past theirs. Returns how many slots it freed.
 uint32_t zn_tcp_close_poll(zn_tcp_close_t *c, uint32_t now_ms);
+
+// Aborts every closed connection that lwIP still has. Returns how many.
+uint32_t zn_tcp_close_cut(zn_tcp_close_t *c);
 
 // Aborts every waiting close not from interface_epoch. Returns how many.
 uint32_t zn_tcp_close_interface(zn_tcp_close_t *c, uint32_t interface_epoch);

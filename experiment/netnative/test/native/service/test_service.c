@@ -16,6 +16,7 @@
 
 extern zn_station_observation_t fake_obs;
 extern uint32_t fake_now_ms;
+extern uint32_t zn_tcp_close_cuts;
 
 static int checks;
 
@@ -43,6 +44,7 @@ int main(void) {
 
     stop_service();
     CHECK(!zns_running(), "service stopped");
+    CHECK(zn_tcp_close_cuts == 1, "stop cuts the closed connections");
 
     /* A new service in the same VM, without znb_reset(). */
     CHECK(start_service(), "restart");

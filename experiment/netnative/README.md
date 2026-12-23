@@ -89,7 +89,7 @@ and TLS transfers on the badge still need hardware evidence.
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
 | `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, the N01 and N02 replays of V1 traces pass, and each mutant fails as expected. |
 | `nix build .#checks.x86_64-linux.netnative-resolver-tests` | The resolver `firmware/net/resolver.c` (N23) over the pinned lwIP DNS client with [`patches/lwip-dns-flush.patch`](patches/lwip-dns-flush.patch): numeric, cached, delayed, failed, cancelled, full and late lookups, and the old network's cache and in-flight query after an epoch change, plus a control build on the unpatched lwIP, an Arm compile and mutants. See [`test/resolver/README.md`](test/resolver/README.md). |
-| `nix build .#checks.x86_64-linux.netnative-station-tests` | The station adapter `firmware/net/station.c` (N22) against the pinned CYW43 headers and lwIP DHCP client: power before association, stale and fresh leases, down edge, changed address, driver refusal, a leave with the driver down, RSSI failure and lock ownership, plus an Arm compile and mutants. See [`test/station/README.md`](test/station/README.md). |
+| `nix build .#checks.x86_64-linux.netnative-station-tests` | The station adapter `firmware/net/station.c` (N22) against the pinned CYW43 headers and lwIP DHCP client: power before association, stale and fresh leases, down edge, changed address, driver refusal, a leave with the driver down, RSSI failure, the rate of the RSSI and BSSID commands and lock ownership, plus an Arm compile and mutants. See [`test/station/README.md`](test/station/README.md). |
 | `nix build .#checks.x86_64-linux.netnative-ap-tests` | The access point adapter `firmware/net/ap.c` (N49) against the pinned CYW43 headers and lwIP core: open only by an omitted password, invalid keys refused without downgrade, configuration before activation, interface bits, 192.168.4.1/24, the firmware station limit and teardown, plus an Arm compile and mutants. See [`test/ap/README.md`](test/ap/README.md). |
 | `nix build .#checks.x86_64-linux.netnative-wifi-native-tests` | The native Settings and time surface `firmware/runtime/zeniba_wifi_native.c` (N43): the modules `zeniba_wifi` and `zeniba_wifiscan` and the system time query on their own unix port, over the Rust profile and trial rules, the real profile adapter and a scripted service, with the real Wi-Fi, Date & time, Power and System pages as callers. See [`test/wifi_native/README.md`](test/wifi_native/README.md). |
 | `nix build .#checks.x86_64-linux.netnative-ipconfig-tests` | Station IPv4 addressing `firmware/net/ipconfig.c` (N48) with the station adapter and the resolver over the pinned lwIP and the N23 flush patch: DHCP to static and back, refusal before any change, address, netmask, gateway, DNS and resolver invalidation, static across leave, rejoin and power cycle, a differential of the checks, an Arm compile and mutants. See [`test/ipconfig/README.md`](test/ipconfig/README.md). |
@@ -621,8 +621,13 @@ covers the service restart transition with its mutant.
 `netnative-service-host-tests` runs the production service on the pinned
 unix port against DHCP and DNS test peers and a RAM FAT volume, proving the
 service's station, resolver, lwIP and Mbed TLS path up to the published up
-link and clean shutdown. Nothing yet runs the native service against a
-radio; that is hardware evidence.
+link and clean shutdown. `netnative-service-workflow` also calls every
+state-changing `zeniba_netsvc` and `zeniba_wifi` entry from a foreground app and
+a worker, which must be refused, and checks that the service reads the trust
+anchor under the files lock
+([who may call the service](../../docs/network-native-reference.md#who-may-call-the-service)).
+Nothing yet runs the native service against a radio; that is hardware
+evidence.
 
 
 ## N46 parity and expected differences

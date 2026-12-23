@@ -125,6 +125,10 @@ CALLS = {
     "mld6_joingroup_netif": ["cyw43_macfilter"],
     "mld6_leavegroup_netif": ["cyw43_macfilter"],
     "tcp_abandon": ERR,
+    # K06 uses TCP extension data. measure() checks that the callback
+    # setter is absent, so these lwIP dispatches have no destinations.
+    "tcp_ext_arg_invoke_callbacks_destroyed": [],
+    "tcp_ext_arg_invoke_callbacks_passive_open": [],
     "tcp_input": RECV + ERR + ["on_sent", "on_connected", "on_accept"],
     "tcp_input_delayed_close": ERR,
     "tcp_process_refused_data": RECV,
@@ -772,6 +776,8 @@ def measure(lines, elf, linkmap, ap=True):
     up. ap is False for an image with no access point."""
     lines, problems, size, chains = list(lines), [], {}, {}
     img = image(lines, elf, AP_ONLY, HANDED_UP_STATION, partial=not ap)
+    if img.has("tcp_ext_arg_set_callbacks"):
+        problems.append("TCP extension callbacks are linked without stack call targets")
     images = {"station": img}
     if ap:
         images["access point"] = image(lines, elf, STATION_ONLY, HANDED_UP_AP, img)

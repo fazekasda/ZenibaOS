@@ -122,6 +122,10 @@ static int s_system(void) {
     return sv.system;
 }
 
+int zwn_port_system(void) {
+    return sv.system;
+}
+
 // ---- the serialization of the binding (zwn_port_lock) ----
 //
 // Every call into the rules runs between these. The scripted service is

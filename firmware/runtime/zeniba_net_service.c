@@ -61,11 +61,14 @@
 #include "../net/tls_bio.h"
 #include "../net/tls_client.h"
 #include "../net/profile_vfs.h"
+#include "../net/znet_pools.h"
 
 #include "modznet.h"
 #include "zeniba_net_cover.h"
 #include "zeniba_net_handover.h"
 #include "zeniba_net_legacy.h"
+#include "zeniba_loader.h"
+#include "zeniba_relay.h"
 #include "zeniba_net_life.h"
 #include "zeniba_net_service.h"
 #include "zeniba_supervisor.h"
@@ -78,6 +81,10 @@
 #define ZNS_SLOTS 2u
 #define ZNS_SYSTEM 0xFFu
 #define ZNS_CLOSE_MS 1000u
+
+// The image's lwipopts.h sizes the pool by the rule of znet_pools.h.
+_Static_assert(PBUF_POOL_SIZE >= ZNS_RX_PBUFS + 2 * MEMP_NUM_TCP_PCB + 2,
+    "the pool holds what the receive table may keep, with room left");
 
 // ---- the Rust side (firmware/src/net/ffi) ----------------------------------
 
@@ -314,6 +321,8 @@ static void publish(const zn_link_snapshot_t *snap, uint32_t sequence) {
     zn_link_snapshot_t a = *snap, b = S.last;
     a.rssi = b.rssi = 0;
     if (S.published && S.published_sequence == sequence && memcmp(&a, &b, sizeof a) == 0) {
+        // A signal change alone is no link event; the status reads it from S.last.
+        S.last.rssi = snap->rssi;
         return;
     }
     S.published = true;
@@ -514,6 +523,28 @@ static void result_of(const zn_tls_client_t *c, zn_status_t st, size_t n, bool r
     }
 }
 
+// The volume of /system has no lock of its own, and a worker on core 1 reads it
+// for its imports and assets under the loader's files lock. Core 0 reads the
+// trust anchor under it, and both cores the saved-network files (profile_vfs.h).
+// Without a worker loop no core 1 read can run, and the lock may not exist yet.
+// The order is the transfer or Settings lock first, then this one. Core 1 calls
+// into neither with it held. Core 0 holds it with the scheduler locked
+// (zeniba_files_guard.c), so no callback that a filesystem call runs can take
+// them, or this lock again.
+bool zpv_port_lock(void) {
+    bool locked = zr_worker_ready();
+    if (locked) {
+        zl_port_files_lock();
+    }
+    return locked;
+}
+
+void zpv_port_unlock(bool locked) {
+    if (locked) {
+        zl_port_files_unlock();
+    }
+}
+
 int32_t zns_tls_start(uint32_t slot, const uint8_t *host, uint32_t len, int32_t check, int32_t year,
     zns_io_t *io) {
     slot_t *c = &S.slot[slot];
@@ -526,7 +557,9 @@ int32_t zns_tls_start(uint32_t slot, const uint8_t *host, uint32_t len, int32_t 
     // The anchor is loaded when the first TLS transfer starts and reloaded
     // when the volume generation moved on (zt_current).
     if (!S.anchor_ok || zt_current(&S.anchor) != ZT_OK) {
+        bool locked = zpv_port_lock();
         S.anchor_ok = zt_load(&S.anchor) == ZT_OK;
+        zpv_port_unlock(locked);
     }
     zn_tls_client_params_t p = {
         .anchor = &S.anchor,
@@ -722,8 +755,10 @@ static const znlg_service_t legacy_service = {
 
 // ---- the Settings service table (N43) ---------------------------------------
 
-static int sv_system(void) {
-    return get_core_num() == 0;
+// System code (zeniba_wifi_native.h): core 0 with no instance bound. An app
+// runs on core 0 too while it is in the foreground.
+int zwn_port_system(void) {
+    return get_core_num() == 0 && zl_port_current_slot() < 0;
 }
 
 static int sv_interrupt(uint32_t *ended, int32_t *err) {
@@ -863,7 +898,7 @@ static void sv_time_cancel(uint32_t id) {
 }
 
 static const zwn_service_t settings_service = {
-    sv_system, sv_interrupt, sv_leave, sv_configure, sv_join, sv_off, sv_fail, sv_link, sv_joins,
+    zwn_port_system, sv_interrupt, sv_leave, sv_configure, sv_join, sv_off, sv_fail, sv_link, sv_joins,
     sv_network, sv_failure, sv_details, sv_live_transfers, sv_set_power_save, sv_time_wait_ms,
     sv_time_query, sv_time_result, sv_time_utc, sv_time_rtt, sv_time_ignored, sv_time_cancel,
 };
@@ -968,7 +1003,7 @@ static bool start_service(void) {
     znx_time_reset();
     zn_time_init(&S.tm, &time_rules, &tp, &S.res, &S.udp);
     zn_tcp_connect_init(&S.tcn, signal_none, NULL);
-    zn_tcp_rx_init(&S.rx, signal_none, NULL, TCP_WND, 2u * (TCP_WND / TCP_MSS) + 8u);
+    zn_tcp_rx_init(&S.rx, signal_none, NULL, TCP_WND, ZNS_RX_PBUFS);
     zn_tcp_rx_hooks_t hooks = {tx_sent, tx_poll, NULL};
     zn_tcp_rx_hooks(&S.rx, &hooks);
     zn_tcp_close_init(&S.cl);
@@ -1012,6 +1047,8 @@ static void stop_service(void) {
     znc_step(ZNC_STEP_SOCKETS);
     CYW43_THREAD_ENTER
     zn_tcp_close_reset(&S.cl, znl_epoch() + 1u);
+    // No poll comes any more to end a closed connection at its deadline.
+    zn_tcp_close_cut(&S.cl);
     zn_tcp_rx_reset(&S.rx, znl_epoch() + 1u);
     zn_tcp_connect_reset(&S.tcn, znl_epoch() + 1u);
     zn_udp_reset(&S.udp, znl_epoch() + 1u);
@@ -1131,8 +1168,20 @@ typedef struct {
     mp_obj_base_t base;
 } service_obj_t;
 
+// One object serves every caller, and every app can import this module. Only
+// system code may change the service or get that object (zwn_port_system).
+// This isolates apps from each other's mistakes and is not a security
+// boundary (docs/instance-loader.md): a callback an app registers with the
+// scheduler, a timer or an interrupt runs with no instance bound.
+static void require_system(void) {
+    if (!zwn_port_system()) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("system code only"));
+    }
+}
+
 static mp_obj_t sv_poll(mp_obj_t self) {
     (void)self;
+    require_system();
     step();
     return mp_const_none;
 }
@@ -1143,6 +1192,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(sv_poll_obj, sv_poll);
 // again to the caller, so the cover ends on that path too.
 static mp_obj_t sv_shutdown(mp_obj_t self) {
     (void)self;
+    require_system();
     znc_arm(ZNC_CALLER_SHUTDOWN);
     nlr_buf_t nlr;
     if (nlr_push(&nlr) != 0) {
@@ -1161,6 +1211,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(sv_shutdown_obj, sv_shutdown);
 
 static mp_obj_t sv_instance_stopped(mp_obj_t self, mp_obj_t slot, mp_obj_t generation) {
     (void)self;
+    require_system();
     znlg_owner_stopped((uint8_t)mp_obj_get_int(slot), (uint32_t)mp_obj_get_int(generation));
     return mp_const_none;
 }
@@ -1173,11 +1224,13 @@ static mp_obj_t wifi_attr(qstr name) {
 
 static mp_obj_t sv_time_wait_ms_py(mp_obj_t self) {
     (void)self;
+    require_system();
     return mp_call_function_0(wifi_attr(MP_QSTR_time_wait_ms));
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(sv_time_wait_ms_py_obj, sv_time_wait_ms_py);
 
 static mp_obj_t sv_query_time_py(size_t n_args, const mp_obj_t *args) {
+    require_system();
     return mp_call_function_n_kw(wifi_attr(MP_QSTR_query_time), n_args - 1u, 0, args + 1);
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(sv_query_time_py_obj, 2, 3, sv_query_time_py);
@@ -1210,6 +1263,7 @@ static const service_obj_t service_obj = {{&zns_service_type}};
 
 static mp_obj_t zns_start(mp_obj_t z) {
     (void)z;
+    require_system();
     if (!vm_started) {
         mp_raise_OSError(MP_ENODEV);
     }
@@ -1242,12 +1296,14 @@ static mp_obj_t zns_shutdown_hang(void) {
 static MP_DEFINE_CONST_FUN_OBJ_0(zns_shutdown_hang_obj, zns_shutdown_hang);
 
 static mp_obj_t zns_attach_volume(mp_obj_t fs) {
+    require_system();
     zpv_attach(fs);
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zns_attach_volume_obj, zns_attach_volume);
 
 static mp_obj_t zns_detach_volume(void) {
+    require_system();
     zpv_detach();
     return mp_const_none;
 }

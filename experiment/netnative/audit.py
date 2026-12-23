@@ -1301,7 +1301,7 @@ def config(source, options=None):
     target = {n: str(v) for n, (v, _, _) in TARGET_MACROS.items()}
     lwip_defs = preprocess(root, LWIP_HEADERS, target)
     if options is not None:
-        lwip_defs = preprocess(options.parent, (options.name,), lwip_defs)
+        lwip_defs = preprocess(options.parent, (options.name, "znet_pools.h"), lwip_defs)
     tls_defs = preprocess(root, TLS_HEADERS, target)
     return {"lwip": values(lwip_defs, LWIP_REPORT), "tls": values(tls_defs, TLS_REPORT)}
 
@@ -1349,11 +1349,15 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # flash; static SRAM +2,840 bytes (Wi-Fi records and HTTP peers out of the stack
 # frames); GC heap -17,176 bytes (those and 14,336 bytes more stack).
 # Remeasured for K10 (HTTP clients wait for a session): 1 byte of HTTP static.
+# Remeasured for K04, K05 and K07 on top (transfer ownership, the caller checks of
+# the network service, zeniba_wifi and the volume owner, the radio reading cache
+# and the files lock): firmware use +1,152 bytes, static SRAM +16 bytes, GC heap
+# -16 bytes. The scheduler lock around the files lock: firmware use +48 bytes.
 FULL_PINS = {
-    "firmware_use": 1859848,
-    "free": 237304,
-    "static_sram": 422596,
-    "gc_heap": 75064,
+    "firmware_use": 1861048,
+    "free": 236104,
+    "static_sram": 422612,
+    "gc_heap": 75048,
     "ws_static": 35370,
     "http_static": 45409,
     "discovery_static": 46324,
@@ -1600,13 +1604,15 @@ CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # Measured on the image of CTF19 with the launcher icon grid (GH03), which adds
 # 7,140 bytes. K02 changes nothing here: this image already left the bench
 # modules out. K03 and then K10 (HTTP clients wait for a session: 344 bytes of
-# flash and 1 byte of HTTP static) were measured on top. Rate readback diagnostics
-# add another 192 bytes of flash.
+# flash and 1 byte of HTTP static) were measured on top.
+# K04, K05 and K07 on top: firmware use +600 bytes, static SRAM +16 bytes, which
+# also leave the GC heap. The scheduler lock around the files lock: firmware use
+# +48 bytes. The rate readback diagnostics of the radio: firmware use +192 bytes.
 CTF_PINS = {
-    "firmware_use": 1659920,
-    "free": 437232,
-    "static_sram": 367840,
-    "gc_heap": 129820,
+    "firmware_use": 1660568,
+    "free": 436584,
+    "static_sram": 367856,
+    "gc_heap": 129804,
     "http_static": 43889,
     "transport_static": 3668,
 }

@@ -1,6 +1,6 @@
 --- a/zeniba_volumes.py
 +++ b/zeniba_volumes.py
-@@ -156,11 +156,23 @@
+@@ -156,11 +156,26 @@
      return rp2.Flash(start=PUBLIC_OFFSET - STORAGE_OFFSET, len=PUBLIC_BYTES)
 
 
@@ -18,13 +18,17 @@
  def _unmount():
      """Unmounts whatever is at PUBLIC_ROOT. Only the guarded calls below use
      it; their finally clause puts the placeholder back."""
-     _s["fs"] = None
-     if _at(PUBLIC_ROOT) is not None:
++    mounted = _at(PUBLIC_ROOT) is not None
++    if mounted:
++        # First, so that a refused caller keeps the volume recorded (K05).
 +        _znet("detach_volume")
+     _s["fs"] = None
+-    if _at(PUBLIC_ROOT) is not None:
++    if mounted:
          vfs.umount(PUBLIC_ROOT)
 
 
-@@ -173,6 +185,7 @@
+@@ -173,6 +188,7 @@
      if fs is not None:
          # Not ours: a half-finished mount of a FAT that was never recorded.
          try:
@@ -32,7 +36,7 @@
              vfs.umount(PUBLIC_ROOT)
          except Exception:
              pass
-@@ -365,9 +378,11 @@
+@@ -365,11 +381,13 @@
              kinds[name] = (stored, mode)
      except BaseException:
          try:
@@ -44,3 +48,16 @@
      _s["fs"] = fs
 +    _znet("attach_volume", fs)
      return kinds
+
+
+@@ -449,6 +467,10 @@
+
+
+ def _mount_boot(log, attempts):
++    # N45: the network service lets only system code take the volume from it.
++    # Ask before anything is recorded: _attempt would take the refusal for a
++    # CORRUPT volume, and recovery offers to format one.
++    _znet("detach_volume")
+     _s["created"], _s["issues"] = [], []
+     if disk_owned():
+         _unmount()
