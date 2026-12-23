@@ -1600,10 +1600,11 @@ CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # Measured on the image of CTF19 with the launcher icon grid (GH03), which adds
 # 7,140 bytes. K02 changes nothing here: this image already left the bench
 # modules out. K03 and then K10 (HTTP clients wait for a session: 344 bytes of
-# flash and 1 byte of HTTP static) were measured on top.
+# flash and 1 byte of HTTP static) were measured on top. Rate readback diagnostics
+# add another 192 bytes of flash.
 CTF_PINS = {
-    "firmware_use": 1659728,
-    "free": 437424,
+    "firmware_use": 1659920,
+    "free": 437232,
     "static_sram": 367840,
     "gc_heap": 129820,
     "http_static": 43889,
