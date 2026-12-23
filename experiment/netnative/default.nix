@@ -1111,6 +1111,8 @@ CMAKE
         'set(ZENIBA_RUST_LIB ${panicTestLib}/lib/libzenibaos.a)'
       cat >> "$board/usermodules.cmake" <<'CMAKE'
       target_compile_definitions(usermod_zeniba INTERFACE ZENIBA_PANIC_TEST)
+      # MicroPython preprocesses its module and qstr tables separately.
+      list(APPEND MICROPY_CPP_DEF_EXTRA ZENIBA_PANIC_TEST)
       CMAKE
       substituteInPlace "$board/mpconfigboard.h" --replace-fail \
         "Pimoroni Tufty 2350 (ZenibaOS netnative)" \
