@@ -154,34 +154,38 @@ the RSSI of the last published event.
 
 ## Who may call the service
 
-Every app can import `zeniba_netsvc` and `zeniba_wifi`, and each has one
-service object. So these calls are for system code, which means core 0 with no
-app instance bound. In `zeniba_netsvc` they raise
-`RuntimeError("system code only")` anywhere else:
+System code means core 0 with no app instance bound. The shell, its Settings
+pages, the volume owner and the REPL are system code. A foreground app and a
+worker are not.
 
-- `start`, `attach_volume`, `detach_volume`;
-- `Service.poll`, `shutdown`, `instance_stopped`, `time_wait_ms`,
-  `query_time`.
+Every app can import `zeniba_netsvc`, `zeniba_wifi` and `znet`. A V1 app could
+not import the network service or `zeniba_wifi`, and V1 had no `znet`. It used
+the network through the `zeniba_net` facade. It changed saved networks only
+through a `zeniba_wifi.facade()` that system code handed it
+([network-config.md](network-config.md#guest-access)).
 
-In `zeniba_wifi`, `start`, `poll`, `reconnect`, `join_network`, `cancel_join`,
-`disable`, `forget_network`, `forget_all` and `set_power_save` raise
-`WifiError`, also while no service is attached, and `svc.time_wait_ms` and
-`svc.query_time` raise `NetError`.
+| Surface | May an app use it | What stops it |
+| --- | --- | --- |
+| `zeniba_netsvc.start`, `attach_volume`, `detach_volume`; `Service.poll`, `shutdown`, `instance_stopped`, `time_wait_ms`, `query_time` | No | `RuntimeError("system code only")` |
+| `zeniba_netsvc.shutdown_hang`, `LINK_NAMES`; `Service.link`, `power_save` | Read | A store raises |
+| `zeniba_wifi.save`, `select`, `forget`, `replace`, `edit`, `rekey`, `facade` | No | `WifiError` |
+| `zeniba_wifi.start`, `poll`, `reconnect`, `join_network`, `cancel_join`, `disable`, `forget_network`, `forget_all`, `set_power_save` | No | `WifiError`, also with no service |
+| `zeniba_wifi.svc.time_wait_ms`, `query_time`; a query's `result`, `utc`, `cancel` | No | `NetError` |
+| `zeniba_wifi.load`, `current`, `describe`, `boot_read`, `status`, `trial`, `power_save`, `valid_ssid`, `valid_key`, errors and constants; `zeniba_wifiscan` | Yes. No answer holds a key | Nothing |
+| A facade's `saved`, `reload`, `save`, `select`, `forget`, `reconnect`, `result`, `link` | Only the app it was handed to | Only system code can get a facade. `reconnect` only queues a request that the shell serves |
+| `znet.watch`, `unwatch`, `events` | Yes, its own watch | They need a bound instance |
+| `znet.http_listen`, `browse` and the objects they return, with a server's `advertise`, `withdraw` and `portal` (`browse` and these three: full image; `http_listen`: full and CTF images) | Yes, its own objects | `OSError` for another instance |
+| `znet.claim_radio` and the `Radio` it returns (CTF image) | Only the worker in `/system/apps/ctf` | `OSError(EPERM)` |
+| `znet.info`, `capabilities` (CTF image) and every `znet` constant | Read. No answer holds a key | Nothing |
 
-The shell, its Settings pages, the volume owner and the REPL run as system code,
-so they can call all of these. A foreground app and a worker cannot.
-
-`shutdown_hang`, `LINK_NAMES`, `Service.link`, `Service.power_save`,
-`zeniba_wifi.status()` and the other reads stay open to apps. So do the
-saved-network calls of `zeniba_wifi` (`save`, `select`, `forget`, `replace`,
-`edit`, `rekey`), which change only the file, and the scanner of
-`zeniba_wifiscan`. The facade's `reconnect()` only queues a request that the
-shell serves. Apps use `znet` and the `zeniba_net` facade for the network.
+No attribute of these modules and objects can be written.
 
 This keeps an app's mistake away from the other apps. It is not a security
-boundary ([instance-loader.md](instance-loader.md)). A callback that an app
-registers with the scheduler, a timer or an interrupt runs with no instance
-bound, so the check lets it through.
+boundary ([instance-loader.md](instance-loader.md)), and it is no secret store.
+As in V1, an app can open `/system/wifi.json` and read or rewrite it, keys
+included, and can drive the station through `network.WLAN`. A callback that an
+app registers with the scheduler, a timer or an interrupt runs with no instance
+bound, so the checks let it through.
 
 The service reads `/system/ca.der` on core 0 under the loader's files lock,
 because a worker on core 1 reads the same FAT volume for its imports and

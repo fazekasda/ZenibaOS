@@ -301,10 +301,13 @@ for bad in (0, 99, "1", None):
         check(False, n + ": result of %r" % (bad,))
     except ValueError as e:
         check(str(e) == "no such reconnect request", n + ": result of %r" % (bad,))
-# a guest cannot change the radio
+# a guest cannot change the radio or the saved networks
 zt.set("system", 0)
 for call in (lambda: w.join_network(LAB, LAB_KEY), w.disable, lambda: w.forget_network(LAB), lambda: w.reconnect(),
-             w.start, w.poll, w.cancel_join, lambda: w.forget_all(True), lambda: w.set_power_save(True)):
+             w.start, w.poll, w.cancel_join, lambda: w.forget_all(True), lambda: w.set_power_save(True),
+             lambda: w.save(LAB, LAB_KEY), lambda: w.select(None), lambda: w.forget(LAB),
+             lambda: w.replace(LAB, "renamed", LAB_KEY), lambda: w.edit(LAB, key=LAB_KEY),
+             lambda: w.rekey(LAB, LAB_KEY), w.facade):
     try:
         call()
         check(False, n + ": guest call")
@@ -316,6 +319,7 @@ try:
     check(False, n + ": guest wait")
 except w.NetError:
     check(True, n + ": guest wait refused")
+check(fa.select(fa.saved()["selected"]) == w.current(), n + ": the facade holder still selects")
 zt.set("system", 1)
 done(n)
 

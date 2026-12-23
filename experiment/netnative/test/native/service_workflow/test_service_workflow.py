@@ -116,6 +116,7 @@ for name in ("zeniba_net", "zeniba_netapi", "zeniba_net_device", "zeniba_p08", "
     check(not try_import(name), "V1 module %s is absent and cannot be imported" % name)
 import zeniba_wifi as native_wifi
 import zeniba_wifiscan as native_wifiscan
+import znet
 import zeniba_netsvc as native_svc
 check(getattr(native_wifi, "__file__", None) is None, "zeniba_wifi is the native module, not a Python file")
 check(getattr(native_wifiscan, "__file__", None) is None,
@@ -406,8 +407,9 @@ check(loads >= 1 and locked == loads,
 
 # ---- only system code controls the network through zeniba_wifi (K05) --------
 
-# `zeniba_wifi` reaches the same service. An app may ask for a reconnect through
-# the facade, which only queues the request, and may read. Nothing else.
+# `zeniba_wifi` reaches the same service and the saved networks. An app may
+# read. It changes a saved network or asks for a reconnect only through a facade
+# that system code hands it, as in V1.
 SYSTEM_CALLS = "WifiError: network changes run in system code"
 WIFI_REFUSALS = (
     ("svc.time_wait_ms", "NetError: system code only"),
@@ -421,6 +423,13 @@ WIFI_REFUSALS = (
     ("disable", SYSTEM_CALLS),
     ("forget_network", SYSTEM_CALLS),
     ("forget_all", SYSTEM_CALLS),
+    ("rekey", SYSTEM_CALLS),
+    ("edit", SYSTEM_CALLS),
+    ("replace", SYSTEM_CALLS),
+    ("save", SYSTEM_CALLS),
+    ("select", SYSTEM_CALLS),
+    ("forget", SYSTEM_CALLS),
+    ("facade", SYSTEM_CALLS),
 )
 
 
@@ -437,13 +446,21 @@ def wifi_calls(w):
         "disable": w.disable,
         "forget_network": lambda: w.forget_network(SSID),
         "forget_all": lambda: w.forget_all(True),
+        "rekey": lambda: w.rekey(SSID, "intruder-key-1"),
+        "edit": lambda: w.edit(SSID, key="intruder-key-2"),
+        "replace": lambda: w.replace(SSID, "renamed", "intruder-key-1"),
+        "save": lambda: w.save("intruder", "intruder-key-1"),
+        "select": lambda: w.select(None),
+        "forget": lambda: w.forget("intruder"),
+        "facade": w.facade,
     }
 
 
 def wifi_state():
     st = native_wifi.status()
     return (read("/system/wifi.json"), st["link"], st["ssid"], st["target"], st["transfers"],
-            st["power_save"], native_wifi.trial(), n.driver()[0], n.stats(), n.running(), zp.attached())
+            st["power_save"], native_wifi.trial(), n.driver()[0], n.stats(), n.running(), zp.attached(),
+            native_wifi.current())
 
 
 def refused(w, name):
@@ -454,16 +471,32 @@ def refused(w, name):
         return "%s: %s" % (type(e).__name__, e)
 
 
+# System code takes the facade it hands out.
+handed = native_wifi.facade()
+
+
+def stored(obj, name):
+    try:
+        setattr(obj, name, None)
+        return True
+    except AttributeError:
+        return False
+
+
 def attempt_wifi(w, out):
     before = wifi_state()
-    facade = w.facade()
-    request = facade.reconnect()
+    request = handed.reconnect()
     for name, _ in WIFI_REFUSALS:
         out[name] = refused(w, name)
         if name == "poll":
-            out["pending"] = facade.result(request) is None
+            out["pending"] = handed.result(request) is None
     out["unchanged"] = before == wifi_state()
-    out["read"] = (w.power_save(), w.current()["state"], facade.link())
+    out["read"] = (w.power_save(), w.current()["state"], handed.link())
+    out["holder"] = handed.save(SSID, KEY)["selected"]
+    answers = repr((w.current(), w.load(), w.status(), w.trial(), handed.saved(), handed.reload()))
+    out["no_key"] = SSID in answers and KEY not in answers
+    out["stored"] = [name for obj, name in ((w, "save"), (w.svc, "query_time"), (handed, "save"), (znet, "watch"),
+                                          (native_svc, "start"), (sh.svc, "link")) if stored(obj, name)]
     out["request"] = request
 
 
@@ -473,6 +506,9 @@ def check_wifi_refused(who, out):
               "%s: zeniba_wifi %s is refused (%s)" % (who, name, out.get(name)))
     check(out.get("pending"), "%s: poll left the queued reconnect request pending" % who)
     check(out.get("unchanged"), "%s: the network and the saved file are unchanged" % who)
+    check(out.get("holder") == SSID, "%s: the facade it was handed still saves" % who)
+    check(out.get("no_key"), "%s: the reads name the saved network and give no key" % who)
+    check(out.get("stored") == [], "%s: no attribute can be written (%s)" % (who, out.get("stored")))
 
 
 def served(request):
@@ -613,13 +649,15 @@ check(rt[5] == 0, "no live transfer after shutdown")
 # With no service attached the saved networks and the power saving choice are
 # still system code's alone.
 check(native_wifi.status()["link"] == "off", "no service is attached after shutdown")
-saved = read("/system/wifi.json")
+saved, record = read("/system/wifi.json"), native_wifi.current()
 n.set_core(1)
-for name in ("poll", "set_power_save", "disable", "forget_network", "forget_all"):
+for name in ("poll", "set_power_save", "disable", "forget_network", "forget_all", "save",
+             "select", "forget", "replace", "edit", "rekey", "facade"):
     out = refused(native_wifi, name)
     check(out == SYSTEM_CALLS, "no service: zeniba_wifi %s is refused (%s)" % (name, out))
 n.set_core(0)
-check(read("/system/wifi.json") == saved and native_wifi.power_save() is False,
+check(read("/system/wifi.json") == saved and native_wifi.current() == record
+      and native_wifi.power_save() is False,
       "no service: the saved file and the power saving choice are unchanged")
 
 # Close the test peer and let lwIP drop any TIME_WAIT state, then require
