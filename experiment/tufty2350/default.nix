@@ -107,6 +107,8 @@ let
       ../../firmware/runtime/zeniba_relay.c
       ../../firmware/runtime/zeniba_relay.h
       ../../firmware/runtime/zeniba_runtime.c
+      ../../firmware/runtime/zeniba_panic.c
+      ../../firmware/runtime/zeniba_panic.h
       ../../firmware/runtime/zeniba_heapsample.h
       ../../firmware/runtime/zeniba_safepoint.h
       ../../firmware/runtime/zeniba_supervisor.h

@@ -1092,6 +1092,38 @@ CMAKE
     };
   });
 
+  # K11 bench image. Only this build includes the Rust injection entry point
+  # and the Python module that invokes it.
+  panicTestLib = netRuntimeLib.overrideAttrs (old: {
+    pname = "zenibaos-runtime-panic-test-${rustTarget}";
+    buildPhase = builtins.replaceStrings
+      [ "--features vm,net_native " "(zeniba_sv_|znx_)" ]
+      [ "--features vm,net_native,panic_test " "(zeniba_sv_|znx_|zeniba_panic_test_inject$)" ]
+      old.buildPhase;
+  });
+
+  panicTestImage = image.overrideAttrs (old: {
+    pname = "tufty2350-zeniba-netnative-test-panic";
+    objectSeed = image.objects;
+    postUnpack = old.postUnpack + ''
+      substituteInPlace $board/usermodules.cmake --replace-fail \
+        'set(ZENIBA_RUST_LIB ${netRuntimeLib}/lib/libzenibaos.a)' \
+        'set(ZENIBA_RUST_LIB ${panicTestLib}/lib/libzenibaos.a)'
+      cat >> "$board/usermodules.cmake" <<'CMAKE'
+      target_compile_definitions(usermod_zeniba INTERFACE ZENIBA_PANIC_TEST)
+      CMAKE
+      substituteInPlace "$board/mpconfigboard.h" --replace-fail \
+        "Pimoroni Tufty 2350 (ZenibaOS netnative)" \
+        "Pimoroni Tufty 2350 (ZenibaOS netnative TEST Rust panic)"
+    '';
+    installPhase =
+      builtins.replaceStrings [ "zenibaos-netnative" ] [ "zenibaos-netnative-test-panic" ]
+        old.installPhase;
+    meta = old.meta // {
+      description = "TEST ONLY: Native Tufty image with a Rust panic injection module";
+    };
+  });
+
   # N46 wiring negative test (a): a netnative-only different lwIP input
   # injected through an env attribute on the image derivation, not through
   # src. The shared src still carries the pinned lwIP, so the pin itself is
@@ -5405,6 +5437,7 @@ in
     fullImage
     ctfImage
     stuckShutdownImage
+    panicTestImage
     fullCheck
     ctfCheck
     ctfRustTests

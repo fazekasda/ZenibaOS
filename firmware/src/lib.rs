@@ -34,10 +34,41 @@ pub extern "C" fn zeniba_main() -> ! {
     }
 }
 
+#[cfg(all(not(test), target_os = "none"))]
+unsafe extern "C" {
+    fn zeniba_panic_reboot(file_id: u32, line: u16) -> !;
+}
+
 #[cfg(not(test))]
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    #[cfg(target_os = "none")]
+    {
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        // The first core owns the record even if both cores panic.
+        static PANICKING: AtomicBool = AtomicBool::new(false);
+        if !PANICKING.swap(true, Ordering::Relaxed) {
+            let (file_id, line) = info.location().map_or((0, 0), |location| {
+                // A fixed-size diagnostic with no message or runtime data.
+                let file_id = location.file().bytes().fold(0x811c9dc5u32, |hash, byte| {
+                    (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
+                });
+                (file_id, location.line().min(u32::from(u16::MAX)) as u16)
+            });
+            // SAFETY: this firmware adapter takes plain diagnostic values
+            // and terminates execution through a board reset.
+            unsafe { zeniba_panic_reboot(file_id, line) }
+        }
+    }
+    let _ = info;
     loop {
         core::hint::spin_loop();
     }
+}
+
+#[cfg(all(not(test), feature = "panic_test", target_os = "none"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn zeniba_panic_test_inject() -> ! {
+    panic!("K11 injected panic");
 }

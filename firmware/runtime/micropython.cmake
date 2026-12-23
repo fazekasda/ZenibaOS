@@ -18,6 +18,7 @@ endif()
 add_library(usermod_zeniba INTERFACE)
 target_sources(usermod_zeniba INTERFACE
     ${CMAKE_CURRENT_LIST_DIR}/zeniba_runtime.c
+    ${CMAKE_CURRENT_LIST_DIR}/zeniba_panic.c
     ${CMAKE_CURRENT_LIST_DIR}/zeniba_relay.c
     ${CMAKE_CURRENT_LIST_DIR}/zeniba_loader.c
     ${CMAKE_CURRENT_LIST_DIR}/zeniba_ops.c
