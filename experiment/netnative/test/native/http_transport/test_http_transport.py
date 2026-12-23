@@ -1647,6 +1647,38 @@ for i in range(6):
     c.end(i, 1)
 idle()
 check(c.pcbs() == (0, 0, 0), "no TCP PCB is left")
+
+# All five sessions were taken at the reset. The new VM has each of them again,
+# and its server queues and serves as before.
+n.runtime_init()
+zn.attach_volume(fs)
+check(w.boot_read()["state"] == "ok", "the new VM loads the saved network")
+svc = zn.start(object())
+check(w.start() is True, "the station joins after the soft reset")
+until(published_up, "the link comes up after the soft reset", 20000)
+d = Owner(0, 4)
+owners.append(d)
+last = znet.http_listen(PORT)
+for i in range(6):
+    c.connect(i, PORT, False)
+    c.send(i, get("/"))
+    pump(20)
+check(len(d.requests) == 5 and waiting([5]), "after the reset five are served again and one waits")
+d.enter()
+hello(d.requests[0])
+until(lambda: len(d.requests) == 6, "and the waiting one is taken when a session is free")
+d.enter()
+for req in d.requests[1:]:
+    hello(req)
+run(500)
+check(all(body(i) == b"Hello from Tufty" for i in range(6)), "with every reply")
+for i in range(6):
+    c.end(i, 0)
+d.enter()
+last.close()
+pump()
+idle()
+check(c.pcbs() == (0, 0, 0), "and no TCP PCB is left again")
 rt = n.runtime()
 check(rt[3] == 0, "every lwIP call held the port lock")
 check(rt[4] == 0, "no wire frame was dropped")
