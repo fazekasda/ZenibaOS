@@ -239,7 +239,7 @@ MUTANTS = tuple([m + (WORKER,) for m in (
     ("a result is asked for before it is there", [("            if job.error == EAGAIN or job.error == EBUSY:\n                return False\n", "")], "the award counts"),
     ("without an event nothing goes on", [(DUE, "            if job.due is None:\n")], "the third works"),
     ("the limits do not reach the mailbox", [("            if hasattr(self.store, \"mail_limit\"):", "            if False:")], "the limits of the settings go to it"),
-    ("a store without a mailbox stops the worker", [("            if hasattr(self.store, \"mail_limit\"):", "            if True:")], "case_game was cut short"),
+    ("a store without a mailbox stops the worker", [("            if hasattr(self.store, \"mail_limit\"):", "            if True:")], "case_no_mailbox was cut short"),
     ("a nickname is logged", [("        r = self.game.join(nick)\n", "        r = self.game.join(nick)\n        print(nick)\n")], "is logged"),
     ("the ticket is logged", [("        verb = a[2]\n", "        verb = a[2]\n        print(a)\n")], "is logged"),
     ("the board has ten rows", [("ROWS = 5", "ROWS = 10")], "five rows"),

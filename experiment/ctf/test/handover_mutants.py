@@ -4,16 +4,16 @@
 # describes the format).
 P = "zeniba_ctfstore.py"
 MUTANTS = (
-    ("any package gets the objects", [(" or (p.pkg_id or \"\").lower() != PACKAGE or \\\n", " or \\\n")],
+    ("any package gets the objects", [(" or (p.pkg_id or \"\").lower() != package or \\\n", " or \\\n")],
      "another package gets no module", P),
     ("the package is judged by its name",
-     [("(p.pkg_id or \"\").lower() != PACKAGE", "(p.pkg_id or \"\").lower() != PACKAGE and p.label != PACKAGE")],
+     [("(p.pkg_id or \"\").lower() != package", "(p.pkg_id or \"\").lower() != package and p.label != package")],
      "a package that is only called ctf gets nothing", P),
     ("the hand-over event is not repeated",
-     [("            if sh.z.post(slot, gen, EV_STORE, 0) == FULL:\n                continue  # again on the next step\n",
-       "            sh.z.post(slot, gen, EV_STORE, 0)\n")],
+     [("        if sh.z.post(slot, gen, EV_STORE, 0) == FULL:\n            return 0  # again on the next step\n",
+       "        sh.z.post(slot, gen, EV_STORE, 0)\n")],
      "refused events come later", P),
-    ("handed over on every step", [("        if st[0] != gen:\n", "        if True:\n")], "once per instance", P),
+    ("handed over on every step", [("    if st[0] != gen:\n", "    if True:\n")], "once per instance", P),
     ("a ticket outlives its instance", [("            if slot == FG:\n                _ticket[0] = None\n", "")],
      "the ticket ends with its instance", P),
     ("the ticket ends only with the next step", [("    sh.on(\"notice\", lambda n: expire(sh))\n", "")],
@@ -25,15 +25,14 @@ MUTANTS = (
      "a new instance gets a new ticket", P),
     ("any ticket is accepted", [("t is not None and type(ticket) is str and ticket == t", "t is not None")],
      "and nothing else", P),
-    ("the ticket is logged", [("GUEST[slot], gen)\n", "GUEST[slot] + str(_ticket), gen)\n")],
+    ("the ticket is logged", [("to generation %d\", name, gen)\n", "to generation %d\", name + str(_ticket), gen)\n")],
      "the ticket is not logged", P),
-    ("a new worker gets the old store", [("                st[2] = Store()\n", "                st[2] = _old[0]\n"),
+    ("a new worker gets the old store", [("_hand[WORKER], Store)\n", "_hand[WORKER], lambda: _old[0])\n"),
                                          ("_ticket = [None]  #", "_old = [Store()]\n_ticket = [None]  #")],
      "a new worker gets its own store", P),
-    ("a stopped worker's requests run", [("        if not gen:\n            continue\n",
-                                          "        if not gen:\n            if slot == WORKER and _was[0]:\n"
-                                          "                serve(sh, 0, _was[0])\n            continue\n"),
-                                         ("                st[2] = Store()\n", "                st[2] = _was[0] = Store()\n"),
+    ("a stopped worker's requests run", [("    if gen:\n        serve(sh, gen, _hand[WORKER][2])\n",
+                                          "    if gen:\n        _was[0] = _hand[WORKER][2]\n"
+                                          "    if _was[0]:\n        serve(sh, gen, _was[0])\n"),
                                          ("_ticket = [None]  #", "_was = [None]\n_ticket = [None]  #")],
      "nor do later steps", P),
 )

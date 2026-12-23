@@ -1,20 +1,23 @@
-# ZenibaOS CTF badge image and the store's host tests (task CTF05).
+# ZenibaOS CTF badge image and the host tests of its two modules (tasks
+# CTF05 and CTF06).
 #
-# image:     the V1 candidate with zeniba_ctfstore frozen beside the shell
-#            and named last in the shell's EXTENSIONS. Those two edits and the
-#            board name are the whole difference. The candidate's derivation is
-#            not touched, so the V1 UF2 stays what it is.
-# hostTests: run.py from experiment/launcher/test with five fixtures and
-#            their mutants: store.py and cuts.py (FAT and littlefs on the
-#            fake flash) and handover.py (the whole shell) on U01's unix
-#            port, threads.py on the S02 port, which has real threads and
-#            no GIL, and nomem.py on that port without its static buffer for
-#            exceptions.
+# image:     the V1 candidate with zeniba_ctfstore and zeniba_mailbox frozen
+#            beside the shell and named last in the shell's EXTENSIONS. Those
+#            edits and the board name are the whole difference. The
+#            candidate's derivation is not touched, so the V1 UF2 stays what
+#            it is.
+# hostTests: run.py from experiment/launcher/test with ten fixtures and
+#            their mutants. On U01's unix port: store.py, cuts.py, mail.py
+#            and mailcuts.py (FAT and littlefs on the fake flash) and
+#            handover.py and mailshell.py (the whole shell). On the S02
+#            port, which has real threads and no GIL: threads.py. On U01's
+#            port with nomem-port.patch: nomem.py, memory.py and mailmem.py.
 # noBuffer:  that last port, also for the worker's tests (tests/ctf/worker.nix).
 # check:     size_budget.py on the audit, then audit.py against the V1
 #            candidate and U01 images.
 #
-# docs/ctf-store.md describes the module and the evidence.
+# docs/ctf-store.md and docs/ctf-mailbox.md describe the modules and the
+# evidence.
 {
   pkgs,
   launcher,
@@ -26,22 +29,25 @@ let
   fs = lib.fileset;
   v1 = candidate.image;
   ports = import ../unix-ports.nix { inherit pkgs reference; };
-  # The badge has no static buffer for exceptions raised without memory
-  # (ports/rp2/mpconfigport.h), so nomem.py runs on a port without it.
-  noBuffer = ports.storage.overrideAttrs (old: {
+  # The port of nomem.py, memory.py and mailmem.py: like the badge without the
+  # static buffer for exceptions raised without memory, and with a switch that
+  # makes one allocation fail.
+  noBuffer = launcher.port.overrideAttrs (old: {
     name = "zeniba-unix-port-ctf-nomem";
     buildPhase =
       builtins.replaceStrings
         [ "make -C mp/ports/unix" ]
-        [
-          "substituteInPlace mp/ports/unix/variants/mpconfigvariant_common.h --replace-fail 'EXCEPTION_BUF_SIZE (256)' 'EXCEPTION_BUF_SIZE (0)'\nmake -C mp/ports/unix"
-        ]
+        [ "patch -d mp -p1 --forward < ${./test/nomem-port.patch}\nmake -C mp/ports/unix" ]
         old.buildPhase;
   });
-  module = ./zeniba_ctfstore.py;
+  modules = [
+    ./zeniba_ctfstore.py
+    ./zeniba_mailbox.py
+  ];
+  moduleArgs = lib.concatMapStringsSep " " (m: "--module ${m}") modules;
   extensions = ''"zeniba_netapi", "zeniba_power")'';
-  withStore = ''"zeniba_netapi", "zeniba_power", "zeniba_ctfstore")'';
-  # Adds the module to the shell in file and checks that nothing else moved.
+  withStore = ''"zeniba_netapi", "zeniba_power", "zeniba_ctfstore", "zeniba_mailbox")'';
+  # Adds the modules to the shell in file and checks that nothing else moved.
   patchShell = file: ''
     substituteInPlace ${file} --replace-fail '${extensions}' '${withStore}'
     sed 's/${withStore}/${extensions}/' ${file} | cmp - ${../launcher/zeniba_shell.py}
@@ -57,18 +63,21 @@ let
     };
     postUnpack = old.postUnpack + ''
 
-      # ZenibaOS CTF05: rename the image, freeze the store and attach it.
+      # ZenibaOS CTF05 and CTF06: rename the image, freeze the store and the
+      # mailbox and attach them.
       sed -i 's|"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"|"Pimoroni Tufty 2350 (ZenibaOS CTF badge)"|' $board/mpconfigboard.h
       grep -q 'ZenibaOS CTF badge' $board/mpconfigboard.h
-      test ! -e tufty2350/modules/zeniba/zeniba_ctfstore.py
-      install -m644 ${module} tufty2350/modules/zeniba/zeniba_ctfstore.py
+      ${lib.concatMapStrings (m: ''
+        test ! -e tufty2350/modules/zeniba/${baseNameOf m}
+        install -m644 ${m} tufty2350/modules/zeniba/${baseNameOf m}
+      '') modules}
       ${patchShell "tufty2350/modules/zeniba/zeniba_shell.py"}
     '';
     installPhase =
       builtins.replaceStrings [ "zenibaos-v1-candidate" ] [ "zenibaos-ctf-badge" ]
         old.installPhase;
     meta = old.meta // {
-      description = "The V1 candidate with the CTF's settings and score store";
+      description = "The V1 candidate with the CTF's settings, score and message store";
     };
   });
 
@@ -78,6 +87,7 @@ let
       root = ../..;
       fileset = fs.unions [
         ./zeniba_ctfstore.py
+        ./zeniba_mailbox.py
         ./test
         ../setup/zeniba_wifi_page.py
         ../setup/zeniba_keyboard.py
@@ -125,12 +135,12 @@ let
       runHook preBuild
       src=$(mktemp -d "$TMPDIR/src.XXXXXX")
       fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
-      # What the image freezes: the candidate's modules, the store and the
-      # shell with its name.
+      # What the image freezes: the candidate's modules, the CTF's two and
+      # the shell with their names.
       cp experiment/volumes/*.py experiment/storage/zeniba_storage.py experiment/usbdisk/zeniba_disk.py \
         experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py experiment/network-service/*.py \
         experiment/launcher/*.py experiment/setup/*.py experiment/procman/zeniba_procman.py \
-        experiment/refapps/*.py experiment/ctf/zeniba_ctfstore.py "$src/"
+        experiment/refapps/*.py experiment/ctf/zeniba_*.py "$src/"
       ${patchShell "$src/zeniba_shell.py"}
       python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
       cp experiment/storage/test/fake/rp2.py "$fakes/rp2_s02.py"
@@ -141,7 +151,8 @@ let
         cp "$f" "$fakes/"
       done
       : > test-log
-      for run in store:${launcher.port} cuts:${launcher.port} handover:${launcher.port} threads:${ports.storage} nomem:${noBuffer}; do
+      for run in {store,cuts,handover,mail,mailcuts,mailshell}:${launcher.port} threads:${ports.storage} \
+        {nomem,memory,mailmem}:${noBuffer}; do
         fixture=''${run%%:*}
         status=0
         python3 -I experiment/launcher/test/run.py --upy "''${run#*:}/bin/micropython" \
@@ -184,7 +195,7 @@ let
           --layout ${../storage/layout.py} --layout-header ${../../firmware/storage/zeniba_layout.h} \
           --p07-audit ${../network-service/audit.py} --s05-audit ${../usbdisk/audit.py} \
           --candidate-audit ${../candidate/audit.py} --qualification ${../../docs/v1-qualification.md} \
-          --module ${module} --shell ${../launcher/zeniba_shell.py} --out "$out"
+          ${moduleArgs} --shell ${../launcher/zeniba_shell.py} --out "$out"
       '';
 in
 {

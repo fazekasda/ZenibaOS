@@ -201,11 +201,11 @@ Both cores run Python at once and the file systems have no lock of their own, so
 
 Loading itself can still overlap work on core 0 that does not take the mutex: a launcher rescan, a settings write, or the read of `/system/ca.der` when a boot or a wake starts the network. (`tufty2350-ctf` reads that file later, [at the start of a verified transfer](ctf-flash.md#when-the-trust-anchor-is-read), which cannot fall into the load of the CTF worker.) The shell waits up to 1 second (`WORKER_START_MS`) for a worker it starts and does none of these meanwhile, so only a slower load is exposed. That is so for every worker the shell starts in V1 and not special to the CTF. A worker that a foreground starts gets no such wait, so Controls never starts the CTF worker itself. The load time of the CTF worker on a badge is evidence to collect. Closing it means that the shell takes the loader's mutex, which changes V1 and is the maintainer's decision. The CTF tasks do not depend on it and do not claim that it is closed.
 
-`EINVAL`, `ESTALE`, `ENOSPC`, `EBUSY` and `ENODEV` from a write mean that it was refused before anything was written. The store checks sizes, limits and free space first. Any error after the first operation that may have changed flash is raised as `EIO`, whatever the file system called it. `EIO` from a write is uncertain: the old or the new record may be on flash. The caller reads again before it decides, and never reports success.
+`EINVAL`, `EACCES`, `ESTALE`, `ENOSPC`, `EBUSY` and `ENODEV` from a write mean that it was refused before anything was written. The store checks sizes, limits and free space first. Any error after the first operation that may have changed flash is raised as `EIO`, whatever the file system called it. `EIO` from a write is uncertain: the old or the new record may be on flash. The caller reads again before it decides, and never reports success.
 
 ### `zeniba_ctfstore`, for the worker of the package `ctf`
 
-Each call returns a request number. When the work is done, `EV_STORE` arrives with that number, and `result(n)` returns the value or raises the error, once. At most 4 requests are outstanding, and a fifth is `OSError(EBUSY)`. Requests run in order. A request runs from start to end in one step of the shell. A `MemoryError`, or an `OSError` without an errno, from any of these calls means that memory ran out and says nothing about the request: a call that makes a request has then queued nothing, and `result(n)` still has the result. The worker calls again later. It treats neither as a refused write. If the worker stops, those not yet started are dropped.
+Each call returns a request number. When the work is done, `EV_STORE` arrives with that number, and `result(n)` returns the value or raises the error, once. At most 4 requests are outstanding, and a fifth is `OSError(EBUSY)`. Requests run in order. A request runs from start to end in one step of the shell. A `MemoryError`, an `OSError` without an errno, or a `ValueError` without arguments, from any of these calls means that memory ran out and says nothing about the request: a call that makes a request has then queued nothing, and `result(n)` still has the result. The worker calls again later. It treats none of them as a refused write. If the worker stops, those not yet started are dropped.
 
 | Call | Result |
 | --- | --- |
@@ -215,8 +215,8 @@ Each call returns a request number. When the work is done, `EV_STORE` arrives wi
 | `season(name)` | `{"rules": [[id, points], ...] or None, "players": [[nick, [id, ...]], ...]}`. A record that is damaged, oversized or cannot be read is `OSError(EIO)`. `OSError(ENODEV)` while the private volume is not mounted. |
 | `award(name, rules, nick, id)` | `True` for a new award. `False`, with nothing written, if this season, nickname key and challenge have one. The first award of a season stores its rules in the same commit. `ValueError` if they differ later. |
 | `reset_season(name)` | Deletes that season's awards and rules |
-| `mail_append(note, contact, sub)` | `True` when stored, `False` if this submission is stored already |
-| `mail_limit(accept, capacity)` | Sets what `mail_append` accepts. A lower capacity discards nothing. |
+| `mail_append(note, contact, sub)` | `True` when stored, `False` if this submission is stored already. `OSError(EACCES)` while paused, `OSError(ENOSPC)` when the mailbox is full. Malformed text or a malformed `sub` is `OSError(EINVAL)` at the call. The only control character allowed is a line feed in the note, so the form handler turns CR LF into LF first. |
+| `mail_limit(accept, capacity)` | Sets what `mail_append` accepts, for this instance of the worker only. A new worker accepts nothing until its first call. `capacity` is 1 to 50. A lower capacity discards nothing. |
 | `controls(ticket)` | At once, not as a request: whether the ticket belongs to the Controls instance in the foreground slot. Core 0 keeps the current ticket in one field of the object and clears it when that instance ends. The call only compares, and asks the supervisor nothing. |
 
 Limits: 8 seasons, 64 players a season and 6 awards each. The scores are in `/zeniba/ctf/` on the private volume, where a record is replaced in one commit.
@@ -253,11 +253,13 @@ In the last case the boot offers V1's recovery if it finds the volume corrupt, a
 | `read(mid)` | `(note, contact)`. Changes nothing. |
 | `mark(mid)`, `delete(mid)` | Commit, then return |
 
+The object arrives with `EV_STORE` and 0, like the store. An unknown `mid` is `OSError(ENOENT)`, a malformed argument `OSError(EINVAL)`, and a malformed PIN is not counted as an attempt. A damaged record or a failed write is `OSError(EIO)`. `EV_MAIL` carries 0. It also arrives, once, when the count cannot be read. [CTF mailbox](ctf-mailbox.md) has the details.
+
 The PIN is 4 to 8 presses of UP, DOWN, A and B, passed as a string of `U`, `D`, `A` and `B`. The wearer sets it on the Settings page **Citizen inbox**, which asks for the old one first. The badge stores a salted hash. A forgotten PIN can only be reset together with deleting all messages, after a confirmation.
 
-Five wrong attempts in a row lock the inbox for 5 minutes. An attempt is counted on flash before its result is known, and a right PIN clears the count. If the count cannot be written, `unlock` raises and the inbox stays locked. The 5 minutes run on the monotonic clock, because the badge's date may be unset or changed. A restart during a lockout starts the 5 minutes again.
+Five wrong attempts in a row lock the inbox for 5 minutes. An attempt is counted on flash before its result is known, and a right PIN clears the count. If the count cannot be written, `unlock` raises and the inbox stays locked. The 5 minutes run on the monotonic clock, because the badge's date may be unset or changed. A restart starts the 5 minutes again, during a lockout and also after one, as long as no attempt followed it.
 
-The unlock belongs to one instance and ends after 60 seconds without a call, with `lock()`, and in the firmware on HOME, sleep, USB mode and the end of the instance. HOME holds the app with its memory intact and without running it. The launcher covers the screen at once. After a resume Citizen drops the text it still has before it handles a press or draws. A full queue can swallow `EV_RESUMED`, so its [full-queue rule](citizen-app.md#modules) does the same.
+The unlock belongs to one instance and ends after 60 seconds without a call that needs the unlock, with `lock()`, and in the firmware on HOME, sleep, USB mode and the end of the instance. HOME holds the app with its memory intact and without running it. The launcher covers the screen at once. After a resume Citizen drops the text it still has before it handles a press or draws. A full queue can swallow `EV_RESUMED`, so its [full-queue rule](citizen-app.md#modules) does the same.
 
 A message is at most 280 bytes of note and 120 of contact. Control characters other than a line break in the note are refused before anything is written.
 
