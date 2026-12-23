@@ -44,7 +44,8 @@ def trace():
     logs = []
     with patch.dict(sys.modules, {"_zeniba": sv, "_zeniba_board": SimpleNamespace()}):
         sh = js.Shell(log=logs.append)
-    sh.runtime, sh.zn, sh.svc, sh.net_note = True, zn, svc, "on"
+    sh.runtime, sh.zn, sh.svc, sh.net_note = True, zn, svc, zn.LINK_NAMES[svc.link]
+    sh.wifi = SimpleNamespace(poll=lambda: None)
     sh.procs[js.WORKER] = js.Proc(1, "net", "Net", "worker")
     sh.wk_gen, sh.wk_label = 1, "Net"
     orig = svc.shutdown

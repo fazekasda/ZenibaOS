@@ -37,6 +37,7 @@ The trust anchor for HTTPS is `/system/ca.der`, a DER certificate of at most 4,0
 ## The system loop
 
 After the boot, the shell runs one loop on core 0. Each pass polls the network service and `zeniba_wifi`, reads the buttons, runs the dispatchers for 5 ms and applies the supervisor's notices.
+Launch, stop and registration waits use the same network and dispatcher tick. Button handling stays in the outer loop.
 
 While an app is in front, presses of A, B, C, UP and DOWN go to the foreground as event `0x4201` with the mask of pressed buttons as its argument. HOME never reaches an app. It latches a Home request in the supervisor. The press takes effect once the foreground's current callback has returned, the supervisor holds the foreground, and the launcher opens with "Home". Launching another app from there replaces the held one, and the supervisor stops any worker the held app owned. A on the held app's own row instead shows `RESUME` and resumes that held instance: the same generation, its queued events first and then `EV_RESUMED` (`Shell.resume_row()`, which calls `resume()`), with the worker, B and every other row untouched. An independent worker keeps running.
 
@@ -85,12 +86,12 @@ The confirmation screen has a coral title bar, names the volume in double size a
 S03 formats the public volume and S05 releases it only after every guest has stopped and every public file is closed. Recovery can be reached from the launcher while a worker and a held foreground still run, so both the app volume format and USB disk mode, from the launcher or from recovery, first go through `Shell.stop_guests()`:
 
 1. If the runtime is up, it asks the supervisor to stop both slots and runs the dispatchers for up to 3,000 ms (`STOP_MS`) until both are empty.
-2. Only if both slots are empty does it shut the network service down (`Service.shutdown()`, which ends every transfer and leaves the association). An exception from `shutdown()` is logged and the service is dropped anyway. The network stays off until `start_defaults()` or the next reset.
-3. It returns whether both slots are empty.
+2. Only if both slots are empty does it shut the network service down (`Service.shutdown()`, which ends every transfer and leaves the association). If shutdown raises, the shell logs the exception and keeps the service so the next stop can retry it. After successful shutdown, the network stays off until `start_defaults()` or the next reset.
+3. It returns true when both slots are empty and the network is off. A shutdown error refuses formatting and USB disk mode before either can write to or release the volume.
 
 If a slot is still occupied after 3,000 ms, for example because a callback never returns, nothing touches the volume. The format is refused with "An app did not stop, so nothing was erased." on the recovery screen. Disk mode is refused before `zeniba_disk.request()` releases the volume, with "An app did not stop; USB disk mode was refused.", and the badge does not reset. The app that did not stop and the network keep running, and RESET clears them.
 
-Without a runtime, for example in recovery reached at boot or after a boot with no saved apps, no guest can run. The stop then only shuts down a network service that the boot started, and the format or disk mode goes ahead. Formatting the settings volume needs no stop: guests do not open the private volume.
+Without a runtime, for example in recovery reached at boot or after a boot with no saved apps, the stop only shuts down a network service that the boot started. Formatting the settings volume needs no stop: guests do not open the private volume.
 
 The stop covers only the wearer menus in the shell. After Ctrl-C at the console, `zeniba_recovery.menu()`, S03's developer path outside the shell, can still format the app volume while core-1 guests are resident.
 
@@ -139,7 +140,7 @@ Every hook, row action and screen method runs on the shell's loop on core 0, bet
 | `stop_slot(slot, gen, wait_ms=STOP_MS)` | Asks the supervisor to stop that instance as system code and runs the dispatchers until the slot no longer holds it, for at most 3,000 ms. The shell expects the stop, so its notice opens no error screen. A foreground in front gives way to the launcher with no reason. Stopping a foreground also stops the worker it owns. Returns whether `gen` is gone. |
 | `affected(pkg_id)` | `[(slot, gen, why)]` for the package's running instances, foreground first: its foreground, running or held, the worker that foreground owns, and its independent worker. `why` is `"foreground"`, `"held foreground"`, `"worker owned by <label>"` or `"worker"`. |
 | `stop_package(pkg_id)` | `stop_slot()` for each entry of `affected()`. True once none is left. |
-| `quiesce()` | Stops both slots and then the network service through `stop_guests()`. The service's `shutdown()` ends every transfer and leaves the association. True only with both slots verified empty and the service gone. The stops are expected, so no error screen opens. |
+| `quiesce()` | Stops both slots and then the network service through `stop_guests()`. True only with both slots verified empty and the network off. If shutdown raises, a later call retries the same service. The stops are expected, so no error screen opens. |
 | `start_defaults()` | Reloads the saved selection, starts it with `start_saved()` as a boot does (worker, then foreground) and starts the network again. Each new instance has a higher generation than any before it. If a foreground is still live, the shell points `OWNED_REF` at the new package's worker only after the worker spawn, just before the new foreground launches. After a recovery-gesture boot (`Shell.safe`) it starts the saved apps but not the network, which stays off until the next ordinary boot. No extension is attached in such a boot, so only system code can call it then. Returns False, having done nothing, while a `busy_begin()` section is open, and True otherwise. |
 | `busy()` | True while the shell is launching or stopping, while a `busy_begin()` has no matching `busy_end()`, or while a slot is starting or stopping. That covers every moment the supervisor's `launch_pending()` is true. |
 | `busy_begin()`, `busy_end()` | Open and close a section, such as U03's deletion. While one is open, `busy()` is true and the shell's own `launch()` and `start_defaults()` refuse with no side effects: no registration, hook, launch or change to the slots. `launch()` returns False and logs the refusal, and A or B on a launcher package shows "Busy; try again". A `busy_end()` without an open section is ignored. |
@@ -148,7 +149,7 @@ Every hook, row action and screen method runs on the shell's loop on core 0, bet
 | `EV_RESUMED` (`0x4202`) | The event kind, argument 0, that a foreground receives when `resume()` ends a Home hold. The shell posts it after resuming, so it arrives after the events queued during the hold. A foreground that keeps its display state in memory should redraw on it, because a shell screen may have drawn over the panel while it was held. A `resume()` of a foreground that was not held posts nothing. |
 | `OWNED_REF` (3) | The app reference a foreground passes to `_zeniba.spawn_worker()` for a worker it owns. See below. |
 
-`stop_all()` and `stop_guests()` keep their U01 behavior. Disk mode and the app-volume format still stop through them, and still refuse to touch the volume while a slot is occupied. After `stop_guests()` or `quiesce()` the network stays off until `start_defaults()`, or the next reset.
+Disk mode and the app-volume format use `stop_all()` and `stop_guests()` to verify that both slots are empty and the network is off. After a successful `stop_guests()` or `quiesce()` the network stays off until `start_defaults()` or the next reset.
 
 ### Events
 
@@ -276,6 +277,7 @@ Before the fixtures run, [`fake_names.py`](../experiment/launcher/test/fake_name
 - **`resume()`.** True for a running foreground, with no `EV_RESUMED`. After Home, it ends the hold and Owner receives `EV_RESUMED` once. False with no foreground.
 - **`stop_package`.** On a held Owner with its owned worker, both slots end free, the foreground by request and the worker with its owner, with no error screen.
 - **`quiesce` and `start_defaults`.** With the clock, Ticker and a joined network, `quiesce()` empties both slots and leaves the association. `start_defaults()` starts both again with higher generations, joins again and the link comes back. With the worker's stop never completing, `quiesce()` returns False and leaves the worker and network running.
+- **K09.** The fixture measures service poll gaps across the entire three-second stop and registration waits using the virtual clock. Both gaps must stay below 50 ms. An injected shutdown exception makes `quiesce()` return False, then a second call shuts down the same service.
 - **`busy()`.** True while a worker launch is pending and inside a launch's `before_launch` hook, False when idle.
 - **Format and disk mode with an owned worker.** Both slots are empty before the first format write and before the disk-mode reset.
 - **`zeniba_ipc` stand-in.** Round trips copied by value, the counters in `stats()["ipc"]`, `LIMIT` after four outstanding requests, endings held while the client is held (`queued()` counts them) and delivered as `PEER_GONE` after `resume()`, `MISSING` once the server stopped, an oversize value refused, and `TIMEOUT` from a server that does not answer.

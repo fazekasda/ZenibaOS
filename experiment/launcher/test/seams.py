@@ -633,6 +633,8 @@ def case_quiesce():
     volume(SEAMS, ("clock", "ticker"), wifi=WIFI)
     sh = shell()
     wk = z.occupant(WK)
+    polls = record_polls(sh)
+    start = z._ticks_ms()
     undo = stuck(WK)
     try:
         ok = sh.quiesce()
@@ -640,6 +642,72 @@ def case_quiesce():
         undo()
     check(not ok, "quiesce reports a slot that did not stop")
     check(z.occupant(WK) == wk and sh.svc is not None, "the worker and the network are left running")
+    check_poll_gap("stop", start, polls)
+    h.down()
+
+    h.case("quiesce: retry the same service after shutdown raises")
+    volume(SEAMS, ("clock", "ticker"), wifi=WIFI)
+    sh = shell()
+    run(sh, 700)
+    svc = sh.svc
+    shutdown = svc.shutdown
+    attempts = []
+
+    def fail_once():
+        attempts.append(occupants())
+        if len(attempts) == 1:
+            raise RuntimeError("injected shutdown failure")
+        shutdown()
+
+    svc.shutdown = fail_once
+    check(not sh.quiesce(), "quiesce reports the shutdown exception")
+    check(attempts == [(0, 0)] and sh.svc is svc and sh.net_note == "up",
+          "slots stopped and the service retained for retry")
+    check(sh.quiesce(), "second quiesce succeeds")
+    check(attempts == [(0, 0), (0, 0)] and sh.svc is None and sh.net_note == "off"
+          and dev.log[-1][0] == "leave", "retry shuts down the same service")
+    h.down()
+
+
+def record_polls(sh):
+    polls = []
+    poll = sh.svc.poll
+
+    def timed_poll():
+        polls.append(z._ticks_ms())
+        poll()
+
+    sh.svc.poll = timed_poll
+    return polls
+
+
+def check_poll_gap(waiter, start, polls):
+    end = z._ticks_ms()
+    check(end - start == 3000, "%s waiter spans 3 s" % waiter)
+    times = [start] + polls + [end]
+    gap = max(b - a for a, b in zip(times, times[1:]))
+    print("%s waiter: maximum network poll gap %d ms" % (waiter, gap))
+    check(gap < 50, "%s waiter network poll gap %d ms is below 50 ms" % (waiter, gap))
+
+
+def case_register_poll():
+    h.case("register: network stays serviced while a package cannot register")
+    volume(SEAMS, ("clock", "ticker"), wifi=WIFI)
+    sh = shell()
+    polls = record_polls(sh)
+    register = z.register_package
+
+    def busy(*args):
+        raise OSError(16)  # EBUSY, as while a launch is pending
+
+    z.register_package = busy
+    start = z._ticks_ms()
+    try:
+        why = sh.register(1, "/system/apps/clock", "main.py")
+    finally:
+        z.register_package = register
+    check(why == "another program is still starting; try again", "registration times out")
+    check_poll_gap("register", start, polls)
     h.down()
 
 
@@ -765,6 +833,7 @@ case_owned_window()
 case_resume()
 case_stop_package()
 case_quiesce()
+case_register_poll()
 case_busy()
 case_owned_format_disk()
 case_ipc()
