@@ -10,8 +10,20 @@
 // verdict is faked here; test/station checks it) and prints
 // "case_radio_recovery: ok (<n> checks)".
 
+// K09: a shutdown in which a middle step raises is finished by the next one.
+// Prints "case_resumable_shutdown: ok (<n> checks)".
+
+#include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
+
+#include "py/runtime.h"
+
+// The service's exception frames on setjmp: guard is the one it pushes, caller
+// the test's, which the service raises to again.
+static jmp_buf guard_jmp, caller_jmp;
+#define nlr_push(n) (setjmp(guard_jmp) != 0)
+#define nlr_jump(v) ((void)(v), longjmp(caller_jmp, 1))
 
 #ifndef ZNS_SERVICE_SOURCE
 #define ZNS_SERVICE_SOURCE "zeniba_net_service.c"
@@ -23,6 +35,10 @@ extern uint32_t fake_now_ms;
 extern uint32_t zn_tcp_close_cuts;
 
 static int checks;
+
+extern int fake_oserror;
+extern uint32_t fake_drbg_frees, fake_time_shutdowns, zn_station_leaves;
+extern void (*fake_scan_reset_hook)(void);
 
 #define CHECK(cond, msg)                                                     \
     do {                                                                     \
@@ -121,6 +137,64 @@ static int radio_recovery(void) {
     return 0;
 }
 
+static void raise_in_scan_reset(void) {
+    fake_scan_reset_hook = NULL;
+    longjmp(guard_jmp, 1);
+}
+
+// True when the shutdown raised.
+static bool shutdown_raises(void) {
+    if (setjmp(caller_jmp) != 0) {
+        return true;
+    }
+    sv_shutdown(0);
+    return false;
+}
+
+static int resumable_shutdown(void) {
+    static const uint8_t ssid[] = "net";
+    checks = 0;
+    int32_t err = 0;
+    fake_obs.reading = ZN_STATION_IDLE;
+    CHECK(start_service(), "start");
+    vm_started = true;
+    CHECK(sv_configure(ssid, 3, NULL, 0, &err) == 0, "configure");
+    CHECK(sv_join(30000, 0, &err) == 0, "join");
+    fake_obs.reading = ZN_STATION_UP;
+    step();
+    uint32_t frees = fake_drbg_frees, times = fake_time_shutdowns;
+    uint32_t leaves = zn_station_leaves, cuts = zn_tcp_close_cuts;
+    uint32_t shutdowns = S.stats.shutdowns;
+
+    fake_scan_reset_hook = raise_in_scan_reset;
+    CHECK(shutdown_raises(), "the raise reaches the caller");
+    CHECK(!znc_armed(), "cover disarmed after the raise");
+    CHECK(zns_running() && S.stats.shutdowns == shutdowns, "not finished");
+    CHECK(fake_time_shutdowns == times + 1, "the steps before it ran");
+    CHECK(zn_station_leaves == leaves && zn_tcp_close_cuts == cuts && fake_drbg_frees == frees,
+        "the steps after it did not");
+    uint32_t steps = S.stats.steps;
+    step();
+    CHECK(S.stats.steps == steps, "nothing is polled meanwhile");
+    fake_oserror = 0;
+    zns_start(0);
+    CHECK(fake_oserror == MP_EBUSY, "a start is refused meanwhile");
+
+    CHECK(!shutdown_raises(), "the second call returns");
+    CHECK(!znc_armed(), "cover disarmed after the second call");
+    CHECK(!zns_running() && S.stats.shutdowns == shutdowns + 1, "finished");
+    CHECK(fake_time_shutdowns == times + 1, "a completed step is not run again");
+    CHECK(zn_station_leaves == leaves + 1, "left the network");
+    CHECK(zn_tcp_close_cuts == cuts + 1 && fake_drbg_frees == frees + 1, "the rest ran once");
+    CHECK(!shutdown_raises() && fake_drbg_frees == frees + 1, "a third call does nothing");
+    fake_oserror = 0;
+    zns_start(0);
+    CHECK(fake_oserror == 0 && zns_running(), "a start works again");
+    stop_service();
+    printf("case_resumable_shutdown: ok (%d checks)\n", checks);
+    return 0;
+}
+
 int main(void) {
     fake_obs.reading = ZN_STATION_IDLE;
     fake_obs.refused = false;
@@ -153,5 +227,8 @@ int main(void) {
 
     stop_service();
     printf("case_service_restart: ok (%d checks)\n", checks);
-    return radio_recovery();
+    if (radio_recovery() != 0) {
+        return 1;
+    }
+    return resumable_shutdown();
 }

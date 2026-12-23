@@ -864,7 +864,7 @@ CMAKE
     done
     # Every caller duty that znet_radio_lifecycle.h lists has its call.
     for call in 'znrc_start(&radio_port);' 'znrc_stop();' 'znrc_step();'; do
-      test "$(grep -cxF "    $call" "$out/runtime/zeniba_net_service.c")" -eq 1
+      test "$(sed 's/^ *//' "$out/runtime/zeniba_net_service.c" | grep -cxF "$call")" -eq 1
     done
     for call in znr_lifecycle_boot znr_lifecycle_resume znr_lifecycle_quiesce \
       znr_lifecycle_poll znr_radio_service_step; do
@@ -875,7 +875,7 @@ CMAKE
     test "$(grep -c '^    znht_owner_stopped(' "$out/runtime/zeniba_net_service.c")" -eq 1
     for call in 'znhl_start(&http);' 'znhl_stop(mp_hal_ticks_ms());' 'znhl_step(now);' \
       'znhl_interface(S.epoch, address);' 'znht_reset();'; do
-      grep -qxF "    $call" "$out/runtime/zeniba_net_service.c"
+      sed 's/^ *//' "$out/runtime/zeniba_net_service.c" | grep -xF "$call" > /dev/null
     done
     cat >> "$out/runtime/micropython.cmake" <<'CMAKE'
 
@@ -3281,6 +3281,7 @@ PYDUP
       grep -qx 'ok   mutant seeding 1, 1 caught by: service_restart' test-log
       grep -qx 'ok   mutant without the stop cut caught by: service_restart' test-log
       grep -qx 'ok   mutant without the power off caught by: radio_recovery' test-log
+      grep -qx 'ok   mutant without the resume caught by: resumable_shutdown' test-log
       grep -qx 'ok   a pool of 16 does not compile' test-log
       grep -qx 'service restart host tests: ok' test-log
       mkdir "$out"
