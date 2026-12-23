@@ -406,6 +406,12 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # The request handling of the CTF Mini worker on CPython.
+          ctfmini-tests = pkgs.runCommand "ctfmini-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            mkdir "$out"
+            python3 -I ${./tests/ctfmini/test_worker.py} ${./apps/ctfmini/worker.py} > "$out/test-log"
+            cat "$out/test-log"
+          '';
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
           # Tasks CTF05 and CTF06. The CTF's settings, score and message

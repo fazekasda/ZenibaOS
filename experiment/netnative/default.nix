@@ -957,8 +957,8 @@ CMAKE
   # taken for the netnative candidate.
   ctfImage = image.overrideAttrs (old: {
     pname = "tufty2350-zeniba-ctf";
-    MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-ctf";
-    MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-ctf";
+    MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-ctf-20261223.1";
+    MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-ctf-20261223.1";
     objectSeed = image.objects;
     passthru = old.passthru // {
       inherit ctfRuntime ctfRuntimeLib;
