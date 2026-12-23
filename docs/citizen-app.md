@@ -69,7 +69,7 @@ The app shows a setup prompt, with no name and no contacts, when it cannot use t
 
 In a game, UP, DOWN, A and B play and C hides. The game picker lists the controls. Hiding ends the game.
 
-The last entry of Games is the CTF, which has [its own page](ctf-citizen.md). It needs the package `ctf`. Without it, the entry says that no CTF runs.
+After the three games Games lists the CTF, which has [its own page](ctf-citizen.md). It needs the package `ctf`. Without it, the entry says that no CTF runs. In the image `tufty2350-ctf` the [inbox](ctf-citizen.md#the-inbox) follows it, and the name card shows an envelope for unread messages. The inbox has other buttons.
 
 C wins when it is pressed with other buttons. Every other combination does nothing. Contacts, the picker and results return to the name after 30 seconds without a press, a game after 90 seconds and the CTF after 180. HOME opens the launcher. Resuming the app shows the name, or the break screen if you were on a break.
 
@@ -81,10 +81,11 @@ If the badge dims or blanks its screen, the first press only lights it. Check [d
 
 | Module | Interface |
 | --- | --- |
-| `cart` | `card(board, name, topic, frame)` draws the name card, `quiet(board, name)` the break screen, `fits(name)` says whether the name can be shown. `topic` is `None` without topics. `frame` is 0 to 39 at 8 a second, always 0 with motion off. |
+| `cart` | `card(board, name, topic, frame)` draws the name card, `quiet(board, name)` the break screen, `fits(name)` says whether the name can be shown, `envelope(board, count)` marks unread messages on the card. `topic` is `None` without topics. `frame` is 0 to 39 at 8 a second, always 0 with motion off. |
 | `cqr` | `draw(board, payload)` draws the code in the left 120 x 120 pixels. `False` means that the payload does not fit. |
 | `escape`, `runner`, `circuit` | `Game(level, seed)` with `press(mask)`, `draw(board)` and `result()`, which is `None` or `(won, lines)`. `runner` also has `advance(ms)`. |
 | `ctf` | `View(time, reply)`, the [CTF](ctf-citizen.md#for-the-next-author). A view has several screens and may send IPC requests. |
+| `inbox` | `View(time, reply)`, the [inbox](ctf-citizen.md#the-inbox). |
 
 The app does nothing while more events are queued behind the one it is handling. After a Home hold the queue delivers the presses made before it first and `EV_RESUMED` last, so the app drops those presses.
 

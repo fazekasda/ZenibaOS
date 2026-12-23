@@ -290,6 +290,8 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF21 | CTF20 | The stack of core 0 in `tufty2350-ctf` | The longest static chain of every native call stays below the 12 KiB with a stated margin for Python frames and interrupts. An overflow of core 0's stack faults instead of writing below it. An audit limits the frame size. Other images stay as they are. The stack of core 0 is enlarged or guarded, so that [Set PIN and an award](ctf-flash.md#the-store-and-the-mailbox) cannot overrun it. Badge: stack peak, with `stack_peak` of `_zeniba.stats()` read after Set PIN and after an award. |
 | CTF22 | CTF12, CTF14, CTF19 | Automated hotspot bench test, `tools/hwbench/ctfbench.py`, [ctf-bench.md](ctf-bench.md) | Host tests with fakes cover the backup, the refusals, the game over HTTP and the restore of the laptop's Wi-Fi. A run refuses a badge, image or backup that does not match. Badge: the bench run. |
 
+CTF10 is done on the host: [the inbox](ctf-citizen.md#the-inbox). It has not run on a badge. On the same hand count as below, its `unlock()` and `delete()` leave 2,928 bytes of core 0's stack free with the hotspot up and 1,360 with a saved network.
+
 CTF19 lands before CTF21, which its row lists as needed. CTF21 stays open. This is acceptable for an experimental image that has not run on a badge, for two reasons:
 
 - The badge is used with no saved network ([Install and play](ctf-install.md#back-up)). Nothing joins a station, and there is no network to forget, which is the call that overflows.

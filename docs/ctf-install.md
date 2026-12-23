@@ -73,6 +73,19 @@ No game starts by itself, also not after a restart.
 
 The hotspot keeps running while Citizen or the launcher is in front. Two players can be joined at once. For a phone test, follow the checklist in [ctf-bench.md](ctf-bench.md#the-maintainers-test-with-phones).
 
+## Read messages
+
+The name card shows an envelope with the number of messages you have not read. Reading needs no worker and no hotspot.
+
+1. In the launcher choose **Model Citizens** and press A.
+2. On the name card press B for the games, UP once to **Inbox**, then B.
+3. Enter your PIN with UP, DOWN, A and B, then press C.
+4. Choose a message with UP and DOWN and press B. UP and DOWN scroll it, A goes back.
+5. To delete an open message press B, then UP. A keeps it.
+6. Press C to hide everything. The inbox locks.
+
+[The inbox](ctf-citizen.md#the-inbox) describes every screen.
+
 ## Stop
 
 1. Open **CTF Controls** (in the launcher, press A on it).

@@ -97,6 +97,8 @@ def wrap(text):
 
 class View:
     IDLE_MS = IDLE_MS
+    raw = False  # C hides, as everywhere
+    pending = None  # no call for main.py to make
 
     def __init__(self, time, reply):
         self.time = time
@@ -153,6 +155,9 @@ class View:
         self.labels = ()
         self.cur = 0
         self.answers = []  # (number, prompt, label) of each pick so far
+
+    def mail(self):
+        """A notice of the mailbox that was queued. Not for this view."""
 
     def close(self):
         """The view is left. A late reply reaches nobody."""

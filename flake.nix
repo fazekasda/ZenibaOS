@@ -366,6 +366,12 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # Task CTF10. The envelope on the name card and the wearer's inbox,
+          # with the real mailbox and with planted defects.
+          citizen-inbox-tests = import ./tests/citizen/inbox.nix {
+            inherit pkgs ctf;
+            inherit (launcher) port;
+          };
           # Task CTF01. The CTF's phone rounds on both Pythons, with planted
           # defects.
           ctf-rounds-tests = import ./tests/ctf/rounds.nix {
