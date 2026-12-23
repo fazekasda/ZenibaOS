@@ -61,6 +61,7 @@ typedef struct { int locked; } mp_thread_mutex_t;
 #define MP_EINVAL 22
 #define MP_ENODEV 19
 #define MP_EIO 5
+#define MP_EBUSY 16
 extern const mp_obj_t mp_const_none, mp_const_false, mp_const_true;
 extern const mp_obj_type_t mp_type_RuntimeError, mp_type_tuple, mp_type_module;
 typedef struct { void *ret_val; } nlr_buf_t;

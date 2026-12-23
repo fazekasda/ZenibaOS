@@ -62,20 +62,26 @@ fi
 # Each mutant: the first case that must catch it, the text it replaces and the
 # replacement. sed -z lets a pattern span lines.
 mutants=(
-  "power before association|st->power_applied = cyw43_wifi_pm(cyw, pm_value(st->power_save)) == 0;|st->power_applied = true;"
+  "power before association|st->power_applied = pm == 0;|st->power_applied = true;"
   "stale GOT_IP|if (!fresh \\|\\| address == 0) {|if (address == 0) {"
   "changed address|} else if (st->up_address != 0 \\&\\& (renumbered \\|\\| st->up_address != address)) {|} else if (st->up_address != 0 \\&\\& renumbered) {"
   "fresh lease after leave|dhcp_release_and_stop(n);|(void)n;"
   "driver refusal|obs.refused = st->refused;|obs.refused = false;"
-  "rssi failure|st->rssi_ok = cyw43_wifi_get_rssi(cyw, \\&rssi) == 0 \\&\\&|st->rssi_ok = (cyw43_wifi_get_rssi(cyw, \\&rssi), 1) \\&\\&"
-  "radio command rate|sys_now() - st->rssi_ms >= RSSI_PERIOD_MS|1"
-  "radio readings follow|st->up_address = 0;\\n    forget_radio_readings(st);|st->up_address = 0;"
+  "rssi failure|st->rssi_ok = rc == 0 \\&\\&|st->rssi_ok = (rc, 1) \\&\\&"
+  "radio command rate|sys_now() - st->rssi_ms >= period|1"
+  "radio readings follow|st->unanswered = false;\\n    forget_radio_readings(st);|st->unanswered = false;"
   "radio readings follow|if (obs.reading != ZN_STATION_UP) {\\n        forget_radio_readings(st);|if (obs.reading != ZN_STATION_UP) {"
   "radio readings follow|st->refused = false;\\n    forget_radio_readings(st);|st->refused = false;"
   "channel and bssid|uint32_t channel = cfg->channel == 0 ? CYW43_CHANNEL_NONE : cfg->channel;|uint32_t channel = cfg->channel;"
   "fresh lease after leave|dhcp_start(n);\\n    }\\n    CYW43_THREAD_EXIT;|dhcp_start(n);\\n    }"
   "snapshot keeps the address step|zn_station_observe(&copy, snap)|zn_station_observe(st, snap)"
-  "leave with the driver down|int ret = driver_up ? cyw43_wifi_leave(cyw, CYW43_ITF_STA) : 0;|int ret = cyw43_wifi_leave(cyw, CYW43_ITF_STA);"
+  "silent radio found|return st->silent >= ZN_STATION_SILENT_LIMIT;|return st->silent > ZN_STATION_SILENT_LIMIT;"
+  "rssi failure|st->silent = 0;\\n        st->suspect = false;|st->suspect = false;"
+  "join asks a silent radio first|if (st->silent != 0 .. st->suspect) {|if (0) {"
+  "restart the radio|n->linkoutput = drop_output;|n->linkoutput = 0 ? drop_output : n->linkoutput;"
+  "silent for good|cyw43_ll_deinit(\\&cyw->cyw43_ll);|(void)0;"
+  "access point|if (ap) {|if (0) {"
+  "leave with the driver down|if (driver_up) {|if (true) {"
 )
 
 m=0

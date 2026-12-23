@@ -141,6 +141,10 @@ pub enum Refused {
     Join,
     /// The leave of a rejoin was refused, so its join never ran.
     Leave,
+    /// The radio chip did not answer the start (K08). Unlike a refused join, a
+    /// join that system code asked for keeps being retried after the usual
+    /// pause, unless it was a single attempt.
+    Silent,
 }
 
 /// One input of a step.
@@ -164,6 +168,11 @@ pub enum Input {
     /// failure, `None` keeps it. No radio action, because the caller has
     /// already left. V1 `_set_link(LINK_FAILED)` in `zeniba_wifi`.
     Fail(Option<Failure>),
+    /// The radio chip stopped answering and the caller powers it off (K08).
+    /// The link fails with [`Failure::Radio`] and is retried after the usual
+    /// pause, unless system code left it or asked for a single attempt that
+    /// has not come up. No radio action: the next join starts the radio.
+    RadioLost,
     /// What the driver reports now.
     Observe(Observation),
 }
@@ -315,6 +324,7 @@ impl Station {
             Input::Shutdown => self.shutdown(now),
             Input::Off => self.halt(now, State::Off, None),
             Input::Fail(failure) => self.halt(now, State::Failed, failure),
+            Input::RadioLost => self.radio_lost(now),
             Input::Observe(observation) => self.observe(now, observation),
         };
         // Up or stopping to any other state retires the link, also without an
@@ -446,6 +456,30 @@ impl Station {
         RadioAction::None
     }
 
+    fn radio_lost(&mut self, now: u32) -> RadioAction {
+        if self.state == State::Off {
+            return RadioAction::None;
+        }
+        if self.left {
+            // A link that system code left does not become failed. One still
+            // being left is gone now.
+            if self.state == State::Stopping {
+                self.cause = LINK_CAUSE_REQUESTED;
+                self.set_state(State::Lost, now);
+            }
+            return RadioAction::None;
+        }
+        self.left = self.state == State::Joining && self.attempt == Attempt::Once;
+        self.start_pending = false;
+        self.after_leave = true;
+        self.failure = Some(Failure::Radio);
+        self.cause = LINK_CAUSE_DRIVER;
+        // The pause counts from here, also when the link had failed before.
+        self.state = State::Failed;
+        self.since = now;
+        RadioAction::None
+    }
+
     fn observe(&mut self, now: u32, observation: Observation) -> RadioAction {
         let pending = core::mem::replace(&mut self.start_pending, false);
         if observation.refused != Refused::None && pending && self.state == State::Joining {
@@ -551,11 +585,13 @@ impl Station {
         // Only reached while joining.
         self.state = State::Failed;
         self.since = now;
-        if self.attempt == Attempt::Retry {
+        if self.attempt == Attempt::Retry
+            || (refused == Refused::Silent && self.attempt == Attempt::First)
+        {
             // V1 `_retry`: the leave mark survives a refused leave and was
             // cleared by `_start_join` before a refused join. The next pause
             // applies either way.
-            self.after_leave = refused == Refused::Leave;
+            self.after_leave = refused != Refused::Join;
             return RadioAction::None;
         }
         // A refused join that system code asked for is left and not retried,
@@ -1416,6 +1452,81 @@ mod tests {
         assert_eq!(snapshot, expected);
     }
 
+    // K08: a radio that stopped answering fails the link, and the usual
+    // retries bring it back.
+    #[test]
+    fn lost_radio_is_retried_after_the_pause() {
+        let mut rig = Rig::new();
+        rig.answer = true;
+        rig.join();
+        rig.run(2);
+        assert_eq!(rig.phase(), LINK_PHASE_UP);
+        let epoch = rig.st.link().interface_epoch;
+        rig.up = false;
+        rig.answer = false;
+        rig.calls.clear();
+        assert_eq!(rig.input(Input::RadioLost), RadioAction::None);
+        assert_eq!(rig.phase(), LINK_PHASE_FAILED);
+        assert_eq!(rig.st.failure(), Some(Failure::Radio));
+        assert_eq!(rig.st.link().cause, LINK_CAUSE_DRIVER);
+        assert_eq!(rig.st.link().interface_epoch, epoch + 1);
+        let t0 = rig.now;
+        rig.run(499);
+        assert!(rig.calls.is_empty());
+        rig.run(2);
+        assert_eq!(rig.joins_at(), [t0 + 5000]);
+    }
+
+    #[test]
+    fn lost_radio_is_not_retried_after_a_leave_or_in_a_single_attempt() {
+        let mut once = Rig::new();
+        once.join_with(30000, true);
+        let mut left = Rig::new();
+        left.up_and_drop();
+        left.leave();
+        for (rig, phase) in [(&mut once, LINK_PHASE_FAILED), (&mut left, LINK_PHASE_LOST)] {
+            rig.input(Input::RadioLost);
+            assert_eq!(rig.phase(), phase);
+            rig.calls.clear();
+            rig.run(2000);
+            assert!(rig.calls.is_empty());
+        }
+        let mut off = Rig::new();
+        let before = off.st.link();
+        off.input(Input::RadioLost);
+        assert_eq!(off.st.link(), before);
+    }
+
+    #[test]
+    fn join_refused_by_a_silent_radio_is_retried() {
+        for (once, retried) in [(false, true), (true, false)] {
+            let mut st = Station::new(0, 1, 1);
+            let request = JoinRequest {
+                timeout_ms: 1000,
+                once,
+                reads_up: false,
+            };
+            assert_eq!(st.step(0, Input::Join(request)), RadioAction::Join);
+            let silent = Input::Observe(Observation {
+                reading: Reading::Idle,
+                refused: Refused::Silent,
+            });
+            let _ = st.step(0, silent);
+            assert_eq!(st.link().phase, LINK_PHASE_FAILED);
+            assert_eq!(st.failure(), Some(Failure::Radio));
+            let idle = Input::Observe(Observation {
+                reading: Reading::Idle,
+                refused: Refused::None,
+            });
+            let expected = if retried {
+                RadioAction::Rejoin
+            } else {
+                RadioAction::None
+            };
+            assert_eq!(st.step(5000, idle), expected);
+        }
+    }
+
     #[test]
     fn epoch_and_sequence_wrap() {
         let mut st = Station::new(0, u32::MAX, u32::MAX);
@@ -1445,6 +1556,7 @@ mod tests {
         inputs.push(Input::Off);
         inputs.push(Input::Fail(None));
         inputs.push(Input::Fail(Some(Failure::Radio)));
+        inputs.push(Input::RadioLost);
         for reading in [
             Reading::Idle,
             Reading::Joining,
@@ -1454,7 +1566,7 @@ mod tests {
             Reading::NotFound,
             Reading::Rejected,
         ] {
-            for refused in [Refused::None, Refused::Join, Refused::Leave] {
+            for refused in [Refused::None, Refused::Join, Refused::Leave, Refused::Silent] {
                 inputs.push(Input::Observe(Observation { reading, refused }));
             }
         }
@@ -1555,6 +1667,16 @@ mod tests {
                         Input::Shutdown => &[(LINK_PHASE_DOWN, RadioAction::Leave)],
                         Input::Off => &[(LINK_PHASE_DOWN, RadioAction::None)],
                         Input::Fail(_) => &[(LINK_PHASE_FAILED, RadioAction::None)],
+                        Input::RadioLost => match before.phase {
+                            LINK_PHASE_DOWN => &[(LINK_PHASE_DOWN, RadioAction::None)],
+                            LINK_PHASE_UP => &[(LINK_PHASE_FAILED, RadioAction::None)],
+                            LINK_PHASE_STOPPING => &[(LINK_PHASE_LOST, RadioAction::None)],
+                            // Kept when system code left the link.
+                            _ => &[
+                                (before.phase, RadioAction::None),
+                                (LINK_PHASE_FAILED, RadioAction::None),
+                            ],
+                        },
                         Input::Leave => match before.phase {
                             LINK_PHASE_UP | LINK_PHASE_STOPPING => {
                                 &[(LINK_PHASE_STOPPING, RadioAction::Leave)]

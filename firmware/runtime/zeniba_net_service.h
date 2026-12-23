@@ -61,6 +61,7 @@ typedef struct {
     uint32_t reconfigs;
     uint32_t epoch_changes;
     uint32_t publishes;
+    uint32_t radio_resets; // K08: a silent radio was powered off
 } zns_stats_t;
 zns_stats_t zns_stats(void);
 

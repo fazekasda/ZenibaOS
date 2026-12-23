@@ -153,6 +153,46 @@ signal within about a second. A change of signal alone publishes no link event,
 so a `znet` watcher sees none for it, and `znet.events()` and `znet.info()` keep
 the RSSI of the last published event.
 
+## A radio that stops answering
+
+The pinned driver reports a command the chip did not answer as a timeout, or as
+an I/O error when the chip or its bus did not come up. A command the chip
+answers reports success, also when the answer is an error, so a wrong key, a
+missing network, a refused association or a lost signal never count. Only the
+RSSI, BSSID and leave commands show that the chip is alive, because the driver
+drops the results of the join and power management commands.
+
+A join asks a radio that did not answer before it starts the station interface,
+which sends many commands whose results the driver ignores. When the bus of a
+chip does not start, the driver keeps its PIO state machine and DMA channels.
+The station then releases them with `cyw43_ll_deinit` and drives the chip's
+power pin low, so a retry claims them again and nothing leaks.
+
+After three unanswered commands in a row the service reports the link as
+failed, with the `radio` failure, ends the connections and powers the chip off
+through `cyw43_deinit`. The station rules join again after their usual pauses
+of 5, 15, 30 and 60 s. A join that system code left or a single attempt is not
+repeated. While a command is unanswered the next follows after 200 ms. Each
+command blocks for up to about 2 s, so a link that is up is reported down
+within about 8 s by host timing. The service counts these restarts in
+`radio_resets` of its statistics.
+
+One retry of a chip that stays dead blocks for the start of the bus and one
+command: about 2 s for a command that is not answered, plus up to about 2 s of
+the driver's waits during the start, and the firmware download, which has not
+been measured. A user join that such a chip refuses does not end the recovery.
+
+A network shutdown that raises in one of its steps stays unfinished. The next
+`shutdown` starts with that step, the service polls nothing meanwhile and
+`zeniba_netsvc.start` raises `OSError(EBUSY)` until it has finished.
+
+The access point has no such check: it sends no periodic command. A chip that
+dies while the access point is up is not detected.
+
+This is tested on the host with a fake driver. The 50 injected failures on a
+badge of [kernel plan row K08](kernel-stability-plan.md#phase-1-correctness)
+have not run.
+
 ## Who may call the service
 
 System code means core 0 with no app instance bound. The shell, its Settings

@@ -30,6 +30,10 @@ void harness_lock_exit(void);
 #define CYW43_HAL_PIN_MODE_OUTPUT   (1)
 #define CYW43_HAL_PIN_PULL_NONE     (0)
 #define CYW43_HAL_MAC_WLAN0         (0)
+#define CYW43_PIN_WL_REG_ON         (23)
+
+void harness_pin_low(int pin);
+#define cyw43_hal_pin_low(pin)      harness_pin_low(pin)
 
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))

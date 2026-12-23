@@ -564,6 +564,39 @@ int cyw43_wifi_join(cyw43_t *self, size_t ssid_len, const uint8_t *ssid, size_t 
     return 0;
 }
 
+// station.c's power off (K08): the netif goes and the chip loses its power.
+void cyw43_deinit(cyw43_t *self) {
+    znsvc_lock_enter();
+    if (cyw43_poll != NULL) {
+        if ((self->itf_state & (1u << CYW43_ITF_STA)) != 0) {
+            struct netif *n = &self->netif[CYW43_ITF_STA];
+            dhcp_stop(n);
+            netif_remove(n);
+        }
+        self->itf_state = 0;
+        cyw43_poll = NULL;
+    }
+    znsvc_lock_exit();
+}
+
+// station.c's probe and bus release (K08); no case here reaches them.
+int cyw43_ioctl(cyw43_t *self, uint32_t cmd, size_t len, uint8_t *buf, uint32_t iface) {
+    (void)self;
+    (void)cmd;
+    (void)len;
+    (void)buf;
+    (void)iface;
+    return 0;
+}
+
+void cyw43_ll_deinit(cyw43_ll_t *self) {
+    (void)self;
+}
+
+void harness_pin_low(int pin) {
+    (void)pin;
+}
+
 int cyw43_wifi_leave(cyw43_t *self, int itf) {
     (void)itf;
     if (cyw43_poll == NULL) {
