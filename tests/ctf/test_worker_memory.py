@@ -92,9 +92,13 @@ class Disk:
     players = {}
     fail = []  # for the next awards: None, "before" or "after" the write
     limit = None
+    unread = []  # for the next reads of the settings and of the season: None or an errno
 
 
 def d_settings():
+    error = Disk.unread.pop(0) if Disk.unread else None
+    if error:
+        raise OSError(error)
     return Disk.raw, "token"
 
 
@@ -104,6 +108,9 @@ def d_save(raw, token):
 
 
 def d_season(name):
+    error = Disk.unread.pop(0) if Disk.unread else None
+    if error:
+        raise OSError(error)
     return {"rules": Disk.rules, "players": [[n, list(ids)] for n, ids in sorted(Disk.players.items())]}
 
 
@@ -175,6 +182,16 @@ def fill(free):
     gc.enable()
 
 
+def rest():
+    """Takes also what fill() needed for itself. This function is so small
+    that its own variables are not on the heap."""
+    try:
+        while True:
+            HOG[HOG.index(None)] = (HOG,)  # one block
+    except MemoryError:
+        pass
+
+
 def empty():
     for i in range(len(HOG)):
         HOG[i] = None
@@ -186,7 +203,10 @@ spared = [False]  # whether requests have memory all the same
 
 def call(fn, *args):
     if short[0] is None or spared[0] and fn is worker.on_request:
-        return fn(*args)
+        r = fn(*args)
+        if HOG[0] is not None:  # reread() filled it on the way
+            empty()
+        return r
     gc.collect()
     fill(short[0])
     try:
@@ -405,6 +425,39 @@ def refuse():
     assert r.admin("ready")["rows"] == [["Settings", False, "must be 1 to 100"]]
 
 
+def reread():
+    """The first reads fail once each, and with the error the last memory is
+    gone, taken by the other core. The store gives an error only once: if the
+    worker loses it, the next look says EINVAL, which would be a settings
+    file that is too large."""
+    real, error, taken = cs.Store.result, OSError(EIO), [0]
+
+    def look(self, n):
+        try:
+            return real(self, n)
+        except OSError as e:
+            if e.errno != EIO:
+                raise
+        taken[0] += 1
+        fill(0)
+        return error
+
+    def result(self, n):
+        r = look(self, n)
+        if r is error:
+            rest()
+            raise r
+        return r
+
+    cs.Store.result = result
+    for errors in ([EIO], [None, EIO], [EIO, EIO, None, EIO]):
+        Disk.unread, want = list(errors), taken[0] + errors.count(EIO)
+        Run()
+        w = worker.W
+        assert taken[0] == want and (w.state, w.why) == ("off", ""), "an error of the store was lost: %r" % ((w.state, w.why),)
+    cs.Store.result = real
+
+
 def compare(a, b):
     for i, (x, y) in enumerate(zip(a, b)):
         assert x == y, "reply %d is %r and not %r" % (i, y, x)
@@ -425,8 +478,13 @@ def full_season():
         "version": 1, "season": "hamburg-1", "mode": "phone", "site": "https://ctf.example.org/", "ssid": "ParcelDesk-7",
         "channel": 1, "maxPlayers": 2, "inbox": {"acceptMessages": True, "capacity": 50},
         "challenges": [{"id": id, "points": 10} for id in schema.CHALLENGES]})
-    assert worker.W.begin(season) == {"state": "on"}
-    del season
+    job = worker.Job("start")  # as after the season was read
+    job.value = season
+    worker.W.jobs.append(job)
+    worker.W.job = job
+    worker.W.begin(job)
+    assert worker.W.state == "on" and not worker.W.jobs
+    del season, job
     for nick in ("Ada", "Bob"):
         sid = worker.W.answer(1, ["join", nick])["sid"]
         for id in rounds.PHONE:
@@ -457,6 +515,7 @@ want, busy, waits = play()
 assert busy == 0 and play() == (want, 0, waits)
 lose()
 refuse()
+reread()
 # Requests and events without memory, then events alone: after a request that
 # was refused, the award's own events have memory. From nothing free up to
 # 1.5 KiB above the last call that failed.

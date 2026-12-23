@@ -1,6 +1,7 @@
 # The CTF's worker (docs/ctf-worker.md). test_worker.py runs it under the shell
 # of the CTF badge image with the real rules, rounds, settings and store, on
-# the unix port `port` of the shell fixtures. test_worker_memory.py runs it on
+# the unix port `port` of the shell fixtures. test_web.py does the same for the
+# hotspot mode (docs/ctf-web.md), with a fake `znet`. test_worker_memory.py runs it on
 # `noBuffer`, where memory runs out as on the badge. Planted defects must fail
 # both.
 {
@@ -16,6 +17,9 @@ pkgs.stdenv.mkDerivation {
   src = fs.toSource {
     root = ../..;
     fileset = fs.unions [
+      ./fake_znet.py
+      ./test_web.py
+      ./test_web_mutants.py
       ./test_worker.py
       ./test_worker_memory.py
       ./test_worker_mutants.py
@@ -24,6 +28,8 @@ pkgs.stdenv.mkDerivation {
       ../../apps/ctf/game.py
       ../../apps/ctf/rounds.py
       ../../apps/ctf/settings.py
+      ../../apps/ctf/web.py
+      ../../apps/ctf/www
       ../../apps/ctf/worker.py
       ../../experiment/ctf/zeniba_ctfstore.py
       ../../experiment/launcher/main.py
@@ -73,6 +79,12 @@ pkgs.stdenv.mkDerivation {
       --fixture tests/ctf/test_worker.py --mutants tests/ctf/test_worker_mutants.py \
       --log logs/test_worker --jobs "$NIX_BUILD_CORES" 2>&1 | tee test-log
     grep -qx "test_worker host tests: ok" test-log
+    python3 -I experiment/launcher/test/run.py --upy ${port}/bin/micropython \
+      --src "$src" --fakes "$fakes" --harness experiment/volumes/test \
+      --fixture tests/ctf/test_web.py --mutants tests/ctf/test_web_mutants.py \
+      --log logs/test_web --jobs "$NIX_BUILD_CORES" 2>&1 | tee web-log
+    grep -qx "test_web host tests: ok" web-log
+    cat web-log >> test-log
     python3 tests/ctf/worker_memory_mutants.py ${noBuffer}/bin/micropython experiment/ctf | tee memory-log
     grep -Eqx 'mutants: ([1-9][0-9]*) caught of \1' memory-log
     cat memory-log >> test-log

@@ -7,10 +7,10 @@ This page fixes what the parts of the [Model Citizens CTF](ctf.md) agree on, so 
 | Part | Where | Runs on |
 | --- | --- | --- |
 | Phone round rules | `apps/ctf/rounds.py` | Worker, core 1 |
-| Phone round page | `apps/ctf/www/` | A phone browser. The same files are the static HTTPS site and the badge's own pages. |
+| Phone round page | `apps/ctf/www/` | A phone browser. `index.html` is the static HTTPS site and `badge.html` the badge's own page. |
 | Settings schema | `apps/ctf/settings.py` | Worker |
 | Sessions, awards and ranking | `apps/ctf/game.py` | Worker |
-| Service `ctf` | `apps/ctf/worker.py` | Worker, independent, started at boot or with B in the launcher |
+| Service `ctf` | `apps/ctf/worker.py`, with the badge's network and web server in `apps/ctf/web.py` | Worker, independent, started at boot or with B in the launcher |
 | CTF Controls | `apps/ctf/main.py` | Foreground, core 0 |
 | Citizen CTF view and inbox | `apps/citizen/` | Foreground, core 0 |
 | Settings saves, scores, mailbox and unlock | `experiment/ctf/zeniba_ctfstore.py`, `experiment/ctf/zeniba_mailbox.py` | Frozen shell extensions |
@@ -130,7 +130,7 @@ When `award` raises anything but `EIO`, nothing was written: the worker calls `f
 - The season cannot be read: neither is called. The award keeps waiting and its submissions stay refused with `busy`. The worker repeats the read every 5 seconds until it succeeds or the game stops. The next start reads the season from flash.
 - `reload` raises `ValueError("season")`: something else wrote the season, which no part of this design does. The worker ends the sessions, listeners and hotspot as `stop` does, but goes to `nostore` with the reason in `why` and stays there until the wearer stops it. The store object is there, so `ready` and `stop` still work. It does not return to `off`, so one run of the worker never has two games.
 
-Over the badge's own network a session is bound to a random 128-bit token in a cookie, which a reconnecting browser sends again. The nickname alone never takes over a live session: `join` answers `taken`, and the wearer can end the old one. The IPC service uses session IDs, because the wearer's own screen is the only client.
+Over the badge's own network a session is bound to a random 128-bit token in a cookie, which a reconnecting browser sends again. The page draws the token and sets the cookie with `SameSite=Strict` before it asks to join, so a lost reply does not lose the session. The cookie is not `HttpOnly`, because the firmware's HTTP server sends no `Set-Cookie`. The nickname alone never takes over a live session: `join` answers `taken`, and the wearer can end the old one. The IPC service uses session IDs, because the wearer's own screen is the only client.
 
 ## The service `ctf`
 
@@ -164,28 +164,34 @@ The handler of an IPC service cannot see who sent a request. Requests that chang
 | `"save"` | `off` | `ok`. `store` if the file changed since it was read. The worker then loads it again and the draft is gone, as after an uncertain write. After any other error the draft is kept. |
 | `"revert"` | `off` | `dirty` |
 | `"start"` | `off` | `state`. `season` if the season's frozen rules differ, `radio` if the mode is not available, `dirty` if the draft is not saved. Admissions are open. |
-| `"key"` | `on`, hotspot only | `ssid`, `key` (at most 16 characters) and `url` for the join screen. The key is drawn at each start and kept in memory only. |
-| `"open", bool` | `on` | `open`. Admissions only, running sessions go on. |
+| `"key"` | `on`, hotspot only | `ssid`, `key` (12 characters of `a`-`z` without `l` and `o`, and `2`-`9`) and `url` for the join screen. `radio` after the network went down. The key is drawn at each start and kept in memory only. |
+| `"open", bool` | `on` | `open`. Admissions only, running sessions go on. `True` is `radio` after the network went down. |
 | `"accept", bool` | `on` | `accept`. Visitor messages, until the worker stops. |
 | `"end", sid` | `on` | `ok` |
 | `"reset", season` | `off` | `ok`. The name must be the current season's, or the reply is `args`. `dirty` if the draft is not saved, as it would be gone. |
-| `"stop"` | Any state, once the store object is there | `sessions`, `listeners` and `radio`: what was verified as ended, `why` if something was not. Then the worker exits. It does not wait for the store. |
+| `"stop"` | Any state, once the store object is there | `sessions`, `listeners` and `radio`: what was verified as ended, `why` if something was not. Then the worker exits. It does not wait for the store. A second `stop` gets the reply, and the first is `busy`. |
 
 `set`, `save`, `revert`, `start` and `reset` are `busy` while a save, a start or a reset is under way. `save` and `reset` reply after the file and the season were read again. `state` is `nostore` meanwhile, and these five verbs are still `busy` and not `state`.
 
 The network address, channel and site change over USB only. Settings never change during a game: `set` and `save` work in `off`, and a file edited over USB is read at the next boot.
 
-A foreground has one request outstanding and one timer. The worker uses one operation entry for the service, one for its timer and one for the network, of the eight an instance has.
+A foreground has one request outstanding and one timer. The worker uses one operation entry for the service, one for its timer, one for the network and one for a second timer while it writes replies, of the eight an instance has.
 
 `state` is `invalid` (settings, with the reason in `why`), `nostore`, `off`, `on` or `stopping`. The worker is in `nostore` until the store object has arrived and it has read the settings and the season, so a view sees that state for a moment at every start. It stays there in an image without the object, if four tries, one or two seconds apart, cannot read the settings (`EIO` or `ENODEV`), and after a [season with other rules](#gamepy) during a game. `why` says which. If only the season cannot be read, the state is `off` with the reason in `why`, also when a `start` finds that out: `start` reads it again and answers `store` while that fails, `reset` deletes a damaged record, and another season name can be saved. No settings file, one over 2,048 bytes (`EINVAL`) and one that `parse` refuses are `invalid`. Without the object no ticket can be checked, so every admin verb is `denied` and the wearer stops the worker in Processes. `rev` changes with every award, session and settings change, so a view knows when to ask for more. A session ID is valid for one run of the worker. A foreground therefore gets a token from `lookup("ctf")`, sends every request to that token and not to the name, and forgets its session, seeds and invitation when it hears `MISSING` or `PEER_GONE`. A new token starts from `hello`.
 
 `url` depends on the mode: `None` in offline mode, `http://192.168.4.1/` with the same fragment in hotspot mode and `site` in phone mode. In phone mode the puzzle address is `site` followed by `#`, the challenge, `.` and the seed, for example `https://game.example/#lease.1a2b3c4d`. The nickname is never part of it.
 
-The worker starts in `off` after every boot and the hotspot is down. Station Wi-Fi is not the CTF's: it follows the network saved in Settings, and starting the hotspot ends it. Only Controls turns the game on, so nothing comes back by itself after a compliance stop, a crash or a power cut. **Stop CTF** closes admissions and listeners, releases the radio, checks that the access point is down, ends the sessions, replies with what it verified and then exits. To play again, the wearer presses B on CTF Controls in the launcher, which starts the worker, then A, which opens Controls, and selects Start.
+The worker starts in `off` after every boot and the hotspot is down. Station Wi-Fi is not the CTF's: it follows the network saved in Settings, and starting the hotspot ends it. [Controls](ctf-controls.md) offers the hotspot and offline modes and not phone mode. Only Controls turns the game on, so nothing comes back by itself after a compliance stop, a crash or a power cut. **Stop CTF** closes admissions and listeners, releases the radio, checks that the access point is down, ends the sessions, replies with what it verified and then exits. To play again, the wearer presses B on CTF Controls in the launcher, which starts the worker, then A, which opens Controls, and selects Start.
 
-The worker's own cleanup is not enough, because a crash or a Processes stop gives it no chance to run. In the hotspot image the firmware takes down the listeners and the access point whenever the worker's instance ends, and on sleep, USB entry and soft reset.
+The worker's own cleanup is not enough, because a crash or a Processes stop gives it no chance to run. In the hotspot image the firmware takes down the listeners and the access point whenever the worker's instance ends, and on sleep, USB entry and soft reset. [CTF access point](ctf-radio.md) has the calls, the rules for the caller and what each end does. Three things follow from it:
 
-The badge's HTTP routes are a fixed list: the page files, join, the player requests above, the leaderboard and sending a message. None of them reaches an admin verb or reads a message.
+- The worker reads `znet.info()` for the answer that the access point is down: mode off and phase down. Down means that the radio chip has no power, and the firmware read that back. If it cannot, the badge restarts with the radio off, so a Stop may end with a restart and no reply.
+- Station Wi-Fi stays off after the hotspot, also after a Stop, until the wearer selects Reconnect in Settings or the badge wakes or restarts. While the hotspot is up, Settings refuses to change Wi-Fi.
+- Only `tufty2350-ctf` has the hotspot, and it starts only when the worker asks. The other images have no `znet` with `claim_radio()`. Controls then says that hotspot mode is not available.
+
+If the hotspot goes down during a game, the worker closes admissions and takes the server and the radio down. `state` stays `on` with the reason in `why`, and sessions can go on at the badge. Nothing starts the network again before the wearer has stopped the worker and started a new game.
+
+The badge's [HTTP routes](ctf-web.md#routes) are a fixed list: the page files, join, the player's rounds, an answer, the leaderboard and, later, sending a message. None of them reaches an admin verb or reads a message.
 
 ## Frozen services
 
@@ -269,17 +275,17 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF05 | - | `zeniba_ctfstore.py` without mail, `zeniba_ctfcontrols`, `tufty2350-ctf-badge` | Host tests cut the power at every erase and program of a save and find what the [settings table](#zeniba_ctfstore-for-the-worker-of-the-package-ctf) says, scores are old or new at every cut, a failure after the first write is `EIO`, and the image audit passes with V1 unchanged. Badge: flash pauses. |
 | CTF06 | CTF05 | `zeniba_mailbox.py`, the mail calls, the Settings page | The storage cases of the [design](ctf.md#storage-and-acceptance) pass on the host |
 | CTF07 | CTF01, CTF02, CTF04, CTF05 | `worker.py`, `app.json` | The offline and phone modes run under the real shell with two clients. A test fails if the worker looks at the public volume after `start()`, by an import or otherwise. Counting the files it reads is not enough. Badge: load time. |
-| CTF08 | CTF07 | Controls | Settings, readiness, start, admissions, ending a session, season reset, scores and Stop work from the buttons for the offline and phone modes, with confirmations |
+| CTF08 | CTF07 | Controls | Settings, readiness, start, admissions, messages, ending a session, season reset, scores, the join screen and Stop work from the buttons for the hotspot and offline modes, with confirmations. The hotspot is tested against a fake worker. |
 | CTF09 | CTF07 | Citizen's CTF view, invitation and leaderboard | The existing Citizen checks still pass, and an unavailable worker shows a message |
 | CTF10 | CTF06, CTF09 | Citizen's envelope and inbox | Hide, HOME, timeout and app switch leave no message text behind, also when HOME is pressed with a full event queue and an open note |
 | CTF11 | - | HTTP subset image, measured | Flash and SRAM figures against the reserve. No radio yet. |
 | CTF12 | CTF11 | Radio binding in `tufty2350-ctf`, firmware teardown | The open items of `znet_radio_lifecycle.h` are closed or named as gates. The access point and listeners go down on worker exit, crash, Processes stop, sleep, USB entry and soft reset. Badge: H02. |
-| CTF13 | CTF12 | Event radio profile | Rates, interval, width and power are set through the driver and read back. Badge: independent capture. |
+| CTF13 | CTF12 | Event radio profile | Rates, interval, width and power are set through the driver and read back, [as far as the radio can tell](ctf-radio.md#radio-profile). Built with CTF12. Badge: independent capture. |
 | CTF14 | CTF03, CTF06, CTF07, CTF11 | Badge-hosted pages, join, phone rounds, leaderboard, visitor form | Bounded requests on the host transport, with slow and repeated ones. Badge: phones, after CTF12 and CTF13 and their gates. |
 | CTF15 | CTF14 | Partial Delivery | A standard HTTP client solves it across an edition change |
 | CTF16 | CTF11 | Datagram API, Relay Desk | Measured socket budget. A reference client recovers the omission and real loss. |
 | CTF17 | CTF16 | Split Jurisdiction | A standard DNS client can follow the hierarchy, and every answer stays on the badge |
 | CTF18 | CTF10, CTF19 | Bench and rehearsal procedure | Numbered steps for the maintainer, with the evidence each gate needs |
-| CTF19 | CTF06, CTF08, CTF12, CTF13, CTF14, CTF20 | Frozen services in `tufty2350-ctf`, hotspot in Controls and the worker | Access point start with a confirmation, the join credential, pausing messages, and a Stop that reports each verified step or its failure. The finished image is above the flash reserve. Badge: only after the evidence of CTF12 and CTF13. |
+| CTF19 | CTF06, CTF08, CTF12, CTF13, CTF14, CTF20, CTF21 | Frozen services in `tufty2350-ctf`, hotspot in the worker | The hotspot screens of [Controls](ctf-controls.md) work with the real worker: access point start, the join credential, pausing messages, and a Stop that reports each verified step or its failure. The finished image is above the flash reserve. Badge: only after the evidence of CTF12 and CTF13. |
 | CTF20 | CTF11 | Flash reductions in `tufty2350-ctf` only | The image with HTTP is above the reserve, which stays as it is, and the distance with the radio parts is measured. Whatever is left out is shown to be unused. Changes to shared code apply through a patch or a build switch for this image, so the other images stay byte-identical. Badge: timing, if the Rust library is built for size. |
 | CTF21 | CTF20 | The stack of core 0 in `tufty2350-ctf` | The longest static chain of every native call stays below the 12 KiB with a stated margin for Python frames and interrupts. An overflow of core 0's stack faults instead of writing below it. An audit limits the frame size. Other images stay as they are. Badge: stack peak. |

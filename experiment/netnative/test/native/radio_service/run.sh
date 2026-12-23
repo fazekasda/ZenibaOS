@@ -25,8 +25,8 @@ scenarios=(
   async_stop_station_target async_stop_protected_key second_switch_keeps_target
   stop_wait_control owner_stop_keeps_wait release_keeps_wait force_stop_keeps_wait
   reset_replaces_wait
-  publish_dedupe settings_holds_entries radio_transition_refuses_settings sync_switch_releases
-  drain_wait_holds_admission
+  publish_dedupe settings_holds_entries idle_step_takes_no_admission radio_transition_refuses_settings sync_switch_releases
+  drain_wait_holds_admission rejected_answer_keeps_ticking
 )
 
 # Each mutant: a label, and a perl substitution on the adapter copy. Each must
@@ -43,7 +43,8 @@ mutant_label=(
   'settle_clears_wait_on_none'
   'report_leaves_wait_open'
   'transition_ignores_admission'
-  'step_not_admitted'
+  'idle_step_admitted'
+  'action_not_an_open_switch'
   'leave_ends_admission_early'
   'report_keeps_admission'
 )
@@ -59,7 +60,8 @@ mutant_edit=(
   's/static void carry\(znx_radio_action_t act\) \{\n/static void carry(znx_radio_action_t act) {\n    R.waiting = false;\n/'
   's/    R\.waiting = false;\n    R\.switch_open = false;/    R.switch_open = false;/'
   's/    if \(transition && !znr_adm_radio_begin\(\)\) \{/    if (transition \&\& 0 \&\& !znr_adm_radio_begin()) {/'
-  's/    if \(!R\.init \|\| enter\(true\) != ZNR_OK\) \{/    if (!R.init || enter(false) != ZNR_OK) {/'
+  's/    if \(enter\(false\) != ZNR_OK\) \{(\n        return;\n    \}\n    if \(!transition_active)/    if (enter(true) != ZNR_OK) {$1/'
+  's/        R\.waiting = true;\n        R\.switch_open = true;/        R.waiting = true;/'
   's/    if \(!transition_active\(\)\) \{\n        znr_adm_radio_end\(\);/    if (!transition_active() || 1) {\n        znr_adm_radio_end();/'
   's/    R\.switch_open = false;\n    wipe_target\(\);/    wipe_target();/'
 )

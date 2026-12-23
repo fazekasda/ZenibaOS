@@ -28,7 +28,8 @@ def _read(path):
 
 
 # Read and imported now, while the host root is still mounted.
-FILES = dict([("apps/ctf/" + n, _read(APP + n)) for n in ("app.json", "game.py", "rounds.py", "settings.py", "worker.py")])
+FILES = dict([("apps/ctf/" + n, _read(APP + n)) for n in ("app.json", "game.py", "rounds.py", "settings.py", "web.py", "worker.py")])
+VOLUME = dict([("apps/ctf/www/" + n, _read(APP + "www/" + n)) for n in os.listdir(APP + "www")])  # for test_web.py
 sys.path.insert(0, APP[:-1])
 import rounds  # noqa: E402
 import settings as schema  # noqa: E402
@@ -94,6 +95,7 @@ def document(**changes):
 
 APPS = dict(k.BASE)
 APPS.update(FILES)
+APPS.update(VOLUME)
 APPS.update({"apps/ctf/main.py": CLIENT, "apps/citizen/main.py": CLIENT, "apps/citizen/app.json": b'{"name": "Citizen"}',
              JSON: document()})
 
@@ -309,7 +311,9 @@ def scores(sh):
 
 def begin(sh):
     """Starts the game and returns the sessions of Ada and Bob."""
+    rev = hello(sh)["rev"]
     check(admin(sh, "start") == {"state": "on"}, "the game starts")
+    check(hello(sh)["rev"] > rev, "a start changes rev")
     check(scores(sh) == [True, hello(sh)["season"]] and hello(sh)["why"] == "", "ready says that the scores are fine (%r)" % (scores(sh),))
     return [ask(sh, "join", n)["sid"] for n in ("Ada", "Bob")]
 
@@ -609,6 +613,7 @@ def case_draft():
                          (["lease"], 1), ("mode", ["offline"]), ("version", 1)):
         check(admin(sh, "set", field, value) == {"err": "args"}, "set refuses %r %r" % (field, value))
     check(admin(sh, "get") == now, "and changes nothing")
+    check(hello(sh)["rev"] == rev, "a refused set does not change rev")
     check(hello(sh)["season"] == "hamburg-1" and h.read("/system/" + JSON) == document(), "the draft is only a draft")
     check(admin(sh, "start") == {"err": "dirty"}, "no start with a draft")
     check(["Changes", False, "not saved"] in admin(sh, "ready").get("rows", ()), "ready says so")
@@ -708,6 +713,7 @@ def case_save_reply():
     q = send(["admin", ticket(), "save"])
     run(sh, 500)
     check(q[3] is None and f.calls == 1, "the reply comes after the file and the season were read (%r)" % (q,))
+    check(scores(sh) == [False, "reading the scores"], "until then ready does not show the old scores (%r)" % (scores(sh),))
     check(wait(sh, q) == (ipc.OK, {"ok": True}) and f.calls == 2 and state(sh) == ("off", ""), "then it does (%r)" % (q,))
     done()
 
@@ -793,6 +799,14 @@ def case_damaged():
           "a start that finds other rules says that instead (%r)" % (scores(sh),))
     cs().reset_season("hamburg-1")
     begin(sh)
+    done()
+
+    h.case("a season that gets other rules after the boot")
+    sh = boot()
+    check(scores(sh) == [True, "hamburg-1"], "it was fine")
+    cs().award("hamburg-1", [["lease", 99]], "Eve", 0)
+    check(admin(sh, "start") == {"err": "season"} and scores(sh) == [False, "other scoring rules"],
+          "a start that finds other rules also says so in ready (%r)" % (scores(sh),))
     done()
 
 
@@ -1381,14 +1395,20 @@ def case_random():
     done()
 
 
-only = sys.argv[4:]
-for name in sorted([n for n in globals() if n.startswith("case_")], key=lambda n: (n != "case_game", n)):
-    if not only or name[5:] in only:
-        try:
-            globals()[name]()
-        except Exception as e:  # noqa: BLE001 - an answer without the key, say
-            sys.print_exception(e)
-            check(False, "%s was cut short: %r" % (name, e))
-            del looks[:]
-            h.down()
-h.finish("test_worker")
+def play(cases, name):
+    """Runs the functions called case_, the game first."""
+    only = sys.argv[4:]
+    for case in sorted([n for n in cases if n.startswith("case_")], key=lambda n: (n != "case_game", n)):
+        if not only or case[5:] in only:
+            try:
+                cases[case]()
+            except Exception as e:  # noqa: BLE001 - an answer without the key, say
+                sys.print_exception(e)
+                check(False, "%s was cut short: %r" % (case, e))
+                del looks[:]
+                h.down()
+    h.finish(name)
+
+
+if __name__ == "__main__":  # test_web.py uses the helpers
+    play(globals(), "test_worker")

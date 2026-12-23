@@ -218,6 +218,8 @@
               ffmpeg
               v4l-utils
               glib
+              iw
+              tcpdump
             ];
           };
         }
@@ -256,7 +258,7 @@
         # N45 image above and the V1 candidate are unchanged.
         tufty2350-netnative-full = project.${system}.netnative.fullImage;
         # Task CTF11. The native image with the HTTP server and its lwIP
-        # transport only. Experimental; no radio binding and never the default.
+        # transport and the access point. Experimental and never the default.
         tufty2350-ctf = project.${system}.netnative.ctfImage;
         # TEST ONLY. The native image with a network shutdown that never
         # returns, for the bench run of the watchdog cover. Nothing depends
@@ -332,6 +334,8 @@
           netconfig-tests = netconfig.hostTests;
           tufty2350-s06-netconfig = netconfig.check;
           launcher-host-tests = launcher.hostTests;
+          # Task GH01. The launcher icons: format, converter, art and loader.
+          launcher-icon-tests = launcher.iconTests;
           tufty2350-u01-launcher = launcher.check;
           procman-host-tests = procman.hostTests;
           tufty2350-u02-procman = procman.check;
@@ -355,6 +359,12 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # Task CTF09. The citizen app's CTF view with the CTF's real worker,
+          # with planted defects.
+          citizen-ctf-tests = import ./tests/citizen/ctf.nix {
+            inherit pkgs;
+            inherit (launcher) port;
+          };
           # Task CTF01. The CTF's phone rounds on both Pythons, with planted
           # defects.
           ctf-rounds-tests = import ./tests/ctf/rounds.nix {
@@ -373,12 +383,21 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # Task CTF03. The CTF's phone page in a real browser, with planted
+          # defects.
+          ctf-page-tests = import ./tests/ctf/page.nix { inherit pkgs; };
           # Task CTF07. The CTF's worker under the shell with its real modules,
           # and without memory, with planted defects.
           ctf-worker-tests = import ./tests/ctf/worker.nix {
             inherit pkgs;
             inherit (launcher) port;
             inherit (ctf) noBuffer;
+          };
+          # Task CTF08. CTF Controls by button presses, with the real worker and
+          # with a fake one for the hotspot, with planted defects.
+          ctf-controls-tests = import ./tests/ctf/controls.nix {
+            inherit pkgs;
+            inherit (launcher) port;
           };
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
@@ -530,6 +549,7 @@
           # Task CTF11. The CTF image's network service, HTTP server and lwIP
           # transport with real TCP clients on the unix port, and mutants.
           netnative-http-transport-tests = netnative.httpTransportTests;
+          netnative-ctf-radio-tests = netnative.ctfRadioTests;
           # Task N46. The native path compared with the V1 legacy and system
           # traces, Settings mutants, time beside a transfer, two transfers
           # and TLS fail-closed cases; undocumented differences fail.
@@ -760,9 +780,12 @@
               }
               ''
                 status=0
-                cp -r ${./tools/hwbench} hwbench
-                chmod -R u+w hwbench
-                python3 -m unittest discover -s hwbench -v > test-log 2>&1 || status=$?
+                # The CTF run's tests use the game's own rounds and screens.
+                mkdir tools apps
+                cp -r ${./tools/hwbench} tools/hwbench
+                cp -r ${./apps/ctf} apps/ctf
+                chmod -R u+w tools apps
+                python3 -m unittest discover -s tools/hwbench -v > test-log 2>&1 || status=$?
                 cat test-log
                 [ "$status" -eq 0 ]
                 mkdir "$out"

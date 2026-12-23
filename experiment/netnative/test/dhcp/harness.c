@@ -532,6 +532,86 @@ static void case_saturation(void) {
     pass();
 }
 
+/* The clients that the owner says are connected. */
+static void reuse(int n, const int *clients) {
+    uint8_t macs[8 * 6];
+    for (int i = 0; i < n; ++i) {
+        mac_of(macs + 6 * i, clients[i]);
+    }
+    dhcp_server_reuse(&server, macs, (size_t)n);
+}
+
+static void case_lease_of_a_gone_client(void) {
+    reset("lease of a gone client");
+    start();
+    for (int c = 0; c < DHCPS_MAX_IP; ++c) {
+        CHECK(!dhcp_server_waiting(&server));
+        CHECK(bind(10 + c) == POOL_IP(c));
+        now_ms += 1000;
+    }
+    /* 10 renews, so 11 has the oldest lease. */
+    CHECK(renew(10, POOL_IP(0)).type == MSG_ACK);
+    discover(30);
+    CHECK(replies == 0 && dhcp_server_waiting(&server));
+    /* No list, or one without the client that waits: nothing changes hands. */
+    reuse(0, NULL);
+    CHECK(!dhcp_server_waiting(&server));
+    discover(30);
+    CHECK(replies == 0 && dhcp_server_waiting(&server));
+    reuse(2, (const int[]){12, 13});
+    discover(30);
+    CHECK(replies == 0);
+    /* 11 is connected, so 12 has the oldest lease of those that are gone. */
+    reuse(3, (const int[]){11, 30, 13});
+    reply_t r = discover(30);
+    CHECK(r.type == MSG_OFFER && r.yiaddr == POOL_IP(2));
+    r = request(30, POOL_IP(2), true);
+    CHECK(r.type == MSG_ACK && !dhcp_server_waiting(&server));
+    /* The old owner comes back: a NAK, and another address once it is its turn. */
+    r = request(12, POOL_IP(2), false);
+    CHECK(r.type == MSG_NAK);
+    discover(12);
+    CHECK(replies == 0);
+    reuse(4, (const int[]){11, 30, 13, 12});
+    r = discover(12);
+    CHECK(r.type == MSG_OFFER && r.yiaddr == POOL_IP(4));
+    /* What was taken is held for as long as an offer. */
+    discover(31);
+    CHECK(replies == 0);
+    now_ms += DHCPS_OFFER_MS + 1;
+    /* One became free in the meantime, so no lease is taken. */
+    reuse(1, (const int[]){31});
+    r = discover(31);
+    CHECK(r.type == MSG_OFFER && r.yiaddr == POOL_IP(4));
+    CHECK(renew(15, POOL_IP(5)).type == MSG_ACK);
+    /* Every lease belongs to a client that is connected. */
+    dhcp_server_deinit(&server);
+    CHECK(!dhcp_server_waiting(&server));
+    start();
+    for (int c = 0; c < DHCPS_MAX_IP; ++c) {
+        CHECK(bind(10 + c) == POOL_IP(c));
+    }
+    discover(30);
+    uint8_t macs[(DHCPS_MAX_IP + 1) * 6];
+    for (int c = 0; c < DHCPS_MAX_IP; ++c) {
+        mac_of(macs + 6 * c, 10 + c);
+    }
+    mac_of(macs + 6 * DHCPS_MAX_IP, 30);
+    dhcp_server_reuse(&server, macs, DHCPS_MAX_IP + 1);
+    discover(30);
+    CHECK(replies == 0);
+    for (int c = 0; c < DHCPS_MAX_IP; ++c) {
+        CHECK(renew(10 + c, POOL_IP(c)).type == MSG_ACK);
+    }
+    /* The end wipes the client that waits, and a server that is down takes nothing. */
+    dhcp_server_deinit(&server);
+    uint8_t mac[6];
+    mac_of(mac, 30);
+    CHECK(memmem(&server, sizeof(server), mac, 6) == NULL);
+    reuse(1, (const int[]){30});
+    pass();
+}
+
 static void case_redaction(void) {
     reset("identifier redaction");
     start();
@@ -924,6 +1004,7 @@ int main(void) {
     case_option_selection();
     case_lease_reuse();
     case_saturation();
+    case_lease_of_a_gone_client();
     case_redaction();
     case_deinit();
     case_malformed();

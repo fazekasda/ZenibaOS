@@ -47,7 +47,7 @@ FIRMWARE_END = 0x10200000
 PUBLIC_START, PRIVATE_END = 0x10300000, 0x10FFE000
 FROZEN = ("_boot_fat.py", "main.py", "zeniba_volumes.py", "zeniba_settings.py", "zeniba_recovery.py",
           "zeniba_storage.py", "zeniba_net.py", "zeniba_disk.py", "zeniba_packages.py", "zeniba_wifi.py",
-          "zeniba_shell.py", "zeniba_ui.py")
+          "zeniba_shell.py", "zeniba_ui.py", "zeniba_icons.py")
 FORBIDDEN = (b"lab-net", b"synthetic-key-1", b'{"v": 1, "selected"')
 
 
@@ -174,7 +174,7 @@ def main():
     image = bytearray(FIRMWARE_END - FLASH_START)
     for ad, payload in blocks.items():
         image[ad - FLASH_START:ad - FLASH_START + len(payload)] = payload
-    for name in ("zeniba_shell.py", "zeniba_ui.py", "zeniba_recovery.py", "zeniba_disk.py", "main.py", "_boot_fat.py"):
+    for name in ("zeniba_shell.py", "zeniba_ui.py", "zeniba_icons.py", "zeniba_recovery.py", "zeniba_disk.py", "main.py", "_boot_fat.py"):
         at = bytes(image).find(name.encode() + b"\0")
         expect(at >= 0, "%s is in the flashed firmware partition" % name)
 

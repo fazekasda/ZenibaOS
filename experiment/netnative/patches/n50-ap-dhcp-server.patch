@@ -86,7 +86,8 @@
 -    if (len > 0xffff) {
 -        len = 0xffff;
 -    }
--
++static const uint8_t magic_cookie[4] = {99, 130, 83, 99};
+
 -    struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, len, PBUF_RAM);
 -    if (p == NULL) {
 -        return -MP_ENOMEM;
@@ -108,8 +109,7 @@
 -    if (err != ERR_OK) {
 -        return err;
 -    }
-+static const uint8_t magic_cookie[4] = {99, 130, 83, 99};
-
+-
 -    return len;
 -}
 -
@@ -220,7 +220,7 @@
  static void dhcp_server_process(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_addr_t *src_addr, u16_t src_port) {
      dhcp_server_t *d = arg;
      (void)upcb;
-@@ -192,120 +248,214 @@
+@@ -192,120 +248,254 @@
      // This is around 548 bytes
      dhcp_msg_t dhcp_msg;
 
@@ -301,18 +301,21 @@
 +        case DHCPDISCOVER: {
 +            yi = pick(d, dhcp_msg.chaddr);
              if (yi == DHCPS_MAX_IP) {
-                 // No more IP addresses left
+-                // No more IP addresses left
 -                goto ignore_request;
++                // No more IP addresses left. dhcp_server_reuse() may find one
++                // before the client asks again.
++                memcpy(d->waiting, dhcp_msg.chaddr, MAC_LEN);
 +                return;
-             }
--            dhcp_msg.yiaddr[3] = DHCPS_BASE_IP + yi;
--            opt_write_u8(&opt, DHCP_OPT_MSG_TYPE, DHCPOFFER);
++            }
 +            dhcp_server_lease_t *l = &d->lease[yi];
 +            if (l->state != DHCPS_LEASE_BOUND) {
 +                memcpy(l->mac, dhcp_msg.chaddr, MAC_LEN);
 +                l->state = DHCPS_LEASE_OFFERED;
 +                l->expiry = now + DHCPS_OFFER_MS;
-+            }
+             }
+-            dhcp_msg.yiaddr[3] = DHCPS_BASE_IP + yi;
+-            opt_write_u8(&opt, DHCP_OPT_MSG_TYPE, DHCPOFFER);
 +            reply_type = DHCPOFFER;
              break;
          }
@@ -394,8 +397,8 @@
 -            goto ignore_request;
 +            // DECLINE, INFORM and anything else.
 +            return;
-     }
-
++    }
++
 +    // The reply keeps xid, flags, giaddr and chaddr and clears the rest.
 +    dhcp_msg.op = BOOTREPLY;
 +    dhcp_msg.hops = 0;
@@ -408,8 +411,8 @@
 +    memset(dhcp_msg.file, 0, sizeof(dhcp_msg.file));
 +    if (yi < DHCPS_MAX_IP) {
 +        put_be32(dhcp_msg.yiaddr, pool_base(d) + yi);
-+    }
-+
+     }
+
 +    uint8_t *opt = dhcp_msg.options + 4;
 +    opt_write_u8(&opt, DHCP_OPT_MSG_TYPE, reply_type);
      opt_write_n(&opt, DHCP_OPT_SERVER_ID, 4, &ip_2_ip4(&d->ip)->addr);
@@ -448,6 +451,7 @@
      memset(d->lease, 0, sizeof(d->lease));
 -    d->send_router = true;
 -    if (dhcp_socket_new_dgram(&d->udp, d, dhcp_server_process) != 0) {
++    memset(d->waiting, 0, sizeof(d->waiting));
 +    d->udp = NULL;
 +    d->send_router = false;
 +    d->send_dns = false;
@@ -462,9 +466,8 @@
 +    if (mask == 0 || (last & mask) != (sip & mask)
 +        || (sip - base) < DHCPS_MAX_IP) {
 +        d->status = -MP_EINVAL;
-         return;
-     }
--    dhcp_socket_bind(&d->udp, 0, PORT_DHCP_SERVER);
++        return;
++    }
 +
 +    // The interface that has the server address: the AP netif.
 +    struct netif *netif = NULL;
@@ -488,8 +491,9 @@
 +    if (udp_bind(udp, IP4_ADDR_ANY, PORT_DHCP_SERVER) != ERR_OK) {
 +        udp_remove(udp);
 +        d->status = -MP_EADDRINUSE;
-+        return;
-+    }
+         return;
+     }
+-    dhcp_socket_bind(&d->udp, 0, PORT_DHCP_SERVER);
 +    udp_bind_netif(udp, netif);
 +    udp_recv(udp, dhcp_server_process, d);
 +    d->udp = udp;
@@ -503,6 +507,7 @@
 +        d->udp = NULL;
 +    }
 +    memset(d->lease, 0, sizeof(d->lease));
++    memset(d->waiting, 0, sizeof(d->waiting));
 +    d->send_router = false;
 +    d->send_dns = false;
 +    d->status = -MP_ENODEV;
@@ -510,12 +515,48 @@
 +
 +int dhcp_server_status(const dhcp_server_t *d) {
 +    return d->udp != NULL ? 0 : d->status != 0 ? d->status : -MP_ENODEV;
++}
++
++bool dhcp_server_waiting(const dhcp_server_t *d) {
++    return d->udp != NULL && !mac_is_zero(d->waiting);
++}
++
++static bool listed(const uint8_t *mac, const uint8_t *macs, size_t n) {
++    for (size_t i = 0; i < n; ++i) {
++        if (memcmp(macs + i * MAC_LEN, mac, MAC_LEN) == 0) {
++            return true;
++        }
++    }
++    return false;
++}
++
++void dhcp_server_reuse(dhcp_server_t *d, const uint8_t *macs, size_t n) {
++    uint8_t mac[MAC_LEN];
++    memcpy(mac, d->waiting, MAC_LEN);
++    memset(d->waiting, 0, MAC_LEN);
++    if (d->udp == NULL || mac_is_zero(mac) || !listed(mac, macs, n)) {
++        return;
++    }
++    // A lease that ran out or was released since has the lowest expiry.
++    dhcp_server_lease_t *oldest = NULL;
++    for (int i = 0; i < DHCPS_MAX_IP; ++i) {
++        dhcp_server_lease_t *l = &d->lease[i];
++        if (!listed(l->mac, macs, n) && (oldest == NULL || l->expiry < oldest->expiry)) {
++            oldest = l;
++        }
++    }
++    if (oldest != NULL) {
++        // As after an offer: the client's next DISCOVER finds its own address.
++        memcpy(oldest->mac, mac, MAC_LEN);
++        oldest->state = DHCPS_LEASE_OFFERED;
++        oldest->expiry = DHCPS_TICKS_MS64() + DHCPS_OFFER_MS;
++    }
  }
 
  #endif // MICROPY_PY_LWIP
 --- a/shared/netutils/dhcpserver.h
 +++ b/shared/netutils/dhcpserver.h
-@@ -26,14 +26,52 @@
+@@ -26,14 +26,55 @@
  #ifndef MICROPY_INCLUDED_LIB_NETUTILS_DHCPSERVER_H
  #define MICROPY_INCLUDED_LIB_NETUTILS_DHCPSERVER_H
 
@@ -549,8 +590,11 @@
 +//   DHCPS_TICKS_MS64(), the pico-sdk boot timer by default. It does not wrap,
 +//   so a server idle for any time frees every expired lease on the next
 +//   request. A port without pico-sdk defines DHCPS_TICKS_MS64.
-+// - Nothing is printed. Client hardware addresses stay in the lease table
-+//   only, and deinit wipes the table.
++// - When every address is leased, a new client gets no answer, and the server
++//   notes who asked. The owner can then give it the address of a client that
++//   is gone (dhcp_server_reuse), since most clients leave without a RELEASE.
++// - Nothing is printed. Client hardware addresses stay in the server's state
++//   only, and deinit wipes it.
 +
  #define DHCPS_BASE_IP (16)
  #define DHCPS_MAX_IP (8)
@@ -569,11 +613,12 @@
  } dhcp_server_lease_t;
 
  typedef struct _dhcp_server_t {
-@@ -41,10 +79,13 @@
+@@ -41,10 +82,24 @@
      ip_addr_t nm;
      dhcp_server_lease_t lease[DHCPS_MAX_IP];
      struct udp_pcb *udp;
 -    bool send_router; // advertise server IP as default gateway
++    uint8_t waiting[6]; // the client that last found no free address, or zero
 +    int status; // 0 when serving, else a negative MP_E* value
 +    bool send_router; // advertise server IP as default gateway; default off
 +    bool send_dns; // advertise server IP as DNS server; default off
@@ -582,5 +627,15 @@
  void dhcp_server_init(dhcp_server_t *d, ip_addr_t *ip, ip_addr_t *nm);
  void dhcp_server_deinit(dhcp_server_t *d);
 +int dhcp_server_status(const dhcp_server_t *d);
++
++// True after a DISCOVER that found every address leased, until the next
++// dhcp_server_reuse(). Call both under the lwIP core lock.
++bool dhcp_server_waiting(const dhcp_server_t *d);
++
++// macs holds the hardware addresses of the n clients that are connected now, 6
++// bytes each. The client that waits gets the address of the oldest lease whose
++// client is not among them, and is answered when it asks again. Nothing changes
++// if it is not among them itself, so an empty list takes no lease.
++void dhcp_server_reuse(dhcp_server_t *d, const uint8_t *macs, size_t n);
 
  #endif // MICROPY_INCLUDED_LIB_NETUTILS_DHCPSERVER_H

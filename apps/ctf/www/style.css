@@ -1,0 +1,172 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* The colors are those of the badge app, darker or lighter where text needs
+   contrast. Nothing moves and nothing depends on a pointer that hovers. */
+:root {
+  --back: #ffffff;
+  --panel: #edf4e6;
+  --text: #0b1a09;
+  --soft: #3a4a37;
+  --line: #5d7058;
+  --main: #1f5a12;
+  --on-main: #ffffff;
+  --mark: #ffd98a;
+  --on-mark: #0b1a09;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --back: #031202;
+    --panel: #10240e;
+    --text: #dfeed5;
+    --soft: #b4c8ab;
+    --line: #7f977a;
+    --main: #8fd163;
+    --on-main: #031202;
+    --mark: #fab93e;
+    --on-mark: #031202;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body {
+  margin: 0 auto;
+  max-width: 40rem;
+  padding: 0 1rem 1.5rem;
+  background: var(--back);
+  color: var(--text);
+  font: 1.0625rem/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  overflow-wrap: break-word;
+}
+header { border-bottom: 3px solid var(--main); }
+header p { margin: .6rem 0 .4rem; font-weight: 700; color: var(--main); }
+footer { margin-top: 2rem; border-top: 1px solid var(--line); font-size: .9375rem; }
+h1 { margin: 1rem 0 .25rem; font-size: 1.625rem; line-height: 1.2; }
+h2 { margin: 1.5rem 0 .25rem; font-size: 1.25rem; line-height: 1.25; }
+p { margin: .6rem 0; }
+.small { margin-top: 0; color: var(--soft); font-size: .9375rem; }
+.data, .clock, .bits { font-family: ui-monospace, Menlo, "Roboto Mono", "Droid Sans Mono", monospace; }
+/* Stays in one piece if the line below has room for it. */
+.data { display: inline-block; }
+.rest { pointer-events: none; }
+ul { margin: .6rem 0; padding-left: 1.25rem; }
+
+button, .link {
+  display: block;
+  width: 100%;
+  min-height: 3rem;
+  margin: .75rem 0;
+  padding: .6rem .75rem;
+  border: 2px solid var(--main);
+  border-radius: .5rem;
+  background: var(--main);
+  color: var(--on-main);
+  font: inherit;
+  font-weight: 700;
+  line-height: 1.3;
+  text-align: center;
+  touch-action: manipulation;
+}
+button.plain, .link { background: var(--back); color: var(--main); }
+button.plain:disabled { border: 2px dashed var(--line); color: var(--soft); font-weight: 400; }
+.link { text-decoration: none; }
+/* These rows wrap when their text no longer fits. */
+.pair, .parcels, .code { display: flex; flex-wrap: wrap; justify-content: space-between; }
+.pair button { flex: 0 1 calc(50% - .25rem); margin: 0 0 .5rem; }
+:focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
+h1:focus, h2:focus { outline: none; }
+
+fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+legend { padding: 0; font-weight: 700; }
+input[type="radio"] { flex: none; width: 1.25rem; height: 1.25rem; margin: 0 .25rem 0 0; accent-color: var(--main); }
+.choice {
+  display: flex;
+  align-items: center;
+  min-height: 2.75rem;
+  margin: .35rem 0;
+  padding: .3rem .6rem;
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  background: var(--back);
+}
+input + span { padding: .1rem .35rem; border-radius: .3rem; }
+input:disabled + span { color: var(--soft); }
+.events input:checked + span, input + span.chosen { background: var(--mark); color: var(--on-mark); }
+
+/* Lease */
+.cards { display: grid; grid-template-columns: minmax(0, 1fr); grid-gap: .5rem; margin: .75rem 0; }
+button.card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0;
+  border-color: var(--line);
+  background: var(--panel);
+  color: var(--text);
+  font-weight: 400;
+  text-align: left;
+}
+.card b, .card .data { display: block; }
+.card:disabled { border-style: dashed; color: var(--soft); }
+.card .data { font-size: .9375rem; }
+.card .place { flex: none; padding: .2rem .35rem; border-radius: .3rem; font-weight: 700; }
+.card[aria-pressed="true"] { border: 2px solid var(--main); box-shadow: inset 0 0 0 2px var(--main); color: var(--text); }
+.card[aria-pressed="true"] .place { background: var(--mark); color: var(--on-mark); }
+
+/* Cache */
+.timeline { margin: 1rem 0; padding: .75rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--panel); }
+.timeline p { margin: 0 0 .5rem; }
+.timeline label { display: block; }
+.timeline .small { margin: .1rem 0 0; }
+.clock { display: block; font-size: 2rem; font-weight: 700; line-height: 1.1; }
+/* The thumb is 28px wide, so its middle stays 14px away from both ends. */
+.lanes { position: relative; height: 42px; margin: 0 14px; }
+.lanes i { position: absolute; }
+.lanes .part { top: 0; height: 16px; border: 1px solid var(--text); background: var(--back); }
+.lanes .part:nth-child(2) { background: var(--line); }
+.lanes .part:nth-child(3) { background: var(--text); }
+.lanes .stop { top: 19px; width: 5px; height: 15px; margin-left: -2px; background: var(--main); }
+.lanes .hand { top: -3px; width: 2px; height: 41px; margin-left: -1px; background: var(--mark); box-shadow: 0 0 0 1px var(--text); }
+input[type="range"] { -webkit-appearance: none; appearance: none; display: block; width: 100%; height: 44px; margin: 0 0 .5rem; background: transparent; }
+input[type="range"]::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: var(--line); }
+input[type="range"]::-moz-range-track { height: 6px; border-radius: 3px; background: var(--line); }
+input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 28px; height: 28px; margin-top: -11px; border: 3px solid var(--back); border-radius: 50%; background: var(--main); box-shadow: 0 0 0 1px var(--text); }
+input[type="range"]::-moz-range-thumb { box-sizing: border-box; width: 28px; height: 28px; border: 3px solid var(--back); border-radius: 50%; background: var(--main); box-shadow: 0 0 0 1px var(--text); }
+.events { margin: 0; padding: 0; list-style: none; }
+.events li { padding: .5rem 0 .5rem .75rem; border-left: 5px solid var(--line); }
+.events li.past { border-left-color: var(--mark); background: var(--panel); }
+.events p { margin: 0; }
+.events .choice { margin-right: .5rem; }
+
+/* Route */
+.parcels { margin: .5rem 0; }
+.parcels .choice { flex: 0 1 calc(33.33% - .35rem); flex-direction: column; justify-content: center; margin: 0 0 .5rem; padding: .4rem .2rem; text-align: center; }
+.parcels input[type="radio"] { margin: 0 0 .2rem; }
+.parcels small { font-size: .875rem; color: var(--soft); }
+.route { display: block; padding: .5rem; }
+.route .name { display: flex; align-items: center; min-height: 2rem; font-weight: 700; }
+.route .data { display: block; }
+/* 32 bits of .6em and 3 gaps of .5em fill the width that is there. With a
+   large text setting the bits grow too, and the four parts wrap. */
+.bits { display: flex; flex-wrap: wrap; margin-top: .3rem; font-size: calc((100vw - 3.4rem) / 21.3); font-size: max(calc((100vw - 3.4rem) / 21.3), .76rem); line-height: 1.35; }
+.bits > span { margin: 0 .5em .2em 0; }
+.bits > span:last-child { margin-right: 0; }
+.bits span span { display: block; color: var(--soft); }
+.bits b { padding: .1em 0; background: var(--mark); color: var(--on-mark); font-weight: 400; }
+@media (min-width: 40rem) { .bits { font-size: 1.1rem; } }
+
+/* The badge's own copy */
+input[type="text"] { display: block; width: 100%; min-height: 3rem; margin: .35rem 0; padding: .6rem .75rem; border: 2px solid var(--line); border-radius: .5rem; background: var(--back); color: var(--text); font: inherit; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: .3rem .35rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+h2, th, td { word-break: break-word; }
+
+/* Hint and result */
+details { margin: 1rem 0; border: 1px solid var(--line); border-radius: .5rem; }
+summary { min-height: 2.75rem; padding: .6rem .75rem; font-weight: 700; color: var(--main); }
+details p { margin: 0; padding: 0 .75rem .75rem; }
+[role="status"] { margin: 0; font-weight: 700; }
+[role="status"]:not(:empty) { margin: .75rem 0; padding: .6rem .75rem; border: 2px solid var(--text); border-radius: .5rem; }
+.code { justify-content: flex-start; margin: .75rem 0 .5rem; padding: 0; list-style: none; }
+.code li { flex: 0 1 16.66%; padding: .3rem 0; border: 2px solid transparent; border-radius: .4rem; background: var(--mark) padding-box; color: var(--on-mark); font-size: .75rem; font-weight: 700; text-align: center; }
+.code b { display: block; font-size: 2.25rem; line-height: 1.1; }

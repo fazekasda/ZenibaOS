@@ -36,6 +36,11 @@ Every module is a flat file in this directory. Tests are `test_<module>.py` next
 | `packages/probe/` | A foreground app that shows the minutely worker's latest result, installed on the badge for the bench |
 | `packages/ipcsrv/` | A worker serving "weather" over IPC, answering parked requests every 2 s, for the S01 bench |
 | `packages/ipcfg/` | A foreground keeping 4 "weather" requests outstanding and printing every ending, for the S01 bench |
+| `ctfbench.py` | The CTF hotspot run, its own command line ([docs/ctf-bench.md](../../docs/ctf-bench.md)) |
+| `ctfair.py` | Pure parsers for `iw` scans and radiotap captures, and the judgement of the radio profile and of the end of the access point |
+| `ctflaptop.py` | The laptop's Wi-Fi: scans, the monitor adapter, joining, and restoring the state from before the run |
+| `ctfplay.py` | The game over HTTP and the refusals, with the routes and limits in one place |
+| `ctfbadge.py` | The badge's console kept in memory, the buttons, and the verified backup of both volumes |
 | `hwbench.py` | The command line |
 
 ## Interfaces

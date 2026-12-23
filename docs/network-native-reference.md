@@ -15,7 +15,7 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
   open. Every "works" statement below is host evidence, unless a row says the
   image audit or the binary inspection proved it.
 - The default firmware is still V1. `nix build` and `nix build .#tufty2350-v1-candidate`
-  build the V1 candidate, UF2 sha256 `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
+  build the V1 candidate, UF2 sha256 `254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8`.
 - The native image is not promoted. Promotion is a later row (N83) and a
   maintainer decision.
 
@@ -23,12 +23,12 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
 
 | Image | Build | UF2 sha256 | Status |
 | --- | --- | --- | --- |
-| V1 candidate (rollback) | `nix build .#tufty2350-v1-candidate` | `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb` | Default V1 image. Keeps 415,776 bytes free. |
-| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `7ad1a19f4cf1bb0eefe76ef7009666e03038975aa31506000c3cf24ed74c162f` | Experimental native service image (N45). Hardware gate H01 open. Keeps 336,932 bytes free, 9,252 above the 320 KiB reserve. |
-| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `a1b51930205b12a11f7af2f9a3ce8ecfd90624dab989775e850208d4abdefa21` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 185,092 bytes free, 142,588 bytes short of the reserve. |
+| V1 candidate (rollback) | `nix build .#tufty2350-v1-candidate` | `254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8` | Default V1 image. Keeps 410,620 bytes free. |
+| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `01342648d05eebb5c5a3d13b66df937b9c2f218e7e7aeb18fdd5bf83a77edece` | Experimental native service image (N45). Hardware gate H01 open. Keeps 331,768 bytes free, 4,088 above the 320 KiB reserve. |
+| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `12efcc3cda7f0c4c6a2ec33870562aa43d923877e30bae4c80f2318aa2efb1c9` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 179,944 bytes free, 147,736 bytes short of the reserve. |
 
 The digests above and the memory figures below were rebuilt and measured
-with the network shutdown watchdog cover (22 December 2026).
+with the launcher icons of GH01 (23 December 2026).
 
 The netnative candidate image does not contain the HTTP server, WebSocket, mDNS, portal or
 walk-up features. Only the full-feature image links them, and it is not
@@ -247,9 +247,9 @@ map and the layout tool. They are static. They are not runtime measurements.
 
 | Figure | Candidate | Full | V1 candidate |
 | --- | --- | --- | --- |
-| Firmware partition use (of 2,097,152) | 1,760,220 | 1,912,060 | 1,681,376 |
-| Firmware free | 336,932 | 185,092 | 415,776 |
-| Free against the 320 KiB native reserve (327,680) | +9,252 | -142,588 | n/a (V1 floor 384 KiB) |
+| Firmware partition use (of 2,097,152) | 1,765,384 | 1,917,208 | 1,686,532 |
+| Firmware free | 331,768 | 179,944 | 410,620 |
+| Free against the 320 KiB native reserve (327,680) | +4,088 | -147,736 | n/a (V1 floor 384 KiB) |
 | Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 290,752 | 419,756 | 232,744 |
 | SRAM GC heap (linker symbols) | 221,244 | 92,240 | 279,252 |
 | lwIP static total (pools, heap) | 27,595 | not in the full report (pool and heap checks pass) | 27,595 |
@@ -257,15 +257,15 @@ map and the layout tool. They are static. They are not runtime measurements.
 | WebSocket static SRAM | not linked | 35,370 | not linked |
 | HTTP server static SRAM | not linked | 45,368 | not linked |
 | Discovery static SRAM (publish, browse, binding) | not linked | 46,324 | not linked |
-| Frozen Python modules | 73 | 73 | 82 |
+| Frozen Python modules | 74 | 74 | 83 |
 | TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 92,240) | 40,960 |
 
-Full against the candidate: firmware use +151,840, static SRAM +129,004, GC heap
+Full against the candidate: firmware use +151,824, static SRAM +129,004, GC heap
 -129,004, frozen modules unchanged.
 
 The full image's pins in `experiment/netnative/audit.py` are `FULL_PINS`:
-`firmware_use` 1912060, `free` 185092, `static_sram` 419756, `gc_heap` 92240,
-`ws_static` 35370, `http_static` 45368 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 142,588 bytes, and the audit pins
+`firmware_use` 1917208, `free` 179944, `static_sram` 419756, `gc_heap` 92240,
+`ws_static` 35370, `http_static` 45368 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 147,736 bytes, and the audit pins
 that verdict as `below` (`FULL_RESERVE_VERDICT`). On this change,
 `nix build .#checks.x86_64-linux.tufty2350-netnative-full` reran the N81 audit, and every pinned value above matched its measurement.
 
@@ -312,7 +312,7 @@ rollback paragraph).
    sha256sum "$(nix build --no-link --print-out-paths .#tufty2350-v1-candidate)/zenibaos-v1-candidate.uf2"
    ```
 
-   The digest must be `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
+   The digest must be `254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8`.
    Check the UF2 address ranges before you flash. `docs/board-services.md` (section 3, step 2) states the rule for its board-test image: "The audit fails unless the file holds exactly one RP2350 ARM Secure range starting at `0x10000000` and ending at or below the ROMFS partition at `0x10200000`, plus the 256-byte RP2350-E10 block at `0x10ffff00` that the stock image also carries." The E10 block is the one exception. It lies outside that window and is expected. Its end is read as `binary end` from `nix develop -c picotool info -a` on the file. That rule is for the board-test image, not this one. The netnative audit runs `layout.py` on the V1 and netnative UF2s against the V1 table, and this page does not restate that rule. The address-range check of the rebuilt V1 UF2 was not run. The build and the digest check ran for this change. The flash did not.
 2. Keep the user files. The native image uses the V1 partition table and the
    V1 volume offsets (the layout check), and it writes the saved network
