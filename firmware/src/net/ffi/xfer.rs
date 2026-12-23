@@ -740,17 +740,17 @@ pub unsafe extern "C" fn znx_xfer_header(
 #[unsafe(no_mangle)]
 pub extern "C" fn znx_xfer_owner_stopped(slot: u32, generation: u32) {
     with(|s| {
-        let mut mine = [false; MAX_TRANSFERS];
+        // By ID: `end_all` calls the closure for the held slots only, so a
+        // count of the calls is not a slot number.
+        let mut mine = [None; MAX_TRANSFERS];
         for (i, m) in s.meta.iter().enumerate() {
-            mine[i] =
-                matches!(m, Some(m) if u32::from(m.slot) == slot && m.generation == generation);
+            if matches!(m, Some(m) if u32::from(m.slot) == slot && m.generation == generation) {
+                mine[i] = s.slots[i].as_ref().map(Transfer::id);
+            }
         }
         let before = snapshot(s);
-        let mut index = 0;
-        end_all(&mut s.slots, &mut CNet, EndCode::Stopped, |_| {
-            let hit = mine[index];
-            index += 1;
-            hit
+        end_all(&mut s.slots, &mut CNet, EndCode::Stopped, |t| {
+            mine.contains(&Some(t.id()))
         });
         record_forgotten(s, &before, EndCode::Stopped);
         forget_empty(s);

@@ -81,6 +81,8 @@
 #include "zeniba_ops.h"
 #include "zeniba_supervisor.h"
 
+#include "zeniba_net_legacy.h"
+
 #ifdef ZSVC_WORKFLOW
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
@@ -90,7 +92,6 @@
 #include "mbedtls/x509_crt.h"
 
 #include "zeniba_net_handover.h"
-#include "zeniba_net_legacy.h"
 static void workflow_peer_step(void);
 #endif
 
@@ -100,6 +101,7 @@ int32_t zns_dns_start(uint32_t slot, const uint8_t *host, uint32_t len);
 int32_t zns_dns_poll(uint32_t slot, uint32_t *addr);
 void zns_dns_cancel(uint32_t slot);
 uint32_t znx_xfer_live_count(void);
+uint32_t znx_xfer_held(void);
 
 // ---- deterministic clock and random numbers ---------------------------------
 
@@ -207,7 +209,9 @@ int get_core_num(void) {
 
 MP_REGISTER_ROOT_POINTER(mp_obj_t nsvctest_roots[ZO_SLOTS * ZO_PER_SLOT]);
 
-#ifdef ZSVC_WORKFLOW
+#ifndef ZNSVC_CHIP
+// The instance bound to this thread: `bind` of the workflow port, `instance`
+// of the service host port.
 static bool wf_bound;
 static uint8_t wf_bound_slot;
 static uint32_t wf_bound_generation;
@@ -231,17 +235,11 @@ void zno_port_unlock(uint32_t state) {
 
 #ifndef ZNSVC_CHIP
 void zi_port_bound(uint8_t *slot, uint32_t *generation) {
-#ifdef ZSVC_WORKFLOW
     if (!wf_bound) {
         mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("no instance on this thread"));
     }
     *slot = wf_bound_slot;
     *generation = wf_bound_generation;
-#else
-    (void)slot;
-    (void)generation;
-    mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("no instance on this thread"));
-#endif
 }
 #endif // ZNSVC_CHIP
 
@@ -255,11 +253,12 @@ mp_obj_t zl_modules(uint8_t slot) {
     return mp_const_none;
 }
 
-// No worker is launched by this commit's smoke test, so the supervisor has no
-// occupant and refuses posts as stale. Commit 2 links the real supervisor.
+// No worker is launched by the service host test: a slot has an occupant only
+// after `_nsvctest.instance`, and posts are refused as stale.
+static uint32_t host_occupant[ZO_SLOTS];
+
 uint32_t zeniba_sv_occupant(uint8_t slot) {
-    (void)slot;
-    return 0;
+    return slot < ZO_SLOTS ? host_occupant[slot] : 0;
 }
 
 int32_t zeniba_sv_phase(uint8_t slot) {
@@ -1275,15 +1274,16 @@ static mp_obj_t t_runtime(void) {
     znsvc_lock_enter();
     int tcp = tcp_live();
     znsvc_lock_exit();
-    mp_obj_t items[6] = {
+    mp_obj_t items[7] = {
         int_u(entropy_calls),
         int_u((uint32_t)mbed_live),
         MP_OBJ_NEW_SMALL_INT(tcp),
         int_u(lock_violations),
         int_u(wire_dropped),
         int_u(znx_xfer_live_count()),
+        int_u(znx_xfer_held()),
     };
-    return mp_obj_new_tuple(6, items);
+    return mp_obj_new_tuple(7, items);
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_runtime_obj, t_runtime);
 
@@ -2014,8 +2014,34 @@ static mp_obj_t t_link_fault(mp_obj_t mode_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(t_link_fault_obj, t_link_fault);
 
+#if !defined(ZSVC_WORKFLOW) && !defined(ZNSVC_CHIP)
+// instance(slot, generation): makes that instance the occupant of its slot and
+// the caller of this thread. instance(-1, 0) returns to system code.
+static mp_obj_t t_instance(mp_obj_t slot_in, mp_obj_t generation_in) {
+    mp_int_t slot = mp_obj_get_int(slot_in);
+    wf_bound = slot >= 0 && slot < ZO_SLOTS;
+    if (wf_bound) {
+        wf_bound_slot = (uint8_t)slot;
+        wf_bound_generation = (uint32_t)mp_obj_get_int_truncated(generation_in);
+        host_occupant[slot] = wf_bound_generation;
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(t_instance_obj, t_instance);
+
+// The legacy facade, as the handover gives it to a worker.
+static mp_obj_t t_facade(void) {
+    return znlg_facade();
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_facade_obj, t_facade);
+#endif
+
 static const mp_rom_map_elem_t t_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__nsvctest)},
+#if !defined(ZSVC_WORKFLOW) && !defined(ZNSVC_CHIP)
+    {MP_ROM_QSTR(MP_QSTR_instance), MP_ROM_PTR(&t_instance_obj)},
+    {MP_ROM_QSTR(MP_QSTR_facade), MP_ROM_PTR(&t_facade_obj)},
+#endif
     {MP_ROM_QSTR(MP_QSTR_link_fault), MP_ROM_PTR(&t_link_fault_obj)},
     {MP_ROM_QSTR(MP_QSTR_init), MP_ROM_PTR(&t_init_obj)},
     {MP_ROM_QSTR(MP_QSTR_vm_start), MP_ROM_PTR(&t_vm_start_obj)},

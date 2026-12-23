@@ -106,6 +106,50 @@ check(drv[3] == 0x00400006, "radio joined with WPA2 mixed PSK")
 check(len(drv) == 8 and drv[4] == len(KEY), "radio received the saved key length")
 check(w.status()["link"] == "joining", "Settings status reports joining before polling")
 
+# A stopped instance keeps no transfer (kernel task K04). The link is not up
+# yet, so a transfer that survived would look its host up once it is.
+net = n.facade()
+
+
+def opened(slot, generation, host):
+    n.instance(slot, generation)
+    t = net.open("https://%s/x" % host)
+    n.instance(-1, 0)
+    return t
+
+
+def held():
+    return n.runtime()[6]
+
+
+# One owner: open two, close the first, poll, stop the owner. Slot 0 is empty.
+first = opened(0, 11, "gone.test")
+second = opened(0, 11, "gone.test")
+check(held() == 2, "the owner holds two transfers")
+first.close()
+svc.poll()
+check(held() == 1, "the closed transfer left its slot")
+svc.instance_stopped(0, 11)
+check(held() == 0, "a stopped owner holds nothing with the first slot empty")
+
+# Another owner in the first slot: only the stopped owner's transfer ends.
+other = opened(1, 22, "other.test")
+mine = opened(0, 12, "gone.test")
+svc.instance_stopped(0, 12)
+check(held() == 1 and not other.closed, "stopping one owner leaves the other's transfer")
+svc.instance_stopped(1, 22)
+check(held() == 0, "and the other owner's stop ends it")
+
+# Another owner in the second slot, the first slot empty.
+mine = opened(0, 13, "gone.test")
+other = opened(1, 23, "other.test")
+mine.close()
+svc.poll()
+svc.instance_stopped(0, 13)
+check(held() == 1 and not other.closed, "a stop with nothing to end leaves the second slot")
+svc.instance_stopped(1, 23)
+check(held() == 0, "a stopped owner holds nothing in the second slot either")
+
 # Poll the service and advance the fake clock/wire until the DHCP lease is
 # bound, the station machine sees Up and the published snapshot carries it.
 snap = None
@@ -143,6 +187,8 @@ check(status["settings"] == "ok" and status["rssi"] == -55 and status["transfers
 
 dhcp = n.dhcp()
 check(dhcp[0] >= 1 and dhcp[1] >= 1 and dhcp[2] == 1, "DHCP server saw discover, offer and one ACK")
+
+check(n.dns()[0] == 0, "no transfer of a stopped owner started a DNS lookup")
 
 # Production resolver over lwIP DNS: ask for tls.test, answer from the fake
 # peer and take the service's result.
