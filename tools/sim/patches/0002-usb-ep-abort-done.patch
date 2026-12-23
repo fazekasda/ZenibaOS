@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Wed, 23 Dec 2026 19:11:38 +0100
+Subject: [PATCH 2/5] rp2350: set EP_ABORT_DONE when an endpoint is aborted
+
+Hardware: software revokes a buffer with USB EP_ABORT and waits for the
+same bit in EP_ABORT_DONE before it modifies the buffer control register.
+EP_ABORT_DONE is write-1-to-clear (USB chapter of the RP2350 datasheet).
+
+Firmware: TinyUSB waits for EP_ABORT_DONE with no timeout when it stalls
+or closes an endpoint, which happens when the empty disk drive stalls a
+request. The bit never appeared, so the firmware hung.
+
+The emulator has no transfer in flight between instructions, so DONE is
+set at once. It does not NAK the host while EP_ABORT stays set.
+
+Test: TestUSBEndpointAbortDone runs TinyUSB's sequence through the atomic
+aliases and checks that DONE appears and clears.
+---
+ internal/rp2350/snapshot_usb.go |  3 +++
+ internal/rp2350/usb.go          | 14 +++++++++++++-
+ internal/rp2350/usb_test.go     | 27 +++++++++++++++++++++++++++
+ 3 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/internal/rp2350/snapshot_usb.go b/internal/rp2350/snapshot_usb.go
+index 63bec9d..2b92d70 100644
+--- a/internal/rp2350/snapshot_usb.go
++++ b/internal/rp2350/snapshot_usb.go
+@@ -101,6 +101,7 @@ type USBState struct {
+ 	BuffStatus uint32
+ 	BuffCPU    uint32
+ 	SIEStatus  uint32
++	AbortDone  uint32
+ 	IRQActive  bool
+ 
+ 	BufSelect       [16][2]bool
+@@ -171,6 +172,7 @@ func (u *usbBlock) snapshot() USBState {
+ 		BuffStatus:      u.buffStatus,
+ 		BuffCPU:         u.buffCPU,
+ 		SIEStatus:       u.sieStatus,
++		AbortDone:       u.abortDone,
+ 		IRQActive:       u.irqActive,
+ 		BufSelect:       u.bufSelect,
+ 		BuffPending:     u.buffPending,
+@@ -278,6 +280,7 @@ func (u *usbBlock) restore(s USBState) {
+ 	u.buffStatus = s.BuffStatus
+ 	u.buffCPU = s.BuffCPU
+ 	u.sieStatus = s.SIEStatus
++	u.abortDone = s.AbortDone
+ 	u.irqActive = s.IRQActive
+ 	u.bufSelect = s.BufSelect
+ 	u.buffPending = s.BuffPending
+diff --git a/internal/rp2350/usb.go b/internal/rp2350/usb.go
+index 263de33..e8b56e6 100644
+--- a/internal/rp2350/usb.go
++++ b/internal/rp2350/usb.go
+@@ -31,6 +31,7 @@ type usbBlock struct {
+ 	buffStatus uint32
+ 	buffCPU    uint32
+ 	sieStatus  uint32
++	abortDone  uint32 // EP_ABORT_DONE, write-1-to-clear
+ 	irqActive  bool
+ 
+ 	// Full-speed host frame timing: a SOF every 1 ms latches INTR.DEV_SOF,
+@@ -206,6 +207,8 @@ const (
+ 	usbSIESTATUS   = 0x050
+ 	usbBUFFSTATUS  = 0x058
+ 	usbBUFFCPU     = 0x05C
++	usbEPABORT     = 0x060
++	usbEPABORTDONE = 0x064
+ 	usbEPSTALLARM  = 0x068
+ 	usbNAKPOLL     = 0x06C
+ 	usbMUXING      = 0x074
+@@ -417,6 +420,7 @@ func (u *usbBlock) reset() {
+ 	u.intr, u.intf = 0, 0
+ 	u.buffStatus, u.buffCPU = 0, 0
+ 	u.sieStatus = 0
++	u.abortDone = 0
+ 	u.bufSelect = [16][2]bool{}
+ 	u.buffPending = [16][2]uint8{}
+ 	u.bufCompletions = [16][2]uint8{}
+@@ -492,6 +496,8 @@ func (u *usbBlock) read(c *Chip, off uint32) (uint32, bool) {
+ 		return u.buffStatus, true
+ 	case usbBUFFCPU:
+ 		return u.buffCPU, true
++	case usbEPABORTDONE:
++		return u.abortDone, true
+ 	case usbINTR:
+ 		return u.intr, true
+ 	case usbINTF:
+@@ -517,6 +523,12 @@ func (u *usbBlock) write(c *Chip, off, v uint32) {
+ 		u.sieStatus &^= v & (usbSIESetupRec | usbSIEReset | usbSIEACKRec)
+ 	case usbBUFFSTATUS:
+ 		u.clearBuffStatus(v)
++	case usbEPABORT:
++		// No transfer is in flight between two instructions, so an aborted
++		// endpoint is idle, and its buffer control safe to modify, at once.
++		u.abortDone |= v
++	case usbEPABORTDONE:
++		u.abortDone &^= v
+ 	case usbINTF:
+ 		u.intf = v & usbIRQMask
+ 	case usbINTS:
+@@ -538,7 +550,7 @@ func (u *usbBlock) write(c *Chip, off, v uint32) {
+ // registers take the usual read-modify-write result.
+ func (u *usbBlock) clear(c *Chip, off, v uint32) {
+ 	switch off {
+-	case usbSIESTATUS, usbBUFFSTATUS, usbINTS:
++	case usbSIESTATUS, usbBUFFSTATUS, usbINTS, usbEPABORTDONE:
+ 		u.write(c, off, v)
+ 		return
+ 	case usbINTF:
+diff --git a/internal/rp2350/usb_test.go b/internal/rp2350/usb_test.go
+index b9f4a4b..85abdae 100644
+--- a/internal/rp2350/usb_test.go
++++ b/internal/rp2350/usb_test.go
+@@ -866,3 +866,30 @@ func TestUSBCompositeCDCInterfaceIndex(t *testing.T) {
+ 		t.Fatalf("GET_LINE_CODING = %+v, want index 1", coding)
+ 	}
+ }
++
++// TestUSBEndpointAbortDone follows TinyUSB's abort sequence: set EP_ABORT, wait
++// for EP_ABORT_DONE, clear DONE, then clear the abort, the clears through the
++// atomic alias.
++func TestUSBEndpointAbortDone(t *testing.T) {
++	c := New()
++	const (
++		abort = usbRegsBase + 0x60 // EP_ABORT
++		done  = usbRegsBase + 0x64 // EP_ABORT_DONE
++		set   = 0x2000
++		clr   = 0x3000
++		mask  = 1<<4 | 1<<5 // EP2 IN and OUT
++	)
++	c.Write32(abort+set, mask)
++	if got := c.Read32(done); got != mask {
++		t.Fatalf("EP_ABORT_DONE = %#x, want %#x", got, mask)
++	}
++	c.Write32(done+clr, 1<<4)
++	if got := c.Read32(done); got != 1<<5 {
++		t.Fatalf("EP_ABORT_DONE after clearing one bit = %#x, want %#x", got, 1<<5)
++	}
++	c.Write32(done, 1<<5) // a plain write of one clears too
++	c.Write32(abort+clr, mask)
++	if got := c.Read32(done); got != 0 {
++		t.Fatalf("EP_ABORT_DONE after the abort ended = %#x, want 0", got)
++	}
++}

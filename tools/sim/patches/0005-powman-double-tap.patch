@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Wed, 23 Dec 2026 19:11:38 +0100
+Subject: [PATCH 5/5] rp2350: keep the POWMAN double tap flag over a watchdog
+ reset
+
+Hardware: POWMAN CHIP_RESET lists for every reset source what it resets.
+The double tap flag is reset by brown-out and power-on reset only, not by
+any watchdog reset (POWMAN chapter of the RP2350 datasheet).
+
+Firmware: it asks for disk mode by setting DOUBLE_TAP and rebooting through
+the watchdog. The emulator cleared all POWMAN state on that reset, so the
+badge started the launcher instead.
+
+Only this flag is kept. Real hardware also keeps the AON timer, the scratch
+and boot registers and the rest of POWMAN over a watchdog reset unless
+POWMAN WDSEL selects them; the emulator still clears those.
+
+Test: TestPOWMANDoubleTapSurvivesWatchdog sets the flag, resets by watchdog
+and by boot ROM reboot, then power cycles.
+---
+ internal/rp2350/chip.go        |  4 ++++
+ internal/rp2350/powman.go      |  1 +
+ internal/rp2350/powman_test.go | 27 +++++++++++++++++++++++++++
+ 3 files changed, 32 insertions(+)
+
+diff --git a/internal/rp2350/chip.go b/internal/rp2350/chip.go
+index 4941698..1624b62 100644
+--- a/internal/rp2350/chip.go
++++ b/internal/rp2350/chip.go
+@@ -1908,7 +1908,11 @@ func (c *Chip) applyReset() {
+ 	reason := c.pendingResetReason
+ 	force := c.wd != nil && c.wd.reason&wdReasonForce != 0
+ 	c.pendingReset = false
++	// A watchdog reset (the boot ROM reboot() is one too) does not clear the
++	// POWMAN double tap flag: only brown-out and power-on reset do.
++	doubleTap := c.powman.block.regs[powmanChipReset/4] & powmanDoubleTap
+ 	c.Boot()
++	c.powman.block.regs[powmanChipReset/4] |= doubleTap
+ 	c.resetReason = reason
+ 	c.bootType = c.pendingBootType
+ 	c.rebootParams = c.pendingRebootParams
+diff --git a/internal/rp2350/powman.go b/internal/rp2350/powman.go
+index cbde2fb..0a799cd 100644
+--- a/internal/rp2350/powman.go
++++ b/internal/rp2350/powman.go
+@@ -23,6 +23,7 @@ const (
+ 	powmanINTS         = 0xEC
+ 	powmanIRQ          = 45
+ 	powmanChipReset    = 0x2C
++	powmanDoubleTap    = 1 << 0 // CHIP_RESET.DOUBLE_TAP
+ 	powmanState        = 0x38
+ 	powmanScratch0     = 0xB0
+ 	powmanBoot0        = 0xD0
+diff --git a/internal/rp2350/powman_test.go b/internal/rp2350/powman_test.go
+index def7748..5ab528b 100644
+--- a/internal/rp2350/powman_test.go
++++ b/internal/rp2350/powman_test.go
+@@ -200,3 +200,30 @@ func TestPOWMANForce(t *testing.T) {
+ 		t.Fatalf("INTS still forced: %#x", got)
+ 	}
+ }
++
++// TestPOWMANDoubleTapSurvivesWatchdog checks that the double tap flag, which
++// firmware sets to ask for a boot mode, is still there after a watchdog reset
++// and after a reboot through the boot ROM, and is gone after a power cycle.
++func TestPOWMANDoubleTapSurvivesWatchdog(t *testing.T) {
++	const (
++		chipReset = powmanBase + powmanChipReset
++		doubleTap = 1 // CHIP_RESET.DOUBLE_TAP
++	)
++	c := New()
++	for _, reason := range []string{"watchdog", "bootrom"} {
++		c.Write32(chipReset+0x2000, 0x5afe0000|doubleTap) // SET alias
++		boots := c.BootCount()
++		c.requestReset(reason, 0)
++		c.Step()
++		if c.BootCount() == boots {
++			t.Fatalf("%s: no reset", reason)
++		}
++		if got := c.Read32(chipReset); got&doubleTap == 0 {
++			t.Fatalf("%s: CHIP_RESET = %#x, want DOUBLE_TAP", reason, got)
++		}
++	}
++	c.Boot()
++	if got := c.Read32(chipReset); got&doubleTap != 0 {
++		t.Fatalf("CHIP_RESET after power cycle = %#x, want DOUBLE_TAP clear", got)
++	}
++}

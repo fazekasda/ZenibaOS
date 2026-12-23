@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Wed, 23 Dec 2026 19:11:38 +0100
+Subject: [PATCH 3/5] rp2350: keep PIO FDEBUG.TXSTALL set while a state machine
+ stays stalled
+
+Hardware: TXSTALL says that a state machine has stalled on an empty TX
+FIFO, in a blocking PULL or an OUT with autopull. It is write-1-to-clear
+(PIO chapter of the RP2350 datasheet) and a stall that goes on sets it
+again.
+
+Firmware: the display driver clears the flag and then waits for it to know
+that the last byte has left, with no timeout. The state machine was
+already stalled, so the emulator never set the flag again.
+
+Test: TestFDebugTXStallReasserts stalls on PULL and on autopull OUT, clears
+the flag through both write paths and expects it back, then feeds a word
+and expects the flag to stay clear.
+---
+ internal/rp2350/pio.go            | 21 +++++++++++++++
+ internal/rp2350/pio_stall_test.go | 44 +++++++++++++++++++++++++++++++
+ 2 files changed, 65 insertions(+)
+
+diff --git a/internal/rp2350/pio.go b/internal/rp2350/pio.go
+index c3a8dfb..f545b62 100644
+--- a/internal/rp2350/pio.go
++++ b/internal/rp2350/pio.go
+@@ -311,6 +311,7 @@ func newPIO(c *Chip, base uint32, id int) *pioBlock {
+ 			p.updateIRQ()
+ 		case 0x08: // FDEBUG is write-1-to-clear
+ 			p.fdebug &^= v
++			p.reassertTXStall()
+ 			p.block.regs[0x08/4] = p.fdebug
+ 		default:
+ 			p.block.write(c, off, p.block.read(c, off)&^v)
+@@ -490,6 +491,7 @@ func (p *pioBlock) write(c *Chip, off, v uint32) {
+ 		return
+ 	case off == 0x008: // FDEBUG, write 1 to clear
+ 		p.fdebug &^= v
++		p.reassertTXStall()
+ 		p.block.regs[off/4] = p.fdebug
+ 		return
+ 	case off >= 0x010 && off < 0x020: // TXF0..3
+@@ -2793,3 +2795,22 @@ func (p *pioBlock) advanceCycles(cycles uint64, raw uint64) {
+ func (p *pioBlock) tick() {
+ 	p.tickWithInputs(p.chip.pioInputLevels())
+ }
++
++// reassertTXStall sets FDEBUG.TXSTALL again for state machines that are still
++// stalled on an empty TX FIFO. Hardware raises the flag on every stalled cycle,
++// so clearing it cannot hide a stall that goes on. Here the flag is only set
++// when the stall begins, and a blocked state machine may not be ticked again.
++func (p *pioBlock) reassertTXStall() {
++	for i := range p.sm {
++		s := &p.sm[i]
++		if !s.stalled || s.txN != 0 || (!s.enabled && s.stallSource != pioSourceForced) {
++			continue
++		}
++		// An autopull OUT that has just refilled its OSR is still marked as
++		// stalled, but it holds a word and shifts on its next cycle.
++		if s.stallKind == pioStallPull ||
++			s.stallKind == pioStallOutRefill && s.outCount >= s.pullThresh() {
++			p.fdebug |= 1 << uint(24+s.idx)
++		}
++	}
++}
+diff --git a/internal/rp2350/pio_stall_test.go b/internal/rp2350/pio_stall_test.go
+index 72dc8bb..4fa9ee0 100644
+--- a/internal/rp2350/pio_stall_test.go
++++ b/internal/rp2350/pio_stall_test.go
+@@ -973,3 +973,47 @@ func TestFusedRejectsExternalDMASource(t *testing.T) {
+ 	assertFusedEventsEqual(t, evRef, evGot)
+ 	assertFusedSMsEqual(t, ref, got)
+ }
++
++// TestFDebugTXStallReasserts clears TXSTALL and expects it back while the state
++// machine still waits for data, for a blocking PULL and an autopull OUT, through
++// the plain write and the CLR alias.
++func TestFDebugTXStallReasserts(t *testing.T) {
++	const (
++		pioBase = 0x50200000
++		ctrl    = pioBase + 0x000
++		fdebug  = pioBase + 0x008
++		txf0    = pioBase + 0x010
++		instr0  = pioBase + 0x048
++		shift0  = pioBase + pioSMBase + 0x08
++		txStall = 1 << 24
++	)
++	for _, tt := range []struct {
++		name      string
++		instr     uint32
++		shiftctrl uint32
++	}{
++		{name: "pull block", instr: 0x80A0, shiftctrl: pioShiftctrlReset},
++		{name: "autopull out", instr: 0x6020, shiftctrl: pioShiftctrlReset | 1<<17}, // OUT X, 32
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			c := New()
++			c.Write32(instr0, tt.instr)
++			c.Write32(instr0+4, 0x0001) // JMP 1: run the instruction once
++			c.Write32(shift0, tt.shiftctrl)
++			c.Write32(ctrl, 1)
++			c.advancePIO(20)
++			for _, addr := range []uint32{fdebug, fdebug + 0x3000} {
++				c.Write32(addr, txStall)
++				if got := c.Read32(fdebug); got&txStall == 0 {
++					t.Fatalf("write to %#x: FDEBUG = %#x, want TXSTALL while stalled", addr, got)
++				}
++			}
++			c.Write32(txf0, 0x1234)
++			c.advancePIO(20)
++			c.Write32(fdebug, txStall)
++			if got := c.Read32(fdebug); got&txStall != 0 {
++				t.Fatalf("FDEBUG = %#x, want TXSTALL clear once the SM moved on", got)
++			}
++		})
++	}
++}

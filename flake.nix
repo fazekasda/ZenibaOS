@@ -269,6 +269,8 @@
         ui-preview = project.${system}.candidate.preview;
         # The SET02 keyboard's frames as PNG files. Not a check.
         keyboard-preview = project.${system}.setup.preview;
+        # Task E01. The emulator. No firmware derivation depends on it.
+        sim = (import ./tools/sim { inherit (project.${system}) pkgs; }).package;
         # Every check, in the two groups CI builds and stores. See ci/default.nix.
         inherit
           (import ./ci {
@@ -622,6 +624,8 @@
           netnative-lifecycle-tests = netnative.lifecycleTests;
           netnative-lifecycle-replays = netnative.lifecycleReplays;
           netnative-http-client-tests = netnative.httpClientTests;
+          # Task E01. The tests of the emulator patches.
+          sim-tests = (import ./tools/sim { inherit pkgs; }).tests;
           # The firmware size budget of the U03 and candidate audits at its
           # boundaries (docs/size-budget.md).
           size-budget-tests =
