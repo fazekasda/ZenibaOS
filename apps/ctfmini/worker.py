@@ -18,6 +18,7 @@ key = ""
 store = radio = server = watch = None
 job = count = tries = 0
 sender = None
+answer = None  # the reply that sender waits for
 requests = []
 last = None
 enabled = False
@@ -47,7 +48,7 @@ def receive(req, body):
         req.reply(404, b"Not found")
     elif req.header("origin") != "http://192.168.4.1":
         req.reply(403, b"Open the badge page")
-    elif job or (last is not None and time.ticks_diff(time.ticks_ms(), last) < 5000):
+    elif job or sender or (last is not None and time.ticks_diff(time.ticks_ms(), last) < 5000):
         req.reply(429, b"Wait five seconds")
     else:
         try:
@@ -69,7 +70,10 @@ def receive(req, body):
 def serve():
     for event in znet.events(watch):
         if event.kind == znet.REQUEST and event.source is server:
-            requests.append((event.value, bytearray(), time.ticks_ms()))
+            try:
+                requests.append((event.value, bytearray(), time.ticks_ms()))
+            except MemoryError:
+                event.value.close()  # it is off the queue: nothing else will answer
     for item in requests[:]:
         req, body, began = item
         try:
@@ -84,7 +88,12 @@ def serve():
                     # reply() needs the whole body read first: keep a little
                     # over the limit and drop the rest.
                     if len(body) <= BODY_MAX:
-                        body.extend(memoryview(buf)[:n])
+                        try:
+                            body.extend(memoryview(buf)[:n])
+                        except MemoryError:
+                            # The chunk is gone, and the text would be cut.
+                            req.close()
+                            requests.remove(item)
                     continue
                 if len(body) > BODY_MAX:
                     req.reply(413, b"Too long")
@@ -103,6 +112,8 @@ def look():
         return  # ask again
     if info["mode"] != znet.MODE_HOTSPOT or info["phase"] != znet.PHASE_UP:
         state = "Hotspot down. A to stop"
+    elif state == "Hotspot down. A to stop":
+        state = "Hotspot active"
 
 
 def tick(ctx, handle):
@@ -113,7 +124,7 @@ def tick(ctx, handle):
 
 
 def step():
-    global store, job, radio, watch, server, key, state, tries, sender, count, last
+    global store, job, radio, watch, server, key, state, tries, sender, answer, count, last
     if store is None:
         # Only after EV_STORE: an earlier import would search the public
         # volume from core 1, which has no lock.
@@ -138,13 +149,14 @@ def step():
             if sender is None:
                 raise
             code, msg = 503, b"Inbox full or unavailable"
+        answer = (code, msg)
         job = 0
-        if sender is not None:
-            try:
-                sender.reply(code, msg)
-            except OSError:
-                pass
-            sender = None
+    if sender is not None:
+        try:
+            sender.reply(*answer)
+        except OSError:
+            pass
+        sender = None  # after a MemoryError the next tick replies again
     if server:
         look()
         serve()
