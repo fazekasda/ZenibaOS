@@ -551,6 +551,14 @@
         {
           "line": "patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < /nix/store/HASH-k16-shell-stuck.patch",
           "count": 1
+        },
+        {
+          "line": "# A pending launch refuses only its own reference (launch-pending-runtime.patch).",
+          "count": 1
+        },
+        {
+          "line": "patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < /nix/store/HASH-launch-pending-shell.patch",
+          "count": 1
         }
       ]
     }
@@ -643,6 +651,13 @@
       "sha256": "6e161e44bfbd5bbb50c8bd57155591fdeaf19b7f5eb81940c15c1eaf8755347c",
       "repo_file": "experiment/netnative/patches/k16-shell-stuck.patch",
       "reason": "K16: the stuck app and worker screens; byte-identical copy of experiment/netnative/patches/k16-shell-stuck.patch"
+    },
+    {
+      "kind": "source",
+      "name": "launch-pending-shell.patch",
+      "sha256": "eda6ada863c9af5258bc041e52282fc43a336fd613fc560afd2d28ca172e2ec9",
+      "repo_file": "experiment/netnative/patches/launch-pending-shell.patch",
+      "reason": "A pending launch refuses only its own reference in the shell too; byte-identical copy of experiment/netnative/patches/launch-pending-shell.patch"
     }
   ]
 }

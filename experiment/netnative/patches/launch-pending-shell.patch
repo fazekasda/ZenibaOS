@@ -1,0 +1,26 @@
+ZenibaOS: a launch refuses only its own reference, so clearing goes on.
+
+The native network images, after k16-shell-stuck.patch. The V1 shell keeps the global rule.
+
+--- a/zeniba_shell.py
++++ b/zeniba_shell.py
+@@ -451,15 +451,15 @@
+     def clear_refs(self):
+         """Registers each used FG_REF/WORKER_REF as (root, ""), which the
+         loader refuses, so a guest's spawn_worker(1) or (2) runs no code.
+-        Registration is refused while any launch is pending, so this cannot
+-        overtake the launch that used the reference; it is tried again after
+-        the next notices."""
++        Registration of a reference is refused while a launch using it is
++        pending, so this cannot overtake that launch; it is tried again after
++        the next notices. The other reference is not delayed by it."""
+         for ref in list(self.to_clear):
+             try:
+                 self.z.register_package(ref, self.ref_roots[ref], "")
+             except OSError as e:
+                 if e.args[0] == EBUSY:
+-                    return
++                    continue
+                 self.log("cannot clear app reference %d: %r" % (ref, e))
+             self.to_clear.remove(ref)
+ 

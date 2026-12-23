@@ -101,6 +101,31 @@ def case_register_poll():
     h.down()
 
 
+def case_clear_refs():
+    h.case("clear_refs: a reference that is busy does not delay the other")
+    volume(BASE, ("clock", "ticker"))
+    sh = shell()
+    register = z.register_package
+    done = []
+
+    def busy_one(ref, root, entry):
+        if ref == 1:
+            raise OSError(16)  # EBUSY, as while a launch of this entry is pending
+        done.append((ref, root, entry))
+
+    sh.ref_roots = {1: "/system/apps/clock", 2: "/system/apps/ticker"}
+    sh.to_clear = [1, 2]
+    z.register_package = busy_one
+    try:
+        sh.clear_refs()
+    finally:
+        z.register_package = register
+    check(done == [(2, "/system/apps/ticker", "")], "reference 2 is cleared: %r" % done)
+    check(sh.to_clear == [1], "reference 1 is kept for later: %r" % sh.to_clear)
+    h.down()
+
+
+case_clear_refs()
 case_stop_poll()
 case_shutdown_retry()
 case_register_poll()

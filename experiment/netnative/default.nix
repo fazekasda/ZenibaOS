@@ -748,6 +748,8 @@ CMAKE
       patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_power.py < ${./patches/k09-power-message.patch}
       # K16, on the K09 shell: the stuck app and worker screens.
       patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/k16-shell-stuck.patch}
+      # A pending launch refuses only its own reference (launch-pending-runtime.patch).
+      patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/launch-pending-shell.patch}
       # Nothing that stays imports what went. Apps import zeniba_net, which
       # the worker handover (N44) gives them; the module imports above are
       # the ones that reach the V1 service. zeniba_wifi and zeniba_wifiscan are
@@ -1526,6 +1528,7 @@ CMAKE
         test -f ${./patches/k09-shell-tick.patch}
         test -f ${./patches/k09-power-message.patch}
         test -f ${./patches/k16-shell-stuck.patch}
+        test -f ${./patches/launch-pending-shell.patch}
         test -f ${./patches/k16-vm-abort-gate.patch}
         test -f ${./patches/k16-flash-events.patch}
         test -f ${./patches/cyw43-event-hook.patch}
@@ -3530,6 +3533,7 @@ PYDUP
         ./patches/k09-shell-tick.patch
         ./patches/n45-volumes-attach.patch
         ./patches/k16-shell-stuck.patch
+        ./patches/launch-pending-shell.patch
         ./test/shell/k16_fake.py
         ../netconfig/c/vfs-fat-close-invalidates.patch
         ../launcher/main.py
@@ -3771,6 +3775,7 @@ PYDUP
         ./patches/n45-shell-native-service.patch
         ./patches/k09-shell-tick.patch
         ./patches/k16-shell-stuck.patch
+        ./patches/launch-pending-shell.patch
         ./test/shell/k16_fake.py
         ./patches/n45-volumes-attach.patch
         ../netconfig/c/vfs-fat-close-invalidates.patch
@@ -5236,6 +5241,7 @@ CMAKE
             patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < ${./patches/k09-shell-tick.patch}
             patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_power.py" < ${./patches/k09-power-message.patch}
             patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < ${./patches/k16-shell-stuck.patch}
+            patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < ${./patches/launch-pending-shell.patch}
             ! grep -q 'import _zeniba_net\|zeniba_net_device\|read_trust' "$src/zeniba_shell.py"
             # The fixtures re-import the shell's modules at each boot from the
             # frozen set, so the adapter is one of them.
