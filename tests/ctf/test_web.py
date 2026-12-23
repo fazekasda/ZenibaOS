@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The CTF's hotspot mode (apps/ctf/web.py and worker.py, docs/ctf-web.md)
-# under the shell of the CTF badge image, with the real rules, settings, store
+# under the shell of the CTF image, with the real rules, settings, store
 # and page files. fake_znet.py stands in for the radio and the HTTP server. It
 # starts like test_worker.py, whose helpers it uses:
 #

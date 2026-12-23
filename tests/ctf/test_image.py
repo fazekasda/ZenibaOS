@@ -51,9 +51,14 @@ import fake_znet  # noqa: E402
 import shellkit as k  # noqa: E402
 from shellkit import A, B, DOWN, FG, HOME, UP, WK, board, check, h, open_setting, press, run, select, volume, z  # noqa: E402
 
-k.EXTRA = k.EXTRA + ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power",
-                     "zeniba_wifi_page", "zeniba_keyboard", "zeniba_display", "zeniba_device", "zeniba_power_page",
-                     "zeniba_time_page", "zeniba_profile", "zeniba_system", "zeniba_ctfstore", "zeniba_mailbox")
+k.EXTRA = k.EXTRA + ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_power", "zeniba_wifi_page",
+                     "zeniba_keyboard", "zeniba_display", "zeniba_device", "zeniba_power_page", "zeniba_time_page",
+                     "zeniba_profile", "zeniba_system", "zeniba_ctfstore", "zeniba_mailbox")
+# What the shell of tufty2350-ctf attaches, in order. The pages come before
+# zeniba_prefs, which attaches them. The image has no zeniba_netapi.
+ATTACHED = ["zeniba_procman", "zeniba_display", "zeniba_wifi_page", "zeniba_power_page", "zeniba_time_page",
+            "zeniba_profile", "zeniba_system", "zeniba_prefs", "zeniba_files", "zeniba_power", "zeniba_ctfstore",
+            "zeniba_mailbox"]
 NET = fake_znet.install(z, WK)
 HOST, ORIGIN = "192.168.4.1", "http://192.168.4.1"
 TOKEN = "1" * 32
@@ -192,6 +197,7 @@ h.case("one game over the parts of the image")
 h.make_private()
 volume(FILES)
 sh, net = boot()
+check(sh.extensions == ATTACHED, "the extensions of the image (%r)" % (sh.extensions,))
 start(sh, net)
 worker = z.modules(WK)
 check("znet" in worker and "zeniba_ctfstore" in worker and "zeniba_mailbox" not in worker,

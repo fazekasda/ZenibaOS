@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# CTF06 fixture: the mailbox in the shell of the CTF badge image, with every
+# CTF06 fixture: the mailbox in the shell of the CTF image, with every
 # V1 extension and real packages (docs/ctf-mailbox.md). Who gets the object,
 # what ends an unlock, the notice, and the Settings page "Citizen inbox"
 # worked with the buttons.

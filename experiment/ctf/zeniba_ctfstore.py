@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # ZenibaOS CTF05 and CTF06: settings saves, scores and visitors' messages for
-# the package "ctf", a shell extension frozen into the CTF badge image
+# the package "ctf", a shell extension frozen into the CTF image
 # (docs/ctf-store.md). An app cannot write files, so this module writes for
 # it and checks every value.
 #

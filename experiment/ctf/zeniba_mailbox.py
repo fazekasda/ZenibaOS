@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # ZenibaOS CTF06: the wearer's side of the CTF mailbox, a shell extension
-# frozen into the CTF badge image after zeniba_ctfstore, which owns the
+# frozen into the CTF image after zeniba_ctfstore, which owns the
 # records (docs/ctf-mailbox.md).
 #
 #   foreground of the package "citizen"

@@ -2,7 +2,7 @@
 
 How to put the image `tufty2350-ctf` on a badge, start the [Model Citizens CTF](ctf.md) and go back to V1. Everything here comes from the sources and host tests. **Nothing has run on a badge.** The image is experimental. Flashing it is the maintainer's decision.
 
-**Warning.** Do not remove a saved Wi-Fi network in Settings on this image. That call can use more than core 0's 12,288 bytes of stack and overwrite memory ([ctf-flash.md](ctf-flash.md#stack), task CTF21). To remove one, edit `wifi.json` on the USB drive.
+**Warning.** Use this image with no saved Wi-Fi network: rename `wifi.json`, and `wifi.new` if there is one, before you flash ([Back up](#back-up)). Core 0 has 12,288 bytes of stack and little of it is free on a network. Do not join or save a network in Settings on this image, and above all do not remove one there. That call can use more than the whole stack and overwrite memory ([ctf-flash.md](ctf-flash.md#stack), task CTF21).
 
 ## Build
 
@@ -19,7 +19,8 @@ sha256sum ctf/*.uf2 v1/*.uf2
 
 1. Press RESET twice within a second. The badge shows up as a USB drive.
 2. Copy everything on the drive into a folder on your computer.
-3. Eject the drive. The badge restarts.
+3. If the drive has a `wifi.json`, rename it to `wifi.json.off`, and a `wifi.new` to `wifi.new.off`. The image reads only the two old names, so the badge does not join a saved network. The game does not need one. The badge also gets no time from a network.
+4. Eject the drive. The badge restarts.
 
 The drive is not the whole badge. Boot apps, preferences, scores and the PIN are on a private volume that flashing does not touch. A badge that still has the stock firmware needs the [stock backup](board-services.md#1-back-up-the-badge) instead, which also copies that volume.
 
@@ -31,9 +32,11 @@ The drive is not the whole badge. Boot apps, preferences, scores and the PIN are
 
 ## Copy the apps
 
+**Warning.** Merge the folders, never replace them. If the drive already has `apps/ctf` or `apps/citizen`, Finder's "Replace" removes the whole folder, with your `settings.json` and every other file in it. Where a `settings.json` exists, do not copy ours over it.
+
 1. In the launcher choose **USB disk mode** and press A.
-2. Copy the two folders in `ctf-drive/apps` into the drive's `apps` folder. You get `apps/ctf`, with `www` and `settings.json` in it, and `apps/citizen`, with `settings.json`.
-3. If you already have your own `settings.json` in one of them, do not overwrite it.
+2. For `ctf` and for `citizen`: if the drive's `apps` folder has no folder of that name, copy the folder from `ctf-drive/apps` whole.
+3. If it has one, open both and copy the files into the one on the drive, also those in `www` and `assets`. Leave out `settings.json` if the drive's folder has one.
 4. To change your name and contacts, edit `apps/citizen/settings.json` ([citizen-app.md](citizen-app.md#settings)). The copies from the Nix store may be read only on your computer. That does not matter on the drive.
 5. Eject the drive. The badge restarts.
 
@@ -83,7 +86,10 @@ To play again, press HOME, then B and A on CTF Controls. The scores stay. **Rese
 1. Stop the game.
 2. If CTF Controls is set in **Settings**, **Boot apps**, set it to None there and save.
 3. Hold HOME, press RESET and let go.
-4. Copy `v1/zenibaos-v1-candidate.uf2` to the drive `RP2350`.
+4. Copy `v1/zenibaos-v1-candidate.uf2` to the drive `RP2350`. The badge restarts.
+5. Press RESET twice within a second. The drive appears.
+6. If you renamed files before you flashed the CTF image: delete any `wifi.json` or `wifi.new` that is there now, since it comes from a network saved on the CTF image. Then rename `wifi.json.off` back to `wifi.json`, and `wifi.new.off` back to `wifi.new`.
+7. Eject the drive. The badge restarts and uses your saved networks again.
 
 ## What changing images keeps
 
@@ -91,7 +97,8 @@ Both images have the same [partitions](storage.md) and volume formats. The UF2 o
 
 | Data | From V1 to the CTF image | From the CTF image back to V1 |
 | --- | --- | --- |
-| Apps and files on the drive, `wifi.json` | Stay | Stay. The folders `apps/ctf` and `apps/citizen` stay too. |
+| Apps and files on the drive | Stay | Stay. The folders `apps/ctf` and `apps/citizen` stay too. |
+| Saved Wi-Fi networks, under the names `wifi.json.off` and `wifi.new.off` | Stay. The CTF image does not read them. | Stay. V1 reads them again once you rename them back. |
 | Boot apps and preferences | Stay | Stay |
 | CTF scores, PIN and messages | Stay on the private volume | Stay on the private volume. V1 does not read them. They are back when you flash the CTF image again. |
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # CTF Controls (apps/ctf/main.py, docs/ctf-controls.md) under the shell of the
-# CTF badge image, used by button presses only. experiment/launcher/test/run.py
+# CTF image, used by button presses only. experiment/launcher/test/run.py
 # starts it:
 #
 #   micropython -X heapsize=96M test_controls.py <src> <fakes> <volumes test dir>
@@ -833,6 +833,16 @@ def case_real_hotspot():
         run(sh, 1500)
         check(has("This mode cannot be played now.") and not has("the radio refused"), "%s: the next refusal (%s)" % (name, text()))
         done()
+
+    h.case("a start the worker never took")
+    sh = boot(fake=True)
+    worker().S["why"] = "the radio refused"  # an older start
+    worker().MUTE.append("start")
+    go(sh, "Start game")
+    tap(sh, A, UP, B, C)
+    run(sh, 1500)
+    check(has("Start game") and not has("the radio refused"), "the older reason is not said (%s)" % text())
+    done()
 
     h.case("Stop during a start")
     sh, net = real_hotspot(hotspot=["never"])

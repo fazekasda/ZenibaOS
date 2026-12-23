@@ -31,7 +31,6 @@ pkgs.stdenv.mkDerivation {
       ../../experiment/setup/zeniba_profile.py
       ../../experiment/setup/zeniba_system.py
       ../../experiment/procman/zeniba_procman.py
-      ../../experiment/refapps/zeniba_netapi.py
       ../../experiment/refapps/zeniba_power.py
       ../../experiment/refapps/test/fake
       ../../experiment/launcher/main.py

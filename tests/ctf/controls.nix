@@ -1,5 +1,5 @@
 # CTF Controls (docs/ctf-controls.md). test_controls.py uses the app by button
-# presses under the shell of the CTF badge image, with the real worker and
+# presses under the shell of the CTF image, with the real worker and
 # store and with a fake worker, on the unix port `port` of the shell fixtures.
 # The hotspot of the real worker runs on a fake `znet`. Planted defects must fail it.
 {

@@ -294,7 +294,7 @@ class App:
         self.have = False
         self.value = self.what = self.again = None
         if self.doing == TURN_ON:  # after HOME, or behind the question of B
-            self.pending = True
+            self.pending = [self.info and self.info["rev"]]  # before the start
         self.doing = ""
 
     def send(self, verb, what, ms=READ_MS):
@@ -408,7 +408,8 @@ class App:
         if v["why"] == STARTING:
             self.pending = True
         elif (self.failed or self.pending) and self.screen != ASK:  # a question shows no message
-            text = no_start(self.failed, v["why"])
+            # The same rev as before the start: the worker never took it.
+            text = "" if self.pending == [v["rev"]] and not self.failed else no_start(self.failed, v["why"])
             self.failed, self.pending = "", False
             if state == "off" and self.screen == HOME and text:
                 self.say(text)

@@ -408,6 +408,9 @@
             inherit pkgs ctf;
             inherit (launcher) port;
           };
+          # The files for the badge's drive: its build parses the example
+          # hotspot settings.
+          ctf-drive = self.packages.${system}.ctf-drive;
           # Task N03. The renamed netnative image audit and the image ABI
           # check. The image audit is named tufty2350* so CI routes it with
           # the other image audits; the ABI check is a host check.

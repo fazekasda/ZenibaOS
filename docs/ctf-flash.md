@@ -196,26 +196,39 @@ up to 4,864 bytes of this stack.
 
 Both run on core 0 and write files: the store in the shell's step, the mailbox in
 the step, in Citizen's calls and on the Settings page. Their deepest call is a rename
-on the private volume. From the entry of the VFS down it takes 2,576 bytes: through
+on the private volume. From `os.rename` down it takes 2,576 bytes: through the VFS,
 `mp_vfs_lfs2_rename`, `lfs2_rename`, the repair of orphans
 (`lfs2_fs_deorphan`), a compaction with a split (`lfs2_dir_split`,
 `lfs2_dir_compact`), a program with its read back (`lfs2_bd_prog`, `lfs2_bd_cmp`)
 and the block device. A rename on the public FAT takes 2,296.
 
-| Part | Bytes |
-| --- | --- |
-| Port startup, nine Python frames and the built-in | 2,608 |
-| The file system call | 2,576 |
-| One other interrupt, with what the processor saves | 396 |
-| PendSV with the hotspot up, with what the processor saves | 3,068 |
-| Sum with the hotspot up, of 12,288 | 8,648 |
-| Sum on the station, where PendSV takes 4,636 | 10,216 |
+The two deepest ways to that rename:
 
-The station leaves 2,072 bytes free, less than the 3,072 that the audit of the
-access point asks for. V1 writes its settings the same way. The count is from the
-disassembly of this image, made once with `experiment/netnative/ctf/stack.py`. No
-check repeats it. It leaves out a garbage collection inside the call, its
-finalisers, and raising or printing an exception. Nothing was measured on a badge.
+- Set PIN in Settings: 15 Python frames, from `main.py` to the mailbox's `_put`.
+- An award: 12 Python frames, through the store's `step` hook.
+
+| Part, in bytes | Set PIN | Award |
+| --- | --- | --- |
+| Port startup | 216 | 216 |
+| Python frames, 184 to 248 each | 3,056 | 2,504 |
+| A closure call and the `fn(*args)` calls | 240 | 328 |
+| The rename | 2,576 | 2,576 |
+| One other interrupt, with what the processor saves | 396 | 396 |
+| PendSV on the station, with what the processor saves | 4,636 | 4,636 |
+| **Sum on the station** | 11,120 | 10,656 |
+| Free of 12,288 on the station | 1,168 | 1,632 |
+| Sum with the hotspot up, where PendSV takes 3,068 | 9,552 | 9,088 |
+| Free of 12,288 with the hotspot up | 2,736 | 3,200 |
+
+The audit of the access point asks for 3,072 free bytes. Set PIN and an award on the
+station, and Set PIN with the hotspot up, leave less. Only an award with the hotspot up
+leaves more, by 128 bytes. V1 writes its settings with the same rename.
+
+This is a hand count from the disassembly and the compiled Python of this image. No
+check repeats it. It leaves out a garbage collection inside the call, its finalisers,
+and raising or printing an exception. None of these sums has room for much of that.
+Core 0 does not fault on an overrun: it writes below its stack, and nothing reports it.
+Nothing was measured on a badge.
 
 ### Open bench runs
 
