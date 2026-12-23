@@ -34,6 +34,7 @@ typedef struct {
     int mss, window; // what the wire makes of its announcements, 0 as they are
     int behind;      // and how many bytes its acknowledgments lack
     int late_mss;    // an MSS option for its next segment without SYN, 0 for none
+    int longest;     // most bytes in one segment to it
     uint8_t in[IN_MAX];
 } peer_t;
 
@@ -241,6 +242,10 @@ static err_t output_filter(struct netif *nif, struct pbuf *p, const ip4_addr_t *
             if (peers[i].deaf) {
                 return ERR_OK;
             }
+            if (pcb->local_port == to) {
+                int len = (int)p->tot_len - IP_HLEN - TCPH_HDRLEN_BYTES(h);
+                peers[i].longest = LWIP_MAX(peers[i].longest, len);
+            }
             if (pcb->local_port == from && (peers[i].mss | peers[i].window | peers[i].behind) != 0) {
                 reshape(p, h, &peers[i]);
             }
@@ -287,6 +292,22 @@ static mp_obj_t t_late_mss(mp_obj_t i, mp_obj_t mss) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(t_late_mss_obj, t_late_mss);
 
+static void inject(const ip4_addr_t *from, u16_t sport, u16_t dport, u16_t flags, u32_t seq, u32_t ack, int mss);
+
+// Somebody else on the network sends an MSS option in the client's name. The
+// sequence number does not fit, and lwIP drops the segment.
+static mp_obj_t t_forge(mp_obj_t i, mp_obj_t mss) {
+    peer_t *c = peer(i);
+    CYW43_THREAD_ENTER
+    if (c->pcb != NULL) {
+        inject(netif_ip4_addr(filtered()), c->pcb->local_port, c->pcb->remote_port, TCP_ACK,
+            c->pcb->snd_nxt + 100000u, c->pcb->rcv_nxt + 100000u, (int)mp_obj_get_int(mss));
+    }
+    CYW43_THREAD_EXIT
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(t_forge_obj, t_forge);
+
 // From now on the client announces at most n bytes of window; 0 for no limit.
 static mp_obj_t t_narrow(mp_obj_t i, mp_obj_t n) {
     peer(i)->window = (int)mp_obj_get_int(n);
@@ -330,36 +351,52 @@ static mp_obj_t t_other(mp_obj_t port_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(t_other_obj, t_other);
 
+// One segment without data that no TCP client on this stack made.
+static void inject(const ip4_addr_t *from, u16_t sport, u16_t dport, u16_t flags, u32_t seq, u32_t ack, int mss) {
+    struct netif *nif = filtered();
+    u16_t opts = mss != 0 ? 4 : 0;
+    struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)(IP_HLEN + TCP_HLEN + opts), PBUF_RAM);
+    if (p == NULL) {
+        return;
+    }
+    memset(p->payload, 0, p->len);
+    struct ip_hdr *ip = p->payload;
+    struct tcp_hdr *h = (struct tcp_hdr *)(ip + 1);
+    ip4_addr_t src = *from, dst = *netif_ip4_addr(nif);
+    IPH_VHL_SET(ip, 4, IP_HLEN / 4);
+    IPH_LEN_SET(ip, lwip_htons(p->tot_len));
+    IPH_TTL_SET(ip, 64);
+    IPH_PROTO_SET(ip, IP_PROTO_TCP);
+    ip4_addr_copy(ip->src, src);
+    ip4_addr_copy(ip->dest, dst);
+    IPH_CHKSUM_SET(ip, inet_chksum(ip, IP_HLEN));
+    h->src = lwip_htons(sport);
+    h->dest = lwip_htons(dport);
+    h->seqno = lwip_htonl(seq);
+    h->ackno = lwip_htonl(ack);
+    TCPH_HDRLEN_FLAGS_SET(h, (TCP_HLEN + opts) / 4, flags);
+    h->wnd = lwip_htons(6400);
+    if (mss != 0) {
+        uint8_t *opt = (uint8_t *)(h + 1);
+        opt[0] = 2;
+        opt[1] = 4;
+        opt[2] = (uint8_t)(mss >> 8);
+        opt[3] = (uint8_t)mss;
+    }
+    checksum(p, h, &src, &dst);
+    wire_output(nif, p, &dst);
+    pbuf_free(p);
+}
+
 // raw(source port, port, flags, sequence, acknowledgment): one segment from
 // 10.0.0.77, a host that never answers.
 static mp_obj_t t_raw(size_t n_args, const mp_obj_t *args) {
     (void)n_args;
+    ip4_addr_t src;
+    IP4_ADDR(&src, 10, 0, 0, 77);
     CYW43_THREAD_ENTER
-    struct netif *nif = filtered();
-    struct pbuf *p = pbuf_alloc(PBUF_RAW, IP_HLEN + TCP_HLEN, PBUF_RAM);
-    if (p != NULL) {
-        memset(p->payload, 0, p->len);
-        struct ip_hdr *ip = p->payload;
-        struct tcp_hdr *h = (struct tcp_hdr *)(ip + 1);
-        ip4_addr_t src, dst = *netif_ip4_addr(nif);
-        IP4_ADDR(&src, 10, 0, 0, 77);
-        IPH_VHL_SET(ip, 4, IP_HLEN / 4);
-        IPH_LEN_SET(ip, lwip_htons(p->tot_len));
-        IPH_TTL_SET(ip, 64);
-        IPH_PROTO_SET(ip, IP_PROTO_TCP);
-        ip4_addr_copy(ip->src, src);
-        ip4_addr_copy(ip->dest, dst);
-        IPH_CHKSUM_SET(ip, inet_chksum(ip, IP_HLEN));
-        h->src = lwip_htons((u16_t)mp_obj_get_int(args[0]));
-        h->dest = lwip_htons((u16_t)mp_obj_get_int(args[1]));
-        h->seqno = lwip_htonl((u32_t)mp_obj_get_int(args[3]));
-        h->ackno = lwip_htonl((u32_t)mp_obj_get_int(args[4]));
-        TCPH_HDRLEN_FLAGS_SET(h, TCP_HLEN / 4, (u16_t)mp_obj_get_int(args[2]));
-        h->wnd = lwip_htons(6400);
-        checksum(p, h, &src, &dst);
-        wire_output(nif, p, &dst);
-        pbuf_free(p);
-    }
+    inject(&src, (u16_t)mp_obj_get_int(args[0]), (u16_t)mp_obj_get_int(args[1]), (u16_t)mp_obj_get_int(args[2]),
+        (u32_t)mp_obj_get_int(args[3]), (u32_t)mp_obj_get_int(args[4]), 0);
     CYW43_THREAD_EXIT
     return mp_const_none;
 }
@@ -446,6 +483,11 @@ static mp_obj_t deaf(mp_obj_t i, bool on) {
     CYW43_THREAD_EXIT
     return mp_const_none;
 }
+
+static mp_obj_t t_longest(mp_obj_t i) {
+    return MP_OBJ_NEW_SMALL_INT(peer(i)->longest);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_longest_obj, t_longest);
 
 static mp_obj_t t_deaf(mp_obj_t i) {
     return deaf(i, true);
@@ -615,15 +657,16 @@ static MP_DEFINE_CONST_FUN_OBJ_0(t_queued_obj, t_queued);
 
 static mp_obj_t t_transport(void) {
     znhl_stats_t s = znhl_stats();
-    mp_obj_t items[12] = {
+    mp_obj_t items[13] = {
         mp_obj_new_int_from_uint(s.opened), mp_obj_new_int_from_uint(s.refused),
         mp_obj_new_int_from_uint(s.remote), mp_obj_new_int_from_uint(s.withdrawn),
         mp_obj_new_int_from_uint(s.expired), mp_obj_new_int_from_uint(s.ended),
         mp_obj_new_int_from_uint(s.accepted), mp_obj_new_int_from_uint(s.full),
         mp_obj_new_int_from_uint(s.stalled), mp_obj_new_int_from_uint(s.cut),
         mp_obj_new_int_from_uint(s.small), mp_obj_new_int_from_uint(s.half_open),
+        mp_obj_new_int_from_uint(s.remss),
     };
-    return mp_obj_new_tuple(12, items);
+    return mp_obj_new_tuple(13, items);
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_transport_obj, t_transport);
 
@@ -648,6 +691,7 @@ static const mp_rom_map_elem_t globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_shape), MP_ROM_PTR(&t_shape_obj)},
     {MP_ROM_QSTR(MP_QSTR_behind), MP_ROM_PTR(&t_behind_obj)},
     {MP_ROM_QSTR(MP_QSTR_late_mss), MP_ROM_PTR(&t_late_mss_obj)},
+    {MP_ROM_QSTR(MP_QSTR_forge), MP_ROM_PTR(&t_forge_obj)},
     {MP_ROM_QSTR(MP_QSTR_narrow), MP_ROM_PTR(&t_narrow_obj)},
     {MP_ROM_QSTR(MP_QSTR_other), MP_ROM_PTR(&t_other_obj)},
     {MP_ROM_QSTR(MP_QSTR_hear), MP_ROM_PTR(&t_hear_obj)},
@@ -655,6 +699,7 @@ static const mp_rom_map_elem_t globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_hog), MP_ROM_PTR(&t_hog_obj)},
     {MP_ROM_QSTR(MP_QSTR_queued), MP_ROM_PTR(&t_queued_obj)},
     {MP_ROM_QSTR(MP_QSTR_trickle), MP_ROM_PTR(&t_trickle_obj)},
+    {MP_ROM_QSTR(MP_QSTR_longest), MP_ROM_PTR(&t_longest_obj)},
     {MP_ROM_QSTR(MP_QSTR_deaf), MP_ROM_PTR(&t_deaf_obj)},
     {MP_ROM_QSTR(MP_QSTR_server_pcbs), MP_ROM_PTR(&t_server_pcbs_obj)},
     {MP_ROM_QSTR(MP_QSTR_heap_left), MP_ROM_PTR(&t_heap_left_obj)},

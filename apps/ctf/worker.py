@@ -2,8 +2,8 @@
 #
 # The CTF's worker: the IPC service "ctf" (docs/ctf-interfaces.md, with notes
 # for its clients in docs/ctf-worker.md). It joins the rules in game.py, the
-# rounds, the settings and the firmware's store. Offline and phone modes; the
-# places for the hotspot are marked HOTSPOT.
+# rounds, the settings, the firmware's store and, in hotspot mode, the badge's
+# own network in web.py.
 #
 # The worker looks at the public volume only while it loads. Every import is
 # therefore up here, built-in modules too. The one below, of the store, is
@@ -11,8 +11,9 @@
 #
 # Memory can run out at any allocation. A request is then answered with
 # "busy" and has changed nothing: its reply is made first and the state changes
-# last. A job, which is work with the store, stays where it was and goes on
-# with the next tick.
+# last. The one exception is a join: the game may have forgotten the idle
+# nicknames by then. A job, which is work with the store, stays where it was
+# and goes on with the next tick.
 import os
 import time
 
@@ -22,17 +23,22 @@ import zeniba_ipc as ipc
 import game
 import rounds
 import settings as schema
+import web
+from web import no_memory
 
 EV_STORE = 0x4230
-EIO, EAGAIN, EBUSY, EINVAL, ENOSPC, ESTALE = 5, 11, 16, 22, 28, 116
+EIO, EAGAIN, EACCES, EBUSY, EINVAL, ENOSPC, ESTALE = 5, 11, 13, 16, 22, 28, 116
 
 TICK_MS = 1000
+ROUNDS = 4  # of jobs and requests in one callback
+QUIET_MS = 5000  # after a new message, before the next one is taken
 REREAD_MS = 5000  # after an award with an uncertain end
-READS = 4  # of the settings and of the season, a tick apart
+DOWN_TRIES = 4  # to see the radio down, a tick apart
+READS = 4  # of the settings and of the season, one or two ticks apart
 ROWS = 5  # of the board in one reply
 LINE = 52
 
-PLAYABLE = rounds.PHONE  # HOTSPOT: the live rounds this image has
+PLAYABLE = rounds.PHONE  # with the live rounds, once an image has them
 FLAGS = {
     "lease": "CTF{four_messages_one_xid}",
     "cache": "CTF{cached_until_the_ttl}",
@@ -44,7 +50,12 @@ ERR = dict([(code, {"err": code}) for code in (
     "args", "state", "full", "taken", "nick", "sid", "off", "busy", "dirty", "store", "season", "radio", "denied",
     "unknown")])
 OK = {"ok": True}
+MAIL_REFUSED = {EINVAL: ERR["args"], EACCES: ERR["state"], ENOSPC: ERR["full"]}  # any other: "store"
 STOPPED = {"sessions": True, "listeners": True, "radio": True}
+# Made once: "except (A, B)" makes its tuple when the exception arrives. If that
+# fails, a result that the store gives only once is lost.
+REFUSED = (OSError, ValueError)
+NO_GAME = (MemoryError, ValueError)
 
 # Length of each request.
 OPS = {"hello": 1, "board": 2, "join": 2, "list": 2, "round": 3, "cards": 4, "picks": 4, "code": 4, "pick": 4,
@@ -65,16 +76,10 @@ def rand():
     return int.from_bytes(os.urandom(4), "big")
 
 
-def no_memory(e):
-    """Whether e says that memory ran out. MicroPython then leaves out the
-    arguments of whatever exception it had to raise."""
-    return isinstance(e, MemoryError) or not e.args
-
-
 def unavailable(s):
     """Why the mode of the settings s cannot be played, or None."""
     if s.mode == "hotspot":
-        return "hotspot not in this image"  # HOTSPOT
+        return web.missing()
     if s.mode == "phone" and s.placeholder:
         return "site is a placeholder"
     return None
@@ -84,8 +89,8 @@ class Job:
     """Work with the store. One job at a time has a request there."""
 
     def __init__(self, kind, rid=0):
-        self.kind = kind  # settings, season, save, start, reset, award, check or mail
-        self.rid = rid  # the request to answer, 0 for none
+        self.kind = kind  # settings, season, save, start, hotspot, fall, stop, reset, award, check, mail or message
+        self.rid = rid  # the request to answer, a web.Item, or 0 for none
         self.out = None  # the answer once the settings are loaded
         self.due = None  # not before this time
         self.tries = 0
@@ -94,6 +99,8 @@ class Job:
         self.value = None
         self.error = 0  # an errno, or "season" for other rules
         self.sid = self.nick = self.id = None  # of an award
+        self.season = None  # of a start, until the network is up
+        self.text = None  # (note, contact, sub) of a message, until the store has it
 
 
 class Worker:
@@ -110,9 +117,12 @@ class Worker:
         self.game = None  # one for each run: a stop ends the worker
         self.open = False
         self.accept = False
+        self.taken = None  # when the last new message was stored
         self.limits = False  # to be passed on to the mailbox
         self.sids = [0, 0]
         self.names = ["", ""]
+        self.web = web.Web(self, ERR, PLAYABLE)
+        self.gone = False  # after a stop
         self.made = {}  # {sid: {what + id: cards or picks}}, as making a round is slow
 
     # ---- requests ----
@@ -178,6 +188,8 @@ class Worker:
         elif s.mode == "phone":
             line = s.site[8:]
             return {"on": True, "qr": s.site, "line": line if len(line) <= LINE else "scan the code"}
+        elif s.mode == "hotspot":
+            return {"on": True, "qr": web.URL, "line": web.HOST}
         else:
             line = "play on this badge"
         return {"on": False, "qr": "", "line": line}
@@ -204,9 +216,10 @@ class Worker:
 
     def round(self, sid, id, seed):
         s = self.settings
+        site = {"phone": s.site, "hotspot": web.URL}.get(s.mode)
         text = "%08x" % seed
         return {"seed": text, "done": [done for i, points, done in self.game.progress(sid) if i == id][0],
-                "url": "%s#%s.%s" % (s.site, id, text) if s.mode == "phone" else None}
+                "url": "%s#%s.%s" % (site, id, text) if site else None}
 
     def pages(self, what, sid, id, seed):
         # At most two sessions with three rounds each, and the seed of a
@@ -241,6 +254,22 @@ class Worker:
         if r[0] == "done":
             return self.solved(sid, "", id, False)
         return wrong
+
+    def message(self, rid, note, contact, sub):
+        """A visitor's message for the wearer. The store takes or refuses it."""
+        if not hasattr(self.store, "mail_append"):
+            return ERR["off"]
+        for job in self.jobs:
+            if job.kind == "message":  # one at a time, so awards go on
+                return ERR["busy"]
+        # A script must not fill the mailbox in seconds. A difference below 0
+        # means that the ticks have gone round since, long ago.
+        if self.taken is not None and 0 <= time.ticks_diff(_ticks(), self.taken) < QUIET_MS:
+            return ERR["busy"]
+        job = Job("message", rid)
+        job.text = (note, contact, sub)
+        self.jobs.append(job)
+        return None
 
     def points(self, sid, name):
         """A player's total. Without the session, which can end while its
@@ -291,9 +320,10 @@ class Worker:
             return out
         if verb == "start":
             if not self.draft == s:
-                return ERR["dirty"]
-            if unavailable(s):
-                return ERR["radio"]
+                return self.refuse("dirty")
+            why = unavailable(s)
+            if why:
+                return self.refuse("busy" if why == web.BUSY else "radio")
             self.jobs.append(Job("start", rid))
             return None
         if verb == "reset":
@@ -304,7 +334,9 @@ class Worker:
             self.jobs.append(Job("reset", rid))
             return None
         if verb == "key":
-            return ERR["radio"]  # HOTSPOT: the join credential
+            if not self.web.up:
+                return ERR["radio"]
+            return {"ssid": s.ssid, "key": self.web.key, "url": web.URL}
         if verb == "end":
             return self.end(a[3])
         if verb == "stop":
@@ -314,6 +346,8 @@ class Worker:
             return ERR["args"]
         out = {verb: a[3]}
         if verb == "open":
+            if a[3] and s.mode == "hotspot" and not self.web.up:
+                return ERR["radio"]  # the network went down
             self.open = a[3]
         else:
             self.accept = a[3]
@@ -321,18 +355,31 @@ class Worker:
         self.rev += 1
         return out
 
+    def refuse(self, code):
+        """A start that is refused at once. The reason of an earlier start of
+        the hotspot must not be read as this one's. Without scores "why" says
+        what is wrong with them and stays."""
+        if self.why and self.scores:
+            self.why = ""
+            self.rev += 1
+        return ERR[code]
+
     def ready(self):
         s = self.settings
         rows = [["Settings", s is not None, "valid" if s else self.why.split(": ")[-1][:26]]]
         if not s:
             return rows
+        why = unavailable(s)
         playable = len([1 for id, points in s.rules() if id in PLAYABLE])
-        return rows + [
+        rows += [
             ["Changes", self.draft == s, "saved" if self.draft == s else "not saved"],
             ["Scores", bool(self.scores), s.season if self.scores else self.why or "other scoring rules"],
-            ["Mode", not unavailable(s), unavailable(s) or s.mode],
+            ["Mode", not why, why or s.mode],
             ["Rounds", playable > 0, "%d of %d can be played" % (playable, len(s.challenges))],
-        ]  # HOTSPOT: one more row
+        ]
+        if s.mode == "hotspot" and not why:
+            rows.append(self.web.row(self.state == "on"))
+        return rows
 
     def get(self):
         d = self.draft
@@ -380,17 +427,20 @@ class Worker:
     def stop(self, rid):
         # Nothing here waits for the store. A request that it has not begun
         # is dropped, and the player asks again after the next start.
-        self.state = "stopping"
-        STOPPED["sessions"] = self.end_game()
-        if not STOPPED["sessions"]:
-            STOPPED["why"] = "a session did not end"
-        ipc.reply(rid, STOPPED)
-        return z.EXIT
+        if self.state == "stopping":
+            ipc.reply(self.jobs[0].rid, ERR["busy"])  # one asked again, or a new Controls
+            self.jobs[0].rid = rid
+            return None
+        job = Job("stop", rid)
+        self.state, self.why, self.open = "stopping", "", False
+        self.jobs.clear()
+        self.jobs.append(job)
+        self.job = None
+        self.rev += 1
+        return None
 
     def end_game(self):
         """Ends admissions and every session. True if none is left."""
-        # HOTSPOT: close the listeners first, then take the radio down and
-        # check it.
         self.open = False
         ended = True
         for i in (0, 1):
@@ -407,13 +457,22 @@ class Worker:
 
     def run(self):
         """Goes on with the jobs until each waits for the store, the clock or
-        memory."""
+        memory. Requests can bring new jobs without an end, so the rest of
+        them waits for a moment after some rounds."""
         try:
-            while self.step():
-                pass
+            for _ in range(ROUNDS):
+                while self.step():
+                    pass
+                if self.gone or not self.web.turn():
+                    return
+            self.web.later()
         except Exception as e:  # noqa: BLE001
             if not no_memory(e):
                 raise
+
+    def go(self):
+        self.run()
+        return z.EXIT if self.gone else None
 
     def step(self):
         if self.store is None:
@@ -429,6 +488,10 @@ class Worker:
             self.job = self.next()
             if self.job is None:
                 return False
+        if self.job.kind == "hotspot":
+            return self.rise(self.job)
+        if self.job.kind == "fall" or self.job.kind == "stop":
+            return self.fall(self.job)
         if not self.job.have and not self.call(self.job):
             return False
         self.apply(self.job)
@@ -460,6 +523,10 @@ class Worker:
             return self.store.reset_season(s.season)
         if kind == "mail":
             return self.store.mail_limit(self.accept, s.inbox["capacity"])
+        if kind == "message":
+            n = self.store.mail_append(*job.text)
+            job.text = None  # the store has it now, and no copy stays here
+            return n
         return self.store.season(s.season)
 
     def call(self, job):
@@ -471,7 +538,7 @@ class Worker:
                 return False
             job.value = self.store.result(job.n)
             job.error = 0
-        except (OSError, ValueError) as e:
+        except REFUSED as e:
             if no_memory(e):
                 raise
             job.error = "season" if isinstance(e, ValueError) else e.errno
@@ -492,7 +559,10 @@ class Worker:
     def reply(self, job, out):
         # False from ipc.reply() means that nobody waits any more.
         if job.rid:
-            ipc.reply(job.rid, out)
+            if type(job.rid) is int:
+                ipc.reply(job.rid, out)
+            else:
+                job.rid.answer(out)
             job.rid = 0
 
     def finish(self, job, out):
@@ -523,9 +593,15 @@ class Worker:
             if error:
                 self.scores, self.why = False, "cannot read the scores"
                 self.rev += 1
-            self.finish(job, refused if error else self.begin(job.value))
+                self.finish(job, refused)
+            else:
+                self.begin(job)
         elif kind == "mail":
             self.finish(job, None)  # messages are refused or kept without it, too
+        elif kind == "message":  # True or False: it is on flash, now or before
+            if not error and job.value:
+                self.taken = _ticks()
+            self.finish(job, MAIL_REFUSED.get(error, ERR["store"]) if error else OK)
         elif not error:  # save and reset
             self.load(job, OK)
         elif error == ESTALE or error == EIO:
@@ -576,25 +652,82 @@ class Worker:
         self.rev += 1
         self.finish(job, job.out)
 
-    def begin(self, season):
-        """Starts the game. The only place that makes one."""
+    def begin(self, job):
+        """Starts the game, or the network that it needs first."""
         out = {"state": "on"}
+        s, season = self.settings, job.value
         try:
-            g = game.Game(self.settings, season, rand)
-        except (MemoryError, ValueError) as e:
+            if s.mode != "hotspot":
+                g = game.Game(s, season, rand)
+            elif season["rules"] is not None and season["rules"] != s.rules():
+                raise ValueError("season")
+        except NO_GAME as e:
             if no_memory(e):
-                return ERR["busy"]
+                return self.finish(job, ERR["busy"])
             self.scores, self.why = False, ""
             self.rev += 1
-            return ERR["season"]
-        # HOTSPOT: draw the key and bring the network up before this.
+            return self.finish(job, ERR["season"])
+        if s.mode != "hotspot":
+            return self.opened(job, g, out)
+        job.season, job.out = season, out
+        self.why = "starting the hotspot"
+        self.rev += 1
+        self.web.begin()
+        self.again(job, "hotspot")
+
+    def rise(self, job):
+        """The next step of the network. The game and admissions follow the
+        last one."""
+        r = self.web.up or self.web.rise(self.settings, self.store)
+        if r is None:
+            return False
+        if r is True:
+            self.opened(job, game.Game(self.settings, job.season, rand), job.out)
+        elif type(r) is int:
+            self.again(job, "hotspot", r)
+        else:
+            self.why = r
+            self.rev += 1
+            job.tries, job.out = 0, ERR["store"] if self.web.stored else ERR["radio"]
+            self.again(job, "fall")
+        return True
+
+    def fall(self, job):
+        """Takes the network down, for a stop or after a start that failed,
+        and says what was seen."""
+        down = self.web.fall()
+        stop = job.kind == "stop"
+        if stop and self.game is not None:
+            STOPPED["sessions"] = self.end_game()
+        if not down:
+            job.tries += 1
+            if job.tries < DOWN_TRIES:
+                self.again(job, job.kind, TICK_MS // 2)
+                return True
+        if not stop:
+            if not down:
+                self.why = "the radio did not go down"
+                self.rev += 1
+            self.finish(job, job.out)
+            return True
+        STOPPED["radio"] = down
+        STOPPED["listeners"] = self.web.server is None or self.web.server.closed
+        for part, why in (("sessions", "a session did not end"), ("listeners", "the server did not close"),
+                          ("radio", "the radio did not go down")):
+            if not STOPPED[part]:
+                STOPPED["why"] = why
+        self.gone = True
+        self.reply(job, STOPPED)
+        return False
+
+    def opened(self, job, g, out):
         self.game = g
         self.state, self.why, self.open = "on", "", True
         self.scores = True  # it was read again
         self.accept = self.settings.inbox["acceptMessages"]
         self.limits = True
         self.rev += 1
-        return out
+        self.finish(job, out)
 
     def awarded(self, job, refused):
         if job.error == EIO:
@@ -632,6 +765,7 @@ class Worker:
         game's. The wearer has to stop the worker."""
         self.state, self.why = "nostore", "other scoring rules"
         self.scores = False
+        self.web.fall()  # tick() goes on until the radio is seen down
         self.end_game()
         for job in self.jobs:
             self.reply(job, ERR["store"])
@@ -650,15 +784,18 @@ def on_request(ctx, rid, value):
         if not no_memory(e):
             raise
         out = ERR["busy"]
-    if out is z.EXIT:
-        return out
     if out is not None:
         ipc.reply(rid, out)
-    W.run()
+    return W.go()
 
 
 def tick(ctx, handle):
-    W.run()
+    try:
+        W.web.tick()
+    except Exception as e:  # noqa: BLE001
+        if not no_memory(e):
+            raise
+    return W.go()
 
 
 def start(ctx):
@@ -671,4 +808,4 @@ def on_event(ctx, kind, arg):
     if kind == EV_STORE:
         if arg == 0:
             W.given = True
-        W.run()
+        return W.go()

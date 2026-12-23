@@ -197,6 +197,18 @@ def card(board, name, topic, frame):
     board.text(121, 107, "C HIDE", 1, FG)
 
 
+def envelope(board, count):
+    """On the name card, right of its artwork: how many messages are unread,
+    and nothing else about them."""
+    board.fill(137, 26, 20, 13, GOLD)
+    board.fill(138, 27, 18, 11, BG)
+    for i in range(9):  # the flap
+        board.fill(138 + i, 27 + i, 2, 1, GOLD)
+        board.fill(154 - i, 27 + i, 2, 1, GOLD)
+    s = str(count)
+    board.text(147 - len(s) * 3, 41, s, 1, FG)
+
+
 def quiet(board, name):
     """The break screen: the name alone in the middle of the canvas."""
     board.fill(0, 0, 160, 120, BG)

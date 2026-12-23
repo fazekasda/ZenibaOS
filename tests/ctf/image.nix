@@ -1,0 +1,92 @@
+# The parts of the CTF image together (CTF19). test_image.py plays one game
+# under the shell as tufty2350-ctf has it, with every extension of its list,
+# on the unix port `port` of the shell fixtures. The radio is fake_znet.py.
+{
+  pkgs,
+  port,
+  ctf,
+}:
+let
+  fs = pkgs.lib.fileset;
+in
+pkgs.stdenv.mkDerivation {
+  name = "ctf-image-tests";
+  src = fs.toSource {
+    root = ../..;
+    fileset = fs.unions [
+      ./fake_znet.py
+      ./test_image.py
+      ../../apps/citizen
+      ../../apps/ctf
+      ../../experiment/ctf/zeniba_ctfstore.py
+      ../../experiment/ctf/zeniba_mailbox.py
+      ../../experiment/setup/zeniba_wifi_page.py
+      ../../experiment/setup/zeniba_keyboard.py
+      ../../experiment/setup/zeniba_prefs.py
+      ../../experiment/setup/zeniba_files.py
+      ../../experiment/setup/zeniba_display.py
+      ../../experiment/setup/zeniba_device.py
+      ../../experiment/setup/zeniba_power_page.py
+      ../../experiment/setup/zeniba_time_page.py
+      ../../experiment/setup/zeniba_profile.py
+      ../../experiment/setup/zeniba_system.py
+      ../../experiment/procman/zeniba_procman.py
+      ../../experiment/refapps/zeniba_power.py
+      ../../experiment/refapps/test/fake
+      ../../experiment/launcher/main.py
+      ../../experiment/launcher/zeniba_shell.py
+      ../../experiment/launcher/zeniba_ui.py
+      ../../experiment/launcher/test/shellkit.py
+      ../../experiment/launcher/test/fake
+      ../../experiment/netnative/patches/n45-shell-native-service.patch
+      ../../experiment/packages/zeniba_packages.py
+      ../../experiment/netconfig/zeniba_wifi.py
+      ../../experiment/network-service/zeniba_net.py
+      ../../experiment/network-service/zeniba_wifiscan.py
+      ../../experiment/usbdisk/zeniba_disk.py
+      ../../experiment/usbdisk/test/fake/rp2.py
+      ../../experiment/volumes/_boot_fat.py
+      ../../experiment/volumes/zeniba_volumes.py
+      ../../experiment/volumes/zeniba_settings.py
+      ../../experiment/volumes/zeniba_recovery.py
+      ../../experiment/volumes/test/s03_harness.py
+      ../../experiment/volumes/test/fake
+      ../../experiment/storage/zeniba_storage.py
+      ../../experiment/storage/test/fake/rp2.py
+      ../../experiment/storage/test/gen_layout.py
+      ../../firmware/storage/zeniba_layout.h
+    ];
+  };
+  PYTHONDONTWRITEBYTECODE = 1;
+  nativeBuildInputs = [ pkgs.python3 ];
+  dontConfigure = true;
+  buildPhase = ''
+    runHook preBuild
+    src=$(mktemp -d "$TMPDIR/src.XXXXXX")
+    fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
+    cp experiment/volumes/*.py experiment/storage/zeniba_storage.py experiment/usbdisk/zeniba_disk.py \
+      experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py experiment/network-service/*.py \
+      experiment/launcher/*.py experiment/setup/*.py experiment/procman/zeniba_procman.py \
+      experiment/refapps/*.py experiment/ctf/zeniba_*.py "$src/"
+    # As in the image: the native network service of N45, then the extension
+    # list with the store and the mailbox.
+    patch -s "$src/zeniba_shell.py" < experiment/netnative/patches/n45-shell-native-service.patch
+    ${ctf.patchShell "$src/zeniba_shell.py"}
+    mkdir -p "$src/apps"
+    cp -R apps/citizen apps/ctf "$src/apps/"
+    python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
+    cp experiment/storage/test/fake/rp2.py "$fakes/rp2_s02.py"
+    cp experiment/usbdisk/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py \
+      experiment/volumes/test/fake/shadowlog.py experiment/launcher/test/fake/*.py "$fakes/"
+    # U04's network stand-ins overlay the launcher's.
+    cp experiment/refapps/test/fake/*.py "$fakes/"
+    MICROPYPATH=".frozen:$PWD/experiment/launcher/test" ${port}/bin/micropython -X heapsize=96M \
+      tests/ctf/test_image.py "$src" "$fakes" experiment/volumes/test 2>&1 | tee test-log
+    grep -qx "test_image: ok" test-log
+    runHook postBuild
+  '';
+  installPhase = ''
+    mkdir "$out"
+    cp test-log "$out/"
+  '';
+}

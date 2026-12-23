@@ -96,7 +96,8 @@ class Env:
 
 
 def files():
-    return {path.name: path.read_bytes() for path in sorted(WWW.iterdir())}
+    """The static site. The badge's own copy adds files (test_badge_page.py)."""
+    return {path.name: path.read_bytes() for path in sorted(WWW.iterdir()) if not path.name.startswith("badge.")}
 
 
 def link(id, seed):

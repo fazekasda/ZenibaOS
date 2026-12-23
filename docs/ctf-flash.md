@@ -7,8 +7,9 @@ measured on a badge.
 
 ## Rule
 
-The reserve is 327,680 bytes (320 KiB) free in the 2 MiB firmware partition. It
-did not change.
+The reserve is 393,216 bytes (384 KiB) free in the 2 MiB firmware partition, the
+floor of V1. CTF19 raised it from the 327,680 bytes (320 KiB) of the other native
+networking images. The tables up to CTF19 count against 327,680.
 
 From this change on, every change to this image either keeps it above the
 reserve or says by how much it is short. The audit computes the free space from
@@ -24,24 +25,20 @@ if `CTF_SHORT` still states one. A shortfall needs the maintainer's agreement.
 | CTF11 image | 1,824,612 B | 272,540 B | -55,140 B |
 | Session table in `.bss`, Rust library with `opt-level = "s"` | 1,751,588 B | 345,564 B | +17,884 B |
 | 48 frozen Python modules left out | 1,621,884 B | 475,268 B | +147,588 B |
-| Rust library as one unit with link-time optimization (this image) | 1,609,376 B | 487,776 B | +160,096 B |
+| Rust library as one unit with link-time optimization (the image of CTF20) | 1,609,376 B | 487,776 B | +160,096 B |
 
 Saved in total: 215,236 bytes.
 
-What later tasks add, from a throwaway local link of this image:
+Later tasks:
 
 | Build | Free | Distance to the reserve |
 | --- | --- | --- |
-| This image | 487,776 B | +160,096 B |
-| With the radio parts of CTF12 | 466,368 B | +138,688 B |
-| With the radio parts and the CTF store (`zeniba_ctfstore`) | 459,500 B | +131,820 B |
-| With both and the mailbox at its limit of 15,788 B (arithmetic, no link) | 443,712 B | +116,032 B |
+| The image of CTF20 | 487,776 B | +160,096 B |
+| With the access point of CTF12 | 466,472 B | +138,792 B |
+| With the store and the mailbox of CTF19 (the current image), against 393,216 B | 450,112 B | +56,896 B |
 
-The radio link has the parts named in the
-[radio estimate](ctf-network.md#radio-estimate). They take 21,408 bytes here
-against 24,472 before, because the Rust part is smaller too. The open items of
-CTF12 will add to that. Pages and services of CTF08, CTF14 and CTF19 are not in
-the estimate.
+The [access point](ctf-radio.md) takes 21,304 bytes, the store and the mailbox
+of CTF19 together 16,360.
 
 ## What changed
 
@@ -57,8 +54,8 @@ Three settings and one patch apply to this image's library only
   it. A reset frees the slots in place.
 
 `opt-level = "z"` in place of `"s"` makes the library 3,844 bytes smaller. It
-needs more stack in the Wi-Fi calls (11,280 bytes against 9,832), so it is not
-used.
+needs more stack in the Wi-Fi calls (about 11,270 bytes against 9,824), so it is
+not used.
 
 ### Frozen Python
 
@@ -69,9 +66,10 @@ The image freezes the shell and what it imports, and nothing else. Left out:
 | Vendor launcher library and helpers | `badgeware` (with its parts), `board`, `easing`, `fetch`, `lsm6ds3`, `pimoroni`, `qwstpad`, `screenshot`, `secrets`, `wifi`, `hardware_test` |
 | `micropython-lib` | `requests`, `mip`, `ntptime`, `webrepl`, `ssl`, `urllib.urequest`, `umqtt.simple`, `aioble`, `datetime` |
 | `extmod/asyncio` | `asyncio` |
+| Launcher icons, until the shell imports them | `zeniba_icons` |
 | Bench experiments | `zeniba_experiment`, `zeniba_p05`, `zeniba_p08_apps`, `zeniba_p08_trace` |
 
-`CTF_UNFROZEN` in the audit lists all 48 files.
+`CTF_UNFROZEN` in the audit lists all 49 files.
 
 Why this is safe:
 
@@ -135,19 +133,21 @@ use matters:
 
 Core 0 has 12 KiB of stack. Core 1 has 16 KiB. The table has the deepest path
 through the Rust code of each call, from the disassembly. The C and Python
-frames above it, and the C callbacks below it, are not counted.
+frames above it, and the C callbacks below it, are not counted. A function that
+frees its frame before it jumps on, as the `memcpy` stub does, adds nothing. The
+access point of CTF12 did not change these figures.
 
 | Call | CTF11 build | This build |
 | --- | --- | --- |
-| `znx_http_server_reset` (frame of 22,264 B and the memory copy) | 22,360 B | 8 B |
-| `znx_wifi_join_network` | 11,200 B | 9,152 B |
-| `znx_wifi_forget_network` | 11,064 B | 9,824 B |
-| `znx_wifi_forget_all` | 11,048 B | 9,832 B |
-| `znx_wifi_poll` | 10,208 B | 9,064 B |
-| `znx_wifi_reset` | 56 B | 6,832 B |
-| `znx_http_server_open` | 112 B | 3,496 B |
-| `zeniba_sv_launch_foreground` | 104 B | 400 B |
-| `zeniba_sv_acknowledge` | 112 B | 392 B |
+| `znx_http_server_reset` (frame of 22,264 B and the memory copy) | 22,344 B | 8 B |
+| `znx_wifi_join_network` | 11,192 B | 9,144 B |
+| `znx_wifi_forget_network` | 11,056 B | 9,816 B |
+| `znx_wifi_forget_all` | 11,040 B | 9,824 B |
+| `znx_wifi_poll` | 10,200 B | 9,056 B |
+| `znx_wifi_reset` | 56 B | 6,816 B |
+| `znx_http_server_open` | 112 B | 3,488 B |
+| `zeniba_sv_launch_foreground` | 88 B | 240 B |
+| `zeniba_sv_acknowledge` | 96 B | 232 B |
 
 Two findings:
 
@@ -169,8 +169,12 @@ The count for the second finding:
 | Sum, at least | 13,768 B | 12,528 B |
 | Core 0 stack | 12,288 B | 12,288 B |
 
-Interrupts use the same stack. The radio's poll (`cyw43_poll_func`) can add 1,320
-to 1,408 bytes.
+Interrupts use the same stack, and they are not in this sum. PendSV runs the radio's
+poll (`cyw43_poll_func`) with lwIP. On the station it can add up to 4,528 bytes: 3,504
+for one packet, and more if others come in while the driver waits for the radio. About
+2,600 bytes of that are the stock mDNS responder. One more interrupt can add 288. The
+processor saves 108 bytes for each of the two.
+[ctf-radio.md](ctf-radio.md#stack-of-core-0) has the measurement.
 
 Nothing reports the overflow:
 
@@ -181,10 +185,59 @@ Nothing reports the overflow:
   unused and the overflow does no harm. Without PSRAM it holds the end of the
   Python heap, and the overflow overwrites objects there.
 - `stack_peak` in `_zeniba.stats()` cannot show more than 12,288. That value means
-  that the stack overflowed.
+  that the stack was used to its end or overflowed. A lower value does not rule an
+  overflow out: it is the deepest word that was changed, and a function does not write
+  to every word of its frame.
 
 No V1 image has this path. V1's Wi-Fi settings are Python code. V1 badge runs used
 up to 4,864 bytes of this stack.
+
+### The store and the mailbox
+
+Both run on core 0 and write files: the store in the shell's step, the mailbox in
+the step, in Citizen's calls and on the Settings page. Their deepest call is a rename
+on the private volume. From `os.rename` down it takes 2,576 bytes: through the VFS,
+`mp_vfs_lfs2_rename`, `lfs2_rename`, the repair of orphans
+(`lfs2_fs_deorphan`), a compaction with a split (`lfs2_dir_split`,
+`lfs2_dir_compact`), a program with its read back (`lfs2_bd_prog`, `lfs2_bd_cmp`)
+and the block device. A rename on the public FAT takes 2,296.
+
+The deepest ways to that rename:
+
+- Set PIN in Settings: 15 Python frames, from `main.py` to the mailbox's `_put`.
+- An award: 12 Python frames, through the store's `step` hook.
+- `unlock()` and `delete()` in [Citizen's inbox](ctf-citizen.md#the-inbox): 12 Python
+  frames, from `main.py` to the mailbox's `_put`. `mark()` takes 11. Citizen's
+  `main.py` makes each of these calls from its timer callback.
+
+| Part, in bytes | Set PIN | Award | Citizen |
+| --- | --- | --- | --- |
+| Port startup | 216 | 216 | 216 |
+| Python frames, 184 to 248 each | 3,056 | 2,504 | 2,504 |
+| Closure, method and `fn(*args)` calls, and for Citizen the C under its callback | 240 | 328 | 600 |
+| The rename | 2,576 | 2,576 | 2,576 |
+| One other interrupt, with what the processor saves | 396 | 396 | 396 |
+| PendSV on the station, with what the processor saves | 4,636 | 4,636 | 4,636 |
+| **Sum on the station** | 11,120 | 10,656 | 10,928 |
+| Free of 12,288 on the station | 1,168 | 1,632 | 1,360 |
+| Sum with the hotspot up, where PendSV takes 3,068 | 9,552 | 9,088 | 9,360 |
+| Free of 12,288 with the hotspot up | 2,736 | 3,200 | 2,928 |
+
+The audit of the access point asks for 3,072 free bytes. Only an award with the hotspot
+up leaves more, by 128 bytes. V1 writes its settings with the same rename.
+
+Citizen's 12 frames are taken at the award's figure for 12 frames, not one by one.
+At 248 bytes each they would take 472 bytes more. One branch of `delete()`, which
+removes a file left from an earlier write, is 13 frames deep and only opens a file.
+Citizen's `list()`, `read()` and `unread()` are up to about 19 frames deep, write
+nothing and are not summed. The [inbox test](../tests/citizen/test_inbox.py) checks the
+number of frames down to the write, not the bytes.
+
+This is a hand count from the disassembly and the compiled Python of this image. No
+check repeats it. It leaves out a garbage collection inside the call, its finalisers,
+and raising or printing an exception. None of these sums has room for much of that.
+Core 0 does not fault on an overrun: it writes below its stack, and nothing reports it.
+Nothing was measured on a badge.
 
 ### Open bench runs
 
@@ -192,8 +245,10 @@ None of these has run:
 
 - Boot, launcher, Clock and Minutely with this image, and the stack watermarks of
   both cores.
+- The stack watermark after a settings save, an award, a PIN change, and an unlock
+  and a delete in Citizen.
 - Join, save, forget one and forget all networks in Settings, then the core 0
-  watermark, `stack_peak`. 12,288 means overflow.
+  watermark, `stack_peak`. 12,288 means the end was reached. Less proves nothing.
 - Worker start times against `WORKER_START_MS`.
 - Soft reset, Sleep and USB entry during a transfer, with the watchdog cover
   armed.

@@ -106,10 +106,12 @@ not changed by N81.
 
 The CTF image audit (CTF11) runs with `--ctf`, against the N45 image, the V1
 candidate and the HTTP subset image (`tufty2350-ctf`, which links the HTTP
-server and its lwIP transport). It checks the flash layout, the V1 digest and
-the image's own version string and board name, that the server and the
-transport that feeds it are linked, and that no WebSocket, mDNS, portal,
-discovery, radio claim, WLAN alias or access point symbol is.
+server and its lwIP transport). It keeps CTF_FREE_MIN, 384 KiB, free. It checks the flash layout, the V1 digest and
+the image's own version string and board name, that the server, the
+transport that feeds it and the radio binding are linked, and that no
+WebSocket, mDNS, portal, discovery or WLAN alias symbol is. lwIP's pools must
+be those of ctf/znet_ctf_lwip.h (`--lwip-options`). The access point is the
+subject of ctf/ap.py.
 The frozen set must be the N45 set without CTF_UNFROZEN, and the HTTP session
 table must be in .bss (CTF20). Firmware use, free space, static SRAM, the GC heap
 and the static SRAM of the server and the transport are pinned in CTF_PINS. The
@@ -133,7 +135,7 @@ import sys
 
 # The current-build table of docs/v1-qualification.md records this UF2
 # digest for the V1 candidate. The frozen sources must keep building it.
-V1_UF2_SHA256 = "4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb"
+V1_UF2_SHA256 = "254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8"
 V1_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"
 NN_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS netnative)"
 V1_VERSION = "bw-1.29.0-gc-zenibaos-v1-candidate"
@@ -1290,11 +1292,14 @@ def budget_lines(nn, cand, nn_cfg, cand_cfg, nn_free, cand_free, nn_use, cand_us
     return rows
 
 
-def config(source):
-    """The lwIP and TLS values from one image source tree."""
+def config(source, options=None):
+    """The lwIP and TLS values from one image source tree. options is a header that
+    an image includes at the end of its lwipopts.h (CTF12)."""
     root = source / "micropython"
     target = {n: str(v) for n, (v, _, _) in TARGET_MACROS.items()}
     lwip_defs = preprocess(root, LWIP_HEADERS, target)
+    if options is not None:
+        lwip_defs = preprocess(options.parent, (options.name,), lwip_defs)
     tls_defs = preprocess(root, TLS_HEADERS, target)
     return {"lwip": values(lwip_defs, LWIP_REPORT), "tls": values(tls_defs, TLS_REPORT)}
 
@@ -1335,8 +1340,8 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # images link: firmware use +1,328 bytes, static SRAM +40 bytes (the cover's
 # state, with the two guest scratch words it saves), GC heap -40 bytes.
 FULL_PINS = {
-    "firmware_use": 1912060,
-    "free": 185092,
+    "firmware_use": 1917208,
+    "free": 179944,
     "static_sram": 419756,
     "gc_heap": 92240,
     "ws_static": 35370,
@@ -1565,6 +1570,11 @@ CTF_FEATURE_SYMBOLS = (
     ("transport step", "znhl_step"),
     ("transport stop", "znhl_stop"),
     ("TCP listen leaf", "zn_tcp_listen_open"),
+    # CTF12: the radio binding. ctf/ap.py looks at it more closely.
+    ("radio binding", "znr_bind"),
+    ("radio start", "znrc_start"),
+    ("radio step", "znrc_step"),
+    ("radio stop", "znrc_stop"),
 )
 # Symbols of what the image leaves out, by the prefix of each source file's
 # exported names. The stock mDNS responder of lwIP (mdns_resp_*) is part of
@@ -1574,25 +1584,28 @@ CTF_ABSENT_PREFIXES = (
     ("mDNS", ("zn_mdns_",)),
     ("portal", ("znpt_", "znx_portal_", "zn_portal_", "_ZN8zenibaos3net3ffi6portal")),
     ("discovery", ("znd_",)),
-    ("radio", ("znr_", "zrb_", "znw_", "zn_ap_", "znx_radio_", "_ZN8zenibaos3net3ffi5radio")),
+    ("WLAN alias", ("znw_",)),
 )
 CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
-# Measured on the image of this change (CTF20).
+# Measured on the image of this change (CTF12 and CTF13).
 CTF_PINS = {
-    "firmware_use": 1609376,
-    "free": 487776,
-    "static_sram": 338320,
-    "gc_heap": 173676,
+    "firmware_use": 1647040,
+    "free": 450112,
+    "static_sram": 365024,
+    "gc_heap": 146972,
     "http_static": 43888,
-    "transport_static": 3664,
+    "transport_static": 3668,
 }
-# The bytes that the image may be short of FREE_MIN_NETNATIVE. The audit works
+# What this image keeps free (CTF19): the V1 floor of 384 KiB, which is more
+# than the reserve of the other native networking images.
+CTF_FREE_MIN = FREE_MIN
+# The bytes that the image may be short of CTF_FREE_MIN. The audit works
 # out the verdict from the image. A change that takes the image below the reserve
 # fails until it states here by how many bytes, and in docs/ctf-flash.md why.
 CTF_SHORT = 0
 # The same words with and without a stated shortfall: the check in default.nix
 # looks for them.
-CTF_RESERVE_LABEL = "ctf: the image keeps the 320 KiB reserve, less the stated shortfall"
+CTF_RESERVE_LABEL = "ctf: the image keeps 384 KiB free, less the stated shortfall"
 # The frozen modules of the N45 image that this one leaves out (CTF20), because
 # nothing in it reaches them. ctf/frozen.py checks that on the sources.
 CTF_UNFROZEN = (
@@ -1608,9 +1621,13 @@ CTF_UNFROZEN = (
     "qwstpad.py", "screenshot.py", "secrets.py", "wifi.py", "badgeware/__init__.py",
     "badgeware/badge.py", "badgeware/filesystem.py", "badgeware/math.py", "badgeware/memory.py",
     "badgeware/rtc.py", "badgeware/state.py", "badgeware/text.py",
+    # GH01 launcher icons, which nothing in this image imports yet
+    "zeniba_icons.py",
     # bench experiments
     "zeniba_experiment.py", "zeniba_p05.py", "zeniba_p08_apps.py", "zeniba_p08_trace.py",
 )
+# The CTF's own frozen modules (CTF19): the store and the mailbox.
+CTF_FROZEN = ("zeniba_ctfstore.py", "zeniba_mailbox.py")
 # The session table of the HTTP server. It starts as zeros, so it must not
 # have a copy in flash.
 CTF_SESSION_TABLE = "_ZN8zenibaos3net3ffi11http_server4HTTP"
@@ -1637,10 +1654,10 @@ def ctf_feature_checks(elf, frozen_ctf, frozen_n45):
                 f"undefined {sorted(elf.undefined)[:5]}"))
     back = sorted(set(frozen_ctf) & set(CTF_UNFROZEN))
     out.append((not back, "ctf: no frozen module that was left out is back", f"present {back[:5]}"))
-    expected = sorted(m for m in frozen_n45 if m not in CTF_UNFROZEN)
+    expected = sorted([m for m in frozen_n45 if m not in CTF_UNFROZEN] + list(CTF_FROZEN))
     out.append((sorted(m for m in frozen_ctf if m not in back) == expected
                 and set(CTF_UNFROZEN) <= set(frozen_n45),
-                "ctf: the other frozen modules are those of the N45 image",
+                "ctf: the other frozen modules are those of the N45 image, the store and the mailbox",
                 f"ctf {len(frozen_ctf)}, N45 {len(frozen_n45)}, left out {len(CTF_UNFROZEN)}, "
                 f"differing {sorted(set(expected) ^ set(frozen_ctf))[:5]}"))
     return out
@@ -1657,9 +1674,9 @@ def ctf_table_checks(elf):
 
 def ctf_verdict(measured):
     """The free space against the reserve, in words."""
-    distance = measured["free"] - FREE_MIN_NETNATIVE
-    verdict = reserve_verdict(measured["free"], FREE_MIN_NETNATIVE)
-    return f"{measured['free']} bytes free, {verdict} the 320 KiB reserve, distance {distance:+d} bytes"
+    distance = measured["free"] - CTF_FREE_MIN
+    verdict = reserve_verdict(measured["free"], CTF_FREE_MIN)
+    return f"{measured['free']} bytes free, {verdict} the 384 KiB reserve, distance {distance:+d} bytes"
 
 
 def ctf_pin_checks(measured):
@@ -1670,7 +1687,7 @@ def ctf_pin_checks(measured):
         got = measured[name]
         out.append((got == value, f"ctf: {name} is the pinned measurement",
                     f"measured {got}, pinned {value}"))
-    short = max(0, FREE_MIN_NETNATIVE - measured["free"])
+    short = max(0, CTF_FREE_MIN - measured["free"])
     out.append((short == CTF_SHORT, CTF_RESERVE_LABEL,
                 f"{ctf_verdict(measured)}, stated shortfall {CTF_SHORT}"))
     return out
@@ -1744,7 +1761,7 @@ def ctf_main(args):
     measured = measure(ctf_elf, ctf_facts, ctf_map_path, fw[0])
     n45 = measure(nn_elf, nn_facts, nn_map_path, fw[1])
     try:
-        cfg = config(args.source)
+        cfg = config(args.source, args.lwip_options)
     except Unresolved as e:
         check(False, "the configuration headers resolve", str(e))
         return finish(args.out)
@@ -1815,6 +1832,8 @@ def main():
                    help="audit the CTF11 image (--ctf-image) against --image and --candidate")
     p.add_argument("--ctf-image", type=pathlib.Path,
                    help="the HTTP subset image derivation for --ctf")
+    p.add_argument("--lwip-options", type=pathlib.Path,
+                   help="ctf/znet_ctf_lwip.h, which the --ctf image includes in its lwipopts.h")
     args = p.parse_args()
 
     if args.full:
@@ -1824,7 +1843,8 @@ def main():
         return full_main(args)
 
     if args.ctf:
-        for name in ("ctf_image", "image", "candidate", "source", "layout", "layout_header", "out"):
+        for name in ("ctf_image", "image", "candidate", "source", "layout", "layout_header",
+                     "lwip_options", "out"):
             if getattr(args, name) is None:
                 p.error(f"--ctf needs --{name.replace('_', '-')}")
         return ctf_main(args)

@@ -48,7 +48,7 @@
 // the record and run as before. Still open, and listed in znet_radio_lifecycle.h,
 // requirement 3: the join-with-save outcome (its profile write runs in the poll), the
 // admission of the service swap, and a record that is reverted rather than forgotten.
-// No image links this file yet.
+// Only the CTF image links this file (CTF12).
 
 #ifndef ZENIBA_NET_RADIO_ADMISSION_H
 #define ZENIBA_NET_RADIO_ADMISSION_H

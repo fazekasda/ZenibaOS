@@ -8,13 +8,16 @@
 #            and isolation checks. Nothing here changes the default V1
 #            package, the benchmark image list or any V1 artifact.
 # ctfImage:  the image plus the HTTP server (N68) and its lwIP transport
-#            (ctf/znet_http_lwip.c), under its own name (CTF11). No radio
-#            binding. docs/ctf-network.md has the figures. CTF20 builds its
+#            (ctf/znet_http_lwip.c), under its own name (CTF11), and the
+#            game's access point (CTF12). docs/ctf-network.md has the figures. CTF20 builds its
 #            Rust library for size and leaves out frozen Python that nothing
 #            reaches (docs/ctf-flash.md).
 # ctfCheck:  audit.py --ctf on that image: identity, linked and absent
 #            symbols, pinned figures, the computed reserve verdict, and
-#            three mutants. Then ctf/frozen.py on its frozen sources.
+#            three mutants. ctf/ap.py: the access point's code, which the
+#            other images do not have, port 67, lwIP's memory and core 0's
+#            stack, and two mutants. Then ctf/frozen.py on its frozen sources.
+# ctfRadioTests: that access point on the host, with a model of the radio chip.
 # ctfRustTests: the crate's tests and the supervisor's C host tests with the
 #            patch and settings of that image's Rust library.
 # check:     test/audit/test_audit.py, then audit.py against this image
@@ -72,10 +75,11 @@
 # dhcpTests: patches/n50-ap-dhcp-server.patch, the AP-only DHCP server
 #            (N50), on a copy of the pinned netutils server over the pinned
 #            lwIP core, IPv4 only and dual stack: bind failure, AP scope,
-#            options, lease reuse, saturation, redaction, deinit, malformed
+#            options, lease reuse, saturation, leases of clients that
+#            left, redaction, deinit, malformed
 #            input, long idle expiry, the lwIP DHCP client, a differential
 #            against the stock server, Arm compiles against the pico-sdk
-#            clock and mutants. No image applies the patch.
+#            clock and mutants. Only the CTF images apply the patch.
 # queueTests: firmware/net/queue.c, the guest to core 0 command queue
 #            (N11), under ASan and UBSan, TSan and plain, plus planted
 #            mutants of the queue that named cases must catch.
@@ -397,6 +401,7 @@
   candidate,
   reference,
   netconfig,
+  ctf,
 }:
 let
   fs = pkgs.lib.fileset;
@@ -814,6 +819,23 @@ CMAKE
     for p in ${./patches/ctf11-service-http.patch} ${./patches/ctf11-runtime-http.patch}; do
       patch -s -p3 --fuzz=0 --no-backup-if-mismatch -d "$out/runtime" < "$p"
     done
+    # CTF12: the access point of the game. ctf/znet_ctf_radio.c hands the radio
+    # from the station of the network service to the radio runtime and back.
+    cp ${./ctf/znet_ctf_radio.c} "$out/runtime/znet_ctf_radio.c"
+    cp ${./ctf/znet_ctf_radio.h} "$out/runtime/znet_ctf_radio.h"
+    cp ${./ctf/znet_ctf_guard.c} "$out/runtime/znet_ctf_guard.c"
+    cp ${./ctf/znet_ctf_guard.h} "$out/runtime/znet_ctf_guard.h"
+    for p in ${./patches/ctf12-service-radio.patch} ${./patches/ctf12-runtime-radio.patch}; do
+      patch -s -p3 --fuzz=0 --no-backup-if-mismatch -d "$out/runtime" < "$p"
+    done
+    # Every caller duty that znet_radio_lifecycle.h lists has its call.
+    for call in 'znrc_start(&radio_port);' 'znrc_stop();' 'znrc_step();'; do
+      test "$(grep -cxF "    $call" "$out/runtime/zeniba_net_service.c")" -eq 1
+    done
+    for call in znr_lifecycle_boot znr_lifecycle_resume znr_lifecycle_quiesce \
+      znr_lifecycle_poll znr_radio_service_step; do
+      test "$(grep -c "$call(" "$out/runtime/znet_ctf_radio.c")" -eq 1
+    done
     # Every caller duty that znet_http_server.h lists has its call.
     test "$(grep -c '^ *znht_owner_stopped(cmd->slot, ' "$out/runtime/zeniba_runtime.c")" -eq 2
     test "$(grep -c '^    znht_owner_stopped(' "$out/runtime/zeniba_net_service.c")" -eq 1
@@ -834,6 +856,27 @@ target_compile_definitions(usermod_zeniba INTERFACE ZNET_WITH_HTTP_SERVER)
 list(APPEND MICROPY_CPP_DEF_EXTRA ZNET_WITH_HTTP_SERVER)
 set_source_files_properties(''${CMAKE_CURRENT_LIST_DIR}/znet_http_server.c PROPERTIES
     COMPILE_OPTIONS "-Wno-error=maybe-uninitialized")
+
+# ZenibaOS CTF12: the access point's radio runtime. The definitions hold for the
+# whole image: the adapter, the Settings service and the driver must agree.
+target_sources(usermod_zeniba INTERFACE
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_radio.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_radio_dispatch.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_radio_service.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_radio_board.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_radio_runtime.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_radio_lifecycle.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_radio_admission.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_saved_join.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_ctf_radio.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_ctf_guard.c
+    ''${CMAKE_CURRENT_LIST_DIR}/../net/ap.c
+)
+target_include_directories(usermod_zeniba INTERFACE ''${MICROPY_DIR}/shared/netutils)
+target_compile_definitions(usermod_zeniba INTERFACE
+    ZNET_WITH_RADIO ZNR_RADIO_LIFECYCLE=1 ZNR_HOTSPOT_ONLY=1 ZRB_STOCK_AP_DHCP_OFF=1)
+list(APPEND MICROPY_CPP_DEF_EXTRA
+    ZNET_WITH_RADIO ZNR_RADIO_LIFECYCLE=1 ZNR_HOTSPOT_ONLY=1 ZRB_STOCK_AP_DHCP_OFF=1)
 CMAKE
   '';
 
@@ -847,7 +890,8 @@ CMAKE
     CARGO_PROFILE_RELEASE_LTO = "fat";
   };
 
-  # The runtime library with the HTTP server FFI and no other optional one.
+  # The runtime library with the HTTP server and radio FFI and no other
+  # optional one.
   # CTF20: built with that profile, and with the HTTP session table in .bss.
   # Both hold for this library only, so no other image moves.
   ctfRuntimeLib = netRuntimeLib.overrideAttrs (old: ctfRustProfile // {
@@ -858,7 +902,7 @@ CMAKE
       assert pkgs.lib.hasInfix "-- --cfg zeniba_net_service\n" old.buildPhase;
       builtins.replaceStrings
         [ "-- --cfg zeniba_net_service\n" ]
-        [ "-- --cfg zeniba_net_service --cfg zeniba_http_server\n" ]
+        [ "-- --cfg zeniba_net_service --cfg zeniba_http_server --cfg zeniba_radio_ffi\n" ]
         old.buildPhase;
   });
 
@@ -883,6 +927,8 @@ CMAKE
     "python/hardware_test.py"
     # Bench experiments of P04, P05 and P08. The driver of the last one is
     # gone from the native images already.
+    # GH01's launcher icons: the shell of this image does not import them yet.
+    "zeniba/zeniba_icons.py"
     "zeniba/zeniba_experiment.py"
     "zeniba/zeniba_p05.py"
     "zeniba/zeniba_p08_apps.py"
@@ -922,6 +968,21 @@ CMAKE
       sed -i 's|"Pimoroni Tufty 2350 (ZenibaOS netnative)"|"Pimoroni Tufty 2350 (ZenibaOS CTF)"|' $board/mpconfigboard.h
       grep -q '"Pimoroni Tufty 2350 (ZenibaOS CTF)"' $board/mpconfigboard.h
 
+      # ZenibaOS CTF12: one way to start an access point, and one DHCP server.
+      # The driver starts it with WPA2 only and after a hook that checks the radio
+      # (ctf/znet_ctf_radio.c), and it starts no DHCP server at all.
+      # Python has no access point interface and no raw driver call.
+      patch -s -p1 --fuzz=0 -d micropython < ${./patches/n50-ap-dhcp-server.patch}
+      patch -s -p1 --fuzz=0 -d micropython < ${./patches/ctf12-network-cyw43.patch}
+      patch -s -p1 --fuzz=0 -d micropython/lib/cyw43-driver < ${./patches/ctf12-cyw43-ap.patch}
+      ! grep -q 'dhcp_server_init' micropython/lib/cyw43-driver/src/*.c
+
+      # ZenibaOS CTF12: lwIP's pools and heap of this image alone.
+      cp ${./ctf/znet_ctf_lwip.h} micropython/ports/rp2/lwip_inc/znet_ctf_lwip.h
+      substituteInPlace micropython/ports/rp2/lwip_inc/lwipopts.h --replace-fail \
+        '#include "pico/rand.h"' '#include "pico/rand.h"
+      #include "znet_ctf_lwip.h"'
+      grep -qx '#include "znet_ctf_lwip.h"' micropython/ports/rp2/lwip_inc/lwipopts.h
       # ZenibaOS CTF20: leave out the frozen Python that nothing reaches. The
       # manifest must still be the one that ctfManifest was made from.
       for m in ${pkgs.lib.concatStringsSep " " ctfUnfrozen}; do
@@ -939,6 +1000,13 @@ CMAKE
       freeze("../modules/common/")
       freeze("../modules/zeniba/")'
       cp ${ctfManifest} $board/manifest.py
+
+      # ZenibaOS CTF19: freeze the store and the mailbox and attach them.
+      ${pkgs.lib.concatMapStrings (m: ''
+        test ! -e tufty2350/modules/zeniba/${baseNameOf m}
+        install -m644 ${m} tufty2350/modules/zeniba/${baseNameOf m}
+      '') ctf.modules}
+      ${ctf.patchShell "tufty2350/modules/zeniba/zeniba_shell.py"}
     '';
     # The sources and the built-in names go beside the image, so that the
     # check can plant defects in a copy.
@@ -966,7 +1034,7 @@ CMAKE
         ]
         old.installPhase;
     meta = old.meta // {
-      description = "The native image with the HTTP server and its transport and no other network feature (CTF11); an experimental image, never the default";
+      description = "The native image with the HTTP server, the access point and the CTF's store and mailbox (CTF11, CTF12, CTF19); an experimental image, never the default";
     };
   });
 
@@ -1133,10 +1201,23 @@ CMAKE
         cp mutant-ws.txt "$out/mutant-ws.txt"
       '';
 
+  # The audit of the access point (CTF12), with its stack reader beside it.
+  ctfAudit = fs.toSource {
+    root = ./ctf;
+    fileset = fs.unions [
+      ./ctf/ap.py
+      ./ctf/stack.py
+    ];
+  };
+
   # CTF11: the HTTP subset image against the N45 image and the V1 candidate.
   # Three mutants must fail: the N45 image and the full image under the CTF
-  # file names, and a map with 1 KiB more HTTP server SRAM. Then the frozen
-  # sources of the image with ctf/frozen.py, and six defects in a copy (CTF20).
+  # file names, and a map with 1 KiB more HTTP server SRAM.
+  # CTF12: ctf/ap.py on this image, and on the others for none of its access point. A
+  # frame of 4,000 bytes in the DHCP server must fail, and so must an open call
+  # through a pointer.
+  # CTF20: the frozen sources of the image with ctf/frozen.py, and six defects in a
+  # copy.
   ctfCheck =
     pkgs.runCommand "check-tufty2350-ctf"
       {
@@ -1148,11 +1229,12 @@ CMAKE
       ''
         python3 -I ${./test/audit/test_audit.py} --audit ${./audit.py} > audit-tests.txt \
           || { cat audit-tests.txt; exit 1; }
+        python3 -I ${./test/audit/test_ap.py} --ctf ${ctfAudit} > ap-tests.txt || { cat ap-tests.txt; exit 1; }
         audit() {
           python3 -I ${./audit.py} --ctf --ctf-image "$1" --image ${image} \
             --candidate ${cand} --source ${image.src} \
             --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
-            --out "$2" > "$2.txt" 2>&1
+            --lwip-options ${./ctf/znet_ctf_lwip.h} --out "$2" > "$2.txt" 2>&1
         }
         # mutant NAME LABEL...: the audit must fail, on each of these labels.
         mutant() {
@@ -1182,15 +1264,52 @@ CMAKE
           "no WebSocket symbol is linked" "no mDNS symbol is linked" \
           "no portal symbol is linked" "no discovery symbol is linked" \
           "no frozen module that was left out is back" "the HTTP session table is in .bss" \
-          "the image keeps the 320 KiB reserve, less the stated shortfall"
+          "the image keeps 384 KiB free, less the stated shortfall"
         ! grep -qF 'FAIL  ctf: HTTP server reply is linked' out-full.txt
         mutant map "http_static is the pinned measurement"
         test "$(grep -c '^FAIL' out-map.txt)" -eq 1
+
+        # ap DIRECTORY [ARGUMENT...]
+        ap() {
+          dir=$1; shift
+          python3 -I ${ctfAudit}/ap.py --image "$dir" --name zenibaos-ctf \
+            --audit ${./audit.py} --lwip-options ${./ctf/znet_ctf_lwip.h} "$@"
+        }
+        ap ${ctfImage} --without ${cand}/zenibaos-v1-candidate.elf \
+          --without ${image}/zenibaos-netnative.elf --without ${fullImage}/zenibaos-netnative.elf \
+          > ap.txt || { cat ap.txt; exit 1; }
+        cat ap.txt
+        # ap_mutant NAME LABEL: ap.py must fail on ap-planted/zenibaos-ctf.*, with this alone.
+        ap_mutant() {
+          if ap ap-planted > "ap-$1.txt"; then
+            echo "ap.py passed the mutant $1"; cat "ap-$1.txt"; exit 1
+          fi
+          test "$(grep -c '^FAIL' "ap-$1.txt")" -eq 1 && grep -qF "FAIL  zenibaos-ctf: $2" "ap-$1.txt" \
+            || { echo "mutant $1: not $2 alone"; cat "ap-$1.txt"; exit 1; }
+        }
+        mkdir ap-planted
+        cp ${ctfImage}/zenibaos-ctf.elf ap-planted/
+        awk '/<dhcp_server_process>:$/ { on = 1 }
+             on && sub(/sub(\.w|w)?[ \t]+sp, sp, #[0-9]+/, "sub.w\tsp, sp, #4000") { on = 0; done = 1 }
+             { print } END { exit !done }' ${ctfImage}/zenibaos-ctf.dis > ap-planted/zenibaos-ctf.dis
+        ap_mutant frame "core 0's stack is within its limits"
+        grep -q 'PendSV, access point takes' ap-frame.txt
+        awk '/<zrb_dhcp_start>:$/ { on = 1 }
+             on && sub(/bl[ \t]+[0-9a-f]+ <dhcp_server_init>/, "blx\tr3") { on = 0; done = 1 }
+             { print } END { exit !done }' ${ctfImage}/zenibaos-ctf.dis > ap-planted/zenibaos-ctf.dis
+        if ap ap-planted > ap-pointer.txt; then echo "ap.py passed an open pointer call"; exit 1; fi
+        grep -q 'zrb_dhcp_start calls through a pointer that CALLS does not name' ap-pointer.txt
+        grep -q 'FAIL  zenibaos-ctf: only the radio runtime starts a DHCP server' ap-pointer.txt
+
         # The frozen modules, by their imports.
         frozen() {
           python3 -I ${./ctf/frozen.py} --sources "$1" \
             --builtins ${ctfImage}/share/zenibaos/builtins.txt
         }
+        # CTF19: the frozen store and mailbox are the tested sources.
+        ${pkgs.lib.concatMapStrings (m: ''
+          cmp ${m} ${ctfImage}/share/zenibaos/frozen/${baseNameOf m}
+        '') ctf.modules}
         frozen ${ctfImage}/share/zenibaos/frozen > frozen.txt || { cat frozen.txt; exit 1; }
         : > frozen-mutants.txt
         # planted FILE LINE PROBLEM: that line at the end of a copy of FILE.
@@ -1211,6 +1330,7 @@ CMAKE
         cat frozen-mutants.txt
         mkdir "$out"
         cp frozen.txt frozen-mutants.txt "$out/"
+        cp ap-tests.txt ap.txt ap-frame.txt ap-pointer.txt "$out/"
         cp audit-tests.txt ctf-out.txt out-n45.txt out-full.txt out-map.txt "$out/"
         cp ctf-out/report.txt "$out/ctf-report.txt"
         cp ctf-out/budget.txt "$out/ctf-budget.txt"
@@ -1625,7 +1745,8 @@ PYDUP
       fi
       grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' test-log
       cargo rustc --offline --locked --release --lib --features vm,net_native \
-        --target-dir "$TMPDIR/target" -- --cfg zeniba_net_service --cfg zeniba_http_server
+        --target-dir "$TMPDIR/target" -- --cfg zeniba_net_service --cfg zeniba_http_server \
+        --cfg zeniba_radio_ffi
       lib="$TMPDIR/target/release/libzenibaos.a"
       host() {
         t=$1
@@ -2084,11 +2205,11 @@ PYDUP
 
   # N50: patches/n50-ap-dhcp-server.patch, the AP-only DHCP server, applied
   # to a copy of the pinned shared/netutils/dhcpserver.c and run over the
-  # pinned lwIP core. Needs no image and no unix port. 3 source checks, 13
+  # pinned lwIP core. Needs no image and no unix port. 3 source checks, 14
   # cases in the sanitized run, 3 builds (IPv4 sanitized and plain, dual
   # stack sanitized), the differential against the stock server, 2 Arm
-  # compiles against the pico-sdk clock and 26 mutants. No image applies the
-  # patch; enabling it is the mode switch's and the image rows' job.
+  # compiles against the pico-sdk clock and 30 mutants. Only the CTF images
+  # apply the patch (CTF12).
   dhcpTests =
     pkgs.runCommandCC "check-netnative-dhcp-tests"
       {
@@ -2114,7 +2235,7 @@ PYDUP
         cat test-log
         [ "$status" -eq 0 ]
         ! grep -q '^FAIL ' test-log
-        test "$(grep -c '^ok   ' test-log)" -eq 48
+        test "$(grep -c '^ok   ' test-log)" -eq 53
         grep -qx 'dhcp host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
@@ -2122,7 +2243,7 @@ PYDUP
         grep -qx 'ok   build dual stack sanitized (status 0)' test-log
         grep -qx 'ok   build arm (cortex-m33, soft-float, LWIP_IPV6 0, pico-sdk clock)' test-log
         grep -qx 'ok   build arm (cortex-m33, soft-float, LWIP_IPV6 1, pico-sdk clock)' test-log
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 26
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 30
         grep -qx 'dhcp harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"
@@ -3264,6 +3385,61 @@ PYDUP
       cp test-log mutant-polling.log mutant-handover.log "$out/"
     '';
   };
+
+  # CTF12: the access point of the CTF image on the unix port: the network service, the radio runtime, the rules, the HTTP server, lwIP,
+  # the DHCP server and the driver, all with the image's patches, on a model of the
+  # radio chip with phones. run.sh builds and catches the mutants.
+  ctfRadioTests = pkgs.stdenv.mkDerivation (ctfRustProfile // {
+    name = "check-netnative-ctf-radio-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./ctf
+        ./patches/ctf11-service-http.patch
+        ./patches/ctf12-service-radio.patch
+        ./patches/ctf20-session-zero.patch
+        ./patches/ctf12-cyw43-ap.patch
+        ./patches/ctf12-network-cyw43.patch
+        ./patches/n50-ap-dhcp-server.patch
+        ./patches/lwip-dns-flush.patch
+        ./test/native/ctf_radio
+        ./test/native/http_transport
+        ./test/native/service_host
+        ./test/native/service_workflow/usermod
+        ./test/native/shutdown_cover
+        ./test/native/tls_client/shim
+        ./test/profile/usermod/zpvtest/modzpvtest.c
+        ../launcher/test/unix/zsv
+        ../../firmware/net
+        ../../firmware/runtime
+        ../../firmware/usbdisk
+        ../../firmware/storage
+        ../../firmware/Cargo.toml
+        ../../firmware/Cargo.lock
+        ../../firmware/src
+      ];
+    };
+    nativeBuildInputs = [
+      rust
+      pkgs.python3
+    ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash experiment/netnative/test/native/ctf_radio/run.sh \
+        "$PWD" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+        ${pinned.mbedtls} "$TMPDIR/ctf-radio" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      grep -qE '^ctf radio: ok \(347 scenarios, ' test-log
+      test "$(grep -c '^ok   mutant [a-z0-9]* caught$' test-log)" -eq 24
+      grep -qx 'ctf radio mutants: ok' test-log
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  });
 
   # CTF11: the HTTP server of the CTF image end to end on the unix port: the
   # patched network service, the binding, the Rust session rules, the lwIP
@@ -4922,7 +5098,7 @@ CMAKE
       '';
 
   # N86: the production radio service adapter (firmware/runtime/znet_radio_service.c)
-  # over the N84 radio rules, with 27 fake-port scenarios and ten planted
+  # over the N84 radio rules, with 33 fake-port scenarios and 15 planted
   # mutants of the adapter. Host only; needs no unix port or image.
   radioServiceTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-radio-service-tests";
@@ -4954,7 +5130,7 @@ CMAKE
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'radio service adapter host tests: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 14
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 15
       mkdir "$out"
       cp test-log "$out/"
     '';
@@ -5056,7 +5232,8 @@ CMAKE
   # follow-up: the wipe on the pre-boot quiesce and the failed VM reset, the port lock
   # released after every scenario, and a dropped pending copy forgets the record,
   # 8 scenarios and 5 mutants; N93 review: the record forget and the copy drop run
-  # with the port lock held, 2 mutants; 40 scenarios and 25 mutants in all; a mutant
+  # with the port lock held, 2 mutants; CTF12: the resume, 3 scenarios and
+  # 5 mutants; 43 scenarios and 30 mutants in all; a mutant
   # that does not compile now fails the check instead of counting as caught). Gated:
   # no image links it.
   radioLifecycleTests = pkgs.stdenv.mkDerivation {
@@ -5091,9 +5268,9 @@ CMAKE
       cat test-log
       [ "$status" -eq 0 ]
       grep -qx 'radio lifecycle host tests: ok' test-log
-      grep -qx 'ok   all 40 lifecycle scenarios pass' test-log
+      grep -qx 'ok   all 43 lifecycle scenarios pass' test-log
       grep -qx 'ok   the Settings hooks compile with the gate off and on' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 25
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 30
       mkdir "$out"
       cp test-log "$out/"
     '';
@@ -5106,8 +5283,8 @@ CMAKE
   # the Settings station wrappers of zeniba_wifi_native.c compiled from their real
   # source with the gate off and on: 11 scenarios, 12 wrapper scenarios each gate (the
   # cancel settles its copy), the pending join copy (znet_saved_join.c) with 10 scenarios
-  # and 12 planted mutants (the unstaged path and the pending query among them), and 37
-  # planted mutants in all. A mutant that does not compile fails the check (N93 review).
+  # and 12 planted mutants (the unstaged path and the pending query among them), and 41
+  # planted mutants in all (CTF12: the four of the service swap). A mutant that does not compile fails the check (N93 review).
   # Gated: no image links it.
   radioAdmissionTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-radio-admission-tests";
@@ -5137,7 +5314,7 @@ CMAKE
       grep -qx 'ok   Settings station wrappers, gate 0 (12 scenarios)' test-log
       grep -qx 'ok   saved join state machine (10 scenarios)' test-log
       grep -qx 'ok   Settings station wrappers, gate 1 (12 scenarios)' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 37
+      test "$(grep -c '^ok   mutant [0-9]* caught: ' test-log)" -eq 41
       mkdir "$out"
       cp test-log "$out/"
     '';
@@ -5228,6 +5405,7 @@ in
     serviceHostTests
     serviceWorkflowTests
     httpTransportTests
+    ctfRadioTests
     parityTests
     legacyTests
     handoverTests

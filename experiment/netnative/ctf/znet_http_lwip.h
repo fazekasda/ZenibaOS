@@ -76,11 +76,12 @@
 // in at most ZNHL_QUEUE_MAX pbufs plus those of one send. lwIP would take
 // 6,400 bytes, nearly all of the heap that every connection of the badge
 // shares, or all 32 segments. A peer that makes lwIP cut segments below
-// ZNHL_SEGMENT_MIN is reset when it is accepted, and one that changes its MSS
-// later is reset at the next send. Only a SYN may carry that option (RFC 9293,
-// section 3.7.1), but lwIP takes it from every segment. Nagle's algorithm is off: the
-// binding already collects small writes, and the end of a reply must not wait
-// for a delayed ACK.
+// ZNHL_SEGMENT_MIN is reset when it is accepted. After that its MSS stays: only
+// a SYN may carry the option (MUST-65 of RFC 9293), but lwIP takes it from
+// every segment, even from a forged one that it drops. So each step and each
+// send first put the accepted MSS back. Nagle's algorithm is off: the binding
+// already collects small writes, and the end of a reply must not wait for a
+// delayed ACK.
 
 #ifndef ZENIBA_ZNET_HTTP_LWIP_H
 #define ZENIBA_ZNET_HTTP_LWIP_H
@@ -141,8 +142,9 @@ typedef struct {
     uint32_t full;      // accepts put off because every connection was in use
     uint32_t stalled;   // connections reset for no progress before their close
     uint32_t cut;       // closed connections reset at a deadline
-    uint32_t small;     // connections reset for ZNHL_SEGMENT_MIN or a changed MSS
+    uint32_t small;     // connections reset for ZNHL_SEGMENT_MIN
     uint32_t half_open; // handshakes reset at their deadline
+    uint32_t remss;     // times the accepted MSS was put back
 } znhl_stats_t;
 
 // All of these run on core 0.

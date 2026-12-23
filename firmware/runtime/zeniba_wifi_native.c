@@ -159,18 +159,47 @@ static void zwn_expire_current(void);
 // so the record is dropped and the next join of a saved selection refuses until the
 // committed selection is saved again. With the gate at 0 the hook expands to nothing,
 // so these are the plain wrappers.
+// Attach and reset swap the service under the Settings rules (CTF12). They hold a
+// Settings count, so no radio transition overlaps the swap. The caller takes the radio
+// down first (znr_lifecycle_quiesce). A radio that still holds the station then was not
+// shown to be down: the badge reboots, and the swap does not run.
+#if ZNR_RADIO_LIFECYCLE
+void znr_port_reboot(void);
+static bool swap_enter(void) {
+    if (znr_adm_settings_enter()) {
+        return true;
+    }
+    znr_port_reboot();
+    return false;
+}
+#define SWAP_LEAVE() znr_adm_settings_leave()
+#else
+#define swap_enter() true
+#define SWAP_LEAVE() ((void)0)
+#endif
+
 static void lk_reset(void) {
     zwn_port_lock();
+    if (!swap_enter()) {
+        zwn_port_unlock();
+        return;
+    }
     real_rules->reset();
     ZNR_SAVED_CHANGED();
     ZNR_SAVED_JOIN_DROP();
+    SWAP_LEAVE();
     zwn_port_unlock();
 }
 static void lk_attach(const void *service) {
     zwn_port_lock();
+    if (!swap_enter()) {
+        zwn_port_unlock();
+        return;
+    }
     real_rules->attach(service);
     ZNR_SAVED_CHANGED();
     ZNR_SAVED_JOIN_DROP();
+    SWAP_LEAVE();
     zwn_port_unlock();
 }
 LK_V(load, (int current, zwn_summary_t *out), (current, out))

@@ -48,6 +48,7 @@ static struct {
     bool board_called;
     bool bound;      // the table is bound and the core 0 poll runs
     bool stopped;    // a quiesce ran to quiet: boot refused for the power cycle
+    bool quiet;      // the last teardown proved quiet: a resume is allowed
     bool poll_seen;  // last_poll_ms holds a poll time
     uint32_t last_poll_ms;
     znr_lifecycle_stats_t stats;
@@ -119,6 +120,7 @@ void znr_lifecycle_poll(void) {
 static bool fail_teardown(void) {
     znr_bind(NULL, NULL);
     L.bound = false;
+    L.quiet = false; // no resume either: only a reboot helps
     L.stopped = true;
     L.stats.quiesce_incomplete++;
     return false;
@@ -203,6 +205,7 @@ static bool quiesce_steps(const znr_lifecycle_owner_t *owners, size_t n, uint8_t
     L.bound = false;
     L.stopped = true;
     L.stats.quiesces++;
+    L.quiet = true;
     return true;
 }
 
@@ -268,6 +271,31 @@ bool znr_lifecycle_vm_reset(void) {
     bool ok = vm_reset_steps();
     wipe_pending_join();
     return ok;
+}
+
+// ---- resume ------------------------------------------------------------------------
+
+bool znr_lifecycle_resume(void) {
+    if (zrb_core() != ZRB_HW_CORE || L.bound || !L.quiet) {
+        L.stats.resume_refused++;
+        return false;
+    }
+    L.quiet = false; // a new teardown must prove it again
+    const znr_service_t *s = znr_radio_service_table();
+    if (s == NULL) {
+        return fail_teardown();
+    }
+    // The rules drop every grant of the time before. They start nothing.
+    s->reset(NULL);
+    if (!drive_to_quiet() || !znr_radio_dispatch_reopen(ZNR_LIFECYCLE_IDLE_MS)) {
+        return fail_teardown();
+    }
+    znr_bind(znr_radio_dispatch_table(), NULL);
+    L.bound = true;
+    L.stopped = false;
+    L.poll_seen = false; // the time without a poll is not a gap
+    L.stats.resumes++;
+    return true;
 }
 
 // ---- Settings ----------------------------------------------------------------------

@@ -31,7 +31,7 @@ MUTANTS = (
       ("        self.sids[i], self.names[i], out[\"points\"] = r\n        out[\"sid\"], out[\"nick\"] = self.sids[i], self.names[i]\n        self.rev += 1\n        return out\n",
        "        self.sids[i], self.names[i], points = r\n        self.rev += 1\n        return {\"sid\": r[0], \"nick\": r[1], \"points\": points}\n")], "busy, but"),
     ("memory is needed after the game is made", [("        self.game = g\n", "        self.game = g\n        bytearray(4096)\n")], "busy, but"),
-    ("no memory for the game is another season", [("            if no_memory(e):\n                return ERR[\"busy\"]\n            self.scores, self.why = False, \"\"\n", "            self.scores, self.why = False, \"\"\n")], "Error"),
+    ("no memory for the game is another season", [("            if no_memory(e):\n                return self.finish(job, ERR[\"busy\"])\n            self.scores, self.why = False, \"\"\n", "            self.scores, self.why = False, \"\"\n")], "Error"),
     ("no memory for committed() is a refusal",
      [("            self.game.committed(job.nick, job.id)\n            out", "            try:\n                self.game.committed(job.nick, job.id)\n"
        "            except MemoryError:\n                return self.finish(job, refused)\n            out")], "Error"),
@@ -41,7 +41,9 @@ MUTANTS = (
        "            self.finish(self.jobs[-1], self.solved(job.sid, job.nick, job.id, job.value))\n")], "Error"),
     ("the result is asked for twice", [("            job.value = self.store.result(job.n)\n            job.error = 0\n", "            job.value = self.store.result(job.n)\n            job.error = 0\n            bytearray(4096)\n")],
      "Error"),
-    ("no memory in a tick stops the worker", [("            if not no_memory(e):\n                raise\n\n    def step", "            raise\n\n    def step")], "Error"),
+    ("the errors that call() expects are put together when one arrives",
+     [("        except REFUSED as e:\n", "        except (OSError, ValueError) as e:\n")], "an error of the store was lost"),
+    ("no memory in a tick stops the worker", [("            if not no_memory(e):\n                raise\n\n    def go", "            raise\n\n    def go")], "Error"),
     ("no memory in a request stops the worker", [("        if not no_memory(e):\n            raise\n        out = ERR[\"busy\"]\n", "        raise\n")], "Error"),
     ("the error for no memory needs memory", [("        out = ERR[\"busy\"]\n", "        out = {\"err\": \"busy\"}\n")], "Error"),
     ("no memory while the settings are read is a bad file",
@@ -69,7 +71,7 @@ def run(source, tmp, micropython, store, number):
         source = source.replace(old, new)
     app = os.path.join(tmp, str(number))
     os.mkdir(app)
-    for name in ("game.py", "rounds.py", "settings.py"):
+    for name in ("game.py", "rounds.py", "settings.py", "web.py"):
         shutil.copy(os.path.join(APP, name), app)
     with open(os.path.join(app, "worker.py"), "w") as f:
         f.write(source)

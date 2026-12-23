@@ -32,6 +32,10 @@
 //                     of the shutdown_cover test); the fake leave records
 //                     what the cover held while the radio left.
 //
+// The CTF12 access point test (../../ctf_radio) defines ZNSVC_CHIP. The pinned
+// driver then runs itself, above a fake of its bus and firmware calls that this
+// name gives, and the fakes marked with it here are left out.
+//
 // The test controls and observations are `_nsvctest` functions below. No
 // SSID key is returned or printed.
 
@@ -193,9 +197,11 @@ void znsvc_core_locked(void) {
     }
 }
 
+#ifndef ZNSVC_CHIP
 int get_core_num(void) {
     return 0;
 }
+#endif
 
 // ---- runtime port functions ------------------------------------------------
 
@@ -223,6 +229,7 @@ void zno_port_unlock(uint32_t state) {
     (void)state;
 }
 
+#ifndef ZNSVC_CHIP
 void zi_port_bound(uint8_t *slot, uint32_t *generation) {
 #ifdef ZSVC_WORKFLOW
     if (!wf_bound) {
@@ -236,12 +243,13 @@ void zi_port_bound(uint8_t *slot, uint32_t *generation) {
     mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("no instance on this thread"));
 #endif
 }
+#endif // ZNSVC_CHIP
 
 mp_obj_t *zi_port_roots(uint8_t slot) {
     return &MP_STATE_VM(nsvctest_roots)[slot * ZO_PER_SLOT];
 }
 
-#ifndef ZSVC_WORKFLOW
+#if !defined(ZSVC_WORKFLOW) && !defined(ZNSVC_CHIP)
 mp_obj_t zl_modules(uint8_t slot) {
     (void)slot;
     return mp_const_none;
@@ -286,6 +294,7 @@ void rust_eh_personality(void) {
 
 // ---- fake CYW43 driver and netif wire ---------------------------------------
 
+#ifndef ZNSVC_CHIP
 cyw43_t cyw43_state;
 
 // The driver is up while cyw43_poll is set: cyw43_ensure_up() sets it when it
@@ -293,6 +302,7 @@ cyw43_t cyw43_state;
 static void fake_poll(void) {
 }
 void (*cyw43_poll)(void);
+#endif
 
 #define WIRE_MAX 32
 #define FRAME_MAX 1600
@@ -327,6 +337,7 @@ static uint32_t wire_dropped;
 
 static bool lwip_ready;
 
+#ifndef ZNSVC_CHIP
 static err_t fake_output(struct netif *n, struct pbuf *p, const ip4_addr_t *dst) {
     (void)n;
     (void)dst;
@@ -338,6 +349,7 @@ static err_t fake_output(struct netif *n, struct pbuf *p, const ip4_addr_t *dst)
     }
     return ERR_OK;
 }
+#endif
 
 // The driver's waits. cyw43_delay_ms() spins with CYW43_THREAD_ENTER held by
 // its caller and runs CYW43_EVENT_POLL_HOOK on every turn; three turns per
@@ -371,6 +383,13 @@ static struct {
     uint32_t scratch4;
 } at_leave;
 
+#ifdef ZNSVC_CHIP
+static uint16_t be16(const uint8_t *p);
+static void put16(uint8_t *p, uint16_t v);
+static void put32(uint8_t *p, uint32_t v);
+static uint16_t ip_checksum(const uint8_t *p, int len);
+#include ZNSVC_CHIP
+#else
 static err_t fake_netif_init(struct netif *n) {
     n->name[0] = 'w';
     n->name[1] = '0';
@@ -553,6 +572,7 @@ int cyw43_tcpip_link_status(cyw43_t *self, int itf) {
     }
     return drv.link;
 }
+#endif // ZNSVC_CHIP
 
 // ---- DHCP server and DNS responder on the wire ------------------------------
 
@@ -601,6 +621,10 @@ static uint16_t ip_checksum(const uint8_t *p, int len) {
 }
 
 static void wire_input(const uint8_t *frame, uint16_t len) {
+#ifdef ZNSVC_CHIP
+    chip_station_input(frame, len);
+    return;
+#endif
     znsvc_lock_enter();
     struct netif *n = &cyw43_state.netif[CYW43_ITF_STA];
     struct pbuf *p = pbuf_alloc(PBUF_RAW, len, PBUF_RAM);
@@ -781,6 +805,9 @@ static void serve(void) {
     static uint8_t frames[WIRE_MAX][FRAME_MAX];
     static int lens[WIRE_MAX];
     int rounds = 8;
+#ifdef ZNSVC_CHIP
+    chip_step();
+#endif
 #ifdef ZSVC_WORKFLOW
     rounds = 64;
 #endif
@@ -871,9 +898,13 @@ static void serve(void) {
 static void radio_defaults(void) {
     static const uint8_t mac[6] = {0x28, 0xcd, 0xc1, 0x00, 0x00, 0x01};
     static const uint8_t bssid[6] = {0x02, 0x00, 0x00, 0xaa, 0xbb, 0xcc};
-    memset(&cyw43_state, 0, sizeof(cyw43_state));
     memset(&drv, 0, sizeof(drv));
+#ifdef ZNSVC_CHIP
+    chip_reset();
+#else
+    memset(&cyw43_state, 0, sizeof(cyw43_state));
     cyw43_poll = NULL;
+#endif
     memcpy(drv.mac, mac, 6);
     memcpy(drv.bssid, bssid, 6);
     drv.rssi = -55;
@@ -1073,6 +1104,10 @@ static MP_DEFINE_CONST_FUN_OBJ_2(t_guest_scratch_obj, t_guest_scratch);
 // cyw43_deinit(): the station netif goes, the chip is powered down and the
 // driver is down (cyw43_poll NULL) until the next cyw43_ensure_up().
 static mp_obj_t t_radio_down(void) {
+#ifdef ZNSVC_CHIP
+    cyw43_deinit(&cyw43_state);
+    return mp_const_none;
+#endif
     znsvc_lock_enter();
     if ((cyw43_state.itf_state & (1u << CYW43_ITF_STA)) != 0) {
         struct netif *n = &cyw43_state.netif[CYW43_ITF_STA];
